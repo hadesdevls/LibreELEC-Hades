@@ -5,12 +5,15 @@
 # -rn), for a browser that is somewhere else (the bench has none): the connections of the browser come in the standard
 # input and go out in the standard output, so nothing listens in a real network. In packets, both ways: the number of
 # the connection and the size (4 bytes each, little endian) and what goes in it; size 0: it ended. Connection 0 is the
-# lines of the test: "kodi <command of phone_stand_in>" (@NOW: the clock of the player in ms; @FAR: the folder of what
-# follows), "porter off" and "porter on", and "file <name> <base64>", a file of the page or the picture of what plays,
-# in a folder of this run; and what phone_stand_in says back.
+# lines of the test: "kodi <command of phone_stand_in>" (@NOW: the clock of the player in ms, and @IN9000 nine seconds
+# later; @FAR: the folder of what follows), "porter off" and "porter on", "pack" (each file of the page packed beside it, as the
+# package does), and "file <name> <base64>", a file of the page or
+# the picture of what plays, in a folder of this run; and what phone_stand_in says back.
 # usage: unshare -rn python3 far.py <folder with phone_stand_in, hades-web and page/>
 import base64
+import gzip
 import os
+import re
 import shutil
 import socket
 import struct
@@ -124,12 +127,19 @@ while True:
         elif line == 'porter on':
             porter = start()
             wanted = True
+        elif line == 'pack':
+            for at, _, names in os.walk(os.path.join(mine, 'page')):
+                for name in names:
+                    with open(os.path.join(at, name), 'rb') as f, open(os.path.join(at, name + '.gz'), 'wb') as out:
+                        out.write(gzip.compress(f.read(), 9, mtime=0))
         elif line.startswith('file '):
             _, name, body = line.split(' ')
             with open(os.path.join(mine, name), 'wb') as f:
                 f.write(base64.b64decode(body))
         else:
-            kodi.stdin.write(line[5:].replace('@NOW', str(int(time.monotonic() * 1000))).replace('@FAR', mine) + '\n')
+            now = int(time.monotonic() * 1000)
+            line = re.sub('@IN([0-9]+)', lambda later: str(now + int(later[1])), line[5:])
+            kodi.stdin.write(line.replace('@NOW', str(now)).replace('@FAR', mine) + '\n')
         continue
     if not data:
         s = open_now.pop(number, None)

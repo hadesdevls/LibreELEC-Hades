@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 LibreELEC Hades
+//
+// What Kodi would answer to the page, for page_test.mjs: a house with a film on, a library, some profiles, an equalizer
+// and three phones. In the shapes of xbmc/network/hadesweb (WebLibrary, WebSettings, WebPicture, WebSound, WebPc,
+// Moments, Actions), in English or in Spanish: the names of the settings and their help are those of Kodi.
+export const FILM = {s: 'play', title: 'First light', more: '2025', kind: 'video', t: 4679760, at: '@NOW', speed: 1, d: 7548000, seek: true,
+  chapters: 6, chapter: 4, cover: 'a1'};
+
+/** Something to look at: a harbour as light goes, made here. kind: another hour and another place */
+export function scene(kind = 0) {
+  const sky = [[.02, .05, .16], [.05, .02, .09], [.01, .06, .08], [.08, .04, .03], [.03, .03, .05]][kind % 5], low = [[.9, .34, .1], [.75, .2, .3], [.25, .55, .5],
+    [1, .62, .25], [.5, .5, .62]][kind % 5], at = [.68, .3, .52, .8, .16][kind % 5];
+  return (x, y) => {
+    const water = y > .66, h = water ? 1.32 - y : y, glow = Math.max(0, h / .66) ** 3, d = Math.hypot((x - at) * 2.2, (h - .6) * 1.5);
+    const land = !water && y > .5 + .16 * Math.abs(x - .12) * 2 + .02 * Math.sin(x * 40 + kind) && x < .34 + .06 * (kind % 3);
+    const tower = x > .09 && x < .115 && y > .34 && y < .66, lamp = Math.hypot((x - .102) * 2.4, y - .33) < .016;
+    const shine = (.9 * Math.exp(-((d / .05) ** 2)) + .35 * Math.exp(-((d / .2) ** 2))) * (water ? .25 + .5 * (Math.sin(y * 340) > .2) * (Math.abs(x - at) < .1) : 1);
+    if (lamp)
+      return [1, .92, .7];
+    return [0, 1, 2].map(i => land || tower ? .004 + .006 * sky[i] : (sky[i] * (1 - glow) + low[i] * glow * .32) * (water ? .4 : 1) + shine * [1, .8, .5][i]);
+  };
+}
+/** Its pixels (RGBA in base 64), to make a picture of them in a browser */
+export function pixels(kind, width, height, lift = 0) {
+  const f = scene(kind), out = Buffer.alloc(width * height * 4, 255);
+  for (let y = 0; y < height; ++y)
+    for (let x = 0; x < width; ++x)
+      f(x / width, y / height).forEach((v, i) => out[(y * width + x) * 4 + i] = Math.round(255 * Math.min(1, Math.max(0, v + lift)) ** (1 / 2.2)));
+  return out.toString('base64');
+}
+const pq = n => {
+  const y = (Math.max(n, 0) / 10000) ** .1593017578125;
+  return ((.8359375 + 18.8515625 * y) / (1 + 18.6875 * y)) ** 78.84375;
+};
+/** What the analyser would say of it: 1.0 is 742 nits */
+function graphs() {
+  const f = scene(0), hist = new Float64Array(256), wave = new Float64Array(128 * 64), rgb = new Float64Array(3 * 128 * 64), chart = new Float64Array(4096);
+  for (let y = 0; y < 201; ++y)
+    for (let x = 0; x < 512; ++x) {
+      const c = f(x / 512, y / 201).map(v => Math.min(1, v) * 742), [r, g, b] = c, light = .2627 * r + .678 * g + .0593 * b;
+      ++hist[Math.min(255, Math.round(pq(light) * 255))];
+      ++wave[(x >> 2) * 64 + Math.min(63, Math.round(pq(light) * 63))];
+      c.forEach((v, i) => ++rgb[(i * 128 + (x >> 2)) * 64 + Math.min(63, Math.round(pq(v) * 63))]);
+      const [X, Y, Z] = [.4124 * r + .3576 * g + .1805 * b, .2126 * r + .7152 * g + .0722 * b, .0193 * r + .1192 * g + .9505 * b], sum = X + Y + Z || 1;
+      ++chart[Math.min(63, Math.floor(Y / sum / .9 * 64)) * 64 + Math.min(63, Math.floor(X / sum / .8 * 64))];
+    }
+  const halves = list => {
+    const most = Math.max(...list), four = [...list].map(v => v ? Math.max(1, Math.round(15 * (v / most) ** .4)) : 0);
+    return Buffer.from(Array.from({length: list.length / 2}, (_, i) => four[2 * i] << 4 | four[2 * i + 1])).toString('base64');
+  };
+  const tall = Math.max(...hist.slice(4)), bars = Buffer.from([...hist].map(v => Math.min(255, Math.round(255 * Math.sqrt(v / tall))))).toString('base64');
+  return {hist: bars, histin: bars, wave: halves(wave), rgb: halves(rgb), chart: halves(chart)};
+}
+
+/** language: 0 English, 1 Spanish */
+export function answers(l = 0) {
+  const w = (...both) => both[l] ?? both[0];
+  const brief = (id, en, es, more = {}) => ({id, t: w(en, es), dir: false, art: true, show: '', ep: '', y: 2024, at: 0, of: 6900, seen: false, ...more});
+  const films = [brief(1, 'First light', 'Primera luz', {y: 2025, at: 4680, of: 7548}), brief(2, 'The salt road', 'El camino de la sal', {y: 2023, at: 1500, of: 6600}),
+    brief(3, 'North of here', 'Al norte de aquí', {show: w('Long winter', 'Invierno largo'), ep: '2x04', of: 3100, at: 900}),
+    brief(4, 'A house in the wind', 'Una casa al viento', {y: 2022}), brief(5, 'Eleven harbours', 'Once puertos', {y: 2021, seen: true}),
+    brief(6, 'Paper lanterns', 'Farolillos de papel', {y: 2024}), brief(7, 'The keeper of bells', 'El guardián de las campanas', {y: 2019}),
+    brief(8, 'Documentaries', 'Documentales', {dir: true, y: 0, of: 0, art: false})];
+  const bool = (id, n, h, v, d, more) => ({id: `videoscreen.${id}`, n, h, l: 3, v: String(v), d: String(d), k: 'bool', ...more});
+  const pick = (id, n, h, v, d, o, more) => ({id: `videoscreen.${id}`, n, h, l: 3, v: String(v), d: String(d), k: 'pick', o: o.map((one, i) =>
+    Array.isArray(one) ? one : [String(i), one]), ...more});
+  const slide = (id, n, h, v, d, min, max, step, say, more) => ({id: `videoscreen.${id}`, n, h, l: 3, v: String(v), d: String(d), k: 'slide', min, max,
+    step, say, ...more});
+  const curves = [w('Spline (the most faithful)', 'Spline (la más fiel)'), 'BT.2390', 'BT.2446a', w('Mobius', 'Mobius'), w('Reinhard', 'Reinhard'),
+    w('Spline, shadows kept', 'Spline, sombras conservadas')];
+  const S = {
+    lift: slide('hadesdvblacklift', w('Lift the black (Dolby Vision, not the most faithful)', 'Aclarar el negro (Dolby Vision, no es lo más fiel)'),
+      w('For experts, and not the most faithful: it changes the picture.', 'Para expertos, y no es lo más fiel: cambia la imagen.'), 0, 0, 0, 64, 1, ['', '', 0]),
+    brighter: pick('hadesdvbrighter', w('Brighter than mastered, standard Dolby Vision (not the most faithful)', 'Más luz que en el máster, Dolby Vision estándar'),
+      w('For experts, and not the most faithful: it changes the picture.', 'Para expertos, y no es lo más fiel: cambia la imagen.'), 0, 0,
+      [w('Off', 'Apagado'), w('Highlights', 'Luces altas'), w('Highlights and mid-tones', 'Luces altas y tonos medios')]),
+    curve: pick('hadesdvllcurve', w('Tone mapping curve', 'Curva de ajuste de tonos'), w('How the light that your screen does not reach is fitted into it.',
+      'Cómo se ajusta la luz a la que tu pantalla no llega.'), 0, 0, curves),
+    sdr: pick('hadesdvsdrcurve', w('HDR to SDR: tone mapping curve of Dolby Vision', 'HDR a SDR: curva de Dolby Vision'), w('The curve for Dolby Vision on a display that is not HDR.',
+      'La curva para Dolby Vision en una pantalla sin HDR.'), 5, 0, curves),
+    cm: bool('hadesdvcm40', w('Dolby Vision: new tone mapping (v4.0)', 'Dolby Vision: ajuste de tonos nuevo (v4.0)'), w('Uses the newer way of Dolby where the video has its data.',
+      'Usa la forma más nueva de Dolby donde el vídeo trae sus datos.'), true, true),
+    light: pick('hadeshdr10brightness', w('HDR10 mapped: brightness', 'HDR10 ajustado: brillo'), w('Where Hades maps an HDR10 video itself.',
+      'Donde Hades ajusta él mismo un vídeo HDR10.'), 0, 0, [w('As mastered', 'Como se masterizó'), w('Highlights first', 'Primero lo brillante'), w('Brighter', 'Más claro')]),
+    detail: bool('hadeshdr10highlights', w('HDR10 mapped: highlight detail', 'HDR10 ajustado: detalle en lo brillante'), w('Gives back some of the fine detail that the compression flattens.',
+      'Devuelve parte del detalle fino que la compresión aplana.'), false, false),
+    bands: pick('hadesdeband', w('Smooth the bands of 8-bit SDR videos', 'Suavizar las bandas de los vídeos SDR de 8 bits'), w('Skies, fog and dark walls of SDR videos often show steps of colour.',
+      'Los cielos, la niebla y las paredes oscuras de los vídeos SDR suelen mostrar escalones de color.'), 0, 0, [w('Off', 'Apagado'), w('Automatic', 'Automático')], {l: 2}),
+    edges: bool('hadeschromaedges', w('Cleaner colour edges', 'Bordes de color más limpios'), w('Most videos store their colour at half the size of the picture.',
+      'Casi todos los vídeos guardan el color a la mitad del tamaño de la imagen.'), true, true),
+    sharp: slide('hadessharpness', w('Sharpness', 'Nitidez'), w('Strengthens the fine detail once the picture has the size of the screen.',
+      'Refuerza el detalle fino cuando la imagen ya tiene el tamaño de la pantalla.'), 0, 0, 0, 100, 10, ['', ' %', 0], {l: 4, only: true}),
+    hdr1080: bool('hadesdv1080', w('Dolby Vision at 1080p', 'Dolby Vision a 1080p'), w('For a display or a connection that has Dolby Vision but no 4K mode at the rate of the video.',
+      'Para una pantalla o una conexión con Dolby Vision pero sin modo 4K a la frecuencia del vídeo.'), false, false, {tv: true}),
+    native: bool('hadesdvnative', w('Native Dolby Vision output', 'Salida nativa de Dolby Vision'), w('Sends Dolby Vision to a TV that takes it, as its maker asks. Off: HDR10 or SDR go out instead.',
+      'Envía Dolby Vision a una tele que lo admite, como pide su fabricante. Apagado: sale HDR10 o SDR.'), true, true, {l: 2, black: true}),
+    peak: slide('hadesdvhdr10peak', w('Peak brightness of the display', 'Brillo máximo de la pantalla'), w('What your display reaches, in nits.', 'Hasta dónde llega tu pantalla, en nits.'), 800, 1000,
+      100, 4000, 50, ['', ' cd/m2', 0]),
+    white: slide('hadesguiwhite', w('GUI and subtitle brightness in HDR', 'Brillo de los menús y subtítulos en HDR'), w('How bright the menus and the text subtitles are while the TV is in HDR.',
+      'Cuánto brillan los menús y los subtítulos de texto con la tele en HDR.'), 60, 100, 10, 200, 5, ['', ' %', 0], {l: 2}),
+    level: {id: 'audiooutput.hadesdrc', n: w('Dynamic range compression (Dolby Digital)', 'Compresión de rango dinámico (Dolby Digital)'), h: '', l: 2, v: '100', d: '100', k: 'slide', min: 0,
+      max: 100, step: 10, say: ['', ' %', 0]},
+    centre: {id: 'audiooutput.hadescentrelevel', n: w('Centre channel level when downmixing', 'Nivel del canal central al mezclar'), h: '', l: 2, v: '3', d: '0', k: 'slide', min: -6, max: 12, step: 0.5,
+      say: ['', ' dB', 1]},
+    upmix: {id: 'audiooutput.stereoupmix', n: w('Stereo upmix', 'Estéreo por todos los altavoces'), h: '', l: 2, v: 'false', d: 'false', k: 'bool'},
+    colour: {id: 'subtitles.colorpick', n: w('Colour', 'Color'), h: w('The colour of the letters.', 'El color de las letras.'), l: 2, v: 'FFFFFFFF', d: 'FFFFFFFF', k: 'color'},
+    langs: {id: 'subtitles.languages', n: w('Languages to download subtitles for', 'Idiomas para descargar subtítulos'), h: '', l: 1, v: ['English'], d: ['English'], k: 'many', sep: ',',
+      o: [['English', w('English', 'Inglés')], ['Spanish', w('Spanish', 'Español')], ['French', w('French', 'Francés')]]},
+  };
+  const category = (id, n, groups) => ({id, n, level: 3, groups: groups.map(([name, ...some]) => ({n: name, s: some}))});
+  const dv = category('system.dolbyvision', 'Dolby Vision', [['Dolby Vision', S.native, S.lift, S.brighter, S.curve, S.cm, S.hdr1080],
+    [w('HDR on displays without Dolby Vision, and projectors', 'HDR en pantallas sin Dolby Vision, y proyectores'), S.peak]]);
+  const hdr = category('system.hdr', 'HDR', [[w('Menus and subtitles in HDR', 'Menús y subtítulos en HDR'), S.white], [w('SDR output', 'Salida SDR'), S.sdr]]);
+  const audio = category('system.audio', w('Audio', 'Audio'), [[w('Audio Decoder', 'Decodificador de audio'), S.level, S.centre, S.upmix]]);
+  const subs = category('player.subtitles', w('Subtitles', 'Subtítulos'), [[w('Styles for text based subtitles', 'Estilos de los subtítulos de texto'), S.colour, S.langs]]);
+  const names = [['player.videoplayer', w('Videos', 'Vídeos')], ['system.dolbyvision', 'Dolby Vision'], ['system.hdr', 'HDR'], ['system.display', w('Display', 'Pantalla')],
+    ['system.projector', w('Projector', 'Proyector')], ['system.picturecalibration', w('Picture calibration', 'Calibración de imagen')], ['system.audio', 'Audio'],
+    ['player.language', w('Language', 'Idioma')], ['player.subtitles', w('Subtitles', 'Subtítulos')]];
+  const finds = [dv, hdr, audio, subs].flatMap(c => c.groups.flatMap(g => g.s.map(s => [s.id, names.findIndex(n => n[0] === c.id), s.n, s.h, s.l,
+    JSON.stringify(s.v) !== JSON.stringify(s.d)])));
+  const own = (s, from, here, use = s.v) => ({...s, own: s.v, use: s.k === 'bool' ? use === 'true' : +use, from, here});
+  const facts = {'sum.head': 'dv', 'sum.code': 'ok', 'sum.vbadge': 'Dolby Vision, FEL', 'sum.abadge': 'Dolby TrueHD Atmos', 'video.size': '3840x2160', 'dv.transport': 'standard',
+    'dv.reason': '', 'out.signal': 'dv', 'out.mode': '3840x2160 @ 23.976', 'out.depth': '8', 'out.depthkind': 'dv', 'out.link': 'tmds', 'out.tmdsmhz': '297', 'out.pixelformat': 'rgb',
+    'out.linkformat': 'RGB', 'out.connector': 'HDMI-A-1', 'out.driver': 'nvidia-drm 620.85.02', 'out.colorspace': 'Default', 'out.display': 'LG TV SSCR2', 'out.vrr': 'dv',
+    'tv.hdr': 'HDR10, HLG', 'tv.dv': 'stdll', 'tv.dvversion': '2', 'tv.vrrmin': '48', 'tv.vrrmax': '120', 'tv.frl': 'frl', 'tv.frllanes': '4', 'tv.frlgbps': '12',
+    'tv.audio': 'Dolby TrueHD, DTS-HD, PCM 7.1', 'tv.features': 'ALLM, QMS', 'tv.path': 'through', 'audio.path': 'bitstream'};
+  const now = Math.floor(Date.now() / 1000);
+  const flat = f => Array.from({length: 97}, (_, i) => +f(20 * 2 ** (i * Math.log2(1000) / 96)).toFixed(2));
+  const bell = (at, db, wide) => hz => db * Math.exp(-((Math.log2(hz / at) / wide) ** 2));
+  return {
+    112: [{n: w('Continue watching', 'Seguir viendo'), items: films.slice(0, 3)}, {n: w('Recently added films', 'Películas añadidas hace poco'), items: films.slice(3)}],
+    114: {...films[0], wide: true, plot: w('The keeper of a lighthouse has a week to teach a stranger everything that the sea has told her in forty years. The stranger only wants to know how to switch it off.',
+      'La farera tiene una semana para enseñarle a un desconocido todo lo que el mar le ha contado en cuarenta años. El desconocido solo quiere saber cómo se apaga.'), min: 126,
+    genres: ['Drama', w('Mystery', 'Misterio')], rating: 7.8},
+    121: films.slice(1, 5),
+    80: category('system.projector', w('Projector', 'Proyector'), []), '80.system.dolbyvision': dv, '80.system.hdr': hdr, '80.system.audio': audio, '80.player.subtitles': subs,
+    86: {level: 3, cats: names, all: finds},
+    137: {on: true, most: 16, list: [{n: w('Dark room', 'Sala a oscuras'), f: 'dv', fn: 'Dolby Vision', p: [0, 1000], pn: w('1000 nits or less', '1000 nits o menos'), s: [
+      [S.brighter.id, 1, S.brighter.n, S.brighter.o[1][1]], [S.cm.id, 1, S.cm.n, w('Yes', 'Sí')]]},
+    {n: w('Old films', 'Películas antiguas'), f: 'sdr', fn: 'SDR', vn: '1920 × 1080', v: {w: 1920, h: 1080}, s: [[S.bands.id, 1, S.bands.n, S.bands.o[1][1]], [S.sharp.id, 20, S.sharp.n, '20 %']]}],
+    formats: [['any', w('Any format', 'Cualquier formato')], ['dv', 'Dolby Vision'], ['hdr10', 'HDR10'], ['hlg', 'HLG'], ['sdr', 'SDR']], rates: [23.976, 24, 25, 50, 59.94, 60],
+    controls: [own(S.lift, 'try', true, '12'), own(S.brighter, 'profile', true, '1'), own(S.cm, 'normal', true), own(S.curve, 'set', false), own(S.light, 'normal', false),
+      own(S.detail, 'normal', false), own(S.edges, 'normal', false), own(S.bands, 'normal', false), own(S.sharp, 'normal', false)], film: {peak: 1000, w: 3840, h: 2160, r: 23.976, s: false, f: 'dv', dn: 'LG TV SSCR2'}},
+    128: {g: 3, state: 'on', late: 0, out: {t: 'PQ', c: 'BT.2020', peak: 742, p99: 268, avg: 38, high: .4, low: 1.2}, in: {t: 'PQ', c: 'BT.2020', peak: 1000, p99: 300, avg: 44, high: 0, low: 1.2},
+      limit: 800, tvmaps: false, gpu: .11, marks: [0, 1, 10, 100, 203, 400, 1000].map(n => [+pq(n).toFixed(4), String(n)]), top: +pq(800).toFixed(4), ...graphs(),
+      curve: Array.from({length: 33}, (_, i) => 1000 * (i / 32) ** 3).map(n => [n, n < 250 ? n : 250 + 550 * (1 - Math.exp(-(n - 250) / 550 * 1.35)) / (1 - Math.exp(-750 / 550 * 1.35))])},
+    142: {facts, plays: true, edid: '00ffffffffffff001e6d0100010101010122010380a05a780aee91a3544c9926'},
+    143: {p: Array.from({length: 78}, (_, i) => [i * 60, 220 + 500 * Math.abs(Math.sin(i / 7)) * (i % 9 ? .6 : 1), 14 + 30 * Math.abs(Math.sin(i / 11)), 1000, 20, i === 40 ? 2 : 0]), d: 7548},
+    144: {can: true, on: true, undo: true, place: 'LG TV SSCR2', own: false, others: false, lowered: 3.5, speakers: [{n: 'FL FR', pre: -3.5, bands: [['peak', 82, -4.5, 3.2, true], ['peak', 2100, 2, 1.1, true], ['high', 9000, 1.5, .7, true]],
+      curve: flat(hz => bell(82, -4.5, .45)(hz) + bell(2100, 2, 1.1)(hz) + 1.5 / (1 + (9000 / hz) ** 2))}, {n: 'FC', pre: 0, bands: [], curve: flat(() => 0)}]},
+    160: {there: true, checked: true, version: '3.0', time: now, zone: -new Date().getTimezoneOffset(), room: {all: 31e9, free: 21.6e9}, memory: {all: 66.5e9, free: 58.1e9}, up: 9000,
+      cpu: {name: 'AMD Ryzen 9 7950X3D', use: 6, warm: 52}, gpu: {warm: 47}, net: {how: 'wifi', mbps: 866, signal: 38}, seal: {boot: 'on', seal: 'unsealed'}, crash: 0},
+    161: [`${w('LibreELEC Hades 3.0', 'LibreELEC Hades 3.0')}`, '2026-12-22 07:58:12.103 T:881    info <general>: Playback: 3840x2160 @ 23.976 Hz, Dolby Vision',
+      '2026-12-22 07:58:12.410 T:902 warning <general>: CurlFile: [lan-ip-3] did not answer in time, asked again',
+      '2026-12-22 08:02:40.007 T:902   error <general>: Repository: [redacted] could not be read'].join('\n'),
+    164: [{id: 'aa11', name: w('My phone', 'Mi móvil'), level: 4, used: now, me: true}, {id: 'bb22', name: w('Ana’s phone', 'Móvil de Ana'), level: 1, used: now - 7200, ends: now + 40000},
+      {id: 'cc33', name: 'iPad, Safari', level: 3, used: now - 90000}],
+    176: [{id: 1, name: w('Night', 'Noche'), at: '23:00', profile: w('Dark room', 'Sala a oscuras'), values: [[S.level.id, '100'], [S.white.id, '40']], told: [{...S.level}, {...S.white, v: '40'}]}],
+    184: [{id: 'k1', name: w('Living room lights', 'Luces del salón'), secret: '5f'.repeat(32), may: ['pause', 'play']}],
+  };
+}
+/** Of a part of what the phones are told: [section, the least permission, what] */
+export const told = (l = 0) => [
+  ['tracks', 2, {audio: [{l: 'English', g: 'en', n: 'Dolby TrueHD Atmos', c: 'TrueHD ATMOS', ch: 8, f: ['original']}, {l: 'Spanish', g: 'es', n: '', c: 'DD+', ch: 6, f: []}], a: 0,
+    subs: [{l: 'Spanish', g: 'es', n: '', c: 'SRT', ext: false, f: ['forced']}, {l: 'English', g: 'en', n: '', c: 'SRT', ext: false, f: ['deaf']}], s: 0, ad: 0, sd: 0, speech: false}],
+  ['can', 2, {suspend: true, off: true, restart: true, windows: true}],
+  ['next', 1, {items: [{id: 4, t: l ? 'Una casa al viento' : 'A house in the wind', dir: false, art: true, show: '', ep: '', y: 2022, at: 0, of: 6900, seen: false}],
+    asks: [{id: 6, n: 1, by: 'Ana', t: l ? 'Farolillos de papel' : 'Paper lanterns', dir: false, art: true, show: '', ep: '', y: 2024, at: 0, of: 5900, seen: false}]}],
+  ['set', 3, {n: 1, back: true, again: false}],
+  ['pic', 3, {v: 1, can: true, held: false, side: 0, try: {'videoscreen.hadesdvblacklift': 12}, on: true, profile: 0, name: l ? 'Sala a oscuras' : 'Dark room', by: 'rule', route: 'dvll', pattern: 0}],
+  ['sound', 3, {v: 1, eq: 'on', asis: false, speaks: -1, speakers: ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR', 'BL', 'BR']}],
+  ['moments', 3, {v: 1, last: 0, all: [{id: 1, name: l ? 'Noche' : 'Night', at: '23:00'}]}],
+  ['pc', 4, {report: {state: 'none'}, update: {state: 'current', version: '3.0'}, asking: false}],
+];

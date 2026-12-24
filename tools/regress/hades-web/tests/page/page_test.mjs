@@ -10,6 +10,8 @@ import {mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {Browser, Far, NAME, PORT, sleep} from './browser.mjs';
+import {FILM} from './kodi.mjs';
+import {sections} from './page_sections.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url)), tree = join(here, '../../../../../packages/mediacenter/hades-web/page');
 const cut = process.argv.indexOf('--'), [program, folder, ...wanted] = process.argv.slice(2, cut), command = process.argv.slice(cut + 1);
@@ -29,16 +31,14 @@ function check(good, what) {
 }
 
 // ------------------------------------------------------------------------------- what there is to see on the TV
-const FILM = {s: 'play', title: 'First light', more: '2025', kind: 'video', t: 4679760, at: '@NOW', speed: 1, d: 7548000, seek: true,
-  chapters: 6, chapter: 4, cover: 'a1'};
 const MARKS = [[0, 'The harbour'], [1210, 'Fog'], [2605, 'The bell'], [4100, 'A light far out'], [5400, 'Rowing back'], [6900, 'Morning']];
 const OUT = {state: 'on', video: 'Dolby Vision, FEL', size: '3840x2160', mode: '3840x2160 @ 23.976 Hz', signal: 'dv', depth: '8',
   audio: 'Dolby TrueHD Atmos', path: 'bitstream', channels: '7.1', rate: '48 kHz'};
 const HOME = {window: 'Home', text: 'Films', full: false, needs: 2, question: false};
-function film(far) {
-  far.tell('tv', 1, {name: 'Living room'});
-  far.tell('now', 1, FILM);
-  far.tell('marks', 1, MARKS);
+function film(far, l = 0) {
+  far.tell('tv', 1, {name: l ? 'Salón' : 'Living room'});
+  far.tell('now', 1, {...FILM, title: l ? 'Primera luz' : FILM.title});
+  far.tell('marks', 1, l ? MARKS.map((m, i) => [m[0], ['El puerto', 'Niebla', 'La campana', 'Una luz a lo lejos', 'De vuelta a remo', 'La mañana'][i]]) : MARKS);
   far.tell('out', 1, OUT);
   far.tell('vol', 1, {form: 'level', muted: false, level: 62});
   far.tell('focus', 2, {window: 'Full screen video', text: '', full: true, needs: 2, question: false});
@@ -118,15 +118,18 @@ const id = async far => {
   const [, pub] = (await far.expect('phones ')).split('|').filter(l => l.startsWith('phone ')).at(-1).split(' ');
   return createHash('sha256').update('hades-web phone').update(Buffer.from(pub, 'hex')).digest('hex').slice(0, 32);
 };
-const OPS = {1: 'up', 2: 'down', 3: 'left', 4: 'right', 5: 'ok', 6: 'back', 7: 'home', 8: 'options', 9: 'info', 16: 'playpause', 17: 'stop',
-  18: 'seekby', 19: 'seekto', 20: 'chapter', 32: 'volumeby', 33: 'volumeto', 34: 'mute', 48: 'text', 49: 'textdone', 64: 'cover'};
-/** The orders that came to the player in a while, without those for the picture: [['up'], ['seekby', -10], ['text', 'a']] */
-async function orders(far, ms = 350) {
+const OPS = Object.fromEntries([...readFileSync(join(tree, 'channel.js'), 'utf8').match(/export const OPS = \{(.*?)\n\};/s)[1]
+  .matchAll(/(\w+): \[(\d+)(?:, '(\w+)')?/g)].map(([, name, code, kind]) => [code, [name, kind]]));
+// (what only asks how things are)
+const LOOKS = ['cover', 'more', 'settings', 'settingsfind', 'rows', 'art', 'card', 'cardart', 'meters', 'look', 'profiles', 'signal', 'past',
+  'equalizer', 'pc', 'phones', 'moments', 'keys'];
+/** The orders that came to the player in a while, without those that only look: [['up'], ['seekby', -10], ['try', id, value]] */
+async function orders(far, ms = 350, all = false) {
   await sleep(ms);
   return far.lines.splice(0).filter(l => l.startsWith('order ')).map(l => {
-    const [, op, number, text] = l.split(' '), name = OPS[op];
-    return name.startsWith('text') ? [name, Buffer.from(text, 'hex').toString()] : /by$|to$|chapter/.test(name) ? [name, +number] : [name];
-  }).filter(o => o[0] !== 'cover');
+    const [, op, number, text, , , name, size] = l.split(' '), [what, kind] = OPS[op], words = Buffer.from(text, 'hex').toString();
+    return [what, ...kind === 'number' ? [+number] : kind === 'text' ? [words] : kind === 'named' ? [name, words] : [], ...+size ? [`${size} bytes`] : []];
+  }).filter(o => all || !LOOKS.includes(o[0]));
 }
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 async function does(far, what, wait, doing, ms) {
@@ -136,8 +139,103 @@ async function does(far, what, wait, doing, ms) {
   check(typeof wait === 'function' ? wait(came) : same(came, wait), `${what}: ${JSON.stringify(came)}`);
 }
 
+// What is wrong in the layout of the page that is seen: out of it, cut, one over another, small for a finger
+const LAYOUT = `(() => {
+    const bad = [], root = document.documentElement, w = root.clientWidth;
+    if (root.scrollWidth > w) bad.push('the page is ' + root.scrollWidth + ' wide');
+    const s0 = e => getComputedStyle(e).display !== 'inline';
+    // (a row that goes on to the side is moved with a finger: what is in it may be further on)
+    const moves = e => { for (let b = e.parentElement; b; b = b.parentElement) if (/auto|scroll/.test(getComputedStyle(b).overflowX)) return true; return false; };
+    const shown = e => e.offsetParent && getComputedStyle(e).visibility !== 'hidden' && !e.closest('.sr, [hidden]');
+    for (const e of document.querySelectorAll('#app button, #app h1, #app h2, #app p, #app b, #app small, #app dd, #app dt, #app span')) {
+      if (!shown(e) || !e.textContent.trim()) continue;
+      const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+      if (r.width && (r.left < -1 || r.right > w + 1) && !moves(e)) bad.push('out: ' + e.className + ' ' + e.textContent.slice(0, 30));
+      if (e.scrollWidth > e.clientWidth + 1 && s.overflow !== 'visible' && s.textOverflow !== 'ellipsis' && !s.webkitLineClamp.match(/\\d/) && s.display !== 'inline')
+        bad.push('cut: ' + e.className + ' ' + e.textContent.slice(0, 30));
+      if (e.scrollWidth > e.clientWidth + 1 && e.clientWidth && s.overflow === 'visible' && s.display !== 'inline')
+        bad.push('spills: ' + e.className + ' ' + e.textContent.slice(0, 30));
+    }
+    for (const box of document.querySelectorAll('.keys, .trans, .tabs')) {
+      const kids = [...box.children].filter(shown).map(k => k.getBoundingClientRect());
+      kids.forEach((a, i) => kids.slice(i + 1).forEach(b => {
+        if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) bad.push('one over another in ' + box.className);
+      }));
+      for (const k of [...box.querySelectorAll('button')].filter(shown)) {
+        const s = k.querySelector('span:not(.i)');
+        if (s && s.scrollWidth > s.clientWidth + 1 && document.documentElement.dir !== 'rtl') bad.push('its name is cut: ' + s.textContent);
+        if (s && (s.getBoundingClientRect().left < k.getBoundingClientRect().left - 1 || s.getBoundingClientRect().right > k.getBoundingClientRect().right + 1))
+          bad.push('wider than its key: ' + s.textContent);
+      }
+    }
+    for (const e of [...document.querySelectorAll('#app [dir=auto]')].filter(e => shown(e) && e.textContent && e.clientWidth && !['center', 'end', 'right'].includes(getComputedStyle(e).textAlign))) {
+      const range = document.createRange(), r = e.getBoundingClientRect(), rtl = root.dir === 'rtl' && !e.closest('[dir=ltr]');
+      range.selectNodeContents(e);
+      const t = range.getBoundingClientRect();
+      if (e.children.length === 0 && s0(e) && (rtl ? r.right - t.right : t.left - r.left) - parseFloat(getComputedStyle(e).paddingInlineStart) > 3) bad.push('not where the page begins: ' + e.textContent.slice(0, 30));
+    }
+    const art = document.querySelector('.hero .art:not([hidden])'), sys = document.querySelector('.head .sys');
+    if (art && sys && shown(sys) && innerWidth > innerHeight) {
+      const a = art.getBoundingClientRect(), b = sys.getBoundingClientRect();
+      if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) bad.push('the picture under a button');
+    }
+    for (const b of [...document.querySelectorAll('#app button')].filter(shown)) {
+      const r = b.getBoundingClientRect();
+      if (r.width < 40 || r.height < 40) bad.push('small for a finger: ' + (b.ariaLabel || b.textContent) + ' ' + Math.round(r.width) + ' x ' + Math.round(r.height));
+    }
+    return [...new Set(bad)];
+  })()`;
+
+/** A language that is written from the right and is longer than any: what a page has to hold */
+async function longer(far) {
+  const english = JSON.parse(readFileSync(join(tree, 'lang/en_gb.json'), 'utf8')), index = JSON.parse(readFileSync(join(tree, 'lang/index.json'), 'utf8'));
+  // (each text begins with two letters of its own: two buttons that say the same could not be told apart)
+  const letter = n => String.fromCharCode(0x5d0 + n % 22);
+  const longer = Object.fromEntries(Object.entries(english).map(([k, text], i) => [k, text.replace(/(^|[\s·])([\p{L}“”]+)/gu,
+    (_, a, w) => a + '\u05d0'.repeat(Math.ceil(w.length * 1.4))).replace('\u05d0\u05d0', letter(i) + letter(Math.floor(i / 22)))]));
+  far.say('porter off');
+  far.file('page/lang/he_il.json', JSON.stringify(longer));
+  far.file('page/lang/index.json', JSON.stringify([...index, {code: 'he_il', name: 'Longer', rtl: true}]));
+  far.say('porter on');
+  await sleep(300);
+  return longer;
+}
+
+const more = sections({LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_});
+
 // ------------------------------------------------------------------------------- the scenarios
 const SCENARIOS = {
+  /** From nothing kept to a page that answers: this computer, and a phone six times slower on a good wifi and on a weak one */
+  async slow(far, browser) {
+    far.say('porter off');
+    far.say('pack');
+    far.say('porter on');
+    await sleep(500);
+    const page = await enters(far, await browser.page(), 4);
+    film(far);
+    await page.ask('Network.enable');
+    for (const [name, slower, wait, megabits, most] of [['this computer', 1, 0, 0, 3000], ['a slow phone', 6, 15, 20, 4500], ['a slow phone, a weak wifi', 6, 120, 2, 4500]]) {
+      const speed = megabits ? megabits * 125000 : -1, took = [];
+      await page.ask('Emulation.setCPUThrottlingRate', {rate: slower});
+      await page.ask('Network.emulateNetworkConditions', {offline: false, latency: wait, downloadThroughput: speed, uploadThroughput: speed});
+      for (const kept of [false, true]) {
+        await page.ask('Network.setCacheDisabled', {cacheDisabled: !kept});
+        await page.go('about:blank');
+        await page.go(URL_);
+        check(await phase(page, 'in', 30000), `slow: ${name}: it opens`);
+        took.push(Math.round(await page.run('performance.now()')));
+        const [all, bytes] = await page.run(`(r => [r.length, r.reduce((n, e) => n + e.encodedBodySize, 0)])(performance.getEntriesByType('resource'))`);
+        console.log(`slow: ${name}${kept ? ', the next time' : ''}: ${took.at(-1)} ms, ${all} files, ${bytes} bytes`);
+      }
+      const [noble, pressed] = await page.run(`import('/link.js').then(async l => { const a = performance.now(); await l.order('volume', 50);
+        return [Math.round(performance.getEntriesByType('resource').find(e => e.name.endsWith('/noble.js'))?.duration || 0), Math.round(performance.now() - a)]; })`);
+      console.log(`slow: ${name}: noble.js ${noble} ms, an order and its answer ${pressed} ms`);
+      check(took[0] < most, `slow: ${name}: ${took[0]} ms`);
+    }
+    await page.ask('Emulation.setCPUThrottlingRate', {rate: 1});
+    return [page];
+  },
+
   async in(far, browser) {
     const page = await browser.page();
     // who only wrote the address, with nobody at the TV
@@ -212,7 +310,7 @@ const SCENARIOS = {
     await press(page, 'Show the figures');
     check((await page.text('#facts'))?.includes('3840 × 2160, 23.976 Hz'), 'now: the figures');
     far.tell('vol', 1, {form: 'theirs', muted: false});
-    check(await page.until(`document.querySelector('.volume .small:not([hidden])')?.textContent.startsWith('The sound leaves whole')`) &&
+    check(await page.until(`document.querySelector('.volume .small:not([hidden])')?.textContent.startsWith('The sound leaves untouched')`) &&
       await page.run(`document.querySelector('#volume').offsetParent === null`), 'now: a volume that is not the player\'s');
     far.tell('now', 1, {...FILM, s: 'pause', speed: 0, t: 60000});
     check(await page.until(`document.querySelector('.times span').textContent === '1:00' && document.querySelector('${button('Play')}')`), 'now: paused');
@@ -405,6 +503,8 @@ const SCENARIOS = {
     await press(page, 'IdiomaEspañol');
     await page.shot(join(pictures, '390-languages.png'));
     await press(page, 'English');
+    check(await page.until(`document.documentElement.lang === 'en-GB' && document.querySelector('.tabs [data-tab=remote]').textContent === 'Remote'`),
+      'leaves: and back');
     await page.tap('.head button');
     await press(page, 'Take this phone off the TV');
     check(await page.run(`!!document.querySelector('.sheet')`), 'leaves: it asks first');
@@ -420,9 +520,10 @@ const SCENARIOS = {
     const page = await enters(far, await browser.page(), 1);
     film(far);
     check(await page.until(`document.querySelector('main.now .hero h1')?.textContent === 'First light'`), 'guest: what plays');
-    check(await page.run(`!document.querySelector('.tabs, [data-tab=remote]') && !document.querySelector('${button('Back 10 seconds')}')`),
-      'guest: only what a guest may');
-    check(/^You can pause and change the volume\. This permission ends tomorrow at \d?\d:\d\d\.$/.test(await page.text('.note span')),
+    check(await page.run(`[...document.querySelectorAll('.tabs [data-tab]')].map(b => b.dataset.tab).join() === 'now,library' && !document.querySelector('${button('Back 10 seconds')}')`), `guest: only what a guest may: ${await page.run(`[...document.querySelectorAll('.tabs [data-tab]')].map(b => b.dataset.tab).join()`)}`);
+    // (the hour comes a moment after the page: nothing is said by halves until then)
+    await page.until(`document.querySelector('.note span')?.textContent.includes('ends')`);
+    check(/^You can pause, change the volume and propose a film\. This permission ends tomorrow at \d?\d:\d\d\.$/.test(await page.text('.note span')),
       `guest: until when: ${await page.text('.note span')}`);
     await page.shot(join(pictures, '390-guest.png'));
     await does(far, 'guest: pause', [['playpause']], () => page.tap(button('Pause')));
@@ -501,14 +602,7 @@ const SCENARIOS = {
   /** Every page at every size, in every language and in one that is written the other way with long words: all of it fits */
   async sizes(far, browser) {
     const codes = readdirSync(join(tree, 'lang')).filter(f => f !== 'index.json').map(f => f.slice(0, -5));
-    const english = JSON.parse(readFileSync(join(tree, 'lang/en_gb.json'), 'utf8')), index = JSON.parse(readFileSync(join(tree, 'lang/index.json'), 'utf8'));
-    const longer = Object.fromEntries(Object.entries(english).map(([k, text]) => [k, text.replace(/(^|[\s·])([\p{L}“”]+)/gu,
-      (_, a, w) => a + '\u05d0'.repeat(Math.ceil(w.length * 1.4)))]));
-    far.say('porter off');
-    far.file('page/lang/he_il.json', JSON.stringify(longer));
-    far.file('page/lang/index.json', JSON.stringify([...index, {code: 'he_il', name: 'Longer', rtl: true}]));
-    far.say('porter on');
-    await sleep(300);
+    await longer(far);
     film(far);
     const page = await enters(far, await browser.page()), long = 'The Extraordinarily Long Voyage of the Lighthouse Keeper and Her Three Unforgettable Dogs';
     for (const [width, height, touch] of [[360, 640, true], [390, 844, true], [844, 390, true], [820, 1180, true], [1440, 900, false]]) {
@@ -526,47 +620,7 @@ const SCENARIOS = {
           await sleep(250);
           check(tab === 'remote' || await page.until(`document.querySelector('.hero .art:not([hidden])')?.complete`), `${what}: its picture`);
           check(await page.run(`document.documentElement.dir`) === (code === 'he_il' ? 'rtl' : 'ltr'), `${what}: its side`);
-          const out = await page.run(`(() => {
-            const bad = [], root = document.documentElement, w = root.clientWidth;
-            if (root.scrollWidth > w) bad.push('the page is ' + root.scrollWidth + ' wide');
-            const s0 = e => getComputedStyle(e).display !== 'inline';
-            const shown = e => e.offsetParent && getComputedStyle(e).visibility !== 'hidden' && !e.closest('.sr, [hidden]');
-            for (const e of document.querySelectorAll('#app button, #app h1, #app h2, #app p, #app b, #app small, #app dd, #app dt, #app span')) {
-              if (!shown(e) || !e.textContent.trim()) continue;
-              const r = e.getBoundingClientRect(), s = getComputedStyle(e);
-              if (r.width && (r.left < -1 || r.right > w + 1)) bad.push('out: ' + e.className + ' ' + e.textContent.slice(0, 30));
-              if (e.scrollWidth > e.clientWidth + 1 && s.overflow !== 'visible' && s.textOverflow !== 'ellipsis' && !s.webkitLineClamp.match(/\\d/) && s.display !== 'inline')
-                bad.push('cut: ' + e.className + ' ' + e.textContent.slice(0, 30));
-            }
-            for (const box of document.querySelectorAll('.keys, .trans, .tabs')) {
-              const kids = [...box.children].filter(shown).map(k => k.getBoundingClientRect());
-              kids.forEach((a, i) => kids.slice(i + 1).forEach(b => {
-                if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) bad.push('one over another in ' + box.className);
-              }));
-              for (const k of [...box.querySelectorAll('button')].filter(shown)) {
-                const s = k.querySelector('span:not(.i)');
-                if (s && s.scrollWidth > s.clientWidth + 1 && document.documentElement.dir !== 'rtl') bad.push('its name is cut: ' + s.textContent);
-                if (s && (s.getBoundingClientRect().left < k.getBoundingClientRect().left - 1 || s.getBoundingClientRect().right > k.getBoundingClientRect().right + 1))
-                  bad.push('wider than its key: ' + s.textContent);
-              }
-            }
-            for (const e of [...document.querySelectorAll('#app [dir=auto]')].filter(e => shown(e) && e.textContent && e.clientWidth && getComputedStyle(e).textAlign !== 'center')) {
-              const range = document.createRange(), r = e.getBoundingClientRect(), rtl = root.dir === 'rtl' && !e.closest('[dir=ltr]');
-              range.selectNodeContents(e);
-              const t = range.getBoundingClientRect();
-              if (e.children.length === 0 && s0(e) && (rtl ? r.right - t.right : t.left - r.left) > 3) bad.push('not where the page begins: ' + e.textContent.slice(0, 30));
-            }
-            const art = document.querySelector('.hero .art:not([hidden])'), sys = document.querySelector('.head .sys');
-            if (art && sys && shown(sys) && innerWidth > innerHeight) {
-              const a = art.getBoundingClientRect(), b = sys.getBoundingClientRect();
-              if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) bad.push('the picture under a button');
-            }
-            for (const b of [...document.querySelectorAll('#app button')].filter(shown)) {
-              const r = b.getBoundingClientRect();
-              if (r.width < 40 || r.height < 40) bad.push('small for a finger: ' + (b.ariaLabel || b.textContent) + ' ' + Math.round(r.width) + ' x ' + Math.round(r.height));
-            }
-            return [...new Set(bad)];
-          })()`);
+          const out = await page.run(LAYOUT);
           check(out.length === 0, `${what}: ${out.join('; ')}`);
           if (['en_gb', 'he_il', 'es_es'].includes(code))
             await page.shot(join(pictures, `${width}-${name}-${code}.png`));
@@ -575,6 +629,8 @@ const SCENARIOS = {
     return [page];
   },
 };
+
+Object.assign(SCENARIOS, more.SCENARIOS);
 
 // ------------------------------------------------------------------------------- the other direction
 /** name: [scenario, file, text, in its place, a check that must fail] */
@@ -585,7 +641,7 @@ const MUTANTS = {
   'other-number': ['in', 'channel.js', 'commitment', 'Commitment', /./],
   'still-kept': ['lost', 'link.js', `if (bye === 'removed' || bye === 'ended' || bye === 'left')\n      keep(null);`, '', /and nothing is kept/],
   'no-return': ['lost', 'link.js', `await pause(WAITS[tries]);`, `return;`, /it comes back by itself/],
-  'no-clock': ['now', 'link.js', '(performance.now() - skew - now.at) * now.speed', '0 * skew', /the time goes on by itself/],
+  'no-clock': ['now', 'link.js', 'performance.now() - skew;', '0 * skew;', /the time goes on by itself/],
   'one-bar': ['now', 'now.js', `state.marks?.length > 1`, `false`, /a piece of the bar for each chapter/],
   'swipe-taps': ['keyboard', 'remote.js', `if (performance.now() - swiped < 350)`, `if (false)`, /a mouse over the disc/],
   'dark-taps': ['dark', 'dark.js', `} else if (!n && !held && q.type === 'pointerup')`, `} else if (q.type === 'pointerup')`, /dark: a swipe|dark: held/],
@@ -596,6 +652,7 @@ const MUTANTS = {
   'one-picture': ['wide', 'link.js', `mine.tell.forEach(tell => tell());`, `[...mine.tell].slice(0, 1).forEach(tell => tell());`, /in both places at once/],
   'inline-style': ['now', 'dom.js', `const node = document.createElement(tag);`, `const node = document.createElement(tag);\n  node.setAttribute('style', 'top:0');`, /errors: /],
   'no-wrap': ['sizes', 'page.css', `.keys button{min-height:62px;`, `.keys button{min-height:62px;min-width:140px;`, /sizes: /],
+  ...more.MUTANTS,
 };
 
 const browser = new Browser(program);
@@ -652,7 +709,8 @@ if (wanted[0] === 'mutants') {
   console.log(`${bad ? 'FAILED' : 'PASSED'}: ${bad} mutants not caught of ${wanted.length < 2 ? Object.keys(MUTANTS).length : wanted.length - 1}`);
   failed = Array(bad);
 } else {
-  for (const name of wanted.length ? wanted : Object.keys(SCENARIOS)) {
+  // (tour and panels only take pictures: they are asked for by their names)
+  for (const name of wanted.length ? wanted : Object.keys(SCENARIOS).filter(n => !['tour', 'panels'].includes(n))) {
     const before = checks, own = await run(name);
     console.log(`${name}: ${own.length} failed of ${checks - before} checks`);
   }

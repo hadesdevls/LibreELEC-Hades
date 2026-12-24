@@ -63,6 +63,11 @@ export class Far {
   kodi(command) {
     this.say(`kodi ${command}`);
   }
+  /** Until it has heard what it was told before (the orders of a page come another way) */
+  async sure() {
+    this.kodi('phones');
+    await this.expect('phones ');
+  }
   tell(section, least, value) {
     this.kodi(`tell ${section} ${least} ${JSON.stringify(value).replaceAll('"@NOW"', '@NOW')}`);
   }
@@ -187,6 +192,7 @@ export class Page {
         : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36')});
   }
   async size(width, height, touch, scale = 2) {
+    this.fingers = touch;
     await this.ask('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: scale, mobile: touch});
     await this.ask('Emulation.setTouchEmulationEnabled', {enabled: touch, maxTouchPoints: touch ? 5 : 1});
   }
@@ -261,9 +267,16 @@ export class Page {
   type(text) {
     return this.ask('Input.insertText', {text});
   }
-  async shot(file) {
+  /** whole: all of the page, and not only what is in sight of it */
+  async shot(file, {whole = false} = {}) {
+    const [width, height, all, scale] = await this.run('[innerWidth, innerHeight, document.documentElement.scrollHeight, devicePixelRatio]');
+    const tall = whole && all > height;
+    if (tall)
+      await this.size(width, all, this.fingers, scale);
     await this.still();
     const {data} = await this.ask('Page.captureScreenshot', {format: 'png'});
+    if (tall)
+      await this.size(width, height, this.fingers, scale);
     writeFileSync(file, Buffer.from(data, 'base64'));
   }
   close() {

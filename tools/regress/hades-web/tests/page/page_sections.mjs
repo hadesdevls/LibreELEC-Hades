@@ -1,0 +1,770 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 LibreELEC Hades
+//
+// The sections of the page that are for more than the remote control, used: Library, Picture, Sound, The PC, the settings
+// and Picture tuning, with the answers of kodi.mjs. sections(tools): the scenarios and the mutants, for page_test.mjs.
+import {readFileSync, readdirSync} from 'node:fs';
+import {join} from 'node:path';
+import {sleep} from './browser.mjs';
+import {answers, pixels, told} from './kodi.mjs';
+
+export function sections({LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
+  const words = code => JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8')), T = words('en_gb');
+  const text = (key, more = {}) => (T[key] ?? key).replace(/\{(\w+)\}/g, (_, mark) => more[mark]);
+
+  /** Kodi with a house in it: what it gives for each order that only looks, and what it tells by itself */
+  const made = new Map();
+  async function house(far, browser, l = 0, change = a => a, tells = told(l)) {
+    if (!made.size) {
+      const page = await browser.page({touch: false});
+      const jpeg = async (width, height, kind, lift) => Buffer.from(await page.run(`(() => {
+        const c = document.createElement('canvas'), b = atob('${pixels(kind, width, height, lift)}');
+        c.width = ${width}; c.height = ${height};
+        c.getContext('2d').putImageData(new ImageData(Uint8ClampedArray.from(b, x => x.charCodeAt(0)), ${width}, ${height}), 0, 0);
+        return c.toDataURL('image/jpeg', .86).split(',')[1];
+      })()`), 'base64');
+      for (let i = 0; i < 5; ++i)
+        made.set(`art${i}.jpg`, await jpeg(400, 225, i, 0));
+      made.set('look.jpg', await jpeg(480, 201, 0, .012));
+      made.set('before.jpg', await jpeg(480, 201, 0, 0));
+      await page.close();
+    }
+    for (const [name, data] of made)
+      far.file(name, data);
+    const all = change(answers(l));
+    for (const key of Object.keys(all))
+      gives(far, key, all[key]);
+    const art = [0, 1, 2, 3, 4].map(i => `@FAR/art${i}.jpg`).join(' ');
+    [`give 113 picture ${art}`, `give 123 picture ${art}`, 'give 129.0 picture @FAR/look.jpg', 'give 129.1 picture @FAR/before.jpg', 'seen 3']
+      .forEach(c => far.kodi(c));
+    for (const part of tells)
+      far.tell(...part);
+    return all;
+  }
+  /** What Kodi answers to an order from now on: its number, or number.name for one of its categories */
+  function gives(far, key, data) {
+    far.file(`give-${key}`, typeof data === 'string' ? data : JSON.stringify(data));
+    far.kodi(`give ${key} data @FAR/give-${key}`);
+  }
+
+  /** Presses what is in sight and says that, or else what begins so: the key of a text of the page, a text, or a selector */
+  const PRESS = (what, words, doing) => `(() => {
+    const over = document.querySelector('.veil:last-of-type'), sought = ${JSON.stringify(/^[.#[]/.test(what) ? what : 'button, label, a.btn')};
+    const all = [...document.querySelectorAll(sought)].filter(b => b.checkVisibility() && !b.disabled && (!over || over.contains(b)));
+    const says = b => (b.ariaLabel || b.innerText).trim().replace(/\\s+/g, ' '), words = ${JSON.stringify(words)};
+    const b = ${/^[.#[]/.test(what)} ? all[0] : all.findLast(b => says(b) === words) || all.findLast(b => says(b).startsWith(words));
+    if (b) { ${doing} }
+    return !!b;
+  })()`;
+  const click = (page, what, w = T) => page.until(PRESS(what, w[what] || what, 'b.click();'), 4000);
+  const press = async (page, what, more) => check(await click(page, more ? text(what, more) : what), `there is a button: ${what}`);
+  /** ... with the mouse or a finger, where it is */
+  async function touch(page, what, more) {
+    const there = await page.until(PRESS(what, more ? text(what, more) : T[what] || what, `document.querySelectorAll('[data-mine]').forEach(o => delete o.dataset.mine);
+      b.dataset.mine = '1'; b.scrollIntoView({block: 'center'});`), 4000);
+    return check(there, `there is a button: ${what}`) && page.tap('[data-mine]');
+  }
+  /** Opens a section by its button, and waits for it */
+  async function section(page, id, sure = 'h1') {
+    await page.run(`(document.querySelector('[data-tab=${id}]:not([hidden])') || {}).click?.()`);
+    return check(await page.until(`document.querySelector('main.${id} ${sure}')`), `${id}: it opens`);
+  }
+  const reads = (page, what, words, ms) => page.until(`[...document.querySelectorAll('${what}')].some(e => e.checkVisibility() && e.textContent.includes(${
+    JSON.stringify(words)}))`, ms);
+  const says = (page, key, more) => page.until(`document.querySelector('#say.on')?.textContent === ${JSON.stringify(text(key, more))}`, 4000);
+  const slide = (page, what, value) => page.run(`(() => { const i = document.querySelector('${what}'); i.value = ${value};
+    i.dispatchEvent(new Event('input', {bubbles: true})); i.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+  const pic = (more = {}) => ({...told(0).find(p => p[0] === 'pic')[2], ...more});
+  const later = (far, ms) => orders(far, ms, true);
+  const DESK = {width: 1440, height: 900, touch: false, scale: 1};
+
+  /** [name of the capture, section, what is pressed: the key of its text, its text, or a selector]; _ all of the page */
+  const PANELS = [['film', 'library', '.card'], ['audio', 'now', 'track.audio'], ['subs', 'now', 'track.subs'], ['sleep', 'now', 'sleep'],
+    ['power', 'now', 'power.now'], ['own', 'now', 'own.add'], ['_meters', 'picture', 'meters'], ['_rules', 'picture', 'rules'],
+    ['rule', 'picture', 'rules', 'rule.add'], ['_tests', 'picture', 'tests'], ['save', 'picture', 'look', 'save'], ['signal', 'picture', 'look', 'signal'],
+    ['moments', 'picture', 'look', 'moments'], ['update', 'pc', 'update'], ['seal', 'pc', 'seal'], ['report', 'pc', 'report.make'], ['log', 'pc', 'log'],
+    ['add', 'pc', 'phone.add'], ['homes', 'pc', 'homes'], ['programs', 'pc', 'programs'], ['power2', 'pc', 'power.all'], ['language', 'pc', 'language'],
+    ['_settings', 'pc', 'settings'], ['_dv', 'pc', 'settings', 'Dolby Vision'], ['_subtitles', 'pc', 'settings', 'track.subs'],
+    ['pick', 'pc', 'settings', 'Dolby Vision', '[data-id="videoscreen.hadesdvbrighter"] .row'], ['find', 'now', '.sys, .rail .end'],
+    ['about', 'now', '.sys:last-child, .rail .end:last-child']];
+
+  const SCENARIOS = {
+    /** What opens over the sections, the same way */
+    async panels(far, browser) {
+      const pages = [];
+      for (const [l, code] of [[0, 'en_gb'], [1, 'es_es']]) {
+        const page = await enters(far, await browser.page(), 4, 'Start'), words = JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8'));
+        film(far, l);
+        await house(far, browser, l);
+        await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
+        for (const [width, height, touch] of [[390, 844, true], [1440, 900, false]]) {
+          await page.size(width, height, touch, touch ? 2 : 1);
+          await page.go(URL_);
+          await phase(page, 'in');
+          for (const [name, id, ...steps] of PANELS) {
+            await section(page, id, '*');
+            for (const what of steps) {
+              await sleep(150);
+              check(await click(page, what, words), `${width} ${code}: ${name}: ${what}`);
+            }
+            await sleep(500);
+            await page.shot(join(pictures, `${width}-${name}-${code}.png`), {whole: name[0] === '_'});
+            for (let i = 0; i < 3 && await page.run("!!document.querySelector('.veil')"); ++i) {
+              await page.key('Escape');
+              await sleep(120);
+            }
+          }
+        }
+        pages.push(page);
+      }
+      return pages;
+    },
+    /** Every section as it is seen, on a phone and on a computer, in the two languages: to look at them (the captures) */
+    async tour(far, browser) {
+      const pages = [];
+      for (const [l, code] of [[0, 'en_gb'], [1, 'es_es']]) {
+        const page = await enters(far, await browser.page(), 4, 'Start');
+        film(far, l);
+        await house(far, browser, l);
+        await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
+        for (const [width, height, touch] of [[390, 844, true], [1440, 900, false]]) {
+          await page.size(width, height, touch, touch ? 2 : 1);
+          await page.go(URL_);
+          await phase(page, 'in');
+          for (const id of ['now', 'remote', 'library', 'picture', 'sound', 'pc', ...touch ? [] : ['tuning']]) {
+            await section(page, id, '*');
+            await sleep(1300);
+            await page.shot(join(pictures, `${width}-${id}-${code}.png`), {whole: id !== 'remote' && id !== 'tuning'});
+          }
+        }
+        pages.push(page);
+      }
+      return pages;
+    },
+    async library(far, browser) {
+      const page = await enters(far, await browser.page(), 2);
+      film(far);
+      await house(far, browser);
+      await section(page, 'library');
+      check(await page.text('h1') === T['lib.what'], 'library: its question');
+      check(await page.until(`document.querySelectorAll('.shelf').length === 2 && document.querySelectorAll('.card img').length > 2`), 'library: its rows and their pictures');
+      check(await page.run(`document.querySelector('.card small').textContent`) === '48 min left', 'library: how much is left of one');
+      await does(far, 'library: a film goes on where it was', [['play', 1]], async () => {
+        await touch(page, '.card');
+        check(await reads(page, '.sheet .plot', 'lighthouse') && await page.until(`document.querySelector('.sheet .ph img')`), 'library: what it is about');
+        await touch(page, 'lib.go');
+      });
+      check(await page.until(`document.querySelector('main.now')`), 'library: and the page goes to what plays');
+      await section(page, 'library');
+      await does(far, 'library: from the start', [['playanew', 1]], async () => {
+        await press(page, '.card');
+        await press(page, 'lib.anew');
+      });
+      await section(page, 'library');
+      await does(far, 'library: after what plays', [['next', 2]], async () => {
+        await press(page, 'The salt road');
+        await press(page, 'lib.next');
+      });
+      check(await says(page, 'lib.nexted'), 'library: it says so');
+      await does(far, 'library: what is proposed, yes and no', [['proposal', 1], ['proposal', -1]], async () => {
+        await press(page, 'lib.yes', {name: 'Paper lanterns'});
+        await sleep(100);
+        await press(page, 'remove.this', {name: 'Paper lanterns'});
+      });
+      await does(far, 'library: what comes next, now or never', [['queueplay', 4], ['queueout', 4]], async () => {
+        await press(page, 'lib.now', {name: 'A house in the wind'});
+        await sleep(100);
+        await press(page, 'remove.this', {name: 'A house in the wind'});
+      });
+      await does(far, 'library: a search', [['find', 'salt']], async () => {
+        await page.tap('#find-film');
+        await page.type('salt');
+        check(await reads(page, 'h2', 'Found: 4'), 'library: what it finds');
+      }, 600);
+      await does(far, 'library: in the add-ons, on the TV', [['findthere', 'salt']], () => press(page, 'lib.there'));
+      check(await page.until(`document.querySelector('main.remote')`), 'library: and it is chosen there with the remote');
+      // who has neither a library nor anything on Home: what there is is said, and nothing is broken
+      gives(far, '112', []);
+      far.tell('next', 1, {items: [], asks: []});
+      await section(page, 'library');
+      check(await reads(page, 'main p', T['lib.empty']) && await reads(page, 'main .row', T['lib.queue.none']), 'library: with nothing in it');
+      return [page];
+    },
+
+    async proposes(far, browser) {
+      const page = await enters(far, await browser.page(), 1);
+      film(far);
+      await house(far, browser);
+      await section(page, 'library');
+      check(await page.text('h1') === T['lib.guest'], 'proposes: the page of a guest');
+      check(await page.run(`![...document.querySelectorAll('main .round')].length`), 'proposes: the queue is only to be seen');
+      await does(far, 'proposes: one', [['next', 2]], async () => {
+        await press(page, 'The salt road');
+        check(await page.until(`[...document.querySelectorAll('.sheet .btn')].map(b => b.innerText).join() === '${T['lib.propose']}'`), 'proposes: and nothing else can be done with it');
+        await press(page, 'lib.propose');
+      });
+      check(await says(page, 'lib.proposed'), 'proposes: it says so');
+      far.kodi('comes 117 busy');
+      await far.sure();
+      await press(page, 'Paper lanterns');
+      await press(page, 'lib.propose');
+      check(await says(page, 'lib.enough'), 'proposes: too many');
+      return [page];
+    },
+
+    async film(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      film(far);
+      await house(far, browser);
+      await section(page, 'now');
+      check(await reads(page, '.row', 'Dolby TrueHD Atmos · 7.1 · original'), 'film: its sound track, said once');
+      await does(far, 'film: another sound track', [['audio', 1]], async () => {
+        await press(page, 'track.audio');
+        await press(page, 'Spanish');
+      });
+      await page.key('Escape');
+      await does(far, 'film: subtitles, and later', [['subtitle', 1], ['subtitledelay', 100], ['subtitledelay', 200], ['subtitle', -1]], async () => {
+        await press(page, 'track.subs');
+        await press(page, 'English');
+        await sleep(100);
+        await press(page, 'subs.more');
+        await sleep(100);
+        await press(page, 'subs.more');
+        check(await reads(page, '.sheet .big3', '+0.2 s'), 'film: how much later');
+        await press(page, 'subs.off');
+      });
+      await does(far, 'film: other subtitles', [['subtitlesearch'], ['subtitletake', 1]], async () => {
+        await press(page, 'subs.search');
+        check(await reads(page, '.sheet', T['subs.waits']), 'film: it is looking for them');
+        far.tell('subs', 2, {n: 1, waits: 0, none: false, taking: -1, found: [{l: 'English', n: 'First.Light.2025', by: 'OpenSubtitles.com', sync: true},
+          {l: 'Spanish', n: 'Primera.luz.2025', by: 'OpenSubtitles.com', deaf: true}]});
+        await press(page, 'Primera.luz.2025');
+      });
+      check(await says(page, 'subs.added'), 'film: they came');
+      await does(far, 'film: turns off by itself', [['sleep', -1], ['sleep', 45]], async () => {
+        await press(page, 'sleep');
+        await press(page, 'sleep.chapter');
+        await sleep(200);
+        await press(page, 'sleep');
+        await press(page, 'sleep.minutes', {n: 45});
+      });
+      far.tell('sleep', 2, {at: 'chapter'});
+      check(await reads(page, '.row', T['sleep.chapter']), 'film: and it says when');
+      await does(far, 'film: turned off, asked twice', [['rest', 2]], async () => {
+        await press(page, 'power.now');
+        check(await page.run(`!document.querySelector('.sheet').innerText.includes('Windows')`), 'film: what only an administrator may is not there');
+        await press(page, 'power.off');
+        check((await later(far, 200)).every(o => o[0] !== 'rest'), 'film: not with one press');
+        await press(page, 'power.off');
+      });
+      // the buttons of one's own
+      await press(page, 'own.add');
+      await press(page, 'own.back30');
+      await press(page, 'Night');
+      await page.key('Escape');
+      await does(far, 'film: buttons of one\'s own', [['seekby', -30], ['moment', 1]], async () => {
+        await press(page, 'own.back30');
+        await sleep(100);
+        await press(page, 'Night');
+      });
+      // a file dropped on the page
+      const drop = (name, body) => page.run(`(() => { const d = new DataTransfer();
+        d.items.add(new File([${JSON.stringify(body)}], ${JSON.stringify(name)}));
+        for (const type of ['dragenter', 'dragover', 'drop']) document.body.dispatchEvent(new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: d})); })()`);
+      const subtitles = '1\n00:00:01,000 --> 00:00:02,000\nHello\n'.repeat(1500);
+      await does(far, 'film: subtitles of here', o => same(o.at(-1), ['subtitleadd', 'srt', 'First light', `${subtitles.length} bytes`]) &&
+        o.slice(0, -1).every(q => q[0] === 'upload'), async () => {
+        await drop('First light.srt', subtitles);
+        check(await reads(page, '.sheet p', 'For what is playing: First light'), 'film: it asks before');
+        await press(page, 'drop.use');
+      }, 900);
+      await drop('holiday.zip', 'PK');
+      check(await says(page, 'drop.no'), 'film: a file that is for nothing');
+      const filters = 'Filter 1: ON PK Fc 100 Hz Gain -3 dB Q 1\n';
+      gives(far, '146', {lowered: 0, changes: true, speakers: [{n: 'FL FR', bands: [['peak', 100, -3, 1, true]], curve: Array(97).fill(-1)}]});
+      await does(far, 'film: a file of filters, only for this output', o => o.length === 2 && o[0][1] === 'look' && same(o[1].slice(0, 3), ['equalizerin', 'own', 'LG TV SSCR2']), async () => {
+        await drop('Room.txt', filters);
+        await press(page, 'drop.use');
+        await press(page, 'eq.use.own', {name: 'LG TV SSCR2'});
+      }, 900);
+      return [page];
+    },
+
+    async picture(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      film(far);
+      const all = await house(far, browser);
+      far.tell('pic', 3, pic({try: {}}));
+      await section(page, 'picture');
+      check(await page.until(`document.querySelector('.screen:not([data-empty])') && document.querySelector('.cut').hidden`), 'picture: it is seen, and there is no other to compare');
+      check((await later(far, 700)).filter(o => o[0] === 'look').every(o => o[1] % 2 === 0), 'picture: the other is not even asked for');
+      await does(far, 'picture: a control tries it', o => o.length > 0 && same(o.at(-1), ['try', 'videoscreen.hadesdvblacklift', '20']), () =>
+        slide(page, '[data-id="videoscreen.hadesdvblacklift"] input', 20));
+      far.tell('pic', 3, pic({v: 2, try: {'videoscreen.hadesdvblacklift': 20}}));
+      check(await page.until(`!document.querySelector('.cut').hidden && !document.querySelector('.save').hidden`), 'picture: before and now, and how to keep it');
+      check((await later(far, 900)).some(o => o[0] === 'look' && o[1] % 2 === 1), 'picture: the one before is asked for');
+      const cut = `document.querySelector('.cut').getAttribute('aria-valuenow')`, at = +await page.run(cut);
+      await page.run(`document.querySelector('.cut').focus()`);
+      await page.key('ArrowRight');
+      check(+await page.run(cut) > at, 'picture: the cut moves with a key');
+      await does(far, 'picture: the original while it is held', o => o.length >= 3 && same(o.at(-1), ['original', 0]) && o.slice(0, -1).every(q => same(q, ['original', 1])), async () => {
+        const here = await page.at('.hold');
+        await page.touch('touchStart', [here]);
+        await sleep(2300);
+        await page.touch('touchEnd', []);
+      });
+      await does(far, 'picture: kept in a new profile', [['trysave', 'new', 'Lamps on']], async () => {
+        await press(page, 'save');
+        await press(page, 'save.new');
+        await page.until(`document.activeElement?.matches('.sheet input')`);
+        await page.type('Lamps on');
+        await page.key('Enter');
+      });
+      await does(far, 'picture: undone', [['trydrop']], () => press(page, 'undo'));
+      await does(far, 'picture: a profile for this film', [['profile', 1], ['profile', -2], ['profile', -1]], async () => {
+        for (const which of ['Old films', 'look.without', 'look.rules']) {
+          await press(page, which);
+          await sleep(100);
+        }
+      });
+      await press(page, 'rules');
+      check(await reads(page, '.rule.now', 'Dolby Vision, 1000 nits or less'), 'picture: the rule in use, in words');
+      await does(far, 'picture: a line up, and out', [['rulemove', 2], ['ruleout', 2]], async () => {
+        for (const what of ['rule.up', 'rule.out']) {
+          await touch(page, '.rule:not(.now)');
+          await press(page, what);
+          check(await page.until(`!document.querySelector('.sheet')`), 'picture: it closes when it is done');
+        }
+      });
+      await does(far, 'picture: a new line', o => o.length === 1 && o[0][1] === '0' && same(JSON.parse(o[0][2]), {n: 'Dolby Vision', f: 'dv', p: [0, 1000], d: 'any',
+        s: {'videoscreen.hadesdvblacklift': 20}}), async () => {
+        await press(page, 'rule.add');
+        await page.run(`(() => { const s = document.querySelector('[aria-label="${T['rule.peak']}"]'); s.value = '0,1000'; s.dispatchEvent(new Event('change')); })()`);
+        await press(page, 'save');
+      });
+      await press(page, 'tests');
+      await does(far, 'picture: a test picture', [['pattern', 2]], () => press(page, 'HDR10'));
+      far.tell('pic', 3, pic({v: 3, pattern: 2}));
+      check(await reads(page, '.group.on', 'A light far out'), 'picture: which one is on');
+      await does(far, 'picture: and its end', [['pattern', 0]], () => press(page, 'test.end'));
+      // an SDR film: what there is for it in sight, with nothing else to open, and a sharpness, that is only of the profiles
+      const mine = all[137], seen = `[...document.querySelectorAll('main .set')].filter(s => s.checkVisibility()).map(s => s.dataset.id.slice(12))`;
+      const OF_SDR = ['hadeschromaedges', 'hadesdeband', 'hadessharpness'];
+      gives(far, '137', {...mine, film: {w: 1920, h: 1080, r: 25000, s: 0, f: 'sdr'}, controls: mine.controls.map(c => ({...c, here: OF_SDR.includes(c.id.slice(12))}))});
+      far.tell('pic', 3, pic({v: 4, try: {}, profile: -1, name: '', route: 'asis'}));
+      await press(page, 'look');
+      check(await page.until(`${seen}.join() === '${OF_SDR.join()}'`, 5000), `picture: what an SDR film has: ${await page.run(seen)}`);
+      check(!await page.run(`document.querySelector('main').innerText.includes(${JSON.stringify(T['look.asis'])})`), 'picture: and nothing about a TV that fits its light');
+      await does(far, 'picture: its sharpness is tried', o => same(o.at(-1), ['try', 'videoscreen.hadessharpness', '20']), () =>
+        slide(page, '[data-id="videoscreen.hadessharpness"] input', 20));
+      far.tell('pic', 3, pic({v: 5, try: {'videoscreen.hadessharpness': 20}, profile: -1, name: '', route: 'asis'}));
+      await press(page, 'save');
+      check(await reads(page, '.sheet .cap', text('save.all.not', {name: 'Sharpness'})) && !await page.run(`document.querySelector('.sheet').innerText.includes('${T['save.all.why']}')`),
+        'picture: it is kept in a profile, and not for every film');
+      await page.key('Escape');
+      await press(page, 'rules');
+      await press(page, 'rule.add');
+      check(await page.until(`document.querySelector('.sheet [aria-label="${T['rule.format']}"]')?.value === 'sdr' && !document.querySelector('.sheet [aria-label="${T['rule.peak']}"]').checkVisibility()`),
+        'picture: a line for SDR does not ask for a light that it does not say');
+      await does(far, 'picture: a line for SDR', o => o.length === 1 && same(JSON.parse(o[0][2]), {n: 'SDR', f: 'sdr', d: 'any', s: {'videoscreen.hadessharpness': 20}}), () => press(page, 'save'));
+      // HDR that goes as it is: the light is of the TV
+      gives(far, '137', {...mine, film: {...mine.film, f: 'hdr10'}, controls: mine.controls.map(c => ({...c, here: c.id.endsWith('hadeschromaedges')}))});
+      far.tell('pic', 3, pic({v: 6, try: {}, profile: -1, name: '', route: 'asis'}));
+      await press(page, 'look');
+      check(await reads(page, '.note', T['look.asis']), 'picture: HDR that the TV fits is said');
+      return [page];
+    },
+
+    async signal(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      film(far);
+      const all = await house(far, browser);
+      await section(page, 'picture');
+      await press(page, 'signal');
+      check(await reads(page, '.note', 'Dolby Vision, as your TV expects it') && await page.run(`document.querySelectorAll('.three dd').length > 15`), 'signal: link by link');
+      const facts = {...all[142].facts, 'sum.head': 'hdr10', 'sum.code': 'dv_not_native', 'fix.setting': 'videoscreen.hadesdvnative', 'fix.name': 'Native Dolby Vision output'};
+      // why it is not Dolby Vision: the screen does not take it, or this output cannot send it (they are not the same)
+      for (const [why, whose, not] of [['nodv', 'signal.screen', 'signal.output'], ['frl', 'signal.output', 'signal.screen'], ['settings', 'signal.setting', 'signal.screen']]) {
+        gives(far, '142', {...all[142], facts: {...facts, 'dv.reason': why}});
+        check(await reads(page, '.note .small', T[whose], 5000) && !await page.run(`document.querySelector('.sheet').innerText.includes(${JSON.stringify(T[not])})`),
+          `signal: ${why} is ${whose}`);
+      }
+      check(await reads(page, '.note', T['f.dv.settings']), 'signal: in the words of the TV');
+      await press(page, 'signal.raw');
+      check(await page.until(`document.querySelector('.log').textContent.includes('dv.reason: settings') && document.querySelector('.log').textContent.includes('00ffffff')`),
+        'signal: as it is told');
+      await press(page, 'signal.plain');
+      await press(page, 'signal.fix', {name: 'Native Dolby Vision output'});
+      check(await page.until(`document.querySelector('.set.found')?.dataset.id === 'videoscreen.hadesdvnative'`), 'signal: and it goes to what changes it');
+      return [page];
+    },
+
+    async sound(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      film(far);
+      const all = await house(far, browser);
+      await section(page, 'sound');
+      check(await reads(page, '.lead', T['sound.here']), 'sound: what happens to it');
+      await does(far, 'sound: lips, five thousandths at a time', [['audiodelay', 5], ['audiodelay', 10], ['audiodelay', 0]], async () => {
+        for (const what of ['lips.more', 'lips.more', 'delay.zero']) {
+          await press(page, what);
+          await sleep(100);
+        }
+      });
+      check(await page.until(`document.querySelectorAll('.pills button').length > 4`), 'sound: the bands of Kodi');
+      const curve = [{n: 'FL FR', curve: Array(97).fill(1)}, {n: 'FC', curve: Array(97).fill(0)}];
+      gives(far, '146', {lowered: 2, changes: true, speakers: curve});
+      const kept = o => o.filter(q => q[0] === 'equalizerin' && q[1] === 'put');
+      await does(far, 'sound: a band under a finger', o => kept(o).length === 1 && o.some(q => q[1] === 'look'), async () => {
+        const box = await page.run(`(() => { const c = [...document.querySelectorAll('.graph canvas')][0]; c.scrollIntoView({block: 'center'}); const r = c.getBoundingClientRect();
+          return [r.left, r.top, r.width, r.height]; })()`), [x, y, w, h] = box;
+        // the band of 2100 Hz, that goes up 2 dB: up some more
+        const at = [x + Math.log(2100 / 20) / Math.log(1000) * w, y + h / 2 - 2 / 15 * (h / 2 - 10)];
+        await page.drag([at], [[at[0] + 20, at[1] - 30]], {ms: 30});
+      }, 900);
+      check(await page.run(`document.querySelectorAll('.pills')[1].querySelector('[aria-pressed=true]').textContent`) !== '2.1 kHz', 'sound: and it is in another place');
+      await does(far, 'sound: off and back', [['equalizeron', 0], ['equalizerundo']], async () => {
+        await press(page, 'equalizer');
+        await sleep(100);
+        await press(page, 'eq.undo');
+      });
+      // an output has one of its own: said by its name, and given up only after a question
+      const mine = all[144], other = more => {
+        gives(far, '144', {...mine, ...more});
+        far.tell('sound', 3, {...told(0).find(p => p[0] === 'sound')[2], v: ++turn});
+      };
+      let turn = 10;
+      check(!await page.run(`[...document.querySelectorAll('main .row')].some(r => r.checkVisibility() && r.innerText.includes(${JSON.stringify(T['eq.back'])}))`),
+        'sound: nothing to go back to');
+      await does(far, 'sound: one apart for this output', [['equalizerown', 'own', 'LG TV SSCR2']], () => press(page, 'eq.own', {name: 'LG TV SSCR2'}));
+      other({own: true, others: true});
+      check(await reads(page, 'h2', text('eq.of', {name: 'LG TV SSCR2'})), 'sound: whose equalizer it is');
+      check(!await page.run(`[...document.querySelectorAll('main .row')].some(r => r.checkVisibility() && r.innerText.includes('separate equalizer'))`), 'sound: and it has one already');
+      await does(far, 'sound: asked before it is given up', [], () => press(page, 'eq.back'));
+      await does(far, 'sound: and given up', [['equalizerown', 'general', 'LG TV SSCR2']], () => press(page, 'eq.back.yes'));
+      other({own: false, others: true});
+      check(await reads(page, 'h2', T['eq.general']), 'sound: the general one, where another output has its own');
+      other({own: false, others: false, place: undefined});
+      check(await page.until(`![...document.querySelectorAll('main .row')].some(r => r.checkVisibility() && r.innerText.includes('separate equalizer'))`),
+        'sound: an output that cannot be told apart is offered none');
+      other({});
+      check(await reads(page, 'h2', T.equalizer), 'sound: the only one there is');
+      check(await reads(page, '.cap', T['spk.busy']) && await page.run(`document.querySelector('.spk').disabled`), 'sound: the speakers are not tried over a film');
+      idle(far);
+      await does(far, 'sound: one speaker', [['speaker', 2]], () => press(page, `.spk[aria-label="${T['spk.fc']}"]`));
+      far.tell('sound', 3, {...told(0).find(p => p[0] === 'sound')[2], speaks: 2});
+      check(await reads(page, '.cap', text('spk.now', {name: T['spk.fc']})), 'sound: which one speaks');
+      film(far);
+      far.tell('sound', 3, {...told(0).find(p => p[0] === 'sound')[2], v: 2, asis: true});
+      check(await reads(page, '.lead', T['sound.asis']) && await page.until(`document.querySelectorAll('main [inert]').length === 2`), 'sound: what rests while it goes untouched');
+      return [page];
+    },
+
+    async pc(far, browser) {
+      const page = await enters(far, await browser.page(), 4);
+      film(far);
+      await house(far, browser);
+      await section(page, 'pc');
+      check(await page.until(`document.querySelector('main h1').textContent === '${T['pc.fine']}'`) && await reads(page, '.odd', T['pc.wifi.weak']), 'pc: it is fine, and what is worth a look');
+      check(await reads(page, '.h2r .num', '3 of 6'), 'pc: what it knows of the first steps');
+      await does(far, 'pc: a report', [['report']], async () => {
+        await press(page, 'report.make');
+        await press(page, '.sheet .btn.on');
+      });
+      far.tell('pc', 4, {report: {state: 'making', since: 1}, update: {state: 'current'}});
+      check(await page.until(`document.querySelector('.sheet progress')`), 'pc: it is being made');
+      far.file('part', Buffer.alloc(300000, 'PK.. '));
+      far.kodi('give 163 data @FAR/part');
+      far.tell('pc', 4, {report: {state: 'ready', files: 21, bytes: 1500000, part: 1 << 20, name: 'hades-report.zip'}, update: {state: 'current'}});
+      await page.run(`window.kept = []; URL.createObjectURL = b => (kept.push(b.size), 'blob:none'); HTMLAnchorElement.prototype.click = function() { kept.push(this.download); }`);
+      await does(far, 'pc: brought in pieces', o => same(o.filter(q => q[0] === 'reportpart'), [['reportpart', 0], ['reportpart', 1]]), () => press(page, 'report.keep'), 1500);
+      check(same(await page.run('kept'), [600000, 'hades-report.zip']), `pc: and kept here: ${await page.run('JSON.stringify(kept)')}`);
+      await page.key('Escape');
+      await press(page, 'log');
+      check(await page.until(`document.querySelectorAll('.log mark').length === 4`), 'pc: the log');
+      await page.run(`(() => { const i = document.querySelector('.sheet input'); i.value = 'repository'; i.dispatchEvent(new Event('input')); })()`);
+      check(await page.until(`document.querySelectorAll('.log mark').length === 1`) && await reads(page, '.sheet .cap', 'Taken out before it left the PC: addresses: 1'), 'pc: a word in it, and what was taken out');
+      await page.key('Escape');
+      far.kodi('comes 165 question');
+      await far.sure();
+      await does(far, 'pc: a phone that may do more', [['phonelevel', 'bb22', '4']], async () => {
+        await press(page, 'Ana’s phone');
+        await press(page, 'level.administer');
+      });
+      check(await says(page, 'ask.tv'), 'pc: it is asked at the TV');
+      await page.key('Escape');
+      await does(far, 'pc: a phone out, asked twice', [['phoneout', 'cc33', '']], async () => {
+        await press(page, 'iPad, Safari');
+        await press(page, 'phone.out');
+        await press(page, 'phone.out.yes');
+      });
+      await page.key('Escape');
+      await does(far, 'pc: a picture that every screen shows', [['safe']], async () => {
+        await press(page, 'safe');
+        await press(page, 'safe.yes');
+      });
+      await does(far, 'pc: Windows, only this once', [['restart', 2]], async () => {
+        await press(page, 'power.all');
+        await press(page, 'power.windows');
+        await press(page, 'power.windows');
+      });
+      far.kodi('comes 185 question');
+      await far.sure();
+      await does(far, 'pc: a key for home automation', [['keyadd', '{"name":"Lights","may":["play","pause"]}']], async () => {
+        await press(page, 'programs');
+        await press(page, 'program.add');
+        await page.run(`document.querySelector('.sheet input').value = 'Lights'`);
+        await press(page, 'may.play');
+        await press(page, 'may.pause');
+        await press(page, 'program.make');
+      });
+      await press(page, 'Living room lights');
+      const line = await page.text('.log.short');
+      check(line.includes('k1 $(date +%s)') && line.includes('hexkey:5f5f') && line.includes('/a'), 'pc: the line of a key');
+      await page.key('Escape');
+      // another Hades of the house: only an address of the house
+      for (const [at, good] of [['evil.example.org', false], ['8.8.8.8', false], ['javascript:alert(1)', false], ['192.168.1.30', true]]) {
+        await press(page, 'homes');
+        await page.run(`document.querySelectorAll('.sheet input')[1].value = ${JSON.stringify(at)}`);
+        await press(page, 'homes.add');
+        await sleep(150);
+        check(await page.run(`(localStorage.getItem('hades-web-homes') || '').includes(${JSON.stringify(at)})`) === good, `pc: ${at} is ${good ? '' : 'not '}one of the house`);
+        await page.key('Escape');
+      }
+      return [page];
+    },
+
+    async settings(far, browser) {
+      const page = await enters(far, await browser.page(), 4);
+      film(far);
+      const all = await house(far, browser);
+      await section(page, 'pc');
+      await press(page, 'settings');
+      check(await page.until(`document.querySelectorAll('main .row').length === 9`), 'settings: the parts that Kodi tells');
+      await press(page, 'Dolby Vision');
+      check(await page.until(`document.querySelectorAll('.set').length === 7 && document.querySelector('main h1').textContent === 'Dolby Vision'`), 'settings: those of one');
+      const ID = 'videoscreen.hadesdvhdr10peak', one = () => page.run(`document.querySelector('[data-id="${ID}"]').dataset.changed`);
+      check(await one() === 'yes', 'settings: one that is not as it comes');
+      await does(far, 'settings: back to how it comes', [['settingnormal', ID, '']], () => press(page, 'set.normal', {value: '1,000 cd/m2'}));
+      // one that the TV tries by itself: it is said where to look
+      check(await reads(page, '[data-id="videoscreen.hadesdv1080"] .from', T['set.tv']), 'settings: one that the TV asks about');
+      await does(far, 'settings: and turned on', [['settingto', 'videoscreen.hadesdv1080', 'true']], () => press(page, '[data-id="videoscreen.hadesdv1080"] .row'));
+      check(await says(page, 'set.tv.now'), 'settings: the TV has it now');
+      const changed = JSON.parse(JSON.stringify(all['80.system.dolbyvision']));
+      changed.groups[1].s[0].v = '1000';
+      // (a new one that nobody wrote here: it is Kodi's, and it is there)
+      changed.groups[0].s.push({id: 'videoscreen.hadesnew', n: 'Something new', h: '', l: 3, v: 'b', d: 'a', k: 'pick', o: [['a', 'One way'], ['b', 'Another way']]},
+        {id: 'videoscreen.hadeshard', n: 'Something hard', h: '', l: 4, v: 'false', d: 'false', k: 'bool'});
+      gives(far, '80.system.dolbyvision', changed);
+      far.tell('set', 3, {n: 2, back: true, again: true});
+      check(await reads(page, '.set b', 'Something new') && await one() === undefined, 'settings: what changed on the TV is here at once, and what is new too');
+      check(!await reads(page, '.set b', 'Something hard', 300), 'settings: those of a higher level are not in sight');
+      await press(page, 'set.more', {n: 1});
+      check(await reads(page, '.set b', 'Something hard'), 'settings: until they are asked for');
+      await does(far, 'settings: another value', [['settingto', 'videoscreen.hadesnew', 'a']], async () => {
+        await press(page, 'Something new');
+        await press(page, 'One way');
+      });
+      await does(far, 'settings: undone and done again', [['step', -1], ['step', 1]], async () => {
+        await press(page, 'undo');
+        await sleep(100);
+        await press(page, 'redo');
+      });
+      // one that may leave the screen black: Kodi counts
+      far.kodi('comes 81 done');
+      await far.sure();
+      const until = 14000;
+      await does(far, 'settings: one that may leave the screen black', [['settingto', 'videoscreen.hadesdvnative', 'false']], () => press(page, 'Native Dolby Vision output'));
+      far.kodi(`tell set 3 {"n":3,"trial":{"id":"videoscreen.hadesdvnative","n":"Native Dolby Vision output","until":@IN${until}}}`);
+      check(await page.until(`document.querySelector('.trial')`) && await page.run(`document.querySelector('.trial .num').textContent`) >= '12', 'settings: does it look right?');
+      await page.shot(join(pictures, '390-trial.png'));
+      await sleep(1200);
+      check(+await page.run(`document.querySelector('.trial .num').textContent`) <= 13, 'settings: the seconds that are left');
+      await does(far, 'settings: yes', [['settingkeep', 1]], () => press(page, 'trial.keep'));
+      far.tell('set', 3, {n: 4});
+      check(await page.until(`!document.querySelector('.trial')`), 'settings: and it goes');
+      // found as somebody would say it
+      await press(page, 'find.setting');
+      await page.type('shadows');
+      check(await reads(page, '.sheet .row', 'Lift the black'), 'settings: found by what people call it');
+      await page.key('Enter');
+      check(await page.until(`document.querySelector('.set.found')?.dataset.id === 'videoscreen.hadesdvblacklift'`), 'settings: and it goes to it');
+      far.kodi('comes 81 not');
+      await far.sure();
+      await slide(page, '[data-id="videoscreen.hadesdvblacklift"] input', 5);
+      check(await says(page, 'set.not'), 'settings: what cannot be is said');
+      return [page];
+    },
+
+    async tuning(far, browser) {
+      const page = await enters(far, await browser.page(DESK), 4);
+      film(far);
+      await house(far, browser);
+      await section(page, 'tuning', '.st-body');
+      check(await page.until(`document.querySelector('.screen:not([data-empty])') && document.querySelectorAll('.stats dd').length === 3`), 'tuning: everything in sight');
+      check(await page.run(`document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth`), 'tuning: in one screen');
+      // only the keys: every control is reached, and none keeps the focus
+      const names = new Set();
+      for (let i = 0; i < 70; ++i) {
+        await page.key('Tab');
+        names.add(await page.run(`(() => { const e = document.activeElement; return e === document.body ? '' : (e.ariaLabel || e.getAttribute('aria-labelledby') || e.innerText || e.id || e.type || '').trim(); })()`));
+      }
+      for (const what of ['undo', 'look.hold.short', 'projector', 'signal', 'meter.freeze', 'meter.window', 'tuning.b', 'save', 'tuning.colour', 'screen.cut'])
+        check([...names].some(n => n.startsWith(T[what] || what)), `tuning: with the keys: ${T[what] || what}`);
+      await does(far, 'tuning: the original, with a key', [['original', 1], ['original', 0]], async () => {
+        await page.run(`document.querySelector('.hold').focus()`);
+        await page.ask('Input.dispatchKeyEvent', {type: 'keyDown', key: ' ', text: ' ', windowsVirtualKeyCode: 32});
+        await sleep(150);
+        await page.ask('Input.dispatchKeyEvent', {type: 'keyUp', key: ' ', windowsVirtualKeyCode: 32});
+      });
+      await does(far, 'tuning: the other try', [['tryside', 1]], () => press(page, 'tuning.b'));
+      await does(far, 'tuning: a moment of the film', o => o.length === 1 && o[0][0] === 'seekto' && Math.abs(o[0][1] - 3774) < 60, async () =>
+        page.click('.st-film canvas'));
+      await page.key('k', {modifiers: 2});
+      check(await page.until(`document.activeElement?.matches('.sheet input[type=search]')`), 'tuning: Ctrl and K');
+      await page.type('voices');
+      check(await reads(page, '.sheet .row', 'Dynamic range compression'), 'tuning: and it finds');
+      await page.key('Escape');
+      check(await page.until(`!document.querySelector('.sheet')`), 'tuning: Escape');
+      await press(page, 'tuning.colour');
+      check(await page.until(`document.querySelector('.st-in .set')`), 'tuning: the settings beside it');
+      return [page];
+    },
+
+    /** Every section holds what it says: the four languages and a longer one from the right, on a phone, lying down, a tablet and a computer */
+    async fits(far, browser) {
+      const codes = readdirSync(join(tree, 'lang')).filter(f => f !== 'index.json').map(f => f.slice(0, -5));
+      const most = await longer(far), page = await enters(far, await browser.page(), 4);
+      film(far);
+      await house(far, browser);
+      const PLACES = [['library'], ...['look', 'meters', 'rules', 'tests'].map(w => ['picture', w]), ['sound'], ['pc'], ['settings', 'dolbyvision'], ['tuning']];
+      for (const [width, height, touch] of [[360, 640, true], [844, 390, true], [820, 1180, true], [1440, 900, false]]) {
+        await page.size(width, height, touch, touch ? 2 : 1);
+        for (const code of [...codes, 'he_il']) {
+          await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
+          await page.go(URL_);
+          await phase(page, 'in');
+          const said = code === 'he_il' ? most : words(code);
+          for (const [id, part] of PLACES) {
+            if (id === 'tuning' && width < 1180)
+              continue;
+            const what = `fits: ${width} x ${height}, ${code}, ${id} ${part || ''}`;
+            await section(page, id === 'settings' ? 'pc' : id, id === 'tuning' ? '.st-body' : '*');
+            for (const key of id === 'settings' ? ['settings', 'Dolby Vision'] : part ? [part] : [])
+              check(await click(page, key, said), `${what}: ${key}`);
+            await sleep(450);
+            const out = await page.run(LAYOUT);
+            check(out.length === 0, `${what}: ${out.join('; ')}`);
+            if (code === 'he_il' || (code === 'es_es' && width === 844))
+              await page.shot(join(pictures, `${width}-fits-${id}${part ? `-${part}` : ''}-${code}.png`), {whole: id !== 'tuning' && width !== 844});
+          }
+        }
+      }
+      return [page];
+    },
+
+    /** A film in pause: nothing of the page is touched when nothing is new. A phone spends no battery, and a reader does not read again */
+    async quiet(far, browser) {
+      const pages = [];
+      for (const size of [{}, DESK]) {
+        const page = await enters(far, await browser.page(size), 4);
+        film(far);
+        await house(far, browser);
+        far.tell('now', 1, {s: 'pause', title: 'First light', more: '2025', kind: 'video', t: 4679760, at: 0, speed: 0, d: 7548000, seek: true, chapters: 6, chapter: 4, cover: 'a1'});
+        for (const [id, sub] of [['now'], ['remote'], ['library'], ['picture'], ['picture', 'meters'], ['picture', 'rules'], ['picture', 'tests'], ['sound'], ['pc'], ...size.width ? [['tuning']] : []]) {
+          await section(page, id, '*');
+          if (sub)
+            await press(page, sub);
+          await sleep(2500);
+          const touched = await page.run(`new Promise(done => {
+            const all = new Map(), look = new MutationObserver(some => some.forEach(m => {
+              const what = m.type + ' ' + (m.attributeName || '') + ' ' + (m.target.className || m.target.nodeName || m.target.data);
+              // (of a film in pause, the hour at which it ends goes on: it is said once a minute)
+              if (m.type !== 'childList' || !/ends at/.test(m.target.textContent))
+                all.set(what, (all.get(what) || 0) + 1);
+            }));
+            look.observe(document.documentElement, {subtree: true, childList: true, attributes: true, characterData: true});
+            setTimeout(() => { look.disconnect(); done([...all].map(([what, n]) => what + ' x' + n)); }, 5000);
+          })`);
+          check(touched.length === 0, `quiet: ${size.width || 390} ${id} ${sub || ''}: ${touched.slice(0, 4).join('; ')}`);
+        }
+        // (and with nothing on, nobody asks for a picture that is not there)
+        far.tell('now', 1, {s: 'none'});
+        for (const [id, sub] of [['picture', 'look'], ['picture', 'meters'], ...size.width ? [['tuning']] : []]) {
+          await section(page, id, '*');
+          if (sub)
+            await press(page, sub);
+          await sleep(1500);
+          const asked = await page.run(`import('/channel.js').then(({Channel}) => new Promise(done => {
+            const all = [], order = Channel.prototype.order;
+            Channel.prototype.order = function(...what) {
+              all.push(JSON.stringify(what));
+              return order.apply(this, what);
+            };
+            setTimeout(() => { Channel.prototype.order = order; done(all); }, 3000);
+          }))`);
+          check(asked.length === 0, `quiet: ${size.width || 390} ${id} ${sub || ''}, nothing on: asked for ${asked.join(' ')}`);
+        }
+        pages.push(page);
+      }
+      return pages;
+    },
+
+    /** A file of the page that does not come: it is asked for again; and if it does not either, that is what is said */
+    async missing(far, browser) {
+      const page = await enters(far, await browser.page(), 3), block = (...urls) => page.ask('Network.setBlockedURLs', {urls});
+      film(far);
+      await house(far, browser);
+      // (what the browser keeps would come without asking: nothing is kept here)
+      await page.ask('Network.setCacheDisabled', {cacheDisabled: true});
+      const comes = () => page.until(`document.querySelector('#app.in main')`, 9000), again = () => page.until(`sessionStorage.getItem('hades-web-again') === '1'`);
+      await block('*/sound.js');
+      await section(page, 'sound', '*');
+      await sleep(200);
+      await block();
+      check(await page.until(`document.querySelector('main.sound h1')?.textContent === '${T.sound}' || document.querySelector('main h1')?.textContent === '${T['part.no']}'`, 4000), 'missing: a section');
+      await block('*/now.js');
+      await page.go(URL_);
+      check(await again(), 'missing: a file of the page');
+      await block();
+      check(await comes(), 'missing: once, and the page comes by itself');
+      await block('*/now.js');
+      await page.go(URL_);
+      check(await page.until(`document.querySelector('#app.failed .old')?.checkVisibility() && document.querySelector('.old').textContent === '${T['load.no']}'`, 9000),
+        `missing: twice, and it says what it is: ${await page.text('.old')}`);
+      check(!(await page.run(`document.body.innerText`)).includes('newer browser'), 'missing: and not that the browser is old');
+      await page.shot(join(pictures, '390-missing.png'));
+      await block();
+      await click(page, 'retry');
+      check(await comes(), 'missing: and it is tried again when one says so');
+      page.errors.length = 0;
+      return [page];
+    },
+  };
+
+  // [the scenario, the file, what is there once, what is put, what has to fail]
+  const MUTANTS = {
+    'proposes-all': ['proposes', 'library.js', `const guest = level() < 2, big =`, `const guest = false, big =`, /nothing else can be done with it/],
+    'next-unsaid': ['proposes', 'library.js', `busy: () => t('lib.enough')`, `busy: () => ''`, /proposes: too many/],
+    'one-press-off': ['film', 'tracks.js', `const ask = (name, text, yes, op, n) => () => sure(name, text, yes, async () => {`,
+      `const ask = (name, text, yes, op, n) => () => (async f => f())(async () => {`, /not with one press/],
+    'windows-for-all': ['film', 'tracks.js', `admin && can.windows`, `can.windows`, /what only an administrator may/],
+    'lips-by-tenths': ['sound', 'tracks.js', `by = which === 'audio' ? 5 : 100`, `by = 100`, /lips, five thousandths/],
+    'original-stays': ['picture', 'look.js', `node.classList.remove('held');\n    order('original', 0);`, `node.classList.remove('held');`,
+      /the original while it is held/],
+    'curve-kept-each': ['sound', 'sound.js', `setTimeout(keep, done ? 0 : 500)`, `keep()`, /a band under a finger/],
+    'curve-unasked': ['sound', 'sound.js', `    paint();\n    draw();`, `    paint();`, /a band under a finger/],
+    'phone-out-at-once': ['pc', 'pc.js', `run: () => sure(t('phone.out'), t('phone.out.why', {name: one.name}), t('phone.out.yes'),`,
+      `run: () => ((a, b, c, f) => f())(0, 0, 0,`, /there is a button: phone\.out\.yes/],
+    'any-house': ['pc', 'homes.js', `return near ?`, `return host ?`, /(evil\.example\.org|8\.8\.8\.8) is not one of the house/],
+    'whose-fault': ['signal', 'signal.js', `whose: reason ? whose(reason) : ''`, `whose: reason ? whose('nodv') : ''`, /signal: (frl|settings) is/],
+    'comes-unsaid': ['settings', 'setting.js', `const changed = !same(told.v, told.d);`, `const changed = false;`, /one that is not as it comes/],
+    'trial-by-page': ['settings', 'trial.js', `state.set?.trial || mine).until`, `state.set?.trial || mine).until + 60000`, /the seconds that are left/],
+    'trial-stays': ['settings', 'trial.js', `node?.remove();\n    return node = null;`, `return node;`, /settings: and it goes$/],
+    'keys-lost': ['tuning', 'page.js', `e.key.toLowerCase() === 'k'`, `e.key.toLowerCase() === 'q'`, /tuning: Ctrl and K/],
+    'painted-again': ['quiet', 'dom.js', `if (node.textContent !== value)`, `if (true)`, /quiet: /],
+    'asks-for-nothing': ['quiet', 'meters.js', `if (state.now?.s === 'none') {\n      length = 0;`, `if (false) {\n      length = 0;`, /nothing on: asked for/],
+    'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],
+  };
+  return {SCENARIOS, MUTANTS, house, section};
+}

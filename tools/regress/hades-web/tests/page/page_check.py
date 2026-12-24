@@ -3,7 +3,8 @@
 #
 # The files of the page for a phone, read and not run: its texts are whole in every language, the page asks for no text
 # that there is not, and nothing in it would be refused by its own policy, makes a page out of a text, or goes anywhere
-# else. usage: page_check.py <page folder>
+# else. With the source of Kodi: what the page may ask for is what Kodi takes, one by one (Orders.h).
+# usage: page_check.py <page folder> [<the source of Kodi>]
 import json
 import os
 import re
@@ -67,13 +68,21 @@ check(len(asked) > 60, 'texts: what the page asks for')
 for key in sorted(asked):
     check(key in english, 'texts: the page asks for %s, and there is none' % key)
 for key in english:
-    check(key in named or key.startswith('level.'), 'texts: nobody asks for %s' % key)
+    # (level.*: by the permission of the phone; f.*: by a code of the player, that signal_words.py goes through one by one;
+    # and *.pc: the same on a computer, where it is said otherwise)
+    check((key[:-3] if key.endswith('.pc') and key[:-3] in english else key) in named or key.startswith(('level.', 'f.')),
+          'texts: nobody asks for %s' % key)
 for level in ('guest', 'remote', 'picture', 'administer'):
     check('level.' + level in english, 'texts: the permission ' + level)
 
 # ---- what its own policy would refuse, what makes a page of a text, and what goes elsewhere
 html = read('index.html')
 check(not re.search(r'<style|<script(?![^>]*\ssrc=)|\sstyle=|\son\w+=|javascript:', html), 'policy: something inline in index.html')
+# (all that page.js needs is asked for at once: one that is not in the list would come later, one too many for nothing)
+always, ahead = ['page.js'], re.findall(r'<link rel="modulepreload" href="/([^"]+)">', html)
+for name in always:
+    always += [f for f in re.findall(r"^\s*import\b[^;(]*?'\./([^']+)'", scripts.get(name, ''), re.M) if f not in always]
+check(sorted(ahead) == sorted(always), 'files: asked for at once, and what is always needed: %s' % sorted(set(ahead) ^ set(always)))
 for name, text in scripts.items():
     bare = re.sub(r'(?m)^\s*//.*$', '', text)
     for bad in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function', 'srcdoc', "'style'", '"style"',
@@ -89,17 +98,34 @@ for name in ('index.html', 'page.css', 'mark.svg'):
     for address in re.findall(r"(?:https?:)?//[^'\"\s)]+", re.sub(r'<!--.*?-->|/\*.*?\*/', '', read(name), flags=re.S)):
         check(address == 'http://www.w3.org/2000/svg', 'elsewhere: %s in %s' % (address, name))
 for file in re.findall(r'(?:src|href)="/([^"]+)"', html) + re.findall(r'url\(/([^)]+)\)', read('page.css')):
-    check(file in files or file == 'jost.ttf', 'files: the page asks for %s' % file)
+    check(file in files or file in ('jost.ttf', 'noble.js'), 'files: the page asks for %s' % file)
 for name in files:
     check(name == 'lang' or re.fullmatch(r'[a-z0-9_@.-]+\.(html|css|js|svg|json|ttf|md|txt)', name), 'files: the porter does not give %s' % name)
 
 # ---- left and right belong to the start and the end of a line, but in what does not turn with it
 css = re.sub(r'/\*.*?\*/', '', read('page.css'), flags=re.S)
-TURNS_NOT = r'\.(ecl|huge|track|bead|tip|trans|hub|sun|volk|vols|ring|bar|disc)\b|\.dark \.btn|\.bare|#say|\.lost|\.hero:after|@|:root'
+TURNS_NOT = r'\.(ecl|huge|track|bead|tip|trans|hub|sun|volk|vols|ring|bar|disc|tag|cut|room|spk|log)\b|\.dark \.btn|\.bare|#say|\.lost|\.hero:after|@|:root'
 for rule in re.findall(r'([^{}]+)\{([^{}]*)\}', css):
     if re.search(r'(^|;|\s)(left|right|margin-left|margin-right|padding-left|padding-right|text-align:(left|right))\s*:', rule[1]) or \
             re.search(r'text-align:(left|right)', rule[1]):
         check(re.search(TURNS_NOT, rule[0]), 'sides: %s does not turn with the language' % rule[0].strip())
+
+# ---- the orders: the numbers and what goes with each, as Kodi has them
+if len(sys.argv) > 2:
+    with open(os.path.join(sys.argv[2], 'xbmc/network/hadesweb/Orders.h'), encoding='utf-8') as f:
+        orders = f.read()
+    numbers = {n: int(v) for n, v in re.findall(r'(?m)^  ([A-Z_]+) = (\d+),', orders)}
+    kinds = {'NONE': None, 'NUMBER': 'number', 'WORDS': 'text', 'NAMED': 'named', 'PIECE': 'piece'}
+    theirs = {numbers[op]: kinds[arg] for op, arg in re.findall(r'Rule\{Op::(\w+), Level::\w+, Arg::(\w+),', orders)}
+    ours = {int(n): kind or None for _, n, kind in re.findall(r"(\w+): \[(\d+)(?:, (?:'(\w+)'|null))?", re.search(
+        r'export const OPS = \{(.*?)\n\};', scripts['channel.js'], re.S)[1])}
+    check(len(theirs) > 80, 'orders: the table of Kodi')
+    for n in sorted(set(theirs) | set(ours)):
+        check(n in theirs and n in ours and theirs[n] == ours[n], 'orders: %d is %s in Kodi and %s here' % (n, theirs.get(n, 'nothing'),
+                                                                                                            ours.get(n, 'nothing')))
+    asked = set(re.findall(r"\b(?:act|order|pull|send)\('(\w+)'", code)) | set(re.findall(r"\b(?:act|order|pull|send)\([^()]*\? '(\w+)' : '\w+'", code))
+    names = set(re.findall(r"(\w+): \[\d+", re.search(r'export const OPS = \{(.*?)\n\};', scripts['channel.js'], re.S)[1]))
+    check(not asked - names, 'orders: the page asks for %s, that is no order' % sorted(asked - names))
 
 print('%s: %d failed of %d checks' % ('FAILED' if failed else 'PASSED', failed, checks))
 sys.exit(1 if failed else 0)
