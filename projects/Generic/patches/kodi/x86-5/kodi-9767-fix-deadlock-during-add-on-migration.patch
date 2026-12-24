@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stephan Sundermann <stephansundermann@gmail.com>
+Date: Mon, 21 Dec 2026 07:57:07 +0100
+Subject: [PATCH] [addons][skin] Fix deadlock during add-on migration
+
+During startup the main thread waits for add-on migration to finish.
+If a skin is updated, its post-install hook sends a synchronous LoadSkin
+message back to the waiting thread.
+
+Leave the initial skin load to the main thread after migration. Keep
+reloading the active skin when it is updated at runtime.
+
+(cherry picked from commit 926ec57c7172b217c8c637ddffa87aaf89de2849)
+
+Hades: the same change. Its test is not taken: it goes in a file of
+tests that this branch does not have.
+---
+ xbmc/addons/Skin.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/xbmc/addons/Skin.cpp b/xbmc/addons/Skin.cpp
+index 92517fc13af86f87f92662a5419b841df2519435..070a6a9aa7792e377c7d1b8f560eea64a587d8ee 100644
+--- a/xbmc/addons/Skin.cpp
++++ b/xbmc/addons/Skin.cpp
+@@ -529,6 +529,10 @@ void CSkinInfo::OnPostInstall(bool update, bool modal)
+ {
+   if (CServiceBroker::GetGUI()->GetSkinInfo() == nullptr)
+   {
++    // During migration the main thread is waiting for us and will load the configured skin itself.
++    if (!CServiceBroker::IsServiceManagerUp())
++      return;
++
+     CServiceBroker::GetAppMessenger()->SendMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
+                                                fmt::format("LoadSkin({})", ID()));
+     return;
