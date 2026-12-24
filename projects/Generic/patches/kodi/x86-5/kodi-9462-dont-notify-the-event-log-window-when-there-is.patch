@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 26 Oct 2026 21:27:20 +0000
+Subject: [PATCH] [events] Don't notify the event log window when there is no
+ GUI
+
+Adding an event tells the event log window through the GUI's window
+manager, which crashed where there is no GUI, as in tests. The event is
+still stored.
+
+The video scanner tests no longer turn the event log off to avoid this.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 58d149ea71e330b56703ded6959433814fd2917f)
+---
+ xbmc/events/EventLog.cpp                 | 7 ++++++-
+ xbmc/video/test/TestVideoInfoScanner.cpp | 9 ---------
+ 2 files changed, 6 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/events/EventLog.cpp b/xbmc/events/EventLog.cpp
+index 0760418624347f44f02087914b87a6f12c5b3aed..4f06dcdf092f644a68eae2b5ab1c94b0639ae7e3 100644
+--- a/xbmc/events/EventLog.cpp
++++ b/xbmc/events/EventLog.cpp
+@@ -225,6 +225,11 @@ void CEventLog::ShowFullEventLog(EventLevel level /* = EventLevel::Basic */, boo
+ 
+ void CEventLog::SendMessage(const EventPtr& eventPtr, int message)
+ {
++  // Without a GUI (eg. in tests) there is no event log window to tell
++  auto* gui{CServiceBroker::GetGUI()};
++  if (!gui)
++    return;
++
+   CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, message, 0, XFILE::CEventsDirectory::EventToFileItem(eventPtr));
+-  CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
++  gui->GetWindowManager().SendThreadMessage(msg);
+ }
+diff --git a/xbmc/video/test/TestVideoInfoScanner.cpp b/xbmc/video/test/TestVideoInfoScanner.cpp
+index 65fcd1c22a9b0f6791493374fda1ab945ba505ac..c3adf932cd3fd67febdb9bb795b2f700dacb4e60 100644
+--- a/xbmc/video/test/TestVideoInfoScanner.cpp
++++ b/xbmc/video/test/TestVideoInfoScanner.cpp
+@@ -314,8 +314,6 @@ protected:
+           CSettings::SETTING_VIDEOLIBRARY_SIMILARVIDEOACTION, m_similarVideoAction);
+     if (m_scraperInfo)
+     {
+-      CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
+-          CSettings::SETTING_EVENTLOG_ENABLED, m_eventLog);
+       XFILE::CDirectory::RemoveRecursive(m_scraperInfo->Path());
+       XFILE::CDirectory::RemoveRecursive(ScraperCacheFolder());
+     }
+@@ -469,12 +467,6 @@ protected:
+                         SCRAPER_ID, m_db.GetPathId(m_root))));
+     CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors =
+         true;
+-    // A video with no information found is logged as an event, which is sent to the GUI a test
+-    // doesn't have
+-    m_eventLog = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+-        CSettings::SETTING_EVENTLOG_ENABLED);
+-    CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
+-        CSettings::SETTING_EVENTLOG_ENABLED, false);
+   }
+ 
+   //! Installs the test scraper, as a refresh finds the scraper of a path through the add-on manager
+@@ -662,7 +654,6 @@ protected:
+       CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS)};
+   ADDON::AddonInfoPtr m_scraperInfo;
+   ADDON::AddonType m_scraperType{ADDON::AddonType::SCRAPER_MOVIES};
+-  bool m_eventLog{false};
+   std::string m_otherScraper;
+   std::string m_installedScraper;
+   int m_similarVideoAction{-1};
