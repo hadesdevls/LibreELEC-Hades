@@ -12,7 +12,8 @@
 #   cache read as before is the reference; where the first seek comes at the opening, with the read that races it
 #   on either side, as with the code before: OPENING_RACE). The quick ones (one-*-quick: the next seek at once,
 #   wherever the cache thread is) depend on its timing: their numbers of LIMITS are those of the cache as before.
-# - Several places (many-*): the numbers of LIMITS (the time to play 25 s, the waits, the requests or reads of the
+# - Several places (many-*): the numbers of LIMITS (time to play 25 s, plus an initial 8 s and a seek for
+#   many-smb-4reg-1024, the waits, the requests or reads of the
 #   source and what it sent), each at most what the cache as before gave, and where it did worse by far, well under it.
 # - The *-ff ones read as FFmpeg's demuxer of an MP4 reads over a network protocol: its buffer is made twice the
 #   largest gap between the tracks, up to 16 MiB (ff_configure_buffers_for_index()), so it takes all that the cache
@@ -123,6 +124,9 @@ def same_reads(name, got, want):
 # the seek and drops the rest, and the source goes back for it later (Kodi's own write loop, the same before and now).
 MB = 1e6
 LIMITS = {
+    # 8 s of playback, a seek and another 25 s. Four positions have to stay supplied.
+    'many-smb-4reg-1024': {'wall': 40, 'start': 3, 'stalls': 0, 'seekwait': 3.5,
+                           'requests': 5100, 'link': 670 * MB},
     'one-http-pingpong-quick': {'requests': 4, 'seeks': 8, 'link': 133.3 * MB + 2 * 131072},
     'one-http-mkvopen-quick': {'requests': 4, 'seeks': 6, 'link': 73.8 * MB + 2 * 131072},
     'one-http-tsseek-quick': {'requests': 3, 'seeks': 6, 'link': 146.6 * MB + 2 * 131072},
@@ -204,8 +208,19 @@ def main():
         elif a == '--out':
             out = args.pop(0)
             os.makedirs(out, exist_ok=True)
-    names = subprocess.run([new, 'list'], capture_output=True, text=True).stdout.split()
-    if only:
+        else:
+            sys.exit('unknown network cache option: ' + a)
+    if jobs < 1:
+        sys.exit('invalid worker count')
+    listing = subprocess.run([new, 'list'], capture_output=True, text=True, timeout=30)
+    names = listing.stdout.split()
+    expected = set(GOLDEN) | set(LIMITS)
+    if listing.returncode or not names or len(names) != len(set(names)) or set(names) != expected:
+        sys.exit('invalid scenario list (exit %d, missing %s, extra %s)' %
+                 (listing.returncode, sorted(expected - set(names)), sorted(set(names) - expected)))
+    if only is not None:
+        if not only or len(only) != len(set(only)) or not set(only) <= expected:
+            sys.exit('invalid selection of network cache scenarios')
         names = [n for n in names if n in only]
     results = {}
     lock = threading.Semaphore(jobs)
@@ -238,11 +253,25 @@ def main():
 
     for name in names:
         r = results[name]['new']
-        o = results[name].get('old')
+        o = results[name]['old'] if old else None
         need(r['data'] == 'ok' and r['exit'] == 0 and r.get('timeout', 1) == 0 and r['gaps'] == 0,
              '%s: read whole and right, in time (data %s, exit %s, timeout %s, gaps %d%s)' %
              (name, r['data'], r['exit'], r.get('timeout'), r['gaps'], ', ' + r['error'] if r['error'] else ''))
         turns = [l for l in r['log'] if 'filled by turns' in l]
+        # The status snapshot precedes Close(). The last in-flight seek can finish after it.
+        need(0 <= r.get('fillseeks', -1) <= r.get('sourceseeks', -1) <= r.get('seeks', -1),
+             '%s: refill seeks are part of the source total' % name)
+        if name in GOLDEN:
+            need(r.get('fillseeks') == 0 and r.get('sourceseeks') == r.get('seeks'),
+                 '%s: all seeks after settling came from the reader' % name)
+        if name == 'many-smb-4reg-1024':
+            need(r.get('seekwaits') == 1 and any('to 4 places of the file' in l for l in turns),
+                 '%s: one playback seek and all four places active' % name)
+            need(any('4 zones, 201326592 bytes ahead' in l for l in r['log']),
+                 '%s: four zones with 192 MiB ahead each' % name)
+        if name in ('many-smb-3reg-256', 'many-http-3reg-256', 'many-smb-4reg-1024'):
+            need(0 < r.get('fillseeks', 0) < r.get('sourceseeks', 0),
+                 '%s: both reader and refill seeks counted' % name)
         if name.startswith('one-'):
             need(not turns, '%s: one reader, the turns never begin (%s)' % (name, turns[:1]))
             need(r.get('settled') == 1, '%s: the cache settled before each seek of the user' % name)
@@ -255,6 +284,8 @@ def main():
         for key, most in LIMITS.get(name, {}).items():
             need(r.get(key, 1e18) <= most, '%s: %s %.3f, at most %s' % (name, key, r.get(key, -1), most))
         if o is not None:
+            need(o['data'] == 'ok' and o['exit'] == 0 and o.get('timeout', 1) == 0 and o['gaps'] == 0,
+                 '%s: reference run failed' % name)
             if name.endswith('-quick'):
                 near = len(r['segments']) == len(o['segments']) and all(
                     a[1] == b[1] and abs(a[0] - b[0]) <= 2 * 131072 and abs(a[3] - b[3]) <= 2 * 131072

@@ -82,6 +82,24 @@ need(re.search(r'seekRequested = m_seekEvent\.Wait\(0ms\);\s*(//[^\n]*\n\s*)*'
 need(re.search(r'std::atomic<int64_t> m_maxForward\{0\};', h),
      'm_maxForward, written by the cache thread and read by IoControl(), is no atomic')
 
+# The source also moves between zones without a seek from the reader. Both use the same total.
+move = body(process, 'const auto moveSource =')
+need('m_fillSeeks.fetch_add(1);' in move and 'm_sourceSeeks.fetch_add(' not in move and
+     process.count('m_fillSeeks.fetch_add(') == 1 and process.count('m_sourceSeeks.fetch_add(') == 1 and
+     'm_source->Seek(cacheMaxPos, SEEK_SET);\n        m_sourceSeeks.fetch_add(1);' in process,
+     'reader and cache refill seeks are mixed')
+io = body(cpp, 'int CFileCache::IoControl(')
+need('status->sourceFillSeeks = m_fillSeeks.load();' in io and
+     'status->sourceSeeks = m_sourceSeeks.load() + status->sourceFillSeeks;' in io,
+     'cache status does not include the same refill count in its total')
+watch = body(read('xbmc/cores/VideoPlayer/VideoPlayer.cpp'), 'void CVideoPlayer::WatchBuffering(')
+need('m_buffering.startSeeks = status.sourceSeeks;' in watch and
+     'm_buffering.startFillSeeks = status.sourceFillSeeks;' in watch and
+     'seeks = counted ? status.sourceSeeks - m_buffering.startSeeks : 0;' in watch and
+     'fills = counted ? status.sourceFillSeeks - m_buffering.startFillSeeks : 0;' in watch and
+     re.search(r'for the reader, \{\} to refill cache zones",\s*seeks - fills, fills\)', watch),
+     'log does not distinguish reader and refill seeks during the buffering interval')
+
 if fails:
     print(f'FILECACHE-SRC FAILED ({len(fails)})')
     sys.exit(1)

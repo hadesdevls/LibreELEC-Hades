@@ -9,7 +9,8 @@
  * - The source: HTTP as CCurlFile reads it (a request answers 20 ms later; two connections, the one not read keeps
  *   receiving up to 1 MiB that it throws away when it is asked elsewhere; a skip of up to 32 KiB forward reads through)
  *   or SMB as libsmbclient reads it (each read a round trip of 20 ms; a seek is free), with 12.5 MB/s (100 Mbit/s)
- *   for all it sends. A read gives what it was asked (up to the end of the file), so that the reads and seeks of the
+ *   for all it sends. The four-place scenario models faster SMB reads (0.8 ms plus transfer at
+ *   46 MB/s). A read gives what it was asked (up to the end of the file), so that the reads and seeks of the
  *   source do not depend on the moment.
  * - The file: an MP4 of samples of several tracks, each placed at its time plus a lag of its track (mp4re.py of the
  *   tests of play: a lag of 0 for all is a file interleaved as usual; lags of a few seconds put the places that the
@@ -188,7 +189,13 @@ struct Op
 class NetSource : public IFileCacheSource
 {
 public:
-  NetSource(bool http, int64_t size) : m_http(http), m_size(size) {}
+  NetSource(bool http, int64_t size, double roundTrip, double bytesPerSecond)
+    : m_http(http),
+      m_size(size),
+      m_roundTrip(roundTrip),
+      m_bytesPerSecond(bytesPerSecond)
+  {
+  }
 
   bool Open(const CURL&, unsigned int) override
   {
@@ -239,7 +246,7 @@ public:
     {
       pos = m_pos;
       n = std::max<int64_t>(0, std::min<int64_t>(static_cast<int64_t>(size), m_size - pos));
-      until = now + DELAY + static_cast<double>(n) / LINK_RATE;
+      until = now + m_roundTrip + static_cast<double>(n) / m_bytesPerSecond;
       m_requests++;
       m_link += n;
       m_pos = pos + n;
@@ -427,6 +434,8 @@ private:
 
   const bool m_http;
   const int64_t m_size;
+  const double m_roundTrip;
+  const double m_bytesPerSecond;
   std::mutex m_lock;
   Conn m_conn[2];
   int m_active = 0;
@@ -955,6 +964,8 @@ struct Scenario
   std::vector<Step> steps;
   double limit; // seconds of the run at most
   int64_t ffBuffer = 0; // FFmpeg's buffer for an MP4 read over the network (0: Kodi's of 64 KiB)
+  double smbRoundTrip = DELAY;
+  double smbBytesPerSecond = LINK_RATE;
 };
 
 // the tracks of play's MP4 (mp4re.py): video, and audio; m-3reg has the video twice (half the rate each)
@@ -1043,6 +1054,15 @@ std::vector<Scenario> Scenarios()
   const std::vector<Step> play25 = {play(25)};
   const std::vector<double> inter = {0, 0}, lag5 = {0, 5}, reg3lags = {0, 4, 11}, regions = {0, 60, 120};
   std::vector<Scenario> s;
+  // The report in #51 shows four places and 192 MiB ahead per zone. The track layout
+  // is synthetic. At about 38 Mbit/s the sample needs far less than this source sends.
+  // Play a short stretch, seek to 20 minutes, then play another 25 seconds.
+  const std::vector<TrackSpec> four = {{2.16e6, 1.0 / 24, 0, true},
+                                        {2.16e6, 1.0 / 24, 6, true},
+                                        {352000, 0.032, 12, false},
+                                        {48000, 0.032, 18, false}};
+  s.push_back({"many-smb-4reg-1024", false, 1024, true, four, 7200, false,
+               {play(8), seek(1200), play(25)}, 95, 0, 0.0008, 46e6});
   // one reader
   s.push_back({"one-http-linear", true, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});
   s.push_back({"one-smb-linear", false, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});
@@ -1089,13 +1109,24 @@ std::vector<Scenario> Scenarios()
   return s;
 }
 
+// Build the same workload against older trees for --old. The new binary must
+// also pass the split counter checks in netcache_check.py.
+template<typename Status>
+uint32_t FillSeeks(const Status& status)
+{
+  if constexpr (requires { status.sourceFillSeeks; })
+    return status.sourceFillSeeks;
+  return 0;
+}
+
 int RunScenario(const Scenario& sc)
 {
   const Layout layout = MakeLayout(sc.tracks, sc.duration, sc.moovAtEnd);
   CSettings::MemorySize() = sc.memory;
   CSettings::ReadFactor() = 0;
   CSettings::ChunkSize() = 128 * 1024;
-  auto owned = std::make_unique<NetSource>(sc.http, layout.size);
+  auto owned = std::make_unique<NetSource>(sc.http, layout.size, sc.smbRoundTrip,
+                                           sc.smbBytesPerSecond);
   NetSource& source = *owned;
   const unsigned int flags = READ_TRUNCATED | READ_CACHED | (sc.multiStream ? READ_AUDIO_VIDEO | READ_MULTI_STREAM : 0);
   auto cache = std::make_unique<TestCache>(flags, std::move(owned));
@@ -1123,7 +1154,7 @@ int RunScenario(const Scenario& sc)
   const NetSource::Numbers n = source.Count();
   std::printf("RESULT wall=%.3f start=%.3f played=%.3f stalls=%d stalled=%.3f seekwaits=%zu seekwait=%.3f "
               "requests=%lld link=%lld thrown=%lld bytes=%lld seeks=%lld cachereads=%lld cacheseeks=%lld "
-              "settled=%d sourceseeks=%u timeout=%d\n",
+              "settled=%d sourceseeks=%u fillseeks=%u timeout=%d\n",
               end - begin, player.startWait, player.playedAt > 0 ? player.playedAt - begin : -1.0, player.stalls,
               player.stalled, player.seekWaits.size(),
               [&player]
@@ -1136,7 +1167,8 @@ int RunScenario(const Scenario& sc)
               static_cast<long long>(n.requests), static_cast<long long>(n.link), static_cast<long long>(n.thrown),
               static_cast<long long>(n.bytes), static_cast<long long>(n.seeks),
               static_cast<long long>(player.cacheReads), static_cast<long long>(player.cacheSeeks),
-              player.settledAll ? 1 : 0, status.sourceSeeks, end > begin + sc.limit ? 1 : 0);
+              player.settledAll ? 1 : 0, status.sourceSeeks, FillSeeks(status),
+              end > begin + sc.limit ? 1 : 0);
   // the seeks of the source, each with the reads after it, joined where they follow one another
   const std::vector<Op> ops = source.Ops();
   int64_t at = -1, reads = 0, bytes = 0, next = 0;
