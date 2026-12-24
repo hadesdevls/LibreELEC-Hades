@@ -265,6 +265,9 @@ struct CGUIWindowVideoBase : CGUIMediaWindow
     ++singleCalls;
     return targeted;
   }
+  void StopVideoLoader();
+  // No update waits for the loader in these folders.
+  void ApplyVideoUpdates() {}
   bool ShowInfoAndRefresh(const CFileItemPtr&, const ScraperPtr&, const string&);
   bool Update(const string&, bool = true) override;
 };

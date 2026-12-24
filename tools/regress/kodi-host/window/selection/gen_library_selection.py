@@ -65,6 +65,7 @@ def emit(path, out):
         out.append('bool CGUIMediaWindow::ResetForProfile(CGUIMessage& message)\n{\n'
                    + reset + '  return false;\n}\n')
     elif name == 'GUIWindowVideoBase.cpp':
+        out.append(pick(data, 'void CGUIWindowVideoBase::StopVideoLoader('))
         out.append(pick(data, 'bool CGUIWindowVideoBase::ShowInfoAndRefresh('))
         out.append(pick(data, 'bool CGUIWindowVideoBase::Update('))
     elif name == 'GUIWindowVideoNav.cpp':
