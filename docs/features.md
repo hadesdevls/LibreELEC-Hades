@@ -520,6 +520,22 @@ It changes only together with a change of the display mode that happens anyway (
 
 Turn on *Apply position to bitmap subtitles* to choose which lines to move. For example, to put dialogue below a wide movie while leaving signs and lines already in the bars alone, set *When to move bitmap subtitles* to *Fully inside the picture* and *Bitmap subtitle placement* to *Just outside the picture*. If the whole group does not fit, it uses your normal position. Leave *Subtitles in films with black bars* at its default for this. Thanks to wright96d for the suggestion in [#40](https://github.com/hadesdevls/LibreELEC-Hades/issues/40). Not tried on hardware.
 
+### The extras of a film
+
+**What it does.** Kodi can keep the extras of a film (deleted scenes, trailers, behind the scenes) with it in the library. It now also finds those of a Blu-ray that names them, those in an `extras` folder beside a disc, and a bonus disc. For a disc that does not name its extras, you can choose among the titles that its menu offers. An extra that is on two discs of the same film is added once, from the disc with the higher resolution.
+
+**Where.** They are added in a scan with *Settings > Media > Library > Ignore video extras on scan* off. To add or change them by hand: *Manage > Manage extras* in the menu of the film. This comes from Kodi's own development, ahead of a release.
+
+### Discs whose menus make a sound
+
+**What it does.** Some Blu-ray menus have a sound for each button, and now you hear it. The sound of the film is never touched for this, so with passthrough (Dolby Atmos, DTS) the buttons are silent. With *Settings > System > Audio > Play GUI sounds* on *Never* they are silent too.
+
+### Network folders
+
+**What it does.** Films and folders on another computer or a NAS open and seek faster, over SMB (Windows shares) and NFS. Hades uses several connections to a server at once, so the covers of a folder or a library scan no longer hold up the film that plays, and a second server that does not answer does not stop the first. *Windows network (SMB)* also lists the servers that announce themselves the way Macs and many Linux systems and NAS do (mDNS), without anything to install on them.
+
+**Where.** Nothing to set. A server that takes few connections gets fewer by itself; to set the number, see [`advancedsettings.xml`](settings.md#advancedsettingsxml).
+
 ### Subtitles in the black bars
 
 **What it does.** Many films are wider than the TV, and most UHD remuxes keep their black bars inside the 16:9 picture. With this on, the subtitles of such a film go into the bar under the picture, so that they never cover it. Hades finds the bar from the Dolby Vision data where the video has them, and otherwise by measuring the picture: only a bright scene can widen it, so dark scenes do not move the subtitles, and a scene that opens up to the full screen brings them back at once. Two lines must fit at your subtitle size.
@@ -564,6 +580,50 @@ Files on this PC and on the local network, discs and the library keep their sett
 
 **Where.** *Settings > Player > Language > Variety of Spanish, Portuguese, French or Chinese*.
 
+## The interface
+
+### The Hades look
+
+**What it does.** Since 3.0 there are two looks to choose from. Estuary is Kodi's own and stays the default. Hades is made for this build: rounded cards and panels, a home screen led by the artwork of what is selected, its own pages for films, series, music, live TV and photos, its own player controls and settings, and the same player information as everywhere else. Its letters, shapes and icons are drawn for it and stay sharp at 4K. Everything Estuary has is there.
+
+The first start shows the two side by side, a picture of each, and asks once. A system that was updated asks once too, while Kodi rests on its home screen. Estuary is the one selected, and Back leaves it. If you already use another skin, it does not ask.
+
+**Where.** *Settings > Interface > Skin*, at any time. Each look keeps its own options: *Settings > Interface > Skin > Configure skin*. Not tried on hardware yet.
+
+### Your add-ons on Home
+
+**What it does.** Puts any folder of a video add-on on the home screen of the Hades look: as a row with its titles, or as a shortcut. Your list of a streaming add-on, its new films or one of its genres is then one press away. You can rename each one, change the order and remove it, up to 24 in each Kodi profile.
+
+Nothing is there until you add it, and no add-on runs when you turn the PC on. A row asks its add-on only when you get to it, and says so if the add-on is slow or does not answer, with a button to try again. Going back to a row shows what it had at once. A locked profile does not show them.
+
+**Where.** In the Hades look, open the menu of a folder of the add-on (*C* on a keyboard, a long press of OK on many remotes) and choose *Show on Home*. To arrange them: *Edit widgets* on the home screen or in the settings of the skin.
+
+### One search for the add-ons that you choose
+
+**What it does.** You type the words once, and a page shows a row of results for each add-on that you chose for it, up to 12. A slow add-on does not hold up the others. From each row you can see all the results or open the search in the add-on itself.
+
+The first search opens in the add-on, because that is how Hades learns where its results are. The next ones show them on the page. Where an add-on gives no way to know, its search keeps opening in it.
+
+**Where.** In the Hades look, open the menu of the folder or entry of an add-on that searches, and choose *Use in Hades search*. Then choose *Search* on the home screen.
+
+### Show the picture on another display
+
+**What it does.** With two displays on the same graphics card, a TV and a projector for example, the power menu has *Show on* and the name of the other one. The picture and the sound go there, also in the middle of a film, which goes on from where it was with the output that suits the new display. The first time on a display, Hades asks there whether you see it well, and without an answer in 60 seconds it comes back by itself. It also comes back if that display is unplugged.
+
+It lasts until Kodi closes: the *Monitor* setting is never changed. A disc with its menu open and a 3D video stay on their display.
+
+**Where.** The power menu, only while another display is connected. For a button of a remote, map the action `switchdisplay`. Not tried on hardware yet.
+
+### Fans and temperatures
+
+**What it does.** Shows the temperature of the motherboard, of the memory and of each drive, and the speed of the fans, when the PC gives them. It only reads: no fan is controlled.
+
+**Where.** *Settings > System information > Hardware*.
+
+### Emoji
+
+**What it does.** Names, descriptions and chapter titles with emoji show them, in color. Before, they were missing. The drawings are Twemoji's.
+
 ## The system
 
 ### Safe defaults
@@ -593,6 +653,16 @@ Hades is made for a PC that also holds your other disks and your Windows. The in
 **What it does.** The internal disks are hidden, or shown read-only. *Partitions with write access* lets you choose a partition that LibreELEC Hades may write to. It is off for every partition until you choose one. Each time the partition is mounted it is checked first, and it is mounted read-only, with a notice, if Windows or the system it belongs to did not close it cleanly (Fast Startup, hibernation, a power cut) or it has errors. It also stays read-only if Hades cannot verify its state. An unrecognized NTFS flag alone does not establish that Windows shut down improperly. File sharing writes to it only with a password.
 
 **Where.** Open *Settings > LibreELEC > System > Internal disks*. If the disks are hidden, turn on *Show the internal disks (read-only)*, restart and confirm at the PC. Open *Internal partitions that are shown*, select the partitions you want to see and press **OK**. The next list, *Partitions with write access*, appears if any of those partitions qualify. Select only the ones you want to write to. Confirm the change and follow the prompt at the PC on the next start.
+
+### Turning the PC on over the network
+
+**What it does.** A phone, a remote control app or another computer of your network can turn the PC on, or wake it from sleep, with a Wake-on-LAN message. This was always on; now there is a switch for each network card that can do it, with the address that the message needs in its name.
+
+**Where.** *Settings > LibreELEC > Network > Wired Networks > Turn On over the Network*, on by default. Its help says what to look at in the BIOS if the PC does not turn on.
+
+### Add-ons installed whole
+
+**What it does.** Installing or updating an add-on, with all that it needs, is one change: either everything is in place or nothing changed. If the power goes out in the middle, the next start puts back what there was, with its settings. An optional part that you turned off stays off. Nothing to set.
 
 ### Drivers that do not start
 
@@ -649,6 +719,14 @@ Since 1.1, on a UEFI PC, the picture of the start (the eclipse over the name, on
 ### HDR photos
 
 **What it does.** An AVIF or HEIF photo in PQ or HLG is shown through the same output as HDR videos: as HDR10 or HLG on an HDR display, mapped to SDR otherwise, in the slideshow too. Since 2.0, a JPEG photo with a gain map (Ultra HDR, ISO 21496-1), and an AVIF or HEIF photo with an ISO 21496-1 gain map, are shown in HDR on an HDR display, made for its peak, and as before elsewhere. The output goes back to that of the menus when you leave it. Other photos are shown as before. HDR screenshots carry their mastering display and content light level in the PNG file, so HDR viewers show them as the TV showed the video. Not tried on hardware yet.
+
+### Photos that move, and photos in wide color
+
+**What it does.** Phones save a clip of a few seconds with many photos (Live Photo on an iPhone, Motion Photo on Android). When you look at your photos one by one, the clip plays once in the place of the photo, with its sound. A slideshow shows the photo only. The clip of an HDR photo that goes out in HDR does not play.
+
+A photo made in wider colors than SDR, such as the Display P3 of many phones, is now shown with the colors of the photo. Before, it looked a little pale.
+
+**Where.** *Settings > Media > Pictures > Play the clip of moving photos*, on by default. The colors need no setting.
 
 ### Resetting the settings of Hades
 

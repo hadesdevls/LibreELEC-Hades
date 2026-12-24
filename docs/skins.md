@@ -152,6 +152,12 @@ Since 3.0. A skin that asks for none of this, as Estuary, works as it does in Ko
 
 **The first item instead of "..".** With `<views skipparent="true">50,500</views>` in the XML of a window, a folder that is opened for the first time has the first item after ".." selected. The selection of a folder that one comes back to is kept, and the first unwatched episode still comes first where that is set.
 
+## The picture on another display
+
+Since 3.0. The built-in function `Action(switchdisplay)` moves the picture to the next display of the same graphics card. `System.CanSwitchDisplay` is true while there is one, and `System.SwitchDisplayLabel` is the text for its button, such as "Show on LG TV", empty while there is none. The power menu of Estuary has it so.
+
+The rows of add-ons on Home and the search in several of them are parts of the Hades look and work only in it. Home of any other skin can list a folder of an add-on as in Kodi.
+
 ## System information in two columns
 
 Since 3.0. `SettingsSystemInfo.xml` has the lines of each page in the labels 2 to 13, with the name and the value in one text. If the skin also has the label 202, the names go to 2 to 13 and their values to 202 to 213, so that each has a column of its own. For the disks the name is the folder where each one is mounted, and the value is what is used of its size.

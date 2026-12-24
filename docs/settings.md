@@ -660,6 +660,8 @@ These go in `/storage/.kodi/userdata/advancedsettings.xml`, inside its `<advance
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `<network><smbmaxconnections>N</smbmaxconnections></network>` | `4` | The most connections that Kodi opens to one SMB server (1 to 16), for the film, the covers and a scan of the library to read at once. `1` makes them take turns. A server that refuses one more is given fewer by itself |
+| `<network><nfsmaxconnections>N</nfsmaxconnections></network>` | `4` | The same for each export of an NFS server (1 to 16) |
 | `<video><dvaheadalways>true</dvaheadalways></video>` | `false` | Turns "When needed" of "Present frames a frame ahead" into "Always" (not "Never") |
 | `<video><dvearlymask>false</dvearlymask></video>` | `true` | Stops writing the black bars before the picture is rebuilt. It changes no pixel; it is there to measure what it saves |
 | `<video><dvdrawntiles>false</dvdrawntiles></video>` | `true` | Makes the whole picture that the GUI is drawn over, instead of the tiles that the GUI reaches. It changes no byte; it is there to measure what it saves |
