@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:48:50 +0000
+Subject: [PATCH] [Hades][Network] Answer programs and Kodi's pages on the web
+ server
+
+A request that says of which page it is (Origin) is answered if a
+WebSocket of that page would be let in too. Where the server asks for no
+password, a browser has to come to an address, to this PC or to a name
+of a local network.
+
+A browser does not say which page asks for a picture or a script. Of
+what is asked for with an address, JSONRPC.NotifyAll(), the folders of
+add-ons and an answer as a script (jsonp) are only for a page of this
+host. Reading by writing the address in the browser goes on, and
+programs see no change.
+
+What is in front of the server may say its own name with
+X-Forwarded-Host, where there is a password.
+---
+ xbmc/network/WebServer.cpp                    | 10 +++
+ .../httprequesthandler/HTTPJsonRpcHandler.cpp | 65 +++++++++++++++++++
+ .../HTTPRequestHandlerUtils.cpp               | 14 ++++
+ .../HTTPRequestHandlerUtils.h                 |  4 ++
+ 4 files changed, 93 insertions(+)
+
+diff --git a/xbmc/network/WebServer.cpp b/xbmc/network/WebServer.cpp
+index 3e7cf0c23172a9fbe8358e2566eddacae6484e69..f169772cc91b42bd0a9f064aa5ba8564dbbba814 100644
+--- a/xbmc/network/WebServer.cpp
++++ b/xbmc/network/WebServer.cpp
+@@ -13,6 +13,7 @@
+ #include "XBDateTime.h"
+ #include "filesystem/File.h"
+ #include "messaging/ApplicationMessenger.h"
++#include "network/WebOrigin.h"
+ #include "network/httprequesthandler/HTTPRequestHandlerUtils.h"
+ #include "network/httprequesthandler/IHTTPRequestHandler.h"
+ #include "settings/Settings.h"
+@@ -285,6 +286,15 @@ MHD_RESULT CWebServer::HandlePartialRequest(struct MHD_Connection* connection,
+   // check if this is the first call to AnswerToConnection for this request
+   if (isNewRequest)
+   {
++    // Hades: a browser sends the password that it keeps also with what a page of another site asks for
++    KODI::NETWORK::ORIGIN::Asks asks = HTTPRequestHandlerUtils::GetWhoAsks(connection);
++    {
++      std::unique_lock lock(m_critSection);
++      asks.password = m_authenticationRequired;
++    }
++    if (!KODI::NETWORK::MayAsk(asks))
++      return SendErrorResponse(request, MHD_HTTP_FORBIDDEN, request.method);
++
+     // look for a IHTTPRequestHandler which can take care of the current request
+     auto handler = FindRequestHandler(request);
+     if (handler != nullptr)
+diff --git a/xbmc/network/httprequesthandler/HTTPJsonRpcHandler.cpp b/xbmc/network/httprequesthandler/HTTPJsonRpcHandler.cpp
+index 9cfdbc5b9fa5e5d3e6059b0fe20d0613946daf96..dfb0c7498ef3ab22bae9871cf55aa9e0049094e6 100644
+--- a/xbmc/network/httprequesthandler/HTTPJsonRpcHandler.cpp
++++ b/xbmc/network/httprequesthandler/HTTPJsonRpcHandler.cpp
+@@ -12,14 +12,66 @@
+ #include "URL.h"
+ #include "interfaces/json-rpc/JSONRPC.h"
+ #include "interfaces/json-rpc/JSONServiceDescription.h"
++#include "network/WebOrigin.h"
+ #include "network/httprequesthandler/HTTPRequestHandlerUtils.h"
+ #include "utils/FileUtils.h"
++#include "utils/JSONVariantParser.h"
+ #include "utils/JSONVariantWriter.h"
++#include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
++#include <string_view>
++
+ #define MAX_HTTP_POST_SIZE 65536
+ 
++namespace
++{
++/*!
++ * \brief Hades: whether these calls do nothing but read.
++ *
++ * Two of those that Kodi has as reading do more: the add-ons listen to what JSONRPC.NotifyAll() says, and listing the
++ * folder of an add-on runs it.
++ */
++bool OnlyReads(const CVariant& request)
++{
++  if (request.isArray())
++    return std::all_of(request.begin_array(), request.end_array(), OnlyReads);
++  if (!request.isObject())
++    return true;
++  const std::string method = StringUtils::ToLower(request["method"].asString());
++  if (method == "jsonrpc.notifyall")
++    return false;
++  if (!method.starts_with("files."))
++    return true;
++  const auto reads = [](const CVariant& value)
++  {
++    constexpr std::string_view READ[] = {"", "library", "musicdb", "nfs", "smb", "sources", "special", "upnp", "videodb", "virtualpath"};
++    return !value.isString() || std::ranges::find(READ, StringUtils::ToLower(CURL(value.asString()).GetProtocol())) != std::end(READ);
++  };
++  const CVariant& params = request["params"];
++  if (params.isArray())
++    return std::all_of(params.begin_array(), params.end_array(), reads);
++  return !params.isObject() || std::all_of(params.begin_map(), params.end_map(), [&reads](const auto& one) { return reads(one.second); });
++}
++
++/*!
++ * \brief Hades: whether a page that may asked for this. For what a page can ask for as if it were one of its pictures or
++ *        scripts: a browser says no Origin then, only maybe the page that it is for.
++ */
++bool MayGet(struct MHD_Connection* connection)
++{
++  KODI::NETWORK::ORIGIN::Asks asks = HTTPRequestHandlerUtils::GetWhoAsks(connection);
++  if (!asks.browser || asks.origin)
++    return true; // (looked at by the server)
++  const std::string page = HTTPRequestHandlerUtils::GetRequestHeaderValue(connection, MHD_HEADER_KIND, MHD_HTTP_HEADER_REFERER);
++  asks.origin = page.empty() ? "null" : KODI::NETWORK::ORIGIN::OriginOf(page);
++  asks.password = true; // (or the server asks for none, and has looked at the name)
++  return KODI::NETWORK::MayAsk(asks);
++}
++} // namespace
++
+ bool CHTTPJsonRpcHandler::CanHandleRequest(const HTTPRequest &request) const
+ {
+   return (request.pathUrl.compare("/jsonrpc") == 0);
+@@ -70,6 +122,19 @@ MHD_RESULT CHTTPJsonRpcHandler::HandleRequest()
+       jsonpCallback = argument->second;
+   }
+ 
++  // Hades: in a script a page of another site could read it, and what does something is not asked for with an address
++  if (m_request.method != POST && isRequest)
++  {
++    CVariant request;
++    if ((!jsonpCallback.empty() || (CJSONVariantParser::Parse(m_requestData, request) && !OnlyReads(request))) &&
++        !MayGet(m_request.connection))
++    {
++      m_response.type = HTTPError;
++      m_response.status = MHD_HTTP_FORBIDDEN;
++      return MHD_YES;
++    }
++  }
++
+   if (isRequest)
+   {
+     m_responseData = JSONRPC::CJSONRPC::MethodCall(m_requestData, &m_transportLayer, &client);
+diff --git a/xbmc/network/httprequesthandler/HTTPRequestHandlerUtils.cpp b/xbmc/network/httprequesthandler/HTTPRequestHandlerUtils.cpp
+index a3a181eb94effb9c63b637cd7e7da79b5fce7376..170eed9f14b4e27fdfb20cd37c507bd9e29f3c50 100644
+--- a/xbmc/network/httprequesthandler/HTTPRequestHandlerUtils.cpp
++++ b/xbmc/network/httprequesthandler/HTTPRequestHandlerUtils.cpp
+@@ -52,6 +52,20 @@ int HTTPRequestHandlerUtils::GetRequestHeaderValues(struct MHD_Connection *conne
+   return MHD_get_connection_values(connection, kind, FillArgumentMultiMap, &headerValues);
+ }
+ 
++KODI::NETWORK::ORIGIN::Asks HTTPRequestHandlerUtils::GetWhoAsks(struct MHD_Connection* connection)
++{
++  const auto said = [connection](const char* name) { return GetRequestHeaderValue(connection, MHD_HEADER_KIND, name); };
++  KODI::NETWORK::ORIGIN::Asks asks;
++  if (std::string origin = said("Origin"); !origin.empty())
++    asks.origin = std::move(origin);
++  asks.host = said("Host");
++  asks.forwarded = said("X-Forwarded-Host");
++  // (every browser says the language: a page can change it, and what the browser calls itself, but not leave it out)
++  asks.browser = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Accept-Language") ||
++                 said("User-Agent").starts_with("Mozilla/");
++  return asks;
++}
++
+ bool HTTPRequestHandlerUtils::GetRequestedRanges(struct MHD_Connection *connection, uint64_t totalLength, CHttpRanges &ranges)
+ {
+   ranges.Clear();
+diff --git a/xbmc/network/httprequesthandler/HTTPRequestHandlerUtils.h b/xbmc/network/httprequesthandler/HTTPRequestHandlerUtils.h
+index d02b5c116349908a7b3359c1f8395eb6af2996e0..3093da8e1e06399e87f4fe4d5ae4c2c57f5f2c92 100644
+--- a/xbmc/network/httprequesthandler/HTTPRequestHandlerUtils.h
++++ b/xbmc/network/httprequesthandler/HTTPRequestHandlerUtils.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "network/WebOrigin.h"
+ #include "network/httprequesthandler/IHTTPRequestHandler.h"
+ 
+ #include <stdint.h>
+@@ -20,6 +21,9 @@ public:
+   static int GetRequestHeaderValues(struct MHD_Connection *connection, enum MHD_ValueKind kind, std::map<std::string, std::string> &headerValues);
+   static int GetRequestHeaderValues(struct MHD_Connection *connection, enum MHD_ValueKind kind, std::multimap<std::string, std::string> &headerValues);
+ 
++  //! Hades: what a request says of who sends it (WebOrigin.h)
++  static KODI::NETWORK::ORIGIN::Asks GetWhoAsks(struct MHD_Connection* connection);
++
+   static bool GetRequestedRanges(struct MHD_Connection *connection, uint64_t totalLength, CHttpRanges &ranges);
+ 
+ private:
