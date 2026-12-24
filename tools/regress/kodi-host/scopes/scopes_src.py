@@ -290,8 +290,8 @@ need('if (!BothLights()) { m_film.Draw(where, Faded(FILM, alpha)); m_display.Dra
      'BothLights() ? static_cast<float>(LIGHT_SIDE) : 1.0f' in body(DLG, 'void CGUIDialogHadesScopes::DrawTicks('),
      '(3.0) a light that is alone stands on the foot of its graph, and has all of it')
 words = ' '.join(body(DLG, 'void CGUIDialogHadesScopes::Words()').split())
-need('const bool untold = (m_view == View::ALL || m_size == Size::SMALL) && (!measured || s.late);' in words and
-     0 < words.find(': untold ? Sentence()') < words.find('m_hintUntil && m_size != Size::SMALL ?'),
+need('const bool untold = (m_view == View::ALL || Shape() == Size::SMALL) && (!measured || s.late);' in words and
+     0 < words.find(': untold ? Sentence()') < words.find('m_hintUntil && Shape() != Size::SMALL ?'),
      '(3.0) also the views without its sentence say that nothing is measured')
 heads = re.findall(r'<control type="label">((?:(?!</control>).)*?INFO\[Window\.Property\(hades\.scopes\.(?:brightest|averages)\)\](?:(?!</control>).)*?)</control>',
                    read('system/hades/scopes/DialogHadesScopes.xml'), re.S)

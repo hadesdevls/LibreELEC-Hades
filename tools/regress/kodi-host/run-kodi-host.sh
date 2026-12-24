@@ -2232,7 +2232,7 @@ check_built() {
   elif [[ $t = hdr_frame || $t = hdr_tunnel || $t = dv_signal || $t = first_draw ]]; then
     v=$(hdr_frame_result "$L" 0 reference "$t")
   elif [ "$t" = scopeactions ]; then
-    v=$(rg_exact_checks "$L" 102 0 "SCOPEACTIONS PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 120 0 "SCOPEACTIONS PASSED (0 failed)")
   elif [ "$t" = scopepercentiles ]; then
     v=$(rg_exact_checks "$L" 44 0 "SCOPEPERCENTILES PASSED (0 failed)")
   elif [ "$t" = scopedrawer ]; then
@@ -2419,7 +2419,7 @@ mutant_item() { # <mutant> <test> <expected>
           *) v=$(rg_fails "$D/run.log" "$want" "$(fail_re "$t")") ;;
         esac
       elif [ "$t" = scopeactions ]; then
-        v=$(rg_exact_checks "$D/run.log" 102 "$want" "SCOPEACTIONS FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 120 "$want" "SCOPEACTIONS FAILED ($want failed)" \
               "$H/scopes/scopeactions.tsv" "$name")
       elif [ "$t" = scopepercentiles ]; then
         v=$(rg_exact_checks "$D/run.log" 44 "$want" "SCOPEPERCENTILES FAILED ($want failed)" \

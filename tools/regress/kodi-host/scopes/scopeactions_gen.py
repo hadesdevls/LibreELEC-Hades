@@ -5,7 +5,8 @@
 # Extract the controls along with the service's actual open, close and redraw
 # rules. Exercise the actions that can leave full-screen playback, including
 # the default actions for Escape and Backspace, with and without an overlay,
-# and the keys that the window takes from the video while it is open.
+# the keys that the window takes from the video while it is open, and how it
+# gives its place to another window that opens over the video.
 from pathlib import Path
 import sys
 
@@ -39,6 +40,12 @@ for signature in ('static void OpenFor(Holder who)', 'static void CloseFor(Holde
 code.append('}')
 code.append(between(dialog, 'constexpr unsigned int HINT_MS', '\n//! In milliseconds'))
 code.append(between(dialog, 'constexpr std::array<const char*, 7> VIEW_NAMES', '\n} // namespace'))
+for line in ('constexpr int PLATE = ', 'constexpr int CORNER = ', 'constexpr int PILL = ', 'constexpr float PLATE_LEFT = ',
+             'constexpr float CORNER_WIDE = ', 'constexpr float MARGIN = ', 'constexpr float PLATE_COLOURS = '):
+    code.append(between(dialog, '\n' + line, ';') + ';')
+for signature in ('CRect CGUIDialogHadesScopes::PlateAt(', 'CRect CGUIDialogHadesScopes::CornerAt(',
+                  'CRect CGUIDialogHadesScopes::SeenOf(', 'void CGUIDialogHadesScopes::MakeWay()'):
+    code.append(method(dialog, signature))
 code.append(between(dialog, 'bool CGUIDialogHadesScopes::Allowed()', 'bool CGUIDialogHadesScopes::LoadXML'))
 code.append(between(dialog, '//! The setting that keeps how the window was', '// ---- the keys'))
 code.append(between(dialog, '//! Another view, size, corner or paint', '// ---- what is shown'))
@@ -61,5 +68,7 @@ code.append(full[:full.index('  case ACTION_SHOW_OSD_TIME:')] + full[full.rindex
 (out / 'scopefields.inc').write_text(
     between(header, '  static CGUIDialogHadesScopes* Current();', '\n  //! A place of the window') +
     '\n' + between(header, '  void Remember() const;', '\n  void Arrange();') +
+    '\n' + between(header, '  void MakeWay();', '\n  void ArrangeTabs();') +
+    '\n' + between(header, '  bool Paints() const', '\n  void AskFor();') +
     '\n' + between(header, '  static inline bool m_asked', '\n  std::vector<Place> m_places;') +
     '\n' + between(header, '  uint64_t m_generation = 0;', '\n};') + '\n')

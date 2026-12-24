@@ -7,6 +7,7 @@
 // lifetime. Stand-ins for the window system, the player, rendering and workers.
 #include "input/actions/ActionIDs.h"
 #include "input/keymaps/remote/IRRemoteIDs.h"
+#include "utils/Geometry.h"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +26,8 @@
 enum
 {
   WINDOW_FULLSCREEN_VIDEO = 1, WINDOW_DIALOG_HADES_SCOPES,
-  WINDOW_DIALOG_PLAYER_PROCESS_INFO, WINDOW_DIALOG_HADES_PLAYER_INFO
+  WINDOW_DIALOG_PLAYER_PROCESS_INFO, WINDOW_DIALOG_HADES_PLAYER_INFO, WINDOW_DIALOG_VIDEO_OSD, WINDOW_DIALOG_BUSY,
+  WINDOW_DIALOG_BUSY_NOCANCEL, WINDOW_SETTINGS, WINDOW_LIST, WINDOW_ADDON
 };
 struct CAction
 {
@@ -44,10 +46,36 @@ struct Environment
   int writes = 0, deinit = 0, frames = 0;
   unsigned int now = 1000;
   int64_t at = 5000; //!< the place in the film, ms
+  int wide = 1920; //!< the interface, in pixels
+  float bar = 0.0f; //!< there is something at the bottom of the video
 } env;
 // (what the settings keep: it outlives a window)
 int savedCorner = 2;
 std::string savedLast = "light,normal,clear";
+
+// what a window is made of
+struct CGUIControl
+{
+  virtual ~CGUIControl() = default;
+  bool visible = true;
+  CRect region;
+  bool IsVisible() const { return visible; }
+  virtual bool IsGroup() const { return false; }
+  const CRect& GetRenderRegion() const { return region; }
+  void SetVisible(bool on) { visible = on; }
+};
+struct CGUIControlGroup : CGUIControl
+{
+  std::vector<CGUIControl*> children;
+  bool IsGroup() const override { return true; }
+  const std::vector<CGUIControl*>& Children() const { return children; }
+};
+struct OverTheVideo : CGUIControlGroup
+{
+  bool modal = true;
+  bool IsModalDialog() const { return modal; }
+};
+std::map<int, OverTheVideo*> others; //!< the other windows that are open, by their number
 
 class CGUIDialogHadesScopes;
 struct CGUIDialog;
@@ -82,6 +110,17 @@ struct Services
     return env.window && id == WINDOW_DIALOG_HADES_SCOPES ? &dialog : nullptr;
   }
   CGUIDialog* GetDialog(int id);
+  std::vector<int> GetActiveDialogs() const
+  {
+    std::vector<int> ids{WINDOW_DIALOG_HADES_SCOPES};
+    for (const auto& [id, other] : others)
+      ids.push_back(id);
+    return ids;
+  }
+  const OverTheVideo* GetWindow(int id) const { return others.contains(id) ? others.at(id) : nullptr; }
+  Services& GetGfxContext() { return *this; }
+  int GetWidth() const { return env.wide; }
+  int GetHeight() const { return env.wide * 9 / 16; }
   bool HasModalDialog(bool ignoreClosing) const
   {
     return env.modal && (!ignoreClosing || !env.modalClosing);
@@ -95,6 +134,7 @@ Services* GetSettingsComponent() { return &services; }
 Services* GetGUI() { return env.gui ? &services : nullptr; }
 Services& GetAppComponents() { return services; }
 Services* GetAppMessenger() { return &services; }
+Services* GetWinSystem() { return &services; }
 } // namespace CServiceBroker
 
 namespace HADES_SCOPES
@@ -204,6 +244,9 @@ public:
     ++env.writes;
     props[key] = value;
   }
+  std::map<int, CGUIControl> controls;
+  CGUIControl* GetControl(int id) { return &controls[id]; }
+  CRect m_video{0.0f, 138.0f, 1920.0f, 942.0f};
   int words = 0;
   void WordsBelow() { ++words; }
   void Take(const Shown& shown) { m_shown = shown; }
@@ -249,6 +292,7 @@ struct CGUIWindowFullScreen : CGUIWindow
   void TriggerOSD() { ++env.osd; }
 };
 
+std::array<float, 4> CGUIDialogHadesScopes::Around() const { return {env.bar, 0.0f, 138.0f, 942.0f}; }
 #include <scopeactions.inc>
 
 static int failures = 0;
@@ -271,6 +315,7 @@ int main()
       d.Close(true);
     env = {};
     newest = {};
+    others.clear();
     savedCorner = 2;
     savedLast = "light,normal,clear";
   };
@@ -599,6 +644,81 @@ int main()
   command("rgb");
   command("panel");
   Check(running() && view() == "wave" && env.opens == 1 && env.starts == 1 && !env.redraws, "the button keeps what is open");
+  // (3.0) Another window over the video: it goes on where there is room, or waits for it to close.
+  reset();
+  CGUIControl shade, closer, panel, scrolled;
+  CGUIControlGroup inside;
+  OverTheVideo window;
+  shade.region = CRect(-2000.0f, -2000.0f, 4000.0f, 4000.0f); // (what darkens the screen, and the button that closes)
+  closer.region = CRect(0.0f, 0.0f, 1920.0f, 1080.0f);
+  inside.region = shade.region;
+  inside.children = {&closer, &panel, &scrolled};
+  window.children = {&shade, &inside};
+  window.region = shade.region;
+  scrolled.visible = false;
+  scrolled.region = CRect(0.0f, 0.0f, 1900.0f, 1000.0f);
+  const auto over = [&](const CRect& where, int id)
+  {
+    others.clear();
+    panel.region = where;
+    if (id)
+      others[id] = &window;
+    d.FrameMove();
+  };
+  const CRect right(770.0f, 93.0f, 1824.0f, 991.0f), middle(300.0f, 60.0f, 1620.0f, 1020.0f), none;
+  const auto drawn = [&] { return d.controls[900].visible && d.controls[950].visible && d.controls[960].visible; };
+  const auto hidden = [&] { return !d.controls[900].visible && !d.controls[950].visible && !d.controls[960].visible; };
+  toggle();
+  d.FrameMove();
+  Check(running() && size() == "normal" && drawn() && d.Corner() == 2, "alone over the video it is as it was chosen");
+  over(right, WINDOW_SETTINGS);
+  Check(size() == "small" && d.Corner() == 1 && drawn(), "beside the settings it goes on small, in the corner that is free");
+  Check(d.m_size == Size::NORMAL && d.m_corner == 2 && running(), "what was chosen stays while it makes way");
+  over(none, 0);
+  Check(size() == "normal" && d.Corner() == 2 && drawn(), "and it is back as it was once they close");
+  over(CRect(96.0f, 93.0f, 1150.0f, 991.0f), WINDOW_ADDON);
+  Check(size() == "small" && d.Corner() == 2 && drawn(), "the corner that was chosen is the first that is tried");
+  over(middle, WINDOW_LIST);
+  Check(hidden() && running() && !env.stops, "under a window that leaves no corner it is not drawn, and goes on");
+  over(none, 0);
+  Check(size() == "normal" && drawn(), "and it is drawn again");
+  over(CRect(700.0f, 60.0f, 1220.0f, 300.0f), WINDOW_LIST);
+  Check(size() == "normal" && drawn(), "a window that does not touch it leaves it where it is");
+  env.wide = 3840;
+  shade.region = CRect(-4000.0f, -4000.0f, 8000.0f, 8000.0f);
+  closer.region = CRect(0.0f, 0.0f, 3840.0f, 2160.0f);
+  over(CRect(192.0f, 186.0f, 2300.0f, 1982.0f), WINDOW_SETTINGS);
+  Check(size() == "small" && d.Corner() == 2 && drawn(), "on an interface of 4K too");
+  env.wide = 1920;
+  closer.region = CRect(0.0f, 0.0f, 1920.0f, 1080.0f);
+  window.modal = false;
+  d.m_paint = true;
+  for (const int id : {WINDOW_DIALOG_PLAYER_PROCESS_INFO, WINDOW_DIALOG_HADES_PLAYER_INFO})
+  {
+    const std::string whose = id == WINDOW_DIALOG_PLAYER_PROCESS_INFO ? " (Estuary)" : " (another skin)";
+    over(none, id);
+    Check(hidden() && !d.Paints() && running(), ("under the player information it is not drawn, nor paints the picture" + whose).c_str());
+    over(none, 0);
+    Check(drawn() && d.Paints() && size() == "normal", ("and it is back once that closes" + whose).c_str());
+  }
+  d.m_paint = false;
+  window.modal = true;
+  for (const int id : {WINDOW_DIALOG_VIDEO_OSD, WINDOW_DIALOG_BUSY, WINDOW_DIALOG_BUSY_NOCANCEL})
+  {
+    over(middle, id);
+    Check(drawn() && size() == "normal", ("the bar of the video and what turns while one waits do not move it (" + std::to_string(id - WINDOW_DIALOG_VIDEO_OSD) + ")").c_str());
+  }
+  over(right, WINDOW_SETTINGS);
+  command("close");
+  d.Finish();
+  over(none, 0);
+  toggle();
+  Check(size() == "normal" && savedLast == "light,normal,clear" && savedCorner == 2, "closed beside the settings, it opens as it was chosen");
+  over(right, WINDOW_SETTINGS);
+  command("close");
+  d.Finish();
+  toggle();
+  Check(size() == "small" && d.Corner() == 1 && drawn(), "opened beside the settings, it has its corner from the start");
   reset();
   std::printf("SCOPEACTIONS %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;
