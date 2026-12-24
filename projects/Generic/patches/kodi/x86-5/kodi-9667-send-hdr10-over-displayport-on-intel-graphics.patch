@@ -1,0 +1,1132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:44:34 +0000
+Subject: [PATCH] [Hades][GBM] Send HDR10+ over DisplayPort on Intel graphics
+
+A TV behind a DisplayPort to HDMI converter (an adapter, a USB-C hub, the
+chip of a mini PC) got HDR10 from every HDR10+ video on Intel graphics,
+because the driver had no way of sending it there. linux-9867 sends it in
+an SDP, and what the converter makes of it cannot be told from here. So
+it is an option, off: "HDR10+ over DisplayPort", shown only where the
+output is such a connector and its display declares HDR10+.
+
+Turning it on tries it with the display in use, as Dolby Vision at
+1920x1080 does: the setting goes off, a card in HDR10+ plays, and a
+question that goes away by itself asks whether it shows. It is on again
+only after a Yes that could be written, and for that display only; so a
+power cut, a Kodi that ends, a cable that goes or nobody at the remote
+leave it off. Turned off in the middle of a video, the next frame goes
+out as HDR10. Both settings go now by one table and one trial
+(TRIED_SETTINGS, TrySetting()).
+
+Off, nothing changes: the property of the connector is only cleared, the
+capabilities do not say HDR10+, and the setting is read once for each
+video, its file never. The other connectors send HDR10+ by themselves,
+as before, and read nothing. Over DisplayPort the mode does not carry
+the metadata, so no mode is set again for it (CDVPlusModeStart).
+
+Not tried on hardware yet.
+---
+ .../resources/strings.po                      |  48 ++++
+ .../resource.language.es_ar/strings.po        |  32 +++
+ .../resource.language.es_es/strings.po        |  32 +++
+ .../resource.language.es_mx/strings.po        |  32 +++
+ system/settings/settings.xml                  |  19 +-
+ xbmc/settings/DisplaySettings.cpp             |  11 +-
+ xbmc/settings/SettingConditions.cpp           |   9 +
+ xbmc/settings/Settings.cpp                    |   3 +-
+ xbmc/settings/Settings.h                      |   1 +
+ xbmc/windowing/WinSystem.h                    |  10 +-
+ xbmc/windowing/gbm/HDR10PlusOutput.h          |  21 +-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 242 ++++++++++++------
+ xbmc/windowing/gbm/WinSystemGbm.h             |  33 ++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |   9 +-
+ xbmc/windowing/gbm/drm/DVTrial.h              |  29 ++-
+ 15 files changed, 417 insertions(+), 114 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 0ca1d78e2126f77f1306815debf96feadb353537..2d0ef39b12aa4403a491cfb7c044d4c3e3510646 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32297,6 +32297,54 @@ msgctxt "#66599"
+ msgid "Dolby Vision at 1080p did not go out this time (the player information says: {0}). Everything is as before, and the log says more."
+ msgstr ""
+ 
++#. Hades: label of setting "videoscreen.hadeshdr10plusdp", and the heading of its trial
++#: system/settings/settings.xml
++msgctxt "#66600"
++msgid "HDR10+ over DisplayPort"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadeshdr10plusdp"
++#: system/settings/settings.xml
++msgctxt "#66601"
++msgid "For a TV that takes HDR10+ and is connected through an adapter, a USB-C hub or the HDMI port of a mini PC: HDR10+ videos go out with their metadata for each scene. Without this they go out as HDR10, as always. When you turn this on, a test pattern plays for a few seconds and you are asked whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and this stays off. Your Yes is kept for this display only. It has not been tried on a real display yet."
++msgstr ""
++
++#. Hades: the trial of HDR10+ over DisplayPort, what it does
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66602"
++msgid "An HDR10+ test pattern will play for a few seconds.[CR][CR]If you see it with its colours right, choose Yes when asked. If the screen stays dark or the colours look wrong, do nothing: everything goes back by itself."
++msgstr ""
++
++#. Hades: the trial of HDR10+ over DisplayPort, while it waits for the signal
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66603"
++msgid "Setting up HDR10+. The screen may go dark for a moment: the picture comes back by itself."
++msgstr ""
++
++#. Hades: the trial of HDR10+ over DisplayPort, the question (it goes away by itself after 15 seconds)
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66604"
++msgid "Do you see the test pattern, with its colours right? If your TV shows the kind of signal, it should say HDR10+.[CR]Yes keeps HDR10+ on for this display. Without an answer, everything goes back in 15 seconds."
++msgstr ""
++
++#. Hades: the trial of HDR10+ over DisplayPort, after a Yes
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66605"
++msgid "HDR10+ is on for this display"
++msgstr ""
++
++#. Hades: the trial of HDR10+ over DisplayPort, it did not go out. {:s} is a short word for whoever reads the log
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66606"
++msgid "The test pattern went out as HDR10, without HDR10+, so there was nothing to judge. This stays off and your HDR videos look as before. Reason, for a report: {:s}"
++msgstr ""
++
++#. Hades: HDR10+ over DisplayPort, the display in use does not ask for it
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66607"
++msgid "This connection sends HDR10+ by itself, or the display does not say now that it takes it. Your HDR videos go on as they are."
++msgstr ""
++
+ #. Hades: Notice after "Remove safely" (#13420) on a removable drive, when it could not be unmounted. The name of the drive is above.
+ #: xbmc/storage/MediaManager.cpp
+ msgctxt "#66630"
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index d5c6a21bfb2a144603c990fb43be019eea9c149e..03e5eb6f19dbce2b51ed8bb36a2e20ed74552d44 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -6175,6 +6175,38 @@ msgctxt "#66599"
+ msgid "Dolby Vision at 1080p did not go out this time (the player information says: {0}). Everything is as before, and the log says more."
+ msgstr "Dolby Vision a 1080p no salió esta vez (la información del reproductor dice: {0}). Todo está como antes, y el registro dice más."
+ 
++msgctxt "#66600"
++msgid "HDR10+ over DisplayPort"
++msgstr "HDR10+ por DisplayPort"
++
++msgctxt "#66601"
++msgid "For a TV that takes HDR10+ and is connected through an adapter, a USB-C hub or the HDMI port of a mini PC: HDR10+ videos go out with their metadata for each scene. Without this they go out as HDR10, as always. When you turn this on, a test pattern plays for a few seconds and you are asked whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and this stays off. Your Yes is kept for this display only. It has not been tried on a real display yet."
++msgstr "Para una tele que admite HDR10+ y está conectada con un adaptador, un concentrador USB-C o el HDMI de una mini PC: los videos HDR10+ salen con sus metadatos de cada escena. Sin esto salen en HDR10, como siempre. Al activarlo se reproduce una carta de prueba durante unos segundos y se te pregunta si la ves bien. Si la pantalla se queda oscura, no hagas nada: todo vuelve solo y esto se queda apagado. Tu sí se guarda solo para esta pantalla. Todavía no se probó en una pantalla real."
++
++msgctxt "#66602"
++msgid "An HDR10+ test pattern will play for a few seconds.[CR][CR]If you see it with its colours right, choose Yes when asked. If the screen stays dark or the colours look wrong, do nothing: everything goes back by itself."
++msgstr "Se va a reproducir una carta de prueba en HDR10+ durante unos segundos.[CR][CR]Si la ves con sus colores bien, elige Sí cuando se te pregunte. Si la pantalla se queda oscura o los colores se ven mal, no hagas nada: todo vuelve solo."
++
++msgctxt "#66603"
++msgid "Setting up HDR10+. The screen may go dark for a moment: the picture comes back by itself."
++msgstr "Preparando HDR10+. La pantalla puede quedarse oscura un momento: la imagen vuelve sola."
++
++msgctxt "#66604"
++msgid "Do you see the test pattern, with its colours right? If your TV shows the kind of signal, it should say HDR10+.[CR]Yes keeps HDR10+ on for this display. Without an answer, everything goes back in 15 seconds."
++msgstr "¿Ves la carta de prueba, con sus colores bien? Si tu tele muestra el tipo de señal, debería decir HDR10+.[CR]Sí deja activado HDR10+ para esta pantalla. Sin respuesta, todo vuelve en 15 segundos."
++
++msgctxt "#66605"
++msgid "HDR10+ is on for this display"
++msgstr "HDR10+ está activado para esta pantalla"
++
++msgctxt "#66606"
++msgid "The test pattern went out as HDR10, without HDR10+, so there was nothing to judge. This stays off and your HDR videos look as before. Reason, for a report: {:s}"
++msgstr "La carta de prueba salió en HDR10, sin HDR10+, así que no había nada que juzgar. Esto se queda apagado y tus videos HDR se ven como antes. Motivo, por si envías un informe: {:s}"
++
++msgctxt "#66607"
++msgid "This connection sends HDR10+ by itself, or the display does not say now that it takes it. Your HDR videos go on as they are."
++msgstr "Esta conexión ya envía HDR10+ por sí sola, o la pantalla no dice ahora que lo admita. Tus videos HDR siguen como están."
++
+ msgctxt "#66630"
+ msgid "It is still in use and was not removed"
+ msgstr "Todavía está en uso y no se quitó"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index a311b815d3310468a0d4e1981a64168df1621125..eadfddcc1f940164c0d1f63a793b6b0b459a0886 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -947,6 +947,38 @@ msgctxt "#66599"
+ msgid "Dolby Vision at 1080p did not go out this time (the player information says: {0}). Everything is as before, and the log says more."
+ msgstr "Dolby Vision a 1080p no ha salido esta vez (la información del reproductor dice: {0}). Todo está como antes, y el registro dice más."
+ 
++msgctxt "#66600"
++msgid "HDR10+ over DisplayPort"
++msgstr "HDR10+ por DisplayPort"
++
++msgctxt "#66601"
++msgid "For a TV that takes HDR10+ and is connected through an adapter, a USB-C hub or the HDMI port of a mini PC: HDR10+ videos go out with their metadata for each scene. Without this they go out as HDR10, as always. When you turn this on, a test pattern plays for a few seconds and you are asked whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and this stays off. Your Yes is kept for this display only. It has not been tried on a real display yet."
++msgstr "Para una tele que admite HDR10+ y está conectada con un adaptador, un concentrador USB-C o el HDMI de un mini PC: los vídeos HDR10+ salen con sus metadatos de cada escena. Sin esto salen en HDR10, como siempre. Al activarlo se reproduce una carta de prueba durante unos segundos y se te pregunta si la ves bien. Si la pantalla se queda oscura, no hagas nada: todo vuelve solo y esto se queda apagado. Tu sí se guarda solo para esta pantalla. Todavía no se ha probado en una pantalla real."
++
++msgctxt "#66602"
++msgid "An HDR10+ test pattern will play for a few seconds.[CR][CR]If you see it with its colours right, choose Yes when asked. If the screen stays dark or the colours look wrong, do nothing: everything goes back by itself."
++msgstr "Se va a reproducir una carta de prueba en HDR10+ durante unos segundos.[CR][CR]Si la ves con sus colores bien, elige Sí cuando se te pregunte. Si la pantalla se queda oscura o los colores se ven mal, no hagas nada: todo vuelve solo."
++
++msgctxt "#66603"
++msgid "Setting up HDR10+. The screen may go dark for a moment: the picture comes back by itself."
++msgstr "Preparando HDR10+. La pantalla puede quedarse oscura un momento: la imagen vuelve sola."
++
++msgctxt "#66604"
++msgid "Do you see the test pattern, with its colours right? If your TV shows the kind of signal, it should say HDR10+.[CR]Yes keeps HDR10+ on for this display. Without an answer, everything goes back in 15 seconds."
++msgstr "¿Ves la carta de prueba, con sus colores bien? Si tu tele muestra el tipo de señal, debería decir HDR10+.[CR]Sí deja activado HDR10+ para esta pantalla. Sin respuesta, todo vuelve en 15 segundos."
++
++msgctxt "#66605"
++msgid "HDR10+ is on for this display"
++msgstr "HDR10+ está activado para esta pantalla"
++
++msgctxt "#66606"
++msgid "The test pattern went out as HDR10, without HDR10+, so there was nothing to judge. This stays off and your HDR videos look as before. Reason, for a report: {:s}"
++msgstr "La carta de prueba salió en HDR10, sin HDR10+, así que no había nada que juzgar. Esto se queda apagado y tus vídeos HDR se ven como antes. Motivo, por si envías un informe: {:s}"
++
++msgctxt "#66607"
++msgid "This connection sends HDR10+ by itself, or the display does not say now that it takes it. Your HDR videos go on as they are."
++msgstr "Esta conexión ya envía HDR10+ por sí sola, o la pantalla no dice ahora que lo admita. Tus vídeos HDR siguen como están."
++
+ msgctxt "#66630"
+ msgid "It is still in use and was not removed"
+ msgstr "Todavía está en uso y no se ha quitado"
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index db778b3a5bc9cb5dabee525b67bfff9d8db3b710..76811fab4e470e75b1ee2b3fa4479b43ad4b8e10 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -1791,6 +1791,38 @@ msgctxt "#66599"
+ msgid "Dolby Vision at 1080p did not go out this time (the player information says: {0}). Everything is as before, and the log says more."
+ msgstr "Dolby Vision a 1080p no salió esta vez (la información del reproductor dice: {0}). Todo está como antes, y el registro dice más."
+ 
++msgctxt "#66600"
++msgid "HDR10+ over DisplayPort"
++msgstr "HDR10+ por DisplayPort"
++
++msgctxt "#66601"
++msgid "For a TV that takes HDR10+ and is connected through an adapter, a USB-C hub or the HDMI port of a mini PC: HDR10+ videos go out with their metadata for each scene. Without this they go out as HDR10, as always. When you turn this on, a test pattern plays for a few seconds and you are asked whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and this stays off. Your Yes is kept for this display only. It has not been tried on a real display yet."
++msgstr "Para una tele que admite HDR10+ y está conectada con un adaptador, un concentrador USB-C o el HDMI de una mini PC: los videos HDR10+ salen con sus metadatos de cada escena. Sin esto salen en HDR10, como siempre. Al activarlo se reproduce una carta de prueba durante unos segundos y se te pregunta si la ves bien. Si la pantalla se queda oscura, no hagas nada: todo vuelve solo y esto se queda apagado. Tu sí se guarda solo para esta pantalla. Todavía no se probó en una pantalla real."
++
++msgctxt "#66602"
++msgid "An HDR10+ test pattern will play for a few seconds.[CR][CR]If you see it with its colours right, choose Yes when asked. If the screen stays dark or the colours look wrong, do nothing: everything goes back by itself."
++msgstr "Se va a reproducir una carta de prueba en HDR10+ durante unos segundos.[CR][CR]Si la ves con sus colores bien, elige Sí cuando se te pregunte. Si la pantalla se queda oscura o los colores se ven mal, no hagas nada: todo vuelve solo."
++
++msgctxt "#66603"
++msgid "Setting up HDR10+. The screen may go dark for a moment: the picture comes back by itself."
++msgstr "Preparando HDR10+. La pantalla puede quedarse oscura un momento: la imagen vuelve sola."
++
++msgctxt "#66604"
++msgid "Do you see the test pattern, with its colours right? If your TV shows the kind of signal, it should say HDR10+.[CR]Yes keeps HDR10+ on for this display. Without an answer, everything goes back in 15 seconds."
++msgstr "¿Ves la carta de prueba, con sus colores bien? Si tu tele muestra el tipo de señal, debería decir HDR10+.[CR]Sí deja activado HDR10+ para esta pantalla. Sin respuesta, todo vuelve en 15 segundos."
++
++msgctxt "#66605"
++msgid "HDR10+ is on for this display"
++msgstr "HDR10+ está activado para esta pantalla"
++
++msgctxt "#66606"
++msgid "The test pattern went out as HDR10, without HDR10+, so there was nothing to judge. This stays off and your HDR videos look as before. Reason, for a report: {:s}"
++msgstr "La carta de prueba salió en HDR10, sin HDR10+, así que no había nada que juzgar. Esto se queda apagado y tus videos HDR se ven como antes. Motivo, por si envías un informe: {:s}"
++
++msgctxt "#66607"
++msgid "This connection sends HDR10+ by itself, or the display does not say now that it takes it. Your HDR videos go on as they are."
++msgstr "Esta conexión ya envía HDR10+ por sí sola, o la pantalla no dice ahora que lo admita. Tus videos HDR siguen como están."
++
+ msgctxt "#66630"
+ msgid "It is still in use and was not removed"
+ msgstr "Todavía está en uso y no se quitó"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 2ed782c56d7f689a1c7980b2ce751e38295dfcce..0fd21696b8fb865e8034ff8fefd7323bfe251f04 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3661,6 +3661,23 @@
+           </dependencies>
+           <control type="toggle" />
+         </setting>
++        <!-- Hades: shown only where the output is a DisplayPort connector of an Intel graphics card
++             that can send HDR10+ and its display declares it; turned on, it is tried with that display
++             (windowing/gbm/WinSystemGbm.cpp, TrySetting()) -->
++        <setting id="videoscreen.hadeshdr10plusdp" type="boolean" label="66600" help="66601">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>3</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="visible" on="property" name="supportshdr10plusdp"/>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
+         <!-- Hades: taken over by videoscreen.hadesvrrvideomode (on: "always"); kept, hidden, as earlier
+              builds read it -->
+         <setting id="videoscreen.hadesvrrvideo" type="boolean">
+@@ -4430,7 +4447,7 @@
+       </setting>
+       <!-- Hades: native output at 1920x1080 where there is no mode of 3840x2160 for the video. Turned on, it is
+            tried with the display in use, and stays on only after a Yes (windowing/gbm/WinSystemGbm.cpp,
+-           TryDVRaster1080()) -->
++           TrySetting()) -->
+       <setting id="videoscreen.hadesdv1080" type="boolean" label="66590" help="66591">
+         <requirement>
+           <and>
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 2114e4f45334da60f4fbd8a29b65077e7b30817e..a33376031fe7dfe5ef70ded365feee07772f11ba 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -350,6 +350,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeshdmivrr",
+     "videoscreen.hadesvrrvideomode",
+     "videoscreen.hadesamdhdr10plusvrr",
++    "videoscreen.hadeshdr10plusdp",
+     "videoscreen.hadescontenttype",
+     "videoscreen.hadeswholemultiple",
+     "videoscreen.hadesdisplaywait", // (that of the display that is connected)
+@@ -889,12 +890,14 @@ void CDisplaySettings::OnSettingChanged(const std::shared_ptr<const CSetting>& s
+     if (!std::static_pointer_cast<const CSettingBool>(setting)->GetValue())
+       KODI::WINDOWING::MODE48::CMode48::Forget();
+   }
+-  // Hades: "Dolby Vision at 1080p": turned on, it is tried with the display in use
+-  else if (settingId == CSettings::SETTING_VIDEOSCREEN_HADESDV1080)
++  // Hades: "Dolby Vision at 1080p" and "HDR10+ over DisplayPort": turned on, they are tried with the
++  // display in use
++  else if (settingId == CSettings::SETTING_VIDEOSCREEN_HADESDV1080 ||
++           settingId == CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP)
+   {
+     if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem())
+-      winSystem->DVRaster1080Changed(
+-          std::static_pointer_cast<const CSettingBool>(setting)->GetValue());
++      winSystem->TriedSettingChanged(
++          settingId, std::static_pointer_cast<const CSettingBool>(setting)->GetValue());
+   }
+ }
+ 
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index 9a752fb1e32ac035de04554cc34b32b5c55a1ec6..db0d6c0c75023e6593fc32953abbb69f67e0ba84 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -215,6 +215,14 @@ bool SupportsAmdHdr10PlusVrr(const std::string& /*condition*/,
+   return winSystem && winSystem->SupportsAmdHdr10PlusVrr();
+ }
+ 
++bool SupportsHdr10PlusDpChoice(const std::string& /*condition*/,
++                            const std::string& /*value*/,
++                            const SettingConstPtr& /*setting*/)
++{
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->SupportsHdr10PlusDpChoice();
++}
++
+ // Hades: the setting of HDMI VRR in Kodi's mode sets, where the connector has NV_HDMI_VRR_OFF
+ bool SupportsHdmiVrrChoice(const std::string& /*condition*/,
+                            const std::string& /*value*/,
+@@ -740,6 +748,7 @@ void CSettingConditions::Initialize()
+   m_complexConditions.try_emplace("supportscontenttype", SupportsContentTypeChoice);
+   m_complexConditions.try_emplace("supportsvrrvideo", SupportsVrrVideoChoice);
+   m_complexConditions.try_emplace("supportsamdhdr10plusvrr", SupportsAmdHdr10PlusVrr);
++  m_complexConditions.try_emplace("supportshdr10plusdp", SupportsHdr10PlusDpChoice);
+   m_complexConditions.try_emplace("supportsdvmenus", SupportsDVMenusChoice);
+   m_complexConditions.try_emplace("supportsdv", SupportsDVDisplay);
+   m_complexConditions.try_emplace("hadesexpertlevel", IsSettingLevelExpert);
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index 191ca9dd42589461a2eda4cce067df2fbeef2c9d..10ff089dd438770ec313c612ec28069c34ae640e 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -800,7 +800,8 @@ void CSettings::InitializeISettingCallbacks()
+        CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS,
+        CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST,
+        CSettings::SETTING_VIDEOSCREEN_HADESTRY48HZ,
+-       CSettings::SETTING_VIDEOSCREEN_HADESDV1080});
++       CSettings::SETTING_VIDEOSCREEN_HADESDV1080,
++       CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP});
+   GetSettingsManager()->RegisterCallback(&AE::PEQ::CEqualizerSettings::GetInstance(),
+                                          {AE::PEQ::SETTING});
+   // Hades: the picture profiles: their text is read before it is kept, and their editor opens
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index c6a07594d4180e3d13db059115b9a149f6c65224..3cafebc531ac19bc4a3f5000e436ef1258c3244e 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -712,6 +712,7 @@ public:
+   //! 2 always
+   static constexpr auto SETTING_VIDEOSCREEN_HADESVRRVIDEOMODE = "videoscreen.hadesvrrvideomode";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESAMDHDR10PLUSVRR = "videoscreen.hadesamdhdr10plusvrr";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10PLUSDP = "videoscreen.hadeshdr10plusdp";
+   //! Hades: the boolean that it took over (on was "always"), kept hidden for earlier builds
+   static constexpr auto SETTING_VIDEOSCREEN_HADESVRRVIDEO = "videoscreen.hadesvrrvideo";
+   //! Hades: network control of a home-cinema projector (network/ProjectorControl.h)
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 90c14e65a1420e9da7ba0f09f05c6d92d61afd6f..21c104509b2acd80a580b080717ae3fb1cc08a8d 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -146,6 +146,9 @@ public:
+   //! VRR (vrr_capable is 1): the setting for it is shown.
+   virtual bool SupportsVrrVideoChoice() const { return false; }
+   virtual bool SupportsAmdHdr10PlusVrr() const { return false; }
++  //! \brief Hades: the output is a connector that sends HDR10+ only on request, and its display
++  //! declares HDR10+: the setting for it is shown.
++  virtual bool SupportsHdr10PlusDpChoice() const { return false; }
+   //! \brief Hades: whether a video goes at its own rate with VRR in the mode of the menus, which
+   //! gui is then set to: Kodi's choice of a mode ends there (CResolutionUtils::ChooseBestResolution()).
+   //! Asked before Kodi's choice (automatic false: the setting at "Always") and after it, with gui
+@@ -219,9 +222,10 @@ public:
+   //! \brief Hades: the test of Dolby Vision through the converter behind the output (a setting
+   //! action, on the thread of the GUI): nothing where the window system has no such output.
+   virtual void TestDVConverter() {}
+-  //! \brief Hades: "Dolby Vision at 1080p" (videoscreen.hadesdv1080) was turned on or off, by the
+-  //! user or by a reset (on the thread of the change): turned on, it is tried with the display in use.
+-  virtual void DVRaster1080Changed(bool on) {}
++  //! \brief Hades: a setting that is tried with the display in use when it is turned on (\p setting:
++  //! videoscreen.hadesdv1080, videoscreen.hadeshdr10plusdp) was turned on or off, by the user or by
++  //! a reset (on the thread of the change).
++  virtual void TriedSettingChanged(const std::string& setting, bool on) {}
+   //! \brief Hades: the connector of the output names, in HADES_BOOT_OPTION, the kernel option
+   //! of the boot menus that the setting \p setting changes (windowing/gbm/drm/BootOption.h): the
+   //! setting is shown.
+diff --git a/xbmc/windowing/gbm/HDR10PlusOutput.h b/xbmc/windowing/gbm/HDR10PlusOutput.h
+index f3d0526b49e0394961574185783dd43fd8ad8a83..071c4d8834b62b6d4f2928ec71b33e559cc355fd 100644
+--- a/xbmc/windowing/gbm/HDR10PlusOutput.h
++++ b/xbmc/windowing/gbm/HDR10PlusOutput.h
+@@ -13,6 +13,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <optional>
++#include <string_view>
+ 
+ namespace KODI
+ {
+@@ -30,9 +31,9 @@ namespace GBM
+  * HDR10PLUS_VSIF: a blob of the 27 bytes of its payload (KODI::UTILS::HDR10PLUS), 0 for none.
+  * The Hades patches give it: nvidia-open-kernel-modules-9020 (Turing, Ampere and Ada over HDMI,
+  * Ada over DisplayPort, T239 and Blackwell over both), and linux-9952 (the property, in DRM) with
+- * linux-9953 (amdgpu, DCN: HDMI and DisplayPort) and linux-9954 (i915 and xe: HDMI, where no HDMI
+- * VIC or 3D is signalled, so not at 2160p24, 25 or 30). A driver refuses, in the commit, what it
+- * cannot send.
++ * linux-9953 (amdgpu, DCN: HDMI and DisplayPort), linux-9954 (i915 and xe: HDMI, where no HDMI
++ * VIC or 3D is signalled, so not at 2160p24, 25 or 30) and linux-9867 (i915 and xe: DisplayPort, in
++ * any mode, only on request: OnRequest()). A driver refuses, in the commit, what it cannot send.
+  *
+  * The payload of a frame goes out only while the HDR of its video is signalled as PQ (HDR10:
+  * HDR10+ is HDR10 and its metadata), the display declares HDR10+ (its HDR10+ vendor-specific
+@@ -83,7 +84,7 @@ public:
+     bool display = false; //!< the display declares HDR10+ (a block of any application version)
+     //! Hades: the application version of the display's block, -1 without one (VersionFits())
+     int receiverVersion = -1;
+-    bool driver = false; //!< the connector has HDR10PLUS_VSIF
++    bool driver = false; //!< the connector has HDR10PLUS_VSIF, and sends it (OnRequest())
+     //! the request of the frame carries no change of the HDR signalling and no modeset. A payload
+     //! is never queued with one: a driver that refuses it would take the HDR10 or the mode of the
+     //! video with it (CDRMAtomic falls back to the request before). The next frame sends it.
+@@ -94,6 +95,18 @@ public:
+     bool withMode = false;
+   };
+ 
++  /*!
++   * \brief Hades (since 3.0): the connector, of the type that DRM names it by, sends HDR10+ only
++   *        where the person asked for it and saw it on the display in use: DisplayPort of i915 and
++   *        xe, where the display is mostly behind a DisplayPort to HDMI converter (an adapter, a
++   *        USB-C hub, the chip of a mini PC), and what the converter makes of the packet nobody can
++   *        tell from here. The other connectors send it by themselves, as they did.
++   */
++  static bool OnRequest(std::string_view driver, std::string_view connectorType)
++  {
++    return (driver == "i915" || driver == "xe") && !connectorType.starts_with("HDMI");
++  }
++
+   //! Hades: the application version of a payload (PB4, bits 7 and 6)
+   static int PayloadVersion(const Payload& payload) { return payload[3] >> 6; }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 12de0e1259d9681e0935016cf5c6e39f8d6eeb07..363bf15af3d4b3776c522a5a729609ab3d799aa7 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2463,29 +2463,9 @@ DVBRIDGE::Rasters CWinSystemGbm::DVRasters() const
+ #ifdef HAVE_DVBRIDGE
+   if (m_dvTrial.load() == DV_TRIAL::Way::RASTER_1080)
+     return DVBRIDGE::Rasters::ONLY_1080;
+-  int on = m_dvRaster1080On;
+-  if (on < 0)
+-  {
+-    // not read yet since the last video started, or since another display came
+-    const auto component = CServiceBroker::GetSettingsComponent();
+-    const auto settings = component ? component->GetSettings() : nullptr;
+-    on = settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDV1080) &&
+-                 settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDV1080)
+-             ? 1
+-             : 0;
+-    // (the file of the answers is read only where the setting is on)
+-    if (on && !DVTrialKept(DV_TRIAL::Way::RASTER_1080))
+-    {
+-      on = 0;
+-      CLog::Log(LOGINFO, "DVBridge: Dolby Vision at 1920x1080 is on in the settings, and nobody "
+-                         "said that this display shows it: 3840x2160 alone. Turning the setting "
+-                         "off and on again tries it with this display");
+-    }
+-    if (settings)
+-      m_dvRaster1080On = on;
+-  }
+   // (the Standard signal alone goes out in that size)
+-  if (on > 0 && NativeDVSignal() == DV_DISPLAY::Signal::STANDARD)
++  if (TriedSettingOn(DV_TRIAL::Way::RASTER_1080) &&
++      NativeDVSignal() == DV_DISPLAY::Signal::STANDARD)
+     return DVBRIDGE::Rasters::BOTH;
+ #endif
+   return DVBRIDGE::Rasters::ONLY_2160;
+@@ -2500,8 +2480,10 @@ namespace
+ {
+ //! Hades: the tests of a converter that are kept (DV_CONVERTER::ReadKept()), with the profile
+ constexpr const char* DV_CONVERTER_TESTS = "special://profile/hades-dv-converters.txt";
+-//! ... and the test pattern of the trials of native output (the package hades-patterns)
++//! ... and the test pattern of the trials of native output (the package hades-patterns), and the same
++//! one in HDR10+
+ constexpr const char* DV_TRIAL_PATTERN = "/usr/share/hades/patterns/hades-converter-dv81.mkv";
++constexpr const char* HDR10PLUS_TRIAL_PATTERN = "/usr/share/hades/patterns/hades-trial-hdr10plus.mkv";
+ 
+ std::vector<DV_CONVERTER::Kept> ReadDVConverterTests()
+ {
+@@ -2534,6 +2516,32 @@ bool WriteDVConverterTests(const std::vector<DV_CONVERTER::Kept>& kept)
+   return WriteDVText(DV_CONVERTER_TESTS, DV_CONVERTER::WriteKept(kept));
+ }
+ 
++//! A setting that is tried with the display in use when it is turned on, and what its trial says
++struct TriedSetting
++{
++  DV_TRIAL::Way way;
++  const char* id;
++  const char* what; //!< for the log
++  uint32_t heading;
++  uint32_t explain;
++  uint32_t waiting;
++  uint32_t question;
++  uint32_t kept; //!< after a Yes
++  uint32_t left; //!< after a No
++  uint32_t notOut; //!< it did not go out, with why
++};
++constexpr TriedSetting TRIED_SETTINGS[] = {
++    {DV_TRIAL::Way::RASTER_1080, CSettings::SETTING_VIDEOSCREEN_HADESDV1080,
++     "Dolby Vision at 1920x1080", 66590, 66592, 66593, 66594, 66595, 66596, 66599},
++    {DV_TRIAL::Way::HDR10PLUS_DP, CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP,
++     "HDR10+ over DisplayPort", 66600, 66602, 66603, 66604, 66605, 66596, 66606},
++};
++
++const TriedSetting& TriedSettingOf(DV_TRIAL::Way way)
++{
++  return way == DV_TRIAL::Way::HDR10PLUS_DP ? TRIED_SETTINGS[1] : TRIED_SETTINGS[0];
++}
++
+ //! The answers of the trials of a way of sending native output (DV_TRIAL::ReadKept()), with the
+ //! profile
+ constexpr const char* DV_TRIAL_ANSWERS = "special://profile/hades-dv-displays.txt";
+@@ -2668,6 +2676,7 @@ void CWinSystemGbm::SetDVConverterDisplay(const std::vector<uint8_t>& edid)
+   UpdateDVConverterTested();
+   // (the answers of the trials are of the display)
+   m_dvRaster1080On = -1;
++  m_hdr10PlusDpOn = -1;
+ }
+ 
+ std::pair<std::string, std::string> CWinSystemGbm::DVConverterSeen() const
+@@ -2733,9 +2742,9 @@ bool OffersDVRaster1080(const CDRMConnector& connector)
+ }
+ } // namespace
+ 
+-// Hades: a trial of a way of sending native Dolby Vision (DVTrial.h), on the thread of the GUI. The
+-// Dolby Vision test pattern plays with that way allowed; once native output went out, a question
+-// that goes away by itself after 15 seconds asks whether the pattern shows, and only a Yes counts.
++// Hades: a trial of a way of sending native Dolby Vision or HDR10+ (DVTrial.h), on the thread of the
++// GUI. The test pattern plays with that way allowed; once it went out (NoteDVTrial()), a question that
++// goes away by itself after 15 seconds asks whether the pattern shows, and only a Yes counts.
+ // While it waits, a progress dialog draws the frames: the video starts under it, and a screen that
+ // stays black goes back by itself. What it allows is allowed in memory only, until it ends.
+ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+@@ -2746,6 +2755,7 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+   using namespace std::chrono_literals;
+   using DV_TRIAL::End;
+   reason.clear();
++  const char* const pattern = DV_TRIAL::IsNative(way) ? DV_TRIAL_PATTERN : HDR10PLUS_TRIAL_PATTERN;
+   const unsigned int events = output.link.hotplugs;
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   auto sameLink = [&]()
+@@ -2764,7 +2774,7 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+   auto chart = [&]()
+   {
+     const auto item = g_application.CurrentFileItemPtr();
+-    return item && item->GetPath() == DV_TRIAL_PATTERN;
++    return item && item->GetPath() == pattern;
+   };
+   auto interrupted = [&]()
+   {
+@@ -2801,10 +2811,10 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+   auto* gui = CServiceBroker::GetGUI();
+   auto* progress =
+       gui ? gui->GetWindowManager().GetWindow<CGUIDialogProgress>(WINDOW_DIALOG_PROGRESS) : nullptr;
+-  if (!progress || !XFILE::CFile::Exists(DV_TRIAL_PATTERN))
++  if (!progress || !XFILE::CFile::Exists(pattern))
+   {
+-    CLog::Log(LOGERROR, "DVBridge: the trial of Dolby Vision {}: {}", texts.what,
+-              progress ? std::string(DV_TRIAL_PATTERN) + " is not there"
++    CLog::Log(LOGERROR, "DVBridge: the trial of {}: {}", texts.what,
++              progress ? std::string(pattern) + " is not there"
+                        : std::string("no progress dialog"));
+     CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Error, texts.heading,
+                                           CGUIUtils::GetHadesString(63809, 55809));
+@@ -2812,7 +2822,7 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+   }
+ 
+   CLog::Log(LOGINFO,
+-            "DVBridge: the trial of Dolby Vision {} with this display starts: its test pattern "
++            "DVBridge: the trial of {} with this display starts: its test pattern "
+             "goes out that way, and nothing is kept unless the person says Yes",
+             texts.what);
+   {
+@@ -2822,12 +2832,12 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+   m_dvTrialNative = false;
+   m_dvTrial = way;
+   COutputHandover::SetConverterTrial(way == DV_TRIAL::Way::CONVERTER);
+-  CFileItem item(DV_TRIAL_PATTERN, false);
++  CFileItem item(pattern, false);
+   item.SetLabel(texts.heading);
+   CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PLAY, 0, 0,
+                                              static_cast<void*>(new CFileItem(item)));
+ 
+-  // until native output went out, 20 seconds at most (the frames are drawn meanwhile)
++  // until it went out, 20 seconds at most (the frames are drawn meanwhile)
+   progress->SetHeading(CVariant{texts.heading});
+   progress->SetText(CVariant{texts.waiting});
+   progress->ShowProgressBar(false);
+@@ -2894,15 +2904,14 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+   if (!native)
+   {
+     CLog::Log(LOGINFO,
+-              "DVBridge: the trial of Dolby Vision {} ended without native output ({}): nothing "
+-              "is kept",
+-              texts.what,
++              "DVBridge: the trial of {} ended without {} ({}): nothing is kept",
++              texts.what, DV_TRIAL::IsNative(way) ? "native output" : "HDR10+ on the output",
+               reason.empty() ? std::string("no reason was given")
+                              : "the reason of the player information: " + reason);
+     return End::NO_NATIVE;
+   }
+   const bool works = DV_CONVERTER::TestConfirmed(native, yes, dismissed);
+-  CLog::Log(LOGINFO, "DVBridge: the trial of Dolby Vision {} with this display: {}", texts.what,
++  CLog::Log(LOGINFO, "DVBridge: the trial of {} with this display: {}", texts.what,
+             works ? "Yes" : "No, or no answer in 15 seconds");
+   return works ? End::YES : End::NO;
+ }
+@@ -2941,7 +2950,7 @@ void CWinSystemGbm::TestDVConverter()
+   std::string reason;
+   const DV_TRIAL::End end = RunDVTrial(
+       DV_TRIAL::Way::CONVERTER, output,
+-      {"through the converter " + described, heading,
++      {"Dolby Vision through the converter " + described, heading,
+        StringUtils::Format(DVConverterString(60702), described), DVConverterString(60704),
+        DVConverterString(60705)},
+       reason);
+@@ -2995,14 +3004,47 @@ bool CWinSystemGbm::KeepDVTrial(DV_TRIAL::Way way, bool yes)
+   return after == before || WriteDVText(DV_TRIAL_ANSWERS, DV_TRIAL::WriteKept(after));
+ }
+ 
+-void CWinSystemGbm::DVRaster1080Changed(bool on)
++bool CWinSystemGbm::TriedSettingOn(DV_TRIAL::Way way) const
+ {
+-  if (m_dvRaster1080Answered)
++  if (m_dvTrial.load() == way)
++    return true;
++  std::atomic<int>& latched =
++      way == DV_TRIAL::Way::HDR10PLUS_DP ? m_hdr10PlusDpOn : m_dvRaster1080On;
++  int on = latched;
++  if (on < 0)
++  {
++    // not read yet since the last video started, or since another display came
++    const TriedSetting& tried = TriedSettingOf(way);
++    const auto component = CServiceBroker::GetSettingsComponent();
++    const auto settings = component ? component->GetSettings() : nullptr;
++    on = settings && settings->GetSetting(tried.id) && settings->GetBool(tried.id) ? 1 : 0;
++    // (the file of the answers is read only where the setting is on)
++    if (on && !DVTrialKept(way))
++    {
++      on = 0;
++      CLog::Log(LOGINFO, "DVBridge: {} is on in the settings, and nobody said that this display "
++                         "shows it: it is not used. Turning the setting off and on again tries it "
++                         "with this display", tried.what);
++    }
++    if (settings)
++      latched = on;
++  }
++  return on > 0;
++}
++
++void CWinSystemGbm::TriedSettingChanged(const std::string& setting, bool on)
++{
++  const auto tried = std::find_if(std::begin(TRIED_SETTINGS), std::end(TRIED_SETTINGS),
++                                  [&](const TriedSetting& t) { return setting == t.id; });
++  if (tried == std::end(TRIED_SETTINGS) || m_dvTrialAnswered)
+     return;
+   if (!on)
+   {
+-    // (what plays goes on as it is: the setting is read again with the next video)
+-    KeepDVTrial(DV_TRIAL::Way::RASTER_1080, false);
++    KeepDVTrial(tried->way, false);
++    // (HDR10+ stops with the next frame, and the video goes on as HDR10. The size of a video that
++    // plays stays as it is: that setting is read again with the next one)
++    if (tried->way == DV_TRIAL::Way::HDR10PLUS_DP)
++      m_hdr10PlusDpOn = 0;
+     return;
+   }
+   // The trial starts once the change of the setting is done, on the thread of the GUI. The window
+@@ -3013,8 +3055,9 @@ void CWinSystemGbm::DVRaster1080Changed(bool on)
+   struct Call
+   {
+     KODI::MESSAGING::ThreadMessageCallback message;
++    DV_TRIAL::Way way;
+   };
+-  auto* call = new Call{};
++  auto* call = new Call{{}, tried->way};
+   call->message.userptr = call;
+   // (freed if Kodi stops before it is run)
+   call->message.discard = [](void* data) { delete static_cast<Call*>(data); };
+@@ -3022,33 +3065,36 @@ void CWinSystemGbm::DVRaster1080Changed(bool on)
+   {
+     std::unique_ptr<Call> owned(static_cast<Call*>(data));
+     if (auto* gbm = dynamic_cast<CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
+-      gbm->TryDVRaster1080();
++      gbm->TrySetting(owned->way);
+   };
+   messenger->PostMsg(TMSG_CALLBACK, -1, -1, &call->message);
+ }
+ 
+-// Hades: "Dolby Vision at 1080p" was turned on: its trial with the display in use (RunDVTrial()).
+-// The setting is off while it runs, and on again only after a Yes that could be kept, so a power cut
+-// or a Kodi that ends in the middle finds it off.
+-void CWinSystemGbm::TryDVRaster1080()
++// Hades: a setting that is tried with the display in use (TRIED_SETTINGS) was turned on: its trial
++// (RunDVTrial()). The setting is off while it runs, and on again only after a Yes that could be kept,
++// so a power cut or a Kodi that ends in the middle finds it off.
++void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)
+ {
++  const TriedSetting& tried = TriedSettingOf(way);
+   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-  if (m_dvTrial.load() != DV_TRIAL::Way::NONE ||
+-      !settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDV1080))
++  if (m_dvTrial.load() != DV_TRIAL::Way::NONE || !settings->GetBool(tried.id))
+     return;
+-  settings->SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDV1080, false);
++  settings->SetBool(tried.id, false);
+ 
+   const auto text = [](uint32_t id)
+   { return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id); };
+-  const std::string heading = text(66590);
++  const std::string heading = text(tried.heading);
+   const DVTrialOutput output = DVTrialOutputNow();
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   std::string refused;
+   if (output.link.display.empty())
+     refused = DVConverterString(60709);
+-  else if (DVTurnedOff() || NativeDVSignal() != DV_DISPLAY::Signal::STANDARD)
++  else if (way == DV_TRIAL::Way::HDR10PLUS_DP && !SupportsHdr10PlusDpChoice())
++    refused = text(66607);
++  else if (way == DV_TRIAL::Way::RASTER_1080 &&
++           (DVTurnedOff() || NativeDVSignal() != DV_DISPLAY::Signal::STANDARD))
+     refused = text(66597);
+-  else if (!OffersDVRaster1080(*output.drm->GetConnector()))
++  else if (way == DV_TRIAL::Way::RASTER_1080 && !OffersDVRaster1080(*output.drm->GetConnector()))
+     refused = text(66598);
+   else if (player && player->IsPlaying())
+     refused = DVConverterString(60711);
+@@ -3058,32 +3104,33 @@ void CWinSystemGbm::TryDVRaster1080()
+     return;
+   }
+   std::string reason;
+-  const DV_TRIAL::End end =
+-      RunDVTrial(DV_TRIAL::Way::RASTER_1080, output,
+-                 {"at 1920x1080", heading, text(66592), text(66593), text(66594)}, reason);
++  const DV_TRIAL::End end = RunDVTrial(
++      way, output,
++      {tried.what, heading, text(tried.explain), text(tried.waiting), text(tried.question)}, reason);
+   m_dvRaster1080On = -1;
++  m_hdr10PlusDpOn = -1;
+   if (end == DV_TRIAL::End::NO_NATIVE)
+   {
+     KODI::MESSAGING::HELPERS::ShowOKDialogText(
+         CVariant{heading},
+-        CVariant{StringUtils::Format(text(66599), reason.empty() ? "-" : reason)});
++        CVariant{StringUtils::Format(text(tried.notOut), reason.empty() ? "-" : reason)});
+     return;
+   }
+   if (!DV_TRIAL::Answered(end))
+     return;
+-  const bool kept = end == DV_TRIAL::End::YES && KeepDVTrial(DV_TRIAL::Way::RASTER_1080, true);
++  const bool kept = end == DV_TRIAL::End::YES && KeepDVTrial(way, true);
+   if (end == DV_TRIAL::End::YES && !kept)
+-    CLog::Log(LOGWARNING, "DVBridge: the answer could not be written to {}: Dolby Vision at "
+-                          "1920x1080 stays off", DV_TRIAL_ANSWERS);
++    CLog::Log(LOGWARNING, "DVBridge: the answer could not be written to {}: {} stays off",
++              DV_TRIAL_ANSWERS, tried.what);
+   if (kept)
+   {
+-    m_dvRaster1080Answered = true;
+-    settings->SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDV1080, true);
+-    m_dvRaster1080Answered = false;
++    m_dvTrialAnswered = true;
++    settings->SetBool(tried.id, true);
++    m_dvTrialAnswered = false;
+   }
+   CGUIDialogKaiToast::QueueNotification(
+       kept ? CGUIDialogKaiToast::Info : CGUIDialogKaiToast::Warning, heading,
+-      text(kept ? 66595 : 66596));
++      text(kept ? tried.kept : tried.left));
+ }
+ 
+ int CWinSystemGbm::DVConverterUse() const
+@@ -3131,7 +3178,12 @@ void CWinSystemGbm::TestDVConverter()
+ {
+ }
+ 
+-void CWinSystemGbm::DVRaster1080Changed(bool)
++bool CWinSystemGbm::TriedSettingOn(DV_TRIAL::Way) const
++{
++  return false;
++}
++
++void CWinSystemGbm::TriedSettingChanged(const std::string&, bool)
+ {
+ }
+ 
+@@ -3411,8 +3463,10 @@ bool CWinSystemGbm::DVNewVideo()
+       CLog::Log(LOGINFO, "DVBridge: Dolby Vision Low-Latency is {} in the settings",
+                 now ? "turned on" : "turned off");
+   }
+-  // Hades: and Dolby Vision at 1920x1080 (DVRasters())
++  // Hades: and Dolby Vision at 1920x1080 (DVRasters()), and HDR10+ over DisplayPort
++  // (HDR10PlusSends())
+   m_dvRaster1080On = -1;
++  m_hdr10PlusDpOn = -1;
+   // Hades: and the HDMI 1.4b signalling
+   {
+     const bool before = m_dvHdmi14bOn > 0;
+@@ -7455,6 +7509,14 @@ bool CWinSystemGbm::SupportsAmdHdr10PlusVrr() const
+   return info && info->SupportsHDR10Plus();
+ }
+ 
++bool CWinSystemGbm::SupportsHdr10PlusDpChoice() const
++{
++  if (!m_hdr10PlusDpChoice)
++    return false;
++  const auto info = DisplayInfo();
++  return info && info->SupportsHDR10Plus();
++}
++
+ KODI::WINDOWING::GBM::VRR_VIDEO::Mode CWinSystemGbm::VrrVideoMode() const
+ {
+   // (off, the default, where it cannot be read)
+@@ -8168,7 +8230,8 @@ CDVPlusModeStart::MidVideo CWinSystemGbm::HDR10PlusStartMidVideo(std::string& wh
+   what =
+       StringUtils::Format("{} at {}x{} {:.3f} Hz", driver, mode->hdisplay, mode->vdisplay, refresh);
+   const CDVPlusModeStart::MidVideo how = CDVPlusModeStart::ForMidVideo(
+-      CDVPlusModeStart::NeededFor(driver, mode->hdisplay, mode->vdisplay, refresh),
++      !HDR10PlusOnRequest(*drm->GetConnector()) &&
++          CDVPlusModeStart::NeededFor(driver, mode->hdisplay, mode->vdisplay, refresh),
+       HDR10PlusChangesAviAfterMode(), m_ctaVicKept.Kept(CtaVicMode()));
+   if (how == CDVPlusModeStart::MidVideo::MODE_AGAIN)
+   {
+@@ -8203,12 +8266,22 @@ int CWinSystemGbm::HDR10PlusOutputVersion() const
+ {
+   CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
+   const auto info = DisplayInfo();
+-  if (!info || !info->DeclaresHDR10Plus() || !connector ||
+-      !connector->SupportsProperty(CHDR10PlusOutput::PROPERTY))
++  if (!info || !info->DeclaresHDR10Plus() || !connector || !HDR10PlusSends(*connector))
+     return -1;
+   return std::min(info->HDR10PlusVersion(), 1);
+ }
+ 
++bool CWinSystemGbm::HDR10PlusOnRequest(CDRMConnector& connector) const
++{
++  return CHDR10PlusOutput::OnRequest(m_DRM->DriverName(), connector.GetType());
++}
++
++bool CWinSystemGbm::HDR10PlusSends(CDRMConnector& connector) const
++{
++  return connector.SupportsProperty(CHDR10PlusOutput::PROPERTY) &&
++         (!HDR10PlusOnRequest(connector) || TriedSettingOn(DV_TRIAL::Way::HDR10PLUS_DP));
++}
++
+ void CWinSystemGbm::ResetHDR10Plus()
+ {
+   auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+@@ -8285,7 +8358,7 @@ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& o
+   // (Hades: a block of any application version, and the payload only of one it takes)
+   output.display = info && info->DeclaresHDR10Plus();
+   output.receiverVersion = info ? info->HDR10PlusVersion() : -1;
+-  output.driver = connector->SupportsProperty(CHDR10PlusOutput::PROPERTY);
++  output.driver = HDR10PlusSends(*connector);
+   const bool modeset = drm->ModesetPending();
+   const auto hdr = drm->RequestValue(connector, "HDR_OUTPUT_METADATA");
+   // A light-only update can share the packet. Its fallback preserves the packet.
+@@ -8316,9 +8389,14 @@ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& o
+       !(m_hdr10PlusTold & TOLD_NO_DRIVER))
+   {
+     m_hdr10PlusTold |= TOLD_NO_DRIVER;
+-    CLog::Log(LOGINFO, "HDR10+: the display declares HDR10+, but its driver has no {} on this "
+-                       "connector: the video goes out as HDR10",
+-              CHDR10PlusOutput::PROPERTY);
++    if (connector->SupportsProperty(CHDR10PlusOutput::PROPERTY))
++      CLog::Log(LOGINFO, "HDR10+: the display declares HDR10+, and it goes out over DisplayPort only "
++                         "where \"HDR10+ over DisplayPort\" is on for this display: the video goes "
++                         "out as HDR10");
++    else
++      CLog::Log(LOGINFO, "HDR10+: the display declares HDR10+, but its driver has no {} on this "
++                         "connector: the video goes out as HDR10",
++                CHDR10PlusOutput::PROPERTY);
+   }
+ 
+   // Hades: metadata of a version the display does not take go out as nothing (VersionFits())
+@@ -8402,7 +8480,12 @@ void CWinSystemGbm::HDR10PlusCommitted()
+     if (const auto error = drm->TakeHDR10PlusTestError())
+       m_hdr10Plus.TestFailed(*error);
+   }
+-  if (!m_hdr10Plus.Committed(connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY)))
++  const bool refused =
++      m_hdr10Plus.Committed(connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY));
++  // Hades: the trial of HDR10+ over DisplayPort waits for it, and says why not
++  if (m_dvTrial.load() == DV_TRIAL::Way::HDR10PLUS_DP)
++    NoteDVTrial(HDR10PlusSent().has_value(), refused ? "refused" : HdrNotSentCode());
++  if (!refused)
+     return;
+   // Hades: where the commit of the mode went without metadata on a driver that signals the mode
+   // otherwise with HDR10+, that is the likely reason (CDVPlusModeStart)
+@@ -8420,7 +8503,8 @@ void CWinSystemGbm::HDR10PlusCommitted()
+     const double refresh = mode && mode->htotal && mode->vtotal
+                                ? mode->clock * 1000.0 / (mode->htotal * mode->vtotal)
+                                : 0;
+-    if (mode && CDVPlusModeStart::NeededFor(driver, mode->hdisplay, mode->vdisplay, refresh))
++    if (mode && !HDR10PlusOnRequest(*connector) &&
++        CDVPlusModeStart::NeededFor(driver, mode->hdisplay, mode->vdisplay, refresh))
+       likely = StringUtils::Format(
+           ". The likely reason: {} ({}x{} at {:.3f} Hz), and {} sends HDR10+ at this mode only "
+           "where a commit of the mode carries it (it then names the mode by its CTA VIC in place "
+@@ -9072,6 +9156,9 @@ void CWinSystemGbm::ReadOutputFormat(CDRMConnector& connector)
+       m_DRM->DriverName(), connector.GetType(),
+       connector.GetPropertyValue(VRR_VIDEO::AMD_HDR10PLUS_VRR),
+       connector.SupportsProperty(CHDR10PlusOutput::PROPERTY), m_vrrVideoChoice);
++  // Hades: it sends HDR10+, on request only: the setting for it is shown (SupportsHdr10PlusDpChoice())
++  m_hdr10PlusDpChoice =
++      connector.SupportsProperty(CHDR10PlusOutput::PROPERTY) && HDR10PlusOnRequest(connector);
+   if (connector.SupportsProperty("vrr_capable"))
+     CLog::Log(LOGINFO, "VRR video: {} {} variable refresh (vrr_capable {})", connector.GetName(),
+               m_vrrVideoChoice ? "offers" : "does not offer",
+@@ -9851,8 +9938,7 @@ CHDRCapabilities CWinSystemGbm::GetDisplayHDRCapabilities() const
+ 
+   // Hades: HDR10+ where its dynamic metadata goes out with each frame (SetHDR10Plus())
+   CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
+-  if (info->SupportsHDR10Plus() && connector &&
+-      connector->SupportsProperty(CHDR10PlusOutput::PROPERTY))
++  if (info->SupportsHDR10Plus() && connector && HDR10PlusSends(*connector))
+     caps.SetHDR10Plus();
+ 
+ #ifdef HAVE_DVBRIDGE
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 462b500262bad3c0fedb49e9b474ec49790cc594..10c8a3e374c17f5e1406f3c7275f52b7045fd05d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -353,6 +353,7 @@ public:
+   bool SupportsHdmiVrrChoice() const override { return m_hdmiVrrChoice; }
+   bool SupportsVrrVideoChoice() const override { return m_vrrVideoChoice; }
+   bool SupportsAmdHdr10PlusVrr() const override;
++  bool SupportsHdr10PlusDpChoice() const override;
+   bool SupportsContentTypeChoice() const override { return m_contentTypeChoice; }
+   bool TakeVideoAtOwnRate(float fps,
+                           bool is3D,
+@@ -412,8 +413,9 @@ public:
+   //! Hades: the test of Dolby Vision through the converter behind the output (DVConverter.h), from
+   //! its setting: a test pattern, and a question that goes away by itself after 15 seconds
+   void TestDVConverter() override;
+-  //! Hades: videoscreen.hadesdv1080 changed: turned on, its trial with the display in use starts
+-  void DVRaster1080Changed(bool on) override;
++  //! Hades: videoscreen.hadesdv1080 or videoscreen.hadeshdr10plusdp changed: turned on, its trial
++  //! with the display in use starts
++  void TriedSettingChanged(const std::string& setting, bool on) override;
+   //! Hades: the sizes that native output may go out in now (DVBRIDGE::Rasters). Any thread.
+   DVBRIDGE::Rasters DVRasters() const;
+   //! Hades: the connector names the kernel option of the boot menus of that setting (read when the
+@@ -593,6 +595,11 @@ protected:
+   //! version its block declares, 1 at most (what Kodi codes), where the connector has
+   //! HDR10PLUS_VSIF; -1 where none may (CHDR10PlusOutput::VersionFits())
+   int HDR10PlusOutputVersion() const;
++  //! Hades: that connector sends HDR10+: it has HDR10PLUS_VSIF and, where it takes a request
++  //! (HDR10PlusOnRequest()), that is on for this display. HDR10+ on its way out asks this once a
++  //! frame: no setting and no file is read for it but once a video.
++  bool HDR10PlusSends(CDRMConnector& connector) const;
++  bool HDR10PlusOnRequest(CDRMConnector& connector) const;
+   //! Hades: the request of this frame is the commit of the mode of the video, with its HDR
+   //! signalling: an HDR10+ payload goes with it (CHDR10PlusOutput::WithMode())
+   bool HDR10PlusWithModeNow() const;
+@@ -1131,9 +1138,13 @@ protected:
+   //! Hades: native output may go out at 1920x1080 on this display: videoscreen.hadesdv1080, and the
+   //! Yes of its trial, read as m_dvTurnedOff is: -1 not read yet
+   mutable std::atomic<int> m_dvRaster1080On{-1};
++  //! Hades: ... and HDR10+ through a DisplayPort connector of i915 or xe: videoscreen.hadeshdr10plusdp
++  mutable std::atomic<int> m_hdr10PlusDpOn{-1};
++  //! ... either of them, with its trial while it runs
++  bool TriedSettingOn(DV_TRIAL::Way way) const;
+   //! ... the setting is turned on after that Yes: no trial (the thread of the GUI)
+-  bool m_dvRaster1080Answered{false};
+-  void TryDVRaster1080();
++  bool m_dvTrialAnswered{false};
++  void TrySetting(DV_TRIAL::Way way);
+   //! ... and the size that native output was last taken in (BeginDVBridge())
+   DVBRIDGE::RasterSize m_dvRaster;
+   //! Hades: Dolby Vision Low-Latency is turned on in the settings (videoscreen.hadesdvlowlatency),
+@@ -1203,6 +1214,8 @@ protected:
+   //! Hades: the connector has DVBRIDGE_DV_CONVERTER, and the setting for it is shown
+   //! (SupportsDVConverterChoice()); read when the output is chosen (ReadDVConverterOutput())
+   std::atomic<bool> m_dvConverterChoice{false};
++  //! Hades: the output sends HDR10+ only on request (SupportsHdr10PlusDpChoice()); read with it
++  std::atomic<bool> m_hdr10PlusDpChoice{false};
+   void ReadDVConverterOutput(CDRMConnector& connector);
+   //! Hades: the converter behind the output read again (when the output is taken, after each
+   //! hot-plug event, around its test): whether the setting for it is shown, who it is, what its
+@@ -1230,14 +1243,14 @@ protected:
+   //! ... what it says
+   struct DVTrialTexts
+   {
+-    std::string what; //!< the way, for the log ("at 1920x1080")
++    std::string what; //!< the way, for the log ("Dolby Vision at 1920x1080")
+     std::string heading;
+     std::string explain; //!< what will happen, before it starts
+-    std::string waiting; //!< while native output is set up
++    std::string waiting; //!< while the output is set up
+     std::string question; //!< does the pattern show? (15 seconds)
+   };
+-  //! ... and the trial itself, on the thread of the GUI; reason: why native output did not go out,
+-  //! the code of the player information
++  //! ... and the trial itself, on the thread of the GUI; reason: why it did not go out, the code of
++  //! the player information
+   DV_TRIAL::End RunDVTrial(DV_TRIAL::Way way,
+                            const DVTrialOutput& output,
+                            const DVTrialTexts& texts,
+@@ -1247,7 +1260,7 @@ protected:
+   bool DVTrialKept(DV_TRIAL::Way way) const;
+   bool KeepDVTrial(DV_TRIAL::Way way, bool yes);
+   //! Hades: a trial notes whether native output went out, and why not (from the publication of the
+-  //! Dolby Vision page, on the thread that presents)
++  //! Dolby Vision page, on the thread that presents), or HDR10+ (HDR10PlusCommitted())
+   void NoteDVTrial(bool native, const std::string& reason);
+   mutable std::mutex m_dvConverterLock;
+   std::optional<uint64_t> m_dvConverterVerdict; //!< DVBRIDGE_DV_CONVERTER as last read
+@@ -1261,7 +1274,7 @@ protected:
+   std::string m_dvConverterSaid; //!< the state that the log said last
+   uint64_t m_dvConverterChanges{0}; //!< output, converter, display or loss of native video, under the lock
+   std::atomic<DV_TRIAL::Way> m_dvTrial{DV_TRIAL::Way::NONE}; //!< the trial that runs
+-  std::atomic<bool> m_dvTrialNative{false}; //!< ... and native output went out
++  std::atomic<bool> m_dvTrialNative{false}; //!< ... and native output (or HDR10+) went out
+   std::string m_dvTrialReason; //!< ... or why not, last (under m_dvConverterLock)
+   //! Hades: the settings of the kernel options of the boot menus (BootOptions.h)
+   CBootOptions m_bootOptions;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 918d8d0becc19c34e99e204eaf6bfb82dbb4247e..53942c879259411d84f6684ee80584f39150ba20 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -988,7 +988,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+         if (presented && !m_dvSignalling)
+         {
+           // Only an accepted video frame starts the question of a trial. A menu is insufficient.
+-          if (m_dvTrial.load() != DV_TRIAL::Way::NONE && m_dvPrepared.valid &&
++          if (DV_TRIAL::IsNative(m_dvTrial.load()) && m_dvPrepared.valid &&
+               !m_outputHandover.HeldHdr10Tunnel() && !m_dvMenus)
+             NoteDVTrial(true, {});
+           m_dvSignalling = true;
+@@ -6665,7 +6665,8 @@ bool CWinSystemGbmGLESContext::DVPlusModeStart(const CDVBridgeGLES::Layer& layer
+       mode && mode->htotal && mode->vtotal ? mode->clock * 1000.0 / (mode->htotal * mode->vtotal)
+                                            : 0;
+   const bool intel =
+-      mode && CDVPlusModeStart::NeededFor(driver, mode->hdisplay, mode->vdisplay, refresh);
++      mode && !HDR10PlusOnRequest(*m_DRM->GetConnector()) &&
++      CDVPlusModeStart::NeededFor(driver, mode->hdisplay, mode->vdisplay, refresh);
+   // (nvidia-drm where its driver would put the CTA VIC in the AVI InfoFrame at the first HDR10+ frame)
+   const bool nvidia = HDR10PlusChangesAviAfterMode();
+   if (CDVPlusModeStart::For(intel || nvidia, true, false) != CDVPlusModeStart::Then::WAIT)
+@@ -9586,7 +9587,7 @@ void CWinSystemGbmGLESContext::DVNativeOutputEnds(bool restored)
+   if (m_dvSignalling)
+   {
+     LogDVStats("until the end");
+-    if (m_dvTrial.load() != DV_TRIAL::Way::NONE)
++    if (DV_TRIAL::IsNative(m_dvTrial.load()))
+       NoteDVTrial(false, {});
+     m_dvSignalling = false;
+     if (restored)
+@@ -14251,7 +14252,7 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+   if (!native && reason != "settings" && DVBRIDGE::StreamIs3D() && g_dvStreamProfile != 0)
+     reason = "stereo";
+   // Hades: a trial (RunDVTrial()) waits for native output, and says why not
+-  if (m_dvTrial.load(std::memory_order_acquire) != DV_TRIAL::Way::NONE && !native &&
++  if (DV_TRIAL::IsNative(m_dvTrial.load(std::memory_order_acquire)) && !native &&
+       !reason.empty())
+     NoteDVTrial(false, reason);
+   // Hades: Dolby Vision for the menus (CDVMenus): this video took the output from them (dv), it is an SDR video
+diff --git a/xbmc/windowing/gbm/drm/DVTrial.h b/xbmc/windowing/gbm/drm/DVTrial.h
+index abd6b11af4d138a48eb5170fb286ddb960ca8609..d8d18fa0a87952bdd33cd3fd2f760ae926a1afbf 100644
+--- a/xbmc/windowing/gbm/drm/DVTrial.h
++++ b/xbmc/windowing/gbm/drm/DVTrial.h
+@@ -15,12 +15,12 @@
+ #include <vector>
+ 
+ /*
+- * Hades (since 3.0): the trial of a way of sending native Dolby Vision that nobody can promise for
+- * the display in use (CWinSystemGbm::RunDVTrial()). The person starts it, the Dolby Vision test
+- * pattern goes out that way for a few seconds, and a question that goes away by itself asks whether
+- * it shows. What the trial allows is allowed in memory only, while it runs: a power cut, a Kodi that
+- * ends, a display that goes or nobody at the remote control leave everything as it was. Only a Yes
+- * is kept, for that display.
++ * Hades (since 3.0): the trial of a way of sending native Dolby Vision, or HDR10+, that nobody can
++ * promise for the display in use (CWinSystemGbm::RunDVTrial()). The person starts it, a test pattern
++ * goes out that way for a few seconds, and a question that goes away by itself asks whether it shows.
++ * What the trial allows is allowed in memory only, while it runs: a power cut, a Kodi that ends, a
++ * display that goes or nobody at the remote control leave everything as it was. Only a Yes is kept,
++ * for that display.
+  *
+  * Pure, so that a host test can ask it; the converter behind the output keeps its own answers, with
+  * who the converter is (DVConverter.h).
+@@ -34,15 +34,24 @@ enum class Way
+   NONE = 0,
+   CONVERTER, //!< through the DisplayPort to HDMI converter behind the output (DVConverter.h)
+   RASTER_1080, //!< at 1920x1080 (DVBRIDGE::Rasters, videoscreen.hadesdv1080)
++  //! HDR10+ through a DisplayPort connector of i915 or xe (CHDR10PlusOutput::OnRequest(),
++  //! videoscreen.hadeshdr10plusdp)
++  HDR10PLUS_DP,
+ };
+ 
++//! What is tried is a way of sending native Dolby Vision
++constexpr bool IsNative(Way way)
++{
++  return way == Way::CONVERTER || way == Way::RASTER_1080;
++}
++
+ //! How it ended
+ enum class End
+ {
+   LEFT, //!< the person left it, or Kodi ends: nothing is said
+   INTERRUPTED, //!< the output, the video or the question changed (said): nothing is known
+   NO_PATTERN, //!< the test pattern could not be played (said)
+-  NO_NATIVE, //!< native output did not go out
++  NO_NATIVE, //!< native output (or HDR10+) did not go out
+   NO, //!< it did, and the person said No, or nothing
+   YES, //!< it did, and the person said Yes
+ };
+@@ -56,7 +65,9 @@ constexpr bool Answered(End end)
+ //! The name of a way in the file of the answers; empty for one that keeps none there
+ constexpr std::string_view NameOf(Way way)
+ {
+-  return way == Way::RASTER_1080 ? "1080p" : std::string_view();
++  return way == Way::RASTER_1080    ? "1080p"
++         : way == Way::HDR10PLUS_DP ? "hdr10plus"
++                                    : std::string_view();
+ }
+ 
+ //! The answers kept, the latest last: "<way> <display>" of every Yes that stands
+@@ -107,7 +118,7 @@ inline Kept ReadKept(std::string_view text)
+     if (end == std::string_view::npos)
+       break;
+     text = text.substr(end + 1);
+-    for (const Way way : {Way::RASTER_1080})
++    for (const Way way : {Way::RASTER_1080, Way::HDR10PLUS_DP})
+     {
+       const size_t space = line.find(' ');
+       if (space != std::string_view::npos && EntryOf(way, line.substr(space + 1)) == line)
