@@ -292,6 +292,98 @@ class DeviceList(unittest.TestCase):
                     self.window.addConfigItem.assert_not_called()
                     self.assertEqual(old.setProperty.call_count, int(stage == 'property'))
 
+    def test_overlapping_replies(self):
+        # An interface notification and the discovery timer share the same
+        # window. Force a late reply without a timeout or a hardware device.
+        for latest in ('value', 'empty', 'failed'):
+            with self.subTest(latest=latest):
+                self.reset_devices()
+                self.bt.listItems.clear()
+                paused = threading.Event()
+                finish = threading.Event()
+                errors = []
+                previous = {'old': {'Name': 'Old'}}
+                newer = {'value': {'new': {'Name': 'New'}}, 'empty': {}, 'failed': None}[latest]
+
+                def query():
+                    if threading.current_thread() is worker:
+                        paused.set()
+                        if not finish.wait(5):
+                            raise TimeoutError('second query did not finish')
+                        return previous
+                    return newer
+
+                def receive():
+                    try:
+                        self.bt.discover_devices()
+                    except Exception as exc:
+                        errors.append(exc)
+
+                bluez.find_devices.side_effect = query
+                bluez.INTERFACE_ADAPTER = 'adapter'
+                listener = settings['Bluez_Listener'](self.bt)
+                worker = threading.Thread(target=receive, daemon=True)
+                worker.start()
+                try:
+                    self.assertTrue(paused.wait(5))
+                    listener.on_interfaces_added('remote', {})
+                    if newer is not None:
+                        self.assertEqual(self.bt.dbusDevices, newer)
+                finally:
+                    finish.set()
+                    worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+                expected = previous if newer is None else newer
+                self.assertEqual(self.bt.dbusDevices, expected)
+                self.assertEqual(set(self.bt.listItems), set(expected))
+                self.assertEqual(self.window.addConfigItem.call_count, len(expected))
+                self.assertEqual(self.items.reset.call_count, int(not expected))
+
+    def test_notification_during_insert(self):
+        self.bt.listItems.clear()
+        rows = []
+        self.items.getListItem.side_effect = rows.__getitem__
+        self.items.removeItem.side_effect = rows.pop
+        self.items.size.side_effect = lambda: len(rows)
+        bluez.find_devices.side_effect = [
+            {'a': {'Name': 'First'}}, {'b': {'Name': 'Second'}}, {'a': {'Name': 'Third'}}]
+
+        def add(name, props, control):
+            row = Mock()
+            row.getProperty.side_effect = props.get
+            rows.append(row)
+            if name == 'First':
+                self.bt.discover_devices()
+                self.bt.discover_devices()
+            return row
+
+        self.window.addConfigItem.side_effect = add
+        self.bt.discover_devices()
+        self.assertEqual(bluez.find_devices.call_count, 3)
+        self.assertEqual(self.bt.dbusDevices, {'a': {'Name': 'Third'}})
+        self.assertEqual([r.getProperty('entry') for r in rows], ['a'])
+        self.assertEqual(self.bt.listItems, {'a': rows[0]})
+        rows[0].setLabel.assert_called_once_with('Third')
+        self.window.addConfigItem.assert_called_once()
+
+    def test_control_error_does_not_block_a_newer_result(self):
+        bluez.find_devices.side_effect = [{}, {'previous': {'Name': 'Radio'}}, {}]
+
+        def reject_first(label):
+            self.label.setLabel.side_effect = None
+            self.bt.discover_devices()
+            raise RuntimeError('closed control')
+
+        self.label.setLabel.side_effect = reject_first
+        with self.assertRaisesRegex(RuntimeError, 'closed control'):
+            self.bt.discover_devices()
+        self.assertEqual(self.bt.dbusDevices, {'previous': {'Name': 'Radio'}})
+        self.bt.listItems['previous'].setLabel.assert_called_once_with('Radio')
+        self.bt.discover_devices()
+        self.items.reset.assert_called_once_with()
+        self.assertEqual(self.bt.listItems, {})
+
     def test_late_reply(self):
         for stage in ('system_has_bluez', 'adapter_get_powered', 'find_devices'):
             for action in ('abort', 'close', 'replace', 'change_adapter'):

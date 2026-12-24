@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:00:59 +0000
+Subject: [PATCH] bluetooth: keep the newest successful device list
+
+Signals can overlap the timer or arrive while a row is being inserted.
+Give queries an order before calling BlueZ. Ignore a late result only
+if a newer query already succeeded. Keep one writer and one pending
+snapshot so a callback never waits for Kodi and never inserts a row
+twice. Release ownership even after a control error.
+---
+ resources/lib/modules/bluetooth.py | 66 ++++++++++++++++++++++++++----
+ 1 file changed, 58 insertions(+), 8 deletions(-)
+
+diff --git a/resources/lib/modules/bluetooth.py b/resources/lib/modules/bluetooth.py
+index 950f0c1..1c29238 100644
+--- a/resources/lib/modules/bluetooth.py
++++ b/resources/lib/modules/bluetooth.py
+@@ -75,8 +75,12 @@ class bluetooth(modules.Module):
+         self.visible = False
+         self.listItems = {}
+         self.dbusBluezAdapter = None
+-        # Only protect worker ownership. Do not wait for Kodi or BlueZ under this lock.
++        # Protect worker ownership and refresh ordering only. Never call
++        # Kodi or BlueZ with this lock held.
+         self._worker_lock = threading.Lock()
++        self._query = 0
++        self._accepted = 0
++        self._display = None
+         self._shutting_down = False
+         self.found_devices = frozenset()
+
+@@ -305,7 +309,10 @@ class bluetooth(modules.Module):
+
+         # BlueZ can reply after Kodi has closed or replaced the window. Keep
+         # the window alive and wait for the reply before borrowing a control.
+-        adapter = self.dbusBluezAdapter
++        with self._worker_lock:
++            self._query += 1
++            order = self._query
++            adapter = self.dbusBluezAdapter
+         devices = None
+         if not dbus_bluez.system_has_bluez():
+             empty_label = 32346
+@@ -322,16 +329,13 @@ class bluetooth(modules.Module):
+                 return
+             empty_label = 32339
+
+-        def current():
+-            return (adapter == self.dbusBluezAdapter and not self._shutting_down
+-                    and self._current_window(window))
+-
+-        if not current():
++        if not self._current_reply(window, adapter):
+             return
+
+         # Looking up a translation can read settings or the language file.
+         # Finish that work before borrowing any controls. A later refresh
+         # may use a different language.
++        message = ''
+         states = {}
+         if devices:
+             for properties in devices.values():
+@@ -342,6 +346,52 @@ class bluetooth(modules.Module):
+         else:
+             message = oe._(empty_label)
+
++        if not self._current_reply(window, adapter):
++            return
++
++        # A signal can overlap the timer or a call back from Kodi. An older
++        # result must not replace a newer one. A failed query has no result
++        # and does not rule out a successful answer already on its way.
++        reply = (window, adapter, devices, message, states)
++        with self._worker_lock:
++            if order <= self._accepted:
++                return
++            self._accepted = order
++            busy = self._display is not None
++            self._display = reply
++            if busy:
++                return
++
++        # One caller updates the controls. Further callers leave only the
++        # newest complete snapshot. Finish a pending refresh even if Kodi
++        # rejected an earlier control, then report that error as usual.
++        error = None
++        try:
++            while True:
++                try:
++                    self._display_devices(*reply)
++                except Exception as exc:
++                    error = exc
++                with self._worker_lock:
++                    if self._display is reply:
++                        self._display = None
++                        break
++                    reply = self._display
++        except BaseException:
++            with self._worker_lock:
++                self._display = None
++            raise
++        if error is not None:
++            raise error
++
++    def _current_reply(self, window, adapter):
++        return (adapter == self.dbusBluezAdapter and not self._shutting_down
++                and self._current_window(window))
++
++    def _display_devices(self, window, adapter, devices, message, states):
++        def current():
++            return self._current_reply(window, adapter)
++
+         if not current():
+             return
+         if devices:
+@@ -351,7 +401,7 @@ class bluetooth(modules.Module):
+         label = window.getControl(1301)
+         if not current():
+             return
+-        label.setLabel('' if devices else message)
++        label.setLabel(message)
+         if not current():
+             return
+         control_list = window.getControl(int(oe.listObject['btlist']))
