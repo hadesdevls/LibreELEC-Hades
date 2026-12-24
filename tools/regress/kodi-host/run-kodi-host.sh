@@ -1002,6 +1002,13 @@ build() {
                     $CXX $SAN -I $S/lang/stubs -I $X -c $X/guilib/GUIUtils.cpp -o $D/gu.o &&
                     $CXX ${WERR:-} -Wshadow $SAN -I $S/lang/stubs -I $X $S/lang/overlay_test.cpp $D/ls.o $D/po.o \
                       $D/gu.o -o $D/t ;;
+      # (3.0) what the interface calls the language of a film's sound and subtitles, on the names of the tree
+      lang-names) $RG_PY $S/lang/names_list.py $K > $D/names_list.inc &&
+                  $CXX $SAN -I $S/lang/stubs -I $X -c $X/resources/LocalizeStrings.cpp -o $D/ls.o &&
+                  $CXX $SAN -I $S/lang/stubs -I $X -c $X/utils/POUtils.cpp -o $D/po.o &&
+                  $CXX $SAN -I $S/lang/stubs -I $X -c $X/guilib/guiinfo/GUIInfoUtils.cpp -o $D/iu.o &&
+                  $CXX ${WERR:-} -Wshadow $SAN -I $D -I $S/lang/stubs -I $X $S/lang/names_test.cpp $D/ls.o $D/po.o \
+                    $D/iu.o -o $D/t ;;
       lang-src) cp $S/lang/lang_src_check.py $D/t ;;
       filecache_src) cp $S/fix/filecache_src_check.py $D/t ;;
       # (the real FileCache.cpp with its thread: CThread, the settings and the log of fix/netstubs)
@@ -1779,6 +1786,7 @@ run() {
     linebreak) $D/t $D/ref.txt ;;
     # (its files in a folder of its own under the test's)
     lang-overlay) timeout 120 $D/t $D/work ;;
+    lang-names) timeout 120 $D/t $D/work $K/system/language-names ;;
     linkbpc|outputsaid) timeout 60 $D/t $D/work ;;
     lang-src) $RG_PY $D/t $K ;;
     *) $D/t ;;
@@ -4223,10 +4231,12 @@ STAGES="$STAGES activearea"
 # add-on leaves untranslated and only with a translation made from the English of the build (system/language-overlay,
 # LocalizeStrings.cpp), and the strings of Hades read from Estuary whatever the skin (GUIUtils.cpp), with Kodi's own
 # files (lang/overlay_test.cpp); and in the source the folder installed and read, and every file of it against the
-# English of the tree (lang/lang_src_check.py, which first shows each fault found on entries made up for it)
+# English of the tree (lang/lang_src_check.py, which first shows each fault found on entries made up for it). (3.0)
+# And what the interface calls the language of a film's sound and subtitles (system/language-names), in what plays, in
+# the lists and in the settings (lang/names_test.cpp)
 stage_lang() {
-  check lang-overlay lang-src
-  mutants lang-overlay lang-src
+  check lang-overlay lang-names lang-src
+  mutants lang-overlay lang-names lang-src
   mutants_clean
 }
 STAGES="$STAGES lang"

@@ -13,6 +13,9 @@
 #     out): here it fails, so that it is translated again rather than carried along unused.
 #   - the sample rate list still accepts the stored values and every core overlay has the new rate, help, PGS label and menu resolution,
 #     plus both bitmap placement lists, their help and the picture profile conditions.
+# And what each language of the interface calls the others (system/language-names, the same file): the folder installed
+# and read, a file for every language of the overlay that has names, each line a tag and a name, no tag twice, the
+# languages of most films in all of them, the licence of the names, and no window of Estuary that shows a code.
 # Before the files of the tree, it shows on entries made up for it that each of those faults is found.
 # Prints "FAIL: ..." for each fault and a last line "ALL PASSED: ..." or "NOT ALL PASSED: ...".
 import os
@@ -247,6 +250,39 @@ def rate_options(k, core):
           'integer downsampling depends on variable rate and display limits')
 
 
+NAMES = 'system/language-names'
+# Unicode has no more than two names in Silesian
+WITHOUT_NAMES = {'resource.language.szl'}
+OF_MOST_FILMS = {'en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'zh', 'ko', 'ar', 'hi', 'tr', 'und'}
+CODE_SHOWN = re.compile(r'\$INFO\[(?:VideoPlayer\.(?:Audio|Subtitles)Language|ListItem\.(?:First)?(?:Audio|Subtitle)Language|'
+                        r'ListItem\.Property\((?:Audio|Subtitle)Language\.\d+\))[],]')
+
+
+def language_names(k, common, header, languages):
+    check(NAMES + '/*' in common, 'the names of the languages are not installed (cmake/installdata/common/common.txt)')
+    check('LANGUAGE_NAMES_FOLDER = "special://xbmc/' + NAMES + '/"' in header,
+          'LocalizeStrings.h does not read special://xbmc/' + NAMES + '/')
+    folder = os.path.join(k, NAMES)
+    check(os.path.isfile(os.path.join(folder, 'README.txt')) and
+          'UNICODE LICENSE V3' in open(os.path.join(folder, 'LICENSE.txt'), encoding='utf-8').read(),
+          'the names of the languages without what they are and their licence')
+    want = {l + '.txt' for l in languages if os.path.isdir(os.path.join(k, FOLDER, l))} - {l + '.txt' for l in WITHOUT_NAMES}
+    have = {f for f in os.listdir(folder)} - {'README.txt', 'LICENSE.txt'}
+    check(want == have, 'names of the languages: %s' % sorted(want ^ have))
+    for name in sorted(have):
+        lines = open(os.path.join(folder, name), encoding='utf-8').read().split('\n')
+        rows = [line.split('\t') for line in lines[:-1]]
+        tags = [row[0].lower() for row in rows]
+        check(lines[-1] == '' and all(len(row) == 2 and row[1].strip() and re.fullmatch(r'[A-Za-z0-9-]+', row[0])
+                                      for row in rows), name + ': a line that is not a tag and a name')
+        check(len(tags) == len(set(tags)), name + ': a language twice')
+        check(OF_MOST_FILMS <= set(tags), '%s: no name for %s' % (name, sorted(OF_MOST_FILMS - set(tags))))
+    skin = os.path.join(k, 'addons/skin.estuary/xml')
+    shown = [name for name in sorted(os.listdir(skin)) if name.endswith('.xml') and
+             CODE_SHOWN.search(open(os.path.join(skin, name), encoding='utf-8').read())]
+    check(not shown, 'Estuary shows the code of a language: %s' % shown)
+
+
 def main():
     k = sys.argv[1]
     common = open(os.path.join(k, 'cmake/installdata/common/common.txt'), encoding='utf-8').read().split('\n')
@@ -281,6 +317,7 @@ def main():
     files = entries_total = 0
     top = os.path.join(k, FOLDER)
     languages = sorted(os.listdir(top)) if os.path.isdir(top) else []
+    language_names(k, common, header, languages)
     # Every non-English translation shipped with Estuary needs the core help too.
     for lang in os.listdir(os.path.join(k, 'addons/skin.estuary/language')):
         if LANG.fullmatch(lang) and not lang.startswith('resource.language.en_'):

@@ -20,6 +20,22 @@ public:
     ToLower(s);
     return s;
   }
+  static std::vector<std::string> Split(const std::string& input, char delimiter)
+  {
+    std::vector<std::string> parts{""};
+    for (const char c : input)
+    {
+      if (c == delimiter)
+        parts.emplace_back();
+      else
+        parts.back() += c;
+    }
+    return parts;
+  }
+  static int64_t AlphaNumericCompare(std::wstring_view left, std::wstring_view right)
+  {
+    return left.compare(right);
+  }
   static void ToLower(std::string& str) noexcept
   {
     std::ranges::transform(str, str.begin(),

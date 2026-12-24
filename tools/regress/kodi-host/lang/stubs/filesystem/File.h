@@ -19,7 +19,11 @@ public:
   static bool Exists(const CURL& url, bool = true) { return Exists(url.Get()); }
   ssize_t LoadFile(const CURL& url, std::vector<uint8_t>& buffer)
   {
-    std::ifstream in(url.Get(), std::ios::binary);
+    return LoadFile(url.Get(), buffer);
+  }
+  ssize_t LoadFile(const std::string& path, std::vector<uint8_t>& buffer)
+  {
+    std::ifstream in(path, std::ios::binary);
     if (!in)
       return -1;
     buffer.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
