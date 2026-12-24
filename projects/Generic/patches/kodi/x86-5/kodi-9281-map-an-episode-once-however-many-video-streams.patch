@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 13 Dec 2026 12:51:20 +0000
+Subject: [PATCH] [Video] Map an episode once, however many video streams its
+ file has
+
+GetEpisodeMap() joined the episodes to their files' video streams, so
+an episode whose file has two came back twice. A disc's episodes://
+folder and the episode NFO export then listed it twice, and a file of
+one episode was taken for one of several. Files with Dolby Vision and
+HDR10+ already had two video streams, and since "[Bluray] Report
+HDR10+ for discs" so do disc episodes.
+
+The duration is now the shortest of the file's video streams, read in
+a subquery, so each episode is one row, on SQLite and MySQL alike.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 73ee9298aeb00fc63ee9eb9eb656483e862f5adc)
+
+Hades: the same change; only the context of the tests differs.
+---
+ xbmc/video/VideoDatabase.cpp          | 10 +++++--
+ xbmc/video/test/TestVideoDatabase.cpp | 42 +++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 250f3d15d66385e007329544cdfd9700cd19ef17..79f0e4f1858d5a912d64daba840b6d3f1603d7fd 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -3885,8 +3885,14 @@ bool CVideoDatabase::GetEpisodeMap(int idShow,
+ {
+   try
+   {
++    // One row for each episode: a file can have several video streams, as a Dolby Vision stream
++    // with HDR10+ is stored as two. The duration is the shortest of those that have one, as an nfo
++    // can leave a stream without.
+     const std::string sql{PrepareSQL(
+-        "select episode_view.*, streamdetails.iVideoDuration as duration, "
++        "select episode_view.*, "
++        "(select min(streamdetails.iVideoDuration) from streamdetails "
++        "where streamdetails.idFile = episode_view.idFile "
++        "and streamdetails.iStreamType = %i and streamdetails.iVideoDuration > 0) as duration, "
+         "epBookmark.timeInSeconds as epBookmarkTime, "
+         "epBookmark.totalTimeInSeconds as epBookmarkTotalTime, "
+         "epBookmark.thumbNailImage as epBookmarkThumb, "
+@@ -3894,8 +3900,6 @@ bool CVideoDatabase::GetEpisodeMap(int idShow,
+         "epBookmark.playerState as epBookmarkState, "
+         "epBookmark.type as epBookmarkType "
+         "from episode_view "
+-        "left join streamdetails on episode_view.idFile = streamdetails.idFile "
+-        "and streamdetails.iStreamType = %i "
+         "left join bookmark as epBookmark on epBookmark.idBookmark = episode_view.c%02d "
+         "where episode_view.idShow = %i "
+         "order by cast(episode_view.c%02d as integer), cast(episode_view.c%02d as integer)",
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 04131a3dcc5f653de2a14514fc2a3b22764ea131..390241070f1438e3e7fa9ed73abb9d25d1f622c0 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -23,6 +23,7 @@
+ #include "settings/MediaSourceSettings.h"
+ #include "utils/Artwork.h"
+ #include "utils/StreamDetails.h"
++#include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/XBMCTinyXML.h"
+@@ -375,6 +376,47 @@ TEST_F(TestVideoDatabase, UpdateStoresOrientationAndCenterMixLevel)
+   EXPECT_EQ(3, stored.m_CenterMixLevel);
+ }
+ 
++TEST_F(TestVideoDatabase, AnEpisodeWithTwoVideoStreamsIsMappedOnce)
++{
++  // Two episodes whose files each have two video streams, as a Dolby Vision stream with HDR10+ is
++  // stored (see ADiscsSecondHdrTypeIsStored). Episode 2's first stream has no duration, as an nfo
++  // can leave a stream without.
++  const int idShow{AddTvShow("/tv/Show/")};
++  ASSERT_GT(idShow, 0);
++  const auto fileOf{[](int episode)
++                    { return StringUtils::Format("/tv/Show/S01E{:02}.mkv", episode); }};
++  for (const int episode : {1, 2})
++  {
++    ASSERT_GT(AddEpisode(idShow, fileOf(episode), episode), 0);
++    CStreamDetails details;
++    for (const char* hdrType : {"dolbyvision", "hdr10plus"})
++    {
++      auto video{std::make_unique<CStreamDetailVideo>()};
++      video->m_iDuration = 1400 + episode;
++      video->m_strHdrType = hdrType;
++      details.AddStream(video.get());
++      video.release();
++    }
++    if (episode == 2)
++      details.SetVideoDuration(1, 0);
++    const int idFile{m_db.AddFile(fileOf(episode))};
++    ASSERT_GT(idFile, 0);
++    ASSERT_TRUE(m_db.SetStreamDetailsForFileId(details, idFile));
++  }
++
++  // Each once, in its place and with its duration, which a stream without one does not hide
++  EpisodeFileMap fileMap;
++  ASSERT_TRUE(m_db.GetEpisodeMap(idShow, fileMap));
++  EXPECT_EQ(fileMap.size(), 2u);
++  for (const int episode : {1, 2})
++  {
++    const auto [first, last]{fileMap.equal_range(fileOf(episode))};
++    ASSERT_EQ(std::distance(first, last), 1) << "episode " << episode;
++    EXPECT_EQ(first->second.index, episode);
++    EXPECT_EQ(first->second.duration, static_cast<unsigned int>(1400 + episode));
++  }
++}
++
+ // zip:// (native) and archive:// (vfs addon) special case
+ 
+ TEST_F(TestVideoDatabase, AddPathReusesRowAcrossZipAndArchiveProtocols)
