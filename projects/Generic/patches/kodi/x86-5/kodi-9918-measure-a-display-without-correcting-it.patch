@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:23:27 +0000
+Subject: [PATCH] [Hades][Calibration] Measure a display without correcting it
+
+Whoever only wants to know what a display has (its light, its black, its
+colours and how far some colours of films are from what they should be)
+had to have a correction made as well. Look() takes the readings of the
+proof with nothing over them, and also says the gamma of its greys, which
+the settings of an SDR display ask for.
+---
+ xbmc/windowing/gbm/measure/Calibration.cpp | 127 ++++++++++++++-------
+ xbmc/windowing/gbm/measure/Calibration.h   |   8 +-
+ 2 files changed, 95 insertions(+), 40 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/measure/Calibration.cpp b/xbmc/windowing/gbm/measure/Calibration.cpp
+index 23a42a784ec7c3078ce75931953af4133e16718c..859317b08fb12c6761390d37c5ee41015f951643 100644
+--- a/xbmc/windowing/gbm/measure/Calibration.cpp
++++ b/xbmc/windowing/gbm/measure/Calibration.cpp
+@@ -828,9 +828,9 @@ Cube CCalibration::MakeCube(const CDisplayModel& model, const CTarget& target) c
+ 
+ // --------------------------------------------------------------------------------------- the proof
+ 
+-void CCalibration::Prove()
++void CCalibration::Prove(bool look)
+ {
+-  const Facts& facts = m_result.facts;
++  Facts& facts = m_result.facts;
+   const CTarget with = Target(m_result.white), without = Target(facts.white);
+   const Mat from709 = MatrixOf(BT709), to = Inverse(MatrixOf(m_wanted.gamut));
+   std::vector<Vec> signals;
+@@ -868,7 +868,9 @@ void CCalibration::Prove()
+                        PqSignal(light[2] * m_result.white)});
+   }
+ 
+-  std::vector<With> ways{With::NOTHING, With::GREYS};
++  std::vector<With> ways{With::NOTHING};
++  if (!look)
++    ways.push_back(With::GREYS);
+   if (m_result.correction.cube.side)
+     ways.push_back(With::ALL);
+   const int of = static_cast<int>(signals.size() * ways.size());
+@@ -891,9 +893,31 @@ void CCalibration::Prove()
+     if (which < greys)
+       grey[way].push_back(one);
+   }
++  if (!pq)
++  {
++    // (of the middle: near black it is the light of the room, and near white there is nothing to see)
++    double sum = 0.0;
++    int many = 0;
++    for (size_t i = 0; i < greys; ++i)
++    {
++      const double signal = signals[i][1];
++      const double light = (Straight(read[i * ways.size()], now)[1] - facts.black[1]) /
++                           (facts.white - facts.black[1]);
++      if (signal < 0.25 || signal > 0.85 || !(light > 0.0) || !(light < 1.0))
++        continue;
++      sum += std::log(light) / std::log(signal);
++      ++many;
++    }
++    facts.gamma = many ? sum / many : 0.0;
++  }
+   m_result.before = ErrorOf(away[0]);
+-  m_result.afterGreys = ErrorOf(away[1]);
+   m_result.greysBefore = ErrorOf(grey[0]);
++  if (look)
++  {
++    m_result.before2000 = ErrorOf(known[0]);
++    return;
++  }
++  m_result.afterGreys = ErrorOf(away[1]);
+   m_result.greysAfter = ErrorOf(grey[1]);
+   m_result.after = m_result.before;
+   m_result.before2000 = m_result.after2000 = ErrorOf(known[0]);
+@@ -918,27 +942,7 @@ void CCalibration::Prove()
+ 
+ // --------------------------------------------------------------------------------------- all of it
+ 
+-Result CCalibration::Check(const Wanted& wanted)
+-{
+-  m_wanted = wanted;
+-  m_result = Result{};
+-  m_start = m_bench.Clock();
+-  try
+-  {
+-    Prepare(false);
+-    Dark();
+-  }
+-  catch (const Stop& stop)
+-  {
+-    m_result.why = stop.why;
+-    m_result.error = stop.error;
+-    m_bench.Show(Of({}, With::NOTHING));
+-  }
+-  m_result.seconds = m_bench.Clock() - m_start;
+-  return m_result;
+-}
+-
+-Result CCalibration::Calibrate(const Wanted& wanted)
++Result CCalibration::Run(const Wanted& wanted, const std::function<void()>& steps)
+ {
+   m_wanted = wanted;
+   m_result = Result{};
+@@ -947,11 +951,7 @@ Result CCalibration::Calibrate(const Wanted& wanted)
+   m_start = m_bench.Clock();
+   try
+   {
+-    Prepare(true);
+-    MakeGreys();
+-    if (m_wanted.colours > 0)
+-      MakeColours();
+-    Prove();
++    steps();
+   }
+   catch (const Stop& stop)
+   {
+@@ -964,11 +964,46 @@ Result CCalibration::Calibrate(const Wanted& wanted)
+     m_result.correction.cube = Cube{};
+   if (!m_result.greys)
+     m_result.correction.greys = Greys{};
+-  m_bench.Take(m_result.correction);
+   m_result.seconds = m_bench.Clock() - m_start;
+   return m_result;
+ }
+ 
++Result CCalibration::Check(const Wanted& wanted)
++{
++  return Run(wanted,
++             [this]
++             {
++               Prepare(false);
++               Dark();
++             });
++}
++
++Result CCalibration::Look(const Wanted& wanted)
++{
++  return Run(wanted,
++             [this]
++             {
++               Prepare(true);
++               m_result.white = m_result.facts.white;
++               Prove(true);
++             });
++}
++
++Result CCalibration::Calibrate(const Wanted& wanted)
++{
++  Result result = Run(wanted,
++                      [this]
++                      {
++                        Prepare(true);
++                        MakeGreys();
++                        if (m_wanted.colours > 0)
++                          MakeColours();
++                        Prove(false);
++                      });
++  m_bench.Take(result.correction);
++  return result;
++}
++
+ std::string CCalibration::Report(const Result& result, const Wanted& wanted,
+                                  const std::string& meter, const std::string& display)
+ {
+@@ -1011,21 +1046,35 @@ std::string CCalibration::Report(const Result& result, const Wanted& wanted,
+     out += "\nColours that nothing was made with (BT.2124; 1 is about the least that is seen, side by "
+            "side)\n";
+     error("without a correction", result.before);
+-    error("with the table of greys", result.afterGreys);
++    // (measured, and nothing made)
++    const bool looked = !(result.afterGreys.mean > 0.0);
++    if (!looked)
++      error("with the table of greys", result.afterGreys);
+     if (result.afterAll.mean > 0.0)
+       error("... and with the 3D LUT", result.afterAll);
+     error("the greys, without", result.greysBefore);
+-    error("the greys, with", result.greysAfter);
+-    if (wanted.transfer != Transfer::PQ)
++    if (!looked)
++      error("the greys, with", result.greysAfter);
++    if (f.gamma > 0.0)
++      put("  Its greys are those of a gamma of %.2f", f.gamma);
++    if (looked)
++    {
++      if (wanted.transfer != Transfer::PQ)
++        put("  In CIEDE2000: %.2f on average and %.2f the worst", result.before2000.mean,
++            result.before2000.worst);
++      out += "  Measured alone: no correction was asked for\n";
++    }
++    else if (wanted.transfer != Transfer::PQ)
+       put("  In CIEDE2000: %.2f on average and %.2f the worst, and with what was kept %.2f and "
+           "%.2f",
+           result.before2000.mean, result.before2000.worst, result.after2000.mean,
+           result.after2000.worst);
+-    put("  Kept: %s. White with it: %.1f cd/m2",
+-        result.cube    ? "the table of greys and the 3D LUT"
+-        : result.greys ? "the table of greys"
+-                       : "nothing: it was not better",
+-        result.Better() ? result.white : f.white);
++    if (!looked)
++      put("  Better: %s. White with it: %.1f cd/m2",
++          result.cube    ? "the table of greys and the 3D LUT"
++          : result.greys ? "the table of greys"
++                         : "nothing",
++          result.Better() ? result.white : f.white);
+   }
+   out += "\nReadings: seconds, what was over the colour, red, green and blue of the signal, X, Y, Z in "
+          "cd/m2\n";
+diff --git a/xbmc/windowing/gbm/measure/Calibration.h b/xbmc/windowing/gbm/measure/Calibration.h
+index 77f9ea1b13f1becc564106a472ebd7d32628536b..9f8dcaf2c354a2acc20c9671e0196971357b8af2 100644
+--- a/xbmc/windowing/gbm/measure/Calibration.h
++++ b/xbmc/windowing/gbm/measure/Calibration.h
+@@ -24,6 +24,8 @@
+  *   Check()      that the meter reads this screen, how much its readings dance, how long the
+  *                display takes to change and how much light there is in the room. It changes
+  *                nothing.
++ *   Look()       the light, the black and the colours that the display has, and how far some colours
++ *                of films are from what they should be. It changes nothing either.
+  *   Calibrate()  the light, the black and the colours that the display has; the table of greys,
+  *                measured again and again until it gets no better; the colours, by a model of the
+  *                display (DisplayModel.h) that some readings of its own result put right; and
+@@ -133,6 +135,8 @@ struct Facts
+   double fade = 1.0; //!< and when it is darker
+   Noise noise; //!< of the meter, on it
+   double seconds = 0.0; //!< that a reading of its black takes
++  //! of its greys, as it is (the power that takes a signal to its light); 0: not known, or PQ
++  double gamma = 0.0;
+   bool turns = false; //!< it turns the colours of the signal into its own ones
+   double drift = 0.0; //!< the most that the light of any of the three changed while it was read
+ };
+@@ -180,6 +184,7 @@ public:
+   explicit CCalibration(IBench& bench) : m_bench(bench) {}
+ 
+   Result Check(const Wanted& wanted);
++  Result Look(const Wanted& wanted);
+   Result Calibrate(const Wanted& wanted);
+ 
+   //! What a result says to who reads it: words and numbers, and nothing of who has it
+@@ -219,7 +224,8 @@ private:
+   void Prepare(bool all);
+   void MakeGreys();
+   void MakeColours();
+-  void Prove();
++  void Prove(bool look);
++  Result Run(const Wanted& wanted, const std::function<void()>& steps);
+ 
+   void Show(const Patch& patch);
+   void Dark();
