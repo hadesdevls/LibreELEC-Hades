@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:20:33 +0000
+Subject: [PATCH] [Hades][Picture] Hold a curve that is drawn and not saved
+
+A phone draws a curve while the film shows it: it is held in memory as a
+draft, with a number that no saved curve has, and the picture takes it
+as any other. Nothing is written until somebody saves it, and a draft is
+forgotten when nothing can go back to it.
+
+The window of the TV says when the film has one of them. The names of
+the fine adjustment and the colours of the films, which it had to
+itself, are shared.
+---
+ .../resources/strings.po                      |   6 +
+ .../resource.language.es_ar/strings.po        |   4 +
+ .../resource.language.es_es/strings.po        |   4 +
+ .../resource.language.es_mx/strings.po        |   4 +
+ xbmc/dialogs/GUIDialogHadesPicture.cpp        |  40 ++-----
+ xbmc/windowing/gbm/PictureByHand.h            | 112 +++++++++++++++---
+ xbmc/windowing/gbm/PictureByHandKodi.cpp      |  32 ++++-
+ xbmc/windowing/gbm/PictureByHandKodi.h        |  28 +++++
+ 8 files changed, 181 insertions(+), 49 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index f9ed398519b2684ca3df09154bd339e4d099e4ee..886ebfea5c73ba012f2801987d5e04d09d47bc28 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -34647,6 +34647,12 @@ msgctxt "#66930"
+ msgid "What few people change: it is there from the beginning where your settings are at the level Advanced or Expert."
+ msgstr ""
+ 
++#. Hades, the picture by hand: among the curves to choose from (66758), one that is being drawn from the page of Hades in the browser
++#: xbmc/dialogs/GUIDialogHadesPicture.cpp
++msgctxt "#66931"
++msgid "A curve that is not saved yet"
++msgstr ""
++
+ #. Hades: label of setting "videoplayer.hadesgpuclock"
+ #: system/settings/settings.xml
+ msgctxt "#66950"
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index f1fb33e6e005001865b391ec0ca38a046e3637c3..1764b262bd0859d799cb52be541f78a06d070847 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -7971,6 +7971,10 @@ msgctxt "#66930"
+ msgid "What few people change: it is there from the beginning where your settings are at the level Advanced or Expert."
+ msgstr "Lo que poca gente cambia: está desde el principio si tus ajustes están en el nivel Avanzado o Experto."
+ 
++msgctxt "#66931"
++msgid "A curve that is not saved yet"
++msgstr "Una curva sin guardar"
++
+ msgctxt "#66950"
+ msgid "Raise the clock of the graphics card when a video falls behind"
+ msgstr "Subir el reloj de la tarjeta gráfica cuando un video se retrasa"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 007bee607d90d2c39ea0d34e491eb61d7c243cdd..f1eaad205f8cbdea3bc8c40a94d6ecb596829a95 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -2743,6 +2743,10 @@ msgctxt "#66930"
+ msgid "What few people change: it is there from the beginning where your settings are at the level Advanced or Expert."
+ msgstr "Lo que poca gente cambia: está desde el principio si tus ajustes están en el nivel Avanzado o Experto."
+ 
++msgctxt "#66931"
++msgid "A curve that is not saved yet"
++msgstr "Una curva sin guardar"
++
+ msgctxt "#66950"
+ msgid "Raise the clock of the graphics card when a video falls behind"
+ msgstr "Subir el reloj de la tarjeta gráfica cuando un vídeo se retrasa"
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index 7773bf9059948b6d35113806542400876f94eb40..c06453b24b50de761440d952c5b987c1af52e0ac 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -3587,6 +3587,10 @@ msgctxt "#66930"
+ msgid "What few people change: it is there from the beginning where your settings are at the level Advanced or Expert."
+ msgstr "Lo que poca gente cambia: está desde el principio si tus ajustes están en el nivel Avanzado o Experto."
+ 
++msgctxt "#66931"
++msgid "A curve that is not saved yet"
++msgstr "Una curva sin guardar"
++
+ msgctxt "#66950"
+ msgid "Raise the clock of the graphics card when a video falls behind"
+ msgstr "Subir el reloj de la tarjeta gráfica cuando un video se retrasa"
+diff --git a/xbmc/dialogs/GUIDialogHadesPicture.cpp b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+index 1a74c5a7d6721730b052637aeeab1c77491f44ac..bdcae09a384deb4487c8d2954e2e4857b835c62b 100644
+--- a/xbmc/dialogs/GUIDialogHadesPicture.cpp
++++ b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+@@ -53,8 +53,6 @@ constexpr const char* HALF = "hades.half";
+ constexpr const char* TYPED = "hades.shape";
+ //! The numbers of the display's colours, one by one: "hades.colour0" to 7
+ constexpr const char* COLOUR = "hades.colour";
+-//! White of the films, where nothing was typed yet
+-constexpr std::array<float, 8> PRIMARIES_709{0.64f, 0.33f, 0.30f, 0.60f, 0.15f, 0.06f, 0.3127f, 0.3290f};
+ 
+ const CLocalizeStrings& Strings()
+ {
+@@ -78,25 +76,6 @@ bool Playing()
+   return player && player->IsPlayingVideo();
+ }
+ 
+-//! The labels and the helps of the fine adjustment, in the order of BY_HAND::FineValues(), and how a value is written
+-struct FineWords
+-{
+-  int label;
+-  int help;
+-  const char* format;
+-};
+-constexpr std::array<FineWords, 11> FINE_WORDS{{{66785, 66796, "{:+.1f} %"},
+-                                                {66786, 66797, "{:+.1f} %"},
+-                                                {66787, 66798, "{:+.2f}"},
+-                                                {66788, 66799, "{:+.1f} %"},
+-                                                {66789, 66799, "{:+.1f} %"},
+-                                                {66790, 66799, "{:+.1f} %"},
+-                                                {66791, 66800, "{:+.1f} %"},
+-                                                {66792, 66800, "{:+.1f} %"},
+-                                                {66793, 66800, "{:+.1f} %"},
+-                                                {66794, 66801, "{:.0f} K"},
+-                                                {66795, 66802, "{:+.1f}"}}};
+-
+ //! The settings of the film, in the order of the window
+ constexpr std::array<const char*, 24> FILM{
+     CSettings::SETTING_VIDEOSCREEN_HADESMAPMIDTONES, CSettings::SETTING_VIDEOSCREEN_HADESMAPSHADOWS,
+@@ -245,18 +224,18 @@ void CGUIDialogHadesPicture::InitializeDisplay(const std::shared_ptr<CSettingGro
+ {
+   using KODI::WINDOWING::GBM::DISPLAY_LUT::Kind;
+   dvbridge_fine fine = BY_HAND::Fine(m_what == What::DISPLAY_SDR ? Kind::SDR : Kind::HDR);
+-  for (size_t i = 0; i < FINE_WORDS.size(); ++i)
++  for (size_t i = 0; i < BY_HAND::FINE_WORDS.size(); ++i)
+   {
+     const BY_HAND::FineValue& value = BY_HAND::FineValues()[i];
+-    AddSlider(group, value.name, FINE_WORDS[i].label, SettingLevel::Basic, value.of(fine), FINE_WORDS[i].format,
+-              value.low, value.step, value.high, FINE_WORDS[i].label, popup, false, true, FINE_WORDS[i].help);
++    AddSlider(group, value.name, BY_HAND::FINE_WORDS[i].label, SettingLevel::Basic, value.of(fine), BY_HAND::FINE_WORDS[i].format,
++              value.low, value.step, value.high, BY_HAND::FINE_WORDS[i].label, popup, false, true, BY_HAND::FINE_WORDS[i].help);
+   }
+ }
+ 
+ void CGUIDialogHadesPicture::InitializeColours(const std::shared_ptr<CSettingGroup>& group)
+ {
+   // (typed, one by one: a meter gives them with four decimals)
+-  const BY_HAND::Colours colours = BY_HAND::DisplayColours().value_or(PRIMARIES_709);
++  const BY_HAND::Colours colours = BY_HAND::DisplayColours().value_or(BY_HAND::COLOURS_709);
+   for (int i = 0; i < static_cast<int>(colours.size()); ++i)
+     AddEdit(group, COLOUR + std::to_string(i), 66807 + i, SettingLevel::Basic, BY_HAND::Number(colours[i], 4), false,
+             false, 66807 + i, false, true, 66815);
+@@ -370,7 +349,7 @@ void CGUIDialogHadesPicture::OnSettingChanged(const std::shared_ptr<const CSetti
+   }
+   if (m_what == What::COLOURS)
+   {
+-    BY_HAND::Colours colours = BY_HAND::DisplayColours().value_or(PRIMARIES_709);
++    BY_HAND::Colours colours = BY_HAND::DisplayColours().value_or(BY_HAND::COLOURS_709);
+     const auto text = std::dynamic_pointer_cast<const CSettingString>(setting);
+     if (!text || !id.starts_with(COLOUR))
+       return;
+@@ -567,8 +546,8 @@ void CGUIDialogHadesPicture::BackToNormal()
+   else if (m_what == What::COLOURS)
+   {
+     settings->SetString(CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS, "");
+-    for (int i = 0; i < static_cast<int>(PRIMARIES_709.size()); ++i)
+-      GetSettingsManager()->SetString(COLOUR + std::to_string(i), BY_HAND::Number(PRIMARIES_709[i], 4));
++    for (int i = 0; i < static_cast<int>(BY_HAND::COLOURS_709.size()); ++i)
++      GetSettingsManager()->SetString(COLOUR + std::to_string(i), BY_HAND::Number(BY_HAND::COLOURS_709[i], 4));
+   }
+   else
+   {
+@@ -630,8 +609,11 @@ void CGUIDialogHadesPicture::CurvesFiller(const std::shared_ptr<const CSetting>&
+     list.emplace_back(curve.name, curve.id);
+     found = found || curve.id == current;
+   }
++  // (one that a phone is drawing now, and that nobody saved)
++  if (!found && BY_HAND::Draft(current))
++    list.emplace_back(Strings().Get(66931), current);
+   // (one that was deleted: the automatic one is what is used)
+-  if (!found)
++  else if (!found)
+     current = 0;
+ }
+ 
+diff --git a/xbmc/windowing/gbm/PictureByHand.h b/xbmc/windowing/gbm/PictureByHand.h
+index 70e702d41071384adc97f7541f17f371af59ea02..23810b0e17549cc8ac3e49b81c297094ac57fef6 100644
+--- a/xbmc/windowing/gbm/PictureByHand.h
++++ b/xbmc/windowing/gbm/PictureByHand.h
+@@ -19,6 +19,8 @@ extern "C"
+ #include <array>
+ #include <charconv>
+ #include <cmath>
++#include <functional>
++#include <map>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -277,9 +279,31 @@ inline bool CurveValid(const Curve& curve)
+   return dvbridge_shape_valid(&shape) && !CurveLeavesDark(curve);
+ }
+ 
++//! What a text says of one, "over or fixed|peak|film:display,film:display...|name", for a number; none where it cannot be
++//! read, or is no curve
++inline std::optional<Curve> CurveOf(std::string_view text, int id)
++{
++  const auto fields = Split(text, '|');
++  if (fields.size() != 4 || (fields[0] != "over" && fields[0] != "fixed"))
++    return {};
++  const auto peak = NumberOf(fields[1]);
++  if (!peak)
++    return {};
++  Curve curve{id, std::string(fields[3]), fields[0] == "fixed", static_cast<float>(*peak), {}};
++  for (const std::string_view point : Split(fields[2], ','))
++  {
++    const auto pair = Split(point, ':');
++    const auto film = NumberOf(pair[0]), display = pair.size() == 2 ? NumberOf(pair[1]) : std::nullopt;
++    if (!film || !display)
++      return {};
++    curve.points.push_back({static_cast<float>(*film), static_cast<float>(*display)});
++  }
++  return CurveValid(curve) ? std::optional<Curve>(std::move(curve)) : std::nullopt;
++}
++
+ /*!
+- * \brief The curves that a text keeps, "number|over or fixed|peak|film:display,film:display...|name" and a ";" between
+- *        one and the next. Whole or not at all: none where any of it cannot be read
++ * \brief The curves that a text keeps, "number|" and what CurveOf() reads of each, and a ";" between one and the next.
++ *        Whole or not at all: none where any of it cannot be read
+  */
+ inline std::optional<std::vector<Curve>> CurvesOf(std::string_view text)
+ {
+@@ -290,28 +314,82 @@ inline std::optional<std::vector<Curve>> CurvesOf(std::string_view text)
+     return curves;
+   for (const std::string_view one : Split(text, ';'))
+   {
+-    const auto fields = Split(one, '|');
+-    if (fields.size() != 5 || (fields[1] != "over" && fields[1] != "fixed") || curves.size() == MAX_CURVES)
++    const size_t bar = one.find('|');
++    const auto id = NumberOf(one.substr(0, bar));
++    if (bar == std::string_view::npos || curves.size() == MAX_CURVES || !id || *id < 1 || *id > MAX_CURVE_ID ||
++        *id != std::floor(*id))
+       return {};
+-    const auto id = NumberOf(fields[0]), peak = NumberOf(fields[2]);
+-    if (!id || !peak || *id < 1 || *id > MAX_CURVE_ID || *id != std::floor(*id))
++    auto curve = CurveOf(one.substr(bar + 1), static_cast<int>(*id));
++    if (!curve || std::any_of(curves.begin(), curves.end(), [&](const Curve& c) { return c.id == curve->id; }))
+       return {};
+-    Curve curve{static_cast<int>(*id), std::string(fields[4]), fields[1] == "fixed", static_cast<float>(*peak), {}};
+-    for (const std::string_view point : Split(fields[3], ','))
++    curves.push_back(std::move(*curve));
++  }
++  return curves;
++}
++
++//! ... and the text of them
++inline std::string CurvesText(const std::vector<Curve>& curves)
++{
++  // (a light of 1000 cd/m2 has no thousandths)
++  const auto light = [](float v) { return Number(static_cast<double>(v), v < 1.0f ? 4 : v < 100.0f ? 3 : v < 1000.0f ? 2 : 1); };
++  std::string text;
++  for (const Curve& curve : curves)
++  {
++    text += (text.empty() ? "" : ";") + std::to_string(curve.id) + (curve.fixed ? "|fixed|" : "|over|") + light(curve.peak);
++    char sign = '|';
++    for (const auto& [film, display] : curve.points)
+     {
+-      const auto pair = Split(point, ':');
+-      const auto film = NumberOf(pair[0]), display = pair.size() == 2 ? NumberOf(pair[1]) : std::nullopt;
+-      if (!film || !display)
+-        return {};
+-      curve.points.push_back({static_cast<float>(*film), static_cast<float>(*display)});
++      text += sign + light(film) + ':' + light(display);
++      sign = ',';
+     }
+-    if (!CurveValid(curve) || std::any_of(curves.begin(), curves.end(), [&](const Curve& c) { return c.id == curve.id; }))
+-      return {};
+-    curves.push_back(std::move(curve));
++    text += '|' + curve.name;
+   }
+-  return curves;
++  return text;
+ }
+ 
++/*!
++ * \brief The curves that somebody draws and nobody saved yet, each by a number that no saved one has: what is tried in a
++ *        film names one as it names one that is saved, so that it can go back to it
++ */
++class CDrafts
++{
++public:
++  static constexpr int FIRST = 800; //!< to MAX_CURVE_ID; those that are saved go up from 1
++
++  /*!
++   * \param named whether what can go back to a curve still names that number
++   * \return its number (one that draws the same, with the same name, keeps the one that it has); 0: it is no curve, or
++   *         there is no number left
++   */
++  int Keep(Curve curve, const std::vector<Curve>& saved, const std::function<bool(int)>& named)
++  {
++    curve.id = FIRST;
++    if (!CurveValid(curve))
++      return 0;
++    std::erase_if(m_curves, [&named](const auto& one) { return !named(one.first); });
++    for (const auto& [id, one] : m_curves)
++      if (one.fixed == curve.fixed && one.peak == curve.peak && one.points == curve.points && one.name == curve.name)
++        return id;
++    for (int id = MAX_CURVE_ID; id >= FIRST; --id)
++      if (!m_curves.contains(id) && !named(id) &&
++          std::none_of(saved.begin(), saved.end(), [id](const Curve& one) { return one.id == id; }))
++      {
++        curve.id = id;
++        m_curves.emplace(id, std::move(curve));
++        return id;
++      }
++    return 0;
++  }
++  const Curve* Find(int id) const
++  {
++    const auto at = m_curves.find(id);
++    return at == m_curves.end() ? nullptr : &at->second;
++  }
++
++private:
++  std::map<int, Curve> m_curves;
++};
++
+ //! The shape of the mapping's curve that the integers of the settings say (hundredths; dvbridge_shape), with a curve
+ //! drawn by hand or without one (null)
+ inline dvbridge_shape ShapeOf(int start, int shoulder, int midtones, int shadows, int colour, const Curve* curve)
+diff --git a/xbmc/windowing/gbm/PictureByHandKodi.cpp b/xbmc/windowing/gbm/PictureByHandKodi.cpp
+index 29ab3411e52fdf325285ce162d9b1162f1d7fd54..c9c559a2b7a7371d87d85c56dd3a9e58f74592ac 100644
+--- a/xbmc/windowing/gbm/PictureByHandKodi.cpp
++++ b/xbmc/windowing/gbm/PictureByHandKodi.cpp
+@@ -22,6 +22,7 @@ extern "C"
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <mutex>
+ 
+ namespace KODI::WINDOWING::GBM::BY_HAND
+ {
+@@ -51,6 +52,9 @@ std::array<double, 8> Primaries(const float* xy)
+   return out;
+ }
+ 
++std::mutex g_draftsLock;
++CDrafts g_drafts;
++
+ //! (the gamuts of DisplayLut.h and those of the mapping)
+ dvbridge_hdr10_gamut GamutOf(DISPLAY_LUT::Gamut gamut)
+ {
+@@ -132,16 +136,35 @@ std::vector<Curve> Curves(bool* bad)
+   return curves ? std::move(*curves) : std::vector<Curve>();
+ }
+ 
++int KeepDraft(Curve curve, const std::function<bool(int)>& named)
++{
++  const auto saved = Curves();
++  const std::lock_guard lock(g_draftsLock);
++  return g_drafts.Keep(std::move(curve), saved, named);
++}
++
++std::optional<Curve> Draft(int id)
++{
++  const std::lock_guard lock(g_draftsLock);
++  const Curve* one = g_drafts.Find(id);
++  return one ? std::optional<Curve>(*one) : std::nullopt;
++}
++
+ std::string ColoursWhy()
+ {
+   bool bad = false;
+   const auto colours = DisplayColours(&bad);
+   if (!colours)
+     return bad ? "not the x and y of red, green, blue and white" : "";
++  return ColoursWhy(*colours);
++}
++
++std::string ColoursWhy(const Colours& colours)
++{
+   // (a mapping of the bridge says it: the same check that it makes when it is given them)
+   dvbridge_hdr10_mapping any{};
+   const char* said = nullptr;
+-  if (dvbridge_hdr10_mapping_set_own(&any, colours->data(), &said))
++  if (dvbridge_hdr10_mapping_set_own(&any, colours.data(), &said))
+     return "";
+   return said ? said : "not a gamut";
+ }
+@@ -154,8 +177,11 @@ dvbridge_shape Shape(unsigned int video, bool* profiled, bool* missing)
+   std::vector<Curve> curves;
+   if (chosen)
+     curves = Curves();
+-  const auto curve =
+-      std::find_if(curves.begin(), curves.end(), [chosen](const Curve& c) { return c.id == chosen; });
++  auto curve = std::find_if(curves.begin(), curves.end(), [chosen](const Curve& c) { return c.id == chosen; });
++  // (one that is being drawn, and is tried in this video)
++  if (chosen && curve == curves.end())
++    if (auto draft = Draft(chosen))
++      curve = curves.insert(curves.end(), std::move(*draft));
+   if (missing)
+     *missing = chosen && curve == curves.end();
+   return ShapeOf(of(CSettings::SETTING_VIDEOSCREEN_HADESMAPSTART), of(CSettings::SETTING_VIDEOSCREEN_HADESMAPSHOULDER),
+diff --git a/xbmc/windowing/gbm/PictureByHandKodi.h b/xbmc/windowing/gbm/PictureByHandKodi.h
+index e6ce775890a064e02dc1f9cc70f2d485a7da2beb..3605dea86142cb3b5f58681618b98fcf5e297581 100644
+--- a/xbmc/windowing/gbm/PictureByHandKodi.h
++++ b/xbmc/windowing/gbm/PictureByHandKodi.h
+@@ -18,6 +18,7 @@ extern "C"
+ #include "PictureByHand.h"
+ 
+ #include <array>
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -54,6 +55,29 @@ std::string Greys(DISPLAY_LUT::Kind kind);
+ std::optional<Colours> DisplayColours(bool* bad = nullptr);
+ //! Why those that are set cannot be used, in English; empty: they can, or none are set
+ std::string ColoursWhy();
++//! ... of these
++std::string ColoursWhy(const Colours& colours);
++//! White and primaries of the films (BT.709): what is there to start from where nothing was typed
++constexpr Colours COLOURS_709{0.64f, 0.33f, 0.30f, 0.60f, 0.15f, 0.06f, 0.3127f, 0.3290f};
++
++//! The label and the help of each value of the fine adjustment, in the order of FineValues(), and how it is written
++struct FineWord
++{
++  int label;
++  int help;
++  const char* format;
++};
++constexpr std::array<FineWord, 11> FINE_WORDS{{{66785, 66796, "{:+.1f} %"},
++                                               {66786, 66797, "{:+.1f} %"},
++                                               {66787, 66798, "{:+.2f}"},
++                                               {66788, 66799, "{:+.1f} %"},
++                                               {66789, 66799, "{:+.1f} %"},
++                                               {66790, 66799, "{:+.1f} %"},
++                                               {66791, 66800, "{:+.1f} %"},
++                                               {66792, 66800, "{:+.1f} %"},
++                                               {66793, 66800, "{:+.1f} %"},
++                                               {66794, 66801, "{:.0f} K"},
++                                               {66795, 66802, "{:+.1f}"}}};
+ 
+ //! The saturation and the hue of the film (video: as VideoPicture::doviVideo; profiled: a profile gave any of it)
+ dvbridge_colour Colour(unsigned int video, bool* profiled = nullptr);
+@@ -61,6 +85,10 @@ dvbridge_colour Colour(unsigned int video, bool* profiled = nullptr);
+ dvbridge_shape Shape(unsigned int video, bool* profiled = nullptr, bool* missing = nullptr);
+ //! The curves that the user drew
+ std::vector<Curve> Curves(bool* bad = nullptr);
++//! One that is being drawn (CDrafts), kept for the video that it is tried in; its number, or 0. Any thread
++int KeepDraft(Curve curve, const std::function<bool(int)>& named);
++//! ... and the one with that number, where none that is saved has it
++std::optional<Curve> Draft(int id);
+ 
+ //! How long the mapping takes to rise and to fall within a scene, in seconds (0: at once, and never)
+ struct Speeds
