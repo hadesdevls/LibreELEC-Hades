@@ -5,10 +5,24 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <math.h>
 #include "cache_types.inc"
+// Keep the transfer and primaries names distinct. No display, shader or libplacebo required.
+enum pl_color_transfer { PL_COLOR_TRC_UNKNOWN, PL_COLOR_TRC_BT_1886, PL_COLOR_TRC_GAMMA18,
+                         PL_COLOR_TRC_GAMMA20, PL_COLOR_TRC_GAMMA22, PL_COLOR_TRC_GAMMA26,
+                         PL_COLOR_TRC_GAMMA28 };
+enum pl_color_primaries { PL_COLOR_PRIM_UNKNOWN, PL_COLOR_PRIM_BT_709, PL_COLOR_PRIM_BT_2020,
+                          PL_COLOR_PRIM_DISPLAY_P3 };
+static bool dvbridge_hdr10_mapping_valid(const struct dvbridge_hdr10_mapping *m)
+{
+    (void)m;
+    abort(); // No mastering primaries in these samples.
+}
+#include "sdr_display.inc"
 struct dvbridge_renderer {
     struct dvbridge_picture_info picture_info[2];
-    struct { int curve; bool enabled; } hdr10_mapping;
+    struct dvbridge_hdr10_mapping hdr10_mapping;
     bool hdr10_whole, upscaled, curve_given, curve_fits;
     int hdr10_shown;
 };
@@ -21,6 +35,64 @@ static void draw(struct dvbridge_renderer *r, int into, int kept, bool sdr, int 
     const struct upscaler *up = method ? &shader : NULL;
 #include "cache_write.inc"
 }
+static void target(struct dvbridge_renderer *r, struct dvbridge_hdr10_mapping m,
+                   float white, float gamma, enum pl_color_transfer transfer)
+{
+    const enum dvbridge_hdr10_gamut gamuts[] = {DVBRIDGE_HDR10_GAMUT_BT709,
+        DVBRIDGE_HDR10_GAMUT_BT2020, DVBRIDGE_HDR10_GAMUT_P3_D65};
+    const enum pl_color_primaries primaries[] = {PL_COLOR_PRIM_BT_709,
+        PL_COLOR_PRIM_BT_2020, PL_COLOR_PRIM_DISPLAY_P3};
+    assert(dvbridge_sdr_transfer(&m) == transfer);
+    for (size_t i = 0; i < sizeof(gamuts) / sizeof(*gamuts); ++i) {
+        m.gamut = gamuts[i];
+        assert(dvbridge_sdr_primaries(&m) == primaries[i]);
+        r->hdr10_mapping = m;
+        draw(r, 0, -1, false, 0);
+        const struct dvbridge_picture_info *p = dvbridge_render_picture_info(r);
+        assert(p && p->hdr && p->mapped);
+        assert(p->sdr_white == white);
+        assert(p->sdr_gamma == gamma);
+    }
+}
+
+static void targets(struct dvbridge_renderer *r)
+{
+    const struct dvbridge_hdr10_mapping projector = dvbridge_sdr_mapping_for(DVBRIDGE_SDR_TARGET_PROJECTOR, NULL);
+    const struct dvbridge_hdr10_mapping bright = dvbridge_sdr_mapping_for(DVBRIDGE_SDR_TARGET_BRIGHT_ROOM, NULL);
+    target(r, projector, 100, 2.4f, PL_COLOR_TRC_BT_1886);
+    target(r, bright, 300, 2.2f, PL_COLOR_TRC_GAMMA22);
+    target(r, dvbridge_sdr_mapping_for(DVBRIDGE_SDR_TARGET_REFERENCE, NULL), 203, 2.4f, PL_COLOR_TRC_BT_1886);
+    target(r, dvbridge_sdr_mapping_custom(NAN, NAN, NULL), 203, 2.4f, PL_COLOR_TRC_BT_1886);
+    target(r, dvbridge_sdr_mapping_custom(5, 1, NULL), 20, 1.8f, PL_COLOR_TRC_GAMMA18);
+    target(r, dvbridge_sdr_mapping_custom(1501, 3, NULL), 1500, 2.8f, PL_COLOR_TRC_GAMMA28);
+    target(r, dvbridge_sdr_mapping_custom(88, 2.07f, NULL), 88, 2.0f, PL_COLOR_TRC_GAMMA20);
+    target(r, dvbridge_sdr_mapping_custom(210, 2.2f, NULL), 210, 2.2f, PL_COLOR_TRC_GAMMA22);
+    target(r, dvbridge_sdr_mapping_custom(100, 2.4f, NULL), 100, 2.4f, PL_COLOR_TRC_BT_1886);
+    target(r, dvbridge_sdr_mapping_custom(145, 2.6f, NULL), 145, 2.6f, PL_COLOR_TRC_GAMMA26);
+
+    r->hdr10_mapping = projector;
+    draw(r, 0, -1, false, 0);
+    r->hdr10_mapping = bright;
+    draw(r, 1, -1, false, 0);
+    r->hdr10_mapping.enabled = false;
+    draw(r, 0, 0, false, 0);
+    const struct dvbridge_picture_info *p = dvbridge_render_picture_info(r);
+    assert(p->sdr_white == 100 && p->sdr_gamma == 2.4f);
+    draw(r, 1, 1, false, 0);
+    p = dvbridge_render_picture_info(r);
+    assert(p->sdr_white == 300 && p->sdr_gamma == 2.2f);
+    draw(r, 1, -1, true, 0);
+    p = dvbridge_render_picture_info(r);
+    assert(!p->mapped && !p->hdr && !p->sdr_white && !p->sdr_gamma);
+    r->hdr10_mapping.enabled = true;
+    r->hdr10_mapping.target = DVBRIDGE_HDR10_TARGET_HDR10;
+    r->hdr10_mapping.peak = 1000;
+    r->hdr10_mapping.gamma22 = false;
+    draw(r, 0, -1, false, 0);
+    p = dvbridge_render_picture_info(r);
+    assert(p->mapped && p->hdr && !p->sdr_white && !p->sdr_gamma);
+}
+
 int main(void)
 {
     struct dvbridge_renderer r = {0};
@@ -46,5 +118,6 @@ int main(void)
     assert(dvbridge_render_picture_info(&r)->fits);
     r.hdr10_whole = false;
     assert(!dvbridge_render_picture_info(&r));
-    puts("ok: no picture, active and failed shader, two cached views, HDR10+ retained, fitting scene, lost texture");
+    targets(&r);
+    puts("ok: mapped SDR whites, transfers and gamuts, no picture, active and failed shader, two cached views, HDR10+ retained, fitting scene, lost texture");
 }

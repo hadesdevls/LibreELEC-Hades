@@ -132,8 +132,132 @@ struct CServiceBroker
 ''')
 print(method('DVBRIDGE::SdrAction DVBRIDGE::SdrPanelAction('))
 print(method('bool DVBRIDGE::RequestSdrAction('))
+# Compile the actual off-to-on branch and settings help with a simulated display.
+settings = (k / 'settings/dialogs/GUIDialogSettingsBase.cpp').read_text()
+step = method('void CWinSystemGbmGLESContext::DVMenusKeepStep()')
+start = step.index('  const bool setting = DVMenusSetting();')
+end = step.index('  // Hades: ... or the menus went out in a signal', start)
+label = settings.index('  if (labelId == 60990')
+sdr = settings.index('  // Hades: SDR videos in Dolby Vision with the menus', label)
+print(r'''
+#include <string>
+namespace MenuResolution
+{
+namespace DVBRIDGE
+{
+constexpr int TRANSPORT_WIDTH=3840, TRANSPORT_HEIGHT=2160;
+}
+enum { LOGINFO };
+struct CLog { static void Log(int, const char*) {} };
+struct CServiceBroker
+{
+  static CServiceBroker& GetResourcesComponent() { static CServiceBroker source; return source; }
+  CServiceBroker& GetLocalizeStrings() { return *this; }
+  std::string Get(int id) const {return std::to_string(id);}
+};
+struct CGUIUtils
+{
+  static std::string GetHadesString(int id,int skin)
+  {
+    assert((id==60990 && skin==52190) || (id==60991 && skin==52191));
+    return std::to_string(id);
+  }
+};
+struct CGUIDialogKaiToast
+{
+  enum { Info=2 };
+  static inline unsigned notices=0;
+  static void QueueNotification(int type, std::string title, std::string text, int ms, bool sound)
+  {
+    assert(type==Info && title=="14220 > 169" && text=="65803" && ms==8000 && !sound);
+    ++notices;
+  }
+};
+std::string Label(int labelId)
+{
+''')
+print(settings[label:sdr])
+print(r'''
+  return {};
+}
+struct Menu
+{
+  int m_nWidth=1920, m_nHeight=1080;
+  bool m_dvMenus=false;
+  int reset=0, calls=0;
+  CDVMenusKeep m_dvMenusKeep;
+  CDVMenus::State state;
+  bool DVMenusSetting(){return state.setting;}
+  void DVMenusSetKept(int value){assert(value==0); ++reset;}
+  int DVMenusHeldSignalBit(){return CDVMenusKeep::STANDARD;}
+  CDVMenus::State DVMenusState(bool startMenu){assert(startMenu); ++calls; return state;}
+  void observe(int64_t nowMs)
+  {
+''')
+print(step[start:end])
+print(r'''
+    (void)signal;
+  }
+};
+void Check()
+{
+  using Toast = CGUIDialogKaiToast;
+  using Keep = CDVMenusKeep;
+  Menu saved;
+  saved.state.setting=true;
+  saved.observe(0);
+  assert(!saved.m_dvMenusKeep.Armed() && saved.reset==0 && Toast::notices==0);
+  for(int i=0;i<15;++i)
+  {
+    Menu w;
+    switch(i)
+    {
+      case 0: break;
+      case 1: w.m_nWidth=4096; w.m_nHeight=2160; break;
+      case 2: w.m_nWidth=3840; break;
+      case 3: w.m_nWidth=3840; w.m_nHeight=2160; break; // wrong surface only
+      case 4: w.m_nWidth=3840; w.m_nHeight=2160; w.state.window=true; break;
+      case 5: w.m_nWidth=0; break;
+      case 6: w.m_nHeight=0; break;
+      case 7: w.state.nativeOff=true; break;
+      case 8: w.state.disabled=true; break;
+      case 9: w.state.video=true; break;
+      case 10: w.state.asleep=true; break;
+      case 11: w.state.looked=false; break;
+      case 12: w.state.busy=true; break;
+      case 13: w.state.regions=true; break;
+      case 14: w.state.stereo=true; break;
+    }
+    const auto prev=Toast::notices;
+    const auto width=w.m_nWidth, height=w.m_nHeight;
+    w.observe(0);
+    w.state.setting=true;
+    w.observe(250);
+    assert(Toast::notices==prev+(i<3));
+    assert(w.m_dvMenusKeep.Armed() && !w.m_dvMenusKeep.ForSignal());
+    for(int j=2;j<=8;++j) w.observe(250*j);
+    assert(Toast::notices==prev+(i<3) && w.reset==1 && w.state.setting);
+    assert(w.calls==(i<3 || i>=7) && width==w.m_nWidth && height==w.m_nHeight);
+    if(i==0)
+    {
+      w.m_nWidth=3840; w.m_nHeight=2160;
+      w.state.window=w.state.possible=w.state.signal=true;
+      w.m_dvMenus=true;
+      w.observe(2250);
+      assert(CDVMenus::Start(w.state,false)==CDVMenus::Why::NONE);
+      assert(w.m_dvMenusKeep.Next({true,true,2499,true,4749})==Keep::Step::NOTHING);
+      assert(w.m_dvMenusKeep.Next({true,true,2500,true,4750})==Keep::Step::ASK);
+      assert(Keep::ASK_SECONDS==15 && Toast::notices==prev+1);
+    }
+  }
+  assert(Label(60990)=="60990");
+  assert(Label(60991)=="[B]65803[/B][CR]13000 > 14220 > 169[CR]60991");
+}
+}
+''')
 print(r'''
 int main(){
+  MenuResolution::Check();
   VideoPicture p;
   { Window w; w.prime();
     CServiceBroker::window=&w;
