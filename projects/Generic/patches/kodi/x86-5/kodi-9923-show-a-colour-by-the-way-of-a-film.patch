@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:16:07 +0000
+Subject: [PATCH] [Hades][Calibration] Show a colour by the way of a film
+
+What a meter reads is only worth what it is read on: a colour that is not
+drawn as a film is would give corrections for something else. So it is
+the last step but one of the colour of a black video that plays: the same
+shaders, framebuffers and signal as any film, in SDR, in HDR10 adapted to
+the display and in Low-Latency, with the corrections read from the text
+that goes to their files.
+
+It is known when the colour is in a frame that was presented. No setting
+is touched: whatever happens to Kodi, the picture is the one of before.
+---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 92 ++++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 32 +++++++
+ xbmc/windowing/gbm/measure/CMakeLists.txt     |  9 ++
+ xbmc/windowing/gbm/measure/Picture.cpp        | 85 +++++++++++++++++
+ xbmc/windowing/gbm/measure/Picture.h          | 49 ++++++++++
+ 5 files changed, 266 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/windowing/gbm/measure/Picture.cpp
+ create mode 100644 xbmc/windowing/gbm/measure/Picture.h
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index c90d2bf77fe5b9fb0a2920ba2e72c08872659688..6fbf0a1c55670d03c723fe2ffaafaf1ac8a21b19 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -690,6 +690,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     return;
+   // Hades: GL_GPU_DISJOINT_EXT is read again by the first reader of GPU times after this (CGpuDisjoint)
+   m_gpuDisjoint.Frame();
++  // Hades (3.0): the colour that a meter waits for is in this frame (Measure())
++  MeasurePresented();
+   // Hades: a picture of Kodi's renderer in this pass whose refresh is counted (KodiPictureDrawn()); -1: none
+   const int kodiDrawn = std::exchange(m_kodiFlipDrawn, -1);
+   // Hades: a frame whose GUI pass was left out (CDVGuiReuse) where the picture and the GUI over it
+@@ -5276,7 +5278,9 @@ HDR10_ADAPT::CState::Snapshot CWinSystemGbmGLESContext::Hdr10AdaptDecide(const V
+   const int mode = settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESHDR10ADAPT)
+                        ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDR10ADAPT)
+                        : 0;
+-  s.mode = mode == 1 ? A::Mode::ALWAYS : mode == 2 ? A::Mode::AUTOMATIC : A::Mode::OFF;
++  // (Hades 3.0: a display being measured in HDR10, by the only way in which Hades corrects it: Measure())
++  const bool measuring = m_measuringHdr;
++  s.mode = mode == 1 || measuring ? A::Mode::ALWAYS : mode == 2 ? A::Mode::AUTOMATIC : A::Mode::OFF;
+   {
+     A::Picture p;
+     p.pq = picture.color_transfer == AVCOL_TRC_SMPTE2084;
+@@ -5299,6 +5303,8 @@ HDR10_ADAPT::CState::Snapshot CWinSystemGbmGLESContext::Hdr10AdaptDecide(const V
+     d.peakSet = mapSet;
+     d.peak = mapSet ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10PEAK)
+                     : DisplayHdrPeak();
++    if (measuring && !A::Usable(d.peak))
++      d.peak = 1000.0;
+     peakSet = d.peakSet;
+     s.decision = A::Decide(s.mode, p, d);
+   }
+@@ -7923,6 +7929,8 @@ const dvbridge_lut_chain* CWinSystemGbmGLESContext::LutFor(DISPLAY_LUT::Output o
+                                                            unsigned int video)
+ {
+   using namespace DISPLAY_LUT;
++  if (const auto measured = MeasureFor(output))
++    return *measured;
+   const auto now = std::chrono::steady_clock::now();
+   const auto given = [this]() { return dvbridge_lut_chain_empty(&m_handChain) ? nullptr : &m_handChain; };
+   // (the mapping that makes the picture, where one does: the light that its steps work on)
+@@ -8108,6 +8116,78 @@ const dvbridge_lut_chain* CWinSystemGbmGLESContext::LutFor(DISPLAY_LUT::Output o
+   return given();
+ }
+ 
++void CWinSystemGbmGLESContext::Measure(std::shared_ptr<const MEASURE::Picture> picture)
++{
++  m_measuringHdr = picture && picture->hdr;
++  {
++    std::unique_lock lock(m_measureLock);
++    if (!picture || !m_measure || picture->hdr != m_measure->hdr)
++      m_measureTold = {};
++    m_measure = std::move(picture);
++    m_measuring = m_measure != nullptr;
++  }
++  // (what LutFor() decided before is not that of now)
++  m_handChanges.fetch_add(1, std::memory_order_relaxed);
++}
++
++CWinSystemGbmGLESContext::Measured CWinSystemGbmGLESContext::MeasuredNow() const
++{
++  std::unique_lock lock(m_measureLock);
++  return m_measureTold;
++}
++
++std::optional<const dvbridge_lut_chain*> CWinSystemGbmGLESContext::MeasureFor(DISPLAY_LUT::Output output)
++{
++  if (!m_measuring && !m_measureGiven)
++    return std::nullopt;
++  std::shared_ptr<const MEASURE::Picture> picture;
++  {
++    std::unique_lock lock(m_measureLock);
++    picture = m_measure;
++  }
++  if (picture != m_measureGiven)
++  {
++    // (the bridges let go of the one of before, before it goes; and what the user's settings give is decided again)
++    m_handChain = {};
++    m_measureChain = {};
++    if (m_dvBridge)
++      m_dvBridge->SetLuts(nullptr);
++    if (m_dvConvertBridge)
++      m_dvConvertBridge->SetLuts(nullptr);
++    m_measureGiven = picture;
++    std::unique_lock lock(m_lutLock);
++    m_lutNow = {};
++    m_handNow = {};
++  }
++  if (!picture)
++  {
++    m_measureWindow.reset();
++    return std::nullopt;
++  }
++  const DISPLAY_LUT::Take take = DISPLAY_LUT::TakeOf(output);
++  const bool kind = (take.kind == DISPLAY_LUT::Kind::HDR) == picture->hdr;
++  {
++    std::unique_lock lock(m_measureLock);
++    m_measureTold.why = !take.lut ? take.why : kind ? DISPLAY_LUT::Reason::NONE : DISPLAY_LUT::Reason::OTHER_KIND;
++  }
++  if (!m_measureWindow)
++    m_measureWindow = MEASURE::MakeWindow();
++  if (!take.lut || !kind || !m_measureWindow)
++    return nullptr;
++  MEASURE::PlaceWindow(*m_measureWindow, picture->patch, m_nWidth, m_nHeight);
++  MEASURE::ChainOf(*picture, *m_measureWindow, m_measureChain);
++  return &m_measureChain;
++}
++
++void CWinSystemGbmGLESContext::MeasurePresented()
++{
++  if (const unsigned int drawn = std::exchange(m_measureDrawn, 0))
++  {
++    std::unique_lock lock(m_measureLock);
++    m_measureTold.number = drawn;
++  }
++}
++
+ BY_HAND::Facts CWinSystemGbmGLESContext::HandFacts(const LutDecision& file,
+                                                    const HandDecision& hand,
+                                                    bool mapped,
+@@ -8343,6 +8423,16 @@ std::string CWinSystemGbmGLESContext::HandLine() const
+ void CWinSystemGbmGLESContext::LutDrawn(bool drawn, bool applied, bool failed, bool pending)
+ {
+   using DISPLAY_LUT::Reason;
++  // Hades (3.0): a display is being measured: what it is asked for is on the picture once all of it is
++  if (m_measureGiven)
++  {
++    if (!drawn)
++      return;
++    m_measureDrawn = applied && !failed && !pending ? m_measureGiven->number : 0;
++    std::unique_lock lock(m_measureLock);
++    m_measureTold.failed = failed;
++    return;
++  }
+   LutDecision d;
+   {
+     std::unique_lock lock(m_lutLock);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 5b4fb9ad7ab2265c331b1ffb209b06ba2410477f..ad7967ddc21f0fed1d5d9affecb9113035749fe5 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -75,6 +75,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+ #include "drm/DVBridgeLink.h"
+ #include "drm/OutputHandover.h"
++#include "measure/Picture.h"
+ #include "dvbridge_film_black.h"
+ #include "dvbridge_scene_map.h"
+ #include "settings/HadesProfiles.h"
+@@ -590,6 +591,22 @@ public:
+   const dvbridge_lut_chain* LutFor(DISPLAY_LUT::Output output,
+                                    DISPLAY_LUT::Gamut sdrOutput = DISPLAY_LUT::GAMUT_BT709,
+                                    unsigned int video = 0);
++  /*!
++   * \brief Hades (3.0): a display is being measured with a colour meter (measure/Picture.h): what is given is drawn in
++   *        place of the video, which is black, and of every correction and colour that LutFor() would give; and HDR10 is
++   *        adapted to the display, which is where Hades corrects it. nullptr: no longer (any thread). No setting changes:
++   *        whatever happens to this program, the picture is the one of before
++   */
++  void Measure(std::shared_ptr<const MEASURE::Picture> picture);
++  //! ... what became of it (any thread)
++  struct Measured
++  {
++    unsigned int number = 0; //!< the Picture::number of the one in the last frame that was presented
++    bool failed = false; //!< this GPU could not draw it
++    //! NONE: the video goes out in a way that Hades corrects, of its kind; else why the picture is not drawn
++    DISPLAY_LUT::Reason why = DISPLAY_LUT::Reason::NONE;
++  };
++  Measured MeasuredNow() const;
+   //! Hades (3.0): the adjustment of the display for SDR is the one of what goes out now (else, the one for HDR)
+   bool OutputTakesSdrAdjustment() const;
+   //! Hades: an SDR picture is being drawn into the framebuffer that is converted into HDR (HDR10, or Dolby Vision with
+@@ -1566,6 +1583,21 @@ private:
+   float m_sceneOwnLight = -1.0f; //!< the brightest of the picture presented now, PQ (SceneOf(), LightOfCurve())
+   unsigned int m_handMeasured = 0; //!< ... and the one whose scenes are measured (SceneOf())
+   std::atomic<int64_t> m_lutHalfUntil{0}; //!< ShowLutHalf(): the steady clock's
++  // Hades (3.0): Measure()
++  mutable std::mutex m_measureLock;
++  std::shared_ptr<const MEASURE::Picture> m_measure;
++  Measured m_measureTold;
++  std::atomic<bool> m_measuring{false}; //!< there is one
++  std::atomic<bool> m_measuringHdr{false}; //!< ... of HDR10
++  //! (the render thread's) the one that LutFor() gave last, kept until another is given; what draws it; and whether it
++  //! is in the frame that is to be presented
++  std::shared_ptr<const MEASURE::Picture> m_measureGiven;
++  std::shared_ptr<dvbridge_lut> m_measureWindow;
++  dvbridge_lut_chain m_measureChain{};
++  unsigned int m_measureDrawn = 0;
++  //! What LutFor() gives while a display is measured; std::nullopt: none is
++  std::optional<const dvbridge_lut_chain*> MeasureFor(DISPLAY_LUT::Output output);
++  void MeasurePresented();
+   std::string m_lutTold;
+   std::set<std::string> m_lutNoticed;
+   //! the user was asked to turn the DRM PRIME decoder off for the LUT, in this run of Kodi (LutAskPrime())
+diff --git a/xbmc/windowing/gbm/measure/CMakeLists.txt b/xbmc/windowing/gbm/measure/CMakeLists.txt
+index 807b9106129c1615b1e1d12ec006415851b9c7a1..e580cae351ba75e28fcc4e80e711d1275d6666b8 100644
+--- a/xbmc/windowing/gbm/measure/CMakeLists.txt
++++ b/xbmc/windowing/gbm/measure/CMakeLists.txt
+@@ -15,4 +15,13 @@ set(HEADERS Calibration.h
+             Kept.h
+             MeterLink.h)
+ 
++if(ENABLE_DVBRIDGE)
++  list(APPEND SOURCES Picture.cpp)
++  list(APPEND HEADERS Picture.h)
++endif()
++
+ core_add_library(windowing_gbm_measure)
++if(ENABLE_DVBRIDGE)
++  target_link_libraries(${CORE_LIBRARY} PRIVATE dvbridge_core)
++  target_compile_definitions(${CORE_LIBRARY} PRIVATE HAVE_DVBRIDGE=1)
++endif()
+diff --git a/xbmc/windowing/gbm/measure/Picture.cpp b/xbmc/windowing/gbm/measure/Picture.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a803e2f341e622a032903459e9ea5cdc28924e33
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Picture.cpp
+@@ -0,0 +1,85 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Picture.h"
++
++extern "C"
++{
++#include "dvbridge_lut.h"
++}
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++namespace
++{
++// $[0]: the signal; $[1]: the middle of the output, and half of the width and of the height of the window. The same from
++// the top or from the bottom of the output, whichever its rows are counted from
++constexpr const char* WINDOW_GLSL =
++    "highp vec2 away = abs(gl_FragCoord.xy - $[1].xy);\n"
++    "c = away.x < $[1].z && away.y < $[1].w ? $[0].rgb : vec3(0.0);\n";
++
++void WindowAt(const float (*values)[4], double c[3])
++{
++  for (int i = 0; i < 3; ++i)
++    c[i] = static_cast<double>(values[0][i]);
++}
++
++void Free(const dvbridge_lut* lut)
++{
++  auto* one = const_cast<dvbridge_lut*>(lut);
++  dvbridge_lut_free(&one);
++}
++} // namespace
++
++std::shared_ptr<const dvbridge_lut> LutOf(const std::string& text, std::string& why)
++{
++  std::array<char, 256> said{};
++  const dvbridge_lut* lut =
++      dvbridge_lut_parse(text.data(), text.size(), "calibration.cube", {0.0f, 255.0f}, said.data(), said.size());
++  if (!lut)
++  {
++    why = said.data();
++    return nullptr;
++  }
++  return {lut, Free};
++}
++
++std::shared_ptr<dvbridge_lut> MakeWindow()
++{
++  dvbridge_lut* step = dvbridge_lut_step_math(WINDOW_GLSL, WindowAt, 2);
++  return step ? std::shared_ptr<dvbridge_lut>(step, Free) : nullptr;
++}
++
++void PlaceWindow(dvbridge_lut& window, const Patch& patch, int width, int height)
++{
++  for (size_t i = 0; i < 3; ++i)
++    window.values[0][i] = static_cast<float>(std::clamp(patch.signal[i], 0.0, 1.0));
++  // (of the shape of the output, as those of the patterns and of other programs)
++  const double side = std::sqrt(std::clamp(patch.window, 0.0, 1.0)) / 2.0;
++  window.values[1][0] = 0.5f * static_cast<float>(width);
++  window.values[1][1] = 0.5f * static_cast<float>(height);
++  window.values[1][2] = static_cast<float>(side * width);
++  window.values[1][3] = static_cast<float>(side * height);
++}
++
++void ChainOf(const Picture& picture, const dvbridge_lut& window, dvbridge_lut_chain& chain)
++{
++  chain = {};
++  // (where a film has the colour that the user gives it, which is the first of the steps)
++  chain.part[DVBRIDGE_LUT_PART_COLOUR] = &window;
++  if (picture.patch.with == With::ALL)
++    chain.part[DVBRIDGE_LUT_PART_FILE] = picture.cube.get();
++  if (picture.patch.with != With::NOTHING)
++    chain.part[DVBRIDGE_LUT_PART_GREYS] = picture.greys.get();
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Picture.h b/xbmc/windowing/gbm/measure/Picture.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..148b9f7aa197a595d51db53538753af6d085cde4
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Picture.h
+@@ -0,0 +1,49 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Calibration.h"
++
++#include <memory>
++#include <string>
++
++struct dvbridge_lut;
++struct dvbridge_lut_chain;
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++/*!
++ * \brief Hades: what is on the screen while a display is measured: a window of one colour in the middle, on black, and
++ *        the corrections that are being tried over it
++ *
++ * It is drawn as the last steps of the colour of a black video that plays (CWinSystemGbmGLESContext::Measure()): by the
++ * shaders, the framebuffers and the signal of a film, and with the corrections read from the same text that is written
++ * to their files. So what is measured is what a film gets. Never changed once it is given: another one takes its place.
++ */
++struct Picture
++{
++  Patch patch;
++  std::shared_ptr<const dvbridge_lut> greys; //!< the corrections of the last IBench::Take(); null: none
++  std::shared_ptr<const dvbridge_lut> cube;
++  bool hdr = false; //!< its signal is that of HDR10
++  unsigned int number = 0; //!< every one that is given has a greater one
++};
++
++//! A correction as the renderers take it, from the text of its file; null, and why, where it is not one
++std::shared_ptr<const dvbridge_lut> LutOf(const std::string& text, std::string& why);
++
++//! The step of a chain that draws the window, for the one who draws it to keep; null: no memory
++std::shared_ptr<dvbridge_lut> MakeWindow();
++//! ... as this picture has it, on an output of so many pixels
++void PlaceWindow(dvbridge_lut& window, const Patch& patch, int width, int height);
++//! ... and all the steps of the picture (which has to be there for as long as they are used)
++void ChainOf(const Picture& picture, const dvbridge_lut& window, dvbridge_lut_chain& chain);
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
