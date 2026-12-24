@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:09:27 +0000
+Subject: [PATCH] [Hades][Addons] Update an add-on while its library is loaded
+
+An update of a binary add-on that something has loaded was undone with an
+error, because the version found running was still the old one. File
+system and controller add-ons, and every game client, are loaded for as
+long as Kodi runs, so they could not be updated at all.
+
+Go on with the version that was installed. The library in use stays with
+who has it until it is let go, as before.
+
+List the version that is installed, too. The list had the one in use, so
+an update already installed was offered, and installed, again until the
+next start. A game client is replaced in its cache by the new version,
+except while it is being played: the windows over the game ask there for
+the one in play.
+
+Fixes: cdc4172223da ("[Hades][Addons] Publish a replacement only when registration succeeds")
+---
+ xbmc/addons/AddonManager.cpp     | 23 +++++++++--------------
+ xbmc/addons/AddonManager.h       |  4 +++-
+ xbmc/addons/BinaryAddonCache.cpp | 14 ++++++++++++++
+ 3 files changed, 26 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/addons/AddonManager.cpp b/xbmc/addons/AddonManager.cpp
+index 5e86306e41219ba14c7784a25b3f4eaf75725829..0168b89385df704ebd059db44c33ca840d768bcd 100644
+--- a/xbmc/addons/AddonManager.cpp
++++ b/xbmc/addons/AddonManager.cpp
+@@ -502,9 +502,10 @@ bool CAddonMgr::GetAddonsInternal(AddonType type,
+     AddonPtr addon = CAddonBuilder::Generate(addonInfo, type);
+     if (addon)
+     {
+-      // if the addon has a running instance, grab that
++      // if the addon has a running instance, grab that, unless an update has been installed since
++      // it was loaded: the list is of what is installed, and says which updates are missing
+       const AddonPtr runningAddon = addon->GetRunningInstance();
+-      if (runningAddon)
++      if (runningAddon && runningAddon->Version() == addon->Version())
+         addon = runningAddon;
+       addons.emplace_back(std::move(addon));
+     }
+@@ -712,15 +713,11 @@ bool CAddonMgr::RegisterAddon(const std::string& addonId,
+     if (!m_changing.contains(addonId))
+       return false;
+     lock.unlock();
++    // Not its running instance: a binary add-on that something has loaded, as most file system and
++    // peripheral add-ons always are, keeps the version it loaded until it is let go.
+     load->addon = CAddonBuilder::Generate(it->second, AddonType::UNKNOWN);
+     if (!load->addon)
+       return false;
+-    if (auto running = load->addon->GetRunningInstance())
+-    {
+-      if (running->Version() != addonVersion)
+-        return false;
+-      load->addon = std::move(running);
+-    }
+     lock.lock();
+   }
+ 
+@@ -917,7 +914,7 @@ bool CAddonMgr::UnloadAddon(const std::string& addonId)
+ bool CAddonMgr::LoadAddon(const std::string& addonId,
+                           const std::string& origin,
+                           const CAddonVersion& addonVersion,
+-                          AddonPtr* active)
++                          AddonPtr* loaded)
+ {
+   PendingLoad load;
+   if (!RegisterAddon(addonId, origin, addonVersion, &load))
+@@ -934,11 +931,9 @@ bool CAddonMgr::LoadAddon(const std::string& addonId,
+   // Do not undo a new disable request made while handling the load event.
+   if (load.disabled)
+     EnableAddon(addonId);
+-  if (auto running = load.addon->GetRunningInstance())
+-    load.addon = std::move(running);
+ 
+   std::unique_lock lock(m_critSection);
+-  if (m_disabled.contains(addonId) || load.addon->Version() != addonVersion)
++  if (m_disabled.contains(addonId))
+   {
+     m_installedAddons.erase(addonId);
+     if (load.inserted)
+@@ -954,8 +949,8 @@ bool CAddonMgr::LoadAddon(const std::string& addonId,
+   FinishChange(addonId);
+   lock.unlock();
+ 
+-  if (active)
+-    *active = std::move(load.addon);
++  if (loaded)
++    *loaded = std::move(load.addon);
+   if (!load.disabled)
+     m_events.Publish(AddonEvents::ReInstalled(addonId));
+   CLog::Log(LOGDEBUG, "CAddonMgr: {} successfully loaded", addonId);
+diff --git a/xbmc/addons/AddonManager.h b/xbmc/addons/AddonManager.h
+index 3995f797782c7f5f8d0efae20be1012ea2a8bb6d..d7e7f25a972dc8341f80fa62fd6d25e30c19c32b 100644
+--- a/xbmc/addons/AddonManager.h
++++ b/xbmc/addons/AddonManager.h
+@@ -247,11 +247,13 @@ public:
+      * @note: should only be called by AddonInstaller
+      *
+      * Returns true if the addon was successfully loaded and enabled; otherwise false.
++     * @param[out] loaded The version loaded. A binary add-on in use goes on with the version it had
++     *                    until it is let go, and GetAddon() returns that one meanwhile.
+      */
+   bool LoadAddon(const std::string& addonId,
+                  const std::string& origin,
+                  const CAddonVersion& addonVersion,
+-                 AddonPtr* active = nullptr);
++                 AddonPtr* loaded = nullptr);
+ 
+   /*! @note: should only be called by AddonInstaller
+      *
+diff --git a/xbmc/addons/BinaryAddonCache.cpp b/xbmc/addons/BinaryAddonCache.cpp
+index f4984116cd7fca20d800327d00438af13b5e4bbe..859a47392d3e2e19d32967dd2ae9a6d8449be2de 100644
+--- a/xbmc/addons/BinaryAddonCache.cpp
++++ b/xbmc/addons/BinaryAddonCache.cpp
+@@ -12,6 +12,7 @@
+ #include "addons/AddonEvents.h"
+ #include "addons/AddonManager.h"
+ #include "addons/addoninfo/AddonType.h"
++#include "games/addons/GameClient.h"
+ 
+ #include <mutex>
+ 
+@@ -119,6 +120,19 @@ void CBinaryAddonCache::Update()
+   {
+     VECADDONS addons;
+     CServiceBroker::GetAddonMgr().GetInstalledAddons(addons, addonType);
++
++    // The windows shown over a game ask for its client here, so the one being played stays when an
++    // update of it is installed
++    if (addonType == AddonType::GAMEDLL)
++    {
++      for (auto& addon : addons)
++      {
++        const AddonPtr current = GetAddonInstance(addon->ID(), addonType);
++        if (current && std::static_pointer_cast<KODI::GAME::CGameClient>(current)->IsPlaying())
++          addon = current;
++      }
++    }
++
+     addonmap.insert(AddonMap::value_type(addonType, addons));
+   }
+ 
