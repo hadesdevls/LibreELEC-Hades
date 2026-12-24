@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:16:43 +0000
+Subject: [PATCH] [Hades][Network] Take the notice of a phone away when the
+ phone is used
+
+When a phone is let in, the TV says so in a window that stayed until
+somebody closed it with the remote control. A film that the phone started
+played behind it, and the arrows of the phone did nothing: that window is
+only for who is at the TV.
+
+The first order of a phone that may give it now closes the notice, before
+what is in front is looked at, so that same order goes to what is behind.
+Looking at the page alone does not close it.
+---
+ xbmc/network/hadesweb/HadesWeb.cpp | 14 ++++++++++++++
+ xbmc/network/hadesweb/HadesWeb.h   |  1 +
+ 2 files changed, 15 insertions(+)
+
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 522d152b2549ae6e5e95accf154207b6e0eaf1e7..1faf60e830abef99af85c832d82b40c84b208865 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -526,12 +526,26 @@ void CHadesWeb::Done(uint64_t ticket, Result result, Bytes&& given, CChannel::Wh
+ 
+ // ---------------------------------------------------------------------------------------------- orders
+ 
++/*!
++ * \brief The TV says that a phone was let in until somebody closes it. Nobody has to go back to the remote control for
++ *        that: whoever gives an order from a phone has seen it, and the order is for what is behind.
++ */
++void CHadesWeb::PutAwayNotice()
++{
++  if (Now().stage != Meeting::Stage::IN)
++    return;
++  if (auto* window = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_DIALOG_HADES_PHONE))
++    window->Close(true);
++}
++
+ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+ {
+   auto* gui = CServiceBroker::GetGUI();
+   const auto player = Player();
+   if (!gui || !player || !Running())
+     return Done(ticket, Result::BUSY);
++  if (May(level, order.op) && !OnlyLooks(order.op))
++    PutAwayNotice();
+   const std::vector<InFront> front = InFrontNow();
+   const Result allowed = Check(level, order.op, {front, CInputLevel::SystemAsks(), AsksForText(), CInputLevel::TvAsks()});
+   if (allowed != Result::DONE)
+diff --git a/xbmc/network/hadesweb/HadesWeb.h b/xbmc/network/hadesweb/HadesWeb.h
+index 1c75d0e4cb40bc80e4a9f430dfbb0d3a09d75374..b0ded28335c6a21a364d5c56e7151b2eb65fa0ac 100644
+--- a/xbmc/network/hadesweb/HadesWeb.h
++++ b/xbmc/network/hadesweb/HadesWeb.h
+@@ -98,6 +98,7 @@ private:
+                 const CVariant& data) override;
+ 
+   // on the application thread
++  void PutAwayNotice();
+   void Perform(uint64_t ticket, HADESWEB::Level level, const HADESWEB::Order& order);
+   HADESWEB::Result Volume(const HADESWEB::Order& order);
+   HADESWEB::Result Write(const HADESWEB::Order& order);
