@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 26 Oct 2026 16:16:39 +0000
+Subject: [PATCH] [Video][Database] Fix a clean missing media whose file has
+ gone.
+
+A clean starts from the files table, so a movie, episode or music video
+whose file is no longer there was never found. Nor was one whose file
+has lost its path: the clean removes such a file without checking it,
+leaving its media pointing at a file that doesn't exist. A version or
+extra whose file has gone was left in the same way.
+
+Remove such media too, making a different version of a movie its
+default where it has one, as a clean does for a default version that
+has gone. Nothing ties any of these, or a file whose path has gone, to
+a source, so only a full clean removes them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+(cherry picked from commit 43b394b0075d319c5bfde52b2992dd50cd7f3562)
+
+Hades: the same change; the media types are named as in this tree, and
+the context of the tests differs.
+---
+ xbmc/video/VideoDatabase.cpp          |  73 ++++++++++++---
+ xbmc/video/test/TestVideoDatabase.cpp | 125 +++++++++++++++++++++++++-
+ 2 files changed, 181 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index c64d74883a2fae978e137a5cb861cf69168a8b52..69ae5c6c03742154d17e55f1b0209c9742de6e83 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -10576,7 +10576,8 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
+     sql += " ORDER BY path.strPath";
+ 
+     m_pDS2->query(sql);
+-    if (m_pDS2->num_rows() > 0)
++    // A full clean goes on to the media whose files have all gone
++    if (m_pDS2->num_rows() > 0 || paths.empty())
+     {
+       std::string filesToTestForDelete;
+       // missing files in a source, with the path of the source that held them
+@@ -10696,19 +10697,6 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
+ 
+       std::string filesToDelete;
+ 
+-      // Add any files that don't have a valid idPath entry to the filesToDelete list.
+-      m_pDS->query("SELECT files.idFile FROM files WHERE NOT EXISTS (SELECT 1 FROM path "
+-                   "WHERE path.idPath = files.idPath)");
+-      while (!m_pDS->eof())
+-      {
+-        std::string file = m_pDS->fv("files.idFile").get_asString() + ",";
+-        filesToTestForDelete += file;
+-        filesToDelete += file;
+-
+-        m_pDS->next();
+-      }
+-      m_pDS->close();
+-
+       std::map<int, bool> pathsDeleteDecisions;
+       std::vector<int> movieIDs;
+       std::vector<int> tvshowIDs;
+@@ -10730,6 +10718,61 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
+                                          pathsDeleteDecisions, filesToDelete, !showProgress);
+       }
+ 
++      // A file whose path has gone, and media or a version whose file has gone, aren't
++      // reached through the files, and belong to no source a clean could be limited to
++      if (paths.empty())
++      {
++        m_pDS->query("SELECT idFile FROM files WHERE NOT EXISTS (SELECT 1 FROM path "
++                     "WHERE path.idPath = files.idPath)");
++        while (!m_pDS->eof())
++        {
++          filesToDelete += m_pDS->fv(0).get_asString() + ",";
++          m_pDS->next();
++        }
++        CLog::LogFC(LOGDEBUG, LOGDATABASE, "Cleaning {} files without a path", m_pDS->num_rows());
++        m_pDS->close();
++
++        const auto addWithoutFile = [this, &filesToDelete](const std::string& table,
++                                                           const char* idField,
++                                                           std::vector<int>& ids)
++        {
++          m_pDS->query(PrepareSQL("SELECT %s, idFile FROM %s WHERE NOT EXISTS (SELECT 1 FROM "
++                                  "files JOIN path ON path.idPath = files.idPath "
++                                  "WHERE files.idFile = %s.idFile)",
++                                  idField, table.c_str(), table.c_str()));
++          while (!m_pDS->eof())
++          {
++            ids.emplace_back(m_pDS->fv(0).get_asInt());
++            filesToDelete += m_pDS->fv(1).get_asString() + ",";
++            m_pDS->next();
++          }
++          CLog::LogFC(LOGDEBUG, LOGDATABASE, "Cleaning {} {} items without a file",
++                      m_pDS->num_rows(), table);
++          m_pDS->close();
++        };
++        addWithoutFile(MediaTypeMovie, "idMovie", movieIDs);
++        addWithoutFile(MediaTypeEpisode, "idEpisode", episodeIDs);
++        addWithoutFile(MediaTypeMusicVideo, "idMVideo", musicVideoIDs);
++
++        // The movie of a default version is dealt with above, so only its row goes here
++        std::string assetsWithoutFile;
++        m_pDS->query("SELECT idMedia, idFile FROM videoversion WHERE NOT EXISTS (SELECT 1 FROM "
++                     "files JOIN path ON path.idPath = files.idPath "
++                     "WHERE files.idFile = videoversion.idFile)");
++        while (!m_pDS->eof())
++        {
++          videoVersionIDs.emplace_back(m_pDS->fv(0).get_asInt());
++          assetsWithoutFile += m_pDS->fv(1).get_asString() + ",";
++          m_pDS->next();
++        }
++        CLog::LogFC(LOGDEBUG, LOGDATABASE, "Cleaning {} versions and extras without a file",
++                    m_pDS->num_rows());
++        m_pDS->close();
++        if (!assetsWithoutFile.empty())
++          m_pDS->exec("DELETE FROM videoversion WHERE idFile IN (" +
++                      StringUtils::TrimRight(assetsWithoutFile, ",") + ")");
++      }
++
+       // A file outside the library only holds history, such as its watched state and resume
+       // point. Nothing can reach that once the file has gone, so remove it when the source
+       // that held the file is still available, or the user chose to remove its media.
+@@ -10870,6 +10913,8 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
+           CLog::LogFC(LOGDEBUG, LOGDATABASE,
+                       "Default version of movie {} has gone, promoted the version of file {}", *it,
+                       idFile);
++          // Announced as a movie that lost a version
++          videoVersionIDs.emplace_back(*it);
+           it = movieIDs.erase(it);
+         }
+ 
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 84603c43db62dcc8dd9facc5132e2ff6d537503d..8ddb0ec5cd9562c51f2cf4076852337f601064d6 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -1188,12 +1188,17 @@ namespace
+ class CQueuedAnnouncements : public ANNOUNCEMENT::CAnnouncementManager
+ {
+ public:
+-  long CountRemoved(const std::string& type, int id) const
++  long CountRemoved(const std::string& type, int id) const { return Count("OnRemove", type, id); }
++
++  long CountUpdated(const std::string& type, int id) const { return Count("OnUpdate", type, id); }
++
++private:
++  long Count(const std::string& message, const std::string& type, int id) const
+   {
+     return std::ranges::count_if(m_announcementQueue,
+-                                 [&type, id](const CAnnounceData& announcement)
++                                 [&message, &type, id](const CAnnounceData& announcement)
+                                  {
+-                                   return announcement.message == "OnRemove" &&
++                                   return announcement.message == message &&
+                                           announcement.data["type"].asString() == type &&
+                                           announcement.data["id"].asInteger() == id;
+                                  });
+@@ -1256,6 +1261,120 @@ TEST_F(TestVideoDatabaseClean, KeepsAnEpisodeOutsideTheSourcesWhileItExists)
+                    m_db.PrepareSQL("SELECT COUNT(*) FROM episode WHERE idEpisode=%i", idEpisode)));
+ }
+ 
++// No file is left for the clean to start from
++TEST_F(TestVideoDatabaseClean, RemovesMediaWhoseFileHasGoneFromTheLibrary)
++{
++  const std::string movies{Folder(m_root, "movies")};
++  AddSource(movies, "movies");
++  const int idMovie{AddMovie(File(Folder(movies, "Film (2010)"), "Film (2010).mkv"))};
++  ASSERT_GT(idMovie, 0);
++  const std::string shows{Folder(m_root, "shows")};
++  AddSource(shows, "tvshows");
++  const std::string show{Folder(shows, "Show")};
++  const int idShow{AddTvShow(show)};
++  ASSERT_GT(idShow, 0);
++  const int idEpisode{AddEpisode(idShow, File(show, "Show S01E01.mkv"), 1)};
++  ASSERT_GT(idEpisode, 0);
++  const std::string musicVideos{Folder(m_root, "musicvideos")};
++  AddSource(musicVideos, "musicvideos");
++  CVideoInfoTag tag{Tag(File(musicVideos, "Artist - Song.mkv"))};
++  const int idMVideo{m_db.SetDetailsForMusicVideo(tag, KODI::ART::Artwork{})};
++  ASSERT_GT(idMVideo, 0);
++
++  ASSERT_TRUE(m_db.ExecuteQuery("DELETE FROM files"));
++  Clean();
++
++  EXPECT_EQ(0, m_db.GetSingleValueInt(
++                   m_db.PrepareSQL("SELECT COUNT(*) FROM movie WHERE idMovie=%i", idMovie)));
++  EXPECT_EQ(0, m_db.GetSingleValueInt(
++                   m_db.PrepareSQL("SELECT COUNT(*) FROM episode WHERE idEpisode=%i", idEpisode)));
++  EXPECT_EQ(0, m_db.GetSingleValueInt(
++                   m_db.PrepareSQL("SELECT COUNT(*) FROM musicvideo WHERE idMVideo=%i", idMVideo)));
++}
++
++// Nothing ties media without a file to the source being cleaned
++TEST_F(TestVideoDatabaseClean, KeepsAMovieWhoseFileHasGoneInACleanOfOneSource)
++{
++  const std::string movies{Folder(m_root, "movies")};
++  AddSource(movies, "movies");
++  const std::string film{Folder(movies, "Film (2010)")};
++  const int idMovie{AddMovie(File(film, "Film (2010).mkv"))};
++  ASSERT_GT(idMovie, 0);
++  ASSERT_GT(AddMovie(File(film, "Film (2010) Kept.mkv")), 0);
++
++  ASSERT_TRUE(m_db.ExecuteQuery(
++      m_db.PrepareSQL("DELETE FROM files WHERE idFile=%i", m_db.GetFileIdByMovie(idMovie))));
++  m_db.CleanDatabase(nullptr, {m_db.GetPathId(film)}, false);
++
++  EXPECT_EQ(1, m_db.GetSingleValueInt(
++                   m_db.PrepareSQL("SELECT COUNT(*) FROM movie WHERE idMovie=%i", idMovie)));
++}
++
++// The clean removes a file whose path has gone without checking it
++TEST_F(TestVideoDatabaseClean, RemovesAMovieWhoseFileHasLostItsPath)
++{
++  const std::string movies{Folder(m_root, "movies")};
++  AddSource(movies, "movies");
++  const std::string film{Folder(movies, "Film (2010)")};
++  const int idMovie{AddMovie(File(film, "Film (2010).mkv"))};
++  ASSERT_GT(idMovie, 0);
++  const int idFile{m_db.GetFileIdByMovie(idMovie)};
++
++  ASSERT_TRUE(
++      m_db.ExecuteQuery(m_db.PrepareSQL("DELETE FROM path WHERE idPath=%i", m_db.GetPathId(film))));
++  Clean();
++
++  EXPECT_EQ(0, m_db.GetSingleValueInt(
++                   m_db.PrepareSQL("SELECT COUNT(*) FROM movie WHERE idMovie=%i", idMovie)));
++  EXPECT_EQ(0, m_db.GetSingleValueInt(
++                   m_db.PrepareSQL("SELECT COUNT(*) FROM files WHERE idFile=%i", idFile)));
++}
++
++TEST_F(TestVideoDatabaseClean, AnnouncesAMovieWhoseDefaultFileHasGoneFromTheLibraryUpdated)
++{
++  const std::string movies{Folder(m_root, "movies")};
++  AddSource(movies, "movies");
++  const std::string film{Folder(movies, "Film (2010)")};
++  const int idMovie{AddMovie(File(film, "Film (2010).mkv"))};
++  ASSERT_GT(idMovie, 0);
++  const int idVersion{AddAsset(idMovie, File(film, "Film (2010) Extended.mkv"))};
++  ASSERT_GT(idVersion, 0);
++
++  ASSERT_TRUE(m_db.ExecuteQuery(
++      m_db.PrepareSQL("DELETE FROM files WHERE idFile=%i", m_db.GetFileIdByMovie(idMovie))));
++  const auto announcements{std::make_shared<CQueuedAnnouncements>()};
++  CServiceBroker::UnregisterAnnouncementManager();
++  CServiceBroker::RegisterAnnouncementManager(announcements);
++  Clean();
++
++  EXPECT_EQ(idVersion, m_db.GetFileIdByMovie(idMovie));
++  EXPECT_EQ(1, announcements->CountUpdated("movie", idMovie));
++  EXPECT_EQ(0, announcements->CountRemoved("movie", idMovie));
++}
++
++// A version is only reached through its own table once its file has gone
++TEST_F(TestVideoDatabaseClean, RemovesAVersionWhoseFileHasGoneFromTheLibrary)
++{
++  const std::string movies{Folder(m_root, "movies")};
++  AddSource(movies, "movies");
++  const std::string film{Folder(movies, "Film (2010)")};
++  const int idMovie{AddMovie(File(film, "Film (2010).mkv"))};
++  ASSERT_GT(idMovie, 0);
++  const int idVersion{AddAsset(idMovie, File(film, "Film (2010) Extended.mkv"))};
++  ASSERT_GT(idVersion, 0);
++
++  ASSERT_TRUE(m_db.ExecuteQuery(
++      m_db.PrepareSQL("UPDATE videoversion SET idFile=999999 WHERE idFile=%i", idVersion)));
++  const auto announcements{std::make_shared<CQueuedAnnouncements>()};
++  CServiceBroker::UnregisterAnnouncementManager();
++  CServiceBroker::RegisterAnnouncementManager(announcements);
++  Clean();
++
++  EXPECT_EQ(0, m_db.GetSingleValueInt("SELECT COUNT(*) FROM videoversion WHERE idFile=999999"));
++  EXPECT_GT(m_db.GetMovieId(File(film, "Film (2010).mkv")), 0);
++  EXPECT_EQ(1, announcements->CountUpdated("movie", idMovie));
++}
++
+ TEST_F(TestVideoDatabaseClean, KeepsAVersionOutsideTheSourcesWhileItExists)
+ {
+   const std::string movies{Folder(m_root, "movies")};
