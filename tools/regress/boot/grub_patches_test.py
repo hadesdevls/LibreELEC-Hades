@@ -522,6 +522,12 @@ def run(name, code, which):
     return out
 
 
+def short(got):
+    """What came out of a mutant: a report of the sanitizer is what stopped it, and not one of the code of GRUB."""
+    m = re.search(r'AddressSanitizer: ([\w-]+)|runtime error: ([^\n]*)', got)
+    return f'stopped: {m[1] or m[2]}' if m else got
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     code = sources()
@@ -533,7 +539,7 @@ def main():
             say(False, f'mutation G{i} does not apply: {what}')
             continue
         wrong = [(w, got) for w, right, got in run(f'mutation-G{i}', code[which].replace(a, b), which) if not right]
-        say(wrong, f'mutation G{i} ' + (f'caught: {what} -> {wrong[0][0]}: {wrong[0][1]}' if wrong else f'NOT CAUGHT: {what}'))
+        say(wrong, f'mutation G{i} ' + (f'caught: {what} -> {wrong[0][0]}: {short(wrong[0][1])}' if wrong else f'NOT CAUGHT: {what}'))
     if not failed:
         shutil.rmtree(WORK, ignore_errors=True)
     print('ALL PASSED' if not failed else f'{failed} FAILED')
