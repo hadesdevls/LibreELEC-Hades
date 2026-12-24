@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dom Cobley <popcornmix@gmail.com>
+Date: Wed, 9 Dec 2026 16:38:34 +0000
+Subject: [PATCH] [ActiveAE] Keep the engine sync tests from stalling on a slow
+ builder
+
+TestActiveAESync failed on OSX-64 in 7 of 24 recent builds with
+"playback stalled". Even the passing runs took 15-22 s and 42-65 s for
+about 4 s and 10 s of playback, so the fake sink played at a quarter of
+real time or less, and slower runs hit the hang check.
+
+The sink slept for each packet from whenever it woke up, so every late
+wake-up added up. Pace it against a schedule instead, so a late wake-up
+is caught up on the next packets. Catching up drains the engine faster
+than real time, and a busy machine may not refill it as fast, so more
+than 100 ms behind it starts the schedule again instead.
+
+Watch failed after ten times the playback it waited for, plus 10 s, which
+a slow machine reaches without hanging. Fail only when the sink has
+played nothing for 10 s.
+
+(cherry picked from commit e0904647e5a05dbf9a7c97b866b9cd95c5189d80)
+
+Hades: the same change.
+---
+ .../ActiveAE/test/TestActiveAESync.cpp        | 29 ++++++++++++++++---
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAESync.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAESync.cpp
+index a71084f736872e966b80340cffbabe6bc52e1102..43fc37da023a12387b5e4cb2bca9fb9b10da12be 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAESync.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAESync.cpp
+@@ -71,7 +71,14 @@ public:
+ 
+   unsigned int AddPackets(uint8_t** data, unsigned int frames, unsigned int offset) override
+   {
+-    std::this_thread::sleep_for(std::chrono::microseconds(frames * 1000000ULL / SAMPLE_RATE));
++    // Paced against a schedule rather than from each wake-up, which on a busy build server can be
++    // late by more than a packet. A late wake-up is caught up on the next packets instead of
++    // slowing playback down.
++    const auto now = std::chrono::steady_clock::now();
++    if (now - m_next > MAX_CATCH_UP)
++      m_next = now;
++    m_next += std::chrono::microseconds(frames * 1000000ULL / SAMPLE_RATE);
++    std::this_thread::sleep_until(m_next);
+     played += frames;
+     return frames;
+   }
+@@ -105,6 +112,13 @@ public:
+     entry.cleanupFunc = [] {};
+     AE::CAESinkFactory::RegisterSink(entry);
+   }
++
++private:
++  // Catching up drains the engine faster than real time, faster than a busy machine refills it.
++  // Catching up more than this puts the audio behind the clock.
++  static constexpr auto MAX_CATCH_UP = 100ms;
++
++  std::chrono::steady_clock::time_point m_next{};
+ };
+ 
+ // A player's clock, in milliseconds, running at a speed the test sets over the playback time
+@@ -246,13 +260,20 @@ protected:
+   bool Watch(std::chrono::milliseconds duration, Check check)
+   {
+     const double end = CPacedSink::PlayedMs() + static_cast<double>(duration.count());
+-    // Only against a hang, playback takes about duration
+-    const auto deadline = std::chrono::steady_clock::now() + 10 * duration + 10s;
++    // Only against a hang. A busy machine slows playback down, but doesn't stop it.
++    double played = CPacedSink::PlayedMs();
++    auto progressed = std::chrono::steady_clock::now();
+     while (CPacedSink::PlayedMs() < end)
+     {
+       if (check(m_stream->GetSyncInfo()))
+         return true;
+-      if (std::chrono::steady_clock::now() > deadline)
++      const auto now = std::chrono::steady_clock::now();
++      if (const double nowPlayed = CPacedSink::PlayedMs(); nowPlayed > played)
++      {
++        played = nowPlayed;
++        progressed = now;
++      }
++      else if (now - progressed > 10s)
+       {
+         ADD_FAILURE() << "playback stalled";
+         return false;
