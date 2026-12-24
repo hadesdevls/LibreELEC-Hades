@@ -992,6 +992,67 @@ void TestGoneToPanel()
   Check(OC::UsedSince(started + 60000, 0, started), "count: a key now: anew");
   Check(OC::UsedSince(started + 60000, 30000, started), "count: a key half a minute after the start: anew");
 
+  // A USB device that came or went, and no word of the graphics driver: the display is looked at once
+  Check(OC::CUsbLook::Applies("i915", "DP") && OC::CUsbLook::Applies("xe", "DP"), "USB: on DisplayPort of Intel");
+  Check(!OC::CUsbLook::Applies("nvidia-drm", "DP") && !OC::CUsbLook::Applies("amdgpu", "DP") &&
+            !OC::CUsbLook::Applies("i915", "HDMI-A") && !OC::CUsbLook::Applies("i915", "eDP") &&
+            !OC::CUsbLook::Applies("", ""),
+        "USB: nowhere else");
+  {
+    constexpr int64_t at = 5000000;
+    OC::CUsbLook look;
+    Check(!look.Due(at), "USB: nothing came or went: no look");
+    look.Usb(at);
+    Check(!look.Due(at + OC::USB_LOOK_MS - 1), "USB: not at once: the driver may still tell");
+    Check(look.Due(at + OC::USB_LOOK_MS), "USB: 4 s and no word of the driver: a look");
+    look.Usb(at + 3000);
+    Check(!look.Due(at + 3000 + OC::USB_LOOK_MS - 1), "USB: another device: 4 s from that one");
+    look.Heard(at + 3500);
+    Check(!look.Due(at + 100000), "USB: the driver told of it meanwhile: no look");
+    look.Usb(at + 3500 + OC::USB_LOOK_MS - 1);
+    Check(!look.Due(at + 100000), "USB: the driver told of it just before: no look");
+    look.Usb(at + 3500 + OC::USB_LOOK_MS);
+    Check(look.Due(at + 100000), "USB: long after what the driver told: a look");
+    look.Later(at + 200000);
+    Check(!look.Due(at + 199999) && look.Due(at + 200000), "USB: put off, and owed all the same");
+    look.Looked(at + 200000);
+    Check(!look.Due(at + 900000), "USB: looked at: nothing owed");
+    look.Usb(at + 201000);
+    Check(!look.Due(at + 200000 + OC::USB_LOOK_AGAIN_MS - 1) && look.Due(at + 200000 + OC::USB_LOOK_AGAIN_MS),
+          "USB: a device that comes and goes has a look every 15 s at most");
+  }
+  Check(OC::OtherThanKnown(0, false, "", "a"), "USB: the display has gone");
+  Check(OC::OtherThanKnown(1, true, "a", "a"), "USB: the display that had gone is back");
+  Check(!OC::OtherThanKnown(0, true, "", "a"), "USB: gone, and known to be");
+  Check(!OC::OtherThanKnown(1, false, "a", "a"), "USB: there, and the same");
+  Check(OC::OtherThanKnown(1, false, "b", "a"), "USB: there, and another EDID (3D glasses in 2D now)");
+  Check(!OC::OtherThanKnown(1, false, "", "a") && !OC::OtherThanKnown(1, false, "b", ""),
+        "USB: an EDID that is not known tells nothing");
+  Check(!OC::OtherThanKnown(-1, false, "", "a") && !OC::OtherThanKnown(-1, true, "", "a"),
+        "USB: outputs that could not be looked at tell nothing");
+  {
+    OC::DRMLook look;
+    look.nodes = {"/dev/dri/card0", "/dev/dri/card1"};
+    look.read = {true, true};
+    OC::DRMOutput glasses;
+    glasses.name = "DP-1";
+    glasses.connected = true;
+    glasses.edid = "glasses";
+    OC::DRMOutput away = glasses;
+    away.name = "DP-2";
+    away.connected = false;
+    OC::DRMOutput other = glasses;
+    other.edid = "another card";
+    look.outputs = {{glasses, away}, {other}};
+    Check(OC::EdidInLook(look, "/dev/dri/card0", "DP-1") == "glasses" &&
+              OC::EdidInLook(look, "/dev/dri/card1", "DP-1") == "another card" &&
+              OC::EdidInLook(look, "/dev/dri/card0", "DP-2").empty() &&
+              OC::EdidInLook(look, "/dev/dri/card0", "DP-3").empty(),
+          "USB: the EDID of that output of that card, while its display is there");
+    look.read = {false, true};
+    Check(OC::EdidInLook(look, "/dev/dri/card0", "DP-1").empty(), "USB: none of a card that was not read");
+  }
+
   // The display, by its EDID
   const std::vector<uint8_t> edidA = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x10, 0x20};
   std::vector<uint8_t> edidB = edidA;
@@ -1149,6 +1210,8 @@ void TestStartMode()
 
 int main(int argc, char** argv)
 {
+  // (a mutant may end it halfway: what it said until then is counted, wherever a buffer would end)
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
   const int runs = argc > 1 ? std::atoi(argv[1]) : 20000;
   TestWhen();
   TestInTheWay();

@@ -21,6 +21,9 @@
 - (issue #61) a dialog that is open holds that look back only while the display may still show it (DialogStillSeen():
   MODELIST::DialogSeen() with what a probe finds), and no question is put on a display that went;
 - (issue #61) the moves that nobody asked for are counted anew once someone has used Kodi (UsedSince());
+- (issue #61) a USB device that came or went has the display in use looked at where the driver told of nothing
+  (LookForUsb(): CUsbLook, OtherThanKnown()), never under a video or a display asleep, and what is found counts as a
+  hot-plug event of the device in use;
 - (issue #61) the display watch is told of a display that went and of its return (InUseGone()), starts Kodi again on
   the panel of the machine only through its rule (GoneToPanel(): WhenInUseGone(), RoomToPanelAndBack(); MoveToPanel()
   notes the display down before it spends the count and restarts, and never under something that plays), and goes
@@ -194,6 +197,23 @@ need('UsedSince(now, power->GlobalIdleTime() * int64_t{1000}, movesSince.load())
 need('movesSince.store(NowMs());' in body(watch, 'bool SpendUnaskedMove(') and
      'movesSince.store(Now());' in body(watch, 'CDRMDisplayWatch::CDRMDisplayWatch('),
      'a key pressed before a move, or before Kodi started, counts as a use of it')
+# (issue #61) a USB device that came or went, and no word of the driver
+usb = body(watch, 'bool CDRMDisplayWatch::LookForUsb()')
+need(0 <= usb.find('sinceVideo < afterVideo') < usb.find('LookAtOutputs()') and
+     0 <= usb.find('(state & (STATE_STOPPING | STATE_VIDEO | STATE_DARK))') < usb.find('LookAtOutputs()') and
+     0 <= usb.find('CDRMUtils::OtherDevicesPending()') < usb.find('LookAtOutputs()'),
+     'LookForUsb() asks a display under a video, asleep, or before the start is done')
+need('if (!OtherThanKnown(connected, gone, EdidInLook(look, m_node, m_inUse.name), m_inUseEdid))' in usb and
+     'm_usbLook.Looked(Now());' in usb and 'RememberInUseDisplay(look);' in usb,
+     'LookForUsb() does not compare the display with the one known')
+need('udev_monitor_filter_add_match_subsystem_devtype(monitor, "usb", "usb_device")' in wloop and
+     'udev_monitor_filter_update(monitor)' in wloop and
+     'CUsbLook::Applies(DriverOfDevice(m_inUse.device), m_inUse.type))' in wloop and
+     'm_usbLook.Usb(Now());' in wloop and 'm_usbLook.Heard(Now());' in wloop,
+     'the display watch does not hear the USB devices, or where the driver told of it itself')
+need(re.search(r'if \(m_usbLook\.Due\(Now\(\)\) && LookForUsb\(\)\)\s*\{\s*pending = true;\s*m_lastHotplug\.store\([^;]*;'
+               r'\s*m_hotplugs\.fetch_add\(1, [^;]*;', wloop),
+     'a display found other than known after a USB device does not count as a hot-plug event')
 desc = body(utils, 'DRMOutput Describe(')
 need('output.edid = EdidSum(edid);' in desc, 'Describe() does not read what tells a display from another')
 
