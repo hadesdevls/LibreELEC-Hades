@@ -2,6 +2,64 @@
 
 LibreELEC Hades publishes what a video is, what goes out to the display and the receiver, and what the display declares, as properties of the Home window, so that any skin or add-on can show them: `$INFO[Window(Home).Property(hades.sum.vbadge)]` in a skin, or `xbmc.getInfoLabel('Window(Home).Property(hades.sum.vbadge)')` in an add-on. They are the values of the player information, worked out by the same code, and are read from what LibreELEC Hades already holds: reading them asks nothing of the graphics card or the kernel.
 
+## Opening the player information
+
+During video playback, press **O** to open the skin's player information. If the skin includes the full Hades pages, press **O** again to close them. With the original Kodi dialog or a partial layout, the second press opens the Hades pages and a third closes them. Audio alone stays with the skin's dialog.
+
+To open the Hades pages directly, assign `ActivateWindow(hadesplayerinfo)` to a remote button or a keyboard shortcut. A skin can supply `DialogHadesPlayerInfo.xml`. Hades supplies the dialog when that file is absent.
+
+In 2.1 a skin that provides the full set of pages, including the overview and Dolby Vision, can use `<window hadesplayerinfo="full">` in `DialogPlayerProcessInfo.xml`. Set `hadesplayerinfo="partial"` to keep the second press available, for example when a page depends on an optional add-on. Without this attribute Hades recognizes the original Estuary and standalone page layouts after resolving includes. A badge or a single property alone keeps the second press available.
+
+### SDR output in the Video tab
+
+While the player information is open, `hades.video.sdrwhite` gives the white in cd/m² and `hades.video.sdrgamma` gives the display gamma used to convert the picture to SDR. For example, the Projector preset gives `100` and `2.4`. These values describe the target of the last picture drawn by the bridge. They do not measure the screen. Both are empty when Hades has no such conversion to report, including video that was already SDR.
+
+## Reading details from a Python add-on
+
+For a badge or an overview, use [the playback summary](#the-playback-summary). It stays available with the dialog closed. An add-on with its own details page can request the player information that **O** shows, including `hades.video.scaling` and `hades.video.tonemap`. An empty field means there is no value to report. With **O** closed, this request leaves the GPU sampler off.
+
+In 2.1, start with `home = xbmcgui.Window(10000)`. Check `home.getProperty('hades.info.api') == '1'` before writing anything. Older versions can echo a property even when they have no support for it. The following controls belong to the Python window object. Read them with `getProperty`.
+
+- For a dialog or a short check, call `home.setProperty('hades.info.request', '1')` once. Keep that object for the entire request and call `home.clearProperty('hades.info.request')` in `finally`. Releasing the object also ends its request. Other objects can keep reading.
+- For a periodic reader, use a distinct key such as `hades.info.request.example.status`. Set it to `'1'` once a second while in use and clear it on close. Each name expires after three seconds without renewal. Use 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`. Names ignore case. Home accepts up to 16 active names. A read of the key returns `'1'` while it is active.
+- If Home is cleared or replaced, get a fresh window object, check the API and request the values again. Leave the older shared property `hades.check.running` to existing clients.
+
+Kodi checks requests up to twice a second. Let the next update arrive without holding the interface. For video, read `hades.play.id`, `hades.play.state` and `hades.info.revision` before and after the fields. Accept the details only when both reads agree, the ID and revision are nonempty, and the state is `ready`. For a fresh sample, wait for a revision different from the one you saw when you requested details. The revision covers a completed set of player details. The display, source and Dolby Vision properties update separately.
+
+For audio or a check that needs the first pictures, compare the nonempty `hades.info.sample` before and after reading. It changes when Kodi finishes publishing details or updates the source and output fields. An empty sample means a complete reading is unavailable. For video, check the ID and state on both sides too. A sample during `starting` or `changing` records a transition. Only `ready` with a valid revision gives a settled result.
+
+## Controlling the video analyzer
+
+Since 2.1 a skin or remote can select a waveform directly. Enable the analyzer under *Settings > Player > Videos* at the Expert level and play a video full screen. Leave the setting off to keep the analyzer disabled.
+
+| Action | Result |
+| --- | --- |
+| `PlayerControl(HadesScopes)` or **Shift+V** | Cycle through luma, RGB and RGB parade, then close |
+| `PlayerControl(HadesScopesOpen)` | Open on luma, or keep the current view if already open |
+| `PlayerControl(HadesScopesLuma)` | Show luma |
+| `PlayerControl(HadesScopesRGB)` | Show RGB |
+| `PlayerControl(HadesScopesParade)` | Show RGB parade |
+| `PlayerControl(HadesScopesClose)` | Close the analyzer if open |
+
+Back dismisses the analyzer first during normal playback. On the default keyboard map, Escape and Backspace do the same. Disc menus and modal dialogs keep their normal controls.
+
+Use `Window.IsActive(hadesscopes)` for the dialog and `Window(hadesscopes).Property(hades.scopes.mode)` for the requested view (`luma`, `rgb` or `parade`). To offer the control, check `System.GetBool(videoplayer.hadesscopes)`, `Player.HasVideo` and `Window.IsActive(fullscreenvideo)`.
+
+Read `Window(hadesscopes).Property(hades.scopes.measurement)` before labeling a plot. The dialog clears its properties when it closes.
+
+`Window(hadesscopes).Property(hades.scopes.percentiles)` gives the display text for MaxRGB P95 and P99. Each pair gives the levels at or below which 95% and 99% of the sampled pixels fall, taking the brightest RGB channel at each pixel. The output comes first. Input and comparison appear when available. Use the units on each pair. The histogram can include black bars in the picture. The clipping marks and percentages still exclude confirmed bars.
+
+The history holds up to 240 measured pictures. A tick marks a change of video second. Pausing updates the held picture in place. Seeking, switching videos or changing the signal or scale starts a new history.
+
+| Value | Meaning |
+| --- | --- |
+| `waiting` | The first plot for this view has yet to arrive. The previous plot can still be visible with its own title. |
+| `measured` | The displayed plot matches the requested view. |
+| `late` | The last plot is still visible while late frames hold off measurements. |
+| `separate-plane` | The video is on a separate plane that the analyzer cannot read. |
+| `no-compute` | The graphics driver could not start the measurement. |
+| `stopped` | The analyzer stopped measuring to protect playback. |
+
 ## The playback summary
 
 Since 2.0 these are published with the player information closed too: once the playback has settled (1.5 seconds after what they say last changed, or 8 seconds after the video began or changed, whichever comes first) and again after each change, never at every frame. With no video, they are all empty.
@@ -14,7 +72,7 @@ Since 2.0 these are published with the player information closed too: once the p
 | `hades.video.size` | The size of the video, such as `3840x2160` |
 | `hades.video.hdr10plus` | `yes` where its frames carry HDR10+ metadata |
 | `hades.out.mode` | The mode of the output, such as `3840x2160 @ 23.976 Hz`; with VRR following a video at its own rate, the rate of its flips as measured; in frame packing, the raster that the display gets |
-| `hades.out.signal` | What the display is told of the picture: `dv` (native Dolby Vision), `pq`, `hlg`, `hdrgamma` or `sdr` |
+| `hades.out.signal` | The signal reported for the display. Values are `dv` (native Dolby Vision), `pq`, `hdr10plus`, `hlg`, `hdrgamma` or `sdr`. If HDR metadata are present but unreadable, the value is empty unless native Dolby Vision identifies the signal. |
 | `hades.out.depth` and `hades.out.depthkind` | The bit depth of the output, and how it is known: `reported` by the driver, `fixed` at 8, `upto` a limit, or left to the `driver` |
 | `hades.out.linkformat` | The format on the link: `RGB`, `YCbCr 4:4:4`, `YCbCr 4:2:2` or `YCbCr 4:2:0` |
 | `hades.out.vrr` | VRR: `follows` (a video at its own rate), `repeats` (each picture shown more than once, below the display's VRR minimum), `dv` (native Dolby Vision, which changes the mode), `on`, `nomode`, `setting`, `held`, `offered`, `none` or `unknown` |
@@ -43,5 +101,7 @@ Published when Kodi starts, after each hot-plug event and each new output, and w
 | `hades.tv.path` and `hades.tv.address` | `direct`, or `through` a sound bar, an AV receiver or a switch, by its HDMI address |
 | `hades.tv.audio` | The sound formats that it declares, or `none` |
 | `hades.tv.converter` and `hades.tv.converterdv` | The DisplayPort to HDMI converter behind the output, and what *Automatic* does with it for Dolby Vision; empty without a converter |
+
+An unrecognized Dolby Vision interface sets `hades.tv.dv` to `unread`. If Hades could read the block version, `hades.tv.dvversion` still gives it. During playback, `hades.dv.display` stays empty because there is no known mode to name. When the interface prevents native output, `hades.dv.reason` is `unread`. A different reason, such as the viewer's choice, takes precedence.
 
 The player information of LibreELEC Hades for other skins is made from these (`system/hades/`); its files show how a skin can draw them.
