@@ -414,7 +414,7 @@ need('constexpr unsigned int SETTINGS_SAVED = std::numeric_limits<unsigned int>:
                r'  if \(video == SETTINGS_SAVED\)\n    return std::nullopt;\n', HPK) is not None,
      'the settings saved asked of the profiles: none of a profile\'s (SETTINGS_SAVED)')
 need('m_dvConvertWithout.mapping = profiled ? make(true, nullptr) : dvbridge_hdr10_mapping{};' in WS and
-     re.search(r'm_dvConvertWithout\.mapping =\n\s+profiled \? DVConversionMappingOf\(', WS) is not None and
+     'm_dvConvertWithout.mapping = profiled ? m_dvConvertMake(true, nullptr) : dvbridge_hdr10_mapping{};' in WS and
      'm_dvLowLatencyWithout.profiled = profiled && mapping.enabled;' in WS,
      'the mapping without the profile made where the mapping is taken, and only where a profile changed it')
 # the planes of Kodi's own renderer, measured before they are drawn: one load while it is closed, a whole picture

@@ -66,6 +66,9 @@ HWMON = 'xbmc/platform/linux/HwmonSensors.h'
 DWAIT = 'xbmc/windowing/gbm/DisplayWait.h'
 BADGES = 'xbmc/utils/StartBadges.h'
 BADGESD = 'xbmc/dialogs/GUIDialogHadesBadges'
+COMPH = 'xbmc/settings/HadesProfileCompare.h'
+COMPD = 'xbmc/dialogs/GUIDialogHadesCompare.cpp'
+PMAP = 'xbmc/windowing/gbm/ProfileMapping.h'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
 LS, WSG, EGLES = G + 'drm/LinkStatus.h', G + 'WinSystemGbm.cpp', G + 'WinSystemGbmGLESContext.cpp'
 FPO_GATE = '  return framePackedByOffsets && gles && window == Asked::REFUSED;'
@@ -6205,12 +6208,10 @@ MUTANTS = [
         '    m_dvBridge->SetBrighter(m_dvEngine.brighter);\n',
         '    m_dvBridge->SendTrims(m_dvEngine.trims);\n    m_dvBridge->SetBlackLift(m_dvEngine.blackLift);\n')],
       {'chosen_src': 1}),
-    m('chosen-next-video-silent', 'xbmc/settings/HadesProfilesKodi.cpp',
-      [('"from the next one, and native Dolby Vision output reads again what it read when it started; a "\n',
-        '"from the next one, and native Dolby Vision output reads again what it read when it started",\n'),
-       ('            "mapping that Hades set up with the video (Dolby Vision as HDR10 or SDR, Low-Latency, HDR10 "\n'
-        '            "adapted to the display: its curve, trim pass and brighter than mastered) takes it from the "\n'
-        '            "next video",\n', '')], {'chosen_src': 1}),
+    m('chosen-again-unsaid', PROFILES_KODI,
+      [('            "from the next one: native Dolby Vision output, and a mapping that Hades set up with the "\n'
+        '            "video (Dolby Vision as HDR10 or SDR, Low-Latency, HDR10 adapted to the display), read it "\n'
+        '            "again",\n', '            "from the next one",\n')], {'chosen_src': 1}),
     # ---- (2.0) the playback summary for skins (utils/PlaybackSummary.h and its place in the window system)
     m('summary-at-once', SUMH,
       [('    if (m_state != State::READY && (static_cast<uint32_t>(nowMs - m_since) >= SETTLE_MS ||\n',
@@ -9299,13 +9300,13 @@ MUTANTS += [
       [('if (expectedChoice && *expectedChoice != g_chosenGeneration)',
         'if (expectedChoice && *expectedChoice == 0)')], {'filmfiles': 1}),
     m('filmfiles-menu-not-advanced', 'xbmc/settings/HadesProfilesKodi.cpp',
-      [('      generation = ++g_chosenGeneration;', '      ++g_chosenGeneration;')], {'filmfiles': 18}),
+      [('      generation = ++g_chosenGeneration;', '      ++g_chosenGeneration;')], {'filmfiles': 22}),
     m('chosen-stale-menu-left-open', 'xbmc/video/dialogs/GUIDialogVideoSettings.cpp',
       [('    Close();\n    return;\n  }\n  if (scope == KODI::SETTINGS::PROFILES::Scope::FOLDER)', '    return;\n  }\n  if (scope == KODI::SETTINGS::PROFILES::Scope::FOLDER)')],
       {'chosen_src': 1}),
     m('filmfiles-first-account', 'xbmc/cores/VideoPlayer/FilmChoiceFile.h',
       [('if (m_directory == directory && m_loaded)',
-        'if (m_loaded)')], {'filmfiles': 63}),
+        'if (m_loaded)')], {'filmfiles': 68}),
     m('filmfiles-late-choice', 'xbmc/cores/VideoPlayer/FilmChoiceFile.h',
       [('return m_directory && m_directory == CSpecialProtocol::ProfileDirectory();',
         'return m_directory != nullptr;')], {'filmfiles': 18}),
@@ -9454,4 +9455,53 @@ MUTANTS += [
         '<setting id="videoscreen.hadesdisplaywait" type="integer" label="65900" help="65901">\n'
         '          <requirement>HAVE_GBM</requirement>\n          <level>2</level>\n          <default>3<')],
       {'display_wait_src': 1}),
+    # ---- two picture profiles compared while a video plays, and a profile followed at once in every output (compare/)
+    m('compare-output-ignored', COMPH,
+      [('    if (!Reaches(route, id) || value(a, id) == value(b, id))', '    if (value(a, id) == value(b, id))')],
+      {'compare': 2}),
+    m('compare-shape-counted', COMPH, [('    if (shapeless &&', '    if (id.empty() && shapeless &&')],
+      {'compare': 1}),
+    m('compare-end-any-place', COMPH, [('Active() && now && (now == m_sides[0].decision || now == m_sides[1].decision)', 'Active()')],
+      {'compare': 2}),
+    m('compare-nested', COMPH, [('    if (Active() || !video', '    if (!video')], {'compare': 5}),
+    m('cdialog-pause-goes-on', COMPD, [('  const bool live = playing && !player->IsPausedPlayback() &&', '  const bool live = playing &&')],
+      {'compare_dialog': 3}),
+    m('cdialog-any-video', COMPD, [(' && DVBRIDGE::VideoNumber() == m_video;', ';')], {'compare_dialog': 1}),
+    m('cdialog-closed-keeps', COMPD, [('                            : Answer::AS_IT_WAS;', '                            : Answer::FIRST;')],
+      {'compare_dialog': 1}),
+    m('cdialog-late-answer', COMPD, [('  if (!COMPARE::Active())\n    return;\n', '')], {'compare_dialog': 1}),
+    m('cdialog-takes-every-key', COMPD, [('    default:\n      return false;', '    default:\n      return true;')],
+      {'compare_dialog': 1}),
+    m('cdialog-over-controls', COMPD, [('OVER[] = {WINDOW_DIALOG_VIDEO_OSD, ', 'OVER[] = {')], {'compare_dialog': 1}),
+    m('cdialog-second-of-all', COMPD, [('    b = others[static_cast<size_t>(*second)];', '    b = static_cast<size_t>(*second);')],
+      {'compare_dialog': 4}),
+    m('reread-takes-peak', PMAP, [('  made.curve = read.curve;\n', '  made.curve = read.curve;\n  made.peak = read.peak;\n')],
+      {'reread': 1}),
+    m('reread-any-value', PMAP, [('  return dvbridge_hdr10_mapping_valid(&made) ? made : inUse;', '  return made;')],
+      {'reread': 3}),
+    m('reread-never', EGLES, [('  m_dvProfileChanged = true;\n  m_profileMappingsChanged = true;\n', '  m_dvProfileChanged = true;\n')],
+      {'reread': 3, 'chosen_src': 1}),
+    m('route-before-a-picture', EGLES, [('  if (!picture)\n    return Route::UNKNOWN;', '  if (!picture)\n    return Route::AS_IT_IS;')],
+      {'reread': 1}),
+    m('compare-while-asleep', WSG, [('  KODI::SETTINGS::PROFILES::COMPARE::End("the display was put to sleep");\n', '')],
+      {'compare_src': 1}),
+    m('compare-under-badges', 'xbmc/dialogs/GUIDialogHadesOverlay.cpp',
+      [('WINDOW_DIALOG_HADES_PLAYER_INFO,\n                          WINDOW_DIALOG_HADES_COMPARE};', 'WINDOW_DIALOG_HADES_PLAYER_INFO};')],
+      {'compare_src': 1}),
+    m('compare-paused-picture-stays', EGLES,
+      [('  // A paused picture of the same serial must be drawn again with the new settings.\n  m_dvShown = {};\n', '')],
+      {'compare_src': 1}),
+    m('compare-next-video-old-profile', EGLES, [('    m_dvProfileChanged = false;\n    DVProfileReread(true);\n', '')],
+      {'compare_src': 1}),
+    m('filmfiles-compare-next-film', PROFILES_KODI,
+      [('    std::unique_lock lock(g_lock);\n    compared.End();\n    g_fileKey = key;', '    std::unique_lock lock(g_lock);\n    g_fileKey = key;')],
+      {'filmfiles': 1}),
+    m('filmfiles-compare-next-video', PROFILES_KODI,
+      [('    compared.End();\n    // (a video decided again', '    // (a video decided again')], {'filmfiles': 1}),
+    m('filmfiles-compare-not-told', PROFILES_KODI,
+      [('    if (changed)\n      DVBRIDGE::PictureProfileChanged();', '    if (!this)\n      DVBRIDGE::PictureProfileChanged();')],
+      {'filmfiles': 5}),
+    m('filmfiles-compare-told-under-lock', PROFILES_KODI,
+      [('  Withdraw compared;\n  std::unique_lock lock(g_lock);\n  if (auto shown = g_compare.Switch())',
+        '  std::unique_lock lock(g_lock);\n  Withdraw compared;\n  if (auto shown = g_compare.Switch())')], {'filmfiles': 1}),
 ]

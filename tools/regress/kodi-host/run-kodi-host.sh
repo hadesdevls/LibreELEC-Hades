@@ -474,6 +474,13 @@
 #             dvbridge_l5check.h, and the FFmpeg of the bridge) and video/activearea3d_test.cpp (no zoom on a picture of
 #             two views: a frame of MVC or MV-HEVC packed side by side has stereo flags, its base view alone in 2D has
 #             none, and any stereo flag keeps Kodi's own place, in the source), with their mutants
+#   viewing   (2.1) what a person sees around a video and of the PC: the fans and temperatures of System information
+#             (viewing/hwmon_test.cpp, with the hwmon devices of a desktop PC in a folder), the wait for a slow display
+#             (viewing/display_wait_test.cpp) and the badges of a video that starts (viewing/start_badges_test.cpp),
+#             how each one is wired in the source, with their mutants
+#   compare   (2.1) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
+#             stand-ins for Kodi's (compare/compare_dialog_test.cpp), the mapping made again when the profile of the
+#             video changes (compare/reread_test.cpp), and where the source starts and ends it, with their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, TinyXML, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -2020,7 +2027,7 @@ check_built() {
   elif [ "$t" = profileeditor ]; then
     v=$(rg_exact_checks "$L" 72 0 "ALL PASSED: 72 of 72")
   elif [ "$t" = filmfiles ]; then
-    v=$(rg_exact_checks "$L" 120 0 "FILM CHOICES PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 137 0 "FILM CHOICES PASSED (0 failed)")
   elif [ "$t" = libraryselection ]; then
     v=$(rg_exact_checks "$L" 52 0 "LIBRARY SELECTION PASSED (0 failed)")
   elif [ "$t" = picturelayers ]; then
@@ -2209,7 +2216,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 72 "$want" "NOT ALL PASSED: $want of 72 failed" \
               "$H/profiles/editor.tsv" "$name")
       elif [ "$t" = filmfiles ]; then
-        v=$(rg_exact_checks "$D/run.log" 120 "$want" "FILM CHOICES FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 137 "$want" "FILM CHOICES FAILED ($want failed)" \
               "$H/profiles/filmfiles.tsv" "$name")
       elif [ "$t" = libraryselection ]; then
         v=$(rg_exact_checks "$D/run.log" 52 "$want" "LIBRARY SELECTION FAILED ($want failed)" \
@@ -4562,6 +4569,52 @@ stage_viewing() {
   mutants_clean
 }
 STAGES="$STAGES viewing"
+
+# (2.1) two picture profiles compared while a video plays, and a profile chosen meanwhile followed in every output
+# (compare/): the rules of the comparison (compare_test.cpp: HadesProfileCompare.h), its dialog run whole with Kodi's
+# windows and player made in the test (compare_dialog_test.cpp: GUIDialogHadesCompare.cpp), the mappings of the window
+# system read again and how the picture goes out (reread_test.cpp: the functions of WinSystemGbmGLESContext.cpp and
+# ProfileMapping.h), how all of it is wired (compare_src.py); and their mutants. The place of the video's own decision
+# is run with the choices of a film (profiles/filmfiles_test.cpp)
+eval "build_before_compare() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    compare) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -I "$2/xbmc" $H/compare/compare_test.cpp \
+               -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
+    compare_dialog) mkdir -p "$3" && { $RG_PY $H/compare/compare_dialog_gen.py "$2" "$3/compare_dialog.inc" &&
+               $CXX ${WERR:-} -Wshadow $SAN -I "$3" -I "$2/xbmc" $H/compare/compare_dialog_test.cpp \
+               -o "$3/t"; } > "$3/build.log" 2>&1 < /dev/null ;;
+    reread) mkdir -p "$3" && { $RG_PY $H/compare/reread_gen.py "$2" "$3" &&
+               $CXX ${WERR:-} -Wshadow $SAN -I "$3" -I "$2/xbmc" $H/compare/reread_test.cpp \
+               -o "$3/t"; } > "$3/build.log" 2>&1 < /dev/null ;;
+    compare_src) mkdir -p "$3" && cp $H/compare/compare_src.py "$3/t" ;;
+    *) build_before_compare "$@" ;;
+  esac
+}
+eval "run_before_compare() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    compare|compare_dialog|reread) "$3/t" ;;
+    compare_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_compare "$@" ;;
+  esac
+}
+eval "pass_re_before_compare() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    compare|compare_dialog|reread) echo '^ALL PASSED$' ;;
+    compare_src) echo '-SRC PASSED$' ;;
+    *) pass_re_before_compare "$@" ;;
+  esac
+}
+eval "fail_re_before_compare() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in compare|compare_dialog|reread|compare_src) echo '^FAIL ' ;; *) fail_re_before_compare "$@" ;; esac; }
+stage_compare() {
+  check compare compare_dialog reread compare_src
+  mutants compare compare_dialog reread compare_src
+  mutants_clean
+}
+STAGES="$STAGES compare"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

@@ -127,6 +127,15 @@ Since 2.0 these are published with the player information closed too: once the p
 | `hades.badges.sound` | `Dolby Atmos`, `Dolby TrueHD`, `Dolby Digital+`, `Dolby Digital`, `DTS:X`, `DTS-HD MA`, `DTS-HD`, `DTS` or `MLP`, passed through; `PCM`, decoded; or empty |
 | `hades.badges.sounddetail` | What carries the objects, such as `TrueHD`, or the channels of PCM, such as `7.1`, or empty |
 
+## Two picture profiles compared
+
+While *Compare two picture profiles* is on, Kodi opens the window `DialogHadesCompare.xml` of the skin, or, without it, the one in `system/hades/overlays`. It takes no action and its controls get no focus.
+
+| Property of the window | What it holds |
+| --- | --- |
+| `hades.compare.a` and `hades.compare.b` | The names of the two profiles |
+| `hades.compare.on` | `a` or `b`: the one that the video has now |
+
 ## What the display declares
 
 Published when Kodi starts, after each hot-plug event and each new output, and when the display is another one; every key is set, empty where it does not apply, and all are empty where no EDID could be read.

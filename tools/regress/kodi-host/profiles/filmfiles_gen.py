@@ -31,6 +31,8 @@ insert('PROFILE_DIRECTORY', 'namespace\n{\n' + directory)
 store = (root / 'cores/VideoPlayer/FilmChoiceFile.h').read_text(encoding='utf-8')
 insert('FILE_STORE', store[store.index('namespace KODI::FILMMEMORY'):].rstrip())
 insert('PICTURE_STORE', extract(kh, 'void FileOpened(', 'void DecideFor(')
+       + '\nnamespace COMPARE\n{\n' + extract(kh, 'enum class Begun', 'bool Keep(bool second);')
+       + '\nbool Keep(bool second);\n}'
        + '\n' + extract(pk, 'std::mutex g_lock;', 'std::shared_ptr<CSettings> SettingsNow(')
        + '\n' + extract(pk, 'static void DecideProfile(', 'std::shared_ptr<const Decision> DecisionOf('))
 output = extract(ws, 'std::mutex g_dvMemoryLock;', '// Hades: the demuxer found HDR10+ metadata')

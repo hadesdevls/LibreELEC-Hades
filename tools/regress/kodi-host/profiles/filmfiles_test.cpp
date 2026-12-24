@@ -3,7 +3,9 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// Exercise both per-film stores with Kodi's methods and in-memory profile folders.
+// Exercise both per-film stores with Kodi's methods and in-memory profile folders, and (2.1) two profiles compared
+// in the place of the video's own decision.
+#include "settings/HadesProfileCompare.h"
 #include "settings/HadesProfiles.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVOutputMemory.h"
 
@@ -14,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <sys/types.h>
@@ -150,6 +153,15 @@ struct CDigest
 
 // FILE_STORE
 
+// (the window system told that the video's decision changed: with no lock held, from here or from any thread)
+#define HAVE_DVBRIDGE
+namespace DVBRIDGE
+{
+int told = 0;
+bool toldUnderLock = false;
+void PictureProfileChanged();
+} // namespace DVBRIDGE
+
 namespace KODI::SETTINGS::PROFILES
 {
 constexpr const char* SETTING_ON = "profiles";
@@ -165,9 +177,9 @@ std::vector<Profile> Saved(const CSettings&, std::string*)
 {
   Profile warm, cool;
   warm.name = "Warm";
-  warm.sets.push_back({"brightness", 4});
+  warm.sets.push_back({"videoscreen.hadesdvcm40", 4});
   cool.name = "Cool";
-  cool.sets.push_back({"brightness", 2});
+  cool.sets.push_back({"videoscreen.hadesdvcm40", 2});
   return {warm, cool};
 }
 bool ValidFor(const CSettings&, const std::string&, int) { return true; }
@@ -186,6 +198,16 @@ std::atomic<int> g_dvOutputChoice = 0;
 int GetOutputChoice() { return g_dvOutputChoice.load(); }
 std::string DVChoiceName(int) { return {}; }
 // OUTPUT_STORE
+void PictureProfileChanged()
+{
+  ++told;
+  std::thread([] {
+    if (KODI::SETTINGS::PROFILES::g_lock.try_lock())
+      KODI::SETTINGS::PROFILES::g_lock.unlock();
+    else
+      toldUnderLock = true;
+  }).join();
+}
 } // namespace DVBRIDGE
 
 namespace
@@ -440,6 +462,87 @@ void TestFolders()
   Check(options.size() == 2 && video == 1 && target == 0,
         "reordering namesakes preserves both selections");
 }
+
+// Two profiles compared in the video that plays: nothing of it is kept, and what the video had comes back
+void TestCompare()
+{
+  namespace C = P::COMPARE;
+  using enum C::Begun;
+  constexpr auto ANY = C::Route::UNKNOWN;
+  P::Facts facts;
+  facts.kind = P::Kind::HDR10;
+  size_t now = 9;
+  uint64_t revision = 0;
+  const auto play = [&](const std::string& key, unsigned int video) {
+    Open(key);
+    P::DecideFor(video, facts);
+    return P::g_kept[0].decision;
+  };
+  const auto name = [](int slot) {
+    const auto& kept = P::g_kept[slot];
+    return !kept.decision ? "?" : kept.decision->profile < 0 ? "none" : kept.decision->name;
+  };
+  CSpecialProtocol::SetProfilePath("/compare/");
+  const auto before = play(film, 70);
+  const auto clean = files;
+  const auto choices = C::Choices(now, revision);
+  Check(choices == std::vector<P::Chosen>{warm, cool, none} && now == 0,
+        "compare: the profiles and none, with the one that the video has now");
+  DVBRIDGE::told = 0;
+  Check(C::Begin(cool, none, revision, ANY) == YES && C::Active() && !C::Second() && name(0) == "Cool" &&
+            DVBRIDGE::told == 1,
+        "compare: the first takes the place of the video's own, and the output is told");
+  C::Switch();
+  const bool other1 = C::Second() && name(0) == "none";
+  C::Switch();
+  Check(other1 && !C::Second() && name(0) == "Cool" && DVBRIDGE::told == 3, "compare: each switch, the other");
+  Check(!C::WasBefore(false) && !C::WasBefore(true) && Choice() == std::optional<P::Chosen>{} && files == clean,
+        "compare: nothing of it is a choice of the film");
+  C::End("test");
+  Check(!C::Active() && P::g_kept[0].decision == before && DVBRIDGE::told == 4,
+        "compare: ended, the very decision of before");
+  C::End("test");
+  C::Switch();
+  Check(P::g_kept[0].decision == before && DVBRIDGE::told == 4 && !C::Keep(true), "compare: once ended, nothing more");
+
+  Check(C::Begin(warm, cool, revision, C::Route::AS_IT_IS) == SAME && !C::Active() &&
+            C::Begin(warm, cool, revision, C::Route::DV_AS_SDR) == SAME &&
+            C::Begin(warm, cool, revision - 1, ANY) == NO && P::g_kept[0].decision == before && DVBRIDGE::told == 4,
+        "compare: the same picture, or a video that is no longer that one, starts nothing");
+
+  Check(C::Begin(warm, cool, revision, C::Route::DV_STANDARD) == YES && C::WasBefore(false) && !C::WasBefore(true) &&
+            C::Keep(true) && !C::Active() && Choice() == cool && name(0) == "Cool" &&
+            P::g_kept[0].decision->forced && files["/compare/" + picture] == film + " =Cool\n",
+        "compare: the one kept is chosen for the film, as in the video settings");
+  C::Choices(now, revision);
+  Check(now == 1, "compare: ... and is the one that the video has");
+
+  const auto kept = P::g_kept[0].decision;
+  C::Begin(warm, none, revision, ANY);
+  Open(other);
+  Check(!C::Active() && P::g_kept[0].decision == kept, "compare: another file ends it");
+  Check(C::Choices(now, revision).empty(), "compare: nothing to compare before its first picture");
+  const auto next = play(other, 71);
+  C::Choices(now, revision);
+  C::Begin(cool, none, revision, ANY);
+  P::DecideFor(72, facts);
+  Check(!C::Active() && P::g_kept[0].video == 72 && name(0) == "Warm" && P::g_kept[1].decision == next,
+        "compare: another video of the file ends it, and the one before keeps its own");
+  C::Choices(now, revision);
+  C::Begin(cool, none, revision, ANY);
+  Check(P::ChooseForFile(none, revision) && !C::Active() && name(0) == "none" && Choice() == none,
+        "compare: a choice in the video settings ends it, and is the one that counts");
+  C::Choices(now, revision);
+  Check(now == 2, "compare: none is the last of the list");
+  P::enabled = false;
+  Check(C::Choices(now, revision).empty() && C::Begin(warm, cool, revision, ANY) == NO, "compare: not without the profiles");
+  P::enabled = true;
+  C::Choices(now, revision);
+  CSpecialProtocol::SetProfilePath("/another/");
+  Check(C::Choices(now, revision).empty() && C::Begin(warm, cool, revision, ANY) == NO && !C::Active(),
+        "compare: nor from another account");
+  Check(!DVBRIDGE::toldUnderLock, "compare: the output is told with no lock held");
+}
 } // namespace
 
 int main()
@@ -620,6 +723,9 @@ int main()
     return 2;
   TestFolders();
   if (checks != 120)
+    return 2;
+  TestCompare();
+  if (checks != 137)
     return 2;
   std::printf("FILM CHOICES %s (%d failed)\n", failed ? "FAILED" : "PASSED", failed);
   return failed ? 1 : 0;

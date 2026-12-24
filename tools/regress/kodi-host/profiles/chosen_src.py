@@ -170,16 +170,16 @@ need('DVProfileEngineRead(SettingsNow(), read);' in reread and
      'DVContentMappingRead();' in body(ws, 'void CWinSystemGbmGLESContext::DVNativeOutputBegins('),
      'it reads the trims, the black lifted, brighter than mastered (2.0) and the content mapping v4.0 by the readers '
      'of its start, resolved alike')
-# (2.0) what is set up with the video and not read again (the mappings that Hades makes: their curves, trim pass and
-# brighter than mastered) is said to follow the profile from the next video
+# (2.1) the mappings that Hades makes with the video (their curves, trim pass, brighter than mastered and the trades of
+# HDR10) are read again too (compare/reread_test.cpp), and kodi.log no longer says that they wait for the next video
 choose = body(read('xbmc/settings/HadesProfilesKodi.cpp'), 'bool ChooseForFile(')
 need('"Picture profiles: the user chose for this {}: {}; when applicable, each picture takes it "' in choose and
-     re.search(r'"mapping that Hades set up with the video \(Dolby Vision as HDR10 or SDR, Low-Latency, HDR10 "\s*'
-               r'"adapted to the display: its curve, trim pass and brighter than mastered\) takes it from the "\s*'
-               r'"next video"', choose) is not None and
-     '"; the mapping of Low-Latency (its curve, trim pass and brighter than mastered) "' in reread,
-     'kodi.log says that a mapping set up with the video follows a profile chosen by hand from the next video')
-need(body(ws, 'void CWinSystemGbmGLESContext::DVProfileChanged(').split('{', 1)[-1].strip() == 'm_dvProfileChanged = true;' and
+     re.search(r'"from the next one: native Dolby Vision output, and a mapping that Hades set up with the "\s*'
+               r'"video \(Dolby Vision as HDR10 or SDR, Low-Latency, HDR10 adapted to the display\), read it "\s*'
+               r'"again"', choose) is not None and 'next video' not in choose and 'next video' not in reread,
+     'kodi.log says that a mapping set up with the video reads a profile chosen by hand again')
+need(body(ws, 'void CWinSystemGbmGLESContext::DVProfileChanged(').split('{', 1)[-1].split() ==
+     ['m_dvProfileChanged', '=', 'true;', 'm_profileMappingsChanged', '=', 'true;'] and
      'window->DVProfileChanged();' in body(ws, 'void DVBRIDGE::PictureProfileChanged('),
      'the GUI only tells it (no work of the render thread in another thread)')
 

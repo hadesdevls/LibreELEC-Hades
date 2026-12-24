@@ -223,9 +223,10 @@ need(re.search(r'if \(Parse\(std::static_pointer_cast<const CSettingString>\(set
      'a text that the profiles do not read whole is refused (Kodi keeps the one before)')
 st = read('xbmc/settings/Settings.cpp')
 need(re.search(r'RegisterCallback\(\s*&KODI::SETTINGS::PROFILES::CProfilesSettings::GetInstance\(\),\s*'
-               r'\{KODI::SETTINGS::PROFILES::SETTING_EDIT, KODI::SETTINGS::PROFILES::SETTING_TEXT\}\);', st) is not None and
+               r'\{KODI::SETTINGS::PROFILES::SETTING_ON, KODI::SETTINGS::PROFILES::SETTING_EDIT,\s*'
+               r'KODI::SETTINGS::PROFILES::SETTING_TEXT\}\);', st) is not None and
      'UnregisterCallback(\n      &KODI::SETTINGS::PROFILES::CProfilesSettings::GetInstance());' in st,
-     'the callback of the profiles is registered for the editor and the text, and unregistered')
+     'the callback of the profiles is registered for the switch, the editor and the text, and unregistered')
 ds = read('xbmc/settings/DisplaySettings.cpp')
 
 
