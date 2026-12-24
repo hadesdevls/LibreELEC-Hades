@@ -27,7 +27,8 @@
 # HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the player makes the
 # output picture (stage greyramp), the black lifted in the pixels of standard output (stage blacklift), brighter than
 # mastered in standard output, its pixels and its level 1 block (stage brighter), HDR10 mapped scene by scene and the
-# trades a viewer can ask for (stage dtm), the picture drawn aside for Kodi's video analyser (stage scopeaside).
+# trades a viewer can ask for (stage dtm), the picture drawn aside for Kodi's video analyser (stage scopeaside), how many
+# passes draw a frame of Dolby Vision, and that those left out change no byte (stage passes).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -50,7 +51,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside passes"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -2742,6 +2743,58 @@ stage_scopeaside() {
     else rg_item "scopeaside-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
     rg_rm "$RG_W/mut/scopeaside-$name" "$O/m-$name"
   done
+}
+
+# How many passes draw a frame of Dolby Vision directly, and that those left out change no byte (passes_test.c): the
+# luma of native output made by the packing (whole and scaled), the luma of a mapped picture made by the shader that
+# reads it, and Low-Latency packed as it is drawn (with its black, its test pattern and a 3D LUT). Mutants: each pass
+# put back (its count fails, no byte does), the roundings of the luma made in the packing, the rows of Low-Latency's
+# last steps, and libplacebo's filter of the enhancement layer with its branch (bytes fail, no count does).
+# passes_run <binary> <log>
+passes_run() { rg_log "$2" gpu nice -n 19 timeout 1800 "$1" "$DATA/p1200"; rg_rm "$1"; }
+# passes_verdict <name> <log> <text> <checks that must fail, a pattern> <how many>: those, and no other
+passes_verdict() {
+  local n o
+  n=$(grep -a '^FAIL:' "$2" | grep -a -c -E "^FAIL: ($4): ")
+  o=$(grep -a '^FAIL:' "$2" | grep -a -c -v -E "^FAIL: ($4): ")
+  if [ "$n" = "$5" ] && [ "$o" = 0 ] && grep -a -q "^FAILED: $n failed$" "$2"; then
+    rg_item "passes-mutant-$1" PASSED "$3: caught, the $n checks that it must fail and no other"
+  else rg_item "passes-mutant-$1" FAILED "$3: $n of the $5 checks that it must fail, $o others"; fi
+}
+stage_passes() {
+  local K L F O v m file want count text
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  [ -f "$DATA/p1200/meta.bin" ] || { rg_item passes FAILED "no pictures (stage data)"; return 1; }
+  O=$RG_W/passes; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/passes_test.c" "$O/t" "$SRC" ||
+    { rg_item passes FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  passes_run "$O/t" "$O/passes.log"
+  v=$(rg_pass "$O/passes.log" '^PASSED: 0 failed$')
+  rg_item passes "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/passes.log") checks;$(grep -a -- '-passes: ' "$O/passes.log" | sed 's/^[A-Za-z]*:  *\(.*\)-passes: \([0-9]*\) .*/ \1 \2/' | tr '\n' ',' | sed 's/,$//') passes a frame"
+  while IFS=';' read -r m file want count text; do
+    if mutant "passes-$m" "$TS/mut-passes-$m.py" "$file" &&
+      rg_bridge "$RG_W/mut/passes-$m" "$L" "$F" "$TS/passes_test.c" "$O/$m" "$SRC"; then
+      passes_run "$O/$m" "$O/$m.log"
+      passes_verdict "$m" "$O/$m.log" "$text" "$want" "$count"
+    else rg_item "passes-mutant-$m" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/passes-$m"
+  done <<'M'
+drawn;dvbridge_render.c;(native|scaled)-passes;2;the luma of native output drawn in a pass of its own
+round;dvbridge_source.c;(native|scaled)-bytes;2;the luma made in the packing rounded one short
+ll-composed;dvbridge_render.c;(low-latency|pattern|lut)-(bytes|passes);6;Low-Latency never drawn directly
+ll-rows;dvbridge_render.c;(low-latency|pattern|lut)-bytes;3;the rows of the target taken for those of the raster
+M
+  while IFS=';' read -r m want count text; do
+    v=$(lpvar "passes-$m" "$TS/lp-mut-passes-$m.py") &&
+      rg_bridge "$K" "$v" "$F" "$TS/passes_test.c" "$O/$m" "$SRC" ||
+      { rg_item "passes-mutant-$m" FAILED "the mutant no longer applies or does not build"; continue; }
+    passes_run "$O/$m" "$O/$m.log"
+    passes_verdict "$m" "$O/$m.log" "$text" "$want" "$count"
+    rg_rm "$RG_W/lp-passes-$m"
+  done <<'M'
+luma-drawn;(converted|low-latency|pattern|lut)-passes;4;the luma of a mapped picture drawn in a pass of its own
+branch;(converted|low-latency|lut)-bytes;3;the enhancement layer filtered with a branch in a shader that reads its neighbours
+M
 }
 
 rg_main "$STAGES" "$@"
