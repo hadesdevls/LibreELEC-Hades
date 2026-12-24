@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:56:04 +0000
+Subject: [PATCH] [GUI] Preserve plug-in folder queries when filtering media
+
+Let a plug-in own its filter parameter and repeated query keys.
+Rewriting its folders during a list refresh could change the
+selection even before a user typed a filter. Going back could
+also reload the same folder.
+
+Keep library filter propagation for database paths and restore
+focus from the actual item after its path has been updated.
+---
+ xbmc/windows/GUIMediaWindow.cpp | 48 ++++++++++++---------------------
+ 1 file changed, 17 insertions(+), 31 deletions(-)
+
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index a5ccbbc194ea572ee14609cea6f8c3c015ea93f1..f729a47e7d33f865d727d8462b36e797e9558311 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -1543,10 +1543,10 @@ bool CGUIMediaWindow::GoParentFolder()
+   // remove the current filter but only if the parent
+   // item doesn't have a filter as well
+   CURL filterUrl(m_strFilterPath);
+-  if (filterUrl.HasOption("filter"))
++  if (!filterUrl.IsPlugin() && filterUrl.HasOption("filter"))
+   {
+     CURL parentUrl(m_history.GetParentPath("", true));
+-    if (!parentUrl.HasOption("filter"))
++    if (parentUrl.IsPlugin() || !parentUrl.HasOption("filter"))
+     {
+       // we need to overwrite m_strFilterPath because
+       // Refresh() will set updateFilterPath to false
+@@ -2239,22 +2239,21 @@ void CGUIMediaWindow::OnFilterItems(const std::string &filter)
+     currentItemPath = currentItem->GetPath();
+   }
+ 
+-  // get the "filter" option
+-  std::string filterOption;
+-  CURL filterUrl(m_strFilterPath);
+-  if (filterUrl.HasOption("filter"))
+-    filterOption = filterUrl.GetOption("filter");
+-
+-  // apply the "filter" option to any folder item so that
+-  // the filter can be passed down to the sub-directory
+-  for (int index = 0; index < m_vecItems->Size(); index++)
++  // A plug-in owns its query, including any "filter" parameter and repeated keys.
++  // Neither inherit it from a plug-in nor rewrite a plug-in folder in a mixed list.
++  if (const CURL filterUrl(m_strFilterPath); !filterUrl.IsPlugin())
+   {
+-    CFileItemPtr pItem = m_vecItems->Get(index);
+-    // if the item is a folder we need to copy the path of
+-    // the filtered item to be able to keep the applied filters
+-    if (pItem->IsFolder())
++    const std::string filterOption = filterUrl.GetOption("filter");
++    for (int index = 0; index < m_vecItems->Size(); ++index)
+     {
++      const CFileItemPtr pItem = m_vecItems->Get(index);
++      if (!pItem->IsFolder())
++        continue;
++
+       CURL itemUrl(pItem->GetPath());
++      if (itemUrl.IsPlugin())
++        continue;
++
+       if (!filterOption.empty())
+         itemUrl.SetOption("filter", filterOption);
+       else
+@@ -2264,22 +2263,9 @@ void CGUIMediaWindow::OnFilterItems(const std::string &filter)
+   }
+ 
+   SetProperty("filter", filter);
+-  if (filtered && m_canFilterAdvanced)
+-  {
+-    // to be able to select the same item as before we need to adjust
+-    // the path of the item i.e. add or remove the "filter=" URL option
+-    // but that's only necessary for folder items
+-    if (currentItem.get() && currentItem->IsFolder())
+-    {
+-      CURL curUrl(currentItemPath), newUrl(m_strFilterPath);
+-      if (newUrl.HasOption("filter"))
+-        curUrl.SetOption("filter", newUrl.GetOption("filter"));
+-      else if (curUrl.HasOption("filter"))
+-        curUrl.RemoveOption("filter");
+-
+-      currentItemPath = curUrl.Get();
+-    }
+-  }
++  // Match the actual folder path instead of rebuilding its options a second time.
++  if (filtered && m_canFilterAdvanced && currentItem && currentItem->IsFolder())
++    currentItemPath = currentItem->GetPath();
+ 
+   // The idea here is to ensure we have something to focus if our file list
+   // is empty.  As such, this check MUST be last and ignore the hide parent

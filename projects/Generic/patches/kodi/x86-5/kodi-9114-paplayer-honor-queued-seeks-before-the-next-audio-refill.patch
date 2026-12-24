@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:41:03 +0000
+Subject: [PATCH] [PAPlayer] Honor queued seeks before the next audio refill
+
+A second skip can arrive while the previous target is still waiting
+for the player thread. Compute the next step and the callback offset
+from that target in track time, including when the file contains a
+cue sheet.
+
+An audio stream change runs before the next refill and clears the
+seek frame. Prime the new decoder at the requested file position
+instead of losing the jump. Keep the playback clock as the fallback
+and leave the failed switch recovery path alone.
+
+Fixes: bfcb94e05453 ("[PAPlayer] Use proportional skips on short songs")
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 31 +++++++++++++++++++++++++++----
+ xbmc/cores/paplayer/PAPlayer.h   |  1 +
+ 2 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index c98dd9973b21a210bc34d852c222e29f0b703410..53574374bb6dd0ed9047242e2e7dc65b0b1b2689 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -1352,6 +1352,22 @@ bool PAPlayer::CanSeek() const
+   return m_playerGUIData.m_canSeek.load(std::memory_order_relaxed);
+ }
+ 
++// A second request can arrive before the player thread acts on the
++// first. The requested frame belongs to the file, while seek commands
++// and notifications use the clock of the current track.
++int64_t PAPlayer::StreamInfo::PendingSeek() const
++{
++  if (m_pausedSeek >= 0)
++    return m_pausedSeek;
++  if (m_seekFrame < 0 || !m_audioFormat.m_sampleRate)
++    return -1;
++
++  const int64_t time =
++      static_cast<int64_t>(AudioTime::Milliseconds(m_seekFrame, m_audioFormat.m_sampleRate));
++  const auto end = m_endOffset ? m_endOffset : m_decoderTotal;
++  return AudioTime::TrackPosition(time - m_startOffset, AudioTime::TrackDuration(m_startOffset, end));
++}
++
+ void PAPlayer::Seek(bool bPlus, bool bLargeStep, bool bChapterOverride)
+ {
+   if (!CanSeek())
+@@ -1373,7 +1389,11 @@ void PAPlayer::Seek(bool bPlus, bool bLargeStep, bool bChapterOverride)
+ 
+   // Read one track's position and duration and apply the seek to that track.
+   std::unique_lock lock(m_streamsLock);
+-  SeekTime(AudioTime::RelativeSeek(m_playerGUIData.m_time, m_playerGUIData.m_totalTime,
++  if (!m_currentStream)
++    return;
++  const int64_t pending = m_currentStream->PendingSeek();
++  const int64_t from = pending >= 0 ? pending : m_playerGUIData.m_time;
++  SeekTime(AudioTime::RelativeSeek(from, m_playerGUIData.m_totalTime,
+                                    settings->m_musicUseTimeSeeking,
+                                    settings->m_musicTimeSeekForwardBig, seconds, percent));
+ }
+@@ -1393,7 +1413,8 @@ void PAPlayer::SeekTime(int64_t iTime /*=0*/)
+   if (frame < 0)
+     return;
+ 
+-  const int64_t seekOffset = iTime - GetTimeInternal();
++  const int64_t pending = m_currentStream->PendingSeek();
++  const int64_t seekOffset = iTime - (pending >= 0 ? pending : GetTimeInternal());
+ 
+   if (m_playbackSpeed != 0 && m_playbackSpeed != 1)
+     SetSpeed(1);
+@@ -1798,8 +1819,10 @@ void PAPlayer::ProcessAudioStreamChange(std::unique_lock<CCriticalSection>& lock
+     currentTime = std::max(currentTime, si->m_startOffset);
+   }
+ 
+-  if (si->m_pausedSeek >= 0)
+-    currentTime = si->m_startOffset + si->m_pausedSeek;
++  // A successful switch primes a new decoder and clears the queued
++  // seek. Apply that request before rebasing to the new sample rate.
++  if (const int64_t pending = si->PendingSeek(); pending >= 0)
++    currentTime = si->m_startOffset + pending;
+ 
+   if (!si->m_decoder.SetStream(iStream))
+   {
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 225bb738f467421e6379c2a7b29df52874b73083..10bb38f11a19661535dd992ff35a8bad9c3b545f 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -80,6 +80,7 @@ private:
+   struct StreamInfo
+   {
+     void SetPcmInterval(int64_t position);
++    int64_t PendingSeek() const;
+     int64_t m_pcmFramesLeft{-1}; // -1 for an unbounded stream or passthrough
+ 
+     std::unique_ptr<CFileItem> m_fileItem;

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:43:59 +0000
+Subject: [PATCH] [PAPlayer] Start a new song at normal speed after a pause
+
+Opening a different song reset the pause flag but left the player
+thread at speed zero. The priming buffer played once, then the
+thread stopped feeding the new stream.
+
+After joining the old thread, reset the speed and the visible clock
+rate together. Retire any pending speed notification without resuming
+the old stream or sending a resume event for the previous song.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 7a54c4efddbcfed296bfc393ab9ebd7d1aaf0bc2..c98dd9973b21a210bc34d852c222e29f0b703410 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -243,7 +243,15 @@ bool PAPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
+   {
+     CloseAllStreams(!m_isPaused);
+     StopThread();
+-    m_isPaused = false; // Make sure to reset the pause state
++    if (m_isPaused)
++    {
++      // The old player thread has stopped. A fresh stream starts at
++      // normal speed even when the caller reuses a paused player.
++      m_isPaused = false;
++      m_signalSpeedChange.store(false, std::memory_order_relaxed);
++      m_playbackSpeed = 1;
++      CDataCacheCore::GetInstance().SetSpeed(1.0, 1.0);
++    }
+   }
+ 
+   {

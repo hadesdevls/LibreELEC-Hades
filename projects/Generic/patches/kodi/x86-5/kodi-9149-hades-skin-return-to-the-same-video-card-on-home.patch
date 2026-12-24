@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:25:15 +0000
+Subject: [PATCH] [Hades][Skin] Return to the same video card on Home
+
+Going back from Videos or the player lost the selected source.
+A numeric cursor could then carry over to a different row.
+
+Remember just the source and item digests for one return. Resolve
+them again for the same profile and current permissions, including
+after an animated close. Restore only an unambiguous match. Cancel
+on user input or a focus change while the list is loading.
+
+Fixes: ccc2812028f3 ("[Hades][Skin] Let each profile choose its video sources on Home")
+---
+ xbmc/windows/GUIWindowHome.cpp |  15 +++-
+ xbmc/windows/GUIWindowHome.h   |  23 +++++-
+ xbmc/windows/HomeSources.cpp   | 144 ++++++++++++++++++++++++++++++++-
+ 3 files changed, 175 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/windows/GUIWindowHome.cpp b/xbmc/windows/GUIWindowHome.cpp
+index 9693e2e8117dc227b52984ccdb93ccb84433cdc6..e2da761486d388c56985728b1124963091e2f8bd 100644
+--- a/xbmc/windows/GUIWindowHome.cpp
++++ b/xbmc/windows/GUIWindowHome.cpp
+@@ -44,6 +44,8 @@ CGUIWindowHome::~CGUIWindowHome(void)
+ 
+ bool CGUIWindowHome::OnAction(const CAction &action)
+ {
++  if (!m_restoreItem.empty())
++    m_restoreItem.clear();
+   if (m_sourcePosition)
+   {
+     if (action.GetID() == ACTION_NAV_BACK || action.GetID() == ACTION_PREVIOUS_MENU ||
+@@ -86,8 +88,11 @@ void CGUIWindowHome::OnInitWindow()
+ 
+ void CGUIWindowHome::OnDeinitWindow(int nextWindowID)
+ {
+-  ClearSources();
++  const bool leavingSource = m_sourcePosition != 0;
++  ClearSources(nextWindowID);
+   CGUIWindow::OnDeinitWindow(nextWindowID);
++  if (leavingSource)
++    m_lastControlID = 0; // The old source controls will be hidden on a fresh activation.
+ }
+ 
+ void CGUIWindowHome::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+@@ -178,7 +183,15 @@ bool CGUIWindowHome::OnMessage(CGUIMessage& message)
+ {
+   switch ( message.GetMessage() )
+   {
++  case GUI_MSG_WINDOW_INIT:
++  case GUI_MSG_FOCUSED:
++    if (m_sourceReturn || !m_restoreItem.empty())
++      SourceMessage(message);
++    break;
++
+   case GUI_MSG_NOTIFY_ALL:
++    if (message.GetParam1() == GUI_MSG_UPDATE_SOURCES)
++      m_sourceReturn.reset();
+     if (message.GetParam1() == GUI_MSG_WINDOW_RESET)
+     {
+       if (IsActive())
+diff --git a/xbmc/windows/GUIWindowHome.h b/xbmc/windows/GUIWindowHome.h
+index 0ec58a32c398ab5253eaedcbc90cbd7ff4ef461a..1be4d9f84ec6cba602fba14c92fabf8b2ff6d8a5 100644
+--- a/xbmc/windows/GUIWindowHome.h
++++ b/xbmc/windows/GUIWindowHome.h
+@@ -9,10 +9,12 @@
+ #pragma once
+ 
+ #include "guilib/GUIWindow.h"
++#include "guilib/WindowIDs.h"
+ #include "interfaces/IAnnouncer.h"
+ #include "jobs/IJobCallback.h"
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ 
+@@ -41,9 +43,23 @@ public:
+ 
+   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
+ private:
++  // One trip into Videos or the player. Keep only digests, never a listing or a URL.
++  struct SourceReturn
++  {
++    int profile;
++    int window;
++    bool row;
++    std::string source;
++    std::string item;
++    bool returning{false};
++  };
++
++  void OnWindowUnload() override { ClearSources(); }
++  void SourceMessage(const CGUIMessage& message);
+   void InitSources();
+-  void ClearSources();
+-  void ShowSource(size_t position, bool focus);
++  void ClearSources(int nextWindowID = WINDOW_INVALID);
++  void ShowSource(size_t position, bool focus, const SourceReturn* back = nullptr);
++  void RestoreSourceItem();
+   bool CurrentSource() const;
+   void DetachSource();
+ 
+@@ -52,6 +68,9 @@ private:
+   size_t m_sourcePosition{0};
+   unsigned int m_sourceFocus{0};
+   std::string m_sourceKey;
++  std::optional<SourceReturn> m_sourceReturn;
++  std::string m_restoreItem;
++  unsigned int m_enableFrames{0};
+   bool m_editingSources{false};
+ 
+   int m_updateRA; // flag for which recently added items needs to be queried
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index 5c7565039ad346693d8982bb916b4730556b0ee6..803701336cf7d2328644b2379dfdaf583d8677fd 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "FileItem.h"
+ #include "FileItemList.h"
++#include "GUIInfoManager.h"
+ #include "GUIPassword.h"
+ #include "HomePins.h"
+ #include "MediaSource.h"
+@@ -23,8 +24,11 @@
+ #include "favourites/FavouritesURL.h"
+ #include "guilib/GUIBaseContainer.h"
+ #include "guilib/GUIComponent.h"
++#include "guilib/GUIListContainer.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
++#include "guilib/guiinfo/GUIInfo.h"
++#include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "guilib/listproviders/DirectoryProvider.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "profiles/ProfileManager.h"
+@@ -39,6 +43,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ using namespace KODI::HOME;
+@@ -102,6 +107,38 @@ std::string Key(const std::string& path)
+   return key;
+ }
+ 
++bool WindowMatches(int condition, int window)
++{
++  using KODI::GUILIB::GUIINFO::CGUIInfo;
++  const auto& controls =
++      CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider();
++  bool matches = false;
++  return controls.GetBool(matches, nullptr, WINDOW_HOME, CGUIInfo(condition, window)) && matches;
++}
++
++std::string ItemKey(const std::shared_ptr<CGUIListItem>& item)
++{
++  const auto* file = dynamic_cast<const CFileItem*>(item.get());
++  return file && !file->GetPath().empty() ? Key(file->GetPath()) : std::string{};
++}
++
++// A provider can change the order, remove an item or return the same path twice.
++// Only a unique match in both listings identifies the card we left.
++// A wrap list would wrap absolute offsets as well, so accept only the normal list.
++int FindItem(const CGUIListContainer& list, const std::string& key)
++{
++  int match = -1;
++  for (int i = 0; auto item = list.GetListItem(i, INFOFLAG_LISTITEM_ABSOLUTE); ++i)
++  {
++    if (ItemKey(item) != key)
++      continue;
++    if (match >= 0)
++      return -1;
++    match = i;
++  }
++  return match;
++}
++
+ bool Unlocked(CURL path)
+ {
+   if (g_passwordManager.IsMasterLockUnlocked(false))
+@@ -382,20 +419,44 @@ private:
+   std::atomic_bool m_changed{false};
+ };
+ 
++void CGUIWindowHome::SourceMessage(const CGUIMessage& message)
++{
++  if (message.GetMessage() == GUI_MSG_FOCUSED && message.GetControlId() != ID_SOURCE)
++    m_restoreItem.clear();
++
++  // PreviousWindow sends WINDOW_INVALID and names the departing window in
++  // Window.Previous. A new activation (including startup) cannot satisfy both.
++  if (m_sourceReturn && message.GetMessage() == GUI_MSG_WINDOW_INIT)
++    m_sourceReturn->returning = message.GetParam1() == WINDOW_INVALID &&
++                                message.GetParam2() == GetID() &&
++                                WindowMatches(WINDOW_PREVIOUS, m_sourceReturn->window);
++}
++
+ void CGUIWindowHome::InitSources()
+ {
++  const auto back = std::move(m_sourceReturn);
+   ClearSources();
+   m_sourceProfile = ActiveProfile();
+   if (m_sourceProfile >= 0)
+-    ShowSource(0, false);
++  {
++    const bool restore = back && back->returning && back->profile == m_sourceProfile;
++    ShowSource(0, false, restore ? &*back : nullptr);
++  }
+ }
+ 
+ void CGUIWindowHome::DetachSource()
+ {
++  m_restoreItem.clear();
+   if (m_sourcePosition)
+   {
+     if (auto* list = dynamic_cast<CGUIBaseContainer*>(GetControl(ID_ROW)))
+     {
++      // A label reset alone leaves the numeric cursor for the next source or profile.
++      if (list->GetSelectedItem() > 0)
++      {
++        CGUIMessage first(GUI_MSG_ITEM_SELECT, GetID(), ID_ROW, 0);
++        list->OnMessage(first);
++      }
+       // Containers ignore a label reset while they still have a provider.
+       list->SetListProvider(nullptr);
+       CGUIMessage reset(GUI_MSG_LABEL_RESET, GetID(), ID_ROW);
+@@ -411,8 +472,34 @@ void CGUIWindowHome::DetachSource()
+   }
+ }
+ 
+-void CGUIWindowHome::ClearSources()
++void CGUIWindowHome::ClearSources(int nextWindowID)
+ {
++  m_sourceReturn.reset();
++  // After a close animation, AfterRender calls Close(true) without the destination.
++  // CloseWindowSync still has Window.Next set until the animation finishes.
++  if (m_sourceWatch && nextWindowID == 0 && WindowMatches(WINDOW_NEXT, WINDOW_VIDEO_NAV))
++    nextWindowID = WINDOW_VIDEO_NAV;
++  const bool video = nextWindowID == WINDOW_VIDEO_NAV || nextWindowID == WINDOW_FULLSCREEN_VIDEO;
++  if (m_sourceWatch && video && CurrentSource())
++  {
++    const int id = GetFocusedControlID();
++    if (id == ID_ROW || id == ID_SOURCE)
++    {
++      const bool row = GetProperty("Hades.Home.Type").asString() == "row";
++      SourceReturn back{m_sourceProfile, nextWindowID, row, m_sourceKey, {}};
++      if (id == ID_ROW && row)
++      {
++        const auto* list = dynamic_cast<CGUIListContainer*>(GetControl(ID_ROW));
++        if (list)
++        {
++          const auto key = ItemKey(list->GetListItem(0));
++          if (!key.empty() && FindItem(*list, key) == list->GetSelectedItem())
++            back.item = key;
++        }
++      }
++      m_sourceReturn = std::move(back);
++    }
++  }
+   DetachSource();
+   if (m_sourceProfile >= 0)
+   {
+@@ -429,7 +516,7 @@ bool CGUIWindowHome::CurrentSource() const
+          (!m_sourceWatch || !m_sourceWatch->Changed());
+ }
+ 
+-void CGUIWindowHome::ShowSource(size_t position, bool focus)
++void CGUIWindowHome::ShowSource(size_t position, bool focus, const SourceReturn* back)
+ {
+   DetachSource();
+   const auto pins = ReadPins(m_sourceProfile);
+@@ -437,6 +524,13 @@ void CGUIWindowHome::ShowSource(size_t position, bool focus)
+   SetProperty("Hades.Home.Count", count ? std::to_string(count) : "");
+   SetProperty("Hades.Home.Search", pins && pins->HasSearch() ? "1" : "");
+   m_sourceFocus = focus ? 3 : 0;
++  if (back)
++  {
++    const size_t index = pins ? pins->Find(back->source) : count;
++    if (index == count || (*pins)[index].row != back->row)
++      return;
++    position = index + 1;
++  }
+   if (!position || position > count)
+     return;
+ 
+@@ -447,7 +541,10 @@ void CGUIWindowHome::ShowSource(size_t position, bool focus)
+   auto source = std::ranges::find(sources, m_sourceKey, &Source::key);
+   if (source == sources.end())
+   {
+-    SetProperty("Hades.Home.Label", Text(10005));
++    if (back)
++      DetachSource();
++    else
++      SetProperty("Hades.Home.Label", Text(10005));
+     return;
+   }
+ 
+@@ -456,6 +553,12 @@ void CGUIWindowHome::ShowSource(size_t position, bool focus)
+   SetProperty("Hades.Home.Label", source->label);
+   SetProperty("Hades.Home.Icon", source->icon);
+   SetProperty("Hades.Home.Type", row ? "row" : "shortcut");
++  if (back)
++  {
++    m_lastControlID = ID_SOURCE;
++    m_restoreItem = back->item;
++    m_enableFrames = 3;
++  }
+   if (row && CurrentSource())
+   {
+     if (auto* list = dynamic_cast<CGUIBaseContainer*>(GetControl(ID_ROW)))
+@@ -463,10 +566,42 @@ void CGUIWindowHome::ShowSource(size_t position, bool focus)
+   }
+ }
+ 
++void CGUIWindowHome::RestoreSourceItem()
++{
++  const auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++  auto* list = dynamic_cast<CGUIListContainer*>(GetControl(ID_ROW));
++  if (!list || GetFocusedControlID() != ID_SOURCE || windows.GetActiveWindow() != GetID() ||
++      windows.HasModalDialog(true))
++  {
++    m_restoreItem.clear();
++    return;
++  }
++
++  // A finished job can still be waiting for the container to fetch its items.
++  // The skin enables the row on the next visibility pass.
++  if (list->GetCondition(CONTAINER_ISUPDATING, 0))
++    return;
++  if (m_enableFrames && !list->CanFocus() && list->GetListItem(0))
++  {
++    --m_enableFrames;
++    return;
++  }
++  const auto key = std::exchange(m_restoreItem, {});
++  const int index = FindItem(*list, key);
++  if (index < 0 || !list->CanFocus())
++    return;
++  CGUIMessage select(GUI_MSG_ITEM_SELECT, GetID(), ID_ROW, index);
++  list->OnMessage(select);
++  CGUIMessage focus(GUI_MSG_SETFOCUS, GetID(), ID_ROW);
++  OnMessage(focus);
++}
++
+ void CGUIWindowHome::FrameMove()
+ {
+   if (m_sourcePosition && !CurrentSource())
+     ShowSource(0, true);
++  else if (!m_restoreItem.empty())
++    RestoreSourceItem();
+   else if (m_sourcePosition && !m_sourceFocus && GetFocusedControlID() == ID_ROW)
+   {
+     const auto* list = dynamic_cast<CGUIBaseContainer*>(GetControl(ID_ROW));
+@@ -512,6 +647,7 @@ void CGUIWindowHome::HadesHome(std::string_view operation)
+   if (window == WINDOW_HOME && profile != m_sourceProfile)
+     return;
+ 
++  m_restoreItem.clear();
+   auto pins = ReadPins(profile);
+   if (!pins)
+     return;

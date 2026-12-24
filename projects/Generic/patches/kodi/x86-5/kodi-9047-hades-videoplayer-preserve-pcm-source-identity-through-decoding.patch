@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:17:46 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Preserve PCM source identity through
+ decoding
+
+A DSD64 stream and a PCM recording can both reach the sink at
+352.8 kHz. Keep their source identities distinct when deciding
+whether to reuse the output after a track change.
+---
+ xbmc/cores/AudioEngine/Utils/AEAudioFormat.h  |  2 +-
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.h   |  9 +++
+ xbmc/cores/VideoPlayer/AudioSinkAE.cpp        |  2 +
+ xbmc/cores/VideoPlayer/AudioSinkAE.h          |  1 +
+ .../DVDCodecs/Audio/AudioPcmSource.h          | 64 +++++++++++++++++++
+ .../DVDCodecs/Audio/CMakeLists.txt            |  1 +
+ .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp   |  4 ++
+ 7 files changed, 82 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioPcmSource.h
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h b/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h
+index c0638c1180c3ad02476b7eea3aeec65530dba17e..bfa45842615fba611c92691d3f45b82f01df3dc9 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h
++++ b/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h
+@@ -44,7 +44,7 @@ struct AEAudioFormat
+   unsigned int m_frameSize;
+ 
+   /**
+-   * Stream info of raw passthrough
++   * Original PCM source or passthrough stream information
+    */
+   CAEStreamInfo m_streamInfo;
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+index fac0eabcd4277da95676aa175def06f186b2f878..88f08e81560baee746837e1461bc2197675fa388 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+@@ -43,6 +43,15 @@ public:
+   unsigned int m_sampleRate;
+   unsigned int m_channels;
+   bool m_dataIsLE = true;
++  // The two sources selectable for integer downsampling. These flags
++  // describe the stream before conversion, independently of the carrier.
++  enum class PcmSource : uint8_t
++  {
++    OTHER = 0,
++    DSD64 = 1,
++    PCM_352 = 2
++  };
++  PcmSource m_pcmSource{PcmSource::OTHER};
+   unsigned int m_dtsPeriod = 0;
+   unsigned int m_repeat = 0;
+   unsigned int m_frameSize = 0;
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+index e7659d80dee6f2ed85ec3336bc9cffe150c8778c..af80ccd754ea43e3c954b0cf4ed22d9c4f26d1fa 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+@@ -68,6 +68,7 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
+ 
+   m_dataFormat = audioframe.format.m_dataFormat;
+   m_sampleRate = audioframe.format.m_sampleRate;
++  m_pcmSource = audioframe.format.m_streamInfo.m_pcmSource;
+   m_iBitsPerSample = audioframe.bits_per_sample;
+   m_bPassthrough = audioframe.passthrough;
+   m_channelLayout = audioframe.format.m_channelLayout;
+@@ -281,6 +282,7 @@ bool CAudioSinkAE::IsValidFormat(const DVDAudioFrame &audioframe)
+ 
+   if (m_dataFormat != audioframe.format.m_dataFormat ||
+       m_sampleRate != audioframe.format.m_sampleRate ||
++      m_pcmSource != audioframe.format.m_streamInfo.m_pcmSource ||
+       m_iBitsPerSample != audioframe.bits_per_sample ||
+       m_channelLayout != audioframe.format.m_channelLayout)
+     return false;
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.h b/xbmc/cores/VideoPlayer/AudioSinkAE.h
+index 4bb4e88052a66d91c0c8992f1c5bf1e0da8a9c45..2d04e881ac04f79bac30af0c89180e98bbd9d2e5 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.h
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.h
+@@ -81,6 +81,7 @@ protected:
+ 
+   AEDataFormat m_dataFormat;
+   unsigned int m_sampleRate;
++  CAEStreamInfo::PcmSource m_pcmSource{CAEStreamInfo::PcmSource::OTHER};
+   int m_iBitsPerSample;
+   bool m_bPassthrough;
+   CAEChannelInfo m_channelLayout;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioPcmSource.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioPcmSource.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7cf7b127d2e78d08e21a18cd9dc24235136c3473
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioPcmSource.h
+@@ -0,0 +1,64 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "cores/AudioEngine/Utils/AEStreamInfo.h"
++
++extern "C" {
++#include <libavcodec/codec_id.h>
++}
++
++// The DSD decoder and native high-rate PCM can both deliver 352800 samples
++// per second. Keep their identities through layout and sample type changes.
++constexpr CAEStreamInfo::PcmSource PcmSourceForRate(AVCodecID codec, unsigned int rate)
++{
++  using Source = CAEStreamInfo::PcmSource;
++  if (rate != 352800)
++    return Source::OTHER;
++
++  switch (codec)
++  {
++    case AV_CODEC_ID_DSD_MSBF:
++    case AV_CODEC_ID_DSD_LSBF:
++    case AV_CODEC_ID_DSD_MSBF_PLANAR:
++    case AV_CODEC_ID_DSD_LSBF_PLANAR:
++      return Source::DSD64;
++
++    case AV_CODEC_ID_PCM_S8:
++    case AV_CODEC_ID_PCM_U8:
++    case AV_CODEC_ID_PCM_S16LE:
++    case AV_CODEC_ID_PCM_S16BE:
++    case AV_CODEC_ID_PCM_U16LE:
++    case AV_CODEC_ID_PCM_U16BE:
++    case AV_CODEC_ID_PCM_S24LE:
++    case AV_CODEC_ID_PCM_S24BE:
++    case AV_CODEC_ID_PCM_U24LE:
++    case AV_CODEC_ID_PCM_U24BE:
++    case AV_CODEC_ID_PCM_S32LE:
++    case AV_CODEC_ID_PCM_S32BE:
++    case AV_CODEC_ID_PCM_U32LE:
++    case AV_CODEC_ID_PCM_U32BE:
++    case AV_CODEC_ID_PCM_S64LE:
++    case AV_CODEC_ID_PCM_S64BE:
++    case AV_CODEC_ID_PCM_F16LE:
++    case AV_CODEC_ID_PCM_F24LE:
++    case AV_CODEC_ID_PCM_F32LE:
++    case AV_CODEC_ID_PCM_F32BE:
++    case AV_CODEC_ID_PCM_F64LE:
++    case AV_CODEC_ID_PCM_F64BE:
++    case AV_CODEC_ID_PCM_S8_PLANAR:
++    case AV_CODEC_ID_PCM_S16LE_PLANAR:
++    case AV_CODEC_ID_PCM_S16BE_PLANAR:
++    case AV_CODEC_ID_PCM_S24LE_PLANAR:
++    case AV_CODEC_ID_PCM_S32LE_PLANAR:
++    case AV_CODEC_ID_FLAC:
++    case AV_CODEC_ID_ALAC:
++      return Source::PCM_352;
++
++    default:
++      return Source::OTHER;
++  }
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/CMakeLists.txt
+index e29e5753553413bfdb1e8de73fd84b3e876909f4..ce55fca836807cb9abfdd4f7fb4f95808c9454f1 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES AudioFrameChannels.cpp
+             DVDAudioCodecPassthrough.cpp)
+ 
+ set(HEADERS AudioFrameChannels.h
++            AudioPcmSource.h
+             DVDAudioCodec.h
+             DVDAudioCodecFFmpeg.h
+             DVDAudioCodecPassthrough.h)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+index 08842ec745e0d312706103b353787e1d34351264..f3f58a04baef1e17800e86bfbbee7bde2b583c4e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+@@ -9,6 +9,7 @@
+ #include "DVDAudioCodecFFmpeg.h"
+ 
+ #include "../../DVDStreamInfo.h"
++#include "AudioPcmSource.h"
+ #include "DVDCodecs/DVDCodecs.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+@@ -303,6 +304,8 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
+   m_format.m_channelLayout = output.layout;
+   m_format.m_sampleRate =
+       m_pFrame->sample_rate > 0 ? m_pFrame->sample_rate : m_pCodecContext->sample_rate;
++  m_format.m_streamInfo.m_pcmSource =
++      PcmSourceForRate(m_pCodecContext->codec_id, m_format.m_sampleRate);
+   m_format.m_frameSize = output.layout.Count() * CAEUtil::DataFormatToBits(output.dataFormat) >> 3;
+ 
+   frame.passthrough = false;
+@@ -316,6 +319,7 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
+ 
+   frame.bits_per_sample = CAEUtil::DataFormatToBits(frame.format.m_dataFormat);
+   frame.format.m_sampleRate = m_format.m_sampleRate;
++  frame.format.m_streamInfo.m_pcmSource = m_format.m_streamInfo.m_pcmSource;
+   frame.matrix_encoding = GetMatrixEncoding();
+   frame.audio_service_type = GetAudioServiceType();
+   frame.profile = GetProfile();

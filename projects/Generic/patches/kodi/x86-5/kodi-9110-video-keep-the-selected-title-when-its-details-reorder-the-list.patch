@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 09:04:34 +0000
+Subject: [PATCH] [Video] Keep the selected title when its details reorder the
+ list
+
+Changing a rating can move the title. Restoring the previous row
+unconditionally then selects its neighbor, even when the directory
+history has already found the right item.
+
+Keep the old row if it still has the same path, including repeated
+entries in a playlist. Otherwise restore the path if a view default
+moved the selection. Leave a removed title, a share and a segment
+of a file to the normal folder history.
+---
+ xbmc/video/windows/GUIWindowVideoBase.cpp | 28 +++++++++++++++++++++--
+ 1 file changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index f87ee64fa2937092f6faed423c474bf7aeb97a64..8dbd44730ac92e1e0510fd57ce3a67eacea9a193 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -645,8 +645,32 @@ bool CGUIWindowVideoBase::ShowInfoAndRefresh(const CFileItemPtr& item,
+                                               listedDetails ? &*listedDetails : nullptr)))
+       {
+         const int selectedItem{m_viewControl.GetSelectedItem()};
+-        if (Refresh(true) && m_profileGeneration == profileGeneration && IsActive())
+-          m_viewControl.SetSelectedItem(selectedItem);
++        const std::string directory{m_vecItems->GetPath()};
++        std::string selectedPath;
++        std::string historyKey;
++        // Leave shares and segments of the same file to the directory history.
++        if (const auto selected{m_vecItems->Get(selectedItem)};
++            selected && !selected->IsShareOrDrive() &&
++            (selected->GetStartOffset() == STARTOFFSET_RESUME ||
++             selected->GetEndOffset() <= selected->GetStartOffset()))
++        {
++          selectedPath = selected->GetPath();
++          GetDirectoryHistoryString(selected.get(), historyKey);
++        }
++
++        if (Refresh(true) && m_profileGeneration == profileGeneration && IsActive() &&
++            !selectedPath.empty() && directory == m_vecItems->GetPath() &&
++            m_history.GetSelectedItem(directory) == historyKey)
++        {
++          // A rating can move a title. Use the old slot only for the same item,
++          // including a repeated entry in a playlist. Refresh normally finds the
++          // item. A view default such as first unwatched can move it again.
++          if (const auto sameSlot{m_vecItems->Get(selectedItem)};
++              sameSlot && sameSlot->GetPath() == selectedPath)
++            m_viewControl.SetSelectedItem(selectedItem);
++          else if (m_viewControl.GetSelectedItemPath() != selectedPath)
++            m_viewControl.SetSelectedItem(selectedPath);
++        }
+       }
+       return true;
+     }

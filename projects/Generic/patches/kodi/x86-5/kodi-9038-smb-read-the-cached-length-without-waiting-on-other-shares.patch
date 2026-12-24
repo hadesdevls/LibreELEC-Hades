@@ -1,0 +1,412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:03:41 +0000
+Subject: [PATCH] [SMB] Read the cached length without waiting on other shares
+
+A query for a cached size should not wait on network operations
+using the same client lock. Publish only a confirmed length, keep
+it through a pending reopen and clear it when the file is closed
+or recovery ends. Cover the transitions in the SMB file tests.
+---
+ xbmc/platform/posix/filesystem/SMBFile.cpp    |  62 ++++----
+ xbmc/platform/posix/filesystem/SMBFile.h      |   5 +-
+ .../posix/filesystem/test/TestSMBFile.cpp     | 132 ++++++++++++++++++
+ 3 files changed, 161 insertions(+), 38 deletions(-)
+
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.cpp b/xbmc/platform/posix/filesystem/SMBFile.cpp
+index 8a802ddf5a88243bcbf5f378b0a3f89b46ef7324..3257724921abd7146ab4a375b16efb3fdbe24082 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/SMBFile.cpp
+@@ -807,10 +807,7 @@ int64_t CSMBFile::GetPosition()
+ 
+ int64_t CSMBFile::GetLength()
+ {
+-  std::unique_lock lock(m_fileOperations.GetCriticalSection());
+-  if (m_fd == -1 && !m_reopenOnNextRead)
+-    return -1;
+-  return m_fileSize;
++  return m_fileSize.load(std::memory_order_relaxed);
+ }
+ 
+ bool CSMBFile::Open(const CURL& url)
+@@ -873,8 +870,6 @@ bool CSMBFile::Open(const CURL& url)
+     return false;
+   }
+ 
+-  m_fileSize = tmpBuffer.st_size;
+-
+   int64_t ret = m_fileOperations.Seek(m_fd, 0, SEEK_SET);
+   if (ret < 0)
+   {
+@@ -883,6 +878,7 @@ bool CSMBFile::Open(const CURL& url)
+     return false;
+   }
+ 
++  m_fileSize.store(tmpBuffer.st_size, std::memory_order_relaxed);
+   m_reopenEnabled = true;
+   m_reopenOnNextRead = false;
+   m_readPosition = ret;
+@@ -946,7 +942,7 @@ int CSMBFile::Stat(struct __stat64* buffer)
+     return -1;
+   int iResult = m_fileOperations.FStat(m_fd, &tmpBuffer);
+   if (iResult == 0)
+-    m_fileSize = tmpBuffer.st_size;
++    m_fileSize.store(tmpBuffer.st_size, std::memory_order_relaxed);
+   CUtil::StatToStat64(buffer, &tmpBuffer);
+   return iResult;
+ }
+@@ -985,12 +981,19 @@ int CSMBFile::Truncate(int64_t size)
+   return 0;
+ }
+ 
++void CSMBFile::ForgetFileLocked()
++{
++  m_fd = -1;
++  m_reopenEnabled = false;
++  m_reopenOnNextRead = false;
++  m_fileSize.store(-1, std::memory_order_relaxed);
++}
++
+ bool CSMBFile::CanAttemptRecoveryLocked()
+ {
+   if (!m_reopenEnabled || m_recoveryAttempts >= SMB_RECONNECT_BACKOFF.size())
+   {
+-    m_reopenEnabled = false;
+-    m_reopenOnNextRead = false;
++    ForgetFileLocked();
+     errno = m_lastRecoveryError != 0 ? m_lastRecoveryError : EIO;
+     return false;
+   }
+@@ -1041,8 +1044,6 @@ bool CSMBFile::ReopenAtPositionLocked(int64_t offset,
+   struct stat tmpBuffer = {};
+   errno = 0;
+   const bool fileSizeAvailable = m_fileOperations.FStat(newFd, &tmpBuffer) == 0;
+-  if (fileSizeAvailable)
+-    m_fileSize = tmpBuffer.st_size;
+ 
+   if (SeekFileExactly(m_fileOperations, newFd, offset, whence, resolvedPosition) !=
+       SeekStatus::SUCCESS)
+@@ -1054,6 +1055,8 @@ bool CSMBFile::ReopenAtPositionLocked(int64_t offset,
+   }
+ 
+   m_fd = newFd;
++  if (fileSizeAvailable)
++    m_fileSize.store(tmpBuffer.st_size, std::memory_order_relaxed);
+   return true;
+ }
+ 
+@@ -1105,10 +1108,7 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
+       const int reopenErrno = errno != 0 ? errno : EIO;
+       m_lastRecoveryError = reopenErrno;
+       if (!SMBFileRecovery::IsReconnectableReadError(reopenErrno))
+-      {
+-        m_reopenEnabled = false;
+-        m_reopenOnNextRead = false;
+-      }
++        ForgetFileLocked();
+       if (m_reopenInProgressGeneration == reopenGeneration)
+         m_reopenInProgressGeneration = 0;
+       errno = reopenErrno;
+@@ -1152,7 +1152,8 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
+ 
+   int readErrno = errno;
+   const bool unexpectedEof =
+-      bytesRead == 0 && !SMBFileRecovery::IsValidEof(failedReadOffset, m_fileSize);
++      bytesRead == 0 &&
++      !SMBFileRecovery::IsValidEof(failedReadOffset, m_fileSize.load(std::memory_order_relaxed));
+   if (!m_reopenEnabled || (!unexpectedEof && !SMBFileRecovery::IsReconnectableReadError(readErrno)))
+   {
+     if (bytesRead == 0 && !unexpectedEof)
+@@ -1259,7 +1260,8 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
+       return bytesRead;
+     }
+ 
+-    if (bytesRead == 0 && SMBFileRecovery::IsValidEof(failedReadOffset, m_fileSize))
++    if (bytesRead == 0 &&
++        SMBFileRecovery::IsValidEof(failedReadOffset, m_fileSize.load(std::memory_order_relaxed)))
+     {
+       m_reopenOnNextRead = false;
+       m_reopenInProgressGeneration = 0;
+@@ -1290,9 +1292,7 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
+     errno = ECANCELED;
+     return -1;
+   }
+-  m_fd = -1;
+-  m_reopenEnabled = false;
+-  m_reopenOnNextRead = false;
++  ForgetFileLocked();
+   if (m_reopenInProgressGeneration == recoveryGeneration)
+     m_reopenInProgressGeneration = 0;
+   m_lastRecoveryError = finalErrno;
+@@ -1350,7 +1350,7 @@ int64_t CSMBFile::Seek(int64_t iFilePosition, int iWhence)
+       {
+         struct stat tmpBuffer = {};
+         if (m_fileOperations.FStat(m_fd, &tmpBuffer) == 0)
+-          m_fileSize = tmpBuffer.st_size;
++          m_fileSize.store(tmpBuffer.st_size, std::memory_order_relaxed);
+       }
+       m_readPosition = target;
+       ++m_positionGeneration;
+@@ -1363,9 +1363,7 @@ int64_t CSMBFile::Seek(int64_t iFilePosition, int iWhence)
+         !SMBFileRecovery::IsReconnectableReadError(seekErrno))
+     {
+       const int failedFd = m_fd;
+-      m_fd = -1;
+-      m_reopenEnabled = false;
+-      m_reopenOnNextRead = false;
++      ForgetFileLocked();
+       m_reopenInProgressGeneration = 0;
+       m_lastRecoveryError = seekErrno;
+       ++m_positionGeneration;
+@@ -1445,16 +1443,10 @@ int64_t CSMBFile::Seek(int64_t iFilePosition, int iWhence)
+     finalErrno = errno != 0 ? errno : EIO;
+     m_lastRecoveryError = finalErrno;
+     if (!SMBFileRecovery::IsReconnectableReadError(finalErrno))
+-    {
+-      m_reopenEnabled = false;
+-      m_reopenOnNextRead = false;
+       break;
+-    }
+   }
+ 
+-  m_fd = -1;
+-  m_reopenEnabled = false;
+-  m_reopenOnNextRead = false;
++  ForgetFileLocked();
+   if (m_reopenInProgressGeneration == seekGeneration)
+     m_reopenInProgressGeneration = 0;
+   m_lastRecoveryError = finalErrno;
+@@ -1469,9 +1461,7 @@ void CSMBFile::Close()
+   std::unique_lock lock(m_fileOperations.GetCriticalSection());
+ 
+   const int fd = m_fd;
+-  m_fd = -1;
+-  m_reopenEnabled = false;
+-  m_reopenOnNextRead = false;
++  ForgetFileLocked();
+   m_reopenInProgressGeneration = 0;
+   m_readPosition = 0;
+   ++m_positionGeneration;
+@@ -1529,8 +1519,6 @@ bool CSMBFile::Rename(const CURL& url, const CURL& urlnew)
+ 
+ bool CSMBFile::OpenForWrite(const CURL& url, bool bOverWrite)
+ {
+-  m_fileSize = 0;
+-
+   Close();
+ 
+   // we can't open files like smb://file.f or smb://server/file.f
+@@ -1563,7 +1551,7 @@ bool CSMBFile::OpenForWrite(const CURL& url, bool bOverWrite)
+     return false;
+   }
+ 
+-  // We've successfully opened the file!
++  m_fileSize.store(0, std::memory_order_relaxed);
+   return true;
+ }
+ 
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.h b/xbmc/platform/posix/filesystem/SMBFile.h
+index 9e54cb627775e48f3052afc2311a975969898288..1ac17d92f6133379e2311525277fe1065b72ef66 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.h
++++ b/xbmc/platform/posix/filesystem/SMBFile.h
+@@ -149,11 +149,11 @@ protected:
+   CURL m_url;
+   bool IsValidFile(const std::string& strFileName);
+   std::string GetAuthenticatedPath(const CURL &url);
+-  int64_t m_fileSize;
+   int m_fd;
+   bool m_allowRetry;
+ 
+ private:
++  void ForgetFileLocked();
+   bool CanAttemptRecoveryLocked();
+   bool BeginRecoveryAttemptLocked();
+   void ResetRecoveryStateLocked();
+@@ -163,6 +163,9 @@ private:
+                               int64_t& resolvedPosition);
+ 
+   SMBFileRecovery::ISMBFileOperations& m_fileOperations;
++  // The cache asks for the length before each read or seek. Publish only the
++  // length, including -1 for a closed file. The descriptor stays under the SMB lock.
++  std::atomic<int64_t> m_fileSize{-1};
+   bool m_reopenEnabled{false};
+   bool m_reopenOnNextRead{false};
+   int64_t m_readPosition{0};
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp b/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp
+index 404fe9b4539444230fb20c68545c8210d27ba6ac..72f9be2941658cb43f779ebfb547882ddbba2843 100644
+--- a/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp
+@@ -258,6 +258,133 @@ protected:
+ };
+ } // namespace
+ 
++TEST_F(TestSMBFileRecovery, CachedLengthDoesNotAcquireTheSharedSMBLock)
++{
++  class CCountingOperations final : public CFakeSMBFileOperations
++  {
++  public:
++    CCriticalSection& GetCriticalSection() override
++    {
++      ++lockRequests;
++      return CFakeSMBFileOperations::GetCriticalSection();
++    }
++    unsigned int lockRequests{0};
++  };
++
++  CCountingOperations operations;
++  TestSMBFile file{operations};
++  ASSERT_TRUE(file.Open(CURL{"smb://127.0.0.1/share/movie.mkv"}));
++  const auto requests = operations.lockRequests;
++  EXPECT_EQ(4096, file.GetLength());
++  EXPECT_EQ(requests, operations.lockRequests);
++
++  std::array<std::byte, 8> buffer{};
++  EXPECT_EQ(8, file.Read(buffer.data(), buffer.size()));
++  EXPECT_GT(operations.lockRequests, requests);
++}
++
++TEST_F(TestSMBFileRecovery, LengthTracksOpenStatCloseAndFailedOpen)
++{
++  CFakeSMBFileOperations operations;
++  TestSMBFile file{operations};
++  const CURL url{"smb://127.0.0.1/share/movie.mkv"};
++  EXPECT_EQ(-1, file.GetLength());
++  operations.SetFileSize(0);
++  ASSERT_TRUE(file.Open(url));
++  EXPECT_EQ(0, file.GetLength());
++  constexpr int64_t updatedSize = (int64_t{1} << 34) + 1;
++  operations.SetFileSize(updatedSize);
++  struct __stat64 info{};
++  ASSERT_EQ(0, file.Stat(&info));
++  EXPECT_EQ(updatedSize, file.GetLength());
++  file.Close();
++  EXPECT_EQ(-1, file.GetLength());
++
++  operations.FailNextAbsoluteSeek(EIO);
++  ASSERT_FALSE(file.Open(url));
++  EXPECT_EQ(-1, file.GetLength());
++  ASSERT_TRUE(file.OpenForWrite(url, true));
++  EXPECT_EQ(0, file.GetLength());
++  operations.FailNextOpen(EACCES);
++  ASSERT_FALSE(file.OpenForWrite(url, false));
++  EXPECT_EQ(-1, file.GetLength());
++}
++
++TEST_F(TestSMBFileRecovery, PendingReopenKeepsLengthUntilSuccessOrTerminalError)
++{
++  CFakeSMBFileOperations operations;
++  TestSMBFile file{operations};
++  ASSERT_TRUE(file.Open(CURL{"smb://127.0.0.1/share/movie.mkv"}));
++  bool retry = false;
++  ASSERT_EQ(0, file.IoControl(IOControl::SET_RETRY, &retry));
++  std::array<std::byte, 8> buffer{};
++  operations.FailNextRead(ECONNRESET);
++  ASSERT_EQ(-1, file.Read(buffer.data(), buffer.size()));
++  EXPECT_EQ(4096, file.GetLength());
++  operations.FailNextOpen(ETIMEDOUT);
++  ASSERT_EQ(-1, file.Read(buffer.data(), buffer.size()));
++  EXPECT_EQ(4096, file.GetLength());
++  operations.SetFileSize(2048);
++  ASSERT_EQ(8, file.Read(buffer.data(), buffer.size()));
++  EXPECT_EQ(2048, file.GetLength());
++  operations.FailNextRead(ECONNRESET);
++  ASSERT_EQ(-1, file.Read(buffer.data(), buffer.size()));
++  operations.FailNextOpen(EACCES);
++  ASSERT_EQ(-1, file.Read(buffer.data(), buffer.size()));
++  EXPECT_EQ(-1, file.GetLength());
++}
++
++TEST_F(TestSMBFileRecovery, FailedReopenSeekDoesNotPublishUnconfirmedSize)
++{
++  CFakeSMBFileOperations operations;
++  TestSMBFile file{operations};
++  ASSERT_TRUE(file.Open(CURL{"smb://127.0.0.1/share/movie.mkv"}));
++  ASSERT_EQ(3072, file.Seek(3072, SEEK_SET));
++  bool retry = false;
++  ASSERT_EQ(0, file.IoControl(IOControl::SET_RETRY, &retry));
++  std::array<std::byte, 8> buffer{};
++  operations.FailNextRead(ECONNRESET);
++  ASSERT_EQ(-1, file.Read(buffer.data(), buffer.size()));
++  operations.SetFileSize(2048);
++  operations.FailNextAbsoluteSeek(ETIMEDOUT);
++  EXPECT_EQ(-1, file.Read(buffer.data(), buffer.size()));
++  EXPECT_EQ(ETIMEDOUT, errno);
++  EXPECT_EQ(4096, file.GetLength());
++  operations.SetFileSize(8192);
++  ASSERT_EQ(8, file.Read(buffer.data(), buffer.size()));
++  EXPECT_EQ(8192, file.GetLength());
++  EXPECT_EQ(3080, file.GetPosition());
++}
++
++TEST_F(TestSMBFileRecovery, CloseDuringReopenDoesNotRestoreLength)
++{
++  using namespace std::chrono_literals;
++
++  CFakeSMBFileOperations operations;
++  TestSMBFile file{operations};
++  ASSERT_TRUE(file.Open(CURL{"smb://127.0.0.1/share/movie.mkv"}));
++  std::array<std::byte, 8> buffer{};
++  operations.PauseNextResolve();
++  operations.FailNextRead(ECONNRESET);
++  auto reader = std::async(std::launch::async,
++                           [&]()
++                           {
++                             const auto result = file.Read(buffer.data(), buffer.size());
++                             return std::pair{result, errno};
++                           });
++  const bool pending = operations.WaitForResolveEntry(5s);
++  EXPECT_EQ(4096, file.GetLength());
++  file.Close();
++  EXPECT_EQ(-1, file.GetLength());
++  operations.ResumeResolve();
++  ASSERT_TRUE(pending);
++  ASSERT_EQ(std::future_status::ready, reader.wait_for(5s));
++  const auto [result, error] = reader.get();
++  EXPECT_EQ(-1, result);
++  EXPECT_EQ(ECANCELED, error);
++  EXPECT_EQ(-1, file.GetLength());
++}
++
+ TEST_F(TestSMBFileRecovery, NormalSeekReturnsExactLowLevelPosition)
+ {
+   CFakeSMBFileOperations operations;
+@@ -334,6 +461,7 @@ TEST_F(TestSMBFileRecovery, FailedSeekEndValidationInvalidatesDescriptor)
+   EXPECT_EQ(-1, file.Seek(0, SEEK_END));
+   EXPECT_EQ(EACCES, errno);
+   EXPECT_EQ(-1, file.GetPosition());
++  EXPECT_EQ(-1, file.GetLength());
+ }
+ 
+ TEST_F(TestSMBFileRecovery, WritableRelativeSeekKeepsPhysicalCursorSemantics)
+@@ -420,6 +548,7 @@ TEST_F(TestSMBFileRecovery, WrongPositiveSeekResultIsFailure)
+   EXPECT_EQ(-1, file.Seek(2048, SEEK_SET));
+   EXPECT_EQ(EIO, errno);
+   EXPECT_EQ(-1, file.GetPosition());
++  EXPECT_EQ(-1, file.GetLength());
+ }
+ 
+ TEST_F(TestSMBFileRecovery, SeekRetriesReconnectableReopenFailure)
+@@ -597,6 +726,7 @@ TEST_F(TestSMBFileRecovery, FailedRecoveredSeekReturnsFailure)
+   EXPECT_EQ(-1, file.Seek(2048, SEEK_SET));
+   EXPECT_EQ(-1, file.GetPosition());
+   EXPECT_EQ(2, operations.OpenCount());
++  EXPECT_EQ(-1, file.GetLength());
+ }
+ 
+ TEST_F(TestSMBFileRecovery, FailedReconnectReturnsPromptly)
+@@ -668,6 +798,7 @@ TEST_F(TestSMBFileRecovery, DelegatedReadRecoveryIsBoundedWithoutProgress)
+     EXPECT_EQ(-1, file.Read(buffer.data(), buffer.size()));
+ 
+   EXPECT_EQ(4, operations.OpenCount());
++  EXPECT_EQ(-1, file.GetLength());
+ }
+ 
+ TEST_F(TestSMBFileRecovery, RecoveredSeeksDoNotRefreshRetryBudgetWithoutReadProgress)
+@@ -691,6 +822,7 @@ TEST_F(TestSMBFileRecovery, RecoveredSeeksDoNotRefreshRetryBudgetWithoutReadProg
+   ASSERT_EQ(-1, file.Read(buffer.data(), buffer.size()));
+   EXPECT_EQ(-1, file.Seek(0, SEEK_SET));
+   EXPECT_EQ(4, operations.OpenCount());
++  EXPECT_EQ(-1, file.GetLength());
+ }
+ 
+ TEST_F(TestSMBFileRecovery, ReconnectUsesRememberedCredentials)

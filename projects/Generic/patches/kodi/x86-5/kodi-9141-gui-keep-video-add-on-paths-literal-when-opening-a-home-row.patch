@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:14:52 +0000
+Subject: [PATCH] [GUI] Keep video add-on paths literal when opening a Home row
+
+A folder name can contain a dollar sign or an argument ending in a
+slash. Evaluating the path as a skin label or adding a trailing slash
+can send the user to a different section of the add-on.
+
+Keep the full folder path for More. Dispatch only the expected video
+window, player and picture commands for these items. Respect the
+configured selection action and leave other providers alone.
+
+Fixes: 2dde289fb8c7 ("[GUI] Isolate the lifetime of a selected video add-on row")
+---
+ .../listproviders/DirectoryProvider.cpp       | 34 +++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/guilib/listproviders/DirectoryProvider.cpp b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+index 484ce2b45517b79c34d14fe636dd5768df56dfc2..f17d326e1f7c66f2df0245766f27155208935371 100644
+--- a/xbmc/guilib/listproviders/DirectoryProvider.cpp
++++ b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+@@ -19,6 +19,7 @@
+ #include "filesystem/Directory.h"
+ #include "filesystem/PluginDirectory.h"
+ #include "interfaces/AnnouncementManager.h"
++#include "interfaces/builtins/Builtins.h"
+ #include "interfaces/IAnnouncer.h"
+ #include "jobs/JobManager.h"
+ #include "music/MusicFileItemClassify.h"
+@@ -332,6 +333,9 @@ public:
+         if (!m_target.empty())
+         {
+           CFileItem item(m_url, true);
++          // A plug-in route need not end in a slash. Keep the same path as the row.
++          if (m_videoRow)
++            item.SetPath(m_url);
+           item.SetLabel(
+               CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(22082)); // More...
+           item.SetArt("icon", "DefaultFolder.png");
+@@ -767,10 +771,26 @@ std::string CDirectoryProvider::GetTarget(const CFileItem& item) const
+   return target;
+ }
+ 
++namespace
++{
++// A row supplies data, not a skin label. GUI_MSG_EXECUTE would expand even
++// a quoted plug-in URL before the built-in receives its arguments.
++bool ExecuteVideoRowAction(const CExecString& exec, const std::shared_ptr<CFileItem>& item)
++{
++  const auto& action = exec.GetFunction();
++  if (action != "activatewindow" && action != "playmedia" && action != "showpicture")
++    return false;
++
++  CBuiltins::GetInstance().Execute(exec.GetExecString(), item);
++  return true;
++}
++} // namespace
++
+ bool CDirectoryProvider::OnClick(const std::shared_ptr<CGUIListItem>& item)
+ {
+   std::shared_ptr<CFileItem> targetItem{std::static_pointer_cast<CFileItem>(item)};
+ 
++  const bool literal = !m_videoFolder.empty() && targetItem->IsPlugin();
+   if (targetItem->IsFavourite())
+   {
+     targetItem = CServiceBroker::GetFavouritesService().ResolveFavourite(*targetItem);
+@@ -778,7 +798,7 @@ bool CDirectoryProvider::OnClick(const std::shared_ptr<CGUIListItem>& item)
+       return false;
+   }
+ 
+-  const CExecString exec{*targetItem, GetTarget(*targetItem)};
++  const CExecString exec{*targetItem, literal ? "videos" : GetTarget(*targetItem)};
+   const bool isPlayMedia{exec.GetFunction() == "playmedia"};
+ 
+   // video select action setting is for files only, except exec func is playmedia...
+@@ -793,6 +813,9 @@ bool CDirectoryProvider::OnClick(const std::shared_ptr<CGUIListItem>& item)
+       return true;
+   }
+ 
++  if (literal)
++    return ExecuteVideoRowAction(exec, targetItem);
++
+   // exec the execute string for the original (!) item
+   CFileItem fileItem{*std::static_pointer_cast<CFileItem>(item)};
+ 
+@@ -806,6 +829,7 @@ bool CDirectoryProvider::OnPlay(const std::shared_ptr<CGUIListItem>& item)
+ {
+   std::shared_ptr<CFileItem> targetItem{std::static_pointer_cast<CFileItem>(item)};
+ 
++  const bool literal = !m_videoFolder.empty() && targetItem->IsPlugin();
+   if (targetItem->IsFavourite())
+   {
+     targetItem = CServiceBroker::GetFavouritesService().ResolveFavourite(*targetItem);
+@@ -824,14 +848,20 @@ bool CDirectoryProvider::OnPlay(const std::shared_ptr<CGUIListItem>& item)
+ 
+   if (CPlayerUtils::IsItemPlayable(*targetItem))
+   {
+-    const CExecString exec{*targetItem, GetTarget(*targetItem)};
++    const CExecString exec{*targetItem, literal ? "videos" : GetTarget(*targetItem)};
+     if (exec.GetFunction() == "playmedia")
+     {
++      if (literal)
++        return ExecuteVideoRowAction(exec, targetItem);
++
+       // exec as is
+       return CGUIBuiltinsUtils::ExecuteAction(exec, targetItem);
+     }
+     else
+     {
++      if (literal)
++        return ExecuteVideoRowAction({"PlayMedia", *targetItem, ""}, targetItem);
++
+       // build a playmedia execute string for given target and exec this
+       return CGUIBuiltinsUtils::ExecutePlayMediaAskResume(targetItem);
+     }

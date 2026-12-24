@@ -1,0 +1,378 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:20:27 +0000
+Subject: [PATCH] [Hades][AudioEngine] Bound MAT padding and drain complete
+ bursts
+
+Account for TrueHD timing at each supported rate. Bound the padding
+queued for a discontinuity and pass complete periods to the receiver
+before releasing the packet that supplied them.
+---
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp |  1 +
+ xbmc/cores/AudioEngine/Utils/PackerMAT.cpp    | 60 +++++++++++++------
+ xbmc/cores/AudioEngine/Utils/PackerMAT.h      | 10 +++-
+ xbmc/cores/AudioEngine/Utils/TrueHDTimes.h    | 11 ++++
+ .../Audio/DVDAudioCodecPassthrough.cpp        | 57 ++++++++++++++----
+ .../Audio/DVDAudioCodecPassthrough.h          |  3 +
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  4 +-
+ 7 files changed, 113 insertions(+), 33 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+index 181ba70ae4c7fcc9b7f2f92f0248070b48a360a4..4b2c1028c3f9acbb150eb673f2c8b98ee0396edd 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+@@ -196,6 +196,7 @@ int CAEStreamParser::AddData(uint8_t* data,
+     m_finalCore = false;
+   bool buffered = size == 0 && m_bufferSize >= 8 && !m_skipBytes &&
+                   (m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3 ||
++                   m_expectedType == CAEStreamInfo::STREAM_TYPE_TRUEHD ||
+                    (m_expectedType != CAEStreamInfo::STREAM_TYPE_NULL && AllowsDTS()));
+   if (size == 0 && !buffered)
+   {
+diff --git a/xbmc/cores/AudioEngine/Utils/PackerMAT.cpp b/xbmc/cores/AudioEngine/Utils/PackerMAT.cpp
+index fcb9ee795aa2d6f80775bb3d6d32dc5f2a7ff152..9a120999f3624c872c00c17785e9d7a36cb5bf98 100644
+--- a/xbmc/cores/AudioEngine/Utils/PackerMAT.cpp
++++ b/xbmc/cores/AudioEngine/Utils/PackerMAT.cpp
+@@ -32,6 +32,8 @@ constexpr uint32_t FORMAT_MAJOR_SYNC = 0xf8726fba;
+ 
+ constexpr auto BURST_HEADER_SIZE = 8;
+ constexpr auto MAT_BUFFER_SIZE = 61440;
++// Five periods of 24 units, 100 ms at 48 kHz or 108.84 ms at 44.1 kHz.
++constexpr auto MAX_PADDING = 5 * MAT_BUFFER_SIZE;
+ constexpr auto MAT_BUFFER_LIMIT = MAT_BUFFER_SIZE - 24; // MAT end code size
+ constexpr auto MAT_POS_MIDDLE = 30708 + BURST_HEADER_SIZE; // middle point + IEC header in front
+ 
+@@ -155,11 +157,17 @@ CPackerMAT::CPackerMAT()
+ // case they'll be preceded by smaller frames to keep the average bitrate constant.
+ // A constant padding to 2560 bytes can work (this is how the ffmpeg spdifenc module works), however
+ // high-bitrate streams can overshoot this size and therefor require proper handling of dynamic padding.
+-bool CPackerMAT::PackTrueHD(const uint8_t* data, int size, int64_t unit)
++bool CPackerMAT::TryPackTrueHD(const uint8_t* data, int size, int64_t unit)
+ {
++  // Bound the queue to the bursts produced by one access unit. The caller
++  // can retry the same input without losing data or changing the timeline.
++  if (HasOutput())
++    return false;
++
++  m_restarted = false;
+   // discard too small packets (cannot be valid)
+   if (size < 10)
+-    return false;
++    return true;
+ 
+   const bool isMajorSync = (AV_RB32(data + 4) == FORMAT_MAJOR_SYNC);
+ 
+@@ -179,7 +187,7 @@ bool CPackerMAT::PackTrueHD(const uint8_t* data, int size, int64_t unit)
+   else if (!m_state.prevFrametimeValid)
+   {
+     // only start streaming on a major sync frame
+-    return false;
++    return true;
+   }
+ 
+   const uint16_t frameTime = AV_RB16(data + 2);
+@@ -196,7 +204,7 @@ bool CPackerMAT::PackTrueHD(const uint8_t* data, int size, int64_t unit)
+     if (m_state.outputTimingValid && (info.outputTiming != m_state.outputTiming))
+     {
+       CLog::Log(LOGDEBUG,
+-                "CPackerMAT::PackTrueHD: detected stream discontinuity "
++                "CPackerMAT::TryPackTrueHD: detected stream discontinuity "
+                 "(seamless branch), expected outputTiming={}, actual={}",
+                 m_state.outputTiming, info.outputTiming);
+ 
+@@ -225,7 +233,7 @@ bool CPackerMAT::PackTrueHD(const uint8_t* data, int size, int64_t unit)
+         m_state.padding +=
+             (m_state.nOutputTimeOffset - currentFrameOutputOffset) * (64 >> (m_state.ratebits & 7));
+ 
+-      CLog::Log(LOGDEBUG, "CPackerMAT::PackTrueHD: carrying forward {} padding (offset {} - {})",
++      CLog::Log(LOGDEBUG, "CPackerMAT::TryPackTrueHD: carrying forward {} padding (offset {} - {})",
+                 m_state.padding, m_state.nOutputTimeOffset, currentFrameOutputOffset);
+     }
+     m_state.outputTiming = info.outputTiming;
+@@ -245,19 +253,21 @@ bool CPackerMAT::PackTrueHD(const uint8_t* data, int size, int64_t unit)
+ 
+   m_state.padding += (spaceSize - m_state.prevMatFramesize);
+ 
+-  // Seek/corruption safety net: negative padding is expected (branch-point
+-  // carry-forward), but an unbounded large POSITIVE padding - e.g. a wild
+-  // frameTime jump on a hard seek or corrupt stream - would spin the
+-  // while(padding > 0) loop below emitting a huge number of MAT frames.
+-  if (m_state.padding > MAT_BUFFER_SIZE * 5)
++  // Keep the existing limit on the time spent filling a gap. A larger
++  // jump starts a new stream instead of generating bursts of padding.
++  if (m_state.padding > MAX_PADDING)
+   {
+-    CLog::Log(LOGINFO, "CPackerMAT::PackTrueHD: seek detected, re-initializing MAT packer state");
+-    m_state = {};
+-    m_state.init = true;
+-    m_buffer.clear();
+-    m_bufferCount = 0;
+-    m_bufferStart = {};
+-    return false;
++    CLog::Log(LOGINFO, "CPackerMAT::TryPackTrueHD: seek detected, re-initializing MAT packer state");
++    Reset();
++    m_restarted = true;
++    if (!isMajorSync)
++      return true;
++
++    // The current unit is already a new sync point. Waiting for the
++    // next one would discard the first audio after the jump.
++    m_state.ratebits = info.valid ? info.ratebits : (data[8] >> 4);
++    m_state.outputTiming = info.outputTimingPresent ? info.outputTiming : frameSamples;
++    m_state.outputTimingValid = info.outputTimingPresent;
+   }
+ 
+   // Record the offset of frame time to output time, used to size the padding
+@@ -335,8 +345,7 @@ bool CPackerMAT::PackTrueHD(const uint8_t* data, int size, int64_t unit)
+   m_state.prevMatFramesize = m_state.matFramesize;
+   m_state.matFramesize = 0;
+ 
+-  // return true if have MAT packet
+-  return !m_outputQueue.empty();
++  return true;
+ }
+ 
+ std::vector<uint8_t> CPackerMAT::GetOutputFrame(SFrameStart* start)
+@@ -352,8 +361,21 @@ std::vector<uint8_t> CPackerMAT::GetOutputFrame(SFrameStart* start)
+   return buffer;
+ }
+ 
++void CPackerMAT::Finish()
++{
++  if (GetCount() > FIRST_OFFSET)
++  {
++    // The final unit has no following header to time its padding.
++    // Keep every byte, including a unit split across two bursts.
++    FillDataBuffer(nullptr, MAT_BUFFER_SIZE - GetCount(), Type::PADDING);
++    FlushPacket();
++  }
++  m_state = {};
++}
++
+ void CPackerMAT::Reset()
+ {
++  m_restarted = false;
+   m_state = {};
+   m_buffer.clear();
+   m_bufferCount = 0;
+diff --git a/xbmc/cores/AudioEngine/Utils/PackerMAT.h b/xbmc/cores/AudioEngine/Utils/PackerMAT.h
+index 40f762b1f07662a5a7011c8c4c34f3b770ed5516..158d1304920ce50b79745565d817a83ebfc716e2 100644
+--- a/xbmc/cores/AudioEngine/Utils/PackerMAT.h
++++ b/xbmc/cores/AudioEngine/Utils/PackerMAT.h
+@@ -46,8 +46,15 @@ public:
+ 
+   /*!
+    * \param unit Hades: a number for the unit (SFrameStart)
++   * \return false only if this unit must be retried after reading the queued bursts
+    */
+-  bool PackTrueHD(const uint8_t* data, int size, int64_t unit = -1);
++  [[nodiscard]] bool TryPackTrueHD(const uint8_t* data, int size, int64_t unit = -1);
++  //! Read every complete burst before providing the next access unit.
++  bool HasOutput() const { return !m_outputQueue.empty(); }
++  //! A timing jump invalidated the preceding audio and its timestamps.
++  bool Restarted() const { return m_restarted; }
++  //! Pad a final burst only on an explicit end of input.
++  void Finish();
+   std::vector<uint8_t> GetOutputFrame(SFrameStart* start = nullptr);
+   //! \brief Hades: the next unit starts a stream, and nothing is kept of the one before
+   void Reset();
+@@ -95,6 +102,7 @@ private:
+ 
+   MATState m_state{};
+ 
++  bool m_restarted{false};
+   uint32_t m_bufferCount{0};
+   std::vector<uint8_t> m_buffer;
+   SFrameStart m_bufferStart;
+diff --git a/xbmc/cores/AudioEngine/Utils/TrueHDTimes.h b/xbmc/cores/AudioEngine/Utils/TrueHDTimes.h
+index 9c21ab4f22c1dadf749df4dcedf2740a05b67373..b78c7ef4d5029b3ffc0e079b5594456c5a496145 100644
+--- a/xbmc/cores/AudioEngine/Utils/TrueHDTimes.h
++++ b/xbmc/cores/AudioEngine/Utils/TrueHDTimes.h
+@@ -85,12 +85,23 @@ public:
+     m_units.push_back(unit);
+     if (m_units.size() > MAX_UNITS)
+     {
++      // A single packet can hold more units than the history window.
++      // Preserve its time only across a continuous run of parsed bytes.
++      if (m_units[0].time && m_units[1].follows && !m_units[1].time)
++        m_units[1].time = *m_units[0].time + m_units[0].seconds;
+       m_units.pop_front();
+       ++m_firstUnit;
+     }
+     return m_firstUnit + static_cast<int64_t>(m_units.size()) - 1;
+   }
+ 
++  //! The last unit starts a new run even if the byte offsets meet.
++  void BreakBeforeLastUnit()
++  {
++    if (!m_units.empty())
++      m_units.back().follows = false;
++  }
++
+   //! \brief The time of a unit, in seconds
+   std::optional<double> TimeOf(int64_t number) const
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+index c8ed7221423d55d2050c6f12cd6bf95d51f5626a..c3996109d80555fca77d9018f81958689a81b5cd 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+@@ -112,6 +112,7 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
+   m_trueHDTimes.Reset();
+   m_parsedBytes = 0;
+   m_dtsEnded = false;
++  m_matEnded = false;
+   if (m_packetTimes)
+     m_packetTimes->clear();
+   m_trueHDPts = DVD_NOPTS_VALUE;
+@@ -148,6 +149,8 @@ void CDVDAudioCodecPassthrough::EndOfStream()
+ {
+   if (m_isDTS)
+     m_dtsEnded = true;
++  else if (m_packerMAT)
++    m_matEnded = true;
+   else if (m_packetTimes)
+     m_parser.SetNextAC3(CAEStreamParser::NextAC3::INDEPENDENT);
+ }
+@@ -156,7 +159,9 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+ {
+   // A priority message may have interrupted GetData. Ask the player to
+   // retry after draining the old packet instead of overwriting its output.
+-  if (m_packetTimes && packet.pData && (m_dataSize || m_backlogSize))
++  if ((m_packetTimes || m_packerMAT) && packet.pData && (m_dataSize || m_backlogSize))
++    return false;
++  if (m_packerMAT && (m_packerMAT->HasOutput() || (packet.pData && m_matEnded)))
+     return false;
+ 
+   if (m_backlogSize)
+@@ -239,7 +244,8 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+     m_backlogSize += iSize;
+   }
+ 
+-  if (m_packetTimes && !pData && !m_dataSize && !m_backlogSize && m_parser.GetBufferSize() >= 8)
++  if ((m_packetTimes || m_packerMAT) && !pData && !m_dataSize && !m_backlogSize &&
++      m_parser.GetBufferSize() >= 8)
+   {
+     // The remaining bytes of a large packet must precede the end marker.
+     if (m_dtsEnded)
+@@ -312,14 +318,15 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+     }
+     else // IEC
+     {
+-      if (m_packerMAT->PackTrueHD(m_buffer, m_dataSize, unit))
++      if (!m_packerMAT->TryPackTrueHD(m_buffer, m_dataSize, unit))
++        return false;
++      if (m_packerMAT->Restarted())
+       {
+-        CPackerMAT::SFrameStart start;
+-        m_trueHDBuffer = m_packerMAT->GetOutputFrame(&start);
+-        m_dataSize = TRUEHD_BUF_SIZE;
+-        const double before = static_cast<double>(start.offset) - CPackerMAT::FIRST_OFFSET;
+-        SetTrueHDPts(start.unit, before / CPackerMAT::UNIT_BYTES * unitSeconds, frameSeconds);
++        m_trueHDTimes.BreakBeforeLastUnit();
++        m_trueHDPts = DVD_NOPTS_VALUE;
+       }
++      if (m_packerMAT->HasOutput())
++        TakeMATFrame();
+       else
+         m_dataSize = 0;
+     }
+@@ -328,6 +335,17 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+   return true;
+ }
+ 
++void CDVDAudioCodecPassthrough::TakeMATFrame()
++{
++  CPackerMAT::SFrameStart start;
++  m_trueHDBuffer = m_packerMAT->GetOutputFrame(&start);
++  m_dataSize = TRUEHD_BUF_SIZE;
++  m_format.m_streamInfo.m_frameSize = m_dataSize;
++  const double unitSeconds = AE::CTrueHDTimes::UnitSeconds(m_format.m_streamInfo.m_sampleRate);
++  const double before = static_cast<double>(start.offset) - CPackerMAT::FIRST_OFFSET;
++  SetTrueHDPts(start.unit, before / CPackerMAT::UNIT_BYTES * unitSeconds, 24 * unitSeconds);
++}
++
+ void CDVDAudioCodecPassthrough::JoinEAC3()
+ {
+   // Hades: each part of a burst went on as a packet of the whole burst (32 ms at 48 kHz), to be
+@@ -518,19 +536,33 @@ void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)
+ 
+ int CDVDAudioCodecPassthrough::GetData(uint8_t** dst)
+ {
+-  // Several complete units can arrive in one packet. A burst of short
+-  // frames may need more than one of them before there is output.
++  // Drain complete MAT bursts before parsing more input. A packet may
++  // contain many units and a single unit can complete several bursts.
++  if (!m_dataSize && m_packerMAT && m_packerMAT->HasOutput())
++    TakeMATFrame();
++  const bool drain = m_packetTimes || m_packerMAT;
+   while (!m_dataSize)
+   {
+     const auto held = m_parser.GetBufferSize();
+     const auto backlog = m_backlogSize;
+-    if (m_packetTimes && !backlog && held < 8)
++    if (drain && !backlog && held < 8)
+       break;
+     AddData(DemuxPacket());
+-    if (!m_packetTimes || (m_backlogSize >= backlog && m_parser.GetBufferSize() >= held))
++    if (!drain || (m_backlogSize >= backlog && m_parser.GetBufferSize() >= held))
+       break;
+   }
+ 
++  if (!m_dataSize && m_matEnded)
++  {
++    m_matEnded = false;
++    m_packerMAT->Finish();
++    if (m_packerMAT->HasOutput())
++      TakeMATFrame();
++    // A partial unit at the end cannot belong to the next stream.
++    m_parser.Reset();
++    m_trueHDTimes.Reset();
++    m_parsedBytes = 0;
++  }
+   if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+     *dst = m_trueHDBuffer.data();
+   else
+@@ -556,6 +588,7 @@ void CDVDAudioCodecPassthrough::Reset()
+   m_trueHDTimes.Reset();
+   m_parsedBytes = 0;
+   m_dtsEnded = false;
++  m_matEnded = false;
+   if (m_packetTimes)
+     m_packetTimes->clear();
+   m_trueHDPts = DVD_NOPTS_VALUE;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+index 63ee5feef6e4bd506263b051fb8f3d5de29ab13a..8ffeb075a384391a71d0692e6a9ef8d1a7983b46 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+@@ -48,6 +48,8 @@ private:
+   //! Hades: room for size bytes not taken by the parser, false (and the buffer as it was) if none
+   bool ReserveBacklog(std::size_t size);
+   unsigned int PackTrueHD();
++  //! Take one complete MAT burst, preserving its own start and time.
++  void TakeMATFrame();
+   //! Hades: the time of what comes out: that of this unit, less this much
+   void SetTrueHDPts(int64_t unit, double secondsBefore, double frameSeconds);
+   //! Hades: an E-AC-3 frame of fewer than six blocks goes on in a burst of six (EAC3Burst.h)
+@@ -80,6 +82,7 @@ private:
+ 
+   // TrueHD specifics
+   std::unique_ptr<CPackerMAT> m_packerMAT;
++  bool m_matEnded{false};
+   std::vector<uint8_t> m_trueHDBuffer;
+   unsigned int m_trueHDoffset = 0;
+   unsigned int m_trueHDframes = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index d17e35f73042f90377031f37da3914469af6e0f7..f5cb54c62007c9cc07af4a0c827464163aee9b72 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -667,7 +667,9 @@ void CVideoPlayerAudio::Process()
+     else if (pMsg->IsType(CDVDMsg::GENERAL_EOF))
+     {
+       CLog::Log(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_EOF");
+-      if (eac3 || (m_pAudioCodec && m_streaminfo.codec == AV_CODEC_ID_DTS &&
++      if (eac3 || (m_pAudioCodec &&
++                   (m_streaminfo.codec == AV_CODEC_ID_DTS ||
++                    m_streaminfo.codec == AV_CODEC_ID_TRUEHD) &&
+                    m_pAudioCodec->NeedPassthrough()))
+       {
+         m_pAudioCodec->EndOfStream();

@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:51:13 +0000
+Subject: [PATCH] [PAPlayer] Match percentage seeks to the initial song
+ position
+
+Multiplying a percentage by 0.01f first can change the requested
+millisecond even on a short song. Use the same conversion as on
+open and keep the track stable until the seek is queued.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 44f10bedabb08ba0f4cd03f107dc6e39b0563c28..f24a547238759084d9f8c384b59973e94940a66b 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -1321,9 +1321,12 @@ void PAPlayer::SeekTime(int64_t iTime /*=0*/)
+ 
+ void PAPlayer::SeekPercentage(float fPercent /*=0*/)
+ {
+-  if (fPercent < 0.0f  ) fPercent = 0.0f;
+-  if (fPercent > 100.0f) fPercent = 100.0f;
+-  SeekTime((int64_t)(fPercent * 0.01f * (float)GetTotalTime64()));
++  if (std::isnan(fPercent))
++    return;
++
++  // Keep the same track through the jump. Scale before dividing, as on open.
++  std::unique_lock lock(m_streamsLock);
++  SeekTime(AudioTime::CuePosition(0, GetTotalTime64(), std::clamp(fPercent, 0.0f, 100.0f)));
+ }
+ 
+ void PAPlayer::UpdateGUIData(StreamInfo* si, bool sameStream)

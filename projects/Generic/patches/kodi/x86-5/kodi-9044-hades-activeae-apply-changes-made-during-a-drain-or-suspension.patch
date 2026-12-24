@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:17:46 +0000
+Subject: [PATCH] [Hades][ActiveAE] Apply changes made during a drain or
+ suspension
+
+An output change can arrive while the engine cannot reopen the sink.
+Remember to reload the latest settings when that transition completes.
+Keep the existing device change and error recovery paths.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 51 ++++++++++++++++---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  3 ++
+ 2 files changed, 47 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 40244938e8c38970c32a1059ca3f1c550f601158..1670b3f92d1cadfe19225594094fb93d6f8f0416 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -991,6 +991,11 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+       {
+         switch (signal)
+         {
++          case CActiveAEControlProtocol::RECONFIGURE:
++            // Keep draining in the old format. Read the latest settings once, before committing
++            // to a new output, even if several more notifications arrive during this drain.
++            m_reloadSettings = true;
++            return;
+           case CActiveAEControlProtocol::DEVICECHANGE:
+           case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+           case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
+@@ -1016,6 +1021,8 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           // (Hades: a resampler that did not open drains nothing, and waiting for it was for good)
+           if (ResamplerFailed())
+           {
++            // The retry reads the latest settings.
++            m_reloadSettings = false;
+             m_state = AE_TOP_ERROR;
+             m_extTimeout = 500ms;
+             m_extDeferData = false;
+@@ -1034,6 +1041,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             m_extTimeout = 100ms;
+             return;
+           }
++          if (m_reloadSettings && !m_extError)
++            ApplyOutputSettings();
++          m_reloadSettings = false;
+           if (NeedReconfigureSink())
+             DrainSink();
+ 
+@@ -1072,15 +1082,10 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             streaming = false;
+             m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMING, &streaming, sizeof(bool));
+           }
+-          LoadSettings();
+-          m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETNOISETYPE, &m_settings.streamNoise, sizeof(bool));
+-          m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETSILENCETIMEOUT,
+-                                              &m_settings.silenceTimeoutMinutes, sizeof(int));
+-          m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETWAKERECEIVER,
+-                                              &m_settings.wakeReceiver, sizeof(bool)); // (Hades)
+-          ChangeResamplers();
++          ApplyOutputSettings();
+           if (!NeedReconfigureBuffers() && !NeedReconfigureSink())
+             return;
++          m_reloadSettings = false;
+           m_state = AE_TOP_RECONFIGURING;
+           m_extTimeout = 0ms;
+           // don't accept any data until we are reconfigured
+@@ -1088,6 +1093,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           return;
+         }
+         case CActiveAEControlProtocol::SUSPEND:
++          m_reloadSettings = false;
+           UnconfigureSink();
+           m_stats.SetSuspended(true);
+           m_state = AE_TOP_CONFIGURED_SUSPEND;
+@@ -1097,6 +1103,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         case CActiveAEControlProtocol::DISPLAYLOST:
+           if (m_sink.GetDeviceType(m_mode == MODE_PCM ? m_settings.device : m_settings.passthroughdevice) == AE_DEVTYPE_HDMI)
+           {
++            m_reloadSettings = false;
+             UnconfigureSink();
+             m_stats.SetSuspended(true);
+             m_state = AE_TOP_CONFIGURED_SUSPEND;
+@@ -1364,6 +1371,11 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             LoadSettings();
+             ValidateOutputDevices(false);
+           }
++          else if (m_reloadSettings)
++          {
++            LoadSettings();
++          }
++          m_reloadSettings = false;
+           m_extSuspendedChanges.Reset();
+           Configure();
+           if (!displayReset)
+@@ -1381,6 +1393,19 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           m_stats.SetSuspended(false);
+           m_extDeferData = false;
+           return;
++        case CActiveAEControlProtocol::DISPLAYLOST:
++          // The output is already suspended. Keep settings and device changes
++          // accumulated since the first notification.
++          msg->Reply(CActiveAEControlProtocol::ACC);
++          return;
++        case CActiveAEControlProtocol::SUSPEND:
++          m_extSuspended = true;
++          return;
++        case CActiveAEControlProtocol::RECONFIGURE:
++          // Do not reopen the HDMI output before the display is back (or the
++          // application resumes). The new settings will be read at that point.
++          m_reloadSettings = true;
++          return;
+         case CActiveAEControlProtocol::DEVICECHANGE:
+         case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+         case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
+@@ -5139,6 +5164,18 @@ bool CActiveAE::KeptOnByUser(const std::string& device,
+   return kept.has_value();
+ }
+ 
++void CActiveAE::ApplyOutputSettings()
++{
++  LoadSettings();
++  m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETNOISETYPE, &m_settings.streamNoise,
++                                      sizeof(bool));
++  m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETSILENCETIMEOUT,
++                                      &m_settings.silenceTimeoutMinutes, sizeof(int));
++  m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETWAKERECEIVER,
++                                      &m_settings.wakeReceiver, sizeof(bool));
++  ChangeResamplers();
++}
++
+ void CActiveAE::LoadSettings()
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index a77d0fc11ead06e61cc8a37d62d444dd65f80551..0967d6da4480748e260e65327da882e4b8549638 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -400,6 +400,7 @@ protected:
+   void UnconfigureSink();
+   void Dispose();
+   void LoadSettings();
++  void ApplyOutputSettings();
+   //! Hades: for each device setting that the user has not chosen (INTERNAL::ChosenByUser()), the
+   //! output of the display that Kodi uses, put in the setting when there is one; logged when what
+   //! is found changes
+@@ -649,6 +650,8 @@ protected:
+   CTimer m_extDeviceChangeTimer{[this] { DeviceChangeWakeUp(); }};
+   //! Hades: the device change events that came while the engine drained to reconfigure
+   INTERNAL::CKeptDeviceChanges m_extReconfigureDeviceChanges;
++  //! Settings changed while the engine was draining or its output was suspended.
++  bool m_reloadSettings{false};
+   bool m_extSuspended = false;
+   bool m_isWinSysReg = false;
+ 

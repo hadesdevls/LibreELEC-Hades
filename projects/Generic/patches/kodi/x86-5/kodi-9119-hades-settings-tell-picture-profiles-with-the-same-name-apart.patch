@@ -1,0 +1,330 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:00:41 +0000
+Subject: [PATCH] [Hades][Settings] Tell picture profiles with the same name
+ apart
+
+The menu highlighted the last matching name, but playback used the
+first. Build the labels and choices from one snapshot and keep the
+selected rule with the film when the name is ambiguous. Identical
+rules need only one entry.
+
+Preserve the first match for choices stored by name. If the chosen
+variant is gone, use automatic selection instead of applying another
+rule with the same name.
+
+Fixes: 05b9feb97d8d ("[Hades][Settings] Picture profiles: choose the profile of a film by hand")
+---
+ xbmc/cores/VideoPlayer/FilmChoiceFile.h       |  2 +-
+ xbmc/settings/HadesProfiles.h                 | 67 ++++++++++++++++---
+ xbmc/settings/HadesProfilesKodi.cpp           | 18 +++--
+ xbmc/settings/HadesProfilesKodi.h             |  4 +-
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp | 44 ++++++------
+ xbmc/video/dialogs/GUIDialogVideoSettings.h   | 11 +--
+ 6 files changed, 99 insertions(+), 47 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/FilmChoiceFile.h b/xbmc/cores/VideoPlayer/FilmChoiceFile.h
+index e8e248bd1ae869769f2decf4a1a35a223f078888..8675cd2937512e3d7cf13a1b28bd4e517184e82c 100644
+--- a/xbmc/cores/VideoPlayer/FilmChoiceFile.h
++++ b/xbmc/cores/VideoPlayer/FilmChoiceFile.h
+@@ -85,7 +85,7 @@ private:
+     if (!XFILE::CFile::Exists(m_path, false))
+       return true;
+ 
+-    // The larger list holds at most 1,000 entries of about 190 bytes each. Check the size before
++    // The larger list holds at most 1,000 entries of at most 252 bytes each. Check the size before
+     // allocating. A failed open or short read must never count as a new, empty list.
+     XFILE::CFile file;
+     if (!file.Open(m_path))
+diff --git a/xbmc/settings/HadesProfiles.h b/xbmc/settings/HadesProfiles.h
+index d7ea95a7e291cc6da6ffc6318e92f126e1ee4c0f..cefcdf2a458ca2f8668f37451391ff76860dc186 100644
+--- a/xbmc/settings/HadesProfiles.h
++++ b/xbmc/settings/HadesProfiles.h
+@@ -944,7 +944,12 @@ struct Chosen
+ {
+   bool none = false; //!< no profile
+   std::string name; //!< else the profile of this name
+-  bool operator==(const Chosen& other) const { return none == other.none && name == other.name; }
++  std::string variant{}; //!< only when different profiles share this name
++
++  bool operator==(const Chosen& other) const
++  {
++    return none == other.none && name == other.name && variant == other.variant;
++  }
+ };
+ 
+ /*!
+@@ -952,18 +957,21 @@ struct Chosen
+  *        (this video)"), or nothing where it is to be chosen by the conditions of the profiles; and why
+  *        not, where the profile chosen is no longer there
+  * A profile is kept by its name, not its place: moved in the list, it is still the one chosen; renamed
+- * or removed, the video is decided by the conditions again.
++ * or removed, the video is decided by the conditions again. A name alone keeps its original first
++ * match. For an explicit choice between namesakes, require the same profile even after reordering.
+  */
+ inline int ForcedOf(const std::optional<Chosen>& chosen,
+                     const std::vector<Profile>& profiles,
+-                    std::string* why = nullptr)
++                    std::string* why = nullptr,
++                    std::string (*variantOf)(const Profile&) = nullptr)
+ {
+   if (!chosen)
+     return -1;
+   if (chosen->none)
+     return NO_PROFILE;
+   for (size_t i = 0; i < profiles.size(); ++i)
+-    if (profiles[i].name == chosen->name)
++    if (profiles[i].name == chosen->name &&
++        (chosen->variant.empty() || (variantOf && variantOf(profiles[i]) == chosen->variant)))
+       return static_cast<int>(i);
+   if (why)
+     *why = "the profile chosen for it by hand, \"" + chosen->name +
+@@ -971,13 +979,42 @@ inline int ForcedOf(const std::optional<Chosen>& chosen,
+   return -1;
+ }
+ 
++//! Build the list and its selection together. Repeated copies of one rule have one menu entry.
++inline std::vector<Chosen> ManualChoices(const std::vector<Profile>& profiles,
++                                         const std::optional<Chosen>& chosen,
++                                         std::string (*variantOf)(const Profile&),
++                                         int& current)
++{
++  const int forced = ForcedOf(chosen, profiles, nullptr, variantOf);
++  current = forced == NO_PROFILE ? NO_PROFILE : -1;
++  std::vector<Chosen> choices;
++  choices.reserve(profiles.size());
++  for (size_t i = 0; i < profiles.size(); ++i)
++  {
++    const Profile& p = profiles[i];
++    Chosen option{false, p.name};
++    if (std::count_if(profiles.begin(), profiles.end(),
++                      [&p](const Profile& other) { return p.name == other.name; }) > 1)
++    {
++      option.variant = variantOf(p);
++      if (std::find(choices.begin(), choices.end(), option) != choices.end())
++        continue;
++    }
++    if (forced == static_cast<int>(i))
++      current = static_cast<int>(choices.size());
++    choices.push_back(std::move(option));
++  }
++  return choices;
++}
++
+ /*!
+  * \brief The profiles chosen by hand for films, kept from one playback of a film to the next, as the
+  *        output chosen for it (DVOutputMemory.h)
+  * A film is named by a key, the SHA-256 of its path (or of what it is, for a film that keeps its
+  * settings by what it is) in hexadecimal: the paths, which name films, are written nowhere. One line
+  * per film, the most recent first: "<key> -" for no profile, "<key> =<name>" for the profile of that
+- * name, written as in the text of the profiles (DETAIL::Encode(), one way only). What is not such a
++ * name, or "<key> @<variant>=<name>" to distinguish namesakes. The variant is the 64 lowercase hex
++ * digits of the digest of the serialized profile. Names use DETAIL::Encode(). What is not such a
+  * line, and a key that comes again, is left out; past LIMIT films the oldest are forgotten.
+  */
+ class CChosenMemory
+@@ -1008,10 +1045,18 @@ public:
+       if (line.size() < 66 || line[64] != ' ')
+         continue;
+       const std::string_view key = line.substr(0, 64);
+-      const std::string_view what = line.substr(65);
++      std::string_view what = line.substr(65);
+       if (!ValidKey(key) || Find(key))
+         continue;
+       Chosen chosen;
++      if (what.size() > 66 && what.front() == '@' && what[65] == '=')
++      {
++        const auto variant = what.substr(1, 64);
++        if (!ValidKey(variant))
++          continue;
++        chosen.variant = variant;
++        what.remove_prefix(65);
++      }
+       if (what == "-")
+         chosen.none = true;
+       else if (what.size() > 1 && what[0] == '=')
+@@ -1032,7 +1077,12 @@ public:
+   {
+     std::string text;
+     for (const auto& [key, chosen] : m_entries)
+-      text += key + (chosen.none ? " -" : " =" + DETAIL::Encode(chosen.name)) + "\n";
++    {
++      text += key + " ";
++      if (!chosen.variant.empty())
++        text += "@" + chosen.variant;
++      text += chosen.none ? "-\n" : "=" + DETAIL::Encode(chosen.name) + "\n";
++    }
+     return text;
+   }
+ 
+@@ -1053,7 +1103,8 @@ public:
+    */
+   bool Keep(std::string_view key, const std::optional<Chosen>& chosen)
+   {
+-    if (!ValidKey(key) || (chosen && !chosen->none && !ValidName(chosen->name)))
++    if (!ValidKey(key) || (chosen && !chosen->none && !ValidName(chosen->name)) ||
++        (chosen && !chosen->variant.empty() && (chosen->none || !ValidKey(chosen->variant))))
+       return false;
+     if (chosen && !m_entries.empty() && m_entries.front().first == key &&
+         m_entries.front().second == *chosen)
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index be9a7b0797860fda54ec0d17eb5af4a65e19edc6..ecc4c473ebdf45024bfa4ee50f7656121ca11666 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -79,6 +79,13 @@ std::string ChosenText(const std::optional<Chosen>& chosen)
+                         : "the profile \"" + chosen->name + "\"";
+ }
+ 
++// Only namesakes need an identity beyond the name. Serialize this rule alone so changes to
++// the order, file format or contents of the other rules do not change what the viewer chose.
++std::string VariantOf(const Profile& profile)
++{
++  return KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, Serialize({profile}));
++}
++
+ std::shared_ptr<CSettings> SettingsNow()
+ {
+   const auto component = CServiceBroker::GetSettingsComponent();
+@@ -150,7 +157,7 @@ void DecideFor(unsigned int video, const Facts& facts)
+       generation = g_chosenGeneration;
+     }
+     std::string gone;
+-    const int forced = on ? ForcedOf(chosen, profiles, &gone) : -1;
++    const int forced = on ? ForcedOf(chosen, profiles, &gone, VariantOf) : -1;
+     if (!gone.empty())
+       CLog::Log(LOGINFO, "Picture profiles: {}", gone);
+     decision = std::make_shared<const Decision>(Decide(
+@@ -250,15 +257,12 @@ void ChooseForFile(const std::optional<Chosen>& chosen)
+     DecideFor(video, facts);
+ }
+ 
+-std::vector<std::string> NamesInUse()
++std::vector<Chosen> ChoicesInUse(int& current)
+ {
+-  std::vector<std::string> names;
+   const auto settings = SettingsNow();
+   if (!settings || !settings->GetSetting(SETTING_ON) || !settings->GetBool(SETTING_ON))
+-    return names;
+-  for (const Profile& p : Saved(*settings, nullptr))
+-    names.push_back(p.name);
+-  return names;
++    return {};
++  return ManualChoices(Saved(*settings, nullptr), ChosenForFile(), VariantOf, current);
+ }
+ 
+ std::shared_ptr<const Decision> DecisionOf(unsigned int video)
+diff --git a/xbmc/settings/HadesProfilesKodi.h b/xbmc/settings/HadesProfilesKodi.h
+index 83766980abd2b76728cc197e4ca9a3cdbd3ccda2..127b838e4e1106532b278ed66af95c84c2166382 100644
+--- a/xbmc/settings/HadesProfilesKodi.h
++++ b/xbmc/settings/HadesProfilesKodi.h
+@@ -58,8 +58,8 @@ std::optional<Chosen> ChosenForFile();
+  */
+ void ChooseForFile(const std::optional<Chosen>& chosen);
+ 
+-//! The names of the profiles kept, where they are used (the switch on); none otherwise
+-std::vector<std::string> NamesInUse();
++//! The choices in display order and the selected row. Empty when profiles are off.
++std::vector<Chosen> ChoicesInUse(int& current);
+ 
+ /*!
+  * \brief Decides the profile of a video and says it in kodi.log (the video thread, with the first picture
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index 7166bbd79c898feead8039909866795694719573..575e579be605873a438601e19327855dc014c3ea 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -669,33 +669,25 @@ void CGUIDialogVideoSettings::AddPictureProfile(const std::shared_ptr<CSettingGr
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+   if (!group || !appPlayer || !appPlayer->IsPlayingVideo())
+     return;
+-  m_pictureProfileNames = KODI::SETTINGS::PROFILES::NamesInUse();
+-  if (m_pictureProfileNames.empty())
++  m_pictureProfiles = KODI::SETTINGS::PROFILES::ChoicesInUse(m_pictureProfile);
++  if (m_pictureProfiles.empty())
+     return;
+-  const auto chosen = KODI::SETTINGS::PROFILES::ChosenForFile();
+-  m_pictureProfile = PROFILE_AUTOMATIC;
+-  if (chosen && chosen->none)
+-    m_pictureProfile = PROFILE_NONE;
+-  else if (chosen)
+-  {
+-    for (size_t i = 0; i < m_pictureProfileNames.size(); ++i)
+-      if (m_pictureProfileNames[i] == chosen->name)
+-        m_pictureProfile = static_cast<int>(i);
+-  }
+-  AddList(group, SETTING_VIDEO_HADES_PICTURE_PROFILE, 60800, SettingLevel::Basic, m_pictureProfile,
+-          PictureProfileFiller, 60800);
+-}
+ 
+-void CGUIDialogVideoSettings::PictureProfileFiller(const std::shared_ptr<const CSetting>& /*setting*/,
+-                                                   std::vector<IntegerSettingOption>& list,
+-                                                   int& /*current*/)
+-{
+-  // (the strings of Hades are translated in Estuary: CGUIUtils::GetHadesString())
++  // Keep the labels and the values on the same snapshot while the dialog is open.
++  IntegerSettingOptions list;
+   list.emplace_back(CGUIUtils::GetHadesString(60801, 60801), PROFILE_AUTOMATIC);
+-  const std::vector<std::string> names = KODI::SETTINGS::PROFILES::NamesInUse();
+-  for (size_t i = 0; i < names.size(); ++i)
+-    list.emplace_back(names[i], static_cast<int>(i));
++  // Number all entries together so a name like "2. Night" cannot imitate another row.
++  const bool number = std::any_of(m_pictureProfiles.begin(), m_pictureProfiles.end(),
++                                  [](const auto& item) { return !item.variant.empty(); });
++  for (size_t i = 0; i < m_pictureProfiles.size(); ++i)
++  {
++    const auto& choice = m_pictureProfiles[i];
++    const auto label = number ? std::to_string(i + 1) + ". " + choice.name : choice.name;
++    list.emplace_back(label, static_cast<int>(i));
++  }
+   list.emplace_back(CGUIUtils::GetHadesString(60802, 60802), PROFILE_NONE);
++  AddList(group, SETTING_VIDEO_HADES_PICTURE_PROFILE, 60800, SettingLevel::Basic, m_pictureProfile,
++          list, 60800);
+ }
+ 
+ void CGUIDialogVideoSettings::ChoosePictureProfile(int value)
+@@ -704,8 +696,10 @@ void CGUIDialogVideoSettings::ChoosePictureProfile(int value)
+   std::optional<Chosen> chosen;
+   if (value == PROFILE_NONE)
+     chosen = Chosen{true, {}};
+-  else if (value >= 0 && static_cast<size_t>(value) < m_pictureProfileNames.size())
+-    chosen = Chosen{false, m_pictureProfileNames[static_cast<size_t>(value)]};
++  else if (value >= 0 && static_cast<size_t>(value) < m_pictureProfiles.size())
++    chosen = m_pictureProfiles[static_cast<size_t>(value)];
++  else if (value != PROFILE_AUTOMATIC)
++    return;
+   m_pictureProfile = value;
+   // kept for the file, and the video that plays decided again with it: what is read for each picture
+   // takes it from the next one, and what native Dolby Vision output read when it started is read again
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.h b/xbmc/video/dialogs/GUIDialogVideoSettings.h
+index bd5e6cb9de4954791c71bbba85b0091a51b83a39..58b069c40b37be91b6c7f147658a7eb8fe99ca28 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.h
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.h
+@@ -11,6 +11,10 @@
+ #include "cores/VideoPlayer/Interface/StreamInfo.h"
+ #include "settings/dialogs/GUIDialogSettingsManualBase.h"
+ 
++#ifdef HAVE_DVBRIDGE
++#include "settings/HadesProfiles.h"
++#endif
++
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -84,9 +88,6 @@ protected:
+   //! Hades: the picture profile of the video that plays, chosen by hand and kept for the film
+   //! (settings/HadesProfilesKodi.h); only with the picture profiles used and some kept
+   void AddPictureProfile(const std::shared_ptr<CSettingGroup>& group);
+-  static void PictureProfileFiller(const std::shared_ptr<const CSetting>& setting,
+-                                   std::vector<IntegerSettingOption>& list,
+-                                   int& current);
+   void ChoosePictureProfile(int value);
+ #endif
+ 
+@@ -103,5 +104,7 @@ private:
+   bool m_viewModeChanged = false;
+   int m_dvOutput = 0; //!< Hades: the output chosen for the video (DVBRIDGE::OutputChoice)
+   int m_pictureProfile = -1; //!< Hades: the picture profile chosen (-1 automatic, -2 none, or its place)
+-  std::vector<std::string> m_pictureProfileNames; //!< ... of these, as the list showed them
++#ifdef HAVE_DVBRIDGE
++  std::vector<KODI::SETTINGS::PROFILES::Chosen> m_pictureProfiles;
++#endif
+ };

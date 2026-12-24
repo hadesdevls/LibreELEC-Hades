@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:20:00 +0000
+Subject: [PATCH] [Hades][GLES] Recognize sustained chroma overload in the
+ first window
+
+Use the fastest measured frame as a lower bound only after a quarter
+of the window. Guard the threshold against rounding and avoid charging
+the same startup burst to the next quality level.
+---
+ .../VideoRenderers/ChromaStepDown.h           | 46 ++++++++++++++++---
+ 1 file changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+index f798b14e72af718ebfcbc00cadf9edaa1e5e0237..1aacf6c3d9967a13cc218d24cb7031d3420bf2df 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+@@ -25,8 +25,10 @@
+ // (tools/regress/kodi-host, chroma).
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <limits>
+ #include <utility>
+ 
+ namespace KODI
+@@ -130,7 +132,11 @@ inline const char* LocationName(int location)
+  * A window is behind when PART of its pictures, MIN_OVER at least, are over that mark; two
+  * windows behind in a row, or one whose pictures take more than the whole period on average
+  * (without its slowest picture: the GPU cannot keep up whatever comes), take the filter one level
+- * down: LANCZOS3, SPLINE16, SITED. SITED costs what Kodi's own sampling cost, and is the last
++ * down: LANCZOS3, SPLINE16, SITED. The first timed window after warm-up may end early if its
++ * fastest times alone already exhaust a whole window's budget, even with the slowest omitted
++ * and every remaining picture free. An early change does not move the start of the next measurement
++ * up. A single spike cannot trigger it. Changing refresh rates drops the evidence of the previous
++ * rate. SITED costs what Kodi's own sampling cost, and is the last
+  * level. A level is not taken back up within a video (the frames would stutter at each trial),
+  * and each video starts again from LANCZOS3 (what was found for the last one may not hold for this
+  * one: its size, its rate and the refresh rate are its own). A forced level (advancedsettings.xml)
+@@ -143,7 +149,7 @@ inline const char* LocationName(int location)
+  * window of WINDOW presentations is behind when PART of them, MIN_OVER at least, missed their refresh, and two windows
+  * behind in a row take the filter one level down, as above. Without the GPU time the cause of a missed refresh is not
+  * known (a decoder, the processor), so one window never decides alone. A GPU with a timer is measured by its GPU time
+- * alone, as before: the same levels, the same bytes. Where neither can be read (no fence of the flips), nothing is
++ * alone. Where neither can be read (no fence of the flips), nothing is
+  * measured (NONE), and the log says so.
+  */
+ class CStepDown
+@@ -213,17 +219,22 @@ public:
+    */
+   bool Timed(double ms, double periodMs)
+   {
+-    if (!Timing() || !(ms >= 0) || !(periodMs > 0))
++    if (!Timing() || !(ms >= 0) || !(periodMs > 0) ||
++        std::max(ms, periodMs) > std::numeric_limits<double>::max())
+       return false;
+     if (m_skip > 0)
+     {
+       --m_skip;
+       return false;
+     }
+-    if (m_frames > 0 && periodMs != m_periodMs)
++    if (periodMs != m_periodMs)
++    {
++      m_behindBefore = false;
+       m_frames = 0; // (another refresh rate: a window of its own)
++    }
+     if (m_frames == 0)
+     {
++      m_startMinMs = m_periodMs == 0.0 ? ms : 0.0;
+       m_periodMs = periodMs;
+       m_sumMs = m_maxMs = 0;
+       m_over = 0;
+@@ -233,7 +244,20 @@ public:
+     m_maxMs = std::max(m_maxMs, ms);
+     m_over += ms > LOADED * periodMs ? 1 : 0;
+     if (m_frames < WINDOW)
+-      return false;
++    {
++      // During the first window only, wait for at least a quarter of the window and
++      // charge every measured picture at the *fastest* time seen. If even this lower
++      // bound exceeds the budget, finishing the window cannot save this level.
++      if (m_over != m_frames || m_startMinMs <= periodMs)
++        return false;
++      m_startMinMs = std::min(m_startMinMs, ms);
++      // Allow for rounding in the full sum and the subtraction of its largest
++      // term. A tie must not be decided by rounding the shorter expression up.
++      constexpr double margin = 1.0 + 2 * WINDOW * std::numeric_limits<double>::epsilon();
++      if (m_frames < WINDOW / 4 ||
++          (m_frames - 1) * m_startMinMs <= margin * (WINDOW - 1) * periodMs)
++        return false;
++    }
+ 
+     Window w;
+     w.frames = m_frames;
+@@ -253,6 +277,9 @@ public:
+       return false;
+     m_filter = m_filter == Filter::LANCZOS3 ? Filter::SPLINE16 : Filter::SITED;
+     Restart();
++    // Finish the original window before counting the next level's warm-up.
++    // A long burst at startup must not be charged to both levels.
++    m_skip += WINDOW - w.frames;
+     return true;
+   }
+ 
+@@ -266,13 +293,18 @@ public:
+   {
+     if (!CountingRefreshes() || !(periodMs > 0))
+       return false;
++    if (!std::isfinite(periodMs))
++      return false;
+     if (m_skip > 0)
+     {
+       --m_skip;
+       return false;
+     }
+-    if (m_frames > 0 && periodMs != m_periodMs)
++    if (periodMs != m_periodMs)
++    {
++      m_behindBefore = false;
+       m_frames = 0; // (another refresh rate: a window of its own)
++    }
+     if (m_frames == 0)
+     {
+       m_periodMs = periodMs;
+@@ -306,6 +338,7 @@ private:
+   void Restart()
+   {
+     m_skip = SKIP;
++    m_periodMs = 0;
+     m_frames = 0;
+     m_behindBefore = false;
+   }
+@@ -317,6 +350,7 @@ private:
+   unsigned int m_skip = SKIP;
+   unsigned int m_frames = 0;
+   unsigned int m_over = 0;
++  double m_startMinMs = 0;
+   double m_sumMs = 0;
+   double m_maxMs = 0;
+   double m_periodMs = 0;

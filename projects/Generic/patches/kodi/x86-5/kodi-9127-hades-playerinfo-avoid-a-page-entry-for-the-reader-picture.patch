@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:45:33 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Avoid a page entry for the reader picture
+
+An empty property added a map allocation and lookup on every detail
+update, including on the TV with no other reader. Keep the record
+beside the page cache and publish changes under the same revision.
+
+Preserve the last record across a summary alone. Drop the cached
+value when Home changes so its replacement gets a fresh copy.
+
+Fixes: d5517418059b ("[Hades][PlayerInfo] Publish one picture for detail readers")
+---
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp | 14 ++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h   |  1 +
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 80e8cf8ad7ff3459c0d2f6be2c45e4b6e2970599..af2143cafb8af882c6a3453a542e3e377cbeb0de 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -16857,6 +16857,9 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+ #ifdef HAVE_DVBRIDGE
+   const unsigned int detailsVideo = publishing.values ? DVBRIDGE::VideoNumber() : 0;
+ #endif
++  // Keep the reader record outside the page map. A page alone or a summary
++  // should not allocate or look up a key for it.
++  std::string readerPicture;
+   // Every key is always set, empty when it does not apply or is not known; all of them once the
+   // dialog closes.
+   std::map<std::string, std::string> info{
+@@ -16947,7 +16950,6 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       {"hades.video.upscalerscope", ""},
+       {"hades.video.scaling", ""},
+       {"hades.video.tonemap", ""},
+-      {"hades.video.picture", ""},
+       {"hades.video.sdrwhite", ""},
+       {"hades.video.sdrgamma", ""},
+       {"hades.video.color", ""},
+@@ -17710,7 +17712,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       // Readers need the whole decision under one revision, including the
+       // processing of this picture. A summary or a page alone needs no copy.
+       if (checking && publishing.values)
+-        info["hades.video.picture"] = PictureDetails(
++        readerPicture = PictureDetails(
+             hdrType, info["hades.video.hdr10plus"] == "yes", profile, compat, dv("hades.dv.layers"),
+             videoWidth, videoHeight, videoFps, processing, input.signal, modeHz, decision.get());
+ #endif
+@@ -17739,6 +17741,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+   {
+     m_detailsHomeEpoch = detailsEpoch;
+     m_playerInfoPublished.clear();
++    m_readerPicture.clear();
+   }
+   const bool summaryKept =
+       m_playSummary.GetState() != KODI::UTILS::PLAYBACK_SUMMARY::State::NONE;
+@@ -17759,6 +17762,13 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       published = value;
+     }
+   }
++  // A summary by itself leaves all detail fields alone. Clear the record
++  // once when the last reader leaves, even if the page stays open.
++  if ((!summary || publishing.values) && readerPicture != m_readerPicture)
++  {
++    home->SetProperty("hades.video.picture", readerPicture);
++    m_readerPicture = std::move(readerPicture);
++  }
+ #ifdef HAVE_DVBRIDGE
+   if (publishing.values && m_playSummary.CanSample(detailsVideo) &&
+       detailsVideo == DVBRIDGE::VideoNumber())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 51ddb540915b24b10cf836c07009f0d852724c05..715307b68e430cfea2f2992c939bbddca095646e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1036,6 +1036,7 @@ private:
+   KODI::UTILS::PLAYERINFO::CPolledFlag m_checkRunning;
+   std::chrono::steady_clock::time_point m_playerInfoTime{};
+   std::map<std::string, std::string> m_playerInfoPublished;
++  std::string m_readerPicture; //!< Last detail record sent to this Home, empty without a reader.
+   //! Hades: what the player said of the sound named no speaker since (with the page open), in the
+   //! video of that number (DVBRIDGE::VideoNumber()); kodi.log says so once a video, after 3 s
+   std::chrono::steady_clock::time_point m_speakersUnknownSince{};

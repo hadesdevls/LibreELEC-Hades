@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:33:33 +0000
+Subject: [PATCH] [GUI] Isolate the lifetime of a selected video add-on row
+
+Keep the selected directory literal and local to one activation. A
+subsequent visit can belong to another profile, even at the same
+URL. Retire pending work without waiting for the script or sharing
+the earlier result. Stop accepting items after the row is gone.
+
+A missing extension must not start an install prompt in the background.
+Look up only enabled video plug-ins on the worker. Keep ordinary
+directory providers and interactive add-on discovery unchanged.
+---
+ xbmc/filesystem/PluginDirectory.cpp           | 42 +++++++----
+ xbmc/filesystem/PluginDirectory.h             |  5 +-
+ .../listproviders/DirectoryProvider.cpp       | 70 +++++++++++++++----
+ xbmc/guilib/listproviders/DirectoryProvider.h |  5 ++
+ 4 files changed, 95 insertions(+), 27 deletions(-)
+
+diff --git a/xbmc/filesystem/PluginDirectory.cpp b/xbmc/filesystem/PluginDirectory.cpp
+index 70863bb05f3c8a01b03df73ad0c064f8d13cb072..387e7e40d6a25673ad3c212be7d8a63cd7182358 100644
+--- a/xbmc/filesystem/PluginDirectory.cpp
++++ b/xbmc/filesystem/PluginDirectory.cpp
+@@ -27,6 +27,7 @@
+ #include "video/VideoInfoTag.h"
+ 
+ #include <mutex>
++#include <utility>
+ 
+ using namespace XFILE;
+ using namespace ADDON;
+@@ -60,6 +61,12 @@ CPluginDirectory::CPluginDirectory()
+ {
+ }
+ 
++CPluginDirectory::CPluginDirectory(std::shared_ptr<const std::atomic_bool> videoRow)
++  : CPluginDirectory()
++{
++  m_videoRow = std::move(videoRow);
++}
++
+ CPluginDirectory::~CPluginDirectory(void)
+ {
+ }
+@@ -67,13 +74,24 @@ CPluginDirectory::~CPluginDirectory(void)
+ bool CPluginDirectory::StartScript(const CURL& url, bool resume)
+ {
+   ADDON::AddonPtr addon;
+-  // try the plugin type first, and if not found, try an unknown type
+-  if (!CServiceBroker::GetAddonMgr().GetAddon(url.GetHostName(), addon, AddonType::PLUGIN,
+-                                              OnlyEnabled::CHOICE_YES) &&
+-      !CServiceBroker::GetAddonMgr().GetAddon(url.GetHostName(), addon, AddonType::UNKNOWN,
+-                                              OnlyEnabled::CHOICE_YES) &&
+-      !CAddonInstaller::GetInstance().InstallModal(url.GetHostName(), addon,
+-                                                   InstallModalPrompt::CHOICE_YES))
++  if (m_videoRow)
++  {
++    // The plug-in may have disappeared since the user chose this row. Never
++    // resolve another extension point or start an installation in the background.
++    if (!*m_videoRow || !url.IsProtocol("plugin") ||
++        !CServiceBroker::GetAddonMgr().GetAddon(url.GetHostName(), addon, AddonType::PLUGIN,
++                                                OnlyEnabled::CHOICE_YES))
++      return false;
++    const auto* plugin = dynamic_cast<const CPluginSource*>(addon.get());
++    if (!plugin || !plugin->Provides(CPluginSource::Content::VIDEO))
++      return false;
++  }
++  else if (!CServiceBroker::GetAddonMgr().GetAddon(url.GetHostName(), addon, AddonType::PLUGIN,
++                                                   OnlyEnabled::CHOICE_YES) &&
++           !CServiceBroker::GetAddonMgr().GetAddon(url.GetHostName(), addon, AddonType::UNKNOWN,
++                                                   OnlyEnabled::CHOICE_YES) &&
++           !CAddonInstaller::GetInstance().InstallModal(url.GetHostName(), addon,
++                                                        InstallModalPrompt::CHOICE_YES))
+   {
+     CLog::Log(LOGERROR, "Unable to find plugin {}", url.GetHostName());
+     return false;
+@@ -90,7 +108,7 @@ bool CPluginDirectory::StartScript(const CURL& url, bool resume)
+   m_success = false;
+   m_totalItems = 0;
+ 
+-  if (path.empty())
++  if (path.empty() || (m_videoRow && !*m_videoRow))
+     return false;
+ 
+   // run the script
+@@ -171,21 +189,21 @@ bool CPluginDirectory::AddItem(int handle, const CFileItem *item, int totalItems
+ {
+   std::unique_lock lock(GetScriptsLock());
+   CPluginDirectory* dir = GetScriptFromHandle(handle);
+-  if (!dir)
++  if (!dir || (dir->m_videoRow && dir->IsCancelled()))
+     return false;
+ 
+   CFileItemPtr pItem(new CFileItem(*item));
+   dir->m_listItems->Add(pItem);
+   dir->m_totalItems = totalItems;
+ 
+-  return !dir->m_cancelled;
++  return !dir->IsCancelled();
+ }
+ 
+ bool CPluginDirectory::AddItems(int handle, const CFileItemList *items, int totalItems)
+ {
+   std::unique_lock lock(GetScriptsLock());
+   CPluginDirectory* dir = GetScriptFromHandle(handle);
+-  if (!dir)
++  if (!dir || (dir->m_videoRow && dir->IsCancelled()))
+     return false;
+ 
+   CFileItemList pItemList;
+@@ -193,7 +211,7 @@ bool CPluginDirectory::AddItems(int handle, const CFileItemList *items, int tota
+   dir->m_listItems->Append(pItemList);
+   dir->m_totalItems = totalItems;
+ 
+-  return !dir->m_cancelled;
++  return !dir->IsCancelled();
+ }
+ 
+ void CPluginDirectory::EndOfDirectory(int handle, bool success, bool replaceListing, bool cacheToDisc)
+diff --git a/xbmc/filesystem/PluginDirectory.h b/xbmc/filesystem/PluginDirectory.h
+index bfdc71bc5decb911365f518455e7391c3fe95d2a..7aca20561aaae03dc2ed624777a577a0185c4b9d 100644
+--- a/xbmc/filesystem/PluginDirectory.h
++++ b/xbmc/filesystem/PluginDirectory.h
+@@ -27,6 +27,8 @@ class CPluginDirectory : public IDirectory, public CRunningScriptsHandler<CPlugi
+ {
+ public:
+   CPluginDirectory();
++  //! A Home row may only list enabled video plug-ins. Its owner cancels without waiting.
++  explicit CPluginDirectory(std::shared_ptr<const std::atomic_bool> videoRow);
+   ~CPluginDirectory(void) override;
+   bool GetDirectory(const CURL& url, CFileItemList& items) override;
+   bool Resolve(CFileItem& item) const override;
+@@ -77,7 +79,7 @@ public:
+ protected:
+   // implementations of CRunningScriptsHandler / CScriptRunner
+   bool IsSuccessful() const override { return m_success; }
+-  bool IsCancelled() const override { return m_cancelled; }
++  bool IsCancelled() const override { return m_cancelled || (m_videoRow && !*m_videoRow); }
+ 
+ private:
+   bool StartScript(const CURL& url, bool resume);
+@@ -85,6 +87,7 @@ private:
+   std::unique_ptr<CFileItemList> m_listItems;
+   std::unique_ptr<CFileItem> m_fileResult;
+ 
++  std::shared_ptr<const std::atomic_bool> m_videoRow;
+   std::atomic<bool> m_cancelled;
+   bool m_success = false; // set by script in EndOfDirectory
+   int m_totalItems = 0; // set by script in AddDirectoryItem
+diff --git a/xbmc/guilib/listproviders/DirectoryProvider.cpp b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+index bc799993184ac3f9dc4f04a4904f9a617a9a15d3..484ce2b45517b79c34d14fe636dd5768df56dfc2 100644
+--- a/xbmc/guilib/listproviders/DirectoryProvider.cpp
++++ b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+@@ -11,11 +11,13 @@
+ #include "ContextMenuManager.h"
+ #include "FileItem.h"
+ #include "ServiceBroker.h"
++#include "URL.h"
+ #include "addons/AddonEvents.h"
+ #include "addons/AddonManager.h"
+ #include "addons/RepositoryUpdater.h"
+ #include "favourites/FavouritesService.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/PluginDirectory.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "interfaces/IAnnouncer.h"
+ #include "jobs/JobManager.h"
+@@ -247,14 +249,16 @@ public:
+                 SortDescription sort,
+                 int limit,
+                 CDirectoryProvider::BrowseMode browse,
+-                int parentID)
++                int parentID,
++                std::shared_ptr<const std::atomic_bool> videoRow)
+     : m_url(url),
+       m_targetKey(target),
+       m_target(target),
+       m_sort(sort),
+       m_limit(limit),
+       m_browse(browse),
+-      m_parentID(parentID)
++      m_parentID(parentID),
++      m_videoRow(std::move(videoRow))
+   {
+   }
+   ~CDirectoryJob() override = default;
+@@ -265,7 +269,9 @@ public:
+     if (strcmp(job->GetType(), GetType()) == 0)
+     {
+       const auto* dirJob = dynamic_cast<const CDirectoryJob*>(job);
+-      if (dirJob && dirJob->m_url == m_url && dirJob->m_targetKey == m_targetKey &&
++      // A repeated URL may now belong to another profile or another activation.
++      if (dirJob && dirJob->m_videoRow == m_videoRow && dirJob->m_url == m_url &&
++          dirJob->m_targetKey == m_targetKey &&
+           dirJob->m_sort.sortBy == m_sort.sortBy && dirJob->m_sort.sortOrder == m_sort.sortOrder &&
+           dirJob->m_sort.sortAttributes == m_sort.sortAttributes &&
+           dirJob->m_sort.limitStart == m_sort.limitStart &&
+@@ -279,7 +285,11 @@ public:
+   bool DoWork() override
+   {
+     CFileItemList items;
+-    if (CDirectory::GetDirectory(m_url, items, "", DIR_FLAG_DEFAULTS))
++    // A profile's row must never use the global directory cache.
++    const bool listed =
++        m_videoRow ? *m_videoRow && CPluginDirectory(m_videoRow).GetDirectory(CURL(m_url), items)
++                   : CDirectory::GetDirectory(m_url, items, "", DIR_FLAG_DEFAULTS);
++    if (listed && (!m_videoRow || *m_videoRow))
+     {
+       // sort the items if necessary
+       if (m_sort.sortBy != SortBy::NONE)
+@@ -294,8 +304,16 @@ public:
+ 
+       for (int i = 0; i < limit; i++)
+       {
++        if (m_videoRow && !*m_videoRow)
++          return false;
+         auto item{std::make_shared<CGUIStaticItem>(*items[i])};
+-        if (item->HasProperty("node.visible"))
++        if (m_videoRow)
++        {
++          item->ClearProperty("node.target");
++          item->ClearProperty("node.target_url");
++          item->ClearProperty("node.type");
++        }
++        else if (item->HasProperty("node.visible"))
+           item->SetVisibleCondition(item->GetProperty("node.visible").asString(), m_parentID);
+ 
+         GetThumbLoader(item)->LoadItem(item.get());
+@@ -303,7 +321,7 @@ public:
+         m_items.emplace_back(std::move(item));
+       }
+ 
+-      if (items.HasProperty("node.target"))
++      if (!m_videoRow && items.HasProperty("node.target"))
+         m_target = items.GetProperty("node.target").asString();
+ 
+       if ((m_browse == CDirectoryProvider::BrowseMode::ALWAYS && !items.IsEmpty()) ||
+@@ -386,6 +404,7 @@ private:
+   unsigned int m_limit{10};
+   CDirectoryProvider::BrowseMode m_browse{CDirectoryProvider::BrowseMode::AUTO};
+   int m_parentID;
++  const std::shared_ptr<const std::atomic_bool> m_videoRow;
+   std::vector<CGUIStaticItemPtr> m_items;
+   std::map<InfoTagType, std::shared_ptr<CThumbLoader>> m_thumbloaders;
+ };
+@@ -421,6 +440,11 @@ CDirectoryProvider::CDirectoryProvider(const TiXmlElement* element, int parentID
+   }
+ }
+ 
++CDirectoryProvider::CDirectoryProvider(std::string videoFolder, int parentID)
++  : IListProvider(parentID), m_videoFolder(std::move(videoFolder))
++{
++}
++
+ CDirectoryProvider::CDirectoryProvider(const CDirectoryProvider& other)
+   : CDirectoryProvider(other, std::unique_lock(other.m_section))
+ {
+@@ -436,7 +460,8 @@ CDirectoryProvider::CDirectoryProvider(const CDirectoryProvider& other,
+     m_sortOrder(other.m_sortOrder),
+     m_limit(other.m_limit),
+     m_browse(other.m_browse),
+-    m_currentUrl(other.m_currentUrl),
++    m_videoFolder(other.m_videoFolder),
++    m_currentUrl(m_videoFolder.empty() ? other.m_currentUrl : std::string{}),
+     m_currentTargetLabel(other.m_currentTargetLabel),
+     m_currentTarget(other.m_currentTarget),
+     m_currentSort(other.m_currentSort),
+@@ -466,10 +491,11 @@ void CDirectoryProvider::StartDirectoryJob()
+   m_jobPending = false;
+   m_lastJobStartedAt = std::chrono::system_clock::now();
+ 
+-  CLog::Log(LOGDEBUG, "CDirectoryProvider[{}]: refreshing...", m_currentUrl);
++  if (!m_videoRow)
++    CLog::Log(LOGDEBUG, "CDirectoryProvider[{}]: refreshing...", m_currentUrl);
+   m_jobID = CServiceBroker::GetJobManager()->AddJob(
+       new CDirectoryJob(m_currentUrl, m_currentTargetLabel, m_currentSort, m_currentLimit,
+-                        m_currentBrowse, GetParentId()),
++                        m_currentBrowse, GetParentId(), m_videoRow),
+       this);
+ }
+ 
+@@ -480,17 +506,28 @@ bool CDirectoryProvider::Update(bool forceRefresh)
+   bool fireJob = false;
+ 
+   // update the URL & limit and fire off a new job if needed
+-  fireJob |= UpdateURL();
+-  fireJob |= UpdateSort();
+-  fireJob |= UpdateLimit();
+-  fireJob |= UpdateBrowse();
+-  UpdateTarget();
++  if (m_videoFolder.empty())
++  {
++    fireJob |= UpdateURL();
++    fireJob |= UpdateSort();
++    fireJob |= UpdateLimit();
++    fireJob |= UpdateBrowse();
++    UpdateTarget();
++  }
+ 
+   // destroyed without the lock
+   std::vector<CGUIStaticItemPtr> oldItems;
+   std::vector<CGUIStaticItemPtr> conditionalItems;
+ 
+   std::unique_lock lock(m_section);
++  if (!m_videoFolder.empty() && !m_videoRow)
++  {
++    m_videoRow = std::make_shared<std::atomic_bool>(true);
++    m_currentUrl = m_videoFolder;
++    m_currentTargetLabel = "videos";
++    m_currentLimit = 15;
++    fireJob = true;
++  }
+   fireJob &= !m_currentUrl.empty();
+ 
+   if (m_hasNewItems)
+@@ -571,6 +608,11 @@ void CDirectoryProvider::Reset()
+   unsigned int jobID;
+   {
+     std::unique_lock lock(m_section);
++    if (m_videoRow)
++    {
++      *m_videoRow = false;
++      m_videoRow.reset();
++    }
+     jobID = std::exchange(m_jobID, 0);
+     m_jobPending = false;
+     m_lastJobStartedAt = {};
+diff --git a/xbmc/guilib/listproviders/DirectoryProvider.h b/xbmc/guilib/listproviders/DirectoryProvider.h
+index 7aaf19d83c2f7bcf4cd65f7ecd89fb91d8523d2a..4cd0b4327057e7438b71bb1f0269560d7a42cbbd 100644
+--- a/xbmc/guilib/listproviders/DirectoryProvider.h
++++ b/xbmc/guilib/listproviders/DirectoryProvider.h
+@@ -14,6 +14,7 @@
+ #include "threads/CriticalSection.h"
+ #include "threads/Timer.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <memory>
+ #include <mutex>
+@@ -76,6 +77,8 @@ public:
+   };
+ 
+   CDirectoryProvider(const TiXmlElement* element, int parentID);
++  //! Literal plug-in directory for a user-selected Home row, never a skin expression.
++  CDirectoryProvider(std::string videoFolder, int parentID);
+   explicit CDirectoryProvider(const CDirectoryProvider& other);
+   ~CDirectoryProvider() override;
+ 
+@@ -131,6 +134,8 @@ private:
+   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_sortOrder;
+   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_limit;
+   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_browse;
++  const std::string m_videoFolder;
++  std::shared_ptr<std::atomic_bool> m_videoRow;
+   std::string m_currentUrl;
+   std::string m_currentTargetLabel; ///< \brief value of m_target
+   std::string m_currentTarget; ///< \brief node.target property on the list as a whole

@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:44:26 +0000
+Subject: [PATCH] [GUI] Restore the accepted appearance after a rejected
+ preview
+
+A queued reload or a profile change can run before the confirmation
+dialog returns. Keep the original appearance until the user confirms
+a choice for that profile, and check the target before restoring focus.
+
+Resolve the skin settings path when the instance opens it so a delayed
+save still belongs to the profile that supplied the settings.
+---
+ xbmc/addons/Addon.cpp                        |   5 +
+ xbmc/addons/Skin.cpp                         |  13 +-
+ xbmc/addons/Skin.h                           |   2 +
+ xbmc/application/ApplicationSkinHandling.cpp | 205 +++++++++++++------
+ xbmc/application/ApplicationSkinHandling.h   |  25 ++-
+ xbmc/guilib/GUIWindow.h                      |   2 +
+ 6 files changed, 181 insertions(+), 71 deletions(-)
+
+diff --git a/xbmc/addons/Addon.cpp b/xbmc/addons/Addon.cpp
+index 1ae99202f3aa93cc2d4a8e8bbb810f79f027daf1..84415f0b33c8bcedf68502e89c62ada5a1ac2983 100644
+--- a/xbmc/addons/Addon.cpp
++++ b/xbmc/addons/Addon.cpp
+@@ -16,6 +16,7 @@
+ #include "addons/settings/AddonSettings.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
+ #include "settings/Settings.h"
+ #include "settings/lib/Setting.h"
+ #include "utils/StringUtils.h"
+@@ -611,6 +612,10 @@ bool CAddon::InitSettings(AddonInstanceId id)
+       data.m_addonSettingsPath =
+           URIUtils::AddFileToFolder(m_addonInfo->Path(), "resources", "settings.xml");
+       data.m_userSettingsPath = URIUtils::AddFileToFolder(Profile(), "settings.xml");
++      // A skin can still have a delayed save pending after the profile has changed.
++      // Keep writing the file this instance read, even when special://profile moves.
++      if (m_type == AddonType::SKIN)
++        data.m_userSettingsPath = CSpecialProtocol::TranslatePath(data.m_userSettingsPath);
+     }
+     else
+     {
+diff --git a/xbmc/addons/Skin.cpp b/xbmc/addons/Skin.cpp
+index 87b9d54c30604111ba5151df698d7579af8b1232..ab6a288b6bf3a86b84fd55ccbea08acb6223e067 100644
+--- a/xbmc/addons/Skin.cpp
++++ b/xbmc/addons/Skin.cpp
+@@ -234,11 +234,8 @@ struct closestRes
+   RESOLUTION_INFO m_target;
+ };
+ 
+-void CSkinInfo::Start()
++void CSkinInfo::LoadResolutions()
+ {
+-  if (!LoadUserSettings())
+-    CLog::Log(LOGWARNING, "CSkinInfo: failed to load skin settings");
+-
+   if (m_resolutions.empty())
+   { // try falling back to whatever resolutions exist in the directory
+     CFileItemList items;
+@@ -250,6 +247,14 @@ void CSkinInfo::Start()
+         m_resolutions.emplace_back(std::move(res));
+     }
+   }
++}
++
++void CSkinInfo::Start()
++{
++  if (!LoadUserSettings())
++    CLog::Log(LOGWARNING, "CSkinInfo: failed to load skin settings");
++
++  LoadResolutions();
+ 
+   if (!m_resolutions.empty())
+   {
+diff --git a/xbmc/addons/Skin.h b/xbmc/addons/Skin.h
+index e6077e2e6c6187afba309e2ef16af788cbcee55c..909ef8e080f81cd4ba3536091cd6cddc904d3fda 100644
+--- a/xbmc/addons/Skin.h
++++ b/xbmc/addons/Skin.h
+@@ -125,6 +125,8 @@ public:
+ 
+   /*! \brief Load resolution information from directories in Path().
+    */
++  void LoadResolutions();
++
+   void Start();
+ 
+   bool HasSkinFile(const std::string &strFile) const;
+diff --git a/xbmc/application/ApplicationSkinHandling.cpp b/xbmc/application/ApplicationSkinHandling.cpp
+index 3fc8bfef83d7b6bd731a9f4da2f456b641797dd6..8fb004870564433b92be8fe1c5fe9a844d920c6c 100644
+--- a/xbmc/application/ApplicationSkinHandling.cpp
++++ b/xbmc/application/ApplicationSkinHandling.cpp
+@@ -39,6 +39,7 @@
+ #include "interfaces/AnnouncementManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "messaging/helpers/DialogHelper.h"
++#include "profiles/ProfileManager.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/Settings.h"
+@@ -74,6 +75,16 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
+     skin = std::static_pointer_cast<ADDON::CSkinInfo>(addon);
+   }
+ 
++  // Check before pausing the player or releasing the only usable interface.
++  // A legacy skin may supply its resolutions as directories. Read user settings
++  // later, after UnloadSkin has saved them, even on a same-skin reload.
++  skin->LoadResolutions();
++  if (!skin->HasSkinFile("Home.xml"))
++  {
++    CLog::Log(LOGERROR, "failed to load requested skin '{}'", skin->ID());
++    return false;
++  }
++
+   // store player and rendering state
+   bool bPreviousPlayingState = false;
+ 
+@@ -133,13 +144,6 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
+   // migrate any skin-specific settings that are still stored in guisettings.xml
+   CSkinSettings::GetInstance().MigrateSettings(skin);
+ 
+-  // check if the skin has been properly loaded and if it has a Home.xml
+-  if (!skin->HasSkinFile("Home.xml"))
+-  {
+-    CLog::Log(LOGERROR, "failed to load requested skin '{}'", skin->ID());
+-    return false;
+-  }
+-
+   CLog::Log(LOGINFO, "  load skin from: {} (version: {})", skin->Path(),
+             skin->Version().asString());
+   CServiceBroker::GetGUI()->SetSkinInfo(skin);
+@@ -216,15 +220,21 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
+   // restore active window
+   if (currentWindowID != WINDOW_INVALID)
+   {
+-    CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(currentWindowID);
+-    if (currentFocusedControlID != -1)
++    auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++    windows.ActivateWindow(currentWindowID);
++    const int activeWindowID = windows.GetActiveWindow();
++    CGUIWindow* window = windows.GetWindow(activeWindowID);
++    // A custom window can disappear or a window can refuse activation.
++    // The history may still name the deactivated window underneath.
++    if ((!window || !window->IsWindowOpen()) && currentWindowID != WINDOW_HOME)
++      windows.ActivateWindow(WINDOW_HOME);
++    else if (window && activeWindowID == currentWindowID && currentFocusedControlID > 0 &&
++             window->HasSaveLastControl() && window->GetFirstFocusableControl(currentFocusedControlID))
+     {
+-      CGUIWindow* pWindow = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(currentWindowID);
+-      if (pWindow && pWindow->HasSaveLastControl())
+-      {
+-        CGUIMessage msg(GUI_MSG_SETFOCUS, currentWindowID, currentFocusedControlID, 0);
+-        pWindow->OnMessage(msg);
+-      }
++      // GUI_MSG_SETFOCUS unfocuses the default before looking up the new
++      // control. Never send it a stale id from the previous appearance.
++      CGUIMessage msg(GUI_MSG_SETFOCUS, currentWindowID, currentFocusedControlID, 0);
++      window->OnMessage(msg);
+     }
+   }
+ 
+@@ -293,6 +303,7 @@ void CApplicationSkinHandling::UnloadSkin()
+ 
+   gui->GetInfoManager().Clear();
+ 
++  m_previewOrigin.reset();
+   gui->UnloadSkin();
+   CLog::Log(LOGINFO, "Unloaded skin");
+ }
+@@ -465,7 +476,12 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+     return;
+   }
+ 
+-  std::string oldSkin = skin->ID();
++  // Messages can drain before ProcessPendingSkinReload. Merge the pending
++  // request here as well, and expire any confirmation when logging in.
++  confirm = m_saveSkinOnUnloading && (confirm || m_pendingSkinReloadConfirm);
++  m_pendingSkinReload = false;
++  m_pendingSkinReloadConfirm = false;
++  m_returnQueued = false;
+ 
+   CGUIMessage msg(GUI_MSG_LOAD_SKIN, -1, gui->GetWindowManager().GetActiveWindow());
+   gui->GetWindowManager().SendMessage(msg);
+@@ -476,25 +492,87 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::GUI, "OnSkinUnloading");
+ 
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-  std::string newSkin = settings->GetString(CSettings::SETTING_LOOKANDFEEL_SKIN);
++  // A resize or language reload can reach the queue before the choice. Consume
++  // it once on the GUI thread, after any nested render loop has unwound.
++  auto previous = m_skinChoice.exchange(nullptr);
++  if (previous && (!m_saveSkinOnUnloading || previous->from.lock() != skin))
++    previous.reset();
++  // The visible preview is not a baseline until the user has accepted it.
++  if (previous && m_previewOrigin)
++    previous = m_previewOrigin;
++  const std::string oldSkin = previous ? previous->id : skin->ID();
++  const std::string newSkin = settings->GetString(CSettings::SETTING_LOOKANDFEEL_SKIN);
++  const auto profileId = []
++  {
++    return CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetCurrentProfileId();
++  };
++  const int owner = (previous || confirm) ? profileId() : -1;
++  const auto stillCurrent = [&]
++  {
++    return m_saveSkinOnUnloading && owner == profileId() && !m_skinChoice.load() &&
++           settings->GetString(CSettings::SETTING_LOOKANDFEEL_SKIN) == newSkin;
++  };
++  const auto undo = [&]
++  {
++    if (!previous || !stillCurrent())
++      return;
++
++    // Set the id first. Changing it rebuilds the lists against the skin still
++    // on screen, which may not have the previous theme, color scheme or font.
++    m_ignoreSkinSettingChanges = true;
++    const bool restored = settings->SetString(CSettings::SETTING_LOOKANDFEEL_SKIN, oldSkin);
++    if (restored)
++    {
++      settings->SetString(CSettings::SETTING_LOOKANDFEEL_SKINTHEME, previous->theme);
++      settings->SetString(CSettings::SETTING_LOOKANDFEEL_SKINCOLORS, previous->colors);
++      settings->SetString(CSettings::SETTING_LOOKANDFEEL_FONT, previous->font);
++    }
++    m_ignoreSkinSettingChanges = false;
++    if (restored && oldSkin != newSkin)
++    {
++      m_returnQueued = true;
++      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
++                                                 "ReloadSkin");
++    }
++  };
++
++  if (previous && newSkin == oldSkin)
++  {
++    // The user chose the original skin again before the message was delivered.
++    undo();
++    previous.reset();
++  }
++
+   if (LoadSkin(newSkin))
+   {
+     // The new skin is up and the previous active window has been restored, so listeners
+     // can safely rebuild any windows they had open.
+     CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::GUI, "OnSkinLoaded");
+ 
+-    /* The Reset() or SetString() below will cause recursion, so the m_confirmSkinChange boolean is set so as to not prompt the
+-       user as to whether they want to keep the current skin. */
+-    if (confirm && m_confirmSkinChange)
++    if ((previous || confirm) && m_confirmSkinChange)
+     {
+-      if (HELPERS::ShowYesNoDialogText(CVariant{13123}, CVariant{13111}, CVariant{""}, CVariant{""},
+-                                       10000) != HELPERS::DialogResponse::CHOICE_YES)
++      const auto candidate = gui->GetSkinInfo();
++      m_previewOrigin = previous;
++      const auto choice = HELPERS::ShowYesNoDialogText(CVariant{13123}, CVariant{13111},
++                                                       CVariant{""}, CVariant{""}, 10000);
++      // The dialog can process messages, including a login or another selection.
++      if (gui->GetSkinInfo() == candidate && stillCurrent())
+       {
+-        m_confirmSkinChange = false;
+-        settings->SetString(CSettings::SETTING_LOOKANDFEEL_SKIN, oldSkin);
++        if (choice == HELPERS::DialogResponse::CHOICE_YES)
++        {
++          m_previewOrigin.reset();
++          gui->GetWindowManager().ActivateWindow(WINDOW_STARTUP_ANIM);
++        }
++        else if (previous)
++          undo();
++        else if (newSkin != oldSkin)
++        {
++          // An explicit ReloadSkin(confirm) need not have a setting callback.
++          // In that case only the original id is available for recovery.
++          m_confirmSkinChange = false;
++          settings->SetString(CSettings::SETTING_LOOKANDFEEL_SKIN, oldSkin);
++        }
+       }
+-      else
+-        gui->GetWindowManager().ActivateWindow(WINDOW_STARTUP_ANIM);
+     }
+   }
+   else
+@@ -504,7 +582,8 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+     // announces its own events.
+     CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::GUI, "OnSkinLoadFailed");
+ 
+-    // skin failed to load - we revert to the default only if we didn't fail loading the default
++    // Prefer the working skin on a failed preview. If it too is now
++    // unavailable, the following plain reload can still use the default.
+     auto setting = settings->GetSetting(CSettings::SETTING_LOOKANDFEEL_SKIN);
+     if (!setting)
+     {
+@@ -513,15 +592,19 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+     }
+ 
+     std::string defaultSkin = std::static_pointer_cast<CSettingString>(setting)->GetDefault();
+-    if (newSkin != defaultSkin)
++    if (previous)
++      undo();
++    else if (newSkin != defaultSkin)
+     {
+       m_confirmSkinChange = false;
+       setting->Reset();
+-      CGUIDialogKaiToast::QueueNotification(
+-          CGUIDialogKaiToast::Error,
+-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24102),
+-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24103));
+     }
++    // If even the default is unavailable, keep the open interface and let
++    // the user know. Do not retry a missing default in a loop.
++    CGUIDialogKaiToast::QueueNotification(
++        CGUIDialogKaiToast::Error,
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24102),
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24103));
+   }
+   m_confirmSkinChange = true;
+ }
+@@ -535,10 +618,7 @@ void CApplicationSkinHandling::ProcessPendingSkinReload()
+   if (gui == nullptr || gui->GetWindowManager().IsNested())
+     return;
+ 
+-  const bool confirm = m_pendingSkinReloadConfirm;
+-  m_pendingSkinReload = false;
+-  m_pendingSkinReloadConfirm = false;
+-  ReloadSkin(confirm);
++  ReloadSkin(false);
+ }
+ 
+ bool CApplicationSkinHandling::OnSettingChanged(const CSetting& setting)
+@@ -557,32 +637,32 @@ bool CApplicationSkinHandling::OnSettingChanged(const CSetting& setting)
+     if (m_ignoreSkinSettingChanges)
+       return true;
+ 
+-    // if the skin changes and the current color/theme/font is not the default one, reset
+-    // the it to the default value
++    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+     if (settingId == CSettings::SETTING_LOOKANDFEEL_SKIN)
+     {
+-      const std::shared_ptr<CSettings> settings =
+-          CServiceBroker::GetSettingsComponent()->GetSettings();
+-      SettingPtr skinRelatedSetting =
+-          settings->GetSetting(CSettings::SETTING_LOOKANDFEEL_SKINCOLORS);
+-      if (!skinRelatedSetting->IsDefault())
++      const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++      if (skin && m_confirmSkinChange)
+       {
+-        m_ignoreSkinSettingChanges = true;
+-        skinRelatedSetting->Reset();
++        // The dependent option lists run after this callback. Capture the
++        // original values before those lists or the defaults can change them.
++        // Further choices before dispatch share this snapshot and message.
++        const auto pending = m_skinChoice.load();
++        if (pending && pending->from.lock() == skin)
++          return true;
++        m_skinChoice = std::make_shared<SkinChoice>(
++            skin, skin->ID(), settings->GetString(CSettings::SETTING_LOOKANDFEEL_SKINTHEME),
++            settings->GetString(CSettings::SETTING_LOOKANDFEEL_SKINCOLORS),
++            settings->GetString(CSettings::SETTING_LOOKANDFEEL_FONT));
+       }
+ 
+-      skinRelatedSetting = settings->GetSetting(CSettings::SETTING_LOOKANDFEEL_SKINTHEME);
+-      if (!skinRelatedSetting->IsDefault())
+-      {
+-        m_ignoreSkinSettingChanges = true;
+-        skinRelatedSetting->Reset();
+-      }
+-
+-      skinRelatedSetting = settings->GetSetting(CSettings::SETTING_LOOKANDFEEL_FONT);
+-      if (!skinRelatedSetting->IsDefault())
++      m_ignoreSkinSettingChanges = true;
++      for (const auto id : {CSettings::SETTING_LOOKANDFEEL_SKINCOLORS,
++                            CSettings::SETTING_LOOKANDFEEL_SKINTHEME,
++                            CSettings::SETTING_LOOKANDFEEL_FONT})
+       {
+-        m_ignoreSkinSettingChanges = true;
+-        skinRelatedSetting->Reset();
++        auto item = settings->GetSetting(id);
++        if (item && !item->IsDefault())
++          item->Reset();
+       }
+     }
+     else if (settingId == CSettings::SETTING_LOOKANDFEEL_SKINTHEME)
+@@ -612,15 +692,10 @@ bool CApplicationSkinHandling::OnSettingChanged(const CSetting& setting)
+ 
+     m_ignoreSkinSettingChanges = false;
+ 
+-    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+-    if (skin)
+-    {
+-      // now we can finally reload skins
+-      std::string builtin("ReloadSkin");
+-      if (settingId == CSettings::SETTING_LOOKANDFEEL_SKIN && m_confirmSkinChange)
+-        builtin += "(confirm)";
+-      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr, builtin);
+-    }
++    // Reuse the queued return for a new choice made before it is delivered.
++    if (skin && !m_returnQueued)
++      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
++                                                 "ReloadSkin");
+   }
+   else if (settingId == CSettings::SETTING_LOOKANDFEEL_SKINZOOM)
+   {
+diff --git a/xbmc/application/ApplicationSkinHandling.h b/xbmc/application/ApplicationSkinHandling.h
+index 079e7bed1d07c95df565eccc385e1303b9845f7e..f9198019c082f23720103478aa03c941499b2891 100644
+--- a/xbmc/application/ApplicationSkinHandling.h
++++ b/xbmc/application/ApplicationSkinHandling.h
+@@ -10,8 +10,15 @@
+ 
+ #include "application/IApplicationComponent.h"
+ 
++#include <atomic>
++#include <memory>
+ #include <string>
+ 
++namespace ADDON
++{
++class CSkinInfo;
++}
++
+ class CApplication;
+ class CSetting;
+ class IMsgTargetCallback;
+@@ -52,8 +59,22 @@ protected:
+   void ProcessPendingSkinReload();
+ 
+   bool m_saveSkinOnUnloading = true;
+-  bool m_confirmSkinChange = true;
+-  bool m_ignoreSkinSettingChanges = false;
++  struct SkinChoice
++  {
++    std::weak_ptr<ADDON::CSkinInfo> from;
++    std::string id;
++    std::string theme;
++    std::string colors;
++    std::string font;
++  };
++  std::atomic<std::shared_ptr<const SkinChoice>> m_skinChoice;
++  // GUI thread only. Another choice can arrive during the dialog or
++  // between declining and the message that restores the old appearance.
++  std::shared_ptr<const SkinChoice> m_previewOrigin;
++  std::atomic_bool m_returnQueued{false};
++  std::atomic_bool m_confirmSkinChange{true};
++  // Only suppress the callbacks from this thread's own related writes.
++  static inline thread_local bool m_ignoreSkinSettingChanges = false;
+   bool m_pendingSkinReload = false;
+   bool m_pendingSkinReloadConfirm = false;
+   IMsgTargetCallback* m_msgCb;
+diff --git a/xbmc/guilib/GUIWindow.h b/xbmc/guilib/GUIWindow.h
+index bf4fcbbf4ba717080c8debfc7103733f7db1e40e..cacf5e88099df838dce90e2eaeca4b2768db1de6 100644
+--- a/xbmc/guilib/GUIWindow.h
++++ b/xbmc/guilib/GUIWindow.h
+@@ -147,6 +147,8 @@ public:
+   virtual int GetViewCount() const { return 0; }
+   virtual bool CanBeActivated() const { return true; }
+   virtual bool IsActive() const;
++  //! A skin reload keeps window history even when activation was refused.
++  bool IsWindowOpen() const { return m_active; }
+   void SetCoordsRes(const RESOLUTION_INFO& res) { m_coordsRes = res; }
+   const RESOLUTION_INFO& GetCoordsRes() const { return m_coordsRes; }
+   void SetLoadType(LOAD_TYPE loadType) { m_loadType = loadType; }

@@ -1,0 +1,486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:21:04 +0000
+Subject: [PATCH] [Hades][VAAPI] Reuse surface imports by identity and layout
+
+Keep reuse checks ahead of a new import and avoid rebuilding a pin
+list when no textures can be released. Retain the driver status and
+timing of the checks for both decoders.
+---
+ tools/dvbridge/dvbridge_fel.c                 |  22 +++-
+ tools/dvbridge/dvbridge_fel.h                 |  10 +-
+ .../VideoPlayer/Buffers/DmaBufIdentityCache.h |   3 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  18 ++-
+ .../VideoPlayer/DVDCodecs/Video/VAAPI.cpp     |  26 +++-
+ .../cores/VideoPlayer/DVDCodecs/Video/VAAPI.h |  29 ++++-
+ .../VideoRenderers/HwDecRender/VaapiEGL.cpp   | 117 ++++++++++++------
+ .../VideoRenderers/HwDecRender/VaapiEGL.h     |   4 +
+ 8 files changed, 174 insertions(+), 55 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_fel.c b/tools/dvbridge/dvbridge_fel.c
+index b205022c499ca72fac9543fb8213285cf5356647..0412eb4eaf6136c27c5b5d537bfcba2ead6e397b 100644
+--- a/tools/dvbridge/dvbridge_fel.c
++++ b/tools/dvbridge/dvbridge_fel.c
+@@ -312,10 +312,10 @@ struct dvbridge_fel {
+     AVBufferRef *surfaces;
+     unsigned surfaces_peak, surfaces_pool, surfaces_none_free, surfaces_uncounted;
+     bool surface_failed;
+-    /* Hades: a surface is synced as it is taken again (sync_reused(): nvidia-vaapi-driver), and the surfaces that still
+-     * had the copy of their last picture pending then */
++    /* Time spent in reuse checks and errors reported by the driver (sync_reused()). */
+     bool sync_reused;
+     unsigned surfaces_synced;
++    struct dvbridge_fel_sync sync_errors;
+     /* the most surfaces the layer may hold (SURFACES_MAX); the access units that waited for one to be given back,
+      * and whether the first one queued waits now (pump()) */
+     unsigned surface_limit, surface_waits;
+@@ -477,9 +477,17 @@ static void sync_reused(struct dvbridge_fel *f, const AVCodecContext *ctx, const
+         return;
+     struct timespec a, b;
+     clock_gettime(CLOCK_MONOTONIC, &a);
+-    vaSyncSurface(va->display, (VASurfaceID)(uintptr_t)frame->data[3]);
++    const VAStatus status = vaSyncSurface(va->display, (VASurfaceID)(uintptr_t)frame->data[3]);
+     clock_gettime(CLOCK_MONOTONIC, &b);
+-    /* (a wait of more than a tenth of a millisecond: a copy was pending) */
++    /* A decode error may belong to the previous picture. Timing alone cannot tell what was pending. */
++    if (status != VA_STATUS_SUCCESS) {
++        if (status == VA_STATUS_ERROR_DECODING_ERROR)
++            ++f->sync_errors.decode_errors;
++        else {
++            ++f->sync_errors.other_errors;
++            f->sync_errors.last_other = status;
++        }
++    }
+     if ((long long)(b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec) > 100000LL)
+         ++f->surfaces_synced;
+ }
+@@ -555,6 +563,12 @@ void dvbridge_fel_surface_counts(const struct dvbridge_fel *f, struct dvbridge_f
+     out->synced = f->surfaces_synced;
+ }
+ 
++void dvbridge_fel_sync_counts(const struct dvbridge_fel *f, struct dvbridge_fel_sync *out)
++{
++    if (out)
++        *out = f ? f->sync_errors : (struct dvbridge_fel_sync){0};
++}
++
+ /* Hades: whether the decoder of the layer has a fixed pool of SURFACES_MAX surfaces, by what its VAAPI driver says it
+  * is (vaQueryVendorString()).
+  * nvidia-vaapi-driver ("VA-API NVDEC driver [direct backend]" or "[egl backend]", vabackend.c) gives a decoder
+diff --git a/tools/dvbridge/dvbridge_fel.h b/tools/dvbridge/dvbridge_fel.h
+index 85f99ed815f4d7380e90c61e6dce504c891ffa5e..2f5070869f77f5f0c72c84c61a9b0aaaa63572cc 100644
+--- a/tools/dvbridge/dvbridge_fel.h
++++ b/tools/dvbridge/dvbridge_fel.h
+@@ -101,10 +101,16 @@ struct dvbridge_fel_surfaces {
+     unsigned uncounted; /* pictures whose surface could not be counted (live and peak are low by as many) */
+     unsigned limit;     /* the most the layer holds: an access unit waits while it holds as many */
+     unsigned waits;     /* access units that waited for a surface to be given back */
+-    unsigned synced;    /* Hades: surfaces taken again that still had the copy of their last picture pending, and
+-                           were waited for (nvidia-vaapi-driver) */
++    unsigned synced;    /* calls to vaSyncSurface before reuse that took more than 0.1 ms */
+ };
+ void dvbridge_fel_surface_counts(const struct dvbridge_fel *fel, struct dvbridge_fel_surfaces *out);
++/* Status counts are separate from elapsed time. Preserve the layout of dvbridge_fel_surfaces. */
++struct dvbridge_fel_sync {
++    unsigned decode_errors;
++    unsigned other_errors;
++    int last_other;
++};
++void dvbridge_fel_sync_counts(const struct dvbridge_fel *fel, struct dvbridge_fel_sync *out);
+ /* Enhancement packets discarded while waiting for a random-access point since the last reset. */
+ unsigned dvbridge_fel_preroll_packets(const struct dvbridge_fel *fel);
+ /* Enhancement pictures whose picture order differed from the base picture carrying them, and
+diff --git a/xbmc/cores/VideoPlayer/Buffers/DmaBufIdentityCache.h b/xbmc/cores/VideoPlayer/Buffers/DmaBufIdentityCache.h
+index 62615a7fcb8c2e5d0db148af17c15e63fa7eac93..7d7c80a3008041787fbb80eebfd7a7bf69b0fb76 100644
+--- a/xbmc/cores/VideoPlayer/Buffers/DmaBufIdentityCache.h
++++ b/xbmc/cores/VideoPlayer/Buffers/DmaBufIdentityCache.h
+@@ -36,6 +36,9 @@ public:
+   //! \brief Register a nonzero handle for identity+salt.
+   void Insert(const DmaBufIdentity& identity, uint32_t handle, uint64_t salt = 0);
+ 
++  //! \brief True if Reap could return a handle. Pins may still keep all of them alive.
++  bool NeedsReap() const { return !m_doomed.empty() || m_entries.size() > m_maxEntries; }
++
+   //! \brief Handles to destroy now (doomed plus LRU overflow); protected handles are never returned.
+   std::vector<uint32_t> Reap(std::span<const uint32_t> protectedHandles);
+   std::vector<uint32_t> Reap(std::initializer_list<uint32_t> protectedHandles)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 8b18de112f17c105994ab704cbe5919713f3c4df..7a6bfd99c290bddda23cbc24d11bc9fe30c8a0e4 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1367,20 +1367,28 @@ void CDVDVideoCodecFFmpeg::Dispose()
+   // time the layer started again, and the line of the resynchronization says why)
+   dvbridge_fel_surfaces surfaces{};
+   dvbridge_fel_surface_counts(m_dvFel.get(), &surfaces);
+-  if (surfaces.peak || surfaces.none_free)
++  if (surfaces.peak || surfaces.none_free || surfaces.uncounted)
+     CLog::Log(LOGINFO,
+-              "DV FEL: at most {} surfaces of the enhancement layer were held at once ({}{}, at most {}); {} "
++              "DV FEL: {} {} surfaces of the enhancement layer were held at once ({}{}, at most {}); {} "
+               "enhancement access units waited for one to be given back, and {} pictures of the layer found none "
+               "free{}{}",
+-              surfaces.peak,
++              surfaces.uncounted ? "at least" : "at most", surfaces.peak,
+               surfaces.pool ? "of the fixed pool of its decoder, " : "its decoder's pool grows as they are needed",
+               surfaces.pool ? std::to_string(surfaces.pool) : std::string(), surfaces.limit, surfaces.waits,
+               surfaces.none_free, surfaces.uncounted ? "; some pictures could not be counted" : "",
+               surfaces.synced
+-                  ? StringUtils::Format("; {} surfaces taken again still had the copy of their "
+-                                        "last picture pending, and were waited for",
++                  ? StringUtils::Format("; {} calls to vaSyncSurface before reuse took more than 0.1 ms",
+                                         surfaces.synced)
+                   : std::string());
++  dvbridge_fel_sync syncErrors{};
++  dvbridge_fel_sync_counts(m_dvFel.get(), &syncErrors);
++  if (syncErrors.decode_errors)
++    CLog::Log(LOGWARNING, "DV FEL: vaSyncSurface before reuse reported decode errors = {}",
++              syncErrors.decode_errors);
++  if (syncErrors.other_errors)
++    CLog::Log(LOGWARNING,
++              "DV FEL: vaSyncSurface before reuse reported other errors = {}, last status = {}",
++              syncErrors.other_errors, syncErrors.last_other);
+   m_dvNotDecoded = 0;
+   m_dvNotDecodedLogged = false;
+   m_dvDecodedAgain = 0;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index 9f671b5539ddb72eb9fa1b69db2d92f1f9e4b522..59e63bed4c0bbe650831fb96d76fd41e4817c5d5 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -958,6 +958,16 @@ bool CDecoder::Reuse(AVCodecContext* avctx, const enum AVPixelFormat fmt)
+   return true;
+ }
+ 
++void SurfaceSyncErrors::Report(const char* stage)
++{
++  if (decodeErrors)
++    CLog::Log(LOGWARNING, "VAAPI: vaSyncSurface {} reported decode errors = {}", stage, decodeErrors);
++  if (otherErrors)
++    CLog::Log(LOGWARNING, "VAAPI: vaSyncSurface {} reported other errors = {}, last status = {}",
++              stage, otherErrors, lastOther);
++  *this = {};
++}
++
+ void CDecoder::Close()
+ {
+   CLog::Log(LOGINFO, "VAAPI::{}", __FUNCTION__);
+@@ -968,10 +978,10 @@ void CDecoder::Close()
+   if (m_reuseLast && m_reuseHanded)
+     CLog::Log(LOGINFO,
+               "VAAPI: the surface given back last went out first (nvidia-vaapi-driver): {} of {} "
+-              "surfaces handed out waited more than 0.1 ms in their sync before they were decoded "
+-              "into (the copy of their last picture was still pending)",
++              "calls to vaSyncSurface before reuse took more than 0.1 ms",
+               m_reuseWaited, m_reuseHanded);
+   m_reuseHanded = m_reuseWaited = 0;
++  m_reuseSync.Report("before reuse");
+ 
+   FiniVAAPIOutput();
+ 
+@@ -1079,11 +1089,14 @@ int CDecoder::FFGetBuffer(AVCodecContext *avctx, AVFrame *pic, int flags)
+   if (va->m_reuseLast)
+   {
+     const auto syncStart = std::chrono::steady_clock::now();
+-    vaSyncSurface(va->m_vaapiConfig.dpy, surf);
+-    // (a wait of more than a tenth of a millisecond: a copy was pending; told in Close())
++    const VAStatus status = vaSyncSurface(va->m_vaapiConfig.dpy, surf);
++    const auto elapsed = std::chrono::steady_clock::now() - syncStart;
++    // Elapsed time alone cannot identify a pending copy. A decode error
++    // may describe the previous picture, even after the wait completed.
+     ++va->m_reuseHanded;
+-    if (std::chrono::steady_clock::now() - syncStart > std::chrono::microseconds(100))
++    if (elapsed > std::chrono::microseconds(100))
+       ++va->m_reuseWaited;
++    va->m_reuseSync.Record(status);
+   }
+ 
+   pic->data[1] = pic->data[2] = NULL;
+@@ -1860,6 +1873,7 @@ void COutput::OnStartup()
+ 
+ void COutput::OnExit()
+ {
++  m_outputSync.Report("at output");
+   CLog::Log(LOGINFO, "COutput::OnExit: Output Thread terminated");
+ }
+ 
+@@ -2482,7 +2496,7 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
+ 
+   if (pic.source->UseVideoSurface())
+   {
+-    vaSyncSurface(m_config.dpy, pic.videoSurface);
++    m_outputSync.Record(vaSyncSurface(m_config.dpy, pic.videoSurface));
+     pic.id = m_bufferPool->procPicId++;
+     m_bufferPool->processedPicsAway.push_back(pic);
+     retPic->procPic = pic;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+index 0d582a336610a421ede0a19fb03ad0ae52d0f8de..ba1b721d3374cfb612ba04e9ecd8fff732bd47a6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+@@ -316,6 +316,31 @@ public:
+   };
+ };
+ 
++// The decoder and the output thread each own their counters. A status
++// describes one call, not necessarily a different picture or a failed wait.
++struct SurfaceSyncErrors
++{
++  void Record(VAStatus status)
++  {
++    if (status == VA_STATUS_SUCCESS)
++      return;
++
++    if (status == VA_STATUS_ERROR_DECODING_ERROR)
++      ++decodeErrors;
++    else
++    {
++      ++otherErrors;
++      lastOther = status;
++    }
++  }
++
++  void Report(const char* stage);
++
++  unsigned int decodeErrors{0};
++  unsigned int otherErrors{0};
++  VAStatus lastOther{VA_STATUS_SUCCESS};
++};
++
+ struct SDiMethods
+ {
+   EINTERLACEMETHOD diMethods[8];
+@@ -383,6 +408,7 @@ protected:
+   CPostproc *m_pp;
+   std::list<std::shared_ptr<CPostproc>> m_discardedPostprocs;
+   SDiMethods m_diMethods;
++  SurfaceSyncErrors m_outputSync;
+ };
+ 
+ //-----------------------------------------------------------------------------
+@@ -612,9 +638,10 @@ protected:
+   //! Hades: the surfaces and render pictures kept for HDR10 measured further ahead (SceneAhead.h;
+   //! GetLookAheadReferences())
+   unsigned m_sceneAheadMore = 0;
+-  //! Hades: ... the surfaces handed out so, and those whose sync waited (Close())
++  //! Reuse calls, calls taking more than 0.1 ms and errors reported at Close().
+   unsigned int m_reuseHanded = 0;
+   unsigned int m_reuseWaited = 0;
++  SurfaceSyncErrors m_reuseSync;
+   int m_getBufferError;
+ 
+   COutput m_vaapiOutput;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.cpp
+index c59286a918e29f00b38ade38e6232f5caf35a5bd..84c7267470e2062e4534264b7be383ff7d28f0f1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.cpp
+@@ -12,8 +12,6 @@
+ #include "utils/EGLUtils.h"
+ #include "utils/log.h"
+ 
+-#include "platform/posix/utils/FileHandle.h"
+-
+ #include <algorithm>
+ #include <iterator>
+ #include <optional>
+@@ -152,11 +150,59 @@ void CVaapi2Texture::Init(InteropInfo& interop)
+   m_hasPlaneModifiers = CEGLUtils::HasExtension(m_interop.eglDisplay, MODIFIERS_EXTENSION);
+ }
+ 
++// A descriptor belongs to one export. Keep its objects alive until EGL
++// has taken its references, or close them before waiting on a cache hit.
++struct CVaapi2Texture::Export
++{
++  explicit Export(CVaapiRenderPicture* pic)
++  {
++    for (auto& object : surface.objects)
++      object.fd = -1;
++    status = vaExportSurfaceHandle(
++        pic->vadsp, pic->procPic.videoSurface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++        VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &surface);
++  }
++
++  Export(const Export&) = delete;
++  Export& operator=(const Export&) = delete;
++  ~Export()
++  {
++    if (status == VA_STATUS_SUCCESS)
++      Close();
++  }
++
++  void Close()
++  {
++    for (uint32_t i = 0; i < surface.num_objects && i < std::size(surface.objects); ++i)
++    {
++      const int fd = surface.objects[i].fd;
++      if (fd >= 0)
++        close(fd);
++    }
++    surface.num_objects = 0;
++  }
++
++  VADRMPRIMESurfaceDescriptor surface;
++  VAStatus status;
++};
++
+ bool CVaapi2Texture::Import(CVaapiRenderPicture* pic)
+ {
+   if (m_imported)
+     return true;
+ 
++  const Export exported(pic);
++  if (exported.status != VA_STATUS_SUCCESS)
++  {
++    CLog::Log(LOGWARNING, "CVaapi2Texture::Import: vaExportSurfaceHandle failed - Error: {} ({})",
++              vaErrorStr(exported.status), exported.status);
++    return false;
++  }
++  return ImportExported(pic, exported);
++}
++
++bool CVaapi2Texture::ImportExported(CVaapiRenderPicture* pic, const Export& exported)
++{
+   auto failImport = [this]()
+   {
+     // also destroys images/textures a partly failed import created
+@@ -164,28 +210,11 @@ bool CVaapi2Texture::Import(CVaapiRenderPicture* pic)
+     return false;
+   };
+ 
+-  VAStatus status;
+-
+-  VADRMPRIMESurfaceDescriptor surface;
+-
+-  status = vaExportSurfaceHandle(pic->vadsp, pic->procPic.videoSurface,
+-    VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+-    VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+-    &surface);
+-
+-  if (status != VA_STATUS_SUCCESS)
+-  {
+-    CLog::Log(LOGWARNING, "CVaapi2Texture::Import: vaExportSurfaceHandle failed - Error: {} ({})",
+-              vaErrorStr(status), status);
++  const auto& surface = exported.surface;
++  if (!surface.num_layers || !surface.num_objects || surface.num_objects > std::size(surface.objects))
+     return failImport();
+-  }
+-
+-  // EGL takes its own dma-buf reference at import; the fds need not outlive this function
+-  std::array<KODI::UTILS::POSIX::CFileHandle, 4> drmFDs;
+-  for (uint32_t object = 0; object < surface.num_objects && object < drmFDs.size(); object++)
+-    drmFDs[object].attach(surface.objects[object].fd);
+ 
+-  status = vaSyncSurface(pic->vadsp, pic->procPic.videoSurface);
++  const VAStatus status = vaSyncSurface(pic->vadsp, pic->procPic.videoSurface);
+   if (status != VA_STATUS_SUCCESS)
+   {
+     CLog::Log(LOGERROR, "CVaapi2Texture::Import: vaSyncSurface - Error: {} ({})",
+@@ -259,6 +288,7 @@ void CVaapi2Texture::Reset()
+       m_interop.eglDestroyImageKHR(m_interop.eglDisplay, texture->eglImage);
+       texture->eglImage = EGL_NO_IMAGE_KHR;
+       glDeleteTextures(1, &texture->glTexture);
++      texture->glTexture = 0;
+     }
+   }
+ 
+@@ -290,7 +320,8 @@ std::optional<DRMPRIME::DmaBufIdentity> IdentityFromVaDescriptor(
+     const VADRMPRIMESurfaceDescriptor& surface, uint32_t width, uint32_t height)
+ {
+   if (surface.num_objects < 1 || surface.num_objects > AV_DRM_MAX_PLANES ||
+-      surface.num_layers < 1 || surface.num_layers > AV_DRM_MAX_PLANES)
++      surface.num_objects > std::size(surface.objects) ||
++      surface.num_layers < 1 || surface.num_layers > 2)
+     return std::nullopt;
+ 
+   DRMPRIME::DmaBufIdentity identity;
+@@ -309,6 +340,9 @@ std::optional<DRMPRIME::DmaBufIdentity> IdentityFromVaDescriptor(
+   identity.nbPlanes = surface.num_layers;
+   for (uint32_t i = 0; i < surface.num_layers; i++)
+   {
++    // A hit must meet the same one-plane-per-layer contract as an import.
++    if (surface.layers[i].num_planes != 1 || surface.layers[i].object_index[0] >= surface.num_objects)
++      return std::nullopt;
+     identity.objectIndex[i] = surface.layers[i].object_index[0];
+     identity.offset[i] = surface.layers[i].offset[0];
+     identity.pitch[i] = surface.layers[i].pitch[0];
+@@ -327,29 +361,31 @@ void CVaapiTexturePool::Init(InteropInfo& interop)
+ CVaapi2Texture* CVaapiTexturePool::Get(CVaapiRenderPicture* pic,
+                                        std::span<CVaapiTexture* const> inUse)
+ {
+-  VADRMPRIMESurfaceDescriptor surface;
+-  VAStatus status = vaExportSurfaceHandle(
+-      pic->vadsp, pic->procPic.videoSurface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+-      VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &surface);
+-  if (status != VA_STATUS_SUCCESS)
++  CVaapi2Texture::Export exported(pic);
++  if (exported.status != VA_STATUS_SUCCESS)
+   {
+     CLog::Log(LOGWARNING, "CVaapiTexturePool::{}: vaExportSurfaceHandle failed - Error: {} ({})",
+-              __FUNCTION__, vaErrorStr(status), status);
++              __FUNCTION__, vaErrorStr(exported.status), exported.status);
+     return nullptr;
+   }
+ 
+-  // this export only identifies the memory; Import on a miss re-exports its own fds
++  const auto& surface = exported.surface;
+   const auto identity = IdentityFromVaDescriptor(surface, pic->DVDPic.iWidth, pic->DVDPic.iHeight);
+-  for (uint32_t i = 0; i < surface.num_objects; i++)
+-    close(surface.objects[i].fd);
+   if (!identity)
+     return nullptr;
+ 
+-  uint32_t handle = m_cache.Lookup(*identity);
++  // The VA fourcc describes the whole surface. EGL imports each layer with
++  // its own DRM fourcc, even when the objects and strides are unchanged.
++  const uint64_t formats = surface.layers[0].drm_format |
++                           (surface.num_layers == 2
++                                ? static_cast<uint64_t>(surface.layers[1].drm_format) << 32
++                                : 0);
++  uint32_t handle = m_cache.Lookup(*identity, formats);
+   if (handle)
+   {
+-    // Import syncs only on a miss; a cached texture still needs this frame's decode done
+-    status = vaSyncSurface(pic->vadsp, pic->procPic.videoSurface);
++    exported.Close();
++    // A cached texture still needs this frame's decode done.
++    const VAStatus status = vaSyncSurface(pic->vadsp, pic->procPic.videoSurface);
+     if (status != VA_STATUS_SUCCESS)
+     {
+       CLog::Log(LOGERROR, "CVaapiTexturePool::{}: vaSyncSurface - Error: {} ({})", __FUNCTION__,
+@@ -372,15 +408,22 @@ CVaapi2Texture* CVaapiTexturePool::Get(CVaapiRenderPicture* pic,
+       m_entries[slot]->Init(m_interop);
+     }
+ 
+-    if (!m_entries[slot]->Import(pic))
++    // Import exactly the memory and layout used for the lookup.
++    if (!m_entries[slot]->ImportExported(pic, exported))
+     {
+       m_free.push_back(slot);
+       return nullptr;
+     }
++    exported.Close();
+     handle = static_cast<uint32_t>(slot) + 1;
+-    m_cache.Insert(*identity, handle);
++    m_cache.Insert(*identity, handle, formats);
+   }
+ 
++  // Only build the pin list when something could actually be released.
++  // A hit can still retire a texture after its last pin went away.
++  if (!m_cache.NeedsReap())
++    return m_entries[handle - 1].get();
++
+   // protect the returned texture and every texture in use. scan m_entries, not the
+   // cache: a texture whose cache entry Lookup already doomed is gone from the cache
+   // but can still be in use
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.h
+index 9f7488f71e6e7145bcef4e8d5f62c6e3589885ab..ba0ff45429638c1cfff03d28c6e2b843d85f1b9c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.h
+@@ -70,6 +70,10 @@ public:
+   static void TestInteropFormats(VADisplay vaDpy, EGLDisplay eglDisplay, CCapabilities& caps);
+ 
+ private:
++  friend class CVaapiTexturePool;
++  struct Export;
++  bool ImportExported(CVaapiRenderPicture* pic, const Export& exported);
++
+   static bool TestEsh(VADisplay vaDpy, EGLDisplay eglDisplay, std::uint32_t rtFormat, std::int32_t pixelFormat);
+ 
+   struct MappedTexture

@@ -1,0 +1,1104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 07:15:59 +0000
+Subject: [PATCH] [profiles] Keep the outgoing window and saves with their
+ account
+
+A closing video list can wait for a thumbnail reader that needs the
+profile lock to open its database. Release all levels while stopping
+the old view and its workers. Recheck the account after callbacks and
+keep the next view pending until both services and skin are ready.
+
+Remember a failed master load so the next login retries its settings
+and databases. Fall back to the login window if setup fails. Keep a
+profile on a failed list write and retire its delayed skin saves
+before removing its directory.
+---
+ xbmc/addons/Skin.cpp                          |  38 +-
+ xbmc/addons/Skin.h                            |   3 +
+ xbmc/application/Application.cpp              |  13 +-
+ .../ApplicationMessageHandling.cpp            |  16 +-
+ xbmc/application/ApplicationSkinHandling.cpp  |  59 ++-
+ xbmc/application/ApplicationSkinHandling.h    |   3 +
+ xbmc/guilib/GUIWindowManager.cpp              |  44 +-
+ xbmc/guilib/GUIWindowManager.h                |   7 +
+ xbmc/profiles/ProfileManager.cpp              | 390 ++++++++++++++----
+ xbmc/profiles/ProfileManager.h                |  23 +-
+ 10 files changed, 501 insertions(+), 95 deletions(-)
+
+diff --git a/xbmc/addons/Skin.cpp b/xbmc/addons/Skin.cpp
+index 45a3c7f168d70ce632b40fec42696cbb23607127..92517fc13af86f87f92662a5419b841df2519435 100644
+--- a/xbmc/addons/Skin.cpp
++++ b/xbmc/addons/Skin.cpp
+@@ -79,7 +79,9 @@ public:
+ 
+   void OnTimeout() override;
+   void TriggerSave();
++  void Stop();
+ private:
++  bool m_stopped{false};
+   CAddon &m_addon;
+   CTimer m_timer;
+   CCriticalSection m_critical;
+@@ -982,13 +984,31 @@ CSkinSettingPtr CSkinInfo::ParseSetting(const TiXmlElement* element)
+   return setting;
+ }
+ 
++void CSkinInfo::DetachProfile()
++{
++  // The timer may already be serializing this instance. Wait for it
++  // without holding the settings lock before retiring its directory.
++  m_settingsUpdateHandler->Stop();
++
++  // The only open controls belong to a skin that cannot be reopened.
++  // Keep their numeric ids but discard the previous account's values.
++  // Changes made here are temporary and must not reach either profile.
++  std::unique_lock lock(m_settingsCritical);
++  m_profileDetached = true;
++  for (const auto& [_, item] : m_strings)
++    item->value.clear();
++  for (const auto& [_, item] : m_bools)
++    item->value = false;
++  m_settings.clear();
++}
++
+ bool CSkinInfo::SettingsLoaded(AddonInstanceId id /* = ADDON_SETTINGS_ID */) const
+ {
+   if (id != ADDON_SETTINGS_ID)
+     return false;
+ 
+   std::unique_lock lock(m_settingsCritical);
+-  return !m_strings.empty() || !m_bools.empty();
++  return !m_profileDetached && (!m_strings.empty() || !m_bools.empty());
+ }
+ 
+ bool CSkinInfo::SettingsFromXML(const CXBMCTinyXML& doc,
+@@ -1003,6 +1023,8 @@ bool CSkinInfo::SettingsFromXML(const CXBMCTinyXML& doc,
+   }
+ 
+   std::unique_lock lock(m_settingsCritical);
++  if (m_profileDetached)
++    return false;
+   m_settings.clear();
+   m_strings.clear();
+   m_bools.clear();
+@@ -1044,6 +1066,9 @@ bool CSkinInfo::SettingsToXML(CXBMCTinyXML& doc, AddonInstanceId id /* = ADDON_S
+ 
+   TiXmlElement* settingsElement = settingsNode->ToElement();
+   std::unique_lock lock(m_settingsCritical);
++  // The timer may have passed HasSettingsToSave just before detaching.
++  if (m_profileDetached)
++    return false;
+   for (const auto& [_, settingbool] : m_bools)
+   {
+     if (!settingbool->Serialize(settingsElement))
+@@ -1059,6 +1084,15 @@ bool CSkinInfo::SettingsToXML(CXBMCTinyXML& doc, AddonInstanceId id /* = ADDON_S
+   return true;
+ }
+ 
++void CSkinSettingUpdateHandler::Stop()
++{
++  {
++    std::unique_lock lock(m_critical);
++    m_stopped = true;
++  }
++  m_timer.Stop(true);
++}
++
+ void CSkinSettingUpdateHandler::OnTimeout()
+ {
+   m_addon.SaveSettings();
+@@ -1067,6 +1101,8 @@ void CSkinSettingUpdateHandler::OnTimeout()
+ void CSkinSettingUpdateHandler::TriggerSave()
+ {
+   std::unique_lock lock(m_critical);
++  if (m_stopped)
++    return;
+   if (m_timer.IsRunning())
+     m_timer.Restart();
+   else
+diff --git a/xbmc/addons/Skin.h b/xbmc/addons/Skin.h
+index 93f6383a1a795e0adbad28d7ec049e34ab90bee5..1bc26c64aade207f820e10d6db70843764ce3a4f 100644
+--- a/xbmc/addons/Skin.h
++++ b/xbmc/addons/Skin.h
+@@ -131,6 +131,8 @@ public:
+   //! may reuse it once at the same path if its bytes are unchanged.
+   bool PrepareHome();
+   void DiscardPreparedHome();
++  //! Keep control ids usable if both skins fail during a profile switch.
++  void DetachProfile();
+   std::unique_ptr<TiXmlElement> TakePreparedHome(const std::string& path);
+ 
+   void Start();
+@@ -319,6 +321,7 @@ private:
+   std::map<int, CSkinSettingStringPtr> m_strings;
+   std::map<int, CSkinSettingBoolPtr> m_bools;
+   std::map<std::string, CSkinSettingPtr, std::less<>> m_settings;
++  bool m_profileDetached{false};
+   mutable CCriticalSection m_settingsCritical;
+   std::unique_ptr<CSkinSettingUpdateHandler> m_settingsUpdateHandler;
+ };
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 8905933e9afae98d1bc407cd35ddbb8705f0f765..4878db9a98cb8b8c6b7cc0e77839c7d013b690d1 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -1058,6 +1058,14 @@ void CApplication::Render()
+ 
+ bool CApplication::OnAction(const CAction &action)
+ {
++  // During login only a modal dialog may need input. Do not let an
++  // unhandled action fall through to a built-in or a global shortcut.
++  if (auto* gui = CServiceBroker::GetGUI(); gui && gui->GetWindowManager().IsSwitchingProfile())
++  {
++    gui->GetWindowManager().OnAction(action);
++    return true;
++  }
++
+   // special case for switching between GUI & fullscreen mode.
+   if (action.GetID() == ACTION_SHOW_GUI)
+   { // Switch to fullscreen mode if we can
+@@ -3509,7 +3517,10 @@ void CApplication::SetLoggingIn(bool switchingProfiles)
+   // because in that case we have already loaded the new profile and
+   // would therefore write the previous skin's settings into the new profile
+   // instead of into the previous one
+-  GetComponent<CApplicationSkinHandling>()->m_saveSkinOnUnloading = !switchingProfiles;
++  const auto skinHandler = GetComponent<CApplicationSkinHandling>();
++  skinHandler->m_saveSkinOnUnloading = !switchingProfiles;
++  if (switchingProfiles)
++    skinHandler->m_profileLoadFailed = false;
+ }
+ 
+ void CApplication::PrintStartupLog()
+diff --git a/xbmc/application/ApplicationMessageHandling.cpp b/xbmc/application/ApplicationMessageHandling.cpp
+index dd86ee6c5e246bbd1a90d3021daa068254f42bbf..3fe660fe91079e29cc54235dee4cd5e4ab36b4ca 100644
+--- a/xbmc/application/ApplicationMessageHandling.cpp
++++ b/xbmc/application/ApplicationMessageHandling.cpp
+@@ -507,9 +507,6 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
+       if (profile > INVALID_PROFILE_ID)
+       {
+         const auto profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+-        // LoadProfile() would stop them while holding the profile lock
+-        if (static_cast<size_t>(profile) < profileManager->GetNumberOfProfiles())
+-          g_application.StopServiceAddons();
+         profileManager->LoadProfile(static_cast<unsigned int>(profile));
+       }
+     }
+@@ -594,8 +591,14 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
+       }
+       else if (message.GetParam1() == GUI_MSG_UI_READY)
+       {
+-        // remove splash window
+-        CServiceBroker::GetGUI()->GetWindowManager().Delete(WINDOW_SPLASH);
++        // A later profile may already be waiting for its own skin.
++        auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++        if (message.GetSenderId() == WINDOW_SETTINGS_PROFILES &&
++            (windows.IsSwitchingProfile() ||
++             m_app.GetComponent<CApplicationSkinHandling>()->ProfileLoadFailed()))
++          return false;
++        if (!windows.IsSwitchingProfile())
++          windows.Delete(WINDOW_SPLASH);
+ 
+         // show the volumebar if the volume is muted
+         const auto appVolume = m_app.GetComponent<CApplicationVolumeHandling>();
+@@ -608,9 +611,6 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
+         m_app.ConfigureAndEnableAddons();
+ 
+         m_app.DoneInitializing();
+-
+-        if (message.GetSenderId() == WINDOW_SETTINGS_PROFILES)
+-          m_app.GetComponent<CApplicationSkinHandling>()->ReloadSkin(false);
+       }
+       else if (message.GetParam1() == GUI_MSG_WINDOW_RESIZE)
+       {
+diff --git a/xbmc/application/ApplicationSkinHandling.cpp b/xbmc/application/ApplicationSkinHandling.cpp
+index cac5262d3968af25d18381f5387f1cea6214bf47..9599d6d5f42e6c8abd976aea38b675c463970e96 100644
+--- a/xbmc/application/ApplicationSkinHandling.cpp
++++ b/xbmc/application/ApplicationSkinHandling.cpp
+@@ -113,6 +113,7 @@ bool CApplicationSkinHandling::TryLoadSkin(const std::string& skinID, bool recov
+       return false;
+   }
+ 
++  const bool profileChange = !m_saveSkinOnUnloading;
+   // store player and rendering state
+   bool bPreviousPlayingState = false;
+ 
+@@ -131,13 +132,14 @@ bool CApplicationSkinHandling::TryLoadSkin(const std::string& skinID, bool recov
+     if (bPreviousPlayingState)
+       appPlayer->Pause();
+     appPlayer->FlushRenderer();
+-    if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO)
++    if (!profileChange &&
++        CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO)
+     {
+       CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_HOME);
+       previousRenderingState = RENDERING_STATE::VIDEO;
+     }
+-    else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() ==
+-             WINDOW_FULLSCREEN_GAME)
++    else if (!profileChange &&
++             CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_GAME)
+     {
+       CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_HOME);
+       previousRenderingState = RENDERING_STATE::GAME;
+@@ -245,8 +247,9 @@ bool CApplicationSkinHandling::TryLoadSkin(const std::string& skinID, bool recov
+   // leave the graphics lock
+   lock.unlock();
+ 
+-  // restore active window
+-  if (currentWindowID != WINDOW_INVALID)
++  // The profile manager owns the next window after a login. In particular,
++  // the neutral splash does not set the usual active bit for a skin window.
++  if (!profileChange && currentWindowID != WINDOW_INVALID)
+   {
+     auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
+     windows.ActivateWindow(currentWindowID);
+@@ -484,15 +487,50 @@ bool CApplicationSkinHandling::LoadCustomWindows()
+   return true;
+ }
+ 
++void CApplicationSkinHandling::AbortProfileLoad()
++{
++  // The settings path may have changed without a usable profile. Drop
++  // queued choices, prepared documents and writes belonging to its predecessor.
++  m_profileLoadFailed = true;
++  m_pendingSkinReload = false;
++  m_pendingSkinReloadConfirm = false;
++  m_skinChoice = nullptr;
++  m_previewOrigin.reset();
++  m_returnQueued = false;
++  m_confirmSkinChange = true;
++  m_saveSkinOnUnloading = true;
++  if (const auto skin = CServiceBroker::GetGUI()->GetSkinInfo())
++  {
++    skin->DiscardPreparedHome();
++    skin->DetachProfile();
++  }
++}
++
+ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+ {
++  // A message posted before a failed switch must not dismiss the login screen.
++  if (m_profileLoadFailed)
++    return;
++
+   auto gui = CServiceBroker::GetGUI();
+   if (gui == nullptr)
+     return;
+ 
++  // Closing a view can process the previous account's queued reload
++  // before the destination has even installed its settings.
++  if (gui->GetWindowManager().IsSwitchingProfile() &&
++      !CServiceBroker::GetSettingsComponent()->GetProfileManager()->IsProfileWindowPending())
++    return;
++
+   auto skin = gui->GetSkinInfo();
+   if (!skin || m_bInitializing)
+-    return; // Don't allow reload before skin is loaded by system
++  {
++    // Startup posts UI_READY separately. A login's only reload can
++    // reach us first. Keep it until startup and nested rendering end.
++    if (skin && gui->GetWindowManager().IsSwitchingProfile())
++      m_pendingSkinReload = true;
++    return;
++  }
+ 
+   // Reloading destroys every control in every window, and the GUI message handlers
+   // suspended below a nested render loop still hold pointers into that tree. Wait for
+@@ -506,6 +544,8 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+ 
+   // Messages can drain before ProcessPendingSkinReload. Merge the pending
+   // request here as well, and expire any confirmation when logging in.
++  const bool loadingProfile = !m_saveSkinOnUnloading;
++  bool usableSkin = true;
+   confirm = m_saveSkinOnUnloading && (confirm || m_pendingSkinReloadConfirm);
+   m_pendingSkinReload = false;
+   m_pendingSkinReloadConfirm = false;
+@@ -537,7 +577,8 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+   const int owner = (previous || confirm) ? profileId() : -1;
+   const auto stillCurrent = [&]
+   {
+-    return m_saveSkinOnUnloading && owner == profileId() && !m_skinChoice.load() &&
++    return !m_profileLoadFailed && m_saveSkinOnUnloading && owner == profileId() &&
++           !m_skinChoice.load() &&
+            settings->GetString(CSettings::SETTING_LOOKANDFEEL_SKIN) == newSkin;
+   };
+   const auto undo = [&]
+@@ -647,6 +688,8 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+         // No usable replacement. Keep the visible controls and do not
+         // suppress confirmation for the next manual choice.
+         skin->DiscardPreparedHome();
++        skin->DetachProfile();
++        usableSkin = false;
+         m_saveSkinOnUnloading = true;
+       }
+     }
+@@ -657,6 +700,8 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24103));
+   }
+   m_confirmSkinChange = true;
++  if (loadingProfile && m_saveSkinOnUnloading)
++    CServiceBroker::GetSettingsComponent()->GetProfileManager()->FinishProfileWindow(usableSkin);
+ }
+ 
+ void CApplicationSkinHandling::ProcessPendingSkinReload()
+diff --git a/xbmc/application/ApplicationSkinHandling.h b/xbmc/application/ApplicationSkinHandling.h
+index 3cd900f04f093b6c1a36451323df3c47c197157f..5f91e6e7ef5321e92d53c0b9bc1e5684db2da69f 100644
+--- a/xbmc/application/ApplicationSkinHandling.h
++++ b/xbmc/application/ApplicationSkinHandling.h
+@@ -37,6 +37,8 @@ public:
+                            bool& bInitializing);
+ 
+   void UnloadSkin();
++  void AbortProfileLoad();
++  bool ProfileLoadFailed() const { return m_profileLoadFailed; }
+ 
+   bool OnSettingChanged(const CSetting& setting);
+   void ReloadSkin(bool confirm = false);
+@@ -62,6 +64,7 @@ protected:
+   void ProcessPendingSkinReload();
+ 
+   bool m_saveSkinOnUnloading = true;
++  bool m_profileLoadFailed = false;
+   struct SkinChoice
+   {
+     std::weak_ptr<ADDON::CSkinInfo> from;
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index a071931255d65ca5b50ed1a731fa06e06692b935..ad631e8ce86b8a0041c3183ac70f392c8e2dc363 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -825,10 +825,39 @@ void CGUIWindowManager::Delete(int id)
+   }
+ }
+ 
++void CGUIWindowManager::BeginProfileSwitch()
++{
++  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
++  m_switchingProfile = true;
++
++  // UI_READY removes the startup window. Recreate it for this switch,
++  // before remapping any profile paths or starting a nested render loop.
++  if (!GetWindow(WINDOW_SPLASH))
++    Add(new CGUIWindowSplash);
++  const auto dialogs = m_activeDialogs;
++  for (const auto& dialog : dialogs)
++    dialog->Close(true);
++  if (auto* current = GetWindow(GetActiveWindow()))
++    current->Close(true, WINDOW_SPLASH, false);
++  ActivateWindow(WINDOW_SPLASH, {}, true, true);
++  MarkDirty();
++}
++
++void CGUIWindowManager::ResetProfileHistory()
++{
++  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
++  const int current = GetActiveWindow();
++  ClearWindowHistory();
++  if (current != WINDOW_INVALID)
++    m_windowHistory.emplace_back(current);
++}
++
+ void CGUIWindowManager::PreviousWindow()
+ {
+-  // deactivate any window
++  // A single entry would normally take Back to Home.
+   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
++  if (IsSwitchingProfile() || GetActiveWindow() == WINDOW_LOGIN_SCREEN)
++    return;
+   CLog::Log(LOGDEBUG,"CGUIWindowManager::PreviousWindow: Deactivate");
+   int currentWindow = GetActiveWindow();
+   CGUIWindow *pCurrentWindow = GetWindow(currentWindow);
+@@ -936,6 +965,10 @@ void CGUIWindowManager::ActivateWindow(int iWindowID, const std::vector<std::str
+ 
+ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector<std::string>& params, bool swappingWindows, bool force /* = false */)
+ {
++  // Also cover direct and queued activation outside the input path.
++  if (IsSwitchingProfile() && iWindowID != WINDOW_SPLASH)
++    return;
++
+   // translate virtual windows
+   if (iWindowID == WINDOW_START)
+   { // virtual start window
+@@ -1196,7 +1229,12 @@ void CGUIWindowManager::OnApplicationMessage(ThreadMessage* pMsg)
+       {
+         CGUIWindow *pWindow = GetWindow(pMsg->param1);
+         if (pWindow)
+-          pWindow->OnAction(*action);
++        {
++          // Action(...,window) goes straight to its target. During a
++          // switch only a currently running modal should receive input.
++          if (!IsSwitchingProfile() || (pWindow->IsModalDialog() && pWindow->IsDialogRunning()))
++            pWindow->OnAction(*action);
++        }
+         else
+           CLog::Log(LOGWARNING, "Failed to get window with ID {} to send an action to",
+                     pMsg->param1);
+@@ -1361,6 +1399,8 @@ bool CGUIWindowManager::HandleAction(CAction const& action) const
+     if (topmost > m_activeDialogs.size())
+       topmost = m_activeDialogs.size();
+   }
++  if (IsSwitchingProfile())
++    return true;
+   lock.unlock();
+   CGUIWindow* window = GetWindow(GetActiveWindow());
+   if (window)
+diff --git a/xbmc/guilib/GUIWindowManager.h b/xbmc/guilib/GUIWindowManager.h
+index f44a31af7610c5a4252d7d18635264441965e3a2..b7f1175b766275770a2f12fba44f74ed645e33a3 100644
+--- a/xbmc/guilib/GUIWindowManager.h
++++ b/xbmc/guilib/GUIWindowManager.h
+@@ -16,6 +16,7 @@
+ #include "guilib/WindowIDs.h"
+ #include "messaging/IMessageTarget.h"
+ 
++#include <atomic>
+ #include <list>
+ #include <memory>
+ #include <unordered_map>
+@@ -69,6 +70,11 @@ public:
+   void ChangeActiveWindow(int iNewID, const std::string &strPath = "");
+   void ActivateWindow(int iWindowID, const std::vector<std::string>& params, bool swappingWindows = false, bool force = false);
+   void PreviousWindow();
++  //! Retain only the current window when entering a different profile.
++  void ResetProfileHistory();
++  void BeginProfileSwitch();
++  void EndProfileSwitch() { m_switchingProfile = false; }
++  bool IsSwitchingProfile() const { return m_switchingProfile; }
+ 
+   /**
+    * \brief Switch window to fullscreen
+@@ -313,6 +319,7 @@ private:
+   std::vector<std::shared_ptr<CGUIWindow>> m_deleteWindows;
+ 
+   std::deque<int> m_windowHistory;
++  std::atomic_bool m_switchingProfile{false};
+ 
+   IWindowManagerCallback* m_pCallback;
+   std::list< std::pair<CGUIMessage*,int> > m_vecThreadMessages;
+diff --git a/xbmc/profiles/ProfileManager.cpp b/xbmc/profiles/ProfileManager.cpp
+index 516229dad37cc7f83a64ec0dea5a712c615f7c8f..268a49d3ce30e14fcc43a812707c6ff6dec5c981 100644
+--- a/xbmc/profiles/ProfileManager.cpp
++++ b/xbmc/profiles/ProfileManager.cpp
+@@ -23,6 +23,7 @@
+ #include "addons/Skin.h"
+ #include "application/Application.h" //! @todo Remove me
+ #include "application/ApplicationPowerHandling.h"
++#include "application/ApplicationSkinHandling.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "events/EventLog.h"
+ #include "events/EventLogManager.h"
+@@ -80,6 +81,42 @@ using namespace XFILE;
+ 
+ static CProfile EmptyProfile;
+ 
++namespace
++{
++// Closing a window can pump another profile message on the same thread.
++// A nested switch must not wait for its caller or stop the new services.
++class ProfileChange
++{
++public:
++  explicit ProfileChange(std::atomic_flag& busy)
++    : m_active(busy), m_owner(!m_active.test_and_set())
++  {
++  }
++
++  ProfileChange(const ProfileChange&) = delete;
++  ProfileChange& operator=(const ProfileChange&) = delete;
++  ~ProfileChange()
++  {
++    if (m_owner)
++      m_active.clear();
++  }
++
++  explicit operator bool() const { return m_owner; }
++
++private:
++  std::atomic_flag& m_active;
++  const bool m_owner;
++};
++
++bool SameAccount(const CProfile* current, const CProfile& expected)
++{
++  return current && current->getId() == expected.getId() &&
++         current->getDirectory() == expected.getDirectory() &&
++         current->getLockMode() == expected.getLockMode() &&
++         current->getLockCode() == expected.getLockCode();
++}
++} // namespace
++
+ CProfileManager::CProfileManager() : m_eventLogs(new CEventLogManager)
+ {
+ }
+@@ -256,13 +293,13 @@ void CProfileManager::Clear()
+ void CProfileManager::PrepareLoadProfile(unsigned int profileIndex)
+ {
+   CContextMenuManager &contextMenuManager = CServiceBroker::GetContextMenuManager();
+-  ADDON::CServiceAddonManager &serviceAddons = CServiceBroker::GetServiceAddons();
+   PVR::CPVRManager &pvrManager = CServiceBroker::GetPVRManager();
+   CNetworkBase &networkManager = CServiceBroker::GetNetwork();
+ 
+   contextMenuManager.Deinit();
+ 
+-  serviceAddons.Stop();
++  // Service workers may be waiting for the GUI as well as a profile read.
++  g_application.StopServiceAddons();
+ 
+   // stop PVR related services
+   pvrManager.Stop();
+@@ -271,50 +308,92 @@ void CProfileManager::PrepareLoadProfile(unsigned int profileIndex)
+     networkManager.NetworkMessage(CNetworkBase::SERVICES_DOWN, 1);
+ }
+ 
++bool CProfileManager::IsProfileWindowPending() const
++{
++  std::unique_lock lock(m_critical);
++  return m_pendingWindow != nullptr;
++}
++
+ bool CProfileManager::LoadProfile(unsigned int index)
++{
++  const ProfileChange change(m_profileChange);
++  return change && LoadProfileInternal(index);
++}
++
++bool CProfileManager::LoadProfileInternal(unsigned int index)
+ {
+   std::unique_lock lock(m_critical);
+ 
+-  // check if the index is valid or not
+-  if (index >= m_profiles.size())
++  if (index >= m_profiles.size() || m_currentProfile >= m_profiles.size())
+   {
+     CLog::LogF(LOGERROR, "Profile not loaded. Invalid profile id {}", index);
+     return false;
+   }
+ 
+-  PrepareLoadProfile(index);
++  const auto source = m_currentProfile;
++  const auto previous = m_profiles[source];
++  const auto requested = m_profiles[index];
++  const auto stillSelected = [&]
++  {
++    return source == m_currentProfile && SameAccount(GetProfile(source), previous) &&
++           SameAccount(GetProfile(index), requested);
++  };
++  m_pendingWindow.reset();
++
++  // Close waits for the thumbnail loader. Opening its video database
++  // needs this same lock, including any levels held by the caller.
++  {
++    CSingleExit release(m_critical);
++    auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++    windows.BeginProfileSwitch();
++    windows.ResetProfileHistory();
++    PrepareLoadProfile(index);
++  }
++  if (!stillSelected())
++  {
++    // The selected master may no longer own the open databases.
++    m_profileDataReady = false;
++    CSingleExit release(m_critical);
++    AbortProfileLoad();
++    return false;
++  }
+ 
+-  if (index == MASTER_PROFILE_ID && IsMasterProfile())
++  // The path is selected before loading settings and opening databases.
++  // A failed attempt may already have set the index to the master.
++  if (index == MASTER_PROFILE_ID && IsMasterProfile() && m_profileDataReady)
+   {
++    CSingleExit release(m_critical);
+     CGUIWindow* pWindow = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_HOME);
+     if (pWindow)
+       pWindow->ResetControlStates();
+ 
+     UpdateCurrentProfileDate();
+-    FinalizeLoadProfile();
+-
+-    return true;
++    return FinalizeLoadProfile(requested);
+   }
+ 
+-  // save any settings of the currently used skin but only if the (master)
+-  // profile hasn't just been loaded as a temporary profile for login
+-  auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+-  if (skin && !m_previousProfileLoadedForLogin)
+-    skin->SaveSettings();
+-
+-  // @todo: why is m_settings not used here?
+-  const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-
+-  // unload any old settings
+-  settings->Unload();
+-
+-  // Stop all texture cache jobs and close the old profile's texture database
+-  CServiceBroker::GetTextureCache()->Deinitialize();
+-
+-  // Reset database manager state once database users are stopped (ex. texture cache)
+-  CServiceBroker::GetDatabaseManager().Deinitialize();
++  m_profileDataReady = false;
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  {
++    // Texture cleanup also waits for a timer. Finish the outgoing
++    // account's saves and workers before redirecting its settings path.
++    CSingleExit release(m_critical);
++    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++    if (skin && !m_previousProfileLoadedForLogin)
++      skin->SaveSettings();
++
++    settings->Unload();
++    CServiceBroker::GetTextureCache()->Deinitialize();
++    CServiceBroker::GetDatabaseManager().Deinitialize();
++  }
++  if (!stillSelected())
++  {
++    CSingleExit release(m_critical);
++    AbortProfileLoad();
++    return false;
++  }
+ 
+-  SetCurrentProfileId(index);
++  // UpdateCurrentProfileDate saves the index after database setup.
++  SetCurrentProfileId(index, false);
+   m_previousProfileLoadedForLogin = false;
+ 
+   // load the new settings
+@@ -322,6 +401,8 @@ bool CProfileManager::LoadProfile(unsigned int index)
+   {
+     CLog::Log(LOGFATAL, "CProfileManager: unable to load settings for profile \"{}\"",
+               m_profiles.at(index).getName());
++    CSingleExit release(m_critical);
++    AbortProfileLoad();
+     return false;
+   }
+   settings->SetLoaded();
+@@ -333,8 +414,11 @@ bool CProfileManager::LoadProfile(unsigned int index)
+   {
+     CLog::Log(LOGFATAL, "CProfileManager: unable to initialize databases for profile \"{}\"",
+               m_profiles.at(index).getName());
++    CSingleExit release(m_critical);
++    AbortProfileLoad();
+     return false;
+   }
++  m_profileDataReady = true;
+   // Depends on database initialization, order matters.
+   CServiceBroker::GetTextureCache()->Initialize();
+   CServiceBroker::GetInputManager().LoadKeymaps();
+@@ -374,17 +458,26 @@ bool CProfileManager::LoadProfile(unsigned int index)
+   CUtil::DeleteDirectoryCache();
+   g_directoryCache.Clear();
+ 
+-  lock.unlock();
++  CSingleExit release(m_critical);
+ 
+   UpdateCurrentProfileDate();
+-  FinalizeLoadProfile();
+-
++  const bool loadedProfile = FinalizeLoadProfile(requested);
+   m_profileLoadedForLogin = false;
++  return loadedProfile;
++}
+ 
+-  return true;
++void CProfileManager::AbortProfileLoad()
++{
++  m_profileLoadedForLogin = false;
++  g_passwordManager.bMasterUser = false;
++  g_application.GetComponent<CApplicationSkinHandling>()->AbortProfileLoad();
++  auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++  windows.EndProfileSwitch();
++  windows.ActivateWindow(WINDOW_LOGIN_SCREEN, {}, true, true);
++  windows.Delete(WINDOW_SPLASH);
+ }
+ 
+-void CProfileManager::FinalizeLoadProfile()
++bool CProfileManager::FinalizeLoadProfile(const CProfile& requested)
+ {
+   CContextMenuManager &contextMenuManager = CServiceBroker::GetContextMenuManager();
+   ADDON::CServiceAddonManager &serviceAddons = CServiceBroker::GetServiceAddons();
+@@ -408,14 +501,35 @@ void CProfileManager::FinalizeLoadProfile()
+   // reload the add-ons, or we will first load all add-ons from the master account without checking disabled status
+   addonManager.ReInit();
+ 
+-  // let CApplication know that we are logging into a new profile
++  // Keep the identity that was authorized before closing the old view.
++  // Add-on discovery can process a dialog before the language is loaded.
++  const auto pending = std::make_shared<ProfileWindow>();
++  pending->account = requested;
++  {
++    std::unique_lock lock(m_critical);
++    if (!SameAccount(GetProfile(m_currentProfile), requested))
++    {
++      m_profileDataReady = false;
++      CSingleExit release(m_critical);
++      AbortProfileLoad();
++      return false;
++    }
++    pending->loginOnly = m_profileLoadedForLogin;
++    m_pendingWindow = pending;
++  }
+   g_application.SetLoggingIn(true);
+ 
+   if (!g_application.LoadLanguage(true))
+   {
++    std::unique_lock lock(m_critical);
++    if (m_pendingWindow != pending)
++      return false;
++    m_pendingWindow.reset();
+     CLog::Log(LOGFATAL, "Unable to load language for profile \"{}\"",
+               GetCurrentProfile().getName());
+-    return;
++    CSingleExit release(m_critical);
++    AbortProfileLoad();
++    return false;
+   }
+ 
+   weatherManager.Refresh();
+@@ -436,19 +550,98 @@ void CProfileManager::FinalizeLoadProfile()
+ 
+   stereoscopicsManager.Initialize();
+ 
+-  // Load initial window
+-  auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+-  int firstWindow = skin ? skin->GetFirstWindow() : WINDOW_HOME;
++  // LoadLanguage queues ReloadSkin. Services may have processed that
++  // message already, while the neutral window was still active.
++  std::optional<bool> result;
++  {
++    std::unique_lock lock(m_critical);
++    if (m_pendingWindow != pending)
++      return false;
++    if (!SameAccount(GetProfile(m_currentProfile), requested))
++    {
++      m_pendingWindow.reset();
++      m_profileDataReady = false;
++      CSingleExit release(m_critical);
++      AbortProfileLoad();
++      return false;
++    }
++    pending->servicesReady = true;
++    result = pending->skinAvailable;
++  }
++  if (result)
++    FinishProfileWindow(*result);
++  return true;
++}
+ 
+-  CServiceBroker::GetGUI()->GetWindowManager().ChangeActiveWindow(firstWindow);
++void CProfileManager::FinishProfileWindow(bool skinAvailable)
++{
++  // Synchronous completion already belongs to LoadProfileInternal.
++  // For deferred completion protect the start window and its PIN dialog.
++  const ProfileChange change(m_profileChange);
++  bool loginOnly;
++  {
++    std::unique_lock lock(m_critical);
++    if (!m_pendingWindow)
++      return;
++    // Some services can process messages while starting. Wait for both
++    // the active account and its appearance before publishing UI readiness.
++    if (!m_pendingWindow->servicesReady)
++    {
++      m_pendingWindow->skinAvailable = skinAvailable;
++      return;
++    }
++    if (!SameAccount(GetProfile(m_currentProfile), m_pendingWindow->account))
++    {
++      m_profileDataReady = false;
++      m_pendingWindow.reset();
++      CSingleExit release(m_critical);
++      AbortProfileLoad();
++      return;
++    }
++    loginOnly = m_pendingWindow->loginOnly;
++    m_pendingWindow.reset();
++  }
+ 
+-  //the user interfaces has been fully initialized, let everyone know
++  auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++  windows.EndProfileSwitch();
++  if (loginOnly || !skinAvailable)
++  {
++    // Leave a way back to the profile picker if settings are locked or
++    // their window cannot open. Never unlock a temporary login profile.
++    windows.ChangeActiveWindow(WINDOW_LOGIN_SCREEN);
++    if (!loginOnly)
++    {
++      windows.ActivateWindow(WINDOW_SETTINGS_INTERFACE);
++      const auto* settings = windows.GetWindow(WINDOW_SETTINGS_INTERFACE);
++      if (windows.GetActiveWindow() != WINDOW_SETTINGS_INTERFACE ||
++          !settings || !settings->IsWindowOpen() || !settings->GetFocusedControl())
++        windows.ChangeActiveWindow(WINDOW_LOGIN_SCREEN);
++    }
++  }
++  else
++  {
++    const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++    windows.ChangeActiveWindow(skin ? skin->GetFirstWindow() : WINDOW_HOME);
++  }
++
++  // A non-default start window can refuse activation, for example if
++  // the user cancels its PIN prompt. Keep a usable background when
++  // UI_READY removes the splash. Never open Home for temporary login.
++  if (windows.GetActiveWindow() == WINDOW_SPLASH || windows.GetActiveWindow() == WINDOW_INVALID)
++    windows.ActivateWindow(!loginOnly && skinAvailable ? WINDOW_HOME : WINDOW_LOGIN_SCREEN, {},
++                           true, true);
++
++  // The appearance has been resolved. UI_READY must not load it again.
+   CGUIMessage msg(GUI_MSG_NOTIFY_ALL, WINDOW_SETTINGS_PROFILES, 0, GUI_MSG_UI_READY);
+   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+ }
+ 
+ void CProfileManager::LogOff()
+ {
++  const ProfileChange change(m_profileChange);
++  if (!change)
++    return;
++
+   CNetworkBase &networkManager = CServiceBroker::GetNetwork();
+ 
+   g_application.StopPlaying();
+@@ -463,14 +656,9 @@ void CProfileManager::LogOff()
+ 
+   // Only stop the services when the profile switch that follows will start them again.
+   if (m_currentProfile != MASTER_PROFILE_ID)
+-  {
+     networkManager.NetworkMessage(CNetworkBase::SERVICES_DOWN, 1);
+ 
+-    // LoadProfile() would stop them while holding m_critical
+-    g_application.StopServiceAddons();
+-  }
+-
+-  LoadMasterProfileForLogin();
++  LoadLoginProfile();
+ 
+   g_passwordManager.bMasterUser = false;
+ 
+@@ -488,16 +676,25 @@ void CProfileManager::LogOff()
+ 
+ bool CProfileManager::DeleteProfile(unsigned int index)
+ {
++  const ProfileChange change(m_profileChange);
++  if (!change)
++    return false;
++
+   std::unique_lock lock(m_critical);
+   const CProfile* profile = GetProfile(index);
+-  if (!profile)
++  if (m_pendingWindow)
++    return false;
++  if (!profile || index == MASTER_PROFILE_ID || m_currentProfile >= m_profiles.size())
+   {
+     CLog::LogF(LOGERROR, "Profile not deleted. Invalid profile id {}", index);
+     return false;
+   }
+ 
+   // Grab the directory before we erase the profile from the vector.
+-  std::string strDirectory = profile->getDirectory();
++  const auto original = m_currentProfile;
++  const auto source = m_profiles[original];
++  const auto target = *profile;
++  const auto& strDirectory = target.getDirectory();
+ 
+   CFileItemPtr item =
+       std::make_shared<CFileItem>(URIUtils::AddFileToFolder(GetUserDataFolder(), strDirectory));
+@@ -509,7 +706,34 @@ bool CProfileManager::DeleteProfile(unsigned int index)
+   // Doing it after a profile switch can prevent the confirmation dialog
+   // from ever being shown (the old profile's windows are already gone).
+   CGUIComponent* gui = CServiceBroker::GetGUI();
+-  const bool deleteFiles = gui && gui->ConfirmDelete(item->GetPath());
++  bool deleteFiles;
++  {
++    CSingleExit release(m_critical);
++    deleteFiles = gui && gui->ConfirmDelete(item->GetPath());
++  }
++  if (original != m_currentProfile || !SameAccount(GetProfile(original), source) ||
++      !SameAccount(GetProfile(index), target))
++    return false;
++
++  // The closing window and its workers still belong to the old account.
++  // Keep that account and its folder intact until the master is usable.
++  const auto retiringSkin =
++      index == m_currentProfile && deleteFiles && gui ? gui->GetSkinInfo() : nullptr;
++  if (index == m_currentProfile)
++  {
++    const bool loginOnly = m_profiles[MASTER_PROFILE_ID].getLockMode() != LockMode::EVERYONE;
++    const bool loaded = loginOnly ? LoadLoginProfile() : LoadProfileInternal(MASTER_PROFILE_ID);
++    if (!loaded || !IsMasterProfile() || !SameAccount(GetProfile(index), target))
++      return false;
++    if (loginOnly)
++      g_passwordManager.bMasterUser = false;
++    if (!loginOnly && !m_settings->Save())
++      return false;
++  }
++
++  const auto automatic = m_autoLoginProfile;
++  const auto last = m_lastUsedProfile;
++  const auto current = m_currentProfile;
+ 
+   // Keep auto-login and last-used indices consistent with the vector after
+   // the erase, regardless of which profile is being removed.
+@@ -523,28 +747,32 @@ bool CProfileManager::DeleteProfile(unsigned int index)
+   else if (index < m_lastUsedProfile)
+     --m_lastUsedProfile;
+ 
+-  const bool deletingCurrentProfile = (index == m_currentProfile);
+-
+   m_profiles.erase(m_profiles.begin() + index);
+-
+-  if (deletingCurrentProfile)
+-  {
+-    // Switch away from the deleted profile - this also releases open
+-    // database and texture-cache handles so the folder can be removed.
+-    LoadProfile(MASTER_PROFILE_ID);
+-    m_settings->Save();
+-  }
+-  else if (index < m_currentProfile)
++  if (index < m_currentProfile)
+   {
+     // A profile before the current one was removed; the current index
+     // shifted down, so keep it pointing at the same profile.
+-    SetCurrentProfileId(m_currentProfile - 1);
++    SetCurrentProfileId(m_currentProfile - 1, false);
+   }
+ 
++  // A failed list write must not remove the user's directory.
++  if (!Save())
++  {
++    m_profiles.insert(m_profiles.begin() + index, target);
++    m_autoLoginProfile = automatic;
++    m_lastUsedProfile = last;
++    if (current != m_currentProfile)
++      SetCurrentProfileId(current, false);
++    return false;
++  }
+   if (deleteFiles)
++  {
++    CSingleExit release(m_critical);
++    if (retiringSkin)
++      retiringSkin->DetachProfile();
+     CFileUtils::DeleteItem(item);
+-
+-  return Save();
++  }
++  return true;
+ }
+ 
+ void CProfileManager::CreateProfileFolders()
+@@ -640,20 +868,32 @@ void CProfileManager::UpdateCurrentProfileDate()
+ }
+ 
+ void CProfileManager::LoadMasterProfileForLogin()
++{
++  const ProfileChange change(m_profileChange);
++  if (change)
++    LoadLoginProfile();
++}
++
++bool CProfileManager::LoadLoginProfile()
+ {
+   std::unique_lock lock(m_critical);
+-  // save the previous user
+-  m_lastUsedProfile = m_currentProfile;
+-  if (m_currentProfile != MASTER_PROFILE_ID)
++  if (!IsMasterProfile())
++    m_lastUsedProfile = m_currentProfile;
++  else if (m_profileDataReady &&
++           !g_application.GetComponent<CApplicationSkinHandling>()->ProfileLoadFailed())
+   {
+-    // determines that the (master) profile has only been loaded for login
+-    m_profileLoadedForLogin = true;
+-
+-    LoadProfile(MASTER_PROFILE_ID);
+-
+-    // remember that the (master) profile has only been loaded for login
+-    m_previousProfileLoadedForLogin = true;
++    if (m_pendingWindow)
++      m_pendingWindow->loginOnly = true;
++    else
++      m_lastUsedProfile = MASTER_PROFILE_ID;
++    return true;
+   }
++
++  m_profileLoadedForLogin = true;
++  const bool loaded = LoadProfileInternal(MASTER_PROFILE_ID);
++  m_profileLoadedForLogin = false;
++  m_previousProfileLoadedForLogin = loaded;
++  return loaded;
+ }
+ 
+ bool CProfileManager::GetProfileName(const unsigned int profileId, std::string& name) const
+@@ -756,12 +996,14 @@ void CProfileManager::OnSettingAction(const std::shared_ptr<const CSetting>& set
+     GetEventLog().ShowFullEventLog();
+ }
+ 
+-void CProfileManager::SetCurrentProfileId(unsigned int profileId)
++void CProfileManager::SetCurrentProfileId(unsigned int profileId, bool save)
+ {
+   {
+     std::unique_lock lock(m_critical);
++    m_pendingWindow.reset();
+     m_currentProfile = profileId;
+     CSpecialProtocol::SetProfilePath(GetProfileUserDataFolder());
+   }
+-  Save();
++  if (save)
++    Save();
+ }
+diff --git a/xbmc/profiles/ProfileManager.h b/xbmc/profiles/ProfileManager.h
+index be3b32a0273f207df9a73740838597fc3dd162dc..88ff251f2b95f4010598682b805b1ae9ad9aa409 100644
+--- a/xbmc/profiles/ProfileManager.h
++++ b/xbmc/profiles/ProfileManager.h
+@@ -13,7 +13,9 @@
+ #include "settings/lib/ISettingsHandler.h"
+ #include "threads/CriticalSection.h"
+ 
++#include <atomic>
+ #include <memory>
++#include <optional>
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -55,6 +57,9 @@ public:
+   void Clear();
+ 
+   bool LoadProfile(unsigned int index);
++  bool IsProfileWindowPending() const;
++  //! Finish the queued skin change using the profile that requested it.
++  void FinishProfileWindow(bool skinAvailable);
+   void LogOff();
+ 
+   bool DeleteProfile(unsigned int index);
+@@ -194,17 +199,31 @@ protected:
+ private:
+   /*! \brief Set the current profile id and update the special://profile path
+     \param profileId profile index
++    \param save persist this index now, or let the completed operation save it
+     */
+-  void SetCurrentProfileId(unsigned int profileId);
++  void SetCurrentProfileId(unsigned int profileId, bool save = true);
+ 
+   void PrepareLoadProfile(unsigned int profileIndex);
+-  void FinalizeLoadProfile();
++  bool FinalizeLoadProfile(const CProfile& requested);
++  void AbortProfileLoad();
+ 
+   // Construction parameters
+   std::shared_ptr<CSettings> m_settings;
+ 
+   std::vector<CProfile> m_profiles;
+   bool m_usingLoginScreen = false;
++  bool LoadProfileInternal(unsigned int index);
++  bool LoadLoginProfile();
++  std::atomic_flag m_profileChange{};
++  bool m_profileDataReady{true};
++  struct ProfileWindow
++  {
++    CProfile account;
++    bool loginOnly{false};
++    bool servicesReady{false};
++    std::optional<bool> skinAvailable;
++  };
++  std::shared_ptr<ProfileWindow> m_pendingWindow;
+   bool m_profileLoadedForLogin = false;
+   bool m_previousProfileLoadedForLogin = false;
+   int m_autoLoginProfile{INVALID_PROFILE_ID};

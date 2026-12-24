@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:03:42 +0000
+Subject: [PATCH] [VideoPlayer] Distinguish cache refills from reader seeks
+
+The cache can move the source on its own to fill separate zones.
+Logging all those moves as reader requests obscured the cause of
+buffering. Keep the total in the status and report both counts over
+the same interval without adding work to reads.
+
+Fixes: b64c93c9e8e3 ("[Hades][FileCache] A video read in several places fills zones by turns")
+---
+ xbmc/cores/VideoPlayer/SourceRate.h    | 5 +++--
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 9 +++++----
+ xbmc/cores/VideoPlayer/VideoPlayer.h   | 1 +
+ xbmc/filesystem/FileCache.cpp          | 5 +++--
+ xbmc/filesystem/FileCache.h            | 3 ++-
+ xbmc/filesystem/IFileTypes.h           | 4 +++-
+ 6 files changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/SourceRate.h b/xbmc/cores/VideoPlayer/SourceRate.h
+index b18b9233e283de9cbb44e53eb20013728e15de37..986025529b2d8511cdecdeb92b34c912c43a042c 100644
+--- a/xbmc/cores/VideoPlayer/SourceRate.h
++++ b/xbmc/cores/VideoPlayer/SourceRate.h
+@@ -35,8 +35,9 @@
+  * there were. 1.2.2 measured it from where the input was and what the cache held ahead of it, which
+  * a seek or a demuxer that reads far apart in the file turns into the length of the jump: an MP4
+  * whose index is at its end gave 50998.7 MB in 4 s. The source is what the player waits for only
+- * where the cache waited for it most of the time (SourceLimited()); kodi.log says the seeks, which
+- * a demuxer that reads the sound and the picture of a file far apart makes on every pass.
++ * where the cache waited for it most of the time (SourceLimited()). The log separates source
++ * seeks requested by the reader from those made by the cache to refill its zones. Neither number
++ * counts the user's jumps through the video.
+  */
+ namespace SOURCE_RATE
+ {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index cae00b3cf0a423313f30c3706ca68cd14e8246ae..f1fa1f4490b154bce596ccb50810627b10fa18b7 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3377,6 +3377,7 @@ void CVideoPlayer::WatchBuffering(bool ends)
+       m_buffering.startBytes = bytes;
+       m_buffering.startWaitMs = static_cast<int64_t>(status.sourceWaitMs);
+       m_buffering.startSeeks = status.sourceSeeks;
++      m_buffering.startFillSeeks = status.sourceFillSeeks;
+       m_buffering.counted = counted;
+     }
+     return;
+@@ -3386,7 +3387,6 @@ void CVideoPlayer::WatchBuffering(bool ends)
+   const int64_t sent = bytes - m_buffering.startBytes;
+   const int64_t waited =
+       counted ? static_cast<int64_t>(status.sourceWaitMs) - m_buffering.startWaitMs : -1;
+-  const uint32_t seeks = counted ? status.sourceSeeks - m_buffering.startSeeks : 0;
+   const bool limited = SOURCE_RATE::SourceLimited(ms, waited);
+   const double needed = SOURCE_RATE::Mbits(status.maxrate, 1000);
+   if (ends)
+@@ -3394,6 +3394,8 @@ void CVideoPlayer::WatchBuffering(bool ends)
+     m_buffering.since.reset();
+     m_buffering.startBytes = -1;
+     const double rate = SOURCE_RATE::Mbits(sent, ms);
++    const uint32_t seeks = counted ? status.sourceSeeks - m_buffering.startSeeks : 0;
++    const uint32_t fills = counted ? status.sourceFillSeeks - m_buffering.startFillSeeks : 0;
+     if (ms >= 1000 && sent >= 0)
+       CLog::Log(LOGINFO,
+                 "VideoPlayer: the player buffered for {} ms; its source sent {:.1f} MB meanwhile "
+@@ -3405,9 +3407,8 @@ void CVideoPlayer::WatchBuffering(bool ends)
+                               waited, SOURCE_RATE::Mbits(sent, waited))
+                         : std::string(),
+                 seeks ? StringUtils::Format(
+-                            "; the source was sought {} time(s), the demuxer reading other places of "
+-                            "the file",
+-                            seeks)
++                            "; source seeks: {} for the reader, {} to refill cache zones",
++                            seeks - fills, fills)
+                       : std::string(),
+                 needed,
+                 rate >= needed ? ""
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 372788d9668d2b832730bc4c50f32b4a49e78ebb..e80c4204795bb1d9ae9839b8dd23565eb26bce56 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -962,6 +962,7 @@ protected:
+     int64_t startBytes{-1};
+     int64_t startWaitMs{0};
+     uint32_t startSeeks{0};
++    uint32_t startFillSeeks{0};
+     bool counted{false};
+     bool told{false}; // the user was told that the source is slower than the video (once a file)
+   } m_buffering;
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index a0c7c23c9a9c2d52b68c571a196a918149ee5572..84ab596467a16cae05614a2dc63f60dd8890523d 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -361,7 +361,7 @@ void CFileCache::Process()
+   {
+     const auto seekStart = std::chrono::steady_clock::now();
+     const int64_t result = m_source->Seek(position, SEEK_SET);
+-    m_sourceSeeks.fetch_add(1);
++    m_fillSeeks.fetch_add(1);
+     m_sourceWaitUs.fetch_add(static_cast<uint64_t>(
+         std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now() - seekStart)
+@@ -1212,7 +1212,8 @@ int CFileCache::IoControl(IOControl request, void* param)
+     m_writeRateLowSpeed = 0; // Reset low speed condition
+     status->sourceBytes = m_sourceBytes.load();
+     status->sourceWaitMs = m_sourceWaitUs.load() / 1000;
+-    status->sourceSeeks = m_sourceSeeks.load();
++    status->sourceFillSeeks = m_fillSeeks.load();
++    status->sourceSeeks = m_sourceSeeks.load() + status->sourceFillSeeks;
+     status->sourceCounted = true;
+     return 0;
+   }
+diff --git a/xbmc/filesystem/FileCache.h b/xbmc/filesystem/FileCache.h
+index 052875c8f9fdcf50ecdd3e6910388b1f89f2b99b..a2257e1ab7344029b482658669cc3e51a37e81e0 100644
+--- a/xbmc/filesystem/FileCache.h
++++ b/xbmc/filesystem/FileCache.h
+@@ -175,7 +175,8 @@ public:
+     //! of it took, and its seeks of it, since the cache was opened (SCacheStatus::sourceBytes)
+     std::atomic<uint64_t> m_sourceBytes{0};
+     std::atomic<uint64_t> m_sourceWaitUs{0};
+-    std::atomic<uint32_t> m_sourceSeeks{0};
++    std::atomic<uint32_t> m_sourceSeeks{0}; // source seeks requested by the reader
++    std::atomic<uint32_t> m_fillSeeks{0}; // repositioning the source for the cache's own turns
+     //! the cache thread's: when the source last gave data, and the lines of a stall
+     std::chrono::steady_clock::time_point m_lastSourceData;
+     std::chrono::steady_clock::time_point m_lastStallLog;
+diff --git a/xbmc/filesystem/IFileTypes.h b/xbmc/filesystem/IFileTypes.h
+index e38a3f55bd1992161688331bd4b15801c9092c70..5f1314481fefa675963c010c552480434a606344 100644
+--- a/xbmc/filesystem/IFileTypes.h
++++ b/xbmc/filesystem/IFileTypes.h
+@@ -55,9 +55,11 @@ struct SCacheStatus
+   uint32_t maxrate{0}; /**< maximum allowed read(fill) rate (bytes/second) */
+   uint32_t currate{0}; /**< average read rate (bytes/second) since last position change */
+   uint32_t lowrate{0}; /**< low speed read rate (bytes/second) (if any, else 0) */
++  //! Hades: source seeks made by the cache to fill its zones, included in sourceSeeks below
++  uint32_t sourceFillSeeks{0};
+   //! Hades: what the cache took from its source since it was opened: the bytes, the milliseconds
+   //! that its reads and seeks of the source took (the cache waiting for the source), and the seeks
+-  //! of the source (a reader that went outside what the cache holds). sourceCounted: a cache that
++  //! of the source for the reader and for the cache itself. sourceCounted: a cache that
+   //! counts them (CFileCache); the player measures what a source sends with them
+   //! (VideoPlayer/SourceRate.h)
+   uint64_t sourceBytes{0};

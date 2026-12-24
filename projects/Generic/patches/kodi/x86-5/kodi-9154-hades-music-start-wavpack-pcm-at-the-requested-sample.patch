@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:47:59 +0000
+Subject: [PATCH] [Hades][Music] Start WavPack PCM at the requested sample
+
+Seeking to a track within a WavPack block played its beginning.
+For example, a cue at 720 ms could start at 500 ms.
+
+Use the existing FLAC sample-clock check for lossless PCM when
+the first WavPack block also confirms the index and sample count.
+Keep the old behavior for DSD, hybrid data and ambiguous packets.
+---
+ xbmc/cores/paplayer/VideoPlayerCodec.cpp | 56 ++++++++++++++++++------
+ xbmc/cores/paplayer/VideoPlayerCodec.h   |  2 +-
+ 2 files changed, 43 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.cpp b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+index 610835258172c8c66707512556531b6f8e31581d..8d5b8027660dd5d4c61effee8454aedf139b5d88 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.cpp
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+@@ -29,10 +29,12 @@
+ #include <algorithm>
+ #include <climits>
+ #include <cmath>
++#include <cstring>
+ 
+ extern "C"
+ {
+ #include <libavcodec/defs.h>
++#include <libavutil/intreadwrite.h>
+ }
+ 
+ VideoPlayerCodec::VideoPlayerCodec() : m_processInfo(CProcessInfo::CreateInstance())
+@@ -220,7 +222,7 @@ bool VideoPlayerCodec::InitFormatFromStream(CDemuxStreamAudio* stream, bool allo
+   const int64_t demuxerId = stream->demuxerId;
+   const int uniqueId = stream->uniqueId;
+   const int bitsPerCodedSample = stream->iBitsPerSample;
+-  m_flac = stream->codec == AV_CODEC_ID_FLAC;
++  m_seekCodec = stream->codec;
+ 
+   // Reset format information
+   m_srcFormat = {};
+@@ -426,14 +428,34 @@ bool VideoPlayerCodec::PacketIsBeforeSeek(const DemuxPacket& packet)
+   return true;
+ }
+ 
+-// FLAC has no encoder delay. Only trim a complete frame whose packet
+-// starts on the sample clock and describes exactly that many samples.
+-// A coarse container clock or a change of rate cannot establish this.
+-static size_t FlacSeekPrefix(double target,
+-                             double start,
+-                             double duration,
+-                             unsigned int rate,
+-                             unsigned int samples)
++// WavPack may also carry DSD or hybrid data. For PCM require the first
++// block's own sample index and count to agree with the packet clock.
++// A container may supply a synthetic header with a zero block index.
++static bool IsWavPackPCM(const DemuxPacket& packet, double start, unsigned int rate)
++{
++  const auto* data = packet.pData;
++  if (!data || packet.iSize < 32 || std::memcmp(data, "wvpk", 4) != 0)
++    return false;
++
++  constexpr uint32_t initial = 1u << 11;
++  constexpr uint32_t hybrid = 1u << 3;
++  constexpr uint32_t dsd = 1u << 31;
++  const uint32_t flags = AV_RL32(data + 24);
++  if ((flags & (initial | hybrid | dsd)) != initial || data[10] != 0)
++    return false;
++
++  return std::round(start / DVD_TIME_BASE * rate) == AV_RL32(data + 16) &&
++         std::round(packet.duration / DVD_TIME_BASE * rate) == AV_RL32(data + 20);
++}
++
++// Only trim a complete frame whose packet starts on the sample clock
++// and describes exactly that many samples. A coarse container clock or
++// a change of rate cannot establish this.
++static size_t LosslessSeekPrefix(double target,
++                                 double start,
++                                 double duration,
++                                 unsigned int rate,
++                                 unsigned int samples)
+ {
+   if (!rate || !samples || !(start >= 0 && start < target && target <= DVD_MSEC_TO_TIME(INT_MAX)))
+     return 0;
+@@ -478,10 +500,16 @@ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+       m_skipDecodedOutput = PacketIsBeforeSeek(*pPacket);
+       double start = DVD_NOPTS_VALUE;
+       double duration = 0;
+-      if (target != DVD_NOPTS_VALUE && m_flac && !m_skipDecodedOutput && !pPacket->iSideDataElems)
++      if (target != DVD_NOPTS_VALUE && !m_skipDecodedOutput && !pPacket->iSideDataElems)
+       {
+-        start = pPacket->pts != DVD_NOPTS_VALUE ? pPacket->pts : pPacket->dts;
+-        duration = pPacket->duration;
++        const double pts = pPacket->pts != DVD_NOPTS_VALUE ? pPacket->pts : pPacket->dts;
++        if (m_seekCodec == AV_CODEC_ID_FLAC ||
++            (m_seekCodec == AV_CODEC_ID_WAVPACK &&
++             IsWavPackPCM(*pPacket, pts, m_format.m_sampleRate)))
++        {
++          start = pts;
++          duration = pPacket->duration;
++        }
+       }
+ 
+       pPacket->pts = DVD_NOPTS_VALUE;
+@@ -498,8 +526,8 @@ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+       if (start != DVD_NOPTS_VALUE && m_audioFrame.nb_frames &&
+           m_audioFrame.format.m_sampleRate == m_format.m_sampleRate)
+       {
+-        prefix = FlacSeekPrefix(target, start, duration, m_format.m_sampleRate,
+-                                m_audioFrame.nb_frames);
++        prefix = LosslessSeekPrefix(target, start, duration, m_format.m_sampleRate,
++                                    m_audioFrame.nb_frames);
+       }
+     }
+ 
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.h b/xbmc/cores/paplayer/VideoPlayerCodec.h
+index 37b364ba18615e1bbb0cc51114d0289c138cc8c6..bda5695265b8cb768f093410f164107b1c2c8d9d 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.h
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.h
+@@ -88,7 +88,7 @@ private:
+   std::string m_strFileName;
+   int m_nAudioStream{-1};
+   size_t m_nDecodedLen{0};
+-  bool m_flac{false};
++  AVCodecID m_seekCodec{AV_CODEC_ID_NONE};
+ 
+   //! \brief Time the last Seek() was asked for, until a packet covering it has been read
+   double m_skipToPts{DVD_NOPTS_VALUE};

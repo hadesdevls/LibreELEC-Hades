@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:20:00 +0000
+Subject: [PATCH] [Hades][VAAPI] Keep track of the surface format through
+ deinterlacing
+
+A decoder profile need not describe the depth of its current pictures.
+Preserve the negotiated format, keep a compatible fallback for video
+processing and do not return a stale hardware slot for a software frame.
+---
+ .../VideoPlayer/DVDCodecs/Video/VAAPI.cpp     | 123 ++++++++++++------
+ .../cores/VideoPlayer/DVDCodecs/Video/VAAPI.h |  17 +--
+ .../HwDecRender/RendererVAAPIGLES.cpp         |  17 +--
+ 3 files changed, 96 insertions(+), 61 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index d5f3b0e3ca590a24d1d121cb8727d0a6d87d1c7c..9f671b5539ddb72eb9fa1b69db2d92f1f9e4b522 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -2411,13 +2411,9 @@ void COutput::InitCycle()
+         m_pp = new CVppPostproc();
+         m_config.stats->SetVpp(true);
+       }
+-      if (m_pp->PreInit(m_config))
++      if (!m_pp->PreInit(m_config) || !m_pp->Init(method))
+       {
+-        m_pp->Init(method);
+-      }
+-      else
+-      {
+-        CLog::Log(LOGERROR, "VAAPI output: Postproc preinit failed");
++        CLog::Log(LOGERROR, "VAAPI output: Postprocessor initialization failed");
+         delete m_pp;
+         m_pp = nullptr;
+       }
+@@ -2453,13 +2449,9 @@ void COutput::InitCycle()
+         CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Initializing skip postproc");
+         m_pp = new CSkipPostproc();
+       }
+-      if (m_pp->PreInit(m_config))
+-      {
+-        m_pp->Init(method);
+-      }
+-      else
++      if (!m_pp->PreInit(m_config) || !m_pp->Init(method))
+       {
+-        CLog::Log(LOGERROR, "VAAPI output: Postproc preinit failed");
++        CLog::Log(LOGERROR, "VAAPI output: Postprocessor initialization failed");
+         delete m_pp;
+         m_pp = nullptr;
+       }
+@@ -2481,10 +2473,6 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
+   retPic = m_bufferPool->GetVaapi();
+   retPic->DVDPic.SetParams(pic.DVDPic);
+ 
+-  // Stamp the surface fourcc so renderers can dispatch sampling per-fourcc
+-  // (NV12/P010/P012/P016 semi-planar vs YUY2/Y210 packed).
+-  pic.fourcc = m_config.pixelFormat;
+-
+   if (!pic.source)
+   {
+     CLog::Log(LOGERROR, "VAAPI::ProcessPicture - pic has no source");
+@@ -2504,7 +2492,9 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
+   {
+     av_frame_move_ref(retPic->avFrame, pic.frame);
+     pic.source->ClearRef(pic);
+-    retPic->procPic.videoSurface = VA_INVALID_ID;
++    retPic->procPic.videoSurface = VA_INVALID_SURFACE;
++    retPic->procPic.fourcc = 0;
++    retPic->procPic.source = nullptr;
+   }
+ 
+   retPic->DVDPic.dts = DVD_NOPTS_VALUE;
+@@ -2549,7 +2539,10 @@ void COutput::ProcessReturnPicture(CVaapiRenderPicture *pic)
+   if (pic->avFrame)
+     av_frame_unref(pic->avFrame);
+ 
+-  ProcessReturnProcPicture(pic->procPic.id);
++  // A software frame released its producer in ProcessPicture. Its slot can
++  // still have the id of a different hardware frame that has yet to return.
++  if (pic->procPic.videoSurface != VA_INVALID_SURFACE)
++    ProcessReturnProcPicture(pic->procPic.id);
+   pic->valid = false;
+ }
+ 
+@@ -2631,6 +2624,7 @@ bool CSkipPostproc::Filter(CVaapiProcessedPicture &outPic)
+     return false;
+   outPic.DVDPic.SetParams(m_pic.DVDPic);
+   outPic.videoSurface = m_pic.videoSurface;
++  outPic.fourcc = m_config.pixelFormat;
+   m_refsToSurfaces++;
+   outPic.source = this;
+   outPic.DVDPic.iFlags &= ~(DVP_FLAG_TOP_FIELD_FIRST |
+@@ -2696,6 +2690,35 @@ CVppPostproc::~CVppPostproc()
+ bool CVppPostproc::PreInit(CVaapiConfig &config, SDiMethods *methods)
+ {
+   m_config = config;
++  // Keep the existing capability probe at decoder startup. A Main 10 profile
++  // can carry 8-bit video, and other profiles can need more than 8 bits.
++  m_fallbackFourcc = config.profile == VAProfileHEVCMain10 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
++  if (methods)
++    return OpenTarget(m_fallbackFourcc, methods);
++
++  // Only try the decoder layout when deinterlacing is actually requested.
++  return OpenTarget(config.pixelFormat, nullptr) || OpenFallback();
++}
++
++bool CVppPostproc::OpenFallback()
++{
++  if (!m_targetFourcc || m_targetFourcc == m_fallbackFourcc)
++    return false;
++
++  CLog::Log(LOGINFO, "VAAPI/vpp: target {:#x} unavailable, trying {:#x}", m_targetFourcc,
++            m_fallbackFourcc);
++  Dispose();
++  return OpenTarget(m_fallbackFourcc, nullptr);
++}
++
++bool CVppPostproc::OpenTarget(std::int32_t fourcc, SDiMethods* methods)
++{
++  const auto target = std::find_if(
++      std::begin(kVaFormatTable), std::end(kVaFormatTable),
++      [fourcc](const VaFormatEntry& entry)
++      { return entry.vaFourcc == static_cast<std::uint32_t>(fourcc); });
++  if (target == std::end(kVaFormatTable))
++    return false;
+ 
+   // create config
+   if (!CheckSuccess(
+@@ -2707,31 +2730,20 @@ bool CVppPostproc::PreInit(CVaapiConfig &config, SDiMethods *methods)
+     return false;
+   }
+ 
+-  VASurfaceAttrib attribs[1], *attrib;
+-  attrib = attribs;
+-  attrib->flags = VA_SURFACE_ATTRIB_SETTABLE;
+-  attrib->type = VASurfaceAttribPixelFormat;
+-  attrib->value.type = VAGenericValueTypeInteger;
+-  attrib->value.value.i = VA_FOURCC_NV12;
+-
+-  // create surfaces
+-  VASurfaceID surfaces[32];
+-  unsigned int format = VA_RT_FORMAT_YUV420;
+-  if (m_config.profile == VAProfileHEVCMain10)
+-  {
+-    format = VA_RT_FORMAT_YUV420_10BPP;
+-    attrib->value.value.i = VA_FOURCC_P010;
+-  }
+-  int nb_surfaces = NUM_RENDER_PICS;
+-  if (!CheckSuccess(
+-      vaCreateSurfaces(m_config.dpy, format, m_config.surfaceWidth, m_config.surfaceHeight,
+-          surfaces, nb_surfaces,
+-          attribs, 1), "vaCreateSurfaces"))
+-  {
+-    CLog::Log(LOGDEBUG, LOGVIDEO, "CVppPostproc::PreInit  - VPP init failed in vaCreateSurfaces");
++  m_targetFourcc = fourcc;
++  VASurfaceAttrib attrib{};
++  attrib.flags = VA_SURFACE_ATTRIB_SETTABLE;
++  attrib.type = VASurfaceAttribPixelFormat;
++  attrib.value.type = VAGenericValueTypeInteger;
++  attrib.value.value.i = fourcc;
+ 
++  VASurfaceID surfaces[NUM_RENDER_PICS];
++  constexpr int nb_surfaces = NUM_RENDER_PICS;
++  if (!CheckSuccess(vaCreateSurfaces(m_config.dpy, target->vaRtFormat, m_config.surfaceWidth,
++                                     m_config.surfaceHeight, surfaces, nb_surfaces, &attrib, 1),
++                    "vaCreateSurfaces"))
+     return false;
+-  }
++
+   for (int i=0; i<nb_surfaces; i++)
+   {
+     m_videoSurfaces.AddSurface(surfaces[i]);
+@@ -2763,6 +2775,7 @@ bool CVppPostproc::PreInit(CVaapiConfig &config, SDiMethods *methods)
+   if (filtersStatus == VA_STATUS_ERROR_UNIMPLEMENTED ||
+       filtersStatus == VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT)
+   {
++    m_targetFourcc = 0; // A different target cannot add video processing to this driver.
+     static std::atomic<bool> told{false};
+     const char* vendor = vaQueryVendorString(m_config.dpy);
+     CLog::Log(told.exchange(true) ? LOGDEBUG : LOGINFO,
+@@ -2823,10 +2836,18 @@ bool CVppPostproc::Init(EINTERLACEMETHOD method)
+   m_frameCount = 0;
+   m_vppMethod = VS_INTERLACEMETHOD_AUTO;
+ 
++  if (UpdateDeintMethod(method))
++    return true;
++
++  // A driver can allocate a surface but reject that layout for the filter.
++  // No picture has been submitted yet. Never replace a pool with frames in flight.
++  if (!OpenFallback())
++    return false;
++
++  m_vppMethod = VS_INTERLACEMETHOD_AUTO;
+   return UpdateDeintMethod(method);
+ }
+ 
+-
+ bool CVppPostproc::UpdateDeintMethod(EINTERLACEMETHOD method)
+ {
+   if (method == m_vppMethod)
+@@ -2881,13 +2902,22 @@ bool CVppPostproc::UpdateDeintMethod(EINTERLACEMETHOD method)
+     return false;
+   }
+ 
+-  VAProcPipelineCaps pplCaps;
++  VAProcPipelineCaps pplCaps{};
+   if (!CheckSuccess(vaQueryVideoProcPipelineCaps(m_config.dpy, m_contextId, &m_filter, 1, &pplCaps),
+       "vaQueryVideoProcPipelineCaps"))
+   {
+     return false;
+   }
+ 
++  // Some drivers list output formats. An absent list says nothing about support.
++  if (pplCaps.output_pixel_format && pplCaps.num_output_pixel_formats)
++  {
++    const auto* first = pplCaps.output_pixel_format;
++    const auto* last = first + pplCaps.num_output_pixel_formats;
++    if (std::find(first, last, static_cast<std::uint32_t>(m_targetFourcc)) == last)
++      return false;
++  }
++
+   m_forwardRefs = pplCaps.num_forward_references;
+   m_backwardRefs = pplCaps.num_backward_references;
+ 
+@@ -3128,6 +3158,13 @@ bool CVppPostproc::Filter(CVaapiProcessedPicture &outPic)
+ 
+   m_step++;
+   outPic.videoSurface = m_videoSurfaces.GetFree(surf);
++  outPic.fourcc = m_targetFourcc;
++  if (m_targetFourcc != m_config.pixelFormat)
++  {
++    const bool tenBit = m_targetFourcc == VA_FOURCC_P010;
++    outPic.DVDPic.colorBits = tenBit ? 10 : 8;
++    outPic.DVDPic.pixelFormat = tenBit ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
++  }
+   outPic.source = this;
+   outPic.DVDPic.iFlags &= ~(DVP_FLAG_TOP_FIELD_FIRST |
+                             DVP_FLAG_REPEAT_TOP_FIELD |
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+index 411bd88eb4bff9ff88355ccf625c9b10746ab760..0d582a336610a421ede0a19fb03ad0ae52d0f8de 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+@@ -197,9 +197,7 @@ struct CVaapiConfig
+   VAConfigAttrib attrib;
+   CProcessInfo* processInfo;
+   int bitDepth;
+-  // VA fourcc requested for the surface pool. Carried through to processed
+-  // pictures so the renderer can pick its sampling path per-fourcc without
+-  // re-inspecting the surface.
++  // Decoder surfaces. A video processor can have a different target.
+   std::int32_t pixelFormat{};
+ };
+ 
+@@ -250,13 +248,12 @@ struct CVaapiProcessedPicture
+   };
+ 
+   VideoPicture DVDPic;
+-  VASurfaceID videoSurface;
+-  AVFrame *frame;
+-  int id;
++  VASurfaceID videoSurface{VA_INVALID_SURFACE};
++  AVFrame* frame{nullptr};
++  int id{};
+   CPostproc *source = nullptr;
+   bool crop = false;
+-  // VA fourcc of the underlying surface. Set by COutput from
+-  // CVaapiConfig::pixelFormat.
++  // The producer sets the fourcc of the surface it actually hands to the renderer.
+   std::int32_t fourcc{};
+ };
+ 
+@@ -719,8 +716,12 @@ public:
+   void Discard(COutput *output, ReadyToDispose cb) override;
+ protected:
+   bool CheckSuccess(VAStatus status, const std::string& function);
++  bool OpenTarget(std::int32_t fourcc, SDiMethods* methods);
++  bool OpenFallback();
+   void Dispose();
+   void Advance();
++  std::int32_t m_targetFourcc{};
++  std::int32_t m_fallbackFourcc{};
+   VAConfigID m_configId = VA_INVALID_ID;
+   VAContextID m_contextId = VA_INVALID_ID;
+   CVideoSurfaces m_videoSurfaces;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index cf92f2e38cf1f8a0b09bed4d89c1cb2e46865334..90992f86895c43ed6994ea40a0b67adb9215f2bd 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -137,12 +137,12 @@ bool CRendererVAAPIGLES::ConfigChanged(const VideoPicture& picture)
+   if (DVBridgeConfigChanged(picture))
+     return true;
+ #endif
+-  CVaapiRenderPicture *pic = dynamic_cast<CVaapiRenderPicture*>(picture.videoBuffer);
+-  if ((pic->procPic.videoSurface != VA_INVALID_ID && !m_isVAAPIBuffer) ||
+-      (pic->procPic.videoSurface == VA_INVALID_ID && m_isVAAPIBuffer))
++  const auto* pic = dynamic_cast<const CVaapiRenderPicture*>(picture.videoBuffer);
++  if (!pic)
+     return true;
+ 
+-  return false;
++  const bool vaapi = pic->procPic.videoSurface != VA_INVALID_ID;
++  return vaapi != m_isVAAPIBuffer || (vaapi && pic->procPic.fourcc != m_vaapiFourcc);
+ }
+ 
+ EShaderFormat CRendererVAAPIGLES::GetShaderFormat()
+@@ -150,12 +150,9 @@ EShaderFormat CRendererVAAPIGLES::GetShaderFormat()
+   if (!m_isVAAPIBuffer)
+     return SHADER_NV12;
+ 
+-  // Per-fourcc sampling path. Semi-planar 4:2:0 surfaces (NV12 / P010 /
+-  // P012 / P016) all share SHADER_NV12_RRG; Mesa imports their DMA-BUF as
+-  // GL_R16 / GL_RG16 textures whose normalized 0..1 sampled floats span
+-  // the full range regardless of underlying bit depth, so one shader
+-  // covers all 4:2:0 bit depths. Packed 4:2:2 and 4:4:4 each have their
+-  // own shader because their channel layouts differ.
++  // NV12 and P010/P012/P016 share the same channel layout. For P010 and
++  // P012, SetColParams accounts for the padding in the 16-bit samples.
++  // Packed 4:2:2 and 4:4:4 need their own layouts.
+   switch (m_vaapiFourcc)
+   {
+     case VA_FOURCC_NV12:

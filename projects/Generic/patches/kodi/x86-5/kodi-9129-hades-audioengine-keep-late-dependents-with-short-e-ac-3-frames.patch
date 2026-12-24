@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:53:37 +0000
+Subject: [PATCH] [Hades][AudioEngine] Keep late dependents with short E-AC-3
+ frames
+
+A short frame can end exactly at a packet boundary while its next
+dependent is still in flight. Keep the original bytes and time until
+the next header when this frame cannot complete a six-block burst.
+A complete burst still goes out immediately.
+
+Drain complete units before accepting another source. Drop incomplete
+sets on a discontinuity and retain them across an ordinary pause.
+
+Fixes: 02aca369549c ("[Hades][AudioEngine] Preserve dependent E-AC-3 frames across packets")
+---
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp | 10 ++
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.h   | 10 ++
+ xbmc/cores/AudioEngine/Utils/EAC3Burst.h      |  9 ++
+ .../Audio/DVDAudioCodecPassthrough.cpp        | 95 ++++++++++++++++++-
+ .../Audio/DVDAudioCodecPassthrough.h          | 13 +++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   | 13 ++-
+ 6 files changed, 145 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+index 4b2c1028c3f9acbb150eb673f2c8b98ee0396edd..387c07d46ae7c15819c25ca722dc1f88e319eb7f 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+@@ -108,6 +108,16 @@ void CAEStreamParser::Reset()
+   m_hasSync = false;
+ }
+ 
++bool CAEStreamParser::ExtendEAC3(const uint8_t* unit, unsigned int size)
++{
++  if (!CanExtendEAC3() || !unit || !size || size != m_info.m_frameSize ||
++      size > sizeof(m_buffer))
++    return false;
++  memcpy(m_buffer, unit, size);
++  m_bufferSize = size;
++  return true;
++}
++
+ void CAEStreamParser::FinishDTS(bool knownCore)
+ {
+   // A core cut off from an HD extension must never switch an HD output.
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+index ae5164f79885857862c9c7a0e8ca7c22c69dad56..ed9c44ceb248edcd5dd8b1fc3760eb307f50acc9 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+@@ -85,6 +85,16 @@ public:
+   };
+   static NextAC3 NextAC3Header(const uint8_t* data, unsigned int size);
+   void SetNextAC3(NextAC3 next) { m_following = next; }
++  NextAC3 FollowingAC3() const { return m_following; }
++  //! The last E-AC-3 unit ended right at a packet boundary with no following header.
++  bool CanExtendEAC3() const
++  {
++    return m_nextAC3 == NextAC3::UNKNOWN && !m_bufferSize && m_hasSync &&
++           m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3 &&
++           m_info.m_type == CAEStreamInfo::STREAM_TYPE_EAC3;
++  }
++  //! Put that unit back before parsing a possible late dependent.
++  bool ExtendEAC3(const uint8_t* unit, unsigned int size);
+ 
+   //! Accept an exact final core only after the caller has ended plain DTS.
+   void FinishDTS(bool knownCore);
+diff --git a/xbmc/cores/AudioEngine/Utils/EAC3Burst.h b/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
+index c1bcdeeacbe4893d8a9767ee2a5f930c6f9fbb48..2b9f88663700f26698ee7ee2623bbd5f10679807 100644
+--- a/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
++++ b/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
+@@ -126,6 +126,15 @@ public:
+     m_tooLarge = false;
+   }
+ 
++  //! The first six-block frame after shorter ones still has to close the old set.
++  bool NeedsAssembly(unsigned int perBurst) const { return perBurst != 1 || m_perBurst > 1; }
++
++  //! Even if the next frame belongs to this set, it cannot complete the burst.
++  bool NeedsAnotherFrame(unsigned int perBurst) const
++  {
++    return perBurst > 1 && (perBurst != m_perBurst || m_frames + 1 < perBurst);
++  }
++
+   const uint8_t* Data() const { return m_data.data(); }
+   unsigned int Size() const { return static_cast<unsigned int>(m_data.size()); }
+   //! \brief The time of the first frame of the burst, if any of its frames had one
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+index c3996109d80555fca77d9018f81958689a81b5cd..2327216d981b17f4648caf9778a876b2c95ab517 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+@@ -116,6 +116,8 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
+   if (m_packetTimes)
+     m_packetTimes->clear();
+   m_trueHDPts = DVD_NOPTS_VALUE;
++  m_extendingEAC3 = false;
++  m_shortUnitSize = 0;
+   m_eac3Burst.Reset();
+   return true;
+ }
+@@ -123,6 +125,8 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
+ void CDVDAudioCodecPassthrough::Dispose()
+ {
+   DialnormSummary();
++  m_extendingEAC3 = false;
++  m_shortUnitSize = 0;
+ 
+   if (m_buffer)
+   {
+@@ -151,6 +155,8 @@ void CDVDAudioCodecPassthrough::EndOfStream()
+     m_dtsEnded = true;
+   else if (m_packerMAT)
+     m_matEnded = true;
++  else if (m_shortUnitSize || m_extendingEAC3)
++    Reset(); // This incomplete burst cannot produce any output.
+   else if (m_packetTimes)
+     m_parser.SetNextAC3(CAEStreamParser::NextAC3::INDEPENDENT);
+ }
+@@ -164,6 +170,47 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+   if (m_packerMAT && (m_packerMAT->HasOutput() || (packet.pData && m_matEnded)))
+     return false;
+ 
++  if (m_packetTimes && !m_isDTS)
++  {
++    if (packet.m_inputDropped)
++    {
++      if (m_dataSize || m_backlogSize)
++        return false;
++      return FinishEAC3Source();
++    }
++    if (packet.pData && packet.iSize > 0)
++    {
++      const PacketSource source{packet.demuxerId, packet.iStreamId, packet.iGroupId};
++      if (source != m_eac3Source) [[unlikely]]
++      {
++        if (m_parsedBytes && !FinishEAC3Source())
++          return false;
++        m_eac3Source = source;
++      }
++    }
++  }
++
++  if (m_shortUnitSize) [[unlikely]]
++  {
++    if (!packet.pData || packet.iSize <= 0)
++      return true;
++
++    // Leave the complete short unit in the output buffer until the next
++    // header is known. Only a possible continuation needs another copy.
++    const auto size = m_shortUnitSize;
++    m_shortUnitSize = 0;
++    const auto next = CAEStreamParser::NextAC3Header(packet.pData, packet.iSize);
++    if ((next != CAEStreamParser::NextAC3::DEPENDENT && next != CAEStreamParser::NextAC3::PARTIAL) ||
++        !m_parser.ExtendEAC3(m_buffer, size))
++    {
++      m_dataSize = size;
++      if (!TakeParsedUnit() || m_dataSize)
++        return false;
++    }
++    else
++      m_extendingEAC3 = true;
++  }
++
+   if (m_backlogSize)
+   {
+     m_dataSize = m_bufferSize;
+@@ -258,6 +305,49 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+   if (!m_dataSize)
+     return true;
+ 
++  m_extendingEAC3 = false;
++  // At an empty queue another dependent can still arrive. Keep the
++  // original bytes and timestamp together for dialnorm, but never wait
++  // for more input if this unit could complete the six-block burst.
++  if (m_parser.CanExtendEAC3() && !m_backlogSize &&
++      m_eac3Burst.NeedsAnotherFrame(m_parser.GetEAC3BlocksDiv())) [[unlikely]]
++  {
++    m_shortUnitSize = m_dataSize;
++    m_dataSize = 0;
++    return true;
++  }
++
++  return TakeParsedUnit();
++}
++
++bool CDVDAudioCodecPassthrough::FinishEAC3Source()
++{
++  // The new lookahead cannot describe the end of the previous stream.
++  // A final independent frame may complete a burst. Offer it before
++  // accepting the new packet and keep the new hint for its retry.
++  const auto following = m_parser.FollowingAC3();
++  m_parser.SetNextAC3(CAEStreamParser::NextAC3::INDEPENDENT);
++  while (m_parser.GetBufferSize() >= 8)
++  {
++    const auto before = m_parser.GetBufferSize();
++    m_dataSize = m_bufferSize;
++    m_parser.AddData(nullptr, 0, &m_buffer, &m_dataSize);
++    m_bufferSize = std::max(m_bufferSize, m_dataSize);
++    if (m_dataSize && (!TakeParsedUnit() || m_dataSize))
++    {
++      m_parser.SetNextAC3(following);
++      return false;
++    }
++    if (m_parser.GetBufferSize() >= before)
++      break;
++  }
++  Reset();
++  m_parser.SetNextAC3(following);
++  return true;
++}
++
++bool CDVDAudioCodecPassthrough::TakeParsedUnit()
++{
+   if (m_packetTimes)
+   {
+     const auto& info = m_parser.GetStreamInfo();
+@@ -289,7 +379,8 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+   }
+   m_format.m_channelLayout = layout;
+ 
+-  if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3)
++  if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3 &&
++      m_eac3Burst.NeedsAssembly(m_format.m_streamInfo.m_repeat))
+     JoinEAC3();
+ 
+   if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+@@ -594,6 +685,8 @@ void CDVDAudioCodecPassthrough::Reset()
+   m_trueHDPts = DVD_NOPTS_VALUE;
+   if (m_packerMAT)
+     m_packerMAT->Reset();
++  m_shortUnitSize = 0;
++  m_extendingEAC3 = false;
+   m_eac3Burst.Reset();
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+index 8ffeb075a384391a71d0692e6a9ef8d1a7983b46..9cf8f88f05b44d0fba8166452c570a784ab6f366 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+@@ -54,6 +54,9 @@ private:
+   void SetTrueHDPts(int64_t unit, double secondsBefore, double frameSeconds);
+   //! Hades: an E-AC-3 frame of fewer than six blocks goes on in a burst of six (EAC3Burst.h)
+   void JoinEAC3();
++  bool TakeParsedUnit();
++  //! Finish complete bursts before accepting a packet from another source.
++  bool FinishEAC3Source();
+   void Dialnorm();
+   void DialnormSummary();
+   void PublishDialnormSent(std::optional<int> sent);
+@@ -69,6 +72,16 @@ private:
+   bool m_isDTS{false};
+   bool m_knownDTSCore{false};
+   bool m_dtsEnded{false};
++  struct PacketSource
++  {
++    int64_t demuxer;
++    int stream;
++    int group;
++    bool operator==(const PacketSource&) const = default;
++  };
++  PacketSource m_eac3Source{};
++  bool m_extendingEAC3{false}; //!< Part of a late dependent is now in the parser
++  unsigned int m_shortUnitSize{0}; //!< Held in m_buffer until its last dependent is known
+   uint8_t* m_buffer = nullptr;
+   unsigned int m_bufferSize = 0;
+   unsigned int m_dataSize = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 4c91ba4bf69a37304cd12e32aa2df5477e3a70e0..37671f20fad7587fae086979ba92ceabae536df7 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -725,6 +725,14 @@ void CVideoPlayerAudio::Process()
+       DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
+       bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
+ 
++      const bool skipAudio =
++          !m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
++          m_syncState == IDVDStreamPlayer::SYNC_INSYNC;
++      // A discarded input packet breaks an E-AC-3 access unit. A pause
++      // without a discarded packet leaves the unit intact.
++      if (eac3 && (bPacketDrop || skipAudio))
++        m_pAudioCodec->Reset();
++
+       if (bPacketDrop)
+       {
+         if (m_syncState != IDVDStreamPlayer::SYNC_STARTING)
+@@ -738,11 +746,8 @@ void CVideoPlayerAudio::Process()
+         continue;
+       }
+ 
+-      if (!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
+-          m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+-      {
++      if (skipAudio)
+         continue;
+-      }
+ 
+       // Hades: a frame that is not all out yet goes out before its codec takes another packet: the
+       // frame is the codec's until then (the passthrough codec parses a packet into the buffer that

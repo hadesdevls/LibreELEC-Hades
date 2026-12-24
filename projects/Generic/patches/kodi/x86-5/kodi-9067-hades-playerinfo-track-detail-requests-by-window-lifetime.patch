@@ -1,0 +1,573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:20:26 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Track detail requests by window lifetime
+
+Allow independent readers of playback details to share the Home
+window. Expire a request with its owner and invalidate old readers
+when the window is cleared.
+---
+ xbmc/guilib/GUIWindow.cpp                     |  57 +++++++
+ xbmc/guilib/GUIWindow.h                       |  19 +++
+ xbmc/interfaces/legacy/Window.cpp             |  44 +++++-
+ xbmc/interfaces/legacy/Window.h               |  10 ++
+ xbmc/utils/PlaybackSummary.h                  |   1 +
+ xbmc/utils/PlayerInfoPublishing.h             | 140 +++++++++++++++++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  52 +++++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   6 +-
+ 8 files changed, 305 insertions(+), 24 deletions(-)
+
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index ddb7244386fc8b40c3b2d8a35417708068b26bf3..ed4c34607d3a248dd0e3ff246f8378c4fa9eeb19 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -27,6 +27,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "threads/SingleLock.h"
+ #include "utils/ColorUtils.h"
++#include "utils/PlayerInfoPublishing.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/XMLUtils.h"
+@@ -88,6 +89,8 @@ bool CGUIWindow::icompare::operator()(const std::string &s1, const std::string &
+ CGUIWindow::CGUIWindow(int id, const std::string &xmlFile)
+ {
+   CGUIWindow::SetID(id);
++  if (id == WINDOW_HOME)
++    m_playerInfoReaders = std::make_unique<KODI::UTILS::PLAYERINFO::CReaders>();
+   SetProperty("xmlfile", xmlFile);
+   m_lastControlID = 0;
+   m_needsScaling = true;
+@@ -1208,6 +1211,60 @@ void CGUIWindow::ClearProperties()
+ {
+   std::unique_lock<CCriticalSection> lock(*this);
+   m_mapProperties.clear();
++  if (m_playerInfoReaders)
++    m_playerInfoReaders->Clear();
++}
++
++std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> CGUIWindow::PlayerInfoLifetime() const
++{
++  return m_playerInfoReaders ? m_playerInfoReaders->Lifetime() : nullptr;
++}
++
++std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> CGUIWindow::AcquirePlayerInfo()
++{
++  std::unique_lock<CCriticalSection> lock(*this);
++  return m_playerInfoReaders ? m_playerInfoReaders->Acquire() : nullptr;
++}
++
++void CGUIWindow::SetPlayerInfoRequest(const std::string& key, bool enable)
++{
++  std::unique_lock<CCriticalSection> lock(*this);
++  if (m_playerInfoReaders)
++    m_playerInfoReaders->Set(key, enable, std::chrono::steady_clock::now());
++}
++
++std::string CGUIWindow::GetPlayerInfoRequest(const std::string& key)
++{
++  std::unique_lock<CCriticalSection> lock(*this);
++  return m_playerInfoReaders ? m_playerInfoReaders->Read(key, std::chrono::steady_clock::now()) : "";
++}
++
++bool CGUIWindow::PlayerInfoRequested(std::chrono::steady_clock::time_point now)
++{
++  std::unique_lock<CCriticalSection> lock(*this);
++  if (m_playerInfoReaders && m_playerInfoReaders->Requested(now))
++    return true;
++  const auto flag = m_mapProperties.find(KODI::UTILS::PLAYERINFO::CHECK_RUNNING_PROPERTY);
++  return flag != m_mapProperties.end() && flag->second.asString() == "1";
++}
++
++uint64_t CGUIWindow::PlayerInfoEpoch() const
++{
++  // Home owns this registry for its whole lifetime. A clear only advances its epoch.
++  return m_playerInfoReaders ? m_playerInfoReaders->Epoch() : 0;
++}
++
++uint64_t CGUIWindow::BeginPlayerInfo()
++{
++  std::unique_lock<CCriticalSection> lock(*this);
++  return m_playerInfoReaders ? m_playerInfoReaders->Begin() : 0;
++}
++
++void CGUIWindow::FinishPlayerInfo(uint64_t epoch)
++{
++  std::unique_lock<CCriticalSection> lock(*this);
++  if (m_playerInfoReaders)
++    m_playerInfoReaders->Finish(epoch);
+ }
+ 
+ std::vector<std::string> CGUIWindow::GetPropertyNames() const
+diff --git a/xbmc/guilib/GUIWindow.h b/xbmc/guilib/GUIWindow.h
+index f2c5c0c8d7160f10c5020d7655fbd71a6def0423..c388834a2e5c65cd701caf07be778c3f74d9b218 100644
+--- a/xbmc/guilib/GUIWindow.h
++++ b/xbmc/guilib/GUIWindow.h
+@@ -21,6 +21,8 @@
+ 
+ class CFileItem; typedef std::shared_ptr<CFileItem> CFileItemPtr;
+ 
++#include <chrono>
++#include <cstdint>
+ #include <limits.h>
+ #include <map>
+ #include <vector>
+@@ -39,6 +41,12 @@ class TiXmlElement;
+ class CXBMCTinyXML;
+ class CVariant;
+ 
++namespace KODI::UTILS::PLAYERINFO
++{
++class CReaders;
++struct ScopedRequest;
++}
++
+ class COrigin
+ {
+ public:
+@@ -192,6 +200,16 @@ public:
+    */
+   void ClearProperties();
+ 
++  //! Hades: independent requests for playback details on the Home window.
++  std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> PlayerInfoLifetime() const;
++  std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> AcquirePlayerInfo();
++  void SetPlayerInfoRequest(const std::string& key, bool enable);
++  std::string GetPlayerInfoRequest(const std::string& key);
++  bool PlayerInfoRequested(std::chrono::steady_clock::time_point now);
++  uint64_t PlayerInfoEpoch() const;
++  uint64_t BeginPlayerInfo();
++  void FinishPlayerInfo(uint64_t epoch);
++
+   /*! \brief Retrieve names of all properties of this window
+    \return the property names
+    */
+@@ -305,6 +323,7 @@ private:
+   //! Hades: the passes of this window, which tell a control that it was not on screen in between
+   KODI::GUILIB::CGUIProcessPass::CWindow m_passes;
+   std::map<std::string, CVariant, icompare> m_mapProperties;
++  std::unique_ptr<KODI::UTILS::PLAYERINFO::CReaders> m_playerInfoReaders;
+   std::map<INFO::InfoPtr, bool> m_xmlIncludeConditions; ///< \brief used to store conditions used to resolve includes for this window
+ };
+ 
+diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
+index 521ba91234d445d2164957243f4f02d00ef95e83..586da9ea069ee02dfd4372af6fdd1af28a0a6dc7 100644
+--- a/xbmc/interfaces/legacy/Window.cpp
++++ b/xbmc/interfaces/legacy/Window.cpp
+@@ -22,6 +22,8 @@
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "messaging/ApplicationMessenger.h"
++#include "guilib/WindowIDs.h"
++#include "utils/PlayerInfoPublishing.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "windowing/WinSystem.h"
+@@ -215,6 +217,8 @@ namespace XBMCAddon
+       XBMC_TRACE;
+       window = _window;
+       iWindowId = _window->get()->GetID();
++      if (iWindowId == WINDOW_HOME)
++        m_homeLifetime = _window->get()->PlayerInfoLifetime();
+ 
+       if (!existingWindow)
+         CServiceBroker::GetGUI()->GetWindowManager().Add(window->get());
+@@ -632,6 +636,23 @@ namespace XBMCAddon
+       std::string lowerKey = key;
+       StringUtils::ToLower(lowerKey);
+ 
++      using namespace KODI::UTILS::PLAYERINFO;
++      if (iWindowId == WINDOW_HOME)
++      {
++        if (!m_homeLifetime || !m_homeLifetime->valid || lowerKey == DETAIL_API ||
++            lowerKey == DETAIL_REVISION)
++          return;
++        if (lowerKey == SCOPED_REQUEST)
++        {
++          m_playerInfoRequest = value == "1" ? ref(window)->AcquirePlayerInfo() : nullptr;
++          return;
++        }
++        if (lowerKey.starts_with(DETAIL_PREFIX))
++        {
++          ref(window)->SetPlayerInfoRequest(lowerKey, value == "1");
++          return;
++        }
++      }
+       ref(window)->SetProperty(lowerKey, value);
+     }
+ 
+@@ -641,6 +662,18 @@ namespace XBMCAddon
+       SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+       std::string lowerKey = key;
+       StringUtils::ToLower(lowerKey);
++      using namespace KODI::UTILS::PLAYERINFO;
++      if (iWindowId == WINDOW_HOME && (!m_homeLifetime || !m_homeLifetime->valid))
++        return "";
++      if (iWindowId == WINDOW_HOME && lowerKey.starts_with("hades.info."))
++      {
++        if (lowerKey == DETAIL_API)
++          return "1";
++        if (lowerKey == SCOPED_REQUEST)
++          return m_playerInfoRequest && m_playerInfoRequest->valid ? "1" : "";
++        if (lowerKey == DETAIL_REVISION || lowerKey.starts_with(DETAIL_PREFIX))
++          return ref(window)->GetPlayerInfoRequest(lowerKey);
++      }
+       std::string value = ref(window)->GetProperty(lowerKey).asString();
+       return value;
+     }
+@@ -648,19 +681,16 @@ namespace XBMCAddon
+     void Window::clearProperty(const char* key)
+     {
+       XBMC_TRACE;
+-      if (!key) return;
+-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+-
+-      std::string lowerKey = key;
+-      StringUtils::ToLower(lowerKey);
+-      ref(window)->SetProperty(lowerKey, "");
++      if (key)
++        Window::setProperty(key, "");
+     }
+ 
+     void Window::clearProperties()
+     {
+       XBMC_TRACE;
+       SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+-      ref(window)->ClearProperties();
++      if (iWindowId != WINDOW_HOME || (m_homeLifetime && m_homeLifetime->valid))
++        ref(window)->ClearProperties();
+     }
+ 
+     void Window::close()
+diff --git a/xbmc/interfaces/legacy/Window.h b/xbmc/interfaces/legacy/Window.h
+index 4c9973a8b8d7c893ac41f75f31258db624e6a32f..a2e238b80a467755ab3cb4d3680ca18c3160ec02 100644
+--- a/xbmc/interfaces/legacy/Window.h
++++ b/xbmc/interfaces/legacy/Window.h
+@@ -15,10 +15,18 @@
+ 
+ #include <atomic>
+ #include <limits.h>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <vector>
+ 
++#ifndef SWIG
++namespace KODI::UTILS::PLAYERINFO
++{
++struct ScopedRequest;
++}
++#endif
++
+ namespace XBMCAddon
+ {
+   namespace xbmcgui
+@@ -191,6 +199,8 @@ namespace XBMCAddon
+       bool isDisposed = false;
+ #ifndef SWIG
+       std::atomic<bool> m_callbacksReady{false};
++      std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> m_homeLifetime;
++      std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> m_playerInfoRequest;
+ #endif
+ 
+       void doAddControl(Control* pControl, CCriticalSection* gcontext, bool wait);
+diff --git a/xbmc/utils/PlaybackSummary.h b/xbmc/utils/PlaybackSummary.h
+index a499ce0450c2606eca6bda10fd63fefc0734e869..beb7d691e0b21e18fed59ffa9e12a5ebe4edd822 100644
+--- a/xbmc/utils/PlaybackSummary.h
++++ b/xbmc/utils/PlaybackSummary.h
+@@ -166,6 +166,7 @@ public:
+   }
+ 
+   State GetState() const { return m_state; }
++  bool ReadyFor(unsigned int video) const { return m_state == State::READY && video == m_video; }
+ 
+ private:
+   State m_state{State::NONE};
+diff --git a/xbmc/utils/PlayerInfoPublishing.h b/xbmc/utils/PlayerInfoPublishing.h
+index 427f341a0bc1ee28f645c7e542ace644067ae5d6..25c15e5cc78d53acefa738b49a249f08e7f35e97 100644
+--- a/xbmc/utils/PlayerInfoPublishing.h
++++ b/xbmc/utils/PlayerInfoPublishing.h
+@@ -8,15 +8,151 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <chrono>
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <string>
++#include <string_view>
+ 
+ namespace KODI::UTILS::PLAYERINFO
+ {
+ 
+-//! The property of the Home window that "Check this setup" (the LibreELEC settings add-on) sets to
+-//! "1" while it plays its clips, and takes away when it is done
++//! The legacy request for playback details on the Home window.
+ constexpr const char* CHECK_RUNNING_PROPERTY = "hades.check.running";
+ 
++//! The original check flag stays available for existing clients. A Python
++//! Window for Home can also hold a request for its own lifetime. Independent
++//! periodic clients renew their own name, normally once per second.
++constexpr const char* DETAIL_API = "hades.info.api";
++constexpr const char* SCOPED_REQUEST = "hades.info.request";
++constexpr const char* DETAIL_REVISION = "hades.info.revision";
++constexpr std::string_view DETAIL_PREFIX{"hades.info.request."};
++
++struct ScopedRequest
++{
++  mutable std::atomic<bool> valid{true};
++};
++
++//! Home owns the registry. The property lock protects its requests and revision.
++//! A proxy can still check its validity after Home has gone.
++class CReaders
++{
++public:
++  using Time = std::chrono::steady_clock::time_point;
++  static constexpr auto LIFETIME = std::chrono::seconds{3};
++  static constexpr std::size_t MAX_READERS = 16;
++  static constexpr std::size_t MAX_NAME = 64;
++
++  ~CReaders()
++  {
++    m_lifetime->valid = false;
++    Invalidate();
++  }
++
++  std::shared_ptr<const ScopedRequest> Lifetime() const { return m_lifetime; }
++
++  std::shared_ptr<const ScopedRequest> Acquire()
++  {
++    auto request = m_request.lock();
++    if (!request)
++    {
++      request = std::make_shared<const ScopedRequest>();
++      m_request = request;
++    }
++    return request;
++  }
++
++  void Set(const std::string& key, bool enable, Time now)
++  {
++    if (!Valid(key))
++      return;
++    if (!enable)
++    {
++      m_named.erase(key);
++      return;
++    }
++    Expire(now);
++    if (m_named.size() < MAX_READERS || m_named.contains(key))
++      m_named[key] = now + LIFETIME;
++  }
++
++  bool Requested(Time now)
++  {
++    Expire(now);
++    return !m_named.empty() || !m_request.expired();
++  }
++
++  std::string Read(const std::string& key, Time now) const
++  {
++    if (key == DETAIL_REVISION)
++      return m_revision ? std::to_string(m_revision) : "";
++    if (!Valid(key))
++      return {};
++    const auto it = m_named.find(key);
++    return it != m_named.end() && now < it->second ? "1" : "";
++  }
++
++  void Clear()
++  {
++    Invalidate();
++    m_request.reset();
++    m_named.clear();
++    m_revision = 0;
++    m_epoch.store(Next(), std::memory_order_release);
++  }
++
++  uint64_t Epoch() const { return m_epoch.load(std::memory_order_acquire); }
++
++  //! A reader can compare the revision before and after reading the detail
++  //! fields. A cleared or replaced Home cannot finish an older publication.
++  uint64_t Begin()
++  {
++    m_revision = 0;
++    return Epoch();
++  }
++
++  void Finish(uint64_t epoch)
++  {
++    if (epoch == Epoch())
++      m_revision = Next();
++  }
++
++private:
++  static uint64_t Next()
++  {
++    static std::atomic<uint64_t> serial{0};
++    return serial.fetch_add(1, std::memory_order_relaxed) + 1;
++  }
++
++  static bool Valid(std::string_view key)
++  {
++    if (!key.starts_with(DETAIL_PREFIX))
++      return false;
++    key.remove_prefix(DETAIL_PREFIX.size());
++    return !key.empty() && key.size() <= MAX_NAME &&
++           key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") == std::string_view::npos;
++  }
++
++  void Invalidate()
++  {
++    if (const auto request = m_request.lock())
++      request->valid = false;
++  }
++
++  void Expire(Time now)
++  {
++    std::erase_if(m_named, [now](const auto& entry) { return entry.second <= now; });
++  }
++
++  const std::shared_ptr<const ScopedRequest> m_lifetime{std::make_shared<const ScopedRequest>()};
++  std::weak_ptr<const ScopedRequest> m_request;
++  std::map<std::string, Time> m_named;
++  std::atomic<uint64_t> m_epoch{Next()};
++  uint64_t m_revision{0};
++};
++
+ //! What of the player information is published at a frame: its values (the hades.out.*,
+ //! hades.audio.*, hades.video.*, hades.play.* and hades.sum.* properties of the Home window), the
+ //! readings of the GPU that draws (hades.sys.gpu*, which a thread of their own reads from the card),
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index ec6381e1601c156cbbfea895e37c777a70cfac19..6afb4765a9d1b121d1c1bedd50e7ce7e29001338 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -13556,6 +13556,16 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+   CGUIWindow* home = gui ? gui->GetWindowManager().GetWindow(WINDOW_HOME) : nullptr;
+   if (!home)
+     return;
++  // A new or cleared Home has none of the values remembered by the publishers.
++  const uint64_t epoch = home->PlayerInfoEpoch();
++  if (epoch != m_outputHomeEpoch)
++  {
++    m_outputHomeEpoch = epoch;
++    m_dvPublished.clear();
++    m_playIdPublished.clear();
++    m_playStatePublished.clear();
++    m_displayDeclaresGen.fetch_add(1, std::memory_order_relaxed);
++  }
+   // Hades: ... and what the display declares, for every skin (hades.tv.*)
+   PublishDisplayDeclares();
+ 
+@@ -14072,7 +14082,11 @@ void CWinSystemGbmGLESContext::PublishPlaybackSummary(const std::map<std::string
+   }
+   const auto nowMs = static_cast<uint32_t>(
+       std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+-  const SUM::Step step = m_playSummary.Update(nowMs, facts);
++  SUM::Step step = m_playSummary.Update(nowMs, facts);
++  if (step.clear || (step.state == SUM::State::CHANGING && m_playStatePublished == "ready"))
++    home->BeginPlayerInfo();
++  if (step.state == SUM::State::READY && m_playStatePublished.empty())
++    step.publish = true; // Restore the settled summary immediately after Home was cleared.
+   // the values of a video that ended, or of the one before the video that began, go first
+   if (step.clear)
+     for (const std::string_view key : SUM::KEYS)
+@@ -16677,23 +16691,22 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+   const bool page = windows.IsWindowVisible(WINDOW_DIALOG_PLAYER_PROCESS_INFO) ||
+                     windows.IsWindowVisible(WINDOW_DIALOG_HADES_PLAYER_INFO);
+   const auto now = std::chrono::steady_clock::now();
+-  // Hades: ... or "Check this setup" of the LibreELEC settings plays one of its clips and reads
+-  // what the page would say of it: it sets a property of the Home window for that time, looked at
+-  // twice a second at most (CPolledFlag). It gets the values, not the readings of the GPU, and
+-  // nothing is lit for it (PublishingFor()).
+-  const bool checking = m_checkRunning.Get(now, [&windows] {
+-    const CGUIWindow* window = windows.GetWindow(WINDOW_HOME);
+-    return window &&
+-           window->GetProperty(KODI::UTILS::PLAYERINFO::CHECK_RUNNING_PROPERTY).asString() == "1";
++  // Readers get the values, without the GPU sampler or the change indicators of a visible page.
++  const bool checking = m_checkRunning.Get(now, [&windows, now] {
++    CGUIWindow* window = windows.GetWindow(WINDOW_HOME);
++    return window && window->PlayerInfoRequested(now);
+   });
+   const KODI::UTILS::PLAYERINFO::Publishing publishing =
+       KODI::UTILS::PLAYERINFO::PublishingFor(page, checking);
+   // Hades: the values are worked out for the page (or the check), and once for the playback summary
+   // (PublishPlaybackSummary()), the page closed or not
+   const bool shown = publishing.values || summary;
+-  m_playerInfoPage = page;
+   if (!summary && !publishing.values && !m_playerInfoShown)
+     return;
++  // Release the sampler when the page closes even if another reader keeps the details alive.
++  if (m_playerInfoPage && !page && m_gpuSensors)
++    m_gpuSensors->Release();
++  m_playerInfoPage = page;
+   if (!summary && publishing.values && m_playerInfoShown &&
+       now - m_playerInfoTime < std::chrono::milliseconds(500))
+     return;
+@@ -16711,6 +16724,9 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+   if (!home)
+     return;
+ 
++#ifdef HAVE_DVBRIDGE
++  const unsigned int detailsVideo = publishing.values ? DVBRIDGE::VideoNumber() : 0;
++#endif
+   // Every key is always set, empty when it does not apply or is not known; all of them once the
+   // dialog closes.
+   std::map<std::string, std::string> info{
+@@ -16824,9 +16840,6 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       {"hades.pic.ids", ""},
+       {"hades.pic.profile", ""}};
+   double modeHz = 0.0; // the refresh rate of the mode that is set
+-  // Hades: what is open for the readings of the GPU is let go as soon as the dialog closes
+-  if (!publishing.gpuReadings && m_gpuSensors)
+-    m_gpuSensors->Release();
+   if (shown)
+   {
+     // The display and the output: the mode that is set, and the properties of the connector as
+@@ -17562,6 +17575,14 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+   // plays: where only the page closes they keep what they say (PublishPlaybackSummary() empties them
+   // when the video ends), and a pass for the summary alone, the page closed, publishes them and
+   // nothing else
++  // A complete set of details gets a revision. Publish none during the writes,
++  // when the last reader has left or while the video is changing.
++  const uint64_t detailsEpoch = home->BeginPlayerInfo();
++  if (detailsEpoch != m_detailsHomeEpoch)
++  {
++    m_detailsHomeEpoch = detailsEpoch;
++    m_playerInfoPublished.clear();
++  }
+   const bool summaryKept =
+       m_playSummary.GetState() != KODI::UTILS::PLAYBACK_SUMMARY::State::NONE;
+   for (const auto& [key, value] : info)
+@@ -17581,6 +17602,11 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       published = value;
+     }
+   }
++#ifdef HAVE_DVBRIDGE
++  if (publishing.values && m_playSummary.ReadyFor(detailsVideo) &&
++      detailsVideo == DVBRIDGE::VideoNumber())
++    home->FinishPlayerInfo(detailsEpoch);
++#endif
+   // Hades: what changed is lit (hades.f.<key without "hades.">: 1) and put out again
+   const auto flash = [home](const std::string& key, bool lit) {
+     if (key.compare(0, 6, "hades.") == 0)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 29423936d10a7d027b27232fd798900947ecd8bf..eca419a86e6bea0f07bfa9b2143833dadda7f60c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1006,8 +1006,10 @@ private:
+   std::string m_playIdPublished; //!< hades.play.id as published
+   bool m_playerInfoShown{false}; //!< the values are published (the page, or the check)
+   bool m_playerInfoPage{false}; //!< the page itself is shown (what changes on it is lit)
+-  //! Hades: whether "Check this setup" plays one of its clips (the property of the Home window that
+-  //! it sets, KODI::UTILS::PLAYERINFO::CHECK_RUNNING_PROPERTY), looked at twice a second at most
++  //! Home may be cleared or replaced between the two publishers' calls.
++  uint64_t m_outputHomeEpoch{0};
++  uint64_t m_detailsHomeEpoch{0};
++  //! Whether a reader wants details, checked at most twice a second.
+   KODI::UTILS::PLAYERINFO::CPolledFlag m_checkRunning;
+   std::chrono::steady_clock::time_point m_playerInfoTime{};
+   std::map<std::string, std::string> m_playerInfoPublished;

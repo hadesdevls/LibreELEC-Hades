@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:11:36 +0000
+Subject: [PATCH] [Hades][Settings] Keep the profile menu with the film that
+ opened it
+
+A selection can arrive after the next film has opened, even under
+another account. Check the revision shown in the dialog under the
+same lock as the choice. Advance it with an accepted change so one
+dialog can make several choices.
+
+Discard an outdated dialog before saving or updating the output.
+Do not reuse the previous film's picture facts for a later choice.
+
+Fixes: 05b9feb97d8d ("[Hades][Settings] Picture profiles: choose the profile of a film by hand")
+---
+ xbmc/settings/HadesProfilesKodi.cpp           | 38 +++++++++++++------
+ xbmc/settings/HadesProfilesKodi.h             |  9 +++--
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp | 11 ++++--
+ xbmc/video/dialogs/GUIDialogVideoSettings.h   |  2 +
+ 4 files changed, 41 insertions(+), 19 deletions(-)
+
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index ecc4c473ebdf45024bfa4ee50f7656121ca11666..0766f2a14fabb9c294d49da66166e7c2186f2c60 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -69,7 +69,7 @@ KODI::FILMMEMORY::CFilmChoiceFile<CChosenMemory> g_chosenMemory{"hades-picture-p
+ std::string g_fileKey;
+ std::shared_ptr<const std::string> g_fileDirectory;
+ std::optional<Chosen> g_chosen;
+-unsigned int g_chosenGeneration = 0; //!< counts what is chosen by hand (DecideFor() takes the last)
++uint64_t g_chosenGeneration = 0; //!< counts what is chosen by hand (DecideFor() takes the last)
+ bool g_fileDecided = false; //!< a video of the file that plays was decided (g_kept[0] is of it)
+ 
+ std::string ChosenText(const std::optional<Chosen>& chosen)
+@@ -132,7 +132,9 @@ std::vector<Profile> Saved(const CSettings& settings, std::string* why)
+ }
+ } // namespace
+ 
+-void DecideFor(unsigned int video, const Facts& facts)
++static void DecideProfile(unsigned int video,
++                          const Facts& facts,
++                          std::optional<uint64_t> expectedChoice)
+ {
+   const auto directory = CSpecialProtocol::ProfileDirectory();
+   const auto settings = SettingsNow();
+@@ -148,11 +150,14 @@ void DecideFor(unsigned int video, const Facts& facts)
+   {
+     // the profile chosen by hand for the file that plays, if any (FileOpened(), ChooseForFile())
+     std::optional<Chosen> chosen;
+-    unsigned int generation = 0;
++    uint64_t generation = 0;
+     {
+       std::unique_lock lock(g_lock);
+       if (g_fileDirectory && g_fileDirectory != directory)
+         return;
++      // A delayed menu update must not reuse the previous film's facts for the next film.
++      if (expectedChoice && *expectedChoice != g_chosenGeneration)
++        return;
+       chosen = g_chosen;
+       generation = g_chosenGeneration;
+     }
+@@ -188,6 +193,11 @@ void DecideFor(unsigned int video, const Facts& facts)
+     CLog::Log(LOGINFO, "{}", LogLine(facts, *decision));
+ }
+ 
++void DecideFor(unsigned int video, const Facts& facts)
++{
++  DecideProfile(video, facts, std::nullopt);
++}
++
+ void FileOpened(const std::string& path, const std::shared_ptr<const std::string>& directory)
+ {
+   const std::string key = path.empty() ? std::string{}
+@@ -212,13 +222,14 @@ void FileOpened(const std::string& path, const std::shared_ptr<const std::string
+               ChosenText(chosen));
+ }
+ 
+-std::optional<Chosen> ChosenForFile()
++std::optional<Chosen> ChosenForFile(uint64_t& generation)
+ {
+   std::unique_lock lock(g_lock);
++  generation = g_chosenGeneration;
+   return g_fileDirectory == CSpecialProtocol::ProfileDirectory() ? g_chosen : std::nullopt;
+ }
+ 
+-void ChooseForFile(const std::optional<Chosen>& chosen)
++bool ChooseForFile(const std::optional<Chosen>& chosen, uint64_t& generation)
+ {
+   unsigned int video = 0;
+   Facts facts;
+@@ -226,15 +237,15 @@ void ChooseForFile(const std::optional<Chosen>& chosen)
+   {
+     std::unique_lock memoryLock(g_memoryLock);
+     if (!g_chosenMemory.Current())
+-      return;
++      return false;
+     std::string key;
+     {
+       std::unique_lock lock(g_lock);
+-      if (g_fileKey.empty())
+-        return;
++      if (g_fileKey.empty() || generation != g_chosenGeneration)
++        return false;
+       key = g_fileKey;
+       g_chosen = chosen;
+-      ++g_chosenGeneration;
++      generation = ++g_chosenGeneration;
+       // The first picture already uses the choice if the video has not started yet.
+       if (g_fileDecided && g_kept[0].decision)
+       {
+@@ -254,15 +265,18 @@ void ChooseForFile(const std::optional<Chosen>& chosen)
+             ChosenText(chosen));
+   // the video that plays, decided again with it
+   if (again)
+-    DecideFor(video, facts);
++    DecideProfile(video, facts, generation);
++  std::unique_lock lock(g_lock);
++  return generation == g_chosenGeneration && g_fileDirectory == CSpecialProtocol::ProfileDirectory();
+ }
+ 
+-std::vector<Chosen> ChoicesInUse(int& current)
++std::vector<Chosen> ChoicesInUse(int& current, uint64_t& generation)
+ {
++  const auto chosen = ChosenForFile(generation);
+   const auto settings = SettingsNow();
+   if (!settings || !settings->GetSetting(SETTING_ON) || !settings->GetBool(SETTING_ON))
+     return {};
+-  return ManualChoices(Saved(*settings, nullptr), ChosenForFile(), VariantOf, current);
++  return ManualChoices(Saved(*settings, nullptr), chosen, VariantOf, current);
+ }
+ 
+ std::shared_ptr<const Decision> DecisionOf(unsigned int video)
+diff --git a/xbmc/settings/HadesProfilesKodi.h b/xbmc/settings/HadesProfilesKodi.h
+index 127b838e4e1106532b278ed66af95c84c2166382..2a43d62798682570f2bf9161abdd98943f22f585 100644
+--- a/xbmc/settings/HadesProfilesKodi.h
++++ b/xbmc/settings/HadesProfilesKodi.h
+@@ -12,6 +12,7 @@
+ #include "settings/PictureDefaults.h"
+ #include "settings/lib/ISettingCallback.h"
+ 
++#include <cstdint>
+ #include <limits>
+ #include <memory>
+ #include <optional>
+@@ -48,18 +49,20 @@ void FileOpened(const std::string& path, const std::shared_ptr<const std::string
+ /*!
+  * \brief The profile chosen by hand for the file that plays (none: by the conditions of the profiles)
+  */
+-std::optional<Chosen> ChosenForFile();
++std::optional<Chosen> ChosenForFile(uint64_t& generation);
+ 
+ /*!
+  * \brief Chooses by hand for the file that plays (nothing: by the conditions of the profiles), keeps it
+  *        for the file, and decides the video that plays again with it: what the window system reads for
+  *        each picture takes it from the next one (DVBRIDGE::PictureProfileChanged() for what native
+  *        Dolby Vision output reads when it starts)
++ * \param generation the revision shown in this dialog, advanced after an accepted edit
++ * \return false if the dialog no longer belongs to the active film and profile
+  */
+-void ChooseForFile(const std::optional<Chosen>& chosen);
++bool ChooseForFile(const std::optional<Chosen>& chosen, uint64_t& generation);
+ 
+ //! The choices in display order and the selected row. Empty when profiles are off.
+-std::vector<Chosen> ChoicesInUse(int& current);
++std::vector<Chosen> ChoicesInUse(int& current, uint64_t& generation);
+ 
+ /*!
+  * \brief Decides the profile of a video and says it in kodi.log (the video thread, with the first picture
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index 575e579be605873a438601e19327855dc014c3ea..ea7ee31f8df0ce3751c1399dfca67d1ffc1662f0 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -669,7 +669,8 @@ void CGUIDialogVideoSettings::AddPictureProfile(const std::shared_ptr<CSettingGr
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+   if (!group || !appPlayer || !appPlayer->IsPlayingVideo())
+     return;
+-  m_pictureProfiles = KODI::SETTINGS::PROFILES::ChoicesInUse(m_pictureProfile);
++  m_pictureProfiles =
++      KODI::SETTINGS::PROFILES::ChoicesInUse(m_pictureProfile, m_pictureProfileGeneration);
+   if (m_pictureProfiles.empty())
+     return;
+ 
+@@ -700,10 +701,12 @@ void CGUIDialogVideoSettings::ChoosePictureProfile(int value)
+     chosen = m_pictureProfiles[static_cast<size_t>(value)];
+   else if (value != PROFILE_AUTOMATIC)
+     return;
++  if (!KODI::SETTINGS::PROFILES::ChooseForFile(chosen, m_pictureProfileGeneration))
++  {
++    Close();
++    return;
++  }
+   m_pictureProfile = value;
+-  // kept for the file, and the video that plays decided again with it: what is read for each picture
+-  // takes it from the next one, and what native Dolby Vision output read when it started is read again
+-  KODI::SETTINGS::PROFILES::ChooseForFile(chosen);
+   DVBRIDGE::PictureProfileChanged();
+ }
+ 
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.h b/xbmc/video/dialogs/GUIDialogVideoSettings.h
+index 58b069c40b37be91b6c7f147658a7eb8fe99ca28..6cc1b39c82eebe0c4a3b9eed5d8827bee34f42f2 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.h
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.h
+@@ -15,6 +15,7 @@
+ #include "settings/HadesProfiles.h"
+ #endif
+ 
++#include <cstdint>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -106,5 +107,6 @@ private:
+   int m_pictureProfile = -1; //!< Hades: the picture profile chosen (-1 automatic, -2 none, or its place)
+ #ifdef HAVE_DVBRIDGE
+   std::vector<KODI::SETTINGS::PROFILES::Chosen> m_pictureProfiles;
++  uint64_t m_pictureProfileGeneration{0};
+ #endif
+ };

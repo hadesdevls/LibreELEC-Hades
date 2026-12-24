@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:44:27 +0000
+Subject: [PATCH] [GUI] Keep playback running when a skin preview fails to load
+
+Restoring the settings is sufficient when the original skin is still
+active. Reloading it would pause the player and flush the decoder.
+
+If the default is unavailable at login, check the last accepted skin
+against the incoming profile before using it. Release any pending
+Home document on rejection and allow the next selection to ask again.
+---
+ xbmc/application/ApplicationSkinHandling.cpp | 56 ++++++++++++++++++--
+ xbmc/application/ApplicationSkinHandling.h   |  3 ++
+ 2 files changed, 56 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/application/ApplicationSkinHandling.cpp b/xbmc/application/ApplicationSkinHandling.cpp
+index 5d144d0191d460616c079b05b9e515c54ad82bdc..cac5262d3968af25d18381f5387f1cea6214bf47 100644
+--- a/xbmc/application/ApplicationSkinHandling.cpp
++++ b/xbmc/application/ApplicationSkinHandling.cpp
+@@ -65,6 +65,11 @@ CApplicationSkinHandling::CApplicationSkinHandling(IMsgTargetCallback* msgCb,
+ }
+ 
+ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
++{
++  return TryLoadSkin(skinID, false);
++}
++
++bool CApplicationSkinHandling::TryLoadSkin(const std::string& skinID, bool recoveringProfile)
+ {
+   std::shared_ptr<ADDON::CSkinInfo> skin;
+   {
+@@ -85,6 +90,29 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
+     return false;
+   }
+ 
++  if (recoveringProfile)
++  {
++    // Do not select an unavailable add-on or carry across the other profile's
++    // style. Apply defaults only after checking the replacement in this account.
++    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++    m_ignoreSkinSettingChanges = true;
++    const bool selected = settings->SetString(CSettings::SETTING_LOOKANDFEEL_SKIN, skinID);
++    if (selected)
++    {
++      for (const auto id : {CSettings::SETTING_LOOKANDFEEL_SKINCOLORS,
++                            CSettings::SETTING_LOOKANDFEEL_SKINTHEME,
++                            CSettings::SETTING_LOOKANDFEEL_FONT})
++      {
++        auto item = settings->GetSetting(id);
++        if (item && !item->IsDefault())
++          item->Reset();
++      }
++    }
++    m_ignoreSkinSettingChanges = false;
++    if (!selected)
++      return false;
++  }
++
+   // store player and rendering state
+   bool bPreviousPlayingState = false;
+ 
+@@ -528,7 +556,9 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+       settings->SetString(CSettings::SETTING_LOOKANDFEEL_FONT, previous->font);
+     }
+     m_ignoreSkinSettingChanges = false;
+-    if (restored && oldSkin != newSkin)
++    // A rejected file leaves the old instance on screen. Reloading it
++    // would pause and flush a playing video even though nothing changed.
++    if (restored && oldSkin != newSkin && gui->GetSkinInfo() != previous->from.lock())
+     {
+       m_returnQueued = true;
+       CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
+@@ -555,6 +585,11 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+       m_previewOrigin = previous;
+       const auto choice = HELPERS::ShowYesNoDialogText(CVariant{13123}, CVariant{13111},
+                                                        CVariant{""}, CVariant{""}, 10000);
++      // Returning to the previous skin is queued. Do not keep its rejected
++      // replacement's document alive until that message is delivered.
++      if (candidate && (choice != HELPERS::DialogResponse::CHOICE_YES || !m_saveSkinOnUnloading))
++        candidate->DiscardPreparedHome();
++
+       // The dialog can process messages, including a login or another selection.
+       if (gui->GetSkinInfo() == candidate && stillCurrent())
+       {
+@@ -599,8 +634,23 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
+       m_confirmSkinChange = false;
+       setting->Reset();
+     }
+-    // If even the default is unavailable, keep the open interface and let
+-    // the user know. Do not retry a missing default in a loop.
++    else if (!m_saveSkinOnUnloading)
++    {
++      // Login failed even with the default. Reopen the last accepted skin
++      // from this profile's own settings, never an unconfirmed preview.
++      const std::string fallback = m_previewOrigin ? m_previewOrigin->id : skin->ID();
++      m_previewOrigin.reset();
++      if (fallback != newSkin && TryLoadSkin(fallback, true))
++        CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::GUI, "OnSkinLoaded");
++      else
++      {
++        // No usable replacement. Keep the visible controls and do not
++        // suppress confirmation for the next manual choice.
++        skin->DiscardPreparedHome();
++        m_saveSkinOnUnloading = true;
++      }
++    }
++    // Report the failure even if recovery succeeded. Never loop on a missing default.
+     CGUIDialogKaiToast::QueueNotification(
+         CGUIDialogKaiToast::Error,
+         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24102),
+diff --git a/xbmc/application/ApplicationSkinHandling.h b/xbmc/application/ApplicationSkinHandling.h
+index f9198019c082f23720103478aa03c941499b2891..3cd900f04f093b6c1a36451323df3c47c197157f 100644
+--- a/xbmc/application/ApplicationSkinHandling.h
++++ b/xbmc/application/ApplicationSkinHandling.h
+@@ -42,6 +42,9 @@ public:
+   void ReloadSkin(bool confirm = false);
+   bool LoadSkin(const std::string& skinID);
+ 
++private:
++  bool TryLoadSkin(const std::string& skinID, bool recoveringProfile);
++
+ protected:
+   bool LoadCustomWindows();
+ 

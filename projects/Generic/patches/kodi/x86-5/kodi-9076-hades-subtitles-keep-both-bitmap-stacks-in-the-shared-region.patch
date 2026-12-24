@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:21:02 +0000
+Subject: [PATCH] [Hades][Subtitles] Keep both bitmap stacks in the shared
+ region
+
+Respect the margins already chosen by the renderer. Move the stacks
+only when they overlap or would cross the opposite edge.
+---
+ .../VideoRenderers/OverlayRenderer.cpp        | 198 ++++++++++++++++--
+ 1 file changed, 179 insertions(+), 19 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index c2261e568e227fe52480932fed1883b35f51cfed..11413407e59f2457e6f77f923be56eb7584f7bf9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -32,9 +32,12 @@
+ #include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstring>
++#include <limits>
+ #include <mutex>
++#include <span>
+ #include <utility>
+ 
+ using namespace KODI;
+@@ -123,6 +126,66 @@ OVERLAY::SContentInset MeasureContentInset(const CDVDOverlayImage& o)
+   inset.bottom = static_cast<float>(o.height - 1 - maxY) / height;
+   return inset;
+ }
++
++// Keep both stacks inside a shared region. The renderer has already chosen the normal
++// margins. Only adjust them if the stacks overlap or reach the opposite edge.
++struct SBitmapAnchors
++{
++  float top;
++  float bottom;
++  float topGap;
++  float bottomGap;
++};
++
++template<typename Group>
++void FitBitmapStacks(std::span<const Group> groups,
++                     SUBTITLES::BARS::Span view,
++                     SUBTITLES::BARS::Span picture,
++                     SBitmapAnchors& layout,
++                     bool clearAbove = false)
++{
++  if (groups.empty())
++    return;
++
++  const bool top = !clearAbove && groups.front().toTop;
++  const bool bottom = !groups.back().toTop;
++  const float first = std::max(view.y1, picture.y1);
++  const float last = std::min(view.y2, picture.y2);
++  const float start = top ? layout.top : first;
++  const float end = bottom ? layout.bottom : last;
++  float height = 0.0f;
++  for (const auto& group : groups)
++    height += group.rect.Height();
++
++  // Only gaps within each stack are mandatory. Ignore roundoff at a shared boundary.
++  const float gaps = static_cast<float>(groups.size() - 1);
++  const float spacing = top ? layout.topGap : layout.bottomGap;
++  const float fixed = top && bottom ? gaps - 1 : gaps;
++  const float frame = view.y2 - view.y1;
++  const float tolerance = std::numeric_limits<float>::epsilon() * frame * (gaps + 1);
++  if (end - start + tolerance >= height + fixed * spacing || height > frame)
++    return;
++
++  // Close the gaps before using the bars. Never shrink a bitmap.
++  const bool fits = last - first >= height;
++  const float spare = (fits ? last - first : frame) - height;
++  const float edge = fits ? std::min(SUBTITLES::BARS::GapOf(frame), spare * 0.5f) : 0.0f;
++  const float low = fits ? first + edge : view.y1;
++  const float high = fits ? last - edge : view.y2;
++  const float gap = gaps > 0.0f ? std::min(spacing, (spare - 2 * edge) / gaps) : 0.0f;
++  const float span = height + gaps * gap;
++  const float y = std::clamp((start + end - span) * 0.5f, low, std::max(low, high - span));
++  if (top)
++  {
++    layout.top = y;
++    layout.topGap = gap;
++  }
++  if (bottom)
++  {
++    layout.bottom = y + span;
++    layout.bottomGap = gap;
++  }
++}
+ } // unnamed namespace
+ 
+ void OVERLAY::MarkDirty()
+@@ -587,7 +650,7 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+   // (Hades: or, while the video is zoomed to its active area, kept on the screen only; or placed in
+   // the room under the picture, subtitles in the black bars)
+   const bool bars = BarsApply();
+-  if (!m_bitmapPosition && !m_bitmapsInView && !bars)
++  if ((!m_bitmapPosition && !m_bitmapsInView && !bars) || !IsLineOfText())
+     return;
+ 
+   std::vector<std::pair<size_t, CRect>> subs;
+@@ -627,7 +690,7 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+ 
+   // m_subtitlePosition is the libass baseline in view coordinates with the
+   // margin already subtracted, so Align::MANUAL calibration is honoured
+-  const float bottomTarget =
++  float bottomTarget =
+       insideVideo ? edges.y2 - static_cast<float>(m_subtitleVerticalMargin)
+                   : m_rv.y1 + static_cast<float>(m_subtitlePosition - resInfo.Overscan.top);
+   const float topTarget = edges.y1 + static_cast<float>(m_subtitleVerticalMargin);
+@@ -639,7 +702,18 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+     CRect rect;
+     bool toTop;
+   };
+-  std::vector<SGroup> groups;
++  // One group per bitmap at most. A sign and a few lines need no heap storage here.
++  std::array<SGroup, 4> local;
++  std::vector<SGroup> extra;
++  std::span<SGroup> slots{local};
++  if (subs.size() > slots.size())
++  {
++    extra.resize(subs.size());
++    slots = extra;
++  }
++  size_t count = 0;
++  std::optional<SUBTITLES::BARS::Span> middle;
++  size_t aboveMiddle = 0;
+ 
+   for (size_t first = 0; first < subs.size();)
+   {
+@@ -656,11 +730,32 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+     const bool straddles = group.y1 < pictureMiddle && group.y2 > pictureMiddle;
+ 
+     // A cue the disc put at the top stays there, clear of whatever it avoids at the bottom
+-    if (IsLineOfText() && !straddles)
+-      groups.push_back({first, last, group, topPosition || !lowerHalf});
++    if (!straddles)
++      slots[count++] = {first, last, group, topPosition || !lowerHalf};
++    else
++    {
++      // The groups are sorted and disjoint. At most one crosses the middle and stays put.
++      middle = {group.y1, group.y2};
++      aboveMiddle = count;
++    }
+ 
+     first = last + 1;
+   }
++  const auto groups = slots.first(count);
++  const std::span<const SGroup> all{groups};
++  const float stackGap = picture.Height() * 0.02f;
++  float clearGap = stackGap;
++
++  namespace BARS = SUBTITLES::BARS;
++  BARS::Span active{m_rv.y1, m_rv.y2};
++  if (bars && m_barsInPicture && !groups.empty())
++  {
++    const BARS::Rect source{m_rs.x1, m_rs.y1, m_rs.x2, m_rs.y2};
++    const BARS::Rect dest{m_rd.x1, m_rd.y1, m_rd.x2, m_rd.y2};
++    const BARS::Rect view{m_rv.x1, m_rv.y1, m_rv.x2, m_rv.y2};
++    active = {BARS::PictureTop(source, dest, view, m_barsTop),
++              BARS::PictureBottom(source, dest, view, m_bars)};
++  }
+ 
+   // Hades: subtitles in the black bars (SubtitleBars.h): the lowest group of lines bound for the
+   // bottom goes into the room under the picture where it fits there with the gaps, its bottom where
+@@ -679,11 +774,25 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+       // (Hades: or inside the picture, just above the bar, where it reaches into it, by the margin from the
+       // bars: subtitles.hadesbars, subtitles.hadesbarsmargin)
+       const SUBTITLES::BARS::Place place = BarsPlace(g.rect.Height(), "picture", BarsPictureMargin());
+-      const float bottom =
++      // With bitmap positioning on, the stack can move a line into the bar even if the disc
++      // placed it inside the picture. Check that destination as well as the original bounds.
++      if (m_bitmapPosition && place.above && bottomTarget > place.pictureBottom)
++        bottomTarget = place.blockBottom;
++      float bottom =
+           m_barsInPicture ? SUBTITLES::BARS::GroupBottomAbove(place, g.rect.y2)
+                           : SUBTITLES::BARS::GroupBottom(place, g.rect.Height(), m_barsTallest, gap);
+       if (bottom >= 0.0f)
+       {
++        // With authored positions, raising the lowest group can push others into the top
++        // bar or across a stationary title. Reserve room for them before clearing the line.
++        if (!m_bitmapPosition && place.above)
++        {
++          const float firstRow = middle ? middle->y2 : m_rv.y1;
++          SBitmapAnchors room{firstRow, bottom, stackGap, stackGap};
++          FitBitmapStacks(all.subspan(aboveMiddle), {firstRow, m_rv.y2}, active, room, true);
++          bottom = room.bottom;
++          clearGap = room.bottomGap;
++        }
+         m_barsTallest = std::max(m_barsTallest, g.rect.Height());
+         const float offset = bottom - g.rect.y2;
+         for (size_t k = g.first; k <= g.last; ++k)
+@@ -700,7 +809,7 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+           for (size_t n = 0; n < i; ++n)
+             above.push_back({groups[n].rect.y1, groups[n].rect.y2});
+           const std::vector<float> clear = SUBTITLES::BARS::ClearAbove(
+-              above, g.rect.y1, picture.Height() * 0.02f, m_rv.y1);
++              above, g.rect.y1, clearGap, m_rv.y1);
+           for (size_t n = 0; n < i; ++n)
+           {
+             if (clear[n] == 0.0f)
+@@ -727,12 +836,20 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+       if (place.below)
+         topBelow = place.blockTop;
+       const float next = groups.size() > 1 ? groups[1].rect.y1 : m_rv.y2;
+-      const float offset = m_bitmapPosition ? 0.0f
+-                                            : SUBTITLES::BARS::TopGroupOffset(
+-                                                  place, g.rect.y1, g.rect.y2, next,
+-                                                  picture.Height() * 0.02f);
++      float offset = m_bitmapPosition ? 0.0f
++                                      : BARS::TopGroupOffset(place, g.rect.y1, g.rect.y2,
++                                                             next, clearGap);
+       if (offset > 0.0f)
+       {
++        // A fixed title in the middle is not part of the stack. Leave the requested
++        // position alone unless the sign would cross that title or the lower bar.
++        const float limit = middle && aboveMiddle == 1 ? std::min(active.y2, middle->y1) : active.y2;
++        if (g.rect.y2 + offset > limit)
++        {
++          const float spare = std::max(0.0f, limit - active.y1 - g.rect.Height());
++          const float gap = std::min(BARS::GapOf(m_rv.Height()), spare * 0.5f);
++          offset = std::max(0.0f, limit - gap - g.rect.y2);
++        }
+         for (size_t k = g.first; k <= g.last; ++k)
+           items[subs[k].first].state.y += offset;
+         g.rect.y1 += offset;
+@@ -761,30 +878,49 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+   }
+ 
+   // Blocks bound for the same edge are stacked in authored order rather than overlaid
+-  const float stackGap = picture.Height() * 0.02f;
+   const auto shift = [&](const SGroup& g, float offset)
+   {
+-    offset = std::clamp(offset, m_rv.y1 - g.rect.y1, m_rv.y2 - g.rect.y2);
++    // Combined video and subtitle zoom can make a block taller than the visible band.
++    // Keep as much in view as possible, favoring the edge the user chose.
++    const auto [low, high] = std::minmax({m_rv.y1 - g.rect.y1, m_rv.y2 - g.rect.y2});
++    offset = std::clamp(offset, low, high);
+     for (size_t i = g.first; i <= g.last; ++i)
+       items[subs[i].first].state.y += offset;
+     return offset;
+   };
+ 
+   // (Hades: under the bar above the picture, subtitles inside the picture)
+-  float nextTop = topBelow >= 0.0f ? std::max(topTarget, topBelow) : topTarget;
++  const float upper = topBelow >= 0.0f ? std::max(topTarget, topBelow) : topTarget;
++  const float lower = inBar < groups.size() ? groups[inBar].rect.y2 : bottomTarget;
++  SBitmapAnchors layout{upper, lower, stackGap, stackGap};
++  if (active.y1 > m_rv.y1 || active.y2 < m_rv.y2)
++  {
++    if (middle)
++    {
++      FitBitmapStacks(all.first(aboveMiddle), {m_rv.y1, middle->y1}, active, layout);
++      FitBitmapStacks(all.subspan(aboveMiddle), {middle->y2, m_rv.y2}, active, layout);
++    }
++    else
++      FitBitmapStacks(all, {m_rv.y1, m_rv.y2}, active, layout);
++    if (layout.bottom != lower || layout.bottomGap != stackGap)
++      inBar = groups.size();
++  }
++
++  float nextTop = layout.top;
+   for (const SGroup& g : groups)
+   {
+     if (g.toTop)
+-      nextTop = g.rect.y2 + shift(g, nextTop - g.rect.y1) + stackGap;
++      nextTop = g.rect.y2 + shift(g, nextTop - g.rect.y1) + layout.topGap;
+   }
+ 
+   // (Hades: above a group placed in the room under the picture, where one is)
+-  float nextBottom = inBar < groups.size() ? groups[inBar].rect.y1 - stackGap : bottomTarget;
++  float nextBottom =
++      inBar < groups.size() ? groups[inBar].rect.y1 - layout.bottomGap : layout.bottom;
+   for (size_t n = groups.size(); n-- > 0;)
+   {
+     const SGroup& g = groups[n];
+     if (!g.toTop && n != inBar)
+-      nextBottom = g.rect.y1 + shift(g, nextBottom - g.rect.y2) - stackGap;
++      nextBottom = g.rect.y1 + shift(g, nextBottom - g.rect.y2) - layout.bottomGap;
+   }
+ }
+ 
+@@ -836,8 +972,20 @@ SUBTITLES::BARS::Place CRenderer::BarsPlaceTop(float need, float margin) const
+   const BARS::Rect source{m_rs.x1, m_rs.y1, m_rs.x2, m_rs.y2};
+   const BARS::Rect dest{m_rd.x1, m_rd.y1, m_rd.x2, m_rd.y2};
+   const BARS::Rect view{m_rv.x1, m_rv.y1, m_rv.x2, m_rv.y2};
+-  const BARS::Place place =
++  BARS::Place place =
+       BARS::PlaceBelow(source, dest, view, m_barsTop, need, margin, BARS::GapOf(m_rv.Height()));
++  // A cropped film can have room for the bitmap but not the requested margin.
++  if (!place.below && place.room > 0.0f)
++  {
++    const float end = BARS::PictureBottom(source, dest, view, m_bars);
++    const float spare = end - place.pictureTop - need;
++    if (spare >= 0.0f)
++    {
++      place.below = true;
++      place.blockTop = end - need - std::min(BARS::GapOf(m_rv.Height()), spare * 0.5f);
++      place.why = nullptr;
++    }
++  }
+   // (a line in kodi.log where the bar above changes)
+   if (m_barsTopSaid != m_barsTop.rows)
+   {
+@@ -862,10 +1010,22 @@ SUBTITLES::BARS::Place CRenderer::BarsPlace(float need, const char* kind, float
+   const BARS::Rect dest{m_rd.x1, m_rd.y1, m_rd.x2, m_rd.y2};
+   const BARS::Rect view{m_rv.x1, m_rv.y1, m_rv.x2, m_rv.y2};
+   // (Hades: or inside the picture, just above the bar: subtitles.hadesinpicture)
+-  const BARS::Place place =
++  BARS::Place place =
+       m_barsInPicture ? BARS::PlaceAbove(source, dest, view, m_bars, need, margin,
+                                          BARS::GapOf(m_rv.Height()))
+                       : BARS::PlaceIn(source, dest, view, m_bars, need, BARS::GapOf(m_rv.Height()));
++  // As in BarsPlaceTop(), use the available margin for a bitmap. Text has its own layout.
++  if (m_barsInPicture && !place.above && place.room > 0.0f && std::strcmp(kind, "picture") == 0)
++  {
++    const float first = BARS::PictureTop(source, dest, view, m_barsTop);
++    const float spare = place.pictureBottom - first - need;
++    if (spare >= 0.0f)
++    {
++      place.above = true;
++      place.blockBottom = first + need + std::min(BARS::GapOf(m_rv.Height()), spare * 0.5f);
++      place.why = nullptr;
++    }
++  }
+   // (a line in kodi.log where what is done changes: the bar, the room, and whether it holds them;
+   // compared field by field, nothing made at each frame)
+   const long room = std::lround(place.room);

@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:46:55 +0000
+Subject: [PATCH] [Hades][Video] Defer thumbnail matching until tags are ready
+
+Matching even an inactive list by path reads the video tags that
+the thumbnail loader may still be filling. Queue that part with
+the other item updates. Let the window notify its controls once
+at the usual time, and keep a general refresh immediate.
+---
+ xbmc/video/windows/GUIWindowVideoBase.cpp | 23 ++++++++++++++---------
+ xbmc/windows/GUIMediaWindow.cpp           | 19 ++++++++++++-------
+ xbmc/windows/GUIMediaWindow.h             |  1 +
+ 3 files changed, 27 insertions(+), 16 deletions(-)
+
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index 7f427495ffb2c6e2c5d5537d3bfb3166c6e19f55..ced3909af81461d2ca456413a5af20efc367c4df 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -143,12 +143,6 @@ void CGUIWindowVideoBase::UpdateVideoItem(CGUIMessage& message)
+ {
+   // IsSamePath reads tags and properties before UpdateItem writes them. An update
+   // may also sort the entire list. Let the loader finish its current item first.
+-  if (!m_videoUpdates && !m_thumbLoader.IsLoading())
+-  {
+-    CGUIMediaWindow::OnMessage(message);
+-    return;
+-  }
+-
+   const bool first = !m_videoUpdates;
+   if (first)
+   {
+@@ -162,7 +156,8 @@ void CGUIWindowVideoBase::UpdateVideoItem(CGUIMessage& message)
+ 
+   const auto source = std::static_pointer_cast<CFileItem>(message.GetItem());
+   const bool reading = m_videoUpdates->hold.IsReading(source.get());
+-  if (!reading && !IsActive() && !(message.GetParam2() & GUI_MSG_FLAG_FORCE_UPDATE))
++  if (message.GetParam1() == GUI_MSG_UPDATE_ITEM && !reading && !IsActive() &&
++      !(message.GetParam2() & GUI_MSG_FLAG_FORCE_UPDATE))
+   {
+     // An inactive window only needs to invalidate its cache.
+     const auto id = m_videoUpdates->id;
+@@ -207,7 +202,11 @@ void CGUIWindowVideoBase::ApplyVideoUpdates(CGUIMessage* first)
+ 
+     try
+     {
+-      CGUIMediaWindow::OnMessage(*std::exchange(first, nullptr));
++      auto& message = *std::exchange(first, nullptr);
++      if (message.GetParam1() == GUI_MSG_REFRESH_THUMBS)
++        RefreshThumbs(std::static_pointer_cast<CFileItem>(message.GetItem()).get());
++      else
++        CGUIMediaWindow::OnMessage(message);
+     }
+     catch (...)
+     {
+@@ -368,9 +367,15 @@ bool CGUIWindowVideoBase::OnMessage(CGUIMessage& message)
+     case GUI_MSG_NOTIFY_ALL:
+       if (message.GetParam1() == GUI_MSG_WINDOW_RESET)
+         DiscardVideoUpdates();
+-      else if (message.GetParam1() == GUI_MSG_UPDATE_ITEM && message.GetItem())
++      else if ((message.GetParam1() == GUI_MSG_UPDATE_ITEM ||
++                message.GetParam1() == GUI_MSG_REFRESH_THUMBS) &&
++               message.GetItem() && (m_videoUpdates || m_thumbLoader.IsLoading()))
+       {
+         UpdateVideoItem(message);
++        // Only the list needs to wait. Refresh the controls right away, as
++        // with a refresh without an item.
++        if (message.GetParam1() == GUI_MSG_REFRESH_THUMBS)
++          return CGUIWindow::OnMessage(message);
+         return true;
+       }
+       break;
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index bf41992a96e7ebe272401c86b588b09b089c8ec2..e84c2bc872bf36ea1d17a4358e533daf4ee136b4 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -372,6 +372,17 @@ bool CGUIMediaWindow::OnBack(int actionID)
+   return CGUIWindow::OnBack(actionID);
+ }
+ 
++void CGUIMediaWindow::RefreshThumbs(const CFileItem* item)
++{
++  // An item sent along limits the refresh to the list items showing it.
++  for (int i = 0; i < m_vecItems->Size(); ++i)
++  {
++    const auto current = m_vecItems->Get(i);
++    if (!item || current->IsSamePath(item))
++      current->FreeMemory(true);
++  }
++}
++
+ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
+ {
+   switch ( message.GetMessage() )
+@@ -507,13 +518,7 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
+       }
+       else if ( message.GetParam1() == GUI_MSG_REFRESH_THUMBS )
+       {
+-        // an item sent along limits the refresh to the list items showing it
+-        const auto item{std::static_pointer_cast<CFileItem>(message.GetItem())};
+-        for (int i = 0; i < m_vecItems->Size(); i++)
+-        {
+-          if (!item || m_vecItems->Get(i)->IsSamePath(item.get()))
+-            m_vecItems->Get(i)->FreeMemory(true);
+-        }
++        RefreshThumbs(std::static_pointer_cast<CFileItem>(message.GetItem()).get());
+         break;  // the window will take care of any info images
+       }
+       else if (message.GetParam1() == GUI_MSG_REMOVED_MEDIA)
+diff --git a/xbmc/windows/GUIMediaWindow.h b/xbmc/windows/GUIMediaWindow.h
+index 4b3753c16dca1ef97f92402bdd419f93a7bf33fa..390085414c01fe8058a4a05ad864a1a7ebbf689d 100644
+--- a/xbmc/windows/GUIMediaWindow.h
++++ b/xbmc/windows/GUIMediaWindow.h
+@@ -156,6 +156,7 @@ protected:
+   virtual bool OnPlayMedia(int iItem, const std::string &player = "");
+   virtual bool OnPlayAndQueueMedia(const CFileItemPtr& item, const std::string& player = "");
+   void UpdateFileList();
++  void RefreshThumbs(const CFileItem* item);
+   virtual void OnDeleteItem(int iItem);
+   void OnRenameItem(int iItem);
+   bool WaitForNetwork() const;

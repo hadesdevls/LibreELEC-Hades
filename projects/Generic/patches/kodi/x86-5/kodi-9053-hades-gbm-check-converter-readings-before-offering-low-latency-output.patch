@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:19:10 +0000
+Subject: [PATCH] [Hades][GBM] Check converter readings before offering low
+ latency output
+
+Treat a failed read of an advertised converter property differently
+from a property an older driver does not provide. Reuse the reading
+for the link policy so a second read cannot change the decision.
+
+Fixes: 679f62c2ef3a ("[Hades][windowing/gbm] Ask a display converter only for what it carries")
+---
+ xbmc/windowing/gbm/drm/OutputHandover.cpp | 125 ++++++++++++++--------
+ 1 file changed, 80 insertions(+), 45 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.cpp b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+index 2ca490d0ecb8b020b4a95cb46af00166ddc1c366..990c8f73f142c87367ce2b5ad940318b2c29ec1b 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.cpp
++++ b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+@@ -153,14 +153,47 @@ void COutputHandover::SetStatePath(std::string path)
+   StatePath() = std::move(path);
+ }
+ 
++namespace
++{
++// A failed read is not a driver without the property. Keep that distinction for this
++// decision only. CDetectedProperty caches successful reads and retries a failure later.
++struct LinkStatus
++{
++  std::optional<uint64_t> value;
++  bool unreadable{false};
++};
++
++LinkStatus ReadLink(CDRMConnector& connector, std::string_view name, CDetectedProperty& kept)
++{
++  if (connector.GetType() != "DP" || !connector.SupportsProperty(name))
++    return {};
++  const auto value = kept.Get(connector.GetId(),
++                              [&connector, name] { return connector.ReadPropertyValue(name); });
++  return {value, !value};
++}
++
++LinkStatus ReadConverter(CDRMConnector& connector)
++{
++  return ReadLink(connector, DV_CONVERTER::PROPERTY, ConverterKept());
++}
++
++DV_CONVERTER::Offer ConverterPolicy(const LinkStatus& converter)
++{
++  if (converter.unreadable)
++    return {true, false, "converter", "could not read the display converter status"};
++  if (!converter.value)
++    return {};
++  // (the test of a converter takes it as On while it runs)
++  const auto use =
++      g_converterTrial ? DV_CONVERTER::Use::ON : DV_CONVERTER::UseOf(g_converterUse);
++  return DV_CONVERTER::Decide(use, true, converter.value,
++                              static_cast<DV_CONVERTER::Tested>(g_converterTested.load()));
++}
++} // namespace
++
+ std::optional<uint64_t> COutputHandover::ConverterVerdict(CDRMConnector& connector)
+ {
+-  if (connector.GetType() != "DP" || !connector.SupportsProperty(DV_CONVERTER::PROPERTY))
+-    return std::nullopt;
+-  // (the kernel writes it when it looks at the display, after the connector was read at the start:
+-  // so from the kernel, once after each of those looks, CDetectedProperty)
+-  return ConverterKept().Get(connector.GetId(), [&connector]
+-                             { return connector.ReadPropertyValue(DV_CONVERTER::PROPERTY); });
++  return ReadConverter(connector).value;
+ }
+ 
+ DV_CONVERTER::Identity COutputHandover::ConverterIdentity(CDRMConnector& connector)
+@@ -172,38 +205,27 @@ DV_CONVERTER::Identity COutputHandover::ConverterIdentity(CDRMConnector& connect
+ 
+ DV_CONVERTER::Offer COutputHandover::ConverterOffer(CDRMConnector& connector)
+ {
+-  // (the test of a converter takes it as On while it runs)
+-  const auto use =
+-      g_converterTrial ? DV_CONVERTER::Use::ON : DV_CONVERTER::UseOf(g_converterUse);
+-  return DV_CONVERTER::Decide(use, connector.GetType() == "DP", ConverterVerdict(connector),
+-                              static_cast<DV_CONVERTER::Tested>(g_converterTested.load()));
++  return ConverterPolicy(ReadConverter(connector));
+ }
+ 
+ std::optional<uint64_t> COutputHandover::DualModeVerdict(CDRMConnector& connector)
+ {
+-  if (connector.GetType() != "DP" || !connector.SupportsProperty(DV_DUAL_MODE::PROPERTY))
+-    return std::nullopt;
+-  // (the kernel writes it when it looks at the display: so from the kernel, once after each of
+-  // those looks, CDetectedProperty)
+-  return KernelDualModeKept().Get(connector.GetId(), [&connector]
+-                                  { return connector.ReadPropertyValue(DV_DUAL_MODE::PROPERTY); });
++  return ReadLink(connector, DV_DUAL_MODE::PROPERTY, KernelDualModeKept()).value;
+ }
+ 
+ DV_DUAL_MODE::Offer COutputHandover::DualModeOffer(CDRMConnector& connector)
+ {
+-  return DV_DUAL_MODE::Decide(connector.GetType() == "DP", DualModeVerdict(connector));
++  const auto dual = ReadLink(connector, DV_DUAL_MODE::PROPERTY, KernelDualModeKept());
++  if (dual.unreadable)
++    return {true, false, "converter", "could not read the passive HDMI adapter status", false};
++  if (!dual.value)
++    return {};
++  return DV_DUAL_MODE::Decide(true, dual.value);
+ }
+ 
+ std::optional<uint64_t> COutputHandover::NvidiaAdaptorVerdict(CDRMConnector& connector)
+ {
+-  if (connector.GetType() != "DP" ||
+-      !connector.SupportsProperty(NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY))
+-    return std::nullopt;
+-  // (the kernel writes it when it looks at the display, with NV_DUAL_MODE_TMDS: so from the kernel,
+-  // once after each of those looks, CDetectedProperty)
+-  return NvidiaAdaptorKept().Get(
+-      connector.GetId(),
+-      [&connector] { return connector.ReadPropertyValue(NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY); });
++  return ReadLink(connector, NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY, NvidiaAdaptorKept()).value;
+ }
+ 
+ std::optional<uint64_t> COutputHandover::NvidiaAdaptorRefusal(CDRMConnector& connector)
+@@ -215,22 +237,26 @@ std::optional<uint64_t> COutputHandover::NvidiaAdaptorRefusal(CDRMConnector& con
+   return std::nullopt;
+ }
+ 
+-COutputHandover::Driver COutputHandover::DriverOf(CDRMConnector& connector)
++namespace
+ {
++// Use the same converter reading for the driver and the signal it may send. In
++// particular, a failed read followed by a successful one cannot turn Standard into
++// Low-Latency between the two checks.
++COutputHandover::Driver DriverFor(CDRMConnector& connector, const LinkStatus* converter)
++{
++  using Driver = COutputHandover::Driver;
+   if (connector.SupportsProperty(KERNEL_DV))
+   {
+-    // A DisplayPort connector that reaches the display through the converter of its board
+-    // (DVBRIDGE_DV_CONVERTER) is a kernel output only where the policy offers it: a board where it
+-    // was seen working, or one the user asked for. Without that property: always.
+-    // Hades: ... and one of amdgpu (DVBRIDGE_DUAL_MODE) only through a passive dual-mode adaptor
+-    // that identifies itself as an HDMI one (DVDualMode.h). Without either property: always.
+-    const auto offer = ConverterOffer(connector);
+-    return DV_DUAL_MODE::KernelOffered(offer.applies, offer.offered, DualModeOffer(connector))
++    // An active converter or an identified passive HDMI adapter can carry Standard.
++    // Older drivers without either property keep their original behavior.
++    const auto offer = converter ? ConverterPolicy(*converter)
++                                 : COutputHandover::ConverterOffer(connector);
++    const auto dual = COutputHandover::DualModeOffer(connector);
++    return DV_DUAL_MODE::KernelOffered(offer.applies, offer.offered, dual)
+                ? Driver::KMS_PROPERTIES
+                : Driver::NONE;
+   }
+-  // nvidia-drm: an HDMI connector, or a DisplayPort one that the card drives as HDMI now
+-  // (NvidiaDualMode.h; the kernel sets the value when the display is found)
++  // nvidia-drm: an HDMI connector, or DisplayPort driven as HDMI through a passive adapter.
+   const std::string type = connector.GetType();
+   std::optional<uint64_t> dualMode;
+   if (type == "DP" && connector.SupportsProperty(NVIDIA_DUAL_MODE::PROPERTY))
+@@ -238,21 +264,28 @@ COutputHandover::Driver COutputHandover::DriverOf(CDRMConnector& connector)
+                                   { return connector.ReadPropertyValue(NVIDIA_DUAL_MODE::PROPERTY); });
+   if (!NVIDIA_DUAL_MODE::DrivenAsHdmi(type, dualMode))
+     return Driver::NONE;
+-  // Hades: ... and not through a passive dual-mode adaptor that does not identify itself as an
+-  // HDMI one (NV_DUAL_MODE_ADAPTOR: NVKMS refuses Dolby Vision there; NvidiaDualMode.h)
+-  if (NVIDIA_DUAL_MODE::AdaptorRefusesDV(type, dualMode, NvidiaAdaptorVerdict(connector)))
++  const auto adapter =
++      ReadLink(connector, NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY, NvidiaAdaptorKept());
++  if (adapter.unreadable || NVIDIA_DUAL_MODE::AdaptorRefusesDV(type, dualMode, adapter.value))
+     return Driver::NONE;
+   const bool complete = std::ranges::all_of(NVIDIA_NEEDS, [&connector](const char* name)
+                                             { return connector.SupportsProperty(name); });
+   return complete ? Driver::NVIDIA_DRM : Driver::NONE;
+ }
++} // namespace
++
++COutputHandover::Driver COutputHandover::DriverOf(CDRMConnector& connector)
++{
++  return DriverFor(connector, nullptr);
++}
+ 
+ bool COutputHandover::SupportsLowLatency(CDRMConnector& connector)
+ {
+   // Hades: never through a display converter: the kernel refuses it there (DV_CONVERTER::Behind())
+-  if (DV_CONVERTER::Behind(ConverterVerdict(connector)))
++  const auto converter = ReadConverter(connector);
++  if (converter.unreadable || DV_CONVERTER::Behind(converter.value))
+     return false;
+-  switch (DriverOf(connector))
++  switch (DriverFor(connector, &converter))
+   {
+     case Driver::KMS_PROPERTIES:
+       return connector.SupportsProperty(KERNEL_LOW_LATENCY);
+@@ -267,18 +300,20 @@ bool COutputHandover::SupportsHdr10Tunnel(CDRMConnector& connector)
+ {
+   // Hades: ... and through a display converter only where it is the LSPCON of the board
+   // (DV_CONVERTER::HdrTunnelThrough())
+-  return DriverOf(connector) == Driver::KMS_PROPERTIES &&
++  const auto converter = ReadConverter(connector);
++  return !converter.unreadable && DriverFor(connector, &converter) == Driver::KMS_PROPERTIES &&
+          connector.SupportsProperty(KERNEL_HDR_TUNNEL) &&
+-         DV_CONVERTER::HdrTunnelThrough(ConverterVerdict(connector),
++         DV_CONVERTER::HdrTunnelThrough(converter.value,
+                                         [&connector] { return ConverterIdentity(connector); });
+ }
+ 
+ bool COutputHandover::SupportsHdmi14b(CDRMConnector& connector)
+ {
+   // Hades: never through a display converter: the kernel refuses it there (DV_CONVERTER::Behind())
+-  if (DV_CONVERTER::Behind(ConverterVerdict(connector)))
++  const auto converter = ReadConverter(connector);
++  if (converter.unreadable || DV_CONVERTER::Behind(converter.value))
+     return false;
+-  switch (DriverOf(connector))
++  switch (DriverFor(connector, &converter))
+   {
+     case Driver::KMS_PROPERTIES:
+       return connector.SupportsProperty(KERNEL_HDMI14B);

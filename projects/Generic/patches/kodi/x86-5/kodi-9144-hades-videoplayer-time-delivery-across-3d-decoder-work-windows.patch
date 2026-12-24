@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:50:01 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Time delivery across 3D decoder work
+ windows
+
+A short wait inside FFmpeg can coincide with slow delivery of pairs.
+Measure the same window from end to end, including other waits, and
+report the two observations separately. Drop the interval on a seek
+or an unjudged pair. Read the clock only at window boundaries.
+
+Share the decoder verdict with the fallback message. This keeps the
+original timing thresholds and the separate late picture decision.
+
+Fixes: 67ff197acca1 ("[Hades][VideoPlayer] Distinguish decoder waits from late 3D playback")
+---
+ .../DVDCodecs/Video/MultiviewPacker.cpp       | 58 ++++++++++---------
+ .../DVDCodecs/Video/MultiviewPacker.h         |  4 +-
+ xbmc/cores/VideoPlayer/MultiviewChoice.h      | 38 ++++++++++--
+ 3 files changed, 66 insertions(+), 34 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+index 6061254a463004162e213da477976cf88598cae7..cb7930c5f6922e187ce73f45c87885381d1a4b46 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+@@ -11,6 +11,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -517,6 +518,7 @@ void CMultiviewPacker::Reset()
+   // (the pace is judged anew after a seek, from its grace on)
+   m_pace = {};
+   m_work = {};
++  m_workSpan = {};
+   m_workWindows = 0;
+ }
+ 
+@@ -526,36 +528,36 @@ void CMultiviewPacker::Paced(bool late, bool judged, double busyMs, double fps)
+     return;
+   const unsigned int inWindow = m_work.inWindow;
+   const bool slow = KODI::MULTIVIEW::Worked(m_work, busyMs, fps, judged);
+-  // Hades: how fast the decoder of both views is, said now and then (where its base view comes
+-  // from the graphics card too: KODI::MULTIVIEW::HybridBase)
+-  // (Hades: as the time that the player waited a picture, which is what is measured: SayWork())
+-  if (inWindow + 1 == KODI::MULTIVIEW::WORK_WINDOW && m_work.inWindow == 0 &&
+-      (++m_workWindows <= 3 || m_workWindows % 30 == 0))
++  const auto elapsed = m_workSpan.Advance(m_work, judged && fps > 0.0,
++                                          [] { return std::chrono::steady_clock::now(); });
++  if (inWindow + 1 == WORK_WINDOW && m_work.inWindow == 0)
+   {
+-    const KODI::MULTIVIEW::WorkSaid said = KODI::MULTIVIEW::SayWork(m_work, fps);
+-    CLog::Log(LOGINFO,
+-              "CMultiviewPacker: the player waited {:.2f} ms a picture for the decoder of both "
+-              "views (window {} of {} pictures since the start or a seek), against {:.2f} ms a "
+-              "picture of the video ({:.3f} a second): {}",
+-              said.waitedMs, m_workWindows, KODI::MULTIVIEW::WORK_WINDOW, said.pictureMs, fps,
+-              said.holdsBack
+-                  ? "the decoder holds the playback back"
+-                  : "the decoder keeps ahead (its threads, and the graphics card where it decodes "
+-                    "the base view, work while the player waits for other things: this is the "
+-                    "time it waited, not the time a picture takes to decode)");
+-  }
+-  if (slow)
+-  {
+-    m_slow = true;
+     const auto said = KODI::MULTIVIEW::SayWork(m_work, fps);
+-    char text[320];
+-    std::snprintf(text, sizeof(text),
+-                  "decoder wait exceeded the limit in %u consecutive windows of %u pictures "
+-                  "(last window %.2f ms per picture, video %.3f fps)",
+-                  WORK_SLOW_WINDOWS, WORK_WINDOW, said.waitedMs, fps);
+-    m_slowText = text;
+-    Fail(m_slowText.c_str());
+-    return;
++    if (++m_workWindows <= 3 || m_workWindows % 30 == 0)
++    {
++      char span[128] = "elapsed time unavailable";
++      if (elapsed)
++        std::snprintf(span, sizeof(span), "%.1f ms elapsed for %.1f ms of video (all waits included)",
++                      *elapsed, WORK_WINDOW * said.pictureMs);
++      CLog::Log(LOGINFO,
++                "CMultiviewPacker: the player waited {:.2f} ms a picture for the decoder of both "
++                "views (window {} of {} pictures since the start or a seek), against {:.2f} ms a "
++                "picture of the video ({:.3f} a second): {}, {}",
++                said.waitedMs, m_workWindows, WORK_WINDOW, said.pictureMs, fps,
++                said.holdsBack ? "decoder wait above limit" : "decoder wait within limit", span);
++    }
++    if (slow)
++    {
++      m_slow = true;
++      char text[320];
++      std::snprintf(text, sizeof(text),
++                    "decoder wait exceeded the limit in %u consecutive windows of %u pictures "
++                    "(last window %.2f ms per picture, video %.3f fps)",
++                    WORK_SLOW_WINDOWS, WORK_WINDOW, said.waitedMs, fps);
++      m_slowText = text;
++      Fail(m_slowText.c_str());
++      return;
++    }
+   }
+   Paced(late, judged);
+ }
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+index 07d2c0265c72828db32682ca30317801d5827caa..58d4f93e9e4ce0fd23312fdf8fd3597e98194038 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+@@ -139,8 +139,8 @@ private:
+   bool m_sizeTold{false}; //!< what the eyes are was said in the log
+   KODI::MULTIVIEW::Pace m_pace;
+   KODI::MULTIVIEW::Work m_work;
+-  //! (Hades) the windows of the work of the decoder measured since the start or a seek (its rate
+-  //! is said in the log for the first three and every 30th)
++  KODI::MULTIVIEW::WorkSpan m_workSpan;
++  //! (Hades) count windows since the start or a seek. Log the first three and every 30th.
+   unsigned int m_workWindows{0};
+   //! Storage for either timing diagnostic. Fail() retains its address.
+   std::string m_slowText;
+diff --git a/xbmc/cores/VideoPlayer/MultiviewChoice.h b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+index c1c76299791d7f02d631fc5e552432dce132c88d..f5642eaa2b6832e7dc1aad0cc7a2fe34b2431c36 100644
+--- a/xbmc/cores/VideoPlayer/MultiviewChoice.h
++++ b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <limits>
+@@ -1915,12 +1916,42 @@ inline bool Worked(Work& work, double busyMs, double fps, bool judged)
+   return work.slowWindows >= WORK_SLOW_WINDOWS;
+ }
+ 
++//! Time between pairs at the edges of a decoder work window, including waits elsewhere
++//! in the player. For the log only. Neither a display rate nor a reason to leave 3D.
++class WorkSpan
++{
++public:
++  // Called after Worked(). The last pair of the grace period starts the first interval.
++  // A skipped sample breaks the interval even if Worked() carries on with the same window.
++  template<typename Now>
++  std::optional<double> Advance(const Work& work, bool eligible, Now now)
++  {
++    if (!eligible)
++    {
++      m_start.reset();
++      return std::nullopt;
++    }
++    if (work.skipped != WORK_SKIP || work.inWindow != 0)
++      return std::nullopt;
++
++    const auto end = now();
++    const auto start = m_start;
++    m_start = end;
++    if (!start || end <= *start)
++      return std::nullopt;
++    return std::chrono::duration<double, std::milli>(end - *start).count();
++  }
++
++private:
++  std::optional<std::chrono::steady_clock::time_point> m_start;
++};
++
+ //! Hades: what the last window of Worked() measured, as the log says it (CMultiviewPacker::Paced())
+ struct WorkSaid
+ {
+   double waitedMs{0.0}; //!< the time the player waited for the decoder, a picture on average
+   double pictureMs{0.0}; //!< the time of a picture of the video
+-  bool holdsBack{false}; //!< a slow window: the decoder holds the playback back (Worked())
++  bool holdsBack{false}; //!< the wait exceeds the threshold of Worked()
+ };
+ 
+ /*!
+@@ -1932,9 +1963,8 @@ struct WorkSaid
+  * that a decoder that keeps up keeps the player waiting a fraction of a millisecond. Said as a rate
+  * ("pictures of two views a second of its work"), that went from 74 to 17000 a second from one
+  * window to the next, and was read as the speed of the decoder of the processor alone, without the
+- * graphics card's share. As a time a picture next to the time of a picture of the video, it says
+- * what it is: only where the player waits longer than that (a slow window) is the decoder what holds
+- * the playback back, and only then is the time that of its work.
++ * graphics card's share. Compare this wait with the time budget and the elapsed interval
++ * (WorkSpan) separately. A short wait cannot establish that playback is keeping up.
+  */
+ inline WorkSaid SayWork(const Work& work, double fps)
+ {

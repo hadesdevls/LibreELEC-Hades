@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:28:12 +0000
+Subject: [PATCH] [Music] Keep pending cue sheets with the file item they
+ describe
+
+Copy a pending sheet with its audio file so either copy can expand
+it, even if the other one has already done so. Discard the reference
+when replacing the item with a song or loading a cached item that has
+no pending sheet. Cover independent expansion and all three ways of
+replacing an item.
+---
+ xbmc/FileItem.cpp             |  6 +++
+ xbmc/test/TestCueDocument.cpp | 95 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 101 insertions(+)
+
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index 33c7755c40b018616c9f5faf786b2967dae14a9a..e4d1cecd578fd4e1a0bb8f969c861920566751e5 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -488,6 +488,9 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
+   m_addonInfo = item.m_addonInfo;
+   m_eventLogEntry = item.m_eventLogEntry;
+ 
++  // Each copy can still expand the sheet once, even after another copy has
++  // consumed its reference. A replacement without a sheet clears the old one.
++  m_cueDocument = item.m_cueDocument;
+   m_lStartOffset = item.m_lStartOffset;
+   m_lStartPartNumber = item.m_lStartPartNumber;
+   m_lEndOffset = item.m_lEndOffset;
+@@ -566,6 +569,8 @@ void CFileItem::Archive(CArchive& ar)
+   }
+   else
+   {
++    // A pending sheet is not part of the archived item.
++    m_cueDocument.reset();
+     ar >> m_bIsParentFolder;
+     ar >> m_bLabelPreformatted;
+     ar >> m_strPath;
+@@ -1650,6 +1655,7 @@ void CFileItem::SetFromAlbum(const CAlbum &album)
+ 
+ void CFileItem::SetFromSong(const CSong &song)
+ {
++  m_cueDocument.reset();
+   if (!song.strTitle.empty())
+     SetLabel(song.strTitle);
+   if (song.idSong > 0)
+diff --git a/xbmc/test/TestCueDocument.cpp b/xbmc/test/TestCueDocument.cpp
+index e14d3ab21dad6580d55cd9f28a44074c8b3370d7..960156cbc2f7cf5deefd208deb3b5e03f23f8a2c 100644
+--- a/xbmc/test/TestCueDocument.cpp
++++ b/xbmc/test/TestCueDocument.cpp
+@@ -9,8 +9,11 @@
+ #include "CueDocument.h"
+ #include "FileItem.h"
+ #include "FileItemList.h"
++#include "filesystem/File.h"
+ #include "music/Song.h"
+ #include "music/tags/MusicInfoTag.h"
++#include "test/TestUtils.h"
++#include "utils/Archive.h"
+ 
+ #include <array>
+ #include <string>
+@@ -239,3 +242,95 @@ FILE "c.flac" WAVE
+   for (const auto& song : songs)
+     EXPECT_EQ(song.iEndOffset, 0);
+ }
++
++TEST(TestCueDocument, ExpandAPendingCueOnceInEachCopy)
++{
++  auto source = std::make_shared<CFileItem>("album.flac", false);
++  SetFileTags(*source);
++  source->GetMusicInfoTag()->SetCueSheet(separateFiles);
++  source->LoadEmbeddedCue();
++  ASSERT_TRUE(source->HasCueDocument());
++
++  CFileItemList original;
++  original.Add(source);
++  CFileItemList copied;
++  ASSERT_TRUE(copied.Copy(original));
++  ASSERT_EQ(copied.Size(), 1);
++  ASSERT_NE(copied[0], source);
++
++  CFileItemList tracks;
++  ASSERT_TRUE(copied[0]->LoadTracksFromCueDocument(tracks));
++  EXPECT_FALSE(copied[0]->HasCueDocument());
++  EXPECT_FALSE(copied[0]->LoadTracksFromCueDocument(tracks));
++  ASSERT_TRUE(source->HasCueDocument());
++  ASSERT_TRUE(source->LoadTracksFromCueDocument(tracks));
++  ASSERT_EQ(tracks.Size(), 4);
++  EXPECT_EQ(tracks[0]->GetMusicInfoTag()->GetTitle(), "First");
++  EXPECT_EQ(tracks[1]->GetStartOffset(), 10000);
++  EXPECT_EQ(tracks[2]->GetMusicInfoTag()->GetTitle(), "First");
++  EXPECT_EQ(tracks[3]->GetStartOffset(), 10000);
++}
++
++TEST(TestCueDocument, ReplaceAPendingCueAlongWithTheItem)
++{
++  CFileItem item("album.flac", false);
++  SetFileTags(item);
++  item.GetMusicInfoTag()->SetCueSheet(separateFiles);
++  item.LoadEmbeddedCue();
++  ASSERT_TRUE(item.HasCueDocument());
++
++  CFileItem replacement("album.flac", false);
++  SetFileTags(replacement);
++  item = replacement;
++  EXPECT_FALSE(item.HasCueDocument());
++  CFileItemList tracks;
++  EXPECT_FALSE(item.LoadTracksFromCueDocument(tracks));
++  EXPECT_TRUE(tracks.IsEmpty());
++}
++
++TEST(TestCueDocument, ReplacingAnItemWithASongClearsItsPendingCue)
++{
++  CFileItem item("album.flac", false);
++  SetFileTags(item);
++  item.GetMusicInfoTag()->SetCueSheet(separateFiles);
++  item.LoadEmbeddedCue();
++  ASSERT_TRUE(item.HasCueDocument());
++
++  CSong replacement;
++  replacement.strFileName = item.GetPath();
++  replacement.iStartOffset = 13;
++  item.SetFromSong(replacement);
++  EXPECT_EQ(item.GetStartOffset(), 13);
++  EXPECT_FALSE(item.HasCueDocument());
++}
++
++TEST(TestCueDocument, LoadingACachedItemClearsItsPendingCue)
++{
++  CFileItem item("album.flac", false);
++  SetFileTags(item);
++  item.GetMusicInfoTag()->SetCueSheet(separateFiles);
++  item.LoadEmbeddedCue();
++  ASSERT_TRUE(item.HasCueDocument());
++
++  CFileItem replacement("album.flac", false);
++  replacement.SetStartOffset(26);
++  SetFileTags(replacement);
++  auto* file = XBMC_CREATETEMPFILE(".ar");
++  ASSERT_NE(file, nullptr);
++  {
++    CArchive output(file, CArchive::store);
++    output << replacement;
++    output.Close();
++  }
++  const auto pos = file->Seek(0, SEEK_SET);
++  if (pos == 0)
++  {
++    CArchive input(file, CArchive::load);
++    input >> item;
++    input.Close();
++  }
++  EXPECT_TRUE(XBMC_DELETETEMPFILE(file));
++  ASSERT_EQ(pos, 0);
++  EXPECT_EQ(item.GetStartOffset(), 26);
++  EXPECT_FALSE(item.HasCueDocument());
++}

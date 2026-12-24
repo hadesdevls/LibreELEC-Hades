@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:54:04 +0000
+Subject: [PATCH] [Hades][AudioEngine] Reuse the raw layout while its size
+ matches
+
+Passthrough uses the raw marker for every channel. Rebuilding the
+same layout on every parsed unit adds work without changing it.
+Refresh the layout whenever the channel count changes.
+---
+ .../DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp       | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+index 2327216d981b17f4648caf9778a876b2c95ab517..a3ee03123505bf5dce7258d6852a29185da2957e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+@@ -372,12 +372,14 @@ bool CDVDAudioCodecPassthrough::TakeParsedUnit()
+     m_format.m_streamInfo.m_frameSize = m_dataSize;
+   m_format.m_sampleRate = m_parser.GetSampleRate();
+   m_format.m_frameSize = 1;
+-  CAEChannelInfo layout;
+-  for (unsigned int i = 0; i < m_parser.GetChannels(); i++)
++  // Every passthrough channel is raw. Only the count can change.
++  const auto channels = m_parser.GetChannels();
++  if (m_format.m_channelLayout.Count() != channels)
+   {
+-    layout += AE_CH_RAW;
++    m_format.m_channelLayout.Reset();
++    for (unsigned int i = 0; i < channels; ++i)
++      m_format.m_channelLayout += AE_CH_RAW;
+   }
+-  m_format.m_channelLayout = layout;
+ 
+   if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3 &&
+       m_eac3Burst.NeedsAssembly(m_format.m_streamInfo.m_repeat))

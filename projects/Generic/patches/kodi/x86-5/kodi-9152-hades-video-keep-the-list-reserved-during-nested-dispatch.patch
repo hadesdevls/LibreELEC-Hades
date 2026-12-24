@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:46:40 +0000
+Subject: [PATCH] [Hades][Video] Keep the list reserved during nested dispatch
+
+A lookup can finish just after the window requests the next gap.
+If sorting the first update pumps messages, the notification for
+that same gap can arrive before the sort finishes. Ignore it while
+the window is already draining this batch. A change of folder can
+still stop the loader and finish the old list.
+
+Fixes: 8faf5af5468e ("[Hades][Video] Defer list updates while a thumbnail is loading")
+---
+ xbmc/video/windows/GUIWindowVideoBase.cpp | 6 +++++-
+ xbmc/video/windows/GUIWindowVideoBase.h   | 1 +
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index 9e417eea97cb67985ada2bacacf7ede291c7a8e3..7f427495ffb2c6e2c5d5537d3bfb3166c6e19f55 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -187,6 +187,7 @@ void CGUIWindowVideoBase::ApplyVideoUpdates(CGUIMessage* first)
+   // Updating the playlist can dispatch another message, replace the list or
+   // switch profiles. Consume each entry before calling into the window.
+   const auto id = m_videoUpdates->id;
++  m_videoUpdates->applying = true;
+   while (m_videoUpdates && m_videoUpdates->id == id)
+   {
+     if (g_application.IsStopping() || m_videoUpdates->profile != m_profileGeneration)
+@@ -267,7 +268,10 @@ bool CGUIWindowVideoBase::OnMessage(CGUIMessage& message)
+     if (!system || g_application.IsStopping())
+       return true;
+     std::unique_lock lock(system->GetGfxContext());
+-    if (m_videoUpdates && m_videoUpdates->id == message.GetParam1AsI64())
++    // A lookup can finish between reserving the list and checking it. A nested
++    // dispatch must not release the reservation while the first update uses it.
++    if (m_videoUpdates && !m_videoUpdates->applying &&
++        m_videoUpdates->id == message.GetParam1AsI64())
+       ApplyVideoUpdates();
+     return true;
+   }
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.h b/xbmc/video/windows/GUIWindowVideoBase.h
+index 65cb270243c20762ba7ba78ac027418524340fb5..11401688b1c0ceac24f972101047744a5d63a126 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.h
++++ b/xbmc/video/windows/GUIWindowVideoBase.h
+@@ -163,6 +163,7 @@ private:
+     const unsigned int profile;
+     CBackgroundInfoLoader::CListHold hold;
+     std::list<CGUIMessage> messages;
++    bool applying{false};
+   };
+ 
+   void UpdateVideoItem(CGUIMessage& message);

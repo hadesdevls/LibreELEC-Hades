@@ -1,0 +1,1167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:20:27 +0000
+Subject: [PATCH] [Hades][GBM] Deliver HDR metadata with the presented picture
+
+The newest decoded picture and the one being shown can differ.
+Carry the metadata through the direct and GLES paths and update
+the connector at presentation, outside capture and duplicate passes.
+---
+ .../HwDecRender/RendererDRMPRIME.cpp          |  26 ++-
+ .../HwDecRender/RendererDRMPRIME.h            |   5 +-
+ .../HwDecRender/RendererDRMPRIMEGLES.cpp      |  25 +--
+ .../HwDecRender/RendererDRMPRIMEGLES.h        |   7 +-
+ .../HwDecRender/RendererVAAPIGLES.cpp         |   2 +-
+ .../HwDecRender/VideoLayerBridgeDRMPRIME.cpp  |  24 +--
+ .../HwDecRender/VideoLayerBridgeDRMPRIME.h    |   4 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 124 +++++++-------
+ .../VideoRenderers/LinuxRendererGLES.h        |  13 +-
+ xbmc/windowing/HDRFrame.h                     |  48 ++++++
+ xbmc/windowing/WinSystem.h                    |   3 +
+ xbmc/windowing/gbm/HDR10PlusOutput.h          |  31 +++-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 158 ++++++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbm.h             |  16 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  29 +++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   8 +-
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  11 ++
+ 17 files changed, 407 insertions(+), 127 deletions(-)
+ create mode 100644 xbmc/windowing/HDRFrame.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+index e9a42d61cfa271cf081a952e807cd8b796682e5d..2f0f88f99233a4cc03ec5594eb91b7f61a400ab4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -181,7 +181,7 @@ void CRendererDRMPRIME::AddVideoPicture(const VideoPicture& picture, int index)
+   }
+   buf.videoBuffer = picture.videoBuffer;
+   buf.videoBuffer->Acquire();
+-  buf.hdr10PlusVsif = picture.hdr10PlusVsif;
++  buf.hdrFrame = {KODI::WINDOWING::HDRLight::Of(picture), picture.hdr10PlusVsif};
+ 
+   // CDVDVideoCodecDRMPRIME fills its buffers at decode; CVideoBufferDMA arrives unfilled
+   auto* drmBuffer = dynamic_cast<CVideoBufferDRMPRIME*>(picture.videoBuffer);
+@@ -248,10 +248,15 @@ void CRendererDRMPRIME::Update()
+ void CRendererDRMPRIME::RenderUpdate(
+     int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
+ {
+-  // Hades: the HDR10+ metadata of this picture goes out with this frame where HDR passes through
+-  CServiceBroker::GetWinSystem()->SetHDR10Plus(
+-      m_hdr10PlusPassthrough && index >= 0 && index < NUM_BUFFERS ? m_buffers[index].hdr10PlusVsif
+-                                                                  : std::nullopt);
++  if (!m_bConfigured || index < 0 || index >= NUM_BUFFERS)
++    return;
++  const auto signal = [&]
++  {
++    if (m_hdr10PlusPassthrough)
++      CServiceBroker::GetWinSystem()->SetHDRFrame(m_buffers[index].hdrFrame);
++    else
++      CServiceBroker::GetWinSystem()->SetHDR10Plus(std::nullopt);
++  };
+ #ifdef HAVE_DVBRIDGE
+   // Hades: the 3D LUT of the display (DisplayLut.h) is applied by Kodi's own video shaders, and this picture goes on a
+   // plane of the display with no pass of them: none is applied, and the window system says so (and offers to turn
+@@ -265,7 +270,8 @@ void CRendererDRMPRIME::RenderUpdate(
+ 
+   if (m_iLastRenderBuffer == index && m_videoLayerBridge)
+   {
+-    m_videoLayerBridge->UpdateVideoPlane();
++    if (m_videoLayerBridge->UpdateVideoPlane())
++      signal();
+     return;
+   }
+ 
+@@ -287,9 +293,13 @@ void CRendererDRMPRIME::RenderUpdate(
+   if (m_iLastRenderBuffer == -1)
+     m_videoLayerBridge->Configure(buffer);
+ 
+-  m_videoLayerBridge->SetVideoPlane(buffer, m_planeDestRect);
+-
++  if (!m_videoLayerBridge->SetVideoPlane(buffer, m_planeDestRect))
++  {
++    m_iLastRenderBuffer = -1;
++    return;
++  }
+   m_iLastRenderBuffer = index;
++  signal();
+ }
+ 
+ bool CRendererDRMPRIME::ConfigChanged(const VideoPicture& picture)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
+index 8e0071379000d9431735cf9f469d921cd658b8ea..daf37e45371933688be2ac958af4f81a560dfa3f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "windowing/HDRFrame.h"
++
+ #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+ 
+ #include <array>
+@@ -61,8 +63,7 @@ private:
+   struct BUFFER
+   {
+     CVideoBuffer* videoBuffer = nullptr;
+-    //! Hades: the HDR10+ InfoFrame of the picture (VideoPicture::hdr10PlusVsif)
+-    std::optional<std::array<uint8_t, 27>> hdr10PlusVsif;
++    KODI::WINDOWING::HDRFrame hdrFrame; //!< Hades: sent when this picture is drawn
+   } m_buffers[NUM_BUFFERS];
+   //! Hades: HDR is passed through (SetHDR()): the HDR10+ metadata of each picture goes out
+   bool m_hdr10PlusPassthrough{false};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+index 6d8cfc4e43f2a63b67e5dbde760cffd4b39a08c7..e50faec4d4657a80b529e07f8dc3092d10d70f78 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+@@ -289,7 +289,7 @@ void CRendererDRMPRIMEGLES::AddVideoPicture(const VideoPicture& picture, int ind
+   }
+   buf.videoBuffer = picture.videoBuffer;
+   buf.videoBuffer->Acquire();
+-  buf.hdr10PlusVsif = picture.hdr10PlusVsif;
++  buf.hdrFrame = {KODI::WINDOWING::HDRLight::Of(picture), picture.hdr10PlusVsif};
+ 
+   // CDVDVideoCodecDRMPRIME fills its buffers at decode; CVideoBufferDMA arrives unfilled
+   auto* drmBuffer = dynamic_cast<CVideoBufferDRMPRIME*>(picture.videoBuffer);
+@@ -407,13 +407,9 @@ void CRendererDRMPRIMEGLES::DrawBlackBars()
+ void CRendererDRMPRIMEGLES::RenderUpdate(
+     int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
+ {
+-  if (!m_configured)
++  if (!m_configured || index < 0 || index >= NUM_BUFFERS)
+     return;
+ 
+-  // Hades: the HDR10+ metadata of this picture goes out with this frame where HDR passes through
+-  CServiceBroker::GetWinSystem()->SetHDR10Plus(m_passthroughHDR && index >= 0 && index < NUM_BUFFERS
+-                                                   ? m_buffers[index].hdr10PlusVsif
+-                                                   : std::nullopt);
+ #ifdef HAVE_DVBRIDGE
+   // Hades: the 3D LUT of the display (windowing/gbm/DisplayLut.h) is applied by Kodi's own video shaders, which do
+   // not draw the pictures of the DRM PRIME decoder: none is applied here, and the window system says so (and offers
+@@ -451,7 +447,11 @@ void CRendererDRMPRIMEGLES::RenderUpdate(
+     glDisable(GL_BLEND);
+   }
+ 
+-  Render(flags, index);
++  const bool drawn = Render(flags, index);
++  if (drawn && m_passthroughHDR)
++    CServiceBroker::GetWinSystem()->SetHDRFrame(m_buffers[index].hdrFrame);
++  else if (drawn || clear)
++    CServiceBroker::GetWinSystem()->SetHDR10Plus(std::nullopt);
+ 
+   VerifyGLState();
+   glEnable(GL_BLEND);
+@@ -467,18 +467,18 @@ bool CRendererDRMPRIMEGLES::ConfigChanged(const VideoPicture& picture)
+   return fourcc != m_sourceFourcc && CDRMPRIMETextureYUV::SupportsFormat(fourcc);
+ }
+ 
+-void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
++bool CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
+ {
+   BUFFER& buf = m_buffers[index];
+ 
+   CVideoBufferDRMPRIME* buffer = dynamic_cast<CVideoBufferDRMPRIME*>(buf.videoBuffer);
+   if (!buffer || !buffer->IsValid())
+-    return;
++    return false;
+ 
+   CRenderSystemGLES* renderSystem =
+       dynamic_cast<CRenderSystemGLES*>(CServiceBroker::GetRenderSystem());
+   if (!renderSystem)
+-    return;
++    return false;
+ 
+   // Per-frame path selection. m_yuvShader is only alive if the source
+   // fourcc was importable; UseLimitedColor() is checked every frame so
+@@ -586,18 +586,19 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
+ 
+     buf.fence->DestroyFence();
+     buf.fence->CreateFence();
+-    return;
++    return true;
+   }
+ 
+   // Full-range OES path (unchanged).
+   CDRMPRIMETexture* texture = m_texturePool.GetOES(buffer);
+   if (!texture)
+-    return;
++    return false;
+ 
+   DrawTexture(*renderSystem, texture->GetTexture(), m_rotatedDestCoords);
+ 
+   buf.fence->DestroyFence();
+   buf.fence->CreateFence();
++  return true;
+ }
+ 
+ void CRendererDRMPRIMEGLES::DrawTexture(CRenderSystemGLES& renderSystem,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+index ff4ed201985e48c272f27082956a697703a9c8b6..4f5f19f36ff24721ca4f5ec83870af68403c817b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "windowing/HDRFrame.h"
++
+ #include "DRMPRIMEEGL.h"
+ #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+ 
+@@ -76,7 +78,7 @@ public:
+ 
+ private:
+   void DrawBlackBars();
+-  void Render(unsigned int flags, int index);
++  bool Render(unsigned int flags, int index);
+ 
+   bool m_configured = false;
+   bool m_passthroughHDR{false};
+@@ -92,8 +94,7 @@ private:
+   struct BUFFER
+   {
+     CVideoBuffer* videoBuffer = nullptr;
+-    //! Hades: the HDR10+ InfoFrame of the picture (VideoPicture::hdr10PlusVsif)
+-    std::optional<std::array<uint8_t, 27>> hdr10PlusVsif;
++    KODI::WINDOWING::HDRFrame hdrFrame; //!< Hades: sent when this picture is drawn
+     std::unique_ptr<KODI::UTILS::EGL::CEGLFence> fence;
+   } m_buffers[NUM_BUFFERS];
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 90992f86895c43ed6994ea40a0b67adb9215f2bd..de30a1b406be2bbfbe09ab1ff39696f76287ebd3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -439,7 +439,7 @@ int CRendererVAAPIGLES::RenderDVConversion(int idx)
+   return window->RenderDVConversion(layer, timed ? buffer.doviEnhancement.get() : nullptr,
+                                     buffer.doviMetadata, m_sourceRect, m_destRect,
+                                     buffer.doviSerial, timed && buffer.doviLayerNotDecoded,
+-                                    buffer.doviEpoch, DVConversionShowsBase(idx));
++                                    buffer.doviEpoch, DVConversionShowsBase(idx), timed);
+ }
+ 
+ // Hades: a picture of HDR10 measured as Dolby Vision, queued for presentation: mapped and given to the
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
+index 126e0713e032bcd0525e00c962ef0cd1d50de8bf..2959e055a768c873ef93dc23fc4f014eea5c32c9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
+@@ -212,17 +212,18 @@ void CVideoLayerBridgeDRMPRIME::Configure(CVideoBufferDRMPRIME* buffer)
+     m_DRM->AddProperty(plane, "COLOR_RANGE", colorRange.value());
+ }
+ 
+-void CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer, const CRect& destRect)
++bool CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer, const CRect& destRect)
+ {
+   auto plane = m_DRM->GetVideoPlane();
+   if (!plane)
+-    return;
++    return false;
+ 
+   if (!PrepareBuffer(buffer))
+-    return;
++    return false;
+ 
+-  m_DRM->AddProperty(plane, "FB_ID", m_fb_id);
+-  m_DRM->AddProperty(plane, "CRTC_ID", m_DRM->GetCrtc()->GetCrtcId());
++  if (!m_DRM->AddProperty(plane, "FB_ID", m_fb_id) ||
++      !m_DRM->AddProperty(plane, "CRTC_ID", m_DRM->GetCrtc()->GetCrtcId()))
++    return false;
+   m_DRM->AddProperty(plane, "SRC_X", 0);
+   m_DRM->AddProperty(plane, "SRC_Y", 0);
+   m_DRM->AddProperty(plane, "SRC_W", buffer->GetWidth() << 16);
+@@ -231,17 +232,20 @@ void CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer, cons
+   m_DRM->AddProperty(plane, "CRTC_Y", static_cast<int32_t>(destRect.y1) & ~1);
+   m_DRM->AddProperty(plane, "CRTC_W", (static_cast<uint32_t>(destRect.Width()) + 1) & ~1);
+   m_DRM->AddProperty(plane, "CRTC_H", (static_cast<uint32_t>(destRect.Height()) + 1) & ~1);
++  return true;
+ }
+ 
+-void CVideoLayerBridgeDRMPRIME::UpdateVideoPlane()
++bool CVideoLayerBridgeDRMPRIME::UpdateVideoPlane()
+ {
+   if (!m_buffer || !m_fb_id)
+-    return;
++    return false;
+ 
+   auto plane = m_DRM->GetVideoPlane();
+   if (!plane)
+-    return;
++    return false;
+ 
+-  m_DRM->AddProperty(plane, "FB_ID", m_fb_id);
+-  m_DRM->AddProperty(plane, "CRTC_ID", m_DRM->GetCrtc()->GetCrtcId());
++  if (!m_DRM->AddProperty(plane, "FB_ID", m_fb_id) ||
++      !m_DRM->AddProperty(plane, "CRTC_ID", m_DRM->GetCrtc()->GetCrtcId()))
++    return false;
++  return true;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h
+index 276cf279ccf611f0e1778c788728ace03bb00d44..27816b7f005ca47d36bef11361c7006ae2ed03f0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h
+@@ -37,8 +37,8 @@ public:
+   void Disable() override;
+ 
+   virtual void Configure(CVideoBufferDRMPRIME* buffer);
+-  virtual void SetVideoPlane(CVideoBufferDRMPRIME* buffer, const CRect& destRect);
+-  virtual void UpdateVideoPlane();
++  virtual bool SetVideoPlane(CVideoBufferDRMPRIME* buffer, const CRect& destRect);
++  virtual bool UpdateVideoPlane();
+ 
+ protected:
+   std::shared_ptr<KODI::WINDOWING::GBM::CDRMAtomic> m_DRM;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 0e2793bac7a6a87e8286ce9286b46c3cc32e7023..edd3d5c2e5dab38426a6b2c08221c6d0496776d5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -326,6 +326,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   // Hades: the line of the log on the HDR10+ tone curve, once a video (TellHdr10Plus())
+   m_hdr10PlusTold = false;
+   m_hdr10PlusUnqueued = 0;
++  m_scaledFrame.reset();
+ #endif
+ 
+   // CPU-upload renderer: HWACCEL pix_fmts (e.g. AV_PIX_FMT_DRM_PRIME) have no host planes.
+@@ -1410,7 +1411,7 @@ int CLinuxRendererGLES::RenderDVConversion(int idx)
+   return window->RenderDVConversion(layer, timed ? buffer.doviEnhancement.get() : nullptr,
+                                     buffer.doviMetadata, m_sourceRect, m_destRect,
+                                     buffer.doviSerial, timed && buffer.doviLayerNotDecoded,
+-                                    buffer.doviEpoch, DVConversionShowsBase(idx));
++                                    buffer.doviEpoch, DVConversionShowsBase(idx), timed);
+ }
+ 
+ int CLinuxRendererGLES::RenderPlainMapping(int idx)
+@@ -1533,9 +1534,9 @@ void CLinuxRendererGLES::TellHdr10Plus(int index)
+     // second of frames that queued none)
+     auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+         CServiceBroker::GetWinSystem());
+-    if (buffer.hdr10PlusVsif && window && window->Hdr10PlusInfoFrameQueued())
++    if (buffer.hdrFrame.plus && window && window->Hdr10PlusInfoFrameQueued())
+       way = H::CurveWay::INFOFRAME;
+-    else if (buffer.hdr10PlusVsif && ++m_hdr10PlusUnqueued < 24)
++    else if (buffer.hdrFrame.plus && ++m_hdr10PlusUnqueued < 24)
+       return;
+     else
+       way = H::CurveWay::STATIC_ONLY;
+@@ -2185,7 +2186,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
+   buf.displayMetadata = picture.displayMetadata;
+   buf.lightMetadata = picture.lightMetadata;
+-  buf.hdr10PlusVsif = picture.hdr10PlusVsif;
++  buf.hdrFrame = {KODI::WINDOWING::HDRLight::Of(picture), picture.hdr10PlusVsif};
+   // Hades: of this picture, also where it has none (the buffer may hold the flag of an earlier
+   // picture), as the Windows renderers take it (CRenderBuffer::AppendPicture())
+   buf.hasLightMetadata = picture.hasLightMetadata && picture.lightMetadata.MaxCLL;
+@@ -2357,6 +2358,9 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
+     }
+ 
+     m_iYUVRenderBuffer = 0;
++#ifdef HAVE_DVBRIDGE
++    m_scaledFrame.reset();
++#endif
+ 
+     // Only invalidate the render target when we actually tore the buffers
+     // down above.
+@@ -2506,12 +2510,9 @@ void CLinuxRendererGLES::DrawBlackBars()
+ 
+ void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
+ {
+-  m_iYUVRenderBuffer = index;
+-
+-  if (!m_bConfigured)
+-  {
++  if (!m_bConfigured || index < 0 || index >= NUM_BUFFERS)
+     return;
+-  }
++  m_iYUVRenderBuffer = index;
+ 
+ #ifdef HAVE_DVBRIDGE
+   // Hades (2.0): Kodi's dither into the 8 bits that an Intel link carries of HDR (LinkDither.h)
+@@ -2520,43 +2521,14 @@ void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigne
+   const CDVMenusSdrTarget sdrTarget(m_sdrInMenus && IsGuiLayer());
+ #endif
+ 
+-  // Hades: the HDR10+ metadata of this picture goes out with this frame where its HDR is passed
+-  // through as it is: not for a picture rebuilt from Dolby Vision, nor for native Dolby Vision. A
+-  // picture rebuilt from Dolby Vision for output as HDR10 goes out with the HDR10+ metadata that
+-  // the window system measures of the pictures of its scene, where it sends any (Dolby Vision sent
+-  // as HDR10+), decided before it is drawn.
+-  {
+-    std::optional<std::array<uint8_t, 27>> hdr10Plus;
+-    // (Hades: not with a picture adapted to the display: its HDR10+ describe it as mastered)
+-    if (m_passthroughHDR && !m_plainAdapt && index >= 0 && index < NUM_BUFFERS)
+-      hdr10Plus = m_buffers[index].hdr10PlusVsif;
+-#ifdef HAVE_DVBRIDGE
+-    m_dvPlusQueued = false;
+-    if (m_dvConvert)
+-    {
+-      hdr10Plus.reset();
+-      auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+-          CServiceBroker::GetWinSystem());
+-      // (Hades: not a picture of a 3D video, drawn a view at a time: it goes out as HDR10, nothing of it measured)
+-      if (window && m_passthroughHDR && !m_dvConvertSdr && StereoPacking() == 0 && index >= 0 &&
+-          index < NUM_BUFFERS)
+-        hdr10Plus = window->DVConversionHDR10Plus(m_buffers[index].doviPts,
+-                                                  m_buffers[index].doviMetadata);
+-      m_dvPlusQueued = hdr10Plus.has_value();
+-    }
+-#endif
+-    CServiceBroker::GetWinSystem()->SetHDR10Plus(hdr10Plus);
+-  }
+-#ifdef HAVE_DVBRIDGE
+-  // Hades: what the output does with the tone curve of its HDR10+ metadata, once a video
+-  TellHdr10Plus(index);
+-#endif
+-
+   // if its first pass, just init textures and return
+   if (ValidateRenderTarget())
+   {
+-    if (clear) //if clear is set, we're expected to overwrite all backbuffer pixels, even if we have nothing to render
++    if (clear)
++    {
+       ClearBackBuffer();
++      CServiceBroker::GetWinSystem()->SetHDR10Plus(std::nullopt);
++    }
+ 
+     return;
+   }
+@@ -2614,13 +2586,56 @@ void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigne
+     }
+   }
+ 
+-  if (!Render(flags, index) && clear)
+-    ClearBackBuffer();
++  DrawFrame(flags, index, clear);
+ 
+   VerifyGLState();
+   glEnable(GL_BLEND);
+ }
+ 
++// Both the GUI pass and the separate video pass come here. A capture does not.
++void CLinuxRendererGLES::DrawFrame(unsigned int flags, int index, bool clear)
++{
++#ifdef HAVE_DVBRIDGE
++  m_hdrDraw = HDRDraw::CURRENT;
++#endif
++  if (!Render(flags, index))
++  {
++    if (clear)
++    {
++      ClearBackBuffer();
++      CServiceBroker::GetWinSystem()->SetHDR10Plus(std::nullopt);
++    }
++    return;
++  }
++
++  auto* window = CServiceBroker::GetWinSystem();
++  const auto& frame = m_buffers[index].hdrFrame;
++#ifdef HAVE_DVBRIDGE
++  if (m_hdrDraw == HDRDraw::REBUILT)
++    return; // the window system sent the packet of the reconstruction it copied
++  if (m_dvConvert || (m_plainAdapt && !m_dvRequested))
++    window->SetHDR10Plus(std::nullopt); // base fallback or a picture mapped for the display
++  else if (m_dvRequested)
++    window->SetHDR10Plus(m_hdr10Tunnel && m_passthroughHDR ? frame.plus : std::nullopt);
++  else if (m_hdrDraw == HDRDraw::SCALE_REPEAT)
++  {
++    if (m_passthroughHDR && m_scaledFrame)
++      window->SetHDRFrame(*m_scaledFrame);
++    else
++      window->SetHDR10Plus(std::nullopt);
++    return;
++  }
++  else
++#endif
++  if (m_passthroughHDR)
++    window->SetHDRFrame(frame);
++  else
++    window->SetHDR10Plus(std::nullopt);
++#ifdef HAVE_DVBRIDGE
++  TellHdr10Plus(index);
++#endif
++}
++
+ void CLinuxRendererGLES::RenderUpdateVideo(bool clear, unsigned int flags, unsigned int alpha)
+ {
+   if (!m_bConfigured)
+@@ -2663,8 +2678,7 @@ void CLinuxRendererGLES::RenderUpdateVideo(bool clear, unsigned int flags, unsig
+       m_pYUVBobShader->SetAlpha(1.0f);
+   }
+ 
+-  if (!Render(flags, index) && clear)
+-    ClearBackBuffer();
++  DrawFrame(flags, index, clear);
+ 
+   VerifyGLState();
+   glEnable(GL_BLEND);
+@@ -3383,18 +3397,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+                                                       m_buffers[index].doviBaseIsPicture);
+     m_dvConvertWhy = nullptr;
+     const int drawn = whole ? RenderDVConversion(index) : -1;
+-    // Hades: a frame of the window that shows no picture rebuilt for it goes out without the HDR10+
+-    // metadata decided for that picture (RenderUpdate()); not for a capture, drawn elsewhere
+-    if (drawn < 0 && m_dvPlusQueued)
+-    {
+-      GLint target = 0;
+-      glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
+-      if (target == static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+-      {
+-        CServiceBroker::GetWinSystem()->SetHDR10Plus(std::nullopt);
+-        m_dvPlusQueued = false;
+-      }
+-    }
++    if (drawn >= 0 && m_passthroughHDR && !m_dvConvertSdr && StereoPacking() == 0)
++      m_hdrDraw = HDRDraw::REBUILT;
+     if (m_dvConvertGiveUp.Drawn(drawn, m_buffers[index].doviSerial))
+       DVBRIDGE::ConversionFailed(DVConversionFailure(!whole).c_str(),
+                                  DVBRIDGE::ConversionGiveUpCause::PICTURES);
+@@ -3456,6 +3460,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     const unsigned int serial = m_buffers[index].doviSerial;
+     if (drawn == 1)
+     {
++      if (m_passthroughHDR)
++        m_scaledFrame = m_buffers[index].hdrFrame;
+       m_upscaleFailures = 0;
+       m_upscaleFailedSerial = 0;
+     }
+@@ -3470,6 +3476,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     }
+     if (drawn >= 0)
+     {
++      if (drawn == 0)
++        m_hdrDraw = HDRDraw::SCALE_REPEAT;
+       AfterRenderHook(index);
+       return true;
+     }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 832a820d83b71d0ae97eeb506aaadc9732c8166e..accfcf5647dd80083ab0f8b67ae4e8a38cffc4c4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "windowing/HDRFrame.h"
++
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
+@@ -135,6 +137,7 @@ protected:
+   static const int FIELD_BOT{2};
+ 
+   virtual bool Render(unsigned int flags, int index);
++  void DrawFrame(unsigned int flags, int index, bool clear);
+   virtual void RenderUpdateVideo(bool clear, unsigned int flags = 0, unsigned int alpha = 255);
+ 
+   int NextYUVTexture();
+@@ -256,9 +259,10 @@ protected:
+   //! configured with (a mapping to SDR is taken again when that changes)
+   bool LibplaceboKneeWanted() const;
+   bool m_dvLibplaceboKnee = false;
+-  //! Hades: the frame that is drawn now goes out with HDR10+ metadata made of its rebuilt picture
+-  //! (Dolby Vision sent as HDR10+, RenderUpdate())
+-  bool m_dvPlusQueued = false;
++  //! Hades: a frame the bridge drew can be the previous one or have its own measured packet.
++  enum class HDRDraw { CURRENT, REBUILT, SCALE_REPEAT };
++  HDRDraw m_hdrDraw = HDRDraw::CURRENT;
++  std::optional<KODI::WINDOWING::HDRFrame> m_scaledFrame;
+   //! The picture that the renderer was configured with had Dolby Vision metadata, which
+   //! describes the HDR10 output
+   std::atomic<bool> m_dvConvertDescribed{false};
+@@ -576,8 +580,7 @@ protected:
+     bool m_srcFullRange;
+ 
+     bool hasDisplayMetadata{false};
+-    //! Hades: the HDR10+ InfoFrame of the picture (VideoPicture::hdr10PlusVsif)
+-    std::optional<std::array<uint8_t, 27>> hdr10PlusVsif;
++    KODI::WINDOWING::HDRFrame hdrFrame; //!< Hades: sent when this picture is drawn
+     AVMasteringDisplayMetadata displayMetadata;
+     bool hasLightMetadata{false};
+     AVContentLightMetadata lightMetadata;
+diff --git a/xbmc/windowing/HDRFrame.h b/xbmc/windowing/HDRFrame.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7caea3a40822b95e8858216138cc7dff5bbbea35
+--- /dev/null
++++ b/xbmc/windowing/HDRFrame.h
+@@ -0,0 +1,48 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <optional>
++
++namespace KODI::WINDOWING
++{
++//! Content light levels in cd/m2. A missing value is signaled as zero, separately for each field.
++struct HDRLight
++{
++  uint16_t cll{0};
++  uint16_t fall{0};
++  bool given{false};
++
++  bool operator==(const HDRLight&) const = default;
++
++  template<class Picture>
++  static HDRLight Of(const Picture& picture)
++  {
++    if (!picture.hasLightMetadata)
++      return {};
++    const auto value = [](unsigned int n) -> uint16_t { return n <= UINT16_MAX ? n : 0; };
++    return {value(picture.lightMetadata.MaxCLL), value(picture.lightMetadata.MaxFALL), true};
++  }
++
++  HDRLight Limited(uint16_t limit) const
++  {
++    return {std::min(cll, limit), std::min(fall, limit), true};
++  }
++};
++
++//! Kept in the same slot as the picture. Only a picture drawn as it is supplies both to the output.
++struct HDRFrame
++{
++  HDRLight light;
++  std::optional<std::array<uint8_t, 27>> plus;
++};
++} // namespace KODI::WINDOWING
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 22f8c3040c428aab26e1e1d05b74981d114915bc..e052f6820f66bef67a99ad3603902b56f53f98a1 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "HDRFrame.h"
+ #include "HDRStatus.h"
+ #include "OSScreenSaver.h"
+ #include "Resolution.h"
+@@ -539,6 +540,8 @@ public:
+    *
+    */
+   virtual bool SetHDR(const VideoPicture* videoPicture) { return false; }
++  //! Hades: the metadata of the picture just drawn, where its HDR passes through.
++  virtual void SetHDRFrame(const KODI::WINDOWING::HDRFrame& frame) { SetHDR10Plus(frame.plus); }
+   //! Hades: the payload of the HDR10+ vendor-specific InfoFrame of the picture of the frame that
+   //! is drawn now (VideoPicture::hdr10PlusVsif), nothing for one without. Called for each frame
+   //! of a video whose HDR SetHDR() passes through; a window system that can send it does, with
+diff --git a/xbmc/windowing/gbm/HDR10PlusOutput.h b/xbmc/windowing/gbm/HDR10PlusOutput.h
+index 9f5b88b97899544be1dd0bb4dc62fb27fd186d07..1591ca27ad0b7d454943fda3a8a68be326c424de 100644
+--- a/xbmc/windowing/gbm/HDR10PlusOutput.h
++++ b/xbmc/windowing/gbm/HDR10PlusOutput.h
+@@ -117,8 +117,14 @@ public:
+   {
+     const bool on = output.pq && output.display && output.driver && !m_refused;
+     if (on && payload && VersionFits(*payload, output.receiverVersion))
+-      return m_queued == payload || !(output.alone || output.withMode) ? Step::NOTHING : Step::SEND;
+-    return m_queued ? Step::CLEAR : Step::NOTHING;
++    {
++      if (m_queued == payload && !m_retry)
++        return Step::NOTHING;
++      if (output.alone || output.withMode)
++        return Step::SEND;
++    }
++    // A different picture cannot use the previous packet while a mode change holds its own.
++    return m_queued || m_retry ? Step::CLEAR : Step::NOTHING;
+   }
+ 
+   /*!
+@@ -137,6 +143,7 @@ public:
+   //! value was queued for HDR10PLUS_VSIF (a blob id, 0 for none), for payload (nothing for none)
+   void Queued(uint64_t value, const std::optional<Payload>& payload)
+   {
++    m_retry = false;
+     m_queued = payload;
+     m_recent[m_next] = value;
+     m_recentPayloads[m_next] = payload;
+@@ -167,7 +174,21 @@ public:
+   //! commit makes the driver taken as refusing HDR10+ (once).
+   bool Committed(std::optional<uint64_t> kernel)
+   {
+-    if (!m_pending || m_refused)
++    if (!m_pending)
++      return false;
++    // A recent id proves that the driver can take a packet, not that it took this one.
++    // Resend only after a commit, including a clear that did not reach the connector.
++    m_retry = !kernel || *kernel != m_recent[(m_next + m_recent.size() - 1) % m_recent.size()];
++    if (!m_queued)
++    {
++      // A clear that failed says nothing about support for the next video's packets.
++      // Try it on an existing flip, even when only the menus are drawn after a stop.
++      m_pending = false;
++      if (!m_retry)
++        m_unseen = 0;
++      return false;
++    }
++    if (m_refused)
+       return false;
+     for (uint64_t value : m_recent)
+     {
+@@ -201,6 +222,7 @@ public:
+   //! another try
+   void NewVideo()
+   {
++    m_retry = false;
+     m_queued.reset();
+     m_recent.fill(UINT64_MAX);
+     m_recentPayloads.fill(std::nullopt);
+@@ -269,6 +291,8 @@ public:
+     return drm.AddProperty(&connector, PROPERTY, 0);
+   }
+   bool Active() const { return m_queued.has_value(); }
++  bool NeedsClear() const { return !m_queued && m_retry; }
++  void ClearFailed() { m_retry = true; }
+ 
+ private:
+   std::optional<Payload> m_queued;
+@@ -276,6 +300,7 @@ private:
+   std::array<std::optional<Payload>, 4> m_recentPayloads{}; //!< Hades: the payload of each (Sent())
+   std::size_t m_next = 0;
+   bool m_pending = false;
++  bool m_retry = false;
+   unsigned int m_unseen = 0;
+   bool m_refused = false;
+   int m_testError = 0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index e626c4291f97e85d69319c143b29c4517c281fa1..db1983fcac4aa624ef6b052bab0f00759a3738e0 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -4800,6 +4800,18 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+   // (CHDRSignal::EndRetry)
+   AskHDREndAgain();
+ 
++  // A refused clear on stop may have no further video frames to carry it.
++  // Retry on this flip, never over a packet of a new video or a native transport.
++  if (m_hdr10Plus.NeedsClear() && !NativeDVOutputInUse())
++  {
++    auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++    auto* connector = drm ? drm->GetConnector() : nullptr;
++    if (connector && connector->SupportsProperty(CHDR10PlusOutput::PROPERTY) &&
++        !drm->RequestValue(connector, CHDR10PlusOutput::PROPERTY) &&
++        drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, 0))
++      m_hdr10Plus.Queued(0, std::nullopt);
++  }
++
+   if (m_videoLayerBridge && !videoLayer)
+   {
+     // disable video plane when video layer no longer is active
+@@ -7653,11 +7665,17 @@ void CWinSystemGbm::ResetHDR10Plus()
+   auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+   CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
+   // (also when the kernel has one that this did not queue: a commit before refused to clear it)
+-  if (connector && connector->SupportsProperty(CHDR10PlusOutput::PROPERTY) &&
+-      (m_hdr10Plus.Active() ||
+-       connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY).value_or(0) != 0))
+-    drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, 0);
++  const bool clear = connector && connector->SupportsProperty(CHDR10PlusOutput::PROPERTY) &&
++                     (m_hdr10Plus.Active() ||
++                      connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY).value_or(0) != 0);
+   m_hdr10Plus.NewVideo();
++  if (clear)
++  {
++    if (drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, 0))
++      m_hdr10Plus.Queued(0, std::nullopt);
++    else
++      m_hdr10Plus.ClearFailed();
++  }
+   m_hdr10PlusTold = 0;
+   m_hdr10PlusInVideo = false;
+ }
+@@ -7673,6 +7691,10 @@ std::optional<std::array<uint8_t, 27>> CWinSystemGbm::HDR10PlusSent() const
+ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& ownPayload)
+ {
+   m_hdr10PlusInVideo = ownPayload.has_value(); // (Hades: for the player information)
++  // No connector work without a packet, a pending clear or an expected packet
++  // (the first commit of a mode may need a slot reserved for it).
++  if (!ownPayload && !m_hdr10Plus.Active() && !m_hdr10Plus.NeedsClear() && !HDR10PlusExpected())
++    return;
+   // Hades: the graphics overlay flag of HDR10+, while Kodi composes its GUI (OSD, dialogs, menus)
+   // over the video; subtitles are no GUI controls (CGUIWindowManager::HasVisibleControls())
+   std::optional<std::array<uint8_t, 27>> payload = ownPayload;
+@@ -7715,12 +7737,13 @@ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& o
+   output.display = info && info->DeclaresHDR10Plus();
+   output.receiverVersion = info ? info->HDR10PlusVersion() : -1;
+   output.driver = connector->SupportsProperty(CHDR10PlusOutput::PROPERTY);
+-  output.alone = !drm->ModesetPending() &&
+-                 !drm->RequestValue(connector, "HDR_OUTPUT_METADATA") &&
++  const bool modeset = drm->ModesetPending();
++  const auto hdr = drm->RequestValue(connector, "HDR_OUTPUT_METADATA");
++  // A light-only update can share the packet. Its fallback preserves the packet.
++  output.alone = !modeset && (!hdr || (m_frameLight.next && hdr == m_frameLight.next)) &&
+                  !drm->RequestValue(connector, "Colorspace");
+   // (the commit that the hold of the change of mode of the video releases: i915 needs HDR10+ there)
+-  output.withMode = m_hdr10Plus.WithMode(drm->ModesetPending(),
+-                                         drm->RequestValue(connector, "HDR_OUTPUT_METADATA"));
++  output.withMode = m_hdr10Plus.WithMode(modeset, hdr);
+ 
+   // Hades: HDMI VRR left off in that commit, where its EMP would take the slot of HDR10+ (Turing
+   // and Ampere; not where the driver says that HDR10+ has a slot next to it, NV_HDR10PLUS_WITH_VRR:
+@@ -7935,6 +7958,7 @@ void CWinSystemGbm::NoteSourceColour(const VideoPicture* picture)
+ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+ {
+   // Hades: no HDR is signalled until this request says otherwise (FillCaptureHdrMetadata())
++  m_frameLight = {};
+   NoteOutputHdrMetadata(nullptr, false);
+   VideoSeen();
+   // Hades: what the video says of itself, for the player information
+@@ -8054,11 +8078,11 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+                   __FUNCTION__, hdr_metadata.hdmi_metadata_type1.min_display_mastering_luminance);
+       }
+ 
+-      const AVContentLightMetadata* clmd = KODI::UTILS::GetContentLightMetadata(*videoPicture);
+-      if (clmd)
++      if (KODI::UTILS::GetContentLightMetadata(*videoPicture))
+       {
+-        hdr_metadata.hdmi_metadata_type1.max_cll = clmd->MaxCLL;
+-        hdr_metadata.hdmi_metadata_type1.max_fall = clmd->MaxFALL;
++        m_frameLight.source = HDRLight::Of(*videoPicture);
++        hdr_metadata.hdmi_metadata_type1.max_cll = m_frameLight.source.cll;
++        hdr_metadata.hdmi_metadata_type1.max_fall = m_frameLight.source.fall;
+ 
+         CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_cll: {}", __FUNCTION__,
+                   hdr_metadata.hdmi_metadata_type1.max_cll);
+@@ -8078,6 +8102,7 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+         auto& t = hdr_metadata.hdmi_metadata_type1;
+         const uint16_t limit = static_cast<uint16_t>(
+             std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDR10LIMIT), 100, 4000));
++        m_frameLight.limit = limit;
+         const std::array<uint16_t, 3> given{t.max_display_mastering_luminance, t.max_cll, t.max_fall};
+         t.max_display_mastering_luminance = std::min(t.max_display_mastering_luminance, limit);
+         t.max_cll = std::min(t.max_cll, limit);
+@@ -8179,10 +8204,91 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+ 
+   // Hades: the metadata of the picture whose HDR this signals, for a capture mapped to SDR
+   NoteOutputHdrMetadata(videoPicture, outcome.Sent());
++  if (outcome.Sent())
++  {
++    static_assert(sizeof(hdr_metadata) == CHDROutputRead::BLOB_SIZE);
++    memcpy(m_frameLight.metadata.data(), &hdr_metadata, sizeof(hdr_metadata));
++    m_frameLight.id = m_hdrBlob.Get();
++    m_frameLight.sent = m_frameLight.source.Limited(m_frameLight.limit);
++  }
+ 
+   return outcome.Sent();
+ }
+ 
++void CWinSystemGbm::SetHDRFrame(const KODI::WINDOWING::HDRFrame& frame)
++{
++  // Send the dynamic packet first. A change of the levels alone is optional, tried with
++  // that packet and the same picture, and never asks for a modeset (CDRMAtomic).
++  SetHDR10Plus(frame.plus);
++  auto& levels = m_frameLight;
++  if (!levels.id || (!levels.deferred && frame.light == levels.source))
++    return;
++
++  if (frame.light != levels.source)
++  {
++    // The source and captures describe the pixels, before any projector limit. Absence
++    // matters too, even if it follows a clip with the same mastering display.
++    levels.source = frame.light;
++    {
++      std::unique_lock lock(m_sourceColourLock);
++      m_sourceColour.maxCll = frame.light.given ? frame.light.cll : -1;
++      m_sourceColour.maxFall = frame.light.given ? frame.light.fall : -1;
++    }
++    {
++      std::unique_lock lock(m_outputHdrLock);
++      if (m_outputHdr)
++      {
++        m_outputHdr->hasLight = frame.light.given;
++        m_outputHdr->lightRemoved = !frame.light.given;
++        m_outputHdr->light.MaxCLL = frame.light.cll;
++        m_outputHdr->light.MaxFALL = frame.light.fall;
++      }
++    }
++  }
++
++  // FlipPage normally settles the preceding flip. If the very next picture has
++  // different levels, its draw gets here first. Only defer within the same request.
++  if (m_hdrBefore)
++    SettleHDR();
++  levels.deferred = true;
++  if (m_hdrBefore)
++    return;
++  levels.deferred = false;
++  const auto want = levels.source.Limited(levels.limit);
++  if (want == levels.sent || levels.id != m_hdrBlob.Get() || levels.id != m_queuedHdrMetadata ||
++      (m_eotf != KODI::UTILS::Eotf::PQ && m_eotf != KODI::UTILS::Eotf::HLG))
++    return;
++
++  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  auto* connector = drm ? drm->GetConnector() : nullptr;
++  if (!connector || connector->GetPropertyValue("HDR_OUTPUT_METADATA") != levels.id ||
++      !drm->IsActive() || NativeDVOutputInUse())
++    return;
++  if (drm->ModesetPending() || drm->RequestValue(connector, "HDR_OUTPUT_METADATA"))
++  {
++    levels.deferred = true;
++    return;
++  }
++
++  hdr_output_metadata metadata{};
++  memcpy(&metadata, levels.metadata.data(), sizeof(metadata));
++  metadata.hdmi_metadata_type1.max_cll = want.cll;
++  metadata.hdmi_metadata_type1.max_fall = want.fall;
++  CDRMPropertyBlob made(drm->GetFileDescriptor(), &metadata, sizeof(metadata));
++  if (!made.IsValid() ||
++      !drm->AddSoftProperty(connector, "HDR_OUTPUT_METADATA", made.Get(), levels.id))
++  {
++    CLog::Log(LOGWARNING, "HDR: could not queue the new light levels. The previous ones stay");
++    return;
++  }
++
++  levels.pending = want;
++  levels.next = made.Get();
++  m_hdrBefore.emplace(m_eotf, std::move(m_hdrBlob), m_queuedHdrMetadata, drm->RequestGeneration());
++  m_queuedHdrMetadata = made.Get();
++  m_hdrBlob = std::move(made);
++}
++
+ void CWinSystemGbm::NoteOutputHdrMetadata(const VideoPicture* picture, bool sent)
+ {
+   std::optional<OutputHdrMetadata> metadata;
+@@ -8209,7 +8315,8 @@ bool CWinSystemGbm::FillCaptureHdrMetadata(KODI::RENDERING::CAPTURE::CaptureResu
+ {
+   std::unique_lock lock(m_outputHdrLock);
+   // (a picture that says nothing of itself: whoever asks keeps what it knows, the video's own)
+-  if (!m_outputHdr || (!m_outputHdr->hasDisplay && !m_outputHdr->hasLight))
++  if (!m_outputHdr || (!m_outputHdr->hasDisplay && !m_outputHdr->hasLight &&
++                       !m_outputHdr->lightRemoved))
+     return false;
+   result.hasDisplayMetadata = m_outputHdr->hasDisplay;
+   result.displayMetadata = m_outputHdr->display;
+@@ -8958,19 +9065,42 @@ void CWinSystemGbm::SettleHDR()
+       {
+         const auto id = connector ? connector->ReadPropertyValue("HDR_OUTPUT_METADATA")
+                                   : std::optional<uint64_t>{};
++        // A rejected optional change can still flip its picture. If readback fails,
++        // the property cache has the value of the request the driver actually took.
++        if (!id && connector && m_frameLight.next)
++          return connector->GetPropertyValue("HDR_OUTPUT_METADATA");
+         // (Hades: where the kernel is asked, its blob is read too, once for
+         // each id: what the labels of the output say, ReadOutputEotf())
+         if (id)
+           ReadOutputEotfOf(id);
+         return id;
+       });
++  const bool lightOnly = m_frameLight.next != 0;
++  if (settled != CHDRSignal::Settled::NOTHING && lightOnly)
++  {
++    if (m_frameLight.next == m_queuedHdrMetadata)
++    {
++      m_frameLight.id = m_frameLight.next;
++      m_frameLight.sent = m_frameLight.pending;
++      m_frameLight.refusalTold = false;
++    }
++    m_frameLight.next = 0;
++  }
+   const auto name = [](KODI::UTILS::Eotf eotf)
+   {
+     return eotf == KODI::UTILS::Eotf::PQ    ? "PQ"
+            : eotf == KODI::UTILS::Eotf::HLG ? "HLG"
+                                             : "no HDR";
+   };
+-  if (settled == CHDRSignal::Settled::REFUSED)
++  if (settled == CHDRSignal::Settled::REFUSED && lightOnly)
++  {
++    if (!std::exchange(m_frameLight.refusalTold, true))
++      CLog::Log(LOGWARNING,
++                "HDR: the driver kept MaxCLL {} and MaxFALL {} cd/m2. A change of the light "
++                "levels alone will not force a modeset",
++                m_frameLight.sent.cll, m_frameLight.sent.fall);
++  }
++  else if (settled == CHDRSignal::Settled::REFUSED)
+     CLog::Log(LOGWARNING,
+               "HDR output: the commit that carried the HDR signalling ({}) did not go out (the "
+               "driver refused it): the output signals what it did before ({}), and so does the "
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 64645f92b41757551e37e2deadce7f4759a9540b..1aabd8ad7fa895d8d86d27d5891344be772f4166 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -326,6 +326,7 @@ public:
+   //! output (an HDR10 or HLG picture mapped to SDR, or adapted to the display) tells the picture of
+   //! the video after it.
+   void NoteSourceColour(const VideoPicture* picture);
++  void SetHDRFrame(const KODI::WINDOWING::HDRFrame& frame) override;
+   void SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& payload) override;
+   bool IsHDRDisplay() override;
+   CHDRCapabilities GetDisplayHDRCapabilities() const override;
+@@ -1482,6 +1483,20 @@ private:
+   KODI::MESSAGING::ThreadMessageCallback m_limitGuiSizeCallback{ApplyLimitGuiSize, this};
+ 
+   CDRMPropertyBlob m_hdrBlob;
++  //! Hades: follow the two content light levels within one playback configuration. The
++  //! active blob stays alive until the kernel confirms the replacement, as in SetHDR().
++  struct FrameLight
++  {
++    KODI::WINDOWING::HDRLight source;
++    KODI::WINDOWING::HDRLight sent;
++    KODI::WINDOWING::HDRLight pending;
++    std::array<uint8_t, CHDROutputRead::BLOB_SIZE> metadata{};
++    uint16_t limit{UINT16_MAX};
++    uint64_t id{0};
++    uint64_t next{0};
++    bool deferred{false};
++    bool refusalTold{false};
++  } m_frameLight;
+   //! The values queued last for the Colorspace and HDR_OUTPUT_METADATA of the connector, if any
+   std::optional<uint64_t> m_queuedColorspace;
+   std::optional<uint64_t> m_queuedHdrMetadata;
+@@ -1508,6 +1523,7 @@ private:
+     bool hasDisplay = false;
+     AVMasteringDisplayMetadata display{};
+     bool hasLight = false;
++    bool lightRemoved = false; //!< do not fall back to the levels of the first picture
+     AVContentLightMetadata light{};
+   };
+   void NoteOutputHdrMetadata(const VideoPicture* picture, bool sent);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 4b92529a566e39c4474561a605c35fdba8050daf..0aa42816f6489263ef270bff9085b5a9201a0294 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6029,8 +6029,8 @@ void CWinSystemGbmGLESContext::EndDVConversion()
+ // Hades: Dolby Vision sent as HDR10+ (videoscreen.hadesdvashdr10plus, dvbridge_dvplus.h). A picture
+ // rebuilt for output as HDR10 goes out with HDR10+ dynamic metadata measured from it: its samples
+ // are taken on the GPU once it is drawn (DVPlusMeasure(), from RenderDVConversion()) and read back
+-// without waiting, a frame or more later; the metadata of a frame are decided before its picture is
+-// drawn (DVConversionHDR10Plus(), from the renderer), per scene of the stream's Dolby Vision
++// without waiting, a frame or more later. The metadata are decided when the picture has been
++// copied successfully (DVConversionHDR10Plus()), per scene of the stream's Dolby Vision
+ // metadata, from the pictures of its scene measured by then. Off where the display does not declare
+ // HDR10+ or its driver cannot send it, and where the picture is mapped to the display: the metadata
+ // describe the picture as it was mastered, which the display maps.
+@@ -6070,6 +6070,7 @@ void CWinSystemGbmGLESContext::DVPlusEnd()
+               c.measured, c.dropped);
+   }
+   m_dvPlus.reset();
++  m_dvPlusCopied.reset();
+   if (m_dvPlusGl)
+     dvbridge_dvplus_gl_reset(m_dvPlusGl.get());
+   m_dvPlusOn = -1;
+@@ -6462,6 +6463,7 @@ void CWinSystemGbmGLESContext::DVPlusMeasure(const CDVBridgeGLES::Layer& layer,
+   {
+     ++m_dvPlusStartsWaited;
+     ++(timedBy == CDVPlusClock::Source::VBLANK ? m_dvPlusStartsByVBlank : m_dvPlusStartsByFlip);
++    m_dvPlusCopied = payload;
+     SetHDR10Plus(payload);
+   }
+ }
+@@ -6531,6 +6533,7 @@ bool CWinSystemGbmGLESContext::DVPlusModeStart(const CDVBridgeGLES::Layer& layer
+                 "picture waited for its own measurement ({:.1f} ms) and goes out with it in the "
+                 "commit of the mode",
+                 driver, mode->hdisplay, mode->vdisplay, refresh, why, waitedMs);
++      m_dvPlusCopied = measured;
+       SetHDR10Plus(measured);
+       break;
+     case CDVPlusModeStart::Outcome::PROVISIONAL:
+@@ -6543,6 +6546,7 @@ bool CWinSystemGbmGLESContext::DVPlusModeStart(const CDVBridgeGLES::Layer& layer
+                 stats.average / 10.0, stats.percentiles[8] / 10.0);
+       m_dvPlusProvisional = provisional;
+       m_dvPlusProvisionalFrames = 0;
++      m_dvPlusCopied = provisional;
+       SetHDR10Plus(provisional);
+       break;
+     case CDVPlusModeStart::Outcome::NONE:
+@@ -6566,7 +6570,8 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+                                                  unsigned int serial,
+                                                  bool layerNotDecoded,
+                                                  uintptr_t epoch,
+-                                                 bool showsBase)
++                                                 bool showsBase,
++                                                 bool timed)
+ {
+   // (Hades: what this picture ran into, where it is not drawn rebuilt: DVConversionWhy())
+   m_dvConvertWhy.clear();
+@@ -6774,10 +6779,20 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+     m_gpuPowerSerial = serial;
+     m_gpuPower->Drawn(GPUPOWER::Drawing::CONVERSION);
+   }
+-  // Hades: Dolby Vision sent as HDR10+: this picture measured, once (DVConversionHDR10Plus())
+-  // (Hades: not a view of a 3D picture, which goes out as HDR10: CLinuxRendererGLES::RenderUpdate())
+-  if (reconstructed && m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
+-    DVPlusMeasure(layer, metadata);
++  // A reconstruction that was not copied cannot advance the HDR10+ scene. If this
++  // frame is a copy of the last good picture, use its packet again, with the current overlay.
++  if (m_dvConvertMapping.target != DVBRIDGE_HDR10_TARGET_SDR &&
++      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
++  {
++    if (reconstructed)
++      m_dvPlusCopied = DVConversionHDR10Plus(timed ? layer.pts : DVD_NOPTS_VALUE, metadata);
++    else if (m_dvPlusRestart.load())
++      m_dvPlusCopied.reset();
++    SetHDR10Plus(m_dvPlusCopied);
++    // The first picture of a scene or mode can still replace that packet before the flip.
++    if (reconstructed && timed)
++      DVPlusMeasure(layer, metadata);
++  }
+   // Hades: the depth of the output it goes out through, asked once it has gone out (of HDR10: the
+   // question is that of its HDR signalling, which an SDR output has none of)
+   if (DVDepth expected = DVDepth::UNKNOWN;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index a92f8999e24dde06acaae491d4be865b1eaf8b1c..984fb669ab9ea6c8b4c743177168fa9e527d7cf8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -396,6 +396,7 @@ public:
+    * \param showsBase Hades: where this picture cannot be reconstructed, the caller shows its base
+    *        layer (DVBRIDGE::ConversionShowsBase()); then the last one reconstructed stands in for
+    *        it only in the same run of the stream (DVBRIDGE::ConversionRepeats())
++   * \param timed the picture has a timestamp of its own for HDR10+ measurements
+    * \return 1: this picture; 0: it could not be reconstructed, and the one before it is in its
+    *         place; -1: nothing was drawn; Hades: DVBRIDGE::CONVERSION_NOT_ASKED (-2): nothing was to
+    *         be drawn into the window (a capture's framebuffer, no part of the picture in the window)
+@@ -408,7 +409,8 @@ public:
+                          unsigned int serial,
+                          bool layerNotDecoded = false,
+                          uintptr_t epoch = 0,
+-                         bool showsBase = false);
++                         bool showsBase = false,
++                         bool timed = false);
+   /*!
+    * \brief Hades: map a picture that is not reconstructed (HDR10, HLG) to SDR and draw it in the
+    *        window (render thread, with the window as the framebuffer in use), with the mapping
+@@ -563,7 +565,7 @@ public:
+   /*!
+    * \brief Hades: Dolby Vision sent as HDR10+ (videoscreen.hadesdvashdr10plus, dvbridge_dvplus.h):
+    *        the HDR10+ InfoFrame that goes out with the frame of a picture rebuilt for output as
+-   *        HDR10, decided before the picture is drawn (render thread)
++   *        HDR10, decided after the copy and before its measurement (render thread)
+    *
+    * The samples of each picture are taken on the GPU once it is drawn (RenderDVConversion()) and
+    * read back without waiting; the metadata of a frame are those of the pictures of its scene
+@@ -1449,6 +1451,8 @@ private:
+   //! ... the provisional metadata sent with it, kept until the first measurement
+   //! (CDVPlusModeStart::KeepProvisional()), and the pictures sent with them since
+   std::optional<std::array<uint8_t, 27>> m_dvPlusProvisional;
++  //! Packet of the last reconstruction, before the overlay bit. A fallback can copy that picture again.
++  std::optional<std::array<uint8_t, 27>> m_dvPlusCopied;
+   unsigned int m_dvPlusProvisionalFrames = 0;
+   //! Hades: the mapping of Dolby Vision Low-Latency (TakeDVLowLatencyMapping()), and whether one was
+   //! taken yet; render thread
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index df4d02a32ed040747628511b86a4561e03a027a8..3ebbe20e7532996ab1e03bb08aec11a5c3b0a923 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -446,6 +446,17 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   }
+   else
+     m_dvFrameIoctls.untested++;
++  // Test the same picture and dynamic packet with the previous content light levels
++  // before blaming HDR10+. Some drivers require a modeset even for those two values.
++  if (ret < 0 && !strict && m_connector && !m_soft.empty())
++    for (const auto& soft : m_soft)
++      if (soft.name == "HDR_OUTPUT_METADATA" && soft.object == m_connector &&
++          m_req->Value(m_connector, soft.name.c_str()) == soft.value &&
++          m_req->AddProperty(m_connector, soft.name.c_str(), soft.instead))
++      {
++        ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags | DRM_MODE_ATOMIC_TEST_ONLY, nullptr);
++        break;
++      }
+   // Hades: an HDR10+ InfoFrame that the driver refuses takes nothing else of the request with it:
+   // the request is tested again without it (CHDR10PlusOutput::Without())
+   // (and HDMI VRR left off for it, CHdmiVrrOff: both go, so that the request is what it would be

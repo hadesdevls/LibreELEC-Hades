@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:44:26 +0000
+Subject: [PATCH] [GUI] Check the Home document before unloading a working skin
+
+The file can exist but contain no window at all. Parse it while the
+previous interface and player are still usable. Reuse that document
+only once and only when its path, content and encoding still match.
+Keep the legacy file name fallbacks.
+---
+ xbmc/addons/Skin.cpp                         | 77 ++++++++++++++++++++
+ xbmc/addons/Skin.h                           |  8 ++
+ xbmc/application/ApplicationSkinHandling.cpp |  2 +-
+ xbmc/guilib/GUIWindow.cpp                    |  9 ++-
+ 4 files changed, 94 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/addons/Skin.cpp b/xbmc/addons/Skin.cpp
+index ab6a288b6bf3a86b84fd55ccbea08acb6223e067..45a3c7f168d70ce632b40fec42696cbb23607127 100644
+--- a/xbmc/addons/Skin.cpp
++++ b/xbmc/addons/Skin.cpp
+@@ -15,6 +15,7 @@
+ #include "addons/addoninfo/AddonType.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIUtils.h"
+@@ -33,6 +34,7 @@
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
++#include "utils/XBMCTinyXML.h"
+ #include "utils/XMLUtils.h"
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+@@ -162,6 +164,24 @@ bool CSkinSettingBool::SerializeSetting(TiXmlElement* element) const
+   return true;
+ }
+ 
++struct CSkinInfo::PreparedHome
++{
++  bool Read(const std::string& filename)
++  {
++    XFILE::CFile file;
++    if (file.LoadFile(filename, bytes) <= 0)
++      return false;
++    path = filename;
++    charset = file.GetProperty(XFILE::FileProperty::CONTENT_CHARSET);
++    return true;
++  }
++
++  std::string path;
++  std::string charset;
++  std::vector<uint8_t> bytes;
++  std::unique_ptr<TiXmlElement> root;
++};
++
+ CSkinInfo::CSkinInfo(const AddonInfoPtr& addonInfo,
+                      const RESOLUTION_INFO& resolution /* = RESOLUTION_INFO() */)
+   : CAddon(addonInfo, AddonType::SKIN),
+@@ -234,6 +254,62 @@ struct closestRes
+   RESOLUTION_INFO m_target;
+ };
+ 
++bool CSkinInfo::PrepareHome()
++{
++  DiscardPreparedHome();
++  const std::string path = GetSkinPath("Home.xml");
++  if (path.empty())
++    return false;
++
++  // Follow CGUIWindow::LoadXML's name fallback order and Kodi's XML encoding
++  // detection. Resolve includes only once the candidate is the active skin.
++  std::string lower = path;
++  StringUtils::ToLower(lower);
++  for (const auto& filename : {path, lower, GetSkinPath("home.xml")})
++  {
++    auto home = std::make_unique<PreparedHome>();
++    if (!home->Read(filename))
++      continue;
++
++    CXBMCTinyXML xml(filename);
++    xml.Parse(std::string(home->bytes.begin(), home->bytes.end()), home->charset);
++    if (xml.Error())
++      continue;
++    const auto* root = xml.RootElement();
++    if (!root || !StringUtils::EqualsNoCase(root->Value(), "window"))
++      return false;
++
++    // Cache only the preferred file. A fallback might be superseded by a
++    // newly installed file before the user visits Home.
++    if (filename == path)
++    {
++      home->root.reset(static_cast<TiXmlElement*>(root->Clone()));
++      m_preparedHome = std::move(home);
++    }
++    return true;
++  }
++  return false;
++}
++
++void CSkinInfo::DiscardPreparedHome()
++{
++  m_preparedHome.reset();
++}
++
++std::unique_ptr<TiXmlElement> CSkinInfo::TakePreparedHome(const std::string& path)
++{
++  auto home = std::move(m_preparedHome);
++  if (!home || home->path != path)
++    return {};
++
++  // This may be the first visit to Home long after a skin switch. Compare
++  // the actual parser input even if the size and file timestamp still match.
++  PreparedHome current;
++  if (!current.Read(path) || current.bytes != home->bytes || current.charset != home->charset)
++    return {};
++  return std::move(home->root);
++}
++
+ void CSkinInfo::LoadResolutions()
+ {
+   if (m_resolutions.empty())
+@@ -476,6 +552,7 @@ void CSkinInfo::OnPostInstall(bool update, bool modal)
+ 
+ void CSkinInfo::Unload()
+ {
++  DiscardPreparedHome();
+   m_skinTimerManager->Stop();
+ }
+ 
+diff --git a/xbmc/addons/Skin.h b/xbmc/addons/Skin.h
+index 909ef8e080f81cd4ba3536091cd6cddc904d3fda..93f6383a1a795e0adbad28d7ec049e34ab90bee5 100644
+--- a/xbmc/addons/Skin.h
++++ b/xbmc/addons/Skin.h
+@@ -127,6 +127,12 @@ public:
+    */
+   void LoadResolutions();
+ 
++  //! Validate the Home document before starting this skin. The GUI thread
++  //! may reuse it once at the same path if its bytes are unchanged.
++  bool PrepareHome();
++  void DiscardPreparedHome();
++  std::unique_ptr<TiXmlElement> TakePreparedHome(const std::string& path);
++
+   void Start();
+ 
+   bool HasSkinFile(const std::string &strFile) const;
+@@ -308,6 +314,8 @@ protected:
+   std::unique_ptr<CSkinTimerManager> m_skinTimerManager;
+ 
+ private:
++  struct PreparedHome;
++  std::unique_ptr<PreparedHome> m_preparedHome;
+   std::map<int, CSkinSettingStringPtr> m_strings;
+   std::map<int, CSkinSettingBoolPtr> m_bools;
+   std::map<std::string, CSkinSettingPtr, std::less<>> m_settings;
+diff --git a/xbmc/application/ApplicationSkinHandling.cpp b/xbmc/application/ApplicationSkinHandling.cpp
+index 8fb004870564433b92be8fe1c5fe9a844d920c6c..5d144d0191d460616c079b05b9e515c54ad82bdc 100644
+--- a/xbmc/application/ApplicationSkinHandling.cpp
++++ b/xbmc/application/ApplicationSkinHandling.cpp
+@@ -79,7 +79,7 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
+   // A legacy skin may supply its resolutions as directories. Read user settings
+   // later, after UnloadSkin has saved them, even on a same-skin reload.
+   skin->LoadResolutions();
+-  if (!skin->HasSkinFile("Home.xml"))
++  if (!skin->PrepareHome())
+   {
+     CLog::Log(LOGERROR, "failed to load requested skin '{}'", skin->ID());
+     return false;
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index f7efab4978e6a9af3f6742ea21d3ff94b543f73d..e6ac730f99d8be8ef57d6f5d1c575b97dbb10f6a 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -175,6 +175,13 @@ bool CGUIWindow::Load(const std::string& strFileName, bool bContainsPath)
+ 
+ bool CGUIWindow::LoadXML(const std::string &strPath, const std::string &strLowerPath)
+ {
++  if (!m_windowXMLRootElement && GetID() == WINDOW_HOME)
++  {
++    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++    if (skin)
++      m_windowXMLRootElement = skin->TakePreparedHome(strPath);
++  }
++
+   // load window xml if we don't have it stored yet
+   if (!m_windowXMLRootElement)
+   {
+@@ -189,7 +196,7 @@ bool CGUIWindow::LoadXML(const std::string &strPath, const std::string &strLower
+     }
+ 
+     // xml need a <window> root element
+-    if (!StringUtils::EqualsNoCase(xmlDoc.RootElement()->Value(), "window"))
++    if (!xmlDoc.RootElement() || !StringUtils::EqualsNoCase(xmlDoc.RootElement()->Value(), "window"))
+     {
+       CLog::Log(LOGERROR, "XML file {} does not contain a <window> root element",
+                 GetProperty("xmlfile").asString());

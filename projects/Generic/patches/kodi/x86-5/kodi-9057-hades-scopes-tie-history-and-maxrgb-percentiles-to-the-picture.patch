@@ -1,0 +1,851 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:19:59 +0000
+Subject: [PATCH] [Hades][Scopes] Tie history and MaxRGB percentiles to the
+ picture
+
+Carry a serial and playback time from the presenter while scopes are
+open. When a seek discards frames, do not join samples across it.
+Reuse histogram readings when changing the waveform and display
+the resulting percentiles in the units of the measured signal.
+---
+ system/hades/scopes/DialogHadesScopes.xml     |  22 ++-
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  |  47 +++--
+ .../VideoRenderers/HadesScopesService.cpp     | 130 +++++++++++---
+ .../VideoRenderers/HadesScopesService.h       |   3 +-
+ .../VideoRenderers/RenderManager.cpp          |   9 +-
+ .../VideoRenderers/RenderManager.h            |   3 +
+ xbmc/dialogs/GUIDialogHadesScopes.cpp         | 165 ++++++++++++++++--
+ xbmc/dialogs/GUIDialogHadesScopes.h           |  26 ++-
+ 8 files changed, 349 insertions(+), 56 deletions(-)
+
+diff --git a/system/hades/scopes/DialogHadesScopes.xml b/system/hades/scopes/DialogHadesScopes.xml
+index 296e2808c9c80e270bd208697c804e0d9ba81ddb..4ae720c4cd397780a5ceff175fa2c42f159b7a2d 100644
+--- a/system/hades/scopes/DialogHadesScopes.xml
++++ b/system/hades/scopes/DialogHadesScopes.xml
+@@ -4,7 +4,7 @@
+   in the coordinates of 1080p. Written for Hades: Copyright (C) 2026 Hades. SPDX-License-Identifier: GPL-2.0-or-later
+   A band along the bottom of the picture, in rows: the titles; the graphs (the histogram over the history, the
+   waveform, the chromaticity chart) with the numbers on the right; under the graphs, what the lines of the history
+-  and of the chart are, each name in the colour of its lines; at the bottom, how often it measures and what it
++  and of the chart are, each name in the colour of its lines; the MaxRGB percentiles; how often it measures and what it
+   costs, or why it does not, and the picture profile of the video. Controls 10 to 13 are the places the dialog
+   draws its pictures in, a pixel a pixel at 1080p (HadesScopesService.h: their sizes); their own texture is the
+   dark ground under them. The words are the properties hades.scopes.* of the dialog.
+@@ -13,16 +13,16 @@
+ 	<controls>
+ 		<control type="group">
+ 			<left>0</left>
+-			<top>680</top>
++			<top>646</top>
+ 			<width>1920</width>
+-			<height>400</height>
++			<height>434</height>
+ 			<animation effect="fade" time="150">WindowOpen</animation>
+ 			<animation effect="fade" time="150">WindowClose</animation>
+ 			<control type="image">
+ 				<left>0</left>
+ 				<top>0</top>
+ 				<width>1920</width>
+-				<height>400</height>
++				<height>434</height>
+ 				<texture colordiffuse="D80D0E12">special://xbmc/system/hades/colors-white.png</texture>
+ 				<aspectratio>stretch</aspectratio>
+ 			</control>
+@@ -135,10 +135,20 @@
+ 				<autoscroll delay="4000" time="2000" repeat="6000">true</autoscroll>
+ 				<label>$INFO[Window.Property(hades.scopes.numbers)]</label>
+ 			</control>
+-			<!-- how often it measures and what it costs, or why it does not; the picture profile on the right -->
++			<!-- MaxRGB percentiles of the video, in the units of each signal -->
+ 			<control type="label">
+ 				<left>24</left>
+ 				<top>366</top>
++				<width>1872</width>
++				<height>30</height>
++				<font>font10</font>
++				<textcolor>FFDBE6FF</textcolor>
++				<label>$INFO[Window.Property(hades.scopes.percentiles)]</label>
++			</control>
++			<!-- how often it measures and what it costs, or why it does not; the picture profile on the right -->
++			<control type="label">
++				<left>24</left>
++				<top>400</top>
+ 				<width>1180</width>
+ 				<height>30</height>
+ 				<font>font10</font>
+@@ -147,7 +157,7 @@
+ 			</control>
+ 			<control type="label">
+ 				<left>1224</left>
+-				<top>366</top>
++				<top>400</top>
+ 				<width>672</width>
+ 				<height>30</height>
+ 				<font>font10</font>
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index f4a7a2fb2809e5d1e2c1b209aae687b3e04376f8..4080c2f6cae08ad1a57d5b87851a36676005d931 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -18,7 +18,7 @@
+  * - the curves of the signals (PQ, HLG, SDR in BT.1886) and their primaries;
+  * - Accumulate(): what the compute shader of HadesScopesGL.cpp does with every sample, written
+  *   once more for the CPU, the reference that the tests hold the shader to;
+- * - the numbers read from the counters (peak, average, clipped parts), the history of a film;
++ * - the numbers read from the counters (peak, percentiles, average, clipped parts), the history of a film;
+  * - the pictures of the graphs (histogram, waveform, chromaticity, history, clip marks), drawn on
+  *   the CPU into ARGB images that the dialog shows (GUIDialogHadesScopes);
+  * - Cadence: when a pass may run, so that a frame of the video is never put at risk by it.
+@@ -541,6 +541,9 @@ struct Stats
+   int minCode = 0;
+   int maxLumaCode = 0;
+   double peakNits = 0.0; //!< the brightest channel's greatest code, as a grey
++  //! MaxRGB, nearest ranks from the same histogram as the peak. cd/m² for HDR, IRE for SDR.
++  double p95 = 0.0;
++  double p99 = 0.0;
+   double peak999Nits = 0.0; //!< ... where 99.9 % of the samples are at or below
+   double averageNits = 0.0; //!< the mean of the brightest channel, as a grey (as MaxFALL is)
+   double peakIre = 0.0; //!< SDR: the brightest channel's greatest code in IRE
+@@ -555,7 +558,6 @@ inline Stats StatsOf(const uint32_t* acc, const Signal& s)
+   st.samples = acc[W_TOTAL];
+   if (st.samples == 0)
+     return st;
+-  st.valid = true;
+   st.maxCode = static_cast<int>(acc[W_MAX_CODE]);
+   st.minCode = 1023 - static_cast<int>(acc[W_MIN_CODE_INV]);
+   st.maxLumaCode = static_cast<int>(acc[W_MAX_Y]);
+@@ -564,22 +566,32 @@ inline Stats StatsOf(const uint32_t* acc, const Signal& s)
+   double sumNits = 0.0;
+   double sumIre = 0.0;
+   uint64_t seen = 0;
++  const uint64_t at95 = (static_cast<uint64_t>(st.samples) * 95 + 99) / 100;
++  const uint64_t at99 = (static_cast<uint64_t>(st.samples) * 99 + 99) / 100;
+   const uint64_t at999 = (static_cast<uint64_t>(st.samples) * 999 + 999) / 1000;
+-  int code999 = -1;
+   for (int c = 0; c < CODES; ++c)
+   {
+     const uint32_t n = acc[OFF_HIST_MAX + c];
+     if (!n)
+       continue;
+-    sumNits += NitsOfCode(s, c) * n;
+-    sumIre += IreOfCode(s, c) * n;
++    const double nits = NitsOfCode(s, c);
++    const double ire = IreOfCode(s, c);
++    sumNits += nits * n;
++    sumIre += ire * n;
++    const uint64_t first = seen + 1;
+     seen += n;
+-    if (code999 < 0 && seen >= at999)
+-      code999 = c;
++    if (first <= at95 && seen >= at95)
++      st.p95 = s.Hdr() ? nits : ire;
++    if (first <= at99 && seen >= at99)
++      st.p99 = s.Hdr() ? nits : ire;
++    if (first <= at999 && seen >= at999)
++      st.peak999Nits = nits;
+   }
++  if (seen != st.samples)
++    return {};
++  st.valid = true;
+   st.averageNits = sumNits / st.samples;
+   st.averageIre = sumIre / st.samples;
+-  st.peak999Nits = NitsOfCode(s, std::max(code999, 0));
+   if (const auto tested = acc[W_CLIP_TOTAL])
+   {
+     st.highPercent = 100.0 * acc[W_HIGH_TOTAL] / tested;
+@@ -588,20 +600,26 @@ inline Stats StatsOf(const uint32_t* acc, const Signal& s)
+   return st;
+ }
+ 
+-//! The history of a film: a point a pass, the last HISTORY of them
++//! The last HISTORY sampled pictures. Repeated passes over a held picture update its point.
+ struct HistoryPoint
+ {
+   float outPeak = 0.0f; //!< cd/m2
+   float outAverage = 0.0f;
+   float inPeak = -1.0f; //!< -1: no input measured
+   float inAverage = -1.0f;
++  double second = -1.0; //!< whole second of video, or -1 when there is no timestamp
+ };
+ constexpr int HISTORY = 240;
+ class History
+ {
+ public:
+-  void Add(const HistoryPoint& p)
++  void Add(const HistoryPoint& p, bool replace = false)
+   {
++    if (replace && m_count > 0)
++    {
++      m_points[(m_next + HISTORY - 1) % HISTORY] = p;
++      return;
++    }
+     m_points[m_next] = p;
+     m_next = (m_next + 1) % HISTORY;
+     m_count = std::min(m_count + 1, HISTORY);
+@@ -1135,6 +1153,15 @@ inline void DrawHistory(Image& img, const History& h, bool hdr, double sdrWhite)
+   if (n < 1)
+     return;
+   const auto xOf = [&](int i) { return img.width - 1 - (n - 1 - i) * img.width / HISTORY; };
++  // Tick at a change of video second. The horizontal spacing is by measurement, not wall
++  // time. At a reduced sampling rate an unobserved second has no tick or invented values.
++  for (int i = 1; i < n; ++i)
++  {
++    const double before = h.At(i - 1).second;
++    const double now = h.At(i).second;
++    if (before >= 0.0 && now >= 0.0 && before != now)
++      DRAW::Line(img, xOf(i), 0, xOf(i), 3, DRAW::LABEL);
++  }
+   const auto plot = [&](float HistoryPoint::*value, uint32_t color)
+   {
+     int lastX = -1, lastY = -1;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 2317db3e1641d6a4140feca4b2a643de2da5d327..cbe2e08139dc374eab2e27e7437b81d49656e3b0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -64,6 +64,8 @@ int64_t NowUs()
+ //! What a pass was of, for the thread that draws it
+ struct Context
+ {
++  uint64_t serial = 0;
++  double seconds = -1.0;
+   Signal output;
+   Signal input;
+   double limitNits = 0.0;
+@@ -104,6 +106,7 @@ public:
+       std::unique_lock lock(m_mutex);
+       m_stop = true;
+       m_queue.reset();
++      m_redraw = false;
+     }
+     m_wake.notify_all();
+     if (m_thread.joinable())
+@@ -133,11 +136,18 @@ public:
+   void Say(State state, const std::string& why)
+   {
+     std::unique_lock lock(m_mutex);
++    // A queued pass, a redraw of the last pass and a drawing already in progress
++    // belong to the old picture, even if this reason was already on screen.
++    ++m_epoch;
++    m_queue.reset();
++    m_redraw = false;
+     if (m_shown.state == state && m_shown.why == why)
+       return;
+-    m_shown.state = state;
+-    m_shown.why = why;
+-    m_shown.generation++;
++    Shown unavailable;
++    unavailable.state = state;
++    unavailable.why = why;
++    unavailable.generation = m_shown.generation + 1;
++    m_shown = std::move(unavailable);
+   }
+   //! Frames late for more than a second (Cadence::Late()), or no longer: what is shown is said to be
+   //! from before them, until a pass is drawn
+@@ -163,44 +173,76 @@ public:
+ private:
+   void Run()
+   {
++    uint64_t lastEpoch = 0;
+     while (true)
+     {
++      uint64_t epoch;
+       std::unique_ptr<std::pair<Pass, Context>> pass;
+       {
+         std::unique_lock lock(m_mutex);
+         m_wake.wait(lock, [this] { return m_stop || m_queue || m_redraw; });
+         if (m_stop)
+           return;
++        epoch = m_epoch;
+         pass = std::move(m_queue);
+         m_redraw = false;
+       }
++      if (epoch != lastEpoch)
++      {
++        // Only the worker touches the raw counters and history while running.
++        m_last.reset();
++        m_history.Clear();
++        lastEpoch = epoch;
++      }
+       if (pass)
+       {
++        Add(*pass);
+         m_last = std::move(pass);
+-        Add(*m_last);
+       }
+       if (m_last)
+-        Draw(*m_last);
++        Draw(*m_last, epoch);
+     }
+   }
+ 
+   void Add(const std::pair<Pass, Context>& item)
+   {
+-    const Pass& p = item.first;
++    // Read each histogram once. A change of waveform only redraws these readings.
++    const auto& [p, c] = item;
++    m_outStats = StatsOf(p.outputCounts.data(), c.output);
++    m_inStats = p.hasInput ? StatsOf(p.inputCounts.data(), c.input) : Stats{};
++    m_compareStats = p.hasCompare && c.compare == Compare::MEASURED
++                         ? StatsOf(p.compareCounts.data(), c.compareSignal)
++                         : Stats{};
++    if (!m_outStats.valid)
++      return;
++    bool replace = false;
++    if (m_last)
++    {
++      const Context& old = m_last->second;
++      const bool hadInput = m_last->first.hasInput;
++      // Never join different signals or read an old peak against a different axis. A missing
++      // input on the same scale leaves a gap in its trace, not a zero or a repeated reading.
++      if (old.output != c.output || old.displayMaps != c.displayMaps || old.lowLatency != c.lowLatency ||
++          (hadInput && p.hasInput && (old.input != c.input || old.inputComposed != c.inputComposed)) ||
++          (!c.output.Hdr() && (hadInput && old.input.Hdr()) != (p.hasInput && c.input.Hdr())))
++        m_history.Clear();
++      else
++        replace = c.serial != 0 && c.serial == old.serial;
++    }
+     HistoryPoint point;
+-    const Stats out = StatsOf(p.outputCounts.data(), item.second.output);
+-    point.outPeak = static_cast<float>(out.peakNits);
+-    point.outAverage = static_cast<float>(out.averageNits);
+-    if (p.hasInput)
++    point.outPeak = static_cast<float>(m_outStats.peakNits);
++    point.outAverage = static_cast<float>(m_outStats.averageNits);
++    if (p.hasInput && m_inStats.valid)
+     {
+-      const Stats in = StatsOf(p.inputCounts.data(), item.second.input);
+-      point.inPeak = static_cast<float>(in.peakNits);
+-      point.inAverage = static_cast<float>(in.averageNits);
++      point.inPeak = static_cast<float>(m_inStats.peakNits);
++      point.inAverage = static_cast<float>(m_inStats.averageNits);
+     }
+-    m_history.Add(point);
++    if (std::isfinite(c.seconds) && c.seconds >= 0.0)
++      point.second = std::floor(c.seconds);
++    m_history.Add(point, replace);
+   }
+ 
+-  void Draw(const std::pair<Pass, Context>& item)
++  void Draw(const std::pair<Pass, Context>& item, uint64_t epoch)
+   {
+     const Pass& p = item.first;
+     const Context& c = item.second;
+@@ -214,15 +256,14 @@ private:
+     s.dolbyVisionMapped = c.dolbyVisionMapped;
+     s.inputComposed = p.hasInput && c.inputComposed;
+     s.limitNits = c.limitNits;
+-    s.outStats = StatsOf(p.outputCounts.data(), c.output);
+-    if (p.hasInput)
+-      s.inStats = StatsOf(p.inputCounts.data(), c.input);
++    s.outStats = m_outStats;
++    s.inStats = m_inStats;
+     // (a comparison drawn aside counts only where it came back with the pass)
+     s.compare = c.compare == Compare::MEASURED && !p.hasCompare ? Compare::NONE : c.compare;
+     if (s.compare == Compare::MEASURED)
+     {
+       s.compareSignal = c.compareSignal;
+-      s.compareStats = StatsOf(p.compareCounts.data(), c.compareSignal);
++      s.compareStats = m_compareStats;
+       s.compareSceneKept = c.compareSceneKept;
+     }
+     s.mode = m_mode;
+@@ -262,6 +303,8 @@ private:
+     s.profile = c.profile;
+     s.profileSettings = c.profileSettings;
+     std::unique_lock lock(m_mutex);
++    if (m_stop || epoch != m_epoch)
++      return;
+     s.late = m_late;
+     s.generation = m_shown.generation + 1;
+     m_shown = std::move(s);
+@@ -272,9 +315,11 @@ private:
+   std::thread m_thread;
+   bool m_stop = false;
+   bool m_redraw = false;
++  uint64_t m_epoch = 0; //!< Protected by m_mutex, independent of display notifications.
+   bool m_late = false; //!< Late()
+   std::unique_ptr<std::pair<Pass, Context>> m_queue;
+   std::unique_ptr<std::pair<Pass, Context>> m_last; //!< (the drawing thread's own)
++  Stats m_outStats, m_inStats, m_compareStats; //!< only the worker reads these, with m_last
+   History m_history;
+   Shown m_shown;
+ };
+@@ -314,6 +359,29 @@ struct Service
+   KODI::WINDOWING::GBM::CGpuDisjoint::Reader disjoint;
+ #endif
+ 
++  void Unavailable(State state, const std::string& reason)
++  {
++    // Fences can still return. Keep collecting their costs, but no picture
++    // from before this transition can supply a matching context.
++    contexts.clear();
++    drawer.Say(state, reason);
++  }
++
++  // A seek can leave the last picture on screen until a new frame is ready. Clear the
++  // counters before collecting, then wait for a picture actually added after the flush.
++  unsigned int videoNumber = 0;
++  uint64_t discardedThrough = 0;
++  bool Current(unsigned int video, uint64_t serial, uint64_t boundary)
++  {
++    if (video != videoNumber || boundary != discardedThrough)
++    {
++      videoNumber = video;
++      discardedThrough = boundary;
++      Unavailable(State::WAITING, "");
++    }
++    return serial > boundary;
++  }
++
+   ~Service()
+   {
+     // (at exit there may be no GL context: whatever is left is the process's to free)
+@@ -358,11 +426,11 @@ bool Decide(Service& s)
+     s.failed = true;
+     s.why = "a compute shader did not link";
+     CLog::Log(LOGWARNING, "Hades: the video analyser cannot measure on this GPU: {}", s.why);
+-    s.drawer.Say(State::NO_COMPUTE, s.why);
++    s.Unavailable(State::NO_COMPUTE, s.why);
+     return false;
+   }
+   if (skip == Cadence::Skip::STOPPED)
+-    s.drawer.Say(State::STOPPED, "");
++    s.Unavailable(State::STOPPED, "");
+   // frames late for more than a second: the dialog says that what it shows is from before them
+   if (s.cadence.Late(now) != s.saidLate)
+   {
+@@ -495,7 +563,7 @@ bool Take(Shown& shown, uint64_t generation)
+   return Get().drawer.Take(shown, generation);
+ }
+ 
+-void TapOutput(CBaseRenderer& renderer)
++void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, double seconds)
+ {
+   Service& s = Get();
+   if (!s.open)
+@@ -520,7 +588,7 @@ void TapOutput(CBaseRenderer& renderer)
+       s.failed = true;
+       s.engine.reset();
+       CLog::Log(LOGWARNING, "Hades: the video analyser cannot measure on this GPU: {}", s.why);
+-      s.drawer.Say(State::NO_COMPUTE, s.why);
++      s.Unavailable(State::NO_COMPUTE, s.why);
+       return;
+     }
+     CLog::Log(LOGINFO, "Hades: the video analyser measures with OpenGL ES 3.1 compute ({}timed)",
+@@ -545,6 +613,15 @@ void TapOutput(CBaseRenderer& renderer)
+     if (lost)
+       s.engine->TimesLost();
+   }
++#ifdef HAVE_DVBRIDGE
++  const unsigned int video = DVBRIDGE::VideoNumber();
++#else
++  const unsigned int video = 0;
++#endif
++  const bool ownPlane = renderer.VideoBypassesFramebuffer();
++  const bool current = !ownPlane && s.Current(video, serial, boundary);
++  if (ownPlane)
++    s.Unavailable(State::OWN_PLANE, "");
+   // the passes back (never waited for)
+   Pass pass;
+   while (s.engine->Collect(pass))
+@@ -565,11 +642,10 @@ void TapOutput(CBaseRenderer& renderer)
+     s.drawer.Post(std::move(item));
+     pass = Pass{};
+   }
+-  if (renderer.VideoBypassesFramebuffer())
++  if (!current)
+   {
+     s.engine->Abandon();
+     EndFrame(s);
+-    s.drawer.Say(State::OWN_PLANE, "");
+     return;
+   }
+   if (!Decide(s))
+@@ -594,6 +670,8 @@ void TapOutput(CBaseRenderer& renderer)
+     return;
+   }
+   Context c;
++  c.serial = serial;
++  c.seconds = seconds;
+   c.output = OutputSignal(*ws, c.limitNits);
+   c.displayMaps = ws->HasCaptureFramebuffer();
+   const int density = std::min(s.cadence.Density(), MaxDensityFor(x1 - x0));
+@@ -657,7 +735,7 @@ void TapOutput(CBaseRenderer& renderer)
+     player->GetVideoStreamInfo(CURRENT_STREAM, info);
+     c.dolbyVisionMapped = info.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && !s.inputMeasured;
+   }
+-  if (const auto decision = KODI::SETTINGS::PROFILES::DecisionOf(DVBRIDGE::VideoNumber()))
++  if (const auto decision = KODI::SETTINGS::PROFILES::DecisionOf(video))
+   {
+     c.profilesOn = decision->on;
+     if (decision->profile >= 0)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 2ec6eacdb419c2b00ead509e4fff3d94aa4ac8c2..96f3390d3702b5558d71db667a52822ccd9fc599 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -120,7 +120,8 @@ WaveMode Mode();
+ bool Take(Shown& shown, uint64_t generation);
+ 
+ //! The render thread, after the video is drawn and nothing over it (CRenderManager::Render())
+-void TapOutput(CBaseRenderer& renderer);
++//! The number of the displayed picture, the last number before a flush and the video's time.
++void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, double seconds);
+ 
+ struct InputSource;
+ /*!
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index a6a75d47a37335aa2c7f0528e10297777ecefef6..822267ced12703851747e12a50d0e2281eac7268 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -315,6 +315,7 @@ bool CRenderManager::Configure()
+     m_playerPort->UpdateGuiRender(true);
+     m_playerPort->UpdateVideoRender(m_pRenderer->VideoBypassesFramebuffer());
+ 
++    m_discardedThrough.store(m_addSerial, std::memory_order_relaxed);
+     m_queued.clear();
+     m_discard.clear();
+     m_free.clear();
+@@ -715,6 +716,7 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+ 
+       if (!m_pRenderer->Flush(saveBuffers))
+       {
++        m_discardedThrough.store(m_addSerial, std::memory_order_relaxed);
+         m_queued.clear();
+         m_discard.clear();
+         m_free.clear();
+@@ -1177,7 +1179,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+   // Hades: ... which is where the video analyser measures it while it is open (HadesScopesService.h);
+   // closed, one load of an atomic
+   if (presented && HADES_SCOPES::IsActive())
+-    HADES_SCOPES::TapOutput(*m_pRenderer);
++  {
++    const SPresent& frame = m_Queue[m_presentsource];
++    HADES_SCOPES::TapOutput(*m_pRenderer, frame.serial, m_discardedThrough.load(std::memory_order_relaxed),
++                            frame.pts == DVD_NOPTS_VALUE ? -1.0 : frame.pts / DVD_TIME_BASE);
++  }
+ #endif
+ 
+   // Hades: ... which is where the eye of a 3D video drawn in this pass is copied to measure its
+@@ -2306,6 +2312,7 @@ void CRenderManager::DiscardBuffer()
+     m_discard.push_back(m_queued.front());
+     m_queued.pop_front();
+   }
++  m_discardedThrough.store(m_addSerial, std::memory_order_relaxed);
+   // Hades: the player's flush (a seek, a decoder reset or reopened): the first picture after it is
+   // zoomed to its own area, without waiting for the pictures before it (ActiveAreaZoom.h)
+   m_activeArea.Reset();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index 7affc1a4c14b1254e80da30d7538a0a24b78d185..ce0cca9a30b0adb5dddf48b15522cbf5cd9fefa4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -422,6 +422,9 @@ protected:
+   void SubtitleBarsToOverlays();
+   //! Hades: the frames added so far, and the seeks whose first frame is to come (m_presentlock)
+   uint64_t m_addSerial = 0;
++  //! Hades: last serial before a queue reset. Written under m_presentlock, read on the render
++  //! thread only while the analyzer is open. The old picture may stay visible through a seek.
++  std::atomic<uint64_t> m_discardedThrough{0};
+   CSeekTrace m_seekTrace;
+   //! ... the frame in the slot idx is chosen for the screen: the first after a seek ends it
+   void SeekFrameChosen(int idx);
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+index ff610be1dddfccfc79c59a716cd80f044e48f470..e2d30e3e1cb772d79e8d1c519a30a3ddaa71799e 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -58,6 +58,29 @@ std::string Nits(double nits)
+   return nits < 10.0 ? StringUtils::Format("{:.1f}", nits) : StringUtils::Format("{:.0f}", nits);
+ }
+ 
++//! Shown separately so frequent changes do not push clipping or the profile below the text box.
++std::string Percentiles(const Shown& shown)
++{
++  if (shown.state != State::MEASURED || !shown.outStats.valid)
++    return {};
++  std::string line = "MaxRGB  P95 / P99";
++  const auto append = [&](const std::string& side, const Signal& signal, const Stats& st)
++  {
++    const bool hdr = signal.Hdr();
++    line += StringUtils::Format("  ·  [B]{}[/B]  {} / {} {}",
++                                side, hdr ? Nits(st.p95) : StringUtils::Format("{:.1f}", st.p95),
++                                hdr ? Nits(st.p99) : StringUtils::Format("{:.1f}", st.p99),
++                                hdr ? "cd/m²" : "IRE");
++  };
++  append(Text(60761), shown.output, shown.outStats);
++  if (shown.hasInput && shown.inStats.valid)
++    append(shown.inputComposed ? CGUIUtils::GetHadesString(63250, 57840) : Text(60762),
++           shown.input, shown.inStats);
++  if (shown.compare == Compare::MEASURED && shown.compareStats.valid)
++    append(CGUIUtils::GetHadesString(63251, 57841), shown.compareSignal, shown.compareStats);
++  return line;
++}
++
+ std::string SignalName(const Signal& s)
+ {
+   const char* transfer = s.transfer == Transfer::PQ ? "PQ" : s.transfer == Transfer::HLG ? "HLG" : "SDR";
+@@ -141,28 +164,114 @@ bool CGUIDialogHadesScopes::Allowed()
+   return gui && gui->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO;
+ }
+ 
+-void CGUIDialogHadesScopes::Cycle()
++CGUIDialogHadesScopes* CGUIDialogHadesScopes::Current()
+ {
+   auto* gui = CServiceBroker::GetGUI();
+-  auto* dialog = gui ? gui->GetWindowManager().GetWindow<CGUIDialogHadesScopes>(
+-                           WINDOW_DIALOG_HADES_SCOPES)
+-                     : nullptr;
++  return gui ? gui->GetWindowManager().GetWindow<CGUIDialogHadesScopes>(WINDOW_DIALOG_HADES_SCOPES)
++             : nullptr;
++}
++
++WaveMode CGUIDialogHadesScopes::Waveform(View view)
++{
++  return view == View::RGB      ? WaveMode::RGB
++         : view == View::PARADE ? WaveMode::PARADE
++                                : WaveMode::LUMA;
++}
++
++void CGUIDialogHadesScopes::SetMeasurement(const char* value)
++{
++  if (m_measurement == value)
++    return;
++
++  m_measurement = value;
++  SetProperty("hades.scopes.measurement", m_measurement);
++}
++
++void CGUIDialogHadesScopes::SetWaveformTitle(WaveMode mode)
++{
++  SetProperty("hades.scopes.waveform", Text(mode == WaveMode::RGB      ? 60756
++                                            : mode == WaveMode::PARADE ? 60757
++                                                                       : 60755));
++}
++
++void CGUIDialogHadesScopes::SetWaveform(WaveMode mode, bool opening)
++{
++  // The worker survives a reopen during the close animation. Open alone
++  // cannot change its mode in that case.
++  if (HADES_SCOPES::Mode() != mode)
++  {
++    HADES_SCOPES::SetMode(mode);
++    if (m_hasWaveform)
++      SetMeasurement("waiting");
++    else if (!opening)
++      SetWaveformTitle(mode);
++  }
++  else if (!opening)
++    return;
++
++  SetProperty("hades.scopes.mode", mode == WaveMode::RGB      ? "rgb"
++                                   : mode == WaveMode::PARADE ? "parade"
++                                                              : "luma");
++}
++
++void CGUIDialogHadesScopes::Select(View view)
++{
++  auto* dialog = Current();
++  if (!dialog || !Allowed())
++    return;
++
++  if (!dialog->IsDialogRunning() || dialog->m_closing)
++  {
++    dialog->m_initialView = view;
++    dialog->Open();
++    dialog->m_initialView = View::LUMA;
++  }
++  else if (view != View::KEEP)
++    dialog->SetWaveform(Waveform(view), false);
++}
++
++bool CGUIDialogHadesScopes::Dismiss(bool fromBack)
++{
++  auto* dialog = Current();
++  if (!dialog || !dialog->IsDialogRunning())
++    return false;
++
++  if (fromBack)
++  {
++    const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++    if (!player || player->IsInMenu() ||
++        CServiceBroker::GetGUI()->GetWindowManager().HasModalDialog(false))
++      return false;
++  }
++
++  if (!dialog->m_closing)
++    dialog->Close();
++  return true;
++}
++
++void CGUIDialogHadesScopes::Cycle()
++{
++  auto* dialog = Current();
+   if (!dialog)
+     return;
+   if (!dialog->IsDialogRunning() || dialog->m_closing)
+   {
+-    // (with the setting off, nothing: the key does what it did before)
+     if (Allowed())
+       dialog->Open();
+     return;
+   }
++  if (!Allowed())
++  {
++    dialog->Close();
++    return;
++  }
+   switch (HADES_SCOPES::Mode())
+   {
+     case WaveMode::LUMA:
+-      HADES_SCOPES::SetMode(WaveMode::RGB);
++      dialog->SetWaveform(WaveMode::RGB, false);
+       break;
+     case WaveMode::RGB:
+-      HADES_SCOPES::SetMode(WaveMode::PARADE);
++      dialog->SetWaveform(WaveMode::PARADE, false);
+       break;
+     default:
+       dialog->Close();
+@@ -192,6 +301,14 @@ bool CGUIDialogHadesScopes::LoadXML(const std::string& strPath, const std::strin
+ 
+ void CGUIDialogHadesScopes::OnInitWindow()
+ {
++  const WaveMode mode = Waveform(m_initialView);
++  m_initialView = View::LUMA;
++  if (!m_windowLoaded || !Allowed())
++  {
++    Close(true);
++    return;
++  }
++
+   m_generation = 0;
+   m_changed = true;
+   // the words that do not change, and those of a dialog that has measured nothing yet
+@@ -204,14 +321,18 @@ void CGUIDialogHadesScopes::OnInitWindow()
+   SetProperty("hades.scopes.history",
+               StringUtils::Format(Text(60760), Colour(DRAW::LUMA), Colour(DRAW::AVERAGE),
+                                   Colour(DRAW::IN_PEAK), "[/COLOR]"));
++  HADES_SCOPES::Open(mode);
++  SetWaveform(mode, true);
+   Words(Shown{});
+-  HADES_SCOPES::Open(WaveMode::LUMA);
+   CGUIDialog::OnInitWindow();
+ }
+ 
+ void CGUIDialogHadesScopes::OnDeinitWindow(int nextWindowID)
+ {
+   HADES_SCOPES::Close();
++  SetProperty("hades.scopes.mode", "");
++  SetMeasurement("");
++  SetProperty("hades.scopes.percentiles", "");
+   for (Graph& graph : m_graphs)
+     graph.texture.reset();
+   m_marks.texture.reset();
+@@ -272,14 +393,35 @@ void CGUIDialogHadesScopes::Show(const Shown& shown)
+ void CGUIDialogHadesScopes::Words(const Shown& shown)
+ {
+   const bool measured = shown.state == State::MEASURED;
++  // A drawing already in flight can still show the previous waveform.
++  // Keep its title with the drawing and never report it as the new view.
++  m_hasWaveform = measured;
++  const WaveMode requested = HADES_SCOPES::Mode();
++  const WaveMode visible = measured ? shown.mode : requested;
++  switch (shown.state)
++  {
++    case State::MEASURED:
++      SetMeasurement(visible != requested ? "waiting" : shown.late ? "late" : "measured");
++      break;
++    case State::NO_COMPUTE:
++      SetMeasurement("no-compute");
++      break;
++    case State::OWN_PLANE:
++      SetMeasurement("separate-plane");
++      break;
++    case State::STOPPED:
++      SetMeasurement("stopped");
++      break;
++    case State::WAITING:
++      SetMeasurement("waiting");
++      break;
++  }
+   // the titles of the graphs
+   if (measured && shown.hasInput)
+     SetProperty("hades.scopes.histogram", Text(60754));
+   else
+     SetProperty("hades.scopes.histogram", Text(shown.output.Hdr() ? 60752 : 60753));
+-  SetProperty("hades.scopes.waveform", Text(shown.mode == WaveMode::RGB      ? 60756
+-                                            : shown.mode == WaveMode::PARADE ? 60757
+-                                                                             : 60755));
++  SetWaveformTitle(visible);
+   // the numbers: the output, the input, the display, the clipping; the profile on a line of its own
+   std::string numbers;
+   std::string status;
+@@ -340,6 +482,7 @@ void CGUIDialogHadesScopes::Words(const Shown& shown)
+       break;
+     }
+   }
++  SetProperty("hades.scopes.percentiles", Percentiles(shown));
+   SetProperty("hades.scopes.numbers", numbers);
+   SetProperty("hades.scopes.status", status);
+   SetProperty("hades.scopes.profile", profile);
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.h b/xbmc/dialogs/GUIDialogHadesScopes.h
+index 6ad63150190e28012aaa49a457b208b8b00fd0d6..e0b1df355e170cd4dfe4abcc70be98d6807ce51f 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.h
++++ b/xbmc/dialogs/GUIDialogHadesScopes.h
+@@ -14,11 +14,13 @@
+ #include <array>
+ #include <cstdint>
+ #include <memory>
++#include <string>
+ 
+ class CTexture;
+ 
+ namespace HADES_SCOPES
+ {
++enum class WaveMode;
+ struct Image;
+ struct Shown;
+ } // namespace HADES_SCOPES
+@@ -30,7 +32,8 @@ struct Shown;
+  * this is seen and nothing of it runs. On, PlayerControl(HadesScopes) (Shift+V on a keyboard, a button
+  * of the video OSD of Estuary) opens it with the waveform of the luminance, then shows RGB, then the RGB
+  * parade, then closes it; ActivateWindow(hadesscopes) opens it too. It is modeless: the keys of the
+- * player keep working under it.
++ * player keep working under it. Back dismisses the analyzer first. A skin or remote can also
++ * select a view directly without replaying the cycle.
+  *
+  * What it shows is measured on the render thread and drawn into pictures on a thread of its own
+  * (cores/VideoPlayer/VideoRenderers/HadesScopesService.h), and only while it is open. The pictures are
+@@ -58,6 +61,18 @@ public:
+   //! is not allowed
+   static void Cycle();
+ 
++  enum class View
++  {
++    KEEP,
++    LUMA,
++    RGB,
++    PARADE
++  };
++  //! Open at the requested view. KEEP leaves an open dialog as it is.
++  static void Select(View view);
++  //! A back action may belong to a disc or to another dialog.
++  static bool Dismiss(bool fromBack = false);
++
+   bool CanBeActivated() const override;
+   void FrameMove() override;
+   void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
+@@ -69,6 +84,15 @@ protected:
+   void OnDeinitWindow(int nextWindowID) override;
+ 
+ private:
++  static CGUIDialogHadesScopes* Current();
++  static HADES_SCOPES::WaveMode Waveform(View view);
++  void SetWaveform(HADES_SCOPES::WaveMode mode, bool opening);
++  void SetWaveformTitle(HADES_SCOPES::WaveMode mode);
++  void SetMeasurement(const char* value);
++  View m_initialView{View::LUMA};
++  std::string m_measurement;
++  bool m_hasWaveform{false};
++
+   struct Graph
+   {
+     int control = 0; //!< the control whose place it is drawn in

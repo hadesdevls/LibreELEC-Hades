@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:31:33 +0000
+Subject: [PATCH] [Music] Keep cue titles when tracks resolve to the same file
+
+An embedded cue can name separate files but resolve all of them to
+one recording. Counting FILE entries then lets a single file tag
+replace every track title. Select the tracks for the resolved path
+before building songs and prefer a complete file tag only when
+exactly one track matches. This also avoids copying unrelated tags.
+
+Handle missing tags and clear the old layout on each parse. Cover
+embedded and separate recordings and reuse of the same document.
+---
+ xbmc/CueDocument.cpp          | 101 +++++++++++++++++-----------------
+ xbmc/CueDocument.h            |   1 +
+ xbmc/test/TestCueDocument.cpp |  74 +++++++++++++++++++++++++
+ 3 files changed, 126 insertions(+), 50 deletions(-)
+
+diff --git a/xbmc/CueDocument.cpp b/xbmc/CueDocument.cpp
+index 64a0c032f608ac4089a6220bc15c9b993490d32a..db4df01ea54413a91dc8b84684f324ac86c40549 100644
+--- a/xbmc/CueDocument.cpp
++++ b/xbmc/CueDocument.cpp
+@@ -58,6 +58,7 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <ranges>
+ #include <set>
+ 
+ using namespace XFILE;
+@@ -168,12 +169,20 @@ bool CCueDocument::ParseTag(const std::string &strContent)
+ // Store track information into songs list.
+ //////////////////////////////////////////////////////////////////////////////////
+ void CCueDocument::GetSongs(std::vector<CSong>& songs)
++{
++  AppendSongs(songs, nullptr);
++}
++
++void CCueDocument::AppendSongs(std::vector<CSong>& songs, const std::string* media) const
+ {
+   const auto separator =
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_musicItemSeparator;
+ 
++  // Select by the resolved path before copying album data and building each song.
++  auto selected = m_tracks | std::views::filter([media](const CCueTrack& track)
++                                               { return !media || track.strFile == *media; });
+   std::ranges::transform(
+-      m_tracks, std::back_inserter(songs),
++      selected, std::back_inserter(songs),
+       [&artist = m_strArtist, &album = m_strAlbum, &replayGain = m_albumReplayGain,
+        disc = m_iDiscNumber, year = StringUtils::Format("{:04}", m_iYear),
+        artists = StringUtils::Split(m_strArtist, separator),
+@@ -257,6 +266,7 @@ void CCueDocument::Clear()
+   m_iTrack = 0;
+   m_iDiscNumber = 0;
+   m_albumReplayGain = ReplayGain::Info();
++  m_bOneFilePerTrack = false;
+   m_tracks.clear();
+ }
+ ////////////////////////////////////////////////////////////////////////////////////
+@@ -376,8 +386,7 @@ bool CCueDocument::Parse(CueReader& reader, const std::string& strFile)
+   else
+     CLog::Log(LOGERROR, "No INDEX 01 tags in CUE file!");
+ 
+-  if ( totalTracks == numberFiles )
+-    m_bOneFilePerTrack = true;
++  m_bOneFilePerTrack = totalTracks >= 0 && totalTracks == numberFiles;
+ 
+   return (totalTracks >= 0);
+ }
+@@ -478,59 +487,51 @@ bool CCueDocument::ResolvePath(std::string &strPath, const std::string &strBase)
+ 
+ bool CCueDocument::LoadTracks(CFileItemList& scannedItems, const CFileItem& item)
+ {
+-  const auto& tag = *item.GetMusicInfoTag();
+-
+   std::vector<CSong> tracks;
+-  this->GetSongs(tracks);
+-
+-  bool oneFilePerTrack = this->IsOneFilePerTrack();
++  AppendSongs(tracks, &item.GetPath());
++  if (tracks.empty())
++    return false;
+ 
+-  int tracksFound = 0;
++  const auto* tag = item.GetMusicInfoTag();
++  const bool loaded = tag && tag->Loaded();
++  // An embedded cue can resolve several FILE entries to this same recording.
++  // Its file tag must not replace the individual track titles in that case.
++  const bool preferFileTags = loaded && IsOneFilePerTrack() && tracks.size() == 1 &&
++                              !tag->GetAlbum().empty() && !tag->GetArtist().empty() &&
++                              !tag->GetTitle().empty();
+   for (auto& song : tracks)
+   {
+-    if (song.strFileName == item.GetPath())
++    if (loaded)
+     {
+-      if (tag.Loaded())
+-      {
+-        if (song.strAlbum.empty() && !tag.GetAlbum().empty())
+-          song.strAlbum = tag.GetAlbum();
+-        //Pass album artist to final MusicInfoTag object via setting song album artist vector.
+-        if (song.GetAlbumArtist().empty() && !tag.GetAlbumArtist().empty())
+-          song.SetAlbumArtist(tag.GetAlbumArtist());
+-        if (song.genre.empty() && !tag.GetGenre().empty())
+-          song.genre = tag.GetGenre();
+-        //Pass artist to final MusicInfoTag object via setting song artist description string only.
+-        //Artist credits not used during loading from cue sheet.
+-        if (song.strArtistDesc.empty() && !tag.GetArtistString().empty())
+-          song.strArtistDesc = tag.GetArtistString();
+-        if (tag.GetDiscNumber())
+-          song.iTrack |= (tag.GetDiscNumber() << 16); // see CMusicInfoTag::GetDiscNumber()
+-        if (!tag.GetCueSheet().empty())
+-          song.strCueSheet = tag.GetCueSheet();
+-
+-        if (tag.GetYear())
+-          song.strReleaseDate = tag.GetReleaseDate();
+-        if (song.embeddedArt.Empty() && !tag.GetCoverArtInfo().Empty())
+-          song.embeddedArt = tag.GetCoverArtInfo();
+-      }
++      if (song.strAlbum.empty() && !tag->GetAlbum().empty())
++        song.strAlbum = tag->GetAlbum();
++      if (song.GetAlbumArtist().empty() && !tag->GetAlbumArtist().empty())
++        song.SetAlbumArtist(tag->GetAlbumArtist());
++      if (song.genre.empty() && !tag->GetGenre().empty())
++        song.genre = tag->GetGenre();
++      // Cue sheets carry an artist description without individual artist credits.
++      if (song.strArtistDesc.empty() && !tag->GetArtistString().empty())
++        song.strArtistDesc = tag->GetArtistString();
++      if (tag->GetDiscNumber())
++        song.iTrack |= (tag->GetDiscNumber() << 16); // see CMusicInfoTag::GetDiscNumber()
++      if (!tag->GetCueSheet().empty())
++        song.strCueSheet = tag->GetCueSheet();
++
++      if (tag->GetYear())
++        song.strReleaseDate = tag->GetReleaseDate();
++      if (song.embeddedArt.Empty() && !tag->GetCoverArtInfo().Empty())
++        song.embeddedArt = tag->GetCoverArtInfo();
++    }
+ 
+-      if (!song.iDuration && tag.GetDuration() > 0)
+-      { // must be the last song
+-        song.iDuration = CUtil::ConvertMilliSecsToSecsIntRounded(
+-            CUtil::ConvertSecsToMilliSecs(tag.GetDuration()) - song.iStartOffset);
+-      }
+-      if (tag.Loaded() && oneFilePerTrack &&
+-          !(tag.GetAlbum().empty() || tag.GetArtist().empty() || tag.GetTitle().empty()))
+-      {
+-        // If there are multiple files in a cue file, the tags from the files should be preferred if they exist.
+-        scannedItems.Add(std::make_shared<CFileItem>(song, tag));
+-      }
+-      else
+-      {
+-        scannedItems.Add(std::make_shared<CFileItem>(song));
+-      }
+-      ++tracksFound;
++    if (!song.iDuration && tag && tag->GetDuration() > 0)
++    {
++      song.iDuration = CUtil::ConvertMilliSecsToSecsIntRounded(
++          CUtil::ConvertSecsToMilliSecs(tag->GetDuration()) - song.iStartOffset);
+     }
++    if (preferFileTags)
++      scannedItems.Add(std::make_shared<CFileItem>(song, *tag));
++    else
++      scannedItems.Add(std::make_shared<CFileItem>(song));
+   }
+-  return tracksFound != 0;
++  return true;
+ }
+diff --git a/xbmc/CueDocument.h b/xbmc/CueDocument.h
+index 7fa285bc69dac47863dd60f5c02595f6ef6b65b7..efe7a063461cd340295d3900076fb88b91027da6 100644
+--- a/xbmc/CueDocument.h
++++ b/xbmc/CueDocument.h
+@@ -48,6 +48,7 @@ public:
+   bool LoadTracks(CFileItemList& scannedItems, const CFileItem& item);
+ 
+ private:
++  void AppendSongs(std::vector<CSong>& songs, const std::string* media) const;
+   void Clear();
+   bool Parse(CueReader& reader, const std::string& strFile = std::string());
+ 
+diff --git a/xbmc/test/TestCueDocument.cpp b/xbmc/test/TestCueDocument.cpp
+index e3ce24a0a5e6c8143a5b1f13f3163106e54e7688..8f93cfffdf2e2bd9640f326c85861502957d73c3 100644
+--- a/xbmc/test/TestCueDocument.cpp
++++ b/xbmc/test/TestCueDocument.cpp
+@@ -85,3 +85,77 @@ TEST(TestCueDocument, LoadTracks)
+     EXPECT_EQ(scannedItems[i]->GetMusicInfoTag()->GetDuration(), duration[i]);
+   }
+ }
++
++namespace
++{
++const std::string separateFiles = R"(FILE "a.flac" WAVE
++  TRACK 01 AUDIO
++    TITLE "First"
++    INDEX 01 00:00:00
++FILE "b.flac" WAVE
++  TRACK 02 AUDIO
++    TITLE "Second"
++    INDEX 01 00:10:00)";
++
++void SetFileTags(CFileItem& item)
++{
++  auto& tag = *item.GetMusicInfoTag();
++  tag.SetAlbum("Live");
++  tag.SetArtist("Artist");
++  tag.SetTitle("Full recording");
++  tag.SetLoaded(true);
++}
++} // namespace
++
++TEST(TestCueDocument, KeepTrackTitlesInAnEmbeddedCue)
++{
++  CFileItem item("album.flac", false);
++  SetFileTags(item);
++  item.GetMusicInfoTag()->SetCueSheet(separateFiles);
++  item.LoadEmbeddedCue();
++
++  CFileItemList tracks;
++  ASSERT_TRUE(item.LoadTracksFromCueDocument(tracks));
++  ASSERT_EQ(tracks.Size(), 2U);
++  EXPECT_EQ(tracks[0]->GetMusicInfoTag()->GetTitle(), "First");
++  EXPECT_EQ(tracks[1]->GetMusicInfoTag()->GetTitle(), "Second");
++  EXPECT_EQ(tracks[0]->GetPath(), item.GetPath());
++  EXPECT_EQ(tracks[1]->GetPath(), item.GetPath());
++  EXPECT_EQ(tracks[1]->GetStartOffset(), 10000);
++  EXPECT_EQ(tracks[1]->GetMusicInfoTag()->GetAlbum(), "Live");
++}
++
++TEST(TestCueDocument, PreferFileTagsForASeparateTrack)
++{
++  CCueDocument doc;
++  ASSERT_TRUE(doc.ParseTag(separateFiles));
++  CFileItemList tracks;
++  CFileItem other("other.flac", false);
++  SetFileTags(other);
++  EXPECT_FALSE(doc.LoadTracks(tracks, other));
++  EXPECT_EQ(tracks.Size(), 0U);
++
++  CFileItem item("a.flac", false);
++  SetFileTags(item);
++  ASSERT_TRUE(doc.LoadTracks(tracks, item));
++  ASSERT_EQ(tracks.Size(), 1U);
++  EXPECT_EQ(tracks[0]->GetMusicInfoTag()->GetTitle(), "Full recording");
++
++  CFileItem second("b.flac", false);
++  ASSERT_TRUE(doc.LoadTracks(tracks, second));
++  ASSERT_EQ(tracks.Size(), 2U);
++  EXPECT_EQ(tracks[1]->GetMusicInfoTag()->GetTitle(), "Second");
++  EXPECT_EQ(tracks[1]->GetPath(), second.GetPath());
++}
++
++TEST(TestCueDocument, ForgetFileLayoutWhenReusingDocument)
++{
++  CCueDocument doc;
++  ASSERT_TRUE(doc.ParseTag(separateFiles));
++  EXPECT_TRUE(doc.IsOneFilePerTrack());
++  ASSERT_TRUE(doc.ParseTag(input));
++  EXPECT_FALSE(doc.IsOneFilePerTrack());
++  ASSERT_TRUE(doc.ParseTag(separateFiles));
++  EXPECT_FALSE(doc.ParseTag(""));
++  EXPECT_FALSE(doc.IsOneFilePerTrack());
++}

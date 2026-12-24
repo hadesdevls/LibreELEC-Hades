@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:55:12 +0000
+Subject: [PATCH] [PAPlayer] Keep PCM queued until the engine accepts it
+
+A short write or a pending flush can leave samples behind. Offer
+whole frames directly from the ring and advance only by the count
+that the engine actually copied. Keep short tracks playable until
+their last complete frame has been accepted.
+
+Share one aligned packet between reads and wrapped transfers. Size
+it for the widest sample supported by the codec and bound reads by
+both the available space and the packet capacity.
+---
+ xbmc/cores/paplayer/AudioDecoder.cpp | 124 +++++++++++++--------------
+ xbmc/cores/paplayer/AudioDecoder.h   |  18 ++--
+ xbmc/cores/paplayer/PAPlayer.cpp     |   8 +-
+ 3 files changed, 72 insertions(+), 78 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/AudioDecoder.cpp b/xbmc/cores/paplayer/AudioDecoder.cpp
+index bed26a715ed2d306104dcf44598d37e39795f0a7..7cacb7018666fbd416ed6fc0b6312c41f642a6c3 100644
+--- a/xbmc/cores/paplayer/AudioDecoder.cpp
++++ b/xbmc/cores/paplayer/AudioDecoder.cpp
+@@ -20,7 +20,9 @@
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <cmath>
++#include <cstring>
+ #include <mutex>
+ 
+ using namespace KODI;
+@@ -36,11 +38,6 @@ CAudioDecoder::CAudioDecoder()
+   m_canPlay = false;
+   m_startThresholdBytes = 0;
+ 
+-  // output buffer (for transferring data from the Pcm Buffer to the rest of the audio chain)
+-  memset(&m_outputBuffer, 0, OUTPUT_SAMPLES * sizeof(float));
+-  memset(&m_pcmInputBuffer, 0, INPUT_SIZE * sizeof(unsigned char));
+-  memset(&m_inputBuffer, 0, INPUT_SAMPLES * sizeof(float));
+-
+   m_rawBufferSize = 0;
+ }
+ 
+@@ -223,67 +220,62 @@ int64_t CAudioDecoder::TotalTime()
+   return 0;
+ }
+ 
+-unsigned int CAudioDecoder::GetDataSize(bool checkPktSize)
++unsigned int CAudioDecoder::GetDataSize()
+ {
+   if (m_status == STATUS_QUEUING || m_status == STATUS_NO_FILE)
+     return 0;
+ 
+-  if (m_codec->m_format.m_dataFormat != AE_FMT_RAW)
+-  {
+-    // check for end of file and end of buffer
+-    if (m_status == STATUS_ENDING)
+-    {
+-      if (m_pcmBuffer.getMaxReadSize() == 0)
+-        m_status = STATUS_ENDED;
+-      else if (checkPktSize && m_pcmBuffer.getMaxReadSize() < PACKET_SIZE)
+-        m_status = STATUS_ENDED;
+-    }
+-    const unsigned int bytesPerSample = m_codec->m_bitsPerSample >> 3;
+-    if (bytesPerSample == 0)
+-    {
+-      CLog::Log(LOGERROR, "CAudioDecoder::GetDataSize - Codec reports {} bits per sample",
+-                m_codec->m_bitsPerSample);
+-      return 0;
+-    }
+-
+-    return std::min(m_pcmBuffer.getMaxReadSize() / bytesPerSample, (unsigned int)OUTPUT_SAMPLES);
+-  }
+-  else
++  if (m_codec->m_format.m_dataFormat == AE_FMT_RAW)
+   {
+     if (m_status == STATUS_ENDING)
+       m_status = STATUS_ENDED;
+     return m_rawBufferSize;
+   }
++
++  // An entire short track can fit in the first read. Let the output
++  // accept its last frame before declaring the decoder finished.
++  const unsigned int bytes = m_pcmBuffer.getMaxReadSize();
++  const unsigned int width = m_codec->m_bitsPerSample >> 3;
++  if (!width || width > sizeof(double))
++    return 0;
++  const unsigned int samples = bytes / width;
++  if (m_status == STATUS_ENDING && samples < m_codec->m_format.m_channelLayout.Count())
++    m_status = STATUS_ENDED;
++  return std::min<unsigned int>(samples, OUTPUT_SAMPLES);
+ }
+ 
+-void *CAudioDecoder::GetData(unsigned int samples)
++const uint8_t* CAudioDecoder::PeekData(unsigned int samples)
+ {
+-  unsigned int size  = samples * (m_codec->m_bitsPerSample >> 3);
+-  if (size > sizeof(m_outputBuffer))
+-  {
+-    CLog::Log(LOGERROR, "CAudioDecoder::GetData - More data was requested then we have space to buffer!");
+-    return NULL;
+-  }
+-
+-  if (size > m_pcmBuffer.getMaxReadSize())
+-  {
+-    CLog::Log(
+-        LOGWARNING,
+-        "CAudioDecoder::GetData() more bytes/samples ({}) requested than we have to give ({})!",
+-        size, m_pcmBuffer.getMaxReadSize());
+-    size = m_pcmBuffer.getMaxReadSize();
+-  }
+-
+-  if (m_pcmBuffer.ReadData((char *)m_outputBuffer, size))
+-  {
+-    if (m_status == STATUS_ENDING && m_pcmBuffer.getMaxReadSize() == 0)
+-      m_status = STATUS_ENDED;
+-
+-    return m_outputBuffer;
+-  }
++  const unsigned int width = m_codec->m_bitsPerSample >> 3;
++  if (!samples || samples > OUTPUT_SAMPLES || !width || width > sizeof(double))
++    return nullptr;
++
++  const unsigned int bytes = samples * width;
++  if (bytes > m_pcmBuffer.getMaxReadSize())
++    return nullptr;
++
++  // The player owns the decoder throughout QueueData. ActiveAE copies
++  // synchronously. Only a packet crossing the ring boundary needs a copy.
++  const auto* data = reinterpret_cast<const uint8_t*>(m_pcmBuffer.getBuffer());
++  const unsigned int offset = m_pcmBuffer.getReadPtr();
++  const unsigned int tail = m_pcmBuffer.getSize() - offset;
++  if (bytes <= tail)
++    return data + offset;
++
++  std::memcpy(m_pcmPacket, data + offset, tail);
++  std::memcpy(m_pcmPacket + tail, data, bytes - tail);
++  return m_pcmPacket;
++}
+ 
+-  CLog::Log(LOGERROR, "CAudioDecoder::GetData() ReadBinary failed with {} samples", samples);
+-  return NULL;
++bool CAudioDecoder::ConsumeData(unsigned int samples)
++{
++  const unsigned int width = m_codec->m_bitsPerSample >> 3;
++  if (samples > OUTPUT_SAMPLES || !width || width > sizeof(double) ||
++      !m_pcmBuffer.SkipBytes(samples * width))
++    return false;
++  if (m_status == STATUS_ENDING && m_pcmBuffer.getMaxReadSize() == 0)
++    m_status = STATUS_ENDED;
++  return true;
+ }
+ 
+ uint8_t *CAudioDecoder::GetRawData(int &size)
+@@ -314,21 +306,25 @@ int CAudioDecoder::ReadSamples(int numsamples)
+ 
+   if (m_codec->m_format.m_dataFormat != AE_FMT_RAW)
+   {
+-    // Read in more data
+-    int maxsize = std::min<int>(INPUT_SAMPLES, m_pcmBuffer.getMaxWriteSize() / (m_codec->m_bitsPerSample >> 3));
+-    numsamples = std::min<int>(numsamples, maxsize);
+-    numsamples -= (numsamples % GetFormat().m_channelLayout.Count());  // make sure it's divisible by our number of channels
+-    if (numsamples)
++    const unsigned int width = m_codec->m_bitsPerSample >> 3;
++    const unsigned int channels = m_codec->m_format.m_channelLayout.Count();
++    if (!width || width > sizeof(double) || !channels || channels > INPUT_SAMPLES)
++      return RET_ERROR;
++
++    const unsigned int available = m_pcmBuffer.getMaxWriteSize() / width;
++    const int limit = std::min<unsigned int>(INPUT_SAMPLES, available);
++    numsamples = std::min(numsamples, limit);
++    if (numsamples >= static_cast<int>(channels))
+     {
++      // Hand the codec only complete frames, including seven-channel PCM.
++      const size_t bytes = (numsamples - numsamples % channels) * width;
+       size_t readSize = 0;
+-      int result = m_codec->ReadPCM(
+-          m_pcmInputBuffer, static_cast<size_t>(numsamples * (m_codec->m_bitsPerSample >> 3)),
+-          &readSize);
+-
++      const int result = m_codec->ReadPCM(m_pcmPacket, bytes, &readSize);
+       if (result != READ_ERROR && readSize)
+       {
+-        // move it into our buffer
+-        m_pcmBuffer.WriteData((char *)m_pcmInputBuffer, readSize);
++        if (readSize > bytes ||
++            !m_pcmBuffer.WriteData(reinterpret_cast<const char*>(m_pcmPacket), readSize))
++          return RET_ERROR;
+ 
+         // Declare queued once we have a fixed amount of decoded PCM ready.
+         // Time-based (not a percentage of the 2-s buffer) so startup latency is
+diff --git a/xbmc/cores/paplayer/AudioDecoder.h b/xbmc/cores/paplayer/AudioDecoder.h
+index 8adc422edf36fd81edd77e8e928272679184ce1d..8530f5c3536226739af1abe84a93631aec7dab54 100644
+--- a/xbmc/cores/paplayer/AudioDecoder.h
++++ b/xbmc/cores/paplayer/AudioDecoder.h
+@@ -23,9 +23,6 @@ class ICodec;
+                             // using a multiple of 1, 2, 3, 4, 5, 6 to guarantee track alignment
+                             // note that 7 or higher channels won't work too well.
+ 
+-#define INPUT_SIZE PACKET_SIZE * 3      // input data size we read from the codecs at a time
+-                                        // * 3 to allow 24 bit audio
+-
+ #define OUTPUT_SAMPLES PACKET_SIZE      // max number of output samples
+ #define INPUT_SAMPLES  PACKET_SIZE      // number of input samples (distributed over channels)
+ 
+@@ -70,8 +67,10 @@ public:
+   AEAudioFormat GetFormat();
+   unsigned int GetChannels();
+   // Data management
+-  unsigned int GetDataSize(bool checkPktSize);
+-  void *GetData(unsigned int samples);
++  unsigned int GetDataSize();
++  //! Borrow PCM until the next decoder call. Only consume what the engine accepted.
++  const uint8_t* PeekData(unsigned int samples);
++  bool ConsumeData(unsigned int samples);
+   uint8_t* GetRawData(int &size);
+   ICodec *GetCodec() const { return m_codec; }
+   float GetReplayGain(float &peakVal);
+@@ -86,12 +85,9 @@ private:
+   // pcm buffer
+   CRingBuffer m_pcmBuffer;
+ 
+-  // output buffer (for transferring data from the Pcm Buffer to the rest of the audio chain)
+-  float m_outputBuffer[OUTPUT_SAMPLES];
+-
+-  // input buffer (for transferring data from the Codecs to our Pcm Ringbuffer
+-  uint8_t m_pcmInputBuffer[INPUT_SIZE];
+-  float m_inputBuffer[INPUT_SAMPLES];
++  // A codec read and a wrapped read from the ring are never live at
++  // the same time. PAPlayer can receive packed samples up to 64 bits.
++  alignas(double) uint8_t m_pcmPacket[PACKET_SIZE * sizeof(double)]{};
+ 
+   uint8_t *m_rawBuffer;
+   int m_rawBufferSize;
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 365f80fa73a9769cd5589e53a34d04551591f018..f7f35b33da30b8ba09407e900011be0a4a4b209a 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -437,7 +437,7 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+ 
+   /* decode until there is data-available */
+   si->m_decoder.Start();
+-  while (si->m_decoder.GetDataSize(true) == 0)
++  while (si->m_decoder.GetDataSize() == 0)
+   {
+     int status = si->m_decoder.GetStatus();
+     if (status == STATUS_ENDED   ||
+@@ -1084,7 +1084,7 @@ bool PAPlayer::QueueData(StreamInfo *si)
+       return false;
+ 
+     const unsigned int samples =
+-        std::min(si->m_decoder.GetDataSize(false), space / si->m_bytesPerSample);
++        std::min(si->m_decoder.GetDataSize(), space / si->m_bytesPerSample);
+     unsigned int frames = samples / channels;
+     // Leave the rest of the packet in the decoder for the next song.
+     if (si->m_pcmFramesLeft >= 0 && si->m_pcmFramesLeft < frames)
+@@ -1092,7 +1092,7 @@ bool PAPlayer::QueueData(StreamInfo *si)
+     if (!frames)
+       return true;
+ 
+-    uint8_t* data = static_cast<uint8_t*>(si->m_decoder.GetData(frames * channels));
++    const uint8_t* data = si->m_decoder.PeekData(frames * channels);
+     if (!data)
+     {
+       CLog::Log(LOGERROR, "PAPlayer::QueueData - Failed to get data from the decoder");
+@@ -1104,6 +1104,8 @@ bool PAPlayer::QueueData(StreamInfo *si)
+     const ICodec* codec = si->m_decoder.GetCodec();
+     ext.hasDownmix = codec && codec->GetDownmixLevels(ext.centerMixLevel, ext.surroundMixLevel);
+     unsigned int added = si->m_stream->AddData(&data, 0, frames, ext.hasDownmix ? &ext : nullptr);
++    if (added > frames || (added && !si->m_decoder.ConsumeData(added * channels)))
++      return false;
+     accepted = added > 0;
+     si->m_framesSent += added;
+     if (si->m_pcmFramesLeft >= 0)

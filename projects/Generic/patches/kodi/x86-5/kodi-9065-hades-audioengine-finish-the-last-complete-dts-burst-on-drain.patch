@@ -1,0 +1,500 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:20:26 +0000
+Subject: [PATCH] [Hades][AudioEngine] Finish the last complete DTS burst on
+ drain
+
+A valid final access unit may have no following sync word.
+Distinguish end of input from a short packet and finish the pending
+burst, including padding at an exact buffer boundary.
+---
+ .../Engines/ActiveAE/ActiveAESink.cpp         |  2 +-
+ .../AudioEngine/Utils/AEBitstreamPacker.cpp   | 13 ++-
+ .../AudioEngine/Utils/AEPackIEC61937.cpp      |  4 +-
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp | 87 +++++++++++++++----
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.h   | 14 ++-
+ .../Audio/DVDAudioCodecPassthrough.cpp        | 53 +++++++----
+ .../Audio/DVDAudioCodecPassthrough.h          |  7 +-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  3 +-
+ 8 files changed, 143 insertions(+), 40 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index ff1581f24d5ded9103290d80a7fd7e642294f08e..ee859c6ac6ac510f7972e70051d89a8b68600ac5 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -222,7 +222,7 @@ bool CActiveAESink::SupportsFormat(const std::string &device, AEAudioFormat &for
+ 
+               case CAEStreamInfo::STREAM_TYPE_DTSHD:
+               case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+-                samplerate = 192000;
++                samplerate = CAEBitstreamPacker::GetOutputRate(format.m_streamInfo);
+                 break;
+ 
+               default:
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+index 04a6ebe61431ac1d641dad19858c6b01c1e2381a..c333b301c3dc5e7d7e226fd6fde952cccc61cbbe 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+@@ -55,6 +55,17 @@ void CAEBitstreamPacker::Pack(CAEStreamInfo &info, uint8_t* data, int size)
+       break;
+ 
+     case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
++      if (info.m_dtsSamples == 1024)
++      {
++        m_dataSize = CAEPackIEC61937::PackDTS_1024(data, size, m_packedBuffer, info.m_dataIsLE);
++        break;
++      }
++      if (info.m_dtsSamples == 2048)
++      {
++        m_dataSize = CAEPackIEC61937::PackDTS_2048(data, size, m_packedBuffer, info.m_dataIsLE);
++        break;
++      }
++      [[fallthrough]];
+     case CAEStreamInfo::STREAM_TYPE_DTS_512:
+       m_dataSize = CAEPackIEC61937::PackDTS_512(data, size, m_packedBuffer, info.m_dataIsLE);
+       break;
+@@ -179,7 +190,7 @@ unsigned int CAEBitstreamPacker::GetOutputRate(const CAEStreamInfo& info)
+       break;
+     case CAEStreamInfo::STREAM_TYPE_DTSHD:
+     case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+-      rate = 192000;
++      rate = CAEStreamInfo::DTSHDCarrierRate(info.m_sampleRate);
+       break;
+     default:
+       rate = 48000;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp
+index 9199324551b35fea71f936a21dac36e1eb45f671..a386d5fc64b67b6f2d0963ef267f76778c7d4c1d 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp
+@@ -265,7 +265,9 @@ int CAEPackIEC61937::PackPause(uint8_t* dest,
+   // and the frames left over (less than one burst) zeros, which IEC 61937 allows between bursts.
+   // In whole bursts of whole ms, a pause for a frame of DTS (10.667 ms) was 10 ms long, and one
+   // of 32 ms at 192 kHz could be a burst short, the division of the two falling under 1536.
+-  const int maxFrames = MAX_IEC61937_PACKET / periodInBytes * static_cast<int>(rep_period);
++  // A partial final period contains only zeros. Keep those output frames
++  // even when the request fills the buffer (4096 frames of 8 channels).
++  const int maxFrames = MAX_IEC61937_PACKET / static_cast<int>(framesize);
+   const int frames =
+       std::clamp(static_cast<int>(std::lround(millis * samplerate / 1000)), 0, maxFrames);
+   const int periodsNeeded = frames / static_cast<int>(rep_period);
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+index 806190a78ff7664a119424590360fb08df304859..181ba70ae4c7fcc9b7f2f92f0248070b48a360a4 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+@@ -66,10 +66,12 @@ double CAEStreamInfo::GetDuration() const
+       duration = 3840.0 / rate;
+       break;
+     case STREAM_TYPE_DTS_512:
++      duration = 512.0 / m_sampleRate;
++      break;
+     case STREAM_TYPE_DTSHD_CORE:
+     case STREAM_TYPE_DTSHD:
+     case STREAM_TYPE_DTSHD_MA:
+-      duration = 512.0 / m_sampleRate;
++      duration = static_cast<double>(m_dtsSamples) / m_sampleRate;
+       break;
+     case STREAM_TYPE_DTS_1024:
+       duration = 1024.0 / m_sampleRate;
+@@ -97,6 +99,8 @@ bool CAEStreamInfo::operator==(const CAEStreamInfo& info) const
+ 
+ void CAEStreamParser::Reset()
+ {
++  m_finalCore = false;
++  m_repeatedCore = false;
+   m_nextAC3 = m_following = NextAC3::UNKNOWN;
+   m_skipBytes = 0;
+   m_bufferSize = 0;
+@@ -104,6 +108,15 @@ void CAEStreamParser::Reset()
+   m_hasSync = false;
+ }
+ 
++void CAEStreamParser::FinishDTS(bool knownCore)
++{
++  // A core cut off from an HD extension must never switch an HD output.
++  const bool plain = m_info.m_type == CAEStreamInfo::STREAM_TYPE_DTS_512 ||
++                     m_info.m_type == CAEStreamInfo::STREAM_TYPE_DTS_1024 ||
++                     m_info.m_type == CAEStreamInfo::STREAM_TYPE_DTS_2048;
++  m_finalCore = m_coreOnly && !m_dtsHDMA && (m_hasSync ? plain : knownCore);
++}
++
+ CAEStreamParser::NextAC3 CAEStreamParser::NextAC3Header(const uint8_t* data, unsigned int size)
+ {
+   if (!data || !size || data[0] != 0x0b || (size > 1 && data[1] != 0x77))
+@@ -127,6 +140,31 @@ int CAEStreamParser::AddData(uint8_t* data,
+                              uint8_t** buffer,
+                              unsigned int* bufferSize)
+ {
++  // One whole, previously recognized core awaits the next header.
++  // A matching whole packet rules out an extension and can take its
++  // place without appending and moving the next packet twice.
++  if (m_repeatedCore)
++  {
++    if (!size && !m_finalCore)
++    {
++      if (bufferSize)
++        *bufferSize = 0;
++      return 0;
++    }
++    m_repeatedCore = false;
++    if (size && size == m_bufferSize && (!buffer || *buffer != data) &&
++        memcmp(m_buffer, data, 14) == 0)
++    {
++      m_finalCore = false;
++      m_fsize = size;
++      GetPacket(buffer, bufferSize);
++      memcpy(m_buffer, data, size);
++      m_bufferSize = size;
++      m_repeatedCore = true;
++      return size;
++    }
++  }
++
+   // In sync, read an E-AC-3 unit directly from the demuxer's packet. Only
+   // bytes that survive this call need to go through the accumulation buffer.
+   if (m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3 && m_hasSync && !m_bufferSize &&
+@@ -154,8 +192,11 @@ int CAEStreamParser::AddData(uint8_t* data,
+   }
+ 
+   // GetData can ask for another unit from a packet already taken in full.
+-  bool buffered = size == 0 && m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3 &&
+-                  m_bufferSize >= 8 && !m_skipBytes;
++  if (size)
++    m_finalCore = false;
++  bool buffered = size == 0 && m_bufferSize >= 8 && !m_skipBytes &&
++                  (m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3 ||
++                   (m_expectedType != CAEStreamInfo::STREAM_TYPE_NULL && AllowsDTS()));
+   if (size == 0 && !buffered)
+   {
+     if (bufferSize)
+@@ -213,7 +254,7 @@ int CAEStreamParser::AddData(uint8_t* data,
+       m_nextAC3 = size && m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3
+                       ? NextAC3Header(data, size)
+                       : m_following;
+-      if (m_needBytes > m_bufferSize &&
++      if (m_needBytes > m_bufferSize && !(m_finalCore && m_needBytes == m_bufferSize + 10) &&
+           !(m_nextAC3 == NextAC3::INDEPENDENT && m_needBytes == m_bufferSize + 8))
+         continue;
+ 
+@@ -296,6 +337,15 @@ void CAEStreamParser::GetPacket(uint8_t** buffer, unsigned int* bufferSize, cons
+       *bufferSize = size;
+   }
+ 
++  // Both complete packets have the same 14-byte core header. Retain
++  // the second one until a new header or EOF decides its extent.
++  if (m_coreOnly && m_fsize >= 14 && m_bufferSize == 2 * m_fsize &&
++      (m_info.m_type == CAEStreamInfo::STREAM_TYPE_DTS_512 ||
++       m_info.m_type == CAEStreamInfo::STREAM_TYPE_DTS_1024 ||
++       m_info.m_type == CAEStreamInfo::STREAM_TYPE_DTS_2048) &&
++      memcmp(input, input + m_fsize, 14) == 0)
++    m_repeatedCore = true;
++
+   // remove the parsed data from the buffer
+   m_bufferSize -= m_fsize;
+   if (m_bufferSize)
+@@ -659,10 +709,9 @@ unsigned int CAEStreamParser::SyncAC3(uint8_t* data, unsigned int size)
+ 
+ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
+ {
+-  if (size < 13)
++  if (size < 14)
+   {
+-    if (m_needBytes < 13)
+-      m_needBytes = 14;
++    m_needBytes = 14;
+     return 0;
+   }
+ 
+@@ -781,7 +830,8 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
+       m_fsize = m_fsize / 14 * 16;
+ 
+     // we need enough data to check for DTS-HD
+-    if (size - skip < m_fsize + 10)
++    const bool finalCore = m_finalCore && !skip && size == m_fsize;
++    if (!finalCore && size - skip < m_fsize + 10)
+     {
+       // we can assume DTS sync at this point
+       m_syncFunc = &CAEStreamParser::SyncDTS;
+@@ -792,8 +842,9 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
+     }
+ 
+     // look for DTS-HD
+-    hd_sync = (data[m_fsize] << 24) | (data[m_fsize + 1] << 16) | (data[m_fsize + 2] << 8) |
+-              data[m_fsize + 3];
++    if (!finalCore)
++      hd_sync = (data[m_fsize] << 24) | (data[m_fsize + 1] << 16) | (data[m_fsize + 2] << 8) |
++                data[m_fsize + 3];
+     if (hd_sync == DTS_PREAMBLE_HD)
+     {
+       int hd_size;
+@@ -860,9 +911,12 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
+     // While acquiring, a core frame counts only if the next frame starts where it ends. A flush
+     // can leave a core cut from its extension, and taking that for a plain DTS stream switches
+     // the output format and back again.
+-    else if (!m_hasSync && hd_sync != header)
++    else if (!finalCore && !m_hasSync && hd_sync != header)
+       continue;
+ 
++    // Track the input extent even at a variable bitrate. A core-only
++    // output still consumes the extension for packet timestamps.
++    m_info.m_frameSize = m_fsize;
+     unsigned int sampleRate = DTSSampleRates[sfreq];
+     if (!m_hasSync || skip || dataType != m_info.m_type || sampleRate != m_info.m_sampleRate ||
+         dtsBlocks != m_dtsBlocks)
+@@ -873,22 +927,23 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
+       m_dtsBlocks = dtsBlocks;
+       m_info.m_channels = DTSChannels[amode] + (lfe ? 1 : 0);
+       m_syncFunc = &CAEStreamParser::SyncDTS;
+-      m_info.m_frameSize = m_fsize;
++      m_info.m_dtsSamples = dtsBlocks << 5;
+       m_info.m_repeat = 1;
+ 
+       if (dataType == CAEStreamInfo::STREAM_TYPE_DTSHD_MA)
+       {
+         m_info.m_channels += 2; // FIXME: this needs to be read out, not sure how to do that yet
+-        m_info.m_dtsPeriod = (192000 * (8 >> 1)) * (m_dtsBlocks << 5) / m_info.m_sampleRate;
++        m_info.m_dtsPeriod =
++            CAEStreamInfo::DTSHDCarrierRate(sampleRate) * 4 * m_info.m_dtsSamples / sampleRate;
+       }
+       else if (dataType == CAEStreamInfo::STREAM_TYPE_DTSHD)
+       {
+-        m_info.m_dtsPeriod = (192000 * (2 >> 1)) * (m_dtsBlocks << 5) / m_info.m_sampleRate;
++        m_info.m_dtsPeriod =
++            CAEStreamInfo::DTSHDCarrierRate(sampleRate) * m_info.m_dtsSamples / sampleRate;
+       }
+       else
+       {
+-        m_info.m_dtsPeriod =
+-            (m_info.m_sampleRate * (2 >> 1)) * (m_dtsBlocks << 5) / m_info.m_sampleRate;
++        m_info.m_dtsPeriod = m_info.m_dtsSamples;
+       }
+ 
+       std::string type;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+index 88f08e81560baee746837e1461bc2197675fa388..ae5164f79885857862c9c7a0e8ca7c22c69dad56 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+@@ -40,7 +40,7 @@ public:
+     STREAM_TYPE_DTSHD_MA
+   };
+   DataType m_type = STREAM_TYPE_NULL;
+-  unsigned int m_sampleRate;
++  unsigned int m_sampleRate = 0;
+   unsigned int m_channels;
+   bool m_dataIsLE = true;
+   // The two sources selectable for integer downsampling. These flags
+@@ -52,9 +52,17 @@ public:
+     PCM_352 = 2
+   };
+   PcmSource m_pcmSource{PcmSource::OTHER};
++  // The duration comes from the core, including when only that core is sent.
++  uint16_t m_dtsSamples = 512;
+   unsigned int m_dtsPeriod = 0;
+   unsigned int m_repeat = 0;
+   unsigned int m_frameSize = 0;
++
++  static constexpr unsigned int DTSHDCarrierRate(unsigned int rate)
++  {
++    // A zero rate asks about the default output before a stream is known.
++    return rate && rate % 11025 == 0 ? 176400 : 192000;
++  }
+ };
+ 
+ class CAEStreamParser
+@@ -78,6 +86,8 @@ public:
+   static NextAC3 NextAC3Header(const uint8_t* data, unsigned int size);
+   void SetNextAC3(NextAC3 next) { m_following = next; }
+ 
++  //! Accept an exact final core only after the caller has ended plain DTS.
++  void FinishDTS(bool knownCore);
+   void SetCoreOnly(bool value) { m_coreOnly = value; }
+   void SetDTSHDMA(bool value) { m_dtsHDMA = value; }
+   /*!
+@@ -107,6 +117,8 @@ private:
+ 
+   CAEStreamInfo m_info;
+   bool m_coreOnly = false;
++  bool m_finalCore = false;
++  bool m_repeatedCore = false;
+   CAEStreamInfo::DataType m_expectedType = CAEStreamInfo::STREAM_TYPE_NULL;
+   NextAC3 m_following{NextAC3::UNKNOWN};
+   NextAC3 m_nextAC3{NextAC3::UNKNOWN};
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+index 59f93dc9687ea57b68dd60feb5377ea26ba4d125..c8ed7221423d55d2050c6f12cd6bf95d51f5626a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+@@ -34,8 +34,11 @@ constexpr auto TRUEHD_BUF_SIZE = 61440;
+ CDVDAudioCodecPassthrough::CDVDAudioCodecPassthrough(CProcessInfo &processInfo, CAEStreamInfo::DataType streamType) :
+   CDVDAudioCodec(processInfo)
+ {
+-  if (streamType == CAEStreamInfo::STREAM_TYPE_EAC3)
+-    m_eac3Packets.emplace();
++  m_isDTS = streamType == CAEStreamInfo::STREAM_TYPE_DTSHD_CORE ||
++            streamType == CAEStreamInfo::STREAM_TYPE_DTSHD ||
++            streamType == CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
++  if (streamType == CAEStreamInfo::STREAM_TYPE_EAC3 || m_isDTS)
++    m_packetTimes.emplace();
+   m_format.m_streamInfo.m_type = streamType;
+   m_deviceIsRAW = processInfo.WantsRawPassthrough();
+ 
+@@ -55,6 +58,9 @@ CDVDAudioCodecPassthrough::~CDVDAudioCodecPassthrough(void)
+ 
+ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options)
+ {
++  m_knownDTSCore = hints.codec == AV_CODEC_ID_DTS &&
++                   (hints.profile == AV_PROFILE_DTS || hints.profile == AV_PROFILE_DTS_ES ||
++                    hints.profile == AV_PROFILE_DTS_96_24);
+   m_parser.SetCoreOnly(false);
+   m_parser.SetDTSHDMA(m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA);
+   // After a seek, TrueHD data can contain bytes that pass as an E-AC3 header.
+@@ -105,8 +111,9 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
+   m_nextPts = DVD_NOPTS_VALUE;
+   m_trueHDTimes.Reset();
+   m_parsedBytes = 0;
+-  if (m_eac3Packets)
+-    m_eac3Packets->clear();
++  m_dtsEnded = false;
++  if (m_packetTimes)
++    m_packetTimes->clear();
+   m_trueHDPts = DVD_NOPTS_VALUE;
+   m_eac3Burst.Reset();
+   return true;
+@@ -131,7 +138,7 @@ void CDVDAudioCodecPassthrough::Dispose()
+ 
+ void CDVDAudioCodecPassthrough::SetNextPacket(const DemuxPacket* next)
+ {
+-  if (m_eac3Packets && !m_backlogSize)
++  if (m_packetTimes && !m_isDTS && !m_backlogSize)
+     m_parser.SetNextAC3(next && next->iSize > 0
+                            ? CAEStreamParser::NextAC3Header(next->pData, next->iSize)
+                            : CAEStreamParser::NextAC3::UNKNOWN);
+@@ -139,7 +146,9 @@ void CDVDAudioCodecPassthrough::SetNextPacket(const DemuxPacket* next)
+ 
+ void CDVDAudioCodecPassthrough::EndOfStream()
+ {
+-  if (m_eac3Packets)
++  if (m_isDTS)
++    m_dtsEnded = true;
++  else if (m_packetTimes)
+     m_parser.SetNextAC3(CAEStreamParser::NextAC3::INDEPENDENT);
+ }
+ 
+@@ -147,7 +156,7 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+ {
+   // A priority message may have interrupted GetData. Ask the player to
+   // retry after draining the old packet instead of overwriting its output.
+-  if (m_eac3Packets && packet.pData && (m_dataSize || m_backlogSize))
++  if (m_packetTimes && packet.pData && (m_dataSize || m_backlogSize))
+     return false;
+ 
+   if (m_backlogSize)
+@@ -171,11 +180,12 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+                                        ? std::optional<double>(packet.pts / DVD_TIME_BASE)
+                                        : std::nullopt);
+ 
+-  if (m_eac3Packets && pData && iSize > 0)
++  if (m_packetTimes && pData && iSize > 0)
+   {
++    m_dtsEnded = false;
+     // A partial header can belong to the next unit while the previous
+     // one is still buffered. Keep the packet containing each start.
+-    auto& packets = *m_eac3Packets;
++    auto& packets = *m_packetTimes;
+     const uint64_t oldest = m_parsedBytes - m_parser.GetBufferSize();
+     const PacketTime stamp{m_parsedBytes + m_backlogSize, packet.pts};
+     while (packets.size() > 1 && packets[1].start <= oldest)
+@@ -229,8 +239,11 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+     m_backlogSize += iSize;
+   }
+ 
+-  if (m_eac3Packets && !pData && !m_dataSize && !m_backlogSize && m_parser.GetBufferSize() >= 8)
++  if (m_packetTimes && !pData && !m_dataSize && !m_backlogSize && m_parser.GetBufferSize() >= 8)
+   {
++    // The remaining bytes of a large packet must precede the end marker.
++    if (m_dtsEnded)
++      m_parser.FinishDTS(m_knownDTSCore);
+     m_dataSize = m_bufferSize;
+     m_parser.AddData(nullptr, 0, &m_buffer, &m_dataSize);
+     m_bufferSize = std::max(m_bufferSize, m_dataSize);
+@@ -239,10 +252,13 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+   if (!m_dataSize)
+     return true;
+ 
+-  if (m_eac3Packets)
++  if (m_packetTimes)
+   {
+-    const uint64_t start = m_parsedBytes - m_parser.GetBufferSize() - m_dataSize;
+-    auto& packets = *m_eac3Packets;
++    const auto& info = m_parser.GetStreamInfo();
++    const unsigned int consumed =
++        info.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_CORE ? info.m_frameSize : m_dataSize;
++    const uint64_t start = m_parsedBytes - m_parser.GetBufferSize() - consumed;
++    auto& packets = *m_packetTimes;
+     while (packets.size() > 1 && packets[1].start <= start)
+       packets.pop_front();
+     m_currentPts = DVD_NOPTS_VALUE;
+@@ -256,6 +272,8 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+ 
+   m_format.m_dataFormat = AE_FMT_RAW;
+   m_format.m_streamInfo = m_parser.GetStreamInfo();
++  if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_CORE)
++    m_format.m_streamInfo.m_frameSize = m_dataSize;
+   m_format.m_sampleRate = m_parser.GetSampleRate();
+   m_format.m_frameSize = 1;
+   CAEChannelInfo layout;
+@@ -506,10 +524,10 @@ int CDVDAudioCodecPassthrough::GetData(uint8_t** dst)
+   {
+     const auto held = m_parser.GetBufferSize();
+     const auto backlog = m_backlogSize;
+-    if (m_eac3Packets && !backlog && held < 8)
++    if (m_packetTimes && !backlog && held < 8)
+       break;
+     AddData(DemuxPacket());
+-    if (!m_eac3Packets || (m_backlogSize >= backlog && m_parser.GetBufferSize() >= held))
++    if (!m_packetTimes || (m_backlogSize >= backlog && m_parser.GetBufferSize() >= held))
+       break;
+   }
+ 
+@@ -537,8 +555,9 @@ void CDVDAudioCodecPassthrough::Reset()
+   // from before it and with the time of what comes after it
+   m_trueHDTimes.Reset();
+   m_parsedBytes = 0;
+-  if (m_eac3Packets)
+-    m_eac3Packets->clear();
++  m_dtsEnded = false;
++  if (m_packetTimes)
++    m_packetTimes->clear();
+   m_trueHDPts = DVD_NOPTS_VALUE;
+   if (m_packerMAT)
+     m_packerMAT->Reset();
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+index 72622c19cc4a85e598ea725a03baac3b2f8c9fdd..63ee5feef6e4bd506263b051fb8f3d5de29ab13a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+@@ -62,8 +62,11 @@ private:
+     uint64_t start;
+     double pts;
+   };
+-  //! Engaged only for E-AC-3. No history outside the unconsumed input.
+-  std::optional<std::deque<PacketTime>> m_eac3Packets;
++  //! E-AC-3 and DTS can span packets. Keep only unconsumed input times.
++  std::optional<std::deque<PacketTime>> m_packetTimes;
++  bool m_isDTS{false};
++  bool m_knownDTSCore{false};
++  bool m_dtsEnded{false};
+   uint8_t* m_buffer = nullptr;
+   unsigned int m_bufferSize = 0;
+   unsigned int m_dataSize = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 6286a1a19896d3c4b01627118709ab2cf8a637a5..d17e35f73042f90377031f37da3914469af6e0f7 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -667,7 +667,8 @@ void CVideoPlayerAudio::Process()
+     else if (pMsg->IsType(CDVDMsg::GENERAL_EOF))
+     {
+       CLog::Log(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_EOF");
+-      if (eac3)
++      if (eac3 || (m_pAudioCodec && m_streaminfo.codec == AV_CODEC_ID_DTS &&
++                   m_pAudioCodec->NeedPassthrough()))
+       {
+         m_pAudioCodec->EndOfStream();
+         onlyPrioMsgs = true;

@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 09:04:30 +0000
+Subject: [PATCH] [GUI] Reset folder selections when loading profile settings
+
+A built-in window can outlive the library it displayed. Paths and
+database IDs can match across profiles, and the old row can still be
+present when the next profile opens the same folder.
+
+Clear the history and any pending return to a share on window reset.
+Only save rows from a listing loaded for the current profile. Ignore
+updates from a video dialog or a refresh that crossed that reset.
+---
+ xbmc/video/windows/GUIWindowVideoBase.cpp |  8 ++++++--
+ xbmc/windows/GUIMediaWindow.cpp           | 13 +++++++++++++
+ xbmc/windows/GUIMediaWindow.h             |  3 +++
+ 3 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index 1575765a03cb12d55ae1a4aca27dd40fec8e1a14..f87ee64fa2937092f6faed423c474bf7aeb97a64 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -621,6 +621,7 @@ bool CGUIWindowVideoBase::ShowInfoAndRefresh(const CFileItemPtr& item,
+   const std::optional<CVideoInfoTag> listedDetails{
+       item->HasVideoInfoTag() ? std::make_optional(*item->GetVideoInfoTag()) : std::nullopt};
+   std::shared_ptr<CFileItem> updatedItem;
++  const auto profileGeneration = m_profileGeneration;
+   const ShowInfoResult result{ShowInfo(item, info, updatedItem)};
+   switch (result)
+   {
+@@ -634,6 +635,9 @@ bool CGUIWindowVideoBase::ShowInfoAndRefresh(const CFileItemPtr& item,
+     case RESULT_OK_ART_UPDATED:
+     case RESULT_OK_INFO_REFRESHED:
+     {
++      if (m_profileGeneration != profileGeneration)
++        return true;
++
+       // Test IsActive() since we can be called from other windows (music, home) we need this check
+       if (IsActive() && (result == RESULT_OK_UPDATED ||
+                          !UpdateMovieListItem(listItemPath, originalFile, *updatedItem,
+@@ -641,8 +645,8 @@ bool CGUIWindowVideoBase::ShowInfoAndRefresh(const CFileItemPtr& item,
+                                               listedDetails ? &*listedDetails : nullptr)))
+       {
+         const int selectedItem{m_viewControl.GetSelectedItem()};
+-        Refresh(true);
+-        m_viewControl.SetSelectedItem(selectedItem);
++        if (Refresh(true) && m_profileGeneration == profileGeneration && IsActive())
++          m_viewControl.SetSelectedItem(selectedItem);
+       }
+       return true;
+     }
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index 3bd570b260f3d24db97bfccbdd660f1afda98437..a5ccbbc194ea572ee14609cea6f8c3c015ea93f1 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -480,6 +480,11 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
+       if (message.GetParam1() == GUI_MSG_WINDOW_RESET)
+       {
+         m_vecItems->SetPath("?");
++        // Built-in windows survive a profile change. The new library can
++        // reuse the same paths and database IDs with different items.
++        ++m_profileGeneration;
++        m_history = {};
++        m_videoShare.reset();
+         m_libraryFilterNodePath.clear();
+         m_libraryFilterDbPath.clear();
+         return true;
+@@ -1059,6 +1064,7 @@ bool CGUIMediaWindow::Update(const std::string &strDirectory, bool updateFilterP
+   if (m_videoShare && (!m_videoShare->items || path != m_videoShare->path))
+     m_videoShare.reset();
+ 
++  const auto profileGeneration = m_profileGeneration;
+   // stores the selected item in history
+   SaveSelectedItemInHistory();
+ 
+@@ -1190,6 +1196,10 @@ bool CGUIMediaWindow::Update(const std::string &strDirectory, bool updateFilterP
+   OnFilterItems(GetProperty("filter").asString());
+   UpdateButtons();
+ 
++  // Only a list loaded by this profile can supply its next saved selection.
++  if (profileGeneration == m_profileGeneration)
++    m_itemsProfile = profileGeneration;
++
+   // Restore selected item from history
+   RestoreSelectedItemFromHistory();
+ 
+@@ -1575,6 +1585,9 @@ bool CGUIMediaWindow::GoParentFolder()
+ 
+ void CGUIMediaWindow::SaveSelectedItemInHistory()
+ {
++  if (m_itemsProfile != m_profileGeneration)
++    return;
++
+   int iItem = m_viewControl.GetSelectedItem();
+   std::string strSelectedItem;
+   if (iItem >= 0 && iItem < m_vecItems->Size())
+diff --git a/xbmc/windows/GUIMediaWindow.h b/xbmc/windows/GUIMediaWindow.h
+index cc8996fce0b3198da4b2ac3e079638d38c263215..4b3753c16dca1ef97f92402bdd419f93a7bf33fa 100644
+--- a/xbmc/windows/GUIMediaWindow.h
++++ b/xbmc/windows/GUIMediaWindow.h
+@@ -188,6 +188,9 @@ protected:
+   CFileItemList* m_vecItems;
+   CFileItemList* m_unfilteredItems;        ///< \brief items prior to filtering using FilterItems()
+   CDirectoryHistory m_history;
++  // A modal dialog or a directory lookup can process a profile reset.
++  unsigned int m_profileGeneration{0};
++  unsigned int m_itemsProfile{0};
+   std::unique_ptr<CGUIViewState> m_guiState;
+   std::atomic_bool m_vecItemsUpdating = {false};
+   class CUpdateGuard

@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:18:23 +0000
+Subject: [PATCH] [Music] Validate cue indexes before converting frames to
+ offsets
+
+Read the three fields of INDEX 01 in full and reject positions that
+cannot fit in a track offset. Keep whole frames until the final division
+so that every valid boundary retains its millisecond position.
+
+Accept tabs and extra spaces between fields. Clear incomplete tracks
+on a broken index so they cannot be reused after a failed parse.
+---
+ xbmc/CueDocument.cpp          | 80 +++++++++++++++++++++--------------
+ xbmc/CueDocument.h            |  3 +-
+ xbmc/test/TestCueDocument.cpp | 80 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 130 insertions(+), 33 deletions(-)
+
+diff --git a/xbmc/CueDocument.cpp b/xbmc/CueDocument.cpp
+index db4df01ea54413a91dc8b84684f324ac86c40549..b252bfc90a7c34cd36efb44d313ab38094635ec0 100644
+--- a/xbmc/CueDocument.cpp
++++ b/xbmc/CueDocument.cpp
+@@ -57,7 +57,10 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <charconv>
++#include <cstdint>
+ #include <cstdlib>
++#include <limits>
+ #include <ranges>
+ #include <set>
+ 
+@@ -211,7 +214,7 @@ void CCueDocument::AppendSongs(std::vector<CSong>& songs, const std::string* med
+         aSong.iStartOffset = track.iStartTime;
+         aSong.iEndOffset = track.iEndTime;
+         if (aSong.iEndOffset)
+-          // Convert offset in frames (75 per second) to duration in whole seconds with rounding
++          // Round the millisecond interval to whole seconds for display.
+           aSong.iDuration =
+               CUtil::ConvertMilliSecsToSecsIntRounded(aSong.iEndOffset - aSong.iStartOffset);
+         else
+@@ -282,26 +285,33 @@ bool CCueDocument::Parse(CueReader& reader, const std::string& strFile)
+   std::string strLine;
+   std::string strCurrentFile = "";
+   bool bCurrentFileChanged = false;
+-  int time;
+   int totalTracks = -1;
+   int numberFiles = -1;
+ 
+   // Run through the .CUE file and extract the tracks...
+   while (reader.ReadLine(strLine))
+   {
+-    if (StringUtils::StartsWithNoCase(strLine, "INDEX 01"))
++    constexpr std::string_view keyword = "INDEX";
++    if (StringUtils::StartsWithNoCase(strLine, keyword))
+     {
++      // Only INDEX 01 separates tracks. Skip pregaps and later subindexes.
++      const size_t number = strLine.find_first_not_of(" \t", keyword.size());
++      if (number == keyword.size() || number == std::string::npos ||
++          strLine.compare(number, 2, "01") != 0)
++        continue;
++
+       if (bCurrentFileChanged)
+       {
+         CLog::Log(LOGERROR, "Track split over multiple files, unsupported.");
++        Clear();
+         return false;
+       }
+ 
+-      // find the end of the number section
+-      time = ExtractTimeFromIndex(strLine);
+-      if (time == -1)
+-      { // Error!
+-        CLog::Log(LOGERROR, "Mangled Time in INDEX 0x tag in CUE file!");
++      const int time = ExtractTimeFromIndex(std::string_view{strLine}.substr(number + 2));
++      if (time < 0)
++      {
++        CLog::Log(LOGERROR, "Invalid INDEX 01 time in CUE file.");
++        Clear();
+         return false;
+       }
+       if (totalTracks > 0 && m_tracks[totalTracks - 1].strFile == strCurrentFile) // Set the end time of the last track
+@@ -414,35 +424,41 @@ std::string CCueDocument::ExtractInfo(const std::string &line)
+   return text;
+ }
+ 
+-////////////////////////////////////////////////////////////////////////////////////
+-// Function: ExtractTimeFromIndex()
+-// Extracts the time information from the index string index, returning it as a value in
+-// milliseconds.
+-// Assumed format is:
+-// MM:SS:FF where MM is minutes, SS seconds, and FF frames (75 frames in a second)
+-////////////////////////////////////////////////////////////////////////////////////
+-int CCueDocument::ExtractTimeFromIndex(const std::string &index)
++int CCueDocument::ExtractTimeFromIndex(std::string_view index)
+ {
+-  // Get rid of the index number and any whitespace
+-  std::string numberTime = index.substr(5);
+-  StringUtils::TrimLeft(numberTime);
+-  while (!numberTime.empty())
++  // INDEX 01 must be separated from its MM:SS:FF time.
++  const size_t start = index.find_first_not_of(" \t");
++  if (start == 0 || start == std::string_view::npos)
++    return -1;
++
++  const char* current = index.data() + start;
++  const char* const end = index.data() + index.size();
++  const auto readField = [&current, end](uint32_t& value)
+   {
+-    if (!StringUtils::isasciidigit(numberTime[0]))
+-      break;
+-    numberTime.erase(0, 1);
+-  }
+-  StringUtils::TrimLeft(numberTime);
+-  // split the resulting string
+-  std::vector<std::string> time = StringUtils::Split(numberTime, ":");
+-  if (time.size() != 3)
++    const auto [next, error] = std::from_chars(current, end, value);
++    if (error != std::errc{} || next == end || *next != ':')
++      return false;
++
++    current = next + 1;
++    return true;
++  };
++
++  uint32_t minutes{}, seconds{}, frames{};
++  if (!readField(minutes) || !readField(seconds) || seconds >= 60)
+     return -1;
+ 
+-  int mins = atoi(time[0].c_str());
+-  int secs = atoi(time[1].c_str());
+-  int frames = atoi(time[2].c_str());
++  constexpr uint32_t framesPerSecond = 75;
++  const auto [last, error] = std::from_chars(current, end, frames);
++  if (error != std::errc{} || last != end || frames >= framesPerSecond)
++    return -1;
++
++  // Count whole CUE frames first. Keep the existing truncation at the millisecond boundary.
++  const int64_t totalFrames = (int64_t{minutes} * 60 + seconds) * framesPerSecond + frames;
++  const int64_t milliseconds = totalFrames * 1000 / framesPerSecond;
++  if (milliseconds > std::numeric_limits<int>::max())
++    return -1;
+ 
+-  return CUtil::ConvertSecsToMilliSecs(mins*60 + secs) + frames * 1000 / 75;
++  return static_cast<int>(milliseconds);
+ }
+ 
+ ////////////////////////////////////////////////////////////////////////////////////
+diff --git a/xbmc/CueDocument.h b/xbmc/CueDocument.h
+index efe7a063461cd340295d3900076fb88b91027da6..9f2e5dee29ddc782c60ae889cd44ca31d2058a2e 100644
+--- a/xbmc/CueDocument.h
++++ b/xbmc/CueDocument.h
+@@ -11,6 +11,7 @@
+ #include "music/tags/ReplayGain.h"
+ 
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ class CFileItem;
+@@ -68,7 +69,7 @@ private:
+   Tracks m_tracks;
+ 
+   std::string ExtractInfo(const std::string &line);
+-  int ExtractTimeFromIndex(const std::string &index);
++  static int ExtractTimeFromIndex(std::string_view index);
+   int ExtractNumericInfo(const std::string &info);
+   bool ResolvePath(std::string &strPath, const std::string &strBase);
+ };
+diff --git a/xbmc/test/TestCueDocument.cpp b/xbmc/test/TestCueDocument.cpp
+index 8f93cfffdf2e2bd9640f326c85861502957d73c3..e14d3ab21dad6580d55cd9f28a44074c8b3370d7 100644
+--- a/xbmc/test/TestCueDocument.cpp
++++ b/xbmc/test/TestCueDocument.cpp
+@@ -9,10 +9,12 @@
+ #include "CueDocument.h"
+ #include "FileItem.h"
+ #include "FileItemList.h"
++#include "music/Song.h"
+ #include "music/tags/MusicInfoTag.h"
+ 
+ #include <array>
+ #include <string>
++#include <vector>
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -159,3 +161,81 @@ TEST(TestCueDocument, ForgetFileLayoutWhenReusingDocument)
+   EXPECT_FALSE(doc.ParseTag(""));
+   EXPECT_FALSE(doc.IsOneFilePerTrack());
+ }
++
++TEST(TestCueDocument, KeepIndexBoundariesInMilliseconds)
++{
++  CCueDocument doc;
++  ASSERT_TRUE(doc.ParseTag("FILE \"album.flac\" WAVE\r\n"
++                           "  TRACK 01 AUDIO\r\n"
++                           "    INDEX 01 00:00:00\r\n"
++                           "  TRACK 02 AUDIO\r\n"
++                           "    INDEX 00 00:00:00\r\n"
++                           "    index\t01  0:0:1\r\n"
++                           "    INDEX 02 00:00:02\r\n"
++                           "  TRACK 03 AUDIO\r\n"
++                           "    INDEX  01\t00:59:74  \r\n"
++                           "  TRACK 04 AUDIO\r\n"
++                           "    INDEX 01 01:00:00\r\n"
++                           "  TRACK 05 AUDIO\r\n"
++                           "    INDEX 01 35791:23:48"));
++
++  std::vector<CSong> songs;
++  doc.GetSongs(songs);
++  // 35791:23:48 is the last whole frame that fits in a signed 32-bit millisecond offset.
++  constexpr std::array boundaries{0, 13, 59986, 60000, 2147483640, 0};
++  ASSERT_EQ(songs.size(), boundaries.size() - 1);
++  for (size_t i = 0; i < songs.size(); ++i)
++  {
++    EXPECT_EQ(songs[i].iStartOffset, boundaries[i]);
++    EXPECT_EQ(songs[i].iEndOffset, boundaries[i + 1]);
++  }
++}
++
++TEST(TestCueDocument, RejectInvalidIndexWithoutLeavingPartialTracks)
++{
++  const std::string prefix = "FILE \"album.flac\" WAVE\n"
++                             "  TRACK 01 AUDIO\n"
++                             "    INDEX 01 00:00:00\n"
++                             "  TRACK 02 AUDIO\n"
++                             "    INDEX 01";
++  CCueDocument doc;
++  for (const auto* suffix : {"", "0 00:01:00", " 01:00", " :01:00", " 01::00", " 01:00:",
++                             " -1:00:00", " 00:-1:00", " 00:00:-1", " 1x:00:00", " 00:1x:00",
++                             " 00:00:1x", " 00:60:00", " 00:00:75", " 35791:23:49",
++                             " 4294967296:00:00", " 00:4294967296:00", " 00:00:4294967296"})
++  {
++    SCOPED_TRACE(suffix);
++    EXPECT_FALSE(doc.ParseTag(prefix + suffix));
++    EXPECT_FALSE(doc.IsLoaded());
++  }
++
++  ASSERT_TRUE(doc.ParseTag(prefix + " 00:00:02"));
++  std::vector<CSong> songs;
++  doc.GetSongs(songs);
++  ASSERT_EQ(songs.size(), 2U);
++  EXPECT_EQ(songs[0].iEndOffset, 26);
++  EXPECT_EQ(songs[1].iStartOffset, 26);
++}
++
++TEST(TestCueDocument, DoNotCloseATrackWithAnIndexFromAnotherFile)
++{
++  CCueDocument doc;
++  ASSERT_TRUE(doc.ParseTag(R"(FILE "a.flac" WAVE
++  TRACK 01 AUDIO
++    INDEX 01 00:01:00
++FILE "b.flac" WAVE
++  TRACK 02 AUDIO
++    INDEX 00 00:00:00
++    INDEX 01 00:00:01
++FILE "c.flac" WAVE
++  TRACK 03 AUDIO)"));
++
++  std::vector<CSong> songs;
++  doc.GetSongs(songs);
++  ASSERT_EQ(songs.size(), 3U);
++  EXPECT_EQ(songs[0].iStartOffset, 1000);
++  EXPECT_EQ(songs[1].iStartOffset, 13);
++  EXPECT_EQ(songs[2].iStartOffset, 0);
++  for (const auto& song : songs)
++    EXPECT_EQ(song.iEndOffset, 0);
++}

@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:19:59 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Check the actual pages and tabs before
+ using a panel
+
+A string in a hidden group or an unrelated label does not make a page
+usable. Inspect the resolved controls and read the temperature labels
+without copying and lowercasing the entire window XML.
+---
+ xbmc/dialogs/GUIDialogHadesPlayerInfo.cpp   |  13 +-
+ xbmc/dialogs/GUIDialogHadesPlayerInfo.h     |   2 +-
+ xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp | 166 ++++++++++++++++++--
+ xbmc/dialogs/GUIDialogPlayerProcessInfo.h   |  10 +-
+ 4 files changed, 161 insertions(+), 30 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogHadesPlayerInfo.cpp b/xbmc/dialogs/GUIDialogHadesPlayerInfo.cpp
+index 0e6f49342494078b7bebf315b129e3d2d1466a5b..48437f6006f969e76e31f21da21fab97b79e8554 100644
+--- a/xbmc/dialogs/GUIDialogHadesPlayerInfo.cpp
++++ b/xbmc/dialogs/GUIDialogHadesPlayerInfo.cpp
+@@ -54,15 +54,12 @@ bool CGUIDialogHadesPlayerInfo::LoadXML(const std::string& strPath, const std::s
+   return CGUIDialog::LoadXML(path, path);
+ }
+ 
+-void CGUIDialogHadesPlayerInfo::OnWindowLoaded()
++bool CGUIDialogHadesPlayerInfo::Load(TiXmlElement* root)
+ {
+-  CGUIDialog::OnWindowLoaded();
+-  if (m_windowXMLRootElement)
+-  {
+-    TiXmlPrinter printer;
+-    m_windowXMLRootElement->Accept(&printer);
+-    CGUIDialogPlayerProcessInfo::ReadTemperaturesAhead(printer.CStr());
+-  }
++  if (!CGUIDialog::Load(root))
++    return false;
++  CGUIDialogPlayerProcessInfo::ReadTemperaturesAhead(*root);
++  return true;
+ }
+ 
+ bool CGUIDialogHadesPlayerInfo::ProcessDue(unsigned int currentTime)
+diff --git a/xbmc/dialogs/GUIDialogHadesPlayerInfo.h b/xbmc/dialogs/GUIDialogHadesPlayerInfo.h
+index 84cad18abb7a8474bada50c72f9fa54987f9edad..56fd92fea4b9f6d4bbb885bdc8471892df92b16d 100644
+--- a/xbmc/dialogs/GUIDialogHadesPlayerInfo.h
++++ b/xbmc/dialogs/GUIDialogHadesPlayerInfo.h
+@@ -39,7 +39,7 @@ public:
+ protected:
+   bool LoadXML(const std::string& strPath, const std::string& strLowerPath) override;
+   //! its temperatures read ahead (CGUIDialogPlayerProcessInfo::ReadTemperaturesAhead())
+-  void OnWindowLoaded() override;
++  bool Load(TiXmlElement* root) override;
+   //! Hades: at most four times a second while nothing is asked of it and nothing of it moves
+   //! (CPlayerInfoRefresh)
+   bool ProcessDue(unsigned int currentTime) override;
+diff --git a/xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp b/xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp
+index 332fa085f8a09d93fe8118104d2dbb8b4eed2669..7feb6eabd55adf328f3d304ceeead1f848d0f054 100644
+--- a/xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp
++++ b/xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp
+@@ -32,6 +32,7 @@
+ #include "utils/log.h"
+ 
+ #include <array>
++#include <string_view>
+ 
+ namespace
+ {
+@@ -101,32 +102,167 @@ void CGUIDialogPlayerProcessInfo::AllocResources(bool forceLoad /* = false */)
+   CGUIDialog::AllocResources(forceLoad);
+ }
+ 
+-void CGUIDialogPlayerProcessInfo::OnWindowLoaded()
++namespace
+ {
+-  CGUIDialog::OnWindowLoaded();
+-  // Hades: whether the skin's dialog shows the player information of Hades, which is read from the
+-  // properties hades.* of the Home window (Estuary's, through Window(Home).Property(hades.…))
+-  m_showsHades = false;
+-  if (m_windowXMLRootElement)
++std::string_view ElementText(const TiXmlElement& control, const char* tag)
++{
++  const auto* element = control.FirstChildElement(tag);
++  const char* text = element ? element->GetText() : nullptr;
++  return text ? text : "";
++}
++
++bool AlwaysOff(const TiXmlElement& control, const char* tag)
++{
++  for (auto* v = control.FirstChildElement(tag); v; v = v->NextSiblingElement(tag))
++  {
++    const char* text = v->GetText();
++    if (text && (StringUtils::EqualsNoCase(text, "false") || std::string_view{text} == "0"))
++      return true;
++  }
++  return false;
++}
++
++// Older copies of Estuary and of the standalone panel use different Home
++// properties. Look for both pages and the tabs that select them in one layout.
++// An isolated label, a comment or a hidden group cannot provide a page.
++struct PlayerInfoPage
++{
++  std::string_view condition;
++  std::string_view focus;
++  std::string_view content;
++  bool hasTab{false};
++  bool hasContent{false};
++
++  bool Available() const { return hasTab && hasContent; }
++};
++
++using PlayerInfoPages = std::array<PlayerInfoPage, 4>;
++
++void FindPlayerInfoPages(const TiXmlElement& parent, PlayerInfoPages& pages,
++                         PlayerInfoPage* page = nullptr)
++{
++  for (auto* c = parent.FirstChildElement("control"); c; c = c->NextSiblingElement("control"))
+   {
+-    TiXmlPrinter printer;
+-    m_windowXMLRootElement->Accept(&printer);
+-    m_showsHades = std::string_view(printer.CStr()).find("Property(hades.") != std::string_view::npos;
+-    ReadTemperaturesAhead(printer.CStr());
++    const char* type = c->Attribute("type");
++    if (!type)
++      continue;
++    const std::string_view kind{type};
++    if (kind == "group" || kind == "grouplist")
++    {
++      if (AlwaysOff(*c, "visible"))
++        continue;
++      const auto condition = ElementText(*c, "visible");
++      auto* childPage = page;
++      for (auto& p : pages)
++      {
++        if (condition == p.condition)
++          childPage = &p;
++      }
++      FindPlayerInfoPages(*c, pages, childPage);
++    }
++    else if (kind == "togglebutton" && !AlwaysOff(*c, "visible") && !AlwaysOff(*c, "enable"))
++    {
++      const auto focus = ElementText(*c, "onfocus");
++      for (auto& p : pages)
++        p.hasTab |= focus == p.focus;
++    }
++    else if (page && !page->hasContent && kind == "label" && !AlwaysOff(*c, "visible"))
++    {
++      if (ElementText(*c, "label").find(page->content) != std::string_view::npos ||
++          ElementText(*c, "visible").find(page->content) != std::string_view::npos)
++        page->hasContent = true;
++    }
+   }
+ }
+ 
+-void CGUIDialogPlayerProcessInfo::ReadTemperaturesAhead(std::string_view xml)
++bool ShowsHadesPlayerInfo(const TiXmlElement& window)
++{
++  if (const char* mode = window.Attribute("hadesplayerinfo"))
++    return StringUtils::EqualsNoCase(mode, "full");
++
++  const auto* controls = window.FirstChildElement("controls");
++  if (!controls)
++    return false;
++
++  PlayerInfoPages pages{{
++      {"String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5556)",
++       "SetProperty(PlayerInfoDialogFocus,5556,Home)", "Window(Home).Property(hades.video.size)"},
++      {"String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5555)",
++       "SetProperty(PlayerInfoDialogFocus,5555,Home)", "Window(Home).Property(hades.dv.lvhead)"},
++      {"String.IsEqual(Window(Home).Property(HadesPlayerInfoPage),5556)",
++       "SetProperty(HadesPlayerInfoPage,5556,Home)", "Window(Home).Property(hades.video.size)"},
++      {"String.IsEqual(Window(Home).Property(HadesPlayerInfoPage),5555)",
++       "SetProperty(HadesPlayerInfoPage,5555,Home)", "Window(Home).Property(hades.dv.lvhead)"},
++  }};
++  FindPlayerInfoPages(*controls, pages);
++  return (pages[0].Available() && pages[1].Available()) ||
++         (pages[2].Available() && pages[3].Available());
++}
++
++// Read the labels directly. Serializing and lowercasing a whole window used
++// several copies of its XML and missed labels supplied by includes.
++class TemperatureLabels final : public TiXmlVisitor
++{
++public:
++  bool VisitEnter(const TiXmlElement&, const TiXmlAttribute* attribute) override
++  {
++    for (; attribute && !(cpu && gpu); attribute = attribute->Next())
++      Check(attribute->ValueStr());
++    return !(cpu && gpu);
++  }
++
++  bool Visit(const TiXmlText& text) override
++  {
++    Check(text.ValueStr());
++    return !(cpu && gpu);
++  }
++
++  bool cpu{false};
++  bool gpu{false};
++
++private:
++  void Check(std::string_view value)
++  {
++    constexpr std::string_view CPU = "System.CPUTemperature";
++    constexpr std::string_view GPU = "System.GPUTemperature";
++    static_assert(CPU.size() == GPU.size());
++    while (value.size() >= CPU.size() && !(cpu && gpu))
++    {
++      const auto pos = value.find_first_of("Ss");
++      if (pos == std::string_view::npos)
++        break;
++      const auto label = value.substr(pos, CPU.size());
++      cpu |= StringUtils::EqualsNoCase(label, CPU);
++      gpu |= StringUtils::EqualsNoCase(label, GPU);
++      value.remove_prefix(pos + 1);
++    }
++  }
++};
++} // namespace
++
++bool CGUIDialogPlayerProcessInfo::Load(TiXmlElement* root)
++{
++  // Prepare() has resolved the skin's includes on this copy. The cached XML
++  // still has their names. Re-evaluate when an include condition changes.
++  m_showsHades = false;
++  if (!CGUIDialog::Load(root))
++    return false;
++  m_showsHades = ShowsHadesPlayerInfo(*root);
++  ReadTemperaturesAhead(*root);
++  return true;
++}
++
++void CGUIDialogPlayerProcessInfo::ReadTemperaturesAhead(const TiXmlElement& root)
+ {
+   auto* gui = CServiceBroker::GetGUI();
+   if (!gui)
+     return;
+-  // (info labels are written in any case)
+-  const std::string lower = StringUtils::ToLower(std::string(xml));
++  TemperatureLabels labels;
++  root.Accept(&labels);
+   auto& infoManager = gui->GetInfoManager();
+-  if (lower.find("system.cputemperature") != std::string::npos)
++  if (labels.cpu)
+     infoManager.GetLabel(SYSTEM_CPU_TEMPERATURE, INFO::DEFAULT_CONTEXT);
+-  if (lower.find("system.gputemperature") != std::string::npos)
++  if (labels.gpu)
+     infoManager.GetLabel(SYSTEM_GPU_TEMPERATURE, INFO::DEFAULT_CONTEXT);
+ }
+ 
+diff --git a/xbmc/dialogs/GUIDialogPlayerProcessInfo.h b/xbmc/dialogs/GUIDialogPlayerProcessInfo.h
+index 1f4266b1b54b29b1d60c713e63b289a085da2eb3..31c4a1fc6c2e51b5b7714b4a11365b9927fe4eb7 100644
+--- a/xbmc/dialogs/GUIDialogPlayerProcessInfo.h
++++ b/xbmc/dialogs/GUIDialogPlayerProcessInfo.h
+@@ -11,8 +11,6 @@
+ #include "PlayerInfoRefresh.h"
+ #include "guilib/GUIDialog.h"
+ 
+-#include <string_view>
+-
+ class CGUIDialogPlayerProcessInfo : public CGUIDialog
+ {
+ public:
+@@ -25,10 +23,10 @@ public:
+   //! DialogPlayerProcessInfo.xml otherwise; a change of the file loads it again
+   void AllocResources(bool forceLoad = false) override;
+ 
+-  //! Hades: the temperatures that the skin file \a xml of a dialog shows (System.CPUTemperature,
+-  //! System.GPUTemperature) asked for once, so that they are read in the background while it loads
++  //! Hades: request System.CPUTemperature and System.GPUTemperature where used after resolving
++  //! includes, so that they are read in the background while the dialog loads
+   //! (ahead, in the idle menus: CWindowPreload) and its first open over a video shows them at once
+-  static void ReadTemperaturesAhead(std::string_view xml);
++  static void ReadTemperaturesAhead(const TiXmlElement& root);
+ 
+   //! Hades: whether something of a group, shown, moves by itself (a text that scrolls, a fade label,
+   //! a text box that scrolls its lines, a multi-image), so that the panel is processed in every frame
+@@ -39,7 +37,7 @@ public:
+   static bool Animates(const CGUIControlGroup& group);
+ 
+ protected:
+-  void OnWindowLoaded() override;
++  bool Load(TiXmlElement* root) override;
+   //! Hades: at most four times a second while nothing is asked of it and nothing of it moves
+   //! (CPlayerInfoRefresh)
+   bool ProcessDue(unsigned int currentTime) override;

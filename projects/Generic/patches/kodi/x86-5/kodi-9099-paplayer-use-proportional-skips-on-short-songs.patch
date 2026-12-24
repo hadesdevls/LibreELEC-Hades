@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:51:13 +0000
+Subject: [PATCH] [PAPlayer] Use proportional skips on short songs
+
+Compare the track length in milliseconds with twice the configured
+large step in seconds. The previous comparison treated a minute as
+60 milliseconds and could skip straight to either end.
+
+Apply the percentage to the duration using integers. Keep the current
+position, duration and seek together through the request.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 43 +++++++++++---------------------
+ xbmc/cores/paplayer/PAPlayer.h   |  1 -
+ xbmc/utils/AudioPlaybackTime.h   | 33 ++++++++++++++++++++++++
+ 3 files changed, 48 insertions(+), 29 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 9c6b7c50665e376fb444a2e967d83bb8761c4a14..44f10bedabb08ba0f4cd03f107dc6e39b0563c28 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -1271,33 +1271,28 @@ bool PAPlayer::CanSeek() const
+ 
+ void PAPlayer::Seek(bool bPlus, bool bLargeStep, bool bChapterOverride)
+ {
+-  if (!CanSeek()) return;
++  if (!CanSeek())
++    return;
+ 
+-  long long seek;
+-  const std::shared_ptr<CAdvancedSettings> advancedSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+-  // The position and duration belong to the same playing track. Keep that
+-  // pair stable through a relative seek, including GetPercentage().
+-  std::unique_lock lock(m_streamsLock);
+-  if (advancedSettings->m_musicUseTimeSeeking && m_playerGUIData.m_totalTime > 2 * advancedSettings->m_musicTimeSeekForwardBig)
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
++  int seconds;
++  int percent;
++  if (bLargeStep)
+   {
+-    if (bLargeStep)
+-      seek = bPlus ? advancedSettings->m_musicTimeSeekForwardBig : advancedSettings->m_musicTimeSeekBackwardBig;
+-    else
+-      seek = bPlus ? advancedSettings->m_musicTimeSeekForward : advancedSettings->m_musicTimeSeekBackward;
+-    seek *= 1000;
+-    seek += m_playerGUIData.m_time;
++    seconds = bPlus ? settings->m_musicTimeSeekForwardBig : settings->m_musicTimeSeekBackwardBig;
++    percent = bPlus ? settings->m_musicPercentSeekForwardBig : settings->m_musicPercentSeekBackwardBig;
+   }
+   else
+   {
+-    float percent;
+-    if (bLargeStep)
+-      percent = bPlus ? static_cast<float>(advancedSettings->m_musicPercentSeekForwardBig) : static_cast<float>(advancedSettings->m_musicPercentSeekBackwardBig);
+-    else
+-      percent = bPlus ? static_cast<float>(advancedSettings->m_musicPercentSeekForward) : static_cast<float>(advancedSettings->m_musicPercentSeekBackward);
+-    seek = static_cast<long long>(GetTotalTime64() * (GetPercentage() + percent) / 100);
++    seconds = bPlus ? settings->m_musicTimeSeekForward : settings->m_musicTimeSeekBackward;
++    percent = bPlus ? settings->m_musicPercentSeekForward : settings->m_musicPercentSeekBackward;
+   }
+ 
+-  SeekTime(seek);
++  // Read one track's position and duration and apply the seek to that track.
++  std::unique_lock lock(m_streamsLock);
++  SeekTime(AudioTime::RelativeSeek(m_playerGUIData.m_time, m_playerGUIData.m_totalTime,
++                                   settings->m_musicUseTimeSeeking,
++                                   settings->m_musicTimeSeekForwardBig, seconds, percent));
+ }
+ 
+ void PAPlayer::SeekTime(int64_t iTime /*=0*/)
+@@ -1331,14 +1326,6 @@ void PAPlayer::SeekPercentage(float fPercent /*=0*/)
+   SeekTime((int64_t)(fPercent * 0.01f * (float)GetTotalTime64()));
+ }
+ 
+-float PAPlayer::GetPercentage()
+-{
+-  if (m_playerGUIData.m_totalTime > 0)
+-    return m_playerGUIData.m_time * 100.0f / m_playerGUIData.m_totalTime;
+-
+-  return 0.0f;
+-}
+-
+ void PAPlayer::UpdateGUIData(StreamInfo* si, bool sameStream)
+ {
+   /* Store data need by external threads in member
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 0f35a57ece2c79f5a0ec5250d8881c03c8208f3b..16c87be0b7425851752bc2f86e7c96e37ced4131 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -75,7 +75,6 @@ protected:
+   void OnStartup() override {}
+   void Process() override;
+   void OnExit() override;
+-  float GetPercentage();
+ 
+ private:
+   struct StreamInfo
+diff --git a/xbmc/utils/AudioPlaybackTime.h b/xbmc/utils/AudioPlaybackTime.h
+index 640d1f3d872029aa721394e40cd3f7c4a56eb325..a84ee93425ae3f601c5767cd1f59903d1a60850c 100644
+--- a/xbmc/utils/AudioPlaybackTime.h
++++ b/xbmc/utils/AudioPlaybackTime.h
+@@ -49,6 +49,39 @@ constexpr int64_t TrackPosition(int64_t time, int64_t duration)
+   return duration > 0 && time > duration ? duration : time;
+ }
+ 
++// The track clock is in milliseconds. The configured steps are in seconds
++// and whole percentage points. On short tracks use the proportional step.
++constexpr int64_t RelativeSeek(int64_t time,
++                               int64_t duration,
++                               bool useTime,
++                               int largeStepSeconds,
++                               int seconds,
++                               int percent)
++{
++  if (duration <= 0)
++    return 0;
++
++  int64_t delta;
++  if (useTime && duration > 2000LL * largeStepSeconds)
++    delta = 1000LL * seconds;
++  else
++  {
++    if (percent < -100 || percent > 100)
++      return TrackPosition(time, duration);
++
++    // Truncate the final position to a whole millisecond. A backward step
++    // can have a negative remainder. Split the product to avoid overflow.
++    const int64_t fraction = duration % 100 * percent;
++    delta = duration / 100 * percent + fraction / 100 - (fraction % 100 < 0 ? 1 : 0);
++  }
++
++  if (delta > 0 && time >= duration - delta)
++    return duration;
++  if (delta < 0 && time <= -delta)
++    return 0;
++  return TrackPosition(time + delta, duration);
++}
++
+ // Decoder offsets are absolute, while a requested percentage is relative to
+ // the song. An unknown end only permits seeking to its start.
+ inline int64_t CuePosition(int64_t start, int64_t end, double percent)

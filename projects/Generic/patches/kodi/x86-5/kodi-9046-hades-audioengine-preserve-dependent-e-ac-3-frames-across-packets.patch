@@ -1,0 +1,783 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:17:46 +0000
+Subject: [PATCH] [Hades][AudioEngine] Preserve dependent E-AC-3 frames across
+ packets
+
+A packet boundary need not be the end of an access unit. Inspect
+the following header without consuming it, keep partial headers and
+finish the last complete unit at normal end of input.
+
+Fixes: 7b31fdebc850 ("[AudioEngine] E-AC-3: a frame goes on with all its dependent frames")
+---
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp | 140 +++++++++++++++---
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.h   |  16 +-
+ .../Utils/test/TestAEStreamParser.cpp         |  98 ++++++++++++
+ .../DVDCodecs/Audio/DVDAudioCodec.h           |   6 +
+ .../Audio/DVDAudioCodecPassthrough.cpp        |  84 ++++++++++-
+ .../Audio/DVDAudioCodecPassthrough.h          |  12 +-
+ xbmc/cores/VideoPlayer/DVDMessageQueue.cpp    |  25 +++-
+ xbmc/cores/VideoPlayer/DVDMessageQueue.h      |   4 +-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  18 ++-
+ 9 files changed, 367 insertions(+), 36 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+index bb8b27200ff9681aef80159ab75b7ae0f0b6e1d0..806190a78ff7664a119424590360fb08df304859 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+@@ -97,18 +97,66 @@ bool CAEStreamInfo::operator==(const CAEStreamInfo& info) const
+ 
+ void CAEStreamParser::Reset()
+ {
++  m_nextAC3 = m_following = NextAC3::UNKNOWN;
+   m_skipBytes = 0;
+   m_bufferSize = 0;
+   m_needBytes = 0;
+   m_hasSync = false;
+ }
+ 
++CAEStreamParser::NextAC3 CAEStreamParser::NextAC3Header(const uint8_t* data, unsigned int size)
++{
++  if (!data || !size || data[0] != 0x0b || (size > 1 && data[1] != 0x77))
++    return NextAC3::UNKNOWN;
++  if (size < 6)
++    return NextAC3::PARTIAL;
++
++  const unsigned int bsid = data[5] >> 3;
++  if (bsid <= 10)
++    return (data[4] >> 6) < 3 && (data[4] & 0x3f) <= 37 ? NextAC3::INDEPENDENT
++                                                      : NextAC3::UNKNOWN;
++  const unsigned int type = data[2] >> 6;
++  if (bsid > 16 || type == 3 || (data[4] & 0xf0) == 0xf0 ||
++      (((data[2] & 7) << 8) | data[3]) < 3)
++    return NextAC3::UNKNOWN;
++  return type == 1 ? NextAC3::DEPENDENT : NextAC3::INDEPENDENT;
++}
++
+ int CAEStreamParser::AddData(uint8_t* data,
+                              unsigned int size,
+                              uint8_t** buffer,
+                              unsigned int* bufferSize)
+ {
+-  if (size == 0)
++  // In sync, read an E-AC-3 unit directly from the demuxer's packet. Only
++  // bytes that survive this call need to go through the accumulation buffer.
++  if (m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3 && m_hasSync && !m_bufferSize &&
++      size >= 8 && size <= sizeof(m_buffer) && data[0] == 0x0b && data[1] == 0x77 &&
++      (data[5] >> 3) > 10 && (data[2] >> 6) != 1 && (!buffer || *buffer != data))
++  {
++    m_nextAC3 = m_following;
++    if (TrySyncAC3(data, size, false, false))
++    {
++      m_bufferSize = size;
++      if (m_needBytes || m_fsize > size)
++      {
++        // Check the span here too. Never copy a declared length past
++        // the end of the input, even if the joiner asks for no more.
++        m_needBytes = std::max(m_needBytes, m_fsize);
++        m_fsize = 0;
++        memcpy(m_buffer, data, size);
++        if (bufferSize)
++          *bufferSize = 0;
++      }
++      else
++        GetPacket(buffer, bufferSize, data);
++      return size;
++    }
++  }
++
++  // GetData can ask for another unit from a packet already taken in full.
++  bool buffered = size == 0 && m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3 &&
++                  m_bufferSize >= 8 && !m_skipBytes;
++  if (size == 0 && !buffered)
+   {
+     if (bufferSize)
+       *bufferSize = 0;
+@@ -142,22 +190,31 @@ int CAEStreamParser::AddData(uint8_t* data,
+     unsigned int room = sizeof(m_buffer) - m_bufferSize;
+     while (true)
+     {
+-      if (!size)
++      if (!size && !buffered)
+       {
+         if (bufferSize)
+           *bufferSize = 0;
+         return consumed;
+       }
+ 
+-      unsigned int copy = std::min(room, size);
+-      memcpy(m_buffer + m_bufferSize, data, copy);
+-      m_bufferSize += copy;
+-      consumed += copy;
+-      data += copy;
+-      size -= copy;
+-      room -= copy;
++      buffered = false;
++      const unsigned int copy = std::min(room, size);
++      if (copy)
++      {
++        memcpy(m_buffer + m_bufferSize, data, copy);
++        m_bufferSize += copy;
++        consumed += copy;
++        data += copy;
++        size -= copy;
++        room -= copy;
++      }
+ 
+-      if (m_needBytes > m_bufferSize)
++      // If a packet exceeds our buffer, its own remainder comes first.
++      m_nextAC3 = size && m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3
++                      ? NextAC3Header(data, size)
++                      : m_following;
++      if (m_needBytes > m_bufferSize &&
++          !(m_nextAC3 == NextAC3::INDEPENDENT && m_needBytes == m_bufferSize + 8))
+         continue;
+ 
+       m_needBytes = 0;
+@@ -209,8 +266,15 @@ int CAEStreamParser::AddData(uint8_t* data,
+   }
+ }
+ 
+-void CAEStreamParser::GetPacket(uint8_t** buffer, unsigned int* bufferSize)
++void CAEStreamParser::GetPacket(uint8_t** buffer, unsigned int* bufferSize, const uint8_t* input)
+ {
++  if (!input)
++    input = m_buffer;
++
++  // Count the whole E-AC-3 unit once, including every dependent, even after sync.
++  if (m_info.m_type == CAEStreamInfo::STREAM_TYPE_EAC3)
++    m_info.m_frameSize = m_fsize;
++
+   // if the caller wants the packet
+   if (buffer)
+   {
+@@ -227,14 +291,15 @@ void CAEStreamParser::GetPacket(uint8_t** buffer, unsigned int* bufferSize)
+     }
+ 
+     // copy the data into the buffer and update the size
+-    memcpy(*buffer, m_buffer, size);
++    memcpy(*buffer, input, size);
+     if (bufferSize)
+       *bufferSize = size;
+   }
+ 
+   // remove the parsed data from the buffer
+   m_bufferSize -= m_fsize;
+-  memmove(m_buffer, m_buffer + m_fsize, m_bufferSize);
++  if (m_bufferSize)
++    memmove(m_buffer, input + m_fsize, m_bufferSize);
+   m_fsize = 0;
+   m_coreSize = 0;
+ }
+@@ -433,7 +498,8 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
+     if (strmtyp == 3)
+       return false;
+ 
+-    if (strmtyp != 1 && wantEAC3dependent)
++    // A dependent syncframe never starts a unit, including after a seek.
++    if ((strmtyp == 1) != wantEAC3dependent)
+       return false;
+ 
+     unsigned int framesize = (((data[2] & 0x7) << 8) | data[3]) + 1;
+@@ -460,20 +526,20 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
+     m_fsize = framesize << 1;
+     m_info.m_repeat = MAX_EAC3_BLOCKS / blocks;
+ 
+-    // EAC3 can have a dependent stream too
+-    if (!wantEAC3dependent)
++    // A following independent frame or an explicit end proves the last
++    // syncframe stands alone. A queue timeout is not an end of stream.
++    if (!wantEAC3dependent && !(size == m_fsize && m_nextAC3 == NextAC3::INDEPENDENT))
+     {
+       unsigned int fsizeMain = m_fsize;
+       unsigned int reqBytes = fsizeMain + 8;
+       if (size < reqBytes)
+       {
+         // not enough data to check for E-AC3 dependent frame, request more
+-        m_needBytes = reqBytes;
++        m_needBytes = size < fsizeMain ? fsizeMain : reqBytes;
+         m_fsize = 0;
+         // no need to resync => return true
+         return true;
+       }
+-      m_info.m_frameSize = fsizeMain;
+       if (TrySyncAC3(data + fsizeMain, size - fsizeMain, resyncing, true))
+       {
+         // concatenate the main and dependent frames
+@@ -491,7 +557,6 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
+     m_info.m_channels = AC3Channels[acmod] + lfeon;
+     m_syncFunc = &CAEStreamParser::SyncAC3;
+     m_info.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
+-    m_info.m_frameSize += m_fsize;
+ 
+     CLog::Log(LOGINFO, "CAEStreamParser::TrySyncAC3 - E-AC3 stream detected ({} channels, {}Hz)",
+               m_info.m_channels, m_info.m_sampleRate);
+@@ -507,9 +572,14 @@ void CAEStreamParser::JoinMoreDependents(const uint8_t* data,
+   // (ETSI TS 102 366 annex E: a stream of more than 7.1 channels has two or more). Only the first
+   // was joined: the next one went on as a frame of its own, and each of them as a burst of its own.
+   // The ones that follow it are joined too: of E-AC-3, dependent, each of a substream after the one
+-  // before, of the sample rate and the blocks of the first. Where the data has no header after it,
+-  // the frame goes on as before, and so does one of a single dependent frame: nothing more is
+-  // waited for. Only the rest of a frame whose header is there is waited for, as for any frame.
++  // before, of the sample rate and the blocks of the first. Revisit the headers
++  // when the rest of the first dependent arrives, just as for later ones.
++  if (m_fsize > size)
++  {
++    m_needBytes = m_fsize;
++    m_fsize = 0;
++    return;
++  }
+   const uint8_t* first = data + mainSize;
+   unsigned int substream = (first[2] >> 3) & 0x7;
+   unsigned int more = 0;
+@@ -534,6 +604,17 @@ void CAEStreamParser::JoinMoreDependents(const uint8_t* data,
+     substream = nextSubstream;
+     ++more;
+   }
++  // Keep a partial header. With no trailing bytes, wait only if the
++  // next queued bytes could still belong to a dependent frame.
++  const unsigned int tail = size - m_fsize;
++  const auto after = tail ? NextAC3Header(data + m_fsize, tail) : m_nextAC3;
++  if (tail < 8 && m_fsize <= sizeof(m_buffer) - 8 &&
++      (after == NextAC3::DEPENDENT || after == NextAC3::PARTIAL))
++  {
++    m_needBytes = m_fsize + 8;
++    m_fsize = 0;
++    return;
++  }
+   if (more && !m_moreDependentsTold)
+   {
+     m_moreDependentsTold = true;
+@@ -550,6 +631,21 @@ unsigned int CAEStreamParser::SyncAC3(uint8_t* data, unsigned int size)
+ 
+   for (; size - skip > 7; ++skip, ++data)
+   {
++    // Do not search the payload of an orphan for another sync word.
++    if (data[0] == 0x0b && (data[2] >> 6) == 1 &&
++        NextAC3Header(data, size - skip) == NextAC3::DEPENDENT)
++    {
++      const unsigned int bytes = ((((data[2] & 7) << 8) | data[3]) + 1) * 2;
++      if (size - skip < bytes + 8)
++      {
++        m_hasSync = false;
++        m_needBytes = bytes + 8;
++        return skip;
++      }
++      skip += bytes - 1;
++      data += bytes - 1;
++      continue;
++    }
+     bool resyncing = (skip != 0);
+     if (TrySyncAC3(data, size - skip, resyncing, false))
+       return skip;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+index 313fe559960315d6f86bff3fcdfe5ea1f8581b12..fac0eabcd4277da95676aa175def06f186b2f878 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
+@@ -57,6 +57,18 @@ public:
+ 
+   int AddData(uint8_t *data, unsigned int size, uint8_t **buffer = NULL, unsigned int *bufferSize = 0);
+ 
++  //! What immediately follows the bytes of this packet, when already available.
++  //! A queued header is only a hint to keep a unit. It is never consumed here.
++  enum class NextAC3 : uint8_t
++  {
++    UNKNOWN,
++    PARTIAL,
++    DEPENDENT,
++    INDEPENDENT,
++  };
++  static NextAC3 NextAC3Header(const uint8_t* data, unsigned int size);
++  void SetNextAC3(NextAC3 next) { m_following = next; }
++
+   void SetCoreOnly(bool value) { m_coreOnly = value; }
+   void SetDTSHDMA(bool value) { m_dtsHDMA = value; }
+   /*!
+@@ -87,6 +99,8 @@ private:
+   CAEStreamInfo m_info;
+   bool m_coreOnly = false;
+   CAEStreamInfo::DataType m_expectedType = CAEStreamInfo::STREAM_TYPE_NULL;
++  NextAC3 m_following{NextAC3::UNKNOWN};
++  NextAC3 m_nextAC3{NextAC3::UNKNOWN};
+   unsigned int m_needBytes = 0;
+   ParseFunc m_syncFunc;
+   bool m_hasSync = false;
+@@ -99,7 +113,7 @@ private:
+   int m_substreams = 0;       /* used for TrueHD  */
+   AVCRC m_crcTrueHD[1024];  /* TrueHD crc table */
+ 
+-  void GetPacket(uint8_t **buffer, unsigned int *bufferSize);
++  void GetPacket(uint8_t** buffer, unsigned int* bufferSize, const uint8_t* input = nullptr);
+   unsigned int DetectType(uint8_t *data, unsigned int size);
+   bool AllowsAC3() const;
+   bool AllowsDTS() const;
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
+index ab891fc5aecaec9b27c65e23d9c5784c2c2a6333..4c7748c3e0f09e2be24395bf376c43fe2f1c478e 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
+@@ -96,6 +96,7 @@ std::vector<CAEStreamInfo::DataType> Parse(std::vector<uint8_t> stream,
+     const size_t available = std::min(chunk, stream.size() - pos);
+     const int used =
+         parser.AddData(stream.data() + pos, static_cast<unsigned int>(available), &out, &outSize);
++    delete[] out;
+     if (outSize > 0)
+       types.push_back(parser.GetDataType());
+     if (used <= 0 && outSize == 0)
+@@ -488,6 +489,7 @@ TEST(TestAEStreamParser, ADtsHeaderWithTheLastArrangementIsTaken)
+   uint8_t* out = nullptr;
+   unsigned int outSize = 0;
+   parser.AddData(stream.data(), static_cast<unsigned int>(stream.size()), &out, &outSize);
++  delete[] out;
+   ASSERT_GT(outSize, 0u);
+   EXPECT_EQ(CAEStreamInfo::STREAM_TYPE_DTS_512, parser.GetDataType());
+   EXPECT_EQ(9u, parser.GetStreamInfo().m_channels); // 8 and the LFE
+@@ -861,3 +863,99 @@ TEST(TestAEStreamParser, AFrameThatIsNoNextDependentIsNotJoined)
+         << (sameSubstream ? "the same substream" : "other blocks");
+   }
+ }
++
++namespace
++{
++using NextAC3 = CAEStreamParser::NextAC3;
++
++std::vector<uint8_t> TakeEac3(CAEStreamParser& parser,
++                               uint8_t* data,
++                               unsigned int length,
++                               NextAC3 next = NextAC3::UNKNOWN)
++{
++  parser.SetNextAC3(next);
++  uint8_t* buffer = nullptr;
++  unsigned int size = 0;
++  EXPECT_EQ(static_cast<int>(length), parser.AddData(data, length, &buffer, &size));
++  std::vector<uint8_t> out;
++  if (size)
++  {
++    EXPECT_EQ(size, parser.GetStreamInfo().m_frameSize);
++    out.assign(buffer, buffer + size);
++  }
++  delete[] buffer;
++  return out;
++}
++} // namespace
++
++TEST(TestAEStreamParser, Eac3KeepsTheUnitAcrossEverySplit)
++{
++  auto unit = Eac3Units(1, 3).front();
++  CAEStreamParser parser;
++  parser.SetExpectedType(CAEStreamInfo::STREAM_TYPE_EAC3);
++  for (unsigned int cut = 1; cut < unit.size(); ++cut)
++  {
++    SCOPED_TRACE(cut);
++    parser.Reset();
++    auto* rest = unit.data() + cut;
++    const unsigned int length = static_cast<unsigned int>(unit.size()) - cut;
++    const auto next = CAEStreamParser::NextAC3Header(rest, length);
++    ASSERT_TRUE(TakeEac3(parser, unit.data(), cut, next).empty());
++    ASSERT_EQ(unit, TakeEac3(parser, rest, length));
++    EXPECT_EQ(0u, parser.GetBufferSize());
++  }
++}
++
++TEST(TestAEStreamParser, AQueuedFragmentCanBeShorterThanItsHeader)
++{
++  auto unit = Eac3Units(1, 2).front();
++  for (unsigned int bytes = 1; bytes <= 8; ++bytes)
++  {
++    SCOPED_TRACE(bytes);
++    CAEStreamParser parser;
++    parser.SetExpectedType(CAEStreamInfo::STREAM_TYPE_EAC3);
++    auto* second = unit.data() + 768;
++    const auto hint = CAEStreamParser::NextAC3Header(second, bytes);
++    ASSERT_TRUE(TakeEac3(parser, unit.data(), 768, hint).empty());
++    ASSERT_TRUE(TakeEac3(parser, second, bytes).empty());
++    EXPECT_EQ(unit, TakeEac3(parser, second + bytes, 320 - bytes));
++  }
++}
++
++TEST(TestAEStreamParser, ADependentAfterASeekCannotStartAUnit)
++{
++  auto orphan = Eac3Substream(1, 1, 320, 0x42);
++  const auto decoy = Eac3Substream(0, 0, 128, 0x27);
++  std::copy(decoy.begin(), decoy.end(), orphan.begin() + 40);
++  auto good = Eac3Units(1, 1).front();
++  CAEStreamParser parser;
++  parser.SetExpectedType(CAEStreamInfo::STREAM_TYPE_EAC3);
++  ASSERT_TRUE(TakeEac3(parser, good.data(), 512).empty());
++  parser.Reset();
++  ASSERT_TRUE(TakeEac3(parser, orphan.data(), 63).empty());
++  ASSERT_TRUE(TakeEac3(parser, orphan.data() + 63, 257, NextAC3::INDEPENDENT).empty());
++  EXPECT_EQ(good, TakeEac3(parser, good.data(), static_cast<unsigned int>(good.size())));
++  EXPECT_EQ(0u, parser.GetBufferSize());
++}
++
++TEST(TestAEStreamParser, OnlyCompleteBufferedUnitsCanDrain)
++{
++  auto units = Eac3Units(3, 0);
++  auto block = units[0];
++  Append(block, units[1]);
++  Append(block, units[2]);
++  CAEStreamParser parser;
++  parser.SetExpectedType(CAEStreamInfo::STREAM_TYPE_EAC3);
++  ASSERT_EQ(units[0], TakeEac3(parser, block.data(), static_cast<unsigned int>(block.size())));
++  ASSERT_EQ(units[1], TakeEac3(parser, nullptr, 0));
++  ASSERT_TRUE(TakeEac3(parser, nullptr, 0).empty());
++  EXPECT_EQ(units[2], TakeEac3(parser, nullptr, 0, NextAC3::INDEPENDENT));
++  EXPECT_TRUE(TakeEac3(parser, nullptr, 0, NextAC3::INDEPENDENT).empty());
++  EXPECT_EQ(0u, parser.GetBufferSize());
++  for (unsigned int bytes = 0; bytes < 512; ++bytes)
++  {
++    parser.Reset();
++    ASSERT_TRUE(TakeEac3(parser, units[0].data(), bytes, NextAC3::INDEPENDENT).empty())
++        << bytes;
++  }
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+index fad10b953d3cbed31f41b0860962f8346cf7ce04..e19d90b43e005884a31bb171cd50b4d0aeeb657d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+@@ -73,6 +73,12 @@ public:
+    */
+   virtual bool AddData(const DemuxPacket &packet) = 0;
+ 
++  //! Optional lookahead for a packet split across substreams. Never retain the pointer.
++  virtual void SetNextPacket(const DemuxPacket*) {}
++
++  //! The queued input has ended normally. A reset or a pause is not an end.
++  virtual void EndOfStream() {}
++
+   /*
+    * the data is valid until the next call
+    */
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+index f8523d4fcf27d5fd0cef34823c6e1992d72e9f5b..59f93dc9687ea57b68dd60feb5377ea26ba4d125 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+@@ -34,6 +34,8 @@ constexpr auto TRUEHD_BUF_SIZE = 61440;
+ CDVDAudioCodecPassthrough::CDVDAudioCodecPassthrough(CProcessInfo &processInfo, CAEStreamInfo::DataType streamType) :
+   CDVDAudioCodec(processInfo)
+ {
++  if (streamType == CAEStreamInfo::STREAM_TYPE_EAC3)
++    m_eac3Packets.emplace();
+   m_format.m_streamInfo.m_type = streamType;
+   m_deviceIsRAW = processInfo.WantsRawPassthrough();
+ 
+@@ -102,7 +104,9 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
+   m_currentPts = DVD_NOPTS_VALUE;
+   m_nextPts = DVD_NOPTS_VALUE;
+   m_trueHDTimes.Reset();
+-  m_trueHDParsed = 0;
++  m_parsedBytes = 0;
++  if (m_eac3Packets)
++    m_eac3Packets->clear();
+   m_trueHDPts = DVD_NOPTS_VALUE;
+   m_eac3Burst.Reset();
+   return true;
+@@ -125,14 +129,33 @@ void CDVDAudioCodecPassthrough::Dispose()
+   m_bufferSize = 0;
+ }
+ 
++void CDVDAudioCodecPassthrough::SetNextPacket(const DemuxPacket* next)
++{
++  if (m_eac3Packets && !m_backlogSize)
++    m_parser.SetNextAC3(next && next->iSize > 0
++                           ? CAEStreamParser::NextAC3Header(next->pData, next->iSize)
++                           : CAEStreamParser::NextAC3::UNKNOWN);
++}
++
++void CDVDAudioCodecPassthrough::EndOfStream()
++{
++  if (m_eac3Packets)
++    m_parser.SetNextAC3(CAEStreamParser::NextAC3::INDEPENDENT);
++}
++
+ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+ {
++  // A priority message may have interrupted GetData. Ask the player to
++  // retry after draining the old packet instead of overwriting its output.
++  if (m_eac3Packets && packet.pData && (m_dataSize || m_backlogSize))
++    return false;
++
+   if (m_backlogSize)
+   {
+     m_dataSize = m_bufferSize;
+     unsigned int consumed = m_parser.AddData(m_backlogBuffer, m_backlogSize, &m_buffer, &m_dataSize);
+     m_bufferSize = std::max(m_bufferSize, m_dataSize);
+-    m_trueHDParsed += consumed;
++    m_parsedBytes += consumed;
+     if (consumed != m_backlogSize)
+     {
+       memmove(m_backlogBuffer, m_backlogBuffer+consumed, m_backlogSize-consumed);
+@@ -148,7 +171,21 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+                                        ? std::optional<double>(packet.pts / DVD_TIME_BASE)
+                                        : std::nullopt);
+ 
+-  if (pData)
++  if (m_eac3Packets && pData && iSize > 0)
++  {
++    // A partial header can belong to the next unit while the previous
++    // one is still buffered. Keep the packet containing each start.
++    auto& packets = *m_eac3Packets;
++    const uint64_t oldest = m_parsedBytes - m_parser.GetBufferSize();
++    const PacketTime stamp{m_parsedBytes + m_backlogSize, packet.pts};
++    while (packets.size() > 1 && packets[1].start <= oldest)
++      packets.pop_front();
++    if (oldest == stamp.start && !packets.empty())
++      packets.front() = stamp;
++    else
++      packets.push_back(stamp);
++  }
++  else if (pData)
+   {
+     if (m_currentPts == DVD_NOPTS_VALUE)
+     {
+@@ -176,7 +213,7 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+     m_dataSize = m_bufferSize;
+     int used = m_parser.AddData(pData, iSize, &m_buffer, &m_dataSize);
+     m_bufferSize = std::max(m_bufferSize, m_dataSize);
+-    m_trueHDParsed += used;
++    m_parsedBytes += used;
+ 
+     // Hades: kept where the buffer can hold it (ReserveBacklog())
+     if (used != iSize && ReserveBacklog(static_cast<std::size_t>(iSize - used)))
+@@ -192,9 +229,29 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+     m_backlogSize += iSize;
+   }
+ 
++  if (m_eac3Packets && !pData && !m_dataSize && !m_backlogSize && m_parser.GetBufferSize() >= 8)
++  {
++    m_dataSize = m_bufferSize;
++    m_parser.AddData(nullptr, 0, &m_buffer, &m_dataSize);
++    m_bufferSize = std::max(m_bufferSize, m_dataSize);
++  }
++
+   if (!m_dataSize)
+     return true;
+ 
++  if (m_eac3Packets)
++  {
++    const uint64_t start = m_parsedBytes - m_parser.GetBufferSize() - m_dataSize;
++    auto& packets = *m_eac3Packets;
++    while (packets.size() > 1 && packets[1].start <= start)
++      packets.pop_front();
++    m_currentPts = DVD_NOPTS_VALUE;
++    if (!packets.empty() && packets.front().start <= start)
++    {
++      m_currentPts = packets.front().pts;
++      packets.front().pts = DVD_NOPTS_VALUE;
++    }
++  }
+   Dialnorm();
+ 
+   m_format.m_dataFormat = AE_FMT_RAW;
+@@ -225,7 +282,7 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+     const double unitSeconds = AE::CTrueHDTimes::UnitSeconds(m_parser.GetSampleRate());
+     const double frameSeconds = 24 * unitSeconds;
+     const int64_t unit = m_trueHDTimes.AddUnit(
+-        m_trueHDParsed - m_parser.GetBufferSize() - m_dataSize, m_dataSize, unitSeconds);
++        m_parsedBytes - m_parser.GetBufferSize() - m_dataSize, m_dataSize, unitSeconds);
+ 
+     if (m_deviceIsRAW) // RAW
+     {
+@@ -290,6 +347,7 @@ void CDVDAudioCodecPassthrough::JoinEAC3()
+       }
+       std::memcpy(m_buffer, m_eac3Burst.Data(), m_eac3Burst.Size());
+       m_dataSize = m_eac3Burst.Size();
++      m_format.m_streamInfo.m_frameSize = m_dataSize;
+       m_currentPts = m_eac3Burst.Time().value_or(DVD_NOPTS_VALUE);
+       return;
+   }
+@@ -442,8 +500,18 @@ void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)
+ 
+ int CDVDAudioCodecPassthrough::GetData(uint8_t** dst)
+ {
+-  if (!m_dataSize)
++  // Several complete units can arrive in one packet. A burst of short
++  // frames may need more than one of them before there is output.
++  while (!m_dataSize)
++  {
++    const auto held = m_parser.GetBufferSize();
++    const auto backlog = m_backlogSize;
++    if (m_eac3Packets && !backlog && held < 8)
++      break;
+     AddData(DemuxPacket());
++    if (!m_eac3Packets || (m_backlogSize >= backlog && m_parser.GetBufferSize() >= held))
++      break;
++  }
+ 
+   if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+     *dst = m_trueHDBuffer.data();
+@@ -468,7 +536,9 @@ void CDVDAudioCodecPassthrough::Reset()
+   // Hades: nor the MAT frame that was being filled, which came out after a seek with the sound
+   // from before it and with the time of what comes after it
+   m_trueHDTimes.Reset();
+-  m_trueHDParsed = 0;
++  m_parsedBytes = 0;
++  if (m_eac3Packets)
++    m_eac3Packets->clear();
+   m_trueHDPts = DVD_NOPTS_VALUE;
+   if (m_packerMAT)
+     m_packerMAT->Reset();
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+index 06b5291a59128611cb62fb72dd81c819431d18a4..72622c19cc4a85e598ea725a03baac3b2f8c9fdd 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+@@ -16,6 +16,7 @@
+ #include "cores/AudioEngine/Utils/EAC3Burst.h"
+ #include "cores/AudioEngine/Utils/TrueHDTimes.h"
+ 
++#include <deque>
+ #include <list>
+ #include <memory>
+ #include <optional>
+@@ -35,6 +36,8 @@ public:
+   bool AddData(const DemuxPacket &packet) override;
+   void GetData(DVDAudioFrame &frame) override;
+   void Reset() override;
++  void SetNextPacket(const DemuxPacket* next) override;
++  void EndOfStream() override;
+   AEAudioFormat GetFormat() override { return m_format; }
+   bool NeedPassthrough() override { return true; }
+   std::string GetName() override { return m_codecName; }
+@@ -53,6 +56,14 @@ private:
+   void DialnormSummary();
+   void PublishDialnormSent(std::optional<int> sent);
+   CAEStreamParser m_parser;
++  uint64_t m_parsedBytes{0}; //!< Byte position after the input accepted by the parser
++  struct PacketTime
++  {
++    uint64_t start;
++    double pts;
++  };
++  //! Engaged only for E-AC-3. No history outside the unconsumed input.
++  std::optional<std::deque<PacketTime>> m_eac3Packets;
+   uint8_t* m_buffer = nullptr;
+   unsigned int m_bufferSize = 0;
+   unsigned int m_dataSize = 0;
+@@ -73,7 +84,6 @@ private:
+   //! unit of those packed for a RAW device, and the time of what comes out next (DVD_NOPTS_VALUE
+   //! while none is known)
+   AE::CTrueHDTimes m_trueHDTimes;
+-  uint64_t m_trueHDParsed = 0;
+   int64_t m_trueHDFirstUnit = 0;
+   double m_trueHDPts = DVD_NOPTS_VALUE;
+   bool m_deviceIsRAW{false};
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+index 0cd802a01e20f8d602eab2f6728b426694090c29..47361328bea42a2886e1c130c29d4e865785ad71 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+@@ -161,8 +161,11 @@ MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg,
+ 
+ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
+                                          std::chrono::milliseconds timeout,
+-                                         int& priority)
++                                         int& priority,
++                                         std::shared_ptr<CDVDMsgDemuxerPacket>* following)
+ {
++  if (following)
++    following->reset();
+   std::unique_lock lock(m_section);
+ 
+   int ret = 0;
+@@ -184,8 +187,8 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
+ 
+       if (item.message->IsType(CDVDMsg::DEMUXER_PACKET) && item.priority == 0)
+       {
+-        DemuxPacket* packet =
+-            std::static_pointer_cast<CDVDMsgDemuxerPacket>(item.message)->GetPacket();
++        // The queue owns this message throughout the read.
++        DemuxPacket* packet = static_cast<CDVDMsgDemuxerPacket*>(item.message.get())->GetPacket();
+         if (packet)
+         {
+           m_iDataSize -= packet->iSize;
+@@ -194,6 +197,22 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
+ 
+       pMsg = std::move(item.message);
+       msgs.pop_back();
++      // Take a reference under the existing lock. Do not consume the next packet,
++      // wait for it, or look past a control message or a discarded packet.
++      if (following && priority == 0 && !msgs.empty() &&
++          pMsg->IsType(CDVDMsg::DEMUXER_PACKET) &&
++          msgs.back().message->IsType(CDVDMsg::DEMUXER_PACKET))
++      {
++        auto* current = static_cast<CDVDMsgDemuxerPacket*>(pMsg.get());
++        auto* next = static_cast<CDVDMsgDemuxerPacket*>(msgs.back().message.get());
++        const auto* a = current->GetPacket();
++        const auto* b = next->GetPacket();
++        if (a && b && !current->GetPacketDrop() && !next->GetPacketDrop() &&
++            !a->m_inputDropped && !b->m_inputDropped &&
++            a->iStreamId == b->iStreamId && a->demuxerId == b->demuxerId &&
++            a->iGroupId == b->iGroupId)
++          *following = std::static_pointer_cast<CDVDMsgDemuxerPacket>(msgs.back().message);
++      }
+       UpdateTimeBack();
+       ret = MSGQ_OK;
+       break;
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.h b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+index 3dd5ce0da2af13c3b2da94dec632d031093295d7..b253289cf841acb4365471d7a67980d1517e2354 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.h
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+@@ -63,10 +63,12 @@ public:
+    * msg,       message type from DVDMessage.h
+    * timeout,   timeout in msec
+    * priority,  minimum priority to get, outputs returned packets priority
++   * following, the next queued packet of the same stream, if adjacent and playable
+    */
+   MsgQueueReturnCode Get(std::shared_ptr<CDVDMsg>& pMsg,
+                          std::chrono::milliseconds timeout,
+-                         int& priority);
++                         int& priority,
++                         std::shared_ptr<CDVDMsgDemuxerPacket>* following = nullptr);
+   MsgQueueReturnCode Get(std::shared_ptr<CDVDMsg>& pMsg, std::chrono::milliseconds timeout)
+   {
+     int priority = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 9e1ce8feb2b2351ff074771d2df18bbd93c67882..6286a1a19896d3c4b01627118709ab2cf8a637a5 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -407,7 +407,11 @@ void CVideoPlayerAudio::Close(bool bWaitForBuffers, bool end)
+ 
+   // wait until buffers are empty
+   if (bWait)
++  {
++    // Finish the last complete unit on the audio thread, before the drain barrier.
++    m_messageQueue.Put(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_EOF));
+     m_messageQueue.WaitUntilEmpty();
++  }
+ 
+   // send abort message to the audio queue
+   m_messageQueue.Abort();
+@@ -543,7 +547,11 @@ void CVideoPlayerAudio::Process()
+       timeout = 0ms;
+     }
+ 
+-    MsgQueueReturnCode ret = m_messageQueue.Get(pMsg, timeout, priority);
++    std::shared_ptr<CDVDMsgDemuxerPacket> following;
++    const bool eac3 = m_pAudioCodec && m_streaminfo.codec == AV_CODEC_ID_EAC3 &&
++                      m_pAudioCodec->NeedPassthrough();
++    MsgQueueReturnCode ret =
++        m_messageQueue.Get(pMsg, timeout, priority, eac3 && !priority ? &following : nullptr);
+ 
+     onlyPrioMsgs = false;
+ 
+@@ -659,6 +667,11 @@ void CVideoPlayerAudio::Process()
+     else if (pMsg->IsType(CDVDMsg::GENERAL_EOF))
+     {
+       CLog::Log(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_EOF");
++      if (eac3)
++      {
++        m_pAudioCodec->EndOfStream();
++        onlyPrioMsgs = true;
++      }
+     }
+     else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))
+     {
+@@ -742,6 +755,9 @@ void CVideoPlayerAudio::Process()
+         continue;
+       }
+ 
++      if (eac3)
++        m_pAudioCodec->SetNextPacket(following ? following->GetPacket() : nullptr);
++
+       if (!m_pAudioCodec->AddData(*pPacket))
+       {
+         m_messageQueue.PutBack(pMsg);

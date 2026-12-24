@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 05:59:59 +0000
+Subject: [PATCH] [Input] Time held navigation clicks to the displayed list
+ step
+
+A change of selection can precede its visible movement by several
+frames. Arm the focused list on a repeat, let it report the step while
+drawing, and resolve it once per presented frame. Drop pending clicks
+when the list resets or loses focus.
+
+Fixes: 6c68c0a5751f ("[input] A held key clicks only when what is seen changes")
+---
+ xbmc/application/Application.cpp  |  3 ++
+ xbmc/guilib/GUIBaseContainer.cpp  |  5 ++
+ xbmc/guilib/GUIBaseContainer.h    |  4 ++
+ xbmc/guilib/GUIPanelContainer.cpp |  3 ++
+ xbmc/input/HeldActionSound.h      | 82 ++++++++++++++++++++++++++++
+ xbmc/input/InputManager.cpp       | 88 ++++++++++++++++++++++++++-----
+ xbmc/input/InputManager.h         |  8 +++
+ 7 files changed, 180 insertions(+), 13 deletions(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 692f8c45aa4febda063107b999ab3aa6986e7c88..7dbc22af34574d9a06b9d2b36fce5d105630d22f 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -1050,6 +1050,9 @@ void CApplication::Render()
+   CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered,
+                                                        appPlayer->IsRenderingVideoLayer());
+ 
++  if (guiWillRender && hasRendered)
++    CServiceBroker::GetInputManager().OnGuiPresented();
++
+   CTimeUtils::UpdateFrameTime(hasRendered);
+ }
+ 
+diff --git a/xbmc/guilib/GUIBaseContainer.cpp b/xbmc/guilib/GUIBaseContainer.cpp
+index 654ed396cd3eda3b8094bad8f4252be1336dbc7d..ca76af68edf304e4d1227c7cea60c5efde51641c 100644
+--- a/xbmc/guilib/GUIBaseContainer.cpp
++++ b/xbmc/guilib/GUIBaseContainer.cpp
+@@ -394,6 +394,9 @@ void CGUIBaseContainer::Render()
+       }
+     }
+ 
++    if (m_heldSound.Pending() && !m_renderItems.empty())
++      m_heldSound.Draw(SoundPosition(), m_scroller.GetValue(), m_layout->Size(m_orientation));
++
+     CServiceBroker::GetWinSystem()->GetGfxContext().RestoreClipRegion();
+   }
+ 
+@@ -1006,6 +1009,7 @@ void CGUIBaseContainer::SetFocus(bool bOnOff)
+ {
+   if (bOnOff != HasFocus())
+   {
++    m_heldSound.Cancel();
+     SetInvalid();
+     m_lastItem.reset();
+   }
+@@ -1384,6 +1388,7 @@ int CGUIBaseContainer::CorrectOffset(int offset, int cursor) const
+ 
+ void CGUIBaseContainer::Reset()
+ {
++  m_heldSound.Cancel();
+   m_wasReset = true;
+ 
+   // Static items are fetched again right away and must keep their layout state
+diff --git a/xbmc/guilib/GUIBaseContainer.h b/xbmc/guilib/GUIBaseContainer.h
+index e8c842696146c062ce7f834a101672d81dee1d62..4d0ddfebe790de8d0b571fdd25721e7b9e4f53ae 100644
+--- a/xbmc/guilib/GUIBaseContainer.h
++++ b/xbmc/guilib/GUIBaseContainer.h
+@@ -15,6 +15,7 @@
+ 
+ #include "GUIAction.h"
+ #include "IGUIContainer.h"
++#include "input/HeldActionSound.h"
+ #include "utils/Stopwatch.h"
+ 
+ #include <list>
+@@ -65,6 +66,8 @@ public:
+   std::string GetDescription() const override;
+   void SaveStates(std::vector<CControlState> &states) override;
+   virtual int GetSelectedItem() const;
++  KODI::INPUT::ListPosition SoundPosition() const { return {GetOffset(), GetCursor()}; }
++  KODI::INPUT::HeldListSound& HeldSound() { return m_heldSound; }
+ 
+   void DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
+   void Process(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
+@@ -202,6 +205,7 @@ protected:
+   void UpdateScrollOffset(unsigned int currentTime);
+ 
+   CScroller m_scroller;
++  KODI::INPUT::HeldListSound m_heldSound;
+ 
+   std::unique_ptr<IListProvider> m_listProvider;
+ 
+diff --git a/xbmc/guilib/GUIPanelContainer.cpp b/xbmc/guilib/GUIPanelContainer.cpp
+index db3840f8011b7a5524088d7b85d910ba9e74e78f..8b9d81a40a36357d7ce464d706b4f88d5d08e268 100644
+--- a/xbmc/guilib/GUIPanelContainer.cpp
++++ b/xbmc/guilib/GUIPanelContainer.cpp
+@@ -176,6 +176,9 @@ void CGUIPanelContainer::Render()
+       }
+     }
+ 
++    if (m_heldSound.Pending() && !renderitems.empty())
++      m_heldSound.Draw(SoundPosition(), m_scroller.GetValue(), m_layout->Size(m_orientation));
++
+     CServiceBroker::GetWinSystem()->GetGfxContext().RestoreClipRegion();
+   }
+   CGUIControl::Render();
+diff --git a/xbmc/input/HeldActionSound.h b/xbmc/input/HeldActionSound.h
+index edbb909498e55c4b0b2838f069c0770765289a1e..7193d1a4f124a7f3c280cec7a9b766ff82d71620 100644
+--- a/xbmc/input/HeldActionSound.h
++++ b/xbmc/input/HeldActionSound.h
+@@ -8,6 +8,9 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
+ #include <string>
+ 
+ namespace KODI
+@@ -49,5 +52,84 @@ inline bool HeldActionPlaysSound(bool handled,
+   return handled && !(before == after);
+ }
+ 
++//! The first row and the highlighted slot. A panel can move the slot within a row.
++struct ListPosition
++{
++  int row;
++  int slot;
++  bool operator==(const ListPosition&) const = default;
++};
++
++/*!
++ * A held direction can select several items before the next draw. Match the
++ * click to the row nearest the highlight, once per displayed change. The
++ * target is a bound, not a count of clicks to play later. A reversal can
++ * cancel a step that never appeared. The first press has already sounded.
++ */
++class HeldListSound
++{
++public:
++  void Arm(uint64_t previous, uint64_t ticket, int action, ListPosition from, ListPosition to)
++  {
++    if (!m_ticket || m_ticket != previous || m_target != from)
++      m_last = from;
++    m_ticket = ticket;
++    m_target = to;
++    m_action = action;
++    m_drawn = false;
++  }
++
++  bool Pending() const { return m_ticket != 0; }
++  void Cancel() { m_ticket = 0; }
++
++  void Draw(ListPosition target, float pixels, float size)
++  {
++    if (target != m_target || !(size > 0) || !std::isfinite(size))
++    {
++      Cancel();
++      return;
++    }
++    // Resolve a half-row toward the next step in either direction, including
++    // the negative offsets of a wrapping list.
++    const double position = static_cast<double>(pixels) / static_cast<double>(size);
++    const double row = m_last.row + std::round(position - m_last.row);
++    if (!std::isfinite(row))
++    {
++      Cancel();
++      return;
++    }
++    // The previous press may still be scrolling toward its target.
++    const int low = std::min(m_last.row, target.row);
++    const int high = std::max(m_last.row, target.row);
++    const double bounded = std::clamp(row, static_cast<double>(low), static_cast<double>(high));
++    m_visible = {static_cast<int>(bounded), target.slot};
++    m_drawn = true;
++  }
++
++  int Presented(uint64_t ticket)
++  {
++    if (!m_ticket || ticket != m_ticket || !m_drawn)
++    {
++      Cancel();
++      return 0;
++    }
++    m_drawn = false;
++    if (m_visible == m_target)
++      Cancel();
++    if (m_visible == m_last)
++      return 0;
++    m_last = m_visible;
++    return m_action;
++  }
++
++private:
++  uint64_t m_ticket{0};
++  int m_action{0};
++  ListPosition m_last{};
++  ListPosition m_target{};
++  ListPosition m_visible{};
++  bool m_drawn{false};
++};
++
+ } // namespace INPUT
+ } // namespace KODI
+diff --git a/xbmc/input/InputManager.cpp b/xbmc/input/InputManager.cpp
+index f1a8f4f8d0dea347c2d1c857dce1187ff407ce7d..256a25c5480c91ed52042250c1ced330df0edaab 100644
+--- a/xbmc/input/InputManager.cpp
++++ b/xbmc/input/InputManager.cpp
+@@ -781,22 +781,25 @@ bool CInputManager::AlwaysProcess(const CAction& action)
+ namespace
+ {
+ // Hades: what a held key can change that one sees (KODI::INPUT::GuiFocusState)
+-KODI::INPUT::GuiFocusState GuiFocus(CGUIComponent& gui)
++// All three callers hold the graphics lock while inspecting the focused control.
++CGUIControl* FocusedControl(CGUIComponent& gui, int& id)
+ {
+-  KODI::INPUT::GuiFocusState state;
+-  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
+-  if (!winSystem)
+-    return state;
+-  std::unique_lock<CCriticalSection> lock(winSystem->GetGfxContext());
+   const CGUIWindowManager& windows = gui.GetWindowManager();
+-  state.window = windows.GetActiveWindowOrDialog();
+-  const CGUIWindow* window = windows.GetWindow(state.window);
+-  const CGUIControl* control = window ? window->GetFocusedControl() : nullptr;
++  id = windows.GetActiveWindowOrDialog();
++  const CGUIWindow* window = windows.GetWindow(id);
++  return window ? window->GetFocusedControl() : nullptr;
++}
++
++KODI::INPUT::GuiFocusState GuiFocus(CGUIComponent& gui, CGUIBaseContainer*& list)
++{
++  KODI::INPUT::GuiFocusState state;
++  CGUIControl* control = FocusedControl(gui, state.window);
+   if (!control)
+     return state;
+   state.control = control;
+   state.controlId = control->GetID();
+-  if (const auto* list = dynamic_cast<const CGUIBaseContainer*>(control))
++  list = dynamic_cast<CGUIBaseContainer*>(control);
++  if (list)
+     state.item = list->GetSelectedItem();
+   else
+     state.text = control->GetDescription();
+@@ -815,14 +818,44 @@ bool CInputManager::ExecuteInputAction(const CAction& action)
+   // (KODI::INPUT::HeldActionPlaysSound())
+   if (action.GetHoldTime())
+   {
+-    const KODI::INPUT::GuiFocusState before =
+-        gui ? GuiFocus(*gui) : KODI::INPUT::GuiFocusState{};
++    KODI::INPUT::GuiFocusState before;
++    KODI::INPUT::ListPosition origin{};
++    if (auto* winSystem = CServiceBroker::GetWinSystem(); gui && winSystem)
++    {
++      std::unique_lock<CCriticalSection> lock(winSystem->GetGfxContext());
++      CGUIBaseContainer* list{nullptr};
++      before = GuiFocus(*gui, list);
++      if (list)
++        origin = list->SoundPosition();
++    }
++
+     bResult = g_application.OnAction(action);
+-    if (gui && KODI::INPUT::HeldActionPlaysSound(bResult, before, GuiFocus(*gui)))
++    gui = CServiceBroker::GetGUI();
++    bool play{false};
++    if (auto* winSystem = CServiceBroker::GetWinSystem(); gui && winSystem)
++    {
++      std::unique_lock<CCriticalSection> lock(winSystem->GetGfxContext());
++      CGUIBaseContainer* list{nullptr};
++      const auto after = GuiFocus(*gui, list);
++      play = KODI::INPUT::HeldActionPlaysSound(bResult, before, after);
++      if (play && list && before.window == after.window && before.control == after.control &&
++          before.controlId == after.controlId && before.item != after.item)
++      {
++        const auto ticket = ++m_nextListSound;
++        list->HeldSound().Arm(m_pendingListSound.load(), ticket, action.GetID(), origin,
++                              list->SoundPosition());
++        m_pendingListSound = ticket;
++        play = false;
++      }
++      else if (play)
++        m_pendingListSound.store(0, std::memory_order_relaxed);
++    }
++    if (play)
+       gui->GetAudioManager().PlayActionSound(action);
+   }
+   else
+   {
++    m_pendingListSound.store(0, std::memory_order_relaxed);
+     if (gui)
+       gui->GetAudioManager().PlayActionSound(action);
+ 
+@@ -831,6 +864,35 @@ bool CInputManager::ExecuteInputAction(const CAction& action)
+   return bResult;
+ }
+ 
++void CInputManager::OnGuiPresented()
++{
++  // No focus lookup, lock or sound lookup outside a pending held movement.
++  if (!m_pendingListSound.load(std::memory_order_relaxed))
++    return;
++
++  auto* gui = CServiceBroker::GetGUI();
++  auto* winSystem = CServiceBroker::GetWinSystem();
++  if (!gui || !winSystem)
++    return;
++
++  int action{0};
++  {
++    std::unique_lock<CCriticalSection> lock(winSystem->GetGfxContext());
++    int window;
++    auto* list = dynamic_cast<CGUIBaseContainer*>(FocusedControl(*gui, window));
++    if (list && list->IsVisible() && list->HasFocus())
++    {
++      action = list->HeldSound().Presented(m_pendingListSound.load());
++      if (!list->HeldSound().Pending())
++        m_pendingListSound.store(0, std::memory_order_relaxed);
++    }
++    else
++      m_pendingListSound.store(0, std::memory_order_relaxed);
++  }
++  if (action)
++    gui->GetAudioManager().PlayActionSound(CAction(action));
++}
++
+ bool CInputManager::HasBuiltin(const std::string& command)
+ {
+   return false;
+diff --git a/xbmc/input/InputManager.h b/xbmc/input/InputManager.h
+index 3e41d0f5df3b03aff3e5c75228025c81efa1ebe1..67e59d223ea7c80a3969d601b297e054cb3bc35a 100644
+--- a/xbmc/input/InputManager.h
++++ b/xbmc/input/InputManager.h
+@@ -19,6 +19,8 @@
+ #include "utils/Observer.h"
+ #include "windowing/XBMC_events.h"
+ 
++#include <atomic>
++#include <cstdint>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -225,6 +227,9 @@ public:
+    */
+   void QueueAction(const CAction& action);
+ 
++  //! Deliver at most one pending list sound after both eyes and all dirty regions.
++  void OnGuiPresented();
++
+   /*!
+    * \brief Process CEC input
+    */
+@@ -304,6 +309,9 @@ private:
+ 
+   std::map<std::string, std::map<int, float>> m_lastAxisMap;
+ 
++  // A pending click belongs to the control that holds this ticket.
++  std::atomic<uint64_t> m_pendingListSound{0};
++  uint64_t m_nextListSound{0};
+   std::vector<CAction> m_queuedActions;
+   CCriticalSection m_actionMutex;
+ 

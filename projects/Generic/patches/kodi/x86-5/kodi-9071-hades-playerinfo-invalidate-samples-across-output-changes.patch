@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:20:27 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Invalidate samples across output changes
+
+Give changes in the display signal their own revision. Readers can
+reject a mixed sample without requesting all playback details again
+or disturbing another reader.
+---
+ xbmc/guilib/GUIWindow.cpp                     | 10 +++++--
+ xbmc/guilib/GUIWindow.h                       |  3 +-
+ xbmc/interfaces/legacy/Window.cpp             |  5 ++--
+ xbmc/utils/PlaybackSummary.h                  |  2 +-
+ xbmc/utils/PlayerInfoPublishing.h             | 28 ++++++++++++++++---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 15 ++++++++--
+ 6 files changed, 51 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index ed4c34607d3a248dd0e3ff246f8378c4fa9eeb19..f7efab4978e6a9af3f6742ea21d3ff94b543f73d 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -1260,11 +1260,17 @@ uint64_t CGUIWindow::BeginPlayerInfo()
+   return m_playerInfoReaders ? m_playerInfoReaders->Begin() : 0;
+ }
+ 
+-void CGUIWindow::FinishPlayerInfo(uint64_t epoch)
++uint64_t CGUIWindow::PausePlayerInfo()
++{
++  std::unique_lock<CCriticalSection> lock(*this);
++  return m_playerInfoReaders ? m_playerInfoReaders->Pause() : 0;
++}
++
++void CGUIWindow::FinishPlayerInfo(uint64_t epoch, bool settled)
+ {
+   std::unique_lock<CCriticalSection> lock(*this);
+   if (m_playerInfoReaders)
+-    m_playerInfoReaders->Finish(epoch);
++    m_playerInfoReaders->Finish(epoch, settled);
+ }
+ 
+ std::vector<std::string> CGUIWindow::GetPropertyNames() const
+diff --git a/xbmc/guilib/GUIWindow.h b/xbmc/guilib/GUIWindow.h
+index c388834a2e5c65cd701caf07be778c3f74d9b218..bf4fcbbf4ba717080c8debfc7103733f7db1e40e 100644
+--- a/xbmc/guilib/GUIWindow.h
++++ b/xbmc/guilib/GUIWindow.h
+@@ -208,7 +208,8 @@ public:
+   bool PlayerInfoRequested(std::chrono::steady_clock::time_point now);
+   uint64_t PlayerInfoEpoch() const;
+   uint64_t BeginPlayerInfo();
+-  void FinishPlayerInfo(uint64_t epoch);
++  uint64_t PausePlayerInfo();
++  void FinishPlayerInfo(uint64_t epoch, bool settled);
+ 
+   /*! \brief Retrieve names of all properties of this window
+    \return the property names
+diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
+index 586da9ea069ee02dfd4372af6fdd1af28a0a6dc7..3d3b1a46e088307ac81d8b7f91342a60a7d0e2ce 100644
+--- a/xbmc/interfaces/legacy/Window.cpp
++++ b/xbmc/interfaces/legacy/Window.cpp
+@@ -640,7 +640,7 @@ namespace XBMCAddon
+       if (iWindowId == WINDOW_HOME)
+       {
+         if (!m_homeLifetime || !m_homeLifetime->valid || lowerKey == DETAIL_API ||
+-            lowerKey == DETAIL_REVISION)
++            lowerKey == DETAIL_REVISION || lowerKey == DETAIL_SAMPLE)
+           return;
+         if (lowerKey == SCOPED_REQUEST)
+         {
+@@ -671,7 +671,8 @@ namespace XBMCAddon
+           return "1";
+         if (lowerKey == SCOPED_REQUEST)
+           return m_playerInfoRequest && m_playerInfoRequest->valid ? "1" : "";
+-        if (lowerKey == DETAIL_REVISION || lowerKey.starts_with(DETAIL_PREFIX))
++        if (lowerKey == DETAIL_REVISION || lowerKey == DETAIL_SAMPLE ||
++            lowerKey.starts_with(DETAIL_PREFIX))
+           return ref(window)->GetPlayerInfoRequest(lowerKey);
+       }
+       std::string value = ref(window)->GetProperty(lowerKey).asString();
+diff --git a/xbmc/utils/PlaybackSummary.h b/xbmc/utils/PlaybackSummary.h
+index beb7d691e0b21e18fed59ffa9e12a5ebe4edd822..9a63d2ffd4d9c523ebd31b6d2d1c69bbf2a207b1 100644
+--- a/xbmc/utils/PlaybackSummary.h
++++ b/xbmc/utils/PlaybackSummary.h
+@@ -166,7 +166,7 @@ public:
+   }
+ 
+   State GetState() const { return m_state; }
+-  bool ReadyFor(unsigned int video) const { return m_state == State::READY && video == m_video; }
++  bool CanSample(unsigned int video) const { return m_state == State::NONE || video == m_video; }
+ 
+ private:
+   State m_state{State::NONE};
+diff --git a/xbmc/utils/PlayerInfoPublishing.h b/xbmc/utils/PlayerInfoPublishing.h
+index 25c15e5cc78d53acefa738b49a249f08e7f35e97..bae0c17495d0456e5b9d7ba28efda2530c6de18b 100644
+--- a/xbmc/utils/PlayerInfoPublishing.h
++++ b/xbmc/utils/PlayerInfoPublishing.h
+@@ -28,6 +28,7 @@ constexpr const char* CHECK_RUNNING_PROPERTY = "hades.check.running";
+ constexpr const char* DETAIL_API = "hades.info.api";
+ constexpr const char* SCOPED_REQUEST = "hades.info.request";
+ constexpr const char* DETAIL_REVISION = "hades.info.revision";
++constexpr const char* DETAIL_SAMPLE = "hades.info.sample";
+ constexpr std::string_view DETAIL_PREFIX{"hades.info.request."};
+ 
+ struct ScopedRequest
+@@ -86,6 +87,8 @@ public:
+ 
+   std::string Read(const std::string& key, Time now) const
+   {
++    if (key == DETAIL_SAMPLE)
++      return m_sample ? std::to_string(m_sample) : "";
+     if (key == DETAIL_REVISION)
+       return m_revision ? std::to_string(m_revision) : "";
+     if (!Valid(key))
+@@ -99,7 +102,7 @@ public:
+     Invalidate();
+     m_request.reset();
+     m_named.clear();
+-    m_revision = 0;
++    m_sample = m_revision = 0;
+     m_epoch.store(Next(), std::memory_order_release);
+   }
+ 
+@@ -109,14 +112,30 @@ public:
+   //! fields. A cleared or replaced Home cannot finish an older publication.
+   uint64_t Begin()
+   {
+-    m_revision = 0;
++    m_sample = m_revision = 0;
+     return Epoch();
+   }
+ 
+-  void Finish(uint64_t epoch)
++  //! Output and Dolby Vision properties have their own clock. A change
++  //! interrupts a check sample, but leaves the detail revision alone.
++  uint64_t Pause()
++  {
++    if (!m_sample)
++      return 0;
++    m_sample = 0;
++    return Epoch();
++  }
++
++  //! A completed sample is useful even for audio and before a video
++  //! settles. Only settled video details get a revision.
++  void Finish(uint64_t epoch, bool settled)
+   {
+     if (epoch == Epoch())
+-      m_revision = Next();
++    {
++      m_sample = Next();
++      if (settled)
++        m_revision = m_sample;
++    }
+   }
+ 
+ private:
+@@ -151,6 +170,7 @@ private:
+   std::map<std::string, Time> m_named;
+   std::atomic<uint64_t> m_epoch{Next()};
+   uint64_t m_revision{0};
++  uint64_t m_sample{0};
+ };
+ 
+ //! What of the player information is published at a frame: its values (the hades.out.*,
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 0aa42816f6489263ef270bff9085b5a9201a0294..19e33a583772d8319f185912f38c31049f59b1cb 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -13996,11 +13996,14 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+   // adapted to the display, the upscaler), from their last window (ConversionPassTimes())
+   if (!native && m_dvConvertBridge && now - m_convPassesAt < std::chrono::seconds(12))
+     info["hades.dv.passes"] = m_convPasses;
++  std::optional<uint64_t> outputEpoch;
+   for (const auto& [key, value] : info)
+   {
+     auto& published = m_dvPublished[key];
+     if (published != value)
+     {
++      if (m_playerInfoShown && !outputEpoch)
++        outputEpoch = home->PausePlayerInfo();
+       // (Hades: a value of the page that changes while it is open is lit for a moment)
+       if (m_playerInfoPage && InfoFlashKey(key))
+         m_infoFlash.Observe(key, published, value, now);
+@@ -14008,6 +14011,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+       published = value;
+     }
+   }
++  if (outputEpoch && *outputEpoch)
++    home->FinishPlayerInfo(*outputEpoch, false);
+   // Hades: the kind of signal, for the picture mode of a projector (network/ProjectorFeed.h); a
+   // connector without HDR_OUTPUT_METADATA cannot send HDR: it sends SDR (an unreadable blob says
+   // nothing)
+@@ -17632,9 +17637,15 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+     }
+   }
+ #ifdef HAVE_DVBRIDGE
+-  if (publishing.values && m_playSummary.ReadyFor(detailsVideo) &&
++  if (publishing.values && m_playSummary.CanSample(detailsVideo) &&
+       detailsVideo == DVBRIDGE::VideoNumber())
+-    home->FinishPlayerInfo(detailsEpoch);
++  {
++    const bool settled = m_playSummary.GetState() == KODI::UTILS::PLAYBACK_SUMMARY::State::READY;
++    home->FinishPlayerInfo(detailsEpoch, settled);
++  }
++#else
++  if (publishing.values)
++    home->FinishPlayerInfo(detailsEpoch, false);
+ #endif
+   // Hades: what changed is lit (hades.f.<key without "hades.">: 1) and put out again
+   const auto flash = [home](const std::string& key, bool lit) {

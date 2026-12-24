@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:20:26 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Report the SDR target used for the
+ picture
+
+Carry the actual white level and gamma with the mapped texture.
+A configured target alone would mislabel unconverted video and
+conversions using a different tone curve.
+---
+ .../xml/DialogPlayerProcessInfo.xml           |  22 ++++
+ system/hades/DialogHadesPlayerInfo.xml        | 115 ++++++++++++++++++
+ tools/dvbridge/dvbridge_render.c              |   8 +-
+ tools/dvbridge/dvbridge_render.h              |   2 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  16 ++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   2 +-
+ 6 files changed, 160 insertions(+), 5 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index 72387a760350fafa44cb209624ff6a446785ea06..741e63c10845568c984fd2933bcb5353c5acc5ac 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -1353,8 +1353,30 @@
+ 					</include>
+ 					<control type="group">
+ 						<width>530</width>
++						<visible>String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) | String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) | !String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))</visible>
+ 						<height>16</height>
+ 					</control>
++					<!-- The SDR display the bridge mapped this picture to. The output column
++					     already reports the link. Keep these apart from the HDR metadata below. -->
++					<include content="HadesPanelHeading">
++						<param name="label" value="$ADDON[skin.estuary 64551]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) + !String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) + String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))"/>
++						<param name="width" value="530"/>
++					</include>
++					<include content="HadesPanelRow">
++						<param name="name" value="$LOCALIZE[742]"/>
++						<param name="value" value="$INFO[Window(Home).Property(hades.video.sdrwhite),, cd/m²]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) + !String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) + String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))"/>
++						<param name="width" value="530"/>
++						<param name="height" value="32"/>
++					</include>
++					<include content="HadesPanelRow">
++						<param name="name" value="$LOCALIZE[466]"/>
++						<param name="value" value="$INFO[Window(Home).Property(hades.video.sdrgamma)]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) + !String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) + String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))"/>
++						<param name="width" value="530"/>
++						<param name="height" value="32"/>
++					</include>
+ 					<include content="HadesPanelHeading">
+ 						<param name="kicker" value="$ADDON[skin.estuary 52744]"/>
+ 						<param name="label" value="$ADDON[skin.estuary 51803]"/>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 7dc77464d310ef0ebc0035d6536ec0d8bcde2251..3bb830ab3622a78c01e3b18f59182158e524c981 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -4135,8 +4135,123 @@
+ 					</control>
+ 					<control type="group">
+ 						<width>530</width>
++						<visible>String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) | String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) | !String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))</visible>
+ 						<height>16</height>
+ 					</control>
++					<control type="group">
++						<width>530</width>
++						<height>48</height>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) + !String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) + String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>530</width>
++							<height>36</height>
++							<aligny>center</aligny>
++							<font>font20_title</font>
++							<textcolor>FFA9B6CC</textcolor>
++							<label>[UPPERCASE]$ADDON[skin.estuary 64551][/UPPERCASE]</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<top>40</top>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF2A2E37">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++					</control>
++					<control type="group">
++						<width>530</width>
++						<height>32</height>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) + !String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) + String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>250</width>
++							<height>32</height>
++							<aligny>center</aligny>
++							<font>font10</font>
++							<textcolor>FF8C93A1</textcolor>
++							<label>$LOCALIZE[742]</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="label">
++							<left>250</left>
++							<top>0</top>
++							<width>280</width>
++							<height>32</height>
++							<align>right</align>
++							<aligny>center</aligny>
++							<font>font12</font>
++							<textcolor>FFEEF1F6</textcolor>
++							<label>$INFO[Window(Home).Property(hades.video.sdrwhite),, cd/m²]</label>
++							<scroll estuary="false">true</scroll>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<bottom>0</bottom>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++					</control>
++					<control type="group">
++						<width>530</width>
++						<height>32</height>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) + !String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) + String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>250</width>
++							<height>32</height>
++							<aligny>center</aligny>
++							<font>font10</font>
++							<textcolor>FF8C93A1</textcolor>
++							<label>$LOCALIZE[466]</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="label">
++							<left>250</left>
++							<top>0</top>
++							<width>280</width>
++							<height>32</height>
++							<align>right</align>
++							<aligny>center</aligny>
++							<font>font12</font>
++							<textcolor>FFEEF1F6</textcolor>
++							<label>$INFO[Window(Home).Property(hades.video.sdrgamma)]</label>
++							<scroll estuary="false">true</scroll>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<bottom>0</bottom>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++					</control>
+ 					<control type="group">
+ 						<width>530</width>
+ 						<height>48</height>
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index c3842d3331ee5c9f7b3be0481b0b34d317e96bf3..a428106d11f89c8884c3206689cb4b18740a08b2 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -4337,7 +4337,10 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         }
+     } else if (ok) {
+         /* Keep the processing with the pixels, even across the two views of a 3D picture. */
+-        if (kept < 0)
++        if (kept < 0) {
++            /* sdr describes the input. Only an active SDR mapping supplies a display target. */
++            const struct dvbridge_hdr10_mapping *m = &r->hdr10_mapping;
++            const bool to_sdr = m->enabled && m->target == DVBRIDGE_HDR10_TARGET_SDR;
+             r->picture_info[into] = (struct dvbridge_picture_info){
+                 .view = view,
+                 .upscaler = r->upscaled && up ? up->method : 0,
+@@ -4346,7 +4349,10 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+                 .hdr = !sdr,
+                 .hdr10plus = r->curve_given,
+                 .fits = r->curve_fits,
++                .sdr_white = to_sdr ? m->peak : 0.0f,
++                .sdr_gamma = to_sdr ? (m->gamma != 0.0f ? m->gamma : m->gamma22 ? 2.2f : 2.4f) : 0.0f,
+             };
++        }
+         r->hdr10_shown = into;
+         r->hdr10_whole = true;
+         /* Hades: taken from the texture that held it, or kept with what it was drawn from */
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index d2b848527b38ffde75e15a9a68bd06260bf290da..1f7374f1b102ee84135ece3d023c6aba0e7bf25b 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -253,6 +253,8 @@ struct dvbridge_picture_info {
+     struct dvbridge_view view;
+     int upscaler, curve;
+     bool mapped, hdr, hdr10plus, fits;
++    /* SDR output target of this texture (white in cd/m2, display gamma). Both zero otherwise. */
++    float sdr_white, sdr_gamma;
+ };
+ const struct dvbridge_picture_info *dvbridge_render_picture_info(const struct dvbridge_renderer *renderer);
+ /* Hades: a render with the upscaler's shaders failed on this GPU (libplacebo turned one of them off, or the render
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index d3c6ccc42ba0d5627a8639de9eb2fc3a93c0c2e2..ec6381e1601c156cbbfea895e37c777a70cfac19 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7050,7 +7050,7 @@ static_assert(KODI::UPSCALER::OFF == DVBRIDGE_UPSCALE_OFF &&
+               "the settings, UpscalerChoice.h and dvbridge_upscale.h number the upscalers alike");
+ 
+ // Read the last successful picture only while the panel is open. This never queries the GPU.
+-std::pair<std::string, std::string> CWinSystemGbmGLESContext::VideoProcessing() const
++void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string>& info) const
+ {
+   const bool tunnel = m_outputHandover.HeldHdr10Tunnel();
+   const bool native = m_dvSignalling && !tunnel && !m_dvMenus;
+@@ -7140,7 +7140,15 @@ std::pair<std::string, std::string> CWinSystemGbmGLESContext::VideoProcessing()
+                                   : EstuaryWord(64580, "Tone curve");
+     return label + "  " + name;
+   };
+-  return {scaling(), tone()};
++  info["hades.video.scaling"] = scaling();
++  info["hades.video.tonemap"] = tone();
++  // The settings can already be for a later video. A cached or repeated picture keeps
++  // its own target, even when HDR10+ supplies the tone curve.
++  if (picture && picture->mapped && picture->sdr_white > 0.0f && picture->sdr_gamma > 0.0f)
++  {
++    info["hades.video.sdrwhite"] = StringUtils::Format("{:.0f}", picture->sdr_white);
++    info["hades.video.sdrgamma"] = StringUtils::Format("{:.1f}", picture->sdr_gamma);
++  }
+ }
+ 
+ void CWinSystemGbmGLESContext::TakeUpscaler(int method,
+@@ -16793,6 +16801,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       {"hades.video.upscalerscope", ""},
+       {"hades.video.scaling", ""},
+       {"hades.video.tonemap", ""},
++      {"hades.video.sdrwhite", ""},
++      {"hades.video.sdrgamma", ""},
+       {"hades.video.color", ""},
+       {"hades.video.colorkind", ""},
+       {"hades.video.matrix", ""},
+@@ -17420,7 +17430,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+     info["hades.video.upscaler"] = CGUIDialogVideoSettings::UpscalerChoiceName();
+     info["hades.video.upscalerscope"] = CGUIDialogVideoSettings::UpscalerScopeName();
+     if (publishing.values)
+-      std::tie(info["hades.video.scaling"], info["hades.video.tonemap"]) = VideoProcessing();
++      VideoProcessing(info);
+ #endif
+     // decoded to PCM where the settings are why (passthrough off, or off for this format): the sync
+     // to the display is told where the sink is opened
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index c5a641a12f7fc11a9049d4eceb93c2984880163c..29423936d10a7d027b27232fd798900947ecd8bf 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1253,7 +1253,7 @@ private:
+   bool m_curveFromPlayer{false};
+   bool m_upscaleRequested{false};
+   bool m_upscaleSmall{false};
+-  std::pair<std::string, std::string> VideoProcessing() const;
++  void VideoProcessing(std::map<std::string, std::string>& info) const;
+   //! Hades (V11): the upscaler of the video is for native Dolby Vision (TakeUpscaler()), on the native bridge
+   std::atomic<bool> m_upscaleNative{false};
+   // Hades: the 3D LUT of the display (LutFor()): each kind's LUT read and converted off the render thread (CLutLoader:

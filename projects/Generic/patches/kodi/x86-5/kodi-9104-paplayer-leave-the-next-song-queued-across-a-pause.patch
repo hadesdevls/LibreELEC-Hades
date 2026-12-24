@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:16:09 +0000
+Subject: [PATCH] [PAPlayer] Leave the next song queued across a pause
+
+A prepared stream is already paused. Its fade never completed, so a
+pause could stall for a second. Resuming that stream started the next
+song on top of the one the listener was still playing.
+
+Fade and resume only streams that have started. Leave the handoff
+to the current stream or the crossfade schedule. Keep the stop flags
+for all streams so closing the player can retire them together.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index f0c402f917f9380911398e874b31e1ed51243438..247abbe27814015c6abff2c95eb55f6dfbb8b3dd 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -66,7 +66,9 @@ void PAPlayer::SoftStart(bool wait/* = false */)
+   for(StreamList::iterator itt = m_streams.begin(); itt != m_streams.end(); ++itt)
+   {
+     StreamInfo* si = *itt;
+-    if (si->m_fadeOutTriggered)
++    // The next song is already buffered but still belongs to the
++    // gapless handoff or the scheduled crossfade.
++    if (!si->m_started || si->m_fadeOutTriggered)
+       continue;
+ 
+     si->m_stream->Resume();
+@@ -107,7 +109,8 @@ void PAPlayer::SoftStop(bool wait/* = false */, bool close/* = true */)
+   for(StreamList::iterator itt = m_streams.begin(); itt != m_streams.end(); ++itt)
+   {
+     StreamInfo* si = *itt;
+-    if (si->m_stream)
++    // An unstarted stream is paused. Its fade could never finish.
++    if (si->m_started && si->m_stream)
+       si->m_stream->FadeVolume(1.0f, 0.0f, FAST_XFADE_TIME);
+ 
+     if (close)
+@@ -136,7 +139,7 @@ void PAPlayer::SoftStop(bool wait/* = false */, bool close/* = true */)
+       for(StreamList::iterator itt = m_streams.begin(); itt != m_streams.end(); ++itt)
+       {
+         StreamInfo* si = *itt;
+-        if (si->m_stream && si->m_stream->IsFading())
++        if (si->m_started && si->m_stream && si->m_stream->IsFading())
+         {
+           lock.unlock();
+           wait = true;
+@@ -153,7 +156,8 @@ void PAPlayer::SoftStop(bool wait/* = false */, bool close/* = true */)
+       for(StreamList::iterator itt = m_streams.begin(); itt != m_streams.end(); ++itt)
+       {
+         StreamInfo* si = *itt;
+-        si->m_stream->Pause();
++        if (si->m_started && si->m_stream)
++          si->m_stream->Pause();
+       }
+     }
+   }

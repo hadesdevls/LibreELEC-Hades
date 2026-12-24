@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:34:44 +0000
+Subject: [PATCH] [Hades][Video] Defer list updates while a thumbnail is
+ loading
+
+Finding an item reads its tags and an update can reorder the list.
+Waiting for a busy item held up the window, sometimes on a network
+read.
+
+Queue the updates in order and let the loader notify the window
+once the current item and its observer finish. Drain the old list
+before switching folders and ignore stale notices after a profile
+change. Keep explicit holds for playback and dialogs.
+---
+ xbmc/GUIUserMessages.h                        |   3 +
+ xbmc/video/windows/GUIWindowVideoBase.cpp     | 167 ++++++++++++++++--
+ xbmc/video/windows/GUIWindowVideoBase.h       |  22 +++
+ xbmc/video/windows/GUIWindowVideoNav.cpp      |   3 +-
+ xbmc/video/windows/GUIWindowVideoPlaylist.cpp |   1 +
+ 5 files changed, 177 insertions(+), 19 deletions(-)
+
+diff --git a/xbmc/GUIUserMessages.h b/xbmc/GUIUserMessages.h
+index 5969eeb96c3facea15da8999dba1433a2ce2073c..b564387aed92b9f2cbf66da4036ec233523e07ea 100644
+--- a/xbmc/GUIUserMessages.h
++++ b/xbmc/GUIUserMessages.h
+@@ -155,3 +155,6 @@ constexpr const int GUI_MSG_PLAYBACK_SPEED_CHANGED = GUI_MSG_USER + 50;
+ 
+ // Resume the video folder after the window has opened. Parameter 1 identifies this return.
+ constexpr const int GUI_MSG_RETURN_TO_VIDEO_SHARE = GUI_MSG_USER + 51;
++
++// The video list can apply its pending updates. Parameter 1 identifies the batch.
++constexpr const int GUI_MSG_VIDEO_ITEMS_READY = GUI_MSG_USER + 52;
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index 8dbd44730ac92e1e0510fd57ce3a67eacea9a193..9e417eea97cb67985ada2bacacf7ede291c7a8e3 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -71,14 +71,19 @@
+ #include "video/guilib/VideoPlayActionProcessor.h"
+ #include "video/guilib/VideoSelectActionProcessor.h"
+ #include "view/GUIViewState.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <ranges>
+ #include <string>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ using namespace XFILE;
+@@ -106,7 +111,128 @@ CGUIWindowVideoBase::CGUIWindowVideoBase(int id, const std::string &xmlFile)
+   m_dlgProgress = NULL;
+ }
+ 
+-CGUIWindowVideoBase::~CGUIWindowVideoBase() = default;
++CGUIWindowVideoBase::~CGUIWindowVideoBase()
++{
++  // The loader is joined by its destructor. Let it stop before releasing the list.
++  if (m_videoUpdates)
++    m_thumbLoader.StopAsync();
++}
++
++CGUIWindowVideoBase::VideoUpdates::VideoUpdates(CBackgroundInfoLoader& loader,
++                                               int window,
++                                               unsigned int profileGeneration)
++  : id([]
++       {
++         static std::atomic<int64_t> next{0};
++         return ++next;
++       }()),
++    profile(profileGeneration),
++    hold(loader,
++         [window, batch = id]
++         {
++           if (auto* gui = CServiceBroker::GetGUI(); gui && !g_application.IsStopping())
++           {
++             CGUIMessage ready(GUI_MSG_VIDEO_ITEMS_READY, 0, 0, batch);
++             gui->GetWindowManager().SendThreadMessage(ready, window);
++           }
++         })
++{
++}
++
++void CGUIWindowVideoBase::UpdateVideoItem(CGUIMessage& message)
++{
++  // IsSamePath reads tags and properties before UpdateItem writes them. An update
++  // may also sort the entire list. Let the loader finish its current item first.
++  if (!m_videoUpdates && !m_thumbLoader.IsLoading())
++  {
++    CGUIMediaWindow::OnMessage(message);
++    return;
++  }
++
++  const bool first = !m_videoUpdates;
++  if (first)
++  {
++    m_videoUpdates.emplace(m_thumbLoader, GetID(), m_profileGeneration);
++    if (m_videoUpdates->hold.Ready())
++    {
++      ApplyVideoUpdates(&message);
++      return;
++    }
++  }
++
++  const auto source = std::static_pointer_cast<CFileItem>(message.GetItem());
++  const bool reading = m_videoUpdates->hold.IsReading(source.get());
++  if (!reading && !IsActive() && !(message.GetParam2() & GUI_MSG_FLAG_FORCE_UPDATE))
++  {
++    // An inactive window only needs to invalidate its cache.
++    const auto id = m_videoUpdates->id;
++    CGUIMediaWindow::OnMessage(message);
++    if (first && m_videoUpdates && m_videoUpdates->id == id && m_videoUpdates->messages.empty())
++      m_videoUpdates.reset();
++    return;
++  }
++
++  // A rating dialog can reuse its item for the next change. Keep each value.
++  // If this is the very item being loaded, even copying it must wait.
++  auto& saved = m_videoUpdates->messages.emplace_back(message);
++  if (!reading)
++    saved.SetItem(std::make_shared<CFileItem>(*source));
++}
++
++void CGUIWindowVideoBase::ApplyVideoUpdates(CGUIMessage* first)
++{
++  if (!m_videoUpdates || !m_videoUpdates->hold.Ready())
++    return;
++
++  // Updating the playlist can dispatch another message, replace the list or
++  // switch profiles. Consume each entry before calling into the window.
++  const auto id = m_videoUpdates->id;
++  while (m_videoUpdates && m_videoUpdates->id == id)
++  {
++    if (g_application.IsStopping() || m_videoUpdates->profile != m_profileGeneration)
++      break;
++
++    // Splice, rather than copy, so a nested reset can discard the batch
++    // without invalidating the message in use.
++    std::list<CGUIMessage> current;
++    if (!first)
++    {
++      auto& messages = m_videoUpdates->messages;
++      if (messages.empty())
++        break;
++      current.splice(current.end(), messages, messages.begin());
++      first = &current.front();
++    }
++
++    try
++    {
++      CGUIMediaWindow::OnMessage(*std::exchange(first, nullptr));
++    }
++    catch (...)
++    {
++      // Keep the following updates and always release the loader.
++      CLog::Log(LOGERROR, "Unable to apply an update to the video list");
++    }
++  }
++
++  if (m_videoUpdates && m_videoUpdates->id == id)
++    m_videoUpdates.reset();
++}
++
++void CGUIWindowVideoBase::StopVideoLoader()
++{
++  if (m_thumbLoader.IsLoading())
++    m_thumbLoader.StopThread();
++
++  // The posted notice may still be in the queue. Finish this list before a
++  // different folder (possibly with the same paths and IDs) takes its place.
++  ApplyVideoUpdates();
++}
++
++void CGUIWindowVideoBase::DiscardVideoUpdates()
++{
++  m_videoUpdates.reset();
++}
+ 
+ bool CGUIWindowVideoBase::OnAction(const CAction &action)
+ {
+@@ -134,10 +260,23 @@ bool CGUIWindowVideoBase::OnMessage(CGUIMessage& message)
+ {
+   switch ( message.GetMessage() )
+   {
++  case GUI_MSG_VIDEO_ITEMS_READY:
++  {
++    // A targeted message does not take the graphics context as NOTIFY_ALL does.
++    auto* system = CServiceBroker::GetWinSystem();
++    if (!system || g_application.IsStopping())
++      return true;
++    std::unique_lock lock(system->GetGfxContext());
++    if (m_videoUpdates && m_videoUpdates->id == message.GetParam1AsI64())
++      ApplyVideoUpdates();
++    return true;
++  }
++  case GUI_MSG_WINDOW_RESET:
++    DiscardVideoUpdates();
++    break;
+   case GUI_MSG_WINDOW_DEINIT:
+     m_restartThumbLoader = false;
+-    if (m_thumbLoader.IsLoading())
+-      m_thumbLoader.StopThread();
++    StopVideoLoader();
+     m_database.Close();
+     break;
+ 
+@@ -223,15 +362,12 @@ bool CGUIWindowVideoBase::OnMessage(CGUIMessage& message)
+     }
+     break;
+     case GUI_MSG_NOTIFY_ALL:
+-      if (message.GetParam1() == GUI_MSG_UPDATE_ITEM && message.GetItem())
++      if (message.GetParam1() == GUI_MSG_WINDOW_RESET)
++        DiscardVideoUpdates();
++      else if (message.GetParam1() == GUI_MSG_UPDATE_ITEM && message.GetItem())
+       {
+-        const auto newItem{std::static_pointer_cast<CFileItem>(message.GetItem())};
+-        // the item that CFileItemList::UpdateItem() updates
+-        const auto it{std::ranges::find_if(*m_vecItems, [&newItem](const auto& item)
+-                                           { return item->IsSamePath(newItem.get()); })};
+-        const std::shared_ptr<CFileItem> listItem{it != m_vecItems->end() ? *it : nullptr};
+-        const CBackgroundInfoLoader::CItemHold itemHold{m_thumbLoader, listItem.get()};
+-        return CGUIMediaWindow::OnMessage(message);
++        UpdateVideoItem(message);
++        return true;
+       }
+       break;
+     case GUI_MSG_PLAYBACK_AVSTARTED:
+@@ -706,8 +842,7 @@ bool CGUIWindowVideoBase::UpdateMovieListItem(const std::string& listItemPath,
+     return false;
+ 
+   // stop before the item is read or changed, the loader thread writes it
+-  if (m_thumbLoader.IsLoading())
+-    m_thumbLoader.StopThread();
++  StopVideoLoader();
+ 
+   std::shared_ptr<CFileItem> newItem;
+   if (infoRefreshed)
+@@ -1451,8 +1586,7 @@ bool CGUIWindowVideoBase::PlayItem(const std::shared_ptr<CFileItem>& pItem,
+ bool CGUIWindowVideoBase::Update(const std::string &strDirectory, bool updateFilterPath /* = true */)
+ {
+   m_restartThumbLoader = false;
+-  if (m_thumbLoader.IsLoading())
+-    m_thumbLoader.StopThread();
++  StopVideoLoader();
+ 
+   if (!CGUIMediaWindow::Update(strDirectory, updateFilterPath))
+     return false;
+@@ -1558,8 +1692,7 @@ void CGUIWindowVideoBase::OnFilterItems(const std::string& filter)
+ {
+   m_restartThumbLoader = false;
+   // stop before the items are changed, the loader thread reads them
+-  if (m_thumbLoader.IsLoading())
+-    m_thumbLoader.StopThread();
++  StopVideoLoader();
+ 
+   CGUIMediaWindow::OnFilterItems(filter);
+ 
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.h b/xbmc/video/windows/GUIWindowVideoBase.h
+index 66c2cb5aa4a40bd4e0e6fa6536f552b070d812a2..65cb270243c20762ba7ba78ac027418524340fb5 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.h
++++ b/xbmc/video/windows/GUIWindowVideoBase.h
+@@ -8,12 +8,17 @@
+ 
+ #pragma once
+ 
++#include "guilib/GUIMessage.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "playlists/PlayListTypes.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoThumbLoader.h"
+ #include "windows/GUIMediaWindow.h"
+ 
++#include <cstdint>
++#include <list>
++#include <optional>
++
+ class CGUIWindowVideoBase : public CGUIMediaWindow, public IBackgroundLoaderObserver
+ {
+ public:
+@@ -140,6 +145,9 @@ protected:
+   CGUIDialogProgress* m_dlgProgress;
+   CVideoDatabase m_database;
+ 
++  void StopVideoLoader();
++  void DiscardVideoUpdates();
++
+   CVideoThumbLoader m_thumbLoader;
+   bool m_restartThumbLoader{false}; //!< stopped for playback, restarted if the window stays active
+   KODI::MESSAGING::ThreadMessageCallback m_restartThumbLoaderCallback{
+@@ -147,6 +155,20 @@ protected:
+   bool m_stackingAvailable;
+ 
+ private:
++  struct VideoUpdates
++  {
++    VideoUpdates(CBackgroundInfoLoader& loader, int window, unsigned int profileGeneration);
++
++    const int64_t id;
++    const unsigned int profile;
++    CBackgroundInfoLoader::CListHold hold;
++    std::list<CGUIMessage> messages;
++  };
++
++  void UpdateVideoItem(CGUIMessage& message);
++  void ApplyVideoUpdates(CGUIMessage* first = nullptr);
++  std::optional<VideoUpdates> m_videoUpdates;
++
+   void RestartThumbLoader();
+ 
+   enum class ShowInfoResult
+diff --git a/xbmc/video/windows/GUIWindowVideoNav.cpp b/xbmc/video/windows/GUIWindowVideoNav.cpp
+index 403bb2ee159cc88fea3f6d2aa00056010b118469..8a903ced2a8f56e3f7fc09ec361dfeeda3f8093e 100644
+--- a/xbmc/video/windows/GUIWindowVideoNav.cpp
++++ b/xbmc/video/windows/GUIWindowVideoNav.cpp
+@@ -393,8 +393,7 @@ void CGUIWindowVideoNav::SelectDefaultItem()
+ 
+ bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItemList &items)
+ {
+-  if (m_thumbLoader.IsLoading())
+-    m_thumbLoader.StopThread();
++  StopVideoLoader();
+ 
+   items.ClearArt();
+   items.ClearProperties();
+diff --git a/xbmc/video/windows/GUIWindowVideoPlaylist.cpp b/xbmc/video/windows/GUIWindowVideoPlaylist.cpp
+index 89fa37d3ba593741b4fc0e7845496500163346b3..40c8a51d057a8bb6ec26233f334fae3bed03a5d4 100644
+--- a/xbmc/video/windows/GUIWindowVideoPlaylist.cpp
++++ b/xbmc/video/windows/GUIWindowVideoPlaylist.cpp
+@@ -306,6 +306,7 @@ bool CGUIWindowVideoPlaylist::MoveCurrentPlayListItem(int iItem,
+ 
+ void CGUIWindowVideoPlaylist::ClearPlayList()
+ {
++  DiscardVideoUpdates();
+   ClearFileItems();
+   CServiceBroker::GetPlaylistPlayer().ClearPlaylist(PLAYLIST::Id::TYPE_VIDEO);
+   if (CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist() == PLAYLIST::Id::TYPE_VIDEO)

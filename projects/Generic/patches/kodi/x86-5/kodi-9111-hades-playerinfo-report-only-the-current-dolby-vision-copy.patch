@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:10:19 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Report only the current Dolby Vision copy
+
+A recent timestamp can belong to a discarded picture, a previous
+movie or a fallback to the base layer. Verify the request, the path
+that produced the texture and the video that owns the copy.
+
+Clear the publication time after a failed repeat or a fallback to
+Kodi. Keep the texture for a retry and preserve native signaling.
+
+Fixes: 81695093c03b ("dvbridge: send Dolby Vision as HDR10 where it cannot be sent natively")
+---
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h   |  7 +++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp  | 17 +++++++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h    |  6 +++++-
+ 3 files changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 84d5005a7f42a5f3c6e9c8e712bdbee479ab7be9..91dc5c9b0b6e832439443276dc41fdf698c3eda0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -714,6 +714,13 @@ public:
+   //! The mapping to the display of the pictures that follow (dvbridge_render_hdr10_mapping()),
+   //! after InitializeConversion(). A picture that was drawn with another one is drawn again.
+   void SetConversionMapping(const dvbridge_hdr10_mapping& mapping);
++  //! A mapped base layer can use the same bridge as a Dolby Vision reconstruction.
++  //! Only report the layers of a copied reconstruction from the current video.
++  bool CopiedDVPicture() const
++  {
++    return m_convertCopied && m_convertPath == ConversionPath::REBUILT &&
++           m_convertRequest == m_convertPath && m_convertVideo == ContentMappingVideo();
++  }
+   //! The layers of the last picture that was reconstructed, as the player information names
+   //! them (PresentedDetail): "FEL", "FELGAP", "MELSKIP" (a MEL layer that was not decoded),
+   //! "MEL", "BL"; "" before the first one
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index e60f110c84035ceeabdd16c7f63f16911436c50e..c8854b90f102ff2359dc52c77436c32fe87781fc 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6796,6 +6796,9 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+     }
+     // (Hades: nothing reconstructed in this frame, for the player information)
+     m_dvConvertBridge->ConversionNotShown();
++    // A failed repeat keeps the texture available for another attempt.
++    // Stop reporting the last successful copy until one is shown again.
++    m_dvConvertShown = {};
+     if (reconstructed)
+       m_dvConvertWhy = "its copy into the window failed";
+     else
+@@ -13703,12 +13706,14 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+ 
+   // Every key is always set, empty when it does not apply, so that stale values are cleared.
+   // (Hades: HDR over the tunnel is the HDR10 or HLG it carries, not Dolby Vision)
+-  const bool native = KODI::WINDOWING::GBM::HDR10_TUNNEL::InfoNativeDolbyVision(
+-      m_dvSignalling, m_outputHandover.HeldHdr10Tunnel());
+-  // Hades: reconstructed and sent as HDR10, when a picture was drawn that way in the last second
+-  // (or mapped to SDR, where the output takes no HDR10)
+-  const bool converted = !native && m_dvConvertBridge &&
+-                         now - m_dvConvertShown < std::chrono::seconds(1);
++  const bool tunnel = m_outputHandover.HeldHdr10Tunnel();
++  const bool native =
++      KODI::WINDOWING::GBM::HDR10_TUNNEL::InfoNativeDolbyVision(m_dvSignalling, tunnel);
++  // A recent copy can already be obsolete after a seek, a fallback or a new movie.
++  const bool converted = !native && !tunnel && m_dvConvertBridge &&
++                         m_dvConvertShown != std::chrono::steady_clock::time_point{} &&
++                         now - m_dvConvertShown < std::chrono::seconds(1) &&
++                         m_dvConvertBridge->CopiedDVPicture();
+   const bool convertedSdr = converted && m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_SDR;
+   // Hades: nothing of the output stands in the way and the picture asks for native output: it
+   // is a view setting that keeps it on the ordinary one
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 77dfb8b29b2b7d42110c2735fc7b69eb51221795..146e63f2fd9d61bb96a9cb965932b9dc6dcd636d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -485,7 +485,11 @@ public:
+   //! The renderer discarded its picture and packet together. Render thread only.
+   void DiscardConvertedPicture();
+   //! The renderer fell back to Kodi for the current picture.
+-  void ClearConversionInfo() { m_conversionCopied = false; }
++  void ClearConversionInfo()
++  {
++    m_conversionCopied = false;
++    m_dvConvertShown = {};
++  }
+   //! White (cd/m2) and display gamma of the current SDR conversion, if any. Render thread only.
+   std::optional<std::pair<float, float>> DrawnSdrTarget() const;
+   //! Hades (V11): the upscaler of a video of native Dolby Vision (TakeUpscaler() with native) on the native

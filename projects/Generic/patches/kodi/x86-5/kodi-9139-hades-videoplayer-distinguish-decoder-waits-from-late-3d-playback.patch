@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:08:12 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Distinguish decoder waits from late 3D
+ playback
+
+The player can ask to catch up even when decoding finishes early.
+Reporting a CPU limit here also gives a misleading reason on hardware
+decoders. A window spans 96 pictures, or two seconds at 48 fps.
+
+Describe each trigger in pictures. For a decoder wait, report the
+time spent per picture in the last window. Leave both thresholds,
+the view selection and the timing of the transition unchanged.
+
+Fixes: d0c75203bba3 ("[Hades][VideoPlayer] MV-HEVC: decode both views of 3D HEVC, side by side")
+
+Fixes: 82dfda6c3e50 ("[Hades][VideoPlayer] Find a processor too slow for both views in 4 s")
+
+Fixes: c61b2c8dbad2 ("[Hades][VideoPlayer] MV-HEVC: base view on GPU decoder, second on CPU")
+---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  2 +-
+ .../DVDCodecs/Video/MultiviewPacker.cpp       | 19 ++++++----
+ .../DVDCodecs/Video/MultiviewPacker.h         |  9 ++---
+ xbmc/cores/VideoPlayer/MultiviewChoice.h      | 38 ++++++++-----------
+ 4 files changed, 32 insertions(+), 36 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 7a6bfd99c290bddda23cbc24d11bc9fe30c8a0e4..3a830944d7b2f0898eeb326907825e9e233d11a3 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -810,7 +810,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+           m_multiviewHybrid ? "VAAPI on " : KODI::MULTIVIEW::HybridBaseWhyNot(hybrid),
+           m_multiviewHybrid ? node : std::string(),
+           !m_multiviewHybrid ? ""
+-          : processorSlow    ? " (the processor alone did not decode both views in time)"
++          : processorSlow    ? " (playback fell behind with software decoding)"
+                              : " (the setting says always)");
+ 
+     // otherwise no hardware decoder gives the second view: both are decoded by the processor,
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+index 60b23427e6bf3c4a104614d99af38941f3e4fddc..6061254a463004162e213da477976cf88598cae7 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+@@ -11,6 +11,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ 
+@@ -546,12 +547,12 @@ void CMultiviewPacker::Paced(bool late, bool judged, double busyMs, double fps)
+   if (slow)
+   {
+     m_slow = true;
++    const auto said = KODI::MULTIVIEW::SayWork(m_work, fps);
+     char text[320];
+-    snprintf(text, sizeof(text),
+-             "the processor does not decode both views in time: it gives %.1f pictures of two "
+-             "views a second of its work, measured over two windows of %u pictures in a row, and "
+-             "the video has %.3f",
+-             m_work.rate, KODI::MULTIVIEW::WORK_WINDOW, fps);
++    std::snprintf(text, sizeof(text),
++                  "decoder wait exceeded the limit in %u consecutive windows of %u pictures "
++                  "(last window %.2f ms per picture, video %.3f fps)",
++                  WORK_SLOW_WINDOWS, WORK_WINDOW, said.waitedMs, fps);
+     m_slowText = text;
+     Fail(m_slowText.c_str());
+     return;
+@@ -564,8 +565,12 @@ void CMultiviewPacker::Paced(bool late, bool judged)
+   if (m_slow || !KODI::MULTIVIEW::Paced(m_pace, late, judged))
+     return;
+   m_slow = true;
+-  Fail("the processor does not decode both views in time: the playback fell behind in two "
+-       "windows of four seconds in a row");
++  char text[192];
++  std::snprintf(text, sizeof(text),
++                "playback fell behind on at least %u of %u pictures in each of %u consecutive windows",
++                PACE_LATE_IN_WINDOW, PACE_WINDOW, PACE_SLOW_WINDOWS);
++  m_slowText = text;
++  Fail(m_slowText.c_str());
+ }
+ 
+ void CMultiviewPacker::Sent(bool refused)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+index 33449f6ec993e2aadbf41bf4111fce3f09b9856e..07d2c0265c72828db32682ca30317801d5827caa 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+@@ -100,18 +100,17 @@ public:
+   void Fail(const char* reason);
+ 
+   /*!
+-   * \brief A picture went out: how the playback kept up with it (KODI::MULTIVIEW::Paced()). Where
+-   *        the processor is taken not to keep up, the second view is given up (GivenUp(), Slow())
++   * \brief Track playback delays separately from decoder wait time (KODI::MULTIVIEW::Paced()).
+    */
+   void Paced(bool late, bool judged);
+   /*!
+    * \brief (Hades) The same, with the work of the decoder since the picture before
+-   *        (KODI::MULTIVIEW::Worked()): the processor that cannot keep up is found by it sooner
++   *        (KODI::MULTIVIEW::Worked()), so a long decoder wait can be detected sooner.
+    * \param busyMs the time the player spent in the decoder since the picture before
+    * \param fps the pictures a second of the video (0: not known)
+    */
+   void Paced(bool late, bool judged, double busyMs, double fps);
+-  //! Whether the second view was given up because the processor did not keep up
++  //! Whether playback fell behind or the decoder wait exceeded its limit
+   bool Slow() const { return m_slow; }
+ 
+   //! Whether the stream should go back to the decoder of every other stream, for its base view
+@@ -143,7 +142,7 @@ private:
+   //! (Hades) the windows of the work of the decoder measured since the start or a seek (its rate
+   //! is said in the log for the first three and every 30th)
+   unsigned int m_workWindows{0};
+-  //! (Hades) why the processor was taken not to keep up, where it was by the work of the decoder
++  //! Storage for either timing diagnostic. Fail() retains its address.
+   std::string m_slowText;
+   bool m_slow{false};
+   AVFrame* m_waiting{nullptr}; //!< the picture that waits for the other view of its access unit
+diff --git a/xbmc/cores/VideoPlayer/MultiviewChoice.h b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+index 4311ddb531f932066214bb1e6f7c3ea614b78f2c..c1c76299791d7f02d631fc5e552432dce132c88d 100644
+--- a/xbmc/cores/VideoPlayer/MultiviewChoice.h
++++ b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+@@ -1765,15 +1765,15 @@ inline bool GiveUp(uint64_t paired,
+          refusedInARow >= REFUSED_UNTIL_GIVEN_UP || unshownInARow >= UNSHOWN_UNTIL_GIVEN_UP;
+ }
+ 
+-//! Pictures that go out after a start or a seek before the pace is judged (two seconds of film:
+-//! the player fills its queue and the display mode may change)
++//! Count pictures after a start or seek while the queue fills and the display mode may change.
++//! These intervals depend on the video rate. At 48 fps the grace period covers one second.
+ inline constexpr unsigned int PACE_GRACE = 48;
+-//! The pictures over which the pace is judged (four seconds of film)
++//! Pictures in each playback window (four seconds at 24 fps, two at 48 fps)
+ inline constexpr unsigned int PACE_WINDOW = 96;
+ //! Of them, those that went out while the player was behind, at which a window is a slow one
+ //! (one picture in eight)
+ inline constexpr unsigned int PACE_LATE_IN_WINDOW = 12;
+-//! Slow windows in a row after which the processor is taken not to keep up (eight seconds)
++//! Consecutive slow windows needed to signal sustained playback delay
+ inline constexpr unsigned int PACE_SLOW_WINDOWS = 2;
+ 
+ //! How the pictures of two views keep up with the playback (Paced())
+@@ -1786,8 +1786,8 @@ struct Pace
+ };
+ 
+ /*!
+- * \brief A picture went out of the decoder of both views; whether the processor is now taken
+- *        not to keep up, so that the stream goes back to its base view alone, in 2D
++ * \brief Check for sustained playback delay as each picture leaves the decoder. This signal
++ *        alone does not identify which stage held back playback.
+  * \param late the player was behind when the picture went out: it asked the decoder to drop
+  *        pictures to catch up (DVD_CODEC_CTRL_DROP_ANY), which this decoder never does (a view
+  *        would be dropped without the other: CDVDVideoCodecFFmpeg::SetCodecControl()), so the
+@@ -1795,14 +1795,10 @@ struct Pace
+  * \param judged the picture counts: the player plays at the normal speed and is not dropping
+  *        what comes before the target of a seek
+  *
+- * Decoding two views takes the processor twice the work of one, without the hardware decoder,
+- * and a 3840x2160 view twice more again. Where that is more than the processor does in time, the
+- * player falls behind and drops pictures, again and again: a 3D picture that judders and jumps.
+- * After a start or a seek the first PACE_GRACE pictures are not judged. Then, when in two windows
+- * in a row of PACE_WINDOW pictures one in eight or more went out while the player was behind,
+- * the stream is given up for its base view, which the hardware decodes where it can (the
+- * reason is said in the log and in the player information). A slow moment does not end the 3D:
+- * one window of it is forgotten by the next that keeps up.
++ * Ignore the first PACE_GRACE pictures after a start or seek. The next PACE_SLOW_WINDOWS
++ * windows of PACE_WINDOW pictures must each have at least PACE_LATE_IN_WINDOW late pictures.
++ * One window that keeps up resets the streak. The caller can try hardware decoding of the
++ * base view before switching to 2D.
+  */
+ inline bool Paced(Pace& pace, bool late, bool judged)
+ {
+@@ -1866,12 +1862,12 @@ inline bool StillSlow(const SlowStream& slow, const std::string& file, int width
+ //! Hades: pictures after a start or a seek before the work of the decoder is measured (its threads
+ //! fill, and the first pictures of each cost more)
+ inline constexpr unsigned int WORK_SKIP = 8;
+-//! Hades: the pictures over which the work of the decoder is measured (two seconds of film)
++//! Hades: pictures in a decoder window (two seconds at 24 fps, one at 48 fps)
+ inline constexpr unsigned int WORK_WINDOW = 48;
+ //! Hades: the share of the rate of the video under which a window is a slow one: the decoder gives
+ //! fewer pictures a second of its own work than nine tenths of the pictures of a second of film
+ inline constexpr double WORK_MARGIN = 0.9;
+-//! Hades: slow windows in a row after which the processor is taken not to keep up (four seconds)
++//! Hades: consecutive windows required to report a sustained decoder wait
+ inline constexpr unsigned int WORK_SLOW_WINDOWS = 2;
+ 
+ //! Hades: the work of the decoder of both views, measured (Worked())
+@@ -1895,13 +1891,9 @@ struct Work
+  * \param fps the pictures a second of the video (0 where it is not known: never judged)
+  * \param judged as for Paced()
+  *
+- * Paced() sees that the processor does not keep up only once the playback has fallen behind, again
+- * and again, for eight seconds after a grace of two: ten seconds and more of a picture that
+- * judders. The work of the decoder tells it sooner: where, in two windows in a row of
+- * WORK_WINDOW pictures, it gives fewer pictures a second of its own work than WORK_MARGIN of the
+- * pictures of a second of film, it cannot keep up, and the stream goes back to its base view at
+- * once, about four seconds into the film. A processor that keeps up, or nearly, is left to
+- * Paced(), as before.
++ * After WORK_SKIP pictures, each of WORK_SLOW_WINDOWS consecutive windows of WORK_WINDOW
++ * pictures must fall below WORK_MARGIN of the video rate. A short decoder wait leaves the
++ * separate playback check in Paced() active.
+  */
+ inline bool Worked(Work& work, double busyMs, double fps, bool judged)
+ {

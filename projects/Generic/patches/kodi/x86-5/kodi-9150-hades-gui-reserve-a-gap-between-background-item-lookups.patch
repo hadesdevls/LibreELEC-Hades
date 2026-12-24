@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:33:58 +0000
+Subject: [PATCH] [Hades][GUI] Reserve a gap between background item lookups
+
+An update may need to read or sort the whole list while the
+loader is working on one item. Let the caller reserve the next
+gap without waiting for a slow lookup or its observer.
+
+Notify the caller after releasing the item lock. Let a stop
+request end the worker even when a reservation is still held.
+Cover both orderings with the loader tests.
+---
+ xbmc/BackgroundInfoLoader.cpp          | 56 +++++++++++++++++++++-
+ xbmc/BackgroundInfoLoader.h            | 25 ++++++++++
+ xbmc/test/TestBackgroundInfoLoader.cpp | 66 ++++++++++++++++++++++++++
+ 3 files changed, 145 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/BackgroundInfoLoader.cpp b/xbmc/BackgroundInfoLoader.cpp
+index 19bebe5eec375a5696802a0ac0bc411ee1034bc6..21991cb417906c83e67cb4b94d73faf5fdfd767e 100644
+--- a/xbmc/BackgroundInfoLoader.cpp
++++ b/xbmc/BackgroundInfoLoader.cpp
+@@ -22,6 +22,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <mutex>
++#include <utility>
+ 
+ using namespace std::chrono_literals;
+ 
+@@ -297,8 +298,9 @@ CBackgroundInfoLoader::ItemState CBackgroundInfoLoader::BeginItem(const CFileIte
+   std::unique_lock lock(m_itemLock);
+   const auto isHeld{[this, item]
+                     { return std::ranges::find(m_heldItems, item) != m_heldItems.end(); }};
+-  if (waitWhileHeld)
+-    m_itemChanged.wait(lock, [this, &isHeld] { return m_bStop || !isHeld(); });
++  if (waitWhileHeld || m_listHolds)
++    m_itemChanged.wait(lock, [this, &isHeld, waitWhileHeld]
++                       { return m_bStop || (!m_listHolds && (!waitWhileHeld || !isHeld())); });
+ 
+   if (m_bStop)
+     return ItemState::STOPPED;
+@@ -316,6 +318,56 @@ void CBackgroundInfoLoader::EndItem()
+   m_currentItem = nullptr;
+   m_currentName.clear();
+   m_itemChanged.notifyAll();
++  if (m_afterItem.empty())
++    return;
++
++  auto callbacks = std::exchange(m_afterItem, {});
++  lock.unlock();
++  for (const auto& ready : callbacks)
++  {
++    try
++    {
++      ready();
++    }
++    catch (...)
++    {
++      // EndItem runs in the scope guard, including during exception handling.
++      CLog::Log(LOGERROR, "Could not notify the window that the item is ready");
++      StopAsync();
++    }
++  }
++}
++
++CBackgroundInfoLoader::CListHold::CListHold(CBackgroundInfoLoader& loader,
++                                           std::function<void()> ready)
++  : m_loader(loader)
++{
++  std::unique_lock lock(m_loader.m_itemLock);
++  if (m_loader.m_currentItem)
++    m_loader.m_afterItem.emplace_back(std::move(ready));
++  ++m_loader.m_listHolds;
++}
++
++CBackgroundInfoLoader::CListHold::~CListHold()
++{
++  std::unique_lock lock(m_loader.m_itemLock);
++  if (--m_loader.m_listHolds == 0)
++  {
++    m_loader.m_afterItem.clear();
++    m_loader.m_itemChanged.notifyAll();
++  }
++}
++
++bool CBackgroundInfoLoader::CListHold::Ready() const
++{
++  std::unique_lock lock(m_loader.m_itemLock);
++  return !m_loader.m_currentItem;
++}
++
++bool CBackgroundInfoLoader::CListHold::IsReading(const CFileItem* item) const
++{
++  std::unique_lock lock(m_loader.m_itemLock);
++  return m_loader.m_currentItem == item;
+ }
+ 
+ CBackgroundInfoLoader::CItemHold::CItemHold(CBackgroundInfoLoader& loader, const CFileItem* item)
+diff --git a/xbmc/BackgroundInfoLoader.h b/xbmc/BackgroundInfoLoader.h
+index 3f96d35a3041c8fd19dbbf76da34b47fabd931a2..eb1c47c2a3ad9e80bbb60abc7d1ffc66c24c044f 100644
+--- a/xbmc/BackgroundInfoLoader.h
++++ b/xbmc/BackgroundInfoLoader.h
+@@ -15,6 +15,7 @@
+ #include "threads/IRunnable.h"
+ 
+ #include <atomic>
++#include <functional>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -80,6 +81,28 @@ public:
+     const CFileItem* m_item{nullptr};
+   };
+ 
++  /*!
++   \brief Reserve the gap between items without waiting for a lookup on the GUI thread.
++   The current item and its observer finish first. If there is one, the loader calls
++   ready once, outside its lock. The notification can outlive the hold. Do not capture
++   the window or the item. The loader must outlive the hold.
++   */
++  class CListHold
++  {
++  public:
++    CListHold(CBackgroundInfoLoader& loader, std::function<void()> ready);
++    ~CListHold();
++
++    CListHold(const CListHold&) = delete;
++    CListHold& operator=(const CListHold&) = delete;
++
++    bool Ready() const;
++    bool IsReading(const CFileItem* item) const;
++
++  private:
++    CBackgroundInfoLoader& m_loader;
++  };
++
+ protected:
+   virtual void OnLoaderStart() {}
+   virtual void OnLoaderFinish() {}
+@@ -134,6 +157,8 @@ private:
+   CEvent m_finished{true, true};
+ 
+   CCriticalSection m_itemLock;
++  unsigned int m_listHolds{0};
++  std::vector<std::function<void()>> m_afterItem;
+   XbmcThreads::ConditionVariable m_itemChanged;
+   const CFileItem* m_currentItem{nullptr}; //!< item the loader thread is working on
+   std::string m_currentName; //!< Hades: its path, redacted, for the log (guarded by m_itemLock)
+diff --git a/xbmc/test/TestBackgroundInfoLoader.cpp b/xbmc/test/TestBackgroundInfoLoader.cpp
+index c9362182de8d6329aa34e558bc5995809fd88ade..2474783953151160d73c703059f1f430ac64b6d6 100644
+--- a/xbmc/test/TestBackgroundInfoLoader.cpp
++++ b/xbmc/test/TestBackgroundInfoLoader.cpp
+@@ -114,6 +114,72 @@ TEST(TestBackgroundInfoLoader, HoldWaitsOnlyForItemInProgress)
+   EXPECT_TRUE(held);
+ }
+ 
++TEST(TestBackgroundInfoLoader, ListUpdateWaitsForObserverWithoutBlockingCaller)
++{
++  class CLoader : public CBackgroundInfoLoader, public IBackgroundLoaderObserver
++  {
++  public:
++    ~CLoader() override { StopThread(); }
++
++    bool LoadItemLookup(CFileItem*) override { return ++lookups == 1; }
++    void OnItemLoaded(CFileItem*) override
++    {
++      entered.Set();
++      timedOut = !released.Wait(5s);
++    }
++
++    CEvent entered;
++    CEvent released;
++    std::atomic<bool> timedOut{false};
++    std::atomic<int> lookups{0};
++  };
++
++  CFileItemList items;
++  AddItems(items);
++  CEvent ready;
++  CLoader loader;
++  loader.SetObserver(&loader);
++  loader.Load(items);
++  ASSERT_TRUE(loader.entered.Wait(5s));
++  {
++    const CBackgroundInfoLoader::CListHold hold(loader, [&ready] { ready.Set(); });
++    EXPECT_TRUE(hold.IsReading(items[0].get()));
++    EXPECT_FALSE(hold.IsReading(items[1].get()));
++    EXPECT_FALSE(hold.Ready());
++    loader.released.Set();
++    EXPECT_TRUE(ready.Wait(5s));
++    EXPECT_TRUE(hold.Ready());
++    EXPECT_EQ(loader.lookups.load(), 1);
++  }
++  ASSERT_TRUE(ConditionPoll::poll([&loader] { return !loader.IsLoading(); }));
++  EXPECT_FALSE(loader.timedOut);
++  EXPECT_EQ(loader.lookups.load(), 2);
++}
++
++TEST(TestBackgroundInfoLoader, StoppingReleasesTheWorkerWhileTheListIsReserved)
++{
++  class CLoader : public CRecordingLoader
++  {
++  public:
++    ~CLoader() override { StopThread(); }
++    void OnLoaderStart() override { started.Set(); }
++    CEvent started;
++  };
++
++  CFileItemList items;
++  AddItems(items);
++  CEvent ready;
++  CLoader loader;
++  const CBackgroundInfoLoader::CListHold hold(loader, [&ready] { ready.Set(); });
++  EXPECT_TRUE(hold.Ready());
++  loader.Load(items);
++  ASSERT_TRUE(loader.started.Wait(5s));
++  loader.StopAsync();
++  EXPECT_TRUE(ConditionPoll::poll(2000, [&loader] { return !loader.IsLoading(); }));
++  EXPECT_TRUE(loader.Calls().empty());
++  EXPECT_FALSE(ready.Wait(0ms));
++}
++
+ TEST(TestBackgroundInfoLoader, StopWakesWaitForHeldItem)
+ {
+   CFileItemList items;

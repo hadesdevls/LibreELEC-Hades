@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:12:42 +0000
+Subject: [PATCH] [VideoPlayer] Use the player clock units for reported audio
+ position
+
+The stream gives the duration of queued audio in seconds. Comparing
+it directly to a clock delta in microseconds makes the A/V readout
+advance by a fraction of a microsecond even across a full frame.
+
+Convert the bound at the point of use. Keep missing timestamps
+unknown, skip paused time and sample the stream under its existing
+lock. This estimate feeds player information only. Leave delay
+measurements, synchronization and audio output unchanged.
+---
+ xbmc/cores/VideoPlayer/AudioSinkAE.cpp | 30 ++++++++++++++------------
+ 1 file changed, 16 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+index af80ccd754ea43e3c954b0cf4ed22d9c4f26d1fa..2331e126c855d486bb5397a04a84a6808acaae69 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+@@ -17,6 +17,7 @@
+ #include "utils/XTimeUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <mutex>
+ 
+ extern "C"
+@@ -230,6 +231,8 @@ void CAudioSinkAE::Resume()
+   std::unique_lock lock(m_critSection);
+   if (m_pAudioStream)
+     m_pAudioStream->Resume();
++  if (m_bPaused && m_playingPts != DVD_NOPTS_VALUE && m_pClock)
++    m_timeOfPts = m_pClock->GetAbsoluteClock();
+   m_bPaused = false; // (Hades)
+   CLog::Log(LOGDEBUG,"CDVDAudio::Resume - resume audio stream");
+ }
+@@ -326,21 +329,20 @@ double CAudioSinkAE::GetMaxDelay()
+ 
+ double CAudioSinkAE::GetPlayingPts()
+ {
+-  if (m_playingPts == DVD_NOPTS_VALUE)
+-    return 0.0;
+-
+-  double now = m_pClock->GetAbsoluteClock();
+-  double diff = now - m_timeOfPts;
+-  double cache = GetCacheTime();
+-  double played = 0.0;
+-
+-  if (diff < cache)
+-    played = diff;
+-  else
+-    played = cache;
++  std::unique_lock lock(m_critSection);
++  if (m_playingPts == DVD_NOPTS_VALUE || m_bPaused || !m_pAudioStream || !m_pClock)
++    return DVD_NOPTS_VALUE;
+ 
+-  m_timeOfPts = now;
+-  m_playingPts += played;
++  const double now = m_pClock->GetAbsoluteClock();
++  const double elapsed = now - m_timeOfPts;
++  if (elapsed > 0.0)
++  {
++    // The player clock is in DVD time units. The stream reports seconds.
++    const double cached = DVD_SEC_TO_TIME(m_pAudioStream->GetCacheTime());
++    if (cached > 0.0)
++      m_playingPts += std::min(elapsed, cached);
++    m_timeOfPts = now;
++  }
+   return m_playingPts;
+ }
+ 

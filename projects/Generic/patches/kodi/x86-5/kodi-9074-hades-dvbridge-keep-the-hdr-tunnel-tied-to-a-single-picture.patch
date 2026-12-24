@@ -1,0 +1,501 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:21:02 +0000
+Subject: [PATCH] [Hades][DVBridge] Keep the HDR tunnel tied to a single
+ picture
+
+A recycled texture name does not identify its contents. Match the
+converted picture and its dynamic metadata by identity and avoid
+reusing an unnamed picture when the output changes.
+---
+ tools/dvbridge/dvbridge_render.c              |  6 +-
+ tools/dvbridge/dvbridge_render.h              |  4 +-
+ .../VideoRenderers/DVBridgeGLES.cpp           |  4 +-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  5 +-
+ .../HwDecRender/RendererVAAPIGLES.cpp         |  4 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  5 +-
+ xbmc/windowing/gbm/HDR10PlusOutput.h          | 20 +++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 53 +++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbm.h             |  6 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 60 +++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 22 ++++---
+ 11 files changed, 160 insertions(+), 29 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index a428106d11f89c8884c3206689cb4b18740a08b2..618d61968d026ab8eaa775fb36692f742f61b3ef 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -188,6 +188,7 @@ struct dvbridge_renderer {
+      * drawn from hdr10_held[i] and the hdr10_held_bytes[i] bytes of its metadata (or the colour of a plain picture)
+      * in hdr10_held_meta[i]; picture, the one that the next render draws, as the caller names it (0: none) */
+     uint64_t picture;
++    uint64_t tunnel_picture; /* the caller's identity of the last HDR tunnel picture */
+     bool hdr10_holds[2];
+     struct hdr10_held hdr10_held[2];
+     void *hdr10_held_meta[2];
+@@ -4206,7 +4207,9 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         key_store.upscaler = (uintptr_t)r->upscaler;
+         key = &key_store;
+     }
+-    const bool repeat = reuse_same(r, left, REUSE_TUNNEL, key, blob, blob_bytes);
++    /* A recycled GL name need not hold the same picture. An unnamed picture cannot be reused. */
++    const bool repeat = r->picture && r->picture == r->tunnel_picture &&
++                        reuse_same(r, left, REUSE_TUNNEL, key, blob, blob_bytes);
+     /* (Hades: or the picture that a texture of hdr10 holds, above) */
+     bool reused = kept >= 0;
+     if (repeat && !r->rgb_drawn) {
+@@ -4333,6 +4336,7 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+             }
+             r->rgb_drawn = false;
+             r->reused = reused;
++            r->tunnel_picture = r->picture;
+             reuse_leave(r, REUSE_TUNNEL, key, blob, blob_bytes);
+         }
+     } else if (ok) {
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 1f7374f1b102ee84135ece3d023c6aba0e7bf25b..075d8bb7d04be18c959934287f3caac14cc58e9d 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -303,8 +303,8 @@ pl_tex dvbridge_render_hdr10_last(const struct dvbridge_renderer *renderer);
+  * 3D picture, each drawn into its eye at every refresh, are each drawn once for as long as the picture is shown (a
+  * 24p video in a 60 Hz mode, the pause). Anything that differs draws it again; a texture drawn into, made again or
+  * given another form holds nothing. dvbridge_render_reused() then says that the render took it. For that render
+- * only: 0 after it. Not over the tunnel (which has its own, dvbridge_render_allow_reuse()), and nothing where
+- * reuse is turned off. */
++ * only: 0 after it. Over the HDR tunnel the same nonzero identity is required for the last picture to be
++ * reused (dvbridge_render_allow_reuse()). Nothing is reused where reuse is turned off. */
+ #define DVBRIDGE_RENDER_PICTURE 1
+ void dvbridge_render_set_picture(struct dvbridge_renderer *renderer, uint64_t picture);
+ /* Hades: what the pictures of dvbridge_render_hdr10() and dvbridge_render_plain() are copied to: the
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 45c885b6f725ce909cf856f54ca7ce62d467386b..e18be65912f0d6a10855f75c15c40778ec7c79ae 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -2212,7 +2212,8 @@ bool CDVBridgeGLES::SetTunnel(bool on)
+ 
+ bool CDVBridgeGLES::PrepareTunnel(const Layer& base,
+                                   const dvbridge_plain& plain,
+-                                  dvbridge_view view)
++                                  dvbridge_view view,
++                                  unsigned int tunnelSerial)
+ {
+   m_prepared = m_packed = false;
+   m_direct = false;
+@@ -2228,6 +2229,7 @@ bool CDVBridgeGLES::PrepareTunnel(const Layer& base,
+                                 base.chroma))
+     return Fail("tunnel-picture-import");
+   // (the raster of the output: the bridge refuses any other size)
++  dvbridge_render_set_picture(m_renderer, tunnelSerial);
+   const bool drawn = dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, 3840, 2160);
+   LogNotes();
+   // Hades: the same picture drawn again, taken as its frame before made it (said once)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 9e32986257bf6e2abdcda3bb362b8a8bc2997554..e89b252100f9a0c312f305163fe5f52301e7747b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -478,7 +478,10 @@ public:
+   //! its source that `view` gives to the place that it gives in the 3840x2160 raster; false
+   //! (nothing
+   //! drawn, the reason in the log) where it cannot be: the frame is then not presented
+-  bool PrepareTunnel(const Layer& base, const dvbridge_plain& plain, dvbridge_view view);
++  bool PrepareTunnel(const Layer& base,
++                     const dvbridge_plain& plain,
++                     dvbridge_view view,
++                     unsigned int tunnelSerial);
+   //! Hades: the version of Dolby Vision display management that the display reads (from its
+   //! Dolby VSVDB; 0 not known): with 2 or 3 the frames carry the content mapping v2.9 part of their
+   //! metadata only. Logged when that starts or stops.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index de30a1b406be2bbfbe09ab1ff39696f76287ebd3..af02d490609df07b68c8f8f5c4518972f6a1fe37 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -406,7 +406,9 @@ int CRendererVAAPIGLES::RenderHdr10Tunnel(int idx)
+   if (!PlanesOf(m_vaapiFourcc, m_sourceWidth, m_sourceHeight, buffer.doviChroma,
+                 buffer.fields[FIELD_FULL], layer))
+     return -1;
+-  return window->RenderHdr10Tunnel(layer, PlainColourOf(buffer), m_sourceRect, m_destRect);
++  layer.pts = buffer.doviPts;
++  return window->RenderHdr10Tunnel(layer, PlainColourOf(buffer), m_sourceRect, m_destRect,
++                                   buffer.doviSerial);
+ }
+ 
+ int CRendererVAAPIGLES::RenderDVConversion(int idx)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index edd3d5c2e5dab38426a6b2c08221c6d0496776d5..a57a905076a1e68d4dba49fa1937eda0186ae4c0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1529,7 +1529,7 @@ void CLinuxRendererGLES::TellHdr10Plus(int index)
+   }
+   else if (m_passthroughHDR)
+   {
+-    // (sent where the window system queued the InfoFrame of this frame: SetHDR10Plus(), just before.
++    // (SetHDR10Plus() queued this frame's InfoFrame, or for a tunnel the last flip carried one.
+     // It may hold the first ones while the mode of the video goes out: not sent is said only after a
+     // second of frames that queued none)
+     auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+@@ -3494,7 +3494,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     if (!rendered)
+       if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+               CServiceBroker::GetWinSystem()))
+-        window->DVBridgeFrameShown(false, m_buffers[index].doviPts);
++        window->DVBridgeFrameShown(false, m_buffers[index].doviPts,
++                                   m_hdr10Tunnel ? m_buffers[index].doviSerial : 0);
+     AfterRenderHook(index);
+     return rendered;
+   }
+diff --git a/xbmc/windowing/gbm/HDR10PlusOutput.h b/xbmc/windowing/gbm/HDR10PlusOutput.h
+index 1591ca27ad0b7d454943fda3a8a68be326c424de..f3d0526b49e0394961574185783dd43fd8ad8a83 100644
+--- a/xbmc/windowing/gbm/HDR10PlusOutput.h
++++ b/xbmc/windowing/gbm/HDR10PlusOutput.h
+@@ -290,6 +290,26 @@ public:
+       return false;
+     return drm.AddProperty(&connector, PROPERTY, 0);
+   }
++  //! A transactional flip can be retried without its fence. Carry the same blob
++  //! (including a clear) with the same frame. Nothing to requeue for an unchanged scene.
++  std::optional<uint64_t> PendingValue() const
++  {
++    if (!m_pending)
++      return std::nullopt;
++    return m_recent[(m_next + m_recent.size() - 1) % m_recent.size()];
++  }
++
++  //! A rejected flip discarded the request. Its packet was never submitted.
++  //! A refusal of the entire frame is not a refusal of HDR10+ by the display.
++  void Discarded()
++  {
++    if (m_pending)
++    {
++      m_pending = false;
++      m_retry = true;
++    }
++  }
++  bool RetryNeeded() const { return m_retry; }
+   bool Active() const { return m_queued.has_value(); }
+   bool NeedsClear() const { return !m_queued && m_retry; }
+   void ClearFailed() { m_retry = true; }
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index db1983fcac4aa624ef6b052bab0f00759a3738e0..d14fc2074b32e5d623cc3635c668db4fc5141e92 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -3584,6 +3584,26 @@ const char* CWinSystemGbm::DVEndOfStreamUnfit() const
+   return DVBRIDGE::EndOfStreamUnfit(out, DVBRIDGE::TRANSPORT_WIDTH, DVBRIDGE::TRANSPORT_HEIGHT);
+ }
+ 
++bool CWinSystemGbm::RequeueHdr10TunnelEntry()
++{
++  // Unlike Dolby Vision, the HDR tunnel leaves HDR_OUTPUT_METADATA to Kodi.
++  // Retry only an outstanding change. Never replace a later request or a clear.
++  if (!m_hdrBefore)
++    return true;
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  auto* connector = drm ? drm->GetConnector() : nullptr;
++  if (!connector || !m_hdrBlob.IsValid() || m_hdrBlob.Get() != m_queuedHdrMetadata)
++    return false;
++  if (m_hdrBefore->request == drm->RequestGeneration())
++    return true;
++  const auto next = drm->RequestValue(connector, "HDR_OUTPUT_METADATA");
++  if (next ? next != m_queuedHdrMetadata
++           : !drm->AddProperty(connector, "HDR_OUTPUT_METADATA", *m_queuedHdrMetadata))
++    return false;
++  CHDRSignal::Requeued(m_hdrBefore, drm->RequestGeneration());
++  return true;
++}
++
+ bool CWinSystemGbm::FlipDVBridgePage(COutputHandover& state,
+                                      bool restore,
+                                      DVFlip* flip,
+@@ -3757,6 +3777,12 @@ bool CWinSystemGbm::FlipDVBridgePage(COutputHandover& state,
+   }
+   if (!accepted && inPlace)
+   {
++    const bool tunnel = state.HeldHdr10Tunnel();
++    if (tunnel && restore)
++      ResetHDR10Plus();
++    // Never put another picture under a packet that could not be removed.
++    if (tunnel && ((flip && !flip->entryReady) || m_hdr10Plus.RetryNeeded()))
++      valid = false;
+     if (valid)
+       valid = stage(restore);
+     // Entering and leaving the transport change the output (depth, dither, InfoFrames) and need a
+@@ -3774,7 +3800,25 @@ bool CWinSystemGbm::FlipDVBridgePage(COutputHandover& state,
+       ahead = false;
+       flip->refused = true;
+       FinishDVBridgeRendering();
+-      accepted = drm->FlipPageTransactional(stage(restore) ? bo : nullptr, modeset);
++      valid = stage(restore);
++      if (valid && tunnel)
++      {
++        if (const auto value = m_hdr10Plus.PendingValue())
++          valid = drm->GetConnector() &&
++                  drm->AddProperty(drm->GetConnector(), CHDR10PlusOutput::PROPERTY, *value);
++      }
++      accepted = drm->FlipPageTransactional(valid ? bo : nullptr, modeset);
++    }
++    if (tunnel)
++    {
++      if (accepted)
++      {
++        if (m_hdr10Plus.PendingValue())
++          HDR10PlusCommitted();
++        m_hdr10Plus.HeldModeCommitted();
++      }
++      else
++        m_hdr10Plus.Discarded();
+     }
+   }
+   if (flip)
+@@ -7807,10 +7851,11 @@ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& o
+         const bool cleared = before && drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, 0);
+         if (cleared)
+           m_hdr10Plus.Queued(0, std::nullopt);
++        if (before && !cleared)
++          m_hdr10Plus.ClearFailed();
+         CLog::Log(LOGWARNING, "HDR10+: the metadata of a frame could not be queued: {}",
+                   !before || cleared ? "it goes out as HDR10"
+-                                     : "nor could those of the frame before be taken away, which "
+-                                       "go out with it");
++                                     : "the previous packet could not be removed either");
+         break;
+       }
+       m_hdr10Plus.Queued(blob.Get(), payload);
+@@ -7826,6 +7871,8 @@ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& o
+     case CHDR10PlusOutput::Step::CLEAR:
+       if (drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, 0))
+         m_hdr10Plus.Queued(0, std::nullopt);
++      else
++        m_hdr10Plus.ClearFailed();
+       if (!payload && output.pq && !(m_hdr10PlusTold & TOLD_MISSING))
+       {
+         m_hdr10PlusTold |= TOLD_MISSING;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 1aabd8ad7fa895d8d86d27d5891344be772f4166..e9f394c91c1258e1d45cb58671b80ca5a41dc31e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -147,6 +147,8 @@ public:
+     //! out: it was refused with its fences, and then committed without them, the way that
+     //! waits (what FlipDVBridgePage() returns is whether that one was accepted)
+     bool refused = false;
++    //! in: the HDR tunnel can enter with this video's HDR metadata
++    bool entryReady = true;
+   };
+   //! \param withMode (Hades) a restoration goes out with the mode that is set for it, in the same
+   //!        commit, instead of turning the output off and on in the mode of the video
+@@ -533,6 +535,10 @@ protected:
+   bool HDR10PlusInVideo() const { return m_hdr10PlusInVideo; }
+   //! Hades: HDR10+ metadata are queued for the display (CHDR10PlusOutput::Active())
+   bool HDR10PlusQueued() const { return m_hdr10Plus.Active(); }
++#ifdef HAVE_DVBRIDGE
++  //! Retry the HDR metadata discarded with a rejected entry into the HDR tunnel.
++  bool RequeueHdr10TunnelEntry();
++#endif
+   //! \brief Hades, for the player information: why the display is not told that the HDR video that
+   //! plays is HDR (CHDRSignal::Reason as a word: noprop, noedid, nostatic, noeotf, noblob,
+   //! notqueued; or setting: HDR is off in the display settings); empty while it is told, or when
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 19e33a583772d8319f185912f38c31049f59b1cb..8bb32d2f94390fd4b82a1af8e29a395f5e1ea947 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -816,6 +816,12 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+         DVFlip flip;
+         flip.fenced = fenced;
+         flip.ahead = ahead;
++        if (m_outputHandover.HeldHdr10Tunnel())
++        {
++          flip.entryReady = m_outputHandover.TransportOn() || RequeueHdr10TunnelEntry();
++          if (flip.entryReady)
++            CWinSystemGbm::SetHDR10Plus(m_tunnelPacket);
++        }
+         const auto atomic = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+         plainFrame = m_outputHandover.TransportOn() && atomic && !atomic->HasPendingRequest();
+         // Hades: the frame that sets up the transport is a full modeset with every backend: told
+@@ -1016,7 +1022,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+         m_dvStats.notShown++;
+       if (m_dvSignalling && now - m_dvStats.start >= std::chrono::seconds(10))
+         LogDVStats("last 10 s");
+-      DVBridgeFrameShown(presented, m_dvFramePts);
++      DVBridgeFrameShown(presented, m_dvFramePts, m_tunnelSerial);
+     }
+     else
+     {
+@@ -3602,7 +3608,7 @@ void CWinSystemGbmGLESContext::CompositeGui()
+                               "picture of the frame has no framebuffer to draw into): it is not "
+                               "shown");
+       m_dvFrame = false;
+-      DVBridgeFrameShown(false, m_dvFramePts);
++      DVBridgeFrameShown(false, m_dvFramePts, m_tunnelSerial);
+       return;
+     }
+     // Hades: the packer composites the GUI itself, from this texture (RenderDVBridge(),
+@@ -9038,12 +9044,27 @@ bool CWinSystemGbmGLESContext::Hdr10TunnelWanted(const VideoPicture& picture)
+   return why == T::Why::USE;
+ }
+ 
++void CWinSystemGbmGLESContext::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& payload)
++{
++  // A prepared tunnel picture may still fail to take the GUI, pack or swap. Until it has
++  // succeeded, do not leave its packet in the request for the next frame or restoration.
++  if (m_outputHandover.HeldHdr10Tunnel())
++  {
++    m_tunnelPacket = payload;
++    return;
++  }
++  CWinSystemGbm::SetHDR10Plus(payload);
++}
++
+ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& layer,
+                                                 const dvbridge_plain& plain,
+                                                 const CRect& source,
+-                                                const CRect& dest)
++                                                const CRect& dest,
++                                                unsigned int serial)
+ {
+   m_dvFrame = false;
++  m_tunnelPacket.reset();
++  m_tunnelSerial = serial;
+   m_dvRepeat = false;
+   m_dvPrepared = {}; // (a picture of the tunnel is never kept on the screen in place of a new one)
+   m_dvFramePts = layer.pts;
+@@ -9089,7 +9110,7 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
+   // Hades: the 3D LUT of the display: none for HDR that the display maps itself (DisplayLut.h)
+   if (m_dvBridge)
+     m_dvBridge->SetLut(LutFor(DISPLAY_LUT::Output::HDR_DISPLAY_MAPS));
+-  m_dvFrame = m_dvBridge && m_dvBridge->PrepareTunnel(layer, plain, view);
++  m_dvFrame = m_dvBridge && m_dvBridge->PrepareTunnel(layer, plain, view, serial);
+   LutDrawn(m_dvFrame, false, false);
+   // Hades: a picture drawn again that took what its frame before made (CDVBridgeGLES::Reused())
+   // costs less than a picture: the guard of the tunnel does not take its time
+@@ -10008,6 +10029,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   m_dvFrame = false;
+   m_dvRepeat = false;
+   m_dvPrepared = {};
++  m_tunnelSerial = 0;
+   m_dvFramePts = layer.pts;
+   m_dvStepFrame = {};
+   m_dvGpuTimerFrame = -1;
+@@ -13156,6 +13178,8 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+     m_dvStart.Ended();
+   m_dvStartFirstFrame = false;
+   m_dvFrame = false;
++  m_tunnelPacket.reset();
++  m_tunnelSerial = 0;
+   // Hades: the box of what was drawn over the picture is of this output, not of the next one
+   // (DVCoverBox()); a mask still on its way is dropped when it comes
+   m_coverKnown = false;
+@@ -16295,7 +16319,7 @@ bool CWinSystemGbmGLESContext::DVPresentStalled(bool plain, double presentMs, bo
+   return true;
+ }
+ 
+-void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts)
++void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts, unsigned int tunnelSerial)
+ {
+   // Give up only on a sustained failure: 24 frames in a row that could not be shown, over at
+   // least two seconds, so that a short hiccup (start, seek) never disables native output.
+@@ -16305,6 +16329,9 @@ void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts)
+   {
+     m_dvFailedFrames = 0;
+     m_dvLastFailedPts = DVD_NOPTS_VALUE;
++    m_tunnelLastFailed = 0;
++    if (tunnelSerial || m_outputHandover.HeldHdr10Tunnel())
++      return; // A working HDR tunnel says nothing about Dolby Vision retries.
+     // A minute of playback shown natively (the time between distinct frames, at most 100 ms each,
+     // so a pause does not count; a few frames that could not be shown do not start it again):
+     // native output works, and a later failure waits only for the next video.
+@@ -16324,12 +16351,16 @@ void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts)
+     }
+     return;
+   }
+-  // The same picture drawn again (paused, or kept by a flush that saves the buffers since
+-  // Kodi 22) counts once: only distinct frames that cannot be shown mean a broken output.
+-  if (pts != DVD_NOPTS_VALUE && pts == m_dvLastFailedPts)
++  // Count the same picture only once, even when its time is missing. Two pictures
++  // on opposite sides of a seek may have the same timestamp but different serials.
++  if (m_dvFailedFrames && (tunnelSerial ? tunnelSerial == m_tunnelLastFailed
++                                       : !m_tunnelLastFailed && pts != DVD_NOPTS_VALUE &&
++                                             pts == m_dvLastFailedPts))
+     return;
++  m_tunnelLastFailed = tunnelSerial;
+   m_dvLastFailedPts = pts;
+-  if (m_outputHandover.HeldHdr10Tunnel())
++  const bool tunnel = tunnelSerial || m_outputHandover.HeldHdr10Tunnel();
++  if (tunnel)
+     Hdr10TunnelGuardFrame(0.0, true);
+   const auto now = std::chrono::steady_clock::now();
+   if (m_dvFailedFrames++ == 0)
+@@ -16340,13 +16371,20 @@ void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts)
+     m_dvShownTime = {};
+     m_dvLastShownPts = DVD_NOPTS_VALUE;
+   }
+-  if (NativeDVOutputDisabled() || m_dvFailedFrames < minFailedFrames ||
+-      now - m_dvFirstFailedFrame < minFailureTime)
++  if (m_dvFailedFrames < minFailedFrames || now - m_dvFirstFailedFrame < minFailureTime ||
++      (tunnel ? Hdr10TunnelDisabled() : NativeDVOutputDisabled()))
+     return;
+   m_dvFailedFrames = 0;
+   m_dvShownTime = {};
+   m_dvLastShownPts = DVD_NOPTS_VALUE;
+   m_dvWorked = false;
++  if (tunnel)
++  {
++    DisableHdr10Tunnel("its frames could not be shown for two seconds");
++    if (m_outputHandover.HoldsOutput())
++      EndDVBridge();
++    return;
++  }
+   // (Hades: with the code of the bridge's reason, where it has one: a base layer in BT.1886 whose
+   // picture could not be composed as ETSI GS CCM 001 clause 5.5 says, or one in HLG whose picture
+   // could not be composed as one in SMPTE ST 2084)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 984fb669ab9ea6c8b4c743177168fa9e527d7cf8..67afa978ba50b035eb3fed37d6c09c1215620428 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -245,7 +245,10 @@ public:
+   int RenderHdr10Tunnel(const CDVBridgeGLES::Layer& layer,
+                         const dvbridge_plain& plain,
+                         const CRect& source,
+-                        const CRect& dest);
++                        const CRect& dest,
++                        unsigned int serial);
++  //! The tunnel submits the packet only with the packed frame that can actually be flipped.
++  void SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& payload) override;
+   //! Hades: the reason code of the player information for the last BeginDVBridge() that was
+   //! rejected, where it has one of its own ("capture": the output state could not be captured,
+   //! COutputHandover::TakeOverFailure() says why in the log); "" otherwise
+@@ -381,10 +384,12 @@ public:
+   //! Hades: ... and the mapping it is drawn with, taken where the renderer is configured for it, as
+   //! TakeDVConversionMapping() takes the others (render thread)
+   dvbridge_hdr10_mapping TakeHdr10AdaptMapping(const VideoPicture& picture);
+-  //! Hades: the HDR10+ InfoFrame that the frame drawn now was given (SetHDR10Plus()) is queued for the
+-  //! display (HDR10PlusQueued()), for the renderer's line on the tone curve of the video (from the
+-  //! thread that draws)
+-  bool Hdr10PlusInfoFrameQueued() const { return HDR10PlusQueued(); }
++  //! For the renderer's tone curve line, on the drawing thread. Ordinary output has queued the
++  //! picture's packet. The tunnel queues after the swap, so report its last accepted frame.
++  bool Hdr10PlusInfoFrameQueued() const
++  {
++    return Hdr10TunnelOwnsOutput() ? HDR10PlusSent().has_value() : HDR10PlusQueued();
++  }
+   /*!
+    * \brief Hades: reconstruct a Dolby Vision picture and draw it in the window, for output as
+    *        HDR10 (render thread, with the window as the framebuffer in use)
+@@ -625,7 +630,7 @@ public:
+   void TellHdmi14bStart() const;
+   //! Outcome of one Dolby Vision frame; enough failures in a row fall back to the ordinary output.
+   //! pts identifies the picture (DVD_NOPTS_VALUE if unknown): one drawn again counts once
+-  void DVBridgeFrameShown(bool shown, double pts);
++  void DVBridgeFrameShown(bool shown, double pts, unsigned int tunnelSerial = 0);
+   //! The renderer was flushed (seek, stream change); counted in the DV statistics. Main thread.
+   void DVBridgeFlushed()
+   {
+@@ -1768,7 +1773,10 @@ private:
+   //! Hades: a commit of the ordinary output may be made now (CModeChangeHold::Commits())
+   bool ModeHoldCommits();
+   bool m_dvFrame = false;
+-  double m_dvFramePts = DVD_NOPTS_VALUE; //!< picture prepared by RenderDVBridge()
++  double m_dvFramePts = DVD_NOPTS_VALUE;
++  unsigned int m_tunnelSerial = 0; //!< nonzero for an identified HDR tunnel picture
++  unsigned int m_tunnelLastFailed = 0;
++  std::optional<std::array<uint8_t, 27>> m_tunnelPacket;
+   bool m_dvOverlays = true;
+   //! Hades: the debug information of the player was over the picture of the last frame drawn
+   //! (SetGuiPassDebug()), taken to be until a frame says otherwise

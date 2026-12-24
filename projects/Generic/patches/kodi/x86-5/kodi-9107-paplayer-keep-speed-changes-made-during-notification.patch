@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:43:55 +0000
+Subject: [PATCH] [PAPlayer] Keep speed changes made during notification
+
+The player cleared the request after notifying the application.
+A new request received during that call disappeared. Take the flag
+atomically before calling out and leave subsequent changes pending.
+
+Keep the common case to a load, without taking a lock or writing to
+the flag while the speed stays the same.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 10 +++++-----
+ xbmc/cores/paplayer/PAPlayer.h   |  2 +-
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 2171974d474f879840ab4ed1970636923a6daa5b..7a54c4efddbcfed296bfc393ab9ebd7d1aaf0bc2 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -701,11 +701,11 @@ void PAPlayer::PlayLoop()
+   while(m_isPlaying && !m_bStop)
+   {
+     /* this needs to happen outside of any locks to prevent deadlocks */
+-    if (m_signalSpeedChange)
+-    {
++    // Take the notification before calling out. A speed change during
++    // the callback belongs to the next pass. Only write on a change.
++    if (m_signalSpeedChange.load(std::memory_order_relaxed) &&
++        m_signalSpeedChange.exchange(false, std::memory_order_acquire))
+       m_callback.OnPlayBackSpeedChanged(m_playbackSpeed);
+-      m_signalSpeedChange = false;
+-    }
+ 
+     double freeBufferTime = 0.0;
+     ProcessStreams(freeBufferTime);
+@@ -1209,7 +1209,7 @@ void PAPlayer::SetSpeed(float speed)
+     m_fadingToPause = false;
+     m_callback.OnPlayBackPaused();
+   }
+-  m_signalSpeedChange = true;
++  m_signalSpeedChange.store(true, std::memory_order_release);
+ }
+ 
+ int64_t PAPlayer::GetTimeInternal()
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index a48903be418a603e01dd767b21beb145abbe3bef..225bb738f467421e6379c2a7b29df52874b73083 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -126,7 +126,7 @@ private:
+   bool m_takingOpens = false; /* Hades: the thread plays a file that OpenFile() gives it */
+   std::atomic<unsigned int> m_openId{0}; /* Hades: the open played (CPlayerOptions::openId) */
+ 
+-  bool m_signalSpeedChange = false; /* true if OnPlaybackSpeedChange needs to be called */
++  std::atomic_bool m_signalSpeedChange{false};
+   bool m_signalStarted = true;
+   std::atomic_int m_playbackSpeed;           /* the playback speed (1 = normal) */
+   /* Hades: a pause fades the streams out (SetSpeed(), SoftStop()): until they are paused, the

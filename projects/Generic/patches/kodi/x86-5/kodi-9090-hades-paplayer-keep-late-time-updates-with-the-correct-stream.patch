@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:21:06 +0000
+Subject: [PATCH] [Hades][PAPlayer] Keep late time updates with the correct
+ stream
+
+A fading stream can still receive data after the handoff. Apply clock
+updates only to the current owner and preserve a notice arriving
+while the preceding one is being consumed.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 78 +++++++++++++++++---------------
+ xbmc/cores/paplayer/PAPlayer.h   | 14 ++++--
+ 2 files changed, 51 insertions(+), 41 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index af576fc5d5ec857f399b9268fc7a72ffb097ca63..291d8076fd83e4417cdcab52856699fd501eb96f 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -157,11 +157,24 @@ void PAPlayer::SoftStop(bool wait/* = false */, bool close/* = true */)
+   }
+ }
+ 
++void PAPlayer::ReleaseCurrentStream()
++{
++  // A read can start before the handoff, with no successor ready to take the
++  // ticket. A fading stream may still receive data but no longer owns playback.
++  if (m_currentStream && m_currentStream->m_outputTicket)
++  {
++    CServiceBroker::GetDataCacheCore().SetPlayerAudioStarted(m_currentStream->m_outputTicket, false);
++    m_currentStream->m_outputTicket = 0;
++  }
++  m_currentStream = nullptr;
++}
++
+ void PAPlayer::CloseAllStreams(bool fade/* = true */)
+ {
+   if (!fade)
+   {
+     std::unique_lock lock(m_streamsLock);
++    ReleaseCurrentStream();
+     while (!m_streams.empty())
+     {
+       StreamInfo* si = m_streams.front();
+@@ -191,13 +204,12 @@ void PAPlayer::CloseAllStreams(bool fade/* = true */)
+       si->m_decoder.Destroy();
+       delete si;
+     }
+-    m_currentStream = nullptr;
+   }
+   else
+   {
+     SoftStop(false, true);
+     std::unique_lock lock(m_streamsLock);
+-    m_currentStream = NULL;
++    ReleaseCurrentStream();
+   }
+ }
+ 
+@@ -640,21 +652,10 @@ void PAPlayer::PlayLoop()
+       CThread::Sleep(10ms);
+     }
+ 
+-    if (m_newForcedPlayerTime != -1)
+-    {
+-      if (SetTimeInternal(m_newForcedPlayerTime))
+-      {
+-        m_newForcedPlayerTime = -1;
+-      }
+-    }
+-
+-    if (m_newForcedTotalTime != -1)
+-    {
+-      if (SetTotalTimeInternal(m_newForcedTotalTime))
+-      {
+-        m_newForcedTotalTime = -1;
+-      }
+-    }
++    if (m_newForcedPlayerTime.load(std::memory_order_relaxed) != -1)
++      ApplyPendingTime();
++    if (m_newForcedTotalTime.load(std::memory_order_relaxed) != -1)
++      ApplyPendingDuration();
+ 
+     GetTimeInternal(); //update for GUI
+   }
+@@ -751,7 +752,7 @@ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+             m_callback.OnQueueNextItem();
+             si->m_prepareTriggered = true;
+           }
+-          m_currentStream = NULL;
++          ReleaseCurrentStream();
+         }
+         else
+         {
+@@ -797,7 +798,7 @@ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+           si->m_stream->FadeVolume(1.0f, 0.0f, m_upcomingCrossfadeMS);
+           si->m_fadeOutTriggered = true;
+         }
+-        m_currentStream = NULL;
++        ReleaseCurrentStream();
+ 
+         /* unregister the audio callback */
+         si->m_stream->UnRegisterAudioCallback();
+@@ -1110,37 +1111,39 @@ int64_t PAPlayer::GetTimeInternal()
+   return (int64_t)time;
+ }
+ 
+-bool PAPlayer::SetTotalTimeInternal(int64_t time)
++void PAPlayer::ApplyPendingDuration()
+ {
+   std::unique_lock lock(m_streamsLock);
+   if (!m_currentStream)
+-  {
+-    return false;
+-  }
++    return;
+ 
+-  m_currentStream->m_decoder.SetTotalTime(time);
+-  UpdateGUIData(m_currentStream);
++  const int64_t time = m_newForcedTotalTime.exchange(-1, std::memory_order_relaxed);
++  if (time == -1)
++    return;
+ 
+-  return true;
++  m_currentStream->m_decoder.SetTotalTime(time);
++  UpdateGUIData(m_currentStream, true);
+ }
+ 
+-bool PAPlayer::SetTimeInternal(int64_t time)
++void PAPlayer::ApplyPendingTime()
+ {
+   std::unique_lock lock(m_streamsLock);
+   if (!m_currentStream)
+-    return false;
++    return;
++
++  const int64_t time = m_newForcedPlayerTime.exchange(-1, std::memory_order_relaxed);
++  if (time == -1)
++    return;
+ 
+   m_currentStream->m_framesSent = time / 1000 * m_currentStream->m_audioFormat.m_sampleRate;
+ 
+   if (m_currentStream->m_stream)
+     m_currentStream->m_framesSent += m_currentStream->m_stream->GetDelay() * m_currentStream->m_audioFormat.m_sampleRate;
+-
+-  return true;
+ }
+ 
+ void PAPlayer::SetTime(int64_t time)
+ {
+-  m_newForcedPlayerTime = time;
++  m_newForcedPlayerTime.store(time, std::memory_order_relaxed);
+ }
+ 
+ int64_t PAPlayer::GetTotalTime64()
+@@ -1158,7 +1161,7 @@ int64_t PAPlayer::GetTotalTime64()
+ 
+ void PAPlayer::SetTotalTime(int64_t time)
+ {
+-  m_newForcedTotalTime = time;
++  m_newForcedTotalTime.store(time, std::memory_order_relaxed);
+ }
+ 
+ int PAPlayer::GetCacheLevel() const
+@@ -1278,7 +1281,7 @@ float PAPlayer::GetPercentage()
+   return 0.0f;
+ }
+ 
+-void PAPlayer::UpdateGUIData(StreamInfo *si)
++void PAPlayer::UpdateGUIData(StreamInfo* si, bool sameStream)
+ {
+   /* Store data need by external threads in member
+    * structure to prevent locking conflicts when
+@@ -1309,7 +1312,10 @@ void PAPlayer::UpdateGUIData(StreamInfo *si)
+   // objects. Of the bit rate, this player knows the file's average (MusicPlayer.BitRate); it has
+   // no queue of packets to fill.
+   CDataCacheCore& dataCache = CServiceBroker::GetDataCacheCore();
+-  si->m_outputTicket = dataCache.BeginPlayerAudio();
++  // Updating a duration does not replace the track. A reader of the same audio
++  // throughout that update can keep its complete set of details.
++  if (!sameStream)
++    si->m_outputTicket = dataCache.BeginPlayerAudio();
+   dataCache.SetAudioDecoderName(codec ? codec->m_CodecName : std::string());
+   dataCache.SetAudioChannels(si->m_audioFormat.m_channelLayout);
+   dataCache.SetAudioSampleRate(si->m_audioFormat.m_sampleRate);
+@@ -1319,7 +1325,7 @@ void PAPlayer::UpdateGUIData(StreamInfo *si)
+   dataCache.SetAudioQueueDataLevel(0);
+   dataCache.SetAudioPresentation({});
+   dataCache.SetAudioDialnormSent(std::nullopt);
+-  if (si->m_started && si->m_outputAccepted)
++  if (!sameStream && si->m_started && si->m_outputAccepted)
+     dataCache.SetPlayerAudioStarted(si->m_outputTicket, true);
+ 
+   CServiceBroker::GetDataCacheCore().SignalAudioInfoChange();
+@@ -1503,7 +1509,7 @@ void PAPlayer::DropStream(StreamInfo* si)
+   // Nothing can be done with a StreamInfo that has no IAEStream
+   m_streams.remove(si);
+   if (m_currentStream == si)
+-    m_currentStream = nullptr;
++    ReleaseCurrentStream();
+ 
+   if (!si->m_prepareTriggered)
+   {
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index d2d082bf119b0c98635599d4d553fd57fb32bbd6..bec6f1a1d0f5bc2b0dddfed360a43600265aa2a1 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -150,8 +150,10 @@ private:
+      AirTunes, a network cache) ends, and an open or a stream that fails because of it does not
+      advance the playlist */
+   std::atomic<bool> m_abortReads{false};
+-  int64_t m_newForcedPlayerTime = -1;
+-  int64_t m_newForcedTotalTime = -1;
++  // AirTunes may send times while the player applies the previous ones. Consume
++  // a value only with a current stream and leave the next one for the next pass.
++  std::atomic<int64_t> m_newForcedPlayerTime{-1};
++  std::atomic<int64_t> m_newForcedTotalTime{-1};
+   std::unique_ptr<CProcessInfo> m_processInfo;
+ 
+   bool QueueNextFileEx(const CFileItem &file, bool fadeIn);
+@@ -165,10 +167,12 @@ private:
+   int64_t GetTotalTime64();
+   void UpdateCrossfadeTime(const CFileItem& file);
+   void UpdateStreamInfoPlayNextAtFrame(StreamInfo *si, unsigned int crossFadingTime);
+-  void UpdateGUIData(StreamInfo *si);
++  void UpdateGUIData(StreamInfo* si, bool sameStream = false);
++  //! Call under m_streamsLock, before the current stream is deleted.
++  void ReleaseCurrentStream();
+   int64_t GetTimeInternal();
+-  bool SetTimeInternal(int64_t time);
+-  bool SetTotalTimeInternal(int64_t time);
++  void ApplyPendingTime();
++  void ApplyPendingDuration();
+   void CloseFileCB(StreamInfo &si);
+   void AdvancePlaylistOnError(CFileItem &fileItem);
+ 

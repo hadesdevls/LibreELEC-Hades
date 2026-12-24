@@ -1,0 +1,363 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:28:45 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Publish one picture for detail readers
+
+Keep the input, processing, output and picture profile decision together
+under the same revision. A reader can translate the labels without
+reconstructing the path from settings or joining independently refreshed
+properties.
+
+Take method and curve codes as the Video page chooses each label.
+Leave out user names, paths and display identifiers. Only build the
+snapshot when a reader has requested details.
+---
+ xbmc/utils/PlayerInfoPicture.h                | 124 ++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  80 +++++++----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   8 +-
+ 3 files changed, 187 insertions(+), 25 deletions(-)
+ create mode 100644 xbmc/utils/PlayerInfoPicture.h
+
+diff --git a/xbmc/utils/PlayerInfoPicture.h b/xbmc/utils/PlayerInfoPicture.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..edcd313ca5845b1ed45052955cc5cdf58920bc0b
+--- /dev/null
++++ b/xbmc/utils/PlayerInfoPicture.h
+@@ -0,0 +1,124 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "settings/HadesProfiles.h"
++
++#include <cmath>
++#include <string>
++#include <string_view>
++
++namespace KODI::UTILS::PLAYERINFO
++{
++//! Capture the same decisions that produce the two labels on the Video page.
++//! The label numbers are independent of the viewer's language. Zero means
++//! no method, curve or confirmed transport for the picture.
++struct PictureProcessing
++{
++  int scaling{};
++  int method{};
++  int mapping{};
++  int curve{}; // 1 + dvbridge_hdr10_curve
++  int transport{}; // 1 for TV-led, 2 for low latency
++};
++
++//! One versioned property under the detail revision. Do not join separately
++//! refreshed display, video and profile properties in a second reader.
++//! Only fixed codes and numbers belong here. Never include profile names,
++//! display identifiers, settings, file data or a translated description.
++inline std::string PictureDetails(std::string_view source,
++                                  bool plus,
++                                  int profile,
++                                  int compatibility,
++                                  std::string_view layers,
++                                  int width,
++                                  int height,
++                                  double fps,
++                                  const PictureProcessing& processing,
++                                  std::string_view signal,
++                                  double hz,
++                                  const KODI::SETTINGS::PROFILES::Decision* decision)
++{
++  namespace P = KODI::SETTINGS::PROFILES;
++  const auto rate = [](double value)
++  {
++    return value > 0 && value <= 1000 ? static_cast<int>(std::lround(value * 1000)) : 0;
++  };
++  const bool dv = source == "dolbyvision";
++  const bool size = width > 0 && height > 0 && width <= P::MAX_PIXELS && height <= P::MAX_PIXELS;
++
++  std::string out;
++  out.reserve(128);
++  const auto number = [&out](int value)
++  {
++    out += ':';
++    out += std::to_string(value);
++  };
++  out += "1|";
++  if (dv)
++    out += "dv";
++  else if (source == "hdr10plus" || (source == "hdr10" && plus))
++    out += "hdr10plus";
++  else if (source == "hdr10" || source == "hlg" || source == "sdr")
++    out += source;
++  else
++    out += '-';
++  number(dv && profile > 0 && profile <= 127 ? profile : 0);
++  number(dv && profile == 8 && compatibility > 0 && compatibility <= 15 ? compatibility : 0);
++  out += ':';
++  if (dv && (layers == "FEL" || layers == "FELGAP" || layers == "MEL" ||
++             layers == "MELSKIP" || layers == "BL"))
++    out += layers;
++  else
++    out += '-';
++  number(size ? width : 0);
++  number(size ? height : 0);
++  number(rate(fps));
++
++  out += '|';
++  out += std::to_string(processing.scaling);
++  number(processing.method);
++  number(processing.mapping);
++  number(processing.curve);
++
++  out += '|';
++  if (signal == "dv" || signal == "pq" || signal == "hlg" || signal == "hdr10plus" ||
++      signal == "sdr" || signal == "hdrgamma")
++    out += signal;
++  else
++    out += '-';
++  number(signal == "dv" ? processing.transport : 0);
++  number(rate(hz));
++
++  out += '|';
++  if (!decision || !decision->on || (!decision->count && !decision->forced))
++  {
++    out += '-';
++    return out;
++  }
++  const auto& d = *decision;
++  out += d.forced ? "manual" : "auto";
++  number(d.profile + 1);
++  number(static_cast<int>(d.count));
++  if (!d.forced && d.profile >= 0)
++  {
++    out += ':';
++    out += P::KeyOf(d.format).key;
++    number(d.matched.width);
++    number(d.matched.height);
++    number(d.matched.scan == P::Scan::PROGRESSIVE ? 1 :
++           d.matched.scan == P::Scan::INTERLACED ? 2 : 0);
++    number(d.matched.milliFps);
++    number(d.peak.any ? 0 : d.peak.above);
++    number(d.peak.any ? 0 : d.peak.upTo);
++    number(d.display);
++  }
++  return out;
++}
++} // namespace KODI::UTILS::PLAYERINFO
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 21fabd8ddc2d5d1aad0326910c9aa9258e4a96b1..80e8cf8ad7ff3459c0d2f6be2c45e4b6e2970599 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -103,6 +103,7 @@ extern "C"
+ #include "utils/HDR10PlusVsif.h"
+ #include "utils/HDRUtils.h"
+ #include "utils/HadesPlayerInfo.h"
++#include "utils/PlayerInfoPicture.h"
+ #include "utils/MemUtils.h"
+ #include "utils/SdrWide.h"
+ #include "utils/SoundOutputs.h"
+@@ -7113,9 +7114,21 @@ std::optional<std::pair<float, float>> CWinSystemGbmGLESContext::DrawnSdrTarget(
+   return std::pair{picture->sdr_white, picture->sdr_gamma};
+ }
+ 
+-// Read the last successful picture only while the panel is open. This never queries the GPU.
+-void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string>& info) const
++// Read the last successful picture when details are requested. This never queries the GPU.
++void CWinSystemGbmGLESContext::VideoProcessing(
++    std::map<std::string, std::string>& info,
++    KODI::UTILS::PLAYERINFO::PictureProcessing& processing) const
+ {
++  const auto scaleWord = [&processing](int id, const char* text)
++  {
++    processing.scaling = id;
++    return EstuaryWord(id, text);
++  };
++  const auto toneWord = [&processing](int id, const char* text)
++  {
++    processing.mapping = id;
++    return EstuaryWord(id, text);
++  };
+   const bool tunnel = m_outputHandover.HeldHdr10Tunnel();
+   const bool native = m_dvSignalling && !tunnel && !m_dvMenus;
+   const auto* picture = !native && !tunnel && m_conversionCopied && m_dvConvertBridge
+@@ -7123,9 +7136,9 @@ void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string
+                             : nullptr;
+   const auto scaling = [&]() -> std::string {
+     if (!m_upscaleRequested)
+-      return EstuaryWord(64566, "Hades upscaler off");
++      return scaleWord(64566, "Hades upscaler off");
+     if (!UpscalerUsable())
+-      return EstuaryWord(64567, "Upscaler stopped (slow or failed)");
++      return scaleWord(64567, "Upscaler stopped (slow or failed)");
+     int method = 0;
+     bool small = m_upscaleSmall;
+     if (native && m_dvShown.valid)
+@@ -7145,13 +7158,16 @@ void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string
+     {
+       const char* name = dvbridge_upscale_name(method);
+       if (name)
+-        return EstuaryWord(64568, "Scaling") + "  " + name;
++      {
++        processing.method = method;
++        return scaleWord(64568, "Scaling") + "  " + name;
++      }
+     }
+     if (small)
+-      return EstuaryWord(64569, "Upscaler skipped (too little zoom)");
++      return scaleWord(64569, "Upscaler skipped (too little zoom)");
+     if (tunnel)
+-      return EstuaryWord(64570, "No upscaler over the HDR tunnel");
+-    return EstuaryWord(64571, "Upscaler unused for this picture");
++      return scaleWord(64570, "No upscaler over the HDR tunnel");
++    return scaleWord(64571, "Upscaler unused for this picture");
+   };
+ 
+   const auto tone = [&]() -> std::string {
+@@ -7164,11 +7180,13 @@ void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string
+     {
+       const auto& detail = m_dvBridge->GetPresentedDetail();
+       if (!detail.valid)
+-        return EstuaryWord(64572, "Waiting for picture data");
++        return toneWord(64572, "Waiting for picture data");
++      if (static_cast<unsigned int>(detail.transport) <= 3)
++        processing.transport = detail.transport == 3 ? 2 : 1;
+       if (detail.transport != 3)
+-        return EstuaryWord(64573, "Tones mapped by TV (TV-led DV)");
++        return toneWord(64573, "Tones mapped by TV (TV-led DV)");
+       if (!m_dvLowLatencyMappingSet || !m_dvLowLatencyMapping.enabled)
+-        return EstuaryWord(64574, "No Hades tone curve");
++        return toneWord(64574, "No Hades tone curve");
+       dynamic = detail.hdr10PlusCurve;
+       fits = detail.hdr10PlusFits;
+       curve = m_dvLowLatencyMapping.curve;
+@@ -7183,13 +7201,13 @@ void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string
+       profiled = m_dvConvertWithout.profiled && m_dvConvertWithout.mapping.curve != curve;
+     }
+     else if (tunnel || (picture && picture->hdr))
+-      return EstuaryWord(64575, "HDR mapped by the display");
++      return toneWord(64575, "HDR mapped by the display");
+     else
+-      return EstuaryWord(64574, "No Hades tone curve");
++      return toneWord(64574, "No Hades tone curve");
+ 
+     if (dynamic)
+-      return fits ? EstuaryWord(64576, "HDR10+ within display range")
+-                  : EstuaryWord(64577, "Tone curve from HDR10+ metadata");
++      return fits ? toneWord(64576, "HDR10+ within display range")
++                  : toneWord(64577, "Tone curve from HDR10+ metadata");
+     const char* name = nullptr;
+     switch (curve)
+     {
+@@ -7197,11 +7215,12 @@ void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string
+       case DVBRIDGE_HDR10_CURVE_BT2390: name = "BT.2390"; break;
+       case DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO: name = "BT.2390 (libplacebo)"; break;
+       case DVBRIDGE_HDR10_CURVE_ST2094_10: name = "SMPTE ST 2094-10"; break;
+-      default: return EstuaryWord(64572, "Waiting for picture data");
++      default: return toneWord(64572, "Waiting for picture data");
+     }
+-    const auto label = fromPlayer ? EstuaryWord(64578, "Curve (video)")
+-                       : profiled ? EstuaryWord(64579, "Curve (profile)")
+-                                  : EstuaryWord(64580, "Tone curve");
++    processing.curve = curve + 1;
++    const auto label = fromPlayer ? toneWord(64578, "Curve (video)")
++                       : profiled ? toneWord(64579, "Curve (profile)")
++                                  : toneWord(64580, "Tone curve");
+     return label + "  " + name;
+   };
+   info["hades.video.scaling"] = scaling();
+@@ -16928,6 +16947,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       {"hades.video.upscalerscope", ""},
+       {"hades.video.scaling", ""},
+       {"hades.video.tonemap", ""},
++      {"hades.video.picture", ""},
+       {"hades.video.sdrwhite", ""},
+       {"hades.video.sdrgamma", ""},
+       {"hades.video.color", ""},
+@@ -16956,6 +16976,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+   const auto sound = shown && player && (videoPlaying || player->IsPlayingAudio())
+                          ? ReadPlayingSound(*player)
+                          : PlayingSound{};
++  int videoWidth = 0, videoHeight = 0;
+   double modeHz = 0.0; // the refresh rate of the mode that is set
+   if (shown)
+   {
+@@ -17329,9 +17350,10 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+     // which Kodi writes with a point in every language ({:.3f} of Player.Process(videofps)), a
+     // "5.421" or "5,421" could be read as a decimal. No number on the page has one.
+     auto& cache = CServiceBroker::GetDataCacheCore();
+-    if (cache.GetVideoWidth() > 0 && cache.GetVideoHeight() > 0)
+-      info["hades.video.size"] =
+-          StringUtils::Format("{}x{}", cache.GetVideoWidth(), cache.GetVideoHeight());
++    videoWidth = cache.GetVideoWidth();
++    videoHeight = cache.GetVideoHeight();
++    if (videoWidth > 0 && videoHeight > 0)
++      info["hades.video.size"] = StringUtils::Format("{}x{}", videoWidth, videoHeight);
+     if (const int rate = sound.rate; rate > 0)
+       info["hades.audio.srcrate"] = KiloHertz(static_cast<unsigned>(rate));
+     if (const int bits = sound.bits; bits > 0)
+@@ -17478,7 +17500,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       info["hades.src.cll"] = LightLevelsText(static_cast<unsigned int>(source.maxCll),
+                                               static_cast<unsigned int>(source.maxFall),
+                                               EstuaryWord(51834, "not given"));
+-    info["hades.out.ratefit"] = FitRate(modeHz, cache.GetVideoFps());
++    const double videoFps = cache.GetVideoFps();
++    info["hades.out.ratefit"] = FitRate(modeHz, videoFps);
+     // the part of the picture that is not bars, where the RPU says (its level 5: hades.dv.l5 is
+     // "left / right / top / bottom" as the RPU gives them). Hades: read as the serializer and the
+     // zoom read them (dvbridge_l5_offsets_area()): as offsets of the picture, or of a 3840x2160
+@@ -17556,8 +17579,9 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+     // kind (the button of the Video page and OK on its tab: PlayerControl(HadesUpscaler))
+     info["hades.video.upscaler"] = CGUIDialogVideoSettings::UpscalerChoiceName();
+     info["hades.video.upscalerscope"] = CGUIDialogVideoSettings::UpscalerScopeName();
++    PictureProcessing processing;
+     if (publishing.values)
+-      VideoProcessing(info);
++      VideoProcessing(info, processing);
+ #endif
+     // decoded to PCM where the settings are why (passthrough off, or off for this format): the sync
+     // to the display is told where the sink is opened
+@@ -17682,6 +17706,14 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+         ids += (ids.empty() ? "" : ";") + c.setting;
+       info["hades.pic.ids"] = ids;
+       const auto decision = KODI::SETTINGS::PROFILES::DecisionOf(video);
++#ifdef HAVE_DVBRIDGE
++      // Readers need the whole decision under one revision, including the
++      // processing of this picture. A summary or a page alone needs no copy.
++      if (checking && publishing.values)
++        info["hades.video.picture"] = PictureDetails(
++            hdrType, info["hades.video.hdr10plus"] == "yes", profile, compat, dv("hades.dv.layers"),
++            videoWidth, videoHeight, videoFps, processing, input.signal, modeHz, decision.get());
++#endif
+       info["hades.pic.profile"] = decision && decision->profile >= 0 ? decision->name : "";
+       if (decision)
+       {
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 146e63f2fd9d61bb96a9cb965932b9dc6dcd636d..51ddb540915b24b10cf836c07009f0d852724c05 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -99,6 +99,11 @@ class CVaapiProxy;
+ 
+ namespace KODI
+ {
++namespace UTILS::PLAYERINFO
++{
++struct PictureProcessing;
++}
++
+ namespace WINDOWING
+ {
+ namespace GBM
+@@ -1273,7 +1278,8 @@ private:
+   bool m_curveFromPlayer{false};
+   bool m_upscaleRequested{false};
+   bool m_upscaleSmall{false};
+-  void VideoProcessing(std::map<std::string, std::string>& info) const;
++  void VideoProcessing(std::map<std::string, std::string>& info,
++                       KODI::UTILS::PLAYERINFO::PictureProcessing& processing) const;
+   //! Hades (V11): the upscaler of the video is for native Dolby Vision (TakeUpscaler()), on the native bridge
+   std::atomic<bool> m_upscaleNative{false};
+   // Hades: the 3D LUT of the display (LutFor()): each kind's LUT read and converted off the render thread (CLutLoader:

@@ -1,0 +1,528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:21:06 +0000
+Subject: [PATCH] [Hades][DVBridge] Discard stale conversions across movie
+ changes
+
+A renderer can survive the end of a movie. Scope pending conversions
+to their video and distinguish a pass with no picture requested from
+a conversion that failed.
+---
+ .../VideoRenderers/DVBridgeGLES.cpp           | 54 +++++++++++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h | 26 ++++++
+ .../HwDecRender/RendererVAAPIGLES.cpp         |  2 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 85 ++++++++++---------
+ .../VideoRenderers/LinuxRendererGLES.h        |  9 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 20 +++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  4 +
+ 7 files changed, 146 insertions(+), 54 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index c6bd575321d2f8ea272be9a781df236a0fb96646..8d5f16ec733b4b5f65b6c407ac77fa4241fc0a04 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -2921,6 +2921,19 @@ bool CDVBridgeGLES::InitializeConversion(bool allowSoftware)
+   return true;
+ }
+ 
++void CDVBridgeGLES::RequestConversion(unsigned int video, ConversionPath path)
++{
++  // The bridge can survive a change of movies. A late picture keeps its own video.
++  const unsigned int number = video ? video : ContentMappingVideo();
++  if (number != m_convertVideo)
++  {
++    m_convertVideo = number;
++    m_convertSerial = 0;
++    m_convertCopied = false;
++  }
++  m_convertRequest = path;
++}
++
+ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+                                       const AVFrame* enhancement,
+                                       const CDVMetadataBuffer& metadata,
+@@ -2933,17 +2946,23 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+ {
+   // The same picture for the same place again: the texture holds it. One that could not be
+   // reconstructed is tried again (what failed may have passed), and counts once.
++  RequestConversion(base.video, ConversionPath::REBUILT);
+   const bool again = serial != 0 && serial == m_convertSerial && width == m_convertAskedWidth &&
+                      height == m_convertAskedHeight && SameView(view, m_convertAsked);
+   m_convertDrawnNow = false;
+-  if (again && m_convertDrawn)
++  if (again && m_convertDrawn && m_convertPath == m_convertRequest)
+     return true;
++  // The base layer is still available. Without metadata there is no
++  // reconstruction to retry or time on every refresh of a paused picture.
++  if (again && m_convertDrawn && !metadata.Data())
++    return false;
+   SamplePasses();
+   m_convertSerial = serial;
+   m_convertAsked = view;
+   m_convertAskedWidth = width;
+   m_convertAskedHeight = height;
+-  m_convertDrawn = false;
++  // A failed import leaves the other path's picture intact for this serial.
++  m_convertDrawn = again && m_convertDrawn;
+   if (!m_conversion || !m_renderer || !metadata.Data())
+   {
+     m_convertFailed += again ? 0 : 1;
+@@ -3074,6 +3093,7 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+   dvbridge_gl_frame_release(&bl);
+   if (!drawn)
+   {
++    m_convertDrawn = false;
+     // Hades: why, for the log (its metadata, or the rest)
+     const char* refused = dvbridge_render_refused(m_renderer);
+     LogWhy(NOT_CONVERTED, refused ? refused : dvbridge_render_not_drawn(m_renderer));
+@@ -3084,6 +3104,8 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+   }
+   if (m_failures.Count())
+     m_failures.Reset();
++  m_convertPath = m_convertRequest;
++  m_convertCopied = false;
+   m_convertDrawn = true;
+   m_convertDrawnNow = !dvbridge_render_reused(m_renderer);
+   return true;
+@@ -3097,17 +3119,28 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+                                  unsigned int serial)
+ {
+   // The same picture for the same place again: the texture holds it (as PrepareConversion())
++  ConversionPath path = ConversionPath::MAPPED;
++  if (!m_convertMapping.enabled)
++  {
++    if (plain.sdr == DVBRIDGE_PLAIN_HDR)
++      path = plain.hlg ? ConversionPath::UPSCALED_HLG : ConversionPath::UPSCALED_PQ;
++    else
++      path = plain.sdr_container == DVBRIDGE_PLAIN_PRIM_BT2020 ? ConversionPath::UPSCALED_SDR_2020
++                                                                : ConversionPath::UPSCALED_SDR_709;
++  }
++  RequestConversion(base.video, path);
+   const bool again = serial != 0 && serial == m_convertSerial && width == m_convertAskedWidth &&
+                      height == m_convertAskedHeight && SameView(view, m_convertAsked);
+   m_convertDrawnNow = false;
+-  if (again && m_convertDrawn)
++  if (again && m_convertDrawn && m_convertPath == m_convertRequest)
+     return true;
+   SamplePasses();
+   m_convertSerial = serial;
+   m_convertAsked = view;
+   m_convertAskedWidth = width;
+   m_convertAskedHeight = height;
+-  m_convertDrawn = false;
++  // A failed import leaves the other path's picture intact for this serial.
++  m_convertDrawn = again && m_convertDrawn;
+   if (!m_conversion || !m_renderer)
+   {
+     m_plainFailed += again ? 0 : 1;
+@@ -3134,6 +3167,7 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+   dvbridge_gl_frame_release(&bl);
+   if (!drawn)
+   {
++    m_convertDrawn = false;
+     LogWhy(NOT_MAPPED, dvbridge_render_not_drawn(m_renderer));
+     m_plainFailed += again ? 0 : 1;
+     dvbridge_renderer_recover(m_renderer);
+@@ -3157,6 +3191,8 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+               plain.max_fall, view.dst_width, view.dst_height, width, height);
+   if (m_failures.Count())
+     m_failures.Reset();
++  m_convertPath = m_convertRequest;
++  m_convertCopied = false;
+   m_convertDrawn = true;
+   m_convertDrawnNow = !dvbridge_render_reused(m_renderer);
+   return true;
+@@ -3323,6 +3359,10 @@ bool CDVBridgeGLES::CopyConversion(unsigned int framebuffer,
+   // The picture just reconstructed, or the one before it when this one was not: the engine keeps
+   // the last whole one, at its place (Hades: also when the draw of this one failed halfway; none
+   // only where the GPU did not give the engine a second picture to draw into).
++  // A substitute must belong to this path and movie. A texture whose first copy
++  // failed has no matching packet in the player and cannot stand in for a later one.
++  if (m_convertPath != m_convertRequest || (!m_convertDrawn && !m_convertCopied))
++    return false;
+   const pl_tex picture = m_renderer ? dvbridge_render_hdr10_last(m_renderer) : nullptr;
+   if (!picture || !m_copier || width != m_convertWidth || height != m_convertHeight)
+     return false;
+@@ -3336,6 +3376,7 @@ bool CDVBridgeGLES::CopyConversion(unsigned int framebuffer,
+                                           area ? area : &moved, shiftX, shiftY, true, limited))
+     return false;
+   // the picture is in the frame that goes out next
++  m_convertCopied = true;
+   CDVPlaybackInfo::presented.store(m_convertInfo);
+   return true;
+ }
+@@ -3402,6 +3443,11 @@ void CDVBridgeGLES::SetConversionMapping(const dvbridge_hdr10_mapping& mapping)
+   const bool same = m_convertMappingSet && dvbridge_hdr10_mapping_same(&mapping, &m_convertMapping);
+   if (same || !m_renderer)
+     return;
++  // A prior picture is still useful after a brightness adjustment, but its
++  // pixels cannot be repeated in a different transfer or color container.
++  if (mapping.enabled != m_convertMapping.enabled || mapping.target != m_convertMapping.target ||
++      mapping.gamut != m_convertMapping.gamut)
++    m_convertCopied = false;
+   m_convertMappingSet = true;
+   m_convertMapping = mapping;
+   m_convertSdrRefused = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index e89b252100f9a0c312f305163fe5f52301e7747b..84d5005a7f42a5f3c6e9c8e712bdbee479ab7be9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -654,6 +654,8 @@ public:
+   bool Upscaled() const { return m_renderer && dvbridge_render_upscaled(m_renderer); }
+   const dvbridge_picture_info* DrawnPictureInfo() const
+   {
++    if (!m_convertCopied || m_convertRequest != m_convertPath)
++      return nullptr;
+     return dvbridge_render_picture_info(m_renderer);
+   }
+   //! Hades: libplacebo could not draw them on this GPU (the picture was drawn without them)
+@@ -694,6 +696,14 @@ public:
+                       const dvbridge_gl_rect* area = nullptr,
+                       int shiftX = 0,
+                       int shiftY = 0);
++  //! The renderer dropped its buffers. Keep GPU resources, never their old contents.
++  void DiscardConvertedPicture()
++  {
++    m_convertSerial = 0;
++    m_convertDrawn = false;
++    m_convertDrawnNow = false;
++    m_convertCopied = false;
++  }
+   //! What was reconstructed with this bridge, for the log
+   void LogConversion() const;
+   //! Hades: the framebuffer that CopyConversion() copies the pictures that follow to, and the range
+@@ -942,6 +952,22 @@ private:
+   dvbridge_view m_convertView{}; //!< of the last picture that was reconstructed
+   int m_convertWidth = 0;
+   int m_convertHeight = 0;
++  // A mapped base layer and a reconstruction can have the very same serial and view.
++  // Keep what is being requested separate from what the last complete texture contains.
++  enum class ConversionPath : uint8_t
++  {
++    REBUILT,
++    MAPPED,
++    UPSCALED_PQ,
++    UPSCALED_HLG,
++    UPSCALED_SDR_709,
++    UPSCALED_SDR_2020
++  };
++  void RequestConversion(unsigned int video, ConversionPath path);
++  unsigned int m_convertVideo = 0;
++  ConversionPath m_convertRequest = ConversionPath::REBUILT;
++  ConversionPath m_convertPath = ConversionPath::REBUILT;
++  bool m_convertCopied = false; //!< safe to repeat if a later picture cannot be drawn
+   //! The last picture that came to be reconstructed: its serial (0: none), where it was to go,
+   //! and whether it was reconstructed
+   unsigned int m_convertSerial = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index af02d490609df07b68c8f8f5c4518972f6a1fe37..837cbf732b474a1b6f2e0523568d8bc20999116d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -335,6 +335,7 @@ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+   if (!PlanesOf(m_vaapiFourcc, m_sourceWidth, m_sourceHeight, buffer.doviChroma,
+                 buffer.fields[FIELD_FULL], layer))
+     return -1;
++  layer.video = buffer.doviVideo;
+   // (Hades: a picture of a 3D video, drawn a view at a time)
+   layer.stereo = StereoPacking();
+   // Hades: ... and its HDR10+ metadata, which guide the mapping where it has them (not for HDR over
+@@ -385,6 +386,7 @@ int CRendererVAAPIGLES::RenderUpscaled(int idx)
+   if (!PlanesOf(m_vaapiFourcc, m_sourceWidth, m_sourceHeight, buffer.doviChroma,
+                 buffer.fields[FIELD_FULL], layer))
+     return -1;
++  layer.video = buffer.doviVideo;
+   dvbridge_plain plain{};
+   UpscaleColourOf(idx, plain);
+   return window->RenderUpscaled(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index c18902d2c77fdc0483408bbefdc96dde5e4c52fc..e207c86a4da0b6aa5f8da7c927e5f8fb0621b813 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -307,6 +307,16 @@ bool CLinuxRendererGLES::ValidateRenderTarget()
+   return false;
+ }
+ 
++#ifdef HAVE_DVBRIDGE
++void CLinuxRendererGLES::DiscardConvertedPicture()
++{
++  m_scaledFrame.reset();
++  if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
++          CServiceBroker::GetWinSystem()))
++    window->DiscardConvertedPicture();
++}
++#endif
++
+ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsigned int orientation)
+ {
+   // Hades: the rate, for the upscaler of videos above 30 frames per second (UpscaleMethod())
+@@ -326,7 +336,8 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   // Hades: the line of the log on the HDR10+ tone curve, once a video (TellHdr10Plus())
+   m_hdr10PlusTold = false;
+   m_hdr10PlusUnqueued = 0;
+-  m_scaledFrame.reset();
++  m_conversionVideo = 0;
++  DiscardConvertedPicture();
+ #endif
+ 
+   // CPU-upload renderer: HWACCEL pix_fmts (e.g. AV_PIX_FMT_DRM_PRIME) have no host planes.
+@@ -679,8 +690,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   // the decoder keeps them, SceneAhead.h)
+   m_sceneMapped = plain && dvWindow->SceneMappingWanted() &&
+                   picture.color_transfer == AVCOL_TRC_SMPTE2084 && !picture.hdr10PlusDynamic;
+-  m_plainFailures = 0;
+-  m_plainFailedSerial = 0;
++  m_plainGiveUp.Reset();
+   // Hades: drawn as it is with the upscaler: an SDR picture, or an HDR one whose HDR goes out as HDR
+   // (one that Kodi tone maps with its own shaders keeps Kodi's way). The window system is told the
+   // upscaler of this video, which the pictures that the bridge maps take as well; none (OFF) where
+@@ -700,9 +710,10 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+     const int method = UpscaleMethod(picture, &from);
+     dvWindow->TakeUpscaler(m_upscaled || mappedUp ? method : KODI::UPSCALER::OFF, method, from,
+                            picture, m_upscaled, mappedUp, upscaleWhy, convert);
+-    m_upscaleFailures = 0;
+-    m_upscaleFailedSerial = 0;
++    m_upscaleGiveUp.Reset();
+   }
++  if (convert || plain || m_upscaled)
++    m_conversionVideo = picture.doviVideo ? picture.doviVideo : DVBRIDGE::VideoNumber();
+   m_dvConvert = convert;
+   m_dvConvertSdr = convert && sdr;
+   m_dvLibplaceboKnee = LibplaceboKneeWanted();
+@@ -1435,6 +1446,7 @@ int CLinuxRendererGLES::RenderPlainMapping(int idx)
+   layer.width = m_sourceWidth;
+   layer.height = m_sourceHeight;
+   layer.chroma = buffer.doviChroma;
++  layer.video = buffer.doviVideo;
+   // (Hades: a picture of a 3D video, drawn a view at a time)
+   layer.stereo = StereoPacking();
+   // ... and its colour: its transfer, range and HDR10 metadata (0 where not known)
+@@ -1849,6 +1861,7 @@ int CLinuxRendererGLES::RenderUpscaled(int idx)
+   layer.width = m_sourceWidth;
+   layer.height = m_sourceHeight;
+   layer.chroma = buffer.doviChroma;
++  layer.video = buffer.doviVideo;
+   dvbridge_plain plain{};
+   UpscaleColourOf(idx, plain);
+   return window->RenderUpscaled(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial);
+@@ -2364,7 +2377,7 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
+ 
+     m_iYUVRenderBuffer = 0;
+ #ifdef HAVE_DVBRIDGE
+-    m_scaledFrame.reset();
++    DiscardConvertedPicture();
+ #endif
+ 
+     // Only invalidate the render target when we actually tore the buffers
+@@ -2517,6 +2530,20 @@ void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigne
+ {
+   if (!m_bConfigured || index < 0 || index >= NUM_BUFFERS)
+     return;
++#ifdef HAVE_DVBRIDGE
++  // Starting the next movie does not retire the queued pictures of this one.
++  // Once that movie has reached the renderer, a late picture of an older movie
++  // must not replace it, even on the path that falls back to Kodi's shaders.
++  if (m_conversionVideo && m_buffers[index].doviVideo != m_conversionVideo)
++  {
++    const unsigned int video = m_buffers[index].doviVideo ? m_buffers[index].doviVideo
++                                                         : DVBRIDGE::VideoNumber();
++    if (video && video - m_conversionVideo > ~0u / 2)
++      return;
++    if (video)
++      m_conversionVideo = video;
++  }
++#endif
+   m_iYUVRenderBuffer = index;
+ 
+ #ifdef HAVE_DVBRIDGE
+@@ -3437,22 +3464,11 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     // Hades: mapped to SDR by the bridge. A picture that cannot be mapped shows the last one that
+     // was, or where there is none Kodi's own tone mapping of it below (Hable); after two seconds
+     // of film of those, this video plays as Kodi plays it (ConfigChanged()). One drawn again
+-    // (paused) counts once.
+-    constexpr unsigned int FAILURES = 48;
++    // (paused) counts once. A view outside the window or a capture says nothing about the GPU.
+     const int drawn = m_currentField == FIELD_FULL ? RenderPlainMapping(index) : -1;
+-    const unsigned int serial = m_buffers[index].doviSerial;
+-    if (drawn == 1)
+-    {
+-      m_plainFailures = 0;
+-      m_plainFailedSerial = 0;
+-    }
+-    else if (serial != m_plainFailedSerial)
+-    {
+-      m_plainFailedSerial = serial;
+-      if (++m_plainFailures == FAILURES)
+-        DVBRIDGE::PlainMappingFailed(DVBRIDGE::RendererFailureReason(
+-            m_currentField != FIELD_FULL, "its pictures could not be mapped"));
+-    }
++    if (m_plainGiveUp.Drawn(drawn, m_buffers[index].doviSerial))
++      DVBRIDGE::PlainMappingFailed(DVBRIDGE::RendererFailureReason(
++          m_currentField != FIELD_FULL, "its pictures could not be mapped"));
+     if (drawn >= 0)
+     {
+       AfterRenderHook(index);
+@@ -3464,26 +3480,15 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     // Hades: drawn as it is with the upscaler, by the bridge. A picture that cannot be shows the last
+     // one that was, or where there is none Kodi's own way below; after two seconds of film of those,
+     // this video goes on in Kodi's way (DVBRIDGE::UpscalerFailed(), ConfigChanged()). One drawn again
+-    // (paused) counts once.
+-    constexpr unsigned int FAILURES = 48;
++    // (paused) counts once. A view outside the window or a capture says nothing about the GPU.
+     const int drawn = m_currentField == FIELD_FULL ? RenderUpscaled(index) : -1;
+-    const unsigned int serial = m_buffers[index].doviSerial;
+-    if (drawn == 1)
+-    {
+-      if (m_passthroughHDR)
+-        m_scaledFrame = m_buffers[index].hdrFrame;
+-      m_upscaleFailures = 0;
+-      m_upscaleFailedSerial = 0;
+-    }
+-    else if (serial != m_upscaleFailedSerial)
+-    {
+-      m_upscaleFailedSerial = serial;
+-      if (++m_upscaleFailures == FAILURES)
+-        if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+-                CServiceBroker::GetWinSystem()))
+-          window->DisableUpscaler(DVBRIDGE::RendererFailureReason(
+-              m_currentField != FIELD_FULL, "its pictures could not be drawn with it"));
+-    }
++    if (drawn == 1 && m_passthroughHDR)
++      m_scaledFrame = m_buffers[index].hdrFrame;
++    if (m_upscaleGiveUp.Drawn(drawn, m_buffers[index].doviSerial))
++      if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
++              CServiceBroker::GetWinSystem()))
++        window->DisableUpscaler(DVBRIDGE::RendererFailureReason(
++            m_currentField != FIELD_FULL, "its pictures could not be drawn with it"));
+     if (drawn >= 0)
+     {
+       if (drawn == 0)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index accfcf5647dd80083ab0f8b67ae4e8a38cffc4c4..109022f15c35f6af9eb3025d3971c8ba7d139520 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -263,6 +263,9 @@ protected:
+   enum class HDRDraw { CURRENT, REBUILT, SCALE_REPEAT };
+   HDRDraw m_hdrDraw = HDRDraw::CURRENT;
+   std::optional<KODI::WINDOWING::HDRFrame> m_scaledFrame;
++  //! The conversion selected by this renderer. Zero on all other paths.
++  unsigned int m_conversionVideo = 0;
++  void DiscardConvertedPicture();
+   //! The picture that the renderer was configured with had Dolby Vision metadata, which
+   //! describes the HDR10 output
+   std::atomic<bool> m_dvConvertDescribed{false};
+@@ -323,8 +326,7 @@ protected:
+   bool m_dvLowLatency = false;
+   unsigned int m_hdr10PlusUnqueued = 0; //!< frames whose HDR10+ InfoFrame was not queued (TellHdr10Plus())
+   //! pictures in a row that could not be mapped, and the last of them
+-  unsigned int m_plainFailures = 0;
+-  unsigned int m_plainFailedSerial = 0;
++  DVBRIDGE::ConversionGiveUpCount m_plainGiveUp;
+ 
+   // Hades: the upscalers (videoplayer.hadesupscaler*, UpscalerChoice.h, dvbridge_upscale.h). Off by
+   // default: then none of this draws anything, and every picture is drawn as before.
+@@ -390,8 +392,7 @@ protected:
+   KODI::UPSCALER::Settings m_upscaleSettingsAsked;
+   VideoPicture m_upscalePicture;
+   //! pictures in a row that could not be drawn so, and the last of them
+-  unsigned int m_upscaleFailures = 0;
+-  unsigned int m_upscaleFailedSerial = 0;
++  DVBRIDGE::ConversionGiveUpCount m_upscaleGiveUp;
+   // Hades: the 3D LUT of the display (windowing/gbm/DisplayLut.h, VideoShaders/Lut3dGLES.h) for the pictures that this
+   // renderer draws itself into the window, as the last step of their colour in the shader that writes them there
+   //! Before a picture is drawn (and before the shaders are made): the LUT that the window system gives for what it
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 094d465c096bfb2b18b4c8072a467439a76de616..cb012890c67e6b977644bee50996c87efe3ae770 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6047,6 +6047,14 @@ void CWinSystemGbmGLESContext::DisablePlainMapping(const char* reason)
+                                  : "Kodi's own tone mapping (Hable) draws it");
+ }
+ 
++void CWinSystemGbmGLESContext::DiscardConvertedPicture()
++{
++  m_conversionCopied = false;
++  m_dvPlusCopied.reset();
++  if (m_dvConvertBridge)
++    m_dvConvertBridge->DiscardConvertedPicture();
++}
++
+ void CWinSystemGbmGLESContext::EndDVConversion()
+ {
+   // Hades: the fidelity step-down of the conversion: what was found stays, the windows and the flips begin again
+@@ -7010,12 +7018,12 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   int shiftY = 0;
+   if (m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE &&
+       !PlainPictureEye(from, to, shiftX, shiftY))
+-    return -1;
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   const DVBRIDGE::ConversionPlace place =
+       DVBRIDGE::PlaceConversion(from.x1, from.y1, from.x2, from.y2, to.x1, to.y1, to.x2, to.y2,
+                                 layer.width, layer.height, m_nWidth, m_nHeight);
+   if (!place.valid)
+-    return -1;
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   dvbridge_view view{};
+   view.src_x0 = place.srcX0;
+   view.src_y0 = place.srcY0;
+@@ -7029,7 +7037,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
+   // (the window: OutputFramebuffer(), as RenderDVConversion())
+   if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+-    return -1;
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   // Hades: the planes of this picture (mapped), measured by the video analyser while it is
+   // open (its input: HadesScopesInput.h), before its passes are timed; nothing of them changes
+   if (HADES_SCOPES::IsActive() && layer.stereo == 0 &&
+@@ -7395,12 +7403,12 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   int shiftX = 0;
+   int shiftY = 0;
+   if (!PlainPictureEye(from, to, shiftX, shiftY))
+-    return -1;
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   const DVBRIDGE::ConversionPlace place =
+       DVBRIDGE::PlaceConversion(from.x1, from.y1, from.x2, from.y2, to.x1, to.y1, to.x2, to.y2,
+                                 layer.width, layer.height, m_nWidth, m_nHeight);
+   if (!place.valid)
+-    return -1;
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   dvbridge_view view{};
+   view.src_x0 = place.srcX0;
+   view.src_y0 = place.srcY0;
+@@ -7414,7 +7422,7 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
+   // (the window: OutputFramebuffer(), as RenderDVConversion())
+   if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+-    return -1;
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   // Hades: the planes of this picture (upscaled), measured by the video analyser while it is
+   // open (its input: HadesScopesInput.h), before its passes are timed; nothing of them changes
+   if (HADES_SCOPES::IsActive() && layer.stereo == 0 &&
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index a992806762925ff5312a8fc040464934a322610a..77dfb8b29b2b7d42110c2735fc7b69eb51221795 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -424,6 +424,7 @@ public:
+    * \param plain the colour of the picture (dvbridge_render_plain())
+    * \return 1: this picture; 0: it could not be mapped, and the one before it is in its place;
+    *         -1: nothing was drawn (the caller draws it its own way)
++   *         -2: nothing was to be drawn into the window (DVBRIDGE::CONVERSION_NOT_ASKED)
+    */
+   int RenderPlainMapping(const CDVBridgeGLES::Layer& layer,
+                          const dvbridge_plain& plain,
+@@ -469,6 +470,7 @@ public:
+    *        RenderPlainMapping(), with no mapping
+    * \return 1: this picture; 0: it could not be drawn, and the one before it is in its place;
+    *         -1: nothing was drawn (the caller draws it its own way)
++   *         -2: nothing was to be drawn into the window (DVBRIDGE::CONVERSION_NOT_ASKED)
+    */
+   int RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+                      const dvbridge_plain& plain,
+@@ -480,6 +482,8 @@ public:
+   void DisableUpscaler(const char* reason, bool tellOnScreen = false);
+   //! Hades: ... not in this video (any thread)
+   bool UpscalerUsable() const { return !m_upscaleDisabled.load(std::memory_order_relaxed); }
++  //! The renderer discarded its picture and packet together. Render thread only.
++  void DiscardConvertedPicture();
+   //! The renderer fell back to Kodi for the current picture.
+   void ClearConversionInfo() { m_conversionCopied = false; }
+   //! White (cd/m2) and display gamma of the current SDR conversion, if any. Render thread only.

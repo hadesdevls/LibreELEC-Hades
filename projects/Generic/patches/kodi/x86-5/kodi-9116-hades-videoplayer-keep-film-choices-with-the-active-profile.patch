@@ -1,0 +1,607 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:25:28 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Keep film choices with the active
+ profile
+
+The two per-film lists were read once for the lifetime of the
+player. After changing accounts a write could replace a second
+user's choices with the first user's list.
+
+Bind both lists to the same profile directory when opening a film.
+Keep both names of a pending save in that directory and ignore a
+late choice or decision after a switch. Forget the last film on an
+empty key. Check the length before reading, keep unreadable lists
+intact and let the user retry a failed write.
+
+Fixes: 05b9feb97d8d ("[Hades][Settings] Picture profiles: choose the profile of a film by hand")
+
+Fixes: 464862287a6e ("Dolby Vision output (this video): applied live, HDR10 too, kept per file")
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   1 +
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |   3 +-
+ xbmc/cores/VideoPlayer/FilmChoiceFile.h       | 121 ++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   6 +-
+ xbmc/filesystem/SpecialProtocol.cpp           |  16 +++
+ xbmc/filesystem/SpecialProtocol.h             |   3 +
+ xbmc/settings/HadesProfilesKodi.cpp           | 107 ++++++----------
+ xbmc/settings/HadesProfilesKodi.h             |   3 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  80 +++---------
+ 9 files changed, 210 insertions(+), 130 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/FilmChoiceFile.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index e93a3cb170ee576a5170b42af2b829e1417ade5c..f59ab965e573d7317a5a9124e07c69cbf6c3d1b2 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -64,6 +64,7 @@ set(HEADERS AudioSinkAE.h
+             MultiviewChoice.h
+             MultiviewDisc.h
+             FieldCadence.h
++            FilmChoiceFile.h
+             FilmMemory.h
+             FilmMemoryItem.h
+             FilmTimer.h
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index cec80924d1eaebbe583ba4b8e4d3abea81169d06..ce3a129a2b859dddc7ad3aa5081fa8b0c9dc1538 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -7,6 +7,7 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <initializer_list>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -1973,7 +1974,7 @@ OutputChoice ListedOutputChoice();
+ //! Hades: a file is opened (VideoPlayer, after NewVideo(), before its input and streams open): the
+ //! output chosen for it before, if any (DVOutputMemory.h), is the choice for it again, until its
+ //! video stream says whether it still holds (KeptChoiceHolds(), in VideoStreamOpened())
+-void FileOpened(const std::string& path);
++void FileOpened(const std::string& path, const std::shared_ptr<const std::string>& directory);
+ //! Hades: the choice for the video that plays is kept for its file (AUTOMATIC forgets it): the
+ //! video settings of the player, once the choice is taken
+ void KeepOutputChoice();
+diff --git a/xbmc/cores/VideoPlayer/FilmChoiceFile.h b/xbmc/cores/VideoPlayer/FilmChoiceFile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8e248bd1ae869769f2decf4a1a35a223f078888
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/FilmChoiceFile.h
+@@ -0,0 +1,121 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
++#include "utils/URIUtils.h"
++#include "utils/log.h"
++
++#include <cstdint>
++#include <memory>
++#include <string>
++
++namespace KODI::FILMMEMORY
++{
++// Both per-film lists belong to the profile selected when the film opened. Serialize each list
++// with its own lock. The render thread never needs that lock, even when a write must be retried.
++template<typename Memory>
++class CFilmChoiceFile
++{
++public:
++  explicit CFilmChoiceFile(const char* name) : m_name(name) {}
++
++  bool Current() const
++  {
++    return m_directory && m_directory == CSpecialProtocol::ProfileDirectory();
++  }
++
++  void Open(const std::shared_ptr<const std::string>& directory)
++  {
++    if (m_directory == directory && m_loaded)
++      return;
++
++    m_directory = directory;
++    m_choices = {};
++    m_dirty = false;
++    m_loaded = false;
++    m_path.clear();
++    if (!Current() || directory->empty())
++      return;
++
++    m_path = URIUtils::AddFileToFolder(*directory, m_name);
++    m_loaded = Read();
++    if (!m_loaded)
++      CLog::Log(LOGWARNING, "Could not read {}. Leaving the saved choices intact", m_name);
++  }
++
++  auto Find(const std::string& key) const { return m_choices.Find(key); }
++
++  template<typename Choice>
++  bool Keep(const std::string& key, const Choice& choice)
++  {
++    if (!Current() || !m_loaded)
++      return false;
++    if (!m_choices.Keep(key, choice) && !m_dirty)
++      return false;
++
++    // Both names are already resolved. A concurrent profile switch cannot redirect the rename.
++    const std::string temporary = m_path + ".new";
++    const std::string text = m_choices.Text();
++    XFILE::CFile file;
++    m_dirty = true;
++    if (file.OpenForWrite(temporary, true) &&
++        (text.empty() || file.Write(text.data(), text.size()) == static_cast<ssize_t>(text.size())))
++    {
++      file.Close();
++      if (XFILE::CFile::Rename(temporary, m_path))
++      {
++        m_dirty = false;
++        return true;
++      }
++    }
++    CLog::Log(LOGWARNING, "Could not save the film choices in {}", m_name);
++    return false;
++  }
++
++  size_t Size() const { return m_choices.Size(); }
++
++private:
++  bool Read()
++  {
++    if (!XFILE::CFile::Exists(m_path, false))
++      return true;
++
++    // The larger list holds at most 1,000 entries of about 190 bytes each. Check the size before
++    // allocating. A failed open or short read must never count as a new, empty list.
++    XFILE::CFile file;
++    if (!file.Open(m_path))
++      return false;
++    const int64_t size = file.GetLength();
++    if (size < 0 || size > 1024 * 1024)
++      return false;
++
++    std::string data(static_cast<size_t>(size), '\0');
++    size_t offset = 0;
++    while (offset < data.size())
++    {
++      const auto n = file.Read(data.data() + offset, data.size() - offset);
++      if (n <= 0)
++        return false;
++      offset += static_cast<size_t>(n);
++    }
++    char extra;
++    if (file.Read(&extra, 1) != 0)
++      return false;
++
++    m_choices.Parse(data);
++    return true;
++  }
++
++  const char* const m_name;
++  std::shared_ptr<const std::string> m_directory;
++  std::string m_path;
++  Memory m_choices;
++  bool m_loaded{false};
++  bool m_dirty{false};
++};
++} // namespace KODI::FILMMEMORY
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 1614b8f270e97f9025186339c7cd8d7543dcd2b8..63430c68a2771383a3c81e392e7c911660d2f8b9 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -55,6 +55,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "filesystem/HttpSourceMemory.h"
++#include "filesystem/SpecialProtocol.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIUtils.h"
+ #include "guilib/StereoscopicsManager.h"
+@@ -2156,10 +2157,11 @@ void CVideoPlayer::Prepare()
+   const std::string keptBy = m_film.identity ? KODI::FILMMEMORY::OutputMemoryKey(*m_film.identity)
+                              : m_item.GetPath().empty() ? m_item.GetDynPath()
+                                                         : m_item.GetPath();
+-  DVBRIDGE::FileOpened(keptBy);
++  const auto directory = CSpecialProtocol::ProfileDirectory();
++  DVBRIDGE::FileOpened(keptBy, directory);
+   // ... and the picture profile chosen for it by hand before, if any, by the same key
+   // (settings/HadesProfilesKodi.h)
+-  KODI::SETTINGS::PROFILES::FileOpened(keptBy);
++  KODI::SETTINGS::PROFILES::FileOpened(keptBy, directory);
+   m_dvNewFile = true;
+   // Hades: and whether it is animation, by its genres or by the folder of animation of the settings
+   // (2.0), for the upscaler of animation (videoplayer.hadesupscaleranime, UpscalerChoice.h)
+diff --git a/xbmc/filesystem/SpecialProtocol.cpp b/xbmc/filesystem/SpecialProtocol.cpp
+index 4de92c58272b0f04beb3a96e7e209742747565f1..29859a564180f1be66c691566ded4c20b150d09d 100644
+--- a/xbmc/filesystem/SpecialProtocol.cpp
++++ b/xbmc/filesystem/SpecialProtocol.cpp
+@@ -20,6 +20,8 @@
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <atomic>
++
+ #include "PlatformDefs.h"
+ #ifdef TARGET_POSIX
+ #include <dirent.h>
+@@ -33,14 +35,28 @@ void CSpecialProtocol::RegisterProfileManager(const CProfileManager &profileMana
+   m_profileManager = &profileManager;
+ }
+ 
++namespace
++{
++std::atomic<std::shared_ptr<const std::string>> g_profileDirectory;
++} // namespace
++
++std::shared_ptr<const std::string> CSpecialProtocol::ProfileDirectory()
++{
++  return g_profileDirectory.load();
++}
++
+ void CSpecialProtocol::UnregisterProfileManager()
+ {
++  g_profileDirectory.store(nullptr);
+   m_profileManager = nullptr;
+ }
+ 
+ void CSpecialProtocol::SetProfilePath(const std::string &dir)
+ {
+   SetPath("profile", dir);
++  const std::string resolved = TranslatePath("special://profile/");
++  g_profileDirectory.store(resolved.empty() ? nullptr
++                                            : std::make_shared<const std::string>(resolved));
+   CLog::Log(LOGINFO, "special://profile/ is mapped to: {}", GetPath("profile"));
+ }
+ 
+diff --git a/xbmc/filesystem/SpecialProtocol.h b/xbmc/filesystem/SpecialProtocol.h
+index 2d0cec870f87c0117f77b5dc911516d1ca84119b..a3a4676dec07609d1fabb6d000c8c87d24449a81 100644
+--- a/xbmc/filesystem/SpecialProtocol.h
++++ b/xbmc/filesystem/SpecialProtocol.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <map>
++#include <memory>
+ #include <string>
+ 
+ class CProfileManager;
+@@ -48,6 +49,8 @@ public:
+   static void UnregisterProfileManager();
+ 
+   static void SetProfilePath(const std::string &path);
++  //! One immutable directory per profile selection, also when returning to the same account.
++  static std::shared_ptr<const std::string> ProfileDirectory();
+   static void SetXBMCPath(const std::string &path);
+   static void SetXBMCBinPath(const std::string &path);
+   static void SetXBMCBinAddonPath(const std::string &path);
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index 19b8547a57a5acc1d0195873ca700f8a7332a63d..8aa685e02fb65f335e621adfd644c8151d8ea30b 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "ServiceBroker.h"
+ #include "XBDateTime.h"
++#include "cores/VideoPlayer/FilmChoiceFile.h"
+ #include "dialogs/GUIDialogFileBrowser.h"
+ #include "dialogs/GUIDialogNumeric.h"
+ #include "dialogs/GUIDialogSelect.h"
+@@ -61,50 +62,16 @@ struct Kept
+ };
+ Kept g_kept[2];
+ 
+-// The profiles chosen by hand for films (CChosenMemory), read once, under their own lock (their file is
+-// read and written under it, never under g_lock, which the window system takes for each picture)
+-constexpr const char* CHOSEN_MEMORY = "special://profile/hades-picture-profile.txt";
++// Serialize the two parts of a choice. No file operation holds the picture lock.
+ std::mutex g_memoryLock;
+-CChosenMemory g_chosenMemory;
+-bool g_chosenRead = false;
++KODI::FILMMEMORY::CFilmChoiceFile<CChosenMemory> g_chosenMemory{"hades-picture-profile.txt"};
+ // (under g_lock) the key of the file that plays, and what was chosen for it
+ std::string g_fileKey;
++std::shared_ptr<const std::string> g_fileDirectory;
+ std::optional<Chosen> g_chosen;
+ unsigned int g_chosenGeneration = 0; //!< counts what is chosen by hand (DecideFor() takes the last)
+ bool g_fileDecided = false; //!< a video of the file that plays was decided (g_kept[0] is of it)
+ 
+-void ReadChosen()
+-{
+-  if (g_chosenRead)
+-    return;
+-  g_chosenRead = true;
+-  XFILE::CFile file;
+-  std::vector<uint8_t> data;
+-  // (a file of LIMIT lines of the longest names is about 190 kB; anything much larger is not this file)
+-  if (!XFILE::CFile::Exists(CHOSEN_MEMORY, false) || file.LoadFile(CHOSEN_MEMORY, data) < 0 ||
+-      data.size() > 1024 * 1024)
+-    return;
+-  g_chosenMemory.Parse(std::string(data.begin(), data.end()));
+-}
+-
+-void WriteChosen()
+-{
+-  const std::string text = g_chosenMemory.Text();
+-  const std::string temporary = std::string(CHOSEN_MEMORY) + ".new";
+-  XFILE::CFile file;
+-  if (!file.OpenForWrite(temporary, true) ||
+-      file.Write(text.data(), text.size()) != static_cast<ssize_t>(text.size()))
+-  {
+-    CLog::Log(LOGWARNING, "Picture profiles: the profiles chosen for films could not be written ({})",
+-              CHOSEN_MEMORY);
+-    return;
+-  }
+-  file.Close();
+-  if (!XFILE::CFile::Rename(temporary, CHOSEN_MEMORY))
+-    CLog::Log(LOGWARNING, "Picture profiles: the profiles chosen for films could not be written ({})",
+-              CHOSEN_MEMORY);
+-}
+-
+ std::string ChosenText(const std::optional<Chosen>& chosen)
+ {
+   return !chosen ? std::string("by the conditions of the profiles")
+@@ -160,6 +127,7 @@ std::vector<Profile> Saved(const CSettings& settings, std::string* why)
+ 
+ void DecideFor(unsigned int video, const Facts& facts)
+ {
++  const auto directory = CSpecialProtocol::ProfileDirectory();
+   const auto settings = SettingsNow();
+   if (!settings)
+     return;
+@@ -176,6 +144,8 @@ void DecideFor(unsigned int video, const Facts& facts)
+     unsigned int generation = 0;
+     {
+       std::unique_lock lock(g_lock);
++      if (g_fileDirectory && g_fileDirectory != directory)
++        return;
+       chosen = g_chosen;
+       generation = g_chosenGeneration;
+     }
+@@ -191,6 +161,9 @@ void DecideFor(unsigned int video, const Facts& facts)
+     // (chosen by hand again meanwhile: decided again with it)
+     if (generation != g_chosenGeneration)
+       continue;
++    // A delayed first picture must not publish a decision made with another user's settings.
++    if (directory != CSpecialProtocol::ProfileDirectory())
++      return;
+     // (a video decided again, for a profile chosen for it by hand: in its place)
+     if (g_kept[1].decision && g_kept[1].video == video)
+       g_kept[1] = {video, decision, facts};
+@@ -208,34 +181,34 @@ void DecideFor(unsigned int video, const Facts& facts)
+     CLog::Log(LOGINFO, "{}", LogLine(facts, *decision));
+ }
+ 
+-void FileOpened(const std::string& path)
++void FileOpened(const std::string& path, const std::shared_ptr<const std::string>& directory)
+ {
+-  if (path.empty())
+-    return;
+-  const std::string key =
+-      KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, path);
++  const std::string key = path.empty() ? std::string{}
++                                       : KODI::UTILITY::CDigest::Calculate(
++                                             KODI::UTILITY::CDigest::Type::SHA256, path);
+   std::optional<Chosen> chosen;
+   {
+-    std::unique_lock lock(g_memoryLock);
+-    ReadChosen();
+-    chosen = g_chosenMemory.Find(key);
+-  }
+-  {
++    std::unique_lock memoryLock(g_memoryLock);
++    g_chosenMemory.Open(directory);
++    if (!key.empty() && g_chosenMemory.Current())
++      chosen = g_chosenMemory.Find(key);
++
+     std::unique_lock lock(g_lock);
+     g_fileKey = key;
++    g_fileDirectory = directory;
+     g_chosen = chosen;
+     ++g_chosenGeneration;
+     g_fileDecided = false;
+   }
+   if (chosen)
+-    CLog::Log(LOGINFO, "Picture profiles: chosen for this file by hand before: {} (kept in {})",
+-              ChosenText(chosen), CHOSEN_MEMORY);
++    CLog::Log(LOGINFO, "Picture profiles: chosen for this file by hand before: {}",
++              ChosenText(chosen));
+ }
+ 
+ std::optional<Chosen> ChosenForFile()
+ {
+   std::unique_lock lock(g_lock);
+-  return g_chosen;
++  return g_fileDirectory == CSpecialProtocol::ProfileDirectory() ? g_chosen : std::nullopt;
+ }
+ 
+ void ChooseForFile(const std::optional<Chosen>& chosen)
+@@ -243,27 +216,27 @@ void ChooseForFile(const std::optional<Chosen>& chosen)
+   unsigned int video = 0;
+   Facts facts;
+   bool again = false;
+-  std::string key;
+   {
+-    std::unique_lock lock(g_lock);
+-    if (g_fileKey.empty())
++    std::unique_lock memoryLock(g_memoryLock);
++    if (!g_chosenMemory.Current())
+       return;
+-    key = g_fileKey;
+-    g_chosen = chosen;
+-    ++g_chosenGeneration;
+-    // (only a video of this file: before its first picture, it is decided with it then)
+-    if (g_fileDecided && g_kept[0].decision)
++    std::string key;
+     {
+-      video = g_kept[0].video;
+-      facts = g_kept[0].facts;
+-      again = true;
++      std::unique_lock lock(g_lock);
++      if (g_fileKey.empty())
++        return;
++      key = g_fileKey;
++      g_chosen = chosen;
++      ++g_chosenGeneration;
++      // The first picture already uses the choice if the video has not started yet.
++      if (g_fileDecided && g_kept[0].decision)
++      {
++        video = g_kept[0].video;
++        facts = g_kept[0].facts;
++        again = true;
++      }
+     }
+-  }
+-  {
+-    std::unique_lock lock(g_memoryLock);
+-    ReadChosen();
+-    if (g_chosenMemory.Keep(key, chosen))
+-      WriteChosen();
++    g_chosenMemory.Keep(key, chosen);
+   }
+   CLog::Log(LOGINFO,
+             "Picture profiles: the user chose for this file: {}; what is read for each picture takes it "
+diff --git a/xbmc/settings/HadesProfilesKodi.h b/xbmc/settings/HadesProfilesKodi.h
+index e4d9935d8dff9f12f55a32aa0d3b6e49a4f22c49..83766980abd2b76728cc197e4ca9a3cdbd3ccda2 100644
+--- a/xbmc/settings/HadesProfilesKodi.h
++++ b/xbmc/settings/HadesProfilesKodi.h
+@@ -41,8 +41,9 @@ constexpr const char* SETTING_TEXT = "videoscreen.hadesprofilestext";
+  *        is chosen for it again (CChosenMemory)
+  * \param path what the file is kept by: its path, or what it is for a film that keeps its settings by
+  *        what it is (the same as the output chosen for it, DVBRIDGE::FileOpened())
++ * \param directory the profile selected when the player opened the file
+  */
+-void FileOpened(const std::string& path);
++void FileOpened(const std::string& path, const std::shared_ptr<const std::string>& directory);
+ 
+ /*!
+  * \brief The profile chosen by hand for the file that plays (none: by the conditions of the profiles)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index c8854b90f102ff2359dc52c77436c32fe87781fc..de63d3b39a5a8f68b7c51c4eacad0a920e9ed4eb 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -162,6 +162,7 @@ extern "C"
+ #include "DVLatency.h"
+ #include "DVPassTimes.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVOutputMemory.h"
++#include "cores/VideoPlayer/FilmChoiceFile.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
+ #include "filesystem/File.h"
+@@ -4009,13 +4010,9 @@ bool DVBRIDGE::DisplayTakesRate(double refresh)
+ 
+ namespace
+ {
+-// Hades: the outputs chosen for files (DVOutputMemory.h), read once; the key of the file that
+-// plays (DVBRIDGE::FileOpened()); whether the choice of the video that plays was kept for it and
+-// still waits for its video stream to say whether it holds (DVBRIDGE::VideoStreamOpened())
+-constexpr const char* DV_OUTPUT_MEMORY = "special://profile/hades-dv-output.txt";
++// A remembered output still has to match the stream when it opens.
+ std::mutex g_dvMemoryLock;
+-DVBRIDGE::CDVOutputMemory g_dvMemory;
+-bool g_dvMemoryRead = false;
++KODI::FILMMEMORY::CFilmChoiceFile<DVBRIDGE::CDVOutputMemory> g_dvMemory{"hades-dv-output.txt"};
+ std::string g_dvFileKey;
+ std::atomic<bool> g_dvChoiceKept{false};
+ // Hades: the demuxer found HDR10+ metadata in the video stream that plays (DVBRIDGE::Hdr10PlusFound())
+@@ -4025,38 +4022,6 @@ std::atomic<bool> g_dvStreamPq{false};
+ // Hades: ... or with the HLG transfer, or its HDR type is HLG (VideoStreamOpened())
+ std::atomic<bool> g_dvStreamHlg{false};
+ 
+-void ReadDVMemory()
+-{
+-  if (g_dvMemoryRead)
+-    return;
+-  g_dvMemoryRead = true;
+-  XFILE::CFile file;
+-  std::vector<uint8_t> data;
+-  // (a file of LIMIT lines is 67 kB; anything much larger is not this file)
+-  if (!XFILE::CFile::Exists(DV_OUTPUT_MEMORY, false) || file.LoadFile(DV_OUTPUT_MEMORY, data) < 0 ||
+-      data.size() > 1024 * 1024)
+-    return;
+-  g_dvMemory.Parse(std::string(data.begin(), data.end()));
+-}
+-
+-void WriteDVMemory()
+-{
+-  const std::string text = g_dvMemory.Text();
+-  const std::string temporary = std::string(DV_OUTPUT_MEMORY) + ".new";
+-  XFILE::CFile file;
+-  if (!file.OpenForWrite(temporary, true) ||
+-      file.Write(text.data(), text.size()) != static_cast<ssize_t>(text.size()))
+-  {
+-    CLog::Log(LOGWARNING, "DVBridge: the outputs chosen for files could not be written ({})",
+-              DV_OUTPUT_MEMORY);
+-    return;
+-  }
+-  file.Close();
+-  if (!XFILE::CFile::Rename(temporary, DV_OUTPUT_MEMORY))
+-    CLog::Log(LOGWARNING, "DVBridge: the outputs chosen for files could not be written ({})",
+-              DV_OUTPUT_MEMORY);
+-}
+-
+ const char* DVChoiceName(DVBRIDGE::OutputChoice choice)
+ {
+   using DVBRIDGE::OutputChoice;
+@@ -4189,39 +4154,36 @@ DVBRIDGE::OutputChoice DVBRIDGE::GetOutputChoice()
+                                                          : OutputChoice::AUTOMATIC;
+ }
+ 
+-void DVBRIDGE::FileOpened(const std::string& path)
++void DVBRIDGE::FileOpened(const std::string& path,
++                          const std::shared_ptr<const std::string>& directory)
+ {
+-  if (path.empty())
+-    return;
+-  const std::string key =
+-      KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, path);
+-  int kept = -1;
++  const std::string key = path.empty() ? std::string{}
++                                       : KODI::UTILITY::CDigest::Calculate(
++                                             KODI::UTILITY::CDigest::Type::SHA256, path);
+   {
+     std::unique_lock lock(g_dvMemoryLock);
+     g_dvFileKey = key;
+-    ReadDVMemory();
+-    kept = g_dvMemory.Find(key);
++    g_dvMemory.Open(directory);
++    if (key.empty() || !g_dvMemory.Current())
++      return;
++    const int kept = g_dvMemory.Find(key);
++    if (kept <= 0)
++      return;
++    g_dvOutputChoice = kept;
++    g_dvChoiceKept = true;
+   }
+-  if (kept <= 0)
+-    return;
+-  g_dvOutputChoice = kept;
+-  g_dvChoiceKept = true;
+   CLog::Log(LOGINFO,
+-            "DVBridge: the output chosen for this file before is chosen again: {} (kept in {}; it "
+-            "is checked when its video stream opens)",
+-            DVChoiceName(GetOutputChoice()), DV_OUTPUT_MEMORY);
++            "DVBridge: the output chosen for this file before is chosen again: {} (it is checked "
++            "when its video stream opens)",
++            DVChoiceName(GetOutputChoice()));
+ }
+ 
+ void DVBRIDGE::KeepOutputChoice()
+ {
+-  const int choice = static_cast<int>(GetOutputChoice());
+   std::unique_lock lock(g_dvMemoryLock);
+-  if (g_dvFileKey.empty())
+-    return;
+-  ReadDVMemory();
+-  if (!g_dvMemory.Keep(g_dvFileKey, choice))
++  const int choice = static_cast<int>(GetOutputChoice());
++  if (g_dvFileKey.empty() || !g_dvMemory.Keep(g_dvFileKey, choice))
+     return;
+-  WriteDVMemory();
+   CLog::Log(LOGINFO, "DVBridge: {} for this file from now on ({} files kept)",
+             choice == 0 ? "the output is chosen as the settings say"
+                         : StringUtils::Format("the output chosen is kept: {}",

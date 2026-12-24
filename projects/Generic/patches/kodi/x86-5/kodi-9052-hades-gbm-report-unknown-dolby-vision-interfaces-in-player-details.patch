@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:19:09 +0000
+Subject: [PATCH] [Hades][GBM] Report unknown Dolby Vision interfaces in player
+ details
+
+Distinguish an unsupported interface from a missing Dolby Vision
+block. Keep older skins from interpreting an unfamiliar property
+value as an active mode and show the reason on both built-in pages.
+---
+ .../xml/DialogPlayerProcessInfo.xml           |  2 +-
+ addons/skin.estuary/xml/Variables.xml         |  3 ++-
+ system/hades/DialogHadesPlayerInfo.xml        |  2 +-
+ system/hades/HadesIncludes.xml                |  3 ++-
+ xbmc/utils/DisplayInfo.cpp                    |  4 +++-
+ xbmc/utils/DisplayInfo.h                      |  4 ++++
+ xbmc/windowing/gbm/DVDisplaySignal.h          | 11 +++++----
+ xbmc/windowing/gbm/WinSystemGbm.h             |  7 ++----
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 24 +++++++++++++------
+ 9 files changed, 38 insertions(+), 22 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index c17b2d5ce2a124e0a237fbe60829bb4af1da6670..72387a760350fafa44cb209624ff6a446785ea06 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -4178,7 +4178,7 @@
+ 					<usealttexture>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5555)</usealttexture>
+ 					<alttexturenofocus colordiffuse="FF20242C">colors/white.png</alttexturenofocus>
+ 					<alttexturefocus colordiffuse="FFFFDEB3">colors/white.png</alttexturefocus>
+-					<visible>!String.IsEmpty(Player.Process(videodvoutputchoice)) | [String.IsEqual(VideoPlayer.HdrType,dolbyvision) + [!String.IsEmpty(Window(Home).Property(hades.dv.transport)) | String.IsEqual(Window(Home).Property(hades.dv.vsif),hdmi14b) | !String.IsEmpty(Window(Home).Property(hades.dv.display)) | String.IsEqual(Window(Home).Property(hades.dv.state),native) | String.IsEqual(Window(Home).Property(hades.dv.state),hdr10) | !String.IsEmpty(Window(Home).Property(hades.dv.passes))]]</visible>
++					<visible>!String.IsEmpty(Player.Process(videodvoutputchoice)) | [String.IsEqual(VideoPlayer.HdrType,dolbyvision) + [!String.IsEmpty(Window(Home).Property(hades.dv.transport)) | String.IsEqual(Window(Home).Property(hades.dv.vsif),hdmi14b) | !String.IsEmpty(Window(Home).Property(hades.dv.display)) | String.IsEqual(Window(Home).Property(hades.dv.reason),unread) | String.IsEqual(Window(Home).Property(hades.dv.state),native) | String.IsEqual(Window(Home).Property(hades.dv.state),hdr10) | !String.IsEmpty(Window(Home).Property(hades.dv.passes))]]</visible>
+ 					<onfocus>SetProperty(PlayerInfoDialogFocus,5555,Home)</onfocus>
+ 					<onclick condition="!String.IsEmpty(Player.Process(videodvoutputchoice))">PlayerControl(HadesDVOutput)</onclick>
+ 				</control>
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 1e18f520ce0505061d87187a06a54713a0670f47..d6e511def9c8e1465ff555277847525feb13ac58 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -807,6 +807,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),failed)">$ADDON[skin.estuary 51654]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),edid)">$ADDON[skin.estuary 51688]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),display)">$ADDON[skin.estuary 51655]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),unread)">$ADDON[skin.estuary 61922]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),nodv)">$ADDON[skin.estuary 61170]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),edidpart)">$ADDON[skin.estuary 61171]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),lloff)">$ADDON[skin.estuary 51926]</value>
+@@ -1599,7 +1600,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),std)">Standard$INFO[Window(Home).Property(hades.tv.dvversion), (v,)]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),ll)">$ADDON[skin.estuary 61920]$INFO[Window(Home).Property(hades.tv.dvversion), (v,)]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),old)">$ADDON[skin.estuary 61921]$INFO[Window(Home).Property(hades.tv.dvversion), (v,)]</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),unread)">$ADDON[skin.estuary 61922]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),unread)">$ADDON[skin.estuary 61922]$INFO[Window(Home).Property(hades.tv.dvversion), (v,)]</value>
+ 		<value>$ADDON[skin.estuary 61913]</value>
+ 	</variable>
+ 	<variable name="HadesTvVrrVar">
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 27e356a8bebf5af24bcdc6403e614677d727a4e3..c8d1394fb4ae015be7c537ffb98ffee7f7b59879 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -14805,7 +14805,7 @@
+ 					<usealttexture>String.IsEqual(Window(Home).Property(HadesPlayerInfoPage),5555)</usealttexture>
+ 					<alttexturenofocus colordiffuse="FF20242C">special://xbmc/system/hades/colors-white.png</alttexturenofocus>
+ 					<alttexturefocus colordiffuse="FFFFDEB3">special://xbmc/system/hades/colors-white.png</alttexturefocus>
+-					<visible>!String.IsEmpty(Player.Process(videodvoutputchoice)) | [String.IsEqual(VideoPlayer.HdrType,dolbyvision) + [!String.IsEmpty(Window(Home).Property(hades.dv.transport)) | String.IsEqual(Window(Home).Property(hades.dv.vsif),hdmi14b) | !String.IsEmpty(Window(Home).Property(hades.dv.display)) | String.IsEqual(Window(Home).Property(hades.dv.state),native) | String.IsEqual(Window(Home).Property(hades.dv.state),hdr10) | !String.IsEmpty(Window(Home).Property(hades.dv.passes))]]</visible>
++					<visible>!String.IsEmpty(Player.Process(videodvoutputchoice)) | [String.IsEqual(VideoPlayer.HdrType,dolbyvision) + [!String.IsEmpty(Window(Home).Property(hades.dv.transport)) | String.IsEqual(Window(Home).Property(hades.dv.vsif),hdmi14b) | !String.IsEmpty(Window(Home).Property(hades.dv.display)) | String.IsEqual(Window(Home).Property(hades.dv.reason),unread) | String.IsEqual(Window(Home).Property(hades.dv.state),native) | String.IsEqual(Window(Home).Property(hades.dv.state),hdr10) | !String.IsEmpty(Window(Home).Property(hades.dv.passes))]]</visible>
+ 					<onfocus>SetProperty(HadesPlayerInfoPage,5555,Home)</onfocus>
+ 					<onclick condition="!String.IsEmpty(Player.Process(videodvoutputchoice))">PlayerControl(HadesDVOutput)</onclick>
+ 					<disabledcolor>40FFFFFF</disabledcolor>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index e346fe939add008017e9c35258a30971e4bcff1e..63c7ea1cc318cfdd541b4b55890e0493c5ffae5a 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -152,6 +152,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),failed)">$ADDON[skin.estuary 51654]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),edid)">$ADDON[skin.estuary 51688]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),display)">$ADDON[skin.estuary 51655]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),unread)">$ADDON[skin.estuary 61922]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),nodv)">$ADDON[skin.estuary 61170]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),edidpart)">$ADDON[skin.estuary 61171]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),lloff)">$ADDON[skin.estuary 51926]</value>
+@@ -505,7 +506,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),std)">Standard$INFO[Window(Home).Property(hades.tv.dvversion), (v,)]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),ll)">$ADDON[skin.estuary 61920]$INFO[Window(Home).Property(hades.tv.dvversion), (v,)]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),old)">$ADDON[skin.estuary 61921]$INFO[Window(Home).Property(hades.tv.dvversion), (v,)]</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),unread)">$ADDON[skin.estuary 61922]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.tv.dv),unread)">$ADDON[skin.estuary 61922]$INFO[Window(Home).Property(hades.tv.dvversion), (v,)]</value>
+ 		<value>$ADDON[skin.estuary 61913]</value>
+ 	</variable>
+ 	<variable name="HadesTvFeaturesVar">
+diff --git a/xbmc/utils/DisplayInfo.cpp b/xbmc/utils/DisplayInfo.cpp
+index 7797a938ef9f10a576ca23980fc1b576f38529a6..fe9dc148563e74855ced048e90c3e9849daa5c58 100644
+--- a/xbmc/utils/DisplayInfo.cpp
++++ b/xbmc/utils/DisplayInfo.cpp
+@@ -695,7 +695,9 @@ void CDisplayInfo::LogInfo() const
+                        "management {}: {}",
+               m_dolbyVideo.version, m_dolbyVideo.length + 1,
+               m_dolbyVideo.dmVersion ? std::to_string(m_dolbyVideo.dmVersion) + ".x" : "-",
+-              m_dolbyVideo.standard
++              m_dolbyVideo.ModeUnknown()
++                  ? "unrecognized interface"
++              : m_dolbyVideo.standard
+                   ? (m_dolbyVideo.at2160p60 ? "standard" : "standard, 2160p up to 30 Hz")
+               // Hades: (sent where its setting is on: SignalOf(), DVDisplaySignal.h)
+               : SupportsLegacyDolbyVisionOnly()
+diff --git a/xbmc/utils/DisplayInfo.h b/xbmc/utils/DisplayInfo.h
+index e47f383606050fb1d3111a29c8ddabd8b69838fa..35be2e4dc5e461b09849ac1ff70ce7de1cf319f2 100644
+--- a/xbmc/utils/DisplayInfo.h
++++ b/xbmc/utils/DisplayInfo.h
+@@ -123,6 +123,10 @@ struct DolbyVideoBlock
+   //! ... the version of Dolby Vision display management of that block: of version 1, its field + 2
+   //! (as dmVersion); of version 0, its major version (2: the blocks known say 2.8 and 2.12)
+   unsigned int hdmi14bDmVersion = 0;
++
++  //! The block can be read but none of the interfaces it describes is understood.
++  //! HDMI 1.4b is recognizable even if the link cannot carry it.
++  bool ModeUnknown() const { return valid && !standard && !lowLatency && !hdmi14bAsked; }
+ };
+ 
+ //! Hades: what a display declares in its HDMI Forum block (the HF-VSDB of HDMI 2.1, or the HF-SCDB
+diff --git a/xbmc/windowing/gbm/DVDisplaySignal.h b/xbmc/windowing/gbm/DVDisplaySignal.h
+index fcf9146e62c7268b5811eb12d24df9b0963b98c3..48c8a9d8f5de38d1800bcf78b868355c7fafa204 100644
+--- a/xbmc/windowing/gbm/DVDisplaySignal.h
++++ b/xbmc/windowing/gbm/DVDisplaySignal.h
+@@ -146,10 +146,9 @@ inline const char* Reason(const UTILS::CDisplayInfo* info, Signal signal)
+ 
+ /*!
+  * \brief What the display offers of Dolby Vision, for the Display row of the player information
+- *        (hades.dv.display): standard, invalid (a block that is not read), legacy (the older
+- *        signalling only), lowlatency (a block without the Standard mode), part (no block in an
+- *        EDID that was not read whole: the block may be in what is missing), none; "" without
+- *        display information
++ *        standard, invalid (unreadable block), unread (unrecognized interface), legacy
++ *        (older signaling only), lowlatency (Low-Latency only), part (no block in a partial
++ *        EDID), none, or "" without display information
+  */
+ inline const char* DisplayState(const UTILS::CDisplayInfo* info)
+ {
+@@ -159,9 +158,11 @@ inline const char* DisplayState(const UTILS::CDisplayInfo* info)
+     return "standard";
+   if (info->DolbyVisionBlockInvalid())
+     return "invalid";
++  if (info->GetDolbyVideoBlock().ModeUnknown())
++    return "unread";
+   if (info->SupportsLegacyDolbyVisionOnly())
+     return "legacy";
+-  if (info->SupportsDolbyVision())
++  if (info->SupportsLowLatencyDolbyVisionOnly())
+     return "lowlatency";
+   return info->EdidMissingBlocks() || info->BaseBlockCopy() ? "part" : "none";
+ }
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 64c54904969f820e078d4a4f0223b14bb4f2a770..d1d04bd53fad70ebd08dd0e22efd4ec0ec4c9128 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -277,11 +277,8 @@ public:
+   //! lldriver (the driver cannot send it); hdmi14bdriver (the HDMI 1.4b signalling is turned on for
+   //! a display that asks for it, and the driver cannot send it).
+   std::string NativeDVOutputReason() const;
+-  //! The Dolby Vision support the display advertises: standard, invalid (a Dolby Vision block that
+-  //! is not read: an EDID block that is not valid, or several), legacy (Dolby Vision Standard with
+-  //! the older signalling only, HDMI 1.4b), lowlatency (DV without the Standard interface), none, or
+-  //! empty without
+-  //! display information.
++  //! The Dolby Vision modes the display advertises. See DV_DISPLAY::DisplayState().
++  //! An unrecognized interface is distinct from a display that offers only Low-Latency.
+   std::string DisplayDolbyVisionSupport() const;
+   //! Hades: the version of Dolby Vision display management of the display's block that advertises
+   //! Dolby Vision Standard (2 and up), 0 without one or without display information: which content
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index cd955f520f6039e7b59f950d661ef35219ec5c10..d3c6ccc42ba0d5627a8639de9eb2fc3a93c0c2e2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -13612,6 +13612,16 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+                             : !native && m_dvMenusSdr                          ? "sdrdv"
+                             : !native && m_dvMenusVideo.load() == 2            ? "own"
+                                                                                : "sdr";
++  // Older skins show a row for every nonempty mode and have no label for an unknown
++  // interface. Leave the mode empty. Report it in the reason and keep the block version
++  // in the display properties. A different reason, such as the user's choice, takes priority.
++  std::string dvDisplay = DisplayDolbyVisionSupport();
++  if (dvDisplay == "unread")
++  {
++    dvDisplay.clear();
++    if (reason == "display" || reason == "legacy")
++      reason = "unread";
++  }
+   std::map<std::string, std::string> info{
+       {"hades.dv.menus", menus},
+       {"hades.dv.state", native         ? "native"
+@@ -13619,7 +13629,7 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+                          : converted    ? "hdr10"
+                                         : ""},
+       {"hades.dv.reason", reason},
+-      {"hades.dv.display", DisplayDolbyVisionSupport()},
++      {"hades.dv.display", std::move(dvDisplay)},
+       {"hades.dv.layers", ""},
+       {"hades.dv.cm", ""},
+       {"hades.dv.l1", ""},
+@@ -16552,17 +16562,17 @@ std::map<std::string, std::string> DeclaresOf(const KODI::UTILS::CDisplayInfo* d
+     hdr.emplace_back(display->HDR10PlusVersion() >= 1 ? "HDR10+" : "HDR10+ (v0)");
+   keys["hades.tv.hdr"] = hdr.empty() ? "none" : StringUtils::Join(hdr, ", ");
+   // (Standard with the Dolby vendor InfoFrame, Low-Latency, or only the older signalling of HDMI
+-  // 1.4b; "unread": a block that is not taken, see CDisplayInfo::DolbyVisionBlockInvalid())
++  // 1.4b. "unread" covers invalid blocks and interfaces that Hades cannot interpret.)
+   const KODI::UTILS::DolbyVideoBlock& dv = display->GetDolbyVideoBlock();
+   if (!dv.valid)
+     keys["hades.tv.dv"] = display->SupportsDolbyVision() ? "unread" : "none";
+   else
+   {
+-    keys["hades.tv.dv"] = dv.standard && dv.lowLatency               ? "stdll"
+-                          : dv.standard                              ? "std"
+-                          : dv.lowLatency                            ? "ll"
+-                          : display->SupportsLegacyDolbyVisionOnly() ? "old"
+-                                                                     : "unread";
++    keys["hades.tv.dv"] = dv.ModeUnknown()             ? "unread"
++                          : dv.standard && dv.lowLatency ? "stdll"
++                          : dv.standard                  ? "std"
++                          : dv.lowLatency                ? "ll"
++                                                        : "old";
+     keys["hades.tv.dvversion"] = std::to_string(dv.version);
+   }
+   const KODI::UTILS::HdmiForumSink& forum = display->GetHdmiForumSink();

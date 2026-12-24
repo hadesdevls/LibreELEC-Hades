@@ -1,0 +1,519 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:21:06 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Associate audio output with the current
+ player
+
+A previous player may close after its replacement has started. Limit
+updates to the current owner and use its live passthrough state for
+the output information.
+---
+ xbmc/application/ApplicationPlayer.cpp        |  3 ++
+ xbmc/cores/DataCacheCore.cpp                  | 43 +++++++++++++----
+ xbmc/cores/DataCacheCore.h                    | 17 +++++--
+ xbmc/cores/ExternalPlayer/ExternalPlayer.cpp  |  2 +-
+ xbmc/cores/VideoPlayer/LivePassthrough.h      |  5 --
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  4 +-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   | 21 +-------
+ xbmc/cores/paplayer/PAPlayer.cpp              | 48 ++++++++++++++++++-
+ xbmc/cores/paplayer/PAPlayer.h                |  2 +
+ xbmc/network/upnp/UPnPPlayer.cpp              |  4 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 23 +++++----
+ 11 files changed, 115 insertions(+), 57 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 24b791fd0a40ce4553ce43f1aa5bac17e33b96a2..8fdcb3371b2adcdea637147edbba4548bfdc0487 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -71,6 +71,8 @@ std::shared_ptr<IPlayer> CApplicationPlayer::LetGoOfPlayer()
+   // 2 s for this thread (CRenderManager::UnInit()), which that thread's caller waits for. Such a
+   // player is kept until nothing else holds it, and destroyed then by FrameMove(). The caller
+   // holds m_playerLock, and destroys what this returns once it has let go of the lock.
++  if (m_pPlayer)
++    CDataCacheCore::GetInstance().SetPlayerOwner(nullptr);
+   std::shared_ptr<IPlayer> player = std::move(m_pPlayer);
+   m_pPlayer.reset();
+   if (player && player.use_count() > 1)
+@@ -121,6 +123,7 @@ void CApplicationPlayer::CreatePlayer(const CPlayerCoreFactory &factory, const s
+   {
+     CDataCacheCore::GetInstance().Reset();
+     m_pPlayer = factory.CreatePlayer(player, callback);
++    CDataCacheCore::GetInstance().SetPlayerOwner(m_pPlayer.get());
+   }
+ }
+ 
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index b03d7c42c4aab0f89decd2f071f4f0a0212386e6..f51b34b7aa232a446486e8ea99588f6c5aa6a618 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -29,7 +29,26 @@ CDataCacheCore& CDataCacheCore::GetInstance()
+ 
+ void CDataCacheCore::Reset()
+ {
+-  BeginVideoAudio();
++  ResetForPlayer(nullptr);
++}
++
++void CDataCacheCore::SetPlayerOwner(const IPlayer* player)
++{
++  std::unique_lock lock(m_ownerSection);
++  // Non-owning identity only. The application clears it before giving up its reference.
++  m_playerOwner = player;
++}
++
++bool CDataCacheCore::ResetForPlayer(const IPlayer* player)
++{
++  // A player held by a second thread closes again in its destructor. By then another
++  // player may already have filled this cache, including the first audio packet.
++  std::unique_lock ownerLock(m_ownerSection);
++  if (player && m_playerOwner && player != m_playerOwner)
++    return false;
++
++  BeginPlayerAudio();
++  ResetAudioCache();
+   {
+     std::unique_lock lock(m_stateSection);
+     m_stateInfo = {};
+@@ -49,26 +68,32 @@ void CDataCacheCore::Reset()
+     m_contentInfo.Reset();
+   }
+   m_timeInfo = {};
++  return true;
+ }
+ 
+-uint64_t CDataCacheCore::BeginVideoAudio()
++uint64_t CDataCacheCore::BeginPlayerAudio(bool syncToDisplay)
+ {
+   std::unique_lock lock(m_audioPlayerSection);
+-  m_videoAudioStarted = false;
+-  return ++m_videoAudioTicket;
++  m_audioStarted = false;
++  m_audioSyncToDisplay = syncToDisplay;
++  if (++m_audioTicket == 0)
++    ++m_audioTicket; // zero always means that no stream owns the output
++  return m_audioTicket;
+ }
+ 
+-void CDataCacheCore::SetVideoAudioStarted(uint64_t ticket, bool started)
++void CDataCacheCore::SetPlayerAudioStarted(uint64_t ticket, bool started)
+ {
+   std::unique_lock lock(m_audioPlayerSection);
+-  if (ticket == m_videoAudioTicket)
+-    m_videoAudioStarted = started;
++  if (ticket == m_audioTicket)
++    m_audioStarted = started;
+ }
+ 
+-uint64_t CDataCacheCore::StartedVideoAudio()
++uint64_t CDataCacheCore::StartedPlayerAudio(bool* syncToDisplay)
+ {
+   std::unique_lock lock(m_audioPlayerSection);
+-  return m_videoAudioStarted ? m_videoAudioTicket : 0;
++  if (syncToDisplay)
++    *syncToDisplay = m_audioStarted && m_audioSyncToDisplay;
++  return m_audioStarted ? m_audioTicket : 0;
+ }
+ 
+ // ActiveAE can clear the format when reopening its sink for the same stream.
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index cac444426e7a5ca5dc7ea0f2a530592f0f487525..afd154f54da9c4d1cc0ecafd6b686b4717653f9a 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -18,6 +18,8 @@
+ #include <string>
+ #include <vector>
+ 
++class IPlayer;
++
+ class CDataCacheCore
+ {
+ public:
+@@ -25,6 +27,8 @@ public:
+   virtual ~CDataCacheCore();
+   static CDataCacheCore& GetInstance();
+   void Reset();
++  void SetPlayerOwner(const IPlayer* player);
++  bool ResetForPlayer(const IPlayer* player);
+   void ResetAudioCache();
+   bool HasAVInfoChanges();
+   void SignalVideoInfoChange();
+@@ -91,9 +95,9 @@ public:
+ 
+   // Hades: a sink may stay open for silence, interface sounds or the previous video.
+   // The ticket belongs to the selected stream, including while its codec change is queued.
+-  uint64_t BeginVideoAudio();
+-  void SetVideoAudioStarted(uint64_t ticket, bool started);
+-  uint64_t StartedVideoAudio();
++  uint64_t BeginPlayerAudio(bool syncToDisplay = false);
++  void SetPlayerAudioStarted(uint64_t ticket, bool started);
++  uint64_t StartedPlayerAudio(bool* syncToDisplay = nullptr);
+ 
+   // player audio info
+   void SetAudioDecoderName(std::string name);
+@@ -299,9 +303,12 @@ protected:
+     int queueDataLevel;
+   } m_playerVideoInfo;
+ 
++  CCriticalSection m_ownerSection;
++  const IPlayer* m_playerOwner{nullptr};
+   CCriticalSection m_audioPlayerSection;
+-  uint64_t m_videoAudioTicket{0};
+-  bool m_videoAudioStarted{false};
++  uint64_t m_audioTicket{0};
++  bool m_audioStarted{false};
++  bool m_audioSyncToDisplay{false};
+   struct SPlayerAudioInfo
+   {
+     std::string decoderName;
+diff --git a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+index 319dd48a130ad995cf70f344876abda514e5dc3f..b9656604e267597b8bcf4b6c7283f5dd8a040552 100644
+--- a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
++++ b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+@@ -134,7 +134,7 @@ bool CExternalPlayer::CloseFile(bool reopen)
+     TerminateProcess(m_processInfo.hProcess, 1);
+   }
+ #endif
+-  CServiceBroker::GetDataCacheCore().Reset();
++  CServiceBroker::GetDataCacheCore().ResetForPlayer(this);
+   return true;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/LivePassthrough.h b/xbmc/cores/VideoPlayer/LivePassthrough.h
+index 5cca895c25be2b1ce7585ef4a7880fd73fe6e522..852376cc9b8f3bf89cbc628076330ec3792315e7 100644
+--- a/xbmc/cores/VideoPlayer/LivePassthrough.h
++++ b/xbmc/cores/VideoPlayer/LivePassthrough.h
+@@ -76,9 +76,4 @@ constexpr bool SyncToDisplayKeepsPassthrough(bool syncToDisplay, bool wouldPassT
+ {
+   return syncToDisplay && wouldPassThrough;
+ }
+-
+-//! ... for the audio stream that plays (CVideoPlayerAudio, when its codec is made), for the player
+-//! information (hades.audio.why)
+-void SetSyncToDisplayKeepsPassthrough(bool keeps);
+-bool SyncToDisplayKeepsPassthroughNow();
+ } // namespace LIVEAUDIO
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 0782e81af897461cdb50e717afd678aa2b06c61a..1614b8f270e97f9025186339c7cd8d7543dcd2b8 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1148,8 +1148,8 @@ bool CVideoPlayer::CloseFile(bool reopen)
+   }
+ 
+   m_Edl.Clear();
+-  CServiceBroker::GetDataCacheCore().Reset();
+-  m_processInfo->SetDataCache(&CServiceBroker::GetDataCacheCore());
++  if (CServiceBroker::GetDataCacheCore().ResetForPlayer(this))
++    m_processInfo->SetDataCache(&CServiceBroker::GetDataCacheCore());
+ 
+   m_HasVideo = false;
+   m_HasAudio = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index f31875e91fa37ef2d65275f31d4b9426c084e75a..4c91ba4bf69a37304cd12e32aa2df5477e3a70e0 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -160,22 +160,6 @@ CVideoPlayerAudio::CVideoPlayerAudio(CDVDClock* pClock,
+       &LIVEAUDIO::SETTINGS::CWatch::Get(), LIVEAUDIO::SETTINGS::CWatch::Settings());
+ }
+ 
+-namespace
+-{
+-// Hades: LIVEAUDIO::SyncToDisplayKeepsPassthrough() for the audio stream that plays
+-std::atomic<bool> g_syncToDisplayKeepsPassthrough{false};
+-} // namespace
+-
+-void LIVEAUDIO::SetSyncToDisplayKeepsPassthrough(bool keeps)
+-{
+-  g_syncToDisplayKeepsPassthrough = keeps;
+-}
+-
+-bool LIVEAUDIO::SyncToDisplayKeepsPassthroughNow()
+-{
+-  return g_syncToDisplayKeepsPassthrough;
+-}
+-
+ CVideoPlayerAudio::~CVideoPlayerAudio()
+ {
+   StopThread();
+@@ -275,7 +259,6 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+   // (as Kodi does it; the player information says it too)
+   const bool syncKeeps = LIVEAUDIO::SyncToDisplayKeepsPassthrough(
+       syncToDisplay, streamType != CAEStreamInfo::STREAM_TYPE_NULL);
+-  LIVEAUDIO::SetSyncToDisplayKeepsPassthrough(syncKeeps);
+   if (syncKeeps)
+     CLog::Log(LOGINFO,
+               "CVideoPlayerAudio: this audio is decoded to PCM, not passed through: \"Sync playback "
+@@ -305,7 +288,7 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+   }
+ 
+   // Retire the previous stream now. Frames still in its queue cannot claim the new output.
+-  const uint64_t ticket = CServiceBroker::GetDataCacheCore().BeginVideoAudio();
++  const uint64_t ticket = CServiceBroker::GetDataCacheCore().BeginPlayerAudio(syncKeeps);
+   if(m_messageQueue.IsInited())
+   {
+     {
+@@ -1191,7 +1174,7 @@ void CVideoPlayerAudio::ReportOutput(bool started)
+   if (m_outputReported != started)
+   {
+     m_outputReported = started;
+-    CServiceBroker::GetDataCacheCore().SetVideoAudioStarted(m_outputTicket, started);
++    CServiceBroker::GetDataCacheCore().SetPlayerAudioStarted(m_outputTicket, started);
+   }
+ }
+ 
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 0fb6b03a2cc34bdea890a02d35439922eb0fca78..af576fc5d5ec857f399b9268fc7a72ffb097ca63 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -586,7 +586,7 @@ bool PAPlayer::CloseFile(bool reopen)
+   m_jobs.WaitForNone();
+   // no decoder reads now: the next file of this player reads as usual
+   m_abortReads = false;
+-  CServiceBroker::GetDataCacheCore().Reset();
++  CServiceBroker::GetDataCacheCore().ResetForPlayer(this);
+   return true;
+ }
+ 
+@@ -817,6 +817,8 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+     si->m_stream->RegisterAudioCallback(m_audioCallback);
+     if (!si->m_isSlaved)
+       si->m_stream->Resume();
++    if (si->m_outputAccepted)
++      CServiceBroker::GetDataCacheCore().SetPlayerAudioStarted(si->m_outputTicket, true);
+     si->m_stream->FadeVolume(0.0f, 1.0f, m_upcomingCrossfadeMS);
+     if (m_signalStarted)
+       m_callback.OnPlayBackStartedOf(m_openId, *si->m_fileItem);
+@@ -956,6 +958,7 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+ bool PAPlayer::QueueData(StreamInfo *si)
+ {
+   unsigned int space = si->m_stream->GetSpace();
++  bool accepted = false;
+ 
+   if (si->m_audioFormat.m_dataFormat != AE_FMT_RAW)
+   {
+@@ -979,6 +982,7 @@ bool PAPlayer::QueueData(StreamInfo *si)
+     const ICodec* codec = si->m_decoder.GetCodec();
+     ext.hasDownmix = codec && codec->GetDownmixLevels(ext.centerMixLevel, ext.surroundMixLevel);
+     unsigned int added = si->m_stream->AddData(&data, 0, frames, ext.hasDownmix ? &ext : nullptr);
++    accepted = added > 0;
+     si->m_framesSent += added;
+   }
+   else
+@@ -997,11 +1001,21 @@ bool PAPlayer::QueueData(StreamInfo *si)
+         return false;
+       }
+ 
++      accepted = added > 0;
+       si->m_framesSent += si->m_audioFormat.m_streamInfo.GetDuration() / 1000 *
+                           si->m_audioFormat.m_streamInfo.m_sampleRate;
+     }
+   }
+ 
++  // A seek also changes m_framesSent. Only AddData can establish that the stream
++  // has taken audio. A queued song waits until it becomes the one playing.
++  if (accepted && !si->m_outputAccepted)
++  {
++    si->m_outputAccepted = true;
++    if (si->m_started && si->m_outputTicket)
++      CServiceBroker::GetDataCacheCore().SetPlayerAudioStarted(si->m_outputTicket, true);
++  }
++
+   const ICodec* codec = si->m_decoder.GetCodec();
+   m_playerGUIData.m_cacheLevel = codec ? codec->GetCacheLevel() : 0; //update for GUI
+ 
+@@ -1156,9 +1170,13 @@ void PAPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
+ {
+   std::unique_lock lock(m_streamsLock);
+ 
+-  const StreamInfo* si = PlayingStream();
++  // A prepared track is available to the stream list, but its decoder is not playing yet.
++  const StreamInfo* si = index == CURRENT_STREAM ? m_currentStream : PlayingStream();
+   if (!si)
++  {
++    info = {};
+     return;
++  }
+ 
+   if (index == CURRENT_STREAM)
+     index = si->m_audioStream;
+@@ -1169,6 +1187,23 @@ void PAPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
+   if (index != si->m_audioStream)
+     return;
+ 
++  // A numbered query can also name a prepared track, including a file whose
++  // decoder supplies no stream list. Its format is not in the GUI cache yet.
++  if (si != m_currentStream || !si->m_outputTicket)
++  {
++    if (const ICodec* codec = si->m_decoder.GetCodec())
++    {
++      info.valid = true;
++      info.bitrate = codec->m_bitRate;
++      info.channels = si->m_audioFormat.m_channelLayout.Count();
++      info.codecName = codec->m_CodecName;
++      info.samplerate = si->m_audioFormat.m_sampleRate;
++      info.bitspersample = codec->m_bitsPerCodedSample ? codec->m_bitsPerCodedSample
++                                                     : si->m_bytesPerSample << 3;
++    }
++    return;
++  }
++
+   // For the stream being decoded prefer the values the codec reports
+   info.valid = true;
+   info.bitrate = m_playerGUIData.m_audioBitrate;
+@@ -1274,6 +1309,7 @@ void PAPlayer::UpdateGUIData(StreamInfo *si)
+   // objects. Of the bit rate, this player knows the file's average (MusicPlayer.BitRate); it has
+   // no queue of packets to fill.
+   CDataCacheCore& dataCache = CServiceBroker::GetDataCacheCore();
++  si->m_outputTicket = dataCache.BeginPlayerAudio();
+   dataCache.SetAudioDecoderName(codec ? codec->m_CodecName : std::string());
+   dataCache.SetAudioChannels(si->m_audioFormat.m_channelLayout);
+   dataCache.SetAudioSampleRate(si->m_audioFormat.m_sampleRate);
+@@ -1283,6 +1319,8 @@ void PAPlayer::UpdateGUIData(StreamInfo *si)
+   dataCache.SetAudioQueueDataLevel(0);
+   dataCache.SetAudioPresentation({});
+   dataCache.SetAudioDialnormSent(std::nullopt);
++  if (si->m_started && si->m_outputAccepted)
++    dataCache.SetPlayerAudioStarted(si->m_outputTicket, true);
+ 
+   CServiceBroker::GetDataCacheCore().SignalAudioInfoChange();
+ }
+@@ -1641,6 +1679,10 @@ void PAPlayer::ProcessAudioStreamChange(std::unique_lock<CCriticalSection>& lock
+     return;
+   }
+ 
++  // RecreateStream drops the lock while filling the replacement.
++  CServiceBroker::GetDataCacheCore().SetPlayerAudioStarted(si->m_outputTicket, false);
++  si->m_outputTicket = 0;
++  si->m_outputAccepted = false;
+   si->m_audioStream = iStream;
+   m_preferredAudioStream = iStream;
+ 
+@@ -1707,6 +1749,8 @@ void PAPlayer::ProcessAudioStreamChange(std::unique_lock<CCriticalSection>& lock
+     CLog::Log(LOGERROR, "PAPlayer::ProcessAudioStreamChange - Failed to recreate IAEStream");
+     if (!si->m_stream)
+       DropStream(si);
++    else
++      UpdateGUIData(si); // ProcessStream starts this replacement on its next pass.
+     return;
+   }
+ 
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index a538de07d3182bd4ef21c9be7870c957df25122b..d2d082bf119b0c98635599d4d553fd57fb32bbd6 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -85,6 +85,8 @@ private:
+     int64_t m_startOffset;               /* the stream start offset */
+     int64_t m_endOffset;                 /* the stream end offset */
+     int64_t m_decoderTotal = 0;
++    uint64_t m_outputTicket{0};
++    bool m_outputAccepted{false};
+     int m_audioStream = 0; /* the audio stream being decoded */
+     AEAudioFormat m_audioFormat;
+     unsigned int m_bytesPerSample;       /* number of bytes per audio sample */
+diff --git a/xbmc/network/upnp/UPnPPlayer.cpp b/xbmc/network/upnp/UPnPPlayer.cpp
+index aa88769cc6869c075001556486297c55fa199b5a..022e744eb83f4205d6e2538bc0c4d4101748a7ec 100644
+--- a/xbmc/network/upnp/UPnPPlayer.cpp
++++ b/xbmc/network/upnp/UPnPPlayer.cpp
+@@ -514,11 +514,11 @@ bool CUPnPPlayer::CloseFile(bool reopen)
+   }
+ 
+   StopThread(true);
+-  CServiceBroker::GetDataCacheCore().Reset();
++  CServiceBroker::GetDataCacheCore().ResetForPlayer(this);
+   return true;
+ failed:
+   m_logger->error("CloseFile - unable to stop playback");
+-  CServiceBroker::GetDataCacheCore().Reset();
++  CServiceBroker::GetDataCacheCore().ResetForPlayer(this);
+   return false;
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index cb012890c67e6b977644bee50996c87efe3ae770..e60f110c84035ceeabdd16c7f63f16911436c50e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -161,7 +161,6 @@ extern "C"
+ #include "DVEndOfStream.h"
+ #include "DVLatency.h"
+ #include "DVPassTimes.h"
+-#include "cores/VideoPlayer/LivePassthrough.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVOutputMemory.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
+@@ -196,6 +195,7 @@ struct PlayingSound
+ {
+   AudioStreamInfo track;
+   uint64_t ticket{0};
++  bool syncToDisplay{false};
+   bool missing{false};
+   bool ready{false};
+   AEAudioFormat sink;
+@@ -206,12 +206,11 @@ struct PlayingSound
+   int bitrate{0};
+ };
+ 
+-PlayingSound ReadPlayingSound(const CApplicationPlayer& player, bool video)
++PlayingSound ReadPlayingSound(const CApplicationPlayer& player)
+ {
+   auto& cache = CServiceBroker::GetDataCacheCore();
+   PlayingSound sound;
+-  if (video)
+-    sound.ticket = cache.StartedVideoAudio();
++  sound.ticket = cache.StartedPlayerAudio(&sound.syncToDisplay);
+   player.GetAudioStreamInfo(CURRENT_STREAM, sound.track);
+   if (!sound.track.valid)
+     return {};
+@@ -220,22 +219,22 @@ PlayingSound ReadPlayingSound(const CApplicationPlayer& player, bool video)
+   if (ae && !ae->IsSuspended())
+   {
+     sound.missing = ae->HasNoSink();
+-    if (!sound.missing && (!video || sound.ticket))
++    if (!sound.missing && sound.ticket)
+       sound.ready = ae->GetCurrentSinkFormat(sound.sink) &&
+                     sound.sink.m_dataFormat != AE_FMT_INVALID && sound.sink.m_sampleRate &&
+                     sound.sink.m_channelLayout.Count();
+   }
+ 
+-  // Music uses its own player. For video, the decoder can report a source format
+-  // even when every frame has had to be dropped for lack of an output.
+-  if (!video || sound.ticket)
++  // A decoder may have reported its format before the output started. Music can
++  // also switch tracks with the same output while the player information is read.
++  if (sound.ticket)
+   {
+     sound.presentation = cache.GetAudioPresentation();
+     sound.channels = cache.GetAudioChannels();
+     sound.rate = cache.GetAudioSampleRate();
+     sound.bits = cache.GetAudioBitsPerSample();
+     sound.bitrate = cache.GetAudioLiveBitRate();
+-    if (video && sound.ticket != cache.StartedVideoAudio())
++    if (sound.ticket != cache.StartedPlayerAudio())
+       return {};
+   }
+   return sound;
+@@ -14200,7 +14199,7 @@ void CWinSystemGbmGLESContext::PublishPlaybackSummary(const std::map<std::string
+         m_stereo3dSignal.load(std::memory_order_relaxed),
+         m_stereo3dBy.load(std::memory_order_relaxed),
+         StringUtils::Format("{}x{}", cache.GetVideoWidth(), cache.GetVideoHeight()));
+-    const auto sound = ReadPlayingSound(*player, true);
++    const auto sound = ReadPlayingSound(*player);
+     const auto& format = sound.sink;
+     std::string sink = sound.missing ? "none" : "unknown";
+     if (sound.ready)
+@@ -16987,7 +16986,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   const bool videoPlaying = shown && player && player->IsPlayingVideo();
+   const auto sound = shown && player && (videoPlaying || player->IsPlayingAudio())
+-                         ? ReadPlayingSound(*player, videoPlaying)
++                         ? ReadPlayingSound(*player)
+                          : PlayingSound{};
+   double modeHz = 0.0; // the refresh rate of the mode that is set
+   if (shown)
+@@ -17345,7 +17344,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+         {
+           info["hades.audio.path"] = "pcm";
+           // (Hades: "Sync playback to display" keeps it from passing through: as Kodi does it)
+-          if (LIVEAUDIO::SyncToDisplayKeepsPassthroughNow())
++          if (sound.syncToDisplay)
+             info["hades.audio.why"] = "syncdisplay";
+           info["hades.audio.bits"] =
+               sink.m_dataFormat == AE_FMT_FLOAT || sink.m_dataFormat == AE_FMT_DOUBLE ||

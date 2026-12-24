@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 05:59:59 +0000
+Subject: [PATCH] [Application] Let shutdown advance while reporting a slow
+ step
+
+A blocked log write delayed shutdown itself. A second slow step could
+also inherit the previous reporting interval. Snapshot the step and
+its start time under the lock, release it before logging and wake the
+watcher if shutdown advances while a repeat is pending.
+
+Fixes: d4c5d0bc5528 ("[application] Log the step at which stopping takes long")
+---
+ xbmc/application/Application.cpp | 25 ++++++++++++++++++++-----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 7dbc22af34574d9a06b9d2b36fce5d105630d22f..8905933e9afae98d1bc407cd35ddbb8705f0f765 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -2239,6 +2239,15 @@ public:
+     std::unique_lock lock(m_mutex);
+     m_step = step;
+     m_since = std::chrono::steady_clock::now();
++
++    // A repeat can be due later than the first report for the new step.
++    // Before the first report the existing deadline is already early enough.
++    if (m_reported)
++    {
++      m_reported = false;
++      lock.unlock();
++      m_changed.notify_one();
++    }
+   }
+ 
+ private:
+@@ -2248,25 +2257,30 @@ private:
+   void Run()
+   {
+     std::unique_lock lock(m_mutex);
+-    const char* logged{nullptr};
+     auto next = STEP_LOGGED_AFTER;
+     while (!m_done)
+     {
+       const char* const step{m_step};
+       const auto since{m_since};
+-      if (step != logged)
++      const bool first = !m_reported;
++      if (first)
+         next = STEP_LOGGED_AFTER;
+-      if (m_changed.wait_until(lock, since + next, [&] { return m_done || m_step != step; }))
++      if (m_changed.wait_until(lock, since + next,
++                               [&] { return m_done || m_step != step || m_since != since; }))
+         continue;
+ 
++      // Step names are string literals. Let shutdown advance while the log
++      // and the thread snapshot use the name and time of this step.
++      m_reported = true;
++      lock.unlock();
+       CLog::Log(
+           LOGWARNING, "Stopping the application: still at '{}', for {} s", step,
+           std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since)
+               .count());
+-      if (step != logged)
++      if (first)
+         LogThreads();
+-      logged = step;
+       next += STEP_LOGGED_EVERY;
++      lock.lock();
+     }
+   }
+ 
+@@ -2305,6 +2319,7 @@ private:
+   std::condition_variable m_changed;
+   const char* m_step{"start"};
+   std::chrono::steady_clock::time_point m_since{std::chrono::steady_clock::now()};
++  bool m_reported{false};
+   bool m_done{false};
+   std::thread m_thread;
+ };

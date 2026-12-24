@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 07:42:48 +0000
+Subject: [PATCH] [PAPlayer] Stop PCM at the selected song's last frame
+
+A decode buffer can straddle two songs in the same file. Checking the
+end only after submitting the buffer plays beyond the selected song
+and shifts the next boundary. Priming can consume a short song before
+the player even asks for its successor.
+
+Count whole frames between file positions independently of the display
+clock. Limit each read to that interval, including on stream replacement.
+Keep the remainder for the next song. Ask for a short song's successor
+while the decoder can still take it and serialize that decision with
+the playlist job. Keep compressed packets whole.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 97 +++++++++++++++++++++++---------
+ xbmc/cores/paplayer/PAPlayer.h   |  5 +-
+ 2 files changed, 74 insertions(+), 28 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index f24a547238759084d9f8c384b59973e94940a66b..f0c402f917f9380911398e874b31e1ed51243438 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -335,21 +335,23 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+                           (!file.GetStartOffset() || file.GetStartOffset() == cueStart) &&
+                           (file.GetEndOffset() > cueStart || (!file.GetEndOffset() && cueStart > 0));
+ 
+-  if (m_currentStream)
++  // The player can hand off or retire this decoder while a playlist job
++  // runs. Decide whether to share it under the same lock as ProcessStreams.
+   {
+-    // check if we advance a track of a CUE sheet
+-    // if this is the case we don't need to open a new stream
+-    std::string newURL = file.GetDynURL().GetFileName();
+-    std::string oldURL = m_currentStream->m_fileItem->GetDynURL().GetFileName();
+-    if (!(cuePercent && percent > 0) && newURL.compare(oldURL) == 0 && file.GetStartOffset() &&
+-        file.GetStartOffset() == m_currentStream->m_fileItem->GetEndOffset() && m_currentStream &&
+-        m_currentStream->m_prepareTriggered)
++    std::unique_lock lock(m_streamsLock);
++    if (m_currentStream)
+     {
+-      m_currentStream->m_nextFileItem = std::make_unique<CFileItem>(file);
+-      m_upcomingCrossfadeMS = 0;
+-      return true;
++      if (!(cuePercent && percent > 0) && m_currentStream->m_prepareTriggered &&
++          !m_currentStream->m_playNextTriggered && file.GetStartOffset() &&
++          file.GetStartOffset() == m_currentStream->m_fileItem->GetEndOffset() &&
++          file.GetDynURL().GetFileName() == m_currentStream->m_fileItem->GetDynURL().GetFileName())
++      {
++        m_currentStream->m_nextFileItem = std::make_unique<CFileItem>(file);
++        m_upcomingCrossfadeMS = 0;
++        return true;
++      }
++      m_currentStream->m_nextFileItem.reset();
+     }
+-    m_currentStream->m_nextFileItem.reset();
+   }
+ 
+   StreamInfo *si = new StreamInfo();
+@@ -449,6 +451,7 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+                          ? AudioTime::FrameForPosition(initialTime - si->m_startOffset,
+                                                        si->m_audioFormat.m_sampleRate)
+                          : 0;
++  si->SetPcmInterval(initialTime);
+   si->m_seekNextAtFrame = 0;
+   si->m_seekFrame = -1;
+   si->m_stream = NULL;
+@@ -526,6 +529,20 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+   return true;
+ }
+ 
++// The playback clock rounds up to display the requested millisecond.
++// Count whole samples between file positions separately. Adjacent songs
++// then meet at the same sample, even after a seek at 44.1 kHz.
++void PAPlayer::StreamInfo::SetPcmInterval(int64_t position)
++{
++  m_pcmFramesLeft = -1;
++  if (m_endOffset > 0 && m_audioFormat.m_dataFormat != AE_FMT_RAW)
++  {
++    const unsigned int rate = m_audioFormat.m_sampleRate;
++    m_pcmFramesLeft = std::max<int64_t>(
++        0, AudioTime::WholeFrames(m_endOffset, rate) - AudioTime::WholeFrames(position, rate));
++  }
++}
++
+ void PAPlayer::UpdateStreamInfoPlayNextAtFrame(StreamInfo *si, unsigned int crossFadingTime)
+ {
+   // if no crossfading or cue sheet, wait for eof
+@@ -583,7 +600,7 @@ inline bool PAPlayer::PrepareStream(StreamInfo *si)
+   }
+ 
+   /* fill the stream's buffer */
+-  while(si->m_stream->IsBuffering())
++  while (si->m_pcmFramesLeft != 0 && si->m_stream->IsBuffering())
+   {
+     int status = si->m_decoder.GetStatus();
+     if (status == STATUS_ENDED   ||
+@@ -813,7 +830,8 @@ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+     }
+ 
+     // it is time to start playing the next stream?
+-    if (si->m_playNextAtFrame > 0 && !si->m_playNextTriggered && !si->m_nextFileItem && si->m_framesSent >= si->m_playNextAtFrame)
++    if (si->m_playNextAtFrame > 0 && !si->m_playNextTriggered && !si->m_nextFileItem &&
++        si->m_framesSent >= si->m_playNextAtFrame && (m_upcomingCrossfadeMS || si->m_pcmFramesLeft <= 0))
+     {
+       if (!si->m_prepareTriggered)
+       {
+@@ -864,7 +882,7 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+ 
+   /* if we have not started yet and the stream has been primed */
+   unsigned int space = si->m_stream->GetSpace();
+-  if (!si->m_started && !space)
++  if (!si->m_started && (!space || si->m_pcmFramesLeft == 0))
+     return true;
+ 
+   // Hades: nothing is fed at speed 0, but while a pause fades the streams out: then they are fed
+@@ -921,12 +939,26 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+     }
+ 
+     si->m_decoder.Seek(time);
++    si->SetPcmInterval(time);
++  }
++
++  // A short song may be entirely in the priming buffer, or have no
++  // prefetch point. Ask while this stream can still take the next song.
++  if (si == m_currentStream && !si->m_prepareTriggered && !si->m_waitOnDrain &&
++      si->m_pcmFramesLeft >= 0 &&
++      (!si->m_prepareNextAtFrame || si->m_pcmFramesLeft == 0) && !m_abortReads &&
++      !MUSIC::IsCDDA(*si->m_fileItem))
++  {
++    si->m_prepareTriggered = true;
++    m_callback.OnQueueNextItem();
++    if (si->m_pcmFramesLeft == 0 && !si->m_nextFileItem && !m_isFinished)
++      return true;
+   }
+ 
+   int status = si->m_decoder.GetStatus();
+-  if (status == STATUS_ENDED || status == STATUS_NO_FILE ||
++  if (si->m_pcmFramesLeft == 0 || status == STATUS_ENDED || status == STATUS_NO_FILE ||
+       si->m_decoder.ReadSamples(PACKET_SIZE) == RET_ERROR ||
+-      (si->m_endOffset &&
++      (si->m_endOffset && si->m_audioFormat.m_dataFormat == AE_FMT_RAW &&
+        si->m_framesSent >= AudioTime::WholeFrames(si->m_endOffset - si->m_startOffset,
+                                                   si->m_audioFormat.m_sampleRate)))
+   {
+@@ -941,6 +973,7 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+       else
+         si->m_endOffset = 0;
+       si->m_framesSent = 0;
++      si->SetPcmInterval(si->m_startOffset);
+ 
+       *si->m_fileItem = *si->m_nextFileItem;
+       si->m_nextFileItem.reset();
+@@ -960,8 +993,10 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+       si->m_playNextTriggered = false;
+       si->m_seekNextAtFrame = 0;
+ 
+-      //update the current stream to start playing the next track at the correct frame.
+-      UpdateStreamInfoPlayNextAtFrame(m_currentStream, m_upcomingCrossfadeMS);
++      // Adjacent PCM tracks keep this stream. Arm a handoff only when
++      // QueueNextFileEx actually adds another stream.
++      if (si->m_audioFormat.m_dataFormat == AE_FMT_RAW)
++        UpdateStreamInfoPlayNextAtFrame(m_currentStream, m_upcomingCrossfadeMS);
+ 
+       UpdateGUIData(si);
+       if (m_signalStarted)
+@@ -1009,21 +1044,26 @@ bool PAPlayer::QueueData(StreamInfo *si)
+ 
+   if (si->m_audioFormat.m_dataFormat != AE_FMT_RAW)
+   {
+-    unsigned int samples = std::min(si->m_decoder.GetDataSize(false), space / si->m_bytesPerSample);
+-    if (!samples)
+-      return true;
++    const unsigned int channels = si->m_audioFormat.m_channelLayout.Count();
++    if (!channels || !si->m_bytesPerSample)
++      return false;
+ 
+-    // we want complete frames
+-    samples -= samples % si->m_audioFormat.m_channelLayout.Count();
++    const unsigned int samples =
++        std::min(si->m_decoder.GetDataSize(false), space / si->m_bytesPerSample);
++    unsigned int frames = samples / channels;
++    // Leave the rest of the packet in the decoder for the next song.
++    if (si->m_pcmFramesLeft >= 0 && si->m_pcmFramesLeft < frames)
++      frames = static_cast<unsigned int>(si->m_pcmFramesLeft);
++    if (!frames)
++      return true;
+ 
+-    uint8_t* data = (uint8_t*)si->m_decoder.GetData(samples);
++    uint8_t* data = static_cast<uint8_t*>(si->m_decoder.GetData(frames * channels));
+     if (!data)
+     {
+       CLog::Log(LOGERROR, "PAPlayer::QueueData - Failed to get data from the decoder");
+       return false;
+     }
+ 
+-    unsigned int frames = samples/si->m_audioFormat.m_channelLayout.Count();
+     // Hades: the levels of a downmix of the track (ICodec::GetDownmixLevels()); none: the engine's own
+     IAEStream::ExtData ext;
+     const ICodec* codec = si->m_decoder.GetCodec();
+@@ -1031,6 +1071,8 @@ bool PAPlayer::QueueData(StreamInfo *si)
+     unsigned int added = si->m_stream->AddData(&data, 0, frames, ext.hasDownmix ? &ext : nullptr);
+     accepted = added > 0;
+     si->m_framesSent += added;
++    if (si->m_pcmFramesLeft >= 0)
++      si->m_pcmFramesLeft -= added;
+   }
+   else
+   {
+@@ -1484,7 +1526,7 @@ inline PAPlayer::RecreateResult PAPlayer::RecreateStream(StreamInfo* si,
+     si->m_stream->RegisterSlave(slave->m_stream.get());
+ 
+   // Unlike PrepareStream() this runs on the player thread, so it must not outlive a stop
+-  while (si->m_stream->IsBuffering() && !m_bStop)
++  while (!m_bStop && si->m_pcmFramesLeft != 0 && si->m_stream->IsBuffering())
+   {
+     int status = si->m_decoder.GetStatus();
+     if (status == STATUS_ENDED || status == STATUS_NO_FILE ||
+@@ -1759,6 +1801,7 @@ void PAPlayer::ProcessAudioStreamChange(std::unique_lock<CCriticalSection>& lock
+       AudioTime::FrameForPosition(currentTime - si->m_startOffset, si->m_audioFormat.m_sampleRate);
+   si->m_seekFrame = -1;
+   si->m_seekNextAtFrame = 0;
++  si->SetPcmInterval(currentTime);
+ 
+   // Recalculate trigger points for the new sample rate.
+   si->m_decoderTotal = si->m_decoder.TotalTime();
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 16c87be0b7425851752bc2f86e7c96e37ced4131..4cd6aa20e3a589a6d8e34c798b105be1f0bf7208 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -79,6 +79,9 @@ protected:
+ private:
+   struct StreamInfo
+   {
++    void SetPcmInterval(int64_t position);
++    int64_t m_pcmFramesLeft{-1}; // -1 for an unbounded stream or passthrough
++
+     std::unique_ptr<CFileItem> m_fileItem;
+     std::unique_ptr<CFileItem> m_nextFileItem;
+     CAudioDecoder m_decoder;             /* the stream decoder */
+@@ -130,7 +133,7 @@ private:
+   std::atomic<bool> m_fadingToPause{false};
+   bool m_isPlaying = false;
+   bool m_isPaused = false;
+-  bool m_isFinished = false; /* if there are no more songs in the queue */
++  std::atomic<bool> m_isFinished{false}; /* if there are no more songs in the queue */
+   bool m_fullScreen;
+   unsigned int m_defaultCrossfadeMS = 0; /* how long the default crossfade is in ms */
+   unsigned int m_upcomingCrossfadeMS = 0; /* how long the upcoming crossfade is in ms */

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:12:39 +0000
+Subject: [PATCH] [PAPlayer] Share a decoder only within the same audio source
+
+Two hosts can serve different recordings under the same file name.
+When adjacent track offsets happened to line up, comparing only
+that name could leave the previous recording playing even though
+the next track was announced.
+
+Compare the complete effective paths under the stream lock. Keep
+the decoder for adjacent library tracks backed by the same source
+and open the next one when the source is unknown or changes.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 53574374bb6dd0ed9047242e2e7dc65b0b1b2689..365f80fa73a9769cd5589e53a34d04551591f018 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -366,10 +366,13 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+     std::unique_lock lock(m_streamsLock);
+     if (m_currentStream)
+     {
++      // Consecutive songs can share a decoder only for the same source. The file name
++      // alone omits the server, while a library path can differ for songs in one file.
++      const auto& nextPath = file.GetDynPath();
+       if (!(cuePercent && percent > 0) && m_currentStream->m_prepareTriggered &&
+           !m_currentStream->m_playNextTriggered && file.GetStartOffset() &&
+           file.GetStartOffset() == m_currentStream->m_fileItem->GetEndOffset() &&
+-          file.GetDynURL().GetFileName() == m_currentStream->m_fileItem->GetDynURL().GetFileName())
++          !nextPath.empty() && nextPath == m_currentStream->m_fileItem->GetDynPath())
+       {
+         m_currentStream->m_nextFileItem = std::make_unique<CFileItem>(file);
+         m_upcomingCrossfadeMS = 0;

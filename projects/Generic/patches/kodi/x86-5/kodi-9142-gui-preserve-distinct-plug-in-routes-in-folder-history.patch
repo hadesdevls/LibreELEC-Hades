@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:20:31 +0000
+Subject: [PATCH] [GUI] Preserve distinct plug-in routes in folder history
+
+An add-on can serve different lists with and without a trailing
+slash. The name of a folder or the value of a query parameter can
+also end in .xml. Normalizing those routes or skipping them as
+expanded library nodes loses the parent when navigating back.
+
+Use the same URL comparison on entry, refresh and return. Keep
+ordinary folder matching and library node expansion intact.
+---
+ xbmc/windows/GUIMediaWindow.cpp | 31 ++++++++++++++++++++++++-------
+ 1 file changed, 24 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index f729a47e7d33f865d727d8462b36e797e9558311..bf41992a96e7ebe272401c86b588b09b089c8ec2 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -92,6 +92,21 @@ using namespace KODI;
+ using namespace KODI::MESSAGING;
+ using namespace std::chrono_literals;
+ 
++namespace
++{
++// A plug-in can route "browse" and "browse/" to different folders. Compare
++// the URLs the plug-in receives, including the complete, ordered query.
++bool SameNavigationPath(const std::string& path, const std::string& other)
++{
++  if (path == other)
++    return true;
++  if (URIUtils::IsProtocol(path, "plugin"))
++    return URIUtils::IsProtocol(other, "plugin") && CURL(path) == CURL(other);
++
++  return URIUtils::PathEquals(path, other, true);
++}
++} // namespace
++
+ // A video closes the browser and releases its items. Keep only enough state to
+ // ask for the same folder again. No file, server session or old list survives
+ // in this request. The window owns it until another navigation supersedes it.
+@@ -348,7 +363,8 @@ bool CGUIMediaWindow::OnBack(int actionID)
+   if (actionID == ACTION_NAV_BACK &&
+       !m_vecItems->IsVirtualDirectoryRoot() &&
+       !URIUtils::PathEquals(m_vecItems->GetPath(), GetRootPath(), true) &&
+-     (!URIUtils::PathEquals(m_vecItems->GetPath(), m_startDirectory, true) || (m_canFilterAdvanced && filterUrl.HasOption("filter"))))
++      (!SameNavigationPath(m_vecItems->GetPath(), m_startDirectory) ||
++       (m_canFilterAdvanced && filterUrl.HasOption("filter"))))
+   {
+     if (GoParentFolder())
+       return true;
+@@ -701,12 +717,12 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
+         // ensure our directory is valid
+         dir = GetStartFolder(dir);
+         bool resetHistory = false;
+-        if (!returning || !URIUtils::PathEquals(dir, m_startDirectory, true))
++        if (!returning || !SameNavigationPath(dir, m_startDirectory))
+         { // we're not returning to the same path, so set our directory to the requested path
+           m_vecItems->SetPath(dir);
+           resetHistory = true;
+         }
+-        else if (m_vecItems->GetPath().empty() && URIUtils::PathEquals(dir, m_startDirectory, true))
++        else if (m_vecItems->GetPath().empty())
+           m_vecItems->SetPath(dir);
+ 
+         // check for network up
+@@ -1531,10 +1547,11 @@ bool CGUIMediaWindow::GoParentFolder()
+   // often same as current), OR
+   // b) the parent is an xml file (happens when ActivateWindow() called with
+   // a node file) and so current path is the result of expanding the xml.
+-  // Keep going until there's nothing left or they dont match anymore.
++  // A plug-in route ending in ".xml" can be a folder or a query value.
+   while (!parentPath.empty() &&
+-         (URIUtils::PathEquals(parentPath, currentPath, true) ||
+-          StringUtils::EndsWith(parentPath, ".xml/") || StringUtils::EndsWith(parentPath, ".xml")))
++         (SameNavigationPath(parentPath, currentPath) ||
++          ((StringUtils::EndsWith(parentPath, ".xml/") || StringUtils::EndsWith(parentPath, ".xml")) &&
++           !URIUtils::IsProtocol(parentPath, "plugin"))))
+   {
+     m_history.RemoveParentPath();
+     parentPath = m_history.GetParentPath();
+@@ -1970,7 +1987,7 @@ void CGUIMediaWindow::OnInitWindow()
+   m_backgroundLoad = false;
+ 
+   // the start directory may change during Refresh
+-  bool updateStartDirectory = URIUtils::PathEquals(m_vecItems->GetPath(), m_startDirectory, true);
++  const bool updateStartDirectory = SameNavigationPath(m_vecItems->GetPath(), m_startDirectory);
+ 
+   // we have python scripts hooked in everywhere :(
+   // those scripts may open windows and we can't open a window

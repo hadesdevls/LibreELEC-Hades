@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:04:40 +0000
+Subject: [PATCH] [VideoPlayer] Make the audio stall flag safe across threads
+
+The audio thread can time out while the player checks for a stall
+in HandlePlaySpeed. The plain flag races even during ordinary file
+playback. Access the flag atomically without changing the recovery
+policy. It does not publish any other state.
+---
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp | 18 ++++++++++--------
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h   |  5 +++--
+ 2 files changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 37671f20fad7587fae086979ba92ceabae536df7..4830b4571523d397f533e23e2b3aac0638204873 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -138,7 +138,7 @@ CVideoPlayerAudio::CVideoPlayerAudio(CDVDClock* pClock,
+   m_pClock = pClock;
+   m_audioClock = 0;
+   m_speed.store(DVD_PLAYSPEED_NORMAL, std::memory_order_relaxed);
+-  m_stalled = true;
++  m_stalled.store(true, std::memory_order_relaxed);
+   m_paused = false;
+   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+   m_synctype = SYNC_DISCON;
+@@ -353,7 +353,8 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints,
+ 
+   m_audioClock = 0;
+   m_hasAudioTimestamp = false;
+-  m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
++  m_stalled.store(m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0,
++                  std::memory_order_relaxed);
+   // a new stream: its output is judged from scratch
+   m_outputFailed = false;
+   m_outputAccepted = false;
+@@ -582,13 +583,14 @@ void CVideoPlayerAudio::Process()
+       // (an empty queue while there is no output is not a stall of the sound: the player must
+       // not stop to fill its buffers for it)
+       if (m_processInfo.IsTempoAllowed(static_cast<float>(m_speed)/DVD_PLAYSPEED_NORMAL) &&
+-          !m_stalled && m_syncState == IDVDStreamPlayer::SYNC_INSYNC && !m_outputFailingSince)
++          !m_stalled.load(std::memory_order_relaxed) &&
++          m_syncState == IDVDStreamPlayer::SYNC_INSYNC && !m_outputFailingSince)
+       {
+         // while AE sync is active, we still have time to fill buffers
+         if (m_syncTimer.IsTimePast())
+         {
+           CLog::Log(LOGINFO, "CVideoPlayerAudio::Process - stream stalled");
+-          m_stalled = true;
++          m_stalled.store(true, std::memory_order_relaxed);
+         }
+       }
+       if (timeout == 0ms)
+@@ -632,7 +634,7 @@ void CVideoPlayerAudio::Process()
+       if (m_pAudioCodec)
+         m_pAudioCodec->Reset();
+       m_audioSink.Flush();
+-      m_stalled = true;
++      m_stalled.store(true, std::memory_order_relaxed);
+       m_audioClock = 0;
+       m_hasAudioTimestamp = false;
+       audioframe.nb_frames = 0;
+@@ -646,7 +648,7 @@ void CVideoPlayerAudio::Process()
+       if (m_dtsFirstFrame)
+         m_dtsFirstFrame->Reset();
+       m_audioSink.Flush();
+-      m_stalled = true;
++      m_stalled.store(true, std::memory_order_relaxed);
+       m_audioClock = 0;
+       m_hasAudioTimestamp = false;
+       audioframe.nb_frames = 0;
+@@ -683,7 +685,7 @@ void CVideoPlayerAudio::Process()
+           if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+           {
+             m_audioSink.Resume();
+-            m_stalled = false;
++            m_stalled.store(false, std::memory_order_relaxed);
+           }
+         }
+       }
+@@ -1066,7 +1068,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+     if (cachetime >= cachetotal * 0.75)
+     {
+       m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
+-      m_stalled = false;
++      m_stalled.store(false, std::memory_order_relaxed);
+       SStartMsg msg;
+       msg.player = VideoPlayer_AUDIO;
+       msg.cachetotal = m_audioSink.GetMaxDelay() * DVD_TIME_BASE;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index 726c70131e66e1122bf22dd41d3852f1c9cb31b6..4a38c23e420ed68841f2b474032680857ac317dd 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -79,7 +79,7 @@ public:
+     return m_info.pts;
+   }
+ 
+-  bool IsStalled() const override { return m_stalled;  }
++  bool IsStalled() const override { return m_stalled.load(std::memory_order_relaxed); }
+   bool IsPassthrough() const override;
+ 
+ protected:
+@@ -147,7 +147,8 @@ protected:
+ 
+   //! Close reads the speed while the audio thread handles speed changes.
+   std::atomic<int> m_speed;
+-  bool m_stalled;
++  //! The player checks for a stall while this thread drains its queue.
++  std::atomic_bool m_stalled;
+   bool m_paused;
+   IDVDStreamPlayer::ESyncState m_syncState;
+   XbmcThreads::EndTime<> m_syncTimer;

@@ -1,0 +1,480 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:21:05 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Follow the active audio stream across
+ sink changes
+
+A reopened sink can temporarily have no format. Tie the visible
+state to the stream that started playing so the previous track
+cannot supply an audio label for silent video.
+---
+ addons/skin.estuary/xml/Variables.xml         |   2 +-
+ system/hades/HadesIncludes.xml                |   2 +-
+ xbmc/cores/DataCacheCore.cpp                  |  23 ++++
+ xbmc/cores/DataCacheCore.h                    |   9 ++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  28 +++-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h     |   5 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 120 ++++++++++++------
+ 7 files changed, 147 insertions(+), 42 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 207d917a9ad852184d32cfe4c4b32ba2532dfe0c..060dc8f1ea18a9e8601d2cabc68d12a61650ed62 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1079,7 +1079,7 @@
+ 	     audio page in full -->
+ 	<variable name="HadesOvAudioOutVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm)">$ADDON[skin.estuary 51821]</value>
+-		<value>$VAR[HadesAudioOutVar]</value>
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.path))">$VAR[HadesAudioOutVar]</value>
+ 	</variable>
+ 	<variable name="HadesAudioOutVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),none)">$ADDON[skin.estuary 51822]</value>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index 0edfe08576ce577cb837e8cb1acc834da2b3e081..15efc343f469178e32829381dbf3fdb1fa81bba2 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -321,7 +321,7 @@
+ 	</variable>
+ 	<variable name="HadesOvAudioOutVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm)">$ADDON[skin.estuary 51821]</value>
+-		<value>$VAR[HadesAudioOutVar]</value>
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.path))">$VAR[HadesAudioOutVar]</value>
+ 	</variable>
+ 	<variable name="HadesOvDVOutVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.state),native) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">$ADDON[skin.estuary 52860]</value>
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index 8c34bd0aec341dba7fa765b873a684f01e088452..b03d7c42c4aab0f89decd2f071f4f0a0212386e6 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -29,6 +29,7 @@ CDataCacheCore& CDataCacheCore::GetInstance()
+ 
+ void CDataCacheCore::Reset()
+ {
++  BeginVideoAudio();
+   {
+     std::unique_lock lock(m_stateSection);
+     m_stateInfo = {};
+@@ -50,6 +51,28 @@ void CDataCacheCore::Reset()
+   m_timeInfo = {};
+ }
+ 
++uint64_t CDataCacheCore::BeginVideoAudio()
++{
++  std::unique_lock lock(m_audioPlayerSection);
++  m_videoAudioStarted = false;
++  return ++m_videoAudioTicket;
++}
++
++void CDataCacheCore::SetVideoAudioStarted(uint64_t ticket, bool started)
++{
++  std::unique_lock lock(m_audioPlayerSection);
++  if (ticket == m_videoAudioTicket)
++    m_videoAudioStarted = started;
++}
++
++uint64_t CDataCacheCore::StartedVideoAudio()
++{
++  std::unique_lock lock(m_audioPlayerSection);
++  return m_videoAudioStarted ? m_videoAudioTicket : 0;
++}
++
++// ActiveAE can clear the format when reopening its sink for the same stream.
++// The stream still owns its ticket, including while playback is paused.
+ void CDataCacheCore::ResetAudioCache()
+ {
+   {
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index 68f0a71069ad72f97499c0c3ad4074307d358164..cac444426e7a5ca5dc7ea0f2a530592f0f487525 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -13,6 +13,7 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstdint>
+ #include <optional>
+ #include <string>
+ #include <vector>
+@@ -88,6 +89,12 @@ public:
+    */
+   bool IsVideoInterlaced();
+ 
++  // Hades: a sink may stay open for silence, interface sounds or the previous video.
++  // The ticket belongs to the selected stream, including while its codec change is queued.
++  uint64_t BeginVideoAudio();
++  void SetVideoAudioStarted(uint64_t ticket, bool started);
++  uint64_t StartedVideoAudio();
++
+   // player audio info
+   void SetAudioDecoderName(std::string name);
+   std::string GetAudioDecoderName();
+@@ -293,6 +300,8 @@ protected:
+   } m_playerVideoInfo;
+ 
+   CCriticalSection m_audioPlayerSection;
++  uint64_t m_videoAudioTicket{0};
++  bool m_videoAudioStarted{false};
+   struct SPlayerAudioInfo
+   {
+     std::string decoderName;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index adbb0a2321ae32b70c88ad56fb061112d550002e..f31875e91fa37ef2d65275f31d4b9426c084e75a 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -107,12 +107,14 @@ public:
+   CDVDMsgAudioCodecChange(const CDVDStreamInfo& hints,
+                           std::unique_ptr<CDVDAudioCodec> codec,
+                           bool livePassthrough,
+-                          const LIVEAUDIO::SETTINGS::SGenerations& settings)
++                          const LIVEAUDIO::SETTINGS::SGenerations& settings,
++                          uint64_t ticket)
+     : CDVDMsg(GENERAL_STREAMCHANGE),
+       m_codec(std::move(codec)),
+       m_hints(hints),
+       m_livePassthrough(livePassthrough),
+-      m_settings(settings)
++      m_settings(settings),
++      m_ticket(ticket)
+   {}
+   ~CDVDMsgAudioCodecChange() override = default;
+ 
+@@ -120,6 +122,7 @@ public:
+   CDVDStreamInfo  m_hints;
+   bool m_livePassthrough; //!< Hades: see CVideoPlayerAudio::m_livePassthrough
+   LIVEAUDIO::SETTINGS::SGenerations m_settings; //!< Hades: see CVideoPlayerAudio::m_settingsSeen
++  const uint64_t m_ticket;
+ };
+ 
+ CVideoPlayerAudio::CVideoPlayerAudio(CDVDClock* pClock,
+@@ -301,6 +304,8 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+                                     : std::string("the passthrough decoder could not open it"));
+   }
+ 
++  // Retire the previous stream now. Frames still in its queue cannot claim the new output.
++  const uint64_t ticket = CServiceBroker::GetDataCacheCore().BeginVideoAudio();
+   if(m_messageQueue.IsInited())
+   {
+     {
+@@ -308,11 +313,12 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+       m_streamChange = true;
+     }
+     m_messageQueue.Put(std::make_shared<CDVDMsgAudioCodecChange>(hints, std::move(codec),
+-                                                                 livePassthrough, settings),
++                                                                 livePassthrough, settings, ticket),
+                        0);
+   }
+   else
+   {
++    m_outputTicket = ticket;
+     OpenStream(hints, std::move(codec), livePassthrough, settings);
+     m_messageQueue.Init();
+     CLog::Log(LOGINFO, "Creating audio thread");
+@@ -333,6 +339,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints,
+   m_surroundLevelSaid = -1.0;
+ 
+   m_processInfo.ResetAudioCodecInfo();
++  m_outputReported = false;
+   m_streamInfoSaid = false;
+   m_streamInfoSaidAgain = false;
+ 
+@@ -447,6 +454,7 @@ void CVideoPlayerAudio::Close(bool bWaitForBuffers, bool end)
+   // sounds of the interface (PCM 2.0); a stream that is not the end waits 1 s more, for the one
+   // that follows: of the same format, it plays on the output as it is (a receiver locks on to
+   // nothing new); of another, the output is opened once, for it
++  ReportOutput(false);
+   m_audioSink.Destroy(end);
+   m_outputWorks = false;
+   m_outputFailed = false;
+@@ -705,6 +713,7 @@ void CVideoPlayerAudio::Process()
+     else if (pMsg->IsType(CDVDMsg::GENERAL_STREAMCHANGE))
+     {
+       auto msg = std::static_pointer_cast<CDVDMsgAudioCodecChange>(pMsg);
++      m_outputTicket = msg->m_ticket;
+       OpenStream(msg->m_hints, std::move(msg->m_codec), msg->m_livePassthrough, msg->m_settings);
+       msg->m_codec = NULL;
+     }
+@@ -910,6 +919,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+       else
+       {
+         // not now (see m_outputWorks), but an output of another format is never fed
++        ReportOutput(false);
+         m_audioSink.Destroy(false);
+         m_outputWorks = false;
+       }
+@@ -998,6 +1008,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+       if (!m_outputFailingSince)
+         CLog::Log(LOGERROR, "{} - the audio engine has no sink for the stream", __FUNCTION__);
+       m_outputAccepted = true;
++      ReportOutput(false);
+       m_audioSink.Destroy(false);
+       OutputNotWorking();
+     }
+@@ -1040,6 +1051,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+ 
+     if (framesOutput > 0)
+     {
++      ReportOutput(true);
+       m_outputWorks = true;
+       m_outputAccepted = false;
+       m_outputFailingSince.reset();
+@@ -1174,11 +1186,21 @@ void CVideoPlayerAudio::HoldForDtsProfile(const std::shared_ptr<CDVDMsg>& msg)
+   m_dtsHeld.clear();
+ }
+ 
++void CVideoPlayerAudio::ReportOutput(bool started)
++{
++  if (m_outputReported != started)
++  {
++    m_outputReported = started;
++    CServiceBroker::GetDataCacheCore().SetVideoAudioStarted(m_outputTicket, started);
++  }
++}
++
+ void CVideoPlayerAudio::SetupOutput(const DVDAudioFrame& audioframe)
+ {
+   if (m_speed)
+     m_audioSink.Drain();
+ 
++  ReportOutput(false);
+   m_audioSink.Destroy(false);
+   m_outputWorks = false;
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index ecfafd072f1650b8284224eb3abd6d1563c75f7e..726c70131e66e1122bf22dd41d3852f1c9cb31b6 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -23,6 +23,7 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstdint>
+ #include <list>
+ #include <memory>
+ #include <mutex>
+@@ -107,6 +108,7 @@ protected:
+   bool OutputRetryDue() const;
+   //! \brief The output could not be created, or the engine has no sink for it.
+   void OutputNotWorking();
++  void ReportOutput(bool started);
+   //! Hades: tells the player information what the stream is (its layout, rate, bits, decoder)
+   void PublishStreamInfo(const DVDAudioFrame& audioframe);
+   //! Hades: tells it again where the audio engine cleared it (see m_streamInfoSaid)
+@@ -194,6 +196,9 @@ protected:
+   // - otherwise (an engine that is suspended while the display changes its mode, or busy
+   //   opening its sink, or without it for an instant) the frame waits, as before.
+   // An output that has worked is left to the engine, as before.
++  // Reporting is per stream even when playback reuses a working output.
++  uint64_t m_outputTicket{0};
++  bool m_outputReported{false};
+   bool m_outputWorks = false; //!< the output has taken data of this stream
+   bool m_outputFailed = false; //!< the player was told
+   //! the engine accepted the stream and then had no sink for it: it is the stream (its device,
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 0e345d1c057122a421abfe54618e498554a76dd2..094d465c096bfb2b18b4c8072a467439a76de616 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -29,6 +29,7 @@
+ #include "cores/AudioEngine/Utils/AEChannelInfo.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+ #include "cores/DataCacheCore.h"
++#include "cores/IPlayer.h"
+ #include "cores/RetroPlayer/process/gbm/RPProcessInfoGbm.h"
+ #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererDMAOpenGLES.h"
+ #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererFBO.h"
+@@ -189,6 +190,57 @@ using namespace std::chrono_literals;
+ 
+ namespace
+ {
++// The engine also opens an output when no movie has sent it audio. Use the selected
++// stream under the player's lock, not the cached index of a previous selection.
++struct PlayingSound
++{
++  AudioStreamInfo track;
++  uint64_t ticket{0};
++  bool missing{false};
++  bool ready{false};
++  AEAudioFormat sink;
++  CDataCacheCore::SAudioPresentation presentation;
++  std::string channels;
++  int rate{0};
++  int bits{0};
++  int bitrate{0};
++};
++
++PlayingSound ReadPlayingSound(const CApplicationPlayer& player, bool video)
++{
++  auto& cache = CServiceBroker::GetDataCacheCore();
++  PlayingSound sound;
++  if (video)
++    sound.ticket = cache.StartedVideoAudio();
++  player.GetAudioStreamInfo(CURRENT_STREAM, sound.track);
++  if (!sound.track.valid)
++    return {};
++
++  IAE* ae = CServiceBroker::GetActiveAE();
++  if (ae && !ae->IsSuspended())
++  {
++    sound.missing = ae->HasNoSink();
++    if (!sound.missing && (!video || sound.ticket))
++      sound.ready = ae->GetCurrentSinkFormat(sound.sink) &&
++                    sound.sink.m_dataFormat != AE_FMT_INVALID && sound.sink.m_sampleRate &&
++                    sound.sink.m_channelLayout.Count();
++  }
++
++  // Music uses its own player. For video, the decoder can report a source format
++  // even when every frame has had to be dropped for lack of an output.
++  if (!video || sound.ticket)
++  {
++    sound.presentation = cache.GetAudioPresentation();
++    sound.channels = cache.GetAudioChannels();
++    sound.rate = cache.GetAudioSampleRate();
++    sound.bits = cache.GetAudioBitsPerSample();
++    sound.bitrate = cache.GetAudioLiveBitRate();
++    if (video && sound.ticket != cache.StartedVideoAudio())
++      return {};
++  }
++  return sound;
++}
++
+ // Hades: a word of the player information in the language of the interface: Estuary's string, as
+ // $ADDON[skin.estuary n] takes it for the rows of the page in every skin; English where there is none
+ std::string EstuaryWord(uint32_t id, const std::string& english)
+@@ -14140,23 +14192,16 @@ void CWinSystemGbmGLESContext::PublishPlaybackSummary(const std::map<std::string
+         m_stereo3dSignal.load(std::memory_order_relaxed),
+         m_stereo3dBy.load(std::memory_order_relaxed),
+         StringUtils::Format("{}x{}", cache.GetVideoWidth(), cache.GetVideoHeight()));
+-    std::string sink = "unknown";
+-    if (IAE* ae = CServiceBroker::GetActiveAE())
+-    {
+-      AEAudioFormat format;
+-      if (ae->HasNoSink())
+-        sink = "none";
+-      else if (ae->GetCurrentSinkFormat(format))
+-        sink = StringUtils::Format("{} {} {} {}", static_cast<int>(format.m_dataFormat),
+-                                   format.m_channelLayout.Count(), format.m_sampleRate,
+-                                   static_cast<int>(format.m_streamInfo.m_type));
+-    }
+-    AudioStreamInfo audio;
+-    player->GetAudioStreamInfo(player->GetAudioStream(), audio);
+-    const auto presentation = cache.GetAudioPresentation();
+-    facts.sound = SUM::Join(sink, std::to_string(player->GetAudioStream()), audio.codecName,
+-                            std::to_string(audio.channels), cache.GetAudioChannels(),
+-                            presentation.objects ? presentation.bedName : "");
++    const auto sound = ReadPlayingSound(*player, true);
++    const auto& format = sound.sink;
++    std::string sink = sound.missing ? "none" : "unknown";
++    if (sound.ready)
++      sink = StringUtils::Format("{} {} {} {}", static_cast<int>(format.m_dataFormat),
++                                 format.m_channelLayout.Count(), format.m_sampleRate,
++                                 static_cast<int>(format.m_streamInfo.m_type));
++    facts.sound = SUM::Join(sink, std::to_string(sound.ticket), sound.track.codecName,
++                            std::to_string(sound.track.channels), sound.channels,
++                            sound.presentation.objects ? sound.presentation.bedName : "");
+   }
+   const auto nowMs = static_cast<uint32_t>(
+       std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+@@ -16931,6 +16976,11 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       {"hades.pic.count", ""},
+       {"hades.pic.ids", ""},
+       {"hades.pic.profile", ""}};
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  const bool videoPlaying = shown && player && player->IsPlayingVideo();
++  const auto sound = shown && player && (videoPlaying || player->IsPlayingAudio())
++                         ? ReadPlayingSound(*player, videoPlaying)
++                         : PlayingSound{};
+   double modeHz = 0.0; // the refresh rate of the mode that is set
+   if (shown)
+   {
+@@ -17075,9 +17125,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+         // (a video in a mode that does not show it evenly, on a display without a mode at its rate
+         // or twice it: the Samsung Odyssey G60SD, 23.976 fps at 359.999 Hz with VRR off)
+         {
+-          const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+           const double fps =
+-              player && player->IsPlayingVideo()
++              videoPlaying
+                   ? static_cast<double>(CServiceBroker::GetDataCacheCore().GetVideoFps())
+                   : 0.0;
+           facts.playingNoMode = fps > 0.0 && modeHz > 0.0 && !VRR::WholeMultipleOf(modeHz, fps) &&
+@@ -17271,13 +17320,11 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+ 
+     // The audio output: what the audio engine's sink was opened with. A bitstream (passthrough,
+     // or Kodi's own AC-3 encoding) has its kind in it; PCM has none.
+-    if (IAE* ae = CServiceBroker::GetActiveAE())
+     {
+-      AEAudioFormat sink;
+-      if (ae->HasNoSink())
++      const auto& sink = sound.sink;
++      if (sound.missing)
+         info["hades.audio.path"] = "none";
+-      else if (ae->GetCurrentSinkFormat(sink) && sink.m_dataFormat != AE_FMT_INVALID &&
+-               sink.m_sampleRate)
++      else if (sound.ready)
+       {
+         info["hades.audio.channels"] = std::to_string(sink.m_channelLayout.Count());
+         info["hades.audio.rate"] = KiloHertz(sink.m_sampleRate);
+@@ -17310,11 +17357,11 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+     if (cache.GetVideoWidth() > 0 && cache.GetVideoHeight() > 0)
+       info["hades.video.size"] =
+           StringUtils::Format("{}x{}", cache.GetVideoWidth(), cache.GetVideoHeight());
+-    if (const int rate = cache.GetAudioSampleRate(); rate > 0)
++    if (const int rate = sound.rate; rate > 0)
+       info["hades.audio.srcrate"] = KiloHertz(static_cast<unsigned>(rate));
+-    if (const int bits = cache.GetAudioBitsPerSample(); bits > 0)
++    if (const int bits = sound.bits; bits > 0)
+       info["hades.audio.srcbits"] = std::to_string(bits);
+-    if (const int bitrate = cache.GetAudioLiveBitRate(); bitrate > 0)
++    if (const int bitrate = sound.bitrate; bitrate > 0)
+       info["hades.audio.bitrate"] = std::to_string(bitrate / 1000); // kb/s, as Kodi's own
+     if (const int bitrate = cache.GetVideoLiveBitRate(); bitrate > 0)
+       info["hades.video.bitrate"] = StringUtils::Format("{:.1f}", bitrate / 1000000.0); // Mb/s
+@@ -17417,8 +17464,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+   // Hades: what the overview page says, decided here (the skins draw it): the sentence, the badges
+   // of the formats, the speakers, the colour of the picture, the pictures dropped and skipped, and
+   // whether the rate of the display fits the video's. Nothing of it while the page is not open.
+-  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+-  if (shown && player && player->IsPlayingVideo())
++  if (videoPlaying)
+   {
+     using namespace KODI::UTILS::PLAYERINFO;
+     auto& cache = CServiceBroker::GetDataCacheCore();
+@@ -17487,21 +17533,20 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+ #endif
+     // the sound: the speakers that its layout lights (the bed of an object-based stream says what
+     // is lit, not the channels of its core) and its badge
+-    const auto presentation = cache.GetAudioPresentation();
++    const auto& presentation = sound.presentation;
+     const std::string bed = presentation.objects ? presentation.bedName : "";
+-    const std::string channels = cache.GetAudioChannels();
+-    AudioStreamInfo audio;
+-    player->GetAudioStreamInfo(player->GetAudioStream(), audio);
++    const auto& channels = sound.channels;
++    const auto& audio = sound.track;
+     // (Hades: where what the player said names no speaker, the usual layout of the stream's number
+     // of channels, and the page says that it is that: SpeakersOrUsual())
+     const SpeakersShown speakers = SpeakersOrUsual(channels, bed, audio.channels);
+     // (Hades: ... with what Hades sends, what the display or receiver declares and the objects it
+     // renders, and what a downmix folds: SpeakerPlan.h)
+-    SpeakerPlanInfo(info, speakers.lit, channels, audio.codecName, player->GetAudioStream() >= 0);
++    SpeakerPlanInfo(info, speakers.lit, channels, audio.codecName, sound.ready);
+     info["hades.audio.spkfrom"] = speakers.fromCount ? "count" : "";
+     // ... and kodi.log says what the player said, once a video, where that named no speaker for 3 s
+     // of the page open with a stream of sound playing
+-    if (publishing.values && Speakers(channels, bed).empty() && player->GetAudioStream() >= 0)
++    if (publishing.values && Speakers(channels, bed).empty() && sound.ready)
+     {
+       const unsigned int video = DVBRIDGE::VideoNumber();
+       if (m_speakersUnknownVideo != video)
+@@ -17528,8 +17573,9 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)
+       m_speakersUnknownSince = {};
+     // (Hades: Atmos passed through to the receiver, which renders its objects, or decoded here,
+     // which leaves them out: AudioBadge())
+-    info["hades.sum.abadge"] =
+-        AudioBadge(audio.codecName, bed, audio.channels, info["hades.audio.path"] == "pcm");
++    if (sound.ready)
++      info["hades.sum.abadge"] =
++          AudioBadge(audio.codecName, bed, audio.channels, info["hades.audio.path"] == "pcm");
+ #ifdef HAVE_DVBRIDGE
+     // Hades: the upscaler of the videos of this one's kind, a setting for all of them, and which
+     // kind (the button of the Video page and OK on its tab: PlayerControl(HadesUpscaler))

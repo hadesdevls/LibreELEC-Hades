@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:04:21 +0000
+Subject: [PATCH] [PAPlayer] Reopen the next cue track after a lost decoder
+
+A second cut of the same file can arrive while switching streams
+or while playback is paused. If the codec cannot restore a stream,
+the queued cut would be announced on a decoder that no longer
+exists. Reopen that cut once after draining the old output. Keep
+the usual shared decoder when selection succeeds or rolls back.
+
+A failed reopen must neither announce playback nor request the
+same cut again.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 70 +++++++++++++++++++++-----------
+ xbmc/cores/paplayer/PAPlayer.h   |  3 +-
+ 2 files changed, 48 insertions(+), 25 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index f7f35b33da30b8ba09407e900011be0a4a4b209a..0f129d24a4ed100d72493869cf62ef10a8ae4688 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -348,7 +348,7 @@ bool PAPlayer::QueueNextFile(const CFileItem &file)
+   return true;
+ }
+ 
+-bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
++bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCue)
+ {
+   // ApplicationPlay clears the start offset when it gets StartPercent.
+   // The library still identifies the song within the file by item_start.
+@@ -364,6 +364,8 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+   // runs. Decide whether to share it under the same lock as ProcessStreams.
+   {
+     std::unique_lock lock(m_streamsLock);
++    if (reopenCue && (m_abortReads || m_bStop || !m_streams.empty()))
++      return false;
+     if (m_currentStream)
+     {
+       // Consecutive songs can share a decoder only for the same source. The file name
+@@ -382,6 +384,17 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+     }
+   }
+ 
++  const auto openingFailed = [this, reopenCue](CFileItem& item)
++  {
++    if (m_abortReads)
++      CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Opening given up: the player closes");
++    else if (!reopenCue)
++    {
++      AdvancePlaylistOnError(item);
++      m_callback.OnQueueNextItem();
++    }
++  };
++
+   StreamInfo *si = new StreamInfo();
+   si->m_fileItem = std::make_unique<CFileItem>(file);
+ 
+@@ -409,15 +422,7 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+   {
+     CLog::Log(LOGWARNING, "PAPlayer::QueueNextFileEx - Failed to create the decoder");
+ 
+-    // advance playlist (Hades: not when the player closes, which ended the decoder's reads)
+-    if (!m_abortReads)
+-    {
+-      AdvancePlaylistOnError(*si->m_fileItem);
+-      m_callback.OnQueueNextItem();
+-    }
+-    else
+-      CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Opening given up: the player closes");
+-
++    openingFailed(*si->m_fileItem);
+     delete si;
+     return false;
+   }
+@@ -440,21 +445,14 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+   while (si->m_decoder.GetDataSize() == 0)
+   {
+     int status = si->m_decoder.GetStatus();
+-    if (status == STATUS_ENDED   ||
+-        status == STATUS_NO_FILE ||
++    if (status == STATUS_ENDED || status == STATUS_NO_FILE ||
++        (reopenCue && (m_abortReads || m_bStop)) ||
+         si->m_decoder.ReadSamples(PACKET_SIZE) == RET_ERROR)
+     {
+       CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Error reading samples");
+ 
+       si->m_decoder.Destroy();
+-      // advance playlist (Hades: not when the player closes, which ended the decoder's reads)
+-      if (!m_abortReads)
+-      {
+-        AdvancePlaylistOnError(*si->m_fileItem);
+-        m_callback.OnQueueNextItem();
+-      }
+-      else
+-        CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Opening given up: the player closes");
++      openingFailed(*si->m_fileItem);
+       delete si;
+       return false;
+     }
+@@ -536,20 +534,23 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+   si->m_playNextTriggered = false;
+   si->m_waitOnDrain = false;
+ 
+-  if (!PrepareStream(si))
++  if (!PrepareStream(si) || (reopenCue && !si->m_outputAccepted))
+   {
+     CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Error preparing stream");
+ 
+     si->m_decoder.Destroy();
+-    // advance playlist
+-    AdvancePlaylistOnError(*si->m_fileItem);
+-    m_callback.OnQueueNextItem();
++    openingFailed(*si->m_fileItem);
+     delete si;
+     return false;
+   }
+ 
+   /* add the stream to the list */
+   std::unique_lock lock(m_streamsLock);
++  if (reopenCue && (m_abortReads || m_bStop || !m_streams.empty()))
++  {
++    delete si;
++    return false;
++  }
+   m_streams.push_back(si);
+   //update the current stream to start playing the next track at the correct frame.
+   UpdateStreamInfoPlayNextAtFrame(m_currentStream, m_upcomingCrossfadeMS);
+@@ -765,9 +766,25 @@ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+         }
+       }
+ 
++      auto next = si->m_decoderLost ? std::move(si->m_nextFileItem) : nullptr;
+       delete si;
+ 
+       CLog::Log(LOGDEBUG, "PAPlayer::ProcessStreams - Stream Freed");
++
++      // The playlist already supplied this cut. Reopen it once, after the
++      // old output has drained and without holding the lock during reads.
++      if (next && m_streams.empty() && !m_abortReads && !m_bStop)
++      {
++        sharedLock.unlock();
++        if (!QueueNextFileEx(*next, false, true))
++        {
++          sharedLock.lock();
++          // A normal end would ask the application to play this cut again.
++          if (m_streams.empty() && !m_abortReads)
++            m_isPlaying = false;
++        }
++        return;
++      }
+     }
+     else
+       ++itt;
+@@ -921,6 +938,9 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+   if (!m_playbackSpeed && !fadingToPause)
+     return true;
+ 
++  if (si->m_decoderLost)
++    return false;
++
+   /* see if it is time yet to FF/RW or a direct seek */
+   if (!fadingToPause && !si->m_playNextTriggered && ((m_playbackSpeed != 1 && si->m_framesSent >= si->m_seekNextAtFrame) || si->m_seekFrame > -1))
+   {
+@@ -1852,6 +1872,8 @@ void PAPlayer::ProcessAudioStreamChange(std::unique_lock<CCriticalSection>& lock
+               "track as its decoder can no longer be used",
+               iStream);
+     si->m_decoder.Destroy();
++    // The playlist can still reply while playback is paused.
++    si->m_decoderLost = true;
+     return;
+   }
+ 
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 10bb38f11a19661535dd992ff35a8bad9c3b545f..e7a67a3b024a1bb12d91e0ed176b2cbafdbd7763 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -85,6 +85,7 @@ private:
+ 
+     std::unique_ptr<CFileItem> m_fileItem;
+     std::unique_ptr<CFileItem> m_nextFileItem;
++    bool m_decoderLost{false};
+     CAudioDecoder m_decoder;             /* the stream decoder */
+     int64_t m_startOffset;               /* the stream start offset */
+     int64_t m_endOffset;                 /* the stream end offset */
+@@ -161,7 +162,7 @@ private:
+   std::atomic<int64_t> m_newForcedTotalTime{-1};
+   std::unique_ptr<CProcessInfo> m_processInfo;
+ 
+-  bool QueueNextFileEx(const CFileItem &file, bool fadeIn);
++  bool QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCue = false);
+   void SoftStart(bool wait = false);
+   void SoftStop(bool wait = false, bool close = true);
+   void CloseAllStreams(bool fade = true);

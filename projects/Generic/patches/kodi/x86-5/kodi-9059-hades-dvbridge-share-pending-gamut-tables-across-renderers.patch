@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:19:59 +0000
+Subject: [PATCH] [Hades][DVBridge] Share pending gamut tables across renderers
+
+Key speculative work by device and table parameters. Limit queued
+replacements, release a canceled request without waiting for generation
+and keep the worker independent of the renderer's lifetime.
+---
+ tools/dvbridge/dvbridge_render.c | 241 ++++++++++++++++++++++---------
+ 1 file changed, 176 insertions(+), 65 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 447ddb674e123969aa296faa984416088a5f63db..c3842d3331ee5c9f7b3be0481b0b34d317e96bf3 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -22,7 +22,7 @@
+ #include <GLES3/gl31.h>
+ #include <math.h>
+ #include <pthread.h>
+-#include <stdatomic.h>
++#include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+@@ -74,24 +74,24 @@ struct pass_timer {
+     bool made, open;
+ };
+ 
+-/* Hades: a gamut mapping table made ahead, on a thread of its own (gamut_ahead_start()). The job is
+- * the renderer's and its thread's (refs): its thread makes data and make_ms and lets go of it; the
+- * renderer reads them once it has joined the thread, or lets go of it without a wait (the thread
+- * then goes on alone, and the last of the two frees it). The thread reads nothing of the GPU: the
+- * format of the table is a copy (fmt). */
++/* Each GPU can have one speculative fill and one replacement. Renderers
++ * with the same request share the calculation. The worker only uses
++ * copied values, never a renderer or a GPU. An address identifies the
++ * scheduling slot, not the contents of a table. */
+ struct gamut_job {
+-    atomic_int refs;
++    struct gamut_job *next;
++    uintptr_t device;
++    unsigned readers;
++    enum { GAMUT_WAITING, GAMUT_FILLING, GAMUT_NEEDED, GAMUT_READY, GAMUT_SKIPPED } state;
+     struct pl_gamut_table table;
+     struct pl_fmt_t fmt;
+     void *data;
+-    double make_ms; /* what making it took, on its thread */
++    double make_ms;
+ };
+ 
+ struct gamut_ahead {
+-    struct gamut_job *job; /* the table asked for; NULL: none */
+-    pthread_t thread;
+-    bool joined;
+-    double asked_at; /* now_ms() when it was asked for */
++    struct gamut_job *job;
++    double asked_at;
+ };
+ 
+ /* Hades: everything that a render of render() draws from (reuse_key_of()): the GL textures of the
+@@ -342,8 +342,8 @@ struct dvbridge_renderer {
+     /* (the frames from now on are timed: dvbridge_render_sample_passes()) */
+     bool passtime_now;
+     struct pass_timer timers[PASS_TIMERS];
+-    /* Hades: the gamut mapping table of the mapping to a display, made ahead on a thread of its
+-     * own while nothing waits for it (gamut_ahead_start()): the one asked for (ahead), how
++    /* Hades: the gamut mapping table for a display, prepared on a worker shared by renderers
++     * on the same device (gamut_ahead_start()): the one asked for (ahead), how
+      * libplacebo takes it (gamut_source), the table libplacebo holds (gamut_held,
+      * gamut_held_bytes: its signature and size; 0, none or not known), how the last one it took
+      * was made (gamut_made), and whether the one made ahead was for another mapping (gamut_other).
+@@ -1109,7 +1109,7 @@ void dvbridge_renderer_destroy(struct dvbridge_renderer *r)
+ {
+     if (!r)
+         return;
+-    /* Hades: (a table being made ahead goes on alone, and frees itself) */
++    /* Release this request without waiting for the worker. */
+     gamut_ahead_forget(r);
+     dvbridge_candidate_destroy(r->pending);
+     dvbridge_destroy(r->context);
+@@ -2944,6 +2944,8 @@ bool dvbridge_render_hdr10_mapping(struct dvbridge_renderer *r,
+     /* Hades: its gamut mapping table, made ahead while nothing waits for it */
+     if (r->hdr10_mapping.enabled)
+         gamut_ahead_start(r, &r->hdr10_mapping);
++    else if (!r->low_latency)
++        gamut_ahead_forget(r);
+     return valid;
+ }
+ 
+@@ -3073,41 +3075,142 @@ static void map_to_display(struct dvbridge_renderer *r, const struct dvbridge_hd
+  * none: what else their colour has (their brightness, PQ or HLG) the gamut mapping does not read
+  * (pl_color_map_gamut_table()). Not made where libplacebo holds that table already (an earlier
+  * video of the same mapping), nor where the mapping needs none. */
+-static void gamut_job_release(struct gamut_job *job)
++/* The lock covers the list, states and references. Table generation,
++ * waiting for a result and copying it never hold the lock. A running
++ * worker owns its job even after the last renderer stops using it. */
++static pthread_mutex_t gamut_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t gamut_done = PTHREAD_COND_INITIALIZER;
++static struct gamut_job *gamut_jobs;
++
++/* Unmap a large buffer only after releasing the shared lock. */
++static void *gamut_collect_locked(struct gamut_job *job)
+ {
+-    if (atomic_fetch_sub_explicit(&job->refs, 1, memory_order_acq_rel) == 1) {
+-        free(job->data);
+-        free(job);
++    if (job->readers || job->state == GAMUT_FILLING || job->state == GAMUT_NEEDED)
++        return NULL;
++    struct gamut_job **p = &gamut_jobs;
++    while (*p != job)
++        p = &(*p)->next;
++    *p = job->next;
++    void *data = job->data;
++    free(job);
++    return data;
++}
++
++static void *gamut_drop_locked(struct gamut_ahead *a)
++{
++    struct gamut_job *job = a->job;
++    *a = (struct gamut_ahead){0};
++    --job->readers;
++    return gamut_collect_locked(job);
++}
++
++static void gamut_ahead_forget(struct dvbridge_renderer *r)
++{
++    if (r->ahead.job) {
++        pthread_mutex_lock(&gamut_lock);
++        void *data = gamut_drop_locked(&r->ahead);
++        pthread_mutex_unlock(&gamut_lock);
++        free(data);
+     }
+ }
+ 
++/* A superseded request never gets a texture-sized allocation. Only
++ * the speculative worker can pick up another pending request. */
++static struct gamut_job *gamut_fill(struct gamut_job *job, bool worker)
++{
++    const double start = now_ms();
++    void *data = malloc(job->table.bytes);
++    if (data)
++        pl_gamut_table_fill(data, &job->table);
++    const double elapsed = now_ms() - start;
++
++    pthread_mutex_lock(&gamut_lock);
++    struct gamut_job *next = worker ? gamut_jobs : NULL;
++    while (next && (next->device != job->device || next->state != GAMUT_WAITING))
++        next = next->next;
++    if (next)
++        next->state = GAMUT_FILLING;
++    job->make_ms = elapsed;
++    job->data = data;
++    job->state = data ? GAMUT_READY : GAMUT_SKIPPED;
++    void *discard = gamut_collect_locked(job);
++    pthread_cond_broadcast(&gamut_done);
++    pthread_mutex_unlock(&gamut_lock);
++    free(discard);
++    return next;
++}
++
+ static void *gamut_ahead_run(void *arg)
+ {
+     struct gamut_job *job = arg;
+-    const double start = now_ms();
+-    pl_gamut_table_fill(job->data, &job->table);
+-    job->make_ms = now_ms() - start;
+-    gamut_job_release(job);
++    while (job)
++        job = gamut_fill(job, true);
+     return NULL;
+ }
+ 
+-/* the table asked for is let go of without a wait: a thread that has not ended goes on alone, and
+- * frees what it made */
+-static void gamut_ahead_forget(struct dvbridge_renderer *r)
++static bool gamut_launch(struct gamut_job *job)
+ {
+-    struct gamut_ahead *a = &r->ahead;
+-    if (!a->job)
+-        return;
+-    if (!a->joined)
+-        pthread_detach(a->thread);
+-    gamut_job_release(a->job);
+-    *a = (struct gamut_ahead){0};
++    pthread_attr_t attr;
++    if (pthread_attr_init(&attr) != 0)
++        return false;
++    pthread_t thread;
++    const bool started = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0 &&
++                         pthread_create(&thread, &attr, gamut_ahead_run, job) == 0;
++    pthread_attr_destroy(&attr);
++    return started;
++}
++
++/* The lookup key used by the shader excludes the grid dimensions. When
++ * combining requests, check those and the format as well as the byte count. */
++static bool gamut_same(const struct gamut_job *job, const struct pl_gamut_table *table)
++{
++    return job->state != GAMUT_SKIPPED && job->table.signature == table->signature &&
++           job->table.bytes == table->bytes && job->fmt.type == table->fmt->type &&
++           job->fmt.component_depth[0] == table->fmt->component_depth[0] &&
++           pl_gamut_map_params_equal(&job->table.params, &table->params);
++}
++
++static struct gamut_job *gamut_request_locked(uintptr_t device, const struct pl_gamut_table *table)
++{
++    bool busy = false;
++    struct gamut_job *waiting = NULL;
++    for (struct gamut_job *p = gamut_jobs; p; p = p->next) {
++        if (p->device != device)
++            continue;
++        if (gamut_same(p, table)) {
++            ++p->readers;
++            return p;
++        }
++        busy |= p->state == GAMUT_FILLING;
++        if (p->state == GAMUT_WAITING)
++            waiting = p;
++    }
++    struct gamut_job *job = calloc(1, sizeof(*job));
++    if (!job)
++        return NULL;
++    job->device = device;
++    job->readers = 1;
++    job->fmt = *table->fmt;
++    job->table = *table;
++    job->table.fmt = &job->fmt;
++    job->state = busy ? GAMUT_WAITING : GAMUT_FILLING;
++    if (!busy && !gamut_launch(job)) {
++        free(job);
++        return NULL;
++    }
++    if (waiting)
++        waiting->state = GAMUT_SKIPPED;
++    job->next = gamut_jobs;
++    gamut_jobs = job;
++    return job;
+ }
+ 
+ static bool gamut_ahead_start(struct dvbridge_renderer *r, const struct dvbridge_hdr10_mapping *m)
+ {
+-    if (r->gamut_ahead_off || !m->enabled || !dvbridge_hdr10_mapping_valid(m))
++    if (r->gamut_ahead_off || !m->enabled || !dvbridge_hdr10_mapping_valid(m)) {
++        gamut_ahead_forget(r);
+         return false;
++    }
+     struct pl_color_space source = {.primaries = PL_COLOR_PRIM_BT_2020,
+                                      .transfer = PL_COLOR_TRC_PQ};
+     struct pl_color_space target;
+@@ -3115,35 +3218,23 @@ static bool gamut_ahead_start(struct dvbridge_renderer *r, const struct dvbridge
+     const bool fine = r->gamut_asked == DVBRIDGE_GAMUT_TABLE_FINE && !r->gamut_fine_failed;
+     dvbridge_display_mapping(m, fine ? GAMUT_FINE : GAMUT_STANDARD, &source, &target, &params, NULL);
+     struct pl_gamut_table table;
+-    if (!pl_color_map_gamut_table(r->gpu, &params, source, target, &table))
+-        return false;
+-    if (table.signature == r->gamut_held && table.bytes == r->gamut_held_bytes)
+-        return false;
+-    struct gamut_ahead *a = &r->ahead;
+-    if (a->job && a->job->table.signature == table.signature && a->job->table.bytes == table.bytes)
+-        return true;
+-    gamut_ahead_forget(r);
+-    struct gamut_job *job = calloc(1, sizeof(*job));
+-    void *data = job ? malloc(table.bytes) : NULL;
+-    if (!data) {
+-        free(job);
++    if (!pl_color_map_gamut_table(r->gpu, &params, source, target, &table) ||
++        (table.signature == r->gamut_held && table.bytes == r->gamut_held_bytes)) {
++        gamut_ahead_forget(r);
+         return false;
+     }
+-    atomic_init(&job->refs, 2);
+-    job->fmt = *table.fmt;
+-    job->table = table;
+-    job->table.fmt = &job->fmt;
+-    job->data = data;
+-    const double asked = now_ms();
+-    if (pthread_create(&a->thread, NULL, gamut_ahead_run, job) != 0) {
+-        free(data);
+-        free(job);
+-        return false;
++    struct gamut_ahead *a = &r->ahead;
++    void *discard = NULL;
++    pthread_mutex_lock(&gamut_lock);
++    if (!a->job || !gamut_same(a->job, &table)) {
++        if (a->job)
++            discard = gamut_drop_locked(a);
++        a->asked_at = now_ms();
++        a->job = gamut_request_locked((uintptr_t)r->gpu, &table);
+     }
+-    a->job = job;
+-    a->joined = false;
+-    a->asked_at = asked;
+-    return true;
++    pthread_mutex_unlock(&gamut_lock);
++    free(discard);
++    return a->job != NULL;
+ }
+ 
+ /* Hades: libplacebo asks for the table it needs (pl_gamut_table_source::take) */
+@@ -3155,17 +3246,35 @@ static bool gamut_take(void *priv, uint64_t signature, void *data, size_t bytes)
+     r->gamut_held_bytes = bytes;
+     r->gamut_other =
+         a->job && (a->job->table.signature != signature || a->job->table.bytes != bytes);
+-    if (!a->job || r->gamut_other)
++    if (!a->job || r->gamut_other) {
++        gamut_ahead_forget(r);
+         return false;
++    }
+     const double needed = now_ms();
+-    if (!a->joined) {
+-        pthread_join(a->thread, NULL);
+-        a->joined = true;
++    pthread_mutex_lock(&gamut_lock);
++    /* A single reader can let the shader fill its own buffer directly.
++     * For a shared request, do the work once here instead of waiting
++     * behind an unrelated fill. This reader keeps the job alive. */
++    const bool needed_here = a->job->state == GAMUT_WAITING && a->job->readers > 1;
++    if (needed_here) {
++        a->job->state = GAMUT_NEEDED;
++        pthread_mutex_unlock(&gamut_lock);
++        gamut_fill(a->job, false);
++        pthread_mutex_lock(&gamut_lock);
++    }
++    while (a->job->state == GAMUT_FILLING || a->job->state == GAMUT_NEEDED)
++        pthread_cond_wait(&gamut_done, &gamut_lock);
++    const bool ready = a->job->state == GAMUT_READY;
++    void *discard = ready ? NULL : gamut_drop_locked(a);
++    pthread_mutex_unlock(&gamut_lock);
++    if (!ready) {
++        free(discard);
++        return false;
+     }
+     const double got = now_ms();
+     memcpy(data, a->job->data, bytes);
+     r->gamut_made = (struct dvbridge_gamut_made){.serial = r->gamut_made.serial + 1,
+-                                                 .ahead = true,
++                                                 .ahead = !needed_here,
+                                                  .make_ms = a->job->make_ms,
+                                                  .lead_ms = needed - a->asked_at,
+                                                  .wait_ms = got - needed};
+@@ -5528,6 +5637,8 @@ bool dvbridge_render_set_low_latency(struct dvbridge_renderer *r,
+     /* Hades: its gamut mapping table, made ahead while nothing waits for it */
+     if (r->low_latency)
+         gamut_ahead_start(r, &r->ll_mapping);
++    else if (!r->hdr10_mapping.enabled)
++        gamut_ahead_forget(r);
+     return valid;
+ }
+ 

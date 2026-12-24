@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:17:29 +0000
+Subject: [PATCH] [Hades][AudioEngine] Release the stream message after
+ replying
+
+The reply has its own storage. Return the incoming message to the
+pool, copying its pointer data before the message can be reused.
+---
+ .../Engines/ActiveAE/ActiveAEStream.cpp           | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index cf66f9077ee48819d4c9cdfa6564c83d6f2dcdf5..d3265f9779d5f0a236ee7b79d6d4f721b2ccb7f2 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -14,6 +14,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <mutex>
+ 
+ using namespace ActiveAE;
+@@ -494,20 +495,20 @@ void CActiveAEStream::Drain(bool wait)
+   {
+     if (m_streamPort->ReceiveInMessage(&msg))
+     {
+-      if (msg->signal == CActiveAEDataProtocol::STREAMBUFFER)
++      const int signal = msg->signal;
++      if (signal == CActiveAEDataProtocol::STREAMBUFFER)
+       {
+         MsgStreamSample msgData;
+         msgData.stream = this;
+-        msgData.buffer = *((CSampleBuffer**)msg->data);
++        std::memcpy(&msgData.buffer, msg->data, sizeof(msgData.buffer));
+         msg->Reply(CActiveAEDataProtocol::STREAMSAMPLE, &msgData, sizeof(MsgStreamSample));
+         DecFreeBuffers();
+-        continue;
+       }
+-      else if (msg->signal == CActiveAEDataProtocol::STREAMDRAINED)
+-      {
+-        msg->Release();
++      // Reply queues a separate message. Return the incoming one too.
++      msg->Release();
++      if (signal == CActiveAEDataProtocol::STREAMDRAINED)
+         return;
+-      }
++      continue;
+     }
+     else if (!wait)
+       return;

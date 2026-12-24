@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:00:49 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Pack unshifted UHD 10-bit pairs by row
+
+Each planar 4K pair writes nearly 50 MB. Copy both views of a row
+before moving on. On x86-64 stream complete aligned cache lines
+and fence once before handing off the frame. Keep ordinary copies
+for unaligned planes and the established paths for other formats,
+smaller pictures and disparity adjustment.
+
+With four rotating pairs, packing took about 2.1 ms instead of
+4.0 to 4.2 ms on the test CPU. This measures packing alone.
+---
+ .../DVDCodecs/Video/MultiviewPacker.cpp       | 155 ++++++++++++++----
+ 1 file changed, 120 insertions(+), 35 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+index cb7930c5f6922e187ce73f45c87885381d1a4b46..188210bf8cbbec1112d4530bb511f652e3ed8104 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+@@ -12,10 +12,15 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ 
++#if defined(__x86_64__) && defined(__SSE2__)
++#include <emmintrin.h>
++#endif
++
+ extern "C"
+ {
+ #include <libavcodec/avcodec.h>
+@@ -94,6 +99,74 @@ AVPixelFormat PackedFormat(AVPixelFormat view)
+   return view == AV_PIX_FMT_P010LE ? AV_PIX_FMT_YUV420P10LE : view;
+ }
+ 
++#if defined(__x86_64__) && defined(__SSE2__)
++// The input can start at any address. Write only complete, aligned cache lines.
++void StreamRow(uint8_t* dst, const uint8_t* src, int bytes)
++{
++  for (int x = 0; x < bytes; x += 64)
++  {
++    const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x));
++    const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x + 16));
++    const auto c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x + 32));
++    const auto d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x + 48));
++    _mm_stream_si128(reinterpret_cast<__m128i*>(dst + x), a);
++    _mm_stream_si128(reinterpret_cast<__m128i*>(dst + x + 16), b);
++    _mm_stream_si128(reinterpret_cast<__m128i*>(dst + x + 32), c);
++    _mm_stream_si128(reinterpret_cast<__m128i*>(dst + x + 48), d);
++  }
++}
++#endif
++
++// Unshifted planar 10-bit 4:2:0. The views have equal dimensions and an even width.
++// A UHD pair occupies almost 50 MB. Finish a row before moving on and avoid bringing
++// the old contents of the output buffer into the decoder's cache just to overwrite them.
++bool CopyLargePair(AVFrame& dst, const AVFrame& left, const AVFrame& right)
++{
++  const int widths[3] = {2 * left.width, left.width, left.width};
++  // Check every plane before the first store. Never return a partially streamed buffer.
++  for (int p = 0; p < 3; ++p)
++  {
++    if (!left.data[p] || !right.data[p] || !dst.data[p] || left.linesize[p] < widths[p] ||
++        right.linesize[p] < widths[p] || dst.linesize[p] < 2 * widths[p])
++      return false;
++  }
++
++#if defined(__x86_64__) && defined(__SSE2__)
++  bool streamed = false;
++#endif
++  for (int p = 0; p < 3; ++p)
++  {
++    const int bytes = widths[p];
++    const int rows = p == 0 ? left.height : (left.height + 1) / 2;
++#if defined(__x86_64__) && defined(__SSE2__)
++    const bool aligned = reinterpret_cast<std::uintptr_t>(dst.data[p]) % 64 == 0 &&
++                         dst.linesize[p] % 64 == 0 && bytes % 64 == 0;
++    streamed |= aligned;
++#endif
++    for (ptrdiff_t y = 0; y < rows; ++y)
++    {
++      uint8_t* out = dst.data[p] + y * dst.linesize[p];
++      const uint8_t* l = left.data[p] + y * left.linesize[p];
++      const uint8_t* r = right.data[p] + y * right.linesize[p];
++#if defined(__x86_64__) && defined(__SSE2__)
++      if (aligned)
++      {
++        StreamRow(out, l, bytes);
++        StreamRow(out + bytes, r, bytes);
++        continue;
++      }
++#endif
++      std::memcpy(out, l, bytes);
++      std::memcpy(out + bytes, r, bytes);
++    }
++  }
++#if defined(__x86_64__) && defined(__SSE2__)
++  if (streamed)
++    _mm_sfence(); // publish all three planes together, before handing the frame to another thread
++#endif
++  return true;
++}
++
+ //! The value of a picture with nothing in it (black, no colour, opaque) for one component, in
+ //! its bits and at its place
+ uint32_t Empty(const AVPixFmtDescriptor& desc, int component, bool fullRange)
+@@ -350,49 +423,61 @@ bool CMultiviewPacker::Pack(const AVFrame* base, const AVFrame* other)
+   // (KODI::MULTIVIEW::LeftEyeShift()), in whole chroma samples
+   const int leftShift = LeftEyeShift(m_disparity, base->width, 1 << desc->log2_chroma_w);
+   const bool fullRange = base->color_range == AVCOL_RANGE_JPEG;
+-  for (int half = 0; half < 2; ++half)
++  if (format == AV_PIX_FMT_YUV420P10LE && leftShift == 0 && base->width >= 3840 &&
++      base->height >= 2160)
++  {
++    if (!CopyLargePair(*m_packed, *halves[0], *halves[1]))
++    {
++      av_frame_unref(m_packed);
++      return false;
++    }
++  }
++  else
+   {
+-    const AVFrame* view = halves[half];
+-    const int shift = half == 0 ? leftShift : -leftShift;
+-    if (packedFormat != format)
++    for (int half = 0; half < 2; ++half)
+     {
+-      // P010 into planar 10 bits: the right half starts at the width of a view in each plane
+-      uint8_t* data[3] = {};
+-      int linesize[3] = {};
+-      for (int plane = 0; plane < 3; ++plane)
++      const AVFrame* view = halves[half];
++      const int shift = half == 0 ? leftShift : -leftShift;
++      if (packedFormat != format)
+       {
+-        const int bytes = av_image_get_linesize(packedFormat, base->width, plane);
+-        if (bytes <= 0 || m_packed->linesize[plane] < 2 * bytes ||
+-            !view->data[plane < 2 ? plane : 1])
++        // P010 into planar 10 bits: the right half starts at the width of a view in each plane
++        uint8_t* data[3] = {};
++        int linesize[3] = {};
++        for (int plane = 0; plane < 3; ++plane)
+         {
+-          av_frame_unref(m_packed);
+-          return false;
++          const int bytes = av_image_get_linesize(packedFormat, base->width, plane);
++          if (bytes <= 0 || m_packed->linesize[plane] < 2 * bytes ||
++              !view->data[plane < 2 ? plane : 1])
++          {
++            av_frame_unref(m_packed);
++            return false;
++          }
++          data[plane] = m_packed->data[plane] + half * bytes;
++          linesize[plane] = m_packed->linesize[plane];
+         }
+-        data[plane] = m_packed->data[plane] + half * bytes;
+-        linesize[plane] = m_packed->linesize[plane];
+-      }
+-      CopyP010(data, linesize, view, base->width, base->height, shift, fullRange);
+-      continue;
+-    }
+-    for (int plane = 0; plane < 4; ++plane)
+-    {
+-      if (!m_packed->data[plane])
++        CopyP010(data, linesize, view, base->width, base->height, shift, fullRange);
+         continue;
+-      // what a row of one view takes in this plane, which is where the right half starts
+-      const int bytes = av_image_get_linesize(format, base->width, plane);
+-      if (bytes <= 0 || !view->data[plane] || view->linesize[plane] < bytes ||
+-          m_packed->linesize[plane] < 2 * bytes)
++      }
++      for (int plane = 0; plane < 4; ++plane)
+       {
+-        av_frame_unref(m_packed);
+-        return false;
++        if (!m_packed->data[plane])
++          continue;
++        // what a row of one view takes in this plane, which is where the right half starts
++        const int bytes = av_image_get_linesize(format, base->width, plane);
++        if (bytes <= 0 || !view->data[plane] || view->linesize[plane] < bytes ||
++            m_packed->linesize[plane] < 2 * bytes)
++        {
++          av_frame_unref(m_packed);
++          return false;
++        }
++        // the positions of a row of this plane, and how far the view goes in them
++        const bool chroma = plane > 0 && plane < 3 && !(desc->flags & AV_PIX_FMT_FLAG_RGB);
++        const int positions = chroma ? AV_CEIL_RSHIFT(base->width, desc->log2_chroma_w) : base->width;
++        const int rows = chroma ? AV_CEIL_RSHIFT(base->height, desc->log2_chroma_h) : base->height;
++        CopyPlane(*desc, plane, fullRange, m_packed->data[plane] + half * bytes,
++                  m_packed->linesize[plane], view->data[plane], view->linesize[plane], bytes,
++                  positions, rows, chroma ? shift >> desc->log2_chroma_w : shift);
+       }
+-      // the positions of a row of this plane, and how far the view goes in them
+-      const bool chroma = plane > 0 && plane < 3 && !(desc->flags & AV_PIX_FMT_FLAG_RGB);
+-      const int positions = chroma ? AV_CEIL_RSHIFT(base->width, desc->log2_chroma_w) : base->width;
+-      const int rows = chroma ? AV_CEIL_RSHIFT(base->height, desc->log2_chroma_h) : base->height;
+-      CopyPlane(*desc, plane, fullRange, m_packed->data[plane] + half * bytes,
+-                m_packed->linesize[plane], view->data[plane], view->linesize[plane], bytes,
+-                positions, rows, chroma ? shift >> desc->log2_chroma_w : shift);
+     }
+   }
+ 

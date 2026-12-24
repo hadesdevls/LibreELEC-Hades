@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:39:37 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Count late pictures unused by the
+ renderer
+
+A late picture can be kept for blending with the next one. GLES
+and DRM PRIME draw only the new picture, so a single skipped
+picture could leave the playback counter at zero.
+
+Count the unused input once when choosing a picture. Keep the
+same buffers, clock, startup accounting and GL blending. Publish
+the count atomically to the video thread.
+---
+ .../VideoRenderers/HwDecRender/RendererDRMPRIME.cpp        | 1 +
+ .../VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp    | 1 +
+ .../cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp | 1 +
+ xbmc/cores/VideoPlayer/VideoRenderers/RenderInfo.h         | 3 +++
+ xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp    | 7 ++++++-
+ xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h      | 6 ++++--
+ 6 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+index 2f0f88f99233a4cc03ec5594eb91b7f61a400ab4..b584a5d0e3fc9aa99f81e11a50d1d4544757238f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -234,6 +234,7 @@ CRenderInfo CRendererDRMPRIME::GetRenderInfo()
+ {
+   CRenderInfo info;
+   info.max_buffer_size = NUM_BUFFERS;
++  info.ignoresPastPicture = true;
+   return info;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+index e50faec4d4657a80b529e07f8dc3092d10d70f78..b95572eccfc004591ae3ca64d700ab91d9359d83 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+@@ -329,6 +329,7 @@ CRenderInfo CRendererDRMPRIMEGLES::GetRenderInfo()
+ {
+   CRenderInfo info;
+   info.max_buffer_size = NUM_BUFFERS;
++  info.ignoresPastPicture = true;
+   return info;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 98b56a4b183c58780822b0922909abee5cde600e..121a99cc335c75375203853c6f278990e1027724 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -4736,6 +4736,7 @@ CRenderInfo CLinuxRendererGLES::GetRenderInfo()
+ {
+   CRenderInfo info;
+   info.max_buffer_size = NUM_BUFFERS;
++  info.ignoresPastPicture = true;
+ #ifdef HAVE_DVBRIDGE
+   info.scene_mapped = m_sceneMapped;
+ #endif
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderInfo.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderInfo.h
+index 6715bddd288506c43f4997d41dde31eab21e192f..b42beccf2e6cb187b10c02b6df00faeefbc16362 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderInfo.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderInfo.h
+@@ -28,6 +28,7 @@ struct CRenderInfo
+     max_buffer_size = 0;
+     opaque_pointer = nullptr;
+     scene_mapped = false;
++    ignoresPastPicture = false;
+     m_deintMethods.clear();
+     formats.clear();
+   }
+@@ -40,4 +41,6 @@ struct CRenderInfo
+   // Hades: the renderer maps the video by its scene, measured on the pictures queued for the display
+   // (SceneAhead.h)
+   bool scene_mapped;
++  //! RenderUpdate uses only its first index. A late picture kept for the second is never drawn.
++  bool ignoresPastPicture;
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 1c9fcecec361298360358438b2d328364ed88b21..825072d7982e9af3a243fb09781267b0dfc28c23 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -290,6 +290,7 @@ bool CRenderManager::Configure()
+   if (result)
+   {
+     CRenderInfo info = m_pRenderer->GetRenderInfo();
++    m_ignoresPastPicture = info.ignoresPastPicture;
+     int renderbuffers = info.max_buffer_size;
+     // (Hades: with the pictures that the decoder keeps for HDR10 measured further ahead, where the
+     // video is mapped by its scene; as Kodi sizes it otherwise, SceneAhead.h)
+@@ -2239,8 +2240,12 @@ void CRenderManager::PrepareNextRender()
+     while (m_queued.front() != idx)
+     {
+       if (m_presentsourcePast >= 0)
+-      {
+         m_discard.push_back(m_presentsourcePast);
++
++      // GL can blend the last late picture with the one chosen. GLES and DRM PRIME
++      // only draw the one chosen. Keep the buffer lifetime and count each omission here.
++      if (m_presentsourcePast >= 0 || m_ignoresPastPicture)
++      {
+         // (Hades: before the first picture of the video is shown, a picture left out is one that
+         // came due while the output was not showing frames yet, counted apart: StartSkips.h)
+         if (!m_startSkips.Skipped())
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index ce0cca9a30b0adb5dddf48b15522cbf5cd9fefa4..f051597b9ab0ad4e5d68b0643a5d3d15453f09c8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -162,7 +162,7 @@ public:
+ 
+   //! the pictures skipped while the video plays (Hades: not those left out before its first one was
+   //! shown, m_startSkips)
+-  int GetSkippedFrames()  { return m_QueueSkip; }
++  int GetSkippedFrames() const { return m_QueueSkip.load(std::memory_order_relaxed); }
+ 
+   //! progressive: the stream is progressive (CDVDStreamInfo::progressive) and no picture of it
+   //! was marked as interlaced; a change re-chooses the display mode, as a change of fps does
+@@ -372,7 +372,9 @@ protected:
+   std::string m_lipSyncTold;
+ 
+   int m_QueueSize = 2;
+-  int m_QueueSkip = 0;
++  bool m_ignoresPastPicture = false;
++  //! Written by the render thread, read by the video thread for player information.
++  std::atomic<int> m_QueueSkip{0};
+   //! Hades: the pictures left out before the first one of the video was shown (StartSkips.h): the
+   //! clock runs from the first picture ready, and the output may show its first frame some
+   //! refreshes later (a change of mode, the renderer set up for it); not counted in m_QueueSkip

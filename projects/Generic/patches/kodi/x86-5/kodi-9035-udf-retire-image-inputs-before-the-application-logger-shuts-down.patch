@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 05:58:58 +0000
+Subject: [PATCH] [UDF] Retire image inputs before the application logger shuts
+ down
+
+A retained network volume can outlive the logger it uses on close.
+Stop admitting mounts and retire both idle and open inputs before
+tearing down application services. Let in-flight opens and releases
+finish without holding the mount lock across file operations.
+
+Readers can keep their volume handles. Their final release no longer
+reopens or logs the retired input.
+
+Fixes: d124a5f95a18 ("filesystem: keep a network image's UDF volume a minute, read in pieces")
+---
+ xbmc/application/AppEnvironment.cpp | 10 ++++
+ xbmc/filesystem/UDFBlockInput.cpp   | 14 +++++
+ xbmc/filesystem/UDFBlockInput.h     |  3 +
+ xbmc/filesystem/UDFContext.cpp      | 91 +++++++++++++++++++++++------
+ xbmc/filesystem/UDFContext.h        |  6 ++
+ 5 files changed, 107 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/application/AppEnvironment.cpp b/xbmc/application/AppEnvironment.cpp
+index c5020fa154202166bd37c16f2433938c4add4347..0a1792a275bc5a28dc7ffaf7a6dfaf0da095a9be 100644
+--- a/xbmc/application/AppEnvironment.cpp
++++ b/xbmc/application/AppEnvironment.cpp
+@@ -13,10 +13,17 @@
+ #include "settings/SettingsComponent.h"
+ #include "utils/log.h"
+ 
++#if defined(HAS_UDFREAD)
++#include "filesystem/UDFContext.h"
++#endif
++
+ void CAppEnvironment::SetUp(const std::shared_ptr<CAppParams>& appParams)
+ {
+   CServiceBroker::RegisterAppParams(appParams);
+   CServiceBroker::CreateLogging();
++#if defined(HAS_UDFREAD)
++  XFILE::CUDFContext::Start();
++#endif
+   CServiceBroker::RegisterResourcesComponent(std::make_unique<CResourcesComponent>());
+ 
+   const auto settingsComponent = std::make_shared<CSettingsComponent>();
+@@ -26,6 +33,9 @@ void CAppEnvironment::SetUp(const std::shared_ptr<CAppParams>& appParams)
+ 
+ void CAppEnvironment::TearDown()
+ {
++#if defined(HAS_UDFREAD)
++  XFILE::CUDFContext::Shutdown();
++#endif
+   CServiceBroker::GetLogging().UnregisterFromSettings();
+   CServiceBroker::GetSettingsComponent()->Deinitialize();
+   CServiceBroker::UnregisterSettingsComponent();
+diff --git a/xbmc/filesystem/UDFBlockInput.cpp b/xbmc/filesystem/UDFBlockInput.cpp
+index 5a8df53f9d6784634daf6c72d60e535183f21acd..9406c1eeb2882300c7de38042cf9d2830252a58a 100644
+--- a/xbmc/filesystem/UDFBlockInput.cpp
++++ b/xbmc/filesystem/UDFBlockInput.cpp
+@@ -25,9 +25,13 @@ int CUDFBlockInput::Close(udfread_block_input* bi)
+   auto m_bi = reinterpret_cast<UDF_BI*>(bi);
+ 
+   std::unique_lock lock(m_bi->lock);
++  if (!m_bi->fp)
++    return 0;
++
+   if (m_bi->open)
+     m_bi->fp->Close();
+   m_bi->open = false;
++  m_bi->fp.reset();
+ 
+   // Hades: what the pieces kept did for this mount of the volume (ReadThroughPieces())
+   if (!m_bi->pieces.empty() && m_bi->reads > 0)
+@@ -126,6 +130,9 @@ int CUDFBlockInput::Read(
+   auto m_bi = reinterpret_cast<UDF_BI*>(bi);
+   std::unique_lock lock(m_bi->lock);
+ 
++  if (!m_bi->fp)
++    return -1;
++
+   int64_t pos = static_cast<int64_t>(lba) * UDF_BLOCK_SIZE;
+   ssize_t size = blocks * UDF_BLOCK_SIZE;
+ 
+@@ -183,6 +190,13 @@ udfread_block_input* CUDFBlockInput::GetBlockInput(const std::string& file)
+   return nullptr;
+ }
+ 
++void CUDFBlockInput::Shutdown()
++{
++  // A late libudfread close sees an empty file pointer and does nothing.
++  if (m_bi)
++    Close(&m_bi->bi);
++}
++
+ void CUDFBlockInput::Suspend()
+ {
+   if (!m_bi)
+diff --git a/xbmc/filesystem/UDFBlockInput.h b/xbmc/filesystem/UDFBlockInput.h
+index adde33c2e3760b00dc829e819fe3ca9afa30cb3d..a80301c0eba219c516a1e4aa94df1a1a8b84a972 100644
+--- a/xbmc/filesystem/UDFBlockInput.h
++++ b/xbmc/filesystem/UDFBlockInput.h
+@@ -38,6 +38,9 @@ public:
+    */
+   void Suspend();
+ 
++  //! Finish reads and close the image permanently, even if a file still holds the volume.
++  void Shutdown();
++
+   /*!
+    * \brief Hades: an image that is not on a local disk is read in pieces of this size, and the
+    *        last PIECES_KEPT of them are kept (1 MiB): a read of fewer bytes is answered from them.
+diff --git a/xbmc/filesystem/UDFContext.cpp b/xbmc/filesystem/UDFContext.cpp
+index 5e8456f3985f8d20af215d8b428bf1f7620aa96e..d25f77fdef52309bc8b9c9b604303f6cc4bee379 100644
+--- a/xbmc/filesystem/UDFContext.cpp
++++ b/xbmc/filesystem/UDFContext.cpp
+@@ -15,8 +15,10 @@
+ #include "utils/log.h"
+ 
+ #include <chrono>
++#include <condition_variable>
+ #include <map>
+ #include <mutex>
++#include <vector>
+ 
+ #include <udfread/udfread.h>
+ 
+@@ -25,6 +27,10 @@ using namespace XFILE;
+ namespace
+ {
+ CCriticalSection g_mountLock;
++bool g_accepting{false};
++// Include opens in progress and last releases whose weak pointers have already expired.
++size_t g_volumes{0};
++std::condition_variable_any g_drained;
+ 
+ //! Volumes currently mounted, so that concurrent readers of one image share a single mount
+ std::map<std::string, std::weak_ptr<CUDFContext>, std::less<>> g_mounts;
+@@ -40,14 +46,58 @@ std::map<std::string, std::weak_ptr<CUDFContext>, std::less<>> g_mounts;
+ constexpr auto KEEP_IDLE = std::chrono::seconds(60);
+ 
+ std::unique_ptr<CUDFContext> g_idle;
+-std::string g_idleImage;
+ std::chrono::steady_clock::time_point g_idleSince;
+ } // namespace
+ 
++void CUDFContext::Start()
++{
++  std::unique_lock lock(g_mountLock);
++  g_accepting = true;
++}
++
++void CUDFContext::Shutdown()
++{
++  std::unique_ptr<CUDFContext> idle;
++  std::vector<std::shared_ptr<CUDFContext>> readers;
++  {
++    std::unique_lock lock(g_mountLock);
++    g_accepting = false;
++    idle = std::move(g_idle);
++    for (auto& [image, volume] : g_mounts)
++    {
++      if (auto context = volume.lock())
++        readers.emplace_back(std::move(context));
++    }
++    g_mounts.clear();
++  }
++
++  // No global lock across file operations. A file can outlive the application.
++  // Keep its handle valid for libudfread to release, but retire its input now.
++  idle.reset();
++  for (const auto& context : readers)
++  {
++    context->m_blockInput.Shutdown();
++    context->m_detached = true;
++  }
++
++  // Only transient opens and releases can still be using application services.
++  // Do not wait for the owners of the files above to release their handles.
++  std::unique_lock lock(g_mountLock);
++  g_volumes -= readers.size();
++  g_drained.wait(lock, [] { return g_volumes == 0; });
++}
++
+ CUDFContext::~CUDFContext()
+ {
+   if (m_udf)
+     udfread_close(m_udf); // Closes the block input too
++
++  if (!m_detached)
++  {
++    std::unique_lock lock(g_mountLock);
++    if (--g_volumes == 0 && !g_accepting)
++      g_drained.notify_all();
++  }
+ }
+ 
+ bool CUDFContext::Mount(const std::string& image)
+@@ -80,28 +130,30 @@ void CUDFContext::Release(CUDFContext* context)
+   // Hades: (KEEP_IDLE) only the volume of an image that is not on a local disk is kept, with its
+   // image closed; the one kept before goes. The images are closed outside the lock (closing one
+   // over the network stops its cache).
+-  if (!context->m_keepIdle)
+-  {
+-    delete context;
++  std::unique_ptr<CUDFContext> volume{context};
++  if (context->m_detached || !context->m_keepIdle)
+     return;
+-  }
++
+   context->m_blockInput.Suspend();
+-  std::unique_ptr<CUDFContext> previous;
+-  {
+-    std::unique_lock lock(g_mountLock);
+-    previous = std::move(g_idle);
+-    g_idle.reset(context);
+-    g_idleImage = context->m_image;
+-    g_idleSince = std::chrono::steady_clock::now();
+-  }
++  std::unique_lock lock(g_mountLock);
++  if (!g_accepting)
++    return;
++
+   CLog::LogF(LOGDEBUG, "UDF volume of {} kept for {} s, its image closed",
+              CURL::GetRedacted(context->m_image), KEEP_IDLE.count());
++  g_idleSince = std::chrono::steady_clock::now();
++  g_idle.swap(volume); // Drop the previous volume after unlocking. Do not use context again.
+ }
+ 
+ std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
+ {
++  std::unique_ptr<CUDFContext> mounted;
++  std::unique_ptr<CUDFContext> expired;
+   {
+     std::unique_lock lock(g_mountLock);
++    if (!g_accepting)
++      return nullptr;
++
+     if (const auto it{g_mounts.find(image)}; it != g_mounts.end())
+     {
+       if (std::shared_ptr<CUDFContext> context{it->second.lock()}; context)
+@@ -113,8 +165,8 @@ std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
+     // Hades: the volume kept after its last reader, taken again (KEEP_IDLE); one that is too old,
+     // or of another image, goes
+     if (g_idle && std::chrono::steady_clock::now() - g_idleSince > KEEP_IDLE)
+-      g_idle.reset();
+-    if (g_idle && g_idleImage == image)
++      expired = std::move(g_idle);
++    if (g_idle && g_idle->m_image == image)
+     {
+       std::shared_ptr<CUDFContext> context{g_idle.release(), &CUDFContext::Release};
+       context->m_reuses++;
+@@ -127,12 +179,14 @@ std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
+       g_mounts[image] = context;
+       return context;
+     }
++
++    mounted.reset(new CUDFContext());
++    ++g_volumes;
+   }
++  expired.reset();
+ 
+   // Mounting reads the volume, which over a network takes long enough to hold up the mounts of
+   // other images, so it is done without the lock.
+-  // Cannot use make_shared as the constructor is private
+-  std::unique_ptr<CUDFContext> mounted{new CUDFContext()};
+   if (!mounted->Mount(image))
+     return nullptr;
+   mounted->m_image = image;
+@@ -140,6 +194,9 @@ std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
+ 
+   std::unique_lock lock(g_mountLock);
+ 
++  if (!g_accepting)
++    return nullptr;
++
+   // One mounted meanwhile is shared, and this one let go of (after the lock, as it is declared
+   // before it)
+   if (const auto it{g_mounts.find(image)}; it != g_mounts.end())
+diff --git a/xbmc/filesystem/UDFContext.h b/xbmc/filesystem/UDFContext.h
+index 1fd489084ed3ddc61bdd4469292074673e5dcf82..bdd075d6570ec684fb224d5a51e3f5ec5118b219 100644
+--- a/xbmc/filesystem/UDFContext.h
++++ b/xbmc/filesystem/UDFContext.h
+@@ -34,6 +34,11 @@ namespace XFILE
+ class CUDFContext
+ {
+ public:
++  //! Admit mounts for this application session.
++  static void Start();
++  //! Stop new mounts and finish all input and logging before application services go away.
++  static void Shutdown();
++
+   ~CUDFContext();
+   CUDFContext(const CUDFContext&) = delete;
+   CUDFContext& operator=(const CUDFContext&) = delete;
+@@ -67,6 +72,7 @@ private:
+   //! Hades: the image, and whether its volume is kept after its last holder (Release())
+   std::string m_image;
+   bool m_keepIdle{false};
++  bool m_detached{false};
+   unsigned int m_reuses{0};
+ };
+ 

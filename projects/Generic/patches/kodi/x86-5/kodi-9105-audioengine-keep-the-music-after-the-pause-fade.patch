@@ -1,0 +1,339 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:26:20 +0000
+Subject: [PATCH] [AudioEngine] Keep the music after the pause fade
+
+When the 80 ms fade ends partway into a period, the mixer keeps
+consuming samples at zero gain. A 50 ms period skipped 960 frames at
+48 kHz. The device had already played the fade correctly.
+
+Mark a music pause explicitly. For PCM without a video clock, split
+the last period at the end of the ramp and leave the rest on the
+stream's normal queue. Compute the gain from the remaining frames
+so rounding does not accumulate at high rates. Arm the fade-in before
+resuming the stream.
+
+Keep stop and crossfade requests distinct. Leave simultaneous mixes,
+drain, transcoding and passthrough on their existing buffer boundaries.
+
+Fixes: 7cceadec6c40 ("[AudioEngine] ActiveAE: the music player's pause plays out its fade-out")
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 88 ++++++++++++++++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  5 +-
+ .../Engines/ActiveAE/ActiveAEStream.cpp       | 19 +++-
+ .../Engines/ActiveAE/ActiveAEStream.h         |  4 +
+ xbmc/cores/AudioEngine/Interfaces/AEStream.h  |  3 +
+ xbmc/cores/AudioEngine/Utils/PcmPause.h       |  5 +-
+ xbmc/cores/paplayer/PAPlayer.cpp              | 10 ++-
+ 7 files changed, 122 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index c952d52df4d2c06d3a1d33f3637c9a7b395e22e3..58d6c140368c6a5ae0a70932ae3f78d2c91148fe 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -734,6 +734,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           fade->stream->m_fadingTarget = fade->target;
+           fade->stream->m_fadingTime = fade->millis;
+           fade->stream->m_fadingSamples = -1;
++          fade->stream->m_fadeToPause = fade->pause && !fade->stream->m_pClock;
+           return;
+         case CActiveAEControlProtocol::STOPSOUND:
+           SStopSound(SoundFromMessage(*msg));
+@@ -2227,6 +2228,7 @@ void CActiveAE::PauseWithOutput(CActiveAEStream* stream)
+     if (m_mode == MODE_RAW && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
+       m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::PLACEWAIT);
+   }
++  stream->m_fadeToPause = false;
+   stream->m_paused = true;
+ }
+ 
+@@ -2240,6 +2242,7 @@ void CActiveAE::ResumeWithOutput(CActiveAEStream* stream)
+ void CActiveAE::PauseWithoutOutput(CActiveAEStream* stream)
+ {
+   // (nothing of it is in the sink. One held at an earlier pause stays held.)
++  stream->m_fadeToPause = false;
+   stream->m_paused = true;
+ }
+ 
+@@ -2301,6 +2304,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+     stream->m_processingBuffers->Flush();
+   stream->m_streamPort->Purge();
+   stream->m_bufferedTime = 0.0;
++  stream->m_fadeToPause = false;
+   stream->m_paused = false;
+   stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+   stream->m_syncError.Flush();
+@@ -3508,6 +3512,71 @@ void CActiveAE::UnconfigureSink()
+ }
+ 
+ 
++// A music pause fades the stream before asking the engine to pause.
++// Keep the next source frame in the normal output queue, where a seek,
++// a new device or closing the stream will also release it.
++bool CActiveAE::LimitPauseFade(CActiveAEStream* stream)
++{
++  if (m_mode != MODE_PCM || stream->m_drain)
++    return true;
++
++  // Do not consume a second packet at zero gain while the player
++  // waits for the fade to end and sends the pause request.
++  if (stream->m_fadingSamples == 0)
++    return false;
++
++  auto& queue = stream->m_processingBuffers->m_outputSamples;
++  CSampleBuffer* current = queue.front();
++  CSoundPacket& packet = *current->pkt;
++  const int frames = stream->m_fadingSamples < 0
++                         ? static_cast<int>(m_internalFormat.m_sampleRate *
++                                            static_cast<float>(stream->m_fadingTime) / 1000.0f)
++                         : stream->m_fadingSamples;
++  if (frames <= 0 || frames >= packet.nb_samples)
++    return true;
++
++  // Simultaneously mixed streams must advance by the same amount.
++  // Prebuffered songs are paused and do not participate in the mix.
++  if (m_streams.size() > 1 && std::ranges::any_of(m_streams, [stream](const auto* other)
++                                                 { return other != stream && !other->m_paused; }))
++    return true;
++
++  // The sync pool already uses the internal format. Only the packet
++  // crossing the end of a pause fade needs a copy.
++  if (!m_silenceBuffers)
++    return true;
++  CSampleBuffer* tail = m_silenceBuffers->GetFreeBuffer();
++  if (!tail)
++    return false;
++
++  const int count = packet.nb_samples - frames;
++  if (tail->pkt->max_nb_samples < count || tail->pkt->planes != packet.planes ||
++      tail->pkt->config.channels != packet.config.channels ||
++      tail->pkt->config.sample_rate != packet.config.sample_rate ||
++      tail->pkt->bytes_per_sample != packet.bytes_per_sample)
++  {
++    tail->Return();
++    return true;
++  }
++
++  const int stride = packet.bytes_per_sample * packet.config.channels / packet.planes;
++  tail->pkt->nb_samples = count;
++  for (int plane = 0; plane < packet.planes; ++plane)
++    std::memcpy(tail->pkt->data[plane], packet.data[plane] + frames * stride,
++                tail->pkt->nb_samples * stride);
++  tail->centerMixLevel = current->centerMixLevel;
++  tail->surroundMixLevel = current->surroundMixLevel;
++  tail->timestamp = current->timestamp;
++  if (tail->timestamp)
++    *tail->timestamp += static_cast<double>(frames - current->pkt_start_offset) * 1000.0 /
++                        packet.config.sample_rate;
++  tail->pkt_start_offset = 0;
++  packet.nb_samples = frames;
++  queue.front() = tail;
++  queue.push_front(current);
++  return true;
++}
++
+ bool CActiveAE::RunStages()
+ {
+   bool busy = false;
+@@ -3731,6 +3800,8 @@ bool CActiveAE::RunStages()
+           if ((*it)->m_rawSilenceWait)
+             continue;
+ 
++          if ((*it)->m_fadeToPause && !LimitPauseFade(*it))
++            continue;
+           (*it)->m_started = true;
+ 
+           if (!out)
+@@ -3779,8 +3850,11 @@ bool CActiveAE::RunStages()
+             {
+               if ((*it)->m_fadingSamples > 0)
+               {
+-                (*it)->m_volume += fadingStep;
+                 (*it)->m_fadingSamples--;
++                if ((*it)->m_fadeToPause)
++                  (*it)->m_volume = -fadingStep * (*it)->m_fadingSamples;
++                else
++                  (*it)->m_volume += fadingStep;
+ 
+                 if ((*it)->m_fadingSamples == 0)
+                 {
+@@ -3846,8 +3920,11 @@ bool CActiveAE::RunStages()
+             {
+               if ((*it)->m_fadingSamples > 0)
+               {
+-                (*it)->m_volume += fadingStep;
+                 (*it)->m_fadingSamples--;
++                if ((*it)->m_fadeToPause)
++                  (*it)->m_volume = -fadingStep * (*it)->m_fadingSamples;
++                else
++                  (*it)->m_volume += fadingStep;
+ 
+                 if ((*it)->m_fadingSamples == 0)
+                 {
+@@ -7155,13 +7232,18 @@ void CActiveAE::SetStreamFFmpegInfo(CActiveAEStream *stream, int profile, enum A
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::STREAMFFMPEGINFO, &msg, sizeof(MsgStreamFFmpegInfo));
+ }
+ 
+-void CActiveAE::SetStreamFade(CActiveAEStream *stream, float from, float target, unsigned int millis)
++void CActiveAE::SetStreamFade(CActiveAEStream* stream,
++                              float from,
++                              float target,
++                              unsigned int millis,
++                              bool pause)
+ {
+   MsgStreamFade msg;
+   msg.stream = stream;
+   msg.from = from;
+   msg.target = target;
+   msg.millis = millis;
++  msg.pause = pause;
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::STREAMFADE,
+                                      &msg, sizeof(MsgStreamFade));
+ }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index be66073fc42c20983a5255739d714af713207880..ded420889b513b13800f31b450e98b8fd80cf267 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -200,6 +200,7 @@ struct MsgStreamFade
+   float from;
+   float target;
+   unsigned int millis;
++  bool pause;
+ };
+ 
+ struct MsgStreamFFmpegInfo
+@@ -387,7 +388,8 @@ protected:
+   void SetStreamResampleRatio(CActiveAEStream *stream, double ratio);
+   void SetStreamResampleMode(CActiveAEStream *stream, int mode);
+   void SetStreamFFmpegInfo(CActiveAEStream *stream, int profile, enum AVMatrixEncoding matrix_encoding, enum AVAudioServiceType audio_service_type);
+-  void SetStreamFade(CActiveAEStream *stream, float from, float target, unsigned int millis);
++  void SetStreamFade(CActiveAEStream* stream, float from, float target, unsigned int millis,
++                     bool pause);
+ 
+ protected:
+   void Process() override;
+@@ -499,6 +501,7 @@ protected:
+   void TakeStreamSample(const MsgStreamSample& msg);
+   void SFlushStream(CActiveAEStream *stream);
+   //! Hades: a pause or a resume of a stream, with an output that is configured or without one
++  bool LimitPauseFade(CActiveAEStream* stream);
+   void PauseWithOutput(CActiveAEStream* stream);
+   void ResumeWithOutput(CActiveAEStream* stream);
+   void PauseWithoutOutput(CActiveAEStream* stream);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index d3265f9779d5f0a236ee7b79d6d4f721b2ccb7f2..2e5ba4858f3110faf8b46a5d283dcea0723e2d66 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -613,11 +613,24 @@ void CActiveAEStream::SetFFmpegInfo(int profile, enum AVMatrixEncoding matrix_en
+ 
+ void CActiveAEStream::FadeVolume(float from, float target, unsigned int time)
+ {
+-  if (time == 0 || (m_format.m_dataFormat == AE_FMT_RAW))
++  StartFade(from, target, time, false);
++}
++
++void CActiveAEStream::FadeOutForPause(unsigned int time)
++{
++  StartFade(1.0f, 0.0f, time, true);
++}
++
++void CActiveAEStream::StartFade(float from, float target, unsigned int time, bool pause)
++{
++  if (time == 0 || m_format.m_dataFormat == AE_FMT_RAW)
+     return;
+ 
+-  m_streamFading = true;
+-  m_activeAE->SetStreamFade(this, from, target, time);
++  {
++    std::unique_lock lock(m_streamLock);
++    m_streamFading = true;
++  }
++  m_activeAE->SetStreamFade(this, from, target, time, pause);
+ }
+ 
+ bool CActiveAEStream::IsFading()
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index e20b6ab14ec0f0e04599d51d2c0da304d6599235..2e6dd4391302c9123ea2a970b616c69af7735b0e 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -295,11 +295,14 @@ public:
+   void RegisterAudioCallback(IAudioCallback* pCallback) override;
+   void UnRegisterAudioCallback() override;
+   void FadeVolume(float from, float to, unsigned int time) override;
++  void FadeOutForPause(unsigned int time) override;
+   bool IsFading() override;
+   void RegisterSlave(IAEStream *stream) override;
+ 
+ protected:
+ 
++  void StartFade(float from, float target, unsigned int time, bool pause);
++
+   CActiveAE *m_activeAE;
+   unsigned int m_id;
+   AEAudioFormat m_format;
+@@ -345,6 +348,7 @@ protected:
+   float m_amplify;
+   float m_bufferedTime;
+   int m_fadingSamples;
++  bool m_fadeToPause{false};
+   float m_fadingBase;
+   float m_fadingTarget;
+   int m_fadingTime;
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AEStream.h b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+index 92d85801157fe21d9c8ad18e688104dd1d15a6ca..d6d193b13de982d158ce5df2efa1ef8af31e99c9 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AEStream.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+@@ -274,5 +274,8 @@ public:
+    * Slave a stream to resume when this stream has drained
+    */
+   virtual void RegisterSlave(IAEStream *stream) = 0;
++
++  //! Fade before a music pause. The next frame after the ramp belongs to the resume.
++  virtual void FadeOutForPause(unsigned int time) { FadeVolume(1.0f, 0.0f, time); }
+ };
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/PcmPause.h b/xbmc/cores/AudioEngine/Utils/PcmPause.h
+index 298ca38d008d9464d77215cc1515f8ac1b9e9fa3..a1f1c14259579c06a07f554d6e6c93ec214340bc 100644
+--- a/xbmc/cores/AudioEngine/Utils/PcmPause.h
++++ b/xbmc/cores/AudioEngine/Utils/PcmPause.h
+@@ -44,9 +44,8 @@
+ // One that faded itself out is not flushed either (PlaysOutAtPause(), CActiveAE::
+ // PlaysOutPcmStream()). The flush threw away what the engine had mixed of it and the device had
+ // not played, the fade-out with it: the sound stopped at once, and the resume went on from what
+-// the stream still had, past all that was never heard. Now what was mixed plays out, the fade and
+-// then the silence of the mix, and the resume goes on from the stream: what is lost is what the
+-// engine mixed of it at no volume after the fade, less than a period of the output.
++// the stream still had, past all that was never heard. The mixed fade plays out. A music pause
++// keeps the part beyond the fade queued for the resume (CActiveAE::LimitPauseFade).
+ //
+ // Nothing of Kodi is included: tested on the host (TestPcmPause.cpp).
+ 
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 247abbe27814015c6abff2c95eb55f6dfbb8b3dd..96ab9560db24828f7fee86c625bef5a2a14917e3 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -71,8 +71,9 @@ void PAPlayer::SoftStart(bool wait/* = false */)
+     if (!si->m_started || si->m_fadeOutTriggered)
+       continue;
+ 
+-    si->m_stream->Resume();
++    // Queue the ramp first. The mixer can run as soon as it sees Resume.
+     si->m_stream->FadeVolume(0.0f, 1.0f, FAST_XFADE_TIME);
++    si->m_stream->Resume();
+   }
+ 
+   if (wait)
+@@ -111,7 +112,12 @@ void PAPlayer::SoftStop(bool wait/* = false */, bool close/* = true */)
+     StreamInfo* si = *itt;
+     // An unstarted stream is paused. Its fade could never finish.
+     if (si->m_started && si->m_stream)
+-      si->m_stream->FadeVolume(1.0f, 0.0f, FAST_XFADE_TIME);
++    {
++      if (close || si->m_fadeOutTriggered)
++        si->m_stream->FadeVolume(1.0f, 0.0f, FAST_XFADE_TIME);
++      else
++        si->m_stream->FadeOutForPause(FAST_XFADE_TIME);
++    }
+ 
+     if (close)
+     {

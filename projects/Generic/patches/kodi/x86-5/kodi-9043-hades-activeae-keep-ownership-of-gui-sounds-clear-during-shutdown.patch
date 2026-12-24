@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:17:46 +0000
+Subject: [PATCH] [Hades][ActiveAE] Keep ownership of GUI sounds clear during
+ shutdown
+
+Copy the actual sound pointer into each message and read it with
+memcpy. A release can still be queued when the worker exits, even
+when the matching registration never reached the sound list.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 51 ++++++++++++-------
+ 1 file changed, 33 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 66510d52c945d445b50ebb20ca210048c9c6b5a1..40244938e8c38970c32a1059ca3f1c550f601158 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -79,6 +79,14 @@ constexpr uint8_t DEVICE_CHANGE_WAKE_UP = 1;
+ constexpr uint8_t DEVICE_CHANGE_ELD_AS_LISTED = 2;
+ constexpr uint8_t DEVICE_CHANGE_ELD_CHANGED = 3;
+ 
++// The protocol copies pointer values into a byte buffer.
++CActiveAESound* SoundFromMessage(const Actor::Message& message)
++{
++  CActiveAESound* sound;
++  std::memcpy(&sound, message.data, sizeof(sound));
++  return sound;
++}
++
+ // Hades: whether the samples of a GUI sound, as it was converted, are those of a packet: the same
+ // sample format, number of channels and of planes (CActiveAE::MixSounds())
+ bool SoundFitsPacket(const CSoundPacket* sound, const CSoundPacket& packet)
+@@ -552,7 +560,17 @@ void CActiveAE::Dispose()
+   m_outMsgEvent.Set();
+   StopThread();
+   m_controlPort.Purge();
+-  m_dataPort.Purge();
++  // The worker may have stopped with GUI sounds still on the queue, in particular
++  // while suspended. Only FREESOUND transfers ownership back from the caller.
++  Message* msg;
++  while (m_dataPort.ReceiveInMessage(&msg))
++    msg->Release();
++  while (m_dataPort.ReceiveOutMessage(&msg))
++  {
++    if (msg->signal == CActiveAEDataProtocol::FREESOUND)
++      DiscardSound(SoundFromMessage(*msg));
++    msg->Release();
++  }
+   m_sink.Dispose();
+ }
+ 
+@@ -697,7 +715,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           fade->stream->m_fadingSamples = -1;
+           return;
+         case CActiveAEControlProtocol::STOPSOUND:
+-          SStopSound(*reinterpret_cast<CActiveAESound**>(msg->data));
++          SStopSound(SoundFromMessage(*msg));
+           return;
+         default:
+           break;
+@@ -709,7 +727,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         {
+         case CActiveAEDataProtocol::NEWSOUND:
+           CActiveAESound *sound;
+-          sound = *(CActiveAESound**)msg->data;
++          sound = SoundFromMessage(*msg);
+           if (sound)
+           {
+             m_sounds.push_back(sound);
+@@ -732,8 +750,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           }
+           return;
+         case CActiveAEDataProtocol::FREESOUND:
+-          sound = *(CActiveAESound**)msg->data;
+-          DiscardSound(sound);
++          DiscardSound(SoundFromMessage(*msg));
+           return;
+         // Hades: the samples of a stream are taken in every state
+         case CActiveAEDataProtocol::STREAMSAMPLE:
+@@ -1184,7 +1201,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         {
+         case CActiveAEDataProtocol::PLAYSOUND:
+           CActiveAESound *sound;
+-          sound = *(CActiveAESound**)msg->data;
++          sound = SoundFromMessage(*msg);
+           if (sound)
+           {
+             if (m_settings.guisoundmode == AE_SOUND_OFF ||
+@@ -3054,16 +3071,12 @@ void CActiveAE::DiscardSound(CActiveAESound *sound)
+ {
+   SStopSound(sound);
+ 
+-  std::vector<CActiveAESound*>::iterator it;
+-  for (it=m_sounds.begin(); it!=m_sounds.end(); ++it)
+-  {
+-    if ((*it) == sound)
+-    {
+-      m_sounds.erase(it);
+-      delete sound;
+-      return;
+-    }
+-  }
++  // NEWSOUND can still be queued at shutdown. In that case the sound never
++  // entered the list, but its owner has already released it.
++  const auto it = std::find(m_sounds.begin(), m_sounds.end(), sound);
++  if (it != m_sounds.end())
++    m_sounds.erase(it);
++  delete sound;
+ }
+ 
+ void CActiveAE::ChangeResamplers()
+@@ -6776,7 +6789,8 @@ IAE::SoundPtr CActiveAE::MakeSound(const std::string& file)
+   sound->Finish();
+ 
+   // register sound
+-  m_dataPort.SendOutMessage(CActiveAEDataProtocol::NEWSOUND, &sound, sizeof(CActiveAESound*));
++  auto* registered = sound.get();
++  m_dataPort.SendOutMessage(CActiveAEDataProtocol::NEWSOUND, &registered, sizeof(registered));
+ 
+   // transfer ownership to std::unique_ptr that unregisters the sound
+   return {sound.release(), IAESoundDeleter(*this)};
+@@ -6784,7 +6798,8 @@ IAE::SoundPtr CActiveAE::MakeSound(const std::string& file)
+ 
+ void CActiveAE::FreeSound(IAESound *sound)
+ {
+-  m_dataPort.SendOutMessage(CActiveAEDataProtocol::FREESOUND, &sound, sizeof(CActiveAESound*));
++  auto* released = static_cast<CActiveAESound*>(sound);
++  m_dataPort.SendOutMessage(CActiveAEDataProtocol::FREESOUND, &released, sizeof(released));
+ }
+ 
+ void CActiveAE::PlaySound(CActiveAESound *sound)

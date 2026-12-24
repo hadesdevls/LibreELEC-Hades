@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:20:26 +0000
+Subject: [PATCH] [Hades][Scopes] Measure SDR conversions against their target
+
+Use the white level and transfer function chosen for the mapped
+picture on the analyzer scale. Keep the reference scale for ordinary
+SDR without a conversion target.
+---
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  | 34 +++++++++++++++----
+ .../VideoRenderers/HadesScopesService.cpp     | 13 ++++++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 14 ++++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  2 ++
+ 4 files changed, 56 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 4080c2f6cae08ad1a57d5b87851a36676005d931..64d764b2578f3475dfff3c9b303ad3b647773024 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -15,7 +15,7 @@
+  * Everything here is plain arithmetic, with no GL and nothing of Kodi, so that the host tests can
+  * run it with known pictures (tools/regress/kodi-host, stage scopes):
+  * - the layout of the counters that a pass fills (one array of 32-bit words: an SSBO on the GPU);
+- * - the curves of the signals (PQ, HLG, SDR in BT.1886) and their primaries;
++ * - the curves of the signals (PQ, HLG, SDR at its mapped display gamma or BT.1886) and their primaries;
+  * - Accumulate(): what the compute shader of HadesScopesGL.cpp does with every sample, written
+  *   once more for the CPU, the reference that the tests hold the shader to;
+  * - the numbers read from the counters (peak, percentiles, average, clipped parts), the history of a film;
+@@ -78,7 +78,7 @@ constexpr size_t BYTES = WORDS * sizeof(uint32_t);
+ 
+ enum class Transfer
+ {
+-  SDR, //!< BT.1886 (gamma 2.4, black at 0)
++  SDR, //!< BT.1886 (gamma 2.4, black at 0) unless the picture was made for another gamma
+   PQ, //!< SMPTE ST 2084
+   HLG //!< ARIB STD-B67 / BT.2100, for a display of 1000 cd/m2
+ };
+@@ -106,10 +106,27 @@ struct Signal
+   Primaries primaries = Primaries::BT709;
+   bool limited = false; //!< codes 64-940 (black to white); else 0-1023
+   double sdrWhite = 100.0; //!< cd/m2 of SDR white, for its nits
++  double sdrGamma = 2.4;
++
++  //! A conversion has a known target. An ordinary SDR video keeps the reference scale.
++  void SetSdrTarget(float white, float gamma)
++  {
++    if (transfer != Transfer::SDR || !std::isfinite(white) || !std::isfinite(gamma) ||
++        white <= 0.0f || gamma <= 0.0f)
++      return;
++    // The bridge selects 1.8 through 2.8 in 0.2 steps. Keep exactly the same double as
++    // the reference 2.4, including after changing to or from a custom target.
++    const double power = std::round(static_cast<double>(gamma) * 10.0) / 10.0;
++    if (power <= 0.0)
++      return;
++    sdrWhite = white;
++    sdrGamma = power;
++  }
++
+   bool operator==(const Signal& o) const
+   {
+     return transfer == o.transfer && primaries == o.primaries && limited == o.limited &&
+-           sdrWhite == o.sdrWhite;
++           sdrWhite == o.sdrWhite && sdrGamma == o.sdrGamma;
+   }
+   bool operator!=(const Signal& o) const { return !(*this == o); }
+   bool Hdr() const { return transfer != Transfer::SDR; }
+@@ -191,7 +208,7 @@ inline double LinearOfNorm(const Signal& s, double v)
+     case Transfer::HLG:
+       return HlgToScene(v);
+     default:
+-      return std::pow(v, 2.4);
++      return std::pow(v, s.sdrGamma);
+   }
+ }
+ 
+@@ -205,7 +222,7 @@ inline double NormOfLinear(const Signal& s, double linear)
+     case Transfer::HLG:
+       return SceneToHlg(linear);
+     default:
+-      return std::pow(std::clamp(linear, 0.0, 1.0), 1.0 / 2.4);
++      return std::pow(std::clamp(linear, 0.0, 1.0), 1.0 / s.sdrGamma);
+   }
+ }
+ 
+@@ -1133,11 +1150,16 @@ inline void DrawChromaticity(Image& img, const uint32_t* output, const uint32_t*
+  *        measured, the newest on the right; up, the scale of PQ in cd/m2 where any of it is HDR,
+  *        else IRE
+  */
+-inline void DrawHistory(Image& img, const History& h, bool hdr, double sdrWhite)
++inline void DrawHistory(Image& img,
++                        const History& h,
++                        bool hdr,
++                        double sdrWhite,
++                        double sdrGamma = 2.4)
+ {
+   Signal axis;
+   axis.transfer = hdr ? Transfer::PQ : Transfer::SDR;
+   axis.sdrWhite = sdrWhite;
++  axis.sdrGamma = sdrGamma;
+   const auto yOfNorm = [&](double v)
+   { return std::clamp(img.height - 1 - static_cast<int>(v * (img.height - 1)), 0, img.height - 1); };
+   const auto yOf = [&](double nits)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index cbe2e08139dc374eab2e27e7437b81d49656e3b0..62a54f45e4334082180368ea30cad497214de833 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -288,7 +288,8 @@ private:
+     s.chart.Reset(CHART_WIDTH, CHART_HEIGHT);
+     DrawChromaticity(s.chart, p.outputCounts.data(), p.hasInput ? p.inputCounts.data() : nullptr);
+     s.history.Reset(HISTORY_WIDTH, HISTORY_HEIGHT);
+-    DrawHistory(s.history, m_history, c.output.Hdr() || (p.hasInput && c.input.Hdr()), c.output.sdrWhite);
++    DrawHistory(s.history, m_history, c.output.Hdr() || (p.hasInput && c.input.Hdr()),
++                c.output.sdrWhite, c.output.sdrGamma);
+     s.anyMarks = DrawClipMarks(s.marks, p.outputCounts.data(), p.output);
+     s.videoX1 = c.x1;
+     s.videoY1 = c.y1;
+@@ -488,6 +489,16 @@ Signal OutputSignal(CWinSystemBase& ws, double& limitNits)
+                                                           : Transfer::SDR;
+   limitNits = 0.0;
+ #ifdef HAVE_DVBRIDGE
++  // SDR figures in IRE use the codes as before. A history shared with HDR and a profile
++  // comparison also need the light those codes represent, from this picture's conversion.
++  if (s.transfer == Transfer::SDR)
++  {
++    if (ws.GetColorimetry() == KODI::UTILS::Colorimetry::DCI_P3_RGB_D65)
++      s.primaries = Primaries::P3D65;
++    if (const auto* gbm = dynamic_cast<const KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(&ws))
++      if (const auto target = gbm->DrawnSdrTarget())
++        s.SetSdrTarget(target->first, target->second);
++  }
+   // the peak the display declares (its HDR static metadata), as the player information has it
+   if (s.transfer == Transfer::PQ)
+     if (const auto* gbm = dynamic_cast<const KODI::WINDOWING::GBM::CWinSystemGbm*>(&ws))
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 6afb4765a9d1b121d1c1bedd50e7ce7e29001338..4b92529a566e39c4474561a605c35fdba8050daf 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6826,6 +6826,9 @@ HADES_SCOPES::Signal AsideSignalOf(const dvbridge_hdr10_mapping& mapping)
+   if (mapping.target == DVBRIDGE_HDR10_TARGET_SDR)
+   {
+     signal.transfer = HADES_SCOPES::Transfer::SDR;
++    if (mapping.enabled)
++      signal.SetSdrTarget(mapping.peak, mapping.gamma != 0.0f ? mapping.gamma
++                                                             : mapping.gamma22 ? 2.2f : 2.4f);
+     signal.primaries = mapping.gamut == DVBRIDGE_HDR10_GAMUT_BT2020   ? HADES_SCOPES::Primaries::BT2020
+                        : mapping.gamut == DVBRIDGE_HDR10_GAMUT_P3_D65 ? HADES_SCOPES::Primaries::P3D65
+                                                                       : HADES_SCOPES::Primaries::BT709;
+@@ -7049,6 +7052,17 @@ static_assert(KODI::UPSCALER::OFF == DVBRIDGE_UPSCALE_OFF &&
+                   KODI::UPSCALER::ACNET == DVBRIDGE_UPSCALE_ACNET,
+               "the settings, UpscalerChoice.h and dvbridge_upscale.h number the upscalers alike");
+ 
++std::optional<std::pair<float, float>> CWinSystemGbmGLESContext::DrawnSdrTarget() const
++{
++  if (!m_conversionCopied || !m_dvConvertBridge || (m_dvSignalling && !m_dvMenus) ||
++      m_outputHandover.HeldHdr10Tunnel())
++    return std::nullopt;
++  const auto* picture = m_dvConvertBridge->DrawnPictureInfo();
++  if (!picture || !picture->mapped || !(picture->sdr_white > 0.0f && picture->sdr_gamma > 0.0f))
++    return std::nullopt;
++  return std::pair{picture->sdr_white, picture->sdr_gamma};
++}
++
+ // Read the last successful picture only while the panel is open. This never queries the GPU.
+ void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string>& info) const
+ {
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index eca419a86e6bea0f07bfa9b2143833dadda7f60c..a92f8999e24dde06acaae491d4be865b1eaf8b1c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -474,6 +474,8 @@ public:
+   bool UpscalerUsable() const { return !m_upscaleDisabled.load(std::memory_order_relaxed); }
+   //! The renderer fell back to Kodi for the current picture.
+   void ClearConversionInfo() { m_conversionCopied = false; }
++  //! White (cd/m2) and display gamma of the current SDR conversion, if any. Render thread only.
++  std::optional<std::pair<float, float>> DrawnSdrTarget() const;
+   //! Hades (V11): the upscaler of a video of native Dolby Vision (TakeUpscaler() with native) on the native
+   //! bridge, or none; one that cannot be loaded is turned off for the video. The method on the bridge
+   //! (0: none). Render thread.

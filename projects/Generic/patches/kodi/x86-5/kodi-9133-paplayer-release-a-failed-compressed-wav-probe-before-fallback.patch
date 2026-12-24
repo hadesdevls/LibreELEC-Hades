@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:14:54 +0000
+Subject: [PATCH] [PAPlayer] Release a failed compressed WAV probe before
+ fallback
+
+Keep the tentative decoder under local ownership until it recognizes
+the stream. Otherwise the PCM fallback replaces the pointer and leaks
+the rejected instance on every open.
+---
+ xbmc/cores/paplayer/CodecFactory.cpp | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/CodecFactory.cpp b/xbmc/cores/paplayer/CodecFactory.cpp
+index 70684d876c23bbb92d20c6d258ec72632ba43beb..5f6c3eef675c441276a252767489ca7256c1a12c 100644
+--- a/xbmc/cores/paplayer/CodecFactory.cpp
++++ b/xbmc/cores/paplayer/CodecFactory.cpp
+@@ -95,16 +95,17 @@ ICodec* CodecFactory::CreateCodecDemux(const CFileItem& file, unsigned int filec
+       content == "audio/wav" ||
+       content == "audio/x-wav")
+   {
+-    VideoPlayerCodec *dvdcodec = new VideoPlayerCodec();
+-    dvdcodec->SetContentType("audio/x-spdif-compressed");
+-    if (dvdcodec->Init(file, filecache))
++    // Drop the compressed probe before opening the file as ordinary PCM.
+     {
+-      return dvdcodec;
++      auto probe = std::make_unique<VideoPlayerCodec>();
++      probe->SetContentType("audio/x-spdif-compressed");
++      if (probe->Init(file, filecache))
++        return probe.release();
+     }
+ 
+-    dvdcodec = new VideoPlayerCodec();
+-    dvdcodec->SetContentType(content);
+-    return dvdcodec;
++    auto codec = std::make_unique<VideoPlayerCodec>();
++    codec->SetContentType(content);
++    return codec.release();
+   }
+   else
+     return CreateCodec(urlFile);

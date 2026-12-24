@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:50:31 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Identify seeks requested for audio
+ resync
+
+A manual seek and a request to recover audio can have identical
+start and target times. Carry the reason on the message and report
+it when the player handles that request, including a skipped seek.
+Leave queue decisions, playback timing and manual seek text alone.
+---
+ xbmc/cores/VideoPlayer/DVDMessage.h    |  2 ++
+ xbmc/cores/VideoPlayer/SeekTrace.h     | 11 ++++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp |  5 +++--
+ 3 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDMessage.h b/xbmc/cores/VideoPlayer/DVDMessage.h
+index e8be8575475ddd5a4861acaa0a1fd239cbf85f2e..59f96b02c32e3c0dc101e81a0dcaa4f69adfd0ea 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessage.h
++++ b/xbmc/cores/VideoPlayer/DVDMessage.h
+@@ -223,6 +223,7 @@ public:
+     bool sync = true;
+     bool restore = true;
+     bool trickplay = false;
++    bool audioResync = false; //!< Log the reason only if this request is handled.
+   };
+ 
+   explicit CDVDMsgPlayerSeek(CDVDMsgPlayerSeek::CMode mode) : CDVDMsg(PLAYER_SEEK),
+@@ -249,6 +250,7 @@ public:
+   bool GetRestore() { return m_mode.restore; }
+   bool GetTrickPlay() { return m_mode.trickplay; }
+   bool GetSync() { return m_mode.sync; }
++  bool IsAudioResync() const { return m_mode.audioResync; }
+ 
+ private:
+   CMode m_mode;
+diff --git a/xbmc/cores/VideoPlayer/SeekTrace.h b/xbmc/cores/VideoPlayer/SeekTrace.h
+index 641f8452cdb93bae030ee03e34330e845d6c8bdc..748245665ae115d2dc70014d1a3b12e1d40035b1 100644
+--- a/xbmc/cores/VideoPlayer/SeekTrace.h
++++ b/xbmc/cores/VideoPlayer/SeekTrace.h
+@@ -48,6 +48,7 @@ public:
+     double landedMs = NAN; //!< where the stream got to (NAN: the stream could not seek there)
+     bool relative = false; //!< asked for as a step from the time of the playback
+     bool paused = false; //!< the playback was paused
++    bool audioResync = false; //!< the player requested a resync at a reported audio level of 0%
+   };
+ 
+   //! The player handled a seek; the frames added after number `added` are after it. Returns the
+@@ -97,12 +98,20 @@ public:
+     return text;
+   }
+ 
++  static std::string Request(const Seek& seek)
++  {
++    std::string line = "Seek: from " + Time(seek.fromMs) + " to " + Time(seek.toMs);
++    if (seek.audioResync)
++      line += " (audio resync at 0% queue level)";
++    return line;
++  }
++
+   static std::string Line(const Seek& seek, int64_t shownNs, const char* noFrame)
+   {
+     const auto ms = [](int64_t from, int64_t to)
+     { return static_cast<double>(to - from) / 1e6; };
+     char text[160];
+-    std::string line = "Seek: from " + Time(seek.fromMs) + " to " + Time(seek.toMs);
++    std::string line = Request(seek);
+     if (seek.relative)
+     {
+       std::snprintf(text, sizeof(text), " (a step of %+.1f s)", (seek.toMs - seek.fromMs) / 1000.0);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 63430c68a2771383a3c81e392e7c911660d2f8b9..ffe8a3d351487a9441148ec345975b22350be491 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3635,6 +3635,7 @@ void CVideoPlayer::HandlePlaySpeed()
+             mode.backward = false;
+             mode.accurate = true;
+             mode.sync = true;
++            mode.audioResync = true;
+             m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+           }
+         }
+@@ -4908,13 +4909,13 @@ void CVideoPlayer::HandleMessages()
+       trace.handledNs = SeekTraceNowNs();
+       trace.fromMs = m_State.time;
+       trace.relative = msg.GetRelative();
++      trace.audioResync = msg.IsAudioResync();
+       trace.paused = m_playSpeed == DVD_PLAYSPEED_PAUSE;
+       trace.toMs = msg.GetRelative() ? m_State.time + msg.GetTime() : msg.GetTime();
+       const auto leftOut = [&](const char* why)
+       {
+         if (!msg.GetTrickPlay())
+-          CLog::Log(LOGINFO, "Seek: from {} to {}: left out, {}", CSeekTrace::Time(trace.fromMs),
+-                    CSeekTrace::Time(trace.toMs), why);
++          CLog::Log(LOGINFO, "{}: left out, {}", CSeekTrace::Request(trace), why);
+       };
+ 
+       if (!m_State.canseek)

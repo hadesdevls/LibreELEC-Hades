@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:40:03 +0000
+Subject: [PATCH] [Hades][PAPlayer] Keep CUE positions relative to the current
+ song
+
+The decoder seeks in file time while the music controls show the
+current song. Apply the track offset once, start at the requested
+percentage and keep the displayed position stable across successive
+seeks. Round each encoded unit before adding its source samples.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 124 ++++++++++++++++++++-----------
+ xbmc/cores/paplayer/PAPlayer.h   |   7 +-
+ xbmc/utils/AudioPlaybackTime.h   |  37 +++++++++
+ 3 files changed, 121 insertions(+), 47 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index c9409b3cc088b45bc24f6732f9a48f3dfef3e1dd..9c6b7c50665e376fb444a2e967d83bb8761c4a14 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -51,7 +51,6 @@ namespace AudioTime = KODI::UTILS::AUDIO_TIME;
+ PAPlayer::PAPlayer(IPlayerCallback& callback)
+   : IPlayer(callback), CThread("PAPlayer"), m_playbackSpeed(1), m_audioCallback(NULL)
+ {
+-  memset(&m_playerGUIData, 0, sizeof(m_playerGUIData));
+   m_processInfo.reset(CProcessInfo::CreateInstance());
+   m_processInfo->SetDataCache(&CServiceBroker::GetDataCacheCore());
+ }
+@@ -326,13 +325,23 @@ bool PAPlayer::QueueNextFile(const CFileItem &file)
+ 
+ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+ {
++  // ApplicationPlay clears the start offset when it gets StartPercent.
++  // The library still identifies the song within the file by item_start.
++  const double percent =
++      file.HasProperty("StartPercent") ? file.GetProperty("StartPercent").asDouble() : -1.0;
++  const int64_t cueStart =
++      file.HasProperty("item_start") ? file.GetProperty("item_start").asInteger() : -1;
++  const bool cuePercent = percent >= 0 && percent <= 100 && cueStart >= 0 &&
++                          (!file.GetStartOffset() || file.GetStartOffset() == cueStart) &&
++                          (file.GetEndOffset() > cueStart || (!file.GetEndOffset() && cueStart > 0));
++
+   if (m_currentStream)
+   {
+     // check if we advance a track of a CUE sheet
+     // if this is the case we don't need to open a new stream
+     std::string newURL = file.GetDynURL().GetFileName();
+     std::string oldURL = m_currentStream->m_fileItem->GetDynURL().GetFileName();
+-    if (newURL.compare(oldURL) == 0 && file.GetStartOffset() &&
++    if (!(cuePercent && percent > 0) && newURL.compare(oldURL) == 0 && file.GetStartOffset() &&
+         file.GetStartOffset() == m_currentStream->m_fileItem->GetEndOffset() && m_currentStream &&
+         m_currentStream->m_prepareTriggered)
+     {
+@@ -346,6 +355,9 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+   StreamInfo *si = new StreamInfo();
+   si->m_fileItem = std::make_unique<CFileItem>(file);
+ 
++  if (cuePercent)
++    si->m_fileItem->SetStartOffset(cueStart);
++
+   // Start stream at zero offset
+   si->m_startOffset = 0;
+   //File item start offset defines where in song to resume
+@@ -353,15 +365,17 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+ 
+   // Music from cuesheet => "item_start" and offset match
+   // Start offset defines where this song starts in file of multiple songs
+-  if (si->m_fileItem->HasProperty("item_start") &&
+-      (si->m_fileItem->GetProperty("item_start").asInteger() == si->m_fileItem->GetStartOffset()))
++  if (cueStart >= 0 && cueStart == si->m_fileItem->GetStartOffset())
+   {
+     // Start stream at offset from cuesheet
+     si->m_startOffset = si->m_fileItem->GetStartOffset();
+     resumeMs = 0; // No resume point
+   }
+ 
+-  if (!si->m_decoder.Create(file, si->m_startOffset, m_preferredAudioStream, &m_abortReads))
++  // Start decoding at the requested point before priming the output.
++  int64_t initialTime = cuePercent ? AudioTime::CuePosition(cueStart, file.GetEndOffset(), percent)
++                                   : si->m_startOffset;
++  if (!si->m_decoder.Create(file, initialTime, m_preferredAudioStream, &m_abortReads))
+   {
+     CLog::Log(LOGWARNING, "PAPlayer::QueueNextFileEx - Failed to create the decoder");
+ 
+@@ -378,6 +392,19 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+     return false;
+   }
+ 
++  if (cuePercent && percent > 0)
++  {
++    if (!si->m_decoder.CanSeek())
++      initialTime = cueStart;
++    else if (!file.GetEndOffset())
++    {
++      // The last track may have no end until the decoder knows the file length.
++      const int64_t target = AudioTime::CuePosition(cueStart, si->m_decoder.TotalTime(), percent);
++      if (target > cueStart && si->m_decoder.Seek(target))
++        initialTime = target;
++    }
++  }
++
+   /* decode until there is data-available */
+   si->m_decoder.Start();
+   while (si->m_decoder.GetDataSize(true) == 0)
+@@ -418,7 +445,10 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+   si->m_bytesPerFrame = si->m_bytesPerSample * si->m_audioFormat.m_channelLayout.Count();
+   si->m_started = false;
+   si->m_finishing = false;
+-  si->m_framesSent = 0;
++  si->m_framesSent = initialTime > si->m_startOffset
++                         ? AudioTime::FrameForPosition(initialTime - si->m_startOffset,
++                                                       si->m_audioFormat.m_sampleRate)
++                         : 0;
+   si->m_seekNextAtFrame = 0;
+   si->m_seekFrame = -1;
+   si->m_stream = NULL;
+@@ -428,18 +458,17 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+   si->m_slavedTo = nullptr;
+ 
+   si->m_decoderTotal = si->m_decoder.TotalTime();
+-  int64_t streamTotalTime = si->m_decoderTotal;
+-  if (si->m_endOffset)
+-    streamTotalTime = si->m_endOffset - si->m_startOffset;
++  const int64_t streamTotalTime = AudioTime::TrackDuration(
++      si->m_startOffset, si->m_endOffset ? si->m_endOffset : si->m_decoderTotal);
+ 
+   // Seek to a resume point
+-  if (si->m_fileItem->HasProperty("StartPercent") &&
+-      (si->m_fileItem->GetProperty("StartPercent").asDouble() > 0) &&
+-      (si->m_fileItem->GetProperty("StartPercent").asDouble() <= 100))
++  if (percent > 0 && percent <= 100)
+   {
+-    const double target = std::trunc(
+-        streamTotalTime * (si->m_fileItem->GetProperty("StartPercent").asDouble() / 100.0));
+-    si->m_seekFrame = AudioTime::FrameForPosition(target, si->m_audioFormat.m_sampleRate);
++    if (!cuePercent)
++    {
++      const double target = std::trunc(streamTotalTime * (percent / 100.0));
++      si->m_seekFrame = AudioTime::FrameForPosition(target, si->m_audioFormat.m_sampleRate);
++    }
+   }
+   else if (resumeMs > 0)
+     si->m_seekFrame = AudioTime::FrameForPosition(resumeMs, si->m_audioFormat.m_sampleRate);
+@@ -502,9 +531,8 @@ void PAPlayer::UpdateStreamInfoPlayNextAtFrame(StreamInfo *si, unsigned int cros
+   // if no crossfading or cue sheet, wait for eof
+   if (si && (crossFadingTime || si->m_endOffset))
+   {
+-    int64_t streamTotalTime = si->m_decoder.TotalTime();
+-    if (si->m_endOffset)
+-      streamTotalTime = si->m_endOffset - si->m_startOffset;
++    const int64_t streamTotalTime = AudioTime::TrackDuration(
++        si->m_startOffset, si->m_endOffset ? si->m_endOffset : si->m_decoder.TotalTime());
+     const int64_t start = streamTotalTime < crossFadingTime ? streamTotalTime / 2
+                                                             : streamTotalTime - crossFadingTime;
+     si->m_playNextAtFrame = AudioTime::WholeFrames(start, si->m_audioFormat.m_sampleRate);
+@@ -856,11 +884,21 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+     {
+       const unsigned int rate = si->m_audioFormat.m_sampleRate;
+       time = static_cast<int64_t>(AudioTime::Milliseconds(si->m_seekFrame, rate));
++      const int64_t end = si->m_endOffset ? si->m_endOffset : si->m_decoder.TotalTime();
++      const int64_t position =
++          AudioTime::TrackPosition(time - si->m_startOffset,
++                                   AudioTime::TrackDuration(si->m_startOffset, end));
++      time = si->m_startOffset + position;
+       si->m_framesSent = AudioTime::FrameForPosition(time - si->m_startOffset, rate);
+-      si->m_seekFrame  = -1;
+-      m_playerGUIData.m_time = time; //update for GUI
++      si->m_seekFrame = -1;
+       si->m_seekNextAtFrame = 0;
+-      CDataCacheCore::GetInstance().SetPlayTimes(0, time, 0, m_playerGUIData.m_totalTime);
++      // Another seek can arrive before the next clock update. Neither it nor
++      // the application should see a file offset or a prepared track's time.
++      if (si == m_currentStream)
++      {
++        m_playerGUIData.m_time = position;
++        CDataCacheCore::GetInstance().SetPlayTimes(0, position, 0, m_playerGUIData.m_totalTime);
++      }
+     }
+     /* if its FF/RW */
+     else
+@@ -907,9 +945,8 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+       *si->m_fileItem = *si->m_nextFileItem;
+       si->m_nextFileItem.reset();
+ 
+-      int64_t streamTotalTime = si->m_decoder.TotalTime() - si->m_startOffset;
+-      if (si->m_endOffset)
+-        streamTotalTime = si->m_endOffset - si->m_startOffset;
++      const int64_t streamTotalTime = AudioTime::TrackDuration(
++          si->m_startOffset, si->m_endOffset ? si->m_endOffset : si->m_decoder.TotalTime());
+ 
+       // calculate time when to prepare next stream
+       si->m_prepareNextAtFrame = 0;
+@@ -1012,8 +1049,8 @@ bool PAPlayer::QueueData(StreamInfo *si)
+       }
+ 
+       accepted = added > 0;
+-      si->m_framesSent += si->m_audioFormat.m_streamInfo.GetDuration() / 1000 *
+-                          si->m_audioFormat.m_streamInfo.m_sampleRate;
++      const auto& info = si->m_audioFormat.m_streamInfo;
++      si->m_framesSent += AudioTime::PacketFrames(info.GetDuration(), info.m_sampleRate);
+     }
+   }
+ 
+@@ -1027,7 +1064,7 @@ bool PAPlayer::QueueData(StreamInfo *si)
+   }
+ 
+   const ICodec* codec = si->m_decoder.GetCodec();
+-  m_playerGUIData.m_cacheLevel = codec ? codec->GetCacheLevel() : 0; //update for GUI
++  m_playerGUIData.m_cacheLevel.store(codec ? codec->GetCacheLevel() : 0, std::memory_order_relaxed);
+ 
+   return true;
+ }
+@@ -1167,8 +1204,7 @@ int64_t PAPlayer::GetTotalTime64()
+   int64_t total = m_currentStream->m_decoder.TotalTime();
+   if (m_currentStream->m_endOffset)
+     total = m_currentStream->m_endOffset;
+-  total -= m_currentStream->m_startOffset;
+-  return total;
++  return AudioTime::TrackDuration(m_currentStream->m_startOffset, total);
+ }
+ 
+ void PAPlayer::SetTotalTime(int64_t time)
+@@ -1178,7 +1214,7 @@ void PAPlayer::SetTotalTime(int64_t time)
+ 
+ int PAPlayer::GetCacheLevel() const
+ {
+-  return m_playerGUIData.m_cacheLevel;
++  return m_playerGUIData.m_cacheLevel.load(std::memory_order_relaxed);
+ }
+ 
+ void PAPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
+@@ -1230,7 +1266,7 @@ void PAPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
+ 
+ bool PAPlayer::CanSeek() const
+ {
+-  return m_playerGUIData.m_canSeek;
++  return m_playerGUIData.m_canSeek.load(std::memory_order_relaxed);
+ }
+ 
+ void PAPlayer::Seek(bool bPlus, bool bLargeStep, bool bChapterOverride)
+@@ -1239,6 +1275,9 @@ void PAPlayer::Seek(bool bPlus, bool bLargeStep, bool bChapterOverride)
+ 
+   long long seek;
+   const std::shared_ptr<CAdvancedSettings> advancedSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
++  // The position and duration belong to the same playing track. Keep that
++  // pair stable through a relative seek, including GetPercentage().
++  std::unique_lock lock(m_streamsLock);
+   if (advancedSettings->m_musicUseTimeSeeking && m_playerGUIData.m_totalTime > 2 * advancedSettings->m_musicTimeSeekForwardBig)
+   {
+     if (bLargeStep)
+@@ -1269,6 +1308,7 @@ void PAPlayer::SeekTime(int64_t iTime /*=0*/)
+   if (!m_currentStream)
+     return;
+ 
++  iTime = AudioTime::TrackPosition(iTime, m_playerGUIData.m_totalTime);
+   const int64_t frame = AudioTime::FrameForPosition(
+       static_cast<double>(iTime) + m_currentStream->m_startOffset,
+       m_currentStream->m_audioFormat.m_sampleRate);
+@@ -1309,20 +1349,19 @@ void PAPlayer::UpdateGUIData(StreamInfo* si, bool sameStream)
+ 
+   m_playerGUIData.m_sampleRate    = si->m_audioFormat.m_sampleRate;
+   m_playerGUIData.m_channelCount  = si->m_audioFormat.m_channelLayout.Count();
+-  m_playerGUIData.m_canSeek       = si->m_decoder.CanSeek();
++  m_playerGUIData.m_canSeek.store(si->m_decoder.CanSeek(), std::memory_order_relaxed);
+ 
+   const ICodec* codec = si->m_decoder.GetCodec();
+ 
+   m_playerGUIData.m_audioBitrate = codec ? codec->m_bitRate : 0;
+   strncpy(m_playerGUIData.m_codec,codec ? codec->m_CodecName.c_str() : "",20);
+-  m_playerGUIData.m_cacheLevel   = codec ? codec->GetCacheLevel() : 0;
++  m_playerGUIData.m_cacheLevel.store(codec ? codec->GetCacheLevel() : 0, std::memory_order_relaxed);
+   m_playerGUIData.m_bitsPerSample = (codec && codec->m_bitsPerCodedSample) ? codec->m_bitsPerCodedSample : si->m_bytesPerSample << 3;
+ 
+   int64_t total = si->m_decoder.TotalTime();
+   if (si->m_endOffset)
+-    total = m_currentStream->m_endOffset;
+-  total -= m_currentStream->m_startOffset;
+-  m_playerGUIData.m_totalTime = total;
++    total = si->m_endOffset;
++  m_playerGUIData.m_totalTime = AudioTime::TrackDuration(si->m_startOffset, total);
+ 
+   // Hades: the player information of the audio (Player.Process) is of what this player plays. It
+   // set none of it, and nothing but a new format of the audio output clears it, so with music it
+@@ -1354,11 +1393,9 @@ void PAPlayer::CloseFileCB(StreamInfo &si)
+   IPlayerCallback *cb = &m_callback;
+   CFileItem fileItem(*si.m_fileItem);
+   CBookmark bookmark;
+-  double total = si.m_decoderTotal;
+-  if (si.m_endOffset)
+-    total = si.m_endOffset;
+-  total -= si.m_startOffset;
+-  bookmark.totalTimeInSeconds = total / 1000;
++  const int64_t total = AudioTime::TrackDuration(
++      si.m_startOffset, si.m_endOffset ? si.m_endOffset : si.m_decoderTotal);
++  bookmark.totalTimeInSeconds = total / 1000.0;
+   bookmark.timeInSeconds = (static_cast<double>(si.m_framesSent) /
+                             static_cast<double>(si.m_audioFormat.m_sampleRate));
+ 
+@@ -1735,9 +1772,8 @@ void PAPlayer::ProcessAudioStreamChange(std::unique_lock<CCriticalSection>& lock
+ 
+   // Recalculate trigger points for the new sample rate.
+   si->m_decoderTotal = si->m_decoder.TotalTime();
+-  int64_t streamTotalTime = si->m_decoderTotal;
+-  if (si->m_endOffset)
+-    streamTotalTime = si->m_endOffset - si->m_startOffset;
++  const int64_t streamTotalTime = AudioTime::TrackDuration(
++      si->m_startOffset, si->m_endOffset ? si->m_endOffset : si->m_decoderTotal);
+ 
+   si->m_prepareNextAtFrame = 0;
+   // QueueNextFileEx() parks a track that it has refused a gapless start to until this one drains.
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 1cc8ac048d8ee2cb28ed8d78cee6bb6e1719cb43..0f35a57ece2c79f5a0ec5250d8881c03c8208f3b 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -65,9 +65,10 @@ public:
+     int          m_bitsPerSample;
+     int          m_sampleRate;
+     int          m_audioBitrate;
+-    int          m_cacheLevel;
+-    bool         m_canSeek;
+-  } m_playerGUIData;
++    // Each value may be read independently without waiting for the decoder.
++    std::atomic<int> m_cacheLevel{0};
++    std::atomic<bool> m_canSeek{false};
++  } m_playerGUIData{};
+ 
+ protected:
+   // implementation of CThread
+diff --git a/xbmc/utils/AudioPlaybackTime.h b/xbmc/utils/AudioPlaybackTime.h
+index f4cb89e4beffc37084c8b3ef4f16c77522d36436..640d1f3d872029aa721394e40cd3f7c4a56eb325 100644
+--- a/xbmc/utils/AudioPlaybackTime.h
++++ b/xbmc/utils/AudioPlaybackTime.h
+@@ -35,6 +35,43 @@ inline int64_t FrameForPosition(double time, unsigned int rate, double delay = 0
+   return Milliseconds(nearest, rate, delay) < time ? nearest + 1 : nearest;
+ }
+ 
++constexpr int64_t TrackDuration(int64_t start, int64_t end)
++{
++  return start >= 0 && end > start ? end - start : 0;
++}
++
++// A known track end bounds a relative seek. For a stream of unknown length
++// a nonnegative position is still meaningful.
++constexpr int64_t TrackPosition(int64_t time, int64_t duration)
++{
++  if (time < 0)
++    return 0;
++  return duration > 0 && time > duration ? duration : time;
++}
++
++// Decoder offsets are absolute, while a requested percentage is relative to
++// the song. An unknown end only permits seeking to its start.
++inline int64_t CuePosition(int64_t start, int64_t end, double percent)
++{
++  if (start < 0 || end <= start || !(percent > 0 && percent <= 100))
++    return start;
++
++  const double offset = static_cast<double>(end - start) * percent / 100.0;
++  return percent == 100 || offset >= static_cast<double>(end - start)
++             ? end
++             : start + static_cast<int64_t>(offset);
++}
++
++// Each complete passthrough unit spans an integral number of source samples.
++// Round the unit before adding it to the (potentially long) track counter.
++inline int64_t PacketFrames(double duration, unsigned int rate)
++{
++  const double frames = duration / 1000.0 * rate;
++  return frames >= 0.0 && frames < static_cast<double>(std::numeric_limits<int64_t>::max())
++             ? static_cast<int64_t>(frames + 0.5)
++             : 0;
++}
++
+ // Track boundaries count complete samples. A long track must not trigger an
+ // early transition if the number of samples exceeds the counter's range.
+ inline int64_t WholeFrames(int64_t time, unsigned int rate)

@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:21:03 +0000
+Subject: [PATCH] [Hades][GBM] Distinguish a swap failure from a presentation
+ failure
+
+The swap and the page flip can fail independently. Record the stage
+that prevented the new picture from reaching the display.
+---
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 9e91f25a36bc6da122f5b9ccbd51e0405c877e9f..955a7c655ec9537af14ffa158e90564db15fd2f1 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -10847,7 +10847,7 @@ bool CWinSystemGbmGLESContext::DVStartSignal(const RESOLUTION_INFO& res)
+     AnnounceHeldModeChange(true);
+     presented = FlipDVBridgePage(m_outputHandover, false);
+     HeldModeChangeCommitted(presented, true);
+-    failed = "its commit was refused";
++    failed = "its buffer could not be presented";
+   }
+   m_dvBridge->StartSignalPresented(presented);
+   const auto sent = std::chrono::steady_clock::now();
+@@ -13158,9 +13158,10 @@ void CWinSystemGbmGLESContext::PresentDVEndOfStream()
+     // a transport frame like the others, in a commit that waits for its flip; the restoration
+     // follows it
+     glFinish();
+-    shown = SwapOutputBuffers() && FlipDVBridgePage(m_outputHandover, false);
++    const bool swapped = SwapOutputBuffers();
++    shown = swapped && FlipDVBridgePage(m_outputHandover, false);
+     if (!shown)
+-      why = "its commit was refused";
++      why = swapped ? "its buffer could not be presented" : "its buffer could not be swapped";
+   }
+   if (shown)
+     CLog::Log(LOGINFO,

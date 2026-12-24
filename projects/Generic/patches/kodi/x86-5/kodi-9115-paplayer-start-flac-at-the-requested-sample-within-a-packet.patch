@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:52:59 +0000
+Subject: [PATCH] [PAPlayer] Start FLAC at the requested sample within a packet
+
+A backwards seek can land on a FLAC packet that starts before the
+requested position. Playing the entire packet replays earlier audio
+and moves the end of a cue track by the same number of samples.
+
+Keep decoding preroll. For the frame containing the seek, consume the
+prefix of the interleaved PCM using the same whole-frame boundary as
+the track interval. Require a sample-aligned packet clock, a matching
+duration, unchanged rate and a complete frame without side data.
+Leave other codecs and passthrough alone.
+---
+ xbmc/cores/paplayer/VideoPlayerCodec.cpp | 54 ++++++++++++++++++++++++
+ xbmc/cores/paplayer/VideoPlayerCodec.h   |  1 +
+ 2 files changed, 55 insertions(+)
+
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.cpp b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+index 23a96644f70596213669699a078deccf69424e48..610835258172c8c66707512556531b6f8e31581d 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.cpp
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+@@ -22,10 +22,13 @@
+ #include "music/tags/TagLoaderTagLib.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/AudioPlaybackTime.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <climits>
++#include <cmath>
+ 
+ extern "C"
+ {
+@@ -217,6 +220,7 @@ bool VideoPlayerCodec::InitFormatFromStream(CDemuxStreamAudio* stream, bool allo
+   const int64_t demuxerId = stream->demuxerId;
+   const int uniqueId = stream->uniqueId;
+   const int bitsPerCodedSample = stream->iBitsPerSample;
++  m_flac = stream->codec == AV_CODEC_ID_FLAC;
+ 
+   // Reset format information
+   m_srcFormat = {};
+@@ -422,10 +426,37 @@ bool VideoPlayerCodec::PacketIsBeforeSeek(const DemuxPacket& packet)
+   return true;
+ }
+ 
++// FLAC has no encoder delay. Only trim a complete frame whose packet
++// starts on the sample clock and describes exactly that many samples.
++// A coarse container clock or a change of rate cannot establish this.
++static size_t FlacSeekPrefix(double target,
++                             double start,
++                             double duration,
++                             unsigned int rate,
++                             unsigned int samples)
++{
++  if (!rate || !samples || !(start >= 0 && start < target && target <= DVD_MSEC_TO_TIME(INT_MAX)))
++    return 0;
++
++  const double first = start / DVD_TIME_BASE * rate;
++  const double nearest = std::round(first);
++  const double count = duration / DVD_TIME_BASE * rate;
++  constexpr double tolerance = 0.0001; // Fraction of a sample for timestamp roundoff.
++  if (!(std::abs(first - nearest) <= tolerance && std::abs(count - samples) <= tolerance))
++    return 0;
++
++  // Use the same whole-frame boundary as the CUE interval. At 44.1 kHz
++  // a millisecond need not fall on a sample.
++  const auto wanted = ::KODI::UTILS::AUDIO_TIME::WholeFrames(DVD_TIME_TO_MSEC(target), rate);
++  const double skip = static_cast<double>(wanted) - nearest;
++  return skip > 0 && skip <= samples ? static_cast<size_t>(skip) : 0;
++}
++
+ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+ {
+   if (m_nDecodedLen == 0)
+   {
++    size_t prefix = 0;
+     m_pAudioCodec->GetData(m_audioFrame);
+ 
+     if (!m_audioFrame.nb_frames)
+@@ -443,7 +474,15 @@ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+         return READ_EOF;
+       }
+ 
++      const double target = m_skipToPts;
+       m_skipDecodedOutput = PacketIsBeforeSeek(*pPacket);
++      double start = DVD_NOPTS_VALUE;
++      double duration = 0;
++      if (target != DVD_NOPTS_VALUE && m_flac && !m_skipDecodedOutput && !pPacket->iSideDataElems)
++      {
++        start = pPacket->pts != DVD_NOPTS_VALUE ? pPacket->pts : pPacket->dts;
++        duration = pPacket->duration;
++      }
+ 
+       pPacket->pts = DVD_NOPTS_VALUE;
+       pPacket->dts = DVD_NOPTS_VALUE;
+@@ -456,6 +495,12 @@ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+       }
+ 
+       m_pAudioCodec->GetData(m_audioFrame);
++      if (start != DVD_NOPTS_VALUE && m_audioFrame.nb_frames &&
++          m_audioFrame.format.m_sampleRate == m_format.m_sampleRate)
++      {
++        prefix = FlacSeekPrefix(target, start, duration, m_format.m_sampleRate,
++                                m_audioFrame.nb_frames);
++      }
+     }
+ 
+     if (m_audioFrame.nb_frames && m_skipDecodedOutput)
+@@ -497,6 +542,15 @@ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+     }
+     // Hades: the whole frame, by its own format, as samples of m_format
+     m_converter.Convert(m_audioFrame, m_decoded, m_nDecodedLen);
++    if (prefix && m_decoded && m_nDecodedLen)
++    {
++      const size_t stride = static_cast<size_t>(m_bitsPerSample / 8) * m_channels;
++      if (stride && m_nDecodedLen == stride * m_audioFrame.nb_frames)
++      {
++        m_decoded += prefix * stride;
++        m_nDecodedLen -= prefix * stride;
++      }
++    }
+   }
+ 
+   *actualsize = std::min(size, m_nDecodedLen);
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.h b/xbmc/cores/paplayer/VideoPlayerCodec.h
+index 3b393339915e73e75fb63858fbc9c4e7ab8365bf..37b364ba18615e1bbb0cc51114d0289c138cc8c6 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.h
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.h
+@@ -88,6 +88,7 @@ private:
+   std::string m_strFileName;
+   int m_nAudioStream{-1};
+   size_t m_nDecodedLen{0};
++  bool m_flac{false};
+ 
+   //! \brief Time the last Seek() was asked for, until a packet covering it has been read
+   double m_skipToPts{DVD_NOPTS_VALUE};
