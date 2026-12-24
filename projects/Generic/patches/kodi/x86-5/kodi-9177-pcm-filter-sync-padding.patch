@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:47:53 +0000
+Subject: [PATCH] [AE] Keep inserted sync pauses outside the PCM filter clock
+
+An inserted pause should neither play nor consume the filter tail.
+Limit processing to the recorded frames, including recorded silence.
+Preserve the rest of the packet and reject mismatched lengths,
+overlap or unexpected data in the padding.
+
+Exercise split and interleaved blocks, including a device change
+during an inserted pause.
+---
+ .../AudioEngine/Utils/AEPeqProcessor.cpp      | 32 ++++++++++-
+ xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h |  6 ++
+ .../Utils/test/TestAEPeqProcessor.cpp         | 55 +++++++++++++++++++
+ 3 files changed, 91 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+index 4fe2bd3846f6e45f551ea672a1f26c94b28863e9..f058c04880096b5d6452222d1269e64bf950167c 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+@@ -66,13 +66,26 @@ void Processor::Discontinuity()
+ }
+ 
+ Stamp Processor::Render(const Output& current, std::span<const Plane> planes, size_t frames)
++{
++  return RenderProgram(current, planes, frames, frames);
++}
++
++Stamp Processor::RenderProgram(const Output& current,
++                               std::span<const Plane> planes,
++                               size_t frames,
++                               size_t programFrames)
+ {
+   if (m_retired || m_output != current)
+   {
+     m_retired = true;
+     return {};
+   }
+-  if (!frames)
++  if (programFrames > frames)
++  {
++    Discontinuity();
++    return {};
++  }
++  if (!programFrames)
+     return {};
+ 
+   const size_t count = m_states.size();
+@@ -84,13 +97,28 @@ Stamp Processor::Render(const Output& current, std::span<const Plane> planes, si
+     return {};
+   }
+ 
++  if (programFrames < frames)
++  {
++    for (const auto& plane : planes)
++    {
++      const auto padding =
++          plane.original.subspan(programFrames * stride, (frames - programFrames) * stride);
++      if (std::any_of(padding.begin(), padding.end(), [](float value) { return value != 0.f; }))
++      {
++        Discontinuity();
++        return {};
++      }
++      std::copy(padding.begin(), padding.end(), plane.processed.data() + programFrames * stride);
++    }
++  }
++
+   for (size_t channel = 0; channel < count; ++channel)
+   {
+     const auto& path = m_profile->paths[channel];
+     auto& states = m_states[channel];
+     const auto& plane = planes[stride == 1 ? channel : 0];
+     const size_t first = stride == 1 ? 0 : channel;
+-    for (size_t frame = 0, i = first; frame < frames; ++frame, i += stride)
++    for (size_t frame = 0, i = first; frame < programFrames; ++frame, i += stride)
+     {
+       const float original = plane.original[i];
+       if (!(std::abs(original) <= 1.0f))
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+index 1a6d999ea5ee0018ac546304e1a05238b0b13c45..180576171b8d96751b3ce64f15f5dd5339dc7f4e 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+@@ -48,6 +48,12 @@ public:
+   // are disjoint. Supply only program audio before GUI sounds and volume.
+   // A default stamp means deliver the original, ignoring all scratch data.
+   [[nodiscard]] Stamp Render(const Output& current, std::span<const Plane> planes, size_t frames);
++  // Only the leading program frames belong to the filter clock. A pause
++  // inserted for sync is delivered as silence, without consuming history.
++  [[nodiscard]] Stamp RenderProgram(const Output& current,
++                                    std::span<const Plane> planes,
++                                    size_t frames,
++                                    size_t programFrames);
+   void Discontinuity();
+ 
+ private:
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+index 363d2a5f041dc7deac5ab5189512f87f3df31cac..0a5b3d29260bf0da65168c06529fba6b50121e40 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+@@ -163,4 +163,59 @@ TEST(TestAEPeqProcessor, AStaleRendererCannotRestartItself)
+     EXPECT_FALSE(effect->Render(OUTPUT, planes, 1).Matches(0, 17));
+   }
+ }
++
++TEST(TestAEPeqProcessor, InsertedSilenceDoesNotPlayOrConsumeTheFilterTail)
++{
++  for (const bool planar : {false, true})
++  {
++    auto effect = Start();
++    auto reference = Start();
++    ASSERT_TRUE(effect && reference);
++    // One frame of program followed by two frames inserted for synchronization.
++    std::array<float, 6> src{1.f}, dst{};
++    dst.fill(5.f);
++    const Plane packed[]{{src, dst}};
++    const Plane split[]{{std::span(src).first(3), std::span(dst).first(3)},
++                        {std::span(src).last(3), std::span(dst).last(3)}};
++    const auto planes = planar ? std::span<const Plane>(split) : std::span<const Plane>(packed);
++    const std::array<float, 4> original{1.f, 0.f, 0.f, 0.f};
++    std::array<float, 4> expected{};
++    const Plane both[]{{original, expected}};
++    ASSERT_TRUE(reference->Render(OUTPUT, both, 2).Matches(0, 17));
++    ASSERT_NE(0.f, expected[2]);
++    ASSERT_TRUE(effect->RenderProgram(OUTPUT, planes, 3, 1).Matches(0, 17));
++    EXPECT_EQ(expected[0], dst[0]);
++    for (size_t i = 1; i < dst.size(); ++i)
++      EXPECT_EQ(0.f, dst[i]);
++
++    src.fill(0.f);
++    EXPECT_FALSE(effect->RenderProgram(OUTPUT, planes, 3, 0).Matches(0, 17));
++    // A zero in the recording itself is real program. It carries the filter's response.
++    ASSERT_TRUE(effect->RenderProgram(OUTPUT, planes, 3, 3).Matches(0, 17));
++    EXPECT_EQ(expected[2], dst[0]);
++  }
++}
++
++TEST(TestAEPeqProcessor, RequiresACompleteDisjointBlockIncludingSyncPadding)
++{
++  auto effect = Start();
++  ASSERT_TRUE(effect);
++  std::array<float, 6> src{1.f}, dst{};
++  const Plane both[]{{src, dst}};
++  const Plane shortOut[]{{src, std::span(dst).first(2)}};
++  const Plane alias[]{{std::span(src).first(4), std::span(src).last(4)}};
++  EXPECT_FALSE(effect->RenderProgram(OUTPUT, both, 2, 3).Matches(0, 17));
++  EXPECT_FALSE(effect->RenderProgram(OUTPUT, shortOut, 2, 1).Matches(0, 17));
++  EXPECT_FALSE(effect->RenderProgram(OUTPUT, alias, 2, 1).Matches(0, 17));
++  EXPECT_EQ(0.f, src[2]);
++  src[3] = 0.5f;
++  EXPECT_FALSE(effect->RenderProgram(OUTPUT, both, 2, 1).Matches(0, 17));
++  src.fill(0.f);
++  ASSERT_TRUE(effect->RenderProgram(OUTPUT, both, 2, 2).Matches(0, 17));
++  EXPECT_EQ(0.f, dst[0]);
++  auto other = OUTPUT;
++  ++other.opening;
++  EXPECT_FALSE(effect->RenderProgram(other, both, 2, 0).Matches(other.account, other.opening));
++  EXPECT_FALSE(effect->RenderProgram(OUTPUT, both, 2, 2).Matches(0, 17));
++}
+ } // namespace
