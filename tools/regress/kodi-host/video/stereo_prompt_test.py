@@ -21,7 +21,8 @@ def section(source, begin, end):
 
 
 # Use the actual cached fields, setter, getter, consumer and video reset block.
-# Only the lock type and the other parts of the player are replaced here.
+# Only the lock type, where a source is and the other parts of the player are
+# replaced here.
 code = r"""
 #include <atomic>
 #include <cstdint>
@@ -32,6 +33,13 @@ code = r"""
 #include <thread>
 #include <utility>
 #include <vector>
+namespace KODI::UTILS::CONNECTION
+{
+enum class Origin
+{
+  UNKNOWN
+};
+} // namespace KODI::UTILS::CONNECTION
 class CDataCacheCore
 {
 public:
@@ -39,6 +47,8 @@ public:
 """
 # Stop at the video state itself. Unrelated owner and audio fields can follow it.
 end = "  } m_playerVideoInfo;"
+# What the player knows of its source is a type of its own, which that state holds.
+code += section(header, "  struct SSourceRead", "  };") + "  };\n"
 code += section(header, "  struct SPlayerVideoInfo", end) + end + "\n"
 code += section(header, "  void SetVideoStereoMode(", "  void SetVideoSecondView(")
 code += "  void Reset()\n  {\n"
