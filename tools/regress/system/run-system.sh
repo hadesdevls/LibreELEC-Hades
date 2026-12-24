@@ -7,7 +7,7 @@
 #   harness    regress_verdict.py --selftest, and rg_fails and rg_none on logs made for them: a mutant held to its own
 #              checks fails on another check, a signal or a sanitizer report, and "passed: 0" is a run of nothing
 #              also a runner told one stage, which must end with an error when a check of it did not pass
-#              (named_selftest)
+#              (named_selftest), and the scheduler of run_partitions.py (test_partitions.py)
 #   mkimage    scripts/mkimage (mkimage_test.sh): an image made from stand-ins with the tools of REGRESS_LE_BUILD is whole
 #              and what it says, and a run where a step fails ends with an error and leaves nothing made under the
 #              image's name; the mkimage of REGRESS_SYSTEM_BEFORE must fail exactly the 8 checks of a step that fails
@@ -187,6 +187,11 @@ stage_harness() {
   else rg_item rg_exact_checks FAILED "unexpected verdict: $got"; fi
   if got=$(named_selftest "$D"); then rg_item rg_main.stages PASSED "$got"
   else rg_item rg_main.stages FAILED "$got"; fi
+  L=$RG_W/logs/partitions.log
+  rg_log "$L" $RG_PY "$RG_LIB/test_partitions.py"
+  if [ "$(rg_exit "$L")" = 0 ] && grep -q -x OK "$L" && got=$(grep -E '^Ran [1-9][0-9]* tests? in ' "$L"); then
+    rg_item partitions PASSED "${got% in *}"
+  else rg_item partitions FAILED "$(rg_last "$L")"; fi
   rg_rm "$D"
 }
 
