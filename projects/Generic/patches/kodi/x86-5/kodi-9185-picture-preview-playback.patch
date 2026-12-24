@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 08:49:41 +0000
+Subject: [PATCH] [Hades][Video] Restore the movie profile after a local
+ preview
+
+Use the current movie decision for a temporary comparison. Keep the
+original file and folder choices and give a manual change priority.
+Discard late requests from another viewer and keep a previous movie
+out of a new comparison.
+
+Check the output and lifetime on the playback information clock.
+Only the local owner can start a preview. This does not provide a
+remote entry point or persist a choice.
+---
+ xbmc/settings/CMakeLists.txt                  |   1 +
+ xbmc/settings/HadesProfilePreview.h           |  31 +++
+ xbmc/settings/HadesProfilesKodi.cpp           | 204 ++++++++++++++++++
+ xbmc/settings/HadesProfilesKodi.h             |   1 +
+ xbmc/settings/Settings.cpp                    |   8 +
+ xbmc/utils/PlayerInfoComparison.h             |   2 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  19 ++
+ 7 files changed, 266 insertions(+)
+ create mode 100644 xbmc/settings/HadesProfilePreview.h
+
+diff --git a/xbmc/settings/CMakeLists.txt b/xbmc/settings/CMakeLists.txt
+index a44be5dd4ceb3d7e0245f8c4ea14d4ed66c79f06..4fe0f00215ed663c2505bf77d8fe0d8276ffbbf3 100644
+--- a/xbmc/settings/CMakeLists.txt
++++ b/xbmc/settings/CMakeLists.txt
+@@ -27,6 +27,7 @@ set(HEADERS AdvancedSettings.h
+             DisplaySettings.h
+             ResolutionListReplace.h
+             GameSettings.h
++            HadesProfilePreview.h
+             HadesProfiles.h
+             HadesProfilesFile.h
+             HadesProfilesKodi.h
+diff --git a/xbmc/settings/HadesProfilePreview.h b/xbmc/settings/HadesProfilePreview.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ec9c9799beb2765a97fb731f7f40494a24ec8ed
+--- /dev/null
++++ b/xbmc/settings/HadesProfilePreview.h
+@@ -0,0 +1,31 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "utils/PlayerInfoComparison.h"
++
++namespace KODI::SETTINGS::PROFILES::PREVIEW
++{
++using Comparison = UTILS::PLAYERINFO::CProfileComparison;
++
++//! Local TV owner only. The movie is the engine's video number, the account is
++//! the generation returned by ChoicesInUse and the display is the generation of
++//! the active output. Supply monotonic milliseconds and complete samples only.
++//! Retain the original decision for current. The one read back from DecisionOf
++//! after drawing the picture belongs in shown. Slots are numbered from one.
++uint64_t Rules();
++std::optional<Comparison::View> Begin(const Comparison::Reading& picture, int slot, uint64_t now);
++std::optional<Comparison::View> Observe(const Comparison::Reading& picture, uint64_t now);
++uint64_t Switch(const Comparison::Reading& picture, uint64_t now, uint64_t action, bool preview);
++
++//! The renderer can end a comparison without waiting for the viewer. It never
++//! starts a comparison or extends its deadline. A zero video ends it unconditionally.
++bool Active();
++void CheckOutput(unsigned int video, uint64_t display, uint64_t now);
++} // namespace KODI::SETTINGS::PROFILES::PREVIEW
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index 4d4a9a6f48816225bdf365366b938a051dedc742..fe14d7114c421fec8bbcc4d76c092691c06e2d03 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -10,6 +10,9 @@
+ 
+ #include "ServiceBroker.h"
+ #include "XBDateTime.h"
++#ifdef HAVE_DVBRIDGE
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++#endif
+ #include "cores/VideoPlayer/FilmChoiceFile.h"
+ #include "dialogs/GUIDialogFileBrowser.h"
+ #include "dialogs/GUIDialogNumeric.h"
+@@ -25,6 +28,7 @@
+ #include "messaging/helpers/DialogOKHelper.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
++#include "settings/HadesProfilePreview.h"
+ #include "settings/HadesProfilesFile.h"
+ #include "settings/PictureDefaultsSetting.h"
+ #include "settings/SettingControl.h"
+@@ -40,6 +44,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <mutex>
+ #include <string>
+ #include <utility>
+@@ -75,6 +80,53 @@ std::optional<Chosen> g_chosenFolder;
+ uint64_t g_chosenGeneration = 0; //!< counts what is chosen by hand (DecideFor() takes the last)
+ bool g_fileDecided = false; //!< a video of the file that plays was decided (g_kept[0] is of it)
+ 
++// A preview borrows only the first slot. Undo it before moving that slot
++// to the previous video. The chosen file, folder and menu revision stay put.
++using Comparison = PREVIEW::Comparison;
++struct Preview
++{
++  Comparison::Reading picture;
++  Comparison::Choice alternate;
++  Comparison comparison;
++
++  Preview(const Comparison::Reading& first, Comparison::Choice other, uint64_t now)
++    : picture(first), alternate(std::move(other)), comparison(first, alternate, now)
++  {
++    picture.signal = "dv"; // A view of caller-owned storage must not escape the call.
++  }
++};
++std::optional<Preview> g_preview; // protected by g_lock, like g_kept
++std::atomic<bool> g_comparing{false};
++std::atomic<uint64_t> g_rules{1};
++uint64_t g_decidedRules{};
++uint64_t g_decidedGeneration{};
++
++// Declare before acquiring either lock. Notify only after releasing both.
++struct Reread
++{
++  bool changed{};
++  ~Reread()
++  {
++#ifdef HAVE_DVBRIDGE
++    if (changed)
++      DVBRIDGE::PictureProfileChanged();
++#endif
++  }
++
++  void Withdraw()
++  {
++    if (!g_preview)
++      return;
++    if (g_kept[0].decision == g_preview->alternate)
++    {
++      g_kept[0].decision = g_preview->picture.current;
++      changed = true;
++    }
++    g_preview.reset();
++    g_comparing = false;
++  }
++};
++
+ std::string ChosenText(const std::optional<Chosen>& chosen)
+ {
+   return !chosen ? std::string("by the conditions of the profiles")
+@@ -139,6 +191,8 @@ static void DecideProfile(unsigned int video,
+                           const Facts& facts,
+                           std::optional<uint64_t> expectedChoice)
+ {
++  Reread update;
++  const uint64_t rules = PREVIEW::Rules();
+   const auto directory = CSpecialProtocol::ProfileDirectory();
+   const auto settings = SettingsNow();
+   if (!settings)
+@@ -193,9 +247,12 @@ static void DecideProfile(unsigned int video,
+       g_kept[1] = {video, decision, facts};
+     else
+     {
++      update.Withdraw();
+       if (!g_kept[0].decision || g_kept[0].video != video)
+         g_kept[1] = std::move(g_kept[0]);
+       g_kept[0] = {video, decision, facts};
++      g_decidedRules = rules;
++      g_decidedGeneration = generation;
+     }
+     g_fileDecided = true;
+     break;
+@@ -225,6 +282,7 @@ void FileOpened(const std::string& path,
+       folderKey = KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, folder);
+   }
+ 
++  Reread update;
+   std::optional<Chosen> chosen, folderChoice;
+   {
+     std::unique_lock memoryLock(g_memoryLock);
+@@ -242,6 +300,7 @@ void FileOpened(const std::string& path,
+     }
+ 
+     std::unique_lock lock(g_lock);
++    update.Withdraw();
+     g_fileKey = key;
+     g_folderKey = std::move(folderKey);
+     g_chosenFolder = std::move(folderChoice);
+@@ -273,6 +332,7 @@ static Selections ChosenForFile(uint64_t& generation)
+ 
+ bool ChooseForFile(const std::optional<Chosen>& chosen, uint64_t& generation, Scope scope)
+ {
++  Reread update;
+   const bool forFolder = scope == Scope::FOLDER;
+   if (forFolder)
+   {
+@@ -294,6 +354,7 @@ bool ChooseForFile(const std::optional<Chosen>& chosen, uint64_t& generation, Sc
+         return false;
+       if (forFolder && (g_folderKey.empty() || !g_folderMemory.Ready()))
+         return false;
++      update.Withdraw();
+       key = forFolder ? g_folderKey : g_fileKey;
+       (forFolder ? g_chosenFolder : g_chosen) = chosen;
+       generation = ++g_chosenGeneration;
+@@ -339,6 +400,139 @@ std::vector<Chosen> ChoicesInUse(int& current, uint64_t& generation, std::option
+                        folderRow ? &*folderRow : nullptr);
+ }
+ 
++namespace PREVIEW
++{
++uint64_t Rules()
++{
++  return g_rules.load();
++}
++
++bool Active()
++{
++  return g_comparing.load();
++}
++
++namespace
++{
++bool Current(const Comparison::Reading& picture)
++{
++  return g_fileDecided && g_decidedGeneration == g_chosenGeneration && g_fileDirectory &&
++         g_fileDirectory == CSpecialProtocol::ProfileDirectory() &&
++         picture.context.account == g_chosenGeneration && picture.context.movie == g_kept[0].video &&
++         picture.context.rules == g_decidedRules && g_decidedRules == Rules();
++}
++
++bool SameOwner(const Comparison::Reading& picture)
++{
++  return g_preview && picture.permission.lock() == g_preview->picture.permission.lock() &&
++         picture.reader.lock() == g_preview->picture.reader.lock();
++}
++
++bool Enabled()
++{
++  const auto settings = SettingsNow();
++  return settings && settings->GetSetting(SETTING_ON) && settings->GetBool(SETTING_ON);
++}
++} // namespace
++
++std::optional<Comparison::View> Begin(const Comparison::Reading& picture, int slot, uint64_t now)
++{
++  Facts facts;
++  {
++    std::unique_lock lock(g_lock);
++    if (g_preview || !Current(picture) || !picture.current || picture.current != g_kept[0].decision ||
++        slot < 1 || static_cast<size_t>(slot) > picture.current->count)
++      return {};
++    facts = g_kept[0].facts;
++  }
++  // Never consult Kodi settings under the picture lock. The same edition of
++  // the rules and the exact original decision must survive this lookup.
++  const auto settings = SettingsNow();
++  if (!settings || !settings->GetSetting(SETTING_ON) || !settings->GetBool(SETTING_ON))
++    return {};
++  auto other = std::make_shared<const Decision>(Decide(
++      facts, Saved(*settings, nullptr), true,
++      [&settings](const std::string& id, int value) { return ValidFor(*settings, id, value); },
++      [&settings](const std::string& id) { return CurrentOf(*settings, id); }, slot - 1));
++  std::unique_lock lock(g_lock);
++  if (g_preview || !Current(picture) || picture.current != g_kept[0].decision)
++    return {};
++  auto& state = g_preview.emplace(picture, std::move(other), now);
++  const auto view = state.comparison.Read(picture, now);
++  if (!view)
++    g_preview.reset();
++  else
++    g_comparing = true;
++  return view;
++}
++
++std::optional<Comparison::View> Observe(const Comparison::Reading& picture, uint64_t now)
++{
++  const bool enabled = Enabled();
++  Reread update;
++  std::unique_lock lock(g_lock);
++  if (!SameOwner(picture))
++    return {};
++  if (!enabled || !Current(picture))
++  {
++    update.Withdraw();
++    return {};
++  }
++  auto& state = *g_preview;
++  const auto view = state.comparison.Read(picture, now);
++  if (!state.comparison.Active())
++    update.Withdraw();
++  else
++  {
++    state.picture = picture;
++    state.picture.signal = "dv";
++  }
++  return view;
++}
++
++uint64_t Switch(const Comparison::Reading& picture, uint64_t now, uint64_t action, bool preview)
++{
++  const bool enabled = Enabled();
++  Reread update;
++  std::unique_lock lock(g_lock);
++  if (!SameOwner(picture))
++    return 0;
++  if (!enabled || !Current(picture))
++  {
++    update.Withdraw();
++    return 0;
++  }
++  auto& state = *g_preview;
++  const auto ticket = state.comparison.Request(
++      picture, now, action, preview ? Comparison::Action::PREVIEW : Comparison::Action::RESTORE);
++  if (!state.comparison.Active())
++    update.Withdraw();
++  else if (ticket)
++  {
++    state.picture = picture;
++    state.picture.signal = "dv";
++    g_kept[0].decision = state.comparison.Resolve(picture, now);
++    update.changed = true;
++  }
++  return ticket;
++}
++
++void CheckOutput(unsigned int video, uint64_t display, uint64_t now)
++{
++  const bool enabled = video && Enabled();
++  Reread update;
++  std::unique_lock lock(g_lock);
++  if (!g_preview)
++    return;
++  auto& state = *g_preview;
++  const auto& picture = state.picture;
++  if (!enabled || !Current(picture) || video != picture.context.movie ||
++      display != picture.context.display ||
++      state.comparison.Resolve(picture, now) != g_kept[0].decision || !state.comparison.Active())
++    update.Withdraw();
++}
++} // namespace PREVIEW
++
+ std::shared_ptr<const Decision> DecisionOf(unsigned int video)
+ {
+   std::unique_lock lock(g_lock);
+@@ -1307,6 +1501,16 @@ bool CProfilesSettings::OnSettingChanging(const std::shared_ptr<const CSetting>&
+   return false;
+ }
+ 
++void CProfilesSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
++{
++  if (!setting)
++    return;
++  Reread update;
++  std::unique_lock lock(g_lock);
++  ++g_rules;
++  update.Withdraw();
++}
++
+ void CProfilesSettings::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
+ {
+   if (setting && setting->GetId() == SETTING_EDIT)
+diff --git a/xbmc/settings/HadesProfilesKodi.h b/xbmc/settings/HadesProfilesKodi.h
+index c0eb639161c535c0588959b2a46da46319be53d8..75ec2a1963c914963f4cc513215c14ef90bf7cf6 100644
+--- a/xbmc/settings/HadesProfilesKodi.h
++++ b/xbmc/settings/HadesProfilesKodi.h
+@@ -99,6 +99,7 @@ public:
+   static CProfilesSettings& GetInstance();
+ 
+   bool OnSettingChanging(const std::shared_ptr<const CSetting>& setting) override;
++  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+   void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;
+ 
+ private:
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index f1ae5c344776c57ca3de5b2645cc69726da6db04..45a5dfe486d108eef6daef0df2c0c1bf45acf193 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -804,6 +804,14 @@ void CSettings::InitializeISettingCallbacks()
+   GetSettingsManager()->RegisterCallback(
+       &KODI::SETTINGS::PROFILES::CProfilesSettings::GetInstance(),
+       {KODI::SETTINGS::PROFILES::SETTING_EDIT, KODI::SETTINGS::PROFILES::SETTING_TEXT});
++  // A local change to a live picture control takes priority over a temporary comparison.
++  GetSettingsManager()->RegisterCallback(
++      &KODI::SETTINGS::PROFILES::CProfilesSettings::GetInstance(),
++      {KODI::SETTINGS::PROFILES::SETTING_ON, CSettings::SETTING_VIDEOSCREEN_HADESDVCM40,
++       CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKLIFT,
++       CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTER,
++       CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTERSTART,
++       CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTERAMOUNT});
+ 
+   GetSettingsManager()->RegisterCallback(&g_charsetConverter, {CSettings::SETTING_SUBTITLES_CHARSET,
+                                                                CSettings::SETTING_LOCALE_CHARSET});
+diff --git a/xbmc/utils/PlayerInfoComparison.h b/xbmc/utils/PlayerInfoComparison.h
+index 4ec835e90abca203e5247e99e06931aea0bd6e8d..610ae06f10ad93730a6fe96e1763e92f1d05163a 100644
+--- a/xbmc/utils/PlayerInfoComparison.h
++++ b/xbmc/utils/PlayerInfoComparison.h
+@@ -189,6 +189,8 @@ public:
+     return accepted;
+   }
+ 
++  bool Active() const { return static_cast<bool>(m_other); }
++
+   void End()
+   {
+     m_other.reset();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 789e39f20304b42d85239a77748c78f84aa93232..03135f4dca7c6b07780cc6aba2c449694963abc9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -68,6 +68,7 @@
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
++#include "settings/HadesProfilePreview.h"
+ #include "settings/HadesProfilesKodi.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -4103,6 +4104,8 @@ void DVBRIDGE::PictureProfileChanged()
+ 
+ void DVBRIDGE::NewVideo()
+ {
++  if (KODI::SETTINGS::PROFILES::PREVIEW::Active())
++    KODI::SETTINGS::PROFILES::PREVIEW::CheckOutput(0, 0, 0);
+   // what the user chose for the video before is not for this one (Hades: a choice kept for the
+   // file that opens is taken again by FileOpened())
+   if (GetOutputChoice() != OutputChoice::AUTOMATIC)
+@@ -4148,6 +4151,8 @@ void DVBRIDGE::NewVideo()
+ 
+ void DVBRIDGE::SetOutputChoice(OutputChoice choice)
+ {
++  if (KODI::SETTINGS::PROFILES::PREVIEW::Active())
++    KODI::SETTINGS::PROFILES::PREVIEW::CheckOutput(0, 0, 0);
+   // (the user chose: what was kept for the file is replaced, KeepOutputChoice())
+   g_dvChoiceKept = false;
+   const int before = g_dvOutputChoice.exchange(static_cast<int>(choice));
+@@ -13242,6 +13247,8 @@ void CWinSystemGbmGLESContext::PresentDVEndOfStream()
+ 
+ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+ {
++  if (KODI::SETTINGS::PROFILES::PREVIEW::Active())
++    KODI::SETTINGS::PROFILES::PREVIEW::CheckOutput(0, 0, 0);
+   // Hades: whatever ends native output ends the menus in Dolby Vision (for a video, unless that hands it
+   // over: m_dvMenusVideo, for the player information)
+   if (std::exchange(m_dvMenus, false))
+@@ -13699,6 +13706,18 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+     }
+   }
+   m_dvPublishTime = now;
++  // No additional work per picture. Use the existing publication clock
++  // even when Home or its last reader has disappeared.
++  if (KODI::SETTINGS::PROFILES::PREVIEW::Active())
++  {
++    const bool live = m_dvSignalling && !m_dvMenus && !m_displayAsleep &&
++                      m_outputHandover.HoldsOutput() && !m_outputHandover.HeldHdr10Tunnel() &&
++                      !m_outputHandover.HeldLowLatency() &&
++                      m_playSummary.GetState() == KODI::UTILS::PLAYBACK_SUMMARY::State::READY;
++    KODI::SETTINGS::PROFILES::PREVIEW::CheckOutput(
++        live ? DVBRIDGE::VideoNumber() : 0, m_displayDeclaresGen.load(),
++        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
++  }
+   auto* gui = CServiceBroker::GetGUI();
+   CGUIWindow* home = gui ? gui->GetWindowManager().GetWindow(WINDOW_HOME) : nullptr;
+   if (!home)
