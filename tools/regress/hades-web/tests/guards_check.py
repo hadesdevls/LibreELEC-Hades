@@ -85,5 +85,12 @@ early = [name for name in sorted(os.listdir(f'{ROOT}/xbmc/network/hadesweb')) if
          re.search(r'->Stop\(\s*false\s*\)', open(f'{ROOT}/xbmc/network/hadesweb/{name}', encoding='utf-8').read())]
 check(not early, f'timers: each one has stopped before it is started again ({early})')
 
+# The code of Kodi for the videos of a profile is asked for by its windows, and a phone opens none of them
+library = functions('xbmc/network/hadesweb/WebLibrary.cpp')
+locked = library.get('Locked', [('', '')])[0][1]
+check('videoLocked()' in locked and 'IsMasterLockUnlocked(false)' in locked and
+      library.get('Library', [('', '')])[0][1].lstrip().startswith('if (Locked())') and
+      'if (!Locked())' in library.get('TellLibrary', [('', '')])[0][1], 'library: nothing of it is told while its videos are locked')
+
 print(f'{"FAILED" if failed else "PASSED"}: {failed} failed of {total} checks')
 sys.exit(failed != 0)
