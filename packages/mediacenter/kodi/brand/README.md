@@ -64,7 +64,7 @@ The ones here were made with Pillow 12.1.1 (FreeType 2.14.2, libjpeg-turbo and z
 
 ## The typeface
 
-Jost, by indestructible type* (The Jost Project Authors, https://github.com/indestructible-type), under the SIL Open Font License 1.1 (`src/OFL.txt`). `src/Jost-VariableFont_wght.ttf` is the file `ofl/jost/Jost[wght].ttf` of https://github.com/google/fonts at commit `6e4b84c976cadb3c49a40fd9a1c203e4f7fcf2da`, unchanged but for its file name:
+Jost, by indestructible type* (The Jost Project Authors, https://github.com/indestructible-type), under the SIL Open Font License 1.1 (`src/OFL.txt`). `src/Jost-VariableFont_wght.ttf` is the file `ofl/jost/Jost[wght].ttf` of https://github.com/google/fonts at commit `2aa2768a1ab6a957bc7a6623038282a862777038`, unchanged but for its file name:
 
     6343b70971000b04c5d401c96ae08ce371086135e999d5e1e1413039c0213076  Jost-VariableFont_wght.ttf
 
