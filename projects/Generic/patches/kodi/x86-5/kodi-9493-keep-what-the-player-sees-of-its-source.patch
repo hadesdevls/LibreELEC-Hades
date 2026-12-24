@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:39:09 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Keep what the player sees of its source
+
+Whether a video that stops is waiting for the network can only be told
+from numbers that the player already has and nobody else sees: what the
+file cache has taken from the source and how long it waited for it, how
+much is held ahead and how much of the file is left, the queues, and the
+times that the playback stood without data or had to synchronise again.
+
+The player gives them to the data cache with each state of the playback,
+as counters, so that whoever reads them makes the rates over the time it
+wants. A source without a cache that counts says so.
+
+With them goes where the file is read from: this device, a server of the
+home network or the Internet. It is told from the address alone, or for a
+path from the file system it is on. Nothing is asked of the network. An
+address of this machine (an add-on that passes on a video) and a FUSE
+file system can be anything, and are said to be unknown.
+---
+ xbmc/cores/DataCacheCore.cpp           | 14 +++++
+ xbmc/cores/DataCacheCore.h             | 22 +++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 82 +++++++++++++++++++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  5 ++
+ xbmc/utils/CMakeLists.txt              |  1 +
+ xbmc/utils/SourceOrigin.h              | 81 +++++++++++++++++++++++++
+ 6 files changed, 204 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/utils/SourceOrigin.h
+
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index e3b4f6a89f11788dbef6570098a51a0776c5d020..def2f5636d71bca1a702d33e02115edf1802b456 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -268,6 +268,20 @@ int64_t CDataCacheCore::GetFileBitRate()
+   return m_playerVideoInfo.fileBitRate;
+ }
+ 
++void CDataCacheCore::SetSourceRead(const SSourceRead& read)
++{
++  std::unique_lock lock(m_videoPlayerSection);
++
++  m_playerVideoInfo.sourceRead = read;
++}
++
++CDataCacheCore::SSourceRead CDataCacheCore::GetSourceRead()
++{
++  std::unique_lock lock(m_videoPlayerSection);
++
++  return m_playerVideoInfo.sourceRead;
++}
++
+ void CDataCacheCore::SetVideoQueueLevel(int level)
+ {
+   std::unique_lock lock(m_videoPlayerSection);
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index afd154f54da9c4d1cc0ecafd6b686b4717653f9a..fad40e1b3cfec94cf1f3029162e6a6918bd479d9 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -10,6 +10,7 @@
+ 
+ #include "EdlEdit.h"
+ #include "threads/CriticalSection.h"
++#include "utils/SourceOrigin.h"
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -76,6 +77,26 @@ public:
+   //! FileBitRate()); 0 where it is not known. Cleared with the rest by Reset().
+   void SetFileBitRate(int64_t bitRate);
+   int64_t GetFileBitRate();
++  //! Hades: the source of the video that plays, as its player looked at it last: where it is, what
++  //! its cache took from it so far (XFILE::SCacheStatus), what is held ahead, and the times that
++  //! the playback stood because of it. For the player information (utils/PlaybackWatch.h), which
++  //! makes the rates and the events out of it. Cleared with the rest by Reset().
++  struct SSourceRead
++  {
++    KODI::UTILS::CONNECTION::Origin origin{KODI::UTILS::CONNECTION::Origin::UNKNOWN};
++    bool counted{false}; //!< the cache counts what it takes from its source (bytes, waitMs)
++    uint64_t bytes{0};
++    uint64_t waitMs{0};
++    int64_t forward{-1}; //!< bytes held ahead of the reader; -1: not known
++    int64_t left{-1}; //!< bytes of the file after those; -1: not known
++    int queueMs{0}; //!< held in the queues of the player
++    bool waiting{false}; //!< the player waits for data now
++    unsigned int looks{0}; //!< the times that the player looked: a seek that waits holds it too
++    unsigned int outOfData{0}; //!< the times that it ran out of data while it played
++    unsigned int resyncs{0}; //!< the times that it had to synchronise sound and picture again
++  };
++  void SetSourceRead(const SSourceRead& read);
++  SSourceRead GetSourceRead();
+   void SetVideoQueueLevel(int level);
+   int GetVideoQueueLevel();
+   void SetVideoQueueDataLevel(int level);
+@@ -299,6 +320,7 @@ protected:
+     bool m_isInterlaced;
+     int liveBitRate;
+     int64_t fileBitRate; //!< Hades: SetFileBitRate()
++    SSourceRead sourceRead; //!< Hades: SetSourceRead()
+     int queueLevel;
+     int queueDataLevel;
+   } m_playerVideoInfo;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index cb1c14f4a5f813626d93650e38f221e6cd3819e0..47a2a016a5e5ca966871d776f42d7579ab1eeb0f 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -56,6 +56,7 @@
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "filesystem/HttpSourceMemory.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "filesystem/StackDirectory.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIUtils.h"
+ #include "guilib/StereoscopicsManager.h"
+@@ -98,6 +99,9 @@
+ #include <array>
+ #include <cassert>
+ #include <chrono>
++#if defined(TARGET_LINUX)
++#include <sys/vfs.h>
++#endif
+ #include <typeinfo>
+ #include <iterator>
+ #include <limits>
+@@ -169,6 +173,52 @@ void LogLanguageVariety(const char* what,
+                 ? " (the stream chosen for this video before, which goes first)"
+                 : "");
+ }
++
++/*!
++ * \brief Hades: where the file that plays is read from, for the player information: from its
++ *        address alone (utils/SourceOrigin.h), and for a path, from the file system that it is on,
++ *        which may be a share that the system mounted
++ */
++KODI::UTILS::CONNECTION::Origin SourceOrigin(const CFileItem& item)
++{
++  using KODI::UTILS::CONNECTION::Origin;
++  std::string path = item.GetDynPath();
++  for (int depth = 0; depth < 8; ++depth)
++  {
++    if (URIUtils::IsStack(path))
++      path = XFILE::CStackDirectory::GetFirstStackedFile(path);
++    else if (URIUtils::IsSpecial(path))
++      path = CSpecialProtocol::TranslatePath(path);
++    else if (const CURL url(path); url.HasParentInHostname())
++      path = url.GetHostName();
++    else
++      break;
++  }
++  const CURL url(path);
++  Origin origin = KODI::UTILS::CONNECTION::OriginOf(url.GetProtocol(), url.GetHostName());
++#if defined(TARGET_LINUX)
++  if (origin == Origin::DEVICE && !path.empty() && path.front() == '/')
++  {
++    struct statfs fs = {};
++    if (statfs(path.c_str(), &fs) != 0)
++      return Origin::UNKNOWN;
++    switch (static_cast<unsigned int>(fs.f_type))
++    {
++      case 0x6969: // NFS
++      case 0xFF534D42: // CIFS
++      case 0xFE534D42: // SMB 2 and above
++        origin = Origin::HOME;
++        break;
++      case 0x65735546: // FUSE: a disk (NTFS, exFAT) or anything else (sshfs, a cloud)
++        origin = Origin::UNKNOWN;
++        break;
++      default:
++        break;
++    }
++  }
++#endif
++  return origin;
++}
+ } // unnamed namespace
+ 
+ class PredicateSubtitleFilter
+@@ -1271,6 +1321,7 @@ bool CVideoPlayer::OpenInputStream()
+   m_renderManager.SetDiscMenuWithoutPicture(nullptr);
+   // Hades: and what was measured of its source (SourceRate.h)
+   m_buffering = BufferingState{};
++  m_sourceRead.origin = KODI::UTILS::CONNECTION::Origin::UNKNOWN;
+ 
+   CLog::Log(LOGINFO, "Creating InputStream");
+ 
+@@ -1289,6 +1340,7 @@ bool CVideoPlayer::OpenInputStream()
+               CURL::GetRedacted(m_item.GetPath()));
+     return false;
+   }
++  m_sourceRead.origin = SourceOrigin(m_item); // (Hades)
+ 
+   // find any available external subtitles for non dvd files
+   if (!m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) &&
+@@ -3461,6 +3513,7 @@ void CVideoPlayer::OnInputWait(std::chrono::milliseconds waited)
+       m_processInfo->GetLevelVQ() <= 50)
+   {
+     SetCaching(CACHESTATE_FULL);
++    m_sourceRead.outOfData++; // (Hades)
+     m_inputWait.paused = true;
+     CLog::Log(LOGINFO,
+               "VideoPlayer: the input waits for its source ({} ms so far) and the players ran "
+@@ -3683,6 +3736,7 @@ void CVideoPlayer::HandlePlaySpeed()
+             CLog::Log(LOGDEBUG, "Stream stalled, start buffering. Audio: {} - Video: {}",
+                       m_VideoPlayerAudio->GetLevel(), m_processInfo->GetLevelVQ());
+ 
++            m_sourceRead.outOfData++; // (Hades)
+             if (m_VideoPlayerAudio->AcceptsData() && m_VideoPlayerVideo->AcceptsData())
+               SetCaching(CACHESTATE_FULL);
+             else
+@@ -3698,6 +3752,7 @@ void CVideoPlayer::HandlePlaySpeed()
+           if (audioLevel <= 50 && videoLevel <= 50)
+           {
+             SetCaching(CACHESTATE_FULL);
++            m_sourceRead.outOfData++; // (Hades)
+           }
+           else if (m_CurrentAudio.id >= 0 && m_CurrentAudio.inited &&
+                    m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+@@ -3713,6 +3768,7 @@ void CVideoPlayer::HandlePlaySpeed()
+             mode.accurate = true;
+             mode.sync = true;
+             mode.audioResync = true;
++            m_sourceRead.resyncs++; // (Hades)
+             m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+           }
+         }
+@@ -9236,7 +9292,9 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+   }
+ 
+   XFILE::SCacheStatus status;
+-  if (m_pInputStream && m_pInputStream->GetCacheStatus(&status))
++  const bool cached = m_pInputStream && m_pInputStream->GetCacheStatus(&status);
++  PublishSourceRead(cached ? &status : nullptr, queueTime); // (Hades)
++  if (cached)
+   {
+     // Hades: how fast the cache reads while playing, for a search after a seek over the internet
+     if (status.currate > 0 && m_caching == CACHESTATE_DONE)
+@@ -9278,6 +9336,28 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+   m_stateClock = GetCaughtUpClock();
+ }
+ 
++void CVideoPlayer::PublishSourceRead(const XFILE::SCacheStatus* status, double queueMs)
++{
++  auto& read = m_sourceRead;
++  read.counted = status && status->sourceCounted;
++  read.bytes = read.counted ? status->sourceBytes : 0;
++  read.waitMs = read.counted ? status->sourceWaitMs : 0;
++  read.forward = read.left = -1;
++  if (status)
++  {
++    read.forward = static_cast<int64_t>(status->forward);
++    const int64_t length = m_pInputStream->GetLength();
++    // (a file that has ended is not asked where it is: a seek takes that it has ended away)
++    const int64_t position = m_pInputStream->IsEOF() ? length : m_pInputStream->Seek(0, SEEK_CUR);
++    if (length > 0 && position >= 0)
++      read.left = std::max<int64_t>(0, length - position - read.forward);
++  }
++  read.queueMs = static_cast<int>(queueMs);
++  read.waiting = m_caching != CACHESTATE_DONE;
++  read.looks++;
++  CServiceBroker::GetDataCacheCore().SetSourceRead(read);
++}
++
+ double CVideoPlayer::GetCaughtUpClock()
+ {
+   // Let the clock catch up after seek
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 2d69da1584d8f5f4bb046d818bf4c5f465301f5d..8fdfaaee70b28b675d6f61bb8a44a41d8d59b370 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -26,6 +26,7 @@
+ #include "VideoPlayerRadioRDS.h"
+ #include "VideoPlayerSubtitle.h"
+ #include "VideoPlayerTeletext.h"
++#include "cores/DataCacheCore.h"
+ #include "cores/IPlayer.h"
+ #include "cores/MenuType.h"
+ #include "cores/VideoPlayer/DVDDemuxers/BlurayOffsetMetadata.h"
+@@ -1011,6 +1012,10 @@ protected:
+   } m_buffering;
+   //! Hades: on each pass of a buffering (ends: false), and as it ends (true)
+   void WatchBuffering(bool ends);
++  //! Hades: what the player information says of the source (CDataCacheCore::SSourceRead), with each
++  //! state of the playback; status: that of the cache, nullptr where there is none
++  void PublishSourceRead(const XFILE::SCacheStatus* status, double queueMs);
++  CDataCacheCore::SSourceRead m_sourceRead;
+ 
+   //! Hades: SupersedeHeldFile(). A read of a packet takes milliseconds; one that has lasted this
+   //! long waits for its drive or its source.
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index e1f03267a61a6e74882bbe071f628839d08dd2a5..9c67b13e102fa3d1a7c5063b5dbeeb774d97668c 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -201,6 +201,7 @@ set(HEADERS ActorProtocol.h
+             SoundOutputs.h
+             SpeakerPlan.h
+             Speed.h
++            SourceOrigin.h
+             StartBadges.h
+             Stopwatch.h
+             StreamDetails.h
+diff --git a/xbmc/utils/SourceOrigin.h b/xbmc/utils/SourceOrigin.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cffced3cda06180ca59a109976b492487c6d883a
+--- /dev/null
++++ b/xbmc/utils/SourceOrigin.h
+@@ -0,0 +1,81 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <array>
++#include <cstdio>
++#include <string_view>
++
++namespace KODI::UTILS::CONNECTION
++{
++
++//! Where the video that plays is read from
++enum class Origin
++{
++  UNKNOWN, //!< it cannot be told from its address
++  DEVICE, //!< a disk or a disc of this device
++  HOME, //!< a server of the home network
++  INTERNET
++};
++
++/*!
++ * \brief Where an address points, from what it says: nothing is asked of the network
++ *
++ * A host of this device (127.0.0.1) is a server that an add-on runs here to pass on a video that it
++ * reads from elsewhere: where is not known. A public name can point to a server of the home as
++ * well; it is reached as the Internet is, and is told so.
++ * \param protocol of the address, in lower case; empty for a plain path
++ * \param host its host, without port nor brackets, in lower case
++ */
++inline Origin OriginOf(std::string_view protocol, std::string_view host)
++{
++  constexpr std::array DEVICE{"", "file", "dvd", "udf", "iso9660", "cdda"};
++  constexpr std::array HOME{"smb", "nfs", "upnp", "zeroconf"};
++  constexpr std::array ANYWHERE{"http", "https", "ftp",  "ftps", "sftp", "ssh", "dav",
++                                "davs", "rtsp",  "rtmp", "rtp",  "mms",  "tcp", "rtmps"};
++  const auto in = [](std::string_view what, const auto& list)
++  {
++    for (const std::string_view one : list)
++      if (one == what)
++        return true;
++    return false;
++  };
++  if (in(protocol, DEVICE))
++    return Origin::DEVICE;
++  if (in(protocol, HOME))
++    return Origin::HOME;
++  if (!in(protocol, ANYWHERE) || host.empty())
++    return Origin::UNKNOWN;
++  if (host == "localhost" || host.starts_with("127.") || host == "::1")
++    return Origin::UNKNOWN;
++  if (host.find(':') != std::string_view::npos) // IPv6: the addresses of a link and of a site
++    return host.starts_with("fe80:") || host.starts_with("fc") || host.starts_with("fd")
++               ? Origin::HOME
++               : Origin::INTERNET;
++  if (host.find('.') == std::string_view::npos)
++    return Origin::HOME;
++  for (const std::string_view suffix :
++       {".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain"})
++    if (host.ends_with(suffix))
++      return Origin::HOME;
++  unsigned int a = 0, b = 0, c = 0, d = 0;
++  char more = 0;
++  std::array<char, 16> text{};
++  if (host.size() < text.size())
++  {
++    host.copy(text.data(), host.size());
++    if (std::sscanf(text.data(), "%3u.%3u.%3u.%3u%c", &a, &b, &c, &d, &more) == 4 &&
++        (a == 10 || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168) ||
++         (a == 169 && b == 254)))
++      return Origin::HOME;
++  }
++  return Origin::INTERNET;
++}
++
++} // namespace KODI::UTILS::CONNECTION
