@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:27 +0000
+Subject: [PATCH] [Hades][Utils] Read JSON of no more than 256 levels
+
+A CVariant is copied, freed and written by functions that call
+themselves once a level. The reader takes 256 levels, and what has more
+does not parse, as anything else that is no JSON for Kodi.
+
+The deepest that Kodi has of its own, the description of its JSON-RPC,
+has 11. 256 take some 60 KB of stack to write, the dearest of the three;
+the threads of Kodi have 8 MB.
+---
+ xbmc/utils/JSONVariantParser.cpp          | 32 +++++++++++++++++-----
+ xbmc/utils/test/TestJSONVariantParser.cpp | 33 +++++++++++++++++++++++
+ 2 files changed, 59 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/utils/JSONVariantParser.cpp b/xbmc/utils/JSONVariantParser.cpp
+index b4681f8a27ac74e5a0def9889679f9c21192f5b1..2cb22f570cbeceb9009e0b3bec4a3e79f340f478 100644
+--- a/xbmc/utils/JSONVariantParser.cpp
++++ b/xbmc/utils/JSONVariantParser.cpp
+@@ -10,6 +10,18 @@
+ 
+ #include <nlohmann/json.hpp>
+ 
++namespace
++{
++/*!
++ * \brief How many arrays and objects may be inside each other
++ *
++ * CVariant copies and frees what it holds by calling itself for each level, and so do the writer and nlohmann-json: a text
++ * of a few 10 KB with nothing but brackets can end the stack of a thread, and with it the application. The deepest JSON of
++ * Kodi itself has 11 levels (the methods of JSON-RPC); 256 of them take some 60 KB of stack to be written again.
++ */
++constexpr size_t MAX_DEPTH = 256;
++} // namespace
++
+ class CJSONVariantParserHandler : public nlohmann::json::json_sax_t
+ {
+ public:
+@@ -41,6 +53,7 @@ private:
+     return true;
+   }
+ 
++  bool Begin(CVariant::VariantType type);
+   void PushObject(CVariant variant);
+   void PopObject();
+ 
+@@ -102,9 +115,7 @@ bool CJSONVariantParserHandler::binary(binary_t& b)
+ 
+ bool CJSONVariantParserHandler::start_object(std::size_t elements)
+ {
+-  PushObject(CVariant::VariantTypeObject);
+-
+-  return true;
++  return Begin(CVariant::VariantTypeObject);
+ }
+ 
+ bool CJSONVariantParserHandler::key(std::string& str)
+@@ -123,9 +134,7 @@ bool CJSONVariantParserHandler::end_object()
+ 
+ bool CJSONVariantParserHandler::start_array(std::size_t elements)
+ {
+-  PushObject(CVariant::VariantTypeArray);
+-
+-  return true;
++  return Begin(CVariant::VariantTypeArray);
+ }
+ 
+ bool CJSONVariantParserHandler::end_array()
+@@ -142,6 +151,17 @@ bool CJSONVariantParserHandler::parse_error(std::size_t position,
+   return false;
+ }
+ 
++bool CJSONVariantParserHandler::Begin(CVariant::VariantType type)
++{
++  // false ends the reading: nothing is given to who asked, as with a text that is not JSON
++  if (m_parse.size() >= MAX_DEPTH)
++    return false;
++
++  PushObject(type);
++
++  return true;
++}
++
+ void CJSONVariantParserHandler::PushObject(CVariant variant)
+ {
+   const auto variant_type = variant.type();
+diff --git a/xbmc/utils/test/TestJSONVariantParser.cpp b/xbmc/utils/test/TestJSONVariantParser.cpp
+index b8556b06bce0df6137e0e128a98d1d2a59ab9d02..e8bfb8eb45251260dff74e3ff60b155e5226ecfb 100644
+--- a/xbmc/utils/test/TestJSONVariantParser.cpp
++++ b/xbmc/utils/test/TestJSONVariantParser.cpp
+@@ -155,6 +155,39 @@ TEST(TestJSONVariantParser, CanParseObject)
+   ASSERT_STREQ("bar", variant["foo"]["sub-foo"].asString().c_str());
+ }
+ 
++TEST(TestJSONVariantParser, RefusesTooManyLevels)
++{
++  const auto nested = [](size_t levels, const std::string& open, const std::string& close)
++  {
++    std::string text;
++    for (size_t i = 0; i < levels; ++i)
++      text += open;
++    text += "1";
++    for (size_t i = 0; i < levels; ++i)
++      text += close;
++    return text;
++  };
++
++  CVariant variant("before");
++  ASSERT_TRUE(CJSONVariantParser::Parse(nested(256, "[", "]"), variant));
++  ASSERT_TRUE(CJSONVariantParser::Parse(nested(256, "{\"a\":", "}"), variant));
++  ASSERT_TRUE(CJSONVariantParser::Parse(nested(128, "[{\"a\":", "}]"), variant));
++
++  variant = CVariant("before");
++  ASSERT_FALSE(CJSONVariantParser::Parse(nested(257, "[", "]"), variant));
++  ASSERT_FALSE(CJSONVariantParser::Parse(nested(257, "{\"a\":", "}"), variant));
++  ASSERT_FALSE(CJSONVariantParser::Parse(nested(1000000, "[", "]"), variant));
++  ASSERT_FALSE(CJSONVariantParser::Parse(std::string(1000000, '['), variant));
++  ASSERT_STREQ("before", variant.asString().c_str());
++
++  // side by side they are as many as they are, and in a text they are letters
++  std::string many = "[";
++  for (size_t i = 0; i < 1000; ++i)
++    many += "[],";
++  ASSERT_TRUE(CJSONVariantParser::Parse(many + "\"" + std::string(1000, '[') + "\"]", variant));
++  ASSERT_EQ(1001U, variant.size());
++}
++
+ TEST(TestJSONVariantParser, CanParseArray)
+ {
+   CVariant variant;
