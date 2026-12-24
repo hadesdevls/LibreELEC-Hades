@@ -61,7 +61,7 @@ struct Checks
       std::fprintf(stderr, "Home sources: %s\n", label);
     }
   }
-} editor, profiles, availability, searches, focus, returns, notes, words, browse, rows, page, place;
+} editor, profiles, availability, searches, focus, returns, notes, words, browse, rows, page, recent, place;
 
 struct Trace
 {
@@ -98,6 +98,27 @@ struct CURL
   std::string GetProtocolOptions() const { return path.find('|') == std::string::npos ? "" : "opt"; }
 };
 
+struct
+{
+  // Two bytes at the most, which is what the test has. Others are not converted.
+  bool utf8ToW(const std::string& text, std::wstring& wide, bool flip) const
+  {
+    if (flip)
+      std::abort();
+    wide.clear();
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+      const auto c = static_cast<unsigned char>(text[i]);
+      if (c < 0x80)
+        wide += static_cast<wchar_t>(c);
+      else if ((c & 0xE0) == 0xC0 && ++i < text.size())
+        wide += static_cast<wchar_t>((c & 0x1F) << 6 | (text[i] & 0x3F));
+      else
+        return false;
+    }
+    return true;
+  }
+} g_charsetConverter;
 namespace StringUtils
 {
 template<typename Value>
@@ -111,6 +132,31 @@ void ToLower(std::string& s)
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 }
 bool EqualsNoCase(const std::string& a, const std::string& b) { return a == b; }
+void ToLower(std::wstring& s)
+{
+  // The capitals of Latin-1 and Cyrillic
+  for (wchar_t& c : s)
+    if ((c >= L'A' && c <= L'Z') || (c >= 0xC0 && c <= 0xDE) || (c >= 0x410 && c <= 0x42F))
+      c += 32;
+}
+Strings Split(const std::string& text, const std::string& at)
+{
+  Strings parts;
+  for (size_t from = 0, to;; from = to + at.size())
+  {
+    to = text.find(at, from);
+    parts.push_back(text.substr(from, to - from));
+    if (to == std::string::npos)
+      return parts;
+  }
+}
+std::string Join(const Strings& parts, const std::string& between)
+{
+  std::string text;
+  for (const auto& part : parts)
+    text += (&part == parts.data() ? "" : between) + part;
+  return text;
+}
 void Trim(std::string& s)
 {
   s.erase(0, std::min(s.find_first_not_of(' '), s.size()));
@@ -2580,11 +2626,196 @@ void SearchPage()
        (!request || !request->wanted) && state.extensions.events.handlers.empty() &&
        !CScriptText::Waiting());
   h.Init(WINDOW_HADES_SEARCH, WINDOW_HADES_SEARCH);
-  h.Act("search", {}, {{"matrix"}});
+  trace.opened.clear();
+  h.Act("search");
   p.Open();
+  page("the last searches, the next time", p.Get("Start") == "1" && p.States().empty() &&
+       p.Get("Last.1") == "dune" && p.Get("Last.2") == "matrix" && p.Get("Last.3").empty());
+  p.Click(28262);
+  p.FrameMove();
+  page("one of them searched for again", p.Get("Text") == "matrix" && p.Get("Start").empty() &&
+       p.Get("1.State") == "loading" && p.focused == 28200);
   state.profile.video = true;
   p.FrameMove();
   page("cleared when locked", !p.lists[28201].provider && p.States().empty() && p.Get("Text").empty());
+}
+
+void LastSearches()
+{
+  const std::string file = "7:special://profile/hades-searches.txt";
+  auto& disk = XFILE::CFile::disk;
+  const std::string mix = "plugin://plugin.video.mix/find";
+  const auto start = [&mix](Home& h)
+  {
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    SearchIn(lookup, "", "*");
+    SearchIn(mix, "", "*");
+    trace = {};
+  };
+  {
+    // Nothing to offer: the keyboard at once, as always. What is typed is the first of them.
+    Home h;
+    Results p;
+    start(h);
+    h.Act("search", {}, {{" The Matrix "}});
+    recent("the keyboard while there are none", CGUIKeyboardFactory::shown == 1 && disk[file] == "The Matrix\n");
+    p.Open();
+    recent("straight to the results", p.Get("Start").empty() && p.States() == "loading loading");
+    // The same words in another case are the same search, as they were typed last, and go first.
+    for (const char* text : {"dune", "alien", "THE MATRIX", "THE MATRIX"})
+    {
+      CGUIKeyboardFactory::plan = {{text}};
+      p.Click(28200);
+    }
+    recent("no search twice, the newest first", disk[file] == "THE MATRIX\nalien\ndune\n");
+    recent("in any alphabet", (disk[file] = "Pel\u00edcula\n\u0414\u044e\u043d\u0430\nPEL\u00cdCULA\n"
+                                            "\u0434\u042e\u043d\u0430\n\u6c99\u4e18\n\u6c99\u4e18\n",
+           RecentSearches(7) == Strings{"Pel\u00edcula", "\u0414\u044e\u043d\u0430", "\u6c99\u4e18"}));
+    disk[file] = "THE MATRIX\nalien\ndune\n";
+    CGUIKeyboardFactory::plan = {{"nothing", false}};
+    p.Click(28200);
+    recent("a search that was not made", disk[file] == "THE MATRIX\nalien\ndune\n");
+    for (const char* text : {"1", "2", "3", "4", "5", "6"})
+    {
+      CGUIKeyboardFactory::plan = {{text}};
+      p.Click(28200);
+    }
+    recent("eight at the most", disk[file] == "6\n5\n4\n3\n2\n1\nTHE MATRIX\nalien\n");
+    // What a list would show in another way than it was typed is searched for, and not kept.
+    for (const std::string& text : {std::string("[B]bold[/B]"), std::string("two\nlines"), std::string(121, 'x')})
+    {
+      CGUIKeyboardFactory::plan = {{text}};
+      p.Click(28200);
+      recent("not kept", p.Get("Text") == text && disk[file].starts_with("6\n5\n"));
+    }
+    p.Leave(WINDOW_HOME);
+  }
+  {
+    Home h;
+    Results p;
+    start(h);
+    disk[file] = "matrix\ndune\n";
+    const int asked = trace.asked;
+    h.Act("search");
+    p.Open();
+    recent("the page before there are words", CGUIKeyboardFactory::shown == 0 && trace.asked == asked &&
+           p.Get("Start") == "1" && p.Get("Last.1") == "matrix" && p.Get("Last.2") == "dune" &&
+           p.Get("Last.3").empty() && p.Get("Text").empty() && p.States().empty() && p.focused == 28200);
+    recent("where it searches", p.Get("1.In.Label") == "Alpha / search?type=movie" &&
+           p.Get("1.In.Icon") == "special://skin/icon.png" && p.Get("2.In.Label") == "Alpha / find" &&
+           p.Get("3.In.Label").empty() && p.Get("1.Label").empty());
+    p.Click(28263);
+    recent("nothing behind an empty place", p.Get("Start") == "1" && trace.opened.size() == 1);
+    CGUIKeyboardFactory::plan = {{"nothing", false}};
+    p.Click(28200);
+    recent("the keyboard closed: as it was", p.Get("Start") == "1" && p.Get("Last.2") == "dune" &&
+           p.focused == 28200);
+    p.focused = 28262;
+    p.Click(28262);
+    p.FrameMove();
+    recent("searched for again, and first now", p.Get("Text") == "dune" && p.Get("Start").empty() &&
+           p.Get("Last.1").empty() && p.Get("1.In.Label").empty() && p.States() == "loading loading" &&
+           CGUIKeyboardFactory::shown == 1 && disk[file] == "dune\nmatrix\n" && p.focused == 28200);
+    p.Leave(WINDOW_HOME);
+    recent("nothing left of it", p.Get("Start").empty() && p.Get("Text").empty());
+  }
+  {
+    // Forgotten: the file goes, and the focus does not stay on a button that went.
+    Home h;
+    Results p;
+    start(h);
+    disk[file] = "matrix\ndune\n";
+    h.Act("search");
+    p.Open();
+    p.focused = 28260;
+    p.Click(28260);
+    recent("forgotten", !disk.contains(file) && p.Get("Start") == "1" && p.Get("Last.1").empty() &&
+           p.Get("Last.2").empty() && p.Get("1.In.Label") == "Alpha / search?type=movie" && p.focused == 28200);
+    p.Click(28261);
+    recent("nothing to search for there", p.Get("Start") == "1");
+    CGUIKeyboardFactory::plan = {{"dune"}};
+    p.Click(28200);
+    recent("and typed again", p.Get("Text") == "dune" && disk[file] == "dune\n");
+    p.Leave(WINDOW_HOME);
+  }
+  {
+    // The only add-on was never searched: its results open in it, also from here. Back, the page is there.
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    SearchIn(lookup);
+    disk[file] = "matrix\ndune\n";
+    trace = {};
+    h.Act("search");
+    p.Open();
+    trace.opened.clear();
+    p.Click(28262);
+    recent("in the add-on, the first time", Opened(lookup, true) && disk[file] == "dune\nmatrix\n");
+    addons.pages[lookup] = {{Movie(first, "Dune")}, Page::TEXT};
+    p.Leave(WINDOW_VIDEO_NAV);
+    Videos();
+    recent("the words that were chosen", addons.given == Strings{"dune"});
+    windows.active = WINDOW_HADES_SEARCH;
+    p.OnInitWindow();
+    recent("back on the page", p.Get("Start") == "1" && p.Get("Last.1") == "dune" && p.Get("Last.2") == "matrix");
+    trace.opened.clear();
+    p.Click(28262);
+    p.FrameMove();
+    recent("here from then on", p.Get("Text") == "matrix" && p.States() == "loading" && trace.opened.empty());
+    p.Leave(WINDOW_HOME);
+  }
+  {
+    // Another profile has its own, and a file that something else wrote gives only plain words.
+    Home h;
+    Results p;
+    start(h);
+    disk[file] = "matrix\n";
+    state.profile.id = 19;
+    recent("of each profile", RecentSearches(19).empty() && RecentSearches(7).empty());
+    state.profile.id = 7;
+    disk[file] = "a\n\n[B]b[/B]\nA\n c\n" + std::string(300, 'x') + "\nd\r\ne\nf\ng\nh\ni\nj\nk\nl";
+    recent("only plain words", RecentSearches(7) == Strings{"a", "e", "f", "g", "h", "i", "j", "k"});
+    disk[file] = std::string(17 * 1024, 'x');
+    recent("not a large file", RecentSearches(7).empty());
+    disk[file] = "matrix\n";
+    state.profile.video = true;
+    recent("nor for a locked one", RecentSearches(7).empty());
+    ForgetSearches(7);
+    recent("that takes nothing away either", disk[file] == "matrix\n");
+    state.profile.video = false;
+    h.Act("search");
+    p.Open();
+    state.profile.video = true;
+    p.FrameMove();
+    recent("cleared when locked", p.Get("Start").empty() && p.Get("Last.1").empty() && p.Get("1.In.Label").empty());
+  }
+  {
+    // A full disk: the search goes on, and the file that was there stays whole.
+    Home h;
+    Results p;
+    start(h);
+    disk[file] = "matrix\n";
+    XFILE::CFile::full = true;
+    h.Act("search");
+    p.Open();
+    CGUIKeyboardFactory::plan = {{"dune"}};
+    p.Click(28200);
+    recent("a full disk", p.Get("Text") == "dune" && disk[file] == "matrix\n" && trace.notices.empty() &&
+           !disk.contains(file + ".new"));
+    p.Leave(WINDOW_HOME);
+  }
+  {
+    // A skin that has no page keeps the keyboard.
+    Home h;
+    Results p;
+    start(h);
+    state.gui.skin->page = false;
+    disk[file] = "matrix\n";
+    h.Act("search", {{""}}, {{"dune"}});
+    recent("no page, no last searches", CGUIKeyboardFactory::shown == 1);
+  }
 }
 
 void Menu()
@@ -2706,6 +2937,7 @@ int main()
   RowStates();
   Answers();
   SearchPage();
+  LastSearches();
   Menu();
   Configure();
   Profiles();
@@ -2719,7 +2951,7 @@ int main()
   for (const auto& [name, checks] : std::initializer_list<std::pair<const char*, const Checks&>>{
            {"editor", editor}, {"profiles", profiles}, {"availability", availability},
            {"search", searches}, {"focus", focus}, {"return", returns}, {"notes", notes},
-           {"words", words}, {"folders", browse}, {"rows", rows}, {"page", page}, {"menu", place}})
+           {"words", words}, {"folders", browse}, {"rows", rows}, {"page", page}, {"recent", recent}, {"menu", place}})
   {
     std::printf(" %s %d/%d", name, checks.failed, checks.total);
     failed += checks.failed;
