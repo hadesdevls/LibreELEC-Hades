@@ -351,7 +351,7 @@ It changes only together with a change of the display mode that happens anyway (
 
 ### Picture in step with its sound
 
-**What it does.** On every driver, the picture left the PC one refresh before its sound: 42 ms at 24 Hz. Hades now measures when each frame really reaches the screen and shows it with its sound. Which frames are seen, and for how long, does not change. If you had set *Audio offset* to make up for it, set it back to 0.
+**What it does.** On every driver, the picture left the PC one refresh before its sound: 42 ms at 24 Hz. Hades now measures when each frame really reaches the screen and shows it with its sound. Which frames are seen, and for how long, does not change. A film on a display that stays at 60 Hz cannot start every frame with its sound: since 2.1 each starts around it, 8 ms from it at most. If you had set *Audio offset* to make up for it, set it back to 0.
 
 **Where.** *Settings > Player > Videos > Picture in step with its sound*, Advanced, on.
 
