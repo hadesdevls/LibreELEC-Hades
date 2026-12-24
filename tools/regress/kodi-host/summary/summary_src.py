@@ -206,11 +206,32 @@ need(0 < absolute.find('if (std::isnan(fPercent))') <
      'music: scale a percentage seek with one track and the same arithmetic used when opening')
 relative = body(music, 'void PAPlayer::Seek(bool')
 need(0 < relative.find('std::unique_lock lock(m_streamsLock);') <
-     relative.find('SeekTime(AudioTime::RelativeSeek(m_playerGUIData.m_time, m_playerGUIData.m_totalTime,') <
+     relative.find('if (!m_currentStream)') <
+     relative.find('const int64_t pending = m_currentStream->PendingSeek();') <
+     relative.find('const int64_t from = pending >= 0 ? pending : m_playerGUIData.m_time;') <
+     relative.find('SeekTime(AudioTime::RelativeSeek(from, m_playerGUIData.m_totalTime,') <
      relative.find('settings->m_musicUseTimeSeeking,') <
      relative.find('settings->m_musicTimeSeekForwardBig, seconds, percent)') and
      'AudioTime::TrackPosition(iTime, m_playerGUIData.m_totalTime)' in body(music, 'void PAPlayer::SeekTime('),
      'music: a relative jump reads the position and duration of the same track')
+pending = body(music, 'int64_t PAPlayer::StreamInfo::PendingSeek() const')
+seek_time = body(music, 'void PAPlayer::SeekTime(')
+need(0 < pending.find('if (m_pausedSeek >= 0)') < pending.find('return m_pausedSeek;') <
+     pending.find('if (m_seekFrame < 0 || !m_audioFormat.m_sampleRate)') < pending.find('return -1;') <
+     pending.find('AudioTime::Milliseconds(m_seekFrame, m_audioFormat.m_sampleRate)') <
+     pending.find('AudioTime::TrackPosition(time - m_startOffset, AudioTime::TrackDuration(m_startOffset, end))'),
+     'music: a queued frame gives a track position, including position zero')
+need(0 < seek_time.find('std::unique_lock lock(m_streamsLock);') <
+     seek_time.find('const int64_t pending = m_currentStream->PendingSeek();') <
+     seek_time.find('iTime - (pending >= 0 ? pending : GetTimeInternal())') <
+     seek_time.find('m_currentStream->m_seekFrame = frame;') <
+     seek_time.find('m_callback.OnPlayBackSeek(iTime, seekOffset);'),
+     'music: publish the new seek with an offset from the previous request')
+need(0 < pa_switch.find('if (const int64_t pending = si->PendingSeek(); pending >= 0)') <
+     pa_switch.find('currentTime = si->m_startOffset + pending;') <
+     pa_switch.find('if (!si->m_decoder.SetStream(iStream))') <
+     pa_switch.find('si->m_decoder.Seek(currentTime);') < pa_switch.find('si->m_seekFrame = -1;'),
+     'music: carry the requested file position into a new stream before clearing it')
 need('if (bLargeStep)' in relative and all(
      f'{variable} = bPlus ? settings->m_music{kind}SeekForward{suffix} : '
      f'settings->m_music{kind}SeekBackward{suffix};' in relative

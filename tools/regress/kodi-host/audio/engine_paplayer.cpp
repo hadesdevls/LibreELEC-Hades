@@ -468,6 +468,7 @@ class CuePlayback : public MusicPlayerTest
 {
 protected:
   void ReusePausedPlayer(bool closeFirst);
+  void OverlappingSeeks(bool paused, bool changeStream = false);
 
   static CFileItem Track(int start, int end, unsigned int rate = RATE,
                          const std::string& path = "album.test")
@@ -847,4 +848,142 @@ TEST_F(CuePlayback, OpenNextSongDuringPause)
 TEST_F(CuePlayback, ReopenAfterCloseDuringPause)
 {
   ReusePausedPlayer(true);
+}
+
+// Make the second caller enter while the notification for the first
+// seek is still in progress. Both requests precede the next refill.
+void CuePlayback::OverlappingSeeks(bool paused, bool changeStream)
+{
+  struct Listener : SeekListener
+  {
+    PAPlayer* player{nullptr};
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool waiting{false};
+    bool second{false};
+    bool done{false};
+    bool timedOut{false};
+    unsigned int calls{0};
+    std::thread::id first;
+    bool differentThreads{false};
+
+    void OnPlayBackSeek(int64_t time, int64_t delta) override
+    {
+      std::unique_lock lock(mutex);
+      SeekListener::OnPlayBackSeek(time, delta);
+      if (++calls == 1)
+      {
+        first = std::this_thread::get_id();
+        waiting = true;
+        wake.notify_all();
+        if (!wake.wait_for(lock, 2s, [&] { return second; }))
+          timedOut = true;
+      }
+      else
+        differentThreads = first != std::this_thread::get_id();
+    }
+
+    void OnPlayBackSpeedChanged(int speed) override
+    {
+      if (speed != 2)
+        return;
+      // Between iterations of the playback loop, use ordinary playback
+      // speed for both calls and defer the next refill until both return.
+      player->SetSpeed(1);
+      player->SeekPercentage(50);
+      std::unique_lock lock(mutex);
+      if (!wake.wait_for(lock, 2s, [&] { return done; }))
+        timedOut = true;
+    }
+  } cb;
+  PAPlayer player(cb);
+  cb.player = &player;
+  const auto song = Track(840, 8840, RATE, changeStream ? "alternate.test" : "album.test");
+  if (paused)
+  {
+    ASSERT_NO_FATAL_FAILURE(PauseMusic(player, song));
+  }
+  else
+  {
+    ASSERT_TRUE(player.OpenFile(song, CPlayerOptions{}));
+    ASSERT_TRUE(WaitFor([&] { return player.CanSeek() && Heard(); }, 3000));
+  }
+
+  std::thread first;
+  if (paused)
+    first = std::thread([&] { player.SeekPercentage(50); });
+  else
+    player.SetSpeed(2);
+
+  {
+    std::unique_lock lock(cb.mutex);
+    EXPECT_TRUE(cb.wake.wait_for(lock, 2s, [&] { return cb.waiting; }));
+    EXPECT_EQ(cb.last, 4000);
+    cb.second = true;
+    cb.wake.notify_all();
+  }
+  player.Seek(false, false, false);
+  if (changeStream)
+  {
+    EXPECT_EQ(player.GetAudioStreamCount(), 2);
+    player.SetAudioStream(1);
+  }
+  if (first.joinable())
+    first.join();
+  {
+    std::lock_guard lock(cb.mutex);
+    cb.done = true;
+    cb.wake.notify_all();
+    EXPECT_FALSE(cb.timedOut);
+    EXPECT_EQ(cb.calls, 2u);
+    EXPECT_TRUE(cb.differentThreads);
+    EXPECT_EQ(cb.offset, -80);
+    EXPECT_EQ(cb.last, 3920);
+    printf("Two callers: paused %d, target %lld, step %lld ms\n", paused,
+           static_cast<long long>(cb.last), static_cast<long long>(cb.offset));
+  }
+
+  if (changeStream)
+    EXPECT_TRUE(WaitFor([&] { return player.GetAudioStream() == 1; }, 1500));
+  if (paused)
+    ResumeMusic(player, cb, 4760);
+  else
+  {
+    // Audio already at the device can finish. The first frame of the
+    // next interval must belong to the last request and include the cue.
+    unsigned int rate = 0;
+    constexpr long expected = 4760 * RATE / 1000;
+    ASSERT_TRUE(WaitFor([&] {
+      const auto played = MusicPlayed(Device::Get().Pieces(), rate);
+      return !played.empty() && played.back().n > expected + 4800;
+    }, 2000));
+    const auto played = MusicPlayed(Device::Get().Pieces(), rate);
+    const auto start = std::find_if(played.begin(), played.end(),
+                                    [](const auto& f) { return f.n > 3 * RATE; });
+    ASSERT_NE(start, played.end());
+    EXPECT_EQ(rate, RATE);
+    EXPECT_GT(played.end() - start, 4800);
+    double maxError = 0;
+    for (auto it = start; it != played.end(); ++it)
+      maxError = std::max(maxError, std::abs(it->n - (expected + (it - start))));
+    EXPECT_LE(maxError, 0.125);
+    printf("After two callers: first %.4f, expected %ld, %td frames, max error %.4f\n",
+           start->n, expected, played.end() - start, maxError);
+  }
+  player.CloseFile();
+}
+
+TEST_F(CuePlayback, OverlappingSeeksDuringPause)
+{
+  OverlappingSeeks(true);
+}
+
+TEST_F(CuePlayback, OverlappingSeeksDuringPlayback)
+{
+  OverlappingSeeks(false);
+}
+
+TEST_F(CuePlayback, OverlappingSeeksBeforeStreamChange)
+{
+  OverlappingSeeks(false, true);
 }
