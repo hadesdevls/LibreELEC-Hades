@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 13 Nov 2026 18:28:27 +0000
+Subject: [PATCH] [NfoFile] Read no nfo without a scraper to read it for.
+
+Looking for the art a video file holds builds the FFmpeg tag loader
+without a scraper, and the tags of an mkv can name an IMDb or TMDb
+url, or hold an nfo of Kodi's to override what a scraper gives. The
+loader handed those to CNfoFile::Create(), which took the content type
+from the scraper it was given: a null dereference, reachable from the
+art dialog. Without a scraper there is nothing to read an nfo for, so
+none is read.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 84a29b65aed2d3c18974c6afb23ddffcb2467633)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/NfoFile.cpp                          |  5 +++++
+ xbmc/video/test/TestVideoTagLoaderNFO.cpp | 19 +++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/xbmc/NfoFile.cpp b/xbmc/NfoFile.cpp
+index 8e4b57fa698bce3bed2c859098d35730cb0f68b3..bf2cc54fc556c7bec3422172257e563f8687727e 100644
+--- a/xbmc/NfoFile.cpp
++++ b/xbmc/NfoFile.cpp
+@@ -180,6 +180,11 @@ CInfoScanner::InfoType CNfoFile::Create(const std::string& nfoPath, const Scrape
+    * This call is expensive as it encodes the NFO file into a URL param
+    * and executes a python interpreter for each installed python scraper.
+   */
++  // What an nfo holds depends on the content its scraper reads, as embedded art is looked for
++  // without one
++  if (!info)
++    return CInfoScanner::InfoType::NONE;
++
+   const CInfoScanner::InfoType result = TryParsing(CURL{nfoPath}, info->Content());
+   if (result == CInfoScanner::InfoType::ERROR_NFO)
+     return CInfoScanner::InfoType::NONE;
+diff --git a/xbmc/video/test/TestVideoTagLoaderNFO.cpp b/xbmc/video/test/TestVideoTagLoaderNFO.cpp
+index be6f206b95fc6331fe09a9cc67580a1f7c914c7c..f7b2c5f737cd444919e623ffa896ba8f226b27a4 100644
+--- a/xbmc/video/test/TestVideoTagLoaderNFO.cpp
++++ b/xbmc/video/test/TestVideoTagLoaderNFO.cpp
+@@ -7,8 +7,11 @@
+  */
+ 
+ #include "FileItem.h"
++#include "NfoFile.h"
+ #include "URL.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
+ #include "platform/Filesystem.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+@@ -213,3 +216,19 @@ TEST_P(DiscNfoTestFixture, FindNFO)
+ INSTANTIATE_TEST_SUITE_P(TestVideoTagLoaderNFO,
+                          DiscNfoTestFixture,
+                          testing::ValuesIn(disc_nfo_tests));
++
++// An nfo isn't read without a scraper, as when the art held in a video file is looked for, whose
++// tags can name a scraper's url
++TEST(TestVideoTagLoaderNFO, AnNfoIsNotReadWithoutAScraper)
++{
++  const std::string folder{
++      CSpecialProtocol::TranslatePath("special://temp/TestVideoTagLoaderNFO/")};
++  ASSERT_TRUE(XFILE::CDirectory::Create(folder));
++  const std::string nfo{URIUtils::AddFileToFolder(folder, "Film.nfo")};
++  std::ofstream(nfo, std::ios::out | std::ios::binary) << "<movie><title>Film</title></movie>";
++
++  CNfoFile reader;
++  EXPECT_EQ(CInfoScanner::InfoType::NONE, reader.Create(nfo, nullptr));
++
++  XFILE::CDirectory::RemoveRecursive(folder);
++}
