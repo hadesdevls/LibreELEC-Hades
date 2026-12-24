@@ -11,6 +11,9 @@
 #
 # Off by default. The player starts hades-web.socket when its setting is on (services.hadesweb) and stops it when it is
 # off; with the system it starts only where the player left written that it is on.
+#
+# hades-key.service and what it starts are for a TV that shows nothing and no phone that was let in before: the same two
+# programs, behind a door of their own that is there only while there is a key (scripts/rescue-key).
 
 PKG_NAME="hades-web"
 PKG_VERSION="1.0"
@@ -35,7 +38,7 @@ makeinstall_target() {
   # system.d/ and tmpfiles.d/ of this package are installed by the build system
   mkdir -p ${INSTALL}/usr/lib/hades-web ${INSTALL}/usr/share/hades-web/lang
     install -m 0755 ${PKG_BUILD}/hades-web ${INSTALL}/usr/lib/hades-web/
-    install -m 0644 ${PKG_DIR}/scripts/rescue-do ${INSTALL}/usr/lib/hades-web/
+    install -m 0644 ${PKG_DIR}/scripts/rescue-do ${PKG_DIR}/scripts/rescue-key ${INSTALL}/usr/lib/hades-web/
     install -m 0644 ${PKG_DIR}/page/*.* ${INSTALL}/usr/share/hades-web/
     install -m 0644 ${PKG_DIR}/page/lang/* ${INSTALL}/usr/share/hades-web/lang/
     "${TOOLCHAIN}/bin/python3" -I -B ${PKG_DIR}/noble.py $(get_build_dir noble-curves) $(get_build_dir noble-ciphers) \
@@ -60,5 +63,10 @@ post_install() {
   add_group hadesrescue 973
   add_user hadesrescue x 973 973 "The page for a phone, without the player" "/run/hades-rescue" "/bin/false"
 
+  # ... and one who can answer a phone that nobody let in, with a key made on another computer, is a third
+  add_group hadeskey 971
+  add_user hadeskey x 971 971 "The page for a phone with a key" "/run/hades-key" "/bin/false"
+
   enable_service hades-web.socket
+  enable_service hades-key.service
 }

@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+#
+# The time of the key for one phone (hades-key.service), and the door that it opens. The init made this, with a key that
+# it took from the boot partition (hades_key_take):
+#   /storage/.hades-key/lock  the key, and in its place the phone that came with it (Kodi's network/hadesweb/rescue/Key.h)
+#   /storage/.hades-key/left  how many seconds it lasts yet, with the PC turned on: no clock can make it longer
+# When the time is over, or there is neither a key nor a phone any more, the folder goes, and the door with this. The
+# folder is of none of the copies of the settings, so that no old copy brings a key back.
+KEY=/storage/.hades-key
+RUN=/run/hades-key
+LASTS=86400
+STEP=300
+export LC_ALL=C
+umask 077
+
+ends() { rm -rf "$KEY"; echo "$1"; exit 0; }
+up() { IFS=' .' read -r seconds rest </proc/uptime && echo "$seconds"; }
+# A key that waits (22 letters), or a phone that came with it. (The other "key", of 64, is that of this side)
+holds() { grep -qE '^(key [A-Za-z0-9_-]{22}|phone .+)$' "$KEY/lock" 2>/dev/null; }
+
+# (the player that takes it away stops this too: then what is left of the folder goes. The PC that is turned off leaves it)
+trap 'holds || ends "the key for a phone was taken away: its door is closed"; exit 0' TERM
+
+[ -d "$KEY" ] && [ ! -L "$KEY" ] || ends "the folder of the key for a phone is not one: it is taken away"
+read -r left 2>/dev/null <"$KEY/left"
+case "$left" in "" | *[!0-9]* | ??????*) left=0 ;; esac
+[ "$left" -le "$LASTS" ] || left=0
+now=$(up) && until=$((now + left)) && echo "$until" >"$RUN/until" || exit 1
+open=
+while true; do
+  left=$((until - $(up)))
+  [ "$left" -gt 0 ] || ends "the key for a phone is over: nobody gets in with it any more"
+  holds || ends "there is no key for a phone any more: its door is closed"
+  step=$STEP
+  [ "$left" -gt "$STEP" ] || step=$left
+  # (what is about to pass is taken off before: a PC that is turned off meanwhile gains nothing. Where it cannot be written
+  # the file is left with nothing in it, and the key ends with this start)
+  echo $((left - step)) >"$KEY/left"
+  if [ -z "$open" ]; then
+    systemctl --no-block start hades-key-web.socket || exit 1
+    echo "there is a key for a phone (port 8421), for $(((left + 3599) / 3600)) hours at most with the PC on"
+    open=1
+  fi
+  sleep "$step"
+done

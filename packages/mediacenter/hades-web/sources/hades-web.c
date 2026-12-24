@@ -17,6 +17,9 @@
  * page of the Internet that has its own name point here does not), and that sends a box from this very page. A program
  * of the house may send a line too (home automation), and a page may not: whether its key is good is for the player.
  *
+ * Called "hades-web key" it is the porter of a phone that comes with a key (hades-key-web.service): the same, at another
+ * port and with another one behind it.
+ *
  * With the player, in packets (xbmc/network/hadesweb/Channel.h): a byte that says what it is, the number of the
  * exchange (4, little endian), the rest.
  */
@@ -51,6 +54,7 @@
 
 #define KODI_SOCKET "/run/hades-web/kodi.sock"
 #define RESCUE_SOCKET "/run/hades-web/rescue.sock" /* who answers while the player does not */
+#define KEY_SOCKET "/run/hades-key/rescue.sock" /* ... and who answers a phone that comes with a key, never the player */
 #define PAGE_FOLDER "/usr/share/hades-web"
 /* A browser opens up to six at once. Several share an address: two windows of a phone, the phones behind a router of
    the house. So an address may have those of four browsers, and never more than half of them all. */
@@ -927,16 +931,18 @@ int main(int argc, char** argv)
   const char* kodi = KODI_SOCKET;
   const char* rescue = RESCUE_SOCKET;
   const char* page = PAGE_FOLDER;
+  if (argc == 2 && strcmp(argv[1], "key") == 0) /* hades-key-web.service */
+  {
+    kodi = NULL;
+    rescue = KEY_SOCKET;
+  }
 #ifdef HADES_WEB_TEST_CARD
   if (argc == 4)
   {
-    kodi = argv[1];
+    kodi = *argv[1] == '!' ? NULL : argv[1]; /* (a phone with a key, and where it is not to go) */
     page = argv[2];
     rescue = argv[3];
   }
-#else
-  (void)argc;
-  (void)argv;
 #endif
   const char* fds = getenv("LISTEN_FDS");
   int listening = 0;
@@ -957,8 +963,8 @@ int main(int argc, char** argv)
     say("no network card with an address");
     return 1;
   }
-  const bool there = meet_kodi(kodi);
-  const bool elsewhere = there || errno == ENOENT || errno == ECONNREFUSED;
+  const bool there = kodi && meet_kodi(kodi);
+  const bool elsewhere = !kodi || there || errno == ENOENT || errno == ECONNREFUSED;
   g_player = there && answers();
   g_beside = there && !g_player;
   if (!g_player && (!elsewhere || !meet_kodi(rescue)))
