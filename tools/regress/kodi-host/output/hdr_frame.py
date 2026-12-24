@@ -704,7 +704,8 @@ void Rendering()
 }
 
 
-struct CRect { int x1 = 0, y1 = 0; int Width() const { return 1280; } int Height() const { return 720; } };
+namespace MathUtils { static int round_int(double n) { return static_cast<int>(std::lround(n)); } }
+struct CRect { int x1 = 0, y1 = 0, x2 = 1280, y2 = 720; int Width() const { return 1280; } int Height() const { return 720; } };
 struct CVideoBufferDRMPRIME
 {
   virtual ~CVideoBufferDRMPRIME() = default;
