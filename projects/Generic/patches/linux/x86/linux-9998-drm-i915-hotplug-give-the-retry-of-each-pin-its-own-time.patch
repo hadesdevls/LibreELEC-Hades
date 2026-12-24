@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:18:49 +0000
+Subject: [PATCH] drm/i915/hotplug: give the retry of each pin its own time
+
+An encoder can ask for another look at its connector a second later. The
+hotplug work has one timer for the events and the retries of all the
+pins, and that had two effects between connectors:
+
+- While a retry was pending, queueing the work for an event of another
+  pin did nothing, as the work was queued already. The event waited for
+  that retry, up to a second.
+- An event that came while the work was running queued it at once, and
+  the retry that the pass asked for at its end then moved it a second
+  away.
+
+An HDMI sink is looked at for 4 to 14 s after a hotplug with these
+patches, so another display that wakes up in that time hit this often.
+Its events were handled late, together with the other one's looks.
+
+Keep the time at which the retry of each pin is due. The work serves the
+events and the retries that are due, and is queued for the next one that
+is not. An event of one pin is served at once and leaves the retries of
+the others where they are. An event of a pin that has a retry pending is
+still served with it, as before: what is done after the HPD of a sink
+comes back counts on that. A storm is still handled at once.
+
+A single connector behaves as before.
+---
+ .../gpu/drm/i915/display/intel_display_core.h |   2 +
+ drivers/gpu/drm/i915/display/intel_hotplug.c  | 122 ++++++++++++++----
+ 2 files changed, 98 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_core.h b/drivers/gpu/drm/i915/display/intel_display_core.h
+index f28a7e82005d..e4b88cfc1a64 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_core.h
++++ b/drivers/gpu/drm/i915/display/intel_display_core.h
+@@ -179,6 +179,8 @@ struct intel_hotplug {
+ 	} stats[HPD_NUM_PINS];
+ 	u32 event_bits;
+ 	u32 retry_bits;
++	/* Hades: when the retry of each pin of retry_bits is due, in jiffies */
++	unsigned long retry_at[HPD_NUM_PINS];
+ 	struct delayed_work reenable_work;
+ 	/*
+ 	 * Hades: the CEC tunnel of the DisplayPort connectors whose HPD pin is
+diff --git a/drivers/gpu/drm/i915/display/intel_hotplug.c b/drivers/gpu/drm/i915/display/intel_hotplug.c
+index bfa9dd6b2c61..202b903d684a 100644
+--- a/drivers/gpu/drm/i915/display/intel_hotplug.c
++++ b/drivers/gpu/drm/i915/display/intel_hotplug.c
+@@ -205,17 +205,6 @@ mod_delayed_detection_work(struct intel_display *display, struct delayed_work *w
+ 	return mod_delayed_work(display->wq.unordered, work, delay);
+ }
+ 
+-static bool
+-queue_delayed_detection_work(struct intel_display *display, struct delayed_work *work, int delay)
+-{
+-	lockdep_assert_held(&display->irq.lock);
+-
+-	if (!detection_work_enabled(display))
+-		return false;
+-
+-	return queue_delayed_work(display->wq.unordered, work, delay);
+-}
+-
+ static bool
+ queue_detection_work(struct intel_display *display, struct work_struct *work)
+ {
+@@ -460,6 +449,78 @@ static u32 get_blocked_hpd_pin_mask(struct intel_display *display)
+ 	return hpd_pin_mask;
+ }
+ 
++/*
++ * Hades: hotplug_work serves the hotplug events of all the pins and the retries of the ones that
++ * asked for one, HPD_RETRY_DELAY later. With one time for all of them, an event waited for the
++ * retry of another pin: up to a second, for as long as an HDMI sink is looked at after its hotplug
++ * (4 to 14 s, intel_ddi_hotplug()). So each retry has its own time, and an event is served at once;
++ * the retries of the other pins are neither brought forward by it nor put off.
++ *
++ * An event of a pin that has a retry pending is still served with that retry, as before: what is
++ * done after a sink's HPD comes back (intel_hdmi_scdc_settle.h) counts on it.
++ */
++static u32 waiting_hpd_pin_mask(struct intel_display *display)
++{
++	struct intel_hotplug *hotplug = &display->hotplug;
++	enum hpd_pin pin;
++	u32 hpd_pin_mask = 0;
++
++	lockdep_assert_held(&display->irq.lock);
++
++	for_each_hpd_pin(pin) {
++		if (hotplug->retry_bits & BIT(pin) &&
++		    time_before(jiffies, hotplug->retry_at[pin]))
++			hpd_pin_mask |= BIT(pin);
++	}
++
++	return hpd_pin_mask;
++}
++
++/* Hades: jiffies until hotplug_work has a pin to serve; -1: it has none */
++static long hotplug_work_delay(struct intel_display *display)
++{
++	struct intel_hotplug *hotplug = &display->hotplug;
++	u32 blocked_hpd_pin_mask = get_blocked_hpd_pin_mask(display);
++	u32 waiting = waiting_hpd_pin_mask(display);
++	enum hpd_pin pin;
++	long delay = -1;
++
++	lockdep_assert_held(&display->irq.lock);
++
++	if ((hotplug->event_bits | hotplug->retry_bits) & ~blocked_hpd_pin_mask & ~waiting)
++		return 0;
++
++	for_each_hpd_pin(pin) {
++		long left;
++
++		if (!(waiting & ~blocked_hpd_pin_mask & BIT(pin)))
++			continue;
++
++		left = max((long)(hotplug->retry_at[pin] - jiffies), 0L);
++		if (delay < 0 || left < delay)
++			delay = left;
++	}
++
++	return delay;
++}
++
++/*
++ * Hades: have hotplug_work run when a pin is to be served; at once for a storm, which it switches
++ * to polling
++ */
++static void queue_hotplug_work(struct intel_display *display)
++{
++	long delay = hotplug_work_delay(display);
++	enum hpd_pin pin;
++
++	for_each_hpd_pin(pin) {
++		if (display->hotplug.stats[pin].state == HPD_MARK_DISABLED)
++			delay = 0;
++	}
++
++	mod_delayed_detection_work(display, &display->hotplug.hotplug_work, max(delay, 0L));
++}
++
+ static void i915_digport_work_func(struct work_struct *work)
+ {
+ 	struct intel_display *display =
+@@ -507,8 +568,7 @@ static void i915_digport_work_func(struct work_struct *work)
+ 	if (old_bits) {
+ 		spin_lock_irq(&display->irq.lock);
+ 		display->hotplug.event_bits |= old_bits;
+-		queue_delayed_detection_work(display,
+-					     &display->hotplug.hotplug_work, 0);
++		queue_hotplug_work(display);
+ 		spin_unlock_irq(&display->irq.lock);
+ 	}
+ }
+@@ -551,13 +611,17 @@ static void i915_hotplug_work_func(struct work_struct *work)
+ 	struct drm_connector *first_changed_connector = NULL;
+ 	int changed_connectors = 0;
+ 	u32 blocked_hpd_pin_mask;
++	enum hpd_pin retry_pin;
++	long delay;
+ 
+ 	mutex_lock(&display->drm->mode_config.mutex);
+ 	drm_dbg_kms(display->drm, "running encoder hotplug functions\n");
+ 
+ 	spin_lock_irq(&display->irq.lock);
+ 
+-	blocked_hpd_pin_mask = get_blocked_hpd_pin_mask(display);
++	/* Hades: nor the pins whose retry is not due yet (waiting_hpd_pin_mask()) */
++	blocked_hpd_pin_mask = get_blocked_hpd_pin_mask(display) |
++			       waiting_hpd_pin_mask(display);
+ 	hpd_event_bits = hotplug->event_bits & ~blocked_hpd_pin_mask;
+ 	hotplug->event_bits &= ~hpd_event_bits;
+ 	hpd_retry_bits = hotplug->retry_bits & ~blocked_hpd_pin_mask;
+@@ -572,7 +636,7 @@ static void i915_hotplug_work_func(struct work_struct *work)
+ 	if (display->hotplug.ignore_long_hpd) {
+ 		drm_dbg_kms(display->drm, "Ignore HPD flag on - skip encoder hotplug handlers\n");
+ 		mutex_unlock(&display->drm->mode_config.mutex);
+-		return;
++		goto rearm;
+ 	}
+ 
+ 	drm_connector_list_iter_begin(display->drm, &conn_iter);
+@@ -634,15 +698,20 @@ static void i915_hotplug_work_func(struct work_struct *work)
+ 	retry &= ~changed;
+ 	/* big-fella: but not an HDMI sink's SCDC recheck (intel_ddi_hotplug) */
+ 	retry |= recheck;
+-	if (retry) {
+-		spin_lock_irq(&display->irq.lock);
+-		display->hotplug.retry_bits |= retry;
+ 
+-		mod_delayed_detection_work(display,
+-					   &display->hotplug.hotplug_work,
+-					   msecs_to_jiffies(HPD_RETRY_DELAY));
+-		spin_unlock_irq(&display->irq.lock);
++rearm:
++	spin_lock_irq(&display->irq.lock);
++	hotplug->retry_bits |= retry;
++	for_each_hpd_pin(retry_pin) {
++		if (retry & BIT(retry_pin))
++			hotplug->retry_at[retry_pin] = jiffies + msecs_to_jiffies(HPD_RETRY_DELAY);
+ 	}
++
++	/* Hades: and for the retries of this pass and of the pins that it did not serve */
++	delay = hotplug_work_delay(display);
++	if (delay >= 0)
++		mod_delayed_detection_work(display, &hotplug->hotplug_work, delay);
++	spin_unlock_irq(&display->irq.lock);
+ }
+ 
+ 
+@@ -773,8 +842,7 @@ void intel_hpd_irq_handler(struct intel_display *display,
+ 	if (queue_dig)
+ 		queue_work(display->hotplug.dp_wq, &display->hotplug.dig_port_work);
+ 	if (queue_hp)
+-		queue_delayed_detection_work(display,
+-					     &display->hotplug.hotplug_work, 0);
++		queue_hotplug_work(display);
+ 
+ 	spin_unlock(&display->irq.lock);
+ }
+@@ -1106,7 +1174,7 @@ static void queue_work_for_missed_irqs(struct intel_display *display)
+ 		queue_work(hotplug->dp_wq, &hotplug->dig_port_work);
+ 
+ 	if (queue_hp_work)
+-		queue_delayed_detection_work(display, &display->hotplug.hotplug_work, 0);
++		queue_hotplug_work(display);
+ }
+ 
+ static bool block_hpd_pin(struct intel_display *display, enum hpd_pin pin)
+@@ -1254,7 +1322,9 @@ bool intel_hpd_schedule_detection(struct intel_display *display)
+ 	bool ret;
+ 
+ 	spin_lock_irqsave(&display->irq.lock, flags);
+-	ret = queue_delayed_detection_work(display, &display->hotplug.hotplug_work, 0);
++	ret = detection_work_enabled(display);
++	if (ret)
++		queue_hotplug_work(display);
+ 	spin_unlock_irqrestore(&display->irq.lock, flags);
+ 
+ 	return ret;
+-- 
+2.53.0
+
