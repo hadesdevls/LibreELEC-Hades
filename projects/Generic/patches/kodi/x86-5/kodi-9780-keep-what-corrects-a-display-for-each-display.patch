@@ -1,0 +1,487 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:51 +0000
+Subject: [PATCH] [Hades][Video] Keep what corrects a display for each display
+
+The fine adjustment, the table of greys and the measured colours of a
+television are not those of a projector. They are kept for each display,
+up to 32 of them, and the settings show those of the one that is
+connected. A text that cannot be read is not taken.
+---
+ xbmc/windowing/gbm/CMakeLists.txt   |   3 +-
+ xbmc/windowing/gbm/DisplayValues.h  | 168 +++++++++++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 172 +++++++++++++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbm.h   |  18 +++
+ 4 files changed, 356 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/DisplayValues.h
+
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index 20ebe94337b833a5065eacf1937cfd7ddb932721..f23b3e5b0c5235a14b1523b77531ed53b73b6a17 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -19,7 +19,8 @@ set(HEADERS OptionalsReg.h
+             WinSystemGbmEGLContext.h
+             GBMDPMSSupport.h
+             FramePackedOwn.h
+-            FramePackingCheck.h)
++            FramePackingCheck.h
++            DisplayValues.h)
+ 
+ if(TARGET ${APP_NAME_LC}::OpenGl)
+   list(APPEND SOURCES WinSystemGbmGLContext.cpp)
+diff --git a/xbmc/windowing/gbm/DisplayValues.h b/xbmc/windowing/gbm/DisplayValues.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a4316f99e5112df2209cc30425233ec7f529503
+--- /dev/null
++++ b/xbmc/windowing/gbm/DisplayValues.h
+@@ -0,0 +1,168 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <map>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades (3.0): what the settings say of a display, kept for each one (special://profile/hades-display-values.txt),
++ *        as its 3D LUTs are (DisplayLut.h): a PC that goes from a TV to a projector has the light, the black, the colours
++ *        and the fine adjustment of each.
++ *
++ * The settings show those of the display that is connected. For one not seen before, what is made by hand for one display
++ * alone (the fine adjustment, its greys, its colours) starts at nothing, and what the user declares of a display (its
++ * light, its black...) stays as the settings have it, which is what they did before; from then on it is its own. The first
++ * time, with nothing kept, all of it is of the display in use: nothing changes for who has one. Pure logic: a host test
++ * runs it (tools/regress of LibreELEC, kodi-host: display_values_test.cpp).
++ */
++namespace KODI::WINDOWING::GBM::DISPLAY_VALUES
++{
++
++//! At most this many displays: the ones used last stay
++constexpr size_t LIMIT = 32;
++
++//! A setting that is of the display; own: made by hand for one display alone
++struct Entry
++{
++  const char* setting;
++  bool own;
++};
++
++inline const std::array<Entry, 15>& Entries()
++{
++  static constexpr std::array<Entry, 15> entries{{
++      {"videoscreen.hadesfinesdr", true},
++      {"videoscreen.hadesfinehdr", true},
++      {"videoscreen.hadesgreysdr", true},
++      {"videoscreen.hadesgreyhdr", true},
++      {"videoscreen.hadesdisplaycolours", true},
++      {"videoscreen.hadesdvhdr10peak", false},
++      {"videoscreen.hadesdvhdr10black", false},
++      {"videoscreen.hadesdvhdr10gamut", false},
++      {"videoscreen.hadesdvsdrtarget", false},
++      {"videoscreen.hadesdvsdrwhite", false},
++      {"videoscreen.hadesdvsdrgamma", false},
++      {"videoscreen.hadesdvllmanual", false},
++      {"videoscreen.hadesdvllpeak", false},
++      {"videoscreen.hadesdvllgamut", false},
++      {"videoscreen.hadesdvllblack", false},
++  }};
++  return entries;
++}
++
++inline const Entry* EntryOf(const std::string& setting)
++{
++  const auto at = std::find_if(Entries().begin(), Entries().end(), [&](const Entry& e) { return setting == e.setting; });
++  return at == Entries().end() ? nullptr : &*at;
++}
++
++//! The values of the settings, as text
++using Values = std::map<std::string, std::string>;
++
++class CDisplayValues
++{
++public:
++  //! Lines of "display<TAB>setting<TAB>value" (an empty value too); anything else is left out
++  void Parse(const std::string& text)
++  {
++    m_displays.clear();
++    std::istringstream lines(text);
++    std::string line;
++    while (std::getline(lines, line))
++    {
++      if (!line.empty() && line.back() == '\r')
++        line.pop_back();
++      const size_t first = line.find('\t');
++      const size_t second = first == std::string::npos ? first : line.find('\t', first + 1);
++      if (first == 0 || second == std::string::npos || line.find('\t', second + 1) != std::string::npos)
++        continue;
++      const std::string setting = line.substr(first + 1, second - first - 1);
++      if (EntryOf(setting))
++        Of(line.substr(0, first))[setting] = line.substr(second + 1);
++    }
++  }
++  std::string Text() const
++  {
++    std::string text;
++    for (const auto& [display, values] : m_displays)
++      for (const auto& [setting, value] : values)
++        text += display + '\t' + setting + '\t' + value + '\n';
++    return text;
++  }
++  bool Empty() const { return m_displays.empty(); }
++
++  //! Notes the value of a setting for a display; whether anything changed
++  bool Remember(const std::string& display, const std::string& setting, const std::string& value)
++  {
++    const auto bad = [](const std::string& s) { return s.find_first_of("\t\n\r") != std::string::npos; };
++    if (display.empty() || bad(display) || bad(value) || !EntryOf(setting))
++      return false;
++    Values& values = Of(display);
++    const auto at = values.find(setting);
++    if (at != values.end() && at->second == value)
++      return false;
++    values[setting] = value;
++    return true;
++  }
++
++  /*!
++   * \brief The values that the settings are to have for a display that is connected
++   * \param now the ones that they have
++   * \param defaults the ones that they come with
++   */
++  Values For(const std::string& display, const Values& now, const Values& defaults) const
++  {
++    if (display.empty() || m_displays.empty())
++      return now;
++    const auto at = std::find_if(m_displays.begin(), m_displays.end(), [&](const auto& d) { return d.first == display; });
++    Values out = now;
++    for (auto& [setting, value] : out)
++    {
++      const Entry* entry = EntryOf(setting);
++      if (!entry)
++        continue;
++      if (at != m_displays.end())
++        if (const auto kept = at->second.find(setting); kept != at->second.end())
++        {
++          value = kept->second;
++          continue;
++        }
++      if (const auto original = defaults.find(setting); entry->own && original != defaults.end())
++        value = original->second;
++    }
++    return out;
++  }
++
++private:
++  Values& Of(const std::string& display)
++  {
++    auto at = std::find_if(m_displays.begin(), m_displays.end(), [&](const auto& d) { return d.first == display; });
++    if (at == m_displays.end())
++    {
++      if (m_displays.size() == LIMIT)
++        m_displays.erase(m_displays.begin());
++      m_displays.emplace_back(display, Values());
++    }
++    else
++      // (the last used at the end)
++      std::rotate(at, at + 1, m_displays.end());
++    return m_displays.back().second;
++  }
++  std::vector<std::pair<std::string, Values>> m_displays;
++};
++
++} // namespace KODI::WINDOWING::GBM::DISPLAY_VALUES
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index d9d6ddbb450ec9dce4e8bdaa0807dd89b6e307c5..35a3ed6a64ae729dbb327f30154b59b071acdcf9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -46,6 +46,7 @@
+ #include "drm/DVConverter.h"
+ #include "drm/DVTrial.h"
+ #include "drm/OutputHandover.h"
++#include "settings/HadesProfiles.h"
+ #include "settings/HadesProfilesKodi.h"
+ #endif
+ #include "drm/DRMLegacy.h"
+@@ -86,6 +87,9 @@
+ #include "windowing/Mode48Trial.h"
+ #include "windowing/gbm/DVPlusModeStart.h"
+ #include "windowing/gbm/HdmiVrrOff.h"
++#ifdef HAVE_DVBRIDGE
++#include "windowing/gbm/PictureByHand.h"
++#endif
+ #include "windowing/gbm/RgbRange.h"
+ #include "windowing/gbm/drm/DRMCommittedMode.h"
+ 
+@@ -94,6 +98,7 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <mutex>
++#include <set>
+ #include <string.h>
+ #include <thread>
+ #include <time.h>
+@@ -182,6 +187,23 @@ KODI::UTILS::DrivenOutput DrivenOutputOf(const KODI::WINDOWING::GBM::CDRMUtils*
+ }
+ } // namespace
+ 
++namespace
++{
++//! Hades (3.0): the settings of the picture by hand (PictureByHandKodi.h), which act on the picture that is on the screen
++bool IsPictureByHand(std::string_view id)
++{
++  constexpr std::string_view section = "videoscreen.hades";
++  if (!id.starts_with(section))
++    return false;
++  id.remove_prefix(section.size());
++  for (const std::string_view of : {"fine", "grey", "displaycolours", "map", "scenerise", "scenefall", "filmpeak", "curve",
++                                    "sat", "hue"})
++    if (id.starts_with(of))
++      return true;
++  return false;
++}
++} // namespace
++
+ CWinSystemGbm::CWinSystemGbm()
+   : m_DRM(nullptr),
+     m_GBM(std::make_unique<CGBMUtils>()),
+@@ -194,10 +216,18 @@ CWinSystemGbm::CWinSystemGbm()
+   // which would otherwise unregister the callback that is doing the applying
+   // Hades: and the 3D LUTs of the display in use (DisplayLut.h), and underscanned in the AVI
+   // InfoFrame of every picture (AviUnderscan.h)
+-  CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterCallback(
+-      this, {SETTING_VIDEOSCREEN_LIMITGUISIZE, CSettings::SETTING_VIDEOSCREEN_HADESLUT3DSDR,
+-             CSettings::SETTING_VIDEOSCREEN_HADESLUT3DHDR,
+-             CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYWAIT, AVI_UNDERSCAN::SETTING});
++  // (3.0) and what the settings say of a display, kept for each one (DisplayValues.h), and the picture by hand
++  // (PictureByHand.h), which is seen as it is moved
++  SettingsContainer watched{SETTING_VIDEOSCREEN_LIMITGUISIZE, CSettings::SETTING_VIDEOSCREEN_HADESLUT3DSDR,
++                                CSettings::SETTING_VIDEOSCREEN_HADESLUT3DHDR,
++                                CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYWAIT, AVI_UNDERSCAN::SETTING};
++  for (const auto& entry : DISPLAY_VALUES::Entries())
++    watched.insert(entry.setting);
++  for (const std::string& id : KODI::SETTINGS::PROFILES::Settings())
++    if (IsPictureByHand(id))
++      watched.insert(id);
++  watched.insert(CSettings::SETTING_VIDEOSCREEN_HADESCURVES);
++  CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterCallback(this, watched);
+   CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterSettingsHandler(
+       this);
+ }
+@@ -599,6 +629,25 @@ const char* CWinSystemGbm::StereoAdaptorReason() const
+   return DV_DUAL_MODE::WhyNoStereo(COutputHandover::DualModeVerdict(*connector), nvidia);
+ }
+ 
++bool CWinSystemGbm::OnSettingChanging(const std::shared_ptr<const CSetting>& setting)
++{
++#ifdef HAVE_DVBRIDGE
++  // Hades (3.0): a text of the picture by hand (PictureByHand.h) that cannot be read whole is not kept: whoever sent it is
++  // told, and what was there stays
++  const auto text = std::dynamic_pointer_cast<const CSettingString>(setting);
++  if (!text || text->GetValue().empty())
++    return true;
++  const std::string& id = text->GetId();
++  if (id == CSettings::SETTING_VIDEOSCREEN_HADESFINESDR || id == CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR)
++    return BY_HAND::FineOf(text->GetValue()).has_value();
++  if (id == CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS)
++    return BY_HAND::ColoursOf(text->GetValue()).has_value();
++  if (id == CSettings::SETTING_VIDEOSCREEN_HADESCURVES)
++    return BY_HAND::CurvesOf(text->GetValue()).has_value();
++#endif
++  return true;
++}
++
+ void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
+ {
+   // Hades: underscanned in the AVI InfoFrame of every picture, as the setting now says: written to
+@@ -631,6 +680,15 @@ void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& sett
+     m_displayLutsShown = key;
+     return;
+   }
++  // Hades (3.0): what the settings say of the display is that of the display in use (DisplayValues.h), and the picture by
++  // hand goes on the picture of now
++  if (setting && (DISPLAY_VALUES::EntryOf(setting->GetId()) || IsPictureByHand(setting->GetId())))
++  {
++    NoteDisplayValue(setting);
++    if (IsPictureByHand(setting->GetId()))
++      PictureByHandChanged();
++    return;
++  }
+   // Hades: the wait chosen in the settings is that of the display in use, on its connection (DisplayWait.h); not
+   // while the settings are set to that of another (ShowDisplayWait())
+   if (setting && setting->GetId() == CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYWAIT)
+@@ -6090,6 +6148,7 @@ std::string CWinSystemGbm::ScreenModeFor(const std::string& setting)
+   const std::string key = DisplayModeKey();
+   // Hades: the settings show the 3D LUTs of this display (DisplayLut.h), and its wait (DisplayWait.h)
+   DisplayLutsFollow(key);
++  DisplayValuesFollow(key);
+   DisplayWaitFollow();
+   if (key.empty())
+     return setting;
+@@ -6232,6 +6291,111 @@ void CWinSystemGbm::ShowDisplayLuts(void* userptr)
+   winSystem->m_displayLutsShown = key;
+ }
+ 
++namespace
++{
++constexpr const char* DISPLAY_VALUES_FILE = "special://profile/hades-display-values.txt";
++} // namespace
++
++void CWinSystemGbm::ReadDisplayValues()
++{
++  if (std::exchange(m_displayValuesRead, true))
++    return;
++  m_displayValues.Parse(KODI::UTILS::ReadSmallFile(DISPLAY_VALUES_FILE, 256 * 1024));
++}
++
++void CWinSystemGbm::WriteDisplayValues()
++{
++  const std::string text = m_displayValues.Text();
++  const std::string temporary = std::string(DISPLAY_VALUES_FILE) + ".new";
++  XFILE::CFile file;
++  bool written = file.OpenForWrite(temporary, true) &&
++                 file.Write(text.data(), text.size()) == static_cast<ssize_t>(text.size());
++  file.Close();
++  written = written && XFILE::CFile::Rename(temporary, DISPLAY_VALUES_FILE);
++  if (!written)
++    CLog::Log(LOGWARNING, "Picture by hand: the values of each display could not be written ({})", DISPLAY_VALUES_FILE);
++}
++
++void CWinSystemGbm::NoteDisplayValue(const std::shared_ptr<const CSetting>& setting)
++{
++  if (!DISPLAY_VALUES::EntryOf(setting->GetId()))
++    return;
++  const std::string key = DisplayModeKey();
++  std::unique_lock lock(m_displayValuesLock);
++  // (while they are being shown those of another, or of a display that they do not show yet)
++  if (m_displayValuesShowing || key.empty() || key != m_displayValuesShown)
++    return;
++  ReadDisplayValues();
++  if (m_displayValues.Remember(key, setting->GetId(), setting->ToString()))
++    WriteDisplayValues();
++}
++
++void CWinSystemGbm::DisplayValuesFollow(const std::string& key)
++{
++  if (key.empty())
++    return;
++  {
++    std::unique_lock lock(m_displayValuesLock);
++    if (key == m_displayValuesShown || key == m_displayValuesNext)
++      return;
++    m_displayValuesNext = key;
++  }
++  // (posted, as for the 3D LUTs: DisplayLutsFollow())
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_displayValuesCallback);
++}
++
++void CWinSystemGbm::ShowDisplayValues(void* userptr)
++{
++  auto* winSystem = static_cast<CWinSystemGbm*>(userptr);
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  DISPLAY_VALUES::Values now, defaults;
++  for (const auto& entry : DISPLAY_VALUES::Entries())
++    if (const auto setting = settings->GetSetting(entry.setting))
++    {
++      now[entry.setting] = setting->ToString();
++      const auto original = setting->Clone(setting->GetId());
++      original->SetCallback(nullptr);
++      original->Reset();
++      defaults[entry.setting] = original->ToString();
++    }
++  std::string key;
++  DISPLAY_VALUES::Values next;
++  {
++    std::unique_lock lock(winSystem->m_displayValuesLock);
++    key = std::exchange(winSystem->m_displayValuesNext, {});
++    if (key.empty() || key == winSystem->m_displayValuesShown)
++      return;
++    winSystem->ReadDisplayValues();
++    next = winSystem->m_displayValues.For(key, now, defaults);
++    winSystem->m_displayValuesShowing = true;
++  }
++  int changed = 0;
++  for (const auto& [id, value] : next)
++    if (value != now[id])
++      if (const auto setting = settings->GetSetting(id))
++      {
++        // (one that this build does not take is left as it is: a file of a later version)
++        if (!setting->FromString(value))
++          CLog::Log(LOGWARNING, "Picture by hand: {} of {} cannot be {}", id, key, value);
++        else
++          ++changed;
++      }
++  if (changed)
++  {
++    CLog::Log(LOGINFO, "Picture by hand: the settings show the values of {}: {} changed", key, changed);
++    settings->Save();
++  }
++  bool noted = false;
++  std::unique_lock lock(winSystem->m_displayValuesLock);
++  for (const auto& entry : DISPLAY_VALUES::Entries())
++    if (const auto setting = settings->GetSetting(entry.setting))
++      noted = winSystem->m_displayValues.Remember(key, entry.setting, setting->ToString()) || noted;
++  if (noted)
++    winSystem->WriteDisplayValues();
++  winSystem->m_displayValuesShowing = false;
++  winSystem->m_displayValuesShown = key;
++}
++
+ namespace
+ {
+ // (of the display, not of who watches it: the same for every profile)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 97cbff0aff33bb6252e6be4bc9ad10d8ae81a382..e7e42410c14237743eee3491706731c5825e0cc3 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -47,6 +47,7 @@
+ #include "windowing/gbm/DisplayLut.h"
+ #include "windowing/gbm/DisplayModeMemory.h"
+ #include "windowing/gbm/DisplaySwitch.h"
++#include "windowing/gbm/DisplayValues.h"
+ #include "windowing/gbm/DisplayWait.h"
+ #include "windowing/gbm/VrrVideo.h"
+ 
+@@ -748,6 +749,21 @@ protected:
+   //! The wait of the display in use, in ms (0: none)
+   int DisplayWaitMs();
+   void DisplayWaitFollow();
++  // Hades (3.0): what the settings say of a display, kept for each one (DisplayValues.h): the display whose values the
++  // settings show, the one that they are to show, and while they are set to them, during which nothing is noted
++  std::mutex m_displayValuesLock;
++  KODI::WINDOWING::GBM::DISPLAY_VALUES::CDisplayValues m_displayValues;
++  bool m_displayValuesRead = false;
++  std::string m_displayValuesShown;
++  std::string m_displayValuesNext;
++  bool m_displayValuesShowing = false;
++  void ReadDisplayValues(); //!< (with m_displayValuesLock)
++  void WriteDisplayValues(); //!< (with m_displayValuesLock)
++  bool OnSettingChanging(const std::shared_ptr<const CSetting>& setting) override;
++  void NoteDisplayValue(const std::shared_ptr<const CSetting>& setting);
++  void DisplayValuesFollow(const std::string& key);
++  static void ShowDisplayValues(void* userptr);
++  KODI::MESSAGING::ThreadMessageCallback m_displayValuesCallback{ShowDisplayValues, this};
+   static void ShowDisplayWait(void* userptr);
+   KODI::MESSAGING::ThreadMessageCallback m_displayWaitCallback{ShowDisplayWait, this};
+   //! ... the one that is on (the thread that draws)
+@@ -1127,6 +1143,8 @@ protected:
+   //! Hades: the output could not be turned on again after it was turned off for a change of mode:
+   //! asked to again with later frames (the GLES context, as after a flip that did not come)
+   virtual void OutputLeftOff() {}
++  //! Hades (3.0): a value of the picture by hand changed (PictureByHand.h, any thread)
++  virtual void PictureByHandChanged() {}
+   //! A display that offers Dolby Vision was seen in this session (at init, or by a later look): it
+   //! is looked at again with each video even while its EDID offers no Dolby Vision (an input
+   //! setting, a failed read), so that what it offers again is seen.
