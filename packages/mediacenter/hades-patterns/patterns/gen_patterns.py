@@ -150,6 +150,22 @@ def converter_card():
     return [("Red, green and blue on both sides", grey_pq(3), rects)]
 
 
+# skin, in % of the BT.709 signal at gamma 2.4: five of our own, from the lightest to the darkest, that every display
+# reaches in SDR and in HDR. They are what an eye judges first, and none is a grey nor a pure colour
+SKIN = (("very light", (92, 78, 70)), ("light", (84, 66, 56)), ("medium", (72, 52, 41)), ("brown", (52, 35, 27)),
+        ("dark", (34, 23, 18)))
+
+
+def skin(colour, black):
+    """a pattern for each: its codes come from colour(R'G'B' of BT.709 from 0 to 1, what it is)"""
+    out = []
+    for n, rgb in SKIN:
+        c = colour(tuple(v / 100.0 for v in rgb), "skin %s" % n)
+        out.append(("Skin: %s, BT.709 R %d, G %d, B %d %% (Y %d, Cb %d, Cr %d)" % ((n,) + rgb + c), black,
+                    [(centred(0.1), c)]))
+    return out
+
+
 def patterns_sdr():
     """[(name, background codes, [(grid rect, codes)])] of SDR: 8 bits, limited range, BT.709"""
     black = grey_sdr(0)
@@ -177,7 +193,7 @@ def patterns_sdr():
             c = colour_sdr(tuple(level / 100.0 * v for v in rgb), "%s %d" % (n, level))
             out.append(("Colour %d %%: %s (Y %d, Cb %d, Cr %d)" % (level, n, c[0], c[1], c[2]), black,
                         [(centred(0.1), c)]))
-    return out
+    return out + skin(colour_sdr, black)
 
 
 HDR_STEPS = (0, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 150, 203, 300, 400, 500, 600, 700, 800, 900, 1000)
@@ -225,7 +241,12 @@ def patterns_hdr():
             c = colour_pq(lin, "%s %s" % (gamut, n))
             out.append(("Colour %s: %s, white 100 cd/m2 (Y %d, Cb %d, Cr %d)" % (gamut, n, c[0], c[1], c[2]),
                         black, [(centred(0.1), c)]))
-    return out
+
+    def of_709(rgbp, what):
+        # (as they are seen in SDR on a display of 100 cd/m2)
+        return colour_pq(card.apply3(card.BT709_TO_BT2020, tuple(100.0 * v ** 2.4 for v in rgbp)), what)
+
+    return out + skin(of_709, black)
 
 
 # the steps near black of "Dolby Vision black", in cd/m2
