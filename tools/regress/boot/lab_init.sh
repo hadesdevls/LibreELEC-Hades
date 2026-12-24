@@ -6,7 +6,9 @@
 #   LAB_PRESS=<mode>   who is at the computer (lab_press.c); nobody without it
 #   LAB_CUT=<n>        the power goes at the command n; LAB_CUT_HOW: before (nothing of it is done), half (a file half
 #                      written), and with "sync" also all that was written before is on the disk
-#   LAB_UPDATE=yes     the update in the folder was already proven one of the update channel, and the settings copied
+#   LAB_UPDATE=yes     the update in the folder was already proven one of the update channel, and the settings copied; placed:
+#                      it was placed there by hand, and the settings copied; other: it is another build chosen in the settings
+#                      (Pc.another), the client of the update channel has nothing against it, and the settings copied
 . /lab.conf
 mount -t tmpfs tmpfs /sys/kernel/security
 mkdir /sys/kernel/security/hades
@@ -80,12 +82,26 @@ rm() { lab_step rm "$@"; /usr/bin/busybox rm "$@"; }
 dd() { lab_step dd "$@"; /usr/bin/busybox dd "$@"; }
 sync() { lab_step sync "$@"; /usr/bin/busybox sync "$@"; }
 mkdir() { lab_step mkdir "$@"; /usr/bin/busybox mkdir "$@"; }
-mount() { case "$*" in *remount*) lab_step mount "$@" ;; esac; /usr/bin/busybox mount "$@"; }
+# (what was not synced must not be on the disk: a kernel writes it by itself after some seconds, which a real computer does
+# not reach here and a slow one does, and a missing sync would not be seen)
+echo 0 >/proc/sys/vm/dirty_writeback_centisecs
+mount() {
+  case "$*" in *remount*) lab_step mount "$@" ;; esac
+  /usr/bin/busybox mount "$@" || return $?
+  case "$*" in *rw*" /storage") /usr/bin/busybox mount -o remount,rw,noatime,commit=3600 /storage ;; esac
+  return 0
+}
+chroot() { case "$*" in *" refuse "* | *rmdir*) lab_step "storage: $*" ;; esac; /usr/bin/busybox chroot "$@"; }
 umount() { case "$*" in *sysroot | *flash) lab_step umount "$@" ;; esac; /usr/bin/busybox umount "$@"; }
 hades-verity() { case "$1" in seal | put | drop) lab_step hades-verity "$@" ;; esac; /usr/bin/hades-verity "$@"; }
 if [ "$LAB_UPDATE" = yes ]; then
   hades_update_gate() { return 0; }
   hades_sb_proof() { return 0; }
+  hades_update_incoming() { return 0; }
+  hades_update_backup() { return 0; }
+elif [ "$LAB_UPDATE" = placed ]; then
+  hades_update_backup() { return 0; }
+elif [ "$LAB_UPDATE" = other ]; then
   hades_update_incoming() { return 0; }
   hades_update_backup() { return 0; }
 fi

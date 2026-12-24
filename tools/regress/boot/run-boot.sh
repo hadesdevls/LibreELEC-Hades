@@ -290,6 +290,13 @@
 #                kept in the computer outside the drive; the scripts of the boot partition asked about again; a system
 #                file read damaged said once; a Secure Boot key removed with a code; each of its 22 mutations must fail a
 #                check, and the same without 9922 and what came after it
+#   protectionlevels (3.0) one choice for all of the protection ("As it comes", "Everything on", "Everything off, as in
+#                LibreELEC") and each part of it, what starts by itself, a clean start, the copies of the settings and
+#                another build with Secure Boot, in the settings add-on (its patches 9913 and 9927 to 9929, with stand-ins
+#                for Kodi: protection_levels_test.py, with the hades-verity and the hades-autorun of the tree): the texts
+#                in every language; what is asked of the next start for each choice, and what is said of it; one of the
+#                things that start turned off and on without deleting it; what is new told once; each of its 34 mutations
+#                must fail a check, and the same without 9929, without 9928 and without 9927
 #   systemstart  (3.0) what a start does with a system that it can check and with one that it cannot, with the scripts of
 #                the boot partition and with what was decided at the computer (system_start_test.py): the init of the
 #                tree, whole, in User-Mode Linux (a kernel that runs as a program of the host: no virtual machine and no
@@ -297,6 +304,12 @@
 #                storage in files, with two releases that are two builds with a key each; who is at the computer is an
 #                input device of that kernel; each of its 32 mutations (of the init, of hades-verity and of hades-ask)
 #                must fail a check
+#   ownstart     (3.0) what a start does with what the person has and with what the person chose, in the same lab
+#                (own_start_test.py): an update to this release finds add-ons, scripts, units and rules and says and asks
+#                nothing; what is new is told once, or waits for a yes where a person chose so, and nothing is deleted;
+#                with every protection off nothing checks, asks or tells; a clean start, by the settings, by a file on the
+#                boot partition and after three starts without the interface; another build on a drive prepared for Secure
+#                Boot, with it off and on; each of its 30 mutations of the init must fail a check
 #   systemcut    (3.0) the power cut at every step of an update between releases that check their system, and from and
 #                to 2.0.1, with Secure Boot and without it, in the same lab (system_cut_test.py): after each cut a
 #                release starts by itself, with KERNEL and SYSTEM of one release and nothing left behind; each of its 3
@@ -313,6 +326,10 @@
 #                (update.sh, version_update) through the busybox of the initramfs: it says the version of the SYSTEM that
 #                is there, also after the init puts the one of before back, and nothing where it cannot be compared; read
 #                with the installer for Linux of the tree (version_file_test.sh); each of its 3 mutations must fail
+#   owncut       (3.0) the same cuts at every write that a start makes for what a person chose, or for what is new in the
+#                storage (own_cut_test.py): the protection turned off, on and back, something new that is told, refused or
+#                allowed, a clean start, and another build on a drive prepared for Secure Boot. What was chosen is done, or
+#                as it was, and never something in between; each of its mutations must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -325,7 +342,8 @@
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll sbclosed
 #                                                              powercut bootnext bootallow systemsmenu grubpatches protectionsettings
-#                                                              systemstart systemcut raiddisks installerdisk versionfile
+#                                                              protectionlevels systemstart ownstart systemcut owncut raiddisks
+#                                                              installerdisk versionfile
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1800,8 +1818,39 @@ stage_protectionsettings() {
   rg_rm $S "$T"
 }
 
-# (3.0) the two kernels for User-Mode Linux that systemstart and systemcut run the init in, of the archive of the
-# kernel of Generic (uml_kernels.sh); made once for the two stages: their folder, or, with status 1, why not
+# (3.0) one choice for all of the protection, what starts by itself, a clean start and the copies of the settings, in the
+# settings add-on (protection_levels_test.py), with the hades-verity and the hades-autorun of the tree
+stage_protectionlevels() {
+  local L v m n S=$RG_W/protectionlevels T=$RG_W/le-protectionlevels I=packages/sysutils/busybox/scripts/init
+  local A=packages/sysutils/hades-autorun/scripts
+  rg_le_tree "$T" $I $A $HADES_VERITY
+  rg_fresh $S/src
+  if [ ! -f "$T/$I" ] || [ ! -f "$T/$A/hades-autorun" ]; then
+    rg_item protection-levels FAILED "no init or no hades-autorun at $REGRESS_LE_REF"; return 1
+  fi
+  verity_here "$T" "$T/hades-verity" || { rg_item protection-levels FAILED "hades-verity does not compile"; return 1; }
+  addon_of_recipe $S/src protection-levels || return 1
+  L=$RG_W/logs/protection-levels.log
+  rg_log "$L" python3 -I -B "$HERE/protection_levels_test.py" $S/src "$T/$I" "$T/hades-verity" "$T/$A"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item protection-levels "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(sed -n "s/^    ('\([PSUHDV][0-9]*\)', .*/\1/p" "$HERE/protection_levels_test.py"); do
+    if grep -a -q "^ok:   mutation $m caught" "$L"; then rg_item protection-levels.mut.$m PASSED "$(grep -a -m1 "mutation $m caught" "$L" | cut -c7-150)"
+    else rg_item protection-levels.mut.$m FAILED "$(grep -a -m1 "mutation $m" "$L" || echo 'no line of it')"; fi
+  done
+  for n in 9929 9928 9927; do
+    if addon_without $S/src $n $S/without; then
+      L=$RG_W/logs/protection-levels.without-$n.log
+      rg_log "$L" env PROTECTION_LEVELS_MUTANT=1 python3 -I -B "$HERE/protection_levels_test.py" $S/without "$T/$I" "$T/hades-verity" "$T/$A"
+      [ "$(rg_exit $L)" != 0 ] && rg_item protection-levels.without-$n PASSED "it fails without $n: $(rg_last $L | cut -c1-120)" ||
+        rg_item protection-levels.without-$n FAILED "it passes without $n"
+    else rg_item protection-levels.without-$n FAILED "it does not reverse"; fi
+  done
+  rg_rm $S "$T"
+}
+
+# (3.0) the two kernels for User-Mode Linux that systemstart, ownstart, systemcut and owncut run the init in, of the archive of the
+# kernel of Generic (uml_kernels.sh); made once for the three stages: their folder, or, with status 1, why not
 uml_of_recipe() {
   local ver sha name tb U=$RG_W/uml
   read -r ver sha name < <(python3 -I "$HERE/../linux/dcn_packets.py" recipe "$1/packages/linux/package.mk")
@@ -1817,7 +1866,7 @@ uml_of_recipe() {
   fi
   echo "$U"
 }
-LAB_TREE="packages/linux/package.mk packages/sysutils/busybox/scripts packages/sysutils/hades-verity
+LAB_TREE="packages/linux/package.mk packages/sysutils/busybox/scripts packages/sysutils/hades-verity packages/sysutils/hades-autorun
   packages/sysutils/hades-secureboot/scripts projects/Generic/filesystem/usr/lib/libreelec/hades-confirm scripts/system-verity"
 
 # (3.0) what a start does with a system that it can check, and with one that it cannot (system_start_test.py)
@@ -1838,19 +1887,43 @@ stage_systemstart() {
   rg_rm "$RG_W/system-start" "$T"
 }
 
+# the init and the hades-confirm of 2.0.1, into the folder $1
+BEFORE=v2.0.1
+init_of_before() {
+  git -C "$REGRESS_LE_GIT" rev-parse --verify -q "$BEFORE^{commit}" > /dev/null || return 1
+  rg_fresh "$1"
+  git -C "$REGRESS_LE_GIT" show $BEFORE:packages/sysutils/busybox/scripts/init > "$1/init"
+  git -C "$REGRESS_LE_GIT" show $BEFORE:projects/Generic/filesystem/usr/lib/libreelec/hades-confirm > "$1/hades-confirm"
+}
+
+# (3.0) what a start does with what the person has, and with what the person chose (own_start_test.py); a build that is
+# not of Hades is one with the init of 2.0.1
+stage_ownstart() {
+  local L v m U T=$RG_W/le-ownstart O=$RG_W/ownstart-old
+  init_of_before "$O" || { rg_item own-start FAILED "no ref $BEFORE in REGRESS_LE_GIT"; return 1; }
+  rg_le_tree "$T" $LAB_TREE
+  if [ ! -d "${REGRESS_LE_BUILD:-}/image/system/usr" ] || ! U=$(uml_of_recipe "$T"); then
+    rg_item own-start FAILED "${U:-no system tree of an image in REGRESS_LE_BUILD}"; return 1
+  fi
+  L=$RG_W/logs/own-start.log
+  rg_log "$L" python3 -I -B "$HERE/own_start_test.py" "$T" "$REGRESS_LE_BUILD" "$U" "$RG_W/own-start" "$O"
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
+  rg_item own-start "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' $L) ok)"
+  for m in $(sed -n "s/^    ('\(O[0-9]*\)', .*/\1/p" "$HERE/own_start_test.py"); do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item own-start.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item own-start.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/own-start" "$T" "$O"
+}
+
 # (3.0) the power cut at every step of an update, from and to 2.0.1 too, until a release starts (system_cut_test.py)
 stage_systemcut() {
-  local L v m U T=$RG_W/le-systemcut O=$RG_W/systemcut-old old=v2.0.1
-  if ! git -C "$REGRESS_LE_GIT" rev-parse --verify -q "$old^{commit}" > /dev/null; then
-    rg_item system-cut FAILED "no ref $old in REGRESS_LE_GIT"; return 1
-  fi
+  local L v m U T=$RG_W/le-systemcut O=$RG_W/systemcut-old
+  init_of_before "$O" || { rg_item system-cut FAILED "no ref $BEFORE in REGRESS_LE_GIT"; return 1; }
   rg_le_tree "$T" $LAB_TREE
   if [ ! -d "${REGRESS_LE_BUILD:-}/image/system/usr" ] || ! U=$(uml_of_recipe "$T"); then
     rg_item system-cut FAILED "${U:-no system tree of an image in REGRESS_LE_BUILD}"; return 1
   fi
-  rg_fresh "$O"
-  git -C "$REGRESS_LE_GIT" show $old:packages/sysutils/busybox/scripts/init > "$O/init"
-  git -C "$REGRESS_LE_GIT" show $old:projects/Generic/filesystem/usr/lib/libreelec/hades-confirm > "$O/hades-confirm"
   L=$RG_W/logs/system-cut.log
   rg_log "$L" python3 -I -B "$HERE/system_cut_test.py" "$T" "$REGRESS_LE_BUILD" "$U" "$RG_W/system-cut" "$O"
   v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
@@ -1935,5 +2008,23 @@ EOF
   rg_rm "$T"
 }
 
+stage_owncut() {
+  local L v m U T=$RG_W/le-owncut O=$RG_W/owncut-old
+  init_of_before "$O" || { rg_item own-cut FAILED "no ref $BEFORE in REGRESS_LE_GIT"; return 1; }
+  rg_le_tree "$T" $LAB_TREE
+  if [ ! -d "${REGRESS_LE_BUILD:-}/image/system/usr" ] || ! U=$(uml_of_recipe "$T"); then
+    rg_item own-cut FAILED "${U:-no system tree of an image in REGRESS_LE_BUILD}"; return 1
+  fi
+  L=$RG_W/logs/own-cut.log
+  rg_log "$L" python3 -I -B "$HERE/own_cut_test.py" "$T" "$REGRESS_LE_BUILD" "$U" "$RG_W/own-cut" "$O"
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
+  rg_item own-cut "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' $L) of 22 cases)"
+  for m in $(sed -n "s/^    ('\(B[0-9]*\)', .*/\1/p" "$HERE/own_cut_test.py"); do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item own-cut.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item own-cut.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/own-cut" "$T" "$O"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut raiddisks installerdisk versionfile" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile" "$@"

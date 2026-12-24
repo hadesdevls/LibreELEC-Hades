@@ -81,9 +81,9 @@ def ends(pc, person=''):
     return None, questions, started
 
 
-def steps_of(pc):
+def steps_of(pc, person=''):
     """How a start with its steps written ends, and those steps: all of them, or none could be trusted."""
-    got = pc.start(steps=True)
+    got = pc.start(person, steps=True)
     steps = re.findall(r'LAB STEP (\d+): (.*)$', pc.log, re.M)
     if [int(n) for n, _ in steps] != list(range(1, len(steps) + 1)):
         got = f'{got}, but not every step was seen: {" ".join(n for n, _ in steps)}'

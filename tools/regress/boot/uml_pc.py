@@ -17,12 +17,14 @@ What was asked is in .asked. No disk of this computer is mounted and nothing her
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
 import signal
 import struct
 import subprocess
+import tarfile
 import threading
 import uuid
 
@@ -101,6 +103,7 @@ class Lab:
         os.makedirs(self.work)
         for name in ('hades-verity', 'hades-ask'):
             self.compile(f'packages/sysutils/hades-verity/src/{name}.c', name)
+        self.compile('packages/sysutils/hades-autorun/src/hades-autorun-sum.c', 'hades-autorun-sum')
         run('gcc', '-O1', '-Wall', '-static', '-o', self.path('lab_press'), os.path.join(HERE, 'lab_press.c'))
         for who in ('pc', 'other'):
             run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', self.path(who + '.key'), '-out',
@@ -154,8 +157,13 @@ class Lab:
         programs = ['bin/busybox'] + (['bin/python3.14', 'bin/openssl'] if python else [])
         for p in programs:
             shutil.copy2(os.path.join(src, p), os.path.join(usr, p))
-        for a in ('sh', 'env', 'cat', 'ls', 'mount', 'umount', 'blkid'):
-            os.symlink('busybox', os.path.join(usr, 'bin', a))
+        for d in 'bin', 'sbin':
+            for a in os.listdir(os.path.join(src, d)):
+                if os.path.islink(os.path.join(src, d, a)) and os.path.basename(os.readlink(os.path.join(src, d, a))) == 'busybox':
+                    os.symlink(os.readlink(os.path.join(src, d, a)), os.path.join(usr, d, a))
+        for a in ('mount', 'umount', 'blkid'):   # (programs of their own in the image)
+            if not os.path.lexists(os.path.join(usr, 'bin', a)):
+                os.symlink('busybox', os.path.join(usr, 'bin', a))
         need = [os.path.join(src, p) for p in programs] + [os.path.join(self.build, 'initramfs/usr/bin/busybox')]
         if python:
             os.symlink('python3.14', os.path.join(usr, 'bin/python3'))
@@ -167,6 +175,13 @@ class Lab:
                 put(os.path.join(usr, 'lib/hades-secureboot', os.path.basename(f)), get(os.path.join(self.tree, f)), 0o755)
             put(os.path.join(usr, 'lib/libreelec/hades-confirm'),
                 get(os.path.join(self.tree, 'projects/Generic/filesystem/usr/lib/libreelec/hades-confirm')), 0o755)
+            for f in ('hades-autorun', 'hades-autorun.table'):
+                put(os.path.join(usr, 'lib/libreelec', f), get(os.path.join(self.tree, 'packages/sysutils/hades-autorun/scripts', f)), 0o755)
+            shutil.copy2(self.path('hades-autorun-sum'), os.path.join(usr, 'lib/libreelec/hades-autorun-sum'))
+            client = 'share/kodi/addons/service.libreelec.settings/resources/lib/hades_other.pyc'
+            put(os.path.join(usr, client), get(os.path.join(src, client)))
+            put(os.path.join(usr, 'lib/libreelec/internal-disks'),
+                get(os.path.join(self.tree, 'packages/sysutils/busybox/scripts/internal-disks')), 0o755)
             put(os.path.join(usr, 'share/grub/bootx64.efi'), get(self.pe))
             for f in ('shimx64.efi', 'mmx64.efi'):
                 put(os.path.join(usr, 'share/hades-secureboot', f), get(self.pe))
@@ -175,7 +190,7 @@ class Lab:
                 shutil.copytree(font, os.path.join(usr, 'share/hades/confirm'))
         for lib in self.closure(need):
             shutil.copy2(os.path.join(src, 'lib', lib), os.path.join(usr, 'lib', lib))
-        put(os.path.join(top, 'etc/os-release'), 'NAME="LibreELEC"\nPRETTY_NAME="%s"\nLIBREELEC_ARCH="Generic.x86_64"\n' % words)
+        put(os.path.join(top, 'etc/os-release'), 'NAME="LibreELEC"\nPRETTY_NAME="%s"\nLIBREELEC_ARCH="Generic.x86_64"\nDISTRO_ARCH="Generic.x86_64"\n' % words)
         put(os.path.join(top, 'etc/passwd'), 'root:x:0:0:root:/storage:/bin/sh\n')
         # (the busybox of the initramfs has mount, poweroff and more, which are other programs in the system)
         shutil.copy2(os.path.join(self.build, 'initramfs/usr/bin/busybox'), os.path.join(usr, 'bin/busybox.lab'))
@@ -343,6 +358,13 @@ class Pc:
         else:
             run(self.lab.tool('mcopy'), '-o', '-i', self.flash, '-', '::' + name, input=data)
 
+    def folder(self, name):
+        run(self.lab.tool('mmd'), '-i', self.flash, '::' + name)
+
+    def runs(self, name):
+        """A file of the storage that can be run."""
+        run('debugfs', '-w', '-R', f'sif /{name} mode 0100755', self.disk)
+
     def names(self):
         out = run(self.lab.tool('mdir'), '-b', '-a', '-i', self.flash, '::').decode()
         return sorted(line[3:].rstrip('/') for line in out.split('\n') if line.startswith('::/'))
@@ -361,7 +383,7 @@ class Pc:
         a = os.path.join(self.dir, 'store')
         # (what the last start left in the journal goes first: played back later, it would undo what is written now)
         subprocess.run(['e2fsck', '-y', '-E', 'journal_only', self.disk], env=ENV, capture_output=True)
-        for order in f'mkdir /{os.path.dirname(name)}', f'rm /{name}':
+        for order in ([f'mkdir /{os.path.dirname(name)}'] if '/' in name else []) + [f'rm /{name}']:
             subprocess.run(['debugfs', '-w', '-R', order, self.disk], env=ENV, capture_output=True)
         if data is not None:
             put(a, data)
@@ -373,6 +395,22 @@ class Pc:
         for n, data in (('KERNEL', release.kernel), ('SYSTEM', release.system)):
             self.store('.update/' + n, data)
             self.store(f'.update/{n}.md5', md5(data, n))
+        self.releases[release.hash] = release
+
+    def another(self, release):
+        """Another build, chosen in the settings for the next start (hades_other.py, stage)."""
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode='w') as tar:
+            for n, data in (('KERNEL', release.kernel), ('SYSTEM', release.system)):
+                for name, d in ((n, data), (n + '.md5', f'{hashlib.md5(data).hexdigest()}  target/{n}\n'.encode())):
+                    item = tarfile.TarInfo('build/target/' + name)
+                    item.size = len(d)
+                    tar.addfile(item, io.BytesIO(d))
+        data = out.getvalue()
+        self.store('.hades-other/selected.tar', data)
+        self.store('.hades-other/ready', json.dumps(['another-build.tar', len(data), sha(data)]).encode())
+        for order in 'mode 040700', 'uid 0', 'gid 0':
+            run('debugfs', '-w', '-R', 'sif /.hades-other ' + order, self.disk)
         self.releases[release.hash] = release
 
     def on_flash(self):

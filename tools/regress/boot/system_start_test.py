@@ -78,18 +78,20 @@ class Group:
         if not self.mutant:
             print(f'ok   {self.name}: {what}' if want == got else f'FAIL {self.name}: {what}: {got!r} (must be {want!r})', flush=True)
 
+    def release(self, release):
+        """That release, with the mutation if there is one."""
+        return release.changed(self.init or self.w.init, self.programs) if self.mutant else release
+
     def pc(self, release, **kw):
         self.n += 1
-        if self.mutant:
-            release = release.changed(self.init or self.w.init, self.programs)
-        return Pc(self.w.lab, f'{self.name}-{id(self)}-{self.n}', release, **kw)
+        return Pc(self.w.lab, f'{self.name}-{id(self)}-{self.n}', self.release(release), **kw)
 
 
 class World:
-    def __init__(self, tree, build, uml, work):
+    def __init__(self, tree, build, uml, work, late=LATE):
         self.lab = lab = Lab(tree, build, uml, work)
         self.init = get(os.path.join(tree, INIT)).decode()
-        extra = (('usr/blob', BLOB), ('lab-late.sh', LATE))
+        extra = (('usr/blob', BLOB), ('lab-late.sh', late))
         self.a = Release(lab, 'A', 'a', self.init, lab.make_system('sys-a', 'LibreELEC Hades A', extra, python=True))
         self.b = Release(lab, 'B', 'b', self.init, lab.make_system('sys-b', 'LibreELEC Hades B', extra, python=True))
         # the system of A as its owner made it again, twice
@@ -117,6 +119,10 @@ def questions(pc):
 def sealed(pc):
     m = re.search(r'^SEAL (.*)$', pc.log, re.M)
     return m and ('sealed' if m[1].strip() == 'sealed' else 'not sealed')
+
+
+def md5(data):
+    return hashlib.md5(data).hexdigest()
 
 
 def decision(name, text, count=1, sig='-'):
@@ -224,7 +230,7 @@ def scripts(g):
     pc = g.pc(w.a, flash=SCRIPTS)
     before = pc.names()
     g.check('no Secure Boot: the three run, and nothing is asked', ('started A', all3, 0), (pc.start(), ran(pc), questions(pc)))
-    g.check('... nor written', before, pc.names())
+    g.check('... nor written but the list of what starts by itself', sorted([*before, 'hades-autorun', 'hades-autorun.2']), pc.names())
     pc = g.pc(w.a, sb=True)
     g.check('Secure Boot, none there: nothing asked or kept', ('started A', 0, False),
             (pc.start(), questions(pc), any(n.startswith('hades-scripts') for n in pc.names())))
@@ -355,7 +361,7 @@ MUTANTS = (
     ('I9', I, 'scripts', 'a script is allowed by its name', 'grep -qxF "run $sum $1"', 'grep -q "^run .* $1\\$"'),
     ('I10', I, 'scripts', 'a "no" is not kept', 'grep -qxF "no $sum $1"', 'grep -qxF "no"'),
     ('I11', I, 'forged', 'the signature of a decision is not asked for', '    hades_with_efivars hades-verity get "$d" "$1"', '    hades-verity get "$d" "$1"'),
-    ('I12', I, 'before', 'a file of before 3.0 is taken with Secure Boot', '[ $rc != 4 ] || [ "$HADES_DRIVE_SB" != yes ] || rc=3', ':'),
+    ('I12', I, 'before', 'a file of before 3.0 is taken with Secure Boot', '\n    [ $rc != 4 ] || [ "$HADES_DRIVE_SB" != yes ] || rc=3\n', '\n'),
     ('I13', I, 'before', 'one that was not allowed again stays', '    hades_decision_drop hades-unsealed\n    hades_seal_say "every start', '    hades_seal_say "every start'),
     ('I14', I, 'before', 'any file of that name counts', '[ "$t" = "$HADES_UNSEALED_TEXT" ] && HADES_UNSEALED_IS=yes', 'HADES_UNSEALED_IS=yes'),
     ('I15', I, 'full', 'in force though it was not kept', '  [ $rc = 0 ] || [ $rc = 5 ]\n}\n\n# The lines', '  true\n}\n\n# The lines'),
@@ -379,16 +385,16 @@ MUTANTS = (
 )
 
 
-def main():
-    w = World(*sys.argv[1:5])
-    names = [n for n in sys.argv[5:] if n in GROUPS] or list(GROUPS)
-    mutants = [m for m in MUTANTS if m[0] in sys.argv[5:]] or [m for m in MUTANTS if m[2] in names]
+def main(w, only, groups, all_mutants):
+    """The groups and the mutations of a test of the lab (own_start_test.py has its own), and its last line."""
+    names = [n for n in only if n in groups] or list(groups)
+    mutants = [m for m in all_mutants if m[0] in only] or [m for m in all_mutants if m[2] in names]
     bad = good = 0
 
     def one(name):
         g = Group(w, name)
         try:
-            GROUPS[name](g)
+            groups[name](g)
         except Exception as e:  # (a group that breaks is a failure of its own, and the others go on)
             g.bad += 1
             print(f'FAIL {name}: {type(e).__name__}: {e}', flush=True)
@@ -406,7 +412,7 @@ def main():
             else:
                 flags = ('-Wno-error', '-w')
                 g = Group(w, group, programs={where_: w.lab.compile(None, f'{where_}-{name}', *flags, text=source)})
-            GROUPS[group](g)
+            groups[group](g)
         except Caught as e:
             return f'mutation {name} caught ({words}): {str(e)[:120]}'
         except Exception as e:
@@ -424,4 +430,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    main(World(*sys.argv[1:5]), sys.argv[5:], GROUPS, MUTANTS)
