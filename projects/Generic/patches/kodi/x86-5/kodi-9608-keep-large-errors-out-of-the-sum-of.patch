@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:01:30 +0000
+Subject: [PATCH] [Hades][ActiveAE] Keep large errors out of the sum of
+ corrections
+
+The ratio that keeps the sound with the video has a part in proportion
+to the error and the sum of the errors so far, which is there for a
+speed that is off for good. After a change of the clock's speed, or a
+start that is off, the first part alone brings the sound back, but the
+sum had taken in every large error on the way: it was still there once
+the error was gone, took the sound past the picture on the other side,
+and needed some seconds to wear off.
+
+Leave errors of 100 ms and more out of the sum. The proportional part
+leaves 80 ms at most of what the sum is allowed to make up for, so what
+it can make up for is the same. On the simulated device, the sound goes
+31 ms past the picture rather than 80 after a change from 1.0427 to
+2.085, and is within 30 ms of it after 5.5 s rather than 10; a start
+that is 150 ms off goes 15 ms past it rather than 20.
+
+With errors under 100 ms, every ratio is what it was.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index 996e0902d001e8ede4b6aa2c6b4d5afcafd3eaed..bc36850bcfabfc33ef7c71491d9399c8519aa390 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -221,7 +221,10 @@ double CActiveAEStream::CalcResampleRatio(double error)
+   //reset the integral on big errors, failsafe
+   if (fabs(error) > 1000)
+     m_resampleIntegral = 0;
+-  else if (fabs(error) > 5)
++  // Hades: nor does it take in the errors that the proportional part alone brings back (it leaves
++  // no more than 80 ms of what MAX_RESAMPLE_INTEGRAL can make up for): that sum was still there
++  // once they were gone, and took the sound as far past the video on the other side
++  else if (fabs(error) > 5 && fabs(error) < 100)
+   {
+     // Limit the correction sum to +/-0.04 to prevent over-correction during large fixes
+     // This stops the system from swinging too far the other way after a big sync gap.
