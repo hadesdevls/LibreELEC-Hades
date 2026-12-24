@@ -110,6 +110,8 @@ UPNPP = 'xbmc/network/upnp/UPnPPlayer.cpp'
 UPNPC = 'xbmc/network/upnp/UPnPPlayerController.h'
 SMBW = 'xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.cpp'
 SMBZ = 'xbmc/platform/posix/filesystem/SMBZeroconfServers.cpp'
+MOTION = 'xbmc/pictures/MotionPhoto.cpp'
+SLIDES = 'xbmc/pictures/GUIWindowSlideShow.cpp'
 MUTANTS = [
     # ---- a 3D video and the Dolby Vision bridge (Stereo3DVideo.h and its callers)
     # (Hades: only the pictures whose base layer is no picture by itself: 3D in Automatic would be tone mapped by Kodi's
@@ -9638,6 +9640,19 @@ MUTANTS += [
     m('smb-link-address', SMBZ, [('(group & 0xffc0) == 0xfe80', '(group & 0xffc0) == 0xffff')], {'smbservers': 2}),
     m('smb-pass-lost', SMBZ, [('      m_state->again = true;\n', '')], {'smbservers': 2}),
     m('smb-no-refresh', SMBZ, [('  changed();\n', '')], {'smbservers': 10}),
+    # ---- (2.1) the moving photos of a phone
+    m('photos-asked-each-time', MOTION, [('      if (livePhoto)\n        livePhotoMemory.Keep(m_pictures[i].key, *livePhoto);\n', '')], {'photos': 2}),
+    m('photos-changed-not-asked', MOTION, [('"{}|{}|{}", item.GetPath(), item.GetSize(),', '"{}|{}", item.GetPath(),'), ('                               item.GetDateTime().GetAsDBDateTime());', '                               0);')], {'photos': 2}),
+    m('photos-unknown-kept', MOTION, [('    if (item.GetSize() <= 0 && !item.GetDateTime().IsValid())\n      return {};\n', '')], {'photos': 2}),
+    m('photos-unread-kept', MOTION, [('      if (livePhoto)\n        livePhotoMemory.Keep(m_pictures[i].key, *livePhoto);\n', '      livePhotoMemory.Keep(m_pictures[i].key, livePhoto.value_or(false));\n')], {'photos': 2}),
+    m('photos-off-grouped', MOTION, [('  if (!MotionPhotosOn())\n    return;\n', '')], {'photos': 2}),
+    m('photos-off-clip', MOTION, [('  if (!MotionPhotosOn() || URIUtils', '  if (URIUtils')], {'photos': 2}),
+    m('photos-internet-twice', MOTION, [('  if (!MotionPhotosOn() || URIUtils::IsInternetStream(path))', '  if (!MotionPhotosOn())')], {'photos': 2}),
+    m('photos-in-library', 'xbmc/application/ApplicationPlayerCallback.cpp', [('  if (file.GetProperty(KODI::PICTURE::PART_OF_PHOTO).asBoolean(false))\n    return;\n', '')], {'photos': 2}),
+    m('photos-still-in-library', SLIDES, [('    play.SetProperty(PICTURE::PART_OF_PHOTO, true);\n', '')], {'photos': 2}),
+    m('photos-clip-in-hdr', SLIDES, [('  play.SetProperty(PICTURE::PLAY_AS_SDR, true);\n', '')], {'photos': 2}),
+    m('photos-sdr-not-checked', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', [('  g_dvOutputChoice = static_cast<int>(OutputChoice::SDR);\n  g_dvChoiceKept = true;\n', '  g_dvOutputChoice = static_cast<int>(OutputChoice::SDR);\n')], {'photos': 2}),
+    m('photos-clip-anywhere', MOTION, [('std::string_view(boxHeader.data() + 4, 4) != "ftyp"', 'false')], {'photos': 2}),
 ]
 
 # ---- the playback page of the player information (playpage/)

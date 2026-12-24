@@ -491,6 +491,8 @@
 #             the playlists folder that its server and the remote access look for
 #   smbservers (2.1) the servers that smb:// lists (Kodi's TestSMBWSDiscoveryUtils and TestSMBZeroconfServers): the ones
 #             that answer WS-Discovery without the printers, and the ones that mDNS announces, each once
+#   photos    (2.1) the moving photos of a phone (Live Photo, Motion Photo): Kodi's MotionPhoto.cpp with its own tests, and
+#             what Hades adds (photos/photos_test.cpp): asked once, the clips off, nothing in the library, the clip in SDR
 #   nfs       (2.1) Kodi's NFS client with the libnfs of the image, over an NFSv3 server made here (nfs/nfs_test.cpp): its
 #             reads ahead, its connections, a server that takes one, and the links of a folder in the libraries
 #   compare   (2.1) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
@@ -4783,6 +4785,29 @@ stage_smbservers() {
   mutants_clean
 }
 STAGES="$STAGES smbservers"
+
+# ---- (2.1) the moving photos of a phone
+eval "build_before_photos() $(declare -f build | tail -n +2)"
+build() {
+  local GT
+  case $1 in
+    photos) mkdir -p "$3" && { GT=$(gtest) && bash "$H/photos/photos_build.sh" "$2" "$3" "$GT" "$RG_SHARED/gtest" $CXX ${WERR:-} $SAN; } \
+                > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_photos "$@" ;;
+  esac
+}
+eval "run_before_photos() $(declare -f run | tail -n +2)"
+run() { case $1 in photos) TMPDIR="$RG_W/tmp" timeout 60 "$3/t" ;; *) run_before_photos "$@" ;; esac; }
+eval "pass_re_before_photos() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in photos) echo '^\[  PASSED  \] 15 tests\.$' ;; *) pass_re_before_photos "$@" ;; esac; }
+eval "fail_re_before_photos() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in photos) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;; *) fail_re_before_photos "$@" ;; esac; }
+stage_photos() {
+  check photos
+  mutants photos
+  mutants_clean
+}
+STAGES="$STAGES photos"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"
