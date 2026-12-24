@@ -221,6 +221,18 @@ def another(home, name):
     return h
 
 
+def said_last(h):
+    """what the boot partition says of the storage: the last of the two copies that is whole, as hades-verity takes it (each is
+    written after the other, and a cut between them leaves the first of them one behind)"""
+    best = (0, b'')
+    for n in 'hades-crypt', 'hades-crypt.2':
+        text = h.pc.read(n) or b''
+        head, _, end = text.rpartition(b'end ')
+        if head and end.strip() == hashlib.sha256(head).hexdigest().encode():
+            best = max(best, (int(re.search(rb'^count (\d+)$', head, re.M)[1]), text))
+    return best[1]
+
+
 def header(path):
     """the JSON of the LUKS2 header: the one of its two copies that was written last, of those that are whole (as cryptsetup, by
     its checksum: a cut can leave one of them half written)"""
@@ -300,7 +312,7 @@ class Case:
         if not h.whole():
             return f'the storage: {h.said("DATA") == self.w.sums} fsck {h.said("FSCK")} size {h.said("SIZE")}'
         state, files = h.state()[:2], h.said('FLASH').split()
-        kept = h.pc.read('hades-crypt') or b''
+        kept = said_last(h)
         if re.search(rb'^(do|step|list|slot|at|sweep|then-\S+) ', kept, re.M):
             return f'it is not at its end: {kept!r}'
         plain = state == ('none', '/dev/ubdb')
