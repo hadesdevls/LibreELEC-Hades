@@ -434,7 +434,14 @@ struct CDirectoryProvider
     ++trace.attached;
   }
 };
-struct CGUIControl { virtual ~CGUIControl() = default; };
+struct CGUIControl
+{
+  int id{};
+  bool focusable{};
+  virtual ~CGUIControl() = default;
+  int GetID() const { return id; }
+  virtual bool CanFocus() const { return focusable; }
+};
 struct CGUIBaseContainer : CGUIControl
 {
   std::unique_ptr<CDirectoryProvider> provider;
@@ -447,7 +454,7 @@ struct CGUIBaseContainer : CGUIControl
     updating = !!provider;
     canFocus = false;
   }
-  bool CanFocus() const { return canFocus; }
+  bool CanFocus() const override { return canFocus; }
   bool GetCondition(int condition, int) const
   {
     if (condition != CONTAINER_ISUPDATING)
@@ -498,6 +505,27 @@ struct CGUIWindow
   std::map<std::string, std::string> properties;
   std::set<int> visible{28104, 28105, 28112};
   int focused{9000};
+  int m_defaultControl{9000};
+  bool m_active{true}, clearQueued{};
+  CGUIControl previous;
+  CGUIControl* GetFocusedControl()
+  {
+    if (!focused)
+      return nullptr;
+    if (focused == 28113)
+    {
+      row.id = focused;
+      return &row;
+    }
+    previous.id = focused;
+    previous.focusable = focused == m_defaultControl || visible.contains(focused);
+    return &previous;
+  }
+  virtual bool DeferDefaultFocus(int) { return false; }
+  void ApplyFallback()
+  {
+#include "fallback.inc"
+  }
   virtual ~CGUIWindow() = default;
   int m_lastControlID{}, savedIndex{};
   virtual void OnInitWindow()
@@ -522,7 +550,15 @@ struct CGUIWindow
       OnInitWindow();
       return true;
     }
-    if (msg.message != GUI_MSG_SETFOCUS && msg.message != GUI_MSG_FOCUSED)
+    if (msg.message == GUI_MSG_SETFOCUS)
+    {
+      // Home.xml queues its onfocus action when the menu receives focus.
+      if (focused != m_defaultControl && msg.target == m_defaultControl && !Prop("Index").empty())
+        clearQueued = true;
+      CGUIMessage changed(GUI_MSG_FOCUSED, GetID(), msg.target);
+      return OnMessage(changed);
+    }
+    if (msg.message != GUI_MSG_FOCUSED)
       return false;
     focused = msg.target;
     ++trace.focusEvents;
@@ -631,6 +667,13 @@ struct Home : CGUIWindowHome
     OnDeinitWindow(animated ? 0 : next);
     windows.next = WINDOW_INVALID;
     windows.active = next;
+  }
+  void Pass()
+  {
+    ApplyFallback();
+    FrameMove();
+    if (std::exchange(clearQueued, false))
+      HadesHome("clear");
   }
   void Focus(int control)
   {
@@ -972,6 +1015,119 @@ void SelectCard(Home& h, const Strings& paths = {first, second, third})
   trace = {};
 }
 
+void SourceTransitions()
+{
+  for (int from : {28104, 28105})
+  {
+    for (bool row : {true, false})
+    {
+      Home h;
+      Saved() = row ? shelf : "v1:s" + Key(folder);
+      h.OnInitWindow();
+      h.Focus(from);
+      trace = {};
+      h.Act("next");
+      h.visible = {28112};
+      h.Pass();
+      focus("enter section without a menu detour", h.Prop("Index") == "1" &&
+            h.focused == 28112 && trace.focusEvents == 1 && h.Listing(folder) == row &&
+            trace.attached == static_cast<int>(row) && !trace.resets && trace.opened.empty());
+      h.visible = {from};
+      h.OnAction(CAction{ACTION_NAV_BACK});
+      h.Pass();
+      focus("back to the original shelf", h.Prop("Index").empty() && !h.row.provider &&
+            h.focused == from);
+    }
+  }
+  {
+    Home h;
+    SelectCard(h);
+    Saved() += "r" + Key(alpha);
+    h.Act("next");
+    h.Pass();
+    focus("switch rows while loading", h.Listing(alpha) && h.focused == 28112 &&
+          trace.focusEvents == 1 && trace.attached == 1 && trace.resets == 1);
+  }
+  {
+    Home h;
+    SelectCard(h);
+    h.row.Fetch({});
+    h.Pass();
+    focus("empty row retains the source", h.Listing(folder) && h.focused == 28112 &&
+          trace.focusEvents == 1 && !trace.resets);
+  }
+  for (bool ready : {true, false})
+  {
+    Home h;
+    Saved() = shelf;
+    h.OnInitWindow();
+    h.Focus(28105);
+    trace = {};
+    h.Act("next");
+    h.visible.clear();
+    h.Pass();
+    h.Pass();
+    focus("no intermediate menu on late visibility", !trace.focusEvents && h.Listing(folder));
+    if (ready)
+      h.visible.insert(28112);
+    h.Pass();
+    if (ready)
+      focus("late source receives focus once", h.Listing(folder) && h.focused == 28112 &&
+            trace.focusEvents == 1);
+    else
+      focus("missing target still falls back", !h.row.provider && h.focused == 9000 &&
+            trace.focusEvents == 1 && h.Prop("Index").empty());
+  }
+  {
+    Home h;
+    Saved() = shelf;
+    h.OnInitWindow();
+    h.Focus(28105);
+    h.Act("next");
+    h.visible = {28112};
+    trace = {};
+    CGUIMessage menu(GUI_MSG_SETFOCUS, WINDOW_HOME, 9000);
+    h.OnMessage(menu);
+    h.Pass();
+    focus("user can leave a hidden shelf before the next pass",
+          h.focused == 9000 && h.Prop("Index").empty() && !h.row.provider);
+  }
+  for (int chosen : {9000, 28117})
+  {
+    Home h;
+    Saved() = shelf + "r" + Key(alpha);
+    h.OnInitWindow();
+    h.Act("next");
+    h.Pass();
+    trace = {};
+    h.Act("next");
+    h.visible = {28112, 28117};
+    CGUIMessage focusNow(GUI_MSG_SETFOCUS, WINDOW_HOME, chosen);
+    h.OnMessage(focusNow);
+    h.Pass();
+    focus("an explicit move wins", h.focused == chosen && trace.focusEvents == 1 &&
+          h.Listing(alpha) == (chosen != 9000));
+  }
+  {
+    Home h;
+    SelectCard(h);
+    h.row.Fetch({});
+    h.visible.clear();
+    h.Pass();
+    focus("no usable source target", h.focused == 9000 && !h.row.provider &&
+          h.Prop("Index").empty() && trace.focusEvents == 1);
+  }
+  {
+    Home h;
+    h.OnInitWindow();
+    h.Focus(28105);
+    trace = {};
+    h.visible.clear();
+    h.Pass();
+    focus("normal Home fallback", h.focused == 9000 && trace.focusEvents == 1 && trace.Quiet());
+  }
+}
+
 void ReturnToSource()
 {
   for (const int window : {WINDOW_VIDEO_NAV, WINDOW_FULLSCREEN_VIDEO})
@@ -1176,6 +1332,7 @@ int main()
   Availability();
   Search();
   RestoreFocus();
+  SourceTransitions();
   ReturnToSource();
   std::printf("Home source failures: editor %d/%d, profiles %d/%d, availability %d/%d, "
               "search %d/%d, focus %d/%d, return %d/%d\n",

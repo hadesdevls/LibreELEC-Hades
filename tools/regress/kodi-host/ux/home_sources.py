@@ -21,6 +21,20 @@ def callbacks(source):
     return '\n'.join(methods) + '\n'
 
 
+def fallback(guilib):
+    # Run the actual end of the window's visibility pass, before Home::FrameMove.
+    source = (guilib / 'GUIWindow.cpp').read_text()
+    passes = re.findall(r'^void CGUIWindow::DoProcess\(.*?^}$', source, re.M | re.S)
+    if len(passes) != 1:
+        raise ValueError('Expected one GUIWindow::DoProcess')
+    focus = re.findall(r'^  if \(m_active\)\n  \{[^{}]+\n  \}(?=\n\}$)', passes[0], re.M)
+    macros = (guilib / 'GUIMacros.h').read_text()
+    action = re.findall(r'^#define SET_CONTROL_FOCUS\(.*?^  \} while \(0\)$', macros, re.M | re.S)
+    if len(action) != 1 or len(focus) != 1 or 'SET_CONTROL_FOCUS(' not in focus[0]:
+        raise ValueError('Expected the default focus fallback and its message')
+    return action[0] + '\n' + focus[0] + '\n#undef SET_CONTROL_FOCUS\n'
+
+
 def build(windows, work):
     # Only the includes for external Kodi services are replaced. Compile the
     # controller, its declarations and the stored settings implementation together.
@@ -30,6 +44,7 @@ def build(windows, work):
                         flags=re.M)
         (work / name).write_text(source)
     (work / 'callbacks.inc').write_text(callbacks((windows / 'GUIWindowHome.cpp').read_text()))
+    (work / 'fallback.inc').write_text(fallback(windows.parent / 'guilib'))
     exe = work / 'home_sources'
     subprocess.run(['g++', '-std=c++20', '-O1', '-pthread', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', work,
