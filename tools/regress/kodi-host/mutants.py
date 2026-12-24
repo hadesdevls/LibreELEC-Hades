@@ -2224,6 +2224,7 @@ MUTANTS = [
                              'now < m_last.when))')], {'verdict': 2}),
     m('lost-gpu-not-named', PI, [('    if (in.gpuBusy >= LOST_GPU_BUSY)', '    if (false)')], {'verdict': 2}),
     m('lost-rate-mismatch-taken', PI, [(' && in.rateFit != "mismatch")', ')')], {'verdict': 2}),
+    m('source-slow-unsaid', PI, [('  if (in.sourceShort)', '  if (false)')], {'verdict': 3}),
     m('lost-not-restarted-on-seek', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
       [('outputs != m_lostFramesOutputs || seeks != m_lostFramesSeeks || ', 'outputs != m_lostFramesOutputs || ')],
       {'lost_frames_src': 1}),

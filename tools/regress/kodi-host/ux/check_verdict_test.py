@@ -9,7 +9,8 @@ percent after; frames_buffering) are said, never taken for "as intended"; (2.0) 
 Variables.xml has (HadesSumTodoVar) is in the table TODO with the same string, and is said (LibreELEC-settings-9250);
 every sentence of HadesSumSubVar, also those Estuary chooses by the argument of the code (second_view,
 hdr10plus_not_dv), is what Check this setup says for that code and argument, and a code that is not "as intended" is
-never said as "as intended" (LibreELEC-settings-9440); Estuary's sentence of what to do for HDR played as SDR
+never said as "as intended" (LibreELEC-settings-9440); the words that are Kodi's own strings ($LOCALIZE) are said with
+them, those of a connection that brings less than the video needs (LibreELEC-settings-9920); Estuary's sentence of what to do for HDR played as SDR
 (#52597) names Settings > System > HDR, where the setting is, in every language of the skin.
 Prints ok:/FAIL: lines and ALL PASSED last."""
 import glob
@@ -65,6 +66,12 @@ todos = re.findall(r'Property\(hades\.sum\.todo\),(\w+)\)">\$ADDON\[skin\.estuar
 check(len(todos) >= 10, f'the codes of what to do in Variables.xml ({len(todos)})')
 for code, sid in todos:
     check(hc.TODO.get(code) == int(sid), f'what to do, {code}: TODO has string {hc.TODO.get(code)}, Variables.xml {sid}')
+# ... and what is said with Kodi's own strings
+own = re.findall(r'Property\(hades\.sum\.(code|todo)\),(\w+)\)">\$LOCALIZE\[(\d+)\]', variables)
+check(len(own) >= 2, f'the codes that are said with the strings of Kodi ({len(own)})')
+for prop, code, sid in own:
+    table = getattr(hc, 'SUM_KODI' if prop == 'code' else 'TODO_KODI', {})
+    check(table.get(code) == int(sid), f"{prop} {code}, Kodi's own words: string {table.get(code)}, Variables.xml {sid}")
 
 
 def said(code, arg):
@@ -82,6 +89,11 @@ check(('e', hc.SUM.get('frames_gpu', -1)) in s and ('t', ' 97 %.') in s and ('e'
       f'frames_gpu: its sentence, then the percent ({s})')
 s = said('frames_buffering', '')
 check(('e', hc.SUM.get('frames_buffering', -1)) in s and ('e', hc.SUM['ok']) not in s, f'frames_buffering: its sentence ({s})')
+info = {'hades.sum.head': 'hdr10', 'hades.sum.code': 'source_slow', 'hades.sum.arg': '',
+        'hades.sum.todo': 'lowerbitrate'}
+s = [part for line in hc.picture_lines('hdr10', info, None) for part in line]
+check([part for part in s if part[0] == 'k'] == [('k', 66140), ('k', 66141)] and ('e', hc.SUM['ok']) not in s,
+      f'source_slow: the connection brings less than the video needs, and what to do ({s})')
 s = said('', '')
 check(('e', hc.SUM['ok']) in s, 'nothing to say: "as intended", as before')
 info = {'hades.sum.head': 'hdr_lost', 'hades.sum.code': 'hdr_not_sent', 'hades.sum.arg': 'noprop',
@@ -96,10 +108,11 @@ check(('e', hc.SUM['hdr_not_sent']) in s and ('e', 64550) in s,
 sub = re.search(r'<variable name="HadesSumSubVar">(.*?)</variable>', variables, re.S)
 values = re.findall(r'<value condition="String\.IsEqual\(Window\(Home\)\.Property\(hades\.sum\.code\),(\w+)\)'
                     r'(?: \+ String\.IsEqual\(Window\(Home\)\.Property\(hades\.sum\.arg\),(\w+)\))?">'
-                    r'[^<]*?\$ADDON\[skin\.estuary (\d+)\]([^<]*)</value>', sub.group(1) if sub else '')
+                    r'[^<]*?\$(ADDON|LOCALIZE)\[(?:skin\.estuary )?(\d+)\]([^<]*)</value>', sub.group(1) if sub else '')
 check(sub is not None and len(values) == sub.group(1).count('<value '),
       f'every sentence of HadesSumSubVar read ({len(values)})')
-for code, arg, sid, rest in values:
+for code, arg, whose, sid, rest in values:
+    kind = 'e' if whose == 'ADDON' else 'k'
     info = {'hades.sum.head': 'hdr10', 'hades.sum.code': code, 'hades.sum.arg': arg or '1', 'hades.sum.todo': '',
             'hades.dv.reason': 'edid'}
     s = [part for line in hc.picture_lines('hdr10', info, None) for part in line]
@@ -108,7 +121,7 @@ for code, arg, sid, rest in values:
         # (a clip of the check has no sound: its sound is not said, on purpose)
         check(('e', int(sid)) not in s, f'{told}: not said, the clips of the check have no sound ({s})')
         continue
-    check(('e', int(sid)) in s, f'{told}: Check this setup says string {sid}, as the page ({s})')
+    check((kind, int(sid)) in s, f'{told}: Check this setup says string {sid}, as the page ({s})')
     if int(sid) != hc.SUM['ok']:
         check(('e', hc.SUM['ok']) not in s, f'{told}: never said as "as intended" ({s})')
     if 'HadesDVReasonVar' in rest:

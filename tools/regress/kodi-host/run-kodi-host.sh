@@ -2850,6 +2850,23 @@ PY
     fi
   else rg_item check-verdict.without-9440 FAILED "9440 does not reverse"; fi
   rg_rm $S/without-9440
+  # (2.1) ... and with 9920 reversed, which must fail: what the player information says with Kodi's own strings, a
+  # connection that brings less than the video needs
+  rg_fresh $S/without-9920 && cp -a $S/src/. $S/without-9920/
+  L=$RG_W/logs/check-verdict.without-9920.log
+  for later in $(settings_after 9920); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9920 < "$later" || rg_item check-verdict.without-9920 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9920 < "$(ls $S/le/$P/patches/LibreELEC-settings-9920-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/without-9920/resources/lib "$K"
+    if verdict_failed_for "$L" 'code source_slow, ' 'todo lowerbitrate, ' 'source_slow: the connection' \
+        'source_slow: Check this setup'; then
+      rg_item check-verdict.without-9920 PASSED "confirmed the expected failures without 9920"
+    else
+      rg_item check-verdict.without-9920 FAILED "expected failures missing or test incomplete without 9920"
+    fi
+  else rg_item check-verdict.without-9920 FAILED "9920 does not reverse"; fi
+  rg_rm $S/without-9920
   # (2.0, issue #14) "Drivers that do not start" (system.py of LibreELEC-settings-9251, with stand-ins for Kodi and a
   # made-up computer: what is offered, what is written, every answer), and the same with 9251 reversed, which must fail
   L=$RG_W/logs/drivers-settings.log

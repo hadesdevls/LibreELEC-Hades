@@ -165,6 +165,21 @@ int main()
            "the sentence says the stream was buffering, as a note (" + s.code + ")");
   }
   {
+    // a source that brings less than the video takes: said before the frames lost while it buffers, with another
+    // version as what to do; after what is wrong with the output, which another version does not mend
+    SummaryInput in = Input(CLostFrames::Lost{});
+    in.sourceShort = true;
+    in.bufferingLost = true;
+    Summary s = Decide(in);
+    expect(s.state == Severity::WARN && s.code == "source_slow" && s.arg.empty() && s.todo == "lowerbitrate",
+           "a source that brings less than the video takes: said, with what to do (" + s.code + ", " + s.todo + ")");
+    expect(Notes(in).size() == 2 && Notes(in)[1].code == "frames_buffering",
+           "... and the frames lost while the stream buffers stay a note after it");
+    in.hdrNotSent = "nostatic";
+    s = Decide(in);
+    expect(s.code == "hdr_not_sent", "... and the display not told of HDR comes first (" + s.code + ")");
+  }
+  {
     // a gap (the page was closed) and another video (counters that went back): nothing across them
     Player p;
     p.lost.Restart(0.0);
