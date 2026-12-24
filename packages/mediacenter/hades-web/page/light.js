@@ -51,6 +51,13 @@ function goes(places, from) {
   const [a, b] = [places[i - 1], places[i]];
   return a[1] + (b[1] - a[1]) * (from - a[0]) / (b[0] - a[0]);
 }
+/** Words in two rows, as alike as they can be, where they have a space to part at */
+function inTwo(text) {
+  const at = [...text.matchAll(/ /g)].map(one => one.index), far = i => Math.abs(i - text.length / 2);
+  const cut = at.sort((a, b) => far(a) - far(b))[0];
+  return cut ? [text.slice(0, cut), text.slice(cut + 1)] : [text];
+}
+
 /** The drawing: ratio as in drawing() */
 export function flow(ratio) {
   let now = null, film = null, shown = null;
@@ -118,16 +125,17 @@ export function flow(ratio) {
     if (limit) {
       line(x, [[limit, both ? down - 2 : 8], [limit, foot - 2]], INK.light, 1.4, [4, 5]);
       // (on a ground of its own where there is no room beside it: under it there may be the light of the screen)
-      const text = t('curve.limit'), wide = x.measureText(text).width, left = r - limit < wide + 12;
+      const text = t('curve.limit'), of = row => x.measureText(row).width, left = r - limit < of(text) + 12;
+      const rows = left && w < 520 ? inTwo(text) : [text], wide = Math.max(...rows.map(of)), high = 20 * (rows.length - 1);
       if (left) {
         x.fillStyle = '#0e0f12e0';
         x.beginPath();
-        x.roundRect(limit - wide - 18, foot - 28, wide + 14, 24, 12);
+        x.roundRect(limit - wide - 18, foot - 28 - high, wide + 14, 24 + high, 12);
         x.fill();
       }
       x.fillStyle = INK.light;
       x.textAlign = left ? 'right' : 'left';
-      x.fillText(text, limit + (left ? -11 : 9), foot - 11);
+      rows.forEach((row, i) => x.fillText(row, limit + (left ? -11 : 9), foot - 11 - high + 20 * i));
     }
   });
   return {node: place.node, wants: () => place.node.clientWidth ? 1 : 0, show(next) {
