@@ -49,6 +49,7 @@ early() { for i in tree mutant nowait normal; do item $i NOT-RUN "$1"; done; fin
 for t in qemu-system-x86_64 sfdisk debugfs resize2fs e2fsck blkid python3; do command -v $t > /dev/null 2>&1 || [ -x /usr/sbin/$t ] || early "missing program $t"; done
 [ -c /dev/kvm ] && [ -w /dev/kvm ] || early "no usable /dev/kvm"
 pgrep -f '^qemu-system-x86_64' > /dev/null && early "another qemu-system-x86_64 runs (one VM at a time): wait for it"
+export HADES_TOOLCHAIN=${HADES_TOOLCHAIN:-$B/toolchain}   # (mtools, also for lib/menu_line.py)
 log "# image $(basename "$IMGGZ") sha256 $(sha256sum "$IMGGZ" | cut -c1-16)... tree $(git -C "$TREE" log -1 --format=%h 2> /dev/null) start $(date -u +%FT%TZ)"
 
 # --- hades-picture of the tree and its mutant, with the toolchain of the build folder (as package.mk builds it)
@@ -79,6 +80,7 @@ data = b''.join([c.compress(row) for _ in range(h)] + [c.flush()])
 open(sys.argv[1], 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', data) + chunk(b'IEND', b''))
 PY
 cp "$KIT/picture_race_guest.sh" pay/race.sh
+mv pay/slow.png .
 tar -C pay -cf payload.tar .
 
 # --- the guest disk: the image with a bigger storage partition, a root shell on the 2nd serial port, the payload
@@ -106,6 +108,10 @@ debugfs -w -R "write payload.tar /payload.tar" p2.img > /dev/null 2>&1
 debugfs -w -R "write autostart.sh /.config/autostart.sh" p2.img > /dev/null 2>&1
 dd if=p2.img of=vm.img bs=1M oflag=seek_bytes seek=$((s2 * 512)) conv=notrunc status=none
 rm -f p1.img p2.img
+
+# (the service reads pictures of /flash and /usr alone, and the seal lets nobody in the guest write there)
+MTOOLS_SKIP_CHECK=1 "$HADES_TOOLCHAIN/bin/mcopy" -o -i "vm.img@@$((s1 * 512))" slow.png ::/slow.png ||
+  early "cannot put the slow picture on the boot partition"
 
 # --- the guest
 # (the line is put in the menus of this copy, or the seal would stop the start: lib/menu_line.py)

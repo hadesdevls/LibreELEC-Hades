@@ -13,8 +13,7 @@ sleep 1
 for p in $(pidof hades-picture-tree hades-picture-mutant hades-picture); do kill $p; done
 sleep 1
 rm -f /run/hades-picture.kodi /run/hades-picture.held /run/hades-picture.sock
-grep -q ' /flash [^ ]* rw' /proc/mounts || mount -o remount,rw /flash
-[ -f /flash/slow.png ] || cp /storage/pay/slow.png /flash/slow.png
+# (the picture is on the boot partition already: the seal lets nobody write there)
 grep -q debugfs /proc/mounts || mount -t debugfs none /sys/kernel/debug
 for c in /sys/class/drm/card0-*; do echo "display ${c##*/}: $(cat $c/status) $(cat $c/enabled)"; done
 $BIN serve 2> /tmp/race-serve.log &
