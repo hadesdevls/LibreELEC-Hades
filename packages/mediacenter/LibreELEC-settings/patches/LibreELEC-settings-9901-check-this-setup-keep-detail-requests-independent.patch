@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:03:33 +0000
+Subject: [PATCH] check this setup: keep detail requests independent
+
+A check and a separate reader could clear each other's shared flag.
+Request details for the lifetime of each clip and release them even
+if stopping playback fails. On older players, leave an existing
+request in place.
+
+Reacquire Home after a reload. Check that the sample is complete
+and unchanged before using it, including while a picture settles
+and during audio playback. Check the title, state and revision for
+settled video. Retry once without waiting or changing the interval.
+---
+ resources/lib/hades_check.py    |  8 ++-
+ resources/lib/hades_check_ui.py | 98 ++++++++++++++++++++++++++++----
+ 2 files changed, 92 insertions(+), 14 deletions(-)
+
+diff --git a/resources/lib/hades_check.py b/resources/lib/hades_check.py
+index 11f04af..a47dac2 100644
+--- a/resources/lib/hades_check.py
++++ b/resources/lib/hades_check.py
+@@ -27,9 +27,13 @@ STATE_DIR = '/storage/.cache/hades-check'
+ JOURNAL_NAME = 'restore.json'
+ SUMMARY_NAME = 'summary.txt'
+ GUISETTINGS = '/storage/.kodi/userdata/guisettings.xml'
+-# the property of the Home window that makes Kodi publish the values of the player information
+-# while a clip plays (utils/PlayerInfoPublishing.h of Kodi)
++# Home requests for player information (utils/PlayerInfoPublishing.h).
++# Keep CHECK_PROPERTY for versions that only have the shared flag.
+ CHECK_PROPERTY = 'hades.check.running'
++DETAIL_API = 'hades.info.api'
++DETAIL_REQUEST = 'hades.info.request'
++DETAIL_REVISION = 'hades.info.revision'
++DETAIL_SAMPLE = 'hades.info.sample'
+ # the longest a test picture may take to come up over the whole screen once Kodi plays it. Kodi shows
+ # the full-screen video only when the streams of the clip are ready (VideoPlayer, SignalStreamsReady()),
+ # after the change of mode and of the HDR signal that the clip asks for; until then the menu stays on
+diff --git a/resources/lib/hades_check_ui.py b/resources/lib/hades_check_ui.py
+index 1e4f4a0..ba5289b 100644
+--- a/resources/lib/hades_check_ui.py
++++ b/resources/lib/hades_check_ui.py
+@@ -3,8 +3,8 @@
+ '''"Check this setup" (System > Check this setup): the part that runs in Kodi.
+ 
+ It plays the clips of /usr/share/hades/check one at a time, reads what the player information
+-says of how each went out (Kodi publishes it while the Home window has the property
+-hades.check.running: utils/PlayerInfoPublishing.h), asks what can only be seen or heard, and says
++says of how each went out (Kodi publishes it while the check requests details,
++utils/PlayerInfoPublishing.h), asks what can only be seen or heard, and says
+ the result in a sentence (hades_check.py decides what; this file only asks, plays and shows).
+ 
+ The sounds in passthrough change Kodi's passthrough settings while they play. Before the first
+@@ -42,6 +42,78 @@ class Abort(Exception):
+     '''Kodi stops: the check ends at once, without another question.'''
+ 
+ 
++class PlayerInfoReader:
++    """One request per clip. Home can be cleared or replaced while Kodi plays it."""
++
++    def __init__(self):
++        self.home = None
++        self.key = None
++        self.owned = False
++
++    def request(self):
++        if self.home is not None and self.home.getProperty(self.key) == '1':
++            return self.home
++        # An expired proxy returns empty strings, including for the API version.
++        # Always check availability through a fresh proxy before choosing a key.
++        self.home = None
++        self.owned = False
++        try:
++            home = xbmcgui.Window(HOME)
++        except RuntimeError:
++            return None
++        scoped = home.getProperty(hc.DETAIL_API) == '1'
++        if self.key == hc.DETAIL_REQUEST and not scoped:
++            return None
++        self.home = home
++        self.key = hc.DETAIL_REQUEST if scoped else hc.CHECK_PROPERTY
++        self.owned = scoped or home.getProperty(self.key) != '1'
++        if self.owned:
++            home.setProperty(self.key, '1')
++        return home
++
++    @staticmethod
++    def video_marker(get):
++        sample = get(hc.DETAIL_SAMPLE)
++        if not sample:
++            return None
++        title = get('hades.play.id')
++        state = get('hades.play.state')
++        if not title:
++            return None
++        if state == 'ready':
++            revision = get(hc.DETAIL_REVISION)
++            return (sample, title, state, revision) if revision else None
++        if state in ('starting', 'changing'):
++            return sample, title, state
++        return None
++
++    def read(self, keys, audio):
++        # First pictures and audio need a complete sample too. Retry once on a
++        # change, without adding a wait or delaying the controls.
++        for _ in range(2):
++            home = self.request()
++            if home is None:
++                break
++            get = home.getProperty
++            scoped = self.key == hc.DETAIL_REQUEST
++            if scoped:
++                before = get(hc.DETAIL_SAMPLE) if audio else self.video_marker(get)
++                if not before:
++                    continue
++            values = hc.read_info(get, keys)
++            if get(self.key) != '1':
++                continue
++            if not scoped or before == (get(hc.DETAIL_SAMPLE) if audio else self.video_marker(get)):
++                return values
++        return dict.fromkeys(keys, '')
++
++    def close(self):
++        if self.owned and self.home is not None:
++            self.home.clearProperty(self.key)
++        self.home = None
++        self.owned = False
++
++
+ class CheckSetup:
+ 
+     def __init__(self, clips_dir=hc.CLIPS_DIR, state_dir=hc.STATE_DIR):
+@@ -50,7 +122,6 @@ class CheckSetup:
+         self.journal = os.path.join(state_dir, hc.JOURNAL_NAME)
+         self.dialog = xbmcgui.Dialog()
+         self.player = xbmc.Player()
+-        self.home = xbmcgui.Window(HOME)
+         self.monitor = oe.xbmcm
+         self.estuary = None
+         doc = self.load('clips.json')
+@@ -147,8 +218,9 @@ class CheckSetup:
+         if looping:
+             clip.update(hold=hold, loops=0)
+         name = os.path.basename(path)
+-        self.home.setProperty(hc.CHECK_PROPERTY, '1')
++        reader = PlayerInfoReader()
+         try:
++            reader.request()
+             self.player.play(path, windowed=windowed)
+             began = time.monotonic()
+             while not self.player.isPlaying():
+@@ -167,7 +239,7 @@ class CheckSetup:
+             while self.player.isPlaying():
+                 if self.monitor.waitForAbort(step):
+                     raise Abort()
+-                values = hc.read_info(self.home.getProperty, keys)
++                values = reader.read(keys, windowed)
+                 values['decoder'] = xbmc.getInfoLabel('Player.Process(audiodecoder)')
+                 now = time.monotonic()
+                 full = not windowed and xbmc.getCondVisibility('Window.IsActive(fullscreenvideo)')
+@@ -211,13 +283,15 @@ class CheckSetup:
+                     break
+             log.log(f'check: {name}: {hc.clip_fact(clip)}', log.INFO)
+         finally:
+-            if self.player.isPlaying():
+-                self.player.stop()
+-                stopped = time.monotonic()
+-                while self.player.isPlaying() and time.monotonic() - stopped < 10:
+-                    if self.monitor.waitForAbort(0.1):
+-                        break
+-            self.home.clearProperty(hc.CHECK_PROPERTY)
++            try:
++                if self.player.isPlaying():
++                    self.player.stop()
++                    stopped = time.monotonic()
++                    while self.player.isPlaying() and time.monotonic() - stopped < 10:
++                        if self.monitor.waitForAbort(0.1):
++                            break
++            finally:
++                reader.close()
+         return snapshots
+ 
+     # ---- the pictures
