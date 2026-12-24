@@ -5,6 +5,7 @@
 #include "DVDStreamInfo.h"
 #include "cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h"
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
+#include "utils/AudioCueCut.h"
 #include "utils/log.h"
 
 extern "C"
@@ -184,6 +185,8 @@ struct VideoPlayerCodec
   bool m_rawEnded = false;
   double m_skipToPts = DVD_NOPTS_VALUE;
   bool m_skipDecodedOutput = false;
+  bool m_checkCueOrigin{false};
+  KODI::UTILS::AUDIO_TIME::CueCut* m_seekCue{nullptr};
   struct Converter
   {
     void Reset() {}
@@ -202,6 +205,7 @@ struct VideoPlayerCodec
 struct CAudioDecoder
 {
   VideoPlayerCodec* m_codec;
+  KODI::UTILS::AUDIO_TIME::CueCut m_cue;
   std::mutex m_critSection;
   int m_status = STATUS_QUEUING;
   int m_rawBufferSize = 0;

@@ -1228,9 +1228,17 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
         grep -Fxq '  m_seekCodec = stream->codec;' "$codec/VideoPlayerCodec.cpp" &&
           grep -Fxq '  AVCodecID m_seekCodec{AV_CODEC_ID_NONE};' "$codec/VideoPlayerCodec.h" &&
           sed -n '/^#define READ_/p' "$codec/ICodec.h" > "$D/status.inc" &&
+          sed -n '/^  m_bCanSeek = false;$/,/^  m_strFileName = file.GetDynPath();$/ {
+                    /m_strFileName = /d
+                    p
+                  }' "$codec/VideoPlayerCodec.cpp" > "$D/probe.inc" &&
+          sed -n '/^  if (seekOffset || streamIndex > 0)$/,+1p' "$codec/AudioDecoder.cpp" > "$D/initial.inc" &&
+          grep -Fxq '    m_codec->Seek(seekOffset);' "$D/initial.inc" &&
+          grep -Fxq '    if (Seek(1))' "$D/probe.inc" &&
           sed -n '/^static bool IsWavPackPCM(/,/^}$/p
                   /^static size_t LosslessSeekPrefix(/,/^}$/p
                   /^bool VideoPlayerCodec::Seek(/,/^}$/p
+                  /^void VideoPlayerCodec::PrepareCue(/,/^}$/p
                   /^bool VideoPlayerCodec::PacketIsBeforeSeek(/,/^}$/p
                   /^int VideoPlayerCodec::ReadPCM(/,/^}$/p' "$codec/VideoPlayerCodec.cpp" > "$D/seek.inc" &&
           $CXX ${WERR:-} -pedantic -Wshadow -g0 $SAN -fno-omit-frame-pointer -no-pie \
@@ -1671,7 +1679,7 @@ flac_result() {
   local log=$1 name=$2 want=$3 summary result file=$H/audio/music/flac_seek_expected.tsv
   if [ "$want" = 0 ]; then summary="LOSSLESS SEEK PASSED (0 failed)"
   else summary="LOSSLESS SEEK FAILED ($want failed)"; fi
-  result=$(rg_exact_checks "$log" 53 "$want" "$summary" "$file" "$name")
+  result=$(rg_exact_checks "$log" 72 "$want" "$summary" "$file" "$name")
   if [[ $result != PASSED* ]]; then
     echo "$result"
     return
@@ -1689,7 +1697,7 @@ flac_result() {
       sub(/^(ok|FAIL): /, "")
       if ($0 != labels[++seen]) bad = 1
     }
-    END { exit (bad || n != 53 || seen != n) }
+    END { exit (bad || n != 72 || seen != n) }
   ' "$file" "$log"; then
     echo "$result"
   else
@@ -3000,8 +3008,8 @@ stage_audio() {
                      audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   mutants_clean
-  check_summary pcm-queue audio/music/pcm '80 packets, 120 short tracks, 400 partial writes and 40 seeks' \
-    'PCM failures: packets 0/80, short 0/120, writes 0/400, seeks 0/40' || return 1
+  check_summary pcm-queue audio/music/pcm '80 packets, 120 short tracks, 400 partial writes, 40 seeks and 360 CUE transitions' \
+    'PCM failures: packets 0/80, short 0/120, writes 0/400, seeks 0/40, CUE 0/360' || return 1
   check_summary audio-position audio/position '74 clock, cache and pause checks' \
     'Audio position failures: 0/74' || return 1
   check_summary music-factory audio/music/factory '18 music decoder and tag reader choices' \

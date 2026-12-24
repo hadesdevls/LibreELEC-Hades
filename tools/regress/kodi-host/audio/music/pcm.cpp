@@ -235,25 +235,129 @@ bool seek(unsigned int channels, unsigned int width)
   expected.insert(expected.end(), p.src->input.begin(), p.src->input.end());
   return p.sink.valid && p.sink.bytes == expected && started == 1;
 }
+// At 8 kHz, tick 1 is frame 106, not frame 104 (13 ms). Make the first
+// packet end between them, then alternate full, short and empty writes.
+bool cue(unsigned int channels, unsigned int width, bool wrap, bool chapter)
+{
+  Playback p(channels, width, 400, wrap);
+  auto& cut = p.decoder.m_cue;
+  p.si.m_pcmFramesLeft = 104;
+  const auto stride = p.sink.stride;
+  if (!cut.Begin({1, 2}, 13, 8000, stride, p.decoder.m_pcmBuffer.getSize()) ||
+      !cut.Inspect(13000, 125, 8000, 1, stride, 0) ||
+      p.decoder.ReadSamples(channels) != RET_SUCCESS || !p.send(1) || p.sink.calls)
+    return false;
+
+  if (cut.Inspect(13125, 49875, 8000, 399, 399 * stride, 0) || !p.fill() ||
+      !p.send(0) || p.si.m_pcmFramesLeft != 107 || !p.send(16) || !p.send(400) ||
+      p.si.m_pcmFramesLeft || p.si.m_framesSent != 107)
+    return false;
+
+  p.si.m_pcmFramesLeft = 216;
+  using Indices = KODI::UTILS::AUDIO_TIME::CueIndices;
+  cut.Continue(chapter ? Indices{} : Indices{2, 4}, 53, p.si.m_pcmFramesLeft);
+  if (p.si.m_pcmFramesLeft != (chapter ? 211 : 213) || !p.send(400) || p.si.m_pcmFramesLeft)
+    return false;
+
+  p.si.m_pcmFramesLeft = -1;
+  cut.Continue({4, 0}, 0, p.si.m_pcmFramesLeft);
+  const auto begin = p.src->input.begin() + 2 * stride;
+  return p.send(400) && p.si.m_framesSent == 398 && p.decoder.GetStatus() == STATUS_ENDED &&
+         p.sink.valid && started == 1 &&
+         std::equal(begin, p.src->input.end(), p.sink.bytes.begin(), p.sink.bytes.end());
+}
+
+bool abandoned(unsigned int channels, unsigned int width, bool seekAway)
+{
+  Playback p(channels, width, 1);
+  auto& cut = p.decoder.m_cue;
+  const auto stride = p.sink.stride;
+  if (cut.Begin({1, 2}, 13, 8000, stride, 2 * stride) ||
+      !cut.Begin({1, 2}, 13, 8000, stride, 3 * stride) ||
+      !cut.Inspect(13000, 125, 8000, 1, stride, 0))
+    return false;
+  if (seekAway && (!p.decoder.Seek(0) || cut.Pending()))
+    return false;
+  return p.fill() && p.send(1) && !cut.Pending() && p.sink.bytes == p.src->input &&
+         p.decoder.GetStatus() == STATUS_ENDED;
+}
+
+// A source can end during the initial read. The opening loop must observe
+// the end without a second read or a write to the output driver.
+bool emptyCue(unsigned int channels, unsigned int width)
+{
+  Playback p(channels, width, 0);
+  auto& cut = p.decoder.m_cue;
+  if (!cut.Begin({0, 1}, 0, p.src->m_format.m_sampleRate, p.sink.stride,
+                 p.decoder.m_pcmBuffer.getSize()))
+    return false;
+  p.decoder.SetStatus(STATUS_QUEUING);
+  p.src->result = READ_EOF;
+  if (p.decoder.GetDataSize() || p.decoder.ReadSamples(PACKET_SIZE) != RET_SLEEP ||
+      p.decoder.GetDataSize() || p.decoder.GetStatus() != STATUS_ENDED || p.sink.calls)
+    return false;
+
+  p.decoder.Destroy();
+  return !cut.Pending() && p.decoder.GetStatus() == STATUS_NO_FILE && !started;
+}
+
+// Two consecutive CD ticks, played from the start on one decoder.
+// The next track must still start at sample 588 after a short write.
+bool firstTwo(unsigned int channels, unsigned int width, bool wrap)
+{
+  constexpr unsigned int tick = 588;
+  Playback p(channels, width, 2 * tick, wrap);
+  auto& cut = p.decoder.m_cue;
+  p.src->m_format.m_sampleRate = p.si.m_audioFormat.m_sampleRate = 44100;
+  p.si.m_pcmFramesLeft = 573;
+  if (!cut.Begin({0, 1}, 0, 44100, p.sink.stride, p.decoder.m_pcmBuffer.getSize()) ||
+      cut.Inspect(0, 2.0 * DVD_TIME_BASE / 75, 44100, 2 * tick, p.src->input.size(), 0) ||
+      !cut.Pending())
+    return false;
+
+  const unsigned int packet = PACKET_SIZE / channels;
+  for (unsigned int i = 0; i < 2 * tick; i += packet)
+  {
+    if (i + packet >= 2 * tick)
+      p.src->result = READ_EOF;
+    if (p.decoder.ReadSamples(PACKET_SIZE) != RET_SUCCESS)
+      return false;
+  }
+  if (!p.send(340) || !p.send(2 * tick) || p.si.m_pcmFramesLeft ||
+      p.si.m_framesSent != tick || p.sink.bytes.size() != tick * p.sink.stride ||
+      p.decoder.GetStatus() == STATUS_ENDED)
+    return false;
+  p.si.m_pcmFramesLeft = 573;
+  cut.Continue({1, 2}, 26, p.si.m_pcmFramesLeft);
+  return p.send(340) && p.send(2 * tick) && !p.si.m_pcmFramesLeft &&
+         p.si.m_framesSent == 2 * tick && p.sink.bytes == p.src->input &&
+         p.decoder.GetStatus() == STATUS_ENDED && p.sink.valid && started == 1;
+}
+
 } // namespace
 
 int main()
 {
-  unsigned int large = 0, shortTrack = 0, retry = 0, jump = 0;
+  unsigned int large = 0, shortTrack = 0, retry = 0, jump = 0, track = 0;
   for (unsigned int channels : {1, 2, 3, 4, 5, 6, 7, 8})
     for (unsigned int width : {1, 2, 3, 4, 8})
     {
       for (bool wrap : {false, true})
       {
         large += !packet(channels, width, wrap);
+        track += !cue(channels, width, wrap, false);
+        track += !cue(channels, width, wrap, true);
+        track += !abandoned(channels, width, wrap);
+        track += !firstTwo(channels, width, wrap);
         for (unsigned int first : {0, 1, 9, 22, 23})
           retry += !partial(channels, width, wrap, first);
       }
       for (unsigned int n : {1, 7, 17})
         shortTrack += !tail(channels, width, n);
       jump += !seek(channels, width);
+      track += !emptyCue(channels, width);
     }
-  std::printf("PCM failures: packets %u/80, short %u/120, writes %u/400, seeks %u/40\n",
-              large, shortTrack, retry, jump);
-  return large || shortTrack || retry || jump;
+  std::printf("PCM failures: packets %u/80, short %u/120, writes %u/400, seeks %u/40, CUE %u/360\n",
+              large, shortTrack, retry, jump, track);
+  return large || shortTrack || retry || jump || track;
 }

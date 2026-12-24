@@ -251,6 +251,13 @@ int CAudioDecoder::ReadSamples(int)
     m_status = STATUS_PLAYING;
   return RET_SUCCESS;
 }
+// The synthetic tracks carry no CUE sheet.
+void CAudioDecoder::PrepareCue(const CFileItem&, int64_t)
+{
+}
+void CAudioDecoder::ContinueCue(const CFileItem&, int64_t&)
+{
+}
 bool CAudioDecoder::CanSeek()
 {
   return true;

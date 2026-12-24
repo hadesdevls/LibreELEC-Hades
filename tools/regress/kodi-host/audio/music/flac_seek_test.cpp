@@ -6,6 +6,7 @@
  *  No input files or audio device. Sources are interleaved 16- or 24-bit PCM.
  */
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "utils/AudioCueCut.h"
 #include "utils/AudioPlaybackTime.h"
 
 extern "C"
@@ -258,6 +259,15 @@ struct Demux
   AVRational clock{};
   size_t index{0};
   bool success{true};
+  bool rejectZero{false};
+  unsigned int calls{0}, resets{0};
+
+  bool Reset()
+  {
+    ++resets;
+    index = 0;
+    return true;
+  }
   size_t preroll{1};
   bool missing{false};
   bool dtsOnly{false};
@@ -315,6 +325,7 @@ struct Demux
   bool SeekTime(int time, bool back)
   {
     Require(back, "backward seek");
+    ++calls;
     if (useIndex)
       return av_seek_frame(stream.av, -1, static_cast<int64_t>(time) * (AV_TIME_BASE / 1000),
                            AVSEEK_FLAG_BACKWARD) >= 0;
@@ -323,7 +334,7 @@ struct Demux
     while (index + 1 < packets.size() && packets[index + 1]->pts <= sample)
       ++index;
     index -= std::min(index, preroll);
-    return success;
+    return success && (time || !rejectZero);
   }
 
   DemuxPacket* Read()
@@ -459,15 +470,38 @@ struct CServiceBroker
     return &settings;
   }
 };
+} // namespace
+
 namespace KODI::AE::DOWNMIX
 {
 bool MusicLevels(bool, double, double, bool, double, double&, double&) { return false; }
 }
+
+namespace
+{
 constexpr int LOGINFO = 0;
 struct CLog
 {
   template<typename... T>
   static void Log(T&&...) {}
+};
+
+constexpr int DVDSTREAM_SEEK_POSSIBLE = 100;
+struct Probe
+{
+  bool seekable;
+  unsigned int queries{0}, returns{0};
+  int Seek(int position, int mode)
+  {
+    Require(!position && (mode == DVDSTREAM_SEEK_POSSIBLE || mode == SEEK_SET), "probe");
+    if (mode == DVDSTREAM_SEEK_POSSIBLE)
+    {
+      ++queries;
+      return seekable;
+    }
+    ++returns;
+    return 0;
+  }
 };
 
 struct VideoPlayerCodec
@@ -482,6 +516,7 @@ struct VideoPlayerCodec
   int m_nAudioStream{0};
   bool m_rawEnded{false};
   bool m_skipDecodedOutput{false};
+  KODI::UTILS::AUDIO_TIME::CueCut* m_seekCue{nullptr};
   double m_skipToPts{DVD_NOPTS_VALUE};
   const uint8_t* m_decoded{nullptr};
   size_t m_nDecodedLen{0};
@@ -491,6 +526,18 @@ struct VideoPlayerCodec
   double m_downmixSurround{M_SQRT1_2};
   double m_downmixCentreSaid{-1.0};
   double m_downmixSurroundSaid{-1.0};
+  void PrepareCue(KODI::UTILS::AUDIO_TIME::CueCut& cut,
+                  KODI::UTILS::AUDIO_TIME::CueIndices indices,
+                  int64_t position,
+                  unsigned int capacity);
+  Probe* m_pInputStream{nullptr};
+  bool m_bCanSeek{false};
+  bool m_checkCueOrigin{false};
+  bool OpenFirst()
+  {
+#include "probe.inc"
+    return true;
+  }
   bool Seek(int64_t iSeekTime);
   bool PacketIsBeforeSeek(const DemuxPacket& packet);
   int ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize);
@@ -544,6 +591,142 @@ struct Fixture
       pos += size;
     }
     throw std::runtime_error("missing end of file");
+  }
+
+  struct Tail
+  {
+    Bytes data;
+    size_t skipped{0};
+    unsigned int getMaxReadSize() const { return data.size(); }
+    bool SkipBytes(int n)
+    {
+      skipped += n;
+      return skipped <= data.size();
+    }
+  };
+
+  // The queue remains intact until the packet clock proves the requested
+  // sample. Compare the actual interval with the source before compression.
+  bool Track(int start,
+             int end,
+             int ms,
+             unsigned int first,
+             unsigned int count,
+             bool damageNext = false)
+  {
+    Tail tail;
+    KODI::UTILS::AUDIO_TIME::CueCut cut;
+    Require(reader.Seek(ms) == demux.success, "track seek result");
+    reader.PrepareCue(cut, {start, end}, ms, input.pcm.size());
+    int64_t remaining = -1;
+    if (end)
+      remaining = static_cast<int64_t>(end * 1000 / 75) * input.rate / 1000 -
+                  int64_t{ms} * input.rate / 1000;
+    const auto last = static_cast<size_t>(first + count) * stride;
+    Require(last <= input.pcm.size(), "track inside source");
+    for (size_t calls = 0; calls <= input.pcm.size(); ++calls)
+    {
+      std::array<uint8_t, 127> part{};
+      size_t size = 0;
+      const int status = reader.ReadPCM(part.data(), part.size(), &size);
+      if (status == READ_EOF)
+        break;
+      Require(status == READ_SUCCESS && size <= part.size(), "track read");
+      tail.data.insert(tail.data.end(), part.begin(), part.begin() + size);
+      if (damageNext && size)
+        demux.extra = DVD_SEC_TO_TIME(1.0 / input.rate);
+      if (cut.Pending() && !cut.Apply(tail, remaining, false))
+        continue;
+      if (tail.data.size() >= tail.skipped + count * stride)
+        return remaining == (end ? int64_t{count} : -1) &&
+               std::equal(input.pcm.begin() + first * stride, input.pcm.begin() + last,
+                          tail.data.begin() + tail.skipped);
+    }
+    return false;
+  }
+
+  enum class Open
+  {
+    REWIND,
+    RESET,
+    ORIGIN,
+    LATE,
+    FAILED_REWIND,
+    FAILED_SEEK
+  };
+
+  bool FirstTwo(Open mode)
+  {
+    Require(input.rate == 44100 && !demux.useIndex, "CUE opening format");
+    const bool probe = mode == Open::REWIND || mode == Open::RESET || mode == Open::FAILED_REWIND;
+    Probe source{probe};
+    reader.m_pInputStream = &source;
+    demux.index = mode == Open::LATE || probe ? 2 : 0;
+    demux.success = mode != Open::RESET;
+    demux.rejectZero = mode == Open::FAILED_REWIND || mode == Open::FAILED_SEEK;
+    Require(reader.OpenFirst(), "initial position");
+    // Exercise Create's real seek decision, including its zero-offset case.
+    constexpr int64_t seekOffset = 0;
+    constexpr int streamIndex = 0;
+    auto* m_codec = &reader;
+#include "initial.inc"
+    if (mode == Open::FAILED_SEEK)
+      Require(!reader.Seek(0), "rejected zero seek");
+
+    KODI::UTILS::AUDIO_TIME::CueCut cut;
+    reader.PrepareCue(cut, {0, 1}, 0, input.pcm.size());
+    const bool exact = mode == Open::REWIND || mode == Open::RESET || mode == Open::ORIGIN;
+    const unsigned int frames = exact ? 588 : 573;
+    int64_t left = 573; // Millisecond fallback at 13 ms.
+    Tail queue;
+    queue.data.resize(2 * frames * stride);
+    size_t got = 0;
+    Require(reader.ReadPCM(queue.data.data(), queue.data.size(), &got) == READ_SUCCESS &&
+                got == queue.data.size(),
+            "first PCM block");
+    if (!cut.Apply(queue, left, false) || queue.skipped || left != frames)
+      return false;
+
+    // The next track shares the decoder. Its last sample is just before tick 2.
+    int64_t next = 573;
+    cut.Continue({1, 2}, 26, next);
+    const auto offset = mode == Open::LATE ? 2 * input.block * stride : 0;
+    const unsigned int expectedSeeks = probe ? (mode == Open::RESET ? 1 : 2)
+                                             : (mode == Open::FAILED_SEEK ? 1 : 0);
+    if (next != frames || demux.calls != expectedSeeks || source.queries != 1 ||
+        source.returns != (mode == Open::RESET) || demux.resets != source.returns ||
+        !std::equal(queue.data.begin(), queue.data.end(), input.pcm.begin() + offset))
+      return false;
+    if (mode != Open::FAILED_SEEK)
+      return true;
+    demux.rejectZero = false;
+    return Track(0, 1, 0, 0, 588);
+  }
+
+  bool DrainBeforeTarget()
+  {
+    Require(input.block == 8192 && input.rate == 96000, "CUE final block");
+    demux.packets.resize(5); // Stop at 40,960, just before the sample at tick 32.
+    Require(reader.Seek(426), "last seek");
+    KODI::UTILS::AUDIO_TIME::CueCut cut;
+    reader.PrepareCue(cut, {32, 34}, 426, input.pcm.size());
+    Tail tail;
+    int64_t left = 2592;
+    for (unsigned int i = 0; i < 8; ++i)
+    {
+      std::array<uint8_t, 127> part{};
+      size_t got = 0;
+      const int status = reader.ReadPCM(part.data(), part.size(), &got);
+      if (status == READ_EOF)
+        return cut.Apply(tail, left, true) && !cut.Pending() && !tail.skipped && left == 2592 &&
+               tail.data.size() == 64 * stride &&
+               std::equal(tail.data.begin(), tail.data.end(), input.pcm.begin() + 40896 * stride);
+      Require(status == READ_SUCCESS && got <= part.size(), "last PCM tail");
+      tail.data.insert(tail.data.end(), part.begin(), part.begin() + got);
+      if (cut.Apply(tail, left, false))
+        return false;
+    }
+    return false;
   }
 
   bool Positions()
@@ -699,6 +882,39 @@ void Run()
   p.iSize = 32;
   p.pData = nullptr;
   Check(!eligible(), "WavPack missing header");
+
+  Fixture cd(44100, 2, true);
+  Check(cd.Track(1, 2, 13, 588, 588), "CUE first CD tick");
+  Check(cd.Track(2, 4, 26, 1176, 1176), "CUE second CD tick");
+  Check(cd.Track(0, 1, 0, 0, 588), "CUE start of recording");
+  Check(cd.Track(1, 2, 17, 749, 427), "CUE seek inside track");
+  Check(cd.Track(4, 0, 53, 2352, 4000), "CUE last track");
+  Check(Fixture(192000, 2, true, 24).Track(2, 4, 26, 5120, 5120), "CUE high rate");
+  Check(Fixture(44100, 2, true, 16, true, AV_CODEC_ID_WAVPACK).Track(1, 2, 13, 588, 588),
+        "CUE WavPack CD");
+  // At 96 kHz the ordinary millisecond seek leaves 64 samples at the
+  // end of the previous FLAC block. The requested tick is the next block.
+  Fixture edge(96000, 2);
+  Require(edge.input.block == 8192, "CUE block boundary");
+  Check(edge.Track(32, 34, 426, 40960, 2560), "CUE next block");
+  Check(edge.Track(32, 34, 426, 40896, 2592, true), "CUE unverified next block");
+  Fixture unknown(44100, 2);
+  unknown.demux.sideData = 1;
+  Check(unknown.Track(1, 2, 13, 0, 573), "CUE side data");
+  unknown.demux.sideData = 0;
+  unknown.demux.success = false;
+  Check(unknown.Track(1, 2, 13, 0, 573), "CUE failed seek");
+
+  using Open = Fixture::Open;
+  Check(Fixture(44100, 2).FirstTwo(Open::REWIND), "CUE open after probe and rewind");
+  Check(Fixture(44100, 2).FirstTwo(Open::RESET), "CUE open after probe and reset");
+  Check(Fixture(44100, 2).FirstTwo(Open::ORIGIN), "CUE open without a seek");
+  Check(Fixture(44100, 2, false, 16, true, AV_CODEC_ID_WAVPACK).FirstTwo(Open::ORIGIN),
+        "CUE open WavPack without a seek");
+  Check(Fixture(44100, 2).FirstTwo(Open::LATE), "CUE opening past the first sample");
+  Check(Fixture(44100, 2).FirstTwo(Open::FAILED_REWIND), "CUE rejected probe rewind");
+  Check(Fixture(44100, 2).FirstTwo(Open::FAILED_SEEK), "CUE return after rejected zero seek");
+  Check(Fixture(96000, 2).DrainBeforeTarget(), "CUE drain when the target never arrives");
 }
 } // namespace
 
@@ -707,7 +923,7 @@ int main()
   try
   {
     Run();
-    if (checked != 53)
+    if (checked != 72)
       return 2;
     std::printf("LOSSLESS SEEK %s (%u failed)\n", failed ? "FAILED" : "PASSED", failed);
     return failed ? 1 : 0;
