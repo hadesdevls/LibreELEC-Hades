@@ -52,9 +52,12 @@ set -u
 export LC_ALL=C
 BBI=${1:-}; INIT=${2:-}
 [ -x "$BBI" ] && [ -f "$INIT" ] || { echo "usage: $0 <busybox> <init>"; exit 2; }
-T=$(mktemp -d); trap 'rm -rf -- "$T"' EXIT
-mkdir -p "$T/bb"
-for a in $("$BBI" --list); do ln -s "$BBI" "$T/bb/$a"; done
+T=$(mktemp -d) || exit 2
+trap 'rm -rf -- "$T"' EXIT
+# REGRESS_BOOT_JOBS defaults to one. The partition runner sets it explicitly.
+BOOT_HERE=$(dirname -- "$0") || exit 2
+source "$BOOT_HERE/mutation_pool.sh" || exit 2
+boot_setup 56 54 "$BOOT_HERE/flash.expected" || { echo "Cannot prepare boot tests" >&2; exit 2; }
 
 # the functions of the init under test ($1) into $2
 extract() {
@@ -84,7 +87,13 @@ group() { echo "$2" > "$R/sys/kernel/iommu_groups/$1/type"; }
 # the computer of issue 35, as far as this needs it; $1: the kind of domain of the groups (DMA-FQ for Run, identity for
 # the entry "Run (internal disks read-only)")
 laptop() {
-  rm -rf -- "$R"; mkdir -p "$R/sys/bus/pci/devices" "$R/sys/block" "$R/sys/bus/usb/devices" "$R/proc/sys/kernel" "$R/dev"
+  local template=$T/laptop-$1
+  rm -rf -- "$R" || exit 2
+  if [[ -d $template ]]; then
+    cp -a "$template" "$R" || exit 2
+    return 0
+  fi
+  mkdir -p "$R/sys/bus/pci/devices" "$R/sys/block" "$R/sys/bus/usb/devices" "$R/proc/sys/kernel" "$R/dev"
   pcidev 0000:00:14.0 0x0c0330 0x8086 0x7e7d xhci_pch 7
   pcidev 0000:00:14.2 0x050000 0x8086 0x7e7f "" 7
   pcidev 0000:00:14.3 0x028000 0x8086 0x7e40 "" 7
@@ -102,6 +111,7 @@ laptop() {
   : > "$R/kmsg"; : > "$R/dmesg"
   # (what blkid shows when the case says that the drive is there)
   printf '%s\n' '/dev/sda1: LABEL="LIBREELEC" UUID="2611-1611" TYPE="vfat"' '/dev/sda2: LABEL="STORAGE" UUID="x" TYPE="ext4"' > "$R/blkid"
+  cp -a "$R" "$template" || exit 2
 }
 # a USB stick that the kernel sees (sda, its partitions, its USB device)
 stick() {
@@ -328,18 +338,41 @@ echo "how=\$HADES_DRIVE_HOW"
 EOF
 }
 run() { # what to call
-  harness "$1"
-  rm -f "$R/calls" "$R/sleeps" "$R/after" "$R/tries" "$R/said" "$R/drive-orders"
+  local status=0
+  harness "$1" || exit 2
+  : > "$R/calls" || exit 2
+  rm -f "$R/sleeps" "$R/after" "$R/tries" "$R/said" "$R/drive-orders"
   echo 0 > "$R/now-us" 2>/dev/null
-  env -i PATH="$T/bb" "$T/bb/sh" "$T/run.sh" > "$T/out" 2>&1
+  env -i PATH="$T/bb" "$T/bb/sh" "$T/run.sh" > "$T/out" 2>&1 || status=$?
+  if (( status != 0 )); then
+    # The fake hades_stop is the only early exit in the harness.
+    (( status == 9 )) && grep -q '^stopped: ' "$T/out" || {
+      echo "Boot command failed ($status)" >&2
+      cat "$T/out" >&2
+      exit 2
+    }
+  fi
 }
 
 FAILS=0
 NOTRUN=0
 check() {
+  boot_record "$1"
   if [ "$2" = 0 ]; then echo "  ok   $1"; else echo "  FAIL $1"; FAILS=$((FAILS + 1)); [ -n "${FLASH_DEBUG:-}" ] && sed 's/^/     | /' "$T/out"; fi
 }
 has() { grep -q -F -- "$1" "$T/out"; }
+report_before_error() {
+  awk '
+    /Try: restart/ { reports++; report = NR }
+    /Error in mount_flash/ { errors++; error_line = NR }
+    END { exit !(reports == 1 && errors == 1 && report < error_line) }
+  ' "$1"
+}
+no_flash_mount() {
+  local status=0
+  grep -F /flash "$R/calls" > /dev/null || status=$?
+  (( status == 1 ))
+}
 kmsg() { grep -q -F -- "$1" "$R/kmsg" && ! grep -q -v '^hades-boot: ' "$R/kmsg"; }
 # the time slept, in seconds ("0.3", "2")
 sleeps() { [ -f "$R/sleeps" ] && awk '{ s += $1 } END { printf "%g\n", s / 1000000 }' "$R/sleeps" || echo 0; }
@@ -384,7 +417,7 @@ cases() {
     has 'Try: restart, choose "Run (internal disks read-only)", or another USB port. A photo of this screen is a report.' &&
     has "*** Error in mount_flash: mount_common: Could not mount UUID=2611-1611 ***"
   check "2c the report on the screen, before the error" $?
-  [ "$(grep -n 'Try: restart' "$T/out" | cut -d: -f1)" -lt "$(grep -n 'Error in mount_flash' "$T/out" | cut -d: -f1)" ] &&
+  report_before_error "$T/out" &&
     kmsg "Try: restart"
   check "2d the report comes before the shell, and is in the kernel log too" $?
 
@@ -635,12 +668,12 @@ cases() {
   laptop DMA-FQ; stick; second; echo now > "$R/when"
   run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
   has "stopped: 2 partitions carry the boot partition's UUID=2611-1611 (/dev/sda1 /dev/sdb1), and the PC does not say which of them it started from. Unplug the disks that are not this system, and start again" &&
-    ! has "returned" && ! grep -q /flash "$R/calls"
+    ! has "returned" && no_flash_mount
   check "17a two, no word of the PC" $?
   mkdir -p "$R/sys/kernel/security/hades"; echo 1A2B3C4D-0001-4000-8000-0000000000CC > "$R/sys/kernel/security/hades/bootpart"
   run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
   has "stopped: 2 partitions carry the boot partition's UUID=2611-1611 (/dev/sda1 /dev/sdb1), and the PC does not say which of them it started from (it names 1a2b3c4d-0001-4000-8000-0000000000cc)." &&
-    ! grep -q /flash "$R/calls"
+    no_flash_mount
   check "17b two, the PC naming a third" $?
 
   echo "18. The same, the PC started from the second disk's: /flash is that one, /storage the one on its disk"
@@ -659,7 +692,7 @@ cases() {
   partition sdc 1 1a2b3c4d-0002-4000-8000-00000000cc01
   run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
   has "stopped: 2 partitions carry the storage's UUID=x (/dev/sdb2 /dev/sdc1), 0 of them on the disk of the boot partition. Unplug the disks that are not this system, and start again" &&
-    ! grep -q /flash "$R/calls"
+    no_flash_mount
   r1=$?
   sed -i '/sdc1/d' "$R/blkid"
   run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
@@ -846,7 +879,7 @@ cases() {
   run "$G"
   has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (its storage /dev/sda2 does not prove it" &&
     has "If it is your LibreELEC Hades, start again and press Enter or the power button when asked; if it is not, unplug it and start again" &&
-    ! has "returned" && ! grep -q /flash "$R/calls" && [ "$(sleeps)" = 3.1 ]
+    ! has "returned" && no_flash_mount && [ "$(sleeps)" = 3.1 ]
   r3=$?
   laptop DMA-FQ; stick; drive 1; sb; key event3 116 1; echo now > "$R/when"
   run "$G"
@@ -917,7 +950,7 @@ cases() {
   laptop DMA-FQ; stick; drive unreadable sda2; sb; echo now > "$R/when"
   run "$G"
   has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (the list of the drives that this computer starts" &&
-    ! has "returned" && ! grep -q /flash "$R/calls"
+    ! has "returned" && no_flash_mount
   r2=$?
   laptop DMA-FQ; stick; drive unreadable sda2; echo now > "$R/when"
   run "$G"
@@ -966,16 +999,14 @@ TREE_FAILS=$FAILS
 echo "$TREE_FAILS check(s) failed"
 
 # mutation <n> <what> <sed program>: the init with one rule taken out must fail a check
-MUT_MISSED=0
-mutation() {
-  local m=$T/mutant-$1
-  sed -e "$3" "$INIT" > "$m"
-  if cmp -s "$m" "$INIT"; then echo "mutation M$1 ($2): its text is no longer in the init: write it again"; MUT_MISSED=$((MUT_MISSED + 1)); return; fi
-  FAILS=0
-  cases "$m" > "$T/mutant-$1.log" 2>&1
-  if [ $FAILS -gt 0 ]; then echo "mutation M$1 ($2) caught: $FAILS check(s) failed, first: $(grep -a -m1 '^  FAIL ' "$T/mutant-$1.log" | cut -c8-)"
-  else echo "mutation M$1 ($2) NOT caught"; MUT_MISSED=$((MUT_MISSED + 1)); fi
+boot_baseline || exit 1
+boot_cases() {
+  local R=$T/root
+  boot_change "$INIT" "$3" || return 2
+  cases "$T/changed"
+  return 0
 }
+
 mutation 1 "no step on a fault of the IOMMU before the whole wait" 's/^      if hades_usb_faulted && \[ \$n -ge \$HADES_FLASH_FAULT_WAIT \]; then$/      if false; then/'
 mutation 2 "no step after the wait" 's/^      elif \[ \$n -ge \$HADES_FLASH_WAIT \]; then$/      elif false; then/'
 mutation 3 "a controller of Renesas taken out" 's/^        0x1912\/0x0c03\*) why=/        0xffff\/0x0c03*) why=/'
@@ -1032,6 +1063,7 @@ mutation 53 "a disk without a medium waited for" 's/^      \[ "\$(cat "\$b\/size
 mutation 54 "a list that cannot be read taken for no list" 's/^    "entries unreadable")$/    "entries never")/'
 mutation 55 "a list that cannot be read not asked for again" 's/^    \[ "\$a" = "entries unreadable" \] \&\& \[ \$try -lt 2 \] || break$/    break/'
 mutation 56 "what the kernel said kept by the name of the partition only" 's/^  \[ -n "\$q" \] \&\& k="\$p@\$q"$/  k=$p/'
+boot_finish flash || exit 2
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }
 echo "FLASH FAILED: $TREE_FAILS check(s) of the init failed, $MUT_MISSED mutation(s) not caught"

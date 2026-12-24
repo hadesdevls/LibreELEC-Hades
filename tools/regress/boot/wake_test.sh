@@ -22,12 +22,16 @@ set -u
 BBI=${1:-}; WS=${2:-}; SS=${3:-}; RULES=${4:-}; HOOK=${5:-}
 [ -x "$BBI" ] && [ -f "$WS" ] && [ -f "$SS" ] && [ -f "$RULES" ] && [ -f "$HOOK" ] ||
   { echo "usage: $0 <busybox> <wake.sh> <sleep.sh> <70-hades-wake.rules> <sleep hook>"; exit 2; }
-T=$(mktemp -d); trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf -- "$T"' EXIT
-mkdir -p "$T/bb"
-for a in $($BBI --list); do ln -s "$BBI" "$T/bb/$a"; done
+T=$(mktemp -d) || exit 2
+trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf -- "$T"' EXIT
+# REGRESS_BOOT_JOBS defaults to one. The partition runner sets it explicitly.
+BOOT_HERE=$(dirname -- "$0") || exit 2
+source "$BOOT_HERE/mutation_pool.sh" || exit 2
+boot_setup 33 57 "$BOOT_HERE/wake.expected" || { echo "Cannot prepare boot tests" >&2; exit 2; }
 
 FAILS=0
 check() {
+  boot_record "$1"
   if [ "$2" = 0 ]; then echo "  ok   $1"; else echo "  FAIL $1"; FAILS=$((FAILS + 1)); fi
 }
 # wk <wake.sh> <args...>: as udev or the settings run it; status in RC, standard output in $T/out, the kernel log in
@@ -36,7 +40,7 @@ wk() {
   local s=$1; shift
   PATH="$T/bb" HADES_SYSFS="$T/sys" HADES_RUN="$T/run" HADES_KMSG="$T/kmsg" HADES_WAKE_CHOICE="$T/choice" \
     HADES_WAKE_DEVICES="$T/devices" HADES_BUSCTL="sh $T/busctl.sh" HADES_BT_STORAGE="$T/btstore" \
-    HADES_WAKE_BT_BEFORE="$T/btbefore" /usr/bin/timeout 20 "$T/bb/sh" "$s" "$@" > "$T/out" 2> "$T/err"
+    HADES_WAKE_BT_BEFORE="$T/btbefore" /usr/bin/timeout 20 "$T/bb/sh" "$s" "$@" > "$T/out" 2> "$T/err" || { echo "Wake command failed ($?)" >&2; exit 2; }
   RC=$?
 }
 # a stand-in for busctl: what BlueZ answers, from $T/bz (a folder for each object path, a file for each property with
@@ -93,8 +97,13 @@ intf() {
 wake_of() { cat "$T/sys/bus/usb/devices/$1/power/wakeup" 2>/dev/null || echo none; }
 pc() {
   chmod -R u+w "$T/sys" "$T/run" 2>/dev/null
-  rm -rf "$T/sys" "$T/run" "$T/kmsg" "$T/out" "$T/err" "$T/choice" "$T/devices" "$T/bz" "$T/bz.down" "$T/bz.log"
-  mkdir -p "$T/run"
+  rm -rf "$T/sys" "$T/run" "$T/kmsg" "$T/out" "$T/err" "$T/choice" "$T/devices" "$T/bz" "$T/bz.down" "$T/bz.log" || exit 2
+  mkdir -p "$T/run" || exit 2
+  # The links are absolute. Reuse a snapshot only within this worker.
+  if [[ -d $T/pc ]]; then
+    cp -a "$T/pc" "$T/sys" || exit 2
+    return 0
+  fi
   local X=$DEV/0000:00:08.1/0000:07:00.3 E=$DEV/0000:02:00.0 u h1 h2 h3 i p
   u=$(usb usb5 1d6b 0002 09 disabled "xHCI Host Controller" "$X")
   h1=$(usb 5-2 0bda 5411 09 disabled "USB2.1 Hub" "$u"); intf "$h1" 0 09 00 00 > /dev/null
@@ -145,6 +154,7 @@ pc() {
   ln -s "$T/sys/devices/pnp0/00:05/rc/rc2" "$T/sys/class/rc/rc2"
   ln -s "$(readlink -f "$T/sys/bus/usb/devices/3-1:1.0")/rc/rc0" "$T/sys/class/rc/rc0"
   ln -s "$(readlink -f "$T/sys/bus/usb/devices/3-1:1.0")" "$T/sys/class/rc/rc0/device"
+  cp -a "$T/sys" "$T/pc" || exit 2
 }
 # the states of the devices, one word each, in this order
 ORDER="5-2.4.2.6 5-2.4.1 5-2.4.2.1 5-2.3 5-2.4.4 1-8 1-7 3-1 3-2 3-3 3-4 3-5 3-6 5-2 usb5"
@@ -265,7 +275,7 @@ cases() {
   echo "6. after a sleep: a device that came back as a new one (power/wakeup as the kernel sets a new device) is set again"
   pc; wk "$S" apply quiet; w "$T/sys/bus/usb/devices/5-2.4.1/power/wakeup" disabled; : > "$T/kmsg"
   PATH="$T/bb" HADES_SYSFS="$T/sys" HADES_RUN="$T/run" HADES_KMSG="$T/kmsg" HADES_WAKE_CHOICE="$T/choice" \
-    /usr/bin/timeout 20 "$T/bb/sh" -c "sed 's|/usr/lib/hades-wake/wake.sh|sh $S|' '$HOOK' > '$T/hook'; sh '$T/hook' post suspend" > "$T/out" 2>&1
+    /usr/bin/timeout 20 "$T/bb/sh" -c "sed 's|/usr/lib/hades-wake/wake.sh|sh $S|' '$HOOK' > '$T/hook'; sh '$T/hook' post suspend" > "$T/out" 2>&1 || { echo "Wake command failed ($?)" >&2; exit 2; }
   [ "$(wake_of 5-2.4.1)" = enabled ] && [ ! -s "$T/out" ] && has "USB 5-2.4.1 20a0:0006 flirc: may wake the PC now" "$T/kmsg"
   check "6a the hook after a sleep" $?
   sed 's|/usr/lib/hades-wake/wake.sh|true|' "$HOOK" > "$T/hook2"; "$T/bb/sh" "$T/hook2" pre suspend; check "6b the hook before a sleep does nothing, exit 0" $?
@@ -281,7 +291,7 @@ cases() {
   echo "8. each sleep says the setting and why each device may wake the PC or not (sleep.sh with hades-wake)"
   pc; wk "$S" apply quiet
   PATH="$T/bb" HADES_SYSFS="$T/sys" HADES_PROC="$T/proc" HADES_RUN="$T/run" HADES_KMSG="$T/kmsg" HADES_WAKE="$S" HADES_WAKE_CHOICE="$T/choice" \
-    /usr/bin/timeout 20 "$T/bb/sh" "$SL" state > "$T/out" 2> "$T/err"
+    /usr/bin/timeout 20 "$T/bb/sh" "$SL" state > "$T/out" 2> "$T/err" || { echo "Wake command failed ($?)" >&2; exit 2; }
   grep '^hades-sleep: may wake the PC: ' "$T/out" > "$T/line"
   has "hades-sleep: wake from sleep with: remotes (the setting Wake from sleep, LibreELEC settings > System > Sleep)" "$T/out" &&
     has "USB 5-2.4.2.6 6c38:3901 AX68004 (a keyboard with a mouse or touchpad on one receiver; a boot keyboard, which the kernel arms by itself)" "$T/line" &&
@@ -346,7 +356,7 @@ cases() {
   # a device paired since: BlueZ turns WakeAllowed on by itself; the hook before a sleep sets it
   btdev hci1 11:22:33:44:55:07 input-gaming "New Pad" true true; : > "$T/kmsg"
   PATH="$T/bb" HADES_SYSFS="$T/sys" HADES_RUN="$T/run" HADES_KMSG="$T/kmsg" HADES_WAKE_CHOICE="$T/choice" HADES_WAKE_DEVICES="$T/devices" HADES_BUSCTL="sh $T/busctl.sh" \
-    HADES_BT_STORAGE="$T/btstore" HADES_WAKE_BT_BEFORE="$T/btbefore" /usr/bin/timeout 20 "$T/bb/sh" -c "sed 's|/usr/lib/hades-wake/wake.sh|sh $S|' '$HOOK' > '$T/hook'; sh '$T/hook' pre suspend" > "$T/out" 2>&1
+    HADES_BT_STORAGE="$T/btstore" HADES_WAKE_BT_BEFORE="$T/btbefore" /usr/bin/timeout 20 "$T/bb/sh" -c "sed 's|/usr/lib/hades-wake/wake.sh|sh $S|' '$HOOK' > '$T/hook'; sh '$T/hook' pre suspend" > "$T/out" 2>&1 || { echo "Wake command failed ($?)" >&2; exit 2; }
   [ "$(wa hci1 11:22:33:44:55:07)" = false ] && [ ! -s "$T/out" ] && has "Bluetooth 11:22:33:44:55:07 New Pad: may no longer wake the PC" "$T/kmsg"
   check "11h the hook before a sleep: a game controller paired since is kept from it" $?
   touch "$T/bz/org/bluez/hci1/dev_11_22_33_44_55_07/readonly"; w "$T/bz/org/bluez/hci1/dev_11_22_33_44_55_07/WakeAllowed" "b true"; : > "$T/kmsg"
@@ -361,7 +371,7 @@ cases() {
     hasnt 'Headset' "$T/out" && hasnt 'Neighbour' "$T/out"
   check "11k list: the paired input devices, what the next sleep holds, the choice of the list" $?
   PATH="$T/bb" HADES_SYSFS="$T/sys" HADES_PROC="$T/proc" HADES_RUN="$T/run" HADES_KMSG="$T/kmsg" HADES_WAKE="$S" HADES_WAKE_CHOICE="$T/choice" \
-    HADES_WAKE_DEVICES="$T/devices" HADES_BUSCTL="sh $T/busctl.sh" /usr/bin/timeout 20 "$T/bb/sh" "$SL" state > "$T/out" 2> "$T/err"
+    HADES_WAKE_DEVICES="$T/devices" HADES_BUSCTL="sh $T/busctl.sh" /usr/bin/timeout 20 "$T/bb/sh" "$SL" state > "$T/out" 2> "$T/err" || { echo "Wake command failed ($?)" >&2; exit 2; }
   grep '^hades-sleep: may wake the PC: ' "$T/out" | grep -q -F "Bluetooth 11:22:33:44:55:04 TV Remote: a Bluetooth input device; allowed in the list of devices" &&
     grep '^hades-sleep: Bluetooth input devices that may not wake it: ' "$T/out" | grep -q -F "Bluetooth 11:22:33:44:55:02 Xbox Wireless Controller: a Bluetooth game controller; WakeAllowed off"
   r=$?; check "11l sleep.sh says which Bluetooth devices may wake the PC and which may not, with why" $r; [ $r = 0 ] || sed 's/^/       | /' "$T/out" "$T/err"
@@ -443,26 +453,27 @@ grep -q '^ACTION=="add|bind", SUBSYSTEM=="hid", RUN+="/usr/lib/hades-wake/wake.s
   grep -q '^ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci\[0-9\]\*", RUN+="/usr/lib/hades-wake/wake.sh adapter %p"$' "$RULES" &&
   grep -q '^  pre) /usr/lib/hades-wake/wake.sh bluetooth quiet ;;$' "$HOOK" && grep -q '^  post) /usr/lib/hades-wake/wake.sh usb quiet ;;$' "$HOOK"
 check "0 the rules and the hook" $?
+BOOT_KEYS=()
 cases "$WS" "$SS"
 TREE_FAILS=$FAILS
 echo "$TREE_FAILS check(s) failed"
 
-MUT_MISSED=0
-# mutation <n> <what> <w|s> <sed program>: one rule of wake.sh (w) or sleep.sh (s) taken out must fail a check
-mutation() {
-  local src m=$T/mutant-$1
-  [ "$3" = w ] && src=$WS || src=$SS
-  sed -e "$4" "$src" > "$m"
-  if cmp -s "$m" "$src"; then echo "mutation M$1 ($2): its text is no longer in the script: write it again"; MUT_MISSED=$((MUT_MISSED + 1)); return; fi
-  FAILS=0
-  if [ "$3" = w ]; then cases "$m" "$SS" > "$T/mutant-$1.log" 2>&1; else cases "$WS" "$m" > "$T/mutant-$1.log" 2>&1; fi
-  if [ $FAILS -gt 0 ]; then echo "mutation M$1 ($2) caught: $FAILS check(s) failed"
-  else echo "mutation M$1 ($2) NOT caught"; MUT_MISSED=$((MUT_MISSED + 1)); fi
+boot_baseline || exit 1
+boot_cases() {
+  local DEV=$T/sys/devices/pci0000:00
+  cp "$parent/busctl.sh" "$T/" || return 2
+  case "$3" in
+    w) boot_change "$WS" "$4" || return 2; cases "$T/changed" "$SS" ;;
+    s) boot_change "$SS" "$4" || return 2; cases "$WS" "$T/changed" ;;
+    *) return 2 ;;
+  esac
+  # The last check may be one of the failures under test.
+  return 0
 }
 mutation 1 "the flirc not known by its ID" w 's/^    20a0:0006) CLASS=remote;.*$/    20a0:0006) ;;/'
-mutation 2 "media and system keys not counted" w 's/^      1:128|12:1) ctl=1 ;;$/      :;;/'
-mutation 3 "a mouse not counted" w 's/^      1:1|1:2|13:\*) ptr=1 ;;$/      :;;/'
-mutation 4 "a game controller not counted" w 's/^      1:4|1:5|1:8) pad=1 ;;$/      :;;/'
+mutation 2 "media and system keys not counted" w '/^      1:128|12:1) ctl=1 ;;$/d'
+mutation 3 "a mouse not counted" w '/^      1:1|1:2|13:\*) ptr=1 ;;$/d'
+mutation 4 "a game controller not counted" w '/^      1:4|1:5|1:8) pad=1 ;;$/d'
 mutation 5 "the page of an extended usage not read" w 's|if (us == 4) print int(uv / 65536) ":" (uv % 65536)|if (0) print 0|'
 mutation 6 "a TV tuner taken for an IR receiver" w 's/\[ -e "\${f}" \] \&\& tuner=1;/:;/'
 mutation 7 "a device that is not only HID taken for one" w 's/^    \[ "\${c}" = 03 \] || hid=0$/    :/'
@@ -492,6 +503,7 @@ mutation 30 "done while BlueZ does not answer" w 's/^  \[ -n "\${BTDEV}" \] || r
 mutation 31 "kept again at every sleep" w "s/^  sed -i '1s\/\^pending\$\/done\/' .*$/  :/"
 mutation 32 "the note of this script's own arming not read" w 's/^    \[ "\${rid}" = "\$(one "\${u}\/idVendor"):\$(one "\${u}\/idProduct")" \] \&\& \[ -n "\${rorig}" \] \&\& { echo "\${rorig}"; return; }$/    :/'
 mutation 33 "the devices paired at any time noted" w 's/^  \[ -e "\${BT_BEFORE}" \] \&\& return 0$/  rm -f "${BT_BEFORE}"/'
+boot_finish wake || exit 2
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "WAKE PASSED"; exit 0; }
 echo "WAKE FAILED: $TREE_FAILS check(s) failed, $MUT_MISSED mutation(s) not caught"
 exit 1
