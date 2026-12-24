@@ -36,6 +36,8 @@ export function verdict(f) {
 
 function rows(f) {
   const g = (n, unit) => n ? `${n} ${unit}` : '', sum = (...some) => some.filter(Boolean).join(', ');
+  const colour = f['out.colour'] ||
+    (f['out.colorspace'] === 'Default' ? t('signal.default') : f['out.colorspace']?.replace(/_/g, ' '));
   const deep = {dv: () => t('signal.depth.dv'), link: () => sum(t('tv.bits', {bits: f['out.depth']}), f['out.linkformat'],
     f['out.depthwhy'] ? code('depth', f['out.depthwhy']) : t('signal.driver.says')), upto: () => t('signal.depth.upto', {bits: f['out.depth']}),
   driver: () => t('signal.depth.driver')}[f['out.depthkind']]?.() || (f['out.depth'] ? t('tv.bits', {bits: f['out.depth']}) : '');
@@ -57,7 +59,7 @@ function rows(f) {
       [t('signal.way'), f['tv.path'] && (f['tv.path'] === 'through' ? t('signal.through') : t('signal.direct'))]]],
     [t('signal.hades'), t('signal.hades.why'), [
       [t('signal.film'), sum(f['sum.vbadge'], nice(f['video.size']))], [t('signal.picture'), signal], [t('tv.mode'), nice(f['out.mode'])],
-      [t('tv.depth'), deep], [t('signal.colour'), f['out.colorspace'] === 'Default' ? t('signal.default') : f['out.colorspace']?.replace(/_/g, ' ')],
+      [t('tv.depth'), deep], [t('signal.colour'), colour],
       [t('signal.bands'), f['video.bands']], [t('signal.edges'), f['video.edges']],
       [t('signal.sharp'), f['video.sharpness']], [t('signal.stretch'), f['video.stretch']],
       [t('signal.mastering'), none(f['out.mastering'])], [t('signal.cll'), none(f['out.cll'])], [t('signal.vrr'), code('vrr', f['out.vrr'])],
@@ -95,6 +97,7 @@ export function signal(shell) {
         shut();
         shell.open('settings', one ? `${all.cats[one[1]][0]}/${fix}` : undefined);
       }})),
+    f['out.differs'] && note('', el('p', {text: f['out.differs'], dir: 'auto'})),
     !told.plays && el('p', {class: 'soft', text: t('signal.nothing')}),
     el('div', {class: 'three'}, ...rows(f).map(([title, why, some]) => el('section', {}, el('h3', {text: title}), el('p', {class: 'cap', text: why}),
       el('dl', {class: 'facts num'}, ...some.map(([name, value]) => el('div', {}, el('dt', {text: name}), el('dd', {text: value, dir: 'auto'})))))))];
