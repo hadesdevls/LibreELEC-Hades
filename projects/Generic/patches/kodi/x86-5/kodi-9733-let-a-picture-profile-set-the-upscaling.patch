@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:37:18 +0000
+Subject: [PATCH] [Hades][Video] Let a picture profile set the upscaling
+
+A profile can now say how each kind of video is made larger (HD, SD,
+animation and high frame rates) and from how much larger on Kodi's own
+good scalers draw it. The renderer, the player information and the page
+of the browser ask for the four settings through one function, so all of
+them say what the video really has, and the comparison of profiles knows
+which way out an upscaler reaches.
+
+The list of settings of a profile only grows, at its end: every profile
+that was saved before is read as it was.
+---
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 49 +++++++++++++------
+ .../VideoRenderers/LinuxRendererGLES.h        |  8 ++-
+ .../VideoRenderers/UpscalerChoice.h           | 21 ++++++++
+ xbmc/network/hadesweb/WebPicture.cpp          | 19 ++++++-
+ xbmc/settings/HadesProfileCompare.h           |  5 ++
+ xbmc/settings/HadesProfiles.h                 | 14 ++++--
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp | 38 ++++++++------
+ 7 files changed, 117 insertions(+), 37 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 07e3886f3b1e399298f933dc5e6fa6803ff0ea83..ac6a0fa344d312c0b4824fbf0645969f01fa948a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -132,6 +132,12 @@ const ChromaTimerQueries& ChromaQueries()
+ }
+ 
+ #ifdef HAVE_DVBRIDGE
++// Hades: the video that a picture is of, by the number it was decoded with (that of now where it has none)
++unsigned int VideoOf(const VideoPicture& picture)
++{
++  return picture.doviVideo ? picture.doviVideo : DVBRIDGE::VideoNumber();
++}
++
+ // Hades: an SDR picture that goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo) is drawn into
+ // the framebuffer that the window system gives for it, under their GUI
+ // (CWinSystemGbmGLESContext::BeginDVMenusSdrVideo()), and the framebuffer of the GUI is bound again after it
+@@ -634,7 +640,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+       {
+         // (Hades, 2.0: what it is handed over with, for a change of the settings while the video plays:
+         // FollowNativeUpscaler())
+-        m_upscaleSettingsAsked = UpscaleSettings();
++        m_upscaleSettingsAsked = UpscaleSettings(VideoOf(picture));
+         m_upscalePicture.SetParams(picture);
+         const char* nativeWhy = nullptr;
+         const bool nativeUp = WantsNativeUpscale(picture, &nativeWhy);
+@@ -1656,23 +1662,23 @@ void CLinuxRendererGLES::TellHdr10Plus(int index)
+ int CLinuxRendererGLES::UpscaleMethod(const VideoPicture& picture, KODI::UPSCALER::From* from) const
+ {
+   namespace U = KODI::UPSCALER;
+-  return U::Choose(UpscaleSettings(), static_cast<int>(picture.iWidth), static_cast<int>(picture.iHeight),
++  return U::Choose(UpscaleSettings(VideoOf(picture)), static_cast<int>(picture.iWidth), static_cast<int>(picture.iHeight),
+                    U::PlayingAnimation().load(std::memory_order_relaxed), UpscaleFps(), from);
+ }
+ 
+-KODI::UPSCALER::Settings CLinuxRendererGLES::UpscaleSettings() const
++KODI::UPSCALER::Settings CLinuxRendererGLES::UpscaleSettings(unsigned int video) const
+ {
+   // (no settings: all off, as by default)
+-  KODI::UPSCALER::Settings s;
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+   if (!settings)
+-    return s;
+-  s.hd = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERHD);
+-  s.sd = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERSD);
+-  s.anime = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERANIME);
+-  s.fast = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST);
+-  return s;
++    return {};
++  return KODI::UPSCALER::SettingsBy(
++      [&](const char* id)
++      {
++        const auto profile = KODI::SETTINGS::PROFILES::Override(id, video);
++        return profile ? *profile : settings->GetInt(id);
++      });
+ }
+ 
+ float CLinuxRendererGLES::UpscaleFps() const
+@@ -1812,7 +1818,7 @@ bool CLinuxRendererGLES::WantsNativeUpscale(const VideoPicture& picture, const c
+ void CLinuxRendererGLES::FollowNativeUpscaler()
+ {
+   namespace U = KODI::UPSCALER;
+-  const U::Settings now = UpscaleSettings();
++  const U::Settings now = UpscaleSettings(VideoOf(m_upscalePicture));
+   U::From from = U::From::HD;
+   const int method = U::ChangedForVideo(
+       m_upscaleSettingsAsked, m_upscaleMethodAsked.load(std::memory_order_relaxed), now,
+@@ -2189,6 +2195,12 @@ void CLinuxRendererGLES::ExtrasTake(int index, bool field)
+   // how a 4:3 video fills the screen, where its picture profile or the setting changed (Stretch43() keeps what is used)
+   if (const int before = m_stretch43; m_videoSettings.m_ViewMode == ViewModeNormal && Stretch43() != before)
+     SetViewMode(ViewModeNormal);
++  // from how much larger on Kodi's good scalers draw it, changed as well: the scaler is chosen again
++  if (m_scalersFrom >= 0 && ScalersFrom() != m_scalersFrom)
++  {
++    m_reloadShaders = true;
++    m_scalingMethodGui = VS_SCALINGMETHOD_MAX;
++  }
+ 
+   // the pictures that the shaders of this renderer draw (the others are the bridge's: PictureSharpness()), but for one
+   // that its curve stretches, which the upscaler does not draw (Render())
+@@ -3186,6 +3198,7 @@ void CLinuxRendererGLES::UpdateVideoFilter()
+     m_reloadShaders = true;
+ 
+   const ESCALINGMETHOD previousMethod = m_scalingMethod;
++  m_scalersFrom = ScalersFrom();
+   m_scalingMethodGui = m_videoSettings.m_ScalingMethod;
+   m_scalingMethod = m_scalingMethodGui;
+   m_lastViewRect = viewRect;
+@@ -5218,6 +5231,16 @@ bool CLinuxRendererGLES::SupportsMultiPassRendering()
+   return true;
+ }
+ 
++int CLinuxRendererGLES::ScalersFrom() const
++{
++  constexpr auto id = CSettings::SETTING_VIDEOPLAYER_HQSCALERS;
++#ifdef HAVE_DVBRIDGE
++  if (const auto profile = KODI::SETTINGS::PROFILES::Override(id, DVBRIDGE::VideoNumber()))
++    return *profile;
++#endif
++  return CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(id);
++}
++
+ float CLinuxRendererGLES::ScalingAboveThreshold() const
+ {
+   // Empty until ManageRenderArea has run, then the per-eye crop of a stereo source
+@@ -5233,10 +5256,8 @@ float CLinuxRendererGLES::ScalingAboveThreshold() const
+   float scaleY = m_destRect.Height() / source.Height();
+   float scaleFactor = (scaleX + scaleY) / 2.0f;
+   float scalePercent = fabs(1.0f - scaleFactor) * 100;
+-  int minScale = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+-      CSettings::SETTING_VIDEOPLAYER_HQSCALERS);
+ 
+-  if (scalePercent < minScale)
++  if (scalePercent < ScalersFrom())
+     return 0.0f;
+ 
+   // < 1.0 = downscale, > 1.0 = upscale
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index ef1234e5197756531923fd1c9a89a5ad189d33e3..c4e1a21b81969c7febffc98bba8fb7106bbb754f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -144,6 +144,8 @@ protected:
+   // Returns 0 if scaling is below hqscalers threshold.
+   // Otherwise returns the scale factor: < 1.0 = downscale, > 1.0 = upscale.
+   float ScalingAboveThreshold() const;
++  //! Hades: that threshold, in %: what the picture profile of the video gives, else the setting
++  int ScalersFrom() const;
+   static const int FIELD_FULL{0};
+   static const int FIELD_TOP{1};
+   static const int FIELD_BOT{2};
+@@ -345,8 +347,9 @@ protected:
+   //! The upscaler that the settings give this picture (by its size, and whether the file is
+   //! animation), and which setting gave it; KODI::UPSCALER::OFF: Kodi's own scaling
+   int UpscaleMethod(const VideoPicture& picture, KODI::UPSCALER::From* from = nullptr) const;
+-  //! The four settings of the upscalers as they are now (UpscalerChoice.h)
+-  KODI::UPSCALER::Settings UpscaleSettings() const;
++  //! The four settings of the upscalers as they are now for a video, by its number: what its picture profile gives,
++  //! else what is saved (UpscalerChoice.h)
++  KODI::UPSCALER::Settings UpscaleSettings(unsigned int video) const;
+   //! The frame rate that UpscaleMethod() takes: the render manager's, or the one of Configure() until it gives one
+   float UpscaleFps() const;
+   //! The picture is drawn as it is by the bridge, with the upscaler: nothing else of the bridge draws
+@@ -441,6 +444,7 @@ protected:
+   //! where that changes while it plays
+   int Stretch43() override;
+   int m_stretch43{ViewModeNormal}; //!< what the view mode was last set with
++  int m_scalersFrom{-1}; //!< ScalersFrom() when the scaler was last chosen; -1: not chosen yet
+   //! Whether the edges of the chroma of a video are to be cleaned: its picture profile, else the setting
+   bool ChromaEdgesAsked(unsigned int video) const;
+   //! The planes of the picture of this buffer with its bands smoothed (m_extrasGl), once a picture, for the pictures of
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h b/xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h
+index 6592351f9e743e6d9ccb6eaf1dc41fac4af123ff..7984deb2f4505a4818f545152e89f830df24561c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h
+@@ -66,6 +66,15 @@ struct Settings
+   int fast = SAME_AS_OTHERS;
+ };
+ 
++//! (3.0) The four settings for a video, each with the value that value(id) says it has: the one that its picture
++//! profile gives, else the one that is saved
++template<typename Value>
++Settings SettingsBy(const Value& value)
++{
++  return {value("videoplayer.hadesupscalerhd"), value("videoplayer.hadesupscalersd"),
++          value("videoplayer.hadesupscaleranime"), value("videoplayer.hadesupscalerfast")};
++}
++
+ //! Which setting decided
+ enum class From
+ {
+@@ -119,6 +128,18 @@ inline int Choose(const Settings& s, int width, int height, bool animation, floa
+   return hd ? s.hd : s.sd;
+ }
+ 
++//! (3.0) Whether a change of one of the settings can change the upscaler of a video: it is of the kind that the setting
++//! is for, and none that goes before it has its own choice for it
++inline bool IsFor(From which, const Settings& s, int width, int height, bool animation, float fps)
++{
++  if (which == From::ANIME)
++    return animation;
++  const bool fast = fps > FAST_MIN_FPS;
++  if ((animation && s.anime != SAME_AS_OTHERS) || (which == From::FAST && !fast))
++    return false;
++  return which == From::FAST || ((!fast || s.fast == SAME_AS_OTHERS) && IsHd(width, height) == (which == From::HD));
++}
++
+ //! (2.0) The size a video is drawn at, for the choice of its upscaler (ShadersRun(); CLinuxRendererGLES, from
+ //! ManageRenderArea()): the largest size drawn in the last HOLD_MS. The GUI can draw a video at two sizes in each frame
+ //! (a skin's video window in a dialog over the video in full screen). The player asks for the choice with each
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index b9fdebd53e3e817c3cdfa8c38228a94ee763edc2..5efd4298a8cbb70719a3af4b24efa4f66c524707 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -6,7 +6,6 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
+-
+ #include "FileItem.h"
+ #include "Parts.h"
+ #include "ServiceBroker.h"
+@@ -15,6 +14,7 @@
+ #include "application/ApplicationPlayer.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/VideoPlayer/VideoRenderers/HadesScopesService.h"
++#include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+ #include "filesystem/File.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIUtils.h"
+@@ -98,7 +98,8 @@ bool TurnedByKodi()
+ 
+ /*!
+  * Whether a setting can change the picture of this film: what its way out reads (COMPARE::Reaches()), but for what the
+- * film itself leaves out: the bands are of SDR, the 4:3 of 4:3, and a sharpness of its own goes before that of a profile
++ * film itself leaves out: the bands are of SDR, the 4:3 of 4:3, a sharpness of its own goes before that of a profile,
++ * and of the upscalers it has the one of its kind
+  */
+ bool ReachesFilm(COMPARE::Route route, const std::string& id, Kind kind)
+ {
+@@ -111,6 +112,20 @@ bool ReachesFilm(COMPARE::Route route, const std::string& id, Kind kind)
+   const CVideoSettings own = Player()->GetVideoSettings();
+   if (id == CSettings::SETTING_VIDEOSCREEN_HADESSHARPNESS)
+     return !(own.m_Sharpness > 0.0f);
++  using KODI::UPSCALER::From;
++  static const std::map<std::string, From> UPSCALERS = {{CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERHD, From::HD},
++                                                        {CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERSD, From::SD},
++                                                        {CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERANIME, From::ANIME},
++                                                        {CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST, From::FAST}};
++  if (const auto upscaler = UPSCALERS.find(id); upscaler != UPSCALERS.end())
++  {
++    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++    const auto now = [&settings](const char* of) { return Override(of, Video()).value_or(settings->GetInt(of)); };
++    CDataCacheCore& cache = CServiceBroker::GetDataCacheCore();
++    return KODI::UPSCALER::IsFor(upscaler->second, KODI::UPSCALER::SettingsBy(now), cache.GetVideoWidth(),
++                                 cache.GetVideoHeight(),
++                                 KODI::UPSCALER::PlayingAnimation().load(std::memory_order_relaxed), cache.GetVideoFps());
++  }
+   if (id != CSettings::SETTING_VIDEOPLAYER_STRETCH43)
+     return true;
+   VideoStreamInfo info;
+diff --git a/xbmc/settings/HadesProfileCompare.h b/xbmc/settings/HadesProfileCompare.h
+index 391ec2e5998deab0dfe68a7c6c6552c09c1a1cd2..1bd9586719008c8cd132aefcad6bf7cbc7c8aca3 100644
+--- a/xbmc/settings/HadesProfileCompare.h
++++ b/xbmc/settings/HadesProfileCompare.h
+@@ -52,6 +52,11 @@ inline bool Reaches(Route route, std::string_view setting)
+   // (how a 4:3 video fills the screen is the place of the picture, whatever goes out)
+   if (setting == "videoplayer.stretch43")
+     return true;
++  // (the upscalers take every picture but the one that goes on bit for bit; Kodi's own scalers, those that Kodi draws)
++  if (setting.starts_with("videoplayer.hadesupscaler"))
++    return route != Route::HDR_TUNNEL;
++  if (setting == "videoplayer.hqscalers")
++    return route == Route::UNKNOWN || route == Route::AS_IT_IS;
+   if (!setting.starts_with("videoscreen."))
+     return false;
+   setting.remove_prefix(12);
+diff --git a/xbmc/settings/HadesProfiles.h b/xbmc/settings/HadesProfiles.h
+index a769e169e8e19cdff6ccd58ac5c0a7dc43cde080..439e7bce7469feba5493770ef6c4852a57893333 100644
+--- a/xbmc/settings/HadesProfiles.h
++++ b/xbmc/settings/HadesProfiles.h
+@@ -45,7 +45,7 @@ constexpr std::string_view VERSION = "v1";
+ constexpr std::string_view PICTURE_VERSION = "v2";
+ //! At most this many profiles, settings in a profile, bytes of a name and bytes of the text
+ constexpr size_t MAX_PROFILES = 16;
+-constexpr size_t MAX_SETTINGS = 19; // (every one of Settings(), once)
++constexpr size_t MAX_SETTINGS = 24; // (every one of Settings(), once)
+ constexpr size_t MAX_NAME = 40;
+ constexpr size_t MAX_TEXT = 16384;
+ //! Decide(): no profile for the video, chosen for it by hand ("None" in the video settings of the
+@@ -64,9 +64,11 @@ constexpr int NO_PROFILE = -2;
+  * adapted to the display, none of them the most faithful. (3.0) And what a picture is given besides being
+  * drawn as it is, SDR ones too (VideoRenderers/PictureExtras.h): the edges of its colour cleaned, the bands
+  * of 8-bit SDR smoothed, its sharpness (in %, which the video settings keep for each video; the setting is
+- * only here), and how a 4:3 one fills the screen, more stretched at its sides among others. What carries the
+- * picture is not of a profile (the transport of HDR, its depth, the menus and SDR videos in Dolby Vision): it
+- * changes how a video goes out, not how it looks.
++ * only here), and how a 4:3 one fills the screen, more stretched at its sides among others. And how it is made
++ * larger: the upscaler of each kind of video (VideoRenderers/UpscalerChoice.h), and from how much larger on Kodi's
++ * own good scalers take it. What carries the picture is not of a profile (the transport of HDR, its depth, the menus
++ * and SDR videos in Dolby Vision): it changes how a video goes out, not how it looks. The list only grows, at its
++ * end: every profile that was kept is still read.
+  */
+ inline const std::vector<std::string>& Settings()
+ {
+@@ -80,7 +82,9 @@ inline const std::vector<std::string>& Settings()
+       "videoscreen.hadeshdr10brightness",  "videoscreen.hadeshdr10highlights",
+       "videoscreen.hadeshdr10specks",      "videoscreen.hadeschromaedges",
+       "videoscreen.hadesdeband",           "videoscreen.hadessharpness",
+-      "videoplayer.stretch43",
++      "videoplayer.stretch43",             "videoplayer.hadesupscalerhd",
++      "videoplayer.hadesupscalersd",       "videoplayer.hadesupscalerfast",
++      "videoplayer.hadesupscaleranime",    "videoplayer.hqscalers",
+   };
+   return settings;
+ }
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index dbd70b666a9b5853eefe60c6fce8ffe720ed8477..304e7f81f98142a4560589380e199207762dc138 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -936,9 +936,9 @@ void CGUIDialogVideoSettings::SelectDVOutput()
+ namespace
+ {
+ // Hades: the setting of the upscaler that decides the video that plays (UpscalerChoice.h: the one
+-// that the renderer reads for it), and which of the three it is; false when no video plays or the
+-// settings are not there
+-bool UpscalerSettingNow(std::string& id, KODI::UPSCALER::From& from)
++// that the renderer reads for it), which of the four it is, and the value that the video has: that of its
++// picture profile where that one sets it; false when no video plays or the settings are not there
++bool UpscalerSettingNow(std::string& id, KODI::UPSCALER::From& from, int& value)
+ {
+   namespace U = KODI::UPSCALER;
+   const auto& components = CServiceBroker::GetAppComponents();
+@@ -956,13 +956,14 @@ bool UpscalerSettingNow(std::string& id, KODI::UPSCALER::From& from)
+   const int height = cache.GetVideoHeight();
+   if (width <= 0 || height <= 0)
+     return false;
+-  U::Settings s;
+-  s.hd = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERHD);
+-  s.sd = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERSD);
+-  s.anime = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERANIME);
+-  s.fast = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST);
+-  U::Choose(s, width, height, U::PlayingAnimation().load(std::memory_order_relaxed),
+-            cache.GetVideoFps(), &from);
++  const U::Settings s = U::SettingsBy(
++      [&](const char* of)
++      {
++        const auto profile = KODI::SETTINGS::PROFILES::Override(of, DVBRIDGE::VideoNumber());
++        return profile ? *profile : settings->GetInt(of);
++      });
++  value = U::Choose(s, width, height, U::PlayingAnimation().load(std::memory_order_relaxed),
++                    cache.GetVideoFps(), &from);
+   switch (from)
+   {
+     case U::From::HD:
+@@ -1057,16 +1058,18 @@ std::string CGUIDialogVideoSettings::UpscalerChoiceName()
+ {
+   std::string id;
+   KODI::UPSCALER::From from = KODI::UPSCALER::From::HD;
+-  if (!UpscalerSettingNow(id, from))
++  int value = KODI::UPSCALER::OFF;
++  if (!UpscalerSettingNow(id, from, value))
+     return {};
+-  return UpscalerValueName(CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(id));
++  return UpscalerValueName(value);
+ }
+ 
+ std::string CGUIDialogVideoSettings::UpscalerScopeName()
+ {
+   std::string id;
+   KODI::UPSCALER::From from = KODI::UPSCALER::From::HD;
+-  if (!UpscalerSettingNow(id, from))
++  int value = KODI::UPSCALER::OFF;
++  if (!UpscalerSettingNow(id, from, value))
+     return {};
+   return UpscalerScope(from, false);
+ }
+@@ -1079,7 +1082,8 @@ void CGUIDialogVideoSettings::SelectUpscaler()
+   // as when it is made in the settings; it applies at once, as there)
+   std::string id;
+   KODI::UPSCALER::From from = KODI::UPSCALER::From::HD;
+-  if (!UpscalerSettingNow(id, from))
++  int value = KODI::UPSCALER::OFF;
++  if (!UpscalerSettingNow(id, from, value))
+   {
+     CLog::Log(LOGINFO, "Upscaler: a change was asked for, but no video plays, or the settings of "
+                        "the upscalers are not there");
+@@ -1124,6 +1128,12 @@ void CGUIDialogVideoSettings::SelectUpscaler()
+             "Upscaler: {} set to {} from the player information, for every video of its "
+             "kind (it applies at once)",
+             id, UpscalerValueName(values[chosen]));
++  // (the picture profile of this video sets it too: the choice is kept, and this video goes on as its profile says)
++  const auto decision = KODI::SETTINGS::PROFILES::DecisionOf(DVBRIDGE::VideoNumber());
++  if (decision && decision->profile >= 0 && KODI::SETTINGS::PROFILES::ValueFor(*decision, id))
++    KODI::MESSAGING::HELPERS::ShowOKDialogText(
++        CVariant{UpscalerScope(from, true)},
++        CVariant{StringUtils::Format(CGUIUtils::GetHadesString(60661, 52661), decision->name)});
+ }
+ 
+ void CGUIDialogVideoSettings::ChooseDVOutput(int value)
