@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# A mutant of libplacebo (rg_libplacebo edit file) for the fidelity bench: a weight of the luma filter of annex B.3
-# in the vertical pass over the enhancement layer (src/renderer.c of the patched source), 110 instead of 111. The
-# composed planes of the source transport must change.
+# A mutant of libplacebo (rg_libplacebo edit file), for the vertical pass of the luma of the enhancement layer
+# (ccm_el_row_pairs()): one weight of the filter of the odd rows of annex B.3 one less. The composed luma must change.
 FILE = 'src/renderer.c'
 PAIRS = [
-    ('"ivec4 w = odd ? ivec4(-9, 111, 29, -3)', '"ivec4 w = odd ? ivec4(-9, 110, 29, -3)'),
+    ('111.0 * t[2] + 29.0 * t[3]', '110.0 * t[2] + 29.0 * t[3]'),
 ]

@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# A mutant of libplacebo (rg_libplacebo edit file) for the fidelity bench: the rows of the enhancement layer that the
-# vertical pass writes (libplacebo-9970) get 4096 added, and the horizontal pass takes it away again. With the rows
-# in half floats (libplacebo-9971) the values above 2048 lose their low bits, so the composed planes must change:
-# the bench sees what the precision of those rows does. (The horizontal pass reads the rows with & 0xFFFF since
-# libplacebo-9988, which leaves every value the vertical pass writes as it is; with 4096 added they may pass 2^16,
-# so the mutant takes the mask out where it takes the 4096 away.)
+# A mutant of libplacebo (rg_libplacebo edit file) for the texels of the enhancement layer (ccm_el_texels()), kept in half
+# floats: 4096 is added to every code written and taken away by who reads it (libplacebo's luma and chroma here, the
+# packing that makes its own luma in mut-rows-4096.py). In exact arithmetic nothing changes; half floats hold no odd
+# integer above 4096, so the composed planes must: it shows that the format counts and that the bench sees it.
 FILE = 'src/renderer.c'
 PAIRS = [
-    ('color[%d] = float(clamp(v, 0, 65535));', 'color[%d] = float(clamp(v, 0, 65535) + 4096);'),
-    ('#define DV_ELV(k) (ivec2(texelFetch("$", ivec2(clamp(n + (k), 0, %d), p.y), 0).xy) & 0xFFFF) \\n',
-     '#define DV_ELV(k) (ivec2(texelFetch("$", ivec2(clamp(n + (k), 0, %d), p.y), 0).xy) - 4096) \\n'),
+    ('color = vec4(t[0], f);', 'color = vec4(t[0], f) + 4096.0;'),
+    ('color = vec4(t[3], clamp(f, 0.0, %d.0));', 'color = vec4(t[3], clamp(f, 0.0, %d.0)) + 4096.0;'),
+    ('int e = int((p.y & 1) == 0 ? er.x : er.y);', 'int e = int((p.y & 1) == 0 ? er.x : er.y) - 4096;'),
+    ('ivec2 e = ivec2((p.x & 1) == 0 ? el.xy : el.zw);', 'ivec2 e = ivec2((p.x & 1) == 0 ? el.xy : el.zw) - 4096;'),
 ]

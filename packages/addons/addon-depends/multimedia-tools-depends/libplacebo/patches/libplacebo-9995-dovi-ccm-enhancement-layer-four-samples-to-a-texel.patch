@@ -1,0 +1,418 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:27:24 +0000
+Subject: [PATCH] dovi_ccm: the enhancement layer four samples to a texel
+
+Annex B.3 makes the samples of the enhancement layer at the size of the
+base layer with two filters. The vertical one was a pass; the horizontal
+one, of eight columns for every odd sample, was made by each reader of the
+layer, the luma and the chroma, and a GPU, which draws pixels in blocks of
+2 x 2, runs it for the even samples beside them too.
+
+The horizontal filter is now a pass as well, over the output of the
+vertical one: two rows and two columns of the luma to a texel of four half
+floats, or two columns of Cb and Cr. A reader takes one texel for a sample
+and picks its component. The vertical pass of the luma makes two rows at
+once from the five rows of the layer that the two take, not four each.
+
+Half floats hold every integer up to 2048, and the codes of a layer of 10
+bits are 1119 at most: that is where it is done. With a layer of more bits
+or a GPU that renders to no such format, the layer is read as before.
+struct pl_dovi_ccm_luma says how it is held (PL_DOVI_CCM_LAYER_TEXELS) to a
+caller that composes the luma itself.
+
+The same integers, so the same planes: the 14 pictures of a profile 7 FEL
+stream by every transport, at every level of the step-down, the same bytes.
+The texels take 23.7 MiB more of a 3840x2160 picture with an enhancement
+layer; a picture without one takes nothing more.
+
+License: LGPL-2.1-or-later, that of libplacebo and of the files changed,
+whose notices stay as they are.
+---
+
+diff --git a/src/include/libplacebo/renderer.h b/src/include/libplacebo/renderer.h
+index 90a09e5..b984626 100644
+--- a/src/include/libplacebo/renderer.h
++++ b/src/include/libplacebo/renderer.h
+@@ -159,7 +159,8 @@ struct pl_render_info {
+ // Hades: `pl_render_params.dovi_ccm_mmr_table` exists (2: and `dovi_ccm_mmr_ints`)
+ #define PL_DOVI_CCM_MMR_TABLE 2
+ // Hades: `pl_render_params.dovi_ccm_luma_in_reader` and `dovi_ccm_luma` exist
+-#define PL_DOVI_CCM_LUMA_READ 1
++// (2: and PL_DOVI_CCM_LAYER_TEXELS)
++#define PL_DOVI_CCM_LUMA_READ 2
+ 
+ // Hades: what the composer of ETSI GS CCM 001 makes the luma of an image from
+ // (`pl_render_params.dovi_ccm_luma`), for a caller that makes it in the pass
+@@ -177,12 +178,15 @@ struct pl_render_info {
+ // with n = p.x / 2 and columns clamped to 0 .. layer_last, an even p.x takes
+ // column n, and an odd one (22, 94, -524, 2456, 2456, -524, 94, 22) over the
+ // columns n - 3 .. n + 4, + 2048, >> 12, not below 0 (LAYER_COLUMNS), or
+-// (column n + column n + 1 + 1) >> 1 (LAYER_COLUMNS_LINEAR).
++// (column n + column n + 1 + 1) >> 1 (LAYER_COLUMNS_LINEAR). LAYER_TEXELS: `layer`
++// holds e itself, never past table_last, four samples to a texel: that of p is
++// component 2 (p.x & 1) + (p.y & 1) of the texel p / 2.
+ enum pl_dovi_ccm_layer {
+     PL_DOVI_CCM_LAYER_NONE = 0,
+     PL_DOVI_CCM_LAYER_SAME,
+     PL_DOVI_CCM_LAYER_COLUMNS,
+     PL_DOVI_CCM_LAYER_COLUMNS_LINEAR,
++    PL_DOVI_CCM_LAYER_TEXELS,
+ };
+ 
+ struct pl_dovi_ccm_luma {
+diff --git a/src/renderer.c b/src/renderer.c
+index a6eb94a..2caec64 100644
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -1994,8 +1994,9 @@ struct ccm_ctx {
+     int elw, elh;           // the EL picture, in luma samples
+     pl_fmt fmt1, fmt2;      // r32f, rg32f
+     // Hades: the output of the vertical passes of the layer, where half floats
+-    // hold it exactly (see ccm_half()), or NULL
+-    pl_fmt fmt1h, fmt2h;
++    // hold it exactly (see ccm_half()), or NULL; and of its horizontal ones,
++    // where the layer is made four samples to a texel (ccm_el_texels()), or NULL
++    pl_fmt fmt1h, fmt2h, fmt4h;
+     pl_tex lut;
+     // Hades: the table of the MMR terms of one sample (see
+     // pl_dovi_ccm_mmr_table()), or NULL: every term in the shader
+@@ -2076,6 +2077,28 @@ static ident_t ccm_code(pl_shader sh, struct ccm_binds *b,
+     return fn;
+ }
+ 
++// Hades: the texels lo .. hi from the pixel p along its row (`column`) or its
++// column of `tex`, into %s t[] (`read`: the components taken), those past 0 and
++// `last` replicated. Only the pixels next to the edges ask where each texel is.
++static void ccm_taps(pl_shader sh, struct ccm_binds *b, pl_tex tex, bool column,
++                     int last, int lo, int hi, const char *type, const char *read)
++{
++    ident_t id = ccm_tex(sh, b, tex, "dv_taps");
++    const char at = column ? 'x' : 'y';
++    GLSL("%s t[%d];                               \n"
++         "if (p.%c >= %d && p.%c <= %d) {         \n",
++         type, hi - lo + 1, at, -lo, at, last - hi);
++    for (int k = lo; k <= hi; k++)
++        GLSL("t[%d] = texelFetch("$", ivec2(p.x + %d, p.y + %d), 0).%s; \n",
++             k - lo, id, column ? k : 0, column ? 0 : k, read);
++    GLSL("} else { \n");
++    for (int k = lo; k <= hi; k++) {
++        GLSL("t[%d] = texelFetch("$", ivec2(%s, clamp(p.%c + %d, 0, %d)).%s, 0).%s; \n",
++             k - lo, id, column ? "p.y" : "p.x", at, k, last, column ? "yx" : "xy", read);
++    }
++    GLSL("} \n");
++}
++
+ static pl_shader ccm_begin(struct pass_state *pass, int w, int h,
+                            const char *desc, const int rows[2], bool skip)
+ {
+@@ -2186,6 +2209,80 @@ static pl_tex ccm_el_vertical(struct pass_state *pass, const struct ccm_ctx *x,
+                    w, h, NULL);
+ }
+ 
++// Hades: annex B.3 with the samples that it makes held together, where half
++// floats hold the codes (ccm_ctx.fmt4h: an enhancement layer of up to 10 bits).
++// Of the luma the same vertical pass, two rows to a texel: the row 2 n in r and
++// 2 n + 1 in g, from the five rows of the layer that the two take, not four
++// each. Output w x (h + 1) / 2.
++// The sums here and in ccm_el_texels() are of integers below 2^24, which floats
++// hold exactly: a code is at most 1023, a sum of the vertical filter at most
++// 140 of them, so what it writes at most 1119, and a sum of the horizontal one
++// at most 2 (22 + 94 + 2456) 1119 + 2048.
++static pl_tex ccm_el_row_pairs(struct pass_state *pass, const struct ccm_ctx *x, int w, int h)
++{
++    const int rows[2] = { x->luma_rows[0] / 2, (x->luma_rows[1] + 1) / 2 };
++    const bool four = !(x->el_linear & PL_DOVI_CCM_EL_LUMA_ROWS);
++    pl_shader sh = ccm_begin(pass, w, (h + 1) / 2, four ?
++                             "DV composer: EL luma, vertical (CCM 001 annex B.3)" :
++                             "DV composer: EL luma, vertical (two rows)", rows, x->rows);
++    if (!sh)
++        return NULL;
++
++    struct ccm_binds binds = {0};
++    const int n = four ? 2 : 1;
++    ccm_taps(sh, &binds, x->el[0].plane->texture, false, x->elh - 1, -n, n, "float",
++             (const char *[4]) { "x", "y", "z", "w" }[x->el[0].comp]);
++    GLSL("for (int k = 0; k < %d; k++)                                             \n"
++         "    t[k] = floor(t[k] * "$" + 0.5);                                      \n",
++         2 * n + 1, SH_FLOAT(x->kel));
++    if (four) {
++        GLSL("vec2 v = vec2(29.0 * t[1] + 111.0 * t[2] - 3.0 * t[0] - 9.0 * t[3],  \n"
++             "              111.0 * t[2] + 29.0 * t[3] - 9.0 * t[1] - 3.0 * t[4]); \n"
++             "v = max(floor((v + 64.0) * (1.0/128.0)), 0.0);                       \n");
++    } else {
++        GLSL("vec2 v = 192.0 * t[1] + 64.0 * vec2(t[0], t[2]);                     \n"
++             "v = floor((v + 128.0) * (1.0/256.0));                                \n");
++    }
++    GLSL("color.xy = v; \n");
++    return ccm_end(pass, sh, x->fmt2h, w, (h + 1) / 2, NULL);
++}
++
++// ... and the horizontal pass, on the output of the vertical one (`vert`, two
++// components a and b: two rows of the luma, or Cb and Cr of a row), two columns
++// to a texel: a and b of the column 2 n in rg, of 2 n + 1 in ba. A reader of the
++// layer takes one texel for a sample, where it took the eight columns of the
++// filter for every odd one (and a GPU runs an even one beside it as long).
++// The codes past the tables of 5.4.3.2 are held to their last entry here.
++static pl_tex ccm_el_texels(struct pass_state *pass, const struct ccm_ctx *x, bool luma, pl_tex vert)
++{
++    const int w = vert->params.w, h = vert->params.h;
++    const int half[2] = { x->luma_rows[0] / 2, (x->luma_rows[1] + 1) / 2 };
++    const bool linear = x->el_linear & (luma ? PL_DOVI_CCM_EL_LUMA_COLUMNS :
++                                               PL_DOVI_CCM_EL_CHROMA_COLUMNS);
++    pl_shader sh = ccm_begin(pass, w, h, luma ?
++                             "DV composer: EL luma, horizontal (CCM 001 annex B.3)" :
++                             "DV composer: EL chroma, horizontal (CCM 001 annex B.3)",
++                             luma ? half : x->chroma_rows, x->rows);
++    if (!sh)
++        return NULL;
++
++    struct ccm_binds binds = {0};
++    const int last = (luma ? x->elw : (x->elw + 1) / 2) - 1;
++    if (linear) {
++        ccm_taps(sh, &binds, vert, true, last, 0, 1, "vec2", "xy");
++        GLSL("vec2 f = floor((t[0] + t[1] + 1.0) * 0.5);                  \n"
++             "color = vec4(t[0], f);                                       \n");
++    } else {
++        ccm_taps(sh, &binds, vert, true, last, -3, 4, "vec2", "xy");
++        GLSL("vec2 f = 2456.0 * (t[3] + t[4]) - 524.0 * (t[2] + t[5])     \n"
++             "       + 94.0 * (t[1] + t[6]) + 22.0 * (t[0] + t[7]);       \n"
++             "f = floor((f + 2048.0) * (1.0/4096.0));                      \n"
++             "color = vec4(t[3], clamp(f, 0.0, %d.0));                     \n",
++             PL_DOVI_CCM_LUT_W - 1);
++    }
++    return ccm_end(pass, sh, x->fmt4h, w, h, NULL);
++}
++
+ // Hades: a renderable format of n half floats, which hold every integer up to
+ // 2048 exactly, or NULL
+ static pl_fmt ccm_half(pl_gpu gpu, int n)
+@@ -2235,14 +2332,14 @@ static ident_t ccm_el_horizontal(pl_shader sh, struct ccm_binds *b, pl_tex vert,
+     return fn;
+ }
+ 
+-// h of 5.4.3.3 from v + r (`in`, an int or ivec2), into `out` as h / 2^out_bit_depth
+-// (`type`: float or vec2); the division by a power of two is exact. (Hades:
+-// out_bit_depth `d`, hdr_bit_depth or 14, see ccm_ctx.out_depth.)
+-static void ccm_output(pl_shader sh, int d, const char *in, const char *out,
+-                       const char *type)
++// h of 5.4.3.3 from v + r (`in`), into `out` as h / 2^out_bit_depth; the
++// division by a power of two is exact. (Hades: out_bit_depth `d`, hdr_bit_depth
++// or 14, see ccm_ctx.out_depth. In floats, `in` a float or a vec2 of whole
++// numbers, which stay below 2^23: every step is exact.)
++static void ccm_output(pl_shader sh, int d, const char *in, const char *out)
+ {
+-    GLSL("%s = %s(clamp((%s + %d) >> %d, 0, %d)) / %d.0; \n",
+-         out, type, in, 1 << (15 - d), 16 - d, (1 << d) - 1, 1 << d);
++    GLSL("%s = clamp(floor((%s + %d.0) * (1.0/%d.0)), 0.0, %d.0) * (1.0/%d.0); \n",
++         out, in, 1 << (15 - d), 1 << (16 - d), (1 << d) - 1, 1 << d);
+ }
+ 
+ // The sample of the luma at the texel p, into color.x
+@@ -2253,23 +2350,28 @@ static void ccm_luma_sample(pl_shader sh, const struct ccm_ctx *x,
+     ident_t bly = ccm_code(sh, binds, &x->bl[0], x->kbl, "dv_bl_y");
+     ident_t lut = ccm_tex(sh, binds, x->lut, "dv_lut");
+     GLSL("int s = clamp("$"(p), 0, %d);                       \n"
+-         "int v = int(texelFetch("$", ivec2(s, 0), 0).x);     \n",
++         "float v = texelFetch("$", ivec2(s, 0), 0).x;        \n",
+          bly, (1 << pp->bl_depth) - 1, lut);
+ 
+     if (x->el_ratio) {
+-        if (x->el_ratio == 2) {
++        if (x->fmt4h) {
++            // (ccm_el_texels(): never past the table)
++            ident_t el = ccm_tex(sh, binds, elv, "dv_el");
++            GLSL("vec4 el = texelFetch("$", p >> 1, 0);                      \n"
++                 "vec2 er = (p.x & 1) == 0 ? el.xy : el.zw;                  \n"
++                 "int e = int((p.y & 1) == 0 ? er.x : er.y);                 \n", el);
++        } else if (x->el_ratio == 2) {
+             ident_t hf = ccm_el_horizontal(sh, binds, elv, x->elw - 1,
+                                            x->el_linear & PL_DOVI_CCM_EL_LUMA_COLUMNS);
+-            GLSL("int e = "$"(p).x; \n", hf);
++            GLSL("int e = min("$"(p).x, %d); \n", hf, PL_DOVI_CCM_LUT_W - 1);
+         } else {
+             ident_t ely = ccm_code(sh, binds, &x->el[0], x->kel, "dv_el_y");
+-            GLSL("int e = "$"(p); \n", ely);
++            GLSL("int e = min("$"(p), %d); \n", ely, PL_DOVI_CCM_LUT_W - 1);
+         }
+-        GLSL("v += int(texelFetch("$", ivec2(clamp(e, 0, %d), 3), 0).x); \n",
+-             lut, PL_DOVI_CCM_LUT_W - 1);
++        GLSL("v += texelFetch("$", ivec2(e, 3), 0).x; \n", lut);
+     }
+ 
+-    ccm_output(sh, x->out_depth, "v", "color.x", "float");
++    ccm_output(sh, x->out_depth, "v", "color.x");
+ }
+ 
+ static pl_tex ccm_luma(struct pass_state *pass, const struct ccm_ctx *x,
+@@ -2382,6 +2484,10 @@ static void ccm_luma_source(const struct ccm_ctx *x, pl_tex elv,
+         out->layer       = x->el[0].plane->texture;
+         out->layer_comp  = x->el[0].comp;
+         out->layer_scale = x->kel;
++    } else if (x->fmt4h) {
++        out->layer_read  = PL_DOVI_CCM_LAYER_TEXELS;
++        out->layer       = elv;
++        out->layer_scale = 1.0f;
+     } else if (x->el_ratio == 2) {
+         out->layer_read  = (x->el_linear & PL_DOVI_CCM_EL_LUMA_COLUMNS)
+                                ? PL_DOVI_CCM_LAYER_COLUMNS_LINEAR
+@@ -2422,7 +2528,7 @@ static void ccm_mmr(struct pass_state *pass, pl_shader sh,
+     }
+ 
+     if (!ch->terms) {
+-        GLSL("v[%d] = int(texelFetch("$", ivec2(s, %d), 0).x); \n"
++        GLSL("v[%d] = texelFetch("$", ivec2(s, %d), 0).x; \n"
+              "} \n", ci, lut, 1 + ci);
+         return;
+     }
+@@ -2436,7 +2542,7 @@ static void ccm_mmr(struct pass_state *pass, pl_shader sh,
+         ccm_mmr_table(pass, sh, x, ci, mmrt);
+         if (!all_mmr) {
+             GLSL("} else {                                               \n"
+-                 "    v[%d] = int(texelFetch("$", ivec2(s, %d), 0).x);   \n"
++                 "    v[%d] = texelFetch("$", ivec2(s, %d), 0).x;        \n"
+                  "}                                                      \n",
+                  ci, lut, 1 + ci);
+         }
+@@ -2489,12 +2595,12 @@ static void ccm_mmr(struct pass_state *pass, pl_shader sh,
+          "X += ((uint(rh) << 10u) + uint(rl)) >> 7u;             \n"
+          "int m = int(X >> 20u);                                 \n"
+          "int vv = m + 4096 * int(floor((est - float(m)) * (1.0/4096.0) + 0.5)); \n"
+-         "v[%d] = clamp(vv, 0, 65535);                           \n"
++         "v[%d] = float(clamp(vv, 0, 65535));                    \n"
+          "}                                                      \n",
+          nq, nq, vq, vr, vr, vf, ci);
+     if (!all_mmr) {
+         GLSL("} else {                                               \n"
+-             "    v[%d] = int(texelFetch("$", ivec2(s, %d), 0).x);   \n"
++             "    v[%d] = texelFetch("$", ivec2(s, %d), 0).x;        \n"
+              "}                                                      \n",
+              ci, lut, 1 + ci);
+     }
+@@ -2547,7 +2653,7 @@ static void ccm_mmr_table(struct pass_state *pass, pl_shader sh,
+         }
+         GLSL("t.y += t.x >> 9u;                                                \n"
+              "t.z += t.y >> 9u;                                                \n"
+-             "v[%d] = clamp(int(t.z) >> 9, 0, 65535);                          \n"
++             "v[%d] = float(clamp(int(t.z) >> 9, 0, 65535));                   \n"
+              "}                                                                \n", ci);
+         return;
+     }
+@@ -2583,7 +2689,7 @@ static void ccm_mmr_table(struct pass_state *pass, pl_shader sh,
+     }
+     GLSL("a.y += floor(a.x * (1.0/1024.0));                                \n"
+          "a.z += floor(a.y * (1.0/1024.0));                                \n"
+-         "v[%d] = int(clamp(8.0 * a.w + floor(a.z * (1.0/128.0)), 0.0, 65535.0)); \n"
++         "v[%d] = clamp(8.0 * a.w + floor(a.z * (1.0/128.0)), 0.0, 65535.0); \n"
+          "}                                                                \n", ci);
+ }
+ 
+@@ -2602,7 +2708,6 @@ static pl_tex ccm_chroma(struct pass_state *pass, const struct ccm_ctx *x,
+ 
+     const pl_tex ly = x->bl[0].plane->texture;
+     struct ccm_binds binds = {0};
+-    ident_t bly = ccm_code(sh, &binds, &x->bl[0], x->kbl, "dv_bl_y");
+     ident_t blb = ccm_code(sh, &binds, &x->bl[1], x->kbl, "dv_bl_cb");
+     ident_t blr = ccm_code(sh, &binds, &x->bl[2], x->kbl, "dv_bl_cr");
+     ident_t lut = ccm_tex(sh, &binds, x->lut, "dv_lut");
+@@ -2613,16 +2718,33 @@ static pl_tex ccm_chroma(struct pass_state *pass, const struct ccm_ctx *x,
+     //   + ((s_{2i-1,2j+1} + 2 s_{2i,2j+1} + s_{2i+1,2j+1} + 2) >> 2) + 1) >> 1,
+     // i the column (a "(PicWidth)x(PicHeight)" block is PicWidth columns by
+     // PicHeight rows, clause 3.1), edges by replication
+-    GLSL("ivec3 lx = clamp(ivec3(2*p.x - 1, 2*p.x, 2*p.x + 1), 0, %d);          \n"
+-         "ivec2 ly = clamp(ivec2(2*p.y, 2*p.y + 1), 0, %d);                     \n"
+-         "int da = ("$"(ivec2(lx.x, ly.x)) + 2*"$"(ivec2(lx.y, ly.x))           \n"
+-         "          + "$"(ivec2(lx.z, ly.x)) + 2) >> 2;                         \n"
+-         "int db = ("$"(ivec2(lx.x, ly.y)) + 2*"$"(ivec2(lx.y, ly.y))           \n"
+-         "          + "$"(ivec2(lx.z, ly.y)) + 2) >> 2;                         \n"
+-         "int s0 = (da + db + 1) >> 1;                                          \n"
+-         "ivec2 sc = clamp(ivec2("$"(p), "$"(p)), 0, %d);                       \n"
+-         "ivec2 v = ivec2(0);                                                   \n",
+-         ly->params.w - 1, ly->params.h - 1, bly, bly, bly, bly, bly, bly,
++    const struct pl_glsl_version glsl = sh_glsl(sh);
++    if (glsl.version >= (glsl.gles ? 310 : 400)) {
++        // Hades: the six samples in two reads of four (textureGather() at the
++        // corner of the four: w and z the row 2j, x and y the row 2j + 1), the
++        // edges by the address mode, the sums in floats, which hold them exactly
++        ident_t tex = ccm_tex(sh, &binds, ly, "dv_bl_y");
++        const int comp = x->bl[0].comp;
++        GLSL("vec2 lc = vec2(p * 2 + ivec2(0, 1)), lt = vec2("$", "$");                  \n"
++             "vec4 la = floor(textureGather("$", lc * lt, %d) * "$" + 0.5);              \n"
++             "vec4 lb = floor(textureGather("$", (lc + vec2(2.0, 0.0)) * lt, %d) * "$" + 0.5); \n"
++             "vec2 ld = floor((la.wx + 2.0 * la.zy + lb.wx + 2.0) * 0.25);                \n"
++             "int s0 = int((ld.x + ld.y + 1.0) * 0.5);                                   \n",
++             SH_FLOAT(1.0f / ly->params.w), SH_FLOAT(1.0f / ly->params.h),
++             tex, comp, SH_FLOAT(x->kbl), tex, comp, SH_FLOAT(x->kbl));
++    } else {
++        ident_t bly = ccm_code(sh, &binds, &x->bl[0], x->kbl, "dv_bl_y");
++        GLSL("ivec3 lx = clamp(ivec3(2*p.x - 1, 2*p.x, 2*p.x + 1), 0, %d);          \n"
++             "ivec2 ly = clamp(ivec2(2*p.y, 2*p.y + 1), 0, %d);                     \n"
++             "int da = ("$"(ivec2(lx.x, ly.x)) + 2*"$"(ivec2(lx.y, ly.x))           \n"
++             "          + "$"(ivec2(lx.z, ly.x)) + 2) >> 2;                         \n"
++             "int db = ("$"(ivec2(lx.x, ly.y)) + 2*"$"(ivec2(lx.y, ly.y))           \n"
++             "          + "$"(ivec2(lx.z, ly.y)) + 2) >> 2;                         \n"
++             "int s0 = (da + db + 1) >> 1;                                          \n",
++             ly->params.w - 1, ly->params.h - 1, bly, bly, bly, bly, bly, bly);
++    }
++    GLSL("ivec2 sc = clamp(ivec2("$"(p), "$"(p)), 0, %d);                       \n"
++         "vec2 v = vec2(0.0);                                                   \n",
+          blb, blr, (1 << pp->bl_depth) - 1);
+ 
+     if (terms) {
+@@ -2727,22 +2849,24 @@ static pl_tex ccm_chroma(struct pass_state *pass, const struct ccm_ctx *x,
+         ccm_mmr(pass, sh, x, ci, lut, mmrt);
+ 
+     if (x->el_ratio) {
+-        if (x->el_ratio == 2) {
++        if (x->fmt4h) {
++            ident_t el = ccm_tex(sh, &binds, elv, "dv_el");
++            GLSL("vec4 el = texelFetch("$", ivec2(p.x >> 1, p.y), 0);  \n"
++                 "ivec2 e = ivec2((p.x & 1) == 0 ? el.xy : el.zw);     \n", el);
++        } else if (x->el_ratio == 2) {
+             ident_t hf = ccm_el_horizontal(sh, &binds, elv, (x->elw + 1) / 2 - 1,
+                                            x->el_linear & PL_DOVI_CCM_EL_CHROMA_COLUMNS);
+-            GLSL("ivec2 e = "$"(p); \n", hf);
++            GLSL("ivec2 e = min("$"(p), %d); \n", hf, PL_DOVI_CCM_LUT_W - 1);
+         } else {
+             ident_t elb = ccm_code(sh, &binds, &x->el[1], x->kel, "dv_el_cb");
+             ident_t elr = ccm_code(sh, &binds, &x->el[2], x->kel, "dv_el_cr");
+-            GLSL("ivec2 e = ivec2("$"(p), "$"(p)); \n", elb, elr);
++            GLSL("ivec2 e = min(ivec2("$"(p), "$"(p)), %d); \n", elb, elr, PL_DOVI_CCM_LUT_W - 1);
+         }
+-        GLSL("e = clamp(e, 0, %d);                                     \n"
+-             "v += ivec2(int(texelFetch("$", ivec2(e.x, 4), 0).x),      \n"
+-             "           int(texelFetch("$", ivec2(e.y, 5), 0).x));     \n",
+-             PL_DOVI_CCM_LUT_W - 1, lut, lut);
++        GLSL("v += vec2(texelFetch("$", ivec2(e.x, 4), 0).x,           \n"
++             "          texelFetch("$", ivec2(e.y, 5), 0).x);          \n", lut, lut);
+     }
+ 
+-    ccm_output(sh, x->out_depth, "v", "color.xy", "vec2");
++    ccm_output(sh, x->out_depth, "v", "color.xy");
+     return ccm_end(pass, sh, x->fmt2, w, h,
+                    x->bt1886 ? NULL : pass->params->dovi_ccm_planes[1]);
+ }
+@@ -3115,6 +3239,8 @@ static const char *ccm_check(struct pass_state *pass, struct ccm_ctx *x)
+         } else if (2 * ey->params.w >= y->params.w && 2 * ey->params.w <= y->params.w + 1 &&
+                    2 * ey->params.h >= y->params.h && 2 * ey->params.h <= y->params.h + 1) {
+             x->el_ratio = 2;
++            // Hades: (ccm_el_texels())
++            x->fmt4h = x->fmt2h ? ccm_half(gpu, 4) : NULL;
+         } else {
+             return "the enhancement layer is neither the base layer's size nor half of it";
+         }
+@@ -3322,8 +3448,13 @@ static bool pass_dovi_ccm(struct pass_state *pass)
+     }
+ 
+     if (x.el_ratio == 2) {
+-        ev[0] = ccm_el_vertical(pass, &x, true, x.el[0].plane->texture->params.w, y->params.h);
+-        ev[1] = ccm_el_vertical(pass, &x, false, x.el[1].plane->texture->params.w, cb->params.h);
++        const int lw = x.el[0].plane->texture->params.w, cw = x.el[1].plane->texture->params.w;
++        ev[0] = x.fmt4h ? ccm_el_row_pairs(pass, &x, lw, y->params.h)
++                        : ccm_el_vertical(pass, &x, true, lw, y->params.h);
++        ev[1] = ccm_el_vertical(pass, &x, false, cw, cb->params.h);
++        // Hades: and the horizontal passes, where the layer is made so
++        for (int i = 0; x.fmt4h && i < 2; i++)
++            ev[i] = ev[i] ? ccm_el_texels(pass, &x, i == 0, ev[i]) : NULL;
+         if (!ev[0] || !ev[1])
+             goto error;
+     }
