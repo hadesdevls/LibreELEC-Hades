@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:01:51 +0000
+Subject: [PATCH] [Hades][SMB] Let the reads of a file read on and on grow to 1
+ MB
+
+Kodi reads SMB in chunks of 128 KB, each a question to the server and the
+wait for its answer. With libsmbclient and Samba 4.25 over a network whose
+answers take 0.3 ms, at 1 Gbit/s, that gives 67 MB/s, and reads of 1 MB
+give 107; with 2 ms at 700 Mbit/s, 33 and 71; with 10 ms at 300 Mbit/s, 9
+and 27, which is what stops a film over Wi-Fi (issue 51).
+
+IFile::GetLongChunkSize() says what the reads may grow to: 1 MB for SMB 2.1
+and later where the user left the chunk size at its default; another size
+is his and stays. CReadSize makes them grow: they begin at the chunk size
+after each seek of the reader, which waits for the first byte, twice as
+long once four times their size came in a row, back to half where one takes
+120 ms, and at the chunk size where the zone has no room for a long one.
+The seeks and the reads of HTTP and the rest are those of before.
+---
+ xbmc/filesystem/CMakeLists.txt             |  1 +
+ xbmc/filesystem/CacheStrategy.cpp          |  2 +
+ xbmc/filesystem/CacheStrategy.h            |  1 +
+ xbmc/filesystem/FileCache.cpp              | 32 ++++++++-
+ xbmc/filesystem/FileCache.h                |  3 +
+ xbmc/filesystem/IFile.h                    |  7 ++
+ xbmc/filesystem/ReadSize.h                 | 84 ++++++++++++++++++++++
+ xbmc/platform/posix/filesystem/SMBFile.cpp | 17 +++++
+ xbmc/platform/posix/filesystem/SMBFile.h   |  1 +
+ 9 files changed, 145 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/filesystem/ReadSize.h
+
+diff --git a/xbmc/filesystem/CMakeLists.txt b/xbmc/filesystem/CMakeLists.txt
+index 1ca0db1ffd3db9243068613454554394d89133ea..5b6295a1676823600fad327d9fac381970b9196f 100644
+--- a/xbmc/filesystem/CMakeLists.txt
++++ b/xbmc/filesystem/CMakeLists.txt
+@@ -121,6 +121,7 @@ set(HEADERS AddonsDirectory.h
+             PluginDirectory.h
+             PluginRequest.h
+             PluginFile.h
++            ReadSize.h
+             RSSDirectory.h
+             ResourceDirectory.h
+             ResourceFile.h
+diff --git a/xbmc/filesystem/CacheStrategy.cpp b/xbmc/filesystem/CacheStrategy.cpp
+index 4a357813ab2e5d0c0e342ec86ebc9b28361221c1..65a37f6c5cd62290606a44d6a085ea59e0870071 100644
+--- a/xbmc/filesystem/CacheStrategy.cpp
++++ b/xbmc/filesystem/CacheStrategy.cpp
+@@ -1429,6 +1429,8 @@ CDoubleCache::STurn CDoubleCache::PlanTurn(size_t chunk, int64_t fileSize)
+   turn.need = plan.need;
+   m_turnForward = turn.forward;
+   m_turnMaxForward = turn.maxForward;
++  if (plan.fill >= 0)
++    turn.room = runs[plan.fill].capacity - runs[plan.fill].ahead;
+   if (plan.fill < 0)
+     turn.action = STurn::Action::WAIT;
+   else if (slots[plan.fill] != m_writeSlot)
+diff --git a/xbmc/filesystem/CacheStrategy.h b/xbmc/filesystem/CacheStrategy.h
+index c68a60bb1cce46d24d6e0a566382667265390a36..22f514d6fbe84232c79d47232e28f24680b6a875 100644
+--- a/xbmc/filesystem/CacheStrategy.h
++++ b/xbmc/filesystem/CacheStrategy.h
+@@ -233,6 +233,7 @@ public:
+     int64_t forward = 0;
+     int64_t maxForward = 0;
+     double need = 0;
++    int64_t room = 0; // the most to write now in the zone that is written
+   };
+   //! the cache thread, by turns: the zone it fills next (it becomes the zone written: CachedDataEndPos(),
+   //! GetMaxWriteSize(), WriteToCache()); once the reader stays in one place, the turns end
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index e575e97e611a4628d7cefb3f9a35e604cdd5b22b..9da8b9fa1df927fb3ce1cf5c3814e2b2bf486041 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "CircularCache.h"
+ #include "File.h"
++#include "ReadSize.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "settings/AdvancedSettings.h"
+@@ -30,6 +31,7 @@
+ #include <condition_variable>
+ #include <cstdlib>
+ #include <inttypes.h>
++#include <limits>
+ #include <memory>
+ #include <stdexcept>
+ #include <system_error>
+@@ -89,6 +91,11 @@ public:
+   int64_t Seek(int64_t position, int whence) override { return m_file.Seek(position, whence); }
+   int64_t GetLength() override { return m_file.GetLength(); }
+   int GetChunkSize() override { return m_file.GetChunkSize(); }
++  int GetLongChunkSize() override
++  {
++    IFile* file = m_file.GetImplementation();
++    return file ? file->GetLongChunkSize() : 0;
++  }
+   int IoControl(IOControl request, void* param) override
+   {
+     return m_file.IoControl(request, param);
+@@ -311,6 +318,12 @@ bool CFileCache::Open(const CURL& url)
+     m_zones->FreeMoves(url.IsProtocol("smb") || url.IsProtocol("nfs"));
+   }
+ 
++  // Hades: long reads, with room for several of them in each zone
++  m_longChunkSize = std::max(m_chunkSize, static_cast<unsigned>(std::max(m_source->GetLongChunkSize(), 0)));
++  if (m_forwardCacheSize > 0)
++    m_longChunkSize = static_cast<unsigned>(std::max<int64_t>(
++        m_chunkSize, std::min<int64_t>(m_longChunkSize, m_forwardCacheSize / 16)));
++
+   m_readPos = 0;
+   m_writePos = 0;
+   m_writeRate = 1024 * 1024;
+@@ -339,7 +352,7 @@ void CFileCache::Process()
+   }
+ 
+   // create our read buffer
+-  std::unique_ptr<char[]> buffer(new char[m_chunkSize]);
++  std::unique_ptr<char[]> buffer(new char[m_longChunkSize]);
+   if (buffer == nullptr)
+   {
+     CLog::Log(LOGERROR, "CFileCache::{} - <{}> failed to allocate read buffer", __FUNCTION__,
+@@ -358,6 +371,10 @@ void CFileCache::Process()
+   CWriteRate limiter;
+   CWriteRate average;
+ 
++  // Hades: how much each read asks for
++  CReadSize readSize;
++  readSize.Set(m_chunkSize, m_longChunkSize);
++
+   // Hades: by turns, the source goes to the end of the zone filled next (#51). false where it stops or
+   // fails: then the turns end and, as after a seek that failed, the reader reads what is left where it
+   // reads and is given the error.
+@@ -384,6 +401,7 @@ void CFileCache::Process()
+       m_sourcePositionValid = false;
+       return false;
+     }
++    readSize.Moved();
+     limiter.Move(m_writePos, position);
+     average.Move(m_writePos, position);
+     m_writePos = position;
+@@ -476,6 +494,7 @@ void CFileCache::Process()
+         m_seekError = 0;
+         m_sourcePositionValid = true;
+         m_sourceReopens = 0;
++        readSize.Sought(); // (Hades)
+         // a new transfer: a stall before the seek, or a source given up on, is not this one's
+         m_lastSourceData = std::chrono::steady_clock::now();
+         m_sourceFailed = false;
+@@ -498,6 +517,7 @@ void CFileCache::Process()
+     // each in a long run (CDoubleCache::PlanTurn()), and the reads of the source follow the rate of the
+     // stream by what the zones hold for the reader, not by the distance between two places (#51)
+     bool byTurns = false;
++    int64_t room = std::numeric_limits<int64_t>::max(); // what the zone has, by turns
+     if (m_zones)
+     {
+       m_zones->SetStreamRate(m_writeRate);
+@@ -520,6 +540,7 @@ void CFileCache::Process()
+       }
+       if (!m_zones->InTurns())
+         continue;
++      room = turn.room;
+       if (useAdaptativeReadFactor && turn.maxForward > 0)
+       {
+         const double level = static_cast<double>(turn.forward) / turn.maxForward;
+@@ -568,8 +589,12 @@ void CFileCache::Process()
+       }
+     }
+ 
+-    const int64_t maxWrite = m_pCache->GetMaxWriteSize(m_chunkSize);
+-    int64_t maxSourceRead = m_chunkSize;
++    // (Hades: a long read only where there is room for it)
++    const auto roomFor = static_cast<size_t>(readSize.Size());
++    const int64_t reads =
++        readSize.Next(std::min<int64_t>(room, m_pCache->GetMaxWriteSize(roomFor)));
++    const int64_t maxWrite = m_pCache->GetMaxWriteSize(static_cast<size_t>(reads));
++    int64_t maxSourceRead = reads;
+     // Cap source read size by space available between current write position and EOF
+     if (m_fileSize != 0)
+       maxSourceRead = std::min(maxSourceRead, m_fileSize - m_writePos);
+@@ -596,6 +621,7 @@ void CFileCache::Process()
+               .count()));
+       if (iRead > 0)
+         m_sourceBytes.fetch_add(static_cast<uint64_t>(iRead));
++      readSize.Took(iRead, std::chrono::steady_clock::now() - readStart);
+     }
+     if (iRead <= 0)
+     {
+diff --git a/xbmc/filesystem/FileCache.h b/xbmc/filesystem/FileCache.h
+index a2257e1ab7344029b482658669cc3e51a37e81e0..1663a074340a1dfeff835e499ce4a2aab8699c57 100644
+--- a/xbmc/filesystem/FileCache.h
++++ b/xbmc/filesystem/FileCache.h
+@@ -46,6 +46,7 @@ public:
+   virtual int64_t Seek(int64_t position, int whence) = 0;
+   virtual int64_t GetLength() = 0;
+   virtual int GetChunkSize() = 0;
++  virtual int GetLongChunkSize() { return 0; } //!< (Hades: IFile::GetLongChunkSize())
+   virtual int IoControl(IOControl request, void* param) = 0;
+   virtual IFile* GetImplementation() = 0;
+ };
+@@ -149,6 +150,8 @@ public:
+     std::atomic<int64_t> m_readPos{0}; // the reader's; the cache thread reads and sets it too
+     int64_t m_writePos = 0;
+     unsigned m_chunkSize = 0;
++    //! Hades: what the reads of the source grow to while they go on and on (IFile::GetLongChunkSize())
++    unsigned m_longChunkSize = 0;
+     uint32_t m_writeRate = 0;
+     uint32_t m_writeRateActual = 0;
+     uint32_t m_writeRateLowSpeed = 0;
+diff --git a/xbmc/filesystem/IFile.h b/xbmc/filesystem/IFile.h
+index 3925fff54df10af907ae0769842ce1915427dffb..fa38cac4a2ec501241dadae005d2ef7c92037fd3 100644
+--- a/xbmc/filesystem/IFile.h
++++ b/xbmc/filesystem/IFile.h
+@@ -129,6 +129,13 @@ public:
+    * It can also be used to indicate a file system is non buffered *
+    * but accepts any read size, have it return the value 1         */
+   virtual int  GetChunkSize() {return 0;}
++
++  /*!
++   * \brief Hades: the size that the reads of a file read on and on may grow to, each a round trip
++   *        to its server: in small ones, most of the time goes in waiting for its answers.
++   *        0: they stay at GetChunkSize()
++   */
++  virtual int GetLongChunkSize() { return 0; }
+   virtual double GetDownloadSpeed() { return 0.0; }
+ 
+   virtual bool Delete(const CURL& url) { return false; }
+diff --git a/xbmc/filesystem/ReadSize.h b/xbmc/filesystem/ReadSize.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f925bf0cbbafc2e36bfdcfaf5bcc2f8cd8e6d61
+--- /dev/null
++++ b/xbmc/filesystem/ReadSize.h
+@@ -0,0 +1,84 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++
++namespace XFILE
++{
++
++/*!
++ * \brief How much each read of a file over the network asks for (CFileCache)
++ *
++ * Each read of an SMB file is a question to its server and the wait for its answer. In chunks of
++ * 128 KB, most of the time goes in those waits: libsmbclient gave 67 MB/s of a network of 1 Gbit/s
++ * with answers after 0.3 ms, and 33 of one of 700 Mbit/s with answers after 2 ms; in reads of 1 MB,
++ * 107 and 71 (#51). A read that long from the start would make a jump wait for all of it. So the
++ * reads begin at the chunk size after each seek of the reader and grow while they go on in one place:
++ * twice as long once GROW_AFTER of them came in a row, each quick; back to half where one is slow, so
++ * that a reader that seeks does not wait for a long read of a slow network.
++ */
++class CReadSize
++{
++public:
++  static constexpr int GROW_AFTER = 4;
++  static constexpr std::chrono::milliseconds QUICK{50};
++  static constexpr std::chrono::milliseconds SLOW{120};
++
++  //! chunk: the size of the reads of the source; longest: what they may grow to (chunk: they do not)
++  void Set(int64_t chunk, int64_t longest)
++  {
++    m_chunk = chunk;
++    m_longest = std::max(chunk, longest);
++    Sought();
++  }
++
++  //! the reader sought: it waits for the first byte there
++  void Sought()
++  {
++    m_size = m_chunk;
++    m_inARow = 0;
++  }
++  //! the cache moved the source by itself, to fill another place: nobody waits for its first byte
++  void Moved()
++  {
++    m_size = std::min(m_size, GROW_AFTER * m_chunk);
++    m_inARow = 0;
++  }
++
++  int64_t Size() const { return m_size; }
++  //! the size of the next read, where the cache has room for this many bytes
++  int64_t Next(int64_t room)
++  {
++    if (room < m_size)
++      m_size = m_chunk;
++    return m_size;
++  }
++
++  //! a read of what Next() said gave this many bytes in this long
++  void Took(int64_t bytes, std::chrono::nanoseconds time)
++  {
++    if (bytes != m_size)
++      return;
++    m_inARow += bytes;
++    if (time >= SLOW)
++      m_size = std::max(m_size / 2, m_chunk);
++    else if (time < QUICK && m_inARow >= GROW_AFTER * m_size)
++      m_size = std::min(m_size * 2, m_longest);
++  }
++
++private:
++  int64_t m_chunk = 0;
++  int64_t m_longest = 0;
++  int64_t m_size = 0;
++  int64_t m_inARow = 0;
++};
++
++} // namespace XFILE
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.cpp b/xbmc/platform/posix/filesystem/SMBFile.cpp
+index 3257724921abd7146ab4a375b16efb3fdbe24082..82c24bff44802eeee82b3dc835515651e38601f4 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/SMBFile.cpp
+@@ -22,6 +22,7 @@
+ #include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
+ #include "utils/StringUtils.h"
+ #include "utils/TimeUtils.h"
+ #include "utils/URIUtils.h"
+@@ -1600,3 +1601,19 @@ int CSMBFile::GetChunkSize()
+ 
+   return (64 * 1024);
+ }
++
++int CSMBFile::GetLongChunkSize()
++{
++  // Hades: libsmbclient asks for all of a long read at once, and it waits for the answers once: over
++  // a network whose answers take 2 ms, reads of 128 KB give half of what those of 1 MB do, and less
++  // the slower it answers (#51). The size that the user chose, other than the default one, stays; and
++  // so do the 64 KB of SMB 2.0 and before.
++  constexpr int LONG_READ = 1024 * 1024;
++
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (!settings || settings->GetInt(CSettings::SETTING_SMB_MINPROTOCOL) <= 2)
++    return 0;
++
++  const auto chunk = settings->GetSetting(CSettings::SETTING_SMB_CHUNKSIZE);
++  return chunk && chunk->IsDefault() ? LONG_READ : 0;
++}
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.h b/xbmc/platform/posix/filesystem/SMBFile.h
+index 1ac17d92f6133379e2311525277fe1065b72ef66..a30b3564535dfea13698d234cd6a40de24862c8b 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.h
++++ b/xbmc/platform/posix/filesystem/SMBFile.h
+@@ -142,6 +142,7 @@ public:
+   bool Delete(const CURL& url) override;
+   bool Rename(const CURL& url, const CURL& urlnew) override;
+   int GetChunkSize() override;
++  int GetLongChunkSize() override;
+   int IoControl(IOControl request, void* param) override;
+ 
+ protected:
