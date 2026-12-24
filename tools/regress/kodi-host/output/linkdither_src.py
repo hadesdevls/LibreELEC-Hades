@@ -137,7 +137,9 @@ for f in ('VideoShaders/YUV2RGBShaderGLES.cpp', 'VideoShaders/VideoFilterShaderG
     need('    glUniform1f(m_hDitherQuant, m_ditherQuant > 0.0f ? m_ditherQuant : (1 << m_ditherDepth) - 1.0f);\n'
          in s and '  m_ditherQuant = ditherQuant;\n' in s, f + ': the quantiser in place of (1 << depth) - 1')
 frag = read('system/shaders/GLES/2.0/gles_dither_body.frag')
-need('    float ditherval = texture2D(m_dither, ditherpos).r * 16.0;\n'
+need('#if __VERSION__ >= 300\n'
+     '    float ditherval = texture(m_dither, ditherpos).r * 16.0;\n#else\n'
+     '    float ditherval = texture2D(m_dither, ditherpos).r * 16.0;\n#endif\n'
      '    rgb = floor(rgb * m_ditherquant + ditherval) / m_ditherquant;\n' in frag,
      'the shader computes what linkdither_test.cpp runs')
 need('glTexImage2D(GL_TEXTURE_2D, 0, GL_R16_EXT, dither_size, dither_size, 0, GL_RED,' in r,

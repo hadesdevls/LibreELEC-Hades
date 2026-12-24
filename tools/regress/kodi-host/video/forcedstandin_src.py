@@ -70,7 +70,7 @@ need(ordered(ods, '  m_subtitleStandInFor = {};\n',
 need(ordered(ods, 'if (isDefaultVideosettings)', 'if (!psp.relevant(stream))\n          visible = false;',
              'const bool forcedRead{!visible && ReadForcedInAudioLanguage(stream)};',
              'if (!forcedRead && !visible && StreamUtils::IsCodecSupportForcedOverlay(stream.codecId) &&\n'
-             '            !stream.language.Matches(as.language))\n        {\n          valid = false;'),
+             '            !stream.language.Matches(as.language))\n        {\n          KeepHiddenChoice(stream);\n          valid = false;'),
      'OpenDefaultStreams(): hidden, the stand-in read before Kodi\'s rule, which closes only where none is read')
 
 # shown, hidden
@@ -84,7 +84,7 @@ need(ordered(vis, 'SetSubtitleVisibleInternal(isVisible);', 'const SelectionStre
              'const bool forcedRead{!isVisible && (m_subtitleStandInFor.source != STREAM_SOURCE_NONE ||\n'
              '                                           ReadForcedInAudioLanguage(chosen))};',
              'if (!forcedRead && !isVisible && StreamUtils::IsCodecSupportForcedOverlay(chosen.codecId) &&\n'
-             '          !chosen.language.Matches(as.language))\n      {\n        CloseStream(m_CurrentSubtitle, false);'),
+             '          !chosen.language.Matches(as.language))\n      {\n        KeepHiddenChoice(chosen);\n        CloseStream(m_CurrentSubtitle, false);'),
      'hidden: one standing in stays, else the stand-in read, before Kodi\'s rule, which closes only where none is')
 
 # the user's choice

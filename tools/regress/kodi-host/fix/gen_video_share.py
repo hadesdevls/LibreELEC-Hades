@@ -77,6 +77,7 @@ def generate():
                    + message(window) + directory(window) + update(window)
                    + body(window, "void CGUIMediaWindow::OnInitWindow(")
                    + body(window, "bool CGUIMediaWindow::GetDirectoryItems(")
+                   + body(window, "void CGUIMediaWindow::ResendDeferredPathUpdates(")
                    + body(window, "bool CGUIMediaWindow::Refresh(")
                    + body(window, "void CGUIMediaWindow::SaveSelectedItemInHistory(")
                    + body(window, "void CGUIMediaWindow::RestoreSelectedItemFromHistory("),

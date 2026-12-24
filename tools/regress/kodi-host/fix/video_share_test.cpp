@@ -31,6 +31,7 @@ const string shareRoot = "smb://media/films/";
 const string folderPath = shareRoot + "A/";
 constexpr int WINDOW_FULLSCREEN_VIDEO = 12005, WINDOW_VIDEO_NAV = 10025, WINDOW_INVALID = -1;
 constexpr int GUI_MSG_WINDOW_INIT = 1, GUI_MSG_WINDOW_DEINIT = 2, GUI_MSG_RETURN_TO_VIDEO_SHARE = 3;
+constexpr int GUI_MSG_NOTIFY_ALL = 4, GUI_MSG_UPDATE_PATH = 5;
 constexpr int PLUGIN_REFRESH_DELAY = 200, LOGINFO = 1, LOGERROR = 2;
 int checks{}, failed{};
 void Check(bool valid, const string& what)
@@ -56,6 +57,7 @@ struct CGUIMessage
   int GetParam1() const { return static_cast<int>(first); }
   int64_t GetParam1AsI64() const { return first; }
   int GetParam2() const { return static_cast<int>(second); }
+  void SetStringParam(const string& value) { path = value; }
   const string& GetStringParam(int) const { return path; }
 };
 struct Source
@@ -131,7 +133,13 @@ namespace StringUtils
 {
 const string Empty;
 bool StartsWithNoCase(const string& value, const string& prefix) { return value.starts_with(prefix); }
-void ToLower(string&) {}
+string ToLower(string value)
+{
+  for (char& c : value)
+    if (c >= 'A' && c <= 'Z')
+      c = char(c + 'a' - 'A');
+  return value;
+}
 }
 namespace URIUtils
 {
@@ -348,6 +356,7 @@ struct CFileItemList
   void SetPath(const string& value) { path = value; }
   void Clear() { rows.clear(); }
   void Assign(const CFileItemList& incoming) { *this = incoming; }
+  int GetObjectCount() const { return static_cast<int>(rows.size()); }
   void Copy(const CFileItemList& incoming, bool copy = true)
   {
     path = incoming.path;
@@ -434,6 +443,12 @@ struct CVirtualDirectory
 };
 } // namespace XFILE
 
+// (the rows of Home take what an add-on lists; none is listed here)
+namespace KODI::HOME
+{
+void Listed(const string&, int) {}
+} // namespace KODI::HOME
+
 struct Application
 {
   bool IsStopping() const { return session.stopping; }
@@ -472,7 +487,9 @@ struct CGUIMediaWindow : CGUIWindow
   View m_viewControl;
   Value filter{"movie"};
   int id{WINDOW_VIDEO_NAV}, m_iLastControl{};
-  bool m_listingCancelled{}, m_backgroundLoad{true}, m_canFilterAdvanced{};
+  bool m_listingCancelled{}, m_backgroundLoad{true}, m_canFilterAdvanced{}, m_listing{};
+  std::vector<string> m_deferredPathUpdates;
+  void ResendDeferredPathUpdates();
   unsigned int m_profileGeneration{}, m_itemsProfile{};
   string m_strFilterPath, m_startDirectory;
   struct Filter { void Reset() {} } m_filter;

@@ -96,7 +96,8 @@ for name, sig, cond, again in (
     need(at(b, 'ParseAndCorrectUrl(url2);') < at(b, 'const bool shortcut = TakeKnownRedirect(url2);') <
          at(b, 'g_curlInterface.easy_acquire('),
          name + ' does not take the shortcut after the address is parsed and before its request')
-    perform = at(b, 'CURLcode result = PerformWithTransientRetries(')
+    first = re.search(r'CURLcode result =\s+PerformWithTransientRetries\(', b)
+    perform = first.start() if first else 10 ** 9
     block = re.search(r'\n  if \(' + re.escape(cond) + r'\)\n  \{\n(.*?)\n  \}\n', b, re.S)
     need(block and block.start() > perform and
          re.search(r'easy_release\(&m_state->m_easyHandle, NULL\);.*m_knownRedirectOff = true;\s*' + re.escape(again) +

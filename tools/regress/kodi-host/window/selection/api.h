@@ -53,6 +53,7 @@ struct URIUtils
       x += '/';
   }
   static bool PathEquals(const string& a, const string& b) { return a == b; }
+  static bool IsProtocol(const string& x, const string& type) { return x.starts_with(type + "://"); }
 };
 struct CURL
 {
@@ -108,12 +109,18 @@ struct CFileItemList
   vector<CFileItemPtr> items;
   const string& GetPath() const { return path; }
   int Size() const { return static_cast<int>(items.size()); }
+  int GetObjectCount() const { return Size(); }
   bool IsEmpty() const { return items.empty(); }
   void Clear() { items.clear(); }
   void SetPath(const string& value) { path = value; }
   CFileItemPtr Get(int idx) const { return idx >= 0 && idx < Size() ? items.at(idx) : nullptr; }
   CFileItemPtr operator[](int idx) const { return Get(idx); }
 };
+// (the rows of Home take what an add-on lists: not what is tested here)
+namespace KODI::HOME
+{
+inline void Listed(const string&, int) {}
+} // namespace KODI::HOME
 struct CGUIMessage
 {
   int action, value;
