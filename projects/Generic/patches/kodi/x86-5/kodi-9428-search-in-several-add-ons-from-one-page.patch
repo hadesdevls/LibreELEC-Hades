@@ -1,0 +1,638 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:10:19 +0000
+Subject: [PATCH] [Hades][Skin] Search in several add-ons from one page
+
+With more than one add-on chosen for the search, a list asked which one
+to open, and each search showed the results of a single add-on.
+
+HadesSearch.xml is a page with the words at the top and a row of results
+for each add-on. The rows start in order, two at a time and never two of
+the same add-on, and only as the user gets near them. Each has its state,
+a message and a button that does what fits: see all, try again, or search
+in the add-on. Changing the words searches again in all of them.
+
+A row is only filled behind the user's back where it is known that the
+add-on answers with the results. That is learned from the first search,
+which opens in the add-on: either its folder lists the results itself, or
+the words are found in the address of the folder with them, and the next
+search goes there with other words. Nothing is learned where the words
+could be there by chance.
+
+Without that file in the skin, the search works as it did, one add-on at
+a time.
+---
+ .../resources/strings.po                      |  24 +-
+ xbmc/guilib/GUIWindowManager.cpp              |   3 +
+ xbmc/guilib/WindowIDs.h                       |   2 +
+ xbmc/input/WindowTranslator.cpp               |   1 +
+ xbmc/windows/CMakeLists.txt                   |   2 +
+ xbmc/windows/GUIMediaWindow.cpp               |   3 +-
+ xbmc/windows/GUIWindowHadesSearch.cpp         | 331 ++++++++++++++++++
+ xbmc/windows/GUIWindowHadesSearch.h           |  70 ++++
+ xbmc/windows/HomeSources.cpp                  |  12 +-
+ xbmc/windows/HomeSources.h                    |   2 +-
+ 10 files changed, 446 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/windows/GUIWindowHadesSearch.cpp
+ create mode 100644 xbmc/windows/GUIWindowHadesSearch.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 742e3e320866f3a166c0e79ce0844e8cbece1d5c..8703b49cbc129dcfe71a3d83143b02954f6a894e 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -18266,6 +18266,7 @@ msgctxt "#34118"
+ msgid "100%"
+ msgstr ""
+ 
++
+ #empty strings from id 34114 to 34119
+ #34119 reserved for future use
+ 
+@@ -30246,6 +30247,7 @@ msgctxt "#63721"
+ msgid "Draws the light of a whole Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. Only for a film on a disk of this device: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. Films from the network or from streaming add-ons are not read."
+ msgstr ""
+ 
++
+ # Hades: the test patterns (settings/DisplaySettings.cpp, ShowHadesPatterns())
+ #: system/settings/settings.xml
+ msgctxt "#63800"
+@@ -31208,14 +31210,34 @@ msgctxt "#66012"
+ msgid "Removed"
+ msgstr ""
+ 
+-#. Hades: Entry of a list, after an add-on did not answer.
++#. Hades: Button of an add-on in the search page. Opens the add-on, which searches for the same words.
++#: xbmc/windows/GUIWindowHadesSearch.cpp
++msgctxt "#66013"
++msgid "Search in the add-on"
++msgstr ""
++
++#. Hades: Button of an add-on in the search page. Opens the whole list of results.
++#: xbmc/windows/GUIWindowHadesSearch.cpp
++msgctxt "#66014"
++msgid "See all"
++msgstr ""
++
++#. Hades: Button, or entry of a list, after an add-on did not answer.
++#: xbmc/windows/GUIWindowHadesSearch.cpp
+ #: xbmc/windows/HomeEditor.cpp
+ msgctxt "#66015"
+ msgid "Try again"
+ msgstr ""
+ 
++#. Hades: Shown in the search page in place of the results of an add-on that was never searched.
++#: xbmc/windows/GUIWindowHadesSearch.cpp
++msgctxt "#66016"
++msgid "The first search opens in the add-on. The next ones show their results here."
++msgstr ""
++
+ #. Hades: Notice when a folder that was chosen for the search only opens. Its name is above.
+ #: xbmc/windows/HomeSources.cpp
++#: xbmc/windows/GUIWindowHadesSearch.cpp
+ msgctxt "#66017"
+ msgid "This folder does not ask what to search. It only opens."
+ msgstr ""
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index bc8140dbef698c1b32fa69d65b19d3bc56b7c9f3..fa5d0b844ccd4264f8637e1ab84cf3a34b61e5d9 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -63,6 +63,7 @@
+ #include "windowing/WinSystem.h"
+ #include "windows/GUIWindowDebugInfo.h"
+ #include "windows/GUIWindowFileManager.h"
++#include "windows/GUIWindowHadesSearch.h"
+ #include "windows/GUIWindowHome.h"
+ #include "windows/GUIWindowLoginScreen.h"
+ #include "windows/GUIWindowPointer.h"
+@@ -271,6 +272,7 @@ void CGUIWindowManager::Initialize()
+ void CGUIWindowManager::CreateWindows()
+ {
+   Add(new CGUIWindowHome);
++  Add(new CGUIWindowHadesSearch);
+   Add(new CGUIWindowPrograms);
+   Add(new CGUIWindowPictures);
+   Add(new CGUIWindowFileManager);
+@@ -541,6 +543,7 @@ bool CGUIWindowManager::DestroyWindows()
+     DestroyWindow(WINDOW_SKIN_SETTINGS);
+ 
+     DestroyWindow(WINDOW_HOME);
++    DestroyWindow(WINDOW_HADES_SEARCH);
+     DestroyWindow(WINDOW_PROGRAMS);
+     DestroyWindow(WINDOW_PICTURES);
+     DestroyWindow(WINDOW_WEATHER);
+diff --git a/xbmc/guilib/WindowIDs.h b/xbmc/guilib/WindowIDs.h
+index c1fc7fd4f7400470db7b954478279bf5d04858b7..07d9eebaa03c7fb31b980f0ad0876106d1178f70 100644
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -69,6 +69,8 @@
+ #define WINDOW_DIALOG_HADES_SCOPES 10198
+ //! Hades: local confirmation of a picture comparison, separate from add-on questions
+ #define WINDOW_DIALOG_HADES_PROFILE_CONFIRM 10197
++//! Hades: one search in several add-ons (CGUIWindowHadesSearch); an id that Kodi does not use
++#define WINDOW_HADES_SEARCH 10196
+ #define WINDOW_DIALOG_MUSIC_OSD           10120
+ #define WINDOW_DIALOG_VIS_SETTINGS        10121
+ #define WINDOW_DIALOG_VIS_PRESET_LIST     10122
+diff --git a/xbmc/input/WindowTranslator.cpp b/xbmc/input/WindowTranslator.cpp
+index 769ba95e4325ff7e6691ec158c3068d4cd400d51..573771e164b83c310ff127532d9a797c0d6c8046 100644
+--- a/xbmc/input/WindowTranslator.cpp
++++ b/xbmc/input/WindowTranslator.cpp
+@@ -91,6 +91,7 @@ const CWindowTranslator::WindowMapByName CWindowTranslator::WindowMappingByName
+     {"playerprocessinfo", WINDOW_DIALOG_PLAYER_PROCESS_INFO},
+     {"hadesplayerinfo", WINDOW_DIALOG_HADES_PLAYER_INFO},
+     {"hadesscopes", WINDOW_DIALOG_HADES_SCOPES},
++    {"hadessearch", WINDOW_HADES_SEARCH},
+     {"seekbar", WINDOW_DIALOG_SEEK_BAR},
+     {"musicosd", WINDOW_DIALOG_MUSIC_OSD},
+     {"addonsettings", WINDOW_DIALOG_ADDON_SETTINGS},
+diff --git a/xbmc/windows/CMakeLists.txt b/xbmc/windows/CMakeLists.txt
+index 9ed57b6f9fd7f90a31fc01ca9b258eb6cac7499c..64cdca4f909b7441b6cee1d47786c1ca57a37c07 100644
+--- a/xbmc/windows/CMakeLists.txt
++++ b/xbmc/windows/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(SOURCES GUIMediaWindow.cpp
+             GUIWindowDebugInfo.cpp
+             GUIWindowFileManager.cpp
++            GUIWindowHadesSearch.cpp
+             GUIWindowHome.cpp
+             GUIWindowLoginScreen.cpp
+             GUIWindowPointer.cpp
+@@ -15,6 +16,7 @@ set(SOURCES GUIMediaWindow.cpp
+ set(HEADERS GUIMediaWindow.h
+             GUIWindowDebugInfo.h
+             GUIWindowFileManager.h
++            GUIWindowHadesSearch.h
+             GUIWindowHome.h
+             GUIWindowLoginScreen.h
+             GUIWindowPointer.h
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index b2b28a40daa6c34f6360a71e6088cd6e4b72d3a8..ed0e35f4f933ed336d1377c37f20fa08d6c35cf5 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -752,7 +752,8 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
+         // A new search asks the plug-in again, even after leaving one of its
+         // results for Home. Ordinary shortcuts still resume the last folder.
+         const bool newSearch =
+-            message.GetParam1() == WINDOW_HOME && GetID() == WINDOW_VIDEO_NAV &&
++            (message.GetParam1() == WINDOW_HOME || message.GetParam1() == WINDOW_HADES_SEARCH) &&
++            GetID() == WINDOW_VIDEO_NAV &&
+             message.GetNumStringParams() == 3 && message.GetStringParam(2) == "search" &&
+             URIUtils::IsProtocol(dir, "plugin");
+         bool resetHistory = false;
+diff --git a/xbmc/windows/GUIWindowHadesSearch.cpp b/xbmc/windows/GUIWindowHadesSearch.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..04a514a43336a5db8adbf47ad60c3bebce7646d0
+--- /dev/null
++++ b/xbmc/windows/GUIWindowHadesSearch.cpp
+@@ -0,0 +1,331 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "GUIWindowHadesSearch.h"
++
++#include "ServiceBroker.h"
++#include "addons/Skin.h"
++#include "guilib/GUIBaseContainer.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIMessage.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "input/actions/Action.h"
++#include "interfaces/generic/ScriptText.h"
++#include "utils/Variant.h"
++
++#include <algorithm>
++#include <utility>
++
++using namespace KODI::HOME;
++
++namespace
++{
++constexpr const char* SKIN_FILE = "HadesSearch.xml";
++constexpr int ID_WORDS = 28200;
++constexpr int ID_LIST = 28201;
++constexpr int ID_BUTTON = 28221;
++
++constexpr size_t MAX_LOADING = 2;
++constexpr size_t ROWS_AHEAD = 2;
++
++std::string Name(size_t index, const char* property)
++{
++  return "Hades.Search." + std::to_string(index + 1) + "." + property;
++}
++
++// A row can only be filled behind the user's back where it is known that the add-on answers with
++// the results, and does not open windows or its keyboard instead.
++bool HasRow(const Source& source)
++{
++  return !source.answer.empty() && source.answer != Note::OPENS;
++}
++} // namespace
++
++CGUIWindowHadesSearch::CGUIWindowHadesSearch() : CGUIWindow(WINDOW_HADES_SEARCH, SKIN_FILE)
++{
++  m_loadType = KEEP_IN_MEMORY;
++}
++
++bool CGUIWindowHadesSearch::Show(int profile,
++                                 const std::vector<Source>& sources,
++                                 const std::string& words)
++{
++  auto* gui = CServiceBroker::GetGUI();
++  const auto skin = gui->GetSkinInfo();
++  if (!skin || !skin->HasSkinFile(SKIN_FILE))
++    return false;
++
++  Clear();
++  m_profile = profile;
++  m_sources = sources;
++  m_words = words;
++  m_moved = false;
++  if (IsActive())
++  {
++    Fill();
++    SET_CONTROL_FOCUS(ID_WORDS, 0);
++  }
++  else
++    gui->GetWindowManager().ActivateWindow(WINDOW_HADES_SEARCH);
++  return true;
++}
++
++CGUIBaseContainer* CGUIWindowHadesSearch::List(size_t index)
++{
++  return dynamic_cast<CGUIBaseContainer*>(GetControl(ID_LIST + static_cast<int>(index)));
++}
++
++void CGUIWindowHadesSearch::Fill()
++{
++  SetProperty("Hades.Search.Text", m_words);
++  SetProperty("Hades.Search.Count", std::to_string(std::min(m_sources.size(), MAX_ROWS)));
++  for (const auto& source : m_sources)
++  {
++    const size_t index = m_results.size();
++    if (index == MAX_ROWS)
++      break;
++    auto& result = m_results.emplace_back();
++    result.source = source;
++    result.watch = std::make_unique<Watch>(source);
++    SetProperty(Name(index, "Label"), source.label);
++    SetProperty(Name(index, "Icon"), source.icon);
++  }
++  Update();
++}
++
++void CGUIWindowHadesSearch::Clear()
++{
++  for (size_t i = 0; i < m_results.size(); ++i)
++  {
++    m_results[i].row.Stop(List(i), GetID());
++    for (const char* property : {"Label", "Icon", "State", "Message", "Action"})
++      SetProperty(Name(i, property), "");
++  }
++  m_results.clear();
++  m_sources.clear();
++  m_words.clear();
++  m_profile = -1;
++  SetProperty("Hades.Search.Text", "");
++  SetProperty("Hades.Search.Count", "");
++}
++
++// A search that was opened in its add-on may have taught how to show its results here.
++void CGUIWindowHadesSearch::Refresh()
++{
++  const auto config = ReadConfig(m_profile);
++  if (!config)
++    return;
++  const auto current = SearchSources(*config);
++  const auto refresh = [&current](Source& source)
++  {
++    const auto it = std::ranges::find(current, source.key, &Source::key);
++    if (it != current.end())
++      source.answer = it->answer;
++  };
++  std::ranges::for_each(m_sources, refresh);
++  std::ranges::for_each(m_results, refresh, &Result::source);
++}
++
++void CGUIWindowHadesSearch::Start(size_t index)
++{
++  auto* list = List(index);
++  if (!list)
++    return;
++  auto& result = m_results[index];
++  const auto& source = result.source;
++  result.started = true;
++  if (source.answer == Note::SAME)
++    result.row.Start(*list, GetID(), source.url, {}, true,
++                     std::make_shared<CScriptText>(m_words, Row::LIMIT));
++  else
++    result.row.Start(*list, GetID(), FillAnswer(source.answer, m_words), {}, true);
++}
++
++void CGUIWindowHadesSearch::Update()
++{
++  size_t loading = std::ranges::count_if(m_results, [](const Result& item)
++                                         { return item.row.Loading(); });
++  const size_t last = FocusedRow() + ROWS_AHEAD;
++  for (size_t i = 0; i < m_results.size(); ++i)
++  {
++    auto& result = m_results[i];
++    if (!result.gone && result.watch->Changed())
++    {
++      result.gone = true;
++      result.row.Stop(List(i), GetID());
++    }
++
++    // An add-on that is asked twice at once can mix up its own answers.
++    const bool waits = !result.gone && !result.started && HasRow(result.source);
++    if (waits && i <= last && loading < MAX_LOADING &&
++        std::ranges::none_of(m_results,
++                             [&result](const Result& other)
++                             {
++                               return other.row.Loading() && PluginId(other.source.url) ==
++                                                                 PluginId(result.source.url);
++                             }))
++    {
++      Start(i);
++      ++loading;
++    }
++
++    const auto state = result.row.GetState();
++    std::string name(StateName(state));
++    std::string message = StateText(state);
++    int action = 0;
++    if (result.gone)
++    {
++      name = "gone";
++      message = Text(10005);
++    }
++    else if (!HasRow(result.source))
++    {
++      name = "open";
++      message = Text(result.source.answer.empty() ? 66016 : 66017);
++      action = 66013;
++    }
++    else if (state == Row::State::NONE)
++      name = "waiting";
++    else if (state == Row::State::READY)
++      action = 66014;
++    else if (state == Row::State::FAILED && result.failures == 0)
++      action = 66015;
++    else if (state == Row::State::FAILED || state == Row::State::EMPTY)
++      action = 66013;
++    if (state == Row::State::EMPTY && !result.gone)
++      message = Text(284);
++
++    if (name == result.state)
++      continue;
++    result.state = name;
++    SetProperty(Name(i, "State"), name);
++    SetProperty(Name(i, "Message"), message);
++    SetProperty(Name(i, "Action"), action ? Text(action) : "");
++  }
++}
++
++void CGUIWindowHadesSearch::Press(size_t index)
++{
++  if (index >= m_results.size())
++    return;
++  auto& result = m_results[index];
++  if (result.state == "ready")
++    OpenSearch(m_profile, result.source, m_words);
++  else if (result.state == "failed" && result.failures == 0)
++  {
++    ++result.failures;
++    result.started = false; // Its turn comes again.
++    result.row.Stop(List(index), GetID());
++    m_moved = true;
++  }
++  else if (result.state == "failed" || result.state == "empty" || result.state == "open")
++  {
++    // The way the add-on answers may have changed, so go in as the first time and learn it again.
++    auto source = result.source;
++    source.answer.clear();
++    OpenSearch(m_profile, source, m_words);
++  }
++}
++
++size_t CGUIWindowHadesSearch::FocusedRow() const
++{
++  const int id = GetFocusedControlID();
++  for (const int first : {ID_LIST, ID_BUTTON})
++    if (id >= first && id < first + static_cast<int>(MAX_ROWS))
++      return static_cast<size_t>(id - first);
++  return 0;
++}
++
++void CGUIWindowHadesSearch::FocusResults()
++{
++  if (m_moved || GetFocusedControlID() != ID_WORDS)
++    return;
++  for (size_t i = 0; i < m_results.size(); ++i)
++  {
++    const auto& state = m_results[i].state;
++    if (state == "waiting" || state == "loading" || state == "slow")
++      return;
++    if (state != "ready")
++      continue;
++    // The skin shows the list on the next frame.
++    const auto* list = List(i);
++    if (list && list->CanFocus())
++    {
++      m_moved = true;
++      SET_CONTROL_FOCUS(ID_LIST + static_cast<int>(i), 0);
++    }
++    return;
++  }
++}
++
++void CGUIWindowHadesSearch::FrameMove()
++{
++  if (m_profile >= 0 && ActiveProfile() != m_profile)
++    Clear();
++  if (!m_results.empty())
++  {
++    Update();
++    FocusResults();
++  }
++  CGUIWindow::FrameMove();
++}
++
++void CGUIWindowHadesSearch::OnInitWindow()
++{
++  if (m_profile >= 0 && ActiveProfile() != m_profile)
++    Clear();
++  // Coming back from a result, the rows are as they were left.
++  if (!m_results.empty())
++    Refresh();
++  else if (!m_sources.empty())
++    Fill();
++  CGUIWindow::OnInitWindow();
++}
++
++void CGUIWindowHadesSearch::OnDeinitWindow(int nextWindowID)
++{
++  const bool stays = GoesToVideo(nextWindowID);
++  CGUIWindow::OnDeinitWindow(nextWindowID);
++  if (!stays)
++  {
++    Clear();
++    m_lastControlID = 0;
++  }
++}
++
++bool CGUIWindowHadesSearch::OnAction(const CAction& action)
++{
++  m_moved = true;
++  return CGUIWindow::OnAction(action);
++}
++
++bool CGUIWindowHadesSearch::OnMessage(CGUIMessage& message)
++{
++  if (message.GetMessage() == GUI_MSG_CLICKED)
++  {
++    const int id = message.GetSenderId();
++    if (id == ID_WORDS)
++    {
++      // Copies: the page can be cleared, or closed, while the keyboard is open.
++      Refresh();
++      std::string words = m_words;
++      const int profile = m_profile;
++      const auto sources = m_sources;
++      if (profile >= 0 && AskWords(words) && profile == ActiveProfile() && IsActive())
++        Show(profile, sources, words);
++      return true;
++    }
++    if (id >= ID_BUTTON && id < ID_BUTTON + static_cast<int>(MAX_ROWS))
++    {
++      Press(static_cast<size_t>(id - ID_BUTTON));
++      return true;
++    }
++  }
++  else if (message.GetMessage() == GUI_MSG_NOTIFY_ALL &&
++           message.GetParam1() == GUI_MSG_WINDOW_RESET && !IsActive())
++    Clear();
++  return CGUIWindow::OnMessage(message);
++}
+diff --git a/xbmc/windows/GUIWindowHadesSearch.h b/xbmc/windows/GUIWindowHadesSearch.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5672c44128f2930554f8d746ab35f84f6540fcdf
+--- /dev/null
++++ b/xbmc/windows/GUIWindowHadesSearch.h
+@@ -0,0 +1,70 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "HomeSources.h"
++#include "guilib/GUIWindow.h"
++
++#include <cstddef>
++#include <memory>
++#include <string>
++#include <vector>
++
++/*!
++ \brief One search in every add-on that the user chose for it, with a row of results for each.
++
++ The skin file HadesSearch.xml has a button 28200 for the words and, for each row N from 1 to
++ MAX_ROWS, a list 28200 + N and a button 28220 + N. This window fills the lists, and does what the
++ properties Hades.Search.N.State and .Action say when a button is pressed. The rows start in order,
++ a few at a time, and only as the user gets near them.
++ */
++class CGUIWindowHadesSearch : public CGUIWindow
++{
++public:
++  static constexpr size_t MAX_ROWS = 12;
++
++  CGUIWindowHadesSearch();
++
++  //! \brief Open the page. False where the skin does not have it.
++  bool Show(int profile, const std::vector<KODI::HOME::Source>& sources, const std::string& words);
++
++  bool OnMessage(CGUIMessage& message) override;
++  bool OnAction(const CAction& action) override;
++  void FrameMove() override;
++
++protected:
++  void OnInitWindow() override;
++  void OnDeinitWindow(int nextWindowID) override;
++  void OnWindowUnload() override { Clear(); }
++
++private:
++  struct Result
++  {
++    KODI::HOME::Source source;
++    std::unique_ptr<KODI::HOME::Watch> watch;
++    KODI::HOME::Row row;
++    bool started{false};
++    int failures{0};
++    bool gone{false};
++    std::string state;
++  };
++
++  void Fill();
++  void Clear();
++  void Refresh();
++  void Update();
++  void Start(size_t index);
++  void Press(size_t index);
++  void FocusResults();
++  size_t FocusedRow() const;
++  CGUIBaseContainer* List(size_t index);
++
++  std::vector<KODI::HOME::Source> m_sources;
++  std::vector<Result> m_results;
++  int m_profile{-1};
++  std::string m_words;
++  bool m_moved{false}; //!< the user has moved the focus
++};
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index 7641563dbbffe14440b40b3bc806c272bce8f78e..d8614f91cabe8293cfeffbaa70f411785b98b875 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -9,6 +9,7 @@
+ #include "FileItemList.h"
+ #include "GUIInfoManager.h"
+ #include "GUIPassword.h"
++#include "GUIWindowHadesSearch.h"
+ #include "GUIWindowHome.h"
+ #include "MediaSource.h"
+ #include "ServiceBroker.h"
+@@ -437,8 +438,17 @@ void Search(int profile, std::vector<Source> sources, std::string words)
+       return;
+   }
+ 
++  // An add-on that was never searched shows its results in its own folder, the first time.
++  const bool one = sources.size() == 1;
++  if (!words.empty() && !(one && (sources[0].answer.empty() || opens(sources[0]))))
++  {
++    auto* page = manager.GetWindow<CGUIWindowHadesSearch>(WINDOW_HADES_SEARCH);
++    if (page && page->Show(profile, sources, words))
++      return;
++  }
++
+   size_t choice = 0;
+-  if (sources.size() > 1)
++  if (!one)
+   {
+     std::vector<std::string> labels;
+     for (const auto& source : sources)
+diff --git a/xbmc/windows/HomeSources.h b/xbmc/windows/HomeSources.h
+index dd9dab1d91b3409e325f0c45efb6176ae392ccb3..0d2913b2629259d1edac911890c41bc46aead73c 100644
+--- a/xbmc/windows/HomeSources.h
++++ b/xbmc/windows/HomeSources.h
+@@ -89,7 +89,7 @@ bool GoesToVideo(int nextWindow);
+ 
+ //! \brief Ask for the words of a search. False where there are none.
+ bool AskWords(std::string& words);
+-//! \brief Search in an add-on chosen for it. The words are asked for here, if it needs them.
++//! \brief Search in every add-on chosen for it. The words are asked for once, if any needs them.
+ void Search(int profile);
+ void Search(int profile, std::vector<Source> sources, std::string words = {});
+ //! \brief Open a search in its add-on, which gets the words when it asks for them.
