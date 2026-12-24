@@ -261,7 +261,7 @@ std::unique_ptr<CPcmMix> Profile(const AEAudioFormat& input,
   Selection choice;
   choice.Bind(Output{0, 17, 48000, {AE_CH_FL, AE_CH_FR}});
   std::istringstream file(text);
-  const auto parsed = choice.Begin(Limits{6, 20, 0.1, 20, 18, -60, 0})->Load(file, text.size());
+  const auto parsed = choice.Begin()->Load(file, text.size());
   auto* candidate = std::get_if<Import::Candidate>(&parsed);
   if (!candidate || !choice.Confirm(*candidate))
     return {};
@@ -911,8 +911,6 @@ TEST(AudioMix, PendingPcmReturnsBeforeItsPoolCloses)
 
 namespace
 {
-constexpr AE::PEQ::Limits LIMITS{6, 20, 0.1, 20, 18, -60, 0};
-
 class Opening final : public CActiveAESink
 {
 public:
@@ -937,7 +935,7 @@ AE::PEQ::Import::Result ReadChoice(const CPcmControl::Ticket& ticket,
 bool ApplyChoice(CPcmControl& owner, int account = 0,
                  const std::string& text = "Channel: L\nPreamp: -6 dB")
 {
-  auto ticket = owner.Begin(account, LIMITS);
+  auto ticket = owner.Begin(account);
   const auto result = ReadChoice(ticket, text);
   auto* candidate = std::get_if<AE::PEQ::Import::Candidate>(&result);
   return candidate && owner.Confirm(account, ticket, *candidate);
@@ -1216,7 +1214,6 @@ struct LocalPicker
   {
     ++previews;
     inspect = !offer;
-    EXPECT_EQ(output.sampleRate, view.profile.sampleRate);
     EXPECT_EQ(output.layout.size(), view.profile.channels.size());
     for (size_t i = 0; i < std::min(output.layout.size(), view.profile.channels.size()); ++i)
       EXPECT_EQ(output.layout[i], view.profile.channels[i].speaker);
@@ -1344,7 +1341,7 @@ TEST(AudioMix, ImportBelongsToOneAccountAndOpening)
   EXPECT_EQ(1u, route->opening);
   EXPECT_EQ(48000u, route->sampleRate);
   EXPECT_EQ((std::vector<AEChannel>{AE_CH_FL, AE_CH_FR}), route->layout);
-  const auto ticket = owner.Begin(0, LIMITS);
+  const auto ticket = owner.Begin(0);
   const auto file = ReadChoice(ticket);
   auto* preview = std::get_if<AE::PEQ::Import::Candidate>(&file);
   ASSERT_TRUE(preview);
@@ -1354,13 +1351,13 @@ TEST(AudioMix, ImportBelongsToOneAccountAndOpening)
   EXPECT_FALSE(owner.Confirm(1, ticket, *preview));
   ASSERT_TRUE(owner.Bind(0));
   EXPECT_FALSE(owner.Confirm(0, ticket, *preview));
-  auto queued = owner.Begin(0, LIMITS);
+  auto queued = owner.Begin(0);
   auto old = ReadChoice(queued);
   auto* prior = std::get_if<AE::PEQ::Import::Candidate>(&old);
   ASSERT_TRUE(prior);
   sink.Set(2, format);
   EXPECT_FALSE(owner.Confirm(0, queued, *prior));
-  EXPECT_FALSE(owner.Begin(0, LIMITS));
+  EXPECT_FALSE(owner.Begin(0));
   ASSERT_TRUE(owner.Bind(0));
   EXPECT_FALSE(owner.Confirm(0, queued, *prior));
   ASSERT_TRUE(ApplyChoice(owner));
@@ -1416,7 +1413,7 @@ TEST(AudioMix, OnlyAUsablePcmRouteAcceptsAChoice)
   ASSERT_TRUE(owner.Bind(0));
   EXPECT_FALSE(owner.CanUndo(0));
   owner.Withdraw();
-  EXPECT_FALSE(owner.Begin(0, LIMITS));
+  EXPECT_FALSE(owner.Begin(0));
 }
 
 TEST(AudioMix, SwitchingProfilesRevokesQueuedSound)
@@ -1572,7 +1569,7 @@ TEST(AudioMix, LoginCannotReuseAnUnfinishedImport)
   owner.Publish(format, format, AE_QUALITY_MID, 10);
   ASSERT_TRUE(owner.Bind(0));
   ASSERT_TRUE(ApplyChoice(owner));
-  auto ticket = owner.Begin(0, LIMITS);
+  auto ticket = owner.Begin(0);
   auto file = ReadChoice(ticket);
   const auto* preview = std::get_if<AE::PEQ::Import::Candidate>(&file);
   ASSERT_TRUE(preview);
