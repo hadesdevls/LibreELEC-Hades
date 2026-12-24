@@ -247,7 +247,9 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 **Which videos.** Open *Edit the picture profiles* and select a profile after adding it. You can match the width and height of the decoded picture separately, its initial playback rate and whether the video is progressive or interlaced. Leave a condition at *Any* to ignore it. For instance, choose a width of 3840 and leave the height at *Any* to include both 3840x2160 and 3840x1600. Put a more specific profile before a more general one if you want it to win.
 
-The rate is the one Kodi first gives the video renderer. When Kodi detects interlacing and presents 25 frames per second as 50, choose 50. For 29.97 presented as 59.94, choose 59.94. The display can refresh at another rate. A condition that needs an unknown value cannot match. Later changes in the picture or its timing do not switch profiles.
+*Shown in* takes a profile only for videos shown in 3D, or only for all the others. A projector is much dimmer through 3D glasses, so a profile for 3D can have its own brightness, midtones, curve or sharpness. A 3D film watched in 2D counts as 2D. This is the one condition that follows the film: change from 3D to 2D in the middle of it, and the profile changes too.
+
+The rate is the one Kodi first gives the video renderer. When Kodi detects interlacing and presents 25 frames per second as 50, choose 50. For 29.97 presented as 59.94, choose 59.94. The display can refresh at another rate. A condition that needs an unknown value cannot match. Later changes in the picture or its timing do not switch profiles; only 3D does.
 
 **For one film.** *Picture profile (this video)* in the player's video settings takes priority. *None* uses the saved settings and *Automatic* goes back to the rules. When different profiles share a name, the menu numbers the choices. The player remembers which one you picked even if you move it. Editing or removing that particular rule returns the film to automatic selection. Earlier choices saved by name still use the first match. The picture changes as soon as you choose, also where Hades maps it to your display.
 
@@ -557,6 +559,14 @@ Nothing gets louder than it was. A change is heard without a click, and can be u
 **How.** The pictures of the two eyes are moved apart by whole pixels, half to each eye, up to 2 % of the width. The pixels of the film are the same ones: nothing is made up at the edges and nothing is enlarged. Where one of the eyes would have no picture left, both show the same thin black strip, 1 % of the width at most. With *The shape of your screen* set, the film moves inside the place that it has there. At 0, the default, what goes out is what went out before.
 
 **Where.** *Depth of the whole 3D picture* in the 3D menu of the player and in its video settings, where it is seen as it changes; also in *Player > Videos*, and as the action `StereoPictureDepth` for any key of a keymap.
+
+### Brighter in 3D
+
+**What it does.** 3D glasses take away more than half of the light. *Brighter in 3D* gives some of it back in the midtones while a film is shown in 3D: faces and rooms become lighter, black stays black, and the brightest white, which the display cannot raise, stays where it is. The fine adjustment of the display, its greys and its 3D LUT act on each eye exactly as they do in 2D.
+
+**Where it does not act.** Where the display makes the picture itself: native Dolby Vision, and HDR that the display adapts. A 3D film sent as SDR, as every 3D Blu-ray is, has all of it.
+
+**Where.** *Brighter in 3D* in the video settings of the player, where it is seen as it changes, and in *Player > Videos*, Advanced, 0 % by default. A [picture profile](#picture-profiles) can have its own value. Checked in software; not yet seen on a 3D display.
 
 ### Subtitles and menus over 3D
 

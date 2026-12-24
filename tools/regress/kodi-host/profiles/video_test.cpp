@@ -90,6 +90,58 @@ static void RoundTrips(const std::string& old, const std::string& now)
   Need(rmdir(dir.c_str()) == 0, "the folder is empty");
 }
 
+// (3.0) whether the video is shown in 3D, which the third version of the text says
+static void CheckViews()
+{
+  using V = P::Views;
+  const auto word = [](uint32_t, const std::string& fallback) { return fallback; };
+  const std::string text = "v3;Glasses,sdr,*,*,*:*:*:*:3d,videoscreen.hadesdvcm40=1;Plain,sdr,*,*,*:1080:*:p:2d,"
+                           "videoscreen.hadesdvcm40=2;Room,sdr,*,*,*:*:*:*:*,videoscreen.hadesdvcm40=3";
+  const auto read = P::Parse(text);
+  Need(read && read->size() == 3 && P::Serialize(*read) == text && P::ViewsMatter(*read),
+       "3D, 2D and either are lossless");
+  if (!read || read->size() != 3)
+    return;
+  const auto& list = *read;
+  Need(list[0].video.views == V::IN_3D && list[1].video.views == V::IN_2D && list[2].video == P::VideoSpec{},
+       "what each of them says");
+  std::string why;
+  Need(!P::Parse("v3;Room,sdr,*,*,*:1080:*:p:*,videoscreen.hadesdvcm40=3", &why) && why.find("v3") != std::string::npos,
+       "the third version without a 3D condition is no second spelling of the second");
+  for (const std::string bad : {"*:*:*:*", "*:*:*:*:", "*:*:*:*:3D", "*:*:*:*:1", "*:*:*:*:3d:*", "3d:*:*:*:*"})
+    Need(!P::Parse("v3;Glasses,sdr,*,*,*:*:*:*:3d,videoscreen.hadesdvcm40=1;Bad,sdr,*,*," + bad +
+                   ",videoscreen.hadesdvcm40=1"),
+         "the entire list is refused for " + bad);
+  Need(!P::Parse("v2;Glasses,sdr,*,*,*:*:*:*:3d,videoscreen.hadesdvcm40=1"), "the second version has no such value");
+  // the least version that says it: a list without the condition is written as before
+  Need(P::Serialize({list[2]}).starts_with("v1;"), "without conditions, the first version");
+  auto second = list[1];
+  second.video.views = V::UNSPECIFIED;
+  Need(P::Serialize({second}) == "v2;Plain,sdr,*,*,*:1080:*:p,videoscreen.hadesdvcm40=2" && !P::ViewsMatter({second, list[2]}),
+       "without the 3D condition, the second version");
+  // a 3D video shown in 3D; one shown in 2D, and a 2D one in an output that shows 3D, are no 3D
+  P::Facts f;
+  f.kind = P::Kind::SDR;
+  f.video = P::FirstPicture(1920, 1080, 24.0f, false, false, true);
+  Need(f.video.views == V::UNSPECIFIED, "the first picture alone does not say it");
+  for (const bool two : {false, true})
+    for (const bool stereo : {false, true})
+    {
+      const V before = f.video.views;
+      const bool changed = f.SetViews(two, stereo);
+      Need(f.video.views == (two && stereo ? V::IN_3D : V::IN_2D) && changed == (f.video.views != before) &&
+               f.twoViews == two && f.stereo == stereo && !f.SetViews(two, stereo),
+           "shown in 3D: a video of two views while 3D is shown");
+      const auto d = P::Decide(f, list, true, Valid, Current);
+      Need(d.profile == (two && stereo ? 0 : 1) && d.checkedVideo, "the profile of what is shown");
+      Need(P::ProfileReason(d, word).ends_with(two && stereo ? " · 3D" : " · 2D"), "and why");
+    }
+  const auto line = P::LogLine(f, P::Decide(f, list, true, Valid, Current));
+  Need(line.find("progressive, shown in 3D, profile 1 \"Glasses\" applies (first match, anyxany, any fps, any, shown in 3D)") !=
+           std::string::npos,
+       "the log says both: " + line);
+}
+
 static void CheckReasons(const P::Facts& facts, const std::vector<P::Profile>& profiles)
 {
   using P::Format;
@@ -161,7 +213,7 @@ int main()
   Need(P::Parse(old) && P::Serialize(*P::Parse(old)) == old, "v1 remains byte for byte");
   Need(!P::Parse("v2") && !P::Parse("v2;Room,dv,*,*,*:*:*:*,videoscreen.hadesdvcm40=2"),
        "an empty extension is not a second spelling of v1");
-  Need(!P::Parse("v3" + text.substr(2)) && !P::Parse("v1" + text.substr(2)) &&
+  Need(!P::Parse("v3" + text.substr(2)) && !P::Parse("v4" + text.substr(2)) && !P::Parse("v1" + text.substr(2)) &&
            !P::Parse("v2" + old.substr(2)) && !P::Parse(first + old.substr(2)),
        "a future version, a missing or unexpected field, and mixed layouts are refused");
   for (const std::string condition : {
@@ -274,6 +326,7 @@ int main()
     Need(P::Serialize(list) == old, "deleting the last condition returns to the v1 format");
   }
   RoundTrips(old, text);
+  CheckViews();
   if (failed)
     std::printf("NOT ALL PASSED: %d of %d failed\n", failed, checks);
   else

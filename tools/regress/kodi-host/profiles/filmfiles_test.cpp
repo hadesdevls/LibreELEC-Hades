@@ -173,7 +173,10 @@ struct CSettings
   bool GetSetting(const char*) const { return true; }
   bool GetBool(const char*) const { return enabled; }
   void SetBool(const char*, bool on) const { enabled = on; }
+  static constexpr const char* SETTING_VIDEOPLAYER_HADES3DBRIGHTER = "videoplayer.hades3dbrighter";
 };
+int brighter = 0; // the light of 3D that the settings say
+std::optional<int> Override(const char* setting, unsigned int video);
 std::shared_ptr<CSettings> SettingsNow() { return std::make_shared<CSettings>(); }
 std::vector<Profile> TwoProfiles()
 {
@@ -199,14 +202,24 @@ bool Replace(const std::vector<Profile>& profiles)
 }
 } // namespace LIST
 bool ValidFor(const CSettings&, const std::string&, int) { return true; }
-std::optional<int> CurrentOf(const CSettings&, const std::string&)
+std::optional<int> CurrentOf(const CSettings&, const std::string& id)
 {
+  if (id == CSettings::SETTING_VIDEOPLAYER_HADES3DBRIGHTER)
+    return brighter;
   if (!switchDuringDecision.empty())
     CSpecialProtocol::SetProfilePath(std::exchange(switchDuringDecision, {}));
   return 0;
 }
 // PICTURE_STORE
 // END_OF_PICTURE_STORE
+std::optional<int> Override(const char* setting, unsigned int video)
+{
+  std::unique_lock lock(g_lock);
+  for (const Kept& k : g_kept)
+    if (k.decision && k.video == video)
+      return ValueFor(*k.decision, setting);
+  return std::nullopt;
+}
 } // namespace KODI::SETTINGS::PROFILES
 
 namespace DVBRIDGE
@@ -264,6 +277,66 @@ bool Matches(const std::optional<P::Chosen>& expected, int value)
 {
   return Choice() == expected && D::GetOutputChoice() == value &&
          D::g_dvChoiceKept == (value > 0);
+}
+
+// (3.0) 3D shown or left while a film plays: decided again where a profile asks for it, and nothing is read again where
+// nothing depends on it
+void TestViews()
+{
+  using P::Views;
+  const auto before = P::saved;
+  CSpecialProtocol::SetProfilePath("/glasses/");
+  const auto start = [](unsigned int video, bool two, bool stereo) {
+    Open(film);
+    P::Facts facts;
+    facts.SetViews(two, stereo);
+    P::DecideFor(video, facts);
+    D::told = 0;
+  };
+  const auto name = []() { return P::g_kept[0].decision ? P::g_kept[0].decision->name : std::string(); };
+  P::saved = P::TwoProfiles();
+  for (auto& profile : P::saved)
+    profile.format = P::Format::SDR;
+  start(50, true, false);
+  Check(name() == "Warm" && !P::ShownIn3D(50) && !P::ShownIn3D(51), "a 3D film starts in 2D");
+  P::SetShownIn3D(true);
+  Check(name() == "Warm" && P::ShownIn3D(50) && D::told == 0, "no profile asks for it: 3D is noted, and nothing is read again");
+  P::brighter = 30;
+  P::SetShownIn3D(false);
+  Check(!P::ShownIn3D(50) && D::told == 1, "the light of 3D is taken back");
+  P::brighter = 0;
+  P::saved[0].video.views = Views::IN_3D;
+  start(52, true, false);
+  Check(name() == "Cool", "the first of the list is for 3D");
+  P::SetShownIn3D(true);
+  Check(name() == "Warm" && D::told == 1 && P::g_kept[0].video == 52 && P::g_kept[1].video == 50, "its profile, in the same film");
+  P::SetShownIn3D(true);
+  P::SetTwoViews(true);
+  Check(D::told == 1, "told again: nothing");
+  P::SetTwoViews(false);
+  Check(name() == "Cool" && !P::ShownIn3D(52) && D::told == 2, "its two views taken for one by hand");
+  P::SetTwoViews(true);
+  Check(name() == "Warm" && D::told == 3, "and for two again");
+  Choose(cool);
+  P::SetShownIn3D(false);
+  P::SetShownIn3D(true);
+  Check(name() == "Cool" && P::g_kept[0].decision->forced, "what was chosen by hand stays");
+  Choose({});
+  Check(name() == "Warm", "and by the conditions again: as it is shown now");
+  start(53, true, true);
+  Check(name() == "Warm" && P::ShownIn3D(53), "a film that starts in 3D has it with its first picture");
+  Open(other);
+  P::SetShownIn3D(false);
+  Check(D::told == 0 && P::ShownIn3D(53), "nothing is told to a film that has not started");
+  start(54, false, true);
+  Check(name() == "Cool" && !P::ShownIn3D(54), "a 2D film in an output of 3D is no 3D");
+  Check(!D::toldUnderLock, "the window system is told with no lock held");
+  P::enabled = false;
+  start(55, true, false);
+  P::SetShownIn3D(true);
+  Check(P::ShownIn3D(55) && D::told == 0 && name().empty(), "with the profiles off it is known too");
+  P::enabled = true;
+  P::saved = before;
 }
 
 // Use only synthetic paths. No access to a media file, mount, server or real user profile.
@@ -755,6 +828,9 @@ int main()
     return 2;
   TestCompare();
   if (checks != 139)
+    return 2;
+  TestViews();
+  if (checks != 154)
     return 2;
   std::printf("FILM CHOICES %s (%d failed)\n", failed ? "FAILED" : "PASSED", failed);
   return failed ? 1 : 0;

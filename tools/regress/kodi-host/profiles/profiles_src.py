@@ -93,10 +93,39 @@ need('std::unique_lock lock(m_videoCodecSection); return {m_videoIsInterlaced, m
      in flags and compact.count('m_processInfo.GetPictureFlags(') == 1 and
      'm_processInfo.GetVideoInterlaced(' not in compact and 'm_processInfo.GetVideoStereoMode(' not in compact and
      'if (stereoChanged) { m_processInfo.SetVideoStereoMode(pPicture->stereoMode); '
+     'KODI::SETTINGS::PROFILES::SetTwoViews(KODI::UTILS::STEREO3D::IsStereo(pPicture->stereoMode)); '
      'm_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE)); }' in compact and
      'm_hints.progressive && (m_filmCadence || (!decodedInterlaced && '
      '!(pPicture->iFlags & DVP_FLAG_INTERLACED)))' in compact,
      'one read per picture supplies its scan and keeps the stereo notification and progressive test')
+# (3.0) whether it is shown in 3D: with the first picture as far as it is known, and told whenever it changes
+need('m_hints.progressive || m_hints.softTelecine); facts.SetViews(KODI::UTILS::STEREO3D::IsStereo(pPicture->stereoMode), '
+     'CServiceBroker::GetGUI()->GetStereoscopicsManager().StartsIn3D()); '
+     'KODI::SETTINGS::PROFILES::DecideFor(video, facts);' in compact,
+     'the first decision knows whether the video is going to be shown in 3D')
+manager = read('xbmc/guilib/StereoscopicsManager.cpp')
+flat = lambda text: ' '.join(re.sub(r'//[^\n]*', '', text).split())
+apply3d = flat(body(manager, 'void CStereoscopicsManager::ApplyStereoMode('))
+tell = flat(body(manager, 'void CStereoscopicsManager::TellShownIn3D() const'))
+need(0 <= apply3d.find('GetGfxContext().SetStereoMode(mode);') < apply3d.find('TellShownIn3D();') and
+     'CServiceBroker::GetGUI()->GetStereoscopicsManager().OnStreamChange(); '
+     'CServiceBroker::GetGUI()->GetStereoscopicsManager().TellShownIn3D();' in
+     flat(read('xbmc/application/ApplicationPlayerCallback.cpp')) and
+     'if (appPlayer && appPlayer->IsPlayingVideo()) KODI::SETTINGS::PROFILES::SetShownIn3D('
+     'KODI::GUILIB::STEREO_OUTPUT::TwoEyes(GetStereoMode()));' in tell,
+     'the profiles are told of 3D when its mode changes and after each change of the streams, while a video plays')
+# ---- the light of 3D ("Brighter in 3D"): only while the video is shown in 3D, on what goes out, after the user's own
+hand = flat(body(read('xbmc/windowing/gbm/PictureByHandKodi.cpp'), 'int BrighterIn3D(unsigned int video)'))
+steps = flat(body(read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp'),
+                  'const dvbridge_lut_chain* CWinSystemGbmGLESContext::LutFor('))
+need(hand.startswith('if (!KODI::SETTINGS::PROFILES::ShownIn3D(video)) return 0; return std::clamp(OfFilm(') or
+     'if (!KODI::SETTINGS::PROFILES::ShownIn3D(video)) return 0; return std::clamp(OfFilm(' in hand,
+     'nothing of it outside 3D; the value of the profile of the video before that of the settings')
+need(0 <= steps.find('if (!take.lut) dvbridge_fine_centre(&fine);') <
+     steps.find('const int raised = take.lut || output == Output::SDR_IN_HDR ? BY_HAND::BrighterIn3D(video) : 0; '
+                'BY_HAND::RaiseFor3D(fine, raised);') <
+     steps.find('if (!dvbridge_fine_neutral(&fine) || !dvbridge_colour_neutral(&colour)'),
+     'the light of 3D goes over the fine adjustment, where Hades has the picture, and an SDR one inside HDR has it too')
 opened = body(vpv, 'void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,')
 need(re.search(r'm_profileRateFallback = false;\s+if\( m_fFrameRate > 120 \|\| m_fFrameRate < 5 \)\s+'
                r'\{.*?m_fFrameRate = 25;\s+m_profileRateFallback = true;\s+\}', opened, re.S) is not None,

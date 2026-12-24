@@ -64,6 +64,46 @@ static void Fine()
   Check(all && values > 1500, "every step of every slider is written and read back as it is (" + std::to_string(values) + ")");
 }
 
+static void In3D()
+{
+  // "Brighter in 3D": over what the display has, never past the limits of the adjustment
+  dvbridge_fine fine, centre;
+  dvbridge_fine_centre(&centre);
+  const auto raised = [](dvbridge_fine from, int percent)
+  {
+    RaiseFor3D(from, percent);
+    return from;
+  };
+  fine = raised(centre, 0);
+  Check(!std::memcmp(&fine, &centre, sizeof(fine)) && dvbridge_fine_neutral(&fine), "at 0 there is nothing to draw");
+  Check(raised(centre, 100).gamma == -0.5f && raised(centre, 50).gamma == -0.25f && raised(centre, 200).gamma == -0.5f &&
+            raised(centre, -10).gamma == 0.0f,
+        "a share of the gamma, from none to all of it");
+  fine = centre;
+  fine.gamma = 0.2f;
+  fine.gain[2] = -3.0f;
+  fine.black = 0.4f;
+  const dvbridge_fine both = raised(fine, 60);
+  Check(std::abs(both.gamma + 0.1f) < 1e-6f && both.gain[2] == -3.0f && both.black == 0.4f, "over the adjustment of the display, which stays");
+  fine.gamma = -0.4f;
+  Check(raised(fine, 60).gamma == -0.5f, "both together keep the limits");
+  // what it does to the light: a wall in the middle of the signal, black and the peak
+  const dvbridge_fine_signal sdr{false, 100.0, 2.4, {0.64, 0.33, 0.3, 0.6, 0.15, 0.06, 0.3127, 0.329}};
+  const dvbridge_fine all = raised(centre, 100);
+  double before = 0.0;
+  bool rises = true;
+  for (int i = 0; i <= 1000; ++i)
+  {
+    const double v = dvbridge_fine_at(&all, &sdr, 0, i / 1000.0);
+    rises = rises && v >= before && v >= i / 1000.0 - 1e-9;
+    before = v;
+  }
+  const double grey = std::pow(dvbridge_fine_at(&all, &sdr, 1, 0.5) / 0.5, 2.4);
+  Check(rises && dvbridge_fine_at(&all, &sdr, 0, 0.0) == 0.0 && std::abs(dvbridge_fine_at(&all, &sdr, 0, 1.0) - 1.0) < 1e-9 &&
+            grey > 1.38 && grey < 1.45,
+        "all of it: a grey in the middle has 40 % more light, and black and white stay where they are (" + std::to_string(grey) + ")");
+}
+
 static void OwnColours()
 {
   const std::string text = "0.68 0.32 0.265 0.69 0.15 0.06 0.3127 0.329";
@@ -283,6 +323,7 @@ int main()
 {
   Refused();
   Fine();
+  In3D();
   OwnColours();
   Drawing();
   Integers();

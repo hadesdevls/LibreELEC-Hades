@@ -1945,7 +1945,7 @@ pass_re() {
     gainmapheif_src) echo '^GAINMAPHEIF-SRC PASSED$' ;;
     deeprgb) echo '^DEEPRGB-TEST PASSED$' ;;
     deeprgb_gl) echo '^0 failed$' ;;
-    profilevideo) echo '^ALL PASSED: 105 of 105$' ;;
+    profilevideo) echo '^ALL PASSED: 131 of 131$' ;;
     profileundo) echo '^ALL PASSED: 22 of 22$' ;;
     profiles) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     profiles_src) echo '^PROFILES-SRC PASSED$' ;;
@@ -2206,9 +2206,9 @@ check_built() {
   elif [ "$t" = chosen_src ]; then
     v=$(rg_exact_checks "$L" 20 0 "CHOSEN-SRC PASSED")
   elif [ "$t" = profileeditor ]; then
-    v=$(rg_exact_checks "$L" 90 0 "ALL PASSED: 90 of 90")
+    v=$(rg_exact_checks "$L" 93 0 "ALL PASSED: 93 of 93")
   elif [ "$t" = filmfiles ]; then
-    v=$(rg_exact_checks "$L" 139 0 "FILM CHOICES PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 154 0 "FILM CHOICES PASSED (0 failed)")
   elif [ "$t" = libraryselection ]; then
     v=$(rg_exact_checks "$L" 52 0 "LIBRARY SELECTION PASSED (0 failed)")
   elif [ "$t" = picturelayers ]; then
@@ -2399,10 +2399,10 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 20 "$want" "CHOSEN-SRC FAILED ($want)" \
               "$H/profiles/chosen.tsv" "$name")
       elif [ "$t" = profileeditor ]; then
-        v=$(rg_exact_checks "$D/run.log" 90 "$want" "NOT ALL PASSED: $want of 90 failed" \
+        v=$(rg_exact_checks "$D/run.log" 93 "$want" "NOT ALL PASSED: $want of 93 failed" \
               "$H/profiles/editor.tsv" "$name")
       elif [ "$t" = filmfiles ]; then
-        v=$(rg_exact_checks "$D/run.log" 139 "$want" "FILM CHOICES FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 154 "$want" "FILM CHOICES FAILED ($want failed)" \
               "$H/profiles/filmfiles.tsv" "$name")
       elif [ "$t" = libraryselection ]; then
         v=$(rg_exact_checks "$D/run.log" 52 "$want" "LIBRARY SELECTION FAILED ($want failed)" \

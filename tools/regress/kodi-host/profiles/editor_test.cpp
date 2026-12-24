@@ -413,7 +413,7 @@ void TestEditor()
   Begin();
   Run({{"60570", 0}, {"First", 0}, {"keyboard", 1}});
   Need(store->text == Rule("Renamed") && store->writes == 1, "a confirmed rename is saved");
-  Run({{"60570", 0}, {"Renamed", 10}, {"confirm", 1}});
+  Run({{"60570", 0}, {"Renamed", 11}, {"confirm", 1}});
   Need(store->text.empty() && store->writes == 2, "a confirmed removal is saved");
   const std::deque<Answer> add{{"60570", 1}, {"60674", 0}, {"60675", 0}, {"60676", 0},
                                {"60584", 0}, {Settings()[0], 1}, {"keyboard", -1}};
@@ -469,7 +469,7 @@ void TestEditor()
     check({{"60570", 0}, {"First", -1}}, "do not reopen the previous list");
     check({{"60570", 0}, {"First", 0}, {"keyboard", -1}}, "close the previous editor");
     check({{"60570", 0}, {"First", 0}, {"keyboard", 1}}, "discard a rename");
-    check({{"60570", 0}, {"First", 10}, {"confirm", 1}}, "discard a removal");
+    check({{"60570", 0}, {"First", 11}, {"confirm", 1}}, "discard a removal");
     check({{"60570", 0}, {"First", 2}, {"60675", 3}}, "do not ask for an old peak range");
     check({{"60570", 0}, {"First", 2}, {"60675", 3}, {"number", 1}}, "discard numeric input");
     check(add, "do not create a rule with a suggested name");
@@ -557,16 +557,22 @@ void TestConditions()
   edit("a width out of the list opens on the typed one", Serialize(typed), 4, {{"65830", -1}}, 8, nothing);
   edit("the frame rate", rule, 6, {{"65832", 1}}, 6, [](Profile& p) { p.video.milliFps = 23976; });
   edit("the scan", rule, 7, {{"65833", 2}}, 1, [](Profile& p) { p.video.scan = Scan::INTERLACED; });
-  edit("the value of a setting", rule, 8, {{setting, 0}, {setting, 2}}, -1,
+  edit("a video shown in 3D", rule, 8, {{"66989", 2}}, 0, [](Profile& p) { p.video.views = Views::IN_3D; });
+  edit("a video shown in 2D", rule, 8, {{"66989", 1}}, 0, [](Profile& p) { p.video.views = Views::IN_2D; });
+  std::vector<Profile> stereo = *Parse(rule);
+  stereo.front().video.views = Views::IN_3D;
+  edit("in 2D or in 3D again, whichever", Serialize(stereo), 8, {{"66989", 0}}, 2,
+       [](Profile& p) { p.video.views = Views::UNSPECIFIED; });
+  edit("the value of a setting", rule, 9, {{setting, 0}, {setting, 2}}, -1,
        [](Profile& p) { p.sets.front().value = 2; });
-  edit("the only setting stays", rule, 8, {{setting, 1}}, -1, nothing);
+  edit("the only setting stays", rule, 9, {{setting, 1}}, -1, nothing);
   Need(notices == std::vector<std::string>{"60659"}, "and why it stays is said");
 
   std::vector<Profile> two = *Parse(rule);
   two.push_back(Parse(Rule("Second", 2))->front());
   Begin();
   store->text = Serialize(two);
-  Run({{"60570", 1}, {"Second", 10}});
+  Run({{"60570", 1}, {"Second", 11}});
   std::swap(two[0], two[1]);
   Need(store->text == Serialize(two) && store->writes == 1 && menus.at(2).front() == "60577 Second",
        "a rule moves up and stays open");
@@ -578,9 +584,9 @@ void TestConditions()
   two.push_back(Parse(Rule("Third", 2))->front());
   Begin();
   store->text = Serialize(two);
-  Run({{"60570", 2}, {"Third", 4}, {"65830", 3}, {"Third", 5}, {"65831", -1}, {"Third", 10}});
+  Run({{"60570", 2}, {"Third", 4}, {"65830", 3}, {"Third", 5}, {"65831", -1}, {"Third", 11}});
   Need(focused == Opened{{"60570", 0}, {"Third", 0}, {"65830", 0}, {"Third", 4}, {"65831", 0}, {"Third", 5},
-                         {"Third", 10}, {"60570", 1}},
+                         {"Third", 11}, {"60570", 1}},
        "a rule opens again on the row just used, changed or not, and the list on that rule");
 }
 

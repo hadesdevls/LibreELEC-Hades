@@ -347,17 +347,32 @@ static void Unmake(struct drawn* d)
 static const struct dvbridge_view WHOLE = {0, 0, (float)W, (float)H, 0, 0, W, H};
 static pl_opengl g_gl;
 
-static int Draw(struct dvbridge_renderer* r, const struct pl_frame* source, const struct dvbridge_plain* plain,
-                const struct dvbridge_hdr10_mapping* m, const struct dvbridge_lut_chain* chain, float* out)
+static int DrawAt(struct dvbridge_renderer* r, const struct pl_frame* source, const struct dvbridge_plain* plain,
+                  const struct dvbridge_hdr10_mapping* m, const struct dvbridge_lut_chain* chain, struct dvbridge_view view, float* out)
 {
   if (!dvbridge_render_hdr10_mapping(r, m))
     return 0;
   dvbridge_render_set_luts(r, chain);
-  if (!dvbridge_render_plain(r, source, plain, WHOLE, W, H))
+  if (!dvbridge_render_plain(r, source, plain, view, W, H))
     return 0;
   pl_tex tex = dvbridge_render_hdr10_texture(r);
   const GLuint t = tex ? pl_opengl_unwrap(g_gl->gpu, tex, NULL, NULL, NULL) : 0;
   return t && ReadFloats(t, out);
+}
+
+static int Draw(struct dvbridge_renderer* r, const struct pl_frame* source, const struct dvbridge_plain* plain,
+                const struct dvbridge_hdr10_mapping* m, const struct dvbridge_lut_chain* chain, float* out)
+{
+  return DrawAt(r, source, plain, m, chain, WHOLE, out);
+}
+
+// Whether a picture has at x1 what the other has at x2, w pixels of every line, to the bit
+static int SameAt(const float* a, size_t x1, const float* b, size_t x2, size_t w)
+{
+  for (size_t y = 0; y < H; ++y)
+    if (memcmp(a + (y * W + x1) * 4, b + (y * W + x2) * 4, w * 16))
+      return 0;
+  return 1;
 }
 
 static double Furthest(const struct dvbridge_lut_chain* chain, const float* off, const float* with)
@@ -930,6 +945,25 @@ int main(int argc, char** argv)
     dvbridge_render_set_lut_half(r, false);
     Check(ok && !Same(off, with) && Halves(again, off, with),
           "to compare: its left half with the film's colour alone, its right half with everything, to the bit");
+    // in 3D: the same piece of the film drawn in the place of each eye has everything that it has in 2D, and one eye what
+    // the other has; and to compare, each eye has its two halves
+    const struct dvbridge_view eyes[2] = {{0, 0, W / 2, (float)H, 0, 0, W / 2, H}, {0, 0, W / 2, (float)H, W / 2, 0, W / 2, H}};
+    float* eye = malloc(N * 16);
+    ok = eye && Draw(r, &b.frame, &g_routes[0].plain, &d.m, &film, off) && Draw(r, &b.frame, &g_routes[0].plain, &d.m, &d.chain, with);
+    int each = ok, halves = ok;
+    for (size_t e = 0; ok && e < 2; ++e)
+    {
+      const size_t at = e * W / 2;
+      ok = DrawAt(r, &b.frame, &g_routes[0].plain, &d.m, &d.chain, eyes[e], eye);
+      each = each && ok && SameAt(eye, at, with, 0, W / 2);
+      dvbridge_render_set_lut_half(r, true);
+      ok = ok && DrawAt(r, &b.frame, &g_routes[0].plain, &d.m, &d.chain, eyes[e], eye);
+      dvbridge_render_set_lut_half(r, false);
+      halves = halves && ok && SameAt(eye, at, off, 0, W / 4) && SameAt(eye, at + W / 4, with, W / 4, W / 4);
+    }
+    free(eye);
+    Check(ok && each && !SameAt(off, 0, with, 0, W / 2), "in 3D each eye has the same steps as the picture in 2D, to the bit");
+    Check(ok && halves, "... and to compare, each eye has its own two halves");
     // one value after another of the same signal: the picture of the last one, to the bit (nothing of the others stays)
     struct values other = all;
     Value(&other, "saturation", "-40");

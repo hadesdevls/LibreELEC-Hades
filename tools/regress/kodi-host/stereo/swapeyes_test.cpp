@@ -515,9 +515,26 @@ void Inverted()
 }
 } // namespace
 
+// (3.0) whether a 3D video that starts is going to be shown in 3D, before its mode is set
+void Starts()
+{
+  using KODI::GUILIB::STEREO_OUTPUT::StartsIn3D;
+  check(StartsIn3D(M::OFF, 1, M::AUTO, true) && StartsIn3D(M::OFF, 1, M::SPLIT_VERTICAL, false),
+        "the preferred mode, set by itself");
+  check(!StartsIn3D(M::OFF, 1, M::MONO, true) && !StartsIn3D(M::OFF, 2, M::AUTO, true), "in 2D by the settings");
+  check(!StartsIn3D(M::OFF, 0, M::AUTO, true) && !StartsIn3D(M::OFF, 100, M::AUTO, true),
+        "not known until the user answers, nor where nothing is changed");
+  check(StartsIn3D(M::SPLIT_VERTICAL, 0, M::AUTO, true) && StartsIn3D(M::SPLIT_HORIZONTAL, 100, M::AUTO, true),
+        "the mode that there is, while it is asked");
+  check(StartsIn3D(M::SPLIT_VERTICAL, 2, M::MONO, false) && !StartsIn3D(M::MONO, 1, M::AUTO, false),
+        "3D that stays from one video to the next is as it was");
+  check(!StartsIn3D(M::SPLIT_VERTICAL, 2, M::AUTO, true), "3D of the video before ends with it");
+}
+
 int main()
 {
   Places();
+  Starts();
   Frames();
   Action();
   HeldPicture();
