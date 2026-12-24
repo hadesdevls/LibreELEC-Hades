@@ -46,13 +46,18 @@ class Said:
             elif head == 'TOLD':
                 key, _, value = rest.partition('=')
                 if key == 'power':
-                    self.told.append({'items': {}, 'refused': [], 'last': ''})
+                    self.told.append({'items': {}, 'refused': [], 'last': '', 'wanted': {}, 'lately': [], 'shown': {}})
                 self.told[-1][key] = value
             elif head == 'ITEM':
                 key, _, value = rest.partition(' ')
                 self.told[-1]['items'][key] = value
             elif head == 'REFUSED':
                 self.told[-1]['refused'].append(rest)
+            elif head in ('WANTED', 'SHOWN'):
+                key, _, value = rest.partition(' ')
+                self.told[-1][head.lower()][key] = value
+            elif head == 'LATELY':
+                self.told[-1]['lately'].append(rest)
             elif head == 'LAST':
                 self.told[-1]['last'] = rest
 
@@ -213,6 +218,36 @@ def scenario_9():
     check(a.told[0]['lens'] == '1' and a.told[1]['lens'] == '0', 'and it is told')
 
 
+def scenario_14():
+    # what a row of the TV shows: what was asked for, at once; what became of each; and what it has where it was not taken
+    s = JvcOfManual(model='B8A2', refuse=('PMPR26',))
+    a = panel('jvc', s.port, 'look=1', 'run=20', 'told', 'set=gamma:08', 'set=profile:26', 'set=laser:0078', 'told', 'run=9', 'told',
+              *['set=gamma:0%d' % (n % 2 + 8) for n in range(10)], 'run=8', 'memory=1', 'run=2', *(['set=gamma:08', 'run=1', 'set=gamma:09', 'run=1'] * 4), 'told')
+    s.stop()
+    before, asked, done, many = a.told
+    check(before['wanted'] == {} and before['shown'] == {'gamma': '15', 'profile': '24', 'laser': '00A0'} and before['lately'] == [],
+          'nothing asked: what the projector says (%s)' % before['shown'])
+    check(asked['wanted'] == {'gamma': '08', 'profile': '26', 'laser': '0078'} == asked['shown'] and asked['items']['gamma'] == '15',
+          'asked: it is shown at once, and what the projector says is still that (%s)' % asked['shown'])
+    check(done['wanted'] == {} and done['shown'] == {'gamma': '08', 'profile': '24', 'laser': '0078'},
+          'done: what it has; the one that it did not take, as it was (%s)' % done['shown'])
+    check(done['lately'] == ['1 gamma done', '2 profile refused', '3 laser done'], 'what became of each, in their order (%s)' % done['lately'])
+    check(len(many['lately']) == 8 and many['lately'][-1] == '%s gamma done' % many['last'].split()[0] and many['shown']['gamma'] == '09',
+          'the last eight of them (%s)' % many['lately'])
+    # (and it stops answering while one waits: that one is not shown as if the projector had it)
+    a = panel('jvc', free_port(), 'look=1', 'for=1', 'set=mode:01', 'told', 'for=1', 'told')
+    check(a.told[0]['wanted'] == {'mode': '01'} and a.told[1]['wanted'] == {} and a.told[1]['lately'] == ['1 mode no answer'],
+          'one that does not answer: what was asked is not left in sight (%s, %s)' % (a.told[0]['wanted'], a.told[1]))
+
+
+def scenario_15():
+    # a button that is held: the lens stops when it is released
+    s = JvcOfManual(model='B8A2')
+    a = panel('jvc', s.port, 'look=1', 'run=20', 'unlock=1', *['lens=up'] * 30, 'lens=down', *['lens=up'] * 5, 'run=5')
+    s.stop()
+    check(set(a.puts) == {'waits'} and ops(s) == ['IN1U', 'IN1U', 'IN1D'], 'no more than two steps to a side wait (%s)' % ops(s))
+
+
 def scenario_16():
     # whoever answers at that address chooses what it says: it is kept, shown and written all the same
     s = JvcOfManual(model='B8A2', says={'MD': projector_sims.NASTY})
@@ -306,7 +341,7 @@ def scenario_13():
     s = JvcOfManual(model='B8A2', refuse=('PMPR26',), silent=('PMDC',))
     once_all_is_read(s, lambda: s.state.update(PMGT='09', PMLA='0011'))
     a = panel('jvc', s.port, 'look=1', 'for=12', 'skip=100', 'run=8', 'skip=100', 'run=8', 'set=profile:26', 'run=6', 'set=gamma:08', 'for=3',
-              'unlock=1', 'lens=up', 'lens=up', 'lens=up', 'for=3', 'set=laser:0078', 'run=3', 'set=laser:0079', 'run=3', 'set=laser:007A', 'for=3',
+              'unlock=1', 'lens=up', 'lens=up', 'run=1', 'lens=up', 'for=3', 'set=laser:0078', 'run=3', 'set=laser:0079', 'run=3', 'set=laser:007A', 'for=3',
               'skip=100', 'run=8')
     s.stop()
     d = a.diary

@@ -4235,6 +4235,18 @@ MUTANTS = [
     m('projector-diary-a-line-each', PRN, [('  if (m_run && m_run->outcome == outcome && SameThing(m_run->ask, ask))', '  if (false)')],
       {'projector_panel': 2}),
     m('projector-change-said-as-a-question', PRL, [('  m_saying = Line::CHANGE;\n', '')], {'projector_link': 3}),
+    # (3.0) what the rows of the TV follow
+    m('projector-shows-what-it-had-before', PRN, [('  if (const auto asked = wanted.find(item); asked != wanted.end())\n    return asked->second;\n', '')],
+      {'projector_panel': 2}),
+    m('projector-asked-for-ever', PRN, [('    m_told.wanted.erase(ask.item);\n', '    ;\n')], {'projector_panel': 3}),
+    m('projector-shows-what-nobody-took', PRN,
+      [('    const Ask ask = std::move(m_asked.front());\n    m_asked.pop_front();\n    Say(ask, Outcome::SILENT, now);\n',
+        '    Say(m_asked.front(), Outcome::SILENT, now);\n    m_asked.pop_front();\n')], {'projector_panel': 1}),
+    m('projector-only-the-last-one-said-before', PRN, [('  if (m_told.lately.size() > MOST_LATELY)', '  if (m_told.lately.size() > 1)')], {'projector_panel': 3}),
+    m('projector-lens-goes-on-after-the-button', PRN, [('{ return a.what == Ask::What::LENS && a.number == ask.number; }) >= MOST_STEPS)', '{ return a.what == Ask::What::LENS && a.number == ask.number; }) >= 99)')],
+      {'projector_panel': 2}),
+    m('projector-aperture-among-the-rest', PRO, [('    case Item::APERTURE:\n    case Item::BLACK:\n    case Item::CLEAR_BLACK:\n      return Part::LIGHT;', '    case Item::BLACK:\n    case Item::CLEAR_BLACK:\n      return Part::LIGHT;')],
+      {'projector_commands': 2}),
     # (3.0) what somebody who answers in the place of a projector says: a model, a name, a value and a reason
     m('projector-model-as-it-comes-before', PRL, [('    model = NameSaid(std::string_view(value).substr(at), MOST_MODEL);\n', '    model = value.substr(at);\n'),
                                                   ('    model = NameSaid(answer, MOST_MODEL);\n', '    model = answer;\n')],

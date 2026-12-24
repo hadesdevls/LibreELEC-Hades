@@ -48,6 +48,13 @@ void Tell(const CPanel::Told& told)
       std::printf("ITEM %s %s\n", ITEM_IDS[i], told.items[i].value.c_str());
   for (const auto& [item, value] : told.refused)
     std::printf("REFUSED %s %s\n", IdOf(item), value.c_str());
+  for (const auto& [item, value] : told.wanted)
+    std::printf("WANTED %s %s\n", IdOf(item), value.c_str());
+  for (const CPanel::Done& done : told.lately)
+    std::printf("LATELY %u %s %s\n", done.number, done.ask.what == Ask::What::SET ? IdOf(done.ask.item) : "-", Name(done.outcome));
+  // (what the rows of the TV show)
+  for (const Item item : {Item::GAMMA, Item::PROFILE, Item::LASER})
+    std::printf("SHOWN %s %s\n", IdOf(item), told.ValueOf(item).c_str());
   if (told.number)
     std::printf("LAST %u %s\n", told.number, Name(told.outcome));
 }
