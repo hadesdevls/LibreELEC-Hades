@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 08:21:34 +0000
+Subject: [PATCH] [Hades][Video] Scope a temporary picture choice to playback
+
+Allow a reversible comparison only when both choices can be read
+again for the next picture. Wait for a newer published sample before
+offering the temporary choice for local confirmation.
+
+Keep the current TV choice authoritative across changes of viewer,
+movie, display or rules. Never extend a grant by polling the picture.
+Keep persistence and transport outside this decision.
+---
+ xbmc/utils/CMakeLists.txt         |   2 +
+ xbmc/utils/PlayerInfoComparison.h | 290 ++++++++++++++++++++++++++++++
+ 2 files changed, 292 insertions(+)
+ create mode 100644 xbmc/utils/PlayerInfoComparison.h
+
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index 2f943872dcf0fd052f32da4e3cedede8adb10945..b4d687f67d8803955f14f8f5c27aaa2e3ee61f59 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -173,6 +173,8 @@ set(HEADERS ActorProtocol.h
+             POUtils.h
+             PlaybackMode.h
+             PlaybackSummary.h
++            PlayerInfoComparison.h
++            PlayerInfoPicture.h
+             PlayerInfoPublishing.h
+             PlayerUtils.h
+             ProductName.h
+diff --git a/xbmc/utils/PlayerInfoComparison.h b/xbmc/utils/PlayerInfoComparison.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ec835e90abca203e5247e99e06931aea0bd6e8d
+--- /dev/null
++++ b/xbmc/utils/PlayerInfoComparison.h
+@@ -0,0 +1,290 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "utils/PlayerInfoPicture.h"
++#include "utils/PlayerInfoPublishing.h"
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string_view>
++#include <utility>
++
++namespace KODI::UTILS::PLAYERINFO
++{
++//! One reversible comparison on the TV owner thread. Never write to the
++//! movie or folder while previewing. Resolving without a live preview always
++//! gives the TV's current choice, even if it changed during the comparison.
++class CProfileComparison
++{
++public:
++  using Choice = std::shared_ptr<const SETTINGS::PROFILES::Decision>;
++
++  //! One local grant per viewer and authorization to compare. Discard it on
++  //! disconnect, suspend or revocation. The shared Home reader is not a grant.
++  struct Grant
++  {
++    uint64_t started{}; //!< acceptance on the TV, including time before comparing
++    uint64_t lastUse{}; //!< latest interaction at the time authorization is given
++    uint64_t previous{}; //!< detail revision before the TV authorized this comparison
++  };
++
++  //! All fields come from the TV. Increment the corresponding generation even
++  //! for another opening of the same movie, output or identically named rule.
++  struct Context
++  {
++    uint64_t account{};
++    uint64_t movie{};
++    uint64_t display{};
++    uint64_t rules{};
++    bool operator==(const Context&) const = default;
++  };
++
++  struct Reading
++  {
++    std::weak_ptr<const Grant> permission;
++    std::weak_ptr<const ScopedRequest> reader;
++    Context context;
++    Choice current; //!< the underlying TV decision, never the temporary one
++    Choice shown; //!< decision associated with this completed detail sample
++    std::string_view signal;
++    PictureProcessing processing;
++    uint64_t sample{};
++    uint64_t revision{};
++    uint64_t stamp{}; //!< TV monotonic milliseconds of publication
++    bool settled{};
++  };
++
++  enum class Availability
++  {
++    UNAVAILABLE,
++    RESTART,
++    LIVE
++  };
++
++  //! Only numeric slots and flags accompany PictureDetails to the viewer.
++  //! The action revision is independent of subsequent detail publications.
++  struct View
++  {
++    uint64_t action{};
++    int original{};
++    int alternate{};
++    bool inherited{}; //!< A is the folder choice
++    bool preview{};
++    bool pending{};
++    bool warn{};
++  };
++
++  //! The TV supplies the alternative resolved by Decide with the same rules,
++  //! movie and settings as the original. No setting, name or path is an action.
++  static Availability CanCompare(const Reading& r, const Choice& other)
++  {
++    const auto& first = r.current;
++    if (!first || !other || first != r.shown || !first->on || !other->on ||
++        first->count != other->count || first->count > SETTINGS::PROFILES::MAX_PROFILES ||
++        first->profile < -1 || first->profile >= static_cast<int>(first->count) ||
++        !other->forced || other->byFolder || other->profile < 0 ||
++        other->profile >= static_cast<int>(other->count) || other->profile == first->profile ||
++        other->applied.empty() || !first->notApplied.empty() || !other->notApplied.empty())
++      return Availability::UNAVAILABLE;
++    if (r.signal != "dv" || (r.processing.transport != 1 && r.processing.transport != 2))
++      return Availability::UNAVAILABLE;
++    if (!Live(r) || !Reread(*first) || !Reread(*other))
++      return Availability::RESTART;
++    return Availability::LIVE;
++  }
++
++  CProfileComparison(const Reading& r, Choice other, uint64_t now)
++    : m_permission(r.permission),
++      m_reader(r.reader),
++      m_context(r.context),
++      m_original(r.current),
++      m_other(std::move(other))
++  {
++    if (const auto grant = m_permission.lock())
++    {
++      m_begin = grant->started;
++      m_lastUse = grant->lastUse;
++    }
++    if (CanCompare(r, m_other) != Availability::LIVE || !Check(r, now))
++      End();
++  }
++
++  CProfileComparison(const CProfileComparison&) = delete;
++  CProfileComparison& operator=(const CProfileComparison&) = delete;
++
++  //! Use this decision at the next picture. Do not report a request as shown
++  //! until a later coherent sample has actually used that decision.
++  Choice Resolve(const Reading& r, uint64_t now)
++  {
++    return Check(r, now) && m_preview ? m_other : r.current;
++  }
++
++  std::optional<View> Read(const Reading& r, uint64_t now)
++  {
++    if (!Check(r, now) || m_waiting)
++      return std::nullopt;
++    const bool warn = m_preview && (now - m_lastUse >= IDLE - WARNING ||
++                                    now - m_begin >= LIMIT - WARNING);
++    return View{m_action,  m_original->profile + 1, m_other->profile + 1, m_original->byFolder,
++                m_preview, m_pending,               warn};
++  }
++
++  enum class Action
++  {
++    PREVIEW,
++    RESTORE,
++    PROPOSE
++  };
++
++  //! Return the next ticket, or zero on refusal. Keep the ticket for Restore
++  //! while waiting for the first picture showing a requested change.
++  uint64_t Request(const Reading& r, uint64_t now, uint64_t action, Action what)
++  {
++    if (!Check(r, now) || m_action != action)
++      return 0;
++    if (what == Action::PROPOSE)
++    {
++      if (!m_preview || m_pending || m_waiting)
++        return 0;
++      m_pending = true;
++    }
++    else
++    {
++      // Allow cancellation even before the first preview frame.
++      if (what == Action::PREVIEW)
++      {
++        if (m_preview || m_waiting)
++          return 0;
++      }
++      else if (what != Action::RESTORE || !m_preview)
++        return 0;
++      m_pending = false;
++      m_preview = what == Action::PREVIEW;
++      m_change = r.revision;
++      m_changedAt = now;
++      m_waiting = true;
++    }
++    m_action = NextAction();
++    m_lastUse = now;
++    return m_action;
++  }
++
++  //! A separate local TV confirmation is required. Return the very decision
++  //! the viewer proposed, once. No persistence or transport belongs here.
++  Choice AcceptOnTV(const Reading& r, uint64_t now, uint64_t action)
++  {
++    if (!Check(r, now) || m_action != action || !m_pending || m_waiting)
++      return {};
++    auto accepted = m_other;
++    End();
++    return accepted;
++  }
++
++  void End()
++  {
++    m_other.reset();
++    m_original.reset();
++    m_seen.reset();
++    m_preview = m_pending = m_waiting = false;
++  }
++
++private:
++  static constexpr uint64_t IDLE = 600000;
++  static constexpr uint64_t LIMIT = 14400000;
++  static constexpr uint64_t WARNING = 30000;
++  static constexpr uint64_t FRESH = 1500;
++
++  // A delayed action from a previous comparison must not match the next one.
++  static uint64_t NextAction()
++  {
++    static std::atomic<uint64_t> serial{0};
++    return serial.fetch_add(1, std::memory_order_relaxed) + 1;
++  }
++
++  static bool Live(const Reading& r)
++  {
++    return r.signal == "dv" && r.processing.transport == 1 && r.processing.mapping == 64573 &&
++           r.processing.curve == 0;
++  }
++
++  static bool Reread(const SETTINGS::PROFILES::Decision& decision)
++  {
++    // DVProfileReread, including DVBrighterShape and DVContentMappingRead.
++    // Check both directions. A preview must also be safe to roll back live.
++    for (const auto& value : decision.applied)
++    {
++      const auto& id = value.setting;
++      if (id != "videoscreen.hadesdvcm40" && id != "videoscreen.hadesdvnotrims" &&
++          id != "videoscreen.hadesdvblacklift" && id != "videoscreen.hadesdvbrighter" &&
++          id != "videoscreen.hadesdvbrighterstart" && id != "videoscreen.hadesdvbrighteramount")
++        return false;
++    }
++    return true;
++  }
++
++  bool Check(const Reading& r, uint64_t now)
++  {
++    if (!m_other)
++      return false;
++    const auto permission = m_permission.lock();
++    const auto reader = m_reader.lock();
++    if (!permission || permission != r.permission.lock() || !reader || !reader->valid ||
++        reader != r.reader.lock() || !r.context.account || !r.context.movie || !r.context.display ||
++        !r.context.rules || m_context != r.context || m_original != r.current || !Live(r) ||
++        !r.settled || !r.sample || r.sample != r.revision || r.revision < m_revision ||
++        r.revision <= permission->previous || now < m_now ||
++        (r.revision == m_revision && (r.stamp != m_stamp || r.shown != m_seen)) ||
++        (r.shown != m_original && r.shown != m_other) || r.stamp < m_stamp ||
++        r.stamp < m_begin || r.stamp > now || now - r.stamp >= FRESH ||
++        (m_waiting && now - m_changedAt >= FRESH) || m_lastUse < m_begin || m_lastUse > now ||
++        now - m_lastUse >= IDLE || now - m_begin >= LIMIT)
++    {
++      End();
++      return false;
++    }
++    const auto& expected = m_preview ? m_other : m_original;
++    if (m_waiting)
++    {
++      if (r.revision > m_change && r.stamp >= m_changedAt && r.shown == expected)
++        m_waiting = false;
++    }
++    else if (r.shown != expected)
++    {
++      End();
++      return false;
++    }
++    m_now = now;
++    m_stamp = r.stamp;
++    m_seen = r.shown;
++    m_revision = r.revision;
++    return true;
++  }
++
++  std::weak_ptr<const Grant> m_permission;
++  std::weak_ptr<const ScopedRequest> m_reader;
++  Context m_context;
++  Choice m_original;
++  Choice m_other;
++  Choice m_seen;
++  uint64_t m_begin{};
++  uint64_t m_lastUse{};
++  uint64_t m_now{};
++  uint64_t m_stamp{};
++  uint64_t m_revision{};
++  uint64_t m_change{};
++  uint64_t m_changedAt{};
++  uint64_t m_action{NextAction()};
++  bool m_waiting{};
++  bool m_preview{};
++  bool m_pending{};
++};
++} // namespace KODI::UTILS::PLAYERINFO
