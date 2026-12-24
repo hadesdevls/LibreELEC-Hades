@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 8 Dec 2026 17:33:16 +0000
+Subject: [PATCH] [Bluray] Take HDR10 from mastering display metadata only, as
+ for a file
+
+A playlist's video stream that is neither PQ nor HLG took HDR10 from a
+content light level SEI message alone, as the parser counted it as HDR10
+metadata with a mastering display colour volume. The scan of the same
+stream in a file gives it no HDR type:
+CDVDDemuxFFmpeg::DetermineHdrType() takes HDR10 from the mastering
+display metadata only. The parser now takes only that message. A PQ
+stream is HDR10 by its transfer function as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit f39798d3475bc062e5ff24107b9712997a28609e)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/filesystem/bluray/M2TSParser.cpp   |  4 +-
+ xbmc/filesystem/bluray/M2TSParser.h     |  2 +-
+ xbmc/filesystem/test/TestM2TSParser.cpp | 53 ++++++++++++++++++++++---
+ 3 files changed, 51 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/filesystem/bluray/M2TSParser.cpp b/xbmc/filesystem/bluray/M2TSParser.cpp
+index d212183c9f61f58332ed83387977449cc201b0cd..4519a1d83e754d6e7e389e718991da698eea7778 100644
+--- a/xbmc/filesystem/bluray/M2TSParser.cpp
++++ b/xbmc/filesystem/bluray/M2TSParser.cpp
+@@ -190,7 +190,6 @@ inline constexpr std::array ASPECT_RATIOS{
+ constexpr unsigned int SEI_PAYLOAD_REGISTERED_ITU_T_T35 = 4;
+ constexpr unsigned int SEI_PAYLOAD_UNREGISTERED = 5;
+ constexpr unsigned int SEI_PAYLOAD_MASTERING_DISPLAY_COLOUR_VOLUME = 137;
+-constexpr unsigned int SEI_PAYLOAD_CONTENT_LIGHT_LEVEL_INFO = 144;
+ 
+ inline constexpr std::array DOLBY_VISION_PROFILE_7_UUID = {
+     std::byte{0x17}, std::byte{0xFC}, std::byte{0x11}, std::byte{0xB4},
+@@ -1741,8 +1740,9 @@ bool ParseSEI(const std::span<std::byte>& buffer, bool prefixSei, TSVideoStreamI
+     // Check for HDR SEI messages
+     switch (payloadType)
+     {
++      // Not a content light level alone, which the scan of the same stream in a file takes for no
++      // HDR type
+       case SEI_PAYLOAD_MASTERING_DISPLAY_COLOUR_VOLUME:
+-      case SEI_PAYLOAD_CONTENT_LIGHT_LEVEL_INFO:
+       {
+         streamInfo->hdr10 = true;
+         break;
+diff --git a/xbmc/filesystem/bluray/M2TSParser.h b/xbmc/filesystem/bluray/M2TSParser.h
+index 9dc452cb21ff92bcf806446a60461205d3b543e2..35a914596be5477d9f8162c7d72bd7ca62907ba6 100644
+--- a/xbmc/filesystem/bluray/M2TSParser.h
++++ b/xbmc/filesystem/bluray/M2TSParser.h
+@@ -80,7 +80,7 @@ struct TSVideoStreamInfo : TSStreamInfo
+   unsigned int transferCharacteristics{TRANSFER_UNSPECIFIED};
+   bool is3d{false};
+ 
+-  bool hdr10{false}; // A mastering display colour volume or content light level SEI
++  bool hdr10{false}; // A mastering display colour volume SEI
+   bool hdr10Plus{false};
+   bool dolbyVision{false};
+   bool isEnhancementLayer{false};
+diff --git a/xbmc/filesystem/test/TestM2TSParser.cpp b/xbmc/filesystem/test/TestM2TSParser.cpp
+index a182a898db14d854e1fd745e7594652a66abb353..b4b1903a47b75fe8f04831e4f81852d75458e003 100644
+--- a/xbmc/filesystem/test/TestM2TSParser.cpp
++++ b/xbmc/filesystem/test/TestM2TSParser.cpp
+@@ -614,7 +614,8 @@ const std::vector<uint8_t> HDR10PLUS_T35 = {
+ };
+ // clang-format on
+ 
+-// SEI messages: an ITU-T T.35 one, and mastering display colour volume (type 137) of 24 bytes
++// SEI messages: an ITU-T T.35 one, mastering display colour volume (type 137) of 24 bytes, and
++// content light level (type 144) of 4 bytes
+ std::vector<uint8_t> T35Message(const std::vector<uint8_t>& t35)
+ {
+   std::vector<uint8_t> message{0x04, static_cast<uint8_t>(t35.size())};
+@@ -627,18 +628,28 @@ std::vector<uint8_t> MasteringDisplayMessage()
+   message.insert(message.end(), 24, 0x10);
+   return message;
+ }
++std::vector<uint8_t> ContentLightLevelMessage()
++{
++  return {0x90, 0x04, 0x03, 0xE8, 0x01, 0x90};
++}
+ 
+-// Whether the parser takes an HEVC clip of one SEI unit of these messages for HDR10+
+-bool IsHdr10Plus(const std::vector<uint8_t>& header,
+-                 const std::vector<std::vector<uint8_t>>& messages)
++// An HEVC SEI unit of these messages
++std::vector<uint8_t> SeiUnit(const std::vector<uint8_t>& header,
++                             const std::vector<std::vector<uint8_t>>& messages)
+ {
+   std::vector<uint8_t> rbsp;
+   for (const auto& message : messages)
+     rbsp.insert(rbsp.end(), message.begin(), message.end());
+   rbsp.push_back(0x80);
++  return MakeNal(header, rbsp);
++}
+ 
++// Whether the parser takes an HEVC clip of one SEI unit of these messages for HDR10+
++bool IsHdr10Plus(const std::vector<uint8_t>& header,
++                 const std::vector<std::vector<uint8_t>>& messages)
++{
+   CClipBuilder clip({{ENCODING_TYPE::VIDEO_HEVC, VIDEO_PID}});
+-  clip.AddPES(VIDEO_PID, MakeNal(header, rbsp));
++  clip.AddPES(VIDEO_PID, SeiUnit(header, messages));
+ 
+   StreamMap streams;
+   EXPECT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
+@@ -677,6 +688,38 @@ TEST(TestM2TSParser, Hdr10PlusIsTakenAsFromAFile)
+   EXPECT_FALSE(IsHdr10Plus(PREFIX_SEI, {T35Message(t35)}));
+ }
+ 
++namespace
++{
++// The details the parser reads from a clip of one PES of these NAL units
++TSVideoStreamInfo VideoOf(ENCODING_TYPE type, const std::vector<std::vector<uint8_t>>& nals)
++{
++  std::vector<uint8_t> pes;
++  for (const auto& nal : nals)
++    pes.insert(pes.end(), nal.begin(), nal.end());
++
++  CClipBuilder clip({{type, VIDEO_PID}});
++  clip.AddPES(VIDEO_PID, pes);
++
++  StreamMap streams;
++  EXPECT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
++  const auto* video{GetVideo(streams, VIDEO_PID)};
++  EXPECT_NE(video, nullptr);
++  return video ? *video : TSVideoStreamInfo{};
++}
++} // namespace
++
++TEST(TestM2TSParser, Hdr10MetadataIsAMasteringDisplayColourVolume)
++{
++  const auto isHdr10 = [](const std::vector<std::vector<uint8_t>>& messages)
++  { return VideoOf(ENCODING_TYPE::VIDEO_HEVC, {SeiUnit(PREFIX_SEI, messages)}).hdr10; };
++
++  // As the scan of the same stream in a file takes it (CDVDDemuxFFmpeg::DetermineHdrType): from a
++  // mastering display colour volume, at any position, not from a content light level alone
++  EXPECT_TRUE(isHdr10({MasteringDisplayMessage()}));
++  EXPECT_TRUE(isHdr10({ContentLightLevelMessage(), MasteringDisplayMessage()}));
++  EXPECT_FALSE(isHdr10({ContentLightLevelMessage()}));
++}
++
+ namespace
+ {
+ // A VUI of a 1:1 sample aspect ratio, with these colour primaries, transfer function and matrix,
