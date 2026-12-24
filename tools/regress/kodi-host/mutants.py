@@ -1731,9 +1731,9 @@ MUTANTS = [
       {'picture_defaults': 2}),
     # ---- the pictures left out before the first one of a video is shown (StartSkips.h, 1.2.3)
     m('startskips-counted-as-skipped', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
-      [('        if (!m_startSkips.Skipped())\n          m_QueueSkip++;', '        m_QueueSkip++;')], {'start_skips': 2}),
+      [('        if (!m_startSkips.Skipped())\n          m_QueueSkip++;', '        m_QueueSkip++;')], {'start_skips': 286}),
     m('startskips-never-shown', 'xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h',
-      [('    m_shown = true;\n    if (m_skipped == 0)', '    if (m_skipped == 0)')], {'start_skips': 5}),
+      [('    m_shown = true;\n    if (m_skipped == 0)', '    if (m_skipped == 0)')], {'start_skips': 225}),
     # ---- where a correction of the sync of a passthrough stream lands (ActiveAESyncLanding.h, 1.2.3; within a
     # millisecond either way since av3: behind, packets left out until it is not, and a pause for what that left ahead)
     m('synclanding-30-ms-again', AE, [('    return AE::SYNC::RawLanded(e, scale);', '    return fabs(e) < 30 * scale;')],
