@@ -1,0 +1,897 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:37:19 +0000
+Subject: [PATCH] [Hades][Projector] Say what each projector takes, by its
+ maker
+
+A table of what a projector has besides its lens and its picture modes:
+light, laser by number, dynamic control, aperture, gamma, colour, HDR
+level, e-shift, latency, mask, lens lock, power, hours and the signal
+that it says it receives. Each row has its command, its values and the
+models that it is for.
+
+Every one was read in a document of the maker, which is named beside it
+with its page: the four of JVC for the models of 2015, 2018, 2024 and
+2025, and the ESC/VP21 guide of Epson. A model that is in none of them
+gets only what all of them have. What is in no document is left out.
+
+A talk that got no answer, or not a whole one, is closed, so that what
+comes late is not taken for the answer to the next question.
+---
+ xbmc/network/CMakeLists.txt      |   1 +
+ xbmc/network/ProjectorCommands.h | 665 +++++++++++++++++++++++++++++++
+ xbmc/network/ProjectorLink.cpp   |  86 +++-
+ xbmc/network/ProjectorLink.h     |  24 +-
+ 4 files changed, 771 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/network/ProjectorCommands.h
+
+diff --git a/xbmc/network/CMakeLists.txt b/xbmc/network/CMakeLists.txt
+index 9bc0e4e8690d42d06b5c5a688249256146f0d839..e94cf02167a8e06e9c081dcca95fee0539b7dbac 100644
+--- a/xbmc/network/CMakeLists.txt
++++ b/xbmc/network/CMakeLists.txt
+@@ -25,6 +25,7 @@ set(HEADERS DNSNameCache.h
+             Network.h
+             NetworkFileItemClassify.h
+             NetworkServices.h
++            ProjectorCommands.h
+             ProjectorControl.h
+             ProjectorFeed.h
+             ProjectorLink.h
+diff --git a/xbmc/network/ProjectorCommands.h b/xbmc/network/ProjectorCommands.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..91cedea0327862ec2dd4ce2554611b89a26f1358
+--- /dev/null
++++ b/xbmc/network/ProjectorCommands.h
+@@ -0,0 +1,665 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file
++ * \brief Hades: what a projector has besides its power, its picture mode and its lens memories: the light, the
++ *        aperture, the gamma, the hours of its light, the signal that it says it receives. No Kodi in it: the tests
++ *        build it as it is.
++ *
++ * Every command here is in a document that its manufacturer publishes, read on 22 Dec 2026; what is not in one is not
++ * here. Each row names the document by its letter, the page and the table:
++ *
++ *  [A] JVC, External Control Command Communication Specification, X550R/X5000/RS400, X750R/X7000/RS500 and
++ *      X950R/X9000/RS600 (2015), Ver. 1.0, 11 Dec 2015, document PJ06030001B.
++ *      support.jvc.com/consumer/support/documents/2015model_JVC_External_Control_Command_spec_v1_0.pdf
++ *      SHA-256 84c6d273d1394d4c6b35cde604b80a281545edd35bf7b38cebdaa1a9c2c6cb8a
++ *  [B] JVC, External Command Communication Specification, RS3000/NX9/NX11/V9R, RS2000/NX7/N8/V7 and
++ *      RS1000/NX5/N5/N6/V5 (2018), Ver. 1.2, 9 Oct 2018, document PJ09020002B.
++ *      www.us.jvc.com/projectors/pdf/2018_ILA-FPJ_Ext_Command_List_v1.2.pdf
++ *      SHA-256 8aae2241f5b2f9eac043aafdf744087283525564f0b934f26ac2e7373017148d
++ *  [C] JVC, the same, NZ700/RS2200/N899/N888/N800/Z7 and NZ500/RS1200/N799/N788/N700/Z5 (2024), Ver. 1.0,
++ *      6 Nov 2024, document PJ14020001B, linked from uk.jvc.com/projectors/4k/DLA-NZ700BE/
++ *      SHA-256 950a8379536c9984f90d9fdec0c2223ff3387c3f7ad7dab901dba41f8cd6940b
++ *  [D] JVC, the same, RS4200/NZ900/N1188/V900R and RS3200/NZ800/N988/V800R, Ver. 2.0, 8 Oct 2025, document
++ *      PJ14010001B, linked from uk.jvc.com/projectors/4k/DLA-NZ800BE/
++ *      SHA-256 cc2f96a5131290da0c512647a89c2309665158adabed38e6a94fb7f70efbd5f6
++ *  [E] Epson, ESC/VP21 Command User's Guide for Business Projectors, revision P, 28 Jan 2011: only what it gives
++ *      for all the models. files.support.epson.com/pdf/pl600p/pl600pcm.pdf
++ *      SHA-256 e9c6a4fb8f4eee209d2aa55ebb09d5d6e34a39083140cf80451810133dd59c50
++ *
++ * JVC's lists of commands are Table 4-18 of [A] (pages 25 to 28), [B] (25 to 28) and [D] (26 to 29), and Table 3-18 of
++ * [C] (24 to 26). In all four a number is four hexadecimal digits, with a sign (3.6.1); a command that the projector
++ * does not have, a value that it does not take, or any of them while it is not on, gets no answer at all (3.8, and the
++ * end of 4.10); and an answer names only the two first letters of what was asked, so that one that comes late cannot be
++ * told from the answer to the next question: CSession and CPanel close the connection after a silence.
++ *
++ * A model of JVC that is in none of the four has only what the four give alike.
++ */
++
++#include "ProjectorLink.h"
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace PROJECTOR
++{
++
++//! The models that the documents tell apart, by the columns of their tables: one bit each
++namespace MODEL
++{
++constexpr uint16_t X550 = 1 << 0; //!< [A] X550R, X5000, RS400, XC5890R
++constexpr uint16_t XC6890 = 1 << 1; //!< [A]
++constexpr uint16_t X750 = 1 << 2; //!< [A] X750R, X7000, RS500, X950R, X9000, RS600, PX1, XC7890R
++constexpr uint16_t NX9 = 1 << 3; //!< [B] and RS3000, NX11, V9R
++constexpr uint16_t NX7 = 1 << 4; //!< [B] and RS2000, N8, V7
++constexpr uint16_t NX5 = 1 << 5; //!< [B] and RS1000, N5, N6, V5
++constexpr uint16_t NZ700 = 1 << 6; //!< [C]
++constexpr uint16_t NZ500 = 1 << 7; //!< [C]
++constexpr uint16_t NZ900 = 1 << 8; //!< [D]
++constexpr uint16_t NZ800 = 1 << 9; //!< [D]
++constexpr uint16_t JVC_OTHER = 1 << 10; //!< one that is in none of them
++constexpr uint16_t EPSON = 1 << 11;
++
++constexpr uint16_t OF_2015 = X550 | XC6890 | X750;
++constexpr uint16_t OF_2018 = NX9 | NX7 | NX5;
++constexpr uint16_t OF_2024 = NZ700 | NZ500;
++constexpr uint16_t OF_2025 = NZ900 | NZ800;
++constexpr uint16_t LASER = OF_2024 | OF_2025;
++constexpr uint16_t SINCE_2018 = OF_2018 | LASER;
++constexpr uint16_t JVC = OF_2015 | SINCE_2018;
++constexpr uint16_t ANY = JVC | EPSON;
++} // namespace MODEL
++
++/*!
++ * \brief The model by what the projector says it is: JVC's MD without "ILAFPJ -- " (CSession::GetModel()).
++ *        [A] p. 24, table 4-16; [B] p. 24, 4-16; [C] p. 23, 3-16; [D] p. 25, 4-16
++ */
++inline uint16_t ModelOf(Brand brand, std::string_view said)
++{
++  if (brand == Brand::EPSON)
++    return MODEL::EPSON;
++  if (brand != Brand::JVC)
++    return 0;
++  constexpr std::pair<std::string_view, uint16_t> MODELS[] = {
++      {"XHP1", MODEL::X550}, {"XHP2", MODEL::XC6890}, {"XHP3", MODEL::X750},  {"A2B1", MODEL::NX9},
++      {"A2B2", MODEL::NX7},  {"A2B3", MODEL::NX5},    {"D8A1", MODEL::NZ700}, {"D8A2", MODEL::NZ500},
++      {"B8A1", MODEL::NZ900}, {"B8A2", MODEL::NZ800}};
++  for (const auto& [name, model] : MODELS)
++    if (said == name)
++      return model;
++  return MODEL::JVC_OTHER;
++}
++
++//! Whether something that is of these models is of this one
++constexpr bool Has(uint16_t models, uint16_t model)
++{
++  return model == MODEL::JVC_OTHER ? (models & MODEL::JVC) == MODEL::JVC : (models & model) != 0;
++}
++
++enum class Item : uint8_t
++{
++  // what can be set
++  MODE,
++  LIGHT,
++  LASER,
++  DYNAMIC,
++  APERTURE,
++  BLACK,
++  CLEAR_BLACK,
++  GAMMA,
++  GAMMA_BASE,
++  TEMPERATURE,
++  PROFILE,
++  HDR_LEVEL,
++  HDR_PROCESS,
++  CONTENT,
++  TONE_MAPPING,
++  OPTIMIZER,
++  OPTIMIZER_LEVEL,
++  ESHIFT,
++  GRAPHIC,
++  MOTION,
++  LATENCY,
++  INPUT_LEVEL,
++  MASK,
++  ANAMORPHIC,
++  LENS_LOCK,
++  PATTERN,
++  // what it only says
++  HOURS,
++  IRIS,
++  SOURCE,
++  WIDTH,
++  HEIGHT,
++  RATE,
++  DEPTH,
++  SPACE,
++  COLORIMETRY,
++  HDR,
++  LINK,
++  MAX_CLL,
++  MAX_FALL,
++  VERSION,
++  // the names that the person gave the lens memories in the projector
++  NAME_1,
++  NAME_2,
++  NAME_3,
++  NAME_4,
++  NAME_5,
++  NAME_6,
++  NAME_7,
++  NAME_8,
++  NAME_9,
++  NAME_10,
++};
++constexpr size_t ITEMS = static_cast<size_t>(Item::NAME_10) + 1;
++constexpr size_t SETTABLE = static_cast<size_t>(Item::PATTERN) + 1;
++
++//! What an item is called where it is kept and by a page: never changed, as settings hold them
++inline constexpr std::array<const char*, ITEMS> ITEM_IDS{
++    "mode",      "light",   "laser",        "dynamic",   "aperture",  "black",          "clearblack", "gamma",
++    "gammabase", "temperature", "profile",  "hdrlevel",  "hdrprocess", "content",       "tonemapping", "optimizer",
++    "optimizerlevel", "eshift", "graphic",  "motion",    "latency",   "inputlevel",     "mask",       "anamorphic",
++    "lenslock",  "pattern", "hours",        "iris",      "source",    "width",          "height",     "rate",
++    "depth",     "space",   "colorimetry",  "hdr",       "link",      "maxcll",         "maxfall",    "version",
++    "name1",     "name2",   "name3",        "name4",     "name5",     "name6",          "name7",      "name8",
++    "name9",     "name10"};
++inline const char* IdOf(Item item)
++{
++  return ITEM_IDS[static_cast<size_t>(item)];
++}
++inline std::optional<Item> ItemOf(std::string_view id)
++{
++  for (size_t i = 0; i < ITEMS; ++i)
++    if (id == ITEM_IDS[i])
++      return static_cast<Item>(i);
++  return std::nullopt;
++}
++
++//! What of it may go with a kind of film (the picture mode has settings of its own): the picture, not the room
++constexpr bool OfAFilm(Item item)
++{
++  return item > Item::MODE && item < Item::INPUT_LEVEL;
++}
++
++//! The words of the lists that have a translation; the other names are the projector's own, as its menu shows them
++enum class Term : uint8_t
++{
++  NONE,
++  OFF,
++  ON,
++  LOW,
++  MID,
++  HIGH,
++  NORMAL,
++  AUTO,
++  BALANCED,
++  STANDARD,
++  FIXED,
++  BY_FRAME,
++  BY_SCENE,
++};
++
++struct Value
++{
++  const char* code; //!< as it goes over the wire
++  const char* name;
++  Term term = Term::NONE;
++  uint16_t models = MODEL::ANY;
++  bool said = false; //!< the projector may say it, and does not take it
++};
++
++enum class Form : uint8_t
++{
++  LIST, //!< one of the values
++  NUMBER, //!< JVC: four hexadecimal digits, with a sign; Epson: decimal
++  LETTERS,
++};
++
++struct Row
++{
++  Item item;
++  const char* command;
++  uint16_t models;
++  Form form;
++  std::span<const Value> values;
++  int least = 0; //!< Form::NUMBER, where it can be set
++  int most = 0;
++};
++
++namespace VALUES
++{
++using namespace MODEL;
++
++//! [A] p. 30, 4-19; [B] p. 30, 4-19; [C] p. 28, 3-19; [D] p. 31, 4-19
++inline constexpr Value MODE[] = {
++    {"00", "Film", Term::NONE, X750 | NX9 | NX7 | OF_2025},
++    {"01", "Cinema", Term::NONE, JVC},
++    {"02", "Animation", Term::NONE, OF_2015},
++    {"03", "Natural", Term::NONE, JVC},
++    {"04", "HDR10", Term::NONE, OF_2018 | OF_2025},
++    {"06", "THX", Term::NONE, X750 | NX9},
++    {"0B", "Frame Adapt HDR", Term::NONE, LASER},
++    {"0C", "User 1", Term::NONE, OF_2015 | OF_2018 | OF_2025},
++    {"0D", "User 2", Term::NONE, OF_2015 | OF_2018 | OF_2025},
++    {"0E", "User 3", Term::NONE, OF_2015 | OF_2018 | OF_2025},
++    {"0F", "User 4", Term::NONE, OF_2015 | OF_2018 | OF_2025},
++    {"0C", "SDR 1", Term::NONE, OF_2024},
++    {"0D", "SDR 2", Term::NONE, OF_2024},
++    {"0E", "HDR 1", Term::NONE, OF_2024},
++    {"0F", "HDR 2", Term::NONE, OF_2024},
++    {"10", "User 5", Term::NONE, OF_2015 | OF_2018 | OF_2025},
++    {"11", "User 6", Term::NONE, OF_2015 | OF_2018 | OF_2025},
++    {"14", "HLG", Term::NONE, SINCE_2018},
++    {"15", "HDR10+", Term::NONE, LASER},
++    {"17", "Filmmaker Mode", Term::NONE, LASER},
++    {"18", "Frame Adapt HDR 2", Term::NONE, LASER},
++    {"19", "Frame Adapt HDR 3 / HDR Vivid", Term::NONE, OF_2025},
++    {"1B", "Vivid", Term::NONE, LASER},
++    {"1C", "Natural (LL)", Term::NONE, OF_2025},
++    {"1D", "HDR10 (LL)", Term::NONE, OF_2025},
++    {"1E", "HLG (LL)", Term::NONE, OF_2025},
++};
++
++//! [A] p. 33, 4-30 and [B] p. 34, 4-30, the power of the lamp; [C] p. 30, 3-28 and [D] p. 33, 4-30, that of the laser
++//! (109, 160 and 219, which it calls low, mid and high: the note (*5) of the list). [E] p. 18, LUMINANCE
++inline constexpr Value LAMP[] = {{"0", "Normal", Term::NORMAL}, {"1", "High", Term::HIGH}};
++inline constexpr Value LASER_STEPS[] = {{"0", "Low", Term::LOW}, {"2", "Mid", Term::MID}, {"1", "High", Term::HIGH}};
++inline constexpr Value LUMINANCE[] = {{"01", "Low", Term::LOW}, {"00", "Normal", Term::NORMAL}};
++
++inline constexpr Value SWITCH[] = {{"0", "Off", Term::OFF}, {"1", "On", Term::ON}};
++
++//! [C] p. 29, 3-25; [D] p. 33, 4-25
++inline constexpr Value DYNAMIC[] = {
++    {"0", "Off", Term::OFF}, {"1", "Low", Term::LOW}, {"3", "Balanced", Term::BALANCED}, {"2", "High", Term::HIGH}};
++//! [A] p. 30, 4-21; [B] p. 30, 4-20
++inline constexpr Value APERTURE[] = {{"0", "Off", Term::OFF}, {"1", "Auto 1"}, {"2", "Auto 2"}};
++//! [A] p. 30, 4-20
++inline constexpr Value CLEAR_BLACK[] = {{"0", "Off", Term::OFF}, {"1", "Low", Term::LOW}, {"2", "High", Term::HIGH}};
++
++//! [A] p. 32, 4-25: one digit
++inline constexpr Value GAMMA_2015[] = {
++    {"0", "Normal", Term::NORMAL}, {"1", "A"},        {"2", "B"}, {"3", "C"},      {"7", "D"},
++    {"4", "Custom 1"},             {"5", "Custom 2"}, {"6", "Custom 3"}, {"A", "Film 1"}, {"B", "Film 2"},
++};
++//! [B] p. 32, 4-24; [C] p. 29, 3-23; [D] p. 32, 4-23
++inline constexpr Value GAMMA[] = {
++    {"00", "2.2"},
++    {"08", "2.4"},
++    {"09", "2.6"},
++    {"01", "Cinema 1"},
++    {"02", "Cinema 2"},
++    {"0A", "Film 1", Term::NONE, OF_2018 | OF_2025},
++    {"0B", "Film 2", Term::NONE, OF_2018 | OF_2025},
++    {"07", "HDR (HLG)"},
++    {"0C", "HDR (PQ)"},
++    {"15", "HDR (auto)", Term::NONE, LASER},
++    {"16", "Vivid", Term::NONE, LASER},
++    {"10", "THX", Term::NONE, NX9},
++    {"04", "Custom 1"},
++    {"05", "Custom 2"},
++    {"06", "Custom 3"},
++};
++//! [A] p. 32, 4-26; [B] p. 32, 4-25; [C] p. 29, 3-24; [D] p. 32, 4-24
++inline constexpr Value GAMMA_BASE[] = {
++    {"00", "Normal", Term::NORMAL, OF_2015},
++    {"01", "A", Term::NONE, OF_2015},
++    {"02", "B", Term::NONE, OF_2015},
++    {"03", "C", Term::NONE, OF_2015},
++    {"14", "D", Term::NONE, OF_2015},
++    {"01", "Cinema 1", Term::NONE, SINCE_2018},
++    {"02", "Cinema 2", Term::NONE, SINCE_2018},
++    {"05", "1.8"},
++    {"06", "1.9"},
++    {"07", "2.0"},
++    {"08", "2.1"},
++    {"09", "2.2"},
++    {"0A", "2.3"},
++    {"0B", "2.4"},
++    {"0C", "2.5"},
++    {"0D", "2.6"},
++    {"0E", "Film 1", Term::NONE, OF_2015 | NX9 | NX7 | OF_2025},
++    {"0F", "Film 2", Term::NONE, OF_2015 | NX9 | NX7 | OF_2025},
++    {"14", "HDR (HLG)", Term::NONE, SINCE_2018},
++    {"15", "HDR (PQ)", Term::NONE, SINCE_2018},
++    {"17", "Vivid", Term::NONE, LASER},
++    {"04", "Import"},
++};
++
++//! [A] p. 31, 4-23: one digit
++inline constexpr Value TEMPERATURE_2015[] = {
++    {"0", "5500K"},    {"2", "6500K"},    {"4", "7500K"},   {"8", "9300K"},   {"9", "High Bright"}, {"D", "Xenon 1"},
++    {"E", "Xenon 2"},  {"F", "Xenon 3"},  {"A", "Custom 1"}, {"B", "Custom 2"}, {"C", "Custom 3"},
++};
++//! [B] p. 31, 4-22; [C] p. 28, 3-21; [D] p. 31, 4-21 (HLG and HDR10+ are "14" and "15", as the column in ASCII has
++//! them: the one in hexadecimal repeats that of 7500K and 0x35)
++inline constexpr Value TEMPERATURE[] = {
++    {"00", "5500K"},
++    {"02", "6500K"},
++    {"04", "7500K"},
++    {"08", "9300K"},
++    {"09", "High Bright"},
++    {"0C", "HDR10"},
++    {"15", "HDR10+", Term::NONE, LASER},
++    {"14", "HLG"},
++    {"0D", "Xenon 1", Term::NONE, NX9 | NX7 | NZ700 | OF_2025},
++    {"0E", "Xenon 2", Term::NONE, NX9 | NX7 | NZ700 | OF_2025},
++    {"0A", "Custom 1", Term::NONE, NX9 | NX7 | LASER},
++    {"0B", "Custom 2"},
++};
++
++//! [A] p. 31, 4-22; [B] p. 31, 4-21; [C] p. 28, 3-20; [D] p. 31, 4-20. Only those that go with the picture mode are
++//! taken (the note (*1) of the list)
++inline constexpr Value PROFILE[] = {
++    {"26", "Auto", Term::AUTO, LASER},
++    {"00", "Off", Term::OFF, OF_2015 | OF_2018},
++    {"00", "Off (normal)", Term::NONE, LASER},
++    {"25", "Off (wide)", Term::NONE, NZ700 | OF_2025},
++    {"01", "Film 1", Term::NONE, X750 | NX9 | NX7 | OF_2025},
++    {"02", "Film 2", Term::NONE, X750 | NX9 | NX7 | OF_2025},
++    {"13", "Film 3", Term::NONE, X750},
++    {"03", "Standard", Term::STANDARD, OF_2015},
++    {"03", "BT.709", Term::NONE, SINCE_2018},
++    {"04", "Cinema 1", Term::NONE, OF_2015},
++    {"04", "Cinema", Term::NONE, SINCE_2018},
++    {"05", "Cinema 2", Term::NONE, X750},
++    {"06", "Anime 1", Term::NONE, OF_2015},
++    {"06", "Anime", Term::NONE, NX9 | NX7 | NZ700 | OF_2025},
++    {"07", "Anime 2", Term::NONE, X750},
++    {"08", "Video"},
++    {"09", "x.v.Color", Term::NONE, X750},
++    {"0A", "HDR", Term::NONE, OF_2018},
++    {"0B", "BT.2020", Term::NONE, NX9 | NX7},
++    {"0B", "BT.2020 (wide)", Term::NONE, NZ700 | OF_2025},
++    {"24", "BT.2020 (normal)", Term::NONE, LASER},
++    {"21", "Reference", Term::NONE, X750},
++    {"21", "DCI", Term::NONE, SINCE_2018},
++    {"23", "Vivid", Term::NONE, LASER},
++    {"0D", "THX", Term::NONE, X750 | NX9},
++    {"0C", "3D Cinema", Term::NONE, OF_2015},
++    {"14", "3D Video", Term::NONE, OF_2015},
++    {"15", "3D Animation", Term::NONE, OF_2015},
++    {"1E", "3D Film", Term::NONE, X750},
++    {"20", "3D THX", Term::NONE, X750},
++    {"0E", "Custom 1"},
++    {"0F", "Custom 2"},
++    {"10", "Custom 3"},
++    {"11", "Custom 4"},
++    {"12", "Custom 5", Term::NONE, OF_2015 | OF_2018},
++    {"22", "Custom 6", Term::NONE, OF_2015 | OF_2018},
++};
++
++//! [C] p. 30, 3-30; [D] p. 34, 4-34, and the same of the theater optimizer, [D] p. 35, 4-38
++inline constexpr Value HDR_LEVEL[] = {
++    {"0", "Auto", Term::AUTO}, {"6", "Auto (wide)"}, {"1", "-2"}, {"2", "-1"}, {"3", "0"}, {"4", "1"}, {"5", "2"},
++};
++//! [C] p. 30, 3-31; [D] p. 34, 4-35: "HDR10+" is only said
++inline constexpr Value HDR_PROCESS[] = {
++    {"0", "HDR10+", Term::NONE, LASER, true},
++    {"1", "Static", Term::FIXED},
++    {"3", "Scene by scene", Term::BY_SCENE},
++    {"2", "Frame by frame", Term::BY_FRAME},
++};
++//! [C] p. 31, 3-32; [D] p. 34, 4-36
++inline constexpr Value CONTENT[] = {
++    {"0", "Auto", Term::AUTO}, {"1", "SDR"}, {"3", "HDR10"}, {"2", "HDR10+"}, {"4", "HLG"}};
++
++//! [B] p. 34, 4-32; [D] p. 34, 4-32 ("Off" is only said, in the Filmmaker Mode)
++inline constexpr Value GRAPHIC[] = {
++    {"0", "Standard", Term::STANDARD},
++    {"1", "High-res"},
++    {"2", "High-res 2", Term::NONE, OF_2025},
++    {"F", "Off", Term::OFF, OF_2025, true},
++};
++//! [C] p. 30, 3-29: with the same numbers, others
++inline constexpr Value GRAPHIC_2024[] = {{"2", "Off", Term::OFF}, {"1", "Low", Term::LOW}, {"0", "High", Term::HIGH}};
++//! [A] p. 33, 4-28; [B] p. 34, 4-28; [D] p. 33, 4-28. [C] p. 30, 3-27 gives two numbers for each of its values (0x33 and
++//! '6', 0x34 and '7'): it is left out there
++inline constexpr Value MOTION[] = {
++    {"0", "Off", Term::OFF}, {"3", "Low", Term::LOW}, {"4", "High", Term::HIGH}, {"5", "Inverse telecine"}};
++
++//! [A] p. 34, 4-34; [B] p. 35, 4-33; [C] p. 31, 3-36; [D] p. 36, 4-44
++inline constexpr Value INPUT_LEVEL[] = {{"3", "Auto", Term::AUTO},
++                                        {"0", "Standard (16-235)"},
++                                        {"1", "Enhanced (0-255)"},
++                                        {"2", "Super White (16-255)"}};
++//! [A] p. 34, 4-39
++inline constexpr Value MASK_2015[] = {{"2", "Off", Term::OFF}, {"0", "Custom 1"}, {"1", "Custom 2"}, {"3", "Custom 3"}};
++//! [B] p. 35, 4-37; [C] p. 32, 3-39; [D] p. 36, 4-48
++inline constexpr Value MASK[] = {{"2", "Off", Term::OFF}, {"1", "On", Term::ON}};
++//! [A] p. 35, 4-44; [B] p. 36, 4-41; [C] p. 33, 3-46; [D] p. 38, 4-58
++inline constexpr Value ANAMORPHIC[] = {{"0", "Off", Term::OFF, JVC},
++                                       {"1", "A", Term::NONE, JVC},
++                                       {"2", "B", Term::NONE, JVC},
++                                       {"3", "C", Term::NONE, SINCE_2018},
++                                       {"4", "D", Term::NONE, LASER}};
++
++//! [A] p. 38, 4-57; [B] p. 39, 4-54; [C] p. 35, 3-61; [D] p. 43, 4-78: in bits
++inline constexpr Value DEPTH[] = {{"0", "8"}, {"1", "10"}, {"2", "12"}};
++//! [A] p. 38, 4-58; [B] p. 39, 4-55
++inline constexpr Value SPACE_2018[] = {{"0", "RGB"}, {"1", "YCbCr"}, {"2", "x.v.Color", Term::NONE, OF_2015}};
++//! [C] p. 35, 3-62; [D] p. 43, 4-79
++inline constexpr Value SPACE[] = {{"0", "RGB"}, {"1", "4:2:2"}, {"2", "4:4:4"}, {"3", "4:2:0"}};
++//! [B] p. 40, 4-56; [C] p. 36, 3-63; [D] p. 43, 4-80
++inline constexpr Value COLORIMETRY[] = {
++    {"0", ""},          {"1", "BT.601"},      {"2", "BT.709"},    {"3", "xvYCC601"},   {"4", "xvYCC709"},
++    {"5", "sYCC601"},   {"6", "AdobeYCC601"}, {"7", "AdobeRGB"},  {"8", "BT.2020 CL"}, {"9", "BT.2020"},
++    {"A", "sRGB", Term::NONE, LASER}, {"B", "P3-D65", Term::NONE, LASER}, {"C", "P3-DCI", Term::NONE, LASER},
++};
++//! [B] p. 40, 4-57; [C] p. 36, 3-64; [D] p. 43, 4-81
++inline constexpr Value HDR[] = {
++    {"0", "SDR"},
++    {"1", "HDR"},
++    {"2", "HDR10"},
++    {"3", "HLG", Term::NONE, LASER},
++    {"4", "HDR10+", Term::NONE, LASER},
++    {"F", ""},
++};
++//! [C] p. 36, 3-65; [D] p. 44, 4-83
++inline constexpr Value LINK[] = {{"0", "TMDS"},      {"1", "FRL 3 x 3"}, {"3", "FRL 6 x 3"},
++                                 {"4", "FRL 6 x 4"}, {"5", "FRL 8 x 4"}, {"6", "FRL 10 x 4"}};
++//! [A] p. 38, 4-56; [B] p. 39, 4-53; [C] p. 35, 3-60; [D] p. 42, 4-77: only what is not a size, that the numbers of the
++//! signal do not say
++inline constexpr Value SOURCE[] = {{"0B", "No signal"}, {"0F", "Out of range"}};
++} // namespace VALUES
++
++//! The commands. The pages are those of the lists of commands (see above), or the ones that the values name
++inline constexpr Row ROWS[] = {
++    {Item::MODE, "PMPM", MODEL::JVC, Form::LIST, VALUES::MODE},
++    {Item::LIGHT, "PMLP", MODEL::OF_2015 | MODEL::OF_2018, Form::LIST, VALUES::LAMP},
++    {Item::LIGHT, "PMLP", MODEL::LASER, Form::LIST, VALUES::LASER_STEPS},
++    {Item::LIGHT, "LUMINANCE", MODEL::EPSON, Form::LIST, VALUES::LUMINANCE},
++    // "LD Current Value": between what the documents give for low and for high; they give no other end
++    {Item::LASER, "PMCV", MODEL::LASER, Form::NUMBER, {}, 109, 219},
++    {Item::DYNAMIC, "PMDC", MODEL::LASER, Form::LIST, VALUES::DYNAMIC},
++    {Item::APERTURE, "PMDI", MODEL::OF_2015 | MODEL::OF_2018, Form::LIST, VALUES::APERTURE},
++    // [C] p. 31, 3-35; [D] p. 35, 4-42
++    {Item::BLACK, "PMBK", MODEL::LASER, Form::LIST, VALUES::SWITCH},
++    {Item::CLEAR_BLACK, "PMAN", MODEL::OF_2015, Form::LIST, VALUES::CLEAR_BLACK},
++    {Item::GAMMA, "PMGT", MODEL::OF_2015, Form::LIST, VALUES::GAMMA_2015},
++    {Item::GAMMA, "PMGT", MODEL::SINCE_2018, Form::LIST, VALUES::GAMMA},
++    {Item::GAMMA_BASE, "PMGC", MODEL::JVC, Form::LIST, VALUES::GAMMA_BASE},
++    {Item::TEMPERATURE, "PMCL", MODEL::OF_2015, Form::LIST, VALUES::TEMPERATURE_2015},
++    {Item::TEMPERATURE, "PMCL", MODEL::SINCE_2018, Form::LIST, VALUES::TEMPERATURE},
++    {Item::PROFILE, "PMPR", MODEL::JVC, Form::LIST, VALUES::PROFILE},
++    {Item::HDR_LEVEL, "PMHL", MODEL::LASER, Form::LIST, VALUES::HDR_LEVEL},
++    {Item::HDR_PROCESS, "PMHP", MODEL::LASER, Form::LIST, VALUES::HDR_PROCESS},
++    {Item::CONTENT, "PMCT", MODEL::LASER, Form::LIST, VALUES::CONTENT},
++    // [B] p. 40, 4-58
++    {Item::TONE_MAPPING, "PMTM", MODEL::OF_2018, Form::LIST, VALUES::SWITCH},
++    // [D] p. 34, 4-37
++    {Item::OPTIMIZER, "PMNM", MODEL::OF_2025, Form::LIST, VALUES::SWITCH},
++    {Item::OPTIMIZER_LEVEL, "PMNL", MODEL::OF_2025, Form::LIST, VALUES::HDR_LEVEL},
++    // [A] p. 33, 4-32; [B] p. 34, 4-31, only the NX9; [D] p. 33, 4-31
++    {Item::ESHIFT, "PMUS", MODEL::OF_2015 | MODEL::NX9 | MODEL::OF_2025, Form::LIST, VALUES::SWITCH},
++    {Item::GRAPHIC, "PMGM", MODEL::OF_2018 | MODEL::OF_2025, Form::LIST, VALUES::GRAPHIC},
++    {Item::GRAPHIC, "PMGM", MODEL::OF_2024, Form::LIST, VALUES::GRAPHIC_2024},
++    {Item::MOTION, "PMCM", MODEL::OF_2015 | MODEL::OF_2018 | MODEL::OF_2025, Form::LIST, VALUES::MOTION},
++    // [B] p. 34, 4-27; [D] p. 33, 4-27
++    {Item::LATENCY, "PMLL", MODEL::OF_2018 | MODEL::OF_2025, Form::LIST, VALUES::SWITCH},
++    {Item::INPUT_LEVEL, "ISIL", MODEL::JVC, Form::LIST, VALUES::INPUT_LEVEL},
++    {Item::MASK, "ISMA", MODEL::OF_2015, Form::LIST, VALUES::MASK_2015},
++    {Item::MASK, "ISMA", MODEL::SINCE_2018, Form::LIST, VALUES::MASK},
++    {Item::ANAMORPHIC, "INVS", MODEL::JVC, Form::LIST, VALUES::ANAMORPHIC},
++    // [A] p. 35, 4-42; [B] p. 36, 4-39; [C] p. 32, 3-44; [D] p. 38, 4-56
++    {Item::LENS_LOCK, "INLL", MODEL::JVC, Form::LIST, VALUES::SWITCH},
++    {Item::PATTERN, "INIP", MODEL::JVC, Form::LIST, VALUES::SWITCH},
++
++    // "Lamp Time", "Light Source Time": a number, whose unit the documents do not say; its largest is 32767, and the
++    // projector's own menu counts hours
++    {Item::HOURS, "IFLT", MODEL::JVC, Form::NUMBER, {}},
++    // [E] p. 18, "Return the lamp hour", all the models
++    {Item::HOURS, "LAMP", MODEL::EPSON, Form::NUMBER, {}},
++    // "Lens Aperture": a number whose ends the documents do not say: only read
++    {Item::IRIS, "PMLA", MODEL::JVC, Form::NUMBER, {}},
++    {Item::SOURCE, "IFIS", MODEL::JVC, Form::LIST, VALUES::SOURCE},
++    {Item::WIDTH, "IFRH", MODEL::JVC, Form::NUMBER, {}},
++    {Item::HEIGHT, "IFRV", MODEL::JVC, Form::NUMBER, {}},
++    // by a hundred (the note (*4) of the lists)
++    {Item::RATE, "IFFV", MODEL::JVC, Form::NUMBER, {}},
++    {Item::DEPTH, "IFDC", MODEL::JVC, Form::LIST, VALUES::DEPTH},
++    {Item::SPACE, "IFXV", MODEL::OF_2015 | MODEL::OF_2018, Form::LIST, VALUES::SPACE_2018},
++    {Item::SPACE, "IFXV", MODEL::LASER, Form::LIST, VALUES::SPACE},
++    {Item::COLORIMETRY, "IFCM", MODEL::SINCE_2018, Form::LIST, VALUES::COLORIMETRY},
++    {Item::HDR, "IFHR", MODEL::SINCE_2018, Form::LIST, VALUES::HDR},
++    {Item::LINK, "IFLR", MODEL::LASER, Form::LIST, VALUES::LINK},
++    {Item::MAX_CLL, "IFMC", MODEL::SINCE_2018, Form::NUMBER, {}},
++    {Item::MAX_FALL, "IFMF", MODEL::SINCE_2018, Form::NUMBER, {}},
++    {Item::VERSION, "IFSV", MODEL::JVC, Form::LETTERS, {}},
++
++    // "Name Edit of Lens Memory" and "of Installation Mode": ten letters ([A] p. 39, 4.10.5; [B] p. 41; [D] p. 44)
++    {Item::NAME_1, "INM1", MODEL::JVC, Form::LETTERS, {}},
++    {Item::NAME_2, "INM2", MODEL::JVC, Form::LETTERS, {}},
++    {Item::NAME_3, "INM3", MODEL::JVC, Form::LETTERS, {}},
++    {Item::NAME_4, "INM4", MODEL::JVC, Form::LETTERS, {}},
++    {Item::NAME_5, "INM5", MODEL::JVC, Form::LETTERS, {}},
++    {Item::NAME_6, "INM6", MODEL::X750 | MODEL::OF_2018 | MODEL::OF_2025, Form::LETTERS, {}},
++    {Item::NAME_7, "INM7", MODEL::X750 | MODEL::OF_2018 | MODEL::OF_2025, Form::LETTERS, {}},
++    {Item::NAME_8, "INM8", MODEL::X750 | MODEL::OF_2018 | MODEL::OF_2025, Form::LETTERS, {}},
++    {Item::NAME_9, "INM9", MODEL::X750 | MODEL::OF_2018 | MODEL::OF_2025, Form::LETTERS, {}},
++    {Item::NAME_10, "INMA", MODEL::X750 | MODEL::OF_2018 | MODEL::OF_2025, Form::LETTERS, {}},
++};
++
++//! Its command on that model; nullptr: it has none that is known
++inline const Row* RowOf(Item item, uint16_t model)
++{
++  for (const Row& row : ROWS)
++    if (row.item == item && Has(row.models, model))
++      return &row;
++  return nullptr;
++}
++
++//! Its values on that model, in the order in which they are shown
++inline std::vector<const Value*> ValuesOf(const Row& row, uint16_t model)
++{
++  std::vector<const Value*> values;
++  for (const Value& value : row.values)
++    if (Has(value.models, model))
++      values.push_back(&value);
++  return values;
++}
++inline const Value* ValueOf(const Row& row, uint16_t model, std::string_view code)
++{
++  for (const Value& value : row.values)
++    if (code == value.code && Has(value.models, model))
++      return &value;
++  return nullptr;
++}
++
++//! The lens memories that the documents give the model: [A] p. 39, 4-59; [B] p. 41, 4-59; [C] p. 33, 3-49;
++//! [D] p. 38, 4-61
++inline int MemoriesOf(Brand brand, uint16_t model)
++{
++  if (brand != Brand::JVC || !model || model == MODEL::JVC_OTHER)
++    return MemoriesOf(brand);
++  return Has(MODEL::X550 | MODEL::XC6890 | MODEL::OF_2024, model) ? 5 : 10;
++}
++
++//! A number of JVC's: four hexadecimal digits, with a sign
++inline std::string NumberText(int number)
++{
++  char text[8];
++  std::snprintf(text, sizeof(text), "%04X", static_cast<unsigned int>(number) & 0xFFFFu);
++  return text;
++}
++inline std::optional<int> NumberOf(Brand brand, std::string_view text)
++{
++  const bool hexadecimal = brand == Brand::JVC;
++  if (text.empty() || text.size() > 5 || (hexadecimal && text.size() != 4))
++    return std::nullopt;
++  int number = 0;
++  for (const char c : text)
++  {
++    const int digit = c >= '0' && c <= '9'                  ? c - '0'
++                      : hexadecimal && c >= 'A' && c <= 'F' ? c - 'A' + 10
++                                                            : -1;
++    if (digit < 0)
++      return std::nullopt;
++    number = number * (hexadecimal ? 16 : 10) + digit;
++  }
++  return hexadecimal && number > 0x7FFF ? number - 0x10000 : number;
++}
++
++//! Whether the item of that model can be set to it: what is not in its list goes to no projector
++inline bool Takes(const Row& row, uint16_t model, std::string_view value)
++{
++  if (static_cast<size_t>(row.item) >= SETTABLE)
++    return false;
++  if (row.form == Form::NUMBER)
++  {
++    const std::optional<int> number = NumberOf(Brand::JVC, value);
++    return number && *number >= row.least && *number <= row.most;
++  }
++  const Value* found = ValueOf(row, model, value);
++  return found && !found->said;
++}
++
++//! A step of the lens, by hand: one motor at a time, that stops at its end by itself (the note (*3) of the lists).
++//! Without a value: [A] p. 27, [B] p. 27, [C] p. 26, [D] p. 28
++enum class LensMove : uint8_t
++{
++  FOCUS_NEAR,
++  FOCUS_FAR,
++  ZOOM_TELE,
++  ZOOM_WIDE,
++  LEFT,
++  RIGHT,
++  UP,
++  DOWN,
++};
++inline constexpr std::array<const char*, 8> LENS_COMMANDS{"IN1N", "IN1F", "IN1T", "IN1W",
++                                                          "IN1L", "IN1R", "IN1U", "IN1D"};
++//! ... and what it is called by a page
++inline constexpr std::array<const char*, 8> LENS_IDS{"near", "far", "tele", "wide", "left", "right", "up", "down"};
++inline std::optional<LensMove> LensMoveOf(std::string_view id)
++{
++  for (size_t i = 0; i < LENS_IDS.size(); ++i)
++    if (id == LENS_IDS[i])
++      return static_cast<LensMove>(i);
++  return std::nullopt;
++}
++
++//! Whether it can be turned on and off from here. (Not a Sony: none of its manuals could be read, so that it has here
++//! only what CSession had: its power, the picture modes and the lens memories)
++constexpr bool CanSwitch(Brand brand)
++{
++  return brand == Brand::JVC || brand == Brand::EPSON;
++}
++
++} // namespace PROJECTOR
+diff --git a/xbmc/network/ProjectorLink.cpp b/xbmc/network/ProjectorLink.cpp
+index 8ebf30d2080470a5f2cb7c8eeef7836dcd54f944..b79eea425c20ea7b6e6cbe2380567263ddeeca68 100644
+--- a/xbmc/network/ProjectorLink.cpp
++++ b/xbmc/network/ProjectorLink.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "ProjectorLink.h"
+ 
++#include "ProjectorCommands.h"
++
+ #include <algorithm>
+ #include <cerrno>
+ #include <chrono>
+@@ -477,7 +479,9 @@ void CSession::Disconnect()
+ 
+ Result CSession::Wait(short events, int timeoutMs)
+ {
+-  const int64_t end = NowMs() + timeoutMs;
++  int64_t end = NowMs() + timeoutMs;
++  if (m_endByMs)
++    end = std::min(end, m_endByMs);
+   while (true)
+   {
+     if (m_stop && *m_stop)
+@@ -723,8 +727,10 @@ Result CSession::JvcOperation(const std::string& code, const std::string& value,
+   return {};
+ }
+ 
+-Result CSession::JvcReference(const std::string& code, std::string& value)
++Result CSession::JvcReference(const std::string& code, std::string& value, int timeoutMs)
+ {
++  if (timeoutMs <= 0)
++    timeoutMs = m_timeouts.answerMs;
+   if (!m_open || m_fd < 0)
+     return {Failure::UNREACHABLE, "not connected"};
+   Gap();
+@@ -733,7 +739,7 @@ Result CSession::JvcReference(const std::string& code, std::string& value)
+   if (!result.Ok())
+     return result;
+   std::string ack;
+-  result = ReadUntil("\n", 64, m_timeouts.answerMs, ack);
++  result = ReadUntil("\n", 64, timeoutMs, ack);
+   if (result.Ok())
+   {
+     Say("received: " + Printable(ack));
+@@ -742,7 +748,7 @@ Result CSession::JvcReference(const std::string& code, std::string& value)
+   }
+   std::string answer;
+   if (result.Ok())
+-    result = ReadUntil("\n", 128, m_timeouts.answerMs, answer);
++    result = ReadUntil("\n", 128, timeoutMs, answer);
+   m_nextSendMs = NowMs() + 100;
+   if (!result.Ok())
+     return result;
+@@ -1198,4 +1204,76 @@ Result CSession::SetAnamorphic(int value)
+   return JvcOperation("INVS", std::to_string(value), m_timeouts.modeMs);
+ }
+ 
++// ------------------------------------------------------------------------- what else a projector has
++
++Result CSession::Settled(Result result)
++{
++  if (result.failure == Failure::NO_ANSWER || result.failure == Failure::PROTOCOL)
++    Close();
++  return result;
++}
++
++Result CSession::SetPower(bool on)
++{
++  if (m_brand == Brand::JVC)
++    // (Hades: "0" stands by, "1" turns on; the state that it is in already is ignored. ProjectorCommands.h: [A] p. 11,
++    // [B] p. 11, [C] p. 10, table 3-3, [D] p. 12)
++    return Settled(JvcOperation("PW", on ? "1" : "0", m_timeouts.answerMs));
++  if (m_brand == Brand::EPSON)
++  {
++    // (Hades: [E] pages 7 and 13. The projector answers once it has done it, 20 s to two minutes later: it took it
++    // unless it says that it did not)
++    std::string answer;
++    Result result = EpsonCommand(on ? "PWR ON" : "PWR OFF", m_timeouts.answerMs, answer);
++    if (result.failure == Failure::NO_ANSWER && m_buffer.empty())
++      result = {};
++    Close();
++    return result;
++  }
++  return {Failure::NOT_AVAILABLE, std::string("no turning on or off with ") + BrandName(m_brand)};
++}
++
++Result CSession::SetItem(const Row& row, const std::string& value)
++{
++  if (m_brand == Brand::JVC)
++    return Settled(JvcOperation(row.command, value, std::min(m_timeouts.modeMs, ITEM_MS)));
++  if (m_brand == Brand::EPSON)
++  {
++    std::string answer;
++    Result result =
++        EpsonCommand(std::string(row.command) + " " + value, std::min(m_timeouts.modeMs, ITEM_MS), answer);
++    if (result.Ok() && !answer.empty())
++      result = {Failure::PROTOCOL, Printable(answer)};
++    return Settled(result);
++  }
++  return {Failure::NOT_AVAILABLE, BrandName(m_brand)};
++}
++
++Result CSession::GetItem(const Row& row, std::string& value, int timeoutMs)
++{
++  value.clear();
++  if (m_brand == Brand::JVC)
++    return Settled(JvcReference(row.command, value, timeoutMs));
++  if (m_brand == Brand::EPSON)
++  {
++    // (Hades: "LAMP?" is answered by "LAMP=120")
++    const std::string head = std::string(row.command) + "=";
++    std::string answer;
++    Result result = EpsonCommand(std::string(row.command) + "?", timeoutMs, answer);
++    if (result.Ok() && (answer.size() <= head.size() || answer.compare(0, head.size(), head) != 0))
++      result = {Failure::PROTOCOL, Printable(answer)};
++    if (result.Ok())
++      value = answer.substr(head.size());
++    return Settled(result);
++  }
++  return {Failure::NOT_AVAILABLE, BrandName(m_brand)};
++}
++
++Result CSession::MoveLens(LensMove move)
++{
++  if (m_brand != Brand::JVC)
++    return {Failure::NOT_AVAILABLE, std::string("no moving of the lens with ") + BrandName(m_brand)};
++  return Settled(JvcOperation(LENS_COMMANDS[static_cast<size_t>(move)], "", m_timeouts.modeMs));
++}
++
+ } // namespace PROJECTOR
+diff --git a/xbmc/network/ProjectorLink.h b/xbmc/network/ProjectorLink.h
+index 2f4ee34de691d2ab33434d7642e7fb4543a8e3ae..a9d973745cac538eb126e6656bdc4ca5c82385f6 100644
+--- a/xbmc/network/ProjectorLink.h
++++ b/xbmc/network/ProjectorLink.h
+@@ -146,6 +146,9 @@ struct Address
+ };
+ Address ReadAddress(const std::string& text);
+ 
++struct Row; //!< Hades: a command of ProjectorCommands.h
++enum class LensMove : uint8_t;
++
+ using Log = std::function<void(const std::string& line)>;
+ using Sha256Hex = std::function<std::string(const std::string& data)>;
+ 
+@@ -202,6 +205,22 @@ public:
+   Result SetPictureMode(int code);
+   //! Hades: the anamorphic mode (0 to AnamorphicModesOf() less one); NOT_AVAILABLE elsewhere
+   Result SetAnamorphic(int value);
++
++  // Hades: what else a projector has, by the commands of ProjectorCommands.h (JVC and Epson). A JVC says nothing to what
++  // it does not take, and its answers name only the two first letters of a command: after a silence, or an answer that
++  // is not the one awaited, these close the connection, so that one that comes late answers nothing else
++  //! turned on or off; done also where the projector says so only once it has warmed up or cooled down (Epson)
++  Result SetPower(bool on);
++  //! (what does not change the signal path is done sooner than a picture mode, and a value that is not taken is waited
++  //! for all of this)
++  static constexpr int ITEM_MS = 5000;
++  Result SetItem(const Row& row, const std::string& value);
++  Result GetItem(const Row& row, std::string& value, int timeoutMs);
++  Result MoveLens(LensMove move);
++  //! nothing waits beyond this moment of the steady clock, in ms (0: no such moment)
++  void EndBy(int64_t ms) { m_endByMs = ms; }
++  bool IsOpen() const { return m_open; }
++
+   void Close();
+ 
+   //! JVC: the hashed form of the password was the one let in (known for the next session)
+@@ -225,7 +244,9 @@ private:
+   // the protocols
+   Result OpenJvc();
+   Result JvcOperation(const std::string& code, const std::string& value, int timeoutMs);
+-  Result JvcReference(const std::string& code, std::string& value);
++  Result JvcReference(const std::string& code, std::string& value, int timeoutMs = 0);
++  //! Hades: the connection closed where what comes next could be the answer to this
++  Result Settled(Result result);
+   Result AdcpCommand(const std::string& command, int timeoutMs, std::string& answer);
+   Result SdcpRequest(bool set, uint16_t item, uint16_t data, int timeoutMs, uint16_t& answer);
+   Result OpenEpson();
+@@ -245,6 +266,7 @@ private:
+   bool m_hashed = false;
+   bool m_preferHashed = false;
+   int64_t m_nextSendMs = 0;
++  int64_t m_endByMs = 0; //!< Hades: EndBy()
+ };
+ 
+ //! bytes as they are said in the log: printable ASCII as it is, the rest as \xNN
