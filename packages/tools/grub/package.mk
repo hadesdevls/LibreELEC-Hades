@@ -157,11 +157,6 @@ makeinstall_target() {
      cp -P bootia32.efi bootx64.efi ${INSTALL}/usr/share/grub
   # Hades: the theme in the system as well, for an update in place (usr/share/bootloader/update.sh, theme_update)
   cp -r ${PKG_DIR}/theme/hades ${INSTALL}/usr/share/grub/hades
-  # Hades: the font of the theme, for the names of the systems (hades-systems-menu draws them; the theme itself has its
-  # names in pictures already), and its licence
-  mkdir -p ${INSTALL}/usr/share/grub/hades-names
-    cp ${ROOT}/packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf ${INSTALL}/usr/share/grub/hades-names/Jost.ttf
-    cp ${ROOT}/packages/mediacenter/kodi/brand/src/OFL.txt ${INSTALL}/usr/share/grub/hades-names
 
   mkdir -p ${TOOLCHAIN}/share/grub
      cp -P bootia32.efi bootx64.efi ${TOOLCHAIN}/share/grub

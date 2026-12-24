@@ -137,7 +137,7 @@ def chosen(default, *systems, away=False):
 
 def made(default, *systems, windows=None):
     """the options of hades-systems-menu for these systems, as the init gives them"""
-    out = ["on", "--storage", STORAGE, "--default", default]
+    out = ["on", "--storage", STORAGE, "--default", default, "--lang", "en_gb"]
     if windows is not None:
         out += ["--windows", "%04X:%s" % (windows, sum_of(WINDOWS))]
     for n, blob, name in systems:
@@ -441,7 +441,7 @@ hades_system() {
   elif [ "$1 $2 $3" = "/usr/bin/python3 -I /usr/lib/libreelec/hades-systems-menu" ]; then
     shift 3
     echo "$1" >>@/tool
-    /usr/bin/env -i HADES_FLASH=@/sysroot/flash HADES_MENU_FONT=/nonexistent @PYTHON@ -IB @TOOL@ "$@"
+    /usr/bin/env -i HADES_FLASH=@/sysroot/flash HADES_MENU_PICTURE=/nonexistent @PYTHON@ -IB @TOOL@ "$@"
   elif [ "$1" = /usr/bin/sha256sum ]; then
     @IMAGE@ sha256sum
   elif [ "$*" = "/usr/sbin/blkid -o value -s UUID /dev/sdx2" ]; then
@@ -522,7 +522,7 @@ PC = hashlib.md5(b"4c4c4544-0000\nBOARD-1\n").hexdigest()
 
 def tool(flash, *args):
     """hades-systems-menu on that boot partition"""
-    return subprocess.run([sys.executable, "-IB", MENU_TOOL, *args], env={"HADES_FLASH": str(flash), "HADES_MENU_FONT": "/nonexistent"},
+    return subprocess.run([sys.executable, "-IB", MENU_TOOL, *args], env={"HADES_FLASH": str(flash), "HADES_MENU_PICTURE": "/nonexistent"},
                           capture_output=True, text=True, check=True).stdout.splitlines()
 
 
@@ -575,7 +575,7 @@ def run(case, functions, script, where):
         subprocess.run([VERITY, "put", flash, "hades-protection"], input="level none\n", text=True, check=True)
     if menu.was == "as made here":
         # (the options in the order of the init, and its mark)
-        w = made("0001", windows=0) + BOTH_MADE[7:]
+        w = made("0001", windows=0) + BOTH_MADE[9:]
         tool(flash, *w, "--mark", hashlib.md5(('BUILD_ID="one"\n' + " ".join(w) + "\n").encode()).hexdigest())
     elif menu.was:
         tool(flash, *menu.was)

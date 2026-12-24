@@ -5,7 +5,7 @@
 menu that there always was. GRUB shows it when the computer starts this disk; the one that is chosen starts.
 
 usage: hades-systems-menu on --storage <UUID> --default <hades or NNNN> [--system NNNN:<SHA-256>=<name>]...
-                             [--windows NNNN:<SHA-256>] [--mark <word>]
+                             [--windows NNNN:<SHA-256>] [--lang <language of Kodi>] [--mark <word>]
        hades-systems-menu off
        hades-systems-menu forget
        hades-systems-menu text on|off
@@ -33,9 +33,11 @@ the note cannot be written, nothing starts by itself but LibreELEC Hades.
 It is off until a person turns it on, and then the boot partition gets
   EFI/BOOT/hades-systems/menu.cfg            the entries
   EFI/BOOT/hades-systems/tries               the note of above, which GRUB writes in place (an environment block)
-  EFI/BOOT/hades-systems/<mode>/<n>.png      the names, drawn, light and dark (<n>-on.png), for each screen that the
-                                             theme of the boot menu has a folder for (GRUB writes with fonts of one bit
-                                             per pixel). Without them GRUB writes the names itself.
+  EFI/BOOT/hades-systems/<mode>/<n>.png      the names, light and dark (<n>-on.png), for each screen that the theme of
+                                             the boot menu has a folder for (GRUB writes with fonts of one bit per
+                                             pixel), drawn by the program of the screens before the interface
+                                             (hades-picture menu), what is said under them in the language given.
+                                             Without them GRUB writes the names itself, in English.
   a block of lines in EFI/BOOT/grub.cfg, before its first entry, which shows that menu where the file is there.
 "off" takes them all away: grub.cfg is byte for byte the one of before. The entries of grub.cfg are not touched, and
 what goes wrong with the menu of the systems leaves the start menu that there always was: no file, a file that GRUB
@@ -60,10 +62,11 @@ nothing was changed that is seen at a start.
 import os
 import re
 import shutil
+import subprocess
 import sys
 
 FLASH = os.environ.get('HADES_FLASH', '/flash')
-FONT = os.environ.get('HADES_MENU_FONT', '/usr/share/grub/hades-names/Jost.ttf')
+PICTURE = os.environ.get('HADES_MENU_PICTURE', '/usr/bin/hades-picture')
 BOOT = os.path.join(FLASH, 'EFI', 'BOOT')
 MENU = os.path.join(BOOT, 'grub.cfg')
 THEME = os.path.join(BOOT, 'hades')
@@ -99,9 +102,8 @@ BLOCK = [
 
 HADES = 'LibreELEC Hades'
 MORE = 'More options'
-SAY_HADES = 'Starts the system of this disk.'
-SAY_OTHER = 'Restarts the computer into it, for this start only.'
-SAY_MORE = 'The internal disks, Live and the installer.'
+# What the pictures say of each: texts of the screens before the interface (LibreELEC-settings, 34796 to 34799)
+SAY_HADES, SAY_OTHER, SAY_MORE, DRAWN_MORE = '34796', '34797', '34798', '34799'
 REFUSED = 'This PC did not accept the choice. Nothing was changed.'
 CAME_BACK = 'did not start: this PC came back here twice.'
 NO_CLOCK = 'may not start: the clock of this PC does not keep the time, so it cannot be told.'
@@ -190,11 +192,6 @@ function hades_other {
 	fi
 }
 ''' % {'refused': REFUSED, 'back': CAME_BACK, 'clock': NO_CLOCK, 'note': NO_NOTE, 'hades': HADES}
-# The chosen entry is written dark on a white plate, the others light on the background, as in the boot menu
-# (packages/tools/grub/theme/src/make-boot-theme.py: TITLE, DESC, ON_FOCUS, ON_FOCUS_SOFT)
-INK = {'': ((245, 247, 255), (158, 166, 181)), '-on': ((11, 11, 13), (85, 87, 93))}
-
-
 class Stop(Exception):
     """a reason not to do it: a word for the one who called, and a line for a person"""
 
@@ -298,8 +295,8 @@ def without_block(data):
 # ---- the file of the menu
 
 def entries(args):
-    """[(identifier, name, what is said of it, the lines that start it, the SHA-256 of its entry)], the first the one of
-    this disk"""
+    """[(identifier, name, the text that is said of it, the lines that start it, the SHA-256 of its entry)], the first
+    the one of this disk"""
     out = [('hades', HADES, SAY_HADES, [
         '\tset hades_menu="run"', '\texport hades_menu', '\tconfigfile "${prefix}/grub.cfg"'], '')]
     others = [(n, s, clean(name, n)) for n, s, name in args['systems']]
@@ -368,11 +365,18 @@ def menu_file(args, rows):
         '\tfi',
         'done',
         'if [ -n "${theme}" ]; then',
+        '# (its heading is in the language of the start menu: the init, hades_menu_lang)',
+        '\tset hades_look="${prefix}/hades/${gfxterm_mode}"',
+        '\tif [ -f "${prefix}/hades-lang/ready" ]; then',
+        '\t\tif [ -f "${prefix}/hades-lang/${gfxterm_mode}/systems.txt" ]; then',
+        '\t\t\tset hades_look="${prefix}/hades-lang/${gfxterm_mode}"',
+        '\t\tfi',
+        '\tfi',
         '\tif [ -f "${prefix}/hades-systems/${gfxterm_mode}/drawn" ]; then',
         '\t\tset icondir="${prefix}/hades-systems/${gfxterm_mode}"',
-        '\t\tset theme="${prefix}/hades/${gfxterm_mode}/%s.txt"' % theme,
+        '\t\tset theme="${hades_look}/%s.txt"' % theme,
         '\telse',
-        '\t\tset theme="${prefix}/hades/${gfxterm_mode}/systems-text.txt"',
+        '\t\tset theme="${hades_look}/systems-text.txt"',
         '\tfi',
         'fi',
         '# (without another system there is no entry, and GRUB goes on with grub.cfg)',
@@ -393,55 +397,21 @@ def tries_file():
     return b'# GRUB Environment Block\n'.ljust(1024, b'#')
 
 
-def geometry(path):
-    """how the names are drawn for one screen, from the lines of its theme (make-boot-theme.py, systems_themes)"""
-    text = read(path).decode('utf-8')
-    m = re.search(r'^# hades-rows: (.*)$', text, re.M)
-    d = {k: float(v) for k, v in (w.split('=') for w in m.group(1).split())}
-    for key in ('icon_width', 'icon_height'):
-        d[key] = int(re.search(r'^  %s = ([0-9]+)$' % key, text, re.M).group(1))
-    return d
-
-
-def draw(rows, geo, folder):
-    """the pictures of the names for one screen"""
-    from PIL import Image, ImageDraw, ImageFont
-
-    def line(text, px, weight, tracking):
-        """a line of text as a mask, drawn four times as large and brought down, and the row of its baseline"""
-        ss = 4
-        f = ImageFont.truetype(FONT, int(round(px * ss)), layout_engine=ImageFont.Layout.BASIC)
-        f.set_variation_by_axes([weight])
-        up, down = f.getmetrics()
-        track, x, at = tracking * px * ss, 2.0 * ss, []
-        for ch in text:
-            at.append(x)
-            x += f.getlength(ch) + track
-        base = -(-(up + 2 * ss) // ss) * ss
-        size = (int(x + 2 * ss) // ss + 1) * ss, -(-(base + down + 2 * ss) // ss) * ss
-        img = Image.new('L', size, 0)
-        d = ImageDraw.Draw(img)
-        for ch, cx in zip(text, at):
-            d.text((int(round(cx)), base), ch, font=f, fill=255, anchor='ls')
-        return img.resize((size[0] // ss, size[1] // ss), Image.Resampling.BOX), base // ss
-
-    w, h = geo['icon_width'], geo['icon_height']
-    for n, (_, name, say, _, _) in enumerate(rows):
-        for tail, inks in INK.items():
-            out = Image.new('RGBA', (w, h), (0, 0, 0, 0))
-            for text, px, y, weight, tracking, ink in (
-                    (name, geo['title'], geo['title_base'], 500, 0.01, inks[0]),
-                    (say, geo['desc'], geo['desc_base'], 340, 0.005, inks[1])):
-                if not px:
-                    continue
-                mask, base = line(text, px, weight, tracking)
-                if mask.size[0] > w - geo['left']:
-                    raise ValueError('%s does not fit its row' % text)
-                # (one colour all over, and the edge of the letters in the alpha alone)
-                layer = Image.new('RGBA', mask.size, ink + (0,))
-                layer.putalpha(mask)
-                out.alpha_composite(layer, (int(round(geo['left'])), max(0, int(round(y)) - base)))
-            out.save(os.path.join(folder, 'hades-system-%d%s.png' % (n, tail)))
+def draw(rows, lang, folder):
+    """the pictures of the names, for every screen that the theme has; how many screens. Whatever goes wrong with one, it
+    has not the file "drawn", and GRUB writes the names itself"""
+    path = os.path.join(folder, 'rows')
+    with open(path, 'w', encoding='ascii') as f:
+        for n, (i, name, say, _, _) in enumerate(rows):
+            f.write('%d\t%s\t%s\n' % (n, DRAWN_MORE if i == 'more' else '=' + name, say))
+    try:
+        r = subprocess.run([PICTURE, 'menu', lang, THEME, folder, path], capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            print('the names are not drawn: ' + (r.stderr or r.stdout).strip(), file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as e:
+        print('the names are not drawn: %s' % e, file=sys.stderr)
+    os.remove(path)
+    return sum(os.path.isfile(os.path.join(folder, mode, 'drawn')) for mode in os.listdir(folder))
 
 
 # ---- the commands
@@ -479,21 +449,7 @@ def turn_on(args):
     clear(FOLDER + '.old')
     try:
         os.makedirs(new)
-        drawn = 0
-        name = 'systems.txt' if len(rows) <= 4 else 'systems-list.txt'
-        for mode in sorted(os.listdir(THEME)) if os.path.isdir(THEME) else []:
-            theme = os.path.join(THEME, mode, name)
-            if not re.fullmatch('[0-9]+x[0-9]+', mode) or not os.path.isfile(theme):
-                continue
-            folder = os.path.join(new, mode)
-            os.makedirs(folder)
-            try:
-                draw(rows, geometry(theme), folder)
-                open(os.path.join(folder, 'drawn'), 'wb').close()
-                drawn += 1
-            except Exception as e:  # noqa: BLE001 (whatever it is, GRUB writes the names itself)
-                print('the names are not drawn for %s: %s' % (mode, e), file=sys.stderr)
-                clear(folder)
+        drawn = draw(rows, args['lang'], new)
         write(os.path.join(new, TRIES), tries_file())
         write(os.path.join(new, 'menu.cfg'), menu_file(args, rows))
         os.sync()  # (all of the pictures at once: one by one takes long on a USB drive)
@@ -552,7 +508,7 @@ def status():
 
 def arguments(argv):
     """the arguments of "on", or None"""
-    d = {'systems': [], 'windows': (), 'default': '', 'storage': '', 'mark': ''}
+    d = {'systems': [], 'windows': (), 'default': '', 'storage': '', 'mark': '', 'lang': 'en_gb'}
     it = iter(argv)
     for a in it:
         v = next(it, None)
@@ -567,6 +523,8 @@ def arguments(argv):
             d['windows'] = tuple(v.split(':'))
         elif a == '--mark' and re.fullmatch('[0-9a-f]{1,64}', v):
             d['mark'] = v
+        elif a == '--lang' and re.fullmatch('[a-z_@]{2,13}', v):
+            d['lang'] = v
         elif a == '--default' and re.fullmatch('hades|[0-9A-F]{4}', v):
             d['default'] = v
         elif a == '--storage' and re.fullmatch('[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', v):

@@ -1972,19 +1972,22 @@ stage_bootallow() {
 stage_systemsmenu() {
   local bb L v m T=$RG_W/le-systemsmenu S=projects/Generic/filesystem/usr/lib/libreelec/hades-systems-menu
   local D=packages/sysutils/busybox/scripts/internal-disks I=packages/tools/installer/scripts/installer-bootmenus
-  local TH=packages/tools/grub/theme/hades J=packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf
+  local TH=packages/tools/grub/theme/hades P=$RG_W/systems-picture
   local C=${REGRESS_LE_BUILD:-}/toolchain/bin/grub-script-check
   bb=$(busybox_of_image)
-  rg_le_tree "$T" $S $D $I $TH $J ${S%/*}/hades-menu-once ${S%/lib/*}/share/bootloader/update.sh
+  m=$(screens_made) || { rg_item systems-menu FAILED "${m:-the build folder}"; return 1; }
+  # (the names are drawn by the program of the screens, built for this computer)
+  printf '#!/bin/bash\nexec "%s/screens-test" "%s/kit" "$@"\n' "$RG_W/screens" "$RG_W/screens" > "$P"; chmod 755 "$P"
+  rg_le_tree "$T" $S $D $I $TH ${S%/*}/hades-menu-once ${S%/lib/*}/share/bootloader/update.sh
   if [ -z "$bb" ] || [ ! -f "$T/$S" ] || [ ! -f "$MN/today/EFI_BOOT_grub.cfg" ] || [ ! -x "$C" ]; then
     rg_item systems-menu FAILED "no busybox of the image, no grub-script-check, no menus of today (stage menus) or no hades-systems-menu at $REGRESS_LE_REF"
     return 1
   fi
   L=$RG_W/logs/systems-menu.log
-  rg_log "$L" $RG_PY "$HERE/systems_menu_test.py" "$T/$S" "$T/$D" "$T/$I" "$bb" "$MN/today" "$T/$TH" "$T/$J" "$RG_W/systems-menu" "$C"
+  rg_log "$L" $RG_PY "$HERE/systems_menu_test.py" "$T/$S" "$T/$D" "$T/$I" "$bb" "$MN/today" "$T/$TH" "$P" "$RG_W/systems-menu" "$C"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item systems-menu "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq -f S%g 1 27) U1 U2; do
+  for m in $(seq -f S%g 1 29) U1 U2; do
     if grep -a -q "^ok: mutation $m caught" "$L"; then rg_item systems-menu.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m caught" "$L" | cut -c5-150)"
     else rg_item systems-menu.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done

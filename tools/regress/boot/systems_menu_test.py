@@ -14,7 +14,8 @@ update.sh and hades-menu-once, beside the script in its tree), run by the busybo
 grub-script-check too, where there is one. No disk, no firmware: only the work folder.
 
 usage: systems_menu_test.py <hades-systems-menu> <internal-disks> <installer-bootmenus> <busybox> <folder of the menus of
-       today> <theme folder> <Jost.ttf> <work folder> [<grub-script-check>]
+       today> <theme folder> <hades-picture> <work folder> [<grub-script-check>]
+(<hades-picture>: a program that answers "menu ..." as the one of the image does)
 """
 import hashlib
 import importlib.machinery
@@ -27,7 +28,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-SCRIPT, DISKS, BOOTMENUS, BUSYBOX, MENUS, THEME, FONT, WORK = [os.path.abspath(a) for a in sys.argv[1:9]]
+SCRIPT, DISKS, BOOTMENUS, BUSYBOX, MENUS, THEME, PICTURE, WORK = [os.path.abspath(a) for a in sys.argv[1:9]]
 CHECK = os.path.abspath(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else ''
 GRUB_CFG = open(os.path.join(MENUS, 'EFI_BOOT_grub.cfg'), 'rb').read()
 STORAGE = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'
@@ -65,8 +66,8 @@ def all_of(root):
     return out
 
 
-def run(script, root, *args, font=FONT, python=('-I', '-B')):
-    env = {'PATH': os.environ['PATH'], 'HADES_FLASH': root, 'HADES_MENU_FONT': font}
+def run(script, root, *args, picture=PICTURE, python=('-I', '-B')):
+    env = {'PATH': os.environ['PATH'], 'HADES_FLASH': root, 'HADES_MENU_PICTURE': picture}
     p = subprocess.run([sys.executable, *python, script, *args], capture_output=True, env=env, text=True)
     return p.returncode, p.stdout.split('\n')[:-1], p.stderr
 
@@ -380,6 +381,16 @@ def everything(script, quiet=False):
     ok(grub(text, f, end, **G, BACK='y', STORAGE_THERE='') == ['timeout=05 default=boot0001 ' + drawn], 'without its storage there is no such restart')
     ok(grub(text, f, end, **{**G, 'gfxterm_mode': '640x480'}) ==
        ['timeout=05 default=boot0001 theme=(hd1,gpt1)/EFI/BOOT/hades/640x480/systems-text.txt icondir=none'], 'a screen without pictures: the names written by GRUB')
+    spanish = f'{f}/EFI/BOOT/hades-lang/1280x800'
+    os.makedirs(spanish)
+    open(f'{spanish}/systems.txt', 'w').close()
+    ok(grub(text, f, end, **G) == ['timeout=05 default=boot0001 ' + drawn], 'a language that is not whole on the disk is not used')
+    open(f'{f}/EFI/BOOT/hades-lang/ready', 'w').close()
+    ok(grub(text, f, end, **G) == ['timeout=05 default=boot0001 ' + drawn.replace('/hades/', '/hades-lang/')],
+       'its heading in the language of the start menu')
+    ok(grub(text, f, end, **{**G, 'gfxterm_mode': '640x480'}) ==
+       ['timeout=05 default=boot0001 theme=(hd1,gpt1)/EFI/BOOT/hades/640x480/systems-text.txt icondir=none'], 'and in English on a screen that it has not')
+    shutil.rmtree(f'{f}/EFI/BOOT/hades-lang')
     ok(grub(text, f, end, timeout='05') == ['timeout=05 default=boot0001 theme=none icondir=none'], 'the text menu stays the text menu')
     G['chosen_by'] = 'person'
     ok(grub(text, f, 'entry1', **G) == ['bootnext 0001', 'reboot'], 'another system: its entry of the firmware for the next start, and a restart')
@@ -418,10 +429,17 @@ def everything(script, quiet=False):
                  a[3].getbbox()[2] < size[0] and a[3].getbbox()[1] > 0 and os.path.exists(f'{at}/{m}/drawn') and
                  len(os.listdir(f'{at}/{m}')) == 7)
     ok(modes and good == len(modes) == (1 if quiet else 16), f'the names are drawn for {good} of {len(modes)} screens, light and dark, in the size of their row')
+    def names(f):
+        return [open(f'{f}/EFI/BOOT/hades-systems/1280x800/hades-system-{n}.png', 'rb').read() for n in (0, 1)]
+    english = names(f)
+    f = flash('spanish')
+    run(script, f, *ON, '--lang', 'es_es')
+    ok(os.path.exists(f'{f}/EFI/BOOT/hades-systems/1280x800/drawn') and all(a != b for a, b in zip(english, names(f))),
+       'what is said under each name is in the language given')
     f = flash('nofont')
-    r = run(script, f, *ON, font='/nonexistent')
+    r = run(script, f, *ON, picture='/nonexistent')
     ok(r[0] == 0 and r[1] == ['drawn=0', 'systems=on'] and sorted(os.listdir(f'{f}/EFI/BOOT/hades-systems')) == ['menu.cfg', 'tries'],
-       'without the font the menu is there all the same, and GRUB writes the names')
+       'without that program the menu is there all the same, and GRUB writes the names')
 
     # the text-only menu
     f = flash('text')
@@ -453,7 +471,7 @@ def cuts(script, ok):
             before = all_of(f)
             if way != 'on':
                 run(script, f, *ON)
-            os.environ['HADES_FLASH'], os.environ['HADES_MENU_FONT'] = f, '/nonexistent'
+            os.environ['HADES_FLASH'], os.environ['HADES_MENU_PICTURE'] = f, '/nonexistent'
             loader = importlib.machinery.SourceFileLoader('hsm', script)
             m = importlib.util.module_from_spec(importlib.util.spec_from_loader('hsm', loader))
             loader.exec_module(m)
@@ -591,7 +609,7 @@ MUTATIONS = (
     ('no look at the GRUB of the disk', 'if not has_bootnext():', 'if False:'),
     ('the lines in grub.cfg before the menu that they show', "        if os.path.lexists(FOLDER):\n            os.rename(FOLDER, FOLDER + '.old')",
      "        swap(MENU, after)\n        if os.path.lexists(FOLDER):\n            os.rename(FOLDER, FOLDER + '.old')"),
-    ('the chosen name in the light of the others', "'-on': ((11, 11, 13), (85, 87, 93))", "'-on': ((245, 247, 255), (158, 166, 181))"),
+    ('names that are not drawn are taken as drawn', '/hades-systems/${gfxterm_mode}/drawn" ]; then', '/hades-systems/menu.cfg" ]; then'),
     ('a block of other lines taken as its own', 'or lines[marks[0]:marks[1] + 1] != BLOCK', ''),
     ('restarts of LibreELEC Hades stop at the menu', "'\\t\\t\\t\\tset timeout=0',", "'\\t\\t\\t\\tset hades_x=0',"),
     ('it starts the loader of the other system', '\t\tif bootnext "$1"; then\n\t\t\treboot\n\t\tfi\n', '\t\tchainloader "/EFI/x/$1"\n'),
@@ -613,6 +631,8 @@ MUTATIONS = (
     ('the menu also where there is no other system', "'if [ -n \"${hades_there}\" ]; then',", "'if [ -n \"yes\" ]; then',"),
     ('a restart that did not get there leaves no menu, for ever', "'\\t\\tif [ \"${hades_came}\" != \"x\" ]; then',", "'\\t\\tif [ \"${hades_came}\" != \"y\" ]; then',"),
     ('a clean start that was asked for goes to the other system', "'\\tif [ -e \"/${hades_file}\" ]; then',", "'\\tif [ -e \"/x${hades_file}\" ]; then',"),
+    ('what is said of each in English, whatever was chosen', "[PICTURE, 'menu', lang, ", "[PICTURE, 'menu', 'en_gb', "),
+    ('a language that is not whole is used', '-f "${prefix}/hades-lang/ready" ]', '-n "${prefix}" ]'),
 )
 
 
