@@ -82,7 +82,7 @@ if [ "$(cat /what)" = recover ]; then
   echo "GUEST rc $?"
   finish
 fi
-mount -o rw,noatime /dev/vda2 /storage || finish
+mount -o rw,noatime$(cat /options) /dev/vda2 /storage || finish
 if [ "$(cat /what)" = grub ]; then
   mount -o remount,rw /flash
   to=/flash/EFI/BOOT/grubx64.efi
@@ -278,8 +278,9 @@ def make_disk(path, work, state):
                 shutil.copyfileobj(src, f)
 
 
-def guest(work, script, state):
-    """One run of the functions: the disk before it, and the writes that it made (sector, bytes) with None for a flush."""
+def guest(work, script, state, options=''):
+    """One run of the functions: the disk before it, and the writes that it made (sector, bytes) with None for a flush.
+    options: more of the mount of the storage, for a mutant."""
     disk, log = os.path.join(work, 'disk.img'), os.path.join(work, 'writes.log')
     make_disk(disk, work, state)
     with open(disk, 'rb') as f:
@@ -288,7 +289,7 @@ def guest(work, script, state):
         pass
     with open(os.path.join(work, 'initrd'), 'wb') as f:
         f.write(cpio([('init', 0o100755, GUEST.encode()), ('functions.sh', 0o100644, script.encode()),
-                      ('what', 0o100644, state.encode())]))
+                      ('what', 0o100644, state.encode()), ('options', 0o100644, options.encode())]))
     out = subprocess.run(
         ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-machine', 'q35', '-m', '1024', '-smp', '2', '-nodefaults',
          '-display', 'none', '-serial', 'stdio', '-no-reboot', '-kernel', KERNEL, '-initrd', os.path.join(work, 'initrd'),
@@ -388,8 +389,8 @@ def check(name, ok, words=''):
     print(('ok   ' if ok else 'FAIL ') + name + (f': {words}' if words and not ok else ''), flush=True)
 
 
-def one(script, state):
-    before, writes, said = guest(WORK, script, state)
+def one(script, state, options=''):
+    before, writes, said = guest(WORK, script, state, options)
     bad, seen, last = cuts(before, writes, WORK)
     return bad, seen, last, said, len(writes)
 
@@ -398,6 +399,7 @@ ORDERS = ('in order', 'reordered')
 RULES = {'kernel': 'KERNEL can always be loaded', 'journal': 'both of the same system, or a whole journal',
          'copies': 'a journal always has its copies', 'grub': 'GRUB is whole'}
 HELD = '; } 9<"$2"'
+NO_FLUSH = ',barrier=0'
 # (its name, the state, the rule that has to fail, what is taken out and what is in its place, how many times)
 MUTANTS = {
     'C1': ('the file of before is not held', 'update', 'kernel', '&& sync "$2" /flash' + HELD, '&& sync "$2" /flash; }', 1),
@@ -475,11 +477,17 @@ def main():
             check('grub: at the end the new one', fat.read('EFI/BOOT/grubx64.efi') == GRUB['new'])
         fsck = subprocess.run([tool('fsck.fat'), '-n', f.name], env=ENV, capture_output=True, text=True)
         check(f'{state}: at the end nothing for fsck.fat to repair', fsck.returncode == 0, fsck.stdout[-300:])
+    # C2 waits with a "sync" of the whole computer, which flushes the disk through the ext4 of the storage alone. What the
+    # kernel had already written of the boot partition by then is kept, and C2 shows nothing wrong: a matter of luck (with a
+    # second "sync" it is so every time). For C2 alone the storage never flushes; the functions as they are do not need it.
+    bad = one(script, 'update', NO_FLUSH)[0]
+    check('update, with no flush from the storage: the same rules hold', not bad, f'failed: {sorted(bad)}')
     for name, (words, state, rule, what, put_in, times) in MUTANTS.items():
+        options = NO_FLUSH if name == 'C2' else ''
         if script.count(what) != times:
             check(f'mutation {name} caught ({words})', False, f'its text is {script.count(what)} times in the scripts')
             continue
-        bad = one(script.replace(what, put_in), state)[0]
+        bad = one(script.replace(what, put_in), state, options)[0]
         check(f'mutation {name} caught ({words})', any(r == rule for _, r in bad), f'failed: {sorted(bad)}')
 
 
