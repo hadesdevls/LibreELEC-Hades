@@ -329,11 +329,14 @@ void Exit3D()
   check(Has(sm, "  if (currentMode != mode)\n  {\n    CServiceBroker::GetWinSystem()->GetGfxContext().SetStereoMode(mode);"),
         "ApplyStereoMode(): nothing set where 3D is off already");
   const std::string gbm = Read("xbmc/windowing/gbm/WinSystemGbm.cpp");
-  check(Has(gbm, "    const bool aviCtaVic = connector->SupportsProperty(STEREO::NVIDIA_3D_AVI_CTA_VIC);\n"
-                 "    for (STEREO::Offer& offer : offers)\n    {\n"
-                 "      const uint8_t vic = STEREO::FormatNamed(modes[offer.base], aviCtaVic)\n"
-                 "                              ? STEREO::VicOf(modes[offer.base])\n"
-                 "                              : uint8_t{0};"),
+  check(Has(Body(gbm, "bool CWinSystemGbm::GetStereoOffers("),
+            "    STEREO::AddInfoFrameOffers(offers, modes, edid, infoFrame == StereoInfoFrame::ALL_FORMATS);") &&
+            Has(Body(gbm, "CWinSystemGbm::StereoInfoFrame CWinSystemGbm::LookAtStereoInfoFrame() const"),
+                "    told = connector->SupportsProperty(STEREO::NVIDIA_3D_AVI_CTA_VIC)\n"
+                "               ? StereoInfoFrame::ALL_FORMATS\n"
+                "               : StereoInfoFrame::NOT_2160P_30HZ;") &&
+            Has(Read("xbmc/windowing/gbm/drm/DRMStereo.h"),
+                "    const uint8_t vic = FormatNamed(mode, aviCtaVic) ? VicOf(mode) : uint8_t{0};"),
         "GetStereoOffers(): a half layout at 2160p told by the InfoFrame where the EDID declares it; at 24 to 30 Hz "
         "only where the driver names the format by its CTA-861 number (NV_HDMI_3D_AVI_CTA_VIC), whatever the HDMI "
         "version of the display, as the kernel");

@@ -45,7 +45,7 @@ choice() {
 # that exercises its edit. A surviving edit must still face every scenario.
 first=${5:-off}
 case $first in
-  off|off-made|on-none|on-kept|on-refused|on-unknown|flow) ;;
+  off|off-made|on-none|on-kept|on-kept-60|on-refused|on-refused-60|on-unknown|flow) ;;
   *) echo "ERROR: invalid scenario"; exit 2 ;;
 esac
 if [ -n "${5:-}" ] && [ "$jobs" != 1 ]; then
@@ -53,7 +53,7 @@ if [ -n "${5:-}" ] && [ "$jobs" != 1 ]; then
   exit 2
 fi
 runs=("$first")
-for run in off off-made on-none on-kept on-refused on-unknown flow; do
+for run in off off-made on-none on-kept on-kept-60 on-refused on-refused-60 on-unknown flow; do
   if [ "$run" != "$first" ]; then runs+=("$run"); fi
 done
 # A zero exit with a missing or empty check must never pass.

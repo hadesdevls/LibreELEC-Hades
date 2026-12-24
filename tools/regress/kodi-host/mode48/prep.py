@@ -159,7 +159,7 @@ DOUBLED_CONST = '''  // Hades: one made for a video (AddDoubled())
   }
 '''
 DOUBLED_MODIFIABLE = '''  // Hades: one made for a video (AddDoubled()), as a copy: it is never changed (a calibration
-  // made in it is not kept; it has the one of the 24 Hz mode that it is made of)
+  // made in it is not kept; it has the one of the mode that it is made of)
   if (IsDoubled(resolution))
   {
     std::unique_lock lock(m_critical);
@@ -218,9 +218,11 @@ if KIND == 'before':
 write('extracted.cpp', text)
 
 # ---------------------------------------------------------------------------------------------- inc/
-WORLD = ['ServiceBroker.h', 'application/Application.h', 'dialogs/GUIDialogYesNo.h', 'filesystem/File.h',
+WORLD = ['ServiceBroker.h', 'application/Application.h', 'dialogs/GUIDialogKaiToast.h', 'dialogs/GUIDialogYesNo.h',
+         'filesystem/File.h',
          'guilib/GUIComponent.h', 'guilib/GUIUtils.h', 'guilib/GUIWindowManager.h', 'jobs/JobManager.h',
-         'messaging/helpers/DialogHelper.h', 'settings/AdvancedSettings.h', 'settings/DisplaySettings.h',
+         'messaging/helpers/DialogHelper.h', 'resources/LocalizeStrings.h', 'resources/ResourcesComponent.h',
+         'settings/AdvancedSettings.h', 'settings/DisplaySettings.h',
          'settings/Settings.h', 'settings/SettingsComponent.h', 'utils/Digest.h', 'utils/StringUtils.h',
          'utils/Variant.h', 'utils/log.h', 'windowing/GraphicContext.h', 'windowing/WinSystem.h',
          'windowing/gbm/WinSystemGbm.h', 'GraphicContext.h']

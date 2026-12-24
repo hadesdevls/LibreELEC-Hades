@@ -14,6 +14,8 @@
 //    1080p told, at "Automatic, keep 2160p" 2160p untold; the display's own 2160p first; where WinSystemGbm.cpp reads
 //    the setting, the setting and its strings;
 //  - the 2160p output at 47.952 and 48 Hz, manual and automatic, down to the size of an eye;
+//  - a 48 Hz mode made for the video ("Try 48 Hz on this display", either form) on a display with frame packing at
+//    1080p24: at 48 side by side at 2160p, untold, never the rate of another mode; at 24 frame packing, as ever;
 //  - whether a source is what a buffering waited for (SourceRate.h, SourceLimited()), the counts of the file cache
 //    (FileCache.cpp) and where the player takes them (VideoPlayer.cpp).
 // Prints a FAIL line for each failed check, then "<n> checks" and "<n> failed".
@@ -21,6 +23,7 @@
 #include "cores/VideoPlayer/SourceRate.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayShape.h"
 #include "guilib/StereoOutputChoice.h"
+#include "windowing/Mode48.h"
 #include "windowing/gbm/drm/DRMStereo.h"
 
 #include <cmath>
@@ -323,6 +326,73 @@ void ProjectorRates()
   }
 }
 
+void MadeRates()
+{
+  using namespace KODI::WINDOWING::GBM::STEREO;
+  namespace output = KODI::GUILIB::STEREO_OUTPUT;
+  namespace mode48 = KODI::WINDOWING::MODE48;
+  constexpr uint32_t sync = mode48::FLAG_PHSYNC | mode48::FLAG_PVSYNC;
+  constexpr RenderStereoMode sbs = RenderStereoMode::SPLIT_VERTICAL;
+  const Mode uhd60{594000, 3840, 4016, 4104, 4400, 0, 2160, 2168, 2178, 2250, 0, sync};
+  const Mode uhd24{297000, 3840, 5116, 5204, 5500, 0, 2160, 2168, 2178, 2250, 0, sync};
+  const Mode hd24{74250, 1920, 2558, 2602, 2750, 0, 1080, 1084, 1089, 1125, 0, sync};
+  for (const Mode& from : {uhd60, uhd24})
+    for (const bool fractional : {true, false})
+    {
+      const auto rated = [&](Mode mode, uint32_t layout)
+      {
+        if (fractional)
+          mode.clock = static_cast<uint32_t>(std::lround(mode.clock / 1.001));
+        mode.flags |= layout;
+        return mode;
+      };
+      mode48::Timing base;
+      base.clock = static_cast<int>(from.clock), base.flags = sync;
+      base.hdisplay = from.hdisplay, base.hsyncStart = from.hsyncStart, base.hsyncEnd = from.hsyncEnd;
+      base.htotal = from.htotal, base.vdisplay = from.vdisplay, base.vsyncStart = from.vsyncStart;
+      base.vsyncEnd = from.vsyncEnd, base.vtotal = from.vtotal;
+      const std::optional<mode48::Timing> timing = mode48::Made(base, fractional);
+      const std::string which = std::string(from.htotal == 4400 ? "of the 60 Hz mode" : "of the 24 Hz mode") +
+                                (fractional ? ", 47.952 Hz" : ", 48 Hz");
+      check(timing.has_value(), "a 48 Hz mode is made", which);
+      if (!timing)
+        continue;
+      Mode made = from;
+      made.clock = static_cast<uint32_t>(timing->clock);
+      // (as if it were in the list of the connector: it is not, and Kodi asks for no 3D mode of it, below)
+      const std::vector<Mode> modes = {uhd60,
+                                       rated(uhd24, 0),
+                                       rated(hd24, 0),
+                                       rated(hd24, FLAG_3D_FRAME_PACKING),
+                                       rated(hd24, FLAG_3D_TOP_AND_BOTTOM),
+                                       made};
+      const std::vector<Offer> offers = Offers(modes);
+      Allowed film;
+      film.pictureRate = fractional ? 48000.0 / 1001 : 48.0;
+      check(std::fabs(RefreshRate(made) - film.pictureRate) < 0.001 && TakesStereo(modes, {}),
+            "... at the rate of the video, on a display with 3D", which);
+      const bool prefer = PrefersTopAndBottom(offers, 5, film);
+      const bool pack = output::MayDrawForFramePacking(sbs, true) && prefer;
+      check(!prefer && Choose(offers, 5, Arrangement::SIDE_BY_SIDE, film) == Choice{} &&
+                Choose(offers, 5, ArrangementToChoose(pack, pack, false), film) == Choice{} &&
+                Choose(offers, 5, Arrangement::TOP_AND_BOTTOM, film) == Choice{},
+            "at 48 the frame packing of 24 Hz is not taken: side by side at 2160p", which);
+      check(ShownOf(LayoutOf(made.flags), Layout::NONE, true, false) == Shown::SIDE_BY_SIDE_UNTOLD,
+            "... shown untold", which);
+      film.pictureRate /= 2;
+      const bool prefer24 = PrefersTopAndBottom(offers, 1, film);
+      const bool pack24 = output::MayDrawForFramePacking(sbs, true) && prefer24;
+      check(pack24 && Choose(offers, 1, ArrangementToChoose(pack24, pack24, false), film) ==
+                          Choice{Layout::FRAME_PACKING, 2, 3, false},
+            "a film at 24 on the same display: frame packing", which);
+    }
+  const std::string get = Body(Read("xbmc/windowing/gbm/WinSystemGbm.cpp"), "bool CWinSystemGbm::GetStereoOutputMode(");
+  const size_t said = get.find("if (!entry.strDoubledFrom.empty())"), asked = get.find("STEREO::Choose(");
+  const size_t left = get.find("if (entry.strId.empty())\n    return false;");
+  check(said < left && left < asked && asked != std::string::npos,
+        "WinSystemGbm.cpp: of a made mode, which has no place in the list, no 3D mode is asked for: it stays");
+}
+
 void Source()
 {
   using SOURCE_RATE::SourceLimited;
@@ -351,6 +421,7 @@ int main()
   Stop();
   StereoChoice();
   ProjectorRates();
+  MadeRates();
   Source();
   std::printf("%d checks\n%d failed\n", checks, failures);
   return failures ? 1 : 0;

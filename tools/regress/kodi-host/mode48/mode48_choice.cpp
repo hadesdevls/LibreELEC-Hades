@@ -12,13 +12,17 @@
  *     and the whole log); built from the code before the setting (prep.py before) and from the tree, the two files
  *     must be the same. The tree's, besides: nothing made, nothing of a mode made read, no answer read; and where
  *     Kodi takes a mode as wide as the menus, one of their height too if there is one at that rate (2.1).
- *   t <kodi tree> on-none|on-kept|on-refused|on-unknown: the grid with the setting on, each display with no answer,
- *     having kept the mode, having refused it, and not known: each choice against what the rules give from what Kodi
- *     chose with the setting off (the mode it would have, its rate, the modes that the display lists, the 24 Hz mode
- *     that the kernel's tables make the 48 Hz mode of, the override and the whole-number multiple of Kodi's log): the
- *     mode, what it is made of, where it is (no list, no string, no other choice meets it), and what the log says;
+ *   t <kodi tree> on-none|on-kept|on-kept-60|on-refused|on-refused-60|on-unknown: the grid with the setting on, each
+ *     display with no answer, having kept the mode made of its 24 Hz one (as before there was the other one), having
+ *     kept the one made of its 60 Hz one, having refused both, having refused the one of 60 Hz, and not known: each
+ *     choice against what the rules give from what Kodi chose with the setting off (the mode it would have, its rate,
+ *     the modes that the display lists, the 60 and the 24 Hz mode that the kernel's tables make a 48 Hz one of, what
+ *     its EDID says of its limits, whether it is told of a 3D video, the override and the whole-number multiple of
+ *     Kodi's log): the mode, what it is made of, where it is (no list, no string, no other choice meets it), and what
+ *     the log says;
  *     from inside a mode made, the next choice is the one from Kodi's own choice.
  *   t <kodi tree> flow: the question on the LG C5 of the tests: kept, refused, no answer, closed by something else,
+ *     the other mode asked about with the next video and not in the same one, a 3D video,
  *     refused by the driver, never on the output, the change not made, the video over before it was seen, another
  *     dialog open, another question open, the setting turned off while a question is open and during the dialog, a
  *     display not known, a list made again, the file of the answers.
@@ -62,6 +66,9 @@ struct World
   const Display* display = nullptr;
   // counted
   int allowed = 0, clocks = 0, doubled = 0, outcomes = 0, fileOps = 0, fileReads = 0;
+  // the display is told of the 3D of the video under way, in the mode of Kodi's choice
+  bool told3D = false;
+  std::vector<std::string> toasts;
   // VRR: what it was asked, whether it took the video
   bool vrrTook = false, vrrGivenMade = false;
   // a mode made for a video asked of the graphic context before the choice of "Try 48 Hz on this display" read its
@@ -136,11 +143,11 @@ bool MakeDoubled(const DMode& base, bool ntsc, DMode& made)
   timing.vsyncEnd = base.vse;
   timing.vtotal = base.vt;
   timing.flags = base.flags;
-  const std::optional<MODE48::Timing> doubled = MODE48::Doubled(timing, ntsc);
-  if (!doubled)
+  const std::optional<MODE48::Timing> timing48 = MODE48::Made(timing, ntsc);
+  if (!timing48)
     return false;
   made = base;
-  made.clock = doubled->clock;
+  made.clock = timing48->clock;
   made.preferred = false;
   return true;
 }
@@ -245,13 +252,14 @@ public:
     made.strDoubledFrom = mode.strDoubledFrom;
     return true;
   }
+  bool StereoIsTold(RESOLUTION) const override { return g.told3D; }
   int DoubledModeOutcome() const override
   {
     ++g.outcomes;
     return g.outcome;
   }
   // CWinSystemGbm::SetFullScreen() as far as CDRMUtils::SetMode(): a mode made for a video is made again of the
-  // 24 Hz mode it was made of, which must still be at its place; its outcome is not known until the driver tells
+  // mode it was made of, which must still be at its place; its outcome is not known until the driver tells
   bool SetFullScreen(const RESOLUTION_INFO& res)
   {
     g.set.push_back(res.strMode);
@@ -331,6 +339,20 @@ std::string CGUIUtils::GetHadesString(uint32_t coreId, uint32_t estuaryId)
 {
   g.strings.emplace_back(coreId, estuaryId);
   return g.enGb[coreId];
+}
+CResourcesComponent& CServiceBroker::GetResourcesComponent()
+{
+  static CResourcesComponent resources;
+  return resources;
+}
+std::string CLocalizeStrings::Get(uint32_t id) const
+{
+  g.strings.emplace_back(id, 0);
+  return g.enGb[id];
+}
+void CGUIDialogKaiToast::QueueNotification(eMessageType, const std::string& caption, const std::string& description)
+{
+  g.toasts.push_back(caption + ": " + description);
 }
 DialogResponse KODI::MESSAGING::HELPERS::ShowYesNoDialogText(
     CVariant heading, CVariant text, CVariant noLabel, CVariant yesLabel, uint32_t autoCloseTimeout)
@@ -500,6 +522,11 @@ void CGraphicContext::SetVideoResolution(RESOLUTION res, bool forceUpdate)
 bool DVBRIDGE::DisplayTakesRate(double)
 {
   return true;
+}
+// (native Dolby Vision at 3840x2160 only, as on a display with a mode of that size at the video's rate)
+DVBRIDGE::Rasters DVBRIDGE::RastersNow()
+{
+  return Rasters::ONLY_2160;
 }
 
 namespace
@@ -718,6 +745,7 @@ struct Video
   int w, h;
   bool is3D, progressive, nativeDV;
   WholeMultipleVideo kind;
+  bool told3D = false; // the display is told of its 3D in the mode of Kodi's choice
 };
 const char* KindName(WholeMultipleVideo k)
 {
@@ -739,14 +767,16 @@ std::vector<Video> Videos(bool all)
       all ? std::vector<float>{24000.0f / 1001, 24.0f, 25.0f, 30000.0f / 1001, 48000.0f / 1001, 48.0f, 50.0f,
                                60000.0f / 1001, 60.0f}
           : std::vector<float>{24.0f, 48000.0f / 1001, 48.0f, 60.0f};
-  // each size: SDR (progressive, not known to be, 3D), HDR10, Dolby Vision, and for native Dolby Vision
+  // each size: SDR (progressive, not known to be, 3D that the display is told of and not), HDR10, Dolby Vision, and for
+  // native Dolby Vision
   std::vector<Video> v;
   for (const float fps : rates)
     for (const auto& [w, h] : std::vector<std::pair<int, int>>{{1280, 720}, {1920, 1080}, {3840, 2160}})
     {
       v.push_back({fps, w, h, false, true, false, WholeMultipleVideo::SDR});
       v.push_back({fps, w, h, false, false, false, WholeMultipleVideo::SDR});
-      v.push_back({fps, w, h, true, true, false, WholeMultipleVideo::SDR});
+      v.push_back({fps, w, h, true, true, false, WholeMultipleVideo::SDR, true});
+      v.push_back({fps, w, h, true, true, false, WholeMultipleVideo::SDR, false});
       v.push_back({fps, w, h, false, true, false, WholeMultipleVideo::HDR10});
       v.push_back({fps, w, h, false, true, false, WholeMultipleVideo::DOLBY_VISION});
       v.push_back({fps, w, h, false, true, true, WholeMultipleVideo::DOLBY_VISION});
@@ -756,7 +786,7 @@ std::vector<Video> Videos(bool all)
 
 std::string Name(const Video& v)
 {
-  return fmt::format("{:.3f} fps {}x{}{}{} {}{}", v.fps, v.w, v.h, v.is3D ? " 3D" : "",
+  return fmt::format("{:.3f} fps {}x{}{}{} {}{}", v.fps, v.w, v.h, v.is3D ? (v.told3D ? " 3D" : " 3D not told") : "",
                      v.progressive ? "" : " (not known progressive)", KindName(v.kind),
                      v.nativeDV ? " (native Dolby Vision)" : "");
 }
@@ -772,6 +802,7 @@ RESOLUTION Choose(const Video& v, RESOLUTION current, bool setting)
   g_gfx.m_Resolution = current;
   g.vrrTook = false;
   g.read48 = false;
+  g.told3D = v.told3D;
   return CResolutionUtils::ChooseBestResolution(v.fps, v.w, v.h, v.is3D, v.nativeDV, v.progressive, v.kind);
 }
 
@@ -781,8 +812,9 @@ std::string ModeOf(RESOLUTION r)
 }
 
 #ifdef MODE48_NOW
-// the answers of every display at every size, for SDR and HDR (the text of the file of the answers)
-std::string AnswersOfEvery(MODE48::Answer answer)
+// the answers of every display at every size, for SDR and HDR (the text of the file of the answers): about the mode made
+// of its 24 Hz one and about the one made of its 60 Hz one
+std::string AnswersOfEvery(MODE48::Answer of24, MODE48::Answer of60)
 {
   std::string text;
   for (const Display& d : Displays())
@@ -793,9 +825,15 @@ std::string AnswersOfEvery(MODE48::Answer answer)
     for (const DMode& m : d.modes)
       sizes.insert({m.hd, m.vd});
     for (const auto& [w, h] : sizes)
-      for (const bool hdr : {false, true})
-        text += MODE48::KeyOf(sha, w, h, hdr) + (answer == MODE48::Answer::KEPT ? "\tkept\n" : "\trefused\n");
+      // (the sizes of a 48 Hz mode of CTA-861: with every size, both answers were more text than Kodi reads)
+      for (const bool hdr : h == 720 || h == 1080 || h == 2160 ? std::vector<bool>{false, true} : std::vector<bool>{})
+        for (const auto& [shape, answer] : {std::make_pair(MODE48::Shape::OF_24HZ, of24),
+                                            std::make_pair(MODE48::Shape::OF_60HZ, of60)})
+          if (answer != MODE48::Answer::NONE)
+            text += MODE48::KeyOf(sha, w, h, hdr, shape) +
+                    (answer == MODE48::Answer::KEPT ? "\tkept\n" : "\trefused\n");
   }
+  Check(text.size() < 64 * 1024, "the answers fit in what Kodi reads of their file");
   return text;
 }
 #endif
@@ -845,7 +883,7 @@ int RunOff(const char* out, [[maybe_unused]] bool made)
 #ifdef MODE48_NOW
   int madeFirst = 0, twoHeights = 0;
   if (made)
-    g.files[ANSWERS] = AnswersOfEvery(MODE48::Answer::KEPT);
+    g.files[ANSWERS] = AnswersOfEvery(MODE48::Answer::KEPT, MODE48::Answer::NONE);
 #endif
   for (const Display& d : Displays())
   {
@@ -976,10 +1014,37 @@ std::optional<int> KernelClock48(const DMode& m, bool ntsc)
   return std::nullopt;
 }
 
+// The clock of a 60 Hz mode of CTA-861 of the display (of a size that the setting takes) at 48 or 47.952 Hz, from Linux's
+// tables, the clock from the totals
+std::optional<int> KernelClockOf60(const DMode& m, bool ntsc)
+{
+  constexpr unsigned TIMING = K_PHSYNC | K_NHSYNC | K_PVSYNC | K_NVSYNC | K_INTERLACE | K_DBLSCAN;
+  const bool size = (m.hd == 1920 && m.vd == 1080) || ((m.hd == 3840 || m.hd == 4096) && m.vd == 2160);
+  for (const KMode& k : KernelCta())
+    if (size && k.vrefresh == 60 && k.clock == m.clock && k.hd == m.hd && k.hss == m.hss && k.hse == m.hse &&
+        k.ht == m.ht && k.vd == m.vd && k.vss == m.vss && k.vse == m.vse && k.vt == m.vt &&
+        (k.flags & TIMING) == (m.flags & TIMING) && !(k.flags & (K_INTERLACE | K_DBLSCAN)))
+      return static_cast<int>(std::lround(48.0 * m.ht * m.vt / (ntsc ? 1001.0 : 1000.0)));
+  return std::nullopt;
+}
+
+// Why the display does not take a mode of that clock by what its EDID says (displays.h: kernel_modes.py); nullptr: it does
+const char* Outside(const DMode& m, int clock)
+{
+  const Display& d = *g.display;
+  if (d.hdmi && !d.frl && clock > d.tmdsKHz)
+    return "the display says a lower TMDS clock than that mode needs";
+  if (48.0 < d.minHz * 0.99)
+    return "the display says that its refresh rates begin above 48 Hz";
+  if (48.0 * m.vt / 1000.0 < d.minLineKHz * 0.99)
+    return "the display says that its line rates begin above the one of that mode";
+  return nullptr;
+}
+
 struct Oracle
 {
   MODE48::Query q;
-  RESOLUTION_INFO made;
+  RESOLUTION_INFO made60, made24;
 };
 
 Oracle Expect(const Video& v,
@@ -988,7 +1053,8 @@ Oracle Expect(const Video& v,
               const std::vector<std::pair<int, std::string>>& logOff,
               RESOLUTION keptOff,
               bool known,
-              MODE48::Answer answer,
+              MODE48::Answer answer24,
+              MODE48::Answer answer60,
               const std::vector<RESOLUTION>& candidates)
 {
   const CDisplaySettings& ds = CDisplaySettings::GetInstance();
@@ -997,6 +1063,7 @@ Oracle Expect(const Video& v,
   q.setting = true;
   q.fps = v.fps;
   q.is3D = v.is3D;
+  q.told3D = v.told3D;
   for (const auto& [level, line] : logOff)
     q.byOverride = q.byOverride || line.find(") from override of fps ") != std::string::npos ||
                    line.find(") from fallback (") != std::string::npos;
@@ -1016,41 +1083,51 @@ Oracle Expect(const Video& v,
       if (c < RES_DESKTOP)
         continue;
       const RESOLUTION_INFO& b = ds.GetResolutionInfo(c);
+      const bool of60 = std::fabs(b.fRefreshRate - 60.0f) < 0.001f;
       if (b.iScreenWidth != s.iScreenWidth || b.iScreenHeight != s.iScreenHeight ||
-          (b.dwFlags & D3DPRESENTFLAG_MODEMASK) != 0 || std::fabs(b.fRefreshRate - 24.0f) >= 0.001f)
+          (b.dwFlags & D3DPRESENTFLAG_MODEMASK) != 0 || (!of60 && std::fabs(b.fRefreshRate - 24.0f) >= 0.001f))
+        continue;
+      MODE48::Candidate& shape = of60 ? q.of60 : q.of24;
+      if (shape.base)
         continue;
       const size_t place = std::strtoul(b.strId.c_str(), nullptr, 10);
       const DMode& m = g.display->modes[place];
-      const std::optional<int> clock = KernelClock48(m, ntsc);
+      const std::optional<int> clock = of60 ? KernelClockOf60(m, ntsc) : KernelClock48(m, ntsc);
       if (!clock)
         continue;
-      q.base = true;
-      o.made = b;
-      o.made.fRefreshRate = static_cast<float>(*clock * 1000.0 / (static_cast<double>(m.vt) * m.ht));
-      o.made.strMode = fmt::format("{}x{} @ {:.6f} Hz", b.iScreenWidth, b.iScreenHeight, o.made.fRefreshRate);
-      o.made.strId.clear();
-      o.made.strDoubledFrom = fmt::format("{}/{}/{}", place, m.clock, ntsc ? 1001 : 1000);
-      break;
+      shape.base = true;
+      if (of60)
+        shape.limit = Outside(m, *clock);
+      RESOLUTION_INFO& made = of60 ? o.made60 : o.made24;
+      made = b;
+      made.fRefreshRate = static_cast<float>(*clock * 1000.0 / (static_cast<double>(m.vt) * m.ht));
+      made.strMode = fmt::format("{}x{} @ {:.6f} Hz", b.iScreenWidth, b.iScreenHeight, made.fRefreshRate);
+      made.strId.clear();
+      made.strDoubledFrom = fmt::format("{}/{}/{}", place, m.clock, ntsc ? 1001 : 1000);
     }
   }
   q.known = known;
-  q.answer = q.known && q.base ? answer : MODE48::Answer::NONE;
+  q.of60.answer = q.known && q.of60.base ? answer60 : MODE48::Answer::NONE;
+  q.of24.answer = q.known && q.of24.base ? answer24 : MODE48::Answer::NONE;
   return o;
 }
 
 int RunOn(const std::string& run)
 {
   const bool known = run != "on-unknown";
-  const MODE48::Answer answer = run == "on-kept"      ? MODE48::Answer::KEPT
-                                : run == "on-refused" ? MODE48::Answer::REFUSED
-                                                      : MODE48::Answer::NONE;
+  const MODE48::Answer answer24 = run == "on-kept"      ? MODE48::Answer::KEPT
+                                  : run == "on-refused" ? MODE48::Answer::REFUSED
+                                                        : MODE48::Answer::NONE;
+  const MODE48::Answer answer60 = run == "on-kept-60"                              ? MODE48::Answer::KEPT
+                                  : run == "on-refused" || run == "on-refused-60" ? MODE48::Answer::REFUSED
+                                                                                  : MODE48::Answer::NONE;
   // the answers of every display at every size, for SDR and HDR, before the first choice reads them
-  if (answer != MODE48::Answer::NONE)
-    g.files[ANSWERS] = AnswersOfEvery(answer);
+  if (answer24 != MODE48::Answer::NONE || answer60 != MODE48::Answer::NONE)
+    g.files[ANSWERS] = AnswersOfEvery(answer24, answer60);
 
   Tally tally;
   std::map<std::string, int> whys;
-  int choices = 0, of48 = 0, made = 0, second = 0;
+  int choices = 0, of48 = 0, made = 0, second = 0, shapes[2] = {0, 0}, in3D = 0;
   std::string told;
   for (const Display& d : Displays())
   {
@@ -1066,7 +1143,7 @@ int RunOn(const std::string& run)
       for (const Setup& s : Setups())
       {
         Apply(s, menus);
-        // where the 24 Hz mode is looked for: the whitelist's modes, else the display's
+        // where the 60 and the 24 Hz mode are looked for: the whitelist's modes, else the display's
         std::vector<RESOLUTION> candidates;
         if (S().whitelist.empty())
           candidates = g_allowed;
@@ -1125,17 +1202,25 @@ int RunOn(const std::string& run)
             continue;
           }
           ++of48;
-          const Oracle o = Expect(v, k, sized, logOff, keptOff, known, answer, candidates);
+          const Oracle o = Expect(v, k, sized, logOff, keptOff, known, answer24, answer60, candidates);
           const MODE48::Decision decision = MODE48::Decide(o.q);
+          const bool of60 = decision.shape == MODE48::Shape::OF_60HZ;
+          const RESOLUTION_INFO& expected = of60 ? o.made60 : o.made24;
           ++whys[decision.why];
           const std::string kodis = CDisplaySettings::GetInstance().GetResolutionInfo(k).strMode;
           const std::string text =
               decision.verdict == MODE48::Verdict::NO
                   ? fmt::format("48 Hz (\"Try 48 Hz on this display\"): Kodi's choice{} stays: {}",
                                 kodis.empty() ? "" : " " + kodis, decision.why)
-                  : fmt::format("48 Hz (\"Try 48 Hz on this display\"): {}, made of the display's 24 Hz mode, "
-                                "instead of Kodi's choice {}: {}",
-                                o.made.strMode, kodis, decision.why);
+                  : fmt::format("48 Hz (\"Try 48 Hz on this display\"): {}, made of the display's {} Hz mode ({}), "
+                                "instead of Kodi's choice {}: {}{}",
+                                expected.strMode, of60 ? 60 : 24,
+                                of60 ? "the same timing at four fifths of its clock"
+                                     : "at twice its clock, the 48 Hz mode of CTA-861",
+                                kodis, decision.why,
+                                v.is3D ? "; its two halves go out as they are, and the display is switched to 3D by "
+                                         "hand"
+                                       : "");
           // the log, once for each choice: a choice said as the one before is not said again; for native Dolby
           // Vision, what becomes of it is said too
           if (v.nativeDV && decision.verdict != MODE48::Verdict::NO)
@@ -1162,15 +1247,17 @@ int RunOn(const std::string& run)
           else
           {
             ++made;
+            ++shapes[of60 ? 0 : 1];
+            in3D += v.is3D;
             const CDisplaySettings& ds = CDisplaySettings::GetInstance();
             tally(CDisplaySettings::IsDoubled(r), "no mode where the rules give one",
                   [&] { return where() + ": " + ModeOf(r) + ": " + decision.why; });
             if (!CDisplaySettings::IsDoubled(r))
               continue;
             const RESOLUTION_INFO info = ds.GetResolutionInfo(r);
-            tally(SameInfo(info, o.made), "the mode made is not the kernel's 48 Hz mode of the 24 Hz one",
+            tally(SameInfo(info, expected), "the mode made is not the one that the kernel's tables give",
                   [&] { return where() + ": " + info.strMode + " of " + info.strDoubledFrom + " for " +
-                               o.made.strMode + " of " + o.made.strDoubledFrom; });
+                               expected.strMode + " of " + expected.strDoubledFrom; });
             tally(ds.DoubledFallback(r) == k, "Kodi's own choice is not the one it stands in for",
                   [&] { return where() + ": " + ModeOf(ds.DoubledFallback(r)) + " for " + ModeOf(k); });
             // (for native Dolby Vision, Kodi's choice without it; else Kodi's own)
@@ -1230,9 +1317,9 @@ int RunOn(const std::string& run)
     }
   }
   tally.Report(run.c_str());
-  std::printf("%s: %d choices, %d of 47.952 or 48 fps, %d of them in a mode made (and %d chosen again from inside "
-              "it); why:\n",
-              run.c_str(), choices, of48, made, second);
+  std::printf("%s: %d choices, %d of 47.952 or 48 fps, %d of them in a mode made (%d of a 60 Hz one, %d of a 24 Hz one; "
+              "%d of a 3D video; and %d chosen again from inside it); why:\n",
+              run.c_str(), choices, of48, made, shapes[0], shapes[1], in3D, second);
   for (const auto& [why, n] : whys)
     std::printf("  %6d  %s\n", n, why.c_str());
   return 0;
@@ -1272,6 +1359,7 @@ void Fresh()
   g.jobs.clear();
   g.dialogs.clear();
   g.strings.clear();
+  g.toasts.clear();
   g.set.clear();
   g.switchOk = true;
   g.outcomeAfterSet = MODE48::OUTCOME_SHOWN;
@@ -1330,7 +1418,14 @@ int RunFlow()
   const CDisplaySettings& ds = CDisplaySettings::GetInstance();
   const std::string sha =
       KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, g_c5->edid.data(), g_c5->edid.size());
-  const std::string key = MODE48::KeyOf(sha, 3840, 2160, false);
+  const std::string key24 = MODE48::KeyOf(sha, 3840, 2160, false, MODE48::Shape::OF_24HZ);
+  const std::string key = MODE48::KeyOf(sha, 3840, 2160, false, MODE48::Shape::OF_60HZ);
+  const auto of = [&ds](RESOLUTION made) // the clock of the mode that it is made of
+  {
+    const std::string from = ds.GetResolutionInfo(made).strDoubledFrom;
+    const size_t slash = from.find('/');
+    return slash == std::string::npos ? std::string("none") : from.substr(slash + 1);
+  };
   // the answers, read once while Kodi runs, at the first choice that needs them (a line that is not one left out)
   g.files[ANSWERS] = "not\tone\n";
   g_gfx.SetVideoResolution(g_desktop, false);
@@ -1347,8 +1442,8 @@ int RunFlow()
   Fresh();
   RESOLUTION r = Choose48(48.0f);
   Check(CDisplaySettings::IsDoubled(r) && ds.GetResolutionInfo(r).strMode == "3840x2160 @ 48.000000 Hz" &&
-            ds.DoubledFallback(r) == kodis,
-        "kept: 48 fps gets 3840x2160 at 48 Hz, in place of Kodi's choice: " + ModeOf(r));
+            ds.DoubledFallback(r) == kodis && of(r) == "594000/1000",
+        "kept: 48 fps gets 3840x2160 at 48 Hz, made of the 60 Hz mode, in place of Kodi's choice: " + ModeOf(r));
   Check(Logged("the first time on this display at this size: it is asked"), "kept: the log says it is asked");
   g.answer = DialogResponse::CHOICE_YES;
   g_gfx.SetVideoResolution(r, false);
@@ -1362,15 +1457,17 @@ int RunFlow()
     Check(q.heading == g.enGb[63204] && q.heading == "48 Hz" && q.no == g.enGb[63206] && q.no == "Go back" &&
               q.yes == g.enGb[63207] && q.yes == "Keep 48 Hz",
           "kept: the heading and the buttons are those of en_gb: " + q.heading + " / " + q.no + " / " + q.yes);
-    std::string text = g.enGb[63205];
+    std::string text = g.enGb[66955];
     StringUtils::Replace(text, "{0}", "15");
-    Check(q.text == text && q.text.find("in 15 seconds") != std::string::npos && q.timeout == 15000,
+    Check(q.text == text && q.text.find("in 15 seconds") != std::string::npos &&
+              q.text.find("{") == std::string::npos && q.timeout == 15000,
           "kept: the question says 15 seconds and closes by itself after them: " + q.text + " (" +
               std::to_string(q.timeout) + " ms)");
   }
   std::sort(g.strings.begin(), g.strings.end());
-  Check(g.strings == std::vector<std::pair<uint32_t, uint32_t>>{{63204, 57824}, {63205, 57825}, {63206, 57826},
-                                                                {63207, 57827}},
+  Check(g.strings == std::vector<std::pair<uint32_t, uint32_t>>{{63204, 57824}, {63206, 57826}, {63207, 57827},
+                                                                {66955, 0}} &&
+            g.toasts.empty(),
         "kept: the strings and their Estuary ids");
   Check(Answers() == key + "\tkept\n", "kept: the answer is kept for the display at the size: " + Answers());
   Check(g_gfx.GetVideoResolution() == r && Logged("48 Hz: kept: the display takes the mode at this size"),
@@ -1387,7 +1484,7 @@ int RunFlow()
   const RESOLUTION ntsc = Choose48(48000.0f / 1001);
   const std::string ntscFrom = ds.GetResolutionInfo(ntsc).strDoubledFrom;
   Check(CDisplaySettings::IsDoubled(ntsc) && ds.GetResolutionInfo(ntsc).strMode.rfind("3840x2160 @ 47.952", 0) == 0 &&
-            ntscFrom.size() > 12 && ntscFrom.substr(ntscFrom.size() - 12) == "/297000/1001",
+            ntscFrom.size() > 12 && ntscFrom.substr(ntscFrom.size() - 12) == "/594000/1001",
         "kept: 47.952 fps gets 3840x2160 at 47.952 Hz, kept at the same size: " + ModeOf(ntsc));
   TakeLog();
   const RESOLUTION hdr = Choose48(48.0f, true);
@@ -1409,7 +1506,7 @@ int RunFlow()
         "inside: HDR gets the same mode at a place of its own: " + ModeOf(hdrInside) + " for " + ModeOf(r));
   g_gfx.SetVideoResolution(hdrInside, false);
   RunJobs();
-  Check(g.dialogs.size() == asked + 1 && Answers().find("/HDR\tkept\n") != std::string::npos,
+  Check(g.dialogs.size() == asked + 1 && Answers().find("/HDR/of-60-Hz\tkept\n") != std::string::npos,
         "inside: HDR is asked apart, from inside the mode of SDR: " + Answers());
 
   // refused, and the time that ran out
@@ -1421,10 +1518,61 @@ int RunFlow()
   Check(Answers() == key + "\trefused\n" && g_gfx.GetVideoResolution() == kodis &&
             Logged("not kept (\"Go back\", Back, or the time ran out)"),
         "refused: kept as refused, and back to Kodi's own choice: " + ModeOf(g_gfx.GetVideoResolution()));
+  Check(g.toasts == std::vector<std::string>{"48 Hz: " + g.enGb[66956]} && !g.enGb[66956].empty(),
+        "refused: a notification says that there is another mode for the next video: " +
+            (g.toasts.empty() ? std::string("(none)") : g.toasts[0]));
+  // the other one is not asked about in the same video, and is with the next one
   g_gfx.SetVideoResolution(g_desktop, false);
   TakeLog();
   r = Choose48(48.0f);
-  Check(r == kodis && Logged("the display did not keep it"), "refused: not tried again: " + ModeOf(r));
+  Check(r == kodis && Logged("the other one is asked with the next video"),
+        "refused: the same video chosen again stays in Kodi's own choice: " + ModeOf(r));
+  MODE48::CMode48::NewVideo();
+  TakeLog();
+  r = Choose48(48.0f);
+  Check(CDisplaySettings::IsDoubled(r) && of(r) == "297000/1000" && Logged("made of the display's 24 Hz mode") &&
+            Logged("it is asked"),
+        "refused: the next video is asked about the one made of the 24 Hz mode: " + ModeOf(r) + " " + of(r));
+  g_gfx.SetVideoResolution(r, false);
+  RunJobs();
+  Check(Answers() == key24 + "\trefused\n" + key + "\trefused\n" && g.dialogs.size() == 2 && g.toasts.size() == 1 &&
+            g_gfx.GetVideoResolution() == kodis,
+        "refused: both, each asked once; no other one is announced after the second: " + Answers());
+  MODE48::CMode48::NewVideo();
+  g_gfx.SetVideoResolution(g_desktop, false);
+  TakeLog();
+  r = Choose48(48.0f);
+  Check(r == kodis && Logged("the display did not keep it"), "refused: neither tried again: " + ModeOf(r));
+  Fresh();
+  // ... the second one kept
+  r = Choose48(48.0f);
+  g_gfx.SetVideoResolution(r, false);
+  RunJobs();
+  g_gfx.SetVideoResolution(g_desktop, false);
+  MODE48::CMode48::NewVideo();
+  g.answer = DialogResponse::CHOICE_YES;
+  r = Choose48(48.0f);
+  g_gfx.SetVideoResolution(r, false);
+  RunJobs();
+  Check(Answers() == key24 + "\tkept\n" + key + "\trefused\n" && g_gfx.GetVideoResolution() == r,
+        "refused, then the other one kept: " + Answers());
+  g_gfx.SetVideoResolution(g_desktop, false);
+  r = Choose48(48.0f);
+  Check(of(r) == "297000/1000", "... and it is the one used from then on: " + of(r));
+  g_gfx.SetVideoResolution(g_desktop, false);
+  Fresh();
+  // a 3D video: told of its 3D, Kodi's own choice; not told, the mode, and the log says who switches the display
+  {
+    Video film{48.0f, 3840, 2160, true, true, false, WholeMultipleVideo::SDR, true};
+    TakeLog();
+    const RESOLUTION told = Choose(film, g_desktop, true);
+    Check(!CDisplaySettings::IsDoubled(told) && Logged("the display switches to 3D by itself"),
+          "3D that the display is told of: Kodi's own choice: " + ModeOf(told));
+    film.told3D = false;
+    const RESOLUTION byHand = Choose(film, g_desktop, true);
+    Check(CDisplaySettings::IsDoubled(byHand) && Logged("the display is switched to 3D by hand"),
+          "3D that it is not told of: the mode: " + ModeOf(byHand));
+  }
   Fresh();
   r = Choose48(48.0f);
   Check(CDisplaySettings::IsDoubled(r) && Answers() == "(none)",
@@ -1571,7 +1719,8 @@ int main(int argc, char** argv)
 {
   if (argc < 3)
   {
-    std::printf("FAIL: t <kodi tree> off <file>|off-made <file>|on-none|on-kept|on-refused|on-unknown|flow\n");
+    std::printf("FAIL: t <kodi tree> off <file>|off-made <file>|on-none|on-kept|on-kept-60|on-refused|on-refused-60|"
+                "on-unknown|flow\n");
     return 2;
   }
   ReadStrings(argv[1]);

@@ -301,6 +301,7 @@ public:
   virtual KODI::WINDOWING::VIDEO_SIZE::VrrLink VideoModeLink() const = 0;
   virtual bool DoubledMode(RESOLUTION base, bool ntsc, RESOLUTION_INFO& made) const = 0;
   virtual int DoubledModeOutcome() const = 0;
+  virtual bool StereoIsTold(RESOLUTION res) const = 0;
 };
 namespace KODI::WINDOWING::GBM
 {
@@ -348,6 +349,32 @@ public:
   //! the string of en_gb of the tree (mode48_choice.cpp)
   static std::string GetHadesString(uint32_t coreId, uint32_t estuaryId);
 };
+//! A notification at the corner of the screen: what it said (mode48_choice.cpp)
+class CGUIDialogKaiToast
+{
+public:
+  enum eMessageType
+  {
+    Info,
+    Warning,
+    Error
+  };
+  static void QueueNotification(eMessageType type, const std::string& caption, const std::string& description);
+};
+//! The strings of Kodi, of en_gb of the tree (mode48_choice.cpp)
+class CLocalizeStrings
+{
+public:
+  std::string Get(uint32_t id) const;
+};
+class CResourcesComponent
+{
+public:
+  CLocalizeStrings& GetLocalizeStrings() { return m_strings; }
+
+private:
+  CLocalizeStrings m_strings;
+};
 class CJobManager
 {
 public:
@@ -379,4 +406,5 @@ public:
   static std::shared_ptr<CSettingsComponent> GetSettingsComponent();
   static CGUIComponent* GetGUI();
   static std::shared_ptr<CJobManager> GetJobManager();
+  static CResourcesComponent& GetResourcesComponent();
 };

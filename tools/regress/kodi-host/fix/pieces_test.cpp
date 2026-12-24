@@ -39,7 +39,7 @@ int g_sleeps = 0; // (utils/XTimeUtils.h of the stubs)
 namespace
 {
 int g_freed = 0, g_failures = 0, g_width = 3840;
-bool g_cta24 = false; // (MakeRead(): its third mode is CTA-861's 1080p24, VIC 32 of drm_edid.c)
+bool g_cta24 = false; // (MakeRead(): its third mode is CTA-861's 1080p24, VIC 32 of drm_edid.c, its fourth 1080p60, VIC 16)
 void Check(bool ok, const std::string& what)
 {
   std::printf("%s %s\n", ok ? "ok:  " : "FAIL:", what.c_str());
@@ -74,6 +74,21 @@ drmModeConnectorPtr MakeRead(uint32_t id, int modes, unsigned short width)
     m.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
     m.vrefresh = 24;
   }
+  if (g_cta24 && modes > 3)
+  {
+    drmModeModeInfo& m = c->modes[3];
+    m.clock = 148500;
+    m.hdisplay = 1920;
+    m.hsync_start = 2008;
+    m.hsync_end = 2052;
+    m.htotal = 2200;
+    m.vdisplay = 1080;
+    m.vsync_start = 1084;
+    m.vsync_end = 1089;
+    m.vtotal = 1125;
+    m.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
+    m.vrefresh = 60;
+  }
   return c;
 }
 } // namespace
@@ -82,7 +97,7 @@ extern "C"
 {
 drmModeConnectorPtr drmModeGetConnector(int, uint32_t connectorId)
 {
-  return MakeRead(connectorId, 3, static_cast<unsigned short>(g_width));
+  return MakeRead(connectorId, g_cta24 ? 4 : 3, static_cast<unsigned short>(g_width));
 }
 void drmModeFreeConnector(drmModeConnectorPtr c)
 {
@@ -156,6 +171,10 @@ public:
   bool SetMode(const RESOLUTION_INFO& res)
   {
 #include "setmode.inc"
+  }
+  bool DoubledModeOf(const RESOLUTION_INFO& res, drmModeModeInfo& made) const
+  {
+#include "doubledof.inc"
   }
   void TakeConnectorModes(drmModeConnector* probed, int screenPlace)
   {
@@ -283,6 +302,22 @@ int main()
         "... nor where the mode at its place is of another size: refused, the mode on the screen kept");
   made.iScreenWidth = 1920;
   made.iScreenHeight = 1080;
+  // ... and of its 60 Hz mode (place 3), at four fifths of its clock
+  made.strDoubledFrom = MODE48::DoubledFrom(3, 148500, false);
+  const drmModeModeInfo* of60 = connector48.GetModeForIndex(3);
+  const auto timing60 = [of60](const drmModeModeInfo* m)
+  {
+    return m && m->hdisplay == 1920 && m->hsync_start == of60->hsync_start && m->hsync_end == of60->hsync_end &&
+           m->htotal == 2200 && m->vdisplay == 1080 && m->vsync_start == of60->vsync_start &&
+           m->vsync_end == of60->vsync_end && m->vtotal == 1125 && m->flags == of60->flags && m->vrefresh == 48;
+  };
+  Check(utils48.SetMode(made) && utils48.m_mode != shown && utils48.m_mode->clock == 118800 && timing60(utils48.m_mode),
+        "SetMode(): a 48 Hz mode made of the 60 Hz mode at its place, at four fifths of its clock");
+  made.strDoubledFrom = MODE48::DoubledFrom(3, 148500, true);
+  drmModeModeInfo again{};
+  Check(utils48.SetMode(made) && utils48.m_mode->clock == 118681 && timing60(utils48.m_mode) &&
+            utils48.DoubledModeOf(made, again) && again.clock == 118681 && timing60(&again),
+        "... at 47.952 Hz, and the same one again to compare it (" + std::to_string(utils48.m_mode->clock) + ")");
   const int place = ds.m_doubled.Add(made, made.strDoubledFrom + "\nq", 20, 20, -1);
   const bool live = ds.m_doubled.Live(place);
   ds.ReplaceCustomResolutions(resolutions, 0);

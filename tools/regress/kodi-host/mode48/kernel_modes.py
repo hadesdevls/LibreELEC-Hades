@@ -407,6 +407,22 @@ class Edid:
                 yield b[at] >> 5, b[at + 1:at + 1 + (b[at] & 0x1f)], b[at:at + 1 + (b[at] & 0x1f)]
                 at += 1 + (b[at] & 0x1f)
 
+    def limits(self):
+        """(a vendor block of HDMI, the highest TMDS clock in kHz, FRL, the lowest refresh rate, the lowest line rate) of
+        the EDID, for the 48 Hz mode made of the 60 Hz one (not of the kernel: of EDID 1.4, HDMI 1.4b and HDMI 2.x)"""
+        hdmi, tmds, frl, hz, line = False, 0, False, 0, 0
+        for i in range(4):
+            d = self.data[54 + 18 * i:72 + 18 * i]
+            if d[:4] == bytes([0, 0, 0, 0xfd]):
+                hz, line = d[5] + 255 * (d[4] & 3 == 3), d[7] + 255 * (d[4] & 12 == 12)
+        for tag, payload, _ in self.data_blocks():
+            oui = bytes(payload[:3])
+            if tag == 3 and oui == b'\x03\x0c\x00' and len(payload) >= 5:
+                hdmi, tmds = True, max(tmds, payload[6] * 5000 if len(payload) > 6 and payload[6] else 165000)
+            if (tag == 3 and oui == b'\xd8\x5d\xc4' or tag == 7 and payload[:1] == b'\x79') and len(payload) >= 7:
+                hdmi, tmds, frl = True, max(tmds, payload[4] * 5000), frl or payload[6] >= 16
+        return hdmi, tmds, frl, hz, line
+
     def supports_rb(self):
         if self.revision >= 4:
             return any(d[0] == 0 and d[1] == 0 and d[2] == 0 and d[3] == 0xfd and d[10] == 0x04 and d[15] & 0x10
@@ -559,11 +575,13 @@ def checksum(block):
     return block[:127] + bytes([(256 - sum(block[:127]) % 256) % 256])
 
 
-def synthetic(name, dtds, svds=(), hdmi_vics=(), y420=()):
+def synthetic(name, dtds, svds=(), hdmi_vics=(), y420=(), tmds=None, ranges=None):
     base = bytearray([0, 255, 255, 255, 255, 255, 255, 0, 0x22, 0xf0, 0x48, 0x48, 1, 0, 0, 0, 1, 36, 1, 3, 0x80, 0x50,
                       0x2d, 0x78, 0x0a])
     base += bytes(10) + bytes(3) + bytes([1, 1] * 8)
     descriptors = [dtd(m) for m in dtds[:2]] + [name_descriptor(name)]
+    if ranges:  # the lowest and highest refresh rate, and line rate in kHz
+        descriptors.append(bytes([0, 0, 0, 0xfd, 0]) + bytes(ranges) + bytes([60, 0, 0x0a]) + b' ' * 6)
     while len(descriptors) < 4:
         descriptors.append(bytes([0, 0, 0, 0x10]) + bytes(14))
     for d in descriptors:
@@ -575,6 +593,10 @@ def synthetic(name, dtds, svds=(), hdmi_vics=(), y420=()):
     if hdmi_vics:
         payload = bytes([0x03, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x3c, 0x20, 0x00, len(hdmi_vics) << 5]) + bytes(hdmi_vics)
         blocks += bytes([3 << 5 | len(payload)]) + payload
+    if tmds:  # the highest TMDS clock of the vendor blocks of HDMI 1.4b and (0: none of that) of HDMI 2.x, in MHz
+        blocks += bytes([3 << 5 | 7, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x00, tmds[0] // 5])
+        if tmds[1]:
+            blocks += bytes([3 << 5 | 7, 0xd8, 0x5d, 0xc4, 1, tmds[1] // 5, 0x80, 0])
     if y420:
         blocks += bytes([7 << 5 | (len(y420) + 1), 14]) + bytes(y420)
     ext = bytearray([2, 3, 4 + len(blocks), 0x70]) + blocks
@@ -624,6 +646,12 @@ SYNTHETIC = [
     # a PC monitor of 2560x1440 with 1920x1440 at 60 Hz beside 1080p60: two heights at the width of the menus
     ('s-pc-two-heights', [custom(241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481),
                           custom(234000, 1920, 2048, 2256, 2600, 1440, 1441, 1444, 1500)], [16, 32, 31, 4], (), ()),
+    # HDMI 2.0 displays, for the 48 Hz mode made of the 60 Hz one: 600 MHz; 300 MHz, with 2160p60 in YCbCr 4:2:0 only;
+    # refresh rates from 50 Hz; line rates from 110 kHz
+    ('s-hdmi20', [cea(97)], [97, 96, 95, 94, 93, 16, 31, 32, 34, 4], (), (), (300, 600), (24, 75, 15, 160)),
+    ('s-hdmi20-300', [cea(95)], [95, 94, 93, 16, 31, 32, 34, 4], (), (97, 96), (300, 0)),
+    ('s-from-50-hz', [cea(97)], [97, 96, 95, 93, 16, 31, 32, 4], (), (), (300, 600), (50, 75, 15, 160)),
+    ('s-from-110-khz', [cea(97)], [97, 96, 95, 93, 16, 31, 32, 4], (), (), (300, 600), (24, 75, 110, 160)),
 ]
 
 
@@ -634,8 +662,8 @@ def emit():
         name, path = arg.split('=', 1)
         with open(path, 'rb') as f:
             displays.append((name, 'real', f.read()))
-    for name, dtds, svds, hdmi, y420 in SYNTHETIC:
-        data = synthetic(name, dtds, svds, hdmi, y420)
+    for name, *display in SYNTHETIC:
+        data = synthetic(name, *display)
         with open(os.path.join(OUT, name + '.bin'), 'wb') as f:
             f.write(data)
         displays.append((name, 'synthetic', data))
@@ -669,7 +697,9 @@ def emit():
              'struct DMode', '{', '  int clock, hd, hss, hse, ht, hskew, vd, vss, vse, vt, vscan;',
              '  unsigned flags;', '  bool preferred;', '};', '',
              'struct Display', '{', '  const char* name;', '  bool real;', '  std::vector<uint8_t> edid;',
-             '  std::vector<DMode> modes;', '};', '',
+             '  std::vector<DMode> modes;',
+             '  // what the EDID says of its limits: Edid.limits()',
+             '  bool hdmi;', '  int tmdsKHz;', '  bool frl;', '  int minHz, minLineKHz;', '};', '',
              'inline const std::vector<Display>& Displays()\n{\n  static const std::vector<Display> d{']
     for name, kind, data in displays:
         modes = Edid(data).modes()
@@ -680,10 +710,15 @@ def emit():
                                         '*' if m.type & TYPE_PREFERRED else '') for m in modes)))
         lines.append('      {"%s", %s, {%s},' % (name, 'true' if kind == 'real' else 'false',
                                                   ', '.join('%d' % b for b in data)))
-        lines.append('       {%s}},' % ', '.join(
+        lines.append('       {%s},' % ', '.join(
             '{%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %du, %s}' % (
                 m.clock, m.hd, m.hss, m.hse, m.ht, m.hskew, m.vd, m.vss, m.vse, m.vt, m.vscan, m.flags,
                 'true' if m.type & TYPE_PREFERRED else 'false') for m in modes))
+        hdmi, tmds, frl, hz, line = Edid(data).limits()
+        sys.stdout.write('  LIMITS %s: HDMI %s, TMDS %d kHz, FRL %s, from %d Hz and %d kHz\n' % (name, hdmi, tmds, frl, hz,
+                                                                                               line))
+        lines.append('       %s, %d, %s, %d, %d},' % ('true' if hdmi else 'false', tmds, 'true' if frl else 'false', hz,
+                                                     line))
     lines.append('  };\n  return d;\n}')
     with open(os.path.join(OUT, 'displays.h'), 'w') as f:
         f.write('\n'.join(lines) + '\n')

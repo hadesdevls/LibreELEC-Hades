@@ -7,7 +7,8 @@ of the tree with the setting off and on (Resolution.cpp, Mode48Trial.cpp and the
 CGraphicContext that it takes from the tree). Here: an expert setting, off by default, whose turning off forgets the
 answers; the window system says which display it takes, each time; the 48 Hz mode is made by the window system and the
 DRM code as mode48_choice.cpp has it (CWinSystemGbm::DoubledMode(), MakeDoubled(), the name of a mode), made again at
-each change of mode from the 24 Hz mode it was made of, and what became of it is told once; every loop over the
+each change of mode from the mode it was made of, and what became of it is told once; a new video, and a 3D one that the
+display is told of, are told to it; a change to it can wait for the HDR signalling of its video; every loop over the
 resolutions of the list stops at its size (the places of the made ones are after it); a made mode is never changed in
 place, nor changed again during the video; the strings in English and in the three Spanish variants, and where the
 settings dialog takes them. One line per check, "ok: <check>" or "FAIL: <check>: <why>", then ALL PASSED or FAILED (n).
@@ -64,7 +65,7 @@ def flat(text):
 
 # the setting: a boolean of System > Display, expert level, off by default, where the window system is GBM
 xml = read('system/settings/settings.xml')
-m = re.search(r'<setting id="videoscreen\.hadestry48hz" type="boolean" label="63202" help="63203">(.*?)</setting>',
+m = re.search(r'<setting id="videoscreen\.hadestry48hz" type="boolean" label="63202" help="66957">(.*?)</setting>',
               xml, re.S)
 check('setting-expert-off', m is not None and '<level>3</level>' in m.group(1) and
       '<default>false</default>' in m.group(1) and '<control type="toggle" />' in m.group(1) and
@@ -144,17 +145,17 @@ check('never-in-place', 'const int index = res.strId.empty() ? -1 : std::atoi(re
       'facts.modeOfRes = mode != nullptr;' in facts,
       'a resolution without a strId (a made one) may be changed in place')
 
-# the DRM code: the mode made of the 24 Hz mode, at twice its clock
+# the DRM code: the mode made of the display's, at the clock that Mode48.h gives it
 drm = read('xbmc/windowing/gbm/drm/DRMUtils.cpp')
 make = code(body(drm, 'bool MakeDoubled(const drmModeModeInfo& base, bool ntsc, drmModeModeInfo& made)'))
 fields = ('clock = static_cast<int>(base.clock)', 'hdisplay = base.hdisplay', 'hsyncStart = base.hsync_start',
           'hsyncEnd = base.hsync_end', 'htotal = base.htotal', 'vdisplay = base.vdisplay',
           'vsyncStart = base.vsync_start', 'vsyncEnd = base.vsync_end', 'vtotal = base.vtotal', 'flags = base.flags')
-check('made-at-twice-the-clock', all('timing.%s;' % f in make for f in fields) and
-      re.search(r'const std::optional<MODE48::Timing> doubled = MODE48::Doubled\(timing, ntsc\);\s*if \(!doubled\)\s*'
-                r'return false;\s*made = base;\s*made\.clock = static_cast<uint32_t>\(doubled->clock\);\s*'
+check('made-as-mode48-says', all('timing.%s;' % f in make for f in fields) and
+      re.search(r'const std::optional<MODE48::Timing> timing48 = MODE48::Made\(timing, ntsc\);\s*if \(!timing48\)\s*'
+                r'return false;\s*made = base;\s*made\.clock = static_cast<uint32_t>\(timing48->clock\);\s*'
                 r'made\.vrefresh = 48;\s*made\.type = DRM_MODE_TYPE_USERDEF;\s*return true;', make) is not None,
-      'MakeDoubled() is not the 24 Hz mode at the clock of MODE48::Doubled(), as mode48_choice.cpp has it')
+      'MakeDoubled() is not the mode at the clock of MODE48::Made(), as mode48_choice.cpp has it')
 info = code(body(drm, 'bool CDRMUtils::DoubledModeInfo(int place, bool ntsc, RESOLUTION_INFO& info)'))
 check('made-info-as-tested', re.search(r'const std::vector<drmModeModeInfo> modes = GetConnectorModes\(\);\s*'
                                        r'if \(place < 0 \|\| place >= static_cast<int>\(modes\.size\(\)\)\)\s*'
@@ -172,18 +173,45 @@ check('mode-name-as-tested', re.search(r'res\.strMode =\s*StringUtils::Format\("
 # made again at each change of mode, of the mode at its place, which must be the same; in the slot not in use
 setmode = code(body(drm, 'bool CDRMUtils::SetMode(const RESOLUTION_INFO& res)'))
 again = re.search(
-    r'if \(!res\.strDoubledFrom\.empty\(\)\)\s*\{\s*int place = -1;\s*int clock = 0;\s*bool ntsc = false;\s*'
+    r'if \(!res\.strDoubledFrom\.empty\(\)\)\s*\{\s*'
     r'drmModeModeInfo\* slot = m_mode == &m_doubled\[0\] \? &m_doubled\[1\] : &m_doubled\[0\];\s*'
-    r'const drmModeModeInfo\* base = nullptr;\s*'
-    r'if \(KODI::WINDOWING::MODE48::ParseDoubledFrom\(res\.strDoubledFrom, place, clock, ntsc\) &&\s*'
-    r'place < m_connector->GetModesCount\(\)\)\s*base = m_connector->GetModeForIndex\(place\);\s*'
-    r'if \(!base \|\| static_cast<int>\(base->clock\) != clock \|\| base->hdisplay != res\.iScreenWidth \|\|\s*'
-    r'base->vdisplay != res\.iScreenHeight \|\| !MakeDoubled\(\*base, ntsc, \*slot\)\)\s*\{\s*'
+    r'if \(!DoubledModeOf\(res, \*slot\)\)\s*\{\s*'
     r'CLog::LogF\([^;]*;\s*m_connector->ForgetBefore\(\{was\}\);\s*return false;\s*\}\s*m_mode = slot;\s*'
     r'm_doubledOutcome\.store\(KODI::WINDOWING::MODE48::OUTCOME_PENDING, std::memory_order_release\);\s*\}\s*'
     r'else\s*m_mode = m_connector->GetModeForIndex\(std::atoi\(res\.strId\.c_str\(\)\)\);', setmode)
 check('made-again-at-each-change', again is not None,
-      'CDRMUtils::SetMode() does not make the mode again of the same 24 Hz mode at its place, in the slot not in use')
+      'CDRMUtils::SetMode() does not make the mode again, in the slot not in use')
+of = flat(body(drm, 'bool CDRMUtils::DoubledModeOf(const RESOLUTION_INFO& res, drmModeModeInfo& made) const'))
+check('made-of-the-mode-at-its-place', of == flat('''{ int place = -1; int clock = 0; bool ntsc = false;
+      const drmModeModeInfo* base = nullptr; if (m_connector && KODI::WINDOWING::MODE48::ParseDoubledFrom(
+      res.strDoubledFrom, place, clock, ntsc) && place < m_connector->GetModesCount())
+      base = m_connector->GetModeForIndex(place);
+      return base && static_cast<int>(base->clock) == clock && base->hdisplay == res.iScreenWidth &&
+      base->vdisplay == res.iScreenHeight && MakeDoubled(*base, ntsc, made); }''').replace('ParseDoubledFrom( ', 'ParseDoubledFrom('),
+      'CDRMUtils::DoubledModeOf() does not make it of the same mode at its place')
+
+# a made mode is compared as it is: with the mode of its video held for the HDR signalling, and drawn another way
+other = flat(body(gbm, 'bool CWinSystemGbm::OtherTiming(const RESOLUTION_INFO& res) const'))
+on_output = flat(body(gbm, 'bool CWinSystemGbm::OtherThanOnOutput(const RESOLUTION_INFO& res) const'))
+eyes = flat(body(gbm, 'bool CWinSystemGbm::SetStereoModeInPlace(RESOLUTION_INFO& res)'))
+check('made-compared', 'if (drmModeModeInfo made; now && !res.strDoubledFrom.empty()) return m_DRM->DoubledModeOf(res, '
+      'made) && !CCommittedMode<drmModeModeInfo>::SameTiming(made, *now);' in other and
+      'if (drmModeModeInfo made; connector && !res.strDoubledFrom.empty()) return drm->DoubledModeOf(res, made) && '
+      'CCommittedMode<drmModeModeInfo>::Differs(made, drm->ModeOnOutput(), drm->GetSelectedMode());' in on_output and
+      'if (!mode && selected && !res.strDoubledFrom.empty() && m_DRM->DoubledModeOf(res, made)) mode = &made;' in eyes,
+      'a made mode is not told from the one on the output (OtherTiming(), OtherThanOnOutput(), SetStereoModeInPlace())')
+
+# a 3D video that the display is told of, by the rule of its 3D output; the log says that no other is
+told = flat(body(gbm, 'bool CWinSystemGbm::StereoIsTold(RESOLUTION res) const'))
+check('told-3d', 'if (entry.strId.empty() || !GetStereoOffers(offers, allowed, reason, false)) return false;' in told and
+      told.endswith('return STEREO::Told(offers, std::atoi(entry.strId.c_str()), allowed); }') and
+      'virtual bool StereoIsTold(RESOLUTION res) const { return false; }' in read('xbmc/windowing/WinSystem.h') and
+      '"none for {}, the 48 Hz mode made for this video (\\"Try 48 Hz on this display\\"): the display "' in gbm,
+      'CWinSystemGbm::StereoIsTold() is not by the offers of its 3D output (STEREO::Told())')
+player = code(read('xbmc/cores/VideoPlayer/VideoPlayer.cpp'))
+check('new-video', player.count('CMode48::NewVideo();') == 1 and
+      re.search(r'm_dvNewFile = false;\s*KODI::WINDOWING::MODE48::CMode48::NewVideo\(\);', player) is not None,
+      'a new video is not told where its stream opens')
 reselect = code(body(drm, 'void CDRMUtils::ReselectMode(const drmModeModeInfo* mode)'))
 check('reselect-made', re.search(r'^\{\s*if \(mode && \(mode == &m_doubled\[0\] \|\| mode == &m_doubled\[1\]\)\)\s*\{\s*'
                                  r'm_mode = mode == &m_doubled\[0\] \? &m_doubled\[0\] : &m_doubled\[1\];\s*return;\s*\}',
@@ -266,21 +294,31 @@ def entry(text, ctx):
     return (e.group(1), e.group(2)) if e else None
 
 
-core = [entry(po, n) for n in range(63202, 63208)]
-check('core-strings', all(core) and core[0][0] == 'Try 48 Hz on this display' and
-      core[1][0].startswith('Off (the default): ') and 'Risk: ' in core[1][0] and '15 seconds' in core[1][0] and
-      core[2][0] == '48 Hz' and '{0} seconds' in core[3][0] and core[4][0] == 'Go back' and
-      core[5][0] == 'Keep 48 Hz', 'no label 63202, help 63203 and question 63204 to 63207 that say it')
+core = [entry(po, n) for n in (63202, 63204, 63206, 63207)]
+check('core-strings', all(core) and [c[0] for c in core] == ['Try 48 Hz on this display', '48 Hz', 'Go back', 'Keep 48 Hz'],
+      'no label 63202, heading 63204 and buttons 63206 and 63207 that say it')
+new = {lang: [entry(read(p), n) for n in (66955, 66956, 66957)] for lang, p in
+       [('en_gb', 'addons/resource.language.en_gb/resources/strings.po')] +
+       [(l, 'system/language-overlay/resource.language.%s/strings.po' % l) for l in ('es_es', 'es_ar', 'es_mx')]}
+en = [e[0] if e else '' for e in new['en_gb']]
+check('new-strings', all(en) and '{0} seconds' in en[0] and 'lines' in en[0] and 'next video' in en[1] and
+      en[2].startswith('Off (the default): ') and 'Risk: ' in en[2] and '15 seconds' in en[2] and '3D' in en[2] and
+      all(all(e and e[1] for e in new[l]) and [e[0] for e in new[l]] == en and new[l][0][1].count('{0}') == 1
+          for l in ('es_es', 'es_ar', 'es_mx')),
+      'no question 66955, notification 66956 and help 66957 that say it, in English and the three Spanish variants')
+left = [p for p in [os.path.relpath(x, K) for x in glob.glob('%s/addons/**/strings.po' % K, recursive=True) +
+                    glob.glob('%s/system/language-overlay/*/strings.po' % K)]
+        if re.search(r'"#(?:63203|63205|57823|57825)"', read(p))]
+check('old-strings-gone', not left, 'the help and the question of before are left: %s' % ', '.join(left[:3]))
 estuary = {}
 for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
     t = read('addons/skin.estuary/language/resource.language.%s/strings.po' % lang)
-    estuary[lang] = [entry(t, n) for n in range(57822, 57828)]
-same = all(core) and all(all(estuary[l]) and all(estuary[l][i][0] == core[i][0] for i in range(6)) for l in estuary)
-check('estuary-strings', same and all(estuary[l][i][1] for l in ('es_es', 'es_ar', 'es_mx') for i in range(6)) and
-      all(estuary[l][3][1].count('{0}') == 1 for l in ('es_es', 'es_ar', 'es_mx')),
-      'Estuary 57822 to 57827 are not the core strings in its four languages, translated in the three Spanish ones')
-es = {l: estuary[l][1][1] if same else '' for l in estuary}
-check('spanish-variants', same and 'vídeo' in es['es_es'] and 'pulsa Atrás' in es['es_es'] and '47,952' in es['es_es'] and
+    estuary[lang] = [entry(t, n) for n in (57822, 57824, 57826, 57827)]
+same = all(core) and all(all(estuary[l]) and all(estuary[l][i][0] == core[i][0] for i in range(4)) for l in estuary)
+check('estuary-strings', same and all(estuary[l][i][1] for l in ('es_es', 'es_ar', 'es_mx') for i in range(4)),
+      'Estuary 57822, 57824, 57826 and 57827 are not the core strings in its four languages, translated in the three Spanish ones')
+es = {l: ' '.join(e[1] if e else '' for e in new[l]) for l in ('es_es', 'es_ar', 'es_mx')}
+check('spanish-variants', 'vídeo' in es['es_es'] and 'pulsa Atrás' in es['es_es'] and '47,952' in es['es_es'] and
       'vídeo' not in es['es_ar'] and 'esperá' in es['es_ar'] and 'presioná' in es['es_ar'] and
       'vídeo' not in es['es_mx'] and 'presiona Atrás' in es['es_mx'] and '47.952' in es['es_mx'],
       'the Spanish of Spain, of Argentina and of Mexico are not each their own')
