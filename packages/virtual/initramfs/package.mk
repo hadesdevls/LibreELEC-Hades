@@ -15,6 +15,9 @@ PKG_LONGDESC="Metapackage for installing initramfs"
 # Hades: the init draws the picture of the start on each display at its own size (hades-picture)
 PKG_DEPENDS_INIT+=" hades-picture:init"
 
+# Hades: the init checks SYSTEM as it is read, and asks at the computer before it runs one that it cannot check (hades-verity)
+PKG_DEPENDS_INIT+=" hades-verity:init"
+
 if [ "${INITRAMFS_PARTED_SUPPORT}" = yes ]; then
   PKG_DEPENDS_INIT+=" parted:init"
 fi
