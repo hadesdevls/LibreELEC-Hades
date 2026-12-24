@@ -23,6 +23,12 @@ incl = open(H + 'HadesIncludes.xml', encoding='utf-8').read()
 estuary = set(int(x) for x in re.findall(r'msgctxt "#(\d+)"', open(ROOT + 'addons/skin.estuary/language/resource.language.en_gb/strings.po', encoding='utf-8').read()))
 core = set(int(x) for x in re.findall(r'msgctxt "#(\d+)"', open(ROOT + 'addons/resource.language.en_gb/resources/strings.po', encoding='utf-8').read()))
 text = dialog + incl
+# Kodi loads these definitions into every skin. Variables keep the first
+# definition while a later map can replace an existing map of that skin.
+for definition in ET.fromstring(incl):
+    name = definition.get('name', '')
+    if definition.tag in ('variable', 'map', 'include') and not name.startswith('Hades'):
+        fails.append('shared %s %r can collide with a skin' % (definition.tag, name))
 for n in sorted(set(int(x) for x in re.findall(r'\$ADDON\[skin\.estuary (\d+)\]', text))):
     if n not in estuary:
         fails.append('$ADDON[skin.estuary %d] is not an Estuary string' % n)

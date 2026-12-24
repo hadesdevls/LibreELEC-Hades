@@ -18,7 +18,8 @@
 #  - and so is every string of Hades (59000 to 65999; 1.3 added 63700 and up, 2.0 64000 and up) that a settings file
 #    of the tree uses as a label, a help, the label of an option or a format: a string without that mapping is shown
 #    in English in Spanish, as GetLocalizedString() takes it from the core strings alone (the options of the
-#    upscalers 62082 and 62083, 1.2);
+#    upscalers 62082 and 62083, 1.2). Core audio and bitmap controls use the installed language overlay,
+#    checked here in every language;
 #  - every setting of Hades in a settings file is in one of the two lists of "Reset the settings of LibreELEC Hades"
 #    (HADES_RESET, HADES_RESET_KEPT in xbmc/settings/DisplaySettings.cpp), and in only one: a setting in neither
 #    keeps its value through the reset without a reason written down.
@@ -68,6 +69,7 @@ L = {
     ('system', 'display'): [
         ('1', '16000', [('videoscreen.monitor', 0), ('videoscreen.screen', 0), ('videoscreen.resolution', 0),
                         ('videoscreen.screenmode', 0), ('videoscreen.hadeshdmivrr', 3), ('videoscreen.hadesvrrvideomode', 3),
+                        ('videoscreen.hadesamdhdr10plusvrr', 3),
                         ('videoscreen.hadescontenttype', 3)]),
         ('3', '14126', [('videoscreen.whitelist', 3), ('videoscreen.hadeswholemultiple', 3)]),
         ('4', '14232', [('videoscreen.stereoscopicmode', 2), ('videoscreen.hades3doutput', 3)]),
@@ -154,7 +156,9 @@ L = {
     ],
     ('player', 'subtitles'): [
         ('1', None, [('subtitles.align', 2), ('subtitles.hadesbars', 1), ('subtitles.hadesbarsmargin', 2)]),
-        ('2', None, [('subtitles.bitmapzoom', 2), ('subtitles.hadesbitmaprange', 2)]),
+        ('2', None, [('subtitles.bitmapzoom', 2), ('subtitles.bitmapposition', 2),
+                     ('subtitles.hadesbitmapwhen', 2), ('subtitles.hadesbitmapedge', 2),
+                     ('subtitles.hadesbitmaprange', 2)]),
         ('5', '14232', [('subtitles.hadesstereodepth', 3), ('subtitles.stereoscopicdepth', 2)]),
         ('3', None, []), ('4', None, []),
     ],
@@ -262,8 +266,85 @@ for f in sorted((tree / 'system/settings').glob('*.xml')):
     used.update(int(x) for x in re.findall(r'(?:label|help)="(\d+)"', t))
     used.update(int(x) for x in re.findall(r'<formatlabel>(\d+)</formatlabel>', t))
 hades = sorted(i for i in used if 59000 <= i < 66000)
-unmapped = [i for i in hades if i not in mapped]
-check(not unmapped, f'every string of Hades that a settings file uses is mapped to Estuary by GetLocalizedString() '
+# The menu help joins a translated warning, the actual path and the existing Estuary help.
+menu = re.search(r'if \(labelId == 60991\)\s*\{([^{}]*)\}', body)
+if (menu and re.findall(r'strings\.Get\((\d+)\)', menu[1]) == ['65803', '13000', '14220', '169']
+        and 'CGUIUtils::GetHadesString(60991, 52191);' in menu[1]):
+    mapped[60991] = 52191
+
+# Kodi itself translates the sample rate and PCM controls. Check the installed overlay
+# against the English source in every language. It must never hide a missing skin mapping.
+audio = {65800, 65801, 65804, 65805, 65806, 65807, 65808}
+bitmap = set(range(65820, 65830))
+check(bitmap.issubset(hades) and not bitmap.intersection(mapped),
+      'bitmap subtitle choices use core strings in every skin')
+switch = root.find(".//setting[@id='subtitles.bitmapposition']")
+check(switch is not None and switch.get('type') == 'boolean' and switch.findtext('default') == 'false',
+      'bitmap position remains a disabled-by-default switch')
+for key, label in [('when', 65820), ('edge', 65825)]:
+    setting = root.find(f".//setting[@id='subtitles.hadesbitmap{key}']")
+    if setting is None:
+        check(False, f'missing bitmap {key} setting')
+        continue
+    options = setting.findall('constraints/options/option')
+    dependencies = setting.findall('dependencies/dependency')
+    visible = [d for d in dependencies if d.get('type') == 'visible']
+    enabled = [d for d in dependencies if d.get('type') == 'enable']
+    check(setting.get('type') == 'integer' and setting.findtext('default') == '0'
+          and setting.get('label') == str(label) and setting.get('help') == str(label + 1)
+          and [(o.get('label'), o.text) for o in options] == [(str(label + 2 + n), str(n)) for n in range(3)]
+          and setting.find("control[@type='list'][@format='string']") is not None,
+          f'bitmap {key} keeps the default and all three saved choices')
+    check(len(visible) == 1 and visible[0].get('setting') == 'subtitles.bitmapposition'
+          and visible[0].get('operator') == 'is' and visible[0].text == 'true'
+          and len(dependencies) == 1 + len(enabled),
+          f'bitmap {key} is visible only if positioning is on')
+    if key == 'when':
+        check(not enabled, 'the condition can be chosen independently of the edge')
+    else:
+        check(len(enabled) == 1 and len(enabled[0]) == 1 and len(enabled[0].findall('and')) == 1
+              and [(c.get('setting'), c.get('operator'), c.text) for c in enabled[0].findall('and/condition')]
+              == [('subtitles.align', '!is', '0'), ('subtitles.hadesbars', 'is', '0')],
+              'manual placement and black bar settings take precedence over edge placement')
+
+overlay = tree / 'system/language-overlay'
+languages = {p.name for p in (tree / 'addons/skin.estuary/language').glob('resource.language.*')
+             if p.name not in {'resource.language.en_' + s for s in ('gb', 'au', 'us', 'nz')}}
+problems = []
+for language in sorted(languages):
+    f = overlay / language / 'strings.po'
+    po = f.read_text(encoding='utf-8') if f.is_file() else ''
+    for i in sorted(audio | bitmap | {65802, 65803}):
+        en, tr = entry(core, i), entry(po, i)
+        if not en or not tr or not tr[1].strip() or en[0] != tr[0] or po.count(f'msgctxt "#{i}"') != 1:
+            problems.append(f'{language} #{i}')
+install = (tree / 'cmake/installdata/common/common.txt').read_text(encoding='utf-8')
+resource = (tree / 'xbmc/resources/LocalizeStrings.h').read_text(encoding='utf-8')
+overlay_ok = (len(languages) >= 71 and not problems and 'system/language-overlay/*' in install.splitlines()
+              and '"special://xbmc/system/language-overlay/"' in resource)
+check(overlay_ok, f'core translations in all {len(languages)} overlays, installed and loaded'
+                  f'{": " + ", ".join(problems[:8]) if problems else ""}')
+check(audio.issubset(hades) and not audio.intersection(mapped),
+      'the seven audio string IDs come from the core, without a competing skin mapping')
+
+amd = root.findall(".//setting[@id='videoscreen.hadesamdhdr10plusvrr']")
+check(len(amd) == 1 and amd[0].get('type') == 'boolean' and amd[0].findtext('default') == 'false'
+      and amd[0].get('label') == '62147' and amd[0].get('help') == '62148'
+      and amd[0].find("./dependencies/dependency[@type='visible'][@name='supportsamdhdr10plusvrr']"
+                      "[@on='property']") is not None
+      and amd[0].findtext("./dependencies/dependency[@type='enable'][@setting='videoscreen.hadesvrrvideomode']"
+                          "[@operator='!is']") == '0',
+      'AMD HDR10+ with VRR starts off, depends on the active output and needs video VRR')
+amd_bad = []
+for lang in sorted(languages):
+    cat = (tree / 'addons/skin.estuary/language' / lang / 'strings.po').read_text(encoding='utf-8')
+    for i in (62147, 62148):
+        en, tr = entry(core, i), entry(cat, i - 8000)
+        if not en or not tr or en[0] != tr[0] or not all(token in tr[1] for token in ('AMD', 'HDMI', 'VRR', 'HDR10+')):
+            amd_bad.append(f'{lang} #{i}')
+check(not amd_bad, f'AMD HDMI label and help in all languages {amd_bad[:8]}')
+unmapped = [i for i in hades if i not in mapped and not (overlay_ok and i in (audio | bitmap))]
+check(not unmapped, f'every Hades setting string is mapped to Estuary or checked in the core overlay '
                     f'({len(hades)} strings){": not #" + ", #".join(map(str, unmapped)) if unmapped else ""}')
 bad = []
 for i in hades:

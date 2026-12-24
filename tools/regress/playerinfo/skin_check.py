@@ -221,6 +221,9 @@ SAMPLES = {
                            ["$ADDON[skin.estuary 64568]  " + name for name in
                             ("RAVU lite (r4)", "FSRCNNX x2 (8-0-4-1)", "FSRCNNX x2 (16-0-4-1)",
                              "AiUpscale Fast 2x (Photo)", "AiUpscale Fast 2x (LineArt)", "ArtCNN C4F16", "ACNet f8b8")],
+    # Effective SDR white in cd/m2 and gamma of the last whole picture (W VideoProcessing).
+    "hades.video.sdrwhite": ["20", "203", "1488", "1500"],
+    "hades.video.sdrgamma": ["1.8", "2.0", "2.2", "2.4", "2.6", "2.8"],
     "hades.video.tonemap": [f"$ADDON[skin.estuary {n}]" for n in range(64572, 64578)] +
                            [f"$ADDON[skin.estuary {n}]  {name}" for n in range(64578, 64581)
                             for name in ("BT.2390 (libplacebo)", "BT.2390", "libplacebo spline", "SMPTE ST 2094-10")],
@@ -1384,6 +1387,34 @@ def processing_boxes():
 
 
 processing_boxes()
+
+# Show the two effective SDR values as a group on Video. A partial update, no
+# mapping or a transition to HDR10+ output must never leave a lone SDR label.
+def sdr_rows():
+    roles = [("[UPPERCASE]$ADDON[skin.estuary 64551][/UPPERCASE]",),
+             ("$LOCALIZE[742]", "$INFO[Window(Home).Property(hades.video.sdrwhite),, cd/m²]"),
+             ("$LOCALIZE[466]", "$INFO[Window(Home).Property(hades.video.sdrgamma)]")]
+    cols = [c for c in dialog.iter("control") if c.get("type") == "grouplist" and page_of(c) == "5557"]
+    matches = []
+    for role in roles:
+        found = [(col, n, row) for col in cols for n, row in enumerate(col.findall("control"))
+                 if tuple(label.text for label in row.iter("label")) == role]
+        if len(found) != 1:
+            fail("missing or ambiguous SDR target on Video: %s" % (role,))
+            return
+        matches.append(found[0])
+    col, start, _ = matches[0]
+    for i, (parent, pos, row) in enumerate(matches):
+        if parent is not col or pos != start + i:
+            fail("separated SDR fields on Video")
+        condition, _ = visible_expr(row)
+        for white, gamma, sent in itertools.product(("", "100"), ("", "2.4"), ("", "yes")):
+            state = {"hades.video.sdrwhite": white, "hades.video.sdrgamma": gamma, "hades.out.hdr10plus": sent}
+            if eval(condition, {"__builtins__": {}}, {"s": state}) != bool(white and gamma and not sent):
+                fail("wrong SDR target visibility on Video: %d %s" % (i, state))
+
+
+sdr_rows()
 
 # ------------------------------------------------------------------ 3. strings, properties, samples
 for kind, n in sorted(used_strings):

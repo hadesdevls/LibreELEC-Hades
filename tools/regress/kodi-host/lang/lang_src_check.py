@@ -11,11 +11,14 @@
 #     two entries without one are one, and the second is lost), no twin, and as its msgid the English text of this
 #     tree, byte for byte. An entry made from another English text is never shown (LocalizeStrings.cpp leaves it
 #     out): here it fails, so that it is translated again rather than carried along unused.
+#   - the sample rate list still accepts the stored values and every core overlay has the new rate, help, PGS label and menu resolution,
+#     plus both bitmap placement lists and their help.
 # Before the files of the tree, it shows on entries made up for it that each of those faults is found.
 # Prints "FAIL: ..." for each fault and a last line "ALL PASSED: ..." or "NOT ALL PASSED: ...".
 import os
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 FOLDER = 'system/language-overlay'
 LANG = re.compile(r'^resource\.language\.[a-z]{2,3}(_[a-z]{2,4})?(@latin)?$')
@@ -55,7 +58,7 @@ def english(path):
     return out
 
 
-def faults(text, en):
+def faults(text, en, labels=None):
     """What is wrong in the text of one file, against the English strings en {id: msgid}."""
     out = []
     blocks = entries(text)
@@ -72,6 +75,8 @@ def faults(text, en):
             out.append('entry %d has no numeric id' % n)
             continue
         i = int(ctxt[1:])
+        if labels is not None and (65800 <= i <= 65808 or 65820 <= i <= 65829):
+            labels[i] = msgstr
         if i in seen:
             out.append('id %d twice' % i)
         seen.add(i)
@@ -106,6 +111,67 @@ def self_test(en):
                                                                                      '; '.join(got)))
 
 
+# The stored value is in Hz. An audio setting written by an older release
+# must remain one of the integer choices even after adding a rate.
+RATES = [(34124, 44100), (34125, 48000), (34126, 88200), (34127, 96000),
+         (65800, 176400), (34128, 192000), (34129, 352800), (34130, 384000)]
+
+
+def divided_labels(labels):
+    def rates(key):
+        return re.findall(r'\d+[.,]\d+', labels.get(key) or '')
+    point = ',' if labels.get(65800) == '176,4' else '.'
+    return (rates(65804) == ['352' + point + '8'] and
+            rates(65805) == ['176' + point + '4', '88' + point + '2'] and
+            [labels.get(key) for key in (65806, 65807, 65808)] == ['DSD64', 'PCM', 'DSD64 + PCM'])
+
+
+def bitmap_labels(labels):
+    if any(not (labels.get(i) or '').strip() for i in range(65820, 65830)):
+        return False
+    return all(len({labels[i].strip() for i in ids}) == len(ids)
+               for ids in [(65820, 65825), (65821, 65826), (65822, 65823, 65824), (65827, 65828, 65829)])
+
+
+def rate_options(k, core):
+    root = ET.parse(os.path.join(k, 'system/settings/settings.xml'))
+    settings = root.findall('.//setting[@id="audiooutput.samplerate"]')
+    check(len(settings) == 1, 'expected one sample rate setting')
+    if len(settings) != 1:
+        return
+    setting = settings[0]
+    check(setting.get('type') == 'integer' and setting.findtext('default') == '48000',
+          'the sample rate must default to 48000 Hz')
+    options = setting.findall('constraints/options/option')
+    found = [(o.get('label'), o.text) for o in options]
+    check(found == [(str(label), str(hz)) for label, hz in RATES],
+          'sample rate labels or values changed: %r' % found)
+    for label, hz in RATES:
+        check(core.get(label) == '%.1f' % (hz / 1000), 'wrong kHz label for %d Hz' % hz)
+    check(setting.get('help') == '65801' and bool(core.get(65801)),
+          'missing help for Fixed and S/PDIF')
+    choices = root.findall('.//setting[@id="audiooutput.hadespcmdivide"]')
+    check(len(choices) == 1, 'expected one integer downsampling preference')
+    if len(choices) != 1:
+        return
+    preference = choices[0]
+    check(preference.get('type') == 'integer' and preference.findtext('level') == '3' and
+          preference.findtext('default') == '0', 'integer downsampling must be opt-in at Expert level')
+    check(preference.get('label') == '65804' and preference.get('help') == '65805' and
+          core.get(351) == 'Off' and divided_labels(core), 'incorrect downsampling labels')
+    labels = [(o.get('label'), o.text) for o in preference.findall('constraints/options/option')]
+    check(labels == [('351', '0'), ('65806', '1'), ('65807', '2'), ('65808', '3')],
+          'wrong source mapping for integer downsampling')
+    visible = preference.findall('dependencies/dependency[@type="visible"]')
+    check(len(visible) == 1 and visible[0].get('name') == 'aesettingvisible' and
+          visible[0].get('setting') == 'audiooutput.audiodevice' and
+          visible[0].text == preference.get('id'), 'missing output check for integer downsampling')
+    enabled = preference.findall('dependencies/dependency[@type="enable"]/and/condition')
+    check(sorted((x.get('setting', ''), x.get('operator', ''), x.text or '') for x in enabled) ==
+          [('audiooutput.config', '!is', '1'), ('audiooutput.hadespcmlimit', 'is', 'true')],
+          'integer downsampling depends on variable rate and display limits')
+
+
 def main():
     k = sys.argv[1]
     common = open(os.path.join(k, 'cmake/installdata/common/common.txt'), encoding='utf-8').read().split('\n')
@@ -116,14 +182,32 @@ def main():
     check(os.path.isfile(os.path.join(k, FOLDER, 'README.txt')), 'no ' + FOLDER + '/README.txt')
     core = english(os.path.join(k, 'addons/resource.language.en_gb/resources/strings.po'))
     self_test(core)
+    rate_options(k, core)
+    check(bitmap_labels(core), 'incomplete English bitmap controls')
+    for key in range(65820, 65830):
+        missing = dict(core)
+        missing.pop(key, None)
+        check(not bitmap_labels(missing), 'missing bitmap label accepted: #%d' % key)
+    for key in (65822, 65827):
+        same = dict(core)
+        same[key] = core.get(key + 1)
+        check(not bitmap_labels(same), 'duplicate bitmap choice accepted: #%d' % key)
+    check(core.get(65803) == "Dolby Vision menus require 3840×2160.", "missing Dolby Vision menu resolution")
+    check(core.get(65802) == "Includes forced lines", "missing PGS observation label")
     files = entries_total = 0
     top = os.path.join(k, FOLDER)
-    for lang in sorted(os.listdir(top)) if os.path.isdir(top) else []:
+    languages = sorted(os.listdir(top)) if os.path.isdir(top) else []
+    # Every non-English translation shipped with Estuary needs the core help too.
+    for lang in os.listdir(os.path.join(k, 'addons/skin.estuary/language')):
+        if LANG.fullmatch(lang) and not lang.startswith('resource.language.en_'):
+            check(lang in languages and os.path.isdir(os.path.join(top, lang)), lang + ': missing overlay')
+    for lang in languages:
         path = os.path.join(top, lang)
         if not os.path.isdir(path):
             continue
         check(LANG.match(lang) is not None and lang != 'resource.language.en_gb',
               '%s: not the id of a language add-on other than English' % lang)
+        check(os.path.isfile(os.path.join(path, 'strings.po')), lang + ': missing core translations')
         for name in sorted(os.listdir(path)):
             rel = '%s/%s/%s' % (FOLDER, lang, name)
             if not name.endswith('.po'):
@@ -141,10 +225,21 @@ def main():
                     continue
                 en = english(found[0])
             text = open(os.path.join(path, name), encoding='utf-8').read()
+            labels = {} if part == 'strings' else None
             files += 1
             entries_total += max(0, len(entries(text)) - 1)
-            for f in faults(text, en):
+            for f in faults(text, en, labels):
                 check(False, '%s: %s' % (rel, f))
+            if labels is not None:
+                check(labels.get(65800) in ('176.4', '176,4'), rel + ': missing or incorrect 176.4 kHz label')
+                check(bool((labels.get(65802) or '').strip()), rel + ': missing PGS observation label')
+                check(bitmap_labels(labels), rel + ': missing or ambiguous bitmap options')
+                check(divided_labels(labels), rel + ': incorrect downsampling translation')
+                resolution = labels.get(65803) or ''
+                check(resolution.count("3840×2160") == 1 and "Dolby Vision" in resolution,
+                      rel + ": missing or incorrect Dolby Vision menu resolution")
+                help_text = labels.get(65801) or ''
+                check('PCM' in help_text and 'S/PDIF' in help_text, rel + ': missing PCM or S/PDIF help')
             check(True, rel)
     summary = '%d checks (%d files of translations, %d entries)' % (checks, files, entries_total)
     if fails:

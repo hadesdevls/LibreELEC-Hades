@@ -349,6 +349,58 @@ def expand(defs, text, state, depth=0):
     return re.sub(r'\$VAR\[([A-Za-z0-9_]+)\]', one, text)
 
 
+# A recognized block version can still have an interface that Kodi cannot
+# interpret. Check both views and keep the output button reachable (#73).
+def check_unknown_interface(where, variables, root):
+    state = {'Window(Home).Property(hades.tv.dv)': 'unread',
+             'Window(Home).Property(hades.tv.dvversion)': '4',
+             'Window(Home).Property(hades.dv.reason)': 'unread',
+             'VideoPlayer.HdrType': 'dolbyvision'}
+    label = '$ADDON[skin.estuary 61922]'
+    if expand(variables, '$VAR[HadesDVReasonVar]', state) != label:
+        fail(where + ' assigns a mode to an unrecognized interface')
+    if expand(variables, '$VAR[HadesTvDvVar]', state) != label + '$INFO[Window(Home).Property(hades.tv.dvversion), (v,)]':
+        fail(where + ' omits the declaration or its block version')
+    button = root.find(".//control[@id='5555']")
+    condition = button.findtext('visible') if button is not None else None
+    if not condition or not cond_true(condition, state):
+        fail(where + ' hides the output button for an unrecognized interface')
+    state['VideoPlayer.HdrType'] = 'hdr10'
+    if condition and cond_true(condition, state):
+        fail(where + ' shows the Dolby Vision button for unrelated video')
+
+
+check_unknown_interface('Estuary', own_vars, dialog)
+if os.path.exists(gen_inc) and os.path.exists(gen_dlg) and g_inc is not None and g_dlg is not None:
+    check_unknown_interface('system/hades', g_defs, g_dlg)
+notes.append('Unrecognized Dolby Vision interface: reason, version and output button')
+
+
+# The RPU can say no residual is needed. That is different from a FEL
+# picture drawn without its residual. The property alone does not say why.
+def check_layers(where, defs, page):
+    if '$VAR[HadesDVLayersShortVar]' not in alltext(page):
+        fail(where + ' does not show the layer status')
+    for layers, expected in (('BL', 'BL'), ('MEL', 'BL + EL (MEL)'), ('FEL', 'BL + EL (FEL)'),
+                             ('MELSKIP', 'BL (MEL, EL not needed)'),
+                             ('FELGAP', 'BL (FEL, EL omitted)'), ('', ''), ('unknown', '')):
+        state = {'Window(Home).Property(hades.dv.layers)': layers}
+        for name in ('HadesDVLayersVar', 'HadesDVLayersShortVar'):
+            actual = var_text(defs, name, state)
+            if actual != expected:
+                fail('%s %s for %r: got %r, expected %r' % (where, name, layers, actual, expected))
+    state = {'Window(Home).Property(hades.sum.code)': 'fel_resync'}
+    if var_text(defs, 'HadesSumSubVar', state) != (
+            'This frame shows the base picture without the extra detail from FEL.'):
+        fail(where + ' does not explain the missing FEL detail')
+
+
+check_layers('Estuary', own_vars, dialog)
+if os.path.exists(gen_inc) and os.path.exists(gen_dlg) and g_inc is not None and g_dlg is not None:
+    check_layers('system/hades', g_defs, g_dlg)
+notes.append('Dolby Vision layers: BL, MEL, FEL, skipped MEL, missing FEL detail, empty and unknown')
+
+
 def check_bitrate(where, defs, visible, value):
     if visible is None or value is None:
         fail('%s: no row of #51676 (Live bitrate) with a value and a condition' % where)
