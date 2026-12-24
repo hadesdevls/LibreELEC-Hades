@@ -8992,8 +8992,11 @@ def write_system(image, fd, start, size, patches, progress=None):
 # systems of the PC that they allowed and the menu of the systems of the PC, each in two copies of which one is enough
 # (hades-verity), and the boot menus as plain text. The system makes its menu from them again at its next start, and takes
 # one for a choice only where it is whole, and with Secure Boot signed, as at every start.
-CHOSEN = (('hades-boot-allowed', 'hades-boot-allowed.2'), ('hades-systems', 'hades-systems.2'), ('hades-text',))
-CHOSEN_MOST = 64 << 10  # (bytes of one)
+CHOSEN = (('hades-boot-allowed', 'hades-boot-allowed.2'), ('hades-systems', 'hades-systems.2'), ('hades-text',),
+          ('hades-protection', 'hades-protection.2'), ('hades-unsealed', 'hades-unsealed.2'), ('hades-writable', 'hades-writable.2'),
+          ('hades-scripts', 'hades-scripts.2'), ('hades-autorun', 'hades-autorun.2'), ('hades-copies', 'hades-copies.2'),
+          ('hades-update-anchor', 'hades-update-anchor.2'))
+CHOSEN_MOST = 72 << 10  # (bytes of one: 64 KiB of text, and its signature)
 
 
 def chosen_files(files):
@@ -9182,8 +9185,8 @@ def command_repair(args):
             if saved:
                 said = T('What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.')
     if lost:
-        said = sentences(T('What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > '
-                           'LibreELEC > System. Everything else is as it was.'), said)
+        said = sentences(T('Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it '
+                           'again in Settings > LibreELEC > System. Everything else is as it was.'), said)
     if unread:
         said = sentences(said, P(unread, '{0} file or folder could not be read on the old partition, and is lost.',
                                  '{0} files or folders could not be read on the old partition, and are lost.'))
@@ -18872,7 +18875,9 @@ def selftest_repair(t):
         f'{DIAG_FOLDER}/README.txt': b'r'})
 
     chosen = {'hades-boot-allowed': b'a' * 1300, 'hades-boot-allowed.2': b'b' * 1300, 'hades-systems': b'c' * 400,
-              'hades-systems.2': b'd' * 400, 'hades-text': b't'}
+              'hades-systems.2': b'd' * 400, 'hades-text': b't', 'hades-protection': b'p' * 500, 'hades-protection.2': b'p' * 500,
+              'hades-unsealed.2': b'u' * 420, 'hades-writable': b'w' * 460, 'hades-scripts': b'r' * 610, 'hades-autorun': b'e' * 5000,
+              'hades-copies': b'k' * 900, 'hades-update-anchor.2': b'v' * 2100}
     others = {'SYSTEM': b's' * 900, 'EFI': {'BOOT': {'hades-systems': {'menu.cfg': b'm'}}}}
 
     def before(tree, spoil=()):
@@ -18893,7 +18898,8 @@ def selftest_repair(t):
         return chosen_back(files, point), {n: _read_bytes(os.path.join(point, n)) for n in os.listdir(point)}
 
     got, lost = before({**others, **chosen})
-    t.check('what a person chose of the other systems is read, and put into the new partition as it was; nothing else is',
+    t.check('what a person chose of the start, the seal and the other systems is read, and put into the new partition as it was; nothing '
+            'else is',
             got == chosen and not lost and after(got) == (True, chosen) and before(others) == ({}, False) and after({}) == (True, {}))
     one = {n: x for n, x in chosen.items() if n != 'hades-systems'}
     t.check('... one copy of two is enough; where both cannot be read, or one is larger than any that the system writes, it is said',
@@ -21354,6 +21360,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Firmada por Hades y completa',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Firmado por LibreELEC Hades: SHA256SUMS lo incluye como {0} (clave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Firmado por LibreELEC Hades: {0} lo nombra ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Parte de lo que habías elegido sobre el arranque, el sellado o los otros sistemas de este PC no se pudo conservar: vuelve a elegirlo en Ajustes > LibreELEC > Sistema. Todo lo demás está como estaba.',
         'Something in “Leave it ready” is not complete: look at it in More options.': 'Hay algo sin completar en «Dejarlo preparado»: míralo en Más opciones.',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': 'Algo escribió en la unidad desde la que lo trasladas mientras se leía: cierra lo que la usa y empieza de nuevo.',
         'Sound': 'Sonido',
@@ -21576,7 +21583,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': 'Lo leído de vuelta del otro disco no es lo que se escribió: puede estar fallando. Usa otro.',
         'What was read back of {0} is not what was written.': 'Lo que se ha vuelto a leer de {0} no es lo que se escribió.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': 'Lo que elijas aquí, Hades lo aplica en su primer arranque y no te lo pregunta. Lo que dejes vacío, lo pregunta en la tele. Es para una instalación nueva: una actualización conserva lo que tiene tu Hades.',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Lo que habías elegido sobre los otros sistemas de este PC no se pudo conservar: vuelve a elegirlo en Ajustes > LibreELEC > Sistema. Todo lo demás está como estaba.',
         'What you will have on this PC': 'Qué tendrás en este PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Al arrancar con Secure Boot, el arranque de Hades (que viene de Debian 13) actualiza en el firmware una lista que bloquea cargadores de Linux antiguos con fallos conocidos (de antes de febrero de 2025). Si este PC tiene otro Linux con Secure Boot sin actualizar desde entonces, actualízalo antes. A Windows no le afecta.',
         'Where do you want it?': '¿Dónde lo quieres?',
@@ -21987,6 +21993,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Von Hades signiert und vollständig',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Von LibreELEC Hades signiert: SHA256SUMS führt es als {0} auf (Schlüssel {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Von LibreELEC Hades signiert: {0} nennt es ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Ein Teil dessen, was Sie zum Start, zur Versiegelung oder zu den anderen Systemen dieses PCs ausgewählt hatten, konnte nicht behalten werden: Wählen Sie es unter Einstellungen > LibreELEC > System erneut aus. Alles andere ist wie zuvor.',
         'Something in “Leave it ready” is not complete: look at it in More options.': 'In „Vorab einrichten“ ist etwas nicht vollständig: Sehen Sie es sich unter „Weitere Optionen“ an.',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': 'Etwas hat auf das Laufwerk geschrieben, von dem Sie umziehen, während es gelesen wurde: Schließen Sie, was es benutzt, und beginnen Sie neu.',
         'Sound': 'Ton',
@@ -22209,7 +22216,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': 'Was vom anderen Datenträger zurückgelesen wurde, ist nicht das Geschriebene: Er fällt möglicherweise aus. Verwenden Sie einen anderen.',
         'What was read back of {0} is not what was written.': 'Was von {0} zurückgelesen wurde, ist nicht das, was geschrieben wurde.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': 'Was Sie hier auswählen, übernimmt Hades beim ersten Start und fragt nicht danach. Was Sie leer lassen, fragt es am Fernseher ab. Es gilt für eine Neuinstallation: Ein Update behält, was Ihr Hades hat.',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Was Sie zu den anderen Systemen dieses PCs ausgewählt hatten, konnte nicht behalten werden: Wählen Sie es unter Einstellungen > LibreELEC > System erneut aus. Alles andere ist wie zuvor.',
         'What you will have on this PC': 'Was Sie auf diesem PC haben werden',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Wenn es mit Secure Boot startet, aktualisiert das Boot-Programm von Hades (es stammt aus Debian 13) in der Firmware eine Liste, die alte Linux-Bootloader mit bekannten Fehlern sperrt (von vor Februar 2025). Wenn dieser PC ein anderes Linux mit Secure Boot hat, das seitdem nicht aktualisiert wurde, aktualisieren Sie es zuerst. Windows ist nicht betroffen.',
         'Where do you want it?': 'Wohin soll es?',
@@ -22620,6 +22626,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Signée par Hades et complète',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Signé par LibreELEC Hades\xa0: SHA256SUMS le liste sous {0} (clé {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Signé par LibreELEC Hades\xa0: {0} le nomme ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': "Une partie de ce que vous aviez choisi pour le démarrage, le scellement ou les autres systèmes de ce PC n'a pas pu être conservée : choisissez-la de nouveau dans Paramètres > LibreELEC > Système. Tout le reste est comme avant.",
         'Something in “Leave it ready” is not complete: look at it in More options.': "Quelque chose n'est pas complet dans «\xa0Le préparer à l'avance\xa0»\xa0: voyez-le dans Plus d'options.",
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': "Quelque chose a écrit sur le lecteur que vous quittez pendant sa lecture : fermez ce qui l'utilise et recommencez.",
         'Sound': 'Son',
@@ -22842,7 +22849,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': "Ce qui a été relu de l'autre disque n'est pas ce qui a été écrit : il est peut-être en train de tomber en panne. Utilisez-en un autre.",
         'What was read back of {0} is not what was written.': "Ce qui a été relu de {0} n'est pas ce qui a été écrit.",
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': "Ce que vous choisissez ici, Hades le met en place à son premier démarrage sans vous le demander. Ce que vous laissez vide, il le demande sur le téléviseur. C'est pour une nouvelle installation\xa0: une mise à jour garde ce que votre Hades a.",
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': "Ce que vous aviez choisi pour les autres systèmes de ce PC n'a pas pu être conservé : choisissez-le de nouveau dans Paramètres > LibreELEC > Système. Tout le reste est comme avant.",
         'What you will have on this PC': 'Ce que vous aurez sur ce PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': "Quand il démarre avec Secure Boot, le programme de démarrage de Hades (il provient de Debian 13) met à jour, dans le microprogramme, une liste qui bloque d'anciens chargeurs de démarrage Linux présentant des failles connues (antérieurs à février 2025). Si ce PC a un autre Linux avec Secure Boot qui n'a pas été mis à jour depuis, mettez-le d'abord à jour. Windows n'est pas concerné.",
         'Where do you want it?': 'Où le voulez-vous\xa0?',
@@ -23253,6 +23259,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Firmata da Hades e completa',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Firmato da LibreELEC Hades: SHA256SUMS lo elenca come {0} (chiave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Firmato da LibreELEC Hades: {0} lo nomina ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': "Una parte di ciò che avevi scelto sull'avvio, sul sigillo o sugli altri sistemi di questo PC non ha potuto essere conservata: sceglila di nuovo in Impostazioni > LibreELEC > Sistema. Tutto il resto è come prima.",
         'Something in “Leave it ready” is not complete: look at it in More options.': 'Qualcosa in «Prepararlo in anticipo» non è completo: guardalo in Altre opzioni.',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': "Qualcosa ha scritto sull'unità da cui sposti mentre veniva letta: chiudi ciò che la usa e ricomincia.",
         'Sound': 'Audio',
@@ -23475,7 +23482,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': "Quello che è stato riletto dall'altro disco non è quello che è stato scritto: potrebbe essere in procinto di guastarsi. Usane un altro.",
         'What was read back of {0} is not what was written.': 'Ciò che è stato riletto di {0} non è ciò che era stato scritto.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': 'Ciò che scegli qui, Hades lo applica al primo avvio e non te lo chiede. Ciò che lasci vuoto, lo chiede sulla TV. Vale per una nuova installazione: un aggiornamento conserva ciò che ha il tuo Hades.',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Ciò che avevi scelto sugli altri sistemi di questo PC non ha potuto essere conservato: sceglilo di nuovo in Impostazioni > LibreELEC > Sistema. Tutto il resto è come prima.',
         'What you will have on this PC': 'Che cosa avrai su questo PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Quando parte con Secure Boot, il programma di avvio di Hades (proviene da Debian 13) aggiorna, nel firmware, un elenco che blocca i vecchi boot loader di Linux con difetti noti (precedenti a febbraio 2025). Se questo PC ha un altro Linux con Secure Boot che non è stato aggiornato da allora, aggiornalo prima. Windows non è interessato.',
         'Where do you want it?': 'Dove lo vuoi?',
@@ -23886,6 +23892,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Assinada pelo Hades e completa',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Assinado pelo LibreELEC Hades: o SHA256SUMS a lista como {0} (chave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Assinado pelo LibreELEC Hades: {0} a cita ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Parte do que você tinha escolhido sobre a inicialização, o selo ou os outros sistemas deste PC não pôde ser mantida: escolha de novo em Ajustes > LibreELEC > Sistema. Todo o resto está como estava.',
         'Something in “Leave it ready” is not complete: look at it in More options.': 'Algo em "Deixar pronto" não está completo: veja em Mais opções.',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': 'Algo gravou na unidade de onde você está movendo enquanto ela era lida: feche o que a usa e comece de novo.',
         'Sound': 'Som',
@@ -24108,7 +24115,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': 'O que foi lido de volta do outro disco não é o que foi gravado: ele pode estar falhando. Use outro.',
         'What was read back of {0} is not what was written.': 'O que foi lido de volta de {0} não é o que foi gravado.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': 'O que você escolher aqui, o Hades aplica na primeira inicialização e não pergunta. O que você deixar vazio, ele pergunta na TV. É para uma instalação nova: uma atualização mantém o que o seu Hades tem.',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'O que você tinha escolhido sobre os outros sistemas deste PC não pôde ser mantido: escolha de novo em Ajustes > LibreELEC > Sistema. Todo o resto está como estava.',
         'What you will have on this PC': 'O que você terá neste PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Quando inicia com o Secure Boot, o programa de inicialização do Hades (vem do Debian 13) atualiza, no firmware, uma lista que bloqueia gerenciadores de inicialização antigos do Linux com falhas conhecidas (anteriores a fevereiro de 2025). Se este PC tem outro Linux com Secure Boot que não é atualizado desde então, atualize-o antes. O Windows não é afetado.',
         'Where do you want it?': 'Onde você quer?',
@@ -24519,6 +24525,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Assinada pelo Hades e completa',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Assinado pelo LibreELEC Hades: o SHA256SUMS lista-a como {0} (chave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Assinado pelo LibreELEC Hades: {0} refere-a ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Parte do que tinha escolhido sobre o arranque, o selo ou os outros sistemas deste PC não pôde ser mantida: escolha de novo em Definições > LibreELEC > Sistema. Tudo o resto está como estava.',
         'Something in “Leave it ready” is not complete: look at it in More options.': 'Algo em "Deixá-lo pronto" não está completo: veja em Mais opções.',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': 'Algo gravou na unidade de onde o está a mudar enquanto era lida: feche o que a usa e comece de novo.',
         'Sound': 'Som',
@@ -24741,7 +24748,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': 'O que foi lido de volta do outro disco não é o que foi gravado: pode estar a falhar. Use outro.',
         'What was read back of {0} is not what was written.': 'O que foi lido de volta de {0} não é o que foi escrito.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': 'O que escolher aqui, o Hades aplica no primeiro arranque e não lho pergunta. O que deixar vazio, pergunta-o na TV. É para uma instalação nova: uma atualização mantém o que o seu Hades tem.',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'O que tinha escolhido sobre os outros sistemas deste PC não pôde ser mantido: escolha de novo em Definições > LibreELEC > Sistema. Tudo o resto está como estava.',
         'What you will have on this PC': 'O que terá neste PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Quando arranca com o Secure Boot, o programa de arranque do Hades (vem do Debian 13) atualiza, no firmware, uma lista que bloqueia gestores de arranque antigos do Linux com falhas conhecidas (anteriores a fevereiro de 2025). Se este PC tem outro Linux com Secure Boot que não é atualizado desde então, atualize-o primeiro. O Windows não é afetado.',
         'Where do you want it?': 'Onde o quer?',
@@ -25152,6 +25158,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Door Hades ondertekend en volledig',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Ondertekend door LibreELEC Hades: SHA256SUMS vermeldt het als {0} (sleutel {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Ondertekend door LibreELEC Hades: {0} vermeldt het ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Een deel van wat u over de start, het zegel of de andere systemen van deze pc had gekozen, kon niet worden bewaard: kies het opnieuw in Instellingen > LibreELEC > Systeem. Al het andere is zoals het was.',
         'Something in “Leave it ready” is not complete: look at it in More options.': 'Iets in “Vooraf instellen” is niet volledig: bekijk het bij Meer opties.',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': 'Iets schreef op het station waarvan u verplaatst terwijl het werd gelezen: sluit wat het gebruikt en begin opnieuw.',
         'Sound': 'Geluid',
@@ -25374,7 +25381,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': 'Wat van de andere schijf is teruggelezen, is niet wat er is geschreven: hij gaat misschien stuk. Gebruik een andere.',
         'What was read back of {0} is not what was written.': 'Wat van {0} is teruggelezen, is niet wat er is geschreven.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': 'Wat u hier kiest, past Hades bij de eerste start toe zonder het te vragen. Wat u leeg laat, vraagt het op de tv. Het is voor een nieuwe installatie: een update behoudt wat uw Hades heeft.',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Wat u over de andere systemen van deze pc had gekozen, kon niet worden bewaard: kies het opnieuw in Instellingen > LibreELEC > Systeem. Al het andere is zoals het was.',
         'What you will have on this PC': 'Wat u op deze pc krijgt',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Als het met Secure Boot start, werkt het opstartprogramma van Hades (het komt uit Debian 13) in de firmware een lijst bij die oude Linux-bootloaders met bekende fouten blokkeert (van vóór februari 2025). Als deze pc een ander Linux met Secure Boot heeft dat sindsdien niet is bijgewerkt, werk het dan eerst bij. Windows wordt er niet door beïnvloed.',
         'Where do you want it?': 'Waar wilt u het hebben?',
@@ -25785,6 +25791,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Podpisany przez Hades i kompletny',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Podpisano przez LibreELEC Hades: SHA256SUMS wymienia go jako {0} (klucz {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Podpisano przez LibreELEC Hades: {0} wymienia go ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Nie udało się zachować części tego, co wybrano dla uruchamiania, pieczęci lub innych systemów tego komputera: wybierz to ponownie w Ustawienia > LibreELEC > System. Wszystko inne jest takie, jak było.',
         'Something in “Leave it ready” is not complete: look at it in More options.': 'Coś w „Przygotuj z góry” nie jest kompletne: zobacz to w Więcej opcji.',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': 'Coś zapisało dane na napędzie, z którego przenosisz, podczas jego odczytu: zamknij to, co go używa, i zacznij od nowa.',
         'Sound': 'Dźwięk',
@@ -26007,7 +26014,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': 'To, co odczytano z drugiego dysku, nie jest tym, co zapisano: być może się psuje. Użyj innego.',
         'What was read back of {0} is not what was written.': 'To, co odczytano z powrotem z {0}, nie jest tym, co zapisano.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': 'To, co tu wybierzesz, Hades wprowadzi przy pierwszym starcie bez pytania. O to, co zostawisz puste, zapyta na telewizorze. Dotyczy nowej instalacji: aktualizacja zachowuje to, co ma Twój Hades.',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Nie udało się zachować tego, co wybrano dla innych systemów tego komputera: wybierz to ponownie w Ustawienia > LibreELEC > System. Wszystko inne jest takie, jak było.',
         'What you will have on this PC': 'Co będziesz mieć na tym komputerze',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Gdy startuje z Secure Boot, program rozruchowy Hades (pochodzi z Debiana 13) aktualizuje w oprogramowaniu układowym listę blokującą stare programy rozruchowe Linuksa ze znanymi błędami (sprzed lutego 2025). Jeśli ten komputer ma inny Linux z Secure Boot, który nie był od tego czasu aktualizowany, zaktualizuj go najpierw. Windows nie jest tym dotknięty.',
         'Where do you want it?': 'Gdzie to ma być?',
@@ -26418,6 +26424,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Подписан Hades и полон',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Подписано LibreELEC Hades: SHA256SUMS перечисляет его как {0} (ключ {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Подписано LibreELEC Hades: {0} называет его ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Не удалось сохранить часть того, что вы выбрали для запуска, пломбы или других систем этого компьютера: выберите это снова в Настройки > LibreELEC > Система. Всё остальное осталось как было.',
         'Something in “Leave it ready” is not complete: look at it in More options.': 'В «Настроить заранее» что-то заполнено не до конца: посмотрите в разделе «Другие параметры».',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': 'Что-то записало данные на накопитель, с которого вы переносите, пока он читался: закройте то, что его использует, и начните снова.',
         'Sound': 'Звук',
@@ -26640,7 +26647,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': 'Прочитанное обратно с другого диска не совпадает с записанным: возможно, он выходит из строя. Используйте другой.',
         'What was read back of {0} is not what was written.': 'Прочитанное обратно из {0} не совпадает с тем, что было записано.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': 'То, что вы выберете здесь, Hades применит при первом запуске и не будет спрашивать. Что оставите пустым, спросит на телевизоре. Это для новой установки: обновление сохраняет то, что есть в вашем Hades.',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Не удалось сохранить то, что вы выбрали для других систем этого компьютера: выберите это снова в Настройки > LibreELEC > Система. Всё остальное осталось как было.',
         'What you will have on this PC': 'Что вы получите на этом компьютере',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'При запуске с Secure Boot загрузчик Hades (он из Debian 13) обновляет в микропрограмме список, блокирующий старые загрузчики Linux с известными ошибками (до февраля 2025). Если на этом компьютере есть другой Linux с Secure Boot, не обновлявшийся с тех пор, сначала обновите его. Windows это не затрагивает.',
         'Where do you want it?': 'Куда его установить?',
@@ -27051,6 +27057,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Hades tarafından imzalı ve tam',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'LibreELEC Hades tarafından imzalandı: SHA256SUMS bunu {0} olarak listeliyor (anahtar {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'LibreELEC Hades tarafından imzalandı: {0} bunu adlandırıyor ({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Bu bilgisayarın başlatması, mührü veya diğer sistemleri için seçtiklerinizin bir kısmı saklanamadı: Ayarlar > LibreELEC > Sistem bölümünden yeniden seçin. Diğer her şey olduğu gibi.',
         'Something in “Leave it ready” is not complete: look at it in More options.': "“Önceden hazırla” içinde bir şey eksik: Diğer seçenekler'de bakın.",
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': 'Taşıdığınız sürücü okunurken bir şey ona yazdı: onu kullananı kapatın ve yeniden başlayın.',
         'Sound': 'Ses',
@@ -27273,7 +27280,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': 'Diğer diskten geri okunan, yazılanla aynı değil: bozuluyor olabilir. Başka bir disk kullanın.',
         'What was read back of {0} is not what was written.': '{0} için geri okunan, yazılanla aynı değil.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': "Burada seçtiklerinizi Hades ilk başlatmada uygular ve size sormaz. Boş bıraktıklarınızı televizyonda sorar. Yeni kurulum içindir: güncelleme, Hades'inizde olanları korur.",
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Bu bilgisayarın diğer sistemleri için seçtikleriniz saklanamadı: Ayarlar > LibreELEC > Sistem bölümünden yeniden seçin. Diğer her şey olduğu gibi.',
         'What you will have on this PC': 'Bu bilgisayarda neler olacak',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': "Secure Boot ile başladığında Hades'in önyükleme programı (Debian 13'ten gelir), bellenimde bilinen hataları olan eski Linux önyükleyicilerini (Şubat 2025'ten öncekileri) engelleyen bir listeyi günceller. Bu bilgisayarda o zamandan beri güncellenmemiş Secure Boot'lu başka bir Linux varsa önce onu güncelleyin. Windows etkilenmez.",
         'Where do you want it?': 'Nerede olsun?',
@@ -27684,6 +27690,7 @@ TEXTS = {
         'Signed by Hades and complete': '已由 Hades 签名且完整',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': '由 LibreELEC Hades 签名：SHA256SUMS 将其列为 {0}（密钥 {1}）。',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': '由 LibreELEC Hades 签名：{0} 提到了它（{1}，{2}）。',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': '您为这台电脑的启动、密封或其他系统所做的部分选择无法保留：请在 设置 > LibreELEC > 系统 中重新选择。其他一切保持原样。',
         'Something in “Leave it ready” is not complete: look at it in More options.': '“提前设置好”中有内容未填完整：请在“更多选项”中查看。',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': '在读取迁出的驱动器时，有程序写入了它：请关闭正在使用它的程序，然后重新开始。',
         'Sound': '声音',
@@ -27906,7 +27913,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': '从另一个磁盘回读的内容与写入的不一致：它可能即将损坏。请换一个。',
         'What was read back of {0} is not what was written.': '从 {0} 读回的内容与写入的内容不同。',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': '你在这里选择的内容，Hades 会在首次启动时应用，不再询问。留空的内容会在电视上询问。这用于全新安装：更新会保留你的 Hades 已有的内容。',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': '您为这台电脑的其他系统所做的选择无法保留：请在 设置 > LibreELEC > 系统 中重新选择。其他一切保持原样。',
         'What you will have on this PC': '你在这台电脑上将获得什么',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': '以 Secure Boot 启动时，Hades 的引导程序（来自 Debian 13）会更新固件中的一个列表，该列表会阻止已知有缺陷的旧 Linux 引导加载程序（2025 年 2 月之前的）。如果这台电脑上还有另一个使用 Secure Boot 且此后没有更新过的 Linux，请先更新它。Windows 不受影响。',
         'Where do you want it?': '你想把它放在哪里？',
@@ -28317,6 +28323,7 @@ TEXTS = {
         'Signed by Hades and complete': '已由 Hades 簽署且完整',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': '由 LibreELEC Hades 簽署：SHA256SUMS 將其列為 {0}（金鑰 {1}）。',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': '由 LibreELEC Hades 簽署：{0} 提到了它（{1}，{2}）。',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': '您為這台電腦的啟動、封印或其他系統所做的部分選擇無法保留：請在 設定 > LibreELEC > 系統 中重新選擇。其他一切維持原樣。',
         'Something in “Leave it ready” is not complete: look at it in More options.': '「預先設定好」中有內容未填完整：請在「更多選項」中查看。',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': '在讀取搬出的磁碟機時，有程式寫入了它：請關閉正在使用它的程式，然後重新開始。',
         'Sound': '聲音',
@@ -28539,7 +28546,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': '從另一個磁碟讀回的內容與寫入的不一致：它可能即將損壞。請換一個。',
         'What was read back of {0} is not what was written.': '從 {0} 讀回的內容與寫入的內容不同。',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': '您在這裡選擇的內容，Hades 會在首次啟動時套用，不再詢問。留空的內容會在電視上詢問。這用於全新安裝：更新會保留您的 Hades 已有的內容。',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': '您為這台電腦的其他系統所做的選擇無法保留：請在 設定 > LibreELEC > 系統 中重新選擇。其他一切維持原樣。',
         'What you will have on this PC': '您在這台電腦上會得到什麼',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': '以 Secure Boot 啟動時，Hades 的開機程式（來自 Debian 13）會更新韌體中的一份清單，該清單會封鎖已知有缺陷的舊 Linux 開機載入程式（2025 年 2 月以前的）。如果這台電腦上還有另一個使用 Secure Boot 且此後沒有更新過的 Linux，請先更新它。Windows 不受影響。',
         'Where do you want it?': '您想把它放在哪裡？',
@@ -28950,6 +28956,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Hades の署名があり、完全です',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'LibreELEC Hades が署名: SHA256SUMS ではこれを {0} として記載しています（キー {1}）。',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'LibreELEC Hades が署名: {0} がこれを示しています（{1}、{2}）。',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'この PC の起動、シール、ほかのシステムについて選んだ内容の一部を保持できませんでした。設定 > LibreELEC > システム でもう一度選んでください。ほかはすべて元のままです。',
         'Something in “Leave it ready” is not complete: look at it in More options.': '「あらかじめ設定しておく」に未完了の項目があります。「その他のオプション」で確認してください。',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': '読み取り中に、何かが移動元のドライブに書き込みました。使用しているものを閉じて、もう一度始めてください。',
         'Sound': '音声',
@@ -29172,7 +29179,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': 'もう一方のディスクから読み直した内容が、書き込んだ内容と一致しません。故障しかけている可能性があります。別のディスクを使ってください。',
         'What was read back of {0} is not what was written.': '{0} の読み戻した内容が、書き込んだ内容と異なります。',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': 'ここで選んだ内容は、Hades が最初の起動時に適用し、質問しません。空欄のものはテレビで質問します。新規インストール用です。更新では、お使いの Hades の内容がそのまま残ります。',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'この PC のほかのシステムについて選んだ内容を保持できませんでした。設定 > LibreELEC > システム でもう一度選んでください。ほかはすべて元のままです。',
         'What you will have on this PC': 'この PC でできること',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Secure Boot で起動すると、Hades のブートプログラム（Debian 13 のもの）は、既知の欠陥がある古い Linux ブートローダー（2025 年 2 月より前のもの）をブロックする一覧を、ファームウェア内で更新します。この PC に、それ以降更新していない Secure Boot 対応の別の Linux がある場合は、先に更新してください。Windows には影響しません。',
         'Where do you want it?': 'どこに入れますか?',
@@ -29583,6 +29589,7 @@ TEXTS = {
         'Signed by Hades and complete': 'Hades가 서명했으며 온전합니다',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'LibreELEC Hades가 서명: SHA256SUMS에 {0}(으)로 나열되어 있습니다(키 {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'LibreELEC Hades가 서명: {0}이(가) 이를 지정합니다({1}, {2}).',
+        'Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': '이 PC의 시작, 봉인 또는 다른 시스템에 대해 선택한 내용 중 일부를 보존할 수 없었습니다. 설정 > LibreELEC > 시스템에서 다시 선택하십시오. 나머지는 모두 그대로입니다.',
         'Something in “Leave it ready” is not complete: look at it in More options.': '“미리 설정해 두기”에 완성되지 않은 항목이 있습니다. 추가 옵션에서 확인하세요.',
         'Something wrote on the drive that you move from while it was read: close what uses it and start again.': '읽는 동안 무언가가 원본 드라이브에 썼습니다. 드라이브를 사용하는 것을 닫고 다시 시작하세요.',
         'Sound': '소리',
@@ -29805,7 +29812,6 @@ TEXTS = {
         'What was read back from the other disk is not what was written: it may be failing. Use another one.': '다른 디스크에서 다시 읽은 내용이 쓴 내용과 다릅니다. 고장 나고 있을 수 있습니다. 다른 디스크를 사용하세요.',
         'What was read back of {0} is not what was written.': '{0}에서 다시 읽은 내용이 기록한 내용과 다릅니다.',
         'What you choose here, Hades puts in place in its first start and does not ask you. What you leave empty, it asks on the TV. It is for a new installation: an update keeps what your Hades has.': '여기서 선택한 것은 Hades가 첫 시작 때 적용하고 묻지 않습니다. 비워 둔 것은 TV에서 묻습니다. 새로 설치할 때를 위한 것입니다. 업데이트는 지금 Hades에 있는 것을 유지합니다.',
-        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': '이 PC의 다른 시스템에 대해 선택한 내용을 보존할 수 없었습니다. 설정 > LibreELEC > 시스템에서 다시 선택하십시오. 나머지는 모두 그대로입니다.',
         'What you will have on this PC': '이 PC에서 누릴 수 있는 것',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Secure Boot로 시작하면 Hades의 부팅 프로그램(Debian 13에서 온 것)이 알려진 결함이 있는 오래된 Linux 부트 로더(2025년 2월 이전)를 차단하는 목록을 펌웨어에서 업데이트합니다. 이 PC에 그 이후 업데이트하지 않은 Secure Boot 사용 Linux가 따로 있다면 먼저 업데이트하세요. Windows는 영향을 받지 않습니다.',
         'Where do you want it?': '어디에 설치할까요?',

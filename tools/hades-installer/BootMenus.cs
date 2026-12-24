@@ -448,8 +448,12 @@ namespace Hades.Installer
     sealed class BootFiles
     {
         static readonly string[][] Names = { new[] { "hades-boot-allowed", "hades-boot-allowed.2" }, new[] { "hades-systems", "hades-systems.2" },
-                                             new[] { "hades-text" } };
-        const long Most = 64L << 10; // bytes of one of them
+                                             new[] { "hades-text" },
+                                             new[] { "hades-protection", "hades-protection.2" }, new[] { "hades-unsealed", "hades-unsealed.2" },
+                                             new[] { "hades-writable", "hades-writable.2" }, new[] { "hades-scripts", "hades-scripts.2" },
+                                             new[] { "hades-autorun", "hades-autorun.2" }, new[] { "hades-copies", "hades-copies.2" },
+                                             new[] { "hades-update-anchor", "hades-update-anchor.2" } };
+        const long Most = 72L << 10; // bytes of one of them (hades-verity: 64 KiB of text, and its signature)
 
         public List<DiagItem> Files = new List<DiagItem>(); // those that are kept
         public List<Patch> Patches = new List<Patch>();     // what puts them into the new partition
@@ -573,8 +577,8 @@ namespace Hades.Installer
         // A sentence for the last panel, only where something that a person chose is lost
         public string Text()
         {
-            return Lost ? L.T("What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > " +
-                              "LibreELEC > System. Everything else is as it was.") : "";
+            return Lost ? L.T("Some of what you had chosen about the start, the seal or the other systems of this PC could not be kept: choose it again " +
+                              "in Settings > LibreELEC > System. Everything else is as it was.") : "";
         }
     }
 

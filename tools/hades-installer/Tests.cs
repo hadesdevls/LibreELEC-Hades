@@ -1084,12 +1084,19 @@ namespace Hades.Installer
             return compare(p);
         }
 
-        // The files of what a person chose, made up: the two copies of two of them, one of several clusters, and one with nothing in it
+        // The files of what a person chose, made up: the two copies of some of them, those of several clusters, and one with nothing in it
         static DiagItem[] ChosenItems()
         {
             return new[] { Item("hades-boot-allowed", "HADES-~2   ", 0, true, Noise(1300, 21)), Item("hades-boot-allowed.2", "HADES-~12  ", 0, true, Noise(1300, 22)),
                            Item("hades-systems", "HADES-~3   ", 0, true, Noise(400, 23)), Item("hades-systems.2", "HADES-~22  ", 0, true, Noise(400, 24)),
-                           Item("hades-text", "HADES-~4   ", 0, true, new byte[0]) };
+                           Item("hades-text", "HADES-~4   ", 0, true, new byte[0]),
+                           Item("hades-protection", "HADES-~5   ", 0, true, Noise(500, 35)), Item("hades-protection.2", "HADES-~6   ", 0, true, Noise(500, 36)),
+                           Item("hades-unsealed.2", "HADES-~7   ", 0, true, Noise(420, 37)),
+                           Item("hades-writable", "HADES-~8   ", 0, true, Noise(460, 38)),
+                           Item("hades-scripts", "HADES-~9   ", 0, true, Noise(610, 39)),
+                           Item("hades-autorun", "HADES-~30  ", 0, true, Noise(5000, 60)),
+                           Item("hades-copies", "HADES-~31  ", 0, true, Noise(900, 61)),
+                           Item("hades-update-anchor.2", "HADES-~32  ", 0, true, Noise(2100, 62)) };
         }
 
         // A partition with those files in it
@@ -1147,8 +1154,8 @@ namespace Hades.Installer
             BootFiles kept = KeepChosen(old, image, At, others);
             Say("      " + kept.Summary());
             byte[] updated = Patched(image, At, others), with = Patched(updated, At, kept.Patches);
-            Check("what was chosen of the other systems: its files are in the new partition as they were, and nothing is said of them",
-                  kept.Files.Count == 5 && !kept.Lost && kept.Text() == "" && HasChosen(with, ChosenItems()));
+            Check("what was chosen of the start, the seal and the other systems: its files are in the new partition as they were, and nothing is said of them",
+                  kept.Files.Count == 13 && !kept.Lost && kept.Text() == "" && HasChosen(with, ChosenItems()));
             Fat16 after = Fat16.Open(DiagFolder.Reader(with), with.Length, out why);
             bool untouched = after != null;
             for (int c = 0; untouched && c < 2 + 700; ++c) untouched = after.Table[c] == geometry.Table[c];
@@ -1175,7 +1182,7 @@ namespace Hades.Installer
             for (int e = 0; e < f.Root.Length && f.Root[e] != 0; e += 32)
                 if ((f.Root[e + 11] & 0x3F) != 0x0F) alone &= shorts.Add(Encoding.ASCII.GetString(f.Root, e, 11));
             Check("... where the image has one of their short names for another file, that one is kept with another short name",
-                  kept.Files.Count == 5 && alone && HasChosen(with, ChosenItems()) && DiagFolder.Entries(f.Root).Count == 8);
+                  kept.Files.Count == 13 && alone && HasChosen(with, ChosenItems()) && DiagFolder.Entries(f.Root).Count == 16);
 
             // one copy is enough; without both, it is said
             Fat16 was = Fat16.Open(DiagFolder.Reader(old), old.Length, out why);
@@ -1185,11 +1192,11 @@ namespace Hades.Installer
             SetFat(broken, was, first("hades-boot-allowed"), 0);
             kept = KeepChosen(broken, image, At, others);
             Check("... a copy that cannot be read is left out, and the other one is kept: nothing is lost",
-                  kept.Files.Count == 4 && !kept.Lost && HasChosen(Patched(updated, At, kept.Patches), ChosenItems()[1], ChosenItems()[2], ChosenItems()[3]));
+                  kept.Files.Count == 12 && !kept.Lost && HasChosen(Patched(updated, At, kept.Patches), ChosenItems()[1], ChosenItems()[2], ChosenItems()[3]));
             SetFat(broken, was, first("hades-boot-allowed.2"), 0);
             kept = KeepChosen(broken, image, At, others);
             Check("... neither of the two can be read: it is said, and the others are kept",
-                  kept.Files.Count == 3 && kept.Lost && kept.Text().Contains("choose it again") && HasChosen(Patched(updated, At, kept.Patches), ChosenItems()[2]));
+                  kept.Files.Count == 11 && kept.Lost && kept.Text().Contains("choose it again") && HasChosen(Patched(updated, At, kept.Patches), ChosenItems()[2]));
 
             // nothing to keep, and nowhere to keep it
             kept = KeepChosen(blank, image, At, others);
@@ -1202,7 +1209,7 @@ namespace Hades.Installer
             differ[geometry.FatAt + geometry.FatSectors * S + 3000] ^= 1;
             kept = KeepChosen(old, differ, At, others);
             Check("... a new partition whose two FATs differ: nothing changes, and it is said", kept.Patches.Count == 0 && kept.Lost);
-            kept = KeepChosen(WithChosen(blank, Item("hades-systems", "HADES-~3   ", 0, true, Noise(65537, 3))), image, At, others);
+            kept = KeepChosen(WithChosen(blank, Item("hades-systems", "HADES-~3   ", 0, true, Noise((72 << 10) + 1, 3))), image, At, others);
             Check("... one that is larger than any that Hades writes is not kept, and it is said", kept.Patches.Count == 0 && kept.Lost);
             kept = KeepChosen(old, WithChosen(image, Item("hades-systems", "HADES-~9   ", 0, true, Noise(5, 3))), At, others);
             Check("... an image that has a file of the same name: nothing changes, and it is said", kept.Patches.Count == 0 && kept.Lost);
