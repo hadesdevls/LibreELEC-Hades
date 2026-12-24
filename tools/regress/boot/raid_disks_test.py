@@ -253,7 +253,7 @@ def settings(english, source):
         s.choose_internal_disks()
         return [(c[0], c[2]) for c in Dialog.calls]
 
-    want = '[CR][CR]'.join((first, parts % 'Samsung SSD (500 GB), 100% disk (500 GB)', old % 'WDC (2 TB)'))
+    want = '[CR][CR]'.join((first, parts % '100% disk (500 GB), Samsung SSD (500 GB)', old % 'WDC (2 TB)'))
     got = disks([disk] + raid)
     check([k for k, _ in got] == ['textviewer', 'multiselect'] and got[0][1] == want,
           'the settings say which disks are left alone and why, then list the others')
