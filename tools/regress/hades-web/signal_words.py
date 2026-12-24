@@ -30,7 +30,9 @@ LIGHT = {67200: 'meter.light', 67201: 'meter.wave', 67202: 'meter.chart', 67203:
          67220: 'light.up.all', 67221: 'light.up.below', 67222: 'light.down.below', 67223: 'light.up.above', 67224: 'light.both',
          67225: 'light.tv', 67226: 'light.only', 67231: 'meter.chart.why', 67235: 'light.beyond', 67250: 'light.down.some',
          67251: 'light.up.some'}
-# ... those of a name and its figure, that the page has apart: the name of each figure
+# ... those of a name and its figure, that the page has apart: the name of each figure. English and Spanish say it before or
+# after the figure and nothing else; in the other languages the figure may be inside ("{0} %-ը կորցնում է մանրամասներ"),
+# and the name on the page has to be words that the TV says there
 NAMES = {67215: ['stat.limit'], 67216: ['stat.lost'], 67229: ['light.shades', 'light.mids', 'light.highs']}
 # ... and those of what the page draws in another way, or not at all: the titles of the graphs, the film by the second,
 # where the shadows end, how much is inside each triangle, the keys, and the figures of a corner of the TV
@@ -74,7 +76,7 @@ def words(kodi, language):
     return texts
 
 
-def light(kodi, language):
+def light(kodi, language, have):
     """What the analyser of the TV says, by the names of the page; the figures of a name are {0} there and {from} here"""
     said = {**strings(os.path.join(kodi, 'addons/resource.language.en_gb/resources/strings.po')),
             **strings(os.path.join(kodi, 'system/language-overlay/resource.language.%s/strings.po' % language))}
@@ -85,6 +87,9 @@ def light(kodi, language):
         for i, key in enumerate(keys):
             name = re.sub(r':? ?\{\d\} %.*' if not re.match(r'(El )?\{', parts[i]) else r'(El )?\{\d\} % ', '', parts[i]) if i < len(parts) else ''
             texts[key] = name[:1].upper() + name[1:]
+            own = have.get(key, '')
+            if language[:2] not in ('en', 'es') and i < len(parts) and len(own) > 1 and own.lower() in parts[i].lower() and own[:1] == own[:1].upper():
+                texts[key] = own
     return texts, {n for n in said if min(LIGHT) <= n <= max(LIGHT)}
 
 
@@ -96,7 +101,7 @@ if __name__ == '__main__':
         if language == 'index':
             continue
         have, want = json.load(open(path, encoding='utf-8')), words(kodi, language)
-        lit, there = light(kodi, language)
+        lit, there = light(kodi, language, have)
         if 'write' in sys.argv[3:]:
             have.update(lit)
             have = {**{k: v for k, v in have.items() if not k.startswith('f.') or k in OWN}, **{k: v for k, v in want.items() if k not in OWN}}

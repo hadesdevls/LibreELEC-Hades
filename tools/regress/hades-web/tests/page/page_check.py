@@ -44,9 +44,14 @@ check([l['code'] for l in index][:1] == ['en_gb'], 'languages: English first: it
 check({l['code'] for l in index} == have and len(index) == len(have), 'languages: the list and the files: %s' %
       sorted({l['code'] for l in index} ^ have))
 also = [a for l in index for a in l.get('also', [])]
-check(len(also) == len(set(also)) and all(re.fullmatch('[a-z]{2,3}-([a-z]{2}|[0-9]{3})', a) for a in also), 'languages: who else reads one')
+check(len(also) == len(set(also)) and all(re.fullmatch('[a-z]{2,3}(-[a-z]{4})?(-([a-z]{2}|[0-9]{3}))?', a) for a in also), 'languages: who else reads one')
+for name in {l['code'].split('_')[0] for l in index}:
+    check(sum(l['code'].split('_')[0] == name for l in index) == 1 or name == 'en' or name in also,
+          'languages: several of %s, and none is for who asks for it alone' % name)
+check({l['code'] for l in index if l.get('rtl')} == {l['code'] for l in index} & {'ar_sa', 'fa_af', 'fa_ir', 'he_il'}, 'languages: which are written from the right')
+check(len({l['name'] for l in index}) == len(index), 'languages: two with the same name')
 for l in index:
-    check(re.fullmatch(r'[a-z]{2,3}_[a-z]{2}(@[a-z]+)?', l['code']) and l['name'].strip() == l['name'] != '' and
+    check(re.fullmatch(r'[a-z]{2,3}(_[a-z]{2}(@latin)?)?', l['code']) and l['name'].strip() == l['name'] != '' and
           l.get('rtl', True) is True and set(l) <= {'code', 'name', 'also', 'rtl'}, 'languages: %s' % l)
 english = json.loads(read('lang/en_gb.json'), object_pairs_hook=once)
 marks = lambda text: sorted(set(re.findall(r'\{\w+\}', text)))

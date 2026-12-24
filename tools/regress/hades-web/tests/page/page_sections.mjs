@@ -2231,12 +2231,12 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         await house(far, browser, 0, tells => (tells[137].list = Array.from({length: profiles}, (_, i) => ({...tells[137].list[0], n: `Films at night ${i}`})), tells));
         for (const [width, height] of [[1180, 720], [1280, 800], [1440, 900], [1920, 1080]]) {
           await page.size(width, height, false, 1);
-          for (const code of ['en_gb', 'he_il']) {
+          for (const code of ['en_gb', 'qa_zz']) {
             await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
             await page.go(URL_);
             await phase(page, 'in');
             await section(page, 'picture', '*');
-            await click(page, 'look', code === 'he_il' ? most : words(code));
+            await click(page, 'look', code === 'qa_zz' ? most : words(code));
             check(await page.until(`document.querySelectorAll('.look > div').length === 4 && document.querySelectorAll('.look .pills button').length === ${profiles + 2}`), `columns: ${width}, ${code}, ${profiles}: all of it`);
             await sleep(400);
             const out = await page.run(LAYOUT);
@@ -2264,7 +2264,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       for (const [width, height, side] of [[844, 390, 47], [932, 430, 59], [667, 375, 0], [740, 360, 0], [915, 412, 40], [568, 320, 0]]) {
         await page.size(width, height, true, 2);
         await safe(side, side, side ? 21 : 0);
-        for (const code of ['es_es', 'he_il']) {
+        for (const code of ['es_es', 'qa_zz']) {
           await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
           await page.go(URL_);
           await phase(page, 'in');
@@ -2272,11 +2272,11 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
             const what = `lying: ${width} x ${height}, ${code}, ${id}`;
             await section(page, id, '*');
             if (part)
-              await click(page, part, code === 'he_il' ? most : words(code));
+              await click(page, part, code === 'qa_zz' ? most : words(code));
             await sleep(350);
             const out = await page.run(LAYOUT);
             check(out.length === 0, `${what}: ${out.join('; ')}`);
-            const [nav, first] = [await box('.nav'), await box('.tabs button')], rtl = code === 'he_il';
+            const [nav, first] = [await box('.nav'), await box('.tabs button')], rtl = code === 'qa_zz';
             check(rtl ? Math.round(nav[2]) === width && width - first[2] >= side : nav[0] === 0 && first[0] >= side, `${what}: the sections, clear of the camera: ${nav} ${first}`);
             const far_ = await page.run(`Math.${rtl ? 'min' : 'max'}(...[...document.querySelectorAll('main button, .head button')].filter(b => b.offsetParent && !b.closest('.pills, .seg, .shelf')).map(b => b.getBoundingClientRect().${rtl ? 'left' : 'right'}))`);
             check(rtl ? far_ >= side - 1 : far_ <= width - side + 1, `${what}: and what is at the other side: ${far_}`);
@@ -2307,7 +2307,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       return [page];
     },
 
-    /** Every section holds what it says: the four languages and a longer one from the right, on a phone, lying down, a tablet and a computer */
+    /** Every section holds what it says: every language and a longer one from the right, on a phone, lying down, a tablet and a computer */
     async fits(far, browser) {
       const codes = readdirSync(join(tree, 'lang')).filter(f => f !== 'index.json').map(f => f.slice(0, -5));
       const most = await longer(far), page = await enters(far, await browser.page(), 4);
@@ -2316,11 +2316,11 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       const PLACES = [['library'], ...['look', 'meters', 'rules', 'tests'].map(w => ['picture', w]), ['sound'], ['pc'], ['settings', 'dolbyvision'], ['tuning']];
       for (const [width, height, touch] of [[360, 640, true], [844, 390, true], [820, 1180, true], [1440, 900, false]]) {
         await page.size(width, height, touch, touch ? 2 : 1);
-        for (const code of [...codes, 'he_il']) {
+        for (const code of [...codes, 'qa_zz']) {
           await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
           await page.go(URL_);
           await phase(page, 'in');
-          const said = code === 'he_il' ? most : words(code);
+          const said = code === 'qa_zz' ? most : words(code);
           for (const [id, part] of PLACES) {
             if (id === 'tuning' && width < 1180)
               continue;
@@ -2331,7 +2331,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
             await sleep(450);
             const out = await page.run(LAYOUT);
             check(out.length === 0, `${what}: ${out.join('; ')}`);
-            if (code === 'he_il' || (code === 'es_es' && width === 844))
+            if (code === 'qa_zz' || (code === 'es_es' && width === 844))
               await page.shot(join(pictures, `${width}-fits-${id}${part ? `-${part}` : ''}-${code}.png`), {whole: id !== 'tuning' && width !== 844});
           }
         }

@@ -208,16 +208,18 @@ const LAYOUT = `(() => {
     return [...new Set(bad)];
   })()`;
 
+const INDEX = JSON.parse(readFileSync(join(tree, 'lang/index.json'), 'utf8'));
+
 /** A language that is written from the right and is longer than any: what a page has to hold */
 async function longer(far) {
-  const english = JSON.parse(readFileSync(join(tree, 'lang/en_gb.json'), 'utf8')), index = JSON.parse(readFileSync(join(tree, 'lang/index.json'), 'utf8'));
+  const english = JSON.parse(readFileSync(join(tree, 'lang/en_gb.json'), 'utf8'));
   // (each text begins with two letters of its own: two buttons that say the same could not be told apart)
   const letter = n => String.fromCharCode(0x5d0 + n % 22);
   const longer = Object.fromEntries(Object.entries(english).map(([k, text], i) => [k, text.replace(/(^|[\s·])([\p{L}“”]+)/gu,
     (_, a, w) => a + '\u05d0'.repeat(Math.ceil(w.length * 1.4))).replace('\u05d0\u05d0', letter(i) + letter(Math.floor(i / 22)))]));
   far.say('porter off');
-  far.file('page/lang/he_il.json', JSON.stringify(longer));
-  far.file('page/lang/index.json', JSON.stringify([...index, {code: 'he_il', name: 'Longer', rtl: true}]));
+  far.file('page/lang/qa_zz.json', JSON.stringify(longer));
+  far.file('page/lang/index.json', JSON.stringify([...INDEX, {code: 'qa_zz', name: 'Longer', rtl: true}]));
   far.say('porter on');
   await sleep(300);
   return longer;
@@ -335,6 +337,19 @@ const SCENARIOS = {
       const own = ['3840x2160 @ 23.976 Hz', '1920x1080 @ 60.000 Hz', '3840x2160 @ 119.880 Hz'].map(m.mode).join('; ');
       await m.choose('en_gb'); return own; })`);
     check(figures === '3840 × 2160, 23,976 Hz; 1920 × 1080, 60 Hz; 3840 × 2160, 119,88 Hz', `now: the figures of a language: ${figures}`);
+    // which one of the list a browser gets, by what it asks for; and what each one is for the reading of screens and for the figures
+    const asks = {'en-US': 'en_gb', 'es': 'es_es', 'es-GQ': 'es_es', 'es-AR': 'es_ar', 'es-CO': 'es_mx', 'fr-BE': 'fr_fr', 'fr-CA': 'fr_ca', 'pt': 'pt_br', 'pt-PT': 'pt_pt', 'pt-MZ': 'pt_pt',
+      'zh': 'zh_cn', 'zh-Hans-CN': 'zh_cn', 'zh-SG': 'zh_cn', 'zh-Hant': 'zh_tw', 'zh-Hant-HK': 'zh_tw', 'zh-TW': 'zh_tw', 'sr': 'sr_rs', 'sr-RS': 'sr_rs', 'sr-Cyrl-RS': 'sr_rs', 'sr-Latn-RS': 'sr_rs@latin',
+      'fa': 'fa_ir', 'fa-AF': 'fa_af', 'nn-NO': 'nb_no', 'iw': 'he_il', 'ar-EG': 'ar_sa', 'eo': 'eo', 'mi-NZ': 'mi', 'xx-YY': 'en_gb'};
+    const [gets, named] = await page.run(`import('/text.js').then(async m => { const all = m.languages(), said = {};
+      for (const code of ['sr_rs@latin', 'ar_sa', 'fa_ir', 'eo', 'my_mm', 'en_gb']) {
+        await m.choose(code);
+        said[code] = [document.documentElement.lang, document.documentElement.dir, m.mode('1920x1080 @ 60.000 Hz')].join(' ');
+      }
+      return [${JSON.stringify(Object.keys(asks))}.map(w => m.best([w], all).code), said]; })`);
+    Object.entries(asks).forEach(([w, code], i) => check(gets[i] === code, `now: who asks for ${w} gets ${gets[i]}`));
+    check(same(named, {'sr_rs@latin': 'sr-Latn-RS ltr 1920 × 1080, 60 Hz', 'ar_sa': 'ar-SA rtl 1920 × 1080, 60 Hz', 'fa_ir': 'fa-IR rtl 1920 × 1080, 60 Hz', 'eo': 'eo ltr 1920 × 1080, 60 Hz',
+      'my_mm': 'my-MM ltr 1920 × 1080, 60 Hz', 'en_gb': 'en-GB ltr 1920 × 1080, 60 Hz'}), `now: a language, its side and its figures: ${JSON.stringify(named)}`);
     far.tell('vol', 1, {form: 'theirs', muted: false});
     check(await page.until(`document.querySelector('.volume .small:not([hidden])')?.textContent.startsWith('The sound leaves untouched')`) &&
       await page.run(`document.querySelector('#volume').offsetParent === null`), 'now: a volume that is not the player\'s');
@@ -633,9 +648,9 @@ const SCENARIOS = {
     const page = await enters(far, await browser.page()), long = 'The Extraordinarily Long Voyage of the Lighthouse Keeper and Her Three Unforgettable Dogs';
     for (const [width, height, touch] of [[360, 640, true], [390, 844, true], [844, 390, true], [820, 1180, true], [1440, 900, false]]) {
       await page.size(width, height, touch, touch ? 2 : 1);
-      for (const code of [...codes, 'he_il'])
+      for (const code of [...codes, 'qa_zz'])
         for (const [name, tab, more] of [['now', 'now'], ['remote', 'remote'], ['long', 'now', {...FILM, title: long, more: 'A film with a long line under its title, 2025'}]]) {
-          if (name === 'long' && code !== 'en_gb' && code !== 'he_il')
+          if (name === 'long' && code !== 'en_gb' && code !== 'qa_zz')
             continue;
           await page.run(`localStorage.setItem('hades-web-language', '${code}'), localStorage.setItem('hades-web-section', '${tab}')`);
           far.tell('now', 1, more || FILM);
@@ -645,10 +660,10 @@ const SCENARIOS = {
             continue;
           await sleep(250);
           check(tab === 'remote' || await page.until(`document.querySelector('.hero .art:not([hidden])')?.complete`), `${what}: its picture`);
-          check(await page.run(`document.documentElement.dir`) === (code === 'he_il' ? 'rtl' : 'ltr'), `${what}: its side`);
+          check(await page.run(`document.documentElement.dir`) === (code === 'qa_zz' || INDEX.find(l => l.code === code).rtl ? 'rtl' : 'ltr'), `${what}: its side`);
           const out = await page.run(LAYOUT);
           check(out.length === 0, `${what}: ${out.join('; ')}`);
-          if (['en_gb', 'he_il', 'es_es'].includes(code))
+          if (['en_gb', 'qa_zz', 'es_es'].includes(code))
             await page.shot(join(pictures, `${width}-${name}-${code}.png`));
         }
     }
