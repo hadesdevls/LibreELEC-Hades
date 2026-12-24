@@ -1,0 +1,2621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:22:31 +0000
+Subject: [PATCH] [Hades][GBM] Work out a calibration from the readings of a
+ meter
+
+What there is between a meter and the table of greys and the 3D LUT that
+Hades already draws with: which colours to show, what the readings say
+of the display, and what to send it for each signal.
+
+It asks a bench to show a colour and to read it, and draws nothing
+itself. First the greys, each measured again until it gets no better;
+then the colours, by a model of the display that learns from its own
+results. In the end it measures colours that it was not made with, with
+and without the correction, and what did not make them better is not in
+the result.
+
+A display changes as it warms up, an OLED more so: a reference is read
+every ten readings, what is very bright is followed by a rest, and
+nothing bright stays on for more than 20 seconds. A meter that fell, a
+room with too much light or a display that does not follow the signal
+stop it with a reason, and nothing changes.
+
+Nothing uses it yet.
+---
+ xbmc/windowing/gbm/CMakeLists.txt           |    1 +
+ xbmc/windowing/gbm/measure/CMakeLists.txt   |   10 +
+ xbmc/windowing/gbm/measure/Calibration.cpp  | 1044 +++++++++++++++++++
+ xbmc/windowing/gbm/measure/Calibration.h    |  271 +++++
+ xbmc/windowing/gbm/measure/Colour.h         |  227 ++++
+ xbmc/windowing/gbm/measure/Correction.h     |  141 +++
+ xbmc/windowing/gbm/measure/Curve.h          |  124 +++
+ xbmc/windowing/gbm/measure/DisplayModel.cpp |  563 ++++++++++
+ xbmc/windowing/gbm/measure/DisplayModel.h   |  139 +++
+ 9 files changed, 2520 insertions(+)
+ create mode 100644 xbmc/windowing/gbm/measure/CMakeLists.txt
+ create mode 100644 xbmc/windowing/gbm/measure/Calibration.cpp
+ create mode 100644 xbmc/windowing/gbm/measure/Calibration.h
+ create mode 100644 xbmc/windowing/gbm/measure/Colour.h
+ create mode 100644 xbmc/windowing/gbm/measure/Correction.h
+ create mode 100644 xbmc/windowing/gbm/measure/Curve.h
+ create mode 100644 xbmc/windowing/gbm/measure/DisplayModel.cpp
+ create mode 100644 xbmc/windowing/gbm/measure/DisplayModel.h
+
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index f23b3e5b0c5235a14b1523b77531ed53b73b6a17..e560c85c929bf8f23d92b97b569b4a828cc32151 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ add_subdirectory(drm)
++add_subdirectory(measure)
+ 
+ set(SOURCES OptionalsReg.cpp
+             BootOptions.cpp
+diff --git a/xbmc/windowing/gbm/measure/CMakeLists.txt b/xbmc/windowing/gbm/measure/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..157ac12d84d4893c51eaee3e3b8a4839bb34b0a2
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/CMakeLists.txt
+@@ -0,0 +1,10 @@
++set(SOURCES Calibration.cpp
++            DisplayModel.cpp)
++
++set(HEADERS Calibration.h
++            Colour.h
++            Correction.h
++            Curve.h
++            DisplayModel.h)
++
++core_add_library(windowing_gbm_measure)
+diff --git a/xbmc/windowing/gbm/measure/Calibration.cpp b/xbmc/windowing/gbm/measure/Calibration.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..23a42a784ec7c3078ce75931953af4133e16718c
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Calibration.cpp
+@@ -0,0 +1,1044 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Calibration.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <iterator>
++#include <numeric>
++#include <system_error>
++#include <thread>
++#include <utility>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++namespace
++{
++
++constexpr int REFERENCE_EVERY = 10; //!< readings
++constexpr double REFERENCE_SECONDS = 45.0;
++constexpr double BRIGHT = 300.0; //!< cd/m2 that are followed by a rest
++
++Vec Grey(double signal)
++{
++  return {signal, signal, signal};
++}
++
++//! The n-th point of a sequence that fills a cube evenly from the first one on (Roberts, "The
++//! Unreasonable Effectiveness of Quasirandom Sequences", 2018: the powers of the root of
++//! x^4 = x + 1)
++Vec Spread(int n, double from)
++{
++  constexpr double root = 1.2207440846057596;
++  Vec out{};
++  double step = 1.0;
++  for (double& one : out)
++  {
++    step /= root;
++    one = std::fmod(from + step * (n + 1), 1.0);
++  }
++  return out;
++}
++
++Error ErrorOf(std::vector<double> away)
++{
++  if (away.empty())
++    return {};
++  std::ranges::sort(away);
++  const double sum = std::accumulate(away.begin(), away.end(), 0.0);
++  return {sum / static_cast<double>(away.size()), away[(away.size() - 1) * 9 / 10], away.back()};
++}
++
++//! Whether what comes after is better than what was before by more than the readings can be wrong,
++//! and no colour pays it
++bool IsBetter(const Error& after, const Error& before)
++{
++  return after.mean < before.mean - std::max(0.15, 0.05 * before.mean) &&
++         after.most < before.most + 0.3 &&
++         after.worst < before.worst + 1.0;
++}
++
++//! Colours of things (red, green and blue of a BT.709 video): skins, leaves, skies, fruit, cloth.
++//! None is one that a correction is made with
++constexpr std::array<std::array<int, 3>, 16> THINGS{{
++    {118, 80, 66},
++    {196, 148, 128},
++    {232, 190, 168},
++    {92, 118, 160},
++    {150, 184, 216},
++    {84, 104, 62},
++    {60, 86, 48},
++    {128, 124, 172},
++    {212, 122, 40},
++    {186, 60, 58},
++    {228, 196, 40},
++    {70, 140, 76},
++    {64, 70, 144},
++    {176, 84, 142},
++    {30, 128, 150},
++    {146, 126, 98},
++}};
++constexpr std::array<double, 8> PROOF_GREYS{0.045, 0.125, 0.225, 0.375, 0.525, 0.675, 0.825, 0.97};
++
++} // namespace
++
++const char* WhyId(Why why)
++{
++  static constexpr const char* ids[] = {"done",   "stopped", "screen", "meter", "same",
++                                        "dances", "room",    "moved",  "odd"};
++  return ids[static_cast<int>(why)];
++}
++
++// --------------------------------------------------------------------------- the screen, the meter
++
++void CCalibration::Show(const Patch& patch)
++{
++  if (m_bench.Stopped())
++    throw Stop{Why::STOPPED, {}};
++  if (!m_bench.Show(patch))
++    throw Stop{Why::SCREEN, {}};
++  bool falls = false;
++  for (size_t c = 0; c < 3; ++c)
++    falls = falls || patch.signal[c] < m_shown.signal[c] - 0.01;
++  m_shown = patch;
++  m_shownAt = m_bench.Clock();
++  if (falls)
++    m_fellAt = m_shownAt;
++  m_brightest = 0.0;
++}
++
++void CCalibration::Dark()
++{
++  // (what a very bright window warmed has half the time that it was there to cool)
++  const double rest =
++      m_brightest > BRIGHT ? std::min(0.5 * (m_bench.Clock() - m_shownAt), 2.0) : 0.0;
++  Show(Of({}, With::NOTHING));
++  if (rest > 0.0)
++    m_bench.Wait(rest);
++}
++
++void CCalibration::Settled()
++{
++  const Facts& facts = m_result.facts;
++  const double until = std::max(m_shownAt + facts.rise, m_fellAt + facts.fade);
++  const double now = m_bench.Clock();
++  if (until > now)
++    m_bench.Wait(until - now);
++}
++
++CCalibration::Raw CCalibration::Read()
++{
++  for (int again = 0;; ++again)
++  {
++    if (m_bench.Stopped())
++      throw Stop{Why::STOPPED, {}};
++    const double start = m_bench.Clock();
++    // (a reading that never comes: the screen does not stay lit for it)
++    const Reading reading = m_bench.Read();
++    const double end = m_bench.Clock();
++    m_result.lines.push_back({end - m_start, m_shown, reading.xyz, reading.error});
++    if (reading.error.empty() && Finite(reading.xyz))
++    {
++      m_brightest = std::max(m_brightest, reading.xyz[1]);
++      return {0.5 * (start + end), reading.xyz};
++    }
++    const Patch before = m_shown;
++    if (reading.error == "gone" || reading.error == "silent")
++    {
++      Dark();
++      if (again >= 3 || !m_bench.Recover())
++        throw Stop{m_bench.Stopped() ? Why::STOPPED : Why::METER, reading.error};
++    }
++    else if (again >= 2)
++      throw Stop{Why::METER, reading.error.empty() ? "impossible" : reading.error};
++    Show(before);
++    Settled();
++  }
++}
++
++CCalibration::Raw CCalibration::ReadWell()
++{
++  Raw sum = Read();
++  const Noise& noise = m_result.facts.noise;
++  const double sd = noise.Of(sum.xyz[1]);
++  // how far from each other two readings of it may be, to the eye: a third of a step is enough
++  const double away = DeltaItp(sum.xyz, sum.xyz + Vec{0.0, sd, 0.0}) / 1.5;
++  const int times = std::clamp(static_cast<int>(std::ceil(std::pow(away / 0.35, 2))), 1, 4);
++  int n = 1;
++  for (; n < times && m_bench.Clock() - m_shownAt < 0.5 * MOST_ON; ++n)
++  {
++    const Raw one = Read();
++    sum.at += one.at;
++    sum.xyz = sum.xyz + one.xyz;
++  }
++  return {sum.at / n, sum.xyz * (1.0 / n)};
++}
++
++void CCalibration::ReadReference(bool first)
++{
++  Show(Of(Grey(0.75 * m_deviceTop), With::NOTHING));
++  Settled();
++  for (int again = 0;; ++again)
++  {
++    const Raw raw = Read();
++    const Vec light = m_unmix * (raw.xyz - m_result.facts.black);
++    if (!(light[0] > 0.0) || !(light[1] > 0.0) || !(light[2] > 0.0))
++      throw Stop{Why::MOVED, {}};
++    if (first)
++    {
++      m_base = light;
++      m_references.assign(1, {raw.at, {1.0, 1.0, 1.0}});
++      return;
++    }
++    const Vec share{light[0] / m_base[0], light[1] / m_base[1], light[2] / m_base[2]};
++    bool same = true;
++    for (size_t c = 0; c < 3; ++c)
++      same = same && std::abs(share[c] / m_references.back().light[c] - 1.0) < 0.12 &&
++             share[c] > 0.6 && share[c] < 1.6;
++    if (same)
++    {
++      for (const double one : share)
++        m_result.facts.drift = std::max(m_result.facts.drift, std::abs(one - 1.0));
++      m_references.push_back({raw.at, share});
++      return;
++    }
++    // (it may be a display that was still changing)
++    if (again >= 2)
++      throw Stop{Why::MOVED, {}};
++    m_bench.Wait(1.0);
++  }
++}
++
++Vec CCalibration::At(double when) const
++{
++  if (m_references.empty())
++    return {1.0, 1.0, 1.0};
++  const auto after = std::ranges::lower_bound(m_references, when, {}, &Reference::at);
++  if (after == m_references.begin())
++    return after->light;
++  if (after == m_references.end())
++    return std::prev(after)->light;
++  const Reference& before = *std::prev(after);
++  const double part = (when - before.at) / (after->at - before.at);
++  return before.light * (1.0 - part) + after->light * part;
++}
++
++Vec CCalibration::Straight(const Raw& raw, double to) const
++{
++  const Vec then = At(raw.at), now = At(to);
++  Vec light = m_unmix * (raw.xyz - m_result.facts.black);
++  for (size_t c = 0; c < 3; ++c)
++    light[c] *= now[c] / then[c];
++  return m_mix * light + m_result.facts.black;
++}
++
++std::vector<CCalibration::Raw> CCalibration::Measure(const std::vector<Patch>& patches,
++                                                     const std::function<void(int)>& done)
++{
++  std::vector<Raw> raw;
++  int since = REFERENCE_EVERY;
++  for (const Patch& patch : patches)
++  {
++    if (since >= REFERENCE_EVERY || m_bench.Clock() - m_references.back().at > REFERENCE_SECONDS)
++    {
++      ReadReference(false);
++      since = 0;
++    }
++    Show(patch);
++    Settled();
++    raw.push_back(ReadWell());
++    ++since;
++    if (m_brightest > BRIGHT)
++      Dark();
++    done(static_cast<int>(raw.size()));
++  }
++  ReadReference(false);
++  Dark();
++  return raw;
++}
++
++double CCalibration::Settle(const Vec& from, const Vec& to)
++{
++  // how long it takes from one to the other: readings one after another until they are the same
++  Show(Of(from, With::NOTHING));
++  m_bench.Wait(1.5);
++  Show(Of(to, With::NOTHING));
++  std::vector<Raw> all;
++  const auto near = [this](const Raw& a, const Raw& b)
++  {
++    const double most = std::max({a.xyz[1], b.xyz[1], 1.0});
++    return std::abs(a.xyz[1] - b.xyz[1]) < 0.015 * most + 3.0 * m_result.facts.noise.floor;
++  };
++  while (m_bench.Clock() - m_shownAt < 5.0)
++  {
++    all.push_back(Read());
++    const size_t n = all.size();
++    if (n >= 4 && near(all[n - 1], all[n - 2]) && near(all[n - 1], all[n - 3]) &&
++        near(all[n - 1], all[n - 4]))
++      break;
++  }
++  double until = 0.0;
++  for (const Raw& one : all)
++    if (!near(one, all.back()))
++      until = one.at - m_shownAt;
++  return std::clamp(1.3 * until + 0.1, 0.2, 3.0);
++}
++
++// ------------------------------------------------------------------------------------- what it has
++
++void CCalibration::Prepare(bool all)
++{
++  Facts& facts = m_result.facts;
++  Say(Stage::CHECK, 0, 6);
++
++  // black, and how much the readings dance in it
++  Show(Of({}, With::NOTHING));
++  m_bench.Wait(2.0);
++  const double start = m_bench.Clock();
++  std::vector<Vec> dark;
++  for (int i = 0; i < 3; ++i)
++    dark.push_back(Read().xyz);
++  facts.seconds = (m_bench.Clock() - start) / 3.0;
++  for (const Vec& one : dark)
++    facts.black = facts.black + one * (1.0 / 3.0);
++  double spread = 0.0;
++  for (const Vec& one : dark)
++    spread += Dot(one - facts.black, one - facts.black) / 6.0;
++  for (double& one : facts.black)
++    one = std::max(one, 0.0);
++  facts.noise.floor = std::max(std::sqrt(spread), 0.0005);
++  Say(Stage::CHECK, 1, 6);
++
++  // white, how long it takes to be there, and how much its readings dance
++  facts.rise = Settle({}, Grey(1.0));
++  Vec white{};
++  std::vector<Vec> lit;
++  for (int i = 0; i < 5; ++i)
++  {
++    lit.push_back(Read().xyz);
++    white = white + lit.back() * 0.2;
++  }
++  Say(Stage::CHECK, 2, 6);
++  if (!(white[1] > 1.0) || white[1] < 3.0 * facts.black[1])
++    throw Stop{Why::SAME, {}};
++  spread = 0.0;
++  for (const Vec& one : lit)
++    spread += Dot(one - white, one - white) / 12.0;
++  facts.noise.share = std::max(std::sqrt(spread) / white[1], 0.001);
++  if (facts.noise.share > 0.03)
++    throw Stop{Why::DANCES, {}};
++  if (facts.black[1] > 0.02 * white[1] && facts.black[1] > 0.3)
++    throw Stop{Why::ROOM, {}};
++  // (going dark takes a display longer, and what is left of a white is in the reading of what comes
++  // after it)
++  facts.fade = std::max(Settle(Grey(1.0), {}), facts.rise);
++
++  // from which signal it is no brighter: in PQ, far from the last one
++  m_deviceTop = 1.0;
++  if (m_wanted.transfer == Transfer::PQ)
++    for (const double more : {0.0, 0.015, 0.03, 0.05, 0.08, 0.12, 0.17, 0.25})
++    {
++      const double signal = PqSignal(white[1]) + more;
++      if (signal >= 1.0)
++        break;
++      Show(Of(Grey(signal), With::NOTHING));
++      Settled();
++      const Vec now = Read().xyz;
++      Dark();
++      if (now[1] > 0.985 * white[1])
++      {
++        m_deviceTop = signal;
++        white = now;
++        break;
++      }
++    }
++  facts.white = white[1];
++  facts.whiteAt = XyOf(white);
++  Say(Stage::CHECK, 3, 6);
++
++  // each primary
++  std::array<Vec, 3> primary{};
++  for (size_t c = 0; c < 3; ++c)
++  {
++    Vec signal{};
++    signal[c] = m_deviceTop;
++    Show(Of(signal, With::NOTHING));
++    Settled();
++    primary[c] = Read().xyz - facts.black;
++    Dark();
++    Say(Stage::CHECK, 4 + static_cast<int>(c), 6 + (all ? 1 : 0));
++  }
++  facts.red = XyOf(primary[0]);
++  facts.green = XyOf(primary[1]);
++  facts.blue = XyOf(primary[2]);
++  const double area = std::abs((facts.green.x - facts.red.x) * (facts.blue.y - facts.red.y) -
++                               (facts.blue.x - facts.red.x) * (facts.green.y - facts.red.y)) / 2.0;
++  const auto same = [](const Xy& a, const Xy& b)
++  { return std::hypot(a.x - b.x, a.y - b.y) < 0.01; };
++  if (same(facts.red, facts.whiteAt) && same(facts.green, facts.whiteAt) &&
++      same(facts.blue, facts.whiteAt))
++    throw Stop{Why::SAME, {}};
++  if (!(area > 0.03) || facts.red.x < facts.green.x || facts.red.x < facts.blue.x ||
++      facts.green.y < facts.red.y || facts.green.y < facts.blue.y ||
++      primary[1][1] < primary[2][1])
++    throw Stop{Why::ODD, {}};
++  m_mix = Columns(primary[0], primary[1], primary[2]);
++  m_unmix = Inverse(m_mix);
++
++  if (all)
++    ReadReference(true);
++}
++
++void CCalibration::SetNative()
++{
++  // The signal's red may be one that the display does not have, and that it shows as the nearest
++  // that it has: from there on it changes nothing. A model of it is made of its own colours, not of
++  // those that it cannot tell apart. It may also show each signal with its own primary, whatever it
++  // is: then there is nothing to change. It is asked which.
++  const Facts& facts = m_result.facts;
++  Mat to = Inverse(MatrixOf(m_wanted.gamut)) * MatrixOf({facts.red, facts.green, facts.blue, D65});
++  bool other = false, inside = true;
++  for (size_t r = 0; r < 3; ++r)
++    for (size_t c = 0; c < 3; ++c)
++    {
++      other = other || std::abs(to[r][c] - (r == c ? 1.0 : 0.0)) > 0.03;
++      inside = inside && to[r][c] > -0.15; // (a primary may be a hair out of the signal's)
++    }
++  if (!other || !inside)
++    return;
++  for (Vec& row : to)
++  {
++    for (double& one : row)
++      one = std::max(one, 0.0);
++    row = row * (1.0 / (row[0] + row[1] + row[2])); // (white stays white)
++  }
++  m_native = to;
++  double away = 0.0;
++  const std::array<Xy, 3> primary{facts.red, facts.green, facts.blue};
++  for (size_t c = 0; c < 3; ++c)
++  {
++    Vec one{};
++    one[c] = m_deviceTop;
++    Show(Of(Device(one), With::NOTHING));
++    Settled();
++    const Xy at = XyOf(Read().xyz - facts.black);
++    Dark();
++    away = std::max(away, std::hypot(at.x - primary[c].x, at.y - primary[c].y));
++  }
++  if (away > 0.03)
++    m_native.reset();
++  m_result.facts.turns = m_native.has_value();
++}
++
++Vec CCalibration::Device(const Vec& native) const
++{
++  if (!m_native)
++    return native;
++  const bool pq = m_wanted.transfer == Transfer::PQ;
++  Vec light{};
++  for (size_t c = 0; c < 3; ++c)
++    light[c] = pq ? PqLight(native[c]) : std::pow(std::clamp(native[c], 0.0, 1.0), 2.4);
++  light = *m_native * light;
++  for (double& one : light)
++    one = pq ? PqSignal(one) : std::pow(std::clamp(one, 0.0, 1.0), 1.0 / 2.4);
++  // (a grey stays the same grey, whatever the last bits of its powers)
++  return native[0] == native[1] && native[1] == native[2] ? native : light;
++}
++
++// --------------------------------------------------------------------------------------- the greys
++
++Vec CCalibration::Even(const Vec& xyz) const
++{
++  // the light of each of the three, in steps that are even to the eye
++  const Vec light = m_unmix * (xyz - m_result.facts.black);
++  const double by = m_result.facts.white;
++  return {PqSigned(light[0] * by), PqSigned(light[1] * by), PqSigned(light[2] * by)};
++}
++
++void CCalibration::LearnResponse(const std::vector<Patch>& patches, const std::vector<Raw>& read)
++{
++  // how much light each signal of each of the three gives, in greys as the display has them
++  const double now = m_references.back().at;
++  std::array<std::vector<std::pair<double, double>>, 3> points;
++  points.fill({{0.0, 0.0}});
++  for (size_t i = 0; i < read.size(); ++i)
++  {
++    const Vec light = Even(Straight(read[i], now));
++    for (size_t c = 0; c < 3; ++c)
++      points[c].emplace_back(patches[i].signal[c], std::max(light[c], points[c].back().second));
++  }
++  for (size_t c = 0; c < 3; ++c)
++    m_response[c] = CCurve(points[c]);
++}
++
++double CCalibration::MostWhite(const Vec& device, const Vec& xyz) const
++{
++  // The most light that it gives in the right white: where the first of the three has no more. A
++  // reading near its top says what each of the three gave there, and their curves how much more
++  // there is
++  const Vec& black = m_result.facts.black;
++  const Vec light = m_unmix * (xyz - black);
++  const Vec perLight = m_unmix * FromXy(D65, 1.0);
++  const Vec under = m_unmix * black;
++  double white = 1.02 * m_result.facts.white;
++  for (size_t c = 0; c < 3; ++c)
++    if (perLight[c] > 0.0)
++    {
++      const double here = PqLight(m_response[c](device[c]) + PqSignal(0.0));
++      const double top = PqLight(m_response[c](m_deviceTop) + PqSignal(0.0));
++      const double more = here > 0.0 ? std::max(top / here, 1.0) : 1.0;
++      white = std::min(white, (light[c] * more + under[c]) / perLight[c]);
++    }
++  return white;
++}
++
++double CCalibration::Judge()
++{
++  // the best that each level has had, for what is wanted now and as the display is now
++  const double now = m_references.back().at;
++  const CTarget target = Target(m_result.white);
++  double sum = 0.0;
++  for (GreyLevel& level : m_levels)
++  {
++    double least = 1e9;
++    const Vec before = level.best;
++    const Vec want = target.Xyz(Grey(level.share * target.Top()));
++    for (const auto& [device, read] : level.tries)
++    {
++      const double away = DeltaItp(Straight(read, now), want);
++      if (away >= least)
++        continue;
++      least = away;
++      level.best = device;
++      level.read = read;
++    }
++    // (a step that went wrong was too long, and the next one from there is shorter)
++    if (level.tries.size() > 1)
++      level.step = level.best == before ? 0.4 * level.step : 1.0;
++    sum += least;
++  }
++  return sum / static_cast<double>(m_levels.size());
++}
++
++void CCalibration::Improve()
++{
++  // Each level from where it was the best, by what it lacks and how the display changes there; and
++  // less, where what it lacks is no more than what the readings dance
++  const double now = m_references.back().at;
++  const CTarget target = Target(m_result.white);
++  for (GreyLevel& level : m_levels)
++  {
++    const Vec xyz = Straight(level.read, now);
++    const Vec want = Even(target.Xyz(Grey(level.share * target.Top())));
++    const Vec had = Even(xyz);
++    const double sd = m_result.facts.noise.Of(xyz[1]);
++    const Vec dance = Even(xyz + Vec{sd, sd, sd}) - had;
++    for (size_t c = 0; c < 3; ++c)
++    {
++      const double lacks = want[c] - had[c];
++      const double step = 0.01 * m_deviceTop;
++      const double from = std::max(level.best[c] - step, 0.0);
++      const double to = std::min(level.best[c] + step, m_deviceTop);
++      const double slope = std::max((m_response[c](to) - m_response[c](from)) / (to - from), 0.1);
++      const double sure = lacks * lacks / (lacks * lacks + dance[c] * dance[c] + 1e-12);
++      const double by = std::clamp(level.step * sure * lacks / slope, -0.05, 0.05);
++      level.device[c] = std::clamp(level.best[c] + by, 0.0, m_deviceTop);
++    }
++  }
++}
++
++void CCalibration::TakeTable()
++{
++  const double top = Target(m_result.white).Top();
++  Greys table;
++  table.at.resize(Greys::POINTS);
++  for (size_t c = 0; c < 3; ++c)
++  {
++    std::vector<std::pair<double, double>> points{{0.0, 0.0}};
++    for (const GreyLevel& level : m_levels)
++      points.emplace_back(level.share * top, level.device[c]);
++    for (size_t i = 1; i < points.size(); ++i)
++      points[i].second = std::max(points[i].second, points[i - 1].second);
++    const CCurve curve(points);
++    for (size_t i = 0; i < Greys::POINTS; ++i)
++      table.at[i][c] = std::clamp(curve(static_cast<double>(i) / (Greys::POINTS - 1)), 0.0, 1.0);
++  }
++  m_result.correction.greys = std::move(table);
++  m_bench.Take(m_result.correction);
++}
++
++void CCalibration::MakeGreys()
++{
++  const Facts& facts = m_result.facts;
++  constexpr std::array<double, 22> LEVELS{0.03, 0.06, 0.1,  0.15, 0.2,  0.25, 0.3,  0.35,
++                                          0.4,  0.45, 0.5,  0.55, 0.6,  0.65, 0.7,  0.75,
++                                          0.8,  0.85, 0.9,  0.95, 0.98, 1.0};
++  constexpr int ROUNDS = 5;
++  // (what gives less light than the meter can tell from none is left as it is)
++  std::vector<double> levels;
++  for (const double level : LEVELS)
++    if (const CTarget target = Target(facts.white);
++        target.Xyz(Grey(level * target.Top()))[1] - facts.black[1] > 6.0 * facts.noise.floor)
++      levels.push_back(level);
++  if (levels.size() < 8)
++    throw Stop{Why::DANCES, {}};
++  const int of = static_cast<int>(levels.size()) * ROUNDS;
++  int before = 0;
++  const auto progress = [this, &before, of](int done)
++  { Say(Stage::GREYS, std::min(before + done, of), of); };
++
++  // the display as it is: how much light of each of the three each signal of a grey gives
++  std::vector<Patch> patches;
++  for (const double level : levels)
++    patches.push_back(Of(Grey(level * m_deviceTop), With::NOTHING));
++  std::vector<Raw> read = Measure(patches, progress);
++  for (size_t i = 1; i < read.size(); ++i)
++    if (read[i].xyz[1] < 0.9 * read[i - 1].xyz[1] - 5.0 * facts.noise.Of(read[i].xyz[1]))
++      throw Stop{Why::ODD, {}};
++  LearnResponse(patches, read);
++  m_result.white = MostWhite(Grey(m_deviceTop), Straight(read.back(), m_references.back().at));
++  if (!(m_result.white > 0.3 * facts.white))
++    throw Stop{Why::ODD, {}};
++
++  m_levels.clear();
++  {
++    const CTarget target = Target(m_result.white);
++    for (const double share : levels)
++    {
++      GreyLevel level;
++      level.share = share;
++      const Vec want = Even(target.Xyz(Grey(share * target.Top())));
++      for (size_t c = 0; c < 3; ++c)
++        level.device[c] = std::clamp(m_response[c].Where(want[c]), 0.0, m_deviceTop);
++      m_levels.push_back(level);
++    }
++  }
++
++  // and measured again with the table on, each level by itself: the best that each one had is kept
++  double last = 1e9;
++  for (int round = 0;; ++round)
++  {
++    before += static_cast<int>(read.size());
++    TakeTable();
++    patches.clear();
++    const double top = Target(m_result.white).Top();
++    for (const GreyLevel& level : m_levels)
++      patches.push_back(Of(Grey(level.share * top), With::GREYS));
++    read = Measure(patches, progress);
++    for (size_t i = 0; i < m_levels.size(); ++i)
++      m_levels[i].tries.emplace_back(m_levels[i].device, read[i]);
++    const GreyLevel& most = m_levels.back();
++    if (round < 2)
++      m_result.white = MostWhite(most.device, Straight(read.back(), m_references.back().at));
++    const double mean = Judge();
++    if (mean < 0.4 || mean > 0.85 * last || round == ROUNDS - 2)
++      break;
++    last = mean;
++    Improve();
++  }
++  for (GreyLevel& level : m_levels)
++    level.device = level.best;
++  TakeTable();
++}
++
++void CCalibration::Refresh()
++{
++  // The display is not the one that it was: it went on warming up while its colours were read. Its
++  // greys are put right for what it is now, with what the references say of it
++  const GreyLevel& most = m_levels.back();
++  m_result.white = std::min(
++      m_result.white, MostWhite(most.best, Straight(most.read, m_references.back().at)));
++  Improve();
++  TakeTable();
++}
++
++// ------------------------------------------------------------------------------------- the colours
++
++void CCalibration::MakeColours()
++{
++  const Facts& facts = m_result.facts;
++  const CTarget target = Target(m_result.white);
++  const double top = target.Top();
++  SetNative();
++
++  // what the model is made of: each primary and each pair alone, and the rest all over its colours
++  const int again = m_wanted.colours / 4, first = m_wanted.colours - again;
++  std::vector<Vec> native;
++  const auto put = [&native, top](double r, double g, double b)
++  { native.push_back({r * top, g * top, b * top}); };
++  for (const double level : {1.0, 0.75, 0.5, 0.25})
++  {
++    put(level, 0, 0);
++    put(0, level, 0);
++    put(0, 0, level);
++  }
++  for (const double level : {1.0, 0.6})
++  {
++    put(level, level, 0);
++    put(0, level, level);
++    put(level, 0, level);
++  }
++  for (int i = 0; static_cast<int>(native.size()) < first; ++i)
++  {
++    const Vec at = Spread(i, 0.5);
++    // (what is nearly black says little, and takes long)
++    if (std::max({at[0], at[1], at[2]}) > 0.2)
++      put(at[0], at[1], at[2]);
++  }
++  // in no order: what drifts is then of none of them
++  uint32_t chance = 1;
++  for (size_t i = native.size(); i > 1; --i)
++  {
++    chance = chance * 1664525u + 1013904223u;
++    std::swap(native[i - 1], native[(chance >> 8) % i]);
++  }
++
++  int before = 0;
++  const auto progress = [this, &before](int done)
++  { Say(Stage::COLOURS, before + done, m_wanted.colours); };
++  std::vector<Sample> samples{{{}, facts.black}};
++  // (all of it as the display was when the table of greys that is over it was made)
++  const double when = m_references.back().at;
++  for (const GreyLevel& level : m_levels)
++    samples.push_back({Grey(level.share * top), Straight(level.read, when)});
++  const auto learn = [&](const std::vector<Vec>& at)
++  {
++    std::vector<Patch> patches;
++    for (const Vec& one : at)
++      patches.push_back(Of(Device(one), With::GREYS));
++    const std::vector<Raw> read = Measure(patches, progress);
++    for (size_t i = 0; i < at.size(); ++i)
++      samples.push_back({at[i], Straight(read[i], when)});
++    before += static_cast<int>(at.size());
++  };
++  learn(native);
++  CDisplayModel model;
++  if (!model.Fit(samples, facts.noise, top))
++    throw Stop{Why::ODD, {}};
++
++  // and of its own results: it is asked for colours, and learns from what they come out as
++  for (int round = 0; round < 2; ++round)
++  {
++    native.clear();
++    for (int i = 0; i < again / 2; ++i)
++    {
++      const Vec at = Spread(i + round * again, 0.13);
++      const double grey = (at[0] + at[1] + at[2]) / 3.0;
++      const double most =
++          std::max({at[0], at[1], at[2], 0.25}) / std::max({at[0], at[1], at[2], 1e-3});
++      // (most of what is seen is not of the strongest colours)
++      Vec signal{};
++      for (size_t c = 0; c < 3; ++c)
++        signal[c] = std::min((grey + 0.7 * (at[c] - grey)) * most, 1.0) * top;
++      native.push_back(model.SignalFor(target.Xyz(signal)));
++    }
++    learn(native);
++    CDisplayModel better;
++    if (better.Fit(samples, facts.noise, top))
++      model = std::move(better);
++  }
++  m_result.guess = model.Guess();
++
++  Say(Stage::WORKING, 0, 1);
++  Dark();
++  Cube cube = MakeCube(model, target);
++  Say(Stage::WORKING, 1, 1);
++  m_result.correction.cube = std::move(cube);
++  Refresh();
++}
++
++Cube CCalibration::MakeCube(const CDisplayModel& model, const CTarget& target) const
++{
++  Cube cube;
++  const int side = m_wanted.side;
++  const double top = target.Top(), last = side - 1;
++  cube.side = side;
++  cube.at.resize(static_cast<size_t>(side) * side * side);
++
++  // The greys were put right one by one, by the table: they are not moved. What the model would
++  // move them by is taken from them, and from what is near them the less the further it is
++  std::vector<std::pair<double, double>> moves[3];
++  for (int i = 0; i <= 64; ++i)
++  {
++    const Vec grey = Grey(top * i / 64.0), by = model.SignalFor(target.Xyz(grey)) - grey;
++    for (size_t c = 0; c < 3; ++c)
++      moves[c].emplace_back(grey[c], by[c]);
++  }
++  const std::array<CCurve, 3> move{CCurve(moves[0]), CCurve(moves[1]), CCurve(moves[2])};
++
++  const auto work = [&](int first, int end)
++  {
++    for (int b = first; b < end; ++b)
++      for (int g = 0; g < side; ++g)
++      {
++        Vec near{0.5 * top, std::min(g / last, top), std::min(b / last, top)};
++        for (int r = 0; r < side; ++r)
++        {
++          Vec signal{std::min(r / last, top), std::min(g / last, top), std::min(b / last, top)};
++          near = model.SignalFor(target.Xyz(signal), &near);
++          const double middle = (signal[0] + signal[1] + signal[2]) / 3.0;
++          const double colour = std::max({signal[0], signal[1], signal[2]}) -
++                                std::min({signal[0], signal[1], signal[2]});
++          const double grey = std::exp(-std::pow(colour / (0.06 * top), 2));
++          Vec native{};
++          for (size_t c = 0; c < 3; ++c)
++            native[c] = std::clamp(near[c] - grey * move[c](middle), 0.0, top);
++          if (colour < 1e-9)
++            native = signal;
++          const Vec out = Device(native);
++          std::array<float, 3>& at = cube.at[static_cast<size_t>(r + side * (g + side * b))];
++          for (size_t c = 0; c < 3; ++c)
++            at[c] = static_cast<float>(std::clamp(out[c], 0.0, 1.0));
++        }
++      }
++  };
++  // (some of the processors: the player may be doing something else)
++  const int workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 6);
++  std::vector<std::thread> threads;
++  threads.reserve(static_cast<size_t>(workers));
++  for (int i = 0; i < workers; ++i)
++  {
++    const int first = side * i / workers, end = side * (i + 1) / workers;
++    try
++    {
++      if (i > 0)
++      {
++        threads.emplace_back(work, first, end);
++        continue;
++      }
++    }
++    catch (const std::system_error&) // (the system gives no more threads)
++    {
++    }
++    work(first, end);
++  }
++  for (std::thread& one : threads)
++    one.join();
++  return cube;
++}
++
++// --------------------------------------------------------------------------------------- the proof
++
++void CCalibration::Prove()
++{
++  const Facts& facts = m_result.facts;
++  const CTarget with = Target(m_result.white), without = Target(facts.white);
++  const Mat from709 = MatrixOf(BT709), to = Inverse(MatrixOf(m_wanted.gamut));
++  std::vector<Vec> signals;
++  for (const double grey : PROOF_GREYS)
++    signals.push_back(Grey(grey * with.Top()));
++  const size_t greys = signals.size();
++  const bool pq = m_wanted.transfer == Transfer::PQ;
++  int n = 0;
++  for (const auto& thing : THINGS)
++  {
++    Vec light{};
++    for (size_t c = 0; c < 3; ++c)
++      light[c] = std::pow(thing[c] / 255.0, 2.4);
++    light = to * (from709 * light);
++    // (in HDR, things in the shade, in a room and in the sun)
++    const double most = m_result.white * std::array{0.08, 0.3, 0.9}[static_cast<size_t>(n++ % 3)];
++    Vec signal{};
++    for (size_t c = 0; c < 3; ++c)
++      signal[c] = pq ? PqSignal(std::max(light[c], 0.0) * most)
++                     : std::pow(std::clamp(light[c], 0.0, 1.0), 1.0 / 2.4);
++    signals.push_back(signal);
++  }
++  // strong ones: in HDR of P3, which is what films have in their BT.2020
++  const Mat strongs = to * MatrixOf(P3);
++  for (const auto& [r, g, b]
++       : {std::tuple{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}, {0, 1, 1}, {1, 0, 1}})
++  {
++    if (!pq)
++    {
++      signals.push_back({r ? 0.78 : 0.13, g ? 0.78 : 0.13, b ? 0.78 : 0.13});
++      continue;
++    }
++    const Vec light = strongs * Vec{r ? 0.25 : 0.01, g ? 0.25 : 0.01, b ? 0.25 : 0.01};
++    signals.push_back({PqSignal(light[0] * m_result.white), PqSignal(light[1] * m_result.white),
++                       PqSignal(light[2] * m_result.white)});
++  }
++
++  std::vector<With> ways{With::NOTHING, With::GREYS};
++  if (m_result.correction.cube.side)
++    ways.push_back(With::ALL);
++  const int of = static_cast<int>(signals.size() * ways.size());
++  std::vector<Patch> patches;
++  for (const Vec& signal : signals)
++    for (const With way : ways)
++      patches.push_back(Of(signal, way));
++  const std::vector<Raw> read =
++      Measure(patches, [this, of](int done) { Say(Stage::PROOF, done, of); });
++  const double now = m_references.back().at;
++  std::array<std::vector<double>, 3> away, grey, known;
++  for (size_t i = 0; i < read.size(); ++i)
++  {
++    const size_t way = i % ways.size(), which = i / ways.size();
++    const CTarget& target = way == 0 ? without : with;
++    const Vec xyz = Straight(read[i], now), want = target.Xyz(signals[which]);
++    const double one = DeltaItp(xyz, want);
++    away[way].push_back(one);
++    known[way].push_back(Delta2000(xyz, want, FromXy(D65, target.White())));
++    if (which < greys)
++      grey[way].push_back(one);
++  }
++  m_result.before = ErrorOf(away[0]);
++  m_result.afterGreys = ErrorOf(away[1]);
++  m_result.greysBefore = ErrorOf(grey[0]);
++  m_result.greysAfter = ErrorOf(grey[1]);
++  m_result.after = m_result.before;
++  m_result.before2000 = m_result.after2000 = ErrorOf(known[0]);
++  const Error all = m_result.afterAll = ErrorOf(away[2]);
++  if (ways.size() == 3 && IsBetter(all, m_result.before) &&
++      all.mean < m_result.afterGreys.mean - 0.1 && all.most < m_result.afterGreys.most + 0.3)
++  {
++    m_result.greys = m_result.cube = true;
++    m_result.after = all;
++    m_result.after2000 = ErrorOf(known[2]);
++    m_result.greysAfter = ErrorOf(grey[2]);
++  }
++  else if (IsBetter(m_result.afterGreys, m_result.before))
++  {
++    m_result.greys = true;
++    m_result.after = m_result.afterGreys;
++    m_result.after2000 = ErrorOf(known[1]);
++  }
++  else
++    m_result.greysAfter = m_result.greysBefore;
++}
++
++// --------------------------------------------------------------------------------------- all of it
++
++Result CCalibration::Check(const Wanted& wanted)
++{
++  m_wanted = wanted;
++  m_result = Result{};
++  m_start = m_bench.Clock();
++  try
++  {
++    Prepare(false);
++    Dark();
++  }
++  catch (const Stop& stop)
++  {
++    m_result.why = stop.why;
++    m_result.error = stop.error;
++    m_bench.Show(Of({}, With::NOTHING));
++  }
++  m_result.seconds = m_bench.Clock() - m_start;
++  return m_result;
++}
++
++Result CCalibration::Calibrate(const Wanted& wanted)
++{
++  m_wanted = wanted;
++  m_result = Result{};
++  m_references.clear();
++  m_native.reset();
++  m_start = m_bench.Clock();
++  try
++  {
++    Prepare(true);
++    MakeGreys();
++    if (m_wanted.colours > 0)
++      MakeColours();
++    Prove();
++  }
++  catch (const Stop& stop)
++  {
++    m_result.why = stop.why;
++    m_result.error = stop.error;
++    m_bench.Show(Of({}, With::NOTHING));
++  }
++  // what is not proved is not given
++  if (!m_result.cube)
++    m_result.correction.cube = Cube{};
++  if (!m_result.greys)
++    m_result.correction.greys = Greys{};
++  m_bench.Take(m_result.correction);
++  m_result.seconds = m_bench.Clock() - m_start;
++  return m_result;
++}
++
++std::string CCalibration::Report(const Result& result, const Wanted& wanted,
++                                 const std::string& meter, const std::string& display)
++{
++  std::string out;
++  const auto put = [&out](const char* format, auto... values)
++  {
++    std::array<char, 400> line{};
++    const int size = std::snprintf(line.data(), line.size(), format, values...);
++    out.append(line.data(),
++               std::min<size_t>(static_cast<size_t>(std::max(size, 0)), line.size() - 1)) += '\n';
++  };
++  const auto error = [&put](const char* what, const Error& e)
++  {
++    put("  %-28s %6.2f on average, %6.2f for nine in ten, %6.2f the worst", what, e.mean, e.most,
++        e.worst);
++  };
++  static constexpr const char* transfers[] = {"gamma 2.2", "gamma 2.4", "BT.1886", "PQ (HDR10)"};
++  const Facts& f = result.facts;
++  out += "LibreELEC Hades: calibration with a meter\n";
++  put("Meter: %s", meter.c_str());
++  put("Display: %s", display.c_str());
++  put("Wanted: %s; %d colours; a window of %.0f%%", transfers[static_cast<int>(wanted.transfer)],
++      wanted.colours, wanted.window * 100.0);
++  put("Ended: %s%s%s, after %.0f s and %zu readings", WhyId(result.why),
++      result.error.empty() ? "" : ": ", result.error.c_str(), result.seconds, result.lines.size());
++  out += "\nThe display as it is\n";
++  put("  White %.1f cd/m2 at x %.4f y %.4f; black %.4f cd/m2", f.white, f.whiteAt.x, f.whiteAt.y,
++      f.black[1]);
++  put("  Red %.4f %.4f, green %.4f %.4f, blue %.4f %.4f", f.red.x, f.red.y, f.green.x, f.green.y,
++      f.blue.x, f.blue.y);
++  put("  It takes %.2f s to light up and %.2f s to go dark", f.rise, f.fade);
++  put("  The readings dance by %.4f cd/m2 in the dark and %.2f%% in white", f.noise.floor,
++      f.noise.share * 100.0);
++  if (f.turns)
++    out += "  It turns the colours of the signal into its own\n";
++  if (f.drift > 0.0)
++    put("  Its light changed by %.1f%% while it was read", f.drift * 100.0);
++  if (result.why == Why::DONE && result.before.mean > 0.0)
++  {
++    out += "\nColours that nothing was made with (BT.2124; 1 is about the least that is seen, side by "
++           "side)\n";
++    error("without a correction", result.before);
++    error("with the table of greys", result.afterGreys);
++    if (result.afterAll.mean > 0.0)
++      error("... and with the 3D LUT", result.afterAll);
++    error("the greys, without", result.greysBefore);
++    error("the greys, with", result.greysAfter);
++    if (wanted.transfer != Transfer::PQ)
++      put("  In CIEDE2000: %.2f on average and %.2f the worst, and with what was kept %.2f and "
++          "%.2f",
++          result.before2000.mean, result.before2000.worst, result.after2000.mean,
++          result.after2000.worst);
++    put("  Kept: %s. White with it: %.1f cd/m2",
++        result.cube    ? "the table of greys and the 3D LUT"
++        : result.greys ? "the table of greys"
++                       : "nothing: it was not better",
++        result.Better() ? result.white : f.white);
++  }
++  out += "\nReadings: seconds, what was over the colour, red, green and blue of the signal, X, Y, Z in "
++         "cd/m2\n";
++  static constexpr const char* withs[] = {"nothing", "greys", "all"};
++  for (const Line& one : result.lines)
++    if (one.error.empty())
++      put("  %7.1f %-7s %.4f %.4f %.4f  %.5g %.5g %.5g", one.at,
++          withs[static_cast<int>(one.patch.with)], one.patch.signal[0], one.patch.signal[1],
++          one.patch.signal[2], one.xyz[0], one.xyz[1], one.xyz[2]);
++    else
++      put("  %7.1f %-7s %.4f %.4f %.4f  %s", one.at, withs[static_cast<int>(one.patch.with)],
++          one.patch.signal[0], one.patch.signal[1], one.patch.signal[2], one.error.c_str());
++  return out;
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Calibration.h b/xbmc/windowing/gbm/measure/Calibration.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..77f9ea1b13f1becc564106a472ebd7d32628536b
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Calibration.h
+@@ -0,0 +1,271 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Colour.h"
++#include "Correction.h"
++#include "DisplayModel.h"
++
++#include <functional>
++#include <optional>
++#include <string>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: a calibration with a meter, from the first reading to the proof that it is better.
++ *
++ *   Check()      that the meter reads this screen, how much its readings dance, how long the
++ *                display takes to change and how much light there is in the room. It changes
++ *                nothing.
++ *   Calibrate()  the light, the black and the colours that the display has; the table of greys,
++ *                measured again and again until it gets no better; the colours, by a model of the
++ *                display (DisplayModel.h) that some readings of its own result put right; and
++ *                colours that nothing was made with, with and without the correction. What did not
++ *                make them better is not in the result.
++ *
++ * It draws nothing and opens nothing: it asks for all of it from a bench (IBench), which is the
++ * player's screen and a meter, or a display that is not there (tools/regress of LibreELEC,
++ * hades-meter). On a thread of its own: it waits.
++ *
++ * What it takes care of:
++ *   - the light of a display changes as it warms up, and that of an OLED with how much of it is lit
++ *     and for how long: every colour is a window of the same size on the same background, a
++ *     reference is read every few of them and what is between two is corrected by both, and what is
++ *     very bright is followed by a rest;
++ *   - nothing bright stays on the screen without being read (MOST_ON): while it works out something
++ *     there is black;
++ *   - the readings of a meter are not exact: a correction is not made out of what is noise;
++ *   - what cannot be stops it, and it says why: a reading that is not a number, light that does not
++ *     change with the screen, a reference that is another from one reading to the next (the meter
++ *     fell, or somebody changed the brightness).
++ */
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++//! Which corrections go over a colour on its way to the display
++enum class With
++{
++  NOTHING, //!< not even those that the display had
++  GREYS, //!< the table of greys of the last Take()
++  ALL, //!< ... and its 3D LUT
++};
++
++//! What is shown: a window of this colour in the middle of the screen, on black
++struct Patch
++{
++  Vec signal{}; //!< 0 to 1, as a video would have it
++  With with = With::NOTHING;
++  double window = 0.1; //!< the share of the screen that it takes
++};
++
++//! A reading of the meter
++struct Reading
++{
++  std::string error; //!< a word of hades-meter's ("gone", "silent"...); empty: xyz is good
++  Vec xyz{};
++};
++
++enum class Stage
++{
++  CHECK,
++  DISPLAY, //!< what it has
++  GREYS,
++  COLOURS,
++  WORKING, //!< nothing is read
++  PROOF,
++};
++
++//! What it needs of the world. Any of them may take its time
++class IBench
++{
++public:
++  virtual ~IBench() = default;
++  //! Returns once it is on its way to the display. false: it cannot be shown (the window went away)
++  virtual bool Show(const Patch& patch) = 0;
++  virtual Reading Read() = 0;
++  //! The corrections that Show() is to use from here on
++  virtual void Take(const Correction& correction) = 0;
++  virtual void Wait(double seconds) = 0;
++  virtual double Clock() = 0; //!< seconds
++  virtual bool Stopped() = 0; //!< somebody wants it to end
++  //! The meter was unplugged: true once it is there again, as it was
++  virtual bool Recover() = 0;
++  virtual void Progress(Stage stage, int done, int of) = 0;
++};
++
++enum class Why
++{
++  DONE,
++  STOPPED, //!< somebody ended it
++  SCREEN, //!< a colour could not be shown
++  METER, //!< its error is in Result::error
++  SAME, //!< the readings do not change with the screen: it is not looking at it
++  DANCES, //!< the readings of one colour are too far from each other
++  ROOM, //!< there is too much light where there should be black
++  MOVED, //!< the reference is another: the meter moved, or the display's settings were changed
++  ODD, //!< the display does not get brighter with the signal, or its colours are not three
++};
++const char* WhyId(Why why);
++
++struct Wanted
++{
++  Transfer transfer = Transfer::BT1886;
++  Gamut gamut = BT709;
++  int colours = 120; //!< readings for the 3D LUT; 0: the greys alone
++  int side = 33; //!< of the 3D LUT
++  double window = 0.1;
++};
++
++//! What the display has, as it is
++struct Facts
++{
++  double white = 0.0; //!< cd/m2, in the window
++  Vec black{};
++  Xy red, green, blue, whiteAt;
++  double rise = 0.3; //!< seconds until it shows what it was asked for, when that is brighter,
++  double fade = 1.0; //!< and when it is darker
++  Noise noise; //!< of the meter, on it
++  double seconds = 0.0; //!< that a reading of its black takes
++  bool turns = false; //!< it turns the colours of the signal into its own ones
++  double drift = 0.0; //!< the most that the light of any of the three changed while it was read
++};
++
++//! How far colours are from what they should be (BT.2124: 1 is about what is seen, side by side)
++struct Error
++{
++  double mean = 0.0;
++  double most = 0.0; //!< of nine in ten
++  double worst = 0.0;
++};
++
++struct Line //!< of what was read, for the report
++{
++  double at = 0.0;
++  Patch patch;
++  Vec xyz{};
++  std::string error;
++};
++
++struct Result
++{
++  Why why = Why::DONE;
++  std::string error;
++  Facts facts;
++  //! with the correction, cd/m2: less, where its white had too much of a colour
++  double white = 0.0;
++  bool greys = false; //!< the table is better than nothing, and is in correction
++  bool cube = false; //!< ... and the 3D LUT better than the table alone
++  Correction correction;
++  Error before, afterGreys, afterAll; //!< of the colours of the proof
++  Error after; //!< ... with what is in correction
++  //! the same two in CIEDE2000, which is the one that people know for SDR
++  Error before2000, after2000;
++  Error greysBefore, greysAfter; //!< of the greys alone
++  double guess = 0.0; //!< how well the model knew the display
++  std::vector<Line> lines;
++  double seconds = 0.0;
++  bool Better() const { return greys || cube; }
++};
++
++class CCalibration
++{
++public:
++  explicit CCalibration(IBench& bench) : m_bench(bench) {}
++
++  Result Check(const Wanted& wanted);
++  Result Calibrate(const Wanted& wanted);
++
++  //! What a result says to who reads it: words and numbers, and nothing of who has it
++  static std::string Report(const Result& result, const Wanted& wanted, const std::string& meter,
++                            const std::string& display);
++
++  //! seconds that a bright colour is on the screen at the most
++  static constexpr double MOST_ON = 20.0;
++
++private:
++  struct Stop
++  {
++    Why why;
++    std::string error;
++  };
++  struct Reference
++  {
++    double at = 0.0;
++    Vec light{}; //!< of each primary, as shares of what the first one had
++  };
++  struct Raw
++  {
++    double at = 0.0;
++    Vec xyz{};
++  };
++
++  struct GreyLevel
++  {
++    double share = 0.0; //!< of the signal of white
++    Vec device{}; //!< the signal of the display that is in the table for it
++    std::vector<std::pair<Vec, Raw>> tries; //!< those that it has had, and what each one gave
++    Vec best{}; //!< the one that was the nearest,
++    Raw read; //!< and what it gave
++    double step = 1.0; //!< how much of what it lacks the next one tries
++  };
++
++  void Prepare(bool all);
++  void MakeGreys();
++  void MakeColours();
++  void Prove();
++
++  void Show(const Patch& patch);
++  void Dark();
++  Raw Read();
++  Raw ReadWell(); //!< more than once where one is not enough
++  void ReadReference(bool first);
++  Vec At(double when) const; //!< the light of each primary then
++  Vec Straight(const Raw& raw, double to) const; //!< as it would have been then
++  std::vector<Raw> Measure(const std::vector<Patch>& patches, const std::function<void(int)>& done);
++  double Settle(const Vec& from, const Vec& to);
++  void Settled();
++
++  void Say(Stage stage, int done, int of) { m_bench.Progress(stage, done, of); }
++  Patch Of(const Vec& signal, With with) const { return {signal, with, m_wanted.window}; }
++  CTarget Target(double white) const
++  {
++    return {m_wanted.transfer, m_wanted.gamut, white, m_result.facts.black};
++  }
++  Vec Even(const Vec& xyz) const;
++  void LearnResponse(const std::vector<Patch>& patches, const std::vector<Raw>& read);
++  double MostWhite(const Vec& device, const Vec& xyz) const;
++  double Judge();
++  void Improve();
++  void Refresh();
++  void TakeTable();
++  void SetNative();
++  Vec Device(const Vec& native) const;
++  Cube MakeCube(const CDisplayModel& model, const CTarget& target) const;
++
++  IBench& m_bench;
++  Wanted m_wanted;
++  Result m_result;
++  double m_start = 0.0;
++  double m_deviceTop = 1.0; //!< the signal from which the display is no brighter
++  std::vector<Reference> m_references;
++  Mat m_mix{}; //!< the light of the three primaries to XYZ, over black
++  Mat m_unmix{};
++  Vec m_base{}; //!< the light of each in the first reference
++  Patch m_shown;
++  double m_shownAt = 0.0;
++  double m_fellAt = 0.0; //!< when something on it last got darker
++  double m_brightest = 0.0; //!< of the readings of what is on the screen
++  std::vector<GreyLevel> m_levels;
++  std::array<CCurve, 3> m_response; //!< Even() of each of the three, for its signal in a grey
++  //! linear light of the display's own primaries to that of the signal's
++  std::optional<Mat> m_native;
++};
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Colour.h b/xbmc/windowing/gbm/measure/Colour.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e18b20abfe6a4dd7509d363bfb7f7b72cc3288a
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Colour.h
+@@ -0,0 +1,227 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++
++/*!
++ * \file
++ * \brief Hades: colour, for a calibration with a meter: light (CIE 1931 XYZ, in cd/m2), signal, and
++ *        how far two colours are from each other to the eye.
++ *
++ * The sources of the numbers: Recommendation ITU-R BT.2100 (PQ and ICtCp), BT.2124 (the difference
++ * of two colours in ICtCp), BT.1886 (the transfer of a display with some light in its black),
++ * BT.709 and BT.2020; and for CIEDE2000, ISO/CIE 11664-6. Pure logic: a host test runs it
++ * (tools/regress of LibreELEC, hades-meter).
++ */
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++using Vec = std::array<double, 3>;
++using Mat = std::array<Vec, 3>; //!< row by row
++
++inline Vec operator+(const Vec& a, const Vec& b)
++{
++  return {a[0] + b[0], a[1] + b[1], a[2] + b[2]};
++}
++inline Vec operator-(const Vec& a, const Vec& b)
++{
++  return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
++}
++inline Vec operator*(const Vec& a, double by)
++{
++  return {a[0] * by, a[1] * by, a[2] * by};
++}
++inline double Dot(const Vec& a, const Vec& b)
++{
++  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++}
++inline Vec operator*(const Mat& m, const Vec& v)
++{
++  return {Dot(m[0], v), Dot(m[1], v), Dot(m[2], v)};
++}
++inline Mat operator*(const Mat& a, const Mat& b)
++{
++  Mat out{};
++  for (size_t r = 0; r < 3; ++r)
++    for (size_t c = 0; c < 3; ++c)
++      out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
++  return out;
++}
++inline Mat Columns(const Vec& a, const Vec& b, const Vec& c)
++{
++  return {{{a[0], b[0], c[0]}, {a[1], b[1], c[1]}, {a[2], b[2], c[2]}}};
++}
++inline double Determinant(const Mat& m)
++{
++  return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
++      m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
++         m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
++}
++//! (of a matrix whose determinant the caller looked at)
++inline Mat Inverse(const Mat& m)
++{
++  const double d = 1.0 / Determinant(m);
++  Mat out{};
++  for (size_t r = 0; r < 3; ++r)
++    for (size_t c = 0; c < 3; ++c)
++    {
++      const size_t a = (c + 1) % 3, b = (c + 2) % 3, e = (r + 1) % 3, f = (r + 2) % 3;
++      out[r][c] = (m[a][e] * m[b][f] - m[a][f] * m[b][e]) * d;
++    }
++  return out;
++}
++inline bool Finite(const Vec& v)
++{
++  return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
++}
++
++//! CIE 1931 chromaticity
++struct Xy
++{
++  double x = 0.3127;
++  double y = 0.3290;
++};
++constexpr Xy D65{0.3127, 0.3290};
++
++inline Vec FromXy(const Xy& at, double light)
++{
++  return {at.x / at.y * light, light, (1.0 - at.x - at.y) / at.y * light};
++}
++inline Xy XyOf(const Vec& xyz)
++{
++  const double sum = xyz[0] + xyz[1] + xyz[2];
++  return sum > 0.0 ? Xy{xyz[0] / sum, xyz[1] / sum} : Xy{};
++}
++
++//! The primaries and the white of a signal
++struct Gamut
++{
++  Xy red, green, blue, white = D65;
++};
++constexpr Gamut BT709{{0.640, 0.330}, {0.300, 0.600}, {0.150, 0.060}};
++constexpr Gamut P3{{0.680, 0.320}, {0.265, 0.690}, {0.150, 0.060}};
++constexpr Gamut BT2020{{0.708, 0.292}, {0.170, 0.797}, {0.131, 0.046}};
++
++//! Linear red, green and blue, 1 being white, to XYZ whose Y of white is 1
++inline Mat MatrixOf(const Gamut& gamut)
++{
++  const Vec r = FromXy(gamut.red, 1.0), g = FromXy(gamut.green, 1.0), b = FromXy(gamut.blue, 1.0);
++  const Vec s = Inverse(Columns(r, g, b)) * FromXy(gamut.white, 1.0);
++  return Columns(r * s[0], g * s[1], b * s[2]);
++}
++
++//! PQ (BT.2100): a signal from 0 to 1 to cd/m2, and back
++inline double PqLight(double signal)
++{
++  const double p = std::pow(std::clamp(signal, 0.0, 1.0), 32.0 / 2523.0);
++  const double y =
++      std::max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p);
++  return 10000.0 * std::pow(y, 8192.0 / 1305.0);
++}
++inline double PqSignal(double light)
++{
++  const double y = std::pow(std::max(light, 0.0) / 10000.0, 1305.0 / 8192.0);
++  return std::pow((3424.0 / 4096.0 + 2413.0 / 128.0 * y) / (1.0 + 2392.0 / 128.0 * y),
++                  2523.0 / 32.0);
++}
++//! ... on past black, for a reading that noise takes under it: its derivative goes on, and nothing
++//! is folded
++inline double PqSigned(double light)
++{
++  static const double zero = PqSignal(0.0);
++  return light >= 0.0 ? PqSignal(light) - zero : zero - PqSignal(-light);
++}
++
++//! XYZ to ICtCp of PQ (BT.2100), with Ct halved: a distance of 1/720 is one that the eye may see
++//! (BT.2124)
++inline Vec ItpOf(const Vec& xyz)
++{
++  // XYZ to linear BT.2020, and that to LMS (BT.2100): one matrix
++  static const Mat lms = []
++  {
++    const Mat rgb = Inverse(MatrixOf(BT2020));
++    const Mat to{{{1688.0 / 4096, 2146.0 / 4096, 262.0 / 4096},
++                  {683.0 / 4096, 2951.0 / 4096, 462.0 / 4096},
++                  {99.0 / 4096, 309.0 / 4096, 3688.0 / 4096}}};
++    return to * rgb;
++  }();
++  const Vec cone = lms * xyz;
++  const double l = PqSigned(cone[0]), m = PqSigned(cone[1]), s = PqSigned(cone[2]);
++  return {0.5 * l + 0.5 * m, 0.5 * (6610.0 * l - 13613.0 * m + 7003.0 * s) / 4096.0,
++          (17933.0 * l - 17390.0 * m - 543.0 * s) / 4096.0};
++}
++inline double ItpAway(const Vec& a, const Vec& b)
++{
++  const Vec d = a - b;
++  return 720.0 * std::sqrt(Dot(d, d));
++}
++//! The difference of two lights (BT.2124): 1 is about the least that is seen, side by side
++inline double DeltaItp(const Vec& xyz, const Vec& other)
++{
++  return ItpAway(ItpOf(xyz), ItpOf(other));
++}
++
++//! CIEDE2000 of two lights, with the white that they are seen by
++inline double Delta2000(const Vec& xyz, const Vec& other, const Vec& white)
++{
++  const auto lab = [&white](const Vec& of)
++  {
++    Vec f{};
++    for (size_t i = 0; i < 3; ++i)
++    {
++      const double t = std::max(of[i], 0.0) / white[i];
++      f[i] = t > 216.0 / 24389.0 ? std::cbrt(t) : (24389.0 / 27.0 * t + 16.0) / 116.0;
++    }
++    return Vec{116.0 * f[1] - 16.0, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2])};
++  };
++  const double degree = std::acos(-1.0) / 180.0;
++  const Vec p = lab(xyz), q = lab(other);
++  const auto seventh =
++      [](double c) { return std::sqrt(std::pow(c, 7) / (std::pow(c, 7) + std::pow(25.0, 7))); };
++  const double g = 0.5 * (1.0 - seventh((std::hypot(p[1], p[2]) + std::hypot(q[1], q[2])) / 2.0));
++  const double a1 = (1.0 + g) * p[1], a2 = (1.0 + g) * q[1];
++  const double c1 = std::hypot(a1, p[2]), c2 = std::hypot(a2, q[2]);
++  const auto hue = [degree](double a, double b)
++  {
++    const double h = a == 0.0 && b == 0.0 ? 0.0 : std::atan2(b, a) / degree;
++    return h < 0.0 ? h + 360.0 : h;
++  };
++  const double h1 = hue(a1, p[2]), h2 = hue(a2, q[2]);
++  double dh = h2 - h1, mean = (h1 + h2) / 2.0;
++  if (c1 * c2 == 0.0)
++  {
++    dh = 0.0;
++    mean = h1 + h2;
++  }
++  else if (std::abs(h1 - h2) > 180.0)
++  {
++    dh += dh > 0.0 ? -360.0 : 360.0;
++    mean += h1 + h2 < 360.0 ? 180.0 : -180.0;
++  }
++  const double dl = q[0] - p[0], dc = c2 - c1;
++  const double big = 2.0 * std::sqrt(c1 * c2) * std::sin(dh / 2.0 * degree);
++  const double l = (p[0] + q[0]) / 2.0 - 50.0, c = (c1 + c2) / 2.0;
++  const double t = 1.0 - 0.17 * std::cos((mean - 30.0) * degree) +
++                   0.24 * std::cos(2.0 * mean * degree) +
++                   0.32 * std::cos((3.0 * mean + 6.0) * degree) -
++                   0.20 * std::cos((4.0 * mean - 63.0) * degree);
++  const double sl = 1.0 + 0.015 * l * l / std::sqrt(20.0 + l * l);
++  const double sc = 1.0 + 0.045 * c;
++  const double sh = 1.0 + 0.015 * c * t;
++  const double rt =
++      -2.0 * seventh(c) * std::sin(60.0 * std::exp(-std::pow((mean - 275.0) / 25.0, 2)) * degree);
++  return std::sqrt(std::pow(dl / sl, 2) + std::pow(dc / sc, 2) + std::pow(big / sh, 2) +
++                   rt * dc / sc * big / sh);
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Correction.h b/xbmc/windowing/gbm/measure/Correction.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6cd1c4544abe12c0fedb8cb02a134206eab1a7c
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Correction.h
+@@ -0,0 +1,141 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Colour.h"
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cmath>
++#include <cstddef>
++#include <string>
++#include <string_view>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: what a calibration makes: a table of greys and a 3D LUT, as the display takes them
++ *        (DisplayLut.h): the 3D LUT first, and the table of greys last.
++ */
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++//! The line by which a .cube says that its values go from 0 to 255 (dvbridge_lut.h:
++//! DVBRIDGE_LUT_FULL_RANGE)
++constexpr std::string_view FULL_RANGE = "# LibreELEC Hades: full range";
++
++namespace TEXT
++{
++inline void Number(std::string& out, double value, int decimals, char after)
++{
++  std::array<char, 40> number{};
++  const auto end = std::to_chars(number.data(), number.data() + number.size(), value,
++                                 std::chars_format::fixed, decimals);
++  out.append(number.data(), end.ptr);
++  out += after;
++}
++inline std::string Head(std::string_view title)
++{
++  std::string out = "TITLE \"";
++  for (const char c : title.substr(0, 100))
++    out += c == '"' || static_cast<unsigned char>(c) < 0x20 ? ' ' : c;
++  return out.append("\"\n").append(FULL_RANGE).append("\n");
++}
++} // namespace TEXT
++
++//! A curve for each of red, green and blue
++struct Greys
++{
++  static constexpr size_t POINTS = 1024;
++  std::vector<Vec> at; //!< none: it does nothing
++
++  Vec operator()(const Vec& signal) const
++  {
++    if (at.size() < 2)
++      return signal;
++    Vec out{};
++    for (size_t c = 0; c < 3; ++c)
++    {
++      const double place = std::clamp(signal[c], 0.0, 1.0) * static_cast<double>(at.size() - 1);
++      const size_t i = std::min(static_cast<size_t>(place), at.size() - 2);
++      out[c] = at[i][c] + (at[i + 1][c] - at[i][c]) * (place - static_cast<double>(i));
++    }
++    return out;
++  }
++
++  //! As a .cube with a 1D LUT alone
++  std::string Text(std::string_view title) const
++  {
++    std::string out = TEXT::Head(title) + "LUT_1D_SIZE " + std::to_string(at.size()) + '\n';
++    for (const Vec& one : at)
++      for (size_t c = 0; c < 3; ++c)
++        TEXT::Number(out, one[c], 7, c < 2 ? ' ' : '\n');
++    return out;
++  }
++};
++
++//! A 3D LUT, red the fastest
++struct Cube
++{
++  int side = 0; //!< 0: it does nothing
++  std::vector<std::array<float, 3>> at;
++
++  //! (tetrahedral, as the bridge and Kodi's shaders draw it: the greys of a grid of greys stay
++  //! greys)
++  Vec operator()(const Vec& signal) const
++  {
++    if (side < 2)
++      return signal;
++    std::array<size_t, 3> low{};
++    Vec part{};
++    const auto n = static_cast<size_t>(side);
++    for (size_t c = 0; c < 3; ++c)
++    {
++      const double place = std::clamp(signal[c], 0.0, 1.0) * static_cast<double>(n - 1);
++      low[c] = std::min(static_cast<size_t>(place), n - 2);
++      part[c] = place - static_cast<double>(low[c]);
++    }
++    std::array<size_t, 3> order{0, 1, 2};
++    std::ranges::sort(order, [&part](size_t a, size_t b) { return part[a] > part[b]; });
++    const std::array<size_t, 3> step{1, n, n * n};
++    size_t here = low[0] + n * (low[1] + n * low[2]);
++    Vec out{};
++    double before = 1.0;
++    for (size_t i = 0; i <= 3; ++i)
++    {
++      const double next = i < 3 ? part[order[i]] : 0.0;
++      for (size_t c = 0; c < 3; ++c)
++        out[c] += (before - next) * static_cast<double>(at[here][c]);
++      if (i < 3)
++        here += step[order[i]];
++      before = next;
++    }
++    return out;
++  }
++
++  std::string Text(std::string_view title) const
++  {
++    std::string out = TEXT::Head(title) + "LUT_3D_SIZE " + std::to_string(side) + '\n';
++    out.reserve(out.size() + at.size() * 27);
++    for (const auto& one : at)
++      for (size_t c = 0; c < 3; ++c)
++        TEXT::Number(out, static_cast<double>(one[c]), 6, c < 2 ? ' ' : '\n');
++    return out;
++  }
++};
++
++struct Correction
++{
++  Greys greys;
++  Cube cube;
++  Vec operator()(const Vec& signal) const { return greys(cube(signal)); }
++};
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Curve.h b/xbmc/windowing/gbm/measure/Curve.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b6da26740983ff1cf6c2cb8a5d62284d29928dd
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Curve.h
+@@ -0,0 +1,124 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <utility>
++#include <vector>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++/*!
++ * \brief Hades: a curve through points, that goes up where they do and never past them (the
++ *        monotone cubic of Fritsch and Carlson, 1980, with Brodlie's slopes, as in Fritsch and
++ *        Butland, 1984).
++ *
++ * Past its first and last points it stays at them.
++ */
++class CCurve
++{
++public:
++  CCurve() = default;
++  explicit CCurve(std::vector<std::pair<double, double>> points) : m_at(std::move(points))
++  {
++    std::ranges::sort(m_at);
++    // (two of the same place: their mean)
++    std::vector<std::pair<double, double>> one;
++    for (size_t i = 0; i < m_at.size();)
++    {
++      double sum = 0.0;
++      const size_t first = i;
++      for (; i < m_at.size() && m_at[i].first - m_at[first].first < 1e-9; ++i)
++        sum += m_at[i].second;
++      one.emplace_back(m_at[first].first, sum / static_cast<double>(i - first));
++    }
++    m_at = std::move(one);
++    const size_t n = m_at.size();
++    m_slope.assign(n, 0.0);
++    if (n < 2)
++      return;
++    std::vector<double> h(n - 1), d(n - 1);
++    for (size_t i = 0; i + 1 < n; ++i)
++    {
++      h[i] = m_at[i + 1].first - m_at[i].first;
++      d[i] = (m_at[i + 1].second - m_at[i].second) / h[i];
++    }
++    for (size_t i = 1; i + 1 < n; ++i)
++      if (d[i - 1] * d[i] > 0.0)
++      {
++        const double a = 2.0 * h[i] + h[i - 1], b = h[i] + 2.0 * h[i - 1];
++        m_slope[i] = (a + b) / (a / d[i - 1] + b / d[i]);
++      }
++    const auto end = [](double h0, double h1, double d0, double d1)
++    {
++      const double s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
++      if (s * d0 <= 0.0)
++        return 0.0;
++      return d0 * d1 <= 0.0 && std::abs(s) > 3.0 * std::abs(d0) ? 3.0 * d0 : s;
++    };
++    m_slope[0] = n == 2 ? d[0] : end(h[0], h[1], d[0], d[1]);
++    m_slope[n - 1] = n == 2 ? d[0] : end(h[n - 2], h[n - 3], d[n - 2], d[n - 3]);
++  }
++
++  bool Empty() const { return m_at.empty(); }
++  const std::vector<std::pair<double, double>>& Points() const { return m_at; }
++
++  double operator()(double x) const
++  {
++    if (m_at.empty())
++      return x;
++    if (x <= m_at.front().first)
++      return m_at.front().second;
++    if (x >= m_at.back().first)
++      return m_at.back().second;
++    const size_t i = Before(x);
++    const double h = m_at[i + 1].first - m_at[i].first, t = (x - m_at[i].first) / h;
++    const double a = m_at[i].second, b = m_at[i + 1].second;
++    const double sa = m_slope[i] * h, sb = m_slope[i + 1] * h;
++    return a + t * (sa + t * (3.0 * (b - a) - 2.0 * sa - sb + t * (2.0 * (a - b) + sa + sb)));
++  }
++
++  //! Where a curve that never goes down has this value: the first place, held at its ends
++  double Where(double y) const
++  {
++    if (m_at.empty())
++      return y;
++    double low = m_at.front().first, high = m_at.back().first;
++    if (y <= m_at.front().second)
++      return low;
++    if (y >= m_at.back().second)
++    {
++      // (a curve that is flat at its end: where it gets there)
++      for (size_t i = m_at.size() - 1; i > 0 && m_at[i - 1].second >= m_at.back().second; --i)
++        high = m_at[i - 1].first;
++      return high;
++    }
++    for (int i = 0; i < 48; ++i)
++    {
++      const double middle = 0.5 * (low + high);
++      ((*this)(middle) < y ? low : high) = middle;
++    }
++    return 0.5 * (low + high);
++  }
++
++private:
++  size_t Before(double x) const
++  {
++    const auto after = std::ranges::upper_bound(m_at, x, {}, &std::pair<double, double>::first);
++    return static_cast<size_t>(after - m_at.begin()) - 1;
++  }
++
++  std::vector<std::pair<double, double>> m_at;
++  std::vector<double> m_slope;
++};
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/DisplayModel.cpp b/xbmc/windowing/gbm/measure/DisplayModel.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..90ae62d3b5a5a49b5531790b1b75ddbbc8730487
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/DisplayModel.cpp
+@@ -0,0 +1,563 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DisplayModel.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <optional>
++#include <utility>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++CTarget::CTarget(Transfer transfer, const Gamut& gamut, double white, const Vec& black)
++  : m_transfer(transfer), m_rgb(MatrixOf(gamut)), m_white(white), m_black(black)
++{
++  if (transfer == Transfer::PQ)
++    m_top = PqSignal(white);
++  if (transfer == Transfer::BT1886)
++  {
++    const double low = std::pow(std::clamp(black[1], 0.0, 0.5 * white), 1.0 / 2.4),
++        high = std::pow(white, 1.0 / 2.4);
++    m_a = std::pow(high - low, 2.4);
++    m_b = low / (high - low);
++  }
++}
++
++double CTarget::Share(double signal) const
++{
++  const double v = std::clamp(signal, 0.0, 1.0);
++  switch (m_transfer)
++  {
++    case Transfer::GAMMA_22:
++      return std::pow(v, 2.2);
++    case Transfer::PQ:
++      return std::min(PqLight(v) / m_white, 1.0);
++    case Transfer::BT1886:
++      if (m_b > 0.0)
++      {
++        const double black = m_a * std::pow(m_b, 2.4);
++        return (m_a * std::pow(v + m_b, 2.4) - black) / (m_white - black);
++      }
++      [[fallthrough]];
++    default:
++      return std::pow(v, 2.4);
++  }
++}
++
++Vec CTarget::Xyz(const Vec& signal) const
++{
++  const Vec light = m_rgb * Vec{Share(signal[0]), Share(signal[1]), Share(signal[2])};
++  // (its black is there in all that is dark, and gives way to the light)
++  return light * m_white + m_black * std::clamp(1.0 - light[1], 0.0, 1.0);
++}
++
++namespace
++{
++
++//! A symmetric positive matrix, by its lower triangle, as the product of one and its transpose.
++//! false: it is not one
++bool Cholesky(std::vector<double>& a, size_t n)
++{
++  for (size_t j = 0; j < n; ++j)
++  {
++    double* const row = &a[j * n];
++    for (size_t i = 0; i < j; ++i)
++    {
++      double sum = row[i];
++      const double* const other = &a[i * n];
++      for (size_t k = 0; k < i; ++k)
++        sum -= row[k] * other[k];
++      row[i] = sum / other[i];
++    }
++    double left = row[j];
++    for (size_t k = 0; k < j; ++k)
++      left -= row[k] * row[k];
++    if (!(left > 0.0))
++      return false;
++    row[j] = std::sqrt(left);
++  }
++  return true;
++}
++
++void SolveLower(const std::vector<double>& l, size_t n, double* x)
++{
++  for (size_t i = 0; i < n; ++i)
++  {
++    for (size_t k = 0; k < i; ++k)
++      x[i] -= l[i * n + k] * x[k];
++    x[i] /= l[i * n + i];
++  }
++}
++
++void SolveUpper(const std::vector<double>& l, size_t n, double* x)
++{
++  for (size_t i = n; i-- > 0;)
++  {
++    x[i] /= l[i * n + i];
++    for (size_t k = 0; k < i; ++k)
++      x[k] -= l[i * n + k] * x[i];
++  }
++}
++
++const double ROOT5 = std::sqrt(5.0);
++
++//! Matern's of 5/2, of a distance over its length
++double Kernel(double r)
++{
++  return (1.0 + ROOT5 * r + 5.0 / 3.0 * r * r) * std::exp(-ROOT5 * r);
++}
++
++//! The variance of the noise of a reading in ICtCp, and what no reading is nearer than (a tenth of
++//! a visible step)
++Vec ItpVariance(const Vec& xyz, const Noise& noise)
++{
++  const double by = noise.Of(xyz[1]) + 1e-9;
++  const Vec here = ItpOf(xyz);
++  Vec sum{1e-8, 1e-8, 1e-8};
++  for (size_t j = 0; j < 3; ++j)
++  {
++    Vec other = xyz;
++    other[j] += by;
++    const Vec d = ItpOf(other) - here;
++    for (size_t k = 0; k < 3; ++k)
++      sum[k] += d[k] * d[k];
++  }
++  return sum;
++}
++
++} // namespace
++
++double CDisplayModel::Even(double share, double reference)
++{
++  return PqSigned(share * reference);
++}
++
++double CDisplayModel::Share(double even, double reference)
++{
++  static const double zero = PqSignal(0.0);
++  return PqLight(even + zero) / reference;
++}
++
++size_t CDisplayModel::Features(const Base& base, const Vec& signal,
++                               std::array<double, FEATURES>& out)
++{
++  Vec h{};
++  for (size_t c = 0; c < 3; ++c)
++    h[c] = Share(base.curve[c](signal[c]), base.reference);
++  out = {h[0], h[1], h[2]};
++  if (!base.mixes)
++    return 3;
++  out[3] = h[0] * h[1];
++  out[4] = h[1] * h[2];
++  out[5] = h[0] * h[2];
++  out[6] = h[0] * h[1] * h[2];
++  out[7] = std::min(h[0], h[1]);
++  out[8] = std::min(h[1], h[2]);
++  out[9] = std::min(h[0], h[2]);
++  out[10] = std::min({h[0], h[1], h[2]});
++  return FEATURES;
++}
++
++Vec CDisplayModel::BaseXyz(const Base& base, const Vec& signal)
++{
++  std::array<double, FEATURES> f;
++  const size_t n = Features(base, signal, f);
++  Vec sum = base.black;
++  for (size_t i = 0; i < n; ++i)
++    sum = sum + base.light[i] * f[i];
++  return sum;
++}
++
++bool CDisplayModel::FitBase(const std::vector<Sample>& samples, const Noise& noise, double top,
++                            bool mixes, Base& out)
++{
++  out = Base{};
++  out.mixes = mixes;
++  size_t blacks = 0;
++  double most = 0.0;
++  for (const Sample& s : samples)
++  {
++    most = std::max(most, s.xyz[1]);
++    if (s.signal == Vec{})
++    {
++      out.black = out.black + s.xyz;
++      ++blacks;
++    }
++  }
++  if (blacks == 0 || !(most > 0.0))
++    return false;
++  out.black = out.black * (1.0 / static_cast<double>(blacks));
++  out.reference = most;
++
++  // each primary alone at its top, and with it how much light of each there is in any reading
++  std::array<Vec, 3> full{};
++  for (size_t c = 0; c < 3; ++c)
++  {
++    size_t fulls = 0;
++    for (const Sample& s : samples)
++      if (s.signal[(c + 1) % 3] == 0.0 && s.signal[(c + 2) % 3] == 0.0 && s.signal[c] >= top - 1e-9)
++      {
++        full[c] = full[c] + s.xyz - out.black;
++        ++fulls;
++      }
++    if (fulls == 0)
++      return false;
++    full[c] = full[c] * (1.0 / static_cast<double>(fulls));
++  }
++  const Mat mix = Columns(full[0], full[1], full[2]);
++  if (!(std::abs(Determinant(mix)) > 1e-6 * most * most * most))
++    return false;
++  const Mat unmix = Inverse(mix);
++
++  // The curve of each primary. The greys are many, and say its shape; the primary alone, at some
++  // lights, how far from that it is by itself (a display with a white pixel is far)
++  const auto points = [&](size_t c, bool alone)
++  {
++    std::vector<std::pair<double, double>> all{{0.0, 0.0}};
++    for (const Sample& s : samples)
++    {
++      const bool grey = s.signal[0] == s.signal[1] && s.signal[1] == s.signal[2];
++      const bool one = s.signal[(c + 1) % 3] == 0.0 && s.signal[(c + 2) % 3] == 0.0;
++      if (s.signal[c] > 0.0 && (alone ? one : grey))
++      {
++        const double share = alone ? Dot(s.xyz - out.black, full[c]) / Dot(full[c], full[c])
++            : (unmix * (s.xyz - out.black))[c];
++        all.emplace_back(s.signal[c], Even(std::clamp(share, 0.0, 2.0), out.reference));
++      }
++    }
++    std::ranges::sort(all);
++    // (noise in the dark, or a display that is flat at its end: it never goes down)
++    for (size_t i = 1; i < all.size(); ++i)
++      all[i].second = std::max(all[i].second, all[i - 1].second);
++    return all;
++  };
++  for (size_t c = 0; c < 3; ++c)
++  {
++    std::vector<std::pair<double, double>> own = points(c, true), shape = points(c, false);
++    if (own.size() < 4)
++      return false;
++    if (shape.size() >= 6)
++    {
++      const CCurve greys(shape);
++      for (auto& [at, value] : own)
++        value -= greys(at);
++      const CCurve apart(own);
++      std::vector<std::pair<double, double>> both;
++      for (const auto& [at, value] : shape)
++        both.emplace_back(at, value + apart(at));
++      if (shape.back().first < top - 1e-9)
++        both.emplace_back(top, greys(top) + apart(top));
++      for (size_t i = 1; i < both.size(); ++i)
++        both[i].second = std::max(both[i].second, both[i - 1].second);
++      own = std::move(both);
++    }
++    out.curve[c] = CCurve(own);
++  }
++
++  // the light of each feature: least squares, each reading by how well it is known, and the
++  // primaries more by what they gave alone than the mixes, which are nothing unless the readings
++  // say so
++  const size_t n = mixes ? FEATURES : 3;
++  std::vector<double> normal(n * n, 0.0);
++  std::vector<Vec> right(n);
++  for (const Sample& s : samples)
++  {
++    std::array<double, FEATURES> f;
++    Features(out, s.signal, f);
++    const double sd = std::hypot(noise.Of(s.xyz[1]), 0.004 * s.xyz[1], 1e-4 * most),
++        w = 1.0 / (sd * sd);
++    for (size_t i = 0; i < n; ++i)
++    {
++      for (size_t j = 0; j <= i; ++j)
++        normal[i * n + j] += w * f[i] * f[j];
++      right[i] = right[i] + (s.xyz - out.black) * (w * f[i]);
++    }
++  }
++  for (size_t i = 0; i < n; ++i)
++  {
++    const double doubt = i < 3 ? 10.0 * most : 0.3 * most;
++    normal[i * n + i] += 1.0 / (doubt * doubt);
++  }
++  if (!Cholesky(normal, n))
++    return false;
++  out.light.assign(n, {});
++  for (size_t k = 0; k < 3; ++k)
++  {
++    std::vector<double> x(n);
++    for (size_t i = 0; i < n; ++i)
++      x[i] = right[i][k];
++    SolveLower(normal, n, x.data());
++    SolveUpper(normal, n, x.data());
++    for (size_t i = 0; i < n; ++i)
++      out.light[i][k] = x[i];
++  }
++  return true;
++}
++
++double CDisplayModel::Learn(const std::vector<Sample>& samples, const Noise& noise)
++{
++  const size_t n = samples.size();
++  std::vector<Vec> left(n), variance(n);
++  Vec spread{};
++  for (size_t i = 0; i < n; ++i)
++  {
++    left[i] = ItpOf(samples[i].xyz) - ItpOf(BaseXyz(m_base, samples[i].signal));
++    // (the shades of black are of its base, which is made of them: a reading of it is no news)
++    variance[i] = ItpVariance(samples[i].xyz, noise);
++    for (size_t k = 0; k < 3; ++k)
++      spread[k] += left[i][k] * left[i][k] / static_cast<double>(n);
++  }
++  m_at.resize(n);
++  for (size_t i = 0; i < n; ++i)
++    m_at[i] = samples[i].signal;
++
++  // how smooth it is, and how much there is of it: what makes the readings the least surprising
++  double best = -std::numeric_limits<double>::infinity();
++  std::vector<double> shape(n * n), matrix(n * n);
++  Vec amount{};
++  const auto fill = [&](double length)
++  {
++    for (size_t i = 0; i < n; ++i)
++      for (size_t j = 0; j <= i; ++j)
++      {
++        const Vec d = m_at[i] - m_at[j];
++        shape[i * n + j] = Kernel(std::sqrt(Dot(d, d)) / length);
++      }
++  };
++  const auto factor = [&](size_t k, double by)
++  {
++    for (size_t i = 0; i < n; ++i)
++      for (size_t j = 0; j <= i; ++j)
++        matrix[i * n + j] = by * shape[i * n + j];
++    for (size_t i = 0; i < n; ++i)
++      matrix[i * n + i] += variance[i][k];
++    return Cholesky(matrix, n);
++  };
++  std::vector<double> x(n);
++  for (const double share : {0.15, 0.25, 0.4, 0.7, 1.2, 2.5})
++  {
++    const double length = share * m_top;
++    fill(length);
++    double all = 0.0;
++    Vec chosen{};
++    for (size_t k = 0; k < 3; ++k)
++    {
++      double top = -std::numeric_limits<double>::infinity();
++      for (const double times : {0.03, 0.2, 1.0, 5.0, 25.0})
++      {
++        const double by = times * spread[k] + 1e-10;
++        if (!factor(k, by))
++          continue;
++        for (size_t i = 0; i < n; ++i)
++          x[i] = left[i][k];
++        SolveLower(matrix, n, x.data());
++        double likely = 0.0;
++        for (size_t i = 0; i < n; ++i)
++          likely -= 0.5 * x[i] * x[i] + std::log(matrix[i * n + i]);
++        if (likely > top)
++        {
++          top = likely;
++          chosen[k] = by;
++        }
++      }
++      all += top;
++    }
++    if (all > best)
++    {
++      best = all;
++      m_length = length;
++      amount = chosen;
++    }
++  }
++  if (!std::isfinite(best))
++    return std::numeric_limits<double>::infinity();
++
++  fill(m_length);
++  m_weight.assign(n, {});
++  std::vector<Vec> guess(n);
++  for (size_t k = 0; k < 3; ++k)
++  {
++    if (!factor(k, amount[k]))
++      return std::numeric_limits<double>::infinity();
++    for (size_t i = 0; i < n; ++i)
++      x[i] = left[i][k];
++    SolveLower(matrix, n, x.data());
++    SolveUpper(matrix, n, x.data());
++    for (size_t i = 0; i < n; ++i)
++      m_weight[i][k] = x[i] * amount[k];
++    // each one guessed from the others (Rasmussen and Williams, 5.12)
++    std::vector<double> one(n);
++    for (size_t i = 0; i < n; ++i)
++    {
++      std::ranges::fill(one, 0.0);
++      one[i] = 1.0;
++      SolveLower(matrix, n, one.data());
++      double inverse = 0.0;
++      for (size_t j = i; j < n; ++j)
++        inverse += one[j] * one[j];
++      guess[i][k] = x[i] / inverse;
++    }
++  }
++  double sum = 0.0;
++  for (const Vec& g : guess)
++    sum += 720.0 * std::sqrt(Dot(g, g));
++  return sum / static_cast<double>(n);
++}
++
++bool CDisplayModel::Fit(const std::vector<Sample>& samples, const Noise& noise, double top)
++{
++  m_top = top;
++  std::optional<CDisplayModel> best;
++  for (const bool mixes : {false, true})
++  {
++    CDisplayModel one;
++    one.m_top = top;
++    if (!FitBase(samples, noise, top, mixes, one.m_base))
++      return false;
++    one.m_guess = one.Learn(samples, noise);
++    // (the plain one unless the other is clearly better)
++    if (std::isfinite(one.m_guess) && (!best || one.m_guess < 0.9 * best->m_guess))
++      best = std::move(one);
++  }
++  if (!best)
++    return false;
++  *this = std::move(*best);
++  return true;
++}
++
++Vec CDisplayModel::Itp(const Vec& signal, Mat* change) const
++{
++  const Vec base = ItpOf(BaseXyz(m_base, signal));
++  Vec sum = base;
++  if (change)
++  {
++    // (the base by a small step, towards the middle at the ends)
++    for (size_t c = 0; c < 3; ++c)
++    {
++      const double step = signal[c] > 0.5 * m_top ? -1e-4 : 1e-4;
++      Vec other = signal;
++      other[c] += step;
++      const Vec d = (ItpOf(BaseXyz(m_base, other)) - base) * (1.0 / step);
++      for (size_t k = 0; k < 3; ++k)
++        (*change)[k][c] = d[k];
++    }
++  }
++  const double by = 1.0 / m_length;
++  for (size_t i = 0; i < m_at.size(); ++i)
++  {
++    const Vec d = (signal - m_at[i]) * by;
++    const double r = ROOT5 * std::sqrt(Dot(d, d)), e = std::exp(-r);
++    sum = sum + m_weight[i] * ((1.0 + r + r * r / 3.0) * e);
++    if (change)
++    {
++      const double slope = -5.0 / 3.0 * (1.0 + r) * e * by;
++      for (size_t k = 0; k < 3; ++k)
++        for (size_t c = 0; c < 3; ++c)
++          (*change)[k][c] += m_weight[i][k] * slope * d[c];
++    }
++  }
++  return sum;
++}
++
++Vec CDisplayModel::Start(const Vec& xyz) const
++{
++  // as if its light were the sum of its three primaries
++  const Mat mix = Columns(m_base.light[0], m_base.light[1], m_base.light[2]);
++  const Vec light = Inverse(mix) * (xyz - m_base.black);
++  Vec at{};
++  for (size_t c = 0; c < 3; ++c)
++  {
++    const double share = std::isfinite(light[c]) ? std::clamp(light[c], 0.0, 1.0) : 0.5;
++    // (not from the very end of its curve, where it is flat and says nothing of which way to go)
++    at[c] = std::clamp(m_base.curve[c].Where(Even(share, m_base.reference)), 0.04 * m_top, m_top);
++  }
++  return at;
++}
++
++double CDisplayModel::Search(const Vec& itp, Vec& at) const
++{
++  Mat change{};
++  Vec away = Itp(at, &change) - itp;
++  double error = Dot(away, away), doubt = 1e-6;
++  for (int round = 0; round < 24 && error > 1e-14; ++round)
++  {
++    // downhill, and which of them cannot go further that way
++    Vec down{};
++    Mat normal{};
++    for (size_t a = 0; a < 3; ++a)
++    {
++      for (size_t k = 0; k < 3; ++k)
++        down[a] -= change[k][a] * away[k];
++      for (size_t b = 0; b < 3; ++b)
++        for (size_t k = 0; k < 3; ++k)
++          normal[a][b] += change[k][a] * change[k][b];
++    }
++    for (size_t a = 0; a < 3; ++a)
++      if ((at[a] <= 0.0 && down[a] < 0.0) || (at[a] >= m_top && down[a] > 0.0))
++      {
++        down[a] = 0.0;
++        for (size_t b = 0; b < 3; ++b)
++          normal[a][b] = normal[b][a] = 0.0;
++        normal[a][a] = 1.0;
++      }
++    if (Dot(down, down) < 1e-18)
++      break;
++    bool better = false;
++    double moved = 0.0;
++    for (int less = 0; less < 10 && !better; ++less, doubt = std::max(doubt * 8.0, 1e-6))
++    {
++      Mat m = normal;
++      for (size_t a = 0; a < 3; ++a)
++        m[a][a] += doubt * (normal[a][a] + 1e-4);
++      const Vec step = Inverse(m) * down;
++      if (!Finite(step))
++        continue;
++      Vec next{};
++      for (size_t a = 0; a < 3; ++a)
++        next[a] = std::clamp(at[a] + step[a], 0.0, m_top);
++      Mat then{};
++      const Vec gap = Itp(next, &then) - itp;
++      if (const double now = Dot(gap, gap); now < error)
++      {
++        moved = std::abs(next[0] - at[0]) + std::abs(next[1] - at[1]) + std::abs(next[2] - at[2]);
++        at = next;
++        away = gap;
++        change = then;
++        error = now;
++        better = true;
++        doubt = std::max(doubt * 0.02, 1e-9);
++      }
++    }
++    if (!better || moved < 1e-6)
++      break;
++  }
++  return error;
++}
++
++Vec CDisplayModel::SignalFor(const Vec& xyz, const Vec* near) const
++{
++  const Vec itp = ItpOf(xyz);
++  Vec best = Start(xyz);
++  const double error = Search(itp, best);
++  // (a colour that the display does not have may have more than one that is the nearest by its
++  // surroundings)
++  if (near && error > std::pow(0.5 / 720.0, 2))
++  {
++    Vec other = *near;
++    for (double& one : other)
++      one = std::clamp(one, 0.04 * m_top, m_top);
++    if (Search(itp, other) < 0.99 * error)
++      return other;
++  }
++  return best;
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/DisplayModel.h b/xbmc/windowing/gbm/measure/DisplayModel.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..85a9b1f7cdbae0479b862389b37d724c93895843
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/DisplayModel.h
+@@ -0,0 +1,139 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Colour.h"
++#include "Curve.h"
++
++#include <array>
++#include <functional>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: what a display was asked for and what it should show; and what one does show,
++ *        learnt from some readings.
++ */
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++//! How a signal is to become light
++enum class Transfer
++{
++  GAMMA_22,
++  GAMMA_24,
++  BT1886, //!< 2.4 with the black of the display, whose shadows stay open
++  PQ, //!< HDR10: cd/m2, up to what the display reaches
++};
++
++/*!
++ * \brief What each signal should be on the display: its gamut and its transfer, between its own
++ *        black and the most light that it gives in the right white
++ */
++class CTarget
++{
++public:
++  CTarget(Transfer transfer, const Gamut& gamut, double white, const Vec& black);
++
++  Vec Xyz(const Vec& signal) const;
++  //! The first signal of a grey that is as bright as its white (1 but in PQ)
++  double Top() const { return m_top; }
++  double White() const { return m_white; }
++  Transfer Kind() const { return m_transfer; }
++
++private:
++  double Share(double signal) const; //!< of its white's light
++
++  Transfer m_transfer;
++  Mat m_rgb;
++  double m_white;
++  Vec m_black;
++  double m_top{1.0};
++  double m_a{0.0}, m_b{0.0}; //!< BT.1886's
++};
++
++//! The standard deviation of a reading: of its X, Y and Z
++struct Noise
++{
++  double floor = 0.0; //!< cd/m2, in the dark
++  double share = 0.0; //!< of the light
++  double Of(double light) const { return std::hypot(floor, share * light); }
++};
++
++//! One reading: what went out and what came back
++struct Sample
++{
++  Vec signal{};
++  Vec xyz{};
++};
++
++/*!
++ * \brief A display, learnt from readings of some colours: what it shows for any other.
++ *
++ * First what every display does, whatever it is: light of three primaries, each by its own curve,
++ * over its black. A display with a white pixel, or one that gives a mix less light than its parts,
++ * is not a sum: a mix of two or three has light of its own (the products and the least of the three
++ * curves). What is left, some hundredths, is learnt as a smooth function of the signal (a Gaussian
++ * process with a Matern kernel of 5/2; Rasmussen and Williams, "Gaussian Processes for Machine
++ * Learning", 2006, chapters 2, 4 and 5), that knows how much noise each reading has, and does not
++ * learn it. Whether a display needs the second part is asked of the readings themselves: each one
++ * is guessed from all the others.
++ */
++class CDisplayModel
++{
++public:
++  /*!
++   * \param samples with black, and with each primary alone at three lights at least, top among them
++   * \param top the largest signal of any of them
++   * \return false: they do not say enough
++   */
++  bool Fit(const std::vector<Sample>& samples, const Noise& noise, double top);
++
++  //! What it shows, in ICtCp (ItpOf()); with how it changes with each signal
++  Vec Itp(const Vec& signal, Mat* change = nullptr) const;
++
++  /*!
++   * \brief The signal, each from 0 to top, whose light is the nearest to this one (in ICtCp)
++   * \param near that of a colour beside it: another place to look from, for one that the display
++   *             does not have
++   */
++  Vec SignalFor(const Vec& xyz, const Vec* near = nullptr) const;
++
++  //! How far each reading is from what the others say, on average (BT.2124)
++  double Guess() const { return m_guess; }
++
++private:
++  struct Base
++  {
++    std::array<CCurve, 3> curve;
++    std::vector<Vec> light; //!< XYZ of each of its features
++    Vec black{};
++    double reference{100.0}; //!< cd/m2 by which its curves are made even
++    bool mixes{false};
++  };
++  static constexpr size_t FEATURES = 11;
++  static bool FitBase(const std::vector<Sample>& samples, const Noise& noise, double top,
++                      bool mixes, Base& out);
++  static Vec BaseXyz(const Base& base, const Vec& signal);
++  static size_t Features(const Base& base, const Vec& signal, std::array<double, FEATURES>& out);
++  static double Even(double share, double reference);
++  static double Share(double even, double reference);
++  Vec Start(const Vec& xyz) const;
++  double Search(const Vec& itp, Vec& at) const;
++  double Learn(const std::vector<Sample>& samples, const Noise& noise);
++
++  Base m_base;
++  double m_top{1.0};
++  double m_length{1.0};
++  std::vector<Vec> m_at;
++  std::vector<Vec> m_weight;
++  double m_guess{0.0};
++};
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
