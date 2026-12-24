@@ -771,7 +771,7 @@ M29|s/^  \[ -x \/sysroot\/usr\/bin\/python3 \] \&\& \[ -f \/sysroot\/usr\/lib\/l
 M30|s/^    no) return 1 ;;$/    no) ;;/
 M31|s/^    hades_confirm rescue "\$BOOT_STEP"$/    hades_confirm shell "$BOOT_STEP"/
 M32|s/^HADES_KERNEL_LINE=".*"$/HADES_KERNEL_LINE="root=\/dev\/ram0 rdinit=\/init"/
-M34|s/^    proven) \[ -n "\$ok" \] || make=yes ;;$/    proven) ;;/
+M34|s/^    proven) \[ -n "\$ok" \] \&\& \[ -z "\$HADES_CRYPT_MOVED" \] || make=yes ;;$/    proven) ;;/
 M35|s/^  \[ -L "\${f%\/\*}" \] \&\& return 0$/  :/
 M36|s/^  \[ "\$LIVE" = yes \] \&\& make=""$/  :/
 M37|s/ lock=confidentiality writable="" / lock=integrity writable="" /
@@ -790,8 +790,8 @@ M49|s/of="\$f.new" bs=69632 count=1 conv=fsync/of="$f.new" bs=4096 count=1 conv=
 M50|s/^  \[ -n "\$ok" \] \&\& \[ -f "\$f" \] \&\& \[ ! -L "\$f" \] \&\& HADES_DRIVE_FILE=\$f$/  [ -f "$f" ] \&\& [ ! -L "$f" ] \&\& HADES_DRIVE_FILE=$f/
 M51|/^hades_hard_reset() {$/,/^}$/s/^  \[ "\$LIVE" = yes \] \&\& return 0$/  :/
 M52|/^hades_hard_reset() {$/,/^}$/s/^  \[ "\$HADES_FIRST_START" = yes \] \&\& return 0$/  :/
-M53|s/^  \[ "\$type" = ext4 \] \&\& \[ -e /  [ -e /
-M54|s/^  \[ "\$type" = ext4 \] \&\& \[ -e "\/sys\/class\/block\/\${part#\/dev\/}\/partition" \] || return 0$/  [ "$type" = ext4 ] || return 0/
+M53|s/^  \[ "\$type" = ext4 \] \&\& { \[ -e /  { [ -e /
+M54|s/^  \[ "\$type" = ext4 \] \&\& { \[ -e "\/sys\/class\/block\/\${part#\/dev\/}\/partition" \] || \[ "\$part" = \$HADES_CRYPT_DEV \]; } || return 0$/  [ "$type" = ext4 ] || return 0/
 M55|s/^      dd if=\/dev\/zero of="\$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null ||$/      true ||/
 M56|s/^      hades_drive_wipe "\$f" || why=/      true || why=/
 M57|s/^    for try in 1 2; do$/    for try in 1; do/

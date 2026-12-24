@@ -4,6 +4,7 @@
 # the case, a power cut at one of the commands that change the disk, and no waits. /lab.conf says the case:
 #   LAB_SB=yes         the kernel was started with Secure Boot (its word in /sys/kernel/security/hades/seal)
 #   LAB_PRESS=<mode>   who is at the computer (lab_press.c); nobody without it
+#   LAB_THEN_TYPES=yes the one who answers presses nothing more once the answer is taken (crypt_start_test.py)
 #   LAB_CUT=<n>        the power goes at the command n; LAB_CUT_HOW: before (nothing of it is done), half (a file half
 #                      written), and with "sync" also all that was written before is on the disk
 #   LAB_UPDATE=yes     the update in the folder was already proven one of the update channel, and the settings copied; placed:
@@ -25,11 +26,14 @@ hades-ask() {
   /usr/bin/hades-ask "$1" "$2" /dev/.lab-ask /dev/input /sys/class/input /proc
   LAB_RC=$?
   cat /dev/.lab-ask >/dev/console
+  # (who answered lets go of the keys: another one types from here on)
+  [ "$LAB_THEN_TYPES" != yes ] || : >/dev/.lab-ask
   echo "LAB ANSWER $LAB_RC" >/dev/console
   return $LAB_RC
 }
 case "$LAB_PRESS" in
   "") ;;
+  typist) lab_press typist /dev/tty1 & ;;
   once | always | wrong | again) lab_press $LAB_PRESS /dev/.lab-ask & ;;
   *) lab_press $LAB_PRESS & ;;
 esac

@@ -391,6 +391,20 @@
 #                (REGRESS_LE_IMAGE: its path without .kernel and .system) in QEMU with KVM: nothing else of the disk can be
 #                written, the space for films only when the seal names it, and the power cut at every write of it leaves a
 #                storage that e2fsck takes, whole, which the next start ends; its mutation must fail
+#   cryptstart   (3.0) a storage that a person encrypts, in the lab of systemstart (crypt_start_test.py): the init and
+#                hades-crypt of the tree with the real cryptsetup, device mapper and ext4, on a storage with data that is
+#                compared file by file: encrypted, opened by the TPM, by a PIN and by the recovery key, on this computer and
+#                on another, stopped half way, reset, and taken off again; a start that does not open it; a boot partition
+#                without room; and a system of before. The person types on an input device of that kernel. Each of its 31
+#                mutations (of hades-crypt and of the init) must fail a check. About 40 minutes with REGRESS_JOBS=4
+#   cryptcut     (3.0) the power cut while a storage with data is encrypted, while the encryption is taken off and while
+#                what opens it changes (crypt_cut_test.py): what was written and not flushed is there or not, whichever, the
+#                last write whole or torn, and one start in four that goes on with it is cut too. No file is lost, and one
+#                of the keys always opens it; each of its 6 mutations must lose something. REGRESS_CRYPT_CUTS says how many
+#                (default "encrypt:60 decrypt:60 keys:40 mutants", about an hour with REGRESS_JOBS=4; all of them, 300, 300
+#                and 200, with "encrypt decrypt keys mutants"). cryptstart and cryptcut need a build folder with cryptsetup, or
+#                REGRESS_CRYPT_FROM: the folders, with colons, of packages of cryptsetup, libdevmapper and json-c installed for
+#                the image (NOT-RUN without them)
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -405,7 +419,8 @@
 #                                                              fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed
 #                                                              powercut bootnext bootallow systemsmenu systemssettings grubpatches
 #                                                              protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks
-#                                                              installerdisk versionfile growstorage
+#                                                              installerdisk versionfile growstorage cryptstart cryptcut
+#                                                              cryptsettings cryptplaces
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -2226,7 +2241,8 @@ uml_of_recipe() {
   echo "$U"
 }
 LAB_TREE="packages/linux/package.mk packages/sysutils/busybox/scripts packages/sysutils/hades-verity packages/sysutils/hades-autorun
-  packages/sysutils/hades-secureboot/scripts projects/Generic/filesystem/usr/lib/libreelec/hades-confirm scripts/system-verity"
+  packages/sysutils/hades-secureboot/scripts packages/sysutils/hades-crypt projects/Generic/filesystem/usr/lib/libreelec/hades-confirm
+  projects/Generic/filesystem/usr/lib/libreelec/hades_screen.py scripts/system-verity"
 
 # (3.0) what a start does with a system that it can check, and with one that it cannot (system_start_test.py)
 stage_systemstart() {
@@ -2404,4 +2420,51 @@ stage_growstorage() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage" "$@"
+# (3.0) a storage that a person encrypts (crypt_start_test.py, crypt_cut_test.py): in the lab, with the real cryptsetup
+crypt_lab() {
+  local top
+  for top in "$REGRESS_LE_BUILD/image/system" $(echo "${REGRESS_CRYPT_FROM:-}" | tr : ' '); do
+    [ -e "$top/usr/sbin/cryptsetup" ] && return 0
+  done
+  return 1
+}
+
+stage_cryptstart() {
+  local L v m U T=$RG_W/le-cryptstart
+  rg_le_tree "$T" $LAB_TREE
+  if [ ! -d "${REGRESS_LE_BUILD:-}/image/system/usr" ] || ! U=$(uml_of_recipe "$T"); then
+    rg_item crypt-start FAILED "${U:-no system tree of an image in REGRESS_LE_BUILD}"; return 1
+  fi
+  crypt_lab || { rg_item crypt-start NOT-RUN "no cryptsetup in REGRESS_LE_BUILD, and no REGRESS_CRYPT_FROM"; return 0; }
+  L=$RG_W/logs/crypt-start.log
+  rg_log "$L" python3 -I -B "$HERE/crypt_start_test.py" "$T" "$REGRESS_LE_BUILD" "$U" "$RG_W/crypt-start"
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
+  rg_item crypt-start "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' $L) ok)"
+  for m in $(sed -n "s/^    ('\([PI][0-9]*\)', .*/\1/p" "$HERE/crypt_start_test.py"); do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item crypt-start.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item crypt-start.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/crypt-start" "$T"
+}
+
+stage_cryptcut() {
+  local L v m U T=$RG_W/le-cryptcut
+  rg_le_tree "$T" $LAB_TREE
+  if [ ! -d "${REGRESS_LE_BUILD:-}/image/system/usr" ] || ! U=$(uml_of_recipe "$T"); then
+    rg_item crypt-cut FAILED "${U:-no system tree of an image in REGRESS_LE_BUILD}"; return 1
+  fi
+  crypt_lab || { rg_item crypt-cut NOT-RUN "no cryptsetup in REGRESS_LE_BUILD, and no REGRESS_CRYPT_FROM"; return 0; }
+  L=$RG_W/logs/crypt-cut.log
+  rg_log "$L" python3 -I -B "$HERE/crypt_cut_test.py" "$T" "$REGRESS_LE_BUILD" "$U" "$RG_W/crypt-cut" ${REGRESS_CRYPT_CUTS:-encrypt:60 decrypt:60 keys:40 mutants}
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]*$' '^FAIL ')
+  rg_item crypt-cut "$(rg_say "$v")" "$(rg_rest "$v")"
+  case " ${REGRESS_CRYPT_CUTS:-mutants} " in *" mutants "*)
+    for m in $(sed -n "s/^    ('\(K[0-9]*\)', .*/\1/p" "$HERE/crypt_cut_test.py"); do
+      if grep -a -q "^ok   $m: " "$L"; then rg_item crypt-cut.mut.$m PASSED "$(grep -a -m1 "^ok   $m: " "$L" | cut -c6-155)"
+      else rg_item crypt-cut.mut.$m FAILED "$(grep -a -m1 "^FAIL $m: " "$L" || echo 'no line of it')"; fi
+    done ;;
+  esac
+  rg_rm "$RG_W/crypt-cut" "$T"
+}
+
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut" "$@"

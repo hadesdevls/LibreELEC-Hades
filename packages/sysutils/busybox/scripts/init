@@ -238,6 +238,7 @@ hades_screen_update_not() {
     damaged) n=34036 ;;
     unpack-room) n=34037 ;;
     incompatible) n=34038 ;;
+    encrypted) n=34845 ;;
     other) n=34039 ;;
   esac
   screen_new ring "$(screen_lang)"
@@ -1688,6 +1689,10 @@ force_fsck() {
 }
 
 check_disks() {
+  # Hades: an encrypted storage is checked once it is open (hades_crypt_open)
+  if [ -z "$HADES_CRYPT_PART" ] && hades_crypt_look "${disk%%,*}"; then
+    RUN_FSCK_DISKS=$(echo " $RUN_FSCK_DISKS " | sed "s# ${disk%%,*} # #")
+  fi
   if [ "$RUN_FSCK" = "yes" ] && [ -n "$RUN_FSCK_DISKS" ]; then
     progress "Checking disk(s): $RUN_FSCK_DISKS"
     echo "Checking disk(s): $RUN_FSCK_DISKS" >/dev/kmsg
@@ -2736,6 +2741,192 @@ cleanup_flash() {
   fi
 }
 
+# Hades: a storage that a person chose to encrypt (off as it comes). It is opened here, before it is
+# mounted, by hades-crypt of the system (packages/sysutils/hades-crypt, which says how and why), and so is a conversion
+# that a start before left half done gone on with, and what was asked for in the settings done. Where nobody chose it
+# none of this runs: the look is at the first four bytes of the storage, and at two names of the boot partition.
+#   HADES_CRYPT_PART    the partition of the storage once it is open: disk is its device from then on
+#   HADES_CRYPT_MOUNTS  a file with the lines that /proc/mounts would have with that partition, for what looks there for the
+#                       disks that are in use
+#   HADES_CRYPT_MOVED   what is in it is in other sectors of the disk than before: the secret of the drive is made anew
+#   HADES_CRYPT_RESULT  the results of a request, for the settings
+# and /dev/.hades_crypt, for the settings and the diagnostics, one line: "open tpm", "open pin", "open recovery" (how), "closed"
+# or "failed". /dev/.hades_crypt_about has for the settings what opens it each day, how many other computers keep a key of it
+# and whether a conversion is not at its end. Nothing of a key or of a PIN is ever in them, in the log or in the kernel line.
+HADES_CRYPT_PROG=/usr/lib/libreelec/hades-crypt
+HADES_CRYPT_DEV=/dev/mapper/hades-storage
+HADES_CRYPT_OUT=/tmp/hades-crypt.out
+HADES_CRYPT_REQ=/storage/.hades-requests/crypt
+HADES_CRYPT_PART="" HADES_CRYPT_MOUNTS="" HADES_CRYPT_MOVED="" HADES_CRYPT_RESULT="" HADES_CRYPT_TPM=""
+
+hades_crypt_say() {
+  echo "hades-crypt: $1" >/dev/kmsg 2>/dev/null
+}
+
+# Is the partition $1 a LUKS one? By its first four bytes, which the shell reads by itself
+hades_crypt_look() {
+  local m=""
+  case "$1" in /dev/*) ;; *) return 1 ;; esac
+  read -r -n 4 m 2>/dev/null <"$1"
+  [ "$m" = LUKS ]
+}
+
+# Whether the TPM may give a key of the storage in this start: only to a system that this init checked, or where it checks
+# none (without Secure Boot, or as a person allowed for every start). To one that was allowed at the computer for this start
+# it gives nothing until the next one, and it is closed before anything of that system runs: whoever has the computer in
+# their hands could allow a system of their own there, and the storage would be theirs. The recovery key is asked for.
+hades_crypt_tpm() {
+  [ -z "$HADES_CRYPT_TPM" ] || return 0
+  hades_tpm_gate open
+  case "$HADES_SYSTEM_IS" in
+    once | always)
+      hades-tpm close >/dev/null 2>&1 </dev/null
+      hades_tpm_gate close
+      HADES_CRYPT_TPM=no
+      hades_crypt_say "this system was allowed at the computer: the TPM gives it no key of the storage"
+      ;;
+    *) HADES_CRYPT_TPM=yes ;;
+  esac
+}
+
+# hades-crypt with these words. Its lines are in HADES_CRYPT_OUT; what it says is in the kernel log, and its results are kept
+hades_crypt_run() {
+  local m sec=/sys/kernel/security bound="" drawn="" rc line what=$1
+  hades_crypt_tpm
+  hades_system_up || return 5
+  for m in /flash /storage $sec; do
+    grep -q " $m " /proc/mounts && mount --bind $m /sysroot$m && bound="/sysroot$m $bound"
+  done
+  screen_can && [ -d "/sysroot$SCREEN_KIT" ] && [ -f /sysroot/usr/lib/libreelec/hades_screen.py ] && drawn=yes
+  hades_system /usr/bin/python3 -I $HADES_CRYPT_PROG "$@" --tpm $HADES_CRYPT_TPM --lang "$(hades_confirm_lang)" \
+    ${drawn:+--drawn yes} </dev/null >$HADES_CRYPT_OUT 2>&1
+  rc=$?
+  sync
+  for m in $bound; do
+    umount $m 2>/dev/null
+  done
+  hades_system_down
+  if grep -qx asked $HADES_CRYPT_OUT; then
+    clear
+    hades_screen_back
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      "log "*) hades_crypt_say "${line#log }" ;;
+      "result "*) HADES_CRYPT_RESULT="${HADES_CRYPT_RESULT:+$HADES_CRYPT_RESULT
+}${line#result }" ;;
+      "about "*) echo "${line#about }" >/dev/.hades_crypt_about ;;
+      moved) HADES_CRYPT_MOVED=yes ;;
+    esac
+  done <$HADES_CRYPT_OUT
+  # (4: nobody typed anything, or the power button. What is on the disks can be gone on with)
+  if [ $rc = 4 ]; then
+    sync
+    /usr/bin/busybox poweroff -f
+    while :; do /usr/bin/busybox sleep 60; done
+  fi
+  [ $rc -lt 6 ] && [ $rc != 2 ] || hades_crypt_say "$what: status $rc, $(grep -v '^log \|^result \|^device \|^opened ' $HADES_CRYPT_OUT | tail -n 1)"
+  return $rc
+}
+
+# The storage open, where it is encrypted or a conversion was left half done: disk is what is to be mounted then. One that
+# stays closed (as was chosen there, or where it cannot be opened) stops nothing: the start is one of Live from there on,
+# with a storage in the memory, and nothing of the one on the disk is changed.
+hades_crypt_open() {
+  local part=${HADES_CRYPT_PART:-${disk%%,*}} more="" dev="" rc
+  case "$disk" in *,*) more=,${disk#*,} ;; esac
+  case "$part" in
+    /dev/*) ;;
+    # (a start whose boot= is a device: hades_find_disks leaves disk= as it is written)
+    UUID=* | LABEL=*) part=$(hades_devs_with "${part//@UID@/$MACHINE_UID}" | head -n 1) ;;
+    *) return 0 ;;
+  esac
+  [ -n "$part" ] && [ -z "$OVERLAY" ] || return 0
+  # (hades-crypt.new alone: a cut in the first write of all, with nothing begun. The program takes it away)
+  [ -e /flash/hades-crypt ] || [ -e /flash/hades-crypt.2 ] || [ -e /flash/hades-crypt.new ] || hades_crypt_look "$part" || return 0
+  rm -f /dev/.hades_crypt /dev/.hades_crypt_about
+  if [ -f /sysroot$HADES_CRYPT_PROG ]; then
+    hades_crypt_run start "$part"
+    rc=$?
+    dev=$(sed -n 's/^device //p' $HADES_CRYPT_OUT | tail -n 1)
+    [ -n "$dev" ] || [ $rc != 0 ] || rc=5
+  else
+    # (another build, or a release before 3.0: a plain storage is mounted as always)
+    hades_crypt_look "$part" || return 0
+    rc=5
+    hades_crypt_say "the storage $part is encrypted, and this system cannot open it"
+  fi
+  HADES_CRYPT_PART="" HADES_CRYPT_MOUNTS=""
+  if [ $rc != 0 ]; then
+    [ $rc = 3 ] && echo closed >/dev/.hades_crypt || echo failed >/dev/.hades_crypt
+    hades_crypt_say "this start goes on without the storage $part, as one of Live: nothing in it was changed or deleted"
+    disk="" LIVE=yes
+  elif [ "$dev" = "$part" ]; then
+    # (it is not encrypted, or no longer)
+    disk=$part$more
+  else
+    disk=$dev$more HADES_CRYPT_PART=$part HADES_CRYPT_MOUNTS=/tmp/hades-crypt-mounts
+    printf '%s ext4 rw 0 0\n' "$part /storage" "$part /sysroot/storage" >$HADES_CRYPT_MOUNTS
+    echo "open $(sed -n 's/^opened //p' $HADES_CRYPT_OUT | tail -n 1)" >/dev/.hades_crypt
+  fi
+  rm -f $HADES_CRYPT_OUT
+  # (check_disks left it out where it was closed, and what a conversion ends with is checked too)
+  [ $rc != 0 ] || RUN_FSCK_DISKS=$dev check_disks
+  return 0
+}
+
+# Once it is mounted: as large as its partition again, where a conversion made it smaller
+hades_crypt_grow() {
+  [ -e /flash/hades-crypt ] || [ -e /flash/hades-crypt.2 ] || return 0
+  [ -n "$disk" ] && [ -f /sysroot$HADES_CRYPT_PROG ] || return 0
+  hades_crypt_run grow "${HADES_CRYPT_PART:-${disk%%,*}}" --mounted "${disk%%,*}"
+}
+
+# What was asked for in the settings (/storage/.hades-requests/crypt): encrypt the storage, take the encryption off, or
+# change what opens it. What it needs is typed at the computer, and until then nothing is changed. Not in the first start,
+# which only makes the storage, nor with a system that was allowed for this start alone: it waits for another one.
+hades_crypt_request() {
+  local r=$HADES_CRYPT_REQ copy=/run/hades-crypt-request do was=$disk
+  if [ "$LIVE" != yes ] && { [ -e "$r" ] || [ -L "$r" ]; } && [ "$HADES_INSTALLER" != yes ] &&
+     [ "$HADES_FIRST_START" != yes ] && [ -n "$disk" ] && [ -z "$OVERLAY" ] && [ -f /sysroot$HADES_CRYPT_PROG ] &&
+     [ "$HADES_SYSTEM_IS" != once ]; then
+    rm -f /storage/.hades-requests/result
+    do=""
+    hades_request_file "$r" && cp "$r" $copy && do=$(sed -n 's/^do //p' $copy | head -n 1)
+    rm -f "$r"
+    sync
+    case "$do" in
+      "") HADES_CRYPT_RESULT="crypt: not a request (taken as nothing)" ;;
+      encrypt | decrypt)
+        if umount /storage; then
+          hades_crypt_run do "${HADES_CRYPT_PART:-${disk%%,*}}" $copy
+          hades_crypt_open
+          hades_storage_mount || error "mount_storage" "the storage $was could not be mounted again"
+        else
+          HADES_CRYPT_RESULT="crypt: failed (the storage is in use)"
+        fi
+        ;;
+      *) hades_crypt_run do "${HADES_CRYPT_PART:-${disk%%,*}}" $copy ;;
+    esac
+    rm -f $copy
+  fi
+  # (what opened the storage was kept in the memory until here)
+  rm -rf /run/hades-crypt $HADES_CRYPT_OUT
+}
+
+# The storage mounted where the start wants it, from disk; in the memory where there is none
+hades_storage_mount() {
+  if [ -z "$disk" ]; then
+    # /storage should always be writable
+    mount -t tmpfs none /storage
+  elif hades_script_runs mount-storage.sh; then
+    . $HADES_SCRIPT
+  else
+    mount_part "$disk" "/storage" "rw,noatime"
+  fi
+  hades_crypt_grow
+}
+
 mount_storage() {
   progress "Mounting storage"
 
@@ -2746,6 +2937,8 @@ mount_storage() {
   fi
 
   wakeonlan
+
+  hades_crypt_open
 
   if [ -n "$disk" ]; then
     if [ -n "$OVERLAY" ]; then
@@ -2765,16 +2958,11 @@ mount_storage() {
       fi
     fi
 
-    if hades_script_runs mount-storage.sh; then
-      . $HADES_SCRIPT
-    else
-      mount_part "$disk" "/storage" "rw,noatime"
-    fi
+    hades_storage_mount
     # Hades: this is the start that it was for (hades_back)
     rm -f /storage/.hades-back 2>/dev/null
   else
-    # /storage should always be writable
-    mount -t tmpfs none /storage
+    hades_storage_mount
   fi
 }
 
@@ -2892,7 +3080,7 @@ hades_key_take() {
 # it. The key slot of Secure Boot is carried across as fs-resize carries it, and the file of the drive's secrets is
 # written over with zeros before, all its places (mke2fs does not clear the blocks that it does not use, and root would
 # read them in a later sealed start; where the slot or the file could not be written over, nothing is made again, and
-# the reset is told as not made): the drive gets a new secret before the seal (hades_drive_keep), and the other PCs
+# the reset is told as not made; an encrypted storage stays so, and opens as before): the drive gets a new secret before the seal (hades_drive_keep), and the other PCs
 # that start it ask for it, or give it one, at their next start. The internal disks are hidden again, as the
 # factory-reset did, once the system is up (hades_reset_hide). What came of it is in the kernel log, and a reset that
 # could not be made is told when Kodi starts (HADES_RESET_RESULT, with the results of the requests).
@@ -2907,7 +3095,7 @@ hades_hard_reset() {
   [ "$HADES_FIRST_START" = yes ] && return 0
   set -- $(awk -v s=/storage '$2 == s { print $1, $3; exit }' /proc/mounts)
   part=${1:-} type=${2:-}
-  [ "$type" = ext4 ] && [ -e "/sys/class/block/${part#/dev/}/partition" ] || return 0
+  [ "$type" = ext4 ] && { [ -e "/sys/class/block/${part#/dev/}/partition" ] || [ "$part" = $HADES_CRYPT_DEV ]; } || return 0
   rm -f "$m"
   hades_seal_say "a hard reset was asked for in the settings: the storage $part is made again"
   echo "Resetting to factory defaults: the storage is made again..."
@@ -3100,6 +3288,8 @@ hades_tpm_end() {
         said=$(hades-tpm close "$s" 2>/dev/null </dev/null)
         case "$said" in
           given*) echo "tpm ${1:-given}" ;;
+          # (closed before the storage was opened: hades_crypt_tpm)
+          "not given closed"*) [ "$HADES_CRYPT_TPM" = no ] && echo "tpm ${1:-given}" || echo "tpm $said" ;;
           "not given "*) echo "tpm $said" ;;
           *) echo drive ;;
         esac >/dev/.hades_key
@@ -3108,6 +3298,8 @@ hades_tpm_end() {
       key) echo drive >/dev/.hades_key ;;
     esac
   fi
+  # (and no key of an encrypted storage either: hades_crypt_tpm)
+  [ -z "$HADES_CRYPT_TPM" ] || hades-tpm close >/dev/null 2>&1 </dev/null
   hades_sb_key_drop
   hades_tpm_gate close
 }
@@ -4476,6 +4668,15 @@ check_update() {
     return 0
   fi
 
+  # Hades: nor is a system put in its place that could not open the storage (a release before 3.0, or another build)
+  if [ -n "$HADES_CRYPT_PART" ] && [ ! -f /update$HADES_CRYPT_PROG ]; then
+    echo "The storage is encrypted, and that system cannot open it. Take the encryption off first (System > Encryption of the storage)."
+    hades_update_result encrypted 0 "$(basename "$UPDATE_FILENAME") cannot open an encrypted storage"
+    do_cleanup
+    StartProgress countdown "Normal startup in 30s... " 30 "NOW"
+    return 0
+  fi
+
   # get sizes
   FLASH_FREE=$(df /flash/ | awk '/[0-9]%/{print $4}')
   FLASH_FREE=$(( $FLASH_FREE * 1024 ))
@@ -4904,7 +5105,7 @@ sys_path() {
 # the network).
 hades_disk_of() {
   local dev d
-  dev=$(awk -v m="$1" '$2 == m { d = $1 } END { print d }' /proc/mounts)
+  dev=$(awk -v m="$1" '$2 == m { d = $1 } END { print d }' /proc/mounts $HADES_CRYPT_MOUNTS)
   case "$dev" in
     /dev/*) ;;
     *) return 0 ;;
@@ -4966,7 +5167,7 @@ hades_hide_pass() {
   # never a controller that something is mounted from, whatever was told before; and when the controller of
   # something that is mounted cannot be told, no controller goes
   keep=$HADES_OWN_NVME
-  for dev in $(awk '$1 ~ /^\/dev\/nvme/ { print $1 }' /proc/mounts); do
+  for dev in $(awk '$1 ~ /^\/dev\/nvme/ { print $1 }' /proc/mounts $HADES_CRYPT_MOUNTS); do
     f=$(hades_nvme_functions_of "$(hades_disk_of_device "${dev#/dev/}")")
     [ -n "$f" ] || unsure="$unsure $dev"
     keep="$keep $f"
@@ -4993,7 +5194,7 @@ hades_hide_pass() {
     [ "$t" = 0 ] || [ "$t" = 20 ] || continue
     # and never one that something is mounted from, whatever was told above
     for b in "$c"/block/*; do
-      [ -e "$b" ] && grep -q "^/dev/${b##*/}[0-9]* " /proc/mounts && continue 2
+      [ -e "$b" ] && grep -q "^/dev/${b##*/}[0-9]* " /proc/mounts $HADES_CRYPT_MOUNTS && continue 2
     done
     if echo 1 2>/dev/null >"$c/delete"; then
       HADES_ATA_GONE=$((HADES_ATA_GONE + 1))
@@ -5152,7 +5353,7 @@ hades_chosen_own() {
 hades_chosen_pass() {
   local kind place dev act why rest keep d f unsure="" c q b reason
   keep=$HADES_CHOSEN_OWN_NVME
-  for d in $(awk '$1 ~ /^\/dev\/nvme/ { print $1 }' /proc/mounts); do
+  for d in $(awk '$1 ~ /^\/dev\/nvme/ { print $1 }' /proc/mounts $HADES_CRYPT_MOUNTS); do
     f=$(hades_nvme_functions_of "$(hades_disk_of_device "${d#/dev/}")")
     [ -n "$f" ] || unsure="$unsure $d"
     keep="$keep $f"
@@ -5215,7 +5416,7 @@ hades_chosen_pass() {
             ;;
         esac
         for b in "$c"/block/*; do
-          if [ -e "$b" ] && grep -q "^/dev/${b##*/}[0-9]* " /proc/mounts; then
+          if [ -e "$b" ] && grep -q "^/dev/${b##*/}[0-9]* " /proc/mounts $HADES_CRYPT_MOUNTS; then
             hades_chosen_stays "$kind" "$dev" "something is mounted from it"
             continue 2
           fi
@@ -5488,7 +5689,7 @@ hades_pci_of() {
 hades_usb_pass() {
   local c d f keep="" drv b
   # (the PCI functions of all that is mounted: /flash, /storage, the system)
-  for d in $(awk '$1 ~ /^\/dev\// { print $1 }' /proc/mounts); do
+  for d in $(awk '$1 ~ /^\/dev\// { print $1 }' /proc/mounts $HADES_CRYPT_MOUNTS); do
     keep="$keep $(hades_pci_of "${d#/dev/}" | tr '\n' ' ')"
   done
   for c in /sys/bus/pci/devices/*; do
@@ -5514,7 +5715,7 @@ hades_usb_pass() {
     [ -e "$c" ] || continue
     [ "$(cat "$c/type" 2>/dev/null)" = MMC ] || continue
     for b in "$c"/block/mmcblk*; do
-      [ -e "$b" ] && grep -qE "^/dev/${b##*/}(p[0-9]+)? " /proc/mounts && continue 2
+      [ -e "$b" ] && grep -qE "^/dev/${b##*/}(p[0-9]+)? " /proc/mounts $HADES_CRYPT_MOUNTS && continue 2
     done
     if echo "${c##*/}" 2>/dev/null >/sys/bus/mmc/drivers/mmcblk/unbind; then
       HADES_EMMC_GONE=$((HADES_EMMC_GONE + 1))
@@ -6499,7 +6700,7 @@ away"
   fi
   # (none of them is there now: GRUB shows no menu either, until one is, and what is written is for then)
   if [ $# -gt 0 ]; then
-    uuid=$(awk '$2 == "/sysroot/storage" { d = $1 } END { print d }' /proc/mounts)
+    uuid=$(awk '$2 == "/sysroot/storage" { d = $1 } END { print d }' /proc/mounts $HADES_CRYPT_MOUNTS)
     uuid=$(hades_system /usr/sbin/blkid -o value -s UUID "$uuid" 2>/dev/null)
     set -- on --storage "${uuid:-00000000-0000-0000-0000-000000000000}" --default "$start" --lang "$(screen_lang)" "$@"
     mark=$( { grep '^BUILD_ID=' /sysroot/etc/os-release 2>/dev/null; echo "$*"; } | md5sum | awk '{ print $1 }')
@@ -7248,7 +7449,7 @@ hades_drive_keep() {
   fi
   case "$HADES_DRIVE_HOW" in
     chosen | confirmed) make=yes ;;
-    proven) [ -n "$ok" ] || make=yes ;;
+    proven) [ -n "$ok" ] && [ -z "$HADES_CRYPT_MOVED" ] || make=yes ;;
   esac
   [ "$LIVE" = yes ] && make=""
   for try in 1 2; do
@@ -7508,6 +7709,8 @@ hades_seal_prepare() {
   hades_protection_say
   # (a hard reset that could not be made in this start: told when Kodi starts, with the results of the requests)
   [ -n "$HADES_RESET_RESULT" ] && hades_request_result "$HADES_RESET_RESULT"
+  # (and what came of encrypting the storage, or of the way back)
+  [ -z "$HADES_CRYPT_RESULT" ] || hades_request_result "$HADES_CRYPT_RESULT"
   if [ -z "$HADES_SEAL_SKIP" ] && [ -z "$HADES_REQ_RESTART" ]; then
     [ -e $f/lockdown ] || mount -t securityfs -o nosuid,nodev,noexec securityfs $f >/dev/null 2>&1
     [ -e $f/hades/seal ] || hades_stop "this kernel has no seal"
@@ -7541,6 +7744,8 @@ hades_seal_prepare() {
       if [ -n "$fp" ] && [ "$(hades_sb_key_said)" != "$fp" ] && echo "$fp" | hades_decision_keep $rec; then
         hades_sb_say "the key of this computer is in its slot: said on the boot partition (hades-sb-key)"
       fi
+    elif [ "$LIVE" = yes ] && { [ -e /sysroot/flash/hades-crypt ] || [ -e /sysroot/flash/hades-crypt.2 ]; }; then
+      hades_sb_say "the slot of the key of this computer cannot be looked at: it is in the storage, which is encrypted and closed"
     elif [ -n "$fp" ] && { said=$(hades_sb_key_said); [ "$said" = "$fp" ] || [ "$said" = damaged ]; }; then
       if hades_confirm nokey; then
         # (in Live the storage may only not have been found: the boot partition keeps saying it)
@@ -7764,6 +7969,7 @@ for BOOT_STEP in \
     hades_system_keep \
     hades_first_start \
     hades_hard_reset \
+    hades_crypt_request \
     hades_key_take \
     hades_diag_early_log \
     hades_secureboot_start \
@@ -7785,6 +7991,7 @@ BOOT_STEP=final
 
 # log if booting from usb / removable storage
 STORAGE=$(grep " /sysroot/storage " /proc/mounts | awk '{print $1}' | awk -F '/' '{print $3}')
+[ -z "$HADES_CRYPT_PART" ] || STORAGE=${HADES_CRYPT_PART#/dev/}
 FLASH=$(grep " /sysroot/flash " /proc/mounts | awk '{print $1}' | awk -F '/' '{print $3}')
 for i in $STORAGE $FLASH ; do
   if [ -n "$i" ]; then

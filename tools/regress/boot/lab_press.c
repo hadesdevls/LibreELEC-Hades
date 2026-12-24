@@ -13,6 +13,8 @@
  *   wrong FILE   the first one with its first arrow changed: a wrong code, again and again
  *   again FILE   as once, by a keyboard that is unplugged once the question is there, and plugged in again: the kernel
  *                gives it the name of before
+ *   typist TTY   a USB keyboard on which the program that runs the computer types: each character that comes by that
+ *                terminal is a key (0 to 9; u d l r the arrows; E Enter, B Esc, x Backspace, and P Power)
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -92,6 +94,22 @@ static int arrows(const char *file, int which, int *code)
 	return (which == 1 || lines == 2) && n == 6;
 }
 
+static void typist(const char *tty)
+{
+	static const char WHICH[] = "1234567890udlrEBxP";
+	static const int CODE[] = { KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0, KEY_UP, KEY_DOWN, KEY_LEFT,
+				    KEY_RIGHT, KEY_ENTER, KEY_ESC, KEY_BACKSPACE, KEY_POWER };
+	FILE *f = fopen(tty, "r");
+	const char *at;
+	int c;
+
+	while (f && (c = fgetc(f)) != EOF)
+		if (c != '\n' && (at = strchr(WHICH, c)))
+			key(CODE[at - WHICH]);
+	perror("lab_press: the terminal");
+	pause();
+}
+
 int main(int argc, char **argv)
 {
 	static const int KEY[4] = { KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN };
@@ -114,6 +132,8 @@ int main(int argc, char **argv)
 		event(EV_SYN, SYN_REPORT, 0);
 		pause();
 	}
+	if (!strcmp(what, "typist") && argc > 2)
+		typist(argv[2]);
 	for (;;) {
 		usleep(200000);
 		if (power) {

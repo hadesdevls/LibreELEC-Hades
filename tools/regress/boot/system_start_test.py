@@ -402,13 +402,17 @@ def main(w, only, groups, all_mutants):
 
     def mutant(m):
         name, where_, group, words, text, other_text = m
-        source = w.init if where_ == I else get(os.path.join(w.lab.tree, SOURCE[where_])).decode()
+        sources = {**SOURCE, **getattr(w, 'SOURCE', {})}
+        source = w.init if where_ == I else get(os.path.join(w.lab.tree, sources[where_])).decode()
         if source.count(text) != 1:
             return f'MUTATION {name} not caught: its text is {source.count(text)} times in {where_}'
         source = source.replace(text, other_text)
         try:
             if where_ == I:
                 g = Group(w, group, init=source)
+            elif where_ not in SOURCE:
+                # (a program of the system: the test makes one with it)
+                g = Group(w.with_program(name, source), group, init=w.init)
             else:
                 flags = ('-Wno-error', '-w')
                 g = Group(w, group, programs={where_: w.lab.compile(None, f'{where_}-{name}', *flags, text=source)})

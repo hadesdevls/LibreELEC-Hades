@@ -88,7 +88,7 @@ post_makeinstall_target() {
 
   rm -rf ${INSTALL}/usr/sbin/badblocks
   rm -rf ${INSTALL}/usr/sbin/blkid
-  rm -rf ${INSTALL}/usr/sbin/dumpe2fs
+  # Hades: dumpe2fs stays, with which hades-crypt sees which blocks are free (packages/sysutils/hades-crypt)
   rm -rf ${INSTALL}/usr/sbin/e2freefrag
   rm -rf ${INSTALL}/usr/sbin/e2mmpstatus
   rm -rf ${INSTALL}/usr/sbin/e2undo

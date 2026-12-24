@@ -130,6 +130,14 @@ class Lab:
             *flags, '-o', self.path(name), src)
         return self.path(name)
 
+    def recorder(self):
+        """lab_record.c, compiled once"""
+        path = self.path('lab_record.so')
+        if not os.path.exists(path):
+            run('gcc', '-O1', '-Wall', '-shared', '-fPIC', '-o', path + '.new', os.path.join(HERE, 'lab_record.c'), '-ldl')
+            os.replace(path + '.new', path)
+        return path
+
     def tool(self, name):
         return next(p for p in (os.path.join(self.toolchain, d, name) for d in ('bin', 'sbin')) if os.path.exists(p))
 
@@ -144,9 +152,24 @@ class Lab:
                     todo.append(os.path.join(lib, name))
         return seen
 
-    def make_system(self, name, words, files=(), python=False):
+    def crypt_programs(self):
+        """What hades-crypt runs: [(path in the system, file)], from the system of the build folder; or, where that one is older
+        than they are, from the folders of REGRESS_CRYPT_FROM, each like a system (or a file). None where one is missing"""
+        out = []
+        for name in ('usr/sbin/cryptsetup', 'usr/sbin/dmsetup', 'usr/sbin/dumpe2fs', 'usr/sbin/resize2fs', 'usr/sbin/e2fsck', 'usr/sbin/mke2fs',
+                     'usr/lib/libcryptsetup.so.12', 'usr/lib/libdevmapper.so.1.02', 'usr/lib/libjson-c.so.5'):
+            for top in (self.system, *filter(None, os.environ.get('REGRESS_CRYPT_FROM', '').split(':'))):
+                path = top if os.path.basename(top) == os.path.basename(name) else os.path.join(top, name)
+                if os.path.exists(path):
+                    out.append((name, os.path.realpath(path)))
+                    break
+            else:
+                return None
+        return out
+
+    def make_system(self, name, words, files=(), python=False, crypt=()):
         """A folder with a small system: the programs of the build folder that the init runs, and a first program that says
-        which release started and what the init left."""
+        which release started and what the init left. crypt: crypt_programs, for a storage that is encrypted."""
         top = self.path(name)
         usr, src = os.path.join(top, 'usr'), os.path.join(self.system, 'usr')
         for d in ('dev', 'proc', 'sys', 'run', 'tmp', 'storage', 'flash', 'etc', 'var', 'usr/bin', 'usr/sbin', 'usr/lib/systemd'):
@@ -189,6 +212,16 @@ class Lab:
             font = os.path.join(src, 'share/hades/confirm')
             if os.path.isdir(font):
                 shutil.copytree(font, os.path.join(usr, 'share/hades/confirm'))
+        for path, source in crypt:
+            os.makedirs(os.path.dirname(os.path.join(top, path)), exist_ok=True)
+            shutil.copy2(source, os.path.join(top, path))
+            need.append(source)
+        if crypt:
+            for a in 'mount', 'umount':   # (the busybox of the system has none: util-linux has them in the image)
+                os.unlink(os.path.join(usr, 'bin', a))
+                os.symlink('busybox.lab', os.path.join(usr, 'bin', a))
+            for f in ('packages/sysutils/hades-crypt/scripts/hades-crypt', 'projects/Generic/filesystem/usr/lib/libreelec/hades_screen.py'):
+                put(os.path.join(usr, 'lib/libreelec', os.path.basename(f)), get(os.path.join(self.tree, f)), 0o755)
         for lib in self.closure(need):
             shutil.copy2(os.path.join(src, 'lib', lib), os.path.join(usr, 'lib', lib))
         put(os.path.join(top, 'etc/os-release'), 'NAME="LibreELEC"\nPRETTY_NAME="%s"\nLIBREELEC_ARCH="Generic.x86_64"\nDISTRO_ARCH="Generic.x86_64"\n' % words)
@@ -243,7 +276,7 @@ class Lab:
         for top in ('usr', 'splash', 'etc'):
             c.add(top, 0o040755)
             c.tree(os.path.join(base, top), top + '/')
-        for link, to in (('bin', 'usr/bin'), ('sbin', 'usr/bin'), ('lib', 'usr/lib'), ('lib64', 'usr/lib')):
+        for link, to in (('bin', 'usr/bin'), ('sbin', 'usr/sbin'), ('lib', 'usr/lib'), ('lib64', 'usr/lib')):
             c.add(link, 0o120777, to.encode())
         # (the functions of the tree for its init; those of the build folder, 2.0.1, for the init of then)
         functions = get(os.path.join(self.tree, FUNCTIONS) if verity else os.path.join(base, 'functions')).replace(b'@DISTRONAME@', b'LibreELEC')
@@ -302,10 +335,12 @@ class Release:
 
 
 class Pc:
-    def __init__(self, lab, name, release, sb=False, releases=(), flash=(), storage=(), size=96, fsck=False):
-        # (fsck: the disks are checked at each start, as in an image; without it a start takes three seconds less)
+    def __init__(self, lab, name, release, sb=False, releases=(), flash=(), storage=(), size=96, fsck=False, room=192, tree=None):
+        # (fsck: the disks are checked at each start, as in an image; without it a start takes three seconds less. size: MiB of
+        # the boot partition; the storage has room more, and what is in the folder tree)
         self.line = 'boot=/dev/ubda disk=/dev/ubdb quiet' + ('' if fsck else ' nofsck')
         self.lab, self.sb, self.dir = lab, sb, lab.path('pc-' + name)
+        self.mem = 640
         self.releases = {r.hash: r for r in (release, *releases)}
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
@@ -328,10 +363,12 @@ class Pc:
             os.makedirs(os.path.join(top, d))
         if sb:
             put(os.path.join(top, '.hades-secureboot/key'), get(lab.path('pc.slot')), 0o600)
+        if tree:
+            shutil.copytree(tree, top, symlinks=True, dirs_exist_ok=True)
         for n, data in dict(storage).items():
             put(os.path.join(top, n), data)
         with open(self.disk, 'wb') as f:
-            f.truncate(size + 192 << 20)
+            f.truncate(size + room << 20)
         run('mke2fs', '-q', '-t', 'ext4', '-O', '^metadata_csum_seed,^orphan_file', '-E', 'root_owner=0:0', '-d', top, self.disk)
         # (all of it is root's, whoever runs the test)
         names = [os.path.relpath(os.path.join(d, n), top) for d, ds, fs in os.walk(top) for n in ds + fs]
@@ -425,7 +462,10 @@ class Pc:
         r = self.releases.get(self.lab.hash(k)) if k else None
         return (r.name if r else None), by_system.get(sha(s or b''))
 
-    def start(self, press='', cut=0, how='before', words='', timeout=180, steps=False, secureboot=None, efi='good', ask=3, extra=(), who='pc'):
+    def start(self, press='', cut=0, how='before', words='', timeout=180, steps=False, secureboot=None, efi='good', ask=3, extra=(), who='pc',
+              types=(), record=None):
+        """types: what a person types, [(an expression of what the console shows, the keys of lab_press.c)], each time that it
+        is shown (or a list of them, one for each time, and the last one from then on), with press='typist'. record: a file for all that is written to the two disks, in order (lab_record.c)"""
         self.asked, self.state, self.log = [], '', ''
         sb = self.sb if secureboot is None else secureboot
         kernel = self.read('KERNEL')
@@ -450,15 +490,27 @@ class Pc:
         out = os.path.join(self.dir, 'console')
         with open(out, 'wb') as f:
             p = subprocess.Popen(
-                [os.path.join(self.lab.uml, 'linux-' + release.uml), 'mem=640M', f'initrd={initrd}', f'ubda={self.flash}', f'ubdb={self.disk}',
-                 'con=null', 'con0=null,fd:1', 'quiet'],
-                env=dict(ENV, HOME=self.dir, TMPDIR='/dev/shm' if os.path.isdir('/dev/shm') else self.dir), stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, cwd=self.dir)
+                [os.path.join(self.lab.uml, 'linux-' + release.uml), 'mem=%dM' % self.mem, f'initrd={initrd}', f'ubda={self.flash}', f'ubdb={self.disk}',
+                 'con=null', 'con0=null,fd:1', *(['con1=fd:0,null'] if types else []), 'quiet'],
+                env=dict(ENV, HOME=self.dir, TMPDIR='/dev/shm' if os.path.isdir('/dev/shm') else self.dir, **(
+                    {'LD_PRELOAD': self.lab.recorder(), 'LAB_TARGETS': f'{self.flash}:{self.disk}', 'LAB_LOG': record} if record else {})),
+                stdin=subprocess.PIPE if types else subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, cwd=self.dir)
+        seen, self.typed = 0, []
         try:
             for _ in range(timeout * 20):
                 try:
                     p.wait(0.05)
                     break
                 except subprocess.TimeoutExpired:
+                    if types:
+                        text = re.sub(rb'\x1b\[[0-9;?]*[A-Za-z]', lambda m: b' ' * len(m[0]), get(out))
+                        found = [(m.start(), m.end(), i) for i, (w, _) in enumerate(types) for m in [re.compile(w.encode()).search(text, seen)] if m]
+                        if found:
+                            _, seen, i = min(found)
+                            self.typed.append(i)
+                            keys = types[i][1] if isinstance(types[i][1], list) else [types[i][1]]
+                            p.stdin.write(keys[min(self.typed.count(i), len(keys)) - 1].encode() + b'\n')
+                            p.stdin.flush()
                     if re.search(rb'LAB (CUT|STARTED) [^\r\n]*[\r\n]', get(out)):
                         break
             else:

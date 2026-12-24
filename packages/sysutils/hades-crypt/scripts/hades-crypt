@@ -1,0 +1,1828 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+
+"""Hades: a storage that a person chose to encrypt (System > Encryption of the storage; off as it comes). The init runs this
+program, of the system that it checked, before anything mounts the storage: it opens it, and it encrypts one that has data,
+or takes the encryption off, without losing what is in it wherever the power goes.
+
+The format is LUKS2, as cryptsetup makes it and as any Linux opens it: AES-XTS with 512 bits of key, sectors of 4096, the
+data from 16 MiB on. No cryptography of our own. The header has the UUID that the ext4 had, so the boot menus find the
+storage as before. Its key slots, and the tokens that say what each one is:
+  hades-recovery  the recovery key: 48 digits in eight groups of six, each a multiple of 11 (16 bits of it each, 128 in
+                  all). It is shown once in the settings, and typed here before anything is encrypted: until then
+                  nothing changes. The passphrase is the 48 digits, without anything between them
+  hades-tpm       one for each computer that opens it by itself: 32 random bytes, which only the TPM of that computer gives
+                  (hades-tpm says when)
+  hades-pin       a PIN of 10 digits or more, typed at every start (Argon2id, with as much memory as the computer has for it).
+                  Where the computer has a TPM 2.0, the passphrase is 32 random bytes that the TPM keeps in that same way and
+                  the PIN after them: the drive alone is not enough to try PINs, however long. Without one, the PIN alone.
+                  The TPM counts nothing: its count of failed tries is of the whole computer, Windows too. What makes trying
+                  PINs here long is a wait that grows with each wrong one, and nothing is ever erased
+
+How a storage that has data is encrypted, and how the encryption is taken off (the state is in the boot partition, in two
+copies: hades-crypt):
+  1. room    the ext4 is made smaller, about as large as what it holds, so that only that has to be converted
+  2. first   the first writes of cryptsetup, which put the header where the ext4 begins (or take the first piece out of its
+             place)
+  3. convert cryptsetup reencrypt, which goes on from any point by itself
+  4. last    encrypting: what opens it each day (keys), and what is left of before in the rest of the partition is erased.
+             Taking it off: the first 4096 bytes
+  5. grow    the ext4 is made as large as it can be again, while it is mounted
+Steps 1 and 2 write where the ext4 has things, and neither resize2fs nor cryptsetup can be cut there. So they do not write to
+the disk: they write to a copy on write in the memory (dm-snapshot). Of the blocks that they changed, those that were free
+go to the disk, where nothing reads them yet; the others go to a list in the boot partition, with its SHA-256, which is
+read back. Only then is the list said to be there, and copied to its places; after a cut it is copied again, all of it.
+While it is, the first block of the partition says that it is LUKS and nothing else does, so that no check of file
+systems, of this system or of another, touches an ext4 that is half written; the first block goes last. In the way back
+the first block is kept in another place until everything else is done, for the same reason.
+
+usage (by the init, in the system, with its /dev, /proc, /sys, /run and /flash, and /storage where it is mounted):
+  hades-crypt start DEV --tpm yes|no [--lang LANG] [--drawn yes]
+        goes on with what a start before left half done, and opens the storage. --tpm no: the TPM is not asked (this system is
+        not one that the init checked). Prints "device PATH" where it is to be mounted from
+  hades-crypt do DEV REQUEST --tpm yes|no [--lang LANG] [--drawn yes]
+        what was asked for in the settings (a file of lines "word value": request_of), with the storage not mounted: what has
+        to be typed is asked for first, and only then is anything changed. "start" comes after it
+  hades-crypt grow DEV --mounted PATH     the ext4 of the mounted storage as large as its device
+Lines for the init, on the standard output: "device PATH"; "opened HOW" (tpm, pin, recovery); "result crypt: WORDS" and
+"about JSON" (for the settings, nothing of the keys); "log WORDS"; "moved" (what is in the storage is in other sectors of the
+disk than before); "asked" (it wrote on the screen).
+Exit status: 0 done; 1 not done, and nothing changed; 3 the person left the storage closed; 4 the computer is to be
+turned off (nobody typed anything); 5 the storage cannot be opened, or cannot be gone on with (the last log says why).
+What is typed is in no file of a disk (between "do" and "start" of one start, in one of /run, which the init takes
+away), nor in what this prints, nor is how long it is."""
+
+import bisect
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import termios
+import textwrap
+import time
+
+HERE = '/usr/lib/libreelec'
+FLASH = '/flash'
+WORK = '/run/hades-crypt'
+STATE = 'hades-crypt'            # the state of a conversion, and that there is an encrypted storage (two copies)
+LIST = FLASH + '/hades-crypt.list'      # what is to be written over blocks in use
+OUTSIDE = FLASH + '/hades-crypt.out'    # the header of LUKS2 while the encryption is taken off
+HEADER = FLASH + '/hades-crypt.header'  # a copy of the header, for a drive whose first MiB fail
+ASKED = WORK + '/asked'           # a request of the settings was done in this start
+LATER = WORK + '/later'           # the person asked to go on with the start: the rest of a conversion is for the next one
+KEY = WORK + '/key'               # what opened it, for the next program of the same start
+BOARD = '/sys/class/dmi/id/'
+NAME = 'hades-storage'
+MAPPED = '/dev/mapper/' + NAME
+BLOCK, MIB = 4096, 1 << 20
+DATA = 16 * MIB                  # where the data begins
+SPARE = 32 * MIB                 # what the first writes need after the ext4: a piece of 16 MiB, and the offset
+NO_ROOM = f'there have to be {SPARE // MIB + 2} MiB free in the storage'
+MOVED = 8 * MIB                  # the piece that the way back moves out of the way at first
+BACK_ROOM = 48 * MIB             # what it needs in the boot partition: its header (16), that piece in the list, and what stays free
+SECOND = 64 << 10               # where the second header is (--luks2-metadata-size)
+LIST_LINE = b'hades-crypt-list 1\n'
+MAGIC = b'LUKS\xba\xbe'
+CIPHER = ['--type', 'luks2', '--cipher', 'aes-xts-plain64', '--key-size', '512', '--sector-size', '4096', '--hash', 'sha256',
+          '--luks2-metadata-size', '64k', '--luks2-keyslots-size', '3968k']
+# (the recovery key and what a TPM keeps have 128 random bits or more: a slow function adds nothing to them)
+FAST = ['--pbkdf', 'pbkdf2', '--pbkdf-force-iterations', '1000']
+SLOW = ['--pbkdf', 'argon2id', '--iter-time', '2000']
+PIN_MIN, PIN_MAX = 10, 32
+PIN_TRIES = 5
+GROUPS, GROUP = 8, 6
+SLOTS = 14                       # how many keys at most: the header has room for one more, while one is changed
+WAIT_OPEN, WAIT_ASK = 600, 300   # seconds without a key, and the computer is turned off; or nothing changes
+
+# the texts of the settings add-on that the screens here use, in English (en_gb/strings.po has the same)
+TEXTS = {
+    34810: 'Encrypt the storage',
+    34811: 'Type the recovery key that you wrote down. The encryption starts only then: until it is right, nothing changes.',
+    34812: 'The storage is encrypted',
+    34813: 'Type its recovery key to open it on this computer.',
+    34814: 'This computer opened it by itself before. Something that its TPM looks at has changed since (an update of its '
+           'firmware or of its lists, another Secure Boot key, another board), so the recovery key is asked for once.',
+    34815: 'Type the PIN of the storage.',
+    34816: 'Type the digits, or choose each one with up and down and go on with right. OK at the end.',
+    34817: 'That group is not as you wrote it down. Type it again.',
+    34818: 'That is not the recovery key of this storage.',
+    34819: 'That is not the PIN.',
+    34820: 'Back or Esc: start without your settings and files. Nothing is lost, and the next start asks again.',
+    34821: 'If nobody types anything in %d seconds, the computer turns off.',
+    34822: 'If nobody types anything in %d seconds, nothing changes.',
+    34823: 'Encrypting the storage',
+    34824: 'Taking the encryption off the storage',
+    34825: 'If the power goes, or you turn the computer off, it goes on from there.',
+    34826: 'OK or Enter: use LibreELEC Hades now. The rest is done in the next starts.',
+    34827: 'Making room',
+    34828: 'Converting',
+    34829: 'Cleaning up',
+    34831: 'Open it by itself on this computer from now on?',
+    34841: 'Open it on this computer with a PIN from now on?',
+    34832: 'OK or Enter: yes. Back or Esc: no, it asks at every start.',
+    34833: 'Choose a PIN of 10 digits or more, which nobody can guess.',
+    34834: 'Type the PIN again.',
+    34835: 'They are not the same. Choose the PIN again.',
+    34836: 'New recovery key',
+    34837: 'Type the new recovery key that you wrote down. The one of before opens the storage until then, and no longer after.',
+    34838: 'It asks for the recovery key because the encryption was cut short before this computer could keep it.',
+    34839: 'That PIN is one of the first that anybody tries. Choose another.',
+    34840: 'The next try is in %d seconds.',
+    34842: 'The storage could not be opened',
+    34844: 'Nothing in it was changed or deleted. This start goes on without your settings and files, and the next one tries '
+           'again. What happened is in the diagnostics.',
+    34843: 'OK or Enter: go on.',
+}
+
+
+class Failed(Exception):
+    """It could not be done, and what is on the disk is as it was, or can be gone on with."""
+
+
+def log(words):
+    print('log ' + words, flush=True)
+
+
+# ---- the programs of the system
+
+def run(*args, keys=(), inp=None, may=(0,), **more):
+    """A program. keys: secrets that it reads as files, each where args has {0}, {1}...; they are in no file system."""
+    fds = []
+    try:
+        for k in keys:
+            fd = os.memfd_create('k', 0)
+            os.write(fd, k)
+            fds.append(fd)
+        args = [str(a).format(*(f'/proc/self/fd/{fd}' for fd in fds)) if fds and '{' in str(a) else str(a) for a in args]
+        out = subprocess.run(args, input=inp, stdin=subprocess.DEVNULL if inp is None else None, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, pass_fds=fds, check=False, env=ENV, **more)
+    except OSError as e:
+        raise Failed(f'{os.path.basename(args[0])}: {e.strerror}') from e
+    finally:
+        for fd in fds:
+            os.close(fd)
+    if may is not None and out.returncode not in may:
+        said = ' '.join((out.stderr or out.stdout).decode('utf-8', 'replace').strip().split('\n')[-3:])
+        raise Failed(f'{os.path.basename(args[0])}: {said[:300] or "status %d" % out.returncode}')
+    return out
+
+
+ENV = {'PATH': '/usr/bin:/usr/sbin', 'LC_ALL': 'C', 'HOME': '/'}
+
+
+def cryptsetup(*args, **more):
+    return run('/usr/sbin/cryptsetup', '--disable-locks', '--batch-mode', *args, **more)
+
+
+def module(name):
+    """A module of the kernel of this system (nobody is there yet to load it by itself); nothing where it is built in."""
+    # (what is missing then is said by who needs it)
+    with contextlib.suppress(Failed):
+        run('/usr/sbin/modprobe', '-q', '-d', '/usr/lib/kernel-overlays/base', '-C', '/dev/null', name, may=None)
+
+
+def dm(*args, **more):
+    return run('/usr/sbin/dmsetup', '--noudevsync', *args, **more)
+
+
+# ---- the disk
+
+def size_of(path):
+    with open(path, 'rb') as f:
+        return f.seek(0, os.SEEK_END)
+
+
+def read_at(path, at, n):
+    with open(path, 'rb', buffering=0) as f:
+        out = b''
+        while len(out) < n:
+            b = os.pread(f.fileno(), n - len(out), at + len(out))
+            if not b:
+                raise Failed(f'{path}: it ends before its time')
+            out += b
+        return out
+
+
+def write_blocks(path, blocks):
+    """[(where, bytes)], and all of it on the disk before this ends."""
+    fd = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+    try:
+        for at, data in blocks:
+            done = 0
+            while done < len(data):
+                done += os.pwrite(fd, data[done:], at + done)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def is_luks(dev):
+    """(or its first header is damaged, and the second is there: cryptsetup writes it again from that one)"""
+    return read_at(dev, 0, 6) == MAGIC or not is_ext4(dev) and read_at(dev, SECOND, 6) == b'SKUL\xba\xbe'
+
+
+def is_ext4(dev):
+    return read_at(dev, 1080, 2) == b'\x53\xef'
+
+
+class Ext4:
+    """How large it is, and which blocks it does not use (dumpe2fs), in blocks of 4096."""
+
+    def __init__(self, dev):
+        text = run('/usr/sbin/dumpe2fs', dev).stdout.decode('utf-8', 'replace')
+        head = dict(re.findall(r'^([A-Z][A-Za-z ]+):\s+(.*)$', text, re.M))
+        self.uuid = head.get('Filesystem UUID', '')
+        self.state = head.get('Filesystem state', '')
+        self.count = int(head['Block count'])
+        if int(head['Block size']) != BLOCK:
+            raise Failed('the storage has blocks of another size, which are not converted')
+        self.free = []
+        for line in re.findall(r'^  Free blocks: (.*)$', text, re.M):
+            for r in re.findall(r'(\d+)(?:-(\d+))?', line):
+                self.free.append((int(r[0]), int(r[1] or r[0]) + 1))
+        self.free.sort()
+        self.starts = [a for a, _ in self.free]
+
+    def is_free(self, block):
+        i = bisect.bisect_right(self.starts, block) - 1
+        return block >= self.count or i >= 0 and block < self.free[i][1]
+
+    def used_from(self, block):
+        """how many blocks are in use from this one on: what has to be moved to end there"""
+        free = sum(b - max(a, block) for a, b in self.free if b > block)
+        return self.count - block - free
+
+
+def check_ext4(dev):
+    """0 or 1 of e2fsck: whole, or mended without a question"""
+    got = run('/usr/sbin/e2fsck', '-f', '-p', dev, may=None)
+    if got.returncode > 1:
+        raise Failed('the file system of the storage has errors that cannot be mended without a person')
+
+
+def crc32c(data):
+    c = 0xffffffff
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = c >> 1 ^ (0x82f63b78 if c & 1 else 0)
+    return c
+
+
+def ready_to_grow(state, dev):
+    """Before the mount of a storage that is to grow, also with nofsck: where a cut left its last size in the journal alone, and
+    it is the mount that plays it back, the kernel fails when it grows on from there (as in hades-grow-storage)"""
+    if state.get('grow'):
+        run('/usr/sbin/e2fsck', '-p', dev, may=None)
+
+
+def mend_ext4(dev):
+    """The first block of the ext4, where a cut left it half written: a mount writes it outside of the journal, and a drive that
+    writes by sectors of 512 can stop between two of them. Neither a mount nor the check of each start (fsck -p) takes it then,
+    and the start would end there. The ext4 has copies of that block, and e2fsck -y begins with one"""
+    head = read_at(dev, 1024, 1024)
+    if head[56:58] != b'\x53\xef' or not head[101] & 4 or crc32c(head[:1020]) == struct.unpack('<I', head[1020:])[0]:
+        return
+    # (where the copy was made with the ext4 mounted, as when it grows, the first time only plays its journal back and ends
+    # there: it is run again)
+    for _ in range(3):
+        got = run('/usr/sbin/e2fsck', '-f', '-y', dev, may=None).returncode
+        if got < 4:
+            break
+    log(f'the first block of the storage was half written, and was made again from its copy (e2fsck: {got})')
+
+
+# ---- the boot partition
+
+@contextlib.contextmanager
+def flash_open():
+    """The boot partition writable; read-only again where it was so."""
+    ro = os.statvfs(FLASH).f_flag & os.ST_RDONLY
+    if ro:
+        run('/usr/bin/mount', '-o', 'remount,rw', FLASH)
+    try:
+        yield
+    finally:
+        if ro:
+            run('/usr/bin/sync', may=None)
+            run('/usr/bin/mount', '-o', 'remount,ro', FLASH, may=None)
+
+
+def flash_free():
+    st = os.statvfs(FLASH)
+    return st.f_bavail * st.f_frsize
+
+
+def flash_put(path, data):
+    """A file of the boot partition, whole and read back, before this ends."""
+    new = path + '.new'
+    with open(new, 'wb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    with open(new, 'rb') as f:
+        if hashlib.sha256(f.read()).digest() != hashlib.sha256(data).digest():
+            raise Failed(f'{os.path.basename(path)} could not be read back from the boot partition')
+    os.replace(new, path)
+    folder = os.open(FLASH, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def flash_drop(*paths):
+    """Files of the boot partition written over with zeros, and taken away."""
+    for path in paths:
+        for p in path, path + '.new':
+            with contextlib.suppress(OSError):
+                with open(p, 'r+b') as f:
+                    left = f.seek(0, os.SEEK_END)
+                    f.seek(0)
+                    while left > 0:
+                        left -= f.write(bytes(min(left, MIB)))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.unlink(p)
+
+
+class State(dict):
+    """What is being done, and where it is: lines "word value" of a decision of the boot partition (hades-verity put)."""
+
+    def load(self):
+        self.clear()
+        got = run('/usr/bin/hades-verity', 'get', FLASH, STATE, may=None)
+        if got.returncode == 2:
+            raise Failed('what the boot partition says of the storage is damaged, in its two copies')
+        if got.returncode == 0:
+            for line in got.stdout.decode('ascii', 'replace').split('\n'):
+                word, _, value = line.partition(' ')
+                if word and value:
+                    self[word] = value
+        return self
+
+    def save(self, **more):
+        """These words changed (None: gone), on the disk before this ends."""
+        for k, v in more.items():
+            if v is None:
+                self.pop(k, None)
+            else:
+                self[k] = str(v)
+        text = ''.join(f'{k} {v}\n' for k, v in self.items()).encode()
+        with flash_open():
+            got = run('/usr/bin/hades-verity', 'put', FLASH, STATE, inp=text, may=(0, 5))
+            if got.returncode:
+                log('one copy of the state of the storage could not be written')
+            run('/usr/bin/sync', may=None)
+
+    def drop(self):
+        self.clear()
+        with flash_open():
+            run('/usr/bin/hades-verity', 'drop', FLASH, STATE)
+            run('/usr/bin/sync', may=None)
+
+
+# ---- the first writes, in the memory
+
+LOOP_SET_FD, LOOP_CLR_FD, LOOP_CTL_GET_FREE = 0x4C00, 0x4C01, 0x4C82
+
+
+def memory():
+    with open('/proc/meminfo', encoding='ascii') as f:
+        return int(re.search(r'MemAvailable:\s+(\d+)', f.read())[1]) * 1024
+
+
+class Overlay:
+    """dev, and over it what is written now, which stays in the memory: with Overlay(dev, room) as o: ... o.path; and then
+    o.changed(): the blocks that were written, as [(block, bytes)]."""
+    NAME = 'hades-cow'
+
+    def __init__(self, dev, room):
+        self.dev, self.room, self.folder = dev, room, WORK + '/cow'
+        self.path = '/dev/mapper/' + self.NAME
+        self.loop = None
+
+    def __enter__(self):
+        module('dm-snapshot')
+        os.makedirs(self.folder, exist_ok=True)
+        run('/usr/bin/mount', '-t', 'tmpfs', '-o', f'size={self.room},mode=700', 'hades-cow', self.folder)
+        try:
+            self.file = open(self.folder + '/cow', 'w+b')
+            self.file.truncate(self.room - MIB)
+            with open('/dev/loop-control', 'rb') as c:
+                n = fcntl.ioctl(c, LOOP_CTL_GET_FREE)
+            self.loop = os.open(f'/dev/loop{n}', os.O_RDWR | os.O_CLOEXEC)
+            fcntl.ioctl(self.loop, LOOP_SET_FD, self.file.fileno())
+            dm('create', self.NAME, '--table', f'0 {size_of(self.dev) // 512} snapshot {self.dev} /dev/loop{n} P 8')
+        except BaseException:
+            self.gone()
+            raise
+        return self
+
+    def close(self):
+        """What was written is in the file, and the device is gone."""
+        run('/usr/bin/sync', may=None)
+        status = dm('status', self.NAME).stdout.decode()
+        if 'Invalid' in status or 'Overflow' in status:
+            raise Failed('there is not enough memory for the first writes')
+        dm('remove', '--retry', self.NAME)
+        self.let_go()
+
+    def let_go(self):
+        if self.loop is not None:
+            with contextlib.suppress(OSError):
+                fcntl.ioctl(self.loop, LOOP_CLR_FD)
+            os.close(self.loop)
+            self.loop = None
+
+    def changed(self):
+        """(struct disk_header and disk_exception of drivers/md/dm-snap-persistent.c: chunks of 4096)"""
+        f = self.file
+        os.fsync(f.fileno())
+        magic, valid, version, chunk = struct.unpack('<4I', os.pread(f.fileno(), 16, 0))
+        if (magic, valid, version, chunk) != (0x70416e53, 1, 1, 8):
+            raise Failed('the writes in the memory cannot be read')
+        area = 0
+        while True:
+            table = os.pread(f.fileno(), BLOCK, (1 + area * 257) * BLOCK)
+            if len(table) < BLOCK:
+                return
+            for old, new in struct.iter_unpack('<2Q', table):
+                if not new:
+                    return
+                yield old, new * BLOCK
+            area += 1
+
+    def data(self, at):
+        return os.pread(self.file.fileno(), BLOCK, at)
+
+    def gone(self):
+        dm('remove', '--retry', self.NAME, may=None)
+        self.let_go()
+        if getattr(self, 'file', None):
+            self.file.close()
+        run('/usr/bin/umount', self.folder, may=None)
+
+    def __exit__(self, *_):
+        self.gone()
+
+
+class First:
+    """The blocks that the first writes change, put in their places so that a cut loses nothing: dev is the partition;
+    where(block): the block of the partition that a block of the overlay is; free(block): whether nothing that is there now
+    needs what the block of the partition holds."""
+
+    def __init__(self, dev, state):
+        self.dev, self.state = dev, state
+
+    def list_room(self, stays=32 * MIB):
+        # (32 MiB stay free in the boot partition: the header of the way back, or its copy, and the menus)
+        return min(flash_free() - stays, 512 * MIB, memory() // 4)
+
+    def keep(self, overlay, free, where, stays=32 * MIB, **then):
+        """The free ones to the disk; the others to the list; and then the state says that the list is there, with the
+        words that hold once it is in its places."""
+        direct, held, first = [], [], None
+        with open(self.dev, 'rb', buffering=0) as disk:
+            for block, at in overlay.changed():
+                block = where(block)
+                now = os.pread(disk.fileno(), BLOCK, block * BLOCK)
+                if overlay.data(at) == now:
+                    continue
+                if block == 0:
+                    first = overlay.data(at)
+                elif free(block):
+                    direct.append((block, at))
+                else:
+                    held.append((block, at))
+            if first is None:
+                first = os.pread(disk.fileno(), BLOCK, 0)
+        room = self.list_room(stays)
+        if (len(held) + 1) * (BLOCK + 8) + BLOCK > room:
+            raise TooLong(f'{len(held) * BLOCK // MIB + 1} MiB to keep in the boot partition, and {max(room, 0) // MIB} there')
+        held.sort()
+        write_blocks(self.dev, ((b * BLOCK, overlay.data(at)) for b, at in direct))
+        out = bytearray(LIST_LINE + struct.pack('<Q', len(held) + 1))
+        for b, _ in held:
+            out += struct.pack('<Q', b)
+        out += struct.pack('<Q', 0)
+        for _, at in held:
+            out += overlay.data(at)
+        out += first
+        with flash_open():
+            flash_put(LIST, bytes(out))
+        log(f'the first writes: {len(direct)} blocks of 4096 that were free, {len(held) + 1} in the list')
+        self.state.save(list=hashlib.sha256(out).hexdigest(), **{'then-' + k: v for k, v in then.items()})
+
+    def apply(self):
+        """The list in its places, all of it, however much of it a start before had put there."""
+        want = self.state.get('list')
+        if want:
+            with open(LIST, 'rb') as f:
+                data = f.read()
+            if hashlib.sha256(data).hexdigest() != want:
+                raise Failed('the list of the first writes, in the boot partition, is damaged')
+            n = struct.unpack_from('<Q', data, len(LIST_LINE))[0]
+            at = len(LIST_LINE) + 8
+            blocks = struct.unpack_from(f'<{n}Q', data, at)
+            at += 8 * n
+            if blocks[-1] != 0 or len(data) != at + n * BLOCK:
+                raise Failed('the list of the first writes, in the boot partition, is damaged')
+            if not is_luks(self.dev):
+                # (the UUID of the storage, where a header of LUKS says its own: the menus still find it)
+                mark = bytearray(BLOCK)
+                mark[0:8] = MAGIC + b'\0\x02'
+                mark[24:24 + 24] = b'hades-crypt: in progress'
+                mark[168:168 + 36] = self.state['uuid'].encode()
+                write_blocks(self.dev, [(0, bytes(mark))])
+            write_blocks(self.dev, ((b * BLOCK, data[at + i * BLOCK:at + (i + 1) * BLOCK]) for i, b in enumerate(blocks[:-1])))
+            write_blocks(self.dev, [(0, data[at + (n - 1) * BLOCK:])])
+            then = {k[5:]: v for k, v in self.state.items() if k.startswith('then-')}
+            self.state.save(list=None, **{'then-' + k: None for k in then}, **then)
+        if os.path.exists(LIST) or os.path.exists(LIST + '.new'):
+            with flash_open():
+                flash_drop(LIST)
+
+
+class TooLong(Failed):
+    """The list has no room in the boot partition: less has to be moved at once."""
+
+
+class TooSmall(Failed):
+    """resize2fs cannot make the ext4 as small as that."""
+
+
+# ---- LUKS2
+
+def key_id(uuid):
+    """what a record of the TPM is for: this storage"""
+    return hashlib.sha256(b'hades-crypt ' + uuid.encode()).hexdigest()
+
+
+class Luks:
+    """The header of dev (or the one outside of it)"""
+
+    def __init__(self, dev, header=None):
+        self.dev, self.header = dev, header or dev
+        self.more = ['--header', header] if header else []
+
+    def read(self):
+        return json.loads(cryptsetup('luksDump', '--dump-json-metadata', self.header).stdout)
+
+    def tokens(self, kind=None):
+        """[(number, the token)], those of a kind that have a key slot"""
+        j = self.read()
+        return [(int(n), t) for n, t in sorted(j.get('tokens', {}).items(), key=lambda x: int(x[0]))
+                if t.get('type', '').startswith('hades-') and (kind is None or t['type'] == 'hades-' + kind) and
+                any(s in j.get('keyslots', {}) for s in t.get('keyslots', []))]
+
+    def busy(self):
+        """whether a conversion is not at its end"""
+        return any('reencrypt' in r for r in self.read().get('config', {}).get('requirements', {}).get('mandatory', []))
+
+    def ended(self):
+        """a way back whose data is all in its place, and only its last cleaning is missing: it is not gone on with"""
+        s = [v for v in self.read()['segments'].values() if not any(f.startswith('backup') for f in v.get('flags', []))]
+        return len(s) == 1 and s[0].get('type') == 'linear' and s[0].get('offset') == '0' and s[0].get('size') == 'dynamic'
+
+    def opens(self, key, slot=None):
+        """whether this key opens it (nothing is mapped)"""
+        return cryptsetup('open', '--test-passphrase', '--key-file', '{0}', *(['--key-slot', slot] if slot is not None else []),
+                          self.header, keys=[key], may=None).returncode == 0
+
+    def slot_of(self, key):
+        """the number of the key slot that this key opens, or None"""
+        for s in sorted(self.read().get('keyslots', {}), key=int):
+            if self.opens(key, s):
+                return int(s)
+        return None
+
+    def open(self, name, key):
+        cryptsetup('open', '--type', 'luks2', '--allow-discards', '--key-file', '{0}', *self.more, self.dev, name, keys=[key])
+        return '/dev/mapper/' + name
+
+    def add(self, key, new, kind, how=FAST, **more):
+        """One more key slot, for the key new, with the token that says what it is. A slot whose token a cut left out is
+        found by the state ("slot": hades-crypt clean)."""
+        used = self.read().get('keyslots', {})
+        if len(used) > SLOTS:
+            raise Failed(f'the storage has {len(used)} keys already: forget the other computers first')
+        slot = next(n for n in range(32) if str(n) not in used)
+        yield slot
+        cryptsetup('luksAddKey', *how, '--new-key-slot', slot, '--key-file', '{0}', self.header, '{1}', keys=[key, new])
+        self.token(dict(more, type='hades-' + kind, keyslots=[str(slot)]))
+
+    def token(self, t):
+        cryptsetup('token', 'import', '--json-file', '-', self.header, inp=json.dumps(t).encode())
+
+    def forget(self, number, slots):
+        """A token and its key slots"""
+        for s in slots:
+            cryptsetup('luksKillSlot', self.header, s, may=None)
+        cryptsetup('token', 'remove', '--token-id', number, self.header, may=None)
+
+    def sweep(self):
+        """The tokens whose key slot is gone already: a cut in forget, which takes the key first. They open nothing"""
+        j = self.read()
+        for n, t in j.get('tokens', {}).items():
+            if t.get('type', '').startswith('hades-') and not any(s in j.get('keyslots', {}) for s in t.get('keyslots', [])):
+                self.forget(n, [])
+
+
+# ---- the keys
+
+def group_right(g):
+    return len(g) == GROUP and int(g) % 11 == 0 and int(g) < 11 << 16
+
+
+def recovery_right(text):
+    return len(text) == GROUPS * GROUP and all(group_right(text[i:i + GROUP]) for i in range(0, len(text), GROUP))
+
+
+def recovery_bytes(text):
+    """the recovery key as 32 bytes, which a TPM can keep for the start that goes on after a cut"""
+    return struct.pack('<8H', *(int(text[i:i + GROUP]) // 11 for i in range(0, len(text), GROUP))) + b'hades recovery 1'
+
+
+def recovery_text(b):
+    if len(b) != 32 or b[16:] != b'hades recovery 1':
+        return None
+    return ''.join('%06d' % (v * 11) for v in struct.unpack('<8H', b[:16]))
+
+
+def pin_key(pin, more):
+    """the passphrase of a PIN: with what the TPM keeps of it before it, where there is that"""
+    return (more.hex() + ' ' if more else '').encode() + pin.encode()
+
+
+# (of the first that anybody tries, those that the rules of weak() do not find: the rows of a keypad, pi...)
+COMMON = {'1357924680', '2468013579', '1029384756', '1472583690', '7418529630', '7894561230', '1597534682', '3141592653',
+          '2718281828', '1470258369', '7410852963', '9638527410', '3692581470', '1593572486', '1231231234', '1234561234',
+          '0147258369', '1234567891', '12345678910', '01234567890', '1234567899', '1234567800', '1234567000', '1000000000'}
+
+
+def weak(pin):
+    """a PIN that is tried first: a digit alone or two of them, a part of it again and again, a ladder (also of pairs, or that
+    goes up and comes down), and the common ones"""
+    def ladder(t):
+        return len({(int(b) - int(a)) % 10 for a, b in zip(t, t[1:])}) <= 1
+    half = pin[:(len(pin) + 1) // 2]
+    return (len(set(pin)) < 4 or pin in COMMON or ladder(pin) or ladder(pin[::2]) and pin[::2][:len(pin) // 2] == pin[1::2] or
+            half == pin[::-1][:len(half)] and ladder(half) or
+            any(pin == (pin[:n] * len(pin))[:len(pin)] for n in range(1, len(pin) // 2 + 1)))
+
+
+def check_sum(salt, text):
+    """what the settings keep of a new recovery key until it is typed here"""
+    return hashlib.pbkdf2_hmac('sha256', text.encode(), bytes.fromhex(salt), 100000).hex()
+
+
+class Tpm:
+    """The TPM of this computer, where the init lets it be asked (hades-tpm)"""
+
+    def __init__(self, may, uuid):
+        self.may, self.id, self.why = may, key_id(uuid), ''
+
+    def give(self, record):
+        if not self.may:
+            return None
+        got = run('/usr/bin/hades-tpm', 'give', self.id, inp=record.encode(), may=None)
+        if got.returncode == 0 and len(got.stdout) == 32:
+            return got.stdout
+        self.why = got.stderr.decode('utf-8', 'replace').strip().removeprefix('hades-tpm: ')
+        return None
+
+    def wrap(self, secret):
+        """the record of a token, or None: this computer cannot keep it (why says why)"""
+        if not self.may:
+            return None
+        got = run('/usr/bin/hades-tpm', 'wrap', self.id, inp=secret, may=None)
+        if got.returncode == 0:
+            return got.stdout.decode().strip()
+        self.why = got.stderr.decode('utf-8', 'replace').strip().removeprefix('hades-tpm: ')
+        return None
+
+
+# ---- the screen
+
+def confirm_module():
+    """hades-confirm, for the keyboards and remotes, the font of the console and the texts"""
+    path = HERE + '/hades-confirm'
+    loader = importlib.machinery.SourceFileLoader('hades_confirm', path)
+    spec = importlib.util.spec_from_loader('hades_confirm', loader)
+    m = importlib.util.module_from_spec(spec)
+    loader.exec_module(m)
+    return m
+
+
+# KEY_1 ... KEY_0, the digits of a keypad, and the ones of a remote (KEY_NUMERIC_0...)
+DIGITS = {**{2 + i: str((i + 1) % 10) for i in range(10)},
+          **dict(zip((82, 79, 80, 81, 75, 76, 77, 71, 72, 73), '0123456789')), **{0x200 + i: str(i) for i in range(10)}}
+LEFT, UP, RIGHT, DOWN = 105, 103, 106, 108
+ENTER = {28, 96, 352, 353}
+BACK = {1, 158, 174}          # Esc, Back, Exit
+DELETE = {14, 111}            # Backspace, Delete
+
+
+class Typed:
+    """Digits as they are typed, or chosen one by one with the arrows. groups: a recovery key, each group with its own check;
+    else a PIN, whose digits are not shown. key(): 'ok' once it is whole, 'back', or None."""
+
+    def __init__(self, groups, least=PIN_MIN, most=PIN_MAX):
+        self.groups, self.least = groups, least
+        self.most = GROUPS * GROUP if groups else most
+        self.clear()
+
+    def clear(self):
+        self.text, self.next, self.wrong = '', None, False
+
+    def add(self, d):
+        if len(self.text) >= self.most:
+            return
+        self.text, self.next, self.wrong = self.text + d, None, False
+        if self.groups and len(self.text) % GROUP == 0 and not group_right(self.text[-GROUP:]):
+            self.text, self.wrong = self.text[:-GROUP], True
+
+    def key(self, code):
+        if code in DIGITS:
+            self.add(DIGITS[code])
+        elif code in (UP, DOWN):
+            if len(self.text) < self.most:
+                self.next = ((-1 if code == UP else 0) if self.next is None else self.next) + (1 if code == UP else -1)
+                self.next %= 10
+        elif code == RIGHT and self.next is not None:
+            self.add(str(self.next))
+        elif code in DELETE or code == LEFT:
+            if self.next is not None:
+                self.next = None
+            else:
+                self.text = self.text[:-1]
+            self.wrong = False
+        elif code in ENTER:
+            if self.next is not None:
+                self.add(str(self.next))
+            elif self.whole():
+                return 'ok'
+        elif code in BACK:
+            if not self.text and self.next is None:
+                return 'back'
+            self.clear()
+        return None
+
+    def whole(self):
+        return recovery_right(self.text) if self.groups else len(self.text) >= self.least
+
+    def shown(self):
+        """the lines of the screen: what is there, the digit that is being chosen, and the places that are left"""
+        here = '[%s]' % self.next if self.next is not None else '_'
+        if not self.groups:
+            return ['•' * len(self.text) + (here if len(self.text) < self.most else '')]
+        parts = []
+        for i in range(GROUPS):
+            g = self.text[i * GROUP:(i + 1) * GROUP]
+            if len(self.text) // GROUP == i:
+                g += here
+                parts.append(g + '·' * (GROUP - len(self.text) % GROUP - 1))
+            else:
+                parts.append(g or '·' * GROUP)
+        return ['   '.join(parts[:4]), '   '.join(parts[4:])]
+
+
+class Asker:
+    """The questions, on a screen of their own (hades_screen.py) over the text of the console."""
+
+    def __init__(self, lang, drawn, console='/dev/console', devices=None):
+        self.c = c = confirm_module()
+        c.KEYS.update(DIGITS, ENTER, BACK, DELETE)
+        self.t = c.Texts(lang)
+        for n, s in TEXTS.items():
+            c.TEXTS.setdefault(n, s)
+            self.t.english.setdefault(n, s)
+        self.console = open(console, 'w', encoding='utf-8', errors='replace')
+        self.devices = devices or c.Devices()
+        self.quiet = []
+        # (what is typed goes to the console too: it does not write it, nor keep it for who reads there next)
+        for f in '/dev/tty0', console:
+            with contextlib.suppress(OSError, termios.error):
+                fd = os.open(f, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+                was = termios.tcgetattr(fd)
+                self.quiet.append((fd, was))
+                termios.tcsetattr(fd, termios.TCSANOW, was[:3] + [was[3] & ~termios.ECHO] + was[4:])
+        print('asked', flush=True)
+        self.screen = None
+        if drawn:
+            sys.path.insert(0, HERE)
+            with contextlib.suppress(ImportError):
+                import hades_screen
+                self.screen = hades_screen.Screen(lang)
+
+    def draw(self, title, lines, card, ends, left, icon='enter', layout='side'):
+        if self.screen is None:
+            return
+        self.screen.show(('title', title), *(('line', n) for n in lines), ('card', icon, 'on'), *card,
+                         *([('card', 'info', 'plain'), *(('cardline', *(e if isinstance(e, tuple) else (e,))) for e in ends)] if ends else []),
+                         *([('count', left)] if left is not None else []), layout=layout)
+
+    def write(self, title, lines, card, ends):
+        out = '\033[H\033[J\n  ' + self.t(title).upper() + '\n\n'
+        for n in lines:
+            out += self.wrap(self.t(n))
+        for w in card:
+            out += '      ' + w[1][1:] + '\n' if isinstance(w[1], str) else self.wrap(self.t(w[1], *w[2:]))
+        out += '\n'
+        for e in ends:
+            out += self.wrap(self.t(*e) if isinstance(e, tuple) else self.t(e))
+        self.console.write(out)
+        self.console.flush()
+
+    def wrap(self, text):
+        return ''.join(textwrap.fill(p, 76, initial_indent='  ', subsequent_indent='  ') + '\n' for p in text.split('\n')) + '\n'
+
+    def keys(self, wait):
+        """the keys that are pressed, one by one; None each time that a second went by"""
+        end = time.monotonic() + wait
+        while True:
+            self.devices.refresh()
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            for p, power, code, key, value in self.devices.read(min(left, 0.5)):
+                held = self.devices.held.setdefault(p, set())
+                if value == 0:
+                    held.discard(key)
+                elif value == 1 and key not in held and (code or power and key == 116):
+                    end = time.monotonic() + wait
+                    yield key
+            yield None
+
+    def digits(self, title, lines, wait, ends, groups=True, back=True):
+        """What was typed, 'back', 'off' (the power button) or None: nobody typed anything in that time"""
+        typed = Typed(groups)
+        font = self.c.Font(self.console)
+        changed = True
+        try:
+            # (the longest screen of these)
+            font.bigger(24, 76)
+            for key in self.keys(wait):
+                if key == 116:
+                    return 'off'
+                if key is not None:
+                    was = typed.text, typed.next, typed.wrong
+                    said = typed.key(key)
+                    if said == 'ok':
+                        return typed.text
+                    if said == 'back' and back:
+                        return 'back'
+                    changed = True if (typed.text, typed.next, typed.wrong) != was else changed
+                if changed:
+                    changed = False
+                    card = ([('cardline', 34817)] if typed.wrong else []) + [('cardline', '=' + s) for s in typed.shown()] + [('cardline', 34816)]
+                    self.draw(title, lines, card, ends, wait)
+                    self.write(title, lines, card, ends)
+            return None
+        finally:
+            font.back()
+
+    def wait(self, title, said, seconds):
+        """What was typed is wrong: nothing is taken for so long"""
+        if seconds:
+            ends = [(34840, seconds)]
+            self.draw(title, [said], [('cardline', *ends[0])], [], seconds)
+            self.write(title, [said], [], ends)
+            time.sleep(seconds)
+            # (what was typed in the meantime is not for the next try)
+            while self.devices.read(0):
+                pass
+
+    def yes(self, title, lines, wait=60):
+        """OK: True; Back, or nobody: False"""
+        self.draw(title, lines, [('cardline', 34832)], [], wait)
+        self.write(title, lines, [('cardline', 34832)], [])
+        for key in self.keys(wait):
+            if key in ENTER:
+                return True
+            if key in BACK:
+                return False
+        return False
+
+    def end(self):
+        if self.screen is not None:
+            self.screen.end('next')
+        self.console.write('\033[H\033[J')
+        self.console.flush()
+        for fd, was in self.quiet:
+            with contextlib.suppress(OSError, termios.error):
+                termios.tcflush(fd, termios.TCIFLUSH)
+                termios.tcsetattr(fd, termios.TCSANOW, was)
+            os.close(fd)
+        self.quiet = []
+
+    def tell(self, title, lines, wait):
+        """something to read, until a key, or so many seconds"""
+        self.draw(title, lines, [('cardline', 34843)], [], wait)
+        self.write(title, lines, [('cardline', 34843)], [])
+        for key in self.keys(wait):
+            if key in ENTER or key in BACK:
+                return
+
+
+class Progress:
+    """How far it is, on the screen; and whether the person asks to go on with the start now (pause)"""
+
+    def __init__(self, asker, title, pause=False):
+        self.a, self.title, self.pause = asker, title, pause
+        self.step, self.last = 0, None
+
+    def show(self, step, percent=None):
+        """step: 0 making room, 1 converting, 2 cleaning up"""
+        now = step, None if percent is None else int(percent)
+        if now == self.last:
+            return
+        self.last = now
+        a = self.a
+        lines = [('line', 34825)] + ([('line', 34826)] if self.pause else [])
+        if a.screen is not None:
+            a.screen.show(('title', self.title), *lines, *((('step', 'done' if i < step else 'now' if i == step else 'next', 34827 + i))
+                          for i in range(3)), ('spin',) if percent is None else ('percent', now[1]))
+        text = '\r  %s: %s%s' % (a.t(self.title), a.t(34827 + step), '' if percent is None else '  %d %%' % now[1])
+        if step != self.step or percent is None:
+            a.write(self.title, [n for _, n in lines], [], [])
+        self.step = step
+        a.console.write(text + '\033[K')
+        a.console.flush()
+
+    def wants_out(self):
+        if not self.pause:
+            return False
+        self.a.devices.refresh()
+        if not any(value == 1 and key in ENTER for _, _, code, key, value in self.a.devices.read(0) if code):
+            return False
+        with open(LATER, 'w', encoding='ascii'):
+            return True
+
+
+# ---- the conversions
+
+class Storage:
+    """The partition of the storage, the state of its encryption, and what can be done with it"""
+
+    def __init__(self, dev, args):
+        self.dev, self.args = dev, args
+        self.state = State()
+        self.first = First(dev, self.state)
+        self.size = size_of(dev) // BLOCK * BLOCK
+        self.asker = self.pin = None
+        self.was_here = False
+
+    def ask(self):
+        if self.asker is None:
+            self.asker = Asker(self.args.get('lang', 'en_gb'), self.args.get('drawn') == 'yes')
+        return self.asker
+
+    def tpm(self):
+        return Tpm(self.args.get('tpm') == 'yes', self.uuid())
+
+    def uuid(self):
+        if self.state.get('uuid'):
+            return self.state['uuid']
+        return cryptsetup('luksUUID', self.dev).stdout.decode().strip()
+
+    # -- making room
+
+    def make_room(self, progress, decrypt=False):
+        """The ext4 made smaller, step by step: as small as it goes where that saves the half of the time, else so much as
+        the first writes need. Each step is in the memory first (Overlay, First)"""
+        need = SPARE + MIB
+        for turn in range(8):
+            fs = self.look(decrypt)
+            limit = min(fs.count, (self.size - need - (DATA if decrypt else 0)) // BLOCK)
+            # (resize2fs -P says much more than what it needs where files are large, up to all of it, and much less where
+            # there is little in a large one: the least of that and of what is in use, and it is tried)
+            used = fs.used_from(0)
+            goal = min(limit, min(self.least, used + used // 16) + 128 * MIB // BLOCK)
+            if goal > limit // 2:
+                goal = limit
+            if fs.count <= goal:
+                break
+            if used - DATA // BLOCK > limit:
+                raise Failed(NO_ROOM)
+            room = min(memory() // 2, 6 << 30)
+            # (what is moved is written once, and as much again would be the list and the tables)
+            most = max((room - 64 * MIB) // BLOCK * 3 // 4, 0)
+            if fs.used_from(goal) > most:
+                a, b = goal, fs.count
+                while a < b:
+                    mid = (a + b) // 2
+                    a, b = (a, mid) if fs.used_from(mid) <= most else (mid + 1, b)
+                goal = a
+            why = 'there is no room in the memory or in the boot partition to begin'
+            for less in range(4):
+                if goal >= fs.count:
+                    break
+                try:
+                    self.shrink(goal, fs, room, decrypt)
+                    break
+                except TooLong as e:
+                    log(f'making room: {e}; less at once')
+                    goal += (fs.count - goal) * 3 // 4
+                except TooSmall as e:
+                    log(f'making room: {e}; not as small')
+                    why = NO_ROOM
+                    goal = goal + max(limit - goal, 0) // 2 if less < 2 and goal < limit else limit if goal < limit else fs.count
+            else:
+                goal = fs.count
+            if goal >= fs.count:
+                # (it cannot be made smaller than this: enough, where the first writes have their room)
+                if fs.count <= limit:
+                    break
+                raise Failed(why)
+            progress.show(0)
+        self.state.save(size=self.look(decrypt).count)
+
+    def look(self, decrypt):
+        """the ext4 as it is now (where it is encrypted, through its device), and the least it can be"""
+        if not decrypt:
+            fs, least = Ext4(self.dev), run('/usr/sbin/resize2fs', '-P', self.dev)
+        else:
+            path = Luks(self.dev).open('hades-look', self.key)
+            try:
+                fs, least = Ext4(path), run('/usr/sbin/resize2fs', '-P', path)
+            finally:
+                cryptsetup('close', 'hades-look')
+        self.least = int(re.search(rb'(\d+)\s*$', least.stdout)[1])
+        return fs
+
+    def shrink(self, goal, fs, room, decrypt):
+        with Overlay(self.dev, room) as o:
+            if decrypt:
+                path = Luks(o.path).open('hades-look', self.key)
+                try:
+                    self.resize(path, goal)
+                finally:
+                    cryptsetup('close', 'hades-look')
+            else:
+                self.resize(o.path, goal)
+            o.close()
+            off = DATA // BLOCK if decrypt else 0
+            self.first.keep(o, lambda b: b >= off and fs.is_free(b - off), lambda b: b, size=goal)
+        self.first.apply()
+
+    def resize(self, path, blocks):
+        got = run('/usr/sbin/resize2fs', '-f', path, blocks, may=None)
+        if got.returncode:
+            raise TooSmall('resize2fs: ' + got.stderr.decode('utf-8', 'replace').strip().split('\n')[-1][:150])
+        got = run('/usr/sbin/e2fsck', '-f', '-n', path, may=None)
+        if got.returncode:
+            raise Failed('the smaller file system is not whole')
+
+    # -- encrypting
+
+    def encrypt(self):
+        """All of it, from wherever it is. False: it is not at its end, and the start goes on with the storage as it is"""
+        st = self.state
+        progress = Progress(self.ask(), 34823)
+        try:
+            self.first.apply()
+            print('moved', flush=True)
+            if st['step'] == 'room':
+                progress.show(0)
+                check_ext4(self.dev)
+                self.make_room(progress)
+                st.save(step='first')
+            if st['step'] == 'first':
+                progress.show(0)
+                self.encrypt_first(int(st['size']))
+        except (Failed, OSError) as e:
+            if st.get('list') or st['step'] not in ('room', 'first'):
+                raise
+            self.cancel(f'failed ({e})')
+            return False
+        try:
+            if st['step'] == 'convert':
+                progress.pause = True
+                progress.show(1)
+                if not self.convert(progress):
+                    return False
+                st.save(step='keys')
+        except Failed as e:
+            # (what is converted and what is not are opened together)
+            log(f'the encryption stopped: {e}')
+            print(f'result crypt: failed ({e})', flush=True)
+            return False
+        luks = Luks(self.dev)
+        if st['step'] == 'keys':
+            progress.show(2)
+            if not luks.tokens('recovery'):
+                luks.token({'type': 'hades-recovery', 'keyslots': [str(luks.slot_of(self.key))]})
+            self.clean_slot()
+            # (after a cut it can be the one that has just gone)
+            self.key_now()
+            size = self.look(True).count
+            door = self.new_door(st.get('door', 'ask'))
+            self.keep_header()
+            st.save(step='last', size=size, at=size * BLOCK + DATA, door=door, record=None, salt=None, sum=None)
+        if st['step'] == 'last':
+            progress.pause = True
+            if not self.wipe(progress):
+                return False
+            door = st.get('door')
+            st.save(do=None, step=None, size=None, at=None, door=None, on='yes', grow='yes')
+            log('the storage is encrypted')
+            print(f'result crypt: encrypted {door}', flush=True)
+        return True
+
+    def encrypt_first(self, count):
+        size = count * BLOCK
+        with Overlay(self.dev, min(memory() // 2, 256 * MIB)) as o:
+            cryptsetup('reencrypt', '--encrypt', '--init-only', '--reduce-device-size', f'{SPARE // MIB}M', '--device-size',
+                       size, '--uuid', self.state['uuid'], '--force-offline-reencrypt', *CIPHER, *FAST, '--key-file', '{0}',
+                       o.path, keys=[self.key])
+            o.close()
+            self.first.keep(o, lambda b: b >= count, lambda b: b, step='convert')
+        self.first.apply()
+
+    def cancel(self, why):
+        """Nothing is encrypted, and the ext4 is whole: as if nobody had asked, but for its size, which the start puts back"""
+        self.state.save(do=None, step=None, size=None, record=None, door=None, salt=None, sum=None, grow='yes')
+        log(f'the storage is not encrypted: {why}')
+        print(f'result crypt: {why}', flush=True)
+
+    def convert(self, progress, header=None, dev=None, more=()):
+        """cryptsetup reencrypt to its end. False: stopped, where the person asked for it"""
+        dev = dev or self.dev
+        luks = Luks(dev, header)
+        for turn in range(5):
+            if header and luks.ended() or not luks.busy():
+                return True
+            fd = os.memfd_create('k', 0)
+            os.write(fd, self.key)
+            p = subprocess.Popen(['/usr/sbin/cryptsetup', '--disable-locks', '--batch-mode', 'reencrypt', '--resume-only', *luks.more,
+                                  *map(str, more), '--force-offline-reencrypt', '--key-file', f'/proc/self/fd/{fd}', '--progress-json',
+                                  '--progress-frequency', '1', dev], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, pass_fds=[fd], env=ENV)
+            os.close(fd)
+            stopped = False
+            left = b''
+            while True:
+                if select.select([p.stdout], [], [], 0.3)[0]:
+                    b = os.read(p.stdout.fileno(), 4096)
+                    if not b:
+                        break
+                    left += b
+                    *lines, left = left.split(b'\n')
+                    for m in re.findall(rb'"device_bytes":"?(\d+)"?.*?"device_size":"?(\d+)"?', b'\n'.join(lines)):
+                        progress.show(1, 100 * int(m[0]) / max(int(m[1]), 1))
+                if progress.wants_out() and not stopped:
+                    stopped = True
+                    p.send_signal(signal.SIGINT)
+            said = p.stderr.read().decode('utf-8', 'replace').strip()
+            p.wait()
+            if stopped and luks.busy():
+                log('the conversion stops here in this start, as asked at the computer')
+                return False
+            if p.returncode:
+                log('cryptsetup: ' + said.split('\n')[-1][:200])
+                if 'epair' in said:
+                    cryptsetup('repair', *luks.more, '--key-file', '{0}', dev, keys=[self.key])
+        if luks.busy() and not (header and luks.ended()):
+            raise Failed('the conversion does not go on')
+        return True
+
+    def wipe(self, progress):
+        """What was in the rest of the partition before: the drive is told that it may erase it, and it reads as zeros.
+        False: stopped, where the person asked for it (the storage is encrypted, but not as large as it was yet)"""
+        start = at = int(self.state['at'])
+        with open(self.dev, 'r+b', buffering=0) as f:
+            while at < self.size:
+                n = min(1 << 30, self.size - at)
+                progress.show(2, 100 * (at - start) / (self.size - start))
+                # (BLKDISCARD; and BLKZEROOUT, which the kernel does by writing where the drive cannot)
+                with contextlib.suppress(OSError):
+                    fcntl.ioctl(f, 0x1277, struct.pack('<2Q', at, n))
+                # (one that says that it did, and reads as zeros all along, is taken at its word: a flash drive wears with
+                # each write, and what it moved elsewhere no write reaches)
+                os.posix_fadvise(f.fileno(), at, n, os.POSIX_FADV_DONTNEED)
+                if any(any(os.pread(f.fileno(), BLOCK, at + o)) for o in range(0, n, 4 * MIB)):
+                    fcntl.ioctl(f, 0x127f, struct.pack('<2Q', at, n))
+                os.fsync(f.fileno())
+                at += n
+                self.state.save(at=at)
+                if at < self.size and progress.wants_out():
+                    log('erasing what was there before stops here in this start, as asked at the computer')
+                    return False
+        return True
+
+    # -- the way back
+
+    BASE = 'hades-base'
+
+    def base(self):
+        """The partition with its first block in another place (its last one), so that a cut never leaves there an ext4
+        that is not whole. The last block of it is not of the ext4 nor of cryptsetup"""
+        n = self.size // BLOCK - 1
+        dm('remove', '--retry', self.BASE, may=None)
+        dm('create', self.BASE, inp=f'0 8 linear {self.dev} {n * 8}\n8 {(n - 1) * 8} linear {self.dev} 8\n'.encode())
+        return '/dev/mapper/' + self.BASE
+
+    def decrypt(self):
+        """The way back, from wherever it is. The storage is not used until its end"""
+        st = self.state
+        progress = Progress(self.ask(), 34824)
+        try:
+            self.first.apply()
+            print('moved', flush=True)
+            if st['step'] == 'room':
+                progress.show(0)
+                path = Luks(self.dev).open('hades-look', self.key)
+                try:
+                    check_ext4(path)
+                finally:
+                    cryptsetup('close', 'hades-look')
+                self.make_room(progress, decrypt=True)
+                st.save(step='first')
+            if st['step'] == 'first':
+                progress.show(0)
+                self.decrypt_first(int(st['size']))
+        except (Failed, OSError) as e:
+            if st.get('list') or st['step'] not in ('room', 'first'):
+                raise
+            st.save(do=None, step=None, size=None, grow='yes')
+            with flash_open():
+                flash_drop(OUTSIDE, LIST)
+            log(f'the encryption stays: {e}')
+            print(f'result crypt: failed ({e})', flush=True)
+            return
+        if st['step'] == 'convert':
+            progress.show(1)
+            base = self.base()
+            try:
+                with flash_open():
+                    self.convert(progress, header=OUTSIDE, dev=base, more=['--device-size', int(st['size']) * BLOCK])
+            finally:
+                dm('remove', '--retry', self.BASE)
+            st.save(step='last')
+        if st['step'] == 'last':
+            progress.show(2)
+            self.first_block()
+            with flash_open():
+                flash_drop(OUTSIDE, HEADER, LIST)
+            st.save(do=None, step=None, size=None, on=None, grow='yes')
+            log('the encryption of the storage is off')
+            print('result crypt: off', flush=True)
+
+    def last_block(self):
+        return self.size // BLOCK - 1
+
+    def decrypt_first(self, count):
+        off, last, out = DATA // BLOCK, self.last_block(), WORK + '/out'
+        write_blocks(self.dev, [(last * BLOCK, read_at(self.dev, 0, BLOCK))])
+        with contextlib.suppress(OSError):
+            os.unlink(out)
+        base = self.base()
+        try:
+            with Overlay(base, min(memory() // 2, 256 * MIB)) as o:
+                # (the piece that is moved out of the way at first is the last one, and is written over itself. As it comes, that
+                # is mended by a checksum of each 4096 bytes, and a drive that writes by 512 can leave some that are neither
+                # what was there nor what is to be. With a journal all of it is in the file of the header first; it has room
+                # for a little less than 16 MiB)
+                cryptsetup('reencrypt', '--decrypt', '--init-only', '--device-size', count * BLOCK, '--header', out,
+                           '--resilience', 'journal', '--hotzone-size', MOVED, '--force-offline-reencrypt', '--key-file', '{0}',
+                           o.path, keys=[self.key])
+                o.close()
+                with open(out, 'rb') as f, flash_open():
+                    flash_put(OUTSIDE, f.read())
+                # (the first block of the overlay is the last one of the partition, which nothing needs)
+                self.first.keep(o, lambda b: b == last or b >= count + off, lambda b: b or last, stays=16 * MIB, step='convert')
+        finally:
+            dm('remove', '--retry', self.BASE, may=None)
+            with contextlib.suppress(OSError):
+                os.unlink(out)
+        self.first.apply()
+
+    def first_block(self):
+        """Everything is in its place but this one: from now on the partition is an ext4"""
+        last = self.last_block() * BLOCK
+        if read_at(self.dev, 0, 6) == MAGIC:
+            first = read_at(self.dev, last, BLOCK)
+            if first[1080:1082] != b'\x53\xef':
+                raise Failed('the first block of the storage is not in its place')
+            # (what says that it is LUKS goes last. While it is there the other copy is whole; after it, that one is not read
+            # any more: a cut can leave it erased in part)
+            write_blocks(self.dev, [(512, first[512:])])
+            write_blocks(self.dev, [(0, first[:512])])
+        if not is_ext4(self.dev):
+            raise Failed('the first block of the storage is not in its place')
+        write_blocks(self.dev, [(last, bytes(BLOCK))])
+
+    # -- the keys
+
+    def key_now(self, why=None):
+        """A key that opens the storage, from what opens it by itself, or typed: in self.key, and its kind in self.by; kept for
+        the next program of this start. Exits as the usage says where there is none"""
+        self.find_key(why)
+        self.remember()
+
+    def remember(self):
+        with open(KEY, 'wb') as f:
+            f.write(self.by.encode() + b'\n' + self.key)
+
+    def find_key(self, why):
+        st = self.state
+        luks = Luks(self.dev, OUTSIDE if st.get('do') == 'decrypt' and st.get('step') == 'convert' else None)
+        if not any(k.get('type') == 'luks2' for k in luks.read().get('keyslots', {}).values()):
+            # (nothing that anybody types would open it: it is said, and not asked)
+            raise Failed('the header of the storage has no key left')
+        tpm = self.tpm()
+        with contextlib.suppress(OSError), open(KEY, 'rb') as f:
+            self.by, _, self.key = f.read().partition(b'\n')
+            self.by = self.by.decode()
+            if luks.opens(self.key):
+                return
+        if st.get('record'):
+            text = recovery_text(tpm.give(st['record']) or b'')
+            if text and luks.opens(text.encode()):
+                self.key, self.by = text.encode(), 'recovery'
+                return
+            why = why or 34838
+        pins = []
+        for _, t in luks.tokens():
+            got = tpm.give(t['record']) if t.get('record') else None
+            if t['type'] == 'hades-tpm' and got and luks.opens(got, t['keyslots'][0]):
+                self.key, self.by = got, 'tpm'
+                return
+            if t['type'] == 'hades-pin' and (got or not t.get('record')):
+                pins.append((t['keyslots'][0], got))
+            # (what this computer kept, and its TPM no longer gives: said with other words, and made again)
+            elif t.get('computer') == self.computer():
+                self.was_here = True
+        if self.was_here:
+            log(f'the TPM of this computer does not open the storage: {tpm.why or "it is not asked in this start"}')
+        a, wrong, tries = self.ask(), None, 0
+        while pins and tries < PIN_TRIES:
+            got = a.digits(34812, ([wrong] if wrong else []) + [34815], WAIT_OPEN, [34820, (34821, WAIT_OPEN)], groups=False)
+            self.leave(got)
+            for slot, more in pins:
+                if luks.opens(pin_key(got, more), slot):
+                    self.key, self.by = pin_key(got, more), 'pin'
+                    return
+            wrong, tries = 34819, tries + 1
+            a.wait(34812, wrong, (0, 2, 5, 15, 30)[tries - 1])
+        lines, tries = [34814] if self.was_here else [why] if why else [], 0
+        while True:
+            got = a.digits(34812, ([wrong] if wrong else []) + lines + [34813], WAIT_OPEN, [34820, (34821, WAIT_OPEN)])
+            self.leave(got)
+            if luks.opens(got.encode()):
+                self.key, self.by = got.encode(), 'recovery'
+                return
+            wrong, tries = 34818, tries + 1
+            a.wait(34812, wrong, min(2 ** tries, 60))
+
+    def leave(self, got):
+        if got in (None, 'back', 'off'):
+            self.asker.end()
+            log({'back': 'the storage stays closed in this start, as chosen at the computer', 'off': 'turned off at the question'}
+                .get(got, 'nobody opened the storage'))
+            sys.exit(3 if got == 'back' else 4)
+
+    def computer(self):
+        """a name of this computer for the list of the settings, which is no key: its board, as the firmware says it"""
+        words = []
+        for f in 'sys_vendor', 'product_name', 'board_name', 'product_uuid':
+            with contextlib.suppress(OSError):
+                with open(BOARD + f, encoding='utf-8', errors='replace') as h:
+                    words.append(h.read().strip())
+        return hashlib.sha256(('hades-crypt ' + self.uuid() + '\n' + '\n'.join(words)).encode()).hexdigest()[:16]
+
+    def keep_header(self):
+        """A copy of the header in the boot partition, for a drive that fails there. (The one of before goes with its keys;
+        "copy old" in the state: a key of it is not to open anything any more, and a cut left it there)"""
+        Luks(self.dev).sweep()
+        head = read_at(self.dev, 0, 4 * MIB)
+        with flash_open():
+            flash_drop(HEADER)
+            if flash_free() >= 24 * MIB:
+                flash_put(HEADER, head)
+        if self.state.get('copy'):
+            self.state.save(copy=None)
+
+    def header_missing(self):
+        """The boot partition has room for the copy of the header and not the copy of this one: it was written anew by an
+        installer, or the storage came from another drive"""
+        try:
+            with open(HEADER, 'rb') as f:
+                return f.read(BLOCK) != read_at(self.dev, 0, BLOCK)
+        except OSError:
+            return flash_free() >= 24 * MIB
+
+    def new_door(self, door):
+        """What opens it each day on this computer from now on (tpm, pin, or ask: the recovery key). Which it is then"""
+        self.state.save(door=door, copy='old')
+        if door == 'tpm' and not self.keep_tpm():
+            door = None
+        if door == 'pin':
+            # (after a cut it is not known, and is chosen again)
+            pin = self.pin or new_pin(self, 34823)
+            if pin:
+                self.keep_pin(pin)
+            else:
+                door = None
+        if door:
+            self.other_doors(door)
+        return door or 'ask'
+
+    def other_doors(self, door):
+        """What opened it before goes: one with a PIN does not open by itself on this computer, and no PIN is left where none
+        is typed. (Also after a cut in new_door, where the new one is there already)"""
+        luks = Luks(self.dev)
+        if door == 'ask' or luks.tokens(door):
+            for n, t in luks.tokens():
+                if t['type'] == 'hades-pin' and door != 'pin' or t['type'] == 'hades-tpm' and door != 'tpm' and t.get('computer') == self.computer():
+                    luks.forget(n, t['keyslots'])
+        if not self.state.get('do'):
+            self.state.save(door=None)
+
+    def keep_pin(self, pin):
+        """The PIN from now on: with a secret of the TPM of this computer where it has one"""
+        tpm, more = self.tpm(), secrets.token_bytes(32)
+        record = tpm.wrap(more)
+        if record:
+            self.add_key(pin_key(pin, more), 'pin', SLOW, computer=self.computer(), record=record)
+        else:
+            self.add_key(pin_key(pin, None), 'pin', SLOW)
+        log('a PIN opens the storage from now on, ' + ('with the TPM of this computer' if record else
+            f'by itself ({tpm.why or "the TPM is not asked in this start"})'))
+
+    def add_key(self, new, kind, how=FAST, **more):
+        """One more key: the state says its slot until its token is there, so that a cut leaves no slot without a name"""
+        luks = Luks(self.dev)
+        old = [x for x in luks.tokens(kind) if x[1].get('computer') == more.get('computer')]
+        g = luks.add(self.key, new, kind, how, **more)
+        slot = next(g)
+        self.state.save(slot=slot, copy='old')
+        for _ in g:
+            pass
+        for n, t in old:
+            luks.forget(n, t['keyslots'])
+        if old and self.by == kind:
+            # (the one that opened it in this start is gone: what follows opens it with the new one)
+            self.key = new
+            self.remember()
+        self.state.save(slot=None)
+
+    def clean_slot(self):
+        """(a cut between a key slot and its token)"""
+        s = self.state.get('slot')
+        if s is None:
+            return
+        luks = Luks(self.dev)
+        j = luks.read()
+        if s in j.get('keyslots', {}) and len(j['keyslots']) > 1 and not any(s in t.get('keyslots', []) for t in j.get('tokens', {}).values()):
+            cryptsetup('luksKillSlot', self.dev, s)
+        # (and of two tokens for the same, the one of before goes)
+        mine = next((t for _, t in luks.tokens() if s in t['keyslots']), None)
+        for n, t in luks.tokens():
+            if mine and s not in t['keyslots'] and (t['type'], t.get('computer')) == (mine['type'], mine.get('computer')):
+                luks.forget(n, t['keyslots'])
+        self.state.save(slot=None)
+
+    def keep_tpm(self):
+        """This computer opens it by itself from now on. False, and why in the log"""
+        tpm, secret = self.tpm(), secrets.token_bytes(32)
+        record = tpm.wrap(secret)
+        if not record:
+            log(f'this computer does not open the storage by itself: {tpm.why or "its TPM is not asked in this start"}')
+            return False
+        self.add_key(secret, 'tpm', computer=self.computer(), record=record)
+        log('this computer opens the storage by itself from now on (its TPM keeps a key of it)')
+        return True
+
+    def about(self):
+        """For the settings: what opens it each day on this computer, how many others keep a key of it, and whether a
+        conversion is not at its end. Nothing of the keys"""
+        me, t = self.computer(), [x for _, x in Luks(self.dev).tokens()]
+        here = {x['type'] for x in t if x.get('computer') in (None, me)}
+        print('about ' + json.dumps({'door': 'pin' if 'hades-pin' in here else 'tpm' if 'hades-tpm' in here else 'ask',
+                                     'others': len({x.get('computer') for x in t} - {None, me}), 'do': self.state.get('do', '')}),
+              flush=True)
+
+    def open(self):
+        """The storage open: the path of its device"""
+        module('dm-crypt')
+        return Luks(self.dev).open(NAME, self.key)
+
+
+# ---- what the init asks for
+
+def start(s):
+    st = s.state.load()
+    if os.path.exists(MAPPED):
+        # (open already in this start, and nothing was changed that closes it)
+        with open(KEY, 'rb') as f:
+            print('opened ' + f.readline().decode().strip(), flush=True)
+        return MAPPED
+    s.first.apply()
+    luks = is_luks(s.dev)
+    if luks and not st.get('do') and Luks(s.dev).busy():
+        # (its boot partition was written anew before the end)
+        st.save(do='encrypt', step='convert')
+    if not st.get('do'):
+        tidy()
+    if st.get('do') and os.path.exists(LATER):
+        s.key_now()
+    elif st.get('do'):
+        if st['do'] == 'encrypt' and st['step'] in ('room', 'first'):
+            if not begun_again(s):
+                return s.dev
+        elif st['do'] == 'encrypt' or st['step'] != 'last' and not back_already(s):
+            s.key_now()
+        s.encrypt() if st['do'] == 'encrypt' else s.decrypt()
+        s.asker.end()
+        if not is_luks(s.dev):
+            return s.dev
+    elif not luks:
+        if st.get('on') and not is_ext4(s.dev):
+            raise Failed('the header of the encrypted storage is gone (the boot partition has a copy: hades-crypt.header)')
+        if st and not st.get('grow'):
+            # (made again as one that is not encrypted, by an installer or another system)
+            st.drop()
+            with flash_open():
+                flash_drop(HEADER, OUTSIDE)
+        return s.dev
+    else:
+        s.key_now()
+        # (first of all: what a cut left to be done can take the very key that opened it, and nothing after this stops a start)
+        s.open()
+        try:
+            settle(s)
+        except (Failed, OSError) as e:
+            log(f'the storage is open, and what was left to do with its keys waits for the next start: {e}')
+        if s.asker:
+            s.asker.end()
+    print('opened ' + s.by, flush=True)
+    s.about()
+    return MAPPED if os.path.exists(MAPPED) else s.open()
+
+
+def settle(s):
+    """What a cut left undone in the keys, the copy of the header, and what this computer keeps of them from now on"""
+    st = s.state
+    s.clean_slot()
+    if st.get('door'):
+        s.other_doors(st['door'])
+    if os.path.exists(OUTSIDE):
+        # (of a way back that was given up. The header of the storage itself has just been opened: nothing needs this one)
+        with flash_open():
+            flash_drop(OUTSIDE)
+    # (typed on a computer that can keep a key: it may open it by itself from now on, or with a PIN where it had one. Not with
+    # the recovery key of before, where a cut left it and it has just gone: the next start asks for the new one)
+    if (s.by == 'recovery' and s.args.get('tpm') == 'yes' and not os.path.exists(ASKED) and s.tpm().wrap(bytes(32)) and
+            Luks(s.dev).opens(s.key)):
+        pin = bool(Luks(s.dev).tokens('pin'))
+        if s.was_here and not pin or s.ask().yes(34812, [34841 if pin else 34831]):
+            pin = new_pin(s, 34812) if pin else None
+            s.keep_pin(pin) if pin else s.keep_tpm()
+    if st.get('copy') or s.header_missing():
+        s.keep_header()
+    if not st.get('on'):
+        st.save(on='yes')
+
+
+def back_already(s):
+    """The way back was cut at its very end. cryptsetup deletes the keys there, before the state says that it is done: no key
+    would open anything, and there is nothing left to open"""
+    return s.state['step'] == 'convert' and Luks(s.dev, OUTSIDE).ended()
+
+
+def tidy():
+    """What a cut left of the files that were being written: with nothing under way, nothing of it is needed"""
+    left = [os.path.join(FLASH, n) for n in os.listdir(FLASH) if n.startswith('hades-crypt') and n.endswith('.new')]
+    if left:
+        with flash_open():
+            flash_drop(*left)
+
+
+def begun_again(s):
+    """The key of an encryption that was cut before the header was there: the one that the TPM kept, or typed again. False:
+    it is left at that"""
+    st = s.state
+    text = recovery_text(s.tpm().give(st['record']) or b'') if st.get('record') else None
+    if not text or not hmac.compare_digest(check_sum(st['salt'], text), st['sum']):
+        text = typed_new(s, st['salt'], st['sum'], [34838, 34811], 34823)
+    if not text:
+        s.cancel('not typed')
+        return False
+    s.key, s.by = text.encode(), 'recovery'
+    s.remember()
+    return True
+
+
+def typed_new(s, salt, want, lines, title):
+    """The recovery key that the settings showed, typed here; None: it was not, in time"""
+    a, wrong = s.ask(), None
+    while True:
+        got = a.digits(title, ([wrong] if wrong else []) + lines, WAIT_ASK, [(34822, WAIT_ASK)])
+        if got in (None, 'back', 'off'):
+            a.end()
+            return None
+        if hmac.compare_digest(check_sum(salt, got), want):
+            return got
+        wrong = 34818
+
+
+def request_of(path):
+    """What the settings asked for: lines "word value"; None where it is not a request"""
+    with open(path, encoding='ascii', errors='replace') as f:
+        r = dict(line.split(' ', 1) for line in f.read(2048).split('\n') if ' ' in line)
+    hexs = all(re.fullmatch(r'[0-9a-f]{%d}' % n, r.get(k, '')) for k, n in (('salt', 32), ('sum', 64)))
+    do = r.get('do')
+    if do in ('encrypt', 'recovery') and not hexs or do in ('encrypt', 'door') and r.get('door') not in ('tpm', 'pin', 'ask'):
+        return None
+    return r if do in ('encrypt', 'decrypt', 'recovery', 'door', 'computers') else None
+
+
+def new_pin(s, title):
+    """A PIN, typed twice; None: nobody typed one, in time"""
+    a, wrong = s.ask(), []
+    while True:
+        one = a.digits(title, wrong + [34833], WAIT_ASK, [(34822, WAIT_ASK)], groups=False)
+        if one in (None, 'back', 'off'):
+            return None
+        if weak(one):
+            wrong = [34839]
+            continue
+        two = a.digits(title, [34834], WAIT_ASK, [(34822, WAIT_ASK)], groups=False)
+        if two in (None, 'back', 'off'):
+            return None
+        if one == two:
+            return one
+        wrong = [34835]
+
+
+def able(s):
+    """Why a storage that is not encrypted cannot be, or None: looked at before anything is asked"""
+    if is_luks(s.dev) or not is_ext4(s.dev):
+        return 'the storage is not an ext4'
+    fs = Ext4(s.dev)
+    if fs.count * BLOCK > s.size:
+        return 'the file system is larger than its partition'
+    if not re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', fs.uuid):
+        return 'the file system has no UUID'
+    if First(s.dev, s.state).list_room() < 32 * MIB:
+        return 'there have to be 64 MiB free in the boot partition'
+    if memory() < 768 * MIB:
+        return 'there is not enough memory'
+    with open('/proc/cmdline', encoding='utf-8', errors='replace') as f:
+        if ' disk=LABEL=' in ' ' + f.read():
+            return 'the boot menus find the storage by its name, which an encrypted one does not have'
+    return None
+
+
+def do(s, request):
+    r = request_of(request)
+    os.unlink(request)
+    said = done(s, r) if r else 'not a request'
+    if s.asker:
+        s.asker.end()
+    if said:
+        print('result crypt: ' + said, flush=True)
+    return 1 if said else 0
+
+
+def done(s, r):
+    """The words of the result where nothing was changed, or None: what was done has said it"""
+    st = s.state.load()
+    with open(ASKED, 'w', encoding='ascii'):
+        pass
+    if r['do'] == 'encrypt':
+        why = able(s)
+        if why:
+            return f'failed ({why})'
+        text = typed_new(s, r['salt'], r['sum'], [34811], 34810)
+        if text and r['door'] == 'pin':
+            s.pin = new_pin(s, 34810)
+        if not text or r['door'] == 'pin' and not s.pin:
+            return 'not typed'
+        s.key, s.by = text.encode(), 'recovery'
+        s.remember()
+        st['uuid'] = Ext4(s.dev).uuid
+        st.save(do='encrypt', step='room', door=r['door'], salt=r['salt'], sum=r['sum'], record=s.tpm().wrap(recovery_bytes(text)))
+        s.encrypt()
+        return None
+    if not is_luks(s.dev) or st.get('do'):
+        return 'failed (the storage is not encrypted, or not yet)'
+    if r['do'] == 'decrypt' and flash_free() < BACK_ROOM:
+        return f'failed (there have to be {BACK_ROOM // MIB} MiB free in the boot partition)'
+    s.key_now()
+    s.clean_slot()
+    if r['do'] == 'decrypt':
+        if os.path.exists(MAPPED):
+            cryptsetup('close', NAME)
+        st['uuid'] = s.uuid()
+        st.save(do='decrypt', step='room')
+        s.decrypt()
+        return None
+    if r['do'] == 'recovery':
+        text = typed_new(s, r['salt'], r['sum'], [34837], 34836)
+        if not text:
+            return 'not typed'
+        s.add_key(text.encode(), 'recovery')
+        said = 'new recovery key'
+    elif r['do'] == 'door':
+        if r['door'] == 'pin':
+            s.pin = new_pin(s, 34812)
+            if not s.pin:
+                return 'not typed'
+        if s.new_door(r['door']) != r['door']:
+            return 'failed (the TPM of this computer cannot keep a key)'
+        said = 'opens ' + r['door']
+    else:
+        luks = Luks(s.dev)
+        st.save(copy='old')
+        for n, t in luks.tokens():
+            if t.get('computer') not in (None, s.computer()):
+                luks.forget(n, t['keyslots'])
+        said = 'the other computers forgotten'
+    s.keep_header()
+    print('result crypt: ' + said, flush=True)
+    s.about()
+    return None
+
+
+def grow(s):
+    """The ext4 as large as its device, while it is mounted (the kernel does it with its journal)"""
+    st = s.state.load()
+    if not st.get('grow'):
+        return 0
+    got = run('/usr/sbin/resize2fs', s.args['mounted'], may=None)
+    if got.returncode:
+        log('the storage could not be made as large as its partition again: the next start tries again')
+        return 0
+    if st.get('on'):
+        st.save(grow=None)
+    else:
+        st.drop()
+    return 0
+
+
+def main(argv):
+    what, dev, rest = (argv + ['', ''])[0], (argv + ['', ''])[1], argv[2:]
+    more = {}
+    if what == 'do' and rest:
+        more['request'], rest = rest[0], rest[1:]
+    while len(rest) > 1 and rest[0] in ('--tpm', '--lang', '--drawn', '--mounted'):
+        more[rest[0][2:]], rest = rest[1], rest[2:]
+    if what not in ('start', 'do', 'grow') or not dev or rest or what == 'do' and 'request' not in more:
+        sys.stderr.write(__doc__)
+        return 2
+    os.umask(0o077)
+    if what in ('start', 'do'):
+        os.makedirs(WORK, exist_ok=True)
+        # (cryptsetup makes a file of its own where it is run: the header of what it encrypts)
+        os.chdir(WORK)
+    try:
+        if not stat.S_ISBLK(os.stat(dev).st_mode):
+            raise Failed(f'{dev} is not a device')
+        s = Storage(dev, more)
+        if what == 'start':
+            dev = start(s)
+            mend_ext4(dev)
+            ready_to_grow(s.state, dev)
+            print('device ' + dev, flush=True)
+            return 0
+        if what == 'do':
+            return do(s, more['request'])
+        return grow(s)
+    except Exception as e:  # pylint: disable=broad-except
+        # (what another exception says could have in it something that was typed: only where it was)
+        at = e.__traceback__
+        while at.tb_next:
+            at = at.tb_next
+        words = str(e) if isinstance(e, (Failed, OSError)) else f'{type(e).__name__} in the line {at.tb_lineno}'
+        log('failed: ' + words.replace('\n', ' ')[:300])
+        if what == 'start':
+            with contextlib.suppress(Exception):
+                s.ask().tell(34842, [34844], 60)
+                s.asker.end()
+        elif what == 'do':
+            print('result crypt: failed (' + words.replace('\n', ' ')[:200] + ')', flush=True)
+            with contextlib.suppress(Exception):
+                s.asker.end()
+        return 5
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
