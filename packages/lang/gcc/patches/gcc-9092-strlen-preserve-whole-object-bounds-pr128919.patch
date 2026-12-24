@@ -1,0 +1,214 @@
+From d86e448544d935405aba21bada280d8198d63dc0 Mon Sep 17 00:00:00 2001
+From: Kyrylo Tkachov <ktkachov@nvidia.com>
+Date: Tue, 24 Nov 2026 03:06:05 -0800
+Subject: [PATCH] strlen: Do not narrow string length bound to a member of a
+ whole-struct pointer [PR128919]
+
+v2 to address Sashiko comments.
+
+get_maxbound narrows the maximum length of a string to the size of the
+struct member found at the pointer offset.  This was added for
+-Wformat-overflow (PR104119) to handle MEM [&s, member-offset], the
+folded form of a member access.  The same narrowing applies to a plain
+&s, which cannot be told apart from &s.first_member.  A string written
+through (char *) &s may legitimately span several members, so the
+narrowed bound is wrong.
+
+In the testcase the PHI <&x, "xy"> gets a maximum length of 3 from the
+4-byte member x.a instead of 7.  handle_builtin_string_cmp then
+concludes that the strncmp result is non-zero and records ~[0,0] as its
+range, and VRP folds the "== 0" test to false.
+
+Only narrow when PTR is the address, directly or through its SSA_NAME
+definition, of an object that has the type of the member found at the
+offset.  That is the case for &s.member and for the folded form
+MEM <member-type> [&s + member-offset].  It is not the case for &s, for
+the address of a struct inside another object, or for byte arithmetic on
+a char pointer, which has the type char.
+
+The bound was computed from the pointer stored in the strinfo.  That
+pointer can be the address of an earlier access to the same offset, for
+example &x.a for a string later written through &x.  Use the pointer that
+is being queried instead.
+
+Bootstrapped and tested on aarch64-linux-gnu.
+
+gcc/ChangeLog:
+
+	PR tree-optimization/128919
+	* tree-ssa-strlen.cc (member_address_p): New function.
+	(get_maxbound): Use it to limit the narrowing to member addresses.
+	(get_range_strlen_dynamic): Pass SRC to get_maxbound instead of
+	the pointer of the strinfo.
+
+gcc/testsuite/ChangeLog:
+
+	PR tree-optimization/128919
+	* gcc.dg/pr128919.c: New test.
+
+Signed-off-by: Kyrylo Tkachov <ktkachov@nvidia.com>
+(cherry picked from commit 2326c62a7b0238776b25c3688f2817dcbd8b6382)
+(cherry picked from commit d86e448544d935405aba21bada280d8198d63dc0)
+---
+ gcc/testsuite/gcc.dg/pr128919.c | 92 +++++++++++++++++++++++++++++++++
+ gcc/tree-ssa-strlen.cc          | 29 +++++++++--
+ 2 files changed, 118 insertions(+), 3 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/pr128919.c
+
+diff --git a/gcc/testsuite/gcc.dg/pr128919.c b/gcc/testsuite/gcc.dg/pr128919.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/pr128919.c
+@@ -0,0 +1,92 @@
++/* PR tree-optimization/128919 */
++/* { dg-do run } */
++/* { dg-options "-O2" } */
++
++struct S { char a[4]; char b[4]; };
++
++__attribute__((noipa)) int
++f (int c, const char *s)
++{
++  struct S x;
++  if (__builtin_strlen (s) > 7)
++    return 0;
++  __builtin_strcpy ((char *) &x, s);
++  const char *p = c ? (char *) &x : "xy";
++  return __builtin_strncmp (p, "abcdefgh", 6) == 0;
++}
++
++struct S3 { char a[4]; char b[4]; char c[4]; };
++
++/* The address of the second member computed from the address of the struct
++   does not identify the member either.  */
++
++__attribute__((noipa)) int
++g (int c, const char *s)
++{
++  struct S3 x;
++  if (__builtin_strlen (s) > 7)
++    return 0;
++  __builtin_strcpy ((char *) &x + 4, s);
++  const char *p = c ? (char *) &x + 4 : "xy";
++  return __builtin_strncmp (p, "abcdefgh", 6) == 0;
++}
++
++/* The address of the second member through a char pointer variable.  */
++
++__attribute__((noipa)) int
++h (int c, const char *s)
++{
++  struct S3 x;
++  if (__builtin_strlen (s) > 7)
++    return 0;
++  char *q = (char *) &x;
++  __builtin_strcpy (q + 4, s);
++  const char *p = c ? q + 4 : "xy";
++  return __builtin_strncmp (p, "abcdefgh", 6) == 0;
++}
++
++union U { struct S x; };
++
++/* The address of a struct that is a member of a union.  */
++
++__attribute__((noipa)) int
++i (int c, const char *s)
++{
++  union U u;
++  if (__builtin_strlen (s) > 7)
++    return 0;
++  __builtin_strcpy ((char *) &u.x, s);
++  const char *p = c ? (char *) &u.x : "xy";
++  return __builtin_strncmp (p, "abcdefgh", 6) == 0;
++}
++
++/* A string through the whole struct after a string was written to its
++   first member.  */
++
++__attribute__((noipa)) int
++j (int c, const char *s)
++{
++  struct S x;
++  if (__builtin_strlen (s) > 7)
++    return 0;
++  __builtin_strcpy (x.a, "12");
++  __builtin_strcpy ((char *) &x, s);
++  const char *p = c ? (char *) &x : "xy";
++  return __builtin_strncmp (p, "abcdefgh", 6) == 0;
++}
++
++int
++main ()
++{
++  if (!f (1, "abcdefg") || f (0, "abcdefg"))
++    __builtin_abort ();
++  if (!g (1, "abcdefg") || g (0, "abcdefg"))
++    __builtin_abort ();
++  if (!h (1, "abcdefg") || h (0, "abcdefg"))
++    __builtin_abort ();
++  if (!i (1, "abcdefg") || i (0, "abcdefg"))
++    __builtin_abort ();
++  if (!j (1, "abcdefg") || j (0, "abcdefg"))
++    __builtin_abort ();
++  return 0;
++}
+diff --git a/gcc/tree-ssa-strlen.cc b/gcc/tree-ssa-strlen.cc
+--- a/gcc/tree-ssa-strlen.cc
++++ b/gcc/tree-ssa-strlen.cc
+@@ -1141,6 +1141,27 @@ get_range_strlen_phi (tree src, gphi *phi,
+   return true;
+ }
+ 
++/* Return true if PTR is the address of an object of the type of the
++   field FLD, either directly or via the SSA_NAME assigned that address.
++   The address of a member has the type of the member, while a pointer to
++   the whole struct or one computed with byte arithmetic does not identify
++   a member, since a string written through it may span several members.  */
++
++static bool
++member_address_p (tree ptr, tree fld)
++{
++  if (TREE_CODE (ptr) == SSA_NAME)
++    {
++      gassign *def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (ptr));
++      if (!def || gimple_assign_rhs_code (def) != ADDR_EXPR)
++	return false;
++      ptr = gimple_assign_rhs1 (def);
++    }
++  return TREE_CODE (ptr) == ADDR_EXPR
++	 && (TYPE_MAIN_VARIANT (TREE_TYPE (TREE_OPERAND (ptr, 0)))
++	     == TYPE_MAIN_VARIANT (TREE_TYPE (fld)));
++}
++
+ /* Return the maximum possible length of the string PTR that's less
+    than MAXLEN given the size of the object of subobject it points
+    to at the given STMT.  MAXLEN is the maximum length of the string
+@@ -1164,7 +1185,9 @@ get_maxbound (tree ptr, gimple *stmt, offset_int maxlen,
+ 
+   /* Try to determine the maximum from the subobject at the offset.
+      This handles MEM [&some-struct, member-offset] that's often
+-     the result of folding COMPONENT_REF [some-struct, member].  */
++     the result of folding COMPONENT_REF [some-struct, member].  A pointer
++     to the whole struct is not narrowed, since a string written through
++     it may span several members.  */
+   tree reftype = TREE_TYPE (aref.ref);
+   if (!RECORD_OR_UNION_TYPE_P (reftype)
+       || aref.offrng[0] != aref.offrng[1]
+@@ -1173,7 +1196,7 @@ get_maxbound (tree ptr, gimple *stmt, offset_int maxlen,
+ 
+   HOST_WIDE_INT off = aref.offrng[0].to_shwi ();
+   tree fld = field_at_offset (reftype, NULL_TREE, off);
+-  if (!fld || !DECL_SIZE_UNIT (fld))
++  if (!fld || !DECL_SIZE_UNIT (fld) || !member_address_p (ptr, fld))
+     return wide_int_to_tree (size_type_node, maxlen);
+ 
+   offset_int size = wi::to_offset (DECL_SIZE_UNIT (fld));
+@@ -1298,7 +1321,7 @@ get_range_strlen_dynamic (tree src, gimple *stmt,
+ 	      pdata->minlen = wide_int_to_tree (type, vr.lower_bound ());
+ 	      pdata->maxlen = wide_int_to_tree (type, vr.upper_bound ());
+ 	      offset_int max = offset_int::from (vr.upper_bound (0), SIGNED);
+-	      if (tree maxbound = get_maxbound (si->ptr, stmt, max, ptr_qry))
++	      if (tree maxbound = get_maxbound (src, stmt, max, ptr_qry))
+ 		pdata->maxbound = maxbound;
+ 	      else
+ 		pdata->maxbound = pdata->maxlen;
