@@ -8,11 +8,14 @@
 //   link_test FOLDER HOW-MANY-AT-RANDOM
 
 #include "MeterLink.h"
+#include "Plugged.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <random>
 #include <set>
@@ -44,7 +47,13 @@ const std::vector<std::string> GOOD{"hades-meter 1\n", "ok model=i1d3 black=no a
 class Server
 {
 public:
-  Server(std::vector<std::string> lines, bool closes = false, int milliseconds = 0) : m_lines(std::move(lines))
+  // (of each connection; the last, of all those that come after it)
+  struct Each
+  {
+    std::vector<std::vector<std::string>> of;
+  };
+  Server(std::vector<std::string> lines, bool closes = false, int milliseconds = 0) : Server(Each{{std::move(lines)}}, closes, milliseconds) {}
+  Server(Each each, bool closes, int milliseconds = 0) : m_each(std::move(each.of))
   {
     m_path = g_folder + "/link.sock";
     unlink(m_path.c_str());
@@ -57,11 +66,12 @@ public:
     m_thread = std::thread(
         [this, closes, milliseconds]
         {
-          while (true)
+          for (size_t connection = 0;; ++connection)
           {
             const int one = accept(m_listen, nullptr, nullptr);
             if (one < 0)
               return;
+            const std::vector<std::string>& m_lines = m_each[std::min(connection, m_each.size() - 1)];
             for (size_t i = 0; i < m_lines.size(); ++i)
             {
               if (i > 0 && !Heard(one))
@@ -103,7 +113,7 @@ private:
       said.append(part, static_cast<size_t>(size));
     return size > 0;
   }
-  std::vector<std::string> m_lines;
+  std::vector<std::vector<std::string>> m_each;
   std::string m_path;
   int m_listen;
   std::thread m_thread;
@@ -116,7 +126,7 @@ std::vector<std::string> Changed(size_t at, const std::string& line)
   return lines;
 }
 
-const std::set<std::string> WORDS{"", "none", "busy", "wrong", "locked", "gone", "silent", "black", "light", "position", "bright", "misread", "impossible", "unsupported", "file", "internal",
+const std::set<std::string> WORDS{"", "none", "busy", "wrong", "codes", "locked", "gone", "silent", "black", "light", "position", "bright", "misread", "impossible", "unsupported", "file", "internal",
                                   "absent", "stopped", "nonsense"};
 
 bool Can(const Reading& reading)
@@ -172,7 +182,7 @@ int main(int argc, char** argv)
     Check(link.Open().empty() && link.Choose("lcd").empty() && link.Read().error.empty(), "letter by letter it is the same");
   }
   {
-    Server server({}, true);
+    Server server(std::vector<std::string>{}, true);
     CMeterLink link(server.Path(), 2.0);
     Check(link.Open() == "busy", "a connection that is closed at once: another has the meter");
   }
@@ -216,6 +226,45 @@ int main(int argc, char** argv)
       const bool open = link.Open().empty() && link.Chosen() == "any";
       link.Close();
       Check(open && server.said == "open\ntypes\n", "opened anew, it has nothing of what was chosen before");
+    }
+  }
+  {
+    // a meter that asks for codes: they are said to the one that asks, on another connection (that of before is still
+    // ending the first time), and again once it was unplugged
+    const std::string codes = "disppro disppro 00000001 00000002\n";
+    const std::string told = "codes " + std::to_string(codes.size()) + '\n' + codes;
+    const std::vector<std::string> asks{GOOD[0], "error codes\n"}, opens{GOOD[0], "ok\n", GOOD[1], GOOD[2], "ok\n"};
+    {
+      Server server(Server::Each{{asks}}, true);
+      CMeterLink link(server.Path(), 3.0);
+      Check(link.Open() == "codes" && !link.IsOpen() && server.said == "open\n", "a meter that asks for codes, and there are none: \"codes\"");
+    }
+    {
+      Server server(Server::Each{{asks, {}, opens, asks, opens}}, true);
+      CMeterLink link(server.Path(), 3.0);
+      const bool open = link.Open(codes).empty() && link.IsOpen() && link.Choose("lcd").empty() && link.Read().error == "gone";
+      Check(open && server.said == "open\n" + told + "open\ntypes\ntype 1\n", "with them it opens, and is told them when it asks");
+      server.said.clear();
+      const bool back = link.Again().empty() && link.Chosen() == "lcd";
+      link.Close();
+      Check(back && server.said == "open\n" + told + "open\ntypes\ntype 1\n", "... and once more when it is plugged in again");
+    }
+    {
+      Server server(GOOD);
+      CMeterLink link(server.Path(), 3.0);
+      const bool open = link.Open(codes).empty();
+      link.Close();
+      Check(open && server.said == "open\ntypes\n", "one that does not ask is told nothing of them");
+    }
+    {
+      Server server(Server::Each{{asks, {GOOD[0], "ok\n", "error locked\n"}}}, true);
+      CMeterLink link(server.Path(), 3.0);
+      Check(link.Open(codes) == "locked" && !link.IsOpen() && server.said == "open\n" + told + "open\n", "none of them is its own: \"locked\", and it is not asked again");
+    }
+    {
+      Server server(Server::Each{{asks, {GOOD[0], "error codes\n"}}}, true);
+      CMeterLink link(server.Path(), 3.0);
+      Check(link.Open(codes) == "codes" && server.said == "open\n" + told, "they are no codes: \"codes\"");
     }
   }
   {
@@ -303,6 +352,37 @@ int main(int argc, char** argv)
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     other.join();
     Check(open && error == "stopped" && took < 1.0 && !link.IsOpen(), "somebody ends it while it waits for a reading: it is over in " + std::to_string(took) + " s");
+  }
+
+  {
+    // what is in the USB ports (/sys/bus/usb/devices, in a folder that is made here)
+    namespace fs = std::filesystem;
+    const fs::path ports = g_folder + "/ports";
+    fs::remove_all(ports);
+    const auto plug = [&ports](const std::string& where, const std::string& vendor, const std::string& product)
+    {
+      fs::create_directories(ports / where);
+      std::ofstream(ports / where / "idVendor") << vendor;
+      std::ofstream(ports / where / "idProduct") << product;
+    };
+    Check(MetersPlugged(ports).empty(), "no ports: no meters");
+    plug("1-2", "046d\n", "c52b\n");
+    plug("1-3", "0765\n", "50");
+    plug("usb1", "", "");
+    fs::create_directories(ports / "1-2:1.0");
+    std::ofstream(ports / "a file") << "0765:5020";
+    const MetersInUsb none = MetersPlugged(ports);
+    Check(none.empty(), "a mouse, one that says half of what it is, and one that says nothing: no meters");
+    plug("1-4", "0765\n", "5020\n");
+    plug("2-1.3", "085c\n", "0a0b\n");
+    const MetersInUsb two = MetersPlugged(ports);
+    Check(two.size() == 2 && NewOnes(none, two).size() == 2 && NewOnes(none, two)[0].starts_with("i1Display"), "two meters");
+    Check(NewOnes(two, two).empty(), "nothing new");
+    fs::remove_all(ports / "2-1.3");
+    Check(NewOnes(two, MetersPlugged(ports)).empty() && MetersPlugged(ports).size() == 1, "one goes: nothing new");
+    plug("1-4", "273f\n", "1004\n");
+    Check(NewOnes(two, MetersPlugged(ports)) == std::vector<std::string>{"ColorHug2"}, "another meter in the same place");
+    fs::remove_all(ports);
   }
 
   // anything else, at random: letters changed, taken out, said twice, lines in another order

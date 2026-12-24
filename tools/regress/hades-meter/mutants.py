@@ -18,6 +18,7 @@ MUTANTS = {
     'number-of-the-table': ('lists', P + 'observer.h', '0.2718079, ', '0.2781079, ', '^FAIL: and each of its values'),
     'meter-not-allowed': ('lists', 'package/udev.d/70-hades-meter.rules', 'ATTR{idProduct}=="0a0b"', 'ATTR{idProduct}=="0a0c"',
                           '^FAIL: its user may open the meters'),
+    'not-told-of': ('lists', M + 'Plugged.cpp', '    {"085c:0a0b"', '    {"085c:0a0c"', '^FAIL: the player knows the same ones'),
     'for-everybody': ('lists', 'package/system.d/hades-meter.socket', 'SocketMode=0600', 'SocketMode=0666', '^FAIL: only its socket'),
 
     'any-source': ('codes', 'packages/graphics/argyll/without_codes.py',
@@ -36,6 +37,11 @@ MUTANTS = {
     'a-mark': ('codes', G, 'where or name', "(where or name).split('!')[0]", '^FAIL: in a folder with the mark'),
     'a-yes-anyway': ('codes', G, '1 if found else 2 if closed else 0', '1 if found else 0', '^FAIL: (an archive that is broken|.* is not a yes)'),
 
+    'first-of-two': ('reader', M + 'Codes.cpp', 'if (head == std::string_view::npos || source.find(HEAD, head + 1) != std::string_view::npos)',
+                     'if (head == std::string_view::npos)', '^FAIL: two are not read'),
+    'the-other-half': ('reader', M + 'Codes.cpp', "' ' + first + ' ' + second + '\\n';", "' ' + second + ' ' + first + '\\n';",
+                       '^FAIL: (a table is read|the player reads them)'),
+    'for-who-looks': ('reader', M + 'Codes.cpp', 'O_CLOEXEC | O_NOFOLLOW, 0600);', 'O_CLOEXEC | O_NOFOLLOW, 0644);', '^FAIL: [.]{3} for nobody else'),
 
     # (the first three, and command-for-answer: without the patches of ArgyllCMS)
     'no-room': ('meters', 'argyll/spectro/spydX2.h', 'cinfo[SPYD2024_NOCALIBS]', 'cinfo[SPYDX2_NOCALIBS]', 'SANITIZER'),
@@ -79,9 +85,14 @@ MUTANTS = {
     'any-number': ('link', M + 'MeterLink.cpp', ' ||\n      !(value >= least && value <= most))', ')', '^FAIL: (one that is|a reading that is not|sixty kinds|1500 programs)'),
     'any-letter': ('link', M + 'MeterLink.cpp', 'return c >= 0x20 && c < 0x7f;', 'return true;', '^FAIL: a name with a letter'),
     'waits-on': ('link', M + 'MeterLink.cpp', '    if (m_cancelled)\n    {\n      // (the', '    if (false)\n    {\n      // (the', '^FAIL: somebody ends it'),
-    'forgets': ('link', M + 'MeterLink.cpp', 'wrong.empty() && !file.empty()', 'wrong.empty() && file.empty()', '^FAIL: (it went away|[.]{3} with its kind|and once it is)'),
+    'forgets': ('link', M + 'MeterLink.cpp', 'wrong.empty() && !file.empty()', 'wrong.empty() && file.empty()', '^FAIL: (it went away|[.]{3} with its kind|[.]{3} and once more when|and once it is)'),
     'loses-it-waiting': ('link', M + 'MeterLink.cpp', '    m_meter = meter;\n', '', '^FAIL: (it is not there yet|and once it is)'),
-    'keeps-the-last': ('link', M + 'MeterLink.cpp', '  m_chosen.clear();\n  m_file.clear();\n  return Connect();', '  return Connect();', '^FAIL: opened anew'),
+    'keeps-the-last': ('link', M + 'MeterLink.cpp', '  m_chosen.clear();\n  m_file.clear();\n  m_codes = codes;', '  m_codes = codes;', '^FAIL: opened anew'),
+    'tells-anybody': ('link', M + 'MeterLink.cpp', 'std::string wrong = Greet(false);', 'std::string wrong = m_codes.empty() ? Greet(false) : "codes";',
+                      '^FAIL: (with them it opens|[.]{3} and once more|one that does not ask|none of them is its own|they are no codes)'),
+    'only-once': ('link', M + 'MeterLink.cpp', 'if (wrong != "busy" || m_cancelled)', 'if (true)', '^FAIL: (with them it opens|[.]{3} and once more)'),
+    'each-time': ('link', M + 'Plugged.cpp', 'was == before.end() || was->second != name', 'was == before.end() || was->second == name',
+                  '^FAIL: (nothing new|one goes|another meter in the same place)'),
 
     'cold': ('calibration', M + 'Calibration.cpp', 'facts.fade = std::max(Settle(Grey(1.0), {}), facts.rise);', 'facts.fade = 0.2;', '^FAIL: '),
     'backwards': ('calibration', M + 'Calibration.cpp', 'std::log(light) / std::log(signal)', 'std::log(signal) / std::log(light)', '^FAIL: [.]{3} it says what it has'),
@@ -106,6 +117,7 @@ MUTANTS = {
     'something-over-it': ('guide', M + 'Guide.cpp', 'm_world.Alone(step == Step::MEASURING || step == Step::CHECKING);', 'm_world.Alone(false);',
                           '^FAIL: '),
     'lit-while-waiting': ('guide', M + 'Guide.cpp', '  const bool shown = m_playing < 0 || m_world.Show({});', '  const bool shown = true;', '^FAIL: '),
+    'no-way-back': ('guide', M + 'Guide.cpp', '        return back || m_quit;\n', '        return m_quit || false;\n', '^FAIL: '),
     'old-keys': ('guide', M + 'Guide.cpp', 'if (m_quit || (screen && screen != m_state.screen))', 'if (m_quit)', '^FAIL: '),
     'leaves-it': ('guide', M + 'Guide.cpp', '  m_meter.Close();\n  m_world.End();\n', '  m_meter.Close();\n', '^FAIL: '),
     'as-if-it-played': ('guide', M + 'Guide.cpp', 'Start(hdr, Step::MODE); m_playing != static_cast<int>(hdr))', 'Start(hdr, Step::MODE); step != Step::MODE)',

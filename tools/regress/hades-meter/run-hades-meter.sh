@@ -10,6 +10,8 @@
 #   codes        the codes of the i1Displays, which are in nothing that is published: without_codes.py, which takes them out
 #                of the source of ArgyllCMS, and codes_gate.py, which looks for them, both ways (codes_test.py). With the
 #                archive as Debian has it; the copy that goes with the sources of a release has none to try it with
+#   reader       what the player takes of that archive, once somebody lets it (Kodi: Codes.h), and what it takes of any
+#                other (codes_reader.cpp)
 #   meters       each model: it is known, it reads colours, greys and black, its kinds of display, the light of the room
 #                (meters_test.py)
 #   faults       meters that break, lie, go away or are no meters, and a player that says what it should not
@@ -20,7 +22,7 @@
 #   fuzz         files of corrections and descriptors of USB changed at random (files_fuzz.c)
 #   filter       what the program can still ask of the kernel once it has shut itself in (filter_test.c)
 #   link         the player's side of it (Kodi: xbmc/windowing/gbm/measure/MeterLink.h) with a program at the other end
-#                that says anything (link_test.cpp)
+#                that says anything, and how it knows that a meter was plugged in (link_test.cpp)
 #   calibration  the player's calibration (Kodi: xbmc/windowing/gbm/measure) on displays that are not there, judged by
 #                what they show and not by what their meter says: its numbers, what goes wrong, and a hundred displays at
 #                random, none of which may be worse for it (calibration_test.cpp, displays.h)
@@ -32,7 +34,7 @@
 #                a virtual machine without a network; the meters are plugged into its USB (vm_test.py, usbredir.py).
 #                What its unit alone would let it reach. It needs KVM, and an image made in the build folder
 # and each with the mutants of mutants.py, which must fail.
-# link, calibration, guide and player take Kodi's sources from REGRESS_KODI_GIT, and the headers they need from REGRESS_LE_BUILD.
+# reader, link, calibration, guide and player take Kodi's sources from REGRESS_KODI_GIT, and the headers they need from REGRESS_LE_BUILD.
 # usage: run-hades-meter.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 #   REGRESS_METER_ROUNDS   how many meters broken at random (default 300)
 #   REGRESS_METER_DISPLAYS how many displays at random (default 100)
@@ -57,6 +59,7 @@ prepare() {
   sha=$(rg_pkgvar packages/graphics/argyll PKG_SHA256)
   tb=$(rg_source argyll "argyll-$ver.tar.xz") || { echo "no argyll-$ver.tar.xz in REGRESS_SOURCES"; return 1; }
   mv "$RG_W/le/$PACKAGE" "$T/package"
+  ln -s "$tb" "$T/archive"
   mkdir "$T/argyll"
   tar -xJf "$tb" -C "$T/argyll" --strip-components=1 --wildcards '*/spectro/*.[ch]' '*/xicc/*.[ch]' '*/cgats/*.[ch]' '*/numlib/*.[ch]' '*/doc/Environment.html' &&
     python3 -I "$RG_W/le/packages/graphics/argyll/without_codes.py" --tree "$T/argyll" "$tb" "$sha" || return 1
@@ -120,7 +123,8 @@ build_fuzz() { # <tree> <out>
 # one <test> <tree> <built folder>: runs it
 one() {
   case $1 in
-    lists) python3 "$HERE/lists_check.py" "$2/package" "$2/argyll" gcc $(options "$2") ;;
+    lists) python3 "$HERE/lists_check.py" "$2/package" "$2/argyll" "$2/kodi" gcc $(options "$2") ;;
+    reader) "$3/codes_reader" && python3 "$HERE/codes_test.py" "$2/archive" "$3/work" "$3/codes_reader" ;;
     meters) python3 "$HERE/meters_test.py" "$3/hades-meter" ;;
     faults) python3 "$HERE/faults_test.py" "$3/hades-meter" "$ROUNDS" ;;
     corrections) python3 "$HERE/corrections_test.py" "$3/hades-meter" "$2/package/sources" "$3/samples" ;;
@@ -145,6 +149,8 @@ one() {
 parts() { # <test>: the files of measure/ that it needs
   case $1 in
     kept_test) echo Kept ;;
+    codes_reader) echo Codes ;;
+    link_test) echo MeterLink Plugged ;;
     guide_test) echo Guide GuideWords Calibration DisplayModel MeterLink ;;
     *) echo DisplayModel Calibration MeterLink ;;
   esac
@@ -162,14 +168,18 @@ build_kodi() {
     # (what reads the .cube when a video is played; what of it draws is not used, and nor is libplacebo)
     [ "$3" != calibration_test ] || echo "gcc $c -c $t/dvbridge/dvbridge_lut.c -o $o/kodi/dvbridge_lut.o"
   } | xargs -P "$RG_JOBS" -d '\n' -I{} sh -c '{}' || return 1
-  [ "$3" != calibration_test ] || more="-no-pie -Wl,--unresolved-symbols=ignore-all"
+  case $3 in
+    calibration_test) more="-no-pie -Wl,--unresolved-symbols=ignore-all" ;;
+    codes_reader) more=-l:liblzma.so.5 ;;
+  esac
   # shellcheck disable=SC2086
-  g++ $c $more "$o"/kodi/*.o -o "$o/$3" -lpthread
+  g++ $c "$o"/kodi/*.o $more -o "$o/$3" -lpthread
 }
 make_one() { # <test> <tree> <out>
   case $1 in
     lists) return 0 ;;
     filter) build "$2" "$3" plain ;;
+    reader) rg_fresh "$3" && build_kodi "$2" "$3" codes_reader ;;
     link) rg_fresh "$3" && build_kodi "$2" "$3" link_test ;;
     calibration)
       rg_fresh "$3" && build_kodi "$2" "$3" calibration_test && build_kodi "$2" "$3/fast" calibration_test fast ;;
@@ -251,6 +261,7 @@ stage_codes() {
   done
   rg_rm "$RG_W/codes-mutant" "$RG_W/codes"
 }
+stage_reader() { check reader; }
 stage_meters() { check meters; }
 stage_faults() { check faults; }
 stage_corrections() { check corrections; }
@@ -270,4 +281,4 @@ stage_vm() {
   check vm
 }
 
-rg_main "lists codes meters faults corrections lights fuzz filter link calibration guide player vm" "$@"
+rg_main "lists codes reader meters faults corrections lights fuzz filter link calibration guide player vm" "$@"

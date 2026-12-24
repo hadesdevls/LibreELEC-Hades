@@ -62,6 +62,8 @@ public:
   std::atomic<bool> covered{false};
   bool must = false;
   bool codes = true;
+  int slow = 0; // milliseconds that they take to come
+  int forgets = 0;
   int gone = 0; // after how many readings of a step it is unplugged,
   Step goneIn = Step::MEASURING; // and of which one
   int then = 0; // ... of which something else happens
@@ -181,8 +183,23 @@ public:
     return "a report.txt";
   }
   bool HasCodes() override { return codes; }
-  std::string Fetch() override
+  bool ForgetCodes() override
   {
+    if (!Says("forget").empty())
+      return false;
+    codes = false;
+    ++forgets;
+    return true;
+  }
+  std::string Fetch(const std::function<bool()>& stop) override
+  {
+    // (it takes its time)
+    for (int i = 0; i < slow; ++i)
+    {
+      if (stop())
+        return "stopped";
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     const std::string word = Says("fetch");
     codes = word.empty();
     return word;
@@ -480,6 +497,15 @@ void TheWay()
   }
 }
 
+// Whether it comes to be so, in some seconds
+template<typename Is>
+bool Soon(const Person& p, Is&& is)
+{
+  for (int i = 0; i < 5000 && !is(p.Now()); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  return is(p.Now());
+}
+
 void Codes()
 {
   World w;
@@ -491,7 +517,16 @@ void Codes()
   p.To(Step::CODES);
   Say(p.Then(Press::NEXT, 0, Step::TROUBLE) && p.Now().trouble == "codes-net", "no network: it says so");
   Say(p.Then(Press::AGAIN, 0, Step::CODES) && p.Then(Press::NEXT, 0, Step::TROUBLE) && p.Now().trouble == "codes-bad", "... and that it was not what it should be");
-  Say(p.Then(Press::AGAIN, 0, Step::CODES) && p.Then(Press::NEXT, 0, Step::AIM), "and with them it goes on by itself");
+  w.slow = 20000;
+  p.Then(Press::AGAIN, 0, Step::CODES);
+  Say(p.Then(Press::NEXT, 0, Step::FETCHING) && p.Then(Press::BACK, 0, Step::CODES) && !w.codes, "on their way, they can be left: it asks again");
+  w.slow = 0;
+  Say(p.Then(Press::NEXT, 0, Step::AIM), "and with them it goes on by itself");
+  Say(p.Then(Press::BACK, 0, Step::WELCOME) && Soon(p, [](const State& s) { return s.codes; }), "it says that they are kept");
+  p.Do(Press::FORGET);
+  Say(Soon(p, [](const State& s) { return !s.codes; }) && w.forgets == 1 && p.Now().step == Step::WELCOME, "... and they go when they are told to");
+  p.Do(Press::FORGET);
+  Say(p.Then(Press::NEXT, 0, Step::CODES) && w.forgets == 1, "... once, and the next time it asks");
   p.Do(Press::CLOSE);
   p.Until(Step::CLOSED);
   Over(w, "the codes");
@@ -761,6 +796,14 @@ void Files()
   Say(p.Then(Press::BACK, 0, Step::AIMED) && p.Then(Press::NEXT, 0, Step::KIND), "... and to what the meter read, which is not read again");
   p.Do(Press::PICK, 11);
   Say(p.Until(Step::SIGNAL) && w.kind == "any", "\"I do not know\" is a kind too");
+  p.To(Step::AMOUNT);
+  p.Do(Press::ADVANCED);
+  Soon(p, [](const State& s) { return s.advanced; });
+  p.Do(Press::GAMMA, 1);
+  Soon(p, [](const State& s) { return s.gamma == 1; });
+  p.Do(Press::BACK);
+  Say(Soon(p, [](const State& s) { return !s.advanced; }) && p.Now().step == Step::AMOUNT && p.Now().gamma == 1 && p.Then(Press::BACK, 0, Step::MODE),
+      "back from what is advanced: the list as it was, with what was chosen, and then the step before");
 }
 
 void AtRandom(int many)
@@ -922,7 +965,7 @@ void Offered(int many)
       const auto before = [&now](const State& s)
       {
         return s.screen == now.screen && s.adapt == now.adapt && s.colours == now.colours && s.window == now.window && s.gamma == now.gamma &&
-               s.advanced == now.advanced && s.shown == now.shown && s.report == now.report;
+               s.advanced == now.advanced && s.shown == now.shown && s.report == now.report && s.codes == now.codes;
       };
       const auto late = std::chrono::steady_clock::now() + std::chrono::seconds(20);
       while (before(p.Now()) && std::chrono::steady_clock::now() < late)

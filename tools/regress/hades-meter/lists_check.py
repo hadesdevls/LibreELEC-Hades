@@ -2,7 +2,7 @@
 # Copyright (C) 2026-present Hades
 #
 # What hades-meter takes of ArgyllCMS, and the lists that have to say the same in two places.
-# Usage: lists_check.py PACKAGE ARGYLL (its source, with the patches) COMPILER [OPTION...]
+# Usage: lists_check.py PACKAGE ARGYLL (its source, with the patches) KODI (measure/; or nothing there) COMPILER [OPTION...]
 import os
 import re
 import subprocess
@@ -10,8 +10,8 @@ import sys
 
 from bench import Checks
 
-package, argyll = (os.path.realpath(a) for a in sys.argv[1:3])
-compiler = sys.argv[3:]
+package, argyll, kodi = (os.path.realpath(a) for a in sys.argv[1:4])
+compiler = sys.argv[4:]
 check = Checks()
 read = lambda path: open(path, encoding='utf-8', errors='replace').read()
 
@@ -64,6 +64,9 @@ rule = read(package + '/udev.d/70-hades-meter.rules')
 allowed = ids(rule, r'ATTR\{idVendor\}=="([0-9a-f]{4})", ATTR\{idProduct\}=="([0-9a-f]{4})", GROUP="hadesmeter", MODE="0660"')
 check('its user may open the meters that it knows, and no other device', known == allowed and len(known) == 6 and rule.count('GROUP') == 6,
       (known, allowed))
+if os.path.isdir(kodi):
+    seen = ids(read(kodi + '/measure/Plugged.cpp'), r'\{"([0-9a-f]{4}):([0-9a-f]{4})", "')
+    check('the player knows the same ones when they are plugged in', seen == known, (seen, known))
 
 # ---- the units: its user is the one of the recipe, and nothing of it starts by itself
 unit, sock = (read(package + '/system.d/hades-meter' + e) for e in ('@.service', '.socket'))

@@ -143,6 +143,8 @@ L = {
                          ('videoscreen.hadesprojectorosd', 2)]),
     ],
     ('system', 'picturecalibration'): [
+        # (3.0) the guide that measures the display with a colour meter, before what it makes
+        ('0', None, [('videoscreen.hadesmeter', 1)]),
         # (the 3D LUT of the display, after the mapping to it: up to 1.2.3 a group of Display, expert)
         ('1', '62800', [('videoscreen.hadeslut3d', 3), ('videoscreen.hadeslut3dsdr', 3), ('videoscreen.hadeslut3dhdr', 3),
                          ('videoscreen.hadeslut3drange', 3), ('videoscreen.hadeslut3dsdrgamut', 3)]),

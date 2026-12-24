@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present Hades
 """without_codes.py and codes_gate.py: codes_test.py <the archive of the recipe, as it was downloaded> <work folder>
+With codes_reader (codes_reader.cpp) after them, only what the player reads of that archive.
 
 Everything that has a code in it is made here from that archive, in the work folder, and goes when it ends. No code is
 written in this file, in what it says or in what it leaves.
@@ -84,6 +85,18 @@ check('... and of the driver, the rows of the table alone, line for line',
       top <= changed[0] and changed[-1] < top + 30 and {b.rstrip(b' ') for _, b in map(lines.__getitem__, changed)} == {free})
 codes = [row[2:] for row in without.rows(source)]
 check('there were eleven codes, and there is none', len(codes) == 11 and without.rows(empty) == [])
+if sys.argv[3:]:
+    def read(archive):
+        p = subprocess.run([os.path.join(HERE, sys.argv[3]), archive], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return p.returncode, p.stdout.decode(errors='replace')
+
+    kind = 'i1d3_'  # (before the name of each, in the driver)
+    expected = ''.join('%s %s %08x %08x\n' % (row[0][len(kind):], row[1][len(kind):], *row[2:]) for row in without.rows(source))
+    code, text = read(ORIGINAL)
+    check('the player reads them', code == 0 and text == expected, code)
+    check('... and in the copy there are none for it', read('copy.tar.xz') == (0, ''))
+    print('%s: %d failed of %d checks' % ('FAILED' if failed else 'PASSED', failed, checks))
+    sys.exit(failed != 0)
 
 # what a build has, from either archive
 for name, archive in (('original', ORIGINAL), ('copy', 'copy.tar.xz')):

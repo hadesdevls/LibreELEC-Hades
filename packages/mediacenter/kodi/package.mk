@@ -17,8 +17,9 @@ PKG_DEPENDS_TARGET+=" hades-web"
 # (its filter of system calls, for hades-rescue: libseccomp is not installed to the sysroot, and is found here)
 PKG_DEPENDS_TARGET+=" libseccomp"
 PKG_DEPENDS_CONFIG="libseccomp"
-# Hades: the program that reads a colour meter, for the calibration of the display (it runs only then)
-PKG_DEPENDS_TARGET+=" hades-meter"
+# Hades: the program that reads a colour meter, for the calibration of the display (it runs only then); xz: to read the
+# codes that some meters ask for, of the source of ArgyllCMS as Debian publishes it
+PKG_DEPENDS_TARGET+=" hades-meter xz"
 # Hades: the fonts for the letters that the fonts of Kodi have no glyph for (media/Fonts/fallback)
 PKG_DEPENDS_TARGET+=" hades-fonts"
 # Hades: the colours of a photo with an ICC profile, such as the Display P3 of telephones
