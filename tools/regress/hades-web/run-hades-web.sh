@@ -21,6 +21,11 @@
 #             python3-cryptography (tests/phone.py): letting one in and all that has to go wrong with it, orders, what
 #             is played back or changed, a phone taken off (tests/channel_test.py)
 #   fuzz      packets of real phones, changed, cut, mixed and twice, and noise (tests/fuzz_test.cpp)
+#   remote    Kodi's own remote control (JSON-RPC), which the page does not use but is in the same house: its servers, as
+#             they are, against programs, browsers with a page of Kodi, and browsers with a page of another site: what is
+#             carried out, and what is read of what is not JSON, or does not end (tests/remote_test.py)
+#   wire      what nobody would send, to those servers and (in the stage of the porter) to the porter: good requests that are
+#             changed, cut, mixed, in any pieces and left half way (tests/wire_test.py)
 #   porter    the program that answers the browsers (packages/mediacenter/hades-web) in a network of its own, between
 #             Kodi's service and phones: who is answered, what is served, packed or not, the limits (tests/porter_test.py);
 #             with the sanitizers, and as the product, with its filter
@@ -65,6 +70,9 @@ prepare() {
     system/hades/HadesIncludes.xml addons/skin.estuary/language addons/resource.language.en_gb system/language-overlay \
     xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Numbers}.h xbmc/utils/LimitedRange.h \
     xbmc/utils/{Variant,JSONVariantParser,JSONVariantWriter}.{cpp,h} xbmc/interfaces/json-rpc xbmc/interfaces/IAnnouncer.h \
+    xbmc/network/{TCPServer,WebServer}.{cpp,h} xbmc/network/{websocket,httprequesthandler} \
+    xbmc/utils/{HttpParser,HttpResponse,HttpRangeUtils,Base64,Digest}.{cpp,h} xbmc/utils/{LogPrivacy,LogAddress,EndianSwap}.h \
+    $(git -C "$REGRESS_KODI_GIT" ls-tree --name-only "$REGRESS_KODI_REF" xbmc/network/ | grep '/WebOrigin\.') \
     $($RG_PY "$HERE/tests/guards_check.py" - files) $($RG_PY "$HERE/tests/trial_gen.py" files) | tar -x -C "$K" &&
     cp -r "$S/include/openssl" "$S/include/nlohmann" "$RG_W/ssl/" && cp "$S/lib/libcrypto.a" "$RG_W/ssl/"
 }
@@ -80,6 +88,8 @@ build() {
   local alone= more=
   # (these are not of the channel: they need nothing of it)
   [[ "$*" = trial_test || "$*" = numbers_test || "$*" = json_test ]] && alone=1
+  # (Kodi's own: their warnings are not ours to read)
+  case "$*" in wire_test) build_remote "$T" "$O" "$F"; return ;; remote_test) build_remote "$T" "$O" "$F"; return ;; esac
   if [ "$*" = json_test ]; then
     more="$O/Variant.o $O/JSONVariantParser.o $O/JSONVariantWriter.o"
     # shellcheck disable=SC2086
@@ -124,6 +134,32 @@ build_sound() {
   g++ $F "$O"/{WebRoom,WebSpeakers}.o "$E"/*.o "$FF"/lib/lib{swresample,avutil}.a "$RG_W/ssl/libcrypto.a" -lm -lpthread -o "$O/sound_test"
 }
 
+# build_remote <tree> <out> <flags>: Kodi's servers of JSON-RPC, with the library of the web server of the recipe
+REMOTE="ServiceBroker XBDateTime CompileInfo URL Util PlatformDefs StringUtils filesystem/File interfaces/AnnouncementManager
+        interfaces/json-rpc/JSONRPC interfaces/json-rpc/JSONServiceDescription messaging/ApplicationMessenger network/Network
+        settings/AdvancedSettings settings/Settings settings/SettingsComponent threads/CriticalSection threads/Event threads/Thread
+        utils/FileUtils utils/Mime utils/StringUtils utils/URIUtils utils/log utils/logtypes"
+REMOTE_OF_KODI="network/TCPServer network/WebServer network/WebOrigin network/websocket/WebSocket network/websocket/WebSocketManager
+        network/websocket/WebSocketV8 network/websocket/WebSocketV13 network/httprequesthandler/HTTPJsonRpcHandler
+        network/httprequesthandler/HTTPRequestHandlerUtils network/httprequesthandler/IHTTPRequestHandler
+        utils/HttpParser utils/HttpResponse utils/HttpRangeUtils utils/Base64 utils/Digest
+        utils/Variant utils/JSONVariantParser utils/JSONVariantWriter"
+build_remote() {
+  local T=$1 O=$2 F=$3 f
+  mkdir -p "$O/stand-ins"
+  for f in $REMOTE; do
+    mkdir -p "$O/stand-ins/$(dirname "$f")"
+    echo '#include "remote_stand_ins.h"' > "$O/stand-ins/$f.h"
+  done
+  F="-I$O/stand-ins -I$HERE/tests $F -I$MHD-full/src/include -DTARGET_LINUX -DTARGET_POSIX -DHAS_WEB_SERVER"
+  # shellcheck disable=SC2086
+  {
+    for f in $REMOTE_OF_KODI; do [ -f "$T/xbmc/$f.cpp" ] && echo "-w $T/xbmc/$f.cpp $O/$(basename "$f").o"; done
+    echo "-w $HERE/tests/remote_test.cpp $O/remote_test.o"
+  } | xargs -P "$RG_JOBS" -n 3 sh -c 'g++ '"$(echo $F)"' "$0" -c "$1" -o "$2"' &&
+    g++ $F "$O"/*.o "$MHD-full/src/microhttpd/.libs/libmicrohttpd.a" "$RG_W/ssl/libcrypto.a" -lpthread -o "$O/remote_test"
+}
+
 # one <test> <built folder> <tree>: runs it
 one() {
   case $1 in
@@ -133,6 +169,8 @@ one() {
     fuzz) "$2/fuzz_test" "$ROUNDS" ;;
     json) "$2/json_test" $((ROUNDS / 5)) 1 "$3"/xbmc/interfaces/json-rpc/schema/*.json ;;
     trial | numbers | sound) "$2/$1_test" ;;
+    remote) unshare -rn python3 -B "$HERE/tests/remote_test.py" "$2/remote_test" ;;
+    wire) unshare -rn python3 -B "$HERE/tests/wire_test.py" "$2/remote_test" $((ROUNDS / 20)) ;;
   esac
 }
 program() { case $1 in core) echo core_test ;; channel) echo phone_stand_in ;; fuzz) echo fuzz_test ;; *) echo "$1_test" ;; esac; }
@@ -183,20 +221,22 @@ prepare_porter() {
              --disable-dauth --disable-bauth --disable-httpupgrade --disable-tools"
   rg_fresh "$RG_W/porter-tree"
   rg_le_tree "$RG_W/porter-tree" $PORTER packages/web/libmicrohttpd packages/mediacenter/kodi/brand/src || return 1
+  [ "${1:-}" = full ] && off="--disable-shared --enable-static --disable-doc --disable-examples --disable-curl --disable-https --disable-tools"
   ver=$(rg_pkgvar packages/web/libmicrohttpd PKG_VERSION)
   sha=$(rg_pkgvar packages/web/libmicrohttpd PKG_SHA256)
   tb=$(rg_source libmicrohttpd "libmicrohttpd-$ver.tar.gz") || return 1
   [ -n "$sha" ] && [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$sha" ] || return 1
-  for k in plain asan; do
+  for k in ${1:-plain asan}; do
     [ -f "$RG_W/mhd-$ver-$k/done" ] && continue
     rg_fresh "$RG_W/mhd-$ver-$k"
     tar -xzf "$tb" -C "$RG_W/mhd-$ver-$k" --strip-components=1 || return 1
-    flags="-g -O2"; [ $k = asan ] && flags="-g -O1 -fsanitize=address,undefined"
+    flags="-g -O2"; [ $k != plain ] && flags="-g -O1 -fsanitize=address,undefined"
     # shellcheck disable=SC2086
     ( cd "$RG_W/mhd-$ver-$k" && CFLAGS=$flags ./configure $off && make -j "$RG_JOBS" -C src/microhttpd libmicrohttpd.la ) \
       > "$RG_W/logs/mhd-$k.log" 2>&1 && touch "$RG_W/mhd-$ver-$k/done" || return 1
   done
   MHD=$RG_W/mhd-$ver
+  [ "${1:-}" = full ] && return
   # the library of the page: the packages of the recipes
   rg_fresh "$RG_W/noble"
   for k in curves ciphers hashes; do
@@ -241,6 +281,10 @@ check_porter() { # porter | confine
   # shellcheck disable=SC2046
   rg_item "$t" $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
   if [ "$t" = porter ]; then
+    L=$RG_W/logs/porter-wire.log
+    porter_run wire "$RG_W/porter-bin" "$L" $((ROUNDS / 20))
+    # shellcheck disable=SC2046
+    rg_item porter-wire $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
     L=$RG_W/logs/porter-filter.log
     porter_build "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/porter-bin" plain > "$L.build" 2>&1
     porter_run "$t" "$RG_W/porter-bin" "$L" filter
@@ -432,5 +476,13 @@ stage_trial() { check trial; }
 stage_numbers() { check numbers; }
 stage_sound() { check sound; }
 stage_fuzz() { check fuzz; }
+stage_remote() {
+  prepare_porter full || { rg_item remote FAILED "no libmicrohttpd"; return 1; }
+  check remote
+}
+stage_wire() {
+  prepare_porter full || { rg_item wire FAILED "no libmicrohttpd"; return 1; }
+  check wire
+}
 
-rg_main "core json trial numbers sound channel fuzz porter confine rescue page units" "$@"
+rg_main "core json trial numbers sound channel fuzz remote wire porter confine rescue page units" "$@"

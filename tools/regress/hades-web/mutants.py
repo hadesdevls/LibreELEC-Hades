@@ -11,6 +11,7 @@ import sys
 H = 'xbmc/network/hadesweb/'
 J = 'xbmc/utils/JSONVariantParser.cpp'
 C = 'hades-web.c'
+R = 'xbmc/network/'
 T = 'xbmc/settings/HadesProfileTrial.h'
 P = 'xbmc/settings/HadesProfilesKodi.cpp'
 N = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h'
@@ -217,6 +218,35 @@ MUTANTS = {
     'one-address': ('porter', C, '#define MOST_OF_AN_ADDRESS 24', '#define MOST_OF_AN_ADDRESS 48',
                     '^FAIL: many: (one more of that address|another phone|three browsers)'),
     'few': ('porter', C, '#define MOST_OF_AN_ADDRESS 24', '#define MOST_OF_AN_ADDRESS 8', '^FAIL: many: 24 connections'),
+    'web-as-json': ('remote', R + 'TCPServer.cpp', "(c >= 'a' && c <= 'z') ? Opening::HTTP : Opening::OTHER", "(c >= 'a' && c <= 'z') ? Opening::JSON : Opening::OTHER",
+                    '^FAIL: (http|websocket|frames|log|many): |Refused'),
+    'tls-as-json': ('remote', R + 'TCPServer.cpp', "? Opening::HTTP : Opening::OTHER", "? Opening::HTTP : Opening::JSON", '^FAIL: http: (what TLS|a "}")'),
+    'web-goes-on': ('remote', R + 'TCPServer.cpp', '    client->Send(response.c_str(), response.size());\n  client->EndInput();',
+                    '    client->Send(response.c_str(), response.size());', '^FAIL: (http|websocket|log): '),
+    'head-for-ever': ('remote', R + 'TCPServer.cpp', ' && client->m_first.size() <= maxHead)', ')', '^FAIL: (http: headers that|websocket: a page of another site, "x)'),
+    'any-page': ('remote', R + 'websocket/WebSocketManager.cpp', 'if (!KODI::NETWORK::MayAsk(', 'if (false && !KODI::NETWORK::MayAsk(', '^FAIL: (websocket|log): '),
+    'any-page-of-the-web': ('remote', R + 'WebServer.cpp', 'if (!KODI::NETWORK::MayAsk(', 'if (false && !KODI::NETWORK::MayAsk(', '^FAIL: web: '),
+    'any-name': ('remote', R + 'WebOrigin.h', 'asks.password || IsOfTheHouse(host, own);', 'true;', '^FAIL: (websocket|web): (a page (that|at)|\\.\\.\\.) '),
+    'any-origin': ('remote', R + 'WebOrigin.h', '(page == host || (', '(true || (', '^FAIL: (websocket|web|log): '),
+    'no-name': ('remote', R + 'WebOrigin.h', '  if (!scheme || scheme == std::string::npos || origin.starts_with("file:"))\n    return false;',
+                '  if (!scheme || scheme == std::string::npos || origin.starts_with("file:"))\n    return true;',
+                '^FAIL: (websocket: a page of another site, "(null|NULL|file|://|http"|x|")|web: .*( a page of null| \\(\\{\\}\\)))'),
+    'forwarded': ('remote', R + 'WebOrigin.h', '(asks.password && page == HostOf(asks.forwarded))', '(page == HostOf(asks.forwarded))',
+                  '^FAIL: web: (\\.\\.\\. and says|with none, a page at the name)'),
+    'language': ('remote', R + 'httprequesthandler/HTTPRequestHandlerUtils.cpp', 'MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Accept-Language") ||',
+                 'false ||', '^FAIL: web: \\.\\.\\. that says to be a program'),
+    'script': ('remote', R + 'httprequesthandler/HTTPJsonRpcHandler.cpp', '(!jsonpCallback.empty() || (', '((', '^FAIL: web: .* a script for a page'),
+    'picture': ('remote', R + 'httprequesthandler/HTTPJsonRpcHandler.cpp', '&& !OnlyReads(request))', '&& false)', '^FAIL: web: (.* a picture that|.* \\.\\.\\. (in a list|with HEAD))'),
+    'json-for-ever': ('remote', R + 'TCPServer.cpp', 'if (m_buffer.size() >= maxRequest)', 'if (false)', '^FAIL: (long|many): '),
+    'message-for-ever': ('remote', R + 'websocket/WebSocket.cpp', 'if (m_messageBytes > MOST_MESSAGE)', 'if (false)', '^FAIL: frames: a message that does not end'),
+    'borrowed': ('remote', R + 'websocket/WebSocket.cpp', '          frame->Keep();\n', '', 'SANITIZER'),
+    'pong-waits': ('remote', R + 'websocket/WebSocket.cpp', 'if (msg == NULL)\n            continue;', 'if (msg == NULL)\n            return NULL;', '^FAIL: frames: '),
+    'length-round': ('remote', R + 'websocket/WebSocket.cpp', 'if (m_lengthFrame < head || m_length > m_lengthFrame - head)', 'if (m_lengthFrame < head + m_length)', 'SANITIZER'),
+    'mask-unasked': ('remote', R + 'websocket/WebSocket.cpp', '(m_masked ? sizeof(m_mask) : 0)', '0', 'SANITIZER'),
+    'any-number': ('remote', R + 'TCPServer.cpp', 'm_connections.size() >= maxConnections && !MakeRoom()', 'false', '^FAIL: many: '),
+    'no-room': ('remote', R + 'TCPServer.cpp', 'm_connections.size() >= maxConnections && !MakeRoom()', 'm_connections.size() >= maxConnections', '^FAIL: many: '),
+    'wire-length': ('wire', R + 'websocket/WebSocket.cpp', '(m_masked ? sizeof(m_mask) : 0)', '0', 'SANITIZER'),
+    'wire-left': ('wire', R + 'WebServer.cpp', 'static_cast<ConnectionHandler*>(std::exchange(*con_cls, nullptr))', 'nullptr', 'SANITIZER'),
     'goes-away': ('porter', C, 'fds[used++] = (struct pollfd){r->fd, POLLRDHUP, 0};', 'fds[used++] = (struct pollfd){r->fd, 0, 0};',
                   '^FAIL: phone: one that goes away'),
     'letter-by-letter': ('porter', C, 's->until && s->until <= now)', 'false)', '^FAIL: slow: one that sends or takes'),
