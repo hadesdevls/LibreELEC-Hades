@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:53 +0000
+Subject: [PATCH] [Hades][Web] Say what became of the picture by hand
+
+The player information has a row with what corrects the display now, or
+why it does not, and the page is told the state of each part that is
+set.
+---
+ .../xml/DialogPlayerProcessInfo.xml           | 14 ++++++
+ system/hades/DialogHadesPlayerInfo.xml        | 48 +++++++++++++++++++
+ xbmc/network/hadesweb/WebCalibration.cpp      | 25 ++++++++++
+ 3 files changed, 87 insertions(+)
+
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index 4621eebe71b426ca30aabac0f7e0754ef6345923..26035f153800ff8935964dcdf68289d7397735e5 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -1453,6 +1453,20 @@
+ 						<param name="ruletop" value="-2"/>
+ 						<param name="valuemax" value="32"/>
+ 					</include>
++					<!-- Hades (3.0): the rest of what corrects the display, set by hand (windowing/gbm/PictureByHand.h): what of it is in use, or why nothing of it is (with a 3D LUT, its row says it) -->
++					<include content="HadesPanelRowWide">
++						<param name="name" value="$LOCALIZE[66843]"/>
++						<param name="value" value="$INFO[Window(Home).Property(hades.video.byhand)]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.byhand)) + String.IsEmpty(Window(Home).Property(hades.video.lut))"/>
++						<param name="font" value="HadesPanel"/>
++						<param name="width" value="530"/>
++						<param name="namewidth" value="90"/>
++						<param name="valuewidth" value="440"/>
++						<param name="rowheight" value="32"/>
++						<param name="valuetop" value="-1"/>
++						<param name="ruletop" value="-2"/>
++						<param name="valuemax" value="32"/>
++					</include>
+ 					<!-- Hades: the bands of an 8-bit SDR video, smoothed or why not (VideoRenderers/PictureExtras.h, read by the window system) -->
+ 					<include content="HadesPanelRow">
+ 						<param name="explained" value="true"/><param name="id" value="5631"/><param name="term" value="bands"/><param name="up" value="5557"/><param name="down" value="5632"/><param name="before" value="5722"/><param name="after" value="0"/>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 2c7ae0b45e89be31692e3a8107649fe755c4e6bd..fa8d38f6781c47c11e9c47dc19dbc6e716b3fe92 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -4969,6 +4969,54 @@
+ 						</control>
+ 						<align>left</align>
+ 					</control>
++					<control type="grouplist">
++						<width>530</width>
++						<height min="32" max="400">auto</height>
++						<orientation>vertical</orientation>
++						<itemgap>0</itemgap>
++						<usecontrolcoords>true</usecontrolcoords>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.byhand)) + String.IsEmpty(Window(Home).Property(hades.video.lut))</visible>
++						<control type="group">
++							<left>0</left>
++							<top>0</top>
++							<width>90</width>
++							<height>0</height>
++							<control type="label">
++								<left>0</left>
++								<top>0</top>
++								<width>90</width>
++								<height>32</height>
++								<aligny>center</aligny>
++								<font>HadesPanel</font>
++								<textcolor>FFA3A8B2</textcolor>
++								<label>$LOCALIZE[66843]</label>
++								<align>left</align>
++								<disabledcolor>40FFFFFF</disabledcolor>
++								<selectedcolor>FFFFB70F</selectedcolor>
++								<scroll estuary="false">true</scroll>
++								<scrollspeed>40</scrollspeed>
++							</control>
++						</control>
++						<control type="textbox">
++							<left>90</left>
++							<top>-1</top>
++							<width>440</width>
++							<height min="1" max="32">auto</height>
++							<align>right</align>
++							<font>HadesPanel</font>
++							<textcolor>FFF7F6F2</textcolor>
++							<label>$INFO[Window(Home).Property(hades.video.byhand)]</label>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<top>-2</top>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++						<align>left</align>
++					</control>
+ 					<control type="group">
+ 						<width>530</width>
+ 						<height>32</height>
+diff --git a/xbmc/network/hadesweb/WebCalibration.cpp b/xbmc/network/hadesweb/WebCalibration.cpp
+index e4f1b7f424d413a355ef9335524977fc64f3defc..3a3f2a8ca35c3f843657f8d81cdefa5ea1287848 100644
+--- a/xbmc/network/hadesweb/WebCalibration.cpp
++++ b/xbmc/network/hadesweb/WebCalibration.cpp
+@@ -316,6 +316,29 @@ CVariant Now()
+   return now;
+ }
+ 
++//! (3.0) What became of each part of the picture by hand (PictureByHand.h): only of those that are set; {"fine": {"s":
++//! "applied"}, "colours": {"s": "bad", "d": why}}
++CVariant ByHand()
++{
++  using namespace KODI::WINDOWING::GBM;
++  CVariant all(CVariant::VariantTypeObject);
++  const auto* output = Screen();
++  if (!output)
++    return all;
++  const auto told = output->HandNow();
++  for (int part = 0; part < BY_HAND::PARTS; ++part)
++  {
++    if (told[part].state == BY_HAND::State::CENTRE)
++      continue;
++    CVariant one(CVariant::VariantTypeObject);
++    one["s"] = BY_HAND::StateId(told[part].state);
++    if (!told[part].detail.empty())
++      one["d"] = told[part].detail;
++    all[BY_HAND::PartId(static_cast<BY_HAND::Part>(part))] = std::move(one);
++  }
++  return all;
++}
++
+ //! The one in use of each kind, as the settings have them: those of the display that Kodi shows on
+ CVariant InUse(const std::shared_ptr<CSettings>& settings)
+ {
+@@ -545,6 +568,7 @@ void All(const CAnswer& answer)
+   CVariant out = InUse(settings);
+   out["on"] = settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESLUT3D);
+   out["now"] = Now();
++  out["hand"] = ByHand();
+   std::vector<std::string> used;
+   if (auto* output = Screen())
+   {
+@@ -612,6 +636,7 @@ void TellCalibration(const Tell& tell)
+   CVariant out = InUse(settings);
+   out["on"] = settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESLUT3D);
+   out["now"] = Now();
++  out["hand"] = ByHand();
+   out["half"] = Screen()->LutHalf();
+   out["n"] = g_changes.load();
+   tell("lut", Level::PICTURE, out);
