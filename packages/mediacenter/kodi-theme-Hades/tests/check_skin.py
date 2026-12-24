@@ -208,10 +208,18 @@ def check_playback(skin):
                 sizes.append(int(button.findtext("width") or (icon.text if side is None else side.get("value"))))
             occupied = sum(sizes) + (len(sizes) - 1) * int(group.findtext("itemgap"))
             check(occupied <= int(group.findtext("width")), f"transport capacity {group.get('id')}")
-    # The controls leave the subtitles alone in both windows that draw them.
+    # The controls and the track move together, and are always at the same side: neither the subtitles nor a pause
+    # nor a jump takes them to the top.
     for tree in (osd, seek):
         check("HadesOsdPlace" in {i.get("content", i.text) for i in tree.iter("include")},
-              "controls placed away from the subtitles")
+              "controls and track placed together")
+    slides = [a.get("end") for a in part("HadesOsdPlace").iter("animation")]
+    check(slides and all(a.get("effect") == "slide" for a in part("HadesOsdPlace").iter("animation")) and
+          all(-190 <= int(end.split(",")[1]) <= 0 for end in slides), "controls in the lower part of the screen")
+    tracks = [g for g in seek.findall("./controls/control[@type='group']")
+              if any(i.text == "HadesVideoRail" for i in g.iter("include"))]
+    check(len(tracks) == 2 and all(g.findtext("bottom") == "0" and g.findtext("height") == "190" for g in tracks),
+          "track in the lower part of the screen")
     # Only the drawn track is transformed. Keep real touch coordinates for
     # both thumb states and the original full-width time-shift controls.
     scale = part("HadesVideoRail").find("animation")
@@ -225,10 +233,11 @@ def check_playback(skin):
     # Kodi sends positions to 401 and 403, including a pending seek.
     for number in (401, 403):
         check(widget(seek, number).get("type") == "slider", f"position target {number}")
-    for tree in (seek, pause):
-        check(sum(i.text == "HadesVideoRail" for i in tree.iter("include")) == 1,
-              "single video track inset")
-    for tree in (seek, pause, cues):
+    # (with the controls, and for a pause or a jump without them)
+    for tree, count in ((seek, 2), (pause, 0)):
+        check(sum(i.text == "HadesVideoRail" for i in tree.iter("include")) == count,
+              "video track inset")
+    for tree in (seek, cues):
         used = {i.get("content", i.text) for i in tree.iter("include")}
         check({"HadesFilmProgress", "HadesCueMarks"} <= used, "shared playback track")
     marks = {n.findtext("info"): (int(n.findtext("top")), int(n.findtext("height")))
