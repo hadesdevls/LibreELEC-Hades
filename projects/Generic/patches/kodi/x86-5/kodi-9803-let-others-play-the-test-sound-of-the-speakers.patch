@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:02:40 +0000
+Subject: [PATCH] [Hades][Audio] Let others play the test sound of the speakers
+
+The menu of the speakers plays a sound in one of them, with nothing that
+clicks and through all that the user has on. It is the same code, that
+the page of Hades in the browser can call now.
+---
+ xbmc/settings/HadesSpeakers.cpp | 81 ++++++++++++++++++---------------
+ xbmc/settings/HadesSpeakers.h   |  8 ++++
+ 2 files changed, 52 insertions(+), 37 deletions(-)
+
+diff --git a/xbmc/settings/HadesSpeakers.cpp b/xbmc/settings/HadesSpeakers.cpp
+index 4f847b8470787aed417fb4474c9669333a104e16..b5c30b9d1b0d1bb7224d47a05a6ddaf4fd0d93bd 100644
+--- a/xbmc/settings/HadesSpeakers.cpp
++++ b/xbmc/settings/HadesSpeakers.cpp
+@@ -60,8 +60,7 @@ bool Playing()
+   return CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlaying();
+ }
+ 
+-// The test sound, for as long as it lives. It goes through all that the user has on, as
+-// films do.
++// The test sound, for as long as it lives.
+ class Voice : public CThread
+ {
+ public:
+@@ -82,41 +81,8 @@ public:
+ private:
+   void Process() override
+   {
+-    constexpr unsigned int RATE = 48000;
+-    constexpr unsigned int BLOCK = RATE / 50;
+-    AEAudioFormat format;
+-    format.m_dataFormat = AE_FMT_FLOAT;
+-    format.m_sampleRate = RATE;
+-    for (const auto speaker : m_speakers)
+-      format.m_channelLayout += speaker;
+-    auto* engine = CServiceBroker::GetActiveAE();
+-    const auto stream = engine ? engine->MakeStream(format) : nullptr;
+-    if (!stream)
+-      return;
+-    TestSound sound(m_speakers, RATE, m_louder);
+-    std::vector<float> block(BLOCK * m_speakers.size());
+-    const auto* bytes = reinterpret_cast<const uint8_t*>(block.data());
+-    auto taken = std::chrono::steady_clock::now();
+-    while (true)
+-    {
+-      const bool stop = m_bStop;
+-      sound.Play(stop ? std::nullopt : std::optional(m_wanted.load()));
+-      if (!sound.Fill(block.data(), BLOCK) && stop)
+-        return;
+-      for (unsigned int done = 0; done < BLOCK;)
+-      {
+-        const unsigned int took = stream->AddData(&bytes, done, BLOCK - done, nullptr);
+-        done += took;
+-        const auto now = std::chrono::steady_clock::now();
+-        if (took)
+-          taken = now;
+-        else if (m_bStop && now - taken > 500ms) // (the output has gone)
+-          return;
+-        // (little ahead, to follow who chooses)
+-        if (!took || stream->GetCacheTime() > 0.15)
+-          std::this_thread::sleep_for(10ms);
+-      }
+-    }
++    PlayTest(m_speakers, m_louder,
++             [this] { return m_bStop ? std::nullopt : std::optional(m_wanted.load()); });
+   }
+ 
+   const std::vector<AEChannel> m_speakers;
+@@ -411,6 +377,47 @@ std::vector<AEChannel> Present()
+   const auto state = StateNow();
+   return SpeakersOf(state ? state->output : std::nullopt);
+ }
++
++void PlayTest(const std::vector<AEChannel>& speakers,
++              bool louder,
++              const std::function<std::optional<AEChannel>()>& wanted)
++{
++  constexpr unsigned int RATE = 48000;
++  constexpr unsigned int BLOCK = RATE / 50;
++  AEAudioFormat format;
++  format.m_dataFormat = AE_FMT_FLOAT;
++  format.m_sampleRate = RATE;
++  for (const auto speaker : speakers)
++    format.m_channelLayout += speaker;
++  auto* engine = CServiceBroker::GetActiveAE();
++  const auto stream = engine ? engine->MakeStream(format) : nullptr;
++  if (!stream)
++    return;
++  TestSound sound(speakers, RATE, louder);
++  std::vector<float> block(BLOCK * speakers.size());
++  const auto* bytes = reinterpret_cast<const uint8_t*>(block.data());
++  auto taken = std::chrono::steady_clock::now();
++  while (true)
++  {
++    const auto speaker = wanted();
++    sound.Play(speaker);
++    if (!sound.Fill(block.data(), BLOCK) && !speaker)
++      return;
++    for (unsigned int done = 0; done < BLOCK;)
++    {
++      const unsigned int took = stream->AddData(&bytes, done, BLOCK - done, nullptr);
++      done += took;
++      const auto now = std::chrono::steady_clock::now();
++      if (took)
++        taken = now;
++      else if (!wanted() && now - taken > 500ms) // (the output has gone)
++        return;
++      // (little ahead, to follow who chooses)
++      if (!took || stream->GetCacheTime() > 0.15)
++        std::this_thread::sleep_for(10ms);
++    }
++  }
++}
+ } // namespace AE::SPEAKERS
+ 
+ namespace AE::SOUND::MENU
+diff --git a/xbmc/settings/HadesSpeakers.h b/xbmc/settings/HadesSpeakers.h
+index bc4a4f10e1dd5093b11485b94ade12eb5adab097..6aed82303631f6b2fe271a825abc6597c9179b4f 100644
+--- a/xbmc/settings/HadesSpeakers.h
++++ b/xbmc/settings/HadesSpeakers.h
+@@ -10,6 +10,7 @@
+ 
+ #include "cores/AudioEngine/Utils/AESpeakers.h"
+ 
++#include <functional>
+ #include <optional>
+ #include <string>
+ #include <vector>
+@@ -29,4 +30,11 @@ bool Choose(const std::string& name, Choice choice, bool further = false);
+ bool Undo(const std::string& name);
+ std::vector<AEChannel>
+ Present(); //!< the speakers that the user has, by the settings, and those in use
++/*!
++ * The test sound (AESpeakerTest.h) in the one that is wanted, asked for each 20 ms, until it is none. On a thread of its
++ * own: it takes as long as it sounds. It goes through all that the user has on, as films do.
++ */
++void PlayTest(const std::vector<AEChannel>& speakers,
++              bool louder,
++              const std::function<std::optional<AEChannel>()>& wanted);
+ } // namespace AE::SPEAKERS
