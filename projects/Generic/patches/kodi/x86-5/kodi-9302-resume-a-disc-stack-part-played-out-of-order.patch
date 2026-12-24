@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 24 Oct 2026 19:14:10 +0100
+Subject: [PATCH] [Video][Stacks] Resume a disc stack part played out of order
+ at its position
+
+A part played out of order has no start time in the stack, so a stop
+part way through only saved a <nextpart> bookmark and resume restarted
+the part.
+
+Keep the time relative to the part and add the player state to the
+<nextpart> element as a state attribute. Resume then restores the state
+and seeks to the time within the part. Without a state, or before
+videoignoresecondsatstart, the part still resumes from its start. Code
+that only reads the part number is unaffected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6fb368dbeae75980ad6ce39f1b2d0921e1cc35fa)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ .../application/ApplicationPlayerCallback.cpp | 18 ++++--
+ xbmc/application/ApplicationStackHelper.cpp   | 17 +++++-
+ xbmc/video/VideoUtils.cpp                     | 55 ++++++++++++++++---
+ xbmc/video/VideoUtils.h                       | 14 +++++
+ xbmc/video/test/TestVideoUtils.cpp            | 21 +++++++
+ 5 files changed, 111 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index a061853d9e0501c8f658f5842df4e29a4f4e3472..b19259b3a9371e7e6ca5ae9ed15b3168f834d361 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -323,10 +323,20 @@ bool UpdateDiscStackBookmark(CBookmark& bookmark,
+       bookmark.timeInSeconds = 0.0;
+     else if (bookmark.partNumber > 0 && bookmark.partNumber >= stackHelper->GetKnownStackParts())
+     {
+-      // Part played out of order has no start time in the stack, so resume from its start
+-      bookmark.timeInSeconds = bookmark.partNumber;
+-      bookmark.totalTimeInSeconds = stackHelper->GetTotalPartNumbers();
+-      bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", bookmark.partNumber);
++      // Part played out of order has no start time in the stack, so keep the time relative to the
++      // part with the player state needed to restore it. Resume from its start if barely played.
++      if (bookmark.timeInSeconds < advancedSettings->m_videoIgnoreSecondsAtStart ||
++          bookmark.playerState.empty())
++      {
++        bookmark.timeInSeconds = bookmark.partNumber;
++        bookmark.totalTimeInSeconds = stackHelper->GetTotalPartNumbers();
++        bookmark.playerState = VIDEO::UTILS::MakeNextPartPlayerState(bookmark.partNumber, "");
++      }
++      else
++      {
++        bookmark.playerState =
++            VIDEO::UTILS::MakeNextPartPlayerState(bookmark.partNumber, bookmark.playerState);
++      }
+     }
+     else
+       ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
+diff --git a/xbmc/application/ApplicationStackHelper.cpp b/xbmc/application/ApplicationStackHelper.cpp
+index c4d6acf2e593fa48a9abe0f469c5f18223d1df18..38ab5a8ca8a8099d2e720607208a2c9707b23524 100644
+--- a/xbmc/application/ApplicationStackHelper.cpp
++++ b/xbmc/application/ApplicationStackHelper.cpp
+@@ -283,9 +283,20 @@ bool CApplicationStackHelper::ProcessNextPartInBookmark(CFileItem& item, CBookma
+   {
+     // This updates the FileItem with the next part in the stack
+     item = SetStackPartAsCurrent(*nextPart);
+-    bookmark.timeInSeconds = 0.0;
+-    bookmark.playerState.clear();
+-    CLog::LogF(LOGDEBUG, "Next part in stack is {}", item.GetDynPath());
++    // Resume within the part (time is relative to it) or from its start
++    if (std::optional<std::string> state{
++            KODI::VIDEO::UTILS::GetNextPartPlayerStateFromBookmark(bookmark)};
++        state)
++    {
++      bookmark.playerState = *state;
++    }
++    else
++    {
++      bookmark.timeInSeconds = 0.0;
++      bookmark.playerState.clear();
++    }
++    CLog::LogF(LOGDEBUG, "Next part in stack is {} (resume at {}s)", item.GetDynPath(),
++               bookmark.timeInSeconds);
+     return true;
+   }
+   return false;
+diff --git a/xbmc/video/VideoUtils.cpp b/xbmc/video/VideoUtils.cpp
+index 6aeb12994713f911157da00a833d4f21a597f73b..a2059384717baedca5fa20a5349560b1d76ba0c6 100644
+--- a/xbmc/video/VideoUtils.cpp
++++ b/xbmc/video/VideoUtils.cpp
+@@ -253,6 +253,40 @@ std::optional<int> GetNextPartFromBookmark(const CBookmark& bookmark)
+   return std::stoi(hRoot.ToElement()->GetText());
+ }
+ 
++std::string MakeNextPartPlayerState(int part, const std::string& playerState)
++{
++  CXBMCTinyXML2 xmlDoc;
++  auto* eRoot{xmlDoc.NewElement("nextpart")};
++  eRoot->SetText(part);
++  if (!playerState.empty())
++    eRoot->SetAttribute("state", playerState.c_str());
++  xmlDoc.InsertEndChild(eRoot);
++
++  tinyxml2::XMLPrinter printer(nullptr, true);
++  xmlDoc.Accept(&printer);
++  return printer.CStr();
++}
++
++std::optional<std::string> GetNextPartPlayerStateFromBookmark(const CBookmark& bookmark)
++{
++  if (!bookmark.HasSavedPlayerState())
++    return std::nullopt;
++
++  CXBMCTinyXML2 xmlDoc;
++  if (!xmlDoc.Parse(bookmark.playerState))
++    return std::nullopt;
++
++  const auto* eRoot{xmlDoc.RootElement()};
++  if (!eRoot || !StringUtils::EqualsNoCase(eRoot->Value(), "nextpart"))
++    return std::nullopt;
++
++  const char* state{eRoot->Attribute("state")};
++  if (!state)
++    return std::nullopt;
++
++  return std::string{state};
++}
++
+ namespace
+ {
+ bool GetStackTimes(const std::string& path, std::vector<std::chrono::milliseconds>& times)
+@@ -277,7 +311,14 @@ std::optional<std::tuple<int64_t, unsigned int>> GetStackResumeOffsetAndPartNumb
+     if (bookmark.IsPartWay())
+     {
+       if (std::optional<int> nextPart{GetNextPartFromBookmark(bookmark)}; nextPart)
+-        return std::make_optional(std::make_tuple(0, *nextPart + 1));
++      {
++        // Resumes within the part (time relative to it) or from its start
++        const int64_t offset{GetNextPartPlayerStateFromBookmark(bookmark)
++                                 ? CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)
++                                 : 0};
++        return std::make_optional(
++            std::make_tuple(offset, static_cast<unsigned int>(*nextPart + 1)));
++      }
+ 
+       int64_t offset{CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)};
+       unsigned int partNumber{1};
+@@ -363,13 +404,13 @@ ResumeInformation GetItemResumeInformation(const CFileItem& item)
+   if (item.GetCurrentResumeTimeAndPartNumber(startOffset, partNumber) && startOffset > 0)
+   {
+     ResumeInformation resumeInfo;
+-    // A next part bookmark (disc stacks) resumes from the start of that part
+-    if (const std::optional<int> nextPart{
+-            item.HasVideoInfoTag()
+-                ? GetNextPartFromBookmark(item.GetVideoInfoTag()->GetResumePoint())
+-                : std::nullopt};
+-        nextPart)
++    // A next part bookmark (disc stacks) resumes within that part, or from its start
++    const CBookmark resumePoint{item.HasVideoInfoTag() ? item.GetVideoInfoTag()->GetResumePoint()
++                                                       : CBookmark{}};
++    if (const std::optional<int> nextPart{GetNextPartFromBookmark(resumePoint)}; nextPart)
+     {
++      if (GetNextPartPlayerStateFromBookmark(resumePoint))
++        resumeInfo.startOffset = CUtil::ConvertSecsToMilliSecs(resumePoint.timeInSeconds);
+       resumeInfo.partNumber = *nextPart + 1;
+     }
+     else
+diff --git a/xbmc/video/VideoUtils.h b/xbmc/video/VideoUtils.h
+index 5616a6dd2c967999b5e3f54746ae1fd956b235fc..1e05499313487827686b00cf010e4e0661fe0f9c 100644
+--- a/xbmc/video/VideoUtils.h
++++ b/xbmc/video/VideoUtils.h
+@@ -72,6 +72,20 @@ bool IsAutoPlayNextItem(const std::string& content);
+   */
+ std::optional<int> GetNextPartFromBookmark(const CBookmark& bookmark);
+ 
++/*! \brief Make the playerState of a bookmark that resumes a stack part.
++  \param part The stack part to resume (0-based)
++  \param playerState The player state within the part, or empty to resume from the start of the part
++  \return The playerState for the bookmark
++  */
++std::string MakeNextPartPlayerState(int part, const std::string& playerState);
++
++/*! \brief Get the player state within the part from a bookmark that resumes a stack part.
++  \param bookmark The bookmark to parse
++  \return std::nullopt if the bookmark doesn't resume within a part, otherwise the player state. The
++  bookmark time is then relative to the part.
++  */
++std::optional<std::string> GetNextPartPlayerStateFromBookmark(const CBookmark& bookmark);
++
+ /*!
+  \brief Get the resume offset and part number for the given stack item.
+  \param item The stack item to retrieve the offset for.
+diff --git a/xbmc/video/test/TestVideoUtils.cpp b/xbmc/video/test/TestVideoUtils.cpp
+index 6423f71924bf2bcc3d4bd4d54761de01b7ee0502..46b18dc9c22834cd5f748fd64eaa1fd4d113ae5e 100644
+--- a/xbmc/video/test/TestVideoUtils.cpp
++++ b/xbmc/video/test/TestVideoUtils.cpp
+@@ -798,3 +798,24 @@ TEST_F(TestDiscInDriveSave, ADvdKeepsCountingItsPlaysOnTheDrivesFile)
+   ASSERT_TRUE(m_db.GetResumeBookMark(m_discId, resumePoint));
+   EXPECT_EQ(100.0, resumePoint.timeInSeconds);
+ }
++
++TEST(TestVideoUtils, NextPartBookmarkKeepsPlayerState)
++{
++  const std::string navState{R"(<navstate version="2"><title>1</title><pgn>3</pgn></navstate>)"};
++
++  CBookmark bookmark;
++  bookmark.playerState = VIDEO::UTILS::MakeNextPartPlayerState(2, navState);
++  EXPECT_EQ(VIDEO::UTILS::GetNextPartFromBookmark(bookmark), 2);
++  EXPECT_EQ(VIDEO::UTILS::GetNextPartPlayerStateFromBookmark(bookmark), navState);
++
++  // Without a state the part resumes from its start, as before
++  bookmark.playerState = VIDEO::UTILS::MakeNextPartPlayerState(2, "");
++  EXPECT_EQ(bookmark.playerState, "<nextpart>2</nextpart>");
++  EXPECT_EQ(VIDEO::UTILS::GetNextPartFromBookmark(bookmark), 2);
++  EXPECT_FALSE(VIDEO::UTILS::GetNextPartPlayerStateFromBookmark(bookmark));
++
++  // A player state that isn't a next part bookmark
++  bookmark.playerState = navState;
++  EXPECT_FALSE(VIDEO::UTILS::GetNextPartFromBookmark(bookmark));
++  EXPECT_FALSE(VIDEO::UTILS::GetNextPartPlayerStateFromBookmark(bookmark));
++}
