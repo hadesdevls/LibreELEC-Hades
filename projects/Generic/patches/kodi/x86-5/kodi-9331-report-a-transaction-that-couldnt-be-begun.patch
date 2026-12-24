@@ -1,0 +1,855 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 24 Nov 2026 10:35:53 +0000
+Subject: [PATCH] [dbwrappers] Report a transaction that couldn't be begun,
+ kept or committed.
+
+A transaction is meant to be written whole or not at all, and
+CommitTransaction() is meant to say which. Neither wrapper looked at
+what the engine answered:
+
+- A commit that failed was taken as done. SQLite's and MySQL's
+  commit_transaction() ignored the result of COMMIT, so
+  CommitTransaction() returned true. A caller that checks it, such as
+  the scanner adding a video, counted and announced a video that isn't
+  in the library. A SQLite commit that fails can also leave the
+  transaction open, which the wrapper then took to be ended.
+- A transaction the engine ended itself went unnoticed. SQLite rolls a
+  transaction back on some errors (SQLITE_FULL, SQLITE_IOERR,
+  SQLITE_BUSY, SQLITE_NOMEM). The server ends a MySQL transaction whose
+  connection is lost, rolls one back to end a deadlock, and, with
+  innodb_rollback_on_timeout, rolls one back when a statement in it
+  times out waiting for a lock. The wrapper still took itself to be in
+  the transaction, so each statement after that was committed alone (on
+  MySQL, after a silent reconnect that ran the statement again), and the
+  commit committed nothing: part of what was meant to be one transaction
+  was written.
+- A transaction that couldn't be begun was taken as begun, with the same
+  result.
+
+Now a transaction that couldn't be begun, or that the engine has ended,
+is lost: nothing more is written in it (a statement throws as it would
+on an error), its commit fails, and its rollback ends it. A MySQL lock
+wait timeout loses the transaction whatever the server rolled back, the
+statement or the whole transaction: either way it can't be written
+whole. A commit that fails rolls back what is left of the transaction
+and fails, and a rollback after it does nothing. A MySQL commit whose
+connection is lost before the server answers may have been made; it
+fails, and the log says that it may have been made.
+
+BeginTransaction() returns whether the transaction was begun, and fails
+on a SQLite database that couldn't be opened. CommitTransaction() fails
+where there is no database, as BeginTransaction() does. Inside a
+transaction, a MySQL connection found gone is not reconnected for the
+statement. The next statement outside a transaction reconnects, as
+before, and so does the next transaction's begin.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8c1644f399bcb923f34e9f785c6493c1f10bb804)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ CMakeLists.txt                                |   7 +
+ xbmc/dbwrappers/Database.cpp                  |  12 +-
+ xbmc/dbwrappers/Database.h                    |  10 +-
+ xbmc/dbwrappers/mysqldataset.cpp              | 104 +++++-
+ xbmc/dbwrappers/mysqldataset.h                |   9 +
+ xbmc/dbwrappers/sqlitedataset.cpp             |  82 ++++-
+ xbmc/dbwrappers/sqlitedataset.h               |   9 +
+ xbmc/dbwrappers/test/CMakeLists.txt           |   3 +-
+ xbmc/dbwrappers/test/DatabaseTestUtils.h      |  23 ++
+ .../test/TestDatabaseTransactions.cpp         | 329 ++++++++++++++++++
+ 10 files changed, 549 insertions(+), 39 deletions(-)
+ create mode 100644 xbmc/dbwrappers/test/DatabaseTestUtils.h
+ create mode 100644 xbmc/dbwrappers/test/TestDatabaseTransactions.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c6ed75a906967fd6a070c37f7bbd7a4fa14c0c38..c628f0b1ee674983d0708448be54c2e601651f7e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -626,6 +626,13 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
+     set_tests_properties(${tcp_server_tests} PROPERTIES RESOURCE_LOCK tcp_server_port)
+   endif()
+   unset(tcp_server_tests)
++  # The MySQL transaction tests share a table on the server they are pointed at.
++  get_property(mysql_transaction_tests DIRECTORY PROPERTY TESTS)
++  list(FILTER mysql_transaction_tests INCLUDE REGEX "^TestDatabaseTransactionsMysql\\.")
++  if(mysql_transaction_tests)
++    set_tests_properties(${mysql_transaction_tests} PROPERTIES RESOURCE_LOCK kodi_test_transactions)
++  endif()
++  unset(mysql_transaction_tests)
+   find_program(TEST_DPKG_DEB_EXECUTABLE NAMES dpkg-deb)
+   find_program(TEST_RSYNC_EXECUTABLE NAMES rsync)
+   if(TEST_DPKG_DEB_EXECUTABLE AND TEST_RSYNC_EXECUTABLE)
+diff --git a/xbmc/dbwrappers/Database.cpp b/xbmc/dbwrappers/Database.cpp
+index b6a89022232764070c72ab2ea366f8057238194c..33f3e2115ad13d1bf81774385d962ca422292bc0 100644
+--- a/xbmc/dbwrappers/Database.cpp
++++ b/xbmc/dbwrappers/Database.cpp
+@@ -773,25 +773,31 @@ void CDatabase::Interrupt()
+   m_pDS->interrupt();
+ }
+ 
+-void CDatabase::BeginTransaction()
++bool CDatabase::BeginTransaction()
+ {
+   try
+   {
+     if (nullptr != m_pDB)
++    {
+       m_pDB->start_transaction();
++      return true;
++    }
+   }
+   catch (...)
+   {
+     CLog::Log(LOGERROR, "database:begintransaction failed");
+   }
++  return false;
+ }
+ 
+ bool CDatabase::CommitTransaction()
+ {
++  // Without a database, nothing was begun or written
++  if (nullptr == m_pDB)
++    return false;
+   try
+   {
+-    if (nullptr != m_pDB)
+-      m_pDB->commit_transaction();
++    m_pDB->commit_transaction();
+   }
+   catch (...)
+   {
+diff --git a/xbmc/dbwrappers/Database.h b/xbmc/dbwrappers/Database.h
+index fc0bd91070ff0ab189f0fd4c45413856d002c814..0810f6be8aa416a99d52e5277925beba77c764f1 100644
+--- a/xbmc/dbwrappers/Database.h
++++ b/xbmc/dbwrappers/Database.h
+@@ -108,7 +108,15 @@ public:
+   bool Compress(bool bForce = true);
+   void Interrupt();
+ 
+-  void BeginTransaction();
++  /*!
++   \brief Begin a transaction
++   \return false where it couldn't be begun: nothing is written in it, and its commit fails
++   */
++  bool BeginTransaction();
++  /*!
++   \brief Commit the transaction begun
++   \return true only where the engine says the whole transaction was committed
++   */
+   virtual bool CommitTransaction();
+   void RollbackTransaction();
+   bool InTransaction() const;
+diff --git a/xbmc/dbwrappers/mysqldataset.cpp b/xbmc/dbwrappers/mysqldataset.cpp
+index 862d04bad04b00a463e999c89d92777ab3d51cac..98221cf6275ce0dbc939e55ee7b088c26d079a5d 100644
+--- a/xbmc/dbwrappers/mysqldataset.cpp
++++ b/xbmc/dbwrappers/mysqldataset.cpp
+@@ -633,12 +633,36 @@ int MysqlDatabase::query_with_reconnect(std::string_view query)
+          ((result = mysql_errno(conn)) == CR_SERVER_GONE_ERROR || result == CR_SERVER_LOST) &&
+          (attempts-- > 0))
+   {
++    // A transaction ends with its connection, the server rolling back what it wrote. The statement
++    // isn't run again on a new connection, where it would be committed alone; the statement after
++    // the transaction ends reconnects.
++    if (_in_transaction)
++    {
++      CLog::Log(LOGERROR, "MYSQL server has gone during a transaction, which is rolled back.");
++      _transaction_lost = true;
++      return result;
++    }
++
+     CLog::Log(LOGINFO, "MYSQL server has gone. Will try {} more attempt(s) to reconnect.",
+               attempts);
+     active = false;
+     connect(true);
+   }
+ 
++  // The server rolls back the whole transaction of a statement that would have deadlocked. Of one
++  // that waited too long for a lock, it rolls back the statement, or the whole transaction where
++  // innodb_rollback_on_timeout is on: either way, the transaction can't be written whole.
++  constexpr int LOCK_WAIT_TIMEOUT{1205}; // ER_LOCK_WAIT_TIMEOUT
++  constexpr int LOCK_DEADLOCK{1213}; // ER_LOCK_DEADLOCK
++  if (_in_transaction && (result == LOCK_DEADLOCK || result == LOCK_WAIT_TIMEOUT))
++  {
++    if (result == LOCK_DEADLOCK)
++      CLog::Log(LOGERROR, "MYSQL rolled back the transaction to end a deadlock.");
++    else
++      CLog::Log(LOGERROR, "MYSQL timed out waiting for a lock, which fails the transaction.");
++    _transaction_lost = true;
++  }
++
+   return result;
+ }
+ 
+@@ -694,41 +718,82 @@ long MysqlDatabase::nextid(const char* sname)
+ // ---------------------------------------------
+ void MysqlDatabase::start_transaction()
+ {
+-  if (active)
++  assert(!_in_transaction);
++  if (_in_transaction)
+   {
+-    assert(!_in_transaction);
+-    mysql_autocommit(conn, false);
+-    CLog::LogFC(LOGDEBUG, LOGDATABASE, "Start transaction");
++    CLog::LogF(LOGERROR, "error: nested transactions are not supported.");
++    return;
++  }
+ 
+-    if (_in_transaction)
+-      CLog::LogF(LOGERROR, "error: nested transactions are not supported.");
+-    else
+-      _in_transaction = true;
++  // Run as any statement outside a transaction is, it connects again where the connection was lost,
++  // as it is with a transaction lost with it
++  constexpr const char* sql{"SET autocommit=0"};
++  const int result{conn ? query_with_reconnect(sql) : CR_SERVER_GONE_ERROR};
++  CLog::LogFC(LOGDEBUG, LOGDATABASE, "Start transaction");
++
++  // Begun or not, its caller writes in it and ends it. One that couldn't be begun takes nothing,
++  // rather than have each statement committed alone, and fails its commit.
++  _in_transaction = true;
++  _transaction_lost = result != MYSQL_OK;
++  if (_transaction_lost)
++  {
++    if (!conn)
++      throw DbErrors("No Database Connection");
++    setErr(result, sql);
++    throw DbErrors("%s", getErrorMsg());
+   }
+ }
+ 
+ void MysqlDatabase::commit_transaction()
+ {
+-  if (active)
++  assert(_in_transaction);
++  if (!_in_transaction)
++    return;
++
++  const bool lost{_transaction_lost};
++  const bool committed{!lost && mysql_commit(conn) == 0};
++  std::string error;
++  if (!committed)
+   {
+-    assert(_in_transaction);
+-    mysql_commit(conn);
+-    mysql_autocommit(conn, true);
+-    CLog::LogFC(LOGDEBUG, LOGDATABASE, "Commit transaction");
+-    _in_transaction = false;
++    if (lost)
++      error =
++          StringUtils::Format("[{}] The transaction can't be committed, as it was rolled back", db);
++    else
++    {
++      const int result{static_cast<int>(mysql_errno(conn))};
++      setErr(result, "COMMIT");
++      error = getErrorMsg();
++      // Lost before the server answered, the commit may have been made
++      if (result == CR_SERVER_GONE_ERROR || result == CR_SERVER_LOST)
++        CLog::Log(LOGERROR, "MYSQL server has gone during a commit, which may have been made.");
++    }
++    // Nothing more of it is committed
++    if (active)
++      mysql_rollback(conn);
+   }
++  if (active)
++    mysql_autocommit(conn, true);
++  CLog::LogFC(LOGDEBUG, LOGDATABASE, "Commit transaction");
++  _in_transaction = false;
++  _transaction_lost = false;
++  if (!committed)
++    throw DbErrors("%s", error.c_str());
+ }
+ 
+ void MysqlDatabase::rollback_transaction()
+ {
++  // A commit that failed has ended its transaction already
++  if (!_in_transaction)
++    return;
++
+   if (active)
+   {
+-    assert(_in_transaction);
+     mysql_rollback(conn);
+     mysql_autocommit(conn, true);
+-    CLog::LogFC(LOGDEBUG, LOGDATABASE, "Rollback transaction");
+-    _in_transaction = false;
+   }
++  CLog::LogFC(LOGDEBUG, LOGDATABASE, "Rollback transaction");
++  _in_transaction = false;
++  _transaction_lost = false;
+ }
+ 
+ bool MysqlDatabase::exists()
+@@ -1839,6 +1904,8 @@ void MysqlDataset::make_query(StringList& _sql)
+   std::string query;
+   if (!db)
+     throw DbErrors("No Database Connection");
++  if (static_cast<MysqlDatabase*>(db)->transaction_lost())
++    throw DbErrors("Can't write in a transaction that was rolled back");
+   try
+   {
+     if (autocommit)
+@@ -1953,6 +2020,9 @@ int MysqlDataset::exec(const std::string& sql)
+ {
+   if (!handle())
+     throw DbErrors("No Database Connection");
++  // Run alone, it would be committed alone
++  if (static_cast<MysqlDatabase*>(db)->transaction_lost())
++    throw DbErrors("Can't write in a transaction that was rolled back: %s", sql.c_str());
+   std::string qry = sql;
+ 
+   exec_res.clear();
+diff --git a/xbmc/dbwrappers/mysqldataset.h b/xbmc/dbwrappers/mysqldataset.h
+index 273ff63ccc0bd72b990d947cb724a099c5abd4b3..f02623fd5f5fd0cd69ab43520300b20e9cead4e7 100644
+--- a/xbmc/dbwrappers/mysqldataset.h
++++ b/xbmc/dbwrappers/mysqldataset.h
+@@ -32,6 +32,10 @@ protected:
+   /* connect descriptor */
+   MYSQL* conn{nullptr};
+   bool _in_transaction{false};
++  //! The transaction begun has ended without its commit or rollback: it couldn't be begun, its
++  //! connection was lost, the server rolled it back to end a deadlock, or a statement in it timed out
++  //! waiting for a lock. Nothing more is written in it, and its commit fails.
++  bool _transaction_lost{false};
+ 
+ public:
+   /* default constructor */
+@@ -76,6 +80,11 @@ public:
+   std::string vprepare(std::string_view format, va_list args) override;
+ 
+   bool in_transaction() override { return _in_transaction; }
++  /*!
++   \brief Whether the transaction begun has ended without its commit or rollback, so that what is
++   written now would be committed alone, statement by statement
++   */
++  bool transaction_lost() const { return _in_transaction && _transaction_lost; }
+   int query_with_reconnect(std::string_view query);
+   void configure_connection();
+ 
+diff --git a/xbmc/dbwrappers/sqlitedataset.cpp b/xbmc/dbwrappers/sqlitedataset.cpp
+index 690f890e37876215313bfe8e02301bdaf2a3959d..6fe4ac3a3e72355dafcaccbc48388d3c4f8856f9 100644
+--- a/xbmc/dbwrappers/sqlitedataset.cpp
++++ b/xbmc/dbwrappers/sqlitedataset.cpp
+@@ -593,39 +593,82 @@ long SqliteDatabase::nextid(const char* sname)
+ // ---------------------------------------------
+ void SqliteDatabase::start_transaction()
+ {
+-  if (active)
++  assert(!_in_transaction);
++  if (_in_transaction)
+   {
+-    assert(!_in_transaction);
+-    sqlite3_exec(conn, "begin IMMEDIATE", nullptr, nullptr, nullptr);
+-    CLog::LogFC(LOGDEBUG, LOGDATABASE, "Sqlite start transaction");
++    CLog::LogF(LOGERROR, "error: nested transactions are not supported.");
++    return;
++  }
+ 
+-    if (_in_transaction)
+-      CLog::LogF(LOGERROR, "error: nested transactions are not supported.");
+-    else
+-      _in_transaction = true;
++  // A database that couldn't be opened has no connection to begin it on
++  const int result{active ? sqlite3_exec(conn, "begin IMMEDIATE", nullptr, nullptr, nullptr)
++                          : SQLITE_CANTOPEN};
++  CLog::LogFC(LOGDEBUG, LOGDATABASE, "Sqlite start transaction");
++
++  // Begun or not, its caller writes in it and ends it. One that couldn't be begun takes nothing,
++  // rather than have each statement committed alone, and fails its commit.
++  _in_transaction = true;
++  _transaction_lost = result != SQLITE_OK;
++  if (_transaction_lost)
++  {
++    if (!active)
++      throw DbErrors("No Database Connection");
++    setErr(result, "begin IMMEDIATE");
++    throw DbErrors("%s", getErrorMsg());
+   }
+ }
+ 
+ void SqliteDatabase::commit_transaction()
+ {
+-  if (active)
++  assert(_in_transaction);
++  if (!_in_transaction)
++    return;
++
++  if (!active || transaction_lost())
+   {
+-    assert(_in_transaction);
+-    sqlite3_exec(conn, "commit", nullptr, nullptr, nullptr);
+-    CLog::LogFC(LOGDEBUG, LOGDATABASE, "Sqlite commit transaction");
+     _in_transaction = false;
++    _transaction_lost = false;
++    throw DbErrors("[%s] The transaction can't be committed, as it was rolled back", db.c_str());
++  }
++
++  const int result{sqlite3_exec(conn, "commit", nullptr, nullptr, nullptr)};
++  CLog::LogFC(LOGDEBUG, LOGDATABASE, "Sqlite commit transaction");
++  _in_transaction = false;
++  if (result != SQLITE_OK)
++  {
++    setErr(result, "commit");
++    const std::string error{getErrorMsg()};
++    // A commit that fails can leave the transaction open: none of it was committed
++    if (sqlite3_get_autocommit(conn) == 0)
++      sqlite3_exec(conn, "rollback", nullptr, nullptr, nullptr);
++    throw DbErrors("%s", error.c_str());
+   }
+ }
+ 
+ void SqliteDatabase::rollback_transaction()
+ {
+-  if (active)
+-  {
+-    assert(_in_transaction);
++  // A commit that failed has ended its transaction already
++  if (!_in_transaction)
++    return;
++
++  // One the engine rolled back, or that couldn't be begun, has nothing to roll back
++  if (active && !transaction_lost())
+     sqlite3_exec(conn, "rollback", nullptr, nullptr, nullptr);
+-    CLog::LogFC(LOGDEBUG, LOGDATABASE, "Sqlite rollback transaction");
+-    _in_transaction = false;
++  CLog::LogFC(LOGDEBUG, LOGDATABASE, "Sqlite rollback transaction");
++  _in_transaction = false;
++  _transaction_lost = false;
++}
++
++bool SqliteDatabase::transaction_lost()
++{
++  // The engine rolls a transaction back on some errors (SQLITE_FULL, SQLITE_IOERR, SQLITE_BUSY,
++  // SQLITE_NOMEM), and runs each statement after it in a transaction of its own
++  if (_in_transaction && !_transaction_lost && conn && sqlite3_get_autocommit(conn) != 0)
++  {
++    CLog::LogF(LOGERROR, "[{}] The transaction was rolled back by an error", db);
++    _transaction_lost = true;
+   }
++  return _in_transaction && _transaction_lost;
+ }
+ 
+ // methods for formatting
+@@ -731,6 +774,8 @@ void SqliteDataset::make_query(StringList& _sql)
+   std::string query;
+   if (!db)
+     throw DbErrors("No Database Connection");
++  if (static_cast<SqliteDatabase*>(db)->transaction_lost())
++    throw DbErrors("Can't write in a transaction that was rolled back");
+ 
+   try
+   {
+@@ -844,6 +889,9 @@ int SqliteDataset::exec(const std::string& sql)
+ {
+   if (!handle())
+     throw DbErrors("No Database Connection");
++  // Run alone, it would be committed alone
++  if (static_cast<SqliteDatabase*>(db)->transaction_lost())
++    throw DbErrors("Can't write in a transaction that was rolled back: %s", sql.c_str());
+   std::string qry = sql;
+ 
+   exec_res.clear();
+diff --git a/xbmc/dbwrappers/sqlitedataset.h b/xbmc/dbwrappers/sqlitedataset.h
+index c58b5e59fd0fa3a3a2ab4cdc6b24a05c127d7ecc..25044dc9120f8265c7d918254ef3251bc9501785 100644
+--- a/xbmc/dbwrappers/sqlitedataset.h
++++ b/xbmc/dbwrappers/sqlitedataset.h
+@@ -31,6 +31,9 @@ protected:
+   /* connect descriptor */
+   sqlite3* conn{nullptr};
+   bool _in_transaction{false};
++  //! The transaction begun has ended without its commit or rollback: it couldn't be begun, or the
++  //! engine rolled it back on an error. Nothing more is written in it, and its commit fails.
++  bool _transaction_lost{false};
+ 
+ public:
+   /* default constructor */
+@@ -81,6 +84,12 @@ public:
+   std::string vprepare(std::string_view format, va_list args) override;
+ 
+   bool in_transaction() override { return _in_transaction; }
++
++  /*!
++   \brief Whether the transaction begun has ended without its commit or rollback, so that what is
++   written now would be committed alone, statement by statement
++   */
++  bool transaction_lost();
+ };
+ 
+ /***************** Class SqliteDataset definition *******************
+diff --git a/xbmc/dbwrappers/test/CMakeLists.txt b/xbmc/dbwrappers/test/CMakeLists.txt
+index 32e66075331a5b51c8aca45bf4b05de9bbc79818..176b9f5770acf564fd7dae817cb367c984ab2f70 100644
+--- a/xbmc/dbwrappers/test/CMakeLists.txt
++++ b/xbmc/dbwrappers/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestMysqlDataset.cpp
++set(SOURCES TestDatabaseTransactions.cpp
++            TestMysqlDataset.cpp
+             TestVPrepare.cpp)
+ 
+ core_add_test_library(utils_db_test)
+diff --git a/xbmc/dbwrappers/test/DatabaseTestUtils.h b/xbmc/dbwrappers/test/DatabaseTestUtils.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae3053faf787b5d8fa2f62fc6bb92ec9153d8125
+--- /dev/null
++++ b/xbmc/dbwrappers/test/DatabaseTestUtils.h
+@@ -0,0 +1,23 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "filesystem/SpecialProtocol.h"
++#include "settings/AdvancedSettings.h"
++
++#include <string>
++
++//! \brief Where a test database lives: an sqlite file in special://temp/.
++inline DatabaseSettings TestDatabaseSettings()
++{
++  DatabaseSettings settings;
++  settings.type = "sqlite3";
++  settings.host = CSpecialProtocol::TranslatePath("special://temp/");
++  return settings;
++}
+diff --git a/xbmc/dbwrappers/test/TestDatabaseTransactions.cpp b/xbmc/dbwrappers/test/TestDatabaseTransactions.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c064e148eb2a4c2650d3942ecd5ccda9ffa1e9f
+--- /dev/null
++++ b/xbmc/dbwrappers/test/TestDatabaseTransactions.cpp
+@@ -0,0 +1,329 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "dbwrappers/test/DatabaseTestUtils.h"
++#include "filesystem/File.h"
++#include "utils/StringUtils.h"
++#include "video/VideoDatabase.h"
++
++#include <cstdlib>
++#include <string>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++//! The rows of a table, or -1 where they couldn't be counted, which GetSingleValueInt() gives as 0
++int Count(const CDatabase& db, const std::string& table)
++{
++  const std::string count{db.GetSingleValue("SELECT count(*) FROM " + table)};
++  return count.empty() ? -1 : std::atoi(count.c_str());
++}
++
++class TestDatabaseTransactions : public ::testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    m_name = StringUtils::Format("TestDatabaseTransactions{}",
++                                 ::testing::UnitTest::GetInstance()->current_test_info()->name());
++    XFILE::CFile::Delete(m_settings.host + m_name + ".db");
++    ASSERT_EQ(CDatabase::ConnectionState::STATE_CONNECTED, m_db.Connect(m_name, m_settings, true));
++    ASSERT_TRUE(m_db.ExecuteQuery("CREATE TABLE kept (id INTEGER)"));
++  }
++
++  void TearDown() override
++  {
++    m_db.Close();
++    XFILE::CFile::Delete(m_settings.host + m_name + ".db");
++  }
++
++  //! A statement run as it is, which the wrapper takes no part in
++  bool Run(const std::string& sql) { return m_db.ExecuteQuery(sql); }
++
++  bool Write(int id)
++  {
++    return m_db.ExecuteQuery(StringUtils::Format("INSERT INTO kept (id) VALUES ({})", id));
++  }
++
++  int Kept() const { return Count(m_db, "kept"); }
++
++  //! A transaction of the database's own, to see that it goes on as before
++  void ExpectATransactionToBeKept(int id)
++  {
++    const int kept{Kept()};
++    ASSERT_GE(kept, 0);
++    EXPECT_TRUE(m_db.BeginTransaction());
++    EXPECT_TRUE(Write(id));
++    EXPECT_TRUE(m_db.CommitTransaction());
++    EXPECT_FALSE(m_db.InTransaction());
++    EXPECT_EQ(kept + 1, Kept());
++  }
++
++  const DatabaseSettings m_settings{TestDatabaseSettings()};
++  std::string m_name;
++  CVideoDatabase m_db;
++};
++} // unnamed namespace
++
++TEST_F(TestDatabaseTransactions, ACommittedTransactionKeepsWhatWasWrittenInIt)
++{
++  ASSERT_TRUE(m_db.BeginTransaction());
++  EXPECT_TRUE(m_db.InTransaction());
++  EXPECT_TRUE(Write(1));
++  EXPECT_TRUE(Write(2));
++
++  EXPECT_TRUE(m_db.CommitTransaction());
++
++  EXPECT_FALSE(m_db.InTransaction());
++  EXPECT_EQ(2, Kept());
++}
++
++TEST_F(TestDatabaseTransactions, ATransactionTheEngineRolledBackTakesNothingMoreAndFailsItsCommit)
++{
++  ASSERT_TRUE(m_db.BeginTransaction());
++  EXPECT_TRUE(Write(1));
++  // As SQLite does itself on some errors, such as a full disk
++  ASSERT_TRUE(Run("ROLLBACK"));
++
++  // Run alone, it would be committed, without what was written before it
++  EXPECT_FALSE(Write(2));
++  EXPECT_FALSE(m_db.CommitTransaction());
++
++  EXPECT_FALSE(m_db.InTransaction());
++  EXPECT_EQ(0, Kept());
++  ExpectATransactionToBeKept(3);
++}
++
++TEST_F(TestDatabaseTransactions, ACommitThatFailsSaysSoAndLeavesNothingOfTheTransaction)
++{
++  // A reference checked as the transaction is committed, which then fails
++  ASSERT_TRUE(Run("PRAGMA foreign_keys=ON"));
++  ASSERT_TRUE(Run("CREATE TABLE parent (id INTEGER PRIMARY KEY)"));
++  ASSERT_TRUE(Run("CREATE TABLE child (idParent INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY "
++                  "DEFERRED)"));
++
++  ASSERT_TRUE(m_db.BeginTransaction());
++  EXPECT_TRUE(Write(1));
++  EXPECT_TRUE(Run("INSERT INTO child (idParent) VALUES (7)"));
++
++  EXPECT_FALSE(m_db.CommitTransaction());
++
++  EXPECT_FALSE(m_db.InTransaction());
++  EXPECT_EQ(0, Kept());
++  EXPECT_EQ(0, Count(m_db, "child"));
++  // As some callers do where a commit fails, such as the add-on database's repository update
++  m_db.RollbackTransaction();
++  EXPECT_FALSE(m_db.InTransaction());
++  ExpectATransactionToBeKept(2);
++}
++
++TEST_F(TestDatabaseTransactions, ATransactionThatCouldntBeBegunTakesNothingAndFailsItsCommit)
++{
++  // A transaction the connection is in already, of which the database knows nothing, so that its
++  // own can't be begun
++  ASSERT_TRUE(Run("BEGIN"));
++
++  EXPECT_FALSE(m_db.BeginTransaction());
++  // Its caller goes on to write in it, and to end it
++  EXPECT_TRUE(m_db.InTransaction());
++  EXPECT_FALSE(Write(1));
++  EXPECT_FALSE(m_db.CommitTransaction());
++
++  EXPECT_FALSE(m_db.InTransaction());
++  ASSERT_TRUE(Run("ROLLBACK"));
++  EXPECT_EQ(0, Kept());
++  ExpectATransactionToBeKept(2);
++}
++
++TEST_F(TestDatabaseTransactions, ATransactionOfAClosedDatabaseIsNeitherBegunNorCommitted)
++{
++  m_db.Close();
++
++  EXPECT_FALSE(m_db.BeginTransaction());
++  EXPECT_FALSE(m_db.CommitTransaction());
++  EXPECT_FALSE(m_db.InTransaction());
++}
++
++TEST_F(TestDatabaseTransactions, ATransactionOfADatabaseNeverOpenedIsNeitherBegunNorCommitted)
++{
++  // Not created, as where Connect() isn't asked to create it
++  const std::string name{m_name + "Missing"};
++  XFILE::CFile::Delete(m_settings.host + name + ".db");
++  CVideoDatabase missing;
++  ASSERT_EQ(CDatabase::ConnectionState::STATE_DATABASE_NOT_FOUND,
++            missing.Connect(name, m_settings, false));
++
++  EXPECT_FALSE(missing.BeginTransaction());
++  EXPECT_FALSE(missing.CommitTransaction());
++  EXPECT_FALSE(missing.InTransaction());
++}
++
++#if defined(HAS_MYSQL) || defined(HAS_MARIADB)
++namespace
++{
++/*!
++ * Skipped unless pointed at a server:
++ *
++ *   KODI_TEST_MYSQL_HOST=127.0.0.1 KODI_TEST_MYSQL_USER=kodi KODI_TEST_MYSQL_PASS=kodi
++ *
++ * The tests share a table, so CTest runs them one at a time (RESOURCE_LOCK in CMakeLists.txt). Each
++ * TEST_F stays on one line, or gtest_add_tests() doesn't find it.
++ */
++class TestDatabaseTransactionsMysql : public ::testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    const char* const host{std::getenv("KODI_TEST_MYSQL_HOST")};
++    const char* const user{std::getenv("KODI_TEST_MYSQL_USER")};
++    const char* const pass{std::getenv("KODI_TEST_MYSQL_PASS")};
++    if (!host || !user || !pass)
++    {
++      GTEST_SKIP() << "set KODI_TEST_MYSQL_HOST, KODI_TEST_MYSQL_USER and KODI_TEST_MYSQL_PASS "
++                      "to run this test";
++    }
++
++    DatabaseSettings settings;
++    settings.type = "mysql";
++    settings.host = host;
++    settings.user = user;
++    settings.pass = pass;
++    if (const char* const port{std::getenv("KODI_TEST_MYSQL_PORT")})
++      settings.port = port;
++
++    const std::string name{"kodi_test_transactions"};
++    ASSERT_EQ(CDatabase::ConnectionState::STATE_CONNECTED, m_db.Connect(name, settings, true))
++        << "could not create the test database on " << host;
++    ASSERT_EQ(CDatabase::ConnectionState::STATE_CONNECTED, m_other.Connect(name, settings, false));
++    ASSERT_TRUE(m_db.ExecuteQuery("DROP TABLE IF EXISTS kept"));
++    ASSERT_TRUE(m_db.ExecuteQuery(
++        "CREATE TABLE kept (id INTEGER PRIMARY KEY, payload INTEGER) ENGINE=InnoDB"));
++  }
++
++  void TearDown() override
++  {
++    if (m_db.InTransaction())
++      m_db.RollbackTransaction();
++    if (m_other.InTransaction())
++      m_other.RollbackTransaction();
++    if (m_other.IsOpen())
++      m_other.ExecuteQuery("DROP TABLE IF EXISTS kept");
++  }
++
++  bool Write(int id)
++  {
++    return m_db.ExecuteQuery(StringUtils::Format("INSERT INTO kept (id) VALUES ({})", id));
++  }
++
++  //! Counted on the other connection, which is never lost
++  int Kept() const { return Count(m_other, "kept"); }
++
++  //! As when the server restarts, or the network drops: the server rolls back the transaction
++  bool LoseTheConnection()
++  {
++    const int connection{m_db.GetSingleValueInt("SELECT CONNECTION_ID()")};
++    return connection > 0 && m_other.ExecuteQuery(StringUtils::Format("KILL {}", connection));
++  }
++
++  CVideoDatabase m_db;
++  CVideoDatabase m_other;
++};
++} // unnamed namespace
++
++TEST_F(TestDatabaseTransactionsMysql, ATransactionWhoseConnectionIsLostTakesNothingMore)
++{
++  ASSERT_TRUE(m_db.BeginTransaction());
++  EXPECT_TRUE(Write(1));
++  ASSERT_TRUE(LoseTheConnection());
++
++  // Run again on a new connection, it would be committed, without what was written before it
++  EXPECT_FALSE(Write(2));
++  EXPECT_FALSE(m_db.CommitTransaction());
++
++  EXPECT_FALSE(m_db.InTransaction());
++  EXPECT_EQ(0, Kept());
++
++  // The next transaction connects again, with no statement outside a transaction to do it first
++  ASSERT_TRUE(m_db.BeginTransaction());
++  EXPECT_TRUE(Write(3));
++  EXPECT_TRUE(m_db.CommitTransaction());
++  EXPECT_EQ(1, Kept());
++}
++
++TEST_F(TestDatabaseTransactionsMysql, ACommitWhoseConnectionIsLostFails)
++{
++  ASSERT_TRUE(m_db.BeginTransaction());
++  EXPECT_TRUE(Write(1));
++  // Lost after the last statement, so that the commit is the first to find it gone
++  ASSERT_TRUE(LoseTheConnection());
++
++  EXPECT_FALSE(m_db.CommitTransaction());
++
++  EXPECT_FALSE(m_db.InTransaction());
++  EXPECT_EQ(0, Kept());
++  // As some callers do where a commit fails
++  m_db.RollbackTransaction();
++  EXPECT_FALSE(m_db.InTransaction());
++  ASSERT_TRUE(m_db.BeginTransaction());
++  EXPECT_TRUE(Write(2));
++  EXPECT_TRUE(m_db.CommitTransaction());
++  EXPECT_EQ(1, Kept());
++}
++
++TEST_F(TestDatabaseTransactionsMysql, ATransactionThatTimesOutOnALockTakesNothingMore)
++{
++  ASSERT_TRUE(Write(1));
++  ASSERT_TRUE(m_db.ExecuteQuery("SET SESSION innodb_lock_wait_timeout=1"));
++  // The other connection holds the row's lock until its transaction ends
++  ASSERT_TRUE(m_other.BeginTransaction());
++  ASSERT_TRUE(m_other.ExecuteQuery("UPDATE kept SET payload=1 WHERE id=1"));
++
++  ASSERT_TRUE(m_db.BeginTransaction());
++  EXPECT_TRUE(Write(2));
++  // The server rolls back the statement, or with innodb_rollback_on_timeout the whole transaction
++  EXPECT_FALSE(m_db.ExecuteQuery("UPDATE kept SET payload=2 WHERE id=1"));
++  EXPECT_FALSE(Write(3));
++  EXPECT_FALSE(m_db.CommitTransaction());
++  m_other.RollbackTransaction();
++
++  EXPECT_FALSE(m_db.InTransaction());
++  EXPECT_EQ(1, Kept());
++}
++
++TEST_F(TestDatabaseTransactionsMysql, ATransactionEndedToBreakADeadlockTakesNothingMore)
++{
++  for (const int id : {1, 2, 3, 4})
++    ASSERT_TRUE(Write(id));
++  // Bounded, should the server not look for deadlocks
++  ASSERT_TRUE(m_db.ExecuteQuery("SET SESSION innodb_lock_wait_timeout=5"));
++  ASSERT_TRUE(m_other.ExecuteQuery("SET SESSION innodb_lock_wait_timeout=5"));
++  // The other connection's transaction changes more rows, so the server ends this one to break the
++  // deadlock
++  ASSERT_TRUE(m_other.BeginTransaction());
++  ASSERT_TRUE(m_other.ExecuteQuery("UPDATE kept SET payload=1 WHERE id IN (2, 3, 4)"));
++  ASSERT_TRUE(m_db.BeginTransaction());
++  ASSERT_TRUE(m_db.ExecuteQuery("UPDATE kept SET payload=2 WHERE id=1"));
++  std::atomic<bool> written{false};
++  std::thread other{[this, &written]
++                    { written = m_other.ExecuteQuery("UPDATE kept SET payload=1 WHERE id=1"); }};
++  // Once the other connection waits for the row this one holds
++  std::this_thread::sleep_for(std::chrono::milliseconds{500});
++
++  EXPECT_FALSE(m_db.ExecuteQuery("UPDATE kept SET payload=2 WHERE id=2"));
++  EXPECT_FALSE(Write(5));
++  EXPECT_FALSE(m_db.CommitTransaction());
++  other.join();
++  EXPECT_TRUE(written);
++  EXPECT_TRUE(m_other.CommitTransaction());
++
++  EXPECT_FALSE(m_db.InTransaction());
++  EXPECT_EQ(4, Kept());
++  EXPECT_EQ(0, Count(m_other, "kept WHERE payload=2"));
++}
++#endif
