@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Cl=C3=A9ment=20P=C3=A9ron?= <peron.clem@gmail.com>
+Date: Mon, 9 Nov 2026 18:12:27 +0100
+Subject: [PATCH] [TextureCache] Reschedule cleanup when the timer callback is
+ still active
+
+CleanTimer() runs as the timer's callback, where Start() fails, so a
+cleanup postponed while the system slept was never rescheduled. The
+cleanup job could also call Start() before the callback had returned.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b52b4984e965b3d8579e20102a4d96ba3eacd777)
+---
+ xbmc/TextureCache.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/TextureCache.cpp b/xbmc/TextureCache.cpp
+index 46e433f6d6c899b442e854e1b7b5e0c10120efef..c2be4f21bc184b6db091e9271ef2e674a3638508 100644
+--- a/xbmc/TextureCache.cpp
++++ b/xbmc/TextureCache.cpp
+@@ -495,7 +495,7 @@ void CTextureCache::CleanTimer()
+   if (IsSleeping())
+   {
+     CLog::LogF(LOGDEBUG, "Texture cleanup postponed. System is sleeping.");
+-    m_cleanTimer.Start(1h);
++    m_cleanTimer.RestartAsync(1h);
+     return;
+   }
+ 
+@@ -504,6 +504,7 @@ void CTextureCache::CleanTimer()
+       {
+         auto next = m_cleaningInProgress.test_and_set() ? 1h : ScanOldestCache();
+         m_cleaningInProgress.clear();
++        m_cleanTimer.Stop(true);
+         m_cleanTimer.Start(next);
+       });
+ }
