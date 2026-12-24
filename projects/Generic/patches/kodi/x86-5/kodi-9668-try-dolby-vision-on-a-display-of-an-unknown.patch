@@ -1,0 +1,1020 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:16:44 +0000
+Subject: [PATCH] [Hades][GBM] Try Dolby Vision on a display of an unknown
+ block
+
+A display tells of Dolby Vision in a data block of its EDID, by a version:
+0, 1 and 2 are known, and native output goes only to a display whose block
+says that it takes the signal. A display with a block of a later version
+(version 4 was seen, ten bytes, most of them 0) gets HDR10, although it
+may well show the standard form of Dolby Vision: only its screen can tell.
+
+The new setting "Try Dolby Vision on this display" asks the person. It is
+off, shown only for such a display on an output that can send it, and is
+the trial of the other settings that are tried: a test pattern goes out for
+a few seconds, a question that goes away by itself asks whether it shows,
+and only a Yes is kept, for that display. Without one, whatever happened,
+the setting stays off, and it is off on the disk while the trial runs.
+
+DVDisplayInfo() gives such a display as one that takes the standard form up
+to 2160p at 30 Hz, on a copy of its own: what is known of it stays as it
+was read, and the player information goes on saying that its block is not
+known. The kernel is told with DVBRIDGE_DV_UNREAD_LAB, which it needs to
+let the tunnel through; nvidia-drm does not look at the block. For every
+other display nothing is read and nothing changes.
+
+After a Yes a short report is offered, so that a later version can know the
+display by itself: a file with the maker, the model, the shape of the EDID
+with its Dolby Vision block, and the driver. It is shown as it is written,
+and nothing is sent.
+
+Not tried on hardware yet.
+---
+ .../resources/strings.po                      |  54 +++++++++
+ .../resource.language.es_ar/strings.po        |  36 ++++++
+ .../resource.language.es_es/strings.po        |  36 ++++++
+ .../resource.language.es_mx/strings.po        |  36 ++++++
+ system/settings/settings.xml                  |  18 +++
+ xbmc/dialogs/HadesPanelActions.cpp            |  48 ++++----
+ xbmc/dialogs/HadesPanelActions.h              |   4 +
+ xbmc/settings/DisplaySettings.cpp             |   6 +-
+ xbmc/settings/SettingConditions.cpp           |  10 ++
+ xbmc/settings/Settings.cpp                    |   1 +
+ xbmc/settings/Settings.h                      |   1 +
+ xbmc/utils/DisplayInfo.h                      |  22 +++-
+ xbmc/windowing/WinSystem.h                    |   7 +-
+ xbmc/windowing/gbm/DVDisplaySignal.h          |   5 +-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 104 ++++++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbm.h             |  16 ++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |   2 +
+ xbmc/windowing/gbm/drm/DVTrial.h              |  31 +++++-
+ xbmc/windowing/gbm/drm/OutputHandover.cpp     |  16 ++-
+ xbmc/windowing/gbm/drm/OutputHandover.h       |   8 ++
+ xbmc/windowing/gbm/drm/TransportSpecs.h       |   8 ++
+ 21 files changed, 431 insertions(+), 38 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 2d0ef39b12aa4403a491cfb7c044d4c3e3510646..e966ad1a5e3c32adedb98fd8745645ad3d302513 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32345,6 +32345,60 @@ msgctxt "#66607"
+ msgid "This connection sends HDR10+ by itself, or the display does not say now that it takes it. Your HDR videos go on as they are."
+ msgstr ""
+ 
++#. Hades: label of setting "videoscreen.hadesdvtrydisplay", and the heading of its trial
++#: system/settings/settings.xml
++msgctxt "#66608"
++msgid "Try Dolby Vision on this display"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadesdvtrydisplay"
++#: system/settings/settings.xml
++msgctxt "#66609"
++msgid "Your display says that it has Dolby Vision, in a form that LibreELEC Hades does not know yet. This sends it the standard form, which it may well show. When you turn this on, a test pattern plays for a few seconds and you are asked whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and this stays off. Your Yes is kept for this display only, and Dolby Vision videos then go out as Dolby Vision, up to 4K at 30 Hz. It has not been tried on a real display yet."
++msgstr ""
++
++#. Hades: the trial of Dolby Vision on a display whose Dolby Vision block is not known, what it does
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66610"
++msgid "A Dolby Vision test pattern will play on this display for a few seconds.[CR][CR]If you see it with its colours right, choose Yes when asked. If the screen stays dark or the colours look wrong, do nothing: everything goes back by itself."
++msgstr ""
++
++#. Hades: the trial of Dolby Vision on a display whose Dolby Vision block is not known, while it waits for the signal
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66611"
++msgid "Setting up Dolby Vision. The screen may go dark for a moment: the picture comes back by itself."
++msgstr ""
++
++#. Hades: the trial of Dolby Vision on a display whose Dolby Vision block is not known, the question (it goes away by itself after 15 seconds)
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66612"
++msgid "Do you see the test pattern, with its colours right? If your TV shows the kind of signal, it should say Dolby Vision.[CR]Yes keeps Dolby Vision on for this display. Without an answer, everything goes back in 15 seconds."
++msgstr ""
++
++#. Hades: the trial of Dolby Vision on a display whose Dolby Vision block is not known, after a Yes
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66613"
++msgid "Dolby Vision is on for this display"
++msgstr ""
++
++#. Hades: the trial of Dolby Vision on a display whose Dolby Vision block is not known, nothing went out ({0}: the reason code of the player information)
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66614"
++msgid "Dolby Vision did not go out this time (the player information says: {0}). Everything is as before, and the log says more."
++msgstr ""
++
++#. Hades: Dolby Vision on a display whose Dolby Vision block is not known: the display in use does not need it, or native output is off
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66615"
++msgid "There is nothing to try now: this display already gets the Dolby Vision that it says it takes, or native Dolby Vision output is off. Your videos go on as they are."
++msgstr ""
++
++#. Hades: after a Yes for a display whose Dolby Vision block is not known: a report of it is offered (Yes saves it in a file and shows it)
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66616"
++msgid "It works. Do you want to save a short report, so that a later version of LibreELEC Hades can know displays like yours by itself?[CR][CR]It says the maker and the model of the display, what the display declares of Dolby Vision, your graphics driver and that you saw the pattern. It has no serial number and nothing about you. Nothing is sent: it is a file that you see next, and you decide whether to share it."
++msgstr ""
++
+ #. Hades: Notice after "Remove safely" (#13420) on a removable drive, when it could not be unmounted. The name of the drive is above.
+ #: xbmc/storage/MediaManager.cpp
+ msgctxt "#66630"
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index 03e5eb6f19dbce2b51ed8bb36a2e20ed74552d44..3abca0be779299db4d2a328027df6ce1248891d6 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -6207,6 +6207,42 @@ msgctxt "#66607"
+ msgid "This connection sends HDR10+ by itself, or the display does not say now that it takes it. Your HDR videos go on as they are."
+ msgstr "Esta conexión ya envía HDR10+ por sí sola, o la pantalla no dice ahora que lo admita. Tus videos HDR siguen como están."
+ 
++msgctxt "#66608"
++msgid "Try Dolby Vision on this display"
++msgstr "Probar Dolby Vision en esta pantalla"
++
++msgctxt "#66609"
++msgid "Your display says that it has Dolby Vision, in a form that LibreELEC Hades does not know yet. This sends it the standard form, which it may well show. When you turn this on, a test pattern plays for a few seconds and you are asked whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and this stays off. Your Yes is kept for this display only, and Dolby Vision videos then go out as Dolby Vision, up to 4K at 30 Hz. It has not been tried on a real display yet."
++msgstr "Tu pantalla dice que tiene Dolby Vision, en una forma que LibreELEC Hades todavía no conoce. Esto le envía la forma estándar, que muy bien puede mostrar. Al activarlo se reproduce una carta de prueba durante unos segundos y se te pregunta si la ves bien. Si la pantalla se queda oscura, no hagas nada: todo vuelve solo y esto se queda apagado. Tu sí se guarda solo para esta pantalla, y desde entonces los videos en Dolby Vision salen en Dolby Vision, hasta 4K a 30 Hz. Todavía no se probó en una pantalla real."
++
++msgctxt "#66610"
++msgid "A Dolby Vision test pattern will play on this display for a few seconds.[CR][CR]If you see it with its colours right, choose Yes when asked. If the screen stays dark or the colours look wrong, do nothing: everything goes back by itself."
++msgstr "Se va a reproducir una carta de prueba en Dolby Vision en esta pantalla durante unos segundos.[CR][CR]Si la ves con sus colores bien, elige Sí cuando se te pregunte. Si la pantalla se queda oscura o los colores se ven mal, no hagas nada: todo vuelve solo."
++
++msgctxt "#66611"
++msgid "Setting up Dolby Vision. The screen may go dark for a moment: the picture comes back by itself."
++msgstr "Preparando Dolby Vision. La pantalla puede quedarse oscura un momento: la imagen vuelve sola."
++
++msgctxt "#66612"
++msgid "Do you see the test pattern, with its colours right? If your TV shows the kind of signal, it should say Dolby Vision.[CR]Yes keeps Dolby Vision on for this display. Without an answer, everything goes back in 15 seconds."
++msgstr "¿Ves la carta de prueba, con sus colores bien? Si tu tele muestra el tipo de señal, debería decir Dolby Vision.[CR]Sí deja activado Dolby Vision para esta pantalla. Sin respuesta, todo vuelve en 15 segundos."
++
++msgctxt "#66613"
++msgid "Dolby Vision is on for this display"
++msgstr "Dolby Vision está activado para esta pantalla"
++
++msgctxt "#66614"
++msgid "Dolby Vision did not go out this time (the player information says: {0}). Everything is as before, and the log says more."
++msgstr "Dolby Vision no salió esta vez (la información del reproductor dice: {0}). Todo está como antes, y el registro dice más."
++
++msgctxt "#66615"
++msgid "There is nothing to try now: this display already gets the Dolby Vision that it says it takes, or native Dolby Vision output is off. Your videos go on as they are."
++msgstr "No hay nada que probar ahora: esta pantalla ya recibe el Dolby Vision que dice que admite, o la salida nativa de Dolby Vision está apagada. Tus videos siguen como están."
++
++msgctxt "#66616"
++msgid "It works. Do you want to save a short report, so that a later version of LibreELEC Hades can know displays like yours by itself?[CR][CR]It says the maker and the model of the display, what the display declares of Dolby Vision, your graphics driver and that you saw the pattern. It has no serial number and nothing about you. Nothing is sent: it is a file that you see next, and you decide whether to share it."
++msgstr "Funciona. ¿Quieres guardar un informe corto, para que una versión posterior de LibreELEC Hades conozca por sí sola las pantallas como la tuya?[CR][CR]Dice la marca y el modelo de la pantalla, lo que ella declara de Dolby Vision, tu controlador gráfico y que viste la carta. No lleva número de serie ni nada sobre ti. No se envía nada: es un archivo que ves a continuación, y tú decides si lo compartes."
++
+ msgctxt "#66630"
+ msgid "It is still in use and was not removed"
+ msgstr "Todavía está en uso y no se quitó"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index eadfddcc1f940164c0d1f63a793b6b0b459a0886..2e26a4dcd63279e6f1c76fa3d8059e10ccaa2de1 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -979,6 +979,42 @@ msgctxt "#66607"
+ msgid "This connection sends HDR10+ by itself, or the display does not say now that it takes it. Your HDR videos go on as they are."
+ msgstr "Esta conexión ya envía HDR10+ por sí sola, o la pantalla no dice ahora que lo admita. Tus vídeos HDR siguen como están."
+ 
++msgctxt "#66608"
++msgid "Try Dolby Vision on this display"
++msgstr "Probar Dolby Vision en esta pantalla"
++
++msgctxt "#66609"
++msgid "Your display says that it has Dolby Vision, in a form that LibreELEC Hades does not know yet. This sends it the standard form, which it may well show. When you turn this on, a test pattern plays for a few seconds and you are asked whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and this stays off. Your Yes is kept for this display only, and Dolby Vision videos then go out as Dolby Vision, up to 4K at 30 Hz. It has not been tried on a real display yet."
++msgstr "Tu pantalla dice que tiene Dolby Vision, en una forma que LibreELEC Hades todavía no conoce. Esto le envía la forma estándar, que muy bien puede mostrar. Al activarlo se reproduce una carta de prueba durante unos segundos y se te pregunta si la ves bien. Si la pantalla se queda oscura, no hagas nada: todo vuelve solo y esto se queda apagado. Tu sí se guarda solo para esta pantalla, y desde entonces los vídeos en Dolby Vision salen en Dolby Vision, hasta 4K a 30 Hz. Todavía no se ha probado en una pantalla real."
++
++msgctxt "#66610"
++msgid "A Dolby Vision test pattern will play on this display for a few seconds.[CR][CR]If you see it with its colours right, choose Yes when asked. If the screen stays dark or the colours look wrong, do nothing: everything goes back by itself."
++msgstr "Se va a reproducir una carta de prueba en Dolby Vision en esta pantalla durante unos segundos.[CR][CR]Si la ves con sus colores bien, elige Sí cuando se te pregunte. Si la pantalla se queda oscura o los colores se ven mal, no hagas nada: todo vuelve solo."
++
++msgctxt "#66611"
++msgid "Setting up Dolby Vision. The screen may go dark for a moment: the picture comes back by itself."
++msgstr "Preparando Dolby Vision. La pantalla puede quedarse oscura un momento: la imagen vuelve sola."
++
++msgctxt "#66612"
++msgid "Do you see the test pattern, with its colours right? If your TV shows the kind of signal, it should say Dolby Vision.[CR]Yes keeps Dolby Vision on for this display. Without an answer, everything goes back in 15 seconds."
++msgstr "¿Ves la carta de prueba, con sus colores bien? Si tu tele muestra el tipo de señal, debería decir Dolby Vision.[CR]Sí deja activado Dolby Vision para esta pantalla. Sin respuesta, todo vuelve en 15 segundos."
++
++msgctxt "#66613"
++msgid "Dolby Vision is on for this display"
++msgstr "Dolby Vision está activado para esta pantalla"
++
++msgctxt "#66614"
++msgid "Dolby Vision did not go out this time (the player information says: {0}). Everything is as before, and the log says more."
++msgstr "Dolby Vision no ha salido esta vez (la información del reproductor dice: {0}). Todo está como antes, y el registro dice más."
++
++msgctxt "#66615"
++msgid "There is nothing to try now: this display already gets the Dolby Vision that it says it takes, or native Dolby Vision output is off. Your videos go on as they are."
++msgstr "No hay nada que probar ahora: esta pantalla ya recibe el Dolby Vision que dice que admite, o la salida nativa de Dolby Vision está apagada. Tus vídeos siguen como están."
++
++msgctxt "#66616"
++msgid "It works. Do you want to save a short report, so that a later version of LibreELEC Hades can know displays like yours by itself?[CR][CR]It says the maker and the model of the display, what the display declares of Dolby Vision, your graphics driver and that you saw the pattern. It has no serial number and nothing about you. Nothing is sent: it is a file that you see next, and you decide whether to share it."
++msgstr "Funciona. ¿Quieres guardar un informe corto, para que una versión posterior de LibreELEC Hades conozca por sí sola las pantallas como la tuya?[CR][CR]Dice la marca y el modelo de la pantalla, lo que ella declara de Dolby Vision, tu controlador gráfico y que has visto la carta. No lleva número de serie ni nada sobre ti. No se envía nada: es un archivo que ves a continuación, y tú decides si lo compartes."
++
+ msgctxt "#66630"
+ msgid "It is still in use and was not removed"
+ msgstr "Todavía está en uso y no se ha quitado"
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index 76811fab4e470e75b1ee2b3fa4479b43ad4b8e10..54c66acfb4b24976fac7d2fea96e48e176b27890 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -1823,6 +1823,42 @@ msgctxt "#66607"
+ msgid "This connection sends HDR10+ by itself, or the display does not say now that it takes it. Your HDR videos go on as they are."
+ msgstr "Esta conexión ya envía HDR10+ por sí sola, o la pantalla no dice ahora que lo admita. Tus videos HDR siguen como están."
+ 
++msgctxt "#66608"
++msgid "Try Dolby Vision on this display"
++msgstr "Probar Dolby Vision en esta pantalla"
++
++msgctxt "#66609"
++msgid "Your display says that it has Dolby Vision, in a form that LibreELEC Hades does not know yet. This sends it the standard form, which it may well show. When you turn this on, a test pattern plays for a few seconds and you are asked whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and this stays off. Your Yes is kept for this display only, and Dolby Vision videos then go out as Dolby Vision, up to 4K at 30 Hz. It has not been tried on a real display yet."
++msgstr "Tu pantalla dice que tiene Dolby Vision, en una forma que LibreELEC Hades todavía no conoce. Esto le envía la forma estándar, que muy bien puede mostrar. Al activarlo se reproduce una carta de prueba durante unos segundos y se te pregunta si la ves bien. Si la pantalla se queda oscura, no hagas nada: todo vuelve solo y esto se queda apagado. Tu sí se guarda solo para esta pantalla, y desde entonces los videos en Dolby Vision salen en Dolby Vision, hasta 4K a 30 Hz. Todavía no se probó en una pantalla real."
++
++msgctxt "#66610"
++msgid "A Dolby Vision test pattern will play on this display for a few seconds.[CR][CR]If you see it with its colours right, choose Yes when asked. If the screen stays dark or the colours look wrong, do nothing: everything goes back by itself."
++msgstr "Se va a reproducir una carta de prueba en Dolby Vision en esta pantalla durante unos segundos.[CR][CR]Si la ves con sus colores bien, elige Sí cuando se te pregunte. Si la pantalla se queda oscura o los colores se ven mal, no hagas nada: todo vuelve solo."
++
++msgctxt "#66611"
++msgid "Setting up Dolby Vision. The screen may go dark for a moment: the picture comes back by itself."
++msgstr "Preparando Dolby Vision. La pantalla puede quedarse oscura un momento: la imagen vuelve sola."
++
++msgctxt "#66612"
++msgid "Do you see the test pattern, with its colours right? If your TV shows the kind of signal, it should say Dolby Vision.[CR]Yes keeps Dolby Vision on for this display. Without an answer, everything goes back in 15 seconds."
++msgstr "¿Ves la carta de prueba, con sus colores bien? Si tu tele muestra el tipo de señal, debería decir Dolby Vision.[CR]Sí deja activado Dolby Vision para esta pantalla. Sin respuesta, todo vuelve en 15 segundos."
++
++msgctxt "#66613"
++msgid "Dolby Vision is on for this display"
++msgstr "Dolby Vision está activado para esta pantalla"
++
++msgctxt "#66614"
++msgid "Dolby Vision did not go out this time (the player information says: {0}). Everything is as before, and the log says more."
++msgstr "Dolby Vision no salió esta vez (la información del reproductor dice: {0}). Todo está como antes, y el registro dice más."
++
++msgctxt "#66615"
++msgid "There is nothing to try now: this display already gets the Dolby Vision that it says it takes, or native Dolby Vision output is off. Your videos go on as they are."
++msgstr "No hay nada que probar ahora: esta pantalla ya recibe el Dolby Vision que dice que admite, o la salida nativa de Dolby Vision está apagada. Tus videos siguen como están."
++
++msgctxt "#66616"
++msgid "It works. Do you want to save a short report, so that a later version of LibreELEC Hades can know displays like yours by itself?[CR][CR]It says the maker and the model of the display, what the display declares of Dolby Vision, your graphics driver and that you saw the pattern. It has no serial number and nothing about you. Nothing is sent: it is a file that you see next, and you decide whether to share it."
++msgstr "Funciona. ¿Quieres guardar un informe corto, para que una versión posterior de LibreELEC Hades conozca por sí sola las pantallas como la tuya?[CR][CR]Dice la marca y el modelo de la pantalla, lo que ella declara de Dolby Vision, tu controlador gráfico y que viste la carta. No lleva número de serie ni nada sobre ti. No se envía nada: es un archivo que ves a continuación, y tú decides si lo compartes."
++
+ msgctxt "#66630"
+ msgid "It is still in use and was not removed"
+ msgstr "Todavía está en uso y no se quitó"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 0fd21696b8fb865e8034ff8fefd7323bfe251f04..44932df96fc3e78d1a2911ae57593810eccd109f 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4445,6 +4445,24 @@
+         </dependencies>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: shown only where the display has a Dolby Vision block of a version that is not known, and the
++           output can send it the Standard mode all the same. Turned on, it is tried with that display, and
++           stays on only after a Yes (windowing/gbm/WinSystemGbm.cpp, TrySetting()) -->
++      <setting id="videoscreen.hadesdvtrydisplay" type="boolean" label="66608" help="66609">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>2</level>
++        <default>false</default>
++        <dependencies>
++          <dependency type="enable" setting="videoscreen.hadesdvnative" operator="is">true</dependency>
++          <dependency type="visible" on="property" name="supportsdvtrydisplay"/>
++        </dependencies>
++        <control type="toggle" />
++      </setting>
+       <!-- Hades: native output at 1920x1080 where there is no mode of 3840x2160 for the video. Turned on, it is
+            tried with the display in use, and stays on only after a Yes (windowing/gbm/WinSystemGbm.cpp,
+            TrySetting()) -->
+diff --git a/xbmc/dialogs/HadesPanelActions.cpp b/xbmc/dialogs/HadesPanelActions.cpp
+index f5abcbb5998a441139e22566a440c682055f228b..dac00bab23b87eabe6e3f624bc710822504bb6e5 100644
+--- a/xbmc/dialogs/HadesPanelActions.cpp
++++ b/xbmc/dialogs/HadesPanelActions.cpp
+@@ -264,40 +264,50 @@ void Write()
+   if (!home)
+     return;
+   const std::string text = Report(*home);
++  const std::string path = CHadesPanelActions::SaveReport("playback", text);
++  if (path.empty())
++  {
++    Toast(Text(66020));
++    return;
++  }
++  CHadesPanelActions::Closed(); // (the code of before)
++  g_shareImage = SaveCode(text);
++  // (on two lines: the folder, and the name in it)
++  const size_t name = path.rfind('/') + 1;
++  home->SetProperty("hades.share.file", path.substr(0, name) + "[CR]" + path.substr(name));
++  home->SetProperty("hades.share.image", g_shareImage);
++  g_focusTries = 4;
++  FocusShare();
++  CLog::Log(LOGINFO, "Player information: the text of the playback is in {} ({} bytes){}", path,
++            text.size(), g_shareImage.empty() ? ", without its code" : "");
++  Toast(StringUtils::Format(Text(66136), path));
++}
++} // namespace
++
++std::string CHadesPanelActions::SaveReport(const std::string& what, const std::string& text)
++{
+   // where the reports of LibreELEC Hades go, which are shared over the network; else Kodi's own
+   // folder of temporaries
+   std::error_code error;
+   const std::string folder = std::filesystem::is_directory("/storage/logfiles", error)
+                                  ? "/storage/logfiles/"
+                                  : "special://temp/";
+-  char name[64] = {};
++  char date[32] = {};
+   const std::time_t now = std::time(nullptr);
+   std::tm local{};
+   localtime_r(&now, &local);
+-  std::strftime(name, sizeof(name), "hades-playback-%Y%m%d-%H%M%S.txt", &local);
+-  const std::string path = folder + name;
++  std::strftime(date, sizeof(date), "%Y%m%d-%H%M%S", &local);
++  const std::string path =
++      CSpecialProtocol::TranslatePath(folder + "hades-" + what + "-" + date + ".txt");
+   XFILE::CFile file;
+   if (!file.OpenForWrite(path, false) ||
+       file.Write(text.data(), text.size()) != static_cast<ssize_t>(text.size()))
+   {
+-    CLog::Log(LOGERROR, "Player information: the text of the playback could not be written to {}",
+-              path);
+-    Toast(Text(66020));
+-    return;
++    CLog::Log(LOGERROR, "The report could not be written to {}", path);
++    return {};
+   }
+-  file.Close();
+-  CHadesPanelActions::Closed(); // (the code of before)
+-  g_shareImage = SaveCode(text);
+-  // (on two lines: the folder, and the name in it)
+-  home->SetProperty("hades.share.file", CSpecialProtocol::TranslatePath(folder) + "[CR]" + name);
+-  home->SetProperty("hades.share.image", g_shareImage);
+-  g_focusTries = 4;
+-  FocusShare();
+-  CLog::Log(LOGINFO, "Player information: the text of the playback is in {} ({} bytes){}", path,
+-            text.size(), g_shareImage.empty() ? ", without its code" : "");
+-  Toast(StringUtils::Format(Text(66136), CSpecialProtocol::TranslatePath(path)));
++  return path;
+ }
+-} // namespace
+ 
+ CHadesPanelActions::Labels CHadesPanelActions::LabelsOf(const REMEDY::Remedy& remedy)
+ {
+diff --git a/xbmc/dialogs/HadesPanelActions.h b/xbmc/dialogs/HadesPanelActions.h
+index 9a6ccaccace89b82d42fd0da5af2bfcfd29a1d2c..079f6323f64070fb392a21092bf1ce8cf7d4a404 100644
+--- a/xbmc/dialogs/HadesPanelActions.h
++++ b/xbmc/dialogs/HadesPanelActions.h
+@@ -39,6 +39,10 @@ public:
+   //! key, with the player information closed, it opens first
+   static void Share();
+ 
++  //! A report as text, in a file of its own where those of LibreELEC Hades go
++  //! (hades-<what>-<date>.txt). \return its path; empty where it could not be written (said in the log)
++  static std::string SaveReport(const std::string& what, const std::string& text);
++
+   //! The values of the page were published: a Share() that waited for them goes on
+   static void Published();
+   //! The page closed: the code goes with it
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index a33376031fe7dfe5ef70ded365feee07772f11ba..887b70bbd01a5af83b6667f2bd767460376468aa 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -374,6 +374,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvllblack",
+     "videoscreen.hadesdvhdmi14b",
+     "videoscreen.hadesdv1080",
++    "videoscreen.hadesdvtrydisplay",
+     "videoscreen.hadesdvconverter",
+     "videoscreen.hadesdvdce",
+     "videoscreen.hadesdvnotrims",
+@@ -890,9 +891,10 @@ void CDisplaySettings::OnSettingChanged(const std::shared_ptr<const CSetting>& s
+     if (!std::static_pointer_cast<const CSettingBool>(setting)->GetValue())
+       KODI::WINDOWING::MODE48::CMode48::Forget();
+   }
+-  // Hades: "Dolby Vision at 1080p" and "HDR10+ over DisplayPort": turned on, they are tried with the
+-  // display in use
++  // Hades: "Dolby Vision at 1080p", "HDR10+ over DisplayPort" and "Try Dolby Vision on this display":
++  // turned on, they are tried with the display in use
+   else if (settingId == CSettings::SETTING_VIDEOSCREEN_HADESDV1080 ||
++           settingId == CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY ||
+            settingId == CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP)
+   {
+     if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem())
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index db0d6c0c75023e6593fc32953abbb69f67e0ba84..362d2d3f0553141786fe89096e9d3fb13aa4db67 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -223,6 +223,15 @@ bool SupportsHdr10PlusDpChoice(const std::string& /*condition*/,
+   return winSystem && winSystem->SupportsHdr10PlusDpChoice();
+ }
+ 
++// Hades: Dolby Vision tried on the display, where its Dolby Vision block is of a version not known
++bool SupportsDVTryDisplayChoice(const std::string& /*condition*/,
++                                const std::string& /*value*/,
++                                const SettingConstPtr& /*setting*/)
++{
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->SupportsDVTryDisplayChoice();
++}
++
+ // Hades: the setting of HDMI VRR in Kodi's mode sets, where the connector has NV_HDMI_VRR_OFF
+ bool SupportsHdmiVrrChoice(const std::string& /*condition*/,
+                            const std::string& /*value*/,
+@@ -749,6 +758,7 @@ void CSettingConditions::Initialize()
+   m_complexConditions.try_emplace("supportsvrrvideo", SupportsVrrVideoChoice);
+   m_complexConditions.try_emplace("supportsamdhdr10plusvrr", SupportsAmdHdr10PlusVrr);
+   m_complexConditions.try_emplace("supportshdr10plusdp", SupportsHdr10PlusDpChoice);
++  m_complexConditions.try_emplace("supportsdvtrydisplay", SupportsDVTryDisplayChoice);
+   m_complexConditions.try_emplace("supportsdvmenus", SupportsDVMenusChoice);
+   m_complexConditions.try_emplace("supportsdv", SupportsDVDisplay);
+   m_complexConditions.try_emplace("hadesexpertlevel", IsSettingLevelExpert);
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index 10ff089dd438770ec313c612ec28069c34ae640e..d35cc07926d8606c3a5fe1afebdef2d097b2c684 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -801,6 +801,7 @@ void CSettings::InitializeISettingCallbacks()
+        CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST,
+        CSettings::SETTING_VIDEOSCREEN_HADESTRY48HZ,
+        CSettings::SETTING_VIDEOSCREEN_HADESDV1080,
++       CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY,
+        CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP});
+   GetSettingsManager()->RegisterCallback(&AE::PEQ::CEqualizerSettings::GetInstance(),
+                                          {AE::PEQ::SETTING});
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 3cafebc531ac19bc4a3f5000e436ef1258c3244e..96be8beac34522167ccd6a134b7599536a5eaccb 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -574,6 +574,7 @@ public:
+   //! display asks for it (TVs of 2016); off by default, from the next video
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVHDMI14B = "videoscreen.hadesdvhdmi14b";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDV1080 = "videoscreen.hadesdv1080";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY = "videoscreen.hadesdvtrydisplay";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVMENUS = "videoscreen.hadesdvmenus";
+   //! Hades: the Dolby Vision signals that the user kept the menus in, and those that they did not
+   //! (CDVMenusKeep; never shown)
+diff --git a/xbmc/utils/DisplayInfo.h b/xbmc/utils/DisplayInfo.h
+index b9fbfff221c9d1848b1a8530fe5e06a2c58474af..2a3b603ab65b9659171e088481026bd3e94446b3 100644
+--- a/xbmc/utils/DisplayInfo.h
++++ b/xbmc/utils/DisplayInfo.h
+@@ -124,9 +124,16 @@ struct DolbyVideoBlock
+   //! (as dmVersion); of version 0, its major version (2: the blocks known say 2.8 and 2.12)
+   unsigned int hdmi14bDmVersion = 0;
+ 
++  //! Hades: the block is not understood, and the display is sent the Standard mode because its user
++  //! saw it there (CDisplayInfo::TakeDolbyVisionAsTried())
++  bool tried = false;
++
+   //! The block can be read but none of the interfaces it describes is understood.
+   //! HDMI 1.4b is recognizable even if the link cannot carry it.
+-  bool ModeUnknown() const { return valid && !standard && !lowLatency && !hdmi14bAsked; }
++  bool ModeUnknown() const
++  {
++    return valid && (tried || (!standard && !lowLatency && !hdmi14bAsked));
++  }
+ };
+ 
+ //! Hades: what a display declares in its HDMI Forum block (the HF-VSDB of HDMI 2.1, or the HF-SCDB
+@@ -218,6 +225,19 @@ public:
+   {
+     return m_dolbyVideo.standard ? m_dolbyVideo.dmVersion : 0;
+   }
++  //! Hades: the only Dolby VSVDB is of a version that came after those known here (0 to 2): it says
++  //! nothing that can be read, and the display may take the Standard mode all the same. The rule of
++  //! the kernel's DVBRIDGE_DV_UNREAD_LAB (drm_dvbridge.h, linux-9869).
++  bool DolbyVisionUnknownVersion() const { return m_dolbyVideo.valid && m_dolbyVideo.version > 2; }
++  //! Hades: ... from here on such a display takes the Standard mode, up to 2160p at 30 Hz, with a
++  //! display management of a version not known: on a copy of its own, for the display whose user
++  //! tries it or saw it (videoscreen.hadesdvtrydisplay, CWinSystemGbm::DVDisplayInfo())
++  void TakeDolbyVisionAsTried()
++  {
++    if (DolbyVisionUnknownVersion())
++      m_dolbyVideo.standard = m_dolbyVideo.tried = true;
++  }
++  bool DolbyVisionTried() const { return m_dolbyVideo.tried; }
+   //! The EDID has a Dolby Vision block that the rule above does not read: in an EDID block that is
+   //! skipped (not valid), several different Dolby Vision blocks, or one too short.
+   bool DolbyVisionBlockInvalid() const { return m_dolbyVision && !m_dolbyVideo.valid; }
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 21c104509b2acd80a580b080717ae3fb1cc08a8d..9f1909344ff75bb90d762f25311e1d07d7937d9f 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -219,12 +219,15 @@ public:
+   //! \brief Hades: the output is a DisplayPort connector that can carry Dolby Vision through the
+   //! converter of its board (DVBRIDGE_DV_CONVERTER): the setting for it is shown.
+   virtual bool SupportsDVConverterChoice() const { return false; }
++  //! \brief Hades: the display has a Dolby Vision block of a version that is not known, and the
++  //! output can send Dolby Vision Standard to it all the same: the setting that tries it is shown.
++  virtual bool SupportsDVTryDisplayChoice() const { return false; }
+   //! \brief Hades: the test of Dolby Vision through the converter behind the output (a setting
+   //! action, on the thread of the GUI): nothing where the window system has no such output.
+   virtual void TestDVConverter() {}
+   //! \brief Hades: a setting that is tried with the display in use when it is turned on (\p setting:
+-  //! videoscreen.hadesdv1080, videoscreen.hadeshdr10plusdp) was turned on or off, by the user or by
+-  //! a reset (on the thread of the change).
++  //! videoscreen.hadesdv1080, videoscreen.hadeshdr10plusdp, videoscreen.hadesdvtrydisplay) was
++  //! turned on or off, by the user or by a reset (on the thread of the change).
+   virtual void TriedSettingChanged(const std::string& setting, bool on) {}
+   //! \brief Hades: the connector of the output names, in HADES_BOOT_OPTION, the kernel option
+   //! of the boot menus that the setting \p setting changes (windowing/gbm/drm/BootOption.h): the
+diff --git a/xbmc/windowing/gbm/DVDisplaySignal.h b/xbmc/windowing/gbm/DVDisplaySignal.h
+index 48c8a9d8f5de38d1800bcf78b868355c7fafa204..7d5068fa3cd8a5e33b0d142da8cfe880cacea1a5 100644
+--- a/xbmc/windowing/gbm/DVDisplaySignal.h
++++ b/xbmc/windowing/gbm/DVDisplaySignal.h
+@@ -154,12 +154,13 @@ inline const char* DisplayState(const UTILS::CDisplayInfo* info)
+ {
+   if (!info)
+     return "";
++  // (Hades: also where its user saw the Standard mode there: what the block says is not known)
++  if (info->GetDolbyVideoBlock().ModeUnknown())
++    return "unread";
+   if (info->SupportsStandardDolbyVision())
+     return "standard";
+   if (info->DolbyVisionBlockInvalid())
+     return "invalid";
+-  if (info->GetDolbyVideoBlock().ModeUnknown())
+-    return "unread";
+   if (info->SupportsLegacyDolbyVisionOnly())
+     return "legacy";
+   if (info->SupportsLowLatencyDolbyVisionOnly())
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 363bf15af3d4b3776c522a5a729609ab3d799aa7..6357c7dc154e352188cb113fdf07a2c34fadc7f1 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -26,7 +26,9 @@
+ #include "FileItem.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "dialogs/GUIDialogProgress.h"
++#include "dialogs/GUIDialogTextViewer.h"
+ #include "dialogs/GUIDialogYesNo.h"
++#include "dialogs/HadesPanelActions.h"
+ #include "drm/DRMAtomic.h"
+ #include "drm/DRMDisplayWatch.h"
+ #include "drm/DRMMonitorConfirm.h"
+@@ -77,6 +79,7 @@
+ #include "utils/Map.h"
+ #include "utils/SmallFile.h"
+ #include "utils/StringUtils.h"
++#include "utils/SystemInfo.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/Mode48.h"
+@@ -2272,6 +2275,14 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+              "InfoFrame, which is turned on in the settings, and the output driver cannot send it "
+              "(it has no DVBRIDGE_DV_HDMI14B_LAB or NV_HDMI_DV_HDMI14B)";
+   }
++  else if (info->DolbyVisionTried() && !COutputHandover::SupportsUnread(*connector))
++  {
++    // Hades: its user saw Dolby Vision on this display from another output, or with another kernel
++    code = "unread";
++    reason = "the display's Dolby Vision block is of a version that is not known, and this output "
++             "cannot send Dolby Vision to it: its driver has no DVBRIDGE_DV_UNREAD_LAB, or a "
++             "DisplayPort to HDMI converter is behind it";
++  }
+   // (Hades: i915/xe take the Dolby Vision blocks of the rule of SupportsStandardDolbyVision() since
+   // linux-9938, as amdgpu does: no more "driveredid" here for them. The code still comes from
+   // the driver when it refuses for its EDID: DVBRIDGE::REFUSED::Code().)
+@@ -2302,6 +2313,9 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+     code = "rate";
+     reason = hdmi14b ? "the display takes Dolby Vision at 2160p up to 30 Hz only (its Dolby Vision "
+                        "block does not advertise 2160p60)"
++             : info->DolbyVisionTried()
++                 ? "a display whose Dolby Vision block is not known is sent Dolby Vision at 2160p up "
++                   "to 30 Hz only"
+                      : "the display takes Dolby Vision at 2160p up to 30 Hz only (its version 1 "
+                        "block does not advertise 2160p60)";
+   }
+@@ -2393,6 +2407,10 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+                            "1.4b vendor InfoFrame (\"Dolby Vision for older TVs (HDMI "
+                            "1.4b)\", System > Dolby Vision, is on)"
+                          : "") +
++                (info->DolbyVisionTried()
++                     ? ", to a display whose Dolby Vision block is of a version that is not known "
++                       "(\"Try Dolby Vision on this display\", System > Dolby Vision, is on for it)"
++                     : "") +
+                 (rasters != DVBRIDGE::Rasters::ONLY_2160 && mode &&
+                          DVBRIDGE::IsRaster1080(mode->hdisplay, mode->vdisplay)
+                      ? ", at 1920x1080 (\"Dolby Vision at 1080p\", System > Dolby Vision, is on for "
+@@ -2535,11 +2553,15 @@ constexpr TriedSetting TRIED_SETTINGS[] = {
+      "Dolby Vision at 1920x1080", 66590, 66592, 66593, 66594, 66595, 66596, 66599},
+     {DV_TRIAL::Way::HDR10PLUS_DP, CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP,
+      "HDR10+ over DisplayPort", 66600, 66602, 66603, 66604, 66605, 66596, 66606},
++    {DV_TRIAL::Way::DISPLAY, CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY,
++     "Dolby Vision on a display whose Dolby Vision block is not known", 66608, 66610, 66611, 66612,
++     66613, 66596, 66614},
+ };
+ 
+ const TriedSetting& TriedSettingOf(DV_TRIAL::Way way)
+ {
+-  return way == DV_TRIAL::Way::HDR10PLUS_DP ? TRIED_SETTINGS[1] : TRIED_SETTINGS[0];
++  return *std::find_if(std::begin(TRIED_SETTINGS), std::end(TRIED_SETTINGS) - 1,
++                       [way](const TriedSetting& tried) { return tried.way == way; });
+ }
+ 
+ //! The answers of the trials of a way of sending native output (DV_TRIAL::ReadKept()), with the
+@@ -2591,6 +2613,7 @@ void CWinSystemGbm::ReadDVConverterOutput(CDRMConnector& connector)
+     ++m_dvConverterChanges;
+     m_dvConverterKeptRead = false;
+   }
++  m_dvTryDisplayChoice = COutputHandover::SupportsUnread(connector);
+   RefreshDVConverter(connector, true);
+ }
+ 
+@@ -2677,6 +2700,7 @@ void CWinSystemGbm::SetDVConverterDisplay(const std::vector<uint8_t>& edid)
+   // (the answers of the trials are of the display)
+   m_dvRaster1080On = -1;
+   m_hdr10PlusDpOn = -1;
++  m_dvDisplayOn = -1;
+ }
+ 
+ std::pair<std::string, std::string> CWinSystemGbm::DVConverterSeen() const
+@@ -3009,7 +3033,9 @@ bool CWinSystemGbm::TriedSettingOn(DV_TRIAL::Way way) const
+   if (m_dvTrial.load() == way)
+     return true;
+   std::atomic<int>& latched =
+-      way == DV_TRIAL::Way::HDR10PLUS_DP ? m_hdr10PlusDpOn : m_dvRaster1080On;
++      way == DV_TRIAL::Way::HDR10PLUS_DP ? m_hdr10PlusDpOn
++      : way == DV_TRIAL::Way::DISPLAY    ? m_dvDisplayOn
++                                         : m_dvRaster1080On;
+   int on = latched;
+   if (on < 0)
+   {
+@@ -3041,10 +3067,14 @@ void CWinSystemGbm::TriedSettingChanged(const std::string& setting, bool on)
+   if (!on)
+   {
+     KeepDVTrial(tried->way, false);
+-    // (HDR10+ stops with the next frame, and the video goes on as HDR10. The size of a video that
+-    // plays stays as it is: that setting is read again with the next one)
++    // (HDR10+ stops with the next frame, and the video goes on as HDR10. A video that plays as Dolby
++    // Vision goes on as it is: its settings are read again with the next one)
++    const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+     if (tried->way == DV_TRIAL::Way::HDR10PLUS_DP)
+       m_hdr10PlusDpOn = 0;
++    // (with none, what the display takes is told anew at once: the menus, add-ons)
++    else if (tried->way == DV_TRIAL::Way::DISPLAY && !(player && player->IsPlaying()))
++      m_dvDisplayOn = 0;
+     return;
+   }
+   // The trial starts once the change of the setting is done, on the thread of the GUI. The window
+@@ -3091,6 +3121,8 @@ void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)
+     refused = DVConverterString(60709);
+   else if (way == DV_TRIAL::Way::HDR10PLUS_DP && !SupportsHdr10PlusDpChoice())
+     refused = text(66607);
++  else if (way == DV_TRIAL::Way::DISPLAY && (DVTurnedOff() || !SupportsDVTryDisplayChoice()))
++    refused = text(66615);
+   else if (way == DV_TRIAL::Way::RASTER_1080 &&
+            (DVTurnedOff() || NativeDVSignal() != DV_DISPLAY::Signal::STANDARD))
+     refused = text(66597);
+@@ -3109,6 +3141,7 @@ void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)
+       {tried.what, heading, text(tried.explain), text(tried.waiting), text(tried.question)}, reason);
+   m_dvRaster1080On = -1;
+   m_hdr10PlusDpOn = -1;
++  m_dvDisplayOn = -1;
+   if (end == DV_TRIAL::End::NO_NATIVE)
+   {
+     KODI::MESSAGING::HELPERS::ShowOKDialogText(
+@@ -3131,6 +3164,35 @@ void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)
+   CGUIDialogKaiToast::QueueNotification(
+       kept ? CGUIDialogKaiToast::Info : CGUIDialogKaiToast::Warning, heading,
+       text(kept ? tried.kept : tried.left));
++  if (kept && way == DV_TRIAL::Way::DISPLAY)
++    OfferDVDisplayReport(heading);
++}
++
++// Hades: a display whose Dolby Vision block is not known shows Dolby Vision: what would let the next
++// version know it by itself, in a file that the person sees and may give to somebody. Nothing is sent.
++void CWinSystemGbm::OfferDVDisplayReport(const std::string& heading)
++{
++  const auto text = [](uint32_t id)
++  { return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id); };
++  bool closed = false;
++  const auto info = DVDisplayInfo();
++  if (!info ||
++      !CGUIDialogYesNo::ShowAndGetInput(CVariant{heading}, CVariant{text(66616)}, closed,
++                                        CVariant{106}, CVariant{107}, 0) ||
++      closed)
++    return;
++  const std::string path = CHadesPanelActions::SaveReport(
++      "display",
++      DV_TRIAL::ReportText({CSysInfo::GetOsPrettyNameWithVersion(),
++                            m_DRM->DriverName() + ", kernel " + CSysInfo::GetKernelVersionFull(),
++                            info->GetMake(), info->GetModel(),
++                            StringUtils::Format("{}x{}", m_dvRaster.width, m_dvRaster.height),
++                            info->EdidShape()}));
++  CGUIDialogKaiToast::QueueNotification(
++      path.empty() ? CGUIDialogKaiToast::Error : CGUIDialogKaiToast::Info, heading,
++      path.empty() ? text(66020) : StringUtils::Format(text(66136), path));
++  if (!path.empty())
++    CGUIDialogTextViewer::ShowForFile(path, true);
+ }
+ 
+ int CWinSystemGbm::DVConverterUse() const
+@@ -3463,10 +3525,11 @@ bool CWinSystemGbm::DVNewVideo()
+       CLog::Log(LOGINFO, "DVBridge: Dolby Vision Low-Latency is {} in the settings",
+                 now ? "turned on" : "turned off");
+   }
+-  // Hades: and Dolby Vision at 1920x1080 (DVRasters()), and HDR10+ over DisplayPort
+-  // (HDR10PlusSends())
++  // Hades: and Dolby Vision at 1920x1080 (DVRasters()), HDR10+ over DisplayPort (HDR10PlusSends())
++  // and a display whose Dolby Vision block is not known (DVDisplayInfo())
+   m_dvRaster1080On = -1;
+   m_hdr10PlusDpOn = -1;
++  m_dvDisplayOn = -1;
+   // Hades: and the HDMI 1.4b signalling
+   {
+     const bool before = m_dvHdmi14bOn > 0;
+@@ -7509,6 +7572,14 @@ bool CWinSystemGbm::SupportsAmdHdr10PlusVrr() const
+   return info && info->SupportsHDR10Plus();
+ }
+ 
++bool CWinSystemGbm::SupportsDVTryDisplayChoice() const
++{
++  // (the display as its EDID says it, not as tried: DVDisplayInfo())
++  std::unique_lock lock(m_infoLock);
++  return m_dvTryDisplayChoice && m_dvInfo && m_dvInfo->DolbyVisionUnknownVersion() &&
++         m_dvInfo->SupportsRGBQuantizationSelection();
++}
++
+ bool CWinSystemGbm::SupportsHdr10PlusDpChoice() const
+ {
+   if (!m_hdr10PlusDpChoice)
+@@ -9839,8 +9910,27 @@ std::shared_ptr<const KODI::UTILS::CDisplayInfo> CWinSystemGbm::DisplayInfo() co
+ 
+ std::shared_ptr<const KODI::UTILS::CDisplayInfo> CWinSystemGbm::DVDisplayInfo() const
+ {
++  std::shared_ptr<const UTILS::CDisplayInfo> info;
++  {
++    std::unique_lock lock(m_infoLock);
++    info = m_dvInfo;
++  }
++  // Hades: a display whose Dolby Vision block is not known, while its user tries it and once they saw
++  // Dolby Vision on it: as one that takes the Standard mode. (Every other display: the block alone is
++  // asked, no setting is read. m_infoLock is not held while the setting is.)
++  if (!info || !info->DolbyVisionUnknownVersion() || !TriedSettingOn(DV_TRIAL::Way::DISPLAY))
++    return info;
+   std::unique_lock lock(m_infoLock);
+-  return m_dvInfo;
++  if (m_dvTriedOf != info)
++  {
++    std::shared_ptr<UTILS::CDisplayInfo> tried = UTILS::CDisplayInfo::Create(info->Edid(), false);
++    if (!tried)
++      return info;
++    tried->TakeDolbyVisionAsTried();
++    m_dvTried = tried;
++    m_dvTriedOf = info;
++  }
++  return m_dvTried;
+ }
+ 
+ unsigned int CWinSystemGbm::DVMenusHotplugs() const
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 10c8a3e374c17f5e1406f3c7275f52b7045fd05d..8182632773f55a8de71c391b6b08db37d56de61d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -354,6 +354,7 @@ public:
+   bool SupportsVrrVideoChoice() const override { return m_vrrVideoChoice; }
+   bool SupportsAmdHdr10PlusVrr() const override;
+   bool SupportsHdr10PlusDpChoice() const override;
++  bool SupportsDVTryDisplayChoice() const override;
+   bool SupportsContentTypeChoice() const override { return m_contentTypeChoice; }
+   bool TakeVideoAtOwnRate(float fps,
+                           bool is3D,
+@@ -1140,11 +1141,16 @@ protected:
+   mutable std::atomic<int> m_dvRaster1080On{-1};
+   //! Hades: ... and HDR10+ through a DisplayPort connector of i915 or xe: videoscreen.hadeshdr10plusdp
+   mutable std::atomic<int> m_hdr10PlusDpOn{-1};
+-  //! ... either of them, with its trial while it runs
++  //! Hades: ... and native output to this display, whose Dolby Vision block is not known:
++  //! videoscreen.hadesdvtrydisplay (DVDisplayInfo())
++  mutable std::atomic<int> m_dvDisplayOn{-1};
++  //! ... any of them, with its trial while it runs
+   bool TriedSettingOn(DV_TRIAL::Way way) const;
+   //! ... the setting is turned on after that Yes: no trial (the thread of the GUI)
+   bool m_dvTrialAnswered{false};
+   void TrySetting(DV_TRIAL::Way way);
++  //! ... and after the Yes of a display whose block is not known, a report of it is offered
++  void OfferDVDisplayReport(const std::string& heading);
+   //! ... and the size that native output was last taken in (BeginDVBridge())
+   DVBRIDGE::RasterSize m_dvRaster;
+   //! Hades: Dolby Vision Low-Latency is turned on in the settings (videoscreen.hadesdvlowlatency),
+@@ -1216,6 +1222,9 @@ protected:
+   std::atomic<bool> m_dvConverterChoice{false};
+   //! Hades: the output sends HDR10+ only on request (SupportsHdr10PlusDpChoice()); read with it
+   std::atomic<bool> m_hdr10PlusDpChoice{false};
++  //! Hades: the output can send Dolby Vision to a display whose block is not known
++  //! (SupportsDVTryDisplayChoice()); read when the output is chosen (ReadDVConverterOutput())
++  std::atomic<bool> m_dvTryDisplayChoice{false};
+   void ReadDVConverterOutput(CDRMConnector& connector);
+   //! Hades: the converter behind the output read again (when the output is taken, after each
+   //! hot-plug event, around its test): whether the setting for it is shown, who it is, what its
+@@ -1706,11 +1715,14 @@ private:
+   std::shared_ptr<const UTILS::CDisplayInfo> DisplayInfo() const;
+   //! The display information for the Dolby Vision decisions: the one of Kodi's start, replaced when
+   //! a video starts and the display's EDID changed (CheckDisplayChange). Read through
+-  //! DVDisplayInfo(), from any thread.
++  //! DVDisplayInfo(), from any thread. Hades: that is the one of m_dvTried for a display whose block
++  //! is not known, while its user tries it and once they saw it (TriedSettingOn()).
+   std::shared_ptr<const UTILS::CDisplayInfo> DVDisplayInfo() const;
+   mutable std::mutex m_infoLock;
+   mutable std::shared_ptr<const UTILS::CDisplayInfo> m_info;
+   mutable std::shared_ptr<const UTILS::CDisplayInfo> m_dvInfo;
++  mutable std::shared_ptr<const UTILS::CDisplayInfo> m_dvTried;
++  mutable std::shared_ptr<const UTILS::CDisplayInfo> m_dvTriedOf; //!< the m_dvInfo it is made of
+ };
+ 
+ } // namespace GBM
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 53942c879259411d84f6684ee80584f39150ba20..2f9bb47e7292245451ccd45e5f7c8af6b6c8f47d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -8974,6 +8974,8 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
+                                               CSettings::SETTING_VIDEOSCREEN_HADESDVAVIBT2020,
+                                               false));
+   }
++  // Hades: ... and a display whose Dolby Vision block is not known, which its user tries or saw
++  m_outputHandover.SetDisplayTried(DVDolbyVideoBlock().tried);
+   // Hades: ... and the content type of the AVI InfoFrame (ContentType.h): "No Data" for Dolby
+   // Vision that the TV processes (ITC 0, as licensed players send it), Cinema for Low-Latency
+   if (!m_outputHandover.HoldsOutput())
+diff --git a/xbmc/windowing/gbm/drm/DVTrial.h b/xbmc/windowing/gbm/drm/DVTrial.h
+index d8d18fa0a87952bdd33cd3fd2f760ae926a1afbf..a1a7afd86f6b64639f4955e01a7fdbabea7f17bc 100644
+--- a/xbmc/windowing/gbm/drm/DVTrial.h
++++ b/xbmc/windowing/gbm/drm/DVTrial.h
+@@ -37,12 +37,15 @@ enum class Way
+   //! HDR10+ through a DisplayPort connector of i915 or xe (CHDR10PlusOutput::OnRequest(),
+   //! videoscreen.hadeshdr10plusdp)
+   HDR10PLUS_DP,
++  //! to a display whose Dolby Vision block is of a version that nobody here knows
++  //! (CDisplayInfo::DolbyVisionUnknownVersion(), videoscreen.hadesdvtrydisplay)
++  DISPLAY,
+ };
+ 
+ //! What is tried is a way of sending native Dolby Vision
+ constexpr bool IsNative(Way way)
+ {
+-  return way == Way::CONVERTER || way == Way::RASTER_1080;
++  return way == Way::CONVERTER || way == Way::RASTER_1080 || way == Way::DISPLAY;
+ }
+ 
+ //! How it ended
+@@ -67,6 +70,7 @@ constexpr std::string_view NameOf(Way way)
+ {
+   return way == Way::RASTER_1080    ? "1080p"
+          : way == Way::HDR10PLUS_DP ? "hdr10plus"
++         : way == Way::DISPLAY      ? "display"
+                                     : std::string_view();
+ }
+ 
+@@ -118,7 +122,7 @@ inline Kept ReadKept(std::string_view text)
+     if (end == std::string_view::npos)
+       break;
+     text = text.substr(end + 1);
+-    for (const Way way : {Way::RASTER_1080, Way::HDR10PLUS_DP})
++    for (const Way way : {Way::RASTER_1080, Way::HDR10PLUS_DP, Way::DISPLAY})
+     {
+       const size_t space = line.find(' ');
+       if (space != std::string_view::npos && EntryOf(way, line.substr(space + 1)) == line)
+@@ -136,4 +140,27 @@ inline std::string WriteKept(const Kept& kept)
+   return text;
+ }
+ 
++//! What is said, to whoever the person gives it, of a display that showed Dolby Vision although its
++//! block is not known: this and nothing else, in English whatever the language of the interface.
++//! Nothing names the person, the device on its network or the display's serial number.
++struct DisplayReport
++{
++  std::string system; //!< LibreELEC Hades and its version
++  std::string driver; //!< of the graphics card, and the kernel
++  std::string make;
++  std::string model;
++  std::string size; //!< what went out
++  std::string edid; //!< its shape and its Dolby Vision block (CDisplayInfo::EdidShape())
++};
++
++inline std::string ReportText(const DisplayReport& report)
++{
++  return "A display with a Dolby Vision block of an unknown version shows Dolby Vision\n\n"
++         "System: " + report.system + "\nGraphics driver: " + report.driver +
++         "\nDisplay: " + report.make + " " + report.model +
++         "\nSent: Dolby Vision Standard at " + report.size +
++         "\nSeen: the test pattern, with its colours right (the person said Yes)\nEDID: " +
++         report.edid + "\n";
++}
++
+ } // namespace KODI::WINDOWING::GBM::DV_TRIAL
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.cpp b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+index 990c8f73f142c87367ce2b5ad940318b2c29ec1b..ae19a96e6aa5d683e1e2b57a408b10b62164da0d 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.cpp
++++ b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+@@ -48,6 +48,7 @@ using OS::TRANSPORT::KERNEL_DV;
+ using OS::TRANSPORT::KERNEL_HDMI14B;
+ using OS::TRANSPORT::KERNEL_HDR_TUNNEL;
+ using OS::TRANSPORT::KERNEL_LOW_LATENCY;
++using OS::TRANSPORT::KERNEL_UNREAD;
+ using OS::TRANSPORT::NVIDIA_HDMI14B;
+ using OS::TRANSPORT::NVIDIA_LOW_LATENCY;
+ using OS::TRANSPORT::NVIDIA_VSIF;
+@@ -55,7 +56,7 @@ static_assert(OS::TRANSPORT::ROTATE_0 == DRM_MODE_ROTATE_0);
+ 
+ //! The signals that say the transport is on, per kind of driver
+ constexpr const char* KERNEL_SIGNALS[] = {KERNEL_DV, KERNEL_LOW_LATENCY, KERNEL_HDMI14B,
+-                                          KERNEL_HDR_TUNNEL};
++                                          KERNEL_HDR_TUNNEL, KERNEL_UNREAD};
+ constexpr const char* NVIDIA_SIGNALS[] = {NVIDIA_VSIF, NVIDIA_LOW_LATENCY, NVIDIA_HDMI14B};
+ 
+ //! What nvidia-drm needs on a connector for native output
+@@ -324,6 +325,17 @@ bool COutputHandover::SupportsHdmi14b(CDRMConnector& connector)
+   }
+ }
+ 
++bool COutputHandover::SupportsUnread(CDRMConnector& connector)
++{
++  // (never through a display converter: the kernel refuses it there)
++  const auto converter = ReadConverter(connector);
++  if (converter.unreadable || DV_CONVERTER::Behind(converter.value))
++    return false;
++  const Driver driver = DriverFor(connector, &converter);
++  return driver == Driver::NVIDIA_DRM ||
++         (driver == Driver::KMS_PROPERTIES && connector.SupportsProperty(KERNEL_UNREAD));
++}
++
+ unsigned int COutputHandover::Hdmi14bVic(const drmModeModeInfo& mode)
+ {
+   const bool notProgressive =
+@@ -596,6 +608,8 @@ bool COutputHandover::TakeOver(
+   kind.aviBt2020 = m_aviBt2020 && standard &&
+                    (driver == Driver::NVIDIA_DRM || connector->SupportsProperty(KERNEL_AVI_BT2020));
+   m_aviBt2020Taken = kind.aviBt2020;
++  // Hades: a display that the kernel would refuse for its block, tried or seen by its user
++  kind.unread = m_displayTried && standard && driver == Driver::KMS_PROPERTIES;
+   // Hades: the content type of the AVI InfoFrame (SetContentType()), where the connector has it
+   kind.contentType =
+       m_contentType && connector->SupportsProperty("content type") ? m_contentType : nullptr;
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.h b/xbmc/windowing/gbm/drm/OutputHandover.h
+index 2ba292b1dabdb8be065d675e36ad478feac558bf..86d44567d4c62ad5db7dda01129dd97d0ff7e4e0 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.h
++++ b/xbmc/windowing/gbm/drm/OutputHandover.h
+@@ -91,6 +91,10 @@ public:
+   //! DVBRIDGE_DV_HDMI14B_LAB; nvidia-drm: NV_HDMI_DV_HDMI14B, nvidia-open-kernel-modules-9045 and
+   //! nvidia-legacy-open-9058)
+   static bool SupportsHdmi14b(CDRMConnector& connector);
++  //! Hades: ... and the Standard tunnel to a display whose Dolby Vision block is of an unknown version
++  //! (the kernel: DVBRIDGE_DV_UNREAD_LAB, linux-9869; nvidia-drm does not look at the block). Never
++  //! through a display converter.
++  static bool SupportsUnread(CDRMConnector& connector);
+   //! The HDMI_VIC of a mode, which that InfoFrame names (DV_HDMI14B::HdmiVic())
+   static unsigned int Hdmi14bVic(const drmModeModeInfo& mode);
+ 
+@@ -173,6 +177,9 @@ public:
+   //! and clamp of NVT_COLORIMETRY_BT2020RGB are those of NVT_COLORIMETRY_RGB). Not with
+   //! Low-Latency, the HDMI 1.4b signalling or HDR over the tunnel, which have their own.
+   void SetAviBt2020(bool on) { m_aviBt2020 = on; }
++  //! Hades: the display is one whose user tries it, or saw it (CDisplayInfo::DolbyVisionTried()): the
++  //! kernel is told so with the Standard tunnel, from the next TakeOver()
++  void SetDisplayTried(bool on) { m_displayTried = on; }
+   //! Hades: the value of "content type" that the transport sets (an enum name of the property,
+   //! CONTENT_TYPE::EnumName(); nullptr: none), as the output is taken
+   void SetContentType(const char* name) { m_contentType = name; }
+@@ -220,6 +227,7 @@ private:
+   bool m_hdrIntentNoticeDue = true; //!< Hades: see TakeHdrIntentNotice()
+   std::string m_takeOverFailure;
+   bool m_aviBt2020{false}; //!< Hades: see SetAviBt2020()
++  bool m_displayTried{false}; //!< Hades: see SetDisplayTried()
+   const char* m_contentType{nullptr}; //!< Hades: see SetContentType()
+   bool m_aviBt2020Taken{false};
+   bool m_lowLatency = false;
+diff --git a/xbmc/windowing/gbm/drm/TransportSpecs.h b/xbmc/windowing/gbm/drm/TransportSpecs.h
+index d33334076e9ee5dffeff18dd370c52c3c03d0642..430230014ce454b8399ed83dbea4c2fa3416d4fe 100644
+--- a/xbmc/windowing/gbm/drm/TransportSpecs.h
++++ b/xbmc/windowing/gbm/drm/TransportSpecs.h
+@@ -28,6 +28,9 @@ constexpr const char* KERNEL_HDR_TUNNEL = "DVBRIDGE_HDR10_TUNNEL_LAB";
+ //! Hades: BT.2020 in the AVI InfoFrame of the Standard tunnel (i915/xe, amdgpu; a setting, not a
+ //! signal: it says nothing of whether the tunnel is on)
+ constexpr const char* KERNEL_AVI_BT2020 = "DVBRIDGE_DV_AVI_BT2020_LAB";
++//! Hades: the Standard tunnel to a display whose Dolby Vision block is of an unknown version, as its
++//! user asked (i915/xe, amdgpu: linux-9869)
++constexpr const char* KERNEL_UNREAD = "DVBRIDGE_DV_UNREAD_LAB";
+ constexpr const char* NVIDIA_VSIF = "NV_HDMI_VSIF_METADATA";
+ constexpr const char* NVIDIA_LOW_LATENCY = "NV_HDMI_DV_LOW_LATENCY";
+ constexpr const char* NVIDIA_HDMI14B = "NV_HDMI_DV_HDMI14B";
+@@ -51,6 +54,9 @@ struct Kind
+   //! Hades: BT.2020 in the AVI InfoFrame of the Standard tunnel, as licensed players send it
+   //! (COutputHandover::SetAviBt2020()); never with the three above
+   bool aviBt2020{false};
++  //! Hades: the display is one that the kernel would refuse for its block, and that its user tries or
++  //! saw (COutputHandover::SetDisplayTried(); the kernel's backends only); never with the first three
++  bool unread{false};
+   uint32_t signal{0}; //!< nvidia-drm: the blob of the vendor InfoFrame (made by the caller)
+   //! Hades: the value of "content type" in the transport (CONTENT_TYPE::ForTransport(): "No
+   //! Data" for Dolby Vision that the TV processes, which every driver of Hades sends as ITC 0;
+@@ -82,6 +88,8 @@ inline std::vector<Spec> TransportSpecs(const Kind& kind)
+       number(CONNECTOR, KERNEL_LOW_LATENCY, 1, true);
+     if (kind.hdmi14b)
+       number(CONNECTOR, KERNEL_HDMI14B, 1, true);
++    if (kind.unread)
++      number(CONNECTOR, KERNEL_UNREAD, 1, true);
+     // HDR over the tunnel: the kernel requires the HDR metadata that Kodi sets for the stream, and
+     // sends no Dolby VSIF. Otherwise HDR_OUTPUT_METADATA goes to 0, and may not be there: i915
+     // offers the tunnel from display version 9 on and attaches it to an HDMI connector from
