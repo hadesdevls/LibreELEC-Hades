@@ -2341,6 +2341,11 @@ MUTANTS = [
         '  (void)twoPictures;\n  return RenderStereoMode::OFF;')], {'twopictures': 5}),
     m('stereo-stop-context-off', 'xbmc/windowing/GraphicContext.cpp',
       [('        m_nextStereoMode = menus;', '        m_nextStereoMode = RenderStereoMode::OFF;')], {'twopictures': 1}),
+    m('twopictures-packet-of-a-capture', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('      RenderSinglePass(index, FIELD_FULL);\n', '      DrawFrame(0, index, false);\n')], {'twopictures': 1}),
+    m('twopictures-packet-of-the-analyzer', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  HADES_SCOPES::InputSource in;\n  if (m_textureTarget',
+        '  HADES_SCOPES::InputSource in;\n  DrawFrame(0, index, false);\n  if (m_textureTarget')], {'twopictures': 1}),
     # (1.3.2) the sound of AR glasses on USB-C goes to their own USB sound card
     m('follow-usb-glasses-not-followed', FOLLOW,
       [('  if (inUse < 0)\n    inUse = UsbOutputOfDisplay(outputs, driven);\n', '')], {'audio-follow': 2}),

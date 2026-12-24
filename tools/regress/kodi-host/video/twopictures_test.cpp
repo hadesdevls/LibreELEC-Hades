@@ -35,6 +35,7 @@
 // Prints a FAIL line for each failed check, then "TWO-PICTURES PASSED|FAILED (<n> failed)".
 #include "guilib/StereoOutputChoice.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -70,6 +71,18 @@ size_t Count(const std::string& text, const std::string& what)
   for (size_t i = text.find(what); i != std::string::npos; i = text.find(what, i + 1))
     ++n;
   return n;
+}
+//! the text of a file without its line comments: a comment may name what no code calls
+std::string Code(const std::string& text)
+{
+  std::string code;
+  for (size_t at = 0; at < text.size();)
+  {
+    const size_t end = std::min(text.find('\n', at), text.size());
+    code.append(text, at, std::min(text.find("//", at), end) - at).push_back('\n');
+    at = end + 1;
+  }
+  return code;
 }
 //! the text of a function of a file, from its definition to the next one at the start of a line
 std::string Function(const std::string& text, const std::string& head)
@@ -491,7 +504,7 @@ void Source()
         "source: only a copy for the output can send the rebuilt picture's packet");
   const std::string capture = Function(gles, "bool CLinuxRendererGLES::CaptureVideoOwnSize(");
   check(Has(capture, "RenderSinglePass(index, FIELD_FULL);") && !Has(capture, "DrawFrame(") &&
-            !Has(capture, "SetHDR") && Count(gles, "DrawFrame(") == 3 &&
+            !Has(capture, "SetHDR") && Count(Code(gles), "DrawFrame(") == 3 &&
             Has(Function(gles, "void CLinuxRendererGLES::RenderUpdate("), "DrawFrame(flags, index, clear);") &&
             Has(Function(gles, "void CLinuxRendererGLES::RenderUpdateVideo("), "DrawFrame(flags, index, clear);"),
         "source: only the GUI and video output passes use the packet of a drawn picture");
