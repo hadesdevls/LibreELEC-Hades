@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:31:41 +0000
+Subject: [PATCH] system: identify partition dialogs in the log
+
+The visibility and write access lists in issue 74 share a Kodi dialog
+ID. A log of the list query and the eventual save cannot show which
+dialog the settings service was waiting for.
+
+Record the call and return of each list and the write confirmation.
+Log only the stage, without device names, selections or answers.
+---
+ resources/lib/modules/system.py | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/resources/lib/modules/system.py b/resources/lib/modules/system.py
+index 8099963..33734de 100644
+--- a/resources/lib/modules/system.py
++++ b/resources/lib/modules/system.py
+@@ -3376,7 +3376,9 @@     def choose_internal_partitions(self, listItem=None):
+         preselect += [i + 1 for i, p in enumerate(told) if p[1] in ('shown', 'writable')]
+         preselect += [len(told) + i + 1 for i, g in enumerate(gone) if g[1] in ('shown', 'writable')]
+         # (a list that something else closes answers None, as cancelling does: nothing is changed)
++        log.log('internal-partitions: requesting visibility list', log.INFO)
+         chosen = xbmcDialog.multiselect(title, options, preselect=preselect)
++        log.log('internal-partitions: returned from visibility list', log.INFO)
+         if chosen is None or oe.xbmcm.abortRequested():
+             return
+         chosen = set(chosen)
+@@ -3423,7 +3425,9 @@     def choose_writable_partitions(self, told, gone, chosen):
+         options += [oe._(33137) % self.partition_dec(gone[i].get('desc', '')) for i in offer_gone]
+         preselect = [n for n, i in enumerate(offer) if told[i][1] == 'writable']
+         preselect += [len(offer) + n for n in range(len(offer_gone))]
++        log.log('internal-partitions: requesting write access list', log.INFO)
+         picked = xbmcDialog.multiselect(oe._(31751), options, preselect=preselect)
++        log.log('internal-partitions: returned from write access list', log.INFO)
+         if picked is None or oe.xbmcm.abortRequested():
+             return None
+         write_told = {offer[n] for n in picked if n < len(offer)}
+@@ -3432,8 +3436,10 @@     def choose_writable_partitions(self, told, gone, chosen):
+         if new:
+             names = ', '.join(self.partition_dec(told[i].get('label', ''), udev=True) or
+                               self.partition_dec(told[i].get('dev', '')) for i in new)
+-            if not xbmcDialog.yesno(oe._(31751), oe._(31752) % names, defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) or \
+-                    oe.xbmcm.abortRequested():
++            log.log('internal-partitions: requesting write confirmation', log.INFO)
++            confirmed = xbmcDialog.yesno(oe._(31751), oe._(31752) % names, defaultbutton=xbmcgui.DLG_YESNO_NO_BTN)
++            log.log('internal-partitions: returned from write confirmation', log.INFO)
++            if not confirmed or oe.xbmcm.abortRequested():
+                 return None
+         return write_told, write_gone
+ 
