@@ -1,0 +1,40 @@
+From 511fc5e76be4c6aa12b2462ae1e65ec830993a97 Mon Sep 17 00:00:00 2001
+From: Volker Lendecke <vl@samba.org>
+Date: Sun, 20 Sep 2026 11:04:32 +0200
+Subject: [PATCH] CVE-2026-120376: nmbd: Fix oob read in
+ process_reset_browser()
+
+BUG: https://bugzilla.samba.org/show_bug.cgi?id=16159
+
+Signed-off-by: Volker Lendecke <vl@samba.org>
+Reviewed-by: Andreas Schneider <asn@samba.org>
+---
+ source3/nmbd/nmbd_incomingdgrams.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/source3/nmbd/nmbd_incomingdgrams.c b/source3/nmbd/nmbd_incomingdgrams.c
+index 121a095..adbfff8 100644
+--- a/source3/nmbd/nmbd_incomingdgrams.c
++++ b/source3/nmbd/nmbd_incomingdgrams.c
+@@ -844,9 +844,20 @@ void process_reset_browser(struct subnet_record *subrec,
+ 			   size_t len)
+ {
+ 	struct dgram_packet *dgram = &p->packet.dgram;
+-	int state = CVAL(buf,0);
++	int state;
+ 	struct subnet_record *sr;
+ 
++	/* 1 byte state. */
++	if (len < 1) {
++		DBG_NOTICE("ignoring reset packet of length %zu (expected "
++			   "at least 1) from IP %s\n",
++			   len,
++			   inet_ntoa(p->ip));
++		return;
++	}
++
++	state = PULL_LE_U8(buf, 0);
++
+ 	DEBUG(1,("process_reset_browser: received diagnostic browser reset \
+ request from %s IP %s state=0x%X\n",
+ 		nmb_namestr(&dgram->source_name), inet_ntoa(p->ip), state));

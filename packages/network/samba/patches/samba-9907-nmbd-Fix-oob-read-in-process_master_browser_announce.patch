@@ -1,0 +1,40 @@
+From e77fa146d9936e41cd08422212b1b1465da92d89 Mon Sep 17 00:00:00 2001
+From: Volker Lendecke <vl@samba.org>
+Date: Sun, 20 Sep 2026 11:04:32 +0200
+Subject: [PATCH] CVE-2026-120376: nmbd: Fix oob read in
+ process_master_browser_announce()
+
+BUG: https://bugzilla.samba.org/show_bug.cgi?id=16159
+
+Signed-off-by: Volker Lendecke <vl@samba.org>
+Reviewed-by: Andreas Schneider <asn@samba.org>
+---
+ source3/nmbd/nmbd_incomingdgrams.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/source3/nmbd/nmbd_incomingdgrams.c b/source3/nmbd/nmbd_incomingdgrams.c
+index a28a0a1..2aee1f4 100644
+--- a/source3/nmbd/nmbd_incomingdgrams.c
++++ b/source3/nmbd/nmbd_incomingdgrams.c
+@@ -465,7 +465,20 @@ void process_master_browser_announce(struct subnet_record *subrec,
+ 	struct work_record *work;
+ 	struct browse_cache_record *browrec;
+ 
+-	pull_ascii_nstring(local_master_name,sizeof(local_master_name),buf);
++	/* NUL-terminated local master browser name, at most 16 bytes. */
++	if (len < 1) {
++		DBG_NOTICE("ignoring announce packet of length %zu (expected "
++			   "at least 1) from IP %s\n",
++			   len,
++			   inet_ntoa(p->ip));
++		return;
++	}
++
++	pull_ascii(local_master_name,
++		   buf,
++		   sizeof(local_master_name),
++		   MIN(len, sizeof(nstring)),
++		   STR_TERMINATE);
+ 
+ 	DEBUG(3,("process_master_browser_announce: Local master announce from %s IP %s.\n",
+ 		local_master_name, inet_ntoa(p->ip)));

@@ -1,0 +1,44 @@
+From 1e13c72401782e7ba7b8ccfc8cdfe1ef69bd791b Mon Sep 17 00:00:00 2001
+From: Volker Lendecke <vl@samba.org>
+Date: Sun, 20 Sep 2026 12:57:25 +0200
+Subject: [PATCH] CVE-2026-120376: nmbd: Fix an oob read in
+ process_lanman_packet()
+
+BUG: https://bugzilla.samba.org/show_bug.cgi?id=16159
+
+Signed-off-by: Volker Lendecke <vl@samba.org>
+Reviewed-by: Andreas Schneider <asn@samba.org>
+---
+ source3/nmbd/nmbd_packets.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/source3/nmbd/nmbd_packets.c b/source3/nmbd/nmbd_packets.c
+index 1b45c0a..4e4cc00 100644
+--- a/source3/nmbd/nmbd_packets.c
++++ b/source3/nmbd/nmbd_packets.c
+@@ -1171,13 +1171,24 @@ command code %d from %s IP %s to %s\n", subrec->subnet_name, command, nmb_namest
+ static void process_lanman_packet(struct packet_struct *p, const char *buf,int len)
+ {
+ 	struct dgram_packet *dgram = &p->packet.dgram;
+-	int command = SVAL(buf,0);
++	int command;
+ 	struct subnet_record *subrec = find_subnet_for_dgram_browse_packet(p);
+ 	char scope[64];
+ 	unstring src_name;
+ 	const char *payload = buf + 1;
+ 	size_t payload_len = len > 1 ? len - 1 : 0;
+ 
++	/* 2 byte command. */
++	if (len < 2) {
++		DBG_NOTICE("ignoring lanman packet of length %d (expected "
++			   "at least 2) from IP %s\n",
++			   len,
++			   inet_ntoa(p->ip));
++		return;
++	}
++
++	command = PULL_LE_U16(buf, 0);
++
+ 	/* Drop the packet if it's a different NetBIOS scope, or the source is from one of our names. */
+ 
+ 	pull_ascii(scope, dgram->dest_name.scope, 64, 64, STR_TERMINATE);
