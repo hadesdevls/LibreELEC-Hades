@@ -1,0 +1,795 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:04:59 +0000
+Subject: [PATCH] [Hades][Windowing] Fit native Dolby Vision where nothing is
+ lost
+
+With a screen shape set, native Dolby Vision stayed where it comes while
+every other film went into the shape. To see it whole, people had to
+choose HDR10 for it and lose Dolby Vision, also for one that only had to
+be moved.
+
+It now goes in by itself where nothing of the film is lost by it. Its
+place is worked out by one rule, ACTIVEAREA::ForNative():
+- at the size at which it comes, where that is within a hundredth of the
+  size that the screen takes: there, or moved by an even number of
+  pixels, never out of what is sent. A film of 2.39:1 leaves four rows
+  of each side on the edge of a screen of 2.40:1 instead of being made
+  of other pixels;
+- larger than its samples, or than it comes, as any other film: one of
+  1920x1080 is enlarged a little less;
+- otherwise it would have to be made smaller, and it stays as it was.
+
+The film in the picture is the one that the other outputs use: level 5,
+or the black bars measured, with their rules for a film that changes
+format. Until it is known, and in 3D, nothing moves. With no shape set
+nothing changes. The player information, the picture window and the
+state that the page reads say which it is.
+
+The host test screen_shape covers the rule in every shape and place, and
+by_hand_test what is said. Their altered variants must fail.
+---
+ .../resources/strings.po                      |  11 +-
+ .../resource.language.es_ar/strings.po        |  16 +--
+ .../resource.language.es_es/strings.po        |  16 +--
+ .../resource.language.es_mx/strings.po        |  16 +--
+ .../VideoRenderers/ActiveAreaZoom.cpp         |  43 ++++++++
+ .../VideoRenderers/ActiveAreaZoom.h           |  41 ++++++-
+ .../VideoRenderers/BaseRenderer.cpp           | 101 +++++++++++++++---
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |  13 ++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   3 +
+ .../HwDecRender/RendererVAAPIGLES.cpp         |   1 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      |   4 +-
+ xbmc/dialogs/GUIDialogHadesPicture.cpp        |   7 +-
+ xbmc/windowing/ScreenShape.h                  |  35 +++++-
+ xbmc/windowing/gbm/PictureByHand.h            |  17 ++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  24 ++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   2 +
+ 16 files changed, 298 insertions(+), 52 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 89d5acabdf2aa38753f0a7a646e02c4ea75f47f4..27e10fb93b62dcabfe62d5d317b37337978f94b2 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -34258,7 +34258,7 @@ msgstr ""
+ 
+ #. Hades (3.0): help of 66832
+ msgctxt "#66833"
+-msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes out as it is, so that film stays where it is: to fit it as well, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
++msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes in too where nothing of the film is lost by it. A film that only goes in made smaller stays where it is: to fit it, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
+ msgstr ""
+ 
+ #. Hades (3.0): a value of 66832: no shape of its own
+@@ -34398,12 +34398,12 @@ msgstr ""
+ 
+ #. Hades (3.0): what became of the shape of the screen in the film that plays
+ msgctxt "#66863"
+-msgid "Native Dolby Vision: the film stays where it is, and the menus and subtitles go inside"
++msgid "Native Dolby Vision: this film only goes in made smaller, so it stays where it is. The menus and subtitles go inside"
+ msgstr ""
+ 
+ #. Hades (3.0): the player information, of the zoom to the picture without its bars
+ msgctxt "#66864"
+-msgid "Not used: native Dolby Vision goes out as it is"
++msgid "Not used: native Dolby Vision would have to be made smaller"
+ msgstr ""
+ 
+ #. Hades (3.0): the player information, of the zoom to the picture without its bars
+@@ -34461,6 +34461,11 @@ msgctxt "#66875"
+ msgid "burnt-in subtitles counted"
+ msgstr ""
+ 
++#. Hades (3.0): the player information, of the zoom to the picture without its bars
++msgctxt "#66880"
++msgid "On: native Dolby Vision, moved into your screen at its own size"
++msgstr ""
++
+ #. Hades, the projector: help of 66358
+ #: xbmc/dialogs/GUIDialogHadesProjector.cpp
+ msgctxt "#66900"
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index 40cca42a638732b6bb91e49f168cfd312ca9201c..ee8a5e7bb5599efde2ac77d11387c6cb9cf55e70 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -7673,8 +7673,8 @@ msgid "Screen shape"
+ msgstr "Forma de la pantalla"
+ 
+ msgctxt "#66833"
+-msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes out as it is, so that film stays where it is: to fit it as well, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
+-msgstr "Para una pantalla de proyector más ancha que 16:9, o una con los bordes tapados. La película se encaja entera en ella, lo más grande posible y sin las franjas negras que trae, y los menús, los subtítulos y las fotos van dentro también. Se guarda para cada pantalla. Dolby Vision nativo sale tal cual, así que esa película no se mueve: para encajarla también, elige HDR10 en «Salida Dolby Vision (este video)» mientras se reproduce."
++msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes in too where nothing of the film is lost by it. A film that only goes in made smaller stays where it is: to fit it, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
++msgstr "Para una pantalla de proyector más ancha que 16:9, o una con los bordes tapados. La película se encaja entera en ella, lo más grande posible y sin las franjas negras que trae, y los menús, los subtítulos y las fotos van dentro también. Se guarda para cada pantalla. Dolby Vision nativo entra también cuando no se pierde nada de la película. La que solo cabe encogida se queda donde está: para encajarla, elige HDR10 en «Salida Dolby Vision (este video)» mientras se reproduce."
+ 
+ msgctxt "#66834"
+ msgid "The whole picture"
+@@ -7796,12 +7796,12 @@ msgid "The same values in a small window. With a film behind it, you see it move
+ msgstr "Los mismos valores en una ventana pequeña. Con una película detrás, la ves moverse mientras los cambias."
+ 
+ msgctxt "#66863"
+-msgid "Native Dolby Vision: the film stays where it is, and the menus and subtitles go inside"
+-msgstr "Dolby Vision nativo: la película se queda donde está, y los menús y subtítulos van dentro"
++msgid "Native Dolby Vision: this film only goes in made smaller, so it stays where it is. The menus and subtitles go inside"
++msgstr "Dolby Vision nativo: esta película solo cabe encogida, así que se queda donde está. Los menús y subtítulos van dentro"
+ 
+ msgctxt "#66864"
+-msgid "Not used: native Dolby Vision goes out as it is"
+-msgstr "No se usa: Dolby Vision nativo sale tal cual"
++msgid "Not used: native Dolby Vision would have to be made smaller"
++msgstr "No se usa: habría que encoger Dolby Vision nativo"
+ 
+ msgctxt "#66865"
+ msgid "No black bars seen yet"
+@@ -7847,6 +7847,10 @@ msgctxt "#66875"
+ msgid "burnt-in subtitles counted"
+ msgstr "subtítulos incrustados contados"
+ 
++msgctxt "#66880"
++msgid "On: native Dolby Vision, moved into your screen at its own size"
++msgstr "Activo: Dolby Vision nativo, movido a tu pantalla sin cambiar su tamaño"
++
+ msgctxt "#66900"
+ msgid "Each picture mode of the projector keeps its own light, gamma and colours: with another one, those change too."
+ msgstr "Cada modo de imagen del proyector guarda su propia luz, gamma y colores: con otro, cambian también."
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 79b12eda91ce0554f690da72c6b5201a40e24bba..de9496679bdbb0c42adc609186fe7297a4dd264b 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -2445,8 +2445,8 @@ msgid "Screen shape"
+ msgstr "Forma de la pantalla"
+ 
+ msgctxt "#66833"
+-msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes out as it is, so that film stays where it is: to fit it as well, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
+-msgstr "Para una pantalla de proyector más ancha que 16:9, o una con los bordes tapados. La película se encaja entera en ella, lo más grande posible y sin las franjas negras que trae, y los menús, los subtítulos y las fotos van dentro también. Se guarda para cada pantalla. Dolby Vision nativo sale tal cual, así que esa película no se mueve: para encajarla también, elige HDR10 en «Salida Dolby Vision (este vídeo)» mientras se reproduce."
++msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes in too where nothing of the film is lost by it. A film that only goes in made smaller stays where it is: to fit it, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
++msgstr "Para una pantalla de proyector más ancha que 16:9, o una con los bordes tapados. La película se encaja entera en ella, lo más grande posible y sin las franjas negras que trae, y los menús, los subtítulos y las fotos van dentro también. Se guarda para cada pantalla. Dolby Vision nativo entra también cuando no se pierde nada de la película. La que solo cabe encogida se queda donde está: para encajarla, elige HDR10 en «Salida Dolby Vision (este vídeo)» mientras se reproduce."
+ 
+ msgctxt "#66834"
+ msgid "The whole picture"
+@@ -2568,12 +2568,12 @@ msgid "The same values in a small window. With a film behind it, you see it move
+ msgstr "Los mismos valores en una ventana pequeña. Con una película detrás, la ves moverse mientras los cambias."
+ 
+ msgctxt "#66863"
+-msgid "Native Dolby Vision: the film stays where it is, and the menus and subtitles go inside"
+-msgstr "Dolby Vision nativo: la película se queda donde está, y los menús y subtítulos van dentro"
++msgid "Native Dolby Vision: this film only goes in made smaller, so it stays where it is. The menus and subtitles go inside"
++msgstr "Dolby Vision nativo: esta película solo cabe encogida, así que se queda donde está. Los menús y subtítulos van dentro"
+ 
+ msgctxt "#66864"
+-msgid "Not used: native Dolby Vision goes out as it is"
+-msgstr "No se usa: Dolby Vision nativo sale tal cual"
++msgid "Not used: native Dolby Vision would have to be made smaller"
++msgstr "No se usa: habría que encoger Dolby Vision nativo"
+ 
+ msgctxt "#66865"
+ msgid "No black bars seen yet"
+@@ -2619,6 +2619,10 @@ msgctxt "#66875"
+ msgid "burnt-in subtitles counted"
+ msgstr "subtítulos incrustados contados"
+ 
++msgctxt "#66880"
++msgid "On: native Dolby Vision, moved into your screen at its own size"
++msgstr "Activo: Dolby Vision nativo, movido a tu pantalla sin cambiar su tamaño"
++
+ msgctxt "#66900"
+ msgid "Each picture mode of the projector keeps its own light, gamma and colours: with another one, those change too."
+ msgstr "Cada modo de imagen del proyector guarda su propia luz, gamma y colores: con otro, cambian también."
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index 12b0d093603510810c6e12eeab76363c35b76c3c..1df8574d4b36d79de72edcc96a1c132df4d69dea 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -3289,8 +3289,8 @@ msgid "Screen shape"
+ msgstr "Forma de la pantalla"
+ 
+ msgctxt "#66833"
+-msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes out as it is, so that film stays where it is: to fit it as well, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
+-msgstr "Para una pantalla de proyector más ancha que 16:9, o una con los bordes tapados. La película se encaja entera en ella, lo más grande posible y sin las franjas negras que trae, y los menús, los subtítulos y las fotos van dentro también. Se guarda para cada pantalla. Dolby Vision nativo sale tal cual, así que esa película no se mueve: para encajarla también, elige HDR10 en «Salida Dolby Vision (este video)» mientras se reproduce."
++msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes in too where nothing of the film is lost by it. A film that only goes in made smaller stays where it is: to fit it, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
++msgstr "Para una pantalla de proyector más ancha que 16:9, o una con los bordes tapados. La película se encaja entera en ella, lo más grande posible y sin las franjas negras que trae, y los menús, los subtítulos y las fotos van dentro también. Se guarda para cada pantalla. Dolby Vision nativo entra también cuando no se pierde nada de la película. La que solo cabe encogida se queda donde está: para encajarla, elige HDR10 en «Salida Dolby Vision (este video)» mientras se reproduce."
+ 
+ msgctxt "#66834"
+ msgid "The whole picture"
+@@ -3412,12 +3412,12 @@ msgid "The same values in a small window. With a film behind it, you see it move
+ msgstr "Los mismos valores en una ventana pequeña. Con una película detrás, la ves moverse mientras los cambias."
+ 
+ msgctxt "#66863"
+-msgid "Native Dolby Vision: the film stays where it is, and the menus and subtitles go inside"
+-msgstr "Dolby Vision nativo: la película se queda donde está, y los menús y subtítulos van dentro"
++msgid "Native Dolby Vision: this film only goes in made smaller, so it stays where it is. The menus and subtitles go inside"
++msgstr "Dolby Vision nativo: esta película solo cabe encogida, así que se queda donde está. Los menús y subtítulos van dentro"
+ 
+ msgctxt "#66864"
+-msgid "Not used: native Dolby Vision goes out as it is"
+-msgstr "No se usa: Dolby Vision nativo sale tal cual"
++msgid "Not used: native Dolby Vision would have to be made smaller"
++msgstr "No se usa: habría que encoger Dolby Vision nativo"
+ 
+ msgctxt "#66865"
+ msgid "No black bars seen yet"
+@@ -3463,6 +3463,10 @@ msgctxt "#66875"
+ msgid "burnt-in subtitles counted"
+ msgstr "subtítulos incrustados contados"
+ 
++msgctxt "#66880"
++msgid "On: native Dolby Vision, moved into your screen at its own size"
++msgstr "Activo: Dolby Vision nativo, movido a tu pantalla sin cambiar su tamaño"
++
+ msgctxt "#66900"
+ msgid "Each picture mode of the projector keeps its own light, gamma and colours: with another one, those change too."
+ msgstr "Cada modo de imagen del proyector guarda su propia luz, gamma y colores: con otro, cambian también."
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp
+index 9612269cc94eaa0c32c8e67641b12651595438dd..b9771e90b38509eb063a20d85cd044ce74a5615e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp
+@@ -252,6 +252,49 @@ CRect AsWide(const CRect& fitted, const CRect& view, double ratio, int rows)
+   return CRect(view.x1, view.y1 - more, view.x2, view.y2 + more);
+ }
+ 
++NativePlace ForNative(const CRect& comes,
++                      const CRect& fits,
++                      const CRect& view,
++                      const CRect& frame,
++                      const CRect& picture,
++                      const CRect& film,
++                      bool own)
++{
++  NativePlace place;
++  if (!(picture.Width() > 0.0f) || !(picture.Height() > 0.0f) || !(film.Width() > 0.0f) || !(film.Height() > 0.0f))
++    return place;
++  // pixels of the frame for a sample of the picture: as it comes, and in the screen
++  const double cx = static_cast<double>(comes.Width()) / static_cast<double>(picture.Width());
++  const double cy = static_cast<double>(comes.Height()) / static_cast<double>(picture.Height());
++  const double sx = static_cast<double>(fits.Width()) / static_cast<double>(film.Width());
++  const double sy = static_cast<double>(fits.Height()) / static_cast<double>(film.Height());
++  const auto same = [](double a, double b) { return a <= b * 1.01 && b <= a * 1.01; };
++  if (own && same(sx, cx) && same(sy, cy))
++  {
++    // how far one edge of the film and the other are from those of the screen, the same; even, and within the frame
++    const auto move = [](double at, double size, double from, double to, double first, double last)
++    {
++      double by = 2.0 * std::round((from + to - 2.0 * at - size) / 4.0);
++      if (at + size + by > last)
++        by = 2.0 * std::floor((last - at - size) / 2.0);
++      if (at + by < first)
++        by = 2.0 * std::ceil((first - at) / 2.0);
++      return static_cast<float>(by);
++    };
++    const float x = move(static_cast<double>(comes.x1) + static_cast<double>(film.x1 - picture.x1) * cx,
++                         static_cast<double>(film.Width()) * cx, view.x1, view.x2, frame.x1, frame.x2);
++    const float y = move(static_cast<double>(comes.y1) + static_cast<double>(film.y1 - picture.y1) * cy,
++                         static_cast<double>(film.Height()) * cy, view.y1, view.y2, frame.y1, frame.y2);
++    place.dest = CRect(comes.x1 + x, comes.y1 + y, comes.x2 + x, comes.y2 + y);
++    place.way = x == 0.0f && y == 0.0f ? NativeWay::THERE : NativeWay::MOVED;
++    return place;
++  }
++  // (a hair for the numbers of CRect)
++  const auto enough = [](double in, double as) { return in >= std::min(1.0, as) * (1.0 - 2e-6); };
++  place.way = enough(sx, cx) && enough(sy, cy) ? NativeWay::LARGER : NativeWay::SMALLER;
++  return place;
++}
++
+ bool PlaceForArea(const CRect& areaDest,
+                   const CRect& wholeDest,
+                   int width,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h
+index 3ad955594284240a4ddcc50cc9088ee637085436..b9cbab7da9f5da2b2b52ef8b6e254b902e92d025 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h
+@@ -55,8 +55,8 @@
+ // 3.0: where the user said the shape of the screen (videoscreen.hadesscreenshape, windowing/ScreenShape.h), the same
+ // zoom is part of it, for every video, 3D ones too (each eye): the film of 2.39:1 whose bars are inside a picture of 16:9
+ // fills a screen of 2.39:1. What is zoomed to is then the level 5 area where the video has one, and otherwise what the
+-// black rows measured on its pictures leave (SubtitleBars.h: ForShape()). Native Dolby Vision goes out as it is: only the
+-// setting above moves it.
++// black rows measured on its pictures leave (SubtitleBars.h: ForShape()). Native Dolby Vision, which the display maps, goes
++// in where nothing of the film is lost with it, and otherwise only where the user asks (ForNative()).
+ 
+ #include "utils/Geometry.h"
+ 
+@@ -219,6 +219,43 @@ Decision ForShape(const Decision& metadata, int width, int height, int top, int
+  */
+ CRect AsWide(const CRect& fitted, const CRect& view, double ratio, int rows);
+ 
++//! How the film of native Dolby Vision goes into the shape of the screen (3.0)
++enum class NativeWay
++{
++  THERE, //!< it is in it already, where it comes
++  MOVED, //!< at the size at which it comes, elsewhere: each of its pixels is the one that it was
++  LARGER, //!< at another size, and no smaller than its samples or than it comes: nothing of it is lost
++  SMALLER, //!< only smaller than that
++};
++
++struct NativePlace
++{
++  NativeWay way = NativeWay::THERE;
++  CRect dest; //!< where the whole picture falls where it is MOVED
++};
++
++/*!
++ * \brief How the film of native Dolby Vision goes into the shape of the screen (3.0). It goes out in the codes of its own
++ *        composer, for the display to map, so its size is kept where that is a matter of a hundredth: a film of 2.39:1 on a
++ *        screen of 2.40:1 has four rows too many at each side, which fall on the edge of the screen, and is not made of
++ *        other pixels for them. It is moved by an even number of pixels, as the chroma of 4:2:2 goes, and never out of the
++ *        frame. Otherwise it is as large as the screen takes it, as any other film
++ * \param comes where the whole picture falls as it comes
++ * \param fits where the film falls as large as the screen takes it (Kodi's place for a picture of its shape)
++ * \param view the screen
++ * \param frame all that goes out
++ * \param picture the part of the picture that is drawn, in its samples
++ * \param film ... and the film in it
++ * \param own the size at which it comes is Kodi's, not that of a view mode of the user's, which is given for the screen
++ */
++NativePlace ForNative(const CRect& comes,
++                      const CRect& fits,
++                      const CRect& view,
++                      const CRect& frame,
++                      const CRect& picture,
++                      const CRect& film,
++                      bool own);
++
+ //! Where the whole picture of width x height samples is drawn so that its area lands at areaDest
+ //! (Kodi's place for a picture of the area's shape, CBaseRenderer::CalcDestRect()), on whole
+ //! pixels; false where that does not draw the area larger, by more than a pixel in width and in
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+index 24e90f41af88769156c34a921d653a09d3f42cc2..976dc75a34812e6649062147a6743d644c3af016 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -354,17 +354,6 @@ void CBaseRenderer::CalculateFrameAspectRatio(unsigned int desired_width, unsign
+ 
+ void CBaseRenderer::ManageRenderArea()
+ {
+-  // Hades (3.0): in the shape of the user's screen (windowing/ScreenShape.h), which the view window has in it, but for a
+-  // picture that goes out as it is
+-  const CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+-  const bool shape = gfx.GetScreenShape().Any() && gfx.IsFullScreenVideo() && !gfx.IsCalibrating();
+-  m_shaped = shape && !LeavesPictureAsItIs();
+-  const CRect newRect = shape && !m_shaped ? gfx.GetWholeViewWindow() : gfx.GetViewWindow();
+-  if (newRect.Width() != m_viewRect.Width() || newRect.Height() != m_viewRect.Height())
+-    CLog::Log(LOGDEBUG, "CBaseRenderer::ManageRenderArea: viewRect {:.0f}x{:.0f} -> {:.0f}x{:.0f}",
+-              m_viewRect.Width(), m_viewRect.Height(), newRect.Width(), newRect.Height());
+-  m_viewRect = newRect;
+-
+   m_movedInDepth = false; // (Hades)
+   m_sourceRect.x1 = 0.0f;
+   m_sourceRect.y1 = 0.0f;
+@@ -416,6 +405,27 @@ void CBaseRenderer::ManageRenderArea()
+   }
+ 
+   const float inputFrameRatio = GetAspectRatio() * CDisplaySettings::GetInstance().GetPixelRatio();
++  // Hades (3.0): in the shape of the user's screen (windowing/ScreenShape.h), which the view window has in it, but for a
++  // picture that goes out as it is and does not go in with nothing of it lost
++  const CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const bool shape = gfx.GetScreenShape().Any() && gfx.IsFullScreenVideo() && !gfx.IsCalibrating();
++  const bool asItIs = LeavesPictureAsItIs();
++  if (!shape || !asItIs || stereo_mode != 0)
++    m_nativeFit = KODI::WINDOWING::SCREEN_SHAPE::NativeFit::NONE;
++  m_shaped = shape && (!asItIs || (stereo_mode == 0 && IntoShape(inputFrameRatio)));
++  const CRect newRect = shape && !m_shaped ? gfx.GetWholeViewWindow() : gfx.GetViewWindow();
++  if (newRect.Width() != m_viewRect.Width() || newRect.Height() != m_viewRect.Height())
++    CLog::Log(LOGDEBUG, "CBaseRenderer::ManageRenderArea: viewRect {:.0f}x{:.0f} -> {:.0f}x{:.0f}",
++              m_viewRect.Width(), m_viewRect.Height(), newRect.Width(), newRect.Height());
++  m_viewRect = newRect;
++  if (m_nativeFit == KODI::WINDOWING::SCREEN_SHAPE::NativeFit::MOVED)
++  {
++    m_activeAreaOn = false;
++    m_destRect = m_nativeDest;
++    CutTo(m_viewRect);
++    ReorderDrawPoints();
++    return;
++  }
+   // Hades: the zoom to the active area of a Dolby Vision video, where it is asked and drawn
+   // (ActiveAreaZoom.h); Kodi's own place otherwise, as before
+   if (ZoomToActiveArea(stereo_mode, inputFrameRatio))
+@@ -430,6 +440,70 @@ void CBaseRenderer::ManageRenderArea()
+   MoveInDepth();
+ }
+ 
++ACTIVEAREA::Decision CBaseRenderer::FilmForShape(unsigned int stereoMode, int width, int height) const
++{
++  const auto free = [this](const KODI::SUBTITLES::BARS::CBarsHysteresis& bars)
++  { return m_barsMeasured && bars.Now().height == static_cast<int>(m_sourceHeight) ? bars.Free() : -1; };
++  return ACTIVEAREA::ForShape(stereoMode != 0 ? ACTIVEAREA::Decision{} : m_activeArea, width, height,
++                              free(m_subtitleBarsTop), free(m_subtitleBars));
++}
++
++bool CBaseRenderer::IntoShape(float inputFrameRatio)
++{
++  using ACTIVEAREA::NativeWay;
++  using KODI::WINDOWING::SCREEN_SHAPE::NativeFit;
++  const CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const CDisplaySettings& display = CDisplaySettings::GetInstance();
++  const NativeFit before = m_nativeFit;
++  const CRect was = m_nativeDest;
++  const CRect view = gfx.GetViewWindow(), frame = gfx.GetWholeViewWindow();
++  const bool own = m_videoSettings.m_ViewMode == ViewModeNormal && display.GetZoomAmount() == 1.0f &&
++                   display.GetPixelRatio() == 1.0f && display.GetVerticalShift() == 0.0f && !display.IsNonLinearStretched();
++  // the film in its picture, as for every other one; and all of the picture with a view mode of the user's, with a disc
++  // menu over it, and where the file itself says what is shown of it
++  CRect film = m_sourceRect;
++  bool known = m_renderOrientation == 0 && view.Width() > 0.0f && view.Height() > 0.0f;
++  if (known && own && !m_activeAreaMenu && !m_cropShown.Any())
++  {
++    const ACTIVEAREA::Decision found =
++        FilmForShape(0, static_cast<int>(m_sourceWidth), static_cast<int>(m_sourceHeight));
++    if (found.Zoom())
++      film = CRect(static_cast<float>(found.area.x1), static_cast<float>(found.area.y1),
++                   static_cast<float>(found.area.x2), static_cast<float>(found.area.y2));
++    else
++      known = ACTIVEAREA::WhyOf(found.why, nullptr) == ACTIVEAREA::Why::WHOLE;
++  }
++  if (!known)
++    m_nativeFit = NativeFit::UNKNOWN;
++  else
++  {
++    CRect comes, fits;
++    CalcDestRect(frame.x1, frame.y1, frame.Width(), frame.Height(), inputFrameRatio, display.GetZoomAmount(),
++                 display.GetVerticalShift(), comes);
++    CalcDestRect(view.x1, view.y1, view.Width(), view.Height(),
++                 inputFrameRatio * (film.Width() / m_sourceRect.Width()) / (film.Height() / m_sourceRect.Height()),
++                 display.GetZoomAmount(), display.GetVerticalShift(), fits);
++    const ACTIVEAREA::NativePlace place = ACTIVEAREA::ForNative(comes, fits, view, frame, m_sourceRect, film, own);
++    m_nativeDest = place.dest;
++    m_nativeFit = place.way == NativeWay::THERE    ? NativeFit::THERE
++                  : place.way == NativeWay::MOVED  ? NativeFit::MOVED
++                  : place.way == NativeWay::LARGER ? NativeFit::LARGER
++                                                   : NativeFit::STAYS;
++  }
++  if (m_nativeFit != before || (m_nativeFit == NativeFit::MOVED && m_nativeDest != was))
++  {
++    if (m_nativeFit == NativeFit::MOVED)
++      CLog::Log(LOGINFO,
++                "Screen shape: the film of native Dolby Vision goes in at the size at which it comes: its picture is drawn "
++                "{}x{} at {},{}",
++                m_nativeDest.Width(), m_nativeDest.Height(), m_nativeDest.x1, m_nativeDest.y1);
++    else
++      CLog::Log(LOGINFO, "Screen shape: the film of native Dolby Vision {}",
++                KODI::WINDOWING::SCREEN_SHAPE::NativeWords(m_nativeFit));
++  }
++  return m_nativeFit == NativeFit::LARGER;
++}
++
+ bool CBaseRenderer::ZoomToActiveArea(unsigned int stereoMode, float inputFrameRatio)
+ {
+   ACTIVEAREA::Decision zoom = m_activeArea;
+@@ -446,10 +520,7 @@ bool CBaseRenderer::ZoomToActiveArea(unsigned int stereoMode, float inputFrameRa
+       width = static_cast<int>(m_sourceRect.Width());
+       height = static_cast<int>(m_sourceRect.Height());
+     }
+-    const auto free = [this](const KODI::SUBTITLES::BARS::CBarsHysteresis& bars)
+-    { return m_barsMeasured && bars.Now().height == static_cast<int>(m_sourceHeight) ? bars.Free() : -1; };
+-    zoom = ACTIVEAREA::ForShape(stereoMode != 0 ? ACTIVEAREA::Decision{} : m_activeArea, width, height,
+-                                free(m_subtitleBarsTop), free(m_subtitleBars));
++    zoom = FilmForShape(stereoMode, width, height);
+   }
+   else if (zoom.byShape && !LeavesPictureAsItIs())
+     // (a video beside the menus, which are in the shape themselves)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index 0166564e03f4b891e1cf449317d0110027af6b90..735091c3ce7541c2f5edd8254a916cfacb0dfae8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -17,6 +17,7 @@
+ #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+ #include "cores/VideoPlayer/ContainerCrop.h"
+ #include "utils/Geometry.h"
++#include "windowing/ScreenShape.h"
+ 
+ #include <string>
+ #include <utility>
+@@ -177,7 +178,7 @@ public:
+   /*!
+    * \brief Hades (3.0): the pictures go out as they are, and nothing but a setting of the user's view moves them: native
+    *        Dolby Vision that the display maps. The shape of the user's screen (windowing/ScreenShape.h) is then for what is
+-   *        drawn over them
++   *        drawn over them, and for a film that goes in with nothing of it lost (IntoShape())
+    */
+   virtual bool LeavesPictureAsItIs() const { return false; }
+ 
+@@ -227,6 +228,8 @@ public:
+   virtual DEBUG_INFO_VIDEO GetDebugInfo(int idx) { return {}; }
+ 
+ protected:
++  //! Hades (3.0): where the film of native Dolby Vision is with a shape of the user's screen set (LeavesPictureAsItIs())
++  KODI::WINDOWING::SCREEN_SHAPE::NativeFit NativeFit() const { return m_nativeFit; }
+   //! Hades: how a 4:3 video fills the screen (videoplayer.stretch43), for SetViewMode()
+   virtual int Stretch43();
+   void CalcDestRect(float offsetX,
+@@ -250,6 +253,11 @@ protected:
+   //! drawn: true with m_destRect set; false where Kodi's own place is to be computed. Logs its
+   //! changes.
+   bool ZoomToActiveArea(unsigned int stereoMode, float inputFrameRatio);
++  //! Hades (3.0): the film in a picture of width x height, for the shape of the user's screen (ActiveAreaZoom.h: ForShape())
++  ACTIVEAREA::Decision FilmForShape(unsigned int stereoMode, int width, int height) const;
++  //! Hades (3.0): native Dolby Vision in that shape: into m_nativeFit where its film is and why, and into m_nativeDest where
++  //! the whole picture falls where it is moved. Logs its changes. \return the film goes in as every other film
++  bool IntoShape(float inputFrameRatio);
+   void CalculateFrameAspectRatio(unsigned int desired_width, unsigned int desired_height);
+   virtual void ManageRenderArea();
+   virtual void ReorderDrawPoints();
+@@ -310,6 +318,9 @@ private:
+   bool m_activeAreaMenu = false;
+   bool m_activeAreaOn = false;
+   bool m_shaped = false; //!< (3.0) the film goes into the shape of the user's screen (windowing/ScreenShape.h)
++  //! Hades (3.0): IntoShape()
++  KODI::WINDOWING::SCREEN_SHAPE::NativeFit m_nativeFit = KODI::WINDOWING::SCREEN_SHAPE::NativeFit::NONE;
++  CRect m_nativeDest;
+   struct
+   {
+     bool said = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 11cd4dffaf11a6edfe9eba3976c330e952915416..0b7038156b602f76cba51305228ddb7858ec5407 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -13,6 +13,7 @@
+ #include "DVConversionWay.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVMetadataBuffer.h"
+ #include "utils/DVBridgeDiagnosticState.h"
++#include "windowing/ScreenShape.h"
+ 
+ #include <array>
+ #include <atomic>
+@@ -76,6 +77,8 @@ public:
+     //! picture kept for a place is shown again only for the same view: with the eyes swapped while the video
+     //! is paused, the place holds the picture of the other one
+     int view = 0;
++    //! Hades (3.0): where the film is with a shape of the user's screen set (windowing/ScreenShape.h)
++    KODI::WINDOWING::SCREEN_SHAPE::NativeFit fit = KODI::WINDOWING::SCREEN_SHAPE::NativeFit::NONE;
+   };
+ 
+   CDVBridgeGLES() = default;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 99a7fd87e34728f5d9b16983286b439daa224449..be9c709133812e6eb23f6f6a1b5e8f0b63871015 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -562,6 +562,7 @@ bool CRendererVAAPIGLES::RenderDVBridge(int idx)
+   DVHdr10Plus(idx, layer.hdr10plus);
+   // Hades: Dolby Vision metadata that Hades made (from HDR10+, or measured), not an RPU of the video
+   layer.ownMetadata = buffer.doviFromHdr10Plus || buffer.doviMeasured;
++  layer.fit = NativeFit();
+   dvbridge_geometry geometry{};
+   if (!DVGeometry(geometry))
+     return DVFrameRejected("geometry");
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index efe1094feef577019f679f076cbda1b6bb1588c8..5e0273eb363411c749aa2cc66a645b6a191a7459 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -892,8 +892,7 @@ void CLinuxRendererGLES::SubtitleBarsTick(int index)
+     m_subtitleBarsOn = on;
+     m_subtitlesInPicture = inPicture;
+     // (Hades, 3.0: or the shape of the user's screen, which the film without its bars goes into)
+-    const CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+-    const bool shape = gfx.GetScreenShape().Any() && !LeavesPictureAsItIs();
++    const bool shape = CServiceBroker::GetWinSystem()->GetGfxContext().GetScreenShape().Any();
+     m_barsMeasure.SetPeriod(shape ? BARS::CBarsMeasureGLES::PERIOD_SHAPE : BARS::CBarsMeasureGLES::PERIOD);
+     m_barsForPlayback = on || PROJECTOR::BarsWanted() || shape;
+   }
+@@ -1499,6 +1498,7 @@ bool CLinuxRendererGLES::RenderDVBridge(int idx)
+   DVHdr10Plus(idx, layer.hdr10plus);
+   // Hades: Dolby Vision metadata that Hades made (from HDR10+, or measured), not an RPU of the video
+   layer.ownMetadata = buffer.doviFromHdr10Plus || buffer.doviMeasured;
++  layer.fit = NativeFit();
+   dvbridge_geometry geometry{};
+   if (!DVGeometry(geometry))
+     return DVCpuRejected("geometry");
+diff --git a/xbmc/dialogs/GUIDialogHadesPicture.cpp b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+index 54f1457d6a911a04b1395e447736c3c4e6f41e46..c0c090b5b69ca258c13312fdbda54a8742d47fdd 100644
+--- a/xbmc/dialogs/GUIDialogHadesPicture.cpp
++++ b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+@@ -13,7 +13,6 @@
+ #include "addons/Skin.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+-#include "cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
+@@ -407,10 +406,8 @@ std::string CGUIDialogHadesPicture::StateText(const CSetting& setting) const
+   if (m_what == What::SCREEN)
+   {
+     // (what does not move is the film of native Dolby Vision: the rest of what is drawn goes into the shape)
+-    const auto shown = ACTIVEAREA::GetShown();
+-    return Playing() && shown.asked && !shown.on && ACTIVEAREA::WhyOf(shown.off, nullptr) == ACTIVEAREA::Why::AS_IT_IS
+-               ? Strings().Get(66863)
+-               : "";
++    const State state = Playing() ? window->HandNow()[static_cast<size_t>(Part::SCREEN)].state : State::CENTRE;
++    return state == State::STAYS || state == State::NO_BARS ? Strings().Get(BY_HAND::StateWord(state)) : "";
+   }
+   Part part = Part::COLOURS;
+   if (m_what == What::FILM)
+diff --git a/xbmc/windowing/ScreenShape.h b/xbmc/windowing/ScreenShape.h
+index 9de9653b5d96b7e3b63a3aefa333fb6fdc2dd3fb..d12c1a84d3a0650aa08be265f07add412df3947a 100644
+--- a/xbmc/windowing/ScreenShape.h
++++ b/xbmc/windowing/ScreenShape.h
+@@ -26,7 +26,8 @@
+  *
+  * The film fits whole in the part (CBaseRenderer::ManageRenderArea(), and without the bars that it carries inside its
+  * picture: VideoRenderers/ActiveAreaZoom.h). The menus keep the proportions that they have on the whole frame, at the
+- * centre of the part: they are not stretched to its shape. Pure logic: a host test runs it (tools/regress of LibreELEC,
++ * centre of the part: they are not stretched to its shape. The film of native Dolby Vision, whose codes the display maps,
++ * goes in where nothing of it is lost with it (NativeFit). Pure logic: a host test runs it (tools/regress of LibreELEC,
+  * kodi-host: screen_shape_test.cpp).
+  */
+ namespace KODI::WINDOWING::SCREEN_SHAPE
+@@ -99,6 +100,38 @@ constexpr Shape Unpack(uint64_t word)
+   return {part(0, 10), static_cast<At>(part(10, 2)), part(12, 8), part(20, 8), part(28, 8), part(36, 8)};
+ }
+ 
++//! Where the film of native Dolby Vision is with a shape set, and why (VideoRenderers/ActiveAreaZoom.h: ForNative())
++enum class NativeFit
++{
++  NONE, //!< there is no such film, or no shape
++  UNKNOWN, //!< where the film is in its picture is not known yet: it stays where it comes
++  THERE, //!< it is in the shape already, where it comes
++  MOVED, //!< moved into it, at the size at which it comes
++  LARGER, //!< in it at another size, and drawn no smaller than its samples: nothing of it is lost
++  STAYS, //!< it would go in only made smaller: it stays where it comes
++};
++
++//! ... in kodi.log
++constexpr const char* NativeWords(NativeFit fit)
++{
++  switch (fit)
++  {
++    case NativeFit::NONE:
++      break;
++    case NativeFit::UNKNOWN:
++      return "stays where it comes: where the film is in its picture is not known yet";
++    case NativeFit::THERE:
++      return "is in it where it comes";
++    case NativeFit::MOVED:
++      return "goes in at the size at which it comes";
++    case NativeFit::LARGER:
++      return "goes in, drawn no smaller than its samples";
++    case NativeFit::STAYS:
++      return "stays where it comes: it goes in only made smaller";
++  }
++  return "";
++}
++
+ /*!
+  * \brief The part of a frame that a screen of that shape shows, as Kodi's calibration says it: info.Overscan made smaller,
+  *        with the menus in their own proportions inside it (info.guiInsets) and the line of the subtitles on it
+diff --git a/xbmc/windowing/gbm/PictureByHand.h b/xbmc/windowing/gbm/PictureByHand.h
+index 23810b0e17549cc8ac3e49b81c297094ac57fef6..108ecc03dfa84a07f1bc7ec40055f047c590c63b 100644
+--- a/xbmc/windowing/gbm/PictureByHand.h
++++ b/xbmc/windowing/gbm/PictureByHand.h
+@@ -15,6 +15,8 @@ extern "C"
+ #include "dvbridge_shape.h"
+ }
+ 
++#include "windowing/ScreenShape.h"
++
+ #include <algorithm>
+ #include <array>
+ #include <charconv>
+@@ -448,6 +450,7 @@ enum class State
+   STAYS, //!< native Dolby Vision stays where it is; the menus and the subtitles go into the shape of the screen
+   LEARNING, //!< the black of the film is not known yet
+   TRUE_BLACK, //!< ... and it is a true one
++  NO_BARS, //!< where the film is in its picture is not known yet: native Dolby Vision stays where it is until it is
+ };
+ 
+ //! The names that the page and kodi.log use
+@@ -455,7 +458,7 @@ inline const char* StateId(State state)
+ {
+   static constexpr const char* ids[] = {"centre", "applied", "novideo", "tv", "prime", "asitis", "inhdr",
+                                         "notmeasured", "metadata", "bad", "loading", "gpu", "slow",
+-                                        "stays", "learning", "trueblack"};
++                                        "stays", "learning", "trueblack", "nobars"};
+   return ids[static_cast<int>(state)];
+ }
+ 
+@@ -470,7 +473,7 @@ inline const char* PartId(Part part)
+ inline int StateWord(State state)
+ {
+   static constexpr int words[] = {66820, 66821, 66830, 66822, 66823, 66824, 66730, 66825, 66826, 66827, 66828, 66829, 66849,
+-                                  66863, 66866, 66867};
++                                  66863, 66866, 66867, 66865};
+   return words[static_cast<int>(state)];
+ }
+ 
+@@ -511,6 +514,7 @@ struct Facts
+   bool hdr10 = false; //!< an HDR10 picture: its light is that of its static metadata, or is measured
+   bool measured = false; //!< ... its scenes are measured
+   bool native = false; //!< native Dolby Vision, whose picture goes out as it is
++  SCREEN_SHAPE::NativeFit fit = SCREEN_SHAPE::NativeFit::NONE; //!< ... and where its film is in the shape of the screen
+   FilmBlack black = FilmBlack::NOT_MEASURED;
+ };
+ 
+@@ -521,7 +525,14 @@ inline State StateOf(Part part, const Facts& facts)
+     return State::CENTRE;
+   // (where the picture goes, whoever makes its light)
+   if (part == Part::SCREEN)
+-    return facts.way == Way::NONE ? State::NO_VIDEO : facts.native ? State::STAYS : State::APPLIED;
++  {
++    using SCREEN_SHAPE::NativeFit;
++    if (facts.way == Way::NONE)
++      return State::NO_VIDEO;
++    if (!facts.native || facts.fit == NativeFit::THERE || facts.fit == NativeFit::MOVED || facts.fit == NativeFit::LARGER)
++      return State::APPLIED;
++    return facts.fit == NativeFit::UNKNOWN ? State::NO_BARS : State::STAYS;
++  }
+   switch (facts.way)
+   {
+     case Way::NONE:
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index b1254cbc75518da1606be516da17ecb4034497ea..4b1705d31eaf33516152ab08e5c450aa971acc9d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -8232,6 +8232,7 @@ std::array<CWinSystemGbmGLESContext::HandTold, BY_HAND::PARTS> CWinSystemGbmGLES
+   // (what changes with no change of the settings of the picture)
+   facts.parts[static_cast<size_t>(Part::SCREEN)].set =
+       CServiceBroker::GetWinSystem()->GetGfxContext().GetScreenShape().Any();
++  facts.fit = m_dvFit.load(std::memory_order_relaxed);
+   facts.black = m_filmBlackNow.load(std::memory_order_relaxed);
+   for (int part = 0; part < PARTS; ++part)
+   {
+@@ -10357,6 +10358,7 @@ void CWinSystemGbmGLESContext::DVNativeOutputEnds(bool restored)
+   m_dvAheadModeRead = false;
+   m_dvAheadGui = -1;
+   m_dvStepRead = false;
++  m_dvFit = SCREEN_SHAPE::NativeFit::NONE;
+   m_dvStepFrame = {};
+   m_dvStepFlipFrame = {};
+   m_dvPlainDirect = -1;
+@@ -11147,6 +11149,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   m_dvStepFrame = {};
+   m_dvGpuTimerFrame = -1;
+   m_dvDrawnOver = false; // (Hades: nothing drawn over this frame's picture yet)
++  m_dvFit = layer.fit;
+   // Hades (3.0): the black of a film that Hades maps itself, as its own level 1 says it
+   if (!hdr10Plus && !measuredPicture && NativeDVLowLatency())
+   {
+@@ -14850,14 +14853,31 @@ const char* StereoShownCode(STEREO::Shown shown)
+ // ActiveAreaZoom.h), in the words of the player information: what it does now, or why it does
+ // nothing; empty with the setting off. It reads what the renderer said last (ACTIVEAREA::GetShown()):
+ // nothing is computed on the way of a picture.
+-std::string ActiveAreaZoomText()
++std::string ActiveAreaZoomText(KODI::WINDOWING::SCREEN_SHAPE::NativeFit fit)
+ {
++  using KODI::WINDOWING::SCREEN_SHAPE::NativeFit;
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+   // (3.0: or the shape of the user's screen: ACTIVEAREA::ForShape())
+   if (!settings || (!settings->GetBool(CSettings::SETTING_VIDEOPLAYER_HADESACTIVEAREAZOOM) &&
+                     !CServiceBroker::GetWinSystem()->GetGfxContext().GetScreenShape().Any()))
+     return "";
++  // (native Dolby Vision in that shape, where it does not go in as any other film)
++  const auto text = [](uint32_t id) { return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id); };
++  switch (fit)
++  {
++    case NativeFit::UNKNOWN:
++      return text(66865);
++    case NativeFit::THERE:
++      return EstuaryWord(54285, "Not needed: the screen already shows it as large as it can");
++    case NativeFit::MOVED:
++      return text(66880);
++    case NativeFit::STAYS:
++      return text(66864);
++    case NativeFit::NONE:
++    case NativeFit::LARGER:
++      break;
++  }
+   const ACTIVEAREA::Shown shown = ACTIVEAREA::GetShown();
+   if (!shown.asked)
+     return "";
+@@ -19294,7 +19314,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<boo
+             PictureArea(width, height, area[0], width - area[2], area[1], height - area[3]);
+     }
+     // Hades: the zoom to the active area, what it does now or why it does nothing
+-    info["hades.video.zoom"] = ActiveAreaZoomText();
++    info["hades.video.zoom"] = ActiveAreaZoomText(m_dvFit);
+     // Hades: the control of a projector over the network, while it is on: what it selected, or what
+     // stands in the way (network/ProjectorControl.h)
+     info["hades.video.projector"] = PROJECTOR::PlayerInfoText();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 0d017880bdf3d34bc761c62bdd07f11ba3a5a785..512e601f27dd7e9ddffe1936950c8755bae8881c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -2491,6 +2491,8 @@ private:
+   int m_dvStepForced = -1; //!< the settings, read for ...
+   bool m_dvStepAuto = true; //!< (videoscreen.hadesdvstepmode) ...
+   bool m_dvStepRead = false; //!< ... this native output
++  //! Hades (3.0): where the film of native output is with a shape of the user's screen set (Layer::fit); any thread reads it
++  std::atomic<SCREEN_SHAPE::NativeFit> m_dvFit{SCREEN_SHAPE::NativeFit::NONE};
+   bool m_dvStepLogged = false; //!< a forced level was told in the log
+   bool m_dvStepOffLogged = false; //!< ... and that the setting keeps the faithful picture
+   //! The levels that Kodi chooses, for frames without (0) and with (1) an enhancement layer. Kept
