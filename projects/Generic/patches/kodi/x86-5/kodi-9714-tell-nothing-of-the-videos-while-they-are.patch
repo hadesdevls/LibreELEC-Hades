@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:21:31 +0000
+Subject: [PATCH] [Hades][Web] Tell nothing of the videos while they are locked
+
+A profile can have its videos behind the code of Kodi. The windows of
+the TV ask for that code, and a phone opens none of them: one with the
+least permission saw the rows of the library, its search and its
+pictures, and what comes next.
+
+Until somebody gives the code at the TV, a phone is told of none, as
+the Home of Hades does it. Sources that are locked one by one were left
+out already, by the library itself.
+---
+ xbmc/network/hadesweb/WebLibrary.cpp | 31 +++++++++++++++++++++-------
+ 1 file changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/WebLibrary.cpp b/xbmc/network/hadesweb/WebLibrary.cpp
+index d4aa4a51565ef8ad7a3e062b553c2b5c990ec31e..a586378094b48500022312de99f7515893df254c 100644
+--- a/xbmc/network/hadesweb/WebLibrary.cpp
++++ b/xbmc/network/hadesweb/WebLibrary.cpp
+@@ -34,7 +34,9 @@
+ #include "messaging/ApplicationMessenger.h"
+ #include "pictures/Picture.h"
+ #include "playlists/PlayList.h"
++#include "profiles/ProfileManager.h"
+ #include "resources/LocalizeStrings.h"
++#include "settings/SettingsComponent.h"
+ #include "utils/JSONVariantWriter.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+@@ -435,6 +437,14 @@ struct Proposal
+ std::vector<Proposal> g_proposals;
+ int g_lastProposal = 0;
+ 
++//! The videos of who is signed in are behind the code of the TV, and nobody gave it there: nothing of them is told, as
++//! the Home of Hades does it. (Which sources are locked, the library of Kodi knows; playing one asks for the code)
++bool Locked()
++{
++  const auto profiles = CServiceBroker::GetSettingsComponent()->GetProfileManager();
++  return profiles->GetCurrentProfile().videoLocked() && !g_passwordManager.IsMasterLockUnlocked(false);
++}
++
+ KODI::PLAYLIST::CPlayList& Queue()
+ {
+   return CServiceBroker::GetPlaylistPlayer().GetPlaylist(KODI::PLAYLIST::Id::TYPE_VIDEO);
+@@ -555,6 +565,8 @@ void GivePicture(const CFileItem& item, bool wide, uint32_t most, const CAnswer&
+ 
+ void Library(const Order& order, const CAnswer& answer)
+ {
++  if (Locked())
++    return order.op == Op::ROWS || order.op == Op::FIND ? answer(CVariant(CVariant::VariantTypeArray)) : answer(Result::NOTHING);
+   switch (order.op)
+   {
+     case Op::ROWS:
+@@ -630,15 +642,18 @@ void TellLibrary(const Tell& tell)
+ {
+   LookAtHome();
+   CVariant next(CVariant::VariantTypeObject), items(CVariant::VariantTypeArray), asks(CVariant::VariantTypeArray);
+-  auto& queue = Queue();
+-  for (int i = NextAt(); i < queue.size() && static_cast<int>(items.size()) < MOST_IN_A_ROW; ++i)
+-    items.push_back(Brief(queue[i]));
+-  for (const Proposal& p : g_proposals)
++  if (!Locked())
+   {
+-    CVariant one = Brief(p.item);
+-    one["n"] = p.number;
+-    one["by"] = p.by;
+-    asks.push_back(std::move(one));
++    auto& queue = Queue();
++    for (int i = NextAt(); i < queue.size() && static_cast<int>(items.size()) < MOST_IN_A_ROW; ++i)
++      items.push_back(Brief(queue[i]));
++    for (const Proposal& p : g_proposals)
++    {
++      CVariant one = Brief(p.item);
++      one["n"] = p.number;
++      one["by"] = p.by;
++      asks.push_back(std::move(one));
++    }
+   }
+   next["items"] = std::move(items);
+   next["asks"] = std::move(asks);
