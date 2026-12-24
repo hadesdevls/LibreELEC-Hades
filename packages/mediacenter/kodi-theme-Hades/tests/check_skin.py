@@ -712,6 +712,15 @@ def check_scrolling(roots):
                       f"{call.get('content')} scrolls without the focus")
 
 
+def check_conditions(folder):
+    """Kodi takes a condition that it no longer has as false, and says nothing."""
+    gone = re.compile(r"System\.HasModalDialog|Player\.(DisplayAfterSeek|ShowCodec|Cutlist)|ListItem\.(ChannelNumber|StarRating)\b|"
+                      r"(?<![.\w])(StringCompare|SubString|IntegerGreaterThan|IsEmpty)\(|Network\.(DHCP|Subnet)Address")
+    for path in sorted(folder.glob("*.xml")):
+        found = gone.search(path.read_text(encoding="utf-8"))
+        check(found is None, f"{path.name}: {found and found[0]} is no longer in Kodi")
+
+
 def check_search_page(page, rows):
     """The controls that CGUIWindowHadesSearch fills: the words, and a list and a button for each add-on."""
     check(page.findtext("defaultcontrol") == "28200", "the words come first on the search page")
@@ -873,6 +882,11 @@ def exercise(tmp, estuary, system, before):
                 root.remove(node)
         rejected(lambda: check_variables(cut))
     check_scrolling(roots)
+    check_conditions(skin / "xml")
+    dead = tmp / "dead-condition"
+    dead.mkdir()
+    (dead / "Home.xml").write_text("<visible>!System.HasModalDialog</visible>", encoding="utf-8")
+    rejected(lambda: check_conditions(dead))
     for value in ("true", "$PARAM[focused]"):
         cut = copy.deepcopy(roots)
         node = next(e for root in cut for i in root.findall("include[@name='HadesSquareCard']") for e in i.iter("scroll")
