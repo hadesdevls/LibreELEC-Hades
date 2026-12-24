@@ -35,7 +35,7 @@ for kind,name,arr in [('DV','DVGpuTimerCollect','dvGpu'),('converted','ConvTimer
     i=s.index('::'+name+'(')
     s=s[i:s.index('\n}',i)]
     a=s.index('  for (size_t n = 0;')
-    b=s.index('    ConvStepReport(') if kind=='converted' else s.index('    const double ms =')
+    b=s.index('    // (Hades: a higher clock of the GPU first') if kind=='converted' else s.index('    const double ms =')
     invalidate=s.index('  if (disjoint)\n')
     s0=s[invalidate:a]
     assert s0.count('timer.invalid = true;')==1

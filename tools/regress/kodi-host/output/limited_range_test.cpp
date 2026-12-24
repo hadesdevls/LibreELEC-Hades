@@ -243,7 +243,7 @@ static Drawn Video(int srcBits, int target, int linkBits, int codeBits, int h = 
     glUniform2f(glGetUniformLocation(p, "m_lut3dIn"), 1.0f, 0.0f);
     glUniform4f(glGetUniformLocation(p, "m_lut3dShaper"), 0.0f, 0.0f, 0.0f, 0.0f);
     glUniform2f(glGetUniformLocation(p, "m_lut3dOut"), 1.0f, 0.0f);
-    glUniform3f(glGetUniformLocation(p, "m_lut3dSignal"), range.scale, range.black, 1.0f);
+    glUniform4f(glGetUniformLocation(p, "m_lut3dSignal"), range.scale, range.black, 1.0f, 0.0f);
   }
   const Drawn out = Into(target, linkBits, n, h, [](GLuint) { Quad(); });
   glDeleteTextures(4, t);

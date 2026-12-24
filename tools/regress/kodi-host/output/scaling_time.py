@@ -22,6 +22,7 @@ def emit(s): print(s.replace("std::chrono::steady_clock::now()", "t"))
 emit(r'''
 #include "xbmc/windowing/gbm/GPUClockRaise.h"
 #include "xbmc/windowing/gbm/GpuDisjoint.h"
+#include "xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h"
 #include "xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h"
 #include "xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
 #include <chrono>
@@ -51,6 +52,8 @@ struct Driver {
   int m_convertAskedWidth=3840,m_convertAskedHeight=2160,m_convertAsked=1;
   bool m_convertDrawn=true,m_convertDrawnNow=true;
   int m_convertPath=1,m_convertRequest=1;
+  struct {int view=0;} base; int m_convertAskedEye=0;
+  DVBRIDGE::CConversionWay m_convertWay; bool m_convertAtOnce=false; // (kept in a texture)
   bool SameView(int a,int b) {return a==b;}
   void TakeStaleGLErrors(const char*){}
   void dvbridge_render_set_upscaler(bool,Shader*){}
@@ -66,6 +69,7 @@ emit(r'''
   return false;
  }
 };
+namespace KODI::RENDERING { int OutputFramebuffer(){return 0;} }
 struct Window {
   struct {bool enabled=true; int target=1;} m_dvConvertMapping;
   struct {uint32_t n=0;uint32_t Video() const {return n;}} m_hdr10Adapt;
@@ -92,6 +96,12 @@ struct Window {
    if(!m_upscaleDisabled.exchange(true)&&warn) ++warnings;
   }
   void BridgeUpscaler(){}
+  // the form of the picture is told to the bridge between the two (3.0: conversion_way_test.cpp, atonce_test.c)
+  struct Bridge {void SetConversionTarget(int,bool,int,bool){}} m_bridge,*m_dvConvertBridge=&m_bridge;
+  int layer=0,view=0,shiftX=0,shiftY=0;
+  bool UseLimitedColor(){return false;}
+  int GetOutputCodeBits(){return 10;}
+  bool ConversionOfWindow(int,int,int,int){return true;}
   // what the pictures have besides (KODI::PICTURE_EXTRAS::CMeter, the image's own): sharpened where it is asked for and was
   // not taken back
   KODI::PICTURE_EXTRAS::CMeter m_bridgeExtras;

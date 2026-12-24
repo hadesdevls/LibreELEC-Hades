@@ -490,7 +490,8 @@ void Source()
   check(!Has(gles, "target != 0)") && !Has(gles, "target == 0)") &&
             Count(gles, "static_cast<GLint>(KODI::RENDERING::OutputFramebuffer())") == 3 &&
             Has(Function(gles, "void CLinuxRendererGLES::Lut3dTake("),
-                "if (!window || m_sdrAsHdr10 || target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))") &&
+                "if (!window || (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()) &&\n"
+                "                  !(inHdr && window->SdrPictureInHdr())))") &&
             Has(Function(gles, "void CLinuxRendererGLES::LinkDitherTake("),
                 "if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))") &&
             Has(Function(gles, "void CLinuxRendererGLES::ExtrasTake("),
