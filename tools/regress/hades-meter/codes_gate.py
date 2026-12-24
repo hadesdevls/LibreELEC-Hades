@@ -45,6 +45,11 @@ WHOLE = 64 << 20  # up to here something that is compressed is looked at as it i
 HEX, DIGITS = b'0123456789abcdef', b'0123456789'
 BROKEN = (OSError, EOFError, ValueError, zlib.error, lzma.LZMAError, zipfile.BadZipFile, tarfile.TarError, NotImplementedError,
           RuntimeError)
+try:
+    from compression import zstd
+    BROKEN += (zstd.ZstdError,)
+except ImportError:  # (before Python 3.14: then what is in a .zst is not looked at, and it is said)
+    zstd = None
 
 Work = collections.namedtuple('Work', 'kind name more at size', defaults=((), 0, None))
 
@@ -321,7 +326,8 @@ def Gzip(f):
 
 
 def Zstd(f):
-    from compression import zstd
+    if zstd is None:
+        raise OSError('this Python has no zstd')
     return zstd.ZstdFile(f)
 
 

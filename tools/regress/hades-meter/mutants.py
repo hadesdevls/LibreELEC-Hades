@@ -32,6 +32,7 @@ MUTANTS = {
     'only-the-last': ('codes', G, "'rev-list', '--objects', ", "'rev-list', '--objects', '--max-count=1', ", '^FAIL: the commits that had them once'),
     'says-it': ('codes', G, '            while name and self.codes.look(', '            while False and self.codes.look(', '^FAIL: (it says no code|in the name of a folder)'),
     'the-holes': ('codes', G, '    if m.issparse():', '    if False:', '^FAIL: [.]{3} of which the holes are not read'),
+    'only-old-ones': ('codes', G, '    BROKEN += (zstd.ZstdError,)', '    pass', '^FAIL: [.]{3} (of every kind|and what comes after them)'),
     'a-mark': ('codes', G, 'where or name', "(where or name).split('!')[0]", '^FAIL: in a folder with the mark'),
     'a-yes-anyway': ('codes', G, '1 if found else 2 if closed else 0', '1 if found else 0', '^FAIL: (an archive that is broken|.* is not a yes)'),
 

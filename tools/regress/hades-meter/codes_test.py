@@ -282,6 +282,15 @@ code, text = gate('--others', 'broken.gz')
 check('an archive that is broken', code == 2 and 'NOT LOOKED AT broken.gz' in text, (code, text))
 code, text = gate('--others', folder('tests', {'one': tar_of({'t/bad.gz': others['gz'][:-9]})}))
 check('... in the tests of a source, a note', code == 0 and 'note: it does not open' in text, (code, text))
+bad = {}
+for name, press in {'gz': gzip.compress, 'bz2': bz2.compress, 'xz': lzma.compress, 'zip': lambda data: zip_of({'a': data}),
+                    **({'zst': zstd.compress} if 'zst' in others else {})}.items():
+    data = press(NOISE[:9000].hex().encode())
+    bad['t/bad.' + name] = data[:24] + bytes(v ^ 0xff for v in data[24:-24]) + data[-24:]
+code, text = gate('--others', folder('broken', {'one': tar_of(bad)}))
+check('... of every kind', code == 0 and text.count('note: it does not open') == len(bad), (code, text))
+code, text = gate('--others', folder('after', {'one': tar_of({**bad, 't/z.c': row_of})}))
+check('... and what comes after them is looked at', code == 1 and '!t/z.c:3' in text, (code, text))
 for what, args in {'nothing there': ('--others', 'nowhere'), 'an empty folder': ('--others', os.path.join(WORK, 'none')),
                    'no repository': ('--tree', WORK, 'HEAD')}.items():
     os.makedirs('none', exist_ok=True)
