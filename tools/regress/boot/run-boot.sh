@@ -56,7 +56,7 @@
 #                packages/sysutils/hades-diag/scripts): what the firmware offers (deep, a low-power S0 idle in the
 #                FADT, an LPS0 device), what may wake the PC and the input devices that could and are not armed, how
 #                the sleep went and what woke it, on a /sys and a /proc of files like the PC of issue 32 and one with
-#                deep, with the busybox of the image (sleep_report_test.sh); each of its 7 mutations must fail a check
+#                deep, with the busybox of the image (sleep_report_test.sh); each of its 12 mutations must fail its check
 #   wake         what may wake the PC from sleep (wake.sh of packages/sysutils/hades-wake, which udev, the sleep hook and
 #                the setting "Wake from sleep" run) on a /sys of files with the USB devices of issue 32 and others (a
 #                Media Center IR receiver, a mouse, a game pad, a TV tuner with IR, an IR receiver on the board), each
@@ -563,7 +563,7 @@ stage_sleepreport() {
   rg_log "$L" bash "$HERE/sleep_report_test.sh" "$bb" "$T/$SC"
   v=$(rg_pass "$L" '^SLEEP-REPORT PASSED$' '^  FAIL ')
   rg_item sleep-report "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5 M6 M7; do
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12; do
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item sleep-report.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item sleep-report.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
   done
@@ -656,6 +656,62 @@ stage_servicessettings() {
   local S=$RG_W/servicessettings L n v m
   rg_fresh $S/src
   addon_of_recipe $S/src services-settings || return 1
+  # The BlueZ query may outlive its settings window. Check the add-on of
+  # this recipe and require a stale reset on the earlier implementation.
+  L=$RG_W/logs/bluetooth-refresh.log
+  rg_log "$L" python3 -IB "$HERE/bluetooth_refresh_test.py" "$S/src/resources/lib/modules/bluetooth.py"
+  v=$(rg_pass "$L" '^Ran [1-9][0-9]* tests in ' '^(FAIL|ERROR)|skipped=')
+  if ! grep -q '^test_late_reply .* ok$' "$L" || ! grep -q '^test_keep_last_good_result_and_recover .* ok$' "$L" ||
+     ! grep -q '^test_nonempty_reply_after_reopen .* ok$' "$L"; then
+    v="FAILED missing Bluetooth refresh checks"
+  fi
+  rg_item bluetooth-refresh "$(rg_say "$v")" "$(rg_rest "$v")"
+  if addon_without "$S/src" 9898 "$S/without"; then
+    L=$RG_W/logs/bluetooth-refresh.without-9898.log
+    rg_log "$L" python3 -IB "$HERE/bluetooth_refresh_test.py" "$S/without/resources/lib/modules/bluetooth.py"
+    if [ "$(rg_exit "$L")" = 1 ] && grep -q '^FAIL: test_late_reply ' "$L" &&
+       grep -q '^FAIL: test_keep_last_good_result_and_recover ' "$L" &&
+       grep -q '^FAIL: test_nonempty_reply_after_reopen ' "$L" &&
+       grep -q '^FAILED (failures=[1-9][0-9]*)$' "$L" && ! grep -q '^ERROR:' "$L"; then
+      rg_item bluetooth-refresh.without-9898 PASSED "the previous code resets a stale list"
+    else
+      rg_item bluetooth-refresh.without-9898 FAILED "unexpected result: $(rg_last "$L")"
+    fi
+  else
+    rg_item bluetooth-refresh.without-9898 FAILED "the patch does not reverse"
+  fi
+  # Both Bluetooth workers can receive a stop request before entering run.
+  L=$RG_W/logs/bluetooth-workers.log
+  rg_log "$L" timeout 30 python3 -IB "$HERE/bluetooth_workers_test.py" "$S/src/resources/lib/modules/bluetooth.py"
+  v=$(rg_pass "$L" '^Ran 14 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
+  if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] || [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 14 ] ||
+     [ "$(grep '^test_.* (.*) \.\.\. ok$' "$L" | cut -d' ' -f1 | sort -u | wc -l)" != 14 ]; then
+    v="FAILED incomplete Bluetooth worker checks"
+  fi
+  rg_item bluetooth-workers "$(rg_say "$v")" "$(rg_rest "$v")"
+  if addon_without "$S/src" 9899 "$S/without"; then
+    L=$RG_W/logs/bluetooth-workers.without-9899.log
+    rg_log "$L" timeout 30 python3 -IB "$HERE/bluetooth_workers_test.py" "$S/without/resources/lib/modules/bluetooth.py" \
+      Workers.test_scan_stopped_before_run Workers.test_countdown_stopped_before_run \
+      Workers.test_timer_expires Workers.test_closed_window_does_not_start_discovery
+    if [ "$(grep -c '^== exit ' "$L")" = 1 ] && [ "$(rg_exit "$L")" = 1 ] && [ "$(rg_last "$L")" = 'FAILED (failures=4)' ] &&
+       [ "$(rg_san "$L")" = 0 ] && ! grep -qE '^ERROR:|skipped=' "$L" &&
+       grep -q '^Ran 4 tests in ' "$L" && [ "$(grep -c '^FAIL: ' "$L")" = 4 ] &&
+       grep -q '^FAIL: test_scan_stopped_before_run ' "$L" &&
+       grep -q '^FAIL: test_countdown_stopped_before_run ' "$L" &&
+       grep -q '^FAIL: test_timer_expires ' "$L" &&
+       grep -q '^FAIL: test_closed_window_does_not_start_discovery ' "$L" &&
+       grep -q '^AssertionError: .*read the menu after cancellation$' "$L" &&
+       grep -q '^AssertionError: .*updated the countdown after cancellation$' "$L" &&
+       grep -q '^AssertionError: .*cannot join current thread' "$L" &&
+       grep -q '^AssertionError: .*started discovery after closing settings$' "$L"; then
+      rg_item bluetooth-workers.without-9899 PASSED "both workers ignored cancellation and the timer joined itself"
+    else
+      rg_item bluetooth-workers.without-9899 FAILED "unexpected result: $(rg_last "$L")"
+    fi
+  else
+    rg_item bluetooth-workers.without-9899 FAILED "the patch does not reverse"
+  fi
   L=$RG_W/logs/services-settings.log
   rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/src
   v=$(rg_pass "$L" '^ALL PASSED$')

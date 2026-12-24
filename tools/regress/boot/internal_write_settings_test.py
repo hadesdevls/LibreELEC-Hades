@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades (2.0): write access to a partition of an internal disk in the LibreELEC settings add-on (LibreELEC-settings-9540,
-# issue 53): its strings in English and the three Spanish languages (the reasons short enough for a notice), the name of
+# Exercise write access to internal partitions in the LibreELEC settings add-on (LibreELEC-settings-9540).
+# Check the English strings and three Spanish translations, the length of each notice and the name of
 # the switch (it says "read-only" while no partition has write access), the second list of System > Internal disks >
 # Partitions (offered only for a partition that the first list shows and that the script says can have it, never for
 # "others"; preselected as it is; a partition that did not have it asks first, with no as the answer of a question that
@@ -15,7 +15,9 @@
 import inspect
 import os
 import re
+import runpy
 import shutil
+import struct
 import sys
 import tempfile
 import types
@@ -95,10 +97,12 @@ class Dialog:
     answers = []
 
     def multiselect(self, heading, options, preselect=None):
+        TRACE.append(('dialog', 'visibility list' if not Dialog.calls else 'write access list'))
         Dialog.calls.append(('multiselect', heading, list(options), sorted(preselect or [])))
         return Dialog.answers.pop(0)
 
     def yesno(self, heading, text, **kw):
+        TRACE.append(('dialog', 'write confirmation'))
         Dialog.calls.append(('yesno', heading, text, kw))
         return Dialog.answers.pop(0)
 
@@ -107,6 +111,7 @@ class Dialog:
 
 
 LOG = []
+TRACE = []
 NOTIFY = []
 ABORT = []
 
@@ -154,10 +159,82 @@ src = open(HELPER, encoding='utf-8').read()
 m = re.search(r"^MARKS = '([^']*)'$", src, re.M)
 check(m is not None and m.group(1) == defaults.system['INTERNAL_READ_ONLY'],
       f'internal-mount leaves its marks where the add-on reads them ({m.group(1) if m else "no MARKS"})')
-said = set(re.findall(r"mark\(name, '([a-z]+)'", src)) | set(re.findall(r"return '([a-z]+)', ", src)) | \
-    set(re.findall(r"mark\(name, 'windows' if fstype == 'ntfs' else '([a-z]+)'", src))
+said = set(re.findall(r"mark\(name, '([a-z]+)'", src)) | set(re.findall(r"return '([a-z]+)', ", src))
 check(said == {'windows', 'errors', 'linux', 'other'}, f'internal-mount gives the four reasons that the add-on knows ({sorted(said)})')
 check("f.write(f'{reason}\\n{label}\\n')" in src, 'internal-mount writes the reason, then the label')
+
+
+# Turn the same bytes that internal-mount checks into a reason for the notice.
+# The MFT and its two records are synthetic. Only an anonymous memory file is used.
+def ntfs_reasons():
+    read_volume = runpy.run_path(HELPER)['check_ntfs']
+    image = bytearray(6144)
+    image[3:11] = b'NTFS    '
+    struct.pack_into('<HB', image, 11, 512, 2)
+    struct.pack_into('<Q', image, 48, 1)
+    image[64] = 1  # one 1024-byte cluster per MFT record
+
+    def record(number, kind, length):
+        offset = (1 + number) * 1024
+        struct.pack_into('<4sHH', image, offset, b'FILE', 48, 3)
+        struct.pack_into('<H', image, offset + 20, 56)
+        struct.pack_into('<I', image, offset + 24, 56 + length + 8)
+        attr = offset + 56
+        struct.pack_into('<II', image, attr, kind, length)
+        struct.pack_into('<I', image, attr + length, 0xffffffff)
+        return attr
+
+    # The unnamed data runs of $MFT and $LogFile start at clusters 1 and 5.
+    for number, first, count in ((0, 1, 4), (2, 5, 1)):
+        attr = record(number, 0x80, 72)
+        image[attr + 8] = 1
+        struct.pack_into('<H', image, attr + 32, 64)
+        struct.pack_into('<Q', image, attr + 48, count * 1024)
+        image[attr + 64:attr + 68] = bytes((0x11, count, first, 0))
+    volume = record(3, 0x70, 40)
+    struct.pack_into('<IH', image, volume + 16, 12, 24)
+    image[5120:] = b'\xff' * 1024  # empty journal
+
+    fd = os.memfd_create('ntfs-volume')
+    try:
+        if os.write(fd, image) != len(image):
+            raise OSError("incomplete NTFS fixture")
+        reasons = {}
+        for flags in (0, 8, 16, 24, 1, 0x81, 0x8000, 2, 4, 32, 0x4000, 0x40, 0x80, 0x100, 0x2080):
+            if os.pwrite(fd, struct.pack('<H', flags), volume + 24 + 10) != 2:
+                raise OSError("incomplete NTFS flags")
+            reasons[flags] = read_volume(fd)
+        # Reset the flags and distinguish a readable journal left open from
+        # one whose state cannot be determined.
+        if os.pwrite(fd, b'\0\0', volume + 34) != 2:
+            raise OSError("incomplete NTFS flags")
+        journal = bytearray(1024)
+        for state in ('invalid', 'unknown', 'open', 'closed'):
+            if state != 'invalid':
+                struct.pack_into('<4sHH', journal, 0, b'RSTR', 48, 3)
+                struct.pack_into('<IIHhh', journal, 16, 1024, 1024, 64, 1, 2 if state == 'unknown' else 1)
+                struct.pack_into('<H', journal, 64 + 14, 2 if state == 'closed' else 0)
+            if os.pwrite(fd, journal, 5120) != len(journal):
+                raise OSError("incomplete NTFS journal")
+            reasons[state] = read_volume(fd)
+        return reasons
+    finally:
+        os.close(fd)
+
+
+reasons = ntfs_reasons()
+check(all(reasons[f] is None for f in (0, 8, 16, 24)), 'NTFS: an empty journal and no blocking flags')
+check(all(reasons[f] == ('errors', 'the volume is marked dirty') for f in (1, 0x81)),
+      'NTFS: report the dirty bit even alongside an unrecognized flag')
+check(reasons[0x8000] == ('other', 'the volume was modified by chkdsk'), 'NTFS: chkdsk alone cannot prove a power loss')
+for flags in (2, 4, 32, 0x4000, 0x40, 0x80, 0x100, 0x2080):
+    check(reasons[flags] == ('other', f'the volume has flags 0x{flags:04x}'),
+          f'NTFS: keep 0x{flags:04x} read-only without guessing how Windows shut down')
+check(reasons['invalid'][0] == reasons['unknown'][0] == 'other', 'NTFS: journal status unavailable')
+check(reasons['open'][0] == 'windows' and reasons['closed'] is None, 'NTFS: journal left open vs. closed')
+
+if fails:
+    finish()
 
 s = S(None)
 st = s.struct['disks']['settings']
@@ -281,13 +358,38 @@ try:
         ABORT[:] = list(abort)
         SAVED.clear()
         NOTIFY.clear()
-        s.choose_internal_partitions()
+        # Include the actual call between the two messages. Accept no device
+        # name, selection or other data in place of a fixed diagnostic.
+        TRACE.clear()
+        save_log = log.log
+        log.log = lambda text, level: TRACE.append((level, text))
+        try:
+            s.choose_internal_partitions()
+        finally:
+            log.log = save_log
+        expected = []
+        for stage in ('visibility list', 'write access list', 'write confirmation')[:len(Dialog.calls)]:
+            expected.extend(((log.INFO, 'internal-partitions: requesting ' + stage),
+                             ('dialog', stage),
+                             (log.INFO, 'internal-partitions: returned from ' + stage)))
+        check(TRACE == expected, f'partition dialogs: fixed messages around {len(Dialog.calls)} calls')
         saved = [(line.split(' ')[0], (re.findall(r' part=(\S*)', line) or [''])[0]) for line in SAVED[0].splitlines()] \
             if SAVED else None
         return saved, list(Dialog.calls)
 
     def states(saved):
         return [st_ for st_, part in saved] if saved else saved
+
+    # The reason seen by the user must agree in the notice and the second list.
+    put_mark('sda2', reasons[0x80][0] + '\nGames\n')
+    NOTIFY.clear()
+    s.tell_internal_read_only()
+    check(NOTIFY == [(text(31754) % 'Games', text(31759))], 'NTFS: no shutdown diagnosis for 0x0080 at startup')
+    saved, calls = run([[2, 5], None])
+    expected = [text(31753) % (told_text[1], text(31759)), gone_text[0]]
+    check(saved is None and len(calls) == 2 and calls[1][2] == expected and calls[1][3] == [0, 1],
+          'NTFS: the second list shows the same reason and keeps the selection')
+    os.remove(os.path.join(marks, 'sda2'))
 
     # a: the first list as it is: the others line and every partition, with what each one has now
     saved, calls = run([None])
