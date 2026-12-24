@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 11 Dec 2026 11:34:38 +0000
+Subject: [PATCH] [VideoPlayer] CC: Act on a repeated 708 DefineWindow
+
+handle_708_DFx_DefineWindow() returned straight away when a window was
+defined again with the same parameters, so the command didn't make the
+window current or set whether it's visible. Encoders repeat a
+DefineWindow to select a window: one sample deletes the current window,
+repeats window 0's definition and writes into it, and repeats it to
+show the window again after ToggleWindows hid it. The text went into
+whichever window was current before, or nowhere if that one had been
+deleted, and the window stayed hidden.
+
+Keep the window's contents, as before, but make it current and set its
+visibility, as VLC does. ccextractor ignores the command, as CEA-708
+says to for a definition that hasn't changed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 0cbec33d04b2070622b6511017901dc6f4e1adb1)
+---
+ .../Overlay/contrib/cc_decoder708.cpp         |  4 ++++
+ .../Overlay/test/TestCCDecoder708.cpp         | 22 +++++++++++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+index e5008790039cf04c123e4bf95f6a3de753cfa610..c94ce633266e1c1b9ca34b59d8dc3cf6210d39af 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+@@ -665,6 +665,10 @@ void handle_708_DFx_DefineWindow (cc708_service_decoder *decoder, int window, un
+   if (decoder->windows[window].is_defined &&
+       memcmp (decoder->windows[window].commands, data+1, 6)==0)
+   {
++    // Encoders repeat a definition to select its window. Its visibility may still differ, as
++    // ToggleWindows, HideWindows and DisplayWindows don't change the definition.
++    decoder->windows[window].visible = (data[1] >> 5) & 0x1;
++    handle_708_CWx_SetCurrentWindow(decoder, window);
+     return;
+   }
+   decoder->windows[window].number=window;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+index 15905bc8509342ceecd8d513891728768098884f..c68f5cae87258674f7d9671b1926bb88e1a23edc 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+@@ -138,3 +138,25 @@ TEST(TestCCDecoder708, ACarriageReturnOnTheLastRowScrolls)
+                        CarriageReturn, Text("TWO"), CarriageReturn, Text("THREE")}));
+   EXPECT_EQ(service.m_screens, (std::vector<std::string>{"TWO\r\n", "TWO\r\nTHREE\r\n"}));
+ }
++
++TEST(TestCCDecoder708, ARepeatedDefinitionMakesItsWindowCurrent)
++{
++  // Deleting window 1, the current one, leaves no current window
++  CService1 service;
++  service.Send(DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 1));
++  service.Send(DefineWindow(DF1, false, anchorpoint_top_left, 0, 1));
++  service.Send(Command(DLW, {0x02}));
++  service.Send(
++      Concat({DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 1), Text("HELLO")}));
++  EXPECT_EQ(service.m_screens, std::vector<std::string>{"HELLO\r\n"});
++}
++
++TEST(TestCCDecoder708, ARepeatedDefinitionSetsWhetherItsWindowIsVisible)
++{
++  CService1 service;
++  service.Send(
++      Concat({DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 1), Text("HELLO")}));
++  service.Send(Command(TGW, {0x01}));
++  service.Send(DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 1));
++  EXPECT_EQ(service.m_screens, (std::vector<std::string>{"HELLO\r\n", "", "HELLO\r\n"}));
++}
