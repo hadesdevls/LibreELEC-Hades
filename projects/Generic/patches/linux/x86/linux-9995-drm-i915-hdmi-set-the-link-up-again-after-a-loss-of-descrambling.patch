@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:18:49 +0000
+Subject: [PATCH] drm/i915/hdmi: set the link up again after a loss of
+ descrambling
+
+intel_hdmi_reset_link() reads TMDS_Config of the sink after a hotplug
+and sets the link up again where it is not what the port sends with. A
+sink that kept TMDS_Config and stopped descrambling the link passed that
+check, and the screen stayed black.
+
+Where TMDS_Config is right, read Scrambler_Status and Status_Flags_0 as
+well, and set the link up again by the rules of drm_hdmi_descrambling.h.
+This happens at the looks that are there already, at the hotplug and
+once a second after it, with the same limit of three modesets in 20 s
+and the same wait after the sink's HPD is back (scdc_settle_ms). A look
+that decides nothing yet does not count as one of them. The port is kept
+off for hdmi_relink_off_ms first, as for a repair of TMDS_Config.
+
+The lock is also read once at the end of intel_ddi_enable_hdmi(), right
+after the poll that is there, until the sink is known to fill it in.
+
+The new parameter hdmi_descrambling says what is done about a loss: 0
+only writes it to the kernel log, 1, the default, sets the link up again
+where the sink has said the lock before, and 2 also where it never has.
+The kernel log has what the sink answers at the first look after each
+hotplug, and at a later one where that changes.
+
+A sink that never says the lock, a link at 340 MHz or less, and a sink
+whose SCDC cannot be read are left as they were. Not tried on hardware.
+---
+ drivers/gpu/drm/i915/display/intel_ddi.c      | 145 ++++++++++++++++--
+ .../drm/i915/display/intel_display_types.h    |   9 ++
+ drivers/gpu/drm/i915/display/intel_hdmi.c     |   5 +
+ 3 files changed, 147 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index a434d1bf5ddc..eaaa874ee293 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -3520,6 +3520,30 @@ static void intel_hdmi_relink_off(struct intel_connector *connector)
+ 			 since_off + wait, off);
+ }
+ 
++/*
++ * Hades: the output was set up. A display that says now that it descrambles the link fills the
++ * register in, and is one whose loss of it is known later (drm_hdmi_descrambling.h).
++ */
++static void intel_hdmi_descrambling_set_up(struct intel_connector *connector,
++					   const struct intel_crtc_state *crtc_state)
++{
++	struct drm_hdmi_descrambling *descrambling = &connector->hdmi_descrambling;
++	struct drm_hdmi_descrambling_look look = {
++		.display = READ_ONCE(connector->hdmi_display),
++	};
++	int known;
++
++	drm_hdmi_descrambling_set_up(descrambling);
++	if (!crtc_state->hdmi_high_tmds_clock_ratio || !crtc_state->hdmi_scrambling)
++		return;
++	known = drm_hdmi_descrambling_known(descrambling, look.display, false);
++	if (!look.display || (known >= 0 && descrambling->known[known].clock))
++		return;
++	drm_hdmi_descrambling_read(connector->base.ddc, &look);
++	if (look.locked)
++		drm_hdmi_descrambling_declared(descrambling, &look);
++}
++
+ static void intel_ddi_enable_hdmi(struct intel_atomic_state *state,
+ 				  struct intel_encoder *encoder,
+ 				  const struct intel_crtc_state *crtc_state,
+@@ -3649,6 +3673,7 @@ static void intel_ddi_enable_hdmi(struct intel_atomic_state *state,
+ 	intel_ddi_buf_enable(encoder, buf_ctl);
+ 
+ 	intel_hdmi_poll_for_scrambling_enable(crtc_state, connector);
++	intel_hdmi_descrambling_set_up(to_intel_connector(connector), crtc_state);
+ }
+ 
+ static void intel_ddi_enable(struct intel_atomic_state *state,
+@@ -5082,6 +5107,77 @@ static void intel_hdmi_relink_repair(struct intel_connector *connector)
+ 			 str_yes_no(scrambler & SCDC_SCRAMBLING_STATUS), off);
+ }
+ 
++/* Hades: what is done where the display has the setup of the link and does not descramble it */
++static unsigned int hdmi_descrambling = DRM_HDMI_DESCRAMBLING_DECLARED;
++module_param(hdmi_descrambling, uint, 0644);
++MODULE_PARM_DESC(hdmi_descrambling,
++	"HDMI above 340 MHz: a display that kept the setup of the link after a hotplug and no longer "
++	"descrambles it (0: only the kernel log says it, 1: the link is set up again once where the "
++	"display has said before that it descrambles one, default, 2: also where it never has)");
++
++/*
++ * Hades: the sink has the TMDS config of the link (@config); whether it stopped descrambling it,
++ * and the link is to be set up again for that (drm_hdmi_descrambling.h). The kernel log says what
++ * the sink answers at the first look after a hotplug, and at a later one where that changes: with
++ * "No signal" on the display and all of it right, the fault is not one that the SCDC shows.
++ */
++static bool intel_hdmi_descrambling_lost(struct intel_connector *connector,
++					 const struct intel_crtc *crtc,
++					 const struct intel_crtc_state *crtc_state, u8 config)
++{
++	struct intel_display *display = to_intel_display(connector);
++	struct drm_hdmi_descrambling_look look = {
++		.display = READ_ONCE(connector->hdmi_display),
++		.output = crtc->base.base.id,
++		.clock = crtc_state->port_clock,
++		.high_rate = crtc_state->hdmi_high_tmds_clock_ratio &&
++			     crtc_state->hdmi_scrambling,
++		.now_ms = ktime_to_ms(ktime_get()),
++	};
++	enum drm_hdmi_descrambling_verdict verdict;
++	u32 said;
++
++	if (look.high_rate)
++		drm_hdmi_descrambling_read(connector->base.ddc, &look);
++	verdict = drm_hdmi_descrambling_verdict(&connector->hdmi_descrambling, &look,
++						READ_ONCE(hdmi_descrambling));
++	if (verdict == DRM_HDMI_DESCRAMBLING_NOT_HERE)
++		return false;
++
++	/* not before the sink's HPD has been back a moment, as for a TMDS config that was lost */
++	if (verdict == DRM_HDMI_DESCRAMBLING_RELINK && connector->hpd_back &&
++	    intel_hdmi_scdc_settle_waits(READ_ONCE(scdc_settle_ms), true,
++					 jiffies_to_msecs(jiffies - connector->hpd_back_at),
++					 false))
++		verdict = DRM_HDMI_DESCRAMBLING_WAIT;
++	/* a look that decides nothing yet is not one of the looks after the hotplug */
++	if (verdict == DRM_HDMI_DESCRAMBLING_WAIT || verdict == DRM_HDMI_DESCRAMBLING_ASLEEP)
++		connector->hdmi_scdc_deferred = true;
++
++	said = verdict << 24 | config << 16 | look.flags << 8 | look.locked << 1 | look.valid;
++	if (!connector->hotplug_retries || said != connector->hdmi_descrambling_said) {
++		connector->hdmi_descrambling_said = said;
++		if (!look.valid || !look.flags_read)
++			drm_info(display->drm,
++				 "[CONNECTOR:%d:%s] Sink's SCDC at look %d after a hotplug: TMDS config 0x%02x as the link, scrambling seen %s, its status not read: %s\n",
++				 connector->base.base.id, connector->base.name,
++				 connector->hotplug_retries + 1, config,
++				 look.valid ? str_yes_no(look.locked) : "not known",
++				 drm_hdmi_descrambling_name(verdict));
++		else
++			drm_info(display->drm,
++				 "[CONNECTOR:%d:%s] Sink's SCDC at look %d after a hotplug: TMDS config 0x%02x as the link, scrambling seen %s, clock detected %s, channels 0/1/2 locked %s/%s/%s: %s\n",
++				 connector->base.base.id, connector->base.name,
++				 connector->hotplug_retries + 1, config, str_yes_no(look.locked),
++				 str_yes_no(look.flags & SCDC_CLOCK_DETECT),
++				 str_yes_no(look.flags & SCDC_CH0_LOCK),
++				 str_yes_no(look.flags & SCDC_CH1_LOCK),
++				 str_yes_no(look.flags & SCDC_CH2_LOCK),
++				 drm_hdmi_descrambling_name(verdict));
++	}
++	return verdict == DRM_HDMI_DESCRAMBLING_RELINK;
++}
++
+ static int intel_hdmi_reset_link(struct intel_encoder *encoder,
+ 				 struct drm_modeset_acquire_ctx *ctx)
+ {
+@@ -5092,7 +5188,7 @@ static int intel_hdmi_reset_link(struct intel_encoder *encoder,
+ 	struct drm_connector_state *conn_state;
+ 	struct intel_crtc_state *crtc_state;
+ 	struct intel_crtc *crtc;
+-	bool resume_off = false;
++	bool resume_off = false, descrambling = false;
+ 	u8 config;
+ 	int ret;
+ 
+@@ -5150,11 +5246,16 @@ static int intel_hdmi_reset_link(struct intel_encoder *encoder,
+ 	if (!!(config & SCDC_TMDS_BIT_CLOCK_RATIO_BY_40) ==
+ 	    crtc_state->hdmi_high_tmds_clock_ratio &&
+ 	    !!(config & SCDC_SCRAMBLING_ENABLE) ==
+-	    crtc_state->hdmi_scrambling)
+-		return 0;
++	    crtc_state->hdmi_scrambling) {
++		/* Hades: ... and descrambles the link, or never said that it does */
++		if (!intel_hdmi_descrambling_lost(connector, crtc, crtc_state, config))
++			return 0;
++		descrambling = true;
++	}
+ 
+ 	/* Hades: not yet where the sink's HPD has just come back (intel_hdmi_scdc_settle.h) */
+-	if (scdc_recheck && intel_hdmi_scdc_settle(connector, config, &resume_off))
++	if (!descrambling && scdc_recheck &&
++	    intel_hdmi_scdc_settle(connector, config, &resume_off))
+ 		return 0;
+ 
+ 	/*
+@@ -5178,18 +5279,31 @@ static int intel_hdmi_reset_link(struct intel_encoder *encoder,
+ 		connector->hdmi_scdc_fix_since = jiffies;
+ 	}
+ 	if (scdc_recheck && connector->hdmi_scdc_fixes >= 3) {
+-		drm_err(display->drm, "[CONNECTOR:%d:%s] Sink's TMDS config 0x%02x still wrong after 3 modesets, leaving it\n",
+-			connector->base.base.id, connector->base.name, config);
++		if (descrambling)
++			drm_err(display->drm, "[CONNECTOR:%d:%s] Sink lost the descrambling again after 3 modesets, leaving it\n",
++				connector->base.base.id, connector->base.name);
++		else
++			drm_err(display->drm, "[CONNECTOR:%d:%s] Sink's TMDS config 0x%02x still wrong after 3 modesets, leaving it\n",
++				connector->base.base.id, connector->base.name, config);
+ 		return 0;
+ 	}
+ 	if (scdc_recheck)
+ 		connector->hdmi_scdc_fixes++;
+-	drm_info(display->drm, "[CONNECTOR:%d:%s] Sink's TMDS config 0x%02x doesn't match the link (scrambling %s, 1/%d), modeset\n",
+-		 connector->base.base.id, connector->base.name, config,
+-		 str_yes_no(crtc_state->hdmi_scrambling),
+-		 crtc_state->hdmi_high_tmds_clock_ratio ? 40 : 10);
+-	/* Hades: with the port kept off first, shortly after a relink (intel_hdmi_scdc_settle.h) */
+-	intel_hdmi_relink_repair(connector);
++	if (descrambling) {
++		/* Hades: with the port kept off first, and a look after it, to see if it worked */
++		WRITE_ONCE(connector->relink_repair_due, true);
++		connector->hdmi_scdc_deferred = true;
++	} else {
++		drm_info(display->drm, "[CONNECTOR:%d:%s] Sink's TMDS config 0x%02x doesn't match the link (scrambling %s, 1/%d), modeset\n",
++			 connector->base.base.id, connector->base.name, config,
++			 str_yes_no(crtc_state->hdmi_scrambling),
++			 crtc_state->hdmi_high_tmds_clock_ratio ? 40 : 10);
++		/*
++		 * Hades: with the port kept off first, shortly after a relink
++		 * (intel_hdmi_scdc_settle.h)
++		 */
++		intel_hdmi_relink_repair(connector);
++	}
+ 	/*
+ 	 * A deferred read, a matching link or the retry limit must never
+ 	 * leave a delay pending for an unrelated modeset.
+@@ -5199,6 +5313,10 @@ static int intel_hdmi_reset_link(struct intel_encoder *encoder,
+ 	ret = intel_modeset_commit_pipes(display, BIT(crtc->pipe), ctx);
+ 	/* (the commit is blocking: its set up has taken the flag, or there was none) */
+ 	WRITE_ONCE(connector->relink_repair_due, false);
++	/* Hades: one attempt for each loss (-EDEADLK: not made yet, the caller comes back) */
++	if (descrambling && ret != -EDEADLK)
++		drm_hdmi_descrambling_relink(&connector->hdmi_descrambling,
++					     READ_ONCE(connector->hdmi_display));
+ 	return ret;
+ }
+ 
+@@ -5231,6 +5349,9 @@ intel_ddi_hotplug(struct intel_encoder *encoder,
+ 
+ 	/* Hades: set by intel_hdmi_reset_link() where a pending commit puts its look off */
+ 	connector->hdmi_scdc_deferred = false;
++	/* Hades: a hotplug of its own, not one of the looks after it (drm_hdmi_descrambling.h) */
++	if (!connector->hotplug_retries)
++		drm_hdmi_descrambling_hotplug(&connector->hdmi_descrambling);
+ 	if (!intel_tc_port_link_reset(dig_port)) {
+ 		/*
+ 		 * big-fella: not while HPD is held low (intel_hdmi_detect,
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index 41eb805cde32..144991e88c68 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -40,6 +40,7 @@
+ #include <drm/drm_dvbridge_refused.h>
+ #include <drm/drm_encoder.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_hdmi_descrambling.h>
+ #include <drm/drm_hdr10plus.h>
+ #include <drm/drm_panel.h>
+ #include <drm/drm_rect.h>
+@@ -673,6 +674,14 @@ struct intel_connector {
+ 	bool relinked;
+ 	bool relink_repair_due;
+ 	unsigned long relinked_at;
++	/*
++	 * Hades: whether the HDMI sink descrambles a link above 340 MHz (drm_hdmi_descrambling.h,
++	 * intel_hdmi_descrambling_lost()), which display it is, by the EDID that
++	 * intel_hdmi_set_edid() read last, and what the kernel log said last of it
++	 */
++	struct drm_hdmi_descrambling hdmi_descrambling;
++	u32 hdmi_display;
++	u32 hdmi_descrambling_said;
+ 
+ 	/* since POLL and HPD connectors may use the same HPD line keep the native
+ 	   state of connector->polled in case hotplug storm detection changes it */
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
+index 8fbe1ac2be8e..03a1da662788 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.c
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
+@@ -3818,6 +3818,11 @@ intel_hdmi_set_edid(struct drm_connector *_connector)
+ 
+ 	/* Hades: what the display announces of QMS, once per change */
+ 	intel_hdmi_qms_log(connector, drm_edid);
++	/* Hades: which display it is (intel_hdmi_descrambling_lost()) */
++	WRITE_ONCE(connector->hdmi_display,
++		   drm_edid && connector->base.edid_blob_ptr ?
++		   drm_hdmi_descrambling_display(connector->base.edid_blob_ptr->data,
++						 connector->base.edid_blob_ptr->length) : 0);
+ 
+ 	return connected;
+ }
+-- 
+2.53.0
+

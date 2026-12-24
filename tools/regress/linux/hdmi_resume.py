@@ -13,7 +13,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 DISPLAY = Path("drivers/gpu/drm/i915/display")
 FILES = ("intel_ddi.c", "intel_hdmi.c", "intel_display_driver.c", "intel_display_types.h",
-         "intel_hdmi_scdc_settle.h")
+         "intel_hdmi_scdc_settle.h", "drm_hdmi_descrambling.h")
+HEADERS = Path("include/drm")
 
 
 def check(ok, reason):
@@ -22,10 +23,13 @@ def check(ok, reason):
 
 
 def restore(tree, clean, tmp):
-    """Reconstruct the five sources in Generic kernel recipe order."""
+    """Reconstruct the sources in Generic kernel recipe order."""
     dest = tmp / DISPLAY
     dest.mkdir(parents=True)
-    for name in FILES[:-1]:
+    (tmp / HEADERS / "display").mkdir(parents=True)
+    # what the header takes from this one is in the test
+    (tmp / HEADERS / "display/drm_scdc_helper.h").write_text("")
+    for name in FILES[:-2]:
         shutil.copyfile(clean / DISPLAY / name, dest / name)
     for folder in ("packages/linux/patches", "projects/Generic/patches/linux"):
         for arch in ("", "x86", "default"):
@@ -35,7 +39,8 @@ def restore(tree, clean, tmp):
                 for part in parts[1:]:
                     change = re.split(rb"^diff --git ", part, maxsplit=1, flags=re.M)[0]
                     for name in FILES:
-                        rel = str(DISPLAY / name).encode()
+                        where = HEADERS if name.startswith("drm_") else DISPLAY
+                        rel = str(where / name).encode()
                         if b"+++ b/" + rel + b"\n" not in change:
                             continue
                         check(change.startswith((b"--- a/" + rel + b"\n", b"--- /dev/null\n")),
@@ -58,7 +63,7 @@ def fn(src, name):
 
 
 def extract(folder):
-    ddi, hdmi, driver, types, _ = [(folder / name).read_text() for name in FILES]
+    ddi, hdmi, driver, types = [(folder / name).read_text() for name in FILES[:-2]]
     pm = "to_intel_atomic_state(state)->resume_outputs = true;"
     check(driver.count(pm) == 1 and pm in fn(driver, "intel_display_driver_pm_resume"),
           "Resume must be marked at system restore only")
@@ -75,6 +80,10 @@ def extract(folder):
     en = fn(ddi, "intel_ddi_enable_hdmi")
     check(en.index("intel_hdmi_relink_off(") < en.index("intel_hdmi_handle_sink_scrambling("),
           "Keep the port off before programming the link")
+    check(en.index("intel_hdmi_handle_sink_scrambling(") <
+          en.index("intel_hdmi_descrambling_set_up("), "Ask the sink once the link is sent")
+    check(ddi.count("drm_hdmi_descrambling_hotplug(&connector->hdmi_descrambling);") == 1,
+          "A hotplug must be told to the descrambling")
     enable = one(en, r"^\tWRITE_ONCE\(to_intel_connector\(connector\)->hdmi_resumed,.*?"
                      r"output_set_up, true\);")
     disable = one(fn(ddi, "intel_ddi_post_disable_hdmi"),
@@ -83,12 +92,15 @@ def extract(folder):
              one(ddi, r"^static unsigned int hdmi_relink_off_ms = \d+;"),
              one(ddi, r"^static unsigned int scdc_settle_ms = \d+;"),
              one(ddi, r"^static bool scdc_recheck = true;"),
+             one(ddi, r"^static unsigned int hdmi_descrambling = [^;]*;"),
              one(hdmi, r"^static unsigned int hpd_hold_ms = \d+;"),
              one(ddi, r"^#define HDMI_SCDC_LOOKS\s+\d+"),
              one(ddi, r"^#define HDMI_SCDC_DEFERRED_LOOKS\s+\d+")]
     parts.extend(fn(ddi, name) for name in
                  ("intel_hdmi_since_relink", "intel_hdmi_relink_off", "hdmi_scdc_look_again",
-                  "intel_hdmi_scdc_settle", "intel_hdmi_relink_repair", "intel_hdmi_reset_link"))
+                  "intel_hdmi_scdc_settle", "intel_hdmi_relink_repair",
+                  "intel_hdmi_descrambling_set_up", "intel_hdmi_descrambling_lost",
+                  "intel_hdmi_reset_link"))
     parts.extend(fn(hdmi, name) for name in
                  ("intel_hdmi_hpd_low", "intel_hdmi_hpd_hold", "intel_hdmi_hpd_high"))
     parts.extend(("static void record_rise(struct intel_connector *connector)\n{\n" +
@@ -109,6 +121,7 @@ def main():
         binary = tmp / "hdmi"
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
                         "-O2", "-I", str(tmp), "-I", str(folder),
+                        "-I", str(tmp / "include"),
                         str(HERE / "hdmi_resume_test.c"), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=10)
     print("PASS: Intel HDMI resume")

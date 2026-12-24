@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* Intel HDMI restore and hotplug. One tick per ms, with a blocking modeset. */
 #include <assert.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -9,6 +10,8 @@
 #include "intel_hdmi_scdc_settle.h"
 
 typedef unsigned char u8;
+typedef unsigned int u32;
+typedef long long s64;
 #define HZ 1000
 #define BIT(n) (1U << (n))
 #define READ_ONCE(x) (x)
@@ -43,17 +46,26 @@ typedef unsigned char u8;
 #define SCDC_SCRAMBLING_ENABLE 1
 #define SCDC_TMDS_BIT_CLOCK_RATIO_BY_40 2
 #define connector_status_connected 1
+#define ktime_get() (jiffies)
+#define ktime_to_ms(t) ((s64)(t))
+
+struct i2c_adapter { int result; unsigned int reads; u8 scrambler, flags; bool gone; };
+static int drm_scdc_readb(struct i2c_adapter *ddc, int reg, u8 *value);
+#include <drm/drm_hdmi_descrambling.h>
 
 struct intel_display { void *drm; };
 struct drm_modeset_acquire_ctx { int unused; };
 struct intel_crtc_state {
 	struct { bool active; } hw;
 	bool hdmi_high_tmds_clock_ratio, hdmi_scrambling;
+	int port_clock;
 };
-struct intel_crtc { struct { struct intel_crtc_state *state; } base; int pipe; };
+struct intel_crtc {
+	struct { struct { u32 id; } base; struct intel_crtc_state *state; } base;
+	int pipe;
+};
 struct commit { bool hw_done; };
 struct drm_connector_state { struct intel_crtc *crtc; struct commit *commit; };
-struct i2c_adapter { int result; unsigned int reads; };
 struct intel_connector {
 	struct {
 		struct drm_connector_state *state;
@@ -69,6 +81,8 @@ struct intel_connector {
 	unsigned long hpd_low_since, hpd_down_at, hpd_back_at, hdmi_scdc_fix_since;
 	unsigned int hpd_held_ms, hdmi_scdc_fixes;
 	int hotplug_retries;
+	struct drm_hdmi_descrambling hdmi_descrambling;
+	u32 hdmi_display, hdmi_descrambling_said;
 };
 struct intel_hdmi { struct intel_connector *attached_connector; };
 struct intel_encoder { struct intel_hdmi hdmi; };
@@ -81,7 +95,7 @@ static struct intel_display display_device;
 static struct intel_connector sink;
 static struct intel_encoder encoder = {{&sink}};
 static struct intel_crtc_state mode;
-static struct intel_crtc crtc = {{&mode}, 0};
+static struct intel_crtc crtc = {{{80}, &mode}, 0};
 static struct drm_connector_state connection;
 static struct i2c_adapter bus;
 
@@ -106,7 +120,9 @@ static int drm_scdc_readb(struct i2c_adapter *ddc, int reg, u8 *value)
 		*value = ddc->result;
 	} else {
 		assert(reg == SCDC_STATUS_FLAGS_0 || reg == SCDC_SCRAMBLER_STATUS);
-		*value = 0;
+		if (ddc->gone)
+			return -EIO;
+		*value = reg == SCDC_SCRAMBLER_STATUS ? ddc->scrambler : ddc->flags;
 	}
 	return 0;
 }
@@ -122,6 +138,7 @@ static void enable(bool restored)
 
 	intel_hdmi_relink_off(&sink);
 	record_enable(&sink, &state, &mode);
+	intel_hdmi_descrambling_set_up(&sink, &mode);
 }
 
 static int intel_modeset_commit_pipes(struct intel_display *display, unsigned int pipes,
@@ -141,7 +158,7 @@ static void start(unsigned int policy, bool restored, unsigned long now)
 {
 	jiffies = now;
 	sink = (struct intel_connector){0};
-	mode = (struct intel_crtc_state){{true}, true, true};
+	mode = (struct intel_crtc_state){{true}, true, true, 594000};
 	connection = (struct drm_connector_state){&crtc, NULL};
 	bus = (struct i2c_adapter){0};
 	sink.base.state = &connection;
@@ -154,6 +171,7 @@ static void start(unsigned int policy, bool restored, unsigned long now)
 	scdc_settle_ms = 500;
 	hdmi_relink_off_ms = 300;
 	hpd_hold_ms = 3000;
+	hdmi_descrambling = DRM_HDMI_DESCRAMBLING_DECLARED;
 	enable(restored);
 }
 
@@ -182,6 +200,8 @@ static void look(unsigned int after, int config, int retries)
 	bus.result = config;
 	sink.hotplug_retries = retries;
 	sink.hdmi_scdc_deferred = false;
+	if (!retries)
+		drm_hdmi_descrambling_hotplug(&sink.hdmi_descrambling);
 	assert(intel_hdmi_reset_link(&encoder, &ctx) == modeset_result);
 	assert(!sink.relink_repair_due);
 }
@@ -346,6 +366,80 @@ static void control(void)
 	puts("PASS: retries, caps, independent links and cleanup");
 }
 
+/* The sink keeps the TMDS config of the link, and descrambles it (@locked) or not */
+static void says(bool locked)
+{
+	bus.scrambler = locked ? SCDC_SCRAMBLING_STATUS : 0;
+	bus.flags = locked ? SCDC_CLOCK_DETECT | SCDC_CH0_LOCK | SCDC_CH1_LOCK | SCDC_CH2_LOCK :
+			     SCDC_CLOCK_DETECT;
+}
+
+static void start_locked(void)
+{
+	start(0, false, ULONG_MAX - 2000);
+	sink.hdmi_display = 7;
+	says(true);
+	enable(false);
+	pulse(317, 1020, 30);
+}
+
+static void descrambling(void)
+{
+	/* lost after a pulse: once the sink is back a moment, with the port off for 300 ms first */
+	start_locked();
+	says(false);
+	look(4, 3, 0);
+	assert(!commits && sink.hdmi_scdc_deferred && hdmi_scdc_look_again(0, true));
+	look(300, 3, 1);
+	assert(!commits && sink.hdmi_scdc_deferred);
+	look(1000, 3, 2);
+	assert(commits == 1 && waits == 300 && sink.hdmi_scdc_deferred);
+	says(true);
+	look(1000, 3, 3);
+	assert(commits == 1 && !sink.hdmi_scdc_deferred);
+	/* lost again, after another pulse */
+	pulse(317, 1020, 30);
+	says(false);
+	look(4, 3, 0);
+	look(1000, 3, 1);
+	assert(commits == 2 && waits == 600);
+	/* which does not help: left as it is, at once and later */
+	for (int event = 0; event < 20; event++) {
+		for (int retry = 0; retry < 5; retry++)
+			look(1000, 3, retry);
+		pulse(20000, 1020, 30);
+	}
+	assert(commits == 2 && waits == 600);
+
+	/* the modeset had to back off: the attempt is still there */
+	start_locked();
+	says(false);
+	look(4, 3, 0);
+	modeset_result = -EDEADLK;
+	look(1000, 3, 1);
+	modeset_result = 0;
+	look(0, 3, 1);
+	assert(commits == 2 && waits == 300);
+
+	/* a sink that never said it, one that cannot be read, one that is off, one left by the user */
+	for (int sort = 0; sort < 5; sort++) {
+		start_locked();
+		if (sort == 0)
+			sink.hdmi_descrambling = (struct drm_hdmi_descrambling){0};
+		says(false);
+		bus.gone = sort == 1;
+		if (sort == 2)
+			bus.flags = 0;
+		if (sort == 3)
+			hdmi_descrambling = DRM_HDMI_DESCRAMBLING_LOG;
+		mode.hdmi_high_tmds_clock_ratio = sort != 4;
+		for (int retry = 0; retry < 14; retry++)
+			look(1000, sort == 4 ? 1 : 3, retry);
+		assert(!commits && !waits);
+	}
+	puts("PASS: descrambling lost with the TMDS config kept");
+}
+
 int main(void)
 {
 	assert(hdmi_resume_relink == 0 && scdc_recheck && hpd_hold_ms == 3000);
@@ -353,5 +447,6 @@ int main(void)
 	receiver();
 	limits();
 	control();
+	descrambling();
 	return 0;
 }
