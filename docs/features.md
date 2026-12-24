@@ -9,7 +9,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 - **HDR10, HDR10+, HLG.** Ways to carry a brighter picture with richer colors than ordinary video (SDR). HDR10 sends one description for the whole film. HDR10+ sends a new description for each scene. HLG is the form that broadcasters use.
 - **Dolby Vision.** Another form of HDR. Its description changes frame by frame, and the TV uses it to show each scene as the film's colorist intended.
 - **Profile 5, 7, 8.1.** The kinds of Dolby Vision file. Profile 5 is what streaming services use. Profile 7 is what UHD Blu-ray discs use, in two layers. Profile 8.1 is single-layer Dolby Vision with an HDR10 picture underneath, common in files. Profile 10 is Dolby Vision in AV1: 10.0 like profile 5, 10.1 like 8.1.
-- **FEL and MEL.** Profile 7 has a base layer and an enhancement layer. The full enhancement layer (FEL) adds real picture detail to the base layer. The minimal one (MEL) adds none. Hades rebuilds the FEL picture in the PC, because the TV cannot.
+- **FEL and MEL.** Profile 7 has a base layer and an enhancement layer. The full enhancement layer (FEL) adds real picture detail to the base layer. The minimal one (MEL) adds none. Hades rebuilds the FEL picture in the PC, because the TV cannot. In the **Layers** row, BL means the base layer and EL means the enhancement layer. **BL (MEL, EL not needed)** is normal. The Dolby Vision metadata still applies and the second layer has no picture detail to add. **BL + EL (FEL)** means Hades added that detail. **BL (FEL, EL omitted)** means the sampled frame lacks that detail. With native Dolby Vision output, **FEL residual** shows how many FEL frames included that detail out of all the FEL frames presented in the last 10-second sample.
 - **Standard, or TV-led.** The normal way a Dolby Vision player works: the player sends the picture and the metadata, and the TV decides how to show it. **Low-Latency, or player-led,** is a second form for game modes, in which the player does that work.
 - **Trims.** The colorist's fine adjustments for how each scene should look on displays of a few given brightnesses.
 - **Tone mapping.** Squeezing a picture that is brighter than your display can show into what it can show.
@@ -85,7 +85,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **You would want it** to avoid the pause and flash when the TV changes mode.
 
-**Where.** *Settings > System > Dolby Vision > Dolby Vision for the menus*. Off by default. When you turn it on, a question asks you to confirm, and the setting goes back to Off by itself after 15 seconds unless you answer Yes, so a black picture cannot lock you out. Since 2.0 it also goes out in Low-Latency and with the HDMI 1.4b signaling, and the question comes once for each signal.
+**Where.** *Settings > System > Dolby Vision > Dolby Vision for the menus*. Off by default. The menus need 3840×2160 even if movies already play in Dolby Vision. At the Expert level you can see this switch at other resolutions too. If your display offers 3840×2160, you can select it under *Settings > System > Display > Resolution*. When the menus first switch to Dolby Vision, confirm the picture. The setting goes back to Off by itself after 15 seconds unless you answer Yes. Since 2.0 it also goes out in Low-Latency and with the HDMI 1.4b signaling, and the question comes once for each signal.
 
 ### SDR videos in Dolby Vision
 
@@ -337,7 +337,9 @@ It changes only together with a change of the display mode that happens anyway (
 
 **The speakers on the Audio page.** A plan of the room with four kinds of mark, explained under it: a full mark for a speaker that gets sound (passed through: the channels of the track; decoded: the channels sent, with the downmix said in words, such as "FC > FL+FR"); a ring of the same color for a speaker of the receiver that renders the Atmos objects (passed through to a receiver that declares Atmos, its declared speakers beyond the base); a gray ring for a speaker that the TV or receiver declares and that gets no sound; a faint ring where nothing is known. The declared speakers are read from the EDID of the display that Kodi plays to. The Dolby Atmos label says "+ objects" when it is passed through and "no Atmos" when it is decoded, which is when the heights are lost. The speakers your TV or receiver declares come from the EDID of the display that the sound goes to, on whichever output it is, with its Room Configuration and Speaker Location blocks where it has them, or from its ELD where no output has it, and they are worked out again as soon as the receiver says something new.
 
-**Also.** Dynamic range compression for Dolby Digital, the level of the dialogue when 5.1 plays on fewer speakers, and the choice of the audio output that follows the screen you use. Sound that Hades decodes goes out in 16 bits to a display that declares PCM of 16 or 20 bits only (one such TV played nothing), a 6.1 or 6.0 track keeps its back center on a receiver that has that speaker, and Dolby Digital at 32 kHz is passed through.
+**Also.** Dynamic range compression for Dolby Digital, the level of the dialogue when 5.1 plays on fewer speakers, and the choice of the audio output that follows the screen you use. When the display lists separate PCM capabilities for stereo and surround, Hades checks which sample rates and bit depths go with each channel count. A display that reports only 16 or 20 bits gets 16 bits, as in the [Philips TV report](https://github.com/hadesdevls/LibreELEC-Hades/issues/23). A 6.1 or 6.0 track keeps its back center on a receiver that has that speaker. Dolby Digital at 32 kHz is passed through.
+
+**Music at 352.8 kHz.** Under *Settings > System > Audio* at the Expert level, *Downsampling from 352.8 kHz* lets you prefer 176.4 or 88.2 kHz for DSD64, high-rate PCM or both. It is off by default. On a compatible HDMI or DisplayPort connection you can use it for music and keep passthrough available for movies.
 
 ### Bluetooth sound in aptX, aptX HD and LDAC
 
@@ -419,6 +421,8 @@ It changes only together with a change of the display mode that happens anyway (
 
 **What it does.** Dims picture-based subtitles (PGS, VobSub) that are too bright, makes their colors paler if they are too vivid, resizes them, and moves them to where the text subtitles go. *Bitmap subtitles made for* fixes subtitles made for SDR in an HDR film (they glare) or the other way round (they look gray). A subtitle now shows with its own frame, not one late. **Where:** *Player > Subtitles > Image based subtitles*.
 
+Turn on *Apply position to bitmap subtitles* to choose which lines to move. For example, to put dialogue below a wide movie while leaving signs and lines already in the bars alone, set *When to move bitmap subtitles* to *Fully inside the picture* and *Bitmap subtitle placement* to *Just outside the picture*. If the whole group does not fit, it uses your normal position. Leave *Subtitles in films with black bars* at its default for this. Thanks to wright96d for the suggestion in [#40](https://github.com/hadesdevls/LibreELEC-Hades/issues/40). Not tried on hardware.
+
 ### Subtitles in the black bars
 
 **What it does.** Many films are wider than the TV, and most UHD remuxes keep their black bars inside the 16:9 picture. With this on, the subtitles of such a film go into the bar under the picture, so that they never cover it. Hades finds the bar from the Dolby Vision data where the video has them, and otherwise by measuring the picture: only a bright scene can widen it, so dark scenes do not move the subtitles, and a scene that opens up to the full screen brings them back at once. Two lines must fit at your subtitle size.
@@ -483,9 +487,9 @@ Hades is made for a PC that also holds your other disks and your Windows. The in
 
 ### Write access to a partition of an internal disk
 
-**What it does.** The internal disks are hidden, or shown read-only. *Partitions with write access* lets you choose a partition that LibreELEC Hades may write to. It is off for every partition until you choose one. Each time the partition is mounted it is checked first, and it is mounted read-only, with a notice, if Windows or the system it belongs to did not close it cleanly (Fast Startup, hibernation, a power cut) or it has errors. File sharing writes to it only with a password.
+**What it does.** The internal disks are hidden, or shown read-only. *Partitions with write access* lets you choose a partition that LibreELEC Hades may write to. It is off for every partition until you choose one. Each time the partition is mounted it is checked first, and it is mounted read-only, with a notice, if Windows or the system it belongs to did not close it cleanly (Fast Startup, hibernation, a power cut) or it has errors. It also stays read-only if Hades cannot verify its state. An unrecognized NTFS flag alone does not establish that Windows shut down improperly. File sharing writes to it only with a password.
 
-**Where.** *Settings > LibreELEC > System > Internal disks > Partitions with write access*. Choosing one waits for a yes at the computer at the next start.
+**Where.** Open *Settings > LibreELEC > System > Internal disks*. If the disks are hidden, turn on *Show the internal disks (read-only)*, restart and confirm at the PC. Open *Internal partitions that are shown*, select the partitions you want to see and press **OK**. The next list, *Partitions with write access*, appears if any of those partitions qualify. Select only the ones you want to write to. Confirm the change and follow the prompt at the PC on the next start.
 
 ### Drivers that do not start
 
