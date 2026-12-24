@@ -147,6 +147,8 @@ MUTANTS = {
                  'return c.can && NameOf(c.does) == name;', '^FAIL: only what is on that screen'),
     'a-line-more': ('guide', M + 'GuideWords.cpp', '"\\n\\n" + w(67042)', '"\\n\\n\\n" + w(67042)',
                     r'^FAIL: (of "|hades-web/tests/page/sheets\.json)'),
+    'always-a-point': ('guide', M + 'GuideWords.cpp', "std::replace(text.data(), end.ptr, '.', mark);", '',
+                       r'^FAIL: (its numbers have the mark of the language|hades-web/tests/page/sheets\.json)'),
     'whose-file': ('guide', M + 'Guide.cpp', '"a file of the user"', 'now.file', '^FAIL: a report does not say how somebody named'),
     'given-and-asked': ('guide', M + 'Guide.cpp', 'if (word.starts_with("codes-") && m_world.HasCodes())', 'if (word.empty())',
                         '^FAIL: (... and given from the page|there is no correction of this meter yet|... one that comes from the page is|'

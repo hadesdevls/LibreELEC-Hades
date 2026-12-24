@@ -937,6 +937,7 @@ void AtRandom(int many)
 }
 
 std::map<unsigned int, std::string> g_words; // the English ones
+char g_mark = '.'; // ... and what they have before the decimals of a number
 
 // \param says "msgid \"" of the English ones; "msgstr \"" of another language, over them
 bool ReadWords(const char* path, std::string_view says = "msgid \"")
@@ -1088,6 +1089,27 @@ void Offered(int many)
       "that it is another meter is said of another meter, and not of one that does not answer well yet");
   s.step = Step::RESULT;
   Say(title(0.8) == "67160" && title(14.0) == "67162", "that a display was right already is said of one that is, and not of one that nothing made better");
+  s.result.greys = true, s.result.after.mean = 0.5, s.result.greysBefore.mean = 10.1, s.result.greysAfter.mean = 0.4;
+  s.facts.white = 45.25, s.result.white = 44.5, s.facts.black[1] = 0.012, s.facts.gamma = 2.22, s.facts.noise.share = 0.004, s.light = 30.2;
+  int counted = 0;
+  bool marks = true;
+  for (const char mark : {'.', ','})
+    for (const Step step : {Step::RESULT, Step::AIMED, Step::AIM})
+    {
+      s.step = step;
+      const Sheet sheet = SheetOf(s, [](unsigned int) { return std::string("{0:s}"); }, mark);
+      std::vector<std::string> all{sheet.text, sheet.note};
+      for (const Reached& one : sheet.numbers)
+        all.insert(all.end(), {one.before, one.after});
+      for (const std::string& text : all)
+        for (size_t i = 1; i + 1 < text.size(); ++i)
+          if ((text[i] == '.' || text[i] == ',') && std::isdigit(text[i - 1]) && std::isdigit(text[i + 1]))
+          {
+            ++counted;
+            marks = marks && text[i] == mark;
+          }
+    }
+  Say(marks && counted == 20, "its numbers have the mark of the language before their decimals (" + std::to_string(counted) + " of them looked at)");
   bool scares = false;
   for (const unsigned int id : used)
     if (id >= 67040 && id < 67200)
@@ -1157,7 +1179,7 @@ void Sheets()
   };
   const auto put = [&](const char* name, const State& s, const char* more = "")
   {
-    const Sheet sheet = SheetOf(s, words);
+    const Sheet sheet = SheetOf(s, words, g_mark);
     room(name, sheet);
     std::string out = "  \"" + std::string(name) + "\": {\"n\": " + std::to_string(sheet.screen) + ", \"title\": " + quoted(sheet.title) + ",\n   \"text\": " +
                       quoted(sheet.text) + ",\n   \"note\": " + quoted(sheet.note) + ", \"first\": " + std::to_string(sheet.first);
@@ -1231,6 +1253,7 @@ int main(int argc, char** argv)
     // (Kodi's own, whose translations are not in its sources)
     for (const auto& [id, text] : {std::pair{107u, "Sí"}, {190u, "Guardar"}, {335u, "Iniciar"}, {353u, "Negro"}, {15067u, "Cerrar"}, {63206u, "Volver"}})
       g_words[id] = text;
+    g_mark = ',';
     std::printf(",\n \"es_es\":\n");
     Sheets();
     std::printf("\n}\n");
