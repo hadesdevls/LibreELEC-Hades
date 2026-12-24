@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Wed, 18 Nov 2026 11:07:49 +0000
+Subject: [PATCH] [Video][Stacks] Keep the position of a disc stack part left
+ by a seek
+
+A seek across parts of a resolved disc stack closes the part being left
+after the current part has become the one sought to, and without
+checking whether it stopped before its end. So it was handled as an
+ended part. Seeking into the last part from near the end of another
+part marked the stack watched. Otherwise a <nextpart> bookmark was saved
+for the part after the one left, which is the wrong part, and past the
+end when leaving the last part. Until #30092 that was taken as finished.
+It is now kept, and if not replaced, resuming reads a stack item that
+doesn't exist.
+
+Save the position in the part being left instead, as regular stacks do.
+The finished check then only sees parts that ended, so it reduces to
+whether that is the last part.
+
+A disc stack's total time only covers the parts timed so far, as parts
+are timed when played in order. So a position near the end of the last
+of those, whether stopped there or left by a seek, was taken as the end
+of the stack and marked it watched. Skip the end checks and the play
+count percentage while the stack has parts without a time.
+
+Resume ignores a next part past the last one, saved by an earlier
+version, and starts the stack from its beginning.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit fc74c1a87107f0e7bc1f4ca2bb0e9d2a6d331300)
+
+Hades: the same change; the property is read by its name, as in this tree.
+---
+ .../application/ApplicationPlayerCallback.cpp | 51 +++++++++++--------
+ xbmc/application/ApplicationStackHelper.cpp   |  9 ++++
+ 2 files changed, 38 insertions(+), 22 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index 662c0d1f192d903f9413a93b5043c2556faa420c..5765e2dcdb6c812886452ae81f787273d2d2b5a1 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -254,21 +254,6 @@ bool UpdateDiscStackBookmark(CBookmark& bookmark,
+   const std::shared_ptr<CAdvancedSettings> advancedSettings{
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
+ 
+-  // Define finished as all parts have been played to end and overall stack has been played to within
+-  // videoIgnorePercentAtEnd of the end (if defined)
+-  const bool finished{
+-      [&]
+-      {
+-        if (!stackHelper->IsPlayingLastStackPart())
+-          return false; // Not finished if not playing last part
+-        if (!stackHelper->IsSeekingParts() &&
+-            !file.GetProperty("stopped_before_end").asBoolean(false))
+-          return true; // For disc stacks, if not flagged then we have not stopped early (decision made in InputStream unless seeking cross-parts)
+-        if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd))
+-          return true; // Within videoIgnorePercentAtEnd of the end so consider watched
+-        return false;
+-      }()};
+-
+   const bool currentPartFinished{!file.GetProperty("stopped_before_end").asBoolean(false)};
+   const bool allStackPartsPlayed{stackHelper->IsPlayingLastStackPart()};
+   const bool noMainTitle{file.GetProperty("no_main_title").asBoolean(false)};
+@@ -295,7 +280,12 @@ bool UpdateDiscStackBookmark(CBookmark& bookmark,
+     }
+     else
+     {
+-      if (finished)
++      if (stackHelper->IsSeekingParts())
++      {
++        // Left for another part rather than ended, so keep the position in this one
++        ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
++      }
++      else if (allStackPartsPlayed)
+       {
+         // Finished entire stack
+         bookmark.timeInSeconds = -1.0;
+@@ -344,6 +334,14 @@ bool UpdateDiscStackBookmark(CBookmark& bookmark,
+   return true;
+ }
+ 
++bool IsPartlyTimedDiscStack(const CFileItem& file,
++                            const std::shared_ptr<CApplicationStackHelper>& stackHelper)
++{
++  // Disc stack parts are only timed once played in order, and the stack total time covers those
++  return stackHelper->GetStack(file) != nullptr && stackHelper->WasPlayingDiscStack() &&
++         stackHelper->GetKnownStackParts() < stackHelper->GetTotalPartNumbers();
++}
++
+ bool IsFinished(double timeInSeconds, double totalTimeInSeconds)
+ {
+   // If the total time is unknown then we can't determine if finished
+@@ -402,13 +400,14 @@ void UpdateStackAndItem(const CFileItem& file,
+   }
+ }
+ 
+-bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark)
++bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark, bool partlyTimedStack)
+ {
+   if (bookmark.timeInSeconds < 0.0)
+     return true; // Finished
+ 
+-  // A next part bookmark's time isn't progress through the whole stack
+-  if (VIDEO::UTILS::GetNextPartFromBookmark(bookmark))
++  // Neither a next part bookmark's time nor a time in a partly timed stack is progress through
++  // the whole stack
++  if (partlyTimedStack || VIDEO::UTILS::GetNextPartFromBookmark(bookmark))
+     return false;
+ 
+   const auto advancedSettings{CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
+@@ -441,6 +440,8 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
+   if (bookmark.timeInSeconds == 0.0)
+     return;
+ 
++  bool partlyTimedStack{false};
++
+   if (VIDEO::IsVideo(fileItem))
+   {
+ #ifdef HAVE_LIBBLURAY
+@@ -455,14 +456,19 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
+ 
+     // Update the stack
+     if (stackHelper->GetStack(file) != nullptr)
++    {
++      partlyTimedStack = IsPartlyTimedDiscStack(file, stackHelper);
+       UpdateStackAndItem(file, fileItem, bookmark, stackHelper);
++    }
+ 
+     // Time based checks don't apply once finished, or to a next part bookmark (counts parts
+     // rather than seconds)
+     if (bookmark.timeInSeconds >= 0.0 && !VIDEO::UTILS::GetNextPartFromBookmark(bookmark))
+     {
+-      if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
+-          IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))
++      // The end of a partly timed stack isn't known
++      if (!partlyTimedStack &&
++          (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
++           IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds)))
+       {
+         bookmark.timeInSeconds = -1.0; // Finished (bookmark cleared)
+       }
+@@ -485,7 +491,8 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
+           ->GetCurrentProfile()
+           .canWriteDatabases())
+   {
+-    CSaveFileState::DoWork(fileItem, bookmark, UpdatePlayCount(fileItem, bookmark));
++    CSaveFileState::DoWork(fileItem, bookmark,
++                           UpdatePlayCount(fileItem, bookmark, partlyTimedStack));
+ 
+     if (VIDEO::IsVideo(fileItem))
+       stackHelper->SetStackFileIds(fileItem.GetVideoInfoTag()->m_iFileId);
+diff --git a/xbmc/application/ApplicationStackHelper.cpp b/xbmc/application/ApplicationStackHelper.cpp
+index 38ab5a8ca8a8099d2e720607208a2c9707b23524..d41922ff700c1e67d86f27db579c60a566105d3d 100644
+--- a/xbmc/application/ApplicationStackHelper.cpp
++++ b/xbmc/application/ApplicationStackHelper.cpp
+@@ -281,6 +281,15 @@ bool CApplicationStackHelper::ProcessNextPartInBookmark(CFileItem& item, CBookma
+ 
+   if (std::optional<int> nextPart{KODI::VIDEO::UTILS::GetNextPartFromBookmark(bookmark)}; nextPart)
+   {
++    // An earlier version could save a part past the last one
++    if (*nextPart < 0 || *nextPart >= m_originalStackItems.Size())
++    {
++      CLog::LogF(LOGWARNING, "Ignoring resume part {} for stack of {} parts", *nextPart,
++                 m_originalStackItems.Size());
++      bookmark = CBookmark{};
++      return false;
++    }
++
+     // This updates the FileItem with the next part in the stack
+     item = SetStackPartAsCurrent(*nextPart);
+     // Resume within the part (time is relative to it) or from its start
