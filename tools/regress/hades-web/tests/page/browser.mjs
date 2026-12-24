@@ -155,6 +155,14 @@ export class Browser {
     await page.begin(options);
     return page;
   }
+  /** The window that a page opened */
+  async opened(page) {
+    const {targetInfos} = await this.ask('Target.getTargets'), one = targetInfos.find(t => t.openerId === page.target);
+    if (!one)
+      return null;
+    const {sessionId} = await this.ask('Target.attachToTarget', {targetId: one.targetId, flatten: true});
+    return new Page(this, sessionId, page.context, one.targetId, false);
+  }
   async close() {
     this.doors.forEach(door => door.close());
     await this.ask('Browser.close').catch(() => {});

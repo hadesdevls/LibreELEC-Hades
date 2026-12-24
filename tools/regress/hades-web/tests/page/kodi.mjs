@@ -35,13 +35,33 @@ const pq = n => {
   const y = (Math.max(n, 0) / 10000) ** .1593017578125;
   return ((.8359375 + 18.8515625 * y) / (1 + 18.6875 * y)) ** 78.84375;
 };
-/** What the analyser would say of it: 1.0 is 742 nits */
-function graphs() {
-  const f = scene(0), hist = new Float64Array(256), wave = new Float64Array(128 * 64), rgb = new Float64Array(3 * 128 * 64), chart = new Float64Array(4096);
+const LIMIT = 800, KNEE = 250;
+/** What a display of 800 nits is given for a light of a film of so many */
+function fitted(n, most) {
+  const x = (n - KNEE) / (LIMIT - KNEE), last = (most - KNEE) / (LIMIT - KNEE);
+  return most <= LIMIT || n < KNEE ? Math.min(n, LIMIT) : KNEE + (LIMIT - KNEE) * Math.min(1, x * (1 + x / last ** 2) / (1 + x));
+}
+/**
+ * What the analyser would say of it, order 128, with where it is at its limit (marks: what goes before the small picture,
+ * WebPicture.cpp): of a film that reaches so many nits
+ */
+export function measured(most = 1000, kind = 0) {
+  const f = scene(kind), hist = new Float64Array(256), wave = new Float64Array(128 * 64), rgb = new Float64Array(3 * 128 * 64), chart = new Float64Array(4096);
+  const histin = new Float64Array(256), cells = Buffer.alloc(128 * 72 / 4), all = {out: [], in: []};
+  let high = 0, low = 0;
   for (let y = 0; y < 201; ++y)
     for (let x = 0; x < 512; ++x) {
-      const c = f(x / 512, y / 201).map(v => Math.min(1, v) * 742), [r, g, b] = c, light = .2627 * r + .678 * g + .0593 * b;
+      const film = f(x / 512, y / 201).map(v => Math.min(1, v) * most), c = film.map(n => fitted(n, most)), [r, g, b] = c;
+      const light = .2627 * r + .678 * g + .0593 * b, was = .2627 * film[0] + .678 * film[1] + .0593 * film[2];
+      const cell = Math.floor(y / 201 * 72) * 128 + (x >> 2), at = Math.max(...c) > LIMIT * .985 ? 1 : Math.max(...c) < .05 ? 2 : 0;
+      high += at === 1;
+      low += at === 2;
+      if (at && !(cells[cell >> 2] >> (6 - (cell & 3) * 2) & 3))
+        cells[cell >> 2] |= at << (6 - (cell & 3) * 2);
       ++hist[Math.min(255, Math.round(pq(light) * 255))];
+      ++histin[Math.min(255, Math.round(pq(was) * 255))];
+      all.out.push(light);
+      all.in.push(was);
       ++wave[(x >> 2) * 64 + Math.min(63, Math.round(pq(light) * 63))];
       c.forEach((v, i) => ++rgb[(i * 128 + (x >> 2)) * 64 + Math.min(63, Math.round(pq(v) * 63))]);
       const [X, Y, Z] = [.4124 * r + .3576 * g + .1805 * b, .2126 * r + .7152 * g + .0722 * b, .0193 * r + .1192 * g + .9505 * b], sum = X + Y + Z || 1;
@@ -51,8 +71,35 @@ function graphs() {
     const most = Math.max(...list), four = [...list].map(v => v ? Math.max(1, Math.round(15 * (v / most) ** .4)) : 0);
     return Buffer.from(Array.from({length: list.length / 2}, (_, i) => four[2 * i] << 4 | four[2 * i + 1])).toString('base64');
   };
-  const tall = Math.max(...hist.slice(4)), bars = Buffer.from([...hist].map(v => Math.min(255, Math.round(255 * Math.sqrt(v / tall))))).toString('base64');
-  return {hist: bars, histin: bars, wave: halves(wave), rgb: halves(rgb), chart: halves(chart)};
+  const bars = list => {
+    const tall = Math.max(...list.slice(4));
+    return Buffer.from([...list].map(v => Math.min(255, Math.round(255 * Math.sqrt(v / tall))))).toString('base64');
+  };
+  const one = (list, more) => {
+    const inOrder = list.sort((a, b) => a - b), share = n => +(100 * n / list.length).toFixed(1);
+    return {t: 'PQ', c: 'BT.2020', scale: [0, 1, 0, 0], peak: +inOrder.at(-1).toFixed(1), p99: +inOrder[Math.floor(list.length * .99)].toFixed(1),
+      avg: +(list.reduce((sum, v) => sum + v, 0) / list.length).toFixed(1), high: share(high), low: share(low), ...more};
+  };
+  // (from black to the brightest that this film has: only what it has is known)
+  const curve = Array.from({length: 33}, (_, i) => most * (i / 32) ** 3).map(n => [n, fitted(n, most)]);
+  const out = {g: 3, state: 'on', late: 0, out: one(all.out), in: one(all.in, {high: 0}), limit: LIMIT, small: [203, .75, 2.5],
+    at: [0, 127.78, 1000, 872.22, 2.3881], tvmaps: false, gpu: .11, sec: 4679.7, top: +pq(LIMIT).toFixed(4),
+    marks: [0, 1, 10, 100, 203, 400, 1000].map(n => [+pq(n).toFixed(4), String(n)]), hist: bars(hist), histin: bars(histin), wave: halves(wave), rgb: halves(rgb),
+    chart: halves(chart), curve, last: lastPictures(4679.7, most)};
+  const rows = [0, 65535];
+  return {told: out, marks: Buffer.concat([Buffer.from([1, ...rows.flatMap(v => [v & 255, v >> 8])]), cells])};
+}
+/** The light of the pictures of the last 12 seconds, as HadesScopesFrames.h says it: two cuts, and a light that turns */
+export function lastPictures(end, most, long = 12, known = 7) {
+  const count = Math.round(long * 24), out = Buffer.alloc(count * 8), code = n => Math.round(inPq(n) * 65534);
+  let counted = most;
+  for (let i = 0; i < count; ++i) {
+    const s = i / 24 - long, film = most * (s < -8 ? .24 + .02 * Math.sin(s * 5) : s < -3.5 ? .05 + .012 * Math.sin(s * 3) : .82 + .16 * Math.sin(s * 2.2));
+    counted = film > counted ? film : Math.max(film, counted * .965);
+    [Math.round(i / 24 * 1000), known & 1 ? code(film) : 65535, known & 2 ? code(fitted(film, counted)) : 65535, known & 4 ? code(counted) : 65535]
+      .forEach((v, k) => out.writeUInt16LE(v, i * 8 + k * 2));
+  }
+  return {s: end - long, f: out.toString('base64')};
 }
 
 /** What a correction does to a speaker, in dB from 20 Hz to 20 kHz: the peaks of a room taken down, and all of it lower */
@@ -261,9 +308,7 @@ export function answers(l = 0) {
     controls: [own(S.lift, 'try', true, '12'), own(S.brighter, 'profile', true, '1'), own(S.cm, 'normal', true), own(S.curve, 'set', false), own(S.light, 'normal', false),
       own(S.detail, 'normal', false), own(S.edges, 'normal', false), own(S.bands, 'normal', false), own(S.sharp, 'normal', false),
       ...FILM24.map(s => own(s, 'normal', !/scene|filmpeak/.test(s.id)))], film: {peak: 1000, w: 3840, h: 2160, r: 23.976, s: false, f: 'dv', dn: 'LG TV SSCR2'}},
-    128: {g: 3, state: 'on', late: 0, out: {t: 'PQ', c: 'BT.2020', peak: 742, p99: 268, avg: 38, high: .4, low: 1.2}, in: {t: 'PQ', c: 'BT.2020', peak: 1000, p99: 300, avg: 44, high: 0, low: 1.2},
-      limit: 800, small: [203, .75, 2.5], at: [0, 127.78, 1000, 872.22, 2.3881], tvmaps: false, gpu: .11, marks: [0, 1, 10, 100, 203, 400, 1000].map(n => [+pq(n).toFixed(4), String(n)]), top: +pq(800).toFixed(4), ...graphs(),
-      curve: Array.from({length: 33}, (_, i) => 1000 * (i / 32) ** 3).map(n => [n, n < 250 ? n : 250 + 550 * (1 - Math.exp(-(n - 250) / 550 * 1.35)) / (1 - Math.exp(-750 / 550 * 1.35))])},
+    128: measured().told,
     210: byHand(l), 212: {id: 800}, 213: lines(),
     142: {facts, plays: true, edid: '00ffffffffffff001e6d0100010101010122010380a05a780aee91a3544c9926'},
     143: {p: Array.from({length: 78}, (_, i) => [i * 60, 220 + 500 * Math.abs(Math.sin(i / 7)) * (i % 9 ? .6 : 1), 14 + 30 * Math.abs(Math.sin(i / 11)), 1000, 20, i === 40 ? 2 : 0]), d: 7548},

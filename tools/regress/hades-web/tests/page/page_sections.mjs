@@ -7,7 +7,8 @@ import {createHash, randomBytes} from 'node:crypto';
 import {readFileSync, readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {KEYED, NAME, sleep} from './browser.mjs';
-import {CORRECTION, answers, byHand, lines, pixels, told} from './kodi.mjs';
+import {pq} from '../../../../../packages/mediacenter/hades-web/page/shape.js';
+import {CORRECTION, answers, byHand, lines, measured, pixels, told} from './kodi.mjs';
 
 export function sections({LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
   const words = code => JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8')), T = words('en_gb');
@@ -28,6 +29,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         made.set(`art${i}.jpg`, await jpeg(400, 225, i, 0));
       made.set('look.jpg', await jpeg(480, 201, 0, .012));
       made.set('before.jpg', await jpeg(480, 201, 0, 0));
+      made.set('marks', measured().marks);
       await page.close();
     }
     for (const [name, data] of made)
@@ -36,8 +38,8 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     for (const key of Object.keys(all))
       gives(far, key, all[key]);
     const art = [0, 1, 2, 3, 4].map(i => `@FAR/art${i}.jpg`).join(' ');
-    [`give 113 picture ${art}`, `give 123 picture ${art}`, 'give 129.0 picture @FAR/look.jpg', 'give 129.1 picture @FAR/before.jpg', 'seen 3']
-      .forEach(c => far.kodi(c));
+    [`give 113 picture ${art}`, `give 123 picture ${art}`, 'give 129.0 picture @FAR/look.jpg', 'give 129.1 picture @FAR/before.jpg',
+      'give marks picture @FAR/marks', 'seen 3'].forEach(c => far.kodi(c));
     for (const part of tells)
       far.tell(...part);
     return all;
@@ -372,6 +374,49 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
               await page.shot(join(pictures, `${width}-unseen-${name}-${code}.png`), {whole: true});
           }
           far.tell('rescue', 1, null);
+        }
+        pages.push(page);
+      }
+      return pages;
+    },
+    /** The light of a scene, in each way to look at it: a bright one and one of the night, on a phone and on a computer */
+    async lighttour(far, browser) {
+      const pages = [];
+      for (const [l, code] of [[1, 'es_es'], [0, 'en_gb'], [1, 'es_ar']]) {
+        const page = await enters(far, await browser.page(), 4, 'Start'), words = JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8'));
+        film(far, l);
+        await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
+        for (const [name, most, kind] of code === 'es_ar' ? [['bright', 1000, 0]] : [['bright', 1000, 0], ['night', 5, 0]]) {
+          const {told: numbers, marks} = measured(most, kind);
+          await house(far, browser, l, all => ({...all, 128: numbers}));
+          far.file('marks', marks);
+          far.kodi('give marks picture @FAR/marks');
+          for (const [width, height, touch] of [[390, 844, true], [820, 1180, true], [1440, 900, false]]) {
+            await page.size(width, height, touch, touch ? 2 : 1);
+            await page.go(URL_);
+            await phase(page, 'in');
+            await section(page, 'picture');
+            await click(page, 'meters', words);
+            for (const view of ['light', 'wave', 'chart', 'film', 'all']) {
+              await click(page, `meter.${view}`, words);
+              await page.run(`document.querySelector('.recent').scrollIntoView()`);
+              await sleep(900);
+              await page.run(`scrollTo(0, 0)`);
+              const bad = await page.run(LAYOUT);
+              check(!bad.length, `${width} ${code}: ${name}, ${view}: ${bad.slice(0, 3)}`);
+              await page.shot(join(pictures, `${width}-meters-${view}-${name}-${code}.png`), {whole: true});
+            }
+            await click(page, 'meter.light', words);
+            await page.run(`document.querySelector('.stats .at').click()`);
+            await click(page, 'meter.hist', words);
+            await sleep(900);
+            await page.shot(join(pictures, `${width}-meters-limit-${name}-${code}.png`), {whole: true});
+            if (width > 1180) {
+              await section(page, 'tuning', '*');
+              await sleep(1200);
+              await page.shot(join(pictures, `${width}-tuning-light-${name}-${code}.png`));
+            }
+          }
         }
         pages.push(page);
       }
@@ -966,7 +1011,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       const box = await (async () => (await dots(page), hand.box(page)))(), at = [box[0] + (box[2] - box[0]) * .55, box[1] + (box[3] - box[1]) * .4];
       await does(far, 'tuning: a point', o => sent(o.at(-1))?.p.length === 1, () => mouse(page, [at], 2), 700);
       check(near((await dots(page))[0], at), `tuning: where it was clicked: ${await dots(page)} ${at}`);
-      const said = `document.querySelector('.st-left .screen + .cap').textContent`, r = await page.run(`(() => { const r = document.querySelector('.st-left .screen canvas').getBoundingClientRect(); return [r.left + r.width * .7, r.top + r.height * .6]; })()`);
+      const said = `document.querySelector('.st-left .stage + .cap').textContent`, r = await page.run(`(() => { const r = document.querySelector('.st-left .screen canvas').getBoundingClientRect(); return [r.left + r.width * .7, r.top + r.height * .6]; })()`);
       hand.goes(far, 9);
       await page.until(`document.querySelector('.st-left .screen:not([data-empty])')`);
       await mouse(page, [r]);
@@ -1226,6 +1271,271 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       return [page];
     },
 
+    /** What is measured, on a phone: what each figure says, where it is at its limit, one picture held, and what is not known */
+    async analyser(far, browser) {
+      const page = await enters(far, await browser.page(), 4), bright = measured().told, night = measured(5).told;
+      let n = 20;
+      const goes = (more, last = bright) => {
+        gives(far, '128', {...last, ...more, g: ++n});
+        far.kodi(`seen ${n}`);
+      };
+      const marks = (known, ...some) => {
+        const cells = Buffer.alloc(2304);
+        for (const [c, l, what] of some)
+          cells[l * 32 + (c >> 2)] |= what << (6 - (c & 3) * 2);
+        far.file('marks', known ? Buffer.concat([Buffer.from([1, 0, 0, 255, 255]), cells]) : Buffer.from([0]));
+        far.kodi('give marks picture @FAR/marks');
+      };
+      const lead = `document.querySelector('.view.light .lead').textContent`, says2 = `document.querySelector('.figures > .cap').checkVisibility() ? document.querySelector('.figures > .cap').textContent : ''`;
+      const figure = i => `(() => { const d = document.querySelectorAll('.stats dd')[${i}]?.cloneNode(true); d?.querySelectorAll('.sr, [hidden]').forEach(e => e.remove());
+        return d?.textContent.replace(/\\s+/g, ' ').trim(); })()`;
+      const is = (what, words) => page.until(`(${what}) === ${JSON.stringify(words)}`);
+      /** What is asked for meanwhile, all together: the graphs, and what goes with the picture */
+      const asked = async (ms = 1300) => (await later(far, ms)).reduce((all, [what, more]) => what === 'meters' ? {...all, graphs: all.graphs | more % 256, meters: all.meters + 1}
+        : what === 'look' ? {...all, marks: all.marks | more & 8, size: Math.max(all.size, more >> 1 & 3), looks: all.looks + 1} : all, {graphs: 0, marks: 0, size: 0, looks: 0, meters: 0});
+      film(far);
+      await house(far, browser);
+      await section(page, 'picture');
+      await press(page, 'meters');
+      goes({});
+      check(await is(figure(0), '981 \u2192 788 nits') && await is(figure(1), '71 \u2192 71 nits'), `analyser: in the film, and on the screen: ${await page.run(figure(0))}, ${await page.run(figure(1))}`);
+      check(await is(lead, text('light.down.above', {from: '420 nits'})), `analyser: what became of the light: ${await page.run(lead)}`);
+      // (from 6 to 18 nits this scene has nothing: no line says where that goes)
+      const inkOf = (from, to) => page.run(`import('/shape.js').then(({pq}) => { const c = document.querySelector('.view.light canvas:not([hidden])'), r = devicePixelRatio, w = c.width / r, h = c.height / r;
+        const lo = pq(.03), X = n => 12 + (pq(n) - lo) / (pq(1000) - lo) * (w - 24), y = 8 + (h - 40) * .5, d = c.getContext('2d').getImageData(Math.round(X(${from}) * r), Math.round(y * r), Math.round((X(${to}) - X(${from})) * r), 1).data;
+        let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i - 1] > 24; return n; })`);
+      const kept2 = [await inkOf(6, 18), await inkOf(40, 300)];
+      check(kept2[0] === 0 && kept2[1] > 8, `analyser: a line for each light that the scene has, and for no other: ${kept2}`);
+      let one = await asked();
+      check(one.graphs === 1 && !one.marks && one.size === 0 && one.looks > 0, `analyser: only what is in sight is asked for: ${JSON.stringify(one)}`);
+      for (const [what, graphs] of [['meter.wave', 2], ['meter.colours', 8], ['meter.chart', 4], ['meter.film', 0], ['meter.light', 1]]) {
+        await press(page, what);
+        await later(far, 600);
+        one = await asked();
+        check(one.graphs === graphs, `analyser: ${what}: ${JSON.stringify(one)}`);
+      }
+      await page.run(`document.querySelector('.recent').scrollIntoView({block: 'center'})`);
+      await later(far, 700);
+      one = await asked();
+      check(one.graphs === 17, `analyser: the last seconds, while they are in sight: ${JSON.stringify(one)}`);
+      check(await page.until(`/^${T.last}\\. ${T['light.film']}: \\d+ nits\\. ${T['light.shown']}: \\d+ nits\\. ${T['last.counted']}: \\d+ nits$/.test(document.querySelector('.recent canvas').ariaLabel)`),
+        `analyser: and they say what they show: ${await page.run(`document.querySelector('.recent canvas').ariaLabel`)}`);
+      await page.run('scrollTo(0, 0)');
+      // where it is at its limit: over the picture, only while it is wanted
+      const inked = (c, l) => page.run(`(() => { const o = document.querySelector('.limits'); if (!o.checkVisibility()) return null; const x = o.getContext('2d'), k = [o.width / 128, o.height / 72];
+        const d = x.getImageData(${c} * k[0] + 2, ${l} * k[1] + 2, 8 * k[0] - 4, 8 * k[1] - 4).data; let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i] > 40; return 4 * n / d.length; })()`);
+      const block = (c, l, what) => Array.from({length: 64}, (_, i) => [c + i % 8, l + (i >> 3), what]);
+      marks(true, ...block(64, 16, 1), ...block(8, 48, 2), ...block(96, 16, 3));
+      await page.run(`document.querySelector('.stats .at[data-id=high]').click()`);
+      check(await is(says2, T['limit.high']) && await page.run(`document.querySelector('.stats .at').ariaPressed`) === 'true', `analyser: what the lines are: ${await page.run(says2)}`);
+      check(await page.until(`document.querySelector('.limits').checkVisibility()`), 'analyser: the lines come');
+      for (let i = 0; i < 60 && !await inked(64, 16); ++i)
+        await sleep(50);
+      one = [await inked(64, 16), await inked(8, 48), await inked(30, 30), await inked(96, 16)];
+      check(one[0] > .15 && one[0] < .8 && one[1] === 0 && one[2] === 0 && one[3] > one[0] * 1.2, `analyser: over the brightest and nothing else, and twice where detail is lost: ${one}`);
+      check((await asked()).marks === 8, 'analyser: they are asked for while they are wanted');
+      goes({out: {...bright.out, lost: .3}});
+      check(await is(says2, `${T['limit.high']} ${T['limit.lost']}`) && await is(figure(3), '0.3 %'), `analyser: and what it loses is said where it is known: ${await page.run(says2)}`);
+      goes({});
+      await press(page, 'meter.more');
+      await page.run(`document.querySelector('.stats .at[data-id=low]').click()`);
+      check(await is(says2, T['limit.low']), 'analyser: and what is black');
+      one = [await inked(64, 16), await inked(8, 48)];
+      check(one[0] === 0 && one[1] > .15, `analyser: over the black and nothing else: ${one}`);
+      marks(false);
+      goes({pending: true});
+      check(await is(says2, T['limit.bars']) && await page.until(`!document.querySelector('.limits').checkVisibility()`) && await is(figure(2), '\u2026'), `analyser: while the black bars are not known: ${await page.run(says2)}`);
+      marks(true, ...block(64, 16, 1));
+      goes({});
+      check(await page.until(`document.querySelector('.limits').checkVisibility()`), 'analyser: and once they are');
+      await page.run(`document.querySelector('.stats .at[data-id=low]').click()`);
+      await later(far, 600);
+      one = await asked();
+      check(!one.marks && await page.run(`!document.querySelector('.limits').checkVisibility()`) && await is(says2, ''), `analyser: nothing of it once it is not wanted: ${JSON.stringify(one)}`);
+      await press(page, 'meter.more');
+      // a TV that fits it: what goes to it is the film
+      await page.run(`document.querySelector('.stats .at[data-id=high]').click()`);
+      goes({tvmaps: true, in: undefined, histin: undefined, curve: undefined});
+      check(await is(lead, T['light.tv']) && await is(figure(0), '788 nits') && await is(says2, T['limit.tv']) && await page.run(`document.querySelectorAll('.stats dd').length === 2 && !document.querySelector('.limits').checkVisibility()`),
+        `analyser: of a TV that fits the film itself, nothing is made up: ${await page.run(lead)} ${await page.run(says2)}`);
+      // as it is: SDR has no nits of its own, and one side is not measured
+      far.tell('pic', 3, pic({v: 20, try: {}, profile: -1, name: '', route: 'asis'}));
+      goes({in: undefined, histin: undefined, curve: undefined, limit: 0, top: undefined, out: {...bright.out, t: 'SDR', c: 'BT.709', scale: [0, 1, 100, 2.4], peak: 96, avg: 31, p99: 90}});
+      check(await is(lead, T['light.same']) && await is(figure(0), '96 %') && await is(figure(1), '31 %'), `analyser: SDR that goes out as it comes: ${await page.run(lead)} ${await page.run(figure(0))}`);
+      // HDR10 as it comes, with more light than the TV reaches: what it does with it is its own; and with no more than it, nothing
+      goes({in: undefined, histin: undefined, curve: undefined, limit: 800, out: {...bright.out, peak: 1000}});
+      check(await is(lead, text('light.beyond', {from: '800 nits'})), `analyser: HDR10 as it comes, over what the TV reaches: ${await page.run(lead)}`);
+      goes({in: undefined, histin: undefined, curve: undefined, limit: 800, out: {...bright.out, peak: 820}});
+      check(await is(lead, T['light.same']), `analyser: HDR10 as it comes, within what the TV reaches: ${await page.run(lead)}`);
+      goes({in: undefined, histin: undefined, curve: undefined, limit: 0, top: undefined, out: {...bright.out, t: 'SDR', c: 'BT.709', scale: [0, 1, 100, 2.4], peak: 96, avg: 31, p99: 90}});
+      // and where Hades does work on it, but its film could not be measured: said so
+      far.tell('pic', 3, pic({v: 21, try: {}}));
+      check(await is(lead, T['light.only']) && await is(figure(0), '96 %'), `analyser: one side alone, and it is said: ${await page.run(lead)}`);
+      // from one kind of picture to another: each side with its own figures, both on the scale of the light
+      const steps = at => Buffer.from(Array.from({length: 256}, (_, i) => Math.round(255 * at(i / 255)))).toString('base64'), sdr = {t: 'SDR', c: 'BT.709', scale: [0, 1, 100, 2.4]};
+      const hump = steps(v => v < .92 ? Math.exp(-((v - .45) ** 2) / .02) : 0), drawn = async (name, want, words) => {
+        check(await is(figure(0), want) && await is(lead, words), `analyser: ${name}: ${await page.run(figure(0))}, ${await page.run(lead)}`);
+        // (both are there, and they reach as far as their light does: a tenth of the height over and under where they meet)
+        const reach = await page.run(`(() => { const c = document.querySelector('.view.light canvas:not([hidden])'), r = devicePixelRatio, x = c.getContext('2d'), h = c.height / r, both = (h - 40) * .38;
+          return [8 + both * .97, 8 + both + (h - 40) * .24 + both * .03].map(y => { const d = x.getImageData(0, Math.round(y * r), c.width, 1).data; let last = 0; for (let i = 0; i < c.width; ++i) if (d[4 * i] > 100) last = i; return last / c.width; }); })()`);
+        await page.shot(join(pictures, `390-light-${name}.png`), {whole: true});
+        return reach;
+      };
+      goes({in: {...sdr, peak: 92, avg: 24, p99: 88}, histin: hump, limit: 0, top: undefined, curve: [[0, 0], [1, 1.6], [10, 18], [50, 110], [82, 203]], out: {...bright.out, peak: 203, avg: 40}});
+      one = await drawn('sdr-to-hdr', '92 % \u2192 203 nits', T['light.up.all']);
+      check(one[0] > .5 && one[0] < one[1], `analyser: SDR to HDR: that of the screen reaches further: ${one}`);
+      goes({in: {...bright.in, t: 'HLG', scale: [0, 1, 0, 0], peak: 700}, histin: steps(v => v < .92 ? .4 + v / 2 : 0)});
+      one = await drawn('hlg', '700 \u2192 788 nits', text('light.down.above', {from: '420 nits'}));
+      check(one[0] > .5 && one[0] <= one[1] + .02, `analyser: HLG on its own scale: ${one}`);
+      goes({out: {...sdr, peak: 100, avg: 22, p99: 97}, hist: hump, limit: 0, top: undefined, curve: [[0, 0], [1, 1], [10, 10], [100, 52], [1000, 100]]});
+      one = await drawn('hdr-to-sdr', '981 nits \u2192 100 %', text('light.down.above', {from: '10 nits'}));
+      check(one[1] < one[0], `analyser: HDR to SDR: that of the screen ends before: ${one}`);
+      goes({}, night);
+      check(await is(lead, T['light.same']) && await is(figure(0), '4.9 \u2192 4.9 nits'), `analyser: a scene of the night: ${await page.run(lead)} ${await page.run(figure(0))}`);
+      goes({state: 'none', out: undefined, in: undefined, hist: undefined, histin: undefined, curve: undefined, last: undefined});
+      check(await is(lead, '') && await page.run(`document.querySelectorAll('.stats dd').length === 0`), 'analyser: with nothing on, nothing is said');
+      // and paused where nothing was seen before: the one light that was read, as a dot
+      goes({last: undefined, sec: 900});
+      await page.run(`document.querySelector('.recent').scrollIntoView({block: 'center'})`);
+      const dot = await later(far, 1200).then(() => page.run(`(() => { const c = document.querySelector('.recent canvas:not([hidden])'), r = devicePixelRatio, w = c.width / r, d = c.getContext('2d').getImageData(Math.round((w - 20) * r), 0, Math.round(12 * r), Math.round((c.height / r - 30) * r)).data;
+        let n = 0; for (let i = 0; i < d.length; i += 4) n += d[i] > 200 && d[i + 3] > 200; return n; })()`));
+      check(dot > 12 && dot < 400, `analyser: one that was read alone is a dot: ${dot}`);
+      // a scene with one light alone has its line too
+      goes({curve: [[500, 300]]});
+      await is(lead, T['light.down.all']);
+      const alone = [await inkOf(40, 250), await inkOf(330, 460)];
+      check(alone[0] === 0 && alone[1] > 0, `analyser: one light alone has its line: ${alone}`);
+      // while the analyser rests for the film's sake, the light of its pictures goes on: the player has it without measuring
+      const some2 = (s, nits) => ({s, f: Buffer.from(Uint16Array.from([0, 500, 1000].flatMap(ms => [ms, ...[nits, 100, nits].map(n => Math.round(pq(n) * 65534))])).buffer).toString('base64')});
+      gives(far, '128', {g: ++n, state: 'stop', late: true, lost: 0, last: some2(950, 700)});
+      far.kodi(`seen ${n}`);
+      const told2 = `document.querySelector('.recent canvas').ariaLabel`, of = nits => `${T.last}. ${T['light.film']}: ${nits} nits. ${T['light.shown']}: 100 nits. ${T['last.counted']}: ${nits} nits`;
+      check(await is(told2, of(700)), `analyser: the last seconds go on while it rests: ${await page.run(told2)}`);
+      gives(far, '128', {g: ++n, state: 'stop', late: true, lost: 0, last: some2(951.5, 300)});
+      far.kodi(`seen ${n}`);
+      await is(told2, of(300));
+      // (12 s from side to side: from 950 to 952.5)
+      const long2 = await page.run(`(() => { const c = document.querySelector('.recent canvas:not([hidden])'), r = devicePixelRatio, w = c.width / r, d = c.getContext('2d').getImageData(62 * r, 4 * r, (w - 74) * r, (c.height / r - 36) * r);
+        let n = 0; for (let x = 0; x < d.width; ++x) for (let y = 0; y < d.height; ++y) if (d.data[4 * (y * d.width + x)] > 150 && d.data[4 * (y * d.width + x) + 3] > 200) { ++n; break; } return n / d.width; })()`);
+      check(Math.abs(long2 - 2.5 / 12) < .03, `analyser: with those of before: ${long2}`);
+      gives(far, '128', {g: ++n, state: 'stop', late: true, lost: 0});
+      far.kodi(`seen ${n}`);
+      check(await is(told2, T.last), `analyser: and nothing old is left where they are not known: ${await page.run(told2)}`);
+      // one picture held: its figures are those of that picture, and nothing more is asked for
+      goes({});
+      await is(figure(0), '981 \u2192 788 nits');
+      far.kodi(`seen ${n + 50}`);
+      await page.until(`document.querySelector('.screen:not([data-empty])')`);
+      gives(far, '128', {...bright, g: n + 51, out: {...bright.out, peak: 111}});
+      await press(page, 'meter.freeze');
+      await sleep(90);
+      gives(far, '128', {...bright, g: n + 50, out: {...bright.out, peak: 222}});
+      check(await is(figure(0), '981 \u2192 222 nits') && await reads(page, '.screen .tag.a', T['screen.frozen']), `analyser: what is held is of one picture: ${await page.run(figure(0))}`);
+      n += 60;
+      goes({out: {...bright.out, peak: 333}});
+      await later(far, 700);
+      one = await asked();
+      check(!one.meters && !one.looks && await is(figure(0), '981 \u2192 222 nits'), `analyser: and it stays: ${JSON.stringify(one)}`);
+      await press(page, 'meter.wave');
+      check(await page.until(`document.querySelector('.view.wave').checkVisibility()`), 'analyser: held, the other views are looked at');
+      await press(page, 'meter.go');
+      check(await is(figure(0), '981 \u2192 333 nits'), 'analyser: and it goes on');
+      return [page];
+    },
+    /** How large the picture is asked for, and the window of its own, on a computer */
+    async analyserdesk(far, browser) {
+      const page = await enters(far, await browser.page(DESK), 4), sizes = async (ms = 1300) => Math.max(...(await later(far, ms)).filter(o => o[0] === 'look').map(o => o[1] >> 1 & 3));
+      film(far);
+      await house(far, browser);
+      await section(page, 'picture');
+      await press(page, 'meters');
+      await later(far, 700);
+      check(await sizes() === 0, 'desk: as small as it is shown');
+      const at = await page.at('.stage .large');
+      await page.click('.stage .large');
+      check(await page.until(`document.fullscreenElement?.matches('.stage')`), `desk: as large as the screen of the computer: ${at}`);
+      await sleep(700);
+      const shown = await page.run(`(() => { const r = document.querySelector('.stage .screen').getBoundingClientRect(); return [r.width / innerWidth, r.width / r.height]; })()`);
+      check(shown[0] > .99 && Math.abs(shown[1] - 480 / 201) < .02, `desk: all of it, in its own shape: ${shown}`);
+      await later(far, 100);
+      check(await sizes() === 2, 'desk: and in as many dots as it is shown in');
+      await page.run('document.exitFullscreen()');
+      check(await page.until('!document.fullscreenElement'), 'desk: and back');
+      await later(far, 700);
+      check(await sizes() === 0, 'desk: small again');
+      await section(page, 'tuning', '.st-body');
+      await later(far, 700);
+      const wide = await page.run(`document.querySelector('.st-left .screen').clientWidth`);
+      check(await sizes() === (wide > 552 ? 1 : 0), `desk: in Picture tuning, for the ${wide} dots that it has`);
+      // the window of its own: it has the picture, its figures and every view, and it goes with the page
+      await page.click('[aria-label="' + T['meter.window'] + '"]');
+      await sleep(500);
+      const other = await browser.opened(page);
+      check(!!other && await other.until(`document.querySelectorAll('.apart .stats dd').length >= 3 && document.querySelector('.apart .screen:not([data-empty])')`), 'desk: a window of its own, with the picture and its figures');
+      check(same(await other.run(`[...document.querySelectorAll('.seg button')].map(b => b.textContent)`), ['light', 'wave', 'chart', 'film', 'all'].map(k => T[`meter.${k}`])), 'desk: with every view');
+      // every view fits in the window that it opens, in a larger one and on a tablet beside it; and nobody has to look for what is under its foot
+      for (const [width, height] of [[1180, 720], [1920, 1040], [760, 1000]]) {
+        await other.size(width, height, false, 1);
+        for (const id of ['light', 'wave', 'chart', 'film', 'all']) {
+          await other.run(`document.querySelector('.seg [data-id=${id}]').click()`);
+          await sleep(700);
+          const bad = await other.run(`(() => { const bad = [], g = [...document.querySelectorAll('.view canvas')].filter(c => c.checkVisibility()), root = document.documentElement;
+            if (root.scrollHeight > innerHeight + 1 || root.scrollWidth > innerWidth + 1) bad.push('larger than its window');
+            if (g.length < ${id === 'all' ? 4 : 1}) bad.push(g.length + ' drawings');
+            for (const c of g) { const r = c.getBoundingClientRect(); if (r.height < ${id === 'all' ? 80 : 240} || r.bottom > innerHeight) bad.push(c.ariaLabel.slice(0, 20) + ': ' + Math.round(r.top) + ' to ' + Math.round(r.bottom)); } return bad; })()`);
+          check(!bad.length, `desk: its own window of ${width} x ${height}, ${id}: ${bad}`);
+          if (['light', 'all'].includes(id))
+            await other.shot(join(pictures, `${width}-apart-${id}.png`));
+        }
+      }
+      await other.size(1920, 1040, false, 1);
+      await later(far, 900);
+      const last = await later(far, 1300);
+      check(Math.max(...last.filter(o => o[0] === 'look').map(o => o[1] >> 1 & 3)) === 1, 'desk: and in the size of that window');
+      check(await other.until(`document.querySelector('.apart-seen .recent canvas')?.getBoundingClientRect().height > 120`) && last.some(o => o[0] === 'meters' && o[1] & 16), 'desk: with the last seconds, where there is room for them');
+      await other.size(1180, 720, false, 1);
+      await later(far, 900);
+      check(!(await later(far, 1300)).some(o => o[0] === 'meters' && o[1] & 16), 'desk: and not asked for where there is none');
+      return [page];
+    },
+    /** What light.js and the drawings count with: against what is known of it */
+    async analysernumbers(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      const run = what => page.run(`(async () => { const m = await import('/measured.js'), s = await import('/shape.js'); return (${what})(m, s); })()`);
+      const close = (a, b, by = 1e-3) => a.length === b.length && a.every((v, i) => Math.abs(v - b[i]) <= by * Math.max(1, Math.abs(b[i])));
+      const lights = await run(`m => { const pq = m.lights({t: 'PQ', scale: [64 / 1023, 940 / 1023, 0, 0]}), hlg = m.lights({t: 'HLG', scale: [0, 1, 0, 0]}), sdr = m.lights({t: 'SDR', scale: [0, 1, 100, 2.4]});
+        return [pq.of(64 / 1023), pq.of(940 / 1023), pq.of(pq.at(203)), hlg.of(1), hlg.of(hlg.at(50)), hlg.of(.75), sdr.of(.5), sdr.at(100), m.inNits({t: 'SDR', scale: [0, 1, 100, 2.4], peak: 50}, 'peak'), m.inNits({t: 'PQ', peak: 300}, 'peak')]; }`);
+      check(close(lights, [0, 1e4, 203, 1000, 50, 203, 18.946, 1, 18.946, 300], 2e-3), `numbers: the light of each scale, there and back: ${lights}`);
+      const col = await run(`(m, s) => { const h = new Uint8Array(256); h[Math.floor(s.pq(100) * 256)] = 200; h[Math.floor(s.pq(1000) * 256)] = 100;
+        const c = m.columns(h, {t: 'PQ', scale: [0, 1, 0, 0]}, 200, at => s.nits(at * s.pq(2000))), k = m.smooth(c), at = n => Math.floor(s.pq(n) / s.pq(2000) * 200);
+        return [Math.max(...c.slice(at(100) - 2, at(100) + 3)), Math.max(...c.slice(at(1000) - 2, at(1000) + 3)), c.filter(v => v).length, k[at(400)], k.findLastIndex(v => v > 0) - c.findLastIndex(v => v > 0)]; }`);
+      check(col[0] === 200 && col[1] === 100 && col[2] <= 6 && col[3] === 0 && col[4] === 0, `numbers: a histogram in the columns of a drawing: ${col}`);
+      const became = await run(`m => [[[1, 1], [10, 10], [100, 100], [300, 300]], [[1, 1], [10, 10], [100, 100], [200, 200], [500, 400], [1000, 600]],
+        [[1, 1], [10, 10], [50, 50], [100, 140], [200, 320]], [[1, 2], [10, 15], [100, 130], [300, 380]], [[1, .5], [10, 7], [100, 70], [300, 180]],
+        [[1, 1.5], [10, 12], [100, 100], [500, 400]], [[1, 1.5], [5, 7], [20, 20], [100, 100], [500, 500]], [[1, .6], [5, 3], [20, 20], [100, 100]],
+        [[1, 1], [5, 5], [20, 30], [50, 70], [100, 100], [500, 500]], [[.01, .01], [50, 50]], [], null,
+        [[1, 1], [10, 10.2], [100, 99], [200, 198]], [[0, 0], [1008, 100]]].map(m.became)`);
+      check(same(became, [{what: 'same'}, {what: 'down', where: 'above', from: 200}, {what: 'up', where: 'above', from: 50}, {what: 'up', where: 'all'},
+        {what: 'down', where: 'all'}, {what: 'both'}, {what: 'up', where: 'below', from: 20}, {what: 'down', where: 'below', from: 20},
+        {what: 'up', where: 'some'}, {what: 'same'}, null, null, {what: 'same'}, {what: 'down', where: 'all'}]), `numbers: what became of the light: ${JSON.stringify(became)}`);
+      const shares = await run(`m => [{t: 'SDR', scale: [0, 1, 100, 2.4]}, {t: 'SDR', scale: [.1, .9, 100, 2.4]}].map(one => m.share(one, 18.946))`);
+      check(close(shares, [50, 50]), `numbers: a light as a share of the white: ${shares}`);
+      const reach = await run(`m => { const r = new m.Reach(), at = (peak, clock, film) => r.see({out: {t: 'PQ', peak}, in: film && {t: 'PQ', peak: film}}, clock);
+        const all = [at(4, 0), at(350, 100), at(790, 200, 3900), at(50, 1000), at(150, 2000), at(50, 4100), at(50, 4300), at(50, 7000), at(50, 8400), r.see({out: {t: 'SDR', peak: 90}}, 9000)];
+        r.fixed = true; return [...all, at(50, 9100)]; }`);
+      check(same(reach, [100, 400, 4000, 4000, 4000, 4000, 200, 200, 100, 0, 1e4]), `numbers: the scale goes up at once, and down after a while: ${reach}`);
+      const last = await run(`(m, s) => { const code = n => n < 0 ? 65535 : Math.round(s.pq(n) * 65534), piece = (from, ...all) => { const v = new DataView(new ArrayBuffer(all.length * 8));
+          all.forEach((p, i) => p.forEach((n, k) => v.setUint16(i * 8 + k * 2, k ? code(n) : n, true))); return [{s: from}, new Uint8Array(v.buffer)]; };
+        const l = new m.LastPictures(), out = [];
+        l.add(...piece(100, [0, 100, 90, 1000], [42, 200, 150, 1000])); out.push(l.pictures.map(p => p.map(v => +v.toFixed(1))), l.known());
+        l.add(...piece(100.042, [0, 300, 250, 1000], [42, -1, 250, -1])); out.push(l.pictures.map(p => p.map(v => +v.toFixed(1))));
+        l.add(...piece(50, [0, 1, 1, 1])); out.push(l.pictures.length); l.add(...piece(70, [0, 1, 1, 1])); out.push(l.pictures.length);
+        l.add(...piece(70.5, ...Array.from({length: 300}, (_, i) => [i * 42, 5, 5, 5]))); out.push(l.pictures.at(-1)[0] - l.pictures[0][0] <= 12);
+        for (let i = 0; i < 60; ++i) l.read(10 + i / 2, 100, undefined); out.push(l.reads.length, l.reads[0].slice(1)); l.clear(); out.push(l.pictures.length + l.reads.length, l.known()); return out; }`);
+      check(same(last, [[[100, 100, 90, 1000], [100, 200, 150, 1000]], true, [[100, 100, 90, 1000], [100, 300, 250, 1000], [100.1, -1, 250, -1]], 1, 1, true, 25, [100, -1, -1], 0, false]),
+        `numbers: the last pictures, joined: ${JSON.stringify(last)}`);
+      return [page];
+    },
     async signal(far, browser) {
       const page = await enters(far, await browser.page(), 3);
       film(far);
@@ -1560,6 +1870,19 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         await press(page, 'power.windows');
         await press(page, 'power.windows');
       });
+      // what a new version changes: the address that its signed manifest gives, and only one that a page may offer
+      await press(page, 'update');
+      const link = `(() => { const a = document.querySelector('.sheet a'); return a && [a.textContent, a.href, a.rel, a.target]; })()`, NEWS = 'https://example.org/v3.0.1';
+      for (const [notes, good] of [[NEWS, true], ['http://example.org/v3.0.1', false], ['javascript:alert(1)', false], [undefined, false]]) {
+        far.tell('pc', 4, {update: {state: 'newer', version: '3.0.1', notes}});
+        await page.until(`document.querySelector('.sheet h3').textContent.includes('3.0.1')`);
+        await sleep(200);
+        const is = await page.run(link);
+        check(good ? same(is, [text('update.notes', {version: '3.0.1'}), notes, 'noopener noreferrer', '_blank']) : !is, `pc: what changes in a version, from ${notes}: ${is}`);
+      }
+      far.tell('pc', 4, {update: {state: 'current', notes: NEWS}});
+      check(await page.until(`!document.querySelector('.sheet a')`), 'pc: and nothing of it with no new version');
+      await page.key('Escape');
       far.kodi('comes 185 question');
       await far.sure();
       const kept = {id: 'k1', name: 'Living room lights', may: ['pause', 'play']};
@@ -1680,7 +2003,9 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         await page.ask('Input.dispatchKeyEvent', {type: 'keyUp', key: ' ', windowsVirtualKeyCode: 32});
       });
       await does(far, 'tuning: the other try', [['tryside', 1]], () => press(page, 'tuning.b'));
-      await does(far, 'tuning: a moment of the film', o => o.length === 1 && o[0][0] === 'seekto' && Math.abs(o[0][1] - 3774) < 60, async () =>
+      // (its middle, that has the lights of the scale at its left)
+      const wide = await page.run(`document.querySelector('.st-film canvas').getBoundingClientRect().width`), at = 7548 * (wide / 2 - 60) / (wide - 72);
+      await does(far, 'tuning: a moment of the film', o => o.length === 1 && o[0][0] === 'seekto' && Math.abs(o[0][1] - at) < 20, async () =>
         page.click('.st-film canvas'));
       await page.key('k', {modifiers: 2});
       check(await page.until(`document.activeElement?.matches('.sheet input[type=search]')`), 'tuning: Ctrl and K');
@@ -2118,7 +2443,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'lines-gone': ['handlost', 'bend.js', `if (typeof came === 'string')`, `if (typeof came === 'number')`, /what there is stays/],
     'why-not-known': ['handlost', 'why.js', `|| !state.pic?.route ||`, `||`, /has no picture yet/],
     'curve-under-finger': ['handfinger', 'bend.js', `e.pointerType !== 'mouse'`, `false`, /passes over the line/],
-    'chosen-out-of-sight': ['handfinger', 'kit.js', `      requestAnimationFrame(show);`, `      show;`, /the curve that is chosen is in sight/],
+    'chosen-out-of-sight': ['handfinger', 'kit.js', `requestAnimationFrame(() => chosen(node));`, `void 0;`, /the curve that is chosen is in sight/],
     'few-first': ['settings', 'find.js', `? 2.5 : 0`, `? 0 : 0`, /before what is for few|it goes to it/],
     'finger-scrolls': ['handfinger', 'page.css', `pointer-events:auto;touch-action:none;`, `pointer-events:auto;`, /a finger that moves it|under the finger/],
     'plus-unsaid': ['hand', 'setting.js', `(plus ? signed : num)(v, places)`, `num(v, places)`, /with its sign/],
@@ -2146,6 +2471,33 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'numbers-dark': ['handnumbers', 'shape.js', `Math.min(5, peak / 20)`, `peak / 20`, /does not take is not sent/],
     'numbers-white': ['handnumbers', 'shape.js', `most <= knee ? most`, `true ? most`, /the light of a place/],
     'numbers-comma': ['handnumbers', 'shape.js', `.replace(/,$/, '').replace(',', '.')`, `.replace(/,$/, '')`, /however it is written/],
+    'measured-one-side': ['analyser', 'meters.js', `film?.[id] >= 0 && !now.tvmaps ?`, `film?.[id] >= 1e9 ?`, /in the film, and on the screen/],
+    'measured-tv-made-up': ['analyser', 'light.js', `if (now.tvmaps)\n    return t('light.tv');`, ``, /a TV that fits the film itself/],
+    'measured-all-asked': ['analyser', 'meters.js', `place.node.clientWidth ? {hist`, `true ? {hist`, /only what is in sight/],
+    'last-always': ['analyser', 'light.js', `seen() ? 16`, `true ? 16`, /only what is in sight/],
+    'limit-always': ['analyser', 'meters.js', `(limits ? 8 : 0)`, `8`, /only what is in sight/],
+    'limit-both': ['analyser', 'meters.js', `(cell(c, l) & 1) === 1`, `cell(c, l) > 0`, /over the brightest and nothing else/],
+    'limit-lost-alike': ['analyser', 'meters.js', `if (cell(c, l) === 3)`, `if (false)`, /twice where detail is lost/],
+    'limit-bars-unsaid': ['analyser', 'meters.js', `now.pending ? t('limit.bars')`, `false ? t('limit.bars')`, /while the black bars are not known/],
+    'freeze-any': ['analyser', 'meters.js', `if (came.g === n)`, `if (true)`, /what is held is of one picture/],
+    'freeze-goes-on': ['analyser', 'meters.js', `if (meters.frozen() || !node.clientWidth)`, `if (!node.clientWidth)`, /and it stays/],
+    'size-of-phone': ['analyserdesk', 'meters.js', `return enough < 0 ? SIZES.length - 1 : enough;`, `return 0;`, /in as many dots/],
+    'size-always-large': ['analyserdesk', 'meters.js', `return enough < 0 ? SIZES.length - 1 : enough;`, `return 2;`, /as small as it is shown/],
+    'numbers-hlg': ['analysernumbers', 'measured.js', `HLG: [HLG, HLG_OF, 1000]`, `HLG: [nits, pq, 1000]`, /the light of each scale/],
+    'numbers-same': ['analysernumbers', 'measured.js', `const SAME = .005;`, `const SAME = .0005;`, /what became of the light/],
+    'numbers-one-way': ['analysernumbers', 'measured.js', `if (Math.min(up, down) > all.length / 10)`, `if (false)`, /what became of the light/],
+    'numbers-below-as-some': ['analysernumbers', 'measured.js', `if (below > 0 && few(ways.slice(below)))`, `if (false)`, /what became of the light/],
+    'light-line-of-nothing': ['analyser', 'light.js', `v ? goes(places, i / LINES) : null`, `goes(places, i / LINES)`, /and for no other/],
+    'light-one-alone': ['analyser', 'light.js', `now.curve?.length && now.curve`, `now.curve?.length > 1 && now.curve`, /one light alone has its line/],
+    'last-rests-too': ['analyser', 'light.js', `const rests = (next.state === 'stop' || next.late) && next.last;`, `const rests = false;`, /with those of before/],
+    'last-old-left': ['analyser', 'light.js', `const rests = (next.state === 'stop' || next.late) && next.last;`, `const rests = next.state === 'stop';`, /nothing old is left/],
+    'last-one-unseen': ['analyser', 'light.js', `if (run.length > 1)`, `if (true)`, /one that was read alone/],
+    'light-beyond-any': ['analyser', 'light.js', `now.out.peak > 1.05 * now.limit`, `true`, /within what the TV reaches/],
+    'light-beyond-unsaid': ['analyser', 'light.js', `if (is?.what === 'same' && now.limit > 0`, `if (false`, /over what the TV reaches/],
+    'light-only-unsaid': ['analyser', 'light.js', `if (!now.in && !isAsItIs(now))\n    return t('light.only');`, ``, /one side alone, and it is said/],
+    'numbers-reach': ['analysernumbers', 'measured.js', `clock - this.#since > REST_MS`, `true`, /the scale goes up at once/],
+    'numbers-pieces': ['analysernumbers', 'measured.js', `all.filter(p => p[0] < first - 1e-4)`, `all`, /the last pictures, joined/],
+    'notes-any': ['pc', 'pc.js', `new URL(link).protocol === 'https:'`, `true`, /what changes in a version, from (http|javascript):/],
     'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],
   };
   return {SCENARIOS, MUTANTS, house, section};
