@@ -296,6 +296,10 @@ SERVED[BASE + 'hades-releases.json'], SERVED[BASE + 'hades-releases.json.sig'] =
 # ---- the setting
 u = fresh_module('m1')
 settings = u.struct['update']['settings']
+if 'BackupBeforeUpdate' not in settings:
+    check('setting: on by default', False, 'missing BackupBeforeUpdate setting')
+    print(f'FAILED: {len(FAILS)} checks')
+    sys.exit(1)
 check('setting: on by default', settings['BackupBeforeUpdate']['value'] == '1')
 
 

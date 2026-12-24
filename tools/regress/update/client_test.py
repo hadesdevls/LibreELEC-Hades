@@ -169,6 +169,10 @@ with open(OSR, 'w') as f:
 # ---- the channel of an image: its root keys (roots/), never one that is a release key too
 C20 = channel_dir('c20', 2000099, [b64('a'), b64('b')], [b64('c')])
 ch = hu.read_channel(C20)
+if ch is not None and not hasattr(ch, 'roots'):
+    check('channel: root keys of the image read from roots/', False, 'missing roots field')
+    print(f'FAILED: {len(FAILS)} checks')
+    sys.exit(1)
 check('channel: root keys of the image read from roots/', ch is not None and set(ch.roots) == {kid('c')}
       and set(ch.keys) == {kid('a'), kid('b')}, ch and ch.roots)
 CX = channel_dir('cx', 2000099, [b64('a')], [b64('a'), b64('c')])

@@ -101,13 +101,15 @@ settings_tree() {
   done
   rg_rm "$dest.p"
 }
-# a run inside the image (made by rg_log) that must fail: it ended, not with status 0, and did not pass
+# An unrelated Python exception or a failed setup must never satisfy
+# a test of the add-on with selected patches left out.
 must_fail() {
-  local e
-  e=$(rg_exit "$1")
-  if [ -z "$e" ]; then echo "FAILED it did not end"
-  elif [ "$e" != 0 ] && ! grep -a -q '^ALL PASSED$' "$1"; then echo "PASSED it fails as it must: exit $e; $(rg_last "$1")"
-  else echo "FAILED it does not fail: exit $e; $(rg_last "$1")"; fi
+  local result
+  if result=$(python3 -I -B "$HERE/negative.py" "$1" 2>&1); then
+    echo "$result"
+  else
+    echo "FAILED expected checks did not run: $result"
+  fi
 }
 
 # the add-on of the tree, with and without the patches of the channel (WITHOUT), and <test> inside the system tree on each
