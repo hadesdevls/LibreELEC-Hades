@@ -237,6 +237,14 @@
 #                leave, also with the writes since the last flush lost in any order, must still have a KERNEL and a GRUB
 #                that load, and a journal with its copies wherever KERNEL and SYSTEM are not of the same system; each of
 #                its 5 mutations must fail its own rule
+#   bootnext     (2.1) the next start of the PC, chosen once (usr/lib/libreelec/hades-bootnext: bootnext_test.py, with
+#                the busybox of the image on a folder of variables made as efivarfs shows them): "Restart into Windows",
+#                "Restart into another system" and the restart that comes back to this system: what each says, line by
+#                line, and every variable byte by byte, as nothing but BootNext may change; the entries that are not of
+#                another system never listed, and refused when asked for all the same; the name that people read of
+#                each; while the system is sealed, only those that the seal names can be set, and for the others a
+#                request is left for the init (root's only, through no link, not where the storage is in memory); each
+#                of its 25 mutations must fail the checks that it is about, and no other
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -248,7 +256,7 @@
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
-#                                                              powercut
+#                                                              powercut bootnext
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1472,5 +1480,24 @@ stage_powercut() {
   rg_rm "$RG_W/powercut" "$T"
 }
 
+# (2.1) the next start of the PC, chosen once (bootnext_test.py), and its mutations
+stage_bootnext() {
+  local bb L v m T=$RG_W/le-bootnext S=projects/Generic/filesystem/usr/lib/libreelec/hades-bootnext
+  bb=$(busybox_of_image)
+  rg_le_tree "$T" $S
+  if [ -z "$bb" ] || [ ! -f "$T/$S" ]; then
+    rg_item bootnext FAILED "no busybox of the image, or no hades-bootnext at $REGRESS_LE_REF"; return 1
+  fi
+  L=$RG_W/logs/bootnext.log
+  rg_log "$L" python3 -I "$HERE/bootnext_test.py" "$bb" "$T/$S" "$RG_W/bootnext"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item bootnext "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(seq 1 25); do
+    if grep -a -q "^ok: mutation B$m caught" "$L"; then rg_item bootnext.mut.B$m PASSED "$(grep -a -m1 "^ok: mutation B$m caught" "$L" | cut -c5-150)"
+    else rg_item bootnext.mut.B$m FAILED "$(grep -a -m1 "mutation B$m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/bootnext" "$T"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext" "$@"

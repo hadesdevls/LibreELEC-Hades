@@ -11,10 +11,17 @@
 #
 #   hades-bootnext status [--save]  what the firmware says: the entry this start came from, the boot order, what a
 #                                   plain restart starts, and the entry of Windows if there is one. --save writes it
-#                                   to /run/hades-bootnext as well, which Kodi reads for "Restart into Windows" in its
-#                                   power menu, and says it in the kernel log. Exit status 0 when there is an entry
-#                                   of Windows that BootNext can name.
+#                                   to /run/hades-bootnext as well, which Kodi reads for "Restart into Windows" and
+#                                   "Restart into another system" in its power menu, and says it in the kernel log.
+#                                   Exit status 0 when there is an entry of Windows that BootNext can name.
 #   hades-bootnext windows          the next start, and only that one, starts Windows.
+#   hades-bootnext other NNNN SUM   the next start, and only that one, starts the entry NNNN: one of those that status
+#                                   gives on its lines "other=NNNN|SUM|yes|NAME", and only while the firmware still has
+#                                   that entry as it was then (SUM, the sha256sum of the variable).
+#   hades-bootnext allow NNNN SUM   asks for the same with an entry of a line "other=NNNN|SUM|ask|NAME", which the seal
+#                                   does not let BootNext name: a request for the init (/storage/.hades-requests/boot),
+#                                   which at the next start asks a person at the computer, before the seal. With a yes
+#                                   it starts that system at once, and the seal lets BootNext name it from then on.
 #   hades-bootnext again            the next start, and only that one, starts this system again: for the restarts
 #                                   that the system makes itself to finish something (the first start, an update, a
 #                                   reset), which would otherwise go by the boot order: to Windows, on a PC where
@@ -23,20 +30,38 @@
 #                                   already.
 #   hades-bootnext again --keep-chosen
 #                                   the same, for "Reboot" of Kodi, but a BootNext that was set during this start (by
-#                                   "Restart into Windows", the only thing that sets one then) is the next start that
-#                                   was chosen: it is left as it is, and said ("kept=").
+#                                   "Restart into Windows" or into another system, the only things that set one then)
+#                                   is the next start that was chosen: it is left as it is, and said ("kept=").
 #
 # The entry of Windows is an active boot entry whose file is \EFI\Microsoft\Boot\bootmgfw.efi, which is the entry
 # that Windows makes for itself (an entry of the firmware for the disk of Windows, which starts
 # \EFI\Boot\bootx64.efi, is not taken: Hades never starts Windows through that file); the first of them in the boot
 # order when there are more. Only entries that are in the boot order count. What was done is on a line
 # "hades-bootnext: ..." in the kernel log. Exit status: 0 done; 1 not done, with the reason on a line "error=...".
-# HADES_EFIVARS and HADES_BOOTNEXT_STATE are for the tests: another folder of variables, another file.
+#
+# The entries of other systems (SteamOS, a Linux distribution) are the active ones that name a file on a partition,
+# as a system makes for itself when it is installed. Not among them: the entry this start came from and any other on
+# the partition of this system, which would come back here; \EFI\Microsoft, which has its own way above;
+# \EFI\Boot\boot*.efi, the file that the firmware itself makes entries for, named after the disk and not after what is
+# on it; and fwup*.efi, with which fwupd of a Linux writes a new firmware at the next start, and which is no system. Whether the partition is there is not looked at: the internal disks may be hidden from this system. Where it
+# is not, the firmware goes on with its boot order.
+#
+# status says of each whether BootNext can name it now:
+#   yes   it can: the system is not sealed, or the seal names the entry (bootnext= of the seal), as a person allowed;
+#   ask   the system is sealed and the seal does not name it: a person has to allow it first ("allow");
+#   no    neither: the variables are read-only, or it would have to be asked for and the storage is in memory (Live),
+#         where a request does not reach the next start.
+# and NAME is what people read, here, in Kodi, in the question of the init and in the settings: the name that the entry
+# has in the firmware, with its file where two have the same name, and the file alone where it has none.
+# HADES_EFIVARS, HADES_BOOTNEXT_STATE, HADES_SEAL and HADES_REQUESTS are for the tests: another folder of variables,
+# another file, another file of the seal, another folder of requests.
 
 EFIVARS=${HADES_EFIVARS:-/sys/firmware/efi/efivars}
 STATE=${HADES_BOOTNEXT_STATE:-/run/hades-bootnext}
 GLOBAL=8be4df61-93ca-11d2-aa0d-00e098032b8c
 WINDOWS='\efi\microsoft\boot\bootmgfw.efi'
+SEAL=${HADES_SEAL:-/sys/kernel/security/hades/seal}
+REQUESTS=${HADES_REQUESTS:-/storage/.hades-requests}
 KMSG=/dev/kmsg
 
 kmsg() {
@@ -51,11 +76,17 @@ bytes() {
 }
 
 # A boot entry (EFI_LOAD_OPTION after the 4 bytes of attributes of efivarfs): one line
-# "<active 0|1>|<category>|<description>|<file of its device path>", or "bad" when it is not one that holds
-# together (a length that goes past its end, a description without its end, a node of the device path shorter
-# than its header). Characters outside printable ASCII are given as "?", and "|" as "/".
+# "<active 0|1>|<category>|<description>|<file of its device path>|<partition>", or "bad" when it is not one that
+# holds together (a length that goes past its end, a description without its end, a node of the device path shorter
+# than its header). Characters outside printable ASCII are given as "?", and "|" as "/". The partition is written as
+# the PARTUUID of blkid: of a GPT its unique identifier, of an MBR its signature and the number of the partition.
 ENTRY='
 function chr(c) { return (c >= 32 && c < 127 && c != 124) ? sprintf("%c", c) : (c == 124 ? "/" : "?") }
+function hex(from, to,   k, s) {
+  s = ""
+  for (k = from; k != to; k += (to > from ? 1 : -1)) s = s sprintf("%02x", b[k])
+  return s sprintf("%02x", b[to])
+}
 {
   n = split($0, b, " ")
   if (n < 4 + 6 + 2) { print "bad"; exit }
@@ -70,7 +101,7 @@ function chr(c) { return (c >= 32 && c < 127 && c != 124) ? sprintf("%c", c) : (
   if (!ended) { print "bad"; exit }
   last = i + len - 1
   if (len < 4 || last > n) { print "bad"; exit }
-  file = ""; prev = 0
+  file = ""; part = ""; prev = 0
   while (i + 3 <= last) {
     t = b[i]; s = b[i + 1]; l = b[i + 2] + 256 * b[i + 3]
     if (l < 4 || i + l - 1 > last) { print "bad"; exit }
@@ -81,9 +112,15 @@ function chr(c) { return (c >= 32 && c < 127 && c != 124) ? sprintf("%c", c) : (
       for (j = i + 4; j + 1 <= i + l - 1; j += 2) { c = b[j] + 256 * b[j + 1]; if (c == 0) break; file = file chr(c) }
       prev = 1
     } else prev = 0
+    if (t == 4 && s == 1 && l == 42) {
+      if (b[i + 40] == 2 && b[i + 41] == 2)
+        part = hex(i + 27, i + 24) "-" hex(i + 29, i + 28) "-" hex(i + 31, i + 30) "-" hex(i + 32, i + 33) "-" hex(i + 34, i + 39)
+      else if (b[i + 40] == 1 && b[i + 41] == 1)
+        part = hex(i + 27, i + 24) "-" hex(i + 4, i + 4)
+    }
     i += l
   }
-  print (attr % 2) "|" (int(attr / 256) % 32) "|" desc "|" file
+  print (attr % 2) "|" (int(attr / 256) % 32) "|" desc "|" file "|" part
 }'
 
 entry() {
@@ -116,12 +153,118 @@ writable() {
                        END { exit !(o != "" && o !~ /,ro,/) }' /proc/mounts 2>/dev/null
 }
 
-ORDER=""; CURRENT=""; PENDING=""; NEXT=""; WIN=""; WIN_NAME=""; CURRENT_NAME=""; NEXT_NAME=""
+# the system is sealed (security/hades/seal.c)
+sealed() {
+  local s=""
+  read -r s 2>/dev/null <"$SEAL"
+  [ "$s" = sealed ]
+}
+
+# the entries that the seal lets BootNext name, as it says them: "0003,0000"
+seal_names() {
+  sed -n 's/^bootnext=\([0-9A-F,]*\)$/\1/p' "$SEAL" 2>/dev/null
+}
+
+# what is left in the storage is there at the next start: it is not in memory (Live)
+storage_stays() {
+  awk '$2 == "/storage" { t = $3 } END { exit !(t != "" && t != "tmpfs") }' /proc/mounts 2>/dev/null
+}
+
+# the partition that this system started from, as an entry names it
+own_partition() {
+  local dev
+  dev=$(awk '$2 == "/flash" { d = $1 } END { print d }' /proc/mounts 2>/dev/null)
+  [ -n "$dev" ] && blkid -o value -s PARTUUID "$dev" 2>/dev/null | tr 'A-Z' 'a-z'
+}
+
+ORDER=""; CURRENT=""; PENDING=""; NEXT=""; WIN=""; WIN_NAME=""; CURRENT_NAME=""; NEXT_NAME=""; OTHERS=""
+NL='
+'
+
+# adds the entry $1, which says $2, to FOUND, one line "NNNN|SUM|name|file" for each, when it is of another system;
+# $3 and $4 are the partitions of this system: the one that is mounted, and the one of the entry of this start
+add_other() {
+  local n=$1 e=$2 file part sum
+  file=$(field "$e" 4)
+  part=$(field "$e" 5)
+  [ -n "$file" ] && [ -n "$part" ] || return 0
+  [ "$part" != "$3" ] && [ "$part" != "$4" ] || return 0
+  case "$(lower "$file")" in
+    '\efi\microsoft\'*|'\efi\boot\boot'*|*'\fwup'*) return 0 ;;
+  esac
+  # (two entries of one file are one system)
+  case "$SEEN" in
+    *"|$part$(lower "$file")|"*) return 0 ;;
+  esac
+  sum=$(sha256sum <"$EFIVARS/Boot$n-$GLOBAL" 2>/dev/null | cut -c1-64)
+  [ ${#sum} -eq 64 ] || return 0
+  SEEN="$SEEN|$part$(lower "$file")|"
+  FOUND="$FOUND$n|$sum|$(field "$e" 3)|$file$NL"
+}
+
+# FOUND as status says it, one line "NNNN|SUM|yes, ask or no|NAME" for each. No NAME is there twice, and none is longer
+# than 110 characters: a file that says too little (its end) has the number of the entry after it as well.
+others() {
+  local can=no now=yes
+  if writable; then can=yes; fi
+  if sealed; then
+    now=ask
+    storage_stays || now=no
+  fi
+  printf '%s' "$FOUND" | awk -F'|' -v can=$can -v now=$now -v names=",$(seal_names)," '
+    {
+      n[NR] = $1; sum[NR] = $2; name = substr($3, 1, 40); file[NR] = $4
+      gsub(/^ +| +$/, "", name)
+      if (length(file[NR]) > 48) file[NR] = "..." substr(file[NR], length(file[NR]) - 44)
+      # (a name with nothing that can be read is none)
+      named[NR] = name ~ /[^? ]/
+      label[NR] = named[NR] ? name : file[NR]
+      same[label[NR]]++
+    }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (same[label[i]] > 1 && named[i]) long[i] = label[i] " (" file[i] ")"; else long[i] = label[i]
+        twice[long[i]]++
+      }
+      for (i = 1; i <= NR; i++) {
+        state = can == "no" ? "no" : (now == "yes" || index(names, "," n[i] ",") ? "yes" : now)
+        print n[i] "|" sum[i] "|" state "|" long[i] (twice[long[i]] > 1 ? " Boot" n[i] : "")
+      }
+    }'
+}
+
+# the entry $1 with the sum $2, of those of OTHERS, into STATE_OF and NAME_OF; fails when it is none of them
+pick() {
+  local n sum state name
+  STATE_OF=""; NAME_OF=""
+  [ ${#1} -eq 4 ] && [ ${#2} -eq 64 ] || return 1
+  while IFS='|' read -r n sum state name; do
+    if [ "$n" = "$1" ] && [ "$sum" = "$2" ]; then
+      STATE_OF=$state
+      NAME_OF=$name
+      return 0
+    fi
+  done <<LIST
+$OTHERS
+LIST
+  return 1
+}
+
+# leaves the request $1 for the init (hades_requests): root's only, written next to its place and renamed into it, and
+# not through a link
+leave_request() {
+  [ ! -L "$REQUESTS" ] || return 1
+  (
+    umask 077
+    mkdir -p "$REQUESTS" && rm -f "$REQUESTS/.boot.part" "$REQUESTS/boot" && [ ! -e "$REQUESTS/boot" ] &&
+      echo "$1" >"$REQUESTS/.boot.part" && mv -f "$REQUESTS/.boot.part" "$REQUESTS/boot"
+  ) 2>/dev/null
+}
 
 # reads what the firmware says into the variables above; fails when it says nothing (not a start by UEFI, or no
-# boot order)
+# boot order). "look others" fills OTHERS too.
 look() {
-  local n e
+  local n e own="" here=""
   [ -d "$EFIVARS" ] || return 1
   ORDER=$(numbers BootOrder) || return 1
   [ -n "$ORDER" ] || return 1
@@ -130,6 +273,12 @@ look() {
   PENDING=$(numbers BootNext) || PENDING=""
   case "$PENDING" in ????) ;; *) PENDING="" ;; esac
   [ -n "$CURRENT" ] && CURRENT_NAME=$(field "$(entry "$CURRENT")" 3)
+  SEEN=""
+  FOUND=""
+  if [ "$1" = others ]; then
+    own=$(own_partition)
+    [ -n "$CURRENT" ] && here=$(field "$(entry "$CURRENT")" 5)
+  fi
   for n in $ORDER; do
     e=$(entry "$n") || continue
     [ "$e" = bad ] && continue
@@ -142,12 +291,16 @@ look() {
       WIN=$n
       WIN_NAME=$(field "$e" 3)
     fi
+    if [ "$1" = others ] && [ "$(field "$e" 2)" = 0 ]; then
+      add_other "$n" "$e" "$own" "$here"
+    fi
   done
   # a BootNext that is there already is what the next start starts
   if [ -n "$PENDING" ]; then
     NEXT=$PENDING
     NEXT_NAME=$(field "$(entry "$PENDING")" 3)
   fi
+  [ -z "$FOUND" ] || OTHERS=$(others)
   return 0
 }
 
@@ -180,11 +333,12 @@ say_state() {
   echo "windows=$WIN"
   echo "windows_name=$WIN_NAME"
   if writable; then echo "writable=yes"; else echo "writable=no"; fi
+  [ -z "$OTHERS" ] || echo "$OTHERS" | sed 's/^/other=/'
 }
 
 case "$1" in
   status)
-    if ! look; then
+    if ! look others; then
       out="uefi=no"
       kmsg_line="no boot order of UEFI firmware here: 'Restart into Windows' is not offered"
       code=1
@@ -206,6 +360,10 @@ case "$1" in
       rm -f "$STATE.new"
       if echo "$out" >"$STATE.new" && mv -f "$STATE.new" "$STATE"; then
         kmsg "$kmsg_line"
+        [ -z "$OTHERS" ] ||
+          kmsg "other systems for one start:$(echo "$OTHERS" | awk -F'|' '
+            BEGIN { say["yes"] = "can be set"; say["ask"] = "asked for at the computer first"; say["no"] = "cannot be set here" }
+            { printf "%s Boot%s \"%s\" (%s)", (NR > 1 ? "," : ""), $1, $4, say[$3] }')"
       else
         rm -f "$STATE.new"
         kmsg "$kmsg_line (and $STATE could not be written)"
@@ -238,6 +396,53 @@ case "$1" in
     kmsg "the next start, and only that one, starts Windows: BootNext=$WIN \"$WIN_NAME\""
     exit 0
     ;;
+  other | allow)
+    what="another system not set for the next start"
+    [ "$1" = other ] || what="another system not asked for"
+    if ! look others; then
+      echo "error=not-uefi"
+      kmsg "$what: no boot order of UEFI firmware here"
+      exit 1
+    fi
+    if ! writable; then
+      echo "error=read-only"
+      kmsg "$what: the variables of the firmware are read-only"
+      exit 1
+    fi
+    if ! pick "$2" "$3"; then
+      echo "error=no-such-entry"
+      kmsg "$what: the entry that was named is not in the firmware as it was"
+      exit 1
+    fi
+    if [ "$1" = allow ]; then
+      if [ "$STATE_OF" != ask ]; then
+        echo "error=not-asked"
+        kmsg "$what: Boot$2 \"$NAME_OF\" needs no yes at the computer, or a request would not reach the next start"
+        exit 1
+      fi
+      if ! leave_request "allow $2 $3"; then
+        echo "error=not-written"
+        kmsg "$what: the request could not be left in $REQUESTS"
+        exit 1
+      fi
+      echo "request=$2"
+      kmsg "the next start asks at the computer whether this system may start Boot$2 \"$NAME_OF\""
+      exit 0
+    fi
+    if [ "$STATE_OF" != yes ]; then
+      echo "error=not-allowed"
+      kmsg "$what: the system is sealed, and nobody allowed Boot$2 \"$NAME_OF\" at the computer"
+      exit 1
+    fi
+    if ! set_next "$2"; then
+      echo "error=not-written"
+      kmsg "$what: the firmware did not keep BootNext=$2"
+      exit 1
+    fi
+    echo "bootnext=$2"
+    kmsg "the next start, and only that one, starts another system: BootNext=$2 \"$NAME_OF\""
+    exit 0
+    ;;
   again)
     if [ "$2" = "--keep-chosen" ] && look && [ -n "$PENDING" ] && [ "$PENDING" != "$CURRENT" ]; then
       echo "bootnext=none"
@@ -265,7 +470,7 @@ case "$1" in
     exit 0
     ;;
   *)
-    echo "usage: hades-bootnext status [--save] | windows | again [--keep-chosen]"
+    echo "usage: hades-bootnext status [--save] | windows | other NNNN SUM | allow NNNN SUM | again [--keep-chosen]"
     exit 1
     ;;
 esac
