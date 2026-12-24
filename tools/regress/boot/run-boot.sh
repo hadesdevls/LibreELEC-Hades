@@ -12,7 +12,7 @@
 # (installer-bootmenus takes older menus and gives them the words of today), so the older forms stay under test.
 # Also:
 #   notice       kodi-failed-notice (packages/mediacenter/kodi/scripts) as kodi.service runs it, with the busybox of
-#                the image (failed_notice_test.sh); a script that does nothing must fail 12 of its checks
+#                the image (failed_notice_test.sh); a script that does nothing must fail 14 of its checks
 #   themeupdate  the theme of the boot menu in an update in place (update.sh, theme_update) through the busybox of
 #                the initramfs, the menus of today and the theme of REGRESS_LE_OLD (default v1.0) as the one updated
 #                from (theme_update_test.sh), and with Secure Boot (sb_update) GRUB first, shim and MokManager only
@@ -36,7 +36,7 @@
 #                joined on every screen of the theme; a corner a row off and a line a column short must fail
 #   scripts      what boot-picture, kodi-display-notice and kodi-failed-notice ask hades-picture to draw, with a
 #                hades-picture of the test and the busybox of the image (picture_scripts_test.sh); scripts that do
-#                nothing must fail 27 of its 39 checks
+#                nothing must fail 28 of its 40 checks
 #   netwait      the wait of "Wait for network before starting Kodi": network-wait (packages/sysutils/wait-time-sync)
 #                and what clock-measure keeps for it (clock-trusted), with the busybox of the image and fakes of
 #                wait-time-sync, connmand-wait-online and logger (network_wait_test.sh); each of its 7 mutations (a
@@ -481,7 +481,7 @@ stage_notice() {
   : > "$RG_W/empty-notice"
   L=$RG_W/logs/failed-notice-empty.log
   rg_log "$L" bash "$HERE/failed_notice_test.sh" "$bb" "$RG_W/empty-notice" "$RG_W/le-notice/packages/sysutils/busybox/scripts/functions"
-  v=$(rg_fails "$L" 12 "^FAIL ")
+  v=$(rg_fails "$L" 14 "^FAIL ")
   rg_item failed-notice.empty "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 
@@ -655,7 +655,7 @@ stage_scripts() {
   : > "$E/bp"; : > "$E/dn"; : > "$E/fn"
   L=$RG_W/logs/picture-scripts-empty.log
   rg_log "$L" bash "$HERE/picture_scripts_test.sh" "$bb" "$E/bp" "$E/dn" "$E/fn" "$T/$F" "$T/$D"
-  v=$(rg_fails "$L" 27 '^FAIL ')
+  v=$(rg_fails "$L" 28 '^FAIL ')
   rg_item picture-scripts.empty "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 
@@ -811,13 +811,14 @@ stage_codecs() {
 # what sshd is told while root has the default password, and the line of the report on the network access
 stage_netaccess() {
   local bb L m v T=$RG_W/le-netaccess SP=packages/network/openssh/scripts/sshd-default-password NA=packages/sysutils/hades-diag/scripts/net-access.sh
+  local F=packages/sysutils/busybox/scripts/functions
   bb=$(busybox_of_image)
-  rg_le_tree "$T" $SP $NA
+  rg_le_tree "$T" $SP $NA $F
   if [ -z "$bb" ] || [ ! -f "$T/$SP" ] || [ ! -f "$T/$NA" ]; then
     rg_item netaccess FAILED "no busybox of the image, or no sshd-default-password or net-access.sh at $REGRESS_LE_REF"; return 1
   fi
   L=$RG_W/logs/netaccess.log
-  rg_log "$L" bash "$HERE/sshd_password_test.sh" "$bb" "$T/$SP" "$T/$NA"
+  rg_log "$L" bash "$HERE/sshd_password_test.sh" "$bb" "$T/$SP" "$T/$NA" "$T/$F"
   v=$(rg_pass "$L" '^SSHD PASSED$' '^  FAIL ')
   rg_item netaccess "$(rg_say "$v")" "$(rg_rest "$v")"
   for m in M1 M2 M3 M4 M5 M6 M7; do

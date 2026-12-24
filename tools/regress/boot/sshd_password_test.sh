@@ -11,12 +11,14 @@
 # for every share as samba-config reads it, also after an update. A root folder of files stands for the system; the
 # busybox of the image runs them.
 #
-# Usage: sshd_password_test.sh <busybox> <sshd-default-password> <net-access.sh>
+# Usage: sshd_password_test.sh <busybox> <sshd-default-password> <net-access.sh> <functions>
+# (functions: packages/sysutils/busybox/scripts, which knows the language that the person chose)
 # Then each of its mutations must fail at least one check. Exit 0 when every check passes and every mutation is caught,
 # 1 otherwise, 2 when the test could not run.
 set -u
-BBI=${1:-}; SP=${2:-}; NA=${3:-}
-[ -x "$BBI" ] && [ -f "$SP" ] && [ -f "$NA" ] || { echo "usage: $0 <busybox> <sshd-default-password> <net-access.sh>"; exit 2; }
+BBI=${1:-}; SP=${2:-}; NA=${3:-}; FU=${4:-}
+[ -x "$BBI" ] && [ -f "$SP" ] && [ -f "$NA" ] && [ -f "$FU" ] ||
+  { echo "usage: $0 <busybox> <sshd-default-password> <net-access.sh> <functions>"; exit 2; }
 T=$(mktemp -d); trap 'rm -rf -- "$T"' EXIT
 mkdir -p "$T/bb"
 for a in $($BBI --list); do ln -s "$BBI" "$T/bb/$a"; done
@@ -28,7 +30,8 @@ DEF=$(PATH="$T/bb" cryptpw -m sha512 -S defaultsalt1234 libreelec)
 OWN=$(PATH="$T/bb" cryptpw -m sha512 -S ownsalt12345678 something-else)
 OTHERSALT=$(PATH="$T/bb" cryptpw -m sha512 -S anothersalt9876 libreelec)
 sys() { # sys <hash of root now> <cmdline> [libreelec]
-  rm -rf "$R"; mkdir -p "$R/storage/.cache" "$R/usr/cache" "$R/proc"
+  rm -rf "$R"; mkdir -p "$R/storage/.cache" "$R/usr/cache" "$R/proc" "$R/usr/lib/libreelec"
+  sed -e "s#/storage/#$R/storage/#g" -e "s#/flash/#$R/flash/#g" "$FU" > "$R/usr/lib/libreelec/functions"
   echo "root:$DEF:19000:0:99999:7:::" > "$R/usr/cache/shadow"
   echo "root:$1:19000:0:99999:7:::" > "$R/storage/.cache/shadow"
   echo "$2" > "$R/proc/cmdline"
@@ -46,10 +49,18 @@ cases() {
   check "1a the settings for sshd, the banner by its path on the system" $?
   grep -q 'password logins are off while root has the default password' "$C/default-password-banner.txt" &&
     grep -q 'Settings > LibreELEC > Services > SSH > SSH Password' "$C/default-password-banner.txt" &&
-    grep -q 'Ajustes > LibreELEC > Servicios > SSH > Contraseña SSH' "$C/default-password-banner.txt" &&
-    ! grep -q 'libreelec$\|libreelec ' "$C/default-password-banner.txt"
-  check "1b the banner: why, and where, in English and Spanish; never the password itself" $?
+    [ "$(wc -l < "$C/default-password-banner.txt")" = 2 ] && ! grep -q 'libreelec$\|libreelec ' "$C/default-password-banner.txt"
+  check "1b the banner: why, and where, in English and nothing else; never the password itself" $?
   run "$s" check; [ $RC = 0 ]; check "1c check: the default password" $?
+  mkdir -p "$R/storage/.kodi/userdata"
+  echo '<setting id="locale.language">resource.language.es_mx</setting>' > "$R/storage/.kodi/userdata/guisettings.xml"; run "$s"
+  grep -q 'el acceso con contraseña está desactivado' "$C/default-password-banner.txt" &&
+    grep -q 'Ajustes > LibreELEC > Servicios > SSH > Contraseña SSH' "$C/default-password-banner.txt" &&
+    [ "$(wc -l < "$C/default-password-banner.txt")" = 2 ]
+  check "1d the banner in Spanish, and nothing else, where Spanish was chosen" $?
+  rm -rf "$R/storage/.kodi" "$R/usr/lib/libreelec"; run "$s"
+  [ $RC = 0 ] && grep -q '^LibreELEC Hades: password logins are off' "$C/default-password-banner.txt" && grep -qx 'PasswordAuthentication no' "$C/50-default-password.conf"
+  check "1e no functions to ask: in English, and password logins stay refused" $?
   echo "2. the default password set again, with another salt: the same"
   sys "$OTHERSALT" "quiet"; run "$s"; grep -qx 'PasswordAuthentication no' "$C/50-default-password.conf"; check "2 another salt" $?
   echo "3. a password of its own: password logins, no banner (and the ones of before gone)"

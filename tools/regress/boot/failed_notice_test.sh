@@ -8,7 +8,7 @@
 #
 # Usage: failed_notice_test.sh <busybox> <kodi-failed-notice> <functions>
 # (functions: packages/sysutils/busybox/scripts)
-# With a script that does nothing, 12 checks fail; with one that does not look for the drive, 5. Exit 0 when every check passes, 1 when one fails, 2 when the test
+# With a script that does nothing, 14 checks fail; with one that does not look for the drive, 6. Exit 0 when every check passes, 1 when one fails, 2 when the test
 # could not run.
 set -u
 BBI=${1:-}; S=${2:-}; F=${3:-}
@@ -47,6 +47,12 @@ drive /flash/SYSTEM running; mounts 8:1 8:2
 ok=0; bad=0
 check() { if [ "$2" = "$3" ]; then ok=$((ok + 1)); echo "ok   $1"; else bad=$((bad + 1)); echo "FAIL $1"; echo "     got:  $2"; echo "     want: $3"; fi; }
 at() { echo "$1.42 9.00" > "$T/uptime"; }
+# somebody chose the language $1 in Kodi's settings
+language() {
+  mkdir -p "$T/storage/.kodi/userdata"
+  printf '<settings version="2">\n    <setting id="locale.language">resource.language.%s</setting>\n</settings>\n' "$1" \
+    > "$T/storage/.kodi/userdata/guisettings.xml"
+}
 run() { env -i PATH="$PWD/bb" "$@" "$T/bb/sh" "$T/s.sh" "${ARG}" >> "$T/out" 2>&1; }
 start() { at "$1"; ARG=start run; }
 stop() { at "$1"; ARG=stop run SERVICE_RESULT="$2" EXIT_CODE=exited EXIT_STATUS="$3"; }
@@ -57,9 +63,9 @@ start 16; stop 20 exit-code 255
 check "two quick failures: no notice yet" "$(shown)" no
 start 22; stop 26 exit-code 255
 check "the third quick failure in a row: the notice is on the console" "$(shown)" yes
-check "in English and in Spanish, with the count and the version" \
-  "$(grep -c "(Kodi) is taking long to start: it stopped 3 times in a row" "$T/tty1")/$(grep -c "(Kodi) tarda en arrancar: se ha detenido 3 veces seguidas" "$T/tty1")/$(grep -c "LibreELEC (Hades 1.0): devel-test" "$T/tty1")" "1/1/1"
-check "with the diagnostics off it says how to turn them on" "$(grep -c "rename" "$T/tty1")/$(grep -c "DIAG-OFF.TXT a DIAG-ON.TXT" "$T/tty1")" "1/1"
+check "in English and nothing else where no language was chosen, with the count and the version" \
+  "$(grep -c "(Kodi) is taking long to start: it stopped 3 times in a row" "$T/tty1")/$(grep -c "(Kodi) tarda en arrancar: se ha detenido 3 veces seguidas" "$T/tty1")/$(grep -c "LibreELEC (Hades 1.0): devel-test" "$T/tty1")" "1/0/1"
+check "with the diagnostics off it says how to turn them on" "$(grep -c "rename" "$T/tty1")/$(grep -c "DIAG-OFF.TXT a DIAG-ON.TXT" "$T/tty1")" "1/0"
 check "no middle dot and no long dash in the notice" "$(grep -c "·\|—\|–" "$T/tty1")" 0
 check "the journal says what happened" "$(grep -c "the notice is on the console" "$T/out")/$(grep -c "3 time(s) in a row" "$T/out")" "1/1"
 : > "$T/tty1"; : > "$T/flash/DIAG-ON.TXT"
@@ -87,7 +93,7 @@ check "with the drive there, Kodi is left to systemd" "$(ls "$T/systemctl.log" 2
 gone() { printf '%s/%s/%s/%s' "$(grep -c "runs from (SanDisk 3.2Gen1) stopped answering" "$T/tty1" 2>/dev/null)" \
   "$(grep -c "Hades (SanDisk 3.2Gen1) ha dejado de responder" "$T/tty1" 2>/dev/null)" "$(cat "$T/systemctl.log" 2>/dev/null)" "$(cat "$T/run/kodi-failed-notice.shown" 2>/dev/null)"; }
 fresh() { rm -rf "$T/run/"* "$T/systemctl.log"; : > "$T/tty1"; }
-yes="1/1/systemctl --no-block stop kodi.service/text"
+yes="1/0/systemctl --no-block stop kodi.service/text"
 fresh; start 1000; rm "$T/sys/8:1" "$T/sys/8:2" "$T/sys/7:0"; stop 5000 signal 6
 check "the drive is gone, after a long session: said at once, by its name, and Kodi is not started again" "$(gone)" "$yes"
 fresh; drive /flash/SYSTEM running; start 1000; rm "$T/sys/8:1" "$T/sys/8:2"; stop 1003 success 0
@@ -101,7 +107,12 @@ check "a system of the network has no drive to miss" "$(gone)" "0/0//"
 fresh; drive /flash/SYSTEM running; mounts 8:1 0:42; start 1000; rm "$T/sys/8:1"; stop 1100 signal 7
 check "a storage in memory, the system on the drive that left: said" "$(gone)" "$yes"
 fresh; drive /flash/SYSTEM running; mounts 8:1 8:2; rm "$T/dev/sda/device/model"; start 1000; rm "$T/sys/8:2"; stop 1100 signal 7
-check "a drive without a name: said without it" "$(grep -c "runs from stopped answering" "$T/tty1")/$(grep -c "Hades ha dejado de responder" "$T/tty1")" "1/1"
+check "a drive without a name: said without it" "$(grep -c "runs from stopped answering" "$T/tty1")/$(grep -c "Hades ha dejado de responder" "$T/tty1")" "1/0"
+fresh; drive /flash/SYSTEM running; language es_es; start 1000; rm -r "$T/sys/8:1" "$T/sys/8:2" "$T/storage"; stop 1100 signal 7
+check "Spanish was chosen: in Spanish alone, and the language is not read from the drive that left" "$(gone)" "0/1/systemctl --no-block stop kodi.service/text"
+fresh; drive /flash/SYSTEM running; rm -f "$T/flash/"*; language es_ar; start 2000; stop 2002 exit-code 1; start 2004; stop 2006 exit-code 1; start 2008; stop 2010 exit-code 1
+check "that it does not start, in Spanish alone where it was chosen" \
+  "$(grep -c "is taking long to start" "$T/tty1")/$(grep -c "tarda en arrancar: se ha detenido 3 veces seguidas" "$T/tty1")/$(grep -c "rename" "$T/tty1")/$(grep -c "^    cambia el nombre de DIAG-OFF.TXT a DIAG-ON.TXT" "$T/tty1")" "0/1/0/1"
 check "no middle dot and no long dash in it" "$(grep -c "·\|—\|–" "$T/tty1")" 0
 echo "failed-notice: $ok checks passed, $bad failed"
 [ $bad = 0 ]

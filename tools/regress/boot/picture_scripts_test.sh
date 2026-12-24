@@ -13,7 +13,7 @@
 # (functions: packages/sysutils/busybox/scripts, which makes the lines of a screen; switch.sh: packages/sysutils/hades-diag/
 # scripts, the switch of the diagnostics.) What the screens say is asked of what they are drawn from, the lines that the
 # scripts hand to hades-picture; screens_test.py draws them.
-# With scripts that do nothing, 27 of its 39 checks fail. Exit 0 when every check passes, 1 when one fails, 2 when the test
+# With scripts that do nothing, 28 of its 40 checks fail. Exit 0 when every check passes, 1 when one fails, 2 when the test
 # could not run.
 set -u
 BBI=${1:-}; BP=${2:-}; DN=${3:-}; FN=${4:-}; FU=${5:-}; SW=${6:-}
@@ -126,21 +126,20 @@ check "boot: no frame buffer of a graphics driver: nothing drawn, said" "$(calls
 # --- kodi-display-notice
 system 1; ARG= run dn
 check "notice: one display: nothing drawn" "$(calls)" ""
-rule="layout card|lang en_gb|splash /usr/share/splash/splash fit|card tv plain|lang en_gb|cardtitle 34755|cardline 34756|"
-rule2="${rule}lang es_es|cardsubtitle 34755|cardline 34756|"
+rule="layout card|lang en_gb|splash /usr/share/splash/splash fit|card tv plain|cardtitle 34755|cardline 34756|"
 system 2; ARG= run dn
-check "notice: two displays, not sure which one Kodi takes: the same card on each, over the picture of the start, that names none" "$(calls)/$(scene)" "show scene kodi|/$rule2"
+check "notice: two displays, not sure which one Kodi takes: the same card on each, over the picture of the start, that names none, in English where no language was chosen" "$(calls)/$(scene)" "show scene kodi|/$rule"
 check "notice: held on the displays: nothing to clear from the frame buffer, and no text" "$([ -f "$T/run/kodi-display-notice.drawn" ] && echo drawn)/$([ -s "$T/tty1" ] && echo text)" "/"
 system 2; language es_mx; ARG= run dn
-check "notice: a language was chosen: only that one" "$(scene)" "$(echo "$rule" | sed 's/lang en_gb|cardtitle/lang es_mx|cardtitle/')"
+check "notice: a language was chosen: in that one" "$(scene)" "$(echo "$rule" | sed 's/lang en_gb/lang es_mx/')"
 system 2; language es_es; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; ARG= run dn
-check "notice: the display that Kodi takes is known: that one says so, and the others name it" "$(calls)/$(scene)" "show scene kodi|/layout plain|lang en_gb|lang es_es|title 34753|line 34754 LG TV SSCR2|on card0-HDMI-A-2|layout card|splash /usr/share/splash/splash fit|card tv on|lang es_es|cardtitle 34752|"
+check "notice: the display that Kodi takes is known: that one says so, and the others name it" "$(calls)/$(scene)" "show scene kodi|/layout plain|lang es_es|title 34753|line 34754 LG TV SSCR2|on card0-HDMI-A-2|layout card|splash /usr/share/splash/splash fit|card tv on|cardtitle 34752|"
 system 2; language es_es; printf 'card0-HDMI-A-2\t\n' > "$T/answer-which"; ARG= run dn
-check "notice: it has no name: the others say that LibreELEC Hades shows on one" "$(scene | cut -d'|' -f4,5)" "title 34753|line 34755"
+check "notice: it has no name: the others say that LibreELEC Hades shows on one" "$(scene | cut -d'|' -f3,4)" "title 34753|line 34755"
 system 2; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; ARG= run dn
-check "notice: in both languages where none was chosen" "$(scene)" "layout plain|lang en_gb|lang en_gb|title 34753|line 34754 LG TV SSCR2|lang es_es|subtitle 34753|line 34754 LG TV SSCR2|on card0-HDMI-A-2|layout card|splash /usr/share/splash/splash fit|card tv on|lang en_gb|cardtitle 34752|lang es_es|cardsubtitle 34752|"
+check "notice: the same in English, and in nothing else, where none was chosen" "$(scene)" "layout plain|lang en_gb|title 34753|line 34754 LG TV SSCR2|on card0-HDMI-A-2|layout card|splash /usr/share/splash/splash fit|card tv on|cardtitle 34752|"
 system 2; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; echo "no a driver refused" > "$T/answer-show"; ARG= run dn
-check "notice: one picture for all of them: the card that names none, also where the display is known" "$(calls)/$(scene)" "show scene kodi|fb scene|/$rule2"
+check "notice: one picture for all of them: the card that names none, also where the display is known" "$(calls)/$(scene)" "show scene kodi|fb scene|/$rule"
 system 2; echo "ok fb 2 display(s) of 1920x1080" > "$T/answer-show"; ARG= run dn
 check "notice: drawn into the frame buffer: cleared from it later" "$(calls)/$([ -f "$T/run/kodi-display-notice.drawn" ] && echo drawn)" "show scene kodi|/drawn"
 ARG=clear run dn
@@ -148,7 +147,10 @@ check "notice: clear lets go of a picture held and makes the frame buffer black"
 system 3; echo "no a driver refused" > "$T/answer-show"; ARG= run dn
 check "notice: not on each display: into the frame buffer" "$(calls)/$([ -f "$T/run/kodi-display-notice.drawn" ] && echo drawn)" "show scene kodi|fb scene|/drawn"
 system 2; echo "no a driver refused" > "$T/answer-show"; echo "no no fb0" > "$T/answer-fb"; ARG= run dn
-check "notice: no picture at all: the text, in English and Spanish" "$(grep -c 'shows on one display' "$T/tty1" 2>/dev/null)/$(grep -c 'una sola pantalla' "$T/tty1" 2>/dev/null)" "1/1"
+text() { echo "$(grep -c "$1" "$T/tty1" 2>/dev/null)/$(grep -c "$2" "$T/tty1" 2>/dev/null)"; }
+check "notice: no picture at all: the text, in English" "$(text 'shows on one display' 'una sola pantalla')" "1/0"
+system 2; language es_mx; echo "no a driver refused" > "$T/answer-show"; echo "no no fb0" > "$T/answer-fb"; ARG= run dn
+check "notice: the text in Spanish where it was chosen" "$(text 'shows on one display' 'una sola pantalla')" "0/1"
 system 2; echo kms > "$T/run/kodi-failed-notice.shown"; ARG= run dn; ARG=clear run dn
 check "notice: the notice that Kodi could not start stays, also at clear" "$(calls)" ""
 
@@ -158,9 +160,9 @@ fstart 10; fstop 14 exit-code; fstart 16; fstop 20 exit-code
 check "failed: two quick failures: nothing drawn" "$(calls)" ""
 fstart 22; fstop 26 exit-code
 version="cardline =LibreELEC (Hades 1.1): devel-test|"
-begin="layout side|lang en_gb|lang en_gb|title 34757|line 34758|lang es_es|subtitle 34757|line 34758|card again plain|lang en_gb|cardtitle 34759|cardline 34760|lang es_es|cardsubtitle 34759|cardline 34760|"
-saved="card report plain|lang en_gb|cardtitle 34761|cardline 34762|lang es_es|cardsubtitle 34761|cardline 34762|"
-help="card - plain|code|lang en_gb|cardtitle 34744|cardline 34745|lang es_es|cardsubtitle 34744|cardline 34745|$version"
+begin="layout side|lang en_gb|title 34757|line 34758|card again plain|cardtitle 34759|cardline 34760|"
+saved="card report plain|cardtitle 34761|cardline 34762|"
+help="card - plain|code|cardtitle 34744|cardline 34745|$version"
 diag() { ls "$T/flash" | tr '\n' ' '; [ ! -f "$T/storage/.cache/hades-diag/on-by-itself" ] || echo "by itself"; }
 check "failed: the third: the notice, held on the displays, with the version and the help" "$(calls)/$(cat "$T/run/kodi-failed-notice.shown" 2>/dev/null)/$([ -s "$T/tty1" ] && echo text)/$(scene)" "show scene kodi|/kms//$begin$help"
 check "failed: the diagnostics are for a person to turn on where DIAG-OFF.TXT was deleted" "$(diag)/$(grep -c 'the diagnostics stay off' "$T/out")" "/1"
@@ -177,7 +179,7 @@ fstart 10; fstop 14 exit-code; fstart 16; fstop 20 exit-code
 check "diagnostics: off until the third failure" "$(diag)" "DIAG-OFF.TXT "
 fstart 22; fstop 26 exit-code
 check "diagnostics: on by themselves at the third one, and they save this start" "$(diag)/$(calls)" "DIAG-ON.TXT by itself/systemctl --no-block start hades-diag.service|show scene kodi|"
-check "diagnostics: the notice says so, in the language that was chosen alone" "$(scene)" "layout side|lang en_gb|lang pt_br|title 34757|line 34758|card again plain|lang pt_br|cardtitle 34759|cardline 34760|card report plain|lang pt_br|cardtitle 34761|cardline 34762|card - plain|code|lang pt_br|cardtitle 34744|cardline 34745|$version"
+check "diagnostics: the notice says so, in the language that was chosen" "$(scene)" "layout side|lang pt_br|title 34757|line 34758|card again plain|cardtitle 34759|cardline 34760|card report plain|cardtitle 34761|cardline 34762|card - plain|code|cardtitle 34744|cardline 34745|$version"
 fstart 28; fstop 31 exit-code
 check "diagnostics: once in a start" "$(diag)/$(calls)" "DIAG-ON.TXT by itself/systemctl --no-block start hades-diag.service|show scene kodi|show scene kodi|"
 fstart 33; fstop 60 success
