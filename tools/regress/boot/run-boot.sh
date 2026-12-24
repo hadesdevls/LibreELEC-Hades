@@ -656,9 +656,9 @@ check_connman_pages() {
   local S=$1 L v check
   L=$RG_W/logs/connman-pages.log
   rg_log "$L" timeout 30 python3 -IB "$HERE/connman_pages_test.py" "$S/src"
-  v=$(rg_pass "$L" '^Ran 31 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
+  v=$(rg_pass "$L" '^Ran 34 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
   if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] ||
-     [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 31 ] || [ "$(grep -c '^Ran ' "$L")" != 1 ]; then
+     [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 34 ] || [ "$(grep -c '^Ran ' "$L")" != 1 ]; then
     v="FAILED incomplete ConnMan page checks"
   fi
   for check in close_and_shutdown fast_unchanged_list focus_after_switch hidden_change keep_focus keep_selection \
@@ -667,7 +667,8 @@ check_connman_pages() {
                refresh_recovers_after_control_error translation_after_switch updates_position visible_list \
                network_control_overlap network_signal_during_query service_and_property_selection \
                service_query_updates system_during_network_insert window_replaced wizard \
-               ipv4_address_and_method ipv4_method_only ipv4_page_change ipv4_during_insert ipv4_interleaved_changes; do
+               ipv4_address_and_method ipv4_method_only ipv4_page_change ipv4_during_insert ipv4_interleaved_changes \
+               adapter_connected_and_removed adapter_during_query adapter_other_pages; do
     if ! grep -q "^test_$check (.*) \.\.\. ok$" "$L"; then
       v="FAILED missing ConnMan check $check"
     fi
@@ -716,6 +717,15 @@ check_connman_pages() {
     fi
   else
     rg_item connman-pages.without-9906 FAILED "the patch does not reverse"
+  fi
+  if addon_without "$S/src" 9908 "$S/without"; then
+    if grep -rqE 'TechnologyAdded|TechnologyRemoved|on_technologies_changed' "$S/without/resources/lib"; then
+      rg_item connman-pages.without-9908 FAILED "the page still hears of adapters"
+    else
+      rg_item connman-pages.without-9908 PASSED "the page does not hear of an adapter connected or removed"
+    fi
+  else
+    rg_item connman-pages.without-9908 FAILED "the patch does not reverse"
   fi
 }
 

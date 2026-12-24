@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:50:55 +0000
+Subject: [PATCH] connman: show a network adapter as soon as it is connected
+
+Settings > Network was built from the technologies that ConnMan had when
+the page was opened, and nothing told it of a new one. A Wi-Fi adapter
+connected to USB with the page open appeared only after leaving the page
+and coming back, and one that was removed stayed.
+
+Listen to TechnologyAdded and TechnologyRemoved and load the page again
+when it is the one on the screen. A query under way is replaced, since
+its reply may be from before the adapter was there.
+---
+ resources/lib/dbus_connman.py    | 20 ++++++++++++++++++++
+ resources/lib/modules/connman.py |  7 +++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/resources/lib/dbus_connman.py b/resources/lib/dbus_connman.py
+index ef8cd4f..73915e2 100644
+--- a/resources/lib/dbus_connman.py
++++ b/resources/lib/dbus_connman.py
+@@ -107,6 +107,18 @@ class Listener(object):
+             func=self._on_services_changed,
+             path='/',
+             name='ServicesChanged')
++        dbus_utils.BUS.listen_signal(
++            interface=INTERFACE_MANAGER,
++            fallback=True,
++            func=self._on_technology_added,
++            path='/',
++            name='TechnologyAdded')
++        dbus_utils.BUS.listen_signal(
++            interface=INTERFACE_MANAGER,
++            fallback=True,
++            func=self._on_technology_removed,
++            path='/',
++            name='TechnologyRemoved')
+         dbus_utils.BUS.listen_signal(
+             interface=INTERFACE_SERVICE,
+             fallback=True,
+@@ -131,6 +143,14 @@ class Listener(object):
+         removed = dbus_utils.convert_from_dbussy(removed)
+         await self.on_services_changed(services, removed)
+ 
++    @ravel.signal(name='TechnologyAdded', in_signature='oa{sv}', arg_keys=('path', 'properties'))
++    async def _on_technology_added(self, path, properties):
++        await self.on_technologies_changed()
++
++    @ravel.signal(name='TechnologyRemoved', in_signature='o', arg_keys=('path',))
++    async def _on_technology_removed(self, path):
++        await self.on_technologies_changed()
++
+     @ravel.signal(name='PropertyChanged', in_signature='sv', arg_keys=('name', 'value'), path_keyword='path')
+     async def _on_technology_changed(self, name, value, path):
+         value = dbus_utils.convert_from_dbussy(value)
+diff --git a/resources/lib/modules/connman.py b/resources/lib/modules/connman.py
+index 7d87449..b7542a2 100644
+--- a/resources/lib/modules/connman.py
++++ b/resources/lib/modules/connman.py
+@@ -1431,6 +1431,13 @@ class Listener(dbus_connman.Listener):
+                     properties[name] = value
+         window.build_menu(self.parent.struct, page=page)
+ 
++    @log.log_function()
++    async def on_technologies_changed(self):
++        # An adapter was connected or removed. A query under way may have been
++        # answered before it. Ask again, and the newest reply is the one shown.
++        if self.parent.current_page(getattr(oe, 'winOeMain', None), 'menu_loader') is not None:
++            self.parent.menu_loader()
++
+     @log.log_function()
+     async def on_services_changed(self, services, removed):
+         if self.parent.current_page(getattr(oe, 'winOeMain', None)) is not None:

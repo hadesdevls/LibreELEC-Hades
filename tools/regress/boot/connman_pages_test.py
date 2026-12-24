@@ -117,6 +117,50 @@ class ConnectionPages(unittest.TestCase):
         self.rows.addItem.assert_not_called()
         self.window.setFocusId.assert_not_called()
 
+    def adapter(self):
+        asyncio.run(self.listener.on_technologies_changed())
+
+    def groups(self):
+        return [path for path in (bus.PATH_TECH_WIFI, bus.PATH_TECH_ETHERNET)
+                if 'hidden' not in self.network.struct[path]]
+
+    def test_adapter_connected_and_removed(self):
+        wifi, wired = (bus.PATH_TECH_WIFI, {'Powered': 0}), (bus.PATH_TECH_ETHERNET, {'Powered': 1})
+        bus.manager_get_technologies.return_value = [wired]
+        self.show(2)
+        self.assertEqual(self.groups(), [bus.PATH_TECH_ETHERNET])
+        bus.manager_get_technologies.return_value = [wired, wifi]
+        self.adapter()
+        self.assertEqual(self.groups(), [bus.PATH_TECH_WIFI, bus.PATH_TECH_ETHERNET])
+        self.assertEqual(self.window.build_menu.call_count, 2)
+        bus.manager_get_technologies.return_value = [wired]
+        self.adapter()
+        self.assertEqual(self.groups(), [bus.PATH_TECH_ETHERNET])
+        self.assertEqual(self.window.build_menu.call_count, 3)
+
+    def test_adapter_during_query(self):
+        # The first reply was made before the adapter was there.
+        wifi = (bus.PATH_TECH_WIFI, {'Powered': 0})
+
+        def pending():
+            bus.manager_get_technologies.side_effect = None
+            bus.manager_get_technologies.return_value = [wifi]
+            self.adapter()
+            return []
+
+        bus.manager_get_technologies.side_effect = pending
+        self.show(2)
+        self.assertEqual(self.groups(), [bus.PATH_TECH_WIFI], 'the older reply hid the adapter')
+        self.window.build_menu.assert_called_once()
+
+    def test_adapter_other_pages(self):
+        for page in (0, 1, 3, 4):
+            self.show(page)
+            self.adapter()
+        bus.manager_get_technologies.assert_not_called()
+        self.window.build_menu.assert_not_called()
+        self.window.setFocusId.assert_not_called()
+
     def test_updates_position(self):
         self.show(1)
         self.technology()
