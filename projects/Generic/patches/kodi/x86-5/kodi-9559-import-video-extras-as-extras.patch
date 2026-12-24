@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 8 Oct 2026 00:23:55 +0100
+Subject: [PATCH] [Video] Import video extras as extras.
+
+An export writes each extra of a movie as a <movie> marked as an extra
+by <videoassettype>, after the movie itself, but an import ignored the
+mark. From a disc's nfo every later <movie> was added as a version, and
+from a single file export an extra became a version of its movie, or a
+movie of its own where the movie had no versions.
+
+Add an entry marked as an extra as an extra of its movie. Its type is
+also looked up, and if need be made, as a type of extra, so that it
+cannot be stored with a version's type of the same name, which hides it.
+An extra's type made that way is not offered as one to choose, as with
+those the scanner makes up.
+
+A movie added from an export's full nfo takes its extras from its nfos
+alone for the rest of that scan, so its discs are not read for the
+extras they name, which the export did not hold. One disc's extras were
+otherwise added beside those another disc's nfo restored. A later scan
+adds what has been added since as usual.
+
+The extras an nfo records are restored even with video extras ignored,
+as the nfo is the record of the library, and the setting's help text
+says so.
+
+A single file export holds the movie's art, not an extra's own, so an
+extra imported from it no longer takes the movie's. It gets what a scan
+would give it: the art of its file, and none for a disc's playlist.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ad55d0944d5ab742663cd5d3641bf8f46be464a4)
+
+Hades: a movie marked as the default is still not taken as a version of
+the one before, nor two entries of a stack placed on one file.
+---
+ .../resources/strings.po                      |  2 +-
+ xbmc/video/VideoDatabase.cpp                  | 47 ++++++++++-----
+ xbmc/video/VideoDatabase.h                    |  4 +-
+ xbmc/video/VideoInfoScanner.cpp               | 21 +++++--
+ xbmc/video/VideoInfoScannerExtras.cpp         | 13 ++++-
+ xbmc/video/VideoInfoScannerExtras.h           | 11 ++++
+ xbmc/video/test/TestVideoDatabase.cpp         | 58 +++++++++++++++++++
+ 7 files changed, 135 insertions(+), 21 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index b15bd181d86e305a493edea75d9b8234206ac445..38a09c132d0489bc86ae7175a878e0373b2cac5c 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25842,7 +25842,7 @@ msgstr ""
+ #. Help for ignore video extras settting
+ #: system/settings/settings.xml
+ msgctxt "#40205"
+-msgid "Select scanner action for video extras, in an \"extras\" folder or named by a Blu-ray disc.[CR][Enabled] Leave video extras out of the library.[CR][Disabled] Add video extras to library for associated video."
++msgid "Select scanner action for video extras, in an \"extras\" folder or named by a Blu-ray disc.[CR][Enabled] Leave video extras out of the library, other than those a movie's nfo records.[CR][Disabled] Add video extras to library for associated video."
+ msgstr ""
+ 
+ #empty strings from id 40206 to 40208 freed in v22
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index e1a8b6c0f5ec7be81e9147a28507a6891e5de6f4..74ed2e007ae87a08b3336c7afe879b9ec8332e94 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -1443,7 +1443,7 @@ int CVideoDatabase::AddNewMovie(CVideoInfoTag& details)
+ 
+     // Need to look up asset title in current table as, if importing, it may have a different id (primary key)
+     const std::string assetTitle{details.GetAssetInfo().GetTitle()};
+-    const int assetId{AddOrValidateVideoVersionType(assetTitle)};
++    const int assetId{AddOrValidateVideoVersionType(assetTitle, VideoAssetType::VERSION)};
+ 
+     m_pDS->exec(
+         PrepareSQL("INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) "
+@@ -12641,9 +12641,24 @@ void CVideoDatabase::ImportFromXML(const std::string &path)
+             item.AppendArt(setArt, "set");
+           }
+         }
+-        // The export writes a movie's versions straight after it. A movie's own entry is marked as
+-        // its default, so another movie of the same title after it is not taken as one.
+-        if (lastTitle == currentTitle && !info.IsDefaultVideoVersion() && item.HasVideoVersions())
++        // The export writes a movie's versions and extras straight after it. A movie's own entry is
++        // marked as its default, so another movie of the same title after it is not taken as one.
++        const bool isExtra{info.GetAssetInfo().GetType() == VideoAssetType::EXTRA};
++
++        // The art exported is the movie's, not an extra's own, so an extra gets what a scan would
++        // give it instead: art of its file's own, and none for a disc's playlist
++        if (isExtra)
++        {
++          item.ClearArt();
++          if (!URIUtils::IsBlurayPath(item.GetPath()))
++          {
++            CFileItem fileItem(item.GetPath(), false);
++            scanner.GetArtwork(&fileItem, ContentType::MOVIES, true, true, "", useRemoteArt);
++            item.SetArt(fileItem.GetArt());
++          }
++        }
++        if (lastTitle == currentTitle &&
++            ((item.HasVideoVersions() && !info.IsDefaultVideoVersion()) || isExtra))
+         {
+           item.GetVideoInfoTag()->m_iDbId = lastMovieId;
+           scanner.AddVideo(&item, nullptr, useFolders, true, nullptr, true,
+@@ -12673,7 +12688,7 @@ void CVideoDatabase::ImportFromXML(const std::string &path)
+           if (!times.empty() && times.size() == paths.size())
+             SetStackTimes(info.m_strFileNameAndPath, times);
+         }
+-        if (item.HasVideoVersions())
++        if (item.HasVideoVersions() && !isExtra)
+         {
+           // Set default version
+           const CVideoInfoTag* tag{item.GetVideoInfoTag()};
+@@ -13625,17 +13640,21 @@ void CVideoDatabase::MakeVideoExtraTypes()
+   }
+ }
+ 
+-int CVideoDatabase::AddOrValidateVideoVersionType(const std::string& typeVideoVersion)
++int CVideoDatabase::AddOrValidateVideoVersionType(const std::string& typeVideoVersion,
++                                                  VideoAssetType itemType)
+ {
+   int assetId{-1};
+   if (!typeVideoVersion.empty())
+   {
+-    assetId = GetVideoVersionByTitle(typeVideoVersion);
++    assetId = GetVideoVersionByTitle(typeVideoVersion, itemType);
+ 
+-    // Needs adding - eg. importing from nfo
++    // Needs adding - eg. importing from nfo. An extra's name is most often one the scanner made up,
++    // so it is not offered as a type to choose, as when the scanner adds it.
+     if (assetId < 0)
+-      assetId =
+-          AddVideoVersionType(typeVideoVersion, VideoAssetTypeOwner::USER, VideoAssetType::VERSION);
++      assetId = AddVideoVersionType(typeVideoVersion,
++                                    itemType == VideoAssetType::EXTRA ? VideoAssetTypeOwner::AUTO
++                                                                      : VideoAssetTypeOwner::USER,
++                                    itemType);
+   }
+ 
+   return assetId;
+@@ -14390,13 +14409,15 @@ std::string CVideoDatabase::GetVideoVersionById(int id)
+   return GetSingleValue(PrepareSQL("SELECT name FROM videoversiontype WHERE id=%i", id), *m_pDS2);
+ }
+ 
+-int CVideoDatabase::GetVideoVersionByTitle(const std::string& title) const
++int CVideoDatabase::GetVideoVersionByTitle(const std::string& title, VideoAssetType itemType) const
+ {
+   if (!m_pDS2)
+     return {};
+ 
+-  const std::string id{GetSingleValue(
+-      PrepareSQL("SELECT id FROM videoversiontype WHERE name='%s'", title.c_str()), *m_pDS2)};
++  const std::string id{
++      GetSingleValue(PrepareSQL("SELECT id FROM videoversiontype WHERE name='%s' AND itemType=%i",
++                                title.c_str(), itemType),
++                     *m_pDS2)};
+ 
+   return id.empty() ? -1 : std::stoi(id);
+ }
+diff --git a/xbmc/video/VideoDatabase.h b/xbmc/video/VideoDatabase.h
+index a0e2dc28d36b23dbfc926b77cfd0c1d046f922e7..ab27454d1ea5438c3ee0104c9b793c2522388662 100644
+--- a/xbmc/video/VideoDatabase.h
++++ b/xbmc/video/VideoDatabase.h
+@@ -1058,7 +1058,7 @@ public:
+ 
+   std::string GetVideoItemTitle(VideoDbContentType itemType, int dbId);
+   std::string GetVideoVersionById(int id);
+-  int GetVideoVersionByTitle(const std::string& title) const;
++  int GetVideoVersionByTitle(const std::string& title, VideoAssetType itemType) const;
+   void GetVideoVersions(VideoDbContentType itemType,
+                         int dbId,
+                         CFileItemList& items,
+@@ -1098,7 +1098,7 @@ public:
+ 
+   bool SetDefaultVideoVersion(VideoDbContentType itemType, int dbId, int idFile);
+   void SetVideoVersion(int idFile, int idVideoVersion);
+-  int AddOrValidateVideoVersionType(const std::string& typeVideoVersion);
++  int AddOrValidateVideoVersionType(const std::string& typeVideoVersion, VideoAssetType itemType);
+   int AddVideoVersionType(const std::string& typeVideoVersion,
+                           VideoAssetTypeOwner owner,
+                           VideoAssetType assetType);
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 269b7ced2693e18cd03e423320ed28229217514b..7ce974480ec0401defed206331b7332f05418512 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -1745,6 +1745,10 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       // The entries after the first are placed from the stack the scan found
+       const std::string stackPath{URIUtils::IsStack(item.GetDynPath()) ? item.GetDynPath()
+                                                                        : std::string{}};
++      // Only an export's nfo adding the movie is the record of its extras
++      const bool restoring{item.GetVideoInfoTag()->GetAssetInfo().GetType() !=
++                               VideoAssetType::UNKNOWN &&
++                           m_database.GetMovieId(pItem->GetDynPath()) < 0};
+ 
+       // Refreshing the recorded playlists gives the durations, and so the stack times, that the
+       // nfo does not hold
+@@ -1799,8 +1803,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       // The files of the movie and of the entries placed on its stack
+       std::set<std::string> stackEntryFiles{item.GetDynPath()};
+ 
+-      // Look for versions (ie. subsequent <movie> entries in the .nfo file)
+-      // These must be versions. Reuse the loader.
++      // Look for versions and extras (ie. subsequent <movie> entries in the .nfo file), each
++      // marked by its <videoassettype>. Reuse the loader.
+       int index{1};
+       while (true)
+       {
+@@ -1863,6 +1867,10 @@ CVideoInfoScanner::~CVideoInfoScanner()
+         m_database.SetDefaultVideoVersion(VideoDbContentType::MOVIES, movieId,
+                                           defaultVersionFileId);
+ 
++      // For the rest of the scan the movie's extras are those its nfos record
++      if (restoring)
++        m_extras.SetRestoredFromNfo(movieId);
++
+       return mergedIntoExistingMovie ? InfoRet::HAVE_ALREADY : InfoRet::ADDED;
+     }
+ 
+@@ -2640,12 +2648,17 @@ CVideoInfoScanner::~CVideoInfoScanner()
+         {
+           pItem->SetArt(art); // May have been filtered above
+ 
++          // An nfo or an export records whether the asset is an extra of the movie
++          const VideoAssetType assetType{tag->GetAssetInfo().GetType() == VideoAssetType::EXTRA
++                                             ? VideoAssetType::EXTRA
++                                             : VideoAssetType::VERSION};
++
+           // Need to look up asset title in current table as, if importing, it may have a different id (primary key)
+           const std::string assetTitle{tag->GetAssetInfo().GetTitle()};
+-          const int assetId{m_database.AddOrValidateVideoVersionType(assetTitle)};
++          const int assetId{m_database.AddOrValidateVideoVersionType(assetTitle, assetType)};
+ 
+           lResult = m_database.AddVideoAsset(VideoDbContentType::MOVIES, idMovie, assetId,
+-                                             VideoAssetType::VERSION, *pItem)
++                                             assetType, *pItem)
+                         ? tag->m_iFileId
+                         : -1;
+         }
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index d6291474cd973455ab6c97191657967015801e43..95cc257b865299019c1c8f12b429aaab2ae14352 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -135,10 +135,13 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+       path,
+       [this, dbId, path](const std::shared_ptr<CFileItem>& item)
+       {
++        // A movie restored from its nfos has only the extras an export records
++        const bool restored{m_restoredFromNfo.contains(dbId)};
++
+         // A bluray is added as the extras it names, or failing that as a whole. One already
+         // there may since have been given a playlist, so it is not added as a whole again.
+         if (IsBluray(item->GetPath()) && (HasExtraOnDisc(m_database, item->GetPath(), dbId) ||
+-                                          AddDiscExtras(item->GetPath(), dbId)))
++                                          restored || AddDiscExtras(item->GetPath(), dbId)))
+           return;
+ 
+         // An extra already in the library keeps any name or art it has since been given. A version
+@@ -214,6 +217,14 @@ void CVideoInfoScannerExtras::AddMovieDiscExtras(const CFileItem& item)
+       continue;
+     }
+ 
++    // A movie restored from its nfos has the extras they record, not those its discs name
++    if (m_restoredFromNfo.contains(dbId))
++    {
++      CLog::LogF(LOGDEBUG, "Movie {} has the extras of its nfos, not those {} names", dbId,
++                 CURL::GetRedacted(path));
++      continue;
++    }
++
+     // A disc already giving the movie its extras is not read again on every scan
+     if (HasExtraOnDisc(m_database, path, dbId))
+       continue;
+diff --git a/xbmc/video/VideoInfoScannerExtras.h b/xbmc/video/VideoInfoScannerExtras.h
+index c793d5289de6135f2f855fa6218ccbe08be2b143..d6b148333056ac58bfcbfe078e8eb002d6ff6b34 100644
+--- a/xbmc/video/VideoInfoScannerExtras.h
++++ b/xbmc/video/VideoInfoScannerExtras.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -74,7 +75,17 @@ public:
+                                 bool discChanged,
+                                 const std::vector<std::string>& regexps);
+ 
++  /*!
++   \brief Record that the scan added a movie from an export's full nfo. Its extras are then only
++   those the nfos of an export record: its discs are not read for theirs, and an extra without an
++   nfo is not added. A later scan, the movie being in the library, adds what has been added since as usual.
++   \param dbId the movie
++   */
++  void SetRestoredFromNfo(int dbId) { m_restoredFromNfo.insert(dbId); }
++
+ private:
++  std::set<int> m_restoredFromNfo;
++
+   /*!
+    \brief Add the extras a bluray names as extras of a movie.
+    \param disc path of the disc (index.bdmv, an .iso, or one of its bluray:// playlists)
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index caa53ea2aebb826b2029c308feb844e261211328..3eb7a3c225528e532ea708738088466dd2e5afc6 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -2084,6 +2084,64 @@ TEST_F(TestVideoDatabase, ExtrasOnADiscAreItsPlaylists)
+   EXPECT_EQ(extras, (std::set<int>{1244, 1245}));
+ }
+ 
++// A name used for both a version and an extra is a type of each kind, so neither is stored with a
++// type of the other kind
++TEST_F(TestVideoDatabase, VideoVersionTypeIsLookedUpByItemType)
++{
++  const int version{m_db.AddOrValidateVideoVersionType("Prologue", VideoAssetType::VERSION)};
++  const int extra{m_db.AddOrValidateVideoVersionType("Prologue", VideoAssetType::EXTRA)};
++  ASSERT_GT(version, 0);
++  ASSERT_GT(extra, 0);
++  EXPECT_NE(version, extra);
++  EXPECT_EQ(version, m_db.GetVideoVersionByTitle("Prologue", VideoAssetType::VERSION));
++  EXPECT_EQ(extra, m_db.GetVideoVersionByTitle("Prologue", VideoAssetType::EXTRA));
++  EXPECT_EQ(extra, m_db.AddOrValidateVideoVersionType("Prologue", VideoAssetType::EXTRA));
++}
++
++// What an import needs to restore a disc's extra as an extra, with its playlist
++TEST_F(TestVideoDatabase, ExportToXMLWritesABlurayExtra)
++{
++  const std::string disc{"/movies/Nope (2022)/NOPE.iso"};
++  const int idMovie{AddMovie(URIUtils::GetBlurayPlaylistPath(disc, 800))};
++  ASSERT_GT(idMovie, 0);
++  const int idType{
++      m_db.AddVideoVersionType("Gag Reel", VideoAssetTypeOwner::AUTO, VideoAssetType::EXTRA)};
++  CFileItem extra{URIUtils::GetBlurayPlaylistPath(disc, 12), false};
++  ASSERT_TRUE(m_db.AddVideoAsset(VideoDbContentType::MOVIES, idMovie, idType, VideoAssetType::EXTRA,
++                                 extra));
++
++  const std::string exportPath{CSpecialProtocol::TranslatePath("special://temp/")};
++  const std::string exportRoot{URIUtils::AddFileToFolder(
++      exportPath, "kodi_videodb_" + CDateTime::GetCurrentDateTime().GetAsDBDate())};
++  m_db.ExportToXML(exportPath, true);
++
++  CXBMCTinyXML doc;
++  const bool loaded{doc.LoadFile(URIUtils::AddFileToFolder(exportRoot, "videodb.xml"))};
++  XFILE::CDirectory::RemoveRecursive(exportRoot);
++  ASSERT_TRUE(loaded);
++
++  // The movie comes first, so an import can add the extra to it
++  const TiXmlElement* exportedMovie{doc.RootElement()->FirstChildElement("movie")};
++  ASSERT_NE(nullptr, exportedMovie);
++  int playlist{-1};
++  EXPECT_TRUE(XMLUtils::GetInt(exportedMovie, "playlist", playlist));
++  EXPECT_EQ(800, playlist);
++
++  const TiXmlElement* exportedExtra{exportedMovie->NextSiblingElement("movie")};
++  ASSERT_NE(nullptr, exportedExtra);
++  int assetType{-1};
++  EXPECT_TRUE(XMLUtils::GetInt(exportedExtra, "videoassettype", assetType));
++  EXPECT_EQ(static_cast<int>(VideoAssetType::EXTRA), assetType);
++  std::string title;
++  EXPECT_TRUE(XMLUtils::GetString(exportedExtra, "videoassettitle", title));
++  EXPECT_EQ("Gag Reel", title);
++  EXPECT_TRUE(XMLUtils::GetInt(exportedExtra, "playlist", playlist));
++  EXPECT_EQ(12, playlist);
++  std::string path;
++  EXPECT_TRUE(XMLUtils::GetString(exportedExtra, "filenameandpath", path));
++  EXPECT_EQ(URIUtils::GetBlurayPlaylistPath(disc, 12), path);
++}
++
+ TEST_F(TestVideoDatabase, SetFileForMediaRepointsAnExtra)
+ {
+   const int idMovie{AddMovie("/movies/Movie (2020)/movie.mkv")};
