@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:28:31 +0000
+Subject: [PATCH] [Hades][Storage] End the wait for a disc when Kodi closes
+
+The job that waits for a new disc to be mounted looks for it for
+up to 10 s. Kodi waits for its jobs to close, so it took that long
+where a disc had just been put in and was not mounted. An audio CD,
+which is never mounted, was always waited for.
+
+End the job when the jobs are told to stop, and start none for an
+audio CD.
+
+Fixes: 30ef13970724 ("[Hades][Storage] Read the disc from a job on Linux as well")
+---
+ xbmc/storage/MediaManager.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/xbmc/storage/MediaManager.cpp b/xbmc/storage/MediaManager.cpp
+index 7f14b99f7a383a16de9de143c1f9aa5cdb5c8ee3..edb0f0e43bf1898eacc38be06aa5dbed21923545 100644
+--- a/xbmc/storage/MediaManager.cpp
++++ b/xbmc/storage/MediaManager.cpp
+@@ -1320,6 +1320,9 @@ void CMediaManager::DiscArrived()
+ {
+   DiscGone();
+ 
++  if (IsAudio())
++    return; // It is read as it is, and never mounted
++
+   uint64_t change{0};
+   {
+     std::unique_lock lock(m_discInfoSection);
+@@ -1337,6 +1340,10 @@ void CMediaManager::DiscArrived()
+             if (change != m_discChanges)
+               return;
+           }
++          // Kodi waits for its jobs to close
++          if (const auto jobManager{CServiceBroker::GetJobManager()};
++              !jobManager || !jobManager->IsRunning())
++            return;
+           if (const auto mountPoints{GetDiscMountPoints(TranslateDevicePath(""))};
+               !mountPoints.empty())
+           {
