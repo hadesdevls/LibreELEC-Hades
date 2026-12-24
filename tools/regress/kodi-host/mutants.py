@@ -9493,7 +9493,7 @@ MUTANTS += [
         'manager.GetDisabledReason(dependency.id).has_value())')], {'install': 1}),
     m('install-needed-stays-off', ADEP,
       [('    if (dependency.optional &&\n        manager.GetDisabledReason', '    if (manager.GetDisabledReason')],
-      {'install': 9}),
+      {'install': 10}),
     m('install-shared-version-unchecked', ADEP,
       [('      if (!it->second->MeetsVersion(dependency.versionMin, dependency.version))\n', '      if (false)\n')],
       {'install': 1}),
