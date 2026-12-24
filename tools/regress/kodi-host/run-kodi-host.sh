@@ -30,6 +30,9 @@
 #             picture_timing_test.cpp (HEVC with frame_field_info_present_flag
 #             progressive by the picture timing of its first access units: ProgressiveVideo.cpp, with the FFmpeg
 #             headers of the build folder),
+#             hdr_type_test.cpp (a PQ or HLG video whose container or manifest says nothing of HDR has the type of its
+#             pictures, and from an add-on that of its HEVC parameter sets before it opens: HdrColour.h; hdr_type_src.py:
+#             where the decoders and the demuxer of the add-ons take it),
 #             vrr_pacer_bench.cpp (how exact Kodi's own timing of flips is on this host: a measure, its numbers
 #             in the item; the item says only that it built and ran, the numbers are no verdict)
 #   policy    the choice of output of a Dolby Vision video (DVPlaybackPolicy.h), what a Dolby Vision video with
@@ -1230,6 +1233,13 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # fail)
       hdr_colour|hdr_colour-old-rule) ff=$(ffinc) && $CXX $([ $t = hdr_colour ] && echo "${WERR:-}" || echo -DOLD_RULE) \
                   -Wshadow $SAN -I $X -isystem $ff $H/hdr_colour_test.cpp -o $D/t ;;
+      # (the HDR type of a video that says none, from its pictures or its parameter sets: utils/HdrColour.h and
+      # TakeHdrOfParameterSets() of DVDDemuxClient.cpp, as it is in the source; the rule before must fail)
+      hdr_type|hdr_type-old-rule) ff=$(ffinc) &&
+                  sed -n '/^void TakeHdrOfParameterSets/,/^}/p' $X/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp \
+                    > $D/take_hdr.inc && $CXX $([ $t = hdr_type ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -I $D \
+                    -I $X -isystem $ff $H/hdr_type_test.cpp $X/utils/ProgressiveVideo.cpp -o $D/t ;;
+      hdr_type_src) cp $H/hdr_type_src.py $D/t ;;
       # (1.3: what is said of a wait in vain for a buffer of the renderer, cores/VideoPlayer/BufferWait.h; the rule before,
       # every one a warning, must fail)
       buffer_wait|buffer_wait-old-rule) $CXX $([ $t = buffer_wait ] && echo "${WERR:-}" || echo -DOLD_RULE) \
@@ -1527,7 +1537,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     udf-lifetime|udf-lifetime-tsan)
       TSAN_OPTIONS=halt_on_error=1 timeout 60 "$D/t" \
         "$K/xbmc/video/test/testdata/moviestack_blurayiso/Movie_(2001)/Movie_(2001)_part1.iso" ;;
@@ -1653,10 +1663,11 @@ pass_re() {
     timeline) echo '^TIMELINE PASSED' ;;
     linkbad_src) echo '^LINKBAD-SRC PASSED$' ;;
     relink_src) echo '^RELINK-SRC PASSED$' ;;
+    hdr_type_src) echo '^HDR-TYPE-SRC PASSED$' ;;
     hotplug_src) echo '^HOTPLUG-SRC PASSED$' ;;
     settings_resize*) echo '^[1-9][0-9]* checks, 0 failed' ;;
     resinplace) echo '^RES-IN-PLACE PASSED$' ;;
-    vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
+    vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|hdr_type|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
     display_lut_loader|display_lut_loader-tsan|mmr_table_choice) echo '^PASSED$' ;;
     lut_src) echo '^LUT-SRC PASSED$' ;;
     info_refresh_src) echo '^INFO-REFRESH-SRC PASSED$' ;;
@@ -2295,7 +2306,7 @@ echo "Kodi tree: $KT ($(rg_kodi_commit 2> /dev/null | cut -c1-12))"
 
 stage_existing() {
   check settings_resize vrr settings_resize-tsan vrr_gui vrr_video vrr_pacer display_modes display_lut exact_rate video_size     picture_timing \
-    content_type display_lut_loader display_lut_loader-tsan mmr_table_choice lut_src hdr_colour buffer_wait live_bitrate \
+    content_type display_lut_loader display_lut_loader-tsan mmr_table_choice lut_src hdr_colour hdr_type hdr_type_src buffer_wait live_bitrate \
     disp_loss_order
   must_fail settings_resize-DOLD_RULE 11
   must_fail settings_resize-DIS_PLAYING_RULE 3
@@ -2306,6 +2317,8 @@ stage_existing() {
   must_fail content_type-old-rule 10
   # (the rule before: nothing taken for PQ or HLG without primaries or a matrix; 4 of its 10 checks and the verdict line)
   must_fail hdr_colour-old-rule 5
+  # (the rule before: the type that the stream says and nothing more; 5 of its 21 checks and the verdict line)
+  must_fail hdr_type-old-rule 6
   # (the rule before: every wait in vain a warning; 7 of its 9 cause checks and the verdict line)
   must_fail buffer_wait-old-rule 8
   # (the rule before: the window never started again; 3 of its 7 checks and the verdict line)
