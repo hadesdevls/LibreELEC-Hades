@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:05:33 +0000
+Subject: [PATCH] [Hades][GBM] Get the picture back in DV when the TV lost the
+ link
+
+At 2160p50 and 60 native Dolby Vision goes over a scrambled HDMI link. A
+TV that is turned off and on loses the setup of that link, and nvidia-drm
+does not send it again. The look after a hot-plug event turned the output
+off and on for it, but gave up without reading the display while native
+Dolby Vision was on: the screen stayed black until the video ended.
+
+The display is now read there too. One that says twice, half a second
+apart, that it does not read the link has native output left as at the end
+of a video, which sets the link up from scratch, and entered again two
+seconds later. The output is not turned off and on under the transport:
+no HDMI output has gone that way, and the transport has to be exact to the
+bit after it.
+
+If the driver refuses to give the output back, that is asked again once a
+second and no frame goes out meanwhile. If native output cannot start
+again, the video ends up in the ordinary output, as before. Nothing is
+done to a display that kept the link or that cannot be read.
+---
+ xbmc/windowing/gbm/HotplugRelink.h            | 100 ++++++++++++++++--
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  65 +++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   4 +
+ 3 files changed, 157 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/HotplugRelink.h b/xbmc/windowing/gbm/HotplugRelink.h
+index d121f679e1ada531cedd0a2225164094023015ca..5e029600f30a5a2dcc16176339fbcc5fe225e5e3 100644
+--- a/xbmc/windowing/gbm/HotplugRelink.h
++++ b/xbmc/windowing/gbm/HotplugRelink.h
+@@ -59,8 +59,11 @@
+  *   known to have lost the setup;
+  * - for an event that follows one of these within AFTER_OWN_MS (the sink's own answer to it), nor
+  *   twice within SPACING_MS: a display that keeps pulsing cannot keep the output going off;
+- * - while native Dolby Vision is on (leaving it turns the output off and on, or sets the mode of
+- *   the menus, either of which sets the link up again);
++ * - while native Dolby Vision is on, unless the display says twice, CONFIRM_MS apart, that it does
++ *   not read the link (LOST or NOT_LOCKED). A video paused at 2160p50 or 60 while the TV was turned
++ *   off and on stayed without a picture until it ended, whose restoration sets the link up. Such a
++ *   display has native output left and entered again (Verdict::RELINK_NATIVE, CNativeRelink). A
++ *   display that kept the link, or whose SCDC cannot be read, has nothing done to it;
+  * - with video/hotplugrelink off in advancedsettings.xml.
+  * Pure: a test builds it on the host (tools/regress/kodi-host/output/presfix/relink_test.cpp).
+  *
+@@ -88,6 +91,10 @@ constexpr int64_t SPACING_MS = 30000;
+ constexpr int64_t SCRAMBLED_ABOVE_KHZ = 340000;
+ //! ... and above this one TMDS cannot carry it: HDMI 2.1 sends it over FRL
+ constexpr int64_t TMDS_MAX_KHZ = 600000;
++//! while native Dolby Vision is on, a display that does not read the link is read again after this
++constexpr int64_t CONFIRM_MS = 500;
++//! native Dolby Vision left for the link enters again this long after the ordinary output is back
++constexpr int64_t REENTER_MS = 2000;
+ //! a probe of the outputs after an event (on a thread of its own: OffFrame) that took this long or
+ //! longer, about a frame at 24 Hz (41.7 ms), is said at INFO where it took longer than any before;
+ //! the others at DEBUG
+@@ -314,8 +321,30 @@ struct ScdcRead
+   std::string said;
+   std::optional<uint8_t> config; //!< TMDS_Config, where it was read
+   std::optional<uint8_t> flags; //!< Status_Flags_0, where it was read (HDR_MORE_BITS::LockOf())
++  bool confirmed = false; //!< a second read, CONFIRM_MS after the first, says SinkLost() too
+ };
+ 
++/*!
++ * \brief The display's SCDC while native Dolby Vision is on: where it says that the display does not
++ *        read the link, read again CONFIRM_MS later, and that second read is the answer
++ *
++ * A display that is waking up can have the setup and no lock yet, and leaving native output costs
++ * some seconds of black: one read is not enough for it. read(): a ScdcRead; wait(ms).
++ */
++template<typename Read, typename Wait>
++ScdcRead ReadConfirmed(Read&& read, Wait&& wait)
++{
++  ScdcRead first = read();
++  if (!SinkLost(first.sink))
++    return first;
++  wait(CONFIRM_MS);
++  ScdcRead second = read();
++  second.confirmed = SinkLost(second.sink);
++  second.said = first.said + "; read again " + std::to_string(CONFIRM_MS) + " ms later: " +
++                second.said;
++  return second;
++}
++
+ enum class Verdict
+ {
+   NOT_DUE, //!< no hot-plug event since the last look
+@@ -330,8 +359,10 @@ enum class Verdict
+   ECHO, //!< within AFTER_OWN_MS of the last time: the sink's answer to it
+   OTHER_OUTPUT, //!< another output of the device changed and the one in use did not
+   TOO_SOON, //!< within SPACING_MS of the last time
+-  NATIVE_DV, //!< native Dolby Vision is on: its end sets the link up again
++  NATIVE_DV, //!< native Dolby Vision is on, and the display was not found twice without the link
++  NATIVE_ENDED, //!< native Dolby Vision was on when the display was read, and ended meanwhile
+   RELINK, //!< the output is turned off and on again
++  RELINK_NATIVE, //!< native Dolby Vision is left and entered again
+ };
+ 
+ struct Facts
+@@ -349,6 +380,8 @@ struct Facts
+   bool otherOutputChanged = false; //!< another output of the device changed since the last look
+   int64_t sinceRelinkMs = -1; //!< since the output was last turned off and on for this; -1: never
+   bool nativeDV = false; //!< native Dolby Vision is on (not the menus in Dolby Vision)
++  bool readInNative = false; //!< native Dolby Vision was on when that read of the display began
++  bool lossConfirmed = false; //!< ScdcRead::confirmed of the read that sink comes from
+ };
+ 
+ //! Whether the link has something written to the display that a display switched off and on loses
+@@ -394,17 +427,66 @@ inline Verdict Decide(const Facts& f)
+   if (f.sinceRelinkMs >= 0 && f.sinceRelinkMs < SPACING_MS)
+     return Verdict::TOO_SOON;
+   if (f.nativeDV)
+-    return Verdict::NATIVE_DV;
++    return SinkLost(f.sink) && f.lossConfirmed ? Verdict::RELINK_NATIVE : Verdict::NATIVE_DV;
++  // (what was read is of the link before the one that the end of native output set up)
++  if (f.readInNative)
++    return Verdict::NATIVE_ENDED;
+   return Verdict::RELINK;
+ }
+ 
+ //! Whether the display's SCDC is read for this verdict: only where what it says can change it
+ inline bool ScdcWanted(Verdict v)
+ {
+-  return v == Verdict::RELINK || v == Verdict::OTHER_OUTPUT;
++  return v == Verdict::RELINK || v == Verdict::OTHER_OUTPUT || v == Verdict::NATIVE_DV;
+ }
+ 
+-//! For the log: why nothing is done (nullptr for NOT_DUE, LATER and RELINK)
++/*!
++ * \brief Native Dolby Vision left and entered again for a display that lost the link
++ *
++ * Left as at the end of a video, which on nvidia-drm turns the head off and on with the ordinary
++ * signal (COutputHandover, NVIDIA_DUAL_MODE::RestoreRestarts()), and entered again as at the start
++ * of one. The head is not turned off and on with the transport left in place: on an HDMI connector
++ * no output has gone that way, and the transport must be exact to the bit after it. The two changes
++ * of the link are kept REENTER_MS apart, and the second waits until Kodi has told that the display
++ * is back: two in a row have hung the display engine of NVKMS.
++ *
++ * Never half way: while the driver refuses to give the output back, that is asked again (Leaves()),
++ * and no frame of native output is drawn meanwhile (Holds()). One that cannot enter again counts as
++ * any that cannot start, which ends in the ordinary output.
++ */
++class CNativeRelink
++{
++public:
++  //! The output was given back to the ordinary one (restored), or the driver refused that
++  void Tried(bool restored, int64_t nowMs)
++  {
++    m_state = restored ? State::WAITS : State::LEAVES;
++    m_restoredMs = nowMs;
++  }
++  //! The output is still to be given back
++  bool Leaves() const { return m_state == State::LEAVES; }
++  //! Frames of native output are not drawn now. displayLost: Kodi has not told yet that the display
++  //! is back after the last change of the output
++  bool Holds(int64_t nowMs, bool displayLost) const
++  {
++    return m_state == State::LEAVES ||
++           (m_state == State::WAITS && (displayLost || nowMs - m_restoredMs < REENTER_MS));
++  }
++  //! Native output began, or ended for another reason
++  void Ended() { m_state = State::NONE; }
++
++private:
++  enum class State
++  {
++    NONE,
++    LEAVES,
++    WAITS,
++  };
++  State m_state = State::NONE;
++  int64_t m_restoredMs = 0;
++};
++
++//! For the log: why nothing is done (nullptr for NOT_DUE, LATER, RELINK and RELINK_NATIVE)
+ inline const char* Why(Verdict v)
+ {
+   switch (v)
+@@ -433,7 +515,9 @@ inline const char* Why(Verdict v)
+     case Verdict::TOO_SOON:
+       return "the output was turned off and on for this less than 30 s ago";
+     case Verdict::NATIVE_DV:
+-      return "native Dolby Vision is on: leaving it sets the link up again";
++      return "native Dolby Vision is on, and the display did not say twice that it lost the link";
++    case Verdict::NATIVE_ENDED:
++      return "native Dolby Vision ended meanwhile, which set the link up again";
+     default:
+       return nullptr;
+   }
+@@ -443,7 +527,7 @@ inline const char* Why(Verdict v)
+ inline bool TellsAtInfo(Verdict v)
+ {
+   return v == Verdict::SINK_KEPT || v == Verdict::ECHO || v == Verdict::OTHER_OUTPUT ||
+-         v == Verdict::TOO_SOON || v == Verdict::NATIVE_DV;
++         v == Verdict::TOO_SOON || v == Verdict::NATIVE_DV || v == Verdict::NATIVE_ENDED;
+ }
+ 
+ /*!
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index e111ffdcbe9da34edf044b23c0d340a95a349cd4..862e5652c7d6f575a04628a336786f6773d0d1ef 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -1114,7 +1114,9 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       // The output is still captured but no renderer draws natively any more: its restoration
+       // failed (a commit refused while the display was off, for example). Try again once a
+       // second, so that the GUI comes back instead of staying behind the last Dolby Vision frame.
+-      if (!m_dvRendererNative)
++      // (Hades: or it was left for a display that lost the link, and the driver refused that:
++      // CNativeRelink)
++      if (!m_dvRendererNative || m_dvNativeRelink.Leaves())
+       {
+         const auto now = std::chrono::steady_clock::now();
+         // The end of a video whose restoration waits for the change of mode that follows
+@@ -1212,12 +1214,17 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+         {
+           m_dvRestoreRetry = now;
+           const unsigned int failures = m_dvRestoreFailures;
++          const bool relink = m_dvNativeRelink.Leaves();
+           if (EndDVBridge())
+           {
+             CLog::Log(LOGINFO, "DVBridge: ordinary output restored after {} failed attempts",
+                       failures);
+             // A renderer configured meanwhile set its output state before this restoration.
+-            ++m_dvOutputRestores;
++            // (Hades: one that draws natively goes on as it is, and enters native output again)
++            if (relink && m_dvRendererNative)
++              DVRelinkTried(true);
++            else
++              ++m_dvOutputRestores;
+             SendDisplayReset();
+             return;
+           }
+@@ -2025,6 +2032,22 @@ HOTPLUG_RELINK::ScdcRead ReadScdcThrough(int adapter,
+                                          std::vector<uint8_t> edid,
+                                          HOTPLUG_RELINK::Link link);
+ 
++HOTPLUG_RELINK::ScdcRead ReadScdcOf(std::string device,
++                                    unsigned int port,
++                                    std::vector<uint8_t> edid,
++                                    HOTPLUG_RELINK::Link link);
++
++// Hades: ... while native Dolby Vision is on: a display that does not read the link is read twice
++HOTPLUG_RELINK::ScdcRead ReadScdcTwiceOf(std::string device,
++                                         unsigned int port,
++                                         std::vector<uint8_t> edid,
++                                         HOTPLUG_RELINK::Link link)
++{
++  return HOTPLUG_RELINK::ReadConfirmed(
++      [&] { return ReadScdcOf(device, port, edid, link); },
++      [](int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
++}
++
+ HOTPLUG_RELINK::ScdcRead ReadScdcOf(std::string device,
+                                     unsigned int port,
+                                     std::vector<uint8_t> edid,
+@@ -2224,6 +2247,8 @@ void CWinSystemGbmGLESContext::LookForRelink()
+     int bpc = 8;
+     RelinkOutputFacts(facts, bpc);
+     facts.sink = read.sink;
++    facts.readInNative = m_relinkFacts.nativeDV;
++    facts.lossConfirmed = read.confirmed;
+     RelinkDecide(facts, bpc,
+                  took >= 1000 ? read.said + StringUtils::Format("; the read took {} ms", took)
+                               : read.said);
+@@ -2375,7 +2400,8 @@ void CWinSystemGbmGLESContext::RelinkWithOutputs(HOTPLUG_RELINK::Facts facts,
+       {
+         m_relinkFacts = facts;
+         m_relinkReadAt = std::chrono::steady_clock::now();
+-        m_relinkRead = std::async(std::launch::async, ReadScdcOf, device,
++        m_relinkRead = std::async(std::launch::async,
++                                  facts.nativeDV ? ReadScdcTwiceOf : ReadScdcOf, device,
+                                   static_cast<unsigned int>(*port), ownNow->second.second,
+                                   facts.link);
+         return;
+@@ -2406,6 +2432,20 @@ void CWinSystemGbmGLESContext::RelinkDecide(HOTPLUG_RELINK::Facts facts,
+   const std::optional<HOTPLUG_RELINK::Verdict> before = m_relinkVerdict;
+   m_relinkVerdict = verdict;
+   const std::string name = connector->GetName();
++  if (verdict == HOTPLUG_RELINK::Verdict::RELINK_NATIVE)
++  {
++    CLog::Log(LOGINFO,
++              "Hot-plug: the display of {} does not read the link after the event, with native "
++              "Dolby Vision on ({}): native output is left, which sets the link up from scratch, "
++              "and enters again {} ms after it (advancedsettings.xml: hotplugrelink)",
++              name, scdc, HOTPLUG_RELINK::REENTER_MS);
++    m_relinkDone = true;
++    m_relinkAt = std::chrono::steady_clock::now();
++#ifdef HAVE_DVBRIDGE
++    DVRelinkTried(EndDVBridge());
++#endif
++    return;
++  }
+   if (verdict != HOTPLUG_RELINK::Verdict::RELINK)
+   {
+     if (const char* why = HOTPLUG_RELINK::Why(verdict))
+@@ -9221,8 +9261,20 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
+   return 1;
+ }
+ 
++void CWinSystemGbmGLESContext::DVRelinkTried(bool restored)
++{
++  m_dvNativeRelink.Tried(restored, SteadyNowNs() / 1000000);
++  if (restored)
++    return;
++  // (asked again once a second, as any restoration that the driver refuses: PresentRender())
++  m_dvRestoreRetry = std::chrono::steady_clock::now();
++  CLog::Log(LOGWARNING, "Hot-plug: the driver refused the end of native Dolby Vision for the link: "
++                        "it is asked for again once a second, and no frame goes out until then");
++}
++
+ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
+ {
++  m_dvNativeRelink.Ended();
+   // Hades: nothing of this output is on the screen yet; the settings of the engine (whether a
+   // picture that is there is kept instead of being drawn again among them) are read for each
+   // native output
+@@ -9337,6 +9389,7 @@ void CWinSystemGbmGLESContext::DVContentMappingRead()
+ 
+ void CWinSystemGbmGLESContext::DVNativeOutputEnds(bool restored)
+ {
++  m_dvNativeRelink.Ended(); // (Hades: DVRelinkTried() says it again where this end was for the link)
+   // Hades: the targets of the levels of the conversion under the GUI (CDVGuiLevel) freed: made again
+   // when a frame needs them
+   if (m_dvBridge)
+@@ -10139,7 +10192,8 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   m_dvStepFrame = {};
+   m_dvGpuTimerFrame = -1;
+   m_dvDrawnOver = false; // (Hades: nothing drawn over this frame's picture yet)
+-  if (!BeginDVBridge())
++  // (Hades: not while native output is left for a display that lost the link: CNativeRelink)
++  if (m_dvNativeRelink.Holds(SteadyNowNs() / 1000000, m_dispReset) || !BeginDVBridge())
+   {
+     m_dvShown = {};
+     return false;
+@@ -16499,6 +16553,9 @@ void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts, unsign
+   // least two seconds, so that a short hiccup (start, seek) never disables native output.
+   constexpr unsigned int minFailedFrames = 24;
+   constexpr auto minFailureTime = std::chrono::seconds(2);
++  // Hades: a frame not drawn because native output is left for the link is no failure of it
++  if (!shown && m_dvNativeRelink.Holds(SteadyNowNs() / 1000000, m_dispReset))
++    return;
+   if (shown)
+   {
+     m_dvFailedFrames = 0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 9d63baa4213eb7be9004cd2aba4722fb649ad905..003b83cffc172fba5971454ff7bdf474de24bd6d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1564,6 +1564,10 @@ private:
+   std::atomic<bool> m_dvSplitKeepsOrdinary{false}; //!< SetDVBridgeSplitKeepsOrdinary()
+   std::chrono::steady_clock::time_point m_dvRestoreRetry; //!< last retry of a failed restore
+   unsigned int m_dvRestoreFailures = 0; //!< failed restorations in a row (log rate)
++  //! Hades: native output left and entered again for a display that lost the link, and what the try
++  //! to leave it came to (restored, or refused by the driver)
++  HOTPLUG_RELINK::CNativeRelink m_dvNativeRelink;
++  void DVRelinkTried(bool restored);
+   //! Hades: the frame that marks the end of the signal went (or was tried) before the restoration
+   //! that is pending (PresentDVEndOfStream(), video/dveos)
+   bool m_dvEndOfStreamSent = false;
