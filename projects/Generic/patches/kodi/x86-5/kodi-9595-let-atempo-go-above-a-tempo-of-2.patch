@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Noacco <francesco.noacco2000@gmail.com>
+Date: Wed, 11 Nov 2026 21:31:59 +0100
+Subject: [PATCH] [ActiveAE] Let atempo go above a tempo of 2
+
+The atempo stage was capped at 2, so audio could not follow a 2x tempo
+once sync to display sped the clock up further, eg. to 2.085x for 23.976
+fps on 100 Hz, nor catch up after falling behind. atempo goes up to 100.
+
+Above 2 it skips some input instead of blending it in, and the FFmpeg
+documentation suggests chaining instances instead. A single one keeps the
+tempo and follows a 2.085x clock in sync as closely as chained ones, with
+no perceived drop in quality at that tempo. Chaining would also need a
+new filter whenever the number of instances changes, which at 2x happens
+each time a sync correction crosses a tempo of 2: once every few seconds,
+each time draining the filter and padding with silence.
+
+(cherry picked from commit 006bc8608642ce1911961d37991d6865fe55547a)
+
+Hades: the same change; only the list of tests differs in this tree.
+---
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |  4 +-
+ .../Engines/ActiveAE/test/CMakeLists.txt      |  3 +-
+ .../ActiveAE/test/TestActiveAEBuffer.cpp      | 33 +++++++++++++++
+ .../ActiveAE/test/TestActiveAEFilter.cpp      | 42 +++++++++++++++++++
+ 4 files changed, 79 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 1d34c2c13fc4f6880bd9ff063a364114a19a0058..e41f6d0f91f70d5c5e4c95cdb1ab91629bdb92b6 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -798,8 +798,8 @@ float CActiveAEBufferPoolAtempo::GetDelay()
+ 
+ void CActiveAEBufferPoolAtempo::SetTempo(float tempo)
+ {
+-  if (tempo > 2.0f)
+-    tempo = 2.0;
++  if (tempo > 100.0f)
++    tempo = 100.0;
+   else if (tempo < 0.5f)
+     tempo = 0.5;
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+index c17851c61bfa962fff069d887731a0f26226effd..9cb65052bf035e9a4ba50cae97762ef367150172 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestActiveAEBufferTimes.cpp
++set(SOURCES TestActiveAEBuffer.cpp
++            TestActiveAEBufferTimes.cpp
+             TestActiveAEEngineStats.cpp
+             TestActiveAEFilter.cpp
+             TestActiveAEFlushRequest.cpp
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..512781f49efd560cb62684364059f4d0ed31fab8
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
+@@ -0,0 +1,33 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
++
++#include <gtest/gtest.h>
++
++using namespace ActiveAE;
++
++TEST(TestActiveAEBuffer, AtempoPoolTakesTempoAboveTwo)
++{
++  // 2x tempo with sync to display speeding the clock up further, eg. 2.085x for 23.976 fps on
++  // 100 Hz, needs audio above 2x to keep up
++  AEAudioFormat format;
++  format.m_dataFormat = AE_FMT_FLOAT;
++  format.m_sampleRate = 48000;
++  format.m_channelLayout = AE_CH_LAYOUT_2_0;
++  format.m_frames = 1024;
++  format.m_frameSize = format.m_channelLayout.Count() * sizeof(float);
++
++  CActiveAEBufferPoolAtempo pool(format);
++  ASSERT_TRUE(pool.Create(100));
++
++  pool.SetTempo(2.085f);
++  EXPECT_FLOAT_EQ(pool.GetTempo(), 2.085f);
++  pool.SetTempo(4.17f);
++  EXPECT_FLOAT_EQ(pool.GetTempo(), 4.17f);
++}
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
+index 31a400741f2bfabf1fce6a895bbded764d74190f..c3d6946b5f636e9713309313614d492aaec3ae85 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
+@@ -198,3 +198,45 @@ TEST(TestActiveAEFilter, BufferedSamplesBeyondIntMax)
+ 
+   EXPECT_EQ(filter.GetBufferedSamples(), 1000);
+ }
++
++TEST(TestActiveAEFilter, ChangeTempoAcrossTwoStaysInPlace)
++{
++  // At 2x, sync corrections move the tempo just above and below 2
++  CActiveAEFilter filter;
++  InitStereoFloat(filter);
++  ASSERT_TRUE(filter.SetTempo(1.99f));
++
++  std::vector<OutputFrame> frames;
++  Feed(filter, SAMPLE_RATE / 2, 1.99f, frames);
++
++  EXPECT_TRUE(filter.ChangeTempo(2.01f));
++  EXPECT_TRUE(filter.ChangeTempo(1.99f));
++}
++
++TEST(TestActiveAEFilter, PlaysAtATempoAboveTwo)
++{
++  // Catching up at twice a 2.085x clock. atempo skips input above 2, but keeps the tempo.
++  const float tempo = 4.17f;
++  CActiveAEFilter filter;
++  InitStereoFloat(filter);
++  ASSERT_TRUE(filter.SetTempo(tempo));
++
++  std::vector<OutputFrame> frames;
++  const int fed = Feed(filter, 4 * SAMPLE_RATE, tempo, frames);
++
++  // Drain what the filter holds
++  std::vector<float> dst(2 * MAX_OUTPUT);
++  uint8_t* dstPlanes[] = {reinterpret_cast<uint8_t*>(dst.data())};
++  for (int i = 0; i < 1000 && !filter.IsEof(); ++i)
++  {
++    const int out = filter.ProcessFilter(dstPlanes, MAX_OUTPUT, nullptr, 0, 0);
++    if (out > 0)
++      frames.push_back({out, tempo});
++  }
++
++  int produced = 0;
++  for (const auto& frame : frames)
++    produced += frame.samples;
++  const double expected = fed / static_cast<double>(tempo);
++  EXPECT_NEAR(produced, expected, expected * 0.01);
++}
