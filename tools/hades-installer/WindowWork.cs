@@ -102,6 +102,7 @@ namespace Hades.Installer
             ImagePlan chosen = plan;
             bool diagnose = diagnostics.Checked && chosen.SwitchOffset >= 0;
             SbJob secureJob = NewSecureJob(chosen);
+            var pace = new Pace();
             if (!OriginAccepted(secureJob != null)) return;
 
             if (besideMode)
@@ -112,8 +113,8 @@ namespace Hades.Installer
                     if (confirm.ShowDialog(this) != DialogResult.OK) return;
                 Log.Line("start beside: disk " + disk.Number + " " + disk.Name + ", volume " + choice.Partition.Letter + ", storage " + storage +
                          (secureJob != null ? ", Secure Boot" : ""));
-                Run(delegate { Operations.InstallBeside(disk, choice.Partition, storage, chosen, diagnose, Report, secureJob); },
-                    delegate { ShowDone(disk, place, false, null, secureJob); });
+                Run(delegate { Operations.InstallBeside(disk, choice.Partition, storage, chosen, diagnose, Report, secureJob, pace); },
+                    delegate { ShowDone(disk, place, false, null, secureJob, pace); });
                 return;
             }
 
@@ -122,8 +123,8 @@ namespace Hades.Installer
             using (ConfirmForm confirm = AskErase(disk, SecureNote(false)))
                 if (confirm.ShowDialog(this) != DialogResult.OK) return;
             Log.Line("start whole " + place + ": disk " + disk.Number + " " + disk.Name + " <- " + image + (secureJob != null ? ", Secure Boot" : ""));
-            Run(delegate { Operations.InstallWhole(disk, chosen, place, diagnose, Report, secureJob); },
-                delegate { ShowDone(disk, place, false, null, secureJob); });
+            Run(delegate { Operations.InstallWhole(disk, chosen, place, diagnose, Report, secureJob, pace); },
+                delegate { ShowDone(disk, place, false, null, secureJob, pace); });
         }
 
         void StartUpdate()
@@ -205,10 +206,11 @@ namespace Hades.Installer
         {
             SbJob secureJob = NewSecureJob(chosen);
             if (secureJob != null) secureJob.AllowNewKey = newKey;
+            var pace = new Pace();
             Log.Line("start update " + place + (take ? ", taking the partition" : "") + ": disk " + disk.Number + " " + disk.Name +
                      " <- " + image + (secureJob != null ? ", Secure Boot" + (newKey ? " with a new key" : "") : ""));
-            Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Update(disk, chosen, place, diagnose, Report, take, secureJob, twin); },
-                delegate(object result) { ShowDone(disk, place, true, result as DiagKeep, secureJob); },
+            Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Update(disk, chosen, place, diagnose, Report, take, secureJob, twin, pace); },
+                delegate(object result) { ShowDone(disk, place, true, result as DiagKeep, secureJob, pace); },
                 delegate(Exception error)
                 {
                     var key = error as SecureKeyException;

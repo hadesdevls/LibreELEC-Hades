@@ -37,6 +37,7 @@ namespace Hades.Installer
             // (what became of the folder of the diagnostics, and of the choices of the old boot menus: BootMenus)
             if (updated && doneDiag != null && doneDiag.Boot != null && doneDiag.Boot.Text().Length > 0) said.Add(new HeroLine("note", doneDiag.Boot.Text()));
             if (updated && doneDiag != null && doneDiag.Text().Length > 0) said.Add(new HeroLine("file", doneDiag.Text()));
+            if (donePace != null && donePace.Said(disk.Stick, false).Length > 0) said.Add(new HeroLine("speed", donePace.Said(disk.Stick, false)));
             const int left = 380;
             R(doneHero, 0, 0, left, windowHigh - 2 * Edge);
             doneHero.Tell(updated ? L.T("LibreELEC Hades is updated") : L.F("Hades is ready on your {0}", name), said, 20 + 48 + 18);
@@ -187,9 +188,10 @@ namespace Hades.Installer
             return sb.ToString();
         }
 
-        // diag: what became of the folder hades-diag in an update
-        public void ShowDone(DiskInfo disk, Place place, bool updated, DiagKeep diag = null, SbJob secure = null)
+        // diag: what became of the folder hades-diag in an update; pace: how fast the drive was
+        public void ShowDone(DiskInfo disk, Place place, bool updated, DiagKeep diag = null, SbJob secure = null, Pace pace = null)
         {
+            donePace = pace;
             doneSecure = secure;
             doneDisk = disk;
             donePlace = place;

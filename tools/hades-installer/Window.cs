@@ -148,6 +148,7 @@ namespace Hades.Installer
         DiskInfo doneDisk;       // what the last panel says (ShowDone), to say it in the other language
         Place donePlace;
         bool doneUpdated;
+        Pace donePace;          // how fast the drive was while it was written
         DiagKeep doneDiag;       // what became of the folder hades-diag in that update (null: not an update)
 
         // Whether this PC starts by UEFI: an internal disk needs it

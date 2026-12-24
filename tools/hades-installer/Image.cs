@@ -365,7 +365,7 @@ namespace Hades.Installer
             return null;
         }
 
-        static int Fill(Stream source, byte[] buffer, int count)
+        internal static int Fill(Stream source, byte[] buffer, int count)
         {
             int total = 0;
             while (total < count)

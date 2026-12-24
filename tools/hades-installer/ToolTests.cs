@@ -146,6 +146,7 @@ namespace Hades.Installer
 
         static void Tools(string directory)
         {
+            Paces(directory);
             Dictionary<string, byte[]> made = MadeUp();
             var wants = new Dictionary<string, string>
             {
@@ -308,6 +309,57 @@ namespace Hades.Installer
                 if (!string.IsNullOrEmpty(c.AccessibleDescription)) to.Add(c.AccessibleDescription);
                 Texts(c, to);
             }
+        }
+
+        // A stream that writes down everything that is asked of it, on another
+        sealed class Asked : Stream
+        {
+            readonly Stream inner;
+            public readonly List<string> Calls = new List<string>();
+            public Asked(Stream inner) { this.inner = inner; }
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return true; } }
+            public override bool CanWrite { get { return true; } }
+            public override long Length { get { return inner.Length; } }
+            public override long Position { get { return inner.Position; } set { Calls.Add("at " + value); inner.Position = value; } }
+            public override long Seek(long offset, SeekOrigin origin) { Calls.Add("seek " + offset + " " + origin); return inner.Seek(offset, origin); }
+            public override void SetLength(long value) { Calls.Add("length " + value); inner.SetLength(value); }
+            public override void Flush() { Calls.Add("flush"); inner.Flush(); }
+            public override int Read(byte[] buffer, int offset, int count) { Calls.Add("read " + count); return inner.Read(buffer, offset, count); }
+            public override void Write(byte[] buffer, int offset, int count) { Calls.Add("write " + count + " " + Sha(buffer, offset, count)); inner.Write(buffer, offset, count); }
+        }
+
+        // Timing a drive changes nothing of what is asked of it, and the sample at the end only reads, inside the place that it is given
+        static void Paces(string directory)
+        {
+            long[] unused;
+            string file = Path.Combine(directory, "pace.img");
+            byte[] img = MakeImage(4, true, out unused);
+            File.WriteAllBytes(file, img);
+            ImagePlan plan = Engine.Plan(file, true, null, null);
+            var plain = new Asked(new MemoryStream(new byte[100 << 20]));
+            var under = new Asked(new MemoryStream(new byte[100 << 20]));
+            var pace = new Pace();
+            List<Patch> patches = Engine.Patches(plan, true, true, null, false);
+            WriteResult a = Engine.WriteWhole(plan, plain, 100L << 20, patches, null, null), b = Engine.WriteWhole(plan, pace.Around(under), 100L << 20, patches, null, null);
+            bool same = a.Verified && b.Verified && a.Written == b.Written && plain.Calls.Count > 20 && string.Join("|", plain.Calls.ToArray()) == string.Join("|", under.Calls.ToArray());
+            Check("a drive that is timed is asked for the same, in the same order, byte for byte (" + plain.Calls.Count + " calls)", same);
+            int before = under.Calls.Count;
+            pace.Sample(under, plan.System.Start, plan.System.Size);
+            bool inside = pace.Small == 256, only = true;
+            for (int i = before; i < under.Calls.Count; ++i)
+            {
+                string[] w = under.Calls[i].Split(' ');
+                if (w[0] == "seek") { long at = long.Parse(w[1]); inside &= at >= plan.System.Start && at + 4096 <= plan.System.End && at % 4096 == 0; }
+                else only &= w[0] == "read" && int.Parse(w[1]) <= 4096;
+            }
+            Check("the sample of small reads only reads, inside the partition of the system", inside && only && under.Calls.Count > before + 256);
+            var none = new Pace();
+            none.Sample(new MemoryStream(new byte[100]), 0, 4096 * 8); // (a drive that gives less than it says)
+            Check("what was not measured is not said, and what was is", none.Said(true, true) == "" && new Pace().Said(false, true) == "" && pace.Said(false, true).Length > 20 &&
+                  Pace.Made(118, 24.6, 860).Said(true, true).Contains("118") && Pace.Made(118, 24.6, 860).Said(true, true) != Pace.Made(118, 24.6, 860).Said(false, true) &&
+                  !SendsAway(Pace.Made(4, 1.5, 20).Said(true, true)));
+            File.Delete(file);
         }
 
         // ---- the screenshots

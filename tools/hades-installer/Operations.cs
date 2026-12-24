@@ -114,7 +114,8 @@ namespace Hades.Installer
         // The whole disk for Hades: everything on it is erased and the image is written as it is (USB), or
         // with its boot menus and its partition table changed for a disk inside the PC. diagnostics: with
         // the switch of its diagnostics turned on, and their kernel line (Engine.DiagnosticsKernelLine).
-        public static WriteResult InstallWhole(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure = null)
+        public static WriteResult InstallWhole(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure = null,
+                                               Pace pace = null)
         {
 #if HADES_TESTS
             if (Asked != null)
@@ -126,12 +127,12 @@ namespace Hades.Installer
 #endif
             try
             {
-                return InstallWholeCore(disk, plan, place, diagnostics, report, secure != null && secure.Enabled ? secure : null);
+                return InstallWholeCore(disk, plan, place, diagnostics, report, secure != null && secure.Enabled ? secure : null, pace);
             }
             finally { if (secure != null) secure.Dispose(); }
         }
 
-        static WriteResult InstallWholeCore(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure)
+        static WriteResult InstallWholeCore(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, SbJob secure, Pace pace)
         {
             // (an image for a USB drive that has not been read through is, once: for the identifiers of its own that the disk gets
             // (Identity), which are wherever its menus name its partitions; and with them where its kernel line of the diagnostics
@@ -145,11 +146,11 @@ namespace Hades.Installer
             DiskInfo now = Current(disk, place, plan.Size, Disks.Keeping(plan.Path), true);
             At("current");
             using (DiskPin pin = DiskPin.Take(now, true, ChangedBefore))
-                return InstallWholeOn(pin, disk, plan, place, diagnostics, report, secure, ids, patches);
+                return InstallWholeOn(pin, disk, plan, place, diagnostics, report, secure, ids, patches, pace);
         }
 
         static WriteResult InstallWholeOn(DiskPin pin, DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report,
-                                          SbJob secure, Ids ids, List<Patch> patches)
+                                          SbJob secure, Ids ids, List<Patch> patches, Pace pace)
         {
             // Each volume of the disk written out and dismounted first, taken from the programs that have it open: Windows
             // erases a disk whose volume is in use all the same, and what that volume still had to write must not land on
@@ -164,7 +165,10 @@ namespace Hades.Installer
             if (!after.SameAs(disk) || after.Partitions.Count != 0) throw pin.Changed();
             WriteResult result;
             using (FileStream target = pin.OpenWhole(true))
-                result = Engine.WriteWhole(plan, target, disk.Size, patches, Bar(report), null);
+            {
+                result = Engine.WriteWhole(plan, pace == null ? target : pace.Around(target), disk.Size, patches, Bar(report), null);
+                Sample(pace, target, plan.System.Start, plan.System.Size, result.Verified);
+            }
             Disks.Refresh(disk.Number);
             Log.Line("whole " + place + (diagnostics ? ", diagnostics on (" + Engine.DiagnosticsKernelLineSummary(plan) + ")" : "") + ": " +
                      result.Bytes + " bytes, written " + result.Written + ", read back " + result.ReadBack + "; " + ids.Summary(plan));
@@ -188,6 +192,14 @@ namespace Hades.Installer
                 else secure.NoDrive("the storage of the disk that was written was not found");
             }
             return result;
+        }
+
+        // How fast the drive reads small pieces (Pace), in what was just written and read back
+        static void Sample(Pace pace, System.IO.Stream target, long from, long length, bool verified)
+        {
+            if (pace == null || !verified) return;
+            pace.Sample(target, from, length);
+            Log.Line("speed: " + pace);
         }
 
         // The secret of the drive (SbJob.ProveDrive) in the storage of a disk that was just written: through a handle of the partition,
@@ -273,7 +285,7 @@ namespace Hades.Installer
         // Hades next to what a disk already has: one of its volumes is made smaller, and two partitions
         // are added in the room that leaves. No file of the disk is touched.
         public static void InstallBeside(DiskInfo disk, PartitionInfo volume, long storageSize, ImagePlan plan, bool diagnostics,
-                                         Report report, SbJob secure = null)
+                                         Report report, SbJob secure = null, Pace pace = null)
         {
 #if HADES_TESTS
             if (Asked != null)
@@ -285,13 +297,13 @@ namespace Hades.Installer
 #endif
             try
             {
-                InstallBesideCore(disk, volume, storageSize, plan, diagnostics, report, secure != null && secure.Enabled ? secure : null);
+                InstallBesideCore(disk, volume, storageSize, plan, diagnostics, report, secure != null && secure.Enabled ? secure : null, pace);
             }
             finally { if (secure != null) secure.Dispose(); }
         }
 
         static void InstallBesideCore(DiskInfo disk, PartitionInfo volume, long storageSize, ImagePlan plan, bool diagnostics,
-                                      Report report, SbJob secure)
+                                      Report report, SbJob secure, Pace pace)
         {
             if (!plan.Scanned || !plan.StorageAnywhere)
                 throw new InvalidOperationException(L.T(
@@ -335,11 +347,11 @@ namespace Hades.Installer
 
             At("current");
             using (DiskPin pin = DiskPin.Take(now, true, ChangedBefore))
-                BesideOn(pin, target, need, plan, diagnostics, report, secure, ids, patches);
+                BesideOn(pin, target, need, plan, diagnostics, report, secure, ids, patches, pace);
         }
 
         static void BesideOn(DiskPin pin, PartitionInfo target, long need, ImagePlan plan, bool diagnostics, Report report, SbJob secure,
-                             Ids ids, List<Patch> patches)
+                             Ids ids, List<Patch> patches, Pace pace)
         {
             long oldSize = target.Size, oldEnd = target.End;
             PartitionInfo system = null, storage = null;
@@ -379,7 +391,7 @@ namespace Hades.Installer
                 using (FileStream systemStream = pin.OpenPartition(system.Number, system.Offset, system.Size))
                 {
                     parts[0] = new Engine.Target();
-                    parts[0].Stream = systemStream;
+                    parts[0].Stream = pace == null ? systemStream : pace.Around(systemStream);
                     parts[0].Capacity = system.Size;
                     parts[0].From = plan.System.Start;
                     parts[0].Length = plan.System.Size;
@@ -389,6 +401,7 @@ namespace Hades.Installer
                     parts[1].From = plan.Storage.Start;
                     parts[1].Length = plan.Storage.Size;
                     Engine.Write(plan, parts, patches, Bar(report), null);
+                    Sample(pace, systemStream, 0, plan.System.Size, parts[0].Result.Verified && parts[1].Result.Verified);
                 }
                 Log.Line("beside: system written " + parts[0].Result.Written + ", read back " + parts[0].Result.ReadBack +
                          "; storage written " + parts[1].Result.Written + ", read back " + parts[1].Result.ReadBack);
@@ -445,7 +458,7 @@ namespace Hades.Installer
         // take says to take it from that program (Native.OpenPartition): the user is asked first.
         // twin: another connected drive that is a copy of this one (FindTwin), as the question before it said; null: none.
         public static DiagKeep Update(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, bool take = false,
-                                      SbJob secure = null, Twin twin = null)
+                                      SbJob secure = null, Twin twin = null, Pace pace = null)
         {
 #if HADES_TESTS
             if (Asked != null)
@@ -457,12 +470,13 @@ namespace Hades.Installer
 #endif
             try
             {
-                return UpdateCore(disk, plan, place, diagnostics, report, take, secure != null && secure.Enabled ? secure : null, twin);
+                return UpdateCore(disk, plan, place, diagnostics, report, take, secure != null && secure.Enabled ? secure : null, twin, pace);
             }
             finally { if (secure != null) secure.Dispose(); }
         }
 
-        static DiagKeep UpdateCore(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, bool take, SbJob secure, Twin twin)
+        static DiagKeep UpdateCore(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, bool take, SbJob secure, Twin twin,
+                                   Pace pace)
         {
             report(0, L.T("Preparing the update..."));
             // (only the system partition of Hades is written, through a handle that cannot write outside it)
@@ -471,7 +485,7 @@ namespace Hades.Installer
             DiskInfo now = Current(disk, place, 0, keep, false);
             At("current");
             using (DiskPin pin = DiskPin.Take(now, true, ChangedBefore))
-                return UpdateOn(pin, plan, diagnostics, report, take, secure, keep, twin);
+                return UpdateOn(pin, plan, diagnostics, report, take, secure, keep, twin, pace);
         }
 
         // What names the LibreELEC Hades of a disk (Twin), read only
@@ -535,7 +549,8 @@ namespace Hades.Installer
 
         // (what is read of the disk before its system partition is taken is read while the pin says that it is that disk: what is
         // decided from it is about that disk)
-        static DiagKeep UpdateOn(DiskPin pin, ImagePlan plan, bool diagnostics, Report report, bool take, SbJob secure, Keep keep, Twin twin)
+        static DiagKeep UpdateOn(DiskPin pin, ImagePlan plan, bool diagnostics, Report report, bool take, SbJob secure, Keep keep, Twin twin,
+                                 Pace pace)
         {
             DiskInfo now = pin.Disk;
             PartitionInfo system, storage;
@@ -607,7 +622,7 @@ namespace Hades.Installer
                 Log.Line("update: hades-diag before writing: " + kept.Summary());
                 var all = new List<Patch>(patches);
                 all.AddRange(kept.Patches);
-                part.Stream = stream;
+                part.Stream = pace == null ? stream : pace.Around(stream);
                 part.Capacity = system.Size;
                 part.From = plan.System.Start;
                 part.Length = plan.System.Size;
@@ -626,6 +641,7 @@ namespace Hades.Installer
                     using (FileStream store = pin.OpenPartition(storage.Number, storage.Offset, storage.Size))
                         Identity.RenewStorage(store, storage.Size, renewed);
                 Engine.Write(plan, new[] { part }, all, Bar(report), null);
+                Sample(pace, stream, 0, plan.System.Size, part.Result.Verified);
                 if (part.Result.Verified) DiagFolder.Confirm(kept, DiagFolder.Reader(stream, system.Size), system.Size);
             }
             Disks.Refresh(now.Number);

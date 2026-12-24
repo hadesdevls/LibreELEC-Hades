@@ -2396,7 +2396,7 @@ namespace Hades.Installer
                                   "the disk that this program is on (" + ownLetter + ":) is offered: " + offered +
                                   "; to make room, the button is on: " + roomReady + " (" + roomStatus + "); whole, the button is on: " +
                                   wholeReady + " (" + wholeStatus + "); another disk whole, the button is on: " + otherWholeReady + "\r\n");
-                form.ShowDone(second, Place.Internal, false);
+                form.ShowDone(second, Place.Internal, false, null, null, Pace.Made(3214, 1870, 9400));
                 Save(form, Path.Combine(directory, "5-done.png"));
                 // With the panel of "done" on show, a device that comes or goes and a display of another scale: what is behind
                 // the panel stays hidden (the keyboard cannot reach it there), the list of disks is not made again, and the
@@ -2566,7 +2566,7 @@ namespace Hades.Installer
                 kept.State = DiagKeep.Outcome.Kept;
                 kept.Verified = true;
                 kept.Files = 137;
-                form.ShowDone(has, Place.Usb, true, kept);
+                form.ShowDone(has, Place.Usb, true, kept, null, Pace.Made(118, 24.6, 860));
                 Save(form, Path.Combine(directory, "8-updated.png"));
                 bool restartDone = form.DoneRestartOffered;
                 // (and with the choices of its boot menus carried: 3 s and HDR over HDMI on the Intel graphics)
