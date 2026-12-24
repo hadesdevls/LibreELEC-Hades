@@ -30,6 +30,7 @@
 # meanwhile. Whoever does not want that deletes DIAG-OFF.TXT from the boot partition: without that file they are only
 # turned on by a person.
 #   kodi-failed-notice start   (ExecStartPre: when Kodi starts)
+#   kodi-failed-notice note    (ExecStartPost: next to Kodi, which does not wait for it)
 #   kodi-failed-notice stop    (ExecStopPost: reads SERVICE_RESULT, EXIT_CODE and EXIT_STATUS from systemd)
 
 TTY=/dev/tty1
@@ -94,8 +95,22 @@ if [ "$1" = "start" ]; then
       [ -r ${model} ] && read -r model <${model} && [ -n "${model}" ] && echo "${model}" && break 2
     done
   done >${DRIVE}
-  # and the language of it, which is in a file of the drive
-  (. ${FUNCTIONS}; screen_lang) >${DRIVE}.lang
+  exit 0
+fi
+
+# the whole notice of a drive that is gone: its language and its texts are on the drive too
+if [ "$1" = "note" ]; then
+  . ${FUNCTIONS}
+  told=$(screen_told)
+  name=""
+  [ -r ${DRIVE} ] && read -r name <${DRIVE}
+  {
+    screen_say "${told}" 34807
+    [ -z "${name}" ] || printf '    %s\n' "${name}"
+    printf '\n'
+    screen_say "${told}" 34808
+    screen_say "${told}" 34809
+  } >${DRIVE}.new && mv ${DRIVE}.new ${DRIVE}.text
   exit 0
 fi
 
@@ -104,28 +119,22 @@ fi
 if drive_gone; then
   name=""
   [ -r ${DRIVE} ] && read -r name <${DRIVE}
-  name=${name:+ (${name})}
-  lang=""
-  [ -r ${DRIVE}.lang ] && read -r lang <${DRIVE}.lang
   {
     printf '\033[2J\033[H\n\n'
-    case "${lang}" in
-      es_*)
-        printf '    La unidad desde la que funciona LibreELEC Hades%s ha dejado de responder, y su interfaz\n' "${name}"
-        printf '    (Kodi) no puede seguir sin ella.\n'
-        printf '    Comprueba cómo está conectada (si es USB, prueba con otro puerto) y reinicia el PC:\n'
-        printf '    Ctrl+Alt+Supr, o su botón de encendido.\n'
-        ;;
-      *)
-        printf '    The drive that LibreELEC Hades runs from%s stopped answering, and its interface\n' "${name}"
-        printf '    (Kodi) cannot go on without it.\n'
-        printf '    Check how it is connected (for a USB drive, another USB port may help), and restart the PC:\n'
-        printf '    Ctrl+Alt+Del, or its power button.\n'
-        ;;
-    esac
+    # (Kodi ended before the note was there: in English)
+    if [ -r ${DRIVE}.text ]; then
+      while IFS= read -r line; do
+        printf '%s\n' "${line}"
+      done <${DRIVE}.text
+    else
+      printf '    LibreELEC Hades cannot go on: its drive stopped answering\n%s\n' "${name:+    ${name}
+}"
+      printf '    Check how it is connected. For a USB drive, another USB port may help.\n'
+      printf '    Then restart the PC with Ctrl+Alt+Del or with its power button.\n'
+    fi
   } >${TTY} 2>/dev/null
   echo text >${SHOWN}
-  echo "kodi-failed-notice: the drive that the system runs from${name} is gone: the notice is on the console, and Kodi is not started again"
+  echo "kodi-failed-notice: the drive that the system runs from${name:+ (${name})} is gone: the notice is on the console, and Kodi is not started again"
   # (it may not be in memory: then systemd tries again every 2 s, and the notice stays)
   systemctl --no-block stop kodi.service
   exit 0
@@ -210,32 +219,23 @@ if [ ${r} = 0 ]; then
 fi
 echo "kodi-failed-notice: ${said}"
 
+told=$(screen_told)
 {
   printf '\033[2J\033[H\n\n'
-  case "${lang}" in
-    es_*)
-      printf '    La interfaz de LibreELEC Hades (Kodi) tarda en arrancar: se ha detenido %s veces seguidas,\n' "${n}"
-      printf '    y lo sigue intentando. Si no aparece en un minuto, apaga el PC con su botón y vuelve a encenderlo.\n'
-      if [ ${diag} = on ]; then
-        printf '    El diagnóstico está activado: se guarda en la carpeta hades-diag de la partición de arranque (LIBREELEC).\n'
-      else
-        printf '    Para guardar lo ocurrido para un informe, activa el diagnóstico: en la partición de arranque (LIBREELEC),\n'
-        printf '    cambia el nombre de DIAG-OFF.TXT a DIAG-ON.TXT y vuelve a arrancar.\n'
-      fi
-      printf '    Registro de Kodi: /storage/.kodi/temp/kodi.log\n\n'
-      ;;
-    *)
-      printf '    The interface of LibreELEC Hades (Kodi) is taking long to start: it stopped %s times in a row,\n' "${n}"
-      printf '    and it keeps trying. If it does not appear in a minute, turn the PC off with its button, and on again.\n'
-      if [ ${diag} = on ]; then
-        printf '    The diagnostics are on: they are saved in the folder hades-diag of the boot partition (LIBREELEC).\n'
-      else
-        printf '    To keep what happened for a report, turn on the diagnostics: on the boot partition (LIBREELEC), rename\n'
-        printf '    DIAG-OFF.TXT to DIAG-ON.TXT and start again.\n'
-      fi
-      printf '    Kodi log: /storage/.kodi/temp/kodi.log\n\n'
-      ;;
-  esac
+  screen_say "${told}" 34757
+  screen_say "${told}" 34758
+  printf '\n'
+  screen_say "${told}" 34759
+  screen_say "${told}" 34760
+  printf '\n'
+  if [ ${diag} = on ]; then
+    screen_say "${told}" 34761
+    screen_say "${told}" 34762
+    printf '\n'
+  fi
+  # (what the code of the picture opens)
+  printf '    %s\n' "$(cat ${SCREEN_KIT}/help.address)"
+  printf '    Kodi (%s): /storage/.kodi/temp/kodi.log\n' "${n}"
   printf '    %s\n' "${PRETTY_NAME}"
 } >${TTY} 2>/dev/null
 echo text >${SHOWN}

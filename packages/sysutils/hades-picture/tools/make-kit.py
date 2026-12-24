@@ -5,6 +5,8 @@
 
   <out>/texts/<language>   the texts of TEXTS, each "<number> <text>", from the catalogs of LibreELEC-settings (which
                            is where they are translated); what a language lacks is left out, and is said in English
+  <out>/console/<language> the texts of CONSOLE, the same way, of each language that has them all with letters that the
+                           console can show
   <out>/fonts/<nn>-<name>  the typefaces, in the order in which a letter is looked for: the first one whole, the
                            others with the letters of those texts that none before them has
   <out>/help.qr            the code of the address of the help, rows of 1 (dark) and 0
@@ -30,7 +32,11 @@ ENGLISH = 'en_gb'
 # with nothing of the person, and the screens themselves.
 TEXTS = ((31600, 31600), (31660, 31674), (31770, 31779), (31840, 31840), (31914, 31914), (34031, 34039), (34600, 34600),
          (34633, 34634), (34639, 34639), (34641, 34641), (34643, 34643), (34662, 34662), (34664, 34664), (34672, 34672),
-         (34677, 34681), (34691, 34691), (34700, 34702), (34715, 34799))
+         (34677, 34681), (34691, 34691), (34700, 34702), (34715, 34799),
+         (34807, 34809))
+# What the console writes where no picture can be drawn (kodi-display-notice, kodi-failed-notice). Its font has the letters
+# of code page 437, as the map of the kernel (drivers/tty/vt/cp437.uni)
+CONSOLE = (*range(34755, 34763), 34807, 34808, 34809)
 # (letters of the names of a drive or of a file that no text needs: Latin, Greek and Cyrillic)
 ALWAYS = ((0x20, 0x7e), (0xa0, 0x17f), (0x370, 0x3ff), (0x400, 0x45f), (0x2010, 0x2026), (0x20ac, 0x20ac))
 
@@ -73,6 +79,11 @@ def catalogs(settings):
             yield lang, texts
 
 
+def on_console(texts):
+    said = [texts.get(n, '') for n in CONSOLE]
+    return all(said) and not any(c.encode('cp437', 'ignore') == b'' for t in said for c in t)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', required=True)
@@ -83,7 +94,7 @@ def main():
     a = ap.parse_args()
 
     shutil.rmtree(a.out, ignore_errors=True)
-    for d in ('texts', 'fonts'):
+    for d in ('texts', 'console', 'fonts'):
         os.makedirs(os.path.join(a.out, d))
     all_texts = dict(catalogs(a.settings))
     if not all_texts.get(ENGLISH):
@@ -98,6 +109,11 @@ def main():
             with open(os.path.join(a.out, 'texts', lang), 'w', encoding='utf-8', newline='\n') as f:
                 f.writelines(f'{n} {t}\n' for n, t in sorted(texts.items()))
             letters |= {ord(c) for t in texts.values() for c in t}
+        if on_console(texts):
+            with open(os.path.join(a.out, 'console', lang), 'w', encoding='utf-8', newline='\n') as f:
+                f.writelines(f'{n} {texts[n]}\n' for n in CONSOLE)
+        elif lang == ENGLISH:
+            sys.exit('make-kit: the console cannot write its notices in English')
 
     letters.discard(0x0a)
     must = {ord(c) for texts in all_texts.values() for t in texts.values() for c in t}
