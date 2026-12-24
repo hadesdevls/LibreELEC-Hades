@@ -2951,6 +2951,7 @@ hades_update_backup() {
   rc=$?
   if [ "$rc" = 0 ] && grep -q '^hades_update: a copy of the settings is kept in ' "$log" 2>/dev/null; then
     StopProgress "done"
+    hades_copies_keep "$(sed -n 's/^hades_update: a copy of the settings is kept in \(.*\)$/\1/p' "$log" | tail -n 1)"
   else
     StopProgress "not made"
     tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //'
@@ -2959,6 +2960,19 @@ hades_update_backup() {
   fi
   hades_update_say "$(tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //')"
   return 0
+}
+
+# What a copy of the settings held when it was made: its SHA-256 and its name (which has the day), kept on the boot partition (the
+# decision hades-copies, the last 8), which nothing of the system can write once it is sealed. The settings say, before a
+# copy is put back, whether it is still the one that was made: the storage, where the copies are, can be written.
+hades_copies_keep() {
+  local f=$1 sum list
+  [ -f "$f" ] && [ ! -L "$f" ] || return 0
+  sum=$(hades-verity sum "$f" 2>/dev/null | awk '{ print $1 }')
+  [ ${#sum} = 64 ] || return 0
+  list=$(hades_decision hades-copies) || list=""
+  { echo "$list" | grep . | grep -v " ${f##*/}\$" | tail -n 7; echo "$sum ${f##*/}"; } |
+    hades_decision_keep hades-copies
 }
 
 hades_update_gate() {
@@ -6126,6 +6140,7 @@ hades_decisions_read() {
   HADES_AGAIN_WRITABLE=$(hades_decision_lines hades-writable)
   HADES_AGAIN_BOOT=$(hades_decision_lines $HADES_BOOT_ALLOWED)
   HADES_AGAIN_SCRIPTS=$(hades_decision_lines hades-scripts)
+  HADES_AGAIN_COPIES=$(hades_decision_lines hades-copies)
 }
 
 hades_decisions_again() {
@@ -6133,6 +6148,7 @@ hades_decisions_again() {
   [ -z "$HADES_AGAIN_WRITABLE" ] || echo "$HADES_AGAIN_WRITABLE" | hades_decision_keep hades-writable
   [ -z "$HADES_AGAIN_BOOT" ] || echo "$HADES_AGAIN_BOOT" | hades_decision_keep $HADES_BOOT_ALLOWED
   [ -z "$HADES_AGAIN_SCRIPTS" ] || echo "$HADES_AGAIN_SCRIPTS" | hades_decision_keep hades-scripts
+  [ -z "$HADES_AGAIN_COPIES" ] || echo "$HADES_AGAIN_COPIES" | hades_decision_keep hades-copies
   if [ "$HADES_SYSTEM_IS" = owner ] || [ "$HADES_SYSTEM_IS" = always ]; then
     hades_flash_open hades-verity seal "/sysroot/flash/$IMAGE_SYSTEM" "/sysroot$HADES_SB_SLOT" /sysroot/flash/HADES-SB.CER ||
       hades_system_say "that this system starts always could not be signed with the new key: the next start asks again"

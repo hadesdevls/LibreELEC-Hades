@@ -434,6 +434,7 @@ hades_sb_installed() { [ "$SECURE" = yes ]; }
 hades_sb_slot_state() { echo "$SLOT"; }
 hades_sb_missing() { echo "$MISSING"; }
 hades_drive_setup() { HADES_DRIVE_SB=$RUNNING; }
+hades_copies_keep() { echo "copy noted: $1"; }
 hades_confirm() { echo "ask $1 $2${3:+ [$3]}"; return "$ANSWER"; }
 hades_in_sysroot() {
     echo "call $5"
@@ -467,6 +468,7 @@ hades_in_sysroot() {
         output = self.boot('hades_other_prepare && hades_update_gate && hades_update_backup', answer=0)
         self.assertEqual(output.count('ask other '), 1)
         self.assertIn('call backup-other', output)
+        self.assertIn('copy noted: test\n', output)
         self.assertIn('rc=0 other=yes root=' + str(self.stage), output)
         output = self.boot('hades_other_prepare && hades_update_backup', answer=0, failure=1)
         self.assertIn('rc=1 other=yes', output)

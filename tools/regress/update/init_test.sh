@@ -45,7 +45,7 @@
 #     the boot partition is written; hades_update_used after the gate and after the proof of Secure Boot.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths
 # (/update, /sysroot, /tmp, "/flash/) moved under a folder of the test; hades_in_sysroot, StartProgress, StopProgress,
-# hades_update_say, hades_update_result, hades_update_fail, hades_sb_installed, hades_sb_on,
+# hades_update_say, hades_update_result, hades_update_fail, hades_sb_installed, hades_sb_on, hades_copies_keep,
 # hades_sb_say, hades_sb_fail,
 # hades_confirm, hades_confirm_flash, mount and sync are stand-ins.
 # Usage: init_test.sh <busybox> <init> [<hades-verity>] (an init of before 3.0 needs none)
@@ -114,6 +114,7 @@ hades_update_fail() { echo "\$1 \$2 \$3" >> \$R/result; }
 hades_sb_installed() { [ -f \$R/sb ]; }
 # (sb: the boot partition is prepared for Secure Boot; sboff: it is off in the firmware)
 hades_sb_on() { [ -f \$R/sb ] && [ ! -f \$R/sboff ]; }
+hades_copies_keep() { echo "\$1" >> \$R/copies; }
 hades_sb_say() { echo "\$1" >> \$R/kmsg; }
 hades_sb_fail() { echo "sb-fail: \$1" >> \$R/result; }
 hades_confirm() { echo "\$1|\$2" >> \$R/asked; return \$(cat \$R/press); }
@@ -233,6 +234,7 @@ checks() { # the checks, on the init $1
   ok $(has calls "backup $((1000 + 2000 + 16 * 1024 * 1024))\$"; echo $?) \
     'backup: its reserve is what hades_update_flash needs next (KERNEL and SYSTEM of before, 16 MiB)'
   ok $(has out 'stop: done' && has out 'returned 0' && has kmsg 'a copy of the settings is kept'; echo $?) 'backup: made, said'
+  ok $([ "$(cat "$R/copies" 2> /dev/null)" = /storage/.hades-update/backups/x ]; echo $?) 'backup: the sum of the copy is kept'
   setup; echo 2 > "$R/rc"; echo 'hades_update: no copy of the settings: the storage needs 12 MB more free space for it' > "$R/answer"
   harness hades_update_backup
   ok $(has out 'stop: not made' && has out 'needs 12 MB' && has out 'The update goes on' && has out 'returned 0'; echo $?) \
@@ -535,6 +537,7 @@ M47|s/^  hades_flash_open hades-verity put \/flash hades-update-anchor .*$/  :/
 M48|s/^  \[ -z "\$why" \] || HADES_UPDATE_UNSURE=.*$/  :/
 M49|/^hades_update_gate() {$/,/^}$/s/^  hades_sb_on \&\& return 0$/  hades_sb_installed \&\& return 0/
 M50|/^hades_update_incoming() {$/,/^}$/s/^  if ! hades_sb_on /  if ! hades_sb_installed /
+M51|/^    hades_copies_keep /d
 MUT
 echo "$CAUGHT of $N mutations caught"
 [ $rc = 0 ] && [ $CAUGHT = $N ] && exit 0
