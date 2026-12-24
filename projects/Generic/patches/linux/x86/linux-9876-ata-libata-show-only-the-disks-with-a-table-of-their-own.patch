@@ -1,0 +1,970 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:22:33 +0000
+Subject: [PATCH] ata: libata: show only the disks with a table of their own
+
+On a host with ATA_HOST_OWN_TABLE the firmware of the PC may have
+joined some disks into a volume that Linux does not know, and left the
+others on their own. If all of them were shown, a part of a RAID 0
+would come out as a disk with a broken table, or with none, that an
+installer offers and a program formats; and a half of a mirror as a
+disk like any other.
+
+What a disk has on it tells. A GUID partition table has a copy of its
+header in the last sector of its disk (UEFI specification, 5.3.2). A
+disk is shown only when the two copies are whole and equal, the second
+one is in the last sector of that very disk, and all that they name is
+inside it. The table of a volume speaks of the size of the volume, and
+the last sector of the volume is not that of the disk. An MBR has no
+copy, so a disk with one is not shown, whatever it is.
+
+A table of its own is not all:
+
+- The halves of a mirror that takes the whole of its disks have one
+  each, the same: disks with the same GUID are not shown.
+
+- A disk that was used before it was joined may still have its old
+  table. Where the disks that are left out do not add up to the volumes
+  that they speak of, none is shown.
+
+The error handler looks at each new disk, with reads only and before
+anything else can reach it, and it is decided once the first probe of
+every such host is over, before the first program runs. A disk that is
+not shown gets no SCSI device: it has no block device and no /dev/sg,
+and a scan does not bring it. The kernel log says which, and why.
+
+The rules are pure functions in hades_raid_rules.h, which the build host
+tests with each check taken out in turn. No host sets the flag yet.
+---
+ drivers/ata/Makefile           |   2 +-
+ drivers/ata/hades_raid.c       | 352 ++++++++++++++++++++++++++++++
+ drivers/ata/hades_raid_rules.h | 376 ++++++++++++++++++++++++++++++++-
+ drivers/ata/libata-core.c      |   2 +
+ drivers/ata/libata-eh.c        |   8 +
+ drivers/ata/libata-scsi.c      |  10 +-
+ drivers/ata/libata.h           |  22 ++
+ include/linux/libata.h         |   5 +
+ 8 files changed, 771 insertions(+), 6 deletions(-)
+ create mode 100644 drivers/ata/hades_raid.c
+
+diff --git a/drivers/ata/Makefile b/drivers/ata/Makefile
+index 20b400a..f531746 100644
+--- a/drivers/ata/Makefile
++++ b/drivers/ata/Makefile
+@@ -124,7 +124,7 @@ obj-$(CONFIG_ATA_GENERIC)	+= ata_generic.o
+ obj-$(CONFIG_PATA_LEGACY)	+= pata_legacy.o
+ 
+ libata-y	:= libata-core.o libata-scsi.o libata-eh.o \
+-	libata-transport.o libata-trace.o
++	libata-transport.o libata-trace.o hades_raid.o
+ libata-$(CONFIG_SATA_HOST)	+= libata-sata.o
+ libata-$(CONFIG_ATA_SFF)	+= libata-sff.o
+ libata-$(CONFIG_SATA_PMP)	+= libata-pmp.o
+diff --git a/drivers/ata/hades_raid.c b/drivers/ata/hades_raid.c
+new file mode 100644
+index 0000000..5950c57
+--- /dev/null
++++ b/drivers/ata/hades_raid.c
+@@ -0,0 +1,352 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Hades: the disks of a SATA controller in RAID mode
++ *
++ * Copyright (C) 2026 LibreELEC Hades
++ *
++ * A host with ATA_HOST_OWN_TABLE may have disks that the firmware of the PC
++ * joined into a volume that Linux does not know. Each new disk is looked at
++ * once, by the error handler that finds it, before anything else can reach it;
++ * and once every port of every such host has been probed, it is decided which of
++ * the disks are on their own (hades_raid_rules.h). Those get their SCSI device.
++ * The others keep to libata: no block device, no /dev/sg, nothing for a
++ * program, whoever runs it, to mount, share, offer or write.
++ *
++ * At boot that is over before the first program runs. A disk that comes later is
++ * decided on with what is known of all that were seen, also of those that are
++ * gone; what was decided of a disk stands for as long as it is attached.
++ */
++#include <linux/async.h>
++#include <linux/ata.h>
++#include <linux/libata.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
++
++#include "libata.h"
++#include "hades_raid_rules.h"
++
++/* a disk that has just been reset may take its time over the first read */
++#define HADES_RAID_READ_TIMEOUT	15000
++/* more than any PC has; with more, no other disk is shown */
++#define HADES_RAID_DISKS	64
++
++struct hades_raid_entry {
++	struct list_head	list;
++	struct ata_device	*dev;		/* NULL once it is gone */
++	struct hades_raid_disk	disk;
++	u8			verdict;	/* enum hades_raid_why */
++	bool			scan;		/* shown, its port not scanned yet */
++	char			model[ATA_ID_PROD_LEN + 1];
++	char			serial[ATA_ID_SERNO_LEN + 1];
++};
++
++static LIST_HEAD(hades_raid_list);
++static unsigned int hades_raid_count;
++/* a disk was seen that is not in the list */
++static bool hades_raid_lost;
++static DEFINE_MUTEX(hades_raid_lock);
++
++/*
++ * The ports whose first probe is not over; and, with libata in the kernel, the
++ * boot itself, since another controller may come until the drivers are done.
++ */
++#ifdef MODULE
++static atomic_t hades_raid_unfinished = ATOMIC_INIT(0);
++#else
++static atomic_t hades_raid_unfinished = ATOMIC_INIT(1);
++#endif
++
++static const struct {
++	const char *word;	/* for programs */
++	const char *text;	/* for the kernel log */
++} hades_raid_why[] = {
++	[HADES_RAID_OWN] = { "own", "on its own, shown read only" },
++	[HADES_RAID_UNREAD] = { "unread", "left alone: it could not be read" },
++	[HADES_RAID_NO_TABLE] = { "no-table", "left alone: it has no table of partitions" },
++	[HADES_RAID_MBR] = { "mbr", "left alone: an MBR has no copy that shows that the disk is on its own" },
++	[HADES_RAID_ONE_COPY] = { "one-copy", "left alone: the two copies of its GPT are not both whole and equal" },
++	[HADES_RAID_OTHER_SIZE] = { "other-size", "left alone: its table is that of a disk of another size" },
++	[HADES_RAID_UNCLEAR] = { "unclear", "left alone: its table does not follow the rules of a GPT" },
++	[HADES_RAID_TWIN] = { "twin", "left alone: another disk has the same table, as in a mirror" },
++	[HADES_RAID_MISSING] = { "missing", "left alone: a volume here lacks disks, and this may be one of them" },
++	[HADES_RAID_WAITING] = { "waiting", "not decided yet" },
++};
++
++static int hades_raid_read(void *ctx, u64 lba, u32 count, u8 *buf)
++{
++	struct ata_device *dev = ctx;
++	struct ata_taskfile tf;
++	bool lba48 = dev->flags & ATA_DFLAG_LBA48;
++	bool dma = ata_dma_enabled(dev);
++
++	if (!(dev->flags & ATA_DFLAG_LBA))
++		return -EIO;
++	if (!lba48 && lba + count > BIT_ULL(28))
++		return -EIO;
++
++again:
++	ata_tf_init(dev, &tf);
++	tf.flags |= ATA_TFLAG_ISADDR | ATA_TFLAG_DEVICE | ATA_TFLAG_LBA;
++	tf.device |= ATA_LBA;
++	tf.nsect = count;
++	tf.lbal = lba;
++	tf.lbam = lba >> 8;
++	tf.lbah = lba >> 16;
++	if (lba48) {
++		tf.flags |= ATA_TFLAG_LBA48;
++		tf.hob_nsect = count >> 8;
++		tf.hob_lbal = lba >> 24;
++		tf.hob_lbam = lba >> 32;
++		tf.hob_lbah = lba >> 40;
++	} else {
++		tf.device |= (lba >> 24) & 0xf;
++	}
++	if (dma) {
++		tf.protocol = ATA_PROT_DMA;
++		tf.command = lba48 ? ATA_CMD_READ_EXT : ATA_CMD_READ;
++	} else {
++		tf.protocol = ATA_PROT_PIO;
++		tf.command = lba48 ? ATA_CMD_PIO_READ_EXT : ATA_CMD_PIO_READ;
++	}
++	if (!ata_exec_internal(dev, &tf, NULL, DMA_FROM_DEVICE, buf,
++			       count * ata_id_logical_sector_size(dev->id),
++			       HADES_RAID_READ_TIMEOUT))
++		return 0;
++	if (dma && !ata_port_is_frozen(dev->link->ap)) {
++		dma = false;
++		goto again;
++	}
++	return -EIO;
++}
++
++/* the disk is known from now on; what was known of it when it was here before is dropped */
++static void hades_raid_remember(struct hades_raid_entry *e)
++{
++	struct hades_raid_entry *old;
++
++	list_for_each_entry(old, &hades_raid_list, list) {
++		if (old->dev || strcmp(old->model, e->model) ||
++		    strcmp(old->serial, e->serial))
++			continue;
++		list_del(&old->list);
++		kfree(old);
++		hades_raid_count--;
++		break;
++	}
++	if (hades_raid_count >= HADES_RAID_DISKS) {
++		hades_raid_lost = true;
++		kfree(e);
++		return;
++	}
++	list_add_tail(&e->list, &hades_raid_list);
++	hades_raid_count++;
++}
++
++/**
++ * hades_raid_examine - look at a new disk of a host in RAID mode
++ * @dev: the device, just configured
++ *
++ * Nothing but reads. LOCKING: kernel thread context, of the error handler.
++ *
++ * RETURNS: 0, or -EAGAIN where the port has to be reset first: a read did not
++ * come back. It is tried once more then, and after that the disk is one that
++ * cannot be read.
++ */
++int hades_raid_examine(struct ata_device *dev)
++{
++	struct ata_port *ap = dev->link->ap;
++	struct hades_raid_entry *e;
++	u8 *buf;
++
++	if (!(ap->host->flags & ATA_HOST_OWN_TABLE) || dev->hades_raid ||
++	    (dev->class != ATA_DEV_ATA && dev->class != ATA_DEV_ZAC))
++		return 0;
++
++	e = kzalloc_obj(*e);
++	buf = kmalloc(2 * HADES_RAID_CHUNK, GFP_KERNEL);
++	if (e && buf) {
++		e->dev = dev;
++		e->verdict = HADES_RAID_WAITING;
++		e->disk.sectors = dev->n_sectors;
++		e->disk.sector_size = ata_id_logical_sector_size(dev->id);
++		ata_id_c_string(dev->id, e->model, ATA_ID_PROD, sizeof(e->model));
++		ata_id_c_string(dev->id, e->serial, ATA_ID_SERNO, sizeof(e->serial));
++		hades_raid_look(&e->disk, hades_raid_read, dev, buf,
++				buf + HADES_RAID_CHUNK);
++		if (ata_port_is_frozen(ap) && !dev->hades_raid_tries++) {
++			kfree(buf);
++			kfree(e);
++			return -EAGAIN;
++		}
++	}
++	kfree(buf);
++
++	mutex_lock(&hades_raid_lock);
++	dev->hades_raid = HADES_RAID_DEV_LOOKED;
++	if (e && buf) {
++		hades_raid_remember(e);
++	} else {
++		hades_raid_lost = true;
++		kfree(e);
++	}
++	mutex_unlock(&hades_raid_lock);
++	return ata_port_is_frozen(ap) ? -EAGAIN : 0;
++}
++
++/* the device is disabled: what is known of the disk is kept, the device is not */
++void hades_raid_forget(struct ata_device *dev)
++{
++	struct hades_raid_entry *e;
++
++	if (!(dev->link->ap->host->flags & ATA_HOST_OWN_TABLE))
++		return;
++	mutex_lock(&hades_raid_lock);
++	list_for_each_entry(e, &hades_raid_list, list) {
++		if (e->dev != dev)
++			continue;
++		e->dev = NULL;
++		e->scan = false;
++	}
++	mutex_unlock(&hades_raid_lock);
++}
++
++/* every disk that waits is decided on, with all that are known; under the lock */
++static void hades_raid_decide(void)
++{
++	const struct hades_raid_disk *disks[HADES_RAID_DISKS];
++	struct hades_raid_entry *e;
++	unsigned int n = 0, i = 0;
++
++	list_for_each_entry(e, &hades_raid_list, list)
++		disks[n++] = &e->disk;
++	list_for_each_entry(e, &hades_raid_list, list) {
++		if (e->dev && e->verdict == HADES_RAID_WAITING) {
++			e->verdict = hades_raid_verdict(disks, n, i);
++			if (e->verdict == HADES_RAID_OWN && hades_raid_lost)
++				e->verdict = HADES_RAID_MISSING;
++			if (e->verdict == HADES_RAID_OWN) {
++				WRITE_ONCE(e->dev->hades_raid, HADES_RAID_DEV_SHOWN);
++				e->scan = true;
++			}
++			ata_dev_notice(e->dev, "controller in RAID mode: %s\n",
++				       hades_raid_why[e->verdict].text);
++		}
++		i++;
++	}
++}
++
++/**
++ * hades_raid_ready - decide on the disks before a port is scanned
++ * @ap: the port
++ *
++ * Nothing is decided while a port of such a host is still in its first probe:
++ * its disks wait, and are shown from there.
++ */
++void hades_raid_ready(struct ata_port *ap)
++{
++	if (!(ap->host->flags & ATA_HOST_OWN_TABLE))
++		return;
++	mutex_lock(&hades_raid_lock);
++	if (!atomic_read(&hades_raid_unfinished))
++		hades_raid_decide();
++	mutex_unlock(&hades_raid_lock);
++}
++
++/* the first port, in their order, with a disk to be shown; its host is held */
++static struct ata_port *hades_raid_next(void)
++{
++	struct hades_raid_entry *e;
++	struct ata_port *ap = NULL;
++
++	list_for_each_entry(e, &hades_raid_list, list)
++		if (e->scan && (!ap || e->dev->link->ap->print_id < ap->print_id))
++			ap = e->dev->link->ap;
++	if (!ap)
++		return NULL;
++	list_for_each_entry(e, &hades_raid_list, list)
++		if (e->scan && e->dev->link->ap == ap)
++			e->scan = false;
++	ata_host_get(ap->host);
++	return ap;
++}
++
++/* all the disks are known: those that are on their own get their SCSI devices */
++static void hades_raid_show(void)
++{
++	struct ata_port *ap;
++
++	mutex_lock(&hades_raid_lock);
++	if (!atomic_read(&hades_raid_unfinished))
++		hades_raid_decide();
++	while ((ap = hades_raid_next())) {
++		mutex_unlock(&hades_raid_lock);
++		mutex_lock(&ap->scsi_scan_mutex);
++		if (!(ap->pflags & (ATA_PFLAG_UNLOADING | ATA_PFLAG_UNLOADED)))
++			ata_scsi_scan_host(ap, 1);
++		mutex_unlock(&ap->scsi_scan_mutex);
++		ata_host_put(ap->host);
++		mutex_lock(&hades_raid_lock);
++	}
++	mutex_unlock(&hades_raid_lock);
++}
++
++/* the ports of @host are about to be probed */
++void hades_raid_host_probing(struct ata_host *host)
++{
++	if (host->flags & ATA_HOST_OWN_TABLE)
++		atomic_add(host->n_ports, &hades_raid_unfinished);
++}
++
++/* the first probe of a port is over */
++void hades_raid_port_probed(struct ata_port *ap)
++{
++	if ((ap->host->flags & ATA_HOST_OWN_TABLE) &&
++	    atomic_dec_and_test(&hades_raid_unfinished))
++		hades_raid_show();
++}
++
++#ifndef MODULE
++/*
++ * The drivers of the controllers are done. The kernel waits for the ports that
++ * are still being probed before it runs the first program.
++ */
++static int __init hades_raid_boot(void)
++{
++	if (atomic_dec_and_test(&hades_raid_unfinished))
++		hades_raid_show();
++	return 0;
++}
++late_initcall_sync(hades_raid_boot);
++#endif
++
++/**
++ * hades_raid_print - the disks of a host in RAID mode, for sysfs
++ * @host: the host
++ * @buf: a page
++ *
++ * One line for each disk: its ATA name, "shown" or "hidden", why in one word,
++ * its size in bytes and its model.
++ */
++ssize_t hades_raid_print(struct ata_host *host, char *buf)
++{
++	struct hades_raid_entry *e;
++	ssize_t len = 0;
++
++	mutex_lock(&hades_raid_lock);
++	list_for_each_entry(e, &hades_raid_list, list) {
++		if (!e->dev || e->dev->link->ap->host != host)
++			continue;
++		len += sysfs_emit_at(buf, len, "ata%u.%02u %s %s %llu %s\n",
++				     e->dev->link->ap->print_id,
++				     e->dev->link->pmp + e->dev->devno,
++				     e->verdict == HADES_RAID_OWN ? "shown" : "hidden",
++				     hades_raid_why[e->verdict].word,
++				     e->disk.sectors * e->disk.sector_size, e->model);
++	}
++	mutex_unlock(&hades_raid_lock);
++	return len;
++}
++EXPORT_SYMBOL_GPL(hades_raid_print);
+diff --git a/drivers/ata/hades_raid_rules.h b/drivers/ata/hades_raid_rules.h
+index 1194f4f..d05058c 100644
+--- a/drivers/ata/hades_raid_rules.h
++++ b/drivers/ata/hades_raid_rules.h
+@@ -3,19 +3,389 @@
+  * Hades: the disks of a SATA controller in RAID mode: the rules, as pure
+  * functions of their arguments.
+  *
++ * With the controller in RAID mode, the firmware of the PC may have joined
++ * some of its disks into one volume and left others on their own, and it does
++ * not say in a public document which are which. A disk is therefore judged by
++ * what is on it: it is shown only when its table of partitions is wholly its
++ * own, as the UEFI specification lays down a GUID partition table (GPT): the
++ * header in the second sector, its copy in the last sector of this very disk,
++ * both whole and equal, and everything they name inside the disk. A disk that
++ * is part of a larger volume cannot have that: its table, if it has one,
++ * speaks of the volume. Whatever is not understood is not shown.
++ *
+  * What decides is here, so that the same code is built and tested on the build
+  * host as well (the stage raidrules of tools/regress/linux in LibreELEC
+- * Hades). Each check that keeps something out is marked "raid-check: <name>":
+- * the test on the host builds the rules once without each of them (a mutant),
+- * and each mutant must fail it.
++ * Hades). Each check that keeps a disk out is marked "raid-check: <name>": the
++ * test on the host builds the rules once without each of them (a mutant), and
++ * each mutant must fail it.
+  */
+ #ifndef _ATA_HADES_RAID_RULES_H
+ #define _ATA_HADES_RAID_RULES_H
+ 
+ #ifdef __KERNEL__
++#include <linux/crc32.h>
++#include <linux/string.h>
+ #include <linux/types.h>
+ #endif
+ 
++/* what hades_raid_look() needs of memory: two pieces of this size */
++#define HADES_RAID_CHUNK	16384U
++/* the largest list of partitions that is looked at (128 entries make 16 KiB) */
++#define HADES_RAID_LIST_MAX	(1024U * 1024U)
++/* the size of a volume that is not known */
++#define HADES_RAID_UNKNOWN	(~0ULL)
++
++/* what is said of a disk; only a disk that is HADES_RAID_OWN is shown */
++enum hades_raid_why {
++	HADES_RAID_OWN,		/* its table is whole and wholly its own */
++	HADES_RAID_UNREAD,	/* it could not be read */
++	HADES_RAID_NO_TABLE,	/* there is no table of partitions */
++	HADES_RAID_MBR,		/* an MBR, which has no copy to compare */
++	HADES_RAID_ONE_COPY,	/* a copy is missing or damaged, or they differ */
++	HADES_RAID_OTHER_SIZE,	/* the table is that of a disk of another size */
++	HADES_RAID_UNCLEAR,	/* a table that does not follow the rules */
++	HADES_RAID_TWIN,	/* another disk has the same table: a mirror */
++	HADES_RAID_MISSING,	/* a volume here lacks disks: it may be one */
++	HADES_RAID_WAITING,	/* not decided yet */
++};
++
++struct hades_raid_disk {
++	u64	sectors;	/* the size of the disk, in its sectors */
++	u32	sector_size;	/* 512 or 4096 */
++	u8	why;		/* what its own sectors say of it */
++	bool	has_guid;
++	u8	guid[16];	/* of the disk, in its table */
++	u64	claims;		/* the bytes of a volume larger than the disk,
++				 * where its table speaks of one; or 0
++				 */
++};
++
++/* the fields of a GPT header that are looked at */
++struct hades_raid_gpt {
++	u32	revision, header_size, list_count, entry_size, list_crc;
++	u64	other, first, last, list;
++	u8	guid[16];
++};
++
++/* reads @count sectors of the disk from @lba into @buf; not 0 where it cannot */
++typedef int (*hades_raid_read_fn)(void *ctx, u64 lba, u32 count, u8 *buf);
++
++static inline u64 hades_raid_le(const u8 *p, unsigned int n)
++{
++	u64 v = 0;
++
++	while (n--)
++		v = v << 8 | p[n];
++	return v;
++}
++
++static inline bool hades_raid_zero(const u8 *p, unsigned int n)
++{
++	while (n--)
++		if (p[n])
++			return false;
++	return true;
++}
++
++static inline u32 hades_raid_crc(u32 crc, const u8 *p, unsigned int n)
++{
++	return crc32_le(crc, p, n);
++}
++
++/* the size in bytes of a volume whose last sector is @last */
++static inline u64 hades_raid_bytes(const struct hades_raid_disk *d, u64 last)
++{
++	if (last >= HADES_RAID_UNKNOWN / d->sector_size)
++		return HADES_RAID_UNKNOWN;
++	return (last + 1) * d->sector_size;
++}
++
++static inline u64 hades_raid_add(u64 a, u64 b)
++{
++	return a + b < a ? HADES_RAID_UNKNOWN : a + b;
++}
++
++/* a volume of @bytes is spoken of: it is kept where it is more than the disk */
++static inline void hades_raid_claim(struct hades_raid_disk *d, u64 bytes)
++{
++	if (bytes > d->sectors * d->sector_size && bytes > d->claims)
++		d->claims = bytes;
++}
++
++enum hades_raid_first {
++	HADES_RAID_FIRST_NONE,		/* no MBR */
++	HADES_RAID_FIRST_MBR,		/* an MBR */
++	HADES_RAID_FIRST_GPT,		/* the protective MBR of a GPT */
++	HADES_RAID_FIRST_MIXED,		/* that of a GPT, with something else */
++};
++
++/*
++ * The first sector. The protective MBR of a GPT has one record, of the type
++ * 0xee from the sector 1 on, as long as the disk (or as long as the field
++ * goes, which is what most tools write), and nothing in the other three.
++ */
++static inline enum hades_raid_first hades_raid_mbr(struct hades_raid_disk *d,
++						   const u8 *s)
++{
++	unsigned int i, used = 0, gpt = 0;
++	bool plain = true;
++
++	if (hades_raid_le(s + 510, 2) != 0xaa55)
++		return HADES_RAID_FIRST_NONE;
++	/* the first sector of a file system ends in the same two bytes */
++	for (i = 0; i < 4; i++)
++		if (s[446 + 16 * i] & 0x7f) /* raid-check: first-of-a-file-system */
++			return HADES_RAID_FIRST_NONE;
++	for (i = 0; i < 4; i++) {
++		const u8 *r = s + 446 + 16 * i;
++		u64 start = hades_raid_le(r + 8, 4);
++		u64 count = hades_raid_le(r + 12, 4);
++
++		if (hades_raid_zero(r, 16))
++			continue;
++		used++;
++		if (r[4] == 0xee) {
++			gpt++;
++			plain = start == 1;
++			if (count == 0xffffffff)
++				continue;
++		}
++		if (count && start + count > d->sectors) {
++			hades_raid_claim(d, hades_raid_bytes(d, start + count - 1));
++			plain = false;
++		}
++	}
++	if (!gpt)
++		return used ? HADES_RAID_FIRST_MBR : HADES_RAID_FIRST_NONE;
++	return gpt == 1 && used == 1 && plain ? HADES_RAID_FIRST_GPT :
++						HADES_RAID_FIRST_MIXED;
++}
++
++/* a GPT header that is whole and says of itself that it is in the sector @lba */
++static inline bool hades_raid_header(const struct hades_raid_disk *d, u8 *s,
++				     u64 lba, struct hades_raid_gpt *g)
++{
++	u32 crc = hades_raid_le(s + 16, 4);
++
++	if (memcmp(s, "EFI PART", 8)) /* raid-check: header-signature */
++		return false;
++	g->revision = hades_raid_le(s + 8, 4);
++	g->header_size = hades_raid_le(s + 12, 4);
++	if (g->header_size < 92 || g->header_size > d->sector_size) /* raid-check: header-size */
++		return false;
++	memset(s + 16, 0, 4);
++	if ((hades_raid_crc(~0U, s, g->header_size) ^ ~0U) != crc) /* raid-check: header-crc */
++		return false;
++	if (hades_raid_le(s + 24, 8) != lba) /* raid-check: header-place */
++		return false;
++	g->other = hades_raid_le(s + 32, 8);
++	g->first = hades_raid_le(s + 40, 8);
++	g->last = hades_raid_le(s + 48, 8);
++	memcpy(g->guid, s + 56, 16);
++	g->list = hades_raid_le(s + 72, 8);
++	g->list_count = hades_raid_le(s + 80, 4);
++	g->entry_size = hades_raid_le(s + 84, 4);
++	g->list_crc = hades_raid_le(s + 88, 4);
++	return true;
++}
++
++/* the two copies say the same, but for where each one is */
++static inline bool hades_raid_same(const struct hades_raid_gpt *one,
++				   const struct hades_raid_gpt *two)
++{
++	if (one->revision != two->revision) /* raid-check: same-revision */
++		return false;
++	if (one->header_size != two->header_size) /* raid-check: same-header-size */
++		return false;
++	if (one->first != two->first) /* raid-check: same-first */
++		return false;
++	if (one->last != two->last) /* raid-check: same-last */
++		return false;
++	if (memcmp(one->guid, two->guid, sizeof(one->guid))) /* raid-check: same-guid */
++		return false;
++	if (one->list_count != two->list_count) /* raid-check: same-count */
++		return false;
++	if (one->entry_size != two->entry_size) /* raid-check: same-entry-size */
++		return false;
++	if (one->list_crc != two->list_crc) /* raid-check: same-list-crc */
++		return false;
++	return true;
++}
++
++/* the lists of the two copies, @bytes long: equal, whole, and every partition inside */
++static inline u8 hades_raid_lists(const struct hades_raid_disk *d,
++				  const struct hades_raid_gpt *one,
++				  const struct hades_raid_gpt *two, u32 bytes,
++				  hades_raid_read_fn read, void *ctx, u8 *a, u8 *b)
++{
++	u32 done, n, i, sectors, crc = ~0U;
++
++	for (done = 0; done < bytes; done += n) {
++		n = bytes - done < HADES_RAID_CHUNK ? bytes - done : HADES_RAID_CHUNK;
++		sectors = (n + d->sector_size - 1) / d->sector_size;
++		if (read(ctx, one->list + done / d->sector_size, sectors, a)) /* raid-check: first-list-unread */
++			return HADES_RAID_UNREAD;
++		if (read(ctx, two->list + done / d->sector_size, sectors, b)) /* raid-check: second-list-unread */
++			return HADES_RAID_UNREAD;
++		if (memcmp(a, b, n)) /* raid-check: lists-equal */
++			return HADES_RAID_ONE_COPY;
++		crc = hades_raid_crc(crc, a, n);
++		for (i = 0; i < n; i += one->entry_size) {
++			u64 start = hades_raid_le(a + i + 32, 8);
++			u64 end = hades_raid_le(a + i + 40, 8);
++
++			if (hades_raid_zero(a + i, 16))
++				continue;
++			if (start < one->first) /* raid-check: partition-start */
++				return HADES_RAID_UNCLEAR;
++			if (end > one->last) /* raid-check: partition-end */
++				return HADES_RAID_UNCLEAR;
++			if (start > end) /* raid-check: partition-order */
++				return HADES_RAID_UNCLEAR;
++		}
++	}
++	if ((crc ^ ~0U) != one->list_crc) /* raid-check: lists-crc */
++		return HADES_RAID_ONE_COPY;
++	return HADES_RAID_OWN;
++}
++
++/*
++ * What the sectors of a disk say of it. @d->sectors and @d->sector_size are
++ * given; the rest of @d is written, and @d->why returned. Only reads, and only
++ * the first two sectors, the last one and the two lists of partitions. @a and
++ * @b are HADES_RAID_CHUNK bytes each.
++ */
++static inline u8 hades_raid_look(struct hades_raid_disk *d,
++				 hades_raid_read_fn read, void *ctx, u8 *a, u8 *b)
++{
++	struct hades_raid_gpt one = {}, two = {};
++	enum hades_raid_first first;
++	bool has_one, has_two;
++	u32 list, list_sectors;
++	u64 last;
++
++	d->has_guid = false;
++	memset(d->guid, 0, sizeof(d->guid));
++	d->claims = HADES_RAID_UNKNOWN;
++	d->why = HADES_RAID_UNREAD;
++	if ((d->sector_size != 512 && d->sector_size != 4096) || d->sectors < 128 ||
++	    d->sectors > HADES_RAID_UNKNOWN / 2 / d->sector_size)
++		return d->why;
++	last = d->sectors - 1;
++
++	if (read(ctx, 0, 1, a))
++		return d->why;
++	d->claims = 0;
++	first = hades_raid_mbr(d, a);
++	if (read(ctx, 1, 1, a))
++		goto unread;
++	has_one = hades_raid_header(d, a, 1, &one);
++	if (read(ctx, last, 1, b))
++		goto unread;
++	has_two = hades_raid_header(d, b, last, &two);
++
++	if (has_one) {
++		hades_raid_claim(d, hades_raid_bytes(d, one.other));
++		hades_raid_claim(d, hades_raid_bytes(d, one.last));
++	}
++	if (has_one || has_two) {
++		memcpy(d->guid, has_one ? one.guid : two.guid, sizeof(d->guid));
++		d->has_guid = true;
++	}
++
++	if (!has_one && !has_two) {
++		if (first == HADES_RAID_FIRST_NONE)
++			d->why = HADES_RAID_NO_TABLE;
++		else if (first == HADES_RAID_FIRST_MBR)
++			d->why = d->claims ? HADES_RAID_OTHER_SIZE : HADES_RAID_MBR;
++		else
++			d->why = HADES_RAID_ONE_COPY;
++		/* a GPT was there, and how large its disk was is lost */
++		if (first >= HADES_RAID_FIRST_GPT)
++			d->claims = HADES_RAID_UNKNOWN;
++		return d->why;
++	}
++
++	d->why = HADES_RAID_OTHER_SIZE;
++	if (d->claims) /* raid-check: larger-volume */
++		return d->why;
++	if (has_one && one.other != last) /* raid-check: copy-in-the-last-sector */
++		return d->why;
++	d->why = HADES_RAID_ONE_COPY;
++	/* one that is missing says nothing: it is not the same either */
++	if (two.other != 1) /* raid-check: copy-names-the-first */
++		return d->why;
++	if (!hades_raid_same(&one, &two)) /* raid-check: copies-same */
++		return d->why;
++	d->why = HADES_RAID_UNCLEAR;
++	if (first != HADES_RAID_FIRST_GPT) /* raid-check: protective-mbr */
++		return d->why;
++	/* an entry is 128 bytes, or that times a power of two */
++	if (one.entry_size < 128 || one.entry_size > 4096 || (one.entry_size & (one.entry_size - 1))) /* raid-check: entry-size */
++		return d->why;
++	if (!one.list_count || one.list_count > HADES_RAID_LIST_MAX / one.entry_size) /* raid-check: list-count */
++		return d->why;
++	list = one.list_count * one.entry_size;
++	list_sectors = (list + d->sector_size - 1) / d->sector_size;
++	/* header, list, partitions, list, header: nothing over anything else */
++	if (one.first > one.last) /* raid-check: usable-order */
++		return d->why;
++	if (one.list < 2 || one.list > one.first || one.first - one.list < list_sectors) /* raid-check: first-list-place */
++		return d->why;
++	if (two.list <= one.last || two.list > last || last - two.list < list_sectors) /* raid-check: second-list-place */
++		return d->why;
++	d->why = hades_raid_lists(d, &one, &two, list, read, ctx, a, b);
++	if (d->why != HADES_RAID_UNREAD)
++		return d->why;
++unread:
++	d->why = HADES_RAID_UNREAD;
++	d->claims = HADES_RAID_UNKNOWN;
++	return d->why;
++}
++
++/*
++ * What the disks say of one another: whether the disk @i of the @n that the
++ * controllers in RAID mode have is shown. A table of its own is not enough:
++ *
++ * - The halves of a mirror that takes them from the first sector to the last
++ *   have the same table, each a whole one. No two disks have the same GUID
++ *   otherwise, but for a copy of one, which cannot be told from a mirror.
++ *
++ * - A disk that was on its own before it was joined to others may still have
++ *   its old table, whole, in the sectors that the volume has not written. The
++ *   volume is known by the disk that has the start of it, whose table speaks of
++ *   more than one disk. When the disks that are not shown add up to every such
++ *   volume, the others are taken for what they look like; when they do not, or
++ *   one could not be read, any of the others may be part, and none is shown. A
++ *   disk with an MBR that fits it is left out of the sum: it is likely to be on
++ *   its own, and must not make up for one that is missing.
++ *
++ * What this cannot see: a disk with an old table of its own in a volume that
++ * has no table yet, or with parity (RAID 5), or next to a disk with nothing on
++ * it that is large enough to be the one that is missing. For that, and for a
++ * volume that takes one whole disk, every disk that is shown is read only.
++ */
++static inline u8 hades_raid_verdict(const struct hades_raid_disk *const *disks,
++				    unsigned int n, unsigned int i)
++{
++	u64 have = 0, need = 0;
++	unsigned int j;
++
++	if (disks[i]->why != HADES_RAID_OWN) /* raid-check: own-table */
++		return disks[i]->why;
++	for (j = 0; j < n; j++) {
++		if (j != i && disks[j]->has_guid && !memcmp(disks[j]->guid, disks[i]->guid, 16)) /* raid-check: twin */
++			return HADES_RAID_TWIN;
++		if (disks[j]->why == HADES_RAID_OWN || disks[j]->why == HADES_RAID_MBR)
++			continue;
++		have = hades_raid_add(have, disks[j]->sectors * disks[j]->sector_size);
++		need = hades_raid_add(need, disks[j]->claims);
++	}
++	if (need > have) /* raid-check: volume-complete */
++		return HADES_RAID_MISSING;
++	return HADES_RAID_OWN;
++}
++
+ /*
+  * The commands that a disk is let have where no write may reach it, from
+  * whoever they come (a file system, a program with the whole disk, SG_IO): what
+diff --git a/drivers/ata/libata-core.c b/drivers/ata/libata-core.c
+index cf574da..baf897c 100644
+--- a/drivers/ata/libata-core.c
++++ b/drivers/ata/libata-core.c
+@@ -6249,6 +6249,7 @@ static void async_port_probe(void *data, async_cookie_t cookie)
+ 	async_synchronize_cookie(cookie);
+ 
+ 	ata_scsi_scan_host(ap, 1);
++	hades_raid_port_probed(ap);
+ }
+ 
+ /**
+@@ -6327,6 +6328,7 @@ int ata_host_register(struct ata_host *host, const struct scsi_host_template *sh
+ 	}
+ 
+ 	/* perform each probe asynchronously */
++	hades_raid_host_probing(host);
+ 	for (i = 0; i < host->n_ports; i++) {
+ 		struct ata_port *ap = host->ports[i];
+ 		ap->cookie = async_schedule(async_port_probe, ap);
+diff --git a/drivers/ata/libata-eh.c b/drivers/ata/libata-eh.c
+index f99e422..d1a959d 100644
+--- a/drivers/ata/libata-eh.c
++++ b/drivers/ata/libata-eh.c
+@@ -504,6 +504,7 @@ void ata_eh_release(struct ata_port *ap)
+ 
+ static void ata_eh_dev_disable(struct ata_device *dev)
+ {
++	hades_raid_forget(dev);
+ 	ata_acpi_on_disable(dev);
+ 	ata_down_xfermask_limit(dev, ATA_DNXFER_FORCE_PIO0 | ATA_DNXFER_QUIET);
+ 	dev->class++;
+@@ -3995,6 +3996,13 @@ int ata_eh_recover(struct ata_port *ap, struct ata_reset_operations *reset_ops,
+ 			}
+ 		}
+ 
++		/* look at new disks before anything outside libata can see them */
++		ata_for_each_dev(dev, link, ENABLED) {
++			rc = hades_raid_examine(dev);
++			if (rc)
++				goto rest_fail;
++		}
++
+ 		/* retry flush if necessary */
+ 		ata_for_each_dev(dev, link, ALL) {
+ 			if (dev->class != ATA_DEV_ATA &&
+diff --git a/drivers/ata/libata-scsi.c b/drivers/ata/libata-scsi.c
+index 86b299c..f7c8b70 100644
+--- a/drivers/ata/libata-scsi.c
++++ b/drivers/ata/libata-scsi.c
+@@ -3364,6 +3364,10 @@ ata_scsi_find_dev(struct ata_port *ap, const struct scsi_device *scsidev)
+ 	if (unlikely(!dev || !ata_dev_enabled(dev)))
+ 		return NULL;
+ 
++	/* it has no SCSI device; and if it had one, no command would reach it */
++	if (unlikely(hades_raid_hidden(dev)))
++		return NULL;
++
+ 	return dev;
+ }
+ 
+@@ -5463,13 +5467,15 @@ void ata_scsi_scan_host(struct ata_port *ap, int sync)
+ 	if (blk_internal_disk_attach_disabled())
+ 		return;
+ 
++	hades_raid_ready(ap);
++
+  repeat:
+ 	ata_for_each_link(link, ap, EDGE) {
+ 		ata_for_each_dev(dev, link, ENABLED) {
+ 			struct scsi_device *sdev;
+ 			int channel = 0, id = 0;
+ 
+-			if (dev->sdev)
++			if (dev->sdev || hades_raid_hidden(dev))
+ 				continue;
+ 
+ 			if (ata_is_host_link(link))
+@@ -5495,7 +5501,7 @@ void ata_scsi_scan_host(struct ata_port *ap, int sync)
+ 	 */
+ 	ata_for_each_link(link, ap, EDGE) {
+ 		ata_for_each_dev(dev, link, ENABLED) {
+-			if (!dev->sdev)
++			if (!dev->sdev && !hades_raid_hidden(dev))
+ 				goto exit_loop;
+ 		}
+ 	}
+diff --git a/drivers/ata/libata.h b/drivers/ata/libata.h
+index 802f1e5..c6e8346 100644
+--- a/drivers/ata/libata.h
++++ b/drivers/ata/libata.h
+@@ -155,6 +155,28 @@ static inline void ata_acpi_port_power_on(struct ata_port *ap) {}
+ static inline bool ata_acpi_dev_manage_restart(struct ata_device *dev) { return 0; }
+ #endif
+ 
++/* hades_raid.c */
++enum {
++	/* dev->hades_raid; ata_dev_init() clears it for each new device */
++	HADES_RAID_DEV_NEW	= 0,	/* not looked at yet */
++	HADES_RAID_DEV_LOOKED	= 1,	/* looked at: not shown, or not yet */
++	HADES_RAID_DEV_SHOWN	= 2,	/* on its own */
++};
++
++extern int hades_raid_examine(struct ata_device *dev);
++extern void hades_raid_forget(struct ata_device *dev);
++extern void hades_raid_ready(struct ata_port *ap);
++extern void hades_raid_host_probing(struct ata_host *host);
++extern void hades_raid_port_probed(struct ata_port *ap);
++
++/* a disk that nothing outside libata is to reach */
++static inline bool hades_raid_hidden(const struct ata_device *dev)
++{
++	return (dev->link->ap->host->flags & ATA_HOST_OWN_TABLE) &&
++		dev->class != ATA_DEV_ATAPI &&
++		READ_ONCE(dev->hades_raid) != HADES_RAID_DEV_SHOWN;
++}
++
+ /* libata-scsi.c */
+ #define ATA_SCSI_RBUF_SIZE	2048
+ 
+diff --git a/include/linux/libata.h b/include/linux/libata.h
+index 8e7a760..7d983d2 100644
+--- a/include/linux/libata.h
++++ b/include/linux/libata.h
+@@ -303,6 +303,7 @@ enum {
+ 	ATA_HOST_NO_SSC		= (1 << 5), /* Host does not support slumber */
+ 	ATA_HOST_NO_DEVSLP	= (1 << 6), /* Host does not support devslp */
+ 	ATA_HOST_READ_ONLY	= (1 << 7), /* No write reaches the disks of this host */
++	ATA_HOST_OWN_TABLE	= (1 << 8), /* Only disks with a table of their own are shown */
+ 
+ 	/* bits 24:31 of host->flags are reserved for LLD specific flags */
+ 
+@@ -752,6 +753,9 @@ struct ata_device {
+ 	u8			pio_mode;
+ 	u8			dma_mode;
+ 	u8			xfer_mode;
++	/* with ATA_HOST_OWN_TABLE (hades_raid.c) */
++	u8			hades_raid;	/* HADES_RAID_DEV_xxx */
++	u8			hades_raid_tries;
+ 	unsigned int		xfer_shift;	/* ATA_SHIFT_xxx */
+ 
+ 	unsigned int		multi_count;	/* sectors count for
+@@ -1155,6 +1159,7 @@ extern int ata_host_activate(struct ata_host *host, int irq,
+ 			     irq_handler_t irq_handler, unsigned long irq_flags,
+ 			     const struct scsi_host_template *sht);
+ extern void ata_host_detach(struct ata_host *host);
++extern ssize_t hades_raid_print(struct ata_host *host, char *buf);
+ extern void ata_host_init(struct ata_host *, struct device *, struct ata_port_operations *);
+ extern int ata_scsi_ioctl(struct scsi_device *dev, unsigned int cmd,
+ 			  void __user *arg);
+-- 
+2.53.0
+

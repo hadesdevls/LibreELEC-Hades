@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:22:33 +0000
+Subject: [PATCH] ata: libata: a host whose disks are never written to
+
+ATA_HOST_READ_ONLY is for a host whose disks belong to something that
+Linux does not know, such as the RAID of the firmware of a PC: a disk
+of it may be read, and nothing may be written to it, whoever asks.
+
+Making the block device read-only is not enough for that: root makes
+it writable again (BLKROSET), and SG_IO and /dev/sg never look at it.
+So two things are done:
+
+- MODE SENSE says that the medium is write protected. sd then makes the
+  disk read-only for good: a partition cannot be made writable either,
+  and a file system, a mount and a program all see it as it is.
+
+- Every command to a disk of such a host that comes from outside libata,
+  translated from SCSI or passed through as ATA, is checked where it is
+  about to be issued, against a list of what reads the disk, reads what
+  it says of itself, or sets its power and its cache for as long as it
+  is on. All the rest is refused as write protected, before it reaches
+  the disk: the writes, TRIM, sanitize, the passwords, the firmware, the
+  logs, and whatever a disk has of its own.
+
+The list is a pure function of the command, in a header that is built
+and tested on the build host too (raidrules of tools/regress/linux in
+LibreELEC Hades). Optical drives are not concerned. No host sets the
+flag yet.
+---
+ drivers/ata/hades_raid_rules.h | 66 ++++++++++++++++++++++++++++++++++
+ drivers/ata/libata-scsi.c      | 14 ++++++++
+ drivers/ata/libata.h           |  7 ++++
+ include/linux/libata.h         |  1 +
+ 4 files changed, 88 insertions(+)
+ create mode 100644 drivers/ata/hades_raid_rules.h
+
+diff --git a/drivers/ata/hades_raid_rules.h b/drivers/ata/hades_raid_rules.h
+new file mode 100644
+index 0000000..1194f4f
+--- /dev/null
++++ b/drivers/ata/hades_raid_rules.h
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Hades: the disks of a SATA controller in RAID mode: the rules, as pure
++ * functions of their arguments.
++ *
++ * What decides is here, so that the same code is built and tested on the build
++ * host as well (the stage raidrules of tools/regress/linux in LibreELEC
++ * Hades). Each check that keeps something out is marked "raid-check: <name>":
++ * the test on the host builds the rules once without each of them (a mutant),
++ * and each mutant must fail it.
++ */
++#ifndef _ATA_HADES_RAID_RULES_H
++#define _ATA_HADES_RAID_RULES_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#endif
++
++/*
++ * The commands that a disk is let have where no write may reach it, from
++ * whoever they come (a file system, a program with the whole disk, SG_IO): what
++ * reads it, what reads what it says of itself, and what sets its power and its
++ * cache for as long as it is on. Everything else is refused: the list names
++ * what is let through, never what is kept out.
++ */
++static inline bool hades_raid_ata_ok(u8 command, u8 feature, bool data_out)
++{
++	if (data_out) /* raid-check: ata-data-out */
++		return false;
++	switch (command) {
++	case 0x20:	/* READ SECTOR(S) */
++	case 0x24:	/* READ SECTOR(S) EXT */
++	case 0x25:	/* READ DMA EXT */
++	case 0x29:	/* READ MULTIPLE EXT */
++	case 0x60:	/* READ FPDMA QUEUED */
++	case 0xc4:	/* READ MULTIPLE */
++	case 0xc8:	/* READ DMA */
++	case 0x40:	/* READ VERIFY SECTOR(S) */
++	case 0x42:	/* READ VERIFY SECTOR(S) EXT */
++	case 0x2f:	/* READ LOG EXT */
++	case 0x47:	/* READ LOG DMA EXT */
++	case 0x4a:	/* ZAC MANAGEMENT IN: REPORT ZONES */
++	case 0x65:	/* RECEIVE FPDMA QUEUED: the same two, queued */
++	case 0xec:	/* IDENTIFY DEVICE */
++	case 0xa1:	/* IDENTIFY PACKET DEVICE */
++	case 0xe5:	/* CHECK POWER MODE */
++	case 0xe0:	/* STANDBY IMMEDIATE */
++	case 0xe1:	/* IDLE IMMEDIATE */
++	case 0xe2:	/* STANDBY */
++	case 0xe3:	/* IDLE */
++	case 0xe6:	/* SLEEP */
++	case 0xe7:	/* FLUSH CACHE: nothing of ours is in it */
++	case 0xea:	/* FLUSH CACHE EXT */
++		return true;
++	case 0xb0:	/* SMART: READ DATA, READ THRESHOLDS, READ LOG, RETURN STATUS */
++		return feature == 0xd0 || feature == 0xd1 || feature == 0xd5 ||
++		       feature == 0xda;
++	case 0xef:	/* SET FEATURES: write cache, read look-ahead, APM, AAM */
++		return feature == 0x02 || feature == 0x82 || feature == 0x55 ||
++		       feature == 0xaa || feature == 0x05 || feature == 0x85 ||
++		       feature == 0x42 || feature == 0xc2;
++	}
++	return false; /* raid-check: ata-default */
++}
++
++#endif /* _ATA_HADES_RAID_RULES_H */
+diff --git a/drivers/ata/libata-scsi.c b/drivers/ata/libata-scsi.c
+index 19cc4b8..86b299c 100644
+--- a/drivers/ata/libata-scsi.c
++++ b/drivers/ata/libata-scsi.c
+@@ -35,6 +35,7 @@
+ #include <linux/of.h>
+ 
+ #include "libata.h"
++#include "hades_raid_rules.h"
+ #include "libata-transport.h"
+ 
+ static DEFINE_SPINLOCK(ata_scsi_rbuf_lock);
+@@ -2048,6 +2049,16 @@ static int ata_scsi_translate(struct ata_device *dev, struct scsi_cmnd *cmd,
+ 	if (xlat_func(qc))
+ 		goto done;
+ 
++	/* Every command to the disk that comes from outside libata goes here */
++	if (unlikely(ata_dev_read_only(dev) &&
++		     !hades_raid_ata_ok(qc->tf.command, qc->tf.feature,
++					qc->tf.flags & ATA_TFLAG_WRITE ||
++					cmd->sc_data_direction == DMA_TO_DEVICE))) {
++		ata_scsi_set_sense(dev, cmd, DATA_PROTECT,
++				   LU_SOFTWARE_WRITE_PROTECTED);
++		goto done;
++	}
++
+ 	/*
+ 	 * A data-out request may contain pages pinned without write access.
+ 	 * Reject a translated data-in command before issuing it, since its
+@@ -2958,6 +2969,9 @@ static unsigned int ata_scsiop_mode_sense(struct ata_device *dev,
+ 
+ 	if (dev->flags & ATA_DFLAG_FUA)
+ 		dpofua = 1 << 4;
++	/* the write protect bit: sd makes the disk a read-only one for good */
++	if (ata_dev_read_only(dev))
++		dpofua |= 1 << 7;
+ 
+ 	if (six_byte) {
+ 		rbuf[0] = p - rbuf - 1;
+diff --git a/drivers/ata/libata.h b/drivers/ata/libata.h
+index d222a2c..802f1e5 100644
+--- a/drivers/ata/libata.h
++++ b/drivers/ata/libata.h
+@@ -51,6 +51,13 @@ static inline bool ata_dev_is_zoned(struct ata_device *dev)
+ 		ata_id_zoned_cap(dev->id) == 0x01;
+ }
+ 
++/* a disk of a host whose disks take no write; the optical drives do not count */
++static inline bool ata_dev_read_only(const struct ata_device *dev)
++{
++	return (dev->link->ap->host->flags & ATA_HOST_READ_ONLY) &&
++		dev->class != ATA_DEV_ATAPI;
++}
++
+ static inline bool ata_port_eh_scheduled(struct ata_port *ap)
+ {
+ 	return ap->pflags & (ATA_PFLAG_EH_PENDING | ATA_PFLAG_EH_IN_PROGRESS);
+diff --git a/include/linux/libata.h b/include/linux/libata.h
+index 3bd74d7..8e7a760 100644
+--- a/include/linux/libata.h
++++ b/include/linux/libata.h
+@@ -302,6 +302,7 @@ enum {
+ 	ATA_HOST_NO_PART	= (1 << 4), /* Host does not support partial */
+ 	ATA_HOST_NO_SSC		= (1 << 5), /* Host does not support slumber */
+ 	ATA_HOST_NO_DEVSLP	= (1 << 6), /* Host does not support devslp */
++	ATA_HOST_READ_ONLY	= (1 << 7), /* No write reaches the disks of this host */
+ 
+ 	/* bits 24:31 of host->flags are reserved for LLD specific flags */
+ 
+-- 
+2.53.0
+

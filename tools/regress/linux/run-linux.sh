@@ -73,9 +73,17 @@
 #           give a device that is not sealed new firmware (NVMe, SCSI, ATA);
 #           what is let through is checked as well as what is kept out. And the other way: one mutant for each check
 #           marked "seal-check:" in the header (seal_rules.py), built in place of it, and the test must fail on every one.
+#   raidrules  the disks of a SATA controller of AMD in RAID mode (hades_raid_rules.h, made by linux-9875 and 9876): the
+#           header, which only the patches make, built on the host with a test (raid_rules_test.c) that gives it disks: which
+#           are certainly a disk on their own (a GPT whole twice, the second copy in the last sector of the disk, nothing of
+#           it outside) and which are left alone: a copy that is missing, of another size, that is not the same or not
+#           whole, an MBR, an empty disk, one that cannot be read, the two halves of a mirror, and the disks of RAID 0
+#           volumes of 2 to 4 disks with blocks of 64, 128 and 256 KiB and NTFS inside; and the commands that a disk of
+#           such a controller still takes, none of which writes. And the other way: one mutant for each check marked
+#           "raid-check:" in the header, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, hdmiclock, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
-# pconcommon and sealrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
+# pconcommon, sealrules and raidrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -269,6 +277,7 @@ control_batch() {
         pconpolicy) pcon_run "$D/mutants/$name.h" "$dir/$name/t" ;;
         pconcommon) pcon_run "$D/mutants/$name.h" "$dir/$name/t" pcon_common_test.c ;;
         sealrules) seal_run "$D/mutants/$name.h" "$dir/$name/t" ;;
+        raidrules) seal_run "$D/mutants/$name.h" "$dir/$name/t" raid_rules_test.c ;;
         *) $RG_PY "$HERE/$kind.py" check "$S" "$name" ;;
       esac > "$dir/$name/log" 2>&1
       echo "$?" > "$dir/$name/exit"
@@ -634,13 +643,14 @@ stage_dcetunnel() {
   rg_rm "$T" "$D"
 }
 
-# seal_run <header> <exe>: the test of the rules of the seal built against a header (a shim of linux/types.h), and run
+# seal_run <header> <exe> [<test>]: the test of the rules of the seal (or <test>) built against a header (a shim of
+# linux/types.h), and run
 seal_run() {
   local inc=${2%/*}/inc
   mkdir -p "$inc/linux" || return 1
   printf '#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\ntypedef uint8_t u8;\ntypedef uint16_t u16;\ntypedef uint32_t u32;\ntypedef uint64_t u64;\n' > "$inc/linux/types.h"
-  gcc -std=gnu11 -O0 -Wall -Wextra -Werror -Wno-unused-parameter -include linux/types.h -I"$inc" "-DRULES_H=\"$1\"" \
-    -o "$2" "$HERE/seal_rules_test.c" && "$2"
+  gcc -std=gnu11 -O0 -Wall -Wextra -Werror -Wno-unused -include linux/types.h -I"$inc" "-DRULES_H=\"$1\"" \
+    -o "$2" "$HERE/${3:-seal_rules_test.c}" && "$2"
 }
 
 stage_sealrules() {
@@ -682,4 +692,44 @@ stage_sealrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus intelhdmi hdmiclock pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules" "$@"
+# (3.0) the rules of the disks of a controller in RAID mode, as those of the seal
+stage_raidrules() {
+  local T=$RG_W/le D=$RG_W/raid L m n made total=0 caught=0 missed=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item raidrules FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  rg_fresh "$D" "$D/mutants"
+  L=$RG_W/logs/raidrules.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/raid_rules.py" header "$D/hades_raid_rules.h"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/raidrules-test.log && rg_log "$L" seal_run "$D/hades_raid_rules.h" "$D/test" raid_rules_test.c
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^raid rules: [1-9][0-9]* checks, 0 failed$' "$L"; then
+    rg_item raidrules PASSED "$(grep -a -m1 '^header:' "$RG_W/logs/raidrules.log"); $(grep -a -m1 '^raid rules:' "$L")"
+  else
+    rg_item raidrules FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED|no patch)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant of the header made, and caught by a check of the test (not by its build)
+  L=$RG_W/logs/raidrules-mutants.log
+  rg_log "$L" $RG_PY "$HERE/raid_rules.py" mutants "$D/hades_raid_rules.h" "$D/mutants"
+  made=$(grep -a -c '^mutant ' "$L")
+  local -a names=()
+  for m in "$D"/mutants/*.h; do
+    [ -e "$m" ] && names+=("$(basename "$m" .h)")
+  done
+  control_batch raidrules "$D/tests" "${names[@]}" || rg_fail "raidrules queue"
+  for n in "${names[@]}"; do
+    total=$((total + 1))
+    if control_failed "$D/tests/$n" "raid rules" && grep -aq '^FAILED line' "$D/tests/$n/log"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED line' "$D/tests/$n/log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n: $(tail -n 1 "$D/tests/$n/log")" >> "$L"
+    fi
+  done
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$made" -ge 34 ] && [ "$total" = "$made" ] && [ "$caught" = "$total" ]; then
+    rg_item raidrules.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item raidrules.mutants FAILED "exit $(rg_exit "$L"); made $made, built $total, caught $caught; not caught:${missed:- none}; $(grep -a '^MUTANT' "$L" | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$D"
+}
+
+rg_main "dcnhdr10plus intelhdmi hdmiclock pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules raidrules" "$@"
