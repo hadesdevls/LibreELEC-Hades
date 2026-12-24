@@ -183,6 +183,19 @@ void TestMeter()
   Check(!Window(m, true, p) && Window(m, true, p) == Extra::SHARPNESS && !m.Any(), "still slow: the sharpness too");
   m.Start(CMeter::Measure::GPU_TIME);
   Check(!m.Out(Extra::BANDS) && !m.Out(Extra::SHARPNESS), "the next video has them again");
+  // the colour that the user gave the film: the last of them to go
+  m.Has(true, true, true);
+  Check(m.Take() == Extra::BANDS && m.Take() == Extra::SHARPNESS && !m.Out(Extra::COLOUR) && m.Any(),
+        "the bands and the sharpness go before the colour");
+  Check(m.Take() == Extra::COLOUR && m.Out(Extra::COLOUR) && !m.Any() && !m.Take(), "... and the colour after them");
+  m.Start(CMeter::Measure::GPU_TIME);
+  Check(!m.Out(Extra::COLOUR), "... until the video ends");
+  m.Has(false, false, true);
+  const unsigned int colour = m.Generation();
+  m.Has(false, false, true);
+  const bool same = m.Generation() == colour;
+  m.Has(false, false);
+  Check(same && m.Generation() != colour && !m.Any(), "... and is measured anew where it comes or goes");
   // what the pictures have changes after a slow window: that window says nothing of what they have now
   m.Has(true, true);
   for (unsigned int i = 0; i < KODI::CHROMA::CStepDown::SKIP; ++i)

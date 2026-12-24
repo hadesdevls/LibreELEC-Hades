@@ -101,6 +101,25 @@ info = body(w, 'std::string CWinSystemGbmGLESContext::PictureExtrasInfo(') or w[
 need(all('hades.video.' + n in w for n in ('bands', 'edges', 'sharpness', 'stretch')), 'the player information says them')
 need('info.stretched = ours && stretch != 1.0;' in take, '... and the stretch only of a picture that has it')
 
+# ---- (3.0) the colour that the user gave the film: the last to go, and never the display's own adjustment
+plainmap = body(w, 'int CWinSystemGbmGLESContext::RenderPlainMapping(')
+need('BridgeExtras(false, false, ConversionPrimaries(), true);' in plainmap and
+     'if (adapted || upscaling || extras)' in plainmap, 'the colour is not timed where HDR10 is mapped')
+need(re.search(r'BT709,\s+true\);', body(w, 'int CWinSystemGbmGLESContext::RenderUpscaled(')) is not None,
+     'the colour is not timed where the upscaler draws')
+need('colour && HandColour() && !m_bridgeExtras.Out(Extra::COLOUR)' in give and
+     'm_upscaleMethod.load(std::memory_order_relaxed) == 0' in give, 'the upscaler does not go before the colour')
+need('ours && window && window->HandColour() && !m_extras.Out(PE::Extra::COLOUR)' in take,
+     "the colour is not timed in this renderer's own pictures")
+for text in (r, w):
+    need(re.search(r'== KODI::PICTURE_EXTRAS::Extra::COLOUR\)\s+(?:if \(auto\* window [^;]*\)\s+window->)?HandColourTooSlow\(\);', text)
+         is not None, 'the colour is told to be taken back, and is not')
+lut = body(w, 'const dvbridge_lut_chain* CWinSystemGbmGLESContext::LutFor(')
+need(re.search(r'\|\| m_handColourOut\)\s+colour = \{\};', lut) is not None and lut.count('m_handColourOut') == 1,
+     'what does not keep up is not the colour alone')
+need('if (m_handColourOut.exchange(false))' in body(w, 'void CWinSystemGbmGLESContext::PictureExtrasStart('),
+     'the next video does not have its colour again')
+
 # ---- the settings
 tree = ET.parse(os.path.join(K, 'system/settings/settings.xml'))
 found = {s.get('id'): s for s in tree.iter('setting')}
