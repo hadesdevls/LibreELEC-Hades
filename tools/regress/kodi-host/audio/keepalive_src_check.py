@@ -11,8 +11,12 @@ alone reconfigures nothing, and only the sink's own handling of the new time (SE
 - the sink keeps the output for a pause with no end unless the time is none (SetSilenceTimer()), forgets the pause when
   a stream streams or stops (SetStreaming(), CONFIGURE, UNCONFIGURE), and arms its time again when the setting changes
   in a pause (SETSILENCETIMEOUT).
+And what engine_pause_pcm.cpp and engine_sync_raw.cpp only see where an average of the error ends within a correction:
+- whatever puts the sound right (silence before a packet or in samples, packets or samples left out) moves the readings
+  that are summed already by as much as it moves the error.
 One line per check, "ok: <check>" or "FAIL: <check>: <why>", then KEEPALIVE-SRC PASSED or KEEPALIVE-SRC FAILED."""
 import os
+import re
 import sys
 
 K = sys.argv[1]
@@ -78,6 +82,17 @@ rearm = body(sink[i:], 'case CSinkControlProtocol::SETSILENCETIMEOUT:') if i >= 
 check('the time set in a pause is taken at once',
       'if (changed && m_extPaused &&' in rearm and 'SetSilenceTimer();\n            m_extTimeout = 0ms;' in rearm,
       'SETSILENCETIMEOUT does not arm the time again in a pause')
+
+sync = re.sub(r'//[^\n]*', '', body(ae, 'CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)'))
+for what, by in (('silence before a packet', '-ret->pkt->pause_burst_ms * scale'), ('silence in samples', '-delayed'),
+                 ('a packet left out', 'stream->m_format.m_streamInfo.GetDuration() * scale'), ('samples left out', 'skipped')):
+    i = sync.find('stream->m_syncError.Correction(%s);' % by)
+    while i >= 0:
+        end = sync.find('error ', sync.find(';', i))
+        moved = 'stream->m_syncError.MoveReadings(%s);' % by in sync[i:end]
+        check('%s: the readings summed so far are moved' % what, moved, 'Correction(%s) without its MoveReadings()' % by)
+        i = sync.find('stream->m_syncError.Correction(%s);' % by, i + 1)
+    check('%s: there' % what, 'stream->m_syncError.Correction(%s);' % by in sync, 'SyncStream() puts nothing right that way')
 
 print('KEEPALIVE-SRC FAILED' if fails else 'KEEPALIVE-SRC PASSED')
 sys.exit(1 if fails else 0)
