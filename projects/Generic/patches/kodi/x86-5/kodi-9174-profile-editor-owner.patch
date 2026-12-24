@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:36:09 +0000
+Subject: [PATCH] [Hades][Settings] Close the picture editor on a profile
+ switch
+
+A modal dialog can return after Kodi has switched users. Even the
+same settings object or path can now refer to a different session.
+Keep the directory identity from entry and discard stale selections,
+exports, imports and restores before touching the new profile.
+
+Fixes: afd23e34a6a7 ("[Hades][Settings] Picture profiles: own picture settings for some videos")
+---
+ xbmc/settings/HadesProfilesKodi.cpp | 116 ++++++++++++++++++++--------
+ 1 file changed, 82 insertions(+), 34 deletions(-)
+
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index 6cbc31426a6aa74ba9832a4fa41161346a668570..30760f52af515ebf5acc986e95539a2f6d2e5e4f 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -486,6 +486,30 @@ std::string Summary(const Profile& p)
+                              sets);
+ }
+ 
++// A modal dialog may run a profile change before it returns. Kodi reuses CSettings
++// and can even reopen the same directory. SetProfilePath publishes a new identity
++// each time. Keep the identity, not the path, for the lifetime of the editor.
++std::shared_ptr<const std::string> EditingDirectory()
++{
++  auto* gui = CServiceBroker::GetGUI();
++  if (!gui || gui->GetWindowManager().IsSwitchingProfile() ||
++      gui->GetWindowManager().GetActiveWindow() == WINDOW_LOGIN_SCREEN)
++    return {};
++  return CSpecialProtocol::ProfileDirectory();
++}
++
++struct Editor
++{
++  const std::shared_ptr<const std::string> directory{EditingDirectory()};
++  const std::shared_ptr<CSettings> settings{SettingsNow()};
++
++  bool Current() const
++  {
++    return directory && directory == EditingDirectory() && settings &&
++           settings == SettingsNow();
++  }
++};
++
+ //! A choice in Kodi's list dialog; -1 where none was made (the dialog closed otherwise too)
+ int Choose(const std::string& heading, const std::vector<std::string>& items, int selected = -1)
+ {
+@@ -500,8 +524,11 @@ int Choose(const std::string& heading, const std::vector<std::string>& items, in
+     dialog->Add(item);
+   if (selected >= 0)
+     dialog->SetSelected(selected);
++  const auto directory = EditingDirectory();
++  if (!directory)
++    return -1;
+   dialog->Open();
+-  if (!dialog->IsConfirmed())
++  if (directory != EditingDirectory() || !dialog->IsConfirmed())
+     return -1;
+   return dialog->GetSelectedItem();
+ }
+@@ -524,7 +551,9 @@ std::string NameRefusal(const std::string& name)
+ std::optional<int> AskNumber(const std::string& heading, int low, int high, int now)
+ {
+   std::string typed = now > 0 ? std::to_string(now) : "";
+-  if (!CGUIDialogNumeric::ShowAndGetNumber(typed, heading))
++  const auto directory = EditingDirectory();
++  if (!directory || !CGUIDialogNumeric::ShowAndGetNumber(typed, heading) ||
++      directory != EditingDirectory())
+     return std::nullopt;
+   const std::optional<int> value = DETAIL::Number(typed, high);
+   if (!value || *value < low)
+@@ -535,14 +564,18 @@ std::optional<int> AskNumber(const std::string& heading, int low, int high, int
+   return value;
+ }
+ 
+-bool Save(CSettings& settings, const std::vector<Profile>& profiles)
++bool Save(const Editor& editor, const std::vector<Profile>& profiles)
+ {
++  if (!editor.Current())
++    return false;
++  CSettings& settings = *editor.settings;
+   const std::string text = Serialize(profiles);
+   // (what the editor makes is read back before it is kept: never a text that the profiles refuse)
+   const std::optional<std::vector<Profile>> back = Parse(text);
+   if (!back || *back != profiles || !settings.SetString(SETTING_TEXT, text))
+   {
+-    Tell(Text(60653));
++    if (editor.Current())
++      Tell(Text(60653));
+     return false;
+   }
+   return true;
+@@ -785,9 +818,10 @@ bool AddSetting(const CSettings& settings, Profile& p)
+   return true;
+ }
+ 
+-void EditProfile(CSettings& settings, std::vector<Profile>& profiles, size_t index)
++void EditProfile(const Editor& editor, std::vector<Profile>& profiles, size_t index)
+ {
+-  while (index < profiles.size())
++  CSettings& settings = *editor.settings;
++  while (editor.Current() && index < profiles.size())
+   {
+     Profile& p = profiles[index];
+     std::vector<std::string> items{StringUtils::Format(Text(60577), p.name),
+@@ -818,7 +852,8 @@ void EditProfile(CSettings& settings, std::vector<Profile>& profiles, size_t ind
+     if (chosen == 0)
+     {
+       std::string name = next.name;
+-      if (CGUIKeyboardFactory::ShowAndGetInput(name, CVariant{Text(60581)}, false))
++      if (CGUIKeyboardFactory::ShowAndGetInput(name, CVariant{Text(60581)}, false) &&
++          editor.Current())
+       {
+         StringUtils::Trim(name);
+         if (!ValidName(name) || !DETAIL::Decode(DETAIL::Encode(name)))
+@@ -874,7 +909,7 @@ void EditProfile(CSettings& settings, std::vector<Profile>& profiles, size_t ind
+     {
+       std::vector<Profile> moved = profiles;
+       std::swap(moved[index], moved[index - 1]);
+-      if (Save(settings, moved))
++      if (Save(editor, moved))
+       {
+         profiles = std::move(moved);
+         --index;
+@@ -889,7 +924,7 @@ void EditProfile(CSettings& settings, std::vector<Profile>& profiles, size_t ind
+         continue;
+       std::vector<Profile> fewer = profiles;
+       fewer.erase(fewer.begin() + static_cast<std::ptrdiff_t>(index));
+-      if (Save(settings, fewer))
++      if (Save(editor, fewer))
+         profiles = std::move(fewer);
+       return;
+     }
+@@ -897,14 +932,14 @@ void EditProfile(CSettings& settings, std::vector<Profile>& profiles, size_t ind
+     {
+       std::vector<Profile> saved = profiles;
+       saved[index] = next;
+-      if (Save(settings, saved))
++      if (Save(editor, saved))
+         profiles = std::move(saved);
+     }
+   }
+ }
+ 
+ //! A new profile: its videos, peak, display and first setting, then its name
+-void AddProfile(CSettings& settings, std::vector<Profile>& profiles)
++void AddProfile(const Editor& editor, std::vector<Profile>& profiles)
+ {
+   if (profiles.size() >= MAX_PROFILES)
+   {
+@@ -916,10 +951,10 @@ void AddProfile(CSettings& settings, std::vector<Profile>& profiles)
+   if (!ValidName(p.name) || !DETAIL::Decode(DETAIL::Encode(p.name)))
+     p.name = "Profile " + std::to_string(profiles.size() + 1);
+   if (!ChooseFormat(p.format) || !ChoosePeak(p.peak) || !ChooseDisplay(p.display) ||
+-      !AddSetting(settings, p))
++      !AddSetting(*editor.settings, p))
+     return;
+   std::string name = p.name;
+-  if (CGUIKeyboardFactory::ShowAndGetInput(name, CVariant{Text(60581)}, false))
++  if (CGUIKeyboardFactory::ShowAndGetInput(name, CVariant{Text(60581)}, false) && editor.Current())
+   {
+     StringUtils::Trim(name);
+     if (ValidName(name) && DETAIL::Decode(DETAIL::Encode(name)))
+@@ -929,7 +964,7 @@ void AddProfile(CSettings& settings, std::vector<Profile>& profiles)
+   }
+   std::vector<Profile> more = profiles;
+   more.push_back(std::move(p));
+-  if (Save(settings, more))
++  if (Save(editor, more))
+     profiles = std::move(more);
+ }
+ 
+@@ -960,8 +995,11 @@ std::vector<CMediaSource> LocalShares()
+ //! A question whose answer is no unless yes is chosen: no, back, and the dialog closed by anything else
+ FILES::Answer AskYesNo(const std::string& text)
+ {
+-  return HELPERS::ShowYesNoDialogText(CVariant{Text(60570)}, CVariant{text}) ==
+-                 HELPERS::DialogResponse::CHOICE_YES
++  const auto directory = EditingDirectory();
++  if (!directory)
++    return FILES::Answer::NO;
++  const auto reply = HELPERS::ShowYesNoDialogText(CVariant{Text(60570)}, CVariant{text});
++  return directory == EditingDirectory() && reply == HELPERS::DialogResponse::CHOICE_YES
+              ? FILES::Answer::YES
+              : FILES::Answer::NO;
+ }
+@@ -990,7 +1028,7 @@ FILES::Valid ValidIn(const CSettings& settings)
+   return [&settings](const std::string& id, int value) { return ValidFor(settings, id, value); };
+ }
+ 
+-void ExportProfiles(const std::vector<Profile>& profiles)
++void ExportProfiles(const Editor& editor, const std::vector<Profile>& profiles)
+ {
+   if (profiles.empty())
+   {
+@@ -998,7 +1036,8 @@ void ExportProfiles(const std::vector<Profile>& profiles)
+     return;
+   }
+   std::string folder;
+-  if (!CGUIDialogFileBrowser::ShowAndGetDirectory(LocalShares(), FileText(60784), folder, true))
++  if (!CGUIDialogFileBrowser::ShowAndGetDirectory(LocalShares(), FileText(60784), folder, true) ||
++      !editor.Current())
+     return;
+   const std::string local = CSpecialProtocol::TranslatePath(folder);
+   const CDateTime now = CDateTime::GetCurrentDateTime();
+@@ -1014,10 +1053,12 @@ void ExportProfiles(const std::vector<Profile>& profiles)
+   Tell(StringUtils::Format(FileText(60785), result.path));
+ }
+ 
+-void ImportProfiles(CSettings& settings, std::vector<Profile>& profiles)
++void ImportProfiles(const Editor& editor, std::vector<Profile>& profiles)
+ {
++  CSettings& settings = *editor.settings;
+   std::string path;
+-  if (!CGUIDialogFileBrowser::ShowAndGetFile(LocalShares(), ".txt", FileText(60787), path))
++  if (!CGUIDialogFileBrowser::ShowAndGetFile(LocalShares(), ".txt", FileText(60787), path) ||
++      !editor.Current())
+     return;
+   const std::string local = CSpecialProtocol::TranslatePath(path);
+   const std::string current =
+@@ -1033,11 +1074,15 @@ void ImportProfiles(CSettings& settings, std::vector<Profile>& profiles)
+           names += (names.empty() ? "" : ", ") + p.name;
+         return AskYesNo(StringUtils::Format(FileText(60795), before, read.size(), names));
+       },
+-      [&settings](const std::vector<Profile>& read) { return Save(settings, read); },
+-      [&settings](const std::string& previous)
++      [&editor](const std::vector<Profile>& read) { return Save(editor, read); },
++      [&editor, &settings](const std::string& previous)
+       {
++        if (!editor.Current())
++          return false;
+         return settings.SetString(SETTING_TEXT, previous) && settings.GetString(SETTING_TEXT) == previous;
+       });
++  if (!editor.Current())
++    return;
+   switch (result.outcome)
+   {
+     case FILES::Outcome::REFUSED:
+@@ -1074,13 +1119,16 @@ void ImportProfiles(CSettings& settings, std::vector<Profile>& profiles)
+   }
+ }
+ 
+-void UndoImport(CSettings& settings, std::vector<Profile>& profiles)
++void UndoImport(const Editor& editor, std::vector<Profile>& profiles)
+ {
++  CSettings& settings = *editor.settings;
+   const FILES::Result result = FILES::Undo(
+       BackupPath(), ValidIn(settings),
+       [](const std::vector<Profile>& kept)
+       { return AskYesNo(StringUtils::Format(FileText(60797), kept.size())); },
+-      [&settings](const std::vector<Profile>& kept) { return Save(settings, kept); });
++      [&editor](const std::vector<Profile>& kept) { return Save(editor, kept); });
++  if (!editor.Current())
++    return;
+   switch (result.outcome)
+   {
+     case FILES::Outcome::REFUSED:
+@@ -1101,14 +1149,14 @@ void UndoImport(CSettings& settings, std::vector<Profile>& profiles)
+ 
+ void Edit()
+ {
+-  const auto settings = SettingsNow();
+-  if (!settings)
++  const Editor editor;
++  if (!editor.Current())
+     return;
+   std::string why;
+-  std::vector<Profile> profiles = Saved(*settings, &why);
++  std::vector<Profile> profiles = Saved(*editor.settings, &why);
+   if (!why.empty())
+     Tell(Text(60660));
+-  while (true)
++  while (editor.Current())
+   {
+     std::vector<std::string> items;
+     for (const Profile& p : profiles)
+@@ -1121,19 +1169,19 @@ void Edit()
+     if (undo)
+       items.push_back(FileText(60783));
+     const int chosen = Choose(Text(60570), items);
+-    if (chosen < 0)
++    if (chosen < 0 || static_cast<size_t>(chosen) >= items.size() || !editor.Current())
+       return;
+     const size_t at = static_cast<size_t>(chosen);
+     if (at < profiles.size())
+-      EditProfile(*settings, profiles, at);
++      EditProfile(editor, profiles, at);
+     else if (at == profiles.size())
+-      AddProfile(*settings, profiles);
++      AddProfile(editor, profiles);
+     else if (at == profiles.size() + 1)
+-      ExportProfiles(profiles);
++      ExportProfiles(editor, profiles);
+     else if (at == profiles.size() + 2)
+-      ImportProfiles(*settings, profiles);
++      ImportProfiles(editor, profiles);
+     else if (undo)
+-      UndoImport(*settings, profiles);
++      UndoImport(editor, profiles);
+   }
+ }
+ } // namespace
