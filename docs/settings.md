@@ -356,7 +356,7 @@ For a home-cinema projector on your network: Hades selects its lens memory by th
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Calibrate with a colour meter (`videoscreen.hadesmeter`) |  | Opens the guide that measures this display with a USB color meter and corrects it (since 3.0). It changes nothing until you keep the result. What it keeps is in the settings of this page, and nowhere else: a table of greys and a 3D LUT for this display (files in `hades-calibration`, in the profile), its measured colors, and its brightest white and its black in the settings that ask for them (*HDR to SDR: the display it is made for*, *Peak brightness of the display*, *Black of the display*). The fine adjustment that you had by hand waits meanwhile, and comes back if you undo it. Without a meter plugged in, it says which ones work. |
+| Calibrate with a colour meter (`videoscreen.hadesmeter`) |  | Opens the guide that measures this display with a USB color meter and corrects it (since 3.0). It changes nothing until you keep the result. What it keeps is in the settings of this page, and nowhere else: a table of greys and a 3D LUT for this display (files in `hades-calibration`, in the profile), its measured colors, and its brightest white and its black in the settings that ask for them (*HDR to SDR: the display it is made for*, *Peak brightness of the display*, *Black of the display*). With a Spyder3 there is only the table, the white and the black. The fine adjustment that you had by hand waits meanwhile, and comes back if you undo it. Without a meter plugged in, it says which ones work. |
 
 ## System > Picture calibration > 3D LUT (display calibration)
 
