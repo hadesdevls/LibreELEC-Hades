@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:15:57 +0000
+Subject: [PATCH] [Hades][DVBridge] MMR table in integers on radeonsi, and on
+ Broadwell
+
+The table of the MMR terms of one sample has two exact arithmetics in
+libplacebo-9994, in floats and in integers of 24 bits. The bridge asks for
+the one in integers where the driver is radeonsi with its compiler ACO,
+which knows the products that fit the GPU's 24-bit multiplier: 225 to 240
+operations for a sample of the chroma, where the floats take 354 to 359 and
+no table 616 to 641, from Polaris to RDNA3. The others multiply integers in
+several instructions and take the floats.
+
+The table was not chosen on Intel's Broadwell and Cherry Trail, where it
+gained nothing: it does now, 418 instructions where there were 571, both
+for 16 pixels at once.
+
+Read from the compilers of Mesa with its drivers' shims, no GPU. Nothing
+was read of NVIDIA's: every term is computed there, as before, and
+<dvmmrtable> in advancedsettings.xml still decides over all this.
+---
+ tools/dvbridge/dvbridge_render.c              | 12 +++-
+ tools/dvbridge/dvbridge_render.h              |  5 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           | 11 ++--
+ .../VideoRenderers/DVMmrTableChoice.h         | 55 ++++++++++++-------
+ 4 files changed, 56 insertions(+), 27 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 3770c98656d662ffac145cb74c4b61433c691e66..80b20ca39b261d7519b2f0b750aef7f7672604b2 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -278,7 +278,7 @@ struct dvbridge_renderer {
+      * (dvbridge_render_use_ccm_composer()) */
+     bool legacy_composer;
+     /* Hades: the MMR of the chroma with a table per axis (dvbridge_render_use_mmr_table()) */
+-    bool mmr_table;
++    bool mmr_table, mmr_integers;
+     /* Hades: the transfer of the base layer (dvbridge_render_set_base_transfer(), DVBRIDGE_BASE_*); the
+      * last render of a picture whose base layer is not in PQ was not composed (base_refused: its
+      * transfer, else DVBRIDGE_BASE_PQ) */
+@@ -1424,6 +1424,9 @@ static struct pl_render_params base_params(const struct dvbridge_renderer *r, bo
+     params.dovi_ccm_bl_transfer = base_transfer(r);
+ #ifdef PL_DOVI_CCM_MMR_TABLE
+     params.dovi_ccm_mmr_table = r->mmr_table;
++#if PL_DOVI_CCM_MMR_TABLE >= 2
++    params.dovi_ccm_mmr_ints = r->mmr_integers;
++#endif
+ #endif
+     params.dovi_ccm_composed = composed;
+     step_down(&params, level);
+@@ -5392,6 +5395,12 @@ void dvbridge_render_use_mmr_table(struct dvbridge_renderer *r, bool use)
+         r->mmr_table = use;
+ }
+ 
++void dvbridge_render_use_mmr_integers(struct dvbridge_renderer *r, bool use)
++{
++    if (r)
++        r->mmr_integers = use;
++}
++
+ bool dvbridge_render_mmr_table(const struct dvbridge_renderer *r)
+ {
+ #ifdef PL_DOVI_CCM_MMR_TABLE
+@@ -5539,6 +5548,7 @@ bool dvbridge_render_aside(struct dvbridge_renderer *aside, const struct dvbridg
+     aside->step = main->step;
+     aside->legacy_composer = main->legacy_composer;
+     aside->mmr_table = main->mmr_table;
++    aside->mmr_integers = main->mmr_integers;
+     aside->gamut_asked = main->gamut_asked;
+     aside->gamut_fine_failed = main->gamut_fine_failed;
+     aside->low_latency = false;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 71f35b56e4db925ec08a3e9a7770f9d1640ed536..4356e0a6e9783f26b8e366fdd785d3ca37280cc1 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -677,6 +677,11 @@ void dvbridge_render_use_ccm_composer(struct dvbridge_renderer *renderer, bool u
+  * Without libplacebo's switch it does nothing. */
+ void dvbridge_render_use_mmr_table(struct dvbridge_renderer *renderer, bool use);
+ bool dvbridge_render_mmr_table(const struct dvbridge_renderer *renderer);
++/* Hades: ... with the arithmetic of that table in integers of up to 24 bits instead of in floats
++ * (pl_render_params.dovi_ccm_mmr_ints): the same planes, by the lighter program for a GPU that multiplies
++ * such integers as fast as floats. False by default; nothing without the table. */
++#define DVBRIDGE_RENDER_MMR_INTEGERS 1
++void dvbridge_render_use_mmr_integers(struct dvbridge_renderer *renderer, bool use);
+ /* Hades: how the picture of the last render was composed, which is not always what was asked for
+  * (dvbridge_render_use_ccm_composer()): DVBRIDGE_COMPOSED_CCM as the composer of ETSI GS CCM 001
+  * composes it; DVBRIDGE_COMPOSED_RESHAPING by libplacebo's own reshaping, which the setting asks for,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index acf52750bd49561f2bff057c71ed9a7b73f49971..6207d87c6e2d92669636e83ec640d0689df656c9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -2543,11 +2543,11 @@ void CDVBridgeGLES::UseGamutSetting()
+ // Hades: the composer maps the chroma by MMR with a table for each of its three samples
+ // (dvbridge_render_use_mmr_table()): the same pictures, bit for bit. As advancedsettings.xml says
+ // (<video><dvmmrtable>true</dvmmrtable></video>, or false), else where the compiler of this GPU's
+-// driver makes the table's program the lighter one (DVMmrTableChoice.h: radeonsi, and iris from
+-// Gen9 on); elsewhere every term is computed, as before. With dvpasstimes the composer's chroma pass
+-// is timed apart ("DV composer: chroma (CCM 001 5.4, MMR table)"); with dvverify the frames are
+-// checked against the composer that computes every term (the reference of the check never takes the
+-// table).
++// driver makes the table's program the lighter one (DVMmrTableChoice.h: radeonsi, where its
++// arithmetic is of integers, and iris); elsewhere every term is computed, as before. With dvpasstimes
++// the composer's chroma pass is timed apart ("DV composer: chroma (CCM 001 5.4, MMR table)"); with
++// dvverify the frames are checked against the composer that computes every term (the reference of the
++// check never takes the table).
+ void CDVBridgeGLES::UseMmrTableSetting()
+ {
+   const auto settings = CServiceBroker::GetSettingsComponent();
+@@ -2558,6 +2558,7 @@ void CDVBridgeGLES::UseMmrTableSetting()
+   const TABLE::Why why = TABLE::Choose(advanced->m_videoDVMmrTableAsked, advanced->m_videoDVMmrTable,
+                                       GLText(GL_VENDOR), GLText(GL_RENDERER));
+   dvbridge_render_use_mmr_table(m_renderer, TABLE::Used(why));
++  dvbridge_render_use_mmr_integers(m_renderer, TABLE::IntegersHere(GLText(GL_RENDERER)));
+   if (why == TABLE::Why::NOT_MEASURED)
+     return;
+   if (why == TABLE::Why::ASKED_OFF)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVMmrTableChoice.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVMmrTableChoice.h
+index 1371a21fdff1c29c9763e302889b464dd636b40e..70944e34d91cfc0bab122d1e44ee57405b60d699 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVMmrTableChoice.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVMmrTableChoice.h
+@@ -40,38 +40,51 @@ inline std::string IntelFamily(const std::string& glRenderer)
+   return end == std::string::npos ? "" : glRenderer.substr(open + 1, end - open - 1);
+ }
+ 
++//! radeonsi with its compiler ACO, every generation of GPU that it drives
++inline bool RadeonsiAco(const std::string& glRenderer)
++{
++  return glRenderer.find("(radeonsi, ") != std::string::npos &&
++         glRenderer.find(", ACO, ") != std::string::npos;
++}
++
++//! iris, which drives Gen8 (Broadwell) and later; not crocus, which drives what came before
++inline bool Iris(const std::string& glVendor, const std::string& glRenderer)
++{
++  if (glVendor != "Intel" || glRenderer.rfind("Mesa Intel", 0) != 0)
++    return false;
++  const std::string family = IntelFamily(glRenderer);
++  static const char* const BEFORE_GEN8[] = {"HSW", "IVB", "BYT", "SNB", "ILK",
++                                            "ELK", "CTG", "BW",  "CL"};
++  for (const char* old : BEFORE_GEN8)
++    if (family == old)
++      return false;
++  return !family.empty();
++}
++
+ /*!
+  * \brief Whether the compiler of this GPU's driver makes the composer's program with the table
+  * lighter than the one that computes every term
+  *
+  * Read from the compilers themselves, on Mesa 26.3 with its drivers' shims (no GPU), for the
+  * composer's chroma pass of a profile 7 stream with MMR of order 3 on its chroma:
+- *  - radeonsi with ACO, every generation read (GCN 3 to RDNA 4): about a fifth fewer
+- *    instructions, fewer vector registers (96 to 72 on RDNA 2, 128 to 84 on GCN), and so more waves
+- *    at once on each SIMD (5 to 7 on RDNA 1 and 2 and Phoenix, 8 to 9 on RDNA 3 and 4, 2 to 3 on
+- *    GCN), for 6 more reads of a texture out of 24;
+- *  - iris from Gen9 (Skylake, Kaby Lake, Gemini Lake) to Xe-HPG (DG2, Meteor Lake): about a fifth
+- *    fewer instructions, and the program then also fits 16 pixels at once (SIMD16), which without the
+- *    table only took 8;
+- *  - not Broadwell (Gen8), where both fit 16 pixels at once and the estimated cycles were the same,
+- *    nor the generations of crocus (Haswell and before), of which nothing was read.
++ *  - radeonsi with ACO: 229 operations in place of 620, with the table's arithmetic in integers
++ *    (IntegersHere()), for 6 more reads of a texture;
++ *  - iris: from Gen9 (Skylake) on, about 400 instructions for 16 pixels at once in place of 560 to
++ *    660 for 8, a third of the work; on Broadwell (Gen8) 418 in place of 571, both for 16.
+  * Nothing could be read of NVIDIA's compiler (dvpasstimes measures it on the GPU), nor of other
+  * drivers: there it is not chosen.
+  */
+ inline bool LighterHere(const std::string& glVendor, const std::string& glRenderer)
+ {
+-  if (glRenderer.find("(radeonsi, ") != std::string::npos &&
+-      glRenderer.find(", ACO, ") != std::string::npos)
+-    return true;
+-  if (glVendor != "Intel" || glRenderer.rfind("Mesa Intel", 0) != 0)
+-    return false;
+-  const std::string family = IntelFamily(glRenderer);
+-  static const char* const BEFORE_GEN9[] = {"BDW", "CHV", "BSW", "HSW", "IVB", "BYT",
+-                                            "SNB", "ILK", "ELK", "CTG", "BW",  "CL"};
+-  for (const char* old : BEFORE_GEN9)
+-    if (family == old)
+-      return false;
+-  return !family.empty();
++  return RadeonsiAco(glRenderer) || Iris(glVendor, glRenderer);
++}
++
++//! Whether that table's arithmetic is the lighter one in integers (dvbridge_render_use_mmr_integers():
++//! the same planes): ACO knows which products fit the GPU's multiplier of 24 bits, as fast as that of
++//! floats (229 operations in place of 358); the others multiply integers in several instructions
++inline bool IntegersHere(const std::string& glRenderer)
++{
++  return RadeonsiAco(glRenderer);
+ }
+ 
+ //! The choice: what advancedsettings.xml says where it says something (asked), else the table
