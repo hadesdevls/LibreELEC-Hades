@@ -2636,7 +2636,7 @@ namespace Hades.Installer
                 // ... and while something is done to a disk that shows its options (removing Hades): all of them off
                 form.SelectDisk(second);
                 form.ChooseBeside();
-                form.ShowWorking(340, true, new Overwrite { Done = 42L << 30, Total = 1100L << 30 });
+                form.ShowWorking(340, true, new Overwrite { Done = 374L << 30, Total = 1100L << 30 });
                 Save(form, Path.Combine(directory, "20c-overwriting.png"));
                 form.EndWorking();
                 form.ShowWorking(300, true);
