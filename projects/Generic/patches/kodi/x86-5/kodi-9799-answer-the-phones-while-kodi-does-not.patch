@@ -1,0 +1,608 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:07:54 +0000
+Subject: [PATCH] [Hades][Web] Answer the phones while Kodi does not
+
+A small program, made of the same files that check the phones in Kodi, for
+the time in which Kodi has ended, does not start or does not move. The
+phones that were let in get in with the permission that they have, and
+nobody new does. What it carries out is a list of its own: what happens,
+the log and a report through the filter of the diagnostics, Kodi or the
+PC started again, Kodi with the safe picture, and one start with
+everything as it comes. It has no rights: each of those is a fixed word
+for a script of the system.
+
+Two of them are also orders of Kodi while it answers: to start it again,
+and the start with everything as it comes and the way back from it.
+---
+ xbmc/network/hadesweb/CMakeLists.txt    |   3 +-
+ xbmc/network/hadesweb/HadesWeb.cpp      |  13 +
+ xbmc/network/hadesweb/Orders.h          |   6 +-
+ xbmc/network/hadesweb/rescue/Helper.h   |  91 ++++++
+ xbmc/network/hadesweb/rescue/Rescue.cpp | 405 ++++++++++++++++++++++++
+ 5 files changed, 516 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/rescue/Helper.h
+ create mode 100644 xbmc/network/hadesweb/rescue/Rescue.cpp
+
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index b105f9cee915de0c012771c14bbd60bcb1855dd2..f0902b77d292e6128366285a7ccc2b1eebff3c26 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -30,7 +30,8 @@ set(HEADERS Actions.h
+             Service.h
+             SettingsList.h
+             SoundCurve.h
+-            Windows.h)
++            Windows.h
++            rescue/Helper.h)
+ 
+ core_add_library(network_hadesweb)
+ 
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index de1ba3b0ebdfda3e1329a8e75b8a245b413f3a1a..35d6dd322e793b762f48e6dd0ef7218d9f5de438 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -42,6 +42,7 @@
+ #include "platform/linux/DBusMessage.h"
+ #include "platform/linux/DBusUtil.h"
+ #include "pvr/channels/PVRChannel.h"
++#include "rescue/Helper.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/Event.h"
+@@ -574,6 +575,18 @@ void CHadesWeb::Log(const std::string& line)
+ 
+ void CHadesWeb::Carry(uint64_t ticket, Level level, const Order& order)
+ {
++  // (here, and not on the application thread: it is for a Kodi that does not move either)
++  if (order.op == Op::RESTART_KODI || order.op == Op::START_CLEAN)
++  {
++    // Who may restart the PC may restart Kodi while it answers, as in the menu of the TV; the others, once it does not
++    if (!May(level, Op::RESTART))
++      return Done(ticket, Result::LEVEL);
++    CLog::Log(LOGINFO, "Hades in the browser: {} asked for from the phone \"{}\"",
++              order.op == Op::RESTART_KODI ? "Kodi started again," : order.number ? "a start with everything as it comes," : "the way back from it,",
++              order.by);
++    const bool clean = order.op == Op::START_CLEAN && order.number;
++    return Done(ticket, HELPER::Do(clean ? HELPER::CLEAN : HELPER::RESTART_KODI) ? Result::DONE : Result::NOTHING);
++  }
+   OnApplication([this, ticket, level, order] { Perform(ticket, level, order); });
+ }
+ 
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index e530c3c862c4ec8a80bcb053330890a1aa96d284..bb5036e7f4bf5f61e3c5de3ad4fc42bac69d8ff0 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -166,12 +166,14 @@ enum class Op : uint8_t
+   KEY_ADD = 185, //!< its name and what it may do: with a yes at the TV
+   KEY_OUT = 186,
+ 
+-  // a screen with no picture
++  // a screen with no picture, also from the program that answers when Kodi does not (rescue/Rescue.cpp)
+   SCREEN = 187, //!< what there is to know of the screens, and what is sent to the one in use
+   SCREEN_LAST = 188, //!< the signal that somebody saw last
+   SCREEN_LINK = 189, //!< the output off and on again, as when the cable is taken out and put back
+   SCREEN_OTHER = 190, //!< the picture on the other screen that is connected
+   SCREEN_SEEN = 191, //!< whether the picture is seen: 1 yes, 0 no; it answers what the TV asks of that too
++  RESTART_KODI = 192, //!< Kodi alone, also when it does not answer
++  START_CLEAN = 193, //!< 1 the PC again, with Kodi as it comes and what there is kept aside; 0 back to it
+ };
+ 
+ enum class Arg : uint8_t
+@@ -328,6 +330,8 @@ inline constexpr std::array RULES{
+     Rule{Op::SCREEN_LINK, Level::REMOTE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::SCREEN_OTHER, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::SCREEN_SEEN, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 1},
++    Rule{Op::RESTART_KODI, Level::REMOTE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::START_CLEAN, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 1},
+ };
+ 
+ inline const Rule* FindRule(uint8_t op)
+diff --git a/xbmc/network/hadesweb/rescue/Helper.h b/xbmc/network/hadesweb/rescue/Helper.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b695c0050fc526231905563007800333f4681aed
+--- /dev/null
++++ b/xbmc/network/hadesweb/rescue/Helper.h
+@@ -0,0 +1,91 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++/*!
++ * \file
++ * \brief Hades: the few things of the system that a phone asks for and that take root: each one is a fixed word that
++ *        packages/mediacenter/hades-web/scripts/rescue-do of LibreELEC Hades knows, and there are no others
++ *
++ * Kodi asks there and so does the program that answers when Kodi does not (Rescue.cpp), which can do nothing by itself.
++ */
++namespace HADESWEB::HELPER
++{
++
++inline constexpr const char* SOCKET = "/run/hades-rescue/do.sock";
++
++inline constexpr std::string_view RESTART_KODI = "kodi";
++inline constexpr std::string_view RESTART = "restart";
++inline constexpr std::string_view CLEAN = "clean"; //!< the PC again, in LibreELEC's safe mode, with the page on
++inline constexpr std::string_view SAFE = "safe"; //!< Kodi again, with the safe picture
++inline constexpr std::string_view LOG_WRONG = "log wrong";
++inline constexpr std::string_view LOG_ALL = "log all";
++inline constexpr std::string_view REPORT = "report";
++inline constexpr std::string_view PART = "part "; //!< ... and its number
++
++//! What it says, whole; nothing: it is not there, it took too long or it said too much
++inline std::optional<std::string> Ask(std::string_view word, size_t most, int seconds, const char* path = SOCKET)
++{
++  using namespace std::chrono;
++  const auto until = steady_clock::now() + std::chrono::seconds(seconds);
++  const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  if (fd < 0)
++    return std::nullopt;
++  std::optional<std::string> out;
++  sockaddr_un address{};
++  address.sun_family = AF_UNIX;
++  const std::string_view to = path;
++  const std::string line = std::string(word) + "\n";
++  if (to.size() < sizeof(address.sun_path) && to.copy(address.sun_path, to.size()) &&
++      connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 &&
++      send(fd, line.data(), line.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(line.size()))
++  {
++    shutdown(fd, SHUT_WR);
++    std::string got;
++    while (true)
++    {
++      const auto left = duration_cast<milliseconds>(until - steady_clock::now()).count();
++      pollfd one{fd, POLLIN, 0};
++      if (left <= 0 || poll(&one, 1, static_cast<int>(left)) <= 0)
++        break;
++      char piece[16384];
++      const ssize_t n = recv(fd, piece, sizeof(piece), 0);
++      if (n == 0)
++      {
++        out = std::move(got);
++        break;
++      }
++      if (n < 0 || got.size() + static_cast<size_t>(n) > most)
++        break;
++      got.append(piece, static_cast<size_t>(n));
++    }
++  }
++  close(fd);
++  return out;
++}
++
++//! ... of a word that is only done: "ok"
++inline bool Do(std::string_view word, const char* path = SOCKET)
++{
++  const auto said = Ask(word, 64, 8, path);
++  return said && *said == "ok\n";
++}
++
++} // namespace HADESWEB::HELPER
+diff --git a/xbmc/network/hadesweb/rescue/Rescue.cpp b/xbmc/network/hadesweb/rescue/Rescue.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..696652c69afeafed4a16d418e534111bf95527ac
+--- /dev/null
++++ b/xbmc/network/hadesweb/rescue/Rescue.cpp
+@@ -0,0 +1,405 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++/*!
++ * \file
++ * \brief Hades: "Hades in your browser" while Kodi does not answer: who can still tell a phone what happens, and put it
++ *        right, with a TV that shows nothing
++ *
++ * The porter (hades-web) comes here only where Kodi is not at its door. The lock is Kodi's own, the same code: the phones
++ * that Kodi let in are the ones that get in here (Phones.h), with what each one may do (Orders.h), over the same
++ * messages (Channel.h, Noise.h). It lets nobody in and changes nothing of the phones, and it has a list of its own of
++ * what it carries out (Carry()): all the rest is answered that there is nothing to do it to, whatever the phone may.
++ *
++ * It is a program of its own with no rights (hades-rescue.service): it sees neither the drives nor the network, and has
++ * the phones as systemd gives them to it. What takes root are the fixed words of Helper.h. It is there from the first
++ * phone that comes with Kodi away until a minute after the last one leaves.
++ *
++ * packages/mediacenter/kodi of LibreELEC Hades builds it, of these files and no others of Kodi: Noise.cpp, Phones.cpp,
++ * Channel.cpp, Service.cpp and this one.
++ */
++
++#include "../Displays.h"
++#include "../Service.h"
++#include "Helper.h"
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <csignal>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <fstream>
++#include <iterator>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <pwd.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++using namespace HADESWEB;
++
++namespace
++{
++#ifdef HADES_RESCUE_TEST
++constexpr int64_t UNUSED_MS = 6 * 1000;
++#else
++constexpr int64_t UNUSED_MS = 60 * 1000; //!< nobody listens for this long: it goes
++#endif
++constexpr int64_t STARTS_S = 45; //!< Kodi may take this long to answer: it starts
++constexpr int64_t BETWEEN_MS = 15 * 1000; //!< ... and there may be this long between one Kodi and the next
++constexpr int64_t PART = 1024 * 1024; //!< of the report, as rescue-do gives it
++constexpr const char* PORTER = "hadesweb";
++
++#ifdef HADES_RESCUE_TEST
++const std::string ROOT = std::getenv("HADES_RESCUE_ROOT") ? std::getenv("HADES_RESCUE_ROOT") : "";
++#else
++const std::string ROOT;
++#endif
++
++int64_t Now()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++std::string TextOf(const std::string& path)
++{
++  std::ifstream file(path, std::ios::binary);
++  return std::string(std::istreambuf_iterator<char>(file), {});
++}
++
++std::optional<int64_t> NumberOf(const std::string& path)
++{
++  const std::string text = TextOf(path);
++  char* end = nullptr;
++  const double value = std::strtod(text.c_str(), &end);
++  return end != text.c_str() ? std::optional(static_cast<int64_t>(value)) : std::nullopt;
++}
++
++//! In s, as /proc/uptime has it, which is not in the sandbox
++std::optional<int64_t> Uptime()
++{
++#ifdef HADES_RESCUE_TEST
++  return NumberOf(ROOT + "/proc/uptime");
++#else
++  timespec up{};
++  return clock_gettime(CLOCK_BOOTTIME, &up) == 0 ? std::optional<int64_t>(up.tv_sec) : std::nullopt;
++#endif
++}
++
++class CRescue : public IApplication
++{
++public:
++  bool Start(const std::string& phones);
++  void UntilUnused();
++  void Stop();
++
++private:
++  void Carry(uint64_t ticket, Level level, const Order& order) override;
++  void Ask(const Candidate&) override {}
++  void CandidateGone() override {}
++  // (when a phone was used is noted by Kodi, which has the file: nothing is written here)
++  void Save(const std::string&) override {}
++  int64_t Time() override
++  {
++    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++  }
++  int64_t Watching() override { return 0; }
++  void Look() override;
++  void Log(const std::string& line) override { std::fprintf(stderr, "hades-rescue: %s\n", line.c_str()); }
++
++  //! One at a time of each kind: what somebody waits for, and the report, which takes long
++  struct Worker
++  {
++    std::thread thread;
++    std::atomic<bool> works{false};
++  };
++  using Work = std::function<std::pair<Result, Bytes>()>;
++  void Later(uint64_t ticket, Worker& worker, Work work);
++  void Words(uint64_t ticket, std::string_view word);
++  void Done(uint64_t ticket, Result result, Bytes&& given = {});
++  void MakeReport();
++
++  std::string KodiJson();
++  std::string ReportJson();
++  static std::string ScreenJson();
++
++  CService m_service{*this};
++  Worker m_words, m_reports;
++  std::atomic<int64_t> m_looked{Now()}; //!< when somebody listened
++  int64_t m_downSince{0};
++  std::atomic<bool> m_safe{false}; //!< the safe picture was asked for: Kodi puts it when it starts
++
++  std::mutex m_mutex;
++  struct Report
++  {
++    std::string state{"none"}; //!< as WebPc.cpp says it: none, making, ready or failed
++    std::string why, name, files, bytes;
++    int64_t since{0};
++  } m_report;
++};
++
++bool CRescue::Start(const std::string& phones)
++{
++  // (nobody gets in without them, and a phone would take it as that it was put out: better nobody at all)
++  CPhones known;
++  if (!known.Read(phones) || !known.HasKey() || known.All().empty())
++  {
++    Log("there are no phones that were let in, or they could not be read");
++    return false;
++  }
++#ifdef HADES_RESCUE_TEST
++  const passwd* user = getpwuid(getuid());
++#else
++  const passwd* user = getpwnam(PORTER);
++#endif
++  const char* fds = std::getenv("LISTEN_FDS");
++  if (!user || !fds || std::string_view(fds) != "1")
++  {
++    Log("it is started by its socket, for the porter of the page");
++    return false;
++  }
++  return m_service.Start({"", user->pw_uid, user->pw_gid, 3}, phones);
++}
++
++void CRescue::UntilUnused()
++{
++  while (m_words.works || m_reports.works || Now() - m_looked < UNUSED_MS)
++    std::this_thread::sleep_for(std::chrono::seconds(2));
++}
++
++void CRescue::Stop()
++{
++  m_service.Stop();
++  for (Worker* worker : {&m_words, &m_reports})
++    if (worker->thread.joinable())
++      worker->thread.join();
++}
++
++// ---------------------------------------------------------------------------------------------- what it carries out
++
++void CRescue::Done(uint64_t ticket, Result result, Bytes&& given)
++{
++  m_service.Run(
++      [ticket, result, given = std::move(given)](CChannel& channel, int64_t) mutable
++      {
++        // (what gives nothing is answered with a word: "done")
++        const auto what = given.empty() ? CChannel::What::PICTURE : CChannel::What::DATA;
++        channel.Done(ticket, result, std::move(given), what);
++      });
++}
++
++void CRescue::Later(uint64_t ticket, Worker& worker, Work work)
++{
++  if (worker.works.exchange(true))
++    return Done(ticket, Result::BUSY);
++  if (worker.thread.joinable())
++    worker.thread.join();
++  worker.thread = std::thread(
++      [this, ticket, &worker, work = std::move(work)]
++      {
++        auto [result, given] = work();
++        // (before it is told: who hears it may ask for the next one at once)
++        worker.works = false;
++        Done(ticket, result, std::move(given));
++      });
++}
++
++void CRescue::Words(uint64_t ticket, std::string_view word)
++{
++  Later(ticket, m_words,
++        [this, word]() -> std::pair<Result, Bytes>
++        {
++          const bool done = HELPER::Do(word, (ROOT + HELPER::SOCKET).c_str());
++          if (done && word == HELPER::SAFE)
++            m_safe = true;
++          return {done ? Result::DONE : Result::NOTHING, {}};
++        });
++}
++
++/*!
++ * \brief The whole of what a phone can have done here. CChannel has looked at what the phone may (Orders.h); a key for
++ *        home automation (Actions.h) is of a program and not of a person who looks at a dark screen, and none of its
++ *        orders is in the list.
++ */
++void CRescue::Carry(uint64_t ticket, Level level, const Order& order)
++{
++  if (!May(level, order.op))
++    return Done(ticket, Result::LEVEL);
++  const auto given = [this, ticket](std::string word, size_t most, int seconds)
++  {
++    Later(ticket, m_words,
++          [word = std::move(word), most, seconds]() -> std::pair<Result, Bytes>
++          {
++            const auto said = HELPER::Ask(word, most + 3, seconds, (ROOT + HELPER::SOCKET).c_str());
++            if (!said || !said->starts_with("ok\n") || said->size() == 3)
++              return {Result::NOTHING, {}};
++            return {Result::DONE, Bytes(said->begin() + 3, said->end())};
++          });
++  };
++  switch (order.op)
++  {
++    case Op::SCREEN:
++    {
++      const std::string json = ScreenJson();
++      return Done(ticket, Result::DONE, Bytes(json.begin(), json.end()));
++    }
++    case Op::LOG:
++      return given(std::string(order.number ? HELPER::LOG_ALL : HELPER::LOG_WRONG), CChannel::MOST_DATA - 3, 60);
++    case Op::REPORT:
++      MakeReport();
++      return Done(ticket, Result::DONE);
++    case Op::REPORT_PART:
++      return given(std::string(HELPER::PART) + std::to_string(order.number), PART, 20);
++    case Op::RESTART_KODI:
++      return Words(ticket, HELPER::RESTART_KODI);
++    case Op::RESTART:
++      // (2 is to start in Windows, which is of Kodi)
++      return order.number == 1 ? Words(ticket, HELPER::RESTART) : Done(ticket, Result::NOTHING);
++    case Op::START_CLEAN:
++      // (the way back is a restart of Kodi: LibreELEC's safe mode is one session)
++      return Words(ticket, order.number ? HELPER::CLEAN : HELPER::RESTART_KODI);
++    case Op::PICTURE_SAFE:
++      return order.number == 1 ? Words(ticket, HELPER::SAFE) : Done(ticket, Result::NOTHING);
++    default:
++      return Done(ticket, Result::NOTHING);
++  }
++}
++
++void CRescue::MakeReport()
++{
++  if (m_reports.works.exchange(true))
++    return;
++  if (m_reports.thread.joinable())
++    m_reports.thread.join();
++  {
++    const std::lock_guard lock(m_mutex);
++    m_report = {};
++    m_report.state = "making";
++    m_report.since = Now();
++  }
++  m_reports.thread = std::thread(
++      [this]
++      {
++        // "ok<tab><files><tab><bytes><tab><name>", or "no <exit status of report.sh>"
++        const std::string said = HELPER::Ask(HELPER::REPORT, 4096, 300, (ROOT + HELPER::SOCKET).c_str()).value_or("");
++        std::vector<std::string> parts;
++        for (size_t from = 0; from <= said.size();)
++        {
++          const size_t to = std::min(said.find_first_of("\t\n", from), said.size());
++          parts.push_back(said.substr(from, to - from));
++          from = to + 1;
++        }
++        const auto number = [](const std::string& text)
++        { return !text.empty() && text.size() < 16 && std::ranges::all_of(text, [](char c) { return c >= '0' && c <= '9'; }); };
++        const std::lock_guard lock(m_mutex);
++        if (parts.size() >= 4 && parts[0] == "ok" && number(parts[1]) && number(parts[2]))
++        {
++          m_report.state = "ready";
++          m_report.files = parts[1];
++          m_report.bytes = parts[2];
++          m_report.name = parts[3];
++        }
++        else
++        {
++          m_report.state = "failed";
++          const std::string status = said.starts_with("no ") ? parts[0].substr(3) : "";
++          m_report.why = status == "12" ? "room" : status == "13" ? "memory" : status == "15" ? "busy" : "other";
++        }
++        m_reports.works = false;
++      });
++}
++
++// ---------------------------------------------------------------------------------------------- what it tells
++
++/*!
++ * \brief What Kodi does, as systemd and kodi-failed-notice of LibreELEC Hades leave it written
++ */
++std::string CRescue::KodiJson()
++{
++  const int64_t now = Now();
++  const bool runs = TextOf(ROOT + "/sys/fs/cgroup/system.slice/kodi.service/cgroup.events").find("populated 1") != std::string::npos;
++  const auto up = Uptime();
++  const auto started = NumberOf(ROOT + "/run/kodi-failed-notice.start");
++  const int64_t failed = NumberOf(ROOT + "/run/kodi-failed-notice.count").value_or(0);
++  const int64_t ran = up && started ? *up - *started : -1;
++  if (runs)
++    m_downSince = 0;
++  else if (!m_downSince)
++    m_downSince = now;
++  const char* state = failed > 0                                            ? "failing"
++                      : runs && (ran < 0 || ran >= STARTS_S)                ? "silent"
++                      : runs || now - m_downSince < BETWEEN_MS || !started ? "starting"
++                                                                            : "stopped";
++  std::string out = std::string("{\"state\":\"") + state + "\"";
++  if (failed > 0)
++    out += ",\"n\":" + std::to_string(failed);
++  if (m_safe)
++    out += ",\"safe\":true";
++  return out + "}";
++}
++
++std::string CRescue::ReportJson()
++{
++  const std::lock_guard lock(m_mutex);
++  std::string out = "{\"report\":{\"state\":" + JsonString(m_report.state);
++  if (m_report.state == "making")
++    out += ",\"since\":" + std::to_string(m_report.since);
++  if (m_report.state == "failed")
++    out += ",\"why\":" + JsonString(m_report.why);
++  if (m_report.state == "ready")
++    out += ",\"files\":" + m_report.files + ",\"bytes\":" + m_report.bytes + ",\"part\":" + std::to_string(PART) +
++           ",\"name\":" + JsonString(m_report.name);
++  return out + "}}";
++}
++
++std::string CRescue::ScreenJson()
++{
++  std::string out;
++  for (const Display& one : Displays(ROOT + "/sys/class/drm"))
++    out += std::string(out.empty() ? "" : ",") + "{\"out\":" + JsonString(one.output) + ",\"name\":" + JsonString(one.name) +
++           ",\"on\":" + (one.connected ? "true" : "false") + ",\"used\":" + (one.used ? "true" : "false") +
++           ",\"sleeps\":" + (one.sleeps ? "true" : "false") + "}";
++  return "{\"displays\":[" + out + "]}";
++}
++
++void CRescue::Look()
++{
++  m_looked = Now();
++  m_service.Looked(
++      [kodi = KodiJson(), report = ReportJson()](CChannel& channel, int64_t)
++      {
++        channel.Tell("rescue", Level::GUEST, kodi);
++        channel.Tell("pc", Level::ADMINISTER, report);
++      });
++}
++} // namespace
++
++int main()
++{
++  // (it is the first process of its own system of processes, that no signal ends by itself. Nothing of it is left
++  // half done: what it asked for goes on without it)
++  std::signal(SIGTERM, [](int) { _exit(0); });
++  const char* given = std::getenv("CREDENTIALS_DIRECTORY");
++  CRescue rescue;
++  if (!given || !rescue.Start(TextOf(std::string(given) + "/phones")))
++  {
++    // (the porter that waits at the door is told that nobody is here, and it tells the phones)
++    if (const int line = accept4(3, nullptr, nullptr, SOCK_CLOEXEC); line >= 0)
++      close(line);
++    return 1;
++  }
++  rescue.UntilUnused();
++  rescue.Stop();
++  return 0;
++}
