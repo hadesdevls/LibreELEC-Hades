@@ -6,6 +6,8 @@
 # harness itself:
 #   harness    regress_verdict.py --selftest, and rg_fails and rg_none on logs made for them: a mutant held to its own
 #              checks fails on another check, a signal or a sanitizer report, and "passed: 0" is a run of nothing
+#              also a runner told one stage, which must end with an error when a check of it did not pass
+#              (named_selftest)
 #   mkimage    scripts/mkimage (mkimage_test.sh): an image made from stand-ins with the tools of REGRESS_LE_BUILD is whole
 #              and what it says, and a run where a step fails ends with an error and leaves nothing made under the
 #              image's name; the mkimage of REGRESS_SYSTEM_BEFORE must fail exactly the 8 checks of a step that fails
@@ -130,6 +132,33 @@ pass_selftest() {
   echo "accepted 2 summaries and rejected 12 invalid inputs"
 }
 
+# A runner told its stages by name ends with an error unless every check passed, and does not go on after that.
+# The lines of the example are indented: run_partitions.py reads the declarations of a runner at the first column.
+named_selftest() {
+  local D=$1 c want got rc
+  cat > "$D/run-example.sh" << EXAMPLE || return 1
+ . "$RG_LIB/regress.sh"
+ rg_init example
+ stage_good() { rg_item good PASSED fine; }
+ stage_failed() { rg_item failed-a FAILED broken; rg_item failed-b PASSED fine; }
+ stage_missing() { rg_item missing NOT-RUN "no input"; }
+ stage_silent() { :; }
+ stage_error() { rg_item error PASSED fine; return 3; }
+ stage_after() { rg_item after PASSED fine; }
+ rg_main "good failed missing silent error after" "\$@"
+EXAMPLE
+  for c in good:0:1 good,after:0:2 failed,after:1:2 missing,after:1:1 silent,after:1:0 error,after:1:1 none:2:0; do
+    want=${c#*:} c=${c%%:*}
+    # shellcheck disable=SC2086
+    REGRESS_WORK=$D/work bash "$D/run-example.sh" ${c//,/ } > "$D/example.log" 2>&1
+    rc=$?
+    got=$rc:$(grep -c '^REGRESS-ITEM ' "$D/example.log")
+    [ "$got" = "$want" ] || { echo "$c wanted $want, got $got"; return 1; }
+    [ "$rc" != 1 ] || grep -q '^REGRESS-VERDICT FAILED$' "$D/example.log" || { echo "$c failed without a verdict"; return 1; }
+  done
+  echo "2 lists of good stages accepted, 4 stages that did not pass stopped the run, and an unknown one was refused"
+}
+
 stage_harness() {
   local L=$RG_W/logs/verdict-selftest.log D=$RG_W/harness v c want got l
   rg_log "$L" $RG_PY "$RG_LIB/regress_verdict.py" --selftest
@@ -156,6 +185,8 @@ stage_harness() {
   else rg_item rg_pass FAILED "unexpected verdict: $got"; fi
   if got=$(exact_selftest "$D"); then rg_item rg_exact_checks PASSED "$got"
   else rg_item rg_exact_checks FAILED "unexpected verdict: $got"; fi
+  if got=$(named_selftest "$D"); then rg_item rg_main.stages PASSED "$got"
+  else rg_item rg_main.stages FAILED "$got"; fi
   rg_rm "$D"
 }
 

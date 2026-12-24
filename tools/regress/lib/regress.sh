@@ -51,9 +51,10 @@ rg_init() {
 # rg_main "<stages of all, in order>" <command line>: a runner's command line. "all": every stage in order (each a
 # function stage_<name>, run in a subshell) into $RG_W/logs/run.log between REGRESS-STAGE lines, then the verdict
 # into $RG_W/logs/verdict.txt, exit 0 only when it passed; "verdict [<log>]": the verdict of a log; else the stages
-# named, in that order, each to the terminal, stopping at the first that fails.
+# named, in that order, each to the terminal and into $RG_W/logs/stage-<name>.log, stopping at the first that fails:
+# one that ends with an error, or whose own verdict is not PASSED, which is printed then.
 rg_main() {
-  local all=$1 s t0 LOG
+  local all=$1 s t0 LOG v
   shift
   [ $# -gt 0 ] || { echo "usage: $(basename "$0") all | verdict [<log>] | <stage>... (stages: $all)"; exit 2; }
   case $1 in
@@ -77,7 +78,15 @@ rg_main() {
       exit $? ;;
     *)
       for s in "$@"; do
-        case " $all " in *" $s "*) ( "stage_$s" ) || exit 1 ;; *) echo "no stage $s (stages: $all)"; exit 2 ;; esac
+        case " $all " in *" $s "*) ;; *) echo "no stage $s (stages: $all)"; exit 2 ;; esac
+        LOG=$RG_W/logs/stage-$s.log
+        echo "REGRESS-STAGE $s START" > "$LOG"
+        ( "stage_$s" ) 2>&1 | tee -a "$LOG"
+        [ "${PIPESTATUS[0]}" = 0 ] && echo "REGRESS-STAGE $s END" >> "$LOG"
+        if ! v=$($RG_PY "$RG_LIB/regress_verdict.py" "$LOG" "$s"); then
+          printf '%s\n' "$v"
+          exit 1
+        fi
       done ;;
   esac
 }
