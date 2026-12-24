@@ -22,6 +22,7 @@
  */
 #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
 #include "settings/SettingTakeOver.h"
+#include "utils/EdidFreeSync.h"
 #include "utils/PlaybackMode.h"
 #include "windowing/gbm/VrrVideo.h"
 
@@ -81,8 +82,142 @@ static bool PacedAs(bool wanted, bool videoLayer, bool crtc, bool videoRendering
 #endif
 }
 
+static void CheckAmdHdr10Plus()
+{
+  using V = WholeMultipleVideo;
+  bool exact = true;
+  for (const auto slots : std::array<std::optional<uint64_t>, 4>{std::nullopt, 0, 1, 2})
+    for (unsigned mask = 0; mask < 16; ++mask)
+      exact &= AmdPacketSlots(mask & 1 ? "amdgpu" : "i915", mask & 2 ? "HDMI-A" : "DP",
+                              slots, mask & 4, mask & 8) == (slots == 1 && mask == 15);
+  Check(exact, "AMD packet slots need the flag, HDMI-A, both properties and the right driver");
+  Check(!AmdPacketSlots("amdgpu", "HDMI-B", 1, true, true) &&
+            !AmdPacketSlots("amdgpu", "eDP", 1, true, true) &&
+            !AmdPacketSlots("nvidia-drm", "HDMI-A", 1, true, true),
+        "no grant for HDMI-B, eDP or a different driver");
+  const bool ready = AmdPacketSlots("amdgpu", "HDMI-A", 1, true, true);
+  Check(ready && AmdHdr10PlusVrr(V::HDR10PLUS, true, ready, true), "direct HDMI, enabled");
+  Check(!AmdHdr10PlusVrr(V::HDR10PLUS, false, ready, true), "off unless requested");
+  Check(!AmdHdr10PlusVrr(V::HDR10PLUS, true, ready, false), "different display");
+  Check(!AmdHdr10PlusVrr(V::HDR10PLUS, true, false, true), "different connector");
+  Check(!AmdHdr10PlusVrr(V::DOLBY_VISION, true, ready, true) &&
+            !AmdHdr10PlusVrr(V::HLG, true, ready, true) &&
+            !AmdHdr10PlusVrr(V::UNKNOWN, true, ready, true),
+        "never grant the HDR10+ exception to a different format");
+}
+
+static void CheckFreeSync()
+{
+  using KODI::UTILS::ReadFreeSync;
+  const auto seal = [](std::vector<uint8_t>& edid) {
+    unsigned int sum = 0;
+    for (size_t i = 128; i < 255; ++i)
+      sum += edid[i];
+    edid[255] = static_cast<uint8_t>(0u - sum);
+  };
+  const auto make = [&](int version, int size, int maximum) {
+    std::vector<uint8_t> edid(256);
+    edid[126] = 1;
+    edid[128] = 2;
+    edid[129] = 3;
+    edid[130] = 5 + size;
+    edid[132] = 0x60 + size;
+    auto* data = edid.data() + 133;
+    data[0] = 0x1a;
+    data[3] = version;
+    data[4] = 1;
+    data[5] = 48;
+    data[6] = 240;
+    data[13] = maximum & 0xff;
+    data[14] = 0xfc | ((maximum >> 8) & 3);
+    data[20] = 0xfc | (maximum >> 10);
+    seal(edid);
+    return edid;
+  };
+  const auto expect = [&](const std::vector<uint8_t>& edid, bool declared, int maximum) {
+    const auto f = ReadFreeSync(edid);
+    Check(f.declared == declared && f.minHz == (maximum ? 48 : 0) && f.maxHz == maximum,
+          "FreeSync block and range: " + std::to_string(declared) + ", " +
+              std::to_string(maximum) + " Hz, read " + std::to_string(f.maxHz));
+  };
+  expect({}, false, 0);
+  expect(make(0, 8, 360), true, 0);
+  expect(make(1, 7, 360), true, 0);
+  expect(make(1, 8, 360), true, 240);
+  expect(make(2, 12, 360), true, 0);
+  expect(make(2, 13, 360), true, 240);
+  expect(make(3, 14, 360), true, 0);
+  for (int size = 15; size <= 21; ++size)
+    expect(make(3, size, 1384), true, size == 21 ? 1384 : 360);
+  expect(make(3, 15, 120), true, 120);
+  expect(make(3, 20, 1023), true, 1023);
+  expect(make(3, 21, 4095), true, 4095);
+  expect(make(3, 22, 360), true, 0);
+  expect(make(3, 15, 48), true, 0);
+  expect(make(4, 15, 360), true, 360);
+  auto e = make(3, 20, 360);
+  e[137] = 0x40; // Replay only.
+  seal(e);
+  expect(e, true, 0);
+  e[137] = 1;
+  expect(e, false, 0); // Wrong extension checksum.
+  --e[130];
+  seal(e);
+  expect(e, false, 0); // The last byte is beyond the data block collection.
+  e = make(3, 20, 360);
+  e[133] = 0x1b;
+  seal(e);
+  expect(e, false, 0);
+  e = make(3, 20, 360);
+  e.pop_back();
+  expect(e, false, 0);
+  auto two = make(2, 13, 120);
+  const auto more = make(3, 15, 360);
+  two.insert(two.end(), more.begin() + 128, more.end());
+  expect(two, true, 360);
+  ++two.back();
+  expect(two, true, 240);
+
+  constexpr RefreshRange forum{40, 120};
+  const auto normal = PlaybackRange(false, true, {48, 360}, forum);
+  const auto narrow = PlaybackRange(false, true, {48, 58}, forum);
+  const auto other = PlaybackRange(false, false, {48, 58}, forum);
+  const auto nv = PlaybackRange(true, false, {48, 360}, forum);
+  Check(normal.minHz == 48 && normal.maxHz == 360, "FreeSync before HDMI Forum on AMD");
+  Check(narrow.minHz == 40 && narrow.maxHz == 120, "HDMI Forum fallback on a span of ten");
+  Check(PlaybackRange(false, true, {48, 59}, forum).maxHz == 59, "a span of eleven is usable");
+  Check(other.minHz == 48 && other.maxHz == 58, "no HDMI fallback on another link");
+  Check(nv.minHz == 40 && nv.maxHz == 120, "NVIDIA uses HDMI Forum");
+  Check(PlaybackRange(false, true, {}, {48, 0}).maxHz == 0, "unknown upper limit stays unknown");
+
+  Query q = C5On4080(300.0f);
+  q.nvidia = q.flipTime = false;
+  q.guiRefresh = 360.0f;
+  q.vrrMin = normal.minHz;
+  q.vrrMax = normal.maxHz;
+  Check(Decide(q).use, "a synthetic 300 Hz rate fits the extended range");
+  q.vrrCapable = false;
+  Check(!Decide(q).use, "the range cannot grant VRR without driver support");
+  q.vrrCapable = true;
+  q.vrrMax = 240;
+  Check(!Decide(q).use, "a real 240 Hz ceiling still applies");
+  for (float rate : {24000.0f / 1001.0f, 24.f, 25.f, 30.f, 48.f, 50.f, 60000.0f / 1001.0f,
+                     60.f, 100.f, 120.f, 144.f, 240.f})
+  {
+    q.fps = rate;
+    const auto old = Decide(q);
+    q.vrrMax = normal.maxHz;
+    const auto extended = Decide(q);
+    Check(old.use && extended.use && old.multiple == extended.multiple && old.rate == extended.rate,
+          "same cadence at " + std::to_string(rate));
+    q.vrrMax = 240;
+  }
+}
+
 int main()
 {
+  CheckAmdHdr10Plus();
+  CheckFreeSync();
   const float f23976 = 24000.0f / 1001.0f;
   const float f2997 = 30000.0f / 1001.0f;
   const float f5994 = 60000.0f / 1001.0f;
