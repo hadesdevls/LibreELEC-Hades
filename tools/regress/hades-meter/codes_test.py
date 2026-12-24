@@ -251,6 +251,13 @@ open('named/%08x/a' % a, 'wb').write(TEXT)
 code, text = gate('--ours', 'named')
 check('in the name of a folder', code == 1 and 'FOUND named/(the name of something in it)' in text, code)
 
+# (the voices of espeak-ng are in a folder that is called !v, and what is in an archive is written with that mark)
+os.makedirs('voices/!v')
+for name, data in {'a': row_of, 'b': TEXT}.items():
+    open('voices/!v/' + name, 'wb').write(data)
+code, text = gate('--others', 'voices')
+check('in a folder with the mark of an archive in its name', code == 1 and 'FOUND voices/!v/a:3' in text and 'NOT LOOKED' not in text, (code, text))
+
 # what cannot be looked at is said
 open('broken.gz', 'wb').write(others['gz'][:-9])
 code, text = gate('--others', 'broken.gz')

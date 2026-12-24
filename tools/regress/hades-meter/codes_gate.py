@@ -265,8 +265,9 @@ class Gate:
             raise OSError('no commits in it')
         self.objects(repo, names)
 
-    def path(self, name, at, size, ours):
-        with open(name.split('!')[0], 'rb') as f:
+    def path(self, name, at, size, ours, where=None):
+        """a file, or a part of the file where it is"""
+        with open(where or name, 'rb') as f:
             f.seek(at)
             self.one(name, f if size is None else Part(f, size), ours, os.path.getsize(name) if size is None else size)
 
@@ -325,7 +326,7 @@ def look(codes, work):
         elif work.kind == 'commits':
             gate.commits(work.name, *work.more)
         else:
-            gate.path(work.name, work.at, work.size, work.kind == 'ours')
+            gate.path(work.name, work.at, work.size, work.kind == 'ours', *work.more)
     except Exception as e:  # (whatever it is, what was not looked at is said, and it is not a yes)
         gate.closed.append('%s (%s)' % (work.name, type(e).__name__))
     return gate.looked, gate.bytes, gate.found, gate.closed, gate.notes
@@ -344,7 +345,7 @@ def files_of(kind, path):
             head = f.read(512)
         if head[257:262] == b'ustar' and os.path.getsize(name) > WHOLE:
             with tarfile.open(name, 'r:') as t:
-                yield from (Work(kind, '%s!%s' % (name, m.name), (), m.offset_data, m.size) for m in t if m.isfile())
+                yield from (Work(kind, '%s!%s' % (name, m.name), (name,), m.offset_data, m.size) for m in t if m.isfile())
         else:
             yield Work(kind, name)
 
