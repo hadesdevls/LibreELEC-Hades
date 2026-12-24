@@ -13,7 +13,7 @@
 #   <grub.cfg>, <syslinux.cfg>  the menus of an image (scripts/mkimage writes them; mcopy them from its first partition)
 # With Secure Boot (sb_update): GRUB signed for the computer first, then shim and MokManager; where the new GRUB cannot be
 # put in place, shim and MokManager stay the ones of before (the pair that started the system).
-# With the update.sh of before 1.0 + 1 (no theme_update, no sb_update) 9 checks fail. Exit 0 when every check passes, 1
+# With the update.sh of before 1.0 + 1 (no theme_update, no sb_update) 13 checks fail. Exit 0 when every check passes, 1
 # when one fails, 2 when the test could not run.
 set -u
 export LC_ALL=C
@@ -25,7 +25,12 @@ trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf -- "$T"' EXIT
 mkdir -p "$T/bb"
 for a in $("$BBI" --list); do ln -s "$BBI" "$T/bb/$a"; done
 cat > "$T/shim.sh" <<EOF
-sync() { if [ \$# -eq 0 ]; then echo "global sync (simulated)" >> "\$HT/sync.log"; return 0; fi; $BBI sync "\$@"; }
+sync() {
+  [ \$# -eq 0 ] || { $BBI sync "\$@"; return; }
+  # (the files of the theme of before that are held open, with no name left, when the disk is waited for)
+  echo "global sync (simulated), \$(ls -l /proc/\$\$/fd | grep -c '/EFI/BOOT/hades/.* (deleted)\$') held" >> "\$HT/sync.log"
+  [ "\$(grep -c . "\$HT/sync.log")" != "\${HT_CUT:-}" ] || kill -9 \$\$
+}
 mount() { echo "mount \$*" >> "\$HT/mount.log"; return 0; }
 df() { if [ -n "\$HT_DF" ]; then printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 524288 524000 %s 99%% /flash\n' "\$HT_DF"; else $BBI df "\$@"; fi; }
 EOF
@@ -47,7 +52,7 @@ update() { # [free KiB that df says]
   sed -e "s#^CMDLINE=/proc/cmdline#CMDLINE=$CASE/cmdline#" -e "s#^MOUNTS=/proc/mounts#MOUNTS=$CASE/mounts#" \
       -e "s#^KMSG=/dev/kmsg#KMSG=$CASE/kmsg#" -e "s#^WORK=/tmp/hades-update-menu#WORK=$CASE/work/u#" -e "1a . $T/shim.sh" \
       -e 's/ >\$KMSG / >>$KMSG /' "$UPD" > "$CASE/update.sh"
-  timeout 120 env -i PATH="$T/bb" HT="$CASE" HT_DF="${1:-}" BOOT_ROOT="$CASE/boot" SYSTEM_ROOT="$CASE/sys" \
+  timeout 120 env -i PATH="$T/bb" HT="$CASE" HT_DF="${1:-}" HT_CUT="${CUT:-}" BOOT_ROOT="$CASE/boot" SYSTEM_ROOT="$CASE/sys" \
     HADES_SB_DIR="${SBDIR:-}" "$T/bb/sh" "$CASE/update.sh" > "$CASE/update.out" 2>&1
   echo "exit $?" >> "$CASE/update.out"
 }
@@ -74,6 +79,13 @@ check "the theme on the boot partition is the new one, file by file" "$(as_theme
 check "no .new file is left" "$(leftovers)" 0
 check "the menus are as they were but for the block of one start (grub.cfg, syslinux.cfg)" \
   "$(noonce "$CASE/boot/EFI/BOOT/grub.cfg" | cmp -s - "$GRUBCFG" && noonce "$CASE/boot/syslinux.cfg" | cmp -s - "$SYSCFG" && echo same)" same
+# (what is written together is waited for twice, the files and their names: a folder, in two halves where another one comes
+# between them in the list)
+folders=$(cd "$NEW" && find . -type d | wc -l)
+waits=$(grep -c . "$CASE/sync.log"); [ "$waits" -le $((4 * folders)) ] && [ "$waits" -gt "$folders" ] && waits=few
+check "the drive is waited for once for a folder, not for each file" "$waits" few
+check "the files of before are held until the names of the new ones are on the drive" \
+  "$(awk '{ n += $(NF - 1) } END { print n + 0 }' "$CASE/sync.log")" "$(cd "$NEW" && for f in $(find . -type f); do [ ! -f "$OLD/$f" ] || cmp -s "$f" "$OLD/$f" || echo x; done | wc -l)"
 update
 check "a second update writes nothing and says nothing of the theme" "$(said "theme of the boot menu")/$(tail -1 "$CASE/update.out")/$(as_theme "$NEW")" "0/exit 0/same"
 
@@ -105,6 +117,17 @@ check "a boot partition without the GRUB menu (BIOS only) gets no theme" "$(said
 setup notheme none "$NEW" yes; update
 check "a boot partition without a theme (installed before it) gets the whole theme" \
   "$(tail -1 "$CASE/update.out")/$(as_theme "$NEW")/$(nfiles)" "exit 0/same/$all"
+
+# (the power goes at the ninth time that the disk is waited for: some folders are the new ones, and one is half written)
+setup cut "$OLD" "$NEW" yes; CUT=9; update; CUT=""
+half=0
+for f in $(cd "$CASE/boot/EFI/BOOT/hades" && find . -type f ! -name "*.new"); do
+  cmp -s "$CASE/boot/EFI/BOOT/hades/$f" "$NEW/$f" || cmp -s "$CASE/boot/EFI/BOOT/hades/$f" "$OLD/$f" || half=$((half + 1))
+done
+check "a power cut in the middle leaves the theme.cfg of before, and no file of neither theme" \
+  "$(tail -1 "$CASE/update.out")/$(cmp -s "$OLD/theme.cfg" "$CASE/boot/EFI/BOOT/hades/theme.cfg" && echo old)/$half" "exit 137/old/0"
+update
+check "and the next update writes the rest" "$(tail -1 "$CASE/update.out")/$(as_theme "$NEW")/$(leftovers)" "exit 0/same/0"
 
 setup noroom "$OLD" "$NEW" yes; update 100
 check "with no room on the partition nothing is written, and that is said" \

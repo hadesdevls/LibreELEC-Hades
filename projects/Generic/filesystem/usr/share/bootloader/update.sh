@@ -299,8 +299,63 @@ theme_files() {
   done
 }
 
+# theme_put <file>...: files of one folder of the theme, written together, as the theme has hundreds of them and a USB
+# drive takes a while for each write that is waited for: all as <file>.new, written through and read back, and then
+# renamed over the ones of before. (src, dir, written and failed are those of theme_update)
+theme_put() {
+  local f good=""
+  [ $# -gt 0 ] || return 0
+  for f; do
+    case "$f" in
+      */*) mkdir -p "$dir/${f%/*}" 2>/dev/null ;;
+      *) mkdir -p "$dir" 2>/dev/null ;;
+    esac
+    rm -f "$dir/$f.new"
+    cp "$src/$f" "$dir/$f.new"
+  done
+  sync
+  for f; do
+    # (it is on the disk already: sync of the file says whether that went wrong)
+    if [ -f "$dir/$f.new" ] && sync "$dir/$f.new" && same "$dir/$f.new" "$src/$f"; then
+      good="$good $f"
+    else
+      rm -f "$dir/$f.new"
+      failed="$failed $f"
+    fi
+  done
+  [ -z "$good" ] || theme_rename $good
+  for f in $good; do
+    if same "$dir/$f" "$src/$f"; then
+      written=$((written + 1))
+    else
+      rm -f "$dir/$f.new"
+      failed="$failed $f"
+    fi
+  done
+}
+
+# The renames of theme_put, written through while every file of before is held open (replace says why): it calls itself
+# once for each file, and each call holds one
+theme_rename() {
+  local f="$1"
+  if [ $# -eq 0 ]; then
+    for f in $good; do
+      mv -f "$dir/$f.new" "$dir/$f"
+    done
+    sync
+    return 0
+  fi
+  shift
+  if [ -f "$dir/$f" ]; then
+    theme_rename "$@" 9<"$dir/$f"
+  else
+    theme_rename "$@"
+  fi
+}
+
 theme_update() {
   local src="$SYSTEM_ROOT/usr/share/grub/hades" dir="$BOOT_ROOT/EFI/BOOT/hades" f todo="" need=0 free was failed="" written=0
+  local group="" folder="" this
   [ -f "$src/theme.cfg" ] || return 0
   [ -f "$MENU" ] || return 0
   for f in $(theme_files "$src" "$src"); do
@@ -328,21 +383,19 @@ theme_update() {
   fi
   # (theme.cfg is last in the list: it is written only when nothing before it failed)
   for f in $todo; do
-    [ "$f" = theme.cfg ] && [ -n "$failed" ] && break
     case "$f" in
-      */*) mkdir -p "$dir/${f%/*}" 2>/dev/null ;;
-      *) mkdir -p "$dir" 2>/dev/null ;;
+      theme.cfg) this=$f ;;
+      */*) this=${f%/*} ;;
+      *) this=. ;;
     esac
-    rm -f "$dir/$f.new"
-    if cp "$src/$f" "$dir/$f.new" && sync "$dir/$f.new" && same "$dir/$f.new" "$src/$f" &&
-       replace "$dir/$f.new" "$dir/$f" && same "$dir/$f" "$src/$f"; then
-      written=$((written + 1))
-    else
-      rm -f "$dir/$f.new"
-      failed="$failed $f"
+    if [ "$this" != "$folder" ]; then
+      theme_put $group
+      group="" folder=$this
+      [ "$f" = theme.cfg ] && [ -n "$failed" ] && break
     fi
+    group="$group $f"
   done
-  sync
+  theme_put $group
   if [ -z "$failed" ]; then
     say "the theme of the boot menu is now the one of this system ($written file(s) written)"
   else

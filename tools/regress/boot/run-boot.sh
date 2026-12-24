@@ -486,7 +486,7 @@ stage_notice() {
 }
 
 stage_themeupdate() {
-  local bb old=${REGRESS_LE_OLD:-v1.0} T=$RG_W/le-theme O=$RG_W/le-old L v
+  local bb m x old=${REGRESS_LE_OLD:-v1.0} T=$RG_W/le-theme O=$RG_W/le-old L v
   local U=projects/Generic/filesystem/usr/share/bootloader/update.sh TH=packages/tools/grub/theme/hades
   local G=$MN/today/EFI_BOOT_grub.cfg SY=$MN/today/syslinux.cfg
   bb=${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}/initramfs/usr/bin/busybox
@@ -504,7 +504,7 @@ stage_themeupdate() {
   rg_item theme-update "$(rg_say "$v")" "$(rg_rest "$v")"
   L=$RG_W/logs/theme-update-old.log
   rg_log "$L" bash "$HERE/theme_update_test.sh" "$bb" "$O/$U" "$T/$TH" "$O/$TH" "$G" "$SY"
-  v=$(rg_fails "$L" 9 '^FAIL ')
+  v=$(rg_fails "$L" 13 '^FAIL ')
   rg_item theme-update.old "$(rg_say "$v")" "$(rg_rest "$v") (update.sh of $old)"
   # (2.0, D5) an update.sh that gives the entry that shows the internal disks its read-only class back, at its end
   rg_fresh "$RG_W/le-theme-d5"
@@ -517,6 +517,21 @@ stage_themeupdate() {
     rg_item theme-update.mut.d5 "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -m1 '^FAIL ' "$L" | cut -c6-120)"
   else rg_item theme-update.mut.d5 FAILED "the mutation does not apply to update.sh"; fi
   rg_rm "$RG_W/le-theme-d5"
+  # (3.0) the files of before let go of before the names of the new ones are on the drive; and theme.cfg written though
+  # something before it could not be
+  for m in hold 's| 9<"\$dir/\$f"$||' last 's/^      \[ "\$f" = theme.cfg \] \&\& \[ -n "\$failed" \] \&\& break$//'; do
+    case $m in hold | last) x=$m; continue ;; esac
+    rg_fresh "$RG_W/le-theme-$x"
+    sed "$m" "$T/$U" > "$RG_W/le-theme-$x/update.sh"
+    L=$RG_W/logs/theme-update-$x.log
+    if cmp -s "$T/$U" "$RG_W/le-theme-$x/update.sh"; then rg_item theme-update.mut.$x FAILED "the mutation does not apply to update.sh"
+    else
+      rg_log "$L" bash "$HERE/theme_update_test.sh" "$bb" "$RG_W/le-theme-$x/update.sh" "$T/$TH" "$O/$TH" "$G" "$SY"
+      v=$(rg_fails "$L" 1 '^FAIL ')
+      rg_item theme-update.mut.$x "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -m1 '^FAIL ' "$L" | cut -c6-120)"
+    fi
+    rg_rm "$RG_W/le-theme-$x"
+  done
 }
 
 stage_installer() {
