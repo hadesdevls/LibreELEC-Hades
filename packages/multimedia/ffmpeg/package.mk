@@ -98,7 +98,7 @@ fi
 if [ "${DISPLAYSERVER}" != "x11" ]; then
   PKG_DEPENDS_TARGET+=" libdrm"
   PKG_NEED_UNPACK+=" $(get_pkg_directory libdrm)"
-  PKG_FFMPEG_VAAPI=" --enable-libdrm"
+  PKG_FFMPEG_VAAPI+=" --enable-libdrm"
 fi
 
 if listcontains "${GRAPHIC_DRIVERS}" "(nvidia|nvidia-ng)"; then
