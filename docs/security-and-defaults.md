@@ -101,6 +101,8 @@ Since 3.0, off by default. The storage has your settings, your add-ons with thei
 
 **If the power goes,** in any moment of it, the next start goes on from there. The same holds for taking the encryption off, in the same place, which leaves every file where it was.
 
+**What gives something away is asked at the computer.** To take the encryption off, or to have a computer open the storage by itself from then on, the start asks for a yes on its screen, with the keyboard or the remote. Without one nothing changes, so an add-on cannot do it on its own, nor can somebody who had the drive for a while and wrote in its boot partition that it was already under way.
+
 **What opens it at each start,** your choice:
 
 | | At each start | Good for |
@@ -110,7 +112,7 @@ Since 3.0, off by default. The storage has your settings, your add-ons with thei
 | **With the recovery key** | Its 48 digits | A computer without a TPM 2.0 that starts now and then |
 
 - **On another computer** the storage asks for the recovery key, and offers to open by itself there too. *Forget the other computers* takes that back.
-- **Keep the recovery key.** One day the TPM may not give its key: after an update of the firmware or of its list of programs that may not start, which Windows brings now and then, with Secure Boot turned on or off, or with another motherboard. The start then asks for the recovery key once, and goes on opening by itself. Without that key nobody can open the storage, I included. *New recovery key* makes another, and the one of before stops working.
+- **Keep the recovery key.** One day the TPM may not give its key: after an update of the firmware or of its list of programs that may not start, which Windows brings now and then, with Secure Boot turned on or off, or with another motherboard. The start then asks for the recovery key once, and whether to go on opening by itself. Without that key nobody can open the storage, I included. *New recovery key* makes another, and the one of before stops working.
 - **The PIN** works together with a secret that the TPM keeps, so a copy of the drive is not enough to try PINs. On a computer without a TPM 2.0 the PIN is alone, and whoever copies the drive can try as many as they like: choose a long one. PINs that anybody would try first are refused. A wrong one makes you wait, longer each time, after five the recovery key is asked for, and nothing is ever deleted.
 - **Nothing of anybody else in the TPM changes,** as with the Secure Boot key: nothing is kept in it, and none of the tries that it counts for Windows is spent.
 - **It never stops the start.** Without the key, or if the storage cannot be opened, LibreELEC Hades starts without your settings and files, says so, and asks again the next time.
