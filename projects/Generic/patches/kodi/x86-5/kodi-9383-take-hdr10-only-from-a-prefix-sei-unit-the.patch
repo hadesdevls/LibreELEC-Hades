@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 10 Dec 2026 10:48:39 +0000
+Subject: [PATCH] [Bluray] Take HDR10 only from a prefix SEI unit the decoder
+ reads
+
+A mastering display message set the HDR10 flag from any HEVC SEI unit.
+FFmpeg's decoder reads no suffix SEI message but the decoded picture
+hash (hevc/sei.c), and skips a unit whose header it rejects: with the
+forbidden bit, of temporal id plus 1 of 0, or of layer 63
+(h2645_parse.c). The scan of the same stream in a file, which takes
+HDR10 from the decoder's side data, finds no HDR type for such a
+message, so the playlist reported HDR10 where the file reports none.
+
+The flag is now taken from the units HDR10+ is already taken from: a
+prefix SEI unit the decoder reads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 56285890be2d5ca0e7b07842e1a35d27fa4f6852)
+
+Hades: the same change; the size is checked on the message itself, as
+this tree's parser has no span of its payload.
+---
+ xbmc/filesystem/bluray/M2TSParser.cpp   | 12 +++++++-----
+ xbmc/filesystem/test/TestM2TSParser.cpp | 11 +++++++++++
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/filesystem/bluray/M2TSParser.cpp b/xbmc/filesystem/bluray/M2TSParser.cpp
+index a448701080a4aa064f585a87341c81e174b7cb13..8e9076ef0e5dba432065e35c9d52afa8e4056572 100644
+--- a/xbmc/filesystem/bluray/M2TSParser.cpp
++++ b/xbmc/filesystem/bluray/M2TSParser.cpp
+@@ -1740,11 +1740,12 @@ bool ParseSEI(const std::span<std::byte>& buffer, bool prefixSei, TSVideoStreamI
+     // Check for HDR SEI messages
+     switch (payloadType)
+     {
+-      // Not a content light level alone, which the scan of the same stream in a file takes for no
+-      // HDR type, nor a message of fewer than the 24 bytes of metadata FFmpeg's decoder reads
++      // As FFmpeg's decoders take it for a file: from a prefix SEI, and not from a content light
++      // level alone, which the scan of the same stream in a file takes for no HDR type, nor from a
++      // message of fewer than the 24 bytes of metadata FFmpeg's decoder reads
+       case SEI_PAYLOAD_MASTERING_DISPLAY_COLOUR_VOLUME:
+       {
+-        if (std::min(payloadSize, length - offset) >= 24)
++        if (prefixSei && std::min(payloadSize, length - offset) >= 24)
+           streamInfo->hdr10 = true;
+         break;
+       }
+@@ -1934,8 +1935,9 @@ void ProcessNALUnit(std::vector<std::byte>& unit,
+         case H265_NAL_SEI_PREFIX:
+         case H265_NAL_SEI_SUFFIX:
+         {
+-          // HDR10+ is taken from a prefix SEI unit FFmpeg's decoder reads, one without the
+-          // forbidden bit, of a layer below 63 and a temporal id plus 1 above 0
++          // HDR10 and HDR10+ are taken from a prefix SEI unit FFmpeg's decoder reads, one without
++          // the forbidden bit, of a layer below 63 and a temporal id plus 1 above 0. It reads no
++          // suffix SEI message but the decoded picture hash.
+           const bool decoderReads{(header & 0x8000) == 0 && GetBits(header, 9, 6) != 63 &&
+                                   (header & 0x07) != 0};
+           ParseSEI(unit, nal_unit_type == H265_NAL_SEI_PREFIX && decoderReads, streamInfo);
+diff --git a/xbmc/filesystem/test/TestM2TSParser.cpp b/xbmc/filesystem/test/TestM2TSParser.cpp
+index e1cc017b138ec8f44ce9a9235edf9bf48789dc6f..a03c09772f7ac7a03ef33353ea782fb3b13e8513 100644
+--- a/xbmc/filesystem/test/TestM2TSParser.cpp
++++ b/xbmc/filesystem/test/TestM2TSParser.cpp
+@@ -725,6 +725,17 @@ TEST(TestM2TSParser, Hdr10MetadataIsAMasteringDisplayColourVolume)
+   shorter.pop_back();
+   EXPECT_FALSE(isHdr10({shorter}));
+   EXPECT_FALSE(isHdr10({std::vector<uint8_t>{0x89, 0x00}}));
++
++  // nor one of a suffix SEI, whose messages FFmpeg's decoder skips but for the decoded picture
++  // hash, or of a prefix SEI whose header it rejects (see Hdr10PlusIsTakenAsFromAFile)
++  const auto isHdr10In = [](const std::vector<uint8_t>& header)
++  {
++    return VideoOf(ENCODING_TYPE::VIDEO_HEVC, {SeiUnit(header, {MasteringDisplayMessage()})}).hdr10;
++  };
++  EXPECT_FALSE(isHdr10In(SUFFIX_SEI));
++  EXPECT_FALSE(isHdr10In({0x4E, 0x00}));
++  EXPECT_FALSE(isHdr10In({0xCE, 0x01}));
++  EXPECT_FALSE(isHdr10In({0x4F, 0xF9}));
+ }
+ 
+ namespace
