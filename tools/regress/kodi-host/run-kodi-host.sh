@@ -539,6 +539,8 @@
 #   cuedocument (2.1) Kodi's TestCueDocument with its real items, tags and archives (audio/music/document_build.py): the
 #             songs of a cue sheet inside a file or beside it, and what an item that is copied or replaced keeps of it; and the
 #             ReplayGain that CAudioDecoder gives each song (audio/music/song_gain.cpp)
+#   opusgain  (3.0) the level of Opus files with ReplayGain (audio/music/opus_gain.cpp): the tags of RFC 7845 read by
+#             Kodi with its TagLib, and the gain of the header, which FFmpeg applies, counted once
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, TinyXML, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -5131,17 +5133,17 @@ STAGES="$STAGES skins"
 eval "build_before_cuedocument() $(declare -f build | tail -n +2)"
 build() {
   case $1 in
-    cuedocument) mkdir -p "$3" && $RG_PY "$H/audio/music/document_build.py" "$2" "$3" "$KT" "$RG_W/cuedocument" "$RG_JOBS" \
-                     > "$3/build.log" 2>&1 < /dev/null ;;
+    cuedocument|opusgain) mkdir -p "$3" && $RG_PY "$H/audio/music/document_build.py" "$2" "$3" "$KT" "$RG_W/$1" \
+                              "$RG_JOBS" "$1" > "$3/build.log" 2>&1 < /dev/null ;;
     *) build_before_cuedocument "$@" ;;
   esac
 }
 eval "run_before_cuedocument() $(declare -f run | tail -n +2)"
-run() { case $1 in cuedocument) TMPDIR="$RG_W/tmp" timeout 60 "$3/t" ;; *) run_before_cuedocument "$@" ;; esac; }
+run() { case $1 in cuedocument|opusgain) TMPDIR="$RG_W/tmp" timeout 60 "$3/t" ;; *) run_before_cuedocument "$@" ;; esac; }
 eval "pass_re_before_cuedocument() $(declare -f pass_re | tail -n +2)"
-pass_re() { case $1 in cuedocument) echo '^\[  PASSED  \] 16 tests\.$' ;; *) pass_re_before_cuedocument "$@" ;; esac; }
+pass_re() { case $1 in cuedocument) echo '^\[  PASSED  \] 16 tests\.$' ;; opusgain) echo '^\[  PASSED  \] 6 tests\.$' ;; *) pass_re_before_cuedocument "$@" ;; esac; }
 eval "fail_re_before_cuedocument() $(declare -f fail_re | tail -n +2)"
-fail_re() { case $1 in cuedocument) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+ \(' ;; *) fail_re_before_cuedocument "$@" ;; esac; }
+fail_re() { case $1 in cuedocument|opusgain) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+ \(' ;; *) fail_re_before_cuedocument "$@" ;; esac; }
 stage_cuedocument() {
   rm -rf "$RG_W/cuedocument" # (the objects that its mutants share)
   check cuedocument
@@ -5149,6 +5151,13 @@ stage_cuedocument() {
   mutants_clean
 }
 STAGES="$STAGES cuedocument"
+stage_opusgain() {
+  rm -rf "$RG_W/opusgain" # (the objects that its mutants share)
+  check opusgain
+  mutants opusgain
+  mutants_clean
+}
+STAGES="$STAGES opusgain"
 
 # ---- (3.0) what a picture is given besides being drawn as it is (PictureExtras.h)
 eval "build_before_pictureextras() $(declare -f build | tail -n +2)"

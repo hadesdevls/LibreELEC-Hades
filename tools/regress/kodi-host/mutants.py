@@ -44,6 +44,7 @@ AEU = 'xbmc/cores/AudioEngine/Utils/'
 PAP = 'xbmc/cores/paplayer/PAPlayer.cpp'
 CUED = 'xbmc/CueDocument.cpp'
 CITEM = 'xbmc/FileItem.cpp'
+RGAIN, TAGLIB = 'xbmc/music/tags/ReplayGain.cpp', 'xbmc/music/tags/TagLoaderTagLib.cpp'
 DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
 DRO = 'xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h'
 AAZ = 'xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp'
@@ -4544,6 +4545,19 @@ MUTANTS = [
       [('    // A pending sheet is not part of the archived item.\n    m_cueDocument.reset();\n', '')], {'cuedocument': 1}),
     m('cue-clock-of-another-address', 'xbmc/music/tags/MusicInfoTag.cpp',
       [('  if (m_strURL != strURL)\n    m_cueIndices = {};\n', '')], {'cuedocument': 1}),
+    # The level of Opus files: its own tags, 5 dB to the level of ReplayGain, after REPLAYGAIN_*, the header once.
+    m('opus-gain-before', TAGLIB, [('  if (oggOpusFile && xiph)\n    SetOpusGain(*oggOpusFile, tag);\n', '')],
+      {'opusgain': 6}),
+    m('opus-gain-of-r128', RGAIN, [('R128_TO_REPLAYGAIN = 5.0f', 'R128_TO_REPLAYGAIN = 0.0f')], {'opusgain': 6}),
+    m('opus-gain-of-any-text', RGAIN, [(' || end != text.data() + text.size())', ')')], {'opusgain': 1}),
+    m('opus-gain-over-replaygain', RGAIN,
+      [('  if (Get(TRACK).HasGain() || Get(ALBUM).HasGain())\n    return;\n\n  if (const', '  if (const')],
+      {'opusgain': 1}),
+    m('opus-gain-header-twice', RGAIN,
+      [('    SetGain(TRACK, *gain);\n', '    SetGain(TRACK, *gain + headerGain / 256.0f);\n')], {'opusgain': 2}),
+    m('opus-gain-of-each-song-for-the-album', RGAIN, [('headerGain != 0 && ', 'headerGain == 1 && ')], {'opusgain': 1}),
+    m('opus-in-opus-files-only', TAGLIB, [('if (oggVorbisFile && !oggVorbisFile->isValid())', 'if (false)')],
+      {'opusgain': 1}),
     # A correction can leave the second input shorter than the first, or replace
     # it with a pause while the first input already supplies the output packet.
     # The file with the filters: what it cannot mean is refused, and what changes nothing is not.

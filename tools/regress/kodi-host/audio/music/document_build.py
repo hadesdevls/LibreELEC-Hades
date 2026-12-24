@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""document_build.py <tree> <folder> <reference tree> <shared folder> <jobs>: Kodi's TestCueDocument with the real
-items, lists, tags and archives, compiled with the commands of the build folder's compile_commands.json and run with
-its C library. What the test does not use is not linked: a call to it ends the program, and build.log names them all.
+"""document_build.py <tree> <folder> <reference tree> <shared folder> <jobs> [test]: a test of Kodi's music compiled
+with the commands of the build folder's compile_commands.json and run with its C library. By default "cuedocument",
+Kodi's TestCueDocument with the real items, lists, tags and archives; or "opusgain" (opus_gain.cpp), the real reader
+of the tags of files. What the test does not use is not linked: a call to it ends the program, and build.log names
+them all.
 
 A mutant (its files are links to those of the reference tree, but the one it changes: a source, not a header) takes
 the other objects from the shared folder."""
@@ -16,15 +18,22 @@ import shlex
 import subprocess
 import sys
 
-SOURCES = '''CueDocument FileItem FileItemList ServiceBroker URL XBDateTime cores/AudioEngine/Utils/AEChannelInfo
+CUE = '''CueDocument FileItem FileItemList ServiceBroker URL XBDateTime cores/AudioEngine/Utils/AEChannelInfo
 cores/AudioEngine/Utils/AEUtil cores/paplayer/AudioDecoder guilib/GUIListItem
 music/MusicFileItemClassify music/Song music/tags/MusicInfoTag music/tags/ReplayGain
 platform/posix/XTimeUtils platform/posix/threads/RecursiveMutex settings/AdvancedSettings test/TestCueDocument
 utils/Archive utils/CharsetConverter utils/EmbeddedArt utils/Mime utils/RingBuffer utils/StringUtils utils/URIUtils utils/UrlOptions
 utils/Utf8Utils utils/Variant'''.split()
+OPUS = '''music/tags/MusicInfoTag music/tags/ReplayGain music/tags/TagLibVFSStream music/tags/TagLoaderTagLib ServiceBroker
+XBDateTime platform/posix/XTimeUtils platform/posix/threads/RecursiveMutex settings/AdvancedSettings utils/Archive
+utils/CharsetConverter utils/EmbeddedArt utils/Mime utils/RegExp utils/StringUtils utils/Utf8Utils utils/Variant
+utils/URIUtils URL utils/UrlOptions'''.split()
+TESTS = {'cuedocument': (CUE, ('document_world.cpp', 'song_gain.cpp'), ()),
+         'opusgain': (OPUS, ('opus_gain.cpp',), ('-ltag', '-lz', '-lpcre2-8', '-lavformat', '-lavcodec', '-lavutil'))}
 LEFT_OUT = ('_ZN12CApplicationC1Ev', '_ZN9CLangInfoC1Ev')  # constructors of globals
 
 tree, folder, reference, shared = map(pathlib.Path, sys.argv[1:5])
+kodi, of_the_test, libraries = TESTS[sys.argv[6] if len(sys.argv) > 6 else 'cuedocument']
 build = os.environ['REGRESS_LE_BUILD']
 here = pathlib.Path(__file__).resolve().parent
 commands = sorted(glob.glob(build + '/build/kodi-*/.x86_64-libreelec-linux-gnu/compile_commands.json'))
@@ -60,14 +69,14 @@ def compiled(source):
 
 
 shared.mkdir(parents=True, exist_ok=True)
-sources = [pathlib.Path(s + '.cpp') for s in SOURCES]
-sources += [here / 'document_world.cpp', here / 'song_gain.cpp', pathlib.Path(gtest[-1]) / 'gmock-gtest-all.cc']
+sources = [pathlib.Path(s + '.cpp') for s in kodi]
+sources += [*(here / name for name in of_the_test), pathlib.Path(gtest[-1]) / 'gmock-gtest-all.cc']
 with concurrent.futures.ThreadPoolExecutor(int(sys.argv[5])) as pool:
     objects = list(pool.map(compiled, sources))
 program = folder / 'program'
 subprocess.run([compile_command(tree)[0], '-no-pie', '-Wl,--gc-sections', '-Wl,--unresolved-symbols=ignore-all',
-                *(f'-Wl,--defsym={name}=LeftOut' for name in LEFT_OUT), *objects, '-lfmt', '-lspdlog', '-ltinyxml',
-                '-o', program], check=True)
+                *(f'-Wl,--defsym={name}=LeftOut' for name in LEFT_OUT), *objects, *libraries, '-lfmt', '-lspdlog',
+                '-ltinyxml', '-o', program], check=True)
 missing = subprocess.run(f'nm -u {shlex.quote(str(program))} | grep -v @ | c++filt', shell=True, capture_output=True,
                          text=True).stdout
 print('not linked:', missing, sep='\n')

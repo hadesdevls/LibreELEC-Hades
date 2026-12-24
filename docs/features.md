@@ -430,6 +430,8 @@ It changes only together with a change of the display mode that happens anyway (
 
 **Albums in one file with a cue sheet.** Each song starts where the sheet says and the next one follows with no gap. With ReplayGain for each song, every song now plays at the level that the sheet gives it; before, the whole file played at the level of the first one. With ReplayGain for the album, the level stays the same from start to end.
 
+**Opus files at the level of the rest.** With ReplayGain on, as it is by default, an Opus file now plays at the level that its own tags give it (`R128_TRACK_GAIN` and `R128_ALBUM_GAIN`), so some Opus music will be louder or quieter than before. A file that also has `REPLAYGAIN_*` tags uses those and plays as it did. The titles and artists of Opus in a `.ogg` or `.oga` file are read too.
+
 **Music at 352.8 kHz.** Under *Settings > System > Audio* at the Expert level, *Downsampling from 352.8 kHz* lets you prefer 176.4 or 88.2 kHz for DSD64, high-rate PCM or both. It is off by default. On a compatible HDMI or DisplayPort connection you can use it for music and keep passthrough available for movies.
 
 ### Bluetooth sound in aptX, aptX HD and LDAC
