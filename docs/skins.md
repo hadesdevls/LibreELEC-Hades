@@ -45,6 +45,8 @@ The line over the video is the dialog `DialogHadesMiniInfo.xml`, which a skin ca
 
 While the player information is open, `hades.video.sdrwhite` gives the white in cd/m² and `hades.video.sdrgamma` gives the display gamma used to convert the picture to SDR. For example, the Projector preset gives `100` and `2.4`. These values describe the target of the last picture drawn by the bridge. They do not measure the screen. Both are empty when Hades has no such conversion to report, including video that was already SDR.
 
+Since 3.0, also while the player information is open: `hades.video.bands` (the bands of an 8-bit SDR video), `hades.video.edges` (the edges of the color), `hades.video.sharpness` and `hades.video.stretch` say in the language of Kodi what the picture is given besides being drawn as it is, such as `Smoothed`, `Cleaned`, `0.40` or `More at the sides`, or why not where it was asked for (`Off: slow graphics`, `Not in native Dolby Vision`). Each one is empty for the videos that it is not for.
+
 ## Reading details from a Python add-on
 
 For a badge or an overview, use [the playback summary](#the-playback-summary). It stays available with the dialog closed. An add-on with its own details page can request the player information that **O** shows, including `hades.video.scaling` and `hades.video.tonemap`. An empty field means there is no value to report. When the player information is closed, this request leaves the GPU sampler off.

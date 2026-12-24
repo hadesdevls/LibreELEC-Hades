@@ -245,7 +245,7 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 ### Picture profiles
 
-**What it does.** A profile gives some settings of the picture values of their own for the videos it is for, chosen by their format, the peak of the display they were mastered on, and the display they play on: for example another tone mapping curve, or *Brighter than mastered* only for films mastered above 1000 cd/m², or only on your projector. The first profile in the list that a video meets applies; the player information and `kodi.log` say which. A profile can also be chosen by hand for one film (*Picture profile* in the video settings of the player), and is then remembered for it. The editor exports the profiles to a file, imports them and undoes the last import.
+**What it does.** A profile gives some settings of the picture values of their own for the videos it is for, chosen by their format, the peak of the display they were mastered on, and the display they play on: for example another tone mapping curve, or *Brighter than mastered* only for films mastered above 1000 cd/m², or only on your projector. Since 3.0 a profile can be for SDR videos too, and set the bands, the color edges, the sharpness and how a 4:3 video fills the screen. The first profile in the list that a video meets applies; the player information and `kodi.log` say which. A profile can also be chosen by hand for one film (*Picture profile* in the video settings of the player), and is then remembered for it. The editor exports the profiles to a file, imports them and undoes the last import.
 
 **Which videos.** Open *Edit the picture profiles* and select a profile after adding it. You can match the width and height of the decoded picture separately, its initial playback rate and whether the video is progressive or interlaced. Leave a condition at *Any* to ignore it. For instance, choose a width of 3840 and leave the height at *Any* to include both 3840×2160 and 3840×1600. Put a more specific profile before a more general one if you want it to win.
 
@@ -257,7 +257,7 @@ The rate is the one Kodi first gives the video renderer. When Kodi detects inter
 
 **Comparing two.** *Compare two picture profiles*, below it, asks for a first and a second one (*None* is also in the list) and goes back to the video. OK switches between them, and a corner of the screen shows both names with the current one highlighted. Press Back to finish: leave the video as it was, keep one of the two for this film, or go on comparing. Nothing is saved until you keep one. If you pause, stop, open another film or leave the full screen, or if the display goes to sleep or is unplugged, the video has the profile it had before. When two profiles give the same picture with this video, because what they change is not used in the way it goes out, Hades says so instead of comparing them.
 
-**Moving profiles.** Lists without the new conditions still use the previous file format. A list using any new condition requires Hades 3.0 or later. Older versions decline that whole file.
+**Moving profiles.** Lists without the new conditions still use the previous file format. A list that uses any new condition, has a profile for SDR videos or sets one of the settings added in 3.0 requires Hades 3.0 or later. Older versions decline that whole file.
 
 **Where.** *Settings > System > Dolby Vision > Picture profiles*, Expert, off. Not tried on hardware yet.
 
@@ -343,11 +343,18 @@ Since 2.0, AMD graphics (Radeon RX 5000 and newer, and Ryzen processors with Veg
 
 **Where.** *Settings > Player > Videos*, Expert: *Upscaler for videos of 1080p and above*, *Upscaler for videos below 1080p*, *Upscaler for videos above 30 frames per second* for 50 and 60 fps videos, and *Upscaler for animation* for the videos whose genre says Animation or Anime, or that are in the *Folder of animation*. A change applies at once. Or, while a video plays, the button of the Video page of the player information (O): it names the upscaler of the videos like the one that plays and changes it, for all of them (OK on the button, or on the Video tab).
 
-### Color edges and smooth gradients
+### Color edges, smooth gradients and sharpness
 
 **What it does.** Most videos keep their color at half the resolution of their brightness. Where Kodi draws a video itself (SDR, HDR10 and HLG), Hades now puts the color where the video places it and fills it in with a sharper filter: color edges, red text on black for example, are cleaner and no longer slightly shifted. Measured against masters with full color, the color error goes down by 13 % on animation and 26 % on film. Where Hades maps or upscales a picture into 8 bits (an SDR screen, a laptop panel), it also adds a fine noise instead of rounding, so skies and fades show no steps.
 
-**Where.** Nothing to set: both are on. If the graphics cannot keep up, the color filter steps down by itself for that video and `kodi.log` says so. Native Dolby Vision and 10-bit output are not touched.
+Since 3.0, four more things, none of which touches native Dolby Vision:
+
+- **Cleaner color edges.** The faint line of another color that a sharp filter leaves along a saturated object or text is taken out. Fabrics, textures and thin colored lines stay as sharp as they were. On by default.
+- **Smooth bands in 8-bit SDR.** Skies, fog and dark walls of ordinary videos often show steps, more so at a low bit rate. Hades finds those flat areas and fills in the values between the steps, never more than half a step away from what the video carries. Automatic by default.
+- **Sharpness.** For those who want the fine detail stronger. It works at the size of the screen, puts no halos around edges and leaves grain alone. Off by default: with a video of the size of the screen, it moves away from the original.
+- **Non-linear stretch.** For 4:3 shows on a wide screen: the middle keeps a more natural shape and the sides stretch more. Off by default.
+
+**Where.** Nothing to set for the color, the edges and the bands. To compare: *Settings > Player > Videos*, *Smooth the bands of 8-bit SDR videos* and, at the Advanced level, *Cleaner colour edges*. *Sharpness* and *Non-linear stretch* are in the video settings of the player, for the video that plays, and *Display 4:3 videos as* is in *Settings > Player > Videos*. A picture profile can set all of them. The Video page of the player information (O) says what the picture has, or why not. If the graphics cannot keep up, Hades takes them back by itself for that video, one at a time, and `kodi.log` says so. The new four have not been tried on hardware yet.
 
 ### A 3D LUT for each display
 
