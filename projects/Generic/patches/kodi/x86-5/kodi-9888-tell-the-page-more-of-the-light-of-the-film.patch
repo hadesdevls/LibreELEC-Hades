@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:39:52 +0000
+Subject: [PATCH] [Hades][Web] Tell the page more of the light of the film
+
+For the analyser of the page: the scale of the codes, with which it has
+the light of each step; the last pictures, all of them the first time
+and then the new ones, whether or not anything was measured since; where
+the small picture is at its limit, only when it is asked for; and that
+picture in the size that it is shown in, in as many packets as it takes.
+---
+ xbmc/network/hadesweb/WebPicture.cpp | 80 +++++++++++++++++++++++-----
+ 1 file changed, 67 insertions(+), 13 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index eb14052ee30e45a153c63ea8dc085d1d5cd5e10e..9094d59702b2f60af5e35ba399c6741ba76bf55e 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -628,7 +628,11 @@ struct Photo
+ {
+   uint64_t generation{0};
+   Bytes image[2];
++  std::vector<uint8_t> clipped; //!< of the first one (AfarPicture::clipped)
++  std::array<float, 2> rows{};
+ };
++constexpr uint64_t PHOTOS = 0x7FFFFFF; //!< their numbers, as the page has them
++constexpr size_t MOST_PHOTO = 1024 * 1024;
+ std::mutex g_photoLock;
+ std::shared_ptr<const Photo> g_photo; //!< made once for all the phones
+ uint64_t g_making = 0;
+@@ -716,6 +720,14 @@ CVariant Numbers(const HADES_SCOPES::Signal& signal, const HADES_SCOPES::Stats&
+   out["t"] = signal.transfer == HADES_SCOPES::Transfer::PQ ? "PQ" : signal.transfer == HADES_SCOPES::Transfer::HLG ? "HLG" : "SDR";
+   using enum HADES_SCOPES::Primaries;
+   out["c"] = signal.primaries == BT2020 ? "BT.2020" : signal.primaries == P3D65 ? "P3-D65" : signal.primaries == BT709 ? "BT.709" : "BT.601";
++  // (where its black and its white are among its codes, 0 to 1, and for SDR the light of that white and its gamma: with
++  // them the page has the light of each step of a histogram)
++  CVariant scale(CVariant::VariantTypeArray);
++  scale.push_back(HADES_SCOPES::CodeOfNorm(signal, 0.0) / 1023.0);
++  scale.push_back(HADES_SCOPES::CodeOfNorm(signal, 1.0) / 1023.0);
++  scale.push_back(signal.sdrWhite);
++  scale.push_back(signal.sdrGamma);
++  out["scale"] = std::move(scale);
+   if (!s.valid)
+     return out;
+   out["peak"] = tenth(hdr ? s.peakNits : s.peakIre);
+@@ -731,14 +743,27 @@ CVariant Meters(int which)
+   using namespace HADES_SCOPES;
+   Afar afar;
+   CVariant out(CVariant::VariantTypeObject);
+-  const auto has = static_cast<uint64_t>(which >> 4);
++  const auto has = static_cast<uint64_t>(which >> 8);
++  // (the light of the last pictures costs the film nothing, so it goes on while the analyser rests; one that has none of
++  // them yet gets all that there are, and then only those since the time before)
++  if (which & 16)
++  {
++    AskLastPictures();
++    double from = 0.0;
++    std::vector<uint8_t> last;
++    if (TakeLastPictures(has ? 1.5 : CLastPictures::SECONDS, from, last))
++    {
++      out["last"]["s"] = from;
++      out["last"]["f"] = Coded(last);
++    }
++  }
+   if (!TakeAfar(afar, has))
+   {
+     out["g"] = static_cast<int64_t>(has);
+     return out;
+   }
+   const Shown& s = afar.shown;
+-  out["g"] = static_cast<int64_t>(afar.generation & 0x7FFFFFF);
++  out["g"] = static_cast<int64_t>(afar.generation & 0x7FFFFF);
+   out["state"] = s.state == State::MEASURED     ? "on"
+                  : s.state == State::NO_COMPUTE ? "nogl"
+                  : s.state == State::OWN_PLANE  ? "plane"
+@@ -760,6 +785,8 @@ CVariant Meters(int which)
+   out["limit"] = s.limitNits;
+   out["tvmaps"] = s.displayMaps && !s.lowLatency;
+   out["gpu"] = std::round(s.gpuMs * 100.0) / 100.0;
++  if (afar.seconds >= 0.0)
++    out["sec"] = afar.seconds;
+   CVariant marks(CVariant::VariantTypeArray);
+   for (const Mark& mark : MarksOf(s.output))
+   {
+@@ -822,25 +849,50 @@ Bytes Jpeg(const HADES_SCOPES::SmallPicture& small)
+   const bool made = CPicture::GetThumbnailFromSurface(reinterpret_cast<const uint8_t*>(pixels.data()), small.width, small.height,
+                                                       small.width * 4, "look.jpg", data, size);
+   const std::unique_ptr<uint8_t[]> owned(data);
+-  return made && size <= CChannel::MOST_PACKET - 256 ? Bytes(data, data + size) : Bytes();
++  return made && size <= MOST_PHOTO ? Bytes(data, data + size) : Bytes();
+ }
+ 
+ //! One of the two, after its number (4 bytes, little endian), that the page says the next time
+-Bytes Numbered(const Photo& photo, bool before)
++Bytes Numbered(const Photo& photo, bool before, bool marks)
+ {
+   Bytes out;
+   for (int i = 0; i < 4; ++i)
+-    out.push_back(static_cast<uint8_t>((photo.generation & 0x3FFFFFFF) >> 8 * i));
++    out.push_back(static_cast<uint8_t>((photo.generation & PHOTOS) >> 8 * i));
++  if (marks)
++  {
++    // (then whether it is known where it is at its limit, and if so, from which row to which, in parts of 65535, and
++    // the cells: ClipNumbers())
++    out.push_back(photo.clipped.empty() ? 0 : 1);
++    if (!photo.clipped.empty())
++      for (const float row : photo.rows)
++      {
++        const auto part = static_cast<int>(std::lround(std::clamp(row, 0.0f, 1.0f) * 65535.0f));
++        out.push_back(static_cast<uint8_t>(part & 0xFF));
++        out.push_back(static_cast<uint8_t>(part >> 8));
++      }
++    out.insert(out.end(), photo.clipped.begin(), photo.clipped.end());
++  }
+   out.insert(out.end(), photo.image[before].begin(), photo.image[before].end());
+   return out;
+ }
+ 
+-//! \param which 1: as it is without what is being tried; and from the second bit on, which one the page has already
++/*!
++ * \param which 1: as it is without what is being tried; the next two bits, in which size (SMALL_WIDTHS); 8: with where it
++ *        is at its limit; and from the fifth bit on, which one the page has already
++ */
+ void Look(int which, const CAnswer& answer)
+ {
+-  const auto has = static_cast<uint64_t>(which >> 1);
+-  const bool before = which & 1;
+-  HADES_SCOPES::AskPicture();
++  const auto has = static_cast<uint64_t>(which >> 4);
++  const bool before = which & 1, marks = which & 8;
++  HADES_SCOPES::AskPicture(static_cast<size_t>(which >> 1 & 3));
++  // (in one packet, or in as many as it takes)
++  const auto give = [answer](Bytes&& photo)
++  {
++    if (photo.size() <= CChannel::MOST_PACKET - 256)
++      answer.Picture(std::move(photo));
++    else
++      answer.Data(std::string(photo.begin(), photo.end()));
++  };
+   std::shared_ptr<const Photo> photo;
+   {
+     const std::lock_guard lock(g_photoLock);
+@@ -849,23 +901,25 @@ void Look(int which, const CAnswer& answer)
+   auto picture = std::make_shared<HADES_SCOPES::AfarPicture>();
+   if (!HADES_SCOPES::TakePicture(*picture, photo ? photo->generation : 0) || g_making == picture->generation)
+   {
+-    if (!photo || (photo->generation & 0x3FFFFFFF) == has)
++    if (!photo || (photo->generation & PHOTOS) == has)
+       return answer(Result::NOTHING);
+-    return answer.Picture(Numbered(*photo, before));
++    return give(Numbered(*photo, before, marks));
+   }
+   g_making = picture->generation;
+   CServiceBroker::GetJobManager()->Submit(
+-      [picture, answer, before]
++      [picture, give, before, marks]
+       {
+         auto made = std::make_shared<Photo>();
+         made->generation = picture->generation;
+         made->image[0] = Jpeg(picture->now);
+         made->image[1] = Jpeg(picture->before);
++        made->clipped = std::move(picture->clipped);
++        made->rows = picture->rows;
+         {
+           const std::lock_guard lock(g_photoLock);
+           g_photo = made;
+         }
+-        answer.Picture(Numbered(*made, before));
++        give(Numbered(*made, before, marks));
+       },
+       CJob::PRIORITY_NORMAL);
+ }
