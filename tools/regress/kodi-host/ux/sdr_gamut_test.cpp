@@ -35,6 +35,100 @@ void Check(bool ok, const char* what)
     ++g_fails;
 }
 
+// Exercise the shader's actual format selection without creating a GL context.
+#include "shader_format.h"
+struct BaseYUV2RGBGLSLShader
+{
+  int m_width{3840};
+  int m_height{2160};
+  EShaderFormat m_format{SHADER_NONE};
+  CConvertMatrix m_convMatrix;
+
+  void SetColParams(AVColorSpace space, int bits, bool limited, int textureBits);
+};
+#include "set_col_params.h"
+
+// Compare sampled texture values with the independent digital Y'CbCr equations.
+// Work before clipping. Even the small errors near gray matter after quantization.
+void CheckCodeValues()
+{
+  BaseYUV2RGBGLSLShader shader;
+  double worst = 0.0;
+  unsigned int cases = 0;
+  for (const int depth : {10, 12})
+  {
+    const int step = 1 << (depth - 8);
+    const int maxCode = (1 << depth) - 1;
+    const int neutral = 128 * step;
+    const double high = (1 << (16 - depth)) / 65535.0;
+    constexpr double low = 1.0 / 65535.0;
+    for (const auto space : {AVCOL_SPC_BT470BG, AVCOL_SPC_BT709, AVCOL_SPC_BT2020_NCL})
+    {
+      const double kr = space == AVCOL_SPC_BT709 ? .2126 : space == AVCOL_SPC_BT470BG ? .299 : .2627;
+      const double kb = space == AVCOL_SPC_BT709 ? .0722 : space == AVCOL_SPC_BT470BG ? .114 : .0593;
+      for (const bool limited : {true, false})
+      {
+        const int black = limited ? 16 * step : 0;
+        const int yRange = limited ? 219 * step : maxCode;
+        const int cRange = limited ? 224 * step : maxCode;
+        for (const bool dstLimited : {true, false})
+        {
+          auto checkFormat = [&](EShaderFormat format, int textureBits, double sample)
+          {
+            shader.m_format = format;
+            shader.SetColParams(space, depth, limited, textureBits);
+            const Matrix4 m = shader.m_convMatrix.SetDestinationLimitedRange(dstLimited).GetYuvMat();
+            double peak = 0.0;
+            auto checkPixel = [&](int y, int cb, int cr)
+            {
+              const double luma = static_cast<double>(y - black) / yRange;
+              const double red = luma + 2 * (1 - kr) * (cr - neutral) / cRange;
+              const double blue = luma + 2 * (1 - kb) * (cb - neutral) / cRange;
+              const double rgb[] = {red, (luma - kr * red - kb * blue) / (1 - kr - kb), blue};
+              for (int i = 0; i < 3; ++i)
+              {
+                const double value = m[0][i] * (y * sample) + m[1][i] * (cb * sample) +
+                                     m[2][i] * (cr * sample) + m[3][i];
+                const double expected = dstLimited ? 64 + 876 * rgb[i] : 1023 * rgb[i];
+                const double error = std::fabs(1023 * value - expected);
+                peak = std::isfinite(error) ? std::max(peak, error) : 1e9;
+              }
+            };
+            for (int y = 0; y <= maxCode; ++y)
+              checkPixel(y, neutral, neutral);
+            for (int c : {0, neutral - 1, neutral + 1, maxCode})
+            {
+              checkPixel(neutral, c, neutral);
+              checkPixel(neutral, neutral, c);
+              checkPixel(neutral, c, maxCode - c);
+            }
+            if (peak > .002)
+              std::printf("format %d depth %d texture %d space %d limited %d to %d error %.8g\n",
+                          format, depth, textureBits, space, limited, dstLimited, peak);
+            worst = std::max(worst, peak);
+            ++cases;
+          };
+
+          // Same depth and textureBits, different storage. Reuse the same matrix in both directions.
+          checkFormat(SHADER_NV12_RRG, 8, high);
+          if (depth == 10)
+          {
+            checkFormat(SHADER_Y410, 8, 1.0 / maxCode);
+            checkFormat(SHADER_NV12_RRG, 8, high);
+          }
+          else
+            checkFormat(SHADER_Y412, 8, high);
+          checkFormat(SHADER_Y210, 8, high);
+          checkFormat(SHADER_NV12_RRG, depth, low);
+          checkFormat(depth == 10 ? SHADER_YV12_10 : SHADER_YV12_12, depth, low);
+        }
+      }
+    }
+  }
+  std::printf("%u shader configurations, worst error %.8g in 10-bit RGB levels\n", cases, worst);
+  Check(cases == 132 && worst <= .002, "GLES preserves 10-bit and 12-bit sample values");
+}
+
 // a colour of an SDR video (the non-linear signal of its primaries, 0 to 1) as Kodi's shaders draw it into the
 // primaries dst: to linear light by the exponent, the matrix of the primaries, back by the same exponent (the
 // conversion alone of YUV2RGBShaderGLES: m_gammaSrc and m_gammaDstInv)
@@ -71,6 +165,7 @@ double MaxDiff(const std::array<double, 3>& a, const std::array<double, 3>& b)
 
 int main()
 {
+  CheckCodeValues();
   // which pictures: an SDR one of any primaries; never PQ or HLG (HDR mapped to SDR has its own setting)
   Check(S::PlainCandidate(AVCOL_TRC_BT709) && S::PlainCandidate(AVCOL_TRC_BT2020_10) &&
             S::PlainCandidate(AVCOL_TRC_SMPTE170M) && S::PlainCandidate(AVCOL_TRC_UNSPECIFIED),
