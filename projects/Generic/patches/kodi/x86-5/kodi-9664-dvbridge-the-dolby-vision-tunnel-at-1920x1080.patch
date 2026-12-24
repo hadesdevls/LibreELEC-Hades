@@ -1,0 +1,721 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:36:44 +0000
+Subject: [PATCH] dvbridge: the Dolby Vision tunnel at 1920x1080
+
+Every raster of the tunnel was of 3840x2160. Clause 6.4.1 of ETSI GS CCM
+001 V1.1.1 numbers the pixels of a picture of any size (i = W y + x), and
+nothing in the clause ties the transport to 3840x2160, so a display that
+declares Dolby Vision and takes no 3840x2160 can be sent it at 1920x1080.
+
+- The packer and the frame of black take their raster from a line defined
+  before their shader (DVBRIDGE_RASTER_1080), without which the text is the
+  one of before, token by token.
+- dvbridge_render_set_raster(): the picture is composed, as before, into
+  the picture of the transport of 3840x2160, whose top left 1920x1080 is
+  what goes out. The converted transport alone: the source transport, the
+  target written directly, Low-Latency and HDR over the tunnel stay for
+  3840x2160.
+- The level 5 offsets count from the edges of the picture sent (6.2.2):
+  what the raster of 3840x2160 has beyond 1920x1080 is taken off them. The
+  offsets of the RPU as they are given would describe the bars of another
+  raster, and are not sent at 1920x1080.
+- A picture placed beyond what is sent, or packed for another raster than
+  its own, is refused.
+
+3840x2160 is the default, and its bytes are those of before.
+---
+ tools/dvbridge/dvbridge_core.c     |  20 ++++++
+ tools/dvbridge/dvbridge_core.h     |   5 ++
+ tools/dvbridge/dvbridge_gl_pack.c  | 104 +++++++++++++++++++++--------
+ tools/dvbridge/dvbridge_gl_pack.h  |  10 ++-
+ tools/dvbridge/dvbridge_metadata.h |  17 ++++-
+ tools/dvbridge/dvbridge_render.c   |  58 ++++++++++++----
+ tools/dvbridge/dvbridge_render.h   |   6 ++
+ tools/dvbridge/pack_gles300.frag   |  27 ++++++--
+ 8 files changed, 200 insertions(+), 47 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index 25a1fb80de1dd77094cacd5c872be6979d18e551..f235c0dc6c99c580038c37215b993b9fa0accb85 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -23,6 +23,8 @@ struct dvbridge_context {
+     bool cm29_forced;
+     /* Hades: dvbridge_set_own_metadata(); given to each frame's state when it is prepared, as cm29_only */
+     bool own_metadata;
++    /* Hades (3.0): dvbridge_set_raster(), as dvbridge_dv::beyond; given to each frame's state as cm29_only */
++    unsigned beyond[2];
+ };
+ 
+ struct dvbridge_candidate {
+@@ -67,6 +69,16 @@ void dvbridge_set_display_management(struct dvbridge_context *context, unsigned
+         context->cm29_only = version == 2 || version == 3;
+ }
+ 
++bool dvbridge_set_raster(struct dvbridge_context *context, int width, int height)
++{
++    const bool small = width == 1920 && height == 1080;
++    if (!context || (!small && (width != 3840 || height != 2160)))
++        return false;
++    context->beyond[0] = small ? 1920 : 0;
++    context->beyond[1] = small ? 1080 : 0;
++    return true;
++}
++
+ void dvbridge_set_trims(struct dvbridge_context *context, bool send)
+ {
+     if (context)
+@@ -242,6 +254,10 @@ struct dvbridge_candidate *dvbridge_prepare_why(
+         *why = "the picture is larger than 4096x2304, or its place is not on the 3840x2160 raster";
+         return NULL;
+     }
++    if (context->beyond[0] && (geometry.x + geometry.width > 1920 || geometry.y + geometry.height > 1080)) {
++        *why = "the place of the picture is not on the raster of 1920x1080 that is sent";
++        return NULL;
++    }
+     const AVDOVIMetadata *m = metadata;
+     if (!dvbridge_dv_readable(m, bytes)) {
+         *why = "the metadata do not read as FFmpeg lays them out (their regions or blocks)";
+@@ -258,6 +274,7 @@ struct dvbridge_candidate *dvbridge_prepare_why(
+     candidate->state.fel_verified = fel_reconstructed;
+     candidate->state.cm29_only = context->cm29_only || context->cm29_forced;
+     candidate->state.own_metadata = context->own_metadata;
++    memcpy(candidate->state.beyond, context->beyond, sizeof(context->beyond));
+     /* (the serializer refuses more than one level 5 block, and sets the margins from the one
+      * there is, or from none: dvbridge_dv_margins()) */
+     /* (Hades: and the part of the picture drawn, where the geometry says it) */
+@@ -378,6 +395,9 @@ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+     memcpy(reading->l5, r->l5, sizeof(reading->l5));
+     memcpy(reading->as_given, r->as_given, sizeof(reading->as_given));
+     memcpy(reading->margins, candidate->state.margins, sizeof(reading->margins));
++    /* (Hades: as those of the raster that is sent) */
++    dvbridge_dv_sent(&candidate->state, reading->as_given);
++    dvbridge_dv_sent(&candidate->state, reading->margins);
+     reading->l5_ignored = r->l5_ignored;
+     reading->l5_none = r->l5_none;
+     reading->l1_none = r->l1_none;
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 8338a93e1d9f04c31c01f245fb1f425e9b45fedb..83eeab0e59d7c1a455fbf7bc66fb3e998f396a5d 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -73,6 +73,11 @@ void dvbridge_set_frame_period(struct dvbridge_context *context, double period);
+  * metadata only (levels 1, 2, 4 and 5; see dvbridge_dv::cm29_only in dvbridge_metadata.h); with 4
+  * or later, or 0 (not known), all of it, as before. */
+ void dvbridge_set_display_management(struct dvbridge_context *context, unsigned version);
++/* Hades (3.0): the raster that is sent, from the next frame on: 3840x2160 (the default) or 1920x1080, the top left part
++ * of it (every place, box and margin keeps the coordinates of the 3840x2160 one). The offsets of the level 5 block
++ * sent, and those of dvbridge_candidate_reading(), count from the edges of what is sent, and a picture placed outside
++ * it is refused. False, and nothing changed, for any other size. */
++bool dvbridge_set_raster(struct dvbridge_context *context, int width, int height);
+ /* Hades: whether the display is sent the trims of the metadata (levels 2 and 8, and 10, the targets
+  * of level 8); true until said otherwise. Set before the frames of a stream (a frame prepared before
+  * it was made with what held then), and kept by dvbridge_reset(). */
+diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
+index 7902ecc45e904f9c343bcd2e1fff16122510cd63..b5d09974ff0cb6214f8a767b3960c160eb97196b 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.c
++++ b/tools/dvbridge/dvbridge_gl_pack.c
+@@ -42,19 +42,29 @@ struct dvbridge_gl_packer {
+     unsigned lift;
+     /* Hades: the curve of more brightness of dvbridge_gl_pack() (dvbridge_gl_packer_brighter()) */
+     unsigned bright[3];
++    /* Hades: the raster that it packs: 3840x2160, or 1920x1080 (dvbridge_gl_packer_create_1080()) */
++    int width, height;
+ };
+ 
+-/* first: lines in place of the first line of the source, its #version. quiet: a shader that does
+- * not compile is not reported (one that is tried and has a fallback). */
+-static GLuint compile(GLenum type, const char *source, const char *first, bool quiet)
++/* Hades: the raster of 1920x1080 (DVBRIDGE_RASTER_1080: pack_gles300.frag and EOS_FRAGMENT) */
++static const char RASTER_1080[] = "#define DVBRIDGE_RASTER_1080 1\n";
++
++/* first: lines in place of the first line of the source, its #version. define: lines after it, NULL for
++ * none. quiet: a shader that does not compile is not reported (one that is tried and has a fallback). */
++static GLuint compile(GLenum type, const char *source, const char *first, const char *define, bool quiet)
+ {
+     if (!source)
+         return 0;
++    if (define && !first)
++        first = "#version 300 es\n";
+     const char *line = strchr(source, '\n');
+     if (first && (!line || strncmp(source, "#version", 8)))
+         return 0;
+     GLuint shader = glCreateShader(type);
+-    if (first) {
++    if (define) {
++        const char *parts[3] = {first, define, line + 1};
++        glShaderSource(shader, 3, parts, NULL);
++    } else if (first) {
+         const char *parts[2] = {first, line + 1};
+         glShaderSource(shader, 2, parts, NULL);
+     } else {
+@@ -121,9 +131,10 @@ bool dvbridge_gl_fragment_quad(void)
+ /* quad: both stages as ESSL 3.10 (the version that the subgroup extensions need in Mesa; shaders
+  * of two ES versions do not link), and the fragment shader with DVBRIDGE_PACK_QUAD. Hades: gui:
+  * the fragment shader with DVBRIDGE_PACK_GUI as well (Kodi's GUI composited as it packs), and its
+- * uniforms. Quiet where it has a fallback (the form with quad operations, or the GUI's program). */
++ * uniforms. Quiet where it has a fallback (the form with quad operations, or the GUI's program).
++ * Hades: define: the fragment shader's lines for its raster (RASTER_1080), NULL for 3840x2160. */
+ static bool build_program(struct pack_program *p, const char *vertex, const char *fragment,
+-                          bool quad, bool gui)
++                          bool quad, bool gui, const char *define)
+ {
+     static const char version[] = "#version 310 es\n";
+     static const char prelude[] = "#version 310 es\n"
+@@ -138,8 +149,8 @@ static bool build_program(struct pack_program *p, const char *vertex, const char
+                                       "#define DVBRIDGE_PACK_QUAD 1\n"
+                                       "#define DVBRIDGE_PACK_GUI 1\n";
+     const char *first = gui ? (quad ? gui_prelude : gui_version) : (quad ? prelude : NULL);
+-    GLuint vs = compile(GL_VERTEX_SHADER, vertex, quad ? version : NULL, quad || gui);
+-    GLuint fs = compile(GL_FRAGMENT_SHADER, fragment, first, quad || gui);
++    GLuint vs = compile(GL_VERTEX_SHADER, vertex, quad ? version : NULL, NULL, quad || gui);
++    GLuint fs = compile(GL_FRAGMENT_SHADER, fragment, first, define, quad || gui);
+     if (!vs || !fs) {
+         glDeleteShader(vs);
+         glDeleteShader(fs);
+@@ -171,20 +182,23 @@ static bool build_program(struct pack_program *p, const char *vertex, const char
+     return true;
+ }
+ 
+-/* Hades: gui: the program that composites Kodi's GUI as well */
++/* Hades: gui: the program that composites Kodi's GUI as well; small: of 1920x1080 */
+ static struct dvbridge_gl_packer *create_packer(const char *vertex, const char *fragment,
+-                                                bool allow_quad, bool gui)
++                                                bool allow_quad, bool gui, bool small)
+ {
+     struct dvbridge_gl_packer *p = calloc(1, sizeof(*p));
+     if (!p)
+         return NULL;
++    const char *define = small ? RASTER_1080 : NULL;
++    p->width = small ? 1920 : 3840;
++    p->height = small ? 1080 : 2160;
+     /* Hades: the fragment shader takes the even pixel of a pair from the invocation next to it
+      * where it can (DVBRIDGE_PACK_QUAD), and fetches it otherwise: the same bytes. Where that
+      * does not compile or link, the shaders are made as they are written. Either program, and
+      * the vertex array and sampler it draws with (make_objects()), or no packer. */
+     p->quad = allow_quad && dvbridge_gl_fragment_quad() &&
+-              build_program(&p->main, vertex, fragment, true, false);
+-    if ((!p->quad && !build_program(&p->main, vertex, fragment, false, false)) ||
++              build_program(&p->main, vertex, fragment, true, false, define);
++    if ((!p->quad && !build_program(&p->main, vertex, fragment, false, false, define)) ||
+         !make_objects(&p->vao, &p->sampler)) {
+         dvbridge_gl_packer_destroy(p);
+         return NULL;
+@@ -198,7 +212,7 @@ static struct dvbridge_gl_packer *create_packer(const char *vertex, const char *
+      * logs of Hades' users packs with them. Where it is not made, the GUI is composited over the
+      * picture first, as before (dvbridge_gl_packer_gui()). Its errors are not left for
+      * libplacebo. */
+-    if (gui && p->quad && !build_program(&p->gui, vertex, fragment, true, true))
++    if (gui && p->quad && !build_program(&p->gui, vertex, fragment, true, true, define))
+         p->gui.program = 0;
+     dvbridge_gl_drain_errors();
+     return p;
+@@ -206,14 +220,24 @@ static struct dvbridge_gl_packer *create_packer(const char *vertex, const char *
+ 
+ struct dvbridge_gl_packer *dvbridge_gl_packer_create(const char *vertex, const char *fragment)
+ {
+-    return create_packer(vertex, fragment, true, true);
++    return create_packer(vertex, fragment, true, true, false);
++}
++
++struct dvbridge_gl_packer *dvbridge_gl_packer_create_1080(const char *vertex, const char *fragment)
++{
++    return create_packer(vertex, fragment, true, true, true);
++}
++
++static bool raster_of(const struct dvbridge_gl_packer *p, int width, int height)
++{
++    return p && width == p->width && height == p->height;
+ }
+ 
+ struct dvbridge_gl_packer *dvbridge_gl_packer_create_plain(const char *vertex, const char *fragment)
+ {
+     /* (never with quad operations, so never the program that composites the GUI either: the
+      * packer of a check of the bytes never packs a frame with a GUI) */
+-    return create_packer(vertex, fragment, false, false);
++    return create_packer(vertex, fragment, false, false, false);
+ }
+ 
+ void dvbridge_gl_packer_destroy(struct dvbridge_gl_packer *p)
+@@ -385,8 +409,8 @@ void dvbridge_gl_copier_code_bits(struct dvbridge_gl_copier *c, int bits)
+ 
+ struct dvbridge_gl_copier *dvbridge_gl_copier_create(void)
+ {
+-    GLuint vs = compile(GL_VERTEX_SHADER, COPY_VERTEX, NULL, false);
+-    GLuint fs = compile(GL_FRAGMENT_SHADER, COPY_FRAGMENT, NULL, false);
++    GLuint vs = compile(GL_VERTEX_SHADER, COPY_VERTEX, NULL, NULL, false);
++    GLuint fs = compile(GL_FRAGMENT_SHADER, COPY_FRAGMENT, NULL, NULL, false);
+     struct dvbridge_gl_copier *c = vs && fs ? calloc(1, sizeof(*c)) : NULL;
+     if (!c) {
+         glDeleteShader(vs);
+@@ -692,7 +716,7 @@ bool dvbridge_gl_pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned f
+                      int width, int height, const uint32_t packets[512], unsigned count, bool flip)
+ {
+     /* (16 packets of 32 words: dvbridge_packets()) */
+-    if (!p || !texture || !packets || !count || count > 16 || width != 3840 || height != 2160)
++    if (!raster_of(p, width, height) || !texture || !packets || !count || count > 16)
+         return false;
+     return pack(p, texture, framebuffer, width, height, packets, count, flip, &p->main, 0, 0.0f,
+                 0.0f, p->lift, p->bright);
+@@ -716,7 +740,7 @@ bool dvbridge_gl_pack_no_metadata(struct dvbridge_gl_packer *p, unsigned texture
+                                   unsigned framebuffer, int width, int height, bool flip)
+ {
+     static const uint32_t none[512];
+-    if (!p || !texture || width != 3840 || height != 2160)
++    if (!raster_of(p, width, height) || !texture)
+         return false;
+     return pack(p, texture, framebuffer, width, height, none, 0, flip, &p->main, 0, 0.0f, 0.0f, 0u, NULL);
+ }
+@@ -746,7 +770,7 @@ bool dvbridge_gl_pack_no_metadata_gui(struct dvbridge_gl_packer *p, unsigned tex
+                                       int height, bool flip)
+ {
+     static const uint32_t none[512];
+-    if (!dvbridge_gl_packer_gui(p) || !texture || !gui || width != 3840 || height != 2160 ||
++    if (!dvbridge_gl_packer_gui(p) || !texture || !gui || !raster_of(p, width, height) ||
+         !dvbridge_gl_pack_gui_curve(peak, gamma))
+         return false;
+     return gui_packed(p, pack(p, texture, framebuffer, width, height, none, 0, flip, &p->gui, gui,
+@@ -761,7 +785,7 @@ bool dvbridge_gl_pack_gui(struct dvbridge_gl_packer *p, unsigned texture, unsign
+      * takes them, after the composite, as it takes them from a picture with the GUI composited into
+      * it) */
+     if (!dvbridge_gl_packer_gui(p) || !texture || !gui || !packets || !count || count > 16 ||
+-        width != 3840 || height != 2160 || !dvbridge_gl_pack_gui_curve(peak, gamma))
++        !raster_of(p, width, height) || !dvbridge_gl_pack_gui_curve(peak, gamma))
+         return false;
+     return gui_packed(p, pack(p, texture, framebuffer, width, height, packets, count, flip, &p->gui,
+                               gui, peak, gamma, p->lift, p->bright));
+@@ -836,6 +860,16 @@ restore:
+  * packets (ETSI GS CCM 001 V1.1.1, clause 6.4), as every form of the transport packs them */
+ static const char EOS_FRAGMENT[] =
+     "#version 300 es\n"
++    /* (Hades: the raster of 1920x1080, as in pack_gles300.frag) */
++    "#ifdef DVBRIDGE_RASTER_1080\n"
++    "#define RASTER_COLUMNS 1920\n"
++    "#define RASTER_W 1920u\n"
++    "#define RASTER_LAST_ROW 1079\n"
++    "#else\n"
++    "#define RASTER_COLUMNS 3840\n"
++    "#define RASTER_W 3840u\n"
++    "#define RASTER_LAST_ROW 2159\n"
++    "#endif\n"
+     /* EOS: a frame of black that carries HDR DM metadata transmission packets */
+     /* (ETSI GS CCM 001 V1.1.1, clause 6.4), sent as 12-bit YCbCr 4:2:2 through an */
+     /* RGB888 framebuffer. The functions and the end of main() are the same text as */
+@@ -916,7 +950,7 @@ static const char EOS_FRAGMENT[] =
+     "    ivec2 fb = ivec2(gl_FragCoord.xy);\n"
+     /* Raster position, row 0 at the top: with flip_y the framebuffer's rows */
+     /* are the raster's upside down (framebuffer row r is raster row 2159 - r). */
+-    "    ivec2 p = ivec2(fb.x, (flip_y != 0u) ? (2159 - fb.y) : fb.y);\n"
++    "    ivec2 p = ivec2(fb.x, (flip_y != 0u) ? (RASTER_LAST_ROW - fb.y) : fb.y);\n"
+     /* Black: luma black.x; chroma Cb (black.y) on even columns, Cr (black.z) */
+     /* on odd ones (clause 6.4.1: Cb for even pixels, Cr for odd pixels). */
+     "    uint y = black.x;\n"
+@@ -926,9 +960,9 @@ static const char EOS_FRAGMENT[] =
+     /* Clause 6.4.1: raster-order index of the pixel, i = W*row + column with */
+     /* W = 3840 (row 0 at the top). Only a pixel inside the picture's columns */
+     /* and rows is indexed; every pixel of a 3840x2160 target is. */
+-    "    if (p.x >= 0 && p.x < 3840 && p.y >= 0) {\n"
++    "    if (p.x >= 0 && p.x < RASTER_COLUMNS && p.y >= 0) {\n"
+     "        highp uint ccm_row = uint(p.y);\n"
+-    "        highp uint ccm_i = ccm_row * 3840u + uint(p.x);\n"
++    "        highp uint ccm_i = ccm_row * RASTER_W + uint(p.x);\n"
+     "        c = ccm_embed_metadata(ccm_i, y, c);\n"
+     "    }\n"
+     "    color = ccm_rgb888(y, c);\n"
+@@ -937,18 +971,22 @@ static const char EOS_FRAGMENT[] =
+ struct dvbridge_gl_eos {
+     GLuint program, vao;
+     GLint words, count, flip, black;
++    int width, height; /* Hades: the raster that it draws */
+ };
+ 
+-struct dvbridge_gl_eos *dvbridge_gl_eos_create(void)
++/* Hades: small: of 1920x1080 */
++static struct dvbridge_gl_eos *create_eos(bool small)
+ {
+-    GLuint vs = compile(GL_VERTEX_SHADER, COPY_VERTEX, NULL, false);
+-    GLuint fs = compile(GL_FRAGMENT_SHADER, EOS_FRAGMENT, NULL, false);
++    GLuint vs = compile(GL_VERTEX_SHADER, COPY_VERTEX, NULL, NULL, false);
++    GLuint fs = compile(GL_FRAGMENT_SHADER, EOS_FRAGMENT, NULL, small ? RASTER_1080 : NULL, false);
+     struct dvbridge_gl_eos *e = vs && fs ? calloc(1, sizeof(*e)) : NULL;
+     if (!e) {
+         glDeleteShader(vs);
+         glDeleteShader(fs);
+         return NULL;
+     }
++    e->width = small ? 1920 : 3840;
++    e->height = small ? 1080 : 2160;
+     e->program = glCreateProgram();
+     glAttachShader(e->program, vs);
+     glAttachShader(e->program, fs);
+@@ -969,6 +1007,16 @@ struct dvbridge_gl_eos *dvbridge_gl_eos_create(void)
+     return e;
+ }
+ 
++struct dvbridge_gl_eos *dvbridge_gl_eos_create(void)
++{
++    return create_eos(false);
++}
++
++struct dvbridge_gl_eos *dvbridge_gl_eos_create_1080(void)
++{
++    return create_eos(true);
++}
++
+ void dvbridge_gl_eos_destroy(struct dvbridge_gl_eos *e)
+ {
+     if (!e)
+@@ -982,7 +1030,7 @@ bool dvbridge_gl_eos_draw(struct dvbridge_gl_eos *e, unsigned framebuffer, int w
+                           const uint32_t packets[512], unsigned count, const unsigned black[3],
+                           bool flip)
+ {
+-    if (!e || !packets || !black || !count || count > 16 || width != 3840 || height != 2160)
++    if (!e || !packets || !black || !count || count > 16 || width != e->width || height != e->height)
+         return false;
+     for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i)
+         ;
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index 4a442464e7f29f4549fe7bf8db35f61df92920aa..7b3e42d6acfb5c22ed5b574cfe00da83db97d808 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -16,6 +16,11 @@
+ #include <stdint.h>
+ struct dvbridge_gl_packer;
+ struct dvbridge_gl_packer *dvbridge_gl_packer_create(const char *vertex, const char *fragment);
++/* Hades (3.0): ... the packer of a raster of 1920x1080, for an output that has no 3840x2160: the same packing (ETSI GS
++ * CCM 001 V1.1.1 clause 6.4.1 numbers the pixels of a picture of any width). It takes that size of target and no
++ * other, and the picture is the first 1920 columns and 1080 rows of its texture. */
++#define DVBRIDGE_GL_PACKER_1080 1
++struct dvbridge_gl_packer *dvbridge_gl_packer_create_1080(const char *vertex, const char *fragment);
+ void dvbridge_gl_packer_destroy(struct dvbridge_gl_packer *packer);
+ /* Hades: the packer was made with DVBRIDGE_PACK_QUAD defined in its fragment shader (the two
+  * shaders as ESSL 3.10, the fragment one with the extensions it needs, in place of their #version
+@@ -32,7 +37,8 @@ struct dvbridge_gl_packer *dvbridge_gl_packer_create_plain(const char *vertex, c
+  * of the source transport: dvbridge_source.h). GL errors of the query are taken. */
+ #define DVBRIDGE_GL_FRAGMENT_QUAD 1
+ bool dvbridge_gl_fragment_quad(void);
+-/* Current GLES3 context; PQ texture and destination must both be 3840x2160.
++/* Current GLES3 context; PQ texture and destination must both be 3840x2160 (Hades: the destination 1920x1080 for
++ * the packer of dvbridge_gl_packer_create_1080()).
+  * Destination must be linear RGB8/RGBA8, without multisampling.
+  * packets: as dvbridge_packets() gives them, count of them (1 to 16). */
+ bool dvbridge_gl_pack(struct dvbridge_gl_packer *packer, unsigned pq_texture,
+@@ -345,6 +351,8 @@ void dvbridge_gl_state_restore(const struct dvbridge_gl_state *state);
+ #define DVBRIDGE_GL_EOS 1
+ struct dvbridge_gl_eos;
+ struct dvbridge_gl_eos *dvbridge_gl_eos_create(void);
++/* Hades (3.0): ... of a raster of 1920x1080 */
++struct dvbridge_gl_eos *dvbridge_gl_eos_create_1080(void);
+ void dvbridge_gl_eos_destroy(struct dvbridge_gl_eos *eos);
+ bool dvbridge_gl_eos_draw(struct dvbridge_gl_eos *eos, unsigned framebuffer, int width, int height,
+                           const uint32_t packets[512], unsigned count, const unsigned black[3],
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index 0923c51568f00cdf4f51c687be945442993c3861..83ce82939c614656ccf17ca715f16591963266c2 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -105,6 +105,11 @@ struct dvbridge_dv {
+     double view[4];
+     bool fel_verified;                /* the caller drew the frame with its enhancement layer's residual */
+     unsigned compatibility_omissions; /* kept for the caller; the serializer does not use it */
++    /* Hades (3.0): the columns and the rows of the 3840x2160 raster beyond the one that is sent, which is its top left
++     * part: 1920 and 1080 for an output of 1920x1080 (dvbridge_set_raster()), else 0. The margins of a frame reach
++     * over them; the offsets of a level 5 block count from the edges of what is sent (dvbridge_dv_sent()). Set for
++     * each frame from its context. */
++    unsigned beyond[2];
+     /* Hades: where the payload holds the count of its extension blocks, which follow it (0: no
+      * payload yet). Read back by dvbridge_sent_blocks(), for the player information. */
+     unsigned blocks_at;
+@@ -806,6 +811,13 @@ static inline bool dvbridge_dv_inferred_l1(struct dvbridge_dv *d, const AVDOVICo
+     d->reading.l1_made = true;
+     return true;
+ }
++/* Hades (3.0): margins of the 3840x2160 raster (left, right, top, bottom) as those of the raster that is sent: ETSI GS
++ * CCM 001 V1.1.1 6.2.2 has the level 5 offsets count from the edges of the current picture */
++static inline void dvbridge_dv_sent(const struct dvbridge_dv *d, unsigned v[4])
++{
++    for (int i = 0; i < 2; i++)
++        v[2 * i + 1] -= v[2 * i + 1] < d->beyond[i] ? v[2 * i + 1] : d->beyond[i];
++}
+ /* Hades: the level 5 block made for the raster, where the metadata have none: the place of the
+  * picture (dvbridge_dv_margins() of no offsets), each edge drawn over beyond (taken) sent as 0.
+  * Hades: where that place is the whole raster (the four margins 0), no block is made: the metadata
+@@ -828,6 +840,7 @@ static inline bool dvbridge_dv_made_area(struct dvbridge_dv *d, unsigned taken,
+     if (!dvbridge_dv_margins(d, 0, 0, 0, 0, v))
+         return false; /* (d->refused says why) */
+     memcpy(d->margins, v, sizeof(d->margins));
++    dvbridge_dv_sent(d, v);
+     if (!v[0] && !v[1] && !v[2] && !v[3]) {
+         d->reading.l5_none = true;
+         return true;
+@@ -1371,6 +1384,7 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+                                 e->l5.bottom_offset, v))
+                 return false; /* (d->refused says why) */
+             memcpy(d->margins, v, sizeof(d->margins));
++            dvbridge_dv_sent(d, v);
+             for (int j = 0; j < 4; j++)
+                 if (taken >> j & 1) v[j] = 0; /* Hades: taken out to what is drawn over the bars */
+             /* Hades: the form of the level 5 block (l5_form): none, or the RPU's as it is (the margins stay those
+@@ -1379,7 +1393,8 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+                 d->reading.l5_left_out = true;
+                 continue;
+             }
+-            if (d->l5_form == DVBRIDGE_DV_L5_AS_GIVEN) {
++            /* (Hades: not at 1920x1080, where the offsets of a master of 3840x2160 would describe bars twice as deep) */
++            if (d->l5_form == DVBRIDGE_DV_L5_AS_GIVEN && !d->beyond[0]) {
+                 v[0] = e->l5.left_offset;
+                 v[1] = e->l5.right_offset;
+                 v[2] = e->l5.top_offset;
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 891c03aaa2ed658bc9d9c249125cd0376bcaeb42..19898d03a87370d6a18c9d3645737a3a1a08bc19 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -297,6 +297,8 @@ struct dvbridge_renderer {
+      * those that the transport does not read (dvbridge_render_reference()) */
+     bool all_rows;
+     struct dvbridge_geometry geometry; /* of the last picture prepared */
++    /* Hades (3.0): the raster of the output is 1920x1080 (dvbridge_render_set_raster()) */
++    bool raster_1080;
+     /* Hades: the target that wraps the window (dvbridge_render_set_window()), or NULL */
+     pl_tex window;
+     /* Hades: what will be drawn over the next composed picture (dvbridge_render_set_drawn()), and
+@@ -1433,6 +1435,10 @@ static const float *view_of(const struct dvbridge_geometry *g, float v[4])
+     return dvbridge_geometry_whole(g) ? NULL : v;
+ }
+ 
++/* Hades (3.0): the raster of the output (dvbridge_render_set_raster()) */
++static int raster_w(const struct dvbridge_renderer *r) { return r->raster_1080 ? 1920 : 3840; }
++static int raster_h(const struct dvbridge_renderer *r) { return r->raster_1080 ? 1080 : 2160; }
++
+ /* Hades: whether a picture goes out in the source transport: it is asked for, the composer of
+  * CCM 001 composes the picture (libplacebo may still decline it, see render()), the picture is
+  * drawn at its own size or scaled up (Hades: in the composer's representation,
+@@ -1445,8 +1451,10 @@ static bool source_possible(struct dvbridge_renderer *r, const struct pl_frame *
+     if (!r->source_wanted)
+         return false;
+     float sx = 0.0f, sy = 0.0f, v[4];
++    if (r->raster_1080)
++        r->source_why = "the output is 1920x1080, which takes the converted transport alone";
+     /* Hades: the composer of the source transport takes its picture to be in ST 2084 */
+-    if (r->base_transfer == DVBRIDGE_BASE_HLG_TO_PQ)
++    else if (r->base_transfer == DVBRIDGE_BASE_HLG_TO_PQ)
+         r->source_why = "the base layer is HLG, drawn converted to ST 2084 (HLG sent as Dolby Vision)";
+     else if (!r->source_packer)
+         r->source_why = "the packer of the transport could not be made on this GPU";
+@@ -2339,7 +2347,9 @@ static void hlg_to_pq(struct pl_frame *image, struct pl_frame *target)
+  * every edge with bars, as without it). Nothing is drawn into the picture for that GUI. */
+ static bool gui_by_packer(const struct dvbridge_renderer *r)
+ {
+-    if (!r->drawn_gui)
++    /* (at 1920x1080 the GUI goes over the picture first: what it draws over the bars is measured from its texture on
++     * the raster of 3840x2160 only) */
++    if (!r->drawn_gui || r->raster_1080)
+         return false;
+     if (r->low_latency)
+         return dvbridge_gl_pack_gui_curve(r->inplace_peak, r->inplace_gamma);
+@@ -4672,7 +4682,8 @@ bool dvbridge_render_signal(struct dvbridge_renderer *r, const void *metadata, s
+         return false;
+     }
+     dvbridge_renderer_recover(r);
+-    const struct dvbridge_geometry whole = {3840, 2160, 0, 0, 3840, 2160, {0, 0, 0, 0}};
++    const int w = raster_w(r), h = raster_h(r);
++    const struct dvbridge_geometry whole = {w, h, 0, 0, w, h, {0, 0, 0, 0}};
+     r->pending = dvbridge_prepare_why(r->serializer ? r->serializer : r->context, metadata, bytes,
+                                       0.0, whole, false, false, why);
+     r->tunnel_frame = false;
+@@ -5170,7 +5181,7 @@ int dvbridge_render_warm(struct dvbridge_renderer *r, const struct pl_frame *sou
+                          * target of the frames, which the first one writes whole. With what is
+                          * over the bars measured, as with the GUI over the picture: the program of
+                          * that measurement is made too (the packer's are the same either way) */
+-                        packed_once = dvbridge_render_pack(r, packer, framebuffer, 3840, 2160, true,
++                        packed_once = dvbridge_render_pack(r, packer, framebuffer, raster_w(r), raster_h(r), true,
+                                                            DVBRIDGE_COVER_MEASURE);
+                     }
+                 } else {
+@@ -5208,7 +5219,7 @@ int dvbridge_render_warm(struct dvbridge_renderer *r, const struct pl_frame *sou
+             r->step = kept.step;
+             const bool ok =
+                 dvbridge_render_rgb(r, source, metadata, bytes, pts, el_pts, geometry) &&
+-                (!packer || dvbridge_render_pack(r, packer, framebuffer, 3840, 2160, true,
++                (!packer || dvbridge_render_pack(r, packer, framebuffer, raster_w(r), raster_h(r), true,
+                                                  DVBRIDGE_COVER_MEASURE));
+             r->gui_level = level;
+             glFinish();
+@@ -5235,6 +5246,25 @@ void dvbridge_render_use_source_transport(struct dvbridge_renderer *r, bool use)
+         r->source_wanted = use;
+ }
+ 
++bool dvbridge_render_set_raster(struct dvbridge_renderer *r, int width, int height)
++{
++    if (!r || !dvbridge_set_raster(r->context, width, height))
++        return false;
++    const bool small = width == 1920;
++    if (r->raster_1080 != small) {
++        r->raster_1080 = small;
++        /* (nothing of a frame of the other raster is shown or taken again) */
++        dvbridge_renderer_recover(r);
++        r->rgb_clean = false;
++        reuse_forget(r);
++        if (small) {
++            r->low_latency = false;
++            r->tunnel = r->tunnel_frame = false;
++        }
++    }
++    return true;
++}
++
+ void dvbridge_render_use_ipt(struct dvbridge_renderer *r, bool use)
+ {
+     if (r)
+@@ -5580,7 +5610,7 @@ void dvbridge_render_gui_targets(const struct dvbridge_renderer *r, unsigned nam
+ 
+ bool dvbridge_render_direct_fits(const struct dvbridge_renderer *r, struct dvbridge_geometry g)
+ {
+-    if (!r)
++    if (!r || r->raster_1080)
+         return false;
+     /* (Hades: Low-Latency goes out in the layout of the converted transport: packed as it is drawn where the GPU has
+      * the quad operations that this takes, a picture that fills the raster) */
+@@ -5597,7 +5627,7 @@ bool dvbridge_render_direct_fits(const struct dvbridge_renderer *r, struct dvbri
+ bool dvbridge_render_source_scales(const struct dvbridge_renderer *r, struct dvbridge_geometry g)
+ {
+     float v[4];
+-    return r && r->source_wanted && r->source_packer && !r->legacy_composer && scaled(g) &&
++    return r && !r->raster_1080 && r->source_wanted && r->source_packer && !r->legacy_composer && scaled(g) &&
+            dvbridge_source_can_scale(r->source_packer) &&
+            dvbridge_source_scale_covers(g.source_width, g.source_height, view_of(&g, v), g.width,
+                                         g.height, NULL);
+@@ -5662,6 +5692,9 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+     /* (Hades: a frame of graphics alone in Low-Latency has no metadata, dvbridge_render_graphics()) */
+     if (!r || !r->ready || r->packed || (!r->pending && !r->low_latency))
+         return false;
++    /* (Hades: the level 5 block of the frame is of its raster, which is the one it is packed for) */
++    if (width != raster_w(r) || height != raster_h(r))
++        return false;
+     const unsigned rgb = pl_opengl_unwrap(r->gpu, r->rgb, NULL, NULL, NULL);
+     if (!rgb)
+         return false;
+@@ -5746,7 +5779,7 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+         r->gui_drawn = packed && r->gui_converted ? 1 : 0;
+         return packed;
+     }
+-    return width == 3840 && height == 2160 && source_pack(r, rgb, framebuffer, flip);
++    return !r->raster_1080 && source_pack(r, rgb, framebuffer, flip);
+ }
+ 
+ bool dvbridge_render_graphics(struct dvbridge_renderer *r, const void *metadata, size_t bytes, double pts)
+@@ -5778,8 +5811,8 @@ bool dvbridge_render_graphics(struct dvbridge_renderer *r, const void *metadata,
+      * Low-Latency is (dvbridge_render_pack()); metadata given for it are refused (fail closed) */
+     if (!r->rgb || !isfinite(pts) || (r->low_latency ? metadata || bytes : !metadata || !bytes))
+         return false;
+-    const struct dvbridge_geometry whole = {.source_width = 3840, .source_height = 2160,
+-                                            .width = 3840, .height = 2160};
++    const struct dvbridge_geometry whole = {.source_width = raster_w(r), .source_height = raster_h(r),
++                                            .width = raster_w(r), .height = raster_h(r)};
+     r->geometry = whole;
+     r->pending = r->low_latency ? NULL
+                                 : dvbridge_prepare_why(r->serializer ? r->serializer : r->context, metadata,
+@@ -5803,7 +5836,8 @@ bool dvbridge_render_set_low_latency(struct dvbridge_renderer *r,
+ {
+     if (!r)
+         return false;
+-    const bool valid = !mapping || (mapping->enabled && mapping->target == DVBRIDGE_HDR10_TARGET_HDR10 &&
++    const bool valid = !mapping || (!r->raster_1080 && mapping->enabled &&
++                                    mapping->target == DVBRIDGE_HDR10_TARGET_HDR10 &&
+                                     dvbridge_hdr10_mapping_valid(mapping));
+     r->low_latency = mapping && valid;
+     r->ll_mapping = r->low_latency ? *mapping : (struct dvbridge_hdr10_mapping){0};
+@@ -5828,7 +5862,7 @@ bool dvbridge_render_set_tunnel(struct dvbridge_renderer *r, bool tunnel)
+         return false;
+     /* only a renderer that has the picture of the transport, and never with Low-Latency, which maps
+      * the picture of Dolby Vision to the display and is the other tunnel */
+-    if (tunnel && (!r->rgb || r->low_latency))
++    if (tunnel && (!r->rgb || r->low_latency || r->raster_1080))
+         return false;
+     if (r->tunnel != tunnel) {
+         r->tunnel = tunnel;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 10a04302be2e4286b12d6641a17c676289dd885d..4fa454a90e012d6296bd9d2d2ad393a512618797 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -753,6 +753,12 @@ int dvbridge_render_warm(struct dvbridge_renderer *renderer, const struct pl_fra
+  * the renderer): reconstructed and converted to BT.2020 YCbCr, as before. */
+ #define DVBRIDGE_RENDER_SOURCE 1
+ void dvbridge_render_use_source_transport(struct dvbridge_renderer *renderer, bool use);
++/* Hades (3.0): the raster of the output, from the next frame on: 3840x2160 (the default), or 1920x1080 for an output that
++ * has no 3840x2160 (dvbridge_set_raster()). At 1920x1080 a frame of standard Dolby Vision is composed whole, scaled
++ * into the top left 1920x1080 of the picture of the transport and packed from there by the packer of that raster
++ * (dvbridge_gl_packer_create_1080()): the converted transport alone. The source transport, a picture drawn into its
++ * target, Low-Latency and HDR over the tunnel are for 3840x2160. False, and nothing changed, for any other size. */
++bool dvbridge_render_set_raster(struct dvbridge_renderer *renderer, int width, int height);
+ /* Hades: with the source transport, a picture (YCbCr of profiles 7 and 8, or IPT of profile 5 in the
+  * matrices of its RPU) goes out in IPT-PQ-c2 with the matrices of a licensed core, as a licensed core
+  * sends it (dvbridge_source_to_ipt(), dvbridge_ipt.h), below step-down level 3; false: as composed. Off by default. ipt: the last picture
+diff --git a/tools/dvbridge/pack_gles300.frag b/tools/dvbridge/pack_gles300.frag
+index 32ee69e950bb1a6a5571590a2f0442685fc6c663..7ee4f87021b3f6427899bffd6e2a68a8aa1a3961 100644
+--- a/tools/dvbridge/pack_gles300.frag
++++ b/tools/dvbridge/pack_gles300.frag
+@@ -23,10 +23,27 @@
+ // picture first (picture_at()). The packer makes that program only in the
+ // form with quad operations (dvbridge_gl_pack.c says why); the text compiles,
+ // and gives the same bytes, in both.
++//
++// Hades: DVBRIDGE_RASTER_1080, defined after that line, makes the packer of a
++// raster of 1920x1080 (dvbridge_gl_packer_create_1080()): the picture is then
++// the first 1920 columns and 1080 rows of pq_input, and nothing else of it is
++// read. Clause 6.4.1 numbers the pixels of a picture of any size, i = W y + x.
+ 
+ precision highp float;
+ precision highp int;
+ 
++#ifdef DVBRIDGE_RASTER_1080
++#define RASTER_W 1920u
++#define RASTER_SIZE_X 1920.0
++#define RASTER_SIZE_Y 1080.0
++#define RASTER_LAST_ROW 1079
++#else
++#define RASTER_W 3840u
++#define RASTER_SIZE_X 3840.0
++#define RASTER_SIZE_Y 2160.0
++#define RASTER_LAST_ROW 2159
++#endif
++
+ // The composed picture.
+ uniform highp sampler2D pq_input;
+ 
+@@ -38,7 +55,7 @@ uniform uvec4 metadata_words[128];
+ // Number of packets in metadata_words (1 .. 16).
+ uniform uint packet_count;
+ 
+-// Non-zero: framebuffer row r is raster row 2159 - r.
++// Non-zero: framebuffer row r is raster row 2159 - r (1079 - r at 1920x1080).
+ uniform uint flip_y;
+ 
+ // Hades: the black lifted, in luma codes at black (0: not; Low-Latency: 0).
+@@ -113,8 +130,8 @@ vec3 gui_pq(vec3 l)
+ // samples level 0 with the same filter)
+ vec4 gui_at(ivec2 p)
+ {
+-    return textureLod(gui, vec2((float(p.x) + 0.5) / 3840.0,
+-                                1.0 - (float(p.y) + 0.5) / 2160.0), 0.0);
++    return textureLod(gui, vec2((float(p.x) + 0.5) / RASTER_SIZE_X,
++                                1.0 - (float(p.y) + 0.5) / RASTER_SIZE_Y), 0.0);
+ }
+ 
+ // the pixel by itself
+@@ -214,7 +231,7 @@ void main()
+     // in reverse order.
+     ivec2 p = ivec2(gl_FragCoord.xy);
+     if (flip_y != 0u)
+-        p.y = 2159 - p.y;
++        p.y = RASTER_LAST_ROW - p.y;
+ 
+     // Step 1: the colour of the pixel, clamped to [0, 1].
+     vec3 rgb = clamp(picture_at(p), 0.0, 1.0);
+@@ -308,7 +325,7 @@ void main()
+     // 1024 and 2048 of the packet span.
+     // 6.4.4: packet P starts at pixel P * 3072.
+     // Pixels from 3072 * packet_count on carry no bit and keep their codes.
+-    uint i = uint(p.y) * 3840u + uint(p.x);
++    uint i = uint(p.y) * RASTER_W + uint(p.x);
+     if (i < 3072u * packet_count) {
+         // k = i / 3072 is the packet (6.4.4); b, the bit within it, is the
+         // same for its three copies (6.4.3).
