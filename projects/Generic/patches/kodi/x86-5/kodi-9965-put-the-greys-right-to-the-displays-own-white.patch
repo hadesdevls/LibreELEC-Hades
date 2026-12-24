@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:48:08 +0000
+Subject: [PATCH] [Hades][Calibration] Put the greys right to the display's own
+ white
+
+A Spyder3 has one matrix for every display, made for those of its time,
+and nothing in it to work out another. On those of today it is up to 0.13
+off in x and y, so what it says of a white or of a colour cannot be
+believed: with their greys put to what it calls D65, more than half of
+4200 displays of a simulation came out worse. But it sees the same light
+in the same way every time. Whether all of the greys have one colour, and
+how bright each one is, it can say.
+
+That is a calibration of its own (Wanted::ownWhite): the greys alone, to
+the white that the display has, as that meter sees it, and in PQ to the
+light that it gives. No colour is corrected, and it is proved as any
+other.
+
+Where a white is further from the right one than its greys are, putting
+them all there takes them away: 70 displays in a thousand ended worse, by
+up to 4.1. The white that is sought is half way to the one that the greys
+have on average, and those are 23, by 2.1 at the most. On 4200 displays,
+judged by what each one really shows, the greys go from 11.6 to 6.8 in SDR
+and from 12.6 to 7.7 in HDR, and all of the colours from 12.2 to 8.4 and
+from 16.5 to 12.7.
+
+What is less than 0.1 cd/m2 over the black is left as it is: a meter that
+counts takes 19 s for each of those, and the greys come out the same.
+
+What the other meters do does not change.
+---
+ xbmc/windowing/gbm/measure/Calibration.cpp  | 76 +++++++++++++++++++--
+ xbmc/windowing/gbm/measure/Calibration.h    | 13 +++-
+ xbmc/windowing/gbm/measure/DisplayModel.cpp | 13 ++--
+ xbmc/windowing/gbm/measure/DisplayModel.h   |  5 +-
+ 4 files changed, 95 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/measure/Calibration.cpp b/xbmc/windowing/gbm/measure/Calibration.cpp
+index 8af723fae1a7d5e770176a5634228cce1fc57b86..5d7c1ee7045b90c136a7223de92d31ddc6999a62 100644
+--- a/xbmc/windowing/gbm/measure/Calibration.cpp
++++ b/xbmc/windowing/gbm/measure/Calibration.cpp
+@@ -71,6 +71,12 @@ bool IsBetter(const Error& after, const Error& before, double share = 0.0)
+ //! without them, and a little of that is nothing next to greys, skins and skies that are right
+ constexpr double GREYS_MAY_COST = 0.3;
+ 
++//! With the display's own white, what is darker than this (cd/m2, over its black) is left as it is:
++//! a meter that counts takes 19 s for each of those, and the greys come out the same without them
++constexpr double OWN_LEAST = 0.1;
++//! ... and the white that is sought, from its own (0) to what its greys have on average (1)
++constexpr double OWN_CENTRE = 0.5;
++
+ //! Colours of things (red, green and blue of a BT.709 video): skins, leaves, skies, fruit, cloth.
+ //! None is one that a correction is made with
+ constexpr std::array<std::array<int, 3>, 16> THINGS{{
+@@ -496,6 +502,8 @@ void CCalibration::Prepare(bool all)
+     throw Stop{Why::ODD, {}};
+   m_mix = Columns(primary[0], primary[1], primary[2]);
+   m_unmix = Inverse(m_mix);
++  if (m_wanted.ownWhite)
++    m_aim = {facts.red, facts.green, facts.blue, facts.whiteAt};
+ 
+   if (all)
+     ReadReference(true);
+@@ -590,7 +598,7 @@ double CCalibration::MostWhite(const Vec& device, const Vec& xyz) const
+   // there is
+   const Vec& black = m_result.facts.black;
+   const Vec light = m_unmix * (xyz - black);
+-  const Vec perLight = m_unmix * FromXy(D65, 1.0);
++  const Vec perLight = m_unmix * FromXy(m_aim.white, 1.0);
+   const Vec under = m_unmix * black;
+   double white = 1.02 * m_result.facts.white;
+   for (size_t c = 0; c < 3; ++c)
+@@ -679,6 +687,43 @@ void CCalibration::TakeTable()
+   m_bench.Take(m_result.correction);
+ }
+ 
++void CCalibration::FindOwn(const std::vector<Patch>& patches, const std::vector<Raw>& read)
++{
++  // This meter cannot say how far a white is from the right one, and it may be the white that is
++  // off and not the greys: with all of them where the white is, they would go there too. Where their
++  // average is they are never further than they were, on average (a distance is convex), but there
++  // the white moves more, and the greys gain less. So, half way: of 4200 displays of a simulation,
++  // 23 in a thousand end further from D65 than they were by more than half of what is seen, and
++  // not 70, and the worst of them by 2.1 and not by 4.1. In PQ the light of a signal is absolute:
++  // it is the same with how much of it this meter sees
++  const Facts& facts = m_result.facts;
++  const double now = m_references.back().at;
++  Vec greys{};
++  double light = 0.0;
++  int coloured = 0, lit = 0;
++  for (size_t i = 0; i < read.size(); ++i)
++  {
++    const Vec has = Straight(read[i], now) - facts.black;
++    if (has[1] > 0.01 * facts.white)
++    {
++      greys = greys + has * (1.0 / has[1]);
++      ++coloured;
++    }
++    // (up to where a display starts to hold its light back, or a little more)
++    if (const double says = PqLight(patches[i].signal[1]);
++        m_wanted.transfer == Transfer::PQ && has[1] > 0.5 && says < 0.95 * facts.white)
++    {
++      light += std::log(has[1] / says);
++      ++lit;
++    }
++  }
++  if (coloured)
++    m_aim.white = XyOf(FromXy(facts.whiteAt, 1.0 - OWN_CENTRE) + greys * (OWN_CENTRE / coloured));
++  if (lit)
++    m_light = std::exp(OWN_CENTRE * light / lit);
++  m_result.aim = m_aim.white;
++}
++
+ void CCalibration::MakeGreys()
+ {
+   const Facts& facts = m_result.facts;
+@@ -690,7 +735,8 @@ void CCalibration::MakeGreys()
+   std::vector<double> levels;
+   for (const double level : LEVELS)
+     if (const CTarget target = Target(facts.white);
+-        target.Xyz(Grey(level * target.Top()))[1] - facts.black[1] > 6.0 * facts.noise.floor)
++        target.Xyz(Grey(level * target.Top()))[1] - facts.black[1] >
++        std::max(6.0 * facts.noise.floor, m_wanted.ownWhite ? OWN_LEAST : 0.0))
+       levels.push_back(level);
+   if (levels.size() < 8)
+     throw Stop{Why::DANCES, {}};
+@@ -709,6 +755,8 @@ void CCalibration::MakeGreys()
+     if (read[i].xyz[1] < 0.9 * read[i - 1].xyz[1] - 5.0 * facts.noise.Of(read[i].xyz[1]))
+       throw Stop{Why::ODD, {}};
+   LearnResponse(patches, read);
++  if (m_wanted.ownWhite)
++    FindOwn(patches, read);
+   m_result.white = MostWhite(Grey(m_deviceTop), Straight(read.back(), m_references.back().at));
+   if (!(m_result.white > 0.3 * facts.white))
+     throw Stop{Why::ODD, {}};
+@@ -973,7 +1021,7 @@ Cube CCalibration::MakeCube(const CDisplayModel& model, const CTarget& target) c
+ void CCalibration::Prove(bool look)
+ {
+   Facts& facts = m_result.facts;
+-  const CTarget with = Target(m_result.white), without = Target(facts.white);
++  const CTarget with = Target(m_result.white);
+   const Mat from709 = MatrixOf(BT709), to = Inverse(MatrixOf(m_wanted.gamut));
+   std::vector<Vec> signals;
+   for (const double grey : PROOF_GREYS)
+@@ -1033,6 +1081,8 @@ void CCalibration::Prove(bool look)
+     for (const size_t i : ReadDoubtful(plain, had, FromBeside(plain, had), 8.0))
+       read[i * ways.size()] = had[i];
+     LearnResponse(plain, had);
++    if (look && m_wanted.ownWhite)
++      FindOwn(plain, had);
+     // and with each of the two corrections, by what is wanted
+     for (size_t way = 0; way < ways.size(); ++way)
+     {
+@@ -1050,6 +1100,7 @@ void CCalibration::Prove(bool look)
+     }
+   }
+   const double now = m_references.back().at;
++  const CTarget without = Target(facts.white);
+   std::array<std::vector<double>, 3> away, grey, known;
+   for (size_t i = 0; i < read.size(); ++i)
+   {
+@@ -1058,7 +1109,7 @@ void CCalibration::Prove(bool look)
+     const Vec xyz = Straight(read[i], now), want = target.Xyz(signals[which]);
+     const double one = DeltaItp(xyz, want);
+     away[way].push_back(one);
+-    known[way].push_back(Delta2000(xyz, want, FromXy(D65, target.White())));
++    known[way].push_back(Delta2000(xyz, want, FromXy(m_aim.white, target.White())));
+     if (which < greys)
+       grey[way].push_back(one);
+   }
+@@ -1115,6 +1166,10 @@ void CCalibration::Prove(bool look)
+ Result CCalibration::Run(const Wanted& wanted, const std::function<void()>& steps)
+ {
+   m_wanted = wanted;
++  if (wanted.ownWhite)
++    m_wanted.colours = 0;
++  m_aim = wanted.gamut;
++  m_light = 1.0;
+   m_result = Result{};
+   m_references.clear();
+   m_native.reset();
+@@ -1195,8 +1250,12 @@ std::string CCalibration::Report(const Result& result, const Wanted& wanted,
+   out += "LibreELEC Hades: calibration with a meter\n";
+   put("Meter: %s", meter.c_str());
+   put("Display: %s", display.c_str());
+-  put("Wanted: %s; %d colours; a window of %.0f%%", transfers[static_cast<int>(wanted.transfer)],
+-      wanted.colours, wanted.window * 100.0);
++  if (wanted.ownWhite)
++    put("Wanted: %s; the greys and their light, to its own white; a window of %.0f%%",
++        transfers[static_cast<int>(wanted.transfer)], wanted.window * 100.0);
++  else
++    put("Wanted: %s; %d colours; a window of %.0f%%", transfers[static_cast<int>(wanted.transfer)],
++        wanted.colours, wanted.window * 100.0);
+   put("Ended: %s%s%s, after %.0f s and %zu readings", WhyId(result.why),
+       result.error.empty() ? "" : ": ", result.error.c_str(), result.seconds, result.lines.size());
+   out += "\nThe display as it is\n";
+@@ -1204,6 +1263,8 @@ std::string CCalibration::Report(const Result& result, const Wanted& wanted,
+       f.black[1]);
+   put("  Red %.4f %.4f, green %.4f %.4f, blue %.4f %.4f", f.red.x, f.red.y, f.green.x, f.green.y,
+       f.blue.x, f.blue.y);
++  if (wanted.ownWhite)
++    out += "  (as this meter sees them: it is not told of which display, and may be far off)\n";
+   put("  It takes %.2f s to light up and %.2f s to go dark", f.rise, f.fade);
+   put("  The readings dance by %.4f cd/m2 in the dark and %.2f%% in white", f.noise.floor,
+       f.noise.share * 100.0);
+@@ -1215,6 +1276,9 @@ std::string CCalibration::Report(const Result& result, const Wanted& wanted,
+   {
+     out += "\nColours that nothing was made with (BT.2124; 1 is about the least that is seen, side by "
+            "side)\n";
++    if (wanted.ownWhite)
++      put("  (for a display with its own colours, and a white at x %.4f y %.4f)", result.aim.x,
++          result.aim.y);
+     error("without a correction", result.before);
+     // (measured, and nothing made)
+     const bool looked = !(result.afterGreys.mean > 0.0);
+diff --git a/xbmc/windowing/gbm/measure/Calibration.h b/xbmc/windowing/gbm/measure/Calibration.h
+index a0b03f04b5efc3a40d189d97eec2cee3b2b481e6..792b5d9da1fe4d79410c72ef24a302a122443a3b 100644
+--- a/xbmc/windowing/gbm/measure/Calibration.h
++++ b/xbmc/windowing/gbm/measure/Calibration.h
+@@ -32,6 +32,11 @@
+  *                colours that nothing was made with, with and without the correction. What did not
+  *                make them better is not in the result.
+  *
++ * A meter that cannot say which colour a light is (Wanted::ownWhite) still sees the same light in
++ * the same way every time: it can say whether all of the greys are of one colour, and how bright
++ * each one is. With it the greys are put right to the white of the display itself, and nothing
++ * else is.
++ *
+  * It draws nothing and opens nothing: it asks for all of it from a bench (IBench), which is the
+  * player's screen and a meter, or a display that is not there (tools/regress of LibreELEC,
+  * hades-meter). On a thread of its own: it waits.
+@@ -123,6 +128,8 @@ struct Wanted
+   int colours = 120; //!< readings for the 3D LUT; 0: the greys alone
+   int side = 33; //!< of the 3D LUT
+   double window = 0.1;
++  //! the greys alone, to the white that the display has; its colours stay as they are
++  bool ownWhite = false;
+ };
+ 
+ //! What the display has, as it is
+@@ -164,6 +171,7 @@ struct Result
+   Facts facts;
+   //! with the correction, cd/m2: less, where its white had too much of a colour
+   double white = 0.0;
++  Xy aim; //!< Wanted::ownWhite: the white that was sought, as the meter sees it
+   bool greys = false; //!< the table is better than nothing, and is in correction
+   bool cube = false; //!< ... and the 3D LUT better than the table alone
+   Correction correction;
+@@ -223,6 +231,7 @@ private:
+ 
+   void Prepare(bool all);
+   void MakeGreys();
++  void FindOwn(const std::vector<Patch>& patches, const std::vector<Raw>& read);
+   void MakeColours();
+   void Prove(bool look);
+   Result Run(const Wanted& wanted, const std::function<void()>& steps);
+@@ -253,7 +262,7 @@ private:
+   Patch Of(const Vec& signal, With with) const { return {signal, with, m_wanted.window}; }
+   CTarget Target(double white) const
+   {
+-    return {m_wanted.transfer, m_wanted.gamut, white, m_result.facts.black};
++    return {m_wanted.transfer, m_aim, white, m_result.facts.black, m_light};
+   }
+   Vec Even(const Vec& xyz) const;
+   void LearnResponse(const std::vector<Patch>& patches, const std::vector<Raw>& read);
+@@ -268,6 +277,8 @@ private:
+ 
+   IBench& m_bench;
+   Wanted m_wanted;
++  Gamut m_aim = BT709; //!< what it is to have: that of the signal, or its own, as the meter sees it
++  double m_light = 1.0; //!< and how much of the light that PQ says
+   Result m_result;
+   double m_start = 0.0;
+   double m_deviceTop = 1.0; //!< the signal from which the display is no brighter
+diff --git a/xbmc/windowing/gbm/measure/DisplayModel.cpp b/xbmc/windowing/gbm/measure/DisplayModel.cpp
+index 02ef16e96cf3560cfa571c67590f3eb6cff92c24..d35d2567e4ec04ad87941a9efc804858584dfa3a 100644
+--- a/xbmc/windowing/gbm/measure/DisplayModel.cpp
++++ b/xbmc/windowing/gbm/measure/DisplayModel.cpp
+@@ -18,11 +18,16 @@
+ namespace KODI::WINDOWING::GBM::MEASURE
+ {
+ 
+-CTarget::CTarget(Transfer transfer, const Gamut& gamut, double white, const Vec& black)
+-  : m_transfer(transfer), m_rgb(MatrixOf(gamut)), m_white(white), m_black(black)
++CTarget::CTarget(
++    Transfer transfer, const Gamut& gamut, double white, const Vec& black, double light)
++  : m_transfer(transfer),
++    m_rgb(MatrixOf(gamut)),
++    m_white(white),
++    m_light(light),
++    m_black(black)
+ {
+   if (transfer == Transfer::PQ)
+-    m_top = PqSignal(white);
++    m_top = PqSignal(white / light);
+   if (transfer == Transfer::BT1886)
+   {
+     const double low = std::pow(std::clamp(black[1], 0.0, 0.5 * white), 1.0 / 2.4),
+@@ -40,7 +45,7 @@ double CTarget::Share(double signal) const
+     case Transfer::GAMMA_22:
+       return std::pow(v, 2.2);
+     case Transfer::PQ:
+-      return std::min(PqLight(v) / m_white, 1.0);
++      return std::min(PqLight(v) * m_light / m_white, 1.0);
+     case Transfer::BT1886:
+       if (m_b > 0.0)
+       {
+diff --git a/xbmc/windowing/gbm/measure/DisplayModel.h b/xbmc/windowing/gbm/measure/DisplayModel.h
+index a2aaaa97b39576635965812dc5c7123fea896e0f..0aa82e66eee183a6bbfa1bc083e7908580657b77 100644
+--- a/xbmc/windowing/gbm/measure/DisplayModel.h
++++ b/xbmc/windowing/gbm/measure/DisplayModel.h
+@@ -39,7 +39,9 @@ enum class Transfer
+ class CTarget
+ {
+ public:
+-  CTarget(Transfer transfer, const Gamut& gamut, double white, const Vec& black);
++  //! \param light in PQ, how much of the light that a signal says there is to be
++  CTarget(
++      Transfer transfer, const Gamut& gamut, double white, const Vec& black, double light = 1.0);
+ 
+   Vec Xyz(const Vec& signal) const;
+   //! The first signal of a grey that is as bright as its white (1 but in PQ)
+@@ -53,6 +55,7 @@ private:
+   Transfer m_transfer;
+   Mat m_rgb;
+   double m_white;
++  double m_light;
+   Vec m_black;
+   double m_top{1.0};
+   double m_a{0.0}, m_b{0.0}; //!< BT.1886's
