@@ -43,6 +43,7 @@ def emit(path, out):
         for mark in ('void CGUIMediaWindow::GetDirectoryHistoryString(',
                      'void CGUIMediaWindow::SaveSelectedItemInHistory(',
                      'void CGUIMediaWindow::RestoreSelectedItemFromHistory(',
+                     'int CGUIMediaWindow::GetFirstItemIndex(',
                      'void CGUIMediaWindow::SaveControlStates(',
                      'void CGUIMediaWindow::RestoreControlStates(',
                      'void CGUIMediaWindow::ClearFileItems(',
@@ -82,7 +83,10 @@ def main(root):
     members = part(header, '  unsigned int m_profileGeneration', '  std::unique_ptr<CGUIViewState>')
     if members.split() != "unsigned int m_profileGeneration{0}; unsigned int m_itemsProfile{0};".split():
         raise ValueError("Check the profile state in GUIMediaWindow.h")
-    Path(sys.argv[2], 'generation.h').write_text(members, encoding='utf-8')
+    first = [line for line in header.splitlines() if 'm_isFirstEntry' in line or 'm_skipParentItem' in line]
+    if len(first) != 2:
+        raise ValueError("Check the first entry of a folder in GUIMediaWindow.h")
+    Path(sys.argv[2], 'generation.h').write_text(members + '\n'.join(first) + '\n', encoding='utf-8')
     out = ['#include "api.h"\nconstexpr int WINDOW_VIDEO_NAV=10025;\n']
     for source in SOURCES:
         emit(root / source, out)

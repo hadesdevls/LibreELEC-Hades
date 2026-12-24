@@ -53,7 +53,7 @@ struct URIUtils
       x += '/';
   }
   static bool PathEquals(const string& a, const string& b) { return a == b; }
-  static bool IsProtocol(const string& x, const string& type) { return x.starts_with(type + "://"); }
+  static bool IsProtocol(const string& path, const string& type) { return path.starts_with(type + "://"); }
 };
 struct CURL
 {
@@ -109,17 +109,19 @@ struct CFileItemList
   vector<CFileItemPtr> items;
   const string& GetPath() const { return path; }
   int Size() const { return static_cast<int>(items.size()); }
-  int GetObjectCount() const { return Size(); }
+  int GetObjectCount() const { return Size() - (Size() > 0 && items.front()->IsParentFolder() ? 1 : 0); }
   bool IsEmpty() const { return items.empty(); }
   void Clear() { items.clear(); }
   void SetPath(const string& value) { path = value; }
   CFileItemPtr Get(int idx) const { return idx >= 0 && idx < Size() ? items.at(idx) : nullptr; }
   CFileItemPtr operator[](int idx) const { return Get(idx); }
 };
-// (the rows of Home take what an add-on lists: not what is tested here)
+// What an add-on last listed is for the rows of Home, which this test does not have
 namespace KODI::HOME
 {
-inline void Listed(const string&, int) {}
+inline void Listed(const string&, int)
+{
+}
 } // namespace KODI::HOME
 struct CGUIMessage
 {
@@ -231,6 +233,7 @@ struct CGUIMediaWindow : CGUIWindow
   void GetDirectoryHistoryString(const CFileItem*, string&) const;
   void SaveSelectedItemInHistory();
   void RestoreSelectedItemFromHistory();
+  int GetFirstItemIndex() const;
   void SaveControlStates();
   void RestoreControlStates();
   void ClearFileItems();
