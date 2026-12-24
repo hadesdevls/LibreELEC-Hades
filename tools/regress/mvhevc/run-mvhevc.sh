@@ -24,8 +24,8 @@
 #            views of A, B, C, E and F as Kodi measures it (each pair reduced to 480 x 270), against the same measure
 #            twice as fine (960 x 540): found in most pairs, and within the margin of the subtitles (0.25 % of the
 #            width) of the finer one
-#   p20      a Dolby Vision profile 20 3D file made of stream A (mkp20.py: a profile 5 RPU of dovi_tool's test assets
-#            last in each access unit, and a 'dvvC' of profile 20 with compatibility 0 in an MP4 of 'lhvC'), through
+#   p20      a Dolby Vision profile 20 3D file made of stream A (mkp20.py: a profile 5 RPU, by the writer of the
+#            check clips, last in each access unit, and a 'dvvC' of profile 20 with compatibility 0 in an MP4 of 'lhvC'), through
 #            mvhevc_p20_test.cpp: Kodi's choice decodes both views where Dolby Vision is rebuilt in 3D and one view
 #            elsewhere, both views carry the metadata of the RPU, Kodi's packer keeps them on the picture of the two,
 #            the views are those of the same file without the RPU; and its mutants (profile 20 always one view, as before; the packer
@@ -53,7 +53,6 @@
 #   MVHEVC_KODI    the Kodi tree under test (read only; required)
 #   MVHEVC_ITU     the folder with the nine MVHEVCS_*.zip (required)
 #   MVHEVC_FFMPEG  the FFmpeg release tarball (required); MVHEVC_FFMPEG_SHA256 its SHA256 (default: ffmpeg-9.1.tar.xz)
-#   MVHEVC_RPU     for p20: profile5.bin of dovi_tool's test assets (MIT, quietvoid; dovi_tool 614c816b, SHA256 below)
 #   MVHEVC_INPUTS  for threads and base: folders of inputs named by SHA256 (default REGRESS_INPUTS): the two x265 streams below and
 #                  the single-layer conformance streams that ../ffmpeg/inputs-ffmpeg.tsv lists
 #   MVHEVC_LE      for threads and base: the LibreELEC tree whose FFmpeg patches are built (default: the one of this runner)
@@ -445,16 +444,15 @@ stage_depth() {
     item depth FAILED "$bad streams (logs/depth-*.txt)"
 }
 
-RPUSHA=f2e6a33cdcad3bbe2be1baf0af6ff53a41dc63431477d29d138dbe4167dc13f2
 stage_p20() {
   local V=xbmc/cores/VideoPlayer D=xbmc/cores/VideoPlayer/DVDCodecs/Video STUB=$HERE/../kodi-host/fix/stubs f=$W/files
-  local rpu=${MVHEVC_RPU:-} e0 e1
-  [ -n "$rpu" ] && [ "$(sha256sum "$rpu" | cut -c1-64)" = "$RPUSHA" ] || { item p20 FAILED "MVHEVC_RPU is not profile5.bin ($RPUSHA)"; return; }
+  local e0 e1
   mkdir -p "$f"
   # (the halves of the same file made without the RPU, in the order mvhevc_views lists them: stage files)
   e0=$(awk '$1 == "view" {print $6; exit}' "$W/logs/files-A.mp4.txt")
   e1=$(awk '$1 == "view" {n++; if (n == 2) print $6}' "$W/logs/files-A.mp4.txt")
-  python3 -I "$HERE/mkp20.py" inject "$S/MVHEVCS_A.bit" "$rpu" "$f/A_p20.hevc" > "$W/logs/p20-make.log" 2>&1 &&
+  python3 -I "$HERE/mkp20.py" rpu "$HERE/../../../packages/mediacenter/hades-check/clips" "$f/p5.rpu" > "$W/logs/p20-make.log" 2>&1 &&
+    python3 -I "$HERE/mkp20.py" inject "$S/MVHEVCS_A.bit" "$f/p5.rpu" "$f/A_p20.hevc" >> "$W/logs/p20-make.log" 2>&1 &&
     "$P/bin/ffmpeg" -hide_banner -loglevel error -y -fflags +genpts -r 24 -i "$f/A_p20.hevc" -c copy -tag:v hvc1 \
       -disposition:v:0 +multilayer "$f/A_p20-nodv.mp4" >> "$W/logs/p20-make.log" 2>&1 &&
     python3 -I "$HERE/mkp20.py" dvvc "$f/A_p20-nodv.mp4" "$f/A_p20.mp4" 20 0 >> "$W/logs/p20-make.log" 2>&1 ||

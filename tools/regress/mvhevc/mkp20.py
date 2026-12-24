@@ -5,7 +5,10 @@
 # mkp20.py: a Dolby Vision profile 20 3D test file made of an ITU-T MV-HEVC conformance stream (TEST ONLY: there is no
 # public profile 20 sample; a real one exists only in films with Apple's DRM).
 #
-#   inject <MV-HEVC Annex B> <RPU (Annex B, as dovi_tool's test assets keep one)> <out Annex B>
+#   rpu <packages/mediacenter/hades-check/clips> <out RPU>
+#       an RPU of profile 5 (display management of CM v2.9, levels 1, 5 and 6), by the writer of the check clips
+#       (dovi.py there), which lays it out as ETSI GS CCM 001 does: its prefix 0x19 first, without the header of the NAL unit
+#   inject <MV-HEVC Annex B> <RPU> <out Annex B>
 #       the RPU as a NAL unit of type 62 (UNSPEC62), layer 0, temporal id 0, put last in every access unit: where
 #       Dolby Vision carries it, and where FFmpeg's HEVC decoder reads it (the last NAL unit of the packet, of the
 #       base layer, hevcdec.c). The access units are cut where the base layer starts a picture (its first slice, or
@@ -38,13 +41,21 @@ def nal_units(data):
     return out
 
 
+def write_rpu(clips, dst):
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, clips)
+    import card  # noqa: E402
+    import dovi  # noqa: E402
+    nal = dovi.rpu_nal(dovi.metadata(5, (0, 2081, 819), card.MASTERING, 1000, 400, True))
+    if nal[:3] != b'\x7c\x01\x19':
+        sys.exit('dovi.rpu_nal() gives no NAL unit of type 62 with an RPU')
+    open(dst, 'wb').write(nal[2:])
+    print(f'rpu: profile 5, {len(nal) - 2} bytes')
+
+
 def inject(src, rpu_path, dst):
     data = open(src, 'rb').read()
     rpu = open(rpu_path, 'rb').read()
-    if rpu.startswith(b'\x00\x00\x00\x01'):
-        rpu = rpu[4:]
-    elif rpu.startswith(b'\x00\x00\x01'):
-        rpu = rpu[3:]
     if not rpu or rpu[0] != 0x19:
         sys.exit('the RPU does not begin with its prefix 0x19')
     rpu_nal = b'\x7c\x01' + rpu
@@ -122,7 +133,9 @@ def dvvc(src, dst, profile, compatibility):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 5 and sys.argv[1] == 'inject':
+    if len(sys.argv) == 4 and sys.argv[1] == 'rpu':
+        write_rpu(*sys.argv[2:4])
+    elif len(sys.argv) == 5 and sys.argv[1] == 'inject':
         inject(*sys.argv[2:5])
     elif len(sys.argv) == 6 and sys.argv[1] == 'dvvc':
         dvvc(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
