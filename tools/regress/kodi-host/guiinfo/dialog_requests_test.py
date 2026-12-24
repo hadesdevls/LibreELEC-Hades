@@ -24,6 +24,11 @@ fn=between('messaging/ApplicationMessenger.cpp','int CApplicationMessenger::Send
 gui=between('guilib/GUIDialog.cpp','void CGUIDialog::Open_Internal(', 'void CGUIDialog::Open(const std::string')
 opened=between('guilib/GUIDialog.cpp','void CGUIDialog::Open(bool ', 'void CGUIDialog::Render()')
 hdr=between('messaging/ApplicationMessenger.h','int SendMsgAbortable(uint32_t messageId,',');')+');'
+request = between("dialogs/GUIDialogSelect.h", "  struct Request\n", "  void Reset();")
+select = between("dialogs/GUIDialogSelect.cpp", "bool CGUIDialogSelect::ShowSelection(",
+                 "void CGUIDialogSelect::Reset()")
+handler = between("guilib/GUIWindowManager.cpp", "  case TMSG_GUI_DIALOG_SELECT:",
+                  "  case TMSG_GUI_WINDOW_CLOSE:")
 base=r'''
 #include "messaging/ThreadMessage.h"
 #include <cassert>
@@ -73,7 +78,7 @@ struct CThread
 };
 CThread worker;
 CThread* CThread::GetCurrentThread() { return &worker; }
-constexpr int TMSG_GUI_DIALOG_OPEN=1, TMSG_GUI_DIALOG_OK=2;
+constexpr int TMSG_GUI_DIALOG_OPEN=1, TMSG_GUI_DIALOG_OK=2, TMSG_GUI_DIALOG_SELECT=5;
 constexpr int GUI_MSG_WINDOW_INIT=3, ANIM_TYPE_WINDOW_CLOSE=4;
 class CGUIDialog;
 namespace KODI::MESSAGING
@@ -160,6 +165,52 @@ void dispatch(CGUIDialog& d, ThreadMessage& msg)
 {
   @DISPATCH@
 }
+using CFileItemPtr = std::shared_ptr<int>;
+using CVariant = std::string;
+constexpr int WINDOW_DIALOG_SELECT=42;
+
+struct CGUIDialogSelect : CGUIDialog
+{
+  @REQUEST@
+  struct List
+  {
+    std::vector<CFileItemPtr> items;
+    void AddItems(std::vector<CFileItemPtr>&& next) {items=std::move(next);}
+  } list;
+  List* m_vecList{&list};
+  std::string title;
+  std::vector<int> selected;
+  bool m_handlingRequest{false}, multiple{false}, details{false}, confirmed{false};
+  int timeout{};
+  void Reset() {list.items.clear();selected.clear();title.clear();timeout=0;confirmed=false;}
+  bool IsDialogRunning() const {return m_active;}
+  void SetMultiSelection(bool value) {multiple=value;}
+  void SetHeading(const CVariant& value) {title=value;}
+  void SetAutoClose(int ms) {timeout=ms;}
+  void SetUseDetails(bool value) {details=value;}
+  void SetSelected(const std::vector<int>& value) {selected=value;}
+  bool IsConfirmed() const {return confirmed;}
+  const std::vector<int>& GetSelectedItems() const {return selected;}
+};
+@SELECT@
+
+struct SelectionQueue
+{
+  CGUIDialogSelect dialog;
+  bool Initialized() const {return true;}
+  template<class T> T* GetWindow(int id) {assert(id==WINDOW_DIALOG_SELECT);return &dialog;}
+
+  void deliver(ThreadMessage* pMsg)
+  {
+    switch (pMsg->dwMessage)
+    {
+@HANDLER@
+    default: assert(false);
+    }
+    app.cleanup(*pMsg);
+  }
+};
+
 int main()
 {
   int failures=0;
@@ -298,6 +349,74 @@ int main()
     check(wait(x)==1&&stayed&&initializations==1&&loops==2&&!d.m_active,
           "the canceled second opening leaves the first one alone");
   }
+  // The outer request owns the choice until the GUI has captured its result.
+  // Stop either sender at a controlled point in the nested event loop.
+  SelectionQueue queue;
+  auto& choice=queue.dialog;
+  using Request=CGUIDialogSelect::Request;
+  auto make=[](bool multi) {
+    auto request=std::make_shared<Request>();
+    request->heading=multi?"First":"Second";
+    request->multiple=request->useDetails=multi;
+    request->items.push_back(std::make_shared<int>(multi?10:20));
+    request->autoClose=multi?0:500;
+    if (multi) request->items.push_back(std::make_shared<int>(11));
+    request->selected={0};
+    return request;
+  };
+  auto send=[&](std::shared_ptr<Request> request,CEvent& stop) {
+    return std::async(std::launch::async,[request=std::move(request),&stop] {
+      return app.SendMsgAbortable(TMSG_GUI_DIALOG_SELECT,-1,-1,request,stop);
+    });
+  };
+  for(int stage=0;stage<5;++stage)
+  {
+    initializations=loops=0;
+    CEvent first,second;
+    auto outer=make(true);
+    auto x=send(outer,first);
+    auto a=app.next();
+    assert(app.claim(*a));
+    if(stage==4)
+    {
+      first.Set();
+      check(wait(x)==-1,"stop a selection before initialization");
+      queue.deliver(a.get());
+      check(initializations==0&&!choice.m_active,"no dialog for an abandoned request");
+      continue;
+    }
+    loop=[&]{
+      if(loops!=1)return;
+      if(stage==3)
+      {
+        first.Set();
+        check(wait(x)==-1,"stop a selection in its modal loop");
+        return;
+      }
+      if(stage==2)choice.Close(true);
+      auto y=send(make(false),second);
+      auto b=app.next();
+      assert(app.claim(*b));
+      if(stage==1)
+      {
+        second.Set();
+        check(wait(y)==-1,"stop the nested sender");
+      }
+      queue.deliver(b.get());
+      if(stage!=1)check(wait(y)==0,"busy selector declines the second request");
+      check(choice.title=="First"&&choice.multiple&&choice.details&&choice.timeout==0&&
+            choice.list.items.size()==2&&*choice.list.items[1]==11&&
+            choice.selected==std::vector<int>{0},"retain the choices of the first request");
+      choice.confirmed=true;
+      choice.selected={1};
+      choice.Close(true);
+    };
+    queue.deliver(a.get());
+    if(stage<3)check(wait(x)==1&&outer->selected==std::vector<int>{1},"own answer");
+    check(!choice.m_active&&!choice.m_handlingRequest&&initializations==1&&loops<=2,
+          "leave the selector reusable");
+  }
+  loop=nullptr;
   std::cout<<"FAILURES "<<failures<<std::endl;
   return failures!=0;
 }
@@ -309,8 +428,47 @@ if 'DialogAbandoned()' in (tree/'messaging/ThreadMessage.h').read_text():
     base=base.replace('void Open_Internal(bool,const std::string&);','void Open_Internal(bool,const std::string&,const std::atomic<bool>*);').replace('void Open(bool,const std::string& = "");','void Open(bool,const std::string& = "",const std::atomic<bool>* = nullptr);')
     dispatch='assert(msg.lpVoid==&d); d.Open(msg.param2,msg.strParam,msg.DialogAbandoned());'
     assert '->Open(pMsg->param2, pMsg->strParam, pMsg->DialogAbandoned())' in (tree/'guilib/GUIWindowManager.cpp').read_text()
-for name,code in dict(HEAD=hdr,FN=fn,GUI=gui,OPENED=opened,MEMBER=member,DISPATCH=dispatch).items():
+for name,code in dict(REQUEST=request,SELECT=select,HANDLER=handler,HEAD=hdr,FN=fn,GUI=gui,OPENED=opened,MEMBER=member,DISPATCH=dispatch).items():
     base=base.replace('@'+name+'@',code)
+
+# Check the full sequence. A successful exit alone does not show that the
+# nested callers ran or that both cancellations released their waiters.
+expected = [
+    "main thread sends directly",
+    "stop between precheck and enqueue",
+    "normal reply",
+    "last owner released",
+    "stop before dispatch",
+    "last owner released",
+    "thread stop after claim",
+    "last owner released",
+    "server stop after claim",
+    "last owner released",
+    "move and copy retain payload",
+    "last owner released",
+    "dialog stopped before claim",
+    "stop between claim and window init",
+    "stop with dialog running",
+    "fresh dialog on same window",
+    "no enqueue for a stopped service",
+    "queue cleanup wakes the sender",
+    "the canceled second opening leaves the first one alone",
+]
+for nested in ("busy selector declines the second request", "stop the nested sender",
+               "busy selector declines the second request"):
+    expected.extend([nested, "retain the choices of the first request", "own answer",
+                     "leave the selector reusable"])
+expected.extend(["stop a selection in its modal loop", "leave the selector reusable",
+                 "stop a selection before initialization", "no dialog for an abandoned request"])
+
+
+def verify(output):
+    required = ["PASS " + name for name in expected] + ["FAILURES 0"]
+    if output.splitlines() != required:
+        raise ValueError("incomplete or unexpected dialog results")
+    print(f"PASS {len(expected)} dialog checks including overlapping selections")
+
+
 with tempfile.TemporaryDirectory() as work:
     source = Path(work) / "dialogs.cpp"
     out = Path(work) / "dialogs"
@@ -318,4 +476,7 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run(["g++", "-std=c++20", "-O1", "-fno-omit-frame-pointer",
                     "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
                     "-I", tree, source, "-o", out], check=True)
-    subprocess.run([out], check=True, timeout=15)
+    result = subprocess.run([out], stdout=subprocess.PIPE, text=True, timeout=15)
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    verify(result.stdout)

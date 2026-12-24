@@ -430,7 +430,9 @@
 #             that truncates and by one that rounds); and in the source (output/linkdither_src.py) where the window
 #             system decides it, from which facts, where the renderer takes it, which pass dithers, the quantiser in
 #             every dither of the renderer and in both shaders; with their mutants
-#   guiinfo   (2.0) the infos read on other threads (an add-on, JSON-RPC, a job) with the frame move guard held
+#   guiinfo   dialog cancellation, overlapping requests and the selection returned to each caller
+#             (guiinfo/dialog_requests_test.py)
+#             (2.0) the infos read on other threads (an add-on, JSON-RPC, a job) with the frame move guard held
 #             where they read the windows, the controls, the focused item or the display, in the source
 #             (guiinfo/guiinfo_src.py: every info of the controls provider in IsWindowsInfo() and its three
 #             functions held from their start; every read of the interface in the other providers and in
@@ -3380,9 +3382,16 @@ STAGES="$STAGES linkdither"
 
 # (2.0) the infos read on other threads with the frame move guard held, in the source (guiinfo/guiinfo_src.py)
 stage_guiinfo() {
+  local tree result log=$RG_W/logs/dialog-requests.log
   check guiinfo_src
   mutants guiinfo_src
   mutants_clean
+
+  tree=$(kodi) || rg_fail "Kodi source for the selection dialog"
+  rg_log "$log" $RG_PY "$H/guiinfo/dialog_requests_test.py" "$tree"
+  result=$(rg_pass "$log" '^PASS 35 dialog checks including overlapping selections$' '^FAIL( |URES [1-9])')
+  rg_item dialog-requests "$(rg_say "$result")" "$(rg_rest "$result")"
+  [ "$(rg_say "$result")" = PASSED ]
 }
 STAGES="$STAGES guiinfo"
 
