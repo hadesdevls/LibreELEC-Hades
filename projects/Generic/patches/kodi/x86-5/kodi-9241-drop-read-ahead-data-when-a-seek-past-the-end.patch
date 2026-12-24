@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larena1 <larena1@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 17:15:44 +0100
+Subject: [PATCH] VideoPlayer: drop read-ahead data when a seek past the end
+ forces eof
+
+Since a seek past the end is skipped instead of attempted, the input is
+closed while the byte context is still positioned where playback was.
+The data it had read ahead is still demuxed and played before the
+closed input is reached, so the seek appears to be ignored and playback
+ends some time later with time left on the clock. On a low bitrate tail
+such as end credits that was more than 20 seconds.
+
+Discard the buffered data, in the byte context and in the demuxer's
+packet queue, when closing the input. The packet queue matters when the
+seek comes right after opening, while it still holds the packets read
+for probing. Inputs that ffmpeg reads itself are not stopped by closing
+the input and are left as they were.
+
+(cherry picked from commit a298d3bf17589cc5b11b2947ffd9ac74dd5232a3)
+---
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 3b3ceb07078ea8375c8eada65502a5121711979e..bf1b02d8fd99e0cb72988c73e9cb0902e0434472 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -3507,7 +3507,15 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
+         // force eof
+         // files of realtime streams may grow
+         if (!m_pInput->IsRealtime())
++        {
+           m_pInput->Close();
++          // drop what was read ahead from the input, or it is still played out
++          if (m_ioContext)
++          {
++            avio_flush(m_ioContext);
++            avformat_flush(m_pFormatContext);
++          }
++        }
+         else
+           ret = 0;
+       }
