@@ -35,7 +35,7 @@ A Bluetooth device keeps one key for each computer that it is paired with, and i
    3. Start LibreELEC Hades, log in with SSH, run `systemctl stop bluetooth`, and edit `/storage/.cache/bluetooth/<adapter address>/<device address>/info` (the addresses with colons, in capitals). In its section `[LongTermKey]`: `Key=` the 16 bytes of `LTK` as hex digits, in the same order, in capitals and without commas; `EncSize=` the value of `KeyLength` in decimal; `EDiv=` the value of `EDIV` in decimal; `Rand=` the value of `ERand` in decimal. Leave `Authenticated=` as it is. Then run `systemctl start bluetooth`.
    4. Delete `C:\hades-bt-keys.reg`: with those keys and the address of the device, someone else could pose as that device to your PC.
 
-   This has not been tried on a PC of the project. Sources differ on the order of the bytes of `IRK` (some say that Windows keeps it reversed); a device with a public or a static address does not need it. If the device still disconnects with `org.bluez.Reason.Authentication`, pair it again in LibreELEC Hades: it then works there, and has to be paired again in Windows.
+   Sources differ on the order of the bytes of `IRK` (some say that Windows keeps it reversed); a device with a public or a static address does not need it. If the device still disconnects with `org.bluez.Reason.Authentication`, pair it again in LibreELEC Hades: it then works there, and has to be paired again in Windows.
 
 ## Intel controllers after a restart from Windows
 
@@ -53,7 +53,7 @@ and restart; `/sys/module/btusb/parameters/enable_autosuspend` then shows `N`. D
 
 ## Codecs
 
-Since 2.0, headphones and speakers that take aptX, aptX HD or LDAC get their sound in that codec instead of SBC. When a device connects, the sound server offers LDAC (high, standard, then mobile quality), aptX HD, aptX and SBC, in that order, and the first one that the device takes is used; the codec last used with a device is tried first the next time. LDAC is for sending only. Not tried with real headphones yet: the encoders were checked on the host and the sound server in a virtual machine.
+Since 2.0, headphones and speakers that take aptX, aptX HD or LDAC get their sound in that codec instead of SBC. When a device connects, the sound server offers LDAC (high, standard, then mobile quality), aptX HD, aptX and SBC, in that order, and the first one that the device takes is used; the codec last used with a device is tried first the next time. LDAC is for sending only.
 
 To see the codecs of a device and change the one in use, over SSH, while it is connected:
 
