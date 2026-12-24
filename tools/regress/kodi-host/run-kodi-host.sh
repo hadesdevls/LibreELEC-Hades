@@ -4839,7 +4839,7 @@ STAGES="$STAGES upnp"
 # is only of a link, and a pass that is lost when a server comes while another one is resolved
 eval "build_before_smbservers() $(declare -f build | tail -n +2)"
 build() {
-  local F=$2/xbmc/platform/posix/filesystem GT
+  local F=$2/xbmc/platform/posix/filesystem GT=${GT:-} # (the one of the stage goes on to the builds before)
   case $1 in
     smbservers) mkdir -p "$3" && { GT=$(gtest) && $CXX ${WERR:-} $SAN -pthread -I "$GT" -I "$2/xbmc" "$F/SMBWSDiscoveryUtils.cpp" \
                     "$F/SMBZeroconfServers.cpp" "$F/test/TestSMBWSDiscoveryUtils.cpp" "$F/test/TestSMBZeroconfServers.cpp" \
@@ -4863,7 +4863,7 @@ STAGES="$STAGES smbservers"
 # ---- (2.1) the moving photos of a phone
 eval "build_before_photos() $(declare -f build | tail -n +2)"
 build() {
-  local GT
+  local GT=${GT:-} # (the one of the stage goes on to the builds before)
   case $1 in
     photos) mkdir -p "$3" && { GT=$(gtest) && bash "$H/photos/photos_build.sh" "$2" "$3" "$GT" "$RG_SHARED/gtest" $CXX ${WERR:-} $SAN; } \
                 > "$3/build.log" 2>&1 < /dev/null ;;
@@ -4886,7 +4886,7 @@ STAGES="$STAGES photos"
 # ---- (2.1) the extras of a Blu-ray
 eval "build_before_discextras() $(declare -f build | tail -n +2)"
 build() {
-  local GT
+  local GT=${GT:-} # (the one of the stage goes on to the builds before)
   case $1 in
     discextras) mkdir -p "$3" && { GT=$(gtest) && bash "$H/disc/extras_build.sh" "$2" "$3" "$GT" "$RG_SHARED/gtest" $CXX ${WERR:-} $SAN; } \
                     > "$3/build.log" 2>&1 < /dev/null ;;
