@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:20:20 +0000
+Subject: [PATCH] [AE] Retire local PCM choices before a profile switch
+
+A user can return to the same account while a filter file is being
+read. Retire the active choice and advance its login generation before
+the switch so a late result cannot follow the user back in. Cover the
+login screen even when the master profile is already loaded.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |  1 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  7 +++++
+ .../Engines/ActiveAE/ActiveAEPcmMix.cpp       | 28 +++++++++++++++----
+ .../Engines/ActiveAE/ActiveAEPcmMix.h         |  5 ++++
+ xbmc/cores/AudioEngine/Utils/AEPeqProfile.h   | 16 +++++++++++
+ xbmc/profiles/ProfileManager.cpp              |  5 ++++
+ 6 files changed, 57 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqProfile.h
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index d98fe345aac3539a08ab37753f8de347979d6874..008de52d4660cd89fbaf33b436d3a33dba2b5a8f 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -62,6 +62,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AEPeqDesign.h
+             Utils/AEPeqImport.h
+             Utils/AEPeqProcessor.h
++            Utils/AEPeqProfile.h
+             Utils/AEPeqText.h
+             Utils/AERingBuffer.h
+             Utils/AEStreamData.h
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index f85b359f2e239e1e5707861a272a0351b1d2e495..03d4e64e69305e1da461f56e7593563d37566b60 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -22,6 +22,7 @@
+ #include "cores/AudioEngine/Encoders/AEEncoderFFmpeg.h"
+ #include "cores/AudioEngine/Interfaces/IAudioCallback.h"
+ #include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
++#include "cores/AudioEngine/Utils/AEPeqProfile.h"
+ #include "cores/AudioEngine/Utils/AEPcmChannels.h"
+ #include "cores/AudioEngine/Utils/AEStreamData.h"
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+@@ -50,6 +51,12 @@ using namespace ActiveAE;
+ 
+ using namespace std::chrono_literals;
+ 
++void AE::PEQ::LeaveProfile()
++{
++  if (auto* engine = dynamic_cast<CActiveAE*>(CServiceBroker::GetActiveAE()))
++    engine->PcmControl().LeaveProfile();
++}
++
+ namespace
+ {
+ constexpr float MAX_CACHE_LEVEL = 0.4f; // total cache time of stream in seconds;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+index 71ad210f433d835f113b82bd398cb249412319f2..c945be8e5b86a82c5571673c560aefb254aa1741 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+@@ -208,6 +208,16 @@ void CPcmControl::RevokeLocked()
+   m_allowed.reset();
+ }
+ 
++void CPcmControl::LeaveProfile()
++{
++  // A pending worker does not own this lock. Reject its result even if
++  // the same user logs back in before the owner processes the callback.
++  std::lock_guard lock(m_lock);
++  RevokeLocked();
++  if (m_session)
++    ++m_session;
++}
++
+ void CPcmControl::Withdraw()
+ {
+   std::lock_guard lock(m_lock);
+@@ -245,18 +255,22 @@ std::optional<AE::PEQ::Output> CPcmControl::Bind(int account)
+ {
+   auto opening = m_sink.PcmOpening();
+   std::shared_ptr<const Route> route;
++  uint64_t session;
+   {
+     std::lock_guard lock(m_lock);
+     route = m_route;
++    session = m_session;
+   }
+-  if (account < 0 || !route || !opening || opening->sampleRate != route->device.m_sampleRate ||
++  if (account < 0 || !session || !route || !opening ||
++      opening->sampleRate != route->device.m_sampleRate ||
+       opening->channels != route->device.m_channelLayout ||
+       !m_sink.MatchesPcmOpening(opening->generation))
+   {
+     Unbind();
+     return {};
+   }
+-  if (route == m_bound && m_output && m_output->opening == opening->generation &&
++  if (session == m_boundSession && route == m_bound && m_output &&
++      m_output->opening == opening->generation &&
+       m_output->account == account)
+     return m_output;
+ 
+@@ -274,6 +288,7 @@ std::optional<AE::PEQ::Output> CPcmControl::Bind(int account)
+   m_choice.Bind(target);
+   m_output = std::move(target);
+   m_bound = std::move(route);
++  m_boundSession = session;
+   if (!Matches(account))
+     Unbind();
+   return m_output;
+@@ -295,7 +310,8 @@ bool CPcmControl::Matches(int account) const
+   if (!m_output || account != m_output->account)
+     return false;
+   std::lock_guard lock(m_lock);
+-  return m_bound && m_route == m_bound && m_sink.MatchesPcmOpening(m_output->opening);
++  return m_bound && m_session == m_boundSession &&
++         m_route == m_bound && m_sink.MatchesPcmOpening(m_output->opening);
+ }
+ 
+ CPcmControl::Ticket CPcmControl::Begin(int account, const AE::PEQ::Limits& limits)
+@@ -323,7 +339,8 @@ bool CPcmControl::Queue(const Selection& next)
+       return false;
+   }
+   std::lock_guard lock(m_lock);
+-  if (m_bound != m_route || !m_sink.MatchesPcmOpening(m_output->opening))
++  if (m_session != m_boundSession || m_bound != m_route ||
++      !m_sink.MatchesPcmOpening(m_output->opening))
+     return false;
+   RevokeLocked();
+   if (ready)
+@@ -366,7 +383,8 @@ CPcmControl::Selection::View CPcmControl::Selected(int account)
+   if (!Matches(account))
+     return {};
+   std::lock_guard lock(m_lock);
+-  if (m_route != m_bound || !m_allowed || !m_allowed->load(std::memory_order_acquire))
++  if (m_session != m_boundSession || m_route != m_bound || !m_allowed ||
++      !m_allowed->load(std::memory_order_acquire) || !m_sink.MatchesPcmOpening(m_output->opening))
+     return {};
+   return m_choice.Current();
+ }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+index f044c23b17a7fc04f6887a298f944c15cc120259..bb7487bfedc2b77d6aec4efb54d68e18ab9719b3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+@@ -77,6 +77,9 @@ public:
+                AEQuality quality,
+                unsigned int durationMs);
+   void Withdraw();
++  // Invalidate the outgoing user even when opening the login screen leaves
++  // the same audio engine, device and master profile in place.
++  void LeaveProfile();
+   bool Pending() const { return m_pending.load(std::memory_order_acquire); }
+   void Transfer(std::unique_ptr<CPcmMix>& active);
+ 
+@@ -97,9 +100,11 @@ private:
+   Selection m_choice;
+   std::optional<AE::PEQ::Output> m_output;
+   std::shared_ptr<const Route> m_bound;
++  uint64_t m_boundSession{};
+   // Shared. No allocation or waiting on the mixing path.
+   mutable std::mutex m_lock;
+   std::shared_ptr<const Route> m_route;
++  uint64_t m_session{1};
+   std::shared_ptr<std::atomic<bool>> m_allowed;
+   std::unique_ptr<CPcmMix> m_exchange;
+   std::atomic<bool> m_pending{false};
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProfile.h b/xbmc/cores/AudioEngine/Utils/AEPeqProfile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..881cd694326755406197fc3045ed0ec3ea89be6b
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProfile.h
+@@ -0,0 +1,16 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace AE::PEQ
++{
++// Called before retiring a local profile. A failed login does not restore
++// permission to process samples or accept a pending import for that user.
++void LeaveProfile();
++} // namespace AE::PEQ
+diff --git a/xbmc/profiles/ProfileManager.cpp b/xbmc/profiles/ProfileManager.cpp
+index 268a49d3ce30e14fcc43a812707c6ff6dec5c981..efec64d1c17b2176ff2b96971045b898be503957 100644
+--- a/xbmc/profiles/ProfileManager.cpp
++++ b/xbmc/profiles/ProfileManager.cpp
+@@ -24,6 +24,7 @@
+ #include "application/Application.h" //! @todo Remove me
+ #include "application/ApplicationPowerHandling.h"
+ #include "application/ApplicationSkinHandling.h"
++#include "cores/AudioEngine/Utils/AEPeqProfile.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "events/EventLog.h"
+ #include "events/EventLogManager.h"
+@@ -280,6 +281,7 @@ bool CProfileManager::Save() const
+ 
+ void CProfileManager::Clear()
+ {
++  AE::PEQ::LeaveProfile();
+   std::unique_lock lock(m_critical);
+   m_usingLoginScreen = false;
+   m_profileLoadedForLogin = false;
+@@ -345,6 +347,7 @@ bool CProfileManager::LoadProfileInternal(unsigned int index)
+   {
+     CSingleExit release(m_critical);
+     auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++    AE::PEQ::LeaveProfile();
+     windows.BeginProfileSwitch();
+     windows.ResetProfileHistory();
+     PrepareLoadProfile(index);
+@@ -644,6 +647,7 @@ void CProfileManager::LogOff()
+ 
+   CNetworkBase &networkManager = CServiceBroker::GetNetwork();
+ 
++  AE::PEQ::LeaveProfile();
+   g_application.StopPlaying();
+ 
+   if (CMusicLibraryQueue::GetInstance().IsScanningLibrary())
+@@ -882,6 +886,7 @@ bool CProfileManager::LoadLoginProfile()
+   else if (m_profileDataReady &&
+            !g_application.GetComponent<CApplicationSkinHandling>()->ProfileLoadFailed())
+   {
++    AE::PEQ::LeaveProfile();
+     if (m_pendingWindow)
+       m_pendingWindow->loginOnly = true;
+     else
