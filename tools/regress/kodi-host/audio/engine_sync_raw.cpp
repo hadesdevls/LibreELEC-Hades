@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <optional>
 
 namespace
 {
@@ -287,6 +288,11 @@ struct SyncRaw : EngineTest
         printf("  log: %s\n", line.c_str());
   }
 
+  // "Keep audio device alive" for these minutes, 0: "Off"
+  void RapidPauses(const RawFormat& f, int keepAlive);
+  void Stepped(const RawFormat& f, int frames);
+  void RapidSeeks(const RawFormat& f, int keepAlive);
+
   const RawFormat* m_f = nullptr;
   StepClock m_clock;
   uint32_t m_next = 0;
@@ -367,3 +373,202 @@ TEST_F(SyncRaw, EAc3StartAheadLands)
 {
   StartOf(*this, EAC3, 77);
 }
+
+// Pauses and resumes one right after the other (RAPID_PAUSES): no packet is left out or plays twice, and after
+// the last resume the sound is where the video is
+void SyncRaw::RapidPauses(const RawFormat& f, int keepAlive)
+{
+  CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE, keepAlive);
+  Make(f);
+  Start(10000);
+  Feed(1500);
+  const int opens = Device::Get().opens;
+  const double from = NowMs();
+  double tResume = 0;
+  for (const auto& [play, pause] : RAPID_PAUSES)
+  {
+    if (play)
+      Feed(play);
+    m_clock.Run(false);
+    m_stream->Pause();
+    std::this_thread::sleep_for(std::chrono::milliseconds(pause));
+    tResume = NowMs();
+    m_clock.Run(true);
+    m_stream->Resume();
+  }
+  Feed(2000);
+  std::this_thread::sleep_for(100ms);
+  uint32_t lost = 0, again = 0;
+  double first = -1, firstError = 0, worst = 0;
+  std::optional<uint32_t> last;
+  for (const PlayedPacket& h : PlayedPackets())
+  {
+    if (last && h.at >= from)
+    {
+      lost += h.n > *last + 1 ? h.n - *last - 1 : 0;
+      again += h.n <= *last;
+    }
+    last = h.n;
+    if (h.at < tResume)
+      continue;
+    const double error = m_ptsOf[h.n] - m_clock.At(h.at);
+    if (first < 0)
+      first = h.at, firstError = error;
+    if (h.at >= tResume + 700)
+      worst = std::max(worst, std::fabs(error));
+  }
+  // what the sink said that its resumes came late (OutputResumeGap(), in whole ms): the picture had moved on
+  // further than what the device had to play before the first packet kept
+  double late = 0, latest = 0;
+  {
+    std::lock_guard<std::mutex> l(TestLogLock());
+    for (auto& [level, line] : TestLog())
+    {
+      double gap = 0, ahead = 0, since = 0, device = 0;
+      const size_t a = line.find("the passthrough stream resumes after a pause of ");
+      if (a == std::string::npos ||
+          sscanf(line.c_str() + a, "the passthrough stream resumes after a pause of %lf ms (the sound played with the "
+                                   "picture stopped less what the picture moved, %lf ms; %lf ms since; the device holds "
+                                   "%lf ms", &gap, &ahead, &since, &device) != 4)
+        continue;
+      const double ms = gap > 0 ? 0.0 : std::max(0.0, since + device - ahead);
+      late += ms, latest = std::max(latest, ms);
+    }
+  }
+  printf("RAWRAPID %s, kept alive %d: %zu pauses, %u packets left out, %u again; after the last resume the first "
+         "packet plays %.1f ms later, %+.2f ms against the video; from 700 ms on %.2f ms off at most; the sink said it "
+         "resumed %.0f ms late in all; the output opened %d times\n",
+         f.name, keepAlive, RAPID_PAUSES.size(), lost, again, first - tResume, firstError, worst, late,
+         Device::Get().opens - opens);
+  if (getenv("PP_TOLD"))
+  {
+    std::lock_guard<std::mutex> l(TestLogLock());
+    for (auto& [level, line] : TestLog())
+      printf("  log: %s\n", line.c_str());
+  }
+  ASSERT_GE(first, 0) << "no sound after the last resume";
+  EXPECT_EQ(0u, lost);
+  EXPECT_EQ(0u, again);
+  EXPECT_LE(latest, REACTION_MAX_MS) << "a resume reached the sink late";
+  EXPECT_LE(worst, 2.0 + late) << "the sound against the video";
+  EXPECT_EQ(opens, Device::Get().opens);
+}
+// Paused, the picture moved on a frame at a time (CVideoPlayer, PLAYER_FRAME_ADVANCE), and resumed: the sound goes
+// on where the picture is by then, from its first packet
+void SyncRaw::Stepped(const RawFormat& f, int frames)
+{
+  Make(f);
+  Start(10000);
+  Feed(1500);
+  m_clock.Run(false);
+  m_stream->Pause();
+  std::this_thread::sleep_for(300ms);
+  for (int i = 0; i < frames; ++i)
+  {
+    m_clock.Set(m_clock.GetClock() + 1001.0 / 24, false);
+    std::this_thread::sleep_for(20ms);
+  }
+  const double tResume = NowMs();
+  m_clock.Run(true);
+  m_stream->Resume();
+  Feed(2000);
+  std::this_thread::sleep_for(100ms);
+  double first = -1, firstError = 0, worst = 0;
+  uint32_t holes = 0, last = 0;
+  for (const PlayedPacket& h : PlayedPackets())
+  {
+    if (h.at < tResume)
+      continue;
+    const double error = m_ptsOf[h.n] - m_clock.At(h.at);
+    if (first < 0)
+      first = h.at, firstError = error;
+    else
+      holes += h.n != last + 1;
+    last = h.n;
+    worst = std::max(worst, std::fabs(error));
+  }
+  printf("RAWSTEP %s, %d frames: the first packet plays %.1f ms after the resume, %+.2f ms against the video, %.2f ms at "
+         "most; packets left out at %u places after it\n",
+         f.name, frames, first - tResume, firstError, worst, holes);
+  if (getenv("PP_TOLD"))
+  {
+    std::lock_guard<std::mutex> l(TestLogLock());
+    for (auto& [level, line] : TestLog())
+      printf("  log: %s\n", line.c_str());
+  }
+  ASSERT_GE(first, 0) << "no sound after the resume";
+  EXPECT_EQ(0u, holes);
+  EXPECT_LE(worst, LANDED_MS);
+}
+// Short seeks one right after the other (RAPID_SEEKS): nothing of an old place plays after the seek away from it,
+// and each place that lasts is heard from its first packet that is not late, where the video is
+void SyncRaw::RapidSeeks(const RawFormat& f, int keepAlive)
+{
+  CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE, keepAlive);
+  Make(f);
+  Start(10000);
+  Feed(1000);
+  const int opens = Device::Get().opens;
+  double pts = 20000;
+  for (const int ms : RAPID_SEEKS)
+  {
+    if (ms == 0)
+    {
+      m_places.back().leftAt = std::min(m_places.back().leftAt, NowMs());
+      m_clock.Run(false);
+      m_stream->Flush();
+      m_stream->Pause();
+      continue;
+    }
+    const double left = m_places.back().leftAt;
+    Seek(pts += 10000, 5);
+    m_places[m_places.size() - 2].leftAt = std::min(left, m_places[m_places.size() - 2].leftAt);
+    Feed(ms);
+  }
+  Feed(2000);
+  std::this_thread::sleep_for(100ms);
+  double oldAfter = 0;
+  for (const PlayedPacket& h : PlayedPackets())
+    for (size_t k = 0; k + 1 < m_places.size(); ++k)
+      if (h.n >= m_places[k].first && h.n < m_places[k + 1].first && h.at > m_places[k].leftAt + REACTION_MAX_MS)
+        oldAfter += f.ms;
+  const auto ls = Landings(300);
+  const Landing& l = ls.back();
+  printf("RAWRAPID %s, kept alive %d: %zu seeks, of an old place after a seek %.1f ms; the last place: first heard "
+         "packet %u, %+.2f ms against the video, then %zu packets %.2f ms off at most; the output opened %d times\n",
+         f.name, keepAlive, ls.size() - 1, oldAfter, l.firstHeard, l.firstError, l.landed, l.worst,
+         Device::Get().opens - opens);
+  if (getenv("PP_TOLD"))
+    Report(ls);
+  EXPECT_EQ(0.0, oldAfter);
+  EXPECT_GE(l.landed, 40u);
+  EXPECT_LE(l.worst, LANDED_MS);
+  EXPECT_EQ(0u, l.firstHeard);
+  EXPECT_EQ(opens, Device::Get().opens);
+}
+namespace
+{
+const RawFormat AC3{"AC-3", CAEStreamInfo::STREAM_TYPE_AC3, 2, 2560, 32};
+const RawFormat DTS{"DTS", CAEStreamInfo::STREAM_TYPE_DTS_512, 2, 2012, 512 / 48.0};
+} // namespace
+TEST_F(SyncRaw, RapidPausesTrueHD) { RapidPauses(TRUEHD, 1); }
+TEST_F(SyncRaw, RapidPausesEAc3) { RapidPauses(EAC3, 1); }
+TEST_F(SyncRaw, RapidPausesAc3) { RapidPauses(AC3, 1); }
+TEST_F(SyncRaw, RapidPausesDts) { RapidPauses(DTS, 1); }
+TEST_F(SyncRaw, RapidPausesNotKeptAliveTrueHD) { RapidPauses(TRUEHD, 0); }
+TEST_F(SyncRaw, RapidPausesNotKeptAliveEAc3) { RapidPauses(EAC3, 0); }
+TEST_F(SyncRaw, RapidPausesNotKeptAliveAc3) { RapidPauses(AC3, 0); }
+TEST_F(SyncRaw, RapidPausesNotKeptAliveDts) { RapidPauses(DTS, 0); }
+TEST_F(SyncRaw, SteppedTwoFramesTrueHD) { Stepped(TRUEHD, 2); }
+TEST_F(SyncRaw, SteppedTwelveFramesTrueHD) { Stepped(TRUEHD, 12); }
+// (1.25 s: past all that is kept, 0.2 to 0.4 s, and all that the stream has queued)
+TEST_F(SyncRaw, SteppedThirtyFramesTrueHD) { Stepped(TRUEHD, 30); }
+TEST_F(SyncRaw, SteppedThirtyFramesEAc3) { Stepped(EAC3, 30); }
+TEST_F(SyncRaw, SteppedTwelveFramesEAc3) { Stepped(EAC3, 12); }
+TEST_F(SyncRaw, SteppedTwelveFramesAc3) { Stepped(AC3, 12); }
+TEST_F(SyncRaw, SteppedTwelveFramesDts) { Stepped(DTS, 12); }
+TEST_F(SyncRaw, RapidSeeksTrueHD) { RapidSeeks(TRUEHD, 1); }
+TEST_F(SyncRaw, RapidSeeksEAc3) { RapidSeeks(EAC3, 1); }
+TEST_F(SyncRaw, RapidSeeksAc3) { RapidSeeks(AC3, 1); }
+TEST_F(SyncRaw, RapidSeeksDts) { RapidSeeks(DTS, 1); }
+TEST_F(SyncRaw, RapidSeeksNotKeptAliveEAc3) { RapidSeeks(EAC3, 0); }

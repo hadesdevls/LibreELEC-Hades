@@ -21,11 +21,9 @@
 namespace
 {
 constexpr double SCALE = 524288.0;
-// what the device keeps at a pause where it gives back (PcmPause.h, HOLD_KEEP_MS), the longest the
-// pause or the resume may take to reach the output (the host loaded: scheduling), and so what may
+// what the device keeps at a pause where it gives back (PcmPause.h, HOLD_KEEP_MS), and so what may
 // play with the picture stopped at most
 constexpr double KEEP_MS = 5.0;
-constexpr double REACTION_MAX_MS = 20.0;
 constexpr double HEARD_MAX_MS = KEEP_MS + 1.0 + REACTION_MAX_MS;
 
 // a clock with its history: what it said at any time of the run
@@ -207,7 +205,8 @@ private:
           {
             errortime = info.errortime;
             m_told.push_back({NowMs(), info.error, static_cast<int>(info.state)});
-            if (std::fabs(info.error) > 50)
+            // (CAudioSinkAE::AddPackets(): what is not in sync yet has no error)
+            if (info.state == CAESyncInfo::SYNC_INSYNC && std::fabs(info.error) > 50)
             {
               m_clock.Move(info.error);
               m_moves.emplace_back(NowMs(), info.error);
@@ -375,6 +374,30 @@ struct EngineFigures : ActiveAE::CActiveAE
   static ActiveAE::CEngineStats& Of(ActiveAE::CActiveAE& ae) { return ae.*(&EngineFigures::m_stats); }
 };
 
+// what the sink said of each resume (CActiveAESink::OutputResumeGapPcm()): how late, ms, it put the
+// first frame kept, the silence that it could not take back
+std::vector<double> SaidLate()
+{
+  std::vector<double> resumes;
+  std::lock_guard<std::mutex> l(TestLogLock());
+  for (auto& [level, line] : TestLog())
+  {
+    const size_t a = line.find("the PCM stream resumes after ");
+    if (a == std::string::npos || line.find("ms of silence") == std::string::npos)
+      continue;
+    double gap = 0, ahead = 0, since = 0, device = 0, took = 0;
+    if (sscanf(line.c_str() + a,
+               "the PCM stream resumes after %lf ms of silence (what played with the picture "
+               "stopped less what the picture moved, %lf ms; %lf ms since; the device held %lf "
+               "ms, %lf ms",
+               &gap, &ahead, &since, &device, &took) == 5)
+      resumes.push_back(gap > 0 ? 0.0 : std::max(0.0, device - took - (ahead - since)));
+  }
+  return resumes;
+}
+// where a place may play against the picture once it is found, ms
+constexpr double START_MS = 5.0;
+
 struct PausePcm : EngineTest
 {
   void Fresh(const Case& c)
@@ -430,6 +453,9 @@ struct PausePcm : EngineTest
   }
   // a seek while paused, the sink's first write after the flush that late (ms)
   void Seeks(const Case& c, double sinkLateMs = 0);
+  void RapidPauses(const Case& c);
+  void Stepped(const Case& c, int frames, double within = START_MS);
+  void RapidSeeks(const Case& c);
   // pauses of these lengths (ms), each after `between` ms of sound; every one checked
   void Pauses(const Case& c, const std::vector<int>& pauses, int between = 1500)
   {
@@ -466,25 +492,7 @@ struct PausePcm : EngineTest
       // 0.3 of a frame; a frame lost or played twice moves it by a whole one)
       const double step = static_cast<double>(c.rate) / outRate;
       const double tolerance = outRate == c.rate && !c.syncResample ? 0.001 : step / 2;
-      // what the sink said of each resume (CActiveAESink::OutputResumeGapPcm()): how late it put the
-      // first frame kept, the silence that it could not take back
-      std::vector<double> resumes;
-      {
-        std::lock_guard<std::mutex> l(TestLogLock());
-        for (auto& [level, line] : TestLog())
-        {
-          const size_t a = line.find("the PCM stream resumes after ");
-          if (a == std::string::npos || line.find("ms of silence") == std::string::npos)
-            continue;
-          double gap = 0, ahead = 0, since = 0, device = 0, took = 0;
-          if (sscanf(line.c_str() + a,
-                     "the PCM stream resumes after %lf ms of silence (what played with the picture "
-                     "stopped less what the picture moved, %lf ms; %lf ms since; the device held %lf "
-                     "ms, %lf ms",
-                     &gap, &ahead, &since, &device, &took) == 5)
-            resumes.push_back(gap > 0 ? 0.0 : std::max(0.0, device - took - (ahead - since)));
-        }
-      }
+      std::vector<double> resumes = SaidLate();
       if (resumes.size() != at.size())
         resumes.clear();
       // what the engine said of each pause (CActiveAE::HoldPcmStream()): what plays with the picture
@@ -756,6 +764,226 @@ void PausePcm::Seeks(const Case& c, double sinkLateMs)
     EXPECT_GE(startedMs, landed) << "the output counted as playing before the device took a write after "
                                     "the flush (CEngineStats::SinkFlushed())";
   }
+}
+
+// Pauses and resumes one right after the other (RAPID_PAUSES). Whatever the order they reach the output
+// in, nothing of the stream is lost or plays twice, the sound is where the picture is after the last
+// resume, and neither the player moves its clock nor the output is opened again.
+void PausePcm::RapidPauses(const Case& c)
+{
+  Fresh(c);
+  HistClock& clock = NewClock();
+  clock.Set(10000, false);
+  IAEStream* stream = Make(c, clock);
+  ASSERT_TRUE(stream);
+  Player player(stream, c.rate, clock, 10000);
+  ASSERT_GT(player.Start(), 0);
+  std::this_thread::sleep_for(1500ms);
+  const int opens = Device::Get().opens;
+  const size_t moves = player.Moves().size();
+  double tPause = 0, tResume = 0;
+  for (const auto& [play, pause] : RAPID_PAUSES)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(play));
+    const double t = player.Pause();
+    if (!tPause)
+      tPause = t;
+    std::this_thread::sleep_for(std::chrono::milliseconds(pause));
+    tResume = player.Resume();
+  }
+  std::this_thread::sleep_for(1700ms);
+  unsigned int outRate = 0;
+  const auto f = Played(Device::Get().Pieces(), outRate);
+  ASSERT_GT(outRate, 0u);
+  // (resampled, the numbers go through a filter of floats: a frame lost or played twice is a whole one)
+  const PauseSeen s = See(f, tPause, tResume, player, clock, c.rate, outRate, outRate == c.rate ? 0.001 : 0.75);
+  // (a second later: until then a device that cannot give back may still play what it held)
+  double behind = 0, ahead = 0;
+  for (const Frame& x : f)
+    if (x.at >= tResume + 1000 && x.at < tResume + 1500)
+    {
+      const double moved = player.PtsOf(x.n) - clock.At(x.at) - s.errBefore;
+      behind = std::max(behind, -moved), ahead = std::max(ahead, moved);
+    }
+  double late = 0, latest = 0; // what the sink said that its resumes came late (as at each of Pauses())
+  for (const double ms : SaidLate())
+    late += ms, latest = std::max(latest, ms);
+  printf("PCMRAPID %s: %zu pauses, lost %.2f ms, played twice %ld; after the last resume the sound starts %.2f ms "
+         "later, and a second later it is %.3f ms ahead and %.3f ms behind of the picture at most, less the %+.3f ms "
+         "before the pauses; the sink said it resumed %.1f ms late in all; the player moved its clock %zu times; the "
+         "output opened %d times\n",
+         c.name, RAPID_PAUSES.size(), s.lostMs, s.twice, s.firstAfterMs, ahead, behind, s.errBefore, late,
+         player.Moves().size() - moves, Device::Get().opens - opens);
+  if (getenv("PP_TOLD"))
+  {
+    std::lock_guard<std::mutex> l(TestLogLock());
+    for (auto& [level, line] : TestLog())
+      printf("PCMRAPID   log %s\n", line.c_str());
+  }
+  ASSERT_TRUE(s.sound) << "no sound after the last resume";
+  EXPECT_EQ(s.lostMs, 0.0);
+  EXPECT_EQ(s.twice, 0);
+  EXPECT_LE(latest, REACTION_MAX_MS) << "a resume reached the sink late";
+  EXPECT_LE(ahead, 1.0) << "of the picture";
+  EXPECT_LE(behind, 1.0 + late) << "the picture";
+  EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
+  EXPECT_EQ(Device::Get().opens, opens);
+}
+TEST_F(PausePcm, RapidPauses)
+{
+  RapidPauses({"PCM 48 kHz", 48000, 1});
+}
+TEST_F(PausePcm, RapidPausesNotKeptAlive)
+{
+  RapidPauses({"PCM 48 kHz, device not kept alive", 48000, 0});
+}
+TEST_F(PausePcm, RapidPausesOnAnOutputThatCannotGiveBack)
+{
+  Case c{"PCM 48 kHz, output that cannot give back", 48000, 1};
+  c.takeBack = false;
+  RapidPauses(c);
+}
+TEST_F(PausePcm, RapidPausesResampledTo48k)
+{
+  Case c{"PCM 44.1 kHz out at 48 kHz", 44100, 1};
+  c.fixed48k = true;
+  RapidPauses(c);
+}
+
+// Paused, the picture moved on a frame at a time (CVideoPlayer, PLAYER_FRAME_ADVANCE), and resumed: the sound
+// goes on where the picture is by then, and not where it stopped, which would play that much late until the
+// player moved the picture back to it.
+void PausePcm::Stepped(const Case& c, int frames, double within)
+{
+  Fresh(c);
+  HistClock& clock = NewClock();
+  clock.Set(10000, false);
+  IAEStream* stream = Make(c, clock);
+  ASSERT_TRUE(stream);
+  Player player(stream, c.rate, clock, 10000);
+  ASSERT_GT(player.Start(), 0);
+  std::this_thread::sleep_for(1500ms);
+  const size_t moves = player.Moves().size();
+  const double tPause = player.Pause();
+  std::this_thread::sleep_for(300ms);
+  for (int i = 0; i < frames; ++i)
+  {
+    clock.Move(1001.0 / 24);
+    std::this_thread::sleep_for(20ms);
+  }
+  const double tResume = player.Resume();
+  std::this_thread::sleep_for(1700ms);
+  unsigned int outRate = 0;
+  const auto f = Played(Device::Get().Pieces(), outRate);
+  ASSERT_GT(outRate, 0u);
+  double before = 0, first = -1, worst = 0;
+  for (const Frame& x : f)
+  {
+    const double error = player.PtsOf(x.n) - clock.At(x.at);
+    if (x.at < tPause)
+      before = error;
+    if (x.at < tResume || x.at > tResume + 1500)
+      continue;
+    if (first < 0)
+      first = x.at;
+    worst = std::max(worst, std::fabs(error - before));
+  }
+  printf("PCMSTEP %s, %d frames: the sound goes on %.1f ms after the resume, %.2f ms from the picture at most, less the "
+         "%+.2f ms before; the player moved its clock %zu times\n",
+         c.name, frames, first - tResume, worst, before, player.Moves().size() - moves);
+  if (getenv("PP_TOLD"))
+  {
+    std::lock_guard<std::mutex> l(TestLogLock());
+    for (auto& [level, line] : TestLog())
+      printf("PCMSTEP   log %s\n", line.c_str());
+  }
+  ASSERT_GE(first, 0) << "no sound after the resume";
+  EXPECT_LE(worst, within);
+  if (within == START_MS)
+    EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
+}
+TEST_F(PausePcm, SteppedAFrame) { Stepped({"PCM 48 kHz", 48000, 1}, 1); }
+TEST_F(PausePcm, SteppedFourFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 4); }
+TEST_F(PausePcm, SteppedTwelveFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 12); }
+// past all that is kept, 0.4 s, and into what the stream has queued, and past that as well: the stream takes
+// some ms to leave out each 50 ms of it, and what that makes the sound late by is left to the player's clock
+TEST_F(PausePcm, SteppedTwentyFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 20, 80); }
+TEST_F(PausePcm, SteppedThirtyFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 30, 130); }
+TEST_F(PausePcm, SteppedFourFramesOnAnOutputThatCannotGiveBack)
+{
+  Case c{"PCM 48 kHz, output that cannot give back", 48000, 1};
+  c.takeBack = false;
+  Stepped(c, 4);
+}
+
+// Short jumps one right after the other (RAPID_SEEKS): none of an old place plays after the jump away
+// from it, and the last place plays where the picture is.
+void PausePcm::RapidSeeks(const Case& c)
+{
+  Fresh(c);
+  HistClock& clock = NewClock();
+  clock.Set(10000, false);
+  IAEStream* stream = Make(c, clock);
+  ASSERT_TRUE(stream);
+  Player player(stream, c.rate, clock, 10000);
+  ASSERT_GT(player.Start(), 0);
+  std::this_thread::sleep_for(1000ms);
+  const int opens = Device::Get().opens;
+  double pts = 20000, tStart = 0;
+  std::vector<std::pair<double, long>> seeks; // when, and the first frame of the new place
+  for (const int ms : RAPID_SEEKS)
+  {
+    const double t = player.Seek(pts += 10000);
+    seeks.emplace_back(t, player.SeekFrom());
+    if (ms == 0)
+      continue;
+    tStart = player.Start();
+    ASSERT_GT(tStart, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  }
+  std::this_thread::sleep_for(2000ms);
+  unsigned int outRate = 0;
+  const auto f = Played(Device::Get().Pieces(), outRate);
+  ASSERT_GT(outRate, 0u);
+  ASSERT_LT(f.back().n, SCALE) << "the numbers of the frames do not fit in the sound any more";
+  double oldAfter = 0, oldFor = 0, worst = 0, firstErr = 0, firstAt = -1;
+  for (const Frame& x : f)
+  {
+    for (size_t i = 0; i < seeks.size(); ++i)
+      if (x.at >= seeks[i].first && (i + 1 == seeks.size() || x.at < seeks[i + 1].first) && x.n < seeks[i].second)
+      {
+        oldFor = std::max(oldFor, x.at - seeks[i].first);
+        oldAfter += x.at >= seeks[i].first + REACTION_MAX_MS ? 1000.0 / outRate : 0;
+      }
+    if (x.n < seeks.back().second)
+      continue;
+    const double err = player.PtsOf(x.n) - clock.At(x.at);
+    if (firstAt < 0)
+      firstAt = x.at, firstErr = err;
+    if (x.at >= tStart + 1000)
+      worst = std::max(worst, std::fabs(err));
+  }
+  printf("PCMRAPID %s: %zu seeks, an old place plays for %.1f ms at most after a seek; the last place starts %.2f ms after its "
+         "clock, %+.3f ms against the picture, and %.3f ms off at most later on; the output opened %d times\n",
+         c.name, seeks.size(), oldFor, firstAt - tStart, firstErr, worst, Device::Get().opens - opens);
+  if (getenv("PP_TOLD"))
+  {
+    std::lock_guard<std::mutex> l(TestLogLock());
+    for (auto& [level, line] : TestLog())
+      printf("PCMRAPID   log %s\n", line.c_str());
+  }
+  EXPECT_EQ(oldAfter, 0.0) << "of an old place past the time an order takes";
+  ASSERT_GE(firstAt, 0) << "the last place did not play";
+  EXPECT_LE(worst, START_MS);
+  EXPECT_EQ(Device::Get().opens, opens);
+}
+TEST_F(PausePcm, RapidSeeks)
+{
+  RapidSeeks({"PCM 48 kHz", 48000, 1});
+}
+TEST_F(PausePcm, RapidSeeksNotKeptAlive)
+{
+  RapidSeeks({"PCM 48 kHz, device not kept alive", 48000, 0});
 }
 
 // The figures of the engine around a flush that the sink told (CEngineStats::SinkFlushed()): the

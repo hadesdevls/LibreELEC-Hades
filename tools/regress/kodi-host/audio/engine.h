@@ -43,6 +43,17 @@ inline double NowMs()
   return std::chrono::duration<double, std::milli>(SteadyClock::now().time_since_epoch()).count();
 }
 
+// Orders one right after the other, faster and faster than a person gives them: the next one comes while the last
+// one is still on its way to the output, before its sound is heard or before its sync is measured
+// {ms of sound, ms of pause}
+inline const std::vector<std::pair<int, int>> RAPID_PAUSES = {
+    {250, 150}, {100, 80}, {100, 80}, {100, 80}, {100, 80}, {120, 90}, {60, 40}, {30, 30}, {15, 15}, {5, 5},
+    {0, 0},     {1, 20},   {20, 1},   {100, 10}, {10, 100}, {3, 60},   {60, 3},  {0, 40},  {40, 0},  {33, 33}};
+// ms of sound after each seek; 0: the next seek comes before the player has filled its cache again
+inline const std::vector<int> RAPID_SEEKS = {400, 150, 0, 60, 30, 0, 0, 250, 10, 100, 0, 50, 20, 0, 80, 120};
+// the slowest that an order may take to reach the output, ms (the host loaded: scheduling)
+constexpr double REACTION_MAX_MS = 20.0;
+
 // What the device was given, and when each piece of it plays
 struct Piece
 {
