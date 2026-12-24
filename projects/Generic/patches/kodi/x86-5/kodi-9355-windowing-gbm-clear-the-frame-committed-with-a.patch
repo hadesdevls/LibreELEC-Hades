@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 10 Nov 2026 20:49:16 +0000
+Subject: [PATCH] windowing/gbm: clear the frame committed with a mode change
+
+SetFullScreen() of the GBM GL and GLES contexts swaps buffers with
+nothing drawn, and CWinSystemGbm::SetFullScreen() then commits that
+buffer together with the mode: on atomic DRM since commit 2530a9be035f,
+on legacy DRM through drmModeSetCrtc(). EGL leaves the contents of a
+never-rendered back buffer undefined. Mesa allocates it inside
+eglSwapBuffers(), and on panfrost it is an AFBC buffer with zeroed
+headers that no GPU job has written; the RK3568 display controller
+underflows on it from the mode set until the first GUI frame replaces
+it.
+
+Reset the render system to the new size before the swap and clear the
+whole surface to opaque black, so the buffer committed with the mode is
+a rendered frame.
+
+Fixes: 2530a9be035f ("windowing: add SetVideoOutput for output-plane role tracking")
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+(cherry picked from commit 1f83854faeee59c83a5262a179e4ec8f0453ff1e)
+
+Hades: in the context that this image uses (GLES), and where there is
+something to clear: a new window, or another mode than the one on the
+output. The same mode set again keeps the picture that is on the screen
+instead of a black frame. The buffer cleared is the one that goes out
+(KODI::RENDERING::OutputFramebuffer()), which may be one of Kodi's own.
+---
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 68aa807944d748ac8c38f00cea6826c1658dc4e5..d691b51c51aa8bf53e6150813512e083db74b88c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -561,7 +561,8 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
+   // that output, until the resolution is set once more (StereoWindowFailed()).
+   RESOLUTION_INFO plain;
+   RESOLUTION_INFO* output = &res;
+-  if (res.iWidth != m_nWidth || res.iHeight != m_nHeight)
++  const bool newWindow = res.iWidth != m_nWidth || res.iHeight != m_nHeight;
++  if (newWindow)
+   {
+     CLog::Log(LOGDEBUG, "CWinSystemGbmGLESContext::{} - resolution changed, creating a new window",
+               __FUNCTION__);
+@@ -589,6 +590,18 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
+   }
+ #endif
+ 
++  // Hades: the buffer that goes out with the change of mode is one that nothing was drawn into for
++  // it: undefined in a new window, and in the window of before an older frame, of the GUI or of a
++  // video in the colours of its output. It goes out black, finished before its commit, which has no
++  // fence of it. Not where the mode is the one on the output already: the picture goes on there.
++  if (newWindow || OtherThanOnOutput(*output))
++  {
++    CRenderSystemGLES::ResetRenderSystem(output->iWidth, output->iHeight);
++    glBindFramebuffer(GL_FRAMEBUFFER, KODI::RENDERING::OutputFramebuffer());
++    CRenderSystemGLES::ClearBuffers(KODI::UTILS::COLOR::BLACK);
++    glFinish();
++  }
++
+   if (!SwapOutputBuffers())
+   {
+     CEGLUtils::Log(LOGERROR, "eglSwapBuffers failed");
