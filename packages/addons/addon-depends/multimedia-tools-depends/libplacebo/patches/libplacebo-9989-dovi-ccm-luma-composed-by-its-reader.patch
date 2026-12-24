@@ -1,0 +1,440 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:03:39 +0000
+Subject: [PATCH] dovi_ccm: the luma composed by the shader that reads it
+
+The composer of ETSI GS CCM 001 (libplacebo-9930) drew the luma of a
+picture into a texture of 32-bit floats, in a pass over the whole picture.
+What comes next reads each of its samples once, at its place: the pass
+that maps the picture, or a caller that packs the composed planes. The
+pass and the texture carry nothing that those cannot make themselves.
+
+- pl_render_params.dovi_ccm_luma_in_reader: ccm_luma_sample(), the body of
+  the old pass, is written into the shader of pass_read_image() that reads
+  the plane texel by texel (exact_identity_src()). Only where that is so:
+  the whole image, a chroma scaled up by a filter with a kernel (which
+  sets the size of the shader), no hook on the luma plane, no debanding,
+  no BT.1886, no texture of the caller's. Else the pass is drawn.
+
+- pl_render_params.dovi_ccm_luma, with dovi_ccm_only: the luma is not
+  drawn, and the caller is told what it is made from (struct
+  pl_dovi_ccm_luma: the plane, its scale, the table, the enhancement layer
+  and its filter), for its own shader.
+
+ccm_el_horizontal() loses its branch. In a shader that reads the colour of
+the neighbours in the quad (a caller's subgroupQuadSwapHorizontal()) the
+invocations outside the primitive need their code too, and Mesa's llvmpipe
+skips a branch that only those take: 89 to 312 pixels of 3840x2160 came
+out wrong along the edge of a triangle. Each quad has a column of either
+kind, so both sides were run anyway.
+
+The same integers, so the same picture. Without the new parameters nothing
+is drawn otherwise.
+
+License: LGPL-2.1-or-later, as src/renderer.c.
+---
+diff --git a/src/include/libplacebo/renderer.h b/src/include/libplacebo/renderer.h
+--- a/src/include/libplacebo/renderer.h
++++ b/src/include/libplacebo/renderer.h
+@@ -158,6 +158,45 @@ struct pl_render_info {
+ #define PL_DOVI_CCM_PLANES_UNORM16 1
+ // Hades: `pl_render_params.dovi_ccm_mmr_table` exists
+ #define PL_DOVI_CCM_MMR_TABLE 1
++// Hades: `pl_render_params.dovi_ccm_luma_in_reader` and `dovi_ccm_luma` exist
++#define PL_DOVI_CCM_LUMA_READ 1
++
++// Hades: what the composer of ETSI GS CCM 001 makes the luma of an image from
++// (`pl_render_params.dovi_ccm_luma`), for a caller that makes it in the pass
++// that reads it instead of having it drawn. The sample at the texel p of the
++// luma plane, all in integers:
++//
++//   s = min(int(texelFetch(base, p)[base_comp] * base_scale + 0.5), base_max)
++//   v = int(texelFetch(table, (s, 0)).r)
++//   with a layer: v += int(texelFetch(table, (min(e, table_last), 3)).r)
++//   h = clamp((v + (1 << (15 - depth))) >> (16 - depth), 0, (1 << depth) - 1)
++//
++// where e is the code of the enhancement layer at p. LAYER_SAME: the texel p of
++// `layer`, int(texel[layer_comp] * layer_scale + 0.5). Otherwise `layer` holds
++// the codes themselves (.r) between its columns, at the rows of the base layer:
++// with n = p.x / 2 and columns clamped to 0 .. layer_last, an even p.x takes
++// column n, and an odd one (22, 94, -524, 2456, 2456, -524, 94, 22) over the
++// columns n - 3 .. n + 4, + 2048, >> 12, not below 0 (LAYER_COLUMNS), or
++// (column n + column n + 1 + 1) >> 1 (LAYER_COLUMNS_LINEAR).
++enum pl_dovi_ccm_layer {
++    PL_DOVI_CCM_LAYER_NONE = 0,
++    PL_DOVI_CCM_LAYER_SAME,
++    PL_DOVI_CCM_LAYER_COLUMNS,
++    PL_DOVI_CCM_LAYER_COLUMNS_LINEAR,
++};
++
++struct pl_dovi_ccm_luma {
++    pl_tex base; // NULL: the luma was drawn, as without this
++    int base_comp, base_max;
++    float base_scale;
++    pl_tex table;
++    int table_last;
++    enum pl_dovi_ccm_layer layer_read;
++    pl_tex layer;
++    int layer_comp, layer_last;
++    float layer_scale;
++    int depth; // hdr_bit_depth
++};
+ 
+ struct pl_render_params {
+     // Configures the algorithms used for upscaling and downscaling,
+@@ -471,6 +510,26 @@ struct pl_render_params {
+     // not composed so. Hades extension.
+     bool dovi_ccm_only;
+ 
++    // With `dovi_ccm_only`: the composed luma is not drawn, and this says what
++    // the caller makes it from (`struct pl_dovi_ccm_luma`): a pass over the
++    // whole picture less where the caller reads each of its samples once. The
++    // textures are valid until the next render of the renderer; the texture of
++    // `dovi_ccm_planes` for the luma is left as it was. A luma that is not one
++    // table look-up of codes (a base layer in BT.1886) is drawn as without
++    // this, and `base` is NULL. Hades extension.
++    struct pl_dovi_ccm_luma *dovi_ccm_luma;
++
++    // With `dovi_ccm`, where the composed planes are drawn on by this renderer:
++    // the luma is composed in the shader that reads it, where that reads each
++    // sample at its place (an image that is not cropped, whose chroma a filter
++    // with a kernel scales up, and that no hook, debanding or caller's texture
++    // takes the luma plane of), instead of in a pass of its own into a texture
++    // of 32-bit floats: the same values, a pass over the whole picture and its
++    // texture less. Anywhere else, as without this. That shader reads up to
++    // two textures more; if it fails on a GPU the render fails, and the caller
++    // may draw again without this. Hades extension.
++    bool dovi_ccm_luma_in_reader;
++
+     // Compose a Dolby Vision image (PL_COLOR_SYSTEM_DOLBYVISION, with the
+     // integer composing metadata `pl_dovi_metadata.ccm`) as the composer of
+     // ETSI GS CCM 001 V1.1.1, clause 5.4, does, with its arithmetic: the luma
+diff --git a/src/renderer.c b/src/renderer.c
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -464,6 +464,10 @@ struct pass_state {
+     // (`pl_render_params.dovi_ccm_plane_upscaler`), or NULL
+     const struct pl_filter_config *plane_upscaler;
+ 
++    // Hades: the luma that pass_read_image() composes as it reads it
++    // (`pl_render_params.dovi_ccm_luma_in_reader`), or NULL
++    struct ccm_read *ccm_read;
++
+     // Map of acquired frames
+     struct {
+         bool target, image, prev, next, enhancement_layer;
+@@ -2205,24 +2209,27 @@ static ident_t ccm_el_horizontal(pl_shader sh, struct ccm_binds *b, pl_tex vert,
+ {
+     ident_t tex = ccm_tex(sh, b, vert, "dv_el_vert");
+     ident_t fn = sh_fresh(sh, "dv_el_h");
++    // (Hades: without a branch: in a shader whose neighbours in the quad are
++    // read (a caller's subgroupQuadSwapHorizontal()), the invocation of a pixel
++    // outside the primitive must have its code too, and a driver may skip a
++    // branch that only such ones take. Each quad has a column of either kind,
++    // so both sides were run for it anyway)
+     GLSLH("ivec2 "$"(ivec2 p) {                                              \n"
+           "    int n = p.x >> 1;                                            \n"
+           "#define DV_ELV(k) (ivec2(texelFetch("$", ivec2(clamp(n + (k), 0, %d), p.y), 0).xy) & 0xFFFF) \n"
+-          "    ivec2 e;                                                     \n"
+-          "    if ((p.x & 1) == 0) {                                        \n"
+-          "        e = DV_ELV(0);                                           \n"
+-          "    } else if (%s) {                                             \n"
+-          "        e = (DV_ELV(0) + DV_ELV(1) + 1) >> 1;                    \n"
+-          "    } else {                                                     \n"
+-          "        e = (22 * DV_ELV(-3) + 94 * DV_ELV(-2) - 524 * DV_ELV(-1) \n"
+-          "           + 2456 * DV_ELV(0) + 2456 * DV_ELV(1) - 524 * DV_ELV(2) \n"
+-          "           + 94 * DV_ELV(3) + 22 * DV_ELV(4) + 2048) >> 12;      \n"
+-          "        e = clamp(e, 0, 65535);                                  \n"
+-          "    }                                                            \n"
+-          "#undef DV_ELV                                                    \n"
+-          "    return e;                                                    \n"
+-          "}                                                                \n",
+-          fn, tex, last, linear ? "true" : "false");
++          "    ivec2 e = DV_ELV(0), f = DV_ELV(1);                          \n",
++          fn, tex, last);
++    if (linear) {
++        GLSLH("    f = (e + f + 1) >> 1;                                    \n");
++    } else {
++        GLSLH("    f = (22 * DV_ELV(-3) + 94 * DV_ELV(-2) - 524 * DV_ELV(-1) \n"
++              "       + 2456 * e + 2456 * f - 524 * DV_ELV(2)               \n"
++              "       + 94 * DV_ELV(3) + 22 * DV_ELV(4) + 2048) >> 12;      \n"
++              "    f = clamp(f, 0, 65535);                                  \n");
++    }
++    GLSLH("#undef DV_ELV                                                    \n"
++          "    return (p.x & 1) == 0 ? e : f;                               \n"
++          "}                                                                \n");
+     return fn;
+ }
+ 
+@@ -2236,29 +2243,24 @@ static void ccm_output(pl_shader sh, int d, const char *in, const char *out,
+          out, type, in, 1 << (15 - d), 16 - d, (1 << d) - 1, 1 << d);
+ }
+ 
+-static pl_tex ccm_luma(struct pass_state *pass, const struct ccm_ctx *x,
+-                       pl_tex elv, int w, int h)
++// The sample of the luma at the texel p, into color.x
++static void ccm_luma_sample(pl_shader sh, const struct ccm_ctx *x,
++                            struct ccm_binds *binds, pl_tex elv)
+ {
+     const struct pl_dovi_ccm_prep *pp = x->prep;
+-    pl_shader sh = ccm_begin(pass, w, h, "DV composer: luma (CCM 001 5.4)",
+-                             x->luma_rows, x->rows);
+-    if (!sh)
+-        return NULL;
+-
+-    struct ccm_binds binds = {0};
+-    ident_t bly = ccm_code(sh, &binds, &x->bl[0], x->kbl, "dv_bl_y");
+-    ident_t lut = ccm_tex(sh, &binds, x->lut, "dv_lut");
++    ident_t bly = ccm_code(sh, binds, &x->bl[0], x->kbl, "dv_bl_y");
++    ident_t lut = ccm_tex(sh, binds, x->lut, "dv_lut");
+     GLSL("int s = clamp("$"(p), 0, %d);                       \n"
+          "int v = int(texelFetch("$", ivec2(s, 0), 0).x);     \n",
+          bly, (1 << pp->bl_depth) - 1, lut);
+ 
+     if (x->el_ratio) {
+         if (x->el_ratio == 2) {
+-            ident_t hf = ccm_el_horizontal(sh, &binds, elv, x->elw - 1,
++            ident_t hf = ccm_el_horizontal(sh, binds, elv, x->elw - 1,
+                                            x->el_linear & PL_DOVI_CCM_EL_LUMA_COLUMNS);
+             GLSL("int e = "$"(p).x; \n", hf);
+         } else {
+-            ident_t ely = ccm_code(sh, &binds, &x->el[0], x->kel, "dv_el_y");
++            ident_t ely = ccm_code(sh, binds, &x->el[0], x->kel, "dv_el_y");
+             GLSL("int e = "$"(p); \n", ely);
+         }
+         GLSL("v += int(texelFetch("$", ivec2(clamp(e, 0, %d), 3), 0).x); \n",
+@@ -2266,12 +2268,128 @@ static pl_tex ccm_luma(struct pass_state *pass, const struct ccm_ctx *x,
+     }
+ 
+     ccm_output(sh, x->out_depth, "v", "color.x", "float");
++}
++
++static pl_tex ccm_luma(struct pass_state *pass, const struct ccm_ctx *x,
++                       pl_tex elv, int w, int h)
++{
++    pl_shader sh = ccm_begin(pass, w, h, "DV composer: luma (CCM 001 5.4)",
++                             x->luma_rows, x->rows);
++    if (!sh)
++        return NULL;
++
++    struct ccm_binds binds = {0};
++    ccm_luma_sample(sh, x, &binds, elv);
+     // (Hades: for a base layer in BT.1886 the caller's texture takes the
+     // conversion of clause 5.5)
+     return ccm_end(pass, sh, x->fmt1, w, h,
+                    x->bt1886 ? NULL : pass->params->dovi_ccm_planes[0]);
+ }
+ 
++// Hades: the luma composed in the shader that reads it
++// (pl_render_params.dovi_ccm_luma_in_reader): what ccm_luma() takes, kept from
++// pass_dovi_ccm() to pass_read_image()
++struct ccm_read {
++    struct ccm_ctx x;
++    struct pl_plane luma; // the plane of the base layer, x.bl[0].plane
++    pl_tex elv;
++};
++
++static bool exact_identity_src(const struct pl_sample_src *src);
++static bool skip_inactive_rows(struct pass_state *pass, pl_shader sh, int height,
++                               bool target);
++
++// Whether pass_read_image() will read each sample of the composed luma once, at
++// its place, in a shader of a fixed size: then what it reads it with (nearest
++// sampling, see dispatch_sampler()) gives the samples as they were drawn, and
++// they may be made there. Whatever else reads the plane, or reads it otherwise,
++// takes the texture.
++static bool ccm_luma_readable(struct pass_state *pass, const struct ccm_ctx *x)
++{
++    const struct pl_render_params *params = pass->params;
++    const struct pl_frame *image = &pass->image;
++    const struct pl_plane *luma = x->bl[0].plane, *chroma = x->bl[1].plane;
++    if (!params->dovi_ccm_luma_in_reader || params->dovi_ccm_only || x->bt1886 ||
++        params->dovi_ccm_planes[0] || params->deband_params || !pass->fbofmt[4] ||
++        luma->shift_x || luma->shift_y)
++        return false;
++    const enum pl_hook_stage stage = PL_HOOK_LUMA_INPUT;
++    for (int i = 0; i < params->num_hooks; i++) {
++        if (params->hooks[i]->stages & stage)
++            return false;
++    }
++
++    const int w = luma->texture->params.w, h = luma->texture->params.h;
++    const pl_rect2df whole = { .x1 = w, .y1 = h };
++    if (!pl_rect2d_eq(image->crop, whole) || (w & 1) || (h & 1))
++        return false;
++    const struct pl_sample_src src = {
++        .new_w = w,
++        .new_h = h,
++        .rect  = {
++            .x0 = -chroma->shift_x / 2, .x1 = (w - chroma->shift_x) / 2,
++            .y0 = -chroma->shift_y / 2, .y1 = (h - chroma->shift_y) / 2,
++        },
++    };
++    const struct sampler_info info = sample_src_info(pass, &src, SAMPLER_PLANE);
++    return info.type == SAMPLER_COMPLEX;
++}
++
++// The shader that makes it, for the reader of the plane at `src`
++static pl_shader ccm_luma_read(struct pass_state *pass, const struct ccm_read *r,
++                               const struct pl_sample_src *src)
++{
++    const pl_tex y = r->luma.texture;
++    pl_shader sh = pl_dispatch_begin_ex(pass->rr->dp, true);
++    ident_t pos, tex;
++    if (!skip_inactive_rows(pass, sh, src->new_h, true) ||
++        !sh_require(sh, PL_SHADER_SIG_NONE, src->new_w, src->new_h) ||
++        !(tex = sh_bind(sh, y, PL_TEX_ADDRESS_CLAMP, PL_TEX_SAMPLE_NEAREST,
++                        "dv_bl_y", &src->rect, &pos, NULL)))
++    {
++        pl_dispatch_abort(pass->rr->dp, &sh);
++        return NULL;
++    }
++
++    sh_describe(sh, "DV composer: luma (CCM 001 5.4), as it is read");
++    struct ccm_binds binds = { .num = 1, .tex = { y }, .id = { tex } };
++    GLSL("vec4 color = vec4(0.0, 0.0, 0.0, 1.0);        \n"
++         "{                                             \n"
++         "ivec2 p = ivec2("$" * vec2(%d.0, %d.0));      \n",
++         pos, y->params.w, y->params.h);
++    ccm_luma_sample(sh, &r->x, &binds, r->elv);
++    GLSL("} \n");
++    return sh;
++}
++
++// Hades: what the caller makes the luma from (pl_render_params.dovi_ccm_luma)
++static void ccm_luma_source(const struct ccm_ctx *x, pl_tex elv,
++                            struct pl_dovi_ccm_luma *out)
++{
++    *out = (struct pl_dovi_ccm_luma) {
++        .base       = x->bl[0].plane->texture,
++        .base_comp  = x->bl[0].comp,
++        .base_max   = (1 << x->prep->bl_depth) - 1,
++        .base_scale = x->kbl,
++        .table      = x->lut,
++        .table_last = PL_DOVI_CCM_LUT_W - 1,
++        .depth      = x->out_depth,
++    };
++    if (x->el_ratio == 1) {
++        out->layer_read  = PL_DOVI_CCM_LAYER_SAME;
++        out->layer       = x->el[0].plane->texture;
++        out->layer_comp  = x->el[0].comp;
++        out->layer_scale = x->kel;
++    } else if (x->el_ratio == 2) {
++        out->layer_read  = (x->el_linear & PL_DOVI_CCM_EL_LUMA_COLUMNS)
++                               ? PL_DOVI_CCM_LAYER_COLUMNS_LINEAR
++                               : PL_DOVI_CCM_LAYER_COLUMNS;
++        out->layer       = elv;
++        out->layer_scale = 1.0f;
++        out->layer_last  = x->elw - 1;
++    }
++}
++
+ // 5.4.2.3.3 for the chroma component ci (0 = Cb, 1 = Cr), into v[ci]: the
+ // piece of the sample s = sc[ci], then its MMR mapping (exact, see dovi_ccm.c)
+ // or its polynomial mapping (table)
+@@ -3072,6 +3190,10 @@ static bool pass_dovi_ccm(struct pass_state *pass)
+     const struct pl_dovi_metadata *dovi = image->repr.dovi;
+     if (pass->params->dovi_ccm_composed)
+         *pass->params->dovi_ccm_composed = false;
++    struct pl_dovi_ccm_luma *source = pass->params->dovi_ccm_only ?
++                                      pass->params->dovi_ccm_luma : NULL;
++    if (source)
++        *source = (struct pl_dovi_ccm_luma) {0};
+     if (!pass->params->dovi_ccm || image->repr.sys != PL_COLOR_SYSTEM_DOLBYVISION ||
+         !dovi || (rr->errors & PL_RENDER_ERR_DOVI_COMPOSER))
+         return false;
+@@ -3160,7 +3282,19 @@ static bool pass_dovi_ccm(struct pass_state *pass)
+         if (!ev[0] || !ev[1])
+             goto error;
+     }
+-    ly = ccm_luma(pass, &x, ev[0], y->params.w, y->params.h);
++    // Hades: the luma left to the caller, or to the shader that reads it: the
++    // image then keeps the plane of the base layer in its place, of the same
++    // size (in the first case nothing reads it)
++    bool in_reader = false;
++    if (source && !x.bt1886) {
++        ccm_luma_source(&x, ev[0], source);
++        ly = y;
++    } else if (ccm_luma_readable(pass, &x)) {
++        in_reader = true;
++        ly = y;
++    } else {
++        ly = ccm_luma(pass, &x, ev[0], y->params.w, y->params.h);
++    }
+     lc = ccm_chroma(pass, &x, ev[1], cb->params.w, cb->params.h);
+     if (!ly || !lc)
+         goto error;
+@@ -3180,6 +3314,14 @@ static bool pass_dovi_ccm(struct pass_state *pass)
+     }
+ 
+     struct pl_plane luma = *x.bl[0].plane, chroma = *x.bl[1].plane;
++    if (in_reader) {
++        struct ccm_read *r = pl_zalloc_ptr(pass->tmp, r);
++        r->x = x;
++        r->luma = luma;
++        r->x.bl[0].plane = &r->luma;
++        r->elv = ev[0];
++        pass->ccm_read = r;
++    }
+     luma.texture = ly;
+     luma.components = 1;
+     memcpy(luma.component_mapping, (int[4]) { PL_CHANNEL_Y, -1, -1, -1 },
+@@ -3243,9 +3385,11 @@ static bool pass_read_image(struct pass_state *pass)
+     // are the composed ones from here on
+     bool dovi_composed = false;
+ #ifdef PL_HAVE_DOVI
++    // (Hades: that upscaler set first: ccm_luma_readable() asks what it is)
++    pass->plane_upscaler = params->dovi_ccm_plane_upscaler;
+     dovi_composed = pass_dovi_ccm(pass);
+-    if (dovi_composed)
+-        pass->plane_upscaler = params->dovi_ccm_plane_upscaler;
++    if (!dovi_composed)
++        pass->plane_upscaler = NULL;
+     // Hades: a Dolby Vision image whose composed picture would not be in SMPTE
+     // ST 2084 (its base layer is not, and is not one in HLG whose RPU declares
+     // ST 2084) is composed by the composer of CCM 001 (clause 5.5) or not at
+@@ -3284,6 +3428,12 @@ static bool pass_read_image(struct pass_state *pass)
+             .fmt = image->planes[i].texture->params.format,
+         };
+ 
++#ifdef PL_HAVE_DOVI
++        // Hades: (the composed luma, made below as it is read)
++        if (pass->ccm_read && i == 0)
++            planes[i].fmt = pass->ccm_read->x.fmt1;
++#endif
++
+         // Explicitly skip alpha channel when overridden
+         if (image->repr.alpha == PL_ALPHA_NONE) {
+             if (planes[i].type == PLANE_ALPHA) {
+@@ -3573,6 +3723,32 @@ static bool pass_read_image(struct pass_state *pass)
+ 
+         st->img.unique = true;
+         pl_rect2d unscaled = { .x1 = src.new_w, .y1 = src.new_h };
++#ifdef PL_HAVE_DOVI
++        // Hades: the composed luma, made in this shader where it reads it texel
++        // by texel (ccm_luma_readable()), else drawn now
++        const struct ccm_read *read = i == 0 ? pass->ccm_read : NULL;
++        if (read) {
++            const pl_tex y = read->luma.texture;
++            src.tex = y;
++            st->img.tex = NULL;
++            if (fixed_size && exact_identity_src(&src)) {
++                st->img.sh = ccm_luma_read(pass, read, &src);
++                st->img.rect = (pl_rect2df) { .x1 = src.new_w, .y1 = src.new_h };
++                st->img.w = src.new_w;
++                st->img.h = src.new_h;
++            } else {
++                st->img.tex = ccm_luma(pass, &read->x, read->elv, y->params.w, y->params.h);
++            }
++            if (!st->img.sh && !st->img.tex) {
++                PL_ERR(rr, "Dolby Vision: composing the luma failed");
++                pl_dispatch_abort(rr->dp, &sh);
++                return false;
++            }
++        }
++        if (read && st->img.sh) {
++            // (made at its place)
++        } else
++#endif
+         if (st->img.sh && st->img.w == src.new_w && st->img.h == src.new_h &&
+             pl_rect2d_eq(src.rect, unscaled))
+         {
