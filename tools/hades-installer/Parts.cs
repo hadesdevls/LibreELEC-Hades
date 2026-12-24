@@ -201,7 +201,7 @@ namespace Hades.Installer
             int sw = Ui.OneLine(g, size, small, flags), nw = Math.Min(Ui.OneLine(g, d.ShownName, big, flags), w - sw - Ui.S(8));
             Ui.Draw(g, d.ShownName, big, new Rectangle(x, y + Ui.S(9), nw, Ui.S(25)), Ui.Text, flags);
             Ui.Draw(g, size, small, new Rectangle(x + nw + Ui.S(8), y + Ui.S(11), sw + 2, Ui.S(23)), Ui.Faint, flags);
-            Ui.Draw(g, d.Detail, small, new Rectangle(x, y + Ui.S(31), (int)(r.Right - Ui.Sf(16)) - x, Ui.S(23)), Ui.Soft, flags);
+            Ui.Draw(g, d.OnCard, small, new Rectangle(x, y + Ui.S(31), (int)(r.Right - Ui.Sf(16)) - x, Ui.S(23)), Ui.Soft, flags);
             Ui.Draw(g, MainForm.SerialLine(d), Ui.F(13.5f), new Rectangle(x, y + Ui.S(52), (int)(r.Right - Ui.Sf(16)) - x, Ui.S(21)), Ui.Faint, flags);
         }
     }
@@ -317,8 +317,17 @@ namespace Hades.Installer
             UseMnemonic = false;
         }
 
-        // Whether what is on show is of this place (a screen reader says it: AccessibleDescription is set by the window)
+        // Whether what is on show is of this place (a screen reader is told that the button is pressed)
         public bool Here { get { return here; } set { if (here != value) { here = value; Invalidate(); } } }
+
+        protected override AccessibleObject CreateAccessibilityInstance() { return new Spoken(this); }
+
+        sealed class Spoken : ButtonBaseAccessibleObject
+        {
+            readonly RailButton of;
+            public Spoken(RailButton of) : base(of) { this.of = of; }
+            public override AccessibleStates State { get { return base.State | (of.here ? AccessibleStates.Pressed : 0); } }
+        }
 
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
@@ -377,9 +386,9 @@ namespace Hades.Installer
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Art.Under(this));
-            // (the capsule that holds it: its round ends pass behind the corners of this one)
+            // (the capsule that holds it, on what that is on: its round ends pass behind the corners of this one)
             var capsule = Parent as Box;
+            g.Clear(Art.Under(capsule ?? (Control)this));
             if (capsule != null)
             {
                 g.TranslateTransform(-Left, -Top);
@@ -405,16 +414,18 @@ namespace Hades.Installer
     {
         public Segments() { Radius = 24; }
 
-        // Its segments one after another from its left, 40 high in a box of 48; the width that they take (pixels)
-        public int Arrange()
+        // Its segments one after another from its left, 40 high in a box of 48; the width that they take (pixels). most: the most that they
+        // have; where they need more, each has the same part of it, and a name that does not fit there is cut.
+        public int Arrange(int most = int.MaxValue)
         {
-            int x = Ui.S(4);
+            int x = Ui.S(4), need = 0;
+            foreach (Control c in Controls) if (c is Segment) need += ((Segment)c).Needed;
             foreach (Control c in Controls)
             {
                 var s = c as Segment;
                 if (s == null) continue;
                 s.BackColor = BackColor;
-                s.SetBounds(x, Ui.S(4), s.Needed, Height - Ui.S(8));
+                s.SetBounds(x, Ui.S(4), need + Ui.S(8) > most ? (most - Ui.S(8)) / Controls.Count : s.Needed, Height - Ui.S(8));
                 x += s.Width;
             }
             return x + Ui.S(4);
@@ -867,12 +878,80 @@ namespace Hades.Installer
         }
     }
 
-    // A row that opens something: its name, what is there, and an arrow
+    // The first of the tools, over the whole width: black, with the eclipse at its right
+    sealed class Tile : Button
+    {
+        string detail = "";
+        Bitmap picture;
+        const int Light = 330; // (unscaled) how wide the part with the eclipse is
+        const TextFormatFlags Flags = TextFormatFlags.Left | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+
+        public Tile()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            UseMnemonic = false;
+        }
+
+        public string Sign;
+        public string Detail
+        {
+            get { return detail; }
+            set { if (detail != value) { detail = value; AccessibleDescription = value; Invalidate(); } }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && picture != null) { picture.Dispose(); picture = null; }
+            base.Dispose(disposing);
+        }
+
+        int Room { get { return Width - Ui.S(Ui.Contrast ? 48 : 24 + Light); } }
+
+        // How tall (unscaled) it has to be for its words at its width
+        public int Needed(int least)
+        {
+            return Math.Max(least, (int)Math.Ceiling((Ui.LinesHeight(null, Text, Ui.F(22f, "semi"), Room, Flags) + Ui.LinesHeight(null, detail, Ui.F(16.5f), Room, Flags)) / Ui.Scale) + 42 + 4 + 40);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Art.Under(this));
+            Art.Fill(g, new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), Ui.Sf(28), Ui.Hero, Ui.HeroHair, Ui.Sf(1.5f));
+            if (!Ui.Contrast)
+            {
+                int w = Ui.S(Light);
+                if (picture == null || picture.Width != w || picture.Height != Height)
+                {
+                    if (picture != null) picture.Dispose();
+                    picture = Ui.Eclipse(w, Height, Ui.Sf(190), Height * 0.55f, Ui.Sf(62));
+                }
+                Region before = g.Clip;
+                using (GraphicsPath p = Ui.Round(new RectangleF(Ui.Sf(2), Ui.Sf(2), Width - Ui.Sf(4) - 0.5f, Height - Ui.Sf(4) - 0.5f), Ui.Sf(26))) g.SetClip(p, CombineMode.Intersect);
+                g.DrawImageUnscaled(picture, Width - w, 0);
+                g.Clip = before;
+            }
+            if (Focused && ShowFocusCues) Art.Focus(g, Width, Height, Ui.Sf(28));
+            int name = Ui.LinesHeight(g, Text, Ui.F(22f, "semi"), Room, Flags), more = Ui.LinesHeight(g, detail, Ui.F(16.5f), Room, Flags);
+            int y = (Height - Ui.S(42) - name - Ui.S(4) - more) / 2;
+            Art.Icon(g, Sign, Ui.Sf(24), y, Ui.Sf(32), Ui.HeroWarm);
+            y += Ui.S(42);
+            Ui.Draw(g, Text, Ui.F(22f, "semi"), new Rectangle(Ui.S(24), y, Room, name + 1), Ui.HeroText, Flags);
+            Ui.Draw(g, detail, Ui.F(16.5f), new Rectangle(Ui.S(24), y + name + Ui.S(4), Room, more + 1), Ui.HeroSoft, Flags);
+        }
+    }
+
+    // A row that opens something: its name, what is there, and an arrow; Sign: an icon before them
     sealed class RowButton : Button
     {
         string detail = "";
         bool hover;
+        public string Sign;
         const TextFormatFlags Flags = TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+        const TextFormatFlags Lines = TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
 
         public RowButton()
         {
@@ -888,6 +967,14 @@ namespace Hades.Installer
             set { if (detail != value) { detail = value; AccessibleDescription = value; Invalidate(); } }
         }
 
+        int Room { get { return Width - Ui.S(20 + 52 + (Sign != null ? 46 : 0)); } }
+
+        // How tall (unscaled) a row with an icon has to be for its words at its width
+        public int Needed(int least)
+        {
+            return Math.Max(least, (int)Math.Ceiling((Ui.LinesHeight(null, Text, Ui.F(17f, "medium"), Room, Lines) + Ui.LinesHeight(null, detail, Ui.F(15f), Room, Lines)) / Ui.Scale) + 24);
+        }
+
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
@@ -897,11 +984,26 @@ namespace Hades.Installer
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Art.Under(this));
-            Art.Fill(g, new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), Math.Min(Ui.Sf(28), Height / 2f), hover && Enabled ? Ui.Surface2 : Ui.Surface, Ui.Hair, Ui.Sf(1.5f));
+            // (a row that lies on a panel is a little lighter than it)
+            Color still = Art.Under(this) == Ui.Surface ? Ui.Surface2 : Ui.Surface, over = still == Ui.Surface ? Ui.Surface2 : Ui.QuietHover;
+            Art.Fill(g, new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), Math.Min(Ui.Sf(Sign != null ? 20 : 28), Height / 2f), hover && Enabled ? over : still, Ui.Hair,
+                     still == Ui.Surface || Ui.Contrast ? Ui.Sf(1.5f) : 0);
             if (Focused && ShowFocusCues) Art.Focus(g, Width, Height, Math.Min(Ui.Sf(28), Height / 2f));
-            int w = Width - Ui.S(20 + 52), mid = Height / 2;
-            Ui.Draw(g, Text, Ui.F(17f, "medium"), new Rectangle(Ui.S(20), mid - Ui.S(23), w, Ui.S(24)), Enabled ? Ui.Text : Ui.DisabledText, Flags);
-            Ui.Draw(g, detail, Ui.F(15f), new Rectangle(Ui.S(20), mid + Ui.S(1), w, Ui.S(21)), Enabled ? Ui.Faint : Ui.DisabledText, Flags);
+            int w = Room, mid = Height / 2;
+            if (Sign != null)
+            {
+                // (what it opens is said in full, on as many lines as it takes)
+                int x = Ui.S(20 + 46), name = Ui.LinesHeight(g, Text, Ui.F(17f, "medium"), w, Lines), more = Ui.LinesHeight(g, detail, Ui.F(15f), w, Lines);
+                int y = (Height - name - more) / 2;
+                Art.Icon(g, Sign, Ui.Sf(22), mid - Ui.Sf(14), Ui.Sf(28), Enabled ? Ui.WarmText : Ui.DisabledText);
+                Ui.Draw(g, Text, Ui.F(17f, "medium"), new Rectangle(x, y, w, name + 1), Enabled ? Ui.Text : Ui.DisabledText, Lines);
+                Ui.Draw(g, detail, Ui.F(15f), new Rectangle(x, y + name, w, more + 1), Enabled ? Ui.Faint : Ui.DisabledText, Lines);
+            }
+            else
+            {
+                Ui.Draw(g, Text, Ui.F(17f, "medium"), new Rectangle(Ui.S(20), mid - Ui.S(23), w, Ui.S(24)), Enabled ? Ui.Text : Ui.DisabledText, Flags);
+                Ui.Draw(g, detail, Ui.F(15f), new Rectangle(Ui.S(20), mid + Ui.S(1), w, Ui.S(21)), Enabled ? Ui.Faint : Ui.DisabledText, Flags);
+            }
             Art.Icon(g, "next", Width - Ui.Sf(44), mid - Ui.Sf(11), Ui.Sf(22), Enabled ? Ui.Soft : Ui.DisabledText);
         }
     }

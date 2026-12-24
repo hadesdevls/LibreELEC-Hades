@@ -143,24 +143,25 @@ namespace Hades.Installer
 
         public string Title { get { return ShownName + " (" + Words.Size(Size) + ")"; } }
 
-        public string Detail
+        public string Detail { get { return Known(true); } }
+        // The same for its card, where a mark says that it has Hades (Art.Disk)
+        public string OnCard { get { return Known(false); } }
+
+        string Known(bool whole)
         {
-            get
-            {
-                // (a list of what is known of it, each item whole)
-                var items = new List<string> { BusName };
-                if (HasHades) items.Add(L.T("has LibreELEC Hades"));
-                if (Volumes.Count == 0)
-                    items.Add(Partitions.Count == 0 ? L.T("empty (no partitions)")
-                                                    : L.T("no drive letter in Windows"));
-                foreach (VolumeInfo v in Volumes)
-                    items.Add(v.Label.Length > 0
-                                  ? v.Ready ? L.F("{0}: \"{1}\" {2} used", v.Letter, v.Label, Words.Size(v.Used))
-                                            : L.F("{0}: \"{1}\"", v.Letter, v.Label)
-                                  : v.Ready ? L.F("{0}: {1} used", v.Letter, Words.Size(v.Used))
-                                            : v.Letter + ":");
-                return L.List(items.ToArray());
-            }
+            // (a list of what is known of it, each item whole)
+            var items = new List<string> { BusName };
+            if (HasHades && whole) items.Add(L.T("has LibreELEC Hades"));
+            if (Volumes.Count == 0)
+                items.Add(Partitions.Count == 0 ? L.T("empty (no partitions)")
+                                                : L.T("no drive letter in Windows"));
+            foreach (VolumeInfo v in Volumes)
+                items.Add(v.Label.Length > 0
+                              ? v.Ready ? L.F("{0}: \"{1}\" {2} used", v.Letter, v.Label, Words.Size(v.Used))
+                                        : L.F("{0}: \"{1}\"", v.Letter, v.Label)
+                              : v.Ready ? L.F("{0}: {1} used", v.Letter, Words.Size(v.Used))
+                                        : v.Letter + ":");
+            return L.List(items.ToArray());
         }
     }
 

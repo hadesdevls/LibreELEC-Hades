@@ -689,6 +689,31 @@ namespace Hades.Installer
             return false;
         }
 
+        // The disks of this PC that have Hades, among those that the installer would offer: never the disk of Windows nor a protected one,
+        // but also one that holds this program or files of the user, as they are only read. what: who asks, for the log.
+        public static List<DiskInfo> WithHades(string what)
+        {
+            var found = new List<DiskInfo>();
+            Keep all = Keeping(null), windows = new Keep();
+            windows.Windows = all.Windows;
+            windows.WindowsDisks.AddRange(all.WindowsDisks);
+            List<string> guarded = Protected();
+            foreach (DiskInfo d in List())
+            {
+                string why = Classify(d, d.Removable ? Place.Usb : Place.Internal, 0, windows, guarded);
+                if (why != null)
+                {
+                    Log.Line(what + ": disk " + d.Number + " not looked at: " + why);
+                    continue;
+                }
+                PartitionInfo system, storage;
+                if (d.PartitionStyle != 2 || !FindHades(d, out system, out storage)) continue;
+                d.HasHades = true;
+                found.Add(d);
+            }
+            return found;
+        }
+
         // The partition of Hades, of its two, that something that must be kept is on, or null. It happens
         // with a disk that was written as a USB drive is and then put inside the PC: Windows gives its
         // system partition a letter, and the image or this program may have been copied to it. Such a

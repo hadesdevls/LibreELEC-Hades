@@ -26,6 +26,9 @@ namespace Hades.Installer
         }
     }
 
+    // What the window shows, one at a time next to the bar at the left; from Tools on, the pages of WindowTools.cs
+    enum Page { Install, Options, Work, Done, Tools, Look }
+
     sealed partial class MainForm : Form
     {
         // What Hades sees of the other disks when it is inside the PC: the last line of the two texts below.
@@ -58,12 +61,10 @@ namespace Hades.Installer
                    OtherDisksText(plan, false);
         }
 
-        // What the window shows, one at a time next to the bar at the left
-        enum Page { Install, Options, Work, Done }
         Page page = Page.Install;
 
         readonly Panel rail = new Panel();               // the bar at the left: the mark, the places, the restart and the language
-        readonly RailButton railInstall = new RailButton(), railRestart = new RailButton(), railLanguage = new RailButton();
+        readonly RailButton railInstall = new RailButton(), railTools = new RailButton(), railRestart = new RailButton(), railLanguage = new RailButton();
         bool shortcutWanted;     // whether the person asked for a shortcut on the desktop (the question of the restart starts so)
 
         // installing and updating: the image, the drives, what is asked of the one that is chosen ...
@@ -167,11 +168,13 @@ namespace Hades.Installer
             rail.Paint += PaintRail;
             railInstall.Sign = "install";
             railInstall.Click += delegate { Go(Page.Install); };
+            railTools.Sign = "tools";
+            railTools.Click += delegate { Go(Page.Tools); };
             railRestart.Sign = "restart";
             railRestart.Click += delegate { AskRestart(); };
             railLanguage.Sign = "globe";
             railLanguage.Click += delegate { ShowLanguages(); };
-            rail.Controls.AddRange(new Control[] { railInstall, railRestart, railLanguage });
+            rail.Controls.AddRange(new Control[] { railInstall, railTools, railRestart, railLanguage });
 
             imageBox.Paint += PaintImage;
             download.Click += delegate { ChooseDownload(); };
@@ -190,7 +193,7 @@ namespace Hades.Installer
             refresh.Click += delegate { LoadDisks(); };
             refresh.Sign = "refresh";
             details.LinkClicked += delegate { ShowDetails(); };
-            remove.LinkClicked += delegate { StartRemove(); };
+            remove.LinkClicked += delegate { StartRemove(list.SelectedItem as DiskInfo, Where); };
 
             beside.Checked = true;
             beside.CheckedChanged += delegate { if (beside.Checked) UpdateState(); };
@@ -247,12 +250,14 @@ namespace Hades.Installer
         }
 
         // Another page, from the bar at the left or from a button of this one (not while a disk is worked on: the page of the work stays)
-        void Go(Page to)
+        internal void Go(Page to)
         {
             if (busy) return;
             if (done) HideDone();
             page = to;
             ShowPage();
+            if (tool != null) tool.First.Focus();
+            else Flow(); // (it was not laid out while another page was on show)
             if (to == Page.Options) back.Focus();
         }
 
@@ -265,7 +270,9 @@ namespace Hades.Installer
             hero.Visible = now == Page.Install || now == Page.Options;
             stages.Visible = now == Page.Work;
             donePanel.Visible = now == Page.Done;
-            railInstall.Here = true;
+            ShowTool(now);
+            railInstall.Here = tool == null;
+            railTools.Here = tool != null;
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -291,6 +298,7 @@ namespace Hades.Installer
             windowHigh = WindowHeight; // (as tall as the texts of this language make it: Flow, BuildDone)
             Text = L.T("LibreELEC Hades Installer");
             railInstall.Text = L.T("Install");
+            railTools.Text = L.T("Tools");
             railRestart.Text = L.T("Restart into Hades");
             railLanguage.Text = L.Names[Array.IndexOf(L.Codes, L.Language)]; // (in its own language, as in the list that it opens)
             // Translators: said by a screen reader of the button that names the language in use and opens the list of the languages
@@ -324,6 +332,7 @@ namespace Hades.Installer
             diagnostics.Text = L.T("Save diagnostics");
             update.Text = L.T("Update");
             close.Text = L.T("Close");
+            ToolWords();
         }
 
         // The list of the languages, each by its name in its own language, under the link that names the one in use
@@ -432,6 +441,7 @@ namespace Hades.Installer
             if (busy) return;
             if (done) { doneSkippedDevices = true; return; }
             LoadDisks();
+            if (tool != null) tool.Devices();
         }
 
         // The window on a display of another scale (WM_DPICHANGED, or a handle made on one): everything is laid out again,
@@ -985,7 +995,7 @@ namespace Hades.Installer
                 said = scanning || plan == null || !plan.Scanned ? L.T("Reading the image...") : "";
             imageButton.Enabled = download.Enabled = list.Enabled = usb.Enabled = !busy;
             refresh.Enabled = !busy && reading == 0;
-            railInstall.Enabled = railRestart.Enabled = railLanguage.Enabled = !busy;
+            railInstall.Enabled = railTools.Enabled = railRestart.Enabled = railLanguage.Enabled = !busy;
             missing.Enabled = details.Enabled = remove.Enabled = moreOptions.Enabled = !busy;
 
             // The box of the diagnostics. An image from before them has no switch to turn on: the box is off
@@ -1050,7 +1060,8 @@ namespace Hades.Installer
                           : L.T("Secure Boot is turned on in this PC: to start Hades, turn it off in the BIOS. You can turn it back on afterwards"), true));
             Tell(busy ? status : said);
             ShowPage();
-            Flow();
+            if (tool != null) ArrangeTool();
+            else Flow();
             // Secure Boot needs the image read through, once (where the boot loader and the kernel are)
             if (wantSecure && usable && !busy && plan != null && !plan.Scanned && !scanning) Scan();
         }
@@ -1085,6 +1096,7 @@ namespace Hades.Installer
             public bool Slowly;        // read them off the thread of the window, as those of this PC
             public List<DiskInfo> Secure = new List<DiskInfo>();      // those whose Hades has its certificate of Secure Boot
             public Enroll.Look Look = new Enroll.Look();               // what the PC says (BitLocker, the CA of Microsoft)
+            public PcReading This = new PcReading();                   // ... of its graphics card and of its displays
         }
         public static TestData Test;
 #pragma warning restore 649

@@ -366,9 +366,14 @@ namespace Hades.Installer
             catch (Exception e) { Log.Line("secure boot: the pending request could not be looked at: " + e.Message); }
         }
 
-        void StartRemove()
+        // From the page of the tools: the drive that is chosen there
+        internal void RemoveFrom(DiskInfo disk)
         {
-            var disk = list.SelectedItem as DiskInfo;
+            if (disk != null) StartRemove(disk, disk.Removable ? Place.Usb : Place.Internal);
+        }
+
+        void StartRemove(DiskInfo disk, Place place)
+        {
             if (busy || reading > 0) return;
             if (disk == null || !disk.HasHades)
             {
@@ -378,7 +383,6 @@ namespace Hades.Installer
                     "If the whole disk was for Hades, it is left empty and ready for Windows."));
                 return;
             }
-            Place place = Where;
             string image = imagePath; // (the image that is chosen is not erased either)
             // (what would be deleted, read before the question, which names it: Uninstall reads it all again, and does nothing
             // when it is not what was said)

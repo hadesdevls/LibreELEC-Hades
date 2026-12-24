@@ -12,15 +12,16 @@ namespace Hades.Installer
         // Every number is in pixels of a display at 100 % and goes through Ui.S: this is run again when the window is moved to a
         // display of another scale.
         const int WindowWidth = 1112, WindowHeight = 688, RailWidth = 124, Edge = 22, Left0 = RailWidth + Edge,
-                  Main = 610, Between = 16, Side = 318, Whole = Main + Between + Side; // (the content: what is asked, and the black panel)
+                  Main = 610, Between = 16, Side = 318; // (the content: what is asked, and the black panel)
+        internal const int Whole = Main + Between + Side;
         // How tall the window is: WindowHeight, or more where a translation needs it (Flow, BuildDone). It stays so for the language
         // and the scale (LayoutAll and SetTexts start it again), so that the window does not jump as the choices change.
         int windowHigh = WindowHeight;
 
-        static void R(Control c, int x, int y, int w, int h) { c.SetBounds(Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(h)); }
+        internal static void R(Control c, int x, int y, int w, int h) { c.SetBounds(Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(h)); }
 
         // a text as tall as it is at that width (never less than least); its foot
-        static int T(Say text, int x, int y, int w, int least = 0)
+        internal static int T(Say text, int x, int y, int w, int least = 0)
         {
             R(text, x, y, w, Math.Max(1, least));
             int tall = Math.Max(least, (int)Math.Ceiling(Ui.TextHeight(text) / Ui.Scale));
@@ -80,6 +81,7 @@ namespace Hades.Installer
             doneRestart.BackColor = Ui.Primary;
             doneRestart.ForeColor = Ui.PrimaryText;
             if (done) BuildDone();
+            else if (tool != null) ArrangeTool();
             else Flow();
             ResumeLayout(true);
             rail.Invalidate();
@@ -264,7 +266,7 @@ namespace Hades.Installer
             int high = windowHigh - 2 * Edge;
             rail.SetBounds(0, 0, Ui.S(RailWidth), Ui.S(windowHigh));
             int y = 86;
-            foreach (RailButton b in new[] { railInstall })
+            foreach (RailButton b in new[] { railInstall, railTools })
             {
                 R(b, 12, y, 100, 68);
                 b.Height = Ui.S(b.Needed(68));

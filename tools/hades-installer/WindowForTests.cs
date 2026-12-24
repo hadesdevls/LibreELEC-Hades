@@ -43,6 +43,9 @@ namespace Hades.Installer
         // (for the screenshots) the page of the options, and back
         public void ShowOptions() { Go(Page.Options); }
         public void ShowInstall() { Go(Page.Install); }
+        // (for the tests) "Look again", or the button of the page of a tool that reads
+        public void LookAgain() { tool.Shown(); }
+        public Control ToolShown { get { return tool; } }
         // (for the tests) a device that came or went, and a display of another scale, as the window takes them from Windows
         public void DevicesChangedForTest() { DevicesChanged(); }
         public void ScaleChangedForTest(float scale) { ScaleChanged(scale); }

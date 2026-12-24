@@ -350,20 +350,10 @@ namespace Hades.Installer
         public static List<HadesDisk> HadesDisks()
         {
             var found = new List<HadesDisk>();
-            Keep all = Disks.Keeping(null), windows = new Keep();
-            windows.Windows = all.Windows;
-            windows.WindowsDisks.AddRange(all.WindowsDisks);
-            List<string> guarded = Disks.Protected();
-            foreach (DiskInfo d in Disks.List())
+            foreach (DiskInfo d in Disks.WithHades("restart into Hades"))
             {
-                string why = Disks.Classify(d, d.Removable ? Place.Usb : Place.Internal, 0, windows, guarded);
-                if (why != null)
-                {
-                    Log.Line("restart into Hades: disk " + d.Number + " not looked at: " + why);
-                    continue;
-                }
                 PartitionInfo system, storage;
-                if (d.PartitionStyle != 2 || !Disks.FindHades(d, out system, out storage)) continue;
+                if (!Disks.FindHades(d, out system, out storage)) continue;
                 var h = new HadesDisk();
                 h.Disk = d.Number;
                 h.Name = d.ShownName;

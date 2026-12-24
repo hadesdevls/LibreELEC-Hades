@@ -200,7 +200,7 @@ namespace Hades.Installer
             ShowPage();
             // (UpdateState is not called: what it would set is behind this page, and is set when it goes)
             doneSkippedState = true;
-            railInstall.Enabled = railRestart.Enabled = railLanguage.Enabled = true;
+            railInstall.Enabled = railTools.Enabled = railRestart.Enabled = railLanguage.Enabled = true;
             doneRestart.Focus();
         }
 
