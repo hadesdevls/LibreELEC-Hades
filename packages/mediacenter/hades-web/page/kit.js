@@ -87,12 +87,19 @@ export function opener(name, help, ...inside) {
   return el('div', {class: 'opener'}, line.node, opens);
 }
 
+/** The one that is chosen, into sight, in a line that may be longer than what holds it */
+const chosen = node => {
+  const one = node.querySelector('[aria-pressed=true]')?.getBoundingClientRect(), all = node.getBoundingClientRect();
+  if (one?.width && (one.left < all.left + 4 || one.right > all.right - 4))
+    node.scrollLeft += (one.left + one.right - all.left - all.right) / 2;
+};
 /** One of a few, in sight: options [[id, name]] */
 export function seg(name, options, pick, now) {
   const node = el('div', {class: 'seg', role: 'group', 'aria-label': name});
   const use = id => {
     for (const one of node.children)
       set(one, {'aria-pressed': String(one.dataset.id === String(id))});
+    chosen(node);
   };
   node.append(...options.map(([id, text]) => el('button', {type: 'button', 'data-id': id, text, on: {click: () => {
     use(id);
@@ -105,19 +112,13 @@ export function seg(name, options, pick, now) {
 export function pills(name, pick) {
   const node = el('div', {class: 'pills', role: 'group', 'aria-label': name});
   let was = null;
-  // (the one that is chosen comes into sight; and then the line stays where a finger leaves it)
-  const show = () => {
-    const one = node.querySelector('[aria-pressed=true]')?.getBoundingClientRect(), all = node.getBoundingClientRect();
-    if (one && (one.left < all.left + 12 || one.right > all.right - 12))
-      node.scrollLeft += (one.left + one.right - all.left - all.right) / 2;
-  };
   return {node, set(options, now) {
     const made = fill(node, options, () => options.map(([id, text]) =>
       el('button', {type: 'button', 'data-id': id, text, dir: 'auto', on: {click: () => pick(id)}})));
     for (const one of node.children)
       set(one, {'aria-pressed': String(one.dataset.id === String(now))});
     if (made || was !== now)
-      requestAnimationFrame(show);
+      requestAnimationFrame(() => chosen(node)); // (and then the line stays where a finger leaves it)
     was = now;
   }};
 }

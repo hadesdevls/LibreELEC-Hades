@@ -5,7 +5,8 @@
 import {el, set, fill, button, hide} from './dom.js';
 import {state} from './link.js';
 import {page, part, seg, toggle, row, note, cap} from './kit.js';
-import {analyser, screen, stage, curve, curveWords, graph, stats, past, apart} from './meters.js';
+import {analyser, screen, stage, curve, curveWords, stats} from './meters.js';
+import {views, freezer, own} from './views.js';
 import {profiles, controls, isFirst, chips, hold, saving, route, advanced, inUse} from './look.js';
 import {rules} from './rules.js';
 import {halves} from './halves.js';
@@ -63,62 +64,32 @@ function look(shell, node, told) {
   }};
 }
 
-const METERS = () => [['wave', t('meter.wave')], ['hist', t('meter.hist')], ['chart', t('meter.chart')]];
-export const meterWords = which => ({wave: t('meter.wave.why'), hist: t('meter.hist.why'), chart: t('meter.chart.why')})[which];
-/** Which meter, and by colour or not: the same in the page, in Picture tuning and in the window of their own */
-export function choice(eyes, redraw) {
-  const own = {which: 'wave', rgb: false};
-  const change = () => {
-    set(colours, {'aria-pressed': String(own.rgb), class: own.rgb ? 'btn on' : 'btn', hidden: own.which !== 'wave'});
-    redraw(own);
-    eyes.again();
-  };
-  const pick = seg(t('meters'), METERS(), id => {
-    own.which = id;
-    change();
-  }, 'wave');
-  const colours = button({name: t('meter.colours'), class: 'btn', 'aria-pressed': 'false', run: () => {
-    own.rgb = !own.rgb;
-    change();
-  }});
-  const freeze = button({name: t('meter.freeze'), icon: 'freeze', class: 'btn', 'aria-pressed': 'false', run: () => {
-    const on = !eyes.frozen();
-    eyes.freeze(on);
-    set(freeze, {'aria-pressed': String(on), class: on ? 'btn on' : 'btn'});
-    set(freeze.lastChild, {text: on ? t('meter.go') : t('meter.freeze')});
-  }});
-  return {own, pick, colours, freeze};
-}
-
 function meters(shell, node) {
-  const eyes = analyser(node), view = screen({meters: eyes}), numbers = stats(advanced.on, view),
-    why = el('p', {class: 'cap', text: meterWords('wave')});
-  const tools = choice(eyes, own => set(why, {text: meterWords(own.which)}));
-  const place = graph(() => tools.own.which, () => tools.own.rgb, w => tools.own.which === 'chart' ? .8 : w < 520 ? .74 : .56);
-  eyes.add(place, numbers);
-  const light = past(w => w < 520 ? .4 : .2, null), wide = matchMedia('(min-width: 1180px)').matches;
+  const eyes = analyser(node), view = screen({meters: eyes}), numbers = stats(advanced.on, view);
+  const two = el('div', {class: 'wide2'}), changed = which => set(two, {class: which === 'all' ? 'wide2 all' : 'wide2'});
+  const drawn = views(eyes, {whole: true, changed});
+  eyes.add(numbers);
+  const wide = matchMedia('(min-width: 1180px)').matches, same = toggle({name: t('meter.fixed'), help: t('meter.fixed.why'), run: on => {
+    eyes.fix(on);
+    same.set({on});
+  }});
+  const show = on => {
+    more.set({on});
+    hide(same.node, !on);
+  };
   const more = toggle({name: t('meter.more'), run: on => {
     advanced.use(on);
-    more.set({on});
+    show(on);
     eyes.again();
   }});
-  more.set({on: advanced.on()});
-  node.append(el('div', {class: 'wide2'},
-    el('div', {}, stage(view), el('div', {class: 'acts'}, tools.freeze, tools.colours,
-      wide && button({name: t('meter.window'), icon: 'window', bare: true, class: 'round', run: own})), numbers.node,
-      el('div', {class: 'group'}, more.node)),
-    el('div', {}, el('section', {}, tools.pick.node, place.node, why), part(t('past'), light.node, light.says, cap(t('past.why'))))));
+  same.set({on: eyes.fixed()});
+  show(advanced.on());
+  two.append(el('div', {}, stage(view), el('div', {class: 'acts'}, freezer(eyes),
+    wide && button({name: t('meter.window'), icon: 'window', bare: true, class: 'round', run: own})), numbers.node,
+    el('div', {class: 'group'}, more.node, same.node)),
+    el('div', {}, el('section', {}, drawn.pick, drawn.node)));
+  node.append(two);
   return {update() {}};
-}
-/** The meters in a window of their own */
-export function own() {
-  apart(`${t('meters')} - LibreELEC Hades`, () => {
-    const node = el('div', {class: 'apart-in'}), eyes = analyser(node), numbers = stats(() => true), tools = choice(eyes, () => {});
-    const place = graph(() => tools.own.which, () => tools.own.rgb, 0);
-    eyes.add(place, numbers);
-    node.append(el('div', {class: 'bar2'}, tools.pick.node, tools.freeze, tools.colours), place.node, numbers.node);
-    return node;
-  });
 }
 
 // ------------------------------------------------------------------------------------------- the test pictures

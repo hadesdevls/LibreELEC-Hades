@@ -431,7 +431,7 @@ function scale(now) {
 export function graph(which, byColour, ratio) {
   let now = null, data = null;
   const wave = (x, w, h) => {
-    const b = {l: 46, r: w - 12, t: 14, b: h - 14}, planes = byColour() ? 3 : 1, across = (b.r - b.l) / planes;
+    const b = {l: 60, r: w - 12, t: 14, b: h - 14}, planes = byColour() ? 3 : 1, across = (b.r - b.l) / planes;
     const {marks, top} = scale(now), Y = p => b.b - p / top * (b.b - b.t);
     axis(x, b, marks, Y);
     const picture = new Plate(planes * 128, 64), p = picture.x.createImageData(planes * 128, 64);
@@ -618,7 +618,7 @@ export function stats(all, view) {
   }};
 }
 
-const BEFORE = 46, AFTER = 12; // at its left, for the lights, and at its right
+const BEFORE = 60, AFTER = 12; // at its left, for the lights, and at its right
 /** The light of the film from its start to its end, as far as somebody saw it; and the pictures that came late */
 export function past(ratio, seek) {
   const seen = new Map(), says = el('p', {class: 'small num past-says'});

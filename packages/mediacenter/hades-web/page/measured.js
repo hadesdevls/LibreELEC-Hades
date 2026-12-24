@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026-present Hades
 //
-// The numbers of the analyser, without anything of a page: the light that each step of a histogram is, and how far up the
-// drawings go.
+// The numbers of the analyser, without anything of a page: the light that each step of a histogram is, how far up the
+// drawings go, and what the light of the film became in words that can be said of it.
 import {pq, nits} from './shape.js';
 
 const HLG = v => 1000 * (v <= .5 ? v * v / 3 : (Math.exp((v - .55991073) / .17883277) + .28466892) / 12) ** 1.2;
@@ -24,6 +24,9 @@ export function lights(one) {
 /** One of its figures in nits: those of SDR come as a share of its white */
 export const inNits = (one, name) => one?.[name] === undefined ? undefined
   : one.t === 'SDR' ? lights(one).of((one.scale?.[0] || 0) + one[name] / 100 * ((one.scale?.[1] ?? 1) - (one.scale?.[0] || 0))) : one[name];
+
+/** A light as a share of the white of a side in SDR, in percent of its signal */
+export const share = (one, n) => 100 * (lights(one).at(n) - (one.scale?.[0] || 0)) / ((one.scale?.[1] ?? 1) - (one.scale?.[0] || 0));
 
 /** A histogram (256 steps of its own scale) in so many columns of another: light(0 to 1): the light at each place of that one */
 export function columns(list, one, count, light) {
@@ -80,3 +83,34 @@ export class Reach {
     return this.fixed ? 1e4 : this.#top;
   }
 }
+
+const SAME = .005; // of the scale of the eye: some 4 % of a light, which nobody tells apart
+const UNSEEN = .1; // nits: under it the figures of a picture are too few to say anything
+/**
+ * What the light of the film became, from what was measured of both sides: {what: 'same', 'both' (some of it up and some
+ * down), or 'down' or 'up' with where: 'all', 'above' or 'below' the light `from`, with the rest as it was, or 'some'};
+ * null: it is not known
+ */
+export function became(curve) {
+  const all = (curve || []).filter(([film]) => film >= UNSEEN).map(([film, shown]) => [film, pq(shown) - pq(film)]);
+  if (!all.length)
+    return null;
+  const ways = all.map(([, by]) => Math.abs(by) > SAME ? Math.sign(by) : 0), count = way => ways.filter(w => w === way).length;
+  const [up, down] = [count(1), count(-1)], way = up > down ? 1 : -1;
+  if (!up && !down)
+    return {what: 'same'};
+  // (a figure in ten that goes another way is of a scene with few pixels there)
+  const few = list => list.length && list.filter(w => w).length <= list.length / 10;
+  if (Math.min(up, down) > all.length / 10)
+    return {what: 'both'};
+  const what = way < 0 ? 'down' : 'up', above = ways.findLastIndex(w => w !== way) + 1, below = ways.findIndex(w => w !== way);
+  if (below < 0)
+    return {what, where: 'all'};
+  if (above < all.length && few(ways.slice(0, above)))
+    return {what, where: 'above', from: all[above - 1][0]};
+  if (below > 0 && few(ways.slice(below)))
+    return {what, where: 'below', from: all[below][0]};
+  return {what, where: 'some'};
+}
+/** A light as it is said: two figures of it */
+export const about = n => n <= 0 ? 0 : +n.toPrecision(2);
