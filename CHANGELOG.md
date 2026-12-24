@@ -178,7 +178,7 @@ These come from your logs, and most were checked with simulated hardware. If one
 - **Dolby Vision converted with the clip trim of level 8:** where the two targets nearest to your display cannot be told apart, no clip trim is used, whatever the order of the blocks. A third target could hide that, and the picture then depended on the order.
 - **HDR10+ tone curves of 10 to 15 anchors:** more of them now go out over HDMI as a curve of nine. The limit of 2.0 stays (nowhere further than 3/1023 from the original), and the others still give plain HDR10.
 - **SDR menus in BT.2020** (*Settings > System > HDR > SDR output*, Expert, off): for a projector or TV set to take SDR in BT.2020, also between videos. Hades shows the menus that way and keeps it only if you confirm the colors within 15 seconds. The menus in HDR10 and in Dolby Vision go first, and videos keep their own settings.
-- **Dolby Vision for one SDR video:** where *Dolby Vision for the menus* has been confirmed on this connection, the output button of the player information also plays an SDR video in that signal, and goes back. The choice ends with the video.
+- **Dolby Vision for one SDR video:** where *Dolby Vision for the menus* has been confirmed on this connection, the output button of the player information also plays an SDR video in that signal, and goes back. It is not offered for a video in 3D or in BT.2020, and the choice ends with the video.
 - **Dolby Vision through a DisplayPort to HDMI converter** (issue #57): the check now shows color patches and ramps with their names, so that wrong colors can be seen, and a check that is interrupted leaves your answer of before.
 - **Another build from the settings** (*Settings > LibreELEC > Updates > Install another build*): a system installed without the Secure Boot of Hades can install a Generic x86-64 `.tar` or `.img.gz` of another build, official LibreELEC too. It asks at the computer when it starts, and backs up your settings first ([switching builds](docs/updates.md#switching-builds)).
 - **The `Update` folder from Windows:** *Settings > LibreELEC > Services > Samba > How to connect* says which login opens it and the other system folders, and guests of the media folders find the same in `Update - Help`. What is shared does not change.
@@ -198,7 +198,7 @@ These come from your logs, and most were checked with simulated hardware. If one
 - FFmpeg 9.1 with its maintenance fixes up to `c04ebf51dcbb` (`ffmpeg-9993-22` to `ffmpeg-9993-38`), glibc 2.44 up to `130a7a71ac16` (`glibc-9088` to `glibc-9098`), three more fixes of GRUB 2.16 (`grub-9025` to `grub-9027`, the same SBAT level), libplacebo at `56c9a572529f` (API 420), libinput 1.33.1, libpciaccess 0.19.1, talloc 2.6.0 and flex 2.7.22.
 - LibreELEC `master` up to `d372c9bebd6b` and Kodi 22 (Piers) up to `c482bfbaa174`. Linux 7.4-rc7, Mesa 26.3.2, NVIDIA 620.85.02 and 580.196.11 and the installer for Windows are those of 2.0.
 - `tools/regress` gained the tests of each change.
-- SDR menus in BT.2020 and Dolby Vision for one SDR video had not been seen on a display when 2.0.1 came out; [What has been tested](docs/tested.md) says what has been since.
+- When 2.0.1 came out, it had been tested on the host and in virtual machines: what it changes in the output of the picture had not been seen on a display, nor TrueHD after a jump heard on a receiver. [What has been tested](docs/tested.md) says what has been since.
 
 ### Credits
 
