@@ -1,0 +1,505 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:34:00 +0000
+Subject: [PATCH] [Hades][dvbridge] keep a layer that comes late with its own
+ pictures
+
+One track of two Dolby Vision layers has the enhancement access unit of
+a picture in the packet of the base picture that is decoded at the same
+place, and both layers number the same pictures. A file that joined two
+clips whose layers did not have the same number of pictures does not
+hold to that from the join on: every packet brings the layer of the
+picture before it, or after it, and at the join an access unit repeats
+a number that its sequence already had.
+
+That unit waited at the head of the queue for a base picture that was
+not to come. Nothing after it was decoded until the queue was full; the
+layer then started again at a place counted in packets, one picture
+apart from its own, and stayed so to the end of the video: every
+picture was drawn with the residual of its neighbour.
+
+- An access unit of the layer that repeats a picture of its sequence is
+  passed over, and the ones after it go on being paired by their
+  numbers: the join costs no picture. How many packets the layer comes
+  late from there on is kept with the time of that packet, over seeks,
+  and a start whose place is counted in packets takes it into account.
+- When the video is taken up after such a join, which was then never
+  seen, or the layer had a picture fewer and not one more, the
+  random-access pictures say it: the same types and numbers in both
+  layers, always as many packets apart, at uneven distances, and paired
+  with others. Four in a row start the layer again, in its place, once
+  a place. Two layers that were not coded together do not give that.
+- Two random-access pictures of one number in the same packet, where
+  the layer comes late, are two sequences that start in a row, and not
+  one picture.
+
+The log says from which time on the layer comes late, and by how many
+packets.
+---
+ tools/dvbridge/dvbridge_fel.c                 | 271 +++++++++++++++++-
+ tools/dvbridge/dvbridge_fel.h                 |   9 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  13 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |   1 +
+ 4 files changed, 283 insertions(+), 11 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_fel.c b/tools/dvbridge/dvbridge_fel.c
+index 0412eb4eaf6136c27c5b5d537bfcba2ead6e397b..b79891b4781e94f438fb6164e267c65c4af64fcf 100644
+--- a/tools/dvbridge/dvbridge_fel.c
++++ b/tools/dvbridge/dvbridge_fel.c
+@@ -113,6 +113,13 @@ struct fel_reading {
+ /* the enhancement access units that the layer passes over while it waits for a picture to start at, by picture
+  * order: their RPUs, for their base pictures, once the place of the layer is known */
+ #define EARLY_MAX 64
++/* Hades: a layer that comes some packets late, or early (late_at()): the places of a stream where that changes that are
++ * kept, the picture orders of the last access units of the layer that a repeated one is looked for in, the most
++ * packets the two layers can be apart, and the random-access pictures in a row that have to say so (keys_match()) */
++#define LATE_PLACES 16
++#define REPEAT_SPAN 16
++#define LATE_PACKETS_MAX 4
++#define LATE_KEYS 4
+ 
+ /* As dovi_split frames what it gives: a length of this many bytes before every unit when the
+  * enhancement layer has an hvcC configuration, start codes (0) otherwise. */
+@@ -197,6 +204,15 @@ struct queued_au {
+     struct dvbridge_fel_rpu rpu;
+ };
+ 
++/* Hades: a random-access picture of a layer (keys_match()) */
++struct layer_key {
++    uint64_t packet;  /* the base packet that brought it, as submitted counts them */
++    int64_t pts;      /* and its time */
++    int64_t identity; /* as the pictures are paired by it */
++    int order;        /* its picture order count */
++    int type;         /* its unit type */
++};
++
+ struct dvbridge_fel {
+     AVBSFContext *split;
+     int layer_length_size; /* unit_length_size() of the packets split gives */
+@@ -290,11 +306,35 @@ struct dvbridge_fel {
+         bool pending;            /* a random-access picture of the layer waits for its place: the access units
+                                     from it on are queued and not decoded */
+         unsigned at;             /* its packet, counted as since */
++        int late;                /* late_at() there */
++        struct layer_key keys[2]; /* the two random-access pictures, for keys_match() once the layer starts */
+         int64_t layer_id;        /* its identity by the layer's own count */
+         unsigned layer_leading;
+         bool layer_leading_done;
+     } rank;
+     unsigned ranked; /* times the layer started at a place that was counted */
++    /* Hades: how many packets after the base picture of its number each picture of the layer comes, from the packet of
++     * time pts on (none before the first place): in the order of the stream, kept over a seek (late_at()). */
++    struct { int64_t pts; int late; } places[LATE_PLACES];
++    unsigned num_places;
++    unsigned late_common; /* random-access pictures shared by a packet while the layer is known to come late */
++    unsigned repeated;    /* access units of the layer that repeated a picture, and were passed over */
++    /* Hades: the picture orders of the last access units of the layer from its last random-access picture on, in
++     * decoding order (repeats_picture()) */
++    int recent_order[REPEAT_SPAN];
++    unsigned num_recent_order;
++    /* Hades: the random-access pictures of each layer that wait for the one of the other, while the layer is paired by
++     * picture order, and what the last ones said (keys_match()) */
++    struct layer_key keys[2][LATE_KEYS];
++    unsigned num_keys[2];
++    struct {
++        unsigned run;       /* in a row, of the two layers alike and as many packets apart */
++        int late;           /* ... these */
++        int64_t from;       /* the time of the packet of the first one of the base layer */
++        uint64_t last;      /* the packet of the last one */
++        uint64_t spacing;   /* from the first one to the second */
++        bool varied;        /* another spacing came after it */
++    } alike;
+     struct dvbridge_fel_wait wait; /* what the layer met while it waited for a picture to start at */
+     struct { int64_t identity, carrier; struct dvbridge_fel_rpu rpu; } early[EARLY_MAX];
+     unsigned num_early;
+@@ -858,6 +898,142 @@ static bool leading_type(int type)
+     return type >= 6 && type <= 9;
+ }
+ 
++/* Hades: how many packets after the base picture of its number each picture of the layer comes, at the packet of time
++ * pts (fewer than 0: before it).
++ *
++ * One track of two layers has the access unit of the layer that is presented at the place n in the packet n of the
++ * decoding order of its own layer, so that both layers count the same pictures from the start of the stream on. A file
++ * that joined two clips whose layers had not the same number of pictures does not hold to that from the join on: the
++ * layer of every packet is that of another picture. The number of a picture says which one it is, not its packet; and a
++ * place that is counted in packets (rank_try()) is off by that difference. */
++static int late_at(const struct dvbridge_fel *f, int64_t pts)
++{
++    int late = 0;
++    for (unsigned i = 0; i < f->num_places && f->places[i].pts <= pts; ++i)
++        late = f->places[i].late;
++    return late;
++}
++
++/* Hades: from the packet of time pts on, the layer comes so many packets late; what was known of a later place of the
++ * same difference is of the same join, found again from further back */
++static void set_late(struct dvbridge_fel *f, int64_t pts, int late)
++{
++    if (late_at(f, pts) == late)
++        return;
++    unsigned i = 0;
++    while (i < f->num_places && f->places[i].pts < pts)
++        ++i;
++    unsigned next = i;
++    while (next < f->num_places && (f->places[next].pts == pts || f->places[next].late == late))
++        ++next;
++    if (next == i) {
++        if (f->num_places == LATE_PLACES) {
++            /* (the first ones give way: a seek that far back counts the layer from there again) */
++            memmove(f->places, f->places + 1, (LATE_PLACES - 1) * sizeof(*f->places));
++            --f->num_places;
++            i -= i > 0;
++            next = i;
++        }
++        memmove(f->places + i + 1, f->places + i, (f->num_places - i) * sizeof(*f->places));
++        ++f->num_places;
++    } else {
++        memmove(f->places + i + 1, f->places + next, (f->num_places - next) * sizeof(*f->places));
++        f->num_places -= next - i - 1;
++    }
++    f->places[i].pts = pts;
++    f->places[i].late = late;
++}
++
++/* Hades: whether an access unit of the layer has the picture of one that came just before it: a number that its
++ * sequence already had, which no stream has (ITU-T H.265, 8.3.1). type: its unit type; order: its picture order count.
++ * Looked for from the last random-access picture on: those start the count again, or can. */
++static bool repeats_picture(struct dvbridge_fel *f, int type, int order)
++{
++    if (random_access_type(type))
++        f->num_recent_order = 0;
++    for (unsigned i = 0; i < f->num_recent_order; ++i)
++        if (f->recent_order[i] == order)
++            return true;
++    if (f->num_recent_order == REPEAT_SPAN)
++        memmove(f->recent_order, f->recent_order + 1, (--f->num_recent_order) * sizeof(*f->recent_order));
++    f->recent_order[f->num_recent_order++] = order;
++    return false;
++}
++
++static void keys_forget(struct dvbridge_fel *f)
++{
++    f->num_keys[0] = f->num_keys[1] = 0;
++    f->alike.run = 0;
++}
++
++static void keys_pop(struct dvbridge_fel *f, unsigned layer)
++{
++    --f->num_keys[layer];
++    memmove(f->keys[layer], f->keys[layer] + 1, f->num_keys[layer] * sizeof(**f->keys));
++}
++
++/* Hades: a random-access picture of a layer (0 the base, 1 the enhancement layer) while the pictures are paired by
++ * picture order. False when what the last ones say is that the layers are paired a picture or more apart.
++ *
++ * Two layers that were coded together have their random-access pictures at the same pictures, with the same numbers
++ * and unit types. Where the layer comes late, those of the layer come that many packets after those of the base layer,
++ * at every one of them, wherever the encoder put them; but a layer that was started at a place counted in packets, or
++ * after a sequence of fewer or more pictures than that of the base layer, has another identity than the same picture of
++ * the base layer. LATE_KEYS of them in a row say so, and only where they are not all as far from each other: two layers
++ * that were not coded together can each have one every so many pictures, some apart from the other's by chance, and
++ * their numbers alike. One that has no counterpart, or another number, says that they were not coded together. */
++static bool keys_match(struct dvbridge_fel *f, unsigned layer, struct layer_key key)
++{
++    if (f->num_keys[layer] == LATE_KEYS) {
++        keys_pop(f, layer);
++        f->alike.run = 0;
++    }
++    f->keys[layer][f->num_keys[layer]++] = key;
++    while (f->num_keys[0] && f->num_keys[1]) {
++        const struct layer_key b = f->keys[0][0], e = f->keys[1][0];
++        const int64_t late = (int64_t)(e.packet - b.packet);
++        if (b.type != e.type || b.order != e.order || late > LATE_PACKETS_MAX || late < -LATE_PACKETS_MAX) {
++            f->alike.run = 0;
++            if (late >= 0)
++                keys_pop(f, 0);
++            if (late <= 0)
++                keys_pop(f, 1);
++            continue;
++        }
++        keys_pop(f, 0);
++        keys_pop(f, 1);
++        if (b.identity == e.identity) { /* (paired with each other) */
++            f->alike.run = 0;
++            continue;
++        }
++        if (!f->alike.run || f->alike.late != late) {
++            f->alike.run = 1;
++            f->alike.late = (int)late;
++            f->alike.from = b.pts;
++            f->alike.spacing = 0;
++            f->alike.varied = false;
++        } else {
++            const uint64_t spacing = b.packet - f->alike.last;
++            if (!f->alike.spacing)
++                f->alike.spacing = spacing;
++            else if (spacing != f->alike.spacing)
++                f->alike.varied = true;
++            ++f->alike.run;
++        }
++        f->alike.last = b.packet;
++        if (f->alike.run >= LATE_KEYS && f->alike.varied) {
++            /* (once a place: a layer that started where it is known to come that late, and still is apart, would not
++             * be helped by another start) */
++            const bool known = f->alike.late && late_at(f, f->alike.from) == f->alike.late;
++            set_late(f, f->alike.from, f->alike.late);
++            f->alike.run = 0;
++            if (!known)
++                return false;
++        }
++    }
++    return true;
++}
++
+ /* Hades: the RPU of a split access unit of the layer, as FFmpeg's HEVC decoder takes it (dvbridge_mel.h), into
+  * *rpu: none (size 0) when it has none of its own. False when it could not be copied. */
+ static bool layer_rpu(const struct dvbridge_fel *f, const AVPacket *packet, struct dvbridge_fel_rpu *rpu)
+@@ -924,14 +1100,16 @@ static void rank_drop(struct dvbridge_fel *f)
+ }
+ 
+ /* Hades: a base packet came while the layer waits for a picture to start at, by picture order. type: the unit type
+- * of its picture; identity: its picture order (picture_identity()). */
+-static void rank_base(struct dvbridge_fel *f, int type, int64_t identity)
++ * of its picture; identity: its picture order (picture_identity()); pts: its time. */
++static void rank_base(struct dvbridge_fel *f, int type, int64_t identity, int64_t pts)
+ {
+     f->wait.base_keys += random_access_type(type);
+     if (random_access_type(type) && !f->rank.pending) {
+         memset(&f->rank, 0, sizeof(f->rank));
+         f->rank.valid = true;
+         f->rank.base_id = identity;
++        f->rank.keys[0] = (struct layer_key){f->submitted, pts, identity,
++                                             f->base_order.parser->output_picture_number, type};
+         f->rank.seen[0] = 1;
+         return;
+     }
+@@ -967,6 +1145,8 @@ static void rank_base(struct dvbridge_fel *f, int type, int64_t identity)
+ /* Hades: the place of the random-access picture of the layer that waits for it (rank.pending), once it can be
+  * known, and the layer starts there.
+  *
++ * (A layer that comes some packets late has that many pictures fewer before the packet of j: late_at().)
++ *
+  * Every picture that comes before a random-access picture in decoding order is presented before it, and so are
+  * its leading pictures; every other picture after it is presented after it (ITU-T H.265, 7.4.3 and 8.1). So the
+  * base pictures presented before the random-access picture b of the base layer are those of the packets before it
+@@ -995,7 +1175,7 @@ static void rank_try(struct dvbridge_fel *f)
+             rank_cancel(f);
+         return;
+     }
+-    const int64_t place = (int64_t)f->rank.at + f->rank.layer_leading - f->rank.base_leading;
++    const int64_t place = (int64_t)f->rank.at + f->rank.layer_leading - f->rank.base_leading - f->rank.late;
+     const int64_t step = (int64_t)f->rank.step;
+     if (place < 0 || (place && !step && waited) || (step && place * step >= RANK_SPAN)) {
+         rank_cancel(f);
+@@ -1044,6 +1224,10 @@ static void rank_try(struct dvbridge_fel *f)
+     f->synchronizing = false;
+     f->rank.pending = f->rank.valid = false;
+     ++f->ranked;
++    /* (what the two pictures say of the place is one of LATE_KEYS: never enough to start again here) */
++    f->rank.keys[1].identity = identity;
++    keys_match(f, 0, f->rank.keys[0]);
++    keys_match(f, 1, f->rank.keys[1]);
+ }
+ 
+ void dvbridge_fel_reset(struct dvbridge_fel *f)
+@@ -1056,6 +1240,9 @@ void dvbridge_fel_reset(struct dvbridge_fel *f)
+     memset(&f->rank, 0, sizeof(f->rank));
+     early_forget(f);
+     f->layer_sets = 0; /* (the parsers start again, below) */
++    f->num_recent_order = 0;
++    f->late_common = 0;
++    keys_forget(f);
+     f->synchronizing = true;
+     f->anchor_pts = AV_NOPTS_VALUE;
+     f->preroll_packets = 0;
+@@ -1556,7 +1743,14 @@ bool dvbridge_fel_submit(struct dvbridge_fel *f, const AVPacket *packet)
+         f->times[f->num_times].order = base_identity;
+         f->times[f->num_times++].pts = packet->pts;
+         if (f->synchronizing)
+-            rank_base(f, picture_type(packet->data, packet->size, f->base_length_size), base_identity);
++            rank_base(f, picture_type(packet->data, packet->size, f->base_length_size), base_identity, packet->pts);
++        else if (f->base_order.parser->key_frame == 1 &&
++                 !keys_match(f, 0, (struct layer_key){f->submitted, packet->pts, base_identity,
++                                                      f->base_order.parser->output_picture_number,
++                                                      picture_type(packet->data, packet->size, f->base_length_size)})) {
++            f->reason = "the layer comes late in this stream, and was paired with neighbouring pictures";
++            goto fail;
++        }
+     }
+     /* Hades: by picture order, the enhancement pictures of this packet (rank_try() counts one in each) */
+     unsigned layer_pictures = 0;
+@@ -1641,6 +1835,27 @@ bool dvbridge_fel_submit(struct dvbridge_fel *f, const AVPacket *packet)
+             f->reason = "the picture order of an enhancement picture could not be parsed";
+             goto fail;
+         }
++        /* Hades: an access unit that has the picture of one before it again, as where a file joined two clips and the
++         * layer of the first one had a picture more. By its number it is no other picture, so no base picture is to
++         * come for it: it would wait at the head of the queue, and nothing after it would be decoded, until the queue
++         * was full and the layer started again at a place counted in packets, a picture apart from its own. It is
++         * passed over, and the pictures after it go on being paired by their numbers.
++         * (Not before the parameter sets of the layer: read with those of the base layer, the numbers are not its.) */
++        if (!f->timed && own_sets &&
++            repeats_picture(f, layer_type, f->enhancement_order.parser->output_picture_number)) {
++            av_packet_free(&copy);
++            ++f->repeated;
++            /* (a place that waits for its count was counted without it) */
++            if (f->rank.pending)
++                rank_cancel(f);
++            /* (counted once: a seek back can bring it again) */
++            bool known = false;
++            for (unsigned i = 0; i < f->num_places; ++i)
++                known |= f->places[i].pts == packet->pts;
++            if (!known)
++                set_late(f, packet->pts, late_at(f, packet->pts) + 1);
++            continue;
++        }
+         /* Hades: an IDR picture of the layer starts its picture order again: what the layer passed over
+          * before it is not counted alike any more (rank_try()) */
+         if (f->synchronizing && !f->timed && f->enhancement_order.parser->key_frame == 1 &&
+@@ -1700,8 +1915,17 @@ bool dvbridge_fel_submit(struct dvbridge_fel *f, const AVPacket *packet)
+              * picture than its own, and every picture after it was paired with a neighbour's. That start is the place
+              * that rank_try() counts, below: from the identities the base pictures have, whatever the stream says of
+              * its reordering, with the leading pictures of both layers, and given up when it cannot be known. */
+-            const bool common_key = bp->key_frame == 1 && ep->key_frame == 1 &&
+-                                    bp->output_picture_number == ep->output_picture_number;
++            bool common_key = bp->key_frame == 1 && ep->key_frame == 1 &&
++                              bp->output_picture_number == ep->output_picture_number;
++            /* Hades: where the layer is known to come late, two of the same number in one packet are two sequences
++             * that start in a row, and the count says which one it is (rank_try()). A second one without a start in
++             * between says that it does not come late there. */
++            if (common_key && late_at(f, packet->pts)) {
++                if (++f->late_common < 2)
++                    common_key = false;
++                else
++                    set_late(f, packet->pts, 0);
++            }
+             if (common_key) {
+                 /* Hades: a random-access picture of the layer whose place was being counted gives way
+                  * to this one; the access units passed over since the last IDR picture of the layer
+@@ -1730,6 +1954,9 @@ bool dvbridge_fel_submit(struct dvbridge_fel *f, const AVPacket *packet)
+                     ++f->wait.counted;
+                     f->rank.pending = true;
+                     f->rank.at = f->rank.since;
++                    f->rank.late = late_at(f, packet->pts);
++                    f->rank.keys[1] = (struct layer_key){f->submitted, packet->pts, 0, ep->output_picture_number,
++                                                         layer_type};
+                     f->rank.layer_id = f->queue[f->num_packets].order;
+                     f->rank.layer_leading = 0;
+                     f->rank.layer_leading_done = false;
+@@ -1751,11 +1978,20 @@ bool dvbridge_fel_submit(struct dvbridge_fel *f, const AVPacket *packet)
+                 continue;
+             }
+         }
+-        else if (f->timed ? !same_time(time, packet->pts, f->tolerance)
+-                          : f->queue[f->num_packets].order != base_identity) {
+-            /* evidence for the log: the layers are not coded in the same picture order */
+-            if (!f->order_mismatches++)
+-                f->first_mismatch_pts = packet->pts;
++        else {
++            if (f->timed ? !same_time(time, packet->pts, f->tolerance)
++                         : f->queue[f->num_packets].order != base_identity) {
++                /* evidence for the log: the layers are not coded in the same picture order */
++                if (!f->order_mismatches++)
++                    f->first_mismatch_pts = packet->pts;
++            }
++            if (!f->timed && f->enhancement_order.parser->key_frame == 1 &&
++                !keys_match(f, 1, (struct layer_key){f->submitted, packet->pts, f->queue[f->num_packets].order,
++                                                     f->enhancement_order.parser->output_picture_number, layer_type})) {
++                av_packet_free(&copy);
++                f->reason = "the layer comes late in this stream, and was paired with neighbouring pictures";
++                goto fail;
++            }
+         }
+         /* Hades: whether the access unit is decoded, by its RPU (dvbridge_mel.h); and the RPU that
+          * the enhancement decoder takes from it, as FFmpeg's HEVC decoder takes one, for its
+@@ -2146,6 +2382,9 @@ void dvbridge_fel_time_zero(struct dvbridge_fel *f, int64_t zero)
+ {
+     if (!f || f->zero == zero)
+         return;
++    /* Hades: (the places where the layer comes late are moved with the times) */
++    for (unsigned i = 0; i < f->num_places; ++i)
++        f->places[i].pts += zero - f->zero;
+     f->zero = zero;
+     forget_base_times(f, true);
+     /* Both carriers and pending RPUs belong to the previous timeline. */
+@@ -2194,6 +2433,16 @@ unsigned dvbridge_fel_passed(const struct dvbridge_fel *f, unsigned *ambiguous)
+     return f ? f->passed_missing : 0;
+ }
+ 
++int dvbridge_fel_late(const struct dvbridge_fel *f, struct dvbridge_fel_lateness *out)
++{
++    const int late = f && f->num_places ? f->places[f->num_places - 1].late : 0;
++    if (out)
++        *out = f && f->num_places ? (struct dvbridge_fel_lateness){f->num_places, f->repeated, f->places[0].pts,
++                                                                    f->places[f->num_places - 1].pts}
++                                  : (struct dvbridge_fel_lateness){0};
++    return late;
++}
++
+ unsigned dvbridge_fel_order_mismatches(const struct dvbridge_fel *f, int64_t *first_pts)
+ {
+     if (!f)
+diff --git a/tools/dvbridge/dvbridge_fel.h b/tools/dvbridge/dvbridge_fel.h
+index 2f5070869f77f5f0c72c84c61a9b0aaaa63572cc..7b6fd36f96e85b0c3acc053835d24a60a6cfd4e7 100644
+--- a/tools/dvbridge/dvbridge_fel.h
++++ b/tools/dvbridge/dvbridge_fel.h
+@@ -208,6 +208,15 @@ unsigned dvbridge_fel_own_rpus(const struct dvbridge_fel *fel);
+  * reorders its pictures, or the two layers do not have theirs in the same packets with the same
+  * picture order count). */
+ unsigned dvbridge_fel_ranked(const struct dvbridge_fel *fel);
++/* Hades, for the log: a stream of one track, paired by picture order, whose layer comes some packets after the base
++ * pictures of its numbers from a place on (fewer than 0: before them): a file that joined two clips whose layers had
++ * not the same number of pictures. The packets it is late by at the last such place; 0 for a stream without one. */
++struct dvbridge_fel_lateness {
++    unsigned places;   /* where that changes, as far as the stream was played */
++    unsigned repeated; /* access units of the layer that repeated a picture, and were passed over */
++    int64_t first_pts, last_pts; /* the times of the packets of the first place and of the last one */
++};
++int dvbridge_fel_late(const struct dvbridge_fel *fel, struct dvbridge_fel_lateness *out);
+ /* Hades, for the log: what the layer met since it last started to wait for a picture to start at (since the last
+  * dvbridge_fel_reset(), with dvbridge_fel_preroll_packets()) */
+ struct dvbridge_fel_wait {
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index e544bf659a0ff8c2df9593cf70bd995680d7a673..118ed201812a0fc8560e6250b8894f539e80fe45 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1496,6 +1496,7 @@ void CDVDVideoCodecFFmpeg::Dispose()
+   m_dvResyncs = 0;
+   m_dvLayerEnded = false;
+   m_dvOrderLogged = false;
++  m_dvLatePlaces = 0;
+   m_dvOrdinary = false;
+   m_dvMissingRpu = 0;
+   m_dvRpuRead = false;
+@@ -1847,6 +1848,18 @@ bool CDVDVideoCodecFFmpeg::SendPacket(AVPacket* avpkt, const CDrainRestart::Info
+   // enhancement picture); a packet that Kodi sends again is submitted then.
+   if (!sendAgain && m_dvFel && !m_dvSoftware && !dvbridge_fel_submit(m_dvFel.get(), avpkt))
+     m_dvFailed = true;
++  // Hades: (where a file joined two clips whose layers had not the same number of pictures)
++  if (dvbridge_fel_lateness late{};
++      m_dvFel && (dvbridge_fel_late(m_dvFel.get(), &late), late.places != m_dvLatePlaces))
++  {
++    m_dvLatePlaces = late.places;
++    CLog::Log(LOGINFO,
++              "DV FEL: from {:.3f} s on, the enhancement layer of this stream comes {} packets "
++              "after the base pictures it belongs to ({} of its access units repeated a picture); "
++              "each one is paired with its own, by picture order count",
++              static_cast<double>(late.last_pts) / AV_TIME_BASE,
++              dvbridge_fel_late(m_dvFel.get(), nullptr), late.repeated);
++  }
+ #endif
+ 
+   // Hades: what the decoder took is kept from its last random-access point on, with the time that
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 70b52671ca2bc66bd7842c59ee3cb2ba7778d3da..6f769aba171a8787300ba76c6e04cfc23845a422 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -102,6 +102,7 @@ protected:
+   unsigned int m_dvResyncs{0}; //!< enhancement layer resynchronizations of this stream
+   bool m_dvLayerEnded{false}; //!< the enhancement layer ended before the base layer
+   bool m_dvOrderLogged{false};
++  unsigned int m_dvLatePlaces{0}; //!< Hades: dvbridge_fel_late(): the places it knew when logged
+   bool m_dvOrdinary{false}; //!< RPU missing: ordinary output until the metadata is back
+   unsigned int m_dvMissingRpu{0}; //!< consecutive DV pictures without their RPU
+   bool m_dvRpuRead{false}; //!< Hades: an RPU was read since the stream opened (BaseLayerNeverShown())
