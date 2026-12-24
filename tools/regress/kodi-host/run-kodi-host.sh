@@ -5174,10 +5174,15 @@ pass_re() { case $1 in smbservers) echo '^\[  PASSED  \] 39 tests\.$' ;; smbpool
 eval "fail_re_before_smbservers() $(declare -f fail_re | tail -n +2)"
 fail_re() { case $1 in smbservers|smbpool) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;; *) fail_re_before_smbservers "$@" ;; esac; }
 stage_smbservers() {
+  local tree
   check smbservers
   check smbpool
   mutants smbservers smbpool
   mutants_clean
+  # (3.0) the names that waited in vain for the name server
+  tree=$(kodi) || rg_fail "Kodi source for the names of the servers"
+  check_probe "$tree" smb/unanswered_names_test.py \
+    'PASS 10 checks of the names without an answer' 'PASS 7 of 7 broken copies fail'
 }
 STAGES="$STAGES smbservers"
 
