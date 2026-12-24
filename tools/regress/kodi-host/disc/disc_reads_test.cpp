@@ -162,7 +162,7 @@ struct AppMessenger
 };
 struct Strings
 {
-  std::string Get(int) const { return "text"; }
+  std::string Get(int id) const { return "#" + std::to_string(id); }
 };
 struct Resources
 {
@@ -190,6 +190,12 @@ struct URIUtils
 {
   static bool IsRemote(const std::string& path) { return path.starts_with("smb://"); }
   static bool IsBlurayPath(const std::string& path) { return path.starts_with("bluray://"); }
+  static void RemoveSlashAtEnd(std::string& path)
+  {
+    if (path.ends_with('/'))
+      path.pop_back();
+  }
+  static std::string GetFileName(const std::string& path) { return path.substr(path.rfind('/') + 1); }
   static std::string AddFileToFolder(const std::string& a, const std::string& b) { return a + "/" + b; }
 };
 struct StringUtils
@@ -235,6 +241,21 @@ struct Application
 } g_application;
 
 const std::thread::id mainThread{std::this_thread::get_id()};
+constexpr unsigned int TOAST_DISPLAY_TIME = 5000;
+struct CGUIDialogKaiToast
+{
+  enum eMessageType
+  {
+    Info,
+    Warning
+  };
+  static void QueueNotification(eMessageType type, const std::string& caption, const std::string& text,
+                                unsigned int = 0, bool = true)
+  {
+    shown += (type == Info ? "info " : "warning ") + caption + ": " + text + ";";
+  }
+  static inline std::string shown;
+};
 struct CGUIDialogBusy
 {
   static bool WaitDetached(const std::function<void(const std::atomic<bool>&)>& work, unsigned int, bool allowCancel)
@@ -679,6 +700,7 @@ void Removable()
   // What was copied to a USB drive is written as it is unmounted
   Fresh();
   CGUIDialogBusy::frames = 0;
+  CGUIDialogKaiToast::shown.clear();
   media->m_platformStorage->Mount("/media/STICK");
   media->m_platformStorage->unmounting.Close();
   std::jthread written{[]
@@ -689,13 +711,16 @@ void Removable()
   const bool removed{media->Eject("/media/STICK/")};
   Check(removed && CGUIDialogBusy::frames >= 50, "the interface goes on while the drive is written to");
   Check(!CGUIDialogBusy::cancellable, "and there is no leaving it half way");
+  Check(CGUIDialogKaiToast::shown == "info #13023: STICK;", "the user is told that it can be unplugged");
   Check(sourceUpdates == 1, "and it is not listed any more");
   written.join();
 
   Fresh();
+  CGUIDialogKaiToast::shown.clear();
   media->m_platformStorage->Mount("/media/STICK");
   media->m_platformStorage->used = true;
-  Check(!media->Eject("/media/STICK"), "a drive that is still in use is not removed");
+  Check(!media->Eject("/media/STICK") && CGUIDialogKaiToast::shown == "warning STICK: #66630;",
+        "the user is told that it is still in use");
   Check(sourceUpdates == 0, "and it stays in the list");
 }
 
