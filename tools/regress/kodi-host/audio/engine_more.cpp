@@ -199,14 +199,14 @@ TEST_F(More, PassthroughPausedAndResumed)
     std::lock_guard l(player);
     what();
   };
-  clock.Run(true);
-  asPlayer([&] { m_stream->Resume(); });
+  // (the clock with its order, once the stream is free: a feeder that waits for room holds it for 200 ms at a time, and
+  // may take it again first. With the clock running for the 349 ms of that, 4 packets that the picture was past were left
+  // out at the resume, as they must be)
+  asPlayer([&] { clock.Run(true), m_stream->Resume(); });
   std::this_thread::sleep_for(1500ms);
-  clock.Run(false);
-  asPlayer([&] { m_stream->Pause(); });
+  asPlayer([&] { clock.Run(false), m_stream->Pause(); });
   std::this_thread::sleep_for(700ms);
-  clock.Run(true);
-  asPlayer([&] { m_stream->Resume(); });
+  asPlayer([&] { clock.Run(true), m_stream->Resume(); });
   std::this_thread::sleep_for(1300ms);
   stop = true;
   asPlayer([&] { m_stream->Flush(); });

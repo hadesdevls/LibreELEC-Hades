@@ -70,10 +70,16 @@ TEST_F(HighRateVideo, SamePcmFormatFromDifferentDecoders)
     ASSERT_TRUE(sink.IsValidFormat(frame));
     // The first packet of each new timeline has a presentation time of zero.
     clock.Discontinuity(0);
-    sink.Resume();
     for (int i = 0; i < 7; ++i)
     {
       frame.pts = i * frame.duration;
+      // (the clock is started from the delay of the sound that is in, as the player does. Started before the first
+      // packet, it was 504 ms ahead of the sound on a loaded host, for which the sync left out all of the 700 ms)
+      if (i == 3)
+      {
+        clock.Discontinuity(frame.pts - sink.GetDelay());
+        sink.Resume();
+      }
       ASSERT_EQ(frame.nb_frames, sink.AddPackets(frame));
     }
     RequireSound(expected);
