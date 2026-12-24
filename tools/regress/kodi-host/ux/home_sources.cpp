@@ -1133,6 +1133,20 @@ void Configure()
   editor("no search in the first folder", dialog.entries == Strings{"66007", "118", "1210"});
   editor("remove last", Saved().empty() && h.Prop("Count").empty() &&
          h.Prop("Label").empty() && h.Prop("Index").empty());
+
+  // (3.0) From Home itself: which folder and how it is shown, and there it is.
+  const int writes = trace.writes;
+  h.Act("add", {{""}});
+  editor("from Home, the folders at once", dialog.heading == "1037 / 1036" && trace.writes == writes &&
+         dialog.entries == Strings{"Alpha", "Alpha / Find", "Alpha / Fire", "Mix"});
+  h.Act("add", {{"Alpha / Find"}, {"66007"}});
+  editor("the row added is shown", trace.writes == writes + 1 && h.Listing(folder) && h.Prop("Index") == "1");
+  h.Act("add", {{"Mix"}, {"66004"}, {"66008"}});
+  editor("and so is the next one", h.Prop("Count") == "2" && h.Prop("Index") == "2" && h.Prop("Label") == "Mix");
+  g_passwordManager.allowEdit = false;
+  h.Act("add");
+  g_passwordManager.allowEdit = true;
+  editor("the lock of the settings, from Home", trace.writes == writes + 2);
 }
 
 void Profiles()
@@ -2917,6 +2931,8 @@ void Menu()
   h.Act("edit", {{"15019"}, {room}});
   place("and by the editor", Saved() == setting && h.Prop("Count") == "24" &&
         dialog.history[dialog.history.size() - 2].back() == "15019");
+  h.Act("add", {{room}});
+  place("and from Home", Saved() == setting);
   // A folder that has a place changes it there.
   const auto last = alpha + "22";
   pages[last].asks = Page::TEXT;
