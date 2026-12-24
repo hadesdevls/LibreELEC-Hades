@@ -12,11 +12,11 @@
 
 // The equalizer of each account: the profile that is loaded when it starts,
 // and what still plays when it stops.
-namespace AE::PEQ
+namespace AE::SOUND
 {
 void EnterProfile();
 void LeaveProfile();
-} // namespace AE::PEQ
+} // namespace AE::SOUND
 
 #include <algorithm>
 #include <atomic>
@@ -1074,7 +1074,7 @@ struct CApplication
 };
 using CGUIWindowManager = WindowManager;
 #include "skin_choice.inc"
-namespace AE::PEQ
+namespace AE::SOUND
 {
 vector<string> equalizer;
 void EnterProfile()
@@ -1085,7 +1085,7 @@ void LeaveProfile()
 {
   equalizer.push_back("leave " + to_string(profile) + (playerStops ? " stopped" : ""));
 }
-} // namespace AE::PEQ
+} // namespace AE::SOUND
 void WindowManager::ChangeActiveWindow(int w)
 {
   ActivateWindow(w, {}, true);
@@ -2414,20 +2414,20 @@ void checkLateMessages()
   check("neither sign-out nor deletion can interrupt the closing view",
         declined && profile == 1 && started == 1 && ready == 1 &&
         account->m_profiles.size() == 2 && active == WINDOW_HOME && !playerStops);
-  AE::PEQ::equalizer.clear();
+  AE::SOUND::equalizer.clear();
   account->LogOff();
   drain();
   // The master's settings are loaded for the login screen. Nobody is in yet.
   check("sign-out stops the sound before its equalizer, and the login screen has none",
-        AE::PEQ::equalizer == vector<string>{"leave 1 stopped", "leave 1 stopped"});
+        AE::SOUND::equalizer == vector<string>{"leave 1 stopped", "leave 1 stopped"});
   check("sign-out works after the switch and keeps the next login temporary",
         !profile && ready == 2 && started == 1 && playerStops == 1 &&
         account->m_lastUsedProfile == 1 && active == WINDOW_LOGIN_SCREEN);
-  AE::PEQ::equalizer.clear();
+  AE::SOUND::equalizer.clear();
   account->LoadProfile(1);
   drain();
   check("the equalizer of an account starts once, after its profile is loaded",
-        AE::PEQ::equalizer == vector<string>{"leave 0 stopped", "enter 1"});
+        AE::SOUND::equalizer == vector<string>{"leave 0 stopped", "enter 1"});
 
   start();
   account = settingsComponent.owner;

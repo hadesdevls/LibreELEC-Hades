@@ -139,7 +139,7 @@ def picture_labels(labels):
     return all(words) and len(set(words)) == len(words)
 
 
-EQUALIZER = [65817, 65818, 65819, *range(65838, 65849)]
+EQUALIZER = [65817, 65818, 65819, 65838, *range(65840, 65844), *range(65845, 65849)]
 
 
 def equalizer_labels(labels):
@@ -164,14 +164,33 @@ def own_equalizer_labels(labels):
                for s, n in zip(words, OWN_EQUALIZER.values()))
 
 
+# (3.0) The menu of all that is done to PCM, the equalizer's own part of it, the correction of the room and the
+# speakers. How many values go in each text: none where it is not here.
+PCM_VALUES = {66571: 1, 66572: 2, 66574: 1, 66575: 1, 66577: 1, 66582: 1, 66583: 2, 66585: 1, 66589: 1,
+              66656: 1, 66657: 2, 66706: 1, 66711: 1}
+PCM_MENU = [*range(66560, 66590), *range(66655, 66660), *range(66700, 66730)]
+
+
+def pcm_menu_labels(labels):
+    words = {i: (labels.get(i) or '').strip() for i in PCM_MENU}
+    if not all(words.values()):
+        return False
+    return all(sorted(re.findall(r'{[^}]*}', s)) == ['{%d}' % n for n in range(PCM_VALUES.get(i, 0))] and
+               s.count('{') == s.count('}') == PCM_VALUES.get(i, 0) for i, s in words.items())
+
+
 def equalizer_menu(k, core):
     menu = ET.parse(os.path.join(k, 'system/settings/settings.xml'))
     entries = menu.findall('.//setting[@id="audiooutput.hadesequalizer"]')
-    check(len(entries) == 1 and entries[0].get('label') == '65838' and
-          entries[0].get('help') == '65839' and entries[0].get('type') == 'action' and
+    check(len(entries) == 1 and entries[0].get('label') == '66700' and
+          entries[0].get('help') == '66701' and entries[0].get('type') == 'action' and
           entries[0].findtext('level') == '2' and entries[0].find('default') is None and
           entries[0].find('control[@type="button"][@format="action"]') is not None,
-          'PCM equalizer must be an explicit action')
+          'the menu of the equalizer, the room and the speakers must be an explicit action')
+    check(pcm_menu_labels(core), 'missing labels of the room correction or the speakers in English')
+    for key in PCM_MENU:
+        for broken in ('', 'a {0} {1} {2}', 'a {'):
+            check(not pcm_menu_labels({**core, key: broken}), 'invalid label of the PCM menu accepted: #%d' % key)
     check(equalizer_labels(core), 'missing PCM equalizer labels in English')
     check(own_equalizer_labels(core), 'missing labels of the equalizer of one output in English')
     for key, names in OWN_EQUALIZER.items():

@@ -220,6 +220,8 @@ struct RateSync : EngineTest
     const double end = NowMs() + seconds * 1000 + 4000;
     while (done < total && NowMs() < end)
     {
+      if (started && m_whilePlaying)
+        m_whilePlaying(NowMs() - r.resumedAt);
       // a quarter of a second given, or no more room: the video starts and the sound with it (PlayerStart: once the
       // stream holds three quarters of what it can, as CVideoPlayerAudio waits for, and not before)
       if (!started && (m_playerClock ? m_stream->GetCacheTime() >= 0.75 * m_stream->GetCacheTotal()
@@ -413,6 +415,7 @@ struct RateSync : EngineTest
   }
 
   bool m_playerClock = false; // PlayerStart
+  std::function<void(double)> m_whilePlaying; // each time that the player gives sound, with the ms since the start
   int m_clockSlowEvery = 0; // FakeClock::slowEvery
   double m_clockSlowMs = 0;
 };
@@ -469,6 +472,45 @@ void ExpectSettled(const Row& r)
     EXPECT_LT(worst, 1.0);
   }
   EXPECT_EQ(r.jumps, 0);
+}
+
+// A room correction is turned on, changed and turned off in the middle of a film: the sound stays with its picture,
+// with no cut, no silence and nothing twice, and the engine and the player know all the time where it is.
+TEST_F(RateSync, ARoomCorrectionLeavesTheSoundWithItsPicture)
+{
+  int changes = 0;
+  m_whilePlaying = [&](double ms)
+  {
+    if (ms < 1500 + changes * 900 || changes == 3)
+      return;
+    auto& control = m_ae->Room();
+    if (++changes == 3)
+      ASSERT_TRUE(control.Set(control.Get().session, {control.Get().choice.filters, false}));
+    else
+      ASSERT_TRUE(DelayingRoom(changes == 1 ? 340 : 60));
+  };
+  const Row r = Play(48000, 60, 5.5);
+  Report("48k->48k, with a room correction that changes", r);
+  EXPECT_EQ(3, changes);
+  ASSERT_GE(r.firstIndex, 0);
+  ExpectSettled(r);
+  EXPECT_EQ(r.adjusts.size(), 0u);
+  EXPECT_LE(r.gaps, 1); // (that of the start)
+  for (size_t i = 0; i < r.player.size(); ++i)
+    if (r.at[i] > r.firstAt + 1000)
+      EXPECT_NEAR(0, r.player[i], 1) << i;
+}
+
+// With a room correction on, the first of a film is heard as without it, while its sync is measured: nothing of it is
+// lost. (The engine holds 200 ms and the correction 170 more: silent for as long as an average takes, a start and each
+// seek lost half a second.)
+TEST_F(RateSync, ARoomCorrectionLosesNothingOfTheStart)
+{
+  ASSERT_TRUE(DelayingRoom(170));
+  const Row r = Play(48000, 60);
+  Report("48k->48k, with a room correction from the start", r);
+  EXPECT_NEAR(r.firstIndex, 0, 0.01);
+  ExpectSettled(r);
 }
 
 TEST_F(RateSync, Pcm48kAt48k)

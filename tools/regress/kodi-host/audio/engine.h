@@ -513,6 +513,8 @@ protected:
     AE::CAESinkFactory::RegisterSink(entry);
     m_ae = std::make_unique<ActiveAE::CActiveAE>();
     m_ae->Start();
+    if (const char* ms = getenv("HADES_ROOM_MS"))
+      ASSERT_TRUE(DelayingRoom(atof(ms)));
   }
   void TearDown() override
   {
@@ -552,6 +554,22 @@ protected:
       m_stream->AddData(planes, 0, 480, &ext);
       fed += 10;
     }
+  }
+  // A room correction that only delays the sound. Each sample goes on saying which one it is, so a test
+  // that knows what plays when holds with it too: HADES_ROOM_MS=170 runs all of them that way.
+  bool DelayingRoom(double ms)
+  {
+    using namespace AE::ROOM;
+    Room room{"delay", {}, 0};
+    for (const unsigned int rate : {44100, 48000, 96000})
+    {
+      std::vector<float> filter(static_cast<size_t>(ms * rate / 1000) + 1);
+      filter.back() = 1;
+      room.versions.push_back({rate, {std::move(filter)}, {{AE_CH_NULL, AE_CH_NULL, 0}}});
+    }
+    auto& control = m_ae->Room();
+    return control.Set(control.Get().session, {std::make_shared<const Room>(std::move(room)), true})
+        .has_value();
   }
   bool WaitFor(const std::function<bool()>& what, int ms)
   {

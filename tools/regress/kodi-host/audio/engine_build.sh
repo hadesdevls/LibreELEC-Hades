@@ -61,7 +61,8 @@ for s in Engines/ActiveAE/ActiveAE.cpp Engines/ActiveAE/ActiveAESink.cpp Engines
   Engines/ActiveAE/ActiveAEResampleFFMPEG.cpp AESinkFactory.cpp AEResampleFactory.cpp Encoders/AEEncoderFFmpeg.cpp \
   Sinks/AESinkNULL.cpp Utils/AEUtil.cpp Utils/AEChannelInfo.cpp Utils/AEStreamInfo.cpp Utils/AEBitstreamPacker.cpp \
   Utils/AEPeqControl.cpp Utils/AEPeqDesign.cpp Utils/AEPeqImport.cpp Utils/AEPeqProcessor.cpp \
-  Utils/AEPeqStore.cpp \
+  Utils/AEPeqStore.cpp Utils/AEPcmChain.cpp Utils/AEPcmFile.cpp Utils/AERoomConvolver.cpp \
+  Utils/AERoomDesign.cpp Utils/AERoomFile.cpp Utils/AERoomProcessor.cpp Utils/AESpeakers.cpp \
   Utils/AEPackIEC61937.cpp Utils/AELimiter.cpp Utils/AEDeviceInfo.cpp Utils/PackerMAT.cpp; do
   echo "$AE/$s" >> "$list"
 done

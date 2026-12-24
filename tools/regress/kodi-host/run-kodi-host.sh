@@ -674,7 +674,9 @@ cefix_ae_build() (
   local FF=$FF GT=$GT RG_SHARED=$RG_SHARED
   local a=xbmc/cores/AudioEngine/Utils
   sources=("$a"/test/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor,PeqControl,PeqStore}.cpp
+           "$a"/test/TestAE{PcmStore,PcmChain,RoomFile,RoomDesign,RoomProcessor,Speakers,SpeakerTest}.cpp
            "$a"/AE{PeqDesign,PeqImport,PeqProcessor,PeqControl,PeqStore,PackIEC61937,StreamInfo,Util,ChannelInfo}.cpp
+           "$a"/AE{PcmFile,PcmChain,Limiter,RoomFile,RoomDesign,RoomConvolver,RoomProcessor,Speakers,SpeakerTest}.cpp
            "$H/cefix/ae_clock.cpp")
   [[ $tree = /* ]] || tree=$PWD/$tree
   [[ $ref = /* ]] || ref=$PWD/$ref
@@ -684,8 +686,9 @@ cefix_ae_build() (
   [[ $RG_SHARED = /* ]] || RG_SHARED=$PWD/$RG_SHARED
   cd "$dir" && ln -sT "$tree" xbmc || return 1
   # shellcheck disable=SC2206
+  # (cefix/stubs: the settings that the limiter reads, with Kodi's own values)
   cc=($CXX -DNDEBUG -DHAVE_SSE=1 $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX
-      -I "$H/fix/stubs" -I xbmc -I xbmc/platform/posix -isystem "$FF/include" -I "$GT")
+      -I "$H/cefix/stubs" -I "$H/fix/stubs" -I xbmc -I xbmc/platform/posix -isystem "$FF/include" -I "$GT")
   compile_source() {
     local src=$1 id=${1##*/} key
     local object=$id.o
@@ -724,7 +727,7 @@ cefix_ae_build() (
   for pid in "${jobs[@]}"; do wait "$pid" || failed=1; done
   (( failed == 0 )) || return 1
   "${cc[@]}" "${objects[@]}" "$RG_SHARED/gtest/main.o" "$RG_SHARED/gtest/gtest-all.o" \
-    "$FF/lib/libavutil.a" -lm -o t
+    "$FF/lib/libswresample.a" "$FF/lib/libavutil.a" -lm -o t
 )
 
 # A filtered or duplicated run must not pass as the whole audio suite.
@@ -737,6 +740,14 @@ cefix_ae_cases() {
         if (++expected[$0] != 1) bad=1
         total++
       }
+      # (the room correction and the speakers: each of these runs with both)
+      else if ($0 ~ /^TYPED_TEST\([A-Za-z0-9_]+, [A-Za-z0-9_]+\)$/) {
+        sub(/^TYPED_TEST\(/,""); sub(/\)$/,""); split($0, typed, ", ")
+        for (kind=0; kind<2; ++kind) {
+          if (++expected[typed[1] "/" kind "." typed[2]] != 1) bad=1
+          total++
+        }
+      }
       next
     }
     /^\[ RUN      \] / { if (!expected[$4] || ++started[$4] != 1) bad=1 }
@@ -744,9 +755,10 @@ cefix_ae_cases() {
     /^\[  PASSED  \] / { if ($4 != total || ++summaries != 1) bad=1 }
     END {
       for (test in expected) if (passed[test] != 1) bad=1
-      exit (bad || total < 80 || summaries != 1)
+      exit (bad || total < 150 || summaries != 1)
     }
-  ' report="$1" "$a"/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor,PeqControl,PeqStore}.cpp "$1"
+  ' report="$1" "$a"/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor,PeqControl,PeqStore}.cpp \
+    "$a"/TestAE{PcmStore,PcmChain,RoomFile,RoomDesign,RoomProcessor,Speakers,SpeakerTest}.cpp "$1"
 }
 
 # build <test> <tree> <dir>: the test against a tree into <dir> (<dir>/t and <dir>/build.log); WERR=-Werror for the
@@ -1515,8 +1527,12 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       audio-sinkae-asan|audio-sinkae-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-sinkae-} \
                     "$(ff_audio ${t#audio-sinkae-})" "$GT" -DHADES_ABORT_FOR_CLOSE engine_sinkae.cpp \
                     cores/VideoPlayer/AudioSinkAE.cpp cores/VideoPlayer/DVDClock.cpp ;;
-      audio-sync|audio-remap|audio-sink|audio-mix|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long|audio-close|audio-equalizer|audio-disc) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+      audio-sync|audio-remap|audio-sink|audio-mix|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long|audio-close|audio-equalizer|audio-room|audio-disc) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
+      # (3.0: the same tests of the pauses, the starts and the sounds of the interface, now with a room correction
+      # that needs to know what comes 170 ms later: a start, a pause or a seek takes no longer and loses nothing)
+      audio-delayed) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
+                    engine_rate_sync.cpp engine_pause_pcm.cpp engine_sounds.cpp ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
       # (2.1: sound at another speed than 1, with Kodi's own tests of it, and of the sink with no output)
@@ -1646,6 +1662,7 @@ run() {
       timeout 3600 "$D/t" --gtest_filter="-$lifetime" ;;
     # (a mutant of the speed is caught by the first test that fails)
     audio-speed) timeout 3600 $D/t --gtest_fail_fast ;;
+    audio-delayed) PP_TOLD=1 HADES_ROOM_MS=170 timeout 3600 $D/t --gtest_filter="$AUDIO_DELAYED" ;;
     # (1.3: the audio engine runs in real time; a report of ThreadSanitizer stops it)
     audio-*) TSAN_OPTIONS="halt_on_error=1 report_signal_unsafe=0" timeout 3600 $D/t ;;
     swig) $RG_PY $D/t $K "$REGRESS_LE_BUILD" $D/out > $D/out.txt 2>&1; e=$?; cat $D/out.txt
@@ -2079,9 +2096,6 @@ mix_cases() {
   local failed=''
   case "$2" in
     positive) ;;
-    audio-mix-eq-*)
-      failed=$(awk -F '\t' -v k="$2" '$1 == k {print $2}' "$H/audio/engine_mix.tsv")
-      [ -n "$failed" ] || return 1 ;;
     audio-mix-mute-ahead) failed=SyncMuteStopsAtTheEndOfThisMix ;;
     audio-mix-mute-only-secondary)
       failed='SyncMuteLeavesTheFramesKeptForResume ProgramEndsBeforeSyncPadding' ;;
@@ -2091,7 +2105,9 @@ mix_cases() {
     audio-mix-fill-tail) failed=LongerSecondInputKeepsItsTimeAndSamples ;;
     audio-mix-early-time) failed=SyncAndMixAdvanceTheSameSourceClock ;;
     audio-mix-join-gap) failed=ADiscontinuityStaysSeparateFromAFadingTail ;;
-    *) return 1 ;;
+    *)
+      failed=$(awk -F '\t' -v k="$2" '$1 == k {print $2}' "$H/audio/engine_mix.tsv")
+      [ -n "$failed" ] || return 1 ;;
   esac
   awk -v bad="$failed" '
     NR==FNR {
@@ -2107,7 +2123,7 @@ mix_cases() {
       else exit 1
     }
     END {
-      if (count!=18) exit 1
+      if (count!=25) exit 1
       n=split(bad, names, " ")
       for (i=1; i<=n; ++i) {
         if (!(names[i] in tests) || expected[names[i]]++) exit 1
@@ -3403,9 +3419,16 @@ stage_permemory() {
 # stage runs, with address and undefined, and with thread sanitizers; the mutants put back a rule that a fix of the
 # engine replaced, each one caught by the file of tests named there
 AUDIO_TESTS="engine_start.cpp engine_orders.cpp engine_more.cpp engine_sink.cpp engine_recovery.cpp
-  engine_sounds.cpp engine_disc.cpp engine_close.cpp engine_mix.cpp engine_equalizer.cpp
+  engine_sounds.cpp engine_disc.cpp engine_close.cpp engine_mix.cpp engine_equalizer.cpp engine_room.cpp
   engine_after_raw.cpp engine_rates.cpp engine_beyond.cpp engine_follow.cpp engine_races.cpp engine_remap.cpp
   engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp engine_sync_raw.cpp engine_speed.cpp"
+# (one test of each kind: the whole of their files takes eight minutes more. Two of them cannot be here:
+# ShortAndLongPausesInARow counts on hearing at once a sound shorter than the correction, and the last frames of
+# RapidSeeksNotKeptAlive are past the highest number that their sound can say, which the limiter then holds)
+AUDIO_DELAYED="PlaceStart.*:PlayerStart.*:RateSync.Pcm48k*:PauseMusic.*:PausePcm.Keeps48k:PausePcm.SeekWhilePaused"
+AUDIO_DELAYED+=":PausePcm.KeepsWithThePlacedStart:PausePcm.RebufferedWithNoneLeft:PausePcm.RapidPauses:Sounds_.*"
+AUDIO_DELAYED+=":PausePcm.StartsOffForLong:PausePcm.ReopenedAsItStarts:PausePcm.SteppedTwentyFrames"
+AUDIO_DELAYED+=":PausePcm.RebufferedWithALittleLeft:PausePcm.SeekFromASlowSourceThroughARoomCorrection"
 AUDIO_SPEED="engine_speed.cpp cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
   cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFilter.cpp
   cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp
@@ -3520,10 +3543,10 @@ stage_audio() {
   ff_audio asan > /dev/null && ff_audio tsan > /dev/null || rg_fail "the FFmpeg of the audio tests"
   # (2.0: audio-pause_long, a pause longer than the time the output is kept alive, three minutes: alone, not in the
   # whole of audio-asan and audio-tsan)
-  local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
+  local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-delayed audio-paplayer vpaudio-src
                      audio-pause_long keepalive-src discsounds-src dtspackets matpackets musicpackets alsawrites flacseek)
   local -a negative=(audio-sync audio-races audio-remap audio-sink audio-mix audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
-                     audio-close audio-equalizer audio-disc audio-speed audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src
+                     audio-close audio-equalizer audio-room audio-delayed audio-disc audio-speed audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src
                      discsounds-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   must_fail audio-speed-without-9962 -

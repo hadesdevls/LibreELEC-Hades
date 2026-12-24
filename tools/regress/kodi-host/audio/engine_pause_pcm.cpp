@@ -117,6 +117,27 @@ public:
     }
     return -1;
   }
+  // the same with a slow source: it has given this much sound by then (ms), and gives no more for a while
+  double StartWith(double givenMs, double heldMs)
+  {
+    double started = -1;
+    for (const double end = NowMs() + 3000; started < 0 && NowMs() < end;)
+    {
+      std::this_thread::sleep_for(1ms);
+      std::lock_guard<std::mutex> l(m_mutex);
+      if (m_done != 0 || m_s->GetCacheTime() * 1000 < givenMs)
+        continue;
+      m_feed = false;
+      m_clock.Set(NextPts() - StartDelay(m_s) * 1000, true);
+      m_s->Resume();
+      m_running = true;
+      started = NowMs();
+    }
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(heldMs));
+    std::lock_guard<std::mutex> l(m_mutex);
+    m_feed = true;
+    return started;
+  }
   double Pause()
   {
     std::lock_guard<std::mutex> l(m_mutex);
@@ -773,6 +794,62 @@ TEST_F(PausePcm, SeekWhilePausedWithTheOutputFull)
   Seeks({"PCM 48 kHz, seek while paused, the output full", 48000, 1}, 0, SinkAtThePause::FULL);
 }
 
+// A seek through a room correction that needs 340 ms of sound before the first of it comes out, and a slow source: it
+// has given 250 ms when the picture starts, and gives no more for 400 ms. The start is measured once the correction has
+// all that it needs: it is known then how late the sound is, the player's clock moves to it before any of it is heard,
+// and it starts with its first frame. Measured at its first packet it had a place that was past by the time that the
+// sound was there, and the sink left out the beginning.
+TEST_F(PausePcm, SeekFromASlowSourceThroughARoomCorrection)
+{
+  Case c{"PCM 48 kHz, seek from a slow source through a room correction", 48000, 1};
+  c.placed = true;
+  Fresh(c);
+  ASSERT_TRUE(DelayingRoom(340));
+  HistClock& clock = NewClock();
+  clock.Set(10000, false);
+  IAEStream* stream = Make(c, clock);
+  ASSERT_TRUE(stream);
+  Player player(stream, c.rate, clock, 10000);
+  ASSERT_GT(player.Start(), 0);
+  std::this_thread::sleep_for(1500ms);
+  player.Pause();
+  std::this_thread::sleep_for(300ms);
+  const size_t moves = player.Moves().size();
+  player.Seek(60000);
+  const double tStart = player.StartWith(250, 400);
+  ASSERT_GT(tStart, 0);
+  std::this_thread::sleep_for(2000ms);
+  unsigned int outRate = 0;
+  const auto f = Played(Device::Get().Pieces(), outRate);
+  const long seekFrom = player.SeekFrom();
+  double first = -1, firstError = 0, worst = 0, lost = 0;
+  for (const Frame& x : f)
+  {
+    if (x.n < seekFrom || x.at < tStart || x.at > tStart + 1700)
+      continue;
+    const double error = player.PtsOf(x.n) - clock.At(x.at);
+    if (first < 0)
+      first = x.at, firstError = error, lost = (x.n - seekFrom) * 1000 / c.rate;
+    worst = std::max(worst, std::fabs(error));
+  }
+  const auto moved = player.Moves();
+  printf("PCMSLOW: the new place starts %.1f ms after the picture without the first %.2f ms, %+.2f ms against it, %.2f ms "
+         "at most; the player moved its clock %zu times (%.1f ms before the first of the sound, by %+.1f ms)\n",
+         first - tStart, lost, firstError, worst, moved.size() - moves, moved.size() > moves ? first - moved[moves].first : 0,
+         moved.size() > moves ? moved[moves].second : 0);
+  if (getenv("PP_TOLD"))
+  {
+    std::lock_guard<std::mutex> l(TestLogLock());
+    for (auto& [level, line] : TestLog())
+      printf("PCMSLOW   log %s\n", line.c_str());
+  }
+  ASSERT_GT(first, tStart + 400) << "the correction had all that it needs before";
+  EXPECT_LE(worst, 5.0);
+  EXPECT_NEAR(0, lost, 0.01);
+  ASSERT_EQ(moved.size(), moves + 1);
+  EXPECT_LT(moved[moves].first, first) << "the clock of the picture moved with the sound under way";
+}
+
 // what the engine measured at its starts, ms, in order
 static std::vector<double> AverageErrors()
 {
@@ -1214,10 +1291,13 @@ void PausePcm::Reopened(const Case& c, int playedMs, int closedMs, bool inPause)
   EXPECT_LE(std::fabs(end), 5);
   EXPECT_LE(cuts, 1);
   // (a start that was still being measured is measured again, as any start of PCM: heard meanwhile up to what the player
-  // puts up with, and its clock takes one that is late)
+  // puts up with, and its clock takes one that is late. Closed, a filter loses the sound that it had taken in and nobody
+  // had heard: the stream can be that much further ahead, and is heard up to the 100 ms of Kodi's own rule for a start,
+  // startThreshold in CActiveAE::SyncStream())
   const bool inSync = playedMs >= 1000;
-  EXPECT_LE(worst, inSync ? 5 : 60);
-  EXPECT_LE(gaps, inSync ? 1 : 60);
+  const double measured = getenv("HADES_ROOM_MS") ? 100 : 60;
+  EXPECT_LE(worst, inSync ? 5 : measured);
+  EXPECT_LE(gaps, inSync ? 1 : measured);
   EXPECT_LE(moved, inSync ? 0u : 1u);
 }
 
@@ -1249,11 +1329,16 @@ void PausePcm::StartsOff(const Case& c, double aheadMs)
     last = &x;
     end = player.PtsOf(x.n) - clock.At(x.at);
   }
-  printf("PCMOFF %s, %+.0f ms: %.1f ms of silence, %.1f ms cut, %+.1f ms at the end; the player moved its clock %zu "
-         "times\n",
-         c.name, aheadMs, gaps, cuts, end, player.Moves().size());
+  const double lost = f.empty() ? -1 : f.front().n * 1000 / c.rate;
+  printf("PCMOFF %s, %+.0f ms: it starts without the first %.1f ms, %.1f ms of silence, %.1f ms cut, %+.1f ms at the end; "
+         "the player moved its clock %zu times\n",
+         c.name, aheadMs, lost, gaps, cuts, end, player.Moves().size());
   EXPECT_LE(std::fabs(end), 30); // (Kodi's band for PCM)
   EXPECT_LE(gaps, 1) << "more was left out than the sound was late by";
+  // (silent for the 100 ms of the measure and the 200 that the output holds by then, and no longer for what a filter
+  // had taken in: it is put right with the rest)
+  if (aheadMs > 0)
+    EXPECT_LE(lost, 400);
 }
 TEST_F(PausePcm, StartsOffForLong)
 {

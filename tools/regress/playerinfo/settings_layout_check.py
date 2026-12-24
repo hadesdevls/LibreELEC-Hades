@@ -279,10 +279,10 @@ if (menu and re.findall(r'strings\.Get\((\d+)\)', menu[1]) == ['65803', '13000',
 # against the English source in every language. It must never hide a missing skin mapping.
 audio = {65800, 65801, 65804, 65805, 65806, 65807, 65808}
 bitmap = set(range(65820, 65830))
-# The equalizer, the wait for a slow display and the badges of a video that starts are core strings as well.
-others = {65838, 65839, 65900, 65901, 65910, 65911}
+# The wait for a slow display and the badges of a video that starts are core strings as well.
+others = {65900, 65901, 65910, 65911}
 check(others.issubset(hades) and not others.intersection(mapped),
-      'the equalizer, the wait for the display and the start badges use core strings in every skin')
+      'the wait for the display and the start badges use core strings in every skin')
 check(bitmap.issubset(hades) and not bitmap.intersection(mapped),
       'bitmap subtitle choices use core strings in every skin')
 switch = root.find(".//setting[@id='subtitles.bitmapposition']")
