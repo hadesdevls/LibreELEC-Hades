@@ -40,6 +40,7 @@ DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
 DRO = 'xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h'
 AAZ = 'xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp'
 FT = 'xbmc/guilib/GUIFontTTFGLES.cpp'
+TEXTBOX = 'xbmc/guilib/GUITextBox.cpp'
 VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
 FM = 'xbmc/cores/VideoPlayer/FilmMemory.cpp'
@@ -1772,6 +1773,17 @@ MUTANTS = [
     m('fadelabel-depth-before', 'xbmc/guilib/GUIFadeLabelControl.cpp',
       [('  m_fadeDepth = m_cachedTransform.depth;\n  // the matrix that Render() draws with was made in Process(), before the depths of this pass\n'
         '  m_fadeMatrix.depth = m_fadeDepth;\n', '  m_fadeDepth = m_cachedTransform.depth;\n')], {'fadelabel': 6}),
+    # ---- the text boxes that end at a whole line (GUITextBox.cpp)
+    m('textbox-cut-line', TEXTBOX, [('        if (whole && current == last)\n          break;\n', '')], {'textbox': 8}),
+    m('textbox-no-ellipsis', TEXTBOX, [('whole && current == last && !m_pageControl && TextFollows(current)', 'false')],
+      {'textbox': 14}),
+    m('textbox-words-lost', TEXTBOX, [(' && !m_pageControl && TextFollows(current)', ' && TextFollows(current)')], {'textbox': 1}),
+    m('textbox-all-the-height', TEXTBOX, [('SPARE = 0.12f', 'SPARE = 0.0f')], {'textbox': 1}),
+    m('textbox-blinks', TEXTBOX, [('m_scrollSpeed == 0.0f && !autoScrolls', 'm_scrollSpeed == 0.0f')], {'textbox': 1}),
+    m('textbox-every-box', TEXTBOX, [('const bool whole = m_wholeLines && ', 'const bool whole = ')], {'textbox': 1}),
+    m('textbox-space-between', TEXTBOX, [('             m_lines[last].m_text.empty())', '             false)')], {'textbox': 1}),
+    m('textbox-old-end', TEXTBOX, [('    m_endedLine = -1;\n', '')], {'textbox': 1}),
+    m('textbox-right-end', TEXTBOX, [('rightToLeft) * 2 > letters', 'rightToLeft) > letters')], {'textbox': 2}),
     # ---- the settings that change the picture from the film (PictureDefaults.h)
     # (2.0: 31 with the two checks of the trim pass for an HDR display that a setting at its default fails)
     # (2.0: one more, the check that HDR10+ given a curve that maps nothing is made Dolby Vision: hdr10plusfits)

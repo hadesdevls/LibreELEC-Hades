@@ -966,6 +966,13 @@ build() {
                    for h in GUIControl.h GUILabel.h GUIMessage.h ServiceBroker.h guilib/guiinfo/GUIInfoLabel.h utils/Random.h \
                             windowing/WinSystem.h; do printf '#pragma once\n#include "stubs.h"\n' > $D/stub/$h; done &&
                    g++ -std=c++20 -Wall -O1 $SAN -I $D/stub -I $X $D/src/GUIFadeLabelControl.cpp $D/src/fadelabel_depth_test.cpp -o $D/t ;;
+      textbox) mkdir -p $D/src $D/stub/guilib/guiinfo $D/stub/windowing &&
+                 cp $X/guilib/GUITextBox.cpp $X/guilib/GUITextBox.h $S/ux/textbox_test.cpp $D/src/ &&
+                 cp $S/ux/textbox_stubs.h $D/stub/stubs.h &&
+                 for h in GUIControl.h GUILabel.h GUITextLayout.h GUIMessage.h GUIInfoManager.h ServiceBroker.h tinyxml.h \
+                          guilib/GUIComponent.h guilib/guiinfo/GUIInfoLabel.h guilib/guiinfo/GUIInfoLabels.h \
+                          windowing/WinSystem.h; do printf '#pragma once\n#include "stubs.h"\n' > $D/stub/$h; done &&
+                 g++ -std=c++20 -Wall -O1 $SAN -I $D/stub -I $X $D/src/GUITextBox.cpp $D/src/textbox_test.cpp -o $D/t ;;
       audio-follow) $CXX -pthread -I $GT -I $X -c $X/cores/AudioEngine/Sinks/test/TestActiveAEFollowDisplay.cpp -o $D/t.o &&
                       g++ -pthread -o $D/t $D/t.o $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o ;;
       # (Hades, issue #24: the outputs that the windowing system keeps lit for a sound, hades-keep-outputs and the
@@ -1625,6 +1632,7 @@ pass_re() {
     dvpathprior*) echo '^DVPATHPRIOR-TEST PASSED$' ;;
     swig) echo "^lines with Hades text: $SWIG_HADES_LINES\$" ;;
     fadelabel) echo '^PASSED: 0 of [1-9][0-9]* passes' ;;
+    textbox) echo '^TEXTBOX-TEST PASSED: 0 of [1-9][0-9]* checks failed$' ;;
     audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
     videoframe_gl) echo '^PASSED$' ;;
     videoframe_src) echo '^VIDEOFRAME-SRC PASSED$' ;;
@@ -2577,10 +2585,10 @@ check_summary() {
 stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
-  check fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
+  check fadelabel textbox audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
     verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
     subtitle_bars_mode subtitle_bars_src settings_default_src
-  mutants fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
+  mutants fadelabel textbox audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
     verdict lost_frames_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
     subtitle_bars_mode subtitle_bars_src settings_default_src
   mutants_clean
