@@ -462,7 +462,7 @@ def check_video_details(skin):
           "return from media details")
 
 
-def check_subtitle_rows(system):
+def check_subtitle_rows(skin, system):
     # The summary and the audio page of the player information, which are
     # Kodi's for every skin, must describe the same track, including an
     # external subtitle without a language or codec.
@@ -473,10 +473,15 @@ def check_subtitle_rows(system):
     variables = ET.parse(system / "hades/HadesIncludes.xml")
     choices = variables.findall("./variable[@name='HadesOvSubtitlesVar']/value")
     check([(v.get("condition"), v.text) for v in choices] == [
-        (known, f"$INFO[{lang}]" + codec),
+        (known, f"$INFO[{lang}Ex]" + codec),
         (active, "$LOCALIZE[305]" + codec),
         (None, "$ADDON[skin.estuary 52796]"),
     ], "subtitle status and language fallback")
+    # What a window shows of a track is the name of its language, not the code.
+    code = re.compile(r"\$INFO\[(?:VideoPlayer\.(?:Audio|Subtitles)Language|ListItem\.(?:First)?(?:Audio|Subtitle)"
+                      r"Language|ListItem\.Property\((?:Audio|Subtitle)Language\.\d+\))[],]")
+    for page in [*sorted((skin / "xml").glob("*.xml")), *sorted((system / "hades").glob("*.xml"))]:
+        check(not code.search(page.read_text(encoding="utf-8")), f"the code of a language in {page.name}")
     dialog = ET.parse(system / "hades/DialogHadesPlayerInfo.xml")
     rows = [row for row in dialog.iter("control") if row.get("type") == "group" and
             any(label.findtext("label") == "$VAR[HadesOvSubtitlesVar]" for label in row.findall("control"))]
@@ -937,7 +942,7 @@ def exercise(tmp, estuary, system, before):
     local = check_catalogs(estuary, skin)
     check_assets(estuary, skin, system, local)
     for theme in (estuary, skin):
-        check_subtitle_rows(system)
+        check_subtitle_rows(theme, system)
     print("OK subtitle status in the player information")
     check_playback(skin)
     print("OK video controls, stream choices, seek positions and chapter cards")
