@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 18:36:47 +0000
+Subject: [PATCH] [Scraper] Tell a python search that fails from one finding
+ nothing.
+
+A python scraper's search is a plugin directory, and PythonFind()
+returned an empty list whenever that directory failed, so
+FindMovieUncached() couldn't tell a failed search from one that found
+nothing. A scraper that crashed while searching for "Alien (1979)", or
+ended its search with succeeded=False, left the movie not found: the
+scan's summary and the event log said so, and once anything else in its
+folder was added, the folder was recorded as scanned and the next scan
+passed it by.
+
+A failed search now throws CScraperError(), aborted and without a
+title, as an xml scraper's failed search does. InternalFindMovie()
+returns 0, and the scan counts a failed lookup, as it does for an xml
+scraper: the summary and the event log say the lookup failed, and the
+folder is looked at again by the next scan. With ignoreerrors off, as
+it is by default, a scan asks whether to carry on, and a refresh from
+the information dialog says the information couldn't be downloaded
+rather than asking for another title. A search that failed isn't made
+again with the title cleaned less, as one that finds nothing is.
+FindAlbum() and FindArtist() still find nothing when a search fails, as
+the music scanner doesn't catch a scraper's error.
+
+The TMDb movie add-on ends a failed search as a success: on its error
+path it shows its notification, then calls endOfDirectory() with the
+default succeeded=True. So this catches a scraper that crashes or
+reports its failure, and TMDb needs a change of its own, outside Kodi,
+for its failures to be told apart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5e4b100adf5d872de82e19a0f22776764d37f0e4)
+
+Hades: TestScraper.cpp is new here, without the tests of the names of a
+content, which are another commit's.
+---
+ xbmc/addons/Scraper.cpp          |  46 ++++--
+ xbmc/addons/test/CMakeLists.txt  |   1 +
+ xbmc/addons/test/TestScraper.cpp | 235 +++++++++++++++++++++++++++++++
+ 3 files changed, 268 insertions(+), 14 deletions(-)
+ create mode 100644 xbmc/addons/test/TestScraper.cpp
+
+diff --git a/xbmc/addons/Scraper.cpp b/xbmc/addons/Scraper.cpp
+index 3d36b5b2877e4dd50e0e200726a886d1aae67a0a..67ee586668b827a4dd2019580f9cf4a9ce69923f 100644
+--- a/xbmc/addons/Scraper.cpp
++++ b/xbmc/addons/Scraper.cpp
+@@ -679,24 +679,28 @@ CMusicArtistInfo FromFileItem<CMusicArtistInfo>(const CFileItem &item)
+   return info;
+ }
+ 
++/*!
++ \brief Run a python scraper's search, adding what it finds to \p result
++ \return false if the search failed: the scraper said so, or ended without a listing
++ */
+ template<class T>
+-std::vector<T> PythonFind(const std::string& ID,
+-                          const std::map<std::string, std::string, std::less<>>& additionals)
++bool PythonFind(const std::string& ID,
++                const std::map<std::string, std::string, std::less<>>& additionals,
++                std::vector<T>& result)
+ {
+-  std::vector<T> result;
+   CFileItemList items;
+   std::stringstream str;
+   str << "plugin://" << ID << "?action=find";
+   for (const auto& [first, second] : additionals)
+     str << "&" << first << "=" << CURL::Encode(second);
+ 
+-  if (XFILE::CDirectory::GetDirectory(str.str(), items, "", DIR_FLAG_DEFAULTS))
+-  {
+-    for (const auto& it : items)
+-      result.emplace_back(std::move(FromFileItem<T>(*it)));
+-  }
++  if (!XFILE::CDirectory::GetDirectory(str.str(), items, "", DIR_FLAG_DEFAULTS))
++    return false;
+ 
+-  return result;
++  for (const auto& it : items)
++    result.emplace_back(std::move(FromFileItem<T>(*it)));
++
++  return true;
+ }
+ 
+ std::string FromString(const CFileItem& item, const std::string& key)
+@@ -1005,7 +1009,13 @@ std::vector<CScraperUrl> CScraper::FindMovieUncached(XFILE::IHttpClient& fcurl,
+     if (!sYear.empty())
+       additionals.try_emplace("year", sYear);
+     additionals.try_emplace("pathSettings", GetPathSettingsAsJSON());
+-    return PythonFind<CScraperUrl>(ID(), additionals);
++    // A failed search is an error, as an xml scraper's is, so it isn't taken for one finding nothing
++    if (!PythonFind(ID(), additionals, vcscurl))
++    {
++      CLog::LogF(LOGDEBUG, "Search for '{}' using {} scraper failed", sTitle, Name());
++      throw CScraperError();
++    }
++    return vcscurl;
+   }
+ 
+   std::vector<std::string> vcsIn(1);
+@@ -1138,8 +1148,13 @@ std::vector<CMusicAlbumInfo> CScraper::FindAlbum(XFILE::IHttpClient& fcurl,
+     return vcali;
+ 
+   if (m_isPython)
+-    return PythonFind<CMusicAlbumInfo>(ID(),
+-      {{"title", sAlbum}, {"artist", sArtist}, {"pathSettings", GetPathSettingsAsJSON()}});
++  {
++    // A failed search finds nothing here, as the music scanner doesn't catch an error
++    PythonFind(ID(),
++               {{"title", sAlbum}, {"artist", sArtist}, {"pathSettings", GetPathSettingsAsJSON()}},
++               vcali);
++    return vcali;
++  }
+ 
+   // scraper function is given the album and artist as parameters and
+   // returns an XML <url> element parseable by CScraperUrl
+@@ -1238,8 +1253,11 @@ std::vector<CMusicArtistInfo> CScraper::FindArtist(XFILE::IHttpClient& fcurl,
+     return vcari;
+ 
+   if (m_isPython)
+-    return PythonFind<CMusicArtistInfo>(ID(),
+-      {{"artist", sArtist}, {"pathSettings", GetPathSettingsAsJSON()}});
++  {
++    // A failed search finds nothing here, as the music scanner doesn't catch an error
++    PythonFind(ID(), {{"artist", sArtist}, {"pathSettings", GetPathSettingsAsJSON()}}, vcari);
++    return vcari;
++  }
+ 
+   // scraper function is given the artist as parameter and
+   // returns an XML <url> element parseable by CScraperUrl
+diff --git a/xbmc/addons/test/CMakeLists.txt b/xbmc/addons/test/CMakeLists.txt
+index ed650cb431d4059cdeefe4df9b10706910fd6a46..9dc9f6e8edc80cddc0b374bf28b6fb0c97858eac 100644
+--- a/xbmc/addons/test/CMakeLists.txt
++++ b/xbmc/addons/test/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES TestAddonBuilder.cpp
+             TestAddonInfoBuilder.cpp
+             TestAddonVersion.cpp
+             TestGetDepsRecursive.cpp
++            TestScraper.cpp
+             TestVFSEntry.cpp)
+ 
+ core_add_test_library(addons_test)
+diff --git a/xbmc/addons/test/TestScraper.cpp b/xbmc/addons/test/TestScraper.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..60f92d51fa11996fb54ddfe84de3837a541629a3
+--- /dev/null
++++ b/xbmc/addons/test/TestScraper.cpp
+@@ -0,0 +1,235 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "ServiceBroker.h"
++#include "addons/AddonManager.h"
++#include "addons/AddonVersion.h"
++#include "addons/Scraper.h"
++#include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "filesystem/HttpClientFactory.h"
++#include "filesystem/IHttpClient.h"
++#include "filesystem/PluginDirectory.h"
++#include "filesystem/SpecialProtocol.h"
++#include "interfaces/generic/ILanguageInvocationHandler.h"
++#include "interfaces/generic/ILanguageInvoker.h"
++#include "interfaces/generic/ScriptInvocationManager.h"
++#include "music/infoscanner/MusicAlbumInfo.h"
++#include "music/infoscanner/MusicArtistInfo.h"
++#include "utils/ScraperUrl.h"
++#include "utils/URIUtils.h"
++
++#include <chrono>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace ADDON;
++using namespace std::chrono_literals;
++
++namespace
++{
++constexpr auto TIMEOUT = 5s;
++
++constexpr const char* PYTHON_SCRAPER_ID = "metadata.test.pythonscraper";
++
++constexpr const char* PYTHON_SCRAPER_ADDON = R"(<?xml version="1.0" encoding="UTF-8"?>
++<addon id="metadata.test.pythonscraper" name="Test python scraper" version="1.0.0"
++       provider-name="Team Kodi">
++  <requires>
++    <import addon="xbmc.metadata" version="2.1.0"/>
++  </requires>
++  <extension point="xbmc.metadata.scraper.movies" library="scraper.py"/>
++  <extension point="xbmc.addon.metadata">
++    <platform>all</platform>
++  </extension>
++</addon>)";
++
++//! The searches made of the scraper: whether they fail, and the threads they ran on
++struct SSearches
++{
++  std::mutex lock;
++  bool fail{false};
++  std::vector<int> threads;
++};
++
++/*!
++ \brief Stands in for the python interpreter running a scraper: a search finds nothing, or fails,
++ ending its listing as unsuccessful
++ */
++class CSearchingInvoker : public ILanguageInvoker
++{
++public:
++  CSearchingInvoker(ILanguageInvocationHandler* handler, SSearches& searches)
++    : ILanguageInvoker(handler),
++      m_searches(searches)
++  {
++  }
++
++protected:
++  bool execute(const std::string& script, const std::vector<std::string>& arguments) override
++  {
++    setState(InvokerStateRunning);
++    // As a plugin is run: its url, handle and options
++    const int handle{std::stoi(arguments[1])};
++    bool fail{false};
++    {
++      std::unique_lock lock(m_searches.lock);
++      fail = m_searches.fail;
++      m_searches.threads.push_back(GetId());
++    }
++
++    XFILE::CPluginDirectory::EndOfDirectory(handle, !fail, false, false);
++
++    setState(InvokerStateScriptDone);
++    return true;
++  }
++
++  bool stop(bool abort) override { return true; }
++
++private:
++  SSearches& m_searches;
++};
++
++class CSearchingHandler : public ILanguageInvocationHandler
++{
++public:
++  std::shared_ptr<ILanguageInvoker> CreateInvoker() override
++  {
++    return std::make_shared<CSearchingInvoker>(this, m_searches);
++  }
++
++  SSearches m_searches;
++};
++
++template<typename Condition>
++bool Eventually(Condition condition)
++{
++  const auto end = std::chrono::steady_clock::now() + TIMEOUT;
++  while (!condition())
++  {
++    if (std::chrono::steady_clock::now() > end)
++      return false;
++    std::this_thread::sleep_for(1ms);
++  }
++  return true;
++}
++} // namespace
++
++class TestPythonScraper : public testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    // Python itself isn't run by the tests, so its scripts can be run by the stand-in
++    if (Scripts().HasLanguageInvoker("scraper.py"))
++      GTEST_SKIP() << "python scripts are run by python";
++    Scripts().RegisterLanguageInvocationHandler(&m_handler, ".py");
++    m_registered = true;
++
++    const std::string addons{CSpecialProtocol::TranslatePath("special://home/addons/")};
++    static_cast<void>(XFILE::CDirectory::Create(addons));
++    m_folder = URIUtils::AddFileToFolder(addons, PYTHON_SCRAPER_ID);
++    URIUtils::AddSlashAtEnd(m_folder);
++    XFILE::CDirectory::RemoveRecursive(m_folder);
++    ASSERT_TRUE(XFILE::CDirectory::Create(m_folder));
++    ASSERT_TRUE(Write("addon.xml", PYTHON_SCRAPER_ADDON));
++    ASSERT_TRUE(Write("scraper.py", ""));
++    ASSERT_TRUE(CServiceBroker::GetAddonMgr().FindAddon(PYTHON_SCRAPER_ID, ORIGIN_SYSTEM,
++                                                        CAddonVersion{"1.0.0"}));
++
++    AddonPtr addon;
++    ASSERT_TRUE(
++        CServiceBroker::GetAddonMgr().GetAddon(PYTHON_SCRAPER_ID, addon, OnlyEnabled::CHOICE_YES));
++    m_scraper = std::dynamic_pointer_cast<CScraper>(addon);
++    ASSERT_NE(nullptr, m_scraper);
++  }
++
++  void TearDown() override
++  {
++    if (!m_registered)
++      return;
++
++    for (const int id : Threads())
++      EXPECT_TRUE(Eventually([id] { return !Scripts().IsRunning(id); }));
++    Scripts().UnregisterLanguageInvocationHandler(&m_handler);
++
++    m_scraper.reset();
++    CServiceBroker::GetAddonMgr().UnloadAddon(PYTHON_SCRAPER_ID);
++    XFILE::CDirectory::RemoveRecursive(m_folder);
++  }
++
++  static CScriptInvocationManager& Scripts() { return CScriptInvocationManager::GetInstance(); }
++
++  bool Write(const std::string& name, const std::string& content) const
++  {
++    XFILE::CFile file;
++    return file.OpenForWrite(URIUtils::AddFileToFolder(m_folder, name), true) &&
++           file.Write(content.data(), content.size()) == static_cast<ssize_t>(content.size());
++  }
++
++  //! Makes the searches made of the scraper fail, or not
++  void SearchesFail(bool fail)
++  {
++    std::unique_lock lock(m_handler.m_searches.lock);
++    m_handler.m_searches.fail = fail;
++  }
++
++  std::vector<int> Threads()
++  {
++    std::unique_lock lock(m_handler.m_searches.lock);
++    return m_handler.m_searches.threads;
++  }
++
++  CSearchingHandler m_handler;
++  bool m_registered{false};
++  std::string m_folder;
++  ScraperPtr m_scraper;
++};
++
++TEST_F(TestPythonScraper, ASearchThatFailsIsAnError)
++{
++  // Aborted and without a title, as an xml scraper's failed search is: a scan counts a failure
++  SearchesFail(true);
++  const std::unique_ptr<XFILE::IHttpClient> http{XFILE::CreateHttpClient()};
++  try
++  {
++    static_cast<void>(m_scraper->FindMovie(*http, "A search that fails", 2001, true));
++    ADD_FAILURE() << "A search that failed found nothing";
++  }
++  catch (const CScraperError& error)
++  {
++    EXPECT_TRUE(error.FAborted());
++    EXPECT_EQ("", error.Title());
++  }
++}
++
++TEST_F(TestPythonScraper, ASearchThatFindsNothingIsNoError)
++{
++  const std::unique_ptr<XFILE::IHttpClient> http{XFILE::CreateHttpClient()};
++  std::vector<CScraperUrl> found;
++  EXPECT_NO_THROW(found = m_scraper->FindMovie(*http, "A search that finds nothing", 2001, true));
++  EXPECT_TRUE(found.empty());
++}
++
++TEST_F(TestPythonScraper, AMusicSearchThatFailsFindsNothing)
++{
++  // The music scanner doesn't catch a scraper's error
++  SearchesFail(true);
++  const std::unique_ptr<XFILE::IHttpClient> http{XFILE::CreateHttpClient()};
++  std::vector<MUSIC_GRABBER::CMusicAlbumInfo> albums;
++  EXPECT_NO_THROW(albums = m_scraper->FindAlbum(*http, "Album", "Artist"));
++  EXPECT_TRUE(albums.empty());
++  std::vector<MUSIC_GRABBER::CMusicArtistInfo> artists;
++  EXPECT_NO_THROW(artists = m_scraper->FindArtist(*http, "Artist"));
++  EXPECT_TRUE(artists.empty());
++}
