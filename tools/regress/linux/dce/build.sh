@@ -91,8 +91,25 @@ fi
 for f in $SRCS; do echo "$D/$f"; done > "$O/srcs.txt"
 for f in $GEN; do echo "$f"; done >> "$O/srcs.txt"
 export CFLAGS INC DEFS O
-xargs -P "${REGRESS_JOBS:-8}" -I{} sh -c 'f={}; b=$(basename "$f" .c); gcc $CFLAGS $DEFS $INC -c "$f" -o "$O/$b.o" 2> "$O/$b.err" || echo "COMPILE-FAILED $f"' < "$O/srcs.txt" > "$O/compile.txt"
+# Keep source names out of the command string and propagate every compiler error.
+# The cache, when enabled, is empty at the start of the stage.
+unset dce_cc
+if [ -n "${DCE_OBJECTS:-}" ]; then
+  dce_cc=${REGRESS_LE_BUILD:?}/toolchain/bin/ccache
+  [ -x "$dce_cc" ] && [ -d "$DCE_OBJECTS" ] || exit 1
+  for var in "${!CCACHE_@}"; do unset "$var" || exit 1; done
+  export dce_cc CCACHE_DIR=$DCE_OBJECTS CCACHE_CONFIGPATH=/dev/null CCACHE_MAXSIZE=1G
+  export CCACHE_NODIRECT=1 CCACHE_COMPILERCHECK=content
+fi
+rc=0
+xargs -r -P "${REGRESS_JOBS:-8}" -d '\n' -n 1 sh -c '
+  f=$1
+  b=$(basename "$f" .c) || exit 1
+  ${dce_cc:+"$dce_cc"} gcc $CFLAGS $DEFS $INC -c "$f" -o "$O/$b.o" 2> "$O/$b.err" ||
+    { echo "COMPILE-FAILED $f"; exit 1; }
+' sh < "$O/srcs.txt" > "$O/compile.txt" || rc=$?
 if [ -s "$O/compile.txt" ]; then cat "$O/compile.txt"; for e in "$O"/*.err; do [ -s "$e" ] && head -20 "$e"; done; exit 1; fi
+[ "$rc" = 0 ] && [ "$(find "$O" -maxdepth 1 -name '*.o' | wc -l)" = "$(wc -l < "$O/srcs.txt")" ] || exit 1
 cat "$O"/*.err > "$O/warnings.txt"; rm -f "$O"/*.err
 
 # a stub that aborts for each symbol defined nowhere here (and not by the C library)

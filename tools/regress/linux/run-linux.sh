@@ -70,6 +70,24 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
 rg_init linux
+subset=
+if [ "${REGRESS_LINUX_SUBSET:-0}" = 1 ] && [ "${1:-}" = all ]; then
+  subset=$(mktemp -d "$RG_W/tmp/kernel.XXXXXXXX") || rg_fail "kernel work directory"
+fi
+
+# The list command must succeed in full. Do not trust a partially written
+# list or let a repeated name stand in for a missing test.
+mutation_list() {
+  local values
+  values=$("$@") && [ -n "$values" ] || return 1
+  printf '%s\n' "$values" | awk '{
+    for (i = 1; i <= NF; i++) {
+      if ($i !~ /^[a-zA-Z0-9_.-]+$/ || seen[$i]++) exit 1
+      print $i
+      n++
+    }
+  } END { if (!n) exit 1 }'
+}
 L60=dio/dcn60/dcn60_dio_stream_encoder.c
 
 # packets <source> [<file>]: the patches of the recipe on a source (but their part for <file>), then the functions
@@ -85,7 +103,23 @@ kernel_archive() {
   [ -n "$ver" ] && [ ${#sha} = 64 ] && [ -n "$name" ] || { echo "no version or hash of linux at $REGRESS_LE_REF"; return 1; }
   tb=$(rg_source linux "$name") || { echo "no $name in REGRESS_SOURCES"; return 1; }
   [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
-  echo "$tb"
+  if [ -z "$subset" ]; then echo "$tb"; return; fi
+  # One decompression per source hash. Each test extracts its original
+  # selection from the private archive and patches its own copy.
+  local archive=$subset/$sha.tar
+  if [ ! -e "$archive" ]; then
+    mkdir "$subset/source" &&
+      tar -xf "$tb" --strip-components=1 -C "$subset/source" --wildcards \
+          '*/drivers/gpu/drm/amd/display/*' '*/drivers/gpu/drm/amd/include/*' '*/include/linux/hdmi.h' \
+          '*/drivers/gpu/drm/i915/display/intel_'{audio,ddi,dp,hdmi,lspcon,color}.c &&
+      tar -cf "$subset/part" -C "$subset" source &&
+      tar -df "$subset/part" -C "$subset" &&
+      mv "$subset/part" "$archive" &&
+      sha256sum "$archive" > "$archive.sha256" || { echo "kernel subset failed"; return 1; }
+    rg_rm "$subset/source"
+  fi
+  sha256sum -c --status "$archive.sha256" || { echo "kernel subset differs"; return 1; }
+  echo "$archive"
 }
 
 stage_dcnhdr10plus() {
@@ -126,6 +160,39 @@ pcon_run() {
   gcc -std=gnu11 -O1 -Wall -Wextra -Werror -I"$inc" "-DPOLICY_H=\"$1\"" -o "$2" "$HERE/${3:-pcon_policy_test.c}" && "$2"
 }
 
+# Each short probe has its own directory, including the generated headers.
+# A status file is required even for an expected failure. Only the parent
+# counts results, in the same order as in a serial run.
+control_batch() {
+  local kind=$1 dir=$2 name limit=1
+  shift 2
+  if [ "${REGRESS_LINUX_PARALLEL:-0}" = 1 ]; then
+    [[ $RG_JOBS =~ ^[1-9][0-9]{0,2}$ ]] || return 1
+    limit=$RG_JOBS
+  fi
+  [ "$#" -gt 0 ] && mkdir "$dir" || return 1
+  for name in "$@"; do
+    [[ $name =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ ]] && mkdir "$dir/$name" || return 1
+    while [ "$(jobs -r | wc -l)" -ge "$limit" ]; do wait -n; done
+    (
+      case $kind in
+        pconpolicy) pcon_run "$D/mutants/$name.h" "$dir/$name/t" ;;
+        pconcommon) pcon_run "$D/mutants/$name.h" "$dir/$name/t" pcon_common_test.c ;;
+        sealrules) seal_run "$D/mutants/$name.h" "$dir/$name/t" ;;
+        *) $RG_PY "$HERE/$kind.py" check "$S" "$name" ;;
+      esac > "$dir/$name/log" 2>&1
+      echo "$?" > "$dir/$name/exit"
+    ) &
+  done
+  wait
+}
+control_failed() {
+  local dir=$1 label=$2 number
+  [ "$(cat "$dir/exit")" = 1 ] && [ "$(rg_san "$dir/log")" = 0 ] || return 1
+  number=$(grep -ac '^FAILED ' "$dir/log")
+  [ "$number" -gt 0 ] &&
+    tail -n 1 "$dir/log" | grep -qE "^$label: [1-9][0-9]* (checks|rules), $number failed$"
+}
 stage_pconpolicy() {
   local T=$RG_W/le D=$RG_W/pcon L m n made total=0 caught=0 missed=
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item pconpolicy FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
@@ -142,16 +209,19 @@ stage_pconpolicy() {
   L=$RG_W/logs/pconpolicy-mutants.log
   rg_log "$L" $RG_PY "$HERE/pcon_policy.py" mutants "$D/intel_dv_pcon_policy.h" "$D/mutants"
   made=$(grep -a -c '^mutant ' "$L")
+  local -a names=()
   for m in "$D"/mutants/*.h; do
-    [ -e "$m" ] || continue
-    n=$(basename "$m" .h)
+    [ -e "$m" ] && names+=("$(basename "$m" .h)")
+  done
+  control_batch pconpolicy "$D/tests" "${names[@]}" || rg_fail "pconpolicy queue"
+  for n in "${names[@]}"; do
     total=$((total + 1))
-    if ! pcon_run "$m" "$D/mutants/$n" > "$D/mutants/$n.log" 2>&1 && grep -a -q '^FAILED line' "$D/mutants/$n.log"; then
+    if control_failed "$D/tests/$n" "pcon policy" && grep -aq '^FAILED line' "$D/tests/$n/log"; then
       caught=$((caught + 1))
-      echo "caught $n: $(grep -a -m1 '^FAILED line' "$D/mutants/$n.log")" >> "$L"
+      echo "caught $n: $(grep -a -m1 '^FAILED line' "$D/tests/$n/log")" >> "$L"
     else
       missed="$missed $n"
-      echo "NOT CAUGHT $n: $(tail -n 1 "$D/mutants/$n.log")" >> "$L"
+      echo "NOT CAUGHT $n: $(tail -n 1 "$D/tests/$n/log")" >> "$L"
     fi
   done
   if [ "$(rg_exit "$L")" = 0 ] && [ "$made" -ge 10 ] && [ "$total" = "$made" ] && [ "$caught" = "$total" ]; then
@@ -179,16 +249,19 @@ stage_pconcommon() {
   L=$RG_W/logs/pconcommon-mutants.log
   rg_log "$L" $RG_PY "$HERE/pcon_policy.py" mutants-common "$H" "$D/mutants"
   made=$(grep -a -c '^mutant ' "$L")
+  local -a names=()
   for m in "$D"/mutants/*.h; do
-    [ -e "$m" ] || continue
-    n=$(basename "$m" .h)
+    [ -e "$m" ] && names+=("$(basename "$m" .h)")
+  done
+  control_batch pconcommon "$D/tests" "${names[@]}" || rg_fail "pconcommon queue"
+  for n in "${names[@]}"; do
     total=$((total + 1))
-    if ! pcon_run "$m" "$D/mutants/$n" $C > "$D/mutants/$n.log" 2>&1 && grep -a -q '^FAILED line' "$D/mutants/$n.log"; then
+    if control_failed "$D/tests/$n" "pcon common" && grep -aq '^FAILED line' "$D/tests/$n/log"; then
       caught=$((caught + 1))
-      echo "caught $n: $(grep -a -m1 '^FAILED line' "$D/mutants/$n.log")" >> "$L"
+      echo "caught $n: $(grep -a -m1 '^FAILED line' "$D/tests/$n/log")" >> "$L"
     else
       missed="$missed $n"
-      echo "NOT CAUGHT $n: $(tail -n 1 "$D/mutants/$n.log")" >> "$L"
+      echo "NOT CAUGHT $n: $(tail -n 1 "$D/tests/$n/log")" >> "$L"
     fi
   done
   if [ "$(rg_exit "$L")" = 0 ] && [ "$made" -ge 41 ] && [ "$total" = "$made" ] && [ "$caught" = "$total" ]; then
@@ -223,17 +296,21 @@ stage_pconid() {
   # the other way: every mutant made in the patched files, and caught by a rule (status 1 with a FAILED line; 2: not made)
   L=$RG_W/logs/pconid-mutants.log
   : > "$L"
-  for n in $($RG_PY "$HERE/pcon_id_src.py" mutants); do
+  local names
+  names=$(mutation_list $RG_PY "$HERE/pcon_id_src.py" mutants) || rg_fail "pconid list"
+  local dir
+  dir=$(mktemp -d "$RG_W/tmp/pconid.XXXXXXXX") || rg_fail "pconid directory"
+  control_batch pcon_id_src "$dir/tests" $names || rg_fail "pconid queue"
+  for n in $names; do
     total=$((total + 1))
-    $RG_PY "$HERE/pcon_id_src.py" check "$S" "$n" > "$RG_W/tmp/pconid-$n.log" 2>&1
-    x=$?
-    [ $x != 2 ] && made=$((made + 1))
-    if [ $x = 1 ] && grep -a -q '^FAILED ' "$RG_W/tmp/pconid-$n.log"; then
+    x=$(cat "$dir/tests/$n/exit") || rg_fail "no status for $n"
+    [ "$x" != 2 ] && made=$((made + 1))
+    if control_failed "$dir/tests/$n" "pcon id source"; then
       caught=$((caught + 1))
-      echo "caught $n: $(grep -a -m1 '^FAILED ' "$RG_W/tmp/pconid-$n.log")" >> "$L"
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$dir/tests/$n/log")" >> "$L"
     else
       missed="$missed $n"
-      echo "NOT CAUGHT $n (exit $x): $(grep -a -m1 '^MUTANT' "$RG_W/tmp/pconid-$n.log") $(tail -n 1 "$RG_W/tmp/pconid-$n.log")" >> "$L"
+      echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
     fi
   done
   if [ "$total" -ge 13 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
@@ -245,13 +322,10 @@ stage_pconid() {
 }
 
 stage_lspconls() {
-  local T=$RG_W/le-ls S=$RG_W/src-ls L ver sha name tb f n x total=0 made=0 caught=0 missed=
+  local T=$RG_W/le-ls S=$RG_W/src-ls L tb f n x total=0 made=0 caught=0 missed=
   local files="intel_audio intel_ddi intel_dp intel_hdmi intel_lspcon" globs=
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item lspconls FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
-  read -r ver sha name < <($RG_PY "$HERE/dcn_packets.py" recipe "$T/packages/linux/package.mk")
-  [ -n "$ver" ] && [ ${#sha} = 64 ] && [ -n "$name" ] || { rg_item lspconls FAILED "no version or hash of linux at $REGRESS_LE_REF"; return 1; }
-  tb=$(rg_source linux "$name") || { rg_item lspconls FAILED "no $name in REGRESS_SOURCES"; return 1; }
-  [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { rg_item lspconls FAILED "sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item lspconls FAILED "$tb"; return 1; }
   rg_fresh "$S"
   for f in $files; do globs="$globs */drivers/gpu/drm/i915/display/$f.c"; done
   # (the patterns are for tar, not for the shell)
@@ -271,17 +345,21 @@ stage_lspconls() {
   # the other way: every mutant made in the patched files, and caught by a rule (status 1 with a FAILED line; 2: not made)
   L=$RG_W/logs/lspconls-mutants.log
   : > "$L"
-  for n in $($RG_PY "$HERE/lspcon_ls_src.py" mutants); do
+  local names
+  names=$(mutation_list $RG_PY "$HERE/lspcon_ls_src.py" mutants) || rg_fail "lspconls list"
+  local dir
+  dir=$(mktemp -d "$RG_W/tmp/lspconls.XXXXXXXX") || rg_fail "lspconls directory"
+  control_batch lspcon_ls_src "$dir/tests" $names || rg_fail "lspconls queue"
+  for n in $names; do
     total=$((total + 1))
-    $RG_PY "$HERE/lspcon_ls_src.py" check "$S" "$n" > "$RG_W/tmp/lspconls-$n.log" 2>&1
-    x=$?
-    [ $x != 2 ] && made=$((made + 1))
-    if [ $x = 1 ] && grep -a -q '^FAILED ' "$RG_W/tmp/lspconls-$n.log"; then
+    x=$(cat "$dir/tests/$n/exit") || rg_fail "no status for $n"
+    [ "$x" != 2 ] && made=$((made + 1))
+    if control_failed "$dir/tests/$n" "lspcon ls source"; then
       caught=$((caught + 1))
-      echo "caught $n: $(grep -a -m1 '^FAILED ' "$RG_W/tmp/lspconls-$n.log")" >> "$L"
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$dir/tests/$n/log")" >> "$L"
     else
       missed="$missed $n"
-      echo "NOT CAUGHT $n (exit $x): $(grep -a -m1 '^MUTANT' "$RG_W/tmp/lspconls-$n.log") $(tail -n 1 "$RG_W/tmp/lspconls-$n.log")" >> "$L"
+      echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
     fi
   done
   if [ "$total" -ge 20 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
@@ -317,17 +395,21 @@ stage_dphdr() {
   # the other way: every mutant made in the patched files, and caught by a rule (status 1 with a FAILED line; 2: not made)
   L=$RG_W/logs/dphdr-mutants.log
   : > "$L"
-  for n in $($RG_PY "$HERE/dp_hdr_src.py" mutants); do
+  local names
+  names=$(mutation_list $RG_PY "$HERE/dp_hdr_src.py" mutants) || rg_fail "dphdr list"
+  local dir
+  dir=$(mktemp -d "$RG_W/tmp/dphdr.XXXXXXXX") || rg_fail "dphdr directory"
+  control_batch dp_hdr_src "$dir/tests" $names || rg_fail "dphdr queue"
+  for n in $names; do
     total=$((total + 1))
-    $RG_PY "$HERE/dp_hdr_src.py" check "$S" "$n" > "$RG_W/tmp/dphdr-$n.log" 2>&1
-    x=$?
-    [ $x != 2 ] && made=$((made + 1))
-    if [ $x = 1 ] && grep -a -q '^FAILED ' "$RG_W/tmp/dphdr-$n.log"; then
+    x=$(cat "$dir/tests/$n/exit") || rg_fail "no status for $n"
+    [ "$x" != 2 ] && made=$((made + 1))
+    if control_failed "$dir/tests/$n" "dp hdr source"; then
       caught=$((caught + 1))
-      echo "caught $n: $(grep -a -m1 '^FAILED ' "$RG_W/tmp/dphdr-$n.log")" >> "$L"
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$dir/tests/$n/log")" >> "$L"
     else
       missed="$missed $n"
-      echo "NOT CAUGHT $n (exit $x): $(grep -a -m1 '^MUTANT' "$RG_W/tmp/dphdr-$n.log") $(tail -n 1 "$RG_W/tmp/dphdr-$n.log")" >> "$L"
+      echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
     fi
   done
   if [ "$total" -ge 57 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
@@ -338,7 +420,27 @@ stage_dphdr() {
   rg_rm "$T" "$S"
 }
 
+# A failed comparison, an interrupted process and a sanitizer report are
+# not evidence that a mutation was detected.
+dce_rejection() {
+  local D=$1 normal=$2 comparison=$3 tunnel=$4 count by=
+  [ "$normal" = 0 ] && [ "$(rg_san "$D/normal-mut.txt")" = 0 ] &&
+    grep -q '^== end: ' "$D/out-mut/normal.log" && [ "$(rg_san "$D/tunnel-mut.txt")" = 0 ] || return 1
+  case $comparison in 0) ;; 1) by=" normal-writes" ;; *) return 1 ;; esac
+  [ "$(rg_san "$D/tunnel-mut.err")" = 0 ] && [ -s "$D/tunnel-mut.txt" ] || return 1
+  count=$(grep -ac '^FAIL: ' "$D/tunnel-mut.txt")
+  case $tunnel in
+    0) [ "$count" = 0 ] || return 1 ;;
+    1) [ "$count" -gt 0 ] || return 1
+       by="$by tunnel($count failures)" ;;
+    *) return 1 ;;
+  esac
+  [ "$(grep -c '^tunnel:' "$D/tunnel-mut.txt")" = 1 ] &&
+    tail -n 1 "$D/tunnel-mut.txt" | grep -Eq "^tunnel: [1-9][0-9]* checks, $count failures$" || return 1
+  echo "$by"
+}
 stage_dcetunnel() {
+  unset DCE_OBJECTS
   local T=$RG_W/le D=$RG_W/dce X=$HERE/dce tb L n m by rb rn rt total=0 caught=0 missed=
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item dcetunnel FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
   tb=$(kernel_archive "$T") || { rg_item dcetunnel FAILED "$tb"; return 1; }
@@ -392,10 +494,19 @@ stage_dcetunnel() {
   # scenarios (a run that fails or writes other registers) or by the checks of the tunnel
   L=$RG_W/logs/dcetunnel-mutants.log
   : > "$L"
-  for m in $($RG_PY "$X/mutate.py" --list); do
+  local names
+  names=$(mutation_list $RG_PY "$X/mutate.py" --list) || rg_fail "DCE mutation list"
+  unset DCE_OBJECTS
+  if [ "${REGRESS_DCE_CCACHE:-0}" = 1 ]; then
+    DCE_OBJECTS=$(mktemp -d "$RG_W/tmp/dce.XXXXXXXX") || rg_fail "DCE cache"
+    export DCE_OBJECTS
+  fi
+  ( cd "$D/new" && find . -type f -print0 | sort -z | xargs -0 sha256sum -- ) > "$D/before.sha256" ||
+    rg_fail "DCE reference before the mutations"
+  for m in $names; do
     total=$((total + 1))
     rg_rm "$D/mut" "$D/out-mut"
-    cp -a "$D/new" "$D/mut"
+    cp -al "$D/new" "$D/mut" || rg_fail "DCE tree for $m"
     if ! $RG_PY "$X/mutate.py" "$D/mut" "$m" > /dev/null 2>> "$L"; then
       echo "NOT APPLIED $m" >> "$L"; missed="$missed $m"; continue
     fi
@@ -403,16 +514,28 @@ stage_dcetunnel() {
       echo "NOT BUILT $m: $(tail -n 1 "$D/build-mut.txt")" >> "$L"; missed="$missed $m"; continue
     fi
     by=""
-    ASAN_OPTIONS=detect_leaks=0 "$D/out-mut/t" normal "$D/out-mut/normal.log" > /dev/null 2>&1 || by="$by normal-run"
-    cmp -s "$D/out-base/normal.log" "$D/out-mut/normal.log" || by="$by normal-writes"
-    ASAN_OPTIONS=detect_leaks=0 "$D/out-mut/t" tunnel > "$D/tunnel-mut.txt" 2>&1 ||
-      by="$by tunnel($(grep -a -c '^FAIL' "$D/tunnel-mut.txt") failures)"
+    ASAN_OPTIONS=detect_leaks=0 "$D/out-mut/t" normal "$D/out-mut/normal.log" > "$D/normal-mut.txt" 2>&1
+    rn=$?
+    cmp -s "$D/out-base/normal.log" "$D/out-mut/normal.log"
+    rb=$?
+    # Driver diagnostics on stderr can land halfway through a buffered FAIL line.
+    ASAN_OPTIONS=detect_leaks=0 "$D/out-mut/t" tunnel > "$D/tunnel-mut.txt" 2> "$D/tunnel-mut.err"
+    rt=$?
+    if ! by=$(dce_rejection "$D" "$rn" "$rb" "$rt"); then
+      echo "INVALID $m: normal=$rn comparison=$rb tunnel=$rt" >> "$L"
+      cat "$D/normal-mut.txt" "$D/tunnel-mut.txt" "$D/tunnel-mut.err" > "$RG_W/logs/dce-$m.log"
+      missed="$missed $m"
+      continue
+    fi
     if [ -n "$by" ]; then
       caught=$((caught + 1)); echo "caught $m:$by" >> "$L"
     else
       missed="$missed $m"; echo "NOT CAUGHT $m" >> "$L"
     fi
   done
+  ( cd "$D/new" && find . -type f -print0 | sort -z | xargs -0 sha256sum -- ) > "$D/after.sha256" &&
+    cmp -s "$D/before.sha256" "$D/after.sha256" || rg_fail "DCE reference changed"
+  sha256sum "$D/after.sha256" >> "$RG_W/logs/dcetunnel-build.log"
   if [ "$total" -ge 99 ] && [ "$caught" = "$total" ]; then
     rg_item dcetunnel.mutants PASSED "$caught of $total mutations caught"
   else
@@ -423,7 +546,7 @@ stage_dcetunnel() {
 
 # seal_run <header> <exe>: the test of the rules of the seal built against a header (a shim of linux/types.h), and run
 seal_run() {
-  local inc=$RG_W/seal/inc
+  local inc=${2%/*}/inc
   mkdir -p "$inc/linux" || return 1
   printf '#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\ntypedef uint8_t u8;\ntypedef uint16_t u16;\ntypedef uint32_t u32;\ntypedef uint64_t u64;\n' > "$inc/linux/types.h"
   gcc -std=gnu11 -O0 -Wall -Wextra -Werror -Wno-unused-parameter -include linux/types.h -I"$inc" "-DRULES_H=\"$1\"" \
@@ -446,16 +569,19 @@ stage_sealrules() {
   L=$RG_W/logs/sealrules-mutants.log
   rg_log "$L" $RG_PY "$HERE/seal_rules.py" mutants "$D/hades_seal_rules.h" "$D/mutants"
   made=$(grep -a -c '^mutant ' "$L")
+  local -a names=()
   for m in "$D"/mutants/*.h; do
-    [ -e "$m" ] || continue
-    n=$(basename "$m" .h)
+    [ -e "$m" ] && names+=("$(basename "$m" .h)")
+  done
+  control_batch sealrules "$D/tests" "${names[@]}" || rg_fail "sealrules queue"
+  for n in "${names[@]}"; do
     total=$((total + 1))
-    if ! seal_run "$m" "$D/mutants/$n" > "$D/mutants/$n.log" 2>&1 && grep -a -q '^FAILED line' "$D/mutants/$n.log"; then
+    if control_failed "$D/tests/$n" "seal rules" && grep -aq '^FAILED line' "$D/tests/$n/log"; then
       caught=$((caught + 1))
-      echo "caught $n: $(grep -a -m1 '^FAILED line' "$D/mutants/$n.log")" >> "$L"
+      echo "caught $n: $(grep -a -m1 '^FAILED line' "$D/tests/$n/log")" >> "$L"
     else
       missed="$missed $n"
-      echo "NOT CAUGHT $n: $(tail -n 1 "$D/mutants/$n.log")" >> "$L"
+      echo "NOT CAUGHT $n: $(tail -n 1 "$D/tests/$n/log")" >> "$L"
     fi
   done
   if [ "$(rg_exit "$L")" = 0 ] && [ "$made" -ge 29 ] && [ "$total" = "$made" ] && [ "$caught" = "$total" ]; then

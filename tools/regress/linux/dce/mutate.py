@@ -6,7 +6,9 @@
 # patch; the stage dcetunnel of run-linux.sh then builds it and runs the test, which must fail. Each mutation undoes or bends one
 # thing the patches do (or does it where it must not), by an exact replacement of its text.
 # Usage: mutate.py <staged tree> <mutation> | mutate.py --list
+import os
 import sys
+import tempfile
 
 DC = 'drivers/gpu/drm/amd/display/dc/'
 DM = 'drivers/gpu/drm/amd/display/amdgpu_dm/'
@@ -333,6 +335,17 @@ if sys.argv[1] == '--list':
 S, name = sys.argv[1:3]
 path, old, new = M[name][:3]
 nth = M[name][3] if len(M[name]) > 3 else 0
+
+
+def write_change(value):
+    # One private inode per edit, even when the input is linked to the
+    # complete tree. Never truncate the reference or another variant.
+    target = os.path.join(S, path)
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=os.path.dirname(target), delete=False) as f:
+        f.write(value)
+    os.replace(f.name, target)
+
+
 with open(S + '/' + path, encoding='utf-8') as f:
     text = f.read()
 n = text.count(old)
@@ -341,12 +354,10 @@ if nth and n >= nth:
     for _ in range(nth):
         i = text.index(old, i + 1)
     text = text[:i] + new + text[i + len(old):]
-    with open(S + '/' + path, 'w', encoding='utf-8') as f:
-        f.write(text)
+    write_change(text)
     print('mutation %s applied to %s (occurrence %d of %d)' % (name, path, nth, n))
     sys.exit(0)
 if n != 1:
     sys.exit('mutation %s: the text occurs %d times in %s' % (name, n, path))
-with open(S + '/' + path, 'w', encoding='utf-8') as f:
-    f.write(text.replace(old, new))
+write_change(text.replace(old, new))
 print('mutation %s applied to %s' % (name, path))

@@ -51,6 +51,29 @@ P=packages/graphics/nvidia-open-kernel-modules
 # (the package of P, as its sources are named; contenttype sets both for nvidia-legacy-open)
 PKG=nvidia-open-kernel-modules
 NV=$RG_W/nv
+nv_cache=
+if [ "${REGRESS_NV_TREE:-0}" = 1 ] && [ "${1:-}" = all ]; then
+  nv_cache=$(mktemp -d "$RG_W/tmp/nv.XXXXXXXX") || rg_fail "NVIDIA tree cache"
+fi
+
+# Finish listing before testing. A process substitution loses the exit status
+# of the producer and can turn a truncated list into a passing result.
+nv_list() {
+  local tool=$1 dest=$2 minimum=$3 fields=$4
+  $RG_PY "$tool" list > "$dest" && awk -v n="$minimum" -v f="$fields" '
+    NF != f || $1 !~ /^[A-Za-z0-9_-]+$/ || $2 !~ /^[1-9][0-9]*$/ || seen[$1]++ {exit 1}
+    f == 3 && $3 != "nvkms-hades.h" && $3 != "color-format-drm.h" {exit 1}
+    END {if (NR < n) exit 1}
+  ' "$dest"
+}
+nv_rejection() {
+  local log=$1 expected=$2 pattern=$3
+  if [ "$(rg_exit "$log")" != 1 ] || [ "$(rg_san "$log")" != 0 ]; then
+    echo "FAILED expected a failed check, exit $(rg_exit "$log")"
+  else
+    rg_fails "$log" "$expected" "$pattern"
+  fi
+}
 
 # nvtree <dest> <ERE of patch names left out, or ^$> [stop]: <dest>, the source of the recipe with its patches but
 # those whose names match; with "stop", none after the first that is left out either (a later patch may change the
@@ -62,18 +85,41 @@ nvtree() {
   tb=$(rg_source $PKG "$PKG-$ver.tar.gz") ||
     { echo "NV: no $PKG-$ver.tar.gz in REGRESS_SOURCES"; return 1; }
   [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "NV: sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
+  local key=
+  # Cache only the complete tree, within this invocation. Each negative
+  # control still unpacks the original and applies its own patch prefix.
+  if [ -n "$nv_cache" ] && [ "$skip" = '^$' ] && [ -z "$stop" ]; then
+    key=$nv_cache/$PKG-$sha
+    if [ -f "$key.sha256" ]; then
+      ( cd "$key.tree" && sha256sum --status -c "$key.sha256" ) || return 1
+      rg_rm "$D"
+      ln -sT "$key.tree" "$D" && cat "$key.log"
+      return
+    fi
+  fi
   T=$D.le
   rg_le_tree "$T" $P/patches || { echo "NV: the patches of $REGRESS_LE_REF"; return 1; }
   rg_fresh "$D"
   tar -xzf "$tb" --strip-components=1 -C "$D" || { echo "NV: unpack $tb"; return 1; }
-  for p in $(ls "$T/$P/patches"/*.patch | sort); do
+  local -a patches=("$T/$P/patches/"*.patch)
+  [ -f "${patches[0]}" ] || return 1
+  for p in "${patches[@]}"; do
     if [ -n "$cut" ]; then cut="$cut $(basename "$p")"; continue; fi
     if basename "$p" | grep -E -q -- "$skip"; then out="$out $(basename "$p")"; [ -z "$stop" ] || cut=" after it:"; continue; fi
     patch -d "$D" -p1 -F0 -s --no-backup-if-mismatch < "$p" || { echo "NV: PATCH FAILED $(basename "$p")"; return 1; }
     n=$((n + 1))
   done
   rg_rm "$T"
-  echo "NVTREE $PKG $ver, $n patches of $REGRESS_LE_REF applied with -F0; left out:${out:- none}${cut}"
+  local detail="NVTREE $PKG $ver, $n patches of $REGRESS_LE_REF applied with -F0; left out:${out:- none}${cut}"
+  if [ -n "$key" ]; then
+    # Readers never patch this tree. The edits and objects are in each
+    # control's own folder. Removing the stage link leaves the tree intact.
+    mv -T "$D" "$key.tree" && ln -sT "$key.tree" "$D" &&
+      echo "$detail" > "$key.log" &&
+      ( cd "$key.tree" && find . -type f -print0 | sort -z | xargs -0 sha256sum -- && sha256sum "$key.log" ) \
+        > "$key.part" && mv "$key.part" "$key.sha256" || return 1
+  fi
+  echo "$detail"
 }
 # build_rm <tree> <binary> [<test source>]: vrr_rm_test.c (or another test of nvkms-hades.h) against a tree, as its
 # head says
@@ -357,6 +403,7 @@ st_one() {
     # the other way: each rule of the patch changed in a copy of nvkms-hades.h, with its count of failed checks
     rg_fresh "$M"
     local good=0 bad=0 detail=""
+    nv_list "$HERE/stereo_mutants.py" "$M/list" 15 2 || rg_fail "incomplete $it mutant list"
     while read -r name want; do
       mkdir -p "$M/$name"
       cp "$NV/all-$it/src/nvidia-modeset/include/nvkms-hades.h" "$M/$name/"
@@ -369,10 +416,10 @@ st_one() {
         continue
       fi
       rg_log "$M/$name/run.log" "$M/$name/t" "$IN"
-      v=$(rg_fails "$M/$name/run.log" "$want")
+      v=$(nv_rejection "$M/$name/run.log" "$want" "^FAIL")
       echo "mutant $it $name: $v"
       if [ "$(rg_say "$v")" = PASSED ]; then good=$((good + 1)); else bad=$((bad + 1)); detail="$detail $name: $(rg_rest "$v");"; fi
-    done < <($RG_PY "$HERE/stereo_mutants.py" list)
+    done < "$M/list"
     if [ $bad = 0 ] && [ $good -gt 0 ]; then
       rg_item $it.mutants PASSED "all $good mutants of the rules caught, each with its count of failed checks"
     else
@@ -459,6 +506,7 @@ stage_colorformat() {
     rg_item $it "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 -E '^[0-9]+ checks' "$L")"
     # each rule of the patches changed in a copy of nvkms-hades.h or of the parts, with its count of failed checks
     rg_fresh "$M"
+    nv_list "$HERE/color_format_mutants.py" "$M/list" 10 3 || rg_fail "incomplete $it mutant list"
     while read -r name want file; do
       mkdir -p "$M/$name"
       cp "$NV/all-$it/src/nvidia-modeset/include/nvkms-hades.h" "$X/color-format-enum.h" "$X/color-format-drm.h" \
@@ -473,10 +521,10 @@ stage_colorformat() {
       fi
       rg_log "$M/$name/run.log" "$M/$name/t"
       # (the failed checks only, "FAIL (line ...)", not the last line "FAILED")
-      v=$(rg_fails "$M/$name/run.log" "$want" '^FAIL \(')
+      v=$(nv_rejection "$M/$name/run.log" "$want" '^FAIL \(')
       echo "mutant $it $name: $v"
       if [ "$(rg_say "$v")" = PASSED ]; then good=$((good + 1)); else bad=$((bad + 1)); detail="$detail $name: $(rg_rest "$v");"; fi
-    done < <($RG_PY "$HERE/color_format_mutants.py" list)
+    done < "$M/list"
     if [ $bad = 0 ] && [ $good -gt 0 ]; then
       rg_item $it.mutants PASSED "all $good mutants of the rules caught, each with its count of failed checks"
     else
