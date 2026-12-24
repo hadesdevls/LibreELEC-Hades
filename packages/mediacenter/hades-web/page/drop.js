@@ -13,7 +13,7 @@ import {t} from './text.js';
 
 const MOST = 2 << 20;
 // (these are much larger, and their own panels look at them and say what they are; a correction of the room has several)
-const CALIBRATION = /\.(cube|3dl|3dlut|cal)$/i, ROOM = /\.(wav|cfg)$/i;
+const CALIBRATION = /\.(cube|3dl|3dlut|cal|clf)$/i, ROOM = /\.(wav|cfg)$/i;
 /** [what it is, what it would do, how] of a file, or null */
 export function kindOf(bytes, name) {
   const end = name.split('.').pop().toLowerCase(), text = new TextDecoder().decode(bytes.subarray(0, 65536));

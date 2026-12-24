@@ -15,7 +15,7 @@ import {t} from './text.js';
 
 // (as Kodi takes one: Orders.h, MOST_LUT)
 const MOST = 16 << 20;
-const ENDS = '.cube,.3dl,.cal,.3dlut', INKS = ['#FF8E80', '#8FD6A0', '#86B6FF'];
+const ENDS = '.cube,.3dl,.cal,.3dlut,.clf', INKS = ['#FF8E80', '#8FD6A0', '#86B6FF'];
 const SIGNALS = {sdr: 'SDR', pq: 'HDR (PQ)', hlg: 'HLG'}, CURVES = [['matrix-2.4', 'Gamma 2.4'], ['matrix-2.2', 'Gamma 2.2'],
   ['matrix-pq', 'PQ']];
 const KIND = {sdr: 'lut.sdr', hdr: 'lut.hdr'}, USE = {sdr: 'lut.use.sdr', hdr: 'lut.use.hdr'};
