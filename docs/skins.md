@@ -102,7 +102,7 @@ For example, `1|sdr:0:0:-:1920:1080:23976|64568:3:64574:0|sdr:0:47952|-` describ
 
 ## Controlling the video analyzer
 
-The analyzer is a window of Hades, the same in every skin: a skin does not have to draw it, only to offer it. Since 3.0 a skin or a remote can also open one view directly. Play a video full screen. While its setting is off (*Settings > Player > Videos*, Expert), `HadesScopes` and the button of the player information ask whether to turn it on, and open it; the others do nothing.
+The analyzer is a window of Hades, the same in every skin: a skin does not have to draw it, only to offer it. Since 3.0 a skin or a remote can also open one view directly. Play a video full screen. Its setting comes on. Where somebody turned it off (*Settings > Player > Videos*, Expert), `HadesScopes` and the button of the player information ask whether to turn it on, and open it; the others do nothing.
 
 | Action | Result |
 | --- | --- |

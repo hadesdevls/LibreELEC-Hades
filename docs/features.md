@@ -100,7 +100,7 @@ The other views are *Waveform* (the light by areas, from left to right as the pi
 
 The black bars above and below a film never count. For an SDR video the figures are in percent of the signal, for HDR in nits. With Dolby Vision that the TV itself adapts, it shows the film as it is sent and says so. It measures on the graphics card a few times a second and never changes the picture or the Dolby Vision signal. Closed, nothing of it runs.
 
-**Where.** Shift+V on a keyboard, its button in the bar of the video in Estuary and LibreELEC Hades, or the one of the player information (O, page *Playback*). It comes turned off: the first time, any of them asks whether to turn it on, and opens it (*Settings > Player > Videos > Video analyser*, Expert). Left and right change the view, up and down the size (small in a corner, normal, large), and Back closes it. It opens on the view you left it on. If it is open when you change the picture by hand over a film, it goes on small in a corner, so you see what each step does.
+**Where.** Shift+V on a keyboard, its button in the bar of the video in Estuary and LibreELEC Hades, or the one of the player information (O, page *Playback*). There is nothing to turn on first: until you open it, it does nothing. Who does not want it turns it off (*Settings > Player > Videos > Video analyser*, Expert), and then the same buttons ask before they open it. Left and right change the view, up and down the size (small in a corner, normal, large), and Back closes it. It opens on the view you left it on. If it is open when you change the picture by hand over a film, it goes on small in a corner, so you see what each step does.
 
 ### The light of a whole film
 
@@ -447,8 +447,8 @@ Since 3.0, four more things, none of which touches native Dolby Vision:
 **Where.** *Settings > System > Picture calibration*, *Your display, by hand* and *The film, to your taste*. While a film plays, the video settings of the player have the same values in *The film, by hand* and *Your display, by hand*: a window at the side of the film whose sliders change the picture as you move them. It says whether each value acts and, if not, why, and one press takes all of it back to normal. *Your display, by hand* can also show the left half of the film without the adjustments of the display, for 15 seconds: the window moves out of the way meanwhile, and **OK** brings it back.
 
 <p align="center">
-  <img alt="The film by hand over a film: a list of controls at one side, the midtones raised with a slider, and the video analyzer below showing how the light of the scene moves" src="images/picture-by-hand.jpg" width="760">
-  <br><sub>The midtones of a film, raised by hand, with the analyzer open below. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>.</sub>
+  <img alt="The film by hand over a film: the list of its controls at one side, with the midtones raised, and below what the chosen one does" src="images/picture-by-hand.jpg" width="760">
+  <br><sub>The midtones of a film, raised by hand. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>.</sub>
 </p>
 
 How it is done, and how far it is from the exact result: [The picture by hand](how-it-works.md#the-picture-by-hand).
