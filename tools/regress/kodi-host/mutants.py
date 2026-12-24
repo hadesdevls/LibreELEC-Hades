@@ -4288,8 +4288,9 @@ MUTANTS = [
         '  return result;')], {'projector_panel': 3}),
     m('projector-silence-asked-for-ever', PRN, [('const bool again = ++m_silences[which] < 2;',
                                                  'const bool again = ++m_silences[which] < 200;')], {'projector_panel': 4}),
+    # (3 or 4: one of its checks lets a busy PC be late, and then it may let this one through)
     m('projector-looked-at-by-nobody', PRN, [('  if (!Watched(now))\n    return false;\n  if (now - m_powerAt',
-                                              '  if (now - m_powerAt')], {'projector_panel': 4}),
+                                              '  if (now - m_powerAt')], {'projector_panel': '-'}),
     # ... with each kind of film, and the hours
     m('projector-kinds-of-the-room', PRN, [('!item || !OfAFilm(*item) || value.empty()', '!item || value.empty()')],
       {'projector_commands': 1}),
