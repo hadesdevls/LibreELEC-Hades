@@ -1,0 +1,468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:39:52 +0000
+Subject: [PATCH] [Hades][Scopes] Make the small picture as large as it is
+ looked at
+
+It was 480 dots wide for everybody: right for a phone, and blurred on a
+computer. Make it in the largest of three sizes that somebody asks for,
+once for all of them, never wider than the picture, and with no more
+samples than there are pixels under each of its own.
+
+The film goes first: a large one that takes too long, or that a late
+frame comes after, is made smaller for a minute, and longer each time,
+before the analyser measures any less. The buffers are as large as what
+they have held, and are let go with it.
+---
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  |  3 +-
+ .../VideoRenderers/HadesScopesGL.cpp          | 77 ++++++++++---------
+ .../VideoRenderers/HadesScopesGL.h            | 12 ++-
+ .../VideoRenderers/HadesScopesNumbers.h       | 65 ++++++++++++++--
+ .../VideoRenderers/HadesScopesService.cpp     | 35 +++++++--
+ .../VideoRenderers/HadesScopesService.h       |  5 +-
+ 6 files changed, 141 insertions(+), 56 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 909262701d24f6794ed938d3a05c625dbaee15fa..512dcf3099c660b446f29d0af5d2494f5ecc8984 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -706,6 +706,7 @@ public:
+   static constexpr int64_t COOL_US = 1000000;
+   static constexpr int64_t CLEAN_US = 10000000;
+   static constexpr int64_t LATE_SAID_US = 1000000; //!< passes held off by late frames this long: Late()
++  static constexpr double COSTLY = 0.10; //!< of a refresh period, that a pass should not take
+   static constexpr int LATE_AFTER_PASS_FRAMES = 3; //!< a late frame this soon after a pass is its
+   static constexpr int STOP_AFTER = 3; //!< late frames after the lightest, rarest passes that stop it
+ 
+@@ -767,7 +768,7 @@ public:
+     if (periodUs <= 0.0)
+       return;
+     const double cost = gpuUs + cpuUs;
+-    if (cost > 0.10 * periodUs)
++    if (cost > COSTLY * periodUs)
+     {
+       m_costly++;
+       Lighter(now);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+index 28edecc2a53416abdf20b3adf925e3dec11eeef6..f7092b6a197e1aa11b20256c46c11d3133fba359 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -33,7 +33,6 @@ namespace
+ {
+ std::atomic<int> s_objects{0};
+ std::atomic<size_t> s_bytes{0};
+-constexpr GLsizeiptr SMALL_BYTES = static_cast<GLsizeiptr>(SMALL_WIDTH) * SMALL_MOST_HEIGHT * 4;
+ 
+ void Made(int objects, size_t bytes = 0)
+ {
+@@ -372,7 +371,7 @@ void main()
+ }
+ )";
+ 
+-// The picture small, in SDR: each pixel the light of SMALL_TAPS x SMALL_TAPS samples of its place, as SmallPixel() in
++// The picture small, in SDR: each pixel the light of uTaps x uTaps samples of its place, as SmallPixel() in
+ // HadesScopesNumbers.h
+ const char* SMALL = R"(
+ layout(local_size_x = 8, local_size_y = 8) in;
+@@ -381,6 +380,7 @@ layout(std140, binding = 1) uniform Table { vec4 lut[256]; };
+ uniform highp sampler2D uPicture;
+ uniform vec4 uRect;
+ uniform ivec2 uSize;
++uniform int uTaps;
+ uniform mat3 uTo709;
+ uniform vec2 uKnee; // the knee, the peak
+ 
+@@ -406,15 +406,15 @@ void main()
+     return;
+   ivec2 whole = textureSize(uPicture, 0);
+   vec3 sum = vec3(0.0);
+-  for (int y = 0; y < SMALL_TAPS; ++y)
+-    for (int x = 0; x < SMALL_TAPS; ++x)
++  for (int y = 0; y < uTaps; ++y)
++    for (int x = 0; x < uTaps; ++x)
+     {
+-      vec2 part = (vec2(at) + (vec2(x, y) + 0.5) / float(SMALL_TAPS)) / vec2(uSize);
++      vec2 part = (vec2(at) + (vec2(x, y) + 0.5) / float(uTaps)) / vec2(uSize);
+       ivec2 from = clamp(ivec2(mix(uRect.xy, uRect.zw, part)), ivec2(0), whole - 1);
+       vec3 v = texelFetch(uPicture, from, 0).rgb;
+       sum += vec3(light(v.r), light(v.g), light(v.b));
+     }
+-  vec3 rgb = max(uTo709 * (sum / float(SMALL_TAPS * SMALL_TAPS)), 0.0);
++  vec3 rgb = max(uTo709 * (sum / float(uTaps * uTaps)), 0.0);
+   float most = max(rgb.r, max(rgb.g, rgb.b));
+   if (most > 0.0)
+     rgb *= taken(most) / most;
+@@ -432,7 +432,6 @@ GLuint Compile(const std::string& body, bool input, bool parallel)
+     source += "#define INPUT 1\n";
+   source += Constants();
+   source += "#define CIE_X_SCALE " + std::to_string(static_cast<float>(CIE_BINS / CIE_X_SPAN)) + "\n";
+-  source += "#define SMALL_TAPS " + std::to_string(SMALL_TAPS) + "\n";
+   source += "#define CIE_Y_SCALE " + std::to_string(static_cast<float>(CIE_BINS / CIE_Y_SPAN)) + "\n";
+   source += body;
+   const GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+@@ -465,6 +464,27 @@ bool Linked(GLuint program, std::string* log)
+ }
+ } // namespace
+ 
++void CEngine::Room::Hold(unsigned int target, size_t size, unsigned int usage)
++{
++  if (bytes >= size)
++    return;
++  Release();
++  glGenBuffers(1, &buffer);
++  glBindBuffer(target, buffer);
++  glBufferData(target, static_cast<GLsizeiptr>(size), nullptr, usage);
++  bytes = size;
++  Made(1, bytes);
++}
++
++void CEngine::Room::Release()
++{
++  if (!buffer)
++    return;
++  glDeleteBuffers(1, &buffer);
++  Gone(1, bytes);
++  *this = Room{};
++}
++
+ CEngine::~CEngine()
+ {
+   Release();
+@@ -634,12 +654,8 @@ void CEngine::Release()
+       glDeleteBuffers(1, &s.compare);
+       Gone(1, BYTES);
+     }
+-    for (unsigned int& small : s.small)
+-      if (small)
+-      {
+-        glDeleteBuffers(1, &small);
+-        Gone(1, SMALL_BYTES);
+-      }
++    for (Room& small : s.small)
++      small.Release();
+     if (s.queries[0])
+     {
+       glDeleteQueries(6, s.queries);
+@@ -672,12 +688,7 @@ void CEngine::Release()
+     m_counters[2] = 0;
+     Gone(1, BYTES);
+   }
+-  if (m_smallPixels)
+-  {
+-    glDeleteBuffers(1, &m_smallPixels);
+-    m_smallPixels = 0;
+-    Gone(1, SMALL_BYTES);
+-  }
++  m_smallPixels.Release();
+   m_smallFailed = false;
+   m_ask[0].reset();
+   m_ask[1].reset();
+@@ -915,7 +926,7 @@ void CEngine::MakeSmall(GLuint texture, double x0, double y0, double x1, double
+     if (m_polls || m_smallFailed)
+       return;
+   }
+-  if (!m_smallPixels)
++  if (!m_smallPixels.buffer)
+   {
+     // (never waited for, where the driver can say whether it is there)
+     GLint done = 1;
+@@ -928,24 +939,16 @@ void CEngine::MakeSmall(GLuint texture, double x0, double y0, double x1, double
+       m_smallFailed = true;
+       return;
+     }
+-    glGenBuffers(1, &m_smallPixels);
+-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_smallPixels);
+-    glBufferData(GL_SHADER_STORAGE_BUFFER, SMALL_BYTES, nullptr, GL_DYNAMIC_COPY);
+-    Made(1, SMALL_BYTES);
+   }
++  const auto bytes = static_cast<size_t>(small->width) * static_cast<size_t>(small->height) * 4;
++  m_smallPixels.Hold(GL_SHADER_STORAGE_BUFFER, bytes, GL_DYNAMIC_COPY);
+   Slot& s = m_slots[m_building];
+-  if (!s.small[compare])
+-  {
+-    glGenBuffers(1, &s.small[compare]);
+-    glBindBuffer(GL_COPY_WRITE_BUFFER, s.small[compare]);
+-    glBufferData(GL_COPY_WRITE_BUFFER, SMALL_BYTES, nullptr, GL_STREAM_READ);
+-    Made(1, SMALL_BYTES);
+-  }
++  s.small[compare].Hold(GL_COPY_WRITE_BUFFER, bytes, GL_STREAM_READ);
+   glUseProgram(m_small);
+   glActiveTexture(GL_TEXTURE0);
+   glBindTexture(GL_TEXTURE_2D, texture);
+   glBindSampler(0, m_sampler);
+-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_smallPixels);
++  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_smallPixels.buffer);
+   glBindBufferBase(GL_UNIFORM_BUFFER, 1, m_table);
+   glBindBuffer(GL_UNIFORM_BUFFER, m_table);
+   glBufferSubData(GL_UNIFORM_BUFFER, 0, CODES * sizeof(float), small->light.data());
+@@ -953,14 +956,14 @@ void CEngine::MakeSmall(GLuint texture, double x0, double y0, double x1, double
+   glUniform4f(glGetUniformLocation(m_small, "uRect"), static_cast<float>(x0), static_cast<float>(y0),
+               static_cast<float>(x1), static_cast<float>(y1));
+   glUniform2i(glGetUniformLocation(m_small, "uSize"), small->width, small->height);
++  glUniform1i(glGetUniformLocation(m_small, "uTaps"), small->taps);
+   glUniformMatrix3fv(glGetUniformLocation(m_small, "uTo709"), 1, GL_TRUE, small->to709.data());
+   glUniform2f(glGetUniformLocation(m_small, "uKnee"), small->knee, small->peak);
+   glDispatchCompute((small->width + 7) / 8, (small->height + 7) / 8, 1);
+   glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+-  glBindBuffer(GL_COPY_READ_BUFFER, m_smallPixels);
+-  glBindBuffer(GL_COPY_WRITE_BUFFER, s.small[compare]);
+-  glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0,
+-                      static_cast<GLsizeiptr>(small->width) * small->height * 4);
++  glBindBuffer(GL_COPY_READ_BUFFER, m_smallPixels.buffer);
++  glBindBuffer(GL_COPY_WRITE_BUFFER, s.small[compare].buffer);
++  glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, static_cast<GLsizeiptr>(bytes));
+   s.smallWidth[compare] = small->width;
+   s.smallHeight[compare] = small->height;
+ }
+@@ -1117,7 +1120,7 @@ bool CEngine::Collect(Pass& pass)
+     pass.small[i].height = s.smallHeight[i];
+     pass.small[i].pixels.clear();
+     if (s.smallWidth[i])
+-      read(s.small[i], pass.small[i].pixels, static_cast<size_t>(s.smallWidth[i]) * s.smallHeight[i]);
++      read(s.small[i].buffer, pass.small[i].pixels, static_cast<size_t>(s.smallWidth[i]) * s.smallHeight[i]);
+   }
+   glBindBuffer(GL_COPY_READ_BUFFER, static_cast<GLuint>(previous));
+   s.pending = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+index 897ba49ef55212981cb89da45e5e6ec9cc03fc05..628928b06e765f78be95cbeeb0b02719aa316541 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+@@ -141,6 +141,14 @@ public:
+   static size_t ReservedBytes();
+ 
+ private:
++  //! A buffer that is made again where it has to hold more
++  struct Room
++  {
++    unsigned int buffer = 0;
++    size_t bytes = 0;
++    void Hold(unsigned int target, size_t size, unsigned int usage);
++    void Release();
++  };
+   struct Slot
+   {
+     unsigned int output = 0; //!< readback buffers
+@@ -154,7 +162,7 @@ private:
+     bool hasInput = false;
+     bool hasOutput = false;
+     bool hasCompare = false;
+-    unsigned int small[2]{}; //!< readback buffers of the small pictures
++    Room small[2]; //!< readback buffers of the small pictures
+     int smallWidth[2]{}; //!< 0: this pass has none
+     int smallHeight[2]{};
+     uint64_t id = 0;
+@@ -186,7 +194,7 @@ private:
+   unsigned int m_rgb = 0;
+   unsigned int m_planes = 0;
+   unsigned int m_small = 0; //!< the program of the small picture and its buffer: from when one is asked for first
+-  unsigned int m_smallPixels = 0;
++  Room m_smallPixels;
+   bool m_smallFailed = false;
+   std::optional<Small> m_ask[2];
+   unsigned int m_table = 0; //!< uniform buffer: the table of the codes
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+index a0a9899fa9f9c3f44ab93615240f0cd8054be56d..24206ee3a000128525de1d2fa97713de17d47039 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+@@ -14,6 +14,7 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdint>
++#include <optional>
+ #include <vector>
+ 
+ /*!
+@@ -25,9 +26,9 @@
+ namespace HADES_SCOPES
+ {
+ 
+-constexpr int SMALL_WIDTH = 480;
+-constexpr int SMALL_MOST_HEIGHT = 480;
+-constexpr int SMALL_TAPS = 4; //!< samples of the picture each way for each pixel of the small one
++constexpr std::array SMALL_WIDTHS{480, 960, 1440}; //!< the sizes that it is made in: a phone, a computer, all of a screen
++constexpr int SMALL_LEAST_HEIGHT = 8; //!< (and as high as it is wide, at most)
++constexpr int SMALL_TAPS = 4; //!< samples of the picture each way for each pixel of the small one, at most
+ constexpr double SMALL_WHITE = 203.0; //!< cd/m2 of HDR that SDR shows as its white (BT.2408)
+ constexpr double SMALL_KNEE = 0.5; //!< ... and the light from which HDR is taken down into it: 1 is that white
+ 
+@@ -54,8 +55,9 @@ struct SmallPicture
+ //! How the small picture is made from one of this signal
+ struct Small
+ {
+-  int width = SMALL_WIDTH;
++  int width = SMALL_WIDTHS.front();
+   int height = 0;
++  int taps = SMALL_TAPS;
+   std::array<float, CODES> light{}; //!< of each code: 1 is the white of the small picture
+   std::array<float, 9> to709{};
+   float knee = 1.0f; //!< light from which it is taken down, and the greatest of the picture: both 1 in SDR
+@@ -67,12 +69,16 @@ struct Small
+ /*!
+  * \param width, height of the picture as it is shown
+  * \param peakNits the brightest the picture may have, for HDR: what is over the white of SDR is taken down into it
++ * \param size which of SMALL_WIDTHS; never wider than the picture is
+  */
+-inline Small SmallOf(const Signal& s, int width, int height, double peakNits)
++inline Small SmallOf(const Signal& s, int width, int height, double peakNits, size_t size = 0)
+ {
+   Small small;
+-  small.height = std::clamp(static_cast<int>(std::lround(static_cast<double>(SMALL_WIDTH) * height / std::max(width, 1))),
+-                            8, SMALL_MOST_HEIGHT);
++  small.width = std::max(SMALL_WIDTHS.front(), std::min(SMALL_WIDTHS[std::min(size, SMALL_WIDTHS.size() - 1)], width));
++  small.height = std::clamp(static_cast<int>(std::lround(static_cast<double>(small.width) * height / std::max(width, 1))),
++                            SMALL_LEAST_HEIGHT, small.width);
++  // (no more samples than the picture has there: a larger one costs little more than a small one)
++  small.taps = std::clamp((width + small.width - 1) / small.width, 1, SMALL_TAPS);
+   const double white = s.Hdr() ? SMALL_WHITE : s.sdrWhite;
+   for (int c = 0; c < CODES; ++c)
+     small.light[static_cast<size_t>(c)] = static_cast<float>(NitsOfCode(s, c) / white);
+@@ -95,6 +101,51 @@ inline Small SmallOf(const Signal& s, int width, int height, double peakNits)
+   return small;
+ }
+ 
++/*!
++ * \brief Which size the picture is made in: the largest that somebody looks at, once for all of them, and a smaller one
++ *        for a while where a larger one takes time from the film. Times in microseconds of a steady clock
++ */
++class CSmallSize
++{
++public:
++  static constexpr int64_t ASKED_US = 3000000; //!< who asked goes on looking for so long
++  static constexpr int64_t REST_US = 60000000; //!< after it took time from the film; twice as long each time it does
++  static constexpr int64_t MOST_REST_US = 16 * REST_US;
++
++  void Ask(size_t size, int64_t now) { m_asked[std::min(size, m_asked.size() - 1)] = now; }
++  //! none: nobody looks at it
++  std::optional<size_t> Now(int64_t now)
++  {
++    if (m_until && now >= m_until)
++    {
++      m_most = m_asked.size() - 1;
++      m_until = 0;
++    }
++    for (size_t size = m_asked.size(); size-- > 0;)
++      if (now - m_asked[size] < ASKED_US)
++        return std::min(size, m_most);
++    return {};
++  }
++  //! One of that size took too long, or a frame came late after it. \return whether it was for its size
++  bool Costly(size_t size, int64_t now)
++  {
++    if (size == 0)
++      return false;
++    if (size > m_most) // (one that was on its way)
++      return true;
++    m_most = std::min(m_most, size - 1);
++    m_until = now + m_rest;
++    m_rest = std::min(m_rest * 2, MOST_REST_US);
++    return true;
++  }
++
++private:
++  std::array<int64_t, SMALL_WIDTHS.size()> m_asked{INT64_MIN / 2, INT64_MIN / 2, INT64_MIN / 2};
++  size_t m_most = SMALL_WIDTHS.size() - 1;
++  int64_t m_until = 0;
++  int64_t m_rest = REST_US;
++};
++
+ //! The light of the brightest channel as the small picture has it: the same up to the knee, and from there on a curve
+ //! that starts with the slope of what is below and takes the peak to 1
+ inline float SmallLight(float knee, float peak, float x)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 933b4f56dd900afe53cb8477ac7cf998b15713e6..41b262dd00916134f0fb730de441ce7a9a442723 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -418,7 +418,10 @@ struct Service
+ {
+   std::atomic<bool> open{false}; //!< for anybody (drawer.m_for)
+   int64_t passAt = 0; //!< of the last pass that was started
+-  std::atomic<int64_t> pictureAsked{INT64_MIN / 2}; //!< AskPicture(): when
++  std::mutex sizeLock;
++  CSmallSize size; //!< of the small picture: AskPicture() (sizeLock)
++  size_t sizeNow = 0; //!< ... of the last pass that gave it
++  uint64_t strained = 0; //!< the frames late and the costly passes that the cadence knew of when it was made
+   bool pictureLast = false; //!< the last pass gave it: one of two does, where the passes are for the dialog too
+   bool pictureNow = false; //!< this frame's does
+   std::atomic<int64_t> lastAsked{INT64_MIN / 2}; //!< AskLastPictures(): when
+@@ -545,7 +548,14 @@ bool Decide(Service& s)
+   s.due = skip == Cadence::Skip::NONE;
+   if (s.due)
+   {
+-    const bool asked = (s.drawer.m_for & AFAR) && now - s.pictureAsked < PICTURE_ASKED_US;
++    const std::lock_guard lock(s.sizeLock);
++    // (a frame that came late since the last one that was large: the film goes first)
++    if (s.sizeNow && s.cadence.Lates() != s.strained)
++      s.size.Costly(s.sizeNow, now);
++    const auto size = s.drawer.m_for & AFAR ? s.size.Now(now) : std::nullopt;
++    const bool asked = size.has_value();
++    s.strained = s.cadence.Lates();
++    s.sizeNow = size.value_or(0);
+     s.pictureNow = asked && (now - s.passAt >= AFAR_EVERY_US || !s.pictureLast);
+     s.pictureLast = s.pictureNow;
+     s.passAt = now;
+@@ -723,9 +733,11 @@ bool IsOpenAfar()
+   return (Get().drawer.m_for & AFAR) != 0;
+ }
+ 
+-void AskPicture()
++void AskPicture(size_t size)
+ {
+-  Get().pictureAsked = NowUs();
++  Service& s = Get();
++  const std::lock_guard lock(s.sizeLock);
++  s.size.Ask(size, NowUs());
+ }
+ 
+ void AskLastPictures()
+@@ -839,7 +851,16 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+       s.gpuSum += pass.gpuUs;
+       s.timed++;
+     }
+-    s.cadence.Cost(NowUs(), std::max(pass.gpuUs, 0.0), pass.cpuUs, PeriodUs());
++    const double cost = std::max(pass.gpuUs, 0.0) + pass.cpuUs;
++    // (a large picture that takes long is made smaller, before anything of what is measured is)
++    bool forSize = false;
++    if (cost > Cadence::COSTLY * PeriodUs() && pass.small[0].width > SMALL_WIDTHS.front())
++    {
++      const std::lock_guard lock(s.sizeLock);
++      forSize = s.size.Costly(pass.small[0].width > SMALL_WIDTHS[1] ? 2 : 1, NowUs());
++    }
++    if (!forSize)
++      s.cadence.Cost(NowUs(), std::max(pass.gpuUs, 0.0), pass.cpuUs, PeriodUs());
+     const auto it = s.contexts.find(pass.id);
+     if (it == s.contexts.end())
+       continue;
+@@ -898,7 +919,7 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+   }
+   const bool displayMaps = c.displayMaps;
+   if (s.pictureNow)
+-    s.engine->AskSmall(SmallOf(c.output, x1 - x0, y1 - y0, SmallPeakOf(c.limitNits)), false);
++    s.engine->AskSmall(SmallOf(c.output, x1 - x0, y1 - y0, SmallPeakOf(c.limitNits), s.sizeNow), false);
+   const bool measured = s.engine->MeasureOutput(
+       [&](OutputSource& out)
+       {
+@@ -1101,7 +1122,7 @@ bool TapAside(const AsideAsk& ask,
+     in.x1 = picture.width;
+     in.y1 = picture.height;
+     if (drawn && !composed && s.pictureNow)
+-      s.engine->AskSmall(SmallOf(signal, picture.width, picture.height, SmallPeakOf(0.0)), true);
++      s.engine->AskSmall(SmallOf(signal, picture.width, picture.height, SmallPeakOf(0.0), s.sizeNow), true);
+     if (!drawn || !MeasureIn(s, in, signal, !composed))
+     {
+       s.engine->TimeDrop();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index fab658dcbcd68dfaa6721710bc7fe6328cc2f5e4..ee4e417032e68d412caad012be9a30a176e45d26 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -129,8 +129,9 @@ void Close();
+ void OpenAfar();
+ void CloseAfar();
+ bool IsOpenAfar();
+-//! The next passes give the picture small too, for a few seconds
+-void AskPicture();
++//! The next passes give the picture small too, for a few seconds, in that one of SMALL_WIDTHS: the largest that is asked
++//! for, and a smaller one where that takes time from the film (CSmallSize)
++void AskPicture(size_t size = 0);
+ 
+ //! The light of each picture (HadesScopesFrames.h) is kept from now on, for a few seconds
+ void AskLastPictures();
