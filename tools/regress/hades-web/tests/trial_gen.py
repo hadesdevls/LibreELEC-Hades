@@ -37,6 +37,8 @@ override = (cut(header, 'class CAsIf\n', '\n};\n') + '\n};\n' + cut(kodi, 'names
 end = '// END_OF_PICTURE_STORE\n'
 if text.count(end) != 1 or text.count('\nint main()\n') != 1:
     raise ValueError('the test of the choices for a film')
+# (its own copy of Override(), which knows nothing of a trial, gives its place to the one of Kodi)
+text = text.replace(cut(text, 'std::optional<int> Override(const char* setting, unsigned int video)\n{\n', '\n}\n') + '\n}\n', '')
 text = text.replace(end, 'constexpr unsigned int SETTINGS_SAVED = std::numeric_limits<unsigned int>::max();\n' + override)
 text = ('#pragma GCC diagnostic ignored "-Wunused-function"\n#include <limits>\n' + text[:text.index('\nint main()\n')] + '\n' +
         open(os.path.join(here, 'trial_test.inc'), encoding='utf-8').read())
