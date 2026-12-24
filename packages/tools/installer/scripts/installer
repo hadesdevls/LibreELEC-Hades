@@ -94,11 +94,16 @@ get_device_unmount() {
 
   # Hades: nor a disk that something is built on (a volume of RAID, LVM or an encrypted one, on the disk or on one of
   # its partitions): what is mounted from such a volume is not under the name of the disk, and wiping the disk would
-  # take it away
+  # take it away. Nor one that the kernel does not write to: nothing could be installed on it (the disks of a
+  # controller of AMD in RAID mode, which the kernel shows read-only, or a card with its lock on)
   local keep=""
   for i in $DEVICES; do
     if hades_disk_held "$i"; then
       echo "$i is not offered: something is built on it (holders in /sys/block)" >> $LOGFILE
+      continue
+    fi
+    if hades_disk_read_only "$i"; then
+      echo "$i is not offered: it is read-only" >> $LOGFILE
       continue
     fi
     keep="$keep $i"
@@ -468,6 +473,11 @@ hades_disk_held() {
     [ -e "$h" ] && return 0
   done
   return 1
+}
+
+# Hades: whether the kernel does not write to the disk $1 (/dev/...)
+hades_disk_read_only() {
+  [ "$(cat /sys/block/${1##*/}/ro 2>/dev/null)" = 1 ]
 }
 
 # Hades: the disk chosen ($INSTALL_DEVICE) is the one that the menu listed under that name (the same disk sequence number

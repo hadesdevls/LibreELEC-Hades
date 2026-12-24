@@ -298,6 +298,11 @@
 #                to 2.0.1, with Secure Boot and without it, in the same lab (system_cut_test.py): after each cut a
 #                release starts by itself, with KERNEL and SYSTEM of one release and nothing left behind; each of its 3
 #                mutations must fail. It takes about an hour with REGRESS_JOBS=6
+#   raiddisks    (3.0) the disks of a motherboard of AMD in RAID mode, outside the kernel (raid_disks_test.py, with the
+#                busybox of the image, a /sys of files and stand-ins for Kodi): what internal-disk-choice and the settings
+#                (LibreELEC-settings-9941, in every language) say of the ones that the kernel leaves alone, no write
+#                access to any of them, none offered by the installer of the image, and nothing new on a computer
+#                without them; each of its 13 mutations must fail a check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -310,7 +315,7 @@
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
 #                                                              powercut bootnext bootallow systemsmenu grubpatches protectionsettings
-#                                                              systemstart systemcut
+#                                                              systemstart systemcut raiddisks
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1828,5 +1833,28 @@ stage_systemcut() {
   rg_rm "$RG_W/system-cut" "$T" "$O"
 }
 
+# (3.0) the disks of a motherboard in RAID mode, outside the kernel (raid_disks_test.py)
+stage_raiddisks() {
+  local L v m k S=$RG_W/raiddisks T=$RG_W/le-raiddisks B=packages/sysutils/busybox/scripts I=packages/tools/installer/scripts/installer
+  local K=projects/Generic/patches/linux/x86
+  rg_le_tree "$T" $B $I $K
+  rg_fresh $S/src
+  k=$(grep -l '^+++ b/drivers/ata/hades_raid\.c$' "$T/$K"/linux-*.patch 2> /dev/null | head -n 1)
+  if [ ! -f "$T/$B/internal-disk-choice" ] || [ ! -f "$T/$I" ] || [ -z "$k" ]; then
+    rg_item raid-disks FAILED "no internal-disk-choice, no installer or no patch with drivers/ata/hades_raid.c at $REGRESS_LE_REF"; return 1
+  fi
+  addon_of_recipe $S/src raid-disks || return 1
+  L=$RG_W/logs/raid-disks.log
+  rg_log "$L" python3 -I -B "$HERE/raid_disks_test.py" "$(busybox_of_image)" "$T/$B/internal-disk-choice" \
+    "$T/$B/internal-partitions" "$T/$I" $S/src "$k" $S/work
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item raid-disks "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(seq 1 13); do
+    if grep -a -q "^ok:   mutation D$m caught" "$L"; then rg_item raid-disks.mut.D$m PASSED "it fails as it must"
+    else rg_item raid-disks.mut.D$m FAILED "$(grep -a -m1 "mutation D$m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm $S "$T"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut raiddisks" "$@"

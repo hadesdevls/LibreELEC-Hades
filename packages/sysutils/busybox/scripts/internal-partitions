@@ -29,7 +29,8 @@
 # Write access is given only to a partition named on the list as "writable", only where its file system is
 # one that can be checked before it is mounted (NTFS, exFAT, FAT, ext2, ext3, ext4: WRITE_KINDS) and it is
 # not a partition that the firmware or Windows keep for themselves (the EFI system partition, Windows
-# recovery, Microsoft reserved), and only at a start that the setting made: one whose boot menus start the
+# recovery, Microsoft reserved), never on a disk of a controller of AMD in RAID mode (the kernel writes nothing to
+# those, whoever asks), and only at a start that the setting made: one whose boot menus start the
 # entry that shows the internal disks by themselves ("internal-disks status" says "on"). Choosing that entry in
 # the menu, with the setting off, mounts no partition with write access, as its name says. Anywhere else
 # "decide" answers "mount" for it. The rule hands a partition that is to be written to to
@@ -54,9 +55,10 @@
 #   internal-partitions list    for the settings: "start shows|hides" (whether this start shows the internal
 #                               disks), "list none|ok|damaged N" (N: the first line that cannot be read),
 #                               "others shown|hidden" (what goes for them now), then "here STATE id=yes|no
-#                               wwn= serial= part= dev= size= type= label= model= short= number= write=yes|no"
-#                               for each internal partition of this start that the rule would mount (write:
-#                               whether it can be given write access), and "gone STATE wwn= serial= part=
+#                               wwn= serial= part= dev= size= type= label= model= short= number= write=yes|no
+#                               raid=yes|no" for each internal partition of this start that the rule would mount
+#                               (write: whether it can be given write access; raid: whether its disk is on a
+#                               controller of AMD in RAID mode), and "gone STATE wwn= serial= part=
 #                               desc=" for each one of the list that is not here (values written as in the
 #                               list; label is udev's ID_FS_LABEL_ENC, size is in bytes)
 #   internal-partitions writable  for the settings: "yes" when the list can be read and gives a partition write
@@ -103,8 +105,9 @@ INMAX=1048576
 #           (INPUT=1: it is the input of "save", which has no comments or empty lines); WRITABLE=1: "ok
 #           writable" where it gives a partition write access
 #   decide  the list given, for the device of the event (its values from ENVIRON): "mount", "write", "mount
-#           kind" (write access for a file system or a partition that cannot have it), "keep hidden", "keep
-#           others" (and "unknown" when it cannot be told apart), or "damaged N"
+#           kind" (write access for a file system or a partition that cannot have it), "mount raid" (on a disk
+#           that the kernel does not write to), "keep hidden", "keep others" (and "unknown" when it cannot be told
+#           apart), or "damaged N"
 #   list    the list (when HASLIST=1) and then udev's database: the lines "here" and "gone" of "list"
 PROG='
 BEGIN {
@@ -120,6 +123,15 @@ function writable_kind(fstype, ptype) {
   ptype = tolower(ptype)
   if (ptype ~ /^(c12a7328-f81f-11d2-ba4b-00a0c93ec93b|de94bba4-06d1-4d40-a16a-bfd50179d6ac|e3c9e316-0b5c-4db8-817d-f92df00215ae|0xef|0x27)$/) return 0
   return 1
+}
+# whether a device (its name and its DEVTYPE) is on a disk of a controller of AMD in RAID mode: the kernel has there
+# what it says of those disks (disk/device: the SCSI device, under its target, its host, its port and the controller)
+function on_raid(name, type,    f, l, r) {
+  if (name !~ /^sd[a-z]+[0-9]*$/) return 0
+  f = SYSBLOCK "/" name (type == "partition" ? "/.." : "") "/device/../../../../hades_raid_disks"
+  r = (getline l < f) > 0
+  close(f)
+  return r
 }
 # a value as the list has it: the bytes other than letters, digits and . _ : - as %XX
 function enc(v,    o, i, c) {
@@ -182,7 +194,7 @@ function endlist() {
   listdone = 1
 }
 # a device of udev s database, when it is one that 95-udevil-mount.rules would mount as internal
-function device(    k, sz, l) {
+function device(    k, sz, l, raid) {
   if (name != "" && e["SUBSYSTEM"] == "block" && e["HADES_INTERNAL"] == "1" && e["ID_FS_USAGE"] == "filesystem" &&
       (e["DEVTYPE"] == "partition" || e["DEVTYPE"] == "disk") && name ~ /^(sd|mmc|nvme)/ &&
       e["ID_FS_LABEL"] !~ /^(EFI|BOOT|Recovery|RECOVERY|SETTINGS|boot|root0|share0)$/ && !(("/dev/" name) in own)) {
@@ -191,10 +203,11 @@ function device(    k, sz, l) {
     sz = 0
     if ((getline l < (SYSBLOCK "/" name "/size")) > 0 && l ~ /^[0-9]+$/) sz = l * 512
     close(SYSBLOCK "/" name "/size")
-    printf "here %s id=%s wwn=%s serial=%s part=%s dev=%s size=%.0f type=%s label=%s model=%s short=%s number=%s write=%s\n",
+    raid = on_raid(name, e["DEVTYPE"])
+    printf "here %s id=%s wwn=%s serial=%s part=%s dev=%s size=%.0f type=%s label=%s model=%s short=%s number=%s write=%s raid=%s\n",
       verdict(k, tellable), tellable ? "yes" : "no", kw, ks, kp, enc(name), sz, enc(e["ID_FS_TYPE"]),
       enc(e["ID_FS_LABEL_ENC"]), enc(e["ID_MODEL"]), enc(e["ID_SERIAL_SHORT"]), enc(e["ID_PART_ENTRY_NUMBER"]),
-      (tellable && writable_kind(e["ID_FS_TYPE"], e["ID_PART_ENTRY_TYPE"])) ? "yes" : "no"
+      (tellable && !raid && writable_kind(e["ID_FS_TYPE"], e["ID_PART_ENTRY_TYPE"])) ? "yes" : "no", raid ? "yes" : "no"
   }
   name = ""
   split("", e)
@@ -218,7 +231,10 @@ END {
     if (damaged) { print "damaged " damaged; exit }
     k = keyof(ENVIRON["ID_WWN"], ENVIRON["ID_SERIAL"], ENVIRON["DEVTYPE"], ENVIRON["ID_PART_ENTRY_UUID"])
     v = verdict(k, tellable)
-    if (v == "writable") print (writable_kind(ENVIRON["ID_FS_TYPE"], ENVIRON["ID_PART_ENTRY_TYPE"]) ? "write" : "mount kind")
+    dev = ENVIRON["DEVNAME"]
+    sub(/^\/dev\//, "", dev)
+    if (v == "writable" && on_raid(dev, ENVIRON["DEVTYPE"])) print "mount raid"
+    else if (v == "writable") print (writable_kind(ENVIRON["ID_FS_TYPE"], ENVIRON["ID_PART_ENTRY_TYPE"]) ? "write" : "mount kind")
     else if (v == "shown") print "mount"
     else if (tellable && (k in hid)) print "keep hidden"
     else print "keep others" (tellable ? "" : " unknown")
@@ -287,7 +303,7 @@ do_decide() {
   # (the values of udev are read by awk from the environment: awk -v would take a backslash in them for an
   # escape)
   if list_readable; then
-    r=$(awk -v MODE=decide -v LINE=$LINE -v MAX=$MAX -v INPUT=0 "$PROG" "$LIST" 2>/dev/null) || r=unreadable
+    r=$(awk -v MODE=decide -v SYSBLOCK="$SYSBLOCK" -v LINE=$LINE -v MAX=$MAX -v INPUT=0 "$PROG" "$LIST" 2>/dev/null) || r=unreadable
   else
     r=unreadable
   fi
@@ -307,6 +323,11 @@ do_decide() {
       ;;
     "mount kind")
       log_kmsg "$dev is mounted read-only: $LIST gives it write access, but it is not one of the file systems that can have it (NTFS, exFAT, FAT, ext2, ext3, ext4) or it is a partition that the firmware or Windows keep for themselves"
+      echo mount
+      exit 0
+      ;;
+    "mount raid")
+      log_kmsg "$dev is mounted read-only: $LIST gives it write access, but the motherboard has its disk in RAID mode, and nothing is written to such a disk"
       echo mount
       exit 0
       ;;

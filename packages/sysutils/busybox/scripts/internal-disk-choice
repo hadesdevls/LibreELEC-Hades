@@ -39,6 +39,11 @@
 # on an internal installation. Disks on USB, removable ones and the internal disks of other kinds (SAS, RAID
 # controllers, eMMC) are not kept away by this; their partitions are for internal-partitions.
 #
+# The disks of a controller of AMD that the motherboard has in RAID mode are chosen by the kernel first (its patch
+# "ata: ahci: show the standalone disks of an AMD controller in RAID mode"): it shows only the ones that are certainly a
+# disk on its own, and only to be read. Those are here as any other ATA disk; the ones that it leaves alone are no disk
+# here, and "list" says them apart, from what the kernel says of them.
+#
 # This script is in the initramfs too, for the init, and in the system, for the settings. It never detaches,
 # attaches or mounts anything: "plan" says what goes, and the init does it.
 #
@@ -74,7 +79,8 @@
 #                               apart, and "stayed dev=" for each one that the init was to keep away and that
 #                               is still attached (values written as in the list; size in bytes; dev: the block
 #                               devices, with commas, or -; of "unknown" and "stayed", the name that the plan
-#                               gave)
+#                               gave), and "raid shown|left WHY size= model=" for each disk of a controller of AMD in
+#                               RAID mode (WHY: the word of the kernel, "own" for the ones that it shows)
 #   internal-disk-choice save   for the settings: the new list on standard input ("others" and the lines of
 #                               the disks, nothing else), checked and written whole. Where it keeps nothing
 #                               away, the list is taken away: that is what a system without one does
@@ -107,13 +113,15 @@ MAX=64
 LINE=2048
 INMAX=65536
 
-# One program for the four uses (MODE), so that the list is read and a disk is told by the same lines:
+# One program for the five uses (MODE), so that the list is read and a disk is told by the same lines:
 #   check  the file given: prints "ok", or "damaged N" for the first line N that is not of a known kind
 #          (INPUT=1: it is the input of "save", which has no comments or empty lines)
 #   plan   the list given (or none: HASLIST=0, DAMAGED=1 for one that cannot be read at all), then the disks
 #          of the environment: the lines of "plan"
 #   list   the same, then the mounts and what the init left: the lines "here", "hidden", "gone", "twin",
 #          "fixed", "unknown", "stayed"
+#   raid   what the kernel says of the disks of the controllers in RAID mode ("ata7.00 hidden mbr 500107862016
+#          MODEL"): the lines "raid"
 # The disks come in the environment, their values as the kernel has them: D_N, and for each i D_i_KIND (nvme,
 # ata, fixed), D_i_PLACE, D_i_DEV, D_i_SIZE, D_i_MODEL, D_i_SERIAL (see disks below).
 PROG='
@@ -238,6 +246,13 @@ function disks(    i, nd, k, v, dv, tellable) {
 MODE == "list" && FILENAME == MOUNTS {
   if (HASLIST && !listdone) endlist()
   if (($2 == "/flash" || $2 == "/storage") && substr($1, 1, 5) == "/dev/") mounted[substr($1, 6)] = 1
+  next
+}
+MODE == "raid" {
+  if (NF < 4 || ($2 != "shown" && $2 != "hidden") || $3 !~ /^[a-z-]+$/ || $4 !~ /^[0-9]+$/) next
+  m = $0
+  for (i = 1; i <= 4; i++) sub(/^[^ ]* /, "", m)
+  printf "raid %s %s size=%s model=%s\n", $2 == "shown" ? "shown" : "left", $3, $4, enc(trim(NF > 4 ? m : ""))
   next
 }
 # what the init left (hide_chosen_disks): the disks that it kept away ("hidden kind= model= serial= size=
@@ -489,7 +504,7 @@ leave() {
 }
 
 do_list() {
-  local st others has=0 state
+  local st others has=0 state r
   trap leave EXIT
   W=$(mktemp -d "$RUNDIR/internal-disk-choice.XXXXXX" 2>/dev/null) || exit 4
   # (what the init left is read only as it is: a file of its own in /dev)
@@ -523,6 +538,9 @@ do_list() {
     awk -v MODE=list -v HASLIST=0 -v DAMAGED=0 -v FORCE=$others -v MOUNTS="$MOUNTS" -v STATEF="$state" -v LINE=$LINE \
       -v MAX=$MAX -v INPUT=0 "$PROG" "$MOUNTS" "$state"
   fi || exit 4
+  for r in "$SYS"/bus/pci/drivers/ahci/*:*:*.*/hades_raid_disks; do
+    [ -f "$r" ] && awk -v MODE=raid "$PROG" "$r" 2>/dev/null
+  done
   exit 0
 }
 
