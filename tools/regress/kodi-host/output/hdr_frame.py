@@ -644,6 +644,12 @@ struct CLinuxRendererGLES : Base
   bool SupportsLiveHDRMetadata() const;
   bool m_sdrInMenus = false;
   struct CDVMenusSdrTarget { explicit CDVMenusSdrTarget(bool) {} };
+  bool m_sdrAsHdr10 = false;
+  struct CSdrAsHdr10Target
+  {
+    explicit CSdrAsHdr10Target(bool) {}
+    bool Bound() const { return false; }
+  };
   void LinkDitherTake() {}
   void TellHdr10Plus(int) {}
   bool Render(unsigned, int) { m_hdrDraw = draw; return ok; }

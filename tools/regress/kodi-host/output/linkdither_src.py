@@ -70,8 +70,11 @@ need('    std::unique_lock lock(m_outLinkLock);\n'
      'the facts: the link as the kernel last described it (DVBRIDGE_LINK_FORMAT), under its lock')
 need('  const LD::Why why = LD::Decide(facts);\n  m_linkDither = why == LD::Why::USE;\n' in d,
      'what it says is Decide() of those facts')
-need(len(re.findall(r'\bm_linkDither\s*=[^=]', c)) == 1 and 'm_linkDither' not in c.replace(d, ''),
-     'nothing else in the window system sets it or reads it')
+# (3.0: an SDR video sent in HDR10 ends where the link carries HDR at 8 bits: the only other reader)
+sdr = body(c, 'void CWinSystemGbmGLESContext::SdrAsHdr10Update()')
+need(len(re.findall(r'\bm_linkDither\s*=[^=]', c)) == 1 and sdr.count('m_linkDither') == 1 and
+     '\n  if (m_linkDither)\n' in sdr and 'm_linkDither' not in c.replace(d, '').replace(sdr, ''),
+     'nothing else in the window system sets it, and only an SDR video in HDR10 reads it')
 reset = body(c, 'void CWinSystemGbmGLESContext::ResetOutputDepth()')
 need('  m_outLink = {};\n' in reset, 'a change of output forgets the link (then nothing is dithered until it is asked)')
 

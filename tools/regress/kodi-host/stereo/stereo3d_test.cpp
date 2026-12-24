@@ -407,6 +407,9 @@ int main()
     for (size_t at = ctx.find("UseLimitedColor(), &area, shiftX, shiftY)"); at != std::string::npos;
          at = ctx.find("UseLimitedColor(), &area, shiftX, shiftY)", at + 1))
       ++moved;
+    // (an SDR video sent in HDR10 has its own range, and is copied by the same place: RenderUpscaled())
+    if (ctx.find("CopyConversion(into, m_nWidth, m_nHeight, limited, &area, shiftX, shiftY)") != std::string::npos)
+      ++moved;
     Check(eyes == 3 && moved == 3 &&
               ster.find("S::PlainEyePlace(gfx.GetStereoMode(), gfx.GetStereoView(), from, to,") != std::string::npos &&
               dvb.find("dvbridge_gl_copy_moved(m_copier, texture, framebuffer, width, height, &place,") !=

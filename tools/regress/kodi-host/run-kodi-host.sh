@@ -431,6 +431,14 @@
 #             and in the source (output/hdr10menus_src.py) the setting, its reset, their order after Dolby Vision for
 #             the menus, the hooks of a video's output, their end, the question to keep them and their strings;
 #             with their mutants
+#   sdrashdr10 (3.0) an SDR video sent in HDR10 (videoscreen.hadessdrashdr10): when it may be, the peak its curve goes
+#             towards and the metadata of its picture (output/sdrashdr10_test.cpp: SdrAsHdr10.h); the functions of the
+#             window system of the tree that decide it once a video, draw it into a framebuffer of its own and convert it
+#             into the window, on llvmpipe with the shaders of the tree (output/sdrashdr10_gl.py: every colour in its
+#             place against BT.1886, BT.2087, ST 2084 and the curve in doubles, in full and limited range; the brightest
+#             level told is the one drawn; what fails goes out in SDR; off, nothing is asked); and in the source
+#             (output/sdrashdr10_src.py) the setting, the renderer, the player information and the strings; with their
+#             mutants
 #   edidreturn (2.0) a display with Dolby Vision whose EDID is away for a moment as a video starts: which video
 #             waits for it, what each look at the kernel's EDID gives, and sequences of looks (a receiver back after a
 #             second, a TV that stays off, another TV) (output/edidreturn_test.cpp: EdidReturn.h); and in the
@@ -771,6 +779,16 @@ build() {
           $CXX ${WERR:-} $SAN -pthread -I "$K" -I "$X" "$D/source.cpp" -o "$D/t" ;;
       hdr10menus_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/hdr10menus_test.cpp -o $D/t ;;
       hdr10menus_src) cp $S/output/hdr10menus_src.py $D/t ;;
+      # (3.0: an SDR video sent in HDR10; the functions of the window system that draw it, on llvmpipe, with the curve of
+      # tools/dvbridge, of which only what the test asks is linked)
+      sdrashdr10_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/sdrashdr10_test.cpp -o $D/t ;;
+      sdrashdr10_gl) gles=$(glesinc) && ff=$(ffinc) && $RG_PY $S/output/sdrashdr10_gl.py $K > $D/source.cpp &&
+                       gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -ffunction-sections -isystem $ff \
+                         -I $K/tools/dvbridge -c $K/tools/dvbridge/dvbridge_graphics.c -o $D/graphics.o &&
+                       $CXX ${WERR:-} $SAN -DHAS_GLES=3 -DKODI_TREE="\"$K\"" -I $S/stereo/glstub -I $K/$GB -I $X \
+                         -I $K/tools/dvbridge -isystem $gles -isystem $ff $D/source.cpp $D/graphics.o -Wl,--gc-sections \
+                         /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm -o $D/t ;;
+      sdrashdr10_src) cp $S/output/sdrashdr10_src.py $D/t ;;
       edidreturn_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/edidreturn_test.cpp -o $D/t ;;
       edidreturn_src) cp $S/output/edidreturn_src.py $D/t ;;
       dp420_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/dp420_test.cpp -o $D/t ;;
@@ -1600,6 +1618,8 @@ run() {
     guiinfo_src) $RG_PY $D/t $K ;;
     aviunderscan_src) $RG_PY $D/t $K ;;
     hdr10menus_src) $RG_PY $D/t $K ;;
+    sdrashdr10_src) $RG_PY $D/t $K ;;
+    sdrashdr10_gl) env $RG_GPU_ENV timeout 300 $D/t ;;
     edidreturn_src) $RG_PY $D/t $K ;;
     dp420_src) $RG_PY $D/t $K ;;
     linkdither_src) $RG_PY $D/t $K ;;
@@ -1785,6 +1805,9 @@ pass_re() {
     scaling_time) echo '^checks=64 failures=0$' ;;
     video_clocks) echo '^VIDEO CLOCKS PASSED$' ;;
     hdr10menus_src) echo '^HDR10MENUS-SRC PASSED$' ;;
+    sdrashdr10_src) echo '^SDRASHDR10-SRC PASSED$' ;;
+    sdrashdr10_test) echo '^SDRASHDR10-TEST PASSED$' ;;
+    sdrashdr10_gl) echo '^0 failed$' ;;
     edidreturn_src) echo '^EDIDRETURN-SRC PASSED$' ;;
     dp420_src) echo '^DP420-SRC PASSED$' ;;
     linkdither_src) echo '^LINKDITHER-SRC PASSED$' ;;
@@ -3714,6 +3737,16 @@ stage_hdr10menus() {
   mutants_clean
 }
 STAGES="$STAGES hdr10menus"
+
+# (3.0) an SDR video sent in HDR10: SdrAsHdr10.h (output/sdrashdr10_test.cpp); what the window system decides and draws
+# (output/sdrashdr10_gl.py); the setting, the renderer and the strings in the source (output/sdrashdr10_src.py); and
+# their mutants
+stage_sdrashdr10() {
+  check sdrashdr10_test sdrashdr10_gl sdrashdr10_src
+  mutants sdrashdr10_test sdrashdr10_gl sdrashdr10_src
+  mutants_clean
+}
+STAGES="$STAGES sdrashdr10"
 
 # (2.0) the EDID of a display with Dolby Vision, away for a moment as a video starts: EdidReturn.h
 # (output/edidreturn_test.cpp); the wait in DVNewVideo() in the source (output/edidreturn_src.py); and their mutants

@@ -177,7 +177,10 @@ need(before(upd, '  if (!Hdr10MenusSetting())\n', '  const auto why = CHdr10Menu
 sig = body(c, 'bool CWinSystemGbmGLESContext::Hdr10MenusSignal()')
 need('  m_hdr10MenusSignalling = true;\n  const bool sent = CWinSystemGbm::SetHDR(&picture);\n'
      '  m_hdr10MenusSignalling = false;\n' in sig, 'their HDR signalling set with the flag of their picture')
-pic = body(c, 'void Hdr10MenusPicture(VideoPicture& picture, int whitePercent, int width, int height)')
+pic = body(c, 'void Hdr10PictureOf(VideoPicture& picture, const CHdr10Menus::Metadata& m, int width, int height)')
+need('Hdr10PictureOf(picture, CHdr10Menus::MetadataOf(whitePercent), width, height);' in
+     body(c, 'void Hdr10MenusPicture(VideoPicture& picture, int whitePercent, int width, int height)'),
+     'their picture is that of the white of the GUI')
 need('av_make_q(m.primaries[i][0], 50000)' in pic and 'av_make_q(m.whitePoint[1], 50000)' in pic and
      'av_make_q(m.maxLuminance, 1)' in pic and 'av_make_q(m.minLuminance, 10000)' in pic,
      'their metadata in the units that SetHDR() reads (x / 50000, cd/m2, 0.0001 cd/m2)')

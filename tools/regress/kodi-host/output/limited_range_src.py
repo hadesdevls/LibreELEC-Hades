@@ -53,7 +53,12 @@ want('LIMITED_RANGE::Defines(m_compositeCodeBits)' in ctx and
      "the GUI's composite is not made for the bits of the output")
 want('GuiCompositeClearBlack(m_compositeCodeBits, isD2P)' in ctx, 'the black under the composite is not that of its bits')
 calls = re.findall(r'SetConversionTarget\(([^;]*)\);', ctx)
-want(len(calls) == 3 and all(re.search(r'UseLimitedColor\(\),\s*GetOutputCodeBits\(\)$', c) for c in calls),
+# (3.0) an upscaled SDR video that goes out in HDR10 is copied into its framebuffer of 10 bits in full range, whose
+# conversion into the window has the bits of the output (the composite's, above)
+own = [c for c in calls if c == 'into, limited, sdrAsHdr10 ? 10 : GetOutputCodeBits()']
+want(len(own) == 1 and 'const bool limited = !sdrAsHdr10 && UseLimitedColor();' in ctx,
+     'the copy of an upscaled picture does not have the range and the bits of where it goes')
+want(len(calls) == 3 and all(re.search(r'UseLimitedColor\(\),\s*GetOutputCodeBits\(\)$', c) for c in calls if c not in own),
      'a copy of the Dolby Vision bridge does not have the bits of the output')
 bits = ctx[ctx.find('int CWinSystemGbmGLESContext::GetOutputCodeBits() const'):]
 bits = bits[:bits.find('\n}\n')]

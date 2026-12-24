@@ -27,6 +27,7 @@ def method(source, signature):
 
 
 print(r'''
+#include <atomic>
 #include <cassert>
 #include <charconv>
 #include <iostream>
@@ -137,6 +138,9 @@ struct CWinSystemGbmGLESContext: Base
 {
   unsigned DVOutputRestores()const{return 0;}
   bool SdrInDVMenus(const VideoPicture&)const{return false;}
+  bool asHdr10=false;
+  float fps=0;
+  bool SdrAsHdr10Wanted(const VideoPicture&,float f){fps=f; return asHdr10;}
   bool Hdr10TunnelWanted(const VideoPicture&)const{return false;}
   bool SupportsNativeDVOutput()const{return false;}
 };
@@ -151,6 +155,8 @@ struct Renderer
   bool m_dvRequested=false, m_dvConvert=false, m_dvConvertSdr=false, m_dvConvertDescribed=false;
   bool m_plainMap=false, m_plainAdapt=false, m_dvLibplaceboKnee=false;
   bool m_upscaleAsked=false, m_upscaleMappedAsked=false, m_hdr10Tunnel=false, m_sdrInMenus=false;
+  bool m_sdrAsHdr10=false;
+  std::atomic<float> m_upscaleConfigFps{23.976f};
   unsigned m_dvOutputRestores=0;
   int m_upscaleMethodAsked=0;
   mutable int plain=0, adapt=0;
@@ -258,6 +264,19 @@ print(r'''
       assert(r.DVBridgeConfigChanged(p)==(from!=to));
       assert(!r.plain && !r.adapt);
     }
+  // an SDR video that goes out in HDR10 (videoscreen.hadessdrashdr10): again when the answer changes, with the rate of
+  // the video, and never while the menus in Dolby Vision carry it
+  auto& ctx=*dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+  for(bool from:{false,true})
+    for(bool to:{false,true})
+    {
+      Renderer r;
+      r.m_sdrAsHdr10=from;
+      ctx.asHdr10=to;
+      ctx.fps=0;
+      assert(r.DVBridgeConfigChanged({})==(from!=to) && ctx.fps==23.976f);
+    }
+  ctx.asHdr10=false;
   std::cout<<"PLAYBACK CONTROLS PASSED\n";
 }
 ''')

@@ -79,6 +79,8 @@ struct CWinSystemGbmGLESContext
   CRect source, dest{0,0,3840,2160};
   int answer=1;
   bool eye=true;
+  // (3.0) no SDR video sent in HDR10 here
+  bool m_sdrAsHdr10=false, m_dvMenusSdrBound=false;
   bool PlainPictureEye(CRect&, CRect&, int&, int&) { return eye; }
   dvbridge_view actual{};
 ''')
