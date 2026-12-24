@@ -26,6 +26,7 @@ import struct
 import subprocess
 import tarfile
 import threading
+import time
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -518,6 +519,9 @@ class Pc:
                             _, seen, i = min(found)
                             self.typed.append(i)
                             keys = types[i][1] if isinstance(types[i][1], list) else [types[i][1]]
+                            # (nobody answers in the instant that it shows: a key that is down as the program opens the keyboards
+                            # is one held from before, and no answer)
+                            time.sleep(0.3)
                             p.stdin.write(keys[min(self.typed.count(i), len(keys)) - 1].encode() + b'\n')
                             p.stdin.flush()
                     if re.search(rb'LAB (CUT|STARTED) [^\r\n]*[\r\n]', get(out)):
