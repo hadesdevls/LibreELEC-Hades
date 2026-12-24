@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:59:30 +0000
+Subject: [PATCH] swscale/format: take reserved colour primaries as unspecified
+
+CVE-2026-150003. The values 13 to 21 of the colour primaries are
+reserved: av_csp_primaries_desc_from_id() has no description for them and
+returns NULL. sws_test_primaries() accepts them, and when the picture is
+converted to other primaries gamut_from_colorspace() reads the white
+point through that NULL pointer. A file can carry such a value; the AV1
+decoder of libdav1d hands it on as it is.
+
+Take them as unspecified where the format of a frame is read, as the
+MPEG-2, HEVC and MOV code does with them. A conversion that worked
+with them (equal primaries on both sides) goes on working.
+
+There is no fix in FFmpeg's master (2026-12-21).
+---
+ libswscale/format.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/libswscale/format.c b/libswscale/format.c
+index 72d8bdb..f501a41 100644
+--- a/libswscale/format.c
++++ b/libswscale/format.c
+@@ -406,6 +406,8 @@ SwsFormat ff_fmt_from_frame(const AVFrame *frame, int field)
+     primaries = av_csp_primaries_desc_from_id(fmt.color.prim);
+     if (primaries)
+         fmt.color.gamut = primaries->prim;
++    else if (sws_test_primaries(fmt.color.prim, 0))
++        fmt.color.prim = AVCOL_PRI_UNSPECIFIED; /* reserved value */
+ 
+     if ((sd = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA))) {
+         const AVMasteringDisplayMetadata *mdm = (const AVMasteringDisplayMetadata *) sd->data;
