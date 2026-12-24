@@ -11,6 +11,13 @@ I test on an AMD Ryzen 9 7950X3D with an NVIDIA GeForce RTX 4080 SUPER, using bo
 
 If you try Hades, please say what you see in the [forum](https://forum.libreelec.tv/thread/30682-x86-64-hadesdevls-builds-libreelec-hades-native-dolby-vision-hdr10-and-3d/) or the [issues](https://github.com/hadesdevls/LibreELEC-Hades/issues): reports from more hardware help the most.
 
+## 2.1 changes awaiting hardware tests
+
+- **AMD HDMI with HDR10+ and VRR** is off by default. Separate packet slots are verified in the driver source. I still need to check scene changes, seeks, pause and the return to the menus on the wire.
+- **Intel HDMI audio** needs a mode change with an active stream on Tiger Lake. The codec tests use a simulated device.
+- **DisplayPort converters** have separate checks for the output mode and the exact picture codes. A successful Standard Dolby Vision test does not qualify a converter for Low-Latency Dolby Vision.
+- **Video analyzer and chroma** still need a check on a display, including the time each frame takes on integrated graphics.
+
 ## On my PC (author)
 
 With the GeForce RTX 4080 SUPER connected by HDMI to the LG C5, the TCL Q85H Pro sound bar on the TV's eARC, and the Samsung Odyssey OLED G6 monitor:
@@ -97,6 +104,11 @@ Each row is what one person said they saw, with the post or the comment where th
 
 | Who | Version | Hardware, as they named it | What they saw | Source |
 | --- | --- | --- | --- | --- |
+| wright96d | 2.0.1 | NVIDIA Quadro RTX 4000 | The PM4K user selector opened again. A brief Program add-ons screen also appeared in 1.3.2 when opening it the same way. | [Issue #68, Dec 18, 2026](https://github.com/hadesdevls/LibreELEC-Hades/issues/68#issuecomment-7838346102) |
+| MrPhenix007 | 2.0.1 | ASUS NUC 15 Pro | DexHub started with the usual profile and widgets and got past the splash screen. | [Issue #69, Dec 18, 2026](https://github.com/hadesdevls/LibreELEC-Hades/issues/69#issuecomment-7836601836) |
+| dacoden | 2.0.1 | Radeon 780M | Arctic Zephyr Martian and Arctic Fuse 3 started and ran without the interface freezing. | [Issue #69, Dec 18, 2026](https://github.com/hadesdevls/LibreELEC-Hades/issues/69#issuecomment-7841900054) |
+| codyrocco | 2.0.1 | Intel UHD 750 and Xe in the original report. The retest did not specify which PC. | After the freeze in LibreELEC settings, several hours of testing went by without another freeze. | [Issue #70, Dec 18, 2026](https://github.com/hadesdevls/LibreELEC-Hades/issues/70#issuecomment-7840553199) |
+| frodo19 | 2.0.1 | AMD graphics | The video analyzer handled the black bars at normal size and with zoom. A blue overlay still appeared for about half a second at the start. | [Issue #71, Dec 18, 2026](https://github.com/hadesdevls/LibreELEC-Hades/issues/71#issuecomment-7833840178) |
 | SunnySnacks | 2.0 | Radeon RX 550 connected directly to an LG TV | The startup test still showed a black picture with the logo. Two Dolby Vision movies played, one with a minimal and one with a full enhancement layer. Sound took a few seconds to return after some seeks. | [Issue #20](https://github.com/hadesdevls/LibreELEC-Hades/issues/20#issuecomment-7801627109) |
 | codyrocco | 2.0 | Laptop with 11th generation Core i7 and Intel Xe graphics | Music visualizations worked with the menus set to Dolby Vision. The player information helped identify the multichannel audio setting needed for the TV and receiver. | [Issue #53](https://github.com/hadesdevls/LibreELEC-Hades/issues/53#issuecomment-7800321881) |
 | Nullpntr1337 | 2.0 | GeForce GTX 960 | Reported that the suspend fix worked. | [Issue #62](https://github.com/hadesdevls/LibreELEC-Hades/issues/62#issuecomment-7803143818) |
@@ -153,7 +165,7 @@ Each row is what one person said they saw, with the post or the comment where th
 
 These need hardware, a display or a connection that I do not have. Each was checked on the host, with the code that the image runs, or in a virtual machine. If you have one of them, please say what you see in the [forum](https://forum.libreelec.tv/thread/30682-x86-64-hadesdevls-builds-libreelec-hades-native-dolby-vision-hdr10-and-3d/) or the [issues](https://github.com/hadesdevls/LibreELEC-Hades/issues).
 
-- **New in 2.0.1.** I reproduced the freeze in a virtual machine with an XML window, a home screen lookup and the setup wizard. The corrected code completed all three. I also tested skin reloads, suspend and resume, and the 3D prompt in a virtual machine. Host tests covered the video analyzer, calibration, subtitle refresh, Dolby Vision trims and display modes, HDR10+ curves, Blu-ray subtitle timing and TrueHD seeks with simulated HDMI. I checked the BT.2020 menu conversion in software, tested the converter dialog with a simulated player and checked the processing labels against picture data. I still need confirmation on physical equipment with the affected add-ons and displays, including the new SDR menu mode, the converter test, the Video page, Dolby Vision FEL and Low-Latency, HDR10+, 3D, audio passthrough, Blu-ray subtitles, normal boot, Secure Boot and the update from 2.0.
+- **New in 2.0.1.** I reproduced the freeze in a virtual machine with an XML window, a home screen lookup and the setup wizard. The corrected code completed all three. I also tested skin reloads, suspend and resume, and the 3D prompt in a virtual machine. Host tests covered the video analyzer, calibration, subtitle refresh, Dolby Vision trims and display modes, HDR10+ curves, Blu-ray subtitle timing and TrueHD seeks with simulated HDMI. I checked the BT.2020 menu conversion in software, tested the converter dialog with a simulated player and checked the processing labels against picture data. See the [reports above](#reports-from-users-since-10) for subsequent tests on user systems. I still need hardware results for the new SDR menu mode, the converter test, the Video page, Dolby Vision FEL and Low-Latency, HDR10+, 3D, audio passthrough, Blu-ray subtitles, normal boot, Secure Boot and the update from 2.0.
 
 - **Other 2.0.1 checks.** I tested numeric brightness entry, simulated SDR output changes, GPU timing and pauses in software. I checked the guest and signed-in Samba paths with an SMB client in a virtual machine. I tested the build selection, confirmation and backup logic with temporary files. I still need reports on the Intel N150, Windows Explorer and switching between installations on physical hardware.
 
