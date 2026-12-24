@@ -90,9 +90,29 @@ TEST_F(HighRateVideo, SamePcmFormatFromDifferentDecoders)
   sink.Destroy(true);
 }
 
+// The delay that the player starts its clock from. Its audio thread tells it the one of the last frame that it gave the
+// stream (CVideoPlayerAudio, SYNC_WAITSYNC); the player reads it anew once the video is ready too, and from there on
+// the output puts nothing more before the sound (CVideoPlayer, HandlePlaySpeed()). A Kodi from before that has only the
+// first
+template<typename Sink>
+double ToldDelay(Sink& sink)
+{
+  if constexpr (requires { sink.GetDelayToStart(); })
+    return sink.GetDelayToStart();
+  else
+    return sink.GetDelay();
+}
+template<typename Sink>
+double DelayAtTheStart(Sink& sink, double told)
+{
+  if constexpr (requires { sink.GetStartDelay(); })
+    return sink.GetStartDelay().value_or(told);
+  else
+    return told;
+}
+
 // Where the sound starts, started as the player does it: its audio thread gives the stream sound to three quarters of
-// its cache and tells the player the time and the delay of the last frame (CVideoPlayerAudio, SYNC_WAITSYNC); the player
-// starts its clock from both once the video is ready too (CVideoPlayer, HandlePlaySpeed()), some time later
+// its cache, and the player starts its clock once the video is ready too, some time later
 struct StartOfTheClock : SinkAE
 {
   static constexpr unsigned int FRAMES = 1024; // of AAC
@@ -143,15 +163,9 @@ struct StartOfTheClock : SinkAE
       give();
     }
     const double starttime = frame.pts;
-    double cachetime;
-    if constexpr (requires { sink.GetDelayToStart(); })
-      cachetime = sink.GetDelayToStart();
-    else
-      cachetime = sink.GetDelay();
+    const double told = ToldDelay(sink);
     std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(waitMs));
-    if constexpr (requires { sink.GetStartDelay(); })
-      cachetime = sink.GetStartDelay().value_or(cachetime);
-    clock.Discontinuity(starttime - cachetime);
+    clock.Discontinuity(starttime - DelayAtTheStart(sink, told));
     sink.Resume();
     const double end = NowMs() + 1000;
     while (NowMs() < end)
@@ -290,6 +304,18 @@ void CVideoReferenceClock::Process()
 {
 }
 
+// where the engine measured the first packet of each placed start, ms (positive: the sound ahead)
+static std::vector<double> Placements()
+{
+  std::vector<double> v;
+  const std::string text = "is placed at its start: ";
+  std::lock_guard<std::mutex> l(TestLogLock());
+  for (const auto& [level, line] : TestLog())
+    if (const size_t at = line.find(text); at != std::string::npos)
+      v.push_back(strtod(line.c_str() + at + text.size(), nullptr));
+  return v;
+}
+
 // The same zero in the player's running clock can mean two things. Either
 // the stream really starts at zero, or no unit has a time yet. Start it,
 // flush it and seek on the same device, as VideoPlayer does.
@@ -331,10 +357,14 @@ TEST_F(SinkAE, TrueHDWaitingForATimeAfterSeek)
     {
       sink.Flush();
       sink.Pause();
+      // (the demuxer takes longer to get to the new place than the output to stop, which has a pause burst to put
+      // first from then on. Fed before that, on a loaded host, that burst was not in the delay yet, and the first
+      // packet was left out for it)
+      ASSERT_TRUE(WaitFor([&] { return sink.GetDelay() > 0; }, 1000)) << "the output did not stop";
       if (untimed == 3 || untimed == 100)
         std::this_thread::sleep_for(100ms);
     }
-    const auto placements = Logged("placed at its start");
+    const auto placements = Placements().size();
     const auto errors = Logged("large audio sync error");
     AE::CTrueHDTimes times;
     unsigned n = 0;
@@ -362,7 +392,7 @@ TEST_F(SinkAE, TrueHDWaitingForATimeAfterSeek)
       ASSERT_EQ(sink.AddPackets(f), f.nb_frames);
       ASSERT_LT(++n, 64u);
     } while (sink.GetCacheTime() < 0.75 * sink.GetCacheTotal());
-    const double start = DVD_MSEC_TO_TIME(at) + n * f.duration - sink.GetDelay();
+    const double start = DVD_MSEC_TO_TIME(at) + n * f.duration - DelayAtTheStart(sink, ToldDelay(sink));
     clock.Discontinuity(start);
     const double resume = NowMs();
     sink.Resume();
@@ -385,14 +415,30 @@ TEST_F(SinkAE, TrueHDWaitingForATimeAfterSeek)
         },
         1000);
     const double offset = at - start / DVD_TIME_BASE * 1000 - (when - resume);
-    printf("TrueHD at %.0f ms, %u/%u untimed, first frame %d, offset %+.2f ms\n",
-           at, std::min(n, untimed), n, first, sent ? offset : 0.0);
+    // The output is stopped and starts with the resume: the sound is late by what the threads of the engine took to
+    // hear of it, a tenth of a millisecond, or a few on a loaded host. A packet that the picture is past by more than
+    // one millisecond is left out, and the next ones are in place (AE::SYNC::RawLanded()). Nothing else may be before
+    // the sound: a burst that was not in the delay that the clock was started from is 20 ms of it
+    double late = 0;
+    for (const auto& p : Device::Get().Pieces())
+      if (p.writtenAt >= resume)
+      {
+        late = p.writtenAt - resume;
+        break;
+      }
+    const std::vector<double> placed = Placements();
+    const double error = placed.size() > placements ? placed.back() : 0;
+    const int past = error < -1.0 ? static_cast<int>(std::ceil(-error / info.GetDuration())) : 0;
+    printf("TrueHD at %.0f ms, %u/%u untimed, first frame %d, offset %+.2f ms; the output started %.2f ms after the "
+           "clock, and the first packet was measured at %+.2f ms\n",
+           at, std::min(n, untimed), n, first, sent ? offset : 0.0, late, error);
     EXPECT_TRUE(sent);
-    EXPECT_EQ(first, 0);
+    EXPECT_GE(error, -late - 0.5) << "something before the sound that was not in the delay";
+    EXPECT_EQ(first, past);
     if (sent)
-      EXPECT_LT(std::abs(offset), 5.0);
+      EXPECT_LT(std::abs(offset + first * info.GetDuration()), 5.0 + late);
     EXPECT_EQ(Logged("large audio sync error"), errors);
-    EXPECT_EQ(Logged("placed at its start"), placements + (untimed < n ? 1u : 0u));
+    EXPECT_EQ(placed.size(), placements + (untimed < n ? 1u : 0u));
     if (!sent)
     {
       std::lock_guard<std::mutex> l(TestLogLock());

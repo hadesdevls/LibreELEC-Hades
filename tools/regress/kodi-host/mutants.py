@@ -4405,6 +4405,10 @@ MUTANTS = [
     # fail on these three depends on when the readings fall, so any number above 0: 22, 4 and 18 failed checks when
     # they were written)
     m('audio-priming-not-told', AAS, [('      CountPriming(); // (Hades)\n', '', 3)], {'audio-sync': '-'}),
+    # (half of the pause burst that a stopped output puts first is told: the clock of a start waits for the other half)
+    m('audio-priming-told-short', AAS,
+      [('    m_stats->SinkStops(seconds);\n', '    m_stats->SinkStops(seconds / 2);\n')],
+      {'audio-sinkae-asan': '-'}),
     m('audio-stopped-readings-kept', AAE, [('        (*it)->m_syncError.Settle(startedAt);\n', '')],
       {'audio-sync': '-'}),
     # (H: decoded sound placed at its start too)
