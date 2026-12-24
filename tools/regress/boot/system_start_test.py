@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+"""system_start_test.py <tree> <build folder> <folder of uml_kernels.sh> <work folder> [<group or mutation>...]
+
+(3.0) What a start does with a system that it can check and with one that it cannot: the init of the tree, whole, in
+User-Mode Linux (uml_pc.py), with two releases that are two builds, each with the key of its own kernel, and keys of a
+computer made here. The firmware, the seal of the kernel and who is at the computer are the test's (lab_init.sh, and
+lab_press.c: real input devices of that kernel); the rest is what an image has. The groups:
+  build      the system of the build of the kernel: checked, nothing asked, with Secure Boot and without; so is the one
+             of another build, with another key, started by its own kernel
+  other      the system of another build with this kernel, with Secure Boot: asked about before anything of it runs,
+             with nobody there, and with the devices that must not count: a keyboard that presses Power, Enter and
+             arrows without seeing the screen, the same at the place of the power button, a button held down from
+             before, a device of a program, a person who types wrong codes; then with the power button and the code
+  mine       a system made again by its owner, allowed always: its tree added, signed for this computer, and not asked
+             about again until it changes
+  plain      the same two without Secure Boot: they start, nothing is asked or written, and it is said
+  block      a bit that is not the one that was signed: an error with Secure Boot, read as it is and said without
+  torn       a last block, a tree or a file that is not whole: asked about with Secure Boot
+  keep       a yes for always that cannot be kept (no key, no room): said, and it starts
+Then each mutation of the init, of hades-verity.c and of hades-ask.c (MUTANTS) must fail a check of its group. With
+names, only those groups, and only those mutations (all of the groups named, where none is). The last line: ALL PASSED,
+or N FAILED."""
+import hashlib
+import os
+import random
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from uml_pc import INIT, Lab, Pc, Release, get, sha  # noqa: E402
+
+JOBS = int(os.environ.get('REGRESS_JOBS', '6'))
+SOURCE = {p: f'packages/sysutils/hades-verity/src/{p}.c' for p in ('hades-verity', 'hades-ask')}
+LATE = '''[ -f /usr/blob ] && busybox.lab md5sum /usr/blob
+hades-verity state hades-system
+echo "SEAL $(cat /dev/.hades_seal)"
+'''
+BLOB = random.Random(30).randbytes(2 << 20)   # (kept as it is in the system: it does not compress)
+OTHER_BUILD, NOTHING = 'it is not of the same build as the kernel', 'it has nothing to be checked with'
+
+
+class Caught(Exception):
+    pass
+
+
+class Group:
+    """The checks of one run of a group; with a mutation, up to the first that fails."""
+
+    def __init__(self, w, name, init=None, programs=None):
+        self.w, self.name, self.init, self.programs = w, name, init, programs
+        self.mutant, self.bad, self.good, self.n = bool(init or programs), 0, 0, 0
+
+    def check(self, what, want, got):
+        if want == got:
+            self.good += 1
+        elif self.mutant:
+            raise Caught(f'{what}: {got!r}')
+        else:
+            self.bad += 1
+        if not self.mutant:
+            print(f'ok   {self.name}: {what}' if want == got else f'FAIL {self.name}: {what}: {got!r} (must be {want!r})', flush=True)
+
+    def pc(self, release, **kw):
+        self.n += 1
+        if self.mutant:
+            release = release.changed(self.init or self.w.init, self.programs)
+        return Pc(self.w.lab, f'{self.name}-{id(self)}-{self.n}', release, **kw)
+
+
+class World:
+    def __init__(self, tree, build, uml, work):
+        self.lab = lab = Lab(tree, build, uml, work)
+        self.init = get(os.path.join(tree, INIT)).decode()
+        extra = (('usr/blob', BLOB), ('lab-late.sh', LATE))
+        self.a = Release(lab, 'A', 'a', self.init, lab.make_system('sys-a', 'LibreELEC Hades A', extra, python=True))
+        self.b = Release(lab, 'B', 'b', self.init, lab.make_system('sys-b', 'LibreELEC Hades B', extra, python=True))
+        # the system of A as its owner made it again, twice
+        self.mine = []
+        for n in '1', '2':
+            p = lab.path('mine' + n)
+            lab.squash(lab.make_system('sys-mine' + n, 'LibreELEC Hades of mine ' + n, extra, python=True), p)
+            self.mine.append(get(p))
+
+
+def where(pc):
+    """What a start left: the state for the settings, and what hades-ask answered."""
+    return f'{pc.state} | asked {",".join(pc.asked) or "nothing"}'
+
+
+def questions(pc):
+    """How many times hades-confirm asked, once the system was there."""
+    return len(re.findall(r'asks a person at this computer', pc.log))
+
+
+def sealed(pc):
+    m = re.search(r'^SEAL (.*)$', pc.log, re.M)
+    return m and ('sealed' if m[1].strip() == 'sealed' else 'not sealed')
+
+
+def build(g):
+    for sb in False, True:
+        how = 'Secure Boot' if sb else 'no Secure Boot'
+        for r in g.w.a, g.w.b:
+            pc = g.pc(r, sb=sb)
+            g.check(f'{how}, the system {r.name} with its own kernel', (f'started {r.name}', 'build | asked nothing', 0, 'sealed'),
+                    (pc.start(), where(pc), questions(pc), sealed(pc)))
+            g.check(f'{how}, ... and the kernel says that every block read was good', True, bool(re.search(r'^good$', pc.log, re.M)))
+
+
+def other(g):
+    pc = g.pc(g.w.a, sb=True)
+    pc.write('SYSTEM', g.w.b.system)
+    g.check('nobody there: it stops, and says why', ('stopped', ['1'], True), (pc.start(), pc.asked, OTHER_BUILD in pc.log))
+    for press, words in (('usb', 'a keyboard that presses Power, Enter and arrows'),
+                         ('usb-as-power', 'one that says it is at the place of the power button'),
+                         ('held', 'a power button held down from before the question'),
+                         ('virtual', 'a power button that a program made')):
+        g.check(words, ('stopped', ['1']), (pc.start(press), pc.asked))
+        g.check('... while Ctrl+Alt+Del starts nothing', ['0'], re.findall(r'LAB CTRL-ALT-DEL (\d)', pc.log))
+    g.check('wrong codes: three, and no fourth', ('stopped', ['1'], 3), (pc.start('wrong', ask=9), pc.asked, pc.log.count('That was not the code')))
+    g.check('the power button of the computer: it starts', ('started B', 'once | asked 0'), (pc.start('power'), where(pc)))
+    g.check('asked again at the next start; the code', ('started B', 'once | asked 0'), (pc.start('once'), where(pc)))
+    g.check('the boot partition as it was', sha(g.w.b.system), sha(pc.read('SYSTEM')))
+
+
+def mine(g):
+    w = g.w
+    pc = g.pc(w.a, sb=True)
+    pc.write('SYSTEM', w.mine[0])
+    g.check('allowed always', ('started of mine 1', 'always | asked 3'), (pc.start('always'), where(pc)))
+    kept = pc.read('SYSTEM')
+    g.check('its content as it was, and the tree after it', (True, True), (kept.startswith(w.mine[0]), len(kept) > len(w.mine[0])))
+    g.check('the next start does not ask, and checks it', ('started of mine 1', 'owner | asked nothing'), (pc.start(), where(pc)))
+    g.check('on a computer without that key: asked', ('stopped', ['1']), (pc.start(efi='other'), pc.asked))
+    g.check('its certificate in a variable that a program can write: asked', ('stopped', ['1']), (pc.start(efi='attr'), pc.asked))
+    g.check('its certificate in the second part of the list', ('started of mine 1', 'owner | asked nothing'), (pc.start(efi='two'), where(pc)))
+    pc.write('SYSTEM', w.mine[1])
+    g.check('changed: asked again, always', ('started of mine 2', 'always | asked 3'), (pc.start('always'), where(pc)))
+    g.check('... which holds', ('started of mine 2', 'owner | asked nothing'), (pc.start(), where(pc)))
+    g.check('... also in memory (toram)', ('started of mine 2', 'owner | asked nothing'), (pc.start('power', words='toram'), where(pc)))
+
+
+def plain(g):
+    pc = g.pc(g.w.a)
+    for words, data, name, why in (('of another build', g.w.b.system, 'B', OTHER_BUILD), ('made again by its owner', g.w.mine[0], 'of mine 1', NOTHING)):
+        pc.write('SYSTEM', data)
+        g.check(f'a system {words}: it starts, and it is said', (f'started {name}', f'unchecked: {why} | asked nothing', 0),
+                (pc.start(), where(pc), questions(pc)))
+        g.check('... and the file is as it was', sha(data), sha(pc.read('SYSTEM')))
+
+
+def block(g):
+    w = g.w
+    data = bytearray(w.a.system)
+    data[w.a.plain.index(BLOB[1 << 20:(1 << 20) + 64])] ^= 1   # (in the middle of a file that the start does not read)
+    for sb in True, False:
+        how = 'Secure Boot' if sb else 'no Secure Boot'
+        pc = g.pc(w.a, sb=sb)
+        pc.write('SYSTEM', bytes(data))
+        g.check(f'{how}, a changed bit in a file: the rest starts', ('started A', 'build | asked nothing'), (pc.start(), where(pc)))
+        read = re.search(r'^([0-9a-f]{32})  /usr/blob', pc.log, re.M)
+        g.check(f'{how}, ... that file {"cannot be read" if sb else "is read all the same, as it is"}',
+                (not sb, False), (bool(read), bool(read) and read[1] == hashlib.md5(BLOB).hexdigest()))
+        g.check(f'{how}, ... and the kernel says that a block did not match', True, bool(re.search(r'^damaged$', pc.log, re.M)))
+
+
+def torn(g):
+    s, n = g.w.a.system, len(g.w.a.plain)
+    for what, data, why in (('nothing after it', s[:n], NOTHING),
+                            ('its last block damaged', s[:-2000] + bytes([s[-2000] ^ 1]) + s[-1999:], 'what it is checked with is damaged'),
+                            ('its tree damaged', s[:n + 100] + bytes([s[n + 100] ^ 1]) + s[n + 101:], 'its content is not the one that was signed'),
+                            ('cut short', s[:n - 40960], NOTHING)):
+        pc = g.pc(g.w.a, sb=True)
+        pc.write('SYSTEM', data)
+        g.check(f'{what}: asked before anything of it runs', ('stopped', ['1'], True), (pc.start(), pc.asked, why in pc.log))
+
+
+def keep(g):
+    w = g.w
+    for what in 'the computer has no key', 'there is no room for the tree':
+        pc = g.pc(w.a, sb=True)
+        pc.write('SYSTEM', w.mine[0])
+        if 'key' in what:
+            pc.store('.hades-secureboot/key', get(w.lab.path('empty.slot')))
+        else:
+            pc.write('full', b'x' * (pc.room() - 65536))
+        g.check(f'always, and {what}: it starts, once, and it is said', ('started of mine 1', 'once | asked 3', True),
+                (pc.start('always'), where(pc), 'could not be kept' in pc.log))
+        g.check('... the system as it was', sha(w.mine[0]), sha(pc.read('SYSTEM')))
+
+
+GROUPS = {f.__name__: f for f in (build, other, mine, plain, block, torn, keep)}
+I, V, A = 'init', 'hades-verity', 'hades-ask'
+# (its name, the file, the group that must fail, what is wrong, the text and what is in its place)
+MUTANTS = (
+    ('I1', I, 'block', 'a changed block is read with Secure Boot', '[ "$HADES_DRIVE_SB" = yes ] || ignore=ignore', 'ignore=ignore'),
+    ('I2', I, 'block', 'a changed block is an error without it', '[ "$HADES_DRIVE_SB" = yes ] || ignore=ignore', ':'),
+    ('I3', I, 'other', 'nobody is asked', '      case $rc in\n        0) HADES_SYSTEM_IS=once ;;', '      case 0 in\n        0) HADES_SYSTEM_IS=once ;;'),
+    ('I4', I, 'plain', 'asked without Secure Boot', '    if [ "$HADES_DRIVE_SB" != yes ]; then\n      HADES_SYSTEM_IS="unchecked', '    if false; then\n      HADES_SYSTEM_IS="unchecked'),
+    ('I5', I, 'mine', 'always is not kept', '[ "$HADES_SYSTEM_KEEP" = yes ] || return 0', 'return 0'),
+    ('I6', I, 'keep', 'a yes that could not be kept says always', '    HADES_SYSTEM_IS=once\n    echo "$HADES_SYSTEM_IS" >/dev/.hades_system\n', ''),
+    ('V1', V, 'other', 'the kernel is not given the signature', 'i = (ignore ? 1 : 0) + (f.owner ? 0 : 2);', 'i = ignore ? 1 : 0; f.owner = true;'),
+    ('V2', V, 'mine', 'a list that a program can write is believed', 'memcmp(b, "\\x06\\0\\0\\0", 4)', 'false'),
+    ('V3', V, 'mine', 'the certificate need not be of this computer', 'cert && enrolled(efivars, cert, cn)', 'cert && efivars'),
+    ('V6', V, 'mine', 'only the first part of the list is read', 'k < 64; k++) {\n\t\tif (k)', 'k < 1; k++) {\n\t\tif (k)'),
+    ('A1', A, 'other', 'the power key of a keyboard counts', 'd->power = bus == BUS_HOST && bit(keys, KEY_POWER) &&', 'd->power = bit(keys, KEY_POWER) || 0 &&'),
+    ('A2', A, 'other', 'the place alone makes a power button', 'd->power = bus == BUS_HOST && ', 'd->power = '),
+    ('A3', A, 'other', 'a device of a program counts', '\tif (bus == BUS_VIRTUAL)\n\t\treturn;\n', '\tif (bus == BUS_VIRTUAL)\n\t\tbus = BUS_HOST;\n'),
+    ('A4', A, 'other', 'a button held down counts', 'if (e[k].value != 1 || bit(d->held, key))', 'if (0)'),
+    ('A5', A, 'other', 'wrong codes without end', '--tries ?', 'tries ?'),
+    ('A6', A, 'other', 'Ctrl+Alt+Del starts the computer again', '\tset(proc, "ctrl-alt-del", "0", cad, sizeof(cad));\n', '\tset(proc, "ctrl-alt-del", "", cad, sizeof(cad));\n'),
+)
+
+
+def main():
+    w = World(*sys.argv[1:5])
+    names = [n for n in sys.argv[5:] if n in GROUPS] or list(GROUPS)
+    mutants = [m for m in MUTANTS if m[0] in sys.argv[5:]] or [m for m in MUTANTS if m[2] in names]
+    bad = good = 0
+
+    def one(name):
+        g = Group(w, name)
+        try:
+            GROUPS[name](g)
+        except Exception as e:  # (a group that breaks is a failure of its own, and the others go on)
+            g.bad += 1
+            print(f'FAIL {name}: {type(e).__name__}: {e}', flush=True)
+        return g.bad, g.good
+
+    def mutant(m):
+        name, where_, group, words, text, other_text = m
+        source = w.init if where_ == I else get(os.path.join(w.lab.tree, SOURCE[where_])).decode()
+        if source.count(text) != 1:
+            return f'MUTATION {name} not caught: its text is {source.count(text)} times in {where_}'
+        source = source.replace(text, other_text)
+        try:
+            if where_ == I:
+                g = Group(w, group, init=source)
+            else:
+                flags = ('-Wno-error', '-w')
+                g = Group(w, group, programs={where_: w.lab.compile(None, f'{where_}-{name}', *flags, text=source)})
+            GROUPS[group](g)
+        except Caught as e:
+            return f'mutation {name} caught ({words}): {str(e)[:120]}'
+        except Exception as e:
+            return f'MUTATION {name} not caught: {type(e).__name__}: {e}'
+        return f'MUTATION {name} not caught ({words})'
+
+    with ThreadPoolExecutor(JOBS) as pool:
+        for b, n in pool.map(one, names):
+            bad, good = bad + b, good + n
+        for line in pool.map(mutant, mutants):
+            print(line, flush=True)
+            bad, good = bad + (' not caught' in line.split(':')[0] or line.startswith('MUTATION')), good + line.startswith('mutation')
+    print(f'{bad} FAILED of {bad + good}' if bad else f'ALL PASSED: {good} checks')
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == '__main__':
+    main()

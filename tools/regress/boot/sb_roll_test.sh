@@ -14,14 +14,17 @@
 #             Secure Boot the copy is KERNEL as it is. A KERNEL that does not read back after it was renamed: the kernel
 #             of before goes back signed again only with a yes at the computer (hades_confirm older, with the release),
 #             into the memory; without the yes the new kernel, signed for the computer, is written again and stays; without
-#             Secure Boot it goes back as before, with no question.
+#             Secure Boot it goes back as before, with no question. A system in use that cannot be let go: nothing is
+#             written, and it starts again as it was.
 #   recover   hades_update_recover, a start that finds the journal: cut short after the new kernel was renamed, the kernel
 #             of before goes back only with the yes, signed again, and the computer restarts into it; without the yes the
 #             new system stays (HADES_ROLL_KEPT); cut short while SYSTEM was written, only SYSTEM goes back, with no
 #             question and no restart; the journal of an update by an init of before 2.0 (a signed copy: its signature is
 #             taken away in the memory first); a copy that is not the one that the journal names, a slot without a key,
 #             or a signer that signs another file: nothing signed, the new system stays; without Secure Boot, as before,
-#             and the restart into the kernel that went back.
+#             and the restart into the kernel that went back. Whose programs ask and sign (hades_roll_system): the new
+#             system where its kernel can check it, else the one of before, from its copy in the storage, else the new one
+#             after a yes given to the initramfs alone (hades_ask_here); without that yes nothing of it runs.
 #   restore   hades_update_restore in an update, with a journal that names no new files: nothing kept without them.
 #   clear     hades_flash_clear, before the seal: hades-flash-clear only with Secure Boot, on the one FAT mounted
 #             read-only at /sysroot/flash, once for the files of the boot partition as they are (kept on it only once
@@ -30,7 +33,8 @@
 # alone), with their variables; their
 # absolute paths are moved under a folder of the case. mount, umount, mountpoint, mv (to cut a KERNEL short after it is
 # renamed), sync, hades_system and hades_in_sysroot (which run hades-sb-sign, or a stand-in of hades-flash-clear, on the
-# host), hades_confirm, hades_flash_rw, do_reboot and the lines of the screen and the kernel log are stand-ins. Then each
+# host), hades_system_check and hades_system_umount (the kernel's dm-verity: the matter of system_start_test.py),
+# hades_ask_here, hades_confirm, hades_flash_rw, do_reboot and the lines of the screen and the kernel log are stand-ins. Then each
 # mutation of the init (below) must fail a check: "mutation Mn caught", or "MUTATION Mn ... not caught". The last line:
 # "sb-roll: N checks passed, M failed".
 set -u
@@ -53,7 +57,7 @@ mkdir -p "$W/bin" "$W/keys" || exit 1
 for a in $("$BB" --list); do ln -s "$BB" "$W/bin/$a"; done
 R=$W/root
 FN=$W/functions.sh
-FNS="hades_md5_of hades_flash_write hades_flash_replace hades_sb_kernel hades_roll_journal hades_update_done hades_roll_strip hades_roll_sign
+FNS="hades_md5_of hades_flash_write hades_flash_replace hades_sb_kernel hades_roll_journal hades_update_done hades_roll_strip hades_roll_system hades_roll_sign
 hades_roll_forward hades_update_restore hades_update_flash hades_update_recover hades_flash_clear"
 
 sbs() { /usr/bin/python3 -I "$SIGNER" "$@"; }
@@ -191,6 +195,17 @@ hades_sb_say() { echo "sb: \$1" >> \$R/kmsg; }
 hades_sb_installed() { [ -f \$R/sb ]; }
 hades_sb_slot_state() { cat \$R/slot-state; }
 hades_confirm() { echo "\$1|\$2" >> \$R/asked; return \$(cat \$R/press); }
+hades_ask_here() { echo "here|\$2" >> \$R/asked; return \$(cat \$R/press-here 2>/dev/null || echo 1); }
+hades_unsealed_always() { [ -f \$R/unsealed ]; }
+HADES_DRIVE_SB=no
+[ -f \$R/sb ] && HADES_DRIVE_SB=yes
+HADES_SYSTEM_WHY="it is not of the same build as the kernel"
+hades_system_check() {
+  echo "check \$1" >> \$R/calls
+  grep -qxF "\$1" \$R/unchecked 2>/dev/null && return 12
+  : > \$R/sysroot.mounted
+}
+hades_system_umount() { [ -f \$R/held ] && return 1; umount \$R/sysroot; }
 do_reboot() { echo reboot >> \$R/calls; }
 hades_flash_rw() { echo "flash-rw" >> \$R/calls; sh -c "\$1"; }
 mount() {
@@ -319,6 +334,12 @@ hades_update_flash'
     "2 $(md5 "$W/old.efi") $(md5 "$W/sys-old") " \
     "$(ret) $(md5 "$R/flash/KERNEL") $(md5 "$R/flash/SYSTEM") $(cat "$R/asked")"
 
+  setup sb; : > "$R/held"
+  harness hades_update_flash
+  check "update 7 the system in use cannot be let go: nothing written, no journal, and it starts again (returned 2)" \
+    "2 $(md5 "$W/old.signed") $(md5 "$W/sys-old") none 1" \
+    "$(ret) $(md5 "$R/flash/KERNEL") $(md5 "$R/flash/SYSTEM") $([ -e "$R/flash/.hades-update-journal" ] && echo there || echo none) $(grep -c 'could not be let go' "$R/result")"
+
   # --- recover
   cut_state sb new new 2; echo 1 > "$R/press"
   harness hades_update_recover
@@ -390,6 +411,37 @@ hades_update_flash'
   check "recover 10 without Secure Boot: back as before with no question, and a restart into its kernel" \
     "0 $(md5 "$W/old.efi") $(md5 "$W/sys-old") 1 " \
     "$(ret) $(md5 "$R/flash/KERNEL") $(md5 "$R/flash/SYSTEM") $(grep -c '^reboot' "$R/calls") $(cat "$R/asked")"
+
+  cut_state sb new new 2; echo 0 > "$R/press"; echo "$R/flash/SYSTEM" > "$R/unchecked"
+  harness hades_update_recover
+  check "recover 11 a new system that its kernel cannot check: the one of before asks and signs, and goes back" \
+    "$H_OLD yes $(md5 "$W/sys-old") older|LibreELEC Hades 2.0 1" \
+    "$(hash_ "$R/flash/KERNEL") $(verified "$R/flash/KERNEL") $(md5 "$R/flash/SYSTEM") $(cat "$R/asked") $(grep -c '^reboot' "$R/calls")"
+
+  cut_state sb new new 2; echo 0 > "$R/press"
+  printf '%s\n' "$R/flash/SYSTEM" "$R/storage/.update/.tmp/old/SYSTEM" > "$R/unchecked"
+  harness hades_update_recover
+  check "recover 12 neither can be checked, nobody answers the initramfs: nothing of them runs, the new system stays" \
+    "0 yes $(md5 "$W/new.signed") $(md5 "$W/sys-new") here|once 0 none" \
+    "$(ret) $(outv kept) $(md5 "$R/flash/KERNEL") $(md5 "$R/flash/SYSTEM") $(cat "$R/asked") $(grep -c 'ro,loop' "$R/calls") $([ -e "$R/sysroot.mounted" ] && echo mounted || echo none)"
+
+  cut_state sb new new 2; echo 0 > "$R/press"; echo 0 > "$R/press-here"
+  printf '%s\n' "$R/flash/SYSTEM" "$R/storage/.update/.tmp/old/SYSTEM" > "$R/unchecked"
+  harness hades_update_recover
+  check "recover 13 the same with a yes, then the question of before: it goes back" "$H_OLD yes here|once;older|LibreELEC Hades 2.0; none" \
+    "$(hash_ "$R/flash/KERNEL") $(verified "$R/flash/KERNEL") $(tr '\n' ';' < "$R/asked") $([ -e "$R/sysroot.mounted" ] && echo mounted || echo none)"
+
+  cut_state sb new new 2; echo 0 > "$R/press"; : > "$R/unsealed"
+  printf '%s\n' "$R/flash/SYSTEM" "$R/storage/.update/.tmp/old/SYSTEM" > "$R/unchecked"
+  harness hades_update_recover
+  check "recover 14 the same with the starts without the seal chosen: the question of before alone" "$H_OLD yes older|LibreELEC Hades 2.0;" \
+    "$(hash_ "$R/flash/KERNEL") $(verified "$R/flash/KERNEL") $(tr '\n' ';' < "$R/asked")"
+
+  cut_state sb new part 2; echo 0 > "$R/press"; rm "$R/storage/.update/SYSTEM"
+  harness hades_update_recover
+  check "recover 15 SYSTEM not whole, and the update no longer there to write it again: the one of before asks and signs, and goes back" \
+    "$H_OLD yes $(md5 "$W/sys-old") older|LibreELEC Hades 2.0" \
+    "$(hash_ "$R/flash/KERNEL") $(verified "$R/flash/KERNEL") $(md5 "$R/flash/SYSTEM") $(cat "$R/asked")"
 
   # --- restore in an update, with a journal that names no new files
   cut_state sb new new 1; echo 1 > "$R/press"; : > "$R/sysroot.mounted"
@@ -480,6 +532,11 @@ M17|s/^  if \[ \$rc = 0 \] \&\& ! hades_flash_rw /  if ! hades_flash_rw /
 M18|s/^      HADES_ROLL_KEPT=yes$/      :/
 M19|s/^      if ! grep -q "^\$in: Authenticode sha256 \[0-9a-f\]\*, 0 signature(s)\\\$" \$d\/check; then$/      if false; then/
 M20|s/^  \[ -n "\$HADES_SB_DIR" \] \&\& write_k=\$(hades_md5_of "\$HADES_SB_DIR\/KERNEL.signed")$/  :/
+M21|s/^    if ! hades_ask_here "An update was cut short\. .*$/    if ! true "An update/
+M22|/^hades_roll_system() {$/,/^}$/s/^       hades_system_check "\$HADES_FLASH_OLD\/SYSTEM" \/sysroot; then$/       false; then/
+M23|/^hades_roll_system() {$/,/^}$/s/^  if \[ "\$HADES_DRIVE_SB" = yes \] \&\& ! hades_unsealed_always; then$/  if [ "$HADES_DRIVE_SB" = yes ]; then/
+M24|s/^  if ! hades_system_umount; then$/  if ! { hades_system_umount || true; }; then/
+M25|/^hades_roll_system() {$/,/^}$/s/^  if \[ -z "\$good" \] \&\& .*$/  if false; then/
 MUT
 echo "sb-roll: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]

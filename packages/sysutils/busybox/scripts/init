@@ -211,12 +211,157 @@ mount_part() {
   $MOUNT_CMD "$MOUNT_TARGET" "$2" "$3" "$4"
 }
 
+# Hades: SYSTEM checked as it is read. The build puts the hash tree of its blocks after it, in the same file, with the
+# root signed by the key of the kernel of the same build (scripts/system-verity), and hades-verity gives it to the kernel
+# (dm-verity), which checks each block when it reads it and nothing at the start. A kernel takes only the SYSTEM of its
+# own build; whoever makes a build of their own gets one that its kernel takes, without any key of LibreELEC Hades.
+#   - With Secure Boot (what the kernel says, not what the boot partition says), a SYSTEM that this kernel cannot check is
+#     asked about at the computer, by the initramfs alone, before anything of it is mounted or run: a yes starts it once,
+#     or always. Always: its own tree is added to it, signed with the key of this computer (hades_system_keep), so the
+#     same system is not asked about again, and a changed one is. Where the starts without the seal were chosen for good,
+#     it is only said.
+#   - Without Secure Boot it starts as it always did, and what was found is said (the kernel log, and the settings). A
+#     block that does not match is read all the same: the drive may be failing, and Kodi says so.
+# HADES_SYSTEM_IS, and /dev/.hades_system for the settings: "build" or "owner" (checked, and signed by whom), "once",
+# "always" (being kept in this start), "unsealed: <why>" or "unchecked: <why>".
+HADES_DM=hades-system
+HADES_SYSTEM_ASK=60
+HADES_SYSTEM_IS=""
+HADES_SYSTEM_WHY=""
+HADES_SYSTEM_KEEP=""
+HADES_EFIVARS=/hades-efivars
+
+hades_system_say() {
+  echo "hades-system: $1" 2>/dev/null >"$HADES_BOOT_KMSG"
+}
+
+# The EFI variables, read-only, for the one program that is given (its last argument is their folder): only where
+# something signed with the key of this computer has to be checked. (A folder of the initramfs of its own, never /tmp,
+# which is emptied before the init hands over)
+hades_with_efivars() {
+  local rc
+  mkdir -p $HADES_EFIVARS
+  mount -t efivarfs -o ro,nosuid,nodev,noexec efivarfs $HADES_EFIVARS 2>/dev/null
+  "$@" $HADES_EFIVARS
+  rc=$?
+  umount $HADES_EFIVARS 2>/dev/null
+  return $rc
+}
+
+# The system of the file $1 mounted at $2 where this kernel can check it. 0, and HADES_SYSTEM_IS says by whom it is signed;
+# else what hades-verity says, and HADES_SYSTEM_WHY in words
+hades_system_check() {
+  local out rc ignore=""
+  hades_drive_setup
+  [ "$HADES_DRIVE_SB" = yes ] || ignore=ignore
+  out=$(hades-verity open $HADES_DM "$1" $ignore 2>/tmp/hades-verity.log)
+  rc=$?
+  if [ $rc = 14 ] && [ "$HADES_DRIVE_SB" = yes ]; then
+    out=$(hades_with_efivars hades-verity open $HADES_DM "$1" $ignore /flash/HADES-SB.CER 2>/tmp/hades-verity.log)
+    rc=$?
+  fi
+  if [ $rc = 0 ]; then
+    if mount -t squashfs -o ro "${out%% *}" "$2" 2>/dev/null; then
+      HADES_SYSTEM_IS=${out##* }
+      return 0
+    fi
+    hades-verity close $HADES_DM 2>/dev/null
+    rc=13
+  fi
+  case $rc in
+    10) HADES_SYSTEM_WHY="it has nothing to be checked with" ;;
+    11) HADES_SYSTEM_WHY="what it is checked with is damaged" ;;
+    12) HADES_SYSTEM_WHY="it is not of the same build as the kernel" ;;
+    13) HADES_SYSTEM_WHY="its content is not the one that was signed" ;;
+    14) HADES_SYSTEM_WHY="it was kept with a key that this computer does not have" ;;
+    *) HADES_SYSTEM_WHY="this start could not check it: $(sed -n 's/^hades-verity: //p' /tmp/hades-verity.log 2>/dev/null | tail -n 1)" ;;
+  esac
+  return $rc
+}
+
+# /sysroot unmounted, and its file let go: 1 when something still holds it (a file written in its place would then have
+# no room, as the blocks of the one of before stay taken)
+hades_system_umount() {
+  umount /sysroot
+  hades-verity close $HADES_DM 2>/dev/null
+}
+
+# The question about a system that this kernel cannot check, by the initramfs alone (hades-ask): $1 what it is about, on
+# lines of its own; $2 once, or always where the answer may be kept. 0: once; 3: always; else no
+hades_ask_here() {
+  clear >/dev/console 2>/dev/null
+  { echo; echo "$1"; } >/dev/console
+  hades-ask $HADES_SYSTEM_ASK "$2"
+}
+
+hades_system_mount() {
+  local rc cut="" keep=always
+  # (a file that is not there, or is no system at all, is the error that it always was)
+  if [ "$(dd if="$1" bs=4 count=1 2>/dev/null)" = hsqs ]; then
+    if hades_system_check "$1" /sysroot; then
+      [ "$HADES_SYSTEM_IS" = build ] || hades_system_say "the system is the one that was allowed always at this computer, checked as it is read"
+      echo "$HADES_SYSTEM_IS" >/dev/.hades_system
+      return 0
+    fi
+    if [ "$HADES_DRIVE_SB" != yes ]; then
+      HADES_SYSTEM_IS="unchecked: $HADES_SYSTEM_WHY"
+      hades_system_say "the system is not checked as it is read: $HADES_SYSTEM_WHY. Without Secure Boot it starts all the same"
+    elif hades_unsealed_always; then
+      HADES_SYSTEM_IS="unsealed: $HADES_SYSTEM_WHY"
+      hades_system_say "the system is not checked as it is read: $HADES_SYSTEM_WHY. It starts, as every start without the seal was chosen at this computer"
+    else
+      [ -f "$HADES_FLASH_JOURNAL" ] && cut="
+An update was cut short, and the system of before could not be put back."
+      # (Live keeps its storage in RAM, and has no key to sign with)
+      [ "$LIVE" = yes ] && keep=once
+      hades_ask_here "LibreELEC Hades cannot check the system on this drive ($IMAGE_SYSTEM): $HADES_SYSTEM_WHY.$cut
+If you changed it, or put another build here, you can start it. If you did not, write the drive again with the
+installer. Nothing of it runs before a yes." $keep
+      rc=$?
+      case $rc in
+        0) HADES_SYSTEM_IS=once ;;
+        3) HADES_SYSTEM_IS=always HADES_SYSTEM_KEEP=yes ;;
+        *) hades_stop "nobody allowed at the computer the start of a system that it cannot check ($IMAGE_SYSTEM: $HADES_SYSTEM_WHY). Start again to be asked again, or write the drive again with the installer" ;;
+      esac
+      hades_system_say "the system cannot be checked ($HADES_SYSTEM_WHY): allowed at the computer, $HADES_SYSTEM_IS"
+    fi
+    echo "$HADES_SYSTEM_IS" >/dev/.hades_system
+  fi
+  mount_part "$1" "/sysroot" "ro,loop"
+}
+
+# A system allowed always (hades_system_mount): once the storage is there, its own tree is added to it, signed with the
+# key of this computer. Where it cannot be, it is said, and the next start asks again.
+hades_system_keep() {
+  local rc=1 why="this computer has no key of its own to sign with"
+  [ "$HADES_SYSTEM_KEEP" = yes ] || return 0
+  if [ "$(hades_sb_slot_state)" = key ] && [ -f /flash/HADES-SB.CER ]; then
+    why="the boot partition could not be written"
+    if mount -o remount,rw /flash; then
+      echo "Keeping that this system starts always..."
+      why=$(hades-verity seal "/flash/$IMAGE_SYSTEM" "$HADES_SB_SLOT" /flash/HADES-SB.CER 2>&1)
+      rc=$?
+      sync
+      mount -o remount,ro /flash
+    fi
+  fi
+  if [ $rc = 0 ]; then
+    hades_system_say "this system starts always from now on: it is checked as it is read, with the key of this computer"
+  else
+    HADES_SYSTEM_IS=once
+    echo "$HADES_SYSTEM_IS" >/dev/.hades_system
+    hades_system_say "that this system starts always could not be kept (${why#hades-verity: }): the next start asks again"
+    echo "It could not be kept that this system starts always (${why#hades-verity: }): the next start asks again."
+  fi
+  return 0
+}
+
 mount_sysroot() {
   if [ "$SYSTEM_TORAM" = "yes" ]; then
     cp "/flash/$IMAGE_SYSTEM" /dev/SYSTEM
-    mount_part "/dev/SYSTEM" "/sysroot" "ro,loop"
+    hades_system_mount /dev/SYSTEM
   else
-    mount_part "/flash/$IMAGE_SYSTEM" "/sysroot" "ro,loop"
+    hades_system_mount "/flash/$IMAGE_SYSTEM"
   fi
 
   if [ -f /flash/post-sysroot.sh ]; then
@@ -531,6 +676,46 @@ hades_roll_strip() { # the kernel, the copy
 # the same Authenticode hash as the copy. 0: $HADES_ROLL_DIR/KERNEL is it; 1: not (no yes, nothing to sign with, or a
 # check that failed: said in the kernel log)
 HADES_ROLL_DIR=/tmp/hades-roll
+
+# The programs of a system, at /sysroot, for that question and that signature: the first that the kernel that runs can
+# check. After a power cut that is the new kernel, and the system on the boot partition is of its build; while an update
+# runs it is the kernel of before, whose system is the copy in the storage. Where it can check neither (a system that was
+# changed), nothing of them runs before a yes at the computer. Without Secure Boot in this start, the one on the boot
+# partition, as it always was. $1: the MD5 of the new SYSTEM, as the journal says it
+hades_roll_system() {
+  local s="/flash/$IMAGE_SYSTEM" good="" old
+  [ -z "$1" ] || [ "$(hades_md5_of "$s")" = "$1" ] && good=yes
+  if [ -n "$good" ] && hades_system_check "$s" /sysroot; then
+    return 0
+  fi
+  if [ -z "$good" ] && [ "$(hades_md5_of "$UPDATE_DIR/$UPDATE_SYSTEM")" = "$1" ]; then
+    # (it can be written again whole: hades_roll_forward)
+    hades_sb_say "going back: the system on the boot partition is not the one that the update wrote"
+    return 1
+  fi
+  if [ "$HADES_DRIVE_SB" = yes ]; then
+    old=$(hades_roll_journal SYSTEM)
+    if [ -n "$old" ] && [ "$(hades_md5_of "$HADES_FLASH_OLD/SYSTEM")" = "$old" ] &&
+       hades_system_check "$HADES_FLASH_OLD/SYSTEM" /sysroot; then
+      hades_sb_say "going back: asked and signed by the system of before, as this kernel cannot check the new one"
+      return 0
+    fi
+  fi
+  if [ -z "$good" ]; then
+    hades_sb_say "going back: the system on the boot partition is not the one that the update wrote"
+    return 1
+  fi
+  if [ "$HADES_DRIVE_SB" = yes ] && ! hades_unsealed_always; then
+    if ! hades_ask_here "An update was cut short. To go back to the system of before, a program of the system on this drive has
+to run, and LibreELEC Hades cannot check that system: $HADES_SYSTEM_WHY.
+Without a yes nothing of it runs, and the new system stays." once; then
+      hades_sb_say "going back: the system on the boot partition cannot be checked ($HADES_SYSTEM_WHY), and running it was not allowed at the computer"
+      return 1
+    fi
+  fi
+  mount -o ro,loop "$s" /sysroot
+}
+
 hades_roll_sign() { # MD5 of the copy, release of before, MD5 of the new SYSTEM
   local sign=/usr/lib/hades-secureboot/hades-sb-sign d=$HADES_ROLL_DIR mine="" m bound="" rc=1 h1 h2 in
   rm -rf $d
@@ -544,11 +729,7 @@ hades_roll_sign() { # MD5 of the copy, release of before, MD5 of the new SYSTEM
     return 1
   fi
   if ! mountpoint -q /sysroot; then
-    if [ -n "$3" ] && [ "$(hades_md5_of "/flash/$IMAGE_SYSTEM")" != "$3" ]; then
-      hades_sb_say "going back: the system on the boot partition is not the one that the update wrote"
-      return 1
-    fi
-    mount -o ro,loop "/flash/$IMAGE_SYSTEM" /sysroot || return 1
+    hades_roll_system "$3" || return 1
     mine=yes
   fi
   if [ -x "/sysroot$sign" ] && [ -x /sysroot/usr/bin/python3 ] && [ -f /sysroot/usr/lib/libreelec/hades-confirm ]; then
@@ -584,7 +765,7 @@ hades_roll_sign() { # MD5 of the copy, release of before, MD5 of the new SYSTEM
   else
     hades_sb_say "going back: the system on the boot partition has nothing to ask or to sign with"
   fi
-  [ -n "$mine" ] && umount /sysroot
+  [ -n "$mine" ] && hades_system_umount
   return $rc
 }
 
@@ -754,8 +935,15 @@ hades_update_flash() {
     return 1
   fi
 
-  # (the system of before runs from SYSTEM: not any more from here on)
-  umount /sysroot
+  # (the system of before runs from SYSTEM: not any more from here on. Where something still holds its file, the boot
+  # partition has no room for the new one: nothing was touched yet, and the system starts again as it was)
+  if ! hades_system_umount; then
+    rm -f "$HADES_FLASH_JOURNAL"
+    sync
+    [ "${disk%%=*}" != "FILE" ] && mount -o remount,ro /flash
+    hades_update_fail other 0 "hades-update: the update was not applied: the system in use could not be let go. It starts again, as it was"
+    return 2
+  fi
 
   if hades_flash_write "$ssrc" "$s" "$new_s" "Updating System    "; then
     if [ -n "$HADES_SB_DIR" ]; then
@@ -3504,7 +3692,7 @@ check_update() {
     # (a kernel on a partition of its own, as some ARM boards have: as LibreELEC does)
     update_partition "Kernel    " "${UPDATE_KERNEL}"     "/${IMAGE_KERNEL}"
     update_partition "Kernel md5" "${UPDATE_KERNEL}.md5" "/${IMAGE_KERNEL}.md5"
-    umount /sysroot
+    hades_system_umount
     update_file "System    " "${UPDATE_SYSTEM}"     "/flash/${IMAGE_SYSTEM}"
     update_file "System md5" "${UPDATE_SYSTEM}.md5" "/flash/${IMAGE_SYSTEM}.md5"
   else
@@ -4814,13 +5002,19 @@ hades_line_check() {
 # (hades_confirm shell, or rescue at an error; asked once in a start). Before the system image is mounted nothing can
 # ask: no console then.
 HADES_SHELL_OK=""
+
+# Whether a person chose, at the computer, that every start goes without the seal (/flash/hades-unsealed)
+hades_unsealed_always() {
+  [ -f /flash/hades-unsealed ] || [ -f /sysroot/flash/hades-unsealed ]
+}
+
 hades_shell_allowed() {
   local rc
   case "$HADES_SHELL_OK" in
     yes) return 0 ;;
     no) return 1 ;;
   esac
-  if [ -f /flash/hades-unsealed ] || [ -f /sysroot/flash/hades-unsealed ]; then
+  if hades_unsealed_always; then
     HADES_SHELL_OK=yes
     return 0
   fi
@@ -5826,6 +6020,7 @@ for BOOT_STEP in \
     load_splash \
     mount_sysroot \
     mount_storage \
+    hades_system_keep \
     hades_first_start \
     hades_hard_reset \
     hades_diag_early_log \

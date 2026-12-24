@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+# What the init of a test runs just before its boot sequence (uml_pc.py puts it there): the firmware and the person of
+# the case, a power cut at one of the commands that change the disk, and no waits. /lab.conf says the case:
+#   LAB_SB=yes         the kernel was started with Secure Boot (its word in /sys/kernel/security/hades/seal)
+#   LAB_PRESS=<mode>   who is at the computer (lab_press.c); nobody without it
+#   LAB_CUT=<n>        the power goes at the command n; LAB_CUT_HOW: before (nothing of it is done), half (a file half
+#                      written), and with "sync" also all that was written before is on the disk
+#   LAB_UPDATE=yes     the update in the folder was already proven one of the update channel, and the settings copied
+. /lab.conf
+mount -t tmpfs tmpfs /sys/kernel/security
+mkdir /sys/kernel/security/hades
+echo "secureboot=${LAB_SB:-no}" >/sys/kernel/security/hades/seal
+: >/sys/kernel/security/lockdown
+[ -d /lab-efivars ] && cp -r /lab-efivars /hades-efivars
+HADES_SYSTEM_ASK=${LAB_ASK:-3} HADES_DRIVE_ASK=${LAB_ASK:-3}
+: >/dev/.lab-ask
+hades-ask() {
+  : >/dev/.lab-ask
+  echo "LAB ASKS ($2)" >/dev/console
+  { /usr/bin/busybox usleep 500000; echo "LAB CTRL-ALT-DEL $(cat /proc/sys/kernel/ctrl-alt-del)" >/dev/console; } &
+  /usr/bin/hades-ask "$1" "$2" /dev/.lab-ask /dev/input /sys/class/input /proc
+  LAB_RC=$?
+  cat /dev/.lab-ask >/dev/console
+  echo "LAB ANSWER $LAB_RC" >/dev/console
+  return $LAB_RC
+}
+case "$LAB_PRESS" in
+  "") ;;
+  once | always | wrong) lab_press $LAB_PRESS /dev/.lab-ask & ;;
+  *) lab_press $LAB_PRESS & ;;
+esac
+usleep() { /usr/bin/busybox usleep 20000; }
+clear() { :; }
+lab_reboot() {
+  echo "LAB REBOOT" >/dev/console
+  /usr/bin/busybox sync
+  /usr/bin/busybox poweroff -f
+  /usr/bin/busybox sleep 60
+}
+# the power goes: the computer that runs this kills it at that line
+lab_gone() {
+  [ "${LAB_CUT_HOW#*sync}" = "$LAB_CUT_HOW" ] || /usr/bin/busybox sync
+  echo "LAB CUT $LAB_CUT: $*" >/dev/console
+  while :; do /usr/bin/busybox sleep 60; done
+}
+# (counted in a file: many of them run in a subshell)
+echo 0 >/dev/.lab-step
+lab_step() {
+  local n
+  case "$*" in
+    sync* | *flash* | *storage* | *sysroot* | hades-verity*) ;;
+    *) return 0 ;;
+  esac
+  read -r n </dev/.lab-step
+  n=$((n + 1))
+  echo $n >/dev/.lab-step
+  [ -z "$LAB_STEPS" ] || echo "LAB STEP $n: $*" >/dev/console
+  [ "$n" = "$LAB_CUT" ] || return 0
+  case "$LAB_CUT_HOW" in
+    half*)
+      # a file that is written, or copied: half of it
+      local a b
+      case "$1" in
+        dd) a=$(echo "$*" | sed -n 's/.* if=\([^ ]*\).*/\1/p'); b=$(echo "$*" | sed -n 's/.* of=\([^ ]*\).*/\1/p') ;;
+        cp) for b; do :; done; a=$2; [ $# = 3 ] && [ -f "$2" ] || a="" ;;
+      esac
+      if [ -n "$a" ] && [ -f "$a" ] && [ ! -d "$b" ]; then
+        /usr/bin/busybox dd if="$a" of="$b" bs=4096 count=$(( $(stat -t "$a" | awk '{print $2}') / 8192 + 1 )) 2>/dev/null
+        /usr/bin/busybox sync
+      fi
+      ;;
+  esac
+  lab_gone "$*"
+}
+cp() { lab_step cp "$@"; /usr/bin/busybox cp "$@"; }
+mv() { lab_step mv "$@"; /usr/bin/busybox mv "$@"; }
+rm() { lab_step rm "$@"; /usr/bin/busybox rm "$@"; }
+dd() { lab_step dd "$@"; /usr/bin/busybox dd "$@"; }
+sync() { lab_step sync "$@"; /usr/bin/busybox sync "$@"; }
+mkdir() { lab_step mkdir "$@"; /usr/bin/busybox mkdir "$@"; }
+mount() { case "$*" in *remount*) lab_step mount "$@" ;; esac; /usr/bin/busybox mount "$@"; }
+umount() { case "$*" in *sysroot | *flash) lab_step umount "$@" ;; esac; /usr/bin/busybox umount "$@"; }
+hades-verity() { case "$1" in seal | put | drop) lab_step hades-verity "$@" ;; esac; /usr/bin/hades-verity "$@"; }
+if [ "$LAB_UPDATE" = yes ]; then
+  hades_update_gate() { return 0; }
+  hades_sb_proof() { return 0; }
+  hades_update_incoming() { return 0; }
+  hades_update_backup() { return 0; }
+fi
+# (the start in which hades-sb-renew puts a new key and certificate in their places, without its EFI variables)
+if [ -f /lab.renew ]; then
+  hades_sb_renew() {
+    local cer
+    hades_decisions_read
+    cer=$(md5sum </sysroot/flash/HADES-SB.CER)
+    mount -o remount,rw /sysroot/flash
+    cp /lab.new.cer /sysroot/flash/HADES-SB.CER
+    cp /lab.new.slot /sysroot$HADES_SB_SLOT
+    mount -o remount,ro /sysroot/flash
+    [ "$(md5sum </sysroot/flash/HADES-SB.CER 2>/dev/null)" = "$cer" ] || hades_decisions_again
+  }
+fi

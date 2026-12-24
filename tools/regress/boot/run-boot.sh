@@ -274,6 +274,17 @@
 #   grubpatches  two changes of GRUB, compiled for this computer with stand-ins for the firmware (grub_patches_test.py):
 #                the output that the boot menu is drawn on (grub-9028), on lists of outputs, and the picture that the
 #                selected entry has of its own (grub-9029); each of its 9 mutations must fail
+#   systemstart  (3.0) what a start does with a system that it can check and with one that it cannot
+#                (system_start_test.py): the init of the
+#                tree, whole, in User-Mode Linux (a kernel that runs as a program of the host: no virtual machine and no
+#                right of root), with the programs of the system tree of the build folder, on a boot partition and a
+#                storage in files, with two releases that are two builds with a key each; who is at the computer is an
+#                input device of that kernel; each of its 16 mutations (of the init, of hades-verity and of hades-ask)
+#                must fail a check
+#   systemcut    (3.0) the power cut at every step of an update between releases that check their system, and from and
+#                to 2.0.1, with Secure Boot and without it, in the same lab (system_cut_test.py): after each cut a
+#                release starts by itself, with KERNEL and SYSTEM of one release and nothing left behind; each of its 3
+#                mutations must fail. It takes about an hour with REGRESS_JOBS=6
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -285,7 +296,7 @@
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
-#                                                              powercut bootnext bootallow systemsmenu grubpatches
+#                                                              powercut bootnext bootallow systemsmenu grubpatches systemstart systemcut
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -296,6 +307,12 @@ LT=$RG_W/le
 busybox_of_image() {
   : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"
   ls "$REGRESS_LE_BUILD"/install_pkg/busybox-*/usr/bin/busybox 2> /dev/null | sort | tail -n 1
+}
+
+# hades-verity of the tree $1, for this machine, into $2: its sums and its decisions run without the kernel of the image
+HADES_VERITY=packages/sysutils/hades-verity/src/hades-verity.c
+verity_here() {
+  rg_log $RG_W/logs/hades-verity.build.log gcc -O1 -Wall -Werror -o "$2" "$1/$HADES_VERITY"
 }
 
 # the menus that scripts/mkimage writes for the Generic image: the variables of the boot entries (from
@@ -1553,7 +1570,7 @@ stage_sbroll() {
   rg_log "$L" bash "$HERE/sb_roll_test.sh" "$bb" "$T/$I" "$T/$S" "$pe" "$RG_W/sb-roll"
   v=$(rg_pass "$L" '^sb-roll: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item sb-roll "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 20); do
+  for m in $(seq 1 25); do
     if grep -a -q "^mutation M$m caught" "$L"; then rg_item sb-roll.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
     else rg_item sb-roll.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1657,5 +1674,67 @@ stage_grubpatches() {
   rg_rm "$T"
 }
 
+# (3.0) the two kernels for User-Mode Linux that systemstart and systemcut run the init in, of the archive of the
+# kernel of Generic (uml_kernels.sh); made once for the two stages: their folder, or, with status 1, why not
+uml_of_recipe() {
+  local ver sha name tb U=$RG_W/uml
+  read -r ver sha name < <(python3 -I "$HERE/../linux/dcn_packets.py" recipe "$1/packages/linux/package.mk")
+  [ ${#sha} = 64 ] && [ -n "$name" ] || { echo "no version or hash of linux at $REGRESS_LE_REF"; return 1; }
+  tb=$(rg_source linux "$name") || { echo "no $name in REGRESS_SOURCES"; return 1; }
+  [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
+  sha="$sha $(sha256sum < "$HERE/uml_kernels.sh" | cut -c1-64)"
+  if [ "$(cat "$U.made" 2> /dev/null)" != "$sha" ] || [ ! -x "$U/linux-b" ]; then
+    rm -f "$U.made"
+    JOBS=${REGRESS_JOBS:-6} rg_log $RG_W/logs/uml-kernels.log bash "$HERE/uml_kernels.sh" "$tb" "$REGRESS_LE_BUILD/toolchain" "$U" ||
+      { echo "the kernels for User-Mode Linux were not built: $(tail -n 2 $RG_W/logs/uml-kernels.log | head -n 1)"; return 1; }
+    echo "$sha" > "$U.made"
+  fi
+  echo "$U"
+}
+LAB_TREE="packages/linux/package.mk packages/sysutils/busybox/scripts packages/sysutils/hades-verity
+  packages/sysutils/hades-secureboot/scripts projects/Generic/filesystem/usr/lib/libreelec/hades-confirm scripts/system-verity"
+
+# (3.0) what a start does with a system that it can check, and with one that it cannot (system_start_test.py)
+stage_systemstart() {
+  local L v m U T=$RG_W/le-systemstart
+  rg_le_tree "$T" $LAB_TREE
+  if [ ! -d "${REGRESS_LE_BUILD:-}/image/system/usr" ] || ! U=$(uml_of_recipe "$T"); then
+    rg_item system-start FAILED "${U:-no system tree of an image in REGRESS_LE_BUILD}"; return 1
+  fi
+  L=$RG_W/logs/system-start.log
+  rg_log "$L" python3 -I -B "$HERE/system_start_test.py" "$T" "$REGRESS_LE_BUILD" "$U" "$RG_W/system-start"
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
+  rg_item system-start "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' $L) ok)"
+  for m in $(sed -n "s/^    ('\([IVA][0-9]*\)', .*/\1/p" "$HERE/system_start_test.py"); do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item system-start.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item system-start.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/system-start" "$T"
+}
+
+# (3.0) the power cut at every step of an update, from and to 2.0.1 too, until a release starts (system_cut_test.py)
+stage_systemcut() {
+  local L v m U T=$RG_W/le-systemcut O=$RG_W/systemcut-old old=v2.0.1
+  if ! git -C "$REGRESS_LE_GIT" rev-parse --verify -q "$old^{commit}" > /dev/null; then
+    rg_item system-cut FAILED "no ref $old in REGRESS_LE_GIT"; return 1
+  fi
+  rg_le_tree "$T" $LAB_TREE
+  if [ ! -d "${REGRESS_LE_BUILD:-}/image/system/usr" ] || ! U=$(uml_of_recipe "$T"); then
+    rg_item system-cut FAILED "${U:-no system tree of an image in REGRESS_LE_BUILD}"; return 1
+  fi
+  rg_fresh "$O"
+  git -C "$REGRESS_LE_GIT" show $old:packages/sysutils/busybox/scripts/init > "$O/init"
+  git -C "$REGRESS_LE_GIT" show $old:projects/Generic/filesystem/usr/lib/libreelec/hades-confirm > "$O/hades-confirm"
+  L=$RG_W/logs/system-cut.log
+  rg_log "$L" python3 -I -B "$HERE/system_cut_test.py" "$T" "$REGRESS_LE_BUILD" "$U" "$RG_W/system-cut" "$O"
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
+  rg_item system-cut "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' $L) of 6 cases)"
+  for m in C1 C2 C3; do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item system-cut.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item system-cut.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/system-cut" "$T" "$O"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches systemstart systemcut" "$@"

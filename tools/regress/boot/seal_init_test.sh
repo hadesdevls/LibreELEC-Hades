@@ -80,7 +80,7 @@ mkdir -p "$W/bin" || exit 1
 for a in $("$BB" --list); do ln -s "$BB" "$W/bin/$a"; done
 R=$W/root
 FN=$W/functions.sh
-FNS="hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
+FNS="hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_unsealed_always hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
 
 # the functions of the init $1 into $FN, their absolute paths under $R; 1 when one is missing or a path is left
 extract() {
