@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 12 Dec 2026 23:33:29 +0000
+Subject: [PATCH] [GUI] Defer path updates that arrive during a listing
+
+The file browser and the media windows list a directory in a job and
+wait for it in the busy dialog, which handles GUI messages after 100 ms.
+A path update for the directory still shown then started a second
+listing on the same CVirtualDirectory. Both listings use its directory
+object, and the second one releases it when it ends while the first
+still uses it, so CDirectory::GetDirectory() can use a freed or null
+IDirectory.
+
+Defer every path update while a listing runs, as the listing may be for
+that path, and queue them again when it ends, so they are handled
+against the directory shown then. The zeroconf:// updates of the
+zeroconf browsers can already trigger this. The smb:// updates of a
+later commit make it likely when a server is opened right after smb://
+was listed.
+
+A sources or media change still lists the root while a listing waits.
+A root listing doesn't use the directory object, so only the outermost
+listing releases it and ends the deferral. Before, such a root refresh
+in a media window released the object the running listing still used.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 0f169b93aea73f7e1777cc258a20c836b32b15f7)
+
+Hades: the same change around this tree's GetDirectoryKeepingGuiAlive().
+Its listing of a server's path has a directory object of its own; the one
+of any other path (zeroconf://, an add-on) shares m_rootDir as in the
+original.
+---
+ xbmc/dialogs/GUIDialogFileBrowser.cpp | 37 ++++++++++++++++++++++++--
+ xbmc/dialogs/GUIDialogFileBrowser.h   |  4 +++
+ xbmc/windows/GUIMediaWindow.cpp       | 38 ++++++++++++++++++++++++---
+ xbmc/windows/GUIMediaWindow.h         |  6 +++++
+ 4 files changed, 80 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogFileBrowser.cpp b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+index 2a737541aef6e90ef56660f65acd55efc176ccfe..72d08dcbb33ab7049dc77ce1c041d6749f6edc9f 100644
+--- a/xbmc/dialogs/GUIDialogFileBrowser.cpp
++++ b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+@@ -45,8 +45,10 @@
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <memory>
++#include <utility>
+ 
+ using namespace KODI::MESSAGING;
+ using namespace XFILE;
+@@ -366,8 +368,19 @@ bool CGUIDialogFileBrowser::OnMessage(CGUIMessage& message)
+       {
+         if (IsActive())
+         {
+-          if((message.GetStringParam() == m_Directory->GetPath()) ||
+-             (m_Directory->IsMultiPath() && XFILE::CMultiPathDirectory::HasPath(m_Directory->GetPath(), message.GetStringParam())))
++          if (m_listing)
++          {
++            // For any path, as the running listing may be for it. Updating now would start a
++            // second listing on m_rootDir, which would release the directory the running one
++            // still uses.
++            if (std::ranges::find(m_deferredPathUpdates, message.GetStringParam()) ==
++                m_deferredPathUpdates.end())
++              m_deferredPathUpdates.emplace_back(message.GetStringParam());
++          }
++          else if ((message.GetStringParam() == m_Directory->GetPath()) ||
++                   (m_Directory->IsMultiPath() &&
++                    XFILE::CMultiPathDirectory::HasPath(m_Directory->GetPath(),
++                                                        message.GetStringParam())))
+           {
+             int iItem = m_viewControl.GetSelectedItem();
+             Update(m_Directory->GetPath());
+@@ -421,9 +434,18 @@ void CGUIDialogFileBrowser::Update(const std::string &strDirectory)
+     CFileItemList items;
+     std::string strParentPath;
+ 
++    // A sources or media change lists the root while this listing waits, which doesn't use the
++    // directory implementation: only the outermost listing ends the deferral
++    const bool nested = m_listing;
++    m_listing = true;
+     // Hades: for a server, a cancel (Back) does not wait for the listing to end
+     const CVirtualDirectory::ListingResult listed =
+         m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, m_useFileDirectories, false);
++    if (!nested)
++    {
++      m_listing = false;
++      ResendDeferredPathUpdates();
++    }
+     if (listed == CVirtualDirectory::ListingResult::CANCELLED)
+     {
+       // cancelled
+@@ -548,6 +570,17 @@ void CGUIDialogFileBrowser::Update(const std::string &strDirectory)
+     m_thumbLoader.Load(*m_vecItems);
+ }
+ 
++void CGUIDialogFileBrowser::ResendDeferredPathUpdates()
++{
++  // Queued, so they are handled after the listing is shown, against the directory shown then
++  for (const auto& path : std::exchange(m_deferredPathUpdates, {}))
++  {
++    CGUIMessage message(GUI_MSG_NOTIFY_ALL, GetID(), 0, GUI_MSG_UPDATE_PATH);
++    message.SetStringParam(path);
++    CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(message, GetID());
++  }
++}
++
+ void CGUIDialogFileBrowser::FrameMove()
+ {
+   int item = m_viewControl.GetSelectedItem();
+diff --git a/xbmc/dialogs/GUIDialogFileBrowser.h b/xbmc/dialogs/GUIDialogFileBrowser.h
+index ec3924bc956bed508f637dfea131e27b03cc79ac..6f35aaf1fe58fd0e09d12a8723d93586664e0add 100644
+--- a/xbmc/dialogs/GUIDialogFileBrowser.h
++++ b/xbmc/dialogs/GUIDialogFileBrowser.h
+@@ -82,6 +82,7 @@ protected:
+   void OnSort();
+   void ClearFileItems();
+   void Update(const std::string &strDirectory);
++  void ResendDeferredPathUpdates();
+   bool HaveDiscOrConnection(SourceType iDriveType);
+   bool OnPopupMenu(int iItem);
+   void OnAddNetworkLocation();
+@@ -107,6 +108,9 @@ protected:
+   bool m_singleList;              // if true, we have no shares or anything
+   bool m_multipleSelection;
+   std::vector<std::string> m_markedPath;
++  // A listing waits in the busy dialog, which handles GUI messages meanwhile
++  bool m_listing{false};
++  std::vector<std::string> m_deferredPathUpdates;
+ 
+   CPictureThumbLoader m_thumbLoader;
+   CGUIViewControl m_viewControl;
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index 3fe58140d7702b35e5eec525b3967e0caca0cc52..8f2a80c954b3475d36e852000581ebfa9a117132 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -72,6 +72,7 @@
+ #include "utils/log.h"
+ #include "view/GUIViewState.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #define CONTROL_BTNVIEWASICONS       2
+@@ -639,8 +640,19 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
+       {
+         if (IsActive())
+         {
+-          if((message.GetStringParam() == m_vecItems->GetPath()) ||
+-             (m_vecItems->IsMultiPath() && XFILE::CMultiPathDirectory::HasPath(m_vecItems->GetPath(), message.GetStringParam())))
++          if (m_listing)
++          {
++            // For any path, as the running listing may be for it. Refreshing now would start a
++            // second listing on m_rootDir, which would release the directory the running one
++            // still uses.
++            if (std::ranges::find(m_deferredPathUpdates, message.GetStringParam()) ==
++                m_deferredPathUpdates.end())
++              m_deferredPathUpdates.emplace_back(message.GetStringParam());
++          }
++          else if ((message.GetStringParam() == m_vecItems->GetPath()) ||
++                   (m_vecItems->IsMultiPath() &&
++                    XFILE::CMultiPathDirectory::HasPath(m_vecItems->GetPath(),
++                                                        message.GetStringParam())))
+             Refresh();
+         }
+       }
+@@ -2536,6 +2548,10 @@ bool CGUIMediaWindow::GetDirectoryItems(CURL &url, CFileItemList &items, bool us
+   if (m_backgroundLoad && !url.IsProtocol("playlistmusic") && !url.IsProtocol("playlistvideo"))
+   {
+     bool ret = true;
++    // A sources or media change lists the root while this listing waits, which doesn't use the
++    // directory implementation: only the outermost listing releases it and ends the deferral
++    const bool nested = m_listing;
++    m_listing = true;
+     // Hades: for a server, a cancel (Back) does not wait for the listing to end
+     using ListingResult = XFILE::CVirtualDirectory::ListingResult;
+     const ListingResult listed = m_rootDir.GetDirectoryKeepingGuiAlive(url, items, useDir, true);
+@@ -2560,7 +2576,12 @@ bool CGUIMediaWindow::GetDirectoryItems(CURL &url, CFileItemList &items, bool us
+       }
+     }
+ 
+-    m_rootDir.ReleaseDirImpl();
++    if (!nested)
++    {
++      m_rootDir.ReleaseDirImpl();
++      m_listing = false;
++      ResendDeferredPathUpdates();
++    }
+     return ret;
+   }
+   else
+@@ -2569,6 +2590,17 @@ bool CGUIMediaWindow::GetDirectoryItems(CURL &url, CFileItemList &items, bool us
+   }
+ }
+ 
++void CGUIMediaWindow::ResendDeferredPathUpdates()
++{
++  // Queued, so they are handled after the listing is shown, against the directory shown then
++  for (const auto& path : std::exchange(m_deferredPathUpdates, {}))
++  {
++    CGUIMessage message(GUI_MSG_NOTIFY_ALL, GetID(), 0, GUI_MSG_UPDATE_PATH);
++    message.SetStringParam(path);
++    CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(message, GetID());
++  }
++}
++
+ void CGUIMediaWindow::RemoveDiscCache(const std::string& directory) const
+ {
+   CFileItemList items;
+diff --git a/xbmc/windows/GUIMediaWindow.h b/xbmc/windows/GUIMediaWindow.h
+index 390085414c01fe8058a4a05ad864a1a7ebbf689d..19e317fa09eea6c788db851fa4b29ff8a24b378f 100644
+--- a/xbmc/windows/GUIMediaWindow.h
++++ b/xbmc/windows/GUIMediaWindow.h
+@@ -17,6 +17,8 @@
+ 
+ #include <atomic>
+ #include <memory>
++#include <string>
++#include <vector>
+ 
+ class CFileItemList;
+ class CGUIViewState;
+@@ -161,6 +163,7 @@ protected:
+   void OnRenameItem(int iItem);
+   bool WaitForNetwork() const;
+   bool GetDirectoryItems(CURL& url, CFileItemList& items, bool useDir);
++  void ResendDeferredPathUpdates();
+ 
+   /*! \brief Translate the folder to start in from the given quick path
+    \param url the folder the user wants
+@@ -237,4 +240,7 @@ protected:
+   bool m_backgroundLoad = false;
+   // the last listing was cancelled (Back): nothing more is asked of its server
+   bool m_listingCancelled = false;
++  // A listing waits in the busy dialog, which handles GUI messages meanwhile
++  bool m_listing = false;
++  std::vector<std::string> m_deferredPathUpdates;
+ };
