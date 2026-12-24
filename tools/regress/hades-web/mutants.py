@@ -42,6 +42,7 @@ MUTANTS = {
     'copy-heard': ('guards', H + 'WebSettings.cpp', '  copy->SetCallback(nullptr);\n', '', '^FAIL: settings: only a copy'),
     'setting-itself': ('guards', H + 'WebSettings.cpp', '  const auto copy = CopyOf(*setting);', '  const auto copy = setting->Clone("");',
                        '^FAIL: settings: only a copy'),
+    'timer-stopping': ('guards', H + 'WebFilm.cpp', 'g_tick->Stop(true)', 'g_tick->Stop(false)', '^FAIL: timers: '),
     'guest-forever': ('core', H + 'Phones.cpp', '(guest ? GUEST_LASTS : UNUSED_LASTS)', 'UNUSED_LASTS', '^FAIL: end: a guest'),
     'mid-film': ('core', H + 'Phones.cpp', 'watching >= CLOCK_IS_SET && watching <= now ? watching : now', 'now',
                  '^FAIL: end: .*in the middle of a film'),

@@ -79,5 +79,11 @@ for name in sorted(os.listdir(f'{ROOT}/xbmc/network/hadesweb')):
 check(list(clones) == [('WebSettings.cpp', 'CopyOf')] and 'copy->SetCallback(nullptr);' in next(iter(clones.values())),
       f'settings: only a copy that tells nobody is asked what it could be ({list(clones)})')
 
+# A timer of Kodi that was told to stop without waiting still runs for a moment, and Start() does nothing with one that
+# runs: what a phone changed was not saved, and the PC did not go to sleep
+early = [name for name in sorted(os.listdir(f'{ROOT}/xbmc/network/hadesweb')) if name.endswith(('.cpp', '.h')) and
+         re.search(r'->Stop\(\s*false\s*\)', open(f'{ROOT}/xbmc/network/hadesweb/{name}', encoding='utf-8').read())]
+check(not early, f'timers: each one has stopped before it is started again ({early})')
+
 print(f'{"FAILED" if failed else "PASSED"}: {failed} failed of {total} checks')
 sys.exit(failed != 0)
