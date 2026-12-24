@@ -11,13 +11,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import physics
-from bench import Checks, Program, Screen
+from bench import CODES, Checks, Program, Screen
 from fake_meters import METERS, Faulty, I1d3, Meter, config
 
 path = sys.argv[1]
 many = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 check = Checks()
-WORDS = 'none busy wrong locked gone silent black light position bright misread impossible unsupported file internal'.split()
+WORDS = 'none busy wrong codes locked gone silent black light position bright misread impossible unsupported file internal'.split()
 READ = {'i1d3': (0x01, 0x02), 'i1d3-b': (0x04,), 'spyderx': (0xd2,), 'spyderx2': (0xf2,), 'spyder2024': (0xfa,),
         'colorhug': (0x23,), 'colorhug2': (0x23,)}
 
@@ -89,7 +89,44 @@ check('no meter', opened(None) == ('error none', (0, '')))
 meter, _ = make('i1d3')
 meter.busy = True
 check('one that another program has', opened(meter) == ('error busy', (0, '')))
-check('one that no key opens', opened(METERS['i1d3'](Screen(physics.Display()), key=-1))[0] == 'error locked')
+
+# ---- one that asks for a code
+def asks(codes, key=5, kind=1):
+    """what is answered to the codes, and then to open; how many of them were tried, and what was answered to the meter"""
+    meter = METERS['i1d3'](Screen(physics.Display()), key=key, kind=kind)
+    p = Program(path, meter)
+    first = p.codes(codes) if codes is not None else None
+    return first, p.ask('open'), meter.tries, p.close()
+
+
+check('one that asks for a code, and there are none', asks(None) == (None, 'error codes', 0, (0, '')), asks(None))
+check('one that no code opens', asks(CODES, -1) == ('ok', 'error locked', 6, (0, '')), asks(CODES, -1))
+check('one that does not ask is opened with codes too', asks(CODES, 0)[1:3] == (asks(None, 0)[1], 0), asks(CODES, 0))
+for line, said in {'disppro nec_ssp': 'model=i1d3 black=no ambient=1 lights=1 version=v1.03 name=NEC SpectraSensor Pro',
+                   'munkdisp unk': 'model=colormunki black=no ambient=1 lights=1 version=v1.03 name=ColorMunki Display'}.items():
+    one = asks(line.encode() + b' 00000001 ffffffff\n', 1, 2 if 'munk' in line else 1)
+    check('what opens with a code of "%s" is that' % line, one[1] == 'ok ' + said, one)
+answers = []
+for codes in (CODES, CODES.replace(b'10101010', b'10101011')):
+    meter = METERS['i1d3'](Screen(physics.Display()), key=1)
+    p = Program(path, meter)
+    p.codes(codes), p.ask('open'), p.close()
+    answers.append(meter.answers[0])
+check('what is answered to it is of the code', answers[0] != answers[1])
+ONE = b'disppro unk 01020304 05060708\n'
+for what, codes in {
+        'nothing but an end': b'\n', 'without its end': ONE[:-1], 'without a half': b'disppro unk 01020304\n',
+        'with more than a line has': b'disppro unk 01020304 05060708 \n', 'a half of nothing': b'disppro unk 00000000 05060708\n',
+        'a short half': b'disppro unk 1020304 05060708\n', 'a long half': b'disppro unk 010203040 05060708\n',
+        'in capitals': b'disppro unk 0102030A 05060708\n', 'with a sign': b'disppro unk -1020304 05060708\n',
+        'of a kind that there is not': b'other unk 01020304 05060708\n', 'of a kind that is only a maker': b'nec_ssp unk 01020304 05060708\n',
+        'a maker that there is not': b'disppro other 01020304 05060708\n', 'a long word': b'd' * 200 + b' unk 01020304 05060708\n',
+        'two spaces': b'disppro  unk 01020304 05060708\n', 'too many': ONE * 21, 'one that is not after others': ONE * 3 + b'x',
+        'with a zero in it': ONE + b'\0' + ONE, 'the row of the driver': b'{ "i1Display3 ", { 0x1, 0x2 }, i1d3_disppro, i1d3_unk },\n',
+        'as a file of Windows': ONE[:-1] + b'\r\n'}.items():
+    answer = asks(codes)
+    check('no codes, %s: refused' % what, answer == ('error codes', 'error codes', 0, (0, '')), answer)
+check('as many as there is room for', asks(ONE * 20, 20)[1].startswith('ok ') and asks(ONE * 20, -1)[2] == 20)
 
 # ---- a device that says that it is a meter
 _, screen = make('i1d3')
@@ -217,6 +254,11 @@ for what, lines in {
     'a file larger than there may be': [b'open\n', b'correction 1048577\n'],
     'a file of less than nothing': [b'open\n', b'correction -1\n'],
     'a file without a size': [b'open\n', b'correction \n'],
+    'more codes than there may be': [b'codes 1025\n'],
+    'codes of no size': [b'codes 0\n'],
+    'codes of a size that is no number': [b'codes 1x\n'],
+    'codes again': [b'codes 30\n' + ONE, b'codes 30\n'],
+    'codes once it is open': [b'open\n', b'codes 30\n'],
 }.items():
     meter, screen = make('i1d3-b')
     p = Program(path, meter)

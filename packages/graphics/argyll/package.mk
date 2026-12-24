@@ -9,6 +9,10 @@
 #
 # Debian's copy of the source, without the firmware and the libraries that the original brings (its address has a date
 # in it: it does not change).
+#
+# The codes that the i1Display meters ask for are in no image and in no archive that Hades gives: without_codes.py takes
+# them out before anything reads them, and makes the copy of the archive that goes with the sources of a release, always
+# the same bytes. With that copy in place of the original, under the same name, the source and the program are the same.
 
 PKG_NAME="argyll"
 PKG_VERSION="3.5.0"
@@ -20,3 +24,8 @@ PKG_SOURCE_NAME="${PKG_NAME}-${PKG_VERSION}.tar.xz"
 PKG_SOURCE_DIR="Argyll_V${PKG_VERSION}"
 PKG_LONGDESC="ArgyllCMS, the colour management system: the drivers of colour meters for hades-meter"
 PKG_TOOLCHAIN="manual"
+
+post_unpack() {
+  python3 -I -B ${PKG_DIR}/without_codes.py --tree ${PKG_BUILD} ${SOURCES}/${PKG_NAME}/${PKG_SOURCE_NAME} ${PKG_SHA256} ||
+    die "${PKG_NAME}: its source is not as it was read (without_codes.py)"
+}

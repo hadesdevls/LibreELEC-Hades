@@ -38,12 +38,15 @@ WORDS = {
 
 for name, make in METERS.items():
     screen = Screen(physics.Display('oled', peak=120.0))
-    p = Program(path, make(screen))
+    meter = make(screen)
+    p = Program(path, meter)
+    if name not in OPEN:
+        check('%s: takes the codes' % name, p.codes() == 'ok')
     opened = p.ask('open')
     if name in OPEN:
         check('%s: says who it is' % name, p.greeting == 'hades-meter 1' and opened == OPEN[name], (p.greeting, opened))
     else:
-        check('%s: is opened with a key' % name, opened.startswith('ok model=i1d3 '), opened)
+        check('%s: is opened with the fifth' % name, opened.startswith('ok model=i1d3 ') and meter.tries == 5, opened)
     kinds, chosen = p.types()
     words = [k[1] for k in kinds]
     want = WORDS.get(name, WORDS['i1d3'])

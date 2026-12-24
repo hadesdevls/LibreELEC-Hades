@@ -48,10 +48,10 @@ prepare() {
   ver=$(rg_pkgvar packages/graphics/argyll PKG_VERSION)
   sha=$(rg_pkgvar packages/graphics/argyll PKG_SHA256)
   tb=$(rg_source argyll "argyll-$ver.tar.xz") || { echo "no argyll-$ver.tar.xz in REGRESS_SOURCES"; return 1; }
-  [ -n "$sha" ] && [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$sha" ] || { echo "$tb is not the one of the recipe"; return 1; }
   mv "$RG_W/le/$PACKAGE" "$T/package"
   mkdir "$T/argyll"
-  tar -xJf "$tb" -C "$T/argyll" --strip-components=1 --wildcards '*/spectro/*.[ch]' '*/xicc/*.[ch]' '*/cgats/*.[ch]' '*/numlib/*.[ch]' || return 1
+  tar -xJf "$tb" -C "$T/argyll" --strip-components=1 --wildcards '*/spectro/*.[ch]' '*/xicc/*.[ch]' '*/cgats/*.[ch]' '*/numlib/*.[ch]' '*/doc/Environment.html' &&
+    python3 -I "$RG_W/le/packages/graphics/argyll/without_codes.py" --tree "$T/argyll" "$tb" "$sha" || return 1
   if [ -n "${REGRESS_KODI_GIT:-}" ]; then
     local k
     k=$(rg_kodi) || return 1

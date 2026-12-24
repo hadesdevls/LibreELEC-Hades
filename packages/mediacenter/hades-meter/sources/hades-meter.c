@@ -12,6 +12,9 @@
  * With the player, in lines of text; one is answered before the next is read. The answer to anything that could not be
  * done is "error WORD", with a word of ERRORS below.
  *   (first)                 hades-meter 1
+ *   codes BYTES             ok                       (before open, at most once: the codes that an i1Display asks for, which
+ *                                                     this program does not have, in lines "KIND KIND WORD WORD" as
+ *                                                     read_codes() says; "error codes" if they are not)
  *   open                    ok model=WORD black=no|may|must ambient=0|1 lights=0|1 version=TEXT name=TEXT
  *   types                   type NUMBER WORD NAME    (one for each kind of display that it can be told)
  *                           ok NUMBER                (the one that is chosen)
@@ -63,7 +66,8 @@ static const struct
     {"none", "no meter is plugged in"},
     {"busy", "another program has it"},
     {"wrong", "it says that it is a meter that it is not, or does not make sense"},
-    {"locked", "it only works for the program that it was sold with"},
+    {"codes", "it asks for a code, and there are none; or what was given are no codes"},
+    {"locked", "none of the codes that were given opens it: it only works for the program that it was sold with"},
     {"gone", "it was unplugged"},
     {"silent", "it does not answer"},
     {"black", "it has to be covered first (black)"},
@@ -100,6 +104,8 @@ static struct
   int light; /* -1: the driver's */
 } g_types[32];
 static int g_typeCount;
+
+static int g_codes; /* how many were given */
 
 /* ------------------------------------------------------------------------------------------------------- the connection */
 
@@ -278,7 +284,9 @@ static const char* word_of(inst_code code)
         return "gone";
       if (hug && why == COLORHUG_OVERFLOW_SENSOR)
         return "bright";
-      return i1 && (why == I1D3_UNKNOWN_UNLOCK || why == I1D3_UNLOCK_FAIL) ? "locked" : "wrong";
+      if (i1 && (why == I1D3_UNKNOWN_UNLOCK || why == I1D3_UNLOCK_FAIL))
+        return g_codes ? "locked" : "codes";
+      return "wrong";
     case inst_misread:
       return i1 && why == I1D3_TOOBRIGHT ? "bright" : "misread";
     case inst_wrong_config:
@@ -454,6 +462,92 @@ static bool sees(void)
   return true;
 }
 
+/* The codes that an i1Display asks for before it does anything else. They come from the player, that has them from the
+   package of ArgyllCMS if its owner said so. Nothing of them is written anywhere, and they are forgotten once it is open. */
+#define MOST_CODES 20
+#define MOST_CODES_BYTES 1024
+
+/* a word of the line up to a character, which goes too; false: it is not there */
+static bool upto(const char** at, char end, char* out, size_t size)
+{
+  size_t n = 0;
+  while (**at && **at != end && n + 1 < size)
+    out[n++] = *(*at)++;
+  out[n] = 0;
+  if (**at != end || n == 0)
+    return false;
+  ++*at;
+  return true;
+}
+
+static bool code_kind(const char* word, i1d3_dtype* out)
+{
+  static const struct
+  {
+    const char* word;
+    i1d3_dtype kind;
+  } KINDS[] = {
+      {"disppro", i1d3_disppro},   {"munkdisp", i1d3_munkdisp}, {"dpp_oem", i1d3_dpp_oem},     {"nec_ssp", i1d3_nec_ssp},
+      {"quato_sh3", i1d3_quato_sh3}, {"hp_dreamc", i1d3_hp_dreamc}, {"wacom_dc", i1d3_wacom_dc}, {"tpa_1", i1d3_tpa_1},
+      {"barco", i1d3_barco},       {"crysta", i1d3_crysta},     {"viewsonic_xri1", i1d3_viewsonic_xri1}, {"unk", i1d3_unk},
+  };
+  for (size_t i = 0; i < sizeof KINDS / sizeof KINDS[0]; ++i)
+    if (strcmp(KINDS[i].word, word) == 0)
+    {
+      *out = KINDS[i].kind;
+      return true;
+    }
+  return false;
+}
+
+/* a half of one: eight digits, not all of them zeros */
+static bool code_half(const char* text, unsigned int* out)
+{
+  *out = 0;
+  for (int i = 0; i < 8; ++i)
+  {
+    const char c = text[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+      return false;
+    *out = *out << 4 | (unsigned int)(c <= '9' ? c - '0' : c - 'a' + 10);
+  }
+  return text[8] == 0 && *out != 0;
+}
+
+/* How many there are in a text (0: it is not one). In each line, what the meter is once it opens with it (its kind, and
+   the maker that it is sold by, as code_kind() has them) and the two halves of the code, in eight hexadecimal digits */
+static int read_codes(const char* text, i1d3_code out[MOST_CODES])
+{
+  int count = 0;
+  char base[16], maker[16], first[9], second[9];
+  for (; *text; ++count)
+    if (count == MOST_CODES || !upto(&text, ' ', base, sizeof base) || !upto(&text, ' ', maker, sizeof maker) ||
+        !upto(&text, ' ', first, sizeof first) || !upto(&text, '\n', second, sizeof second) ||
+        !code_kind(base, &out[count].btype) || !code_kind(maker, &out[count].stype) ||
+        (out[count].btype != i1d3_disppro && out[count].btype != i1d3_munkdisp) ||
+        !code_half(first, &out[count].key[0]) || !code_half(second, &out[count].key[1]))
+      return 0;
+  return count;
+}
+
+static void command_codes(const char* text)
+{
+  char* end;
+  const long size = strtol(text, &end, 10);
+  if (end == text || *end || size <= 0 || size > MOST_CODES_BYTES || g_codes || g_meter.it)
+    _exit(1); /* (what follows would be taken for lines) */
+  char data[MOST_CODES_BYTES + 1];
+  i1d3_code codes[MOST_CODES];
+  if (!bytes(data, (size_t)size))
+    _exit(1);
+  data[size] = 0;
+  g_codes = strlen(data) == (size_t)size ? read_codes(data, codes) : 0;
+  const bool good = g_codes > 0 && i1d3_set_codes(codes, g_codes) == 0;
+  explicit_bzero(data, sizeof data);
+  explicit_bzero(codes, sizeof codes);
+  good ? say("ok") : refuse("codes");
+}
+
 static void command_open(void)
 {
   if (g_meter.it)
@@ -486,6 +580,7 @@ static void command_open(void)
     wrong = word_of(g_meter.it->init_coms(g_meter.it, baud_nc, fc_nc, 5.0));
   if (!wrong)
     wrong = word_of(g_meter.it->init_inst(g_meter.it));
+  i1d3_set_codes(NULL, 0);
   if (!wrong && !sees())
     wrong = "wrong";
   if (!wrong)
@@ -743,6 +838,8 @@ int main(void)
     waiting(true);
     if (strcmp(line, "open") == 0)
       command_open();
+    else if (strncmp(line, "codes ", 6) == 0)
+      command_codes(line + 6);
     else if (!g_meter.it)
       _exit(1); /* nothing else means anything before */
     else if (strcmp(line, "types") == 0)

@@ -85,8 +85,8 @@ class I1d3(Meter):
     def __init__(self, screen, seed=1, aio=False, key=0, kind=1, revision=None):
         super().__init__(screen, seed)
         self.aio, self.kind = aio, kind
-        self.key = key  # the response that opens it: 0, none is asked for; n, the n-th; -1, no one
-        self.tries, self.locked = 0, key != 0
+        self.key = key  # the answer that opens it: 0, none is asked for; n, the n-th; -1, no one
+        self.tries, self.answers, self.locked = 0, [], key != 0
         # Hz for each W/m2/sr/nm, times nm
         self.sensors = [[90000.0 * v for v in s[:351]] + [0.0] * 50 for s in physics.SENSORS]
         self.black = [0.05, 0.11, 0.08]  # Hz
@@ -172,6 +172,7 @@ class I1d3(Meter):
             self.tries += 1
             return 0.0, a(bytes(self.random.randrange(256) for _ in range(62)))
         if major == 0x9a:
+            self.answers.append(data)
             if self.tries == self.key:
                 self.locked = False
             return 0.0, a(b'\0' if self.locked else b'\x77')

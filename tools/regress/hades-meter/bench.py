@@ -95,6 +95,10 @@ class Usb(threading.Thread):
         return good(body)
 
 
+# (made up: no meter in the world opens with any of them, and those that are not there are opened by the n-th that comes)
+CODES = b''.join(b'disppro unk %08x %08x\n' % (0x10101010 * i, 0x01010101 * i) for i in range(1, 6)) + b'munkdisp unk 0badc0de 00c0ffee\n'
+
+
 class Program:
     """hades-meter: say() a line, and hear() the answer"""
 
@@ -131,6 +135,9 @@ class Program:
         except (BrokenPipeError, ConnectionResetError):
             return ''
         return self.hear()
+
+    def codes(self, data=CODES):
+        return self.ask('codes %d' % len(data), data)
 
     def types(self):
         self.say('types')
