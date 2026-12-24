@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Tue, 13 Oct 2026 22:04:48 +0100
+Subject: [PATCH] [builtins][CleanLibrary] Clean the content named in any case
+ (#29712)
+
+CleanLibrary accepted its first parameter case-insensitively, then
+passed it on as typed: "Movies" was let through and then matched no
+stored path content, so the clean logged "nothing to clean" and did
+nothing. "video" was compared case-sensitively when choosing the whole
+video library, so "Video" was taken as a content of that name and also
+cleaned nothing.
+
+ContentToClean returns the content in the database's spelling, empty
+for "video" or no parameter, and both the check and the clean use it.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4673b0f6ed929bfc7bf13f020ad6ecacd7699c94)
+---
+ xbmc/interfaces/builtins/LibraryBuiltins.cpp | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/interfaces/builtins/LibraryBuiltins.cpp b/xbmc/interfaces/builtins/LibraryBuiltins.cpp
+index b23c5599a3272a17426583cc3d122d0939b32711..b44d95ae5f1ebb2c791805b9c506a3e0d1a3774c 100644
+--- a/xbmc/interfaces/builtins/LibraryBuiltins.cpp
++++ b/xbmc/interfaces/builtins/LibraryBuiltins.cpp
+@@ -34,6 +34,20 @@
+ 
+ using namespace KODI::MESSAGING;
+ 
++namespace
++{
++//! The library content a clean is limited to, in the database's spelling; empty for any.
++std::string ContentToClean(const std::vector<std::string>& params)
++{
++  if (params.empty())
++    return {};
++  for (const char* content : {"movies", "tvshows", "musicvideos"})
++    if (StringUtils::EqualsNoCase(params[0], content))
++      return content;
++  return {};
++}
++} // unnamed namespace
++
+ /*! \brief Clean a library.
+  *  \param params The parameters.
+  *  \details params[0] = "video" or "music".
+@@ -44,9 +58,7 @@ static int CleanLibrary(const std::vector<std::string>& params)
+   if (params.size() > 1)
+     userInitiated = StringUtils::EqualsNoCase(params[1], "true");
+   if (params.empty() || StringUtils::EqualsNoCase(params[0], "video") ||
+-      StringUtils::EqualsNoCase(params[0], "movies") ||
+-      StringUtils::EqualsNoCase(params[0], "tvshows") ||
+-      StringUtils::EqualsNoCase(params[0], "musicvideos"))
++      !ContentToClean(params).empty())
+   {
+     if (!CVideoLibraryQueue::GetInstance().IsScanningLibrary())
+     {
+@@ -54,7 +66,7 @@ static int CleanLibrary(const std::vector<std::string>& params)
+         HELPERS::ShowOKDialogText(CVariant{700}, CVariant{703});
+       else
+       {
+-        const std::string content = (params.empty() || params[0] == "video") ? "" : params[0];
++        const std::string content = ContentToClean(params);
+         const std::string directory = params.size() > 2 ? params[2] : "";
+ 
+         std::set<int> paths;
