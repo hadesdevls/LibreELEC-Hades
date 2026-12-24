@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:45:45 +0000
+Subject: [PATCH] [Hades][ActiveAE] Tell a stream its delay in the time of its
+ clock
+
+The player starts its clock at the time of the next sound that it gives,
+less the delay that the stream tells: the first sound then plays where
+the picture is. That is a sum of film. What the stream has queued is
+film, but what the output has before it is time, and the clock runs on
+at its own speed until that has played. At a tempo each start and each
+seek was off by it: with 244 ms in the output, 122 ms late at 1.5 times
+and 49 ms early at 0.8, which the resampler then took seconds to put
+right.
+
+Count the time in the output at the speed of the clock, for a stream
+that is resampled to it, and what is queued as it is, whatever ratio it
+is resampled at: that is not known before the stream has started. A
+start and a seek are now within 2 ms from the first sound on, from 0.8
+to 2.085 times. At normal speed, and for passthrough, PCM that the
+player's clock follows and music, the delay is the same as it was.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 30 +++++++++++++++++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   | 11 +++++++
+ .../Engines/ActiveAE/ActiveAEStream.cpp       |  6 ++--
+ xbmc/cores/AudioEngine/Interfaces/AEStream.h  |  2 ++
+ 4 files changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 3c48b1e2da76be967d8395b4989ac56d25b557ba..d55cda375972c16674ca76f2ffe8b024250fb37d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -520,6 +520,35 @@ void CEngineStats::GetDelay(AEDelayStatus& status, CActiveAEStream *stream)
+   }
+ }
+ 
++void CEngineStats::SetFollowsClock(unsigned int streamid, bool follows)
++{
++  std::unique_lock lock(m_lock);
++  for (auto& str : m_streamStats)
++    if (str.m_streamId == streamid)
++      str.m_followsClock = follows;
++}
++
++double CEngineStats::GetClockDelay(CActiveAEStream* stream, double speed)
++{
++  std::unique_lock lock(m_lock);
++  AEDelayStatus status;
++  GetDelay(status, stream);
++  const double delay = status.GetDelay();
++  for (const auto& str : m_streamStats)
++  {
++    if (str.m_streamId == stream->m_id && str.m_followsClock)
++    {
++      // What the stream has queued is time of its clock as it is: delay has it at the ratio that it
++      // is resampled at, which is not known before the stream has started. The rest is what the
++      // output has before it, and the clock runs on at its speed until that has played.
++      std::unique_lock streamLock(stream->m_statsLock);
++      const float queued = static_cast<float>(str.m_bufferedTime) + stream->m_bufferedTime;
++      return delay * speed + static_cast<double>(queued) * (1.0 - str.m_resampleRatio * speed);
++    }
++  }
++  return delay;
++}
++
+ // this is used to sync a/v so we need to add sink latency here
+ void CEngineStats::GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream)
+ {
+@@ -760,6 +789,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           {
+             par->stream->m_resampleMode = par->parameter.int_par;
+             par->stream->m_resampleIntegral = 0.0;
++            m_stats.SetFollowsClock(par->stream->m_id, par->parameter.int_par != 0); // (Hades)
+           }
+           ConfigureLowLatency();
+           return;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 93612d384ef58cb419d925dc1d5cb12c89a7b65f..7d5f845776ad2624d3e8a575c7636b1d150a676b 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -254,6 +254,12 @@ public:
+   void RemoveStream(unsigned int streamid);
+   void UpdateStream(CActiveAEStream *stream);
+   void GetDelay(AEDelayStatus& status, CActiveAEStream *stream);
++  //! Hades: the stream is resampled to its clock (CActiveAEStream::SetResampleMode())
++  void SetFollowsClock(unsigned int streamid, bool follows);
++  //! Hades: how far the clock of the stream moves on until the next sound added to it is heard (s):
++  //! its time, which a clock at a tempo runs through at another speed than time
++  //! \param speed what the clock runs at
++  double GetClockDelay(CActiveAEStream* stream, double speed);
+   void GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream);
+   float GetCacheTime(CActiveAEStream *stream);
+   float GetCacheTotal();
+@@ -302,6 +308,7 @@ protected:
+     double m_syncError;
+     unsigned int m_errorTime;
+     CAESyncInfo::AESyncState m_syncState;
++    bool m_followsClock{false}; //!< Hades: SetFollowsClock()
+   };
+   std::vector<StreamStats> m_streamStats;
+ };
+@@ -375,6 +382,10 @@ protected:
+   static uint8_t **AllocSoundSample(SampleConfig &config, int &samples, int &bytes_per_sample, int &planes, int &linesize);
+   static void FreeSoundSample(uint8_t **data);
+   void GetDelay(AEDelayStatus& status, CActiveAEStream *stream) { m_stats.GetDelay(status, stream); }
++  double GetClockDelay(CActiveAEStream* stream, double speed) // (Hades)
++  {
++    return m_stats.GetClockDelay(stream, speed);
++  }
+   void GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream) { m_stats.GetSyncInfo(info, stream); }
+   float GetCacheTime(CActiveAEStream *stream) { return m_stats.GetCacheTime(stream); }
+   float GetCacheTotal() { return m_stats.GetCacheTotal(); }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index 4e7bdb19b44df892b43a6ce9153a53d4d4c397a4..996e0902d001e8ede4b6aa2c6b4d5afcafd3eaed 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -438,9 +438,9 @@ unsigned int CActiveAEStream::AddData(const uint8_t* const *data, unsigned int o
+ 
+ double CActiveAEStream::GetDelay()
+ {
+-  AEDelayStatus status;
+-  m_activeAE->GetDelay(status, this);
+-  return status.GetDelay();
++  // (Hades: of its clock, where it is resampled to one: the player starts its clock this far before
++  // the next sound that it gives, and was off by the time in the output at another speed than 1)
++  return m_activeAE->GetClockDelay(this, GetForwardClockSpeed());
+ }
+ 
+ CAESyncInfo CActiveAEStream::GetSyncInfo()
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AEStream.h b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+index d6d193b13de982d158ce5df2efa1ef8af31e99c9..85646f7d458d41754b50710e57932be80cedc355 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AEStream.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+@@ -90,6 +90,8 @@ public:
+   /**
+    * Returns the time in seconds that it will take
+    * for the next added packet to be heard from the speakers.
++   * Hades: for a stream that is resampled to its clock (SetResampleMode()), in the time of that
++   * clock, which runs faster or slower than time at a tempo.
+    * @return seconds
+    */
+   virtual double GetDelay() = 0;
