@@ -37,6 +37,12 @@ While it is, the first block of the partition says that it is LUKS and nothing e
 systems, of this system or of another, touches an ext4 that is half written; the first block goes last. In the way back
 the first block is kept in another place until everything else is done, for the same reason.
 
+What is not taken at its word. Whoever has the drive for a while can write in the boot partition and in the header, which
+nothing signs, and an add-on can ask for what the settings ask for. So what gives something away is asked at the computer, of
+who is there: to take the encryption off, and to open it by itself on this computer from now on; with no answer nothing changes
+(sure, Storage.stays, Storage.door_of). A conversion that is under way is gone on with only where the key of the storage signed
+it, and nothing is opened with a cipher that is not the one of here (Luks.own).
+
 usage (by the init, in the system, with its /dev, /proc, /sys, /run and /flash, and /storage where it is mounted):
   hades-crypt start DEV --tpm yes|no [--lang LANG] [--drawn yes]
         goes on with what a start before left half done, and opens the storage. --tpm no: the TPM is not asked (this system is
@@ -81,6 +87,8 @@ STATE = 'hades-crypt'            # the state of a conversion, and that there is 
 LIST = FLASH + '/hades-crypt.list'      # what is to be written over blocks in use
 OUTSIDE = FLASH + '/hades-crypt.out'    # the header of LUKS2 while the encryption is taken off
 HEADER = FLASH + '/hades-crypt.header'  # a copy of the header, for a drive whose first MiB fail
+RECORD = FLASH + '/hades-crypt.record'  # the recovery key as the TPM of this computer keeps it, until the storage is encrypted
+FILL = FLASH + '/hades-crypt.fill'      # what writes over the free space of the boot partition
 ASKED = WORK + '/asked'           # a request of the settings was done in this start
 LATER = WORK + '/later'           # the person asked to go on with the start: the rest of a conversion is for the next one
 KEY = WORK + '/key'               # what opened it, for the next program of the same start
@@ -130,6 +138,7 @@ TEXTS = {
     34827: 'Making room',
     34828: 'Converting',
     34829: 'Cleaning up',
+    34830: 'Take the encryption off? From then on, whoever has the drive can read what is in the storage.',
     34831: 'Open it by itself on this computer from now on?',
     34841: 'Open it on this computer with a PIN from now on?',
     34832: 'OK or Enter: yes. Back or Esc: no, it asks at every start.',
@@ -145,6 +154,7 @@ TEXTS = {
     34844: 'Nothing in it was changed or deleted. This start goes on without your settings and files, and the next one tries '
            'again. What happened is in the diagnostics.',
     34843: 'OK or Enter: go on.',
+    34847: 'OK or Enter: yes, take it off. Back or Esc: no, it stays encrypted.',
 }
 
 
@@ -358,6 +368,24 @@ def flash_drop(*paths):
                     f.flush()
                     os.fsync(f.fileno())
                 os.unlink(p)
+
+
+def flash_sweep():
+    """The free space of the boot partition written over. A cut while a file is being written there leaves what it had in
+    clusters that have no name any more, where flash_drop does not reach: names of files of the storage, or a key that this
+    computer no longer opens it with. (FILL is taken away at the next start, where a cut leaves the partition full)"""
+    with flash_open():
+        try:
+            with open(FILL, 'wb', buffering=0) as f:
+                with contextlib.suppress(OSError):          # (it is full)
+                    while f.write(bytes(MIB)) == MIB:
+                        pass
+                os.fsync(f.fileno())
+        except OSError as e:
+            log(f'the free space of the boot partition could not be written over: {e.strerror}')
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(FILL)
 
 
 class State(dict):
@@ -583,6 +611,20 @@ class Luks:
     def read(self):
         return json.loads(cryptsetup('luksDump', '--dump-json-metadata', self.header).stdout)
 
+    def own(self):
+        """That it is a header as this program makes them. Nothing signs a header, and cryptsetup takes these two at their word:
+        a cipher that does not encrypt, with which what is written from then on is in the clear (or no encryption at all); and
+        a conversion without a proof that somebody with a key of the storage began it, which its "repair" gives one, after a
+        question that --batch-mode answers"""
+        j = self.read()
+        slots, digests = j.get('keyslots', {}), j.get('digests', {}).values()
+        begun = j.get('config', {}).get('requirements', {}).get('mandatory', [])
+        proven = all(any(n in d.get('keyslots', []) for d in digests) for n, k in slots.items() if k.get('type') == 'reencrypt')
+        if begun and not (proven and all(re.fullmatch(r'online-reencrypt-v[2-9]', r) for r in begun)):
+            raise Failed('the header of the storage has a conversion that nobody with its key began')
+        if any(s.get('encryption') != 'aes-xts-plain64' if s.get('type') == 'crypt' else not begun for s in j['segments'].values()):
+            raise Failed('the header of the storage has another cipher')
+
     def tokens(self, kind=None):
         """[(number, the token)], those of a kind that have a key slot"""
         j = self.read()
@@ -612,6 +654,7 @@ class Luks:
         return None
 
     def open(self, name, key):
+        self.own()
         cryptsetup('open', '--type', 'luks2', '--allow-discards', '--key-file', '{0}', *self.more, self.dev, name, keys=[key])
         return '/dev/mapper/' + name
 
@@ -908,10 +951,10 @@ class Asker:
             while self.devices.read(0):
                 pass
 
-    def yes(self, title, lines, wait=60):
+    def yes(self, title, lines, answers=34832, ends=(), wait=60):
         """OK: True; Back, or nobody: False"""
-        self.draw(title, lines, [('cardline', 34832)], [], wait)
-        self.write(title, lines, [('cardline', 34832)], [])
+        self.draw(title, lines, [('cardline', answers)], ends, wait)
+        self.write(title, lines, [('cardline', answers)], ends)
         for key in self.keys(wait):
             if key in ENTER:
                 return True
@@ -986,7 +1029,7 @@ class Storage:
         self.first = First(dev, self.state)
         self.size = size_of(dev) // BLOCK * BLOCK
         self.asker = self.pin = None
-        self.was_here = False
+        self.was_here = self.kept = False
 
     def ask(self):
         if self.asker is None:
@@ -1132,9 +1175,12 @@ class Storage:
             # (after a cut it can be the one that has just gone)
             self.key_now()
             size = self.look(True).count
-            door = self.new_door(st.get('door', 'ask'))
+            door = self.door_of(st.get('door', 'ask'))
             self.keep_header()
-            st.save(step='last', size=size, at=size * BLOCK + DATA, door=door, record=None, salt=None, sum=None)
+            with flash_open():
+                flash_drop(RECORD)
+            self.sweep()
+            st.save(step='last', size=size, at=size * BLOCK + DATA, door=door, salt=None, sum=None)
         if st['step'] == 'last':
             progress.pause = True
             if not self.wipe(progress):
@@ -1157,7 +1203,9 @@ class Storage:
 
     def cancel(self, why):
         """Nothing is encrypted, and the ext4 is whole: as if nobody had asked, but for its size, which the start puts back"""
-        self.state.save(do=None, step=None, size=None, record=None, door=None, salt=None, sum=None, grow='yes')
+        with flash_open():
+            flash_drop(RECORD)
+        self.state.save(do=None, step=None, size=None, door=None, salt=None, sum=None, sweep=None, grow='yes')
         log(f'the storage is not encrypted: {why}')
         print(f'result crypt: {why}', flush=True)
 
@@ -1168,6 +1216,7 @@ class Storage:
         for turn in range(5):
             if header and luks.ended() or not luks.busy():
                 return True
+            luks.own()
             fd = os.memfd_create('k', 0)
             os.write(fd, self.key)
             p = subprocess.Popen(['/usr/sbin/cryptsetup', '--disable-locks', '--batch-mode', 'reencrypt', '--resume-only', *luks.more,
@@ -1260,11 +1309,7 @@ class Storage:
         except (Failed, OSError) as e:
             if st.get('list') or st['step'] not in ('room', 'first'):
                 raise
-            st.save(do=None, step=None, size=None, grow='yes')
-            with flash_open():
-                flash_drop(OUTSIDE, LIST)
-            log(f'the encryption stays: {e}')
-            print(f'result crypt: failed ({e})', flush=True)
+            self.stays(f'failed ({e})')
             return
         if st['step'] == 'convert':
             progress.show(1)
@@ -1283,6 +1328,14 @@ class Storage:
             st.save(do=None, step=None, size=None, on=None, grow='yes')
             log('the encryption of the storage is off')
             print('result crypt: off', flush=True)
+
+    def stays(self, why):
+        """The way back is given up before its first write: the storage is encrypted as before, but for the size of its ext4"""
+        self.state.save(do=None, step=None, size=None, grow='yes')
+        with flash_open():
+            flash_drop(OUTSIDE, LIST)
+        log(f'the encryption stays: {why}')
+        print(f'result crypt: {why}', flush=True)
 
     def last_block(self):
         return self.size // BLOCK - 1
@@ -1346,16 +1399,19 @@ class Storage:
         if not any(k.get('type') == 'luks2' for k in luks.read().get('keyslots', {}).values()):
             # (nothing that anybody types would open it: it is said, and not asked)
             raise Failed('the header of the storage has no key left')
+        # (before anything is typed for it: its keys do not open one that says something else of itself, and it would be said
+        # that what is typed is wrong)
+        luks.own()
         tpm = self.tpm()
         with contextlib.suppress(OSError), open(KEY, 'rb') as f:
             self.by, _, self.key = f.read().partition(b'\n')
             self.by = self.by.decode()
             if luks.opens(self.key):
                 return
-        if st.get('record'):
-            text = recovery_text(tpm.give(st['record']) or b'')
+        if st.get('do') == 'encrypt' and os.path.exists(RECORD):
+            text = self.recorded()
             if text and luks.opens(text.encode()):
-                self.key, self.by = text.encode(), 'recovery'
+                self.key, self.by, self.kept = text.encode(), 'recovery', True
                 return
             why = why or 34838
         pins = []
@@ -1390,6 +1446,12 @@ class Storage:
                 return
             wrong, tries = 34818, tries + 1
             a.wait(34812, wrong, min(2 ** tries, 60))
+
+    def recorded(self):
+        """The recovery key of a storage that is being encrypted, where the TPM of this computer gives it, or None"""
+        with contextlib.suppress(OSError), open(RECORD, encoding='ascii', errors='replace') as f:
+            return recovery_text(self.tpm().give(f.read(1 << 16)) or b'')
+        return None
 
     def leave(self, got):
         if got in (None, 'back', 'off'):
@@ -1428,6 +1490,20 @@ class Storage:
         except OSError:
             return flash_free() >= 24 * MIB
 
+    def sweep(self):
+        """(flash_sweep, where a cut left something there; also after one in the sweep)"""
+        if self.state.get('sweep'):
+            flash_sweep()
+            self.state.save(sweep=None)
+
+    def door_of(self, door):
+        """What opens it each day, at the end of the encryption: as it was chosen in the settings. After a cut it is the boot
+        partition that says it, so to open it by itself is asked again of who typed the key; not where this computer had it
+        kept, which was after it was chosen"""
+        if door == 'tpm' and not (self.kept or self.by == 'tpm' or os.path.exists(ASKED) or sure(self, 'tpm')):
+            return 'pin' if Luks(self.dev).tokens('pin') else 'ask'
+        return self.new_door(door)
+
     def new_door(self, door):
         """What opens it each day on this computer from now on (tpm, pin, or ask: the recovery key). Which it is then"""
         self.state.save(door=door, copy='old')
@@ -1448,7 +1524,7 @@ class Storage:
         """What opened it before goes: one with a PIN does not open by itself on this computer, and no PIN is left where none
         is typed. (Also after a cut in new_door, where the new one is there already)"""
         luks = Luks(self.dev)
-        if door == 'ask' or luks.tokens(door):
+        if door == 'ask' or any(t.get('computer') in (None, self.computer()) for _, t in luks.tokens(door)):
             for n, t in luks.tokens():
                 if t['type'] == 'hades-pin' and door != 'pin' or t['type'] == 'hades-tpm' and door != 'tpm' and t.get('computer') == self.computer():
                     luks.forget(n, t['keyslots'])
@@ -1527,8 +1603,18 @@ class Storage:
 
 # ---- what the init asks for
 
+def sure(s, what):
+    """A yes at the computer, before the storage can be read by more than who has a key of it: what asks for it can be an add-on,
+    or somebody who had the drive in the hands (the state is in the boot partition). With no answer it stays as it is"""
+    line, answers = {'decrypt': (34830, 34847), 'tpm': (34831, 34832)}[what]
+    return s.ask().yes(34812, [line], answers, [(34822, WAIT_ASK)], WAIT_ASK)
+
+
 def start(s):
     st = s.state.load()
+    if os.path.exists(FILL):
+        with flash_open():
+            os.unlink(FILL)
     if os.path.exists(MAPPED):
         # (open already in this start, and nothing was changed that closes it)
         with open(KEY, 'rb') as f:
@@ -1541,6 +1627,11 @@ def start(s):
         st.save(do='encrypt', step='convert')
     if not st.get('do'):
         tidy()
+    if st.get('do') == 'decrypt' and st['step'] in ('room', 'first'):
+        # (nothing but the boot partition says so yet: after its first writes, the header does, with a proof)
+        s.key_now()
+        if not sure(s, 'decrypt'):
+            s.stays('not typed')
     if st.get('do') and os.path.exists(LATER):
         s.key_now()
     elif st.get('do'):
@@ -1558,6 +1649,8 @@ def start(s):
             raise Failed('the header of the encrypted storage is gone (the boot partition has a copy: hades-crypt.header)')
         if st and not st.get('grow'):
             # (made again as one that is not encrypted, by an installer or another system)
+            if st.get('on'):
+                log('the storage was encrypted, and this one is not: another system made it again, or put another in its place')
             st.drop()
             with flash_open():
                 flash_drop(HEADER, OUTSIDE)
@@ -1580,6 +1673,7 @@ def start(s):
 def settle(s):
     """What a cut left undone in the keys, the copy of the header, and what this computer keeps of them from now on"""
     st = s.state
+    cut = st.get('copy')
     s.clean_slot()
     if st.get('door'):
         s.other_doors(st['door'])
@@ -1592,11 +1686,21 @@ def settle(s):
     if (s.by == 'recovery' and s.args.get('tpm') == 'yes' and not os.path.exists(ASKED) and s.tpm().wrap(bytes(32)) and
             Luks(s.dev).opens(s.key)):
         pin = bool(Luks(s.dev).tokens('pin'))
-        if s.was_here and not pin or s.ask().yes(34812, [34841 if pin else 34831]):
-            pin = new_pin(s, 34812) if pin else None
-            s.keep_pin(pin) if pin else s.keep_tpm()
+        # (also where the header says that this computer opened it before: nothing signs the header)
+        if s.ask().yes(34812, [34841 if pin else 34831]):
+            new = new_pin(s, 34812) if pin else None
+            if new:
+                s.keep_pin(new)
+            elif not pin:
+                s.keep_tpm()
+    if cut:
+        # (while the copy of the header was being written: what is left of it has a key that may go one day)
+        st.save(sweep='yes')
     if st.get('copy') or s.header_missing():
         s.keep_header()
+    if st.get('sweep') and not st.get('do'):
+        Progress(s.ask(), 34812).show(2)
+        s.sweep()
     if not st.get('on'):
         st.save(on='yes')
 
@@ -1609,7 +1713,8 @@ def back_already(s):
 
 def tidy():
     """What a cut left of the files that were being written: with nothing under way, nothing of it is needed"""
-    left = [os.path.join(FLASH, n) for n in os.listdir(FLASH) if n.startswith('hades-crypt') and n.endswith('.new')]
+    left = [os.path.join(FLASH, n) for n in os.listdir(FLASH) if n.startswith('hades-crypt') and n.endswith('.new') or
+            os.path.join(FLASH, n) == RECORD]
     if left:
         with flash_open():
             flash_drop(*left)
@@ -1619,14 +1724,17 @@ def begun_again(s):
     """The key of an encryption that was cut before the header was there: the one that the TPM kept, or typed again. False:
     it is left at that"""
     st = s.state
-    text = recovery_text(s.tpm().give(st['record']) or b'') if st.get('record') else None
-    if not text or not hmac.compare_digest(check_sum(st['salt'], text), st['sum']):
+    text = s.recorded()
+    s.kept = bool(text) and hmac.compare_digest(check_sum(st['salt'], text), st['sum'])
+    if not s.kept:
         text = typed_new(s, st['salt'], st['sum'], [34838, 34811], 34823)
     if not text:
         s.cancel('not typed')
         return False
     s.key, s.by = text.encode(), 'recovery'
     s.remember()
+    # (what that start was writing in the boot partition as the power went)
+    st.save(sweep='yes')
     return True
 
 
@@ -1719,7 +1827,16 @@ def done(s, r):
         s.key, s.by = text.encode(), 'recovery'
         s.remember()
         st['uuid'] = Ext4(s.dev).uuid
-        st.save(do='encrypt', step='room', door=r['door'], salt=r['salt'], sum=r['sum'], record=s.tpm().wrap(recovery_bytes(text)))
+        st.save(do='encrypt', step='room', door=r['door'], salt=r['salt'], sum=r['sum'])
+        record = s.tpm().wrap(recovery_bytes(text))
+        if record:
+            # (a file of its own, which is written over when the storage is encrypted. In the state it would stay in what each
+            # new one of that leaves free, and open the storage on this computer without the PIN that was chosen)
+            try:
+                with flash_open():
+                    flash_put(RECORD, record.encode())
+            except (Failed, OSError) as e:
+                log(f'after a cut the recovery key would be asked for again: {e}')
         s.encrypt()
         return None
     if not is_luks(s.dev) or st.get('do'):
@@ -1729,6 +1846,8 @@ def done(s, r):
     s.key_now()
     s.clean_slot()
     if r['do'] == 'decrypt':
+        if not sure(s, 'decrypt'):
+            return 'not typed'
         if os.path.exists(MAPPED):
             cryptsetup('close', NAME)
         st['uuid'] = s.uuid()
@@ -1746,6 +1865,8 @@ def done(s, r):
             s.pin = new_pin(s, 34812)
             if not s.pin:
                 return 'not typed'
+        if r['door'] == 'tpm' and s.by != 'tpm' and not sure(s, 'tpm'):
+            return 'not typed'
         if s.new_door(r['door']) != r['door']:
             return 'failed (the TPM of this computer cannot keep a key)'
         said = 'opens ' + r['door']
