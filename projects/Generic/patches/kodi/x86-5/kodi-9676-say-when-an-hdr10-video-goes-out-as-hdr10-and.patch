@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:17:59 +0000
+Subject: [PATCH] [Hades][video] Say when an HDR10+ video goes out as HDR10,
+ and why
+
+The player information headed an HDR10+ video "HDR10+, as the film was
+made" and said that all was as intended also where the display got plain
+HDR10, while the row of the signal said HDR10 (issue #56: a mini PC whose
+HDMI port is behind a converter).
+
+The heading is now "HDR10, not HDR10+", and the sentence says which of the
+five things keeps the metadata from the display: it declares no HDR10+, the
+driver does not send it on this output, it is off on the DisplayPort
+outputs of Intel graphics, it does not go with a 3D layout on NVIDIA, or it
+is of a later version than the display takes
+(CHDR10PlusOutput::NotSentWhy(), decided on what SetHDR10Plus() decides).
+
+Where the display is sent Dolby Vision and "Play HDR10+ videos as Dolby
+Vision" is off, the page offers that setting, which keeps the data of each
+scene; else, over DisplayPort, it names "HDR10+ over DisplayPort" where it
+can be tried. Nothing changes in what is sent, nor for a video whose HDR10+
+goes out.
+---
+ .../resources/strings.po                      | 48 +++++++++++++++++++
+ addons/skin.estuary/xml/Variables.xml         |  8 ++++
+ system/hades/HadesIncludes.xml                |  8 ++++
+ xbmc/utils/HadesPlayerInfo.h                  | 42 +++++++++++++---
+ xbmc/utils/PlaybackRemedy.h                   |  2 +-
+ xbmc/windowing/gbm/HDR10PlusOutput.h          | 30 ++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 20 ++++++++
+ xbmc/windowing/gbm/WinSystemGbm.h             |  4 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  9 ++++
+ 9 files changed, 164 insertions(+), 7 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 2257f49e0ce6afe607d3148be2b4dc0ac99a233a..b0a8aec9f868a0069e062bcd39793fc98ff12829 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32554,3 +32554,51 @@ msgstr ""
+ msgctxt "#66633"
+ msgid "There is nothing to copy: the peak brightness is already the same in all of them."
+ msgstr ""
++
++#. Hades, player information (key O), heading: an HDR10+ video that goes out as HDR10 (66635 to 66639 say why)
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66634"
++msgid "HDR10, not HDR10+"
++msgstr ""
++
++#. Hades, player information (key O), why an HDR10+ video goes out as HDR10: the display does not declare HDR10+
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66635"
++msgid "This display has no HDR10+, so it gets the HDR10 picture that the film also carries."
++msgstr ""
++
++#. Hades, player information (key O), why an HDR10+ video goes out as HDR10: the graphics driver does not send HDR10+ on this output
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66636"
++msgid "This output of the PC does not send HDR10+, so the display gets the HDR10 picture that the film also carries."
++msgstr ""
++
++#. Hades, player information (key O), why an HDR10+ video goes out as HDR10: on Intel graphics it is sent over DisplayPort only when the person turns it on. Many mini PCs have a DisplayPort output behind their HDMI port
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66637"
++msgid "HDR10+ is off on DisplayPort outputs, the one behind the HDMI port of many mini PCs included: the display gets HDR10."
++msgstr ""
++
++#. Hades, player information (key O), why an HDR10+ video goes out as HDR10: it plays in 3D (frame packing) on NVIDIA graphics
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66638"
++msgid "NVIDIA graphics do not send HDR10+ with a 3D picture, so the display gets the HDR10 picture that the film also carries."
++msgstr ""
++
++#. Hades, player information (key O), why an HDR10+ video goes out as HDR10: the display declares an earlier version of HDR10+
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66639"
++msgid "This film has a later version of HDR10+ than this display, which gets the HDR10 picture that the film also carries."
++msgstr ""
++
++#. Hades, player information (key O), what to do about 66635 to 66637 and 66639, on a display that takes Dolby Vision. The words in quotes are the setting 60922
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66640"
++msgid "This display takes Dolby Vision, which can carry the brightness data of each scene: \"Play HDR10+ videos as Dolby Vision\"."
++msgstr ""
++
++#. Hades, player information (key O), what to do about 66637. The words in quotes are the setting 66600
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66641"
++msgid "You can try it: \"HDR10+ over DisplayPort\" in Settings > System > Display (Expert level)."
++msgstr ""
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 56553262b85da20c5c6af666a7447aec7c8233fb..3f3eccc8b257975457361ae848503fc26be9b396 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1409,6 +1409,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),dv_hdr10)">$ADDON[skin.estuary 52701]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),dv_sdr)">$ADDON[skin.estuary 52702]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10plus)">$ADDON[skin.estuary 52703]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10plus_hdr10)">$LOCALIZE[66634]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10)">$ADDON[skin.estuary 52704]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hlg)">$ADDON[skin.estuary 52705]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),sdr)">$ADDON[skin.estuary 52706]</value>
+@@ -1452,6 +1453,11 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_dv) + String.IsEqual(Window(Home).Property(hades.sum.arg),choice)">$ADDON[skin.estuary 54959]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_dv) + String.IsEqual(Window(Home).Property(hades.sum.arg),nodv)">$ADDON[skin.estuary 52711]$VAR[HadesDVReasonVar].</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_as_dv)">$ADDON[skin.estuary 54969]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),display)">$LOCALIZE[66635]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),driver)">$LOCALIZE[66636]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),displayport)">$LOCALIZE[66637]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),layout)">$LOCALIZE[66638]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),version)">$LOCALIZE[66639]</value>
+ 	</variable>
+ 	<variable name="HadesSumTodoVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),tv)">$ADDON[skin.estuary 52730]</value>
+@@ -1472,6 +1478,8 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),ratemode)">$ADDON[skin.estuary 52756]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),dvthisvideo)">$ADDON[skin.estuary 54960]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),hdr10plusmode)">$ADDON[skin.estuary 54970]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),hdr10plusdv)">$LOCALIZE[66640]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),hdr10plusdp)">$LOCALIZE[66641]</value>
+ 	</variable>
+ 	<variable name="HadesOvDecodingVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.video.decoding),hw)">$ADDON[skin.estuary 52817]$INFO[Window(Home).Property(hades.video.api), (,)]</value>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index c75b6c211da03e17329e712ed944516f4080c7d3..41c84584f081e4960a0a3f56fe0437e22c1a4aa4 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -425,6 +425,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),dv_hdr10)">$ADDON[skin.estuary 52701]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),dv_sdr)">$ADDON[skin.estuary 52702]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10plus)">$ADDON[skin.estuary 52703]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10plus_hdr10)">$LOCALIZE[66634]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10)">$ADDON[skin.estuary 52704]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hlg)">$ADDON[skin.estuary 52705]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),sdr)">$ADDON[skin.estuary 52706]</value>
+@@ -455,6 +456,11 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_dv) + String.IsEqual(Window(Home).Property(hades.sum.arg),choice)">$ADDON[skin.estuary 54959]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_dv) + String.IsEqual(Window(Home).Property(hades.sum.arg),nodv)">$ADDON[skin.estuary 52711]$VAR[HadesDVReasonVar].</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_as_dv)">$ADDON[skin.estuary 54969]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),display)">$LOCALIZE[66635]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),driver)">$LOCALIZE[66636]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),displayport)">$LOCALIZE[66637]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),layout)">$LOCALIZE[66638]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),hdr10plus_not_sent) + String.IsEqual(Window(Home).Property(hades.sum.arg),version)">$LOCALIZE[66639]</value>
+ 	</variable>
+ 	<variable name="HadesSumTodoVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),tv)">$ADDON[skin.estuary 52730]</value>
+@@ -475,6 +481,8 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),ratemode)">$ADDON[skin.estuary 52756]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),dvthisvideo)">$ADDON[skin.estuary 54960]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),hdr10plusmode)">$ADDON[skin.estuary 54970]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),hdr10plusdv)">$LOCALIZE[66640]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),hdr10plusdp)">$LOCALIZE[66641]</value>
+ 	</variable>
+ 	<variable name="HadesSysFormatVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.pixelformat),rgb)">RGB</value>
+diff --git a/xbmc/utils/HadesPlayerInfo.h b/xbmc/utils/HadesPlayerInfo.h
+index 39af6d99c6fa97843ce0b10cb29fa60f0ed20a0b..fd6e73b72b1b14309f223f0b5374940e66892e45 100644
+--- a/xbmc/utils/HadesPlayerInfo.h
++++ b/xbmc/utils/HadesPlayerInfo.h
+@@ -118,6 +118,11 @@ struct SummaryInput
+   //! Hades: what sent an HDR10+ video as Dolby Vision to a display that takes HDR10+
+   //! (DVBRIDGE::Hdr10PlusAsDolbyVisionOver()): always (the setting), choice (the video's own), or empty
+   std::string hdr10PlusOver;
++  //! Hades: why the HDR10+ metadata of the video do not go out, and it goes out as HDR10
++  //! (CHDR10PlusOutput::NotSentWhy()): display, driver, displayport, layout, version, or empty
++  std::string hdr10PlusNotSent;
++  bool dvReachable = false; //!< Hades: with it: this display can be sent native Dolby Vision
++  bool hdr10PlusDpOffered = false; //!< Hades: ... and "HDR10+ over DisplayPort" can be tried
+ };
+ 
+ //! One thing worth saying about the playback
+@@ -128,13 +133,16 @@ struct Note
+   //! frames_gpu, frames_buffering, step_down, fel_resync,
+   //! rate_mismatch, audio_decoded, unknown_output, hdr_as_sdr, second_view (Hades: its arg is
+   //! SummaryInput::secondView), hdr10plus_not_dv (Hades: its arg is SummaryInput::hdr10PlusAsDv),
+-  //! hdr10plus_as_dv (Hades: its arg is SummaryInput::hdr10PlusOver)
++  //! hdr10plus_as_dv (Hades: its arg is SummaryInput::hdr10PlusOver), hdr10plus_not_sent (Hades: its
++  //! arg is SummaryInput::hdr10PlusNotSent)
+   std::string code;
+   std::string arg; //!< the reason, or the number, that the sentence has in it
+   //! what to do about it: tv, mode, choice, rate, ratemode, hdr, sync, system, converteron,
+   //! convertertry, port, hdrassdr (Hades: the setting "Play HDR videos as SDR"), dvthisvideo (Hades:
+   //! Dolby Vision chosen for the video), hdr10plusmode (Hades: the setting "Play HDR10+ videos as
+-  //! Dolby Vision"), hdrgmp (Hades: the setting "HDR over HDMI on this Intel graphics"); or empty
++  //! Dolby Vision"), hdr10plusdv (Hades: the same setting, off, on a display that takes Dolby Vision),
++  //! hdr10plusdp (Hades: the setting "HDR10+ over DisplayPort"), hdrgmp (Hades: the setting "HDR over
++  //! HDMI on this Intel graphics"); or empty
+   std::string todo;
+ };
+ 
+@@ -201,6 +209,21 @@ inline std::string Hdr10PlusAsDvTodo(const std::string& why, const std::string&
+   return "";
+ }
+ 
++/*!
++ * \brief Hades: what would carry the data of each scene of an HDR10+ video that goes out as HDR10: the
++ *        setting that sends it as Dolby Vision, where that is off and the display takes Dolby Vision;
++ *        or the one that sends HDR10+ over DisplayPort, where that is what keeps it and can be tried.
++ *        Nothing in 3D, which Dolby Vision does not go with, nor where nothing here would
++ */
++inline std::string Hdr10PlusNotSentTodo(const SummaryInput& in)
++{
++  if (in.hdr10PlusNotSent != "layout" && in.hdr10PlusAsDv == "off" && in.dvReachable)
++    return "hdr10plusdv";
++  if (in.hdr10PlusNotSent == "displayport" && in.hdr10PlusDpOffered)
++    return "hdr10plusdp";
++  return "";
++}
++
+ /*!
+  * \brief What to do about a reason that the sound is decoded where it could be passed through: the
+  *        sync to the display (sync), passthrough turned off (passthrough) or turned off for this
+@@ -253,9 +276,9 @@ inline std::string PassthroughOffWhy(const std::string& codec,
+ /*!
+  * \brief The heading of the overview page: what the display is told, and, where it is not what
+  *        the file is, that it is not
+- * \return dv, dv_hdr10, dv_sdr, hdr10plus, hdr10, hlg, sdr, hdr_lost (an HDR file whose display is
+- *         told it is not HDR), hdr_as_sdr (Hades: ... because the user chose so), or empty (not
+- *         known)
++ * \return dv, dv_hdr10, dv_sdr, hdr10plus, hdr10plus_hdr10 (Hades: an HDR10+ file that goes out as
++ *         HDR10), hdr10, hlg, sdr, hdr_lost (an HDR file whose display is told it is not HDR),
++ *         hdr_as_sdr (Hades: ... because the user chose so), or empty (not known)
+  */
+ inline std::string HeadCode(const SummaryInput& in)
+ {
+@@ -272,7 +295,9 @@ inline std::string HeadCode(const SummaryInput& in)
+   if (in.signal == "hdr10plus")
+     return "hdr10plus";
+   if (in.signal == "pq")
+-    return in.source == "hdr10plus" ? "hdr10plus" : "hdr10";
++    return in.source != "hdr10plus"        ? "hdr10"
++           : in.hdr10PlusNotSent.empty() ? "hdr10plus"
++                                         : "hdr10plus_hdr10";
+   if (in.signal == "hlg")
+     return "hlg";
+   // an HDR file and an output that says SDR: the display is not told (Hades: or not because the
+@@ -370,6 +395,11 @@ inline std::vector<Note> Notes(const SummaryInput& in)
+       !in.hdr10PlusAsDv.empty() && in.hdr10PlusAsDv != "off")
+     note.push_back({Severity::NOTE, "hdr10plus_not_dv", in.hdr10PlusAsDv,
+                     Hdr10PlusAsDvTodo(in.hdr10PlusAsDv, in.dvReason)});
++  // Hades: ... and one whose HDR10+ metadata do not reach the display: it is sent HDR10, and why
++  if (in.source == "hdr10plus" && in.dvState != "native" && in.signal == "pq" &&
++      !in.hdr10PlusNotSent.empty())
++    note.push_back(
++        {Severity::NOTE, "hdr10plus_not_sent", in.hdr10PlusNotSent, Hdr10PlusNotSentTodo(in)});
+   // Hades: ... and one that "Play HDR10+ videos as Dolby Vision", Always, sent as Dolby Vision to a
+   // display that takes HDR10+: the user's preference, not a fault, said with where it is chosen, as
+   // the video's own HDR10+ is the more faithful picture there (Dolby Vision chosen for the video is
+diff --git a/xbmc/utils/PlaybackRemedy.h b/xbmc/utils/PlaybackRemedy.h
+index e1a2ec1509f55a21e9bb692e3c6d4cb9cfd2eec0..fa97edad9e1a5f9d100eec7bf20f089e32b5376d 100644
+--- a/xbmc/utils/PlaybackRemedy.h
++++ b/xbmc/utils/PlaybackRemedy.h
+@@ -64,7 +64,7 @@ inline Remedy For(std::string_view code,
+     return setting("videoscreen.hadeshdrgmp");
+   if (todo == "hdrassdr")
+     return setting("videoscreen.hadeshdrassdr");
+-  if (todo == "hdr10plusmode")
++  if (todo == "hdr10plusmode" || todo == "hdr10plusdv")
+     return setting("videoscreen.hadesdvfromhdr10plusmode");
+   if (todo == "rate")
+     return setting("videoplayer.adjustrefreshrate");
+diff --git a/xbmc/windowing/gbm/HDR10PlusOutput.h b/xbmc/windowing/gbm/HDR10PlusOutput.h
+index 071c4d8834b62b6d4f2928ec71b33e559cc355fd..274f6d28053e505da2f5d2fb6da3436e07b1fe0b 100644
+--- a/xbmc/windowing/gbm/HDR10PlusOutput.h
++++ b/xbmc/windowing/gbm/HDR10PlusOutput.h
+@@ -125,6 +125,36 @@ public:
+     return receiverVersion >= 0 && PayloadVersion(payload) <= std::min(receiverVersion, 1);
+   }
+ 
++  /*!
++   * \brief Hades: why the HDR10+ metadata of a video do not go out, for the player information, in the
++   *        order in which it matters to the person: "display" (it declares no HDR10+), "driver" (the
++   *        connector has no HDR10PLUS_VSIF, or its driver refused it), "displayport" (it is sent there
++   *        only on request, and that is off: OnRequest()), "layout" (not next to a 3D layout:
++   *        STEREO::RefusesVendorInfoFrames()), "version" (of a version that the display does not
++   *        take: VersionFits()); "" where nothing keeps them, also while the first is on its way
++   * \param property the connector has HDR10PLUS_VSIF
++   * \param sends ... and sends it (as Output::driver)
++   * \param version the application version of the metadata of the video
++   */
++  static constexpr const char* NotSentWhy(bool declares,
++                                          bool property,
++                                          bool refused,
++                                          bool sends,
++                                          bool layout,
++                                          int version,
++                                          int receiverVersion)
++  {
++    if (!declares)
++      return "display";
++    if (!property || refused)
++      return "driver";
++    if (!sends)
++      return "displayport";
++    if (layout)
++      return "layout";
++    return version > std::min(receiverVersion, 1) ? "version" : "";
++  }
++
+   //! What to queue for a frame (payload: its HDR10+ metadata, nothing without)
+   Step Next(const Output& output, const std::optional<Payload>& payload) const
+   {
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 6357c7dc154e352188cb113fdf07a2c34fadc7f1..1c7d41f7a0e6f9358c682ca321984b888ed42c0d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -8381,9 +8381,29 @@ std::optional<std::array<uint8_t, 27>> CWinSystemGbm::HDR10PlusSent() const
+   return m_hdr10Plus.Sent(connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY));
+ }
+ 
++std::string CWinSystemGbm::HDR10PlusNotSentWhy() const
++{
++  const auto info = DisplayInfo();
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
++  if (!m_hdr10PlusInVideo || !info || !connector)
++    return "";
++  // (as SetHDR10Plus() decides it)
++  const drmModeModeInfo* selected = drm->GetSelectedMode();
++  const bool layout =
++      selected &&
++      STEREO::RefusesVendorInfoFrames(STEREO::LayoutOf(selected->flags) != STEREO::Layout::NONE,
++                                      connector->SupportsProperty("NV_HDMI_VSIF_METADATA"));
++  return CHDR10PlusOutput::NotSentWhy(
++      info->DeclaresHDR10Plus(), connector->SupportsProperty(CHDR10PlusOutput::PROPERTY),
++      m_hdr10Plus.Refused(), HDR10PlusSends(*connector), layout, m_hdr10PlusVersion,
++      info->HDR10PlusVersion());
++}
++
+ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& ownPayload)
+ {
+   m_hdr10PlusInVideo = ownPayload.has_value(); // (Hades: for the player information)
++  m_hdr10PlusVersion = ownPayload ? CHDR10PlusOutput::PayloadVersion(*ownPayload) : -1;
+   // No connector work without a packet, a pending clear or an expected packet
+   // (the first commit of a mode may need a slot reserved for it).
+   if (!ownPayload && !m_hdr10Plus.Active() && !m_hdr10Plus.NeedsClear() && !HDR10PlusExpected())
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 8182632773f55a8de71c391b6b08db37d56de61d..abeb2ea1604a4bf434f5a57c6284b050cfdedd16 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -559,6 +559,9 @@ protected:
+   //! carried HDR10+ metadata (of its own, or of the pictures before it: CGap)
+   std::optional<std::array<uint8_t, 27>> HDR10PlusSent() const;
+   bool HDR10PlusInVideo() const { return m_hdr10PlusInVideo; }
++  //! Hades: ... and why they do not go out (CHDR10PlusOutput::NotSentWhy()); empty where they do, or
++  //! the frames carry none
++  std::string HDR10PlusNotSentWhy() const;
+   //! Hades: HDR10+ metadata are queued for the display (CHDR10PlusOutput::Active())
+   bool HDR10PlusQueued() const { return m_hdr10Plus.Active(); }
+ #ifdef HAVE_DVBRIDGE
+@@ -1702,6 +1705,7 @@ private:
+   std::size_t m_hdr10PlusNextBlob = 0;
+   unsigned int m_hdr10PlusTold = 0; //!< HDR10PlusTold bits written in this video
+   bool m_hdr10PlusInVideo = false; //!< Hades: HDR10PlusInVideo()
++  int m_hdr10PlusVersion = -1; //!< Hades: ... and the application version of those metadata
+   //! Hades: HDR10+ starts again for a video (SetHDR()): what is queued is taken away
+   void ResetHDR10Plus();
+   //! ... a commit was made (FlipPage())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 136fda6ddf7a8b181ad0794029a1a362264fc5e1..7eec505b89fb6eea8902a28ce2168ff80f95a24b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -18546,6 +18546,15 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<boo
+     input.hdr10PlusAsDv = DVBRIDGE::Hdr10PlusAsDolbyVisionWhyNow();
+     // ... and what sent it as Dolby Vision to a display that takes HDR10+ (1.2.3: "Always")
+     input.hdr10PlusOver = DVBRIDGE::Hdr10PlusAsDolbyVisionOverNow();
++    // Hades: ... why it goes out as HDR10, and what would carry the data of its scenes all the same:
++    // Dolby Vision, where this display is sent it, or HDR10+ over DisplayPort, where it can be tried
++    if (input.source == "hdr10plus" && input.signal == "pq")
++      input.hdr10PlusNotSent = HDR10PlusNotSentWhy();
++    if (!input.hdr10PlusNotSent.empty())
++    {
++      input.dvReachable = NativeDVOutputReachable();
++      input.hdr10PlusDpOffered = SupportsHdr10PlusDpChoice();
++    }
+ #ifdef HAVE_DVBRIDGE
+     // Hades: less arrives from the source than the video takes, and not all of it is here
+     input.sourceShort =
