@@ -47,7 +47,7 @@
 #   MVHEVC_INPUTS  for threads and base: folders of inputs named by SHA256 (default REGRESS_INPUTS): the two x265 streams below and
 #                  the single-layer conformance streams that ../ffmpeg/inputs-ffmpeg.tsv lists
 #   MVHEVC_LE      for threads and base: the LibreELEC tree whose FFmpeg patches are built (default: the one of this runner)
-#   MVHEVC_JOBS    for threads: jobs at once (default 8)
+#   MVHEVC_JOBS    for ffmpeg, threads and base: jobs at once (default 8)
 # usage: run-mvhevc.sh all | <stage>...     Prints MVHEVC PASSED or MVHEVC FAILED (n) at the end.
 set -uo pipefail
 export LC_ALL=C
@@ -89,7 +89,7 @@ stage_ffmpeg() {
     --enable-decoder=hevc,rawvideo --enable-parser=hevc --enable-demuxer=hevc,matroska,mov \
     --enable-muxer=matroska,mp4,mov,null --enable-bsf=hevc_mp4toannexb,extract_extradata \
     --enable-protocol=file,pipe --enable-ffmpeg > "$W/logs/ff-configure.log" 2>&1 &&
-    nice -n 19 unshare -rn make -j8 > "$W/logs/ff-make.log" 2>&1 && make install > "$W/logs/ff-install.log" 2>&1) ||
+    nice -n 19 unshare -rn make -j"${MVHEVC_JOBS:-8}" > "$W/logs/ff-make.log" 2>&1 && make install > "$W/logs/ff-install.log" 2>&1) ||
     { item ffmpeg FAILED "the build (logs/ff-*.log)"; return; }
   echo "$FFSHA" > "$P/.sha"
   rm -rf "$W/ffsrc"
@@ -485,9 +485,10 @@ stage_threads() {
   [ "$(wc -l < "$T/late.txt")" -ge 3 ] || { item threads FAILED "$(wc -l < "$T/late.txt") single-layer streams with a picture of more than one slice"; return; }
   cat "$T/late.txt" >> "$L"
   cat "$L" "$LS" > "$T/all.txt"
-  thr_run "$T/frames-before" "$L" "$T/before" 1 1
-  thr_run "$T/frames-before" "$LS" "$T/before" 1 1 2 4 8 16
-  thr_run "$T/frames-kept" "$T/all.txt" "$T/kept" 2 1 2 4 8 16
+  { thr_run "$T/frames-before" "$L" "$T/before" 1 1 &&
+    thr_run "$T/frames-before" "$LS" "$T/before" 1 1 2 4 8 16 &&
+    thr_run "$T/frames-kept" "$T/all.txt" "$T/kept" 2 1 2 4 8 16; } ||
+    { item threads FAILED "a decoder failed or timed out"; return; }
   while read -r label f views extra; do
     grep -q '^eof' "$T/before/$label.1.1.txt" || { echo "$label: the reference did not end"; bad=$((bad + 1)); continue; }
     for t in 1 2 4 8 16; do
@@ -500,35 +501,55 @@ stage_threads() {
       done
     done
   done < "$T/all.txt"
-  [ $bad = 0 ] && item threads PASSED "$total runs of $(wc -l < "$T/all.txt") streams with 1-16 threads: the pictures of the decoder without ffmpeg-9974 to 9976 and 9978 with 1 thread ($(wc -l < "$LS") with the same threads, where upstream depends on them)" ||
+  [ $bad = 0 ] && item threads PASSED "$total runs of $(wc -l < "$T/all.txt") streams with 1-16 threads: the pictures of the decoder without ffmpeg-9974 to 9976, 9978 and 9979 with 1 thread ($(wc -l < "$LS") with the same threads, where upstream depends on them)" ||
     item threads FAILED "$bad of $total runs"
   # the kept path is taken where it is meant to and nowhere else
   bad=0
   for x in itu-A itu-B itu-C itu-E itu-F x265-mv8-1080-nowpp x265-mv10-1080-s4; do
     case $x in itu-*) f=$S/MVHEVCS_${x#itu-}.bit ;; *) f=$TI/${x#x265-}.hevc ;; esac
     # (the access units of the plain form, and all their slices, of both layers)
-    kept=$($A info "$f" | awk '{print $6}')
-    slices=$($A info "$f" | awk '{print $10}')
+    read -r kept slices < <($A info "$f" | awk '{print $6, $10}') &&
+      [ "$kept" -gt 0 ] && [ "$slices" -ge "$kept" ] || { echo "$x: missing slice counts"; bad=$((bad + 1)); continue; }
     for t in 2 4 8 16; do
-      [ "$(grep -h '^deferred' "$T/kept/$x.$t.1.err" | cut -d' ' -f2-)" = "$kept $slices" ] ||
-        { echo "$x, $t threads: $(grep -h '^deferred' "$T/kept/$x.$t.1.err"), want $kept AUs $slices slices"; bad=$((bad + 1)); }
+      for r in 1 2; do
+        [ "$(grep -h '^deferred' "$T/kept/$x.$t.$r.err")" = "deferred $kept $slices" ] ||
+          { echo "$x, $t threads (run $r): want $kept AUs $slices slices"; bad=$((bad + 1)); }
+      done
     done
-    grep -q '^deferred 0 0$' "$T/kept/$x.1.1.err" || { echo "$x: kept with 1 thread"; bad=$((bad + 1)); }
+    grep -qx 'deferred 0 0' "$T/kept/$x.1.1.err" || { echo "$x: kept with 1 thread"; bad=$((bad + 1)); }
   done
   for x in unset-A $(grep -h '^single-' "$L" "$LS" | cut -d' ' -f1); do
-    grep -q '^deferred 0 0$' "$T/kept/$x.8.1.err" || { echo "$x: kept"; bad=$((bad + 1)); }
+    for t in 1 2 4 8 16; do
+      for r in 1 2; do
+        [ "$t" = 1 ] && [ "$r" = 2 ] && continue
+        grep -qx 'deferred 0 0' "$T/kept/$x.$t.$r.err" || { echo "$x: kept with $t threads (run $r)"; bad=$((bad + 1)); }
+      done
+    done
   done
-  # the streams with their PPS again: the pictures of the original stream, upstream with 1 thread (their MD5 in order)
+  # An empty decode or two "corrupt" markers must never stand in for matching pictures.
+  thr_md5() {
+    awk '$1 == "frame" {
+           if (NF != 12 || $11 != "md5" || length($12) != 32 || $12 ~ /[^0-9a-f]/) exit 1
+           print $12
+           frames++
+         }
+         /^packets [1-9][0-9]* errors 0$/ {ok++}
+         END {if (!frames || ok != 1 || $0 != "eof") exit 1}' "$1"
+  }
   for x in $(cut -d' ' -f1 "$T/late.txt"); do
-    cmp -s <(grep '^frame' "$T/before/single-${x#single-latepps-}.1.1.txt" | awk '{print $NF}') \
-      <(grep '^frame' "$T/before/$x.1.1.txt" | awk '{print $NF}') || { echo "$x: not the original's pictures"; bad=$((bad + 1)); }
+    { thr_md5 "$T/before/single-${x#single-latepps-}.1.1.txt" > "$T/original.md5" &&
+      thr_md5 "$T/before/$x.1.1.txt" > "$T/repeated.md5" &&
+      cmp -s "$T/original.md5" "$T/repeated.md5"; } || { echo "$x: not the original's pictures"; bad=$((bad + 1)); }
   done
   [ $bad = 0 ] && item threads-kept PASSED "slices set aside in every plain AU with 2-16 threads (all their slices), never with 1 thread or one layer" ||
     item threads-kept FAILED "$bad"
   # the mutants: the tree's FFmpeg with one edit in hevcdec.c, rebuilt, on the streams of two views, 1 and 8 threads
-  grep -h -E '^(itu-[ACEF]|x265-|midgop-N8|dropview-S10|seek50-A|single-latepps-[^ ]*) ' "$L" "$LS" > "$T/mut.txt"
+  grep -h -E '^(itu-[ACEF]|x265-[^ ]+|midgop-N8|dropview-S10|seek50-A|single-latepps-[^ ]+) ' "$L" "$LS" > "$T/mut.txt"
+  [ "$(grep -c '^x265-' "$T/mut.txt")" = 2 ] &&
+    cmp -s "$T/late.txt" <(grep '^single-latepps-' "$T/mut.txt") ||
+    { item threads-mutants FAILED "incomplete input list"; return; }
   try_threads() { # <name> <old> <new>
-    local M=$T/mut-$1 out=0
+    local M=$T/mut-$1 out=0 invalid=0 late=0 got kept
     rm -rf "$M" && cp -a "$T/kept" "$M"
     python3 -I - "$M/libavcodec/hevc/hevcdec.c" "$2" "$3" << 'PY' || { item "threads-mutant-$1" FAILED "not applied"; rm -rf "$M"; return; }
 import sys
@@ -541,19 +562,38 @@ open(p, 'w', encoding='utf-8').write(t.replace(old, new))
 PY
     { (cd "$M" && nice -n 19 make -j"${MVHEVC_JOBS:-8}" > make-mutant.log 2>&1) && thr_frames "$M" "$M/frames"; } ||
       { item "threads-mutant-$1" FAILED "does not build"; rm -rf "$M"; return; }
-    thr_run "$M/frames" "$T/mut.txt" "$M/out" 2 1 8
+    thr_run "$M/frames" "$T/mut.txt" "$M/out" 2 1 8 || invalid=1
     while read -r label f views extra; do
-      # (against upstream with 1 thread, or with the same threads where the list of those says so)
       for x in 1.1 8.1 8.2; do
         want=$T/before/$label.1.1.txt
         grep -q "^$label " "$LS" && want=$T/before/$label.${x%.*}.1.txt
-        cmp -s "$want" "$M/out/$label.$x.txt" || out=$((out + 1))
+        # Only completed runs can show the effect of a change.
+        [ "$(tail -n 1 "$M/out/$label.$x.txt")" = eof ] &&
+          [ "$(tail -n 1 "$want")" = eof ] &&
+          got=$(grep '^deferred' "$M/out/$label.$x.err") &&
+          kept=$(grep '^deferred' "$T/kept/$label.$x.err") &&
+          [[ $got =~ ^deferred[[:space:]][0-9]+[[:space:]][0-9]+$ ]] &&
+          [[ $kept =~ ^deferred[[:space:]][0-9]+[[:space:]][0-9]+$ ]] ||
+          { echo "$label.$x: incomplete run"; invalid=1; continue; }
+        if ! cmp -s "$want" "$M/out/$label.$x.txt" || [ "$got" != "$kept" ]; then
+          out=$((out + 1))
+        fi
+        # ffmpeg-9978 must prevent a real deferral in the repeated-PPS streams.
+        if [[ $1 = single-layer-kept && $label = single-latepps-* && $x = 8.* &&
+              $got =~ ^deferred[[:space:]][1-9][0-9]*[[:space:]][1-9][0-9]*$ && $kept = "deferred 0 0" ]]; then
+          late=$((late + 1))
+        fi
       done
-      # (and the access units and slices kept, as the tree's FFmpeg keeps them)
-      [ "$(grep -h '^deferred' "$M/out/$label.8.1.err")" = "$(grep -h '^deferred' "$T/kept/$label.8.1.err")" ] || out=$((out + 1))
     done < "$T/mut.txt"
-    [ $out -gt 0 ] && item "threads-mutant-$1" PASSED "caught: $out runs differ or keep nothing" ||
+    if [ "$invalid" != 0 ]; then
+      item "threads-mutant-$1" FAILED "incomplete run"
+    elif [ "$1" = single-layer-kept ] && [ "$late" -ne $((2 * $(wc -l < "$T/late.txt"))) ]; then
+      item "threads-mutant-$1" FAILED "missing a repeated-PPS deferral"
+    elif [ "$out" -gt 0 ]; then
+      item "threads-mutant-$1" PASSED "caught: $out runs differ in pictures or deferred slices"
+    else
       item "threads-mutant-$1" FAILED "NOT CAUGHT"
+    fi
     rm -rf "$M"
   }
   try_threads never-kept '        s->defer_slices = s->avctx->active_thread_type == FF_THREAD_FRAME &&' '        s->defer_slices = 0 && s->avctx->active_thread_type == FF_THREAD_FRAME &&'
