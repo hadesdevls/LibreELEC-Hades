@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 1 Dec 2026 22:16:55 +0000
+Subject: [PATCH] [Bluray] Report HDR10+ for discs
+
+A disc's stream details come from its m2ts analysis, as a disc isn't
+probed through FFmpeg, and CStreamParser turned HDR10+ metadata into
+HDR10. A UHD Blu-ray with HDR10+ was stored as HDR10, or as Dolby
+Vision, while the same stream in a file was stored as HDR10+.
+
+Report HDR10+ as the scan of a file stores it: the HDR type of an HDR10
+stream, and the second HDR type of a Dolby Vision one. A disc already in
+the library keeps HDR10 until it is scanned again.
+
+CStreamDetailVideo doesn't take the second HDR type from a
+VideoStreamInfo, and VideoPlayer builds a playing file's details with
+it too, so changing it would change what playback stores. Instead the
+disc's stream details are set by CStreamParser::SetStreamDetails(),
+moved from CBlurayDirectory, which sets the second type itself. As the
+video database keeps one HDR type for each video stream, it also adds
+the second type as a virtual video stream of its own, as
+CDVDFileInfo::DemuxerToStreamDetails() does for a file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d40001a554c5838630ddd66f4d20f4e0970986d4)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/filesystem/BlurayDirectory.cpp       | 20 +-----
+ xbmc/filesystem/bluray/StreamParser.cpp   | 54 +++++++++++++++
+ xbmc/filesystem/bluray/StreamParser.h     |  8 +++
+ xbmc/filesystem/test/TestStreamParser.cpp | 81 +++++++++++++++++++++++
+ xbmc/video/test/TestVideoDatabase.cpp     | 33 +++++++++
+ 5 files changed, 177 insertions(+), 19 deletions(-)
+
+diff --git a/xbmc/filesystem/BlurayDirectory.cpp b/xbmc/filesystem/BlurayDirectory.cpp
+index aa4e44102251b9ba90861f0872cbed8f81ab5bc5..ee853c45b3acd4b13a77687ee47b2aadb14a72dd 100644
+--- a/xbmc/filesystem/BlurayDirectory.cpp
++++ b/xbmc/filesystem/BlurayDirectory.cpp
+@@ -311,25 +311,7 @@ bool SetStreamDetails(const CURL& url,
+                                clipCache))
+     return false;
+ 
+-  // Video stream (first one only)
+-  CVideoInfoTag* info{item.GetVideoInfoTag()};
+-  if (!title.videoStreams.empty())
+-    info->m_streamDetails.SetStreams(title.videoStreams[0],
+-                                     static_cast<int>(title.duration.count() / 1000),
+-                                     AudioStreamInfo{}, SubtitleStreamInfo{}, CStreamDetail::MEDIA);
+-  else
+-    info->m_streamDetails.SetStreams(VideoStreamInfo{}, 0, AudioStreamInfo{}, SubtitleStreamInfo{},
+-                                     CStreamDetail::MEDIA);
+-
+-  // Audio streams
+-  for (const auto& audio : title.audioStreams)
+-    info->m_streamDetails.AddStream(new CStreamDetailAudio(audio, CStreamDetail::MEDIA));
+-
+-  // Subtitles
+-  for (const auto& subtitle : title.pgStreams)
+-    info->m_streamDetails.AddStream(new CStreamDetailSubtitle(subtitle, CStreamDetail::MEDIA));
+-
+-  info->m_streamDetails.DetermineBestStreams();
++  CStreamParser::SetStreamDetails(title, item.GetVideoInfoTag()->m_streamDetails);
+   return true;
+ }
+ 
+diff --git a/xbmc/filesystem/bluray/StreamParser.cpp b/xbmc/filesystem/bluray/StreamParser.cpp
+index 12216d05a8f9920ca5ed346fbed79f588d39921c..9d949ab31b9d4c8a5cbbec4b23371e4d03ee7ff6 100644
+--- a/xbmc/filesystem/bluray/StreamParser.cpp
++++ b/xbmc/filesystem/bluray/StreamParser.cpp
+@@ -14,10 +14,12 @@
+ #include "PlaylistStructure.h"
+ #include "filesystem/DiscDirectoryHelper.h"
+ #include "utils/LanguageTag.h"
++#include "utils/StreamDetails.h"
+ #include "utils/log.h"
+ 
+ #include <algorithm>
+ #include <map>
++#include <memory>
+ #include <optional>
+ #include <ranges>
+ #include <string_view>
+@@ -51,6 +53,16 @@ VideoStreamInfo PopulateVideoStreamInfo(const StreamInformation& stream,
+     else
+       vsi.hdrType = StreamHdrType::HDR_TYPE_NONE;
+ 
++    // HDR10+ metadata, as the scan of the same stream in a file stores it
++    // (CDVDFileInfo::SetPictureHdrDetails): the HDR type of HDR10, the second type of Dolby Vision
++    if (bsvi->hdr10Plus)
++    {
++      if (vsi.hdrType == StreamHdrType::HDR_TYPE_HDR10)
++        vsi.hdrType = StreamHdrType::HDR_TYPE_HDR10PLUS;
++      else
++        vsi.hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
++    }
++
+     switch (bsvi->streamType)
+     {
+       using enum ENCODING_TYPE;
+@@ -483,4 +495,46 @@ void CStreamParser::ConvertBlurayPlaylistInformation(const BlurayPlaylistInforma
+       AddStream(stream, s, aspectRatios, b.playlist, defaults, p);
+   }
+ }
++
++void CStreamParser::SetStreamDetails(const PlaylistInformation& p, CStreamDetails& details)
++{
++  // Video stream (first one only), as CStreamDetails::SetStreams() sets it, and with the second
++  // HDR type, which CStreamDetailVideo doesn't take from a VideoStreamInfo
++  if (!p.videoStreams.empty() && p.videoStreams[0].valid)
++  {
++    const VideoStreamInfo& video{p.videoStreams[0]};
++    auto detail{std::make_unique<CStreamDetailVideo>(
++        video, static_cast<int>(p.duration.count() / 1000), CStreamDetail::MEDIA)};
++    detail->m_strHdrTypeAlt = CStreamDetails::HdrTypeToString(video.hdrTypeAlt);
++
++    // The database keeps one HDR type for each video stream, so the second type is also given as a
++    // virtual stream of its own, as CDVDFileInfo::DemuxerToStreamDetails() gives it for a file
++    std::unique_ptr<CStreamDetailVideo> alternate;
++    if (!detail->m_strHdrTypeAlt.empty())
++    {
++      alternate = std::make_unique<CStreamDetailVideo>(*detail);
++      alternate->m_strHdrType = alternate->m_strHdrTypeAlt;
++      // The HDR detail is only of Dolby Vision
++      if (alternate->m_strHdrType != "dolbyvision")
++        alternate->m_strHdrDetail.clear();
++      if (detail->m_strHdrType != "dolbyvision")
++        detail->m_strHdrDetail.clear();
++    }
++
++    details.Reset();
++    details.AddStream(detail.release());
++    if (alternate)
++      details.AddStream(alternate.release());
++  }
++
++  // Audio streams
++  for (const auto& audio : p.audioStreams)
++    details.AddStream(new CStreamDetailAudio(audio, CStreamDetail::MEDIA));
++
++  // Subtitles
++  for (const auto& subtitle : p.pgStreams)
++    details.AddStream(new CStreamDetailSubtitle(subtitle, CStreamDetail::MEDIA));
++
++  details.DetermineBestStreams();
++}
+ } // namespace XFILE
+diff --git a/xbmc/filesystem/bluray/StreamParser.h b/xbmc/filesystem/bluray/StreamParser.h
+index 35e2e5c429da32b14c9e9ee3490fbe67bc6353bc..bb9d18d7951d684385085c4f1650791d2eee51c2 100644
+--- a/xbmc/filesystem/bluray/StreamParser.h
++++ b/xbmc/filesystem/bluray/StreamParser.h
+@@ -11,6 +11,8 @@
+ #include "M2TSParser.h"
+ #include "MPLSParser.h"
+ 
++class CStreamDetails;
++
+ namespace XFILE
+ {
+ struct BlurayPlaylistInformation;
+@@ -33,5 +35,11 @@ public:
+                                                PlaylistInformation& p,
+                                                const StreamMap& s,
+                                                StreamDetails streamDetails);
++
++  /*!
++   \brief Set the stream details of a playlist's item: its first video stream, with both HDR types,
++   its audio streams and its subtitles.
++   */
++  static void SetStreamDetails(const PlaylistInformation& p, CStreamDetails& details);
+ };
+ } // namespace XFILE
+diff --git a/xbmc/filesystem/test/TestStreamParser.cpp b/xbmc/filesystem/test/TestStreamParser.cpp
+index 7df05fbc790fd8d021f69577a71d13f1912761dd..0e3486248974cfc09abccb978d5ce057aba49229 100644
+--- a/xbmc/filesystem/test/TestStreamParser.cpp
++++ b/xbmc/filesystem/test/TestStreamParser.cpp
+@@ -9,9 +9,11 @@
+ #include "filesystem/DiscDirectoryHelper.h"
+ #include "filesystem/bluray/PlaylistStructure.h"
+ #include "filesystem/bluray/StreamParser.h"
++#include "utils/StreamDetails.h"
+ 
+ #include <memory>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -312,3 +314,82 @@ TEST(TestStreamParser, TheBaseViewEyeIsCarriedThrough)
+   CStreamParser::ConvertBlurayPlaylistInformation(b, right, {}, StreamDetails::INCLUDE);
+   EXPECT_TRUE(right.baseViewIsRightEye);
+ }
++
++namespace
++{
++// The video stream of a playlist whose m2ts analysis found these kinds of HDR metadata
++VideoStreamInfo AnalysedVideo(bool hdr10, bool hdr10Plus, bool dolbyVision)
++{
++  const auto analysis{std::make_shared<TSVideoStreamInfo>()};
++  analysis->pid = 0x1011;
++  analysis->streamType = ENCODING_TYPE::VIDEO_HEVC;
++  analysis->hdr10 = hdr10;
++  analysis->hdr10Plus = hdr10Plus;
++  analysis->dolbyVision = dolbyVision;
++
++  PlaylistInformation p;
++  CStreamParser::ConvertBlurayPlaylistInformation(MakePlaylist(1, 30, {}, {}), p,
++                                                  {{0x1011, analysis}}, StreamDetails::INCLUDE);
++  EXPECT_EQ(p.videoStreams.size(), 1u);
++  return p.videoStreams.empty() ? VideoStreamInfo{} : p.videoStreams[0];
++}
++
++std::pair<StreamHdrType, StreamHdrType> HdrTypes(const VideoStreamInfo& video)
++{
++  return {video.hdrType, video.hdrTypeAlt};
++}
++} // namespace
++
++TEST(TestStreamParser, Hdr10PlusIsReportedAsForAFile)
++{
++  using enum StreamHdrType;
++
++  // As the scan of the same stream in a file stores it: HDR10+ is the HDR type of an HDR10
++  // stream, and the second HDR type of a Dolby Vision one
++  EXPECT_EQ(HdrTypes(AnalysedVideo(true, true, false)),
++            std::pair(HDR_TYPE_HDR10PLUS, HDR_TYPE_NONE));
++  EXPECT_EQ(HdrTypes(AnalysedVideo(true, true, true)),
++            std::pair(HDR_TYPE_DOLBYVISION, HDR_TYPE_HDR10PLUS));
++
++  // HDR10+ metadata alone made the stream HDR10 before, and makes it HDR10+ now
++  EXPECT_EQ(HdrTypes(AnalysedVideo(false, true, false)),
++            std::pair(HDR_TYPE_HDR10PLUS, HDR_TYPE_NONE));
++
++  // Without it nothing changes
++  EXPECT_EQ(HdrTypes(AnalysedVideo(true, false, false)), std::pair(HDR_TYPE_HDR10, HDR_TYPE_NONE));
++  EXPECT_EQ(HdrTypes(AnalysedVideo(false, false, true)),
++            std::pair(HDR_TYPE_DOLBYVISION, HDR_TYPE_NONE));
++  EXPECT_EQ(HdrTypes(AnalysedVideo(false, false, false)), std::pair(HDR_TYPE_NONE, HDR_TYPE_NONE));
++}
++
++TEST(TestStreamParser, StreamDetailsKeepTheSecondHdrType)
++{
++  PlaylistInformation p;
++  p.duration = 2h;
++  p.videoStreams.emplace_back(AnalysedVideo(true, true, true));
++  AudioStreamInfo audio;
++  audio.valid = true;
++  audio.codecName = "truehd";
++  p.audioStreams.emplace_back(audio);
++
++  CStreamDetails details;
++  CStreamParser::SetStreamDetails(p, details);
++
++  EXPECT_EQ(details.GetVideoHdrType(), "dolbyvision");
++  EXPECT_EQ(details.GetVideoHdrType(0, true), "hdr10plus");
++  EXPECT_EQ(details.GetVideoDuration(), 7200);
++  EXPECT_EQ(details.GetAudioCodec(), "truehd");
++
++  // The database keeps one HDR type for each video stream, so the second type is a virtual stream
++  // of its own too, after the first, as for a file
++  ASSERT_EQ(details.GetVideoStreamCount(), 2);
++  EXPECT_EQ(details.GetVideoHdrType(1), "dolbyvision");
++  EXPECT_EQ(details.GetVideoHdrType(2), "hdr10plus");
++  EXPECT_EQ(details.GetVideoDuration(2), 7200);
++
++  // and without a second type there is one video stream
++  p.videoStreams = {AnalysedVideo(true, true, false)};
++  CStreamParser::SetStreamDetails(p, details);
++  EXPECT_EQ(details.GetVideoStreamCount(), 1);
++  EXPECT_EQ(details.GetVideoHdrType(1), "hdr10plus");
++}
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 2ca5c7a672a795a9a32c571856ec3adaae432b6e..d9194c5f79e173e4850686ea6f406a992a2c98c9 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -14,9 +14,15 @@
+ #include "XBDateTime.h"
+ #include "cores/VideoSettings.h"
+ #include "filesystem/Directory.h"
++#ifdef HAVE_LIBBLURAY
++#include "filesystem/DiscDirectoryHelper.h"
++#endif
+ #include "filesystem/File.h"
+ #include "filesystem/MultiPathDirectory.h"
+ #include "filesystem/SpecialProtocol.h"
++#ifdef HAVE_LIBBLURAY
++#include "filesystem/bluray/StreamParser.h"
++#endif
+ #include "imagefiles/ImageFileURL.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "settings/AdvancedSettings.h"
+@@ -425,6 +431,33 @@ TEST_F(TestVideoDatabase, AnEpisodeWithTwoVideoStreamsIsMappedOnce)
+   }
+ }
+ 
++#ifdef HAVE_LIBBLURAY
++TEST_F(TestVideoDatabase, ADiscsSecondHdrTypeIsStored)
++{
++  // A Blu-ray playlist's Dolby Vision stream with HDR10+, as CStreamParser reports it
++  XFILE::PlaylistInformation playlist;
++  VideoStreamInfo video;
++  video.valid = true;
++  video.codecName = "hevc";
++  video.hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
++  video.hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
++  playlist.videoStreams.emplace_back(video);
++  CStreamDetails details;
++  XFILE::CStreamParser::SetStreamDetails(playlist, details);
++
++  const int idFile = m_db.AddFile("/videos/disc/BDMV/index.bdmv");
++  ASSERT_GT(idFile, 0);
++  ASSERT_TRUE(m_db.SetStreamDetailsForFileId(details, idFile));
++
++  CVideoInfoTag stored;
++  stored.m_iFileId = idFile;
++  ASSERT_TRUE(m_db.GetStreamDetails(stored));
++  ASSERT_EQ(stored.m_streamDetails.GetVideoStreamCount(), 2);
++  EXPECT_EQ(stored.m_streamDetails.GetVideoHdrType(1), "dolbyvision");
++  EXPECT_EQ(stored.m_streamDetails.GetVideoHdrType(2), "hdr10plus");
++}
++#endif
++
+ // zip:// (native) and archive:// (vfs addon) special case
+ 
+ TEST_F(TestVideoDatabase, AddPathReusesRowAcrossZipAndArchiveProtocols)
