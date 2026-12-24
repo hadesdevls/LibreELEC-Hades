@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:28:31 +0000
+Subject: [PATCH] [Hades][GBM] Wait for the display once the video is shown
+
+Where a video follows another one, the player is open already while the
+menus go out in between. The change back to SDR then took the only wait
+that the next video has, and its own change to HDR10 or Dolby Vision,
+a few seconds later, had none: a projector missed the start of it.
+
+Count a change of the signal only once the picture of the video
+is shown.  A change that comes while the display is still lost is
+waited for from then on, as the display starts again with it.
+
+Fixes: 515cadab670c ("[Hades][GBM] Offer a wait for a slow display, for each display")
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index b5ab2558414e3dc1e027895f70006ff1dfa1afc1..5f153cf3fbc2c76ee1b95519a8710af32c4bf6ab 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -5802,6 +5802,13 @@ bool VideoOpen()
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   return player && player->IsPlaying() && !player->IsPlayingAudio();
+ }
++
++// Whether it is a video's picture that goes out, and not the menus while it opens
++bool VideoShown()
++{
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  return player && player->IsRenderingVideo();
++}
+ } // namespace
+ 
+ std::string CWinSystemGbm::DisplayWaitKey() const
+@@ -5887,9 +5894,11 @@ bool CWinSystemGbm::DisplayResetDue(unsigned int video)
+ {
+   const int64_t now = SteadyMs();
+   // The display was sent another kind of signal with no change of mode (CSignalChange): a loss as that
+-  // of a change of mode, only where the person set a wait for this display
++  // of a change of mode, only where the person set a wait for this display. Not for the menus that
++  // come between two videos: the change to the second one is what the wait is for. One that comes
++  // while the display is lost is waited for from then on, and tells nobody of another loss.
+   if (m_signalChange.Changed(NativeDVOutputInUse() ? -1 : static_cast<int>(m_eotf)) &&
+-      DisplayWaitMs() > 0 && VideoOpen() && m_signalChange.FirstOf(video))
++      DisplayWaitMs() > 0 && VideoShown() && (m_signalChange.FirstOf(video) || m_dispReset))
+   {
+     OnLostDevice();
+     StartDisplayReset();
