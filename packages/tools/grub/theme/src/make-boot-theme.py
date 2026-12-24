@@ -13,9 +13,11 @@
 # writes into <folder> what GRUB reads from EFI/BOOT/hades: theme.cfg (which grub.cfg reads), fonts/
 # (the fonts that GRUB writes its own text with, .pf2, and the licence of Jost), and a folder for each
 # mode that has a theme of its own (SETS; the folder is named WIDTHxHEIGHT), with
-# theme.txt, the background, one picture per entry (icons/<class>.png), the pieces of the bar of the
-# chosen entry and of the line of the countdown, and boot.png, the picture of the start (made from the
-# splash screens of the system in --splash, distributions/LibreELEC/splash: boot_picture).
+# theme.txt, the background, two pictures per entry (icons/<class>.png, and icons/<class>-on.png while it is
+# the chosen one), the pieces of the bar of the chosen entry and of the line of the countdown, and boot.png,
+# the picture of the start (made from the splash screens of the system in --splash,
+# distributions/LibreELEC/splash: boot_picture); and systems.txt, systems-list.txt and systems-text.txt, the
+# themes of the menu of the systems of a computer (systems_themes; usr/lib/libreelec/hades-systems-menu).
 #
 # What GRUB can do, and why the theme is made so:
 #   - GRUB draws text only with fonts of one bit per pixel (grub-core/font/font.c), without smoothing.
@@ -24,6 +26,11 @@
 #     title that GRUB would write itself has a transparent colour. GRUB writes only the countdown, and
 #     its console, with fonts made here from Jost at sizes where one bit per pixel reads well; its terminal
 #     (the editor of an entry, the command line) with a monospaced font made from Liberation Mono (mono_pf2).
+#   - The chosen entry is a white plate with dark writing, as in the interface. The writing is a picture, so
+#     the chosen entry needs a second one: GRUB takes it since grub-9029 (selected_item_icon_suffix), with
+#     the plate that goes with it (selected_item_icon_pixmap_style: focus_*.png). A GRUB without that patch
+#     (one of before that Secure Boot keeps in its place) leaves both lines out and draws what it drew: the
+#     dark plate of select_*.png and the light writing. Never one of the two with the other's half.
 #   - The sizes of a theme are pixels. Each mode in SETS has its own set, and the menu is drawn in the
 #     mode that the firmware is in where it has one (write_cfg): in the common case nothing switches.
 #   - When an entry starts, GRUB clears its terminal (and, with grub-9001 and quiet_start, does so also
@@ -48,6 +55,7 @@ sys.dont_write_bytecode = True  # (the brand script is imported: no cache next t
 
 ARGS = None
 B = None  # the brand script, as a module
+COUNT_SIZES = []  # the sizes of the fonts of Jost that theme.cfg loads
 
 # The entries, as scripts/mkimage writes them, in its order: the class names the picture; the title is
 # the one that the init, internal-disks and the installers know, and it is not changed here. What each
@@ -91,9 +99,17 @@ def geometry(W, H):
     s = min(H / 1080.0, W / 1650.0)
     return s, (H - 1080.0 * s) / 2.0
 
+# The same words in the menu of the systems of this computer (systems_themes)
+SYSTEMS_COUNTDOWN = "The highlighted system starts in %d s"
+
 TITLE = np.array([0.96, 0.97, 1.00])
 DESC = np.array([0.62, 0.65, 0.71])
 DIM = np.array([0.44, 0.46, 0.51])
+# The chosen entry, as in the interface (packages/mediacenter/kodi-theme-Hades/overlay/colors/defaults.xml:
+# focus, on_focus, on_focus_soft)
+FOCUS = np.array([0xF7, 0xF6, 0xF2]) / 255.0
+ON_FOCUS = np.array([0x0B, 0x0B, 0x0D]) / 255.0
+ON_FOCUS_SOFT = np.array([0x55, 0x57, 0x5D]) / 255.0
 
 
 def load_brand(path, jost):
@@ -427,8 +443,26 @@ def plate(h, s, style):
     return rgba(wc, wa), rgba(wc[:, -1:], wa[:, -1:]), rgba(ec, ea)
 
 
-def row_picture(entry, w, h, s, d):
-    """The picture of one entry: its name and the line that explains it, smooth, on nothing."""
+def focus_plate(h, s, left, radius):
+    """The pieces of the white plate of the chosen entry: focus_w (the left end, as wide as the one of plate(),
+    so that the writing stays where it was), focus_c (a column of its middle) and focus_e (the right end)."""
+    ss = 4
+    r = min(h / 2.0, radius * s)
+    out = []
+    for W, mirror in ((left, False), (int(np.ceil(r)), True)):
+        yy, xx = np.mgrid[0:h * ss, 0:W * ss].astype(np.float64) + 0.5
+        xx, yy = xx / ss, yy / ss
+        if mirror:
+            xx = W - xx
+        dist = np.hypot(np.clip(r - xx, 0, None), np.clip(np.abs(yy - h / 2.0) - (h / 2.0 - r), 0, None))
+        a = (dist <= r).astype(np.float64).reshape(h, ss, W, ss).mean(axis=(1, 3))
+        out.append(rgba(a[..., None] * FOCUS[None, None, :], a))
+    return out[0], np.repeat(np.concatenate([np.rint(FOCUS * 255), [255]]).astype(np.uint8)[None, None, :], h, axis=0), out[1]
+
+
+def row_picture(entry, w, h, s, d, chosen=False):
+    """The picture of one entry: its name and the line that explains it, smooth, on nothing; light, or dark for the
+    white plate of the chosen entry."""
     cls, title, desc, tag = entry
     img = np.zeros((h, w, 3))
     al = np.zeros((h, w))
@@ -442,11 +476,12 @@ def row_picture(entry, w, h, s, d):
         dx = d["desc_x"] * s
     if dx + dm.shape[1] > w or tx + tm.shape[1] > (dx if not d["two_lines"] else w):
         raise SystemExit("%s: the text of %s does not fit its row" % (ARGS.out, cls))
-    lay(img, al, tm, tx, ty, tb, TITLE)
-    lay(img, al, dm, dx, dy, db, DESC)
+    lay(img, al, tm, tx, ty, tb, ON_FOCUS if chosen else TITLE)
+    lay(img, al, dm, dx, dy, db, ON_FOCUS_SOFT if chosen else DESC)
     if tag:
         gm, gb = ink(tag.upper(), d["tag_px"] * s, 520, 0.16)
-        lay(img, al, gm, tx + tm.shape[1] + 18 * s, ty - (d["title_px"] - d["tag_px"]) * s * 0.30, gb, B.WARM * 0.92)
+        lay(img, al, gm, tx + tm.shape[1] + 18 * s, ty - (d["title_px"] - d["tag_px"]) * s * 0.30, gb,
+            ON_FOCUS_SOFT if chosen else B.WARM * 0.92)
     return rgba(img, al)
 
 
@@ -515,8 +550,17 @@ LOOK = dict(mark_right=420, mark_y=500, mark_r=250, col_x=150, head_base=300,
             title_px=36, desc_px=25, tag_px=15, pad=16, title_base=48, desc_base=88,
             plate=dict(fill=(np.array([0.62, 0.66, 0.76]), 0.075), border=(np.array([0.86, 0.90, 1.0]), 0.36),
                        radius=16, left=44, right_light=2.2),
+            focus_radius=22,
             count_y=890, count_px=26, count_left=162, bar=(162, 944, 420, 2),
             hint=True, hint_px=21, hint_base=1010, hint_center=False)
+# The rows of the menu of the systems of this computer: two lines each, as above, up to as many as there are entries
+# above; one line each for more, seen six at a time; and the names written by GRUB itself (systems_themes)
+LIST = dict(row_h=68, row_gap=8, rows=6, title_px=34, title_base=46)
+
+
+def count_size(s, d):
+    """The size of the letters that GRUB writes itself, on a screen of scale s"""
+    return max(16, int(round(d["count_px"] * s)))
 
 
 def theme_set(name, W, H, d):
@@ -528,6 +572,8 @@ def theme_set(name, W, H, d):
     save(name + "/select_w.png", wpc)
     save(name + "/select_c.png", cpc)
     save(name + "/select_e.png", epc)
+    for piece, pic in zip("wce", focus_plate(row_h, s, wpc.shape[1], d["focus_radius"])):
+        save("%s/focus_%s.png" % (name, piece), pic)
     mw = int(round(d["menu_w"] * s))
     mx = int(round(d["menu_x"] * s)) if "menu_x" in d else (W - mw) // 2
     if mx < 0 or mx + mw > W:
@@ -535,12 +581,13 @@ def theme_set(name, W, H, d):
     # (GRUB puts the picture of an entry after the left end of the bar, and before its right end; and
     # makes a menu at least as wide as its pictures and "Typical OS" in its font (gui_list.c), which
     # the picture leaves out, so that the menu is as wide as drawn)
-    count_px = max(16, int(round(d["count_px"] * s)))
+    count_px = count_size(s, d)
     f = font(count_px, 400)
     typical = sum(int(round(f.getlength(ch))) for ch in "Typical OS")
     iw = mw - wpc.shape[1] - epc.shape[1] - typical
     for e in ENTRIES + OTHER_PICTURES:
         save("%s/icons/%s.png" % (name, e[0]), row_picture(e, iw, row_h, s, d))
+        save("%s/icons/%s-on.png" % (name, e[0]), row_picture(e, iw, row_h, s, d, True))
     gap = int(round(d["row_gap"] * s))
     boot, made_from = boot_picture(W, H)
     save(name + "/boot.png", boot)
@@ -569,6 +616,10 @@ def theme_set(name, W, H, d):
         "  item_icon_space = 0", "  item_height = %d" % row_h, "  item_padding = 0",
         "  item_spacing = %d" % gap,
         '  selected_item_pixmap_style = "select_*.png"',
+        "  # (the chosen entry: a white plate and the picture of the entry in dark, together or not at all;",
+        "  # a GRUB without grub-9029 leaves both lines out and draws the plate above under the light one)",
+        '  selected_item_icon_suffix = "-on"',
+        '  selected_item_icon_pixmap_style = "focus_*.png"',
         "  scrollbar = false",
         "}",
     ]
@@ -605,8 +656,74 @@ def theme_set(name, W, H, d):
         ]
     with open(os.path.join(ARGS.out, name, "theme.txt"), "w") as fh:
         fh.write("\n".join(lines) + "\n")
+    systems_themes(name, s, dy, d, lines, wpc.shape[1], count_px)
     pf2(fname, count_px, 400, os.path.join(ARGS.out, "fonts", "jost-%d.pf2" % count_px))
     return fname, mname
+
+
+def systems_themes(name, s, dy, d, lines, left, count_px):
+    """The themes of the menu of the systems of this computer (usr/lib/libreelec/hades-systems-menu, which draws the
+    names of its entries into EFI/BOOT/hades-systems when the menu is turned on), from the one of the boot menu:
+
+      systems.txt       the names in pictures, two lines to a row: up to as many entries as the boot menu has
+      systems-list.txt  the same with one line to a row, for more; what does not fit scrolls, with a bar that says so
+      systems-text.txt  the names written by GRUB, one line to a row, where there are no pictures for this screen
+
+    A line "# hades-rows:" says how the names are drawn, in pixels, for the one that draws them: the size of the
+    letters and the line they stand on, of the name and of what is said of it (0 where there is no such line), and
+    where they start."""
+    head = "# LibreELEC Hades: the menu of the systems of this computer (written by make-boot-theme.py)"
+    pad = int(round(d["pad"] * s))
+    row_h = int(round(LIST["row_h"] * s))
+    gap = int(round(LIST["row_gap"] * s))
+    high = LIST["rows"] * (row_h + gap)
+    if d["menu_y"] * s + dy + high > d["count_y"] * s + dy:
+        raise SystemExit("%s: the list of systems is over the countdown" % name)
+    for piece, pic in zip("wce", focus_plate(row_h, s, left, d["focus_radius"])):
+        save("%s/focus-list_%s.png" % (name, piece), pic)
+    bar = max(3, int(round(6 * s)))
+    for piece, a in (("track", 0.16), ("thumb", 0.95)):
+        col = np.zeros((1, bar, 4), np.uint8)
+        col[..., :3] = np.rint(FOCUS * 255).astype(np.uint8)
+        col[..., 3] = int(round(a * 255))
+        save("%s/%s_c.png" % (name, piece), col)
+
+    def put(out, key, value):
+        at = [i for i, l in enumerate(out) if l.startswith("  %s = " % key) or l == "  %s = false" % key]
+        if len(at) != 1:
+            raise SystemExit("systems: %d lines of %s in the theme" % (len(at), key))
+        out[at[0]] = "  %s = %s" % (key, value)
+
+    def rows(title, title_base, desc, desc_base):
+        return "# hades-rows: left=%d title=%.2f title_base=%.2f desc=%.2f desc_base=%.2f" % (
+            pad, title * s, title_base * s, desc * s, desc_base * s)
+
+    lines = [l.replace(COUNTDOWN, SYSTEMS_COUNTDOWN) for l in lines]
+    if not any(SYSTEMS_COUNTDOWN in l for l in lines):
+        raise SystemExit("systems: no countdown in the theme")
+    two = [head, rows(d["title_px"], d["title_base"], d["desc_px"], d["desc_base"])] + lines[1:]
+    one = [head, rows(LIST["title_px"], LIST["title_base"], 0, 0)] + lines[1:]
+    for key, value in (("height", high), ("icon_height", row_h), ("item_height", row_h), ("item_spacing", gap),
+                       ("selected_item_icon_pixmap_style", '"focus-list_*.png"'),
+                       ("scrollbar", 'true\n  scrollbar_frame = "track_*.png"\n  scrollbar_thumb = "thumb_*.png"'
+                                     '\n  scrollbar_width = %d' % bar)):
+        # (the height of the menu, not the one of the countdown, which comes after it)
+        if key == "height":
+            i = one.index("+ boot_menu {")
+            i += next(k for k, l in enumerate(one[i:]) if l.startswith("  height = "))
+            one[i] = "  height = %d" % value
+        else:
+            put(one, key, value)
+    text = [head, "# (the names are written by GRUB, on the same plates)"] + one[2:]
+    size = min((abs(p - LIST["title_px"] * s), -p) for p in COUNT_SIZES)[1] * -1
+    for key, value in (("item_color", '"#f5f7ff"'), ("selected_item_color", '"#0b0b0d"'),
+                       ("item_font", '"Jost Regular %d"' % size), ("selected_item_font", '"Jost Regular %d"' % size),
+                       ("icon_width", pad), ("selected_item_pixmap_style", '"focus-list_*.png"')):
+        put(text, key, value)
+    text = [l for l in text if not l.startswith(("  selected_item_icon_", "  # (")) and not l.startswith("  # ")]
+    for f, body in (("systems.txt", two), ("systems-list.txt", one), ("systems-text.txt", text)):
+        with open(os.path.join(ARGS.out, name, f), "w") as fh:
+            fh.write("\n".join(body) + "\n")
 
 
 # The menu of syslinux on a BIOS computer: vesamenu.c32 at 1024x768, the mode that the VESA BIOS of every
@@ -652,8 +769,8 @@ def write_bios(d):
         "MENU COLOR title 0 #00000000 #00000000 none",
         "MENU COLOR unsel 0 #ffe6e8ee #00000000 none",
         "MENU COLOR hotkey 0 #ffe6e8ee #00000000 none",
-        "MENU COLOR sel 0 #ffffffff #26aab6d0 none",
-        "MENU COLOR hotsel 0 #ffffffff #26aab6d0 none",
+        "MENU COLOR sel 0 #ff0b0b0d #fff7f6f2 none",
+        "MENU COLOR hotsel 0 #ff0b0b0d #fff7f6f2 none",
         "MENU COLOR help 0 #ffa0a6b2 #00000000 none",
         "MENU COLOR timeout_msg 0 #ff9ea4b0 #00000000 none",
         "MENU COLOR timeout 0 #ffe6c8a0 #00000000 none",
@@ -689,7 +806,11 @@ def write_cfg(made):
     The fonts are loaded from hades_fonts: with Secure Boot GRUB is locked down (lockdown=y) and refuses a
     font from a disk (the shim_lock verifier, grub-core/kern/efi/sb.c), so it takes them from the memdisk
     that packages/tools/grub puts into bootx64.efi, the same files; otherwise from the boot partition, as
-    before. A GRUB without that memdisk, locked down, loads none: the text menu, as before."""
+    before. A GRUB without that memdisk, locked down, loads none: the text menu, as before.
+
+    Nothing of this is done where the boot partition has the file EFI/BOOT/hades-text, which the setting of the
+    text-only menu puts there: the menu is then written by the console of the firmware, which writes on every screen
+    of the computer, for one where the drawn menu is not seen."""
     lines = [
         "# LibreELEC Hades: the look of the boot menu (packages/tools/grub/theme, written by",
         "# make-boot-theme.py). A theme is used only in the mode it is drawn for, and the mode of the",
@@ -721,6 +842,7 @@ def write_cfg(made):
             out.append('%s  set hades_lines="%d"' % (indent, H))
         return out
 
+    start = len(lines)
     lines.append('if loadfont "${hades_fonts}/%s"; then' % fonts[0])
     lines += ['  loadfont "${hades_fonts}/%s"' % f for f in fonts[1:]]
     # (the terminal writes with the font that gfxterm_font names, or else with the last one loaded,
@@ -735,6 +857,8 @@ def write_cfg(made):
               "    if terminal_output gfxterm; then"]
     lines += pick("      ", [m for m in made if (m[1], m[2]) in FALLBACK])
     lines += ["      else", "        terminal_output console", "      fi", "    fi", "  fi", "fi"]
+    lines[start:] = ["# (not where the text-only menu was asked for: hades-text, see make-boot-theme.py)",
+                     'if [ ! -f "${prefix}/hades-text" ]; then'] + ["  " + l for l in lines[start:]] + ["fi"]
     # (GRUB's script has no && in a condition: the ifs are nested. A test of a file without a device is a
     # test of the boot partition, the root that GRUB was started from.)
     lines += [
@@ -782,6 +906,7 @@ def main():
     ARGS = p.parse_args()
     B = load_brand(ARGS.brand, ARGS.jost)
     d = LOOK
+    COUNT_SIZES.extend(sorted({count_size(geometry(W, H)[0], d) for W, H in SETS}))
     made = []
     for W, H in SETS:
         name = "%dx%d" % (W, H)

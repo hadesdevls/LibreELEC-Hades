@@ -1,0 +1,204 @@
+From 3932cfa10a39ae0d14db4150af20d6e77f4f7111 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:33:56 +0000
+Subject: [PATCH 2/2] gfxmenu: a picture of its own for the selected item
+
+A theme can give the selected item another box and another colour for
+its title, but its icon is the one that it has when it is not selected.
+Where the icon is the text of the item, drawn smooth because GRUB writes
+with fonts of one bit per pixel, the box of the selected item can then
+only be one that the same text can be read on.
+
+Two properties of boot_menu, both optional:
+
+selected_item_icon_suffix: the selected item takes the icon of the first
+of its classes that has one under the name of the class followed by this
+(with "-on", icons/hades-run-on.png). An item without one keeps its icon.
+
+selected_item_icon_pixmap_style: the box drawn under such an icon in
+place of the one of selected_item_pixmap_style, which stays the box of an
+item without one. So the box and the text that is read on it always come
+together, also where a picture is missing, and with a GRUB that knows
+neither property and leaves both out.
+
+Without the first one nothing changes.
+---
+ grub-core/gfxmenu/gui_list.c     | 60 ++++++++++++++++++++++++++++++--
+ grub-core/gfxmenu/icon_manager.c | 27 ++++++++++++++
+ include/grub/icon_manager.h      |  4 +++
+ 3 files changed, 89 insertions(+), 2 deletions(-)
+
+diff --git a/grub-core/gfxmenu/gui_list.c b/grub-core/gfxmenu/gui_list.c
+index 2ccd434..c372ae1 100644
+--- a/grub-core/gfxmenu/gui_list.c
++++ b/grub-core/gfxmenu/gui_list.c
+@@ -79,6 +79,11 @@ struct grub_gui_list_impl
+   grub_gfxmenu_box_t selected_item_box;
+   grub_gfxmenu_box_t item_box;
+ 
++  /* The selected item can have a picture of its own, and a box for it.  */
++  char *selected_item_icon_suffix;
++  char *selected_item_icon_box_pattern;
++  grub_gfxmenu_box_t selected_item_icon_box;
++
+   grub_gfxmenu_icon_manager_t icon_manager;
+ 
+   grub_gfxmenu_view_t view;
+@@ -95,12 +100,16 @@ list_destroy (void *vself)
+   grub_free (self->menu_box_pattern);
+   grub_free (self->item_box_pattern);
+   grub_free (self->selected_item_box_pattern);
++  grub_free (self->selected_item_icon_suffix);
++  grub_free (self->selected_item_icon_box_pattern);
+   if (self->menu_box)
+     self->menu_box->destroy (self->menu_box);
+   if (self->item_box)
+     self->item_box->destroy (self->item_box);
+   if (self->selected_item_box)
+     self->selected_item_box->destroy (self->selected_item_box);
++  if (self->selected_item_icon_box)
++    self->selected_item_icon_box->destroy (self->selected_item_icon_box);
+   if (self->icon_manager)
+     grub_gfxmenu_icon_manager_destroy (self->icon_manager);
+   if (self->scrollbar_thumb)
+@@ -156,6 +165,11 @@ check_boxes (list_impl_t self)
+                              self->selected_item_box_pattern,
+                              self->theme_dir);
+ 
++      if (self->selected_item_icon_box_pattern)
++	grub_gui_recreate_box (&self->selected_item_icon_box,
++			       self->selected_item_icon_box_pattern,
++			       self->theme_dir);
++
+       self->need_to_recreate_boxes = 0;
+     }
+ 
+@@ -234,6 +248,23 @@ get_item_icon (list_impl_t self, int item_index)
+   return grub_gfxmenu_icon_manager_get_icon (self->icon_manager, entry);
+ }
+ 
++/* The picture of the selected item that the theme has for it
++   (selected_item_icon_suffix), or 0.  */
++static struct grub_video_bitmap *
++get_selected_item_icon (list_impl_t self, int item_index)
++{
++  grub_menu_entry_t entry;
++
++  if (! self->selected_item_icon_suffix)
++    return 0;
++  entry = grub_menu_get_entry (self->view->menu, item_index);
++  if (! entry)
++    return 0;
++
++  return grub_gfxmenu_icon_manager_get_selected_icon (self->icon_manager, entry,
++						      self->selected_item_icon_suffix);
++}
++
+ static void
+ make_selected_item_visible (list_impl_t self)
+ {
+@@ -402,9 +433,22 @@ draw_menu (list_impl_t self, int num_shown_items)
+       int icon_top_offset;
+       int viewport_width;
+ 
++      icon = is_selected ? get_selected_item_icon (self, menu_index) : 0;
++      if (icon && self->selected_item_icon_box)
++	{
++	  /* The box that goes with the picture: as large as the other one,
++	     whatever the width of its ends.  */
++	  grub_gfxmenu_box_t box = self->selected_item_icon_box;
++
++	  box->set_content_size (box, cwidth - box->get_left_pad (box)
++				 - box->get_right_pad (box), text_box_height);
++	  box->draw (box, 0, item_top + max_toppad - box->get_top_pad (box));
++	}
++      else if (is_selected)
++	selbox->draw (selbox, 0, item_top + sel_box_top_offset);
++
+       if (is_selected)
+         {
+-          selbox->draw (selbox, 0, item_top + sel_box_top_offset);
+           font = self->selected_item_font;
+           color = sel_color;
+           text_top_offset = sel_text_top_offset;
+@@ -423,7 +467,8 @@ draw_menu (list_impl_t self, int num_shown_items)
+           viewport_width = item_viewport_width;
+         }
+ 
+-      icon = get_item_icon (self, menu_index);
++      if (icon == 0)
++	icon = get_item_icon (self, menu_index);
+       if (icon != 0)
+         grub_video_blit_bitmap (icon, GRUB_VIDEO_BLIT_BLEND,
+                                 max_leftpad,
+@@ -775,6 +820,17 @@ list_set_property (void *vself, const char *name, const char *value)
+           self->selected_item_box_pattern_inherit = 0;
+         }
+     }
++  else if (grub_strcmp (name, "selected_item_icon_suffix") == 0)
++    {
++      grub_free (self->selected_item_icon_suffix);
++      self->selected_item_icon_suffix = value ? grub_strdup (value) : 0;
++    }
++  else if (grub_strcmp (name, "selected_item_icon_pixmap_style") == 0)
++    {
++      self->need_to_recreate_boxes = 1;
++      grub_free (self->selected_item_icon_box_pattern);
++      self->selected_item_icon_box_pattern = value ? grub_strdup (value) : 0;
++    }
+   else if (grub_strcmp (name, "scrollbar_frame") == 0)
+     {
+       self->need_to_recreate_scrollbar = 1;
+diff --git a/grub-core/gfxmenu/icon_manager.c b/grub-core/gfxmenu/icon_manager.c
+index 1894682..cdd9da6 100644
+--- a/grub-core/gfxmenu/icon_manager.c
++++ b/grub-core/gfxmenu/icon_manager.c
+@@ -255,3 +255,30 @@ grub_gfxmenu_icon_manager_get_icon (grub_gfxmenu_icon_manager_t mgr,
+     icon = get_icon_by_class (mgr, c->name);
+   return icon;
+ }
++
++/* The same for the picture that ENTRY has while it is the selected one: the
++   icon of the first class that has one under its name followed by SUFFIX.
++   0 when no class has one.  */
++struct grub_video_bitmap *
++grub_gfxmenu_icon_manager_get_selected_icon (grub_gfxmenu_icon_manager_t mgr,
++					     grub_menu_entry_t entry,
++					     const char *suffix)
++{
++  struct grub_menu_entry_class *c;
++  struct grub_video_bitmap *icon;
++
++  icon = 0;
++  for (c = entry->classes; c && ! icon; c = c->next)
++    {
++      char *name = grub_xasprintf ("%s%s", c->name, suffix);
++
++      if (! name)
++	{
++	  grub_errno = GRUB_ERR_NONE;
++	  return 0;
++	}
++      icon = get_icon_by_class (mgr, name);
++      grub_free (name);
++    }
++  return icon;
++}
+diff --git a/include/grub/icon_manager.h b/include/grub/icon_manager.h
+index 81c4884..ce3a4de 100644
+--- a/include/grub/icon_manager.h
++++ b/include/grub/icon_manager.h
+@@ -36,6 +36,10 @@ void grub_gfxmenu_icon_manager_set_icon_size (grub_gfxmenu_icon_manager_t mgr,
+ struct grub_video_bitmap *
+ grub_gfxmenu_icon_manager_get_icon (grub_gfxmenu_icon_manager_t mgr,
+                                     grub_menu_entry_t entry);
++struct grub_video_bitmap *
++grub_gfxmenu_icon_manager_get_selected_icon (grub_gfxmenu_icon_manager_t mgr,
++					     grub_menu_entry_t entry,
++					     const char *suffix);
+ 
+ #endif /* GRUB_ICON_MANAGER_HEADER */
+ 
+-- 
+2.53.0
+
