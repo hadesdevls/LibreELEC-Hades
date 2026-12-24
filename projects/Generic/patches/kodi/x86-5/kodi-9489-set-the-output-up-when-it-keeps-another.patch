@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:28:31 +0000
+Subject: [PATCH] [Hades][GBM] Set the output up when it keeps another
+ mastering
+
+The mastering display of each picture is told live. Where the driver
+refuses one, the renderer is made again for the next picture, as its
+parameters differ from those that it was made for. They do not when the
+refused one is the first of the video, after another one was taken: the
+output then kept the wrong one for as long as those pictures lasted.
+
+Remember that the output keeps another one than that of the picture,
+and make the renderer again in that case too, once.
+
+Found by reading the code. No driver is known to refuse only one
+of them.
+
+Fixes: ddfad32ced0e ("[Hades][GBM] Tell the display a new mastering display live")
+---
+ xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp | 6 ++++--
+ xbmc/windowing/WinSystem.h                              | 4 ++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp                     | 7 +++++++
+ xbmc/windowing/gbm/WinSystemGbm.h                       | 4 ++++
+ 4 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 5f2331672da5e13ab9e332d2cfdd6b4f51277299..8701d649c1bd06efca5ab8c31d4048d562279603 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -156,11 +156,13 @@ bool CRenderManager::Configure(const VideoPicture& picture,
+       return true;
+ 
+     // (Hades: m_picture keeps the mastering display that the renderer was set up with: where the
+-    // output does not take another one live, the next picture asks for the renderer again)
++    // output does not take another one live, the next picture asks for the renderer again. So does
++    // one like m_picture where the output took another one before, and did not take this one back)
+     if (m_pRenderer != nullptr &&
+         m_picture.IsSameParams(picture, m_pRenderer->SupportsLiveHDRMetadata()) &&
+         m_orientation == orientation && m_NumberBuffers == buffers && m_lookAhead == lookAhead &&
+-        !m_pRenderer->ConfigChanged(picture))
++        !m_pRenderer->ConfigChanged(picture) &&
++        !CServiceBroker::GetWinSystem()->TakeHDRMetadataKept())
+     {
+       const bool fpsChanged = m_fps != fps;
+       if (fpsChanged)
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 918d2c767e7a2ee97dd45c74e697d76945ddbf8c..45b01dae76ca5bb9390e8f555b393965ca832a9a 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -553,6 +553,10 @@ public:
+   //! Hades: SetHDRFrame() gives the display the static metadata of each picture, its mastering
+   //! display among them: another one needs no other renderer.
+   virtual bool SupportsLiveHDRMetadata() const { return false; }
++  //! Hades: whether the output kept another mastering display than that of the picture shown, which
++  //! the driver refused: it is to be set up again, also for the picture that it was set up with.
++  //! Told once.
++  virtual bool TakeHDRMetadataKept() { return false; }
+   //! Hades: the payload of the HDR10+ vendor-specific InfoFrame of the picture of the frame that
+   //! is drawn now (VideoPicture::hdr10PlusVsif), nothing for one without. Called for each frame
+   //! of a video whose HDR SetHDR() passes through; a window system that can send it does, with
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 5f153cf3fbc2c76ee1b95519a8710af32c4bf6ab..113facd5daff8261242551b9d094e20a41ee370d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -8192,6 +8192,7 @@ void CWinSystemGbm::NoteSourceColour(const VideoPicture* picture)
+ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+ {
+   // Hades: no HDR is signalled until this request says otherwise (FillCaptureHdrMetadata())
++  m_masteringKept = false;
+   m_frameLight = {};
+   NoteOutputHdrMetadata(nullptr, false);
+   VideoSeen();
+@@ -8419,6 +8420,7 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+     memcpy(m_frameLight.metadata.data(), &hdr_metadata, sizeof(hdr_metadata));
+     m_frameLight.id = m_hdrBlob.Get();
+     m_frameLight.sent = m_frameLight.source.Limited(m_frameLight.limit);
++    m_frameLight.first = m_frameLight.sent.display;
+   }
+ 
+   return outcome.Sent();
+@@ -8493,6 +8495,8 @@ void CWinSystemGbm::SetHDRLight(const KODI::WINDOWING::HDRLight& light, bool tun
+     return;
+   levels.deferred = false;
+   const auto want = levels.source.Limited(levels.limit);
++  if (want.display == levels.sent.display)
++    m_masteringKept = false;
+   if (want == levels.sent || levels.id != m_hdrBlob.Get() || levels.id != m_queuedHdrMetadata ||
+       (m_eotf != KODI::UTILS::Eotf::PQ && m_eotf != KODI::UTILS::Eotf::HLG))
+     return;
+@@ -8536,6 +8540,8 @@ void CWinSystemGbm::SetHDRLight(const KODI::WINDOWING::HDRLight& light, bool tun
+ 
+ void CWinSystemGbm::MasteringKept()
+ {
++  // (one like that of the renderer is only another for the output where it took one in between)
++  m_masteringKept = m_frameLight.sent.display != m_frameLight.first;
+   if (m_liveHdrMetadata.exchange(false))
+     CLog::Log(LOGWARNING, "HDR: the output did not take another mastering display in the middle of a "
+                           "video: from now on the output is set up again for each");
+@@ -9335,6 +9341,7 @@ void CWinSystemGbm::SettleHDR()
+       m_frameLight.id = m_frameLight.next;
+       m_frameLight.sent = m_frameLight.pending;
+       m_frameLight.refusalTold = false;
++      m_masteringKept = false;
+     }
+     // (the light levels alone never set the output up again; a mastering display does, as before)
+     else if (settled == CHDRSignal::Settled::REFUSED &&
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index d6c091557ce422c7d956530500d09de841cf8bc5..53fd48f6628e4745305e1defecd046d9cf018001 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -333,6 +333,7 @@ public:
+   void NoteSourceColour(const VideoPicture* picture);
+   void SetHDRFrame(const KODI::WINDOWING::HDRFrame& frame) override;
+   bool SupportsLiveHDRMetadata() const override { return m_liveHdrMetadata; }
++  bool TakeHDRMetadataKept() override { return m_masteringKept.exchange(false); }
+   void SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& payload) override;
+   bool IsHDRDisplay() override;
+   CHDRCapabilities GetDisplayHDRCapabilities() const override;
+@@ -1528,6 +1529,8 @@ private:
+   //! Hades: SupportsLiveHDRMetadata(): no longer once the driver refused another mastering display
+   //! that came with a picture, so that the renderer is made for it again, with a modeset
+   std::atomic<bool> m_liveHdrMetadata{true};
++  //! ... and TakeHDRMetadataKept()
++  std::atomic<bool> m_masteringKept{false};
+   //! Hades: follow the static metadata of the pictures within one playback configuration. The
+   //! active blob stays alive until the kernel confirms the replacement, as in SetHDR().
+   struct FrameLight
+@@ -1535,6 +1538,7 @@ private:
+     KODI::WINDOWING::HDRLight source;
+     KODI::WINDOWING::HDRLight sent;
+     KODI::WINDOWING::HDRLight pending;
++    KODI::WINDOWING::HDRMastering first; //!< the mastering display that the output was set up with
+     std::array<uint8_t, CHDROutputRead::BLOB_SIZE> metadata{};
+     uint16_t limit{UINT16_MAX};
+     uint64_t id{0};
