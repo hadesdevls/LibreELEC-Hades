@@ -1,0 +1,175 @@
+From 5561c34ae7431d456ca9dfb422cc8a098efe702f Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:41:57 +0000
+Subject: [PATCH 9033/9033] efibootnext: find a boot entry by what it says
+
+bootnext takes a number, which says nothing of what it starts. The
+firmware can give the number of an entry that went to another one, and
+a disk that starts another computer finds other entries there under the
+same numbers.
+
+bootentry VARIABLE SHA256 [XXXX] sets a variable to the number of the
+entry of BootOrder whose variable has that SHA-256 (as sha256sum says it
+of the file of efivarfs in Linux), Boot#### first where it is given. It
+is false where there is none, so that a script can leave that system
+out of its menu.
+---
+ grub-core/commands/efi/efibootnext.c | 124 ++++++++++++++++++++++++++-
+ 1 file changed, 123 insertions(+), 1 deletion(-)
+
+diff --git a/grub-core/commands/efi/efibootnext.c b/grub-core/commands/efi/efibootnext.c
+index b52937a..160aa0a 100644
+--- a/grub-core/commands/efi/efibootnext.c
++++ b/grub-core/commands/efi/efibootnext.c
+@@ -33,9 +33,11 @@
+ 
+ #include <grub/charset.h>
+ #include <grub/command.h>
++#include <grub/crypto.h>
+ #include <grub/dl.h>
+ #include <grub/efi/api.h>
+ #include <grub/efi/efi.h>
++#include <grub/env.h>
+ #include <grub/err.h>
+ #include <grub/i18n.h>
+ #include <grub/misc.h>
+@@ -156,10 +158,129 @@ grub_cmd_bootnext (grub_command_t cmd __attribute__ ((unused)),
+   return GRUB_ERR_NONE;
+ }
+ 
+-static grub_command_t cmd;
++#define SHA256_SIZE 32
++
++/*
++ * Whether the boot entry ENTRY is the one whose SHA-256 is SUM: the sum of
++ * its attributes as a variable (four bytes) and its contents, as efivarfs of
++ * Linux gives it, so that "sha256sum /sys/firmware/efi/efivars/Boot0003-..."
++ * says it.
++ */
++static int
++entry_is (grub_uint16_t entry, const grub_uint8_t *sum)
++{
++  grub_guid_t global = GRUB_EFI_GLOBAL_VARIABLE_GUID;
++  char varname[sizeof ("Boot####")];
++  grub_uint8_t is[SHA256_SIZE];
++  grub_efi_uint32_t attributes = 0;
++  grub_size_t size = 0;
++  void *data = NULL;
++  grub_uint8_t *whole;
++  int same = 0;
++
++  grub_snprintf (varname, sizeof (varname), "Boot%04X", (unsigned) entry);
++  if (grub_efi_get_variable_with_attributes (varname, &global, &size, &data,
++					     &attributes) != GRUB_EFI_SUCCESS
++      || data == NULL)
++    return 0;
++
++  whole = grub_malloc (sizeof (attributes) + size);
++  if (whole != NULL)
++    {
++      grub_memcpy (whole, &attributes, sizeof (attributes));
++      grub_memcpy (whole + sizeof (attributes), data, size);
++      grub_crypto_hash (GRUB_MD_SHA256, is, whole, sizeof (attributes) + size);
++      same = grub_memcmp (is, sum, sizeof (is)) == 0;
++    }
++  grub_errno = GRUB_ERR_NONE;
++  grub_free (whole);
++  grub_free (data);
++
++  return same;
++}
++
++/*
++ * bootentry VARIABLE SHA256 [XXXX]
++ *
++ * The number of a boot entry says nothing of what it starts: the firmware can
++ * give it to another one, and a disk that is taken to another computer finds
++ * other entries under the same numbers.  This finds the entry that is byte
++ * for byte the one that is meant, among those of BootOrder, XXXX first.
++ */
++static grub_err_t
++grub_cmd_bootentry (grub_command_t cmd __attribute__ ((unused)),
++		    int argc, char **args)
++{
++  grub_guid_t global = GRUB_EFI_GLOBAL_VARIABLE_GUID;
++  grub_uint8_t sum[SHA256_SIZE];
++  grub_uint8_t *order = NULL;
++  grub_size_t size = 0, i;
++  unsigned long first = 0;
++  char number[sizeof ("####")];
++
++  if (argc < 2 || argc > 3)
++    return grub_error (GRUB_ERR_BAD_ARGUMENT,
++		       N_("two or three arguments expected"));
++
++  for (i = 0; i < sizeof (sum); i++)
++    {
++      char byte[3] = { 0, 0, 0 };
++
++      if (grub_isxdigit (args[1][2 * i]) && grub_isxdigit (args[1][2 * i + 1]))
++	grub_memcpy (byte, args[1] + 2 * i, 2);
++      else
++	break;
++      sum[i] = grub_strtoul (byte, NULL, 16);
++    }
++  if (i < sizeof (sum) || args[1][2 * i] != '\0')
++    return grub_error (GRUB_ERR_BAD_ARGUMENT, N_("invalid SHA-256 `%s'"),
++		       args[1]);
++
++  if (argc == 3)
++    {
++      const char *end;
++
++      first = grub_strtoul (args[2], &end, 16);
++      if (grub_errno != GRUB_ERR_NONE)
++	return grub_errno;
++      if (end == args[2] || *end != '\0' || first > 0xffff)
++	return grub_error (GRUB_ERR_BAD_ARGUMENT,
++			   N_("invalid boot entry number `%s'"), args[2]);
++    }
++
++  if (grub_efi_get_variable ("BootOrder", &global, &size,
++			     (void **) &order) != GRUB_EFI_SUCCESS
++      || order == NULL)
++    size = 0;
++  grub_errno = GRUB_ERR_NONE;
++
++  /* XXXX in a first round, the others in a second one.  */
++  for (i = argc == 3 ? 0 : size / 2; i < 2 * (size / 2); i++)
++    {
++      grub_size_t at = i % (size / 2);
++      grub_uint16_t entry = order[2 * at] | (order[2 * at + 1] << 8);
++
++      if ((i < size / 2) != (argc == 3 && entry == first)
++	  || ! entry_is (entry, sum))
++	continue;
++      grub_free (order);
++      grub_snprintf (number, sizeof (number), "%04X", (unsigned) entry);
++      return grub_env_set (args[0], number);
++    }
++  grub_free (order);
++
++  /* Not an error to be shown: a script asks this.  */
++  return grub_error (GRUB_ERR_TEST_FAILURE, N_("no such boot entry"));
++}
++
++static grub_command_t cmd, cmd_bootentry;
+ 
+ GRUB_MOD_INIT (efibootnext)
+ {
++  cmd_bootentry =
++    grub_register_command ("bootentry", grub_cmd_bootentry,
++			   N_("VARIABLE SHA256 [XXXX]"),
++			   N_("Set VARIABLE to the number of the EFI boot entry with that SHA-256."));
+   cmd = grub_register_command ("bootnext", grub_cmd_bootnext,
+                                N_("[0x]XXXX"),
+                                N_("Set EFI BootNext to Boot####."));
+@@ -168,4 +289,5 @@ GRUB_MOD_INIT (efibootnext)
+ GRUB_MOD_FINI (efibootnext)
+ {
+   grub_unregister_command (cmd);
++  grub_unregister_command (cmd_bootentry);
+ }
+-- 
+2.53.0
+

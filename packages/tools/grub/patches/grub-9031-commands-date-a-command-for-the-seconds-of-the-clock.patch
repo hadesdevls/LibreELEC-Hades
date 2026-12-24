@@ -1,0 +1,92 @@
+From 4422bddee96988560b7302338451e1d13e973364 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:41:56 +0000
+Subject: [PATCH 9031/9033] commands/date: a command for the seconds of the
+ clock
+
+A script can compare numbers and has no arithmetic, so it cannot tell
+whether ten minutes went by between two starts: datehook gives it the
+year, the hour and the minute, each on its own.
+
+unixtime VARIABLE [SECONDS] sets a variable to the seconds since 1970
+that the clock of the computer says, and SECONDS more. It fails where
+the clock cannot be read or says a date that there is not.
+---
+ grub-core/commands/date.c | 46 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/grub-core/commands/date.c b/grub-core/commands/date.c
+index 5cb4faf..b8aab0c 100644
+--- a/grub-core/commands/date.c
++++ b/grub-core/commands/date.c
+@@ -23,6 +23,7 @@
+ #include <grub/datetime.h>
+ #include <grub/command.h>
+ #include <grub/i18n.h>
++#include <grub/env.h>
+ 
+ GRUB_MOD_LICENSE ("GPLv3+");
+ 
+@@ -133,10 +134,52 @@ fail:
+   return grub_error (GRUB_ERR_BAD_ARGUMENT, "invalid datetime");
+ }
+ 
+-static grub_command_t cmd;
++/* unixtime VARIABLE [SECONDS]: a script has no arithmetic, and "is it less
++   than ten minutes since" is what it wants to know of a clock.  */
++static grub_err_t
++grub_cmd_unixtime (grub_command_t cmd __attribute__ ((unused)),
++		   int argc, char **args)
++{
++  struct grub_datetime datetime;
++  grub_int64_t nix;
++  unsigned long more = 0;
++  char text[sizeof ("-9223372036854775808")];
++
++  if (argc < 1 || argc > 2)
++    return grub_error (GRUB_ERR_BAD_ARGUMENT,
++		       N_("one or two arguments expected"));
++
++  if (argc == 2)
++    {
++      const char *end;
++
++      more = grub_strtoul (args[1], &end, 10);
++      if (grub_errno)
++	return grub_errno;
++      if (end == args[1] || *end)
++	return grub_error (GRUB_ERR_BAD_ARGUMENT,
++			   N_("unrecognized number"));
++    }
++
++  if (grub_get_datetime (&datetime))
++    return grub_errno;
++
++  /* A clock without its battery can say the month 0.  */
++  if (! grub_datetime2unixtime (&datetime, &nix))
++    return grub_error (GRUB_ERR_BAD_DEVICE, "invalid datetime");
++
++  grub_snprintf (text, sizeof (text), "%lld", (long long) (nix + more));
++  return grub_env_set (args[0], text);
++}
++
++static grub_command_t cmd, cmd_unixtime;
+ 
+ GRUB_MOD_INIT(date)
+ {
++  cmd_unixtime =
++    grub_register_command ("unixtime", grub_cmd_unixtime,
++			   N_("VARIABLE [SECONDS]"),
++			   N_("Set VARIABLE to the seconds since 1970 of the current datetime, and SECONDS more."));
+   cmd =
+     grub_register_command ("date", grub_cmd_date,
+ 			   N_("[[year-]month-day] [hour:minute[:second]]"),
+@@ -146,4 +189,5 @@ GRUB_MOD_INIT(date)
+ GRUB_MOD_FINI(date)
+ {
+   grub_unregister_command (cmd);
++  grub_unregister_command (cmd_unixtime);
+ }
+-- 
+2.53.0
+

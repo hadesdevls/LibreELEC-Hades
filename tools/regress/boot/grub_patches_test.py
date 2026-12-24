@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""Two changes of Hades to GRUB, compiled for this computer with stand-ins for the firmware and the disk.
+"""Changes of Hades to GRUB, compiled for this computer with stand-ins for the firmware and the disk.
 
 grub-9028 (video/efi_gop.c): which of the outputs of the graphics the boot menu is drawn on. The function that chooses it
 runs here on lists of outputs: with and without a screen, with no usable mode, the console of the firmware.
 grub-9029 (gfxmenu/icon_manager.c): the picture that the selected item has of its own, and what is taken without one.
+grub-9030 (normal/menu.c): what an entry is told of who chose it, a key or the end of the wait.
+grub-9031 (commands/date.c): unixtime, the seconds of the clock, and what it does without a clock or with a date that there
+is not.
+grub-9032 (disk/efi/efidisk.c): a write ends when it is on the disk, and one that does not get there is an error.
+grub-9033 (commands/efi/efibootnext.c): bootentry, the number of the boot entry with that SHA-256, or none.
 
 Each mutation must fail a check. No firmware and no disk: only the work folder.
 
 usage: grub_patches_test.py <sources of GRUB> <folder of the patches> <work folder>
 """
 import glob
+import hashlib
 import os
 import re
 import shutil
@@ -167,6 +173,174 @@ int main (int argc, char **argv)
 }
 '''
 
+# (what a command of GRUB needs)
+COMMAND = COMMON + r'''
+#include <stdint.h>
+#include <ctype.h>
+#include <errno.h>
+typedef int grub_err_t;
+typedef int64_t grub_int64_t;
+typedef uint32_t grub_uint32_t;
+typedef uint16_t grub_uint16_t;
+typedef uint8_t grub_uint8_t;
+typedef size_t grub_size_t;
+typedef void *grub_command_t;
+enum { GRUB_ERR_BAD_ARGUMENT = 10, GRUB_ERR_BAD_DEVICE, GRUB_ERR_OUT_OF_RANGE, GRUB_ERR_BAD_NUMBER, GRUB_ERR_TEST_FAILURE, GRUB_ERR_WRITE_ERROR };
+#define N_(s) s
+#define grub_dprintf(...) ((void) 0)
+#define grub_snprintf snprintf
+#define grub_memcpy memcpy
+#define grub_memcmp memcmp
+#define grub_isxdigit(c) isxdigit ((unsigned char) (c))
+static const char *names[] = { [10] = "bad argument", "no clock", "too large", "bad number", "false", "not written" };
+static int grub_error (int e, const char *f, ...) { (void) f; return grub_errno = e; }
+static unsigned long grub_strtoul (const char *s, const char **end, int base)
+{
+  char *e;
+  errno = 0;
+  unsigned long v = *s == '-' ? (e = (char *) s, 0) : strtoul (s, &e, base);
+  if (end) *end = e;
+  if (e == s) grub_error (GRUB_ERR_BAD_NUMBER, "");
+  else if (errno) grub_error (GRUB_ERR_OUT_OF_RANGE, "");
+  return v;
+}
+static int grub_env_set (const char *n, const char *v) { printf ("%s=%s ", n, v); return 0; }
+static int ended (int err)
+{
+  printf ("%s%s%s\n", err ? names[err] : "true", (err != 0) != (grub_errno != 0) ? ", an error is left" : "", live ? ", memory is lost" : "");
+  return 0;
+}
+'''
+
+MENU = COMMAND + r'''
+typedef struct grub_menu_entry { int n; } *grub_menu_entry_t;
+typedef struct grub_menu { struct grub_menu_entry e[4]; } *grub_menu_t;
+static char **turn;                     /* what happens in the menu, one after another: <entry>k (a key) or <entry>w (the wait) */
+static int exported;
+static struct { int unused; } execution_callback;
+static int run_menu (grub_menu_t m, int nested, int *auto_boot, int *notify_boot)
+{
+  (void) m; (void) nested;
+  if (!*turn) return -1;
+  *notify_boot = 1;
+  *auto_boot = (*turn)[1] == 'w';
+  return *(*turn++) - '0';
+}
+static grub_menu_entry_t grub_menu_get_entry (grub_menu_t m, int n) { return n < 4 ? &m->e[n] : 0; }
+static int quiet_start (void) { return 0; }
+static void grub_cls (void) { }
+static int grub_env_export (const char *n) { exported = !strcmp (n, "chosen_by"); return 0; }
+static void started (grub_menu_entry_t e) { printf ("entry %d%s; ", e->n, exported ? "" : " (not exported)"); exported = 0; }
+static void grub_menu_execute_with_fallback (grub_menu_t m, grub_menu_entry_t e, int a, void *c, void *d) { (void) m; (void) a; (void) c; (void) d; started (e); }
+static void grub_menu_execute_entry (grub_menu_entry_t e, int a) { (void) a; started (e); }
+@CODE@
+int main (int argc, char **argv)
+{
+  struct grub_menu m = { { { 0 }, { 1 }, { 2 }, { 3 } } };
+  (void) argc;
+  turn = argv + 1;
+  return ended (show_menu (&m, 0, 0));
+}
+'''
+
+DATE = COMMAND + r'''
+#include <stdbool.h>
+@DATETIME@
+static const char *clock_says;          /* year-month-day-hour-minute-second, or "none" */
+static int grub_get_datetime (struct grub_datetime *d)
+{
+  int v[6];
+  if (sscanf (clock_says, "%d-%d-%d-%d-%d-%d", v, v + 1, v + 2, v + 3, v + 4, v + 5) != 6) return grub_error (GRUB_ERR_BAD_DEVICE, "");
+  d->year = v[0]; d->month = v[1]; d->day = v[2]; d->hour = v[3]; d->minute = v[4]; d->second = v[5];
+  return 0;
+}
+@CODE@
+/* <what the clock says> <arguments of unixtime> */
+int main (int argc, char **argv) { clock_says = argv[1]; return ended (grub_cmd_unixtime (0, argc - 2, argv + 2)); }
+'''
+
+DISK = COMMAND + r'''
+typedef unsigned long long grub_disk_addr_t;
+typedef int grub_efi_status_t;
+enum { GRUB_EFI_SUCCESS, GRUB_EFI_UNSUPPORTED = 3, GRUB_EFI_DEVICE_ERROR = 7, GRUB_EFI_NO_MEDIA = 12 };
+typedef struct grub_efi_block_io { grub_efi_status_t (*flush_blocks) (struct grub_efi_block_io *); } grub_efi_block_io_t;
+struct grub_efidisk_data { grub_efi_block_io_t *block_io; };
+struct grub_disk { const char *name; void *data; };
+static int writes, flushes;
+static grub_efi_status_t grub_efidisk_readwrite (struct grub_disk *d, grub_disk_addr_t s, grub_size_t n, char *b, int wr)
+{ (void) d; (void) s; (void) n; (void) b; printf (wr ? "write " : "READ "); return writes; }
+static grub_efi_status_t flush (grub_efi_block_io_t *io) { (void) io; printf ("flush "); return flushes; }
+@CODE@
+/* <what the firmware says of the write> <and of the flush> */
+int main (int argc, char **argv)
+{
+  grub_efi_block_io_t io = { flush };
+  struct grub_efidisk_data data = { &io };
+  struct grub_disk disk = { "hd0", &data };
+  (void) argc;
+  writes = atoi (argv[1]); flushes = atoi (argv[2]);
+  return ended (grub_efidisk_write (&disk, 1, 1, "x"));
+}
+'''
+
+BOOT = COMMAND + r'''
+typedef int grub_efi_status_t;
+typedef uint32_t grub_efi_uint32_t;
+typedef struct { int unused; } grub_guid_t;
+#define GRUB_EFI_SUCCESS 0
+#define GRUB_EFI_NOT_FOUND 14
+#define GRUB_EFI_GLOBAL_VARIABLE_GUID { 0 }
+#define GRUB_MD_SHA256 0
+static char **vars;                     /* <name>=<attributes>:<contents in hexadecimal> */
+static int grub_efi_get_variable_with_attributes (const char *name, const grub_guid_t *g, grub_size_t *size, void **data, grub_uint32_t *attributes)
+{
+  (void) g;
+  *data = 0; *size = 0;
+  for (char **v = vars; *v; v++)
+    {
+      size_t n = strlen (name);
+      unsigned a, byte;
+      if (strncmp (*v, name, n) || (*v)[n] != '=') continue;
+      const char *hex = strchr (*v, ':') + 1;
+      sscanf (*v + n + 1, "%u", &a);
+      if (attributes) *attributes = a;
+      unsigned char *b = grub_malloc (strlen (hex) / 2);
+      for (; sscanf (hex, "%2x", &byte) == 1; hex += 2) b[(*size)++] = byte;
+      *data = b;
+      return GRUB_EFI_SUCCESS;
+    }
+  grub_errno = GRUB_ERR_BAD_DEVICE;
+  return GRUB_EFI_NOT_FOUND;
+}
+static int grub_efi_get_variable (const char *name, const grub_guid_t *g, grub_size_t *size, void **data)
+{ return grub_efi_get_variable_with_attributes (name, g, size, data, 0); }
+/* (SHA-256 of the computer that runs this test) */
+static void grub_crypto_hash (int md, void *out, const void *in, grub_size_t n)
+{
+  char line[80] = "";
+  char order[4096] = "printf '";
+  unsigned byte;
+  (void) md;
+  for (grub_size_t i = 0; i < n; i++) sprintf (order + strlen (order), "\\%03o", ((const unsigned char *) in)[i]);
+  strcat (order, "' | sha256sum");
+  FILE *f = popen (order, "r");
+  if (!f || !fgets (line, sizeof (line), f)) abort ();
+  pclose (f);
+  for (int i = 0; i < 32; i++) { sscanf (line + 2 * i, "%2x", &byte); ((unsigned char *) out)[i] = byte; }
+}
+@CODE@
+/* <arguments of bootentry>, between blanks, and the variables of the firmware */
+int main (int argc, char **argv)
+{
+  char *a[8];
+  int n = 0;
+  (void) argc;
+  vars = argv + 2;
+  for (char *s = strtok (argv[1], " "); s; s = strtok (0, " ")) a[n++] = s;
+  return ended (grub_cmd_bootentry (0, n, a));
+}
+'''
+
 # an output: a device, a usable mode, the size of the EDID in use and of the one that was read (-1: none)
 SCREEN, EMPTY, CONSOLE, OFF = '1,1,128,128', '1,1,-1,-1', '0,1,-1,-1', '1,0,128,128'
 GOPS = (
@@ -192,6 +366,65 @@ ICONS = (
     ('no class', [' a.png a-on.png ', ''], '- -'),
     ('no memory: none, and no error is left behind', [' a.png a-on.png ', 'a', 'x'], 'a.png -'),
 )
+MENUS = (
+    ('the end of the wait', ['1w'], 'chosen_by=timeout entry 1; true'),
+    ('a key', ['1k'], 'chosen_by=person entry 1; true'),
+    ('a key after an entry that came back, and the other way round', ['1w', '2k', '0w'],
+     'chosen_by=timeout entry 1; chosen_by=person entry 2; chosen_by=timeout entry 0; true'),
+    ('no such entry', ['7w', '1k'], 'chosen_by=person entry 1; true'),
+)
+DATES = (
+    ('the seconds since 1970', ['2026-12-22-19-28-51', 'x'], 'x=1797967731 true'),
+    ('and ten minutes more', ['2026-12-22-19-28-51', 'x', '600'], 'x=1797968331 true'),
+    ('the end of February in a leap year', ['2028-2-29-0-0-0', 'x'], 'x=1835395200 true'),
+    ('beyond 2038', ['2040-1-1-0-0-0', 'x'], 'x=2208988800 true'),
+    ('the clock begins anew without its battery', ['2000-1-1-0-0-10', 'x'], 'x=946684810 true'),
+    ('a clock that cannot be read', ['none', 'x'], 'no clock'),
+    ('a month that there is not', ['2026-0-1-0-0-0', 'x'], 'no clock'),
+    ('an hour that there is not', ['2026-1-1-31-0-0', 'x'], 'no clock'),
+    ('no variable', ['2026-1-1-0-0-0'], 'bad argument'),
+    ('too many words', ['2026-1-1-0-0-0', 'x', '1', '2'], 'bad argument'),
+    ('seconds that are no number', ['2026-1-1-0-0-0', 'x', 'ten'], 'bad number'),
+    ('seconds with something after them', ['2026-1-1-0-0-0', 'x', '10m'], 'bad argument'),
+)
+WRITES = (
+    ('written, and then on the disk', ['0', '0'], 'write flush true'),
+    ('a disk without a cache to empty', ['0', '3'], 'write flush true'),
+    ('it does not get to the disk', ['0', '7'], 'write flush not written'),
+    ('it is not written', ['7', '0'], 'write not written'),
+)
+
+
+def variable(name, contents, attributes=7):
+    """(the variable for the stand-in, the SHA-256 of its file in efivarfs)"""
+    return f'{name}={attributes}:{contents.hex()}', hashlib.sha256(attributes.to_bytes(4, 'little') + contents).hexdigest()
+
+
+STEAM, STEAM_SUM = variable('Boot0001', b'\1\0\0\0SteamOS')
+WINDOWS, WINDOWS_SUM = variable('Boot0002', b'\1\0\0\0Windows')
+MOVED, _ = variable('Boot00AB', b'\1\0\0\0SteamOS')
+OTHER, _ = variable('Boot0001', b'\1\0\0\0Another')
+HIDDEN, _ = variable('Boot0001', b'\1\0\0\0SteamOS', 6)
+ENTRIES = (
+    ('the entry, under its number', [f'x {STEAM_SUM} 0001', 'BootOrder=7:02000100', STEAM, WINDOWS], 'x=0001 true'),
+    ('the entry, without a number', [f'x {WINDOWS_SUM}', 'BootOrder=7:01000200', STEAM, WINDOWS], 'x=0002 true'),
+    ('its SHA-256 in capitals', [f'x {STEAM_SUM.upper()} 0001', 'BootOrder=7:0100', STEAM], 'x=0001 true'),
+    ('the firmware gave it another number', [f'x {STEAM_SUM} 0001', 'BootOrder=7:0200AB00', MOVED, WINDOWS], 'x=00AB true'),
+    ('that number is another entry now, and the one that is meant has another', [f'x {STEAM_SUM} 0001', 'BootOrder=7:0100AB00', OTHER, MOVED], 'x=00AB true'),
+    ('two that are the same: the number that was given', [f'x {STEAM_SUM} 0001', 'BootOrder=7:AB000100', STEAM, MOVED], 'x=0001 true'),
+    ('two that are the same, without a number: the first of the order', [f'x {STEAM_SUM}', 'BootOrder=7:AB000100', STEAM, MOVED], 'x=00AB true'),
+    ('that number is another entry now', [f'x {STEAM_SUM} 0001', 'BootOrder=7:0100', OTHER], 'false'),
+    ('the same contents with other attributes', [f'x {STEAM_SUM} 0001', 'BootOrder=7:0100', HIDDEN], 'false'),
+    ('the entry is there and not in the order', [f'x {STEAM_SUM} 0001', 'BootOrder=7:0200', STEAM, WINDOWS], 'false'),
+    ('the order names an entry that is not there', [f'x {STEAM_SUM} 0001', 'BootOrder=7:01000200', WINDOWS], 'false'),
+    ('no order', [f'x {STEAM_SUM} 0001', STEAM], 'false'),
+    ('an order cut short', [f'x {STEAM_SUM} 0001', 'BootOrder=7:01', STEAM], 'false'),
+    ('no SHA-256', ['x', 'BootOrder=7:0100', STEAM], 'bad argument'),
+    ('a SHA-256 cut short', [f'x {STEAM_SUM[:-1]}', 'BootOrder=7:0100', STEAM], 'bad argument'),
+    ('a SHA-256 with something after it', [f'x {STEAM_SUM}0', 'BootOrder=7:0100', STEAM], 'bad argument'),
+    ('a number that is none', [f'x {STEAM_SUM} 00g1', 'BootOrder=7:0100', STEAM], 'bad argument'),
+    ('a number that is too large', [f'x {STEAM_SUM} 10001', 'BootOrder=7:0100', STEAM], 'bad argument'),
+)
 # (what, the file, the text, its replacement)
 MUTATIONS = (
     ('the EDID is not looked at', 'gop', '      if (has_edid (gop_handle))\n', '      if (0)\n'),
@@ -203,14 +436,59 @@ MUTATIONS = (
     ('the selected item gets the usual picture', 'icon', '("%s%s", c->name, suffix)', '("%s", c->name)'),
     ('the name of the picture is not freed', 'icon', '      icon = get_icon_by_class (mgr, name);\n      grub_free (name);\n', '      icon = get_icon_by_class (mgr, name);\n'),
     ('an error is left behind', 'icon', '	  grub_errno = GRUB_ERR_NONE;\n	  return 0;\n', '	  return 0;\n'),
+    ('the end of the wait is a person', 'menu', 'auto_boot ? "timeout" : "person"', '"person"'),
+    ('the entry is told of the one before', 'menu', '      grub_env_set ("chosen_by", auto_boot ? "timeout" : "person");\n      grub_env_export ("chosen_by");\n', ''),
+    ('the variable stays in that menu', 'menu', '      grub_env_export ("chosen_by");\n', ''),
+    ('a date that there is not is a time', 'date', '  if (! grub_datetime2unixtime (&datetime, &nix))\n', '  if ((nix = 0, grub_datetime2unixtime (&datetime, &nix), 0))\n'),
+    ('a clock that cannot be read is a time', 'date', '  if (grub_get_datetime (&datetime))\n    return grub_errno;\n', '  memset (&datetime, 1, sizeof (datetime)); datetime.year = 2026; grub_get_datetime (&datetime); grub_errno = 0;\n'),
+    ('the seconds are left out', 'date', '(nix + more)', '(nix)'),
+    ('the write is not on the disk yet', 'disk', '  status = d->block_io->flush_blocks (d->block_io);\n', ''),
+    ('a write that does not get to the disk is one that did', 'disk', 'if (status != GRUB_EFI_SUCCESS && status != GRUB_EFI_UNSUPPORTED)\n    return grub_error', 'if (0)\n    return grub_error'),
+    ('a disk without a cache is a failure', 'disk', ' && status != GRUB_EFI_UNSUPPORTED', ''),
+    ('the number is taken for the entry', 'boot', '      same = grub_memcmp (is, sum, sizeof (is)) == 0;\n', '      same = 1;\n'),
+    ('the attributes are not looked at', 'boot', '      grub_memcpy (whole, &attributes, sizeof (attributes));\n', '      grub_memcpy (whole, "\\7\\0\\0", sizeof (attributes));\n'),
+    ('only the number that was given is looked at', 'boot', 'i < 2 * (size / 2); i++', 'i < size / 2; i++'),
+    ('the number that was given does not come first', 'boot', 'argc == 3 ? 0 : size / 2', 'size / 2'),
+    ('the variable of the firmware is not freed', 'boot', '  grub_free (whole);\n  grub_free (data);\n', '  grub_free (whole);\n'),
+    ('half a number of the order is read', 'boot', 'argc == 3 ? 0 : size / 2; i < 2 * (size / 2); i++)\n    {\n      grub_size_t at = i % (size / 2);',
+     '0; i < 2 * ((size + 1) / 2); i++)\n    {\n      grub_size_t at = i % ((size + 1) / 2);'),
 )
 
 
+def between(text, start, end):
+    i = text.index(start)
+    return text[i:text.index(end, i)]
+
+
+def c_function(text, name):
+    """the function, from the line of its type to its end"""
+    m = re.search(r'(?ms)^(?:static )?[a-z_0-9]+\n' + re.escape(name) + r' \(.*?^\}\n', text)
+    return m.group(0)
+
+
+def no_includes(text):
+    return re.sub(r'(?m)^#include .*$', '', text)
+
+
+# name: (what it is, the number of the patch, the file, what only the patched file has, the code of it that is tested, the
+# frame, the cases)
+PARTS = {
+    'gop': ('the output', 9028, 'grub-core/video/efi_gop.c', 'has_edid',
+            lambda t: between(t, 'static int\nhas_edid (', 'static grub_err_t\ngrub_video_gop_init (void)'), GOP, GOPS),
+    'icon': ('the picture of the selected item', 9029, 'grub-core/gfxmenu/icon_manager.c', 'get_selected_icon', no_includes, ICON, ICONS),
+    'menu': ('who chose the entry', 9030, 'grub-core/normal/menu.c', 'chosen_by', lambda t: c_function(t, 'show_menu'), MENU, MENUS),
+    'date': ('unixtime', 9031, 'grub-core/commands/date.c', 'unixtime', lambda t: c_function(t, 'grub_cmd_unixtime'), DATE, DATES),
+    'disk': ('a write', 9032, 'grub-core/disk/efi/efidisk.c', 'flush_blocks', lambda t: c_function(t, 'grub_efidisk_write'), DISK, WRITES),
+    'boot': ('bootentry', 9033, 'grub-core/commands/efi/efibootnext.c', 'bootentry',
+             lambda t: '#define SHA256_SIZE 32\n' + c_function(t, 'entry_is') + c_function(t, 'grub_cmd_bootentry'), BOOT, ENTRIES),
+}
+
+
 def sources():
-    """The code of each of the two, with the patches of the tree where the sources do not have them."""
+    """The code of each of them, with the patches of the tree where the sources do not have them."""
     os.makedirs(WORK)
-    names = {'gop': 'grub-core/video/efi_gop.c', 'icon': 'grub-core/gfxmenu/icon_manager.c'}
-    for number, n, sign in ((9028, names['gop'], 'has_edid'), (9029, names['icon'], 'get_selected_icon')):
+    code = {}
+    for name, (_, number, n, sign, take, _, _) in PARTS.items():
         to = os.path.join(WORK, n)
         os.makedirs(os.path.dirname(to), exist_ok=True)
         shutil.copy(os.path.join(SOURCES, n), to)
@@ -221,22 +499,24 @@ def sources():
             part = next(p for p in parts if p.startswith(f'diff --git a/{n} '))
             r = subprocess.run(['patch', '-p1', '--fuzz=0', '--no-backup-if-mismatch'], cwd=WORK, input=part, text=True, capture_output=True)
             assert r.returncode == 0, r.stdout + r.stderr
-    gop = open(os.path.join(WORK, names['gop']), encoding='utf-8').read()
-    gop = gop[gop.index('static int\nhas_edid ('):gop.index('static grub_err_t\ngrub_video_gop_init (void)')]
-    icon = open(os.path.join(WORK, names['icon']), encoding='utf-8').read()
-    return {'gop': gop, 'icon': re.sub(r'(?m)^#include .*$', '', icon)}
+        code[name] = take(open(to, encoding='utf-8').read())
+    return code
 
 
 def run(name, code, which):
-    """The checks of one of the two on that code: [(what, right, what came out)]."""
-    frame, cases = (GOP, GOPS) if which == 'gop' else (ICON, ICONS)
+    """The checks of one of them on that code: [(what, right, what came out)]."""
+    frame, cases = PARTS[which][5:]
+    if '@DATETIME@' in frame:  # (the arithmetic of the dates is the one of GRUB)
+        h = open(os.path.join(SOURCES, 'include/grub/datetime.h'), encoding='utf-8').read()
+        frame = frame.replace('@DATETIME@', between(h, 'struct grub_datetime', '};') + '};\n' + re.search(
+            r'(?ms)^static inline int\ngrub_datetime2unixtime.*?^\}\n', h).group(0))
     at = os.path.join(WORK, name)
     with open(at + '.c', 'w', encoding='utf-8') as f:
         f.write('#define _GNU_SOURCE\n' + frame.replace('@CODE@', code))
     subprocess.run(['gcc', '-O1', '-Wall', '-Wno-unused', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-o', at, at + '.c'], check=True)
     out = []
     for what, args, want in cases:
-        r = subprocess.run([at, *args], capture_output=True, text=True, env={'ASAN_OPTIONS': 'detect_leaks=0'}, timeout=60)
+        r = subprocess.run([at, *args], capture_output=True, text=True, env={'ASAN_OPTIONS': 'detect_leaks=0', 'PATH': os.environ['PATH']}, timeout=60)
         got = r.stdout.strip() if r.returncode == 0 else f'ended with {r.returncode}: {r.stderr.strip()[:200]}'
         out.append((what, got == want, got))
     return out
@@ -245,9 +525,9 @@ def run(name, code, which):
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     code = sources()
-    for which, title in (('gop', 'the output'), ('icon', 'the picture of the selected item')):
+    for which, part in PARTS.items():
         for what, right, got in run(which, code[which], which):
-            say(right, f'{title}: {what} ({got})')
+            say(right, f'{part[0]}: {what} ({got})')
     for i, (what, which, a, b) in enumerate(MUTATIONS, 1):
         if a not in code[which]:
             say(False, f'mutation G{i} does not apply: {what}')

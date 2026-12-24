@@ -78,12 +78,13 @@ makeinstall_target() {
   # partition it was started from, its prefix is the whole disk and it stops at its console.
   # Hades: efibootnext and reboot for the menu of the systems of this computer (usr/lib/libreelec/hades-systems-menu):
   # another system starts by its own entry of the firmware, for one start, and a restart; echo and sleep to say it where
-  # the firmware refuses it. With Secure Boot GRUB loads no module from a disk, so they are in the program.
+  # the firmware refuses it; date (unixtime, grub-9031) so that a system that cannot start is not asked for without end.
+  # With Secure Boot GRUB loads no module from a disk, so they are in the program.
   ${PKG_BUILD}/.${HOST_NAME}/grub-mkimage -d grub-core -o bootia32.efi -O i386-efi -p /EFI/BOOT \
     boot chain configfile ext2 fat linux search efi_gop \
     part_gpt part_msdos gzio gettext loadenv loadbios memrw \
     test font gfxterm gfxmenu png video_colors bitmap_scale gfxterm_background \
-    efibootnext reboot echo sleep
+    efibootnext reboot date echo sleep
 
   # Hades: the fonts of the boot menu inside the 64-bit GRUB as well, in a memdisk: a tar that grub-mkimage puts into
   # the program, which GRUB reads as the device (memdisk). With UEFI Secure Boot GRUB is locked down and refuses a font
@@ -117,7 +118,7 @@ makeinstall_target() {
     boot chain configfile ext2 fat linux search efi_gop \
     part_gpt part_msdos gzio gettext loadenv loadbios memrw \
     test font gfxterm gfxmenu png video_colors bitmap_scale gfxterm_background \
-    efibootnext reboot echo sleep memdisk tar
+    efibootnext reboot date echo sleep memdisk tar
   for line in "sbat,1,SBAT Version," "grub,$(sed -n 's/^GLOBAL_SBAT_LEVEL=//p' ${PKG_BUILD}/configure.ac),Free Software Foundation," \
               "grub.hades,1,LibreELEC Hades,grub,${PKG_VERSION},"; do
     grep -a -q -F "${line}" bootx64.efi || die "grub: bootx64.efi has no .sbat line ${line}"
@@ -127,9 +128,11 @@ makeinstall_target() {
   ! grep -a -q -F "(memdisk)/boot/grub" bootx64.efi || die "grub: the prefix of bootx64.efi is the memdisk"
   python3 -I -c 'import sys; sys.exit(0 if open(sys.argv[2], "rb").read() in open(sys.argv[1], "rb").read() else 1)' \
     bootx64.efi ${PKG_BUILD}/memdisk.tar || die "grub: bootx64.efi does not hold the memdisk of the fonts"
-  # (what the menu of the systems is made of: its command in both programs, and its themes)
+  # (what the menu of the systems is made of: its commands in both programs, and its themes)
   for f in bootia32.efi bootx64.efi; do
-    grep -a -q -F "no such boot entry" ${f} || die "grub: ${f} cannot start another system (efibootnext)"
+    for w in bootnext bootentry unixtime chosen_by; do
+      grep -a -q -F "${w}" ${f} || die "grub: ${f} has not what the menu of the systems needs (${w})"
+    done
   done
   for f in ${PKG_DIR}/theme/hades/*/theme.txt; do
     for l in systems.txt systems-list.txt systems-text.txt; do
