@@ -43,14 +43,38 @@ void Await(std::binary_semaphore& step)
   }
 }
 
-auto Frame(int level)
+//! What a window of all the views asks for
+Want Views(WaveMode mode = WaveMode::LUMA)
+{
+  Want want;
+  want.mode = mode;
+  want.Of(Graph::LIGHT) = {320, 64};
+  want.Of(Graph::WAVE) = {320, 100};
+  want.Of(Graph::COLOURS) = {200, 200};
+  want.Of(Graph::FILM) = {200, 40};
+  want.Of(Graph::MARKS) = {WAVE_COLUMNS, 144};
+  return want;
+}
+
+auto Frame(int level, double second = 1.0, unsigned int video = 1)
 {
   auto job = std::make_unique<std::pair<Pass, Context>>();
   auto& frame = job->first;
+  job->second.seconds = second;
+  job->second.video = video;
   frame.output = ParamsOf(job->second.output, 1, 1, 0.0);
   frame.outputCounts.resize(WORDS);
   AccumulateSample(frame.outputCounts.data(), frame.output, 0, 0, level, level, level);
   return job;
+}
+
+//! Hatched somewhere in a dozen columns from this one on, at the middle of the picture
+bool Marked(const Mask& marks, int column)
+{
+  for (int x = column; x < std::min(column + 12, marks.width); ++x)
+    if (marks.At(x, marks.height / 2))
+      return true;
+  return false;
 }
 
 // Feed the real worker the same scene before, during and after the edge checks.
@@ -69,9 +93,10 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
   const auto bottom = BARS::Analyse(rows.data(), height / 2, 2, height, 0);
   BARS::CBarsHysteresis upper, lower;
   BARS::EdgeCheck edges;
-  std::vector<uint32_t> reference;
-  Afar afar; // (the history as somebody afar has it: a point of before)
-  drawer.m_for = DIALOG | AFAR;
+  std::vector<uint8_t> reference;
+  drawer.Show(Views());
+  Await(idle);
+  drawer.Take(shown, 0);
   for (int sample = -1; sample <= 4; ++sample)
   {
     if (sample >= 0)
@@ -82,6 +107,8 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
     }
     auto job = std::make_unique<std::pair<Pass, Context>>();
     auto& c = job->second;
+    c.seconds = 100.0 + sample;
+    c.video = 7;
     c.clippingPending = edges.Pending(upper.Now(), lower.Now(), full, full, full);
     c.y2 = height;
     auto& p = job->first.output;
@@ -100,16 +127,15 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
     drawer.Post(std::move(job));
     Await(idle);
     Check(drawer.Take(shown, shown.generation) && shown.outStats.valid &&
-              shown.samples == 256 * (sample < 4 ? 144 : 108) && !shown.histogram.pixels.empty(),
-          "histogram and statistics on every read");
+              shown.samples == 256 * (sample < 4 ? 144 : 108) && !shown.drawn->display.Empty(),
+          "the light and the figures on every read");
     if (sample < 0)
-      reference = shown.histogram.pixels;
-    Check((shown.histogram.pixels == reference) == (sample < 4), "the histogram loses the bars once they are sure");
-    Check(drawer.TakeAfar(afar, afar.generation) && afar.history.size() == (sample < 4 ? 1u : 2u),
-          "no average with the bars in it in the history");
+      reference = shown.drawn->display.cover;
+    Check((shown.drawn->display.cover == reference) == (sample < 4), "the light loses the bars once they are sure");
+    Check(drawer.FilmSeen(0).size() == (sample < 4 ? 0u : 1u), "no average with the bars in it in the light of the film");
     if (sample < 4)
     {
-      Check(shown.clippingPending && !shown.anyMarks && shown.marks.pixels.empty() &&
+      Check(shown.clippingPending && !shown.anyMarks && shown.drawn->marks.Empty() &&
                 shown.outStats.lowPercent == 34.375,
             "withhold the provisional percentages and stripes");
       drawer.Redraw();
@@ -120,11 +146,9 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
     else
       Check(!shown.clippingPending && shown.anyMarks && shown.videoY1 == bars &&
                 shown.videoY2 == height - bars && shown.outStats.lowPercent == 12.5 &&
-                shown.outStats.highPercent == 6.25 && shown.marks.Get(3, 36) == 0x902060FF &&
-                shown.marks.Get(64, 0) == 0 && shown.marks.Get(127, 36) == 0x90FF2020,
+                shown.outStats.highPercent == 6.25 && Marked(shown.drawn->marks, 6) && !Marked(shown.drawn->marks, 128) && Marked(shown.drawn->marks, 252),
             "real shadows and highlights in the confirmed picture");
   }
-  drawer.m_for = DIALOG;
   const BARS::Rect zoomed{0, bars, 3840, height - bars};
   const BARS::Rect enlarged{0, -500, 3840, 2660};
   Check(!edges.Pending({}, {}, zoomed, full, full) &&
@@ -173,20 +197,18 @@ void CheckAfar(Service& service, Shown& shown)
     drawer.Post(std::move(job));
     Await(idle);
   };
-  told(); // (what the pictures of before made)
-  run(500, false);
   Check(!told(), "nothing made for somebody afar while only the dialog looks");
   drawer.m_for = AFAR;
   changed();
   run(700, false);
   Check(told() && afar.shown.state == State::MEASURED && afar.shown.outStats.maxCode == 700 &&
             !afar.numbers.wave.empty() && !afar.numbers.histogram.empty() && !afar.numbers.chart.empty() &&
-            !afar.history.empty(),
+            service.drawer.FilmSeen(0).size() == 1 && !afar.shown.drawn,
         "somebody afar gets the numbers of the pass");
   Check(afar.shown.place == std::array<double, 4>{0.0, 0.125, 1.0, 0.875} && afar.shown.videoX1 == 0.0f &&
             afar.shown.videoY1 == 138.0f && afar.shown.videoX2 == 1920.0f && afar.shown.videoY2 == 942.0f,
         "and where the picture is, with its black bars and without them");
-  Check(!changed() && afar.shown.histogram.pixels.empty() && afar.shown.waveform.pixels.empty(),
+  Check(!changed(),
         "nothing drawn for a dialog that is not there");
   Check(!drawer.TakePicture(picture, 0), "no picture where the pass brought none");
   run(700, true);
@@ -229,8 +251,46 @@ void CheckAfar(Service& service, Shown& shown)
   drawer.m_for = DIALOG | AFAR;
   run(740, false);
   Check(told() && changed() && afar.shown.outStats.maxCode == 740 && shown.outStats.maxCode == 740 &&
-            !shown.waveform.pixels.empty(),
+            !shown.drawn->wave.pixels.empty(),
         "both at once: the numbers and the drawings");
+}
+
+//! (3.0) A film in HDR that goes out as it comes: what is said of it, by how far the display reaches
+void CheckReach(CDrawer& drawer, Shown& shown)
+{
+  const auto told = [&](double limit, bool measured)
+  {
+    drawer.Stop();
+    drawer.Start();
+    Await(idle);
+    shown = {};
+    auto job = std::make_unique<std::pair<Pass, Context>>();
+    auto& [frame, c] = *job;
+    c.output.transfer = c.input.transfer = Transfer::PQ;
+    c.limitNits = limit;
+    c.video = 9;
+    frame.output = ParamsOf(c.output, 1, 4, limit);
+    frame.outputCounts.resize(WORDS);
+    for (int x = 0; x < frame.output.width; ++x)
+      for (int y = 0; y < frame.output.height; ++y)
+        AccumulateSample(frame.outputCounts.data(), frame.output, x, y, 200 + x * 2, 200 + x * 2, 200 + x * 2);
+    frame.hasInput = measured;
+    frame.input = frame.output;
+    if (measured)
+      frame.inputCounts = frame.outputCounts;
+    drawer.Post(std::move(job));
+    Await(idle);
+    Check(drawer.Take(shown, 0) && shown.outStats.peakNits > 500.0 && shown.outStats.peakNits < 700.0, "a scene of 600 cd/m2");
+    return shown.verdict;
+  };
+  Check(told(1000.0, true).told == Told::SAME, "a display that reaches it all: as in the film");
+  const Verdict beyond = told(250.0, true);
+  Check(beyond.told == Told::BEYOND && beyond.from == 250.0,
+        "a display that does not: what is above it, the display adapts itself");
+  const Mask& light = shown.drawn->display;
+  const auto at = [&](double nits) { return light.At(static_cast<int>(shown.scale.Of(shown.output, nits) * light.width), 0); };
+  Check(at(200.0) > 200 && at(450.0) > 0 && at(450.0) < 100, "and drawn faint, as it only goes to it");
+  Check(told(250.0, false).told == Told::NOTHING, "without the light of the film, nothing said of it");
 }
 } // namespace
 
@@ -261,28 +321,36 @@ int main()
   drawer.Start();
   Await(idle);
   Check(!changed(), "starts waiting for the first pass");
-  Check(run(640) && shown.mode == WaveMode::LUMA, "draws a measured pass");
-  const auto first = shown.history.pixels;
+  Check(run(640) && shown.drawn && shown.drawn->wave.pixels.empty() && shown.drawn->display.Empty() &&
+            shown.drawn->marks.Empty(),
+        "nothing drawn that no view shows");
+  const auto show = [&](const Want& want)
+  {
+    drawer.Show(want);
+    Await(idle);
+    return changed();
+  };
+  const auto film = [&] { return shown.drawn->displayPeak.cover; };
+  Check(show(Views()) && shown.drawn->mode == WaveMode::LUMA && !shown.drawn->wave.pixels.empty() &&
+            shown.drawn->display.width == 320 && shown.drawn->displayPeak.width == 200,
+        "draws a measured pass, at the size that each view has");
+  const auto first = film();
   drawer.Late(true);
   Check(changed() && shown.late && shown.state == State::MEASURED, "late keeps the current plot");
-  drawer.m_mode = WaveMode::RGB;
-  drawer.Redraw();
-  Await(idle);
-  Check(changed() && shown.mode == WaveMode::RGB && shown.late && shown.history.pixels == first,
-        "redrawing a valid pass keeps history and lateness");
+  Check(show(Views(WaveMode::RGB)) && shown.drawn->mode == WaveMode::RGB && shown.late && film() == first,
+        "another view of a valid pass keeps the film and lateness");
+  drawer.Show(Views(WaveMode::RGB));
+  Check(!changed(), "the same view again is no work");
   drawer.Late(false);
   Check(changed() && !shown.late, "late indication clears");
   service.contexts[7] = Context{};
   service.Unavailable(State::OWN_PLANE, "");
   Check(service.contexts.empty(), "no context left for an older GPU result");
   Check(changed() && shown.state == State::OWN_PLANE, "separate plane replaces measured state");
-  Check(shown.waveform.pixels.empty() && !shown.outStats.valid, "unavailable drops old image and numbers");
-  drawer.m_mode = WaveMode::PARADE;
-  drawer.Redraw();
-  Await(idle);
-  Check(!changed() && shown.state == State::OWN_PLANE, "redraw cannot revive a lost plane");
-  Check(run(640) && shown.mode == WaveMode::PARADE && shown.history.pixels == first,
-        "fresh pass recovers in the selected mode with fresh history");
+  Check(!shown.drawn && !shown.outStats.valid, "unavailable drops old image and numbers");
+  Check(!show(Views(WaveMode::PARADE)) && shown.state == State::OWN_PLANE, "redraw cannot revive a lost plane");
+  Check(run(640) && shown.drawn->mode == WaveMode::PARADE && film() == first && drawer.FilmSeen(0).size() == 1,
+        "fresh pass recovers in the selected view, and the film seen is kept");
   hold(768);
   service.Unavailable(State::NO_COMPUTE, "link");
   Check(changed() && shown.state == State::NO_COMPUTE && shown.why == "link", "failure during draw");
@@ -304,14 +372,15 @@ int main()
   changed();
   drawer.Post(Frame(640));
   release();
-  Check(changed() && shown.state == State::MEASURED && shown.outStats.maxCode == 640 &&
-            shown.history.pixels == first, "new pass after invalidation survives the previous draw");
+  Check(changed() && shown.state == State::MEASURED && shown.outStats.maxCode == 640,
+        "new pass after invalidation survives the previous draw");
   hold(128);
   drawer.Post(Frame(256));
-  drawer.Post(Frame(384));
+  drawer.Post(Frame(384, 2.0));
   release();
-  Check(changed() && shown.outStats.maxCode == 384 && shown.history.pixels != first,
-        "newest pass wins and history grows within a stream");
+  Check(changed() && shown.outStats.maxCode == 384 && film() != first && drawer.FilmSeen(0).size() == 2 &&
+            drawer.FilmSeen(2).size() == 1,
+        "newest pass wins and the film grows by the second");
   service.Unavailable(State::STOPPED, "");
   Check(changed() && shown.state == State::STOPPED, "cost limit stops measurement");
   drawer.Redraw();
@@ -321,9 +390,15 @@ int main()
   drawer.Start();
   Await(idle);
   Check(changed() && shown.generation == 0 && shown.state == State::WAITING, "restart clears state");
-  Check(run(640) && shown.history.pixels == first, "restart clears history");
+  Check(run(640) && drawer.FilmSeen(0).size() == 2, "a window opened again finds what was seen of the film");
+  drawer.Post(Frame(640, 1.0, 2));
+  Await(idle);
+  Check(changed() && film() == first && drawer.FilmSeen(0).size() == 1 && shown.seenSeconds == 1,
+        "another film starts with nothing seen");
   CheckEdges(drawer, shown);
   CheckAfar(service, shown);
+  drawer.m_for = DIALOG;
+  CheckReach(drawer, shown);
   drawer.Stop();
   std::printf("SCOPEDRAWER %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;

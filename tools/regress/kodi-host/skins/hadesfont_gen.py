@@ -15,6 +15,6 @@ def between(source, start, end):
 
 source = (Path(sys.argv[1]) / 'xbmc/guilib/GUIFontManager.cpp').read_text(encoding='utf-8')
 with (Path(sys.argv[2]) / 'hadesfont.inc').open('w', encoding='utf-8') as f:
-    f.write(between(source, 'struct HadesFont\n', '}}};\n'))
+    f.write(between(source, 'struct HadesFont\n', '}};\n'))
     f.write(between(source, 'CGUIFont* GUIFontManager::GetFont(', '\n}\n'))
     f.write(between(source, 'CGUIFont* GUIFontManager::LoadHadesFont(', '\n}\n'))

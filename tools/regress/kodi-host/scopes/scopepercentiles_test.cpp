@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <format>
 #include <limits>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -96,6 +97,18 @@ std::string GetHadesString(int id, int skin)
   return Text(id) + "/" + Text(skin);
 }
 } // namespace CGUIUtils
+namespace fmt
+{
+template<class... Args>
+std::string format(const std::locale& locale, std::string_view text, Args... args)
+{
+  return std::vformat(locale, text, std::make_format_args(args...));
+}
+} // namespace fmt
+struct
+{
+  std::locale GetOriginalLocale() const { return std::locale::classic(); }
+} g_langInfo;
 #include <scopewords.inc>
 
 int failures = 0;
@@ -207,35 +220,59 @@ void Labels()
 {
   Shown s;
   s.state = State::MEASURED;
-  Check(Percentiles(s).empty(), "an unavailable result leaves no stale row");
+  Check(Below(s).empty() && Compared(s).empty(), "an unavailable result leaves no stale row");
   s.outStats.valid = true;
   s.outStats.p95 = 57.34;
   s.outStats.p99 = 99.93;
-  const std::string out = "MaxRGB  P95 / P99  ·  [B]60761[/B]  57.3 / 99.9 IRE";
-  Check(Percentiles(s) == out, "the output names MaxRGB, ranks and SDR units");
+  s.outStats.peak999Nits = 100.0;
+  const std::string head = "67236  ", out = "67211 57 / 100 / 100 %";
+  Check(Below(s) == head + out && Compared(s).empty(), "what goes out: the ranks, in percent for SDR");
+  s.verdict.told = Told::BEYOND;
+  Check(Below(s) == head + "67248 57 / 100 / 100 %", "what the display cannot show is said to be sent to it");
+  s.verdict = {};
+  s.displayMaps = true;
+  s.limitNits = 800.0;
+  s.output.transfer = Transfer::PQ;
+  Check(Below(s) == head + "67210 57 / 100 / 100 nits" && ReachOf(s) == 0.0,
+        "Dolby Vision that the display maps: the film, and nobody knows how far the display reaches");
+  s.lowLatency = true;
+  Check(Below(s) == head + "67211 57 / 100 / 100 nits" && ReachOf(s) == 800.0, "... and in Low-Latency Hades knows it");
+  s.displayMaps = s.lowLatency = false;
+  s.output = Signal{};
+  Check(ReachOf(s) == 100.0, "SDR beside HDR: its white, on the scale of the film");
   s.hasInput = s.inputComposed = true;
   s.input.transfer = Transfer::PQ;
   s.inStats.valid = true;
   s.inStats.p95 = 5.18;
   s.inStats.p99 = 991.2;
+  s.inStats.peak999Nits = 1210.0;
   s.compare = Compare::MEASURED;
   s.compareStats.valid = true;
   s.compareSignal.transfer = Transfer::HLG;
   s.compareStats.p95 = 405.0;
   s.compareStats.p99 = 701.0;
-  Check(Percentiles(s) == out + "  ·  [B]63250/57840[/B]  5.2 / 991 cd/m²"
-                                "  ·  [B]63251/57841[/B]  405 / 701 cd/m²",
-        "composed input and comparison have their own labels, values and units");
+  s.compareStats.peak999Nits = 822.0;
+  Check(Below(s) == head + "67210 5.2 / 991 / 1210 nits  ·  " + out && Compared(s) == "63251/57841 405 / 701 / 822 nits",
+        "the film and the comparison have their own labels, values and units");
+  s.outStats.peakNits = 90.0;
+  s.compareStats.peakNits = 100.0;
+  s.outStats.averageNits = 12.0;
+  s.compareStats.averageNits = 10.0;
+  s.compareSceneKept = true;
+  Check(Compared(s) == "63251/57841 405 / 701 / 822 nits  ·  63252/57842  ·  63255/57845",
+        "how much the profile changes, and with whose measure of the scenes");
   s.inputComposed = false;
   s.compare = Compare::SCENE;
-  Check(Percentiles(s) == out + "  ·  [B]60762[/B]  5.2 / 991 cd/m²",
-        "plain input and no unmeasured comparison");
+  Check(Compared(s) == "63254/57844", "no unmeasured comparison");
+  s.compare = Compare::SAME;
+  Check(Compared(s) == "63253/57843", "a profile that gives the same picture is said to");
   s.inStats.valid = false;
   s.compare = Compare::MEASURED;
   s.compareStats.valid = false;
-  Check(Percentiles(s) == out, "missing measurements are never shown as zero");
+  Check(Below(s) == head + out && Compared(s).empty(), "missing measurements are never shown as zero");
   s.state = State::OWN_PLANE;
-  Check(Percentiles(s).empty(), "a separate plane hides numbers from the last pass");
+  s.compare = Compare::SAME;
+  Check(Below(s).empty() && Compared(s).empty(), "a separate plane hides numbers from the last pass");
 }
 
 void Await(std::binary_semaphore& step)
@@ -247,11 +284,12 @@ void Await(std::binary_semaphore& step)
   }
 }
 
-auto Frame(uint64_t serial, double seconds, int level, bool hdr = false)
+auto Frame(uint64_t serial, double seconds, int level, bool hdr = false, unsigned int video = 1)
 {
   auto job = std::make_unique<std::pair<Pass, Context>>();
   auto& [pass, c] = *job;
   c.serial = serial;
+  c.video = video;
   c.seconds = seconds;
   if (hdr)
     c.output.transfer = Transfer::PQ;
@@ -293,45 +331,54 @@ void Timeline()
     Await(idle);
     return changed() && shown.state == State::MEASURED;
   };
-  Check(service.Current(1, 1, 0) && run(Frame(1, 0.1, 600)), "first selected picture is accepted");
-  const auto single = shown.history.pixels;
-  Check(run(Frame(1, 0.1, 600)) && shown.history.pixels == single,
-        "repeated sampling of a paused picture leaves one point");
-  Check(run(Frame(2, 0.5, 620)) && shown.history.pixels != single &&
-            shown.history.Get(HISTORY_WIDTH - 1, 1) != DRAW::LABEL,
-        "new pictures in one video second retain their points");
-  Check(run(Frame(3, 1.0, 620)) && shown.history.Get(HISTORY_WIDTH - 1, 1) == DRAW::LABEL,
-        "a tick marks a new second of video");
-  const auto timed = shown.history.pixels;
-  drawer.m_mode = WaveMode::RGB;
-  drawer.Redraw();
+  Want want;
+  want.Of(Graph::WAVE) = {320, 100};
+  want.Of(Graph::FILM) = {200, 40};
+  drawer.Show(want);
   Await(idle);
-  Check(changed() && shown.history.pixels == timed && shown.mode == WaveMode::RGB,
-        "waveform changes leave time and history intact");
-  Check(run(Frame(4, -1.0, 630)) && shown.history.Get(HISTORY_WIDTH - 1, 1) != DRAW::LABEL,
-        "an untimed pass has no fabricated interval");
+  const auto film = [&] { return drawer.FilmSeen(0); };
+  Check(service.Current(1, 1, 0) && run(Frame(1, 0.1, 600)) && film().size() == 1, "first selected picture is accepted");
+  Check(run(Frame(1, 0.1, 600)) && film().size() == 1 && film()[0].passes == 1,
+        "repeated sampling of a paused picture counts once");
+  const Signal sdr;
+  Check(run(Frame(2, 0.5, 620)) && film().size() == 1 && film()[0].passes == 2 &&
+            Near(film()[0].outPeak, NitsOfCode(sdr, 620)) &&
+            Near(film()[0].outAverage, (NitsOfCode(sdr, 600) + NitsOfCode(sdr, 620)) / 2),
+        "new pictures in one video second: the greatest peak and the mean");
+  Check(run(Frame(3, 1.0, 620)) && film().size() == 2 && film()[1].at == 1, "a new second of video has its own place");
+  const auto timed = shown.drawn->displayPeak.cover;
+  want.mode = WaveMode::LUMA;
+  drawer.Show(want);
+  Await(idle);
+  Check(changed() && shown.drawn->displayPeak.cover == timed && shown.drawn->mode == WaveMode::LUMA,
+        "waveform changes leave time and film intact");
+  Check(run(Frame(4, -1.0, 630)) && film().size() == 2 && film()[1].passes == 1, "an untimed pass has no fabricated second");
   service.contexts[31] = Context{};
   holdDrawing = true;
   drawer.Post(Frame(5, 1.125, 700));
   Await(drawn);
   Check(!service.Current(1, 5, 5) && service.contexts.empty() && changed() &&
-            shown.state == State::WAITING && shown.history.pixels.empty(),
+            shown.state == State::WAITING && !shown.drawn,
         "the held picture on the seek boundary and queued counters are discarded");
   resumeDrawing.release();
   Await(idle);
   Check(!changed() && !service.Current(1, 4, 5),
         "a late drawing and older frame cannot reappear while seeking");
-  Check(service.Current(1, 6, 5) && run(Frame(6, 45.0, 600)) && shown.history.pixels == single,
-        "first picture beyond the boundary starts fresh");
-  Check(service.Current(1, 7, 5) && run(Frame(7, 45.5, 600)) && shown.history.pixels != single,
-        "an unchanged queue keeps history");
-  Check(service.Current(1, 13, 12) && run(Frame(13, 50.0, 600)) && shown.history.pixels == single,
-        "stream reset without a held picture still starts fresh");
-  Check(run(Frame(14, 50.5, 380)) && !service.Current(2, 1, 12),
-        "a different video cannot revive an obsolete slot");
-  Check(service.Current(2, 13, 12) && run(Frame(13, 0.0, 600)) && shown.history.pixels == single,
-        "a new movie with the same boundary starts fresh");
-  Check(run(Frame(14, 0.25, 512, true)) && run(Frame(15, 0.5, 600)) && shown.history.pixels == single,
+  const size_t before5 = film().size();
+  Check(service.Current(1, 6, 5) && run(Frame(6, 45.0, 600)) && film().size() == before5 + 1 && film().back().at == 45 &&
+            shown.lastSecond == 45,
+        "first picture beyond the boundary has its own second, and what was seen before stays");
+  Check(service.Current(1, 7, 5) && run(Frame(7, 45.5, 600)) && film().back().passes == 2,
+        "an unchanged queue goes on with it");
+  Check(service.Current(1, 13, 12) && changed() && shown.state == State::WAITING && run(Frame(13, 50.0, 600)),
+        "stream reset without a held picture still waits for a fresh one");
+  Check(run(Frame(14, 50.5, 380)) && !service.Current(2, 1, 12) && changed() && shown.state == State::WAITING,
+        "a different video cannot revive an obsolete slot, nor leaves the other one's picture");
+  Check(service.Current(2, 13, 12) && run(Frame(13, 0.0, 600, false, 2)) && film().size() == 1 && film()[0].at == 0,
+        "a new movie with the same boundary starts with nothing seen");
+  Check(run(Frame(14, 0.25, 1023, true, 2)) && !shown.scale.percent && shown.scale.topNits == 10000.0 &&
+            run(Frame(15, 0.5, 600, false, 2)) && shown.scale.percent && run(Frame(16, 0.5, 500, true, 2)) &&
+            shown.scale.topNits == 100.0,
         "switching SDR and PQ resets the scale in either direction");
   auto mapped = Frame(16, 0.75, 580);
   mapped->first.hasInput = mapped->first.hasCompare = true;
@@ -345,28 +392,16 @@ void Timeline()
             Near(shown.inStats.p99, NitsOfCode(shown.input, 740)) &&
             Near(shown.compareStats.p95, 46500.0 / 1023),
         "one pass keeps all three histograms distinct");
-  const std::string before = Percentiles(shown);
-  drawer.m_mode = WaveMode::PARADE;
-  drawer.Redraw();
+  const std::string before = Below(shown) + Compared(shown);
+  want.mode = WaveMode::PARADE;
+  drawer.Show(want);
   Await(idle);
-  Check(changed() && shown.mode == WaveMode::PARADE && Percentiles(shown) == before,
+  Check(changed() && shown.drawn->mode == WaveMode::PARADE && Below(shown) + Compared(shown) == before,
         "a redraw keeps the last measured percentiles");
   Check(run(Frame(17, 1.0, 582)) && !shown.hasInput && !shown.inStats.valid &&
             shown.compare == Compare::NONE && !shown.compareStats.valid && shown.outStats.valid,
         "an output-only pass clears previous input and comparison readings");
   drawer.Stop();
-
-  History h;
-  HistoryPoint p;
-  for (int i = 0; i < HISTORY + 9; ++i)
-  {
-    p.outPeak = static_cast<float>(i);
-    h.Add(p);
-  }
-  p.outPeak = 800;
-  h.Add(p, true);
-  Check(h.Count() == HISTORY && h.At(0).outPeak == 9 && h.At(HISTORY - 1).outPeak == 800,
-        "replacing a held picture at wrap preserves the 240-point limit");
 }
 } // namespace
 

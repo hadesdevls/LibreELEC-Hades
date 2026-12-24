@@ -372,7 +372,9 @@
 #             in the source (profiles/chosen_src.py: the entry in the video settings of the player, the film kept
 #             by the key of its output, the video decided again, what native output read of it read again)
 #   scopes    (2.0) the video analyser: its arithmetic with pictures made here (scopes/scopes_test.cpp:
-#             HadesScopes.h: the curves, the histogram, the waveform, the CIE chart, the clip marks, the cadence),
+#             HadesScopes.h: the curves, the histogram, the waveform, the CIE chart, the clip marks, the cadence;
+#             HadesScopesDraw.h: the shape of the light, where each brightness goes and what is said of it, the
+#             scale, what is lost at a limit, the light of the whole film),
 #             its engine run on llvmpipe (scopes/scopes_gl_test.cpp: HadesScopesGL.cpp: the output and the input
 #             measured as the arithmetic says, a picture drawn aside and its comparison, Kodi's own 8-bit planes,
 #             nothing made while closed, Kodi's GL state put back), and in the
@@ -2215,13 +2217,13 @@ check_built() {
   elif [[ $t = hdr_frame || $t = hdr_tunnel || $t = dv_signal || $t = first_draw ]]; then
     v=$(hdr_frame_result "$L" 0 reference "$t")
   elif [ "$t" = scopeactions ]; then
-    v=$(rg_exact_checks "$L" 71 0 "SCOPEACTIONS PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 102 0 "SCOPEACTIONS PASSED (0 failed)")
   elif [ "$t" = scopepercentiles ]; then
-    v=$(rg_exact_checks "$L" 39 0 "SCOPEPERCENTILES PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 44 0 "SCOPEPERCENTILES PASSED (0 failed)")
   elif [ "$t" = scopedrawer ]; then
-    v=$(rg_exact_checks "$L" 70 0 "SCOPEDRAWER PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 80 0 "SCOPEDRAWER PASSED (0 failed)")
   elif [ "$t" = scopesdr ]; then
-    v=$(rg_exact_checks "$L" 39 0 "SCOPESDR PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 41 0 "SCOPESDR PASSED (0 failed)")
   elif [ "$t" = chosen ]; then
     v=$(rg_exact_checks "$L" 48 0 "ALL PASSED: 48 of 48")
   elif [ "$t" = chosen_src ]; then
@@ -2402,16 +2404,16 @@ mutant_item() { # <mutant> <test> <expected>
           *) v=$(rg_fails "$D/run.log" "$want" "$(fail_re "$t")") ;;
         esac
       elif [ "$t" = scopeactions ]; then
-        v=$(rg_exact_checks "$D/run.log" 71 "$want" "SCOPEACTIONS FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 102 "$want" "SCOPEACTIONS FAILED ($want failed)" \
               "$H/scopes/scopeactions.tsv" "$name")
       elif [ "$t" = scopepercentiles ]; then
-        v=$(rg_exact_checks "$D/run.log" 39 "$want" "SCOPEPERCENTILES FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 44 "$want" "SCOPEPERCENTILES FAILED ($want failed)" \
               "$H/scopes/scopepercentiles.tsv" "$name")
       elif [ "$t" = scopedrawer ]; then
-        v=$(rg_exact_checks "$D/run.log" 70 "$want" "SCOPEDRAWER FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 80 "$want" "SCOPEDRAWER FAILED ($want failed)" \
               "$H/scopes/scopedrawer.tsv" "$name")
       elif [ "$t" = scopesdr ]; then
-        v=$(rg_exact_checks "$D/run.log" 39 "$want" "SCOPESDR FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 41 "$want" "SCOPESDR FAILED ($want failed)" \
               "$H/scopes/scopesdr.tsv" "$name")
       elif [ "$t" = chosen ]; then
         v=$(rg_exact_checks "$D/run.log" 48 "$want" "NOT ALL PASSED: $want of 48 failed" \
@@ -5256,7 +5258,7 @@ pass_re() {
     skinmosaic) echo '^ALL PASSED: 13 of 13$' ;;
     skinsysinfo) echo '^ALL PASSED: 17 of 17$' ;;
     skinviews) echo '^ALL PASSED: 36 of 36$' ;;
-    skinhadesfont) echo '^ALL PASSED: 11 of 11$' ;;
+    skinhadesfont) echo '^ALL PASSED: 13 of 13$' ;;
     skinscriptdialog) echo '^ALL PASSED: 4 of 4$' ;;
     skins_src) echo '^SKINS-SRC PASSED$' ;;
     *) pass_re_before_skins "$@" ;;

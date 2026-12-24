@@ -11,7 +11,7 @@
 # the signal (no draw, no clear, no texture of the video changed, a blit only into its own copy, the GL state put
 # back); the dialog, modeless, only over a video that plays full screen with the setting on; its key, its button
 # in Estuary, its window; the profiles in a file chosen only in local places, asked with "no" unless "yes" is
-# chosen, kept before an import in the profile folder; and the strings #60750-#60799 in English and Spanish.
+# chosen, kept before an import in the profile folder; and their strings of #60750-#60799 in English and Spanish.
 # (2.0) The question of an import with the names alone, the editor saying why a name with [ or ] is not taken,
 # frames late for more than a second said in the status line, and their strings #63100-#63101 (core) and
 # #57750-#57751 (Estuary).
@@ -22,6 +22,10 @@
 # the profiles (SETTINGS_SAVED: none of a profile's); the planes of Kodi's own renderer (its VAAPI one's too) measured
 # before they are drawn, a whole picture only, nothing of them changed; and their strings #63250-#63256 (core) and
 # #57840-#57846 (Estuary), each said by the dialog.
+# (3.0) The window drawn anew: where it goes when it is small, its scale and how it was are settings of its own; the
+# keys that it takes from the full screen video, after those of a menu of a disc and of a window over it; the black
+# bars out of the input too; no word of it that says what a picture is worth; its strings #67200-#67251, in the core
+# and in Spanish.
 # Prints FAIL lines and SCOPES-SRC PASSED or FAILED (n) last.
 import os
 import re
@@ -67,23 +71,40 @@ RM = read(VR + 'RenderManager.cpp')
 WS = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
 DLG = read('xbmc/dialogs/GUIDialogHadesScopes.cpp')
 HPK = read('xbmc/settings/HadesProfilesKodi.cpp')
+PANEL = read('addons/skin.estuary/xml/DialogPlayerProcessInfo.xml')
+# (the words that the dialog draws itself, or offers to the window of a skin)
+OWN_DRAWN = {'limit', 'lost', 'without.peak', 'without.average'}
 
 # ---- the setting: for experts, off by default
 root = ET.fromstring(read('system/settings/settings.xml'))
 s = root.find(".//setting[@id='videoplayer.hadesscopes']")
 need(s is not None, 'settings.xml: videoplayer.hadesscopes')
 if s is not None:
-    need(s.get('type') == 'boolean' and s.get('label') == '60750' and s.get('help') == '60751',
-         'the setting: a switch, label #60750, help #60751')
+    need(s.get('type') == 'boolean' and s.get('label') == '60750' and s.get('help') == '67249',
+         'the setting: a switch, label #60750, help #67249')
     need(s.findtext('level') == '3', 'the setting: at the expert level (3)')
     need(s.findtext('default') == 'false', 'the setting: off by default')
     conds = [c.text for c in s.findall('./requirement/and/condition')]
     need(sorted(conds) == ['HAS_GLES', 'HAVE_GBM'], 'the setting: GBM and GLES only (the platform of the bridge)')
 reset = body(read('xbmc/settings/DisplaySettings.cpp'), 'constexpr std::string_view HADES_RESET[] = {')
 need('"videoplayer.hadesscopes",' in reset, 'the reset of Hades puts the setting back (HADES_RESET)')
-need(re.search(r'if \(labelId == 60750 \|\| labelId == 60751\)\n\s+return CGUIUtils::GetHadesString\(labelId, labelId\);',
+need(re.search(r'if \(labelId == 60750\)\n\s+return CGUIUtils::GetHadesString\(labelId, labelId\);',
                read('xbmc/settings/dialogs/GUIDialogSettingsBase.cpp')) is not None,
-     'the label and help of the setting from the core strings, the same numbers in Estuary')
+     'the label of the setting from the core strings, the same number in Estuary')
+for name, kind, default, options in (('corner', 'integer', '2', ['1', '2', '3', '4']), ('scale', 'integer', '0', ['0', '1']),
+                                     ('last', 'string', 'light,normal,clear', [])):
+    own = root.find(".//setting[@id='videoplayer.hadesscopes%s']" % name)
+    need(own is not None and own.get('type') == kind and own.findtext('default') == default and
+         [o.text for o in own.findall('./constraints/options/option')] == options and
+         sorted(c.text for c in own.findall('./requirement/and/condition')) == ['HAS_GLES', 'HAVE_GBM'] and
+         '"videoplayer.hadesscopes%s",' % name in reset,
+         'videoplayer.hadesscopes%s: on the platform of the bridge, as it comes, and put back with the others' % name)
+    need(own is not None and (own.findtext('visible') == 'false' if name == 'last' else
+                              own.get('parent') == 'videoplayer.hadesscopes' and own.findtext('level') == '3' and
+                              own.find("./dependencies/dependency[@type='enable'][@setting='videoplayer.hadesscopes']")
+                              is not None),
+         'videoplayer.hadesscopes%s: %s' % (name, 'kept without a place in the settings' if name == 'last' else
+                                            'under its switch, for experts, only where it is on'))
 
 # ---- closed: one relaxed load of an atomic, and nothing else
 need(re.search(r'extern std::atomic<bool> g_active;\ninline bool IsActive\(\)\n\{\n'
@@ -130,10 +151,9 @@ for top, _, files in os.walk(os.path.join(K, 'xbmc')):
             if taps and not taps <= ALLOWED.get(f, set()):
                 others.append(f + ' (' + ' '.join(sorted(taps)) + ')')
 need(not others, 'no other caller of the measures: ' + ' '.join(others))
-OPEN = body(SERVICE, 'static void OpenFor(Holder who, WaveMode mode)')
+OPEN = body(SERVICE, 'static void OpenFor(Holder who)')
 need(SERVICE.count('g_active = true;') == 1 and 'g_active = true;' in OPEN and SERVICE.count('OpenFor(') == 3 and
-     'OpenFor(DIALOG, mode);' in body(SERVICE, 'void Open(WaveMode mode)') and
-     'OpenFor(AFAR, WaveMode::LUMA);' in body(SERVICE, 'void OpenAfar()'),
+     'OpenFor(DIALOG);' in body(SERVICE, 'void Open()') and 'OpenFor(AFAR);' in body(SERVICE, 'void OpenAfar()'),
      'the atomic set only where the dialog opens it, or a phone that looks at it (3.0)')
 tap = body(SERVICE, 'void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, double seconds)')
 store = 'm_discardedThrough.store(m_addSerial, std::memory_order_relaxed);'
@@ -232,6 +252,10 @@ need(all(x in allowed for x in ('GetBool(SETTING)', 'IsPlayingVideo()', '== WIND
      'the dialog only with the setting on, over a video that plays full screen')
 need('static constexpr const char* SETTING = "videoplayer.hadesscopes";' in read('xbmc/dialogs/GUIDialogHadesScopes.h'),
      'the dialog reads the setting')
+need('m_asked' in allowed and DLG.count('m_asked = true;') == 1 and
+     'm_asked = true;' in body(DLG, 'void CGUIDialogHadesScopes::Ask()') and
+     'm_asked = false;' in body(DLG, 'void CGUIDialogHadesScopes::OnDeinitWindow('),
+     '... or asked by the button of the player information, until it closes')
 need(re.search(r'if \(!m_closing && !Allowed\(\)\)', body(DLG, 'void CGUIDialogHadesScopes::FrameMove()')) is not None,
      'the dialog closes itself when the video stops, leaves full screen or the setting goes off')
 need('return Allowed();' in body(DLG, 'bool CGUIDialogHadesScopes::CanBeActivated() const'),
@@ -239,11 +263,27 @@ need('return Allowed();' in body(DLG, 'bool CGUIDialogHadesScopes::CanBeActivate
 need('HADES_SCOPES::Open(' in body(DLG, 'void CGUIDialogHadesScopes::OnInitWindow()') and
      'HADES_SCOPES::Close();' in body(DLG, 'void CGUIDialogHadesScopes::OnDeinitWindow('),
      'the measures open and close with the dialog')
-cyc = body(DLG, 'void CGUIDialogHadesScopes::Cycle()')
-need(re.search(r'if \(Allowed\(\)\)', cyc) is not None, 'the key opens the dialog only where it is allowed')
+need('if (!dialog || !Allowed())\n    return;' in body(DLG, 'void CGUIDialogHadesScopes::Select(View view)') and
+     'Select(View::KEEP);' in body(DLG, 'void CGUIDialogHadesScopes::Toggle()'),
+     'the key opens the dialog only where it is allowed')
+# (3.0) a window that is not modal is given no key by Kodi: the full screen video gives it those that are its own
+taken = body(DLG, 'bool CGUIDialogHadesScopes::OnPlayerAction(const CAction& action)')
+need(0 <= taken.find('dialog->m_closing)\n    return false;') < taken.find('player->IsInMenu()') <
+     taken.find('HasModalDialog(false))\n    return false;') < taken.find('return dialog->Key(action);'),
+     'its keys: none while it closes, in a menu of a disc or below a window that is modal')
+fsw = body(read('xbmc/video/windows/GUIWindowFullScreen.cpp'), 'bool CGUIWindowFullScreen::OnAction(const CAction &action)')
+need(0 <= fsw.find('CGUIDialogHadesScopes::Dismiss(true)') <
+     fsw.find('if (CGUIDialogHadesScopes::OnPlayerAction(action))\n    return true;') < fsw.find('switch (action.GetID())'),
+     '... and the full screen video asks it before it does anything with one')
 need(re.search(r'DVBridge|RenderManager|WinSystemGbm|SetHDR|SetVideoSettings|SetRenderViewMode|dvbridge_', code(DLG))
      is None, 'the dialog has nothing of the bridge, the renderer or the signal')
-need('Image' in DLG and 'DrawQuad(' in DLG, 'the dialog draws its pictures with the GUI')
+need('texture->UploadFromMemory(' in DLG and 'CGUITexture::DrawQuad(' in DLG and re.search(r'\bgl[A-Z]\w*\(', code(DLG)) is None,
+     'the dialog draws its pictures with the GUI')
+render = body(DLG, 'void CGUIDialogHadesScopes::Render()')
+need(0 <= render.find('m_marks.Draw(m_video,') < render.find('CGUIDialog::Render();') < render.find('DrawLight('),
+     'the marks on the picture go under the window, and the graphs over it')
+need('player->GetSubtitleVisible()' in body(DLG, 'bool CGUIDialogHadesScopes::MakesRoom() const'),
+     'it leaves the place of the subtitles free')
 
 # ---- its window, key and button
 ids = read('xbmc/guilib/WindowIDs.h')
@@ -262,7 +302,7 @@ need(re.search(r'if\(ENABLE_DVBRIDGE\)\n  list\(APPEND SOURCES [\w.\s]*GUIDialog
                read('xbmc/dialogs/CMakeLists.txt')) is not None and
      'list(APPEND SOURCES HadesScopesGL.cpp HadesScopesService.cpp)' in read(VR + 'CMakeLists.txt'),
      'built with the bridge')
-need(re.search(r'else if \(paramlow == "hadesscopes"\)\n  \{\n    CGUIDialogHadesScopes::Cycle\(\);\n  \}',
+need(re.search(r'else if \(paramlow == "hadesscopes"\)\n  \{\n    CGUIDialogHadesScopes::Toggle\(\);\n  \}',
                read('xbmc/interfaces/builtins/PlayerBuiltins.cpp')) is not None, 'PlayerControl(HadesScopes)')
 km = read('system/keymaps/keyboard.xml')
 fs = re.search(r'<FullscreenVideo>.*?</FullscreenVideo>', km, re.S)
@@ -285,16 +325,28 @@ need(taken == 1, 'id 70057 used once in Estuary')
 need('<value condition="Control.HasFocus(70057)">$ADDON[skin.estuary 60750]</value>' in
      read('addons/skin.estuary/xml/Variables.xml'), 'the button says what it is')
 fb = read('system/hades/scopes/DialogHadesScopes.xml')
-need(fb != '' and all('id="%d"' % i in fb for i in (10, 11, 12, 13)), 'the window of every skin, with its four graphs')
-shown_words = set(re.findall(r'Window\.Property\(hades\.scopes\.(\w+)\)', fb))
-set_words = set(re.findall(r'SetProperty\("hades\.scopes\.(\w+)"', DLG))
+graphs = [int(i) for i in re.findall(r'\d+', re.search(r'PLACES\{\{(.*?)\}\};', DLG, re.S).group(1))] if 'PLACES{{' in DLG else []
+need(fb != '' and len(graphs) == 16 and all('id="%d"' % i in fb for i in graphs),
+     'the window of every skin, with its four graphs, each in its four places')
+shown_words = set(re.findall(r'Window\.Property\(hades\.scopes\.([\w.]+)\)', fb))
+set_words = set(re.findall(r'(?:Set|SetProperty|say)\("hades\.scopes\.([\w.]+)"', DLG))
+set_words |= {'inside.%s.%s' % (g, whose) for whose in ('film', 'screen') for g in re.findall(r'"(\w+)"', re.search(r'GAMUTS\{([^}]*)\}', DLG).group(1))}
 controls = {'mode', 'measurement'}
-need(shown_words and not shown_words & controls and shown_words | controls == set_words,
-     'the window shows every label and only the two control properties are reserved for controls: ' +
-     str(sorted((shown_words ^ set_words) ^ controls)))
+need(shown_words and not shown_words - set_words and set_words - shown_words <= controls | OWN_DRAWN,
+     'the window shows every label and only the control properties are reserved for controls: ' +
+     str(sorted((shown_words ^ set_words) - controls - OWN_DRAWN)))
 deinit = body(DLG, 'void CGUIDialogHadesScopes::OnDeinitWindow(')
-need('SetProperty("hades.scopes.mode", "");' in deinit and 'SetMeasurement("");' in deinit,
+need('Set("hades.scopes.view", "");' in deinit and 'SetMeasurement("");' in deinit,
      'closing clears both control properties')
+# in the letter and the shapes of Hades, whatever the skin: no font nor picture of a skin
+fonts = set(re.findall(r'<font>([^<]+)</font>', fb))
+made = read('xbmc/guilib/GUIFontManager.cpp')
+need(fonts and all(f.startswith('HadesScope') and '"%s"' % f in made for f in fonts),
+     'its letter is its own in every skin: ' + str(sorted(f for f in fonts if not f.startswith('HadesScope') or '"%s"' % f not in made)))
+pictures = set(re.findall(r'<texture[^>]*>([^<$]+)</texture>', fb))
+need(all((p.startswith('special://xbmc/system/hades/shapes/') or p == 'special://xbmc/system/hades/colors-white.png') and
+         os.path.isfile(os.path.join(K, p[len('special://xbmc/'):])) for p in pictures),
+     'and its shapes those of system/hades: ' + str(sorted(pictures)[:4]))
 collect = tap.find('while (s.engine->Collect(pass))')
 own_plane = tap.find('if (ownPlane)\n    s.Unavailable(State::OWN_PLANE, "");')
 need(0 <= tap.find('const bool ownPlane = renderer.VideoBypassesFramebuffer();') < own_plane < collect and
@@ -359,8 +411,14 @@ need('s.late = m_late;\n    s.generation = m_shown.generation + 1;' in SERVICE a
                r'      m_afar\.generation\+\+;\n    \}\n'
                r'\s*if \(m_shown\.late == late\)\n\s*return;\n\s*m_shown\.late = late;\n\s*m_shown\.generation\+\+;', SERVICE)
      is not None, 'the drawer keeps it in what it shows, also in a pass drawn after it')
-need(re.search(r'if \(shown\.late\)\n\s*status = CGUIUtils::GetHadesString\(63100, 57750\);\n\s*else\n', DLG) is not None,
-     'the dialog says it in its status line')
+said = body(DLG, 'std::string CGUIDialogHadesScopes::Sentence() const')
+need(0 <= said.find('if (m_shown.late)\n    return CGUIUtils::GetHadesString(63100, 57750);') < said.find('switch (TabOf(m_view))'),
+     'the dialog says it before anything else of the picture')
+# (3.0) one sentence of what is measured, and never of what it is worth
+need(re.search(r'if \(m_shown\.displayMaps && !m_shown\.lowLatency\)\n    return Text\(67225\);\n  if \(!m_shown\.hasInput\)\n'
+               r'    return Text\(67226\);\n', said) is not None and
+     said.find('Text(67226)') < said.find('switch (m_shown.verdict.told)'),
+     'what the display does by itself, and a film that is not measured, are said as they are')
 
 # ---- (2.0) the pictures drawn aside for the analyser: Dolby Vision as composed and as the settings saved map it, in
 # the conversion, HDR10 adapted to a display and Low-Latency; each behind IsActive(), never for 3D
@@ -449,7 +507,7 @@ need(re.search(r'\)\n\{\n  if \(!IsActive\(\)\)\n    return;\n  Service& s = Get
                r'  if \(!s\.open \|\| !s\.engine \|\| s\.failed \|\| s\.inputMeasured\)\n    return;\n', kin) is not None,
      'TapKodiInput(): nothing while it is closed, before its engine is made, or where the bridge measured the input')
 
-# ---- the strings: #60750-#60799 in English (the core, Estuary) and in Spanish (Estuary), each one used
+# ---- the strings: those of #60750-#60799 in English (the core, Estuary) and in Spanish (Estuary), each one used
 po = {
     'core en_gb': read('addons/resource.language.en_gb/resources/strings.po'),
     'en_gb': read('addons/skin.estuary/language/resource.language.en_gb/strings.po'),
@@ -467,12 +525,13 @@ def entries(text):
 
 
 E = {k: entries(v) for k, v in po.items()}
-RANGE = range(60750, 60800)
+RANGE = [60750, 60766, *range(60770, 60800)]
 for k, e in E.items():
     have = [i for i in RANGE if i in e]
     twice = [i for i in have if len(e[i]) > 1]
-    need(len(have) == 50 and not twice, k + ': #60750-#60799, each once (' + str(len(have)) + ', twice: ' +
-         str(twice) + ')')
+    need(have == RANGE and not twice and not [i for i in range(60751, 60770) if i in e and i not in RANGE],
+         k + ': #60750, #60766 and #60770-#60799, each once, and none of those that nothing says (' + str(len(have)) +
+         ', twice: ' + str(twice) + ')')
 same = [i for i in RANGE if i in E['core en_gb'] and i in E['en_gb'] and E['core en_gb'][i][0][0] != E['en_gb'][i][0][0]]
 need(not same, 'the core and Estuary say the same in English: ' + str(same))
 for k in ('es_es', 'es_ar', 'es_mx'):
@@ -481,7 +540,7 @@ for k in ('es_es', 'es_ar', 'es_mx'):
         if i not in E[k]:
             continue
         en, es = E[k][i][0]
-        if not es or es == en and re.search('[a-z]{4}', en) and i not in (60767,):
+        if not es or es == en and re.search('[a-z]{4}', en):
             bad.append((i, 'not translated'))
         if sorted(re.findall(r'\{\d\}', en)) != sorted(re.findall(r'\{\d\}', es)):
             bad.append((i, 'placeholders'))
@@ -496,7 +555,24 @@ used = set()
 for text in (DLG, HPK, SERVICE, read('system/settings/settings.xml'), read('addons/skin.estuary/xml/Variables.xml'),
              read('xbmc/settings/dialogs/GUIDialogSettingsBase.cpp')):
     used |= {int(x) for x in re.findall(r'\b(607[5-9]\d)\b', text)}
-need(sorted(set(RANGE) - used) == [], 'every string of #60750-#60799 used: not used ' + str(sorted(set(RANGE) - used)))
+need(used == set(RANGE), 'every string of theirs used, and none that is not there: ' + str(sorted(set(RANGE) ^ used)))
+
+# ---- (3.0) the strings of the window: #67200-#67251 in the core, their Spanish in system/language-overlay
+own = {i: e for i, e in E['core en_gb'].items() if 67200 <= i <= 67251}
+need(own and all(len(e) == 1 for e in own.values()), 'core en_gb: #67200-#67251, each once (%d)' % len(own))
+for lang in ('es_es', 'es_ar', 'es_mx'):
+    there = entries(read('system/language-overlay/resource.language.%s/strings.po' % lang))
+    bad = []
+    for i, e in own.items():
+        en, es = e[0][0], there.get(i, [('', '')])[0]
+        if es[0] != en or not es[1] or sorted(re.findall(r'\{\d\}', en)) != sorted(re.findall(r'\{\d\}', es[1])):
+            bad.append(i)
+        elif re.search(r'\bvideos?\b' if lang == 'es_es' else r'\bvídeos?\b', es[1], re.I):
+            bad.append((i, 'video'))
+    need(not bad, 'overlay ' + lang + ': the window translated, with the same placeholders: ' + str(bad[:6]))
+says = {int(x) for x in re.findall(r'\b(672[0-4]\d|6725[01])\b', DLG + read('system/settings/settings.xml') + PANEL)}
+says |= set(range(67200, 67205))  # (its views: Text(67200 + i))
+need(says == set(own), 'every string of the window used, and none that is not there: ' + str(sorted(says ^ set(own))))
 
 # ---- (2.0) their strings: #63100-#63101 in the core, #57750-#57751 in Estuary, in English and Spanish
 LATE_IDS = [(63100, 57750), (63101, 57751)]
@@ -546,7 +622,8 @@ need(SVC.count('ClipShown(p, s.picture.first, s.picture.second); return s.engine
      'the input and the comparison are counted without the black bars too')
 need(SVC.count('const auto picture = PictureShown(renderer, gfx); const bool moved = picture != std::exchange(s.picture, '
                'picture); if (moved && (s.inputMeasured || s.compare == Compare::MEASURED)) { s.engine->Abandon(); '
-               'EndFrame(s); return; }') == 1,
+               'EndFrame(s); return; }') == 1 and
+     0 < SVC.find('if (moved && (s.inputMeasured') < SVC.find('s.engine->MeasureOutput('),
      'a pass whose black bars changed between its input and its output is dropped')
 
 print('SCOPES-SRC ' + ('PASSED' if not fails else 'FAILED (%d)' % len(fails)))

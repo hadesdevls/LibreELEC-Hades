@@ -28,6 +28,11 @@ struct RESOLUTION_INFO
 {
   std::string name;
 };
+struct CFileUtils
+{
+  static inline bool there = false; //!< the letter of Hades, which is in the image with its skin
+  static bool Exists(const std::string&) { return there; }
+};
 namespace ADDON
 {
 struct CSkinInfo
@@ -123,6 +128,28 @@ int main()
     GUIFontManager fonts;
     fonts.Add("font10", "Other.ttf", 40);
     Check(!fonts.GetFont("HadesPanel") && !fonts.loaded, "a skin without font13 has nothing to make them of");
+  }
+  // the fonts of a window that is drawn around its numbers are of the letter of Hades, in every skin
+  for (const bool there : {false, true})
+  {
+    CFileUtils::there = there;
+    GUIFontManager fonts;
+    fonts.Add("font13", "Letter.ttf", 52);
+    int heavy = 0;
+    int right = 0;
+    for (const HadesFont& font : HADES_FONTS)
+    {
+      fonts.GetFont(std::string(font.name));
+      const auto& made = fonts.m_vecFontInfo.back();
+      const bool own = there && font.weight;
+      heavy += font.weight != 0;
+      right += made.size == font.size && made.style == font.style && made.sourceRes.name == "1080i" &&
+               made.fileName == (own ? HADES_LETTER : "Letter.ttf") && made.weight == (own ? font.weight : 300) &&
+               made.aspect == (own ? 1.0f : 0.9f) && made.preserveAspect == !own;
+    }
+    Check(heavy > 0 && heavy < static_cast<int>(HADES_FONTS.size()) && right == static_cast<int>(HADES_FONTS.size()),
+          there ? "those that say how heavy they are, and only those, are of the letter of Hades"
+                : "and where its file is not there, every one is of the letter of the skin");
   }
   if (failures)
     std::cout << "NOT ALL PASSED: " << failures << " of " << checks << " failed\n";

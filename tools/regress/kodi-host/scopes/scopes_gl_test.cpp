@@ -14,6 +14,7 @@
 // and in SDR, and that of the comparison, held to SmallPixel() of HadesScopesNumbers.h, and only where it is asked for.
 // Prints a line per failed check and PASSED or FAILED (n) last.
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesBars.h"
+#include "cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h"
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesGL.h"
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h"
 
@@ -80,17 +81,31 @@ static void Compare(const std::vector<uint32_t>& gpu, const std::vector<uint32_t
   const auto same = [&](uint32_t from, uint32_t to) { return Moved(gpu, ref, from, to) == 0; };
   std::snprintf(line, sizeof(line), "%s: the samples, the greatest and least codes", what);
   expect(gpu[W_TOTAL] == total && gpu[W_MAX_CODE] == ref[W_MAX_CODE] && gpu[W_MIN_CODE_INV] == ref[W_MIN_CODE_INV] &&
-             gpu[W_GRID_TOTAL] == ref[W_GRID_TOTAL] &&
              gpu[W_HIGH_TOTAL] == ref[W_HIGH_TOTAL] && gpu[W_LOW_TOTAL] == ref[W_LOW_TOTAL],
          line);
   std::snprintf(line, sizeof(line), "%s: the histogram of the brightest channel", what);
   expect(same(OFF_HIST_MAX, OFF_HIST_MAX + CODES), line);
   std::snprintf(line, sizeof(line), "%s: the waveforms of R, G and B", what);
-  expect(same(OFF_WAVE + WAVE_COLUMNS * WAVE_LEVELS, OFF_CIE), line);
+  expect(same(OFF_WAVE + WAVE_COLUMNS * WAVE_LEVELS / 2, OFF_CIE), line);
   std::snprintf(line, sizeof(line), "%s: the clip marks", what);
-  expect(same(OFF_CLIP_HIGH, WORDS), line);
+  expect(same(OFF_CLIP_HIGH, OFF_SPAN), line);
+  // (the luminance: a code more or less where it rounds otherwise)
+  bool spans = true;
+  for (int row = 0; row < DETAIL_ROWS; ++row)
+    for (int column = 0; column < DETAIL_COLUMNS; ++column)
+    {
+      const auto a = SpanOf(gpu.data(), column, row), b = SpanOf(ref.data(), column, row);
+      spans = spans && std::abs(a.first - b.first) <= 1 && std::abs(a.second - b.second) <= 1 && (a.second < 0) == (b.second < 0);
+    }
+  std::snprintf(line, sizeof(line), "%s: what each block of the picture spans", what);
+  expect(spans, line);
   const uint64_t lum = Moved(gpu, ref, OFF_HIST_Y, OFF_HIST_Y + CODES);
-  const uint64_t wave = Moved(gpu, ref, OFF_WAVE, OFF_WAVE + WAVE_COLUMNS * WAVE_LEVELS);
+  uint64_t wave = 0;
+  for (int column = 0; column < WAVE_COLUMNS; ++column)
+    for (int level = 0; level < WAVE_LEVELS; ++level)
+      wave += static_cast<uint64_t>(std::abs(static_cast<int64_t>(WaveCount(gpu.data(), 0, column, level)) -
+                                             static_cast<int64_t>(WaveCount(ref.data(), 0, column, level))));
+  wave /= 2;
   const uint64_t chart = Moved(gpu, ref, OFF_CIE, OFF_CLIP_HIGH);
   std::printf("%s: %u samples; luminance moved %llu, its waveform %llu, chart %llu (of %u)\n", what, total,
               static_cast<unsigned long long>(lum), static_cast<unsigned long long>(wave),
@@ -211,7 +226,7 @@ static Signal Pq()
   return s;
 }
 
-// The analyzer measures between the bars only, but for the waveform, including at reduced density (#71).
+// The analyzer measures between the bars only, including at reduced density (#71).
 static void ClipGeometry()
 {
   namespace BARS = KODI::SUBTITLES::BARS;
@@ -292,23 +307,28 @@ static void Letterbox(CEngine& e)
     expect(first == top && last == end && old.lowPercent > 34.0 &&
                st.lowPercent == 12.5 && st.highPercent == 6.25,
            "the picture's two percentages and overlay bounds");
-    expect(acc[W_TOTAL] == static_cast<uint32_t>(p.width * (p.clipEnd - p.clipFirst)) &&
-               acc[W_GRID_TOTAL] == static_cast<uint32_t>(p.width * p.height),
-           "the samples of the picture, and those of the waveform");
-    expect(std::equal(acc.begin() + OFF_WAVE, acc.begin() + OFF_CIE, full.outputCounts.begin() + OFF_WAVE),
-           "the waveform shows the bars");
+    const int rows = p.clipEnd - p.clipFirst;
+    expect(acc[W_TOTAL] == static_cast<uint32_t>(p.width * rows) &&
+               full.outputCounts[W_TOTAL] == static_cast<uint32_t>(p.width * p.height),
+           "the samples of the picture, without its bars");
+    expect(acc[OFF_HIST_MAX] == acc[W_TOTAL] / 8 && acc[OFF_HIST_Y] == acc[W_TOTAL] / 8, "no bar in the histograms");
+    expect(WaveCount(acc.data(), 0, 100, 128) == static_cast<uint32_t>(rows * density) &&
+               WaveCount(acc.data(), 0, 100, 0) == 0 && WaveCount(full.outputCounts.data(), 0, 100, 0) > 0,
+           "no bar in the waveform");
     // (by hand: an eighth black, a sixteenth white, the rest a grey)
     const double grey = NitsOfCode(Pq(), 512), mean = (10000.0 + 13.0 * grey) / 16.0;
     expect(std::abs(st.averageNits - mean) < 1e-6 * mean && std::abs(old.averageNits - mean * 1608 / 2160) < 0.01 * mean &&
                st.p95 == 10000.0 && old.p95 == grey,
            "the average and the percentiles are of the picture");
-    expect(acc[OFF_HIST_MAX] == acc[W_TOTAL] / 8 && acc[OFF_HIST_Y] == acc[W_TOTAL] / 8, "no bar in the histograms");
-    Image marks;
-    expect(DrawClipMarks(marks, acc.data(), pass.output), "marks in the picture");
-    for (int row = 0; row < CLIP_ROWS; ++row)
-      expect(marks.Get(3, row) == 0x902060FF && marks.Get(64, row) == 0 &&
-                 marks.Get(126, row) == 0x90FF2020,
-             "real shadows and highlights, no stripe across the picture");
+    const Detail detail = DetailOf(acc.data(), p, nullptr, Pq());
+    bool cells = detail.any && !detail.compared;
+    for (int row = 0; row < DETAIL_ROWS; ++row)
+      for (int column = 0; column < DETAIL_COLUMNS; ++column)
+        cells = cells && detail.cells[static_cast<size_t>(row * DETAIL_COLUMNS + column)] ==
+                             (column < DETAIL_COLUMNS / 8              ? Cell::BLACK
+                              : column >= DETAIL_COLUMNS * 15 / 16 ? Cell::TOP
+                                                                   : Cell::CLEAR);
+    expect(cells, "real shadows and highlights, nothing across the picture");
     std::printf("letterbox k=%d: black %.5f -> %.5f, highlights %.5f -> %.5f\n", density,
                 old.lowPercent, st.lowPercent, old.highPercent, st.highPercent);
   }
@@ -392,8 +412,8 @@ static void Output(CEngine& e)
       ok = ok && q.outputCounts[OFF_HIST_MAX + g] == 1024u * 576u;
     expect(ok, "4K: 2048 x 1152 samples, a quarter each grey");
     // the top left quarter (100) in the left half of the waveform, the bottom left (700) too
-    expect(q.outputCounts[OFF_WAVE + (1u * WAVE_COLUMNS + 10) * WAVE_LEVELS + (100 >> 2)] == 8u * 576u &&
-               q.outputCounts[OFF_WAVE + (1u * WAVE_COLUMNS + 10) * WAVE_LEVELS + (700 >> 2)] == 8u * 576u,
+    expect(WaveCount(q.outputCounts.data(), 1, 10, 100 >> 2) == 8u * 576u &&
+               WaveCount(q.outputCounts.data(), 1, 10, 700 >> 2) == 8u * 576u,
            "4K: the top of the picture is the top");
   }
   glDeleteFramebuffers(1, &fbo4k);

@@ -26,5 +26,5 @@ def block(src, head, end):
 
 
 (out / 'scopetap.inc').write_text(block(render, '  if (presented && HADES_SCOPES::', '\n#endif'))
-(out / 'scopewords.inc').write_text(block(dialog, 'std::string Nits(double nits)',
+(out / 'scopewords.inc').write_text(block(dialog, '//! A number as the language of the interface writes it',
                                          'std::string SignalName('))

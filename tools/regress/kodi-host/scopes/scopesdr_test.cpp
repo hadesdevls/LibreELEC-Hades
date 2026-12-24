@@ -282,7 +282,7 @@ void Signals()
         "luminance is computed in light while MaxRGB is unchanged");
 }
 
-void HistoryTrace()
+void TheFilm()
 {
   CDrawer drawer;
   Shown shown;
@@ -293,9 +293,19 @@ void HistoryTrace()
   drawer.m_for = DIALOG;
   drawer.Start();
   wait();
-  const auto draw=[&](int level, int white, float gamma, bool mixed) {
+  constexpr int HEIGHT=400;
+  Want want;
+  want.length=10.0;
+  want.Of(Graph::FILM)={10,HEIGHT};
+  want.Of(Graph::WAVE)={200,100};
+  want.Of(Graph::LIGHT)={200,100};
+  drawer.Show(want);
+  wait();
+  const auto draw=[&](int level, int white, float gamma, double second, bool mixed=false, unsigned int video=1) {
     auto job=std::make_unique<std::pair<Pass,Context>>();
     auto& [p,c]=*job;
+    c.video=video;
+    c.seconds=second;
     c.output.SetSdrTarget(static_cast<float>(white),gamma);
     p.output=ParamsOf(c.output,1,1,0.0);
     p.outputCounts.resize(WORDS);
@@ -312,30 +322,41 @@ void HistoryTrace()
     if (!drawer.Take(shown,shown.generation) || shown.state!=State::MEASURED)
       std::abort();
   };
-  draw(512,100,2.4f,false);
-  const auto first=shown.history.pixels;
-  const auto waveform=shown.waveform.pixels;
-  const auto histogram=shown.histogram.pixels;
-  draw(64,100,2.4f,false);
-  Check(shown.history.pixels!=first,"the reference history accumulates frames");
-  draw(512,100,1.8f,false);
-  Check(shown.history.pixels==first,"a gamma change starts a fresh history on the same IRE scale");
-  Check(shown.histogram.pixels==histogram && shown.waveform.pixels==waveform,
-        "the gray histogram and waveform do not move");
-  draw(128,100,1.8f,false);
-  draw(512,300,1.8f,false);
-  Check(shown.history.pixels==first,"a change of white starts a fresh history on the same IRE scale");
-  draw(512,300,2.2f,true);
+  // how tall a second is
+  const auto tall=[&](const Mask& mask, int second) {
+    int n=0;
+    for (int y=0; y<mask.height; ++y)
+      n+=mask.At(second,y)>127;
+    return n;
+  };
+  const auto at=[&](int second, double part) {
+    return std::abs(tall(shown.drawn->displayPeak,second)-part*HEIGHT)<=1.0;
+  };
+  draw(512,100,2.4f,1.0);
+  const auto waveform=shown.drawn->wave.pixels;
+  const auto light=shown.drawn->display.cover;
+  Check(at(1,512./1023) && tall(shown.drawn->displayPeak,2)==0,"SDR: the film in percent of its white");
+  draw(300,100,2.4f,2.0);
+  Check(at(1,512./1023) && at(2,300./1023),"the film grows by the second");
+  draw(512,100,1.8f,3.0);
+  Check(at(1,512./1023) && at(2,300./1023) && at(3,512./1023),"a gamma change leaves the past where it was");
+  Check(shown.drawn->display.cover==light && shown.drawn->wave.pixels==waveform,
+        "the light of a gray and its waveform do not move");
+  draw(512,300,1.8f,4.0);
+  Check(at(1,512./1023) && at(2,300./1023) && at(3,512./1023) && at(4,512./1023),
+        "a change of white leaves the past where it was");
+  draw(512,300,2.2f,1.0,true,2);
   const double mapped=300*std::pow(512./1023,2.2);
-  const int row=HISTORY_HEIGHT-1-static_cast<int>(NitsToPq(mapped)*(HISTORY_HEIGHT-1));
-  Check(shown.hasInput && shown.history.Get(HISTORY_WIDTH-1,row)==DRAW::LUMA &&
+  Check(shown.hasInput && !shown.filmScale.percent && at(1,NitsToPq(mapped)/NitsToPq(shown.filmScale.topNits)) &&
             Near(shown.outStats.peakNits,mapped) && Near(shown.outStats.averageNits,mapped),
-        "mixed history places the SDR trace at the converted light on the PQ axis");
-  const int sourceRow=HISTORY_HEIGHT-1-static_cast<int>(760./1023*(HISTORY_HEIGHT-1));
-  Check(shown.history.Get(HISTORY_WIDTH-1,sourceRow)==DRAW::IN_PEAK,
-        "the original HDR trace stays fixed");
-  draw(512,100,2.4f,false);
-  Check(shown.history.pixels==first,"returning to SDR drops the mixed scale");
+        "an HDR film shown in SDR: the light that goes out on the scale of the film");
+  const double source=760./1023/NitsToPq(shown.filmScale.topNits);
+  Check(std::abs(tall(shown.drawn->filmPeak,1)-source*HEIGHT)<=1.0,"the light of the HDR film stays where it is");
+  draw(512,600,2.2f,2.0,true,2);
+  Check(at(1,NitsToPq(mapped)/NitsToPq(shown.filmScale.topNits)) && at(2,NitsToPq(2*mapped)/NitsToPq(shown.filmScale.topNits)),
+        "in light, what went out before a change of white is what it was");
+  draw(512,100,2.4f,1.0,false,3);
+  Check(shown.filmScale.percent && at(1,512./1023),"returning to SDR drops the scale in light");
   drawer.Stop();
 }
 } // namespace
@@ -344,7 +365,7 @@ int main()
 {
   Outputs();
   Signals();
-  HistoryTrace();
+  TheFilm();
   std::printf("SCOPESDR %s (%d failed)\n",failures ? "FAILED" : "PASSED",failures);
   return failures ? 1 : 0;
 }

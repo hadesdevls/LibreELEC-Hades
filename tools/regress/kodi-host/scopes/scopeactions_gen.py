@@ -4,7 +4,8 @@
 #
 # Extract the controls along with the service's actual open, close and redraw
 # rules. Exercise the actions that can leave full-screen playback, including
-# the default actions for Escape and Backspace, with and without an overlay.
+# the default actions for Escape and Backspace, with and without an overlay,
+# and the keys that the window takes from the video while it is open.
 from pathlib import Path
 import sys
 
@@ -32,16 +33,19 @@ def between(src, a, b):
 
 
 code = ['namespace HADES_SCOPES {', between(service, 'enum Holder', 'constexpr int64_t AFAR_EVERY_US')]
-for signature in ('static void OpenFor(Holder who, WaveMode mode)', 'static void CloseFor(Holder who)', 'void OpenAfar()',
-                  'void CloseAfar()', 'bool IsOpenAfar()',
-                  'void Open(WaveMode mode)', 'void Close()', 'void SetMode(WaveMode mode)', 'WaveMode Mode()'):
+for signature in ('static void OpenFor(Holder who)', 'static void CloseFor(Holder who)', 'void OpenAfar()',
+                  'void CloseAfar()', 'bool IsOpenAfar()', 'void Open()', 'void Close()'):
     code.append(method(service, signature))
 code.append('}')
+code.append(between(dialog, 'constexpr unsigned int HINT_MS', '\n//! In milliseconds'))
+code.append(between(dialog, 'constexpr std::array<const char*, 7> VIEW_NAMES', '\n} // namespace'))
 code.append(between(dialog, 'bool CGUIDialogHadesScopes::Allowed()', 'bool CGUIDialogHadesScopes::LoadXML'))
-for name in ('OnInitWindow', 'OnDeinitWindow', 'FrameMove'):
-    code.append(method(dialog, 'void CGUIDialogHadesScopes::' + name + '('))
+code.append(between(dialog, '//! The setting that keeps how the window was', '// ---- the keys'))
+code.append(between(dialog, '//! Another view, size, corner or paint', '// ---- what is shown'))
+for name in ('Set(', 'SetMeasurement(', 'FrameMove('):
+    code.append(method(dialog, 'void CGUIDialogHadesScopes::' + name))
 words = method(dialog, 'void CGUIDialogHadesScopes::Words(')
-code.append(words[:words.index('  // the numbers:')] + '}')
+code.append(words[:words.index('  constexpr std::array<uint32_t, 5> TITLES')] + '  WordsBelow();\n}')
 code.append(method(panel, 'void CHadesPanelActions::Analyser()'))
 code.append('void Command(const std::string& paramlow)\n{\n  if (false) {}')
 code.append(between(player, '  else if (paramlow == "hadesscopes")', '\n#endif') + '\n}')
@@ -54,4 +58,8 @@ full = method(video, 'bool CGUIWindowFullScreen::OnAction(')
 code.append(full[:full.index('  case ACTION_SHOW_OSD_TIME:')] + full[full.rindex('  default:'):])
 (out / 'scopeactions.inc').write_text('\n'.join(code))
 (out / 'scopedecl.inc').write_text(between(header, '  static bool Allowed();', '  bool CanBeActivated()'))
-(out / 'scopefields.inc').write_text(between(header, '  static CGUIDialogHadesScopes* Current();', '  struct Graph'))
+(out / 'scopefields.inc').write_text(
+    between(header, '  static CGUIDialogHadesScopes* Current();', '\n  //! A place of the window') +
+    '\n' + between(header, '  void Remember() const;', '\n  void Arrange();') +
+    '\n' + between(header, '  static inline bool m_asked', '\n  std::vector<Place> m_places;') +
+    '\n' + between(header, '  uint64_t m_generation = 0;', '\n};') + '\n')

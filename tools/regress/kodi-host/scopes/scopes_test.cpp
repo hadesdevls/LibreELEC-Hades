@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 LibreELEC Hades
 //
-// scopes_test.cpp: the arithmetic of the video analyser (xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h of the
-// Kodi tree) with pictures made here: the curves (PQ, HLG, SDR) at their known points, the weights of the
+// scopes_test.cpp: the arithmetic of the video analyser and what it draws (HadesScopes.h and HadesScopesDraw.h in
+// xbmc/cores/VideoPlayer/VideoRenderers of the Kodi tree) with pictures made here: the curves (PQ, HLG, SDR) at their known points, the weights of the
 // primaries (a signal's own in its luminance), a grey ramp whose luminance comes back as its own codes, colour bars of SDR in limited range in the
 // waveform, colours of BT.709, P3 and BT.2020 where the CIE chart has them, the highlights at the output's limit
 // and the shadows at black (the marks and their parts), the numbers of a pass, Y'CbCr of the input to R'G'B', the
-// grid of samples of a picture, the history, the pictures of the graphs, and the cadence: at most four passes a
+// grid of samples of a picture, the black bars that count nowhere, and the cadence: at most four passes a
 // second, one a second in pause (whatever the GPU), none for a second after a late frame, lighter and then rarer when late or costly,
-// stopped where late frames keep following the lightest passes. Prints a line per failed check, PASSED or
+// stopped where late frames keep following the lightest passes. (3.0) What is drawn against what was measured: the scale
+// that follows the scene, the lines against the curve that the picture was made with, a silhouette that ends where the
+// light does, the waveform's rows, the cells of the chart and how much is inside each gamut, the shadows and the
+// highlights by the peak of the mastering, what loses detail (and what only reaches the top), and the film by the
+// second. Each both ways: with what it looks for, and without it. Prints a line per failed check, PASSED or
 // FAILED (n) last.
-#include "cores/VideoPlayer/VideoRenderers/HadesScopes.h"
+#include "cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h"
 
 #include <cstdio>
 #include <vector>
@@ -126,7 +130,7 @@ static void Bars()
                                                    {hi, lo, hi}, {hi, lo, lo}, {lo, lo, hi}, {lo, lo, lo}}};
   const auto acc = Count(p, [&](int x, int) { return bars[x / 64]; });
   const auto wave = [&](int plane, int column, int level)
-  { return acc[OFF_WAVE + (static_cast<uint32_t>(plane) * WAVE_COLUMNS + column) * WAVE_LEVELS + level]; };
+  { return WaveCount(acc.data(), plane, column, level); };
   bool parade = true;
   for (int column = 0; column < WAVE_COLUMNS; ++column)
   {
@@ -142,12 +146,40 @@ static void Bars()
   expect(wave(0, 40, yellow >> 2) == 72u && yellow < hi && yellow > CodeOfNorm(s, 0.6),
          "the luminance of yellow below white's, above 60 %");
   Image img;
-  img.Reset(512, 256);
-  DrawWaveform(img, acc.data(), WaveMode::PARADE, 72, s);
-  // (the white bar in the red part, the blue bar, column 208, in the blue part)
-  const uint32_t red = img.Get(10, 255 - (hi >> 2)), blue = img.Get(340 + 208 * 170 / 256, 255 - (hi >> 2));
-  expect((red >> 24) && ((red >> 16) & 0xFF) > 0x80 && (red & 0xFF) < 0x40, "the parade: red on the left");
-  expect((blue >> 24) && (blue & 0xFF) > 0x80 && ((blue >> 16) & 0xFF) < 0x40, "the parade: blue on the right");
+  Scale scale;
+  scale.percent = true;
+  constexpr int height = 200;
+  // (the row of a light, and the pixels of a column that have something)
+  const auto row = [&](int code) { return static_cast<int>((1.0 - scale.OfCode(s, (code >> 2) * 4)) * height) - 1; };
+  const auto lit = [&](int x)
+  {
+    int n = 0;
+    for (int y = 0; y < height; ++y)
+      n += (img.Get(x, y) >> 24) != 0;
+    return n;
+  };
+  const auto near3 = [](uint32_t c, int r, int g, int b)
+  {
+    return std::abs(static_cast<int>(c >> 16 & 255) - r) <= 3 && std::abs(static_cast<int>(c >> 8 & 255) - g) <= 3 &&
+           std::abs(static_cast<int>(c & 255) - b) <= 3;
+  };
+  DrawWave(img, acc.data(), s, scale, WaveMode::LUMA, height);
+  expect(img.width == WAVE_COLUMNS && (img.Get(10, row(hi)) >> 24) > 0x80 && near3(img.Get(10, row(hi)), 247, 246, 242) &&
+             lit(10) <= 3,
+         "the wave of the light: the white bar at 75 %, and nowhere else");
+  expect((img.Get(250, height - 1) >> 24) > 0x80 && lit(250) == 1, "the wave of the light: the black bar at the foot");
+  DrawWave(img, acc.data(), s, scale, WaveMode::PARADE, height);
+  expect(img.width == 4 * STRIP_COLUMNS, "apart: the light, red, green and blue, side by side");
+  // (the red bar, columns 80 to 95 of 128: up in the red strip, down in the green and in the blue one)
+  expect(near3(img.Get(STRIP_COLUMNS + 88, row(hi)), 255, 112, 98) && lit(STRIP_COLUMNS + 88) <= 3 &&
+             (img.Get(2 * STRIP_COLUMNS + 88, row(hi)) >> 24) == 0 &&
+             (img.Get(2 * STRIP_COLUMNS + 88, height - 1) >> 24) > 0x80 && (img.Get(3 * STRIP_COLUMNS + 88, row(hi)) >> 24) == 0,
+         "apart: red has its bar in the strip of red alone");
+  expect(near3(img.Get(3 * STRIP_COLUMNS + 104, row(hi)), 112, 158, 255), "apart: blue in the strip of blue");
+  DrawWave(img, acc.data(), s, scale, WaveMode::RGB, height);
+  const uint32_t white = img.Get(10, row(hi));
+  expect(std::min({white >> 16 & 255, white >> 8 & 255, white & 255}) > 170 && near3(img.Get(176, row(hi)), 255, 112, 98),
+         "together: where the three are, near white; where red alone is, red");
 }
 
 static int ChartCell(const std::vector<uint32_t>& acc, double x, double y, int around)
@@ -192,27 +224,84 @@ static void Chart()
   expect(at709 == 64 * 128 / 8, "BT.709's green where BT.709 has it");
   const auto dark = Count(p, [](int, int) { return std::array<int, 3>{1, 1, 1}; });
   expect(dark[W_CIE_TOTAL] == 0u, "the near-black left out of the chart");
-  Image img, empty;
-  img.Reset(256, 288);
-  empty.Reset(256, 288);
-  DrawChromaticity(img, acc.data(), nullptr);
-  const std::vector<uint32_t> none(WORDS, 0);
-  DrawChromaticity(empty, none.data(), nullptr);
-  const auto dots = [&](double x, double y)
+  Image img;
+  DrawCells(img, acc.data(), nullptr);
+  int all = 0;
+  for (const uint32_t pixel : img.pixels)
+    all += (pixel >> 24) != 0;
+  const auto dot = [&](double x, double y)
   {
-    const int px = static_cast<int>(x / CIE_X_SPAN * 256), py = 287 - static_cast<int>(y / CIE_Y_SPAN * 288);
     int n = 0;
-    for (int j = py - 3; j <= py + 3; ++j)
-      for (int i = px - 3; i <= px + 3; ++i)
-        n += img.Get(i, j) != empty.Get(i, j);
+    for (int j = -1; j <= 1; ++j)
+      for (int i = -1; i <= 1; ++i)
+        n += (img.Get(static_cast<int>(x / CIE_X_SPAN * CIE_BINS) + i, CIE_BINS - 1 - static_cast<int>(y / CIE_Y_SPAN * CIE_BINS) + j) >> 24) != 0;
     return n;
   };
-  // (the greens are corners of the triangles, drawn over their dots: their dots are looked for around them)
-  int all = 0;
-  for (size_t i = 0; i < img.pixels.size(); ++i)
-    all += img.pixels[i] != empty.pixels[i];
-  expect(dots(0.170, 0.797) >= 2 && dots(0.300, 0.600) >= 2 && all == dots(0.170, 0.797) + dots(0.300, 0.600),
-         "the chart: dots where the samples are, none elsewhere");
+  expect(dot(0.170, 0.797) >= 1 && dot(0.300, 0.600) >= 1 && all == dot(0.170, 0.797) + dot(0.300, 0.600),
+         "the chart: cells where the samples are, none elsewhere");
+  // half of the picture is BT.2020's green, which no other gamut has; the other half is in all of them
+  expect(near(InsidePercent(acc.data(), Primaries::BT709), 50.0, 1e-9) &&
+             near(InsidePercent(acc.data(), Primaries::P3D65), 50.0, 1e-9) &&
+             near(InsidePercent(acc.data(), Primaries::BT2020), 100.0, 1e-9),
+         "how much is inside each gamut");
+  expect(InsidePercent(dark.data(), Primaries::BT709) == -1.0, "a picture without colour is not said to be inside any");
+  // a colour of the film that does not go out is there too, in grey
+  DrawCells(img, dark.data(), acc.data());
+  expect((img.Get(static_cast<int>(0.170 / CIE_X_SPAN * CIE_BINS), CIE_BINS - 1 - static_cast<int>(0.797 / CIE_Y_SPAN * CIE_BINS)) &
+          0xFFFFFF) == 0xA9B4C8,
+         "the chart: a colour that only the film has");
+  // the names of the triangles, in the places that the window gives the chart and at 4K too
+  for (const auto& [width, height, named] :
+       {std::tuple{440, 360, std::array{true, true, true}}, {440, 376, std::array{true, true, true}},
+        {240, 168, std::array{true, true, false}}, {330, 208, std::array{false, true, false}}})
+    for (const int times : {1, 2})
+    {
+      const double tall = 14.0 * times;
+      Mask mask;
+      mask.Reset(width * times, height * times);
+      DrawChartFrame(mask, std::max(1.4, height * times / 190.0), named, tall);
+      const ChartPlace at(mask.width, mask.height);
+      double before = -tall, ends = 0.0;
+      for (const size_t t : {2u, 1u, 0u})
+      {
+        const NamePlace name = NameOf(at, t, named, tall);
+        if (!named[t])
+        {
+          expect(mask.cover[static_cast<size_t>(name.y) * mask.width + static_cast<size_t>(name.to - 1.0)] == 0,
+                 "no line to a name that is not there");
+          continue;
+        }
+        int under = 0, line = 0, far = 0;
+        for (int y = static_cast<int>(name.y - tall / 2.0); y < name.y + tall / 2.0; ++y)
+          for (int x = static_cast<int>(name.name); x < std::min(name.name + 5.0 * tall, 1.0 * mask.width); ++x)
+            under += mask.cover[static_cast<size_t>(y) * mask.width + x] > 0;
+        for (int x = static_cast<int>(name.from) + 1; x < static_cast<int>(name.to); ++x, ++far)
+          line += mask.cover[static_cast<size_t>(name.y) * mask.width + x] > 60;
+        const auto c = ChromaticitiesOf(TRIANGLES[t].gamut);
+        expect(under == 0, "the chart: a name with nothing under it");
+        expect(far >= 0.3 * tall && line == far && name.name + TRIANGLES[t].letters * tall < mask.width, "the chart: a line to it, and room for it");
+        expect(name.from - at.X(c[2]) < 0.5 * tall && near(name.y, at.Y(c[3]), 1e-9) && name.y - before >= 1.1 * tall &&
+                   (name.y - before >= 1.6 * tall || name.name >= ends + 0.3 * tall),
+               "the chart: beside the corner that it is of, and clear of the one above");
+        before = name.y;
+        ends = name.name + (TRIANGLES[t].letters + 20.0 / 14.0) * tall; // (with the dot of the display after it)
+      }
+    }
+  // which of them a display is: by all of its corners, as its block gives them (in steps of 1/256)
+  const auto declared = [](Primaries gamut, size_t moved = 6, double by = 0.0)
+  {
+    const auto c = ChromaticitiesOf(gamut);
+    std::array<double, 6> xy{};
+    for (size_t i = 0; i < 6; ++i)
+      xy[i] = std::floor(c[i] * 256.0) / 256.0 + (i == moved ? by : 0.0);
+    return xy;
+  };
+  expect(TriangleOf(declared(Primaries::BT709)) == 0 && TriangleOf(declared(Primaries::P3D65)) == 1 &&
+             TriangleOf(declared(Primaries::BT2020)) == 2,
+         "a display that is one of the three");
+  expect(TriangleOf({}) == -1 && TriangleOf(declared(Primaries::P3D65, 0, 0.03)) == -1 &&
+             TriangleOf(declared(Primaries::P3D65, 3, -0.03)) == -1 && TriangleOf(declared(Primaries::P3D65, 5, 0.03)) == -1,
+         "a display that is none of them, or does not say");
 }
 
 static void Clipping()
@@ -237,12 +326,6 @@ static void Clipping()
   expect(near(st.highPercent, 25.0, 1e-9) && near(st.lowPercent, 25.0, 1e-9), "a quarter at the limit, a quarter black");
   expect(near(st.peakNits, 4000.0, 40.0), "the peak 4000 cd/m2");
   expect(near(st.averageNits, (4000.0 + 2 * 100.0) / 4.0, 15.0), "the average of the brightest channel");
-  Image marks;
-  const bool any = DrawClipMarks(marks, acc.data(), p);
-  expect(any && marks.Get(0, 0) == 0x90FF2020u && marks.Get(127, 71) == 0x902060FFu && marks.Get(127, 0) == 0u,
-         "the marks: red top left, blue bottom right, none elsewhere");
-  expect(marks.Get(63, 35) == 0x90FF2020u && marks.Get(64, 35) == 0u && marks.Get(63, 36) == 0u,
-         "the marks end where the quarter does");
   Signal hlg;
   hlg.transfer = Transfer::HLG;
   const Params ph = ParamsOf(hlg, 1, 8, 1000.0);
@@ -267,30 +350,449 @@ static void Input()
   expect(MaxDensityFor(720) == 2 && RowsFor(2, 1920, 800) == 213, "a wide picture keeps its shape");
 }
 
-static void HistoryAndGraphs()
+// (3.0) the black bars of a film count nowhere, however much of the picture they are
+static void BarsCountNowhere()
 {
-  History h;
-  for (int i = 0; i < 300; ++i)
-    h.Add({static_cast<float>(i), 1.0f, -1.0f, -1.0f});
-  expect(h.Count() == HISTORY && h.At(0).outPeak == 60.0f && h.At(HISTORY - 1).outPeak == 299.0f,
-         "the history keeps the last 240");
-  Image img;
-  img.Reset(480, 120);
-  DrawHistory(img, h, true, 100.0);
-  bool lit = false;
-  for (int y = 0; y < 120; ++y)
-    lit = lit || img.Get(479, y) == DRAW::LUMA;
-  expect(lit, "the history: the newest peak on the right");
   Signal s;
   s.transfer = Transfer::PQ;
-  const Params p = ParamsOf(s, 1, 16, 1000.0);
-  const auto acc = Count(p, [](int x, int) { return std::array<int, 3>{x * 4, x * 4, x * 4}; });
-  Image hist;
-  hist.Reset(512, 160);
-  DrawHistogram(hist, 0, 160, acc.data(), s, 1020, p.highCode);
-  expect(hist.Get(static_cast<int>((p.highCode + 0.5) * 512 / 1024.0), 80) == DRAW::LIMIT, "the histogram: the limit");
-  expect(hist.Get(static_cast<int>(1020.5 * 512 / 1024.0), 80) == DRAW::PEAK, "the histogram: the peak");
-  expect(hist.Get(100, 159) == DRAW::FILL, "the histogram: filled");
+  s.primaries = Primaries::BT2020;
+  Params p = ParamsOf(s, 2, 144, 1000.0);
+  const int lit = CodeOfNits(s, 100.0);
+  const auto picture = [&](int, int y) { return y < 18 || y >= 126 ? std::array<int, 3>{0, 0, 0} : std::array<int, 3>{lit, lit, lit}; };
+  const auto whole = Count(p, picture);
+  p.clipFirst = 18;
+  p.clipEnd = 126;
+  const auto acc = Count(p, picture);
+  expect(whole[OFF_HIST_MAX] == 36u * 512u && near(StatsOf(whole.data(), s).averageNits, 75.0, 1.0),
+         "bars that nobody knows of count as black");
+  const Stats st = StatsOf(acc.data(), s);
+  expect(acc[W_TOTAL] == 108u * 512u && acc[OFF_HIST_MAX] == 0u && acc[OFF_HIST_Y] == 0u &&
+             near(st.averageNits, 100.0, 1.0) && st.lowPercent == 0.0,
+         "bars: not in the figures");
+  uint32_t wave = 0;
+  for (int column = 0; column < WAVE_COLUMNS; ++column)
+    wave += WaveCount(acc.data(), 0, column, 0);
+  expect(wave == 0u, "bars: not in the waveform");
+  expect(SpanOf(acc.data(), 0, 0).second < 0 || SpanOf(acc.data(), 0, 0).first == lit, "bars: not in what may lose detail");
+}
+
+static void TheScale()
+{
+  Signal pq, sdr;
+  pq.transfer = Transfer::PQ;
+  Scale scale;
+  scale.topNits = 1000.0;
+  expect(near(scale.Of(pq, 1000.0), 1.0, 1e-9) && near(scale.Of(pq, 0.0), 0.0, 1e-6) && scale.Of(pq, 4000.0) == 1.0,
+         "the scale: from black to its top");
+  for (const double nits : {0.1, 5.0, 170.0, 640.0})
+    expect(near(scale.At(scale.Of(pq, nits)), nits, nits * 1e-6), "the scale: there and back");
+  Scale percent;
+  percent.percent = true;
+  expect(near(percent.Of(sdr, NitsOfLinear(sdr, LinearOfNorm(sdr, 0.75))), 0.75, 1e-6) && percent.At(0.75) == 75.0,
+         "the scale of SDR: percent of its signal");
+  expect(AutoScale::StepFor(90.0, 0.0) == 100.0 && AutoScale::StepFor(101.0, 0.0) == 200.0 &&
+             AutoScale::StepFor(1000.0, 0.0) == 1000.0 && AutoScale::StepFor(1001.0, 0.0) == 2000.0 &&
+             AutoScale::StepFor(9999.0, 0.0) == 10000.0,
+         "the steps: the least that has room");
+  expect(AutoScale::StepFor(0.0, 640.0) == 10.0 && AutoScale::StepFor(4.9, 640.0) == 10.0 &&
+             AutoScale::StepFor(5.0, 640.0) == 100.0 && AutoScale::StepFor(4.0, 7.0) == 10.0 && AutoScale::StepFor(60.0, 80.0) == 100.0,
+         "a scene with nothing over 5 has a scale of 10; no display is a step under 100");
+  expect(AutoScale::StepFor(500.0, 640.0) == 640.0 && AutoScale::StepFor(700.0, 640.0) == 1000.0 &&
+             AutoScale::StepFor(300.0, 640.0) == 400.0,
+         "the peak of the display is a step too, where it is the least with room");
+  AutoScale a;
+  expect(a.Take(90.0, 640.0, 0.0) == 100.0 && a.Take(3000.0, 640.0, 0.25) == 4000.0, "up at once");
+  expect(a.Take(90.0, 640.0, 1.0) == 4000.0 && a.Take(90.0, 640.0, 6.9) == 4000.0, "down: not before six seconds");
+  expect(a.Take(3500.0, 640.0, 7.0) == 4000.0 && a.Take(90.0, 640.0, 7.5) == 4000.0 && a.Take(90.0, 640.0, 13.0) == 4000.0,
+         "down: a light that needs it starts the six seconds again");
+  expect(a.Take(90.0, 640.0, 13.6) == 2000.0 && a.Take(90.0, 640.0, 14.0) == 2000.0 && a.Take(90.0, 640.0, 19.7) == 1000.0 &&
+             a.Take(90.0, 640.0, 25.8) == 640.0 && a.Take(90.0, 640.0, 31.9) == 400.0 && a.Take(90.0, 640.0, 38.0) == 200.0 &&
+             a.Take(90.0, 640.0, 44.1) == 100.0 && a.Take(90.0, 640.0, 60.0) == 100.0,
+         "down: a step at a time, by the display's peak too");
+  expect(a.Take(2.0, 80.0, 61.0) == 100.0 && a.Take(2.0, 80.0, 67.1) == 10.0 && a.Take(6.0, 80.0, 67.3) == 100.0,
+         "down to that of a dim scene, and up at once");
+}
+
+static double Knee(double nits)
+{
+  return nits <= 170.0 ? nits : 170.0 + (640.0 - 170.0) * (1.0 - std::exp(-(nits - 170.0) / (640.0 - 170.0)));
+}
+
+//! A ramp of greys in the light of the scale, from black to most, as the film has it and as map makes it
+template<typename F>
+static std::pair<std::vector<uint32_t>, std::vector<uint32_t>> Mapped(const Signal& s, double most, F map)
+{
+  const Params p = ParamsOf(s, 4, 64, 640.0);
+  const auto nits = [&](int x) { return PqToNits(NitsToPq(most) * x / 1023.0); };
+  const auto grey = [&](double n) { const int c = CodeOfNits(s, n); return std::array<int, 3>{c, c, c}; };
+  return {Count(p, [&](int x, int) { return grey(nits(x)); }), Count(p, [&](int x, int) { return grey(map(nits(x))); })};
+}
+
+static void WhereEachLightGoes()
+{
+  Signal s;
+  s.transfer = Transfer::PQ;
+  s.primaries = Primaries::BT2020;
+  Scale scale;
+  scale.topNits = 1000.0;
+  const auto linesOf = [&](const auto& two) {
+    return LinesOf(CurveNumbers(two.first.data(), s, two.second.data(), s), two.first.data(), s, s, scale);
+  };
+  const auto saysOf = [&](const auto& two) { return VerdictOf(CurveNumbers(two.first.data(), s, two.second.data(), s)); };
+  {
+    const auto lines = linesOf(Mapped(s, 1000.0, Knee));
+    bool right = lines.size() >= 45, moved = true;
+    for (const Line& line : lines)
+    {
+      const double wanted = scale.Of(s, Knee(scale.At(line.from)));
+      right = right && near(line.to, wanted, 0.006);
+      moved = moved && (std::abs(line.from - wanted) > MOVED + 0.006 ? line.moved
+                                                                     : std::abs(line.from - wanted) > MOVED - 0.006 || !line.moved);
+    }
+    expect(right, "each line ends where the curve takes its light");
+    expect(moved, "the lines that move are those that the curve moves");
+    const Verdict v = saysOf(Mapped(s, 1000.0, Knee));
+    // (the light where the curve has just moved it as much as anybody can tell: 4 % or so)
+    double wanted = 170.0;
+    while (NitsToPq(wanted) - NitsToPq(Knee(wanted)) < 0.005)
+      wanted += 0.1;
+    expect(v.told == Told::LOWERS_ABOVE && near(v.from, wanted, 0.08 * wanted), "what is above some light is lowered: that light");
+  }
+  {
+    const auto lines = linesOf(Mapped(s, 1000.0, [](double n) { return n; }));
+    bool straight = lines.size() >= 45;
+    for (const Line& line : lines)
+      straight = straight && !line.moved && near(line.to, line.from, 0.004);
+    expect(straight && saysOf(Mapped(s, 1000.0, [](double n) { return n; })).told == Told::SAME,
+           "nothing done: every line straight, and said so");
+    expect(saysOf(Mapped(s, 1000.0, [](double n) { return n * 0.98; })).told == Told::SAME &&
+               saysOf(Mapped(s, 1000.0, [](double n) { return n * 0.88; })).told != Told::SAME,
+           "a fiftieth less of light is nothing that anybody sees; an eighth less is");
+    const auto moving = [&](double part)
+    {
+      const auto some = linesOf(Mapped(s, 1000.0, [part](double n) { return n * part; }));
+      return std::pair{std::ranges::count_if(some, &Line::moved), std::ssize(some)};
+    };
+    expect(moving(0.98).first == 0 && moving(0.8).first * 10 > moving(0.8).second * 9 && moving(0.8).second >= 45,
+           "and so are its lines: none moves for a fiftieth, nearly all for a fifth");
+  }
+  {
+    const auto lines = linesOf(Mapped(s, 100.0, [](double n) { return n; }));
+    bool none = !lines.empty();
+    for (const Line& line : lines)
+      none = none && scale.At(line.from) <= 115.0;
+    expect(none, "no line for a light that the picture does not have");
+    const std::vector<uint32_t> nothing(WORDS, 0);
+    expect(LinesOf({}, nothing.data(), s, s, scale).empty() && VerdictOf({}).told == Told::NOTHING,
+           "nothing measured of the film: no line and nothing said");
+  }
+  expect(saysOf(Mapped(s, 1000.0, [](double n) { return n * 0.6; })).told == Told::LOWERS_ALL, "all of it lowered");
+  // (the page of a phone says the same of the same numbers: hades-web/tests/page/light.txt)
+  const auto said = [](const std::vector<std::array<float, 2>>& all, Told told, double from = 0.0)
+  {
+    const Verdict is = VerdictOf(all);
+    return is.told == told && near(is.from, from, 1e-3);
+  };
+  expect(said({{1, 1}, {10, 10}, {50, 50}, {100, 140}, {200, 320}}, Told::LIFTS_ABOVE, 50.0) &&
+             said({{1, 1.5}, {5, 7}, {20, 20}, {100, 100}, {500, 500}}, Told::LIFTS_BELOW, 20.0) &&
+             said({{1, .6}, {5, 3}, {20, 20}, {100, 100}}, Told::LOWERS_BELOW, 20.0) &&
+             said({{1, 2}, {10, 15}, {100, 130}, {300, 380}}, Told::LIFTS_ALL) &&
+             said({{1, .5}, {10, 7}, {100, 70}, {300, 180}}, Told::LOWERS_ALL) &&
+             said({{1, 1.5}, {10, 12}, {100, 100}, {500, 400}}, Told::CHANGES) &&
+             // (black stays, as it always does: all of the light that there is moves)
+             said({{0, 0}, {1008, 100}}, Told::LOWERS_ALL) && said({{0, 0}, {.01, .01}}, Told::NOTHING),
+         "each of the things that it can say");
+  expect(said({{1, 1}, {5, 5}, {20, 30}, {50, 70}, {100, 100}, {500, 500}}, Told::LIFTS_SOME) &&
+             said({{1, 1}, {5, 5}, {20, 12}, {50, 30}, {100, 100}, {500, 500}}, Told::LOWERS_SOME),
+         "that some goes up and some down is said only where there is some of each");
+  {
+    Stats film, shown;
+    film.peakNits = 1536.0;
+    film.averageNits = 243.0;
+    shown.peakNits = 1509.0; // (two codes less: as 8 bits round it)
+    shown.averageNits = 180.0;
+    Settle(film, shown);
+    expect(shown.peakNits == 1536.0 && shown.averageNits == 180.0,
+           "a picture that goes out as it came has the figures of the film, but for what is not the same");
+  }
+  SteadyVerdict steady;
+  expect(steady.Take({Told::LOWERS_ABOVE, 171.3}).from == 170.0 && steady.Take({Told::LOWERS_ABOVE, 182.0}).from == 170.0 &&
+             steady.Take({Told::LOWERS_ABOVE, 204.0}).from == 200.0,
+         "two figures, and a light that is about the same stays as it was said");
+  expect(steady.Take({Told::SAME, 0.0}).told == Told::LOWERS_ABOVE && steady.Take({Told::SAME, 0.0}).told == Told::LOWERS_ABOVE &&
+             steady.Take({Told::SAME, 0.0}).told == Told::SAME,
+         "another thing is said once it has been so for three passes");
+  // drawn: from the film's place on the first row to the display's on the last
+  Mask moves, stays;
+  moves.Reset(1000, 60);
+  stays.Reset(1000, 1);
+  DrawLines(moves, stays, {{0.5, 0.3, true}, {0.8, 0.8, false}}, 2.0);
+  const auto ink = [](const Mask& mask, int y, int from, int to)
+  {
+    int sum = 0;
+    for (int x = from; x < to; ++x)
+      sum += mask.At(x, y);
+    return sum;
+  };
+  expect(ink(moves, 0, 495, 505) > 400 && ink(moves, 0, 0, 1000) == ink(moves, 0, 495, 505) && ink(moves, 59, 295, 305) > 400 &&
+             ink(moves, 59, 0, 1000) == ink(moves, 59, 295, 305) && ink(moves, 30, 390, 410) > 400,
+         "a line that moves: drawn from one to the other");
+  expect(ink(stays, 0, 795, 805) > 400 && ink(stays, 0, 0, 1000) == ink(stays, 0, 795, 805), "a line that stays: where it is");
+  // a small graph has fewer of them, that can be told apart; a large one has them all
+  std::vector<Line> all;
+  for (int i = 0; i < LINES; ++i)
+    all.push_back({static_cast<double>(i) / (LINES - 1), static_cast<double>(i) / (LINES - 1), false});
+  const auto drawn = [&](int width)
+  {
+    Mask m, s1;
+    m.Reset(width, 10);
+    s1.Reset(width, 1);
+    DrawLines(m, s1, all, 1.7);
+    int runs = 0;
+    for (int x = 0; x < width; ++x)
+      runs += s1.At(x, 0) > 0 && (x == 0 || s1.At(x - 1, 0) == 0);
+    return runs;
+  };
+  expect(drawn(1236) == LINES && drawn(424) == (LINES + 1) / 2, "as many lines as can be told apart");
+}
+
+static void TheLightOfAScene()
+{
+  Signal s;
+  s.transfer = Transfer::PQ;
+  Scale scale;
+  scale.topNits = 1000.0;
+  const Params p = ParamsOf(s, 4, 32, 0.0);
+  constexpr int width = 1280;
+  for (const double peak : {4.0, 100.0, 500.0, 990.0})
+  {
+    const auto acc = Count(p, [&](int x, int) { const int c = CodeOfNits(s, PqToNits(NitsToPq(peak) * x / 1023.0)); return std::array<int, 3>{c, c, c}; });
+    const Shape shape = ShapeOf(acc.data(), s, scale, width);
+    const int end = static_cast<int>(std::ceil(scale.OfCode(s, CodeOfNits(s, peak) + 1) * width));
+    bool past = false, all = true;
+    for (int x = 0; x < width; ++x)
+      (x >= end ? past : all) = x >= end ? past || shape.heights[static_cast<size_t>(x)] > 0.0f
+                                         : all && shape.heights[static_cast<size_t>(x)] > 0.0f;
+    expect(!past && all, "the silhouette: all of the light, and nothing past the brightest");
+    Mask up, down;
+    up.Reset(width, 50);
+    down.Reset(width, 50);
+    DrawShape(up, shape, true);
+    DrawShape(down, shape, false);
+    bool drawn = false, stands = true, same = true;
+    for (int y = 0; y < 50; ++y)
+      for (int x = 0; x < width; ++x)
+      {
+        drawn = drawn || (x >= end && up.At(x, y));
+        same = same && up.At(x, y) == down.At(x, 49 - y);
+      }
+    for (int x = 0; x + 1 < end; ++x)
+      stands = stands && up.At(x, 49) == 255;
+    expect(!drawn && stands && same, "the silhouette drawn: standing on its foot, or hanging from it, and nothing past its end");
+  }
+  // SDR on the scale of an HDR film: its white is not the end of the scale, and nothing of it is past it
+  {
+    const Signal sdr;
+    const auto white = Count(ParamsOf(sdr, 4, 32, 0.0), [&](int x, int) { return std::array<int, 3>{x, x, x}; });
+    const int end = static_cast<int>(scale.OfCode(sdr, CODES - 1) * width) + 1;
+    const Shape shape = ShapeOf(white.data(), sdr, scale, width);
+    Image wave;
+    DrawWave(wave, white.data(), sdr, scale, WaveMode::RGB, 200);
+    bool past = false, above = false;
+    for (int x = end; x < width; ++x)
+      past = past || shape.heights[static_cast<size_t>(x)] > 0.0f;
+    for (int y = 0; y < static_cast<int>((1.0 - scale.OfCode(sdr, CODES - 1)) * 200.0); ++y)
+      above = above || (wave.Get(WAVE_COLUMNS - 1, y) >> 24) != 0;
+    expect(end < width * 7 / 10 && !past && shape.heights[static_cast<size_t>(end) - 1] > 0.0f && !above &&
+               (wave.Get(WAVE_COLUMNS - 1, static_cast<int>((1.0 - scale.OfCode(sdr, CODES - 1)) * 200.0)) >> 24) != 0,
+           "the white of SDR, on the scale of an HDR film: up to it, and nothing past it");
+  }
+  // a scene that is black but for a little: what is not black is still seen
+  const int lit = CodeOfNits(s, 200.0);
+  const auto acc = Count(p, [&](int x, int) { const int c = x < 1000 ? 0 : lit; return std::array<int, 3>{c, c, c}; });
+  const Shape shape = ShapeOf(acc.data(), s, scale, width);
+  expect(shape.heights[0] > 0.99f && shape.heights[static_cast<size_t>(scale.OfCode(s, lit + 1) * width)] > 0.99f &&
+             shape.heights[width / 3] == 0.0f,
+         "a black scene does not make everything else small, and has nothing where there is no light");
+}
+
+static void ShadowsAndHighlights()
+{
+  Signal s;
+  s.transfer = Transfer::PQ;
+  const Params p = ParamsOf(s, 2, 32, 0.0);
+  // a quarter at 1, a half at 40, a quarter at 300 cd/m2
+  const auto acc = Count(p, [&](int x, int) { const int c = CodeOfNits(s, x < 128 ? 1.0 : x < 384 ? 40.0 : 300.0); return std::array<int, 3>{c, c, c}; });
+  const Shares at1000 = SharesOf(acc.data(), s, 1000.0);
+  expect(at1000.valid && at1000.shadows == 25.0 && at1000.middle == 50.0 && at1000.highlights == 25.0,
+         "shadows, midtones and highlights of a film mastered at 1000 cd/m2");
+  expect(near(NitsToPq(at1000.low) * 3.0, NitsToPq(1000.0), 1e-6) && near(NitsToPq(at1000.high) * 1.5, NitsToPq(1000.0), 1e-6),
+         "their cuts: thirds of the scale up to the peak of the mastering");
+  const Shares at10000 = SharesOf(acc.data(), s, 10000.0);
+  expect(at10000.high > at1000.high && at10000.highlights == 0.0, "mastered at 10,000: other cuts, and other shares");
+  expect(SharesOf(acc.data(), s, 0.0).high == at1000.high, "a film that does not say it: 1000 cd/m2");
+  const std::vector<uint32_t> nothing(WORDS, 0);
+  expect(!SharesOf(nothing.data(), s, 1000.0).valid, "nothing measured, nothing said");
+}
+
+//! Black, and what the display cannot show: seen as what they are
+static void TheEdgesOfTheShape()
+{
+  Signal s;
+  s.transfer = Transfer::PQ;
+  Scale scale;
+  scale.topNits = 1000.0;
+  const Params p = ParamsOf(s, 4, 64, 640.0);
+  // a tenth is black, and of the rest there is more the brighter it is
+  const auto acc = Count(p, [&](int x, int) {
+    const int c = x < 102 ? 0 : CodeOfNits(s, PqToNits(NitsToPq(1000.0) * std::sqrt((x - 102) / 921.0)));
+    return std::array<int, 3>{c, c, c};
+  });
+  const Shape shape = ShapeOf(acc.data(), s, scale, 1000);
+  double step = 0.0;
+  bool down = true;
+  for (size_t x = 1; x < 30; ++x)
+  {
+    step = std::max(step, static_cast<double>(std::abs(shape.heights[x] - shape.heights[x - 1])));
+    down = down && shape.heights[x] <= shape.heights[x - 1] + 0.02;
+  }
+  expect(shape.heights[0] == 1.0f && shape.heights[40] < 0.95f && down && step < 0.12, "black goes down into the rest without a step");
+  // (all of it is there: what black adds to the rest is what there is of it)
+  const Scale& at = scale;
+  const double reach = ReachOf(s, 640.0, at);
+  expect(reach == 640.0 && ReachOf(s, 0.0, at) == 0.0 && ReachOf(s, 1200.0, at) == 0.0, "how far the display reaches, where it is on the scale");
+  Signal sdr, hlg;
+  hlg.transfer = Transfer::HLG;
+  Scale percent;
+  percent.percent = true;
+  expect(near(ReachOf(sdr, 0.0, at), NitsOfLinear(sdr, 1.0), 1e-9) && ReachOf(hlg, 640.0, at) == 0.0 && ReachOf(sdr, 0.0, percent) == 0.0,
+         "SDR next to the light of an HDR film: its white; nothing where nobody knows");
+  Mask whole, cut;
+  whole.Reset(1000, 100);
+  cut.Reset(1000, 100);
+  const double to = at.Of(s, reach);
+  DrawShape(whole, shape, false);
+  DrawShape(cut, shape, false, 1.0, to);
+  const int edge = static_cast<int>(to * 1000.0);
+  bool same = true, faint = true;
+  for (int x = 0; x < 990; ++x)
+    if (x < edge - 1)
+      same = same && cut.At(x, 0) == whole.At(x, 0);
+    else if (x > edge + 1)
+      faint = faint && near(cut.At(x, 0), 0.3 * whole.At(x, 0), 1.5);
+  expect(same && faint && whole.At(edge + 5, 0) > 200, "what is sent and the display cannot show is faint, and the rest as it is");
+  // the piece of the marks that explains them: strokes in a frame, and not a full square
+  Mask hatch;
+  hatch.Reset(40, 40);
+  DrawHatch(hatch);
+  double ink = 0.0;
+  for (const uint8_t c : hatch.cover)
+    ink += c / 255.0 / 1600.0;
+  expect(hatch.At(1, 20) > 200 && hatch.At(38, 20) > 200 && hatch.At(20, 1) > 200 && hatch.At(20, 38) > 200 && ink > 0.3 && ink < 0.7,
+         "the piece of the marks beside what is said of them");
+}
+
+static void WhatLosesDetail()
+{
+  Signal s;
+  s.transfer = Transfer::PQ;
+  const Params p = ParamsOf(s, 4, 576, 640.0);
+  // a film with fine detail all over (a pattern of four samples), at some light
+  const auto film = [&](double nits, int step) {
+    return [&s, nits, step](int x, int y) { const int c = CodeOfNits(s, nits) + ((x + y) % 4) * step; return std::array<int, 3>{c, c, c}; };
+  };
+  const auto flat = [&](double nits) { return [&s, nits](int, int) { const int c = CodeOfNits(s, nits); return std::array<int, 3>{c, c, c}; }; };
+  const auto fine = Count(p, film(900.0, 10)), same = Count(p, flat(640.0)), kept = Count(p, film(400.0, 4));
+  const Detail lost = DetailOf(same.data(), p, fine.data(), s);
+  expect(lost.compared && lost.lostPercent == 100.0 && lost.any && lost.cells[0] == Cell::LOST,
+         "points that differ in the film and come out the same: detail lost");
+  const Detail less = DetailOf(kept.data(), p, fine.data(), s);
+  expect(less.compared && less.lostPercent == 0.0 && !less.any, "lowered, but still different: nothing lost");
+  const auto white = Count(p, flat(700.0));
+  const Detail top = DetailOf(same.data(), p, white.data(), s);
+  expect(top.lostPercent == 0.0 && top.any && top.cells[0] == Cell::TOP, "at the top, but flat in the film too: nothing lost");
+  const auto dark = Count(p, film(0.004, 5)), black = Count(p, flat(0.0));
+  expect(DetailOf(black.data(), p, dark.data(), s).lostPercent == 0.0, "darker than anybody sees: not said to be lost");
+  const Detail alone = DetailOf(black.data(), p, nullptr, s);
+  expect(!alone.compared && alone.cells[0] == Cell::BLACK, "the film not measured: what is black is marked, and nothing said to be lost");
+  // a block with a speck at the limit is not marked: the marks would be much more than what is said of them
+  const auto speck = [&](int part) {
+    return Count(p, [&s, part](int x, int y) { const int c = CodeOfNits(s, (x * 7 + y * 3) % 16 < part ? 700.0 : 200.0); return std::array<int, 3>{c, c, c}; });
+  };
+  const auto few = speck(1), many = speck(8);
+  expect(!DetailOf(few.data(), p, few.data(), s).any && DetailOf(many.data(), p, many.data(), s).any,
+         "marked where an eighth of a block is at the limit, not for a speck of it");
+  Mask light, thick, none;
+  for (Mask* mask : {&light, &thick, &none})
+    mask->Reset(DETAIL_COLUMNS * 2, DETAIL_ROWS * 2);
+  DrawMarks(light, top, 6);
+  DrawMarks(thick, lost, 6);
+  DrawMarks(none, less, 6);
+  const auto ink = [](const Mask& mask) { double sum = 0.0; for (const uint8_t c : mask.cover) sum += c; return sum; };
+  expect(ink(none) == 0.0 && ink(light) > 0.0 && ink(thick) > 2.5 * ink(light), "the marks: thicker where detail is lost, none where nothing is");
+}
+
+static void TheWholeFilm()
+{
+  FilmLight film;
+  const auto add = [&](double second, float outPeak, float outAverage, float inPeak, float inAverage)
+  { film.Add({outPeak, outAverage, inPeak, inAverage, second}); };
+  add(10.2, 200.0f, 20.0f, 400.0f, 30.0f);
+  add(10.7, 100.0f, 40.0f, 900.0f, 50.0f);
+  add(3.0, 50.0f, 5.0f, -1.0f, -1.0f);
+  add(-1.0, 9000.0f, 9000.0f, -1.0f, -1.0f);
+  Signal pq;
+  pq.transfer = Transfer::PQ;
+  const auto& all = film.Seconds();
+  expect(all.size() == 2 && all[0].at == 3 && all[1].at == 10, "by the second, in the order of the film; none without a time");
+  expect(all[1].outPeak == 200.0f && all[1].outAverage == 30.0f && all[1].inPeak == 900.0f && all[1].inAverage == 40.0f,
+         "a second: the most that it had, and the mean of its averages");
+  expect(all[0].inPeak == -1.0f && film.Peak(true) == 900.0 && film.Peak(false) == 200.0 && film.Average(false, pq) == 17.5 &&
+             film.Average(true, pq) == 40.0,
+         "the film as far as seen, without what was not measured of it");
+  // in SDR a picture has its average in percent of its white: so has the film, and one of a single picture has the same
+  Signal sdr;
+  FilmLight one;
+  Stats seen;
+  seen.averageIre = 61.0;
+  seen.averageNits = 147.0;
+  const auto percent = [&](double nits) { return 100.0 * NormOfLinear(sdr, LinearOfNits(sdr, nits)); };
+  one.Add({1.0f, static_cast<float>(AverageOf(sdr, seen)), -1.0f, -1.0f, 1.0});
+  expect(near(percent(one.Average(false, sdr)), 61.0, 0.01), "the average of a film in SDR is that of its picture, in percent");
+  seen.averageIre = 21.0;
+  one.Add({1.0f, static_cast<float>(AverageOf(sdr, seen)), -1.0f, -1.0f, 2.0});
+  expect(near(percent(one.Average(false, sdr)), 41.0, 0.01) && AverageOf(pq, seen) == 147.0,
+         "... and of two, what is between them; in HDR it is the light");
+  Signal s;
+  s.transfer = Transfer::PQ;
+  Scale scale;
+  scale.topNits = 1000.0;
+  Mask in, out, average;
+  for (Mask* mask : {&in, &out, &average})
+    mask->Reset(100, 100);
+  DrawFilm(in, out, average, all, s, s, scale, 20.0);
+  const auto tall = [](const Mask& mask, int x) { int n = 0; for (int y = 0; y < mask.height; ++y) n += mask.At(x, y) > 127; return n; };
+  expect(std::abs(tall(in, 52) - 100.0 * scale.Of(s, 900.0)) <= 1.0 && std::abs(tall(out, 52) - 100.0 * scale.Of(s, 200.0)) <= 1.0 &&
+             std::abs(tall(average, 52) - 100.0 * scale.Of(s, 30.0)) <= 1.0 && tall(out, 17) > 0,
+         "the film drawn: each second at its place, as tall as its light");
+  expect(tall(in, 17) == 0 && tall(out, 49) == 0 && tall(out, 55) == 0 && tall(out, 80) == 0, "nothing where nothing was seen");
+  // measured every two seconds: seen without a break; and what was skipped stays so
+  FilmLight slow;
+  for (const double second : {2.0, 4.0, 7.0, 12.0})
+    slow.Add({200.0f, 30.0f, 400.0f, 40.0f, second});
+  for (Mask* mask : {&in, &out, &average})
+    mask->Reset(100, 100);
+  DrawFilm(in, out, average, slow.Seconds(), s, s, scale, 20.0);
+  bool joined = true, skipped = true;
+  for (int x = 10; x < 40; ++x)
+    joined = joined && tall(out, x) == tall(out, 10) && tall(in, x) == tall(in, 10) && tall(average, x) == tall(average, 10);
+  for (int x = 40; x < 60; ++x)
+    skipped = skipped && tall(out, x) == 0;
+  expect(joined && tall(out, 10) > 0 && skipped && tall(out, 60) > 0, "a slow measure is not a comb, and what was skipped is not seen");
+  FilmLight channel;
+  for (int i = 0; i <= static_cast<int>(FilmLight::MOST) + 4; ++i)
+    channel.Add({1.0f, 1.0f, -1.0f, -1.0f, static_cast<double>(i)});
+  expect(channel.Seconds().size() == FilmLight::MOST && channel.Seconds().front().at == 5, "a channel that never ends keeps its last hours");
 }
 
 static void TheCadence()
@@ -430,7 +932,14 @@ int main()
   Chart();
   Clipping();
   Input();
-  HistoryAndGraphs();
+  BarsCountNowhere();
+  TheScale();
+  WhereEachLightGoes();
+  TheLightOfAScene();
+  ShadowsAndHighlights();
+  TheEdgesOfTheShape();
+  WhatLosesDetail();
+  TheWholeFilm();
   TheCadence();
   if (failed)
     std::printf("FAILED (%d)\n", failed);
