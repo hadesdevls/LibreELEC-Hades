@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:54:12 +0000
+Subject: [PATCH] [Hades][Projector] Take what a projector says for what it is:
+ data
+
+Whoever answers at the address of the projector chooses what it says,
+and some of it was kept as it came: the model (up to 1 KB of any bytes
+with the ADCP of Sony), the two letters of a value, the reason of a
+refusal. It went to the texts of Kodi, where "[COLOR red]" and
+"$INFO[...]" are orders, to the page of a phone, where bytes that are no
+UTF-8 end the answer, and to the log.
+
+A name is now printable ASCII, which is what the documents of all of
+them have, without what a text of Kodi takes for an order, 32 letters of
+a model and 16 of a lens memory at most. A value is one or two letters
+or digits, or a number that is not under 0. The bytes that the log and a
+reason have are written as \xNN also where they are one of []{}$, and
+96 of them at most.
+---
+ xbmc/network/ProjectorLink.cpp  | 32 +++++++++++++++++++++++++++-----
+ xbmc/network/ProjectorLink.h    | 15 ++++++++++++++-
+ xbmc/network/ProjectorPanel.cpp | 25 ++++++++-----------------
+ 3 files changed, 49 insertions(+), 23 deletions(-)
+
+diff --git a/xbmc/network/ProjectorLink.cpp b/xbmc/network/ProjectorLink.cpp
+index 8cb46bd5aa9505dd74db88460e6a6897591188d7..035e393a1bfa0b7c513ca2caa4ea8a2eaffa209c 100644
+--- a/xbmc/network/ProjectorLink.cpp
++++ b/xbmc/network/ProjectorLink.cpp
+@@ -359,14 +359,34 @@ Address ReadAddress(const std::string& text)
+   return address;
+ }
+ 
++namespace
++{
++//! what Kodi reads as something else than a letter in the texts that it shows: [B], $INFO[...], and {0} where one is filled
++constexpr std::string_view NOT_LETTERS = "[]{}$";
++} // namespace
++
++std::string NameSaid(std::string_view said, size_t most)
++{
++  std::string name;
++  for (const char c : said)
++    if (c >= 0x20 && c < 0x7F && c != '$')
++      name += c == '[' || c == '{' ? '(' : c == ']' || c == '}' ? ')' : c;
++  name.erase(0, std::min(name.find_first_not_of(' '), name.size()));
++  if (name.size() > most)
++    name.resize(most);
++  while (!name.empty() && name.back() == ' ')
++    name.pop_back();
++  return name;
++}
++
+ std::string Printable(const std::string& bytes)
+ {
+   std::string text;
+-  for (const unsigned char c : bytes)
++  for (const unsigned char c : std::string_view(bytes).substr(0, MOST_SAID))
+   {
+     if (c == '\\')
+       text += "\\\\";
+-    else if (c >= 0x20 && c < 0x7F)
++    else if (c >= 0x20 && c < 0x7F && NOT_LETTERS.find(static_cast<char>(c)) == std::string_view::npos)
+       text += static_cast<char>(c);
+     else if (c == '\n')
+       text += "\\n";
+@@ -379,6 +399,8 @@ std::string Printable(const std::string& bytes)
+       text += hex;
+     }
+   }
++  if (bytes.size() > MOST_SAID)
++    text += "... (" + std::to_string(bytes.size()) + " bytes)";
+   return text;
+ }
+ 
+@@ -839,7 +861,7 @@ Result CSession::AdcpCommand(const std::string& command, int timeoutMs, std::str
+   Say("received: " + Printable(line));
+   answer = trim(line);
+   if (answer.compare(0, 4, "err_") == 0)
+-    return {Failure::REJECTED, answer};
++    return {Failure::REJECTED, Printable(answer)};
+   return {};
+ }
+ 
+@@ -1109,7 +1131,7 @@ Result CSession::GetModel(std::string& model)
+     size_t at = value.compare(0, 6, "ILAFPJ") == 0 ? 6 : 0;
+     while (at < value.size() && (value[at] == ' ' || value[at] == '-'))
+       at++;
+-    model = value.substr(at);
++    model = NameSaid(std::string_view(value).substr(at), MOST_MODEL);
+     return {};
+   }
+   if (m_brand == Brand::SONY_ADCP)
+@@ -1120,7 +1142,7 @@ Result CSession::GetModel(std::string& model)
+       return result;
+     if (answer.size() >= 2 && answer.front() == '"' && answer.back() == '"')
+       answer = answer.substr(1, answer.size() - 2);
+-    model = answer;
++    model = NameSaid(answer, MOST_MODEL);
+     return {};
+   }
+   return {Failure::NOT_AVAILABLE, "the protocol has no reading of the model"};
+diff --git a/xbmc/network/ProjectorLink.h b/xbmc/network/ProjectorLink.h
+index cba4aa9002ec0443cd1dac47824055f7374336f9..a9c2c0cb4b1918ec82de1685f1aa28276afbe04b 100644
+--- a/xbmc/network/ProjectorLink.h
++++ b/xbmc/network/ProjectorLink.h
+@@ -67,6 +67,7 @@
+ #include <cstdint>
+ #include <functional>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ namespace PROJECTOR
+@@ -279,7 +280,19 @@ private:
+   int64_t m_endByMs = 0; //!< Hades: EndBy()
+ };
+ 
+-//! bytes as they are said in the log: printable ASCII as it is, the rest as \xNN
++//! Hades: of what a projector says, no more than this many bytes are said
++constexpr size_t MOST_SAID = 96;
++//! bytes as they are said in the log: printable ASCII as it is, the rest as \xNN. (Hades: also what a text of Kodi takes
++//! for an order, "[B]", "$INFO[...]" or "{0}", as the reason of a failure is shown in one; and no more than MOST_SAID)
+ std::string Printable(const std::string& bytes);
+ 
++constexpr size_t MOST_MODEL = 32;
++constexpr size_t MOST_NAME = 16;
++/*!
++ * \brief Hades: a name that a projector gives (its model, a lens memory), as it is kept, shown and written. Whoever
++ *        answers at that address chooses it: only printable ASCII, which is what the documents have, nothing that a
++ *        text of Kodi takes for an order, and no more than `most` letters.
++ */
++std::string NameSaid(std::string_view said, size_t most);
++
+ } // namespace PROJECTOR
+diff --git a/xbmc/network/ProjectorPanel.cpp b/xbmc/network/ProjectorPanel.cpp
+index dfed1b11102c9a404e00dc853cb54e97fa039b52..ab65ec0a80804dc27cceed9db0ae5e20ae270625 100644
+--- a/xbmc/network/ProjectorPanel.cpp
++++ b/xbmc/network/ProjectorPanel.cpp
+@@ -24,29 +24,20 @@ constexpr size_t At(Item item)
+   return static_cast<size_t>(item);
+ }
+ 
+-//! the ten letters of a name, without what fills them up: only what can be written on a screen
+-std::string Name(const std::string& said)
+-{
+-  std::string name;
+-  for (const char c : said)
+-    if (c >= 0x20 && c < 0x7F)
+-      name += c;
+-  while (!name.empty() && name.back() == ' ')
+-    name.pop_back();
+-  return name;
+-}
+-
+-//! what the projector said, as it is kept: "" where it is nothing that the row can be
++//! whether what the projector said is something that the row can be: whoever answers at that address chooses it
+ bool Plausible(Brand brand, const Row& row, const std::string& said)
+ {
+   switch (row.form)
+   {
+     case Form::NUMBER:
+-      return NumberOf(brand, said).has_value();
++      return NumberOf(brand, said).value_or(-1) >= 0;
+     case Form::LIST:
+-      return !said.empty() && said.size() <= 2;
++      // (the codes of all the documents: one or two letters or digits)
++      return !said.empty() && said.size() <= 2 &&
++             std::ranges::all_of(said, [](char c)
++                                 { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); });
+     case Form::LETTERS:
+-      return said.size() <= 16;
++      return said.size() <= MOST_NAME;
+   }
+   return false;
+ }
+@@ -499,7 +490,7 @@ Result CPanel::Read(CSession& session, Item item, double now)
+     result = {Failure::PROTOCOL, Printable(said)};
+   if (result.Ok())
+   {
+-    reading = {row->form == Form::LETTERS ? Name(said) : said, true};
++    reading = {row->form == Form::LETTERS ? NameSaid(said, MOST_NAME) : said, true};
+     m_silences[At(item)] = 0;
+     m_told.refused.erase({item, said});
+   }
