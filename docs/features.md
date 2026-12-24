@@ -389,6 +389,16 @@ It changes only together with a change of the display mode that happens anyway (
 
 **Also.** Dynamic range compression for Dolby Digital, the level of the dialogue when 5.1 plays on fewer speakers, and the choice of the audio output that follows the screen you use. When the display lists separate PCM capabilities for stereo and surround, Hades checks which sample rates and bit depths go with each channel count. A display that reports only 16 or 20 bits gets 16 bits, as in the [Philips TV report](https://github.com/hadesdevls/LibreELEC-Hades/issues/23). A 6.1 or 6.0 track keeps its back center on a receiver that has that speaker. Dolby Digital at 32 kHz is passed through.
 
+### PCM equalizer
+
+**What it does.** Applies your own filters to each speaker, for all the sound that goes out as PCM. You bring them in a text file as REW, AutoEq, Peace or Equalizer APO write it, see which filters go to which speaker before you accept them, and can turn them off, on again, or undo the last change while a film plays. With the equalizer off, the sound is the same, byte for byte. Sound that is passed through is never changed.
+
+**Where.** *Settings > System > Audio > PCM equalizer*, Advanced, off; also in the audio settings of a video. [PCM equalizer](settings.md#pcm-equalizer) says what the file can have. Not tried on hardware yet.
+
+### Music
+
+**Albums in one file with a cue sheet.** Each song starts where the sheet says and the next one follows with no gap. With ReplayGain for each song, every song now plays at the level that the sheet gives it; before, the whole file played at the level of the first one. With ReplayGain for the album, the level stays the same from start to end.
+
 **Music at 352.8 kHz.** Under *Settings > System > Audio* at the Expert level, *Downsampling from 352.8 kHz* lets you prefer 176.4 or 88.2 kHz for DSD64, high-rate PCM or both. It is off by default. On a compatible HDMI or DisplayPort connection you can use it for music and keep passthrough available for movies.
 
 ### Bluetooth sound in aptX, aptX HD and LDAC
