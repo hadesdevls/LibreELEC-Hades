@@ -61,6 +61,14 @@
 #           BT.2020 YCbCr over DisplayPort on i915; and where 4:2:0 is tried for an HDMI sink behind a converter, what
 #           it looks at, when it is kept, and that only "converter" lets it through there while every other link keeps
 #           "deep". And the other way: each mutant of dp_hdr_src.py made in them, caught by a rule.
+#   dphdr10plus  HDR10+ over DisplayPort on i915 (linux-9867): the functions that compute, write and read back the
+#           InfoFrame SDPs of a DisplayPort port, cut out of the sources of the recipe (unpacked and patched as for
+#           dphdr) and run over registers that are an array (dp_hdr10plus.py, dp_hdr10plus_test.c), on seven display
+#           versions. Without HDR10+: every read and write of a register, for each configuration and from each to each
+#           other, is the one of the same source without the patch that sends it (found by its content). With it: the
+#           bytes of each slot, that the vendor slot is never written, what stops for the metadata of the next scene
+#           (their packet alone), the way back to HDR10 and to the tunnel, the read back that the driver's check of the
+#           state compares, and what is refused. And the other way: each mutant of dp_hdr10plus.py caught by a check.
 #   dcetunnel  Dolby Vision on AMD DCE 11.2 and 12 (the byte tunnel of linux-9969, 9970, 9888, 9889, 9280 and 9281): the
 #           display core of the source, with what every patch of the recipe changes in drivers/gpu/drm/amd and
 #           include/linux/hdmi.h (in the order of scripts/unpack and with -F0), built on the host over a fake register
@@ -138,7 +146,8 @@ kernel_archive() {
           '*/drivers/gpu/drm/amd/display/*' '*/drivers/gpu/drm/amd/include/*' '*/include/linux/hdmi.h' \
           '*/sound/hda/codecs/hdmi/'{hdmi.c,intelhdmi.c,eld.c,hdmi_local.h} '*/sound/hda/controllers/intel.c' \
           '*/drivers/gpu/drm/i915/display/intel_'{audio,ddi,dp,hdmi,lspcon,color,display_driver}.c \
-          '*/drivers/gpu/drm/i915/display/intel_display_types.h' '*/drivers/gpu/drm/drm_edid.c' &&
+          '*/drivers/gpu/drm/i915/display/intel_display_types.h' '*/drivers/gpu/drm/drm_edid.c' \
+          '*/drivers/gpu/drm/i915/display/intel_display_regs.h' '*/drivers/video/hdmi.c' &&
       tar -cf "$subset/part" -C "$subset" source &&
       tar -df "$subset/part" -C "$subset" &&
       mv "$subset/part" "$archive" &&
@@ -559,6 +568,57 @@ stage_dphdr() {
   rg_rm "$T" "$S"
 }
 
+stage_dphdr10plus() {
+  local T=$RG_W/le-dphdr10plus S=$RG_W/src-dphdr10plus L tb x n total=0 made=0 caught=0 missed=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item dphdr10plus FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item dphdr10plus FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  # (the patterns are for tar, not for the shell; intel_hdr10plus.h and drm_hdr10plus.h are made by the patches)
+  set -f
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_dp.c' \
+    '*/drivers/gpu/drm/i915/display/intel_hdmi.c' '*/drivers/gpu/drm/i915/display/intel_ddi.c' \
+    '*/drivers/gpu/drm/i915/display/intel_display_regs.h' '*/drivers/video/hdmi.c' '*/include/linux/hdmi.h'
+  x=$?
+  set +f
+  [ $x = 0 ] || { rg_item dphdr10plus FAILED "unpack $tb"; return 1; }
+  L=$RG_W/logs/dphdr10plus.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/dp_hdr10plus.py" patch "$S"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/dphdr10plus-check.log && rg_log "$L" $RG_PY "$HERE/dp_hdr10plus.py" check "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] && ! grep -aq '^FAILED' "$L" &&
+     grep -aq '^without HDR10+: the same [1-9][0-9]* reads and writes of registers as before$' "$L" &&
+     grep -aq '^dp hdr10plus: [1-9][0-9]* checks, 0 failed$' "$L"; then
+    rg_item dphdr10plus PASSED "$(grep -a -m1 '^patches:' "$RG_W/logs/dphdr10plus.log"); $(grep -a -m1 '^without' "$L"); $(grep -a -m1 '^dp hdr10plus:' "$L")"
+  else
+    rg_item dphdr10plus FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED|NOT BUILT)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant made, built, and caught by a check (status 1 with a FAILED line)
+  L=$RG_W/logs/dphdr10plus-mutants.log
+  : > "$L"
+  local names
+  names=$(mutation_list $RG_PY "$HERE/dp_hdr10plus.py" mutants) || rg_fail "dphdr10plus list"
+  local dir
+  dir=$(mktemp -d "$RG_W/tmp/dphdr10plus.XXXXXXXX") || rg_fail "dphdr10plus directory"
+  control_batch dp_hdr10plus "$dir/tests" $names || rg_fail "dphdr10plus queue"
+  for n in $names; do
+    total=$((total + 1))
+    x=$(cat "$dir/tests/$n/exit") || rg_fail "no status for $n"
+    [ "$x" != 2 ] && made=$((made + 1))
+    if control_failed "$dir/tests/$n" "dp hdr10plus"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$dir/tests/$n/log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
+    fi
+  done
+  if [ "$total" -ge 22 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+    rg_item dphdr10plus.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item dphdr10plus.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$S"
+}
+
 # A failed comparison, an interrupted process and a sanitizer report are
 # not evidence that a mutation was detected.
 dce_rejection() {
@@ -772,4 +832,4 @@ stage_raidrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus intelhdmi displaycodec converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules raidrules" "$@"
+rg_main "dcnhdr10plus intelhdmi displaycodec converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dphdr10plus dcetunnel sealrules raidrules" "$@"

@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:25:42 +0000
+Subject: [PATCH] drm/i915/dp: HDR10+ over DisplayPort, with the HDR SDP in the
+ AVI slot
+
+HDR10PLUS_VSIF (linux-9952) on the DisplayPort connectors of display
+version 11 and later: an HDMI display behind a DisplayPort to HDMI
+converter (an adapter, a USB-C hub, the converter of a board) is on one
+of them, and got HDR10 only.
+
+The HDR10+ InfoFrame SDP is 33 bytes. The one slot (DIP) of the
+transcoder that holds more than 32 is the gamut metadata one, 36 bytes
+from display version 11 on, and it carries the HDR InfoFrame SDP. That
+one is 32 bytes. While HDR10+ goes out the two change places: the HDR
+SDP goes in the AVI slot, which carries nothing over DisplayPort, with
+the same bytes, and the HDR10+ one in the gamut metadata slot. The AVI
+slot already carries an SDP over DisplayPort for the Dolby Vision tunnel
+(linux-9977). Never the vendor slot: it blanked the HDMI output of a
+converter. What an SDP is, its header says, not the slot it left from;
+what a converter makes of the HDR10+ one is its own, and only a display
+behind it can tell. So user space asks for it (Kodi: "HDR10+ over
+DisplayPort", off by default, with a trial), and without HDR10PLUS_VSIF
+every slot is written as before.
+
+The metadata change with the scenes: a commit that changes them and
+nothing else writes their SDP alone, and no other packet stops for it.
+Any other fastset writes every SDP again, as before. The readout finds
+the HDR SDP in the AVI slot by the HDR10+ one in the gamut metadata one,
+so that the state checker compares both.
+
+Refused, with a line in the kernel log: to a display that does not
+declare HDR10+ of that version, and with the tunnel, whose Dolby SDP
+takes the same slot. Without HDR_OUTPUT_METADATA no HDR10+ SDP goes out
+and nothing is refused.
+
+Checked: the objects compiled with the command of the kernel's build and
+-Wextra, without warnings; the functions that compute, write and read
+back the SDPs run on the host over simulated registers, on seven display
+versions: without HDR10+ the reads and writes are those of before, one
+by one (the check of a mode with the tunnel reads three registers more);
+with it, the bytes of each slot, what stops for a new scene, the way
+back to HDR10 and the readout, with 22 mutations. Not run on a GPU.
+---
+ drivers/gpu/drm/i915/display/intel_ddi.c      |   4 +-
+ drivers/gpu/drm/i915/display/intel_dp.c       | 148 +++++++++++++++++-
+ drivers/gpu/drm/i915/display/intel_dp.h       |   2 +
+ drivers/gpu/drm/i915/display/intel_hdmi.c     |  16 +-
+ .../gpu/drm/i915/display/intel_hdr10plus.h    |  35 ++++-
+ 5 files changed, 199 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index 7cb4b20..dba7c8c 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -3651,7 +3651,9 @@ static void intel_ddi_update_pipe_dp(struct intel_atomic_state *state,
+ {
+ 	intel_ddi_set_dp_msa(crtc_state, conn_state);
+ 
+-	intel_dp_set_infoframes(encoder, true, crtc_state, conn_state);
++	/* Hades: the HDR10+ metadata of a frame change their own SDP alone (intel_hdr10plus.h) */
++	if (!intel_dp_fastset_hdr10plus(state, encoder, crtc_state))
++		intel_dp_set_infoframes(encoder, true, crtc_state, conn_state);
+ 
+ 	intel_backlight_update(state, encoder, crtc_state, conn_state);
+ 	drm_connector_update_privacy_screen(conn_state);
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 788fafe..8424872 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -86,6 +86,7 @@
+ #include "intel_fifo_underrun.h"
+ #include "intel_hdcp.h"
+ #include "intel_hdmi.h"
++#include "intel_hdr10plus.h"
+ #include "intel_hotplug.h"
+ #include "intel_hotplug_irq.h"
+ #include "intel_dv_lab_policy.h"
+@@ -3804,6 +3805,48 @@ static void intel_dp_pcon_dv_sdp(const u8 *hdmi, ssize_t len, u8 *sdp)
+ 	       min_t(ssize_t, len - HDMI_INFOFRAME_HEADER_SIZE, VIDEO_DIP_DATA_SIZE - 6));
+ }
+ 
++/*
++ * Hades: HDR10PLUS_VSIF over DisplayPort (intel_hdr10plus.h): with the HDR InfoFrame SDP, which
++ * leaves its DIP to it (intel_dp_write_hdr10plus()). Refused, with the reason in the kernel log (user
++ * space only learns that the commit failed), to a display that takes no HDR10+ of that version and
++ * with the tunnel, whose Dolby SDP is in the same DIP. HDR10PLUS_VSIF set and no HDR InfoFrame: no
++ * HDR10+ either, and the configuration goes on, so that the end of HDR is never refused for it.
++ */
++static int intel_dp_compute_hdr10plus(struct intel_dp *intel_dp,
++				      struct intel_crtc_state *crtc_state,
++				      const struct drm_connector_state *conn_state)
++{
++	const struct intel_connector *connector = intel_dp->attached_connector;
++	const struct drm_property_blob *blob = conn_state->hdr10plus_vsif;
++	struct intel_display *display = to_intel_display(intel_dp);
++	int receiver;
++	u8 version;
++
++	if (!blob)
++		return 0;
++	if (to_intel_digital_connector_state(conn_state)->dv_lab_standard) {
++		drm_info_once(display->drm,
++			      "HDR10+ over DisplayPort refused: HDR10PLUS_VSIF is set with the Dolby Vision tunnel, whose SDP takes the same slot\n");
++		return -EINVAL;
++	}
++	receiver = connector->hdr10plus_sink ? connector->hdr10plus_sink_version : -1;
++	version = ((const u8 *)blob->data)[3] >> 6;
++	if (!intel_hdr10plus_version_fits(version, receiver)) {
++		drm_info_once(display->drm,
++			      "HDR10+ over DisplayPort refused: metadata of application version %u, and the display declares %d (-1: no HDR10+)\n",
++			      version, receiver);
++		return -EINVAL;
++	}
++	if (!(crtc_state->infoframes.enable &
++	      intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)))
++		return 0;
++	if (drm_hdr10plus_hdmi_infoframe_pack(blob->data, blob->length,
++					      crtc_state->infoframes.hdr10plus,
++					      sizeof(crtc_state->infoframes.hdr10plus)) < 0)
++		return -EINVAL;
++	return 0;
++}
++
+ static void intel_dp_pcon_dv_write(struct intel_encoder *encoder,
+ 				   const struct intel_crtc_state *crtc_state)
+ {
+@@ -3950,6 +3993,11 @@ intel_dp_compute_config(struct intel_atomic_state *state,
+ 	if (ret)
+ 		return ret;
+ 
++	/* Hades: HDR10+ next to the HDR metadata computed above (intel_hdr10plus.h) */
++	ret = intel_dp_compute_hdr10plus(intel_dp, pipe_config, conn_state);
++	if (ret)
++		return ret;
++
+ 	return intel_dp_tunnel_atomic_compute_stream_bw(state, intel_dp, connector,
+ 							pipe_config);
+ }
+@@ -5694,6 +5742,75 @@ static void intel_write_dp_sdp(struct intel_encoder *encoder,
+ 	dig_port->write_infoframe(encoder, crtc_state, type, &sdp, len);
+ }
+ 
++/* Hades: the HDR10+ InfoFrame SDP, in the GMP DIP: the one that holds its 33 bytes */
++static void intel_dp_write_hdr10plus_sdp(struct intel_encoder *encoder,
++					 const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct dp_sdp sdp = {};
++	u8 hb[4];
++
++	BUILD_BUG_ON(sizeof(sdp) > VIDEO_DIP_GMP_DATA_SIZE);
++	BUILD_BUG_ON(sizeof(sdp.sdp_header) != sizeof(hb));
++
++	if (drm_WARN_ON(display->drm, DISPLAY_VER(display) < 11 ||
++			drm_hdr10plus_dp_sdp_pack(&crtc_state->infoframes.hdr10plus[4],
++						  DRM_HDR10PLUS_VSIF_SIZE, hb, sdp.db,
++						  sizeof(sdp.db)) < 0))
++		return;
++	memcpy(&sdp.sdp_header, hb, sizeof(hb));
++	hsw_write_infoframe(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA, &sdp, sizeof(sdp));
++}
++
++/*
++ * Hades: the HDR InfoFrame SDP in the AVI DIP and the HDR10+ one in the GMP DIP (intel_hdr10plus.h),
++ * in place of the HDR one there; false, with nothing written, where the configuration sends no HDR10+
++ */
++static bool intel_dp_write_hdr10plus(struct intel_encoder *encoder,
++				     const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct dp_sdp sdp = {};
++	ssize_t len;
++
++	if (!intel_hdr10plus_active(crtc_state->infoframes.hdr10plus))
++		return false;
++	len = intel_dp_hdr_metadata_infoframe_sdp_pack(display, &crtc_state->infoframes.drm.drm,
++						       &sdp, sizeof(sdp));
++	if (drm_WARN_ON(display->drm, len != VIDEO_DIP_DATA_SIZE))
++		return false;
++	hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp, len);
++	intel_dp_write_hdr10plus_sdp(encoder, crtc_state);
++	drm_info_once(display->drm,
++		      "HDR10+ goes out over DisplayPort: its InfoFrame SDP in the gamut metadata slot, and the HDR one in the AVI slot\n");
++	return true;
++}
++
++/*
++ * Hades: a fastset that changes the HDR10+ metadata only, as the ones of a video do frame by frame:
++ * their SDP is written and no other packet stops for it. False, with nothing written, for any other
++ * fastset, which writes them all (intel_dp_set_infoframes()).
++ */
++bool intel_dp_fastset_hdr10plus(struct intel_atomic_state *state, struct intel_encoder *encoder,
++				const struct intel_crtc_state *crtc_state)
++{
++	const struct intel_crtc_state *old =
++		intel_atomic_get_old_crtc_state(state, to_intel_crtc(crtc_state->uapi.crtc));
++
++	if (!intel_hdr10plus_sdp_alone(old->infoframes.hdr10plus, crtc_state->infoframes.hdr10plus,
++				       old->infoframes.enable == crtc_state->infoframes.enable &&
++				       old->has_psr == crtc_state->has_psr &&
++				       !memcmp(&old->infoframes.drm, &crtc_state->infoframes.drm,
++					       sizeof(old->infoframes.drm)) &&
++				       !memcmp(&old->infoframes.vsc, &crtc_state->infoframes.vsc,
++					       sizeof(old->infoframes.vsc)) &&
++				       !memcmp(&old->infoframes.as_sdp, &crtc_state->infoframes.as_sdp,
++					       sizeof(old->infoframes.as_sdp))))
++		return false;
++	intel_dp_write_hdr10plus_sdp(encoder, crtc_state);
++	return true;
++}
++
+ void intel_dp_set_infoframes(struct intel_encoder *encoder,
+ 			     bool enable,
+ 			     const struct intel_crtc_state *crtc_state,
+@@ -5730,7 +5847,9 @@ void intel_dp_set_infoframes(struct intel_encoder *encoder,
+ 	intel_write_dp_sdp(encoder, crtc_state, DP_SDP_VSC);
+ 	intel_write_dp_sdp(encoder, crtc_state, DP_SDP_ADAPTIVE_SYNC);
+ 
+-	intel_write_dp_sdp(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA);
++	/* Hades: with HDR10+, the HDR SDP leaves the GMP DIP to it (intel_hdr10plus.h) */
++	if (!intel_dp_write_hdr10plus(encoder, crtc_state))
++		intel_write_dp_sdp(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA);
+ 
+ 	/* Hades: the AVI and Dolby vendor InfoFrames of the tunnel through a converter */
+ 	intel_dp_pcon_dv_write(encoder, crtc_state);
+@@ -5961,6 +6080,17 @@ static void intel_read_dp_hdr_metadata_infoframe_sdp(struct intel_encoder *encod
+ 	dig_port->read_infoframe(encoder, crtc_state, type, &sdp,
+ 				 sizeof(sdp));
+ 
++	/* Hades: HDR10+ in the GMP DIP, and the HDR SDP in the AVI one (intel_dp_write_hdr10plus()) */
++	if (dig_port->read_infoframe == hsw_pcon_dv_read_infoframe &&
++	    intel_hdr10plus_sdp_holds((const u8 *)&sdp)) {
++		drm_hdr10plus_hdmi_infoframe_pack(&sdp.db[2], DRM_HDR10PLUS_VSIF_SIZE,
++						  crtc_state->infoframes.hdr10plus,
++						  sizeof(crtc_state->infoframes.hdr10plus));
++		memset(&sdp, 0, sizeof(sdp));
++		hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp,
++				   VIDEO_DIP_DATA_SIZE);
++	}
++
+ 	ret = intel_dp_hdr_metadata_infoframe_sdp_unpack(drm_infoframe, &sdp,
+ 							 sizeof(sdp));
+ 
+@@ -6575,9 +6705,14 @@ intel_dp_set_edid(struct intel_dp *intel_dp)
+ 	 */
+ 	if (connector->dv_lab_property) {
+ 		const struct drm_property_blob *blob = connector->base.edid_blob_ptr;
++		int hdr10plus = intel_hdr10plus_edid_version(blob ? blob->data : NULL,
++							     blob ? blob->length : 0);
+ 
+ 		drm_dvbridge_edid_read(blob ? blob->data : NULL, blob ? blob->length : 0,
+ 				       &connector->dv_sink);
++		/* (and of HDR10+: intel_dp_compute_hdr10plus()) */
++		connector->hdr10plus_sink = hdr10plus >= 0;
++		connector->hdr10plus_sink_version = hdr10plus >= 0 ? hdr10plus : 0;
+ 		intel_dp_pcon_dv_update(intel_dp, true);
+ 	}
+ 
+@@ -6606,6 +6741,7 @@ intel_dp_unset_edid(struct intel_dp *intel_dp)
+ 
+ 	/* Hades: no EDID, no Dolby Vision sink, no converter behind the port */
+ 	if (connector->dv_lab_property) {
++		connector->hdr10plus_sink = false;
+ 		drm_dvbridge_edid_read(NULL, 0, &connector->dv_sink);
+ 		intel_dp_pcon_dv_update(intel_dp, false);
+ 	}
+@@ -7352,6 +7488,16 @@ intel_dp_add_properties(struct intel_dp *intel_dp, struct drm_connector *_connec
+ 
+ 	if (HAS_VRR(display))
+ 		drm_connector_attach_vrr_capable_property(&connector->base);
++
++	/*
++	 * Hades: HDR10PLUS_VSIF, where the GMP DIP holds its SDP and what the port sends is read
++	 * back as it is written (hsw_pcon_dv_infoframes_enabled()): from display version 11, on a
++	 * port that can have a converter; an LSPCON is of the versions before. User space sends
++	 * nothing by it unless it is asked to (Kodi: "HDR10+ over DisplayPort", off by default).
++	 */
++	if (DISPLAY_VER(display) >= 11 && connector->dv_lab_property &&
++	    !intel_bios_encoder_is_lspcon(dp_to_dig_port(intel_dp)->base.devdata))
++		drm_connector_attach_hdr10plus_vsif_property(&connector->base);
+ }
+ 
+ static void
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.h b/drivers/gpu/drm/i915/display/intel_dp.h
+index 314c74b..dd0822a 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.h
++++ b/drivers/gpu/drm/i915/display/intel_dp.h
+@@ -131,6 +131,8 @@ bool intel_dp_joiner_needs_dsc(struct intel_display *display,
+ bool intel_dp_has_joiner(struct intel_dp *intel_dp);
+ bool intel_dp_needs_vsc_colorimetry(const struct intel_crtc_state *crtc_state,
+ 				    const struct drm_connector_state *conn_state);
++bool intel_dp_fastset_hdr10plus(struct intel_atomic_state *state, struct intel_encoder *encoder,
++				const struct intel_crtc_state *crtc_state);
+ void intel_dp_set_infoframes(struct intel_encoder *encoder, bool enable,
+ 			     const struct intel_crtc_state *crtc_state,
+ 			     const struct drm_connector_state *conn_state);
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
+index 0ff19cb..bca01c5 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.c
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
+@@ -612,12 +612,23 @@ static u32 hsw_infoframes_enabled(struct intel_encoder *encoder,
+ 	return val & mask;
+ }
+ 
++/* Hades: the GMP DIP holds the HDR10+ InfoFrame SDP (intel_hdr10plus.h) */
++static bool hsw_dp_hdr10plus_in_gmp(struct intel_encoder *encoder,
++				    const struct intel_crtc_state *crtc_state)
++{
++	u32 sdp[3] = {};
++
++	hsw_read_infoframe(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA, sdp, sizeof(sdp));
++	return intel_hdr10plus_sdp_holds((const u8 *)sdp);
++}
++
+ /*
+  * Hades: the tunnel of Dolby Vision through the DisplayPort to HDMI converter of a board
+  * (intel_dp_pcon_dv_write()): the AVI and the Dolby vendor InfoFrames are DisplayPort InfoFrame
+  * SDPs in the AVI and GMP DIPs. They are read back as the HDMI InfoFrames that the state computed,
+  * so that the state check compares like with like: a GMP DIP that carries a Dolby vendor SDP is the
+- * vendor InfoFrame, not HDR metadata.
++ * vendor InfoFrame, not HDR metadata. A GMP DIP that carries the HDR10+ one is HDR metadata, with
++ * the HDR SDP in the AVI DIP (intel_dp_write_hdr10plus()), which is no AVI InfoFrame then.
+  */
+ static bool hsw_pcon_dv_sdp_type(struct intel_encoder *encoder,
+ 				 const struct intel_crtc_state *crtc_state, unsigned int dip,
+@@ -636,6 +647,9 @@ static u32 hsw_pcon_dv_infoframes_enabled(struct intel_encoder *encoder,
+ {
+ 	u32 val = hsw_infoframes_enabled(encoder, pipe_config);
+ 
++	if ((val & VIDEO_DIP_ENABLE_GMP_HSW) && (val & VIDEO_DIP_ENABLE_AVI_HSW) &&
++	    hsw_dp_hdr10plus_in_gmp(encoder, pipe_config))
++		return val & ~VIDEO_DIP_ENABLE_AVI_HSW;
+ 	if ((val & VIDEO_DIP_ENABLE_GMP_HSW) &&
+ 	    hsw_pcon_dv_sdp_type(encoder, pipe_config, HDMI_PACKET_TYPE_GAMUT_METADATA,
+ 				 HDMI_INFOFRAME_TYPE_VENDOR)) {
+diff --git a/drivers/gpu/drm/i915/display/intel_hdr10plus.h b/drivers/gpu/drm/i915/display/intel_hdr10plus.h
+index 18d5e56..ed9043d 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdr10plus.h
++++ b/drivers/gpu/drm/i915/display/intel_hdr10plus.h
+@@ -12,9 +12,15 @@
+  * A change of HDR10PLUS_VSIF is a fastset, as one of HDR_OUTPUT_METADATA is: the vendor DIP is
+  * written again (intel_hdmi_fastset_infoframes()), with nothing else of the output changed.
+  *
+- * Not over DisplayPort: there the HDR10+ InfoFrame SDP is 33 bytes (drm_hdr10plus_dp_sdp_pack())
+- * and the free DIP (the vendor one) holds 32 (VIDEO_DIP_DATA_SIZE); the gamut metadata DIP, of
+- * 36 bytes since display version 11, carries the HDR InfoFrame SDP.
++ * Over DisplayPort, as to an HDMI display behind a converter, from display version 11: the HDR10+
++ * InfoFrame SDP is 33 bytes (drm_hdr10plus_dp_sdp_pack()), and the only DIP that holds more than 32
++ * is the gamut metadata one (36 bytes there), which carries the HDR InfoFrame SDP. That one is 32
++ * bytes, so while HDR10+ goes out the two change places: the HDR SDP goes in the AVI DIP, which has
++ * nothing to carry over DisplayPort, and the HDR10+ one in the gamut metadata DIP
++ * (intel_dp_write_hdr10plus()). Never the vendor DIP: it blanked the HDMI output of a converter
++ * (intel_dp_pcon_dv_write()). What each SDP is, its header says, not the DIP it left from. Without
++ * HDR10PLUS_VSIF the DIPs are written as ever. HDR10+ is HDR10 and its metadata: a configuration
++ * without HDR_OUTPUT_METADATA sends no HDR10+ SDP.
+  *
+  * crtc_state->infoframes.hdr10plus holds the InfoFrame (drm_hdr10plus_hdmi_infoframe_pack()), all
+  * zero for none; with it infoframes.hdmi is all zero, as the readout leaves it (the vendor
+@@ -63,6 +69,29 @@ static inline void intel_hdr10plus_from_dip(const u8 *dip, u8 *frame)
+ 	memcpy(&frame[3], &dip[4], DRM_HDR10PLUS_INFOFRAME_SIZE - 3);
+ }
+ 
++/*
++ * DisplayPort: the first 12 bytes of the gamut metadata DIP, as read back, are those of an HDR10+
++ * InfoFrame SDP (HB0 0, HB1 the vendor InfoFrame type, DB0 its version, DB1 its length and the OUI):
++ * neither the HDR one (0x87) nor the Dolby one of the tunnel (another OUI)
++ */
++static inline bool intel_hdr10plus_sdp_holds(const u8 *sdp)
++{
++	return sdp[0] == 0x00 && sdp[1] == 0x81 && sdp[4] == 0x01 &&
++	       sdp[5] == DRM_HDR10PLUS_VSIF_SIZE &&
++	       sdp[6] == 0x8b && sdp[7] == 0x84 && sdp[8] == 0x90;
++}
++
++/*
++ * A fastset between two configurations that both send HDR10+ over DisplayPort needs its SDP only: it
++ * is another one (each frame may have its own), and nothing else that goes out as an SDP changed
++ * (same_rest). Any other fastset writes every SDP again, as ever.
++ */
++static inline bool intel_hdr10plus_sdp_alone(const u8 *old_frame, const u8 *new_frame, bool same_rest)
++{
++	return same_rest && intel_hdr10plus_active(old_frame) && intel_hdr10plus_active(new_frame) &&
++	       memcmp(old_frame, new_frame, DRM_HDR10PLUS_INFOFRAME_SIZE) != 0;
++}
++
+ /*
+  * A fastset may change the vendor DIP between two configurations: one of them sends HDR10+ (the
+  * other then has the same mode, so the same empty HDMI vendor InfoFrame, or HDR10+ as well).
