@@ -13,17 +13,96 @@
 # of the diagnostics after result.txt). With the diagnostics on, both go into the folder of this start too
 # (output-check/, through their filter).
 #
-# On AMD DCE (Radeon RX 400, RX 500 and Vega, with amdgpu.dvbridge_dce=1, "Dolby Vision on this Radeon (experimental)")
-# the kernel refuses the tunnel until a check chooses the input path of its pipe (amdgpu.dvbridge_dce_input). Without a
-# request, the tool makes the check by itself once where no report holds for this kernel, this card and these
-# parameters (--boot; the file auto keeps what it was made for); and at every start the input path is written as the
-# report holds it, the one it measured exact or none (--restore; also after the unit stops, whatever stopped it).
+# On AMD DCE (Radeon RX 400 and RX 500, which have the tunnel by themselves, and Vega where "Dolby Vision on this Radeon"
+# is on) the kernel refuses the tunnel until a check chooses the input path of its pipe (amdgpu.dvbridge_dce_input).
+# Without a request, the tool makes the check by itself (--boot), with a display that takes Dolby Vision and where no
+# report holds for this kernel, this card and these parameters: at the first start with one, and at the first one after
+# an update, which brings another kernel. The file by-itself keeps for which it was tried, and how often. A notice says
+# first what the screen is going to do; everybody else sees nothing of it and waits for nothing. At every start the input
+# path is written as the report holds it, the one it measured exact or none (--restore; also after the unit stops,
+# whatever stopped it).
 C=/storage/.cache/hades-output-check
 L=/usr/lib/hades-diag
+SPLASH=/usr/share/splash/splash
+OPTION=amdgpu.dvbridge_dce
+# (a choice of a person that the boot menus lost: internal-disks keeps it here)
+CHOSEN=/storage/.cache/hades-boot-options/$OPTION
+
+# What the boot menus have of the option: on, off, default (nobody chose: as the card has it), mixed...
+option_now() {
+  /usr/lib/libreelec/internal-disks option $OPTION 2>/dev/null | head -n 1
+}
+
+# The result of the last report: exact, not-exact, not-judged, unavailable
+result_now() {
+  sed -n 's/^result: //p' $C/result.txt 2>/dev/null | head -n 1
+}
+
+# The picture of the start on the screen again, until Kodi shows its own: the check leaves its display off. Through the
+# frame buffer, which lights every display; then each display has its own picture where they differ (hades-picture)
+picture_back() {
+  /usr/bin/hades-picture fb fit $SPLASH > /dev/null 2>&1
+  /usr/bin/hades-picture show fit kodi $SPLASH > /dev/null 2>&1
+}
+
+# What the screen is going to do, on every display, long enough to be read; on the console where no picture can be drawn
+notice() {
+  . /usr/lib/libreelec/functions
+  screen_new card "$(screen_lang)"
+  screen_line splash $SPLASH fit
+  screen_line card tv plain
+  screen_line cardtitle 34848
+  screen_line cardline 34849
+  said="$(printf '%s' "$SCREEN_HEAD" | /usr/bin/hades-picture show scene kodi 2>&1)"
+  case "$said" in
+    ok*) ;;
+    *)
+      told=$(screen_told)
+      {
+        printf '\033[?25l\033[2J\033[H\n\n\n'
+        screen_say "${told}" 34848
+        screen_say "${told}" 34849
+      } > /dev/tty1 2>/dev/null
+      ;;
+  esac
+  echo "hades-output-check: the notice of the check: $said"
+  sleep 8
+  # (the check takes the display; one that it does not use keeps the notice)
+  /usr/bin/hades-picture release
+}
+
+# Kodi starts with the safe picture, or is about to, because somebody saw no picture (HadesSafeSignalKodi.cpp of Kodi):
+# not the moment to show test pictures
+safe_picture() {
+  for f in /run/hades-rescue/safe /storage/.kodi/userdata/hades-signal-before-safe.txt \
+    /storage/.kodi/userdata/profiles/*/hades-signal-before-safe.txt; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
+
 DCE=
 case "$(cat /sys/module/amdgpu/parameters/dvbridge_dce 2>/dev/null)" in
   Y|y|1) [ -e /sys/module/amdgpu/parameters/dvbridge_dce_input ] && DCE=1 ;;
 esac
+
+# Until 2.0.1 the option was off until a person turned it on, and only then did the start check by itself and leave the
+# file auto. Where that file is and the menus do not have the option on, it was turned off again: it stays off
+if [ -e $C/auto ]; then
+  if [ ! -s $CHOSEN ] && [ "$(option_now)" = default ]; then
+    mkdir -p ${CHOSEN%/*} && echo off > $CHOSEN
+  fi
+  rm -f $C/auto
+fi
+# Turned off by a person, and lost by the boot menus (an installer writes them anew): written there again for the next
+# start, and in this one nothing is checked and no input path is written, so the kernel refuses the tunnel
+off=
+if [ -n "$DCE" ] && [ "$(cat $CHOSEN 2>/dev/null)" = off ] && [ "$(option_now)" = default ]; then
+  off=1
+  : > /run/hades-dce-off
+  /usr/lib/libreelec/internal-disks option $OPTION off
+fi
+
 ran=
 if [ -e $C/request ]; then
   rm -f $C/request $C/new $C/function.txt
@@ -34,21 +113,29 @@ if [ -e $C/request ]; then
   # DCE, 90 s for each of three input paths: the unit gives this 600)
   $L/hades-output-check --out $C/result.txt --fn-out $C/function.txt > /dev/null 2>&1
   rc=$?
+  picture_back
   if [ $rc -ne 0 ] || [ ! -s $C/result.txt ]; then
     printf 'result: not-judged\nreason: tool\nsummary: the check did not finish (exit status %s)\nmeaning: nothing was measured.\n' "$rc" > $C/result.txt
   fi
   touch $C/new
   ran=1
-elif [ -n "$DCE" ] && $L/hades-output-check --boot --due --out $C/result.txt --marker $C/auto > /dev/null 2>&1; then
-  # (--due: 0 where the check by itself is due, without taking the display; the picture of the start is released only
-  # then)
-  mkdir -p $C
-  /usr/bin/hades-picture release
-  $L/hades-output-check --boot --out $C/result.txt --marker $C/auto --fn-out $C/function.txt > /dev/null 2>&1
+elif [ -n "$DCE" ] && [ -z "$off" ] && ! safe_picture && mkdir -p $C &&
+  $L/hades-output-check --boot --due --out $C/result.txt --marker $C/by-itself > /dev/null 2>&1; then
+  # (--due: 0 where the check by itself is due, counted from then on, without taking the display)
+  before=$(result_now)
+  notice
+  $L/hades-output-check --boot --out $C/result.txt --marker $C/by-itself --fn-out $C/function.txt > /dev/null 2>&1
+  rc=$?
+  picture_back
   # (10: it changed the mode and wrote its report; otherwise the report is as it was)
-  [ $? -eq 10 ] && touch $C/new && ran=1
+  if [ $rc -eq 10 ]; then
+    ran=1
+    # (the settings show the report where a person turned the option on, who waits for it, and only when it says something
+    # new; the others can read it in "Check the Dolby Vision output")
+    [ "$(option_now)" = on ] && [ "$(result_now)" != "$before" ] && touch $C/new
+  fi
 fi
-[ -n "$DCE" ] && $L/hades-output-check --restore $C/result.txt > /dev/null 2>&1
+[ -n "$DCE" ] && [ -z "$off" ] && $L/hades-output-check --restore $C/result.txt > /dev/null 2>&1
 [ -n "$ran" ] || exit 0
 
 # Into the folder of this start of the diagnostics, through their filter, while they are on

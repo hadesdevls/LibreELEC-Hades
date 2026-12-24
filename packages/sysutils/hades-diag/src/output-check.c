@@ -14,21 +14,25 @@
  * output not exact, it goes on for about a minute to measure the function of each component (output-check.h), whose
  * every CRC goes to a table of its own.
  *
- * On AMD DCE (Radeon RX 400, RX 500 and Vega, with amdgpu.dvbridge_dce=1) the kernel refuses the tunnel until a check has
- * chosen the graphics input path of its pipe (amdgpu.dvbridge_dce_input, linux-9281; output-check.h): there the check
- * tries each, the tunnel made again for each, and keeps the first that measures exact, or none (up to about two minutes
- * more). hades-output-check.service also makes it by itself once, at a start with no report that holds for the kernel,
- * the card and the parameters of the driver (--boot), and writes back at each start the path that the report holds
- * (--restore).
+ * On AMD DCE (Radeon RX 400 and RX 500, and Vega where amdgpu.dvbridge_dce offers the tunnel) the kernel refuses the tunnel
+ * until a check has chosen the graphics input path of its pipe (amdgpu.dvbridge_dce_input, linux-9281; output-check.h):
+ * there the check tries each, the tunnel made again for each, and keeps the first that measures exact, or none (up to
+ * about two minutes more). hades-output-check.service also makes it by itself at a start with a display that takes Dolby
+ * Vision and no report that holds for the kernel, the card and the parameters of the driver (--boot; without the function
+ * of each component, which only a check that a person asked for measures), and writes back at each start the path that
+ * the report holds (--restore).
  *
  *   hades-output-check [--probe] [--out FILE] [--fn-out FILE]
  *     --probe  only say whether the check can be made here (no change of mode, no need of the display)
  *     --fn-out the table of the function of each component (without it, it follows the report)
  *   hades-output-check --boot [--due] --out FILE --marker FILE [--fn-out FILE]
- *     the check made by itself at the start, on AMD DCE only, where no report in FILE holds and the marker does not say
- *     that it was made by itself for the same kernel, card and parameters; it writes the report (and the marker) only
- *     once it changed the mode, and then exits with 10. --due: only whether it is due (0) or not (1), without taking
- *     the display (output-check.sh releases the picture of the start only then)
+ *     the check made by itself at the start, on AMD DCE only, with a display that takes Dolby Vision. First with --due,
+ *     which only says whether it is due (0) or not (1), without taking the display: it is where no report in FILE
+ *     holds, and the marker does not say that it was tried OC_DCE_TRIES times for the same kernel, card, parameters and
+ *     display. Where it is due the marker counts this time, before anything else, so that nothing that stops it from
+ *     there on has it made at each start; a marker that cannot be written, and it is not due. Then without --due: the
+ *     check, where --due just counted it. It writes the report only once it changed the mode, and then exits with 10; the
+ *     table that the last check left in --fn-out goes, as that check did
  *   hades-output-check --restore FILE
  *     amdgpu.dvbridge_dce_input as the report in FILE holds it: the path that it measured exact, or none
  * For the tests, on a virtual display without the tunnel (vkms):
@@ -112,13 +116,15 @@ static void dce_settle(void);
 static char params_driver[64];
 static bool params_said;
 static void say_parameters(void);
-/* --boot: the check made by itself at the start; its report, and its marker (the key it was made for), are written only
- * once it changed the mode (boot_reached): one that stops before (no display, no mode) is made at the next start again */
+/* --boot: the check made by itself at the start; its report is written only once it changed the mode (boot_reached): one
+ * that stops before (the display could not be taken, no mode) leaves the report that there was */
 static bool boot, boot_reached;
-/* --boot --due: only whether the check by itself is due (0) or not (1), without taking the display */
+/* --boot --due: only whether the check by itself is due (0) or not (1), counted in the marker, without taking the display */
 static bool due_only;
 static const char *marker_path;
 static char boot_key[4096];
+/* ... and the display that it is made with (oc_edid_display()) */
+static char boot_display[64];
 
 /* A file made whole in a file beside it, then renamed */
 static int write_whole(const char *path, const char *buf, size_t len)
@@ -155,9 +161,11 @@ static int flush_report(void)
 }
 
 /* The end of a run that wrote its report: 1 where it could not be written; --boot: 10 where it changed the mode (the
- * start then tells the settings that there is a new report) */
+ * start then has a new report). --due that ends here found nothing to check: not due */
 static int done(void)
 {
+	if (due_only)
+		return 1;
 	if (flush_report())
 		return 1;
 	return boot && boot_reached ? 10 : 0;
@@ -356,6 +364,24 @@ static bool prop_value(const struct props *pr, const char *name, uint64_t *value
 	return true;
 }
 
+/* Whether the display of a connector takes Dolby Vision, by its EDID (output-check.h), and which display it is */
+static bool dolby_display(int fd, const struct props *pr, char *display, size_t size)
+{
+	drmModePropertyBlobPtr blob;
+	uint64_t id;
+	bool dolby;
+
+	if (!prop_value(pr, "EDID", &id) || !id || id > UINT32_MAX)
+		return false;
+	blob = drmModeGetPropertyBlob(fd, (uint32_t)id);
+	if (!blob)
+		return false;
+	dolby = oc_edid_dolby(blob->data, blob->length);
+	oc_edid_display(blob->data, blob->length, display, size);
+	drmModeFreePropertyBlob(blob);
+	return dolby;
+}
+
 /* the value of the enum entry 'entry' of an enum property */
 static bool prop_enum(const struct props *pr, const char *name, const char *entry, uint64_t *value)
 {
@@ -433,8 +459,9 @@ static bool driver_name(int fd, char *buf, size_t size)
 	return true;
 }
 
-/* The connected connector of a device that this check is for (with the tunnel, or any in --plain), its
- * CRTC and primary plane. Returns 1 found, 0 none, -1 an error. */
+/* The connected connector of a device that this check is for (with the tunnel, or any in --plain; in --boot, where nobody
+ * asked for it, only one of a display core of DCE whose display takes Dolby Vision), its CRTC and primary plane. Returns 1 found, 0 none, -1 an
+ * error. */
 static int find_output(int fd, bool plain, struct output *o, bool *any_connected)
 {
 	drmModeResPtr res = drmModeGetResources(fd);
@@ -460,7 +487,9 @@ static int find_output(int fd, bool plain, struct output *o, bool *any_connected
 			drmModeFreeConnector(c);
 			continue;
 		}
-		if (!plain && prop_find(&pr, TUNNEL_PROP) < 0) {
+		if ((!plain && prop_find(&pr, TUNNEL_PROP) < 0) ||
+		    (boot && (prop_find(&pr, "HADES_BOOT_OPTION") < 0 ||
+			      !dolby_display(fd, &pr, boot_display, sizeof(boot_display))))) {
 			props_free(&pr);
 			drmModeFreeConnector(c);
 			continue;
@@ -607,7 +636,8 @@ static enum oc_point crc_point_from_kernel_log(void)
 	return p;
 }
 
-/* Whether amdgpu was loaded with dvbridge_dce=1 */
+/* Whether amdgpu offers the tunnel on a display core of DCE that this PC has (amdgpu.dvbridge_dce reads so, whether the card
+ * has it by itself or a person turned it on) */
 static bool amdgpu_dce_on(void)
 {
 	char v[8] = "";
@@ -652,7 +682,7 @@ static bool dce_ask(unsigned int k)
 }
 
 /* Whether the output is one of DCE's whose tunnel takes its input path from amdgpu.dvbridge_dce_input: amdgpu with
- * the tunnel offered there (dvbridge_dce=1), the parameter, and the connector of a display core of DCE (the property
+ * the tunnel offered there (amdgpu_dce_on()), the parameter, and the connector of a display core of DCE (the property
  * HADES_BOOT_OPTION, which amdgpu puts on those only) */
 static bool dce_output(const struct output *o)
 {
@@ -2156,9 +2186,10 @@ next:
 		else if (any_amdgpu && !amdgpu_dce_on() && exists("/sys/module/amdgpu/parameters/dvbridge_dce"))
 			finish("unavailable", "no-tunnel",
 			       "the graphics card does not offer Hades' Dolby Vision output",
-			       "on Radeon RX 400 and 500 (Polaris) and Vega cards it is offered only with "
-			       "amdgpu.dvbridge_dce=1 on the kernel line; on other cards, the display or the card "
-			       "does not take it.");
+			       "on the Radeon RX 400 and RX 500 it is offered unless \"Dolby Vision on this Radeon\" was "
+			       "turned off, and on Vega M, Vega and Radeon VII only with it on (Settings > System > Dolby "
+			       "Vision; amdgpu.dvbridge_dce on the kernel line); on other cards, the display or the card does "
+			       "not take it.");
 		else
 			finish("unavailable", "no-tunnel",
 			       "no connected output offers Hades' Dolby Vision output",
@@ -2171,11 +2202,13 @@ next:
 	say_system(o.driver, o.minor);
 	dce = !plain && dce_output(&o);
 
-	/* --boot: only on DCE, where no report holds for this kernel, card and parameters and none was made by itself for
-	 * them (output-check.h, oc_dce_auto()) */
+	/* --boot: only on DCE, where no report holds for this kernel, card and parameters, and it was not tried enough for
+	 * them and this display (output-check.h, oc_dce_auto()) */
 	if (boot) {
-		static char report_now[65536], marker[4096];
+		static char report_now[65536], marker[sizeof(boot_key) + 32];
 		char system[512], cardt[256], params[2048], input[32];
+		enum oc_dce_held held;
+		unsigned int tried;
 
 		if (!dce)
 			return due_only ? 1 : 0;
@@ -2183,15 +2216,27 @@ next:
 		if (!card_text(o.minor, cardt, sizeof(cardt)))
 			snprintf(cardt, sizeof(cardt), "unknown");
 		params_text(o.driver, params, sizeof(params));
-		oc_dce_key(system, cardt, params, boot_key, sizeof(boot_key));
+		oc_dce_key(system, cardt, params, boot_display, boot_key, sizeof(boot_key));
 		read_text(out_path, report_now, sizeof(report_now));
 		read_text(marker_path, marker, sizeof(marker));
-		if (!oc_dce_auto(oc_dce_report(report_now, system, cardt, params, input, sizeof(input)), boot_key, marker))
-			return due_only ? 1 : 0;
-		if (due_only)
+		held = oc_dce_report(report_now, system, cardt, params, input, sizeof(input));
+		tried = oc_dce_tried(marker, boot_key);
+		if (due_only) {
+			if (!oc_dce_auto(held, boot_key, marker))
+				return 1;
+			oc_dce_marker(boot_key, tried + 1, marker, sizeof(marker));
+			if (write_whole(marker_path, marker, strlen(marker))) {
+				kernel_log("not made by itself at this start: %s could not be written\n", marker_path);
+				return 1;
+			}
 			return 0;
-		say("started: by itself at the start of the system, as no check holds for this kernel, this card and these "
-		    "parameters of the driver (made once for them; \"Check the Dolby Vision output\" makes it again)\n");
+		}
+		/* (--due counted this time) */
+		if (!tried || (held != OC_DCE_HELD_NONE && held != OC_DCE_HELD_UNJUDGED))
+			return 0;
+		say("started: by itself at the start of the system, time %u of %u at most, as no check holds for this kernel, "
+		    "this card and these parameters of the driver (\"Check the Dolby Vision output\" makes it again)\n",
+		    tried, OC_DCE_TRIES);
 	}
 
 	crc_dir(&o, dir, sizeof(dir));
@@ -2373,15 +2418,9 @@ next:
 
 			buffer_fill(&r.buf[0], o.mode.hdisplay, o.mode.vdisplay, &z);
 			r.next = 1;
-			/* (--boot: the marker written before the first change of mode, so that a check made by itself is
-			 * not made again at each start whatever stops it from here on, and the table of the last check
-			 * deleted: this one writes its own) */
-			if (boot) {
-				if (write_whole(marker_path, boot_key, strlen(boot_key)))
-					say("marker: %s could not be written\n", marker_path);
-				if (fn_out)
-					unlink(fn_out);
-			}
+			/* (--boot: the table of the last check goes with its report) */
+			if (boot && fn_out)
+				unlink(fn_out);
 			boot_reached = true;
 			if (dce)
 				kfd = kmsg_mark();
@@ -2535,8 +2574,12 @@ next:
 		 * one: held pictures repeated their CRC, Z came back, the calibration held, every picture was measured. The
 		 * result above is written first, so that it stands also if this part does not end. On DCE, of the input
 		 * path whose result the report gives, the tunnel made again with it where another was measured after it.
+		 * Not in --boot: nobody asked for a minute more of test pictures.
 		 */
-		if (pics[hk] == 0 && !(res[hk].reasons & (OC_R_UNSTABLE | OC_R_DRIFT | OC_R_CRC_NOT_LINEAR | OC_R_CONSTANT |
+		if (boot && res[hk].verdict == OC_NOT_EXACT)
+			say("function of each component: not measured in a check that the start made by itself; \"Check the "
+			    "Dolby Vision output\" measures it\n");
+		else if (pics[hk] == 0 && !(res[hk].reasons & (OC_R_UNSTABLE | OC_R_DRIFT | OC_R_CRC_NOT_LINEAR | OC_R_CONSTANT |
 							  OC_R_INCOMPLETE)) &&
 		    (res[hk].verdict == OC_NOT_EXACT || fn_always)) {
 			static struct oc_fn_measure fm;

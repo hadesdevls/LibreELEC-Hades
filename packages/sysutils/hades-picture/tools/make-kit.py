@@ -33,10 +33,10 @@ ENGLISH = 'en_gb'
 TEXTS = ((31600, 31600), (31660, 31674), (31770, 31779), (31840, 31840), (31914, 31914), (34031, 34039), (34600, 34600),
          (34633, 34634), (34639, 34639), (34641, 34641), (34643, 34643), (34662, 34662), (34664, 34664), (34672, 34672),
          (34677, 34681), (34691, 34691), (34700, 34702), (34715, 34799),
-         (34807, 34844), (34846, 34847), (35000, 35149))
-# What the console writes where no picture can be drawn (kodi-display-notice, kodi-failed-notice). Its font has the letters
+         (34807, 34844), (34846, 34849), (35000, 35149))
+# What the console writes where no picture can be drawn (kodi-display-notice, kodi-failed-notice, output-check.sh). Its font has the letters
 # of code page 437, as the map of the kernel (drivers/tty/vt/cp437.uni)
-CONSOLE = (*range(34755, 34763), 34807, 34808, 34809)
+CONSOLE = (*range(34755, 34763), 34807, 34808, 34809, 34848, 34849)
 # (letters of the names of a drive or of a file that no text needs: Latin, Greek and Cyrillic)
 ALWAYS = ((0x20, 0x7e), (0xa0, 0x17f), (0x370, 0x3ff), (0x400, 0x45f), (0x2010, 0x2026), (0x20ac, 0x20ac))
 

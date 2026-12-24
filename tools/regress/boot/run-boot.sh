@@ -73,6 +73,11 @@
 #                FADT, an LPS0 device), what may wake the PC and the input devices that could and are not armed, how
 #                the sleep went and what woke it, on a /sys and a /proc of files like the PC of issue 32 and one with
 #                deep, with the busybox of the image (sleep_report_test.sh); each of its 12 mutations must fail its check
+#   outputstart  the check of the output for Dolby Vision that the start makes by itself on a Radeon RX 400 or RX 500
+#                (output-check.sh of packages/sysutils/hades-diag/scripts): only where it is due, after a notice, the
+#                picture of the start back after it, what a person chose, also in 2.0.1 and where the boot menus lost it,
+#                the safe picture of Kodi, and how the unit ends (output_check_start_test.sh, with the busybox of the
+#                image); each of its 18 mutations must fail a check
 #   wake         what may wake the PC from sleep (wake.sh of packages/sysutils/hades-wake, which udev, the sleep hook and
 #                the setting "Wake from sleep" run) on a /sys of files with the USB devices of issue 32 and others (a
 #                Media Center IR receiver, a mouse, a game pad, a TV tuner with IR, an IR receiver on the board), each
@@ -437,7 +442,7 @@
 # folder ($REGRESS_LE_BUILD/install_pkg/busybox-*).
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              screens installerscreens scripts pictureask netwait notreturned codecs afternvidia nvidiasleep
-#                                                              sleepreport wake wakesettings logfilter netaccess
+#                                                              sleepreport outputstart wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan
 #                                                              internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
@@ -885,6 +890,24 @@ stage_sleepreport() {
   for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12; do
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item sleep-report.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item sleep-report.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+}
+
+stage_outputstart() {
+  local bb L v m T=$RG_W/le-outputstart D=packages/sysutils/hades-diag F=packages/sysutils/busybox/scripts/functions
+  bb=$(busybox_of_image)
+  rg_le_tree "$T" $D $F
+  if [ -z "$bb" ] || [ ! -f "$T/$D/scripts/output-check.sh" ]; then
+    rg_item output-check-start FAILED "no busybox of the image, or no output-check.sh at $REGRESS_LE_REF"; return 1
+  fi
+  L=$RG_W/logs/output-check-start.log
+  rg_log "$L" bash "$HERE/output_check_start_test.sh" "$bb" "$T/$D/scripts/output-check.sh" "$T/$F" \
+    "$T/$D/system.d/hades-output-check.service"
+  v=$(rg_pass "$L" '^output-check-start: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
+  rg_item output-check-start "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17 M18; do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item output-check-start.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item output-check-start.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
   done
 }
 
@@ -2645,4 +2668,4 @@ stage_cryptplaces() {
   rg_rm "$T"
 }
 
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts pictureask netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts pictureask netwait notreturned codecs afternvidia nvidiasleep sleepreport outputstart wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"

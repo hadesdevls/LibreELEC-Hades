@@ -55,7 +55,7 @@ NAMED = {
     # (the calls of the shell scripts: screen_line, screen_steps, and what a function of the init hands on to them)
     'sh': (INIT + 'init', INIT + 'fs-resize', 'packages/mediacenter/LibreELEC-settings/scripts/factory-reset',
            'packages/mediacenter/kodi/scripts/kodi-display-notice', 'packages/mediacenter/kodi/scripts/kodi-failed-notice',
-           'packages/tools/installer/scripts/installer'),
+           'packages/tools/installer/scripts/installer', 'packages/sysutils/hades-diag/scripts/output-check.sh'),
     'py': ('packages/mediacenter/LibreELEC-settings/scripts/backup-restore',
            'projects/Generic/filesystem/usr/lib/libreelec/hades-confirm',
            'projects/Generic/filesystem/usr/lib/libreelec/hades_screen.py',
@@ -245,6 +245,7 @@ SCREENS = {
              'cardline\t34771', 'count\t30'],
     'renewed': ['layout\tcard', 'card\tlock\tplain', 'cardline\t34772'],
     'menus': ['layout\tring', 'title\t34773', 'line\t34723', 'spin'],
+    'radeon': ['layout\tcard', 'card\ttv\tplain', 'cardtitle\t34848', 'cardline\t34849'],
 }
 for n in range(34031, 34040):
     SCREENS['not-%d' % n] = ['layout\tring', 'title\t34722', 'line\t%d\t123' % n, 'count\t30']
@@ -461,10 +462,12 @@ def main():
     for lang in os.listdir(os.path.join(KIT, 'console')):
         with open(os.path.join(KIT, 'console', lang), encoding='utf-8') as f:
             told[lang] = {int(n): t for n, t in (line.rstrip('\n').split(' ', 1) for line in f)}
-    scripts = [os.path.join(TREE, 'packages/mediacenter/kodi/scripts', n) for n in ('kodi-display-notice', 'kodi-failed-notice')]
+    scripts = [os.path.join(TREE, n) for n in ('packages/mediacenter/kodi/scripts/kodi-display-notice',
+                                               'packages/mediacenter/kodi/scripts/kodi-failed-notice',
+                                               'packages/sysutils/hades-diag/scripts/output-check.sh')]
     asked = {int(n) for p in scripts for n in re.findall(r'screen_say "\$\{told\}" (\d+)', open(p, encoding='utf-8').read())}
     check('the console has what the scripts write on it, in English and the three Spanish',
-          len(asked) == 11 and all(asked <= set(told.get(x, {})) for x in ('en_gb', 'es_es', 'es_ar', 'es_mx')),
+          len(asked) == 13 and all(asked <= set(told.get(x, {})) for x in ('en_gb', 'es_es', 'es_ar', 'es_mx')),
           f'{sorted(asked)}, {sorted(told)}')
     whole = {x for x in languages if asked <= set(texts(KIT, x)) and
              not any(c.encode('cp437', 'ignore') == b'' for n in asked for c in texts(KIT, x)[n])}

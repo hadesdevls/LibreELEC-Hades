@@ -8,7 +8,8 @@
 #                pipes and CRCs, the function of each component, the form of the report, the input path of AMD's DCE),
 #                built with the address and undefined behaviour sanitizers and -Werror, every check passed; and each
 #                mutant of output_check_mutants.py (the choice of the input path of DCE, the report that holds it,
-#                its key, what the kernel log says of it), built the same way, failing exactly its number of checks
+#                its key and how often it is tried, what the kernel log says of it, the displays that take Dolby
+#                Vision), built the same way, failing exactly its number of checks
 #                of DCE
 # The scripts of the diagnostics are checked in the group boot (notreturned, codecs, sleepreport, wake, logfilter,
 # netaccess).
@@ -80,8 +81,8 @@ output_mutant() {
   rg_log "$L" "$dir/m"
   n=$($RG_PY "$HERE/output_check_mutants.py" --count "$m") &&
     [[ $n =~ ^[1-9][0-9]*$ ]] || return 1
-  v=$(rg_fails "$L" "$n" '^FAIL' '^FAIL [^ ]+: dce')
-  rg_item "output-check.mut.$m" "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 -E '^FAIL [^ ]+: dce' "$L" | sed 's/^FAIL [^ ]*: //' | cut -c1-120)"
+  v=$(rg_fails "$L" "$n" '^FAIL' '^FAIL [^ ]+: (dce|edid)')
+  rg_item "output-check.mut.$m" "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 -E '^FAIL [^ ]+: (dce|edid)' "$L" | sed 's/^FAIL [^ ]*: //' | cut -c1-120)"
   [ "$(rg_say "$v")" = PASSED ]
 }
 

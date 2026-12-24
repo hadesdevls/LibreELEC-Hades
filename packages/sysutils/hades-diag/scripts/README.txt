@@ -106,7 +106,7 @@ WHAT IS WRITTEN HERE
       readings a second apart of its load, clocks, temperature, power and memory. Also perf.txt, as in
       1-minute and 4-minutes, for 10 seconds of the playback.
 
-      With amdgpu.dvbridge_dce=1 on the kernel line (Radeon RX 400, RX 500 and Vega cards), also crc.txt:
+      On a Radeon RX 400 or RX 500, and on Vega with "Dolby Vision on this Radeon" on, also crc.txt:
       the graphics card's own check (CRC) of what leaves it, for 12 frames. Turning that check on for half a
       second does not change the picture.
 

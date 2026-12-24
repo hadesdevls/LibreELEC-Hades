@@ -404,7 +404,14 @@ enum oc_form oc_form_search(bool has_low_latency, uint64_t edid_bit, oc_pass_fn 
  * of oc_dce_input_name(), each with the tunnel made again, and keeps the first that the kernel set as asked (its log says
  * which it set: oc_dce_log_line()) and that measures exact (oc_dce_choose()); otherwise none. The start of the system
  * writes that one again while the report of the check holds for the running kernel, the card and the other parameters of
- * the driver (oc_dce_report()), and makes the check by itself once where no report holds (oc_dce_auto()).
+ * the driver (oc_dce_report()).
+ *
+ * Where no report holds, the start makes the check by itself (oc_dce_auto()): on a new system and after each update, which
+ * brings another kernel. Only with a display that takes Dolby Vision (oc_edid_dolby()): nobody else is shown test pictures,
+ * or waits for them. It takes about twenty seconds where the first path is exact. One that does not end (the power went,
+ * the display could not be taken), or that could not judge, is made once more at the next start and then no more for that
+ * kernel, card, parameters and display: the start keeps the count, before it takes the display, in a file of its own (the
+ * marker). Until a check measures a path exact, Dolby Vision plays converted to HDR10.
  */
 #define OC_DCE_INPUTS 3u
 #define OC_DCE_INPUT_PARAM "amdgpu.dvbridge_dce_input"
@@ -439,7 +446,8 @@ int oc_dce_head(const struct oc_dce_try *t, unsigned int n);
 enum oc_dce_held {
 	OC_DCE_HELD_NONE,	/* nothing: no measure, or one with another kernel, card or parameter of the driver */
 	OC_DCE_HELD_EXACT,	/* "result: exact", with the input path that it measured exact */
-	OC_DCE_HELD_MEASURED,	/* a measure (not-exact, not-judged) that kept no input path */
+	OC_DCE_HELD_MEASURED,	/* a measure, not-exact, that kept no input path */
+	OC_DCE_HELD_UNJUDGED,	/* a measure that could not judge (not-judged), and kept none */
 };
 /*
  * system: the text of the line "system: " as the check writes it now; cards: the text of the line "card: " of each card of
@@ -449,10 +457,23 @@ enum oc_dce_held {
  */
 enum oc_dce_held oc_dce_report(const char *report, const char *system, const char *cards, const char *params, char *input,
 			       size_t size);
-/* What a check made by itself at the start is made for: the kernel, the card and the parameters but the input path */
-void oc_dce_key(const char *system, const char *card, const char *params, char *key, size_t size);
-/* Whether the start makes the check by itself: no report holds for the card, and none was made by itself for this key
- * (marker: the key of the last one, "" where there is none) */
+/* Whether a display says in its EDID that it takes Dolby Vision (its Dolby vendor-specific video data block) */
+bool oc_edid_dolby(const uint8_t *edid, size_t size);
+/* The display that an EDID is of: its maker, product, serial number and date ("1e6d:5b77 01010101 0122"), "unknown" where
+ * it is none. The rest of an EDID can change with a receiver in between, or with a setting of the display */
+void oc_edid_display(const uint8_t *edid, size_t size, char *buf, size_t bsize);
+
+/* How many times the start tries the check by itself for one key */
+#define OC_DCE_TRIES 2u
+/* What a check made by itself at the start is made for: the kernel, the card, the parameters but the input path, and the
+ * display (oc_edid_display()) */
+void oc_dce_key(const char *system, const char *card, const char *params, const char *display, char *key, size_t size);
+/* The marker of the n-th time that the start tries it for key */
+void oc_dce_marker(const char *key, unsigned int n, char *marker, size_t size);
+/* How many times the marker says that the start tried it for key; 0 for another key, or no marker (NULL, "") */
+unsigned int oc_dce_tried(const char *marker, const char *key);
+/* Whether the start makes the check by itself: no measure that says something holds for the card, and it was tried less
+ * than OC_DCE_TRIES times for key */
 bool oc_dce_auto(enum oc_dce_held held, const char *key, const char *marker);
 
 #endif

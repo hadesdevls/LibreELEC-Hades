@@ -931,20 +931,75 @@ enum oc_dce_held oc_dce_report(const char *report, const char *system, const cha
 		/* (exact without an input path that the kernel knows: not a measure of one) */
 		return OC_DCE_HELD_NONE;
 	}
-	if (!strcmp(result, "not-exact") || !strcmp(result, "not-judged"))
+	if (!strcmp(result, "not-exact"))
 		return OC_DCE_HELD_MEASURED;
+	if (!strcmp(result, "not-judged"))
+		return OC_DCE_HELD_UNJUDGED;
 	return OC_DCE_HELD_NONE;
 }
 
-void oc_dce_key(const char *system, const char *card, const char *params, char *key, size_t size)
+/* CTA-861: the extension blocks (tag 2) of an EDID have data blocks from byte 4 to the offset of byte 2; Dolby's is a
+ * vendor-specific video data block (tag 7, extended tag 1) with the OUI 00-D0-46, its last byte first */
+bool oc_edid_dolby(const uint8_t *edid, size_t size)
+{
+	size_t block;
+
+	if (!edid)
+		return false;
+	for (block = 128; block + 128 <= size; block += 128) {
+		const uint8_t *const ext = edid + block;
+		size_t at, end = ext[2], len;
+
+		if (ext[0] != 0x02 || end > 127)
+			continue;
+		for (at = 4; at < end; at += len + 1) {
+			len = ext[at] & 0x1f;
+			if (at + 1 + len > end)
+				break;
+			if (ext[at] >> 5 == 7 && len >= 5 && ext[at + 1] == 0x01 && ext[at + 2] == 0x46 && ext[at + 3] == 0xd0 &&
+			    ext[at + 4] == 0x00)
+				return true;
+		}
+	}
+	return false;
+}
+
+void oc_edid_display(const uint8_t *edid, size_t size, char *buf, size_t bsize)
+{
+	if (!edid || size < 128) {
+		snprintf(buf, bsize, "unknown");
+		return;
+	}
+	snprintf(buf, bsize, "%02x%02x:%02x%02x %02x%02x%02x%02x %02x%02x", edid[8], edid[9], edid[11], edid[10], edid[15],
+		 edid[14], edid[13], edid[12], edid[16], edid[17]);
+}
+
+void oc_dce_key(const char *system, const char *card, const char *params, const char *display, char *key, size_t size)
 {
 	char rest[2048];
 
 	dce_params_but_input(params, rest, sizeof(rest), NULL, 0);
-	snprintf(key, size, "system: %s\ncard: %s\nparameters:%s\n", system, card, rest);
+	snprintf(key, size, "system: %s\ncard: %s\nparameters:%s\ndisplay: %s\n", system, card, rest, display);
+}
+
+void oc_dce_marker(const char *key, unsigned int n, char *marker, size_t size)
+{
+	snprintf(marker, size, "%stried: %u\n", key, n);
+}
+
+unsigned int oc_dce_tried(const char *marker, const char *key)
+{
+	const size_t len = strlen(key);
+	unsigned int n;
+	char end;
+
+	if (!marker || strncmp(marker, key, len))
+		return 0;
+	/* (this key, and a count that cannot be read: as if it had been tried enough) */
+	return sscanf(marker + len, "tried: %u%c", &n, &end) == 2 && end == '\n' && n ? n : OC_DCE_TRIES;
 }
 
 bool oc_dce_auto(enum oc_dce_held held, const char *key, const char *marker)
 {
-	return held == OC_DCE_HELD_NONE && strcmp(key, marker ? marker : "") != 0;
+	return (held == OC_DCE_HELD_NONE || held == OC_DCE_HELD_UNJUDGED) && oc_dce_tried(marker, key) < OC_DCE_TRIES;
 }

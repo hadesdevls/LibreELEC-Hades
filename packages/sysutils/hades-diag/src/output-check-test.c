@@ -1148,6 +1148,66 @@ static void test_form(void)
 	}
 }
 
+/* An EDID of blocks blocks with a CTA extension in block at, whose data blocks are those given, up to the offset end (0:
+ * right after them) */
+static void edid_make(uint8_t *e, size_t blocks, size_t at, uint8_t tag, const uint8_t *data, size_t len, uint8_t end)
+{
+	static const uint8_t head[18] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x1e, 0x6d,
+					 0x77, 0x5b, 0x01, 0x02, 0x03, 0x04, 0x01, 0x22};
+
+	memset(e, 0, blocks * 128);
+	memcpy(e, head, sizeof(head));
+	e[at * 128] = tag;
+	e[at * 128 + 1] = 3;
+	e[at * 128 + 2] = end ? end : (uint8_t)(4 + len);
+	memcpy(e + at * 128 + 4, data, len);
+}
+
+/* Whether a display takes Dolby Vision, and which display it is, by its EDID (output-check.h): what the start looks at
+ * before it makes the check by itself */
+static void test_edid(void)
+{
+	/* a video block and an HDMI one before Dolby's, as displays have them */
+#define BEFORE 0x43, 0x61, 0x5f, 0x5d, 0x65, 0x03, 0x0c, 0x00, 0x10, 0x00
+	static const uint8_t dolby[] = {BEFORE, 0xeb, 0x01, 0x46, 0xd0, 0x00, 0x4d, 0x4a, 0x86, 0x5a, 0x76, 0x99, 0x43};
+	static const uint8_t hdr10plus[] = {BEFORE, 0xe5, 0x01, 0x8b, 0x84, 0x90, 0x01, 0xe3, 0x06, 0x0d, 0x01};
+	/* the same company, for its audio (a vendor-specific audio data block) */
+	static const uint8_t audio[] = {BEFORE, 0xeb, 0x11, 0x46, 0xd0, 0x00, 0x4d, 0x4a, 0x86, 0x5a, 0x76, 0x99, 0x43};
+	/* a block of another kind with those bytes in it, and one that says it is longer than its extension */
+	static const uint8_t vendor[] = {0x6b, 0x01, 0x46, 0xd0, 0x00, 0x4d, 0x4a, 0x86, 0x5a, 0x76, 0x99, 0x43};
+	static const uint8_t cut[] = {BEFORE, 0xeb, 0x01, 0x46, 0xd0, 0x00, 0x4d};
+	uint8_t e[384];
+	char who[64];
+	int before = failures;
+
+	edid_make(e, 2, 1, 0x02, dolby, sizeof(dolby), 0);
+	CHECK(oc_edid_dolby(e, 256), "edid: a display that takes Dolby Vision not seen");
+	CHECK(!oc_edid_dolby(e, 128) && !oc_edid_dolby(e, 200) && !oc_edid_dolby(e, 0) && !oc_edid_dolby(NULL, 256),
+	      "edid: Dolby Vision in an extension that is not there");
+	oc_edid_display(e, 256, who, sizeof(who));
+	CHECK(!strcmp(who, "1e6d:5b77 04030201 0122"), "edid: the display is %s", who);
+	oc_edid_display(e, 100, who, sizeof(who));
+	CHECK(!strcmp(who, "unknown"), "edid: the display of a piece of an EDID is %s", who);
+	edid_make(e, 3, 2, 0x02, dolby, sizeof(dolby), 0);
+	CHECK(oc_edid_dolby(e, 384), "edid: Dolby Vision in the second extension not seen");
+	edid_make(e, 2, 1, 0x70, dolby, sizeof(dolby), 0);
+	CHECK(!oc_edid_dolby(e, 256), "edid: Dolby Vision in an extension that is not CTA's");
+	edid_make(e, 2, 1, 0x02, hdr10plus, sizeof(hdr10plus), 0);
+	CHECK(!oc_edid_dolby(e, 256), "edid: HDR10+ taken for Dolby Vision");
+	edid_make(e, 2, 1, 0x02, audio, sizeof(audio), 0);
+	CHECK(!oc_edid_dolby(e, 256), "edid: Dolby's audio block taken for Dolby Vision");
+	edid_make(e, 2, 1, 0x02, vendor, sizeof(vendor), 0);
+	CHECK(!oc_edid_dolby(e, 256), "edid: a vendor-specific data block taken for Dolby Vision");
+	edid_make(e, 2, 1, 0x02, cut, sizeof(cut), 0);
+	CHECK(!oc_edid_dolby(e, 256), "edid: a block longer than its extension taken");
+	/* (after the data blocks are the detailed timings) */
+	edid_make(e, 2, 1, 0x02, dolby, sizeof(dolby), 14);
+	CHECK(!oc_edid_dolby(e, 256), "edid: a detailed timing taken for a data block");
+	edid_make(e, 2, 1, 0x02, dolby, sizeof(dolby), 200);
+	CHECK(!oc_edid_dolby(e, 256), "edid: an extension whose data blocks end after it");
+	printf("edid: %d failures\n", failures - before);
+}
+
 /*
  * The graphics input path of the tunnel on AMD DCE (output-check.h, linux-9281): the names in the order tried, what the
  * kernel log says of a CRTC, the path kept, the result the report gives, what a report holds at a start, and when the
@@ -1274,7 +1334,7 @@ static void test_dce(void)
 		static const char head[] = "check: with the Dolby Vision tunnel, seed 0x4861646573, kernel lockdown integrity\n"
 					   "device: /dev/dri/card1, driver amdgpu, output HDMI-A-1, CRTC 85 (index 0), primary "
 					   "plane 49\n";
-		char rep[2048], input[32], key[1024], key2[1024];
+		char rep[2048], input[32], key[1024], key2[1024], marker[1100];
 		const char *p;
 
 #define REPORT(result, s, c, pr)                                                                                       \
@@ -1327,8 +1387,8 @@ static void test_dce(void)
 		      "dce report: a not-exact one is not a measure that holds, or holds a path");
 		REPORT("not-judged", sys, card,
 		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=none");
-		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_MEASURED,
-		      "dce report: a not-judged one is not a measure that holds");
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_UNJUDGED && !input[0],
+		      "dce report: a not-judged one is taken for a measure, or holds a path");
 		REPORT("not-exact", sys, card,
 		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=lut-identity");
 		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_MEASURED && !input[0],
@@ -1355,22 +1415,42 @@ static void test_dce(void)
 #undef REPORT
 
 		/* when the start makes the check by itself: no report that holds, and not yet for this key */
-		oc_dce_key(sys, card, params, key, sizeof(key));
+		oc_dce_key(sys, card, params, "1e6d:5b77 01010101 0122", key, sizeof(key));
 		oc_dce_key(sys, card,
 			   " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=lut-identity",
-			   key2, sizeof(key2));
+			   "1e6d:5b77 01010101 0122", key2, sizeof(key2));
 		CHECK(!strcmp(key, key2) && !strstr(key, "dvbridge_dce_input") && strstr(key, sys) && strstr(key, card) &&
 			      strstr(key, "amdgpu.dvbridge_dce_crc=1"),
-		      "dce key: not the kernel, card and parameters but the input path: %s", key);
-		oc_dce_key(sys, card, " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=0", key2,
-			   sizeof(key2));
+		      "dce key: not the kernel, card, parameters but the input path, and display: %s", key);
+		CHECK(strstr(key, "display: 1e6d:5b77 01010101 0122\n") != NULL, "dce key: the display is not in it: %s", key);
+		oc_dce_key(sys, card, " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=0",
+			   "1e6d:5b77 01010101 0122", key2, sizeof(key2));
 		CHECK(strcmp(key, key2), "dce key: another parameter, the same key");
+		/* the marker: how many times the start tried for a key. Twice at most, whatever stopped it, and from the
+		 * beginning for another kernel, card, parameter or display */
+		CHECK(oc_dce_tried("", key) == 0 && oc_dce_tried(NULL, key) == 0 && oc_dce_tried(key2, key) == 0,
+		      "dce marker: tried without a marker of this key");
+		oc_dce_marker(key, 1, marker, sizeof(marker));
+		CHECK(oc_dce_tried(marker, key) == 1 && oc_dce_tried(marker, key2) == 0, "dce marker: once is %u, and %u for "
+		      "another key", oc_dce_tried(marker, key), oc_dce_tried(marker, key2));
 		CHECK(oc_dce_auto(OC_DCE_HELD_NONE, key, "") && oc_dce_auto(OC_DCE_HELD_NONE, key, NULL) &&
 			      oc_dce_auto(OC_DCE_HELD_NONE, key, key2),
 		      "dce auto: not made with no report that holds and another marker");
-		CHECK(!oc_dce_auto(OC_DCE_HELD_NONE, key, key), "dce auto: made again for the same key");
-		CHECK(!oc_dce_auto(OC_DCE_HELD_EXACT, key, "") && !oc_dce_auto(OC_DCE_HELD_MEASURED, key, ""),
+		CHECK(oc_dce_auto(OC_DCE_HELD_NONE, key, marker), "dce auto: one that did not end is not made again");
+		CHECK(oc_dce_auto(OC_DCE_HELD_UNJUDGED, key, marker), "dce auto: one that could not judge is not made again");
+		CHECK(!oc_dce_auto(OC_DCE_HELD_EXACT, key, "") && !oc_dce_auto(OC_DCE_HELD_MEASURED, key, "") &&
+			      !oc_dce_auto(OC_DCE_HELD_EXACT, key, marker) && !oc_dce_auto(OC_DCE_HELD_MEASURED, key, marker),
 		      "dce auto: made where a report holds");
+		oc_dce_marker(key, 2, marker, sizeof(marker));
+		CHECK(!oc_dce_auto(OC_DCE_HELD_NONE, key, marker) && !oc_dce_auto(OC_DCE_HELD_UNJUDGED, key, marker),
+		      "dce auto: made a third time for the same key");
+		CHECK(oc_dce_auto(OC_DCE_HELD_NONE, key2, marker), "dce auto: not made for another key");
+		/* (a count that cannot be read is no reason to go on for ever) */
+		CHECK(!oc_dce_auto(OC_DCE_HELD_NONE, key, key), "dce auto: made with a marker without its count");
+		snprintf(marker, sizeof(marker), "%stried: 0\n", key);
+		CHECK(!oc_dce_auto(OC_DCE_HELD_NONE, key, marker), "dce auto: made with a count of 0");
+		snprintf(marker, sizeof(marker), "%stried: 1", key);
+		CHECK(!oc_dce_auto(OC_DCE_HELD_NONE, key, marker), "dce auto: made with a count cut short");
 	}
 	printf("dce: %d failures\n", failures - before);
 }
@@ -1385,6 +1465,7 @@ int main(void)
 	test_edges();
 	test_fn();
 	test_form();
+	test_edid();
 	test_dce();
 
 	/* One CRC-32 over the output */

@@ -11,8 +11,8 @@
 # 5 s and 30 s later: the kernel log (NVIDIA Xid and display errors), the connectors, the connector
 # properties, the atomic state, the GPU state and the end of Kodi's log, each copied to the boot partition at
 # once, so that a forced power-off (the display lost after leaving Dolby Vision) does not lose them.
-# With amdgpu.dvbridge_dce=1 on the kernel line, the capture during Dolby Vision also has crc.txt: the CRC that the
-# amdgpu card computes of its output, for 12 frames (crc_dce()).
+# Where amdgpu offers the tunnel on a display core of DCE (Radeon RX 400 and RX 500, and Vega with it on), the capture
+# during Dolby Vision also has crc.txt: the CRC that the card computes of its output, for 12 frames (crc_dce()).
 # Also keeps a storage timeline in RAM, copied by shutdown.sh: every second for up to 4 hours, the uptime, the
 # writes completed, ms spent writing, requests in flight, ms busy, flushes and ms flushing of the device that holds
 # /storage (/sys/block/<dev>/stat); of every other disk (a drive with films under /var/media, a disc drive), as
@@ -335,7 +335,7 @@ nvidia_during() {
   echo "== nvidia-smi -q -d PERFORMANCE,CLOCK,POWER,TEMPERATURE,MEMORY,PIDS (nice 19, disk idle): from ${ta%??????} to ${tb%??????} (local time, UTC$(date +%z)), uptime $na s to $nb s, $nt s, exit status $nr$ns" >> $1/state.txt
   return 0
 }
-# With amdgpu.dvbridge_dce=1 on the kernel line (the Dolby Vision tunnel on Polaris and Vega, issue 20): the CRC
+# Where amdgpu offers the Dolby Vision tunnel on a display core of DCE (Polaris, and Vega with it on, issue 20): the CRC
 # that each amdgpu card that Kodi shows on computes of the output of its active CRTC, for 12 frames (about half a
 # second), into $1/crc.txt. The CRC is read from debugfs crtc-N/crc/data with its default source "auto", which a
 # kernel locked down still lets open; with a stream of the tunnel, amdgpu leaves its truncation to 8 bits as it is
