@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: larena1 <larena1@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 18:03:48 +0100
+Subject: [PATCH] [interfaces] Let an add-on's kept threads go when it is
+ disabled
+
+A thread kept for a reusable add-on's runs holds its interpreter, and
+with it the modules the add-on imported and the module paths it was
+given at its start. It stayed in use when the add-on was disabled,
+updated or uninstalled, so that the add-on ran on its old code until
+Kodi restarted. The same held when a module it uses changed.
+
+Let such threads go on these events, and on those of the add-ons it
+needs, enabling included. One that a run has claimed, or that is yet to
+start a run, is no longer handed out and goes once no run needs it.
+(cherry picked from commit 15319fdf91aae6d1397eaf1c5f7c8fdd2900a035)
+
+Hades: this tree keeps one thread at most, and one taken for a run is told
+so by itself, so the thread is what is retired
+(CLanguageInvokerThread::Retire()) instead of an entry of a list. One taken
+for a run makes it and then ends, as in the original.
+---
+ xbmc/ServiceManager.cpp                       |  6 ++
+ .../generic/LanguageInvokerThread.cpp         | 12 ++++
+ .../generic/LanguageInvokerThread.h           |  6 ++
+ .../generic/ScriptInvocationManager.cpp       | 58 +++++++++++++++++++
+ .../generic/ScriptInvocationManager.h         | 15 +++++
+ .../test/TestScriptInvocationManager.cpp      | 47 +++++++++++++++
+ 6 files changed, 144 insertions(+)
+
+diff --git a/xbmc/ServiceManager.cpp b/xbmc/ServiceManager.cpp
+index 31b69550ef730a56be45f6be92baf63820e5b9c4..a2084129ffe472677fab159504d4f50df21ece32 100644
+--- a/xbmc/ServiceManager.cpp
++++ b/xbmc/ServiceManager.cpp
+@@ -160,6 +160,11 @@ bool CServiceManager::InitStageTwo(const std::string& profilesUserDataFolder)
+     return false;
+   }
+ 
++  auto& invocationManager{CScriptInvocationManager::GetInstance()};
++  m_addonMgr->Events().Subscribe(&invocationManager,
++                                 [&invocationManager](const ADDON::AddonEvent& event)
++                                 { invocationManager.OnAddonEvent(event); });
++
+   m_repositoryUpdater = std::make_unique<ADDON::CRepositoryUpdater>(*m_addonMgr);
+ 
+   m_extsMimeSupportList = std::make_unique<ADDONS::CExtsMimeSupportList>(*m_addonMgr);
+@@ -301,6 +306,7 @@ void CServiceManager::DeinitStageTwo()
+   m_vfsAddonCache.reset();
+   m_repositoryUpdater.reset();
+   m_binaryAddonManager.reset();
++  m_addonMgr->Events().Unsubscribe(&CScriptInvocationManager::GetInstance());
+   m_addonMgr.reset();
+   m_databaseManager.reset();
+ 
+diff --git a/xbmc/interfaces/generic/LanguageInvokerThread.cpp b/xbmc/interfaces/generic/LanguageInvokerThread.cpp
+index 599332fd53b1dad4bd35e55c78f4d3d8cbde1a7c..a1c0f719a96f0ad689b1aa9a9beab4f0ae2a4b5a 100644
+--- a/xbmc/interfaces/generic/LanguageInvokerThread.cpp
++++ b/xbmc/interfaces/generic/LanguageInvokerThread.cpp
+@@ -45,6 +45,18 @@ void CLanguageInvokerThread::Release()
+   m_condition.notify_one();
+ }
+ 
++void CLanguageInvokerThread::Retire()
++{
++  {
++    std::unique_lock lock(m_mutex);
++    m_reusable = false;
++    if (!m_idle || m_reserved)
++      return;
++    m_bStop = true;
++  }
++  m_condition.notify_one();
++}
++
+ bool CLanguageInvokerThread::Reserve(const std::string& script)
+ {
+   std::unique_lock lock(m_mutex);
+diff --git a/xbmc/interfaces/generic/LanguageInvokerThread.h b/xbmc/interfaces/generic/LanguageInvokerThread.h
+index 824934859dfc9a30c47d1ca0744f80fbaac177a4..5884a224e794824944bc23ce3f19206f5c4870e6 100644
+--- a/xbmc/interfaces/generic/LanguageInvokerThread.h
++++ b/xbmc/interfaces/generic/LanguageInvokerThread.h
+@@ -54,6 +54,12 @@ public:
+   /*! \brief End the thread once it has run its script. */
+   virtual void Release();
+ 
++  /*!
++   * \brief Let the thread go instead of keeping it to run its script again: at once if it waits
++   * for that, or once it has made the run it makes or was taken for.
++   */
++  void Retire();
++
+   /*!
+    * \brief Wait for the thread to end.
+    * \param timeout How long to wait at most.
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.cpp b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+index 8e2c547b0aae7259970d7bd8edc9dfd3acbb7faa..8dcebb162ab2c433e0ecf265e24c4de9e129cd8b 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.cpp
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+@@ -9,6 +9,10 @@
+ #include "ScriptInvocationManager.h"
+ 
+ #include "ServiceBroker.h"
++#include "addons/AddonEvents.h"
++#include "addons/AddonManager.h"
++#include "addons/IAddon.h"
++#include "addons/addoninfo/AddonInfo.h"
+ #include "interfaces/generic/ILanguageInvocationHandler.h"
+ #include "interfaces/generic/ILanguageInvoker.h"
+ #include "interfaces/generic/LanguageInvokerThread.h"
+@@ -26,7 +30,10 @@
+ #include <cerrno>
+ #include <memory>
+ #include <mutex>
++#include <set>
++#include <string>
+ #include <tuple>
++#include <typeinfo>
+ #include <utility>
+ #include <vector>
+ 
+@@ -38,6 +45,22 @@ namespace
+ constexpr auto SCRIPT_STOP_TIMEOUT = 5s;
+ // and for those that stop() already gave 5 s and SystemExit
+ constexpr auto SCRIPT_STOP_GRACE = 1s;
++
++//! \brief Whether \p addon needs \p addonId, directly or through the add-ons it needs.
++bool DependsOn(const ADDON::IAddon& addon, const std::string& addonId, std::set<std::string>& seen)
++{
++  return std::ranges::any_of(addon.GetDependencies(),
++                             [&addonId, &seen](const ADDON::DependencyInfo& dependency)
++                             {
++                               if (dependency.id == addonId)
++                                 return true;
++                               ADDON::AddonPtr next;
++                               return seen.insert(dependency.id).second &&
++                                      CServiceBroker::GetAddonMgr().GetAddon(
++                                          dependency.id, next, ADDON::OnlyEnabled::CHOICE_NO) &&
++                                      DependsOn(*next, addonId, seen);
++                             });
++}
+ } // namespace
+ 
+ CScriptInvocationManager::~CScriptInvocationManager()
+@@ -216,6 +239,41 @@ int CScriptInvocationManager::GetReusablePluginHandle(const std::string& script)
+   return -1;
+ }
+ 
++void CScriptInvocationManager::OnAddonEvent(const ADDON::AddonEvent& event)
++{
++  if (typeid(event) == typeid(ADDON::AddonEvents::Enabled) ||
++      typeid(event) == typeid(ADDON::AddonEvents::Disabled) ||
++      typeid(event) == typeid(ADDON::AddonEvents::ReInstalled) ||
++      typeid(event) == typeid(ADDON::AddonEvents::UnInstalled))
++    RetireAddon(event.addonId);
++}
++
++void CScriptInvocationManager::RetireAddon(const std::string& addonId)
++{
++  struct Run
++  {
++    std::shared_ptr<CLanguageInvokerThread> thread;
++    ADDON::AddonPtr addon;
++  };
++  std::vector<Run> runs;
++  {
++    std::unique_lock lock(m_critSection);
++    for (const auto& [id, script] : m_scripts)
++    {
++      if (const ADDON::AddonPtr& addon = script.thread->GetAddon(); addon != nullptr && !script.done)
++        runs.emplace_back(script.thread, addon);
++    }
++  }
++
++  // without the lock, as the add-on manager has one of its own
++  for (const Run& run : runs)
++  {
++    if (std::set<std::string> seen;
++        run.addon->ID() == addonId || DependsOn(*run.addon, addonId, seen))
++      run.thread->Retire();
++  }
++}
++
+ std::shared_ptr<ILanguageInvoker> CScriptInvocationManager::GetLanguageInvoker(
+     const std::string& script, int pluginHandle, bool reuseable)
+ {
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.h b/xbmc/interfaces/generic/ScriptInvocationManager.h
+index b79724cd7836ee408e358fb7a199a1ad089ca238..fed36482e1bc858b881196fb3c49487726592528 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.h
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.h
+@@ -15,10 +15,16 @@
+ #include <map>
+ #include <memory>
+ #include <set>
++#include <string>
+ #include <vector>
+ 
+ class CLanguageInvokerThread;
+ 
++namespace ADDON
++{
++struct AddonEvent;
++} // namespace ADDON
++
+ class CScriptInvocationManager
+ {
+ public:
+@@ -39,6 +45,12 @@ public:
+   */
+   int GetReusablePluginHandle(const std::string& script);
+ 
++  /*!
++   * \brief Lets the threads kept for an add-on's runs go when it, or an add-on it needs, is
++   * enabled, disabled, updated or uninstalled, so that its next run starts on the current code.
++   */
++  void OnAddonEvent(const ADDON::AddonEvent& event);
++
+   /*!
+    * \brief Executes the given script asynchronously in a separate thread.
+    *
+@@ -159,6 +171,9 @@ private:
+ 
+   LanguageInvokerThread getInvokerThread(int scriptId) const;
+ 
++  //! Let the threads of an add-on, and of those that need it, go (OnAddonEvent())
++  void RetireAddon(const std::string& addonId);
++
+   /*! \brief The invoker for a script: the last one if it waits to run it again and the script
+    reuses it, or a new one. The one that is reused is kept for ExecuteAsync() until it's run.
+    */
+diff --git a/xbmc/interfaces/test/TestScriptInvocationManager.cpp b/xbmc/interfaces/test/TestScriptInvocationManager.cpp
+index f93514a47a365a272c1adcdf7bf41d7f5ecaf540..d04cc40f3640021980a956252c68734c986f7bce 100644
+--- a/xbmc/interfaces/test/TestScriptInvocationManager.cpp
++++ b/xbmc/interfaces/test/TestScriptInvocationManager.cpp
+@@ -6,6 +6,10 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "addons/Addon.h"
++#include "addons/AddonEvents.h"
++#include "addons/addoninfo/AddonInfo.h"
++#include "addons/addoninfo/AddonType.h"
+ #include "interfaces/generic/ILanguageInvocationHandler.h"
+ #include "interfaces/generic/ILanguageInvoker.h"
+ #include "interfaces/generic/ScriptInvocationManager.h"
+@@ -434,3 +438,46 @@ TEST_F(TestScriptInvocationManager, KeptInvokerIsGivenBackWhenTheScriptIsGone)
+   ASSERT_TRUE(invokerA->m_executeFinished.Wait(TIMEOUT));
+   EXPECT_EQ(invokerA->m_executeCount.load(), 2);
+ }
++
++TEST_F(TestScriptInvocationManager, KeptInvokerEndsWhenItsAddonIsUpdated)
++{
++  auto& manager = CScriptInvocationManager::GetInstance();
++  const auto addon = std::make_shared<ADDON::CAddon>(
++      std::make_shared<ADDON::CAddonInfo>("plugin.test", ADDON::AddonType::UNKNOWN),
++      ADDON::AddonType::UNKNOWN);
++
++  ASSERT_GE(manager.ExecuteAsync(m_scriptA, addon, {}, true, 0), 0);
++  ASSERT_EQ(m_handler.m_invokers.size(), 1U);
++  ASSERT_TRUE(m_handler.m_invokers[0]->m_reusableCommitted.Wait(TIMEOUT));
++
++  // Another add-on's update leaves it
++  manager.OnAddonEvent(ADDON::AddonEvents::ReInstalled("plugin.other"));
++  EXPECT_FALSE(m_handler.m_invokers[0]->m_executionDone.Wait(100ms));
++
++  // Its own ends it, so that the next run starts on the new code
++  manager.OnAddonEvent(ADDON::AddonEvents::ReInstalled("plugin.test"));
++  EXPECT_TRUE(m_handler.m_invokers[0]->m_executionDone.Wait(TIMEOUT));
++  ASSERT_GE(manager.ExecuteAsync(m_scriptA, addon, {}, true, 0), 0);
++  ASSERT_EQ(m_handler.m_invokers.size(), 2U);
++  EXPECT_TRUE(m_handler.m_invokers[1]->m_executeFinished.Wait(TIMEOUT));
++}
++
++TEST_F(TestScriptInvocationManager, RunningInvokerIsNotKeptOnceItsAddonIsUpdated)
++{
++  auto& manager = CScriptInvocationManager::GetInstance();
++  const auto addon = std::make_shared<ADDON::CAddon>(
++      std::make_shared<ADDON::CAddonInfo>("plugin.test", ADDON::AddonType::UNKNOWN),
++      ADDON::AddonType::UNKNOWN);
++
++  m_handler.m_defaultBlockExecution = true;
++  ASSERT_GE(manager.ExecuteAsync(m_scriptA, addon, {}, true, 0), 0);
++  ASSERT_EQ(m_handler.m_invokers.size(), 1U);
++  ASSERT_TRUE(m_handler.m_invokers[0]->m_executeStarted.Wait(TIMEOUT));
++
++  // It ends the run it makes and nothing more
++  manager.OnAddonEvent(ADDON::AddonEvents::ReInstalled("plugin.test"));
++  EXPECT_FALSE(m_handler.m_invokers[0]->m_stopCalled);
++  m_handler.m_invokers[0]->ContinueExecution();
++  EXPECT_TRUE(m_handler.m_invokers[0]->m_executeFinished.Wait(TIMEOUT));
++  EXPECT_TRUE(m_handler.m_invokers[0]->m_executionDone.Wait(TIMEOUT));
++}
