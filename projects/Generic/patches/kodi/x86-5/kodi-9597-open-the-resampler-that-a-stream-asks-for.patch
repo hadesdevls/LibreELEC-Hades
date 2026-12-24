@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:30:38 +0000
+Subject: [PATCH] [Hades][ActiveAE] Open the resampler that a stream asks for
+
+A video synced to the display opens its audio with
+AESTREAM_FORCE_RESAMPLE, because its sync is kept with small changes of
+the ratio of the resampler. The flag got as far as the buffers of the
+stream, but the resampler was only opened when there was something to
+convert. A stream in the format that the engine uses inside (floats at
+the rate, the channels and the packet size of the output) had none, so
+every correction below the tempo threshold went nowhere. The error grew
+until it was past the limit, was put right with a jump in the sound, and
+grew again: at 1.001 times the speed, 1 ms each second.
+
+Open it when it is asked for. At a ratio of 1 it copies the samples as
+they are.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 7ffbf5efd74c818d718479a674c2d5522dc8abd0..d659735b9408da4227b265c8eb0c92bfae84ed85 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -226,10 +226,12 @@ bool CActiveAEBufferPoolResample::Create(
+   if ((m_format.m_channelLayout.Count() < m_inputFormat.m_channelLayout.Count() && !normalize))
+     m_normalize = false;
+ 
++  // Hades: and one that is asked for where nothing has to be converted: what it is for is the ratio
++  // (SetRR()), which has no effect without it
+   if (m_inputFormat.m_channelLayout != m_format.m_channelLayout ||
+       m_inputFormat.m_sampleRate != m_format.m_sampleRate ||
+       m_inputFormat.m_dataFormat != m_format.m_dataFormat ||
+-      m_inputFormat.m_frames != m_format.m_frames || m_changeResampler)
++      m_inputFormat.m_frames != m_format.m_frames || m_changeResampler || m_forceResampler)
+   {
+     ChangeResampler();
+   }
