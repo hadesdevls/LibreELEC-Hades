@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:08:04 +0000
+Subject: [PATCH] [Hades][Dialogs] Follow the network while the code for a
+ phone is there
+
+The window that lets a phone in looked at the network once, when it was
+opened. Somebody who read that the PC had none, and then connected it,
+went on reading it until the window was closed and opened again; and a
+code already there stayed when the address changed, for one where nobody
+answers.
+
+Now it looks once a second, only while one of the two is on screen: the
+code comes with the network, is made again for another address, and ends
+with it.
+---
+ xbmc/dialogs/GUIDialogHadesPhone.cpp | 28 +++++++++++++++++++++++++---
+ xbmc/dialogs/GUIDialogHadesPhone.h   |  3 +++
+ 2 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogHadesPhone.cpp b/xbmc/dialogs/GUIDialogHadesPhone.cpp
+index da98927d5df252be8494b9c205c627590f6076ef..99f47744178d5111f65bffa8fb50addcc6d1655b 100644
+--- a/xbmc/dialogs/GUIDialogHadesPhone.cpp
++++ b/xbmc/dialogs/GUIDialogHadesPhone.cpp
+@@ -109,11 +109,32 @@ void CGUIDialogHadesPhone::Begin()
+   m_serial = -1;
+   m_left = -1;
+   RemoveCode();
+-  SetProperty("stage", CVariant{CHadesWeb::Address().empty() ? "nonet" : "wait"});
+-  if (!CHadesWeb::Address().empty())
++  m_address = CHadesWeb::Address();
++  m_looked = CHadesWeb::Clock();
++  SetProperty("stage", CVariant{m_address.empty() ? "nonet" : "wait"});
++  if (m_address.empty())
++    CHadesWeb::Get().CloseWindow(); // (a code that was there is of an address that is gone)
++  else
+     CHadesWeb::Get().OpenWindow();
+ }
+ 
++/*!
++ * \brief The network may come while the window says that there is none, or change while its code is there to be read,
++ *        which is then of an address where nobody answers: looked at once a second, and only then
++ */
++void CGUIDialogHadesPhone::LookAtTheNetwork()
++{
++  const std::string stage = GetProperty("stage").asString();
++  if (stage != "nonet" && stage != "code")
++    return;
++  const int64_t now = CHadesWeb::Clock();
++  if (now - m_looked < 1000)
++    return;
++  m_looked = now;
++  if (CHadesWeb::Address() != m_address)
++    Begin();
++}
++
+ void CGUIDialogHadesPhone::RemoveCode()
+ {
+   if (!m_code.empty())
+@@ -131,6 +152,7 @@ void CGUIDialogHadesPhone::Focus(int control)
+ void CGUIDialogHadesPhone::FrameMove()
+ {
+   // (only while it is open)
++  LookAtTheNetwork();
+   if (GetProperty("stage").asString() != "nonet")
+     Show();
+   CGUIDialogHadesOverlay::FrameMove();
+@@ -166,7 +188,7 @@ void CGUIDialogHadesPhone::Show()
+       RemoveCode();
+       m_code = SaveCode(now.link);
+       SetProperty("code", CVariant{m_code});
+-      SetProperty("address", CVariant{CHadesWeb::Address().substr(7)});
++      SetProperty("address", CVariant{m_address.substr(7)});
+       SetProperty("byname", CVariant{CHadesWeb::AddressByName().empty() ? "" : CHadesWeb::AddressByName().substr(7)});
+       SetProperty("stage", CVariant{"code"});
+       Focus(BUTTON_CLOSE);
+diff --git a/xbmc/dialogs/GUIDialogHadesPhone.h b/xbmc/dialogs/GUIDialogHadesPhone.h
+index 6c0fd841429940cbdffacf710fcc8e94bb462af8..197e5d446d0e9cc8315c60ba4b112b3f955e3852 100644
+--- a/xbmc/dialogs/GUIDialogHadesPhone.h
++++ b/xbmc/dialogs/GUIDialogHadesPhone.h
+@@ -36,11 +36,14 @@ protected:
+ 
+ private:
+   void Begin();
++  void LookAtTheNetwork();
+   void Show();
+   void Focus(int control);
+   void RemoveCode();
+ 
+   int m_serial{-1};
+   int64_t m_left{-1};
++  int64_t m_looked{0}; //!< when the network was looked at last, on CHadesWeb::Clock()
++  std::string m_address; //!< of this PC, as the code has it
+   std::string m_code; //!< the picture with it
+ };
