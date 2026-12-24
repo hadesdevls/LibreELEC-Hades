@@ -25,12 +25,13 @@ A question is lines of fields parted by tabs. <text> is the number of a text of 
                                        Hades with that size, or with the size of the row that is chosen
   option <answer> <icon> <text>   optionline <text>            a row that can be chosen; the answer "no" is "back". In the
                                        place of the text, "free <number> <device>", as above
-  disks whole|beside <device>...       a row for each of those disks
+  disks whole|beside <device>...       a row for each of those disks, in that order
   show <n>                             how many rows are on the screen at once
   default <answer>                     the row that is chosen at the beginning (else the first one)
 
 What a person has to be able to count on:
   - a disk is never shown without its model, its size, its serial number, how it is connected and what it holds;
+  - a list of disks never opens with one chosen that has something, or of which that is not known: "back" is chosen then;
   - only a row that is on the screen can be the answer, and a screen that ends by itself is no answer;
   - a key that is still down from the screen before does not answer this one: Enter counts once none came for a moment;
   - nothing is answered because time went by.
@@ -141,6 +142,10 @@ class Disks:
         return self.all.get(path) or {'path': path, 'model': path, 'serial': '', 'size': 0, 'dark': 2, 'systems': [], 'link': '',
                                       'parts': [], 'refused': None}
 
+    def empty(self, path):
+        d = self[path]
+        return not (d['dark'] or d['systems'] or d['parts'])
+
     def name(self, d):
         # (the kernel names the maker of every SATA disk "ATA")
         return clean(d['model']).removeprefix('ATA ') + (DOT + self.t.size(d['size']) if d['size'] else '')
@@ -162,7 +167,7 @@ class Disks:
             names = ', '.join(map(clean, d['systems']))
             said = t(35019, names, n) if n > 1 else t(35020, names)
         elif not n:
-            return t(35018)
+            said = t(35018)
         else:
             names = [clean(p[2]) for p in d['parts'] if clean(p[2])]
             names = ', '.join(names[:3]) if names else ''
@@ -172,7 +177,7 @@ class Disks:
     def title(self, path):
         '''the first question of all, which says what would be lost'''
         d = self[path]
-        if d['dark'] == 2:
+        if d['dark'] == 2 or d['dark'] and not d['parts']:
             return self.t(35038)
         if d['systems']:
             names = [clean(x) for x in d['systems']]
@@ -231,15 +236,17 @@ class Disks:
 # ---------------------------------------------------------------------------------------------------------- the question
 
 class Row:
-    def __init__(self, answer, icon, title, lines=()):
-        self.answer, self.icon, self.title, self.lines = answer, icon, title, list(lines)
+    '''warning: the one of its lines that says that there is a system on the disk'''
+
+    def __init__(self, answer, icon, title, lines=(), warning=None):
+        self.answer, self.icon, self.title, self.lines, self.warning = answer, icon, title, list(lines), warning
 
 
 class Question:
     def __init__(self, text, texts, disks):
         self.t, self.disks = texts, disks
         self.title, self.lines, self.cards, self.rows, self.back, front = '', [], [], [], None, False
-        self.shown, self.others, default = 7, 0, None
+        self.shown, self.others, self.listed, default = 7, 0, set(), None
         for line in text.splitlines():
             f = line.split('\t')
             word, f = f[0], f[1:]
@@ -290,6 +297,9 @@ class Question:
         # (where many disks are not offered, fewer of the others are on the screen at once, so that all of it can be read)
         self.shown = max(2, self.shown - max(0, self.others - 4))
         self.at = next((i for i, r in enumerate(self.all) if r.answer == default), 0)
+        # (whatever the installer asks for: Enter alone leads to no disk but one that is known to have nothing)
+        if self.all[self.at].answer in self.listed and self.back and not disks.empty(self.all[self.at].answer):
+            self.at = self.all.index(self.back)
         self.first = 0
         self.move(0)
 
@@ -301,8 +311,9 @@ class Question:
         for x in d.all.values():
             why = x.get('refused')
             if how == 'whole' and x['path'] in paths:
-                # (the installer looked at it after hades-beside did, but for the size of its sectors)
-                why = why if why and why[0] == 35031 else None
+                # (the installer looked at it after hades-beside did, but for the size of its sectors; and the drive that
+                # this runs from is none to erase, whatever it says)
+                why = why if why and why[0] in (35028, 35031) else None
             elif how == 'whole':
                 why = why or (35032,)
             if why:
@@ -320,7 +331,8 @@ class Question:
                 state = {'free': (35080, t.size(x.get('free', 0))), 'full': (35081,), 'unfinished': (35082,), 'cut': (35083,),
                          'installed': (35084,)}.get(x.get('state'), (35085,))
                 lines.append(t(*state))
-            self.rows.append(Row(path, 'drive', d.name(x), lines))
+            self.listed.add(path)
+            self.rows.append(Row(path, 'drive', d.name(x), lines, d.holds(x) if x['systems'] else None))
 
     def move(self, by):
         self.at = max(0, min(len(self.all) - 1, self.at + by))
@@ -342,7 +354,7 @@ class Question:
                 out += [] if out[-1] == sign else [sign]
                 continue
             out += [('card', r.icon, 'on' if r is chosen else 'plain'), ('cardtitle', '=' + r.title)]
-            out += [('cardline', '=' + x) for x in r.lines]
+            out += [('cardwarning' if x == r.warning else 'cardline', '=' + x) for x in r.lines]
         return out
 
     def words(self):

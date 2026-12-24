@@ -111,6 +111,7 @@ Without Windows: write the image to a USB drive, start the PC from it and choose
 Since 3.0 its screens look like the rest of LibreELEC Hades and are in the language that you chose on that drive, or in English if you have not chosen one. Move with the arrows of a keyboard, choose with Enter, go back with Esc. A mouse or a phone does nothing here, and a remote only if it works as a keyboard.
 
 - **Each disk says which one it is:** its model, size and serial number, how it is connected, and what it holds. The serial number is on the label of the disk, which helps when two are alike.
+- **Empty disks come first,** then those with data, and last those with a system, which say which one in orange. The row that is chosen when the list opens is an empty disk or, if there is none, *Back*: never a disk with something on it. A disk that cannot be read does not count as empty.
 - **If a disk has Windows or another system, the question says it:** *This disk has Windows. Erase all of it?* If its contents cannot be read, as with BitLocker or an encrypted Linux, it says that it cannot tell what is there. Do not take that for an empty disk.
 - **A disk that it does not offer is listed with the reason,** such as the USB drive that you started from, a disk of a RAID or one that cannot be written.
 - **It asks twice before it erases,** and the answer that is chosen both times is to go back. Nothing is done because time passes: it waits for you.

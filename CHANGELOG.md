@@ -127,7 +127,7 @@ The system file is checked as it is read, one setting says how much protection y
 - **The installer for Linux** has a window too, or a menu in the terminal. It runs as you and asks for the rights of root only for what works on a drive.
 - **Both can now:** leave the language, the network and the Wi-Fi ready before the first start; keep part of a USB drive as a space for films that Windows sees; move LibreELEC Hades to a larger disk with all it has; copy your settings to a file with a password and put them back; check a drive and repair it; save its diagnostics on this PC; and overwrite what a drive held before you give it away.
 - **An update keeps every choice** that you made of the boot menu, the seal and Secure Boot.
-- **The installer that starts from the USB drive** (*Install on a disk* in the boot menu) has the look of the rest and speaks your language. Each disk is there with its model, its size, its serial number, how it is connected and what it holds, and the question before erasing names the system on it, such as Windows. The answer that is chosen when the question comes is never the one that erases.
+- **The installer that starts from the USB drive** (*Install on a disk* in the boot menu) has the look of the rest and speaks your language. Each disk is there with its model, its size, its serial number, how it is connected and what it holds, with the empty ones first and those that have a system last, and the question before erasing names that system, such as Windows. What is chosen when a screen opens is never a disk with something on it, nor the answer that erases.
 
 **When something goes wrong**
 

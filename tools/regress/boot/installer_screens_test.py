@@ -9,6 +9,11 @@ and steps that write nothing in the place of the ones that install. No disk of t
  - every way through the installer: each screen and what comes after each of its answers; that Enter alone never erases,
    removes or installs anything; that the disk is there on every screen with its model, its size, its serial number, how
    it is connected and what it holds, and the systems of it in the title of the first question
+ - the lists of disks: first the ones with nothing on them, then those with data or that could not be read, and those that have
+   a system at the end, which say so in the colour of a warning; and which row is chosen when the list opens: a disk that is
+   known to be empty, or "back". The same drawn, in the windows of the language of the person and in the ones in English,
+   where the installation is on a whole disk, beside another system, and where one is removed; for each kind of disk, alone
+   and with others, where nothing is known of them, and where the drive that the installer runs from is among them
  - that a key held down answers one screen and no more, that Esc goes back, and that keys of the screen before are lost
  - where nothing can be drawn, or the program that draws ends in the middle: the same question in a window of whiptail, in
    the language of the person where the console can write it, or in English, word by word as it was before there were
@@ -23,6 +28,8 @@ usage: installer_screens_test.py <tree> <kit> <screens-test> <busybox> <work fol
 The last line: installer screens: N checks passed, M failed
 """
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pty
@@ -37,6 +44,7 @@ import termios
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 TREE, KIT, DRAWS, BUSYBOX, WORK = (os.path.abspath(p) for p in sys.argv[1:6])
 ONLY = sys.argv[6:]
@@ -45,6 +53,29 @@ INSTALLER = open(os.path.join(SCRIPTS, 'installer'), encoding='utf-8').read()
 SCREEN = open(os.path.join(SCRIPTS, 'hades-installer-screen'), encoding='utf-8').read()
 LIBRARY = open(os.path.join(TREE, 'projects/Generic/filesystem/usr/lib/libreelec/hades_screen.py'), encoding='utf-8').read()
 GB = 10 ** 9
+
+
+def beside():
+    '''hades-beside itself, for the kind that it gives to a disk'''
+    d = os.path.join(WORK, 'beside')
+    os.makedirs(d, exist_ok=True)
+    for name, path in (('hades-beside', os.path.join(SCRIPTS, 'hades-beside')),
+                       ('hades-installer-linux.py', os.path.join(TREE, 'tools/hades-installer-linux/LibreELEC-Hades-Installer.py'))):
+        with open(path, 'rb') as f, open(os.path.join(d, name), 'wb') as g:
+            g.write(f.read())
+    loader = importlib.machinery.SourceFileLoader('hades_beside', os.path.join(d, 'hades-beside'))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader('hades_beside', loader))
+    loader.exec_module(m)
+    return m
+
+
+def kinds_of(disks):
+    '''the file of the kinds, as hades-beside writes it'''
+    found = [{**d, 'path': k, 'refused': tuple(d['refused']) if d['refused'] else None} for k, d in disks.items()]
+    return ''.join('|'.join(x) + '\n' for x in PROGRAM.kinds(found))
+
+
+PROGRAM = None    # hades-beside
 lock = threading.Lock()
 counted = {}
 drawn = {}        # every scene that was shown, for the drawing
@@ -92,6 +123,8 @@ DISKS = {
     FILMS: {'model': 'ST2000DM008-2FR102', 'serial': 'ZFL3K9QX', 'size': 2000398934016, 'dark': 0, 'systems': [], 'link': 'inside',
             'parts': [[1, 2000 * GB, 'Films']], 'refused': None, 'state': 'full', 'why': [35138, '11 GB']},
 }
+EMPTY, WESTERN, SEAGATE, SAMSUNG, CRUCIAL = ('KIOXIA-EXCERIA SATA SSD  ·  480 GB', 'WDC WD10EZEX-08WN4A0  ·  1 TB', 'ST2000DM008-2FR102  ·  2 TB',
+                                             'Samsung SSD 980 PRO 2TB  ·  2 TB', 'Crucial CT1000MX500SSD1  ·  1 TB')
 
 
 def shown_of(path, t):
@@ -146,14 +179,14 @@ if '--gauge' in a:
             f.write(line)
             f.flush()
     sys.exit(0)
-# (the answers of the windows: a status, and what is written)
+# (the answers of the windows: a status, and what is written; "DEFAULT": what is chosen when it opens)
 try:
     left = json.load(open(W + '/answers'))
 except OSError:
     left = []
 status, said = left.pop(0) if left else (1, '')
 json.dump(left, open(W + '/answers', 'w'))
-sys.stderr.write(said)
+sys.stderr.write(a[a.index('--default-item') + 1] if said == 'DEFAULT' else said)
 sys.exit(status)
 '''
 
@@ -166,8 +199,14 @@ word, args = sys.argv[1], sys.argv[2:]
 with open(W + '/ran', 'a') as f:
     f.write('beside ' + ' '.join(sys.argv[1:]) + '\n')
 if word in ('list', 'serials'):
-    if args and not does.get('no facts'):
-        json.dump([{'path': k, **v} for k, v in disks.items()], open(args[0], 'w'))
+    # (no facts: of nothing; later: only the first time; those: of these alone)
+    first = not os.path.exists(W + '/asked')
+    open(W + '/asked', 'w').close()
+    if args and not does.get('no facts') and (first or not does.get('later')):
+        left = does.get('those', list(disks))
+        json.dump([{'path': k, **v} for k, v in disks.items() if k in left], open(args[0], 'w'))
+        with open(args[0] + '.kinds', 'w') as f:
+            f.writelines(x for x in open(W + '/kinds') if x.split('|')[0] in left)
     for k, v in disks.items():
         if v['refused'] == [35028]:
             continue
@@ -227,6 +266,7 @@ class World:
         self.put('functions', f'screen_can() {{ {"true" if can else "false"}; }}\nscreen_lang() {{ echo {lang}; }}\n')
         self.put('picture', picture)
         self.put('disks', json.dumps(disks))
+        self.put('kinds', kinds_of(disks))
         self.put('offered', ' '.join(offered))
         self.put('beside', json.dumps(beside or {}))
         self.put('answers', json.dumps(list(answers)))
@@ -255,7 +295,7 @@ class World:
         text += SHELL.replace('@WHAT@', what).replace('@T@', self.dir)
         self.put('run.sh', text)
         self.pid = self.fd = None
-        self.seen, self.said = 0, b''
+        self.seen, self.said, self.entered = 0, b'', []
 
     def put(self, name, text, mode=0o644):
         path = os.path.join(self.dir, name)
@@ -297,8 +337,9 @@ class World:
 
     def next(self, seconds=20.0, kinds=('scene', 'window')):
         '''what the installer shows next: a Shown, or None'''
-        until = time.monotonic() + seconds
-        while time.monotonic() < until:
+        until, there_is_more = time.monotonic() + seconds, True
+        while time.monotonic() < until and there_is_more:
+            there_is_more = self.pump(0.03)
             there = self.events()
             while self.seen < len(there):
                 e = there[self.seen]
@@ -309,8 +350,6 @@ class World:
                     return Shown(e['scene'], self)
                 if 'window' in e and 'window' in kinds:
                     return Window(e['window'], self)
-            if not self.pump(0.03):
-                break
         return None
 
     def press(self, *keys, wait=0.6):
@@ -330,6 +369,7 @@ class World:
             scene = self.next()
         if scene is None or scene.chosen != title:
             raise AssertionError(f'no row {title!r}: {scene and scene.lines}')
+        self.entered.append(scene)
         self.press('enter')
         return self
 
@@ -368,14 +408,21 @@ class Shown:
         for x in self.lines:
             if x[0] in ('card', 'more'):
                 out.append([x])
-            elif out and x[0] in ('cardtitle', 'cardline', 'bar', 'code'):
+            elif out and x[0] in ('cardtitle', 'cardline', 'cardwarning', 'bar', 'code'):
                 out[-1].append(x)
         return out
 
     def rows(self):
         '''(title, whether it is chosen, its lines) of every card'''
-        return [(c[1][1][1:], c[0][2] == 'on', [x[1][1:] for x in c[2:] if x[0] == 'cardline']) for c in self.cards()
+        return [(c[1][1][1:], c[0][2] == 'on', [x[1][1:] for x in c[2:] if x[0] in ('cardline', 'cardwarning')]) for c in self.cards()
                 if c[0][0] == 'card' and len(c) > 1 and c[1][0] == 'cardtitle']
+
+    def warned(self):
+        '''what is written in the colour of a warning: {title of its card: line}'''
+        return {c[1][1][1:]: x[1][1:] for c in self.cards() for x in c if x[0] == 'cardwarning'}
+
+    def icon(self, title):
+        return next((c[0][1] for c in self.cards() if len(c) > 1 and c[1][1][1:] == title), None)
 
     def text(self):
         return '\n'.join('\t'.join(x) for x in self.lines)
@@ -413,19 +460,25 @@ def whole(case, **k):
         w.press('enter')
         s = w.next()
         rows = dict((r, x) for r, _, x in s.rows())
-        check(case, 'the disks, four at once, and "back"', number(s, 35011) and len(rows) == 5 and s.chosen.startswith('Samsung') and
-              ['more', 'down'] in s.lines and ['more', 'up'] not in s.lines and list(rows)[-1] == t[35010], s.text())
+        check(case, 'the disks, four at once, and "back": first the one with nothing on it, which is chosen, and those with a system after the others',
+              number(s, 35011) and s.chosen == EMPTY and ['more', 'down'] in s.lines and ['more', 'up'] not in s.lines and
+              list(rows) == [EMPTY, WESTERN, SEAGATE, SAMSUNG, t[35010]], s.text())
         check(case, 'each disk with what tells it from another, and what it holds', not holds(w, s, NVME, t[35019].replace('{0}', 'Windows').replace('{1}', '4')) and
-              not holds(w, s, SATA, t[35019].replace('{0}', 'Ubuntu').replace('{1}', '2')) and not holds(w, s, USB, t[35018]) and
-              not holds(w, s, LOCKED, t[35023]), s.text())
-        check(case, 'a disk of which nothing is known is not said to be empty', t[35023] in rows['WDC WD10EZEX-08WN4A0  ·  1 TB'] and
-              t[35018] not in rows['WDC WD10EZEX-08WN4A0  ·  1 TB'], rows)
+              not holds(w, s, USB, t[35018]) and not holds(w, s, LOCKED, t[35023]), s.text())
+        check(case, 'the system of a disk is said in the colour of a warning, and nothing else is', s.warned() ==
+              {SAMSUNG: t[35019].replace('{0}', 'Windows').replace('{1}', '4')}, s.warned())
+        check(case, 'a disk of which nothing is known is not said to be empty', t[35023] in rows[WESTERN] and
+              t[35018] not in rows[WESTERN], rows)
         check(case, 'the disks that are not offered, and why', any('Kingston' in x and t[35028] in x for x in s.said) and
               any('HGST' in x and t[35031].replace('{0}', '4096') in x for x in s.said), s.said)
         w.press('end')
         s = w.next()
         check(case, 'the last row is "back"', s.chosen == t[35010], s.text())
-        w.choose(s, 'Samsung SSD 980 PRO 2TB  ·  2 TB')
+        w.press('up')
+        s = w.next()
+        check(case, 'and before it, the last of the disks with a system', s.chosen == CRUCIAL and not holds(w, s, SATA, t[35019].replace('{0}', 'Ubuntu').replace('{1}', '2')) and
+              set(s.warned()) == {SAMSUNG, CRUCIAL}, s.text())
+        w.choose(s, SAMSUNG)
         s = w.next()
         check(case, 'whether to restore the backup of the drive: "no" is chosen', number(s, 35033) and s.chosen == t[35035] and 'backup.zip' in s.text(), s and s.text())
         w.choose(s, t[35036])
@@ -437,6 +490,7 @@ def whole(case, **k):
         w.choose(s, t[35041])
         s = w.next()
         check(case, 'the last question, with the disk again, and "no" is chosen', number(s, 35046) and not holds(w, s, NVME, NVME, t[35042]) and s.chosen == t[35048], s and s.text())
+        check(case, '... and the one that erases has the sign of a warning', s.icon(t[35050]) == 'warn' and 'check' not in [x[1] for x in s.lines if x[0] == 'card'], s.text())
         check(case, 'nothing was begun before the last answer', not os.path.exists(w.dir + '/tmp/steps') and not os.path.exists(w.dir + '/tmp/install_written'))
         w.choose(s, t[35050])
         s = w.next()
@@ -480,7 +534,6 @@ def go(case, what, w, want, *answers):
 
 def ways(case):
     '''every other way through the screens'''
-    from functools import partial
     MIB_SIZES = '16000|16 GB|\n32000|32 GB|*\n64000|64 GB|\n128000|128 GB|\n519000|All of it (519 GB)|'
     free = {'sizes': (0, [], MIB_SIZES), 'confirm': (0, [35094, '32 GB'], 'planid\ntext of it'), 'has-entry': (1, [], ''),
             'finish': (0, [35101, 'F11'], 'done'), 'remove': (0, [], ''), 'make-room': (0, [35147, '11 GB'], 'room')}
@@ -510,14 +563,14 @@ def ways(case):
         t = w.t
         s = w.next(); w.press('enter'); s = w.next(); w.press('esc'); s = w.next()
         check(case, 'Esc goes back from the disks', number(s, 35000), s and s.title)
-        w.press('enter'); s = w.next(); w.press('enter'); s = w.next()
+        w.press('enter'); s = w.next(); w.choose(s, SAMSUNG); s = w.next()
         check(case, 'the first question', s.title == t[35037].replace('{0}', 'Windows'), s.title)
         w.press('enter'); s = w.next()
         check(case, 'Enter alone does not erase: it goes back', number(s, 35000), s and s.title)
-        w.press('enter'); s = w.next(); w.press('enter'); s = w.next(); w.choose(s, t[35041]); s = w.next()
+        w.press('enter'); s = w.next(); w.choose(s, SAMSUNG); s = w.next(); w.choose(s, t[35041]); s = w.next()
         w.press('enter'); s = w.next()
         check(case, '... nor at the last question', number(s, 35000) and not os.path.exists(w.dir + '/tmp/steps'), s and s.title)
-        w.press('enter'); s = w.next(); w.press('enter'); s = w.next(); w.choose(s, t[35041]); s = w.next(); w.press('esc'); s = w.next()
+        w.press('enter'); s = w.next(); w.choose(s, SAMSUNG); s = w.next(); w.choose(s, t[35041]); s = w.next(); w.press('esc'); s = w.next()
         check(case, '... and Esc is no', number(s, 35000) and not os.path.exists(w.dir + '/tmp/steps'), s and s.title)
         w.press('esc')
         check(case, 'Esc does nothing on the first screen', w.next(1.2) is None)
@@ -528,7 +581,7 @@ def ways(case):
 
     @one('the disk was changed while the list was there', files=('changed',), offered=(NVME,))
     def _(w, go):
-        s = go([35000, 35011, 35077, 35000], 35001, ('enter',), 35010)
+        s = go([35000, 35011, 35077, 35000], 35001, SAMSUNG, 35010)
         check(case, '... and it says so', w.t[35064] in s[2].said and w.t[35070] in s[2].said, s[2].text())
 
     @one('a drive without its boot menus', files=('unready',))
@@ -537,12 +590,12 @@ def ways(case):
 
     @one('the steps fail before the first write', steps='hades_fail "The disk is no longer" 35064; exit 1')
     def _(w, go):
-        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35063, 35000], 35001, ('enter',), 35041, 35050, 35062)
+        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35063, 35000], 35001, SAMSUNG, 35041, 35050, 35062)
         check(case, '... why, and that nothing was written', w.t[35064] in s[4].said and w.t[35070] in s[4].said and ['code'] in s[4].lines, s[4].text())
 
     @one('the steps fail after it', steps=': > "$TMPDIR/install_written"; hades_fail "The system could not be copied." 35067; exit 1')
     def _(w, go):
-        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35063], 35001, ('enter',), 35041, 35050)
+        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35063], 35001, SAMSUNG, 35041, 35050)
         check(case, '... why, and that the disk does not start yet', w.t[35067] in s[4].said and w.t[35071] in s[4].said and s[4].chosen == w.t[35062], s[4].text())
         w.choose(s[4], w.t[35072])
         s = w.next()
@@ -550,22 +603,22 @@ def ways(case):
 
     @one('the backup fails', steps=': > "$TMPDIR/install_written"; hades_fail "The backup could not be restored." 35069; exit 1')
     def _(w, go):
-        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35063], 35001, ('enter',), 35041, 35050)
+        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35063], 35001, SAMSUNG, 35041, 35050)
         check(case, '... it is not said that the disk does not start', s[4].said == [w.t[35069]], s[4].said)
 
     @one('the steps end without a word', steps='exit 1')
     def _(w, go):
-        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35063], 35001, ('enter',), 35041, 35050)
+        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35063], 35001, SAMSUNG, 35041, 35050)
         check(case, '... is no success', w.t[35141] in s[4].said, s[4].text())
 
     @one('the notes of an installation', steps='hades_note "syslinux" 35060; hades_note "look" 35061; hades_note "look" 35061; echo d > "$TMPDIR/install_done"')
     def _(w, go):
-        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35058, 35000], 35001, ('enter',), 35041, 35050, 35062)
+        s = go([35000, 35011, w.t[35037].replace('{0}', 'Windows'), 35046, 35058, 35000], 35001, SAMSUNG, 35041, 35050, 35062)
         check(case, '... are at its end, each once', s[4].said == [w.t[35059], w.t[35060], w.t[35061]], s[4].said)
 
     @one('a disk of which nothing is known', offered=(LOCKED,))
     def _(w, go):
-        s = go([35000, 35011, 35038, 35000], 35001, ('enter',), 35010)
+        s = go([35000, 35011, 35038, 35000], 35001, WESTERN, 35010)
         check(case, '... says so in the question, with its partition', w.t[35023] in s[2].text() and 'BitLocker' in s[2].text(), s[2].text())
 
     @one('a disk without partitions, and without a serial number', offered=(USB,))
@@ -575,14 +628,14 @@ def ways(case):
 
     @one('nothing is known of any disk', offered=(NVME,), beside={'no facts': 1})
     def _(w, go):
-        s = go([35000, 35011, 35038, 35000], 35001, ('enter',), 35010)
+        s = go([35000, 35011, 35038, 35000], 35001, NVME, 35010)
         check(case, '... the disks are there all the same, by their names', NVME in s[1].text() and w.t[35023] in s[1].text(), s[1].text())
 
     @one('beside another system', beside=free, steps=BESIDE_STEPS)
     def _(w, go):
         t = w.t
-        s = go([35000, 35011, 35086, t[35090].replace('{0}', 'Ubuntu'), 35097, 35058, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', ('enter',), 35041, 35099, 35062)
-        check(case, '... the free space of each disk, or why not', t[35080].replace('{0}', '519 GB') in s[1].text(), s[1].text())
+        s = go([35000, 35011, 35086, t[35090].replace('{0}', 'Ubuntu'), 35097, 35058, 35000], 35003, CRUCIAL, ('enter',), 35041, 35099, 35062)
+        check(case, '... the free space of each disk, or why not', t[35080].replace('{0}', '519 GB') in w.entered[1].text(), w.entered[1].text())
         size = s[2]
         bars = [x[1:3] for x in size.lines if x[0] == 'bar']
         check(case, '... how much: 32 GB is chosen, and the bar shows it', size.chosen == '32 GB' and bars == [['kept', '481100'], ['ours', '32000'], ['free', '487000']], size.text())
@@ -594,12 +647,12 @@ def ways(case):
 
     @one('beside another system: Enter alone installs nothing', beside=free)
     def _(w, go):
-        s = go([35000, 35011, 35086, w.t[35090].replace('{0}', 'Ubuntu'), 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', ('enter',), ('enter',))
+        s = go([35000, 35011, 35086, w.t[35090].replace('{0}', 'Ubuntu'), 35000], 35003, CRUCIAL, ('enter',), ('enter',))
         check(case, '... nothing was begun', not os.path.exists(w.dir + '/tmp/steps') and s[-1].title == w.t[35000])
 
     @one('beside another system, more of it', beside=free, disks=state(SATA, 'free', beside=['SteamOS'], systems=['SteamOS']))
     def _(w, go):
-        s = go([35000, 35011, 35086], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB')
+        s = go([35000, 35011, 35086], 35003, CRUCIAL)
         for _ in range(3):
             w.press('down', wait=0.05); x = w.next()
         check(case, '... all of the space is the last size, and the list goes on under the first ones', x.chosen == w.t[35088].replace('{0}', '519 GB') and
@@ -609,13 +662,13 @@ def ways(case):
 
     @one('beside another system: not on this disk', beside={'look': (0, [35137], 'Windows is on this disk')})
     def _(w, go):
-        s = go([35000, 35011, 35077, 35000], 35003, 'Samsung SSD 980 PRO 2TB  ·  2 TB', 35010)
+        s = go([35000, 35011, 35077, 35000], 35003, SAMSUNG, 35010)
         check(case, '... why', w.t[35137] in s[2].said and not holds(w, s[2], NVME), s[2].text())
 
     @one('beside another system: no room for it', beside={'look': (0, [35138, '11 GB'], 'no room')}, disks=state(SATA, 'full'))
     def _(w, go):
-        s = go([35000, 35011, 35077, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', 35010)
-        check(case, '... how much it needs', w.t[35138].replace('{0}', '11 GB') in s[2].said and w.t[35081] in s[1].text(), s[2].text())
+        s = go([35000, 35011, 35077, 35000], 35003, CRUCIAL, 35010)
+        check(case, '... how much it needs', w.t[35138].replace('{0}', '11 GB') in s[2].said and w.t[35081] in w.entered[1].text(), s[2].text())
 
     @one('beside another system, from a start by BIOS')
     def _(w, go):
@@ -624,7 +677,7 @@ def ways(case):
 
     @one('beside another system, and it fails', beside=free, disks=DISKS, steps='hades_beside begin x; hades_fail "$BESIDE_SAID"; exit 1')
     def _(w, go):
-        s = go([35000, 35011, 35086, w.t[35090].replace('{0}', 'Ubuntu'), 35097, 35063, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', ('enter',), 35041, 35099, 35062)
+        s = go([35000, 35011, 35086, w.t[35090].replace('{0}', 'Ubuntu'), 35097, 35063, 35000], 35003, CRUCIAL, ('enter',), 35041, 35099, 35062)
         check(case, '... the other system is not affected', w.t[35106] in s[5].said and w.t[35141] in s[5].said, s[5].text())
 
     unfinished = state(SATA, 'unfinished', map=[['kept', 481 * GB], ['ours', GB], ['ours', 31 * GB], ['gap', 487 * GB]])
@@ -632,17 +685,17 @@ def ways(case):
 
     @one('an installation that was not finished: Enter alone does nothing', beside=said, disks=unfinished)
     def _(w, go):
-        s = go([35000, 35011, 35110, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', ('enter',))
-        check(case, '... "back" is the one chosen', s[2].chosen == w.t[35010] and w.t[35082] in s[1].text(), s[2].text())
+        s = go([35000, 35011, 35110, 35000], 35003, CRUCIAL, ('enter',))
+        check(case, '... "back" is the one chosen', s[2].chosen == w.t[35010] and w.t[35082] in w.entered[1].text(), s[2].text())
 
     @one('... finished', beside=said, disks=unfinished, steps='echo "$1" > "$TMPDIR/how"; ' + BESIDE_STEPS)
     def _(w, go):
-        go([35000, 35011, 35110, 35058, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', 35111, 35062)
+        go([35000, 35011, 35110, 35058, 35000], 35003, CRUCIAL, 35111, 35062)
         check(case, '... from where it was', w.read('tmp/how') == 'resume\n', w.read('tmp/how'))
 
     @one('... fails again, and what was begun is removed', beside=said, disks=unfinished, steps='hades_fail "no" 35066; exit 1')
     def _(w, go):
-        s = go([35000, 35011, 35110, 35063, 35125, 35127, 35129, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', 35111, 35109, 35041, 35112, 35062)
+        s = go([35000, 35011, 35110, 35063, 35125, 35127, 35129, 35000], 35003, CRUCIAL, 35111, 35109, 35041, 35112, 35062)
         check(case, '... to leave it is the one chosen', s[3].chosen == w.t[35107] and w.t[35108] in s[3].text(), s[3].text())
         check(case, '... both questions to remove it have "back" chosen, and the disk', [x.chosen for x in s[4:6]] == [w.t[35010], w.t[35048]] and
               not holds(w, s[4], SATA) and not holds(w, s[5], SATA), s[5].text())
@@ -651,33 +704,33 @@ def ways(case):
 
     @one('... fails again, and it is left', beside=said, disks=unfinished, steps='hades_fail "no" 35066; exit 1')
     def _(w, go):
-        go([35000, 35011, 35110, 35063, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', 35111, ('enter',))
+        go([35000, 35011, 35110, 35063, 35000], 35003, CRUCIAL, 35111, ('enter',))
         check(case, '... nothing was removed', not any(' remove ' in x for x in w.ran()), w.ran())
 
     @one('... removed at once', beside={**said, 'remove': (1, [35065], 'failed')}, disks=unfinished)
     def _(w, go):
-        s = go([35000, 35011, 35110, 35125, 35127, 35132, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', 35112, 35041, 35112, 35062)
+        s = go([35000, 35011, 35110, 35125, 35127, 35132, 35000], 35003, CRUCIAL, 35112, 35041, 35112, 35062)
         check(case, '... why it was not', w.t[35065] in s[5].said, s[5].text())
 
     @one('a change that was interrupted', beside={'repair': (0, [], '')}, disks=state(SATA, 'cut'))
     def _(w, go):
-        s = go([35000, 35011, 35113, 35000, 35011, 35113, 35116, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', ('enter',), 35003,
-               'Crucial CT1000MX500SSD1  ·  1 TB', 35115, 35010)
+        s = go([35000, 35011, 35113, 35000, 35011, 35113, 35116, 35000], 35003, CRUCIAL, ('enter',), 35003,
+               CRUCIAL, 35115, 35010)
         check(case, '... Enter alone changes nothing', s[2].chosen == w.t[35010] and sum(' repair ' in x for x in w.ran()) == 1, w.ran())
 
     @one('it is there already, with its entry', beside={'has-entry': (0, [], '')}, disks=state(SATA, 'installed'))
     def _(w, go):
-        s = go([35000, 35011, 35118, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', 35010)
-        check(case, '... how to update it', w.t[35119] in s[2].said and w.t[35084] in s[1].text(), s[2].text())
+        s = go([35000, 35011, 35118, 35000], 35003, CRUCIAL, 35010)
+        check(case, '... how to update it', w.t[35119] in s[2].said and w.t[35084] in w.entered[1].text(), s[2].text())
 
     @one('it is there already, without it', beside={'has-entry': (1, [], ''), 'entry': (0, [35104], 'no')}, disks=state(SATA, 'installed'))
     def _(w, go):
-        s = go([35000, 35011, 35118, 35118, 35000], 35003, 'Crucial CT1000MX500SSD1  ·  1 TB', 35121, 35062)
+        s = go([35000, 35011, 35118, 35118, 35000], 35003, CRUCIAL, 35121, 35062)
         check(case, '... the PC may not take it', w.t[35104] in s[3].said and w.t[35105] in s[3].said and w.t[35100] not in s[3].said, s[3].text())
 
     @one('to remove it', beside=free, disks={**state(SATA, 'installed')})
     def _(w, go):
-        s = go([35000, 35123, 35125, 35127, 35129, 35000], 35005, ('enter',), 35041, 35112, 35062)
+        s = go([35000, 35123, 35125, 35127, 35129, 35000], 35005, CRUCIAL, 35041, 35112, 35062)
         check(case, '... only from the disks that have it', len(s[1].rows()) == 2 and not holds(w, s[1], SATA), s[1].text())
         check(case, '... and nothing else is said', s[4].said == [w.t[35130]], s[4].said)
 
@@ -702,11 +755,167 @@ def ways(case):
 
     @one('in English where the language has no texts', lang='en_gb', offered=(NVME,))
     def _(w, go):
-        s = go([35000, 35011, 'This disk has Windows. Erase all of it?'], 35001, ('enter',))
+        s = go([35000, 35011, 'This disk has Windows. Erase all of it?'], 35001, SAMSUNG)
         check(case, '... with a point in the numbers', '2 TB' in s[1].text() and 'Serial number S6B0NL0W123456A' in s[1].text(), s[1].text())
 
     with ThreadPoolExecutor(JOBS) as pool:
         for f in [pool.submit(j) for j in jobs]:
+            f.result()
+
+
+def lists(case, names=None, **k):
+    '''the lists of disks, each in its three forms: drawn, in a window in the language of the person, and in one in English.
+    names: only these of them'''
+    HGST = 'HGST HUH721212AL4200  ·  12 TB'
+    TITLES = {USB: EMPTY, LOCKED: WESTERN, FILMS: SEAGATE, NVME: SAMSUNG, SATA: CRUCIAL, BIG: HGST}
+    back = 'back'
+    left = {**DISKS, USB: {**DISKS[USB], 'dark': 1}}
+    dead = {**DISKS, FILMS: {**DISKS[FILMS], 'dark': 2, 'parts': []}}
+    hades = {**DISKS, SATA: {**DISKS[SATA], 'systems': ['LibreELEC Hades', 'Ubuntu'], 'dark': 1, 'state': 'installed'}}
+    everything = (NVME, FILMS, SATA, USB, LOCKED)
+    # what there is: (the entry of the first screen, the disks as the kernel has them, the rows in their order, which one is
+    # chosen when it opens, those that have a system and say it as a warning, more)
+    LISTS = {
+        'every kind of disk': (35001, everything, (USB, FILMS, LOCKED, NVME, SATA, back), USB, (NVME, SATA), {}),
+        'all of them have a system': (35001, (NVME, SATA), (back, NVME, SATA), back, (NVME, SATA), {}),
+        'all of them have something': (35001, (SATA, FILMS, NVME, LOCKED), (back, FILMS, LOCKED, SATA, NVME), back, (NVME, SATA), {}),
+        'one alone, with Windows': (35001, (NVME,), (back, NVME), back, (NVME,), {}),
+        'one alone, with nothing on it': (35001, (USB,), (USB, back), USB, (), {}),
+        'one alone, with BitLocker': (35001, (LOCKED,), (back, LOCKED), back, (), {}),
+        'one alone, with partitions and no system that is known': (35001, (FILMS,), (back, FILMS), back, (), {}),
+        'one that could not be read, and an empty one': (35001, (NVME, FILMS, USB), (USB, FILMS, NVME, back), USB, (NVME,), {'disks': dead}),
+        'one that could not be read, alone': (35001, (FILMS,), (back, FILMS), back, (), {'disks': dead}),
+        'no partitions, but something is left on it': (35001, (NVME, USB), (back, USB, NVME), back, (NVME,), {'disks': left}),
+        'a disk that it cannot be installed on is not the one chosen': (35001, (NVME, BIG, USB), (BIG, USB, NVME, back), USB, (NVME,), {}),
+        'only one that it cannot be installed on is empty': (35001, (NVME, BIG), (back, BIG, NVME), back, (NVME,), {}),
+        'the drive that the installer runs from is no row': (35001, (BOOT, NVME, USB), (USB, NVME, back), USB, (NVME,), {}),
+        'nor where it is among disks that all have something': (35001, (BOOT, NVME), (back, NVME), back, (NVME,), {}),
+        'nothing is known of any disk': (35001, (NVME, USB), (back, NVME, USB), back, (), {'beside': {'no facts': 1}}),
+        'nothing is known of one of them': (35001, (USB, NVME, SATA), (USB, NVME, SATA, back), USB, (SATA,), {'beside': {'those': [USB, SATA]}}),
+        'another Hades beside Ubuntu, with something that is not known': (35001, (SATA, FILMS), (back, FILMS, SATA), back, (SATA,), {'disks': hades}),
+        'beside another system': (35003, None, (USB, BIG, LOCKED, FILMS, NVME, SATA, back), USB, (NVME, SATA), {}),
+        'beside another system, and no disk is empty': (35003, None, (back, LOCKED, NVME, SATA), back, (NVME, SATA), {'disks': {x: DISKS[x] for x in (BOOT, NVME, SATA, LOCKED)}}),
+        'where one is removed, Enter alone goes back': (35005, None, (back, SATA), back, (SATA,), {'disks': hades}),
+    }
+
+    def one(name, lang, can):
+        entry, offered, rows, marked, systems, more = LISTS[name]
+        how = f'{name}, ' + ('drawn' if can else 'in a window' if lang != 'en_gb' else 'in English')
+        disks = more.get('disks', DISKS)
+        if offered:
+            disks = {x: y for x, y in disks.items() if x == BOOT or x in offered}
+        unknown = [x for x in rows if x != back and x not in (more.get('beside') or {}).get('those', () if more.get('beside') else rows)]
+        w = World(f'{case}-{how}', case, lang=lang, can=can, **{'offered': offered or (), **more, 'disks': disks, **k},
+                  answers=[(0, {35001: '1', 35003: '2', 35005: '3'}[entry]), (0, 'DEFAULT'), (255, ''), (255, ''), (255, '')]).start()
+        t = w.t
+        try:
+            # (a disk that cannot be installed on is said above the rows, and is a row only in English)
+            rows = [x for x in rows if x != BIG or lang == 'en_gb' and not can]
+            s = w.next()
+            if can:
+                w.choose(s, t[entry])
+                s = w.next()
+                got = s.rows()
+                want = [t[35010] if x == back else x if x in unknown else TITLES[x] for x in rows]
+                # (four disks at once, fewer where much is said above them)
+                seen = [r for r, *_ in got]
+                check(case, f'{how}: their order', seen == (want[:len(seen)] if marked == back else want[:len(seen) - 1] + want[-1:]) and len(seen) > min(3, len(want) - 1) and
+                      (['more', 'down'] in s.lines) == (len(seen) < len(want)) and ['more', 'up'] not in s.lines, (want, s.text()))
+                check(case, f'{how}: which one is chosen', s.chosen == (t[35010] if marked == back else TITLES[marked]), s.chosen)
+                check(case, f'{how}: the systems are said as a warning, and nothing else is', {x: y.split('  ·  ')[0] for x, y in s.warned().items()} ==
+                      {TITLES[x]: (t[35019] if len(disks[x]['parts']) > 1 else t[35020]).replace('{0}', ', '.join(disks[x]['systems'])).replace('{1}', str(len(disks[x]['parts'])))
+                       for x in systems if TITLES[x] in seen}, s.warned())
+                check(case, f'{how}: what is not known is said', all(t[35023] in dict((r, x) for r, _, x in got)[y if y in unknown else TITLES[y]]
+                                                                    for y in rows if y != back and (y in unknown or disks[y]['dark'] == 2) and
+                                                                    (y if y in unknown else TITLES[y]) in seen), s.text())
+                w.press('enter')
+                s = w.next()
+                if marked == back:
+                    check(case, f'{how}: Enter alone goes back', number(s, 35000), s and s.title)
+                elif entry == 35001:
+                    check(case, f'{how}: Enter alone asks about the empty one, with "back" chosen', number(s, 35039) and s.chosen == t[35010] and DISKS[marked]['model'] in s.text(), s and s.text())
+                    w.press('enter')
+                    check(case, f'{how}: and Enter again goes back', number(w.next(), 35000))
+            else:
+                a = w.next().args
+                at = a.index('--menu')
+                listed = dict(zip(a[at + 5::2], a[at + 6::2]))
+                name_of = 'Back' if lang == 'en_gb' else 'no'
+                want = [name_of if x == back else x for x in rows if x != back or marked == back or lang != 'en_gb']
+                check(case, f'{how}: their order', list(listed) == want, (want, a))
+                check(case, f'{how}: which one is chosen', a[a.index('--default-item') + 1] == (name_of if marked == back else marked), a)
+                text = a[at + 1] if lang == 'en_gb' else ' '.join(a[at + 1].split())
+                if lang == 'en_gb':
+                    said = {'With a system: ': [f"{x} ({', '.join(disks[x]['systems'])})" for x in rows if x in systems],
+                            'Without partitions: ': [x for x in rows if x != back and x not in unknown and not (disks[x]['dark'] or disks[x]['parts'] or disks[x]['systems'])],
+                            'With data: ': [x + (' (it is not known what it holds)' if x in unknown or disks[x]['dark'] == 2 else ' (it is not known what some of it holds)'
+                                                 if disks[x]['dark'] else '') for x in rows if x != back and x not in systems and
+                                            (x in unknown or disks[x]['dark'] or disks[x]['parts'])]}
+                    check(case, f'{how}: what they have is said above the rows', all((f"\\n{x}{', '.join(y)}\\n" in text) if y else x not in text for x, y in said.items()), text)
+                else:
+                    check(case, f'{how}: their systems and what is not known are said', all(', '.join(disks[x]['systems']) in listed[x] + text for x in systems) and
+                          all(t[35023] in listed[x] + text for x in rows if x != back and (x in unknown or disks[x]['dark'] == 2)), a)
+                s = w.next()
+                if marked == back:
+                    check(case, f'{how}: Enter alone goes back', s.title in ('MAIN MENU', t[35000]), s.title)
+                elif entry == 35001:
+                    check(case, f'{how}: Enter alone asks about the empty one, with "no" chosen', s.title in ('Confirmation before installing', t[35039]) and
+                          ('--defaultno' in s.args or s.args[s.args.index('--default-item') + 1] == 'no'), s.args)
+            check(case, f'{how}: nothing was begun', not os.path.exists(w.dir + '/tmp/steps') and not os.path.exists(w.dir + '/tmp/did'))
+        except (AssertionError, IndexError, AttributeError, TypeError, KeyError, ValueError) as e:
+            check(case, how, False, f'{type(e).__name__}: {e}: {w.said[-300:]!r}')
+        finally:
+            w.end()
+
+    def twice():
+        '''the list again, when nothing is found of the disks any more: it does not go by what was found before'''
+        for lang, can in (('es_es', True), ('en_gb', False)):
+            w = World(f'{case}-twice-{lang}', case, lang=lang, can=can, offered=(NVME, USB), beside={'later': 1}, answers=[(0, '1'), (255, ''), (0, '1'), (0, 'DEFAULT'), (255, '')], **k).start()
+            came = []
+            try:
+                for i in range(4):
+                    came.append(w.next())
+                    if can and i < 3:
+                        w.press('esc' if i == 1 else 'enter')
+                a, b = came[1], came[3]
+                if can:
+                    ok = a.chosen == EMPTY and b.chosen == w.t[35010] and [r for r, *_ in b.rows()] == [w.t[35010], NVME, USB]
+                else:
+                    ok = [x.args[x.args.index('--default-item') + 1] for x in (a, b)] == [USB, 'Back'] and 'With a system' not in ' '.join(b.args)
+                check(case, f'what was found before is not taken for what is there now, {lang}', ok, [getattr(x, 'lines', None) or x.args for x in (a, b)])
+            except (IndexError, AttributeError, ValueError) as e:
+                check(case, f'what was found before, {lang}', False, f'{type(e).__name__}: {e}')
+            finally:
+                w.end()
+
+    def left_over():
+        '''a disk without partitions where something is left: its question says that it is not known'''
+        w = World(f'{case}-left-over', case, offered=(USB,), disks=left, **k).start()
+        try:
+            s = go(case, 'what is left on a disk without partitions', w, [35000, 35011, 35038, 35000], 35001, EMPTY, 35010)
+            check(case, '... is said in the list and in the question', all(w.t[35018] + '  ·  ' + w.t[35024] in x.text() for x in s[1:3]), s[1].text())
+        except (AssertionError, IndexError, AttributeError) as e:
+            check(case, 'what is left on a disk without partitions', False, f'{type(e).__name__}: {e}')
+        finally:
+            w.end()
+
+    # whatever a question says that is to be chosen, it is no disk with something on it
+    m = program(k.get('screen'))
+    path = os.path.join(WORK, 'guard.json')
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump([{**d, 'path': p} for p, d in DISKS.items()], f)
+    t = m.Texts('es_es', KIT)
+    for said in (f'\ndefault|{NVME}', f'\ndefault|{FILMS}', '', '\ndefault|/dev/none'):
+        q = m.Question(f'title|35011\ndisks|whole|{NVME}|{FILMS}|{USB}\noption|no|left|35010{said}'.replace('|', '\t'), t, m.Disks(t, path))
+        check(case, f'a question that asks for {said[9:] or "no row"} opens on "back"', q.all[q.at].answer == 'no', q.all[q.at].answer)
+    q = m.Question(f'title|35011\ndisks|whole|{NVME}|{USB}\noption|no|left|35010\ndefault|{USB}'.replace('|', '\t'), t, m.Disks(t, path))
+    check(case, 'and on an empty disk where it asks for that one', q.all[q.at].answer == USB, q.all[q.at].answer)
+    q = m.Question(f'title|35011\ndisks|whole|{BOOT}|{USB}\noption|no|left|35010'.replace('|', '\t'), t, m.Disks(t, path))
+    check(case, 'the drive that the installer runs from is no row, whoever asks for it', [r.answer for r in q.all] == [USB, 'no'], [r.answer for r in q.all])
+
+    with ThreadPoolExecutor(JOBS) as pool:
+        for f in [pool.submit(one, n, *x) for n in LISTS if names is None or n in names for x in (('es_es', True), ('es_es', False), ('en_gb', False))] + \
+                [pool.submit(f) for f in (twice, left_over) if names is None or f.__name__ in names]:
             f.result()
 
 
@@ -724,6 +933,8 @@ def keys(case, **k):
         s = w.next()
         there = [e for e in w.events() if 'scene' in e]
         check(case, 'a key held down answers one screen, and no more', number(s, 35011) and len(there) == 2, [dict(map(lambda x: (x[0], x[1]), e['scene'])).get('title') for e in there])
+        w.press('down')
+        s = w.next()
         w.press('enter')
         s = w.next()
         check(case, '... and let go and pressed again, the next one', s is not None and s.title == w.t[35037].replace('{0}', 'Windows'), s and s.title)
@@ -768,6 +979,10 @@ def windows(case, **k):
         titles = [x.title for x in out]
         check(case, f'{name}: the windows of before, in English, and their answers', titles[:7] == ['MAIN MENU', 'QUICK INSTALL MENU', 'Confirmation before installing',
               'Confirmation before installing', '', 'LibreELEC Hades Install Complete', 'MAIN MENU'] and '--gauge' in out[4].args, titles)
+        a = out[1].args
+        check(case, f'{name}: the window with the disks opens on "Back", says which system each one has, and has all that it said', a[a.index('--default-item') + 1] == 'Back' and
+              a[-6:] == ['Back', 'To the menu', NVME, ',_serial_S6B0NL0W123456A', SATA, ',_serial_2135E5C1A7B2'] and
+              f'\\n\\nWith a system: {NVME} (Windows), {SATA} (Ubuntu)\\n\\nPlease select' in a[a.index('--menu') + 1], a)
         check(case, f'{name}: "no" is chosen in both questions', all('--defaultno' in x.args for x in out[2:4]))
         check(case, f'{name}: the last answer, "Close", restarts', w.ran()[-1] == 'reboot', w.ran())
         check(case, f'{name}: the bar has the steps', 'Kernel ...' in w.read('gauge') and '\n60\n' in w.read('gauge') and '@' not in w.read('gauge'), w.read('gauge'))
@@ -792,8 +1007,10 @@ def windows(case, **k):
         q = out[1].args
         i = q.index('--menu')
         text, high, wide, listed, rows = q[i + 1], *map(int, q[i + 2:i + 5]), dict(zip(q[i + 5::2], q[i + 6::2]))
-        for n, (d, more) in enumerate(((NVME, t[35019].replace('{0}', 'Windows').replace('{1}', '4')), (SATA, t[35019].replace('{0}', 'Ubuntu').replace('{1}', '2')),
-                                       (USB, t[35018]), (LOCKED, t[35023]), (FILMS, None)), 1):
+        check(case, f'... in the order of the drawing, with the empty one chosen, on {name}', list(rows) == [USB, LOCKED, FILMS, NVME, SATA, 'no'] and
+              q[q.index('--default-item') + 1] == USB, q)
+        for n, (d, more) in enumerate(((USB, t[35018]), (LOCKED, t[35023]), (FILMS, None), (NVME, t[35019].replace('{0}', 'Windows').replace('{1}', '4')),
+                                       (SATA, t[35019].replace('{0}', 'Ubuntu').replace('{1}', '2'))), 1):
             has = ' '.join([rows[d]] + [' '.join(x.split('\n')) for x in re.split(r'\n(?=\d+\. )', text) if x.startswith(f'{n}. ')])
             check(case, f'... all of the disk {n} is in the list, on {name}', all(x.replace('  ·  ', ', ') in has for x in [*shown_of(d, t), *([more] if more else [])]) and
                   (rows[d].startswith(f'{n}. ') or f'\n{n}. ' not in text), (rows[d], text))
@@ -974,8 +1191,9 @@ def program(screen=None):
 
 QUESTIONS = {
     'list': 'title|35011\nline|35012\ndisks|whole|{0}|{1}|{2}|{3}|{4}\noption|no|left|35010\nshow|4',
+    'back': 'title|35011\nline|35012\noption|no|left|35010\ndisks|whole|{0}|{1}|{2}|{3}|{4}\ndefault|no\nshow|4',
     'first': 'title|holds|{0}\nline|35040\ndisk|{0}|erased\noption|no|left|35010\noption|yes|right|35041',
-    'last': 'title|35046\nline|35047\ndisk|{0}|erased\noption|no|left|35048\noptionline|35049\noption|yes|check|35050',
+    'last': 'title|35046\nline|35047\ndisk|{0}|erased\noption|no|left|35048\noptionline|35049\noption|yes|warn|35050',
     'confirm': 'title|beside|{0}\nstays|{0}\ndisk|{0}|short\nbar|{0}|512000\ncard|add\ncardtitle|35093\ncardline|35094|512 GB\nline|35095\nsteam|{0}\n'
                'option|no|left|35010\noption|yes|right|35041',
     'sizes': 'title|35086\nfree|35087|{0}\ndisk|{0}|short\nbar|{0}\noption|32000|drive|=32 GB\noption|64000|drive|=64 GB\noption|128000|drive|=128 GB\n'
@@ -989,6 +1207,38 @@ QUESTIONS = {
     'done': 'title|35058\nline|35100\nline|35102\nline|35103\ndisk|{0}|short\noption|no|left|35062\noption|restart|again|35008',
     'failed': 'title|35063\nline|35067\nline|35071\ndisk|{0}|short\nhelp\noption|no|left|35062\noption|log|report|35072',
 }
+
+
+def colours(case, m):
+    '''the warnings as they are drawn: the colour of a disk with a system, dark on the white plate, and the sign of what erases'''
+    t = m.Texts('es_es', KIT)
+    path = os.path.join(WORK, 'colours.json')
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump([{**d, 'path': p} for p, d in DISKS.items()], f)
+    d = m.Disks(t, path)
+
+    def pixels(name, question, at, change=lambda s: s):
+        q = m.Question(question.replace('|', '\t'), t, d)
+        q.move(at)
+        scene = change('layout\tside\nlang\tes_es\n' + '\n'.join('\t'.join(m.hades_screen.word(f) for f in x) for x in q.scene()))
+        subprocess.run([DRAWS, KIT, WORK], input=f'## {name} 1920 1080 0 -1 picture\n{scene}\n', capture_output=True, text=True, check=True)
+        with open(os.path.join(WORK, name + '.ppm'), 'rb') as f:
+            data = f.read()
+        data = data[len(data) - 1920 * 1080 * 3:]
+        return tuple(sum(1 for i in range(0, len(data), 3) if data[i:i + 3] == c) for c in (b'\xf2\xa2\x3c', b'\x9a\x5b\x00'))
+    both = f'title|35011\noption|no|left|35010\ndisks|whole|{NVME}\ndefault|no'
+    on, dark = pixels('warned', both, 0)
+    check(case, 'the system of a disk is written in the orange of a warning', on > 300 and not dark, (on, dark))
+    check(case, '... which is not there without it (spoiled)', pixels('plain', both, 0, lambda s: s.replace('cardwarning', 'cardline')) == (0, 0))
+    on, dark = pixels('warned-on', both, 1)
+    check(case, '... and in a darker one on the plate of the row that is chosen', dark > 300 and not on, (on, dark))
+    check(case, 'a disk of which nothing is known, one with data and an empty one have none', pixels('others', f'title|35011\ndisks|whole|{USB}|{LOCKED}|{FILMS}\noption|no|left|35010', 0) == (0, 0))
+    last = 'title|35046\noption|no|left|35048\noption|yes|warn|35050'
+    on, dark = pixels('erases', last, 0)
+    check(case, 'the sign of what erases is of that colour', on > 100 and not dark, (on, dark))
+    on, dark = pixels('erases-on', last, 1)
+    check(case, '... on the plate too', dark > 100 and not on, (on, dark))
+    check(case, '... which the one of before was not (spoiled)', pixels('erased', last, 0, lambda s: s.replace('\twarn\t', '\tcheck\t')) == (0, 0))
 
 
 def drawings(case, screen=None, scenes=None):
@@ -1026,6 +1276,7 @@ def drawings(case, screen=None, scenes=None):
         got = list(pool.map(draw, [feed[i:i + size] for i in range(0, len(feed), size)]))
     lines = [x for g in got for x in g[1]]
     lost = [x.split(' ')[0] for x in lines if ' lost 0 ' not in x]
+    colours(case, m)
     check(case, f'{len(want)} screens in {len(langs)} languages, on {len(SIZES)} sizes: each is one', all(g[0] == 0 for g in got) and len(lines) == len(feed), [g[2] for g in got])
     check(case, 'no text of them is cut', not lost, lost[:12])
     # (each text of the installer is on one of them, or in a window)
@@ -1055,11 +1306,25 @@ MUTANTS = {
     'other-disk': (whole, 'screen', ("            out.append(('cardline', '=' + t(35042)))\n", "            out.append(('cardline', '=' + t(35042)))\n            out[1] = ('cardtitle', '=Seagate')\n")),
     'not-known': (whole, 'screen', ("        if d['dark'] == 2:\n            return t(35023)\n", "")),
     'title': (whole, 'installer', ('  hades_q title holds $INSTALL_DEVICE\n', '  hades_q title 35039\n')),
-    'yes-first': (whole, 'installer', ('  hades_q option no left 35048\n  hades_q optionline 35049\n  hades_q option yes check 35050\n',
-                                       '  hades_q option yes check 35050\n  hades_q option no left 35048\n  hades_q optionline 35049\n')),
+    'yes-first': (whole, 'installer', ('  hades_q option no left 35048\n  hades_q optionline 35049\n  hades_q option yes warn 35050\n',
+                                       '  hades_q option yes warn 35050\n  hades_q option no left 35048\n  hades_q optionline 35049\n')),
     'any-answer': (windows, 'screen', ("        if run.returncode == 0:\n            return next((r for r in q.all if r.answer == said), None)\n",
                                        "        if run.returncode == 0:\n            return next((r for r in q.all if r.answer == said), q.all[-1])\n")),
     'cut': (windows, 'screen', ("            above += wrap(f'{i}. ' + ', '.join(lines[n:]), wide - 8)\n", "")),
+    'sign': (whole, 'installer', ('  hades_q option yes warn 35050\n', '  hades_q option yes check 35050\n')),
+    'order': (partial(lists, names=('every kind of disk', 'beside another system')), 'installer', ('  HADES_ORDER=$(echo $empty $data $system)\n', '  HADES_ORDER=$(echo "$@")\n')),
+    'data-first': (partial(lists, names=('every kind of disk',)), 'installer', ('  HADES_ORDER=$(echo $empty $data $system)\n', '  HADES_ORDER=$(echo $empty $system $data)\n')),
+    'unknown-is-empty': (partial(lists, names=('nothing is known of any disk', 'nothing is known of one of them')), 'installer', ('kind="$dev|data|it is not known what it holds"', 'kind="$dev|empty|"')),
+    'mark-any': (partial(lists, names=('only one that it cannot be installed on is empty',)), 'installer', ('      no) empty="$empty $dev";;\n', '      no) empty="$empty $dev"; [ -n "$HADES_MARK" ] || HADES_MARK=$dev;;\n')),
+    'mark-first': (partial(lists, names=('one alone, with Windows',)), 'installer', ('  HADES_HELD=""\n  [ -n "$empty" ]', '  HADES_HELD=""; HADES_MARK=${HADES_ORDER%% *}\n  [ -n "$empty" ]')),
+    'medium': (partial(lists, names=('nor where it is among disks that all have something',)), 'installer', ('      medium) echo "$dev is not offered: this installer runs from it" >> $LOGFILE;;\n', '      medium) data="$data $dev";;\n')),
+    'medium-drawn': (partial(lists, names=()), 'screen', ("why[0] in (35028, 35031) else None", "why[0] == 35031 else None")),
+    'old-facts': (partial(lists, names=('twice',)), 'installer', ('  rm -f "$TMPDIR/disks.json" "$TMPDIR/disks.json.kinds"\n  HADES_SERIALS=', '  HADES_SERIALS=')),
+    'nameless': (partial(lists, names=('every kind of disk',)), 'installer', ('${DEVICE_NAME:-model_not_known}', '$DEVICE_NAME')),
+    'guard': (partial(lists, names=()), 'screen', ("            self.at = self.all.index(self.back)\n", "            pass\n")),
+    'no-colour': (partial(lists, names=('all of them have a system',)), 'screen', ("'cardwarning' if x == r.warning else 'cardline'", "'cardline'")),
+    'all-colour': (partial(lists, names=('one alone, with BitLocker',)), 'screen', ("d.holds(x) if x['systems'] else None", "d.holds(x)")),
+    'left-over': (partial(lists, names=('left_over',)), 'screen', ("        if d['dark'] == 2 or d['dark'] and not d['parts']:\n", "        if d['dark'] == 2:\n")),
     'pipe': (progress, 'installer', ('      hades_steps | whiptail', '      false | whiptail')),
     'waits': (progress, 'installer', ('  while [ ! -e "$TMPDIR/progress.over" ] && [ $i -lt 50 ]; do\n', '  while [ ! -e "$TMPDIR/progress.over" ]; do\n')),
 }
@@ -1089,7 +1354,9 @@ JOBS = int(os.environ.get('REGRESS_JOBS', '6'))
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
-    cases = {'whole': lambda: whole('whole'), 'ways': lambda: ways('ways'), 'keys': lambda: keys('keys'), 'windows': lambda: windows('windows'),
+    global PROGRAM
+    PROGRAM = beside()
+    cases = {'whole': lambda: whole('whole'), 'ways': lambda: ways('ways'), 'lists': lambda: lists('lists'), 'keys': lambda: keys('keys'), 'windows': lambda: windows('windows'),
              'progress': lambda: progress('progress'), 'drawings': lambda: drawings('drawings'), 'mutants': lambda: [mutant(n) for n in MUTANTS]}
     for name, f in cases.items():
         if ONLY and name not in [x.split(':')[0] for x in ONLY]:

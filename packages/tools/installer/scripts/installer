@@ -142,7 +142,14 @@ create_device_list() {
   HADES_DEVICE_IDS=""
   # Hades: and their serial numbers, which tell two disks of the same model apart in the menu
   # (and what the screens show of them, in $TMPDIR/disks.json)
+  rm -f "$TMPDIR/disks.json" "$TMPDIR/disks.json.kinds"
   HADES_SERIALS=$($BESIDE serials "$TMPDIR/disks.json" 2>> $LOGFILE)
+  hades_order $DEVICES
+  DEVICES="$HADES_ORDER"
+  if [ -z "$DEVICES" ]; then
+    msg_no_device
+    return 1
+  fi
   for i in $DEVICES; do
     # Hades: what the disk is as it is listed, read before its model and size (hades_disk_chosen compares it with what
     # the disk chosen from the menu is then)
@@ -151,7 +158,9 @@ create_device_list() {
     DEVICE_SIZE=$(parted -s $i -m print | grep ^$i | cut -f2 -d ":")
     DEVICE_SERIAL=$(printf '%s\n' "$HADES_SERIALS" | grep -F "$i|" | cut -d'|' -f2)
     DEVICE_NAME=$(echo $DEVICE_MODEL ${DEVICE_SIZE}${DEVICE_SERIAL:+, serial $DEVICE_SERIAL} | sed 's/ /_/g')
-    DEVICE_LIST="$DEVICE_LIST $i $DEVICE_NAME"
+    # (Hades: a disk whose model could not be read has a word too: without one, every row after it would have the name of
+    # another disk)
+    DEVICE_LIST="$DEVICE_LIST $i ${DEVICE_NAME:-model_not_known}"
   done
   return 0
 }
@@ -159,20 +168,20 @@ create_device_list() {
 do_install_quick() {
   # show menu
   MSG_TITLE="QUICK INSTALL MENU"
-  MSG_MENU="\nUse the up/down arrows to select the device you wish to install to.\n\nPlease select a device:"
   MSG_CANCEL="Back"
 
   create_device_list || return
+  MSG_MENU="\nUse the up/down arrows to select the device you wish to install to.\n\n${HADES_HELD}Please select a device:"
 
   hades_q title 35011
   hades_q line 35012
-  hades_q disks whole $DEVICES
-  hades_q option no left 35010
-  hades_q show 4
+  hades_q_disks whole
+  # (a window of whiptail opens on a row, never on its button "Back": where that is what is chosen, it is a row too)
+  if [ -n "$HADES_MARK" ]; then set -- $DEVICE_LIST; else set -- Back "To the menu" $DEVICE_LIST; fi
   hades_ask "- no no" whiptail --backtitle "$BACKTITLE" --cancel-button "$MSG_CANCEL" \
-    $DIALOG_OPTIONS --title "$MSG_TITLE" --menu "$MSG_MENU" 20 77 5 \
-    $DEVICE_LIST
-  [ -z "$HADES_ANSWER" ] || [ "$HADES_ANSWER" = no ] && return
+    $DIALOG_OPTIONS --title "$MSG_TITLE" --default-item "${HADES_MARK:-Back}" --menu "$MSG_MENU" 23 77 6 \
+    "$@"
+  case $HADES_ANSWER in ""|no|Back) return;; esac
 
   # now we must do everything
   INSTALL_DEVICE=$HADES_ANSWER
@@ -231,7 +240,7 @@ do_install_quick() {
   hades_q disk $INSTALL_DEVICE erased
   hades_q option no left 35048
   hades_q optionline 35049
-  hades_q option yes check 35050
+  hades_q option yes warn 35050
   hades_ask "yes no no" whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" \
     $DIALOG_OPTIONS --yesno "$MSG_DETAIL" 0 0
   [ "$HADES_ANSWER" = yes ] || return
@@ -687,6 +696,48 @@ hades_wait_block() {
   return 0
 }
 
+# Hades: the disks "$@" as a list has them, by what hades-beside just found of them ($TMPDIR/disks.json.kinds), so that Enter
+# alone never leads to one that has something:
+#   HADES_ORDER  first those with nothing on them, then those with data, also those of which it is not known what they
+#                hold, and at the end those that have a system. Each kind in the order that it came in
+#   HADES_MARK   the one that is chosen when the list opens: the first with nothing on it that can be installed on. None
+#                where there is no such disk: "Back" is chosen then, and it is the first of the rows
+#   HADES_HELD   what they have, for a window of whiptail: a line for each kind
+hades_order() {
+  local dev kind what empty="" data="" system="" held="" has=""
+  HADES_MARK=""
+  for dev in "$@"; do
+    kind=$(grep -F "$dev|" "$TMPDIR/disks.json.kinds" 2>/dev/null | head -n 1)
+    # (nothing is known of a disk that is not there)
+    [ -n "$kind" ] || kind="$dev|data|it is not known what it holds"
+    echo "listed: $kind" >> $LOGFILE
+    what=${kind##*|}
+    kind=${kind#*|}
+    case ${kind%%|*} in
+      medium) echo "$dev is not offered: this installer runs from it" >> $LOGFILE;;
+      empty) empty="$empty $dev"; [ -n "$HADES_MARK" ] || HADES_MARK=$dev;;
+      no) empty="$empty $dev";;
+      system) system="$system $dev"; has="$has, $dev ($what)";;
+      *) data="$data $dev"; held="$held, $dev${what:+ ($what)}";;
+    esac
+  done
+  HADES_ORDER=$(echo $empty $data $system)
+  HADES_HELD=""
+  [ -n "$empty" ] && HADES_HELD="Without partitions: $(echo $empty | sed 's/ /, /g')\n"
+  [ -n "$data" ] && HADES_HELD="${HADES_HELD}With data: ${held#, }\n"
+  [ -n "$system" ] && HADES_HELD="${HADES_HELD}With a system: ${has#, }\n"
+  HADES_HELD="${HADES_HELD:+$HADES_HELD\n}"
+}
+
+# Hades: the rows of a question with the disks that hades_order put in order ($1: whole or beside), and "Back"
+hades_q_disks() {
+  [ -n "$HADES_MARK" ] || hades_q option no left 35010
+  hades_q disks $1 $HADES_ORDER
+  [ -z "$HADES_MARK" ] || hades_q option no left 35010
+  hades_q default "${HADES_MARK:-no}"
+  hades_q show 4
+}
+
 # Hades: what tells the disk $1 (/dev/...) apart from another one put in its place, "<disk sequence number>:<size in
 # units of 512 bytes>": the kernel gives a new sequence number to a disk that appears, also under the name of one that
 # was taken out, and to new media in a reader; a new partition table does not change it. Empty where it cannot be read.
@@ -973,18 +1024,20 @@ hades_beside_state() {
 # provides: INSTALL_DEVICE, HADES_DISKSEQ (as it was listed: another disk in its place is not written), BESIDE_STATE
 hades_beside_choose() {
   local title="$1" question="$2" states="$3" dev seq state what paths=
+  rm -f "$TMPDIR/disks.json" "$TMPDIR/disks.json.kinds"
   $BESIDE list "$TMPDIR/disks.json" > "$TMPDIR/beside_disks" 2>> $LOGFILE
   cat "$TMPDIR/beside_disks" >> $LOGFILE
-  set --
   while IFS='|' read -r dev seq state what; do
     case " $states " in
-      " all "|*" $state "*)
-        set -- "$@" "$dev" "$what"
-        paths="$paths $dev"
-        ;;
+      " all "|*" $state "*) paths="$paths $dev";;
     esac
   done < "$TMPDIR/beside_disks"
-  [ $# = 0 ] && return 2
+  hades_order $paths
+  [ -z "$HADES_ORDER" ] && return 2
+  if [ -n "$HADES_MARK" ]; then set --; else set -- Back "To the menu"; fi
+  for dev in $HADES_ORDER; do
+    set -- "$@" "$dev" "$(grep -F "$dev|" "$TMPDIR/beside_disks" | cut -d'|' -f4-)"
+  done
   if [ "$states" = all ]; then
     hades_q title 35011
     hades_q line 35079
@@ -992,12 +1045,10 @@ hades_beside_choose() {
     hades_q title 35123
     hades_q line 35124
   fi
-  hades_q disks beside $paths
-  hades_q option no left 35010
-  hades_q show 4
+  hades_q_disks beside
   hades_ask "- no no" whiptail --backtitle "$BACKTITLE" --cancel-button "Back" --title "$title" \
-    --menu "\n$question" 18 77 8 "$@"
-  [ -z "$HADES_ANSWER" ] || [ "$HADES_ANSWER" = no ] && return 1
+    --default-item "${HADES_MARK:-Back}" --menu "\n$question\n\n${HADES_HELD}Please select a disk:" 23 77 8 "$@"
+  case $HADES_ANSWER in ""|no|Back) return 1;; esac
   INSTALL_DEVICE=$HADES_ANSWER
   HADES_DISKSEQ=$(grep -F "$INSTALL_DEVICE|" "$TMPDIR/beside_disks" | cut -d'|' -f2)
   BESIDE_STATE=$(grep -F "$INSTALL_DEVICE|" "$TMPDIR/beside_disks" | cut -d'|' -f3)
@@ -1017,7 +1068,7 @@ UEFI, and come back here.
 Nothing was written." --msgbox
     return
   fi
-  hades_beside_choose "$BESIDE_TITLE" "Uses only free space. Nothing that is on the disk is changed.\n\nPlease select a disk:" all
+  hades_beside_choose "$BESIDE_TITLE" "Uses only free space. Nothing that is on the disk is changed." all
   case $? in
     1) return;;
     2) msg_no_device; return;;
@@ -1215,7 +1266,7 @@ to go on."
 }
 
 do_remove_beside() {
-  hades_beside_choose "Remove $PRODUCT_NAME" "Only disks where $PRODUCT_NAME is beside another system are shown.\n\nPlease select a disk:" \
+  hades_beside_choose "Remove $PRODUCT_NAME" "Only disks where $PRODUCT_NAME is beside another system are shown." \
     "installed unfinished cut"
   case $? in
     1) return;;

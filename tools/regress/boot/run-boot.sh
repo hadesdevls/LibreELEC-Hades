@@ -35,7 +35,8 @@
 #                console of its own, with made up disks and steps that write nothing): every way through them and what
 #                each answer does; that Enter alone, a key held down, or a screen that ends or stops, never erases or
 #                installs anything, nor stops what is being installed; the windows of before where nothing can be
-#                drawn; no text cut, in every language, with the longest words; and eleven mutations
+#                drawn; the lists of disks in their order, which open on an empty disk or on "back", for each kind of
+#                disk and in their three forms; no text cut, in every language, with the longest words; and its mutations
 #   termfont     the frame of GRUB's editor of an entry drawn as gfxterm draws it with the terminal's font of every
 #                theme of the boot menu (term_font_test.py: packages/tools/grub/theme/hades, its theme.txt and
 #                fonts/mono-*.pf2): every line glyph fills its cell, the top and bottom lines and the sides straight and
@@ -687,7 +688,7 @@ stage_installerscreens() {
   bb=$(busybox_of_image)
   [ -n "$bb" ] || { rg_item installer-screens FAILED "no busybox of the image"; return 1; }
   why=$(screens_made) || { rg_item installer-screens FAILED "${why:-the build folder}"; return 1; }
-  rg_le_tree "$T" packages/tools/installer projects/Generic/filesystem
+  rg_le_tree "$T" packages/tools/installer projects/Generic/filesystem tools/hades-installer-linux
   L=$RG_W/logs/installer-screens.log
   rg_log "$L" python3 -I -B "$HERE/installer_screens_test.py" "$T" "$RG_W/screens/kit" "$RG_W/screens/screens-test" "$bb" "$RG_W/installer-screens"
   v=$(rg_pass "$L" '^installer screens: [1-9][0-9]* checks passed, 0 failed$' '^FAIL [^m]')
