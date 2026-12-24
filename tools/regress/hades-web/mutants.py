@@ -241,7 +241,7 @@ MUTANTS = {
                  'false ||', '^FAIL: web: \\.\\.\\. that says to be a program'),
     'script': ('remote', R + 'httprequesthandler/HTTPJsonRpcHandler.cpp', '(!jsonpCallback.empty() || (', '((', '^FAIL: web: .* a script for a page'),
     'picture': ('remote', R + 'httprequesthandler/HTTPJsonRpcHandler.cpp', '&& !OnlyReads(request))', '&& false)', '^FAIL: web: (.* a picture that|.* \\.\\.\\. (in a list|with HEAD))'),
-    'json-for-ever': ('remote', R + 'TCPServer.cpp', 'if (m_buffer.size() >= maxRequest)', 'if (false)', '^FAIL: (long|many): '),
+    'json-for-ever': ('remote', R + 'TCPServer.cpp', 'if (m_buffer.size() > maxRequestBufferLength)', 'if (false)', '^FAIL: (long|many): '),
     'message-for-ever': ('remote', R + 'websocket/WebSocket.cpp', 'if (m_messageBytes > MOST_MESSAGE)', 'if (false)', '^FAIL: frames: a message that does not end'),
     'borrowed': ('remote', R + 'websocket/WebSocket.cpp', '          frame->Keep();\n', '', 'SANITIZER'),
     'pong-waits': ('remote', R + 'websocket/WebSocket.cpp', 'if (msg == NULL)\n            continue;', 'if (msg == NULL)\n            return NULL;', '^FAIL: frames: '),
