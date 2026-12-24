@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 21 Sep 2026 19:10:12 +0100
+Subject: [PATCH] [MediaManager] Work the tray from a job, not the application
+ thread.
+
+Ejecting, closing or toggling a tray waits on the drive twice: once to ask
+what state it is in, and again for the IOCTL that moves it. Neither answers
+for tens of seconds on a drive that is loading media, and both ran on the
+application thread.
+
+(cherry picked from commit 839cf04b471b0333c9c01ea46391d61680b82418)
+
+Hades: this tree already stopped playback from the disc and unmounted it
+before the tray opened. Playback is stopped on the application thread
+before the job, and the job unmounts the disc and then moves the tray,
+as cd95fda6 joined them later.
+---
+ xbmc/storage/MediaManager.cpp | 132 +++++++++++++++++++++-------------
+ xbmc/storage/MediaManager.h   |  15 +++-
+ 2 files changed, 93 insertions(+), 54 deletions(-)
+
+diff --git a/xbmc/storage/MediaManager.cpp b/xbmc/storage/MediaManager.cpp
+index aebde66d33f2706470eb98f77fd3ab877fc99646..48ea01d2c242514b4b55c29c7edb6768146dd681 100644
+--- a/xbmc/storage/MediaManager.cpp
++++ b/xbmc/storage/MediaManager.cpp
+@@ -1216,52 +1216,34 @@ bool CMediaManager::Eject(const std::string& mountpath)
+ void CMediaManager::EjectTray(const bool bEject, const std::string& devicePath)
+ {
+ #ifdef HAS_OPTICAL_DRIVE
+-  if (m_platformDiscDriveHander)
+-  {
+-#ifdef HAVE_LIBBLURAY
+-    m_hasBlurayPlaylist = HasBlurayPlaylist::UNKNOWN;
+-#endif
+-    const std::string trayDevicePath{TranslateDevicePath(devicePath)};
+-    if (bEject)
+-    {
+-      ReleaseDisc(trayDevicePath);
+-      m_platformDiscDriveHander->EjectDriveTray(trayDevicePath);
+-    }
+-    else
+-      m_platformDiscDriveHander->CloseDriveTray(trayDevicePath);
+-    ResetDriveCaches(trayDevicePath);
+-  }
++  OperateTray(
++      devicePath,
++      [bEject](IDiscDriveHandler& handler, const std::string& path)
++      {
++        if (bEject)
++          handler.EjectDriveTray(path);
++        else
++          handler.CloseDriveTray(path);
++      },
++      bEject);
+ #endif
+ }
+ 
+ void CMediaManager::CloseTray(const std::string& devicePath)
+ {
+ #ifdef HAS_OPTICAL_DRIVE
+-  if (m_platformDiscDriveHander)
+-  {
+-#ifdef HAVE_LIBBLURAY
+-    m_hasBlurayPlaylist = HasBlurayPlaylist::UNKNOWN;
+-#endif
+-    const std::string trayDevicePath{TranslateDevicePath(devicePath)};
+-    m_platformDiscDriveHander->CloseDriveTray(trayDevicePath);
+-    ResetDriveCaches(trayDevicePath);
+-  }
++  OperateTray(
++      devicePath, [](IDiscDriveHandler& handler, const std::string& path)
++      { handler.CloseDriveTray(path); }, false);
+ #endif
+ }
+ 
+ void CMediaManager::ToggleTray(const std::string& devicePath)
+ {
+ #ifdef HAS_OPTICAL_DRIVE
+-  if (m_platformDiscDriveHander)
+-  {
+-#ifdef HAVE_LIBBLURAY
+-    m_hasBlurayPlaylist = HasBlurayPlaylist::UNKNOWN;
+-#endif
+-    const std::string trayDevicePath{TranslateDevicePath(devicePath)};
+-    ReleaseDisc(trayDevicePath);
+-    m_platformDiscDriveHander->ToggleDriveTray(trayDevicePath);
+-    ResetDriveCaches(trayDevicePath);
+-  }
++  OperateTray(
++      devicePath, [](IDiscDriveHandler& handler, const std::string& path)
++      { handler.ToggleDriveTray(path); }, true);
+ #endif
+ }
+ 
+@@ -1282,34 +1264,82 @@ std::set<std::string> CMediaManager::GetRemovableDrivePaths() const
+ #endif
+ 
+ #ifdef HAS_OPTICAL_DRIVE
+-void CMediaManager::ReleaseDisc(const std::string& translatedDevicePath)
++void CMediaManager::OperateTray(
++    const std::string& devicePath,
++    const std::function<void(IDiscDriveHandler&, const std::string&)>& operation,
++    bool mayOpen)
+ {
++  if (!m_platformDiscDriveHander)
++    return;
++
+   // The player has to let go of the disc before it can be unmounted, and would otherwise go on
+   // reading from a drive with nothing in it. Stopping it is the application thread's to do.
+-  if (CServiceBroker::GetAppMessenger()->IsProcessThread() &&
+-      IsPlayingFromDrive(translatedDevicePath))
++  if (mayOpen && !CServiceBroker::GetAppMessenger()->IsProcessThread())
+   {
+-    CLog::LogF(LOGINFO, "Stopping playback of {} before the tray of {} opens",
+-               CURL::GetRedacted(g_application.CurrentUnstackedItem().GetPath()),
+-               translatedDevicePath);
+-    g_application.StopPlaying();
++    RunOnAppThread([this, devicePath, operation]() { OperateTray(devicePath, operation, true); });
++    return;
+   }
+ 
+-#if !defined(TARGET_WINDOWS) && !defined(TARGET_DARWIN)
+-  // On macOS the storage provider's Eject() ejects the disc as well as unmounting it
+-  for (const auto& mountPoint : GetDiscMountPoints(translatedDevicePath))
++  // Working a tray asks the drive what state it is in and then tells it to move. Both wait on
++  // the hardware, and a drive that is loading media does not answer for tens of seconds.
++  const std::string trayDevicePath{TranslateDevicePath(devicePath)};
++  const std::shared_ptr<IDiscDriveHandler> handler{m_platformDiscDriveHander};
++
++  // One at a time per drive. A second request while the tray is moving would see the state
++  // it was in before the first, and move it the same way instead of back
+   {
+-    CLog::LogF(LOGINFO, "Unmounting {} before the tray of {} opens", mountPoint,
+-               translatedDevicePath);
+-    bool unmounted{false};
++    std::unique_lock lock(m_muAutoSource);
++    if (!m_trayBusy.insert(trayDevicePath).second)
+     {
+-      std::unique_lock lock(m_CritSecStorageProvider);
+-      unmounted = m_platformStorage && m_platformStorage->Eject(mountPoint);
++      CLog::LogF(LOGDEBUG, "Tray of {} is already moving, ignoring the request", trayDevicePath);
++      return;
+     }
+-    if (!unmounted)
+-      CLog::LogF(LOGWARNING, "Could not unmount {}", mountPoint);
+   }
++
++  if (mayOpen && IsPlayingFromDrive(trayDevicePath))
++  {
++    CLog::LogF(LOGINFO, "Stopping playback of {} before the tray of {} opens",
++               CURL::GetRedacted(g_application.CurrentUnstackedItem().GetPath()), trayDevicePath);
++    g_application.StopPlaying();
++  }
++
++  CServiceBroker::GetJobManager()->Submit(
++      [this, handler, trayDevicePath, operation, mayOpen]()
++      {
++        if (mayOpen)
++        {
++#if !defined(TARGET_WINDOWS) && !defined(TARGET_DARWIN)
++          // On macOS the storage provider's Eject() ejects the disc as well as unmounting it
++          for (const auto& mountPoint : GetDiscMountPoints(trayDevicePath))
++          {
++            CLog::LogF(LOGINFO, "Unmounting {} before the tray of {} opens", mountPoint,
++                       trayDevicePath);
++            bool unmounted{false};
++            {
++              std::unique_lock lock(m_CritSecStorageProvider);
++              unmounted = m_platformStorage && m_platformStorage->Eject(mountPoint);
++            }
++            if (!unmounted)
++              CLog::LogF(LOGWARNING, "Could not unmount {}", mountPoint);
++          }
+ #endif
++        }
++
++        operation(*handler, trayDevicePath);
++        // Bumped on the application thread, so it cannot land between a job's generation check
++        // and the work that check guards
++        RunOnAppThread(
++            [this, trayDevicePath]()
++            {
++              BumpDiscGeneration(trayDevicePath);
++              ResetBlurayPlaylistStatus();
++            });
++        ResetDriveCaches(trayDevicePath);
++
++        std::unique_lock lock(m_muAutoSource);
++        m_trayBusy.erase(trayDevicePath);
++      },
++      CJob::PRIORITY_HIGH);
+ }
+ 
+ bool CMediaManager::IsPlayingFromDrive(const std::string& translatedDevicePath)
+diff --git a/xbmc/storage/MediaManager.h b/xbmc/storage/MediaManager.h
+index 42137352c855e5aaa3a873afc812f61e28575780..bd03235332a4c9d52e68a33c51746df40017ced4 100644
+--- a/xbmc/storage/MediaManager.h
++++ b/xbmc/storage/MediaManager.h
+@@ -235,10 +235,17 @@ private:
+   bool IsOpticalDrivePresent();
+ 
+ #ifdef HAS_OPTICAL_DRIVE
+-  /*! \brief Stop playback from the disc in a drive and unmount it, before the tray opens
+-   * \param translatedDevicePath The optical drive path, as TranslateDevicePath() returns it
++  /*! \brief Work a drive's tray as a job
++   * Both deciding what to do and doing it wait on the drive, so neither can happen on the
++   * application thread. \sa EjectTray \sa CloseTray \sa ToggleTray
++   * \param devicePath Path of the drive, empty for the first available optical drive
++   * \param operation What to ask the handler to do
++   * \param mayOpen Whether the tray may open, so the player has to let go of the disc and the disc
++   * has to be unmounted first
+    */
+-  void ReleaseDisc(const std::string& translatedDevicePath);
++  void OperateTray(const std::string& devicePath,
++                   const std::function<void(IDiscDriveHandler&, const std::string&)>& operation,
++                   bool mayOpen);
+ 
+   /*! \brief Whether the player is playing something from the disc in a drive
+    * Only for the application thread, which owns the current item.
+@@ -283,6 +290,8 @@ private:
+   uint64_t DiscGenerationLocked(const std::string& translatedDevicePath) const;
+ 
+   std::map<std::string, uint64_t> m_discGeneration;
++  /*! Drives whose tray a job is working, guarded by m_muAutoSource */
++  std::set<std::string> m_trayBusy;
+ #endif
+ 
+   struct DiscInfoCacheEntry
