@@ -12,7 +12,8 @@
 # adjustment of a display, its greys, a .clf and the curve of the mapping (stage hand), a 3D picture drawn a view at a time (stage
 # stereo3d) and the refreshes that show it again, which draw each view once a picture (stage stereo3drepeat), an
 # 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
-# again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
+# again with the GUI over it, which takes what its frame before made of it (stage reuse), HDR over the tunnel packed as
+# it is drawn (stage tunnelpack), the trim block taken for a
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), the response of Dolby Vision mapped to SDR to the
@@ -56,7 +57,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes plainchroma tonelight raster1080"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes plainchroma tonelight raster1080"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -2804,6 +2805,42 @@ stage_reuse() {
     else rg_item reuse-tunnel-mutant FAILED "the mutant no longer applies or does not build"; fi
     rg_rm "$RG_W/mut/reuse-tunnel" "$O/hs-m"
   else rg_item reuse-tunnel FAILED "the edit or the build: $(tail -n 2 "$O/hs-edit.log" | tr '\n' ' ')"; fi
+  rg_rm "$O"
+}
+
+# HDR over the tunnel packed as it is drawn (hdrsdr-tunnel-pack.py, dvbridge_render_plain_packed()): the PQ and the HLG
+# chart, whole, with bars, a part of it and with the edges of its chroma cleaned, in both orders of the rows, the same
+# bytes as drawn into the picture of floats and then packed; how many draws each way takes, and its time on this
+# renderer. Four mutants.
+stage_tunnelpack() {
+  local K L F O v t name rc n=0 ok=0 detail=""
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/tunnelpack; rg_fresh "$O"
+  cp "$TS/hdrsdr_test.c" "$O/tp.c"
+  if ! rg_edit "$O/tp.c" "$TS/hdrsdr-tunnel-pack.py" > "$O/edit.log" 2>&1 || ! rg_bridge "$K" "$L" "$F" "$O/tp.c" "$O/tp"; then
+    rg_item tunnelpack FAILED "the edit or the build: $(tail -n 2 "$O/edit.log" | tr '\n' ' ')"; return 1
+  fi
+  for t in pq:4000:0.005:4000:400 hlg:0:0:0:0; do
+    v=${t%%:*}; t=${t#*:}
+    # shellcheck disable=SC2086
+    rg_log "$RG_W/logs/tunnelpack-$v.log" gpu TUNNEL_PACK=9 nice -n 19 timeout 2400 "$O/tp" "$IN/chart-$v.yuv" 1 $v ${t//:/ } none "$O/$v-"
+    n=$(grep -a -c '^tunnel pack: .*: 0 of [0-9]* bytes differ' "$RG_W/logs/tunnelpack-$v.log")
+    [ "$(rg_exit "$RG_W/logs/tunnelpack-$v.log")" = 0 ] && [ "$n" = 8 ] && rc=PASSED || rc=FAILED
+    rg_item tunnelpack-$v $rc "$n of 8 pictures the same bytes; $(grep -a '^tunnel pack: \(in two\|at once\)' "$RG_W/logs/tunnelpack-$v.log" | sed 's/^tunnel pack: //; s/ pictures,//' | tr '\n' ';')"
+  done
+  n=0
+  for name in rows bars column left; do
+    n=$((n + 1))
+    if mutant "tunnelpack-$name" "$TS/mut-tunnelpack-$name.py" dvbridge_render.c && rg_bridge "$RG_W/mut/tunnelpack-$name" "$L" "$F" "$O/tp.c" "$O/tp-$name"; then
+      rg_log "$O/mut-$name.log" gpu TUNNEL_PACK=0 nice -n 19 timeout 2400 "$O/tp-$name" "$IN/chart-pq.yuv" 1 pq 4000 0.005 4000 400 none "$O/m-"
+      if [ "$(rg_exit "$O/mut-$name.log")" = 1 ] && grep -a -q '^FAIL:' "$O/mut-$name.log"; then ok=$((ok + 1)); detail="$detail $name: $(grep -a -c '^FAIL:' "$O/mut-$name.log") checks fail;"
+      else detail="$detail $name: NOT CAUGHT;"; fi
+      rg_rm "$O/tp-$name"
+    else detail="$detail $name: no longer applies or does not build;"; fi
+    rg_rm "$RG_W/mut/tunnelpack-$name"
+  done
+  rg_item tunnelpack-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants caught:$detail"
   rg_rm "$O"
 }
 

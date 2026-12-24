@@ -628,8 +628,8 @@ for code, signature in (
     print(f'  Check({truth(safe(method(code, signature)))}, "{name} leaves output packets alone");')
 prepare = method(bridge, 'bool CDVBridgeGLES::PrepareTunnel(')
 bound = prepare.find('dvbridge_render_set_picture(m_renderer, tunnelSerial);')
-drawn = prepare.find('dvbridge_render_plain(')
-named = ('PrepareTunnel(layer, plain, view, serial)' in start and 0 <= bound < drawn)
+drawn = prepare.find('m_direct || dvbridge_render_plain(')
+named = ('PrepareTunnel(layer, plain, view, serial, atOnce)' in start and 0 <= bound < drawn)
 print(f'  Check({truth(named)}, "the identity reaches the renderer before drawing");')
 early = 'm_hdr10Tunnel ? m_buffers[index].doviSerial : 0' in gles
 late = 'DVBridgeFrameShown(false, m_dvFramePts, m_tunnelSerial)' in ctx

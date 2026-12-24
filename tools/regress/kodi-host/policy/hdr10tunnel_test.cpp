@@ -18,9 +18,11 @@
  * line says PASSED or FAILED.
  */
 #include "windowing/gbm/HDR10Tunnel.h"
+#include "windowing/gbm/HDR10TunnelGuard.h"
 
 #include <cstdio>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 
@@ -383,10 +385,57 @@ static void Tree()
   }
 }
 
+// (3.0) Which pictures are packed as they are drawn (HDR10TunnelGuard.h, CHdr10TunnelAtOnce), after the guard has
+// counted its frames
+void AtOnce()
+{
+  namespace T = KODI::WINDOWING::GBM::HDR10_TUNNEL;
+  const auto run = [](std::initializer_list<unsigned> serials, bool alone = true, bool keepsUp = true)
+  {
+    T::CHdr10TunnelAtOnce choice;
+    std::string taken;
+    for (const unsigned serial : serials)
+      taken += choice.Takes(serial, alone, keepsUp) ? '1' : '0';
+    return taken;
+  };
+  Check(run({1, 2, 3, 4, 5}) == "01111", "at once: a picture a refresh, from the second on");
+  Check(run({1, 1, 2, 2, 2, 3, 3, 4, 4, 4}) == "0000000000", "at once: never at 24 a second in 60 Hz");
+  Check(run({1, 2, 3, 3, 3, 3, 4, 5}) == "01100001",
+        "at once: not a picture shown again (a pause), nor the one after it");
+  Check(run({1, 2, 3}, false) == "000", "at once: not with something over the picture");
+  Check(run({1, 2, 3}, true, false) == "000", "at once: not before the guard has counted its frames");
+  Check(run({0, 0, 5, 0, 6, 7}) == "000001", "at once: not a picture that has no number, nor the one after it");
+
+  T::CHdr10TunnelGuard guard;
+  bool early = false;
+  for (unsigned i = 0; i + 1 < T::CHdr10TunnelGuard::WARMUP + T::CHdr10TunnelGuard::WINDOW; ++i)
+  {
+    guard.Frame(8.0, 16.7);
+    early = early || guard.KeepsUp();
+  }
+  guard.Frame(8.0, 16.7);
+  Check(!early && guard.KeepsUp(), "the guard: they keep up once a whole window of them was counted");
+  for (unsigned i = 0; i < T::CHdr10TunnelGuard::TRIP; ++i)
+    guard.Frame(16.0, 16.7);
+  Check(guard.Tripped() && !guard.KeepsUp(), "the guard: and no longer once they do not");
+
+  const std::string ctx = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
+  const std::string bridge = Read("xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp");
+  Check(ctx.find("m_hdr10TunnelAtOnce.Takes(serial, PictureAlone(FrameCaptured()), m_hdr10TunnelGuard.KeepsUp());") !=
+                std::string::npos &&
+            ctx.find("m_dvBridge->PrepareTunnel(layer, plain, view, serial, atOnce);") != std::string::npos,
+        "RenderHdr10Tunnel(): asked for the picture, what is over it and the guard");
+  Check(bridge.find("if ((atOnce || !m_tunnelDrawn) && m_tunnelAtOnceFailed < 3 && m_scanout &&\n"
+                    "      dvbridge_render_plain_packs(m_renderer, view))") != std::string::npos &&
+            bridge.find("m_direct = packed && atOnce;") != std::string::npos,
+        "PrepareTunnel(): the first picture both ways, and the other way after three failures");
+}
+
 int main()
 {
   Exhaustive();
   Named();
+  AtOnce();
   Tree();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
   std::printf("HDR10TUNNEL-TEST %s\n", g_failures ? "FAILED" : "PASSED");

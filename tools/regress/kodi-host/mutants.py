@@ -6751,6 +6751,14 @@ MUTANTS = [
     m('tunnel-all-not-fed', G + 'WinSystemGbmGLESContext.cpp',
       [('  in.everyMode = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESHDR10TUNNELALL, false);\n', '')],
       {'hdr10tunnel': 1}),
+    # (3.0) ... and which of its pictures are packed as they are drawn (HDR10TunnelGuard.h, CHdr10TunnelAtOnce): one
+    # with something over it, one shown for more refreshes, one before the guard has counted its frames
+    m('tunnel-at-once-under-the-gui', G + 'HDR10TunnelGuard.h',
+      [('    return serial && one && alone && keepsUp;', '    return serial && one && keepsUp;')], {'hdr10tunnel': 1}),
+    m('tunnel-at-once-shown-again', G + 'HDR10TunnelGuard.h',
+      [('      m_once = false;\n      return false;', '      return false;')], {'hdr10tunnel': 2}),
+    m('tunnel-at-once-not-judged', G + 'HDR10TunnelGuard.h',
+      [('return m_count == WINDOW && !m_tripped;', 'return !m_tripped;')], {'hdr10tunnel': 1}),
     m('tunnel-all-not-reset', 'xbmc/settings/DisplaySettings.cpp',
       [('    "videoscreen.hadeshdr10tunnelall",\n', '')], {'hdr10tunnel': 1}),
     # ---- (2.0) the HDR metadata of a PQ screenshot in its PNG (capture/pngmeta_test.cpp with FFmpeg's encoder:
