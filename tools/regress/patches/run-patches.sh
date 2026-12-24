@@ -84,7 +84,16 @@ stage_settings() {
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item settings-spanish "$(rg_say "$v")" "$(rg_rest "$v")"
   L=$RG_W/logs/settings-spanish.without-9971.log
-  patch -R -d "$T/with" -p1 --fuzz=0 -s --no-backup-if-mismatch < "$(ls "$T/tree/$P/patches/"LibreELEC-settings-9971-*.patch)"
+  # (its texts out, one by one: the patches after it write beside them)
+  $RG_PY - "$T/with" "$T/tree/$P/patches/"LibreELEC-settings-9971-*.patch <<'PY'
+import re, sys
+from pathlib import Path
+ids = set(re.findall(r'^\+msgctxt "(#\d+)"$', Path(sys.argv[2]).read_text(encoding='utf-8'), re.M))
+for lang in 'es_es', 'es_ar', 'es_mx':
+    f = Path(sys.argv[1]) / f'resources/language/resource.language.{lang}/strings.po'
+    pieces = f.read_text(encoding='utf-8').split('\n\n')
+    f.write_text('\n\n'.join(p for p in pieces if not re.match(r'\n*msgctxt "(#\d+)"', p) or re.match(r'\n*msgctxt "(#\d+)"', p)[1] not in ids), encoding='utf-8')
+PY
   rg_log "$L" $RG_PY "$HERE/settings_spanish_test.py" "$T/with"
   v=$(rg_fails "$L" 3 '^FAIL: es_')
   rg_item settings-spanish.without-9971 "$(rg_say "$v")" "$(rg_rest "$v")"
