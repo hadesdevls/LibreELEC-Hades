@@ -116,6 +116,7 @@ namespace Hades.Installer
         readonly PillButton close = new PillButton();
         readonly PillButton doneRestart = new PillButton();
         readonly WorkList stages = new WorkList();       // the whole page while a disk is worked on
+        readonly PillButton stopOver = new PillButton(); // ... with the button that ends the overwriting before its time
         readonly ToolTip tips = new ToolTip();
         // The panel of "done" is on show. Then what is behind it is not made again, neither for a device that comes or goes
         // nor for a display of another scale: UpdateState would put back what the panel hides, and the keyboard would reach
@@ -246,6 +247,14 @@ namespace Hades.Installer
             doneHero.Controls.Add(close);
             donePanel.Controls.Add(doneHero);
 
+            stopOver.OnBlack = stopOver.Outline = true;
+            stopOver.Visible = false;
+            stopOver.Click += delegate
+            {
+                if (overwriting != null) overwriting.Stop();
+                stopOver.Visible = false;
+            };
+            stages.Controls.Add(stopOver);
             Controls.AddRange(new Control[] { installPage, optionsPage, hero, stages, donePanel, rail });
             // the bar is the last stop of the Tab key: the keyboard starts at what is asked
             rail.TabIndex = Controls.Count;

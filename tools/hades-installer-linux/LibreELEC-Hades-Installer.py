@@ -21,7 +21,7 @@ LibreELEC Hades on a drive with the update file of a release (.tar), keeping its
   sudo python3 LibreELEC-Hades-Installer.py copy-settings [--to DEVICE] [--folder FOLDER] [--without-password]
   sudo python3 LibreELEC-Hades-Installer.py repair [IMAGE] [--to DEVICE] [--diagnostics]
   sudo python3 LibreELEC-Hades-Installer.py move   [--from DEVICE] [--to DEVICE]
-  sudo python3 LibreELEC-Hades-Installer.py remove [--to DEVICE]
+  sudo python3 LibreELEC-Hades-Installer.py remove [--to DEVICE] [--overwrite]
        python3 LibreELEC-Hades-Installer.py --selftest FOLDER
        python3 LibreELEC-Hades-Installer.py --drive-secret DISK.img --efivars FOLDER   (tests: see command_drive_secret)
        python3 LibreELEC-Hades-Installer.py write [IMAGE] --to-file DISK.img [--efivars FOLDER] [--secure-boot]
@@ -35,7 +35,8 @@ write there): what it was asked, the file and the drive, and how it ended.
 
 Only Python 3.8 or newer and its standard library; the programs mount, umount and (for an update) the file systems
 ext4, vfat and squashfs of the kernel; and, for --secure-boot of write, the program openssl of the system, which makes
-the key, and for the password of copy-settings (without it, they say so and nothing is written; everything else works). Nothing runs in the
+the key, and for the password of copy-settings (without it, they say so and nothing is written; everything else works).
+While a drive is written, systemd-inhibit, where the system has it, keeps the PC from going to sleep. Nothing runs in the
 background and nothing is installed: the program does what it is asked, says it, and ends. It goes to the network
 only for "download" (or its page in the window), and only to the release page of LibreELEC Hades on GitHub (over HTTPS, following redirects only
 to GitHub's hosts of the files of a release; through the HTTPS proxy that the environment names, https_proxy, when it
@@ -130,7 +131,8 @@ And what puts a drive of LibreELEC Hades right, or takes it off, once the drive 
     drive, which is of it alone; the partition table is written last;
   - remove: LibreELEC Hades is taken off a drive. A USB drive that is only of Hades is left with one empty exFAT volume;
     from a disk inside the PC only its two partitions go, by both copies of the partition table, and nothing else on it is
-    written. What the firmware keeps of the drive for Secure Boot goes too, as with forget.
+    written. What the firmware keeps of the drive for Secure Boot goes too, as with forget. With --overwrite (which is asked
+    too) all that it held is written over first, and read back in part.
 '''
 
 import array
@@ -437,10 +439,11 @@ def plain(word):
     return ' '.join(text.split())
 
 
-def ask_word(text, words):
-    '''Whether the person types one of words (case and accents do not matter) after text.'''
+def ask_word(text, words, also=None):
+    '''Whether the person types one of words (case and accents do not matter) after text. also: (a name, what it means) of
+    something else that the window offers with that question, with a switch that is off (FRONT.ticked).'''
     if FRONT:
-        answer = plain(FRONT.ask(text, [plain(w) for w in words]))
+        answer = plain(FRONT.ask(text, [plain(w) for w in words], also=also))
     else:
         say(text)
         answer = plain(ask('> '))
@@ -2756,21 +2759,22 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=(), 
 class Progress:
     def __init__(self):
         self.last, self.tty = 0, sys.stdout.isatty()
-        self.stage = None
+        self.stage, self.wide = None, 60
 
-    def __call__(self, stage, done, total):
-        '''stage: what is being done, with its markers for the percentage, what is done and the whole ({0}, {1}, {2}), in
-        the language of the person (T).'''
+    def __call__(self, stage, done, total, *more):
+        '''stage: what is being done, with its markers for the percentage, what is done and the whole ({0}, {1}, {2}), and
+        then those of more, in the language of the person (T).'''
         if FRONT:
-            FRONT.progress(stage, done, total)
+            FRONT.progress(stage, done, total, *more)
             return
         now = time.monotonic()
         if stage != self.stage or done >= total or now - self.last >= (1 if self.tty else 15):
             self.last = now
             pct = 100 * done // total if total else 100
-            line = fill(stage, pct, human(done), human(total))
+            line = fill(stage, pct, human(done), human(total), *more)
             if self.tty:
-                sys.stdout.write('\r' + line.ljust(60) + ('\n' if done >= total else ''))
+                self.wide = max(self.wide, len(line))  # (a shorter line leaves nothing of the one before)
+                sys.stdout.write('\r' + line.ljust(self.wide) + ('\n' if done >= total else ''))
                 sys.stdout.flush()
             else:
                 say(line)
@@ -3070,7 +3074,8 @@ def command_write(args):
             (f'; Secure Boot with the key {job.key.short()}' if job else '') +
             (f'; {films.bytes} bytes for films from {films.at}, partition {films.partition}' if films else ''))
         try:
-            written, back, n = write_image(image, fd, d.size, Progress(), patches=patches, extra=extra)
+            with awake():
+                written, back, n = write_image(image, fd, d.size, Progress(), patches=patches, extra=extra)
         except (KeyboardInterrupt, Cancelled):
             raise Stop(T('Stopped. The drive is left without a valid system: write it again.'))
         except OSError as e:
@@ -3134,6 +3139,25 @@ def open_alone(path, opener=os.open):
         sealed = hades_sealed()
         log(f'write: {path} not opened for writing alone: {e}' + ('; this LibreELEC Hades is sealed' if sealed else ''))
         raise Stop(open_problem(path, e.errno, sealed))
+
+
+@contextlib.contextmanager
+def awake():
+    '''While a drive is written, this PC does not go to sleep by itself, where its systemd can be told so. (What is run ends
+    with this program, also when it is killed: the pipe that it reads is closed then.)'''
+    program, p = shutil.which('systemd-inhibit', path='/usr/bin:/bin'), None
+    if program and os.geteuid() == 0:
+        try:
+            p = subprocess.Popen([program, '--what=sleep:idle', '--who=LibreELEC Hades', '--why=A drive is being written', 'cat'],
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            log(f'systemd-inhibit: {e}')
+    try:
+        yield
+    finally:
+        if p:
+            p.stdin.close()
+            p.wait()
 
 
 def write_failed(e):
@@ -10155,7 +10179,8 @@ def command_move(args):
                 f'({d.size} bytes, {d.model or "no model"}, serial {d.serial or "none"}, {d.transport or "no transport"}): {plan.summary()}')
             say(T('Copying. Do not unplug the drives until this says it is done.'))
             try:
-                sent = write_move(plan, to, Progress())
+                with awake():
+                    sent = write_move(plan, to, Progress())
             except (KeyboardInterrupt, Cancelled):
                 raise Stop(sentences(T('Stopped.'), T('The other disk is left empty.'), T('The drive that you move from stays as it was.')))
             except OSError as e:
@@ -10191,9 +10216,9 @@ def move_known(fd, plan, efi):
     return True
 
 
-# (neither taking LibreELEC Hades off a drive nor a quick format writes over what the drive had: it can still be read)
+# (neither taking LibreELEC Hades off a drive nor a quick format writes over what the drive had, but where that is asked for)
 def given_away():
-    return T('Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.')
+    return T('Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.')
 
 
 def move_done(plan, known):
@@ -10372,8 +10397,158 @@ def clear_pending(efi):
         log(f'remove: the request that was waiting: {"still there" if mok_pending(efi) else "deleted"}')
 
 
+# the start of the storage, by which this program knows that a drive has LibreELEC Hades: it is written over after the rest
+OVERWRITE_LAST = 32 * MIB
+
+
+class Overwrite:
+    '''Writes over what LibreELEC Hades held as it is taken off a drive, as the installer for Windows does it (Overwrite.cs):
+    one pass of bytes at random, which a drive has to keep whole (zeros, some only note down), and a sample of them read back.
+    What a drive keeps where nobody can write (the spare cells of an SSD or of a memory stick) is out of reach, and the
+    question says so.'''
+    STEPS, STEP, SAMPLES = 512, 40, 64  # (where in the noise a piece starts: no two of 512 in a row have a block of 4096 bytes in common)
+
+    def __init__(self, total, progress=None, clock=time.monotonic):
+        self.noise = memoryview(os.urandom(CHUNK + self.STEPS * self.STEP))
+        self.done, self.total, self.progress, self.clock = 0, total, progress, clock
+        self.stopped = self.failed = False  # (something was left as it was; the drive did not take all of it)
+        self.asked = threading.Event()      # (the person wants it to end)
+        self.marks = []                     # (the time and what was done, once a second, for the last minute: a drive gets slower)
+
+    def piece(self, at, n):
+        start = at // CHUNK % self.STEPS * self.STEP
+        return self.noise[start:start + n]
+
+    @staticmethod
+    def pieces(at, n):
+        return [(at + k, min(CHUNK, n - k)) for k in range(0, n, CHUNK)]
+
+    def over(self, fd, at, n, always=False):
+        '''Writes over n bytes from at of what is open at fd, out to the drive. always: also when it was asked to end.'''
+        waits = 0
+        for to, k in self.pieces(at, n):
+            if self.asked.is_set() and not always:
+                self.stopped = True
+                break
+            _pwrite_all(fd, self.piece(to, k), to)
+            self.done += k
+            waits += k
+            if waits >= 64 * MIB:  # (what is said to be written is on the drive, and does not fill the memory of the PC)
+                os.fdatasync(fd)
+                waits = 0
+            self.tell()
+        os.fsync(fd)
+
+    def left(self):
+        '''About how many minutes are left; 0 where it is not known yet, or less than one.'''
+        now = self.clock()
+        if not self.marks or now - self.marks[-1][0] >= 1:
+            self.marks.append((now, self.done))
+            while len(self.marks) > 2 and now - self.marks[0][0] > 60:
+                del self.marks[0]
+        since, before = self.marks[0]
+        return math.ceil((self.total - self.done) * (now - since) / (self.done - before) / 60) if now - since >= 4 and self.done > before else 0
+
+    def tell(self):
+        minutes = self.left()
+        if not self.progress:
+            return
+        if minutes < 1:
+            self.progress(T('Overwriting: {0}% ({1} / {2})'), self.done, self.total)
+        elif minutes < 60:
+            # Translators: {3} is how many minutes are left
+            self.progress(T('Overwriting: {0}% ({1} / {2}). About {3} min left.'), self.done, self.total, minutes)
+        else:
+            # Translators: {3} and {4} are the hours and the minutes that are left
+            self.progress(T('Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.'), self.done, self.total, minutes // 60, minutes % 60)
+
+    def holds(self, fd, at, n):
+        '''Whether the drive gives back what was written there: its first piece, its last one, and others evenly between them.'''
+        if self.stopped:
+            return True
+        from_the_drive(fd)
+        pieces = self.pieces(at, n)
+        for i in sorted({(len(pieces) - 1) * k // (self.SAMPLES - 1) for k in range(self.SAMPLES)} if pieces else ()):
+            if os.pread(fd, pieces[i][1], pieces[i][0]) != self.piece(*pieces[i]):
+                log(f'remove: byte {pieces[i][0]} and what follows are not what was written')
+                return False
+        return True
+
+    @contextlib.contextmanager
+    def lasts(self):
+        '''While it does, Ctrl+C in a terminal, or the button of the window, ends the overwriting and nothing else.'''
+        before = None if FRONT else signal.signal(signal.SIGINT, lambda *_: self.asked.set())
+        if FRONT:
+            FRONT.soft = self.asked
+            FRONT.tell(can_stop=True)
+        else:
+            say(T('Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.'))
+        try:
+            with awake():
+                yield
+        finally:
+            if FRONT:
+                FRONT.soft = None
+                FRONT.tell(can_stop=False)
+            else:
+                signal.signal(signal.SIGINT, before)
+
+    def storage(self, fd, at, n):
+        '''The storage (n bytes from at), all but its start, while LibreELEC Hades is still on the drive.'''
+        first = min(OVERWRITE_LAST, n)
+        try:
+            self.over(fd, at + first, n - first)
+            good = self.holds(fd, at + first, n - first)
+        except OSError as e:
+            log(f'remove: overwriting: {e}')
+            good = False
+        if not good:
+            raise Stop(T('Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: '
+                         'you can remove it without overwriting. If what it held matters, do not give the drive away.'))
+
+    def rest(self, storage, at, n, others):
+        '''Once the partitions are out of the table: the start of the storage (open at the fd storage, n bytes from at), and others
+        [(fd, first byte, how many)].'''
+        first = min(OVERWRITE_LAST, n)
+        try:
+            self.over(storage, at, first, always=True)
+            for fd, start, count in others:
+                self.over(fd, start, count)
+            self.failed = not all(self.holds(*x) for x in [(storage, at, first)] + others)
+        except OSError as e:
+            log(f'remove: overwriting: {e}')
+            self.failed = True
+        log(f'remove: overwritten {self.done} of {self.total}' + (', stopped' if self.stopped else ', FAILED' if self.failed else ''))
+
+    def whole(self, fd, size, at, n, new_table):
+        '''A drive of that size that has LibreELEC Hades alone, its storage n bytes from at: all of it but its first and last MiB, which have
+        the partition tables. new_table() writes over those: once the storage went, and before the rest, so that a drive whose work is cut
+        short is one that Hades can be taken off again or one that the system asks to format, not one without a partition table.'''
+        end = (size - HEAD) // SECTOR * SECTOR
+        self.total = max(end, at + n) - HEAD
+        self.storage(fd, at, n)
+        new_table()
+        self.rest(fd, at, n, [(fd, start, count) for start, count in ((HEAD, at - HEAD), (at + n, end - at - n)) if count > 0])
+
+    def result(self):
+        '''What came of it.'''
+        if self.failed:
+            return T('Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.')
+        if self.stopped:
+            return F('You stopped the overwriting at {0} of {1}: what was left could still be recovered.', human(self.done), human(self.total))
+        return F('Everything it held was overwritten ({0}).', human(self.total))
+
+
+def overwrite_offered():
+    '''What is offered as LibreELEC Hades is taken off a drive: its name, and what it means.'''
+    return (T('Overwrite everything it held too'), sentences(
+        T('If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.'),
+        T('It takes as long as filling the drive, from minutes to hours.'),
+        T('An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.')))
+
+
 def command_remove(args):
-    '''remove [--to DEVICE]: LibreELEC Hades off a drive.'''
+    '''remove [--to DEVICE] [--overwrite]: LibreELEC Hades off a drive.'''
     need_root()
     keep = (os.path.abspath(__file__),)
     disks = list_disks(keep)
@@ -10404,38 +10579,59 @@ def command_remove(args):
                   '' if r.whole else T('What else is on that disk stays as it is.'), T('No other disk of this PC is touched.')))
     log(f'remove: {d.path} ({d.size} bytes, {d.model or "no model"}, serial {d.serial or "none"}): '
         + ('the whole disk' if r.whole else f'partitions {[p.number for p in gone]}'))
+    also = overwrite_offered()
+    overwrite = bool(args.get('overwrite'))
+    if not FRONT and not overwrite and sys.stdin.isatty():  # (whoever gives the answers from a program knows the option)
+        say()
+        say(also[1])
+        overwrite = ask_yes(T('Overwrite everything it held too? (yes/no)'))
     # Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
     word = T('REMOVE')
-    if not ask_word(F('To continue, type {0}:', word), ('REMOVE', word)):
+    if not ask_word(F('To continue, type {0}:', word), ('REMOVE', word), also):
         raise Stop(T('Cancelled. Nothing was changed.'))
+    over = None
+    if overwrite or FRONT and FRONT.ticked:
+        over = Overwrite(sum(n for _, n in r.found), Progress())
+        log('remove: what it held is overwritten')
     efi = efi_of_this_pc()
-    left = remove_whole(d, r, keep) if r.whole else remove_two(d, r, gone, look)
+    with over.lasts() if over else contextlib.nullcontext():
+        left = remove_whole(d, r, keep, over) if r.whole else remove_two(d, r, gone, look, over)
     if r.partuuids and r.partuuids[1] and not drives_with_hades([d]):
         forget_storage(efi, r.partuuids[1])
     say()
     say(sentences(stopped(T('LibreELEC Hades is removed')), left))
+    if over:
+        say(over.result())
     clear_pending(efi)
     return 0
 
 
-def remove_whole(d, r, keep):
-    '''Erases the drive d, which has LibreELEC Hades alone; says what is left on it.'''
+def remove_whole(d, r, keep, over=None):
+    '''Erases the drive d, which has LibreELEC Hades alone; says what is left on it. over: Overwrite, or None.'''
     unmount_all(d)
     fd = open_confirmed(d, keep, removal_problem)
     try:
         read = fd_reader(fd)
         if Removal(read).key() != r.key():
             raise Stop(T('The disk has changed since you chose it. Nothing was written: choose it again.'))
-        say(T('Erasing the disk...'))
-        try:
-            _pwrite_all(fd, bytes(HEAD), 0)
-            _pwrite_all(fd, bytes(HEAD), (d.size - HEAD) // SECTOR * SECTOR)
-            plain = not inside(d) and HEAD * 16 <= d.size <= MBR_MOST
-            if plain:
-                _pwrite_all(fd, plain_table(d.size, os.urandom(4)), 0)
-            os.fsync(fd)
-        except OSError as e:
-            raise write_failed(e)
+
+        plain = not inside(d) and HEAD * 16 <= d.size <= MBR_MOST
+
+        def new_table():
+            say(T('Erasing the disk...'))
+            try:
+                _pwrite_all(fd, bytes(HEAD), 0)
+                _pwrite_all(fd, bytes(HEAD), (d.size - HEAD) // SECTOR * SECTOR)
+                if plain:
+                    _pwrite_all(fd, plain_table(d.size, os.urandom(4)), 0)
+                os.fsync(fd)
+            except OSError as e:
+                raise write_failed(e)
+
+        if over:
+            over.whole(fd, d.size, *r.found[1][:2], new_table)
+        else:
+            new_table()
     finally:
         os.close(fd)
     reread(d.path)
@@ -10444,8 +10640,9 @@ def remove_whole(d, r, keep):
     return T('The disk is empty: format it with the tools of this system before you use it for something else.')
 
 
-def remove_two(d, r, gone, look):
-    '''Takes the two partitions of LibreELEC Hades out of the disk d, which has others; says what is left.'''
+def remove_two(d, r, gone, look, over=None):
+    '''Takes the two partitions of LibreELEC Hades out of the disk d, which has others; says what is left. over: Overwrite, or
+    None: it writes through the two partitions, which the kernel keeps until the end, and so nowhere else of the disk.'''
     held = []
     try:
         for p in gone:
@@ -10457,6 +10654,9 @@ def remove_two(d, r, gone, look):
             storage_still(d, p, r.found, r.partuuids, __file__)(held[-1])
         if look().key() != r.key():
             raise Stop(T('The disk has changed since you chose it. Nothing was written: choose it again.'))
+        system, storage = (next(h for h, p in zip(held, gone) if p.start == x[0]) for x in r.found[:2])
+        if over:
+            over.storage(storage, 0, r.found[1][1])
         say(T('Deleting the Hades partitions...'))
         try:
             fd = os.open(d.path, os.O_RDWR | os.O_CLOEXEC)
@@ -10466,6 +10666,8 @@ def remove_two(d, r, gone, look):
             if not same_device(fd, d):
                 raise Stop(T('The disk has changed since you chose it. Nothing was written: choose it again.'))
             take_out(fd, r.table, [p.number for p in gone])
+            if over:
+                over.rest(storage, 0, r.found[1][1], [(system, 0, r.found[0][1])])
             for h in held:
                 os.close(h)
             held = []
@@ -10567,6 +10769,8 @@ class Front:
         # (disk: the one that is written, or the only one; origin: the one that a move reads)
         self.source, self.out, self.disks, self.stops = source, out, [x for x in (disk, origin) if x], stops
         self.answers, self.last, self.lock = queue.Queue(), 0, threading.Lock()
+        self.ticked = False  # (what the window offered with a question, as it was when that was answered)
+        self.soft = None     # (threading.Event: to stop is to set it, and what goes on ends by itself: Overwrite.lasts)
 
     def listen(self):
         '''The thread that reads what the window sends, to the end of it.'''
@@ -10576,15 +10780,18 @@ class Front:
             except ValueError:
                 continue
             if isinstance(said, dict) and isinstance(said.get('answer'), str):
-                self.answers.put(said['answer'])
+                self.answers.put((said['answer'], said.get('ticked') is True))
             elif said == {'stop': True}:
                 self.stop()
         self.answers.put(None)
-        self.stop()  # (nobody is there to read what it finds)
+        if not self.soft:
+            self.stop()  # (nobody is there to read what it finds)
 
     def stop(self):
         '''Once: another one, in the middle of what it does when it is stopped, would leave that half done.'''
-        if self.stops:
+        if self.soft:
+            self.soft.set()
+        elif self.stops:
             self.stops = False
             signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
 
@@ -10596,21 +10803,22 @@ class Front:
             except (OSError, ValueError):
                 pass
 
-    def ask(self, text, words=None, yes=False):
+    def ask(self, text, words=None, yes=False, also=None):
         '''What the person answers to text; '' where there is nobody. words: those that go on, any of them; yes: a question of
-        yes or no.'''
-        self.tell(ask=text, words=words, yes=yes)
+        yes or no; also: (ask_word).'''
+        self.tell(ask=text, words=words, yes=yes, **({'also': also} if also else {}))
         said = self.answers.get()
         if said is None:
             self.answers.put(None)
-        return said or ''
+        text, self.ticked = said or ('', False)
+        return text
 
-    def progress(self, stage, done, total):
+    def progress(self, stage, done, total, *more):
         now = time.monotonic()
         if done >= total or now - self.last >= 0.1:
             self.last = now
             part = done / total if total else 1
-            self.tell(part=round(part, 4), text=fill(stage, int(100 * part), human(done), human(total)))
+            self.tell(part=round(part, 4), text=fill(stage, int(100 * part), human(done), human(total), *more))
 
     def is_shown(self, d):
         '''Whether d is a drive that the window showed: everything that it said of it holds.'''
@@ -10722,8 +10930,8 @@ class Half:
         except (OSError, ValueError):
             pass
 
-    def answer(self, text):
-        self.send({'answer': text})
+    def answer(self, text, ticked=False):
+        self.send({'answer': text, **({'ticked': True} if ticked else {})})
 
     def stop(self):
         self.send({'stop': True})
@@ -13197,7 +13405,7 @@ class Window:
     def do(self, command, args, d=None):
         self.command, self.origin = command, self.page if self.page not in ('work', 'ask', 'end', 'cannot') else self.origin
         self.part, self.stage, self.lines, self.card, self.question, self.end = None, '', [], None, None, None
-        self.rows, self.releases, self.canceled, self.note = None, None, False, ''
+        self.rows, self.releases, self.canceled, self.note, self.can_stop = None, None, False, '', False
         if d:
             args['to'] = d.name
         self.asked = {k: v for k, v in args.items() if k != 'password'}
@@ -13221,6 +13429,10 @@ class Window:
             self.releases, self.release = said['releases'], 0
         elif 'file' in said:
             self.take_file(said['file'])
+        elif 'can_stop' in said:
+            self.can_stop = said['can_stop']
+            if self.page == 'work':
+                self.make()
         elif 'ask' in said:
             self.question = said
             self.show('releases' if self.releases else 'ask')
@@ -13247,9 +13459,10 @@ class Window:
                 self.look_at_drives()
 
     def answer(self, text):
+        also = (self.question.get('ticked'),) if self.question and self.question.get('ticked') else ()
         self.lines, self.question, self.releases = [], None, None
         self.show('work')
-        self.half.answer(text)
+        self.half.answer(text, *also)
 
     def cancel(self):
         if self.command == 'remove' and self.question['yes']:
@@ -14146,6 +14359,13 @@ class Window:
             self.said.tell(text)
             self.light()
 
+    def stop_part(self):
+        '''The overwriting ends, and the rest goes on.'''
+        self.can_stop = False
+        if self.half:
+            self.half.stop()
+        self.make()
+
     def page_work(self, body):
         '''The eclipse, around which a point of light goes as the work does.'''
         p = Panel(self, body, '#000000', 28, (0, 0), over=True)
@@ -14156,8 +14376,11 @@ class Window:
         if stops:
             self.main = self.button(feet, T('Stop'), lambda: self.half and self.half.stop(), 'quiet', HERO)
         else:
-            w = self.words(feet, T('Do not unplug the drive or turn the PC off while it lasts.') if self.command != 'boot-next' else '', 14,
-                           colour='faint', on=HERO)
+            if self.can_stop:
+                self.main = self.button(feet, T('Stop overwriting'), self.stop_part, 'quiet', HERO, side='bottom', pady=(self.px(12), 0))
+            w = self.words(feet, sentences(T('Do not unplug the drive or turn the PC off while it lasts.'),
+                                           T('If you stop the overwriting, Hades is removed all the same, but what is left could still be '
+                                             'recovered.') if self.can_stop else '') if self.command != 'boot-next' else '', 14, colour='faint', on=HERO)
             w.configure(justify='center', anchor='center')
         self.said = self.words(p.inside, self.stage, 17, on=HERO, side='bottom', padx=self.px(60), pady=(0, self.px(24)))
         self.said.configure(justify='center', anchor='center')
@@ -14224,7 +14447,7 @@ class Window:
         self.title(body, T('This image is not signed by LibreELEC Hades') if about_file else titles[self.command])
         feet = self.tk.Frame(body, bg=c['back'])
         feet.pack(side='bottom', fill='x', pady=(self.px(14), 0))
-        typed, words = self.tk.StringVar(self.root), q.get('words')
+        typed, words = self.tk.StringVar(self.root, q.get('typed', '')), q.get('words')
 
         def right():
             return q['yes'] or plain(typed.get()) in words
@@ -14246,12 +14469,15 @@ class Window:
             entry.bind('<Return>', lambda e: send())
             entry.bind('<FocusIn>', lambda e: field.paint(ring=c['focus'], width=self.px(2)))
             entry.bind('<FocusOut>', lambda e: field.paint())
-            typed.trace_add('write', lambda *_: act.enable(right()))
+            typed.trace_add('write', lambda *_: (q.update(typed=typed.get()), act.enable(right())))
             self.main = entry
         self.kept = [typed]
         # (in a window there are buttons for it)
         text = re.sub(r'\s*[(（][^()（）]*/[^()（）]*[)）]\s*$', '', q['ask']) if q['yes'] else q['ask']
         self.words(p.inside, text, 15, True, side='bottom', pady=(self.px(12), self.px(8)))
+        if q.get('also'):
+            q.setdefault('ticked', False)
+            self.switch(p.inside, *q['also'], 'ticked', q, on='surface2', side='bottom', pady=(self.px(12), self.px(4)))
         s = Scroll(self, p.inside, c['surface'])
         s.pack(fill='both', expand=True)
         for x in self.before if self.card else ():
@@ -18002,7 +18228,7 @@ def selftest(folder):
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
                  selftest_source, selftest_download, selftest_diag, selftest_ids, selftest_copies, selftest_log, selftest_language,
                  selftest_reasons, selftest_secure_boot, selftest_drive_secret, selftest_sb_write, selftest_inside,
-                 selftest_same_drive, selftest_inside_write, selftest_forget, selftest_boot_next, selftest_this_pc, selftest_check, selftest_diagnostics, selftest_repair, selftest_remove, selftest_half,
+                 selftest_same_drive, selftest_inside_write, selftest_forget, selftest_boot_next, selftest_this_pc, selftest_check, selftest_diagnostics, selftest_repair, selftest_remove, selftest_overwrite, selftest_half,
                  selftest_answers, selftest_settings_copy, selftest_films, selftest_move, selftest_menu, selftest_window):
         try:
             part(t)
@@ -18809,6 +19035,151 @@ def selftest_remove(t):
             drives_count(left) == 1 and drive_uuid(left, 0) == other and same and efi.get(DRIVES_NAME, HADES_GUID) is None)
 
 
+def selftest_overwrite(t):
+    '''What LibreELEC Hades held, written over as it is taken off a drive.'''
+    global FRONT
+    path, mib = os.path.join(t.fresh('overwrite'), 'drive.img'), 1 << 20
+    size, system, storage, last = 12 * mib, (mib, 2 * mib), (3 * mib, 8 * mib), 2 * mib
+    kept, was, front = {k: globals()[k] for k in ('CHUNK', 'OVERWRITE_LAST')}, os.urandom(size), FRONT
+
+    def drive(flags=os.O_RDWR):
+        with open(path, 'wb') as f:
+            f.write(was)
+        return os.open(path, flags)
+
+    def changed():
+        '''The stretches of the drive that are not as they were [(first MiB, how many)]; None where one is so only in part.'''
+        with open(path, 'rb') as f:
+            now = f.read()
+        same = [[now[k:k + 4096] == was[k:k + 4096] for k in range(m, m + mib, 4096)] for m in range(0, size, mib)]
+        if any(any(x) and not all(x) for x in same):
+            return None
+        return [m for m, x in enumerate(same) if not x[0]]
+
+    class Stopping(Overwrite):
+        '''One that the person stops when it has done that much.'''
+        def tell(self):
+            super().tell()
+            if self.done >= self.at:
+                self.asked.set()
+
+    try:
+        globals().update(CHUNK=64 << 10, OVERWRITE_LAST=last)
+        fd = drive()
+        over = Overwrite(system[1] + storage[1])
+        over.storage(fd, *storage)
+        first = changed()
+        over.rest(fd, *storage, [(fd, *system)])
+        with open(path, 'rb') as f:
+            blocks = [f.read(4096) for _ in range(size // 4096)][mib // 4096:11 * mib // 4096]
+        t.check('overwritten: first the storage but its start, by which the drive is known, and at the end all that LibreELEC Hades '
+                'held and nothing else', first == list(range(5, 11)) and changed() == list(range(1, 11)) and over.done == over.total and
+                not over.stopped and not over.failed and over.result() == F('Everything it held was overwritten ({0}).', human(10 * mib)))
+        t.check('... with bytes that are not the same twice, nor another time', len(set(blocks)) == len(blocks) and
+                bytes(Overwrite(1).piece(0, 4096)) != bytes(over.piece(0, 4096)))
+        good = over.holds(fd, *storage)
+        os.pwrite(fd, bytes(1), storage[0] + storage[1] - 1)
+        t.check('... and read back: one byte that is not what was written is told', good and not over.holds(fd, *storage))
+        os.close(fd)
+
+        fd = drive()
+        over = Overwrite(1)
+        over.whole(fd, size, *storage, lambda: None)
+        t.check('a drive that is erased whole is overwritten whole, but for its two ends with the partition tables', changed() == list(range(1, 11)) and
+                over.done == over.total == 10 * mib)
+        over = Overwrite(1)
+        over.whole(fd, size, storage[0], 5 * mib, lambda: None)  # (what is behind the storage)
+        t.check('... also what is behind its partitions', over.done == over.total == 10 * mib and not over.failed)
+        os.close(fd)
+
+        fd = drive()
+        over = Stopping(system[1] + storage[1])
+        over.at = mib
+        over.storage(fd, *storage)
+        over.rest(fd, *storage, [(fd, *system)])
+        os.close(fd)
+        t.check('the person stops it: the start of the storage goes all the same, the rest stays, and it is said', over.stopped and
+                changed() == [3, 4, 5] and over.result() == F('You stopped the overwriting at {0} of {1}: what was left could still be recovered.',
+                                                              human(3 * mib), human(10 * mib)))
+
+        made = _Made(os.path.join(os.path.dirname(path), 'hades.img'), more=[('ebd0a0a2-b9e5-4433-87c0-68b99b26c7c7', HEAD)])
+        fd = os.open(made.path, os.O_RDWR)
+        before, long, table, seen = Removal(fd_reader(fd)).key(), os.fstat(fd).st_size, None, []
+
+        def new_table():
+            nonlocal table
+            table = plain_table(long, b'HADE')
+            os.pwrite(fd, bytes(HEAD), 0)
+            os.pwrite(fd, bytes(HEAD), long - HEAD)
+            os.pwrite(fd, table, 0)
+
+        def left(*_):
+            '''What a drive that is unplugged now has.'''
+            seen.append('table' if os.pread(fd, SECTOR, 0) == table else 'hades' if Removal(fd_reader(fd)).key() == before else 'nothing')
+
+        globals().update(CHUNK=mib, OVERWRITE_LAST=mib // 4)  # (its storage has two MiB)
+        over = Overwrite(1, left)
+        over.whole(fd, long, *made.found[1][:2], new_table)
+        globals().update(CHUNK=64 << 10, OVERWRITE_LAST=last)
+        os.close(fd)
+        t.check(f'cut short at any moment, the drive is one that Hades can be taken off again or one with one partition to format ({len(seen)} moments)',
+                seen == sorted(seen) and set(seen) == {'hades', 'table'} and not over.failed)
+
+        fd = drive(os.O_RDONLY)
+        over = Overwrite(system[1] + storage[1])
+        said = _stops(over.storage, fd, *storage)
+        over.rest(fd, *storage, [(fd, *system)])
+        os.close(fd)
+        t.check('a drive that does not take it: before the partitions go it stops there, and after it is said that it was not whole',
+                'no longer works' in said and over.failed and 'do not give it away' in over.result() and changed() == [])
+    finally:
+        globals().update(kept)
+
+    now, seen = [0.0], []
+    over = Overwrite(1000 * mib, lambda stage, done, total, *more: seen.append((stage, *more)), lambda: now[0])
+    for seconds, done in ((0, 0), (2, 1), (5, 5), (60, 20), (100, 20), (161, 30), (162, 999)):
+        now[0], over.done = seconds, done * mib
+        over.tell()
+    one, two = T('Overwriting: {0}% ({1} / {2}). About {3} min left.'), T('Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.')
+    plain_one = T('Overwriting: {0}% ({1} / {2})')
+    t.check(f'how long is left, by what the last minute took ({[x[1:] for x in seen]})',
+            seen == [(plain_one,), (plain_one,), (one, 17), (one, 49), (plain_one,), (two, 1, 39), (plain_one,)])
+
+    class Quiet:
+        soft, said = None, []
+
+        def tell(self, **what):
+            self.said.append(what)
+
+    over, hand = Overwrite(1), signal.getsignal(signal.SIGINT)
+    try:
+        FRONT = Quiet()
+        with over.lasts():
+            window = FRONT.soft is over.asked
+        window = window and FRONT.soft is None and FRONT.said == [{'can_stop': True}, {'can_stop': False}]
+        FRONT = Front(io.BytesIO(b'{"stop": true}\n'), io.BytesIO())
+        FRONT.soft = over.asked
+        FRONT.listen()
+        window = window and over.asked.is_set()
+        gone = Overwrite(1)
+        FRONT = Front(io.BytesIO(), io.BytesIO())
+        FRONT.soft = gone.asked
+        FRONT.listen()
+        window = window and not gone.asked.is_set()
+    finally:
+        FRONT = front
+    t.check('the button of the window ends the overwriting; a window that is gone does not', window)
+    over, out = Overwrite(1), sys.stdout
+    try:
+        sys.stdout = io.StringIO()
+        with over.lasts():
+            signal.raise_signal(signal.SIGINT)
+    finally:
+        sys.stdout = out
+    t.check('... and so does Ctrl+C in a terminal, which ends the program again after it', over.asked.is_set() and
+            signal.getsignal(signal.SIGINT) is hand)
+
+
 def _parts_of(made):
     '''The bytes of a made drive by what they are: the table, the system partition, the storage and the rest.'''
     with open(made.path, 'rb') as f:
@@ -18938,6 +19309,15 @@ def selftest_half(t):
         found.append(('what is asked goes to the window, and its answers count as those that are typed; with the '
                       'window gone, the answer is no',
                 answers == (True, True, False, False) and [x.get('yes') for x in asked] == [False, True, False, True]))
+
+        out = io.BytesIO()
+        FRONT = Front(io.BytesIO(b'{"answer": "remove"}\n{"answer": "remove", "ticked": 1}\n{"answer": "remove", "ticked": true}\n{"answer": "yes"}\n'), out)
+        FRONT.listen()
+        ticked = [(ask_word('Type REMOVE', ('REMOVE',), ('More', 'What it is')), FRONT.ticked)[1] for _ in range(3)]
+        ask_yes('Sure?')
+        asked = [json.loads(x) for x in out.getvalue().splitlines()]
+        found.append(('something else that is offered with a question is asked for only where the window says so, and with that question',
+                ticked == [False, False, True] and not FRONT.ticked and [x.get('also') for x in asked] == [['More', 'What it is']] * 3 + [None]))
 
         class Gone(io.BytesIO):
             def write(self, data):
@@ -19958,8 +20338,8 @@ WINDOW_STATES = ('install', 'install-hades', 'install-inside', 'install-none', '
                  'install-ready', 'more-ready', 'ready', 'ready-filled', 'pick', 'pick-zone', 'copy', 'copy-bare', 'end-copied',
                  'install-films', 'more-films', 'films', 'films-on', 'films-none', 'films-inside', 'move', 'move-there', 'move-none', 'ask-move',
                  'end-moved', 'missing',
-                 'tools', 'tools-none', 'pc', 'pc-two', 'pc-none', 'work', 'work-check', 'ask', 'ask-repair', 'ask-remove',
-                 'ask-request',
+                 'tools', 'tools-none', 'pc', 'pc-two', 'pc-none', 'work', 'work-check', 'work-overwrite', 'ask', 'ask-repair', 'ask-remove',
+                 'ask-overwrite', 'ask-request',
                  'ask-restart', 'ask-unsigned', 'end', 'end-removed', 'end-bad', 'checked', 'checked-bad', 'releases', 'cannot')
 
 
@@ -19972,7 +20352,7 @@ def _window_state(w, state):
     system, stick, _, hades, inner = disks = _window_disks()
     page, file = state.split('-')[0], Made()
     file.said = T('Signed by Hades and complete')
-    w.half, w.command, w.origin, w.note, w.question = None, '', 'install', '', None
+    w.half, w.command, w.origin, w.note, w.question, w.can_stop = None, '', 'install', '', None, False
     w.disks, w.drives_read, w.file, w.disk, w.inside, w.checking = disks, True, file, 'sdb', False, ''
     w.card, w.lines, w.before, w.part, w.stage, w.rows, w.broken = None, [], [], None, '', None, False
     w.releases, w.secure, w.diagnostics = None, True, False
@@ -20023,6 +20403,9 @@ def _window_state(w, state):
         w.stage = fill(T('Writing: {0}% ({1} / {2})'), 70, human(490 * 10 ** 6), human(700 * 10 ** 6))
         if state == 'work-check':
             w.command, w.origin = 'check', 'tools'
+        elif state == 'work-overwrite':
+            w.command, w.origin, w.part, w.can_stop = 'remove', 'tools', 0.34, True
+            w.stage = fill(T('Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.'), 34, human(42 * 10 ** 9), human(124 * 10 ** 9), 1, 12)
     elif state == 'ask':
         asks('write', F('Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:', 'sdb'),
              ['sdb'], stick,
@@ -20037,9 +20420,10 @@ def _window_state(w, state):
                                            'Secure Boot ({0}).', human(14 * 10 ** 9)), T('The drive that you move from is only read.')),
              T('This disk will be ERASED, whole, and LibreELEC Hades moves to it:'))
         w.origin = 'tools'
-    elif state in ('ask-remove', 'ask-request'):
+    elif state in ('ask-remove', 'ask-overwrite', 'ask-request'):
         asks('remove', F('To continue, type {0}:', T('REMOVE')), [plain(T('REMOVE'))], hades, hades.partitions)
         w.origin, w.lines = 'tools', [T('With them goes everything that LibreELEC Hades saved: its settings and its add-ons.')]
+        w.question.update(also=overwrite_offered(), ticked=state == 'ask-overwrite')
         if state == 'ask-request':
             w.question = {'ask': T('A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for '
                                    'its next start. Delete that request? (yes/no)'), 'words': None, 'yes': True}
@@ -20254,8 +20638,8 @@ def _window_keys(t, w):
         def __init__(self):
             self.answers, self.stops = [], 0
 
-        def answer(self, text):
-            self.answers.append(text)
+        def answer(self, text, ticked=False):
+            self.answers.append((text, True) if ticked else text)
 
         def stop(self):
             self.stops += 1
@@ -20340,6 +20724,20 @@ def _window_keys(t, w):
     w.escape()
     w.told({'end': 1, 'log': ''})
     t.check('to cancel answers nothing, and goes back to where it was asked from', half.answers == [''] and w.page == 'install')
+    w.show(_window_state(w, 'ask-remove'))
+    w.half = half = NoHalf()
+    w.main.insert(0, 'remove')
+    press(T('Overwrite everything it held too'))
+    there = w.question['ticked'], next(x for x in w.every(w.whole) if isinstance(x, w.tk.Entry)).get()
+    press(T('Remove LibreELEC Hades'))
+    t.check('... overwriting is asked for with a switch that starts off, and what was typed stays', there == (True, 'remove') and
+            half.answers == [('remove', True)])
+    w.told({'part': 0.1, 'text': 'over'})
+    before = [getattr(x, 'known', None) for x in w.every(w.whole)]
+    w.told({'can_stop': True})
+    press(T('Stop overwriting'))
+    after = [getattr(x, 'known', None) for x in w.every(w.whole)]
+    t.check('... and its button ends it, once', half.stops == 1 and T('Stop overwriting') not in before + after and w.page == 'work')
     _window_state(w, 'work')
     w.told({'refused': True})
     t.check('without the rights nothing was changed, and it says so', w.page == 'install' and w.note != '')
@@ -20534,8 +20932,9 @@ def usage():
                           'Its settings stay.'),
              f'  sudo python3 {me} move [--from {device}] [--to {device}]',
              '      ' + T('Takes Hades to another disk with everything it has, erasing that disk; the first one is only read'),
-             f'  sudo python3 {me} remove [--to {device}]',
+             f'  sudo python3 {me} remove [--to {device}] [--overwrite]',
              '      ' + T('Deletes it and leaves its space free'),
+             '      ' + T('--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.'),
              f'       python3 {me} [--scale 100|125|150|175|200]',
              '      ' + T('Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.'),
              '  --language ' + '|'.join(LANGUAGES),
@@ -20579,7 +20978,7 @@ def parse_args(argv):
                  '--to-file', '--scale', '--films', '--from'):
             args['language' if a == '--lang' else a[2:]] = next(it, None)
         elif a in ('--list', '--update-file', '--keys', '--diagnostics', '--secure-boot', '--all', '--half',
-                   '--leave-ready', '--without-password'):
+                   '--leave-ready', '--without-password', '--overwrite'):
             args[a[2:].replace('-', '_')] = True
         elif a in ('-h', '--help'):
             args['help'] = True
@@ -20641,6 +21040,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films: tantos GB de una unidad USB o una tarjeta de memoria son para Hades y lo que guarda, y el resto es un espacio para películas, música y fotos que Windows, Mac y Linux abren como cualquier otra unidad.',
         '--language: one of {0}, not {1}': '--language: uno de {0}, no {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: te pregunta aquí el idioma, la zona horaria, el nombre, la Wi-Fi y las carpetas compartidas, y Hades no los pregunta en la tele.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: además se escribe encima de todo lo que guardaba, para que ningún programa de recuperación lo encuentre; puede tardar horas.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: para un LibreELEC Hades que arranca con Secure Boot: se comprueban su clave y su certificado, se exige la prueba firmada de la actualización y se le presenta la unidad a este PC. No activa Secure Boot: para eso hay que volver a escribir su partición del sistema, y aquí eso solo lo hace «write».',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: arranca con Secure Boot, con una clave de este PC que se crea aquí y se guarda solo en el almacenamiento de la unidad (hace falta el programa openssl).',
         '4K up to {0} Hz': '4K hasta {0} Hz',
@@ -20653,13 +21053,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Una barra de sonido o un receptor cuentan aquí cuando están encendidos.',
         'Advanced': 'Avanzado',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': 'Después de --films va cuánto es para Hades y lo que guarda, en GB: {0} o más.',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'Un SSD o una memoria USB pueden conservar restos donde ningún programa llega: cambia también las contraseñas que importen.',
         'An update is the .tar file of a release.': 'Una actualización es el archivo .tar de una versión.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Una actualización quedó a medias: Hades la termina, o vuelve a la anterior, al arrancar.',
         'Appearance': 'Apariencia',
         'Ask me on the TV': 'En la tele',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Pidiendo a GitHub las versiones de LibreELEC Hades...',
         'Back': 'Atrás',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': 'Antes de dársela a alguien, quita Hades de ella y formatéala entera: un formato rápido no escribe encima de lo que había.',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': 'Antes de dársela a alguien, quita Hades de ella y elige ahí sobrescribir todo lo que guardaba.',
         'Cancel': 'Cancelar',
         'Cancelled.': 'Cancelado.',
         'Cancelled. Nothing was changed.': 'Cancelado. No se ha cambiado nada.',
@@ -20693,6 +21094,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': 'Copiando. No desconectes las unidades hasta que esto diga que ha terminado.',
         'Copying...': 'Copiando...',
         'Copying: {0}% ({1} / {2})': 'Copiando: {0} % ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C detiene la sobrescritura: Hades se quita igualmente, pero lo que quede aún se podría recuperar.',
         'Dark': 'Oscura',
         'Delete the damaged list of this PC? (yes/no)': '¿Borrar la lista dañada de este PC? (sí/no)',
         'Delete the request': 'Borrar la petición',
@@ -20729,6 +21131,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': 'Todas las versiones de la lista están retiradas.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Todo va con él: sus ajustes, sus addons con sus cuentas, la biblioteca y su clave de Secure Boot ({0}).',
         'Everything is in its place': 'Todo está en su sitio',
+        'Everything it held was overwritten ({0}).': 'Se sobrescribió todo lo que guardaba ({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': 'Todo lo que hay en ella se pierde. Escribe el nombre de la unidad ({0}) para borrarla y trasladar Hades a ella:',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Se pierde todo lo que tenga. Escribe el nombre de la unidad ({0}) para borrarla y escribir la imagen:',
         'EVERYTHING on this disk will be ERASED': 'Se va a BORRAR TODO lo que hay en este disco',
@@ -20763,7 +21166,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades escribe en su unidad lo que va pasando, para averiguar por qué algo no va bien.',
         'How it is put back': 'Cómo se devuelve',
         'How much is for Hades': 'Cuánto es para Hades',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'Si vas a regalar o vender la unidad: así ningún programa de recuperación encuentra tus cuentas ni tus ajustes.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Si acabas de conectar la tuya, espera unos segundos y pulsa «Actualizar lista».',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': 'Si detienes la sobrescritura, Hades se quita igualmente, pero lo que quede aún se podría recuperar.',
         'IMAGE': 'IMAGEN',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'En Hades: los ajustes de LibreELEC, Sistema, Restaurar copia de seguridad. Lleva allí el archivo en una memoria USB.',
         'In order, and as Hades left them.': 'En orden, y como los dejó Hades.',
@@ -20803,6 +21208,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'Es demasiado pequeña para un espacio para películas: hacen falta {0}.',
         'It makes its settings the first time that it starts.': 'Crea sus ajustes la primera vez que arranca.',
         'It reads at {0} MB/s.': 'Lee a {0} MB/s.',
+        'It takes as long as filling the drive, from minutes to hours.': 'Tarda lo mismo que llenar la unidad, de minutos a horas.',
         'It was not completed.': 'No se completó.',
         'It was not read.': 'No se ha leído.',
         'It was read back, and it is whole': 'Se ha vuelto a leer y está entera',
@@ -20860,6 +21266,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Ninguna de las {0} unidades USB conectadas se puede usar aquí: «¿No aparece tu unidad?» dice por qué.',
         'None of them changes anything until you say so': 'Ninguna cambia nada hasta que tú lo digas',
         'Not as it was written: {0}.': 'No está como se escribió: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': 'No se pudo sobrescribir todo lo que guardaba: puede que la unidad esté fallando. Hades sigue en ella, pero ya no funciona: puedes quitarlo sin sobrescribir. Si lo que guardaba importa, no des la unidad a nadie.',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': 'No se pudo sobrescribir todo lo que guardaba: puede que la unidad esté fallando. Si lo que guardaba importa, no se la des a nadie.',
         'Not offered: {0}': 'No se ofrece: {0}',
         'Not written: {0}': 'No se escribe: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'Nada firmado por LibreELEC Hades respalda este archivo.',
@@ -20886,6 +21294,11 @@ TEXTS = {
         'Only on a USB drive': 'Solo en una unidad USB',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': 'Solo a la unidad de Hades, que lo usa en su primer arranque y después lo borra. Como en cualquier PC, la unidad conserva la contraseña de la Wi-Fi: quien la tenga en la mano podría leerla.',
         'Only the keys written in this program are used.': 'Solo se usan las claves escritas en este programa.',
+        'Overwrite everything it held too': 'Sobrescribir también todo lo que guardaba',
+        'Overwrite everything it held too? (yes/no)': '¿Sobrescribir también todo lo que guardaba? (sí/no)',
+        'Overwriting: {0}% ({1} / {2})': 'Sobrescribiendo: {0} % ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Sobrescribiendo: {0} % ({1} / {2}). Quedan unas {3} h {4} min.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Sobrescribiendo: {0} % ({1} / {2}). Quedan unos {3} min.',
         'Part of the USB drive for your films, which this PC and Hades both see': 'Una parte de la unidad USB para tus películas, que ven este PC y Hades',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Una parte de la unidad USB donde va Hades, para tus películas, tu música y tus fotos. Se hace al instalar Hades de cero: una actualización ni lo hace ni lo toca.',
         'Partition {0}: {1}, {2}': 'Partición {0}: {1}, {2}',
@@ -20958,6 +21371,7 @@ TEXTS = {
         'stays as it is': 'se queda como está',
         'stereo': 'estéreo',
         'Stop': 'Detener',
+        'Stop overwriting': 'Dejar de sobrescribir',
         'Stopped.': 'Detenido.',
         'Stopped. The drive is left without a valid system: write it again.': 'Detenido. La unidad queda sin un sistema válido: vuelve a escribirla.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Detenido. Lo descargado se guarda: vuelve a ejecutar la misma descarga para seguir desde ahí.',
@@ -21187,6 +21601,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': 'Escribiendo. No desconectes la unidad hasta que esto diga que ha terminado.',
         'Writing: {0}% ({1} / {2})': 'Escribiendo: {0} % ({1} / {2})',
         'yes': 'sí',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': 'Detuviste la sobrescritura en {0} de {1}: lo que quedaba aún se podría recuperar.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': 'Tus addons, la marca y el modelo de tu tele, sonido, discos, gráfica y PC, los servidores públicos que se usaron y tu zona horaria. En alguna línea puede quedar el nombre de una película o de una unidad.',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'Tus addons, tus cuentas y tus ajustes, en un archivo de este PC con contraseña',
         'Your graphics card, your TV and your sound, before you install anything': 'Tu gráfica, tu tele y tu sonido, antes de instalar nada',
@@ -21258,6 +21673,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films: so viele GB eines USB-Laufwerks oder einer Speicherkarte sind für Hades und was es speichert, der Rest ist ein Platz für Filme, Musik und Fotos, den Windows, Mac und Linux wie jedes andere Laufwerk öffnen.',
         '--language: one of {0}, not {1}': '--language: eines von {0}, nicht {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: fragt hier nach Sprache, Zeitzone, Name, WLAN und freigegebenen Ordnern, und Hades fragt am Fernseher nicht danach.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: Auch alles, was darauf war, wird überschrieben, damit es kein Wiederherstellungsprogramm findet; das kann Stunden dauern.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: für ein LibreELEC Hades, das mit Secure Boot startet: Sein Schlüssel und sein Zertifikat werden geprüft, der signierte Nachweis des Updates ist erforderlich, und dieser PC lernt das Laufwerk kennen. Secure Boot wird damit nicht eingeschaltet: Dafür muss seine Systempartition neu geschrieben werden, und das tut hier nur „write“.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Es startet mit Secure Boot, mit einem Schlüssel dieses PCs, der hier erstellt und nur im Speicher des Laufwerks aufbewahrt wird (dafür wird das Programm openssl benötigt).',
         '4K up to {0} Hz': '4K bis {0} Hz',
@@ -21270,13 +21686,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Eine Soundbar oder ein Receiver zählt hier, wenn sie eingeschaltet sind.',
         'Advanced': 'Erweitert',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': 'Nach --films steht, wie viel für Hades und was es speichert ist, in GB: {0} oder mehr.',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'Eine SSD oder ein USB-Stick kann alte Reste behalten, wo kein Programm hinkommt: Ändern Sie auch die Passwörter, die wichtig sind.',
         'An update is the .tar file of a release.': 'Ein Update ist die .tar-Datei einer Version.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Ein Update wurde unterbrochen: Hades schließt es beim Start ab oder kehrt zum vorherigen Stand zurück.',
         'Appearance': 'Darstellung',
         'Ask me on the TV': 'Am Fernseher fragen',
         'Asking GitHub for the releases of LibreELEC Hades...': 'GitHub wird nach den Versionen von LibreELEC Hades gefragt...',
         'Back': 'Zurück',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': 'Bevor Sie es jemandem geben, entfernen Sie Hades davon und formatieren Sie es vollständig: Eine Schnellformatierung überschreibt nicht, was darauf war.',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': 'Bevor Sie es jemandem geben, entfernen Sie Hades davon und wählen Sie dort, alles zu überschreiben, was darauf war.',
         'Cancel': 'Abbrechen',
         'Cancelled.': 'Abgebrochen.',
         'Cancelled. Nothing was changed.': 'Abgebrochen. Es wurde nichts geändert.',
@@ -21310,6 +21727,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': 'Es wird kopiert. Trennen Sie die Laufwerke nicht, bis hier steht, dass es fertig ist.',
         'Copying...': 'Kopieren...',
         'Copying: {0}% ({1} / {2})': 'Kopieren: {0} % ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Strg+C beendet das Überschreiben: Hades wird trotzdem entfernt, aber der Rest könnte noch wiederhergestellt werden.',
         'Dark': 'Dunkel',
         'Delete the damaged list of this PC? (yes/no)': 'Die beschädigte Liste dieses PCs löschen? (ja/nein)',
         'Delete the request': 'Anforderung löschen',
@@ -21346,6 +21764,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': 'Jede Version der Liste wurde zurückgezogen.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Alles kommt mit: seine Einstellungen, seine Add-ons mit ihren Konten, die Bibliothek und sein Schlüssel für Secure Boot ({0}).',
         'Everything is in its place': 'Alles ist an seinem Platz',
+        'Everything it held was overwritten ({0}).': 'Alles, was darauf war, wurde überschrieben ({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': 'Alles darauf geht verloren. Geben Sie den Namen des Laufwerks ({0}) ein, um es zu löschen und Hades darauf umzuziehen:',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Alles darauf geht verloren. Geben Sie den Namen des Laufwerks ({0}) ein, um es zu löschen und das Abbild zu schreiben:',
         'EVERYTHING on this disk will be ERASED': 'ALLES auf diesem Datenträger wird GELÖSCHT',
@@ -21380,7 +21799,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades schreibt während des Betriebs auf sein Laufwerk, was geschieht, um herauszufinden, warum etwas nicht klappt.',
         'How it is put back': 'So wird sie zurückgespielt',
         'How much is for Hades': 'Wie viel für Hades ist',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'Wenn Sie das Laufwerk weitergeben oder verkaufen: So findet kein Wiederherstellungsprogramm Ihre Konten und Ihre Einstellungen.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Wenn Sie Ihres gerade erst angeschlossen haben, warten Sie ein paar Sekunden und klicken Sie auf „Liste aktualisieren“.',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': 'Wenn Sie das Überschreiben beenden, wird Hades trotzdem entfernt, aber der Rest könnte noch wiederhergestellt werden.',
         'IMAGE': 'ABBILD',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'In Hades: die Einstellungen von LibreELEC, System, Datensicherung wiederherstellen. Bringen Sie die Datei auf einem USB-Laufwerk dorthin.',
         'In order, and as Hades left them.': 'In Ordnung und so, wie Hades sie hinterlassen hat.',
@@ -21420,6 +21841,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'Es ist zu klein für einen Platz für Filme: Dafür sind {0} nötig.',
         'It makes its settings the first time that it starts.': 'Es legt seine Einstellungen beim ersten Start an.',
         'It reads at {0} MB/s.': 'Es liest mit {0} MB/s.',
+        'It takes as long as filling the drive, from minutes to hours.': 'Es dauert so lange, wie das Laufwerk zu füllen, von Minuten bis zu Stunden.',
         'It was not completed.': 'Der Vorgang wurde nicht abgeschlossen.',
         'It was not read.': 'Es wurde nicht gelesen.',
         'It was read back, and it is whole': 'Sie wurde zurückgelesen und ist vollständig',
@@ -21477,6 +21899,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Keines der {0} angeschlossenen USB-Laufwerke kann hier verwendet werden: „Ihr Laufwerk wird nicht angezeigt?“ nennt den Grund.',
         'None of them changes anything until you say so': 'Keines davon ändert etwas, bevor Sie es sagen',
         'Not as it was written: {0}.': 'Nicht so, wie es geschrieben wurde: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': 'Nicht alles, was darauf war, konnte überschrieben werden: Das Laufwerk könnte defekt sein. Hades ist noch darauf, funktioniert aber nicht mehr: Sie können es ohne Überschreiben entfernen. Wenn wichtig ist, was darauf war, geben Sie das Laufwerk nicht weiter.',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': 'Nicht alles, was darauf war, konnte überschrieben werden: Das Laufwerk könnte defekt sein. Wenn wichtig ist, was darauf war, geben Sie es nicht weiter.',
         'Not offered: {0}': 'Nicht angeboten: {0}',
         'Not written: {0}': 'Nicht geschrieben: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'Nichts, was von LibreELEC Hades signiert wurde, bürgt für diese Datei.',
@@ -21503,6 +21927,11 @@ TEXTS = {
         'Only on a USB drive': 'Nur auf einem USB-Laufwerk',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': 'Nur auf das Laufwerk von Hades, das es beim ersten Start verwendet und danach löscht. Wie auf jedem PC bleibt das WLAN-Passwort auf dem Laufwerk gespeichert: Wer es in der Hand hat, könnte es lesen.',
         'Only the keys written in this program are used.': 'Es werden nur die in diesem Programm eingetragenen Schlüssel verwendet.',
+        'Overwrite everything it held too': 'Auch alles überschreiben, was darauf war',
+        'Overwrite everything it held too? (yes/no)': 'Auch alles überschreiben, was darauf war? (ja/nein)',
+        'Overwriting: {0}% ({1} / {2})': 'Überschreiben: {0} % ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Überschreiben: {0} % ({1} / {2}). Noch etwa {3} h {4} min.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Überschreiben: {0} % ({1} / {2}). Noch etwa {3} min.',
         'Part of the USB drive for your films, which this PC and Hades both see': 'Ein Teil des USB-Laufwerks für Ihre Filme, den dieser PC und Hades sehen',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Ein Teil des USB-Laufwerks, auf das Hades kommt, für Ihre Filme, Ihre Musik und Ihre Fotos. Er entsteht, wenn Hades neu installiert wird: Eine Aktualisierung legt ihn weder an noch rührt sie ihn an.',
         'Partition {0}: {1}, {2}': 'Partition {0}: {1}, {2}',
@@ -21575,6 +22004,7 @@ TEXTS = {
         'stays as it is': 'bleibt, wie es ist',
         'stereo': 'Stereo',
         'Stop': 'Stopp',
+        'Stop overwriting': 'Überschreiben beenden',
         'Stopped.': 'Angehalten.',
         'Stopped. The drive is left without a valid system: write it again.': 'Angehalten. Das Laufwerk bleibt ohne gültiges System zurück: Schreiben Sie es erneut.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Angehalten. Das bisher Empfangene bleibt erhalten: Führen Sie denselben Download erneut aus, um dort fortzufahren.',
@@ -21804,6 +22234,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': 'Es wird geschrieben. Ziehen Sie das Laufwerk nicht ab, bis hier steht, dass es fertig ist.',
         'Writing: {0}% ({1} / {2})': 'Schreiben: {0} % ({1} / {2})',
         'yes': 'ja',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': 'Sie haben das Überschreiben bei {0} von {1} beendet: Der Rest könnte noch wiederhergestellt werden.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': 'Ihre Add-ons, Marke und Modell von Fernseher, Ton, Datenträgern, Grafikkarte und PC, die verwendeten öffentlichen Server und Ihre Zeitzone. In einzelnen Zeilen kann der Name eines Films oder eines Laufwerks stehen bleiben.',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'Ihre Add-ons, Ihre Konten und Ihre Einstellungen, in einer Datei auf diesem PC mit Passwort',
         'Your graphics card, your TV and your sound, before you install anything': 'Ihre Grafikkarte, Ihr Fernseher und Ihr Ton, bevor Sie etwas installieren',
@@ -21875,6 +22306,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': "--films : autant de Go d'un lecteur USB ou d'une carte mémoire sont pour Hades et ce qu'il conserve, et le reste est un espace pour les films, la musique et les photos que Windows, Mac et Linux ouvrent comme n'importe quel lecteur.",
         '--language: one of {0}, not {1}': "--language\xa0: l'une des valeurs {0}, et non {1}",
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready\xa0: demande ici la langue, le fuseau horaire, le nom, le Wi-Fi et les dossiers partagés, et Hades ne les demande pas sur le téléviseur.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': "--overwrite : tout ce qu'il contenait est aussi écrasé, pour qu'aucun logiciel de récupération ne le retrouve ; cela peut prendre des heures.",
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': "--secure-boot : pour un LibreELEC Hades qui démarre avec Secure Boot : sa clé et son certificat sont vérifiés, la preuve signée de la mise à jour est exigée, et ce PC apprend à reconnaître le lecteur. Cela n'active pas Secure Boot : il faudrait réécrire sa partition système, ce que seul « write » fait ici.",
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot : il démarre avec Secure Boot, avec une clé de ce PC créée ici et conservée uniquement dans le stockage du lecteur (le programme openssl est nécessaire).',
         '4K up to {0} Hz': "4K jusqu'à {0} Hz",
@@ -21887,13 +22319,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Une barre de son ou un ampli compte ici quand il est allumé.',
         'Advanced': 'Avancé',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': "Après --films vient ce qui est pour Hades et ce qu'il conserve, en Go : {0} ou plus.",
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': "Un SSD ou une clé USB peut garder d'anciens restes là où aucun programme n'accède : changez aussi les mots de passe importants.",
         'An update is the .tar file of a release.': "Une mise à jour est le fichier .tar d'une version.",
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Une mise à jour a été interrompue : Hades la termine, ou revient à la précédente, à son démarrage.',
         'Appearance': 'Apparence',
         'Ask me on the TV': 'Sur le téléviseur',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Interrogation de GitHub sur les versions de LibreELEC Hades...',
         'Back': 'Retour',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': "Avant de le donner à quelqu'un, supprimez Hades de ce lecteur et formatez-le entièrement : un formatage rapide n'écrase pas ce qu'il y avait.",
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': "Avant de le donner à quelqu'un, supprimez Hades de ce lecteur et choisissez là d'écraser tout ce qu'il contenait.",
         'Cancel': 'Annuler',
         'Cancelled.': 'Annulé.',
         'Cancelled. Nothing was changed.': "Annulé. Rien n'a été modifié.",
@@ -21927,6 +22360,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': "Copie en cours. Ne débranchez pas les lecteurs avant que ceci indique que c'est terminé.",
         'Copying...': 'Copie...',
         'Copying: {0}% ({1} / {2})': 'Copie\xa0: {0}\xa0% ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': "Ctrl+C arrête l'écrasement : Hades est supprimé quand même, mais ce qui reste pourrait encore être récupéré.",
         'Dark': 'Sombre',
         'Delete the damaged list of this PC? (yes/no)': 'Supprimer la liste endommagée de ce PC\xa0? (oui/non)',
         'Delete the request': 'Supprimer la demande',
@@ -21963,6 +22397,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': 'Toutes les versions de la liste ont été retirées.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Tout part avec lui : ses réglages, ses greffons avec leurs comptes, la bibliothèque et sa clé de Secure Boot ({0}).',
         'Everything is in its place': 'Tout est en place',
+        'Everything it held was overwritten ({0}).': "Tout ce qu'il contenait a été écrasé ({0}).",
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': "Tout son contenu est perdu. Tapez le nom du lecteur ({0}) pour l'effacer et y déplacer Hades :",
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': "Tout ce qu'il contient sera perdu. Saisissez le nom du lecteur ({0}) pour l'effacer et écrire l'image\xa0:",
         'EVERYTHING on this disk will be ERASED': 'TOUT ce qui se trouve sur ce disque sera EFFACÉ',
@@ -21997,7 +22432,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': "Hades écrit sur son lecteur ce qui se passe pendant qu'il tourne, pour comprendre pourquoi quelque chose ne va pas.",
         'How it is put back': 'Comment la remettre',
         'How much is for Hades': 'Ce qui revient à Hades',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'Si vous donnez ou vendez le lecteur : ainsi, aucun logiciel de récupération ne retrouve vos comptes ni vos réglages.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Si vous venez de brancher le vôtre, patientez quelques secondes et cliquez sur «\xa0Actualiser la liste\xa0».',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': "Si vous arrêtez l'écrasement, Hades est supprimé quand même, mais ce qui reste pourrait encore être récupéré.",
         'IMAGE': 'IMAGE',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'Dans Hades\xa0: les réglages de LibreELEC, Système, Restaurer une sauvegarde. Apportez-y le fichier sur une clé USB.',
         'In order, and as Hades left them.': 'En ordre, et tels que Hades les a laissés.',
@@ -22037,6 +22474,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'Il est trop petit pour un espace pour les films : il faut {0}.',
         'It makes its settings the first time that it starts.': 'Il crée ses réglages au premier démarrage.',
         'It reads at {0} MB/s.': 'Il lit à {0} Mo/s.',
+        'It takes as long as filling the drive, from minutes to hours.': 'Cela prend autant de temps que remplir le lecteur, de quelques minutes à plusieurs heures.',
         'It was not completed.': "L'opération n'a pas été menée à terme.",
         'It was not read.': "Il n'a pas été lu.",
         'It was read back, and it is whole': 'Elle a été relue, et elle est entière',
@@ -22094,6 +22532,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Aucun des {0} lecteurs USB branchés ne peut être utilisé ici\xa0: «\xa0Vous ne voyez pas votre lecteur\xa0?\xa0» explique pourquoi.',
         'None of them changes anything until you say so': 'Aucun ne change quoi que ce soit sans votre accord',
         'Not as it was written: {0}.': 'Différent de ce qui avait été écrit : {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': "Tout ce qu'il contenait n'a pas pu être écrasé : le lecteur est peut-être défaillant. Hades y est encore mais ne fonctionne plus : vous pouvez le supprimer sans écraser. Si ce qu'il contenait est important, ne donnez pas le lecteur.",
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': "Tout ce qu'il contenait n'a pas pu être écrasé : le lecteur est peut-être défaillant. Si ce qu'il contenait est important, ne le donnez pas.",
         'Not offered: {0}': 'Non proposé\xa0: {0}',
         'Not written: {0}': 'Non écrit\xa0: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': "Rien de signé par LibreELEC Hades n'atteste ce fichier.",
@@ -22120,6 +22560,11 @@ TEXTS = {
         'Only on a USB drive': 'Seulement sur un lecteur USB',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': "Uniquement sur le lecteur de Hades, qui s'en sert à son premier démarrage puis l'efface. Comme sur tout PC, le lecteur garde le mot de passe du Wi-Fi\xa0: celui qui l'a en main pourrait le lire.",
         'Only the keys written in this program are used.': 'Seules les clés écrites dans ce programme sont utilisées.',
+        'Overwrite everything it held too': "Écraser aussi tout ce qu'il contenait",
+        'Overwrite everything it held too? (yes/no)': "Écraser aussi tout ce qu'il contenait ? (oui/non)",
+        'Overwriting: {0}% ({1} / {2})': 'Écrasement : {0} % ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Écrasement : {0} % ({1} / {2}). Environ {3} h {4} min restantes.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Écrasement : {0} % ({1} / {2}). Environ {3} min restantes.',
         'Part of the USB drive for your films, which this PC and Hades both see': 'Une partie du lecteur USB pour vos films, que ce PC et Hades voient tous deux',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': "Une partie du lecteur USB où va Hades, pour vos films, votre musique et vos photos. Elle est créée quand Hades est installé à neuf : une mise à jour ne la crée pas et n'y touche pas.",
         'Partition {0}: {1}, {2}': 'Partition {0} : {1}, {2}',
@@ -22192,6 +22637,7 @@ TEXTS = {
         'stays as it is': 'reste telle quelle',
         'stereo': 'stéréo',
         'Stop': 'Arrêter',
+        'Stop overwriting': "Arrêter l'écrasement",
         'Stopped.': 'Arrêté.',
         'Stopped. The drive is left without a valid system: write it again.': 'Arrêté. Le lecteur reste sans système valide\xa0: écrivez-le de nouveau.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Arrêté. Ce qui est arrivé est conservé\xa0: relancez le même téléchargement pour continuer à partir de là.',
@@ -22421,6 +22867,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': "Écriture en cours. Ne débranchez pas le lecteur avant que ce message indique que c'est terminé.",
         'Writing: {0}% ({1} / {2})': 'Écriture\xa0: {0}\xa0% ({1} / {2})',
         'yes': 'oui',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': "Vous avez arrêté l'écrasement à {0} sur {1} : ce qui restait pourrait encore être récupéré.",
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': "Vos greffons, la marque et le modèle de votre téléviseur, du son, des disques, de la carte graphique et du PC, les serveurs publics utilisés et votre fuseau horaire. Le nom d'un film ou d'un lecteur peut rester dans une ligne.",
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'Vos greffons, vos comptes et vos réglages, dans un fichier de ce PC avec un mot de passe',
         'Your graphics card, your TV and your sound, before you install anything': "Votre carte graphique, votre téléviseur et votre son, avant d'installer quoi que ce soit",
@@ -22492,6 +22939,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': "--films: tanti GB di un'unità USB o di una scheda di memoria sono per Hades e ciò che conserva, e il resto è uno spazio per film, musica e foto che Windows, Mac e Linux aprono come qualsiasi altra unità.",
         '--language: one of {0}, not {1}': '--language: una tra {0}, non {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: ti chiede qui la lingua, il fuso orario, il nome, il Wi-Fi e le cartelle condivise, e Hades non li chiede sulla TV.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: viene sovrascritto anche tutto ciò che conteneva, così nessun programma di recupero lo trova; può richiedere ore.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': "--secure-boot: per un LibreELEC Hades che si avvia con Secure Boot: vengono verificati la sua chiave e il suo certificato, è richiesta la prova firmata dell'aggiornamento e questo PC impara a riconoscere l'unità. Non attiva Secure Boot: per farlo bisogna riscrivere la sua partizione di sistema, cosa che qui fa solo «write».",
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': "--secure-boot: si avvia con Secure Boot, con una chiave di questo PC creata qui e conservata solo nell'archivio dell'unità (serve il programma openssl).",
         '4K up to {0} Hz': '4K fino a {0} Hz',
@@ -22504,13 +22952,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Una soundbar o un ricevitore conta qui quando è acceso.',
         'Advanced': 'Avanzate',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': 'Dopo --films va quanto è per Hades e ciò che conserva, in GB: {0} o più.',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'Un SSD o una chiavetta USB può conservare vecchi resti dove nessun programma arriva: cambia anche le password importanti.',
         'An update is the .tar file of a release.': 'Un aggiornamento è il file .tar di una versione.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': "Un aggiornamento è rimasto a metà: Hades lo completa, o torna a quello precedente, all'avvio.",
         'Appearance': 'Aspetto',
         'Ask me on the TV': 'Chiedimelo sulla TV',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Richiesta a GitHub delle versioni di LibreELEC Hades...',
         'Back': 'Indietro',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': "Prima di darla a qualcuno, rimuovi Hades da essa e formattala per intero: una formattazione rapida non sovrascrive quello che c'era.",
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': 'Prima di darla a qualcuno, rimuovi Hades da essa e scegli lì di sovrascrivere tutto ciò che conteneva.',
         'Cancel': 'Annulla',
         'Cancelled.': 'Annullato.',
         'Cancelled. Nothing was changed.': 'Annullato. Non è stato modificato nulla.',
@@ -22544,6 +22993,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': "Copia in corso. Non scollegare le unità finché qui non c'è scritto che è finito.",
         'Copying...': 'Copia in corso...',
         'Copying: {0}% ({1} / {2})': 'Copia: {0}% ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C interrompe la sovrascrittura: Hades viene rimosso comunque, ma ciò che resta si potrebbe ancora recuperare.',
         'Dark': 'Scuro',
         'Delete the damaged list of this PC? (yes/no)': "Eliminare l'elenco danneggiato di questo PC? (sì/no)",
         'Delete the request': 'Elimina la richiesta',
@@ -22580,6 +23030,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': "Tutte le versioni dell'elenco sono state ritirate.",
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Tutto va con lui: le sue impostazioni, i suoi add-on con i loro account, la libreria e la sua chiave di Secure Boot ({0}).',
         'Everything is in its place': 'Tutto è al suo posto',
+        'Everything it held was overwritten ({0}).': 'Tutto ciò che conteneva è stato sovrascritto ({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': "Tutto il contenuto va perso. Scrivi il nome dell'unità ({0}) per cancellarla e spostarci Hades:",
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': "Tutto ciò che contiene andrà perso. Scrivi il nome dell'unità ({0}) per cancellarla e scrivere l'immagine:",
         'EVERYTHING on this disk will be ERASED': 'TUTTO ciò che si trova su questo disco verrà CANCELLATO',
@@ -22614,7 +23065,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades scrive sulla sua unità ciò che accade mentre è in funzione, per scoprire perché qualcosa non va.',
         'How it is put back': 'Come si ripristina',
         'How much is for Hades': 'Quanto è per Hades',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': "Se regali o vendi l'unità: così nessun programma di recupero trova i tuoi account e le tue impostazioni.",
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Se hai appena collegato il tuo, attendi qualche secondo e premi «Aggiorna elenco».',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': 'Se interrompi la sovrascrittura, Hades viene rimosso comunque, ma ciò che resta si potrebbe ancora recuperare.',
         'IMAGE': 'IMMAGINE',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': "In Hades: le impostazioni di LibreELEC, Sistema, Ripristina backup. Porta lì il file su un'unità USB.",
         'In order, and as Hades left them.': 'In ordine, e come li ha lasciati Hades.',
@@ -22654,6 +23107,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'È troppo piccola per uno spazio per i film: servono {0}.',
         'It makes its settings the first time that it starts.': 'Crea le sue impostazioni al primo avvio.',
         'It reads at {0} MB/s.': 'Legge a {0} MB/s.',
+        'It takes as long as filling the drive, from minutes to hours.': "Richiede lo stesso tempo che riempire l'unità, da minuti a ore.",
         'It was not completed.': 'Non è stata completata.',
         'It was not read.': 'Non è stato letto.',
         'It was read back, and it is whole': 'È stata riletta ed è integra',
@@ -22711,6 +23165,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Nessuna delle {0} unità USB collegate può essere usata qui: «Non vedi la tua unità?» ne spiega il motivo.',
         'None of them changes anything until you say so': 'Nessuno cambia niente finché non lo dici tu',
         'Not as it was written: {0}.': 'Non è come era stato scritto: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': "Non è stato possibile sovrascrivere tutto ciò che conteneva: l'unità potrebbe essere in avaria. Hades è ancora lì ma non funziona più: puoi rimuoverlo senza sovrascrivere. Se ciò che conteneva è importante, non dare via l'unità.",
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': "Non è stato possibile sovrascrivere tutto ciò che conteneva: l'unità potrebbe essere in avaria. Se ciò che conteneva è importante, non darla via.",
         'Not offered: {0}': 'Non proposto: {0}',
         'Not written: {0}': 'Non scritto: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'Nulla di firmato da LibreELEC Hades garantisce questo file.',
@@ -22737,6 +23193,11 @@ TEXTS = {
         'Only on a USB drive': "Solo su un'unità USB",
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': "Solo sull'unità di Hades, che lo usa al primo avvio e poi lo cancella. Come su ogni PC, l'unità conserva la password del Wi-Fi: chi l'ha in mano potrebbe leggerla.",
         'Only the keys written in this program are used.': 'Vengono usate solo le chiavi scritte in questo programma.',
+        'Overwrite everything it held too': 'Sovrascrivi anche tutto ciò che conteneva',
+        'Overwrite everything it held too? (yes/no)': 'Sovrascrivere anche tutto ciò che conteneva? (sì/no)',
+        'Overwriting: {0}% ({1} / {2})': 'Sovrascrittura: {0}% ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Sovrascrittura: {0}% ({1} / {2}). Mancano circa {3} h {4} min.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Sovrascrittura: {0}% ({1} / {2}). Mancano circa {3} min.',
         'Part of the USB drive for your films, which this PC and Hades both see': "Una parte dell'unità USB per i tuoi film, che questo PC e Hades vedono entrambi",
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': "Una parte dell'unità USB dove va Hades, per i tuoi film, la tua musica e le tue foto. Si crea quando Hades viene installato da zero: un aggiornamento non lo crea e non lo tocca.",
         'Partition {0}: {1}, {2}': 'Partizione {0}: {1}, {2}',
@@ -22809,6 +23270,7 @@ TEXTS = {
         'stays as it is': "resta com'è",
         'stereo': 'stereo',
         'Stop': 'Interrompi',
+        'Stop overwriting': 'Interrompi la sovrascrittura',
         'Stopped.': 'Interrotto.',
         'Stopped. The drive is left without a valid system: write it again.': "Interrotto. L'unità resta senza un sistema valido: scrivila di nuovo.",
         'Stopped. What came is kept: run the same download again to go on from there.': 'Interrotto. Ciò che è arrivato è conservato: esegui di nuovo lo stesso download per proseguire da lì.',
@@ -23038,6 +23500,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': "Scrittura in corso. Non scollegare l'unità finché non dice che è finita.",
         'Writing: {0}% ({1} / {2})': 'Scrittura: {0}% ({1} / {2})',
         'yes': 'sì',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': 'Hai interrotto la sovrascrittura a {0} di {1}: ciò che restava si potrebbe ancora recuperare.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': "I tuoi add-on, la marca e il modello di TV, audio, dischi, scheda grafica e PC, i server pubblici usati e il tuo fuso orario. In qualche riga può restare il nome di un film o di un'unità.",
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'I tuoi add-on, i tuoi account e le tue impostazioni, in un file di questo PC con una password',
         'Your graphics card, your TV and your sound, before you install anything': 'La tua scheda grafica, la tua TV e il tuo audio, prima di installare qualcosa',
@@ -23109,6 +23572,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films: tantos GB de uma unidade USB ou de um cartão de memória são para o Hades e o que ele guarda, e o resto é um espaço para filmes, música e fotos que Windows, Mac e Linux abrem como qualquer outra unidade.',
         '--language: one of {0}, not {1}': '--language: um entre {0}, não {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: pergunta aqui o idioma, o fuso horário, o nome, o Wi-Fi e as pastas compartilhadas, e o Hades não pergunta isso na TV.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: também sobrescreve tudo o que ela guardava, para que nenhum programa de recuperação encontre; pode levar horas.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: para um LibreELEC Hades que inicia com o Secure Boot: a chave e o certificado dele são verificados, a prova assinada da atualização é exigida e este PC passa a conhecer a unidade. Isso não ativa o Secure Boot: para isso é preciso gravar de novo a partição do sistema dele, o que aqui só o "write" faz.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: ele inicia com o Secure Boot, com uma chave deste PC que é criada aqui e guardada só no armazenamento da unidade (é preciso o programa openssl).',
         '4K up to {0} Hz': '4K até {0} Hz',
@@ -23121,13 +23585,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Uma soundbar ou um receiver conta aqui quando está ligado.',
         'Advanced': 'Avançado',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': 'Depois de --films vai quanto é para o Hades e o que ele guarda, em GB: {0} ou mais.',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'Um SSD ou um pendrive pode manter restos antigos onde nenhum programa alcança: troque também as senhas importantes.',
         'An update is the .tar file of a release.': 'Uma atualização é o arquivo .tar de uma versão.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Uma atualização foi interrompida: o Hades a conclui, ou volta à anterior, ao iniciar.',
         'Appearance': 'Aparência',
         'Ask me on the TV': 'Perguntar na TV',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Consultando o GitHub sobre as versões do LibreELEC Hades...',
         'Back': 'Voltar',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': 'Antes de dá-la a alguém, remova o Hades dela e formate-a por completo: uma formatação rápida não grava por cima do que havia.',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': 'Antes de dá-la a alguém, remova o Hades dela e escolha ali sobrescrever tudo o que ela guardava.',
         'Cancel': 'Cancelar',
         'Cancelled.': 'Cancelado.',
         'Cancelled. Nothing was changed.': 'Cancelado. Nada foi alterado.',
@@ -23161,6 +23626,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': 'Copiando. Não desconecte as unidades até que aqui diga que terminou.',
         'Copying...': 'Copiando...',
         'Copying: {0}% ({1} / {2})': 'Copiando: {0}% ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C interrompe a sobrescrita: o Hades é removido do mesmo jeito, mas o que restar ainda poderia ser recuperado.',
         'Dark': 'Escura',
         'Delete the damaged list of this PC? (yes/no)': 'Excluir a lista danificada deste PC? (sim/não)',
         'Delete the request': 'Excluir a solicitação',
@@ -23197,6 +23663,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': 'Todas as versões da lista foram retiradas.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Tudo vai com ele: as configurações, os add-ons com suas contas, a biblioteca e a chave do Secure Boot ({0}).',
         'Everything is in its place': 'Tudo está no lugar',
+        'Everything it held was overwritten ({0}).': 'Tudo o que ela guardava foi sobrescrito ({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': 'Tudo o que há nela será perdido. Digite o nome da unidade ({0}) para apagá-la e mover o Hades para ela:',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Tudo o que há nela será perdido. Digite o nome da unidade ({0}) para apagá-la e gravar a imagem:',
         'EVERYTHING on this disk will be ERASED': 'TUDO neste disco será APAGADO',
@@ -23231,7 +23698,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'O Hades grava na unidade dele o que acontece enquanto funciona, para descobrir por que algo não vai bem.',
         'How it is put back': 'Como é restaurada',
         'How much is for Hades': 'Quanto é para o Hades',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'Se você vai dar ou vender a unidade: assim nenhum programa de recuperação encontra suas contas nem suas configurações.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Se você acabou de conectar a sua, aguarde alguns segundos e clique em "Atualizar lista".',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': 'Se você interromper a sobrescrita, o Hades é removido do mesmo jeito, mas o que restar ainda poderia ser recuperado.',
         'IMAGE': 'IMAGEM',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'No Hades: as configurações do LibreELEC, Sistema, Restaurar Backup. Leve o arquivo até lá em um pen drive.',
         'In order, and as Hades left them.': 'Em ordem, e como o Hades os deixou.',
@@ -23271,6 +23740,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'É pequena demais para um espaço para filmes: são necessários {0}.',
         'It makes its settings the first time that it starts.': 'Ele cria suas configurações na primeira vez que inicia.',
         'It reads at {0} MB/s.': 'Lê a {0} MB/s.',
+        'It takes as long as filling the drive, from minutes to hours.': 'Leva o mesmo tempo que encher a unidade, de minutos a horas.',
         'It was not completed.': 'Não foi concluída.',
         'It was not read.': 'Não foi lido.',
         'It was read back, and it is whole': 'Ela foi relida e está inteira',
@@ -23328,6 +23798,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Nenhuma das {0} unidades USB conectadas pode ser usada aqui: "Não vê a sua unidade?" explica o motivo.',
         'None of them changes anything until you say so': 'Nenhuma delas muda nada até você mandar',
         'Not as it was written: {0}.': 'Não está como foi gravado: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': 'Não foi possível sobrescrever tudo o que ela guardava: a unidade pode estar falhando. O Hades ainda está nela, mas não funciona mais: você pode removê-lo sem sobrescrever. Se o que ela guardava importa, não dê a unidade a ninguém.',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': 'Não foi possível sobrescrever tudo o que ela guardava: a unidade pode estar falhando. Se o que ela guardava importa, não a dê a ninguém.',
         'Not offered: {0}': 'Não oferecido: {0}',
         'Not written: {0}': 'Não gravado: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'Nada assinado pelo LibreELEC Hades garante este arquivo.',
@@ -23354,6 +23826,11 @@ TEXTS = {
         'Only on a USB drive': 'Só em uma unidade USB',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': 'Só para a unidade do Hades, que usa isso na primeira inicialização e depois apaga. Como em qualquer PC, a unidade guarda a senha do Wi-Fi: quem estiver com ela na mão poderia lê-la.',
         'Only the keys written in this program are used.': 'São usadas apenas as chaves escritas neste programa.',
+        'Overwrite everything it held too': 'Sobrescrever também tudo o que ela guardava',
+        'Overwrite everything it held too? (yes/no)': 'Sobrescrever também tudo o que ela guardava? (sim/não)',
+        'Overwriting: {0}% ({1} / {2})': 'Sobrescrita: {0}% ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Sobrescrita: {0}% ({1} / {2}). Faltam cerca de {3} h {4} min.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Sobrescrita: {0}% ({1} / {2}). Faltam cerca de {3} min.',
         'Part of the USB drive for your films, which this PC and Hades both see': 'Uma parte da unidade USB para seus filmes, que este PC e o Hades veem',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Uma parte da unidade USB onde fica o Hades, para seus filmes, sua música e suas fotos. É feito quando o Hades é instalado do zero: uma atualização não o faz nem mexe nele.',
         'Partition {0}: {1}, {2}': 'Partição {0}: {1}, {2}',
@@ -23426,6 +23903,7 @@ TEXTS = {
         'stays as it is': 'fica como está',
         'stereo': 'estéreo',
         'Stop': 'Parar',
+        'Stop overwriting': 'Parar de sobrescrever',
         'Stopped.': 'Interrompido.',
         'Stopped. The drive is left without a valid system: write it again.': 'Interrompido. A unidade ficou sem um sistema válido: grave-a de novo.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Interrompido. O que chegou foi mantido: execute o mesmo download de novo para continuar daí.',
@@ -23655,6 +24133,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': 'Gravando. Não desconecte a unidade até isto dizer que terminou.',
         'Writing: {0}% ({1} / {2})': 'Gravação: {0}% ({1} / {2})',
         'yes': 'sim',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': 'Você interrompeu a sobrescrita em {0} de {1}: o que restava ainda poderia ser recuperado.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': 'Seus add-ons, a marca e o modelo da TV, do som, dos discos, da placa de vídeo e do PC, os servidores públicos usados e seu fuso horário. O nome de um filme ou de uma unidade pode ficar em alguma linha.',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'Seus add-ons, suas contas e suas configurações, em um arquivo deste PC com senha',
         'Your graphics card, your TV and your sound, before you install anything': 'Sua placa de vídeo, sua TV e seu som, antes de instalar qualquer coisa',
@@ -23726,6 +24205,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films: tantos GB de uma unidade USB ou de um cartão de memória são para o Hades e o que ele guarda, e o resto é um espaço para filmes, música e fotografias que o Windows, o Mac e o Linux abrem como qualquer outra unidade.',
         '--language: one of {0}, not {1}': '--language: um de {0}, não {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: pergunta aqui o idioma, o fuso horário, o nome, o Wi-Fi e as pastas partilhadas, e o Hades não os pergunta na TV.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: também sobrescreve tudo o que ela guardava, para que nenhum programa de recuperação o encontre; pode demorar horas.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: para um LibreELEC Hades que arranca com o Secure Boot: a chave e o certificado dele são verificados, a prova assinada da atualização é exigida e este PC fica a conhecer a unidade. Não ativa o Secure Boot: para isso é preciso voltar a gravar a partição do sistema dele, e aqui só o "write" o faz.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: arranca com o Secure Boot, com uma chave deste PC que é criada aqui e guardada só no armazenamento da unidade (é preciso o programa openssl).',
         '4K up to {0} Hz': '4K até {0} Hz',
@@ -23738,13 +24218,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Uma barra de som ou um recetor conta aqui quando está ligado.',
         'Advanced': 'Avançado',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': 'Depois de --films vem quanto é para o Hades e o que ele guarda, em GB: {0} ou mais.',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'Um SSD ou uma pen USB pode manter restos antigos onde nenhum programa chega: mude também as palavras-passe importantes.',
         'An update is the .tar file of a release.': 'Uma atualização é o ficheiro .tar de uma versão.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Uma atualização ficou a meio: o Hades conclui-a, ou volta à anterior, ao arrancar.',
         'Appearance': 'Aspeto',
         'Ask me on the TV': 'Perguntar na TV',
         'Asking GitHub for the releases of LibreELEC Hades...': 'A consultar o GitHub sobre as versões do LibreELEC Hades...',
         'Back': 'Voltar',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': 'Antes de a dar a alguém, remova o Hades dela e formate-a por completo: uma formatação rápida não escreve por cima do que lá estava.',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': 'Antes de a dar a alguém, remova o Hades dela e escolha aí sobrescrever tudo o que ela guardava.',
         'Cancel': 'Cancelar',
         'Cancelled.': 'Cancelado.',
         'Cancelled. Nothing was changed.': 'Cancelado. Não foi alterado nada.',
@@ -23778,6 +24259,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': 'A copiar. Não desligue as unidades até aqui dizer que terminou.',
         'Copying...': 'A copiar...',
         'Copying: {0}% ({1} / {2})': 'A copiar: {0}% ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C interrompe a sobrescrita: o Hades é removido na mesma, mas o que restar ainda poderia ser recuperado.',
         'Dark': 'Escuro',
         'Delete the damaged list of this PC? (yes/no)': 'Eliminar a lista danificada deste PC? (sim/não)',
         'Delete the request': 'Eliminar o pedido',
@@ -23814,6 +24296,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': 'Todas as versões da lista foram retiradas.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Vai tudo com ele: as definições, os add-ons com as suas contas, a biblioteca e a chave do Secure Boot ({0}).',
         'Everything is in its place': 'Está tudo no sítio',
+        'Everything it held was overwritten ({0}).': 'Tudo o que ela guardava foi sobrescrito ({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': 'Perde-se tudo o que lá está. Escreva o nome da unidade ({0}) para a apagar e mudar o Hades para ela:',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Tudo o que ela contém será perdido. Escreva o nome da unidade ({0}) para a apagar e gravar a imagem:',
         'EVERYTHING on this disk will be ERASED': 'TUDO neste disco será APAGADO',
@@ -23848,7 +24331,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'O Hades escreve na unidade dele o que acontece enquanto funciona, para descobrir porque é que algo não está bem.',
         'How it is put back': 'Como é restaurada',
         'How much is for Hades': 'Quanto é para o Hades',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'Se vai dar ou vender a unidade: assim nenhum programa de recuperação encontra as suas contas nem as suas definições.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Se acabou de ligar a sua, aguarde alguns segundos e clique em "Atualizar lista".',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': 'Se interromper a sobrescrita, o Hades é removido na mesma, mas o que restar ainda poderia ser recuperado.',
         'IMAGE': 'IMAGEM',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'No Hades: as definições do LibreELEC, Sistema, Restaurar cópia de segurança. Leve o ficheiro para lá numa pen USB.',
         'In order, and as Hades left them.': 'Em ordem, e como o Hades os deixou.',
@@ -23888,6 +24373,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'É demasiado pequena para um espaço para filmes: são precisos {0}.',
         'It makes its settings the first time that it starts.': 'Cria as suas definições na primeira vez que arranca.',
         'It reads at {0} MB/s.': 'Lê a {0} MB/s.',
+        'It takes as long as filling the drive, from minutes to hours.': 'Demora o mesmo que encher a unidade, de minutos a horas.',
         'It was not completed.': 'Não foi concluída.',
         'It was not read.': 'Não foi lido.',
         'It was read back, and it is whole': 'Foi relida e está inteira',
@@ -23945,6 +24431,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Nenhuma das {0} unidades USB ligadas pode ser usada aqui: "Não vê a sua unidade?" explica porquê.',
         'None of them changes anything until you say so': 'Nenhuma muda nada até o dizer',
         'Not as it was written: {0}.': 'Não está como foi escrito: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': 'Não foi possível sobrescrever tudo o que ela guardava: a unidade pode estar a falhar. O Hades ainda está nela, mas já não funciona: pode removê-lo sem sobrescrever. Se o que ela guardava importa, não dê a unidade a ninguém.',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': 'Não foi possível sobrescrever tudo o que ela guardava: a unidade pode estar a falhar. Se o que ela guardava importa, não a dê a ninguém.',
         'Not offered: {0}': 'Não oferecido: {0}',
         'Not written: {0}': 'Não gravado: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'Nada assinado pelo LibreELEC Hades garante este ficheiro.',
@@ -23971,6 +24459,11 @@ TEXTS = {
         'Only on a USB drive': 'Só numa unidade USB',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': 'Só para a unidade do Hades, que o usa no primeiro arranque e depois o apaga. Como em qualquer PC, a unidade guarda a palavra-passe do Wi-Fi: quem a tiver na mão poderia lê-la.',
         'Only the keys written in this program are used.': 'São usadas apenas as chaves escritas neste programa.',
+        'Overwrite everything it held too': 'Sobrescrever também tudo o que ela guardava',
+        'Overwrite everything it held too? (yes/no)': 'Sobrescrever também tudo o que ela guardava? (sim/não)',
+        'Overwriting: {0}% ({1} / {2})': 'Sobrescrita: {0}% ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Sobrescrita: {0}% ({1} / {2}). Faltam cerca de {3} h {4} min.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Sobrescrita: {0}% ({1} / {2}). Faltam cerca de {3} min.',
         'Part of the USB drive for your films, which this PC and Hades both see': 'Uma parte da unidade USB para os seus filmes, que este PC e o Hades veem',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Uma parte da unidade USB onde fica o Hades, para os seus filmes, a sua música e as suas fotografias. É feito quando o Hades é instalado de raiz: uma atualização não o faz nem lhe toca.',
         'Partition {0}: {1}, {2}': 'Partição {0}: {1}, {2}',
@@ -24043,6 +24536,7 @@ TEXTS = {
         'stays as it is': 'fica como está',
         'stereo': 'estéreo',
         'Stop': 'Parar',
+        'Stop overwriting': 'Parar a sobrescrita',
         'Stopped.': 'Interrompido.',
         'Stopped. The drive is left without a valid system: write it again.': 'Interrompido. A unidade ficou sem um sistema válido: grave-a de novo.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Interrompido. O que chegou foi mantido: execute a mesma transferência de novo para continuar daí.',
@@ -24272,6 +24766,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': 'A gravar. Não retire a unidade até isto dizer que terminou.',
         'Writing: {0}% ({1} / {2})': 'Gravação: {0}% ({1} / {2})',
         'yes': 'sim',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': 'Interrompeu a sobrescrita em {0} de {1}: o que restava ainda poderia ser recuperado.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': 'Os seus add-ons, a marca e o modelo da TV, do som, dos discos, da placa gráfica e do PC, os servidores públicos usados e o seu fuso horário. O nome de um filme ou de uma unidade pode ficar nalguma linha.',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'Os seus add-ons, as suas contas e as suas definições, num ficheiro deste PC com palavra-passe',
         'Your graphics card, your TV and your sound, before you install anything': 'A sua placa gráfica, a sua TV e o seu som, antes de instalar seja o que for',
@@ -24343,6 +24838,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': "--films: zoveel GB van een USB-station of geheugenkaart is voor Hades en wat het bewaart, en de rest is een ruimte voor films, muziek en foto's die Windows, Mac en Linux openen als elk ander station.",
         '--language: one of {0}, not {1}': '--language: een van {0}, niet {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: vraagt hier naar de taal, de tijdzone, de naam, de wifi en de gedeelde mappen, en Hades vraagt er op de tv niet naar.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: ook alles wat erop stond wordt overschreven, zodat geen herstelprogramma het vindt; dat kan uren duren.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: voor een LibreELEC Hades dat met Secure Boot start: de sleutel en het certificaat worden gecontroleerd, het ondertekende bewijs van de update is vereist en deze pc leert het station kennen. Secure Boot wordt hiermee niet ingeschakeld: daarvoor moet de systeempartitie opnieuw worden geschreven, en dat doet hier alleen "write".',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: het start met Secure Boot, met een sleutel van deze pc die hier wordt gemaakt en alleen in de opslag van het station wordt bewaard (hiervoor is het programma openssl nodig).',
         '4K up to {0} Hz': '4K tot {0} Hz',
@@ -24355,13 +24851,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Een soundbar of een receiver telt hier mee wanneer die aanstaat.',
         'Advanced': 'Geavanceerd',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': 'Na --films komt hoeveel er voor Hades is en wat het bewaart, in GB: {0} of meer.',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'Een SSD of USB-stick kan oude resten bewaren waar geen programma bij kan: wijzig ook de wachtwoorden die belangrijk zijn.',
         'An update is the .tar file of a release.': 'Een update is het .tar-bestand van een release.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Een update is afgebroken: Hades maakt die af, of gaat terug naar de vorige, wanneer het start.',
         'Appearance': 'Weergave',
         'Ask me on the TV': 'Op de tv vragen',
         'Asking GitHub for the releases of LibreELEC Hades...': 'GitHub wordt om de releases van LibreELEC Hades gevraagd...',
         'Back': 'Terug',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': 'Verwijder Hades ervan voordat u het aan iemand geeft, en formatteer het volledig: een snelle formattering overschrijft niet wat erop stond.',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': 'Verwijder Hades ervan voordat u het aan iemand geeft, en kies daar om alles wat erop stond te overschrijven.',
         'Cancel': 'Annuleren',
         'Cancelled.': 'Geannuleerd.',
         'Cancelled. Nothing was changed.': 'Geannuleerd. Er is niets gewijzigd.',
@@ -24395,6 +24892,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': 'Bezig met kopiëren. Koppel de stations niet los totdat hier staat dat het klaar is.',
         'Copying...': 'Kopiëren...',
         'Copying: {0}% ({1} / {2})': 'Kopiëren: {0}% ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C stopt het overschrijven: Hades wordt toch verwijderd, maar wat overblijft kan nog worden hersteld.',
         'Dark': 'Donker',
         'Delete the damaged list of this PC? (yes/no)': 'De beschadigde lijst van deze pc verwijderen? (ja/nee)',
         'Delete the request': 'Het verzoek verwijderen',
@@ -24431,6 +24929,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': 'Elke release van de lijst is ingetrokken.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Alles gaat mee: de instellingen, de add-ons met hun accounts, de bibliotheek en de sleutel van Secure Boot ({0}).',
         'Everything is in its place': 'Alles staat op zijn plaats',
+        'Everything it held was overwritten ({0}).': 'Alles wat erop stond is overschreven ({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': 'Alles erop gaat verloren. Typ de naam van het station ({0}) om het te wissen en Hades ernaartoe te verplaatsen:',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Alles erop gaat verloren. Typ de naam van het station ({0}) om het te wissen en het image te schrijven:',
         'EVERYTHING on this disk will be ERASED': 'ALLES op deze schijf wordt GEWIST',
@@ -24465,7 +24964,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades schrijft op zijn station wat er gebeurt terwijl het draait, om uit te zoeken waarom iets niet goed gaat.',
         'How it is put back': 'Hoe u ze terugzet',
         'How much is for Hades': 'Hoeveel er voor Hades is',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'Als u het station weggeeft of verkoopt: zo vindt geen herstelprogramma uw accounts en uw instellingen.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Als u de uwe net hebt aangesloten, wacht dan een paar seconden en klik op "Lijst vernieuwen".',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': 'Als u het overschrijven stopt, wordt Hades toch verwijderd, maar wat overblijft kan nog worden hersteld.',
         'IMAGE': 'IMAGE',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'In Hades: de instellingen van LibreELEC, Systeem, Terugzetten backup. Neem het bestand op een USB-stick mee.',
         'In order, and as Hades left them.': 'In orde, en zoals Hades ze heeft achtergelaten.',
@@ -24505,6 +25006,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'Het is te klein voor een ruimte voor films: daarvoor is {0} nodig.',
         'It makes its settings the first time that it starts.': 'Het maakt zijn instellingen de eerste keer dat het start.',
         'It reads at {0} MB/s.': 'Het leest met {0} MB/s.',
+        'It takes as long as filling the drive, from minutes to hours.': 'Het duurt even lang als het station vullen, van minuten tot uren.',
         'It was not completed.': 'Het is niet voltooid.',
         'It was not read.': 'Het is niet gelezen.',
         'It was read back, and it is whole': 'Ze is teruggelezen en is volledig',
@@ -24562,6 +25064,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Geen van de {0} aangesloten USB-stations kan hier worden gebruikt: "Ziet u uw station niet?" legt uit waarom.',
         'None of them changes anything until you say so': 'Geen ervan verandert iets voordat u het zegt',
         'Not as it was written: {0}.': 'Niet zoals het is geschreven: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': 'Niet alles wat erop stond kon worden overschreven: het station gaat misschien kapot. Hades staat er nog op, maar werkt niet meer: u kunt het verwijderen zonder te overschrijven. Als belangrijk is wat erop stond, geef het station dan niet weg.',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': 'Niet alles wat erop stond kon worden overschreven: het station gaat misschien kapot. Als belangrijk is wat erop stond, geef het dan niet weg.',
         'Not offered: {0}': 'Niet aangeboden: {0}',
         'Not written: {0}': 'Niet geschreven: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'Niets dat door LibreELEC Hades is ondertekend, staat in voor dit bestand.',
@@ -24588,6 +25092,11 @@ TEXTS = {
         'Only on a USB drive': 'Alleen op een USB-station',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': 'Alleen naar het station van Hades, dat het bij de eerste start gebruikt en daarna verwijdert. Zoals op elke pc bewaart het station het wachtwoord van de wifi: wie het in handen heeft, zou het kunnen lezen.',
         'Only the keys written in this program are used.': 'Alleen de sleutels die in dit programma staan worden gebruikt.',
+        'Overwrite everything it held too': 'Ook alles overschrijven wat erop stond',
+        'Overwrite everything it held too? (yes/no)': 'Ook alles overschrijven wat erop stond? (ja/nee)',
+        'Overwriting: {0}% ({1} / {2})': 'Overschrijven: {0}% ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Overschrijven: {0}% ({1} / {2}). Nog ongeveer {3} u {4} min.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Overschrijven: {0}% ({1} / {2}). Nog ongeveer {3} min.',
         'Part of the USB drive for your films, which this PC and Hades both see': 'Een deel van het USB-station voor uw films, dat deze pc en Hades allebei zien',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': "Een deel van het USB-station waar Hades op komt, voor uw films, uw muziek en uw foto's. Het wordt gemaakt als Hades helemaal nieuw wordt geïnstalleerd: een update maakt het niet en raakt het niet aan.",
         'Partition {0}: {1}, {2}': 'Partitie {0}: {1}, {2}',
@@ -24660,6 +25169,7 @@ TEXTS = {
         'stays as it is': 'blijft zoals het is',
         'stereo': 'stereo',
         'Stop': 'Stoppen',
+        'Stop overwriting': 'Stoppen met overschrijven',
         'Stopped.': 'Gestopt.',
         'Stopped. The drive is left without a valid system: write it again.': 'Gestopt. Het station heeft geen geldig systeem meer: schrijf het opnieuw.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Gestopt. Wat binnen is, blijft bewaard: voer dezelfde download opnieuw uit om daar verder te gaan.',
@@ -24889,6 +25399,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': 'Bezig met schrijven. Koppel het station niet los voordat hier staat dat het klaar is.',
         'Writing: {0}% ({1} / {2})': 'Schrijven: {0}% ({1} / {2})',
         'yes': 'ja',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': 'U hebt het overschrijven gestopt bij {0} van {1}: wat overbleef kan nog worden hersteld.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': 'Uw add-ons, merk en model van uw tv, geluid, schijven, grafische kaart en pc, de gebruikte openbare servers en uw tijdzone. In een regel kan de naam van een film of een station zijn blijven staan.',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'Uw add-ons, uw accounts en uw instellingen, in een bestand op deze pc met een wachtwoord',
         'Your graphics card, your TV and your sound, before you install anything': 'Uw grafische kaart, uw tv en uw geluid, voordat u iets installeert',
@@ -24960,6 +25471,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films: tyle GB napędu USB lub karty pamięci jest dla Hades i tego, co przechowuje, a reszta to miejsce na filmy, muzykę i zdjęcia, które Windows, Mac i Linux otwierają jak każdy inny napęd.',
         '--language: one of {0}, not {1}': '--language: jeden z {0}, a nie {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: pyta tutaj o język, strefę czasową, nazwę, Wi-Fi i udostępnione foldery, a Hades nie pyta o nie na telewizorze.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: nadpisuje też wszystko, co na nim było, żeby nie znalazł tego żaden program do odzyskiwania; może to potrwać godziny.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: dla LibreELEC Hades uruchamianego z Secure Boot: sprawdzany jest jego klucz i certyfikat, wymagany jest podpisany dowód aktualizacji, a ten komputer poznaje napęd. Nie włącza to Secure Boot: do tego trzeba ponownie zapisać jego partycję systemową, a tutaj robi to tylko „write”.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: uruchamia się z Secure Boot, z kluczem tego komputera, który jest tworzony tutaj i przechowywany tylko w magazynie napędu (wymaga to programu openssl).',
         '4K up to {0} Hz': '4K do {0} Hz',
@@ -24972,13 +25484,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Soundbar lub amplituner liczy się tutaj, gdy jest włączony.',
         'Advanced': 'Zaawansowane',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': 'Po --films podaje się, ile jest dla Hades i tego, co przechowuje, w GB: {0} lub więcej.',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'Dysk SSD lub pendrive może przechowywać stare resztki tam, gdzie nie sięga żaden program: zmień też ważne hasła.',
         'An update is the .tar file of a release.': 'Aktualizacja to plik .tar wydania.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Aktualizacja została przerwana: Hades dokończy ją albo wróci do poprzedniej wersji przy uruchomieniu.',
         'Appearance': 'Wygląd',
         'Ask me on the TV': 'Na telewizorze',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Pobieranie z GitHuba listy wydań LibreELEC Hades...',
         'Back': 'Wstecz',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': 'Zanim go komuś dasz, usuń z niego Hades i sformatuj go w całości: szybkie formatowanie nie nadpisuje tego, co na nim było.',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': 'Zanim go komuś dasz, usuń z niego Hades i wybierz tam nadpisanie wszystkiego, co na nim było.',
         'Cancel': 'Anuluj',
         'Cancelled.': 'Anulowano.',
         'Cancelled. Nothing was changed.': 'Anulowano. Nic nie zostało zmienione.',
@@ -25012,6 +25525,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': 'Kopiowanie. Nie odłączaj napędów, dopóki nie pojawi się tu informacja, że to koniec.',
         'Copying...': 'Kopiowanie...',
         'Copying: {0}% ({1} / {2})': 'Kopiowanie: {0}% ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C przerywa nadpisywanie: Hades i tak zostanie usunięty, ale to, co zostanie, będzie można jeszcze odzyskać.',
         'Dark': 'Ciemny',
         'Delete the damaged list of this PC? (yes/no)': 'Usunąć uszkodzoną listę tego komputera? (tak/nie)',
         'Delete the request': 'Usuń żądanie',
@@ -25048,6 +25562,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': 'Każde wydanie z listy zostało wycofane.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Wszystko idzie razem z nim: ustawienia, dodatki z ich kontami, biblioteka i klucz Secure Boot ({0}).',
         'Everything is in its place': 'Wszystko jest na swoim miejscu',
+        'Everything it held was overwritten ({0}).': 'Nadpisano wszystko, co na nim było ({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': 'Wszystko, co na nim jest, zostanie utracone. Wpisz nazwę napędu ({0}), aby go wymazać i przenieść na niego Hades:',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Wszystko na nim zostanie utracone. Wpisz nazwę napędu ({0}), aby go wymazać i zapisać obraz:',
         'EVERYTHING on this disk will be ERASED': 'WSZYSTKO na tym dysku zostanie WYMAZANE',
@@ -25082,7 +25597,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades zapisuje na swoim napędzie, co się dzieje, gdy działa, aby ustalić, dlaczego coś nie idzie dobrze.',
         'How it is put back': 'Jak ją przywrócić',
         'How much is for Hades': 'Ile jest dla Hades',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'Jeśli oddajesz lub sprzedajesz napęd: dzięki temu żaden program do odzyskiwania nie znajdzie Twoich kont ani ustawień.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Jeśli dysk został dopiero co podłączony, poczekaj kilka sekund i naciśnij „Odśwież listę”.',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': 'Jeśli przerwiesz nadpisywanie, Hades i tak zostanie usunięty, ale to, co zostanie, będzie można jeszcze odzyskać.',
         'IMAGE': 'OBRAZ',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'W Hades: ustawienia LibreELEC, System, Przywróć kopię zapasową. Zanieś tam plik na nośniku USB.',
         'In order, and as Hades left them.': 'W porządku i takie, jak zostawił je Hades.',
@@ -25122,6 +25639,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'Jest za mały na miejsce na filmy: potrzeba {0}.',
         'It makes its settings the first time that it starts.': 'Tworzy swoje ustawienia przy pierwszym uruchomieniu.',
         'It reads at {0} MB/s.': 'Odczytuje z prędkością {0} MB/s.',
+        'It takes as long as filling the drive, from minutes to hours.': 'Trwa to tyle, co zapełnienie napędu, od minut do godzin.',
         'It was not completed.': 'Nie dokończono.',
         'It was not read.': 'Nie odczytano go.',
         'It was read back, and it is whole': 'Została odczytana ponownie i jest cała',
@@ -25179,6 +25697,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Żaden z {0} podłączonych napędów USB nie może być tu użyty: „Nie widzisz swojego napędu?” wyjaśnia, dlaczego.',
         'None of them changes anything until you say so': 'Żadne niczego nie zmienia, dopóki tego nie zechcesz',
         'Not as it was written: {0}.': 'Inne niż to, co zapisano: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': 'Nie udało się nadpisać wszystkiego, co na nim było: napęd może się psuć. Hades nadal na nim jest, ale już nie działa: możesz go usunąć bez nadpisywania. Jeśli to, co na nim było, jest ważne, nie oddawaj napędu.',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': 'Nie udało się nadpisać wszystkiego, co na nim było: napęd może się psuć. Jeśli to, co na nim było, jest ważne, nie oddawaj go.',
         'Not offered: {0}': 'Nie oferowany: {0}',
         'Not written: {0}': 'Nie zapisano: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'Nic podpisanego przez LibreELEC Hades nie poświadcza tego pliku.',
@@ -25205,6 +25725,11 @@ TEXTS = {
         'Only on a USB drive': 'Tylko na napędzie USB',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': 'Tylko na napęd Hades, który użyje tego przy pierwszym starcie, a potem to usunie. Jak na każdym komputerze, napęd przechowuje hasło Wi-Fi: kto ma go w ręku, mógłby je odczytać.',
         'Only the keys written in this program are used.': 'Używane są tylko klucze zapisane w tym programie.',
+        'Overwrite everything it held too': 'Nadpisz też wszystko, co na nim było',
+        'Overwrite everything it held too? (yes/no)': 'Nadpisać też wszystko, co na nim było? (tak/nie)',
+        'Overwriting: {0}% ({1} / {2})': 'Nadpisywanie: {0}% ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Nadpisywanie: {0}% ({1} / {2}). Zostało około {3} godz. {4} min.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Nadpisywanie: {0}% ({1} / {2}). Zostało około {3} min.',
         'Part of the USB drive for your films, which this PC and Hades both see': 'Część napędu USB na Twoje filmy, którą widzą i ten komputer, i Hades',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Część napędu USB, na którym będzie Hades, na Twoje filmy, muzykę i zdjęcia. Powstaje, gdy Hades jest instalowany od nowa: aktualizacja ani go nie tworzy, ani nie rusza.',
         'Partition {0}: {1}, {2}': 'Partycja {0}: {1}, {2}',
@@ -25277,6 +25802,7 @@ TEXTS = {
         'stays as it is': 'zostaje bez zmian',
         'stereo': 'stereo',
         'Stop': 'Zatrzymaj',
+        'Stop overwriting': 'Przerwij nadpisywanie',
         'Stopped.': 'Zatrzymano.',
         'Stopped. The drive is left without a valid system: write it again.': 'Zatrzymano. Napęd został bez prawidłowego systemu: zapisz go ponownie.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Zatrzymano. To, co przyszło, zostało zachowane: uruchom to samo pobieranie ponownie, aby kontynuować od tego miejsca.',
@@ -25506,6 +26032,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': 'Zapisywanie. Nie odłączaj napędu, dopóki nie pojawi się informacja, że skończono.',
         'Writing: {0}% ({1} / {2})': 'Zapis: {0}% ({1} / {2})',
         'yes': 'tak',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': 'Nadpisywanie przerwano przy {0} z {1}: to, co zostało, można jeszcze odzyskać.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': 'Twoje dodatki, marka i model telewizora, dźwięku, dysków, karty graficznej i komputera, użyte serwery publiczne i Twoja strefa czasowa. W którymś wierszu może zostać nazwa filmu lub napędu.',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'Twoje dodatki, konta i ustawienia, w pliku na tym komputerze z hasłem',
         'Your graphics card, your TV and your sound, before you install anything': 'Twoja karta graficzna, telewizor i dźwięk, zanim cokolwiek zainstalujesz',
@@ -25577,6 +26104,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films: столько ГБ USB-накопителя или карты памяти отводится Hades и тому, что он хранит, а остальное — место для фильмов, музыки и фотографий, которое Windows, Mac и Linux открывают как любой другой накопитель.',
         '--language: one of {0}, not {1}': '--language: одно из {0}, а не {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: здесь спрашивает язык, часовой пояс, имя, Wi-Fi и общие папки, и Hades не спрашивает о них на телевизоре.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: также перезаписывается всё, что на нём было, чтобы этого не нашла ни одна программа восстановления; это может занять часы.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: для LibreELEC Hades, который запускается с Secure Boot: проверяются его ключ и сертификат, требуется подписанное подтверждение обновления, и этот компьютер узнаёт накопитель. Secure Boot это не включает: для этого нужно заново записать его системный раздел, а здесь это делает только «write».',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: он запускается с Secure Boot, с ключом этого компьютера, который создаётся здесь и хранится только в хранилище накопителя (для этого нужна программа openssl).',
         '4K up to {0} Hz': '4K до {0} Гц',
@@ -25589,13 +26117,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Саундбар или ресивер учитывается здесь, когда он включён.',
         'Advanced': 'Дополнительно',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': 'После --films указывается, сколько отводится Hades и тому, что он хранит, в ГБ: {0} или больше.',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'SSD или флешка могут хранить старые остатки там, куда не доходит ни одна программа: смените и важные пароли.',
         'An update is the .tar file of a release.': 'Обновление — это файл .tar выпуска.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Обновление было прервано: Hades завершит его или вернётся к предыдущему при запуске.',
         'Appearance': 'Вид',
         'Ask me on the TV': 'На телевизоре',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Запрос у GitHub списка выпусков LibreELEC Hades...',
         'Back': 'Назад',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': 'Прежде чем отдать его кому-либо, удалите с него Hades и отформатируйте его полностью: быстрое форматирование не перезаписывает то, что на нём было.',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': 'Прежде чем отдать его кому-либо, удалите с него Hades и выберите там перезапись всего, что на нём было.',
         'Cancel': 'Отмена',
         'Cancelled.': 'Отменено.',
         'Cancelled. Nothing was changed.': 'Отменено. Ничего не изменено.',
@@ -25629,6 +26158,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': 'Копирование. Не отключайте накопители, пока здесь не будет сказано, что всё готово.',
         'Copying...': 'Копирование...',
         'Copying: {0}% ({1} / {2})': 'Копирование: {0}% ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C останавливает перезапись: Hades всё равно будет удалён, но оставшееся ещё можно будет восстановить.',
         'Dark': 'Тёмный',
         'Delete the damaged list of this PC? (yes/no)': 'Удалить повреждённый список этого компьютера? (да/нет)',
         'Delete the request': 'Удалить запрос',
@@ -25665,6 +26195,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': 'Все выпуски из списка отозваны.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Вместе с ним переходит всё: его настройки, дополнения с их учётными записями, библиотека и его ключ Secure Boot ({0}).',
         'Everything is in its place': 'Всё на своих местах',
+        'Everything it held was overwritten ({0}).': 'Всё, что на нём было, перезаписано ({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': 'Всё на нём будет потеряно. Введите имя накопителя ({0}), чтобы стереть его и перенести на него Hades:',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Всё на нём будет потеряно. Введите имя накопителя ({0}), чтобы стереть его и записать образ:',
         'EVERYTHING on this disk will be ERASED': 'ВСЁ на этом диске будет СТЁРТО',
@@ -25699,7 +26230,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades записывает на свой накопитель, что происходит во время работы, чтобы выяснить, почему что-то идёт не так.',
         'How it is put back': 'Как вернуть настройки',
         'How much is for Hades': 'Сколько отводится Hades',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'Если вы отдаёте или продаёте накопитель: так ни одна программа восстановления не найдёт ваши учётные записи и настройки.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Если свой вы только что подключили, подождите несколько секунд и нажмите «Обновить список».',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': 'Если остановить перезапись, Hades всё равно будет удалён, но оставшееся ещё можно будет восстановить.',
         'IMAGE': 'ОБРАЗ',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'В Hades: настройки LibreELEC, Система, Восстановить из резервной копии. Перенесите туда файл на USB-накопителе.',
         'In order, and as Hades left them.': 'В порядке и такие, какими их оставил Hades.',
@@ -25739,6 +26272,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'Он слишком мал для места для фильмов: нужно {0}.',
         'It makes its settings the first time that it starts.': 'Он создаёт свои настройки при первом запуске.',
         'It reads at {0} MB/s.': 'Читает со скоростью {0} МБ/с.',
+        'It takes as long as filling the drive, from minutes to hours.': 'Это занимает столько же, сколько заполнение накопителя: от минут до часов.',
         'It was not completed.': 'Не завершено.',
         'It was not read.': 'Не прочитано.',
         'It was read back, and it is whole': 'Она прочитана заново и цела',
@@ -25796,6 +26330,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Ни один из {0} подключённых USB-накопителей нельзя использовать здесь: «Не видите свой накопитель?» объясняет почему.',
         'None of them changes anything until you say so': 'Ни один из них ничего не меняет, пока вы не скажете',
         'Not as it was written: {0}.': 'Не такое, каким было записано: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': 'Не удалось перезаписать всё, что на нём было: накопитель может выходить из строя. Hades всё ещё на нём, но больше не работает: его можно удалить без перезаписи. Если то, что на нём было, важно, не отдавайте накопитель.',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': 'Не удалось перезаписать всё, что на нём было: накопитель может выходить из строя. Если то, что на нём было, важно, не отдавайте его.',
         'Not offered: {0}': 'Не предлагается: {0}',
         'Not written: {0}': 'Не записывается: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'Ничто, подписанное LibreELEC Hades, не подтверждает этот файл.',
@@ -25822,6 +26358,11 @@ TEXTS = {
         'Only on a USB drive': 'Только на USB-накопителе',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': 'Только на накопитель Hades: он использует это при первом запуске, а затем удаляет. Как и на любом ПК, пароль Wi-Fi хранится на накопителе: его мог бы прочитать тот, у кого накопитель в руках.',
         'Only the keys written in this program are used.': 'Используются только ключи, записанные в этой программе.',
+        'Overwrite everything it held too': 'Перезаписать и всё, что на нём было',
+        'Overwrite everything it held too? (yes/no)': 'Перезаписать и всё, что на нём было? (да/нет)',
+        'Overwriting: {0}% ({1} / {2})': 'Перезапись: {0}% ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Перезапись: {0}% ({1} / {2}). Осталось около {3} ч {4} мин.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Перезапись: {0}% ({1} / {2}). Осталось около {3} мин.',
         'Part of the USB drive for your films, which this PC and Hades both see': 'Часть USB-накопителя для ваших фильмов, которую видят и этот компьютер, и Hades',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Часть USB-накопителя, на котором будет Hades, для ваших фильмов, музыки и фотографий. Она создаётся, когда Hades устанавливается с нуля: обновление её не создаёт и не трогает.',
         'Partition {0}: {1}, {2}': 'Раздел {0}: {1}, {2}',
@@ -25894,6 +26435,7 @@ TEXTS = {
         'stays as it is': 'остаётся как есть',
         'stereo': 'стерео',
         'Stop': 'Остановить',
+        'Stop overwriting': 'Остановить перезапись',
         'Stopped.': 'Остановлено.',
         'Stopped. The drive is left without a valid system: write it again.': 'Остановлено. На накопителе нет допустимой системы: запишите её снова.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Остановлено. Полученное сохранено: запустите то же скачивание снова, чтобы продолжить с этого места.',
@@ -26123,6 +26665,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': 'Идёт запись. Не отключайте накопитель, пока здесь не будет сказано, что всё готово.',
         'Writing: {0}% ({1} / {2})': 'Запись: {0}% ({1} / {2})',
         'yes': 'да',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': 'Вы остановили перезапись на {0} из {1}: оставшееся ещё можно восстановить.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': 'Ваши дополнения, марка и модель телевизора, звука, дисков, видеокарты и компьютера, использованные общедоступные серверы и ваш часовой пояс. В какой-нибудь строке может остаться название фильма или накопителя.',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'Ваши дополнения, учётные записи и настройки — в файле на этом ПК с паролем',
         'Your graphics card, your TV and your sound, before you install anything': 'Ваша видеокарта, телевизор и звук — до того, как что-то устанавливать',
@@ -26194,6 +26737,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': "--films: bir USB sürücünün veya bellek kartının bu kadar GB'ı Hades ve sakladıkları içindir; kalanı Windows, Mac ve Linux'un diğer sürücüler gibi açtığı film, müzik ve fotoğraf alanıdır.",
         '--language: one of {0}, not {1}': '--language: {0} değerlerinden biri olmalı, {1} değil',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': "--leave-ready: dili, saat dilimini, adı, Wi-Fi'yi ve paylaşılan klasörleri burada sorar; Hades bunları televizyonda sormaz.",
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: içindeki her şeyin üzerine de yazılır, böylece hiçbir kurtarma programı bulamaz; saatler sürebilir.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: Secure Boot ile başlayan bir LibreELEC Hades için: anahtarı ve sertifikası denetlenir, güncellemenin imzalı kanıtı istenir ve bu bilgisayar sürücüyü tanır. Secure Boot\'u açmaz: bunun için sistem bölümünün yeniden yazılması gerekir ve bunu burada yalnızca "write" yapar.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot ile, burada oluşturulan ve yalnızca sürücünün deposunda saklanan bu bilgisayara ait bir anahtarla başlar (openssl programı gerekir).',
         '4K up to {0} Hz': "4K, {0} Hz'ye kadar",
@@ -26206,13 +26750,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'Ses çubuğu ya da alıcı, açıkken burada sayılır.',
         'Advanced': 'Gelişmiş',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': "--films'ten sonra Hades ve sakladıkları için ne kadar ayrılacağı GB olarak yazılır: {0} veya daha fazla.",
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'Bir SSD veya USB bellek, hiçbir programın ulaşamadığı yerlerde eski kalıntılar tutabilir: önemli parolaları da değiştirin.',
         'An update is the .tar file of a release.': 'Güncelleme, bir sürümün .tar dosyasıdır.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Bir güncelleme yarıda kaldı: Hades başlarken onu tamamlar ya da öncekine döner.',
         'Appearance': 'Görünüm',
         'Ask me on the TV': 'Televizyonda sor',
         'Asking GitHub for the releases of LibreELEC Hades...': "GitHub'dan LibreELEC Hades sürümleri isteniyor...",
         'Back': 'Geri',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': "Birine vermeden önce Hades'i ondan kaldırın ve tamamını biçimlendirin: hızlı biçimlendirme, içindekilerin üzerine yazmaz.",
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': "Birine vermeden önce Hades'i ondan kaldırın ve orada içindeki her şeyin üzerine yazmayı seçin.",
         'Cancel': 'İptal',
         'Cancelled.': 'İptal edildi.',
         'Cancelled. Nothing was changed.': 'İptal edildi. Hiçbir şey değiştirilmedi.',
@@ -26246,6 +26791,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': 'Kopyalanıyor. Burada bittiği yazana kadar sürücüleri çıkarmayın.',
         'Copying...': 'Kopyalanıyor...',
         'Copying: {0}% ({1} / {2})': 'Kopyalanıyor: %{0} ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C üzerine yazmayı durdurur: Hades yine de kaldırılır, ama kalanlar hâlâ kurtarılabilir.',
         'Dark': 'Koyu',
         'Delete the damaged list of this PC? (yes/no)': 'Bu bilgisayarın bozuk listesi silinsin mi? (evet/hayır)',
         'Delete the request': 'İsteği sil',
@@ -26282,6 +26828,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': 'Listedeki her sürüm geri çekildi.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'Her şey onunla gider: ayarları, hesaplarıyla birlikte eklentileri, kitaplık ve Secure Boot anahtarı ({0}).',
         'Everything is in its place': 'Her şey yerinde',
+        'Everything it held was overwritten ({0}).': 'İçindeki her şeyin üzerine yazıldı ({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': "Üzerindeki her şey kaybolur. Silip Hades'i ona taşımak için sürücünün adını ({0}) yazın:",
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Üzerindeki her şey kaybolur. Silmek ve görüntüyü yazmak için sürücünün adını ({0}) yazın:',
         'EVERYTHING on this disk will be ERASED': 'Bu diskteki HER ŞEY SİLİNECEK',
@@ -26316,7 +26863,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades, bir şeyin neden yolunda gitmediğini anlamak için çalışırken olanları kendi sürücüsüne yazar.',
         'How it is put back': 'Nasıl geri yüklenir',
         'How much is for Hades': 'Hades için ne kadar',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'Sürücüyü birine verecek veya satacaksanız: böylece hiçbir kurtarma programı hesaplarınızı ve ayarlarınızı bulamaz.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Sürücünüzü yeni taktıysanız birkaç saniye bekleyin ve "Listeyi yenile"ye basın.',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': 'Üzerine yazmayı durdurursanız Hades yine de kaldırılır, ama kalanlar hâlâ kurtarılabilir.',
         'IMAGE': 'GÖRÜNTÜ',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': "Hades'te: LibreELEC ayarları, Sistem, Yedeklemeyi Geri Yükle. Dosyayı oraya bir USB sürücüyle götürün.",
         'In order, and as Hades left them.': "Düzgün ve Hades'in bıraktığı gibi.",
@@ -26356,6 +26905,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': 'Film alanı için çok küçük: bunun için {0} gerekir.',
         'It makes its settings the first time that it starts.': 'Ayarlarını ilk başlatıldığında oluşturur.',
         'It reads at {0} MB/s.': '{0} MB/sn hızla okuyor.',
+        'It takes as long as filling the drive, from minutes to hours.': 'Sürücüyü doldurmak kadar sürer: dakikalardan saatlere.',
         'It was not completed.': 'Tamamlanmadı.',
         'It was not read.': 'Okunmadı.',
         'It was read back, and it is whole': 'Geri okundu ve eksiksiz',
@@ -26413,6 +26963,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Takılı {0} USB sürücüden hiçbiri burada kullanılamaz: "Sürücünüzü görmüyor musunuz?" nedenini söyler.',
         'None of them changes anything until you say so': 'Siz söyleyene kadar hiçbiri bir şey değiştirmez',
         'Not as it was written: {0}.': 'Yazıldığı gibi değil: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': 'İçindeki her şeyin üzerine yazılamadı: sürücü bozuluyor olabilir. Hades hâlâ üzerinde ama artık çalışmıyor: üzerine yazmadan kaldırabilirsiniz. İçindekiler önemliyse sürücüyü kimseye vermeyin.',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': 'İçindeki her şeyin üzerine yazılamadı: sürücü bozuluyor olabilir. İçindekiler önemliyse onu kimseye vermeyin.',
         'Not offered: {0}': 'Sunulmuyor: {0}',
         'Not written: {0}': 'Yazılmadı: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': "LibreELEC Hades'in imzaladığı hiçbir şey bu dosyayı doğrulamıyor.",
@@ -26439,6 +26991,11 @@ TEXTS = {
         'Only on a USB drive': 'Yalnızca USB sürücüde',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': "Yalnızca Hades'in sürücüsüne; Hades bunu ilk başlatmada kullanır, sonra siler. Her bilgisayarda olduğu gibi Wi-Fi parolası sürücüde kalır: sürücüyü elinde tutan biri onu okuyabilir.",
         'Only the keys written in this program are used.': 'Yalnızca bu programda yazılı anahtarlar kullanılır.',
+        'Overwrite everything it held too': 'İçindeki her şeyin üzerine de yaz',
+        'Overwrite everything it held too? (yes/no)': 'İçindeki her şeyin üzerine de yazılsın mı? (evet/hayır)',
+        'Overwriting: {0}% ({1} / {2})': 'Üzerine yazılıyor: %{0} ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': 'Üzerine yazılıyor: %{0} ({1} / {2}). Yaklaşık {3} sa {4} dk kaldı.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': 'Üzerine yazılıyor: %{0} ({1} / {2}). Yaklaşık {3} dk kaldı.',
         'Part of the USB drive for your films, which this PC and Hades both see': "USB sürücünün filmleriniz için ayrılan, hem bu bilgisayarın hem Hades'in gördüğü bir bölümü",
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': "Hades'in gideceği USB sürücünün filmleriniz, müziğiniz ve fotoğraflarınız için bir bölümü. Hades sıfırdan kurulurken oluşturulur: güncelleme onu ne oluşturur ne de ona dokunur.",
         'Partition {0}: {1}, {2}': 'Bölüm {0}: {1}, {2}',
@@ -26511,6 +27068,7 @@ TEXTS = {
         'stays as it is': 'olduğu gibi kalır',
         'stereo': 'stereo',
         'Stop': 'Durdur',
+        'Stop overwriting': 'Üzerine yazmayı durdur',
         'Stopped.': 'Durduruldu.',
         'Stopped. The drive is left without a valid system: write it again.': 'Durduruldu. Sürücüde geçerli bir sistem kalmadı: yeniden yazın.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Durduruldu. Gelenler saklandı: kaldığı yerden devam etmek için aynı indirmeyi yeniden çalıştırın.',
@@ -26740,6 +27298,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': 'Yazılıyor. Burada bittiği yazana kadar sürücüyü çıkarmayın.',
         'Writing: {0}% ({1} / {2})': 'Yazılıyor: %{0} ({1} / {2})',
         'yes': 'evet',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': 'Üzerine yazmayı {0} / {1} noktasında durdurdunuz: kalanlar hâlâ kurtarılabilir.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': 'Eklentileriniz; televizyonunuzun, sesinizin, disklerinizin, ekran kartınızın ve bilgisayarınızın markası ve modeli; kullanılan genel sunucular ve saat diliminiz. Bir satırda bir filmin ya da bir sürücünün adı kalmış olabilir.',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'Eklentileriniz, hesaplarınız ve ayarlarınız, bu bilgisayarda parolalı bir dosyada',
         'Your graphics card, your TV and your sound, before you install anything': 'Bir şey yüklemeden önce ekran kartınız, televizyonunuz ve sesiniz',
@@ -26811,6 +27370,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films：USB 驱动器或存储卡中有这么多 GB 给 Hades 及其保存的内容，其余是存放影片、音乐和照片的空间，Windows、Mac 和 Linux 可以像其他驱动器一样打开它。',
         '--language: one of {0}, not {1}': '--language：必须是 {0} 之一，而不是 {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready：在此询问语言、时区、名称、Wi-Fi 和共享文件夹，Hades 不会在电视上询问。',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite：同时覆盖它保存过的所有内容，使任何恢复软件都找不到；可能需要数小时。',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot：用于以 Secure Boot 启动的 LibreELEC Hades：会检查它的密钥和证书，要求提供更新的已签名证明，并让这台电脑认识该驱动器。它不会开启 Secure Boot：那需要重新写入它的系统分区，而在这里只有“write”会这样做。',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot：以 Secure Boot 启动，使用这台电脑的密钥，该密钥在此生成，只保存在驱动器的存储中（需要 openssl 程序）。',
         '4K up to {0} Hz': '4K，最高 {0} Hz',
@@ -26823,13 +27383,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': '回音壁或功放开启时也计算在内。',
         'Advanced': '高级',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': '--films 后面填写给 Hades 及其保存内容的大小，以 GB 为单位：{0} 或更多。',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': '固态硬盘或 U 盘可能在任何程序都无法触及的地方保留旧的残余：重要的密码也请更改。',
         'An update is the .tar file of a release.': '更新是某个版本的 .tar 文件。',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '有一次更新中途中断：Hades 启动时会完成它，或恢复到之前的版本。',
         'Appearance': '外观',
         'Ask me on the TV': '在电视上再问我',
         'Asking GitHub for the releases of LibreELEC Hades...': '正在向 GitHub 查询 LibreELEC Hades 的版本……',
         'Back': '返回',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': '在把它交给别人之前，请先从中移除 Hades，再对整个驱动器进行完全格式化：快速格式化不会覆盖原有的内容。',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': '在把它交给别人之前，请先从中移除 Hades，并在那里选择覆盖它保存过的所有内容。',
         'Cancel': '取消',
         'Cancelled.': '已取消。',
         'Cancelled. Nothing was changed.': '已取消。未做任何更改。',
@@ -26863,6 +27424,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': '正在复制。在这里显示已完成之前，请不要拔下驱动器。',
         'Copying...': '正在复制……',
         'Copying: {0}% ({1} / {2})': '正在复制：{0}%（{1} / {2}）',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': '按 Ctrl+C 可停止覆盖：Hades 仍会被移除，但剩余的内容仍可能被恢复。',
         'Dark': '深色',
         'Delete the damaged list of this PC? (yes/no)': '要删除这台电脑已损坏的列表吗？（是/否）',
         'Delete the request': '删除该请求',
@@ -26899,6 +27461,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': '列表中的所有版本均已被撤回。',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': '一切都会随它一起走：它的设置、插件及其帐户、资料库以及它的 Secure Boot 密钥（{0}）。',
         'Everything is in its place': '一切就位',
+        'Everything it held was overwritten ({0}).': '它保存过的所有内容已被覆盖（{0}）。',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': '它上面的所有内容都会丢失。请输入驱动器的名称（{0}）以清除它并把 Hades 迁移过去：',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': '其上的所有内容都将丢失。请输入该驱动器的名称（{0}）以清除它并写入镜像：',
         'EVERYTHING on this disk will be ERASED': '此磁盘上的所有内容都将被清除',
@@ -26933,7 +27496,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades 会把运行时发生的情况写入其驱动器，以便查明某些功能为何不正常。',
         'How it is put back': '如何恢复',
         'How much is for Hades': '给 Hades 多少',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': '如果你要送出或出售这个驱动器：这样任何恢复软件都找不到你的账户和设置。',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': '如果你刚插入了自己的驱动器，请等待几秒钟，然后按“刷新列表”。',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': '如果停止覆盖，Hades 仍会被移除，但剩余的内容仍可能被恢复。',
         'IMAGE': '镜像',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': '在 Hades 中：LibreELEC 设置、系统、恢复备份。用 USB 驱动器把文件带过去。',
         'In order, and as Hades left them.': '状态正常，与 Hades 离开时一致。',
@@ -26973,6 +27538,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': '它太小，放不下影片空间：需要 {0}。',
         'It makes its settings the first time that it starts.': '它在首次启动时创建自己的设置。',
         'It reads at {0} MB/s.': '读取速度 {0} MB/s。',
+        'It takes as long as filling the drive, from minutes to hours.': '所需时间与写满驱动器相同，从几分钟到几小时。',
         'It was not completed.': '未完成。',
         'It was not read.': '未读取。',
         'It was read back, and it is whole': '已回读，内容完整',
@@ -27030,6 +27596,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': '已插入的 {0} 个 USB 驱动器都无法在这里使用：“没有看到你的驱动器？”会说明原因。',
         'None of them changes anything until you say so': '在你确认之前，它们不会更改任何内容',
         'Not as it was written: {0}.': '与写入时不一致：{0}。',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': '未能覆盖它保存过的所有内容：驱动器可能正在损坏。Hades 仍在其中，但已无法使用：你可以不覆盖而直接移除它。如果它保存过的内容很重要，请不要把驱动器交给别人。',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': '未能覆盖它保存过的所有内容：驱动器可能正在损坏。如果它保存过的内容很重要，请不要把它交给别人。',
         'Not offered: {0}': '不提供：{0}',
         'Not written: {0}': '未写入：{0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'LibreELEC Hades 没有签名为此文件作保。',
@@ -27056,6 +27624,11 @@ TEXTS = {
         'Only on a USB drive': '仅限 USB 驱动器',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': '只会放到 Hades 的驱动器上，Hades 在首次启动时使用，随后删除。与任何电脑一样，驱动器会保存 Wi-Fi 密码：拿到驱动器的人可能读到它。',
         'Only the keys written in this program are used.': '仅使用写在本程序中的密钥。',
+        'Overwrite everything it held too': '同时覆盖它保存过的所有内容',
+        'Overwrite everything it held too? (yes/no)': '同时覆盖它保存过的所有内容吗？（是/否）',
+        'Overwriting: {0}% ({1} / {2})': '正在覆盖：{0}%（{1} / {2}）',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': '正在覆盖：{0}%（{1} / {2}）。大约还需 {3} 小时 {4} 分钟。',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': '正在覆盖：{0}%（{1} / {2}）。大约还需 {3} 分钟。',
         'Part of the USB drive for your films, which this PC and Hades both see': 'USB 驱动器中用于存放影片的一部分，这台电脑和 Hades 都能看到',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Hades 所在 USB 驱动器的一部分，用于存放你的影片、音乐和照片。它在全新安装 Hades 时创建：更新既不会创建它，也不会动它。',
         'Partition {0}: {1}, {2}': '分区 {0}：{1}，{2}',
@@ -27128,6 +27701,7 @@ TEXTS = {
         'stays as it is': '保持不变',
         'stereo': '立体声',
         'Stop': '停止',
+        'Stop overwriting': '停止覆盖',
         'Stopped.': '已停止。',
         'Stopped. The drive is left without a valid system: write it again.': '已停止。驱动器上没有有效的系统：请重新写入。',
         'Stopped. What came is kept: run the same download again to go on from there.': '已停止。已收到的内容会保留：再次运行同一个下载，即可从该处继续。',
@@ -27357,6 +27931,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': '正在写入。在这里显示完成之前，请不要拔出驱动器。',
         'Writing: {0}% ({1} / {2})': '正在写入：{0}%（{1} / {2}）',
         'yes': '是',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': '你在 {0} / {1} 处停止了覆盖：剩余的内容仍可能被恢复。',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': '你的附加组件，电视、音响、磁盘、显卡和电脑的品牌与型号，使用过的公共服务器，以及你的时区。某些行中可能仍留有影片或驱动器的名称。',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': '你的附加组件、账户和设置，保存为此电脑上带密码的文件',
         'Your graphics card, your TV and your sound, before you install anything': '在安装任何东西之前，先看看你的显卡、电视和声音',
@@ -27428,6 +28003,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films：USB 磁碟機或記憶卡中有這麼多 GB 給 Hades 及其保存的內容，其餘是存放影片、音樂和相片的空間，Windows、Mac 和 Linux 可以像其他磁碟機一樣開啟它。',
         '--language: one of {0}, not {1}': '--language：必須是 {0} 其中之一，而不是 {1}',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready：在此詢問語言、時區、名稱、Wi-Fi 和共用資料夾，Hades 不會在電視上詢問。',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite：同時覆寫它儲存過的所有內容，讓任何復原軟體都找不到；可能需要數小時。',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot：用於以 Secure Boot 啟動的 LibreELEC Hades：會檢查它的金鑰和憑證，要求提供更新的已簽署證明，並讓這台電腦認識該磁碟機。它不會開啟 Secure Boot：那需要重新寫入它的系統磁碟分割，而在這裡只有「write」會這樣做。',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot：以 Secure Boot 啟動，使用這台電腦的金鑰，該金鑰在此產生，只保存在磁碟機的儲存空間中（需要 openssl 程式）。',
         '4K up to {0} Hz': '4K，最高 {0} Hz',
@@ -27440,13 +28016,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': '聲霸或擴大機開啟時也計算在內。',
         'Advanced': '進階',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': '--films 後面填寫給 Hades 及其保存內容的大小，以 GB 為單位：{0} 或更多。',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': '固態硬碟或隨身碟可能在任何程式都無法觸及的地方保留舊的殘餘：重要的密碼也請更改。',
         'An update is the .tar file of a release.': '更新檔就是某個版本的 .tar 檔案。',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '有一次更新中途中斷：Hades 啟動時會完成它，或回復到先前的版本。',
         'Appearance': '外觀',
         'Ask me on the TV': '在電視上再問我',
         'Asking GitHub for the releases of LibreELEC Hades...': '正在向 GitHub 查詢 LibreELEC Hades 的版本……',
         'Back': '返回',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': '在把它交給別人之前，請先從中移除 Hades，再對整個磁碟機進行完整格式化：快速格式化不會覆寫原有的內容。',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': '在把它交給別人之前，請先從中移除 Hades，並在那裡選擇覆寫它儲存過的所有內容。',
         'Cancel': '取消',
         'Cancelled.': '已取消。',
         'Cancelled. Nothing was changed.': '已取消。未做任何變更。',
@@ -27480,6 +28057,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': '正在複製。在這裡顯示已完成之前，請不要拔除磁碟機。',
         'Copying...': '正在複製……',
         'Copying: {0}% ({1} / {2})': '正在複製：{0}%（{1} / {2}）',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': '按 Ctrl+C 可停止覆寫：Hades 仍會被移除，但剩餘的內容仍可能被復原。',
         'Dark': '深色',
         'Delete the damaged list of this PC? (yes/no)': '要刪除這台電腦已損壞的清單嗎？（是/否）',
         'Delete the request': '刪除該要求',
@@ -27516,6 +28094,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': '清單中的所有版本都已被撤回。',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': '一切都會隨它一起走：它的設定、附加元件及其帳號、媒體庫以及它的 Secure Boot 金鑰（{0}）。',
         'Everything is in its place': '一切就緒',
+        'Everything it held was overwritten ({0}).': '它儲存過的所有內容已被覆寫（{0}）。',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': '它上面的所有內容都會遺失。請輸入磁碟機的名稱（{0}）以清除它並把 Hades 搬移過去：',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': '其中所有內容都會遺失。請輸入該磁碟機的名稱（{0}）以清除它並寫入映像檔：',
         'EVERYTHING on this disk will be ERASED': '此磁碟上的所有內容都會被清除',
@@ -27550,7 +28129,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades 會把執行時發生的情況寫入其磁碟機，以便找出某些功能為何不正常。',
         'How it is put back': '如何還原',
         'How much is for Hades': '給 Hades 多少',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': '如果您要送出或出售這個磁碟機：這樣任何復原軟體都找不到您的帳戶和設定。',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': '如果您剛插入自己的磁碟機，請等待幾秒鐘，然後按「重新整理清單」。',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': '如果停止覆寫，Hades 仍會被移除，但剩餘的內容仍可能被復原。',
         'IMAGE': '映像檔',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': '在 Hades 中：LibreELEC 設定、系統、還原備份。用 USB 隨身碟把檔案帶過去。',
         'In order, and as Hades left them.': '狀態正常，與 Hades 離開時一致。',
@@ -27590,6 +28171,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': '它太小，放不下影片空間：需要 {0}。',
         'It makes its settings the first time that it starts.': '它在首次啟動時建立自己的設定。',
         'It reads at {0} MB/s.': '讀取速度 {0} MB/s。',
+        'It takes as long as filling the drive, from minutes to hours.': '所需時間與寫滿磁碟機相同，從幾分鐘到幾小時。',
         'It was not completed.': '未完成。',
         'It was not read.': '未讀取。',
         'It was read back, and it is whole': '已回讀，內容完整',
@@ -27647,6 +28229,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': '已插入的 {0} 個 USB 磁碟機都無法在這裡使用：「沒有看到您的磁碟機嗎？」會說明原因。',
         'None of them changes anything until you say so': '在您確認之前，它們不會變更任何內容',
         'Not as it was written: {0}.': '與寫入時不一致：{0}。',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': '未能覆寫它儲存過的所有內容：磁碟機可能正在損壞。Hades 仍在其中，但已無法使用：您可以不覆寫而直接移除它。如果它儲存過的內容很重要，請不要把磁碟機交給別人。',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': '未能覆寫它儲存過的所有內容：磁碟機可能正在損壞。如果它儲存過的內容很重要，請不要把它交給別人。',
         'Not offered: {0}': '不提供：{0}',
         'Not written: {0}': '未寫入：{0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': '沒有任何由 LibreELEC Hades 簽署的內容為此檔案作保。',
@@ -27673,6 +28257,11 @@ TEXTS = {
         'Only on a USB drive': '僅限 USB 磁碟機',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': '只會放到 Hades 的磁碟機上，Hades 在首次啟動時使用，隨後刪除。與任何電腦一樣，磁碟機會保存 Wi-Fi 密碼：拿到磁碟機的人可能讀到它。',
         'Only the keys written in this program are used.': '僅使用寫在本程式中的金鑰。',
+        'Overwrite everything it held too': '同時覆寫它儲存過的所有內容',
+        'Overwrite everything it held too? (yes/no)': '同時覆寫它儲存過的所有內容嗎？（是/否）',
+        'Overwriting: {0}% ({1} / {2})': '正在覆寫：{0}%（{1} / {2}）',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': '正在覆寫：{0}%（{1} / {2}）。大約還需 {3} 小時 {4} 分鐘。',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': '正在覆寫：{0}%（{1} / {2}）。大約還需 {3} 分鐘。',
         'Part of the USB drive for your films, which this PC and Hades both see': 'USB 磁碟機中用於存放影片的一部分，這台電腦和 Hades 都看得到',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Hades 所在 USB 磁碟機的一部分，用於存放您的影片、音樂和相片。它在全新安裝 Hades 時建立：更新既不會建立它，也不會動它。',
         'Partition {0}: {1}, {2}': '分割區 {0}：{1}，{2}',
@@ -27745,6 +28334,7 @@ TEXTS = {
         'stays as it is': '保持不變',
         'stereo': '立體聲',
         'Stop': '停止',
+        'Stop overwriting': '停止覆寫',
         'Stopped.': '已停止。',
         'Stopped. The drive is left without a valid system: write it again.': '已停止。磁碟機上沒有有效的系統：請重新寫入。',
         'Stopped. What came is kept: run the same download again to go on from there.': '已停止。已收到的內容會保留：再執行一次相同的下載，即可從該處繼續。',
@@ -27974,6 +28564,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': '正在寫入。在這裡顯示完成之前，請不要拔除磁碟機。',
         'Writing: {0}% ({1} / {2})': '正在寫入：{0}%（{1} / {2}）',
         'yes': '是',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': '您在 {0} / {1} 處停止了覆寫：剩餘的內容仍可能被復原。',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': '您的附加元件，電視、音響、磁碟、顯示卡和電腦的品牌與型號，使用過的公用伺服器，以及您的時區。某些行中可能仍留有影片或磁碟機的名稱。',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': '您的附加元件、帳戶和設定，儲存為此電腦上帶密碼的檔案',
         'Your graphics card, your TV and your sound, before you install anything': '在安裝任何東西之前，先看看您的顯示卡、電視和聲音',
@@ -28045,6 +28636,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films: USB ドライブまたはメモリカードのうち、この GB 数を Hades とその保存内容に使い、残りを映画、音楽、写真用の領域にします。Windows、Mac、Linux からほかのドライブと同じように開けます。',
         '--language: one of {0}, not {1}': '--language: {0} のいずれかを指定してください（{1} は使えません）',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: 言語、タイムゾーン、名前、Wi-Fi、共有フォルダーをここで質問し、Hades はテレビで質問しません。',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: 保存されていたものもすべて上書きし、復元ソフトで見つからないようにします。数時間かかることがあります。',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: Secure Boot で起動する LibreELEC Hades 用です。キーと証明書を確認し、更新の署名済みの証明を必須とし、この PC にドライブを認識させます。Secure Boot はオンになりません。それにはシステム パーティションを書き直す必要があり、ここでそれを行うのは「write」だけです。',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot で起動します。この PC のキーを使います。キーはここで作成され、ドライブのストレージにのみ保存されます（openssl プログラムが必要です）。',
         '4K up to {0} Hz': '4K、最大 {0} Hz',
@@ -28057,13 +28649,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': 'サウンドバーやレシーバーは、電源が入っているときにここに反映されます。',
         'Advanced': '詳細',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': '--films の後には、Hades とその保存内容に使う大きさを GB で指定します（{0} 以上）。',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'SSD や USB メモリは、どのプログラムも届かない場所に古い断片を残していることがあります。大切なパスワードも変更してください。',
         'An update is the .tar file of a release.': '更新とは、リリースの .tar ファイルのことです。',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '更新が途中で中断されています。Hades が起動時に完了するか、前の状態に戻します。',
         'Appearance': '外観',
         'Ask me on the TV': 'テレビで設定する',
         'Asking GitHub for the releases of LibreELEC Hades...': 'GitHub に LibreELEC Hades のリリースを問い合わせています...',
         'Back': '戻る',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': '誰かに渡す前に、Hades を削除し、ドライブ全体をフォーマットしてください。クイック フォーマットでは、元の内容は上書きされません。',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': '誰かに渡す前に、Hades を削除し、そこで保存されていたものをすべて上書きするよう選んでください。',
         'Cancel': 'キャンセル',
         'Cancelled.': 'キャンセルしました。',
         'Cancelled. Nothing was changed.': 'キャンセルしました。何も変更されていません。',
@@ -28097,6 +28690,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': 'コピーしています。完了したとここに表示されるまで、ドライブを取り外さないでください。',
         'Copying...': 'コピーしています...',
         'Copying: {0}% ({1} / {2})': 'コピー中: {0}% ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C で上書きを停止します。Hades はそのまま削除されますが、残りはまだ復元される可能性があります。',
         'Dark': 'ダーク',
         'Delete the damaged list of this PC? (yes/no)': 'この PC の破損した一覧を削除しますか?（はい/いいえ）',
         'Delete the request': '要求を削除',
@@ -28133,6 +28727,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': '一覧のすべてのリリースが取り下げられています。',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': 'すべてが一緒に移ります。設定、アドオンとそのアカウント、ライブラリ、Secure Boot のキー（{0}）です。',
         'Everything is in its place': 'すべてそろっています',
+        'Everything it held was overwritten ({0}).': '保存されていたものをすべて上書きしました（{0}）。',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': '中身はすべて失われます。消去して Hades を移すには、ドライブの名前（{0}）を入力してください:',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'その中のものはすべて失われます。消去してイメージを書き込むには、ドライブの名前（{0}）を入力してください:',
         'EVERYTHING on this disk will be ERASED': 'このディスク上のすべてが消去されます',
@@ -28167,7 +28762,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades は、うまくいかない原因を調べられるように、動作中の出来事を自分のドライブに書き込みます。',
         'How it is put back': '元に戻す方法',
         'How much is for Hades': 'Hades に使う大きさ',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': 'ドライブを譲ったり売ったりする場合: こうすると、復元ソフトを使ってもアカウントや設定は見つかりません。',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': '接続したばかりの場合は、数秒待ってから「一覧を更新」を押してください。',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': '上書きを停止しても Hades は削除されますが、残りはまだ復元される可能性があります。',
         'IMAGE': 'イメージ',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'Hades で、LibreELEC の設定、システム、「バックアップを復元します」の順に選びます。ファイルは USB ドライブで持っていきます。',
         'In order, and as Hades left them.': '正常です。Hades が最後に使ったときのままです。',
@@ -28207,6 +28804,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': '映画用の領域を作るには小さすぎます。{0} が必要です。',
         'It makes its settings the first time that it starts.': '設定は最初の起動時に作られます。',
         'It reads at {0} MB/s.': '読み取り {0} MB/s です。',
+        'It takes as long as filling the drive, from minutes to hours.': 'ドライブをいっぱいにするのと同じ時間がかかります（数分から数時間）。',
         'It was not completed.': '完了しませんでした。',
         'It was not read.': '読み取っていません。',
         'It was read back, and it is whole': '読み直して確認しました。欠けはありません',
@@ -28264,6 +28862,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': '接続されている {0} 台の USB ドライブは、どれもここでは使えません。理由は「ドライブが表示されませんか?」に表示されます。',
         'None of them changes anything until you say so': '指示があるまで、どれも何も変更しません',
         'Not as it was written: {0}.': '書き込んだときと異なります: {0}。',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': '保存されていたものをすべて上書きすることはできませんでした。ドライブが故障しかけている可能性があります。Hades はまだ残っていますが、もう動作しません。上書きせずに削除することはできます。保存されていたものが大切なら、ドライブを人に渡さないでください。',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': '保存されていたものをすべて上書きすることはできませんでした。ドライブが故障しかけている可能性があります。保存されていたものが大切なら、人に渡さないでください。',
         'Not offered: {0}': '表示されません: {0}',
         'Not written: {0}': '書き込まれません: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'このファイルは LibreELEC Hades による署名で保証されていません。',
@@ -28290,6 +28890,11 @@ TEXTS = {
         'Only on a USB drive': 'USB ドライブのみ',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': 'Hades のドライブにだけ書き込まれ、最初の起動で使われたあと削除されます。どの PC でも同じように、Wi-Fi のパスワードはドライブに保存されるため、ドライブを手にした人は読み取れる可能性があります。',
         'Only the keys written in this program are used.': 'このプログラムに書かれているキーだけを使用します。',
+        'Overwrite everything it held too': '保存されていたものもすべて上書きする',
+        'Overwrite everything it held too? (yes/no)': '保存されていたものもすべて上書きしますか?（はい/いいえ）',
+        'Overwriting: {0}% ({1} / {2})': '上書き中: {0}% ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': '上書き中: {0}% ({1} / {2})。残り約 {3} 時間 {4} 分です。',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': '上書き中: {0}% ({1} / {2})。残り約 {3} 分です。',
         'Part of the USB drive for your films, which this PC and Hades both see': '映画用の USB ドライブの一部。この PC からも Hades からも見えます',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Hades を入れる USB ドライブの一部を、映画、音楽、写真に使います。Hades を新規にインストールするときに作られます。アップデートで作られたり、変更されたりすることはありません。',
         'Partition {0}: {1}, {2}': 'パーティション {0}: {1}、{2}',
@@ -28362,6 +28967,7 @@ TEXTS = {
         'stays as it is': 'そのまま残ります',
         'stereo': 'ステレオ',
         'Stop': '停止',
+        'Stop overwriting': '上書きを停止',
         'Stopped.': '停止しました。',
         'Stopped. The drive is left without a valid system: write it again.': '停止しました。ドライブには有効なシステムがありません。もう一度書き込んでください。',
         'Stopped. What came is kept: run the same download again to go on from there.': '停止しました。受信済みの内容は保持されています。同じダウンロードをもう一度実行すると、続きから再開します。',
@@ -28591,6 +29197,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': '書き込み中です。完了と表示されるまで、ドライブを取り外さないでください。',
         'Writing: {0}% ({1} / {2})': '書き込み中: {0}% ({1} / {2})',
         'yes': 'はい',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': '上書きを {0} / {1} で停止しました。残りはまだ復元される可能性があります。',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': 'アドオン、テレビ・音響機器・ディスク・グラフィックカード・PC のメーカーと型番、使われた公開サーバー、タイムゾーン。映画やドライブの名前が一部の行に残っていることがあります。',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': 'アドオン、アカウント、設定を、パスワード付きのファイルとしてこの PC に保存します',
         'Your graphics card, your TV and your sound, before you install anything': '何かをインストールする前に、グラフィックカード、テレビ、音声を確認',
@@ -28662,6 +29269,7 @@ TEXTS = {
         '--films: so many GB of a USB drive or a memory card are for Hades and what it keeps, and the rest is a space for films, music and photos that Windows, Mac and Linux open like any other drive.': '--films: USB 드라이브나 메모리 카드에서 이만큼의 GB는 Hades와 그 보관 내용에 쓰고, 나머지는 Windows, Mac, Linux가 다른 드라이브처럼 여는 영화, 음악, 사진 공간이 됩니다.',
         '--language: one of {0}, not {1}': '--language: {0} 중 하나여야 합니다({1}은(는) 안 됩니다)',
         '--leave-ready: it asks you here for the language, the time zone, the name, the Wi-Fi and the shared folders, and Hades does not ask for them on the TV.': '--leave-ready: 언어, 시간대, 이름, Wi-Fi, 공유 폴더를 여기서 묻고, Hades가 TV에서 묻지 않습니다.',
+        '--overwrite: everything it held is overwritten too, so that no recovery program finds it; it can take hours.': '--overwrite: 저장되어 있던 모든 것도 덮어써서 복구 프로그램으로 찾을 수 없게 합니다. 몇 시간이 걸릴 수 있습니다.',
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: Secure Boot로 시작하는 LibreELEC Hades용입니다. 키와 인증서를 확인하고, 업데이트의 서명된 증명을 요구하며, 이 PC가 드라이브를 알게 합니다. Secure Boot를 켜지는 않습니다. 그러려면 시스템 파티션을 다시 써야 하며, 여기서는 “write”만 그렇게 합니다.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot로 시작하며, 여기서 만들어 드라이브의 저장소에만 보관하는 이 PC의 키를 사용합니다(openssl 프로그램이 필요합니다).',
         '4K up to {0} Hz': '4K, 최대 {0} Hz',
@@ -28674,13 +29282,14 @@ TEXTS = {
         'A sound bar or a receiver counts here when it is on.': '사운드바나 리시버는 켜져 있을 때 여기에 반영됩니다.',
         'Advanced': '고급',
         'After --films goes how much is for Hades and what it keeps, in GB: {0} or more.': '--films 뒤에는 Hades와 그 보관 내용에 쓸 크기를 GB로 적습니다. {0} 이상이어야 합니다.',
+        'An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too.': 'SSD나 USB 메모리는 어떤 프로그램도 닿지 않는 곳에 오래된 조각을 남길 수 있습니다. 중요한 비밀번호도 바꾸세요.',
         'An update is the .tar file of a release.': '업데이트는 릴리스의 .tar 파일입니다.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '업데이트가 도중에 중단되었습니다. Hades가 시작할 때 완료하거나 이전 상태로 돌아갑니다.',
         'Appearance': '모양',
         'Ask me on the TV': 'TV에서 묻기',
         'Asking GitHub for the releases of LibreELEC Hades...': 'GitHub에서 LibreELEC Hades 릴리스를 조회하는 중...',
         'Back': '뒤로',
-        'Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.': '누군가에게 주기 전에 Hades를 제거하고 드라이브 전체를 포맷하세요. 빠른 포맷은 있던 내용을 덮어쓰지 않습니다.',
+        'Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.': '누군가에게 주기 전에 Hades를 제거하고, 거기에서 저장되어 있던 모든 것을 덮어쓰도록 선택하세요.',
         'Cancel': '취소',
         'Cancelled.': '취소했습니다.',
         'Cancelled. Nothing was changed.': '취소했습니다. 아무것도 변경하지 않았습니다.',
@@ -28714,6 +29323,7 @@ TEXTS = {
         'Copying. Do not unplug the drives until this says it is done.': '복사하는 중입니다. 여기에 끝났다고 표시될 때까지 드라이브를 분리하지 마세요.',
         'Copying...': '복사하는 중...',
         'Copying: {0}% ({1} / {2})': '복사 중: {0}% ({1} / {2})',
+        'Ctrl+C stops the overwriting: Hades is removed all the same, but what is left could still be recovered.': 'Ctrl+C를 누르면 덮어쓰기가 중지됩니다. Hades는 그대로 제거되지만 남은 내용은 아직 복구될 수 있습니다.',
         'Dark': '어둡게',
         'Delete the damaged list of this PC? (yes/no)': '이 PC의 손상된 목록을 삭제할까요? (예/아니요)',
         'Delete the request': '요청 삭제',
@@ -28750,6 +29360,7 @@ TEXTS = {
         'Every release of the list has been withdrawn.': '목록의 모든 릴리스가 철회되었습니다.',
         'Everything goes with it: its settings, its add-ons with their accounts, the library and its key of Secure Boot ({0}).': '모든 것이 함께 갑니다. 설정, 애드온과 그 계정, 라이브러리, Secure Boot 키({0})입니다.',
         'Everything is in its place': '모든 것이 제자리에 있습니다',
+        'Everything it held was overwritten ({0}).': '저장되어 있던 모든 것을 덮어썼습니다({0}).',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and move Hades to it:': '모든 내용이 사라집니다. 지우고 Hades를 옮기려면 드라이브 이름({0})을 입력하세요:',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': '그 안의 모든 것이 사라집니다. 지우고 이미지를 쓰려면 드라이브 이름({0})을 입력하세요:',
         'EVERYTHING on this disk will be ERASED': '이 디스크의 모든 것이 지워집니다',
@@ -28784,7 +29395,9 @@ TEXTS = {
         'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades는 무엇이 왜 잘 안되는지 알아낼 수 있도록 실행 중에 일어나는 일을 자신의 드라이브에 기록합니다.',
         'How it is put back': '되돌리는 방법',
         'How much is for Hades': 'Hades에 쓸 크기',
+        'If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings.': '드라이브를 주거나 팔 때: 이렇게 하면 복구 프로그램으로도 계정과 설정을 찾을 수 없습니다.',
         'If you have just plugged yours in, wait a few seconds and press "Refresh list".': '방금 연결했다면 몇 초 기다린 뒤 “목록 새로 고침”을 누르세요.',
+        'If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered.': '덮어쓰기를 중지해도 Hades는 제거되지만 남은 내용은 아직 복구될 수 있습니다.',
         'IMAGE': '이미지',
         'In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive.': 'Hades에서: LibreELEC 설정, 시스템, 복원. 파일은 USB 드라이브로 옮기세요.',
         'In order, and as Hades left them.': '정상이며, Hades가 남긴 그대로입니다.',
@@ -28824,6 +29437,7 @@ TEXTS = {
         'It is too small for a space for films: that needs {0}.': '영화 공간을 만들기에는 너무 작습니다. {0}이(가) 필요합니다.',
         'It makes its settings the first time that it starts.': '설정은 처음 시작할 때 만들어집니다.',
         'It reads at {0} MB/s.': '읽기 {0} MB/s입니다.',
+        'It takes as long as filling the drive, from minutes to hours.': '드라이브를 가득 채우는 만큼 걸립니다. 몇 분에서 몇 시간까지입니다.',
         'It was not completed.': '완료되지 않았습니다.',
         'It was not read.': '읽지 않았습니다.',
         'It was read back, and it is whole': '다시 읽어 확인했으며 온전합니다',
@@ -28881,6 +29495,8 @@ TEXTS = {
         'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': '연결된 USB 드라이브 {0}개 중 여기서 사용할 수 있는 것이 없습니다. 이유는 “드라이브가 보이지 않나요?”에 나와 있습니다.',
         'None of them changes anything until you say so': '지시하기 전에는 어느 것도 아무것도 바꾸지 않습니다',
         'Not as it was written: {0}.': '기록한 것과 다릅니다: {0}.',
+        'Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: you can remove it without overwriting. If what it held matters, do not give the drive away.': '저장되어 있던 모든 것을 덮어쓰지 못했습니다. 드라이브가 고장 나는 중일 수 있습니다. Hades는 아직 드라이브에 있지만 더 이상 작동하지 않습니다. 덮어쓰지 않고 제거할 수 있습니다. 저장되어 있던 내용이 중요하면 드라이브를 다른 사람에게 주지 마세요.',
+        'Not everything it held could be overwritten: the drive may be failing. If what it held matters, do not give it away.': '저장되어 있던 모든 것을 덮어쓰지 못했습니다. 드라이브가 고장 나는 중일 수 있습니다. 저장되어 있던 내용이 중요하면 다른 사람에게 주지 마세요.',
         'Not offered: {0}': '표시되지 않음: {0}',
         'Not written: {0}': '쓰지 않음: {0}',
         'Nothing signed by LibreELEC Hades vouches for this file.': 'LibreELEC Hades가 서명한 내용 중 이 파일을 보증하는 것이 없습니다.',
@@ -28907,6 +29523,11 @@ TEXTS = {
         'Only on a USB drive': 'USB 드라이브에서만',
         'Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of the Wi-Fi: whoever has it in hand could read it.': 'Hades 드라이브에만 저장되며, 첫 시작 때 사용한 뒤 삭제합니다. 다른 PC와 마찬가지로 Wi-Fi 비밀번호는 드라이브에 남습니다. 드라이브를 손에 넣은 사람은 읽을 수도 있습니다.',
         'Only the keys written in this program are used.': '이 프로그램에 적힌 키만 사용합니다.',
+        'Overwrite everything it held too': '저장되어 있던 모든 것도 덮어쓰기',
+        'Overwrite everything it held too? (yes/no)': '저장되어 있던 모든 것도 덮어쓸까요? (예/아니요)',
+        'Overwriting: {0}% ({1} / {2})': '덮어쓰는 중: {0}% ({1} / {2})',
+        'Overwriting: {0}% ({1} / {2}). About {3} h {4} min left.': '덮어쓰는 중: {0}% ({1} / {2}). 약 {3}시간 {4}분 남았습니다.',
+        'Overwriting: {0}% ({1} / {2}). About {3} min left.': '덮어쓰는 중: {0}% ({1} / {2}). 약 {3}분 남았습니다.',
         'Part of the USB drive for your films, which this PC and Hades both see': '이 PC와 Hades가 모두 볼 수 있는, 영화를 위한 USB 드라이브의 일부',
         'Part of the USB drive where Hades goes, for your films, your music and your photos. It is made when Hades is installed from scratch: an update neither makes it nor touches it.': 'Hades가 들어갈 USB 드라이브의 일부를 영화, 음악, 사진에 씁니다. Hades를 처음부터 설치할 때 만들어지며, 업데이트는 이를 만들지도 건드리지도 않습니다.',
         'Partition {0}: {1}, {2}': '파티션 {0}: {1}, {2}',
@@ -28979,6 +29600,7 @@ TEXTS = {
         'stays as it is': '그대로 남습니다',
         'stereo': '스테레오',
         'Stop': '중지',
+        'Stop overwriting': '덮어쓰기 중지',
         'Stopped.': '중지했습니다.',
         'Stopped. The drive is left without a valid system: write it again.': '중지했습니다. 드라이브에 유효한 시스템이 없습니다. 다시 쓰세요.',
         'Stopped. What came is kept: run the same download again to go on from there.': '중지했습니다. 받은 내용은 보관되어 있습니다. 같은 다운로드를 다시 실행하면 거기서부터 이어집니다.',
@@ -29208,6 +29830,7 @@ TEXTS = {
         'Writing. Do not unplug the drive until this says it is done.': '쓰는 중입니다. 완료되었다고 표시될 때까지 드라이브를 빼지 마세요.',
         'Writing: {0}% ({1} / {2})': '쓰는 중: {0}% ({1} / {2})',
         'yes': '예',
+        'You stopped the overwriting at {0} of {1}: what was left could still be recovered.': '{1} 중 {0}에서 덮어쓰기를 중지했습니다. 남은 내용은 아직 복구될 수 있습니다.',
         'Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line.': '애드온, TV·사운드·디스크·그래픽 카드·PC의 제조사와 모델, 사용된 공개 서버, 시간대. 일부 줄에 영화나 드라이브의 이름이 남아 있을 수 있습니다.',
         'Your add-ons, your accounts and your settings, in a file of this PC with a password': '애드온, 계정, 설정을 이 PC에 비밀번호가 있는 파일로 저장합니다',
         'Your graphics card, your TV and your sound, before you install anything': '무엇이든 설치하기 전에 그래픽 카드, TV, 소리를 확인하세요',

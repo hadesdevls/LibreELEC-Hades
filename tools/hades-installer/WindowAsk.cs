@@ -225,6 +225,11 @@ namespace Hades.Installer
                                             : L.T("These partitions are deleted:")) +
                         "\r\n" + string.Join("\r\n", deleted.ConvertAll(delegate(string line) { return "•  " + line; }).ToArray()) + "\r\n\r\n";
             if (films && !whole) named += L.T("Your space for films stays, with what it holds.") + "\r\n\r\n";
+            // (not ticked: it can take hours, and who keeps the drive does not need it)
+            string also = L.T("Overwrite everything it held too"), alsoDetail = L.Sentences(
+                L.T("If you are giving the drive away or selling it: this way no recovery program finds your accounts and your settings."),
+                L.T("It takes as long as filling the drive, from minutes to hours."),
+                L.T("An SSD or a memory stick can keep old pieces where no program reaches: change the passwords that matter too."));
             DiskBar now = new DiskBar(L.T("Now"), DiskMap.Now(disk)), after = new DiskBar(L.T("After"), DiskMap.Removed(disk, whole, usb));
             if (usb)
                 return new ConfirmForm(L.T("Remove LibreELEC Hades from this drive"), true,
@@ -232,12 +237,13 @@ namespace Hades.Installer
                     "LibreELEC Hades is removed from this drive, with everything it has stored (settings, add-ons). A drive with nothing " +
                     "else on it is erased and left as a normal USB drive: one empty exFAT volume, which Windows, Mac and most TVs can " +
                     "read. Another partition that you made on it is not touched.\r\n\r\nNo other disk of this PC is touched."),
-                                       word, L.T("Remove LibreELEC Hades"), disk, now, after);
+                                       word, L.T("Remove LibreELEC Hades"), disk, now, after, also, alsoDetail);
             string details = named + L.T(
                 "The Hades partitions on this disk are deleted, with everything Hades has stored (settings, add-ons).\r\n\r\n" +
                 "If Hades shares the disk with your files, they are not touched and their partition gets the space back. " +
                 "If the whole disk was for Hades, it is left empty and ready for Windows.");
-            return new ConfirmForm(L.T("Remove LibreELEC Hades from this disk"), true, details, word, L.T("Remove LibreELEC Hades"), disk, now, after);
+            return new ConfirmForm(L.T("Remove LibreELEC Hades from this disk"), true, details, word, L.T("Remove LibreELEC Hades"), disk, now, after,
+                                   also, alsoDetail);
         }
     }
 }

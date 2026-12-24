@@ -143,9 +143,9 @@ partitions until the very end: if the power goes, it does not start by halves; r
 LibreELEC Hades makes its space larger by itself, the first time that it starts there. With Secure Boot there is nothing
 to accept again on the same PC.
 
-Your accounts and the Secure Boot key are then on both drives. Before you give the old one to somebody, take LibreELEC
-Hades off it ("remove") and format it whole, with the option of your disks program that overwrites what was there:
-neither "remove" nor a quick format does.
+Your accounts and the Secure Boot key are then on both drives. Before you give the old one to somebody, remove LibreELEC
+Hades from it with "remove --overwrite", which writes over everything it held: "remove" alone does not, nor does a quick
+format.
 
 
 Get the diagnostics out of a drive
@@ -168,6 +168,15 @@ USB drive becomes a normal one again, with one empty exFAT volume when your syst
 disk that has something else, only the two partitions of LibreELEC Hades go, and the rest stays as it is, a space for
 films among it. It does not do it on a disk that your Linux is using: start LibreELEC Hades from a USB drive, and its
 installer takes it off that disk.
+
+If you are giving the drive away or selling it, say yes when it asks whether to overwrite everything it held too, or add
+--overwrite to the command. "remove" alone or a quick format leaves the bytes where they were, and a recovery program could
+find your accounts. With it, everything that LibreELEC Hades held is written over with random data and part of it is read
+back; on a drive that has LibreELEC Hades alone, the whole drive. It takes as long as filling the drive, from minutes to
+hours. Ctrl+C, or "Stop overwriting" in the window, ends it at any time, and LibreELEC Hades is removed all the same. An SSD
+or a memory stick can keep old pieces where no program reaches: change the passwords that matter too. These are ordinary
+writes, as when the drive is filled with files. If the power or the cable goes meanwhile, the drive is not lost: either
+LibreELEC Hades is still on it, without working, and you remove it again, or the drive is empty and you format it.
 
 
 Forget a drive, or restart into LibreELEC Hades

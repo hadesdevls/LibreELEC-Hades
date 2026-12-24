@@ -19,7 +19,7 @@ $product = 'AssemblyInfo.cs', 'Model.cs', 'Image.cs', 'BootMenus.cs', 'Diagnosti
            'SecureJob.cs', 'Operations.cs', 'Ui.cs', 'Parts.cs', 'Signature.cs', 'Download.cs', 'Confirm.cs', 'Window.cs', 'WindowLayout.cs',
            'WindowWork.cs', 'WindowAsk.cs', 'WindowDone.cs', 'WindowTools.cs', 'PageTools.cs', 'PcLook.cs', 'PageLook.cs', 'Pace.cs', 'Check.cs', 'PageCheck.cs', 'DiagCopy.cs', 'PageDiag.cs', 'Ext4Tree.cs', 'SettingsCopy.cs', 'Setup.cs', 'Field.cs', 'PageCopy.cs',
            'PageSetup.cs', 'PageFilms.cs', 'PageMove.cs', 'DiskMap.cs', 'FirmwareBoot.cs', 'Program.cs',
-           'Texts.cs', 'Ids.cs', 'DriveSecret.cs', 'Pieces.cs', 'ExFat.cs', 'Films.cs', 'Move.cs', 'MoveWork.cs'
+           'Texts.cs', 'Ids.cs', 'DriveSecret.cs', 'Pieces.cs', 'ExFat.cs', 'Films.cs', 'Move.cs', 'MoveWork.cs', 'Overwrite.cs'
 $tests = 'TestVectors.cs', 'SecureBootTests.cs', 'SecureBootCapture.cs', 'SecureBootVhd.cs', 'Tests.cs', 'BootTests.cs', 'VhdTest.cs',
          'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs', 'IdsTests.cs', 'DriveVectors.cs', 'DriveTests.cs', 'SameTests.cs', 'WindowTests.cs',
          'WindowForTests.cs', 'ToolTests.cs', 'CheckTests.cs', 'SettingsVectors.cs', 'SetupTests.cs', 'MoveVectors.cs',

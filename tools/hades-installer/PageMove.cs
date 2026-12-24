@@ -62,7 +62,7 @@ namespace Hades.Installer
                                                                           found.Shares ? L.T("What else is on that disk stays there.") : "") : goes, false);
             stays.Tell("shield", L.T("The drive that you move from"),
                        L.Sentences(L.T("It is only read, and stays as it is, with your accounts on it."),
-                                   L.T("Before you give it to somebody, take Hades off it and format it whole: a quick format does not overwrite what was there.")), false);
+                                   L.T("Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.")), false);
             DiskInfo to = Chosen;
             none.Text = !Ready || list.Items.Count > 0 ? "" : L.F("Connect another disk with {0} or more, and it will appear here.", Installer.Words.Size(found.Need));
             move.Text = L.T("Erase and move...");

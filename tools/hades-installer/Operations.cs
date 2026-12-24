@@ -693,8 +693,9 @@ namespace Hades.Installer
         // Once the partitions are gone, the entry of the storage goes from HadesDrives of this PC (ForgetDrive).
         // confirmed: how the person was told that it is done (PlanRemoval, before the question); null: not told (the tests of the
         // virtual disk). Done another way now, nothing is done.
+        // over: what LibreELEC Hades held is written over too (null: it is not).
         public static string Uninstall(DiskInfo disk, string imagePath, Report report, Place place = Place.Internal, IFirmware firmware = null,
-                                       Removal? confirmed = null)
+                                       Removal? confirmed = null, Overwrite over = null)
         {
             Keep keep = Disks.Keeping(imagePath);
             DiskInfo now = Current(disk, place, 0, keep, false);
@@ -719,7 +720,7 @@ namespace Hades.Installer
                 }
                 // (the PARTUUID of the storage, read before it goes)
                 Guid storageGuid = pin.PartitionGuid(storage.Offset);
-                try { return UninstallCore(pin, place, system, storage, how, before, report); }
+                try { return UninstallCore(pin, place, system, storage, how, before, report, over); }
                 finally { ForgetDrive(firmware, storageGuid, HadesGone(pin)); }
             }
         }
@@ -797,8 +798,134 @@ namespace Hades.Installer
             catch (Exception e) { Log.Line("uninstall: HadesDrives not looked at (" + e.Message + ")"); }
         }
 
+        // What of a disk is written over as LibreELEC Hades is taken off it, in stretches {first byte, how many}. inside: of its storage,
+        // while its partitions are there, all but its start, by which it is known (Disks.OneHades). Then, with no partitions: head, that
+        // start, of the disk; and rest, its system partition, or the rest of the disk where it is erased whole, but for its first and
+        // its last MiB, which have the partition tables and which Windows fills with zeros as it clears a disk.
+        internal static void OverwriteWhere(long size, PartitionInfo system, PartitionInfo storage, Removal how, out List<long[]> inside,
+                                            out List<long[]> head, out List<long[]> rest)
+        {
+            long first = Math.Min(Overwrite.Head, storage.Size);
+            inside = new List<long[]>();
+            if (storage.Size > first) inside.Add(new[] { first, storage.Size - first });
+            head = new List<long[]> { new[] { storage.Offset, first } };
+            rest = new List<long[]>();
+            if (how != Removal.WholeDisk) rest.Add(new[] { system.Offset, system.Size });
+            else
+            {
+                rest.Add(new[] { MiB, storage.Offset - MiB });
+                if (size - MiB > storage.End) rest.Add(new[] { storage.End, size - MiB - storage.End });
+            }
+        }
+
+        // The storage, while LibreELEC Hades is still on the disk: where the drive does not take it, nothing was deleted
+        static void OverwriteStorage(DiskPin pin, PartitionInfo storage, List<long[]> inside, Overwrite over)
+        {
+            bool good = false;
+            try
+            {
+                using (FileStream f = pin.OpenPartition(storage.Number, storage.Offset, storage.Size))
+                {
+                    over.Over(f, inside);
+                    good = over.Holds(f, inside);
+                }
+            }
+            catch (IOException e) { Log.Line("uninstall: overwriting the storage: " + e.Message); }
+            if (good) return;
+            pin.Check();
+            throw new IOException(L.T("Not everything it held could be overwritten: the drive may be failing. Hades is still on it but no longer works: " +
+                                      "you can remove it without overwriting. If what it held matters, do not give the drive away."));
+        }
+
+        // Stretches of a disk: what of them is in the partition data, counted from its start (within), and what is not (outside)
+        internal static void OverwriteSplit(List<long[]> stretches, PartitionInfo data, List<long[]> outside, List<long[]> within)
+        {
+            foreach (long[] s in stretches)
+            {
+                long end = s[0] + s[1];
+                long from = data == null ? end : Math.Min(Math.Max(s[0], data.Offset), end);
+                long to = data == null ? end : Math.Max(Math.Min(end, data.End), from);
+                if (from > s[0]) outside.Add(new[] { s[0], from - s[0] });
+                if (to > from) within.Add(new[] { from - data.Offset, to - from });
+                if (end > to) outside.Add(new[] { to, end - to });
+            }
+        }
+
+        // The rest of it, once its partitions are gone. data: the partition that was made over the disk that is erased whole, with nothing in
+        // it yet: it is there first, so that a disk whose work is cut short (the power, the cable) is one that Windows asks to format, not
+        // one without a partition table. null: there is none, and nothing is written where the disk has a partition now.
+        static void OverwriteRest(DiskPin pin, List<long[]> head, List<long[]> rest, PartitionInfo data, Overwrite over)
+        {
+            foreach (PartitionInfo p in pin.Now().Partitions)
+            {
+                if (data != null && (p.Offset == data.Offset && p.Size == data.Size || p.GptType == Disks.ReservedType)) continue;
+                foreach (List<long[]> list in new[] { head, rest })
+                    foreach (long[] s in list)
+                        if (p.Offset < s[0] + s[1] && s[0] < p.End)
+                        {
+                            Log.Line("uninstall: partition #" + p.Number + " at " + p.Offset + " is where Hades was: nothing more is overwritten");
+                            throw pin.Changed();
+                        }
+            }
+            List<long[]> headOut = new List<long[]>(), headIn = new List<long[]>(), restOut = new List<long[]>(), restIn = new List<long[]>();
+            OverwriteSplit(head, data, headOut, headIn);
+            OverwriteSplit(rest, data, restOut, restIn);
+            try
+            {
+                bool good = true;
+                using (FileStream f = pin.OpenWhole(true)) good &= OverwriteOne(f, headOut, restOut, over);
+                if (data != null)
+                    using (FileStream f = pin.OpenPartition(data.Number, data.Offset, data.Size)) good &= OverwriteOne(f, headIn, restIn, over);
+                over.Failed = !good;
+            }
+            catch (IOException e)
+            {
+                Log.Line("uninstall: overwriting the rest: " + e.Message);
+                pin.Check();
+                over.Failed = true;
+            }
+            Disks.Refresh(pin.Number);
+            if (data != null) At("overwritten");
+        }
+
+        static bool OverwriteOne(FileStream f, List<long[]> head, List<long[]> rest, Overwrite over)
+        {
+            over.Over(f, head, true);
+            over.Over(f, rest);
+            return over.Holds(f, head) && over.Holds(f, rest);
+        }
+
         static string UninstallCore(DiskPin pin, Place place, PartitionInfo system, PartitionInfo storage, Removal how,
-                                    PartitionInfo before, Report report)
+                                    PartitionInfo before, Report all, Overwrite over)
+        {
+            DiskInfo disk = pin.Disk;
+            Report report = all;
+            List<long[]> inside = null, head = null, rest = null;
+            if (over != null)
+            {
+                OverwriteWhere(disk.Size, system, storage, how, out inside, out head, out rest);
+                foreach (List<long[]> list in new[] { inside, head, rest }) foreach (long[] s in list) over.Total += s[1];
+                Log.Line("uninstall: what it held is overwritten: " + over.Total + " bytes");
+                over.Progress = delegate(Overwrite o) { all(OverwriteAt(o), o.Said); };
+                report = delegate(int permille, string text) { all(over.CanStop ? OverwriteAt(over) : OverwriteCut + permille * (1000 - OverwriteCut) / 1000, text); };
+                over.Progress(over);
+                OverwriteStorage(pin, storage, inside, over);
+            }
+            if (over == null) return TakeOff(pin, place, system, storage, how, before, report, null);
+            string told = TakeOff(pin, place, system, storage, how, before, report,
+                                  delegate(PartitionInfo data) { OverwriteRest(pin, head, rest, data, over); });
+            Log.Line("uninstall: overwritten " + over.Done + " of " + over.Total + (over.Stopped ? ", stopped" : over.Failed ? ", FAILED" : ""));
+            return L.Paragraphs(told, over.Result);
+        }
+
+        // Of the bar, what overwriting takes
+        public const int OverwriteCut = 930;
+        static int OverwriteAt(Overwrite o) { return (int)(OverwriteCut * (o.Total > 0 ? (double)o.Done / o.Total : 1)); }
+
+        // gone: what is done as soon as the partitions of LibreELEC Hades are not there, before a volume is formatted or grown where they
+        // were; with the partition of that volume, where the disk is erased whole (null: nothing)
+        static string TakeOff(DiskPin pin, Place place, PartitionInfo system, PartitionInfo storage, Removal how, PartitionInfo before,
+                              Report report, Action<PartitionInfo> gone)
         {
             DiskInfo disk = pin.Disk;
             // (never a disk with anything else on it, nor one that holds what must be kept)
@@ -818,7 +945,21 @@ namespace Hades.Installer
                 // (the label of the new volume, which is written to the disk)
                 // Translators: the name of a drive of Windows (its volume label, exFAT on a USB drive): at most 11 characters
                 string label = L.T("Data");
-                char letter = Disks.MakeDataVolume(pin, label, place == Place.Usb ? "exFAT" : "NTFS", mbr);
+                bool called = false;
+                Action<PartitionInfo> raw = null;
+                if (gone != null) raw = delegate(PartitionInfo data) { called = true; gone(data); };
+                char letter;
+                try { letter = Disks.MakeDataVolume(pin, label, place == Place.Usb ? "exFAT" : "NTFS", mbr, raw); }
+                catch (Exception)
+                {
+                    // (Windows made no partition: what Hades held goes all the same)
+                    if (gone != null && !called)
+                    {
+                        try { gone(null); }
+                        catch (Exception e) { Log.Line("uninstall: not overwritten: " + e.Message); }
+                    }
+                    throw;
+                }
                 Disks.Refresh(disk.Number);
                 Log.Line("uninstall: whole " + (place == Place.Usb ? "USB drive " : "disk ") + disk.Number + " -> " + letter + ": (" +
                          (mbr ? "MBR" : "GPT") + ")");
@@ -829,6 +970,7 @@ namespace Hades.Installer
             pin.Stage = ChangedDeleted;
             Disks.Delete(pin, system.Number, system.Offset);
             At("removed");
+            if (gone != null) gone(null);
             // the volume that gets the room back, as Windows numbers it now
             if (before != null)
             {

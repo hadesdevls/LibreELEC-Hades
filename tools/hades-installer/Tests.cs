@@ -2012,6 +2012,7 @@ namespace Hades.Installer
             var ext = new byte[2048];
             ext[1024 + 0x38] = 0x53; ext[1024 + 0x39] = 0xEF;
             Encoding.ASCII.GetBytes("STORAGE").CopyTo(ext, 1024 + 0x78);
+            OverwriteChecks(twoGo, allGo);
             bool label = Engine.Ext4Label(ext) == "STORAGE";
             Encoding.ASCII.GetBytes("0123456789abcdef").CopyTo(ext, 1024 + 0x78);
             label &= Engine.Ext4Label(ext) == "0123456789abcdef";
@@ -2354,6 +2355,101 @@ namespace Hades.Installer
         // made too long by its translation. Written to fit.txt; each one is a failure of the captures.
         static readonly Regex overflowSize = new Regex(@"^(.* in (\d+)x(\d+) \([^()]*\)): needs (\d+)x(\d+): ");
 
+        // Overwriting what LibreELEC Hades held as it is taken off a disk (Operations.OverwriteWhere, Overwrite): what of the disk, in
+        // what order, and what is read back; the question asks for it only where its switch is on.
+        static void OverwriteChecks(DiskInfo shared, DiskInfo alone)
+        {
+            bool where = true;
+            foreach (bool whole in new[] { false, true })
+            {
+                DiskInfo d = whole ? alone : shared;
+                PartitionInfo s = d.Partitions[d.Partitions.Count - 2], t = d.Partitions[d.Partitions.Count - 1]; // (HadesDisk: the last two)
+                List<long[]> inside, head, rest;
+                Operations.OverwriteWhere(d.Size, s, t, whole ? Operations.Removal.WholeDisk : Operations.Removal.Partitions, out inside, out head, out rest);
+                var all = new List<long[]>();
+                foreach (long[] x in inside) all.Add(new[] { t.Offset + x[0], x[1] });
+                all.AddRange(head);
+                all.AddRange(rest);
+                all.Sort(delegate(long[] a, long[] b) { return a[0].CompareTo(b[0]); });
+                long at = whole ? 1L << 20 : s.Offset;
+                foreach (long[] x in all) { where &= x[0] == at && x[1] > 0; at += x[1]; }
+                where &= at == (whole ? Math.Max(d.Size - (1L << 20), t.End) : t.End) && s.End == t.Offset && inside[0][0] == Overwrite.Head && head.Count == 1 &&
+                         head[0][0] == t.Offset && head[0][1] == Overwrite.Head;
+            }
+            Check("overwriting: all of the two partitions of Hades and no byte of another one, or all of a disk that is erased but the two ends with its partition tables, once each; " +
+                  "the start of the storage, by which Hades is known, is not among what goes while it is still there", where);
+
+            // ... and through the partition that is made over a disk that is erased whole, before or after its two ends, or with none
+            bool split = true;
+            foreach (long[] p in new[] { new long[] { 16, 80 }, new long[] { 0, 100 }, new long[] { 35, 40 }, new long[] { 200, 10 }, null })
+            {
+                PartitionInfo data = p == null ? null : new PartitionInfo { Offset = p[0], Size = p[1] };
+                List<long[]> outside = new List<long[]>(), within = new List<long[]>();
+                Operations.OverwriteSplit(new List<long[]> { new long[] { 1, 32 }, new long[] { 33, 60 } }, data, outside, within);
+                var hit = new int[300];
+                foreach (long[] x in outside) for (long i = x[0]; i < x[0] + x[1]; ++i) { ++hit[i]; split &= data == null || i < data.Offset || i >= data.End; }
+                foreach (long[] x in within) for (long i = x[0]; i < x[0] + x[1]; ++i) { ++hit[i + p[0]]; split &= i >= 0 && i < p[1]; }
+                for (int i = 0; i < hit.Length; ++i) split &= hit[i] == (i >= 1 && i < 93 ? 1 : 0);
+            }
+            Check("... each byte once too where a partition has part of them, and that part through it", split);
+
+            var was = new byte[24 << 20];
+            new Random(7).NextBytes(was);
+            var disk = new MemoryStream((byte[])was.Clone());
+            long mib = 1L << 20;
+            var some = new List<long[]> { new[] { 2 * mib, 9 * mib }, new[] { 12 * mib, 10 * mib + 4096 } };
+            var over = new Overwrite { Total = 19 * mib + 4096 };
+            var seen = new List<long>();
+            over.Progress = delegate(Overwrite o) { seen.Add(o.Done); };
+            over.Over(disk, some);
+            byte[] now = disk.ToArray();
+            bool only = true, twice = false;
+            var blocks = new HashSet<string>();
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                for (int at = 0; at < now.Length; at += 4096)
+                {
+                    bool same = true;
+                    for (int i = at; i < at + 4096 && same; ++i) same = now[i] == was[i];
+                    bool asked = at >= 2 * mib && at < 11 * mib || at >= 12 * mib && at < 22 * mib + 4096;
+                    only &= same != asked;
+                    if (asked) twice |= !blocks.Add(Words.Hex(sha.ComputeHash(now, at, 4096)));
+                }
+            bool good = over.Holds(disk, some) && !over.Stopped && over.Done == over.Total && seen.Count == 6 && !over.CanStop &&
+                        over.Result == L.F("Everything it held was overwritten ({0}).", Words.Size(over.Total));
+            disk.Position = 22 * mib + 4095;
+            disk.WriteByte((byte)~now[22 * mib + 4095]);
+            Check("... with bytes that are not the same twice, where it is told and nowhere else; and one byte that is not what was written " +
+                  "is found when it is read back", only && !twice && good && !over.Holds(disk, some));
+
+            disk = new MemoryStream((byte[])was.Clone());
+            var stopped = new Overwrite { Total = over.Total };
+            stopped.Progress = delegate(Overwrite o) { if (o.Done >= 8 * mib) o.Stop(); };
+            bool could = stopped.CanStop;
+            stopped.Over(disk, some);
+            bool half = could && !stopped.CanStop && stopped.Stopped && stopped.Done == 8 * mib && stopped.Holds(disk, some);
+            stopped.Over(disk, new List<long[]> { new[] { 0, mib } }, true);
+            now = disk.ToArray();
+            half &= stopped.Done == 9 * mib && now[5] != was[5] | now[6] != was[6] | now[7] != was[7] && now[11 * mib - 1] == was[11 * mib - 1] &&
+                    stopped.Result == L.F("You stopped the overwriting at {0} of {1}: what was left could still be recovered.",
+                                          Words.Size(9 * mib), Words.Size(over.Total));
+            stopped.Failed = true;
+            Check("... the person stops it at the next piece, the start of the storage goes all the same, and it is said how far it got; a " +
+                  "drive that did not take it is said too", half && stopped.Result.Contains(Words.Size(9 * mib)) == false &&
+                  Overwrite.Line(0, 100 * mib, 0) == L.F("Overwriting...  {0} of {1}", Words.Size(0), Words.Size(100 * mib)) &&
+                  Overwrite.Line(0, 600 * mib, mib) == L.F("Overwriting...  {0} of {1}. About {2} min left.", Words.Size(0), Words.Size(600 * mib), 10) &&
+                  Overwrite.Line(0, 6000 * mib, mib) == L.F("Overwriting...  {0} of {1}. About {2} h {3} min left.", Words.Size(0), Words.Size(6000 * mib), 1, 40));
+
+            bool asks;
+            using (ConfirmForm c = MainForm.AskRemove(alone, true, new List<string> { "x" }, true))
+            {
+                asks = c.Said.Contains(L.T("Overwrite everything it held too")) && !c.Ticked;
+                c.Tick();
+                asks &= c.Ticked;
+            }
+            using (var c = new ConfirmForm("a", true, "b", null, "c")) asks &= !c.Ticked && !c.Said.Contains(L.T("Overwrite everything it held too"));
+            Check("... it is asked for with a switch that starts off", asks);
+        }
+
         static int Fits(string directory)
         {
             var lines = new List<string>();
@@ -2514,6 +2610,8 @@ namespace Hades.Installer
                     {
                         confirm.Show();
                         Save(confirm, Path.Combine(directory, "19b-confirm-remove-usb.png"));
+                        confirm.Tick();
+                        Save(confirm, Path.Combine(directory, "19c-confirm-remove-overwrite.png"));
                     }
                 }
                 // the disk that this program is on: room can be made on it, and it cannot be used whole
@@ -2538,6 +2636,9 @@ namespace Hades.Installer
                 // ... and while something is done to a disk that shows its options (removing Hades): all of them off
                 form.SelectDisk(second);
                 form.ChooseBeside();
+                form.ShowWorking(340, true, new Overwrite { Done = 42L << 30, Total = 1100L << 30 });
+                Save(form, Path.Combine(directory, "20c-overwriting.png"));
+                form.EndWorking();
                 form.ShowWorking(300, true);
                 Save(form, Path.Combine(directory, "16-removing.png"));
                 form.EndWorking();

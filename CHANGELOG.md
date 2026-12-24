@@ -108,6 +108,7 @@ Patch numbers are those of the version in whose section they appear. In 1.0 the 
 
 - **The installer for Windows** has a new window with two parts, install and tools. It says what you will have with the graphics card and the display of this PC, how fast the drive reads and writes, and what to do when it ends. *Tools* checks a drive that has LibreELEC Hades, repairs it and keeps its settings, and saves its diagnostics on this PC.
 - **The installer for Linux** has a window too, or a menu in the terminal. It runs as you and asks for the rights of root only for what works on a drive. New are `this-pc`, `check`, `repair`, `diagnostics` and `remove`, which takes LibreELEC Hades off a drive; the other commands work as before.
+- **Before you give a drive away:** when they remove LibreELEC Hades, both installers can also overwrite everything it held, so that a recovery program does not find your accounts. It is off unless you ask for it, and it can take hours.
 - **The installer in the image** shows the serial number, the size, the connection and what will be erased before it writes to a disk.
 
 **From your reports**

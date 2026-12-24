@@ -291,6 +291,7 @@ namespace Hades.Installer
             if (updates) R(go, 20, foot - 10 - 48, Side - 40, 48);
             else R(go, 20, foot, Side - 40, 58);
             R(stages, Left0, Edge, Whole, high);
+            R(stopOver, (Whole - 320) / 2, high - 20 - 48, 320, 48);
             R(donePanel, Left0, Edge, Whole, high);
             if (!Ui.FixedScale && IsHandleCreated && Visible)
             {

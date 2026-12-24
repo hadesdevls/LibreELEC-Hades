@@ -28,6 +28,8 @@ namespace Hades.Installer
             busy = true;
             stages.Permille = 0;
             stages.Line = status = "";
+            stopOver.Text = L.T("Stop overwriting");
+            stopOver.Visible = false;
             SetStages(removing);
             UpdateState();
             clock.Restart();
@@ -37,12 +39,20 @@ namespace Hades.Installer
             {
                 stages.Permille = Math.Max(0, Math.Min(1000, e.ProgressPercentage));
                 Say((string)e.UserState);
+                bool can = overwriting != null && overwriting.CanStop;
+                if (stopOver.Visible != can) stopOver.Visible = can;
             };
-            worker.DoWork += work;
+            // (what can take hours is not left half way by a PC that goes to sleep by itself)
+            worker.DoWork += delegate(object s, DoWorkEventArgs e)
+            {
+                using (new Awake()) work(s, e);
+            };
             worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
             {
                 busy = false;
                 removing = moving = false;
+                overwriting = null;
+                stopOver.Visible = false;
                 if (e.Error != null)
                 {
                     Log.Line("failed: " + e.Error);
@@ -62,6 +72,7 @@ namespace Hades.Installer
 
         bool moving;             // what is done is moving Hades to another disk
         bool removing;           // what is done is removing Hades: its two stages, not those of writing an image
+        Overwrite overwriting;   // ... and overwriting what it held; null: that is not done
 
         // The stages that are on show while a disk is worked on, and where in the progress each of them starts (the
         // operations report writing as the first part of the bar, and reading it back as the rest).
@@ -73,6 +84,12 @@ namespace Hades.Installer
                                         L.T("Giving the space back, or leaving the disk ready for Windows") };
                 stages.Short = new[] { L.T("Deleting"), L.T("Giving the space back") };
                 stages.Cuts = new[] { 600 };
+                if (overwriting != null)
+                {
+                    stages.Stages[0] = L.T("Overwriting everything it held");
+                    stages.Short[0] = L.T("Overwriting");
+                    stages.Cuts = new[] { Operations.OverwriteCut };
+                }
             }
             else
             {
@@ -87,7 +104,9 @@ namespace Hades.Installer
                     stages.Short = new[] { L.T("Prepare"), L.T("Copy"), L.T("Check") };
                 }
             }
-            stages.Warning = L.T("Do not unplug the drive or turn the PC off.");
+            stages.Foot = overwriting == null ? 0 : 58;
+            stages.Warning = L.Sentences(L.T("Do not unplug the drive or turn the PC off."), overwriting == null ? "" :
+                L.T("If you stop the overwriting, Hades is removed all the same, but what is left could still be recovered."));
         }
 
         BackgroundWorker current;
@@ -444,15 +463,21 @@ namespace Hades.Installer
                 return;
             }
             List<string> deleted = RemovalLines(disk, system, storage, how, storageLabel);
+            Overwrite over = null;
             using (ConfirmForm confirm = AskRemove(disk, place == Place.Usb, deleted, how == Operations.Removal.WholeDisk,
                                                         how == Operations.Removal.Partitions && Films.On(disk)))
+            {
                 if (confirm.ShowDialog(this) != DialogResult.OK) return;
+                if (confirm.Ticked) over = new Overwrite();
+            }
             if (Test == null) AskClearPending();
             Log.Line("start uninstall: " + place + " disk " + disk.Number + " " + disk.Name + ", " + how + ": partitions " +
                      string.Join(", ", (how == Operations.Removal.WholeDisk ? disk.Partitions : new List<PartitionInfo> { system, storage })
-                                           .ConvertAll(delegate(PartitionInfo p) { return "#" + p.Number + " (" + p.Size + " bytes)"; })));
+                                           .ConvertAll(delegate(PartitionInfo p) { return "#" + p.Number + " (" + p.Size + " bytes)"; })) +
+                     (over != null ? ", overwriting what it held" : ""));
             removing = true;
-            Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Uninstall(disk, image, Report, place, null, how); },
+            overwriting = over;
+            Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Uninstall(disk, image, Report, place, null, how, over); },
                 delegate(object result)
                 {
                     UpdateState();

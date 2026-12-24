@@ -132,8 +132,7 @@ The tools
     power goes, it does not start by halves, and you start again. On a larger disk Hades makes its space
     larger by itself, the first time that it starts there. With Secure Boot there is nothing to accept
     again on the same PC. Your accounts and the Secure Boot key are then on both drives. Before you give the
-    old one to somebody, take Hades off it ("Remove LibreELEC Hades...") and format it in Windows with
-    "Quick Format" unticked: neither removing Hades nor a quick format overwrites what was there.
+    old one to somebody, remove Hades from it with "Overwrite everything it held too" on: see "Removing it".
   - "Save the diagnostics here": see below.
   - "Remove LibreELEC Hades...": see "Removing it".
 
@@ -229,6 +228,15 @@ Removing it
     Hades, which Windows cannot read: do not format it if you want to keep Hades.
   - On an internal disk: if it shared the disk with your files, the partition gets its space back and your
     files are not touched.
+  - If you are giving the drive away or selling it, turn on "Overwrite everything it held too" in the question.
+    Removing Hades or a quick format leaves the bytes where they were, and a recovery program could find your
+    accounts. With that switch, everything that Hades held is written over with random data and part of it is
+    read back; on a drive that has Hades alone, the whole drive. It takes as long as filling the drive, from
+    minutes to hours, and "Stop overwriting" ends it at any time: Hades is removed all the same. An SSD or a
+    memory stick can keep old pieces where no program reaches: change the passwords that matter too.
+    These are ordinary writes, as when the drive is filled with files. If the power or the cable goes meanwhile,
+    the drive is not lost: either Hades is still on it, without working, and you remove it again, or Windows asks
+    to format it, and you say yes.
 
 What the installer never does
   - It does not offer the disk that Windows starts from.

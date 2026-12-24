@@ -74,6 +74,33 @@ namespace Hades.Installer
             }
         }
 
+        // Whether nothing of the LibreELEC Hades that was in those places of a disk is there: neither the ext4 of its storage nor the FAT32
+        // of its system partition (null: not looked at), and bytes at random where its storage had nothing written (a few places may have
+        // what Windows writes when it makes or extends a volume there).
+        static bool Overwritten(int number, PartitionInfo system, PartitionInfo storage)
+        {
+            var b = new byte[4096];
+            int good = 0;
+            using (FileStream f = Native.OpenDisk(number, false))
+            {
+                f.Seek(storage.Offset, SeekOrigin.Begin);
+                if (Engine.ReadFull(f, b, b.Length) != b.Length || b[1024 + 0x38] == 0x53 && b[1024 + 0x39] == 0xEF) return false;
+                if (system != null)
+                {
+                    f.Seek(system.Offset, SeekOrigin.Begin);
+                    if (Engine.ReadFull(f, b, b.Length) != b.Length || Encoding.ASCII.GetString(b, 82, 5) == "FAT32") return false;
+                }
+                for (int i = 0; i < 64; ++i)
+                {
+                    f.Seek(storage.Offset + (storage.Size - (1 << 20)) / 63 * i / 4096 * 4096, SeekOrigin.Begin);
+                    if (Engine.ReadFull(f, b, b.Length) != b.Length) return false;
+                    var kinds = new HashSet<byte>(b);
+                    if (kinds.Count > 200) ++good;
+                }
+            }
+            return good >= 56;
+        }
+
         static PartitionInfo Lettered(DiskInfo d)
         {
             foreach (PartitionInfo p in d.Partitions) if (p.Letter == letter) return p;
@@ -915,9 +942,15 @@ namespace Hades.Installer
 
                         // ---- and off again
                         Find();
-                        string told = Operations.Uninstall(now, plan.Path, Quiet);
+                        PartitionInfo gone1, gone2;
+                        Disks.FindHades(now, out gone1, out gone2);
+                        var over = new Overwrite();
+                        string told = Operations.Uninstall(now, plan.Path, Quiet, Place.Internal, null, null, over);
                         say("   " + told);
                         DiskInfo back = Find();
+                        check("... with what it held overwritten: " + Words.Size(over.Total) + ", nothing of it is there",
+                              over.Total == gone1.Size + gone2.Size && over.Done == over.Total && !over.Failed && !over.Stopped &&
+                                  told.EndsWith(over.Result) && Overwritten(back.Number, gone1, gone2));
                         check("removing Hades: its partitions are gone, the volume has its size back and its files are the same",
                               back.Partitions.Count == partitionsBefore && Math.Abs(Lettered(back).Size - volumeSize) <= (2L << 20) &&
                                   FilesHash(files) == before);
@@ -1089,8 +1122,28 @@ namespace Hades.Installer
                     }
 
                     Find();
-                    string said = Operations.Uninstall(whole, plan.Path, Quiet);
+                    PartitionInfo off1, off2;
+                    Disks.FindHades(whole, out off1, out off2);
+                    // (one that was cut short, as by the power: most of the storage is not what it was, and Hades is known all the same)
+                    using (FileStream f = Native.OpenPartition(whole.Number, off2.Number, off2.Offset, off2.Size))
+                        new Overwrite().Over(f, new List<long[]> { new[] { Overwrite.Head, off2.Size - Overwrite.Head } });
+                    var overAll = new Overwrite();
+                    // (what a cut of the power leaves while the rest is overwritten: one partition over the disk, which Windows asks to format)
+                    string cut = "";
+                    Operations.Step = delegate(string step)
+                    {
+                        if (step != "overwritten") return;
+                        foreach (PartitionInfo p in Find().Partitions)
+                            if (p.GptType != Disks.ReservedType) cut += (p.Letter == '\0' ? "-" : "" + p.Letter) + (p.Size > whole.Size - (64L << 20) ? "all " : p.Size + " ");
+                    };
+                    string said;
+                    try { said = Operations.Uninstall(whole, plan.Path, Quiet, Place.Internal, null, null, overAll); }
+                    finally { Operations.Step = null; }
                     say("   " + said);
+                    check("removing Hades from a whole disk, overwriting it: a partition over the disk is there before the rest is overwritten (" + cut + ")",
+                          cut == "-all ");
+                    check("removing Hades from a whole disk, overwriting it, after another time that was cut short: all of the disk (" + Words.Size(overAll.Total) + ")",
+                          overAll.Total >= whole.Size - (2L << 20) && overAll.Done == overAll.Total && !overAll.Failed && Overwritten(whole.Number, null, off2));
                     DiskInfo empty = Find();
                     bool usable = false;
                     foreach (PartitionInfo p in empty.Partitions)

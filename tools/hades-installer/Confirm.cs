@@ -13,6 +13,7 @@ namespace Hades.Installer
         readonly TextBox box = new TextBox();
         readonly PillButton ok = new PillButton(), cancel = new PillButton();
         readonly Say what = new Say();
+        readonly ThemedCheck also = new ThemedCheck();
         readonly string word;
         readonly string shown = "";     // what the card and the bars say
 
@@ -20,14 +21,25 @@ namespace Hades.Installer
         // (a second question about something that was confirmed that way already), and it is Cancel that
         // the Enter key presses.
         // disk: the one that it is about, on its card; now and after: what it holds and what it will hold (either may be null).
-        public ConfirmForm(string title, bool danger, string details, string word, string action, DiskInfo disk = null, DiskBar now = null, DiskBar after = null)
+        // more, moreDetail: something else that can be asked for here, with a switch that starts off (Ticked); null: nothing.
+        public ConfirmForm(string title, bool danger, string details, string word, string action, DiskInfo disk = null, DiskBar now = null, DiskBar after = null,
+                           string more = null, string moreDetail = "")
             : base(title, details.Length > 700 ? 760 : 600)
         {
             bool typed = word != null;
             this.word = word;
             what.Text = details;
             what.ForeColor = Ui.Soft;
-            int rest = Ui.S((typed ? 16 + 26 + 52 : 0) + 20 + 48 + 24), from = HeadFoot;
+            int rest = Ui.S((typed ? 16 + 26 + 52 : 0) + 20 + 48 + 24), from = HeadFoot, switchHigh = 0;
+            if (more != null)
+            {
+                also.Font = Ui.F(16.5f, "medium");
+                also.Text = more;
+                also.Detail = moreDetail;
+                also.Width = Ui.S(Inner);
+                switchHigh = Ui.S(also.Needed(48));
+                rest += switchHigh + Ui.S(12);
+            }
             if (disk != null)
             {
                 var card = new DiskCard();
@@ -49,6 +61,13 @@ namespace Hades.Installer
                 from += Ui.S(2);
             }
             int y = Put(what, from, rest);
+            if (more != null)
+            {
+                y += Ui.S(12);
+                also.SetBounds(Ui.S(Edge), y, Ui.S(Inner), switchHigh);
+                Controls.Add(also);
+                y += switchHigh;
+            }
             if (typed)
             {
                 var ask = new Say();
@@ -95,9 +114,12 @@ namespace Hades.Installer
         public bool ActionReady { get { return ok.Enabled; } }
         public bool EnterActs { get { return AcceptButton == ok && ActiveControl != cancel; } }
         public bool EnterCancels { get { return AcceptButton == cancel && ActiveControl == cancel; } }
-        public string Said { get { return shown + what.Text; } }
+        public string Said { get { return shown + what.Text + (also.Text.Length > 0 ? "\r\n" + also.Text + "\r\n" + also.Detail : ""); } }
+        // What else is asked for: the switch, as the person leaves it
+        public bool Ticked { get { return also.Checked; } }
 #if HADES_TESTS
         // ... and the answer of a person who wants it: the word is typed and the button pressed. What was typed.
+        public void Tick() { also.Checked = true; }
         public string AnswerYes()
         {
             if (word != null) box.Text = word;

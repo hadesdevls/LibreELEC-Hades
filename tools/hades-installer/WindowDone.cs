@@ -37,8 +37,8 @@ namespace Hades.Installer
             if (doneMoved != null)
             {
                 said.Add(new HeroLine("move", L.T("With your settings, your add-ons and their accounts, and your library")));
-                said.Add(new HeroLine("note", L.T("The drive that you moved from is as it was, with your accounts on it: before you give it to somebody, take Hades " +
-                                                  "off it in Tools and format it whole, not with the quick format")));
+                said.Add(new HeroLine("note", L.T("The drive that you moved from is as it was, with your accounts on it: before you give it to somebody, remove Hades " +
+                                                  "from it in Tools and choose there to overwrite everything it held")));
                 if (doneMoved.Known == false)
                     said.Add(new HeroLine("shield", L.T("With Secure Boot, the first start may ask whether this drive is yours: press Enter")));
             }

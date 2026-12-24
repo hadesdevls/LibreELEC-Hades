@@ -281,7 +281,7 @@ namespace Hades.Installer
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Art.Under(this));
+            g.Clear(OnBlack ? Ui.Hero : Art.Under(this));
             Color quiet = OnBlack ? Ui.HeroQuiet : Ui.Quiet, over = OnBlack ? Ui.HeroQuietHover : Ui.QuietHover;
             Color fill = Outline ? (Enabled && hover ? over : quiet) : !Enabled ? (OnBlack ? Ui.HeroQuiet : Ui.Disabled)
                        : hover ? Ui.Blend(BackColor, OnBlack || Ui.Dark ? Color.Black : Color.White, 0.12f) : BackColor;
@@ -740,6 +740,7 @@ namespace Hades.Installer
         public string[] Short = new string[0];      // ... and in one word, for the capsules
         public string Warning = "", Line = "";
         public int[] Cuts = new[] { 50, 600 };      // where in the progress each stage after the first one starts
+        public int Foot;                            // (unscaled) what a button at the bottom takes
         public int Stage { get { int n = 0; foreach (int c in Cuts) if (permille >= c) ++n; return n; } }
         Bitmap glow;
         const TextFormatFlags Middle = TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
@@ -773,7 +774,7 @@ namespace Hades.Installer
         }
 
         // (unscaled) the centre of the ring: what the page says, about 560 tall, is in the middle of it
-        int RingY { get { return 168 + Math.Max(0, (int)(Height / Ui.Scale) - 560) / 2; } }
+        int RingY { get { return 168 + Math.Max(0, (int)(Height / Ui.Scale) - 560 - Foot) / 2; } }
 
         // What a screen reader is told: the stage and the percentage
         void Name1()
@@ -908,7 +909,7 @@ namespace Hades.Installer
                 px += wide[i] + Ui.Sf(8);
             }
             y += (int)ph + Ui.S(18);
-            Ui.Draw(g, Warning, Ui.F(15f), new Rectangle(x, y, inner, Height - y - Ui.S(16)), Ui.HeroFaint, Middle);
+            Ui.Draw(g, Warning, Ui.F(15f), new Rectangle(x, y, inner, Height - y - Ui.S(16 + Foot)), Ui.HeroFaint, Middle);
         }
     }
 

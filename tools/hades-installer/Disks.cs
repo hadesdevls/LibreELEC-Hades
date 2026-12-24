@@ -490,14 +490,16 @@ namespace Hades.Installer
         // the partition is of the kind that NTFS and exFAT have (7) and has no GPT type.
         // What is formatted is the partition that was created (where Windows says that it made it), on the disk of the pin, and
         // nothing else: never another volume of the disk that has that number.
-        public static char MakeDataVolume(DiskPin pin, string label, string fileSystem = "NTFS", bool mbr = false)
+        // raw: what is done with the partition before it is formatted, which can take hours; it has no letter until then, so that
+        // Windows does not ask meanwhile to format it (null: nothing).
+        public static char MakeDataVolume(DiskPin pin, string label, string fileSystem = "NTFS", bool mbr = false, Action<PartitionInfo> raw = null)
         {
             long made = -1;
             using (ManagementObject d = FindDisk(pin))
             {
                 ManagementBaseObject a = d.GetMethodParameters("CreatePartition");
                 a["UseMaximumSize"] = true;
-                a["AssignDriveLetter"] = true;
+                a["AssignDriveLetter"] = raw == null;
                 if (mbr) a["MbrType"] = (ushort)7;
                 else a["GptType"] = BasicType;
                 ManagementBaseObject r = d.InvokeMethod("CreatePartition", a, null);
@@ -508,6 +510,19 @@ namespace Hades.Installer
             Operations.At("made");
             System.Threading.Thread.Sleep(1500);
             int count;
+            if (raw != null)
+            {
+                PartitionInfo plain = DataPartition(pin.Now().Partitions, made, mbr, out count, false);
+                if (plain == null) throw new InvalidOperationException(L.T("The data partition that was just created was not found."));
+                raw(plain);
+                using (ManagementObject part = FindPartition(pin, plain.Number, plain.Offset))
+                {
+                    ManagementBaseObject a = part.GetMethodParameters("AddAccessPath");
+                    a["AssignDriveLetter"] = true;
+                    Check(part.InvokeMethod("AddAccessPath", a, null), L.T("Windows could not create the data partition."));
+                }
+                System.Threading.Thread.Sleep(1500);
+            }
             PartitionInfo data = DataPartition(pin.Now().Partitions, made, mbr, out count);
             Log.Line("data volume: made at " + made + "; " + count + " such partition(s) on the disk");
             if (data == null) throw new InvalidOperationException(L.T("The data partition that was just created was not found."));
@@ -530,13 +545,14 @@ namespace Hades.Installer
 
         // The partition that MakeDataVolume made: of its kind and with a letter, where Windows said that it made it (made; -1:
         // Windows did not say), and the only one: null when there is none or more than one (count: how many there are).
-        internal static PartitionInfo DataPartition(List<PartitionInfo> partitions, long made, bool mbr, out int count)
+        // lettered: false: it has no letter yet.
+        internal static PartitionInfo DataPartition(List<PartitionInfo> partitions, long made, bool mbr, out int count, bool lettered = true)
         {
             PartitionInfo data = null;
             count = 0;
             foreach (PartitionInfo p in partitions)
             {
-                if (p.Letter == '\0' || (mbr ? p.GptType.Length != 0 : p.GptType != BasicType)) continue;
+                if (lettered && p.Letter == '\0' || (mbr ? p.GptType.Length != 0 : p.GptType != BasicType)) continue;
                 if (made >= 0 && p.Offset != made) continue;
                 data = p;
                 ++count;

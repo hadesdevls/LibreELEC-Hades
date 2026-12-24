@@ -29,7 +29,7 @@ It also does, as the installer for Windows does:
 - `--secure-boot` with `write`: the drive starts with Secure Boot on this PC ([below](#secure-boot-optional)); it needs the `openssl` program of your system;
 - `repair` and an image (since 3.0): the system of a drive is written again from it, of the same release or of another one, keeping its settings, add-ons, boot choices and Secure Boot;
 - `update` and an update file (`.tar`): LibreELEC Hades on a drive is updated at its next start, keeping its settings and add-ons;
-- `remove` (since 3.0): takes LibreELEC Hades off a drive. Where the disk has something else, only its two partitions go;
+- `remove` (since 3.0): takes LibreELEC Hades off a drive, and with `--overwrite` also [writes over everything it held](#before-you-give-a-drive-away). Where the disk has something else, only its two partitions go;
 - `--leave-ready` with `write` (since 3.0): asks you here for what the first start would ask on the TV ([below](#leave-it-ready));
 - `--films` and a number of GB with `write` (since 3.0): that much of a USB drive is for LibreELEC Hades, and the rest is [a space for films](#a-space-for-films);
 - `move` (since 3.0): LibreELEC Hades goes [to another disk](#move-to-another-disk) with everything it has;
@@ -188,11 +188,22 @@ Good to know before you choose it:
 - **What is made new:** the identifiers of the disk, its partitions and its file systems, so that both drives can be connected without the PC taking one for the other, and the lines of the boot menu that name them. A disk inside the PC gets the boot menu of such a disk, and a USB drive that of a USB drive.
 - **With Secure Boot** there is nothing to enroll again on the same computer: the key goes with the storage. The secret with which that computer knows the drive stays behind, and the new one gets its own.
 - **On a larger disk** LibreELEC Hades makes its storage larger by itself, while it runs, the first time that it starts there. An older version does so once it is updated to 3.0. With a space for films, that space gets what the new disk has more.
-- **The old drive is only read,** and stays as it is, so your accounts and the Secure Boot key are on both. **Before you give it to somebody, erase it whole:** *Remove LibreELEC Hades*, and then a full format, in Windows with *Quick Format* unticked, in Linux with the option of your disks program that overwrites what was there. Removing LibreELEC Hades takes its partitions away, and like a quick format it does not write over what they had, which a recovery program could still read. If both are connected, their two spaces for films are shown as *Films* and *Films-2*.
+- **The old drive is only read,** and stays as it is, so your accounts and the Secure Boot key are on both. Before you give it to somebody, [overwrite what it held](#before-you-give-a-drive-away). If both are connected, their two spaces for films are shown as *Films* and *Films-2*.
 - **It is one LibreELEC Hades that moved,** not a second one: both drives have the same name on the network and the same keys. For a second PC, install from scratch and [take your settings there](#copy-the-settings).
 - **If it is stopped, or the power goes,** the other disk has no partition table, so it does not start by halves. Start the move again. The old drive has not been written to.
 - **What stays behind:** other partitions that you made on that drive.
 - **From a LibreELEC Hades that shares its disk** with Windows or another Linux, the new drive starts on PCs with UEFI, not on those that start by BIOS.
+
+## Before you give a drive away
+
+*Since 3.0, not tried on hardware yet.* Removing LibreELEC Hades, or a quick format, leaves the bytes of a drive where they were, and a recovery program could find your accounts and the Secure Boot key. If you are giving the drive away or selling it, turn on *Overwrite everything it held too* in the question of *Remove LibreELEC Hades*, in *Tools* of both installers. In a terminal it asks, or takes `--overwrite`.
+
+- **What is overwritten:** everything in the two partitions of LibreELEC Hades, also what had been deleted there. On a drive that has LibreELEC Hades alone, the whole drive (its two ends, with the partition tables, are filled with zeros). Another partition, or a space for films, is not touched.
+- **How:** once, with random data, and part of it is read back. If the drive does not take it, the installer says so.
+- **How long:** as long as filling the drive, from minutes to hours. The computer does not go to sleep by itself meanwhile. *Stop overwriting*, or Ctrl+C in a terminal, ends it at any time: LibreELEC Hades is removed all the same, and the installer says how much was overwritten.
+- **These are ordinary writes,** as when a drive is filled with files. Nothing is sent to its firmware.
+- **If it is cut short,** by the power or the cable, the drive is not lost. Until the end LibreELEC Hades is still on it, though it no longer works: remove it again, and it starts over. In the last part, the new partition of the drive is already there and empty: Windows asks to format it.
+- **What it cannot reach:** an SSD or a memory stick can keep old pieces in cells that no program can read or write. Change the passwords that matter too.
 
 ## Updating without the update channel
 

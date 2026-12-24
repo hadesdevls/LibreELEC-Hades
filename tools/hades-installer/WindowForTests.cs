@@ -22,12 +22,16 @@ namespace Hades.Installer
             return false;
         }
         // (for the screenshots) the window as it is while a disk is worked on, at that point of the progress; and back
-        public void ShowWorking(int permille, bool removal = false)
+        public void ShowWorking(int permille, bool removal = false, Overwrite over = null)
         {
             busy = true;
+            overwriting = over;
             stages.Permille = permille;
             SetStages(removal);
+            stopOver.Text = L.T("Stop overwriting");
+            stopOver.Visible = over != null && over.CanStop;
             UpdateState();
+            if (over != null) { Say(Overwrite.Line(over.Done, over.Total, 180e6)); return; }
             // (what Operations says: the stage and its own byte count)
             long total = 3000L << 20, part = permille < 600 ? (permille - 50) * total / 550 : (permille - 600) * total / 400;
             if (removal) { Say(""); return; }
@@ -37,6 +41,8 @@ namespace Hades.Installer
         public void EndWorking()
         {
             busy = false;
+            overwriting = null;
+            stopOver.Visible = false;
             status = "";
             UpdateState();
         }
