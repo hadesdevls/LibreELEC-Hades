@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ksooo <kai.sommerfeld@gmx.com>
+Date: Thu, 17 Dec 2026 11:24:08 +0100
+Subject: [PATCH] [FileItemList] Do not update ".." with the item it leads back
+ to
+
+UpdateItem() gave the first item with the same path the updated item's
+information. A ".." item has the path of the folder it leads back to,
+so it took the name and art of that folder's item once an info dialog
+sent it.
+(cherry picked from commit 4377d5d8517a05f47aa2f85639a55b059703e618)
+
+Hades: the same change without the video window's part, whose search this
+tree does not have.
+---
+ xbmc/FileItemList.cpp      |  4 +++-
+ xbmc/test/TestFileItem.cpp | 14 ++++++++++++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/FileItemList.cpp b/xbmc/FileItemList.cpp
+index acdd808a0dcfeff9c585261a7dea7c24674799ff..02c1785b58c863ff6b80d72bc4691d6b0d230ded 100644
+--- a/xbmc/FileItemList.cpp
++++ b/xbmc/FileItemList.cpp
+@@ -1060,8 +1060,10 @@ bool CFileItemList::UpdateItem(const CFileItem* item, bool replaceLabels /* = tr
+     return false;
+ 
+   std::unique_lock lock(m_lock);
++  // ".." has the path of the item it leads back to, but is not that item
+   const auto it =
+-      std::ranges::find_if(m_items, [&item](const auto& pItem) { return pItem->IsSamePath(item); });
++      std::ranges::find_if(m_items, [&item](const auto& pItem)
++                           { return !pItem->IsParentFolder() && pItem->IsSamePath(item); });
+   if (it != m_items.end())
+     (*it)->UpdateInfo(*item, replaceLabels);
+ 
+diff --git a/xbmc/test/TestFileItem.cpp b/xbmc/test/TestFileItem.cpp
+index 93506ea6c46490b214fb129743f8d7e8656c167e..8f2025a5bceaa60d2730f5c6e1e6bcf6367e0ab7 100644
+--- a/xbmc/test/TestFileItem.cpp
++++ b/xbmc/test/TestFileItem.cpp
+@@ -1389,6 +1389,20 @@ TEST(TestFileItemList, StackSkipsUnchangedFolders)
+   XFILE::CDirectory::RemoveRecursive(tempPath);
+ }
+ 
++TEST(TestFileItemList, UpdateItemLeavesTheParentFolderItemAlone)
++{
++  CFileItemList items("musicdb://artists/1/2/");
++  auto parent{std::make_shared<CFileItem>("musicdb://artists/1/", true)};
++  parent->SetLabel("..");
++  items.Add(parent);
++
++  CFileItem artist{"musicdb://artists/1/", true};
++  artist.SetLabel("Artist");
++
++  EXPECT_FALSE(items.UpdateItem(&artist));
++  EXPECT_EQ("..", parent->GetLabel());
++}
++
+ TEST(TestFileItemList, AssignKeepsTheListsOwnArt)
+ {
+   // A directory provider can describe what is being browsed with art on the
