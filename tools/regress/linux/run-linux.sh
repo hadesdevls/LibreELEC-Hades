@@ -15,6 +15,12 @@
 #   intelhdmi  Check HDMI audio setup and pin encoding on a simulated codec (linux-9894, 9895 and 9903).
 #           Exercise the display driver's HPD, SCDC and
 #           port timing on a system resume, a normal mode change and an input change (linux-9902).
+#   hdmiclock  the pixel clock and the audio clock of HDMI on amdgpu (linux-9850 to 9852): the functions of the driver
+#           that make them (hdmi_clock.py), with every patch of the recipe and without those three, on every mode of
+#           CTA-861 and HDMI at its two rates, in each encoding and depth that TMDS carries: none further from the exact
+#           clock than before, the whole rates to the unit, and DisplayPort as it was but for 90 MHz. And the other way:
+#           each mutant of hdmi_clock.py, caught by a check. `hdmi_clock.py <source> table` writes the clock of each mode
+#           before and now, and vblank_rate.py (not a stage) reads on a PC the rate that its output really has.
 #   pconpolicy  Dolby Vision through a DisplayPort to HDMI converter on i915 (intel_dv_pcon_policy.h: linux-9976,
 #           9890, 9900, 9901): the header, which only the patches make, from every part of them for it in the order of
 #           scripts/unpack and with -F0, built on the host with a test (pcon_policy_test.c) of the ports that can
@@ -68,7 +74,7 @@
 #           what is let through is checked as well as what is kept out. And the other way: one mutant for each check
 #           marked "seal-check:" in the header (seal_rules.py), built in place of it, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, hdmiclock, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
 # pconcommon and sealrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -117,7 +123,7 @@ kernel_archive() {
           '*/drivers/gpu/drm/amd/display/*' '*/drivers/gpu/drm/amd/include/*' '*/include/linux/hdmi.h' \
           '*/sound/hda/codecs/hdmi/'{hdmi.c,intelhdmi.c,eld.c,hdmi_local.h} \
           '*/drivers/gpu/drm/i915/display/intel_'{audio,ddi,dp,hdmi,lspcon,color,display_driver}.c \
-          '*/drivers/gpu/drm/i915/display/intel_display_types.h' &&
+          '*/drivers/gpu/drm/i915/display/intel_display_types.h' '*/drivers/gpu/drm/drm_edid.c' &&
       tar -cf "$subset/part" -C "$subset" source &&
       tar -df "$subset/part" -C "$subset" &&
       mv "$subset/part" "$archive" &&
@@ -168,6 +174,25 @@ stage_intelhdmi() {
     rg_item intelresume PASSED "Intel HDMI hotplug and repair after system resume"
   else
     rg_item intelresume FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
+  fi
+  rg_rm "$T" "$S"
+}
+
+stage_hdmiclock() {
+  local T=$RG_W/le S=$RG_W/clock L=$RG_W/logs/hdmiclock.log tb n
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item hdmiclock FAILED "no kernel recipe"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item hdmiclock FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/amd/display/dc/dce/dce_'{clock_source,audio}.[ch] \
+    '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c' '*/drivers/gpu/drm/drm_edid.c' ||
+    { rg_item hdmiclock FAILED "unpack $tb"; return 1; }
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/hdmi_clock.py" "$S"
+  n=$(grep -ac '^caught ' "$L")
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_last "$L")" = 'PASS: clocks of HDMI on amdgpu' ] && [ "$(rg_san "$L")" = 0 ] &&
+     ! grep -aq '^FAIL' "$L" && [ "$n" -ge 11 ]; then
+    rg_item hdmiclock PASSED "$(grep -a -m1 '^without ' "$L"); $n mutants caught"
+  else
+    rg_item hdmiclock FAILED "exit $(rg_exit "$L"), $(grep -a -m1 '^FAIL' "$L" || rg_last "$L")"
   fi
   rg_rm "$T" "$S"
 }
@@ -657,4 +682,4 @@ stage_sealrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus intelhdmi pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules" "$@"
+rg_main "dcnhdr10plus intelhdmi hdmiclock pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules" "$@"
