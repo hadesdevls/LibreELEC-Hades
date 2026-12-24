@@ -27,8 +27,8 @@ The system file is checked as it is read, one setting says how much protection y
 
 - **A remote control for the phone, the tablet or the computer** (*Settings > Services > Control > Hades in your browser*, off). *Let a phone in* shows a code for its camera; the TV then asks what that phone may do, from guest to administrator, and you can take it away at any time.
 - **What to watch and what plays:** your library and what your add-ons have on Home, what comes next, in the order that you like, the tracks, the subtitles (also a file of the phone), lips and voices, and *Turn off by itself* after the film, the chapter or some minutes. A guest can propose a film, and the TV says so.
-- **The remote:** arrows, volume, the keyboard of the phone, and a dark screen for the cinema that works with gestures.
-- **The picture, the sound and the projector, with the film in front of you:** the settings that act on this film, the curve that Hades applies, which you can draw with a finger, the equalizer, the room and each speaker, and the controls of the projector. A button shows the original while you hold it. What you try is kept only when you save it, for every film or in a profile, and what may leave the screen black goes back by itself unless you say that it looks right.
+- **The remote:** arrows, volume, pause and stop, the keyboard of the phone, and a dark screen for the cinema that works with gestures.
+- **The picture, the sound and the projector, with the film in front of you:** the settings that act on this film, the curve that Hades applies, which you can draw with a finger, the equalizer, the room and each speaker, and the controls of the projector. A button shows the original while you hold it. What you try is kept only when you save it, for every film or in a profile, and what may leave the screen black goes back by itself unless you say that it looks right. A small picture of the film is there while it plays. The film goes first: the picture is made only while the graphics have time to spare, and in pause otherwise.
 - **The PC:** the signal from the film to the display in plain words, a report of a fault with what is personal taken out, updates with what each version brings, and *Moments* (several settings with one touch or at an hour).
 - **For home automation,** a program of your home can have a key that does only what you tick when you make it.
 - **Its language** is that of the phone or of the computer, and you can choose another of its 72. The names of the settings are those of the TV, in the language of the TV.
@@ -57,6 +57,7 @@ The system file is checked as it is read, one setting says how much protection y
 
 **Dolby Vision and HDR**
 
+- **Dolby Vision by itself on the Radeon RX 400 and RX 500.** Native Dolby Vision no longer has to be turned on for these cards, now that two owners have seen it work (an RX 550 and an RX 560). With a Dolby Vision TV, the first start after installing or updating checks the card: a notice says so, and the screen may go black or show noise for about 20 seconds, up to a minute on some cards. If the card does not send the picture exactly, Dolby Vision plays as HDR10. What you chose before stays. On Radeon RX Vega and Radeon VII it is still off by default. The setting is *System > Dolby Vision > Dolby Vision on this Radeon*.
 - **Dolby Vision on more displays,** each one tried first with a test pattern that you have to say you see: at 1080p, for a display or a connection without a 4K mode for the video (*Dolby Vision at 1080p*, Expert, off); on a display whose Dolby Vision is in a form that Hades does not know (issue #73); and for 3D films shown in 2D (*Dolby Vision for 3D films shown in 2D*, Expert, off).
 - **Native Dolby Vision on Intel and AMD in more modes:** a display can list the same mode twice, with the timing of the standard and with one of its own. Hades now takes the one that carries Dolby Vision.
 - **HDR10+ over DisplayPort on Intel graphics** (*Settings > System > Display*, Expert, off), for a TV behind an adapter, a USB-C hub or the HDMI port of a mini PC (issues #27 and #56). It needs graphics of Skylake or newer. HDR10+ videos from add-ons that do not say what they are keep it, and where it goes out as HDR10 the player information says why.
@@ -66,6 +67,7 @@ The system file is checked as it is read, one setting says how much protection y
 - **The enhancement layer stays with its picture** (Dolby Vision profile 7) where one part of a Blu-ray follows another and where the layer comes late. Some pictures were shown there without it.
 - **Subtitles in the black bars of native Dolby Vision** take only their own part of the bar into the picture, so the rest stays black. A white subtitle that is part of the film no longer changes the brightness of a whole scene of HDR10 mapped scene by scene.
 - **The picture comes back** when a TV on an NVIDIA card is turned off and on during native Dolby Vision in 4K at 50 or 60 Hz. It used to stay black until the video ended.
+- **No stop at the start of a video on NVIDIA cards:** about two seconds after a video began, and after some changes of mode, the picture stood still for a quarter of a second while every output of the card was looked at. Only the display in use is asked now.
 - **Less work for the graphics,** with the same picture: Dolby Vision with the full enhancement layer, Dolby Vision shown as HDR10 or SDR, Low-Latency, HDR over HDMI 2.0 and a 1080p film on a 4K screen take fewer steps to draw. Where the graphics still fall behind, Hades first raises the clock of an AMD card that is running slow, and lowers the quality only if that is not enough. Graphics where an earlier version had lowered it go back up by themselves as far as they keep up now.
 
 **3D**
@@ -152,7 +154,8 @@ These come from your logs, and most were checked with simulated hardware. If one
 - **A TV or a receiver that comes back without a picture** in 4K at 50 or 60 Hz, on Intel and AMD graphics, gets its HDMI link set up again in more cases.
 - **AMD graphics** send 23.976, 29.97 and 59.94 Hz over HDMI at the exact rate, as films need.
 - **Wi-Fi:** Realtek USB adapters that show up first as a CD drive change to Wi-Fi by themselves in more models, and the MINIX Z83-4 has the values of its board.
-- **The boot menu** is drawn on the output that has a display, where the firmware offers several.
+- **The boot menu** is drawn on the output that has a display, where the firmware offers several. On a wide display that the firmware leaves in 1024x768, it takes a mode of the shape of the display where there is one, and is no longer stretched. A monitor that takes long to say what it is gets the picture of the start in its own shape once it answers.
+- **On NVIDIA cards,** a start no longer waits up to five seconds for a slow USB device, such as the sound of some motherboards, and the display that you use no longer goes black a second time when Hades turns the others off.
 
 **Up to date**
 
