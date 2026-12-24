@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:28:30 +0000
+Subject: [PATCH] [Hades][Skin] Refuse as a row a folder that asks for a search
+
+"Show its titles in a row" was offered for any folder. One that asks
+what to search has no titles: it was added all the same, and stayed
+an empty row. Only a folder found by walking through its add-on had
+been listed by then. A favourite, a folder added from its own menu
+and a button changed to a row had not.
+
+List those first, and say that the folder asks what to search, as
+the walk does. One that does not answer is still added, as its server
+may only be down for now.
+
+Fixes: 248e03677fe1 ("[Hades][Skin] Put any folder of an add-on on Home")
+---
+ xbmc/windows/HomeEditor.cpp | 24 +++++++++++++++++++++---
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/windows/HomeEditor.cpp b/xbmc/windows/HomeEditor.cpp
+index 9f376fd9f76ea96b76dad3ff05ae7cc954c190ac..83a4c313844d218156e7910673fdc32719cdf328 100644
+--- a/xbmc/windows/HomeEditor.cpp
++++ b/xbmc/windows/HomeEditor.cpp
+@@ -77,6 +77,19 @@ std::shared_ptr<Listing> List(const std::string& url)
+   return listing;
+ }
+ 
++// A folder that asks what to search has no titles for a row, and only listing it tells. One that
++// does not answer now can do it later, so that alone is no reason against it.
++bool CanBeRow(int profile, const std::string& url, const std::string& label)
++{
++  const auto listing = List(url);
++  if (!listing || profile != ActiveProfile())
++    return false;
++  if (!listing->request->text->Asked())
++    return true;
++  Select(profile, label, {Text(66018)});
++  return false;
++}
++
+ // An entry that runs the add-on without a folder, such as "New search". A title to play can look
+ // like one, but it says what it is.
+ bool IsAction(const CFileItem& item)
+@@ -252,7 +265,9 @@ std::optional<Config> AddFolder(int profile, const Config& saved)
+   {
+     row = Select(profile, note.name.empty() ? source.label : note.name,
+                  {Text(66007), Text(66008)});
+-    if (row < 0)
++    // The walk through an add-on listed the folder already.
++    if (row < 0 || (row == 0 && source.kind == Source::Kind::FAVOURITE &&
++                    !CanBeRow(profile, source.url, source.label)))
+       return std::nullopt;
+   }
+   auto config = saved;
+@@ -353,6 +368,8 @@ std::optional<Edited> Edit(int profile, const Config& saved, size_t position)
+     return Edited{std::move(*config), index + 1};
+   }
+   const auto edit = static_cast<Pins::Edit>(edits[choice]);
++  if (edit == Pins::Edit::ROW && !CanBeRow(profile, source->url, source->label))
++    return std::nullopt;
+   Edited result{saved, std::nullopt};
+   if (!result.config.pins.Change(index, edit))
+     return std::nullopt;
+@@ -422,8 +439,9 @@ void TogglePlace(const CFileItem& item, const std::string& folder, Place place)
+     if (place == Place::HOME)
+     {
+       note = MakeNote(url, {}, label, Sources({}));
+-      row = Select(profile, note->name.empty() ? label : note->name, {Text(66007), Text(66008)});
+-      if (row < 0)
++      const auto title = note->name.empty() ? label : note->name;
++      row = Select(profile, title, {Text(66007), Text(66008)});
++      if (row < 0 || (row == 0 && !CanBeRow(profile, url, title)))
+         return;
+     }
+     else if (IsAction(item))
