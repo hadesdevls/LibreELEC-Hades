@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:27:27 +0000
+Subject: [PATCH] [Hades][Scopes] Let the film go first where only a phone
+ looks
+
+A frame that is read for the analyser has to be composed, which takes time
+that a slow GPU may not have while the film plays. The dialog makes its
+passes lighter and rarer before it gives up, which somebody who opened it
+over the film wants; for a phone it could cost five or six late frames.
+
+Where nobody but a phone looks, the passes stop for that video at the second
+frame that comes late right after one of them, and at the first if the page
+is opened again in the same video. In pause it measures as before.
+
+A frame that is late because of a seek is no longer taken for the doing of a
+pass, and what stopped it in one video says nothing of the next one.
+---
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  | 42 +++++++++++++++++--
+ .../VideoRenderers/HadesScopesService.cpp     | 29 ++++++++++---
+ 2 files changed, 62 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 0facbaae4fe257d116460a06e0576fee5f6329b7..ba992b29fc969748afd8b38bc9f348e5fdcb6a09 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -710,6 +710,7 @@ public:
+   static constexpr double COSTLY = 0.10; //!< of a refresh period, that a pass should not take
+   static constexpr int LATE_AFTER_PASS_FRAMES = 3; //!< a late frame this soon after a pass is its
+   static constexpr int STOP_AFTER = 3; //!< late frames after the lightest, rarest passes that stop it
++  static constexpr int STOP_AFTER_AFAR = 2; //!< ... after any pass, where only somebody afar looks
+ 
+   explicit Cadence(int maxDensity = MAX_DENSITY) { SetMaxDensity(maxDensity); }
+ 
+@@ -719,11 +720,37 @@ public:
+     m_density = std::min(m_density, m_maxDensity);
+   }
+ 
+-  //! \param least the time between two passes while the film plays is not less than this (somebody who looks from
+-  //!        afar needs fewer). Every frame is told whatever it is: one that is not is taken for a late one
++  //! It was stopped before in this video for somebody afar: the first late frame after a pass is enough now
++  void Wary() { m_wary = true; }
++
++  //! The pictures before this frame were let go (a seek), or it is of another video. That it comes late is no pass's
++  //! doing, and what stopped the passes in one video says nothing of the next. \param told whether Frame() had this
++  //! frame already. \return whether that had stopped them, which is taken back
++  bool Cut(bool otherVideo, bool told)
++  {
++    const bool back = told && m_stoppedNow;
++    if (told && m_blamed)
++      m_latesAfterPass--;
++    if (back || otherVideo)
++      m_stopped = false;
++    if (otherVideo)
++    {
++      m_wary = false;
++      m_latesAfterPass = 0;
++    }
++    m_blamed = m_stoppedNow = false;
++    m_framesSincePass = -1;
++    m_lastFrame = -1;
++    return back;
++  }
++
++  //! \param least the time between two passes while the film plays is not less than this (0: the dialog is open; else
++  //!        only somebody afar looks, who needs fewer, and the film on the screen goes first: the second late frame
++  //!        right after a pass stops it). Every frame is told whatever it is: one that is not is taken for a late one
+   Skip Frame(int64_t now, double periodUs, bool paused, bool busy, bool ready, int64_t least = 0)
+   {
+     m_frames++;
++    m_blamed = m_stoppedNow = false;
+     // (in pause no frame of the video can come late: a GPU that has no time while it plays has it then)
+     if (!paused && m_lastFrame >= 0 && periodUs > 0.0 &&
+         static_cast<double>(now - m_lastFrame) > 1.5 * periodUs)
+@@ -733,8 +760,13 @@ public:
+       if (m_framesSincePass >= 0 && m_framesSincePass < LATE_AFTER_PASS_FRAMES)
+       {
+         m_latesAfterPass++;
+-        if (m_density == 1 && m_interval >= MAX_US && m_latesAfterPass >= STOP_AFTER)
++        m_blamed = true;
++        if (least > 0 ? m_latesAfterPass >= (m_wary ? 1 : STOP_AFTER_AFAR)
++                      : m_density == 1 && m_interval >= MAX_US && m_latesAfterPass >= STOP_AFTER)
++        {
++          m_stoppedNow = !m_stopped;
+           m_stopped = true;
++        }
+       }
+       Lighter(now);
+     }
+@@ -787,6 +819,7 @@ public:
+   int Density() const { return m_density; }
+   int64_t Interval() const { return m_interval; }
+   bool Stopped() const { return m_stopped; }
++  bool StoppedNow() const { return m_stoppedNow; } //!< by the last frame told
+   uint64_t Passes() const { return m_passes; }
+   uint64_t Frames() const { return m_frames; }
+   uint64_t Lates() const { return m_lates; }
+@@ -827,6 +860,9 @@ private:
+   int m_framesSincePass = -1;
+   int m_latesAfterPass = 0;
+   bool m_stopped = false;
++  bool m_wary = false;
++  bool m_blamed = false; //!< the last frame told: late right after a pass
++  bool m_stoppedNow = false; //!< ... and it stopped them
+   bool m_paused = false;
+   uint64_t m_passes = 0;
+   uint64_t m_frames = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index a0a596f47bf3dee527a9574226cb261c0cbe4c45..bc029eecba28e99dcf6b185c156a8c8b554b5dca 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -32,6 +32,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <thread>
+ #include <utility>
+ 
+@@ -561,6 +562,7 @@ struct Service
+   bool failed = false;
+   std::string why;
+   Cadence cadence;
++  std::optional<unsigned int> stoppedIn; //!< the video where a late frame stopped it for somebody afar alone
+   bool decided = false; //!< this frame asked the cadence
+   bool saidLate = false; //!< the drawer was told that frames are late (CDrawer::Late())
+   bool due = false;
+@@ -611,6 +613,8 @@ struct Service
+   {
+     if (video != videoNumber || boundary != discardedThrough)
+     {
++      if (cadence.Cut(video != videoNumber, decided))
++        stoppedIn.reset();
+       videoNumber = video;
+       discardedThrough = boundary;
+       Unavailable(State::WAITING, "");
+@@ -637,6 +641,16 @@ double PeriodUs()
+   return fps > 1.0f ? 1e6 / static_cast<double>(fps) : 1e6 / 60.0;
+ }
+ 
++//! The number of the video that plays
++unsigned int VideoNow()
++{
++#ifdef HAVE_DVBRIDGE
++  return DVBRIDGE::VideoNumber();
++#else
++  return 0;
++#endif
++}
++
+ bool Paused()
+ {
+   const auto& components = CServiceBroker::GetAppComponents();
+@@ -654,9 +668,12 @@ bool Decide(Service& s)
+   if (!s.engine || s.failed)
+     return false;
+   const int64_t now = NowUs();
++  const bool afar = s.drawer.m_for == AFAR;
++  if (afar && s.stoppedIn == VideoNow())
++    s.cadence.Wary();
+   // (only from afar: half as often as the dialog, whose time it is not)
+   const Cadence::Skip skip = s.cadence.Frame(now, PeriodUs(), Paused(), s.engine->Busy(), s.engine->Ready(),
+-                                             s.drawer.m_for == AFAR ? AFAR_EVERY_US : 0);
++                                             afar ? AFAR_EVERY_US : 0);
+   if (!s.engine->Initialised())
+   {
+     // (a program that did not link: Ready() let everything go)
+@@ -667,7 +684,11 @@ bool Decide(Service& s)
+     return false;
+   }
+   if (skip == Cadence::Skip::STOPPED)
++  {
+     s.Unavailable(State::STOPPED, "");
++    if (afar && s.cadence.StoppedNow())
++      s.stoppedIn = VideoNow();
++  }
+   // frames late for more than a second: the dialog says that what it shows is from before them
+   if (s.cadence.Late(now) != s.saidLate)
+   {
+@@ -990,11 +1011,7 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+     if (lost)
+       s.engine->TimesLost();
+   }
+-#ifdef HAVE_DVBRIDGE
+-  const unsigned int video = DVBRIDGE::VideoNumber();
+-#else
+-  const unsigned int video = 0;
+-#endif
++  const unsigned int video = VideoNow();
+   const bool ownPlane = renderer.VideoBypassesFramebuffer();
+   const bool current = !ownPlane && s.Current(video, serial, boundary);
+   if (ownPlane)
