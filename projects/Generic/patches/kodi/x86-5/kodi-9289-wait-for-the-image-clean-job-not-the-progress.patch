@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Tue, 8 Dec 2026 19:35:41 +0000
+Subject: [PATCH] TextureCache: wait for the image-clean job, not the progress
+ dialog
+
+CleanAllUnusedImages waits on the dialog's Wait(), which returns when
+the dialog closes or is cancelled. A Dialog.Close(all) from an add-on,
+or an add-on closing its own xbmcgui.DialogProgress (the same window),
+ends the wait while the clean is still running, and the caller goes on
+to drop the texture database tables the job is still deleting from.
+The job also closes the dialog itself from its worker thread, which
+blocks in SendMsg if the GUI thread is no longer pumping messages.
+
+Wait on the job instead, through a local CJobQueue, pumping the render
+loop so the GUI stays responsive while the GUI thread blocks. The job
+now only reports progress and checks IsCanceled; the caller closes the
+dialog once the job is done.
+
+The result is shared with the job rather than stacked: cancellation
+can report the queue idle while the job is still running, so nothing
+the job writes may live on the caller's stack.
+
+(cherry picked from commit cc3adde944feb82d61e9c2064ecc9cf8337b281e)
+---
+ xbmc/TextureCache.cpp              | 38 +++++++++++++++---------------
+ xbmc/dialogs/GUIDialogProgress.cpp |  5 ++++
+ xbmc/dialogs/GUIDialogProgress.h   |  5 ++++
+ 3 files changed, 29 insertions(+), 19 deletions(-)
+
+diff --git a/xbmc/TextureCache.cpp b/xbmc/TextureCache.cpp
+index a231b2f922d595761aceb1b0a4ebfad6e5a8bd08..f15487e120b550528544982f92e14013d442d257 100644
+--- a/xbmc/TextureCache.cpp
++++ b/xbmc/TextureCache.cpp
+@@ -29,8 +29,10 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstring>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ 
+@@ -432,36 +434,39 @@ bool CTextureCache::CleanAllUnusedImages()
+     progress->ShowProgressBar(true);
+   }
+ 
+-  bool failure = false;
+-  CServiceBroker::GetJobManager()->Submit([this, progress, &failure]()
+-                                          { failure = CleanAllUnusedImagesJob(progress); });
++  // Shared with the job rather than stack: cancellation can report the queue
++  // idle while the job is still running, so nothing the job writes may live
++  // on this stack.
++  auto success = std::make_shared<std::atomic<bool>>(false);
++  CJobQueue queue;
++  queue.Submit([this, progress, success]() { *success = CleanAllUnusedImagesJob(progress); });
++
++  // Wait for the job itself rather than the dialog, which can close or be
++  // absent while the clean is still running, pumping the GUI so it stays
++  // responsive.
++  while (!queue.WaitForCompletion(10ms))
++  {
++    if (progress)
++      progress->ProcessRenderLoop();
++  }
+ 
+-  // Wait for clean to complete or be canceled, but render every 10ms so that the
+-  // pointer movements work on dialog even when clean is reporting progress infrequently
+   if (progress)
+-    progress->Wait();
++    progress->Close();
+ 
+   m_cleaningInProgress.clear();
+-  return !failure;
++  return success->load();
+ }
+ 
+ bool CTextureCache::CleanAllUnusedImagesJob(CGUIDialogProgress* progress)
+ {
+   auto cleaner = IMAGE_FILES::CImageCacheCleaner::Create();
+   if (!cleaner)
+-  {
+-    if (progress)
+-      progress->Close();
+     return false;
+-  }
+ 
+   const unsigned int cleanAmount = 1000000;
+   const auto result = cleaner->ScanOldestCache(cleanAmount);
+   if (progress && progress->IsCanceled())
+-  {
+-    progress->Close();
+     return false;
+-  }
+ 
+   const auto total = result.imagesToClean.size();
+   unsigned int current = 0;
+@@ -471,10 +476,7 @@ bool CTextureCache::CleanAllUnusedImagesJob(CGUIDialogProgress* progress)
+     if (progress)
+     {
+       if (progress->IsCanceled())
+-      {
+-        progress->Close();
+         return false;
+-      }
+       int percentage = static_cast<unsigned long long>(current) * 100 / total;
+       if (progress->GetPercentage() != percentage)
+       {
+@@ -485,8 +487,6 @@ bool CTextureCache::CleanAllUnusedImagesJob(CGUIDialogProgress* progress)
+     }
+   }
+ 
+-  if (progress)
+-    progress->Close();
+   return true;
+ }
+ 
+diff --git a/xbmc/dialogs/GUIDialogProgress.cpp b/xbmc/dialogs/GUIDialogProgress.cpp
+index cf3257b9af2e612e0a8b0e48f1f8f272f5861d98..b115737fcfb26a8ebae2fdfbbe185b8b92450351 100644
+--- a/xbmc/dialogs/GUIDialogProgress.cpp
++++ b/xbmc/dialogs/GUIDialogProgress.cpp
+@@ -104,6 +104,11 @@ void CGUIDialogProgress::Progress()
+   }
+ }
+ 
++void CGUIDialogProgress::ProcessRenderLoop(bool renderOnly)
++{
++  CGUIDialog::ProcessRenderLoop(renderOnly);
++}
++
+ bool CGUIDialogProgress::OnMessage(CGUIMessage& message)
+ {
+   switch ( message.GetMessage() )
+diff --git a/xbmc/dialogs/GUIDialogProgress.h b/xbmc/dialogs/GUIDialogProgress.h
+index ea93881868af2270aaa283d5b5de143263864f85..a81fd06f5cadad6057e393197ff6fffb25db2deb 100644
+--- a/xbmc/dialogs/GUIDialogProgress.h
++++ b/xbmc/dialogs/GUIDialogProgress.h
+@@ -28,6 +28,11 @@ public:
+   bool OnBack(int actionID) override;
+   void OnWindowLoaded() override;
+   void Progress();
++
++  /*! \brief Pump one iteration of the render loop, even while the dialog is
++   inactive. Lets callers that block the GUI thread keep servicing messages
++   and rendering until their work completes. */
++  void ProcessRenderLoop(bool renderOnly = false);
+   bool IsCanceled() const { return m_iChoice == CHOICE_CANCELED; }
+   void SetPercentage(int iPercentage);
+   int GetPercentage() const { return m_percentage; }
