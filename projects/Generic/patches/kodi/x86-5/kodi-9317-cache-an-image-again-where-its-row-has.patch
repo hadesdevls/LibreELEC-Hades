@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 9 Oct 2026 17:21:52 +0100
+Subject: [PATCH] [TextureCache] Cache an image again where its row has
+ outlived its file.
+
+A texture database row was taken as proof an image is cached, so once
+its file had gone from Thumbnails (emptied by hand, restored without the
+database, a crash between the two) the image was never fetched again
+other than by the GUI, and only once shown. A scan skipped it and an
+export failed to copy it.
+
+Where the row has no hash to check, the scan's art caching (synchronous
+and background) and the caching job now also require the file, and an
+export caches the image again before copying it. The GUI's lookups are
+left alone, as it already recovers from a failed load.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 3abf251fbfb3a30c9c707e74fe3e63174b871c2e)
+---
+ xbmc/TextureCache.cpp              | 24 +++++++++++++++++++-----
+ xbmc/TextureCache.h                | 11 +++++++++++
+ xbmc/TextureCacheJob.cpp           |  3 ++-
+ xbmc/video/VideoInfoScannerArt.cpp |  6 +++++-
+ 4 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/TextureCache.cpp b/xbmc/TextureCache.cpp
+index f15487e120b550528544982f92e14013d442d257..f9ecd1209f3789171df177d69499d2230775cbdf 100644
+--- a/xbmc/TextureCache.cpp
++++ b/xbmc/TextureCache.cpp
+@@ -148,7 +148,8 @@ void CTextureCache::BackgroundCacheImage(const std::string& url, const std::stri
+ 
+   CTextureDetails details;
+   std::string path(GetCachedImage(url, details));
+-  if (!path.empty() && details.hash.empty())
++  // A row whose file has gone is cached again, the job replacing the row
++  if (!path.empty() && details.hash.empty() && (details.file.empty() || CFile::Exists(path)))
+     return; // image is already cached and doesn't need to be checked further
+ 
+   path = IMAGE_FILES::ToCacheKey(url);
+@@ -388,6 +389,15 @@ void CTextureCache::OnJobComplete(unsigned int jobID, bool success, CJob *job)
+   return CJobQueue::OnJobComplete(jobID, success, job);
+ }
+ 
++std::string CTextureCache::EnsureCachedFile(const std::string& image,
++                                            const CTextureDetails& details,
++                                            const std::string& cachedImage)
++{
++  if (details.file.empty() || CFile::Exists(cachedImage))
++    return cachedImage;
++  return CacheImage(image);
++}
++
+ bool CTextureCache::Export(const std::string &image, const std::string &destination, bool overwrite)
+ {
+   CTextureDetails details;
+@@ -397,9 +407,11 @@ bool CTextureCache::Export(const std::string &image, const std::string &destinat
+     std::string dest = destination + URIUtils::GetExtension(cachedImage);
+     if (overwrite || !CFile::Exists(dest))
+     {
+-      if (CFile::Copy(cachedImage, dest))
++      cachedImage = EnsureCachedFile(image, details, cachedImage);
++      if (!cachedImage.empty() && CFile::Copy(cachedImage, dest))
+         return true;
+-      CLog::Log(LOGERROR, "{} failed exporting '{}' to '{}'", __FUNCTION__, cachedImage, dest);
++      CLog::Log(LOGERROR, "{} failed exporting '{}' to '{}'", __FUNCTION__,
++                CURL::GetRedacted(IMAGE_FILES::CImageFileURL(image).GetTargetFile()), dest);
+     }
+   }
+   return false;
+@@ -411,9 +423,11 @@ bool CTextureCache::Export(const std::string &image, const std::string &destinat
+   std::string cachedImage(GetCachedImage(image, details));
+   if (!cachedImage.empty())
+   {
+-    if (CFile::Copy(cachedImage, destination))
++    cachedImage = EnsureCachedFile(image, details, cachedImage);
++    if (!cachedImage.empty() && CFile::Copy(cachedImage, destination))
+       return true;
+-    CLog::Log(LOGERROR, "{} failed exporting '{}' to '{}'", __FUNCTION__, cachedImage, destination);
++    CLog::Log(LOGERROR, "{} failed exporting '{}' to '{}'", __FUNCTION__,
++              CURL::GetRedacted(IMAGE_FILES::CImageFileURL(image).GetTargetFile()), destination);
+   }
+   return false;
+ }
+diff --git a/xbmc/TextureCache.h b/xbmc/TextureCache.h
+index c9bbe1bacfae6488ae625584585b94b0f26035b5..2456fb1e2d1a9d72b7290768ed958697d4835493 100644
+--- a/xbmc/TextureCache.h
++++ b/xbmc/TextureCache.h
+@@ -227,6 +227,17 @@ private:
+    */
+   std::string GetCachedImage(const std::string &image, CTextureDetails &details, bool trackUsage = false);
+ 
++  /*! \brief Cache an image again where the database knows it but its cached file has gone
++   An image that is its own cached copy has no row, and is returned as it is.
++   \param image url of the image
++   \param details the details GetCachedImage() found for the image
++   \param cachedImage the cached url GetCachedImage() returned for the image
++   \return cached url of this image, empty if it couldn't be cached again
++   */
++  std::string EnsureCachedFile(const std::string& image,
++                               const CTextureDetails& details,
++                               const std::string& cachedImage);
++
+   /*! \brief Get an image from the database
+    Thread-safe wrapper of CTextureDatabase::GetCachedTexture
+    \param url url of the original image
+diff --git a/xbmc/TextureCacheJob.cpp b/xbmc/TextureCacheJob.cpp
+index 45724b3e33bc7b6935602853300ab71446ee9fa5..52798e90d91311e95b47a67785efceb4a68d9fef 100644
+--- a/xbmc/TextureCacheJob.cpp
++++ b/xbmc/TextureCacheJob.cpp
+@@ -75,7 +75,8 @@ bool CTextureCacheJob::DoWork()
+   // check whether we need cache the job anyway
+   bool needsRecaching = false;
+   std::string path(CServiceBroker::GetTextureCache()->CheckCachedImage(m_url, needsRecaching));
+-  if (!path.empty() && !needsRecaching)
++  // A cached copy whose file has gone is cached again. An image that is its own copy is not
++  if (!path.empty() && !needsRecaching && (path == m_url || XFILE::CFile::Exists(path)))
+     return false;
+ 
+   m_holdsProcessingClaim = CServiceBroker::GetTextureCache()->StartCacheImage(m_url);
+diff --git a/xbmc/video/VideoInfoScannerArt.cpp b/xbmc/video/VideoInfoScannerArt.cpp
+index 0527026a9920fc3eec350748c7e1afb07661fa79..cb1b905bee6bafbe1edc75ec87b46cd9a74258cf 100644
+--- a/xbmc/video/VideoInfoScannerArt.cpp
++++ b/xbmc/video/VideoInfoScannerArt.cpp
+@@ -17,6 +17,7 @@
+ #include "Util.h"
+ #include "cores/VideoPlayer/DVDFileInfo.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/File.h"
+ #include "imagefiles/ImageFileURL.h"
+ #include "jobs/Job.h"
+ #include "jobs/JobManager.h"
+@@ -65,7 +66,10 @@ void CacheArtwork(const std::string& url,
+   }
+ 
+   bool needsRecaching{false};
+-  if (!textureCache->CheckCachedImage(url, needsRecaching).empty() && !needsRecaching)
++  const std::string cachedImage{textureCache->CheckCachedImage(url, needsRecaching)};
++  // A cached copy whose file has gone is cached again. An image that is its own copy is not
++  if (!cachedImage.empty() && !needsRecaching &&
++      (cachedImage == IMAGE_FILES::ToCacheKey(url) || CFile::Exists(cachedImage)))
+     return; // already cached
+ 
+   // Fetch art or recache as needed
