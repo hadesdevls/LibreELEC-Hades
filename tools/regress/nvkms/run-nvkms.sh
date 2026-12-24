@@ -44,9 +44,13 @@
 #           rule changed by a mutant (mode48_mutants.py) must fail with its count of failed checks; and the other way:
 #           without the patch that adds nvHadesIs48HzOf(), found by its content, and those after it, the test must not
 #           build and its place must not be found.
+#   cscmatrix the RGB to limited range YCbCr matrices of the output (nvkms-evo3.c), as the hardware holds them (S5.14),
+#           set against the exact ones of BT.2020, BT.709 and BT.601 over the RGB cube (linux/csc_matrix.py): a grey
+#           neutral at every level, black, white and grey on their codes, the worst colour within a bound. In the open
+#           modules and in nvidia-legacy-open. And the other way: each coefficient as NVIDIA has it, caught by a rule.
 # usage: run-nvkms.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (nvidia-open-kernel-modules/nvidia-open-kernel-modules-<version>.tar.gz, and for contenttype
-# and underscan nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
+# Needs REGRESS_SOURCES (nvidia-open-kernel-modules/nvidia-open-kernel-modules-<version>.tar.gz, and for contenttype,
+# underscan and cscmatrix nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
 # REGRESS_INPUTS. Writes only under
 # $REGRESS_WORK/nvkms.
 set -uo pipefail
@@ -678,4 +682,45 @@ stage_mode48hz() {
   m48_one packages/graphics/nvidia-legacy-open nvidia-legacy-open mode48hz.legacy
 }
 
-rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz" "$@"
+# (3.0) cm_one <package dir> <package> <item>: the matrices of a YCbCr output
+cm_one() {
+  local P=$1 PKG=$2 it=$3 L T n names total=0 caught=0 missed= f=src/nvidia-modeset/src/nvkms-evo3.c
+  T=$NV/all-$it
+  L=$RG_W/logs/tree-$it.log
+  if ! rg_log "$L" nvtree "$T" '^$'; then
+    rg_item $it FAILED "no source with the patches: $(rg_last "$L")"
+    rg_item $it.mutants FAILED "no source with the patches"
+    return 1
+  fi
+  echo "$(grep -a '^NVTREE' "$L")"
+  L=$RG_W/logs/$it.log
+  rg_log "$L" $RG_PY "$HERE/../linux/csc_matrix.py" nvkms "$T/$f"
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^csc matrix: [1-9][0-9]* rules, 0 failed$' "$L"; then
+    rg_item $it PASSED "$(grep -a -m1 '^csc matrix:' "$L")"
+  else
+    rg_item $it FAILED "exit $(rg_exit "$L"); $(grep -a '^FAILED' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  names=$($RG_PY "$HERE/../linux/csc_matrix.py" nvmutants) || names=
+  for n in $names; do
+    total=$((total + 1))
+    L=$RG_W/logs/$it-$n.log
+    rg_log "$L" $RG_PY "$HERE/../linux/csc_matrix.py" nvkms "$T/$f" "$n"
+    if [ "$(rg_exit "$L")" = 1 ] && grep -a -q "^mutant $n made" "$L" && grep -a -q '^FAILED ' "$L"; then
+      caught=$((caught + 1))
+    else
+      missed="$missed $n"
+    fi
+  done
+  if [ "$total" -ge 6 ] && [ "$caught" = "$total" ]; then
+    rg_item $it.mutants PASSED "$caught of $total mutants caught by a rule: $(echo $names)"
+  else
+    rg_item $it.mutants FAILED "caught $caught of $total; not caught:${missed:- none}"
+  fi
+  rg_rm "$T"
+}
+stage_cscmatrix() {
+  cm_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules cscmatrix
+  cm_one packages/graphics/nvidia-legacy-open nvidia-legacy-open cscmatrix.legacy
+}
+
+rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz cscmatrix" "$@"

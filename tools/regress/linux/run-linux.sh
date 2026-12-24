@@ -94,6 +94,12 @@
 #           give a device that is not sealed new firmware (NVMe, SCSI, ATA);
 #           what is let through is checked as well as what is kept out. And the other way: one mutant for each check
 #           marked "seal-check:" in the header (seal_rules.py), built in place of it, and the test must fail on every one.
+#   cscmatrix  the RGB to limited range YCbCr matrices of i915 (linux-9940, 9853) and of 12-bit output on amdgpu
+#           (linux-9854): the tables in the patched sources, decoded as each display engine holds them and set against
+#           the exact matrices of BT.709 and BT.2020 over the RGB cube (csc_matrix.py): a grey neutral at every level,
+#           black, white and grey on their codes, the worst colour within a bound; and where amdgpu takes the matrix of
+#           12 bits. And the other way: each mutant of csc_matrix.py (the tables as they were, the choice undone),
+#           caught by a rule.
 #   raidrules  the disks of a SATA controller of AMD in RAID mode (hades_raid_rules.h, made by linux-9875 and 9876): the
 #           header, which only the patches make, built on the host with a test (raid_rules_test.c) that gives it disks: which
 #           are certainly a disk on their own (a GPT whole twice, the second copy in the last sector of the disk, nothing of
@@ -103,7 +109,7 @@
 #           such a controller still takes, none of which writes. And the other way: one mutant for each check marked
 #           "raid-check:" in the header, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, converterlayout, hdmiclock, pconid, lspconls, dphdr, dphdr10plus, dvunread and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, converterlayout, hdmiclock, pconid, lspconls, dphdr, dphdr10plus, dvunread, cscmatrix and dcetunnel; pconpolicy,
 # pconcommon, sealrules and raidrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -851,6 +857,52 @@ stage_sealrules() {
   rg_rm "$T" "$D"
 }
 
+# (3.0) the matrices of a YCbCr output
+stage_cscmatrix() {
+  local T=$RG_W/le-cscmatrix S=$RG_W/src-cscmatrix L tb x n names total=0 caught=0 missed=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item cscmatrix FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item cscmatrix FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  # (the patterns are for tar, not for the shell)
+  set -f
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_color.c' \
+    '*/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c' '*/drivers/gpu/drm/amd/display/dc/hwss/hw_sequencer.h' \
+    '*/drivers/gpu/drm/amd/display/dc/hwss/dcn20/dcn20_hwseq.c'
+  x=$?
+  set +f
+  [ $x = 0 ] || { rg_item cscmatrix FAILED "unpack $tb"; return 1; }
+  L=$RG_W/logs/cscmatrix.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/csc_matrix.py" patch "$S"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/cscmatrix-check.log && rg_log "$L" $RG_PY "$HERE/csc_matrix.py" check "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^csc matrix: [1-9][0-9]* rules, 0 failed$' "$L"; then
+    rg_item cscmatrix PASSED "$(grep -a -m1 '^patches:' "$RG_W/logs/cscmatrix.log"); $(grep -a -m1 '^csc matrix:' "$L")"
+  else
+    rg_item cscmatrix FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant made in the patched files, and caught by a rule (status 1 with a FAILED line; 2: not made)
+  names=$(mutation_list $RG_PY "$HERE/csc_matrix.py" mutants) || rg_fail "cscmatrix list"
+  L=$RG_W/logs/cscmatrix-mutants.log
+  : > "$L"
+  for n in $names; do
+    total=$((total + 1))
+    $RG_PY "$HERE/csc_matrix.py" check "$S" "$n" > "$RG_W/tmp/cscmatrix.log" 2>&1
+    x=$?
+    if [ $x = 1 ] && grep -a -q "^mutant $n made" "$RG_W/tmp/cscmatrix.log" && grep -a -q '^FAILED ' "$RG_W/tmp/cscmatrix.log"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$RG_W/tmp/cscmatrix.log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$RG_W/tmp/cscmatrix.log")" >> "$L"
+    fi
+  done
+  if [ "$total" -ge 9 ] && [ "$caught" = "$total" ]; then
+    rg_item cscmatrix.mutants PASSED "$caught of $total mutants caught by a rule: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item cscmatrix.mutants FAILED "caught $caught of $total; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$S" "$RG_W/tmp/cscmatrix.log"
+}
+
 # (3.0) the rules of the disks of a controller in RAID mode, as those of the seal
 stage_raidrules() {
   local T=$RG_W/le D=$RG_W/raid L m n made total=0 caught=0 missed=
@@ -891,4 +943,4 @@ stage_raidrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus intelhdmi displaycodec converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dphdr10plus dvunread dcetunnel sealrules raidrules" "$@"
+rg_main "dcnhdr10plus intelhdmi displaycodec converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dphdr10plus dvunread cscmatrix dcetunnel sealrules raidrules" "$@"
