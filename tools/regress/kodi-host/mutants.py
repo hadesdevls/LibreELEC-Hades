@@ -3712,6 +3712,9 @@ MUTANTS = [
       {'fontweight': 1}),
     m('fontweight-always', 'xbmc/guilib/GUIFontManager.cpp', [('  if (weight > 0)\n    ident', '  if (true)\n    ident')],
       {'fontweight': 1}),
+    # the question about AVX with the builtin, which gold does not link with LTO
+    m('ae-link-builtin', AEU + 'AEUtil.cpp', [('  if (count >= 128 && hasAVX)', '  if (count >= 128 && __builtin_cpu_supports("avx"))')],
+      {'ae_link': 1}),
     # ---- what only the source shows (cefix/src_check.py): one check each
     m('cefix-curl-before', 'xbmc/filesystem/CurlFile.cpp',
       [('  m_username = url2.GetUserName();\n  m_password = url2.GetPassWord();\n\n  if( url2.IsProtocol("ftp")',

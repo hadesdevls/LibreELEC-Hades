@@ -1367,6 +1367,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       fontweight) $RG_PY $S/cefix/weight_gen.py $K $D/gen && $CXX $SAN -I $D/gen -isystem $FTINC -isystem $HBINC \
                     $S/cefix/weight_test.cpp $FTLIB $HBLIB -o $D/t ;;
       cefix-src) cp $S/cefix/src_check.py $D/t ;;
+      ae_link) cp $S/cefix/ae_link.py $D/t ;;
       # (2.0: Kodi's test of the E-AC-3 bursts as it is, as a release build compiles it: NDEBUG; and the codec that
       # asks the frame whether it begins a set of six blocks)
       eac3burst) $CXX -DNDEBUG $SAN -pthread -I $X -I $GT $X/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp \
@@ -1551,6 +1552,7 @@ run() {
     copy_moved) env $RG_GPU_ENV timeout 600 $D/t ;;
     stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src|keepalive-src|keptposition-src|forcedstandin-src|\
     bdpglang-src) $RG_PY $D/t $K ;;
+    ae_link) $RG_PY $D/t $K "$REGRESS_LE_BUILD" $H/fix/stubs ;;
     edidpath) $D/t $IN/edid/lg-c5-direct.bin $IN/edid/lg-c5-sound-bar.bin $IN/edid/receiver-denon.bin \
                 $IN/edid/receiver-onkyo.bin $IN/edid/receiver-pioneer.bin -- $IN/edid/tv-lg-1.bin $IN/edid/tv-lg-2.bin \
                 $IN/edid/tv-lg-3.bin ;;
@@ -1655,6 +1657,7 @@ pass_re() {
     bdpglang|bdpglang-old-rule) echo '^BDPGLANG PASSED \(0 failed\)$' ;;
     bdpglang-src) echo '^BDPGLANG-SRC PASSED$' ;;
     cefix-src) echo '^CEFIX-SRC PASSED$' ;;
+    ae_link) echo '^AE-LINK PASSED$' ;;
     eac3set_src) echo '^EAC3-SET-SRC PASSED$' ;;
     permemory-src) echo '^PERMEMORY-SRC PASSED$' ;;
     devchange-src) echo '^DEVCHANGE-SRC PASSED$' ;;
@@ -3075,7 +3078,7 @@ stage_cefix() {
   FTLIB=$(ls /usr/lib/x86_64-linux-gnu/libfreetype.so.6 2> /dev/null | head -n 1)
   HBINC=$(ls -d "$REGRESS_LE_BUILD"/build/harfbuzz-*/src 2> /dev/null | sort | tail -n 1)
   HBLIB=$(ls /usr/lib/x86_64-linux-gnu/libharfbuzz.so.0 2> /dev/null | head -n 1)
-  local t="cefix-ae delay_accounting stereo-eye stereo-names font fontweight cefix-src eac3burst eac3set_src eac3packets"
+  local t="cefix-ae delay_accounting stereo-eye stereo-names font fontweight cefix-src ae_link eac3burst eac3set_src eac3packets"
   if [ -z "$FTINC" ] || [ -z "$FTLIB" ]; then
     rg_item font FAILED "no FreeType: headers '${FTINC:-none}', library '${FTLIB:-none}'"; t=${t/ font / }
   fi
