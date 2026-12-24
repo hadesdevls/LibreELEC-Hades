@@ -1,0 +1,431 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:35:06 +0000
+Subject: [PATCH] [Hades][GUI] Give System information to skins in two columns
+
+Every line of System information is one text, name and value together, in
+one label. A skin can only show it as it comes, and a long one is cut or
+moves by itself.
+
+A skin that has the controls 202 to 213 gets the values there, and the
+names in 2 to 13 as before. The disks are read from the lines of df: the
+folder is the name, and the value what is used of its size. A line is
+given to its controls only when it changes. A skin without those
+controls, as Estuary, gets the lines that it got.
+
+# Conflicts:
+#	xbmc/windows/GUIWindowSystemInfo.cpp
+---
+ xbmc/windows/CMakeLists.txt          |   1 +
+ xbmc/windows/GUIWindowSystemInfo.cpp | 121 +++++++++++++++++----------
+ xbmc/windows/GUIWindowSystemInfo.h   |  14 ++++
+ xbmc/windows/SystemInfoLine.h        | 103 +++++++++++++++++++++++
+ 4 files changed, 195 insertions(+), 44 deletions(-)
+ create mode 100644 xbmc/windows/SystemInfoLine.h
+
+diff --git a/xbmc/windows/CMakeLists.txt b/xbmc/windows/CMakeLists.txt
+index 64cdca4f909b7441b6cee1d47786c1ca57a37c07..7b183ccd43cbe4f84593e37bd1aef36b72374e65 100644
+--- a/xbmc/windows/CMakeLists.txt
++++ b/xbmc/windows/CMakeLists.txt
+@@ -25,6 +25,7 @@ set(HEADERS GUIMediaWindow.h
+             GUIWindowSplash.h
+             GUIWindowStartup.h
+             GUIWindowSystemInfo.h
++            SystemInfoLine.h
+             HomeNotes.h
+             HomePins.h
+             HomeSources.h)
+diff --git a/xbmc/windows/GUIWindowSystemInfo.cpp b/xbmc/windows/GUIWindowSystemInfo.cpp
+index 966d05b9b9f78b6f1c1255de83a4c588554cd18a..aa6c9223b58dc98b6df543560ac6e77f67ee2472 100644
+--- a/xbmc/windows/GUIWindowSystemInfo.cpp
++++ b/xbmc/windows/GUIWindowSystemInfo.cpp
+@@ -43,8 +43,9 @@
+ #include <unistd.h>
+ #endif
+ 
+-constexpr int CONTROL_TEXT_START = 2;
+-constexpr int CONTROL_TEXT_END = 13; // 12 lines
++//! Hades: a skin that shows the pages in two columns has controls 202 to 213 for the values, and 2
++//! to 13 are then the names
++constexpr int CONTROL_VALUE_OFFSET = 200;
+ 
+ #define CONTROL_TB_POLICY   30
+ #define CONTROL_BT_STORAGE  94
+@@ -114,6 +115,8 @@ bool CGUIWindowSystemInfo::OnMessage(CGUIMessage& message)
+     case GUI_MSG_WINDOW_INIT:
+     {
+       CGUIWindow::OnMessage(message);
++      m_columns = GetControl(CONTROL_TEXT_START + CONTROL_VALUE_OFFSET) != nullptr;
++      m_shown = {};
+       SET_CONTROL_LABEL(52, std::string(KODI::PRODUCT::NAME) + ", based on Kodi " +
+                                 CSysInfo::GetVersion());
+       SET_CONTROL_LABEL(53, CSysInfo::GetBuildDate());
+@@ -186,17 +189,14 @@ void CGUIWindowSystemInfo::FrameMove()
+     if (m_diskUsage.empty())
+       m_diskUsage = CServiceBroker::GetMediaManager().GetDiskUsage();
+ 
+-    for (size_t d = 0; d < m_diskUsage.size() && d <= CONTROL_TEXT_END - CONTROL_TEXT_START; ++d)
+-    {
+-      SET_CONTROL_LABEL(i++, m_diskUsage[d]);
+-    }
++    SetDiskLabels(i);
+   }
+ 
+   else if (m_section == CONTROL_BT_NETWORK)
+   {
+     SET_CONTROL_LABEL(40, CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20158));
+-    SET_CONTROL_LABEL(i++, CServiceBroker::GetGUI()->GetInfoManager().GetLabel(
+-                               NETWORK_LINK_STATE, INFO::DEFAULT_CONTEXT));
++    SetLine(i++, CServiceBroker::GetGUI()->GetInfoManager().GetLabel(NETWORK_LINK_STATE,
++                                                                     INFO::DEFAULT_CONTEXT));
+     SetControlLabel(i++, "{}: {}", 149, NETWORK_MAC_ADDRESS);
+     SetControlLabel(i++, "{}: {}", 150, NETWORK_IP_ADDRESS);
+     SetControlLabel(i++, "{}: {}", 13159, NETWORK_SUBNET_MASK);
+@@ -208,8 +208,8 @@ void CGUIWindowSystemInfo::FrameMove()
+   else if (m_section == CONTROL_BT_VIDEO)
+   {
+     SET_CONTROL_LABEL(40, CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20159));
+-    SET_CONTROL_LABEL(i++, CServiceBroker::GetGUI()->GetInfoManager().GetLabel(
+-                               SYSTEM_VIDEO_ENCODER_INFO, INFO::DEFAULT_CONTEXT));
++    SetLine(i++, CServiceBroker::GetGUI()->GetInfoManager().GetLabel(SYSTEM_VIDEO_ENCODER_INFO,
++                                                                     INFO::DEFAULT_CONTEXT));
+     SetControlLabel(i++, "{} {}", 13287, SYSTEM_SCREEN_RESOLUTION);
+ 
+     auto renderingSystem = CServiceBroker::GetRenderSystem();
+@@ -217,11 +217,10 @@ void CGUIWindowSystemInfo::FrameMove()
+     {
+       static std::string vendor = renderingSystem->GetRenderVendor();
+       if (!vendor.empty())
+-        SET_CONTROL_LABEL(
+-            i++,
+-            StringUtils::Format(
+-                "{} {}", CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(22007),
+-                vendor));
++        SetLine(i++, StringUtils::Format(
++                         "{} {}",
++                         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(22007),
++                         vendor));
+ 
+ #if defined(HAS_DX)
+       int renderVersionLabel = 22024;
+@@ -230,11 +229,11 @@ void CGUIWindowSystemInfo::FrameMove()
+ #endif
+       static std::string version = renderingSystem->GetRenderVersionString();
+       if (!version.empty())
+-        SET_CONTROL_LABEL(i++, StringUtils::Format(
+-                                   "{} {}",
+-                                   CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
+-                                       renderVersionLabel),
+-                                   version));
++        SetLine(i++, StringUtils::Format(
++                         "{} {}",
++                         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
++                             renderVersionLabel),
++                         version));
+     }
+ 
+     auto windowSystem = CServiceBroker::GetWinSystem();
+@@ -242,23 +241,22 @@ void CGUIWindowSystemInfo::FrameMove()
+     {
+       const std::string platform = windowSystem->GetName();
+       if (platform != "platform default")
+-        SET_CONTROL_LABEL(
+-            i++,
+-            StringUtils::Format(
+-                "{} {}", CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39153),
+-                platform));
++        SetLine(i++, StringUtils::Format(
++                         "{} {}",
++                         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39153),
++                         platform));
+     }
+ 
+     SetControlLabel(i++, "{} {}", 22010, SYSTEM_GPU_TEMPERATURE);
+ 
+     const std::string hdrTypes = CServiceBroker::GetGUI()->GetInfoManager().GetLabel(
+         SYSTEM_SUPPORTED_HDR_TYPES, INFO::DEFAULT_CONTEXT);
+-    SET_CONTROL_LABEL(
+-        i++,
+-        StringUtils::Format(
+-            "{}: {}", CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39174),
+-            hdrTypes.empty() ? CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(231)
+-                             : hdrTypes));
++    SetLine(i++,
++            StringUtils::Format(
++                "{}: {}", CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39174),
++                hdrTypes.empty()
++                    ? CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(231)
++                    : hdrTypes));
+   }
+ 
+   else if (m_section == CONTROL_BT_HARDWARE)
+@@ -270,27 +268,27 @@ void CGUIWindowSystemInfo::FrameMove()
+     {
+       static std::string model = cpuInfo->GetCPUModel();
+       if (!model.empty())
+-        SET_CONTROL_LABEL(i++, "CPU: " + model);
++        SetLine(i++, "CPU: " + model);
+ 
+       static std::string mips = cpuInfo->GetCPUBogoMips();
+       if (!mips.empty())
+-        SET_CONTROL_LABEL(i++, "BogoMips: " + mips);
++        SetLine(i++, "BogoMips: " + mips);
+ 
+       static std::string soc = cpuInfo->GetCPUSoC();
+       if (!soc.empty())
+-        SET_CONTROL_LABEL(i++, "SoC: " + soc);
++        SetLine(i++, "SoC: " + soc);
+ 
+       static std::string hardware = cpuInfo->GetCPUHardware();
+       if (!hardware.empty())
+-        SET_CONTROL_LABEL(i++, "Hardware: " + hardware);
++        SetLine(i++, "Hardware: " + hardware);
+ 
+       static std::string revision = cpuInfo->GetCPURevision();
+       if (!revision.empty())
+-        SET_CONTROL_LABEL(i++, "Revision: " + revision);
++        SetLine(i++, "Revision: " + revision);
+ 
+       static std::string serial = cpuInfo->GetCPUSerial();
+       if (!serial.empty())
+-        SET_CONTROL_LABEL(i++, "Serial: " + serial);
++        SetLine(i++, "Serial: " + serial);
+ 
+       // temperature can't really be conditional because of localization units
+       SetControlLabel(i++, "{} {}", 22011, SYSTEM_CPU_TEMPERATURE);
+@@ -340,7 +338,7 @@ void CGUIWindowSystemInfo::ResetLabels()
+ {
+   for (int i = CONTROL_TEXT_START; i <= CONTROL_TEXT_END; ++i)
+   {
+-    SET_CONTROL_LABEL(i, "");
++    SetLine(i, "");
+   }
+ 
+   // Reset the multiimage to the beginning
+@@ -353,30 +351,65 @@ void CGUIWindowSystemInfo::SetControlLabel(int id, const char *format, int label
+   std::string tmpStr = StringUtils::Format(
+       format, CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(label),
+       CServiceBroker::GetGUI()->GetInfoManager().GetLabel(info, INFO::DEFAULT_CONTEXT));
+-  SET_CONTROL_LABEL(id, tmpStr);
++  SetLine(id, tmpStr);
++}
++
++void CGUIWindowSystemInfo::SetLine(int id, const std::string& text)
++{
++  if (!m_columns)
++  {
++    SET_CONTROL_LABEL(id, text);
++    return;
++  }
++  SetColumns(id, KODI::SYSTEMINFO::Split(text));
++}
++
++void CGUIWindowSystemInfo::SetColumns(int id, const KODI::SYSTEMINFO::Line& line)
++{
++  // This is asked in every frame, and a value may be in a text box, which lays out and draws again
++  // whatever it is given
++  auto& shown = m_shown[id - CONTROL_TEXT_START];
++  if (shown == line)
++    return;
++  shown = line;
++  SET_CONTROL_LABEL(id, line.name);
++  SET_CONTROL_LABEL(id + CONTROL_VALUE_OFFSET, line.value);
++}
++
++void CGUIWindowSystemInfo::SetDiskLabels(int id)
++{
++  for (const auto& usage : m_diskUsage)
++  {
++    if (id > CONTROL_TEXT_END)
++      break;
++    if (!m_columns)
++      SET_CONTROL_LABEL(id++, usage);
++    else if (const auto disk = KODI::SYSTEMINFO::Disk(usage))
++      SetColumns(id++, *disk);
++  }
+ }
+ 
+ void CGUIWindowSystemInfo::SetSensorLabels(int id)
+ {
+ #if defined(TARGET_LINUX)
+   // Hades: the fans and temperatures of the PC (HwmonSensors.h), in the lines that are left, of
+-  // which the skins show some 85 characters
++  // which the skins show some 85 characters, and some 60 in a column of its own
+   const auto readings = m_sensors.Get(false);
+   if (!readings)
+     return;
+   const auto lines = KODI::PLATFORM::LINUX::HWMON::Lines(
+-      *readings, CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13300), 85,
+-      [](double celsius)
++      *readings, CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13300),
++      m_columns ? 60 : 85, [](double celsius)
+       { return g_langInfo.GetTemperatureAsString(CTemperature::CreateFromCelsius(celsius)); });
+   for (const auto& line : lines)
+   {
+     if (id > CONTROL_TEXT_END)
+       break;
+-    SET_CONTROL_LABEL(id++, line);
++    SetLine(id++, line);
+   }
+   // (a sensor that was there and gives nothing now leaves no line behind)
+   while (id <= CONTROL_TEXT_END)
+-    SET_CONTROL_LABEL(id++, "");
++    SetLine(id++, "");
+ #endif
+ }
+ 
+diff --git a/xbmc/windows/GUIWindowSystemInfo.h b/xbmc/windows/GUIWindowSystemInfo.h
+index 46df4b6cc89038164a0f7dc4981d1df8f7c59401..bd13c0ac4fcd354345f1f199f59817cf5a93b8a4 100644
+--- a/xbmc/windows/GUIWindowSystemInfo.h
++++ b/xbmc/windows/GUIWindowSystemInfo.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "SystemInfoLine.h"
+ #include "guilib/GUIWindow.h"
+ 
+ #if defined(TARGET_LINUX)
+@@ -16,6 +17,8 @@
+ #include "platform/linux/HwmonSensors.h"
+ #endif
+ 
++#include <array>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -27,13 +30,24 @@ public:
+   bool OnMessage(CGUIMessage& message) override;
+   void FrameMove() override;
+ private:
++  static constexpr int CONTROL_TEXT_START = 2;
++  static constexpr int CONTROL_TEXT_END = 13; // 12 lines
+   int  m_section;
+   void ResetLabels();
+   void SetControlLabel(int id, const char *format, int label, int info);
++  //! Hades: a line of the page; where the skin has the controls of the values (m_columns), its name
++  //! in one and its value in the other
++  void SetLine(int id, const std::string& text);
++  void SetColumns(int id, const KODI::SYSTEMINFO::Line& line);
++  void SetDiskLabels(int id);
+   void LoadPrivacyPolicy();
+   void SetSensorLabels(int id);
+   std::vector<std::string> m_diskUsage;
+   bool m_privacyPolicyLoaded{false};
++  bool m_columns{false};
++  //! what the two columns say
++  std::array<std::optional<KODI::SYSTEMINFO::Line>, CONTROL_TEXT_END - CONTROL_TEXT_START + 1>
++      m_shown;
+ #if defined(TARGET_LINUX)
+   //! Hades: the fans and temperatures of the PC, read away from the thread that draws: a drive can
+   //! take its time to answer
+diff --git a/xbmc/windows/SystemInfoLine.h b/xbmc/windows/SystemInfoLine.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f884f07a6a4017f05c8322190eae041a909f206b
+--- /dev/null
++++ b/xbmc/windows/SystemInfoLine.h
+@@ -0,0 +1,103 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++/*!
++ * \brief The lines of System information as a name and its value, for a skin that shows them in two
++ * columns (CGUIWindowSystemInfo).
++ */
++namespace KODI::SYSTEMINFO
++{
++struct Line
++{
++  std::string name;
++  std::string value;
++
++  bool operator==(const Line&) const = default;
++};
++
++inline std::string_view Trim(std::string_view text)
++{
++  constexpr std::string_view SPACE = " \t\r\n";
++  const size_t from = text.find_first_not_of(SPACE);
++  if (from == std::string_view::npos)
++    return {};
++  return text.substr(from, text.find_last_not_of(SPACE) - from + 1);
++}
++
++/*!
++ * \brief A line cut at its first colon with a space after it, or at the wide colon of Chinese and
++ * Japanese. Without one, or with nothing before it, all of it is the value: it says itself what it is
++ */
++inline Line Split(std::string_view text)
++{
++  constexpr std::string_view WIDE = "\uFF1A";
++  const size_t narrow = text.find(": ");
++  const size_t wide = text.find(WIDE);
++  const size_t cut = std::min(narrow, wide);
++  if (cut == std::string_view::npos || Trim(text.substr(0, cut)).empty())
++  {
++    // (a name whose value is still empty: "Screen resolution:")
++    const std::string_view all = Trim(text);
++    if (all.size() > 1 && all.back() == ':')
++      return {std::string(Trim(all.substr(0, all.size() - 1))), ""};
++    return {"", std::string(all)};
++  }
++  return {std::string(Trim(text.substr(0, cut))),
++          std::string(Trim(text.substr(cut + (cut == wide ? WIDE.size() : 1))))};
++}
++
++/*! \brief A size of df -h (43G) as a person writes it (43 GB) */
++inline std::string DiskSize(std::string_view size)
++{
++  if (size.empty() || std::string_view("KMGTPE").find(size.back()) == std::string_view::npos)
++    return std::string(size);
++  return std::string(size.substr(0, size.size() - 1)) + " " + size.back() + "B";
++}
++
++/*!
++ * \brief A disk, from its line of df -h: where it is mounted, and how much of it is used
++ * \return nullopt if it is not the line of a disk: the headings of the columns
++ */
++inline std::optional<Line> Disk(std::string_view text)
++{
++  // the columns, and where each one starts: a name or a folder can have spaces in it, so they are
++  // counted from the one of the use, a percentage with a folder after it
++  std::vector<std::pair<size_t, std::string_view>> columns;
++  for (size_t at = 0; at < text.size();)
++  {
++    const size_t from = text.find_first_not_of(" \t\r\n", at);
++    if (from == std::string_view::npos)
++      break;
++    const size_t to = std::min(text.find_first_of(" \t\r\n", from), text.size());
++    columns.emplace_back(from, text.substr(from, to - from));
++    at = to;
++  }
++  for (size_t i = 4; i + 1 < columns.size(); ++i)
++  {
++    const std::string_view use = columns[i].second;
++    if (use.size() < 2 || use.back() != '%' ||
++        !std::ranges::all_of(use.substr(0, use.size() - 1),
++                             [](char c) { return c >= '0' && c <= '9'; }) ||
++        columns[i + 1].second.front() != '/')
++      continue;
++    return Line{std::string(Trim(text.substr(columns[i + 1].first))),
++                DiskSize(columns[i - 2].second) + " / " + DiskSize(columns[i - 3].second) + ", " +
++                    std::string(use)};
++  }
++  return std::nullopt;
++}
++} // namespace KODI::SYSTEMINFO
