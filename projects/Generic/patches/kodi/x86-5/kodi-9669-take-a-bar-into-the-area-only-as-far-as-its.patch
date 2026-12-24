@@ -1,0 +1,425 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:42:42 +0000
+Subject: [PATCH] [Hades][DVBridge] Take a bar into the area only as far as its
+ text
+
+With something drawn over a black bar, the level 5 block sent to the
+display in standard Dolby Vision had an offset of 0 on that edge: the
+whole bar was inside the active area. A display that lifts the shadows
+inside the area then lifts the black of all of it for one line of
+subtitles.
+
+The area now goes out to the end of what is drawn in the bar: from the
+box of the GUI and of the subtitles where a frame is presented a frame
+ahead, and from the blocks that the measurement of the GPU reads back
+already otherwise, so that it costs nothing. The rest of the bar stays
+outside, black as the film has it. What is not known (a box that is
+supposed, a frame that cannot be measured) takes the whole bar, as
+before.
+
+The area does not follow each line: it goes in steps of 32 rows with
+some rows clear, a bar held for subtitles that keep coming is held at
+the furthest of their lines, and what else reaches further (the OSD)
+lets it go back 2 s after it. The bars at the sides are taken in whole,
+as before: each line has another width. With nothing drawn over the bars
+the payload is the same bytes.
+---
+ tools/dvbridge/dvbridge_core.c     |  31 ++++++++-
+ tools/dvbridge/dvbridge_core.h     |  15 +++++
+ tools/dvbridge/dvbridge_metadata.h | 102 ++++++++++++++++++++++++-----
+ tools/dvbridge/dvbridge_render.c   |  18 +++--
+ tools/dvbridge/dvbridge_source.c   |  22 +++++++
+ tools/dvbridge/dvbridge_source.h   |   6 ++
+ 6 files changed, 172 insertions(+), 22 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index f235c0dc6c99c580038c37215b993b9fa0accb85..844cd0e0c947717abc9654fc28dace15827f2ffd 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -38,6 +38,8 @@ struct dvbridge_candidate {
+     double pts;
+     int source; /* dvbridge_dv_metadata() */
+     unsigned cover;
++    /* Hades: and how far into each bar it is drawn over, and its subtitles (dvbridge_candidate_cover_reach()) */
++    unsigned drawn[4], subs[4];
+ };
+ 
+ struct dvbridge_context *dvbridge_create(void)
+@@ -302,16 +304,32 @@ struct dvbridge_candidate *dvbridge_prepare_why(
+ 
+ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cover)
+ {
++    return dvbridge_candidate_cover_reach(candidate, cover, NULL, NULL);
++}
++
++bool dvbridge_candidate_cover_reach(struct dvbridge_candidate *candidate, unsigned cover,
++                                    const unsigned drawn[4], const unsigned subs[4])
++{
++    static const unsigned whole[4] = {0};
+     if (!candidate || !candidate->metadata ||
+         cover >= DVBRIDGE_DV_SUBTITLES_GONE * 2u)
+         return false;
+-    if (cover == candidate->cover)
++    if (!drawn)
++        drawn = whole;
++    if (!subs)
++        subs = whole;
++    if (cover == candidate->cover && !memcmp(drawn, candidate->drawn, sizeof(candidate->drawn)) &&
++        !memcmp(subs, candidate->subs, sizeof(candidate->subs)))
+         return true;
+     struct dvbridge_dv state = candidate->before;
++    memcpy(state.reach_drawn, drawn, sizeof(state.reach_drawn));
++    memcpy(state.reach_subs, subs, sizeof(state.reach_subs));
+     if (!dvbridge_dv_metadata(&state, candidate->metadata, candidate->pts, candidate->source, cover))
+         return false;
+     candidate->state = state;
+     candidate->cover = cover;
++    memcpy(candidate->drawn, drawn, sizeof(candidate->drawn));
++    memcpy(candidate->subs, subs, sizeof(candidate->subs));
+     return true;
+ }
+ 
+@@ -383,6 +401,17 @@ unsigned dvbridge_cover_edges(const unsigned margins[4], const int box[4])
+     return edges;
+ }
+ 
++void dvbridge_cover_reach(const unsigned margins[4], const int box[4], unsigned reach[4])
++{
++    for (int i = 0; i < 4; i++)
++        reach[i] = 0;
++    const unsigned edges = dvbridge_cover_edges(margins, box);
++    if (edges & 4)
++        reach[2] = margins[2] - (unsigned)(box[1] < 0 ? 0 : box[1]);
++    if (edges & 8)
++        reach[3] = (unsigned)(box[3] > 2160 ? 2160 : box[3]) - (2160 - margins[3]);
++}
++
+ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+                                 struct dvbridge_reading *reading)
+ {
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 83eeab0e59d7c1a455fbf7bc66fb3e998f396a5d..4d0c33b64a3a90e1136009795f35db61664c70fd 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -235,6 +235,17 @@ void dvbridge_candidate_destroy(struct dvbridge_candidate *candidate);
+ #define DVBRIDGE_DV_SUBTITLES_GONE 1024u
+ #endif
+ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cover);
++/* Hades: the same, and how far into the bar beyond each edge (left, right, top, bottom) what is drawn
++ * reaches, in pixels of the raster from the picture outwards (0, or NULL for the four: not known, the
++ * whole bar): the offset sent leaves the rest of the bar outside the area, in steps of
++ * DVBRIDGE_DV_REACH_STEP. drawn: of everything drawn over the picture, for the edges of cover; subs: of
++ * the subtitles among it (DVBRIDGE_DV_COVER_SUBTITLES). A bar held for subtitles that keep coming is
++ * held at the furthest of their lines, so that the area does not change with each of them. (It was the
++ * whole bar: a display that lifts the shadows inside the area lifted the black of the whole bar with
++ * one line of text in it.) */
++#define DVBRIDGE_COVER_REACH 1
++bool dvbridge_candidate_cover_reach(struct dvbridge_candidate *candidate, unsigned cover,
++                                    const unsigned drawn[4], const unsigned subs[4]);
+ /* Hades: the subtitles were turned off or changed (DVBRIDGE_DV_SUBTITLES_GONE): the committed state lets
+  * go of every bar held for them at once, whether the frame that says so is shown (committed) or not, so
+  * that a frame dropped after its pack does not leave the bar held for 30 s. */
+@@ -257,6 +268,10 @@ unsigned dvbridge_candidate_subtitle_held(const struct dvbridge_candidate *candi
+  * drawn reaches into it exactly where something drawn may. An edge without bars is never one. */
+ #define DVBRIDGE_COVER_EDGES 1
+ unsigned dvbridge_cover_edges(const unsigned margins[4], const int box[4]);
++/* Hades: how far a rectangle of the raster reaches into the bars above and below the picture, for
++ * dvbridge_candidate_cover_reach(); 0 for those it does not reach into, and always for the bars at its
++ * sides: text is as wide as each line is, and the area would change with every line. */
++void dvbridge_cover_reach(const unsigned margins[4], const int box[4], unsigned reach[4]);
+ bool dvbridge_commit(struct dvbridge_context *context, const struct dvbridge_candidate *candidate);
+ /* The transport packets of the candidate: count packets of 128 bytes, as 32 words each, four bytes
+  * to a word with the first in the high bits (Hades; it was a byte to a word, which left room for 4
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index 83ce82939c614656ccf17ca715f16591963266c2..44ac0a27c7b0028b0b9185a45d86f58fe4da276d 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -145,6 +145,17 @@ struct dvbridge_dv {
+     double sub_last[4];
+     bool sub_seen[4], sub_was[4];
+     unsigned sub_held;
++    /* Hades: how far into the bar beyond each edge the area sent is taken out, in rows or columns of the raster
++     * (DVBRIDGE_DV_REACH_ALL: the whole bar). reach_drawn, reach_subs: of what is drawn over the bars and of the
++     * subtitles among it in the frame about to be made, given with its cover (dvbridge_candidate_cover_reach()) and
++     * used up by it; 0: not given, the whole bar. held_reach: of what was drawn within DVBRIDGE_DV_COVER_HOLD
++     * (held_until), the furthest of it; held_low, the furthest of what was drawn since something reached held_reach,
++     * which takes its place once nothing has for that long (held_reach_until). guessed_reach: of what was supposed
++     * (guessed_until). sub_reach: the furthest of the lines of subtitles that come over the bar, which only grows
++     * while they do, so that the area does not change with each line (dvbridge_dv_reach()). */
++    unsigned reach_drawn[4], reach_subs[4];
++    unsigned held_reach[4], held_low[4], guessed_reach[4], sub_reach[4];
++    double held_reach_until[4];
+     const char *sub_why;
+     bool sub_seek;
+     /* Hades: the display reads Dolby Vision display management 2 or 3 (its Dolby VSVDB says so):
+@@ -369,6 +380,28 @@ struct dvbridge_dv {
+  * frame, some tenths of a second where frames were dropped). Without a seek told, no gap between frames is one: the
+  * times of the frames given say nothing of how they were played. */
+ #define DVBRIDGE_DV_SUBTITLE_JUMP (1.0 * DVBRIDGE_PTS_PER_SECOND)
++/* Hades: how far an area taken out over a bar goes (dvbridge_dv_reach()): the whole bar; and the steps it goes in, in
++ * rows of the raster, with the rows kept clear between what is drawn and the end of the area. A line of subtitles
++ * ends a few rows lower with a letter that descends than without: the steps make them one area. */
++#define DV_MAX(a, b) ((a) > (b) ? (a) : (b))
++#define DVBRIDGE_DV_REACH_ALL 65535u
++#define DVBRIDGE_DV_REACH_STEP 32u
++#define DVBRIDGE_DV_REACH_CLEAR 8u
++/* Hades: how far the area goes over a bar for something that reaches given rows into it (0: not known, the whole
++ * bar): in whole steps, with some rows clear. */
++static inline unsigned dvbridge_dv_reach(unsigned given)
++{
++    if (!given || given >= DVBRIDGE_DV_REACH_ALL - DVBRIDGE_DV_REACH_CLEAR - DVBRIDGE_DV_REACH_STEP)
++        return DVBRIDGE_DV_REACH_ALL;
++    return (given + DVBRIDGE_DV_REACH_CLEAR + DVBRIDGE_DV_REACH_STEP - 1) / DVBRIDGE_DV_REACH_STEP *
++           DVBRIDGE_DV_REACH_STEP;
++}
++/* Hades: the offset sent for an edge with a bar of v rows whose area is taken out by reach: the rows of the bar
++ * beyond it; 0, the whole bar taken in, where less than a step would be left (reach 0: not taken out). */
++static inline unsigned dvbridge_dv_reached(unsigned v, unsigned reach)
++{
++    return !reach ? v : v > reach && v - reach >= DVBRIDGE_DV_REACH_STEP ? v - reach : 0u;
++}
+ /* A check that the enclosing function makes: it returns false when x does not hold. */
+ #define DV_REQUIRE(x) do { if (!(x)) return false; } while (0)
+ /* Hades: the same where a frame is refused, saying why in d->refused: a fixed text, which the
+@@ -819,7 +852,8 @@ static inline void dvbridge_dv_sent(const struct dvbridge_dv *d, unsigned v[4])
+         v[2 * i + 1] -= v[2 * i + 1] < d->beyond[i] ? v[2 * i + 1] : d->beyond[i];
+ }
+ /* Hades: the level 5 block made for the raster, where the metadata have none: the place of the
+- * picture (dvbridge_dv_margins() of no offsets), each edge drawn over beyond (taken) sent as 0.
++ * picture (dvbridge_dv_margins() of no offsets), each edge drawn over beyond taken out over its
++ * bar as far as taken says (dvbridge_dv_reached()).
+  * Hades: where that place is the whole raster (the four margins 0), no block is made: the metadata
+  * go out without a level 5 block, as the RPU has none. A display reads the active area as the whole
+  * picture either way (ETSI GS CCM 001 V1.1.1, 6.2.2), but displays do not treat the two alike: with
+@@ -833,7 +867,7 @@ static inline void dvbridge_dv_sent(const struct dvbridge_dv *d, unsigned v[4])
+  * (taken), so that it does not come and go with subtitles or the OSD. Hades' own metadata (HDR10,
+  * HDR10+ and HLG sent as Dolby Vision, the menus) have a level 5 block of their own
+  * (dvbridge_profile81_metadata()), sent as before. */
+-static inline bool dvbridge_dv_made_area(struct dvbridge_dv *d, unsigned taken, unsigned count_pos,
++static inline bool dvbridge_dv_made_area(struct dvbridge_dv *d, const unsigned taken[4], unsigned count_pos,
+                                          const AVDOVIColorMetadata *infer)
+ {
+     unsigned v[4];
+@@ -852,7 +886,7 @@ static inline bool dvbridge_dv_made_area(struct dvbridge_dv *d, unsigned taken,
+         return true;
+     }
+     for (int j = 0; j < 4; j++)
+-        if (taken >> j & 1) v[j] = 0; /* Hades: taken out to what is drawn over the bars */
++        v[j] = dvbridge_dv_reached(v[j], taken[j]); /* Hades: taken out to what is drawn over the bars */
+     DV_REFUSE(d->size + 13 <= DVBRIDGE_DV_MAX_PAYLOAD,
+               "the content mapping v2.9 part alone is over 512 bytes");
+     /* Hades: a level 5 block follows a level 1 or 2 block (6.2.2): one of the inferred values where there is none */
+@@ -928,13 +962,12 @@ static inline bool dvbridge_dv_order_by_level(struct dvbridge_dv *d, unsigned co
+  * offsets "specify the active area of current picture, in terms of a rectangular region", and the
+  * metadata of levels 1 and 2 "shall be applied to the active area": an area that leaves out what is
+  * drawn over the bars describes another picture than the one transported, and a display may leave
+- * those pixels out of its mapping, or blank them. On each edge drawn over beyond, the offset sent is
+- * 0, the bars of that edge taken into the area: the area then holds every pixel of the picture and
+- * of what is drawn over it, and black of the bars, as the film's own does. (The smallest rectangle
+- * around what is drawn would need its bounds on the CPU before the packets are made, a wait for the
+- * GPU in every frame with something drawn over it; an edge each takes one of 16 areas, which
+- * dvbridge_candidate_cover() makes again once the edges are known.) The blanking margins stay the
+- * film's.
++ * those pixels out of its mapping, or blank them. On each edge drawn over beyond, the bar of that edge
++ * is taken into the area as far as what is drawn in it reaches (reach_drawn, given with cover; the
++ * whole bar, an offset of 0, where that is not known): the area then holds every pixel of the picture
++ * and of what is drawn over it, and the black between the two, as the film's own does; the black
++ * beyond stays outside it. (dvbridge_candidate_cover_reach() makes the payload again once that is
++ * known.) The blanking margins stay the film's.
+  * Hades: an edge stays taken out for DVBRIDGE_DV_COVER_HOLD after the last frame with something
+  * drawn over the bars beyond it (held_until), so that the area does not change with every line of
+  * subtitles or every frame presented a frame ahead (which takes every edge that has bars). The area
+@@ -987,6 +1020,7 @@ static inline void dvbridge_dv_subtitles_let_go(struct dvbridge_dv *d, const cha
+     memset(d->sub_last, 0, sizeof(d->sub_last));
+     memset(d->sub_seen, 0, sizeof(d->sub_seen));
+     memset(d->sub_was, 0, sizeof(d->sub_was));
++    memset(d->sub_reach, 0, sizeof(d->sub_reach));
+     d->sub_held = 0;
+ }
+ 
+@@ -1105,6 +1139,13 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+         memset(d->held_until, 0, sizeof(d->held_until));
+         memset(d->guessed_until, 0, sizeof(d->guessed_until));
+     }
++    /* Hades: how far into the bars this frame is drawn over (0: the whole bar), used up here */
++    unsigned drawn[4], lines[4];
++    for (int j = 0; j < 4; j++) {
++        drawn[j] = dvbridge_dv_reach(d->reach_drawn[j]);
++        lines[j] = dvbridge_dv_reach(d->reach_subs[j]);
++        d->reach_drawn[j] = d->reach_subs[j] = 0;
++    }
+     /* Hades: ... nor any held for subtitles (DVBRIDGE_DV_COVER_SUBTITLES), nor where the subtitles were
+      * turned off or changed */
+     const bool back = d->frames && pts < d->last_pts;
+@@ -1144,13 +1185,34 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+      * not held for DVBRIDGE_DV_COVER_HOLD as if something had been seen there */
+     if (cover & DVBRIDGE_DV_COVER_MEASURED)
+         memset(d->guessed_until, 0, sizeof(d->guessed_until));
+-    unsigned taken = 0;
++    /* Hades: how far each bar is taken into the area sent (0: not at all). It was the whole bar of an edge drawn over
++     * beyond, so that a display that lifts the shadows inside the area lifted the black of the whole bar with one
++     * line of text in it: now to the end of what is drawn in it, and the black after it stays outside. */
++    unsigned taken[4] = {0};
+     for (int j = 0; j < 4; j++) {
++        if (d->held_until[j] <= pts)
++            d->held_reach[j] = d->held_low[j] = 0;
++        if (d->guessed_until[j] <= pts)
++            d->guessed_reach[j] = 0;
+         if (cover >> j & 1) {
+-            if (cover & DVBRIDGE_DV_COVER_GUESS)
++            if (cover & DVBRIDGE_DV_COVER_GUESS) {
+                 d->guessed_until[j] = pts + DVBRIDGE_DV_COVER_HOLD;
+-            else
++                d->guessed_reach[j] = DV_MAX(d->guessed_reach[j], drawn[j]);
++            } else {
+                 d->held_until[j] = pts + DVBRIDGE_DV_COVER_HOLD;
++                if (drawn[j] >= d->held_reach[j]) {
++                    d->held_reach[j] = drawn[j];
++                    d->held_reach_until[j] = d->held_until[j];
++                    d->held_low[j] = 0;
++                } else
++                    d->held_low[j] = DV_MAX(d->held_low[j], drawn[j]);
++            }
++        }
++        /* (the OSD gone and the subtitles still there: back to them, DVBRIDGE_DV_COVER_HOLD after it) */
++        if (d->held_low[j] && d->held_reach_until[j] <= pts) {
++            d->held_reach[j] = d->held_low[j];
++            d->held_reach_until[j] = pts + DVBRIDGE_DV_COVER_HOLD;
++            d->held_low[j] = 0;
+         }
+         /* Hades: subtitles over the bar of this edge: a line that comes within DVBRIDGE_DV_SUBTITLE_HOLD of
+          * the last one over it holds the edge, until none has come for that long (a pause, a repeat of the
+@@ -1161,6 +1223,10 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+                 if (!d->sub_was[j] && d->sub_seen[j] &&
+                     pts - d->sub_last[j] <= DVBRIDGE_DV_SUBTITLE_HOLD)
+                     d->sub_held |= 1u << j;
++                /* (the furthest line of those that keep coming: it only grows until they stop) */
++                if (!d->sub_seen[j] || pts - d->sub_last[j] > DVBRIDGE_DV_SUBTITLE_HOLD)
++                    d->sub_reach[j] = 0;
++                d->sub_reach[j] = DV_MAX(d->sub_reach[j], lines[j]);
+                 d->sub_seen[j] = true;
+                 d->sub_last[j] = pts;
+             }
+@@ -1170,8 +1236,12 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+                 d->sub_why = "no subtitle over it for 30 s";
+             }
+         }
+-        if (d->held_until[j] > pts || d->guessed_until[j] > pts || (d->sub_held >> j & 1))
+-            taken |= 1u << j;
++        if (d->held_until[j] > pts)
++            taken[j] = DV_MAX(taken[j], d->held_reach[j]);
++        if (d->guessed_until[j] > pts)
++            taken[j] = DV_MAX(taken[j], d->guessed_reach[j]);
++        if (d->sub_held >> j & 1)
++            taken[j] = DV_MAX(taken[j], d->sub_reach[j]);
+     }
+     d->reading.skipped = d->reading.skipped_level = 0;
+     d->reading.l5_ignored = NULL;
+@@ -1386,7 +1456,7 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             memcpy(d->margins, v, sizeof(d->margins));
+             dvbridge_dv_sent(d, v);
+             for (int j = 0; j < 4; j++)
+-                if (taken >> j & 1) v[j] = 0; /* Hades: taken out to what is drawn over the bars */
++                v[j] = dvbridge_dv_reached(v[j], taken[j]); /* Hades: taken out to what is drawn over the bars */
+             /* Hades: the form of the level 5 block (l5_form): none, or the RPU's as it is (the margins stay those
+              * above) */
+             if (d->l5_form == DVBRIDGE_DV_L5_NONE) {
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 19898d03a87370d6a18c9d3645737a3a1a08bc19..1c7414b6b102aba7683cdc299bae6301dc275bb1 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -5720,12 +5720,15 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+      * bars (dvbridge_candidate_cover()) */
+     if (cover != DVBRIDGE_COVER_NONE) {
+         unsigned margins[4], edges = 0, known = 0;
++        /* (how far into the bars it is drawn; 0: not known, the whole bar) */
++        unsigned reach[4] = {0}, sub_reach[4] = {0};
+         if (!dvbridge_active_area(r->pending, margins))
+             return false;
+         const unsigned bars = (margins[0] ? 1u : 0u) | (margins[1] ? 2u : 0u) |
+                               (margins[2] ? 4u : 0u) | (margins[3] ? 8u : 0u);
+         if (cover == DVBRIDGE_COVER_BOX) {
+             edges = dvbridge_cover_edges(margins, r->cover_box);
++            dvbridge_cover_reach(margins, r->cover_box, reach);
+             known = r->cover_supposed ? DVBRIDGE_DV_COVER_GUESS : DVBRIDGE_DV_COVER_MEASURED;
+         } else if (cover == DVBRIDGE_COVER_MEASURE && r->source_packer &&
+                    (r->std_gui
+@@ -5733,17 +5736,22 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+                          * picture: measured from its texture, as its composite would draw it) */
+                         ? dvbridge_source_cover_gui(r->source_packer, rgb, r->std_gui, margins,
+                                                     &edges)
+-                        : dvbridge_source_cover(r->source_packer, rgb, margins, &edges)))
++                        : dvbridge_source_cover(r->source_packer, rgb, margins, &edges))) {
+             known = DVBRIDGE_DV_COVER_MEASURED;
+-        else
++            dvbridge_source_cover_reach(r->source_packer, margins, reach);
++        } else
+             edges = bars;
+         /* Hades: and the edges whose bars the subtitles of this frame reach into
+          * (DVBRIDGE_DV_COVER_SUBTITLES), and whether they were turned off or changed */
+         const unsigned subs = r->sub_has ? dvbridge_cover_edges(margins, r->sub_box) & bars : 0u;
++        if (r->sub_has)
++            dvbridge_cover_reach(margins, r->sub_box, sub_reach);
+         /* (a picture without bars: nothing to take out, and nothing supposed to let go: as before) */
+-        if (!dvbridge_candidate_cover(r->pending, (edges & bars) | (bars ? known : 0u) |
+-                                                      subs * DVBRIDGE_DV_COVER_SUBTITLES |
+-                                                      (r->sub_gone ? DVBRIDGE_DV_SUBTITLES_GONE : 0u)))
++        if (!dvbridge_candidate_cover_reach(r->pending,
++                                            (edges & bars) | (bars ? known : 0u) |
++                                                subs * DVBRIDGE_DV_COVER_SUBTITLES |
++                                                (r->sub_gone ? DVBRIDGE_DV_SUBTITLES_GONE : 0u),
++                                            reach, sub_reach))
+             return false;
+         r->sub_has = false;
+         subtitles_gone(r);
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index 313d43dc3c732a9df58e3f696ef4f772172ce6a2..8ad90eb1aecac09d5f2393179735607b36190726 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -4849,6 +4849,28 @@ bool dvbridge_source_cover_gui(struct dvbridge_source_packer *p, unsigned layer,
+     return gui && cover(p, layer, gui, margins, edges);
+ }
+ 
++void dvbridge_source_cover_reach(const struct dvbridge_source_packer *p, const unsigned margins[4],
++                                 unsigned reach[4])
++{
++    for (int i = 0; i < 4; ++i)
++        reach[i] = 0;
++    if (!p || !margins)
++        return;
++    int top = 2160, bottom = 0;
++    for (int y = 0; y < COVER_ROWS; ++y)
++        for (int x = 0; x < COVER_COLUMNS; ++x) {
++            const uint8_t *t = p->cover_read + 4 * (y * COVER_COLUMNS + x);
++            if (t[2] >= 128 && y * COVER_BLOCK < top)
++                top = y * COVER_BLOCK;
++            if (t[3] >= 128)
++                bottom = (y + 1) * COVER_BLOCK;
++        }
++    if (top < (int)margins[2])
++        reach[2] = margins[2] - (unsigned)top;
++    if (bottom > 2160 - (int)margins[3])
++        reach[3] = (unsigned)bottom - (2160 - margins[3]);
++}
++
+ bool dvbridge_source_can_cover_gui(const struct dvbridge_source_packer *p)
+ {
+     return p && p->cover_gui;
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+index 9db93696447055b9263d5b27424dde312d6e6d4d..09ab324584d6c89de3cbd861a187b0472aa849f3 100644
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -356,6 +356,12 @@ void dvbridge_source_gui_targets(const struct dvbridge_source_packer *packer, un
+  * read back at once: the call waits for the GPU. False where it could not be measured. */
+ bool dvbridge_source_cover(struct dvbridge_source_packer *packer, unsigned layer,
+                            const unsigned margins[4], unsigned *edges);
++/* Hades: how far into the bars above and below the picture (reach[2], reach[3]: pixels of the raster from
++ * the picture outwards) something was drawn in the last measurement that dvbridge_source_cover() or
++ * dvbridge_source_cover_gui() made with these margins, to its blocks of 16 x 16; 0 where nothing was, and
++ * for the bars at the sides (dvbridge_cover_reach()). Read from what they read back: no work of the GPU. */
++void dvbridge_source_cover_reach(const struct dvbridge_source_packer *packer, const unsigned margins[4],
++                                 unsigned reach[4]);
+ /* Hades: the same for a picture that nothing was drawn into for the GUI, whose GUI texture gui (Kodi's
+  * GUI FBO) the packer of the converted transport composites as it packs (dvbridge_gl_pack_gui()): a
+  * pixel of the bars is drawn over where the layer's alpha is not 2, or where Kodi's composite of that
