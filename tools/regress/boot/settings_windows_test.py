@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades (3.0): the windows of the LibreELEC settings add-on in the drawing of Hades (LibreELEC-settings-9973 to 9976): the
+# Hades (3.0): the windows of the LibreELEC settings add-on in the drawing of Hades (LibreELEC-settings-9973 to 9978): the
 # settings, the wizard of the first start and the code of a Bluetooth device. Their drawing changed, not what they do, and
 # an add-on's window has to stand in the skin that the person has. So: every control that the program asks for by its number
 # is there, of its kind; the arrows reach everything that can be chosen and lead back from it (the pages of the wizard with
 # its real class and stand-ins for Kodi); the letters are ones that Kodi makes for any skin, as the Hades skin has them; the
 # pictures are in the recipe or in Kodi itself; no colour goes by a name, which another skin may not have, and none is
-# LibreELEC's blue; and the line of the steps names each page there is, with the one that is shown.
+# LibreELEC's blue; and the line of the steps names each page there is, with the one that is shown. And the first page of the
+# wizard has the languages in itself: every one that the add-on has and the image can write, by its own name; choosing one
+# turns the page into it, and a text that it does not have is said in English.
 # usage: settings_windows_test.py <the add-on: its folder with resources/> <LibreELEC tree: the recipe and the skin> <Kodi tree>
 import ast
 import filecmp
+import json
 import os
 import re
 import sys
 import types
+import unicodedata
 import xml.etree.ElementTree as ET
 
 ADDON, TREE, KODI = sys.argv[1:4]
@@ -39,11 +43,11 @@ CONTROLS = {
     'mainWindow': {1000: 'list', 1100: 'list', 1200: 'list', 1300: 'list', 1301: 'label', 1400: 'textbox', 1500: 'button',
                    1501: 'button', 1900: 'group', 1090: 'button', 1091: 'button', 1092: 'button', 1093: 'button',
                    1097: 'scrollbar', 1098: 'scrollbar', 1099: 'scrollbar', 1999: 'button'},
-    'wizard': {32300: 'label', 1390: 'label', 1391: 'label', 1396: 'grouplist', 1397: 'group', 1398: 'group', 1399: 'textbox',
+    'wizard': {32300: 'label', 1390: 'label', 1391: 'label', 1392: 'label', 1201: 'list', 1097: 'scrollbar', 1396: 'grouplist', 1397: 'group', 1398: 'group', 1399: 'textbox',
                1400: 'textbox', 1401: 'button', 1402: 'button', 1403: 'label', 1404: 'label', 1406: 'radiobutton',
                1407: 'radiobutton', 1000: 'list', 1200: 'list', 1500: 'button', 1501: 'button', 1098: 'scrollbar'},
     'getPasskey': {1700: 'label', 1701: 'label', 1702: 'label', 1703: 'label', 1704: 'progress'}}
-WINDOW_ID = {'mainWindow': ('3033', '1000'), 'wizard': ('5535', '1500'), 'getPasskey': ('5533', '2000')}
+WINDOW_ID = {'mainWindow': ('3033', '1000'), 'wizard': ('5535', '1201'), 'getPasskey': ('5533', '2000')}
 CLASS = {'mainWindow': 'mainWindow', 'wizard': 'wizard', 'pinkeyWindow': 'getPasskey'}
 windows, controls = {}, {}
 for name in CONTROLS:
@@ -128,14 +132,49 @@ for bar, kind in ((1097, 1100), (1098, 1200), (1099, 1300)):
     check([f'SetFocus({kind})', f'PageDown({bar})'] in clicks and [f'SetFocus({kind})', f'PageUp({bar})'] in clicks,
           f'and its two arrows for the mouse, which turn its page')
 check(controls['wizard'][1200][0].findtext('pagecontrol') == '1098', 'the networks of the wizard have their bar')
+check(controls['wizard'][1201][0].findtext('pagecontrol') == '1097', 'and so have its languages')
 
 # the wizard: its real class, with controls that keep what they are told
 state = {}
+languages = controls['wizard'][1201][0]
+ROWS = int(languages.findtext('height')) // int(languages.find('itemlayout').get('height'))
+
+
+class Row:
+    def __init__(self, label):
+        self.label, self.properties = label, {}
+
+    def setProperty(self, name, value):
+        self.properties[name] = value
+
+    def getProperty(self, name):
+        return self.properties.get(name, '')
 
 
 class Control:
     def __init__(self, number):
         self.number, self.label, self.visible, self.ways, self.text = number, '', True, {}, ''
+        self.rows, self.first, self.at = [], 0, 0
+
+    # a list, which shows ROWS of its rows, and moves as Kodi's does to show the one that is selected
+    def reset(self):
+        self.rows, self.first, self.at = [], 0, 0
+
+    def addItem(self, row):
+        self.rows.append(row)
+
+    def size(self):
+        return len(self.rows)
+
+    def getListItem(self, n):
+        return self.rows[n]
+
+    def selectItem(self, n):
+        self.at = n
+        self.first = min(n, self.first) if n < self.first else max(self.first, n - ROWS + 1)
+
+    def getSelectedItem(self):
+        return self.rows[self.at]
 
     def setLabel(self, text, *a, **k):
         self.label = text
@@ -194,14 +233,16 @@ class Window:
 
 settings = {}
 quiet = types.SimpleNamespace(log=lambda *a, **k: None, DEBUG=0, INFO=1, ERROR=2, log_function=lambda *a, **k: (lambda f: f))
-kodi = types.SimpleNamespace(getLanguage=lambda: 'English', executebuiltin=lambda *a: None, getCondVisibility=lambda c: True)
+kodi = types.SimpleNamespace(executeJSONRPC=lambda q: json.dumps({'result': {'value': state['kodi']}} if json.loads(q)['params'] ==
+                                                                 {'setting': 'locale.language'} else {}), executebuiltin=lambda *a: None, getCondVisibility=lambda c: True)
 oe = types.SimpleNamespace(XBMC_USER_HOME='/none', ARCHITECTURE='', DISTRIBUTION='', VERSION='', BUILD='', BOOT_STATUS='', dictModules={},
                            read_setting=lambda m, s, default=None: settings.get((m, s), default),
                            write_setting=lambda m, s, v, main_node='settings': settings.__setitem__((m, s), v),
                            remove_node=lambda m: [settings.pop(k) for k in list(settings) if k[0] == m],
                            xbmcm=types.SimpleNamespace(waitForAbort=lambda s: False),
                            _=lambda n: {32300: 'Welcome to LibreELEC', 32310: 'Language:'}.get(n, f'#{n}'))
-env = {'xbmcgui': types.SimpleNamespace(WindowXMLDialog=Window), 'xbmc': kodi, 'oe': oe, 'log': quiet, 'xbmcDialog': None, 'lang_new': '',
+state['kodi'] = 'resource.language.en_gb'
+env = {'xbmcgui': types.SimpleNamespace(WindowXMLDialog=Window, ListItem=Row), 'xbmc': kodi, 'json': json, 'oe': oe, 'log': quiet, 'xbmcDialog': None, 'lang_new': '',
        'strModule': '', 'prevModule': '', 'defaults': types.SimpleNamespace(wizard={'order': ['connman', 'system', 'netaccess', 'services']})}
 exec(compile(ast.Module([n for n in source.body if getattr(n, 'name', '') in ('wizard', 'in_colours') or
                          isinstance(n, ast.Assign) and n.targets[0].id == 'COLOURS'], []), 'oeWindows.py', 'exec'), env)
@@ -250,7 +291,7 @@ def shown():
     have = lambda n: n in w.kept and w.kept[n].label != ''
     there = {n for n in (1401, 1402, 1406, 1407) if n in w.kept and w.kept[n].visible}
     there |= {n for n in (1500, 1501) if have(n) and w.kept[n].visible}
-    return there | ({1200} if have(1391) else set())
+    return there | ({1200} if have(1391) else set()) | ({1201} if not have(1392) else set())
 
 
 def page(what, want):
@@ -263,14 +304,59 @@ def page(what, want):
 
 
 w.onInit()
-check(w.kept[32300].label == 'Welcome to LibreELEC Hades', f'the wizard has the name of this system whole ({w.kept[32300].label})')
+check(w.kept[1399].text == 'Welcome to LibreELEC Hades' and w.kept[32300].label == '',
+      f'the wizard has the name of this system whole, once ({w.kept[1399].text}, {w.kept[32300].label})')
+
+# its languages: all those of the add-on that the image can write, each one marked when it is the one there is
+folders = {d[len('resource.language.'):] for d in os.listdir(os.path.join(ADDON, 'resources', 'language'))}
+UNWRITTEN = {'am_et', 'hi_in', 'ml_in', 'my_mm', 'si_lk', 'ta_in', 'te_in', 'th_th'}
+AGAIN = {'en_au', 'en_nz', 'en_us', 'prs'}  # (English, and Dari, which is fa_af)
+offered = dict(w.LANGUAGES)
+check(set(offered) == folders - UNWRITTEN - AGAIN and UNWRITTEN | AGAIN <= folders and len(w.LANGUAGES) == len(offered) == len(set(offered.values())),
+      f'the {len(offered)} languages that can be chosen are the ones there are {sorted(set(offered) ^ (folders - UNWRITTEN - AGAIN))}')
+plain = lambda name: ''.join(c for c in unicodedata.normalize('NFD', name) if not unicodedata.combining(c)).casefold().replace('ø', 'o').replace('\u02bb', '')
+check([plain(n) for n in offered.values()] == sorted(plain(n) for n in offered.values()), 'by their names, in their order')
+
+
+def marked():
+    return [r.getProperty('code') for r in w.kept[1201].rows if r.getProperty('chosen') == '1']
+
+
+rows = w.kept[1201]
+at = list(offered).index('en_gb')
+check([(r.getProperty('code'), r.label) for r in rows.rows] == list(offered.items()), 'the page has them')
+check(marked() == ['en_gb'] and rows.at == at and rows.first < at < rows.first + ROWS - 1 and state['focus'] == 1201,
+      f'on the one there is, marked and with others before and after it in sight ({marked()}, {rows.at}, {rows.first})')
+said = dict(state)
+page('the languages', {1201, 1500})
+rows.at = list(offered).index('es_ar')
+w.kept[1399].text = w.kept[1400].text = ''
+w.onClick(1201)
+check(settings.get(('system', 'language')) == env['lang_new'] == 'resource.language.es_ar' and marked() == ['es_ar'] and state['focus'] == 1500
+      and w.kept[1399].text == 'Welcome to LibreELEC Hades' and w.kept[1400].text == '#34950' and w.wizards == [],
+      f'choosing another keeps it, marks it, says the page again and leads to Next {settings}, {marked()}')
+w.onInit()
+check(marked() == ['es_ar'] and rows.at == list(offered).index('es_ar') and state['focus'] == 1201, 'the page opened again is on the one that was chosen')
+rows.at = at
+w.onClick(1201)
+check(settings.get(('system', 'language')) == '' and env['lang_new'] == 'resource.language.en_gb' and marked() == ['en_gb'], 'English again: none is kept')
+env['lang_new'] = ''
+settings.clear()
+for kodi_has, on, mark in (('resource.language.de_de', 'de_de', ['de_de']), ('resource.language.en_us', 'en_gb', []), ('', 'en_gb', [])):
+    state['kodi'] = kodi_has
+    w.onInit()
+    check(rows.at == list(offered).index(on) and marked() == mark, f'with Kodi in "{kodi_has}" it is on {on} ({marked()})')
+state['kodi'] = 'resource.language.en_gb'
+w.onInit()
 line = ['Language'] + [f'#{STEPS.get(m)}' for m in ('connman', 'system', 'netaccess', 'services', 'display', 'about')]
-tour = (('the language', {1401, 1500}), ('the networks', {1200, 1500, 1501}), ('two choices', {1401, 1402, 1500, 1501}),
+tour = (('the language', {1201, 1500}), ('the networks', {1200, 1500, 1501}), ('two choices', {1401, 1402, 1500, 1501}),
         ('two switches', {1406, 1407, 1500, 1501}), ('one switch', {1406, 1500, 1501}), ('one choice', {1401, 1500, 1501}),
         ('the end', {1500, 1501}))
 for n, (what, want) in enumerate(tour):
     if n:
-        w.onClick(1500)
+        # (the language there is leads on, as Next)
+        w.onClick(1500 if n > 1 else 1201)
+        check(w.kept[32300].label == 'Welcome to LibreELEC Hades', f'the wizard, {what}: where one is, at the top')
         check('[COLOR FFF7F6F2]root[/COLOR]' in w.kept[1400].text or n == 1, f'the wizard, {what}: a word to type is white in any skin')
     page(what, want)
     steps = w.properties.get('steps', '')
@@ -281,6 +367,7 @@ check(LIT.findall(w.properties['steps']) == [line[-2]] and LIT.sub(r'\1', w.prop
 page('back from the end', {1401, 1500, 1501})
 oe.BOOT_STATUS = 'SAFE'
 w.onInit()
+check(1201 not in shown() and state['focus'] == 1500, 'the wizard after Kodi failed: no languages, but Next')
 check(w.properties['steps'] == '' and w.kept[1399].text == '[COLOR FFFF8A7A]#32393[/COLOR]', 'the wizard after Kodi failed: said at the top, without steps')
 have = {f[:-3] for f in os.listdir(os.path.join(LIB, 'modules')) if f.endswith('.py') and 'def do_wizard(' in read(LIB, 'modules', f)}
 check(set(STEPS) == have, f'every page of the wizard has its name in that line {sorted(set(STEPS) ^ have)}')
@@ -348,7 +435,7 @@ for name, root in windows.items():
     unsure = [t.text for t in root.iter('texture') if t.text and '$INFO[' in t.text and not t.get('fallback')]
     check(not unsure, f'{name}: one that depends on what is connected has another in its place {unsure}')
     check(full == 1, f'{name}: one picture as large as the screen ({full})')
-for f in ('switch-on', 'switch-on-focus', 'switch-off', 'switch-off-focus', 'lock', 'back'):
+for f in ('switch-on', 'switch-on-focus', 'switch-off', 'switch-off-focus', 'lock', 'back', 'selected'):
     check(filecmp.cmp(os.path.join(RECIPE, 'brand', 'media', f + '.png'), os.path.join(SKIN, 'media', 'hades', f + '.png'), shallow=False),
           f'{f}.png is that of the Hades skin')
 recipe = re.search(r'for f in (arrowdown\.png[^;]*); do', read(RECIPE, 'package.mk'))
@@ -385,6 +472,44 @@ check("in_colours(oe._(setting['InfoText']))" in main, 'also in the explanation 
 english = set(re.findall(r'msgctxt "#(\d+)"', read(ADDON, 'resources', 'language', 'resource.language.en_gb', 'strings.po')))
 want = set(re.findall(r'\$ADDON\[service\.libreelec\.settings (\d+)\]', ''.join(ET.tostring(r, encoding='unicode') for r in windows.values())))
 check(len(want) > 8 and not want - english, f'the {len(want)} texts of the windows are in the catalogue {sorted(want - english)}')
+
+# ... and what is said before Kodi has the language chosen (oe.py): every text of the first start, whole
+program = ast.parse(read(LIB, 'oe.py'))
+taken = [n for n in program.body if getattr(n, 'name', '') in ('_', 'chosen_text') or isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'chosen_texts']
+opened = []
+
+
+def reading(path, **k):
+    opened.append(path)
+    return open(path, **k)
+
+
+def catalogue(lang):
+    blocks = [b for b in read(ADDON, 'resources', 'language', f'resource.language.{lang}', 'strings.po').split('\n\n') if b.startswith('msgctxt "#')]
+    whole = lambda text: re.sub(r'\\(.)', lambda m: '\n' if m[1] == 'n' else m[1], text)
+    # (a long one may go on in the lines that follow)
+    line = lambda b, what: ''.join(s.strip()[1:-1] for s in re.split(r'^msg\w+ ', b[b.index('\n' + what + ' ') + 1:], flags=re.M)[1].splitlines() if s.strip()[:1] == '"')
+    return {int(re.search(r'msgctxt "#(\d+)"', b)[1]): (whole(line(b, 'msgid')), whole(line(b, 'msgstr'))) for b in blocks}
+
+
+base = {n: a for n, (a, b) in catalogue('en_gb').items()}
+kept = {}
+told = {'os': os, 're': re, 'open': reading, '__cwd__': ADDON, 'read_setting': lambda m, s: kept.get(s), 'with_own_name': lambda n, text: text,
+        '__addon__': types.SimpleNamespace(getLocalizedString=lambda n: base[n])}
+exec(compile(ast.Module(taken, []), 'oe.py', 'exec'), told)
+STEP_TEXTS = [32300, 32303, 32307, 32310, 34950, *STEPS.values()]
+wrong, english = [], 0
+for lang in offered:
+    kept['language'] = '' if lang == 'en_gb' else f'resource.language.{lang}'
+    own = {} if lang == 'en_gb' else catalogue(lang)
+    for n in base:
+        want = own.get(n, ('', ''))[1] or base[n]
+        english += n in STEP_TEXTS and want == base[n] and lang != 'en_gb'
+        wrong += [] if told['_'](n) == want != '' else [(lang, n)]
+check(not wrong and english, f'the {len(base)} texts of the {len(offered)} languages come whole, and in English the ones that they do not have {wrong[:4]}')
+check(len(opened) == len(offered) - 1, f'and each catalogue is read once ({len(opened)})')
+kept['wizard_completed'] = 'True'
+check(told['_'](32310) == base[32310], 'with the first start done, it is Kodi that says them')
 
 print('ALL PASSED' if not fails else f'FAILED ({fails})')
 sys.exit(1 if fails else 0)

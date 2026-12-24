@@ -9,6 +9,7 @@
 # usage: first_setup_test.py <the add-on: its folder with resources/> <work folder>
 import ast
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -58,7 +59,7 @@ LOG = []
 module('log', INFO=1, ERROR=3, WARNING=2, DEBUG=0, log=lambda text, level=0: LOG.append(str(text)),
        log_function=lambda *a: (lambda f: f))
 module('xbmcgui', DialogProgress=Dialog, WindowXMLDialog=object, Dialog=lambda: None, ListItem=None)
-xbmc = module('xbmc', getCondVisibility=lambda c: state.get('has_language', False), getLanguage=lambda: 'English',
+xbmc = module('xbmc', getCondVisibility=lambda c: state.get('has_language', False), executeJSONRPC=lambda q: '{"result": {"value": "resource.language.en_gb"}}',
               executebuiltin=lambda c: calls.append(('builtin', c)))
 
 
@@ -251,7 +252,7 @@ class Base:
 
 
 env = window.__dict__
-env.update({'xbmcgui': types.SimpleNamespace(WindowXMLDialog=Base), 'xbmc': xbmc, 'oe': oe, 'log': sys.modules['log'], 'defaults': defaults,
+env.update({'xbmcgui': types.SimpleNamespace(WindowXMLDialog=Base, ListItem=lambda label: Control(0)), 'xbmc': xbmc, 'json': json, 'oe': oe, 'log': sys.modules['log'], 'defaults': defaults,
             'xbmcDialog': None, 'lang_new': '', 'strModule': '', 'prevModule': ''})
 # (and the colours of its texts)
 exec(compile(ast.Module([n for n in tree.body if getattr(n, 'name', '') in ('wizard', 'in_colours') or
@@ -495,7 +496,7 @@ fresh()
 w = wizard(None)
 w.onClick(1500)
 back(w)
-check(state['text'] == '#32302' and through(w) == ['connman', 'connman', 'system', 'netaccess', 'services', 'about'],
+check(state['text'] == '#34950' and through(w) == ['connman', 'connman', 'system', 'netaccess', 'services', 'about'],
       '6: Back on the first page after the welcome comes back to it')
 fresh(slot('language=es_es', 'timezone=Europe/Madrid', 'name=salon'))
 s = hs.Setup(FILE)
@@ -504,7 +505,7 @@ s.skip.add('connman')
 w = wizard(s)
 check([c for c in calls if c[0] == 'page'] == [('page', 'netaccess')], '6: with the first pages answered, it opens on the first question')
 back(w)
-check(state['text'] == '#32302' and [c for c in calls if c[0] == 'page'] == [('page', 'netaccess')], '6: Back comes to the welcome, which stays')
+check(state['text'] == '#34950' and [c for c in calls if c[0] == 'page'] == [('page', 'netaccess')], '6: Back comes to the welcome, which stays')
 w.onClick(1500)
 w.onClick(1500)
 w.onClick(1501)

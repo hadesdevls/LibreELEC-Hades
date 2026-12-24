@@ -138,10 +138,12 @@
 #   settingshelp (3.0) the explanation under the list of the settings of LibreELEC is that of the row that is chosen,
 #                whatever moved the list, and no key stops on a heading (settings_help_test.py); and the same without 9969
 #   settingswindows (3.0) the windows of the LibreELEC settings add-on in the drawing of Hades (LibreELEC-settings-9973 to
-#                9976, settings_windows_test.py): every control that the program asks for is there, the arrows reach and leave
+#                9978, settings_windows_test.py): every control that the program asks for is there, the arrows reach and leave
 #                all that can be chosen (the pages of the first start with their real class), the letters, shapes and pictures
 #                are there in any skin, no colour goes by its name or is the old blue, and the line of the steps has every
-#                page. Without 9973, and with 22 copies that do it wrong, it must fail
+#                page; the first page has every language that the add-on has and the image can write, and its texts come whole,
+#                in English the ones that a language does not have. Without 9973, and with 32 copies that do it wrong, it must
+#                fail
 #   wakeonlan    (3.0) turning the computer on over the network: wake-on-lan of packages/network/ethtool/scripts, which
 #                the rule of udev runs for each wired adapter, with the busybox of the image and a stand-in for ethtool:
 #                on for every one without a choice, as the rule had it before, and off only for the adapter of the
@@ -1433,7 +1435,7 @@ stage_settingswindows() {
 explanation-renumbered~$X-mainWindow.xml~type="textbox" id="1400"~type="textbox" id="1410"
 title-of-another-kind~$X-wizard.xml~<control type="textbox" id="1399">~<control type="label" id="1399">
 code-without-its-bar~$X-getPasskey.xml~type="progress" id="1704"~type="progress" id="1705"
-focus-on-nothing~$X-wizard.xml~<defaultcontrol always="true">1500<~<defaultcontrol always="true">1400<
+focus-on-nothing~$X-wizard.xml~<defaultcontrol always="true">1201<~<defaultcontrol always="true">1400<
 page-sent-to-the-list~$X-mainWindow.xml~<onclick>PageDown(1097)</onclick>~<onclick>PageDown(1100)</onclick>
 networks-without-bar~$X-mainWindow.xml~<pagecontrol>1098</pagecontrol>~<pagecontrol>-</pagecontrol>
 previous-out-of-reach~resources/lib/oeWindows.py~# Hades: left of Next is Previous, which no key reached on a page with two choices~self.buttons[2] = self.buttons[4]
@@ -1451,6 +1453,16 @@ blue-again~$X-getPasskey.xml~colordiffuse="FFFFDEB3"~colordiffuse="FF12B2E7"
 colour-by-its-name~resources/lib/oeWindows.py~'blue': 'FFF7F6F2'~'blue': 'white'
 blue-of-the-texts-forgotten~resources/lib/oeWindows.py~'blue': 'FFF7F6F2', ~
 explanation-as-it-comes~resources/lib/oeWindows.py~in_colours(oe._(setting['InfoText']))~oe._(setting['InfoText'])
+language-left-out~resources/lib/oeWindows.py~('gl_es', 'Galego'), ~
+language-in-boxes~resources/lib/oeWindows.py~('tr_tr', 'Türkçe')~('th_th', 'ไทย'), ('tr_tr', 'Türkçe')
+none-marked~resources/lib/oeWindows.py~'1' if code == now else ''~''
+mark-of-the-one-before~resources/lib/oeWindows.py~'1' if item.getProperty('code') == code else ''~item.getProperty('chosen')
+language-at-the-edge~resources/lib/oeWindows.py~rows.selectItem(min(at + 2, len(codes) - 1))~pass
+the-same-again~resources/lib/oeWindows.py~if code == self.language():~if False:
+page-without-its-words~resources/lib/oeWindows.py~self.set_wizard_text(oe._(34950))~pass
+languages-after-a-failure~resources/lib/oeWindows.py~if oe.BOOT_STATUS == "SAFE":~if oe.BOOT_STATUS == "SAVE":
+empty-as-it-is~resources/lib/oe.py~codeNew or __addon__.getLocalizedString(code))~codeNew)
+quotation-marks-lost~resources/lib/oe.py~texts[int(ident)] = re.sub(~text = text.replace('"', ''); texts[int(ident)] = re.sub(
 text-of-no-catalogue~$X-mainWindow.xml~\$ADDON[service.libreelec.settings 32100]~\$ADDON[service.libreelec.settings 39999]
 EOF
   rg_rm "$T"
