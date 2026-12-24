@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:07:38 +0000
+Subject: [PATCH] [Hades][Storage] Unmount a removable drive away from the
+ interface
+
+Remove safely unmounted the drive on the thread of the interface, which
+stood still until what had been copied to it was written: minutes, on a
+slow USB drive. The drive then stayed in the list that was open.
+
+Unmount it on another thread, under the busy dialog, and list the
+sources again once it is out.
+---
+ xbmc/storage/MediaManager.cpp | 22 +++++++++++++++++++---
+ xbmc/storage/MediaManager.h   |  8 ++++++--
+ 2 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/storage/MediaManager.cpp b/xbmc/storage/MediaManager.cpp
+index edb0f0e43bf1898eacc38be06aa5dbed21923545..a734b7298d82a2a71503c026759de7f10ed94a3f 100644
+--- a/xbmc/storage/MediaManager.cpp
++++ b/xbmc/storage/MediaManager.cpp
+@@ -19,6 +19,7 @@
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "dialogs/GUIDialogPlayEject.h"
+ #ifdef HAVE_LIBBLURAY
+@@ -62,9 +63,11 @@
+ #endif
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cctype>
+ #include <chrono>
+ #include <filesystem>
++#include <memory>
+ #include <string>
+ #include <system_error>
+ #include <thread>
+@@ -1355,6 +1358,7 @@ void CMediaManager::DiscArrived()
+       },
+       CJob::PRIORITY_HIGH);
+ }
++#endif
+ 
+ void CMediaManager::SendSourcesUpdate()
+ {
+@@ -1362,7 +1366,6 @@ void CMediaManager::SendSourcesUpdate()
+   if (CGUIComponent* gui = CServiceBroker::GetGUI())
+     gui->GetWindowManager().SendThreadMessage(msg);
+ }
+-#endif
+ 
+ void CMediaManager::ResetBlurayPlaylistStatus()
+ {
+@@ -1416,16 +1419,29 @@ void CMediaManager::SetHasOpticalDrive(bool bstatus)
+ 
+ bool CMediaManager::Eject(const std::string& mountpath)
+ {
+-  std::unique_lock lock(m_CritSecStorageProvider);
+ #ifdef HAS_OPTICAL_DRIVE
+   ResetBlurayPlaylistStatus();
+ #endif
+-  const bool ejected{m_platformStorage->Eject(mountpath)};
++  // Unmounting ends once all that was copied to the drive is written, which can take minutes. The
++  // interface goes on meanwhile, under the busy dialog.
++  constexpr unsigned int BUSY_DELAY{200};
++  const auto result{std::make_shared<std::atomic<bool>>(false)};
++  CGUIDialogBusy::WaitDetached(
++      [this, mountpath, result](const std::atomic<bool>&)
++      {
++        std::unique_lock lock(m_CritSecStorageProvider);
++        *result = m_platformStorage && m_platformStorage->Eject(mountpath);
++      },
++      BUSY_DELAY, false);
++  const bool ejected{*result};
+ #ifdef HAS_OPTICAL_DRIVE
+   if (ejected)
+     BumpDiscGeneration(mountpath);
+ #endif
+   ResetDriveCaches(mountpath);
++
++  if (ejected)
++    SendSourcesUpdate();
+   return ejected;
+ }
+ 
+diff --git a/xbmc/storage/MediaManager.h b/xbmc/storage/MediaManager.h
+index cabf3b33c9a578cdaed1da57b2695aeb8b2dd380..cd471b871c5dcd8f3cf3d7968768ff807e685425 100644
+--- a/xbmc/storage/MediaManager.h
++++ b/xbmc/storage/MediaManager.h
+@@ -176,6 +176,9 @@ public:
+   std::string GetDiscPath();
+   void SetHasOpticalDrive(bool bstatus);
+ 
++  /*! \brief Unmount a drive so that it can be unplugged
++   * Waits for what is still to be written to it, with the busy dialog. For the application thread.
++   */
+   bool Eject(const std::string& mountpath);
+   /*! \brief Eject or close the tray of an optical drive
+    * \param bEject True to eject the tray, false to close it
+@@ -295,6 +298,9 @@ private:
+ #endif
+ #endif
+ 
++  /*! \brief Have the windows that show sources list them again */
++  static void SendSourcesUpdate();
++
+   /*! \brief Drop the sources of a disc, leaving what is cached about it alone
+    * \param share The source, as AddAutoSource() was given it
+    */
+@@ -362,8 +368,6 @@ private:
+    * \param generation m_playlistStatusGeneration when it was asked for
+    */
+   void FillBlurayPlaylistStatus(const std::string& devicePath, uint64_t generation);
+-  /*! \brief Have the windows that show sources list them again */
+-  static void SendSourcesUpdate();
+   uint64_t m_discChanges{0}; //!< guarded by m_discInfoSection, as the next three
+   bool m_playlistStatusFilling{false};
+   uint64_t m_playlistStatusGeneration{0};
