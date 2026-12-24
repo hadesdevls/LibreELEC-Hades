@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:46:16 +0000
+Subject: [PATCH] [Hades][ActiveAE] Do not repeat the silence of a long
+ correction
+
+Sound ahead of the video is put back with silence, a packet or a buffer at
+a time, and what is left of the error is counted down. When that takes
+longer than the 100 ms of an average, the average replaces the count. Its
+readings were taken before part of the silence went out, so it had about
+half of that silence in it once more, and that much went out again:
+E-AC-3 500 ms ahead got 548 ms of pauses, DTS 559 ms, TrueHD 1500 ms ahead
+1540 ms. PCM 500 ms ahead ended 50 ms behind, and PCM 1.5 s behind lost
+more than it was late by and got 290 ms of silence back while it played.
+
+Move the readings already summed by each piece of silence, and by the
+frames of PCM left out, as is done for the packets of passthrough left
+out. The silence is now as long as the error: 500 and 1500 ms.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp   | 10 ++++++++--
+ .../AudioEngine/Engines/ActiveAE/ActiveAEStream.h      |  6 +++---
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index a82347a4efdc504469eaff5711be673651ac603e..3b899bb4673ad16a92a1b84a1498c5520c2b2eff 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -5167,6 +5167,11 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+             ret->pkt->pause_burst_ms = stream->m_format.m_streamInfo.GetDuration();
+ 
+           stream->m_syncError.Correction(-ret->pkt->pause_burst_ms * scale);
++          // Hades: the readings summed so far for the next average, taken before this silence went
++          // out, are moved by it. That average comes 100 ms into the correction: it stood for what
++          // was left of it, had half of the silence that had gone out by then in it, and that much
++          // went out again (E-AC-3 500 ms ahead: 548 ms of pauses).
++          stream->m_syncError.MoveReadings(-ret->pkt->pause_burst_ms * scale);
+           error -= ret->pkt->pause_burst_ms * scale;
+           stream->m_rawPauseMs += ret->pkt->pause_burst_ms; // (Hades)
+         }
+@@ -5175,6 +5180,7 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+           // (Hades: in whole ms, as ever, so that nothing changes at normal speed)
+           const double delayed = framesToDelay * 1000 / ret->pkt->config.sample_rate * speed;
+           stream->m_syncError.Correction(-delayed);
++          stream->m_syncError.MoveReadings(-delayed); // (Hades: as above)
+           error -= delayed;
+           for(int i=0; i<ret->pkt->planes; i++)
+           {
+@@ -5236,8 +5242,7 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+           stream->m_syncError.Correction(stream->m_format.m_streamInfo.GetDuration() * scale);
+           // Hades: the readings summed so far for the next average were taken before the packet was
+           // left out, which moves the error by exactly its frame: they are moved too, or a run of
+-          // packets left out at once brings the error from before them back and goes past it. (A
+-          // pause moves it by what the packer makes of it, which the readings after it measure.)
++          // packets left out at once brings the error from before them back and goes past it.
+           stream->m_syncError.MoveReadings(stream->m_format.m_streamInfo.GetDuration() * scale);
+           error += stream->m_format.m_streamInfo.GetDuration() * scale;
+           buf->pkt->nb_samples = 0;
+@@ -5250,6 +5255,7 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+         const double skipped =
+             framesToSkip * 1000.0 / buf->pkt->config.sample_rate * buf->mediaSpeed;
+         stream->m_syncError.Correction(skipped);
++        stream->m_syncError.MoveReadings(skipped); // (Hades: as with packets left out)
+         error += skipped;
+       }
+     }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 5a01853a5618136f899448f669929b7f24a80587..942c941da96cad3faf70ecbd3d68eac4f3fbc1e8 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -135,9 +135,9 @@ public:
+     m_lastError += correction;
+   }
+ 
+-  //! Hades: a passthrough packet left out for the sync moves the error by exactly its frame: the
+-  //! readings summed so far for the next average, each taken before it, are moved as much
+-  //! (CActiveAE::SyncStream())
++  //! Hades: a packet or frames left out for the sync, or silence put before them, move the error by
++  //! exactly their length: the readings summed so far for the next average, each taken before it,
++  //! are moved as much (CActiveAE::SyncStream())
+   void MoveReadings(double correction)
+   {
+     m_buffer += correction * m_count;
