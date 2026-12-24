@@ -147,6 +147,14 @@ The rows with a technical term (FEL, L1, L5, dialogue level, FRL and others) exp
 
 **Where.** *Settings > System > Dolby Vision > Dolby Vision at 1080p*, Expert, off by default. When you turn it on, a test pattern plays for a few seconds and Hades asks whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and the setting stays off. Your Yes is kept for that display. Since 3.0; not tried on hardware yet.
 
+### Dolby Vision on a display that Hades does not know yet
+
+**What it does.** Some displays say that they have Dolby Vision in a form that Hades does not know yet, and Dolby Vision films play as HDR10 on them. This tries the standard form of Dolby Vision on yours, and keeps it if you see it.
+
+**You would want it** if your display has Dolby Vision and Hades shows this setting: it appears only for such a display.
+
+**Where.** *Settings > System > Dolby Vision > Try Dolby Vision on this display*, off by default. When you turn it on, a test pattern plays for a few seconds and Hades asks whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and the setting stays off. Your Yes is kept for that display. After it, Hades offers to save a short report, so that a later version can know displays like yours by itself: you see it first, it says nothing about you, and nothing is sent. Since 3.0; not tried on hardware yet.
+
 ### HDR10+ through an adapter on Intel graphics
 
 **What it does.** Sends HDR10+ to a TV that is connected to Intel graphics through a DisplayPort adapter, a USB-C hub or the HDMI port of a mini PC that makes it from DisplayPort. Without it, HDR10+ videos play as HDR10 there.
