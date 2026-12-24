@@ -10,6 +10,10 @@
 // that lost the setup. A display that shows the picture (clock and three channels locked), one whose flags could
 // not be read, a link that the driver says is not scrambled, and an FRL link are as before.
 //
+// While native Dolby Vision is on: a display that says twice that it does not read the link has native output left
+// and entered again (ReadConfirmed(), Verdict::RELINK_NATIVE, CNativeRelink); a video paused at 2160p60 while the TV
+// was turned off and on had no picture until its end. Any other answer changes nothing.
+//
 // g++ -std=c++20 -Wall -Wextra -fsanitize=address,undefined -I<kodi>/xbmc/windowing/gbm relink_test.cpp
 #include "HotplugRelink.h"
 
@@ -17,6 +21,7 @@
 #include <cstdio>
 #include <optional>
 #include <string>
+#include <vector>
 
 using namespace HOTPLUG_RELINK;
 
@@ -126,7 +131,89 @@ int main()
   {
     Facts f = Back(Sink::NOT_LOCKED);
     f.nativeDV = true;
-    Check(Decide(f) == Verdict::NATIVE_DV, "native Dolby Vision on: its end sets the link up, as before");
+    Check(Decide(f) == Verdict::NATIVE_DV, "native Dolby Vision on, one read without lock: nothing done");
+    Check(ScdcWanted(Decide(f)), "native Dolby Vision on: the SCDC is read");
+    f.lossConfirmed = true;
+    Check(Decide(f) == Verdict::RELINK_NATIVE, "native Dolby Vision on, two reads without lock: left and entered again");
+    f.sink = Sink::LOST;
+    Check(Decide(f) == Verdict::RELINK_NATIVE, "native Dolby Vision on, two reads without setup: the same");
+    f.sinceRelinkMs = 4000;
+    Check(Decide(f) == Verdict::ECHO, "native Dolby Vision on, within 10 s of the last time: the display's answer");
+    f.sinceRelinkMs = 20000;
+    Check(Decide(f) == Verdict::TOO_SOON, "native Dolby Vision on, within 30 s of the last time: not again");
+    f.sinceRelinkMs = -1;
+    f.link = Link::TMDS;
+    f.tmdsKHz = 297000;
+    Check(Decide(f) == Verdict::NOT_SCRAMBLED, "native Dolby Vision on at 2160p24 (297 MHz): nothing to set up");
+    f.link = Link::UNKNOWN;
+    Check(Decide(f) == Verdict::NOT_SCRAMBLED, "... nor where the driver does not say the link");
+    f = Back(Sink::KEPT);
+    f.nativeDV = true;
+    Check(Decide(f) == Verdict::SINK_KEPT, "native Dolby Vision on, the display kept the link: nothing done");
+    f.sink = Sink::UNKNOWN;
+    Check(Decide(f) == Verdict::NATIVE_DV, "native Dolby Vision on, the SCDC not read: nothing done");
+    f.setting = false;
+    f.sink = Sink::LOST;
+    f.lossConfirmed = true;
+    Check(Decide(f) == Verdict::SETTING_OFF, "native Dolby Vision on, video/hotplugrelink off: nothing done");
+  }
+  {
+    // read while native Dolby Vision was on, which ended before the answer
+    Facts f = Back(Sink::LOST);
+    f.readInNative = true;
+    f.lossConfirmed = true;
+    Check(Decide(f) == Verdict::NATIVE_ENDED, "native Dolby Vision ended during the read: its end set the link up");
+  }
+
+  // ---- ReadConfirmed(): one read of a display that keeps the link or does not say, two of one that lost it
+  {
+    const auto reads = [](std::vector<Sink> says, std::vector<int64_t>& waits, size_t& made)
+    {
+      made = 0;
+      return ReadConfirmed(
+          [&]
+          {
+            ScdcRead r;
+            r.sink = says.at(made++);
+            r.said = SinkName(r.sink);
+            return r;
+          },
+          [&](int64_t ms) { waits.push_back(ms); });
+    };
+    size_t made = 0;
+    for (const Sink one : {Sink::KEPT, Sink::UNKNOWN})
+    {
+      std::vector<int64_t> waits;
+      const ScdcRead r = reads({one}, waits, made);
+      Check(made == 1 && waits.empty() && r.sink == one && !r.confirmed, std::string(SinkName(one)) + ": one read");
+    }
+    for (const Sink first : {Sink::LOST, Sink::NOT_LOCKED})
+      for (const Sink second : {Sink::LOST, Sink::NOT_LOCKED, Sink::KEPT, Sink::UNKNOWN})
+      {
+        std::vector<int64_t> waits;
+        const ScdcRead r = reads({first, second}, waits, made);
+        Check(made == 2 && waits == std::vector<int64_t>{CONFIRM_MS} && r.sink == second &&
+                  r.confirmed == SinkLost(second) && r.said.find(SinkName(first)) == 0,
+              std::string(SinkName(first)) + " then " + SinkName(second) + ": the second read decides");
+      }
+  }
+
+  // ---- CNativeRelink: native output left and entered again
+  {
+    CNativeRelink r;
+    Check(!r.Leaves() && !r.Holds(0, true), "nothing left: frames of native output go out");
+    r.Tried(true, 1000);
+    Check(!r.Leaves() && r.Holds(1000, false) && r.Holds(1000 + REENTER_MS - 1, false),
+          "left: no frame of native output for REENTER_MS");
+    Check(!r.Holds(1000 + REENTER_MS, false), "... and then native output enters again");
+    Check(r.Holds(1000 + REENTER_MS + 5000, true), "... not before Kodi told that the display is back");
+    r.Ended();
+    Check(!r.Holds(1001, true), "native output began, or ended for another reason: the wait is over");
+    r.Tried(false, 1000);
+    Check(r.Leaves() && r.Holds(3600000, false), "the driver refused to give it back: asked again, no frame out");
+    r.Tried(true, 60000);
+    Check(!r.Leaves() && r.Holds(60000, false) && !r.Holds(60000 + REENTER_MS, false),
+          "... given back later: enters again REENTER_MS after that");
   }
   Check(SinkLost(Sink::LOST) && SinkLost(Sink::NOT_LOCKED) && !SinkLost(Sink::KEPT) && !SinkLost(Sink::UNKNOWN),
         "SinkLost(): LOST and NOT_LOCKED only");

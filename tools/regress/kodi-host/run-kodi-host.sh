@@ -52,7 +52,8 @@
 #             hot-plug event, the sound decided again and the outputs looked at again (hotplug_src.py, issue #43)
 #   output    the output of native Dolby Vision: frames ahead (DVAhead.h, with the 10 s windows of real logs, an
 #             input), dual-mode connectors, the frame tests, the wake, the pictures kept, the lag, the
-#             presentation fixes of 1.0 RC3, the link set up again after a hot-plug (HotplugRelink.h), and the
+#             presentation fixes of 1.0 RC3, the link set up again after a hot-plug (HotplugRelink.h; relink_src.py:
+#             native Dolby Vision left and entered again for it), and the
 #             change of mode from TMDS to HDMI FRL with the way back from its hang (FrlModeChange.h), and a link that
 #             the kernel marks Bad set up again by a commit of link-status Good alone, the output as it is
 #             (linkbad_test.cpp: drm/LinkStatus.h against a model of the kernel's atomic commit; linkbad_src.py: its
@@ -748,6 +749,7 @@ build() {
                          -isystem $gles -isystem $ff $S/output/sdrcontainer_gl_test.cpp \
                          /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       linkbad_src) cp $S/output/presfix/linkbad_src.py $D/t ;;
+      relink_src) cp $S/output/presfix/relink_src.py $D/t ;;
       hotplug_src) cp $S/modes/hotplug_src.py $D/t ;;
       artcnn_src) cp $S/upscalers/artcnn_src.py $D/t ;;
       upscaler_src) cp $S/upscalers/upscaler_src.py $D/t ;;
@@ -1525,7 +1527,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     udf-lifetime|udf-lifetime-tsan)
       TSAN_OPTIONS=halt_on_error=1 timeout 60 "$D/t" \
         "$K/xbmc/video/test/testdata/moviestack_blurayiso/Movie_(2001)/Movie_(2001)_part1.iso" ;;
@@ -1650,6 +1652,7 @@ pass_re() {
     drainprogress*) echo '^DRAIN-PROGRESS PASSED' ;;
     timeline) echo '^TIMELINE PASSED' ;;
     linkbad_src) echo '^LINKBAD-SRC PASSED$' ;;
+    relink_src) echo '^RELINK-SRC PASSED$' ;;
     hotplug_src) echo '^HOTPLUG-SRC PASSED$' ;;
     settings_resize*) echo '^[1-9][0-9]* checks, 0 failed' ;;
     resinplace) echo '^RES-IN-PLACE PASSED$' ;;
@@ -2418,14 +2421,14 @@ for line in open(sys.argv[1], encoding="utf-8"):
   done
   check dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
-    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
+    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test relink_src outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
     linkbad_test linkend_test linkbad_src \
     sdrcontainer_gl convstep_test
   must_fail dvframetest-old-rule 4
   must_fail presentlag-old-rule 5
   mutants dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
-    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
+    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test relink_src outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
     linkbad_test linkend_test linkbad_src \
     sdrcontainer_gl convstep_test hdr_frame hdr_tunnel dv_signal first_draw
   hdr_frame_inventory "$RG_W/mutants-dvahead.txt" hdr_frame || rg_fail "HDR frame test list"
