@@ -4286,7 +4286,8 @@ build() {
 eval "run_before_netprivacy() $(declare -f run | tail -n +2)"
 run() {
   case $1 in
-    netprivacy|logaddress) "$3/t" ;;
+    netprivacy) "$3/t" ;;
+    logaddress) "$3/t" "$2" "$H/../../../packages" ;;
     netprivacy_src|ptroom_src) $RG_PY "$3/t" "$2" ;;
     *) run_before_netprivacy "$@" ;;
   esac

@@ -2,17 +2,22 @@
  *  Copyright (C) 2026 LibreELEC Hades
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
-// logaddress_test.cpp <nothing>: what Kodi's log writes of an address (utils/LogAddress.h), wherever a line has it, and
+// logaddress_test.cpp <Kodi tree> <packages of LibreELEC>: what Kodi's log writes of an address (utils/LogAddress.h), wherever a line has it, and
 // CHttpSourceMemory::ShortForLog(). The server, the names of the files and of the arguments are written; a key isn't,
 // nor the value of an argument with the name of a secret, a user or a password. First the lines of the forms that
 // addresses have (temporary links, signed ones, add-ons, disc images, playlists), all with invented data; then keys
-// made at random in every place of an address where one can be; then names, that stay. One line per check,
+// made at random in every place of an address where one can be, the short ones too (3.0: five to twelve letters and
+// digits, in the path of a server that is not on the network of the house); then names, that stay: how many of the
+// folders of the two trees are taken for a short key is counted as well. One line per check,
 // "ok: <check>" or "FAIL: <check>: <why>", then "ALL PASSED: <n> of <n>" or "FAILED (<n>)".
 #include "filesystem/HttpSourceMemory.h"
 #include "utils/LogPrivacy.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <random>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -38,8 +43,10 @@ std::string Replace(std::string text, const std::string& what, const std::string
 }
 } // namespace
 
-int main()
+int main(int argc, char* argv[])
 {
+  if (argc != 3)
+    return 2;
   // ---- a line, and the one that is written
   const std::pair<const char*, std::pair<const char*, const char*>> lines[] = {
       {"a link of a file host",
@@ -167,8 +174,120 @@ int main()
     Check(std::string("no key in ") + place, seen <= 4, std::to_string(seen) + " of 400: " + one);
   }
 
-  // ---- what isn't a key stays
+  // ---- a short key, in the places of a link where one is, and among the names of folders: how many of a thousand are
+  // written, for what the short links and the hosts of files use
+  const auto written_whole = [&](const std::string& letters, int size, const std::string& place)
+  {
+    int whole = 0;
+    for (int i = 0; i < 10000; ++i)
+    {
+      const std::string key = make(letters, size);
+      const bool digitsOnly = key.find_first_not_of(digits) == std::string::npos;
+      whole += !digitsOnly && LP::TextForLog(Replace(place, "{}", key)).find("/" + key) != std::string::npos;
+    }
+    return whole / 10;
+  };
+  struct Short
+  {
+    const char* what;
+    const std::string letters;
+    int size, whereKeysAre, amongNames;
+  };
+  for (const auto& [what, letters, size, whereKeysAre, amongNames] :
+       {Short{"six letters and digits of a link", capitals + small + digits, 6, 30, 60},
+        Short{"seven letters and digits of a short link", capitals + small + digits, 7, 15, 25},
+        Short{"eight small letters and digits", small + digits, 8, 8, 20},
+        Short{"twelve small letters and digits", small + digits, 12, 2, 3},
+        Short{"ten letters", capitals + small, 10, 12, 18}, Short{"eight small letters", small, 8, 60, 110}})
+  {
+    for (const auto& [place, limit] : {std::pair{"https://h.example/{}", whereKeysAre},
+                                       std::pair{"https://h.example/d/{}/Film.mkv", whereKeysAre},
+                                       std::pair{"see 'https://h.example:8443/a/b/{}?c=d'", amongNames}})
+    {
+      const int whole = written_whole(letters, size, place);
+      Check(std::string(what) + " in " + place, whole <= limit,
+            std::to_string(whole) + " of 1000 written, more than " + std::to_string(limit));
+    }
+  }
+  Check("a short key in the short form of an address",
+        XFILE::CHttpSourceMemory::ShortForLog("https://h.example/aB3dX9k") == "https://h.example/***" &&
+            XFILE::CHttpSourceMemory::ShortForLog("https://h.example/d/k7qzt2pw") == "https://h.example/.../***",
+        XFILE::CHttpSourceMemory::ShortForLog("https://h.example/d/k7qzt2pw"));
+
+  // the network of the house: names of folders, as before
+  for (const char* server : {"192.168.1.5", "10.0.0.2:8080", "172.16.0.1", "172.31.9.9", "127.0.0.1:9090", "nas",
+                             "nas:5000", "media.lan", "tv.local", "[fe80::1]:8080", "[fd12::5]", "localhost"})
+  {
+    const std::string line = std::string("http://") + server + "/d/bzip2";
+    Check(std::string("the folders of ") + server, LP::TextForLog(line) == line, LP::TextForLog(line));
+  }
+  for (const char* server : {"172.15.0.1", "172.32.0.1", "193.168.1.5", "11.0.0.2", "a.example.lan.example",
+                             "[2001:db8::1]:8080"})
+  {
+    const std::string line = LP::TextForLog(std::string("http://") + server + "/d/bzip2");
+    Check(std::string("a link of ") + server, line == std::string("http://") + server + "/d/***", line);
+  }
+  Check("the pages of an add-on",
+        LP::TextForLog("plugin://plugin.video.any/bzip2") == "plugin://plugin.video.any/bzip2",
+        LP::TextForLog("plugin://plugin.video.any/bzip2"));
+
+  // ---- what isn't a key stays: what the addresses of services are made of, by itself and among others
   std::string changed;
+  for (const char* name :
+       {"search", "movie", "tvshows", "playlists", "manifest", "stream", "status", "health", "webdav", "jsonrpc",
+        "login", "device", "catalog", "library", "artwork", "thumbnails", "backdrops", "subtitles", "configure",
+        "settings", "resolve", "playback", "unrestrict", "instantAvailability", "transcode", "videoplayback", "master",
+        "sessions", "progressive", "downloads", "torrents", "magnets", "usenet", "trending", "popular", "collection",
+        "watchlist", "ratings", "seasons", "episodes", "albums", "gallery", "channels", "guide", "timeshift", "catchup",
+        "recordings", "dashboard", "xmltv", "releases", "repository", "addons", "matrix", "nexus", "omega", "piers",
+        "libreelec", "github", "hadesdevls", "LibreELEC-Hades", "Generic", "getPlaybackInfo", "netflix",
+        "fanart", "opensubtitles", "youtube", "images", "posters", "English", "Peliculas", "Deutsch", "Serien",
+        "remux", "BluRay", "webdl", "dolbyvision", "atmos", "truehd", "S01E02", "hdr10plus", "1920x1080", "1080p60",
+        "2160p", "en-US", "tt0111161", "tt15398776", "tmdb-603"})
+  {
+    for (const char* place : {"https://h.example/{}", "https://h.example/api/{}/list"})
+    {
+      const std::string line = Replace(place, "{}", name);
+      if (LP::TextForLog(line) != line)
+        changed += line + " -> " + LP::TextForLog(line) + "\n";
+    }
+  }
+  for (const char* name : {"season01", "Season12", "part2", "disc1", "x265", "h264", "w500", "w1280", "x86_64", "api2",
+                           "seg00012", "chunk12", "60fps", "fmp4", "20241105"})
+  {
+    const std::string line = std::string("https://h.example/api/") + name + "/list";
+    if (LP::TextForLog(line) != line)
+      changed += line + " -> " + LP::TextForLog(line) + "\n";
+  }
+  Check("the words of the addresses of services", changed.empty(), changed);
+  // ... and the folders of two trees of sources, which nobody chose to be easy to read
+  for (const auto& [folder, limit] :
+       {std::pair{std::filesystem::path(argv[1]) / "xbmc", 60}, std::pair{std::filesystem::path(argv[2]), 110}})
+  {
+    std::set<std::string> names;
+    for (auto it = std::filesystem::recursive_directory_iterator(folder);
+         it != std::filesystem::recursive_directory_iterator(); ++it)
+      if (it->is_directory())
+        names.insert(it->path().filename().string());
+    int hidden = 0;
+    std::string some;
+    for (const std::string& name : names)
+    {
+      const std::string line = "https://h.example/a/" + name + "/b";
+      if (LP::TextForLog(line) == line)
+        continue;
+      ++hidden;
+      if (some.size() < 300)
+        some += " " + name;
+    }
+    Check("of a thousand folders of " + folder.filename().string() + ", " + std::to_string(limit) +
+              " at most are taken for a key",
+          names.size() > 200 && hidden * 1000 <= limit * static_cast<int>(names.size()),
+          std::to_string(hidden) + " of " + std::to_string(names.size()) + ":" + some);
+    std::printf("(%d of %zu folders of %s left out:%s)\n", hidden, names.size(), folder.filename().c_str(), some.c_str());
+  }
+
+  changed.clear();
   for (const char* line :
        {"special://home/addons/temp/3f2b8c1e-5d4a-4c3b-9a2f-1e2d3c4b5a69.new/addon.xml",
         "https://mirrors.example/addons/piers/plugin.video.any/plugin.video.any-7.0.9.2+matrix.1.zip",
