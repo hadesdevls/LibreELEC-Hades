@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Thu, 8 Oct 2026 20:41:47 +0100
+Subject: [PATCH] [PVR][CPVRChannel] Let a channel keep its own logo when the
+ airing programme has artwork (#29634)
+
+CPVRChannel::Serialize flattens the currently airing EPG tag into the
+channel object as well as nesting it under broadcastnow, and it did so
+after writing the channel's own properties. The EPG tag serializes a
+thumbnail, so any channel whose current programme carried artwork had
+that artwork written over the channel's logo. A channel whose programme
+carried none kept its logo, because CFileItemHandler::FillDetails only
+retires a field once it holds a non-empty value.
+
+Serializing the EPG tag first and the channel's own properties after it
+means the channel wins any key the two share. The flatten itself is
+kept, so nothing a client reads today moves. thumbnail is now stated
+explicitly rather than left to the art fallback.
+
+Only thumbnail could ever have collided: intersecting PVR.Fields.Channel,
+what a caller may request, with the keys the EPG tag writes leaves that
+one name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e178c1d5c0145454c3acc45d24694ae7d3dffba2)
+---
+ xbmc/pvr/channels/PVRChannel.cpp | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/pvr/channels/PVRChannel.cpp b/xbmc/pvr/channels/PVRChannel.cpp
+index 675ea530da93927710af70c2e3269a0cee16376b..8558fefe60f76608f9964b0bb61ac1c529c31493 100644
+--- a/xbmc/pvr/channels/PVRChannel.cpp
++++ b/xbmc/pvr/channels/PVRChannel.cpp
+@@ -84,25 +84,26 @@ CPVRChannel::~CPVRChannel()
+ 
+ void CPVRChannel::Serialize(CVariant& value) const
+ {
++  // add the properties of the current EPG item before the channel's own, which win on a shared key
++  std::shared_ptr<CPVREpgInfoTag> epg = GetEPGNow();
++  if (epg)
++    epg->Serialize(value);
++
+   value["channelid"] = m_iChannelId;
+   value["channeltype"] = m_bIsRadio ? "radio" : "tv";
+   value["hidden"] = m_bIsHidden;
+   value["locked"] = m_bIsLocked;
+   value["icon"] = ClientIconPath();
++  value["thumbnail"] = ClientIconPath();
+   value["channel"] = m_strChannelName;
+   value["uniqueid"] = m_iUniqueId;
+   CDateTime lastPlayed(m_iLastWatched);
+   value["lastplayed"] = lastPlayed.IsValid() ? lastPlayed.GetAsDBDate() : "";
+   value["dateadded"] = m_dateTimeAdded.IsValid() ? m_dateTimeAdded.GetAsDBDate() : "";
+ 
+-  std::shared_ptr<CPVREpgInfoTag> epg = GetEPGNow();
++  // and an extra sub-object with only the current EPG details
+   if (epg)
+-  {
+-    // add the properties of the current EPG item to the main object
+-    epg->Serialize(value);
+-    // and add an extra sub-object with only the current EPG details
+     epg->Serialize(value["broadcastnow"]);
+-  }
+ 
+   epg = GetEPGNext();
+   if (epg)
