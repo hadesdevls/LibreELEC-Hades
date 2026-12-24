@@ -147,6 +147,14 @@ The rows with a technical term (FEL, L1, L5, dialogue level, FRL and others) exp
 
 **Where.** *Settings > System > Dolby Vision > Dolby Vision at 1080p*, Expert, off by default. When you turn it on, a test pattern plays for a few seconds and Hades asks whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and the setting stays off. Your Yes is kept for that display. Since 3.0; not tried on hardware yet.
 
+### HDR10+ through an adapter on Intel graphics
+
+**What it does.** Sends HDR10+ to a TV that is connected to Intel graphics through a DisplayPort adapter, a USB-C hub or the HDMI port of a mini PC that makes it from DisplayPort. Without it, HDR10+ videos play as HDR10 there.
+
+**You would want it** if your TV takes HDR10+ and says "HDR" or "HDR10" during a film that has HDR10+.
+
+**Where.** *Settings > System > Display > HDR10+ over DisplayPort*, Expert, off by default, shown only where it can be tried. When you turn it on, a test pattern plays for a few seconds and Hades asks whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and the setting stays off. Your Yes is kept for that display. Since 3.0; not tried on hardware yet.
+
 ### The output of one video
 
 **What it does.** Chooses, for the video that plays, how it goes out: as the settings say, as native Dolby Vision, as HDR10 or HDR10+, without Dolby Vision, or "As SDR (without HDR)", for a projector or a TV whose SDR picture you prefer for that film. An HLG video gets the choice too ("HLG as Dolby Vision", "Without Dolby Vision", "As SDR"). The choice is remembered for the file.
