@@ -88,7 +88,7 @@ L = {
                         ('videoscreen.hadesdvllalways', 3), ('videoscreen.hadesdvllblackedid', 3),
                         ('videoscreen.hadesdvllmanual', 3), ('videoscreen.hadesdvllpeak', 3), ('videoscreen.hadesdvllgamut', 3),
                         ('videoscreen.hadesdvllblack', 3), ('videoscreen.hadesdvhdmi14b', 2),
-                        ('videoscreen.hadesdvconverter', 3), ('videoscreen.hadesdvdce', 3), ('videoscreen.hadesdvnotrims', 3),
+                        ('videoscreen.hadesdvconverter', 3), ('videoscreen.hadesdvdce', 2), ('videoscreen.hadesdvnotrims', 3),
                         # (2.0: the trim pass by output, for an HDR display and for SDR)
                         ('videoscreen.hadesdvtrimpasshdr', 3), ('videoscreen.hadesdvtrimpass', 3), ('videoscreen.hadesdvcm40', 3),
                         ('videoscreen.hadesdvcm40manual', 3), ('videoscreen.hadesdvcm40peak', 3),

@@ -27,6 +27,8 @@
 #             video's size at the refresh rate Kodi chose, VideoSizeMode.h), content_type_test.cpp (the content
 #             type of the AVI InfoFrame and the Filmmaker Mode it brings: ContentType.h, and its place in the transport
 #             of native Dolby Vision, TransportSpecs.h; with the rule before, Kodi never setting it, which must fail),
+#             boot_option_test.cpp (the settings of the kernel options of the boot menus, BootOption.h: what a person chose,
+#             and where nobody did, what the kernel says that the card does by itself),
 #             picture_timing_test.cpp (HEVC with frame_field_info_present_flag
 #             progressive by the picture timing of its first access units: ProgressiveVideo.cpp, with the FFmpeg
 #             headers of the build folder),
@@ -1386,7 +1388,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       settings_resize-D*) $CXX -pthread $SAN -D${t#settings_resize-D} -I $X $H/settings_resize_test.cpp -o $D/t ;;
       settings_resize-tsan) $CXX -pthread -fsanitize=thread -I $X $H/settings_resize_test.cpp -o $D/t ;;
       vrr) $CXX -Wno-mismatched-new-delete $SAN -pthread -I $X $H/vrr_test.cpp -o $D/t ;;
-      vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|content_type) $CXX ${WERR:-} -Wshadow $SAN -I $X $H/${t}_test.cpp -o $D/t ;;
+      vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|content_type|boot_option) $CXX ${WERR:-} -Wshadow $SAN -I $X $H/${t}_test.cpp -o $D/t ;;
       display_lut_loader) $CXX ${WERR:-} -Wshadow $SAN -pthread -I $X $H/display_lut_loader_test.cpp -o $D/t ;;
       display_lut_loader-tsan) $CXX ${WERR:-} -Wshadow -fsanitize=thread -pthread -I $X $H/display_lut_loader_test.cpp -o $D/t ;;
       # (2.0: the MMR table of the composer where the GPU's compiler makes its program the lighter one; with the source)
@@ -1900,7 +1902,7 @@ pass_re() {
     hotplug_src) echo '^HOTPLUG-SRC PASSED$' ;;
     settings_resize*) echo '^[1-9][0-9]* checks, 0 failed' ;;
     resinplace) echo '^RES-IN-PLACE PASSED$' ;;
-    vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|hdr_type|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
+    vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|boot_option|hdr_colour|hdr_type|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
     display_lut_loader|display_lut_loader-tsan|mmr_table_choice|conversion_way) echo '^PASSED$' ;;
     lut_src) echo '^LUT-SRC PASSED$' ;;
     display_values|screen_shape|native_fit) echo '^PASSED: 0 failed of ' ;;
@@ -2526,7 +2528,7 @@ echo "Kodi tree: $KT ($(rg_kodi_commit 2> /dev/null | cut -c1-12))"
 
 stage_existing() {
   check settings_resize vrr settings_resize-tsan vrr_gui vrr_video vrr_pacer display_modes display_lut exact_rate video_size     picture_timing \
-    content_type display_lut_loader display_lut_loader-tsan mmr_table_choice conversion_way lut_src hdr_colour hdr_type hdr_type_src buffer_wait live_bitrate \
+    content_type boot_option display_lut_loader display_lut_loader-tsan mmr_table_choice conversion_way lut_src hdr_colour hdr_type hdr_type_src buffer_wait live_bitrate \
     disp_loss_order
   must_fail settings_resize-DOLD_RULE 11
   must_fail settings_resize-DIS_PLAYING_RULE 3
@@ -2544,7 +2546,7 @@ stage_existing() {
   # (the rule before: the window never started again; 3 of its 7 checks and the verdict line)
   must_fail live_bitrate-old-rule 4
   mutants settings_resize vrr vrr_gui vrr_video display_modes display_lut exact_rate video_size picture_timing content_type \
-    display_lut_loader mmr_table_choice conversion_way lut_src
+    boot_option display_lut_loader mmr_table_choice conversion_way lut_src
   mutants_clean
 }
 stage_policy() {

@@ -3359,6 +3359,19 @@ MUTANTS = [
       [('  if (kind.contentType)\n    named(CONNECTOR, CONTENT_TYPE::PROPERTY, kind.contentType, false);\n', '')], {'content_type': 9}),
     m('ct-transport-required', G + 'drm/TransportSpecs.h',
       [('    named(CONNECTOR, CONTENT_TYPE::PROPERTY, kind.contentType, false);\n', '    named(CONNECTOR, CONTENT_TYPE::PROPERTY, kind.contentType, true);\n')], {'content_type': 5}),
+    # ---- the kernel options of the boot menus (BootOption.h): what a person chose, what the card does by itself
+    m('bootoption-default-is-off', G + 'drm/BootOption.h',
+      [('state == State::ON || (state == State::DEFAULT && byItself)', 'state == State::ON')], {'boot_option': 2}),
+    m('bootoption-default-is-on', G + 'drm/BootOption.h',
+      [('state == State::ON || (state == State::DEFAULT && byItself)', 'state == State::ON || state == State::DEFAULT')],
+      {'boot_option': 2}),
+    m('bootoption-off-is-not-kept', G + 'drm/BootOption.h',
+      [('state == State::ON || (state == State::DEFAULT && byItself)', 'state == State::ON || byItself')], {'boot_option': 3}),
+    m('bootoption-default-not-known', G + 'drm/BootOption.h',
+      [('  if (line == "default")\n    return State::DEFAULT;\n', '')], {'boot_option': 2}),
+    m('bootoption-any-word-is-on', G + 'drm/BootOption.h', [('  return value == "on";\n', '  return !value.empty();\n')], {'boot_option': 2}),
+    m('bootoption-any-displayport', G + 'drm/BootOption.h',
+      [('dualMode.has_value() &&\n         *dualMode == 1;', 'true;')], {'boot_option': 2}),
     # (vrr3) HEVC with frame_field_info_present_flag, progressive by the picture timing of its first access units
     # (ProgressiveVideo: the HDR10+ film of the G60SD of the test of 2026-11-18 was not known to be progressive)
     m('timing-fields-in-frames-taken', 'xbmc/utils/ProgressiveVideo.h',
