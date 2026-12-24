@@ -17,6 +17,7 @@ import shutil
 import sys
 import tempfile
 import types
+from unittest import mock
 
 LIB, KODI = sys.argv[1], sys.argv[2]
 fails = 0
@@ -262,6 +263,64 @@ try:
     c = run([('select', 1)])
     check(dict(hc.read_hdr3d(hc.HDR3D_MEMORY)) == {'GSM / LG TV': 'sdr', 'SNY / VPL-VW290': 'sdr'},
           'checked again, dull colours: the LG now sdr')
+
+    # A read error must never turn two existing answers into an empty list to overwrite.
+    # A failed replacement must leave the previous file and no unfinished copy.
+    def check_save_error(stage):
+        memory = hc.HDR3D_MEMORY
+        with open(memory, 'rb') as f:
+            previous = f.read()
+        errors = len(LOG)
+        real_replace = os.replace
+
+        def fail_read(path, *args, **kwargs):
+            if path == memory:
+                raise PermissionError('cannot read previous answers')
+            return open(path, *args, **kwargs)
+
+        def fail_replace(src, dst):
+            if dst == memory:
+                raise OSError('cannot replace answers')
+            return real_replace(src, dst)
+
+        failure = (mock.patch.object(hc, 'open', fail_read, create=True) if stage == 'read' else
+                   mock.patch.object(os, 'replace', fail_replace))
+        with failure:
+            result = run([('select', 0)])
+        with open(memory, 'rb') as f:
+            check(f.read() == previous, f'{stage} failure preserves both displays byte for byte')
+        check(result.results[-1]['lines'][-1] == [('s', 33879)] and 'kept=no' in result.results[-1]['facts']
+              and 's33879' in Dialog.shown[-1][-1], f'{stage} failure is reported in the dialog and summary')
+        check(any(level == log.ERROR and 'cannot ' + stage in msg for level, msg in LOG[errors:]),
+              f'{stage} failure logs the original error')
+        check(SETTINGS == USER and not os.path.exists(result.journal), f'{stage} failure restores all settings')
+        check(not [f for f in os.listdir(work) if os.path.isfile(os.path.join(work, f))
+                   and f not in (os.path.basename(mem), os.path.basename(memory))],
+              f'{stage} failure leaves no temporary file')
+
+    check_save_error('read')
+    check_save_error('replace')
+
+
+    # All three values must come from the same picture, even if the display
+    # changes during playback or the first 2D frame arrives before the stop.
+    def check_display_change(snapshots, expected):
+        memory = hc.HDR3D_MEMORY
+        prior = hc.read_hdr3d(memory)
+        with mock.patch.object(ui.CheckSetup, 'play', return_value=snapshots):
+            result = run([('select', 0)])
+        entries = dict(prior)
+        if expected:
+            entries[expected] = 'hdr'
+        check(dict(hc.read_hdr3d(memory)) == entries and SETTINGS == USER and not os.path.exists(result.journal),
+              f'only the display that showed the last 3D picture is updated ({expected!r})')
+        last = [('f', 33876, [('t', expected)])] if expected else [('s', 33887)]
+        check(result.results[-1]['lines'][-1] == last, f'the display in the dialog matches the 3D picture ({expected!r})')
+
+    check_display_change([out('sbs', 'hdr10'), out('sbs', 'hdr10', '')], '')
+    check_display_change([out('fp', 'hlg', 'EPS / Projector'), out('', '', 'SNY / VPL-VW290')], 'EPS / Projector')
+    check_display_change([out('tab', 'sdr709'), out('sbs', 'hdr10', 'ABC / Projector')], 'ABC / Projector')
+
     before = hc.read_hdr3d(hc.HDR3D_MEMORY)
     c = run([('select', -1)])
     check(hc.read_hdr3d(hc.HDR3D_MEMORY) == before and c.results[-1]['lines'][-1] == [('s', 33878)],
