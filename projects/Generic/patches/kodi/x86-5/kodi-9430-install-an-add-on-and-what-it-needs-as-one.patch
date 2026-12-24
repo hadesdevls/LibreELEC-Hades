@@ -1,0 +1,1721 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:53:37 +0000
+Subject: [PATCH] [Hades][Addons] Install an add-on and what it needs as one
+ change
+
+Each add-on that another one needs was an installation of its own, and
+over before the one asked for began. When that one failed or was
+canceled, the others stayed: installed, updated or enabled for nothing.
+
+All of them are now fetched and unpacked first, the one asked for before
+the others. Then CAddonInstallTransaction stops them, puts the new files
+in place, loads them and enables what is needed. If any of this fails,
+every add-on is again what it was: its files, its record, and whether and
+why it is disabled. To cancel is possible until the first one is stopped,
+and is no longer reported as a failed installation.
+
+If it is the package of a dependency that can't be had, the message names
+that add-on and its version, with the text there is for a missing one.
+
+Two installations that bring the same add-on install it once: the second
+one waits for the first and looks again. Two that need each other don't
+wait: the one that would is left to the other.
+---
+ xbmc/addons/AddonInstallTransaction.cpp | 157 +++++
+ xbmc/addons/AddonInstallTransaction.h   |  84 +++
+ xbmc/addons/AddonInstaller.cpp          | 793 ++++++++++++------------
+ xbmc/addons/AddonInstaller.h            |  31 +-
+ xbmc/addons/AddonManager.cpp            |  86 ++-
+ xbmc/addons/AddonManager.h              |  39 +-
+ xbmc/addons/CMakeLists.txt              |   2 +
+ 7 files changed, 734 insertions(+), 458 deletions(-)
+ create mode 100644 xbmc/addons/AddonInstallTransaction.cpp
+ create mode 100644 xbmc/addons/AddonInstallTransaction.h
+
+diff --git a/xbmc/addons/AddonInstallTransaction.cpp b/xbmc/addons/AddonInstallTransaction.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1609040018d844e802a33f020c93f583eb4e4ae8
+--- /dev/null
++++ b/xbmc/addons/AddonInstallTransaction.cpp
+@@ -0,0 +1,157 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AddonInstallTransaction.h"
++
++#include "FilesystemInstaller.h"
++#include "ServiceBroker.h"
++#include "addons/Addon.h"
++#include "addons/AddonManager.h"
++#include "addons/AddonVersion.h"
++#include "addons/IAddon.h"
++#include "addons/Repository.h"
++#include "addons/addoninfo/AddonInfo.h"
++#include "addons/addoninfo/AddonType.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <ranges>
++
++namespace ADDON
++{
++namespace
++{
++// The repository that a new add-on is recorded with from its first record on
++std::string GetOrigin(const CAddonInstallTransaction::Item& item)
++{
++  if (item.addon->HasMainType(AddonType::REPOSITORY))
++    return item.addon->ID();
++  return item.repo ? item.repo->ID() : item.addon->Origin();
++}
++} // unnamed namespace
++
++CAddonInstallTransaction::CAddonInstallTransaction() = default;
++CAddonInstallTransaction::~CAddonInstallTransaction() = default;
++
++bool CAddonInstallTransaction::AddBefore(const AddonPtr& addon,
++                                         const RepositoryPtr& repo,
++                                         const std::string& package)
++{
++  Item item;
++  item.addon = addon;
++  item.repo = repo;
++  item.isUpdate = CServiceBroker::GetAddonMgr().IsAddonInstalled(addon->ID());
++  item.files = std::make_unique<CFilesystemInstaller>();
++  if (!item.files->Prepare(package, addon->ID()))
++    return false;
++  m_items.insert(m_items.begin(), std::move(item));
++  return true;
++}
++
++bool CAddonInstallTransaction::Apply(const std::vector<std::string>& needed)
++{
++  auto& manager = CServiceBroker::GetAddonMgr();
++
++  const auto remember = [this, &manager](const std::string& id)
++  {
++    if (const auto reason = manager.GetDisabledReason(id);
++        reason &&
++        std::ranges::none_of(m_disabled, [&id](const auto& known) { return known.first == id; }))
++      m_disabled.emplace_back(id, *reason);
++  };
++  for (const auto& id : needed)
++    remember(id);
++  for (const auto& item : m_items)
++    remember(item.addon->ID());
++
++  // The add-on that is asked for comes last: it isn't stopped in vain if another one is in use
++  for (auto& item : m_items)
++  {
++    OnPreInstall(item.addon);
++    if (!manager.UnloadAddon(item.addon->ID()))
++      return Fail(item.addon, true);
++    item.unloaded = true;
++  }
++
++  for (auto& item : m_items)
++  {
++    AddonPtr installed;
++    if (!item.files->Replace() ||
++        !manager.LoadAddon(item.addon->ID(), GetOrigin(item), item.addon->Version(), &installed))
++      return Fail(item.addon, false);
++    item.addon = std::move(installed);
++  }
++
++  if (!Enable())
++    return false;
++
++  for (auto& item : m_items)
++  {
++    manager.FinishAddonChange(item.addon->ID());
++    item.files->Commit();
++  }
++  return true;
++}
++
++bool CAddonInstallTransaction::Enable()
++{
++  auto& manager = CServiceBroker::GetAddonMgr();
++
++  // EnableAddon() accepts the request also when the add-on can't be enabled. One that was installed
++  // is needed as it is; one of these isn't installed if it can't be used.
++  for (const auto& [id, _] : m_disabled)
++    manager.EnableAddon(id);
++
++  // Nor is it if something has disabled it since it was loaded
++  for (const auto& item : m_items)
++  {
++    if (manager.IsAddonDisabled(item.addon->ID()))
++      return Fail(item.addon, false);
++  }
++  return true;
++}
++
++bool CAddonInstallTransaction::Fail(const AddonPtr& addon, bool inUse)
++{
++  CLog::Log(LOGERROR, "Failed to {} add-on '{}'. Undoing the changes made to {} add-on(s)",
++            inUse ? "unload" : "replace or load", addon->ID(),
++            std::ranges::count_if(m_items, &Item::unloaded));
++  m_failed = addon;
++  m_failedInUse = inUse;
++  RollBack();
++  return false;
++}
++
++void CAddonInstallTransaction::RollBack()
++{
++  auto& manager = CServiceBroker::GetAddonMgr();
++
++  // while all of them are still loaded: an add-on that is not there can't be disabled
++  for (const auto& [id, reason] : m_disabled)
++  {
++    const auto current = manager.GetDisabledReason(id);
++    if (manager.IsAddonInstalled(id) && current != reason &&
++        !(current ? manager.UpdateDisabledReason(id, reason) : manager.DisableAddon(id, reason)))
++      CLog::Log(LOGERROR, "Add-on '{}' was disabled and can't be disabled again", id);
++  }
++
++  std::vector<bool> restored;
++  for (const auto& item : m_items | std::views::reverse)
++  {
++    manager.RejectAddon(item.addon->ID());
++    restored.insert(restored.begin(), !item.unloaded || item.files->Restore());
++  }
++
++  // each one starts again after those that it needs
++  for (size_t i = 0; i < m_items.size(); ++i)
++  {
++    if (m_items[i].unloaded)
++      manager.CancelAddonChange(m_items[i].addon->ID(), restored[i]);
++  }
++}
++} // namespace ADDON
+diff --git a/xbmc/addons/AddonInstallTransaction.h b/xbmc/addons/AddonInstallTransaction.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..594a74d7c63ae1747f73cb8032f1cf860bb0fec4
+--- /dev/null
++++ b/xbmc/addons/AddonInstallTransaction.h
+@@ -0,0 +1,84 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++class CFilesystemInstaller;
++
++namespace ADDON
++{
++class CRepository;
++class IAddon;
++enum class AddonDisabledReason;
++
++/*!
++ * \brief Installs an add-on and all that it needs, or nothing.
++ *
++ * Every package is unpacked before the first change. If one of the add-ons can't be replaced or
++ * loaded, all of them are again what they were: installed or not, with their files and their record,
++ * enabled or disabled.
++ */
++class CAddonInstallTransaction
++{
++public:
++  using AddonPtr = std::shared_ptr<IAddon>;
++  using RepositoryPtr = std::shared_ptr<CRepository>;
++
++  struct Item
++  {
++    AddonPtr addon; //!< The one to install; after Apply(), the one installed
++    RepositoryPtr repo; //!< Where it comes from, nullptr if from a file
++    bool isUpdate{false};
++    bool unloaded{false};
++    std::unique_ptr<CFilesystemInstaller> files;
++  };
++
++  CAddonInstallTransaction();
++  ~CAddonInstallTransaction();
++  CAddonInstallTransaction(const CAddonInstallTransaction&) = delete;
++  CAddonInstallTransaction& operator=(const CAddonInstallTransaction&) = delete;
++
++  /*!
++   * \brief Unpack an add-on, next to the installed ones
++   * \param addon the add-on, to be installed before the ones that have been added already
++   * \param repo the repository it comes from, nullptr if from a file
++   * \param package the package or folder it is copied from
++   */
++  bool AddBefore(const AddonPtr& addon, const RepositoryPtr& repo, const std::string& package);
++
++  /*!
++   * \brief Install all that has been added
++   * \param needed the installed add-ons that these need. A disabled one is enabled.
++   * \return false if everything is as it was, see GetFailed()
++   */
++  bool Apply(const std::vector<std::string>& needed);
++
++  const std::vector<Item>& GetItems() const { return m_items; }
++
++  /*! \brief After a failed Apply(), the add-on that could not be installed */
++  const AddonPtr& GetFailed() const { return m_failed; }
++
++  /*! \brief True if it failed only because that add-on is in use, or is being changed already */
++  bool IsFailedInUse() const { return m_failedInUse; }
++
++private:
++  bool Fail(const AddonPtr& addon, bool inUse);
++  bool Enable();
++  void RollBack();
++
++  std::vector<Item> m_items;
++  std::vector<std::pair<std::string, AddonDisabledReason>> m_disabled; // before Apply()
++  AddonPtr m_failed;
++  bool m_failedInUse{false};
++};
++} // namespace ADDON
+diff --git a/xbmc/addons/AddonInstaller.cpp b/xbmc/addons/AddonInstaller.cpp
+index 19b7820a09b2fd1cd526ee16b69e80838a492ac2..198cfde4e78af317f254edc2e0be06c8b5547fcf 100644
+--- a/xbmc/addons/AddonInstaller.cpp
++++ b/xbmc/addons/AddonInstaller.cpp
+@@ -16,6 +16,7 @@
+ #include "URL.h"
+ #include "Util.h"
+ #include "addons/AddonDependencies.h"
++#include "addons/AddonInstallTransaction.h"
+ #include "addons/AddonManager.h"
+ #include "addons/AddonRepos.h"
+ #include "addons/PackageCacheMark.h"
+@@ -48,9 +49,12 @@
+ #include "utils/XTimeUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
++#include <ranges>
++#include <vector>
+ 
+ #include <fmt/format.h>
+ 
+@@ -65,6 +69,35 @@ using KODI::UTILITY::TypedDigest;
+ 
+ namespace
+ {
++//! The add-ons that an installation brings with the one asked for: no other one installs them too.
++class CReservation
++{
++public:
++  explicit CReservation(const std::string& addonId) : m_addonId(addonId) {}
++  ~CReservation() { Release(); }
++  CReservation(const CReservation&) = delete;
++  CReservation& operator=(const CReservation&) = delete;
++
++  CAddonInstaller::Reservation Take(const std::vector<std::string>& ids)
++  {
++    const auto result = CAddonInstaller::GetInstance().ReserveDependencies(m_addonId, ids);
++    if (result == CAddonInstaller::Reservation::DONE)
++      m_ids = ids;
++    return result;
++  }
++  void Release()
++  {
++    if (!m_ids.empty())
++      CAddonInstaller::GetInstance().ReleaseDependencies(m_ids);
++    m_ids.clear();
++  }
++  const std::vector<std::string>& Get() const { return m_ids; }
++
++private:
++  const std::string m_addonId;
++  std::vector<std::string> m_ids;
++};
++
+ class CAddonInstallJob : public CFileOperationJob
+ {
+ public:
+@@ -96,17 +129,31 @@ public:
+ 
+   bool Equals(const CJob* job) const override;
+ 
+-  void SetDependsInstall(DependencyJob dependsInstall) { m_dependsInstall = dependsInstall; }
+   void SetAllowCheckForUpdates(AllowCheckForUpdates allowCheckForUpdates)
+   {
+     m_allowCheckForUpdates = allowCheckForUpdates;
+   };
+ 
+ private:
+-  void OnPreInstall();
+-  void OnPostInstall();
+-  bool InstallDependencies();
+-  bool DownloadPackage(const std::string& path, const std::string& dest);
++  /*! \brief Find what is to be installed with this add-on, and keep others from installing it */
++  bool FindDependencies(CAddonDependencies& dependencies, CReservation& reservation);
++
++  /*! \brief Get the package of one add-on into the cache, and check it
++   *  \param[out] package the package or folder to install it from
++   */
++  bool FetchPackage(const ADDON::AddonPtr& addon,
++                    const ADDON::RepositoryPtr& repo,
++                    std::string& package);
++
++  /*! \brief What there is to do for an add-on once it has been installed */
++  void AfterInstall(const ADDON::AddonPtr& addon,
++                    const ADDON::RepositoryPtr& repo,
++                    bool isUpdate,
++                    DependencyJob dependency);
++
++  bool DownloadPackage(const ADDON::AddonPtr& addon,
++                       const std::string& path,
++                       const std::string& dest);
+ 
+   /*! \brief The repository that what this add-on needs may come from, besides the official ones */
+   std::string GetParentRepoId() const;
+@@ -125,11 +172,12 @@ private:
+                           const std::string& fileName,
+                           const std::string& message = "");
+ 
++  /*! \brief Tell why the installation has failed: this add-on, or the one that it needs */
++  void ReportPackageError(const ADDON::AddonPtr& addon, const std::string& fileName);
++
+   ADDON::AddonPtr m_addon;
+   ADDON::RepositoryPtr m_repo;
+-  bool m_isUpdate;
+   AutoUpdateJob m_isAutoUpdate;
+-  DependencyJob m_dependsInstall = DependencyJob::CHOICE_NO;
+   AllowCheckForUpdates m_allowCheckForUpdates = AllowCheckForUpdates::CHOICE_YES;
+   const char* m_currentType = TYPE_DOWNLOAD;
+ };
+@@ -317,7 +365,8 @@ bool CAddonInstaller::Cancel(const std::string &addonID)
+ {
+   std::unique_lock lock(m_critSection);
+   JobMap::iterator i = m_downloadJobs.find(addonID);
+-  if (i != m_downloadJobs.end())
++  // One without a job of its own is installed by another one, and is in the list until that ends
++  if (i != m_downloadJobs.end() && i->second.jobID)
+   {
+     CServiceBroker::GetJobManager()->CancelJob(i->second.jobID);
+     m_downloadJobs.erase(i);
+@@ -372,14 +421,6 @@ bool CAddonInstaller::InstallOrUpdate(const std::string& addonID,
+     return false;
+ 
+   return DoInstall(addon, repo, background, modal, AutoUpdateJob::CHOICE_NO,
+-                   DependencyJob::CHOICE_NO, AllowCheckForUpdates::CHOICE_YES);
+-}
+-
+-bool CAddonInstaller::InstallOrUpdateDependency(const ADDON::AddonPtr& dependsId,
+-                                                const ADDON::RepositoryPtr& repo)
+-{
+-  return DoInstall(dependsId, repo, BackgroundJob::CHOICE_NO, ModalJob::CHOICE_NO,
+-                   AutoUpdateJob::CHOICE_NO, DependencyJob::CHOICE_YES,
+                    AllowCheckForUpdates::CHOICE_YES);
+ }
+ 
+@@ -436,8 +477,7 @@ bool CAddonInstaller::Install(const std::string& addonId,
+     return false;
+ 
+   return DoInstall(addon, std::static_pointer_cast<CRepository>(repo), BackgroundJob::CHOICE_YES,
+-                   ModalJob::CHOICE_NO, AutoUpdateJob::CHOICE_NO, DependencyJob::CHOICE_NO,
+-                   AllowCheckForUpdates::CHOICE_YES);
++                   ModalJob::CHOICE_NO, AutoUpdateJob::CHOICE_NO, AllowCheckForUpdates::CHOICE_YES);
+ }
+ 
+ bool CAddonInstaller::DoInstall(const AddonPtr& addon,
+@@ -445,7 +485,6 @@ bool CAddonInstaller::DoInstall(const AddonPtr& addon,
+                                 BackgroundJob background,
+                                 ModalJob modal,
+                                 AutoUpdateJob autoUpdate,
+-                                DependencyJob dependsInstall,
+                                 AllowCheckForUpdates allowCheckForUpdates)
+ {
+   // check whether we already have the addon installing
+@@ -470,7 +509,6 @@ bool CAddonInstaller::DoInstall(const AddonPtr& addon,
+   m_idle.Reset();
+   lock.unlock();
+ 
+-  installJob->SetDependsInstall(dependsInstall);
+   installJob->SetAllowCheckForUpdates(allowCheckForUpdates);
+ 
+   bool result = false;
+@@ -524,8 +562,7 @@ bool CAddonInstaller::InstallFromZip(const std::string &path)
+   AddonPtr addon;
+   if (CServiceBroker::GetAddonMgr().LoadAddonDescription(items[0]->GetPath(), addon))
+     return DoInstall(addon, RepositoryPtr(), BackgroundJob::CHOICE_YES, ModalJob::CHOICE_NO,
+-                     AutoUpdateJob::CHOICE_NO, DependencyJob::CHOICE_NO,
+-                     AllowCheckForUpdates::CHOICE_YES);
++                     AutoUpdateJob::CHOICE_NO, AllowCheckForUpdates::CHOICE_YES);
+ 
+   if (eventLog)
+     eventLog->AddWithNotification(std::make_shared<const CNotificationEvent>(
+@@ -542,10 +579,42 @@ bool CAddonInstaller::UnInstall(const AddonPtr& addon, bool removeData)
+   return true;
+ }
+ 
+-bool CAddonInstaller::HasJob(const std::string& ID) const
++CAddonInstaller::Reservation CAddonInstaller::ReserveDependencies(
++    const std::string& addonId, const std::vector<std::string>& dependencies)
++{
++  std::unique_lock lock(m_critSection);
++  const auto busy = std::ranges::find_if(dependencies, [this](const std::string& id)
++                                         { return m_downloadJobs.contains(id); });
++  const auto self = m_downloadJobs.find(addonId);
++  if (busy == dependencies.end())
++  {
++    if (self != m_downloadJobs.end())
++      self->second.waitsFor.clear();
++    for (const auto& id : dependencies)
++      m_downloadJobs.try_emplace(id, CDownloadJob(0));
++    return Reservation::DONE;
++  }
++
++  // Add-ons that need each other would wait for each other for ever
++  for (auto it = m_downloadJobs.find(*busy); it != m_downloadJobs.end();
++       it = m_downloadJobs.find(it->second.waitsFor))
++  {
++    if (it->second.waitsFor == addonId)
++      return Reservation::MUTUAL;
++  }
++
++  if (self != m_downloadJobs.end())
++    self->second.waitsFor = *busy;
++  return Reservation::BUSY;
++}
++
++void CAddonInstaller::ReleaseDependencies(const std::vector<std::string>& dependencies)
+ {
+   std::unique_lock lock(m_critSection);
+-  return m_downloadJobs.contains(ID);
++  for (const auto& id : dependencies)
++    m_downloadJobs.erase(id);
++  if (m_downloadJobs.empty())
++    m_idle.Set();
+ }
+ 
+ void CAddonInstaller::InstallAddons(const VECADDONS& addons,
+@@ -558,7 +627,7 @@ void CAddonInstaller::InstallAddons(const VECADDONS& addons,
+     RepositoryPtr repo;
+     if (CAddonInstallJob::GetAddon(addon->ID(), repo, toInstall))
+       DoInstall(toInstall, repo, BackgroundJob::CHOICE_NO, ModalJob::CHOICE_NO,
+-                AutoUpdateJob::CHOICE_YES, DependencyJob::CHOICE_NO, allowCheckForUpdates);
++                AutoUpdateJob::CHOICE_YES, allowCheckForUpdates);
+   }
+   if (wait)
+   {
+@@ -579,8 +648,6 @@ CAddonInstallJob::CAddonInstallJob(const AddonPtr& addon,
+                                    AutoUpdateJob isAutoUpdate)
+   : m_addon(addon), m_repo(repo), m_isAutoUpdate(isAutoUpdate)
+ {
+-  AddonPtr dummy;
+-  m_isUpdate = CServiceBroker::GetAddonMgr().GetAddon(addon->ID(), dummy, OnlyEnabled::CHOICE_NO);
+ }
+ 
+ bool CAddonInstallJob::GetAddon(const std::string& addonID,
+@@ -621,293 +688,354 @@ bool CAddonInstallJob::DoWork()
+       CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24057), m_addon->Name()));
+   SetProgress(0);
+ 
+-  // find all that it needs, before anything is changed
+-  SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24058));
+-  CAddonDependencies dependencies;
+-  if (!dependencies.Find(m_addon, GetParentRepoId()))
++  // A repository that needs only add-ons of other repositories isn't installed. If it names one
++  // that comes with Kodi too, as they do (xbmc.addon), it is like any other add-on.
++  if (const auto& needs = m_addon->GetDependencies();
++      !needs.empty() && m_addon->HasType(AddonType::REPOSITORY) &&
++      std::ranges::none_of(needs, [](const DependencyInfo& dep)
++                           { return CServiceBroker::GetAddonMgr().IsSystemAddon(dep.id); }))
+   {
+-    const auto& [failedId, failedVersion] = dependencies.GetUnavailable();
+-    std::string details =
+-        StringUtils::Format(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24142),
+-                            failedId, failedVersion);
+-    CLog::Log(LOGERROR, "CAddonInstallJob[{}]: {}", m_addon->ID(), details);
+-    ReportInstallError(m_addon->ID(), m_addon->ID(), details);
++    CLog::LogF(LOGERROR, "failed to install repository [{}]. It has dependencies defined",
++               m_addon->ID());
++    ReportInstallError(m_addon->ID(), m_addon->ID(),
++                       CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24088));
+     return false;
+   }
+ 
+-  for (const auto& [addon, repo] : dependencies.GetToInstall())
++  // Find all that it needs, before anything is changed. It is installed together with the add-on,
++  // or nothing is.
++  SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24058));
++  CAddonDependencies dependencies;
++  CReservation reservation(m_addon->ID());
++  if (!FindDependencies(dependencies, reservation))
++    return false;
++
++  auto toInstall = dependencies.GetToInstall();
++  for (const auto& [addon, repo] : toInstall)
+     CLog::Log(LOGINFO, "CAddonInstallJob[{}]: needs {} {}, from {} repository {}", m_addon->ID(),
+               addon->ID(), addon->Version().asString(),
+               CAddonRepos::IsOfficialRepo(repo->ID()) ? "the official" : "the third-party",
+               repo->ID());
++  toInstall.emplace_back(m_addon, m_repo);
+ 
+-  std::string installFrom;
++  // Unpack all of them before taking a running add-on offline. The add-on itself is fetched first:
++  // without it nobody needs the others.
++  CAddonInstallTransaction transaction;
++  for (const auto& [addon, repo] : toInstall | std::views::reverse)
+   {
+-    // Addons are installed by downloading the .zip package on the server to the local
+-    // packages folder, then extracting from the local .zip package into the addons folder
+-    // Both these functions are achieved by "copying" using the vfs.
++    std::string package;
++    if (!FetchPackage(addon, repo, package))
++      return false;
+ 
+-    if (!m_repo && URIUtils::HasSlashAtEnd(m_addon->Path()))
+-    { // passed in a folder - all we need do is copy it across
+-      installFrom = m_addon->Path();
+-    }
+-    else
++    if (!transaction.AddBefore(addon, repo, package))
+     {
+-      std::string path{m_addon->Path()};
+-      TypedDigest hash;
+-      if (m_repo)
+-      {
+-        CRepository::ResolveResult resolvedAddon = m_repo->ResolvePathAndHash(m_addon);
+-        path = resolvedAddon.location;
+-        hash = resolvedAddon.digest;
+-        if (path.empty())
+-        {
+-          CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to resolve addon install source path",
+-                    m_addon->ID());
+-          ReportInstallError(m_addon->ID(), m_addon->ID());
+-          return false;
+-        }
+-      }
+-
+-      CAddonDatabase db;
+-      if (!db.Open())
+-      {
+-        CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to open database", m_addon->ID());
+-        ReportInstallError(m_addon->ID(), m_addon->ID());
+-        return false;
+-      }
+-
+-      std::string packageOriginalPath;
+-      std::string packageFileName;
+-      URIUtils::Split(path, packageOriginalPath, packageFileName);
+-      // Use ChangeBasePath so the URL is decoded if necessary
+-      const std::string packagePath = "special://home/addons/packages/";
+-      //!@todo fix design flaw in file copying: We use CFileOperationJob to download the package from the internet
+-      // to the local cache. It tries to be "smart" and decode the URL. But it never tells us what the result is,
+-      // so if we try for example to download "http://localhost/a+b.zip" the result ends up in "a b.zip".
+-      // First bug is that it actually decodes "+", which is not necessary except in query parts. Second bug
+-      // is that we cannot know that it does this and what the result is so the package will not be found without
+-      // using ChangeBasePath here (which is the same function the copying code uses and performs the translation).
+-      std::string package = URIUtils::ChangeBasePath(packageOriginalPath, packageFileName, packagePath);
+-
+-      // check that we don't already have a valid copy
+-      if (!hash.Empty())
+-      {
+-        std::string hashExisting;
+-        if (db.GetPackageHash(m_addon->ID(), package, hashExisting) && hash.value != hashExisting)
+-        {
+-          db.RemovePackage(package);
+-        }
+-        if (CFile::Exists(package))
+-        {
+-          CFile::Delete(package);
+-        }
+-      }
+-
+-      // Hades: without a digest, a package of the cache is installed as it is only for the add-on,
+-      // version, repository and address it was fetched for, and only while it is the same file
+-      // (PackageCacheMark.h); anything else is fetched again
+-      const PACKAGE_CACHE::Source source{m_addon->ID(), m_addon->Version().asString(),
+-                                         m_repo ? m_repo->ID() : std::string{}, path};
+-      const bool sourceIsCache = path == package;
+-      bool fetchAgain = false;
+-      if (hash.Empty() && !sourceIsCache && CFile::Exists(package))
+-      {
+-        std::string kept;
+-        db.GetPackageHash(m_addon->ID(), package, kept);
+-        if (!PACKAGE_CACHE::MayReuse(
+-                kept, source, CUtil::GetFileDigest(package, KODI::UTILITY::CDigest::Type::SHA256)))
+-        {
+-          CLog::Log(LOGINFO,
+-                    "CAddonInstallJob[{}]: {} in the cache was not fetched for this version and "
+-                    "source, fetching it again",
+-                    m_addon->ID(), URIUtils::GetFileName(package));
+-          db.RemovePackage(package);
+-          CFile::Delete(package);
+-          fetchAgain = true;
+-        }
+-      }
++      ReportPackageError(addon, addon->ID());
++      return false;
++    }
++  }
+ 
+-      // zip passed in - download + extract
+-      if ((fetchAgain || !CFile::Exists(package)) && !DownloadPackage(path, packagePath))
+-      {
+-        CFile::Delete(package);
++  m_currentType = CAddonInstallJob::TYPE_INSTALL;
+ 
+-        CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to download {}", m_addon->ID(), package);
+-        ReportInstallError(m_addon->ID(), URIUtils::GetFileName(package));
+-        return false;
+-      }
++  // The last moment to cancel: from here on it takes as long as renaming some folders
++  SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24086));
++  if (ShouldCancel(0, 1))
++    return false;
+ 
+-      // at this point we have the package - check that it is valid
+-      SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24077));
+-      if (!hash.Empty())
+-      {
+-        TypedDigest actualHash{hash.type, CUtil::GetFileDigest(package, hash.type)};
+-        if (hash != actualHash)
+-        {
+-          CFile::Delete(package);
++  if (!transaction.Apply(dependencies.GetInstalled()))
++  {
++    // An add-on that is in use is updated another time, without bothering anybody
++    if (const auto& failed = transaction.GetFailed();
++        failed && !(failed->ID() == m_addon->ID() && transaction.IsFailedInUse()))
++      ReportPackageError(failed->ID() == m_addon->ID() ? m_addon : failed, failed->ID());
++    return false;
++  }
++  SetProgress(100);
+ 
+-          CLog::Log(LOGERROR,
+-                    "CAddonInstallJob[{}]: Hash mismatch after download. Expected {}, was {}",
+-                    m_addon->ID(), hash.value, actualHash.value);
+-          ReportInstallError(m_addon->ID(), URIUtils::GetFileName(package));
+-          return false;
+-        }
++  const auto& items = transaction.GetItems();
++  for (const auto& item : items)
++  {
++    if (&item != &items.back())
++      AfterInstall(item.addon, item.repo, item.isUpdate, DependencyJob::CHOICE_YES);
++  }
++  reservation.Release();
+ 
+-        db.AddPackage(m_addon->ID(), package, hash.value);
+-      }
++  m_addon = items.back().addon;
++  AfterInstall(m_addon, m_repo, items.back().isUpdate, DependencyJob::CHOICE_NO);
+ 
+-      // check if the archive is valid
+-      CURL archive = URIUtils::CreateArchivePath("zip", CURL(package), "");
++  // and we're done!
++  MarkFinished();
++  return true;
++}
+ 
+-      CFileItemList archivedFiles;
+-      AddonPtr temp;
+-      if (!CDirectory::GetDirectory(archive, archivedFiles, "", DIR_FLAG_DEFAULTS) ||
+-          archivedFiles.Size() != 1 || !archivedFiles[0]->IsFolder() ||
+-          !CServiceBroker::GetAddonMgr().LoadAddonDescription(archivedFiles[0]->GetPath(), temp))
++bool CAddonInstallJob::FindDependencies(CAddonDependencies& dependencies, CReservation& reservation)
++{
++  while (dependencies.Find(m_addon, GetParentRepoId()))
++  {
++    std::vector<std::string> ids;
++    for (const auto& [addon, _] : dependencies.GetToInstall())
++      ids.emplace_back(addon->ID());
++
++    // Nobody else has installed one of them since they were looked for
++    if (ids == reservation.Get())
++      return true;
++
++    // Another installation may bring one of them. Wait for its end and look again: there is nothing
++    // to do then, or it has failed and this one tries.
++    reservation.Release();
++    for (;;)
++    {
++      const auto result = reservation.Take(ids);
++      if (result == CAddonInstaller::Reservation::DONE)
++        break;
++      if (result == CAddonInstaller::Reservation::MUTUAL)
+       {
+-        CLog::Log(LOGERROR, "CAddonInstallJob[{}]: invalid package {}", m_addon->ID(), package);
+-        db.RemovePackage(package);
+-        CFile::Delete(package);
+-        ReportInstallError(m_addon->ID(), URIUtils::GetFileName(package));
++        CLog::Log(LOGINFO,
++                  "CAddonInstallJob[{}]: left to the installation that waits for this add-on",
++                  m_addon->ID());
+         return false;
+       }
+-
+-      // Hades: the package must hold the add-on and version asked for. Another one would replace the
+-      // files of this add-on and then fail to load as it (CAddonMgr::FindAddon())
+-      if (temp->ID() != m_addon->ID() || temp->Version() != m_addon->Version())
+-      {
+-        CLog::Log(LOGERROR, "CAddonInstallJob[{}]: package {} holds {} {}, not version {} of it",
+-                  m_addon->ID(), package, temp->ID(), temp->Version().asString(),
+-                  m_addon->Version().asString());
+-        db.RemovePackage(package);
+-        CFile::Delete(package);
+-        ReportInstallError(m_addon->ID(), URIUtils::GetFileName(package));
++      const auto jobManager = CServiceBroker::GetJobManager();
++      if (!jobManager || !jobManager->IsRunning() || ShouldCancel(0, 1))
+         return false;
+-      }
++      KODI::TIME::Sleep(50ms);
++    }
++  }
+ 
+-      // Hades: what a package fetched without a digest was fetched for (PackageCacheMark.h)
+-      if (hash.Empty() && !sourceIsCache)
+-      {
+-        db.RemovePackage(package);
+-        const std::string mark = PACKAGE_CACHE::Mark(
+-            source, CUtil::GetFileDigest(package, KODI::UTILITY::CDigest::Type::SHA256));
+-        if (!mark.empty())
+-          db.AddPackage(m_addon->ID(), package, mark);
+-      }
++  const auto& [failedId, failedVersion] = dependencies.GetUnavailable();
++  std::string details =
++      StringUtils::Format(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24142),
++                          failedId, failedVersion);
++  CLog::Log(LOGERROR, "CAddonInstallJob[{}]: {}", m_addon->ID(), details);
++  ReportInstallError(m_addon->ID(), m_addon->ID(), details);
++  return false;
++}
+ 
+-      installFrom = package;
+-    }
++bool CAddonInstallJob::FetchPackage(const AddonPtr& addon,
++                                    const RepositoryPtr& repo,
++                                    std::string& package)
++{
++  // Addons are installed by downloading the .zip package on the server to the local
++  // packages folder, then extracting from the local .zip package into the addons folder
++  // Both these functions are achieved by "copying" using the vfs.
++
++  if (!repo && URIUtils::HasSlashAtEnd(addon->Path()))
++  { // passed in a folder - all we need do is copy it across
++    package = addon->Path();
++    return true;
+   }
+ 
+-  m_currentType = CAddonInstallJob::TYPE_INSTALL;
++  std::string path{addon->Path()};
++  TypedDigest hash;
++  if (repo)
++  {
++    CRepository::ResolveResult resolvedAddon = repo->ResolvePathAndHash(addon);
++    path = resolvedAddon.location;
++    hash = resolvedAddon.digest;
++    if (path.empty())
++    {
++      CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to resolve addon install source path",
++                addon->ID());
++      ReportPackageError(addon, addon->ID());
++      return false;
++    }
++  }
+ 
+-  // Resolve dependencies and unpack before taking a running add-on offline.
+-  if (!InstallDependencies())
++  CAddonDatabase db;
++  if (!db.Open())
++  {
++    CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to open database", addon->ID());
++    ReportPackageError(addon, addon->ID());
+     return false;
++  }
+ 
+-  CFilesystemInstaller files;
+-  if (!files.Prepare(installFrom, m_addon->ID()))
++  std::string packageOriginalPath;
++  std::string packageFileName;
++  URIUtils::Split(path, packageOriginalPath, packageFileName);
++  // Use ChangeBasePath so the URL is decoded if necessary
++  const std::string packagePath = "special://home/addons/packages/";
++  //!@todo fix design flaw in file copying: We use CFileOperationJob to download the package from the internet
++  // to the local cache. It tries to be "smart" and decode the URL. But it never tells us what the result is,
++  // so if we try for example to download "http://localhost/a+b.zip" the result ends up in "a b.zip".
++  // First bug is that it actually decodes "+", which is not necessary except in query parts. Second bug
++  // is that we cannot know that it does this and what the result is so the package will not be found without
++  // using ChangeBasePath here (which is the same function the copying code uses and performs the translation).
++  package = URIUtils::ChangeBasePath(packageOriginalPath, packageFileName, packagePath);
++
++  // check that we don't already have a valid copy
++  if (!hash.Empty())
+   {
+-    ReportInstallError(m_addon->ID(), m_addon->ID());
+-    return false;
++    std::string hashExisting;
++    if (db.GetPackageHash(addon->ID(), package, hashExisting) && hash.value != hashExisting)
++    {
++      db.RemovePackage(package);
++    }
++    if (CFile::Exists(package))
++    {
++      CFile::Delete(package);
++    }
+   }
+ 
+-  if (ShouldCancel(0, 1))
++  // Hades: without a digest, a package of the cache is installed as it is only for the add-on,
++  // version, repository and address it was fetched for, and only while it is the same file
++  // (PackageCacheMark.h); anything else is fetched again
++  const PACKAGE_CACHE::Source source{addon->ID(), addon->Version().asString(),
++                                     repo ? repo->ID() : std::string{}, path};
++  const bool sourceIsCache = path == package;
++  bool fetchAgain = false;
++  if (hash.Empty() && !sourceIsCache && CFile::Exists(package))
++  {
++    std::string kept;
++    db.GetPackageHash(addon->ID(), package, kept);
++    if (!PACKAGE_CACHE::MayReuse(
++            kept, source, CUtil::GetFileDigest(package, KODI::UTILITY::CDigest::Type::SHA256)))
++    {
++      CLog::Log(LOGINFO,
++                "CAddonInstallJob[{}]: {} in the cache was not fetched for this version and "
++                "source, fetching it again",
++                addon->ID(), URIUtils::GetFileName(package));
++      db.RemovePackage(package);
++      CFile::Delete(package);
++      fetchAgain = true;
++    }
++  }
++
++  // zip passed in - download + extract
++  if ((fetchAgain || !CFile::Exists(package)) && !DownloadPackage(addon, path, packagePath))
++  {
++    CFile::Delete(package);
++
++    CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to download {}", addon->ID(), package);
++    ReportPackageError(addon, URIUtils::GetFileName(package));
+     return false;
++  }
+ 
+-  auto& manager = CServiceBroker::GetAddonMgr();
+-  for (const auto& needed : dependencies.GetInstalled())
++  // at this point we have the package - check that it is valid
++  SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
++      addon == m_addon ? 24077 : 24079));
++  if (!hash.Empty())
+   {
+-    if (manager.IsAddonDisabled(needed))
+-      manager.EnableAddon(needed);
++    TypedDigest actualHash{hash.type, CUtil::GetFileDigest(package, hash.type)};
++    if (hash != actualHash)
++    {
++      CFile::Delete(package);
++
++      CLog::Log(LOGERROR,
++                "CAddonInstallJob[{}]: Hash mismatch after download. Expected {}, was {}",
++                addon->ID(), hash.value, actualHash.value);
++      ReportPackageError(addon, URIUtils::GetFileName(package));
++      return false;
++    }
++
++    db.AddPackage(addon->ID(), package, hash.value);
+   }
+ 
+-  const std::string id = m_addon->ID();
+-  ADDON::OnPreInstall(m_addon);
++  // check if the archive is valid
++  CURL archive = URIUtils::CreateArchivePath("zip", CURL(package), "");
+ 
+-  if (!manager.UnloadAddon(id))
++  CFileItemList archivedFiles;
++  AddonPtr temp;
++  if (!CDirectory::GetDirectory(archive, archivedFiles, "", DIR_FLAG_DEFAULTS) ||
++      archivedFiles.Size() != 1 || !archivedFiles[0]->IsFolder() ||
++      !CServiceBroker::GetAddonMgr().LoadAddonDescription(archivedFiles[0]->GetPath(), temp))
+   {
+-    CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to unload addon.", id);
++    CLog::Log(LOGERROR, "CAddonInstallJob[{}]: invalid package {}", addon->ID(), package);
++    db.RemovePackage(package);
++    CFile::Delete(package);
++    ReportPackageError(addon, URIUtils::GetFileName(package));
+     return false;
+   }
+ 
+-  AddonPtr installed;
+-  if (!files.Replace() ||
+-      !manager.LoadAddon(id, m_addon->Origin(), m_addon->Version(), &installed))
++  // Hades: the package must hold the add-on and version asked for. Another one would replace the
++  // files of this add-on and then fail to load as it (CAddonMgr::FindAddon())
++  if (temp->ID() != addon->ID() || temp->Version() != addon->Version())
+   {
+-    const bool restored = files.Restore();
+-    manager.CancelAddonChange(id, restored);
+-    CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to replace or load add-on", id);
+-    ReportInstallError(id, id);
++    CLog::Log(LOGERROR, "CAddonInstallJob[{}]: package {} holds {} {}, not version {} of it",
++              addon->ID(), package, temp->ID(), temp->Version().asString(),
++              addon->Version().asString());
++    db.RemovePackage(package);
++    CFile::Delete(package);
++    ReportPackageError(addon, URIUtils::GetFileName(package));
+     return false;
+   }
+-  files.Commit();
+-  SetProgress(100);
+ 
+-  m_addon = std::move(installed);
++  // Hades: what a package fetched without a digest was fetched for (PackageCacheMark.h)
++  if (hash.Empty() && !sourceIsCache)
++  {
++    db.RemovePackage(package);
++    const std::string mark = PACKAGE_CACHE::Mark(
++        source, CUtil::GetFileDigest(package, KODI::UTILITY::CDigest::Type::SHA256));
++    if (!mark.empty())
++      db.AddPackage(addon->ID(), package, mark);
++  }
++  return true;
++}
+ 
++void CAddonInstallJob::AfterInstall(const AddonPtr& addon,
++                                    const RepositoryPtr& repo,
++                                    bool isUpdate,
++                                    DependencyJob dependency)
++{
+   CServiceBroker::GetResourcesComponent().GetLocalizeStrings().LoadAddonStrings(
+-      URIUtils::AddFileToFolder(m_addon->Path(), "resources/language/"),
++      URIUtils::AddFileToFolder(addon->Path(), "resources/language/"),
+       CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
+           CSettings::SETTING_LOCALE_LANGUAGE),
+-      m_addon->ID());
++      addon->ID());
+ 
+-  ADDON::OnPostInstall(m_addon, m_isUpdate, IsModal());
++  ADDON::OnPostInstall(addon, isUpdate, IsModal());
+ 
+   // Write origin to database via addon manager, where this information is up-to-date.
+   // Needed to set origin correctly for new installed addons.
+ 
+   std::string origin;
+-  if (m_addon->Origin() == ORIGIN_SYSTEM)
++  if (addon->Origin() == ORIGIN_SYSTEM)
+   {
+     origin = ORIGIN_SYSTEM; // keep system add-on origin as ORIGIN_SYSTEM
+   }
+-  else if (m_addon->HasMainType(AddonType::REPOSITORY))
++  else if (addon->HasMainType(AddonType::REPOSITORY))
+   {
+-    origin = m_addon->ID(); // use own id as origin if repository
++    origin = addon->ID(); // use own id as origin if repository
+ 
+     // if a repository is updated during the add-on migration process, we need to skip
+     // calling CheckForUpdates() on the repo to prevent deadlock issues during migration
+ 
+     if (m_allowCheckForUpdates == AllowCheckForUpdates::CHOICE_YES)
+     {
+-      if (m_isUpdate)
++      if (isUpdate)
+       {
+         CLog::Log(LOGDEBUG, "ADDONS: repository [{}] updated. now checking for content updates.",
+-                  m_addon->ID());
++                  addon->ID());
+         CServiceBroker::GetRepositoryUpdater().CheckForUpdates(
+-            std::static_pointer_cast<CRepository>(m_addon), false);
++            std::static_pointer_cast<CRepository>(addon), false);
+       }
+     }
+     else
+     {
+-      CLog::Log(LOGDEBUG, "ADDONS: skipping CheckForUpdates() on repository [{}].", m_addon->ID());
++      CLog::Log(LOGDEBUG, "ADDONS: skipping CheckForUpdates() on repository [{}].", addon->ID());
+     }
+   }
+-  else if (m_repo)
++  else if (repo)
+   {
+-    origin = m_repo->ID(); // use repo id as origin
++    origin = repo->ID(); // use repo id as origin
+   }
+ 
+-  CServiceBroker::GetAddonMgr().SetAddonOrigin(m_addon->ID(), origin, m_isUpdate);
++  CServiceBroker::GetAddonMgr().SetAddonOrigin(addon->ID(), origin, isUpdate);
+ 
+-  if (m_dependsInstall == DependencyJob::CHOICE_YES)
++  if (dependency == DependencyJob::CHOICE_YES)
+   {
+     CLog::Log(LOGDEBUG, "ADDONS: dependency [{}] will not be version checked and unpinned",
+-              m_addon->ID());
++              addon->ID());
+   }
+   else
+   {
+     // we only do pinning/unpinning for non-system add-ons
+-    if (m_addon->Origin() != ORIGIN_SYSTEM)
++    if (addon->Origin() != ORIGIN_SYSTEM)
+     {
+       // get all compatible versions of an addon-id regardless of their origin
+       // from all installed repositories
+       std::vector<std::shared_ptr<IAddon>> compatibleVersions =
+-          CServiceBroker::GetAddonMgr().GetCompatibleVersions(m_addon->ID());
++          CServiceBroker::GetAddonMgr().GetCompatibleVersions(addon->ID());
+ 
+-      if (!m_addon->Origin().empty())
++      if (!addon->Origin().empty())
+       {
+         // handle add-ons that originate from a repository
+ 
+@@ -915,28 +1043,28 @@ bool CAddonInstallJob::DoWork()
+         CAddonVersion latestVersion;
+         for (const auto& compatibleVersion : compatibleVersions)
+         {
+-          if (compatibleVersion->Origin() == m_addon->Origin() &&
++          if (compatibleVersion->Origin() == addon->Origin() &&
+               compatibleVersion->Version() > latestVersion)
+           {
+             latestVersion = compatibleVersion->Version();
+           }
+         }
+ 
+-        if (m_addon->Version() == latestVersion)
++        if (addon->Version() == latestVersion)
+         {
+           // unpin the installed addon if it's the latest of its origin
+-          CServiceBroker::GetAddonMgr().RemoveUpdateRuleFromList(m_addon->ID(),
++          CServiceBroker::GetAddonMgr().RemoveUpdateRuleFromList(addon->ID(),
+                                                                  AddonUpdateRule::PIN_OLD_VERSION);
+           CLog::Log(LOGDEBUG, "ADDONS: unpinned Addon: [{}] Origin: [{}] Version: [{}]",
+-                    m_addon->ID(), m_addon->Origin(), m_addon->Version().asString());
++                    addon->ID(), addon->Origin(), addon->Version().asString());
+         }
+         else
+         {
+           // pin if it is not the latest
+-          CServiceBroker::GetAddonMgr().AddUpdateRuleToList(m_addon->ID(),
++          CServiceBroker::GetAddonMgr().AddUpdateRuleToList(addon->ID(),
+                                                             AddonUpdateRule::PIN_OLD_VERSION);
+           CLog::Log(LOGDEBUG, "ADDONS: pinned Addon: [{}] Origin: [{}] Version: [{}]",
+-                    m_addon->ID(), m_addon->Origin(), m_addon->Version().asString());
++                    addon->ID(), addon->Origin(), addon->Version().asString());
+         }
+       }
+       else
+@@ -953,21 +1081,21 @@ bool CAddonInstallJob::DoWork()
+           }
+         }
+ 
+-        if (m_addon->Version() < latestVersion)
++        if (addon->Version() < latestVersion)
+         {
+           // pin zip version if it's lesser than latest from repo(s)
+-          CServiceBroker::GetAddonMgr().AddUpdateRuleToList(m_addon->ID(),
++          CServiceBroker::GetAddonMgr().AddUpdateRuleToList(addon->ID(),
+                                                             AddonUpdateRule::PIN_ZIP_INSTALL);
+           CLog::Log(LOGDEBUG, "ADDONS: pinned zip installed Addon: [{}] Version: [{}]",
+-                    m_addon->ID(), m_addon->Version().asString());
++                    addon->ID(), addon->Version().asString());
+         }
+         else
+         {
+           // unpin zip version if it's >= the latest from repos
+-          CServiceBroker::GetAddonMgr().RemoveUpdateRuleFromList(m_addon->ID(),
++          CServiceBroker::GetAddonMgr().RemoveUpdateRuleFromList(addon->ID(),
+                                                                  AddonUpdateRule::PIN_ZIP_INSTALL);
+           CLog::Log(LOGDEBUG, "ADDONS: unpinned zip installed Addon: [{}] Version: [{}]",
+-                    m_addon->ID(), m_addon->Version().asString());
++                    addon->ID(), addon->Version().asString());
+         }
+       }
+     }
+@@ -976,36 +1104,50 @@ bool CAddonInstallJob::DoWork()
+   bool notify = (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+                      CSettings::SETTING_ADDONS_NOTIFICATIONS) ||
+                  m_isAutoUpdate == AutoUpdateJob::CHOICE_NO) &&
+-                !IsModal() && m_dependsInstall == DependencyJob::CHOICE_NO;
++                !IsModal() && dependency == DependencyJob::CHOICE_NO;
+   auto eventLog = CServiceBroker::GetEventLog();
+   if (eventLog)
+     eventLog->Add(
+-        std::make_shared<const CAddonManagementEvent>(m_addon, m_isUpdate ? 24065 : 24084), notify,
++        std::make_shared<const CAddonManagementEvent>(addon, isUpdate ? 24065 : 24084), notify,
+         false);
+ 
+-  if (m_isAutoUpdate == AutoUpdateJob::CHOICE_YES &&
+-      m_addon->LifecycleState() == AddonLifecycleState::BROKEN)
++  if (dependency == DependencyJob::CHOICE_NO && m_isAutoUpdate == AutoUpdateJob::CHOICE_YES &&
++      addon->LifecycleState() == AddonLifecycleState::BROKEN)
+   {
+     CLog::Log(LOGDEBUG, "CAddonInstallJob[{}]: auto-disabling due to being marked as broken",
+-              m_addon->ID());
+-    CServiceBroker::GetAddonMgr().DisableAddon(m_addon->ID(), AddonDisabledReason::USER);
++              addon->ID());
++    CServiceBroker::GetAddonMgr().DisableAddon(addon->ID(), AddonDisabledReason::USER);
+     if (eventLog)
+-      eventLog->Add(std::make_shared<const CAddonManagementEvent>(m_addon, 24094), true, false);
++      eventLog->Add(std::make_shared<const CAddonManagementEvent>(addon, 24094), true, false);
+   }
+-  else if (m_addon->LifecycleState() == AddonLifecycleState::DEPRECATED)
++  else if (addon->LifecycleState() == AddonLifecycleState::DEPRECATED)
+   {
+     CLog::Log(LOGDEBUG, "CAddonInstallJob[{}]: installed addon marked as deprecated",
+-              m_addon->ID());
++              addon->ID());
+     std::string text =
+         StringUtils::Format(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24168),
+-                            m_addon->LifecycleStateDescription());
++                            addon->LifecycleStateDescription());
+     if (eventLog)
+-      eventLog->Add(std::make_shared<const CAddonManagementEvent>(m_addon, text), true, false);
++      eventLog->Add(std::make_shared<const CAddonManagementEvent>(addon, text), true, false);
+   }
++}
+ 
+-  // and we're done!
+-  MarkFinished();
+-  return true;
++void CAddonInstallJob::ReportPackageError(const AddonPtr& addon, const std::string& fileName)
++{
++  if (ShouldCancel(0, 1))
++  {
++    CLog::Log(LOGINFO, "CAddonInstallJob[{}]: canceled", m_addon->ID());
++    return;
++  }
++
++  // what is missing is told, not only that something is
++  if (addon == m_addon)
++    ReportInstallError(m_addon->ID(), fileName);
++  else
++    ReportInstallError(
++        m_addon->ID(), m_addon->ID(),
++        StringUtils::Format(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24142),
++                            addon->ID(), addon->Version().asString()));
+ }
+ 
+ std::string CAddonInstallJob::GetParentRepoId() const
+@@ -1014,12 +1156,15 @@ std::string CAddonInstallJob::GetParentRepoId() const
+   return m_addon->Origin().empty() && m_repo ? m_repo->ID() : m_addon->Origin();
+ }
+ 
+-bool CAddonInstallJob::DownloadPackage(const std::string &path, const std::string &dest)
++bool CAddonInstallJob::DownloadPackage(const AddonPtr& addon,
++                                       const std::string& path,
++                                       const std::string& dest)
+ {
+   if (ShouldCancel(0, 1))
+     return false;
+ 
+-  SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24078));
++  SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
++      addon == m_addon ? 24078 : 24079));
+ 
+   // need to download/copy the package first
+   CFileItemList list;
+@@ -1064,154 +1209,6 @@ bool CAddonInstallJob::DoFileOperation(FileAction action, CFileItemList &items,
+   return result;
+ }
+ 
+-bool CAddonInstallJob::InstallDependencies()
+-{
+-  const auto& deps = m_addon->GetDependencies();
+-
+-  if (!deps.empty() && m_addon->HasType(AddonType::REPOSITORY))
+-  {
+-    bool notSystemAddon =
+-        std::ranges::none_of(deps, [](const DependencyInfo& dep)
+-                             { return CServiceBroker::GetAddonMgr().IsSystemAddon(dep.id); });
+-
+-    if (notSystemAddon)
+-    {
+-      CLog::LogF(LOGERROR, "failed to install repository [{}]. It has dependencies defined",
+-                 m_addon->ID());
+-      ReportInstallError(m_addon->ID(), m_addon->ID(),
+-                         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24088));
+-      return false;
+-    }
+-  }
+-
+-  SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24079));
+-  unsigned int totalSteps = static_cast<unsigned int>(deps.size()) + 1;
+-  if (ShouldCancel(0, totalSteps))
+-    return false;
+-
+-  CAddonRepos addonRepos;
+-  if (!addonRepos.IsValid())
+-    return false;
+-
+-  // The first thing we do is install dependencies
+-  for (auto it = deps.begin(); it != deps.end(); ++it)
+-  {
+-    if (it->id != "xbmc.metadata")
+-    {
+-      const std::string &addonID = it->id;
+-      const CAddonVersion& versionMin = it->versionMin;
+-      const CAddonVersion& version = it->version;
+-      bool optional = it->optional;
+-      AddonPtr dependency;
+-      const bool haveInstalledAddon =
+-          CServiceBroker::GetAddonMgr().GetAddon(addonID, dependency, OnlyEnabled::CHOICE_NO);
+-      if ((haveInstalledAddon && !dependency->MeetsVersion(versionMin, version)) ||
+-          (!haveInstalledAddon && !optional))
+-      {
+-        // we have it but our version isn't good enough, or we don't have it and we need it
+-
+-        // dependency is already queued up for install - ::Install will fail
+-        // instead we wait until the Job has finished. note that we
+-        // recall install on purpose in case prior installation failed
+-        if (CAddonInstaller::GetInstance().HasJob(addonID))
+-        {
+-          while (CAddonInstaller::GetInstance().HasJob(addonID))
+-          {
+-            const auto jobManager = CServiceBroker::GetJobManager();
+-            if (!jobManager || !jobManager->IsRunning() ||
+-                ShouldCancel(static_cast<unsigned int>(std::distance(deps.begin(), it)),
+-                             totalSteps))
+-              return false;
+-            KODI::TIME::Sleep(50ms);
+-          }
+-
+-          if (!CServiceBroker::GetAddonMgr().IsAddonInstalled(addonID))
+-          {
+-            CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to install dependency {}",
+-                      m_addon->ID(), addonID);
+-            ReportInstallError(
+-                m_addon->ID(), m_addon->ID(),
+-                CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24085));
+-            return false;
+-          }
+-        }
+-        // don't have the addon or the addon isn't new enough - grab it (no new job for these)
+-        else
+-        {
+-          RepositoryPtr repoForDep;
+-          AddonPtr dependencyToInstall;
+-
+-          if (!addonRepos.FindDependency(addonID, GetParentRepoId(), dependencyToInstall,
+-                                         repoForDep))
+-          {
+-            CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to find dependency {}", m_addon->ID(),
+-                      addonID);
+-            ReportInstallError(
+-                m_addon->ID(), m_addon->ID(),
+-                CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24085));
+-            return false;
+-          }
+-          else
+-          {
+-            if (!dependencyToInstall->MeetsVersion(versionMin, version))
+-            {
+-              CLog::Log(LOGERROR,
+-                        "CAddonInstallJob[{}]: found dependency [{}/{}] doesn't meet minimum "
+-                        "version [{}]",
+-                        m_addon->ID(), addonID, dependencyToInstall->Version().asString(),
+-                        versionMin.asString());
+-              ReportInstallError(
+-                  m_addon->ID(), m_addon->ID(),
+-                  CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24085));
+-              return false;
+-            }
+-          }
+-
+-          if (IsModal())
+-          {
+-            CAddonInstallJob dependencyJob(dependencyToInstall, repoForDep,
+-                                           AutoUpdateJob::CHOICE_NO);
+-            dependencyJob.SetDependsInstall(DependencyJob::CHOICE_YES);
+-
+-            // pass our progress indicators to the temporary job and don't allow it to
+-            // show progress or information updates (no progress, title or text changes)
+-            dependencyJob.SetProgressIndicators(GetProgressBar(), GetProgressDialog(), false,
+-                                                false);
+-
+-            if (!dependencyJob.DoModal())
+-            {
+-              CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to install dependency {}",
+-                        m_addon->ID(), addonID);
+-              ReportInstallError(
+-                  m_addon->ID(), m_addon->ID(),
+-                  CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24085));
+-              return false;
+-            }
+-          }
+-          else if (!CAddonInstaller::GetInstance().InstallOrUpdateDependency(dependencyToInstall,
+-                                                                             repoForDep))
+-          {
+-            CLog::Log(LOGERROR, "CAddonInstallJob[{}]: failed to install dependency {}",
+-                      m_addon->ID(), dependencyToInstall->ID());
+-            ReportInstallError(
+-                m_addon->ID(), m_addon->ID(),
+-                CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24085));
+-            return false;
+-          }
+-        }
+-      }
+-    }
+-
+-    if (ShouldCancel(static_cast<unsigned int>(std::distance(deps.begin(), it)), totalSteps))
+-      return false;
+-  }
+-
+-  SetText(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24086));
+-  SetProgress(100.0f * (static_cast<float>(totalSteps) - 1.0f) / static_cast<float>(totalSteps));
+-
+-  return true;
+-}
+-
+ void CAddonInstallJob::ReportInstallError(const std::string& addonID, const std::string& fileName, const std::string& message /* = "" */)
+ {
+   AddonPtr addon;
+diff --git a/xbmc/addons/AddonInstaller.h b/xbmc/addons/AddonInstaller.h
+index ba7ee5ae3a543c0e483c400f54c29a2e175c8f3a..113e30c5d3a6af13dfff29df9b8865cf44c0ec3f 100644
+--- a/xbmc/addons/AddonInstaller.h
++++ b/xbmc/addons/AddonInstaller.h
+@@ -105,15 +105,6 @@ public:
+    */
+   bool InstallOrUpdate(const std::string& addonID, BackgroundJob background, ModalJob modal);
+ 
+-  /*! \brief Install a dependency from a specific repository
+-   \param dependsId the dependency to install
+-   \param repo the repository to install the addon from
+-   \return true on successful install, false on failure.
+-   \sa DoInstall
+-   */
+-  bool InstallOrUpdateDependency(const ADDON::AddonPtr& dependsId,
+-                                 const ADDON::RepositoryPtr& repo);
+-
+   /*! \brief Remove a single dependency from the system
+    \param dependsId the dependency to remove
+    \return true on successful uninstall, false on failure.
+@@ -153,11 +144,22 @@ public:
+   /*! Uninstall an addon, remove addon data if requested */
+   bool UnInstall(const ADDON::AddonPtr& addon, bool removeData);
+ 
+-  /*! \brief Check if an installation job for a given add-on is already queued up
+-   *  \param ID The ID of the add-on
+-   *  \return true if a job exists, false otherwise
++  enum class Reservation
++  {
++    DONE,
++    BUSY, //!< Another installation has one of them
++    MUTUAL, //!< And that one waits for this add-on
++  };
++
++  /*! \brief Reserve the add-ons that an installation brings with the one asked for, all or none
++   *  \param addonId the add-on asked for
++   *  \param dependencies the others
+    */
+-  bool HasJob(const std::string& ID) const;
++  Reservation ReserveDependencies(const std::string& addonId,
++                                  const std::vector<std::string>& dependencies);
++
++  /*! \brief Let go of what ReserveDependencies() has reserved */
++  void ReleaseDependencies(const std::vector<std::string>& dependencies);
+ 
+   void OnJobComplete(unsigned int jobID, bool success, CJob* job) override;
+   void OnJobProgress(unsigned int jobID, unsigned int progress, unsigned int total, const CJob *job) override;
+@@ -170,6 +172,7 @@ public:
+     unsigned int jobID;
+     unsigned int progress = 0;
+     bool downloadFinshed = false;
++    std::string waitsFor; //!< The add-on of another installation that this one waits for
+   };
+ 
+   using JobMap = std::map<std::string, CDownloadJob, std::less<>>;
+@@ -188,7 +191,6 @@ private:
+    *  \param modal whether to install in modal mode or not.
+    *  \param autoUpdate whether the addon is installed in auto update mode.
+    *         (i.e. no notification)
+-   *  \param dependsInstall whether this is the installation of a dependency addon
+    *  \param allowCheckForUpdates whether content update check after installation of
+    *         a repository addon is allowed
+    *  \return true on successful install, false on failure.
+@@ -198,7 +200,6 @@ private:
+                  BackgroundJob background,
+                  ModalJob modal,
+                  AutoUpdateJob autoUpdate,
+-                 DependencyJob dependsInstall,
+                  AllowCheckForUpdates allowCheckForUpdates);
+ 
+   mutable CCriticalSection m_critSection;
+diff --git a/xbmc/addons/AddonManager.cpp b/xbmc/addons/AddonManager.cpp
+index df46a8669031e020d24a1834e7f14f9883a8b103..b11ebe733985c51653d48f6c013db4251ea34341 100644
+--- a/xbmc/addons/AddonManager.cpp
++++ b/xbmc/addons/AddonManager.cpp
+@@ -686,7 +686,7 @@ bool CAddonMgr::FindAddon(const std::string& addonId,
+ bool CAddonMgr::RegisterAddon(const std::string& addonId,
+                               const std::string& origin,
+                               const CAddonVersion& addonVersion,
+-                              PendingLoad* load)
++                              AddonPtr* load)
+ {
+   AddonInfoMap installedAddons;
+   FindAddons(installedAddons, "special://xbmcbin/addons");
+@@ -715,8 +715,8 @@ bool CAddonMgr::RegisterAddon(const std::string& addonId,
+     lock.unlock();
+     // Not its running instance: a binary add-on that something has loaded, as most file system and
+     // peripheral add-ons always are, keeps the version it loaded until it is let go.
+-    load->addon = CAddonBuilder::Generate(it->second, AddonType::UNKNOWN);
+-    if (!load->addon)
++    *load = CAddonBuilder::Generate(it->second, AddonType::UNKNOWN);
++    if (!*load)
+       return false;
+     lock.lock();
+   }
+@@ -731,8 +731,10 @@ bool CAddonMgr::RegisterAddon(const std::string& addonId,
+   m_installedAddons[addonId] = it->second;
+   if (load)
+   {
+-    load->disabled = tmpDisabled.contains(addonId);
+-    load->inserted = inserted;
++    Change& change = m_changing[addonId];
++    change.loaded = true;
++    change.inserted = inserted;
++    change.disabled = tmpDisabled.contains(addonId);
+   }
+   else
+     FinishChange(addonId);
+@@ -784,7 +786,7 @@ bool CAddonMgr::FindAddons()
+ 
+   // While an add-on is unloaded, keep its database row, origin and
+   // update rules. A first install has no row to keep.
+-  for (const auto& [id, previous] : m_changing)
++  for (const auto& [id, change] : m_changing)
+   {
+     installedAddons.erase(id);
+     // A load callback may rescan while activation is still pending.
+@@ -794,7 +796,7 @@ bool CAddonMgr::FindAddons()
+       installed.insert(id);
+       continue;
+     }
+-    if (previous)
++    if (change.previous)
+       installed.insert(id);
+     else
+       installed.erase(id);
+@@ -858,9 +860,9 @@ void CAddonMgr::CancelAddonChange(const std::string& id, bool restored)
+   if (pending == m_changing.end())
+     return;
+ 
+-  const bool reload = restored && pending->second;
++  const bool reload = restored && pending->second.previous;
+   if (reload)
+-    m_installedAddons[id] = pending->second;
++    m_installedAddons[id] = pending->second.previous;
+   FinishChange(id);
+   lock.unlock();
+ 
+@@ -901,7 +903,7 @@ bool CAddonMgr::UnloadAddon(const std::string& addonId)
+     return false;
+   }
+ 
+-  m_changing.emplace(addonId, GetAddonInfo(addonId, AddonType::UNKNOWN));
++  m_changing[addonId].previous = GetAddonInfo(addonId, AddonType::UNKNOWN);
+   m_installedAddons.erase(addonId);
+   if (!installed)
+     return true;
+@@ -920,7 +922,7 @@ bool CAddonMgr::LoadAddon(const std::string& addonId,
+                           const CAddonVersion& addonVersion,
+                           AddonPtr* loaded)
+ {
+-  PendingLoad load;
++  AddonPtr load;
+   if (!RegisterAddon(addonId, origin, addonVersion, &load))
+   {
+     CLog::Log(LOGERROR, "CAddonMgr: could not load version {} of add-on {}", addonVersion.asString(),
+@@ -931,34 +933,45 @@ bool CAddonMgr::LoadAddon(const std::string& addonId,
+   AddonEvents::Load event(addonId);
+   m_unloadEvents.HandleEvent(event);
+ 
+-  // EnableAddon may accept the request even when enabling the add-on fails.
+-  // Do not undo a new disable request made while handling the load event.
+-  if (load.disabled)
+-    EnableAddon(addonId);
++  if (loaded)
++    *loaded = std::move(load);
++  CLog::Log(LOGDEBUG, "CAddonMgr: {} successfully loaded", addonId);
++  return true;
++}
+ 
++void CAddonMgr::RejectAddon(const std::string& id)
++{
+   std::unique_lock lock(m_critSection);
+-  if (m_disabled.contains(addonId))
++  const auto pending = m_changing.find(id);
++  if (pending == m_changing.end() || !pending->second.loaded)
++    return;
++
++  pending->second.loaded = false;
++  m_installedAddons.erase(id);
++  if (pending->second.inserted)
+   {
+-    m_installedAddons.erase(addonId);
+-    if (load.inserted)
+-    {
+-      m_database->RemoveInstalledRecord(addonId);
+-      m_disabled.erase(addonId);
+-    }
+-    lock.unlock();
+-    AddonEvents::Unload unload(addonId);
+-    m_unloadEvents.HandleEvent(unload);
+-    return false;
++    m_database->RemoveInstalledRecord(id);
++    m_disabled.erase(id);
+   }
+-  FinishChange(addonId);
+   lock.unlock();
++  AddonEvents::Unload event(id);
++  m_unloadEvents.HandleEvent(event);
++}
+ 
+-  if (loaded)
+-    *loaded = std::move(load.addon);
+-  if (!load.disabled)
+-    m_events.Publish(AddonEvents::ReInstalled(addonId));
+-  CLog::Log(LOGDEBUG, "CAddonMgr: {} successfully loaded", addonId);
+-  return true;
++void CAddonMgr::FinishAddonChange(const std::string& id)
++{
++  std::unique_lock lock(m_critSection);
++  const auto pending = m_changing.find(id);
++  if (pending == m_changing.end())
++    return;
++
++  const bool wasDisabled = pending->second.disabled;
++  FinishChange(id);
++  lock.unlock();
++
++  // otherwise it has been told that it is enabled
++  if (!wasDisabled)
++    m_events.Publish(AddonEvents::ReInstalled(id));
+ }
+ 
+ void CAddonMgr::OnPostUnInstall(const std::string& id)
+@@ -1111,6 +1124,13 @@ bool CAddonMgr::IsAddonDisabled(const std::string& ID) const
+   return m_disabled.contains(ID);
+ }
+ 
++std::optional<AddonDisabledReason> CAddonMgr::GetDisabledReason(const std::string& id) const
++{
++  std::unique_lock lock(m_critSection);
++  const auto it = m_disabled.find(id);
++  return it == m_disabled.end() ? std::nullopt : std::make_optional(it->second);
++}
++
+ bool CAddonMgr::IsAddonDisabledExcept(const std::string& ID,
+                                       AddonDisabledReason disabledReason) const
+ {
+diff --git a/xbmc/addons/AddonManager.h b/xbmc/addons/AddonManager.h
+index d7e7f25a972dc8341f80fa62fd6d25e30c19c32b..f8c8cab10f53b418471ebe084882479dee840f42 100644
+--- a/xbmc/addons/AddonManager.h
++++ b/xbmc/addons/AddonManager.h
+@@ -15,6 +15,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <utility>
+@@ -240,13 +241,14 @@ public:
+      */
+   bool UnloadAddon(const std::string& addonId);
+ 
+-  //! End an interrupted operation once the old files are back in place.
+-  void CancelAddonChange(const std::string& id, bool restored);
+-
+   /*!
+      * @note: should only be called by AddonInstaller
+      *
+-     * Returns true if the addon was successfully loaded and enabled; otherwise false.
++     * Load the files that have been put in place for an unloaded add-on. The change isn't over:
++     * call FinishAddonChange() to keep the add-on, or RejectAddon(), put the old files back and
++     * call CancelAddonChange(). A disabled add-on is still disabled.
++     *
++     * Returns true if the addon was successfully loaded; otherwise false.
+      * @param[out] loaded The version loaded. A binary add-on in use goes on with the version it had
+      *                    until it is let go, and GetAddon() returns that one meanwhile.
+      */
+@@ -255,6 +257,15 @@ public:
+                  const CAddonVersion& addonVersion,
+                  AddonPtr* loaded = nullptr);
+ 
++  //! Take an add-on loaded with LoadAddon() out again, before the old files are put back.
++  void RejectAddon(const std::string& id);
++
++  //! End an interrupted operation once the old files are back in place.
++  void CancelAddonChange(const std::string& id, bool restored);
++
++  //! End an operation. The add-on loaded is the one installed from now on.
++  void FinishAddonChange(const std::string& id);
++
+   /*! @note: should only be called by AddonInstaller
+      *
+      * Hook for clearing internal state after uninstall.
+@@ -277,6 +288,9 @@ public:
+      */
+   bool IsAddonDisabled(const std::string& ID) const;
+ 
++  /*! \brief The reason why an addon is disabled, or nothing if it is enabled. */
++  std::optional<AddonDisabledReason> GetDisabledReason(const std::string& id) const;
++
+   /*!
+      * @brief Check whether an addon has been disabled via DisableAddon except for a particular
+      * reason In case the disabled cache does not know about the current state the database routine
+@@ -694,20 +708,21 @@ private:
+   AddonInfoMap m_installedAddons;
+   // A rescan enumerates directories outside the manager lock. A package may
+   // be missing from disk temporarily or have changed since enumeration.
+-  AddonInfoMap m_changing;
++  struct Change
++  {
++    AddonInfoPtr previous; // what was installed, nullptr on a first install
++    bool loaded{false}; // LoadAddon() has put the new one in the catalog
++    bool inserted{false}; // and this is its first record
++    bool disabled{false}; // and it was disabled
++  };
++  std::map<std::string, Change, std::less<>> m_changing;
+   uint64_t m_latestScan{0};
+   uint64_t m_publishedScan{0};
+   std::map<std::string, uint64_t, std::less<>> m_changedThrough;
+-  struct PendingLoad
+-  {
+-    AddonPtr addon;
+-    bool inserted{false};
+-    bool disabled{false};
+-  };
+   bool RegisterAddon(const std::string& addonId,
+                      const std::string& origin,
+                      const CAddonVersion& addonVersion,
+-                     PendingLoad* load);
++                     AddonPtr* load);
+   void FinishChange(const std::string& id);
+ 
+   // Temporary path given to add-ons, whose content is deleted when Kodi is stopped
+diff --git a/xbmc/addons/CMakeLists.txt b/xbmc/addons/CMakeLists.txt
+index bf74ef990764261de3b5c91b13252439881d224a..8153405184704f025fafedbf14c8c5d5a0f292db 100644
+--- a/xbmc/addons/CMakeLists.txt
++++ b/xbmc/addons/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(SOURCES Addon.cpp
+             AddonDatabase.cpp
+             AddonDependencies.cpp
+             AddonInstaller.cpp
++            AddonInstallTransaction.cpp
+             AddonManager.cpp
+             AddonRepos.cpp
+             AddonStatusHandler.cpp
+@@ -42,6 +43,7 @@ set(HEADERS Addon.h
+             AddonDatabase.h
+             AddonDependencies.h
+             AddonInstaller.h
++            AddonInstallTransaction.h
+             AddonManager.h
+             AddonProvider.h
+             AddonRepos.h
