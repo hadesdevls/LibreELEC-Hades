@@ -1,0 +1,115 @@
+From 50460eb90d2f7a7b20152ca4bba3cf69bc2abf22 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:30:00 +0000
+Subject: [PATCH] avcodec/dovi_rpudec: leave a damaged RPU aside where the
+ CRC32s hold
+
+An RPU ends in the CRC32 of what comes before it. The parser looks at it
+only with AV_EF_CRCCHECK, which nobody sets by default, so an RPU with a
+flipped bit is read as if it were whole: its picture, and those after it
+that use its mapping, are drawn with whatever the bit made of a curve or
+of the level 1 block.
+
+Check it before anything of the context changes. Where it does not hold,
+return an error: the HEVC decoder then attaches the metadata of the last
+RPU without the RPU buffer, as for a picture that brought none, which is
+what a player can tell apart and what a viewer does not notice.
+
+Only where the CRC32s of the stream mean something, so that no stream
+that plays today loses its metadata: the CRC32 of an earlier RPU held
+since the context was reset, and no more than twelve in a row are left
+aside. A stream written with wrong CRC32s throughout, or from some point
+on, is read as before, and so is every RPU with AV_EF_IGNORE_ERR. An RPU
+without its 0x80 terminator is left to the parser, as before.
+
+It costs a CRC32 of some hundred bytes a picture.
+
+Tested with runs of hand-made RPUs through one context (damaged payload,
+damaged CRC32, padding byte, missing terminator, first in the stream,
+forty in a row, after a flush, the next frame thread) under
+AddressSanitizer (tools/regress/rpu of LibreELEC Hades).
+---
+ libavcodec/dovi_rpu.c    |  2 ++
+ libavcodec/dovi_rpu.h    |  2 ++
+ libavcodec/dovi_rpudec.c | 32 ++++++++++++++++++++++++++++++++
+ 3 files changed, 36 insertions(+)
+
+diff --git a/libavcodec/dovi_rpu.c b/libavcodec/dovi_rpu.c
+index 99765b9..aee8b0f 100644
+--- a/libavcodec/dovi_rpu.c
++++ b/libavcodec/dovi_rpu.c
+@@ -67,6 +67,8 @@ void ff_dovi_ctx_replace(DOVIContext *s, const DOVIContext *s0)
+     for (int i = 0; i <= DOVI_MAX_DM_ID; i++)
+         av_refstruct_replace(&s->vdr[i], s0->vdr[i]);
+     av_refstruct_replace(&s->ext_blocks, s0->ext_blocks);
++    s->crc_held = s0->crc_held;
++    s->crc_failed = s0->crc_failed;
+ }
+ 
+ int ff_dovi_guess_profile_hevc(const AVDOVIRpuDataHeader *hdr)
+diff --git a/libavcodec/dovi_rpu.h b/libavcodec/dovi_rpu.h
+index 76f1476..22008c5 100644
+--- a/libavcodec/dovi_rpu.h
++++ b/libavcodec/dovi_rpu.h
+@@ -88,6 +88,8 @@ typedef struct DOVIContext {
+     uint8_t *rpu_buf; ///< temporary buffer
+     unsigned rpu_buf_sz;
+     int unterminated_logged; ///< av_log_once() state: an RPU kept without its terminator
++    int crc_held;        ///< the CRC32 of the last RPU that said anything of it held
++    unsigned crc_failed; ///< RPUs in a row, since, left aside because theirs does not
+ 
+ } DOVIContext;
+ 
+diff --git a/libavcodec/dovi_rpudec.c b/libavcodec/dovi_rpudec.c
+index b87bf62..789596d 100644
+--- a/libavcodec/dovi_rpudec.c
++++ b/libavcodec/dovi_rpudec.c
+@@ -282,6 +282,31 @@ static int rpu_crc32_holds(const uint8_t *rpu, size_t size, size_t crc_pos)
+            !av_crc(av_crc_get_table(AV_CRC_32_IEEE), UINT32_MAX, rpu, crc_pos + 4);
+ }
+ 
++/* Damaged RPUs in a row that are left aside; a stream with more of them has
++ * CRC32s that say nothing, and its RPUs are read all the same. */
++#define RPU_CRC_FAILED_MAX 12
++
++/* Whether an RPU is to be left aside because it is damaged: its CRC32, found
++ * from the end (before the terminator; it covers the padding byte too, where
++ * there is one), does not hold, while those of this stream did. One without its
++ * terminator says nothing here: the parser decides. */
++static int rpu_is_damaged(DOVIContext *s, const uint8_t *rpu, size_t size)
++{
++    while (size && !rpu[size - 1])
++        size--;
++    if (size < 6 || rpu[size - 1] != 0x80)
++        return 0;
++    if (rpu_crc32_holds(rpu, size - 1, size - 5)) {
++        s->crc_held = 1;
++        s->crc_failed = 0;
++        return 0;
++    }
++    if (!s->crc_held || s->crc_failed >= RPU_CRC_FAILED_MAX)
++        return 0;
++    s->crc_failed++;
++    return 1;
++}
++
+ static int parse_ext_blocks(DOVIContext *s, GetBitContext *gb, int ver,
+                             int compression, int err_recognition)
+ {
+@@ -431,6 +456,13 @@ int ff_dovi_rpu_parse(DOVIContext *s, const uint8_t *rpu, size_t rpu_size,
+             rpu_size--;
+     }
+ 
++    /* Before anything of the context changes: what the last RPU said stays. */
++    if (!(err_recognition & AV_EF_IGNORE_ERR) && rpu_is_damaged(s, rpu, rpu_size)) {
++        av_log(s->logctx, AV_LOG_WARNING, "RPU left aside: its CRC32 does not "
++               "hold, and those before it did (%u in a row)\n", s->crc_failed);
++        return AVERROR_INVALIDDATA;
++    }
++
+     if ((ret = init_get_bits8(gb, rpu, rpu_size)) < 0)
+         return ret;
+ 
+-- 
+2.53.0
+
