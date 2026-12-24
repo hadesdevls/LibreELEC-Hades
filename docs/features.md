@@ -482,6 +482,16 @@ Nothing gets louder than it was. A change is heard without a click, and can be u
 
 **What it does.** Disc menus written in Java work with nothing to install. They run in a service apart from Kodi, with no network. With *BD-Live: Internet for disc menus* on, the disc's menus can reach the Internet and nothing else.
 
+### Picture-in-picture commentary
+
+**What it does.** Some Blu-ray discs have a commentary with video: the director, say, in a small window over the film. LibreELEC Hades shows the window where the disc puts it and adds the voice to the sound of the film, which goes down while somebody speaks where the disc asks for it. The subtitles of the commentary, if it has them, take the place of the film's while it lasts.
+
+**When the sound passes through.** The film's sound goes to the receiver untouched, so the window has no voice, and a notice says so once. A second setting decodes the film's sound here while a commentary is on, so that you hear both.
+
+**The film comes first.** If the PC does not keep up, the window closes and the sound of the commentary goes on.
+
+**Where.** *Settings > Player > Discs > Show picture-in-picture commentary*, Advanced, off. Then turn the commentary on in the menu of the disc, or with the button that the video controls have where there is one: each press goes to the next commentary, and after the last one it is off. For a button of a remote, map the action `disccommentary`. Tested with discs that I made, not with a commercial disc yet.
+
 ### 3D Blu-ray
 
 **What it does.** Decodes both eyes of a 3D Blu-ray and switches a 3D display to 3D over HDMI. It needs a display that says it takes 3D. I have no 3D display; users have seen 3D Blu-ray video (MVC) and full side by side on a Ryzen 7 5800H, and frame packing on a Philips 3D TV from Intel graphics. In 1.0 the lines between the two eyes of frame packing are sent black, and the second view stays right after a picture that empties the decoder. Through an active DisplayPort or USB-C converter the graphics driver offers no 3D mode, and `kodi.log` says so.

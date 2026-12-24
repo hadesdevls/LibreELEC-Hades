@@ -158,6 +158,10 @@ Since 3.0. The built-in function `Action(switchdisplay)` moves the picture to th
 
 The rows of add-ons on Home and the search in several of them are parts of the Hades look and work only in it. Home of any other skin can list a folder of an add-on as in Kodi.
 
+## The commentary of a disc
+
+Since 3.0. Where a Blu-ray has a picture-in-picture commentary and its setting is on, `Player.Process(disccommentary)` is which one is on: "Off", "On", or "1 of 2" where there are several. It is empty anywhere else, so it also says when to show the button. The action `disccommentary` turns the next one on, and after the last one none. `Player.Process(disccommentarystate)` is what is seen and heard of it now, such as "Window and sound".
+
 ## System information in two columns
 
 Since 3.0. `SettingsSystemInfo.xml` has the lines of each page in the labels 2 to 13, with the name and the value in one text. If the skin also has the label 202, the names go to 2 to 13 and their values to 202 to 213, so that each has a column of its own. For the disks the name is the folder where each one is mounted, and the value is what is used of its size.

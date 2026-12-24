@@ -43,6 +43,7 @@ This is an independent implementation written from public specifications. It has
 ## 3D and discs
 
 - **3D:** the 3D results in [What has been tested](tested.md) come from users with 3D displays. If a 3D video shows a black or broken picture, turn off *System > Display > Switch the display to 3D (HDMI)*. Through an active DisplayPort or USB-C converter the graphics driver offers no 3D mode, and `kodi.log` says so. A Dolby Vision 3D film (profile 20) plays in 3D with each view rebuilt as HDR10 or SDR, since no display takes Dolby Vision in 3D. More in [How it works](how-it-works.md#stereoscopic-3d).
+- **The picture-in-picture commentary of a Blu-ray** has been played only with discs that I made: not with a commercial or an encrypted disc, nor from an optical drive that has to read the film and the commentary at once. The window changes its picture when the film does, so a commentary at another rate is not as smooth as the film.
 - **BD-Live** reaches only public addresses on the Internet, over IPv4, and keeps what discs download up to 1 GB. The updates that a disc can fetch over BD-Live are not implemented by libbluray, so such a disc is told that the update failed.
 
 ## The PC

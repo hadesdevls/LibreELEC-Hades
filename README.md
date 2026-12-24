@@ -77,6 +77,7 @@ LibreELEC Hades keeps everything LibreELEC does and adds what a home cinema asks
 - **Subtitles out of the picture:** in the black bar under a wide film, kept where you move them, and matched to the speech when a subtitle file was made for another release.
 - **Picture subtitles** (PGS, VobSub) dimmed where they are too bright, made for HDR or SDR as the film is, resized, and placed where text subtitles go.
 - **Blu-ray Java menus** with nothing to install, in a service apart from Kodi, and BD-Live with a space of its own.
+- **The picture-in-picture commentary of a Blu-ray:** its window over the film, its sound with the film's, and its subtitles (off until you turn it on).
 - **Streams:** a network that stops for a while no longer ends the film; the settings of a film (its tracks, delays and zoom) come back when it plays from another source; and the variety of a language that you prefer plays first (Spanish of Spain or of Latin America, and the same for Portuguese, French and Chinese).
 
 ### A home cinema
