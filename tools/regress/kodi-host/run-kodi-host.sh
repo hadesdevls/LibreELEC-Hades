@@ -3259,6 +3259,8 @@ stage_audio() {
     'Audio position failures: 0/74' || return 1
   check_summary music-factory audio/music/factory '18 music decoder and tag reader choices' \
     'Music factory failures: WAV 0/6, MIME 0/4, tags 0/4, extension 0/4' || return 1
+  check_summary music-scan audio/music/scanner '123 checks of a music scan cut short or without its share' \
+    'Music scan failures: 0/123' || return 1
 }
 
 pulse_monitor_result() {
