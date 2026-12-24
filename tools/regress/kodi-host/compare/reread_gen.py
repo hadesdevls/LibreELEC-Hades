@@ -7,6 +7,7 @@ mapping without libplacebo's headers, for reread_test.cpp.
 Usage: reread_gen.py <Kodi tree> <folder for the pieces>
 """
 from pathlib import Path
+import shutil
 import sys
 
 root, out = Path(sys.argv[1]), Path(sys.argv[2])
@@ -20,7 +21,8 @@ def block(src, head, end='\n}'):
 
 window = (root / 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp').read_text(encoding='utf-8')
 bridge = (root / 'tools/dvbridge/dvbridge_placebo.h').read_text(encoding='utf-8')
-types = '#pragma once\n'
+shutil.copyfile(root / 'tools/dvbridge/dvbridge_shape.h', out / 'dvbridge_shape.h')
+types = '#pragma once\n#include "dvbridge_shape.h"\n#include <cstring>\n'
 for name in ('gamut', 'target', 'curve'):
     types += block(bridge, 'enum dvbridge_hdr10_' + name + ' {', '\n};')
 types += block(bridge, 'struct dvbridge_hdr10_mapping {', '\n};')

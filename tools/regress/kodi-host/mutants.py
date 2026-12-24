@@ -3395,6 +3395,11 @@ MUTANTS = [
     m('displaylut-prime-takes-it', G + 'DisplayLut.h',
       [('      return {false, Kind::SDR, Reason::PRIME_DECODER};', '      return {true, Kind::SDR, Reason::NONE};')],
       {'display_lut': 2}),
+    m('displaylut-sdr-in-hdr-takes-it', G + 'DisplayLut.h',
+      [('      return {false, Kind::SDR, Reason::IN_HDR};', '      return {true, Kind::SDR, Reason::NONE};')],
+      {'display_lut': 2}),
+    m('displaylut-by-hand-not-shorter', G + 'DisplayLut.h',
+      [('ShortName(FileName(path), LINE_NAME - 10) + " + "', 'ShortName(FileName(path)) + " + "')], {'display_lut': 2}),
     m('displaylut-another-displays-lut', G + 'DisplayLut.h',
       [('  return key.empty() ? setting : memory.Of(key, kind);',
         '  return key.empty() || memory.Of(key, kind).empty() ? setting : memory.Of(key, kind);')],
@@ -3571,7 +3576,7 @@ MUTANTS = [
     m('cec-standby-early', 'xbmc/peripherals/devices/PeripheralCecKeys.h',
       [('  return tvReady || (connected && IsRemoteCommand(opcode));', '  return tvReady || connected;')], {'cec-keys': 2}),
     # ---- Hades: the LUT files of the display read off the render thread (DisplayLutLoader.h, lut_src_check.py)
-    m('lut-loader-never-ready', G + 'DisplayLutLoader.h', [('          s.done = true;\n', '')], {'display_lut_loader': 18}),
+    m('lut-loader-never-ready', G + 'DisplayLutLoader.h', [('          s.done = true;\n', '')], {'display_lut_loader': 26}),
     m('lut-loader-stale-given', G + 'DisplayLutLoader.h',
       [('        if (s.asked && !s.done && s.path == path && s.range == range)', '        if (s.asked && !s.done)')],
       {'display_lut_loader': 3}),
@@ -3584,6 +3589,9 @@ MUTANTS = [
       {'display_lut_loader': 6}),
     # (before: the new file asked for before the table of before was let go, so that a read of the other kind that ended
     # meanwhile took it while that table was alive)
+    m('lut-loader-drops-every-kind', G + 'DisplayLutLoader.h',
+      [('    gone = std::move(m_slots[kind].table);\n    m_slots[kind] = Slot();\n',
+        '    gone = std::move(m_slots[kind].table);\n    for (Slot& s : m_slots)\n      s = Slot();\n')], {'display_lut_loader': 4}),
     m('lut-loader-asked-before-freed', G + 'DisplayLutLoader.h',
       [('      if (gone)\n      {\n        lock.unlock();\n        gone.reset();\n        lock.lock();\n      }\n'
         '      s.asked = true;\n      s.path = path;\n      s.range = range;\n',
@@ -3614,13 +3622,19 @@ MUTANTS = [
         '    XMLUtils::GetBoolean(pElement, "dvmmrtable", m_videoDVMmrTable);\n    m_videoDVMmrTableAsked = true;\n')],
       {'mmr_table_choice': 2}),
     m('lut-read-on-render-thread-before', G + 'WinSystemGbmGLESContext.cpp',
-      [('    const auto got = m_lutLoader->Want(kind, d.path, range);',
-        '    std::string readWhy;\n    const auto read = ReadLutFile(d.path, range, readWhy);\n'
-        '    const auto got = m_lutLoader->Want(kind, d.path, range);')], {'lut_src': 1}),
+      [('    const auto got = m_lutLoader->Want(slot, path, range);',
+        '    std::string readWhy;\n    const auto read = ReadLutFile(path, range, readWhy);\n'
+        '    const auto got = m_lutLoader->Want(slot, path, range);')], {'lut_src': 1}),
     m('lut-bridges-hold-old', G + 'WinSystemGbmGLESContext.cpp',
-      [('      if (m_dvBridge)\n        m_dvBridge->SetLut(nullptr);\n      if (m_dvConvertBridge)\n'
-        '        m_dvConvertBridge->SetLut(nullptr);\n      m_lutAsked[kind] = {d.path, range};',
-        '      m_lutAsked[kind] = {d.path, range};')], {'lut_src': 1}),
+      [('      letGo();\n      m_lutAsked[slot] = {path, range};', '      m_lutAsked[slot] = {path, range};')],
+      {'lut_src': 1}),
+    # (3.0: the greys of the display and the steps that are worked out: let go of as the 3D LUT is)
+    m('greys-bridges-hold-old', G + 'WinSystemGbmGLESContext.cpp',
+      [('    letGo();\n    m_lutLoader->Drop(greysSlot);', '    m_lutLoader->Drop(greysSlot);')], {'lut_src': 1}),
+    m('hand-bridges-hold-old', G + 'WinSystemGbmGLESContext.cpp',
+      [('      letGo();\n      m_handSteps.Make(', '      m_handSteps.Make(')], {'lut_src': 1}),
+    m('greys-loading-cached', G + 'WinSystemGbmGLESContext.cpp',
+      [('        m_handNow.greysWhy != Reason::LOADING && m_handSeen', '        m_handSeen')], {'lut_src': 1}),
     m('lut-copy-on-render-thread-before', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
       [('    while (m_lut3dPart < n && (put == 0 || put + slice <= LUT_PART_BYTES))',
         '    while (m_lut3dPart < n)')], {'lut_src': 1}),
@@ -3628,13 +3642,13 @@ MUTANTS = [
       [('    if (m_lutNow.why == Reason::APPLIED && pending && !failed)', '    if (false)')], {'lut_src': 1}),
     # (1.2.1: the 1D LUT)
     m('lut-curve-shaders-kept', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
-      [('  if (want != m_lut3dShaders || curve != m_lut3dCurveShaders || lutDither != m_lutDither)',
+      [('  if (want != m_lut3dShaders || shape != m_lut3dShape || lutDither != m_lutDither)',
         '  if (want != m_lut3dShaders || lutDither != m_lutDither)')],
       {'lut_src': 1}),
     m('lut-dither-8bit-never', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
       [('    lutDither = redBits == 8 && LutDitherTexture();', '    lutDither = false;')], {'lut_src': 1}),
     m('lut-curve-gamut-checked', G + 'WinSystemGbmGLESContext.cpp',
-      [('&d.detail, got.table->curve_only);', '&d.detail);')], {'lut_src': 1}),
+      [('&d.detail, lut->curve_only);', '&d.detail);')], {'lut_src': 1}),
     m('lut-dither-without-lut', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
       [('            ditherActive = ditherActive || lutDithered;\n', '')], {'lut_src': 1}),
     m('lut-loading-cached', G + 'WinSystemGbmGLESContext.cpp',

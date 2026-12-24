@@ -222,6 +222,29 @@ int main()
     Loader::Got got = l.Want(0, "slow-c.cube", 0);
     expect(got.state == Loader::State::LOADING, "asked again after Clear(): read again");
   }
+  expect(g_maxLive <= 3, "never more than a table of each kind and one being read alive (" +
+                             std::to_string(g_maxLive.load()) + ")");
+  {
+    // Hades: the files of both kinds and the tables of greys of both, each its own; one let go, and the others stay
+    Loader l(Read, 4);
+    for (int kind = 0; kind < 4; ++kind)
+    {
+      Loader::Got got = Until(l, kind, "k" + std::to_string(kind) + ".cube", 0);
+      expect(got.table && got.table->path == "k" + std::to_string(kind) + ".cube", "a table of each of four kinds");
+    }
+    expect(g_live == 4, "four tables at once (" + std::to_string(g_live.load()) + " alive)");
+    l.Drop(2);
+    l.Drop(7);
+    expect(g_live == 3, "the table of one kind let go (" + std::to_string(g_live.load()) + " alive)");
+    expect(l.Want(3, "k3.cube", 0).state == Loader::State::READY && l.Want(0, "k0.cube", 0).state == Loader::State::READY,
+           "... and the others stay");
+    // (while its file is read)
+    l.Want(2, "slow-k.cube", 0);
+    std::this_thread::sleep_for(50ms);
+    l.Drop(2);
+    std::this_thread::sleep_for(400ms);
+    expect(!l.Busy() && g_live == 3, "let go while it is read: nothing of it stays (" + std::to_string(g_live.load()) + " alive)");
+  }
   {
     // the loader ends while a read runs: it waits for it, and nothing is left
     auto* l = new Loader(Read);
@@ -231,7 +254,7 @@ int main()
     expect(g_reading == 0, "the read had ended when the loader was gone");
   }
   expect(g_live == 0, "no table left (" + std::to_string(g_live.load()) + ")");
-  expect(g_maxLive <= 3, "never more than a table of each kind and one being read alive (" +
+  expect(g_maxLive <= 5, "never more than a table of each kind and one being read alive (" +
                              std::to_string(g_maxLive.load()) + ")");
   if (failed)
     std::printf("FAILED (%d)\n", failed);

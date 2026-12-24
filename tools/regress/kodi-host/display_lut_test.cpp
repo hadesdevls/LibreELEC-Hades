@@ -203,6 +203,10 @@ int main()
             TakeOf(Output::PRIME).kind == Kind::SDR,
         "a video of the DRM PRIME decoder takes none (no pass of Kodi's video shaders), and says why");
   Check(!TakeOf(Output::NONE).lut && TakeOf(Output::NONE).why == Reason::NONE, "no video: nothing");
+  // (3.0: what the user adjusted is the display's SDR, not SDR inside its HDR)
+  Check(!TakeOf(Output::SDR_IN_HDR).lut && TakeOf(Output::SDR_IN_HDR).why == Reason::IN_HDR &&
+            TakeOf(Output::SDR_IN_HDR).kind == Kind::SDR && static_cast<int>(Reason::IN_HDR) == static_cast<int>(Reason::LOADING) + 1,
+        "an SDR picture that goes out inside HDR takes none, and says why, with a reason after those of before");
 
   // --- what a file says it was made for
   std::string why;
@@ -326,6 +330,11 @@ int main()
     Check(whole && ShortName(std::string(LINE_NAME, 'a')) == std::string(LINE_NAME, 'a'),
           "a name cut between whole UTF-8 letters; one of LINE_NAME kept whole");
   }
+  // (3.0: with the display's own adjustment by hand besides the file)
+  Check(Line("/l/a.cube", Reason::APPLIED, "x", "by hand") == "a.cube + by hand" &&
+            Line("/l/a.cube", Reason::TV_LED, "not applied", "by hand") == "not applied" &&
+            Line("/l/LG C5 #1 2026-11-24 22-00 2.2 F-S XYZLUT+MTX.cube", Reason::APPLIED, "", "by hand").size() <= LINE_NAME,
+        "what is set by hand besides the file is said after its name, in the same line, and only where the file is applied");
   Check(FileName("smb://nas/luts/b.3dl") == "b.3dl" && FileName("C:\\luts\\c.cube") == "c.cube" &&
             FileName("d.cube") == "d.cube",
         "the name of a file without its folders");

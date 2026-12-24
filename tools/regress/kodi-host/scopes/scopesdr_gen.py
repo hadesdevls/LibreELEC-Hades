@@ -32,6 +32,10 @@ types += block(display, 'enum class Eotf\n', '\n};') + block(display, 'enum clas
 types += block(render, 'struct dvbridge_view {', '\n};') + block(render, 'struct dvbridge_picture_info {', '\n};')
 for name in ('gamut', 'target', 'curve'):
     types += block(mapping, 'enum dvbridge_hdr10_' + name + ' {', '\n};')
+# (3.0: the curve by hand is part of it)
+shape = (bridge / 'dvbridge_shape.h').read_text()
+types += next(l for l in shape.split('\n') if l.startswith('#define DVBRIDGE_SHAPE_POINTS ')) + '\n'
+types += block(shape, 'struct dvbridge_shape {', '\n};')
 types += block(mapping, 'struct dvbridge_hdr10_mapping {', '\n};')
 (out / 'scopesdr_types.inc').write_text(types)
 

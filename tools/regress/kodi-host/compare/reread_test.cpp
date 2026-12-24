@@ -88,6 +88,8 @@ struct CWinSystemGbmGLESContext
     KODI::UTILS::PLAYBACK_SUMMARY::State GetState() const { return state; }
   } m_playSummary;
   std::atomic<bool> m_dvProfileChanged{false}, m_profileMappingsChanged{false};
+  std::atomic<unsigned> m_handChanges{0};
+  static void HandTell(const char*, const dvbridge_hdr10_mapping&) {}
   bool m_dvSignalling = false, m_dvMenus = false, m_conversionCopied = false, m_dvConvertMappingPlain = false;
   std::unique_ptr<Bridge> m_dvConvertBridge;
   dvbridge_hdr10_mapping m_dvConvertMapping{}, m_dvLowLatencyMapping{};
