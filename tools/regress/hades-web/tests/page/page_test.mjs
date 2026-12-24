@@ -209,6 +209,8 @@ const LAYOUT = `(() => {
   })()`;
 
 const INDEX = JSON.parse(readFileSync(join(tree, 'lang/index.json'), 'utf8'));
+// (what looks at every language takes long: HADES_LANGS="de_de fr_fr" leaves it in those, for several runs at once)
+const CODES = process.env.HADES_LANGS?.split(' ') || [...INDEX.map(l => l.code), 'qa_zz'];
 
 /** A language that is written from the right and is longer than any: what a page has to hold */
 async function longer(far) {
@@ -225,7 +227,7 @@ async function longer(far) {
   return longer;
 }
 
-const more = sections({LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_});
+const more = sections({CODES, LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_});
 
 // ------------------------------------------------------------------------------- the scenarios
 const SCENARIOS = {
@@ -642,13 +644,12 @@ const SCENARIOS = {
 
   /** Every page at every size, in every language and in one that is written the other way with long words: all of it fits */
   async sizes(far, browser) {
-    const codes = readdirSync(join(tree, 'lang')).filter(f => f !== 'index.json').map(f => f.slice(0, -5));
     await longer(far);
     film(far);
     const page = await enters(far, await browser.page()), long = 'The Extraordinarily Long Voyage of the Lighthouse Keeper and Her Three Unforgettable Dogs';
     for (const [width, height, touch] of [[360, 640, true], [390, 844, true], [844, 390, true], [820, 1180, true], [1440, 900, false]]) {
       await page.size(width, height, touch, touch ? 2 : 1);
-      for (const code of [...codes, 'qa_zz'])
+      for (const code of CODES)
         for (const [name, tab, more] of [['now', 'now'], ['remote', 'remote'], ['long', 'now', {...FILM, title: long, more: 'A film with a long line under its title, 2025'}]]) {
           if (name === 'long' && code !== 'en_gb' && code !== 'qa_zz')
             continue;

@@ -4,13 +4,13 @@
 // The sections of the page that are for more than the remote control, used: Library, Picture, Sound, The PC, the settings
 // and Picture tuning, with the answers of kodi.mjs. sections(tools): the scenarios and the mutants, for page_test.mjs.
 import {createHash, randomBytes} from 'node:crypto';
-import {readFileSync, readdirSync} from 'node:fs';
+import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {KEYED, NAME, sleep} from './browser.mjs';
 import {pq} from '../../../../../packages/mediacenter/hades-web/page/shape.js';
 import {CORRECTION, answers, byHand, guided, lines, measured, pixels, told} from './kodi.mjs';
 
-export function sections({LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
+export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
   const words = code => JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8')), T = words('en_gb');
   const text = (key, more = {}) => (T[key] ?? key).replace(/\{(\w+)\}/g, (_, mark) => more[mark]);
 
@@ -2309,14 +2309,13 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
 
     /** Every section holds what it says: every language and a longer one from the right, on a phone, lying down, a tablet and a computer */
     async fits(far, browser) {
-      const codes = readdirSync(join(tree, 'lang')).filter(f => f !== 'index.json').map(f => f.slice(0, -5));
       const most = await longer(far), page = await enters(far, await browser.page(), 4);
       film(far);
       await house(far, browser);
       const PLACES = [['library'], ...['look', 'meters', 'rules', 'tests'].map(w => ['picture', w]), ['sound'], ['pc'], ['settings', 'dolbyvision'], ['tuning']];
       for (const [width, height, touch] of [[360, 640, true], [844, 390, true], [820, 1180, true], [1440, 900, false]]) {
         await page.size(width, height, touch, touch ? 2 : 1);
-        for (const code of [...codes, 'qa_zz']) {
+        for (const code of CODES) {
           await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
           await page.go(URL_);
           await phase(page, 'in');
