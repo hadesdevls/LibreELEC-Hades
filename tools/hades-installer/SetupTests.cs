@@ -268,7 +268,7 @@ namespace Hades.Installer
         static SettingsCopy MadeCopy(int turn)
         {
             return new SettingsCopy { Files = turn == 4 ? 0 : 18342, Bytes = turn == 4 ? 0 : 1320L << 20, PutAway = turn != 3, LeftOut = turn == 2,
-                                      Where = turn == 5 ? "C:\\Users\\Hades\\Documents\\" + SettingsCopy.NameOf(new DateTime(2026, 12, 22, 5, 6, 7), true) : null };
+                                      Where = turn == 5 ? "E:\\Documents\\" + SettingsCopy.NameOf(new DateTime(2026, 12, 22, 5, 6, 7), true) : null };
         }
 
         static void CaptureSetup(string directory)
