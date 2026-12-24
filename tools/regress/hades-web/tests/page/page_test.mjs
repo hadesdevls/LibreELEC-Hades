@@ -196,6 +196,11 @@ const LAYOUT = `(() => {
     const cols = [...document.querySelectorAll('.look > div')], ends = i => Math.max(...[...cols[i].querySelectorAll('button, .group')].filter(shown).map(e => e.getBoundingClientRect().bottom));
     if (cols.length === 4 && shown(cols[0]) && cols[1].getBoundingClientRect().top < cols[0].getBoundingClientRect().bottom && Math.abs(ends(1) - ends(3)) > 1)
       bad.push('the columns do not end together: ' + Math.round(ends(1)) + ' ' + Math.round(ends(3)));
+    // (the names of the profiles in Picture tuning: whole, though there may be more lines of them than there is room for)
+    for (const b of [...document.querySelectorAll('.st-top .pills button')].filter(shown)) {
+      const r = b.getBoundingClientRect(), a = b.parentElement.getBoundingClientRect();
+      if (r.left < a.left - 1 || r.right > a.right + 1 || b.scrollWidth > b.clientWidth + 1) bad.push('a profile is cut: ' + b.textContent);
+    }
     for (const b of [...document.querySelectorAll('#app button')].filter(shown)) {
       const r = b.getBoundingClientRect();
       if (r.width < 40 || r.height < 40) bad.push('small for a finger: ' + (b.ariaLabel || b.textContent) + ' ' + Math.round(r.width) + ' x ' + Math.round(r.height));

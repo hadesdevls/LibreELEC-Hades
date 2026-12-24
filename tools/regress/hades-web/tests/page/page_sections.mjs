@@ -2168,7 +2168,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       film(far);
       await house(far, browser);
       await section(page, 'tuning', '.st-body');
-      check(await page.until(`document.querySelector('.screen:not([data-empty])') && document.querySelectorAll('.stats dd').length === 3`), 'tuning: everything in sight');
+      check(await page.until(`document.querySelector('.screen:not([data-empty]) .cut:not([hidden])') && document.querySelectorAll('.stats dd').length === 3`), 'tuning: everything in sight');
       check(await page.run(`document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth`), 'tuning: in one screen');
       // only the keys: every control is reached, and none keeps the focus
       const names = new Set();
@@ -2197,6 +2197,29 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       check(await page.until(`!document.querySelector('.sheet')`), 'tuning: Escape');
       await press(page, 'tuning.colour');
       check(await page.until(`document.querySelector('.st-in .set')`), 'tuning: the settings beside it');
+
+      // the profiles: as many as there may be, with names as long as they may be. All are read whole, and the one in use is seen
+      const names40 = Array.from({length: 16}, (_, i) => `${['Films at night, with the corridor lit', 'Dark room', 'Schwarzweißfilmwiedergabeeinstellungen'][i % 3]} ${i}`.slice(0, 40));
+      await house(far, browser, 0, tells => (tells[137].list = names40.map(n => ({...tells[137].list[0], n})), tells));
+      far.tell('pic', 3, pic({v: 5, profile: 15, by: 'hand', name: names40[15]}));
+      for (const [width, height] of [[1180, 720], [1280, 800], [1920, 1080]]) {
+        await page.size(width, height, false, 1);
+        await page.go(URL_);
+        await phase(page, 'in');
+        await section(page, 'tuning', '.st-body');
+        check(await page.until(`document.querySelectorAll('.st-top .pills button').length === 18`), `tuning: ${width}, all the profiles`);
+        await sleep(400);
+        const out = await page.run(LAYOUT);
+        check(out.length === 0, `tuning: ${width}, with long names: ${out.join('; ')}`);
+        check(await page.run(`(() => { const b = document.querySelector('.st-top [aria-pressed=true]'), r = b.getBoundingClientRect(), a = b.parentElement.getBoundingClientRect();
+          return b.dataset.id === '15' && r.top >= a.top - 1 && r.bottom <= a.bottom + 1; })()`), `tuning: ${width}, the profile in use is in sight`);
+        check(await page.run(`(() => { const r = document.querySelector('.st-mid .save').getBoundingClientRect(), a = document.querySelector('.st-mid').getBoundingClientRect(); return r.height > 40 && r.bottom <= a.bottom; })()`),
+          `tuning: ${width}, and what is tried can be kept at any moment`);
+        check(await page.run(`document.documentElement.scrollHeight <= innerHeight`), `tuning: ${width}, and it is one screen`);
+        const room = await page.run(`document.querySelector('.st-body').getBoundingClientRect().height`);
+        check(room > 300, `tuning: ${width}, and the names leave room for the rest: ${room}`);
+        await page.shot(join(pictures, `tuning-names-${width}.png`));
+      }
       return [page];
     },
 
@@ -2784,6 +2807,11 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'art-at-the-end': ['lying', 'page.css', `top:12px;inset-inline-start:var(--g);height:calc(38svh`, `top:12px;inset-inline-end:var(--g);height:calc(38svh`, /the picture under a button|something is over it/],
     'columns-apart': ['columns', 'page.css', `.look .graph.grows{flex:1 1 auto}`, ``, /the curve takes what is left/],
     'lines-apart': ['columns', 'page.css', `.look>div:nth-child(4)>.group{flex:1;display:flex;flex-direction:column}`, ``, /do not end together/],
+    'one-line-of-names': ['tuning', 'page.css', `.st-top .pills{flex:1 0 100%;flex-wrap:wrap;`, `.st-top .pills{flex:1 0 100%;`, /a profile is cut/],
+    'names-all-over': ['tuning', 'page.css', `max-height:128px;`, ``, /the names leave room/],
+    'name-out-of-sight': ['tuning', 'kit.js', `node.scrollTop += (one.top`, `node.scrollTop += 0 * (one.top`, /the profile in use is in sight/],
+    'rail-too-tall': ['tuning', 'page.css', `flex:0 1 72px;min-height:46px;`, `min-height:72px;`, /it is one screen/],
+    'save-further-down': ['tuning', 'page.css', `.st-mid .save{bottom:0;z-index:2}`, `.st-mid .save{position:static}`, /kept at any moment/],
     'sorts-under-finger': ['sorts', 'queue.js', `if (held)\n      return; // (nothing changes`, `if (false)\n      return; // (nothing changes`, /nothing changes under a finger|the list changes meanwhile/],
     'sorts-narrow': ['sorts', 'page.css', `.group.moves .row[data-at]>:first-child{display:none}`, ``, /room for the title on a phone/],
     'sorts-by-place': ['sorts', 'queue.js', `const place = after < at ? after + 1 : after;`, `const place = to;`, /the list changes meanwhile|among those that there are/],

@@ -92,6 +92,8 @@ const chosen = node => {
   const one = node.querySelector('[aria-pressed=true]')?.getBoundingClientRect(), all = node.getBoundingClientRect();
   if (one?.width && (one.left < all.left + 4 || one.right > all.right - 4))
     node.scrollLeft += (one.left + one.right - all.left - all.right) / 2;
+  if (one?.height && (one.top < all.top || one.bottom > all.bottom))
+    node.scrollTop += (one.top + one.bottom - all.top - all.bottom) / 2;
 };
 /** One of a few, in sight: options [[id, name]] */
 export function seg(name, options, pick, now) {
