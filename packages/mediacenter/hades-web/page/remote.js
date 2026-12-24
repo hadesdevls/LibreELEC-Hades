@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026-present Hades
 //
-// The remote control: what has the focus on the TV, the disc (arrows, OK, and the volume around it) and the keys. It is
-// a section of its own, and stays beside the others on a wide screen.
+// The remote control: what has the focus on the TV, the disc (arrows, OK, and the volume round it) and the keys. It is a
+// section of its own, and stays beside the others on a wide screen.
 import {el, set, svg, button, icon, shortcut, covered, draw, hide, snug, snugly} from './dom.js';
 import {state, level, order, picture, isBusy} from './link.js';
 import {act} from './act.js';
@@ -77,14 +77,18 @@ function held(node, run, {after = 420, every = 130} = {}) {
   return node;
 }
 
+// The disc is drawn in 320 x 320: the eclipse with the arrows in the middle (.hub, 97 from its centre to its edge), and
+// everything of the volume on one circle round it, at 150. Over the top, the arc; below, where the arc ends, less, the
+// sound itself and more (.volk). From the one to the other there is room for a finger, and nothing is over anything
+const FROM = 160, TURN = 220; // where the arc begins, and how far it goes, in degrees
 const at = v => {
-  const a = (135 + 270 * v) * Math.PI / 180;
+  const a = (FROM + TURN * v) * Math.PI / 180;
   return [160 + 150 * Math.cos(a), 160 + 150 * Math.sin(a)];
 };
-const arc = v => `M${at(0)}A150 150 0 ${270 * v > 180 ? 1 : 0} 1 ${at(v)}`;
+const arc = v => `M${at(0)}A150 150 0 ${TURN * v > 180 ? 1 : 0} 1 ${at(v)}`;
 
 export function disc() {
-  const drawn = svg('svg', {viewBox: '0 0 320 320', 'aria-hidden': 'true'}), says = el('span', {class: 'vols num'}), sun = el('span', {class: 'sun'});
+  const drawn = svg('svg', {viewBox: '0 0 320 320', 'aria-hidden': 'true'}), says = el('span', {class: 'vols'}), sun = el('span', {class: 'sun'});
   const key = (cls, op, name) => held(button({name: t(name), icon: op, bare: true, class: cls, run: () => press(op)}), () => press(op));
   const ok = el('button', {type: 'button', class: 'o', text: t('ok'), on: {click: e => {
     if (e.detail > 0)
@@ -96,7 +100,10 @@ export function disc() {
   const vol = (cls, by, name, drawing) =>
     held(button({name: t(name), icon: drawing, bare: true, class: `volk ${cls}`, run: () => louder(by)}), () => louder(by));
   const less = vol('a', -1, 'volume.down', 'minus'), more = vol('b', 1, 'volume.up', 'plus');
-  const node = el('div', {class: 'disc', dir: 'ltr'}, drawn, hub, sun, less, more, says);
+  const count = el('span', {class: 'num', 'aria-hidden': 'true'});
+  const mute = button({name: t('mute'), icon: 'speaker', bare: true, class: 'volk c', run: () => act('mute')});
+  mute.append(count);
+  const node = el('div', {class: 'disc', dir: 'ltr'}, drawn, hub, sun, less, mute, more, says);
   ring(node, sun);
   let shown = '', until = 0, local = 0;
   const paint = () => {
@@ -105,14 +112,19 @@ export function disc() {
     if (key === shown)
       return;
     shown = key;
-    const base = {fill: 'none', 'stroke-width': 5, 'stroke-linecap': 'round'}, [x, y] = at(form === 'steps' ? 0.5 : v);
-    drawn.replaceChildren(
-      svg('path', {d: arc(0.9999), class: `rail-${form}`, ...base, 'stroke-dasharray': form === 'steps' ? '1 15' : null}),
-      ...form === 'level' ? [svg('path', {d: arc(Math.max(0.001, v)), class: muted ? 'mutes' : 'sounds', ...base})] : [],
-      ...form !== 'theirs' ? [svg('circle', {cx: x, cy: y, r: 17, class: 'halo'}), svg('circle', {cx: x, cy: y, r: 10.5, class: 'knob'})] : []);
-    hide(less, form === 'theirs');
-    hide(more, form === 'theirs');
-    says.textContent = volumeWord();
+    // (an arc only where there is a level to turn: nobody knows it of an amplifier, nor of what is set on the TV)
+    const base = {fill: 'none', 'stroke-width': 5, 'stroke-linecap': 'round'}, [x, y] = at(v);
+    drawn.replaceChildren(...form !== 'level' ? [] : [
+      svg('path', {d: arc(0.9999), class: 'arc', ...base}),
+      svg('path', {d: arc(Math.max(0.001, v)), class: muted ? 'mutes' : 'sounds', ...base}),
+      svg('circle', {cx: x, cy: y, r: 17, class: 'halo'}), svg('circle', {cx: x, cy: y, r: 10.5, class: 'knob'})]);
+    for (const one of [less, mute, more])
+      hide(one, form === 'theirs');
+    set(node, {'data-form': form});
+    set(mute, {'aria-pressed': String(!!muted)});
+    draw(mute, muted ? 'silent' : 'speaker');
+    count.textContent = form === 'level' ? Math.round(v * 100) : '';
+    set(says, {class: form === 'level' ? 'vols sr' : 'vols', text: form === 'steps' && muted ? t('muted') : volumeWord()});
   };
   words.add(() => {
     until = 0;
@@ -129,32 +141,34 @@ export function disc() {
     if (e.button || e.target.closest('.volk'))
       return;
     const r = node.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const far = Math.hypot(e.clientX - cx, e.clientY - cy) / r.width;
     let move, up = () => {};
-    if (Math.hypot(e.clientX - cx, e.clientY - cy) / r.width > 0.375) {
-      if (state.vol?.form !== 'level')
+    if (far > 0.385) {
+      const angle = q => (Math.atan2(q.clientY - cy, q.clientX - cx) * 180 / Math.PI - FROM + 720) % 360;
+      let before = angle(e), v = state.vol?.level, moved = 0;
+      // (on the arc, or a little past its ends: below it there is none)
+      if (state.vol?.form !== 'level' || far > 0.56 || before > TURN + 12 && before < 348)
         return;
-      const angle = q => (Math.atan2(q.clientY - cy, q.clientX - cx) * 180 / Math.PI - 135 + 720) % 360;
-      let before = angle(e), v = state.vol.level, moved = 0;
+      const there = before > 348 ? 0 : before / TURN * 100;
       move = q => {
         const a = angle(q), step = (a - before + 540) % 360 - 180;
         before = a;
         moved += Math.abs(step);
-        v = Math.max(0, Math.min(100, v + step / 2.7));
+        v = Math.max(0, Math.min(100, v + step / TURN * 100));
         if (moved < 2)
           return;
         local = Math.round(v);
         until = performance.now() + 1200;
         state.vol.muted = false;
         paint();
-        says.textContent = t('volume.at', {level: local});
         order('volumeto', local);
       };
-      up = () => moved < 2 && louder(before / 2.7 > state.vol.level ? 1 : -1);
+      up = () => moved < 2 && louder(there > state.vol.level ? 1 : -1);
     } else {
       let n = 0;
       move = q => {
-        const dx = q.clientX - e.clientX, dy = q.clientY - e.clientY, far = Math.max(Math.abs(dx), Math.abs(dy)), s = Math.floor((far + 12) / 46);
-        if (far <= 30 || s <= n)
+        const dx = q.clientX - e.clientX, dy = q.clientY - e.clientY, gone = Math.max(Math.abs(dx), Math.abs(dy)), s = Math.floor((gone + 12) / 46);
+        if (gone <= 30 || s <= n)
           return;
         n = s;
         swiped = performance.now();

@@ -133,6 +133,7 @@ export function volume() {
     hide(mute, form === 'theirs');
     set(word, {text: form === 'theirs' ? t('volume.why') : form === 'steps' ? t('volume.steps') : '', hidden: form === 'level'});
     set(mute, {'aria-pressed': String(!!muted)});
+    draw(mute, muted ? 'silent' : 'speaker');
     if (form === 'level') {
       if (performance.now() > until) {
         slider.value = at;
