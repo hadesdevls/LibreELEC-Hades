@@ -777,7 +777,7 @@ Changes are tried first. A setting that may leave the screen black asks whether 
 
 **For home automation.** A program of your home can have a key of its own, which does only what you tick when you make it, pausing the film for example, and learns nothing of what plays. The TV asks before the key is made. The page shows it once, to the phone that made it.
 
-**Where.** *Settings > Services > Control > Hades in your browser*, off by default. The phone has to be on the same home network, and the firewall (*Settings > LibreELEC > Network*) must not be set to Public. The page is in English or Spanish. It cannot turn the PC on: no browser can. Apps such as Kore and Yatse work as before and do not need this. [Known limits](known-limits.md#hades-in-your-browser) and [the settings](settings.md#services--control) have the details.
+**Where.** *Settings > Services > Control > Hades in your browser*, off by default. The phone has to be on the same home network, and the firewall (*Settings > LibreELEC > Network*) must not be set to Public. The page opens in the language of the phone or of the computer, and you can choose another of its 72. It cannot turn the PC on: no browser can. Apps such as Kore and Yatse work as before and do not need this. [Known limits](known-limits.md#hades-in-your-browser) and [the settings](settings.md#services--control) have the details.
 
 ## The system
 
