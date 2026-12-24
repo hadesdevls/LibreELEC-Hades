@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:06:43 +0000
+Subject: [PATCH] [Hades][Subtitles] Ask the add-ons for subtitles without the
+ window
+
+The address that an add-on is asked and how what it brings is kept come
+out of the methods of the window, which uses them as before.
+---
+ xbmc/video/dialogs/GUIDialogSubtitles.cpp | 40 +++++++++++++++--------
+ xbmc/video/dialogs/GUIDialogSubtitles.h   | 18 +++++++++-
+ 2 files changed, 43 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/video/dialogs/GUIDialogSubtitles.cpp b/xbmc/video/dialogs/GUIDialogSubtitles.cpp
+index c0b051f988a091867b3656e74fe263a99a36176c..70f01616419253d7ea2fad6f7e2b5d4104e94da1 100644
+--- a/xbmc/video/dialogs/GUIDialogSubtitles.cpp
++++ b/xbmc/video/dialogs/GUIDialogSubtitles.cpp
+@@ -354,7 +354,12 @@ void CGUIDialogSubtitles::Search(const std::string &search/*=""*/)
+   UpdateStatus(SEARCHING);
+   ClearSubtitles();
+ 
+-  CURL url("plugin://" + m_currentService + "/");
++  AddJob(new CSubtitlesJob(SearchUrl(m_currentService, search), ""));
++}
++
++CURL CGUIDialogSubtitles::SearchUrl(const std::string& service, const std::string& search)
++{
++  CURL url("plugin://" + service + "/");
+   if (!search.empty())
+   {
+     url.SetOption("action", "manualsearch");
+@@ -393,8 +398,7 @@ void CGUIDialogSubtitles::Search(const std::string &search/*=""*/)
+     preferredLanguage = g_langInfo.GetEnglishLanguageName();
+ 
+   url.SetOption("preferredlanguage", preferredLanguage);
+-
+-  AddJob(new CSubtitlesJob(url, ""));
++  return url;
+ }
+ 
+ void CGUIDialogSubtitles::OnJobComplete(unsigned int jobID, bool success, CJob *job)
+@@ -548,6 +552,19 @@ void CGUIDialogSubtitles::OnDownloadComplete(const CFileItemList *items, const s
+     return;
+   }
+ 
++  Keep(*items, language);
++
++  // Notify window manager that a subtitle was downloaded
++  CGUIMessage msg(GUI_MSG_SUBTITLE_DOWNLOADED, 0, 0);
++  CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
++
++  // Close the window
++  Close();
++}
++
++bool CGUIDialogSubtitles::Keep(const CFileItemList& items, const std::string& language)
++{
++  bool kept = false;
+   SUBTITLE_STORAGEMODE storageMode = (SUBTITLE_STORAGEMODE) CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_SUBTITLES_STORAGEMODE);
+ 
+   // Get (unstacked) path
+@@ -580,11 +597,11 @@ void CGUIDialogSubtitles::OnDownloadComplete(const CFileItemList *items, const s
+       strCurrentFilePath = URIUtils::GetDirectory(strCurrentFile);
+ 
+     // Handle stacks
+-    if (g_application.CurrentFileItem().IsStack() && items->Size() > 1)
++    if (g_application.CurrentFileItem().IsStack() && items.Size() > 1)
+     {
+       CStackDirectory::GetPaths(g_application.CurrentFileItem().GetDynPath(), vecFiles);
+       // Make sure (stack) size is the same as the size of the items handed to us, else fallback to single item
+-      if (items->Size() != (int) vecFiles.size())
++      if (items.Size() != static_cast<int>(vecFiles.size()))
+       {
+         vecFiles.clear();
+         vecFiles.push_back(strCurrentFile);
+@@ -611,9 +628,9 @@ void CGUIDialogSubtitles::OnDownloadComplete(const CFileItemList *items, const s
+   CLangCodeExpander::ConvertToISO6391(language, strSubLang);
+ 
+   // Iterate over all items to transfer
+-  for (unsigned int i = 0; i < vecFiles.size() && i < (unsigned int) items->Size(); i++)
++  for (unsigned int i = 0; i < vecFiles.size() && i < static_cast<unsigned int>(items.Size()); i++)
+   {
+-    std::string strUrl = items->Get(i)->GetPath();
++    std::string strUrl = items.Get(i)->GetPath();
+     std::string strFileName = URIUtils::GetFileName(vecFiles[i]);
+     URIUtils::RemoveExtension(strFileName);
+ 
+@@ -635,6 +652,7 @@ void CGUIDialogSubtitles::OnDownloadComplete(const CFileItemList *items, const s
+     }
+     else
+     {
++      kept = true;
+       if (strDestPath != strDownloadPath)
+       {
+         // Handle URL encoding:
+@@ -683,13 +701,7 @@ void CGUIDialogSubtitles::OnDownloadComplete(const CFileItemList *items, const s
+         SetSubtitles(strDestFile);
+     }
+   }
+-
+-  // Notify window manager that a subtitle was downloaded
+-  CGUIMessage msg(GUI_MSG_SUBTITLE_DOWNLOADED, 0, 0);
+-  CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+-
+-  // Close the window
+-  Close();
++  return kept;
+ }
+ 
+ void CGUIDialogSubtitles::ClearSubtitles()
+diff --git a/xbmc/video/dialogs/GUIDialogSubtitles.h b/xbmc/video/dialogs/GUIDialogSubtitles.h
+index 0f1209775d2920e220009ab4243a3d4fff3de02f..1316e932f1ab9bd61afb5bf5418f3914545ec8f4 100644
+--- a/xbmc/video/dialogs/GUIDialogSubtitles.h
++++ b/xbmc/video/dialogs/GUIDialogSubtitles.h
+@@ -22,6 +22,7 @@ enum SUBTITLE_STORAGEMODE
+ 
+ class CFileItem;
+ class CFileItemList;
++class CURL;
+ 
+ class CGUIDialogSubtitles : public CGUIDialog, CJobQueue
+ {
+@@ -31,6 +32,21 @@ public:
+   bool OnMessage(CGUIMessage& message) override;
+   void OnInitWindow() override;
+ 
++  /*!
++   \brief Hades: what an add-on that finds subtitles is asked, for the video that plays
++   \param service the id of the add-on
++   \param search what to look for, or empty: the video itself
++  */
++  static CURL SearchUrl(const std::string& service, const std::string& search);
++
++  /*!
++   \brief Hades: keeps the subtitles that an add-on brought where the settings say, and shows them with the video
++   \param items what the add-on brought
++   \param language the name of their language
++   \return whether one was kept
++  */
++  static bool Keep(const CFileItemList& items, const std::string& language);
++
+ protected:
+   void Process(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
+   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
+@@ -58,7 +74,7 @@ protected:
+   */
+   void OnSubtitleServiceContextMenu(int itemIdx);
+ 
+-  void SetSubtitles(const std::string &subtitle);
++  static void SetSubtitles(const std::string& subtitle);
+ 
+   CCriticalSection m_critsection;
+   CFileItemList* m_subtitles;
