@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:26:03 +0000
+Subject: [PATCH] [Hades][GLES] Tell the edges of the chroma by codes in any
+ texture
+
+The overshoot beside an edge of the chroma is left where it is less than
+a code of 8 bits, so the shader is told how many of those 1.0 of the
+texture is. Samples of 10 or 12 bits that the processor decodes are in
+the low bits of a texture of 16, whose codes go up to 2^bits - 1. The
+renderer gives such a texture the depth of its samples, and that was
+taken for one that the samples fill: a code was then 64 times what it
+is with 10 bits, and nothing but the widest overshoot was taken out of
+a film of 10 bits decoded in software.
+
+Fixes: cc5003e5e3a0 ("[Hades][GLES] Take the overshoot out of the edges of the chroma")
+---
+ .../VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp    | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+index 1aab5fefa57bea91e454493e8ff6a7aa14f95e27..9fa57aa1d6ed468af0795aa4e8e9296c8c8d2df3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+@@ -381,10 +381,11 @@ void BaseYUV2RGBGLSLShader::SetColParams(AVColorSpace colSpace, int bits, bool l
+       .SetSourceBitDepth(bits)
+       .SetSourceLimitedRange(limited)
+       .SetSourceTextureBitDepth(textureBits, high ? Packing::HIGH_BITS : Packing::NORMALIZED);
+-  // Hades: (samples in the low bits of their texture fill a part of its range)
+-  m_chromaCodes = textureBits > bits && !high
+-                      ? 256.0f * static_cast<float>((1 << textureBits) - 1) / static_cast<float>((1 << bits) - 1)
+-                      : 256.0f;
++  // Hades: samples of 10 or 12 bits in the low bits of 16 fill a part of the range of their texture
++  // (as CConvertMatrix scales them: a texture of more than 8 bits holds codes up to 2^bits - 1)
++  m_chromaCodes = 256.0f;
++  if (textureBits > 8)
++    m_chromaCodes *= 65535.0f / static_cast<float>((1 << textureBits) - 1);
+ }
+ 
+ void BaseYUV2RGBGLSLShader::SetDisplayMetadata(bool hasDisplayMetadata,
