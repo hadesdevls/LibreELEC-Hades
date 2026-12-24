@@ -7,9 +7,11 @@
 partition table and the firmware. The installer (/usr/bin/installer) asks the person, makes the file systems and copies
 the system; this program looks, says and changes.
 
-  hades-beside list                       the disks: <device>|<sequence number>|<state>|<what it is, for a menu>
+  hades-beside list [<file>]              the disks: <device>|<sequence number>|<state>|<what it is, for a menu>; and into
+                                          the file what the screens show of them (hades-installer-screen)
   hades-beside look <disk>                what a person is told of that disk
-  hades-beside serials                    the disks and their serial numbers, for a menu: <device>|<serial number>
+  hades-beside serials [<file>]           the disks, for a menu: <device>|<serial number>|<model>|<bytes>; and the file, as list
+                                          does, without what is for "beside another system"
   hades-beside card <disk>                what a disk is, and what is on it, before all of it is erased
   hades-beside sizes <disk>               how much it can take: <MB>|<text>, the one offered first marked with *
   hades-beside confirm <disk> <MB>        what stays and what is added; the first line is the plan that begin takes
@@ -87,11 +89,21 @@ H = library()
 
 
 class Refused(Exception):
-    '''Why this is not done, for the person. state: what the list says of the disk then.'''
+    '''Why this is not done, for the person. state: what the list says of the disk then. say: the same for a screen of the
+    installer (hades-installer-screen), in the language of the person: the number of a text of LibreELEC-settings and what
+    goes into it.'''
 
-    def __init__(self, text, state='no'):
+    def __init__(self, text, state='no', say=(35141,)):
         super().__init__(text)
-        self.state = state
+        self.state, self.say = state, say
+
+
+def say(*what):
+    '''What a screen says of how this ended, for the installer: to the file that it named (HADES_SAID).'''
+    path = os.environ.get('HADES_SAID')
+    if path:
+        with contextlib.suppress(OSError), open(path, 'w', encoding='utf-8') as f:
+            f.write('\t'.join(''.join(c if c.isprintable() else ' ' for c in str(x)) for x in what) + '\n')
 
 
 def gb(n):
@@ -126,24 +138,27 @@ class Table:
         mbr = read(0, 512)
         if len(mbr) < 512 or mbr[510:512] != b'\x55\xaa':
             raise Refused('This disk has no partition table of the kind that LibreELEC Hades needs beside another system (GPT). '
-                          'Making one would erase the disk, so nothing is done here.')
+                          'Making one would erase the disk, so nothing is done here.',
+                           say=TABLE)
         kinds = [mbr[446 + 16 * i + 4] for i in range(4)]
         if 0xEE not in kinds:
             raise Refused('The partition table of this disk is of the old kind (MBR). LibreELEC Hades needs one of the new kind '
-                          '(GPT) to go beside another system, and changing it would put that system at risk.')
+                          '(GPT) to go beside another system, and changing it would put that system at risk.',
+                           say=TABLE)
         if any(k not in (0, 0xEE) for k in kinds):
             raise Refused('This disk has two partition tables at once (a hybrid MBR). Changing one of them alone would leave them '
-                          'saying different things, so nothing is done here.')
+                          'saying different things, so nothing is done here.',
+                           say=TABLE)
         self.head = self._header(read, 1)
         if not self.head:
-            raise Refused(DAMAGED, 'damaged')
+            raise Refused(DAMAGED, 'damaged', TABLE)
         self.alternate = struct.unpack_from('<Q', self.head, 32)[0]
         self.tail = self._header(read, self.alternate)
         if not self.tail or struct.unpack_from('<Q', self.tail, 32)[0] != 1:
-            raise Refused(DAMAGED, 'damaged')
+            raise Refused(DAMAGED, 'damaged', TABLE)
         # (all that both have to say: the revision, the usable sectors, the disk, the number and size of the entries, their sum)
         if any(self.head[a:b] != self.tail[a:b] for a, b in ((8, 12), (40, 72), (80, 92))):
-            raise Refused(DAMAGED, 'damaged')
+            raise Refused(DAMAGED, 'damaged', TABLE)
         self.first, self.last = struct.unpack_from('<QQ', self.head, 40)
         self.guid = str(uuid.UUID(bytes_le=bytes(self.head[56:72])))
         self.count, self.entry = struct.unpack_from('<II', self.head, 80)
@@ -153,23 +168,24 @@ class Table:
         copies = [read(p * sector, self.blocks * sector) for p in self.places]
         if any(binascii.crc32(c[:self.bytes]) != struct.unpack_from('<I', self.head, 88)[0] or len(c) != self.blocks * sector
                for c in copies):
-            raise Refused(DAMAGED, 'damaged')
+            raise Refused(DAMAGED, 'damaged', TABLE)
         self.entries = copies[0][:self.bytes]
         self.rest = [c[self.bytes:] for c in copies]
         if self.alternate != size // sector - 1:
             # (the disk of a RAID of the motherboard shows the table of the whole RAID, and what describes the RAID after it)
             raise Refused(f'The partition table of this disk is for a disk of {gb((self.alternate + 1) * sector)}, and this one has '
                           f'{gb(size)}. A disk that is a part of a RAID of the motherboard looks like that, and so does the copy of a '
-                          'smaller disk. Nothing is changed on it.')
+                          'smaller disk. Nothing is changed on it.',
+                           say=TABLE)
         ends = self.places[0] + self.blocks
         if not (2 <= self.places[0] and ends <= self.first <= self.last < self.places[1] and
                 self.places[1] + self.blocks <= self.alternate):
-            raise Refused(DAMAGED, 'damaged')
+            raise Refused(DAMAGED, 'damaged', TABLE)
         self.parts = self._parts(self.entries)
         by_place = sorted(self.parts, key=lambda e: e.first)
         if any(e.last < e.first or e.first < self.first or e.last > self.last for e in by_place) or \
                 any(a.last >= b.first for a, b in zip(by_place, by_place[1:])):
-            raise Refused(DAMAGED, 'damaged')
+            raise Refused(DAMAGED, 'damaged', TABLE)
 
     def _header(self, read, lba):
         '''The sector of a header that is whole and at its place, or None.'''
@@ -238,6 +254,7 @@ class Table:
         return None
 
 
+TABLE = (35140,)     # (what a screen says of a table that is not changed)
 DAMAGED = ('The two copies of the partition table of this disk are not both whole and the same. Nothing is changed on a disk like '
            'that: check it first with the disk tool of the system that is on it.')
 
@@ -301,6 +318,9 @@ class Fat:
             d = self.bytes(e[1], 4 * MIB)
         return self._entries(d)
 
+    def root_names(self):
+        return self._entries(self.root)
+
     def _entries(self, d):
         # (the high half of the cluster is of FAT32 alone)
         return {x.name.lower(): (x.name, x.first | (struct.unpack_from('<H', d, x.offset + 20)[0] << 16 if self.bits == 32 else 0),
@@ -345,7 +365,8 @@ class Look:
         self.disk, self.read, self.size, self.sector = disk, read, size, sector
         if sector not in (512, 4096):
             raise Refused(f'The sectors of this disk are of {sector} bytes: LibreELEC Hades is only put beside another system on '
-                          'disks with sectors of 512 or 4096 bytes.')
+                          'disks with sectors of 512 or 4096 bytes.',
+                           say=TABLE)
         self.table = t = Table(read, size, sector)
         self.pair = t.ours()
         others = [e for e in t.parts if not self.pair or e.number not in [p.number for p in self.pair]]
@@ -358,12 +379,12 @@ class Look:
                 folders.update((f.list(('EFI',)) if f else None) or {})
         if any(e.type in WINDOWS_TYPES for e in others) or 'microsoft' in folders or 'BitLocker' in self.kinds.values():
             raise Refused('Windows is on this disk. LibreELEC Hades is not put beside Windows: use another disk, or a USB drive, and '
-                          'Windows stays as it is.')
+                          'Windows stays as it is.', say=(35137,))
         if 'RAID' in self.kinds.values() or any(e.type == 'a19d880f-05fc-4d3b-a006-743f0f84911e' for e in others):
-            raise Refused('This disk is a part of a RAID. Its free space belongs to that RAID, so nothing is put on it.')
+            raise Refused('This disk is a part of a RAID. Its free space belongs to that RAID, so nothing is put on it.', say=(35029,))
         if any(f and is_hades(f) for f in self.fats.values()):
             raise Refused('LibreELEC Hades is on this disk already, from another installer. To update it, start it and use Settings > '
-                          'LibreELEC > Updates: your settings stay.')
+                          'LibreELEC > Updates: your settings stay.', say=(35118,))
         self.systems = self._systems(efi, folders)
 
     def _systems(self, efi, folders):
@@ -378,7 +399,8 @@ class Look:
                 names.append(''.join(c for c in e.description if c.isprintable())[:40].strip())
         if not names:
             names = [n[0] for k, n in sorted(folders.items()) if n[3] and k != 'boot']
-        return list(dict.fromkeys(n for n in names if n))
+        # (as the list of the disks says them)
+        return list(dict.fromkeys(LOADERS.get(n.lower(), n) for n in names if n))
 
     @property
     def free(self):
@@ -423,7 +445,7 @@ def disks():
 def disk_of(path):
     d = next((x for x in disks() if x.path == path), None)
     if d is None:
-        raise Refused('This disk is not there any more, or it is the drive that this installer runs from.')
+        raise Refused('This disk is not there any more, or it is the drive that this installer runs from.', say=(35064,))
     return d
 
 
@@ -447,13 +469,13 @@ def card(d):
 def usable(d):
     '''What of the disk itself keeps this program away.'''
     if d.readonly:
-        raise Refused('This disk can only be read.')
+        raise Refused('This disk can only be read.', say=(35030,))
     # (d.system: also a swap, or a file system on something that is made of partitions of it)
     if d.mounts or d.system:
-        raise Refused(IN_USE)
+        raise Refused(IN_USE, say=(35032,))
     if d.holders or any(p == d.path or t.endswith('_raid_member') for p, t in d.members):
         raise Refused('This disk is a part of something larger (a RAID or another group of disks). Its free space belongs to that, '
-                      'so nothing is put on it.')
+                      'so nothing is put on it.', say=(35029,))
 
 
 @contextlib.contextmanager
@@ -464,7 +486,7 @@ def opened(path, seq=None, write=False):
         fd = os.open(path, (os.O_RDWR | os.O_EXCL if write else os.O_RDONLY) | os.O_CLOEXEC)
     except OSError as e:
         if e.errno == errno.EBUSY:
-            raise Refused(IN_USE) from None
+            raise Refused(IN_USE, say=(35032,)) from None
         raise
     try:
         st = os.fstat(fd)
@@ -472,7 +494,7 @@ def opened(path, seq=None, write=False):
             size, sector = struct.unpack('<Q', fcntl.ioctl(fd, H.BLKGETSIZE64, bytes(8)))[0], H.logical_sector(fd)
             if write and (not seq or str(H.device_seq(fd)) != seq):
                 raise Refused('This is no longer the disk that was chosen (it was taken out, or another one is in its place). '
-                              'Nothing was written.')
+                              'Nothing was written.', say=(35064,))
         elif stat.S_ISREG(st.st_mode) and FILE_SECTOR:
             size, sector = st.st_size, FILE_SECTOR
         else:
@@ -480,6 +502,190 @@ def opened(path, seq=None, write=False):
         yield (lambda at, n: os.pread(fd, n, at)), size, sector or 0, fd
     finally:
         os.close(fd)
+
+
+# ------------------------------------------------------------------------------ what the screens of the installer show
+
+# the names of systems by the folder of their boot loader (Windows and LibreELEC Hades are known otherwise)
+LOADERS = {'ubuntu': 'Ubuntu', 'debian': 'Debian', 'fedora': 'Fedora', 'opensuse': 'openSUSE', 'arch': 'Arch Linux',
+           'steamos': 'SteamOS', 'manjaro': 'Manjaro', 'linuxmint': 'Linux Mint', 'pop': 'Pop!_OS', 'nixos': 'NixOS',
+           'centos': 'CentOS', 'rocky': 'Rocky Linux', 'almalinux': 'AlmaLinux', 'gentoo': 'Gentoo', 'zorin': 'Zorin OS',
+           'bazzite': 'Bazzite', 'endeavouros': 'EndeavourOS', 'cachyos': 'CachyOS', 'chimeraos': 'ChimeraOS'}
+RECOVERY = 'de94bba4-06d1-4d40-a16a-bfd50179d6ac'
+# partitions that hold no files by design: of Microsoft, and the one of GRUB on a PC with BIOS
+NO_FILES = (MSR, '21686148-6449-6e6f-744e-656564454649')
+# (what these hold is locked, or is a part of something larger)
+LOCKED = {'an encrypted volume (LUKS)', 'BitLocker', 'LVM', 'RAID'}
+
+
+def ntfs_root(read):
+    '''The names in the first folder of an NTFS, in small letters: those of its index as it is, without its rules. set() where
+    it cannot be read.'''
+    try:
+        b = read(0, 512)
+        per, spc = struct.unpack_from('<HB', b, 11)
+        cluster = per * (spc if spc <= 128 else 1 << (256 - spc))
+        rec = struct.unpack_from('<b', b, 64)[0]
+        rec = rec * cluster if rec > 0 else 1 << -rec
+        if b[3:7] != b'NTFS' or per not in (512, 1024, 2048, 4096) or not 0 < cluster <= 2 * MIB or not 512 <= rec <= 65536:
+            return set()
+
+        def whole(d, sign):
+            # (the last two bytes of each 512 are kept elsewhere)
+            d = bytearray(d)
+            at, n = struct.unpack_from('<HH', d, 4)
+            if d[:4] != sign or n < 2 or at + 2 * n > 512:
+                raise ValueError('not a record')
+            for i in range(1, n):
+                d[i * 512 - 2:i * 512] = d[at + 2 * i:at + 2 * i + 2]
+            return bytes(d)
+
+        # (record 5 of the master file table is the first folder, and the first records of the table lie together)
+        d = whole(read(struct.unpack_from('<Q', b, 48)[0] * cluster + 5 * rec, rec), b'FILE')
+        names, at, block = set(), struct.unpack_from('<H', d, 20)[0], 4096
+
+        def entries(x, i):
+            while i + 16 <= len(x):
+                n, key, flags = struct.unpack_from('<HHH', x, i + 8)
+                if flags & 2 or n < 16:
+                    return
+                if key >= 0x42:
+                    names.add(x[i + 16 + 0x42:i + 16 + 0x42 + 2 * x[i + 16 + 0x40]].decode('utf-16-le', 'replace').lower())
+                i += n
+
+        while at + 8 <= len(d):
+            kind, n = struct.unpack_from('<II', d, at)
+            if kind == 0xFFFFFFFF or n < 24:
+                break
+            a = d[at:at + n]
+            if kind == 0x90 and not a[8]:
+                v = a[struct.unpack_from('<H', a, 20)[0]:]
+                block = struct.unpack_from('<I', v, 8)[0]
+                entries(v, 16 + struct.unpack_from('<I', v, 16)[0])
+            elif kind == 0xA0 and a[8] and 512 <= block <= 65536:
+                i, lcn = struct.unpack_from('<H', a, 32)[0], 0
+                left = 4 * MIB
+                while i < len(a) and a[i] and left > 0:
+                    x, y = a[i] & 15, a[i] >> 4
+                    many = int.from_bytes(a[i + 1:i + 1 + x], 'little') * cluster
+                    lcn += int.from_bytes(a[i + 1 + x:i + 1 + x + y], 'little', signed=True)
+                    i += 1 + x + y
+                    data = read(lcn * cluster, min(many, left))
+                    left -= many
+                    for k in range(0, len(data) - block + 1, block):
+                        with contextlib.suppress(ValueError, struct.error, IndexError):
+                            q = whole(data[k:k + block], b'INDX')
+                            entries(q, 24 + struct.unpack_from('<I', q, 24)[0])
+            at += n
+        return names
+    except (OSError, ValueError, struct.error, IndexError, OverflowError):
+        return set()
+
+
+def table_of(read, sector):
+    '''{number: the type of a partition} as the start of the disk says it, {} for a table without any, None where there is no
+    table. (For what is said of a disk alone: Table looks at both copies.)'''
+    head = read(sector, sector)
+    if head[:8] == b'EFI PART':
+        at, count, size = struct.unpack_from('<QII', head, 72)
+        raw = read(at * sector, min(count, 1024) * size) if 128 <= size <= 4096 else b''
+        return {i // size + 1: str(uuid.UUID(bytes_le=raw[i:i + 16])) for i in range(0, len(raw) - size + 1, size) if any(raw[i:i + 16])}
+    b = read(0, 512)
+    if b[510:512] == b'\x55\xaa' and all(b[446 + 16 * i] in (0, 0x80) for i in range(4)):
+        return {i + 1: f'{b[450 + 16 * i]:02x}' for i in range(4) if b[450 + 16 * i]}
+    return None
+
+
+def contents(d):
+    '''(the names of the systems of the disk, how much of it cannot be known: 0 nothing, 1 some of it, 2 all of it). It is
+    read, never written, and what cannot be told for certain is said not to be known.'''
+    names, dark, known = [], 0, 0
+    try:
+        with opened(d.path) as (read, _, sector, _fd):
+            types = table_of(read, sector)
+            if not d.partitions:
+                # (a file system on the whole of it, or something that no one here reads)
+                start = read(0, MIB)
+                bare = types == {} and not kind_of(read) or len(start) == min(MIB, d.size) and not any(start)
+                return [], 0 if bare else 2
+            for p in d.partitions:
+                def part(at, n, p=p):
+                    return read(p.start + at, max(0, min(n, p.size - at)))
+                kind, fat, folders = kind_of(part), None, {}
+                with contextlib.suppress(ValueError, struct.error, IndexError):
+                    fat = None if kind else Fat(part, p.size)
+                    folders = fat.list(('EFI',)) or {} if fat else {}
+                if kind in LOCKED or H.is_member(p.fstype):
+                    dark += 1
+                elif kind or fat or p.fstype:
+                    known += 1
+                elif (types or {}).get(p.number) not in NO_FILES and p.size > 32 * MIB:
+                    dark += 1
+                if fat and is_hades(fat):
+                    names.append('LibreELEC Hades')
+                elif fat and {'kernel', 'system'} <= set(fat.root_names()):
+                    names.append('LibreELEC')
+                if 'microsoft' in folders or (types or {}).get(p.number) == RECOVERY or \
+                        kind == 'NTFS' and ({'windows', 'program files'} <= (n := ntfs_root(part)) or 'bootmgr' in n):
+                    names.append('Windows')
+                names += [LOADERS.get(k, v[0]) for k, v in sorted(folders.items())
+                          if v[3] and k not in ('boot', 'microsoft', 'tools', 'dell', 'hp', 'lenovo', 'asus', 'oem')]
+    except (Refused, OSError, ValueError, struct.error, IndexError):
+        return names, 2 if not names else 1
+    names = [n for n in dict.fromkeys(''.join(c for c in n if c.isprintable()).strip()[:40] for n in names) if n]
+    return names, 0 if not dark else 1 if known or names else 2
+
+
+def refused_whole(d):
+    '''What a screen says of a disk that the installer does not offer to erase, or None.'''
+    if any(point in MEDIUM for point, _ in d.mounts):
+        return (35028,)
+    if d.mounts or d.system:
+        return (35032,)
+    if d.holders:
+        return (35029,)
+    if d.readonly:
+        return (35030,)
+    return None if d.sector in (0, 512) else (35031, d.sector)
+
+
+def parts_of(look):
+    '''[[what, bytes]] of a disk from its start to its end: what is kept, what is free, and LibreELEC Hades; the free space that
+    it would go into is "gap".'''
+    t = look.table
+    ours = {e.number for e in look.pair or ()}
+    gap = t.gap()[0]
+    out, at = [], t.first
+    for e in sorted(t.parts, key=lambda e: e.first) + [None]:
+        first = e.first if e else t.last + 1
+        if (first - at) * look.sector >= MIB:
+            out.append(['gap' if at <= gap < first else 'free', (first - at) * look.sector])
+        if e:
+            out.append(['ours' if e.number in ours else 'kept', (e.last - e.first + 1) * look.sector])
+            at = e.last + 1
+    return out
+
+
+def facts(path, notes=None):
+    '''All of it for every disk of this PC, into a file, for hades-installer-screen. notes: also what each is for an
+    installation beside another system.'''
+    out = []
+    for d in H.list_disks():
+        if not d.size or re.fullmatch(r'mmcblk[0-9]+(boot[0-9]+|rpmb|gp[0-9]+)', d.name):
+            continue
+        c = H.disk_card(d, d.partitions)
+        systems, dark = contents(d)
+        x = {'path': d.path, 'model': c['model'], 'serial': d.serial, 'size': d.size, 'dark': dark, 'systems': systems,
+             'link': 'usb' if d.transport == 'usb' else 'inside' if H.inside(d) else 'card',
+             'parts': [[p.number, p.size, p.label or p.fstype] for p in d.partitions], 'refused': refused_whole(d)}
+        if notes and x['refused'] != (35028,):
+            state, look, _ = state_of(d, notes)
+            x.update(state=state, why=d.say)
+            if look:
+                x.update(free=look.free, others=len(look.others), beside=look.systems, map=parts_of(look))
+        out.append(x)
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(out, f)
 
 
 # ------------------------------------------------------------------------------------------------------------- the notes
@@ -786,8 +992,15 @@ def title(d):
 USB = '\n\nLibreELEC Hades also runs from a USB drive on this PC, and this disk stays as it is.'
 
 
+def state_said(d, notes=None):
+    '''What a screen says of a disk that nothing is put on.'''
+    state_of(d, notes)
+    return d.say
+
+
 def state_of(d, notes=None):
     '''(state, Look or None, text) of a disk: free, unfinished, installed, cut, or full, empty, damaged or no with why.'''
+    d.say = (35141,)
     try:
         usable(d)
         with opened(d.path) as (read, size, sector, _):
@@ -801,24 +1014,28 @@ def state_of(d, notes=None):
                     return 'unfinished', look, ('An installation of LibreELEC Hades was not finished on this disk. Your other system is '
                                                 'not affected.')
                 if not holds_hades(read, look.pair, sector):
+                    d.say = TABLE
                     return 'no', look, ('This disk has the partitions of LibreELEC Hades, but what is in them is not LibreELEC Hades any '
                                         'more. They are left as they are: only what is surely of LibreELEC Hades is removed here.')
                 return 'installed', look, 'LibreELEC Hades is on this disk, beside another system.'
             if not look.others:
                 raise Refused('There is nothing on this disk to go beside. "Install LibreELEC Hades", in the menu of this installer, uses '
-                              'all of it.', 'empty')
+                              'all of it.', 'empty', (35139,))
             top = max(e.number for e in look.table.parts)
             if top + 2 > look.table.count:
                 raise Refused(f'The partition table of this disk has no room for two partitions more (it ends at number '
-                              f'{look.table.count}, and {top} is in use).')
+                              f'{look.table.count}, and {top} is in use).',
+                           say=TABLE)
             if look.free < LEAST:
                 inside = sorted({k for k in look.kinds.values() if k in ('LVM', 'btrfs')})
                 raise Refused(ROOM.format(need=gb(LEAST), have=f', and the largest free space is of {gb(look.free)}' if look.free >= MIB else '') +
-                              (f'\n\nFree space inside of {" or ".join(inside)} belongs to that system and does not count.' if inside else ''), 'full')
+                              (f'\n\nFree space inside of {" or ".join(inside)} belongs to that system and does not count.' if inside else ''), 'full', (35138, gb(LEAST)))
             return 'free', look, f'This disk has {gb(look.free)} of free space. How much should LibreELEC Hades use?'
     except Refused as e:
+        d.say = e.say
         return e.state, None, str(e) + ('' if e.state == 'empty' else USB)
     except (OSError, ValueError, struct.error) as e:
+        d.say = (35023,)
         return 'no', None, f'This disk could not be read ({getattr(e, "strerror", None) or e}).' + USB
 
 
@@ -844,7 +1061,7 @@ def plan(look, mb):
     total = min(mb * 10 ** 6 // MIB * unit, room)
     system = SYSTEM_BYTES // look.sector
     if (total - system) * look.sector < STORAGE_LEAST:
-        raise Refused(f'LibreELEC Hades needs {gb(LEAST)} or more.')
+        raise Refused(f'LibreELEC Hades needs {gb(LEAST)} or more.', say=(35138, gb(LEAST)))
     top = max(e.number for e in t.parts)
     first = str(uuid.uuid4())
     out = {}
@@ -910,7 +1127,7 @@ def begin(d, seq, wanted, mb, notes):
     with opened(d.path, seq, write=True) as (read, size, sector, fd):
         look = Look(d, read, size, sector, efi_vars())
         if look.pair or plan_id(look, mb) != wanted:
-            raise Refused('The partitions of this disk are not as they were when you confirmed. Nothing was written. Choose the disk again.')
+            raise Refused('The partitions of this disk are not as they were when you confirmed. Nothing was written. Choose the disk again.', say=(35064,))
         new = plan(look, mb)
         change(fd, look.table, 'add', new, notes)
         pair = Table(read, size, sector).ours()
@@ -949,7 +1166,7 @@ def finish(d, seq, notes, key=None):
         table = Table(read, size, sector)
         pair = table.ours()
         if not pair or not holds_hades(read, pair, sector):
-            raise Refused('What was written does not read back as LibreELEC Hades.')
+            raise Refused('What was written does not read back as LibreELEC Hades.', say=(35065,))
         if pair[0].name == UNFINISHED:
             change(fd, table, 'name', {e.number: Entry.make(e.type, e.guid, e.first, e.last, e.attributes, n, table.entry)
                                        for e, n in zip(pair, NAMES)}, notes)
@@ -965,8 +1182,10 @@ def entry_text(e, sector, key=None):
     try:
         add_entry(efi_vars(), e, sector)
     except NoEntry as why:
+        say(35104)
         return DONE_NO_ENTRY.format(why=why)
     key = key or H.pc_key()
+    say(*((35101, key) if key else (35102,)))
     return DONE.format(key=f'On this PC, that is most likely the key {key}, pressed as soon as its logo shows.' if key else
                        'The key is F8, F9, F11, F12 or Esc on most PCs, pressed as soon as the logo shows; the manual of the PC says which.')
 
@@ -1009,6 +1228,7 @@ def remove(d, seq, notes):
         try:
             drop_entries(efi_vars(), pair[0].guid, pair[1].guid)
         except NoEntry as why:
+            say(35131)
             said = (f'This PC did not let go of the entry of LibreELEC Hades in its boot menu ({why}). It starts nothing any more, and '
                     'the settings of the PC (its BIOS) can delete it.')
         if pair[0].name != UNFINISHED:
@@ -1052,9 +1272,9 @@ def copy(source, dest, sums):
     if os.path.basename(source) == 'SYSTEM' and os.path.isfile(source + '.md5'):
         with open(source + '.md5') as f:
             if m.hexdigest() not in f.read():
-                raise Refused('The system on the drive that this installer runs from is damaged: write that drive again.')
+                raise Refused('The system on the drive that this installer runs from is damaged: write that drive again.', say=(35067,))
     if done != size:
-        raise Refused('The drive that this installer runs from could not be read to the end.')
+        raise Refused('The drive that this installer runs from could not be read to the end.', say=(35067,))
     with open(sums, 'a') as f:
         f.write(f'{h.hexdigest()}  {os.path.basename(dest)}\n')
 
@@ -1078,10 +1298,10 @@ def verify(folder, sums):
     with open(sums) as f:
         want = {line[66:].rstrip('\n'): line[:64] for line in f}
     if sorted(want) != files_of(folder) or not {'KERNEL', 'SYSTEM', 'EFI/BOOT/grub.cfg'} <= set(want):
-        raise Refused('What was written to the disk does not read back whole.')
+        raise Refused('What was written to the disk does not read back whole.', say=(35065,))
     for n, s in want.items():
         if sha256(os.path.join(folder, n)) != s:
-            raise Refused(f'What was written to the disk reads back otherwise ({n}).')
+            raise Refused(f'What was written to the disk reads back otherwise ({n}).', say=(35065,))
 
 
 def secure(flash, dest=None):
@@ -1114,7 +1334,8 @@ def secure(flash, dest=None):
     if not ok:
         raise Refused('The drive that this installer runs from starts with Secure Boot, but the key of this PC that it should have is '
                       'not there. LibreELEC Hades on the disk would not start with it, so nothing was written. Write that drive again '
-                      'with the installer for Windows or for Linux, with Secure Boot chosen, and come back.')
+                      'with the installer for Windows or for Linux, with Secure Boot chosen, and come back.',
+                           say=(35074,))
     if dest:
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
@@ -1136,6 +1357,12 @@ def neighbours(flash):
 def main(argv):
     word, args = (argv[0] if argv else ''), argv[1:]
     notes_of = Notes(NOTES)
+    if word in ('list', 'serials') and args:
+        # (the screens can do without it: nothing that goes wrong there stops the list)
+        try:
+            facts(args[0], notes_of if word == 'list' else None)
+        except Exception as e:
+            print(f'hades-beside: no facts of the disks: {type(e).__name__}: {e}', file=sys.stderr)
     if word == 'list':
         for d in disks():
             state, look, _ = state_of(d, notes_of)
@@ -1146,25 +1373,28 @@ def main(argv):
             print(''.join(c if c.isprintable() else ' ' for c in line))
     elif word == 'serials':
         for d in disks():
-            if d.serial:
-                print(d.path + '|' + re.sub(r'[^0-9A-Za-z.:-]', '_', d.serial))
+            print('|'.join([d.path, re.sub(r'[^0-9A-Za-z.:-]', '_', d.serial or ''), re.sub(r'[^ -{}~]', '_', d.model or ''), str(d.size)]))
     elif word == 'card':
         print(paragraphs(card(disk_of(args[0]))))
     elif word == 'look':
-        print(paragraphs(state_of(disk_of(args[0]), notes_of)[2]))
+        d = disk_of(args[0])
+        text = state_of(d, notes_of)[2]
+        say(*d.say)
+        print(paragraphs(text))
     elif word == 'has-entry':
         look = state_of(disk_of(args[0]), notes_of)[1]
         return 0 if look and look.pair and has_entry(look) else 1
     elif word == 'sizes':
         state, look, text = state_of(disk_of(args[0]), notes_of)
         if state != 'free':
-            raise Refused(text)
+            raise Refused(text, state, state_said(disk_of(args[0]), notes_of))
         for mb, text, first in sizes(look.free):
             print(f'{mb}|{text}' + ('|*' if first else '|'))
     elif word == 'confirm':
         state, look, text = state_of(disk_of(args[0]), notes_of)
         if state != 'free':
-            raise Refused(text)
+            raise Refused(text, state, state_said(disk_of(args[0]), notes_of))
+        say(35094, gb(int(args[1]) * 10 ** 6))
         print(plan_id(look, int(args[1])))
         print(paragraphs(confirm_text(look, int(args[1]))))
     elif word == 'begin':
@@ -1181,7 +1411,7 @@ def main(argv):
         d = disk_of(args[0])
         state, look, text = state_of(d, notes_of)
         if state not in ('installed', 'unfinished'):
-            raise Refused(text)
+            raise Refused(text, state, state_said(disk_of(args[0]), notes_of))
         print(paragraphs(REMOVE.format(disk=title(d), others=look.said_others())))
     elif word == 'remove':
         print(paragraphs(remove(disk_of(args[0]), args[1], Notes(args[2]))))
@@ -1194,6 +1424,7 @@ def main(argv):
     elif word == 'secure':
         secure(*args)
     elif word == 'make-room':
+        say(35147, gb(LEAST))
         print(paragraphs(MAKE_ROOM.format(need=gb(LEAST))))
     else:
         print(__doc__, file=sys.stderr)
@@ -1205,6 +1436,7 @@ if __name__ == '__main__':
     try:
         sys.exit(main(sys.argv[1:]))
     except Refused as e:
+        say(*e.say)
         print(paragraphs(str(e)))
         sys.exit(1)
     except (OSError, IndexError, ValueError) as e:

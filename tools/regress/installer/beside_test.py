@@ -15,6 +15,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import random
 import re
@@ -425,7 +426,8 @@ def everything(program, quiet=False):
        f'the card of a disk: model, connection, size and serial number, and that it is erased ({lines[:6]})')
     ok(lines[6:11] == ['Partition 1: 2.0 GB, Films', *(f'Partition {i}: 2.0 GB, ext4' for i in (2, 3, 4)), 'and 4 partitions more'],
        'and its partitions, the first ones where there are many')
-    ok(lines[11:] == ['/dev/sdb|S_1_2_3', ''], 'the serial numbers for a menu, in one word each, and none where the disk says none')
+    ok(lines[11:] == ['/dev/sdb|S_1_2_3|Portable_[2J SSD|20000000000', '/dev/sdc|||20000000000', '/dev/sde|||20000000000', ''],
+       f'the serial numbers for a menu, in one word each, and none where the disk says none; with what tells the disk ({lines[11:]})')
     ok(m.card(bare).split('\n')[3:] == ['Serial number: not reported by this drive', '', 'Everything on it is erased.'],
        'a disk that says no serial number, and one without partitions')
     m.H.list_disks = real
@@ -444,7 +446,7 @@ def everything(program, quiet=False):
        [(mb, first) for mb, _, first in m.sizes(20 * GB)] == [(16000, False), (20000, True)], '32 GB is offered first where it fits, else all of it')
     pc = Pc(m, 'texts').firmware()
     text = m.confirm_text(pc.look(), 12000)
-    ok('Test disk, 20 GB, serial SERIAL9' in text and 'Stays as it is: ubuntu (3 partitions). It keeps starting by default.' in text and
+    ok('Test disk, 20 GB, serial SERIAL9' in text and 'Stays as it is: Ubuntu (3 partitions). It keeps starting by default.' in text and
        'Added: 2 partitions for LibreELEC Hades, 12 GB, in free space' in text, 'before writing it says the disk, what stays and what is added')
     ok(all(len(line) <= 69 for t in (text, m.MAKE_ROOM.format(need='9.7 GB'), m.DONE.format(key='x ' * 90), m.DAMAGED, m.REMOVE)
            for line in m.paragraphs(t).split('\n')), 'the texts fit the window of the installer')
@@ -453,6 +455,8 @@ def everything(program, quiet=False):
     ok('SteamOS (4 partitions)' in m.confirm_text(deck.look(), 12000) and 'USB drive' in m.confirm_text(deck.look(), 12000),
        'on a disk of SteamOS it says that a USB drive is the better way')
     deck.drop()
+
+    screens(m, ok, refused)
 
     # the whole way there and back, with the writes of each step
     for what, how in (('512', {}), ('4096', {'sector': 4096}), ('entries of 256 bytes', {'entry': 256, 'count': 140})):
@@ -729,6 +733,155 @@ def everything(program, quiet=False):
     return bad
 
 
+def ntfs(size, names, blocks=False):
+    """An NTFS of which only the first folder is there: its names in the record of the folder, or in blocks of the index."""
+    def entry(name, flags=0):
+        key = bytes(0x40) + bytes([len(name), 3]) + name.encode('utf-16-le') if not flags else b''
+        n = (16 + len(key) + 7) // 8 * 8
+        return (struct.pack('<QHHHH', 5, n, len(key), flags, 0) + key).ljust(n, b'\0')
+
+    def fixed(d, at, count):
+        d = bytearray(d)
+        for i in range(1, count):
+            d[at + 2 * i:at + 2 * i + 2] = d[i * 512 - 2:i * 512]
+            d[i * 512 - 2:i * 512] = b'\x07\x00'
+        d[at:at + 2] = b'\x07\x00'
+        return bytes(d)
+    boot = bytearray(b'\xeb\x52\x90NTFS    ' + bytes(501))
+    struct.pack_into('<HB', boot, 11, 512, 8)
+    struct.pack_into('<QQQ', boot, 40, size // 512 - 1, 4, 2)
+    struct.pack_into('<bxxxb', boot, 64, -10, 1)
+    boot[510:] = b'\x55\xaa'
+    inside = b''.join(map(entry, names if not blocks else ())) + entry('', 2)
+    value = struct.pack('<IIIB3x', 0x30, 1, 4096, 1) + struct.pack('<IIIB3x', 16, 16 + len(inside), 16 + len(inside), blocks) + inside
+    attributes = struct.pack('<IIBBHHHIHH', 0x90, (0x20 + len(value) + 7) // 8 * 8, 0, 4, 0x18, 0, 0, len(value), 0x20, 0) + '$I30'.encode('utf-16-le') + value
+    attributes = attributes.ljust((len(attributes) + 7) // 8 * 8, b'\0')
+    index = b''
+    if blocks:
+        # (two runs, the second one before the first: 2 blocks at 40, 1 at 30)
+        runs = bytes([0x11, 2, 40, 0x11, 1, 0xf6, 0])
+        attributes += struct.pack('<IIBBHHHQQHHIQQQ', 0xA0, 0x50, 1, 4, 0x40, 0, 0, 0, 2, 0x48, 0, 0, 3 * 4096, 3 * 4096, 3 * 4096) + \
+            '$I30'.encode('utf-16-le') + runs.ljust(8, b'\0')
+        for i, part in enumerate((names[0::3], names[1::3], names[2::3])):
+            e = b''.join(map(entry, part)) + entry('', 2)
+            block = struct.pack('<4sHHQQ', b'INDX', 40, 9, 0, i) + struct.pack('<IIIB3x', 40, 40 + len(e), 4072, 0) + bytes(18 + 6) + e
+            index += fixed(block.ljust(4096, b'\0'), 40, 9)
+    record = struct.pack('<4sHHQHHHHIIQHHI', b'FILE', 48, 3, 0, 5, 1, 56, 3, 56 + len(attributes) + 8, 1024, 0, 9, 0, 5) + bytes(8) + attributes + b'\xff' * 4
+    out = bytearray(48 * 4096)
+    out[0:512] = boot
+    out[4 * 4096 + 5 * 1024:4 * 4096 + 6 * 1024] = fixed(record.ljust(1024, b'\0'), 48, 3)
+    out[40 * 4096:42 * 4096], out[30 * 4096:31 * 4096] = index[:8192].ljust(8192, b'\0'), index[8192:].ljust(4096, b'\0')
+    return bytes(out)
+
+
+def screens(m, ok, refused):
+    """what the screens of the installer show of a disk (facts), and what they say of what is not done (say)"""
+    ext4, luks, bitlocker = bytes(0x438) + b'\x53\xef' + bytes(200), b'LUKS\xba\xbe\0\2' + bytes(500), b'\xeb\x58\x90-FVE-FS-' + bytes(500)
+    WINDOWS, MSR, RECOVERY = ('ebd0a0a2-b9e5-4433-87c0-68b6b72699c7', 'e3c9e316-0b5c-4db8-817d-f92df00215ae', 'de94bba4-06d1-4d40-a16a-bfd50179d6ac')
+    folders = ['$MFT', 'pagefile.sys', 'Users', 'Program Files', 'Windows', 'ProgramData', 'hiberfil.sys', 'PerfLogs']
+    windows = [Other(1, ESP, 1, 100, 'EFI system partition', 0, fat16(100 * MIB, {'EFI/Microsoft/Boot/bootmgfw.efi': b'MZ', 'EFI/Boot/bootx64.efi': b'MZ'})),
+               Other(2, MSR, 101, 16, 'Microsoft reserved'), Other(3, WINDOWS, 117, 9000, 'Basic data partition', 0, ntfs(9000 * MIB, folders))]
+
+    def disk(parts, fstype=(), **how):
+        pc = Pc(m, 'screens', parts=parts, **how)
+        for o in parts:
+            p = m.H.Part(f'sdz{o.number}', o.number, o.first * MIB, o.size * MIB, '')
+            p.label, p.fstype = '', dict(fstype).get(o.number, '')
+            pc.disk.partitions.append(p)
+        return pc
+
+    def seen(parts, **how):
+        pc = disk(parts, **how)
+        got = m.contents(pc.disk)
+        pc.drop()
+        return got
+
+    ok(seen(windows) == (['Windows'], 0), 'a disk with Windows: it is named once, and all of it is known')
+    ok(seen(windows[1:]) == (['Windows'], 0) and seen([Other(1, WINDOWS, 1, 9000, '', 0, ntfs(9000 * MIB, folders, True))]) == (['Windows'], 0),
+       'Windows without its boot partition, by the folders of its file system, in the record of the folder or in blocks')
+    ok(seen([Other(1, WINDOWS, 1, 9000, '', 0, ntfs(9000 * MIB, ['Films', 'Music', 'Windows']))]) == ([], 0), 'an NTFS of films is not Windows')
+    ok(seen([Other(1, WINDOWS, 1, 500, '', 0, ntfs(500 * MIB, ['Boot', 'bootmgr']))]) == (['Windows'], 0) and
+       seen([Other(1, RECOVERY, 1, 500, '', 0, ntfs(500 * MIB, ['Recovery']))]) == (['Windows'], 0), 'the partitions that Windows starts from, and that it repairs itself with')
+    ok(seen(windows[:2] + [Other(3, WINDOWS, 117, 9000, '', 0, bitlocker)]) == (['Windows'], 1), 'Windows with BitLocker: Windows, and it is not known what some of it holds')
+    for what, body in (('BitLocker', bitlocker), ('LUKS', luks), ('something that nobody here reads', None)):
+        ok(seen([Other(1, WINDOWS, 1, 9000, '', 0, body)]) == ([], 2), f'only {what}: it is not known what the disk holds, never that it is empty')
+    ok(seen([Other(1, LINUX, 1, 9000, '', 0, ext4), Other(2, LINUX, 9001, 90, '', 0, luks)], fstype={2: 'crypto_LUKS'}) == ([], 1), 'a file system and an encrypted one: some of it')
+    ok(seen(usual()) == (['Ubuntu'], 1) and seen(usual()[:2]) == (['Ubuntu'], 0), 'Ubuntu, by its boot loader')
+    odd = [Other(1, ESP, 1, 100, '', 0, fat16(100 * MIB, {'EFI/mynewos/x.efi': b'MZ', 'EFI/Boot/bootx64.efi': b'MZ', 'EFI/HP/x': b'MZ'}))]
+    ok(seen(odd)[1] == 0 and [n.lower() for n in seen(odd)[0]] == ['mynewos'], f'a system that has no name here: the name of its folder, and no folder of the maker of the PC ({seen(odd)})')
+    ok(seen([Other(1, ESP, 1, 100, '', 0, fat16(100 * MIB, {'KERNEL': b'x', 'SYSTEM': b'x'}))]) == (['LibreELEC'], 0), 'LibreELEC')
+    ok(seen([]) == ([], 0), 'a table without partitions: nothing')
+    # disks without a table
+    pc = disk([])
+    for what, body, want in (('zeros', b'', 0), ('a file system over all of it', ext4, 2), ('something that nobody knows', random.Random(3).randbytes(5000), 2), ('BitLocker over all of it', bitlocker, 2),
+                             ('one byte that is not zero', bytes(900000) + b'\1', 2)):
+        with open(pc.path, 'r+b') as f:
+            f.truncate(0)
+            f.truncate(pc.size)
+            f.write(body)
+        ok(m.contents(pc.disk) == ([], want), f'no partitions, but {what}: {"nothing" if not want else "it is not known"}')
+    pc.disk.path = os.path.join(WORK, 'not-there')
+    ok(m.contents(pc.disk) == ([], 2), 'a disk that cannot be read: it is not known')
+    pc.drop()
+
+    # all of it, for every disk
+    out = os.path.join(WORK, 'facts.json')
+    b, c, d, e, f = disk(usual()), *(m.H.Disk(n) for n in ('sdc', 'sdd', 'sde', 'sdf'))
+    for x, (name, how) in zip((c, d, e, f), (('c', {'mounts': [('/flash', '/dev/sdc1')]}), ('d', {'holders': ['md0']}), ('e', {'readonly': True}), ('f', {'sector': 4096}))):
+        x.path, x.size, x.model, x.serial = f'/dev/not-there-{name}', 8 * GB, 'x', ''
+        for k, v in how.items():
+            setattr(x, k, v)
+    b.disk.transport, b.disk.path, real = 'usb', b.path, m.H.list_disks
+    m.H.list_disks = lambda: [b.disk, c, d, e, f]
+    m.facts(out, b.notes)
+    got = json.load(open(out, encoding='utf-8'))
+    ok([x['refused'] for x in got] == [None, [35028], [35029], [35030], [35031, 4096]], f'why a disk is not offered ({[x["refused"] for x in got]})')
+    x = got[0]
+    ok((x['model'], x['serial'], x['size'], x['link'], x['systems'], x['state']) == ('Test disk', 'SERIAL9', 20 * GB, 'usb', ['Ubuntu'], 'free') and
+       x['parts'] == [[1, 100 * MIB, ''], [2, 700 * MIB, ''], [7, 90 * MIB, '']], f'what the disk is and has ({x})')
+    kinds = [k for k, _ in x['map']]
+    ok(kinds == ['kept', 'kept', 'free', 'kept', 'gap'] and 0 <= x['map'][4][1] - x['free'] < 2 * MIB and sum(n for _, n in x['map']) <= 20 * GB and x['beside'] == ['Ubuntu'], f'the disk as a bar ({x["map"]}, {x["free"]})')
+    m.facts(out)
+    ok('state' not in json.load(open(out, encoding='utf-8'))[0], 'and without what is for "beside another system", where it is not asked')
+    b.begin()
+    m.facts(out, b.notes)
+    x = json.load(open(out, encoding='utf-8'))[0]
+    ok(x['state'] == 'unfinished' and [k for k, _ in x['map']].count('ours') == 2, f'the partitions of an installation that was begun ({x["map"]})')
+    b.drop()
+
+    # what a screen says of what is not done, and of how it ended
+    said = os.path.join(WORK, 'said')
+
+    def says(call):
+        with contextlib.suppress(OSError):
+            os.remove(said)
+        os.environ['HADES_SAID'] = said
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                call()
+        except m.Refused as x:
+            m.say(*x.say)
+        finally:
+            del os.environ['HADES_SAID']
+        return open(said, encoding='utf-8').read() if os.path.exists(said) else None
+    pc = disk(windows)
+    m.H.list_disks = lambda: [pc.disk]
+    ok(says(lambda: m.main(['look', pc.path])) == '35137\n', 'why not beside Windows')
+    pc = disk(usual(), size=2 * GB)
+    ok(says(lambda: m.main(['look', pc.path])) == f'35138\t{m.gb(m.LEAST)}\n', 'how much room is missing')
+    pc = disk([])
+    ok(says(lambda: m.main(['look', pc.path])) == '35139\n', 'nothing to go beside')
+    ok(says(lambda: m.main(['make-room'])) == f'35147\t{m.gb(m.LEAST)}\n', 'how much room to make')
+    ok(says(lambda: m.disk_of('/dev/sdq')) == '35064\n', 'a disk that is not there any more')
+    m.H.list_disks = real
+    pc = disk(usual()).firmware()
+    pc.begin()
+    pc.fill()
+    got = says(pc.finish)
+    ok(got == '35101\tF8\n', f'how to start it ({got!r})')
+    pc.drop()
+
+
 def data_of(pc, i):
     """The first MiB of a partition of LibreELEC Hades."""
     with open(pc.path, 'rb') as f:
@@ -758,7 +911,7 @@ MUTATIONS = (
     ('an entry that was not kept is left', "                if not mine:\n                    with contextlib.suppress(OSError):\n                        efi.delete(name", "                if False:\n                    with contextlib.suppress(OSError):\n                        efi.delete(name"),
     ('what was confirmed is not looked at again', 'or plan_id(look, mb) != wanted', ''),
     ('the card of a disk leaves its partitions out', "for line in lines + parts)", "for line in lines)"),
-    ('the serial numbers for the menu are printed as they come', "re.sub(r'[^0-9A-Za-z.:-]', '_', d.serial)", 'd.serial'),
+    ('the serial numbers for the menu are printed as they come', "re.sub(r'[^0-9A-Za-z.:-]', '_', d.serial or '')", "(d.serial or '')"),
     ('the notes are not kept', '    notes.keep(table, what, table.regions(), new)\n', ''),
     ('any partition with the names is removed', 'and b.guid == second_guid(a.guid)', ''),
     ('what the partitions hold is not looked at', "if not pair or pair[0].name != UNFINISHED and not holds_hades(read, pair, sector):", 'if not pair:'),
@@ -766,6 +919,12 @@ MUTATIONS = (
     ('the drive stays in the list of the PC', '        if i >= 0:\n            rest', '        if False:\n            rest'),
     ('a disk that is in use is not shown', 'if d.size and not any(', 'if d.size and not d.system and not any('),
     ('any key that the TPM keeps is taken', 'ok = kept == hashlib.sha256(spki).digest() if kept else', 'ok = True if kept else'),
+    ('BitLocker is taken for something known', "LOCKED = {'an encrypted volume (LUKS)', 'BitLocker', 'LVM', 'RAID'}", "LOCKED = {'an encrypted volume (LUKS)', 'LVM', 'RAID'}"),
+    ('a disk that nobody reads is said to be empty', 'return [], 0 if bare else 2', 'return [], 0'),
+    ('a disk that cannot be read is said to be empty', 'return names, 2 if not names else 1', 'return names, 0'),
+    ('the folders of an NTFS are not looked at', "{'windows', 'program files'} <= (n := ntfs_root(part)) or 'bootmgr' in n", 'False'),
+    ('the medium is offered', '    if any(point in MEDIUM for point, _ in d.mounts):\n        return (35028,)\n', ''),
+    ('the model is not said again', "re.sub(r'[^ -{}~]', '_', d.model or '')", "''"),
     ('what was written is not compared', '        if sha256(os.path.join(folder, n)) != s:', '        if False:'),
 )
 

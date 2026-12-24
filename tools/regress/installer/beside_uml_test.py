@@ -291,7 +291,7 @@ class Pc:
 
 MAIN, REMOVE, LEAVE = 'MAIN MENU|2|0', 'MAIN MENU|3|0', 'MAIN MENU|END|0'
 INSTALL = [MAIN, 'Uses only free space|/dev/ubdb|0', 'How much should LibreELEC Hades use|DEFAULT|0',
-           'Stays as it is: ubuntu (3 partitions)||0', 'This is the last question||0']
+           'Stays as it is: Ubuntu (3 partitions)||0', 'This is the last question||0']
 TAKE_AWAY = [REMOVE, 'beside another system are shown|/dev/ubdb|0', 'Its settings and add-ons are deleted||0', 'it cannot be undone||0']
 
 
