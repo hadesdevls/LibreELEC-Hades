@@ -224,7 +224,8 @@ stage_mutants() {
     cp "$T/inst.py" "$T/$n/inst.py"
     rg_edit "$T/$n/inst.py" "$m" > "$RG_W/logs/mutant-$n.log" 2>&1 || { touch "$T/$n/no"; continue; }
     while [ "$(jobs -rp | wc -l)" -ge "${REGRESS_JOBS:-6}" ]; do wait -n; done
-    rg_log "$RG_W/logs/mutant-$n.log" $RG_PY "$T/$n/inst.py" --selftest "$T/$n/st" &
+    # (what one leaves, nearly 1 GB of drives that are files, goes at once: all of them together would be 150 GB)
+    { rg_log "$RG_W/logs/mutant-$n.log" $RG_PY "$T/$n/inst.py" --selftest "$T/$n/st"; rg_rm "$T/$n/st"; } &
   done
   wait
   for m in "$HERE"/mutants/*.py; do
