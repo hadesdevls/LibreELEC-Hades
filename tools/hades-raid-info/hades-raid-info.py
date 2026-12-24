@@ -5,7 +5,7 @@
 
 '''Reads how the RAID of an AMD motherboard (RAIDXpert2) describes itself on its disks. It only reads.
 
-LibreELEC Hades cannot use such a RAID: nothing public says how the firmware writes down which disks it has, in what
+LibreELEC Hades cannot use such a RAID: AMD does not publish how the firmware writes down which disks it has, in what
 order, with what block size and from what sector on. This program copies what a disk keeps of that into a text file that
 you can read whole before you give it to anybody.
 
