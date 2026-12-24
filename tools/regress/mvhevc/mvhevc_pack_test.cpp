@@ -240,13 +240,59 @@ static bool HalfIs(const AVFrame* packed, int half, const AVFrame* view)
   for (int p = 0; p < 3; ++p)
   {
     const int bytes = (p ? view->width / 2 : view->width) * 2;
-    const int ph = p ? view->height / 2 : view->height;
+    const int ph = p ? (view->height + 1) / 2 : view->height;
     for (int y = 0; y < ph; ++y)
       if (std::memcmp(packed->data[p] + static_cast<size_t>(y) * packed->linesize[p] + half * bytes,
                       view->data[p] + static_cast<size_t>(y) * view->linesize[p], bytes))
         return false;
   }
   return true;
+}
+
+// The 10-bit decoder can deliver padded input rows with different strides. Include an
+// odd height, a row shorter than a whole number of cache lines and a missing second view.
+static void LargePairs()
+{
+  for (const int w : {3840, 3842})
+  {
+    constexpr int h = 2161;
+    AVFrame* a = Made(w + 64, h + 1, 0, 42, 4, 0);
+    AVFrame* b = Made(w + 128, h + 1, 1, 42, 7, 0);
+    a->width = b->width = w;
+    a->height = b->height = h;
+    a->color_range = AVCOL_RANGE_JPEG;
+    a->color_primaries = AVCOL_PRI_BT2020;
+    for (int p = 0; p < 3; ++p)
+    {
+      a->data[p] += 2;
+      b->data[p] += 14;
+    }
+    CMultiviewPacker packer(BaseEye::RIGHT, false);
+    for (bool alone : {false, true})
+    {
+      AVFrame* left = av_frame_clone(b);
+      AVFrame* right = av_frame_clone(a);
+      CHECK(packer.Add(right) == CMultiviewPacker::Result::NONE, "large pair: first eye");
+      const auto out = alone ? packer.Flush(left) : packer.Add(left);
+      CHECK(out == CMultiviewPacker::Result::PICTURE, "large pair %d: output", w);
+      if (out == CMultiviewPacker::Result::PICTURE)
+      {
+        CHECK(HalfIs(left, 0, alone ? a : b) && HalfIs(left, 1, a),
+              "large pair %d: wrong rows, alone %d", w, alone);
+        CHECK(left->pts == 42 && left->best_effort_timestamp == 42 &&
+                  left->color_range == AVCOL_RANGE_JPEG && left->color_primaries == AVCOL_PRI_BT2020,
+              "large pair: timing or color changed");
+      }
+      av_frame_free(&left);
+      av_frame_free(&right);
+    }
+    // The last chroma plane of the second eye has a short stride.
+    b->linesize[2] = w - 1;
+    CHECK(packer.Add(a) == CMultiviewPacker::Result::NONE, "large pair: first eye before short row");
+    CHECK(packer.Add(b) == CMultiviewPacker::Result::FAILED, "large pair: accepted a short row");
+    av_frame_free(&a);
+    av_frame_free(&b);
+  }
 }
 
 static void Sizes()
@@ -662,6 +708,7 @@ int main(int argc, char** argv)
     std::printf("%s: %d pictures of two views\n", argv[i], run.pictures);
   }
   Sizes();
+  LargePairs();
   ConformanceNv12(argv[1]);
   P010Views();
   Disparity();
