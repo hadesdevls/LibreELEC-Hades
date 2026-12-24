@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Mon, 16 Nov 2026 07:56:10 +1000
+Subject: [PATCH] FFmpegImage: Use the picture's own YCbCr matrix
+
+Pictures are converted to RGB with the BT.601 matrix whatever the file
+says, so an AVIF or HEIF picture coded with BT.709 or BT.2020 shows the
+wrong colors. A BT.709 picture of RGB (200, 100, 100) comes out as
+(191, 88, 100).
+
+Give swscale the matrix of the decoded frame. A frame that doesn't name
+one keeps BT.601, swscale's default, so JPEG and untagged pictures don't
+change. Tile grids are covered, as the canvas takes its tiles' matrix.
+
+The test grid is the two-tile HEIC that tools/testdata/mkicc.py writes,
+untagged, with limited range BT.709 YCbCr.
+
+Assisted-by: Claude
+(cherry picked from commit 0a3dbcc2dff59fb97d301e52f2d92e85f638abc3)
+
+Hades: the same change. Of its tests, only the one of the matrix is taken,
+as the others are of colour profiles.
+---
+ cmake/installdata/test-reference-data.txt |   1 +
+ xbmc/guilib/FFmpegImage.cpp               |  15 ++++---
+ xbmc/guilib/test/CMakeLists.txt           |   3 +-
+ xbmc/guilib/test/TestFFmpegImage.cpp      |  52 ++++++++++++++++++++++
+ xbmc/guilib/test/testdata/bt709-grid.heic | Bin 0 -> 597 bytes
+ 5 files changed, 63 insertions(+), 8 deletions(-)
+ create mode 100644 xbmc/guilib/test/TestFFmpegImage.cpp
+ create mode 100644 xbmc/guilib/test/testdata/bt709-grid.heic
+
+diff --git a/cmake/installdata/test-reference-data.txt b/cmake/installdata/test-reference-data.txt
+index f89eef79504eebf2a44291e99d8678ffd55e8393..88c871c36372d39c2fb932cb2445c937452c4f82 100644
+--- a/cmake/installdata/test-reference-data.txt
++++ b/cmake/installdata/test-reference-data.txt
+@@ -44,6 +44,7 @@ xbmc/filesystem/test/dummy64.zip
+ xbmc/filesystem/test/refRARnormal.rar
+ xbmc/filesystem/test/refRARstored.rar
+ xbmc/games/addons/cheats/test/game.cht.zip
++xbmc/guilib/test/testdata/bt709-grid.heic
+ xbmc/music/tags/test/testdata/tagged.mp2
+ xbmc/network/test/data/test-ranges.txt
+ xbmc/network/test/data/test.html
+diff --git a/xbmc/guilib/FFmpegImage.cpp b/xbmc/guilib/FFmpegImage.cpp
+index 7dd3893656dbcf36d68c5542fd62489fea24aa93..724e4cbc053cddcd3a0d22b48aa0a83e798f87f3 100644
+--- a/xbmc/guilib/FFmpegImage.cpp
++++ b/xbmc/guilib/FFmpegImage.cpp
+@@ -913,15 +913,16 @@ bool CFFmpegImage::DecodeFrame(AVFrame* frame, unsigned int width, unsigned int
+   SwsContext* context = sws_getContext(frame->width, frame->height, pixFormat, width, height,
+                                        AV_PIX_FMT_RGB32, SWS_BICUBIC, NULL, NULL, NULL);
+ 
++  int* inv_table = nullptr;
++  int* table = nullptr;
++  int srcRange, dstRange, brightness, contrast, saturation;
++  sws_getColorspaceDetails(context, &inv_table, &srcRange, &table, &dstRange, &brightness,
++                           &contrast, &saturation);
+   if (range == AVCOL_RANGE_JPEG)
+-  {
+-    int* inv_table = nullptr;
+-    int* table = nullptr;
+-    int srcRange, dstRange, brightness, contrast, saturation;
+-    sws_getColorspaceDetails(context, &inv_table, &srcRange, &table, &dstRange, &brightness, &contrast, &saturation);
+     srcRange = 1;
+-    sws_setColorspaceDetails(context, inv_table, srcRange, table, dstRange, brightness, contrast, saturation);
+-  }
++  // unspecified matrices get BT.601, swscale's default
++  sws_setColorspaceDetails(context, sws_getCoefficients(frame->colorspace), srcRange, table,
++                           dstRange, brightness, contrast, saturation);
+ 
+   sws_scale(context, frame->data, frame->linesize, 0, frame->height, pictureRGB->data,
+             pictureRGB->linesize);
+diff --git a/xbmc/guilib/test/CMakeLists.txt b/xbmc/guilib/test/CMakeLists.txt
+index 676dba7781a211ef47c49fed25a1ab5d0fbc18ed..416effa595f26d8605c69a47f27559ca74482e4f 100644
+--- a/xbmc/guilib/test/CMakeLists.txt
++++ b/xbmc/guilib/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestGUIControlFactory.cpp
++set(SOURCES TestFFmpegImage.cpp
++            TestGUIControlFactory.cpp
+             TestGUIControlGroup.cpp
+             TestGamesGUIInfo.cpp
+             TestGUIFixedListContainer.cpp
+diff --git a/xbmc/guilib/test/TestFFmpegImage.cpp b/xbmc/guilib/test/TestFFmpegImage.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..08354bfab55ed08dcf30f2e8225f5c0ad68d3263
+--- /dev/null
++++ b/xbmc/guilib/test/TestFFmpegImage.cpp
+@@ -0,0 +1,52 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "guilib/FFmpegImage.h"
++#include "guilib/TextureFormats.h"
++#include "test/TestUtils.h"
++
++#include <cstdint>
++#include <fstream>
++#include <iterator>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++}
++
++TEST(TestFFmpegImage, BT709MatrixIsUsed)
++{
++  if (!avcodec_find_decoder(AV_CODEC_ID_HEVC))
++    GTEST_SKIP() << "no HEVC decoder";
++
++  // A flat HEIC of two tiles, RGB (200, 100, 100) in the BT.709 matrix and limited range
++  std::ifstream file(XBMC_REF_FILE_PATH("xbmc/guilib/test/testdata/bt709-grid.heic"),
++                     std::ios::binary);
++  std::vector<unsigned char> data{std::istreambuf_iterator<char>(file), {}};
++  ASSERT_FALSE(data.empty());
++
++  constexpr unsigned int WIDTH = 128;
++  constexpr unsigned int HEIGHT = 64;
++  CFFmpegImage image("image/heic");
++  ASSERT_TRUE(image.LoadImageFromMemory(data.data(), static_cast<unsigned int>(data.size()), WIDTH,
++                                        HEIGHT));
++  std::vector<uint8_t> pixels(WIDTH * HEIGHT * 4);
++  ASSERT_TRUE(image.Decode(pixels.data(), WIDTH, HEIGHT, WIDTH * 4, XB_FMT_A8R8G8B8));
++
++  // BT.601 would show these as (191, 88, 100)
++  for (const unsigned int x : {32, 96})
++  {
++    const uint8_t* bgra{&pixels[(32 * WIDTH + x) * 4]};
++    EXPECT_NEAR(bgra[0], 100, 2);
++    EXPECT_NEAR(bgra[1], 100, 2);
++    EXPECT_NEAR(bgra[2], 200, 2);
++  }
++}
+diff --git a/xbmc/guilib/test/testdata/bt709-grid.heic b/xbmc/guilib/test/testdata/bt709-grid.heic
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8deaa23858019e331561174993572866e6323e4
+GIT binary patch
+literal 597
+zcmZ`$Jxc>Y5S_hE^a?)$D)<>xEEKC$raWRmg!l)nJTDhBl1r8|NUV&4y&zayTd1|z
+zSSeWhAH>Q=k|H6#$#D`3-!V6H@4cDb+a;p;QvJk~ef9_lxRjAPV7El1T7h48g$I_(
+z#Yz~JM25Y3T*o=ZMOR2gO>&S6T&Z~qMcyF|R!TvfZL%W5n)~Gz;OxW74sb*}%vEd%
+z5Pb?Ce!m&B4ni)95R*#AmXE#6UlM&WIcB&Xh}vJG#U?bU-`IFH<Vij<zKB2*;UF4l
+z-Bem^mk6Tt7j?SrHqp4=!<1=9ji_Ev3|bsmOjG*Na$Jb(In{3+P;M5_lGmTxYj=m%
+ztYwS&RbIBU5C3ppJ%<m=4wjklYL&3+RT`j25y0T~#3GS0++bwVwvB1D!X|L#8^FnH
+zb)m^hoa;oAbd+%I9Qx6TqQA(&0mfT+<a~2Mbdxiy>V7D@+v#q+U-fz~TOX%|&h1mq
+K`^Jyc|KbmXpl+W4
+
+literal 0
+HcmV?d00001
+
