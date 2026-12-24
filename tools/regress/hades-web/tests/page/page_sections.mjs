@@ -840,6 +840,12 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       });
       check(await says(page, 'ask.tv'), 'pc: it is asked at the TV');
       await page.key('Escape');
+      // (one that can make keys knows those that it made)
+      await press(page, 'My phone');
+      await press(page, 'phone.out');
+      check(await page.until(`document.querySelector('.sheet').textContent.includes(${JSON.stringify(text('phone.out.keys', {names: 'Living room lights'}))})`, 4000),
+        'pc: of a phone that may make keys, that those go on');
+      await page.key('Escape');
       await does(far, 'pc: a phone out, asked twice', [['phoneout', 'cc33', '']], async () => {
         await press(page, 'iPad, Safari');
         await press(page, 'phone.out');
@@ -856,6 +862,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       });
       far.kodi('comes 185 question');
       await far.sure();
+      const kept = {id: 'k1', name: 'Living room lights', may: ['pause', 'play']};
       await does(far, 'pc: a key for home automation', [['keyadd', '{"name":"Lights","may":["play","pause"]}']], async () => {
         await press(page, 'programs');
         await press(page, 'program.add');
@@ -864,9 +871,16 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         await press(page, 'may.pause');
         await press(page, 'program.make');
       });
-      await press(page, 'Living room lights');
+      // its line comes by itself, once, to who has just made it; and that of another one is told to nobody
+      gives(far, '184', [kept, {id: 'k2', name: 'Lights', secret: '5f'.repeat(32), may: ['play', 'pause']}]);
+      check(await page.until(`document.querySelector('.log.short')`, 9000), 'pc: the line of a new key comes by itself');
       const line = await page.text('.log.short');
-      check(line.includes('k1 $(date +%s)') && line.includes('hexkey:5f5f') && line.includes('/a'), 'pc: the line of a key');
+      check(line.includes('k2 $(date +%s)') && line.includes('hexkey:5f5f') && line.includes('/a'), 'pc: the line of a key');
+      await page.key('Escape');
+      await press(page, 'programs');
+      await press(page, 'Living room lights');
+      check(await page.run(`document.querySelector('.sheet').textContent.includes(${JSON.stringify(T['program.kept'])}) && !document.querySelector('.log.short')`),
+        'pc: a key that was made before says nothing of its line');
       await page.key('Escape');
       // another Hades of the house: only an address of the house
       for (const [at, good] of [['evil.example.org', false], ['8.8.8.8', false], ['javascript:alert(1)', false], ['192.168.1.30', true]]) {
@@ -1301,8 +1315,9 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       `() => does('startclean', 1, {again: true})`, /unseen: clean, asked first/],
     'report-for-all': ['unseen', 'unseen.js', `hide(last, level() < 4);`, `hide(last, false);`, /unseen: with level [23]/],
     'never-asks': ['unseen', 'unseen.js', `asks = seen;`, `asks = false;`, /whether it is seen after/],
-    'phone-out-at-once': ['pc', 'pc.js', `run: () => sure(t('phone.out'), t('phone.out.why', {name: one.name}), t('phone.out.yes'),`,
-      `run: () => ((a, b, c, f) => f())(0, 0, 0,`, /there is a button: phone\.out\.yes/],
+    'phone-out-at-once': ['pc', 'pc.js', `    sure(t('phone.out'), why.join(' '), t('phone.out.yes'), `,
+      `    ((a, b, c, f) => f())(0, 0, 0, `, /there is a button: phone\.out\.yes/],
+    'line-always': ['pc', 'homes.js', `const text = one.secret && line(one, one.may[0]);`, `const text = line(one, one.may[0]);`, /pc: a key that was made before/],
     'any-house': ['pc', 'homes.js', `return near ?`, `return host ?`, /(evil\.example\.org|8\.8\.8\.8) is not one of the house/],
     'whose-fault': ['signal', 'signal.js', `whose: reason ? whose(reason) : ''`, `whose: reason ? whose('nodv') : ''`, /signal: (frl|settings) is/],
     'comes-unsaid': ['settings', 'setting.js', `const changed = !same(told.v, told.d);`, `const changed = false;`, /one that is not as it comes/],

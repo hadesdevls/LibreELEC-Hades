@@ -120,11 +120,14 @@ for name in sorted(ORDERS.keys() | numbers.keys() | rules.keys()):
 # ... and what more of some of them asks, where it is carried out
 pc = {name: ' '.join(all_[0][1].split()) for name, all_ in functions('xbmc/network/hadesweb/WebPc.cpp').items()}
 for what, name, does, times in (('makes an administrator', 'ChangeLevel', 'CHadesWeb::Get().SetLevel(', 2),
-                                ('gives a key', 'AddKey', 'CHadesWeb::Get().AddKey(', 1),
+                                ('gives a key', 'AddKey', '{ g_newKeys.Made(key.id, order.from, Clock()); CHadesWeb::Get().AddKey(', 1),
                                 ('installs a version', 'Update', 'TellSettingsOfSystem(', 2)):
     body = pc.get(name, '')
     check(body.count(does) == times and re.search(r'if \(AskTheTv\([^;]*\)\) ' + re.escape(does), body),
           f'orders: who is at the TV says yes to what {what}')
+check(pc.get('AddKey', '').count('CHadesWeb::Get().AddKey(') == 1 and sum(b.count('Hex(key.secret)') for b in pc.values()) == 1 and
+      'if (g_newKeys.Tells(key.id, order.from, Clock())) one[""] = Hex(key.secret);' in pc.get('Keys', ''),
+      'orders: the secret of a key goes only to the phone that has just made it')
 check('if (*level != Level::ADMINISTER) { CHadesWeb::Get().SetLevel(' in pc.get('ChangeLevel', '') and
       'if (order.number == 0) return answer(TellSettingsOfSystem(' in pc.get('Update', ''), 'orders: what is done without asking is the rest')
 shelf = {name: ' '.join(all_[0][1].split()) for name, all_ in functions('xbmc/network/hadesweb/WebLibrary.cpp').items()}

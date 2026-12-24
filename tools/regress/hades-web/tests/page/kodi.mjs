@@ -202,7 +202,7 @@ export function answers(l = 0) {
       {id: 'cc33', name: 'iPad, Safari', level: 3, used: now - 90000}],
     151: {now: {...CORRECTION, name: w('Living room, March.wav', 'Salón, marzo.wav')}}, 172: lut, 173: {ok: true, file: cube('C5 after 500 h.cube', 33, {gamut: 'BT.709'})},
     176: [{id: 1, name: w('Night', 'Noche'), at: '23:00', profile: w('Dark room', 'Sala a oscuras'), values: [[S.level.id, '100'], [S.white.id, '40']], told: [{...S.level}, {...S.white, v: '40'}]}],
-    184: [{id: 'k1', name: w('Living room lights', 'Luces del salón'), secret: '5f'.repeat(32), may: ['pause', 'play']}],
+    184: [{id: 'k1', name: w('Living room lights', 'Luces del salón'), may: ['pause', 'play']}],
   };
 }
 /** Of a part of what the phones are told: [section, the least permission, what] */

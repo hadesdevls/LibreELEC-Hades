@@ -392,6 +392,18 @@ static void File()
   Check(phones.SetLevel(IdOf(a.pub), Level::GUEST, t + 777) && phones.Find(IdOf(a.pub))->since == t + 777,
         "file: a guest from now on is one until the next day");
   Check(phones.Remove(IdOf(a.pub)) && !phones.Find(IdOf(a.pub)) && !phones.Remove(IdOf(a.pub)), "file: a phone removed");
+  CNewKeys made;
+  constexpr int64_t minutes = 60 * 1000;
+  made.Made("lamps123", IdOf(a.pub), 5000);
+  Check(made.Tells("lamps123", IdOf(a.pub), 5000) && made.Tells("lamps123", IdOf(a.pub), 4999 + 10 * minutes) &&
+            !made.Tells("lamps123", IdOf(a.pub), 5000 + 10 * minutes),
+        "secret: of a new key, for ten minutes");
+  Check(!made.Tells("lamps123", IdOf(b.pub), 5000) && !made.Tells("other456", IdOf(a.pub), 5000),
+        "secret: only of that key, and to the phone that made it");
+  made.Made("other456", IdOf(b.pub), 5000 + 3 * minutes);
+  Check(made.Tells("lamps123", IdOf(a.pub), 5000 + 4 * minutes) && made.Tells("other456", IdOf(b.pub), 5000 + 12 * minutes) &&
+            !made.Tells("other456", IdOf(a.pub), 5000 + 4 * minutes),
+        "secret: another one does not take its time away");
 
   const std::map<std::string, std::string> names{
       {"[COLOR red]Kodi[/COLOR]", "COLOR redKodi/COLOR"}, {"$LOCALIZE[13]", "LOCALIZE13"}, {"a\nphone 00 4 0 0 b", "aphone 00 4 0 0 b"},
