@@ -1702,6 +1702,11 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       check(steps.length === 12 && same(steps, of('step').map(l => +l[2])), `numbers: the scale of each scene, as the TV has it: ${steps}`);
       const shares = await run(`m => [{t: 'SDR', scale: [0, 1, 100, 2.4]}, {t: 'SDR', scale: [.1, .9, 100, 2.4]}].map(one => m.share(one, 18.946))`);
       check(close(shares, [50, 50]), `numbers: a light as a share of the white: ${shares}`);
+      // (the light of a film: the flash of a second is not lost among many, a short one goes from each to the next, and where nobody looked there is nothing)
+      const film = await run(`m => { const all = Array.from({length: 7200}, (_, s) => [s, s === 3605 ? 900 : 100, 5, -1]), [[from, tops], ...more] = m.along(all, 1, 7200, 1000);
+        return [from, tops.length, tops.filter(v => v === 900).length, Math.min(...tops), more.length, m.along(all, 3, 7200, 1000).length,
+          m.along([[0, 100], [10, 1000], [20, 200], [60, 50], [70, 80]], 1, 100, 20)]; }`);
+      check(same(film, [0, 1001, 1, 100, 0, 0, [[0, [100, 550, 1000, 600, 200, 200, 200]], [12, [50, 65, 80, 80, 80]]]]), `numbers: the light of a film along its time: ${JSON.stringify(film)}`);
       const reach = await run(`m => { const r = new m.Reach(), at = (peak, clock, film) => r.see({out: {t: 'PQ', peak}, in: film && {t: 'PQ', peak: film}}, clock);
         const all = [at(4, 0), at(350, 100), at(790, 200, 3900), at(50, 1000), at(150, 2000), at(50, 4100), at(50, 4300), at(50, 7000), at(4, 8400), at(4, 12500), r.see({out: {t: 'SDR', peak: 90}}, 13000)];
         r.fixed = true; return [...all, at(50, 13100)]; }`);
@@ -2979,6 +2984,9 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'numbers-reach': ['analysernumbers', 'measured.js', `clock - this.#since > REST_MS`, `true`, /the scale goes up at once/],
     'numbers-dim-as-any': ['analysernumbers', 'measured.js', `i ? most <= n : most < DIM`, `most <= n`, /the scale of each scene/],
     'numbers-no-dim': ['analysernumbers', 'measured.js', `const LEVELS = [10, 100,`, `const LEVELS = [100, 100,`, /the scale of each scene/],
+    'numbers-film-in-steps': ['analysernumbers', 'measured.js', `soft = s * s * (3 - 2 * s)`, `soft = 0`, /the light of a film along its time/],
+    'numbers-film-flash': ['analysernumbers', 'measured.js', `most = Math.max(most, part[i][which]);`, ``, /the light of a film along its time/],
+    'numbers-film-gap': ['analysernumbers', 'measured.js', `<= usual * 2.5`, `<= 1e9`, /the light of a film along its time/],
     'numbers-pieces': ['analysernumbers', 'measured.js', `all.filter(p => p[0] < first - 1e-4)`, `all`, /the last pictures, joined/],
     'notes-any': ['pc', 'pc.js', `new URL(link).protocol === 'https:'`, `true`, /what changes in a version, from (http|javascript):/],
     'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],

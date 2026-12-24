@@ -57,6 +57,39 @@ export function smooth(list) {
   });
 }
 
+/**
+ * The light of a film along so many places: all, what was seen of it ([second, ...]) in order, and which of its lights.
+ * What gives is [[first place, [light, light...]], ...], one for each part without a gap. Where many seconds share a place
+ * it has the brightest of them, and where one second takes many, it goes from each to the next as a curve that passes
+ * by all of them and never beyond any.
+ */
+export function along(all, which, length, places) {
+  const steps = all.slice(1).map((one, i) => one[0] - all[i][0]).sort((a, b) => a - b), usual = steps[steps.length >> 1] || 1;
+  const parts = [];
+  for (const one of all) {
+    if (!(one[which] > 0) || one[0] > length)
+      continue;
+    const part = parts.at(-1);
+    part && one[0] - part.at(-1)[0] <= usual * 2.5 ? part.push(one) : parts.push([one]);
+  }
+  return parts.map(part => {
+    const at = i => part[i][0] / length * places, first = Math.floor(at(0)), tops = [];
+    // (the last one lasts too)
+    const end = Math.min(places, Math.ceil((part.at(-1)[0] + usual) / length * places));
+    for (let place = first, i = 0; place <= end; ++place) {
+      let most = 0;
+      while (i + 1 < part.length && at(i + 1) <= place) {
+        ++i;
+        most = Math.max(most, part[i][which]);
+      }
+      const next = part[i + 1], s = next ? clamped((place - at(i)) / (at(i + 1) - at(i))) : 0, soft = s * s * (3 - 2 * s);
+      tops.push(Math.max(most, next ? part[i][which] + (next[which] - part[i][which]) * soft : part[i][which]));
+    }
+    return [first, tops];
+  });
+}
+const clamped = v => Math.max(0, Math.min(1, v));
+
 export const LEVELS = [10, 100, 200, 400, 1000, 2000, 4000, 10000];
 const DIM = 5; // nits: the least of them is for a scene with nothing brighter, that would be a sliver at the foot of 100
 const REST_MS = 4000;

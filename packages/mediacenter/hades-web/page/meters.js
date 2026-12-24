@@ -8,7 +8,7 @@ import {state, pull, position} from './link.js';
 import {clamp, num, some, drawing, line, bytes, every, kept, keep, INK} from './kit.js';
 import {hms} from './now.js';
 import {pq, nits, lightOf} from './shape.js';
-import {columns, lights, Reach} from './measured.js';
+import {along, columns, lights, Reach} from './measured.js';
 import {t, has} from './text.js';
 
 // (a PC short of time with this film: what is measured gives way to it)
@@ -643,23 +643,21 @@ export function past(ratio, seek) {
     for (const [start] of state.marks || [])
       line(x, [[X(start), b.t], [X(start), b.b]], '#ffffff22', 1);
     line(x, [[b.l, b.b], [b.r, b.b]], '#ffffff24', 2);
-    const there = new Map();
-    for (const [s, peak, avg, film, , late] of seen.values()) {
-      const c = Math.floor(X(s)), one = there.get(c) || [0, 0, 0, 0];
-      there.set(c, [Math.max(one[0], peak), Math.max(one[1], avg), Math.max(one[2], film), one[3] + late]);
-    }
-    // (each one as wide as from it to the next; and what the film has over what the screen shows of it is behind)
-    const all = [...seen.keys()].sort((a, c) => a - c), steps = all.slice(1).map((s, i) => s - all[i]).sort((a, c) => a - c);
-    const thick = Math.ceil((b.r - b.l) / length * (steps[steps.length >> 1] || 1));
-    for (const [c, [peak, avg, film, late]] of there) {
-      for (const [light, ink] of [[film, '#8E99AD'], [peak, '#F7F6F2'], [avg, INK.light]])
-        if (light > 0) {
-          x.fillStyle = ink;
-          x.fillRect(c, Y(light), thick, b.b - Y(light));
-        }
-      if (late > 0)
-        x.fillRect(c - 1, b.b + 4, 3, 6);
-    }
+    // (each light in its place, and what the film has over what the screen shows of it, behind)
+    const all = [...seen.values()].sort((a, c) => a[0] - c[0]);
+    for (const [which, ink] of [[3, '#8E99AD'], [1, '#F7F6F2'], [2, INK.light]])
+      for (const [from, tops] of along(all, which, length, Math.round(b.r - b.l))) {
+        x.beginPath();
+        x.moveTo(b.l + from, b.b);
+        tops.forEach((light, i) => x.lineTo(b.l + from + i, Y(light)));
+        x.lineTo(b.l + from + tops.length - 1, b.b);
+        x.fillStyle = ink;
+        x.fill();
+      }
+    x.fillStyle = INK.light;
+    for (const one of all)
+      if (one[5] > 0)
+        x.fillRect(X(one[0]) - 1.5, b.b + 4, 3, 6);
     const here = X(position() / 1000);
     line(x, [[here, b.t - 4], [here, b.b]], INK.light, 2);
     if (hover !== null)
