@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TristanInSec <tristan.mtn@gmail.com>
+Date: Sat, 3 Oct 2026 12:04:50 +0200
+Subject: [PATCH] cc_decoder708: clamp col_count and pen position to prevent
+ heap out-of-bounds write
+
+The CEA-708 DefineWindow command reads col_count as a 6-bit field
+(max 63, +1 = 64) but row buffers are allocated as I708_MAX_COLUMNS+1
+(43 bytes). An unclamped col_count allows pen_column to exceed the
+allocation size, causing process_character() to write past the buffer.
+
+Similarly, SetPenLocation accepts file-controlled row/col values
+without validation against the window dimensions.
+
+Fix: clamp col_count to I708_MAX_COLUMNS and row_count to
+I708_MAX_ROWS after incrementing, and clamp pen position in
+SetPenLocation to the valid range.
+
+(cherry picked from commit 8daf55ab32fa8252fece846e1b291e3b0b547a39)
+---
+ .../DVDCodecs/Overlay/contrib/cc_decoder708.cpp           | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+index 910b7244face572a16642a2cacc3c04533240d12..4d198d82c3b9feb907c158816dd90769b3b817f0 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+@@ -667,6 +667,10 @@ void handle_708_DFx_DefineWindow (cc708_service_decoder *decoder, int window, un
+   col_count++; // These increments seems to be needed but no documentation
+   row_count++; // backs it up
+ 
++  if (col_count > I708_MAX_COLUMNS)
++    col_count = I708_MAX_COLUMNS;
++  if (row_count > I708_MAX_ROWS)
++    row_count = I708_MAX_ROWS;
+   if (anchor_vertical > I708_SCREENGRID_ROWS)
+     anchor_vertical = I708_SCREENGRID_ROWS;
+ 
+@@ -847,6 +851,10 @@ void handle_708_SPL_SetPenLocation (cc708_service_decoder *decoder, unsigned cha
+     // Can't do anything yet - we need a window to be defined first.
+     return;
+   }
++  if (row >= I708_MAX_ROWS)
++    row = I708_MAX_ROWS - 1;
++  if (col >= I708_MAX_COLUMNS)
++    col = I708_MAX_COLUMNS - 1;
+   decoder->windows[decoder->current_window].pen_row=row;
+   decoder->windows[decoder->current_window].pen_column=col;
+ }
