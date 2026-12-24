@@ -1573,7 +1573,7 @@ stage_hand() {
   for m in "hue dvbridge_colour.c 4 6" "colour-past dvbridge_colour.c 4 6" "fine-gamma dvbridge_fine.c 0 6" "fine-share dvbridge_fine.c 2 6" \
            "bump dvbridge_shape.c 0 8" "whole dvbridge_shape.c 2 8" "raised dvbridge_shape.c 0 5 sdr,gainbig" "fixed-cut dvbridge_shape.c 0 3" \
            "own dvbridge_placebo.c 2 1" "order dvbridge_lut.h 0 2" "half dvbridge_lut.c 3 0" "tetra dvbridge_clf.c 0 1" \
-           "kodi-cal dvbridge_lut_glsl.c 2 0" "film-black dvbridge_shape.c 3 6 s-raised,s-raisedall,sdr,proj,big"; do
+           "kodi-cal dvbridge_lut_glsl.c 2 0" "film-black dvbridge_shape.c 2 6 s-raised,s-raisedall,c-hue,sdr,proj,big"; do
     set -- $m
     n=$((n + 1))
     if lutsdr_copy "$RG_W/mut/hand-$1" && rg_edit "$RG_W/mut/hand-$1/tools/dvbridge/$2" "$TS/mut-hand-$1.py" > "$RG_W/mut/hand-$1.edit.log" 2>&1; then

@@ -126,6 +126,15 @@ static int Same(const float* a, const float* b)
   return !memcmp(a, b, N * 16);
 }
 
+// Whether a picture is another one by more than the rounding of its numbers: a quarter of a code of 14 bits somewhere
+static int Changes(const float* a, const float* b)
+{
+  for (size_t i = 0; i < N * 4; ++i)
+    if (fabsf(a[i] - b[i]) > 1.0f / 65536.0f)
+      return 1;
+  return 0;
+}
+
 static int Halves(const float* got, const float* left, const float* right)
 {
   for (size_t y = 0; y < H; ++y)
@@ -876,7 +885,7 @@ int main(int argc, char** argv)
     const int ok = Draw(r, &b.frame, &route->plain, &d.m, &d.chain, with);
     const int empty = dvbridge_lut_chain_empty(&d.chain);
     const int took = dvbridge_render_lut_applied(r) == !empty && !dvbridge_render_lut_failed(r);
-    applied += ok && took && !Same(off, with);
+    applied += ok && took && Changes(off, with);
     double far = 0.0;
     if (ok && !empty && dvbridge_shape_neutral(&d.m.shape) && !v.own[0])
     {
