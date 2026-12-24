@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 07:12:25 +0000
+Subject: [PATCH] [Hades][guilib] Cut the menus where they end in a wider shape
+
+In a shape wider than 16:9 the menus keep their proportions in the
+middle of it, and what a skin draws beyond the edge of the picture was
+cut to the shape: the panel that Estuary keeps out of sight at the left
+was seen beside the menus. It is cut where the menus end now, as the
+edge of the picture does with no shape. A photograph, a visualisation
+and a game use the whole shape, and keep it.
+
+Fixes: 9a77813d5db1 ("[Hades][Windowing] Fit everything in the shape of the user's screen")
+---
+ xbmc/guilib/GUIWindowManager.cpp | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 5e4d9873878940e556549f8dc35879b637ce73e1..d500dfde44d0e2cdb09f7279d5cbc9b87f0e8a1a 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -1536,22 +1536,26 @@ namespace
+ {
+ /*!
+  * \brief Hades (3.0): while it lives, what the windows draw is cut to the shape of the user's screen (windowing/ScreenShape.h):
+- *        the panels that a skin makes to go over the edge of the picture would show beyond it. Nothing where there is no shape
++ *        the panels that a skin makes to go over the edge of the picture would show beyond it. The menus keep their
++ *        proportions inside a wider shape, so theirs ends where they do. Nothing where there is no shape
+  */
+ class CCutToScreenShape
+ {
+ public:
+-  //! \param wanted not for the window of the video, whose picture has its own place
+-  explicit CCutToScreenShape(bool wanted)
++  //! \param window not that of the video, whose picture has its own place; the others that show a picture use all the shape
++  explicit CCutToScreenShape(int window)
+   {
+     CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+-    if (!wanted || !gfx.GetScreenShape().Any() || gfx.IsCalibrating())
++    if (window == WINDOW_FULLSCREEN_VIDEO || !gfx.GetScreenShape().Any() || gfx.IsCalibrating())
+       return;
+     const RESOLUTION_INFO info = gfx.GetResInfo();
++    const bool picture = window == WINDOW_SLIDESHOW || window == WINDOW_VISUALISATION || window == WINDOW_FULLSCREEN_GAME;
++    const EdgeInsets beside = picture ? EdgeInsets{} : info.guiInsets;
+     m_before = gfx.GetScissors();
+     CRect cut = m_before;
+-    cut.Intersect(CRect(static_cast<float>(info.Overscan.left), static_cast<float>(info.Overscan.top),
+-                        static_cast<float>(info.Overscan.right), static_cast<float>(info.Overscan.bottom)));
++    cut.Intersect(CRect(static_cast<float>(info.Overscan.left) + beside.left, static_cast<float>(info.Overscan.top) + beside.top,
++                        static_cast<float>(info.Overscan.right) - beside.right,
++                        static_cast<float>(info.Overscan.bottom) - beside.bottom));
+     gfx.SetScissors(cut);
+     m_cut = true;
+   }
+@@ -1570,7 +1574,7 @@ private:
+ 
+ void DrawWindow(CGUIWindow* window)
+ {
+-  const CCutToScreenShape cut(window->GetID() != WINDOW_FULLSCREEN_VIDEO);
++  const CCutToScreenShape cut(window->GetID());
+   window->DoRender();
+ }
+ } // namespace
