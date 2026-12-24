@@ -750,6 +750,9 @@ def parts(g):
         def read(self):
             return {'keyslots': {'1': {'type': 'reencrypt'}}, 'tokens': {}}
 
+        def own(self):
+            pass
+
         def tokens(self, *_):
             return []
 
