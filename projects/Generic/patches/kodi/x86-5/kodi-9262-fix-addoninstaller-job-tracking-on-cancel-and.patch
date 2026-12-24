@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Mon, 14 Dec 2026 17:11:37 +0000
+Subject: [PATCH] [addons] Fix AddonInstaller job tracking on cancel and abort
+
+A synchronous install cancelled while blocked left a stale entry in
+m_downloadJobs because DoInstall erased by iterator without checking
+for end(). The dependency wait loop also spun forever when the waited
+job was aborted: HasJob() stayed true since only OnJobComplete()
+removed entries, and the loop had no cancellation check.
+
+The wait loop now checks ShouldCancel() each iteration and also stops
+once the job manager has stopped, since a synchronous install has no
+progress callback for ShouldCancel() to report an abort through. The
+erase is guarded.
+
+(cherry picked from commit 645da07af58f71d8830781534feb04bdb918ff6c)
+---
+ xbmc/addons/AddonInstaller.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/addons/AddonInstaller.cpp b/xbmc/addons/AddonInstaller.cpp
+index 0c5984b7ac5f1a4375e1bad3711c691e1ea981cd..20c4cda3ab38c9ff9850416d1c601ff9135e3e88 100644
+--- a/xbmc/addons/AddonInstaller.cpp
++++ b/xbmc/addons/AddonInstaller.cpp
+@@ -479,7 +479,8 @@ bool CAddonInstaller::DoInstall(const AddonPtr& addon,
+ 
+   lock.lock();
+   auto i = m_downloadJobs.find(addon->ID());
+-  m_downloadJobs.erase(i);
++  if (i != m_downloadJobs.end())
++    m_downloadJobs.erase(i);
+   if (m_downloadJobs.empty())
+     m_idle.Set();
+ 
+@@ -1171,7 +1172,14 @@ bool CAddonInstallJob::InstallDependencies(const RepositoryPtr& repo)
+         if (CAddonInstaller::GetInstance().HasJob(addonID))
+         {
+           while (CAddonInstaller::GetInstance().HasJob(addonID))
++          {
++            const auto jobManager = CServiceBroker::GetJobManager();
++            if (!jobManager || !jobManager->IsRunning() ||
++                ShouldCancel(static_cast<unsigned int>(std::distance(deps.begin(), it)),
++                             totalSteps))
++              return false;
+             KODI::TIME::Sleep(50ms);
++          }
+ 
+           if (!CServiceBroker::GetAddonMgr().IsAddonInstalled(addonID))
+           {
