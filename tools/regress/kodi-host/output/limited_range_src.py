@@ -8,7 +8,8 @@ its output (utils/LimitedRange.h, limited_range_test.cpp):
 - the GUI's shaders and its composite are made for the bits of the output, and again when those change;
 - the video's matrix, the range after its conversion and the 3D LUT have the bits of the shader that draws;
 - the copies of the Dolby Vision bridge, a screenshot and the scopes have those of the output;
-- the bits of a floating-point window are those of its link.
+- the bits of a floating-point window are those of its link;
+- a photo is drawn with the shader of the GUI and has no range of its own.
 Prints LIMITED-RANGE-SRC PASSED, or a line FAIL: for each thing that is not so.
 """
 import os
@@ -74,6 +75,9 @@ want('.rangeBits = winSystem.GetOutputCodeBits();' in read('xbmc/rendering/captu
 want('s.limitedBits = color.rangeBits;' in read(V + 'HadesScopesService.cpp'), 'the scopes do not have the bits of the output')
 want('LIMITED_RANGE::Of(winSystem->GetOutputCodeBits())' in read(V + 'HwDecRender/RendererDRMPRIMEGLES.cpp'),
      'the black under a hardware-decoded picture does not have the bits of the output')
+want('UseLimitedColor' not in read('xbmc/pictures/SlideShowPictureGLES.cpp') and
+     'EnableGUIShader(' in read('xbmc/pictures/SlideShowPictureGLES.cpp'),
+     'a photo has the limited range before the shader of the GUI, which makes it again')
 
 for f in fails:
     print('FAIL: ' + f)

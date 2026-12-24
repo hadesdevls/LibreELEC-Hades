@@ -1494,6 +1494,10 @@ MUTANTS = [
       {'limited_range_src': 1}),
     m('limited-range-lut-not-told', 'xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.cpp',
       [('LIMITED_RANGE::Of(m_codeBits)', 'LIMITED_RANGE::Of(10)')], {'limited_range_src': 1}),
+    m('limited-range-photo-twice', 'xbmc/pictures/SlideShowPictureGLES.cpp',
+      [('  for (int i = 0; i < 4; i++)\n',
+        '  if (CServiceBroker::GetWinSystem()->UseLimitedColor())\n    col[0] = (235 - 16) * col[0] / 255 + 16;\n'
+        '  for (int i = 0; i < 4; i++)\n')], {'limited_range_src': 1}),
     # ---- the depth of the link (LinkDepth.h)
     m('linkdepth-sdr-at-maximum', L, [('return out.sdrAt8 ? 8 : out.maximum;', 'return out.maximum;')], {'linkdepth': 997}),
     m('linkdepth-sdr-at-8-everywhere', L, [('return out.sdrAt8 ? 8 : out.maximum;', 'return 8;')], {'linkdepth': 660}),
