@@ -538,7 +538,7 @@ def check_card(xml):
           kicker.findtext("label") == "$PARAM[kicker]" and kicker.find("scroll") is None,
           "card caption over a shade")
     check(name.findtext("label") == "$PARAM[name]" and
-          name.findtext("scroll") == "$PARAM[focused]", "stable card titles")
+          name.findtext("scroll") == "focus", "stable card titles")
     outline = card.findall("control[@type='image']")[-1]
     check(outline.findtext("texture") == "hades/ring.png" and outline.findtext("visible") ==
           "$PARAM[ring] + $PARAM[focused] + Control.HasFocus($PARAM[list_id])", "card focus")
@@ -695,6 +695,21 @@ def check_variables(roots):
                 names = {name.replace(part[0], v) for v in calls.get((scope, part[1]), ())} if part else {name}
                 missing = names - defined["variable" if kind == "VAR" else "expression"]
                 check(not missing, f"undefined in {scope or 'a window'}: {sorted(missing)}")
+
+
+def check_scrolling(roots):
+    """A list draws its focused layout for the chosen item without the focus too. A title that always scrolls there keeps
+    the whole screen being drawn: "focus" leaves Kodi's own way, to scroll only while the list has the focus."""
+    includes = {i.get("name"): i for root in roots for i in root.findall("include") if i.get("name")}
+    for root in roots:
+        for layout in root.iter("focusedlayout"):
+            check("true" not in [e.text for e in layout.iter("scroll")], "a title that scrolls without the focus")
+            for call in layout.iter("include"):
+                own = includes.get(call.get("content") or (call.text or "").strip())
+                values = {p.get("name"): p.get("value") or p.text for p in call.findall("param")}
+                check(values.get("scroll") != "true", f"{call.get('content')} scrolls without the focus")
+                check(own is None or "$PARAM[focused]" not in [e.text for e in own.iter("scroll")],
+                      f"{call.get('content')} scrolls without the focus")
 
 
 def check_search_page(page, rows):
@@ -857,6 +872,13 @@ def exercise(tmp, estuary, system, before):
             for node in root.findall(f"variable[@name='{variable}']"):
                 root.remove(node)
         rejected(lambda: check_variables(cut))
+    check_scrolling(roots)
+    for value in ("true", "$PARAM[focused]"):
+        cut = copy.deepcopy(roots)
+        node = next(e for root in cut for i in root.findall("include[@name='HadesSquareCard']") for e in i.iter("scroll")
+                    ) if value != "true" else next(e for root in cut for f in root.iter("focusedlayout") for e in f.iter("scroll"))
+        node.text = value
+        rejected(lambda: check_scrolling(cut))
     check_search_page(ET.parse(skin / "xml/HadesSearch.xml").getroot(),
                       ET.parse(skin / "xml/Includes_HadesSearch.xml").getroot())
     check_home_sections(home, ET.parse(skin / "xml/Includes.xml"),
