@@ -621,6 +621,9 @@ SYNTHETIC = [
     # a 1080p TV whose first 24 Hz mode of that size, in a detailed timing, has other sync positions than that of
     # CTA-861 (it makes none), and the 24 Hz mode of CTA-861 after it (it makes one)
     ('s-1080-two24', [cea(16), custom(74250, 1920, 2008, 2052, 2750, 1080, 1084, 1089, 1125)], [16, 32, 4], (), ()),
+    # a PC monitor of 2560x1440 with 1920x1440 at 60 Hz beside 1080p60: two heights at the width of the menus
+    ('s-pc-two-heights', [custom(241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481),
+                          custom(234000, 1920, 2048, 2256, 2600, 1440, 1441, 1444, 1500)], [16, 32, 31, 4], (), ()),
 ]
 
 

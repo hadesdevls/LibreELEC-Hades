@@ -4,13 +4,14 @@
  * Hades (2.0): host test of "Try 48 Hz on this display" (windowing/Mode48Trial.h) in Kodi's whole choice of a mode
  * for a video: the real CResolutionUtils::ChooseBestResolution() of the tree (windowing/Resolution.cpp), the real
  * CMode48, and the functions of CDisplaySettings and CGraphicContext that it goes through, taken whole from the tree
- * (prep.py), on the modes that Linux makes of 13 real EDIDs and 14 written for the test (mode48/kernel_modes.py:
+ * (prep.py), on the modes that Linux makes of 13 real EDIDs and 15 written for the test (mode48/kernel_modes.py:
  * displays.h), with what the driver does with a mode made for a video transcribed from the tree (mode48_src.py reads
  * each piece there).
  *   t <kodi tree> off <file>: every choice of the grid with the setting off, one line each (the mode, what was kept as
  *     a whole-number multiple, what VRR was asked, how often the list of modes, the clocks, the settings were read,
  *     and the whole log); built from the code before the setting (prep.py before) and from the tree, the two files
- *     must be the same. The tree's, besides: nothing made, nothing of a mode made read, no answer read.
+ *     must be the same. The tree's, besides: nothing made, nothing of a mode made read, no answer read; and where
+ *     Kodi takes a mode as wide as the menus, one of their height too if there is one at that rate (2.1).
  *   t <kodi tree> on-none|on-kept|on-refused|on-unknown: the grid with the setting on, each display with no answer,
  *     having kept the mode, having refused it, and not known: each choice against what the rules give from what Kodi
  *     chose with the setting off (the mode it would have, its rate, the modes that the display lists, the 24 Hz mode
@@ -791,6 +792,34 @@ std::string AnswersOfEvery(MODE48::Answer answer)
 }
 #endif
 
+#ifdef MODE48_NOW
+// A mode as wide as the menus that Kodi took: whether it is of their height, and whether the display (or the whitelist)
+// has one of their height, and one of another, at that width and at the rate of the one taken
+struct Heights
+{
+  bool taken, own = false, other = false;
+};
+Heights HeightsAtTheWidth(RESOLUTION menus, RESOLUTION chosen)
+{
+  const CDisplaySettings& ds = CDisplaySettings::GetInstance();
+  const RESOLUTION_INFO m = ds.GetResolutionInfo(menus), c = ds.GetResolutionInfo(chosen);
+  // (another choice after it, of Dolby Vision or of "Adjust display resolution", may have gone to another width)
+  Heights h{c.iScreenHeight == m.iScreenHeight || c.iScreenWidth != m.iScreenWidth};
+  const auto& listed = S().whitelist;
+  for (size_t r = RES_CUSTOM; r < g_list.size(); ++r)
+  {
+    const RESOLUTION_INFO& i = g_list[r];
+    if (i.iScreenWidth != c.iScreenWidth || std::fabs(i.fRefreshRate - c.fRefreshRate) >= 0.01f ||
+        (i.dwFlags & D3DPRESENTFLAG_MODEMASK) != (c.dwFlags & D3DPRESENTFLAG_MODEMASK) ||
+        (!listed.empty() && std::find(listed.begin(), listed.end(),
+                                      ds.GetStringFromRes(static_cast<RESOLUTION>(r))) == listed.end()))
+      continue;
+    (i.iScreenHeight == m.iScreenHeight ? h.own : h.other) = true;
+  }
+  return h;
+}
+#endif
+
 // ------------------------------------------------------------------------------------------------- off
 // The choices of the grid with the setting off, into out. made (the tree's only): first, for each display, every mode
 // that the setting makes with every answer kept, as after a user turned it on, played such videos and turned it off:
@@ -806,7 +835,7 @@ int RunOff(const char* out, [[maybe_unused]] bool made)
   Tally tally;
   int choices = 0;
 #ifdef MODE48_NOW
-  int madeFirst = 0;
+  int madeFirst = 0, twoHeights = 0;
   if (made)
     g.files[ANSWERS] = AnswersOfEvery(MODE48::Answer::KEPT);
 #endif
@@ -885,6 +914,14 @@ int RunOff(const char* out, [[maybe_unused]] bool made)
                     (made || madeBefore == 0),
                 "a mode is made, or chosen", where);
           tally(!g.vrrGivenMade, "VRR is given a mode made for a video", where);
+          if (std::any_of(log.begin(), log.end(), [](const auto& l) {
+                return l.second.rfind("[WHITELIST] Matched a desktop resolution", 0) == 0;
+              }))
+          {
+            const Heights heights = HeightsAtTheWidth(menus, r);
+            twoHeights += heights.other && heights.own;
+            tally(heights.taken || !heights.own, "another height than the menus' is taken", where);
+          }
 #else
           (void)try48;
           (void)said48;
@@ -906,6 +943,8 @@ int RunOff(const char* out, [[maybe_unused]] bool made)
     tally(madeFirst > 0, "no mode was made before the choices", [] { return std::string("(none)"); });
     std::printf("off-made: %d modes made first, then the setting turned off\n", madeFirst);
   }
+  tally(twoHeights > 0, "no choice had two heights at the width of the menus", [] { return std::string("(none)"); });
+  std::printf("%d choices had two heights at the width of the menus\n", twoHeights);
   tally.Report(made ? "off-made" : "off");
 #endif
   std::printf("off: %d choices of %zu displays written to %s\n", choices, Displays().size(), out);
