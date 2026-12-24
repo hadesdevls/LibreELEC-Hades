@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:10:11 +0000
+Subject: [PATCH] [Hades][Scopes] Measure for a phone while the film plays full
+ screen
+
+With "Hades in your browser" open on its picture page and nothing over
+the film, the page had a picture only in pause. Two things were wrong.
+
+The cadence of the analyser was told of a frame only every 480 ms when a
+phone alone looks. It takes a gap between two frames for late frames, so
+after a few seconds it rested for the sake of a film that had no late
+frame. Each frame is told now, and the time between two passes is asked
+of the cadence itself.
+
+And in native Dolby Vision, or HDR10 sent through its tunnel, a frame
+with nothing over it is packed as it is drawn: it is never there as a
+picture. The frames that the analyser reads, two a second at most, are
+now composed as one that a screenshot waits for is. What is sent to the
+display is the same, and their time does not count for the choices that
+are made of the time of the others.
+---
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  |  6 +++--
+ .../VideoRenderers/HadesScopesInput.h         | 13 ++++++++-
+ .../VideoRenderers/HadesScopesService.cpp     | 25 ++++++++++++++---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 27 ++++++++++++++-----
+ 4 files changed, 58 insertions(+), 13 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 0fa81ebf07121d80b48ba3192d6d203c113e57b3..0facbaae4fe257d116460a06e0576fee5f6329b7 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -719,7 +719,9 @@ public:
+     m_density = std::min(m_density, m_maxDensity);
+   }
+ 
+-  Skip Frame(int64_t now, double periodUs, bool paused, bool busy, bool ready)
++  //! \param least the time between two passes while the film plays is not less than this (somebody who looks from
++  //!        afar needs fewer). Every frame is told whatever it is: one that is not is taken for a late one
++  Skip Frame(int64_t now, double periodUs, bool paused, bool busy, bool ready, int64_t least = 0)
+   {
+     m_frames++;
+     // (in pause no frame of the video can come late: a GPU that has no time while it plays has it then)
+@@ -755,7 +757,7 @@ public:
+       return Count(Skip::NOT_READY, now);
+     if (!paused && m_lateAt >= 0 && now - m_lateAt < COOL_US)
+       return Count(Skip::LATE, now);
+-    const int64_t interval = paused ? PAUSED_US : std::max(m_interval, BASE_US);
++    const int64_t interval = paused ? PAUSED_US : std::max({m_interval, BASE_US, least});
+     if (m_lastPass >= 0 && now - m_lastPass < interval)
+       return Count(Skip::WAIT, now);
+     if (busy)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h
+index 6bec6458ce7a476fdc05acc8b909c364f3e361e2..9c1b3b26d82df916e54f7dbcd5de7d6e2043826a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesInput.h
+@@ -33,6 +33,16 @@ void TapInput(const CDVBridgeGLES::Layer& layer,
+               double x1,
+               double y1);
+ 
++/*!
++ * \brief The render thread, on native Dolby Vision output (and HDR10 sent through it), before a frame with
++ *        nothing over its picture is drawn: whether this frame measures (Cadence, asked once a frame), so
++ *        that its picture has to be there to read. Such a frame otherwise goes out packed as it is drawn, and
++ *        exists as the transport only (GetCaptureFramebuffer()). It is composed as one that a screenshot waits
++ *        for is: what is sent does not change with it. Nothing where the analyser is closed.
++ * \param afterInput TapInput() was asked before, for the same picture in this frame
++ */
++bool NeedsPicture(bool afterInput);
++
+ //! What the pictures drawn aside are asked for (TapAside())
+ struct AsideAsk
+ {
+@@ -45,7 +55,8 @@ struct AsideAsk
+   Signal compareSignal; //!< (Compare::MEASURED) what that picture is in: full range
+   bool compareSceneKept = false; //!< ... drawn with the profile's measurement of the scenes
+   bool lowLatency = false; //!< the output is Dolby Vision Low-Latency, which Hades maps
+-  bool afterInput = false; //!< TapInput() was asked before, for the same picture in this frame
++  //! TapInput() (or NeedsPicture()) was asked before, for the same picture in this frame
++  bool afterInput = false;
+ };
+ 
+ //! A picture drawn aside (CDVBridgeGLES::DrawAside())
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 9bd988ab4ffba7988de186a99fcd71ddf94ffece..a0a596f47bf3dee527a9574226cb261c0cbe4c45 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -655,10 +655,8 @@ bool Decide(Service& s)
+     return false;
+   const int64_t now = NowUs();
+   // (only from afar: half as often as the dialog, whose time it is not)
+-  if (s.drawer.m_for == AFAR && now - s.passAt < AFAR_EVERY_US)
+-    return false;
+-  const Cadence::Skip skip =
+-      s.cadence.Frame(now, PeriodUs(), Paused(), s.engine->Busy(), s.engine->Ready());
++  const Cadence::Skip skip = s.cadence.Frame(now, PeriodUs(), Paused(), s.engine->Busy(), s.engine->Ready(),
++                                             s.drawer.m_for == AFAR ? AFAR_EVERY_US : 0);
+   if (!s.engine->Initialised())
+   {
+     // (a program that did not link: Ready() let everything go)
+@@ -1260,6 +1258,25 @@ void TapInput(const CDVBridgeGLES::Layer& layer,
+   s.inputUs = static_cast<double>(NowUs() - start);
+ }
+ 
++bool NeedsPicture(bool afterInput)
++{
++  if (!IsActive())
++    return false;
++  Service& s = Get();
++  if (!s.open || !s.engine || s.failed)
++    return false;
++  // (measured in the left eye, as TapOutput() measures it)
++  if (CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView() == RenderStereoView::RIGHT)
++    return false;
++  // a frame that measured and never came to its output: dropped (TapInput() of this frame asked first)
++  if (s.decided && !afterInput)
++  {
++    s.engine->Abandon();
++    EndFrame(s);
++  }
++  return Decide(s);
++}
++
+ bool TapAside(const AsideAsk& ask,
+               const std::function<bool(bool composed, AsidePicture& picture)>& draw,
+               const std::function<void()>& release)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index ab1a4a80b3438afe4ed76aef45dc52f2a764c758..e1c5a1446c2ed3fc0cd08eeede29d3044fc517d7 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -10281,14 +10281,21 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
+     m_dvBridge->SetLuts(LutFor(DISPLAY_LUT::Output::HDR_DISPLAY_MAPS));
+   // Hades (3.0): packed as it is drawn, the same bytes in a pass less, where nothing is over the picture
+   // (CHdr10TunnelAtOnce)
+-  const bool atOnce = m_hdr10TunnelAtOnce.Takes(serial, PictureAlone(FrameCaptured()), m_hdr10TunnelGuard.KeepsUp());
++  // (Hades: not in a frame that the video analyser reads: HADES_SCOPES::NeedsPicture())
++  const bool alone = PictureAlone(FrameCaptured());
++  const bool analysed = alone && HADES_SCOPES::IsActive() && layer.stereo == 0 &&
++                        m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE &&
++                        HADES_SCOPES::NeedsPicture(true);
++  const bool atOnce =
++      m_hdr10TunnelAtOnce.Takes(serial, alone && !analysed, m_hdr10TunnelGuard.KeepsUp());
+   m_dvFrame = m_dvBridge && m_dvBridge->PrepareTunnel(layer, plain, view, serial, atOnce);
+   LutDrawn(m_dvFrame, false, false);
+   // Hades: a picture drawn again that took what its frame before made (CDVBridgeGLES::Reused())
+   // costs less than a picture: the guard of the tunnel does not take its time
+   const bool reused = m_dvFrame && m_dvBridge->Reused();
+-  DVGpuTimerTag(false, false, false, false, false, 0, !reused, false, 0, false, 0, false, false,
+-                false);
++  // (nor that of one composed for the video analyser)
++  DVGpuTimerTag(false, false, false, false, false, 0, !reused && !analysed, false, 0, false, 0,
++                false, false, false);
+   if (!m_dvFrame)
+   {
+     m_dvShown = {};
+@@ -11416,8 +11423,16 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+     DVMeasuredMetadata(layer, metadata);
+   // A frame that a capture waits for (a screenshot, the thumbnail of a bookmark) is composed
+   // like one with GUI elements, so that there is a picture to read (GetCaptureFramebuffer()).
+-  const bool captured = FrameCaptured();
+-  const bool overlayFree = PictureAlone(captured);
++  // Hades (3.0): and so is one with nothing over it that the video analyser reads for somebody who
++  // looks from a phone (a few of them a second at most): with the film full screen there was no
++  // picture for it, and nothing was measured until something was over the film. As a capture, it is
++  // not one of the frames whose time chooses the way or the level of the others.
++  const bool photographed = FrameCaptured();
++  const bool alone = PictureAlone(photographed);
++  const bool analyserAsked = alone && HADES_SCOPES::IsActive() && layer.stereo == 0;
++  const bool analysed = analyserAsked && HADES_SCOPES::NeedsPicture(false);
++  const bool captured = photographed || analysed;
++  const bool overlayFree = alone && !analysed;
+   // Hades: GUI elements over the picture (not subtitles alone, nor a capture): the frames whose
+   // pixels drawn over can be converted above level 0 (CDVGuiLevel)
+   const bool guiElements =
+@@ -11642,7 +11657,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+     view.dst_width = geometry.width;
+     view.dst_height = geometry.height;
+     if (ScopesAside(*m_dvBridge, layer, layerWithoutResidual ? nullptr : enhancement, &metadata, nullptr,
+-                    view, m_dvLowLatencyMapping, m_dvLowLatencyWithout, true, false))
++                    view, m_dvLowLatencyMapping, m_dvLowLatencyWithout, true, analyserAsked))
+     {
+       extraMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                            asideStart)
