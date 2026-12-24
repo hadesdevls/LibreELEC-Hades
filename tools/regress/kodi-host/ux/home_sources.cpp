@@ -612,10 +612,13 @@ std::string& Saved(int id = 7)
   return state.gui.skin->values["hades.home.sources." + std::to_string(id)];
 }
 
-bool Opened(const std::string& path)
+bool Opened(const std::string& path, bool search = false)
 {
+  Strings expected{path, "return"};
+  if (search)
+    expected.push_back("search");
   return trace.opened.size() == 1 && trace.opened[0].first == WINDOW_VIDEO_NAV &&
-         trace.opened[0].second == Strings{path, "return"};
+         trace.opened[0].second == expected;
 }
 
 struct Home : CGUIWindowHome
@@ -915,7 +918,7 @@ void Search()
     h.Act("edit", {{"Alpha / Find / 111"}, {"137"}});
     dialog.history.clear();
     h.Act("search");
-    searches("one favourite", Opened(folder) && dialog.history.empty() &&
+    searches("one favourite", Opened(folder, true) && dialog.history.empty() &&
              h.Prop("Search") == "1" && !trace.attached);
     h.Add("Alpha / Fire", "137");
     trace.opened.clear();
@@ -923,7 +926,7 @@ void Search()
     searches("chooser cancellation", dialog.entries == Strings{"Alpha / Find", "Alpha / Fire"} &&
              trace.opened.empty());
     h.Act("search", {{"Alpha / Fire"}});
-    searches("two favourites", Opened(another) && !trace.attached);
+    searches("two favourites", Opened(another, true) && !trace.attached);
     trace.opened.clear();
     h.Act("search", {{"Alpha / Find", [] { state.favourites.saved.clear(); }}});
     searches("withdrawn in chooser", trace.opened.empty());

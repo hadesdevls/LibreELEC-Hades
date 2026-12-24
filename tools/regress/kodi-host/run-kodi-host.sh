@@ -2539,8 +2539,8 @@ stage_ux() {
     'Home source failures: editor 0/16, profiles 0/20, availability 0/27, search 0/11, focus 0/29, return 0/53' || return 1
   check_summary home-video-row ux/home_video_row '59 selection, navigation, lifetime and cancellation checks' \
     'Video row failures: sources 0/8, rows 0/15, cancellation 0/8, regular 0/10, clicks 0/18' || return 1
-  check_summary folder-filter ux/folder_filter '137 plug-in URL, filter and return checks' \
-    'Checks 137, failures 0' || return 1
+  check_summary folder-filter ux/folder_filter '154 plug-in URL, filter, search and return checks' \
+    'Checks 154, failures 0' || return 1
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed
   local P=packages/mediacenter/LibreELEC-settings ver sha tb S=$RG_W/settings L p

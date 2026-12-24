@@ -41,7 +41,8 @@ struct CLog
   static void Log(A&&...) { std::abort(); }
 };
 constexpr int WINDOW_INVALID = -1, GUI_MSG_WINDOW_INIT = 1, GUI_MSG_RETURN_TO_VIDEO_SHARE = 2;
-constexpr int PLUGIN_REFRESH_DELAY = 200, ACTION_NAV_BACK = 92;
+constexpr int PLUGIN_REFRESH_DELAY = 200, ACTION_NAV_BACK = 92, ACTION_PREVIOUS_MENU = 10;
+constexpr int WINDOW_HOME = 10000, WINDOW_VIDEO_NAV = 10025;
 struct CGUIMessage
 {
   int first, second;
@@ -228,7 +229,7 @@ struct CGUIMediaWindow : CGUIWindow
   void OnInitWindow();
   string GetStartFolder(const string&);
   void SetHistoryForPath(const string&) { ++resets; }
-  int GetID() const { return 10025; }
+  int GetID() const { return WINDOW_VIDEO_NAV; }
   bool WaitForNetwork() { std::abort(); }
   void SetInitialVisibility() {}
   void RestoreControlStates() {}
@@ -456,6 +457,79 @@ void Routes(const string& start, const string& child)
         label + " keep start on refresh", refresh.m_startDirectory);
 }
 
+void HomeSearch()
+{
+  const string search = root + "find?field=x&field=y&filter=mine";
+  const string child = root + "results?q=last";
+  const string other = "plugin://plugin.video.alternative/find/";
+  for (bool normal : {false, true})
+  {
+    CGUIWindowVideoBase w;
+    auto open = [&](const string& path)
+    {
+      CGUIMessage request{GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_HOME, w.GetID()};
+      request.args = {path, "return"};
+      if (!normal)
+        request.args.push_back("search");
+      w.opened.clear();
+      w.exits = 0;
+      assert(w.Init(request));
+      Deliver(w);
+      w.Add("Item", own, false);
+      w.items.Append(w.original);
+    };
+    auto leave = [&]
+    {
+      // Deactivation clears the listings and filter but keeps the path.
+      w.items.ClearItems();
+      w.original.ClearItems();
+      w.m_strFilterPath.clear();
+    };
+
+    open(search);
+    Check(w.m_startDirectory == search && w.opened == std::vector<string>{search},
+          "open chosen folder", w.items.path);
+    w.Update(child, true);
+    w.opened.clear();
+    Check(w.OnBack(ACTION_PREVIOUS_MENU) && w.exits == 1 && w.opened.empty() &&
+              w.items.path == child,
+          "leave child directly for Home", w.items.path);
+    leave();
+    open(search);
+    if (normal)
+    {
+      Check(w.opened == std::vector<string>{child} && w.items.discards == 1,
+            "ordinary shortcut resumes child", w.items.path);
+      w.opened.clear();
+      Check(w.OnBack(ACTION_NAV_BACK) && !w.exits && w.opened == std::vector<string>{search},
+            "Back from resumed child", w.items.path);
+    }
+    else
+    {
+      Check(w.opened == std::vector<string>{search} && w.m_strFilterPath == search &&
+                w.items.discards == 2 && w.resets == 2,
+            "repeat search opens favourite once", w.items.path);
+    }
+    w.opened.clear();
+    Check(w.OnBack(ACTION_NAV_BACK) && w.exits == 1 && w.opened.empty(),
+          "Back from favourite returns to Home", w.items.path);
+    leave();
+    open(search);
+    Check(w.opened == std::vector<string>{search} && w.items.discards == (normal ? 1 : 3),
+          "only an explicit search discards the cached listing", w.items.path);
+    w.Update(child, true);
+    Check(w.OnBack(ACTION_PREVIOUS_MENU) && w.exits == 1, "leave before switching source");
+    leave();
+    open(other);
+    Check(w.opened == std::vector<string>{other} && w.m_startDirectory == other &&
+              w.m_strFilterPath == other,
+          "switch to another provider", w.items.path);
+    w.opened.clear();
+    Check(w.OnBack(ACTION_NAV_BACK) && w.exits == 1 && w.opened.empty(),
+          "Back from another provider", w.items.path);
+  }
+}
+
 void Navigation()
 {
   const string bare = root + "route?tag=a&tag=b";
@@ -522,6 +596,7 @@ int main()
   Back<CGUIWindowMusicBase>("musicdb://artists/", music, true, true);
   Back<CGUIWindowMusicBase>("plugin://plugin.audio.example/", own, false, false);
   Navigation();
+  HomeSearch();
   std::cout << "Checks " << checks << ", failures " << errors << '\n';
-  return errors || checks != 137;
+  return errors || checks != 154;
 }
