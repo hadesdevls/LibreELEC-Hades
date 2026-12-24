@@ -3,8 +3,8 @@
 # Copyright (C) 2026 LibreELEC Hades
 """document_build.py <tree> <folder> <reference tree> <shared folder> <jobs> [test]: a test of Kodi's music compiled
 with the commands of the build folder's compile_commands.json and run with its C library. By default "cuedocument",
-Kodi's TestCueDocument with the real items, lists, tags and archives; or "opusgain" (opus_gain.cpp), the real reader
-of the tags of files. What the test does not use is not linked: a call to it ends the program, and build.log names
+Kodi's TestCueDocument with the real items, lists, tags and archives; "opusgain" (opus_gain.cpp), the real reader of
+the tags of files; or "logkodi" (log/log_kodi.cpp), Kodi's own log. What the test does not use is not linked: a call to it ends the program, and build.log names
 them all.
 
 A mutant (its files are links to those of the reference tree, but the one it changes: a source, not a header) takes
@@ -28,8 +28,11 @@ OPUS = '''music/tags/MusicInfoTag music/tags/ReplayGain music/tags/TagLibVFSStre
 XBDateTime platform/posix/XTimeUtils platform/posix/threads/RecursiveMutex settings/AdvancedSettings utils/Archive
 utils/CharsetConverter utils/EmbeddedArt utils/Mime utils/RegExp utils/StringUtils utils/Utf8Utils utils/Variant
 utils/URIUtils URL utils/UrlOptions'''.split()
+LOG = '''utils/log platform/linux/LogQueue platform/posix/utils/PosixInterfaceForCLog utils/StringUtils utils/UrlOptions
+utils/Variant'''.split()
 TESTS = {'cuedocument': (CUE, ('document_world.cpp', 'song_gain.cpp'), ()),
-         'opusgain': (OPUS, ('opus_gain.cpp',), ('-ltag', '-lz', '-lpcre2-8', '-lavformat', '-lavcodec', '-lavutil'))}
+         'opusgain': (OPUS, ('opus_gain.cpp',), ('-ltag', '-lz', '-lpcre2-8', '-lavformat', '-lavcodec', '-lavutil')),
+         'logkodi': (LOG, ('../../log/log_kodi.cpp',), ())}
 LEFT_OUT = ('_ZN12CApplicationC1Ev', '_ZN9CLangInfoC1Ev')  # constructors of globals
 
 tree, folder, reference, shared = map(pathlib.Path, sys.argv[1:5])

@@ -45,6 +45,7 @@ PAP = 'xbmc/cores/paplayer/PAPlayer.cpp'
 CUED = 'xbmc/CueDocument.cpp'
 CITEM = 'xbmc/FileItem.cpp'
 RGAIN, TAGLIB = 'xbmc/music/tags/ReplayGain.cpp', 'xbmc/music/tags/TagLoaderTagLib.cpp'
+LOGC, LOGQ = 'xbmc/utils/log.cpp', 'xbmc/platform/linux/LogQueue.cpp'
 DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
 DRO = 'xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h'
 AAZ = 'xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp'
@@ -4558,6 +4559,50 @@ MUTANTS = [
     m('opus-gain-of-each-song-for-the-album', RGAIN, [('headerGain != 0 && ', 'headerGain == 1 && ')], {'opusgain': 1}),
     m('opus-in-opus-files-only', TAGLIB, [('if (oggVorbisFile && !oggVorbisFile->isValid())', 'if (false)')],
       {'opusgain': 1}),
+    # The log that a thread of its own writes (issue #75): nobody waits for the disk, and what was said outlives Kodi.
+    m('log-written-by-who-speaks', LOGC,
+      [('  if (auto queue = CLogQueue::Create(file))\n', '  if (auto queue = std::unique_ptr<CLogQueue>())\n')],
+      {'logkodi': 2}),
+    m('log-end-forgotten', LOGC, [('  CLogQueue::Finish(filePath);\n', '')], {'logkodi': 1}),
+    m('log-end-after-the-rename', LOGC,
+      [('  CLogQueue::Finish(filePath);\n', ''),
+       ('  XFILE::CFile::Rename(filePath, oldFilePath);\n',
+        '  XFILE::CFile::Rename(filePath, oldFilePath);\n  CLogQueue::Finish(filePath);\n')], {'logkodi': 1}),
+    m('log-without-its-pattern', LOGC, [('  fileSink->set_pattern(LogPattern);\n', '')], {'logkodi': 4}),
+    m('log-waits-for-the-disk', LOGQ,
+      [('  if (state.asleep.exchange(false))\n    state.wake.release();\n',
+        '  if (state.asleep.exchange(false))\n    state.wake.release();\n  while (shared.written != to)\n'
+        '    std::this_thread::yield();\n')], {'logkodi': 'exit'}),
+    m('log-in-the-memory-of-the-process', LOGQ, [('MAP_SHARED, state->memory, 0)', 'MAP_PRIVATE, state->memory, 0)')],
+      {'logqueue': 3}),
+    m('log-end-said-twice', LOGQ, [('rest.remove_prefix(there.size());', 'rest.remove_prefix(0);')], {'logqueue': 1}),
+    m('log-missing-untold', 'xbmc/platform/linux/QueuedLogSink.h', [('missing > 0)', 'missing > 1000000)')],
+      {'logqueue': 1}),
+    m('log-missing-untold-at-the-end', LOGQ,
+      [('  if (missing > 0 && missing < UINT32_MAX)', '  if (missing > UINT32_MAX)')], {'logqueue': 1}),
+    m('log-over-what-waits', LOGQ,
+      [('shared.missing > 0 || room < line.size()', 'shared.missing > 0 || SIZE < line.size()')], {'logqueue': 'exit'}),
+    m('log-full-disk-loses', LOGQ,
+      [('      else if (stop)\n        break; // (there is no time to wait: Finish())\n      else\n'
+        '        [[maybe_unused]] const bool woken = retry.try_acquire_for(RETRY);\n',
+        '      else\n        shared->written.store(written + size);\n')],
+      {'logqueue': 1}),
+    m('log-end-waits-for-ever', LOGQ, [('try_acquire_for(LAST_WAIT))', 'try_acquire_for(LAST_WAIT * 4))')],
+      {'logqueue': 1}),
+    m('log-of-a-child-in-the-queue', LOGQ,
+      [('  if (state.process != getpid())\n  {\n    // A child', '  if (false)\n  {\n    // A child')], {'logqueue': 1}),
+    m('log-end-of-a-live-kodi', LOGQ, [(' || flock(memory.Get(), LOCK_EX | LOCK_NB) != 0)', ')')], {'logqueue': 1}),
+    m('log-end-through-a-link', LOGQ,
+      [('O_RDWR | O_NOFOLLOW | O_CLOEXEC));\n  if (!memory)', 'O_RDWR | O_CLOEXEC));\n  if (!memory)')], {'logqueue': 1}),
+    m('log-line-told-late', LOGQ,
+      [('        if (shared->said.load() == said && !stop)\n          wake.acquire();', '        wake.acquire();')],
+      {'logqueue': 'exit'}),
+    m('log-place-not-atomic', LOGQ,
+      [('  std::atomic<uint64_t> said; //!<', '  Plain said; //!<'),
+       ('struct CLogQueue::Shared\n{\n',
+        'struct CLogQueue::Shared\n{\n  struct Plain\n  {\n    uint64_t load(std::memory_order = {}) const { return v; }\n'
+        '    void store(uint64_t x) { v = x; }\n    operator uint64_t() const { return v; }\n    uint64_t v;\n  };\n')],
+      {'logqueue-tsan': 'exit'}),
     # A correction can leave the second input shorter than the first, or replace
     # it with a pause while the first input already supplies the output packet.
     # The file with the filters: what it cannot mean is refused, and what changes nothing is not.

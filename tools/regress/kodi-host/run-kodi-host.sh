@@ -541,6 +541,11 @@
 #             ReplayGain that CAudioDecoder gives each song (audio/music/song_gain.cpp)
 #   opusgain  (3.0) the level of Opus files with ReplayGain (audio/music/opus_gain.cpp): the tags of RFC 7845 read by
 #             Kodi with its TagLib, and the gain of the header, which FFmpeg applies, counted once
+#   log       (3.0) the thread that writes the log, so that a slow disk does not stop the sound (issue #75): Kodi's
+#             TestLogQueue (LogQueue.h, QueuedLogSink.h) with address and with thread sanitizers, Kodi's own log with it
+#             (log/log_kodi.cpp: utils/log.cpp on a disk that is slow or stops), and the end of the log of a Kodi that
+#             crashed or was killed, also in the crash report (log/log_end_test.sh: kodi.sh, kodi.service and
+#             kodi-log-finish; the same without the last must fail its 8 checks)
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, TinyXML, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -5133,7 +5138,7 @@ STAGES="$STAGES skins"
 eval "build_before_cuedocument() $(declare -f build | tail -n +2)"
 build() {
   case $1 in
-    cuedocument|opusgain) mkdir -p "$3" && $RG_PY "$H/audio/music/document_build.py" "$2" "$3" "$KT" "$RG_W/$1" \
+    cuedocument|opusgain|logkodi) mkdir -p "$3" && $RG_PY "$H/audio/music/document_build.py" "$2" "$3" "$KT" "$RG_W/$1" \
                               "$RG_JOBS" "$1" > "$3/build.log" 2>&1 < /dev/null ;;
     *) build_before_cuedocument "$@" ;;
   esac
@@ -5141,9 +5146,9 @@ build() {
 eval "run_before_cuedocument() $(declare -f run | tail -n +2)"
 run() { case $1 in cuedocument|opusgain) TMPDIR="$RG_W/tmp" timeout 60 "$3/t" ;; *) run_before_cuedocument "$@" ;; esac; }
 eval "pass_re_before_cuedocument() $(declare -f pass_re | tail -n +2)"
-pass_re() { case $1 in cuedocument) echo '^\[  PASSED  \] 16 tests\.$' ;; opusgain) echo '^\[  PASSED  \] 6 tests\.$' ;; *) pass_re_before_cuedocument "$@" ;; esac; }
+pass_re() { case $1 in cuedocument) echo '^\[  PASSED  \] 16 tests\.$' ;; opusgain) echo '^\[  PASSED  \] 6 tests\.$' ;; logkodi) echo '^\[  PASSED  \] 4 tests\.$' ;; *) pass_re_before_cuedocument "$@" ;; esac; }
 eval "fail_re_before_cuedocument() $(declare -f fail_re | tail -n +2)"
-fail_re() { case $1 in cuedocument|opusgain) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+ \(' ;; *) fail_re_before_cuedocument "$@" ;; esac; }
+fail_re() { case $1 in cuedocument|opusgain|logkodi) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+ \(' ;; *) fail_re_before_cuedocument "$@" ;; esac; }
 stage_cuedocument() {
   rm -rf "$RG_W/cuedocument" # (the objects that its mutants share)
   check cuedocument
@@ -5158,6 +5163,60 @@ stage_opusgain() {
   mutants_clean
 }
 STAGES="$STAGES opusgain"
+eval "build_before_log() $(declare -f build | tail -n +2)"
+build() {
+  local X=$2/xbmc S=$REGRESS_LE_BUILD/build san
+  case $1 in
+    logqueue) san="-fsanitize=address,undefined -fno-sanitize-recover=undefined" ;;
+    logqueue-tsan) san=-fsanitize=thread ;;
+    *) build_before_log "$@"; return ;;
+  esac
+  mkdir -p "$3" && g++ -std=c++20 -O1 -g -Wall -Wextra ${WERR:-} $san -pthread -DTARGET_POSIX -DTARGET_LINUX \
+    -DSPDLOG_FMT_EXTERNAL -DFMT_HEADER_ONLY -isystem "$(echo "$S"/spdlog-*/include)" -isystem "$(echo "$S"/libfmt-*/include)" \
+    -isystem "$(echo "$S"/libfmt-*/test/gtest)" -I "$X" "$X/platform/linux/test/TestLogQueue.cpp" "$X/platform/linux/LogQueue.cpp" \
+    "$RG_SHARED/gtest/main.o" "$RG_SHARED/gtest/gtest-all.o" -o "$3/t" > "$3/build.log" 2>&1
+}
+eval "run_before_log() $(declare -f run | tail -n +2)"
+# <seconds> <program>...: with a /dev/shm of its own, where a mutant that crashes or hangs leaves its memory
+log_run() {
+  local s=$1; shift
+  if unshare -rm true 2> /dev/null; then
+    set -- unshare -rm sh -c 'mount -t tmpfs none /dev/shm && exec "$@"' sh "$@"
+  fi
+  TMPDIR="$RG_W/tmp" timeout "$s" "$@"
+}
+run() {
+  case $1 in
+    logqueue) log_run 300 "$3/t" --gtest_color=no ;;
+    # (ThreadSanitizer does not follow a process that forks)
+    logqueue-tsan) log_run 300 "$3/t" --gtest_color=no \
+      --gtest_filter=-*OutlivesKodi:*DoesNotKeepKodi:*KodiIsGone:*OfItsParent ;;
+    logkodi) log_run 60 "$3/t" ;;
+    *) run_before_log "$@" ;;
+  esac
+}
+eval "pass_re_before_log() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in logqueue) echo '^\[  PASSED  \] 13 tests\.$' ;; logqueue-tsan) echo '^\[  PASSED  \] 9 tests\.$' ;; *) pass_re_before_log "$@" ;; esac; }
+eval "fail_re_before_log() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in logqueue|logqueue-tsan) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+ \(' ;; *) fail_re_before_log "$@" ;; esac; }
+stage_log() {
+  local bb P=packages/mediacenter/kodi L=$RG_W/logs/log-end.log v
+  gtest > /dev/null || rg_fail "googletest of the build folder"
+  rm -rf "$RG_W/logkodi" # (the objects that its mutants share)
+  check logqueue logqueue-tsan logkodi
+  mutants logqueue logqueue-tsan logkodi
+  mutants_clean
+  bb=$(ls "$REGRESS_LE_BUILD"/install_pkg/busybox-*/usr/bin/busybox 2> /dev/null | head -n 1)
+  rg_le_tree $RG_W/le $P/scripts/kodi.sh $P/system.d/kodi.service $P/hades/kodi-log-finish.cpp
+  rg_log "$L" bash "$H/log/log_end_test.sh" "$bb" "$RG_W/le/$P" "$KT"
+  v=$(rg_pass "$L" '^LOG END PASSED$' '^FAIL'); rg_item log-end "$(rg_say "$v")" "$(rg_rest "$v")"
+  L=$RG_W/logs/log-end-before.log
+  rg_log "$L" bash "$H/log/log_end_test.sh" "$bb" "$RG_W/le/$P" "$KT" before
+  v=$(grep -c '^FAIL' "$L")
+  if [ "$v" = 8 ]; then rg_item log-end-before PASSED "it fails as it must: 8 checks"
+  else rg_item log-end-before FAILED "$v checks fail, not 8"; fi
+}
+STAGES="$STAGES log"
 
 # ---- (3.0) what a picture is given besides being drawn as it is (PictureExtras.h)
 eval "build_before_pictureextras() $(declare -f build | tail -n +2)"
