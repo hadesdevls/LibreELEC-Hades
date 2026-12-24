@@ -77,7 +77,7 @@ Version 1 has five parts separated by `|`. Fields inside each part use `:`. Skip
 
 - Signals are `sdr`, `hlg`, `hdr10plus`, `dv`, `hdr10` (source), `pq` or `hdrgamma` (output), or `-` if unknown. Zero means no reading for a size, rate or DV profile. Transport is 1 for TV-led DV, 2 for low latency or 0 when neither is confirmed.
 - Layers are `BL`, `FEL`, `FELGAP`, `MEL`, `MELSKIP` or `-`. A gap means the FEL residual was omitted for that picture. A skipped MEL needs no residual.
-- The label numbers refer to Hades' Estuary strings 64566–64580. Method 1 through 7 follows `dvbridge_upscale_method`. Curve 1 through 4 is libplacebo spline, BT.2390, BT.2390 (libplacebo) or SMPTE ST 2094-10. Zero indicates that there is no specific method or curve to name.
+- The label numbers refer to Hades' Estuary strings 64566–64580. Method 1 through 7 follows `dvbridge_upscale_method`. Curve 1 through 5 is libplacebo spline, BT.2390, BT.2390 (libplacebo), SMPTE ST 2094-10 or, since 3.0, the spline with the shadows kept. Zero indicates that there is no specific method or curve to name.
 - Profile numbers start at one. Zero means no profile was chosen. Automatic conditions describe the rule that selected this profile. Formats are `any` (any HDR), `dv`, `dv5`, `dv7`, `dv8`, `hdr10`, `hdr10plus` and `hlg`. Scan 1 is progressive and 2 is interlaced. Zero omits a condition or bound. The display flag is 1 when the rule requires a particular display.
 
 For example, `1|sdr:0:0:-:1920:1080:23976|64568:3:64574:0|sdr:0:47952|-` describes 1920 × 1080 SDR at 23.976 fps upscaled with FSRCNNX x2 (16-0-4-1), with no Hades tone curve, sent as SDR at 47.952 Hz. The source dimensions alone do not specify the scan.

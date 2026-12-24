@@ -333,6 +333,32 @@ With it:
 
 Profile 5, whose base layer is no picture by itself, is rebuilt and mapped to SDR on such an output whatever the method (Kodi's way made it green and purple), within a median of 0.03 to 0.11 Delta E ITP of the exact mapping. Each fails closed: a stream that cannot be mapped goes on as Kodi plays it. The overview page of the player information says "Dolby Vision rebuilt, mapped to SDR".
 
+### Dolby Vision on a projector, in SDR
+
+Dolby Vision converted to SDR takes a curve chosen by the white and the gamma of the display (`videoscreen.hadesdvsdrcurve`, Automatic, `dvbridge_sdr_auto_curve()`): BT.2390 with libplacebo's knee or with the report's, whichever came closer to two studios' own SDR grades on such a display. Since 3.0, *Projector* (100 cd/m² and gamma 2.4, the display that SDR is graded for) has a curve of its own, *Spline, shadows kept*.
+
+libplacebo's spline came closer than BT.2390 in what is brighter than 10 cd/m² in the master, but it made the shadows of *Sparks* darker than the studio's. Its lower part is one curve from black to the average of the scene, and it moves that average down: all the tones below go down with it. The studios do so in bright scenes only. In dark and middling ones they leave the shadows almost as mastered, which is what BT.2390 does. The new curve is made of the two, by the average that the level 1 metadata give for each scene:
+
+- up to 0.4 times the average it is BT.2390, and it goes over to the spline until 1.25 times it. That lower part gives way as the scenes get brighter: whole up to an average of 17 cd/m², nothing from 133;
+- the darker the scene, the less the spline moves its average down: two thirds as far as libplacebo's own for an average of 5 cd/m² or less, one and a half times as far from 22 on;
+- a scene whose average is near the display's white or above it, which the spline makes too dark in every tone, goes up to six tenths of the way back to BT.2390.
+
+The mean difference from the studios' SDR grades, on 45 frames of *Sparks* and 72 of *Sol Levante*, through the whole renderer (ΔE ITP, lower is closer), by the light of the master:
+
+| | *Sparks*: BT.2390 | Spline | Shadows kept | *Sol Levante*: BT.2390 | Spline | Shadows kept |
+| --- | --- | --- | --- | --- | --- | --- |
+| Whole picture | 20.2 | 20.2 | **16.2** | 20.9 | 14.4 | **12.2** |
+| Below 0.1 cd/m² | 8.0 to 8.5 | 8.1 to 9.4 | 7.8 to 8.1 | 2.5 to 12.5 | 2.4 to 12.5 | 2.5 to 12.2 |
+| 0.1 to 1 | 16.2 | 24.3 | 15.3 | 17.2 | 11.6 | 14.7 |
+| 1 to 10 | 13.0 | 17.2 | 11.2 | 31.5 | 14.1 | 17.3 |
+| 10 to 100 | 33.1 | 25.9 | 22.5 | 25.9 | 20.4 | 13.7 |
+| 100 to 1000 | 43.3 | 38.8 | 33.4 | 14.6 | 13.1 | 9.6 |
+| Above 1000 | 28.7 | 25.2 | 23.5 | - | - | - |
+
+BT.2390 here has libplacebo's knee, the curve of *Projector* until 3.0. The new curve is closer than it in every row of both films, and in 102 of the 117 frames. Eight frames came out further by 1 to 9, all of them bright scenes that their studio kept bright. It also came closer to what a licensed decoder makes for that display, in shadows, middle tones and highlights. In the shadows of *Sol Levante* the spline alone is closer still; it is a value of the setting, as every other curve is.
+
+It is for that display alone. The films say the same of whites from 75 to 105 cd/m² at gamma 2.4, but there is no licensed decoder to compare with there; for *Reference* (203 cd/m²) and *Bright room* it came out further from the films, so those keep their curves and their pixels. A video whose metadata give no average is mapped by BT.2390 with libplacebo's knee. The studio's trims for SDR stay off: with this curve too, they took the shadows of both films further from the grades (0.1 to 1 cd/m²: from 15.3 to 20.7 and from 14.7 to 22.1). `tools/regress/dvbridge`, stage `sdrshadows`, checks the curve against its definition computed apart. Not tried on hardware.
+
 ## SDR in BT.2020 or DCI-P3
 
 A few SDR videos are made in BT.2020 primaries. Kodi converts them to BT.709 in its shaders and clips what lies outside; since 1.0 the display is told BT.709, which is what it then gets. Two faults of that conversion are fixed in 1.1: without tone mapping, the picture went into light with gamma 2.4 and back with 2.2, so a gray of 128 came out as 122 (now it goes back by the gamma it came in by, as ITU-R BT.2087 case #1 does), and in limited range its black came out as 13 (now the YUV matrix gives full range and the shader applies 16-235 after the conversion, `KODI_RANGE_AFTER_CONVERSION`). The bars of a frame composited with the GUI are cleared to the black of limited range (16, or 64 at 10 bits), not to 0, for every composition, HDR included (`GuiCompositeClearBlack()`).
