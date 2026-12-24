@@ -7,7 +7,7 @@
  * start of a video, 0.45 to 0.66 s after it began; a pause, whose clock stops before the thread of the video hears of
  * it; a wait for the audio; a reset of the display; a long pass of the thread that presents) are said with their cause
  * as information, and only a wait that none of them explains stays a warning, with the word it always had.
- * With -DOLD_RULE the rule before (every one a warning): 7 of the 9 cause checks fail, and the verdict line.
+ * With -DOLD_RULE the rule before (every one a warning): 10 of the 14 cause checks fail.
  *   g++ -std=c++20 -Wall -Wextra -Werror -I <kodi>/xbmc -o t buffer_wait_test.cpp && ./t
  */
 #include "cores/VideoPlayer/BufferWait.h"
@@ -68,6 +68,11 @@ int main()
       {"nothing of these: the clock runs, the thread that presents runs, a change of mode 3 s ago", running(),
        BufferWaitCause::UNEXPLAINED},
       {"nothing of these: a pass of 260 ms that ended before the wait", running(), BufferWaitCause::UNEXPLAINED},
+      {"a picture that lasts an hour (a colour meter measures the display)", running(), BufferWaitCause::LONG_PICTURE},
+      {"one of a slide a second, half of it left", running(), BufferWaitCause::LONG_PICTURE},
+      {"nothing of these: the next picture of 24 Hz goes in 41 ms", running(), BufferWaitCause::UNEXPLAINED},
+      {"nothing of these: the next picture should have gone 300 ms ago", running(), BufferWaitCause::UNEXPLAINED},
+      {"a pause while a picture lasts", running(), BufferWaitCause::CLOCK_PAUSED},
   };
   cases[0].f.modeChangeForMs = 470;
   cases[0].f.sincePassMs = 470;
@@ -81,6 +86,12 @@ int main()
   cases[7].f.sinceModeChangeMs = 3000;
   // (PresenterFacts() gives a long pass only where it ended within the wait: -1 otherwise)
   cases[8].f.longPassMs = -1;
+  cases[9].f.nextInMs = 3500000;
+  cases[10].f.nextInMs = 480;
+  cases[11].f.nextInMs = 41;
+  cases[12].f.nextInMs = -300;
+  cases[13].f.clockPaused = true;
+  cases[13].f.nextInMs = 480;
   for (const Case& c : cases)
   {
     const BufferWaitCause got = Why(c.f);
@@ -93,6 +104,8 @@ int main()
   Check(mode.find("mode is being changed (for 470 ms)") != std::string::npos &&
             mode.find("none is lost") != std::string::npos,
         "the line of a change of mode says it and that no picture is lost: " + mode);
+  const std::string lasts = DescribeBufferWait(cases[9].f, BufferWaitCause::LONG_PICTURE);
+  Check(lasts.find("the next one goes in 3500000 ms") != std::string::npos, "the line of a picture that lasts: " + lasts);
   const std::string left = DescribeBufferWait(cases[7].f, BufferWaitCause::UNEXPLAINED);
   Check(left.rfind("timeout waiting for buffer: ", 0) == 0 && left.find("3 queued") != std::string::npos,
         "the warning keeps its words and says what it saw: " + left);

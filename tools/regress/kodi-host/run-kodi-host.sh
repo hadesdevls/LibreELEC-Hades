@@ -2522,8 +2522,8 @@ stage_existing() {
   must_fail hdr_colour-old-rule 5
   # (the rule before: the type that the stream says and nothing more; 5 of its 21 checks and the verdict line)
   must_fail hdr_type-old-rule 6
-  # (the rule before: every wait in vain a warning; 7 of its 9 cause checks and the verdict line)
-  must_fail buffer_wait-old-rule 8
+  # (the rule before: every wait in vain a warning; 10 of its 14 cause checks and the verdict line)
+  must_fail buffer_wait-old-rule 11
   # (the rule before: the window never started again; 3 of its 7 checks and the verdict line)
   must_fail live_bitrate-old-rule 4
   mutants settings_resize vrr vrr_gui vrr_video display_modes display_lut exact_rate video_size picture_timing content_type \
