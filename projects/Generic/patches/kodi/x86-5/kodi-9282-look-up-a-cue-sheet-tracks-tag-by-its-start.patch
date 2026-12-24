@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ksooo <kai.sommerfeld@gmx.com>
+Date: Fri, 18 Dec 2026 17:15:11 +0100
+Subject: [PATCH] [Music] Look up a cue sheet track's tag by its start offset
+
+CFileItem::LoadMusicTag() looked a song up by its file only. A cue sheet
+track whose tag was not loaded yet, such as one played straight from an
+m3u playlist, got the tag of the first track of the sheet instead.
+
+A start offset is also where playback of a song starts, or the request
+to resume it, so CMusicDatabase::GetSongByFileName() falls back to the
+file when the file holds one song.
+
+(cherry picked from commit 6c2e4767d8bba617e2761f161b96d832e1133f90)
+
+Hades: the same change; only the context of the tests differs.
+---
+ xbmc/FileItem.cpp                     |  2 +-
+ xbmc/music/MusicDatabase.cpp          | 19 ++++++++++++-------
+ xbmc/music/test/TestMusicDatabase.cpp | 27 +++++++++++++++++++++++++++
+ 3 files changed, 40 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index e4d1cecd578fd4e1a0bb8f969c861920566751e5..2d4812063677473bdedae80ff0b1a83af6582e91 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -2125,7 +2125,7 @@ bool CFileItem::LoadMusicTag()
+   if (musicDatabase.Open())
+   {
+     CSong song;
+-    if (musicDatabase.GetSongByFileName(m_strPath, song))
++    if (musicDatabase.GetSongByFileName(m_strPath, song, GetStartOffset()))
+     {
+       GetMusicInfoTag()->SetSong(song);
+       return true;
+diff --git a/xbmc/music/MusicDatabase.cpp b/xbmc/music/MusicDatabase.cpp
+index a43b68a6cab40480ec564d260e957373d283b187..288bc4afa57c6482dde7a7f5f7348bcc75ae7149 100644
+--- a/xbmc/music/MusicDatabase.cpp
++++ b/xbmc/music/MusicDatabase.cpp
+@@ -3476,13 +3476,18 @@ bool CMusicDatabase::GetSongByFileName(const std::string& strFileNameAndPath,
+   SplitPath(strFileNameAndPath, strPath, strFileName);
+   URIUtils::AddSlashAtEnd(strPath);
+ 
+-  std::string strSQL = PrepareSQL("SELECT idSong FROM songview "
+-                                  "WHERE strFileName='%s' AND strPath='%s'",
+-                                  strFileName.c_str(), strPath.c_str());
+-  if (startOffset)
+-    strSQL += PrepareSQL(" AND iStartOffset=%" PRIi64, startOffset);
+-
+-  int idSong = GetSingleValueInt(strSQL);
++  const std::string where{
++      PrepareSQL("WHERE strFileName='%s' AND strPath='%s'", strFileName.c_str(), strPath.c_str())};
++  const std::string strSQL{"SELECT idSong FROM songview " + where};
++
++  // The tracks of a cue sheet share their file and are told apart by their start offset. Any other
++  // start offset is where playback of a file's only song starts, or the request to resume it.
++  int idSong{startOffset > 0
++                 ? GetSingleValueInt(strSQL + PrepareSQL(" AND iStartOffset=%" PRIi64, startOffset))
++                 : 0};
++  if (idSong <= 0 &&
++      (startOffset <= 0 || GetSingleValueInt("SELECT COUNT(1) FROM songview " + where) == 1))
++    idSong = GetSingleValueInt(strSQL);
+   if (idSong > 0)
+     return GetSong(idSong, song);
+ 
+diff --git a/xbmc/music/test/TestMusicDatabase.cpp b/xbmc/music/test/TestMusicDatabase.cpp
+index 4ba7c8d2d3fce744259fa92744882e26e5211af2..33de32290ca778f7425f29198ad5085f99c0e43b 100644
+--- a/xbmc/music/test/TestMusicDatabase.cpp
++++ b/xbmc/music/test/TestMusicDatabase.cpp
+@@ -6,10 +6,12 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "FileItem.h"
+ #include "FileItemList.h"
+ #include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "music/MusicDatabase.h"
++#include "music/Song.h"
+ #include "settings/AdvancedSettings.h"
+ 
+ #include <gtest/gtest.h>
+@@ -79,3 +81,28 @@ TEST_F(TestMusicDatabase, DiscographyRecoversLeftoverTables)
+   EXPECT_EQ(0, items.Size());
+   ExpectNoScratchTables();
+ }
++
++TEST_F(TestMusicDatabase, GetSongByFileNameTellsCueSheetTracksApartByTheirStartOffset)
++{
++  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO path (idPath, strPath) VALUES (1, '/music/')"));
++  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO album (idAlbum, strAlbum) VALUES (1, 'Album')"));
++  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO artist (idArtist, strArtist) VALUES (2, 'Artist')"));
++  ASSERT_TRUE(m_db.ExecuteQuery(
++      "INSERT INTO song (idSong, idAlbum, idPath, strTitle, strFileName, iStartOffset) VALUES "
++      "(1, 1, 1, 'Track 1', 'album.flac', 0), (2, 1, 1, 'Track 2', 'album.flac', 60000), "
++      "(3, 1, 1, 'Song', 'song.flac', 0)"));
++  ASSERT_TRUE(m_db.ExecuteQuery(
++      "INSERT INTO song_artist (idArtist, idSong, idRole, iOrder, strArtist) VALUES "
++      "(2, 1, 1, 0, 'Artist'), (2, 2, 1, 0, 'Artist'), (2, 3, 1, 0, 'Artist')"));
++
++  const auto songFor = [this](const std::string& file, int64_t startOffset)
++  {
++    CSong song;
++    return m_db.GetSongByFileName(file, song, startOffset) ? song.idSong : -1;
++  };
++
++  EXPECT_EQ(songFor("/music/album.flac", 60000), 2);
++  EXPECT_EQ(songFor("/music/album.flac", 30000), -1);
++  EXPECT_EQ(songFor("/music/song.flac", 30000), 3);
++  EXPECT_EQ(songFor("/music/song.flac", STARTOFFSET_RESUME), 3);
++}
