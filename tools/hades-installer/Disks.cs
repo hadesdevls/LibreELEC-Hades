@@ -709,6 +709,7 @@ namespace Hades.Installer
                 PartitionInfo system, storage;
                 if (d.PartitionStyle != 2 || !FindHades(d, out system, out storage)) continue;
                 d.HasHades = true;
+                d.Hades = system;
                 found.Add(d);
             }
             return found;

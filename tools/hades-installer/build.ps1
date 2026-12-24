@@ -17,7 +17,7 @@ if (-not (Test-Path -LiteralPath $csc)) { throw "The C# compiler of Windows was 
 New-Item -ItemType Directory -Force $Out | Out-Null
 $product = 'AssemblyInfo.cs', 'Model.cs', 'Image.cs', 'BootMenus.cs', 'Diagnostics.cs', 'Disks.cs', 'SecureBoot.cs', 'Ext4.cs', 'Fat.cs',
            'SecureJob.cs', 'Operations.cs', 'Ui.cs', 'Parts.cs', 'Signature.cs', 'Download.cs', 'Confirm.cs', 'Window.cs', 'WindowLayout.cs',
-           'WindowWork.cs', 'WindowAsk.cs', 'WindowDone.cs', 'WindowTools.cs', 'PageTools.cs', 'PcLook.cs', 'PageLook.cs', 'Pace.cs', 'Check.cs', 'PageCheck.cs', 'DiagCopy.cs', 'PageDiag.cs', 'FirmwareBoot.cs', 'Program.cs',
+           'WindowWork.cs', 'WindowAsk.cs', 'WindowDone.cs', 'WindowTools.cs', 'PageTools.cs', 'PcLook.cs', 'PageLook.cs', 'Pace.cs', 'Check.cs', 'PageCheck.cs', 'DiagCopy.cs', 'PageDiag.cs', 'DiskMap.cs', 'FirmwareBoot.cs', 'Program.cs',
            'Texts.cs', 'Ids.cs', 'DriveSecret.cs'
 $tests = 'TestVectors.cs', 'SecureBootTests.cs', 'SecureBootCapture.cs', 'SecureBootVhd.cs', 'Tests.cs', 'BootTests.cs', 'VhdTest.cs',
          'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs', 'IdsTests.cs', 'DriveVectors.cs', 'DriveTests.cs', 'SameTests.cs', 'WindowTests.cs',

@@ -1326,6 +1326,7 @@ namespace Hades.Installer
             system.Offset = at;
             storage = Part(others.Length + 2, 64L << 30, Disks.LinuxType, '\0');
             storage.Offset = system.End;
+            d.Hades = system;
             d.Partitions.Add(system);
             d.Partitions.Add(storage);
             foreach (PartitionInfo p in d.Partitions)
@@ -2438,6 +2439,7 @@ namespace Hades.Installer
             has.Partitions.Add(hadesSystem);
             has.Partitions.Add(hadesStorage);
             has.HasHades = true;
+            has.Hades = hadesSystem;
             data.Disks.Insert(0, has);
             data.Diagnostics.Add(has); // ... and its Hades has the diagnostics turned on
             // The box of the diagnostics, with an image chosen after the disk was: it is off without an image,

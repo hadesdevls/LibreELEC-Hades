@@ -917,6 +917,65 @@ namespace Hades.Installer
         }
     }
 
+    // What a disk holds, or will hold, piece by piece (DiskMap), under a line that says when. Wide pieces are drawn wide, but none so narrow
+    // that its name does not fit while there is room.
+    sealed class DiskBar : Control
+    {
+        public const int High = 66;     // unscaled
+        readonly List<DiskShare> pieces;
+        const TextFormatFlags Flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine |
+                                      TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+
+        public DiskBar(string when, List<DiskShare> pieces)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            this.pieces = pieces;
+            Text = when;
+            AccessibleRole = AccessibleRole.StaticText;
+            AccessibleName = when + ": " + DiskMap.Said(pieces);
+        }
+
+        // Where each piece ends, in pixels, over that width
+        public static float[] Widths(float[] least, long[] sizes, float room)
+        {
+            float need = 0;
+            double all = 0;
+            for (int i = 0; i < least.Length; ++i) { need += least[i]; all += Math.Max(1, sizes[i]); }
+            var w = new float[least.Length];
+            for (int i = 0; i < w.Length; ++i)
+                w[i] = need >= room ? least[i] * room / need : least[i] + (float)((room - need) * (Math.Max(1, sizes[i]) / all));
+            return w;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Art.Under(this));
+            Ui.Draw(g, Text, Ui.F(14.5f), new Rectangle(0, 0, Width, Ui.S(22)), Ui.Faint, Flags);
+            Font f = Ui.F(15f, "medium");
+            var least = new float[pieces.Count];
+            var sizes = new long[pieces.Count];
+            float gap = Ui.Sf(5), x = 0, y = Ui.Sf(25), h = Ui.Sf(38), room = Width - gap * (least.Length - 1) - 0.5f, words = 0;
+            for (int i = 0; i < least.Length; ++i)
+            {
+                words += least[i] = Ui.OneLine(g, pieces[i].Text, f, Flags) + 1;
+                sizes[i] = pieces[i].Size;
+            }
+            // (each piece holds its words; where they need all the room, with less at their sides)
+            float side = Math.Max(Ui.Sf(7), Math.Min(Ui.Sf(13), (room - words) / (2 * least.Length)));
+            for (int i = 0; i < least.Length; ++i) least[i] += 2 * side;
+            float[] wide = Widths(least, sizes, room);
+            for (int i = 0; i < wide.Length; ++i)
+            {
+                bool lit = pieces[i].Lit;
+                Art.Fill(g, new RectangleF(x, y, wide[i], h), Ui.Sf(12), lit ? Ui.Primary : Ui.Surface2, Ui.Hair, Ui.Contrast ? 1.5f : 0);
+                Ui.Draw(g, pieces[i].Text, f, Rectangle.Round(new RectangleF(x + side, y, wide[i] - 2 * side, h)), lit ? Ui.PrimaryText : Ui.Text, Flags);
+                x += wide[i] + gap;
+            }
+        }
+    }
+
     // One thing that was looked at: its icon, its name and what was found, on as many lines as it takes
     sealed class FactRow : Control
     {
@@ -1213,7 +1272,7 @@ namespace Hades.Installer
         }
 
         // The tallest that the inside of this window can be on this display
-        static int Most()
+        protected static int Most()
         {
             Rectangle room = Screen.FromPoint(Cursor.Position).WorkingArea;
             return Ui.FixedScale ? Ui.S(980) : room.Height - SystemInformation.CaptionHeight - Ui.S(24);

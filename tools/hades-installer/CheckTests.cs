@@ -151,6 +151,7 @@ namespace Hades.Installer
                 ChecksIn(directory);
                 RepairsAsUpdate(directory);
                 DiagCopies(directory);
+                Maps();
             }
             finally { L.Language = language; }
         }
@@ -272,6 +273,33 @@ namespace Hades.Installer
             Check("... and leaves it as it was", Sha(now, 0, now.Length) == before);
             foreach (string f in new[] { file, packed, own }) File.Delete(f);
             foreach (string s in new[] { c.Storage.Text, c.Space.Text, c.Start.Text }) Check("... said without sending anybody away: " + s, !SendsAway(s));
+        }
+
+        // What the question before a disk is changed draws of it, now and after (DiskMap): what is kept is there, what goes is not
+        static void Maps()
+        {
+            Func<List<DiskShare>, string> say = delegate(List<DiskShare> p) { return string.Join("|", p.ConvertAll(delegate(DiskShare s) { return (s.Lit ? "*" : "") + s.Text; }).ToArray()); };
+            DiskInfo stick = Make(3, "USB Flash Drive 32GB", 7, 29, 'X');
+            Check("the map of a drive that is erased: " + say(DiskMap.Now(stick)), say(DiskMap.Now(stick)).StartsWith("X:") && say(DiskMap.Erased(stick)) == "*Hades|Your settings and add-ons");
+            PartitionInfo system, storage;
+            DiskInfo both = HadesDisk(6, '\0', out system, out storage, Part(1, 900L << 30, Disks.BasicType, 'D')), only = HadesDisk(5, '\0', out system, out storage);
+            both.HasHades = only.HasHades = true;
+            string now = say(DiskMap.Now(both));
+            Check("... of a disk that has Hades next to files: " + now, now.StartsWith("D:") && now.Contains("|*Hades|Your settings and add-ons"));
+            Check("... that Hades is taken off: the files stay, and Hades goes", say(DiskMap.Removed(both, false, false)).StartsWith("D:") && !say(DiskMap.Removed(both, false, false)).Contains("Hades"));
+            Check("... that was all of Hades", say(DiskMap.Removed(only, true, false)) == "Empty, for Windows" && say(DiskMap.Removed(only, true, true)) == "An empty USB drive");
+            DiskInfo files = Make(1, "WD Blue SN580 1TB", 17, 931, 'Z');
+            files.Partitions.Clear();
+            files.Partitions.Add(new PartitionInfo { Number = 1, Offset = 1 << 20, Size = 16 << 20, GptType = Disks.ReservedType });
+            files.Partitions.Add(new PartitionInfo { Number = 2, Offset = 17 << 20, Size = files.Size - (18 << 20), GptType = Disks.BasicType, Letter = 'Z' });
+            string beside = say(DiskMap.Beside(files, 'Z', 40L << 30));
+            Check("... that gives room to Hades: what it has stays: " + beside, beside.StartsWith("Z:") && beside.EndsWith("|*Hades|Your settings and add-ons") && say(DiskMap.Now(files)).Split('|').Length == 1);
+            float[] w = DiskBar.Widths(new float[] { 60, 90, 80 }, new long[] { 1, 1000, 100 }, 400);
+            Check("the pieces of a disk fill its bar, each with room for its name while there is", Math.Abs(w[0] + w[1] + w[2] - 400) < 0.1f && w[0] >= 60 && w[1] > w[2] && w[2] >= 80 &&
+                  Math.Abs(DiskBar.Widths(new float[] { 300, 300 }, new long[] { 1, 1 }, 400)[0] - 200) < 0.1f);
+            foreach (ConfirmForm c in new[] { MainForm.AskErase(stick), MainForm.AskBeside(files, 'Z', 40L << 30), MainForm.AskUpdate(both, "a.img.gz"), MainForm.AskRemove(both), MainForm.AskTake(both, 'H', true) })
+                using (c) Check("the question \"" + c.Text + "\" names the disk, what it has and its serial number",
+                                c.Said.Contains(MainForm.SerialLine(c.Said.Contains("USB Flash") ? stick : c.Said.Contains("WD Blue") ? files : both)));
         }
 
         // ---- the copy of the diagnostics

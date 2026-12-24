@@ -79,6 +79,7 @@ namespace Hades.Installer
         public string Kept;     // where on it something is that must not be erased (Disks.Kept): "D:", or "" for a
                                 // volume without a letter; null: nowhere
         public bool HasHades;   // a system partition of Hades is on it
+        public PartitionInfo Hades; // ... that one, where it was read (the storage is right after it); null: not read
         public bool DiagnosticsOn, HasCertificate; // ... which has its diagnostics on; which has its certificate of Secure Boot
 
         public bool SameAs(DiskInfo other)
@@ -155,13 +156,14 @@ namespace Hades.Installer
             if (Volumes.Count == 0)
                 items.Add(Partitions.Count == 0 ? L.T("empty (no partitions)")
                                                 : L.T("no drive letter in Windows"));
-            foreach (VolumeInfo v in Volumes)
-                items.Add(v.Label.Length > 0
-                              ? v.Ready ? L.F("{0}: \"{1}\" {2} used", v.Letter, v.Label, Words.Size(v.Used))
-                                        : L.F("{0}: \"{1}\"", v.Letter, v.Label)
-                              : v.Ready ? L.F("{0}: {1} used", v.Letter, Words.Size(v.Used))
-                                        : v.Letter + ":");
+            foreach (VolumeInfo v in Volumes) items.Add(Known(v));
             return L.List(items.ToArray());
+        }
+
+        public static string Known(VolumeInfo v)
+        {
+            return v.Label.Length > 0 ? v.Ready ? L.F("{0}: \"{1}\" {2} used", v.Letter, v.Label, Words.Size(v.Used)) : L.F("{0}: \"{1}\"", v.Letter, v.Label)
+                                      : v.Ready ? L.F("{0}: {1} used", v.Letter, Words.Size(v.Used)) : v.Letter + ":";
         }
     }
 

@@ -651,6 +651,7 @@ namespace Hades.Installer
                     else if (d.Excluded == null && Pc.Elevated && Disks.FindHades(d, out system, out storage))
                     {
                         d.HasHades = true;
+                        d.Hades = system;
                         d.DiagnosticsOn = Disks.DiagnosticsOn(d.Number, system);
                         d.HasCertificate = SbDisk.CertOnDisk(d.Number, system) != null;
                     }

@@ -16,22 +16,21 @@ namespace Hades.Installer
         public static ConfirmForm AskErase(DiskInfo disk, string secureNote = "")
         {
             var sb = new StringBuilder();
-            sb.AppendLine(disk.Title).AppendLine(disk.Detail).AppendLine(SerialLine(disk));
             if (disk.UsedBytes > 0)
-                sb.AppendLine().AppendLine(L.F("It holds {0} of files, which will be lost.",
-                                               Words.Size(disk.UsedBytes)));
-            sb.AppendLine().Append(L.T("No other disk of this PC is touched."));
+                sb.AppendLine(L.F("It holds {0} of files, which will be lost.",
+                                  Words.Size(disk.UsedBytes)));
+            sb.Append(L.T("No other disk of this PC is touched."));
             if (secureNote.Length > 0) sb.AppendLine().AppendLine().Append(secureNote);
             // Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
             string word = L.T("ERASE");
-            return new ConfirmForm(L.T("EVERYTHING on this disk will be ERASED"), true, sb.ToString(), word, L.T("Erase and install"));
+            return new ConfirmForm(L.T("EVERYTHING on this disk will be ERASED"), true, sb.ToString(), word, L.T("Erase and install"),
+                                   disk, new DiskBar(L.T("Now: it is all erased"), DiskMap.Now(disk)), new DiskBar(L.T("After"), DiskMap.Erased(disk)));
         }
 
         // smaller: how much smaller the partition of that letter will be
         public static ConfirmForm AskBeside(DiskInfo disk, char letter, long smaller, string secureNote = "")
         {
-            string details = disk.Title + "\r\n" + SerialLine(disk) + "\r\n\r\n" +
-                L.F("Partition {0}: will be made {1} smaller, and the two Hades partitions will be created in the space that frees up.",
+            string details = L.F("Partition {0}: will be made {1} smaller, and the two Hades partitions will be created in the space that frees up.",
                     letter, Words.Size(smaller)) + "\r\n\r\n" +
                 L.F("Your files on {0}: are not erased. No other disk is touched.",
                     letter) + "\r\n" +
@@ -39,7 +38,8 @@ namespace Hades.Installer
                 (secureNote.Length > 0 ? "\r\n\r\n" + secureNote : "");
             return new ConfirmForm(L.F("Make room on {0}: and install LibreELEC Hades", letter),
                                    false, details,
-                                   L.T("INSTALL"), L.T("Make room and install"));
+                                   L.T("INSTALL"), L.T("Make room and install"),
+                                   disk, new DiskBar(L.T("Now"), DiskMap.Now(disk)), new DiskBar(L.T("After: nothing is erased"), DiskMap.Beside(disk, letter, smaller)));
         }
 
         // hidesOthers: the disk is inside the PC and the image hides the other internal disks by itself (the
@@ -50,8 +50,7 @@ namespace Hades.Installer
             string others = !hidesOthers ? "" : "\r\n\r\n" + L.T(
                 "With this version, Hades inside the PC does not see the other NVMe and SATA disks. An entry of its start menu shows " +
                 "them, read-only.");
-            string details = disk.Title + "\r\n" + SerialLine(disk) + "\r\n\r\n" +
-                (twin != null ? twin.Text(disk.ShownName) + "\r\n\r\n" : "") +
+            string details = (twin != null ? twin.Text(disk.ShownName) + "\r\n\r\n" : "") +
                 (namesAnother ? L.T("The start menu of this drive names another drive. The update puts that right.") + "\r\n\r\n" : "") +
                 L.F("The Hades system on this drive is replaced by the one in the image ({0}).", imageName) + "\r\n\r\n" +
                 L.T("Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.") + "\r\n\r\n" +
@@ -62,7 +61,8 @@ namespace Hades.Installer
                 others + (secureNote.Length > 0 ? "\r\n\r\n" + secureNote : "");
             // Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
             string word = L.T("UPDATE");
-            return new ConfirmForm(L.T("Update LibreELEC Hades on this drive"), false, details, word, L.T("Update"));
+            return new ConfirmForm(L.T("Update LibreELEC Hades on this drive"), false, details, word, L.T("Update"),
+                                   disk, null, new DiskBar(L.T("After: only the system changes"), DiskMap.Now(disk)));
         }
 
         // The system partition of the Hades that is being updated is open in some program, and Windows did
@@ -71,7 +71,7 @@ namespace Hades.Installer
         // wsl: WSL is running (Wsl.Running), which holds drives open without showing it anywhere.
         public static ConfirmForm AskTake(DiskInfo disk, char letter, bool wsl)
         {
-            string details = disk.Title + "\r\n" + SerialLine(disk) + "\r\n\r\n" + (letter == '\0'
+            string details = (letter == '\0'
                 ? L.T("A program has the Hades system partition of this drive open, and Windows does not let it be replaced meanwhile. " +
                       "Nothing has been written.")
                 : L.F("A program has the Hades system partition of this drive ({0}:) open, and Windows does not let it be replaced " +
@@ -90,7 +90,7 @@ namespace Hades.Installer
                 "replaced whole.\r\n\r\n" +
                 "If you are copying something from it right now, cancel and wait for the copy to end.");
             return new ConfirmForm(L.T("Windows is using that partition"), false, details, null,
-                                   L.T("Take it and update"));
+                                   L.T("Take it and update"), disk);
         }
 
         // What was found of an image that LibreELEC Hades did not sign, or whose signature does not hold, in one line (the
@@ -199,21 +199,22 @@ namespace Hades.Installer
             string word = L.T("REMOVE");
             string named = "";
             if (deleted != null && deleted.Count > 0)
-                named = "\r\n\r\n" + (whole ? L.T("The whole disk is erased, with these partitions:")
+                named = (whole ? L.T("The whole disk is erased, with these partitions:")
                                             : L.T("These partitions are deleted:")) +
-                        "\r\n" + string.Join("\r\n", deleted.ConvertAll(delegate(string line) { return "•  " + line; }).ToArray());
+                        "\r\n" + string.Join("\r\n", deleted.ConvertAll(delegate(string line) { return "•  " + line; }).ToArray()) + "\r\n\r\n";
+            DiskBar now = new DiskBar(L.T("Now"), DiskMap.Now(disk)), after = new DiskBar(L.T("After"), DiskMap.Removed(disk, whole, usb));
             if (usb)
                 return new ConfirmForm(L.T("Remove LibreELEC Hades from this drive"), true,
-                                       disk.Title + "\r\n" + SerialLine(disk) + named + "\r\n\r\n" + L.T(
+                                       named + L.T(
                     "LibreELEC Hades is removed from this drive, with everything it has stored (settings, add-ons). A drive with nothing " +
                     "else on it is erased and left as a normal USB drive: one empty exFAT volume, which Windows, Mac and most TVs can " +
                     "read. Another partition that you made on it is not touched.\r\n\r\nNo other disk of this PC is touched."),
-                                       word, L.T("Remove LibreELEC Hades"));
-            string details = disk.Title + "\r\n" + SerialLine(disk) + named + "\r\n\r\n" + L.T(
+                                       word, L.T("Remove LibreELEC Hades"), disk, now, after);
+            string details = named + L.T(
                 "The Hades partitions on this disk are deleted, with everything Hades has stored (settings, add-ons).\r\n\r\n" +
                 "If Hades shares the disk with your files, they are not touched and their partition gets the space back. " +
                 "If the whole disk was for Hades, it is left empty and ready for Windows.");
-            return new ConfirmForm(L.T("Remove LibreELEC Hades from this disk"), true, details, word, L.T("Remove LibreELEC Hades"));
+            return new ConfirmForm(L.T("Remove LibreELEC Hades from this disk"), true, details, word, L.T("Remove LibreELEC Hades"), disk, now, after);
         }
     }
 }

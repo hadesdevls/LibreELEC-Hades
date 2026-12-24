@@ -14,18 +14,41 @@ namespace Hades.Installer
         readonly PillButton ok = new PillButton(), cancel = new PillButton();
         readonly Say what = new Say();
         readonly string word;
+        readonly string shown = "";     // what the card and the bars say
 
         // word: what has to be typed before the button of the action can be pressed. null: nothing is typed
         // (a second question about something that was confirmed that way already), and it is Cancel that
         // the Enter key presses.
-        public ConfirmForm(string title, bool danger, string details, string word, string action)
+        // disk: the one that it is about, on its card; now and after: what it holds and what it will hold (either may be null).
+        public ConfirmForm(string title, bool danger, string details, string word, string action, DiskInfo disk = null, DiskBar now = null, DiskBar after = null)
             : base(title, details.Length > 700 ? 760 : 600)
         {
             bool typed = word != null;
             this.word = word;
             what.Text = details;
             what.ForeColor = Ui.Soft;
-            int y = Put(what, HeadFoot, Ui.S((typed ? 16 + 26 + 52 : 0) + 20 + 48 + 24));
+            int rest = Ui.S((typed ? 16 + 26 + 52 : 0) + 20 + 48 + 24), from = HeadFoot;
+            if (disk != null)
+            {
+                var card = new DiskCard();
+                card.Shown = disk;
+                card.SetBounds(Ui.S(Edge), from, Ui.S(Inner), Ui.S(DriveList.Card));
+                Controls.Add(card);
+                from = card.Bottom + Ui.S(14);
+                shown = card.AccessibleName + "\r\n";
+                foreach (DiskBar bar in new[] { now, after })
+                {
+                    if (bar == null) continue;
+                    shown += bar.AccessibleName + "\r\n";
+                    // (on a display where they would leave the words no room, the words, which say the same, are enough)
+                    if (Most() < Ui.S(700)) { bar.Dispose(); continue; }
+                    bar.SetBounds(Ui.S(Edge), from, Ui.S(Inner), Ui.S(DiskBar.High));
+                    Controls.Add(bar);
+                    from = bar.Bottom + Ui.S(10);
+                }
+                from += Ui.S(2);
+            }
+            int y = Put(what, from, rest);
             if (typed)
             {
                 var ask = new Say();
@@ -72,7 +95,7 @@ namespace Hades.Installer
         public bool ActionReady { get { return ok.Enabled; } }
         public bool EnterActs { get { return AcceptButton == ok && ActiveControl != cancel; } }
         public bool EnterCancels { get { return AcceptButton == cancel && ActiveControl == cancel; } }
-        public string Said { get { return what.Text; } }
+        public string Said { get { return shown + what.Text; } }
 #if HADES_TESTS
         // ... and the answer of a person who wants it: the word is typed and the button pressed. What was typed.
         public string AnswerYes()
