@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 08:11:16 +0000
+Subject: [PATCH] [AE] Keep audio flowing when the tempo filter cannot open
+
+Release a partially built graph before the next active check. Do
+not initialize a missing filter or keep a converter without the
+frames it needs. Leave queued samples untouched on failure.
+
+Report normal speed while passing the input through. Remember the
+request so the next packet does not repeat the same failed setup.
+A flush or a different ratio can try again. Avoid rebuilding the
+graph just to destroy it.
+
+Check both timestamps and actual stretching in the tempo test.
+---
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       | 11 ++--
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |  1 +
+ .../Engines/ActiveAE/ActiveAEFilter.cpp       | 47 +++++++++--------
+ .../ActiveAE/test/TestActiveAEBufferTimes.cpp | 50 +++++++++++++++++++
+ 4 files changed, 84 insertions(+), 25 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 361a24ccd6e0ad9bdfb179cc45c48d0ab2f78b22..67e271a596d744cec3b914b95302a0b72b774011 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -545,6 +545,8 @@ CActiveAEBufferPoolAtempo::CActiveAEBufferPoolAtempo(const AEAudioFormat& format
+ 
+ CActiveAEBufferPoolAtempo::~CActiveAEBufferPoolAtempo()
+ {
++  // Return pending buffers without opening a new graph during destruction.
++  m_tempo = 1.0f;
+   Flush();
+ }
+ 
+@@ -561,7 +563,9 @@ bool CActiveAEBufferPoolAtempo::Create(unsigned int totaltime)
+ 
+ void CActiveAEBufferPoolAtempo::ChangeFilter()
+ {
+-  m_pTempoFilter->SetTempo(m_tempo);
++  // Remember a failed request so repeating the same ratio on every packet
++  // cannot keep reopening the filter. Flush or a different request can retry.
++  m_filterFailed = !m_pTempoFilter->SetTempo(m_tempo);
+   m_changeFilter = false;
+ }
+ 
+@@ -574,8 +578,7 @@ bool CActiveAEBufferPoolAtempo::ProcessBuffers()
+   {
+     if (m_changeFilter)
+     {
+-      if (m_changeFilter)
+-        ChangeFilter();
++      ChangeFilter();
+       return true;
+     }
+     while(!m_inputSamples.empty())
+@@ -800,7 +803,7 @@ void CActiveAEBufferPoolAtempo::SetTempo(float tempo)
+ 
+ float CActiveAEBufferPoolAtempo::GetTempo() const
+ {
+-  return m_tempo;
++  return m_filterFailed ? 1.0f : m_tempo;
+ }
+ 
+ void CActiveAEBufferPoolAtempo::FillBuffer()
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index af3069a83ab60be130007c8ced31434429f1b68f..a00ca5438993f61d596d98c83d767106a64d8bca 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -166,6 +166,7 @@ protected:
+   bool m_empty;
+   bool m_drain;
+   bool m_changeFilter;
++  bool m_filterFailed{false};
+   float m_tempo;
+   std::optional<double> m_lastSamplePts;
+   bool m_fillPackets;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+index a6ff8d0c97f6bed53c6dcf908604747cefde1037..762b4bf00f2793a0535516fe6b88a13bd94ba018 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+@@ -42,37 +42,30 @@ void CActiveAEFilter::Init(AVSampleFormat fmt, int sampleRate, uint64_t channelL
+   m_sampleFormat = fmt;
+   m_sampleRate = sampleRate;
+   m_channelLayout = channelLayout;
+-  m_tempo = 1.0;
+-  m_SamplesIn = 0;
+-  m_SamplesOut = 0;
++  CloseFilter();
+ }
+ 
+ bool CActiveAEFilter::SetTempo(float tempo)
+ {
+-  m_tempo = tempo;
+-  if (m_tempo == 1.0f)
+-  {
+-    CloseFilter();
++  CloseFilter();
++  if (tempo == 1.0f)
+     return true;
+-  }
+-
+-  if (!CreateFilterGraph())
+-    return false;
+ 
+-  if (!CreateAtempoFilter())
++  m_tempo = tempo;
++  if (!CreateFilterGraph() || !CreateAtempoFilter())
+   {
+     CloseFilter();
+     return false;
+   }
+ 
+-  m_SamplesIn = 0;
+-  m_SamplesOut = 0;
+   return true;
+ }
+ 
+ bool CActiveAEFilter::CreateFilterGraph()
+ {
+-  CloseFilter();
++  const char* format = av_get_sample_fmt_name(m_sampleFormat);
++  if (!format || m_sampleRate <= 0)
++    return false;
+ 
+   m_pFilterGraph = avfilter_graph_alloc();
+   if (!m_pFilterGraph)
+@@ -83,10 +76,12 @@ bool CActiveAEFilter::CreateFilterGraph()
+ 
+   const AVFilter* srcFilter = avfilter_get_by_name("abuffer");
+   const AVFilter* outFilter = avfilter_get_by_name("abuffersink");
++  if (!srcFilter || !outFilter)
++    return false;
+ 
+   std::string args = StringUtils::Format(
+       "time_base=1/{}:sample_rate={}:sample_fmt={}:channel_layout={}", m_sampleRate, m_sampleRate,
+-      av_get_sample_fmt_name(m_sampleFormat), m_channelLayout);
++      format, m_channelLayout);
+ 
+   int ret = avfilter_graph_create_filter(&m_pFilterCtxIn, srcFilter, "in", args.c_str(), NULL, m_pFilterGraph);
+   if (ret < 0)
+@@ -103,16 +98,19 @@ bool CActiveAEFilter::CreateFilterGraph()
+   }
+ 
+   m_pOutFrame = av_frame_alloc();
+-
+-  return true;
++  return m_pOutFrame != nullptr;
+ }
+ 
+ bool CActiveAEFilter::CreateAtempoFilter()
+ {
+-  const AVFilter *atempo;
++  const AVFilter* atempo = avfilter_get_by_name("atempo");
++  if (!atempo)
++    return false;
+ 
+-  atempo = avfilter_get_by_name("atempo");
+   m_pFilterCtxAtempo = avfilter_graph_alloc_filter(m_pFilterGraph, atempo, "atempo");
++  if (!m_pFilterCtxAtempo)
++    return false;
++
+   std::string args = StringUtils::Format("tempo={:f}", m_tempo);
+   int ret = avfilter_init_str(m_pFilterCtxAtempo, args.c_str());
+ 
+@@ -149,6 +147,8 @@ bool CActiveAEFilter::CreateAtempoFilter()
+     m_needConvert = true;
+     m_pConvertCtx = swr_alloc();
+     m_pConvertFrame = av_frame_alloc();
++    if (!m_pConvertCtx || !m_pConvertFrame)
++      return false;
+   }
+ 
+   m_hasData = false;
+@@ -182,9 +182,14 @@ void CActiveAEFilter::CloseFilter()
+   if (m_pConvertCtx)
+     swr_free(&m_pConvertCtx);
+ 
++  m_pFilterCtxAtempo = nullptr;
+   m_SamplesIn = 0;
+   m_SamplesOut = 0;
+-
++  m_tempo = 1.0f;
++  m_hasData = false;
++  m_filterEof = false;
++  m_needData = false;
++  m_started = false;
+   m_ptsInitialized = false;
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
+index e63f613f66b531faafc01a47535162c461eb3d62..d07cebf9e13ef88f2a85a58c878e36b08b7b9067 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -208,6 +209,51 @@ TEST(TestActiveAEBufferTimes, ThroughTheResampler)
+     EXPECT_NEAR(times[i] - times[i - 1], 10.0, 0.05) << i;
+ }
+ 
++TEST(TestActiveAEBufferTimes, UnavailableTempoKeepsTheInputAndCanRecover)
++{
++  class Pool final : public CActiveAEBufferPoolAtempo
++  {
++  public:
++    using CActiveAEBufferPoolAtempo::CActiveAEBufferPoolAtempo;
++    void Configure(int rate) { m_pTempoFilter->Init(AV_SAMPLE_FMT_FLT, rate, AV_CH_LAYOUT_STEREO); }
++    bool Active() const { return m_pTempoFilter->IsActive(); }
++  };
++
++  const AEAudioFormat format = Pcm(48000, 2400);
++  CActiveAEBufferPool input(format);
++  Pool pool(format);
++  ASSERT_TRUE(input.Create(100));
++  ASSERT_TRUE(pool.Create(100));
++  pool.Configure(0);
++  pool.SetTempo(0.96f);
++  CSampleBuffer* sample = Filled(input, 2400);
++  sample->timestamp = 234.5;
++  pool.m_inputSamples.push_back(sample);
++  ASSERT_TRUE(pool.ProcessBuffers());
++  ASSERT_FALSE(pool.Active());
++  EXPECT_FLOAT_EQ(pool.GetTempo(), 1.0f);
++  ASSERT_TRUE(pool.ProcessBuffers());
++  ASSERT_EQ(pool.m_outputSamples.size(), 1u);
++  EXPECT_EQ(pool.m_outputSamples.front(), sample);
++  EXPECT_DOUBLE_EQ(Ms(sample->timestamp), 234.5);
++  pool.m_outputSamples.pop_front();
++  sample->Return();
++  EXPECT_FLOAT_EQ(pool.GetDelay(), 0.0f);
++
++  // Do not retry on every packet. Reopening the stage can retry the request.
++  pool.Configure(48000);
++  pool.SetTempo(0.96f);
++  EXPECT_FALSE(pool.ProcessBuffers());
++  EXPECT_FALSE(pool.Active());
++  pool.Flush();
++  ASSERT_TRUE(pool.Active());
++  EXPECT_FLOAT_EQ(pool.GetTempo(), 0.96f);
++  pool.SetTempo(1.0f);
++  ASSERT_TRUE(pool.ProcessBuffers());
++  EXPECT_FALSE(pool.Active());
++  EXPECT_FLOAT_EQ(pool.GetTempo(), 1.0f);
++}
++
+ // Through atempo (the sync by resampling at a ratio 2 % or more off, "Sync playback to display"
+ // with 25 fps at 24 Hz): the time of each buffer is where its first frame is in the stream. Every
+ // frame given carries its number (left channel, against 0.5 on the right: what atempo mixes of two
+@@ -230,6 +276,7 @@ TEST(TestActiveAEBufferTimes, ThroughAtempo)
+   ASSERT_TRUE(pool.Create(1000));
+   pool.SetTempo(0.96f);
+ 
++  int produced = 0;
+   const double start = 1000.25;
+   int n = 0;
+   size_t checked = 0;
+@@ -255,6 +302,7 @@ TEST(TestActiveAEBufferTimes, ThroughAtempo)
+     {
+       CSampleBuffer* out = pool.m_outputSamples.front();
+       pool.m_outputSamples.pop_front();
++      produced += out->pkt->nb_samples;
+       const auto* frames = reinterpret_cast<const float*>(out->pkt->data[0]);
+       // (past the start of the filter, which builds up from silence)
+       if (k >= 8 && Has(out->timestamp) && out->pkt->nb_samples > 0 && frames[1] > 0.25f)
+@@ -274,4 +322,6 @@ TEST(TestActiveAEBufferTimes, ThroughAtempo)
+   printf("ThroughAtempo: %zu buffers, their time at worst %.3f ms off their first frame\n", checked,
+          worst);
+   EXPECT_GE(checked, 80u);
++  // Slowing the input must produce more frames even before the final drain.
++  EXPECT_GT(produced, n);
+ }
