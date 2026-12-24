@@ -22,6 +22,7 @@ const places = shell => [
   [t('meters'), t('find.meters'), () => shell.open('picture', 'meters'), 3],
   [t('hand.title.film'), t('find.hand'), () => shell.open('hand', 'film'), 3, true],
   [t('hand.title.screen'), t('find.display'), () => shell.open('hand', 'screen'), 3, true],
+  [t('fit.title'), t('find.fit'), () => shell.open('hand', 'fit'), 3],
   [t('rules'), t('find.rules'), () => shell.open('picture', 'rules'), 3],
   [t('tests'), t('find.tests'), () => shell.open('picture', 'tests'), 3],
   [t('signal'), t('find.signal'), shell.signal, 3],

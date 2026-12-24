@@ -14,6 +14,7 @@ import {steps} from './settings.js';
 import {hands, bend} from './bend.js';
 import {wheel, SATURATION, HUE} from './wheel.js';
 import {display} from './display.js';
+import {fit} from './fit.js';
 import {because} from './why.js';
 import {t} from './text.js';
 
@@ -98,11 +99,12 @@ function film(shell, node, have) {
   };
 }
 
-const VIEWS = {film: [film, 'hand.title.film', 'hand.what.film'], screen: [display, 'hand.title.screen', 'hand.what.screen']};
+const VIEWS = {film: [film, 'hand.title.film', 'hand.what.film'], screen: [display, 'hand.title.screen', 'hand.what.screen'],
+  fit: [fit, 'fit.title', 'fit.what']};
 export default function hand(shell, arg) {
   const which = VIEWS[arg] ? arg : 'film', [make, title, what] = VIEWS[which];
   const inside = el('div', {class: 'inside'}), have = hands(), undo = steps(), cannot = el('div');
-  const tabs = seg(t('hand'), [['film', t('hand.of.film')], ['screen', t('hand.of.screen')]],
+  const tabs = seg(t('hand'), [['film', t('hand.of.film')], ['screen', t('hand.of.screen')], ['fit', t('hand.of.fit')]],
     id => shell.open('hand', id), which);
   const back = button({name: t('picture'), icon: 'left', class: 'btn back', run: () => shell.open('picture')});
   const node = el('div', {class: 'page pad'}, el('div', {class: 'tools'}, back, undo.node), el('h1', {text: t(title)}),

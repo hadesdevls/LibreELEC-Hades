@@ -19,7 +19,7 @@ const GREYS = {sdr: [1, /^Window 10 %: grey 80 %/, /^Window 10 %: grey 20 %/], h
 const INKS = ['colours.red', 'colours.green', 'colours.blue', 'colours.white'];
 const FILMS = [.64, .33, .3, .6, .15, .06, .3127, .329];
 /** What a value that was not taken is told with */
-const failed = came => came === 'done' || came === 'lost' || say(t(came === 'level' ? 'no.level' : 'set.not'));
+export const failed = came => came === 'done' || came === 'lost' || say(t(came === 'level' ? 'no.level' : 'set.not'));
 
 export function display(shell, node, have) {
   let kind = null, chosen = false, grey = 0, asked = 0, files = null, filesOf = null;

@@ -215,8 +215,15 @@ export function projector(shell) {
   const own = only('system.projector', {[`${ID}poweron`]: [t('beam.with.on'), ''], [`${ID}poweroff`]: [t('beam.with.off'), t('beam.with.off.why')],
     [`${ID}hours`]: [t('beam.tell'), t('beam.tell.why')], [`${ID}hourslimit`]: [t('beam.limit'), t('beam.limit.why')]});
 
+  // (what the projector sends is larger than the screen: how large that is, for the film and the menus)
+  const screen = row({icon: 'screen', name: t('fit.title'), help: t('fit.short'), run: () => {
+    shut();
+    shell.open('hand', 'fit');
+  }});
+
   const all = {light: card(t('beam.light'), light.node), picture: card(t('beam.picture'), first.node, more, deep.node),
-    lens: card(t('beam.lens'), cap(t('beam.memories')), memories, shape.node, lens.node, hand),
+    lens: card(t('beam.lens'), cap(t('beam.memories')), memories, shape.node, lens.node, hand,
+      el('div', {class: 'group'}, screen.node)),
     kinds: card(t('beam.kinds'), cap(t('beam.kinds.why')), kinds),
     power: card(t('beam.power.title'), press, askPower, own.node)};
   cards.append(...Object.values(all));
