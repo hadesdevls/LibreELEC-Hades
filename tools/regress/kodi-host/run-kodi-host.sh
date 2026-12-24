@@ -2801,8 +2801,8 @@ stage_ux() {
   mutants_clean
   check_summary home-pins ux/home_pins '82807 profile setting checks' \
     'Home pin failures: 0/82807' || return 1
-  check_summary home-sources ux/home_sources '378 folder, profile, search, page, menu, focus and return checks' \
-    'Home source failures: editor 0/20 profiles 0/21 availability 0/25 search 0/39 focus 0/29 return 0/53 notes 0/41 words 0/40 folders 0/25 rows 0/26 page 0/31 menu 0/28' || return 1
+  check_summary home-sources ux/home_sources '410 folder, profile, search, page, menu, focus and return checks' \
+    'Home source failures: editor 0/20 profiles 0/21 availability 0/25 search 0/39 focus 0/29 return 0/53 notes 0/41 words 0/40 folders 0/25 rows 0/26 page 0/33 recent 0/30 menu 0/28' || return 1
   check_summary home-video-row ux/home_video_row '115 selection, navigation, library, lifetime, answer and cancellation checks' \
     'Video row failures: sources 0/8, rows 0/15, answers 0/29, cancellation 0/8, regular 0/10, library 0/27, clicks 0/18' || return 1
   check_summary folder-filter ux/folder_filter '171 plug-in URL, filter, search and return checks' \
@@ -2819,8 +2819,8 @@ stage_ux() {
     $'Values with the wrong sign: 0/11\nChanges caught: 4/4' || return 1
   check_summary pointer-focus ux/pointer_focus 'the arrows of a remote after its pointer went over a button that they cannot reach' \
     $'Pointer focus failures: 0/20\nChanges caught: 7/7' || return 1
-  check_summary home-sources-mutants ux/home_sources_mutants '76 changes of the code that those checks must catch' \
-    'Home source mutants caught: 76/76' || return 1
+  check_summary home-sources-mutants ux/home_sources_mutants '89 changes of the code that those checks must catch' \
+    'Home source mutants caught: 89/89' || return 1
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed
   local P=packages/mediacenter/LibreELEC-settings ver sha tb S=$RG_W/settings L p
