@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:20:57 +0000
+Subject: [PATCH] [Hades][DVBridge] Rows of 4:2:2 by fragments on Intel and
+ Radeon
+
+The rows of 4:2:2 chroma were made by a compute shader wherever OpenGL ES
+3.1 is. Since the fragments inside the picture ask nothing about its edges,
+theirs is the lighter program on iris (224 instructions a texel in place
+of about 360) and on radeonsi with ACO (210 operations in place of 289),
+and with it 1.15 ms at 3840x2160 in place of 1.62 on the integrated GPU of
+a Ryzen 9 7950X3D.
+
+Those two drivers now take the fragments; the others keep the compute
+pass, NVIDIA's among them, of whose compiler nothing was read. The
+conversion of the IPT tunnel stays in its compute pass everywhere.
+<dvcomputerows> in advancedsettings.xml, true or false, still asks for
+either, and the log says which one is used.
+---
+ tools/dvbridge/dvbridge_render.c               |  6 ++++++
+ tools/dvbridge/dvbridge_render.h               |  4 ++++
+ tools/dvbridge/dvbridge_source.c               | 10 ++++++++--
+ tools/dvbridge/dvbridge_source.h               |  5 +++++
+ .../VideoRenderers/DVBridgeGLES.cpp            | 16 +++++++++++++---
+ .../VideoRenderers/DVMmrTableChoice.h          | 18 ++++++++++++++++++
+ xbmc/settings/AdvancedSettings.cpp             |  4 +++-
+ xbmc/settings/AdvancedSettings.h               |  7 +++++--
+ 8 files changed, 62 insertions(+), 8 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 80b20ca39b261d7519b2f0b750aef7f7672604b2..b7119486977266af69e9913f78150a8d298f4248 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -5862,6 +5862,12 @@ void dvbridge_render_use_compute_rows(struct dvbridge_renderer *r, bool use)
+         dvbridge_source_compute_rows(r->source_packer, use);
+ }
+ 
++void dvbridge_render_use_fragment_rows(struct dvbridge_renderer *r, bool use)
++{
++    if (r)
++        dvbridge_source_fragment_rows(r->source_packer, use);
++}
++
+ bool dvbridge_render_compute_rows_usable(const struct dvbridge_renderer *r)
+ {
+     return r && dvbridge_source_compute_rows_usable(r->source_packer);
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 4356e0a6e9783f26b8e366fdd785d3ca37280cc1..a7f6958d9572f0789ce9a5fe475cf52046a9f98f 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -874,6 +874,10 @@ bool dvbridge_render_ipt(const struct dvbridge_renderer *renderer);
+ #define DVBRIDGE_RENDER_COMPUTE_ROWS 1
+ void dvbridge_render_use_compute_rows(struct dvbridge_renderer *renderer, bool use);
+ bool dvbridge_render_compute_rows_usable(const struct dvbridge_renderer *renderer);
++/* Hades: ... and the rows by pass 2 all the same, the request above then being of the IPT tunnel alone
++ * (dvbridge_source_fragment_rows(): the same bytes) */
++#define DVBRIDGE_RENDER_FRAGMENT_ROWS 1
++void dvbridge_render_use_fragment_rows(struct dvbridge_renderer *renderer, bool use);
+ /* Hades: the request above takes the conversion of the IPT tunnel (dvbridge_render_use_ipt()) to one
+  * compute pass as well, where each pixel's chain is taken once and not the left pixel's of a pair
+  * twice (dvbridge_source_ipt_compute_usable(); OpenGL ES 3.1). usable: made on this GPU and not
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index 311d41865f51766affab8416d72ccd8bcad0c891..e15a966f0a5b018ec4eb677d0ccfe5e34e06e2b2 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -2526,7 +2526,7 @@ struct dvbridge_source_packer {
+             code_max, weights0, weights1, needed;
+     } vc;
+     GLint vc_size;
+-    bool compute_rows, compute_failed, rows_computed;
++    bool compute_rows, fragment_rows, compute_failed, rows_computed;
+ };
+ 
+ static GLuint compile(GLenum type, const char *source)
+@@ -3394,7 +3394,7 @@ bool dvbridge_source_rows(struct dvbridge_source_packer *p,
+         return end(&state, false);
+     /* Hades: by the compute form (2c) where it is asked for and was made; where it fails (a GL error),
+      * the rows are made again by pass 2 at once, and 2c is not tried again on this GPU */
+-    bool compute = p->compute_rows && p->rows_compute && !p->compute_failed;
++    bool compute = p->compute_rows && !p->fragment_rows && p->rows_compute && !p->compute_failed;
+     const float chroma_read = params->htaps ? 1.0f : (float)(1 << params->bits);
+     const int shift = DVBRIDGE_SOURCE_WEIGHT_BITS + (params->htaps ? DVBRIDGE_SOURCE_FRAC_BITS : 0);
+     for (;;) {
+@@ -3919,6 +3919,12 @@ void dvbridge_source_compute_rows(struct dvbridge_source_packer *p, bool use)
+         p->compute_rows = use;
+ }
+ 
++void dvbridge_source_fragment_rows(struct dvbridge_source_packer *p, bool use)
++{
++    if (p)
++        p->fragment_rows = use;
++}
++
+ bool dvbridge_source_compute_rows_usable(const struct dvbridge_source_packer *p)
+ {
+     return p && p->rows_compute && !p->compute_failed;
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+index fcec953669fedd1a74c6a8c73b026f3a553a9c2b..e1c535c773d5ba5e1d14c106e2320422f20c0548 100644
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -430,6 +430,11 @@ bool dvbridge_source_can_ipt(const struct dvbridge_source_packer *packer);
+ void dvbridge_source_compute_rows(struct dvbridge_source_packer *packer, bool use);
+ bool dvbridge_source_compute_rows_usable(const struct dvbridge_source_packer *packer);
+ bool dvbridge_source_rows_computed(const struct dvbridge_source_packer *packer);
++/* Hades: the rows made by the fragments of pass 2 also where the compute shader was asked for, which is
++ * then the conversion of the IPT tunnel alone (use): the lighter ones for the GPUs whose compilers were read
++ * (DVMmrTableChoice.h of Kodi), since the fragments inside the picture read 4 texels at once. The same bytes. */
++#define DVBRIDGE_SOURCE_FRAGMENT_ROWS 1
++void dvbridge_source_fragment_rows(struct dvbridge_source_packer *packer, bool use);
+ /* Hades: use (above) asks for the compute form of dvbridge_source_to_ipt() as well: one pass where
+  * each invocation takes the chain of each pixel of two pairs once (the even pixel gives its I and its
+  * pair's P and T), where the fragment passes take that of the even pixel twice; the same functions
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 6207d87c6e2d92669636e83ec640d0689df656c9..2d30cb8ae711ba72fe9efa2c62dcf47ac4ca4986 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -648,13 +648,23 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
+   }
+   // Hades: the rows of 4:2:2 chroma of the source transport by a compute shader that reads the rows
+   // of 4:2:0 of a tile once, where the GL makes it (OpenGL ES 3.1; the same bytes, fewer texture
+-  // fetches, the technique of YBLOD's pack). advancedsettings.xml can turn it off, to measure what it
+-  // saves (the GPU time of "DV rows" with dvpasstimes): <video><dvcomputerows>false</dvcomputerows></video>
++  // fetches, the technique of YBLOD's pack), or by the fragment pass where that is the lighter one
++  // with this GPU's driver (DVMmrTableChoice.h: radeonsi and iris). advancedsettings.xml can ask for
++  // either, to measure them (the GPU time of "DV rows" with dvpasstimes):
++  // <video><dvcomputerows>false</dvcomputerows></video>, or true
+   {
+     const auto settings = CServiceBroker::GetSettingsComponent();
+     const bool computeRows = !settings || settings->GetAdvancedSettings()->m_videoDVComputeRows;
+     dvbridge_render_use_compute_rows(m_renderer, computeRows);
+-    if (!computeRows)
++    const bool fragmentRows = KODI::DVBRIDGE::MMR_TABLE::FragmentRows(
++        settings && settings->GetAdvancedSettings()->m_videoDVComputeRowsAsked, computeRows,
++        GLText(GL_VENDOR), GLText(GL_RENDERER));
++    dvbridge_render_use_fragment_rows(m_renderer, fragmentRows);
++    if (fragmentRows && computeRows)
++      CLog::Log(LOGINFO,
++                "DVBridge: the rows of 4:2:2 chroma are made by the fragment pass, the lighter "
++                "one with this GPU's driver (dvcomputerows true asks for the compute pass)");
++    else if (!computeRows)
+       CLog::Log(LOGINFO, "DVBridge: the rows of 4:2:2 chroma are made by the fragment pass, as "
+                          "advancedsettings.xml asks (dvcomputerows)");
+     else if (!dvbridge_render_compute_rows_usable(m_renderer))
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVMmrTableChoice.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVMmrTableChoice.h
+index 70944e34d91cfc0bab122d1e44ee57405b60d699..c5c3f68c0283919a859aa35c54caca63d4c74924 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVMmrTableChoice.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVMmrTableChoice.h
+@@ -87,6 +87,24 @@ inline bool IntegersHere(const std::string& glRenderer)
+   return RadeonsiAco(glRenderer);
+ }
+ 
++/*!
++ * \brief Whether the rows of 4:2:2 chroma of the source transport are made by the fragment pass and
++ * not by the compute one (dvbridge_render_use_fragment_rows(): the same bytes)
++ *
++ * What advancedsettings.xml says where it says something (video/dvcomputerows), else the fragments
++ * where the same compilers make them the lighter program: 224 instructions a texel of the rows on
++ * iris in place of about 360 (726 to 915 for two), with four times fewer cycles, and 210 operations
++ * in place of 289 with ACO. On the integrated GPU of a Ryzen 9 7950X3D 1.15 ms in place of 1.62 at
++ * 4K. On the others, the compute pass, as before.
++ */
++inline bool FragmentRows(bool asked,
++                         bool askedCompute,
++                         const std::string& glVendor,
++                         const std::string& glRenderer)
++{
++  return asked ? !askedCompute : RadeonsiAco(glRenderer) || Iris(glVendor, glRenderer);
++}
++
+ //! The choice: what advancedsettings.xml says where it says something (asked), else the table
+ //! where its program is the lighter one on this GPU (LighterHere())
+ inline Why Choose(bool asked, bool askedOn, const std::string& glVendor, const std::string& glRenderer)
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index ec9fbdefe1dc949aa8de3d1bc5105b32db31a0fb..1b4571ab642b1a4899823b881eb0f23e08ab8c8a 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -295,6 +295,7 @@ void CAdvancedSettings::Initialize()
+   m_videoDVMmrTable = false;
+   m_videoDVMmrTableAsked = false;
+   m_videoDVComputeRows = true;
++  m_videoDVComputeRowsAsked = false;
+   m_videoDVCm40Default = false;
+   m_videoDVSceneRefreshAll = false;
+   m_videoDVFromHdr10WhenNeeded = true;
+@@ -846,7 +847,8 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
+     XMLUtils::GetBoolean(pElement, "dvstartsignal", m_videoDVStartSignal);
+     if (XMLUtils::GetBoolean(pElement, "dvmmrtable", m_videoDVMmrTable))
+       m_videoDVMmrTableAsked = true;
+-    XMLUtils::GetBoolean(pElement, "dvcomputerows", m_videoDVComputeRows);
++    if (XMLUtils::GetBoolean(pElement, "dvcomputerows", m_videoDVComputeRows))
++      m_videoDVComputeRowsAsked = true;
+     XMLUtils::GetBoolean(pElement, "dvcm40default", m_videoDVCm40Default);
+     XMLUtils::GetBoolean(pElement, "dvscenerefreshall", m_videoDVSceneRefreshAll);
+     XMLUtils::GetBoolean(pElement, "dvfromhdr10whenneeded", m_videoDVFromHdr10WhenNeeded);
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index 5979709d1e77a5f93c76354ce18d2896d49b1e80..bd275c04a4ab03937fc3ff79e4269e285a958f8e 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -276,9 +276,12 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     bool m_videoDVMmrTableAsked;
+     //! Hades: the rows of 4:2:2 chroma of the source transport made by a compute shader that reads each
+     //! row of 4:2:0 once for a tile of 8 of them (video/dvcomputerows; dvbridge_render_use_compute_rows():
+-    //! the same bytes, fewer texture fetches; OpenGL ES 3.1). Off to measure what it saves. It also
+-    //! takes the conversion of the IPT tunnel to its compute pass (dvbridge_render_compute_ipt_usable())
++    //! the same bytes, fewer texture fetches; OpenGL ES 3.1). Off to measure what it saves. Where
++    //! advancedsettings.xml does not say (m_videoDVComputeRowsAsked false), the fragment pass makes them
++    //! on the GPUs where it is the lighter one (DVMmrTableChoice.h). It also takes the conversion of the
++    //! IPT tunnel to its compute pass (dvbridge_render_compute_ipt_usable())
+     bool m_videoDVComputeRows;
++    bool m_videoDVComputeRowsAsked;
+     //! Hades: a frame whose RPU has no content mapping v4.0 part is sent to the display with the one that
+     //! dovi_tool adds as its "safe" default (levels 3, 9, 11 and 254, no level 8 trims;
+     //! video/dvcm40default; dvbridge_render_add_cm40_default()): a test of what a display of display
