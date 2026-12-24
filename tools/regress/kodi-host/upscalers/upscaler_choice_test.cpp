@@ -252,9 +252,9 @@ int main()
 
   // (3.0) the four settings as whoever asks gives them, and which of them can change what a video has
   {
-    const U::Settings s = U::SettingsBy([](const std::string& id)
-                                        { return id.ends_with("hd") ? 1 : id.ends_with("sd") ? 2 : id.ends_with("anime") ? 7 : 4; });
-    Need(s.hd == 1 && s.sd == 2 && s.anime == 7 && s.fast == 4, "each setting takes its own value");
+    const U::Settings each = U::SettingsBy([](const std::string& id)
+                                           { return id.ends_with("hd") ? 1 : id.ends_with("sd") ? 2 : id.ends_with("anime") ? 7 : 4; });
+    Need(each.hd == 1 && each.sd == 2 && each.anime == 7 && each.fast == 4, "each setting takes its own value");
     const auto of = [](const U::Settings& w, int width, int height, bool animation, float fps)
     {
       std::string text;
@@ -275,7 +275,7 @@ int main()
          "above 30 frames per second: also theirs, and only that one once it has a choice of its own");
     Need(of(none, 720, 480, true, 59.94f) == "0111", "a fast animation without a choice for either: three may change it");
     // (it says yes exactly where another value changes the choice)
-    bool same = true;
+    bool alike = true;
     for (const int a : {U::SAME_AS_OTHERS, 0, 7})
       for (const int f : {U::SAME_AS_OTHERS, 0, 4})
         for (const bool animation : {false, true})
@@ -292,9 +292,9 @@ int main()
                                                                                                             : other.fast) = v;
                   changes = changes || U::Choose(other, width, 540, animation, fps) != U::Choose(w, width, 540, animation, fps);
                 }
-                same = same && changes == U::IsFor(from, w, width, 540, animation, fps);
+                alike = alike && changes == U::IsFor(from, w, width, 540, animation, fps);
               }
-    Need(same, "a setting is said to be for a video exactly where a value of it changes the upscaler");
+    Need(alike, "a setting is said to be for a video exactly where a value of it changes the upscaler");
   }
 
   // the genres of animation
