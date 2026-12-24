@@ -41,7 +41,8 @@
 #             (hdr10tunnel_test.cpp: HDR10Tunnel.h off as before and on against the rule written the other way
 #             round, in every combination, and in the source the setting, what the window feeds the rule with, the
 #             reset list and the strings)
-#   window    the windows loaded ahead (WindowPreload.h), the frame that ends the Dolby Vision signal
+#   window    appearance previews and delayed settings in two profiles (skin_choice_test.cpp),
+#             the windows loaded ahead (WindowPreload.h), the frame that ends the Dolby Vision signal
 #             (DVEndOfStream.h; dvbridge_eos.h on the software GPU)
 #   modes     the modes of the display read again (ModeListRefresh.h), the resolutions replaced
 #             (ResolutionListReplace.h), and in the source the other outputs of the device probed after a
@@ -586,6 +587,10 @@ build() {
       hdr10tunnel) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/policy/hdr10tunnel_test.cpp -o $D/t ;;
       strings) cp $S/policy/projector_strings.py $D/t ;;
       widths) cp $S/policy/measure_es.py $D/t ;;
+      skinchoice)
+        $RG_PY "$S/window/skin_choice_gen.py" "$K" "$D" &&
+          $CXX ${WERR:-} -O0 -g0 -Wshadow -pedantic $SAN -fno-sanitize-recover=all -no-pie -fno-omit-frame-pointer \
+            -I "$X" -I "$D" "$S/window/skin_choice_test.cpp" -o "$D/t" ;;
       windowpreload) $CXX ${WERR:-} $SAN -I $X/guilib $S/window/windowpreload_test.cpp -o $D/t ;;
       dveos) $CXX ${WERR:-} $SAN -I $K/$GB $S/window/dveos_test.cpp -o $D/t ;;
       eos) RG_BRIDGE_SKIP="dvbridge_fel dvbridge_dmabuf" EXTRA_CF="$SAN" LDEXTRA="$SAN" \
@@ -1282,6 +1287,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
 run() {
   local t=$1 K=$2 D=$3 e
   case $t in
+    skinchoice) timeout 12 "$D/t" ;;
     alsawrites) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:quarantine_size_mb=24" timeout 60 "$D/t" ;;
     eac3packets|dtspackets|matpackets|musicpackets) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" timeout 35 "$D/t" ;;
     display) $RG_PY "$H/output/display_test.py" "$K" "$(cat "$D/ffmpeg")" "$D" ;;
@@ -1725,6 +1731,8 @@ check_built() {
     v=$(rg_exact_checks "$L" 20 0 "SCOPEDRAWER PASSED (0 failed)")
   elif [ "$t" = scopesdr ]; then
     v=$(rg_exact_checks "$L" 36 0 "SCOPESDR PASSED (0 failed)")
+  elif [ "$t" = skinchoice ]; then
+    v=$(rg_exact_checks "$L" 71 0 "SKIN CHOICE PASSED (0 failed)")
   elif [ "$t" = replacement ]; then
     v=$(rg_exact_checks "$L" 48 0 "REPLACEMENT PASSED (0 failed)")
   elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
@@ -1886,6 +1894,9 @@ mutant_item() { # <mutant> <test> <expected>
       elif [ "$t" = scopesdr ]; then
         v=$(rg_exact_checks "$D/run.log" 36 "$want" "SCOPESDR FAILED ($want failed)" \
               "$H/scopes/scopesdr.tsv" "$name")
+      elif [ "$t" = skinchoice ]; then
+        v=$(rg_exact_checks "$D/run.log" 71 "$want" "SKIN CHOICE FAILED ($want failed)" \
+              "$H/window/skin_choice.tsv" "$name")
       elif [ "$t" = replacement ]; then
         v=$(rg_exact_checks "$D/run.log" 48 "$want" "REPLACEMENT FAILED ($want failed)" \
               "$H/addoncache/replacement.tsv" "$name")
@@ -1984,8 +1995,8 @@ stage_policy() {
 }
 stage_window() {
   LP=$(rg_lp_shared) && FF=$(rg_ff_bridge) || rg_fail "libplacebo or FFmpeg not built"
-  check windowpreload dveos eos
-  mutants windowpreload dveos eos
+  check windowpreload dveos eos skinchoice
+  mutants windowpreload dveos eos skinchoice
   mutants_clean
 }
 stage_modes() {
