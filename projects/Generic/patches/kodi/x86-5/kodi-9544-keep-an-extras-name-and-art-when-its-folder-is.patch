@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 6 Oct 2026 21:52:00 +0100
+Subject: [PATCH] [VideoInfoScanner] Keep an extra's name and art when its
+ folder is re-added.
+
+Each time an extras folder was added again, every video in it was added
+afresh, which read its stream details again and put back the generated
+name and art, undoing any change made in Manage extras. Since a file
+added to an extras folder beside a disc now has its folder added again,
+that happens more often. Leave a video that is already an extra of the
+movie as it is, as is already done for a disc's extras.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 31297c9c276a906119567c9c965ee1410bf2db36)
+---
+ xbmc/video/VideoInfoScannerExtras.cpp | 5 +++++
+ xbmc/video/test/TestVideoDatabase.cpp | 5 +++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index 2bb91a65859b291c22b6bcca9a866161cceeec2f..3ac20ec96538112478b6f8e176d7f29ce46acdb5 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -141,6 +141,11 @@ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+                                           AddDiscExtras(item->GetPath(), dbId)))
+           return;
+ 
++        // An extra already in the library keeps any name or art it has since been given
++        if (const VideoAssetInfo asset{m_database.GetVideoVersionInfo(item->GetPath())};
++            asset.m_assetType == VideoAssetType::EXTRA && asset.m_idMedia == dbId)
++          return;
++
+         const std::string extraTypeName =
+             CGUIDialogVideoManagerExtras::GenerateVideoExtra(path, item->GetPath());
+ 
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 21eed211e8cd1dd1d23a622e5665f734b00bc051..103933dc76743023962122746bb5391479dfaabf 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -2115,10 +2115,15 @@ TEST_F(TestVideoDatabase, ExtrasBesideADiscNoticeANewVideo)
+   EXPECT_TRUE(m_db.GetPathHash(folder, previousHash));
+   EXPECT_FALSE(previousHash.empty());
+ 
++  const int renamed{
++      m_db.AddVideoVersionType("Renamed", VideoAssetTypeOwner::USER, VideoAssetType::EXTRA)};
++  m_db.SetVideoVersion(m_db.GetVideoVersionInfo(first).m_idFile, renamed);
++
+   const std::string second{URIUtils::AddFileToFolder(folder, "Second.mkv")};
+   EXPECT_GT(addVideo(second), 0);
+   EXPECT_TRUE(scanner.AddVideoExtrasBesideDisc(root, false, {}));
+   EXPECT_EQ(m_db.GetVideoVersionInfo(second).m_assetType, VideoAssetType::EXTRA);
++  EXPECT_EQ(m_db.GetVideoVersionInfo(first).m_assetTypeId, renamed);
+   std::string hash;
+   EXPECT_TRUE(m_db.GetPathHash(folder, hash));
+   EXPECT_NE(hash, previousHash);
