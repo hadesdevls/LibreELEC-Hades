@@ -3,13 +3,17 @@
 // Step the mixer with prepared stream buffers. No worker or wall clock chooses
 // which packets are in the same mix, or how many frames the correction removes.
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h"
+#include "cores/AudioEngine/Engines/ActiveAE/ActiveAESound.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h"
 #include "cores/AudioEngine/Interfaces/AEResample.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <memory>
+#include <sstream>
 
 #include <gtest/gtest.h>
 
@@ -129,6 +133,34 @@ public:
 
   size_t Available() const { return m_silenceBuffers->m_freeSamples.size(); }
 
+  void Effect(std::unique_ptr<CPcmMix> processor) { ReplacePcmMix(std::move(processor)); }
+
+  bool Device(const AEAudioFormat& device)
+  {
+    m_sinkFormat = device;
+    m_sinkBuffers =
+        std::make_unique<CActiveAEBufferPoolResample>(m_internalFormat, device, AE_QUALITY_MID);
+    return m_sinkBuffers->Create(10, true, false);
+  }
+
+  void Volume(float level, bool muted)
+  {
+    m_sinkHasVolume = false;
+    m_muted = muted;
+    m_volumeScaled = level;
+  }
+
+  void KeepForShutdown(CSampleBuffer* original)
+  {
+    m_sinkBuffers->m_outputSamples.push_back(original);
+  }
+
+  void Notify(CActiveAESound& sound) { m_sounds_playing.push_back({&sound, 0}); }
+  int Notified() const
+  {
+    return m_sounds_playing.empty() ? -1 : m_sounds_playing.front().samples_played;
+  }
+
   CSampleBuffer* Step()
   {
     Actor::Message* msg = nullptr;
@@ -163,6 +195,26 @@ void ExpectSamples(const CSampleBuffer& buffer, int begin, int end, float value)
     for (int i = begin * 2 / packet.planes; i < end * 2 / packet.planes; ++i)
       ASSERT_FLOAT_EQ(value, samples[i]);
   }
+}
+std::unique_ptr<CPcmMix> Profile(const AEAudioFormat& input,
+                                 const AEAudioFormat& device,
+                                 const std::string& text = "Channel: L\nPreamp: -6 dB")
+{
+  using namespace AE::PEQ;
+  Selection choice;
+  choice.Bind(Output{0, 17, 48000, {AE_CH_FL, AE_CH_FR}});
+  std::istringstream file(text);
+  const auto parsed = choice.Begin(Limits{6, 20, 0.1, 20, 18, -60, 0})->Load(file, text.size());
+  auto* candidate = std::get_if<Import::Candidate>(&parsed);
+  if (!candidate || !choice.Confirm(*candidate))
+    return {};
+  return CPcmMix::Prepare(choice, input, device, AE_QUALITY_MID, 10);
+}
+
+float Sample(const CSoundPacket& packet, int frame, int channel)
+{
+  const auto* samples = reinterpret_cast<const float*>(packet.data[channel % packet.planes]);
+  return samples[(2 * frame + channel) / packet.planes];
 }
 } // namespace
 
@@ -497,5 +549,305 @@ TEST(AudioMix, SyncMuteLeavesTheFramesKeptForResume)
       }
     }
     out->Return();
+  }
+}
+
+namespace
+{
+class TwoWrites final : public IAESink
+{
+public:
+  explicit TwoWrites(std::atomic<uint64_t>& opening) : m_opening(opening) {}
+  const char* GetName() override { return "TwoWrites"; }
+  bool Initialize(AEAudioFormat&, std::string&) override { return true; }
+  void Deinitialize() override {}
+  double GetCacheTotal() override { return 0.1; }
+  void GetDelay(AEDelayStatus& delay) override { delay.SetDelay(0); }
+
+  unsigned int AddPackets(uint8_t** data, unsigned int frames, unsigned int offset) override
+  {
+    if (!frames)
+      return 0;
+    const unsigned int count = offset ? frames : frames / 2;
+    if (offset + count > FRAMES || offset != heard.size())
+      return frames + 1;
+    for (unsigned int i = 0; i < count; ++i)
+      heard.push_back(reinterpret_cast<float*>(data[0])[2 * (offset + i)]);
+    m_opening.store(18);
+    return count;
+  }
+
+  std::vector<float> heard;
+
+private:
+  std::atomic<uint64_t>& m_opening;
+};
+
+class Writer final : public CActiveAESink
+{
+public:
+  Writer() : CActiveAESink(nullptr) {}
+
+  void Check(CSampleBuffer* packet, const AEAudioFormat& format)
+  {
+    m_stats = &m_testStats;
+    m_stats->Reset(48000, true);
+    m_stats->SetCurrentSinkFormat(format);
+    m_stats->AddSamples(FRAMES, {});
+    m_sinkFormat = m_requestedFormat = format;
+    m_pcmGeneration.store(17);
+    auto device = std::make_unique<TwoWrites>(m_pcmGeneration);
+    auto* capture = device.get();
+    m_sink = std::move(device);
+    OutputSamples(packet);
+    ASSERT_EQ(FRAMES, capture->heard.size());
+    for (int frame = 0; frame < FRAMES; ++frame)
+      ASSERT_NEAR(FIRST * (frame < FRAMES / 2 ? std::pow(10.0, -0.3) : 1.0),
+                  capture->heard[frame], 1.e-7);
+  }
+
+private:
+  CEngineStats m_testStats;
+};
+} // namespace
+
+TEST(AudioMix, OpeningIsCheckedAgainAfterAShortWrite)
+{
+  auto format = Stereo(AE_FMT_FLOAT);
+  Mixer mixer;
+  CActiveAEBufferPool pool(format);
+  Input first(format, 1, mixer);
+  Input second(format, 2, mixer);
+  ASSERT_TRUE(pool.Create(10));
+  ASSERT_TRUE(mixer.Prepare(format, first, second));
+  second.Park();
+  auto effect = Profile(format, format);
+  ASSERT_TRUE(effect);
+  mixer.Effect(std::move(effect));
+  ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+  auto* out = mixer.Step();
+  ASSERT_TRUE(out);
+  ASSERT_TRUE(out->HasPcmPair());
+  Writer writer;
+  writer.Check(out, format);
+  ExpectSamples(*out, 0, FRAMES, FIRST);
+  out->Return();
+}
+
+TEST(AudioMix, DeviceChangeAndDisableRecoverTheOriginal)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    auto format = Stereo(layout);
+    Mixer mixer;
+    CActiveAEBufferPool pool(format);
+    Input first(format, 1, mixer);
+    Input second(format, 2, mixer);
+    ASSERT_TRUE(pool.Create(10));
+    ASSERT_TRUE(mixer.Prepare(format, first, second));
+    second.Park();
+    auto effect = Profile(format, format);
+    ASSERT_TRUE(effect);
+    auto& owned = *effect;
+    const auto count = owned.m_freeSamples.size();
+    mixer.Effect(std::move(effect));
+    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+    auto* out = mixer.Step();
+    ASSERT_TRUE(out);
+    ASSERT_TRUE(out->HasPcmPair());
+    ASSERT_EQ(count - 1, owned.m_freeSamples.size());
+    const auto& processed = out->ForPcmWrite(17);
+    EXPECT_NEAR(FIRST * std::pow(10.0, -0.3), Sample(processed, 0, 0), 1.e-7);
+    EXPECT_EQ(FIRST, Sample(processed, 0, 1));
+    EXPECT_EQ(out->pkt.get(), &out->ForPcmWrite(18));
+    EXPECT_EQ(out->pkt.get(), &out->ForPcmWrite(0));
+    ExpectSamples(*out, 0, FRAMES, FIRST);
+    auto* held = out->Acquire();
+    out->Return();
+    EXPECT_EQ(count - 1, owned.m_freeSamples.size());
+    mixer.Effect({});
+    EXPECT_EQ(held->pkt.get(), &held->ForPcmWrite(17));
+    held->Return();
+    EXPECT_EQ(count, owned.m_freeSamples.size());
+    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), SECOND));
+    out = mixer.Step();
+    ASSERT_TRUE(out);
+    EXPECT_FALSE(out->HasPcmPair());
+    ExpectSamples(*out, 0, FRAMES, SECOND);
+    out->Return();
+  }
+}
+
+TEST(AudioMix, BothVersionsShareNotificationsAndMasterVolume)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    auto format = Stereo(layout);
+    Mixer mixer;
+    CActiveAEBufferPool pool(format);
+    Input first(format, 1, mixer);
+    Input second(format, 2, mixer);
+    ASSERT_TRUE(pool.Create(10));
+    ASSERT_TRUE(mixer.Prepare(format, first, second));
+    second.Park();
+    auto effect = Profile(format, format);
+    ASSERT_TRUE(effect);
+    mixer.Effect(std::move(effect));
+    CActiveAESound sound("", &mixer);
+    const auto config = pool.m_allSamples.front()->pkt->config;
+    sound.InitSound(false, config, FRAMES * 2);
+    auto& gui = *sound.GetSound(false);
+    ASSERT_EQ(FRAMES * 2, gui.max_nb_samples);
+    gui.nb_samples = FRAMES * 2;
+    for (int p = 0; p < gui.planes; ++p)
+      std::fill_n(reinterpret_cast<float*>(gui.data[p]), FRAMES * 4 / gui.planes, SECOND);
+    sound.SetConverted(true);
+    sound.SetVolume(0.5f);
+    mixer.Notify(sound);
+    for (bool muted : {false, true})
+    {
+      mixer.Volume(0.5f, muted);
+      ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+      auto* out = mixer.Step();
+      ASSERT_TRUE(out);
+      ASSERT_TRUE(out->HasPcmPair());
+      EXPECT_EQ(muted ? -1 : FRAMES, mixer.Notified());
+      const float level = muted ? 0.0f : 0.5f;
+      const float expected = level * (FIRST + SECOND / 2);
+      ExpectSamples(*out, 0, FRAMES, expected);
+      const auto& other = out->ForPcmWrite(17);
+      for (int i = 0; i < FRAMES; ++i)
+      {
+        ASSERT_NEAR(level * (FIRST * std::pow(10.0, -0.3) + SECOND / 2),
+                    Sample(other, i, 0), 1.e-7);
+        ASSERT_EQ(expected, Sample(other, i, 1));
+      }
+      out->Return();
+    }
+  }
+}
+
+TEST(AudioMix, ProgramEndsBeforeSyncPadding)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    auto format = Stereo(layout);
+    Mixer mixer;
+    CActiveAEBufferPool pool(format);
+    Input first(format, 1, mixer);
+    Input second(format, 2, mixer);
+    ASSERT_TRUE(pool.Create(10));
+    ASSERT_TRUE(mixer.Prepare(format, first, second));
+    auto effect = Profile(format, format, "Preamp: -12 dB\nFilter: ON PK Fc 1500 Hz Gain 3 dB Q 1");
+    ASSERT_TRUE(effect);
+    mixer.Effect(std::move(effect));
+    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+    first.Adjust(2.0);
+    auto* one = pool.GetFreeBuffer();
+    ASSERT_TRUE(second.Queue(one, SECOND));
+    one->pkt->nb_samples = 1;
+    auto* out = mixer.Step();
+    ASSERT_TRUE(out);
+    ASSERT_EQ(FRAMES, out->pkt->nb_samples);
+    ASSERT_TRUE(out->HasPcmPair());
+    const auto& other = out->ForPcmWrite(17);
+    EXPECT_GT(Sample(other, 0, 0), 0.f);
+    for (int i = 1; i < FRAMES; ++i)
+      ASSERT_EQ(0.f, Sample(other, i, 0));
+    out->Return();
+    first.Park();
+    ASSERT_TRUE(second.Queue(pool.GetFreeBuffer(), SECOND));
+    second.Measure();
+    out = mixer.Step();
+    ASSERT_TRUE(out);
+    EXPECT_FALSE(out->HasPcmPair());
+    ExpectSamples(*out, 0, FRAMES, 0.f);
+    out->Return();
+    second.Ready();
+    ASSERT_TRUE(second.Queue(pool.GetFreeBuffer(), 0.f));
+    out = mixer.Step();
+    ASSERT_TRUE(out);
+    ASSERT_TRUE(out->HasPcmPair());
+    EXPECT_GT(std::abs(Sample(out->ForPcmWrite(17), 0, 0)), 0.0001f);
+    ExpectSamples(*out, 0, FRAMES, 0.f);
+    out->Return();
+  }
+}
+
+TEST(AudioMix, PairedDeviceFormatKeepsFramePositions)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    auto format = Stereo(layout);
+    auto sink = Stereo(AE_FMT_S16NE);
+    sink.m_frameSize = 4;
+    Mixer mixer;
+    CActiveAEBufferPool pool(format);
+    Input first(format, 1, mixer);
+    Input second(format, 2, mixer);
+    ASSERT_TRUE(pool.Create(10));
+    ASSERT_TRUE(mixer.Prepare(format, first, second));
+    ASSERT_TRUE(mixer.Device(sink));
+    second.Park();
+    auto effect = Profile(format, sink);
+    ASSERT_TRUE(effect);
+    mixer.Effect(std::move(effect));
+    for (int length : {1, 95, 96})
+    {
+      auto* src = pool.GetFreeBuffer();
+      ASSERT_TRUE(first.Queue(src, FIRST));
+      src->pkt->nb_samples = length;
+      auto* out = mixer.Step();
+      ASSERT_TRUE(out);
+      ASSERT_EQ(length, out->pkt->nb_samples);
+      ASSERT_TRUE(out->HasPcmPair());
+      const auto& other = out->ForPcmWrite(17);
+      ASSERT_EQ(AV_SAMPLE_FMT_S16, other.config.fmt);
+      ASSERT_EQ(length, other.nb_samples);
+      auto* regular = reinterpret_cast<const int16_t*>(out->pkt->data[0]);
+      auto* filtered = reinterpret_cast<const int16_t*>(other.data[0]);
+      for (int i = 0; i < length; ++i)
+      {
+        ASSERT_NEAR(4096, regular[2 * i], 1);
+        ASSERT_NEAR(2053, filtered[2 * i], 1);
+        ASSERT_EQ(regular[2 * i + 1], filtered[2 * i + 1]);
+      }
+      out->Return();
+    }
+    sink.m_sampleRate = 44100;
+    EXPECT_FALSE(Profile(format, sink));
+    sink.m_sampleRate = 48000;
+    sink.m_dataFormat = AE_FMT_RAW;
+    EXPECT_FALSE(Profile(format, sink));
+    EXPECT_FALSE(Profile(format, format, "Preamp: 0 dB"));
+  }
+}
+
+TEST(AudioMix, PendingPcmReturnsBeforeItsPoolCloses)
+{
+  for (bool replaced : {false, true})
+  {
+    auto format = Stereo(AE_FMT_FLOAT);
+    CActiveAEBufferPool pool(format);
+    ASSERT_TRUE(pool.Create(10));
+    const auto available = pool.m_freeSamples.size();
+    {
+      Mixer mixer;
+      Input first(format, 1, mixer);
+      Input second(format, 2, mixer);
+      ASSERT_TRUE(mixer.Prepare(format, first, second));
+      second.Park();
+      auto effect = Profile(format, format);
+      ASSERT_TRUE(effect);
+      mixer.Effect(std::move(effect));
+      ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+      auto* out = mixer.Step();
+      ASSERT_TRUE(out);
+      ASSERT_TRUE(out->HasPcmPair());
+      mixer.KeepForShutdown(out);
+      if (replaced)
+        mixer.Effect({});
+    }
+    EXPECT_EQ(available, pool.m_freeSamples.size());
   }
 }

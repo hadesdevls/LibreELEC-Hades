@@ -4129,6 +4129,18 @@ MUTANTS = [
       {'audio-paplayer': '-'}),
     # A correction can leave the second input shorter than the first, or replace
     # it with a pause while the first input already supplies the output packet.
+    m('audio-mix-pair-retry', AAS,
+      [('if (samples->HasPcmPair() && m_requestedFormat.m_dataFormat != AE_FMT_RAW)',
+        'if (samples->HasPcmPair() && frames == totalFrames && m_requestedFormat.m_dataFormat != AE_FMT_RAW)'),
+       ('    buffer = original;', '    (void)original;')], {'audio-mix': 2}),
+    m('audio-mix-pair-padding', AAE,
+      [('std::min(programFrames, out->pkt->nb_samples)', 'out->pkt->nb_samples')],
+      {'audio-mix': 2}),
+    m('audio-mix-pair-volume', AAE,
+      [('            Deamplify(*alternate);', '            (void)alternate;')],
+      {'audio-mix': 2}),
+    m('audio-mix-pair-retire', AAE,
+      [('    m_pcmMix->Revoke();', '    (void)m_pcmMix;')], {'audio-mix': 2}),
     m('audio-mix-mute-ahead', AAE,
       [('std::memset(packet.data[plane], 0, frames * stride);',
         'std::memset(packet.data[plane], 0, packet.nb_samples * stride);')],

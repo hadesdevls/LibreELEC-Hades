@@ -1870,8 +1870,13 @@ mix_cases() {
   local failed=''
   case "$2" in
     positive) ;;
+    audio-mix-pair-retry) failed=OpeningIsCheckedAgainAfterAShortWrite ;;
+    audio-mix-pair-padding) failed=ProgramEndsBeforeSyncPadding ;;
+    audio-mix-pair-volume) failed=BothVersionsShareNotificationsAndMasterVolume ;;
+    audio-mix-pair-retire) failed=DeviceChangeAndDisableRecoverTheOriginal ;;
     audio-mix-mute-ahead) failed=SyncMuteStopsAtTheEndOfThisMix ;;
-    audio-mix-mute-only-secondary) failed=SyncMuteLeavesTheFramesKeptForResume ;;
+    audio-mix-mute-only-secondary)
+      failed='SyncMuteLeavesTheFramesKeptForResume ProgramEndsBeforeSyncPadding' ;;
     audio-mix-short-lead) failed=ShortLeadStillUsesItsLimiter ;;
     audio-mix-length-before) failed=ShorterAfterSync ;;
     audio-mix-reserve-before) failed=DelayBehindAnotherStream ;;
@@ -1894,9 +1899,14 @@ mix_cases() {
       else exit 1
     }
     END {
-      if (count!=9 || (bad!="" && !(bad in tests))) exit 1
+      if (count!=15) exit 1
+      n=split(bad, names, " ")
+      for (i=1; i<=n; ++i) {
+        if (!(names[i] in tests) || expected[names[i]]++) exit 1
+      }
       for (t in tests)
-        if (tests[t]!=1 || run[t]!=1 || failed[t]+0!=2*(t==bad) || ok[t]+0!=(t!=bad)) exit 1
+        if (tests[t]!=1 || run[t]!=1 || failed[t]+0!=2*expected[t] || ok[t]+0!=1-expected[t])
+          exit 1
     }
   ' "$H/audio/engine_mix.cpp" "$1"
 }
