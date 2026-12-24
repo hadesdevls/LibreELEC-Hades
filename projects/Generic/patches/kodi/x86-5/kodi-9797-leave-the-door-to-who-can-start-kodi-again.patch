@@ -1,0 +1,475 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:07:52 +0000
+Subject: [PATCH] [Hades][Web] Leave the door to who can start Kodi again
+
+The page for a phone ended with Kodi, and that is when a phone is of most
+use. Its port is now of the setting: Kodi writes that the page is on, for
+the units to start with the system, and closes the port only when it is
+turned off.
+
+Where Kodi does not move for twenty seconds, its thread for the phones
+lets go of them, so that they get to who can start it again, and takes
+them back when Kodi moves. After a start that failed it waits for a
+minute before it takes them, or for somebody at the TV: a phone would go
+from one to the other each time that Kodi tries.
+
+Turned off, systemd is always told to close the port: asked to start Kodi
+again while it was closing it, it had left it open with nobody behind.
+---
+ xbmc/network/NetworkServices.cpp   |  8 ++-
+ xbmc/network/hadesweb/HadesWeb.cpp | 68 +++++++++++++++++++----
+ xbmc/network/hadesweb/HadesWeb.h   | 16 ++++--
+ xbmc/network/hadesweb/Service.cpp  | 89 ++++++++++++++++++++++++------
+ xbmc/network/hadesweb/Service.h    | 17 ++++++
+ 5 files changed, 160 insertions(+), 38 deletions(-)
+
+diff --git a/xbmc/network/NetworkServices.cpp b/xbmc/network/NetworkServices.cpp
+index 206a5786ce001bfafd43c46c4a3032ecba1c7ae0..c9547c89572387e5917033f4bfbf66983408b6e7 100644
+--- a/xbmc/network/NetworkServices.cpp
++++ b/xbmc/network/NetworkServices.cpp
+@@ -406,8 +406,8 @@ bool CNetworkServices::OnSettingChanging(const std::shared_ptr<const CSetting>&
+   if (settingId == CSettings::SETTING_SERVICES_HADESWEB)
+   {
+     if (!std::static_pointer_cast<const CSettingBool>(setting)->GetValue())
+-      CHadesWeb::Get().Stop();
+-    else if (!CHadesWeb::Get().Start())
++      CHadesWeb::Get().TurnOff();
++    else if (!CHadesWeb::Get().Start(true))
+     {
+       HELPERS::ShowOKDialogText(CVariant{66306}, CVariant{66307});
+       return false;
+@@ -579,7 +579,9 @@ void CNetworkServices::Start()
+   StartZeroconf();
+ #ifdef HAVE_DVBRIDGE
+   // Hades: the page in a phone's browser
+-  if (m_settings->GetBool(CSettings::SETTING_SERVICES_HADESWEB) && !CHadesWeb::Get().Start())
++  if (!m_settings->GetBool(CSettings::SETTING_SERVICES_HADESWEB))
++    CHadesWeb::Get().TurnOff();
++  else if (!CHadesWeb::Get().Start())
+     CGUIDialogKaiToast::QueueNotification(
+         CGUIDialogKaiToast::Warning,
+         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66306),
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 0e5351fbac47cd79a8c31b0ced923242ced359e3..0799b007ad14922029d5e62b7dd3e91574d8ecf7 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -77,6 +77,12 @@ namespace
+ constexpr const char* KODI_SOCKET = "/run/hades-web/kodi.sock";
+ constexpr const char* PORTER = "hadesweb"; //!< its user (packages/mediacenter/hades-web of LibreELEC Hades)
+ constexpr const char* UNIT = "hades-web.socket";
++constexpr const char* RESCUE = "hades-rescue.service"; //!< who answers while Kodi does not
++//! Kodi stopped soon after its start (kodi-failed-notice of LibreELEC Hades): ...
++constexpr const char* FAILED = "/run/kodi-failed-notice.count";
++//! ... then it is at the door only once it has gone on for this long, or somebody at the TV turns the page on or lets a
++//! phone in: a phone that asks what happens is not sent from one to the other at every start
++constexpr int64_t AFTER_FAILING_MS = 60 * 1000;
+ constexpr int PORT = 8420;
+ //! How far the time of what plays may be from what a phone works out before it is told again
+ constexpr int64_t TIME_MAY_DIFFER = 700;
+@@ -90,6 +96,20 @@ std::string Folder()
+   return std::string(home && *home ? home : "/storage") + "/.cache/hades-web";
+ }
+ 
++//! The page is on: the units of the port look for it (hades-web.socket), and Kodi's safe mode (kodi-config)
++std::string Mark()
++{
++  return Folder() + "/on";
++}
++
++void MakeFolder()
++{
++  const std::string folder = Folder();
++  mkdir(folder.substr(0, folder.rfind('/')).c_str(), 0755);
++  mkdir(folder.c_str(), 0700);
++  chmod(folder.c_str(), 0700);
++}
++
+ std::string ReadPhones()
+ {
+   std::ifstream file(Folder() + "/phones", std::ios::binary);
+@@ -101,9 +121,7 @@ std::string ReadPhones()
+ bool WritePhones(const std::string& text)
+ {
+   const std::string folder = Folder();
+-  mkdir(folder.substr(0, folder.rfind('/')).c_str(), 0755);
+-  mkdir(folder.c_str(), 0700);
+-  chmod(folder.c_str(), 0700);
++  MakeFolder();
+   const std::string name = folder + "/phones", next = name + ".new";
+   unlink(next.c_str());
+   const int fd = open(next.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+@@ -233,11 +251,11 @@ int64_t CHadesWeb::Clock()
+       .count();
+ }
+ 
+-bool CHadesWeb::Port(bool open)
++bool CHadesWeb::Unit(const char* name, bool start)
+ {
+   CDBusMessage message("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+-                       open ? "StartUnit" : "StopUnit");
+-  message.AppendArguments(UNIT, "replace");
++                       start ? "StartUnit" : "StopUnit");
++  message.AppendArguments(name, "replace");
+   CDBusError error;
+   if (message.SendSystem(error))
+     return true;
+@@ -245,7 +263,7 @@ bool CHadesWeb::Port(bool open)
+   return false;
+ }
+ 
+-bool CHadesWeb::Start()
++bool CHadesWeb::Start(bool byHand)
+ {
+   if (Running())
+     return true;
+@@ -261,9 +279,13 @@ bool CHadesWeb::Start()
+     m_phones = phones;
+     m_meeting = {};
+   }
+-  if (!m_service.Start({KODI_SOCKET, user->pw_uid, user->pw_gid}, phones))
++  const int64_t after = !byHand && access(FAILED, F_OK) == 0 ? AFTER_FAILING_MS : 0;
++  if (!m_service.Start({KODI_SOCKET, user->pw_uid, user->pw_gid, -1, after}, phones))
+     return false;
+-  if (!Port(true))
++  MakeFolder();
++  if (const int mark = open(Mark().c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); mark >= 0)
++    close(mark);
++  if (!Unit(UNIT, true))
+   {
+     m_service.Stop();
+     return false;
+@@ -280,8 +302,6 @@ void CHadesWeb::Stop()
+   if (!Running())
+     return;
+   CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+-  // (first the port: nobody comes to a door with nobody behind it)
+-  Port(false);
+   m_service.Stop();
+   // (and nothing of what the phones had asked for stays: no notice, no timer, nothing measured)
+   PARTS::StopMoments();
+@@ -295,7 +315,25 @@ void CHadesWeb::Stop()
+   const std::lock_guard lock(m_mutex);
+   m_meeting.stage = Meeting::Stage::CLOSED;
+   ++m_meeting.serial;
+-  CLog::Log(LOGINFO, "Hades in the browser: off");
++}
++
++void CHadesWeb::TurnOff()
++{
++  // (first the port: nobody comes to a door with nobody behind it. Also where it should be closed already: systemd, asked
++  // to start Kodi again while it was closing it, leaves it as it was)
++  const bool was = unlink(Mark().c_str()) == 0;
++  Unit(UNIT, false);
++  Stop();
++  if (was)
++    CLog::Log(LOGINFO, "Hades in the browser: off");
++}
++
++/*!
++ * \brief The porter finds Kodi from now on. Who answered meanwhile goes, and the phones that it had come here
++ */
++void CHadesWeb::AtTheDoor()
++{
++  Unit(RESCUE, false);
+ }
+ 
+ // ---------------------------------------------------------------------------------------------- addresses and names
+@@ -345,6 +383,8 @@ bool CHadesWeb::MaySetUp()
+ void CHadesWeb::OpenWindow()
+ {
+   const std::string address = Address();
++  // (somebody at the TV sees Kodi: it does answer)
++  m_service.Come();
+   {
+     const std::lock_guard lock(m_mutex);
+     m_meeting.stage = Meeting::Stage::CLOSED;
+@@ -469,16 +509,20 @@ void CHadesWeb::AddKey(const HADESWEB::ActionKey& key)
+ 
+ void CHadesWeb::RemoveKey(const std::string& id)
+ {
++  m_service.Come();
+   m_service.Run([id](CChannel& channel, int64_t) { channel.RemoveKey(id); });
+ }
+ 
+ void CHadesWeb::Remove(const PhoneId& id)
+ {
++  // (one that is put out is out everywhere: who answers while Kodi does not has them as they were)
++  m_service.Come();
+   m_service.Run([id](CChannel& channel, int64_t) { channel.Remove(id); });
+ }
+ 
+ void CHadesWeb::SetLevel(const PhoneId& id, Level level)
+ {
++  m_service.Come();
+   m_service.Run([id, level](CChannel& channel, int64_t) { channel.SetLevel(id, level); });
+ }
+ 
+diff --git a/xbmc/network/hadesweb/HadesWeb.h b/xbmc/network/hadesweb/HadesWeb.h
+index 3ebb36cb921727c5b5e3d7dd3552087ac5dbc64e..169501c52accdf950261fb6c50433212ff787597 100644
+--- a/xbmc/network/hadesweb/HadesWeb.h
++++ b/xbmc/network/hadesweb/HadesWeb.h
+@@ -22,17 +22,22 @@
+  * \brief "Hades in your browser": what the page in a phone's browser has of Kodi (services.hadesweb, off by default)
+  *
+  * Turned on, it starts the thread of the channel (CService) and asks systemd for the port of the porter, and turned
+- * off it stops both: there is no port, no process and no thread then. What a phone orders is carried out on the
+- * application thread, where it is checked against what the TV shows; and what the phones are told is looked at there a
+- * few times a second, only while one listens.
++ * off it stops both: there is no port, no process and no thread then. While it is on, the port is there also where Kodi
++ * does not answer (Stop()): a file beside the phones says that it is on, and with no file the units do nothing. What a
++ * phone orders is carried out on the application thread, where it is checked against what the TV shows; and what the
++ * phones are told is looked at there a few times a second, only while one listens.
+  */
+ class CHadesWeb : private HADESWEB::IApplication, private ANNOUNCEMENT::IAnnouncer
+ {
+ public:
+   static CHadesWeb& Get();
+ 
+-  bool Start();
++  //! byHand: somebody at the TV turns it on now
++  bool Start(bool byHand = false);
++  //! Kodi ends, or changes of profile: the port stays, and who answers there while Kodi does not says so (rescue/Rescue.cpp)
+   void Stop();
++  //! The setting is off: no port, and nothing of it is there when the PC starts either
++  void TurnOff();
+   bool Running() const { return m_service.Running(); }
+ 
+   //! Letting a phone in (CGUIDialogHadesPhone); the application thread
+@@ -92,6 +97,7 @@ private:
+   int64_t Watching() override { return m_watching; }
+   void Look() override;
+   void Log(const std::string& line) override;
++  void AtTheDoor() override;
+ 
+   // ANNOUNCEMENT::IAnnouncer: when what plays began, for the permissions that end
+   void Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+@@ -110,7 +116,7 @@ private:
+             HADESWEB::Bytes&& given = {},
+             HADESWEB::CChannel::What what = HADESWEB::CChannel::What::PICTURE);
+ 
+-  static bool Port(bool open);
++  static bool Unit(const char* name, bool start);
+ 
+   HADESWEB::CService m_service{*this};
+   std::atomic<int64_t> m_watching{0}; //!< since when, in seconds since 1970; 0: nothing plays
+diff --git a/xbmc/network/hadesweb/Service.cpp b/xbmc/network/hadesweb/Service.cpp
+index 297ba22cbb58104db380ff67e4331cdde0bd944b..39a658d4d8b8e4ef9a77cba590ff67abaffb561d 100644
+--- a/xbmc/network/hadesweb/Service.cpp
++++ b/xbmc/network/hadesweb/Service.cpp
+@@ -73,9 +73,10 @@ bool CService::Start(const Porter& porter, const std::string& phones)
+     m_app.Log("the phones that were let in could not be read: none is, and each one can be let in again");
+   std::string why;
+   m_porter = porter;
+-  m_listen = Listen(porter, why);
++  m_stuck = false;
++  m_doorAt = Now() + porter.after;
+   m_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+-  if (m_listen < 0 || m_wake < 0)
++  if (m_wake < 0 || (porter.after <= 0 && !OpenDoor(why)))
+   {
+     m_app.Log("no local socket for the page for a phone: " + (why.empty() ? std::strerror(errno) : why));
+     Close();
+@@ -93,12 +94,45 @@ void CService::Stop()
+   m_stop = true;
+   Wake();
+   m_thread.join();
++  LeaveDoor();
+   Close();
+-  unlink(m_porter.path.c_str());
+   const std::lock_guard lock(m_mutex);
+   m_todo.clear();
+ }
+ 
++/*!
++ * \brief The socket that the porter looks for
++ */
++bool CService::OpenDoor(std::string& why)
++{
++  m_listen = m_porter.open >= 0 ? m_porter.open : Listen(m_porter, why);
++  return m_listen >= 0;
++}
++
++//! ... not there any longer: the porter that comes next looks for somebody else
++void CService::LeaveDoor()
++{
++  if (m_listen < 0 || m_porter.open >= 0)
++    return;
++  unlink(m_porter.path.c_str());
++  close(m_listen);
++  m_listen = -1;
++}
++
++void CService::LoseLine()
++{
++  close(m_line);
++  m_line = -1;
++  m_out.clear();
++  m_outSize = 0;
++  m_channel.PorterGone();
++}
++
++void CService::Come()
++{
++  Run([this](CChannel&, int64_t now) { m_doorAt = std::min(m_doorAt, now); });
++}
++
+ void CService::Close()
+ {
+   // (Run() may be called meanwhile)
+@@ -135,6 +169,8 @@ void CService::Looked(std::function<void(CChannel&, int64_t)> what)
+       [this, what = std::move(what)](CChannel& channel, int64_t now)
+       {
+         m_looking = false;
++        if (std::exchange(m_stuck, false))
++          m_doorAt = now;
+         what(channel, now);
+         channel.Flush(now);
+       });
+@@ -189,14 +225,7 @@ void CService::WritePackets()
+         m_outSize <= MOST_WAITING)
+       return;
+     if (sent < 0)
+-    {
+-      close(m_line);
+-      m_line = -1;
+-      m_out.clear();
+-      m_outSize = 0;
+-      m_channel.PorterGone();
+-      return;
+-    }
++      return LoseLine();
+     m_outSize -= m_out.front().size();
+     m_out.pop_front();
+   }
+@@ -225,6 +254,7 @@ void CService::NextLook(int64_t now)
+   if (!m_channel.Listened() || m_looking || now < m_lookAt)
+     return;
+   m_looking = true;
++  m_lookedAt = now;
+   m_lookAt = now + (now < m_busyUntil ? LOOK_BUSY_MS : LOOK_CALM_MS);
+   m_app.Look();
+ }
+@@ -233,9 +263,34 @@ void CService::Process()
+ {
+   pthread_setname_np(pthread_self(), "HadesWeb");
+   bool listened = false;
++  if (m_listen >= 0)
++    m_app.AtTheDoor();
+   while (!m_stop)
+   {
+     int64_t now = Now();
++    if (m_listen < 0 && !m_stuck && now >= m_doorAt)
++    {
++      std::string why;
++      if (OpenDoor(why))
++        m_app.AtTheDoor();
++      else
++      {
++        // (said once: it is tried again until there is one)
++        if (why != m_noDoor)
++          m_app.Log("no local socket for the page for a phone: " + why);
++        m_noDoor = why;
++        m_doorAt = now + DOOR_AGAIN_MS;
++      }
++    }
++    if (m_looking && !m_stuck && m_porter.open < 0 && now - m_lookedAt >= STUCK_MS)
++    {
++      m_app.Log("Kodi does not move: the phones are left to who can start it again");
++      m_stuck = true;
++      WritePackets();
++      if (m_line >= 0)
++        LoseLine();
++      LeaveDoor();
++    }
+     m_channel.Tick(now);
+     if (m_channel.Listened() && !listened)
+       m_busyUntil = now + BUSY_FOR_MS;
+@@ -251,6 +306,10 @@ void CService::Process()
+     std::optional<int64_t> wait = m_channel.NextTick(now);
+     if (listened && !m_looking)
+       wait = std::min(wait.value_or(LOOK_CALM_MS), std::max<int64_t>(0, m_lookAt - now));
++    if (m_looking && !m_stuck && m_porter.open < 0)
++      wait = std::min(wait.value_or(STUCK_MS), std::max<int64_t>(0, m_lookedAt + STUCK_MS - now));
++    if (m_listen < 0 && !m_stuck)
++      wait = std::min(wait.value_or(INT64_MAX), std::max<int64_t>(0, m_doorAt - now));
+     pollfd fds[3] = {{m_wake, POLLIN, 0},
+                      {m_listen, POLLIN, 0},
+                      {m_line, static_cast<short>(m_out.empty() ? POLLIN : POLLIN | POLLOUT), 0}};
+@@ -275,13 +334,7 @@ void CService::Process()
+     for (const auto& what : todo)
+       what(m_channel, now);
+     if (m_line >= 0 && fds[2].revents && !ReadPackets(now))
+-    {
+-      close(m_line);
+-      m_line = -1;
+-      m_out.clear();
+-      m_outSize = 0;
+-      m_channel.PorterGone();
+-    }
++      LoseLine();
+     if (fds[1].revents)
+       Accept();
+   }
+diff --git a/xbmc/network/hadesweb/Service.h b/xbmc/network/hadesweb/Service.h
+index 52f694ab992d612eb65fc3e2f0e2ad3942d72df8..170be417ed926f9fa95887efd13f63bc9540c2e8 100644
+--- a/xbmc/network/hadesweb/Service.h
++++ b/xbmc/network/hadesweb/Service.h
+@@ -43,6 +43,8 @@ public:
+   //! called again before that.
+   virtual void Look() = 0;
+   virtual void Log(const std::string& line) = 0;
++  //! The porter finds this one from now on: whoever answered the phones meanwhile is not needed (rescue/Rescue.cpp)
++  virtual void AtTheDoor() {}
+ };
+ 
+ /*!
+@@ -57,6 +59,10 @@ public:
+   static constexpr int64_t LOOK_BUSY_MS = 200; //!< something changed or was asked for just now
+   static constexpr int64_t LOOK_CALM_MS = 1000;
+   static constexpr int64_t BUSY_FOR_MS = 5000;
++  //! Look() with no answer for this long: what is behind does not move. The porter is let go of, so that the phones get
++  //! to who can say so and start it again, until it moves. Longer than anything that Kodi does without drawing
++  static constexpr int64_t STUCK_MS = 20 * 1000;
++  static constexpr int64_t DOOR_AGAIN_MS = 5000; //!< a socket that could not be made is tried again
+ 
+   explicit CService(IApplication& app) : m_app(app), m_channel(*this, m_phones) {}
+   ~CService() override { Stop(); }
+@@ -66,12 +72,16 @@ public:
+     std::string path; //!< of the socket, in a folder that exists already
+     uid_t user{0}; //!< the only one that is listened to
+     gid_t group{0}; //!< who may open the socket, with its owner
++    int open{-1}; //!< the socket, that systemd made: it is neither made nor taken away here
++    int64_t after{0}; //!< ms until it is made: nobody is answered before (Come())
+   };
+ 
+   //! phones: what was saved last (empty: nothing). \return false: there is no socket; nothing was started
+   bool Start(const Porter& porter, const std::string& phones);
+   void Stop();
+   bool Running() const { return m_thread.joinable(); }
++  //! Without waiting for Porter::after: somebody at the TV wants a phone in
++  void Come();
+ 
+   //! Something for the channel to do, on its thread and in the order that it comes; from any thread
+   void Run(std::function<void(CChannel&, int64_t now)> what);
+@@ -83,6 +93,9 @@ private:
+   void Wake();
+   void Close();
+   void Accept();
++  bool OpenDoor(std::string& why);
++  void LeaveDoor();
++  void LoseLine();
+   bool ReadPackets(int64_t now);
+   void WritePackets();
+   void NextLook(int64_t now);
+@@ -112,6 +125,10 @@ private:
+   bool m_save{false};
+   bool m_looking{false};
+   int64_t m_lookAt{0};
++  int64_t m_lookedAt{0}; //!< when Look() was called last
++  bool m_stuck{false};
++  int64_t m_doorAt{0}; //!< when the socket is made, while there is none
++  std::string m_noDoor; //!< why it could not be
+   int64_t m_busyUntil{0};
+ 
+   std::mutex m_mutex;
