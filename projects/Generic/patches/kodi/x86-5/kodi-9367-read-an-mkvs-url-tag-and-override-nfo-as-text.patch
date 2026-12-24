@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 19:10:20 +0000
+Subject: [PATCH] [NfoFile] Read an mkv's url tag and override nfo as text, not
+ a path.
+
+The FFmpeg tag loader handed an mkv's IMDBURL or TMDBURL tag, and the
+nfo held in its kodi-override-metadata attachment, to
+CNfoFile::Create(), which takes the path of an nfo file. So a tag of
+"https://www.imdb.com/title/tt0111161/" had the IMDb page downloaded as
+if it were the nfo, and its HTML searched for the scraper's url in place
+of the url itself. The override nfo's text, taken for a path, was never
+read: the loader reported an empty url, so the movie was looked up by
+its file's name and nothing of the nfo was used.
+
+CNfoFile::CreateFromText() reads an nfo's text as Create() reads a
+file's: it classifies the text and searches it for the scraper's url,
+with the same check for a missing scraper, and loads nothing. The loader
+uses it for both. A url tag the scraper recognises now identifies the
+movie, as a url in an nfo does. The override nfo is read for its details
+and for any url it names. As its attachment holds it to override a
+scraper's details, a full nfo there is taken as one that overrides,
+rather than as the whole of the movie's details. The loader keeps what
+it read, as the scanner loads it a second time over the scraper's
+details, so the scraper isn't asked for the url again.
+
+Tags are read only with "Use video tags" (myvideos.usetags) on. With it
+on, an mkv tagged with a url its scraper recognises is looked up by that
+url rather than by its name, without a download, and the details of an
+override nfo it holds replace the scraper's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 138729304d5c54c6666d846d25c42b2676eb1d9d)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/NfoFile.cpp                             |  17 ++
+ xbmc/NfoFile.h                               |  10 ++
+ xbmc/video/tags/VideoTagLoaderFFmpeg.cpp     |  34 ++--
+ xbmc/video/tags/VideoTagLoaderFFmpeg.h       |   8 +-
+ xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp | 177 ++++++++++++++++++-
+ 5 files changed, 227 insertions(+), 19 deletions(-)
+
+diff --git a/xbmc/NfoFile.cpp b/xbmc/NfoFile.cpp
+index dd18b8644da2264d16ceb4fc1368a933597bc57c..8e4b57fa698bce3bed2c859098d35730cb0f68b3 100644
+--- a/xbmc/NfoFile.cpp
++++ b/xbmc/NfoFile.cpp
+@@ -120,6 +120,11 @@ CInfoScanner::InfoType CNfoFile::TryParsing(const CURL& nfoPath, ADDON::ContentT
+   if (Load(nfoPath) != 0) // Setup m_doc and m_headPos
+     return CInfoScanner::InfoType::ERROR_NFO;
+ 
++  return TryParsingDocument(contentType);
++}
++
++CInfoScanner::InfoType CNfoFile::TryParsingDocument(ADDON::ContentType contentType)
++{
+   m_addonType = ScraperTypeFromContent(contentType);
+ 
+   if (m_addonType == ADDON::AddonType::SCRAPER_MOVIES && !SeekToMovieIndex(1))
+@@ -181,6 +186,18 @@ CInfoScanner::InfoType CNfoFile::Create(const std::string& nfoPath, const Scrape
+   return SearchNfoForScraperUrls(result, info);
+ }
+ 
++CInfoScanner::InfoType CNfoFile::CreateFromText(const std::string& text, const ScraperPtr& info)
++{
++  // As Create(): what the text holds depends on the content its scraper reads, and an empty text,
++  // as an empty file, holds nothing
++  if (!info || text.empty())
++    return CInfoScanner::InfoType::NONE;
++
++  Close();
++  m_doc = text;
++  return SearchNfoForScraperUrls(TryParsingDocument(info->Content()), info);
++}
++
+ CInfoScanner::InfoType CNfoFile::SearchNfoForScraperUrls(CInfoScanner::InfoType parseResult,
+                                                          const ScraperPtr& info)
+ {
+diff --git a/xbmc/NfoFile.h b/xbmc/NfoFile.h
+index c58640348dd3ab2c0ae42ff88ba7eaff4ed80df5..7f5955779d78e9948a516e2935edc770929fe7c8 100644
+--- a/xbmc/NfoFile.h
++++ b/xbmc/NfoFile.h
+@@ -34,6 +34,15 @@ public:
+ 
+   CInfoScanner::InfoType Create(const std::string& nfoPath, const ADDON::ScraperPtr& info);
+ 
++  /*! \brief Read an nfo's text, as Create() reads the file's, where no file holds it.
++   As a video file's tags hold an nfo, or a url alone. The text is classified and searched for the
++   scraper's url, as a file's is, and nothing is loaded.
++   \param text the nfo's text
++   \param info the scraper to read it for
++   \return what the text holds, NONE without a scraper or a text
++   */
++  CInfoScanner::InfoType CreateFromText(const std::string& text, const ADDON::ScraperPtr& info);
++
+   /*! \brief Re-parse the already loaded document, starting at its nth <movie> element.
+    Only valid after a successful Create(), and only for movie documents - nothing else can hold
+    more than one entry.
+@@ -80,6 +89,7 @@ public:
+ private:
+   CInfoScanner::InfoType TryParsing(ADDON::AddonType addonType) const;
+   CInfoScanner::InfoType TryParsing(const CURL& nfoPath, ADDON::ContentType contentType);
++  CInfoScanner::InfoType TryParsingDocument(ADDON::ContentType contentType);
+   CInfoScanner::InfoType SearchNfoForScraperUrls(CInfoScanner::InfoType parseResult,
+                                                  const ADDON::ScraperPtr& info);
+   bool SeekToMovieIndex(int index);
+diff --git a/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp b/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp
+index 2033b23fdbcbd0bcc38d3bba6743bb8148e9ce9e..3915e8b994d8de8cc2420a69735214eb1f9adaac 100644
+--- a/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp
++++ b/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp
+@@ -139,11 +139,11 @@ bool CVideoTagLoaderFFmpeg::HasInfo() const
+ }
+ 
+ CInfoScanner::InfoType CVideoTagLoaderFFmpeg::Load(CVideoInfoTag& tag,
+-                                                   bool,
++                                                   bool prioritise,
+                                                    std::vector<EmbeddedArt>* art)
+ {
+   if (m_item.IsType(".mkv"))
+-    return LoadMKV(tag, art);
++    return LoadMKV(tag, prioritise, art);
+   else if (m_item.IsType(".mp4"))
+     return LoadMP4(tag, art);
+   else if (m_item.IsType(".avi"))
+@@ -153,6 +153,7 @@ CInfoScanner::InfoType CVideoTagLoaderFFmpeg::Load(CVideoInfoTag& tag,
+ }
+ 
+ CInfoScanner::InfoType CVideoTagLoaderFFmpeg::LoadMKV(CVideoInfoTag& tag,
++                                                      bool prioritise,
+                                                       std::vector<EmbeddedArt>* art)
+ {
+   // embedded art
+@@ -184,26 +185,31 @@ CInfoScanner::InfoType CVideoTagLoaderFFmpeg::LoadMKV(CVideoInfoTag& tag,
+ 
+   if (m_metadata_stream != -1)
+   {
+-    CNfoFile nfo;
+     auto* data = m_fctx->streams[m_metadata_stream]->codecpar->extradata;
+     const char* content = reinterpret_cast<const char*>(data);
+     if (!m_override_data)
+     {
++      CNfoFile nfo;
+       nfo.GetDetails(tag, content);
+       return CInfoScanner::InfoType::FULL;
+     }
+-    else
++
++    // Read once, as the scanner loads it again over the scraper's details
++    if (!m_overrideRead)
+     {
+-      /*! @todo Investigate if this is correct.
+-       * The first parameter to `CNfoFile::Create` is the **path** to the NFO file.
+-       * `content` here appears to be the __contents__ of an NFO file.
+-       * If this assumption is correct the parsing will always fail and
+-       * `nfo.ScraperUrl()` will always return an empty URL.
+-       */
+-      nfo.Create(content, m_info);
+-      m_url = nfo.ScraperUrl();
+-      return CInfoScanner::InfoType::URL;
++      m_overrideResult = m_overrideNfo.CreateFromText(content ? content : "", m_info);
++      // Its stream holds it to override a scraper's details, whether or not it says so itself
++      if (m_overrideResult == CInfoScanner::InfoType::FULL)
++        m_overrideResult = CInfoScanner::InfoType::OVERRIDE;
++      m_overrideRead = true;
+     }
++
++    using enum CInfoScanner::InfoType;
++    if (m_overrideResult == OVERRIDE || m_overrideResult == COMBINED)
++      m_overrideNfo.GetDetails(tag, nullptr, prioritise);
++    if (m_overrideResult == URL || m_overrideResult == COMBINED)
++      m_url = m_overrideNfo.ScraperUrl();
++    return m_overrideResult;
+   }
+ 
+   AVDictionaryEntry* avtag = nullptr;
+@@ -214,7 +220,7 @@ CInfoScanner::InfoType CVideoTagLoaderFFmpeg::LoadMKV(CVideoInfoTag& tag,
+         StringUtils::CompareNoCase(avtag->key, "tmdburl") == 0)
+     {
+       CNfoFile nfo;
+-      nfo.Create(avtag->value, m_info);
++      nfo.CreateFromText(avtag->value, m_info);
+       // Try other tags if the scraper wont use the url:
+       if (nfo.ScraperUrl().HasUrls())
+       {
+diff --git a/xbmc/video/tags/VideoTagLoaderFFmpeg.h b/xbmc/video/tags/VideoTagLoaderFFmpeg.h
+index 5a6711b14b1288a581c946da9a43a069acd76c75..8f4f65ae51f72c176c8d767c2389adbd463531f5 100644
+--- a/xbmc/video/tags/VideoTagLoaderFFmpeg.h
++++ b/xbmc/video/tags/VideoTagLoaderFFmpeg.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "IVideoInfoTagLoader.h"
++#include "NfoFile.h"
+ 
+ #include <string>
+ #include <vector>
+@@ -50,9 +51,14 @@ protected:
+   XFILE::CFile* m_file = nullptr; //!< VFS file handle for file
+   mutable int m_metadata_stream = -1; //!< Stream holding kodi metadata (mkv)
+   mutable bool m_override_data = false; //!< Data is for overriding
++  CNfoFile m_overrideNfo; //!< The nfo overriding a scraper's details (mkv), once read
++  bool m_overrideRead = false; //!< Whether the overriding nfo has been read
++  CInfoScanner::InfoType m_overrideResult = CInfoScanner::InfoType::NONE; //!< What it was read as
+ 
+   //! \brief Load tags from MKV file.
+-  CInfoScanner::InfoType LoadMKV(CVideoInfoTag& tag, std::vector<EmbeddedArt>* art);
++  CInfoScanner::InfoType LoadMKV(CVideoInfoTag& tag,
++                                 bool prioritise,
++                                 std::vector<EmbeddedArt>* art);
+ 
+   //! \brief Load tags from MP4 file.
+   CInfoScanner::InfoType LoadMP4(CVideoInfoTag& tag, std::vector<EmbeddedArt>* art);
+diff --git a/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp b/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp
+index a028ebdcb1c3e653ea835eb10ae21768ae8932f7..25f40163fd37dee8253b8aa9d20b474031d2fa8d 100644
+--- a/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp
++++ b/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp
+@@ -7,25 +7,68 @@
+  */
+ 
+ #include "FileItem.h"
++#include "addons/Scraper.h"
++#include "addons/addoninfo/AddonInfoBuilder.h"
++#include "addons/addoninfo/AddonType.h"
+ #include "cores/FFmpeg.h"
++#include "filesystem/Directory.h"
+ #include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "utils/URIUtils.h"
+ #include "video/VideoInfoTag.h"
+ #include "video/tags/VideoTagLoaderFFmpeg.h"
+ 
++#include <cstring>
++#include <memory>
+ #include <string>
++#include <utility>
+ 
+ #include <gtest/gtest.h>
+ 
+ namespace
+ {
+-//! An mp4 holding a subtitle track with no samples, tagged with a title and a track. The tags are
+-//! written as named metadata, which keeps the track as the text given, rather than as the number
+-//! the iTunes track tag holds.
++constexpr const char* SCRAPER_ADDON = R"(<?xml version="1.0" encoding="UTF-8"?>
++<addon id="metadata.test.videotagloaderffmpeg" name="Test scraper" version="1.0.0"
++       provider-name="Team Kodi">
++  <requires>
++    <import addon="xbmc.metadata" version="2.1.0"/>
++  </requires>
++  <extension point="xbmc.metadata.scraper.movies" library="scraper.xml"/>
++  <extension point="xbmc.addon.metadata">
++    <platform>all</platform>
++  </extension>
++</addon>)";
++
++//! A movie scraper that recognises a url to imdb.invalid, as the IMDb scraper recognises its own.
++//! A scraper that can't search does nothing else either.
++constexpr const char* SCRAPER_XML = R"(<?xml version="1.0" encoding="UTF-8"?>
++<scraper framework="1.1">
++  <NfoUrl dest="3">
++    <RegExp input="$$1" output="&lt;url&gt;http://imdb.invalid/title/\1/&lt;/url&gt;" dest="3">
++      <expression>imdb\.invalid/title/(tt[0-9]+)</expression>
++    </RegExp>
++  </NfoUrl>
++  <CreateSearchUrl dest="3">
++    <RegExp input="$$1" output="&lt;url&gt;http://imdb.invalid/search&lt;/url&gt;" dest="3">
++      <expression/>
++    </RegExp>
++  </CreateSearchUrl>
++</scraper>)";
++
++constexpr const char* URL = "http://imdb.invalid/title/tt0111161/";
++
++//! An mp4 or mkv holding a subtitle track with no samples, and the tags a test gives it. An mp4's
++//! tags are written as named metadata, which keeps a track as the text given, rather than as the
++//! number the iTunes track tag holds.
+ class TestVideoTagLoaderFFmpeg : public ::testing::Test
+ {
+ protected:
+-  void TearDown() override { XFILE::CFile::Delete(m_path); }
++  void TearDown() override
++  {
++    XFILE::CFile::Delete(m_path);
++    XFILE::CFile::Delete(m_mkv);
++    XFILE::CDirectory::RemoveRecursive(m_scraper);
++  }
+ 
+   bool WriteMp4(const char* track)
+   {
+@@ -51,8 +94,75 @@ protected:
+     return written;
+   }
+ 
++  //! An mkv with a tag, or with an attachment holding an nfo to override a scraper's details
++  bool WriteMkv(const char* key, const char* value, const std::string& overrideNfo = {})
++  {
++    AVFormatContext* context{nullptr};
++    if (avformat_alloc_output_context2(&context, nullptr, "matroska", m_mkv.c_str()) < 0)
++      return false;
++
++    AVStream* stream{avformat_new_stream(context, nullptr)};
++    stream->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
++    stream->codecpar->codec_id = AV_CODEC_ID_SUBRIP;
++    stream->time_base = {1, 1000};
++    if (key)
++      av_dict_set(&context->metadata, key, value, 0);
++
++    if (!overrideNfo.empty())
++    {
++      AVStream* attachment{avformat_new_stream(context, nullptr)};
++      attachment->codecpar->codec_type = AVMEDIA_TYPE_ATTACHMENT;
++      attachment->codecpar->extradata =
++          static_cast<uint8_t*>(av_mallocz(overrideNfo.size() + AV_INPUT_BUFFER_PADDING_SIZE));
++      std::memcpy(attachment->codecpar->extradata, overrideNfo.data(), overrideNfo.size());
++      attachment->codecpar->extradata_size = static_cast<int>(overrideNfo.size());
++      av_dict_set(&attachment->metadata, "filename", "kodi-override-metadata", 0);
++      av_dict_set(&attachment->metadata, "mimetype", "text/xml", 0);
++    }
++
++    // A subtitle, as the demuxer reading an mkv without a cluster takes the ids of its seek head
++    // for elements, and carries on looking for one
++    uint8_t text[]{'F', 'i', 'l', 'm'};
++    AVPacket* packet{av_packet_alloc()};
++    packet->data = text;
++    packet->size = sizeof(text);
++    packet->pts = 0;
++    packet->dts = 0;
++    packet->duration = 1000;
++    const bool written{avio_open(&context->pb, m_mkv.c_str(), AVIO_FLAG_WRITE) >= 0 &&
++                       avformat_write_header(context, nullptr) >= 0 &&
++                       av_write_frame(context, packet) >= 0 && av_write_trailer(context) >= 0};
++    av_packet_free(&packet);
++    avio_closep(&context->pb);
++    avformat_free_context(context);
++    return written;
++  }
++
++  //! The scraper a scan of the mkv's folder would use
++  ADDON::ScraperPtr Scraper() const
++  {
++    if (!XFILE::CDirectory::Create(m_scraper))
++      return {};
++    for (const auto& [name, content] :
++         {std::pair{"addon.xml", SCRAPER_ADDON}, std::pair{"scraper.xml", SCRAPER_XML}})
++    {
++      XFILE::CFile file;
++      if (!file.OpenForWrite(URIUtils::AddFileToFolder(m_scraper, name), true))
++        return {};
++      file.Write(content, std::strlen(content));
++    }
++    const ADDON::AddonInfoPtr info{ADDON::CAddonInfoBuilder::Generate(m_scraper)};
++    if (!info)
++      return {};
++    return std::make_shared<ADDON::CScraper>(info, ADDON::AddonType::SCRAPER_MOVIES);
++  }
++
+   const std::string m_path{
+       CSpecialProtocol::TranslatePath("special://temp/TestVideoTagLoaderFFmpeg.mp4")};
++  const std::string m_mkv{
++      CSpecialProtocol::TranslatePath("special://temp/TestVideoTagLoaderFFmpeg.mkv")};
++  const std::string m_scraper{
++      CSpecialProtocol::TranslatePath("special://temp/TestVideoTagLoaderFFmpeg/")};
+ };
+ } // namespace
+ 
+@@ -83,3 +193,62 @@ TEST_F(TestVideoTagLoaderFFmpeg, AnMp4TrackTagThatIsNotANumberIsPassedOver)
+   EXPECT_EQ("Film", tag.m_strTitle);
+   EXPECT_EQ(-1, tag.m_iTrack);
+ }
++
++// The url an mkv's tag names is given to the scraper to recognise, not downloaded as an nfo
++TEST_F(TestVideoTagLoaderFFmpeg, AnMkvsUrlTagIsGivenToItsScraper)
++{
++  ASSERT_TRUE(WriteMkv("IMDBURL", URL));
++  const ADDON::ScraperPtr scraper{Scraper()};
++  ASSERT_TRUE(scraper);
++  const CFileItem item{m_mkv, false};
++  CVideoTagLoaderFFmpeg loader{item, scraper, false};
++  ASSERT_TRUE(loader.HasInfo());
++
++  CVideoInfoTag tag;
++  EXPECT_EQ(CInfoScanner::InfoType::URL, loader.Load(tag, false, nullptr));
++  ASSERT_TRUE(loader.ScraperUrl().HasUrls());
++  EXPECT_EQ(URL, loader.ScraperUrl().GetFirstUrlByType().m_url);
++}
++
++// The nfo an mkv holds to override a scraper's details is read, with the url it names, both as the
++// file is read and again over the scraper's details
++TEST_F(TestVideoTagLoaderFFmpeg, AnMkvsOverrideNfoIsRead)
++{
++  ASSERT_TRUE(
++      WriteMkv(nullptr, nullptr, std::string{"<movie><title>Override</title></movie>\n"} + URL));
++  const ADDON::ScraperPtr scraper{Scraper()};
++  ASSERT_TRUE(scraper);
++  const CFileItem item{m_mkv, false};
++  CVideoTagLoaderFFmpeg loader{item, scraper, false};
++  ASSERT_TRUE(loader.HasInfo());
++
++  CVideoInfoTag tag;
++  EXPECT_EQ(CInfoScanner::InfoType::COMBINED, loader.Load(tag, false, nullptr));
++  ASSERT_TRUE(loader.ScraperUrl().HasUrls());
++  EXPECT_EQ(URL, loader.ScraperUrl().GetFirstUrlByType().m_url);
++  EXPECT_EQ("Override", tag.m_strTitle);
++
++  CVideoInfoTag scraped;
++  scraped.SetTitle("Scraped");
++  scraped.SetPlot("From the scraper");
++  EXPECT_EQ(CInfoScanner::InfoType::COMBINED, loader.Load(scraped, true, nullptr));
++  EXPECT_EQ("Override", scraped.m_strTitle);
++  EXPECT_EQ("From the scraper", scraped.m_strPlot);
++}
++
++// An mkv's override nfo naming no url is still one to override a scraper's details with, rather
++// than a full nfo of its own
++TEST_F(TestVideoTagLoaderFFmpeg, AnMkvsOverrideNfoNamingNoUrlIsAnOverride)
++{
++  ASSERT_TRUE(WriteMkv(nullptr, nullptr, "<movie><title>Override</title></movie>"));
++  const ADDON::ScraperPtr scraper{Scraper()};
++  ASSERT_TRUE(scraper);
++  const CFileItem item{m_mkv, false};
++  CVideoTagLoaderFFmpeg loader{item, scraper, false};
++  ASSERT_TRUE(loader.HasInfo());
++
++  CVideoInfoTag tag;
++  EXPECT_EQ(CInfoScanner::InfoType::OVERRIDE, loader.Load(tag, false, nullptr));
++  EXPECT_FALSE(loader.ScraperUrl().HasUrls());
++  EXPECT_EQ("Override", tag.m_strTitle);
++}
