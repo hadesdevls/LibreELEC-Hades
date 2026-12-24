@@ -872,7 +872,7 @@ public:
     }
     m_heldMs = m_s->GetCacheTime() * 1000;
     const double t = NowMs();
-    m_s->FadeVolume(1.0f, 0.0f, MUSIC_FADE_MS);
+    m_s->FadeOutForPause(MUSIC_FADE_MS);
     std::this_thread::sleep_for(std::chrono::milliseconds(MUSIC_FADE_MS));
     const double end = NowMs() + 1000; // (PAPlayer's fail-safe)
     while (m_s->IsFading() && NowMs() < end)
@@ -886,8 +886,8 @@ public:
   {
     const double t = NowMs();
     m_feed = true;
-    m_s->Resume();
     m_s->FadeVolume(0.0f, 1.0f, MUSIC_FADE_MS);
+    m_s->Resume();
     return t;
   }
   //! what the stream held of its sound, not mixed yet, at the pause (ms), and whether its thread had caught up
@@ -979,8 +979,7 @@ struct PauseMusic : PausePcm
 // The pause of the music player: what the engine mixed of its stream, the fade-out, plays out, and
 // the resume goes on from what the stream has. Kodi flushed the engine at the pause: the fade-out
 // never reached the device, the sound stopped at once, and the resume went on past all that had
-// been mixed and not heard. What may be lost is what the engine mixed at no volume after the
-// fade: less than a period of the output (50 ms here).
+// been mixed and not heard. The frame after the ramp stays in the stream until the resume.
 TEST_F(PauseMusic, ItsFadeOutPlaysAndNothingIsLost)
 {
   Fresh({"music player", 48000, 1});
@@ -1033,6 +1032,7 @@ TEST_F(PauseMusic, ItsFadeOutPlaysAndNothingIsLost)
          Device::Get().flushes);
   ASSERT_TRUE(caughtUp) << "the player's thread did not catch up with the engine in 2 s before the pause";
   EXPECT_GE(fadeMs, 0.75 * MUSIC_FADE_MS);
+  EXPECT_NEAR(first->n - last->n - 1, 1.0, 0.125);
   EXPECT_LE(lostMs, Device::Get().periodMs + 5.0);
   EXPECT_EQ(twice, 0);
   EXPECT_EQ(Logged("faded itself out before its pause"), 1u);

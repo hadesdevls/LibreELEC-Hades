@@ -394,11 +394,14 @@ void MusicPlayerTest::CheckMusicPause(bool queued)
   const MusicFrame* first = nullptr;
   double fadeMs = 0;
   long twice = 0;
+  double jump = 0;
   double highest = -1;
   for (const MusicFrame& x : h)
   {
     if (x.n < highest - 0.5)
       ++twice;
+    if (highest >= 0 && (x.at < tResume || first))
+      jump = std::max(jump, std::abs(x.n - highest - 1));
     highest = std::max(highest, x.n);
     if (x.at < tResume)
     {
@@ -422,6 +425,11 @@ void MusicPlayerTest::CheckMusicPause(bool queued)
   if (!queued)
     EXPECT_EQ(Logged("faded itself out before its pause"), 1u);
   ASSERT_EQ(outRate, RATE);
+  // The last frame in the 80 ms ramp is silent. Every frame after
+  // it belongs to the resume, even in the middle of an output period.
+  EXPECT_NEAR(first->n - last->n - 1, 1.0, 0.125);
+  EXPECT_LE(jump, 0.125);
+  EXPECT_NEAR(first->volume, 1000.0 / (FADE_MS * RATE), 0.00001);
   // The primed stream would play on top of the current song.
   if (queued)
     EXPECT_TRUE(std::ranges::all_of(h, [](const MusicFrame& frame) { return frame.volume <= 1.001; }));
