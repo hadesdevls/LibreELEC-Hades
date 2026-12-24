@@ -42,16 +42,22 @@ def fixture(root):
     for cls in ('GUIDialogPlayerProcessInfo', 'GUIDialogHadesPlayerInfo'):
         yield method((root / ('dialogs/' + cls + '.cpp')).read_text(), 'bool C' + cls + '::OnAction(')
     yield method(gbm, prefix + 'PublishDisplayDeclares(').replace(prefix, 'void Output::')
+    yield method(gbm, 'bool PlayerInfoRequested(')
+    yield method(gbm, 'bool PlayerInfoPageVisible(')
     yield 'void Output::Beat(bool force)\n{\n'
     yield between(output, '  const auto now =', '  // Every key is always set')
-    yield '''  std::map<String, String> info{{"hades.src.hdrtype", "pq"}};
+    yield '''  std::map<String, String> info{{"hades.src.hdrtype", "pq"}, {"hades.dv.l1", level}};
 '''
-    yield between(output, '  std::optional<uint64_t> outputEpoch;', '  // Hades: the kind of signal, for')
+    yield between(output, '  const bool page = force ?', '  // Hades: the kind of signal, for')
     yield '  namespace SUM = KODI::UTILS::PLAYBACK_SUMMARY;\n  auto& facts = film;\n'
     yield between(summary, '  const auto nowMs =', '    if (step.state == SUM::State::READY)')
     yield '  }\n}\n'
-    yield 'void Output::PublishPlayerInfo(bool summary)\n{\n'
-    yield between(details, '  auto* gui =', '  // Every key is always set')
+    yield 'void Output::PublishPlayerInfo(bool summary, std::optional<bool> visible)\n{\n'
+    gate = between(details, '  auto* gui =', '  // Every key is always set')
+    clock = 'std::chrono::steady_clock::now()'
+    if gate.count(clock) != 1:
+        raise ValueError('expected one observation time for the detail publisher')
+    yield gate.replace(clock, clock + ' + detailLag')
     yield '''
   std::map<String, String> info{{"hades.video.scaling", ""}, {"hades.video.tonemap", ""},
                                {"hades.out.mode", ""}, {"hades.sum.vbadge", ""}, {"hades.audio.rate", ""}};

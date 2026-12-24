@@ -1824,7 +1824,7 @@ check_built() {
   elif [ "$t" = video-share ]; then
     v=$(rg_exact_checks "$L" 149 0 "ALL PASSED: 149 of 149")
   elif [ "$t" = readers ]; then
-    v=$(rg_exact_checks "$L" 72 0 "READERS PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 84 0 "READERS PASSED (0 failed)")
   elif [ "$t" = panel ]; then
     v=$(rg_exact_checks "$L" 31 0 "PANEL PASSED (0 failed)")
   elif [ "$t" = streamindex ]; then
@@ -2005,7 +2005,7 @@ mutant_item() { # <mutant> <test> <expected>
       elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
         v=$(bitmap_result "$D/run.log" "$want" "$name" "$t")
       elif [ "$t" = readers ]; then
-        v=$(rg_exact_checks "$D/run.log" 72 "$want" "READERS FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 84 "$want" "READERS FAILED ($want failed)" \
               "$H/ux/readers.tsv" "$name")
       elif [ "$t" = panel ]; then
         v=$(rg_exact_checks "$D/run.log" 31 "$want" "PANEL FAILED ($want failed)" \

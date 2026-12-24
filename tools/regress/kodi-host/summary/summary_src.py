@@ -49,7 +49,7 @@ H = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.h')
 S = read('xbmc/utils/PlaybackSummary.h')
 dvinfo = body(C, 'void CWinSystemGbmGLESContext::PublishDVInfo(bool force)')
 summ = body(C, 'void CWinSystemGbmGLESContext::PublishPlaybackSummary(')
-pinfo = body(C, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)')
+pinfo = body(C, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<bool> visible)')
 present = body(C, 'void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)')
 sound = body(C, 'PlayingSound ReadPlayingSound(')
 audio = read('xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp')
@@ -63,8 +63,17 @@ need(len(calls) == 2 and summ and throttle > 0 and call > throttle and
      'the summary is looked at in PublishDVInfo() alone, after its throttle of 500 ms (its definition and one call)')
 need('PublishPlaybackSummary' not in present and 'm_playSummary' not in present,
      'nothing of the summary in the pass of every frame (PresentRender())')
+need(present.count('PublishPlayerInfo(') == 1 and
+     '#ifndef HAVE_DVBRIDGE\n  PublishPlayerInfo();\n#endif' in present and
+     present.count('PublishDVInfo(false);') == 1 and
+     0 < dvinfo.find('if (m_checkRunning.Value() || !PlayerInfoRequested(m_checkRunning, now))') <
+     dvinfo.find('PublishPlayerInfo();') < throttle and
+     0 < dvinfo.find('home->FinishPlayerInfo(*outputEpoch, false);') <
+     dvinfo.find('if (!force)\n    PublishPlayerInfo(false, page);') < call,
+     'regular frames update the readers once, after output and before the summary')
 need(re.search(r'if \(!summary && !publishing\.values && !m_playerInfoShown\)\n\s+return;', pinfo) is not None and
-     re.search(r'if \(!summary && publishing\.values && m_playerInfoShown &&\n\s+now - m_playerInfoTime < '
+     'const auto tick = checking ? outputTime : now;' in pinfo and 'm_playerInfoTime = tick;' in pinfo and
+     re.search(r'if \(!summary && publishing\.values && m_playerInfoShown &&\n\s+tick - m_playerInfoTime < '
                r'std::chrono::milliseconds\(500\)\)\n\s+return;', pinfo) is not None,
      'the player information still returns at once with the page closed and nothing due (its call at every frame)')
 

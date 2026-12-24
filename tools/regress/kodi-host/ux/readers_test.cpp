@@ -107,6 +107,7 @@ struct Windows
       page = true;
   }
 } manager;
+using CGUIWindowManager = Windows;
 struct CApplicationPlayer
 {
   bool playingVideo{true};
@@ -203,12 +204,14 @@ struct Output
 {
   int reads{}, flashes{};
   bool interrupt{};
+  String level;
+  std::chrono::microseconds detailLag{};
   std::unique_ptr<Sensors> m_gpuSensors = std::make_unique<Sensors>();
   info::CPolledFlag m_checkRunning;
   bool m_playerInfoPage{}, m_playerInfoShown{};
   Clock::time_point m_playerInfoTime{}, m_dvPublishTime{};
   playback::CSummary m_playSummary;
-  String m_playStatePublished, m_playIdPublished;
+  String m_playStatePublished, m_playIdPublished, m_readerPicture;
   uint64_t m_outputHomeEpoch{}, m_detailsHomeEpoch{};
   std::map<String, String> m_dvPublished, m_playerInfoPublished;
   std::atomic<unsigned int> m_displayDeclaresGen{1};
@@ -224,12 +227,11 @@ struct Output
   } m_infoFlash{&flashes};
   bool InfoFlashKey(const String&) { return true; }
   void PublishDisplayDeclares();
-  void PublishPlayerInfo(bool summary = false);
+  void PublishPlayerInfo(bool summary = false, std::optional<bool> visible = std::nullopt);
   void Beat(bool force);
   void Tick(int64_t ms, bool force = false)
   {
     inputTime = Clock::time_point{} + std::chrono::milliseconds(ms);
-    PublishPlayerInfo();
     Beat(force);
   }
 };
@@ -584,6 +586,94 @@ int main()
   const auto live = client.getProperty(sample);
   manager.root.reset();
   verify("a retired Home cannot return a sample", !live.empty() && client.getProperty(sample).empty());
+  // The metadata may change at every output update. Let the cost of collecting it
+  // vary between frames so that two independent timers would drift apart.
+  manager.root = std::make_unique<CGUIWindow>();
+  manager.page = manager.other = false;
+  film = {true, 92, "native", "pcm"};
+  Window mobile;
+  mobile.setProperty(scope, "1");
+  Output playbackInfo;
+  playbackInfo.Tick(400000);
+  playbackInfo.Tick(401500);
+  const int beforeScenes = playbackInfo.reads;
+  bool complete = true;
+  bool steady = true;
+  for (int i = 0; i < 6; ++i)
+  {
+    const int sceneTime = 402000 + i * 500;
+    playbackInfo.level = std::to_string(i);
+    playbackInfo.detailLag = i % 2 == 0 ? 300us : 0us;
+    const auto previous = mobile.getProperty(rev);
+    playbackInfo.Tick(sceneTime);
+    const auto current = mobile.getProperty(rev);
+    complete &= !current.empty() && current != previous && mobile.getProperty(sample) == current &&
+                read("hades.dv.l1") == playbackInfo.level && read(state) == "ready";
+    playbackInfo.Tick(sceneTime + 30);
+    steady &= mobile.getProperty(rev) == current && mobile.getProperty(sample) == current;
+  }
+  verify("each scene has matching output and details on its first frame", complete);
+  verify("the next frame needs no repair", steady && playbackInfo.reads == beforeScenes + 6);
+  verify("a reader alone never samples the GPU", playbackInfo.m_gpuSensors->sampling == 0);
+  const int beforeUpdate = playbackInfo.reads;
+  const auto lastScene = mobile.getProperty(rev);
+  playbackInfo.level = "6";
+  playbackInfo.Tick(404600, true);
+  verify("a forced update interrupts the current sample",
+         !lastScene.empty() && mobile.getProperty(rev) == lastScene &&
+             mobile.getProperty(sample) != lastScene && playbackInfo.reads == beforeUpdate);
+  playbackInfo.Tick(405000);
+  verify("details wait for the shifted output clock",
+         mobile.getProperty(rev) == lastScene && playbackInfo.reads == beforeUpdate);
+  playbackInfo.level = "7";
+  playbackInfo.Tick(405100);
+  const auto resumed = mobile.getProperty(rev);
+  verify("the first regular update after an interruption is complete",
+         !resumed.empty() && resumed != lastScene && mobile.getProperty(sample) == resumed &&
+             playbackInfo.reads == beforeUpdate + 1);
+  // A scene can start on exactly the frame that opens or closes the dialog.
+  const int dark = playbackInfo.flashes;
+  manager.page = true;
+  playbackInfo.level = "8";
+  playbackInfo.Tick(405600);
+  verify("opening the dialog observes that frame's scene change",
+         playbackInfo.flashes == dark + 1 && playbackInfo.m_gpuSensors->on);
+  const int bright = playbackInfo.flashes;
+  manager.page = false;
+  playbackInfo.level = "9";
+  playbackInfo.Tick(406100);
+  verify("closing the dialog skips that frame's scene change",
+         playbackInfo.flashes == bright && !playbackInfo.m_gpuSensors->on);
+  mobile.clearProperty(scope);
+  playbackInfo.Tick(406600);
+  verify("the final reader releases all details after scene changes",
+         mobile.getProperty(rev).empty() && mobile.getProperty(sample).empty() &&
+             read(scale).empty() && read(mode) == "92/native");
+  // The reader poll is due, but a forced output update just reset the output timer.
+  playbackInfo.level = "10";
+  playbackInfo.Tick(407000, true);
+  const int beforeJoin = playbackInfo.reads;
+  const int samplesBeforeJoin = playbackInfo.m_gpuSensors->sampling;
+  mobile.setProperty(scope, "1");
+  playbackInfo.level = "11";
+  playbackInfo.Tick(407100);
+  const auto joined = mobile.getProperty(rev);
+  verify("the first reader gets fresh output on the request frame",
+         !joined.empty() && joined == mobile.getProperty(sample) &&
+             read("hades.dv.l1") == "11" && playbackInfo.reads == beforeJoin + 1);
+  Window second;
+  second.setProperty(scope, "1");
+  playbackInfo.level = "12";
+  playbackInfo.Tick(407500);
+  verify("another reader does not advance the shared clock",
+         mobile.getProperty(rev) == joined && read("hades.dv.l1") == "11" &&
+             playbackInfo.reads == beforeJoin + 1);
+  playbackInfo.Tick(407600);
+  verify("both readers see the next scene together",
+         second.getProperty(rev) != joined && second.getProperty(rev) == mobile.getProperty(sample) &&
+             !second.getProperty(rev).empty() && read("hades.dv.l1") == "12" &&
+             playbackInfo.reads == beforeJoin + 2 && samplesBeforeJoin == 1 &&
+             playbackInfo.m_gpuSensors->sampling == samplesBeforeJoin && !playbackInfo.m_gpuSensors->on);
   std::printf("READERS %s (%d failed)\n", failed ? "FAILED" : "PASSED", failed);
   return failed ? 1 : 0;
 }
