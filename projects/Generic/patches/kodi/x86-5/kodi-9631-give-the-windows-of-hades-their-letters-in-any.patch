@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:25:15 +0000
+Subject: [PATCH] [Hades][GUI] Give the windows of Hades their letters in any
+ skin
+
+The windows that Hades shows in every skin (system/hades) name the fonts
+of Estuary: font10, font12, font32. Another skin has fonts of those names
+at sizes of its own, or none and Kodi takes its font13, so texts that fit
+in Estuary are cut there, or lie one over another.
+
+Those windows can now name five fonts of their own. A skin that defines
+them, as Estuary and the Hades skin do, shows its own. For any other,
+they are made of the letter of its font13, at the size that the windows
+are drawn for, the first time one of them is asked for.
+---
+ xbmc/guilib/GUIFontManager.cpp | 45 +++++++++++++++++++++++++++++++++-
+ xbmc/guilib/GUIFontManager.h   |  8 ++++++
+ 2 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/guilib/GUIFontManager.cpp b/xbmc/guilib/GUIFontManager.cpp
+index 73ef4db891d4d5746e2775913132f511b115c34d..ace69ff86611c135f36e6b230f536181601f7258 100644
+--- a/xbmc/guilib/GUIFontManager.cpp
++++ b/xbmc/guilib/GUIFontManager.cpp
+@@ -46,7 +46,9 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <set>
++#include <string_view>
+ 
+ using namespace XFILE;
+ using namespace ADDON;
+@@ -75,6 +77,18 @@ bool LoadXMLData(const std::string& filepath, CXBMCTinyXML& xmlDoc)
+   }
+   return true;
+ }
++//! Hades: the fonts of its windows, as Estuary defines them (addons/skin.estuary/xml/Font.xml)
++struct HadesFont
++{
++  std::string_view name;
++  int size;
++  int style;
++};
++constexpr std::array<HadesFont, 5> HADES_FONTS{{{"HadesPanel", 23, FONT_STYLE_NORMAL},
++                                                {"HadesPanelValue", 25, FONT_STYLE_NORMAL},
++                                                {"HadesPanelHead", 23, FONT_STYLE_BOLD},
++                                                {"HadesPanelSmall", 18, FONT_STYLE_BOLD},
++                                                {"HadesHeading", 33, FONT_STYLE_BOLD}}};
+ } // unnamed namespace
+ 
+ 
+@@ -378,13 +392,42 @@ CGUIFont* GUIFontManager::GetFont(const std::string& strFontName, bool fallback
+       return pFont;
+   }
+ 
++  if (!fallback || strFontName.empty())
++    return nullptr;
++
++  if (CGUIFont* const font = LoadHadesFont(strFontName))
++    return font;
++
+   // fall back to "font13" if we have none
+-  if (fallback && !strFontName.empty() && !StringUtils::EqualsNoCase(strFontName, "font13"))
++  if (!StringUtils::EqualsNoCase(strFontName, "font13"))
+     return GetFont("font13");
+ 
+   return nullptr;
+ }
+ 
++CGUIFont* GUIFontManager::LoadHadesFont(const std::string& fontName)
++{
++  const auto wanted =
++      std::ranges::find_if(HADES_FONTS, [&fontName](const HadesFont& font)
++                           { return StringUtils::EqualsNoCase(fontName, std::string(font.name)); });
++  if (wanted == HADES_FONTS.end())
++    return nullptr;
++
++  for (size_t i = 0; i < m_vecFonts.size(); ++i)
++  {
++    if (!StringUtils::EqualsNoCase(m_vecFonts[i]->GetFontName(), "font13"))
++      continue;
++
++    // (a copy: LoadTTF() adds to the list)
++    const OrigFontInfo letter = m_vecFontInfo[i];
++    RESOLUTION_INFO drawnFor;
++    ADDON::CSkinInfo::TranslateResolution("1080i", drawnFor);
++    return LoadTTF(fontName, letter.fileName, 0, 0, wanted->size, wanted->style, false, 1.0f,
++                   letter.aspect, &drawnFor, letter.preserveAspect, letter.weight);
++  }
++  return nullptr;
++}
++
+ CGUIFont* GUIFontManager::GetDefaultFont(bool border)
+ {
+   // first find "font13" or "__defaultborder__"
+diff --git a/xbmc/guilib/GUIFontManager.h b/xbmc/guilib/GUIFontManager.h
+index cabee5702adcb24d40b4834869ea9ea1b63d5d28..0024e348e75ed01c78a0f067ef9f5f9efb0ee613 100644
+--- a/xbmc/guilib/GUIFontManager.h
++++ b/xbmc/guilib/GUIFontManager.h
+@@ -145,6 +145,14 @@ protected:
+   bool m_canReload{true};
+ 
+ private:
++  /*!
++   * \brief Hades: a font of the windows of Hades (system/hades), for a skin that does not define it
++   *
++   * It is made of the letter of the skin's font13, at the size those windows are drawn for, the
++   * first time that it is asked for: a skin that never shows them loads nothing.
++   * \return nullptr if it is no such font, or if the skin has no font13
++   */
++  CGUIFont* LoadHadesFont(const std::string& fontName);
+   void LoadUserFonts();
+   //! \param resolveIncludes run the active skin's include resolver over the file; never
+   //! for an add-on's Font.xml, whose includes would mutate the skin's global state
