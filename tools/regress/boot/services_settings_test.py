@@ -21,6 +21,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import types
 
 ADDON = sys.argv[1]
@@ -485,6 +486,43 @@ try:
     now = phone({}, ignore='services.esallinterfaces')
     check(not now['services.webserver'] and not now['services.esenabled'] and now['services.webserverauthentication'] and
           ('ok', 's32987', 's32994') in Dialog.shown, f'phone: a setting left off by Kodi: undone ({now})')
+
+    # ---- 9930: the page of Hades for a phone, where Kodi has it, goes before the apps
+    browser = s.struct['phone']['settings'].get('phone_browser', {})
+    check(browser.get('order') == 1 and s.struct['phone']['settings']['phone_remote']['order'] == 2 and
+          browser.get('action') == 'do_phone_browser', 'phone: the page of Hades goes first')
+    s.load_values()
+    check(browser.get('hidden') == 'true', 'phone: a Kodi without the page: it is not offered')
+    phone({})
+    check(not [d for d in Dialog.shown if d[0] == 'yesno' and d[2] == 's31942'], 'phone: a Kodi without the page: nor asked about')
+    KODI['services.hadesweb'] = False
+    s.load_values()
+    check('hidden' not in browser, 'phone: a Kodi with the page: it is offered')
+    BUILTIN = []
+    xbmc.executebuiltin = lambda text: BUILTIN.append((text, oe.winOeMain))
+    oe.xbmcm.waitForAbort = lambda t: time.sleep(t) or False
+    window = oe.winOeMain
+    window.close = lambda: BUILTIN.append(('closed', window))
+    now = phone({})
+    check(Dialog.shown == [('yesno', 's32987', 's31942', xbmcgui.DLG_YESNO_YES_BTN)] and not any(now.values()) and
+          KODI['services.webserverpassword'] == '' and KODI['services.hadesweb'] is False,
+          f'phone: the page chosen: asked once, nothing turned on ({Dialog.shown}, {now})')
+    time.sleep(0.3)
+    check(BUILTIN == [('closed', window)], f'phone: Kodi is not sent there while the window of the add-on is open ({BUILTIN})')
+    oe.winOeMain = None
+    time.sleep(0.3)
+    check(BUILTIN[1:] == [('ActivateWindow(servicesettings,services.hadesweb)', None)], f'phone: the page chosen: its settings ({BUILTIN})')
+    oe.winOeMain = window
+    for k in PHONE:
+        KODI[k] = False
+    KODI.update({'services.webserverpassword': '', 'refuse_only': None, 'ignore_only': None})
+    Dialog.shown.clear(); Dialog.script = [False, True]
+    s.do_phone_remote()
+    check(all(KODI[k] is True for k in PHONE) and len(BUILTIN) == 2, 'phone: the app chosen: all as before')
+    Dialog.shown.clear(); Dialog.script = []
+    s.do_phone_remote()
+    check([d[0] for d in Dialog.shown] == ['textviewer'], 'phone: the app is on: its details, with no question')
+    KODI.pop('services.hadesweb')
 
     # ---- 9891: without a password, the media shares only, or every share as chosen
     ga = st['samba']['settings'].get('samba_guest_all', {})

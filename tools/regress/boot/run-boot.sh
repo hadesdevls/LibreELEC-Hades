@@ -85,8 +85,9 @@
 #   servicessettings Services of the LibreELEC settings add-on: Samba's How to connect and the question before sharing
 #                without a password, the button of the SSH password, Network access and its page of the wizard, the
 #                media shares only or every share without a password, the control from a phone app, the encryption of
-#                the shares (LibreELEC-settings-9095, 9096, 9545, 9880, 9882, 9891 and 9912, with stand-ins for Kodi:
-#                services_settings_test.py); the same with each of them reversed must fail, and so must each of its 17
+#                the shares, and the page of Hades for a phone (LibreELEC-settings-9095, 9096, 9545, 9880, 9882, 9891,
+#                9912 and 9930, with stand-ins for Kodi:
+#                services_settings_test.py); the same with each of them reversed must fail, and so must each of its 20
 #                mutations of the add-on. ConnMan and Bluetooth notifications are also checked with fake Kodi
 #                controls, with their fixes applied and reversed.
 #   flash        how the init finds and mounts the boot partition and the storage (hades_find_disks and mount_flash of
@@ -875,7 +876,7 @@ stage_servicessettings() {
   rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/src
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item services-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for n in 9912 9891 9882 9880 9545 9096 9095; do
+  for n in 9930 9912 9891 9882 9880 9545 9096 9095; do
     addon_without $S/src $n $S/without || { rg_item services-settings.without-$n FAILED "it does not reverse"; continue; }
     L=$RG_W/logs/services-settings.without-$n.log
     rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/without
@@ -910,6 +911,9 @@ M14|modules/services.py|/            options\['SAMBA_ENCRYPT'\] = /d
 M15|modules/services.py|s/ and self.samba_encrypt_chosen() != 'off':/ and False:/
 M16|modules/services.py|s/on and self.samba_encrypt_chosen() != 'required'/on/
 M17|modules/services.py|s/        return option if option in ('desired', 'required') else 'off'/        return option/
+M18|modules/services.py|s/            if getattr(oe, 'winOeMain', None) is None:/            if True:/
+M19|modules/services.py|s/                    self.do_phone_browser()$/                    pass/
+M20|modules/services.py|s/                if self.has_phone_browser() and xbmcDialog.yesno/                if xbmcDialog.yesno/
 MUT
   rg_rm $S/without $S/mut
 }
