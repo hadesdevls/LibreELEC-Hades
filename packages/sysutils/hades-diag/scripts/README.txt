@@ -125,8 +125,8 @@ WHAT IS WRITTEN HERE
       colour. The last report is also in the file results.txt of 1-minute and 4-minutes.
 
   installer
-      In a start of the boot entry "Installer" of this drive: what the system said, from its first line
-      (journal.txt), and the log of the installer (install.txt). Written every two seconds as it goes, so
+      In a start of the boot entry "Install on a disk" of this drive: what the system said, from its first
+      line (journal.txt), and the log of the installer (install.txt). Written every two seconds as it goes, so
       it is there also when the PC hangs or has to be turned off by force: what a start of the installer
       that shows nothing, or stops, had to tell. 8 MB of the journal and the last 1 MB of the installer's
       log at most. Its start.txt says that it was a start of the installer. The system that the installer
