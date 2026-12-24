@@ -1098,13 +1098,13 @@ PY
     ahead_item fault-late "a packet refused, then a wait before it that fails, known late" "$(ahead_fault "$T/late" f-late end:20,sync:19 flagged "($REFUSED|$LOST)" 20000)"
   else item ahead-fault-late FAILED "not built"; fi
 
-  # mutants: <name> <what must be found wrong (ERE)> <how: fault arguments as above, or "clean <input> <threads>"> <edits>
+  # mutants: <name> <what must be found wrong (ERE)> <how: fault arguments as above, or "clean <input> <threads> [<us of a decode> <us of a copy>]"> <edits>
   ahead_mutant() {
     local D=$T/mut-$1 want=$2 how=$3 out= x; x=$1; shift 3
     ahead_variant "$D" "$@" || { item "ahead-mutant-$x" FAILED "not built: $(tail -1 "$D/edit.log")"; return; }
     if [ "${how%% *}" = clean ]; then
       set -- $how
-      if ahead_run "$D" $2 $3 12000 6000 - "$T/m-$x"; then
+      if ahead_run "$D" $2 $3 ${4:-12000} ${5:-6000} - "$T/m-$x"; then
         cmp -s "$TI/$2.ref" "$T/m-$x.txt" || out="other pictures"
         set -- $(ahead_of "$T/m-$x"); out="$out ahead $1 copies $2"
       else out="ended with an error: $(grep '^fake-va' "$T/m-$x.err" | head -1)"; fi
@@ -1117,7 +1117,8 @@ PY
   }
   ahead_mutant waits-in-setup ' ahead 1 ' 'clean A.bit 8' baselayer.c '>= HEVC_BASE_LAYER_AHEAD &&' '>= 0 &&'
   ahead_mutant no-limit ' ahead 1[0-9] ' 'clean A.bit 16' baselayer.c '>= HEVC_BASE_LAYER_AHEAD &&' '>= 1000 &&'
-  ahead_mutant two-copies ' copies [2-9]' 'clean A.bit 8' baselayer.c '    ff_mutex_lock(&bl->transfer);
+  # (a copy longer than a picture takes: those of two threads meet whatever else the PC does)
+  ahead_mutant two-copies ' copies [2-9]' 'clean A.bit 8 3000 20000' baselayer.c '    ff_mutex_lock(&bl->transfer);
     ret = av_hwframe_map' '    ret = av_hwframe_map' baselayer.c '    ff_mutex_unlock(&bl->transfer);
     if (ret >= 0 && f->format' '    if (ret >= 0 && f->format'
   ahead_mutant made-again-meanwhile 'destroyed while a picture' 'clean sizes.bit 8' hevcdec.c '                    ff_hevc_base_layer_device_lock(s, 1);' '                    (void)s;' \
