@@ -8740,6 +8740,8 @@ MUTANTS = [
     m('scopes-one-hangs', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp',
       [('DrawShape(made->display, ShapeOf(out, c.output, s.scale, w), !in, 1.0,',
         'DrawShape(made->display, ShapeOf(out, c.output, s.scale, w), false, 1.0,')], {'scopes_src': 1}),
+    m('scopes-all-untold', 'xbmc/dialogs/GUIDialogHadesScopes.cpp',
+      [('(!measured || s.late);', '!measured;')], {'scopes_src': 1}),
     m('scopes-heading-alone', 'xbmc/dialogs/GUIDialogHadesScopes.cpp',
       [('(hasFilm && filmPeak >= 0.0) || (hasScreen && screenPeak >= 0.0) ? "yes" : ""', '"yes"')], {'scopes_src': 1}),
     m('scopes-src-input-bars', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp',
