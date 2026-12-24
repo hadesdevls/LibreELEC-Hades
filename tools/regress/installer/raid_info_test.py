@@ -14,7 +14,10 @@ import random
 import re
 import shutil
 import struct
+import subprocess
 import sys
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 sys.dont_write_bytecode = True
 PROGRAM, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
@@ -106,12 +109,14 @@ def run(m, args, folder):
     return rc, '\n'.join(said), opens, reads
 
 
-def everything(path, quiet=False):
-    bad = []
+class Found(Exception):
+    """A check that failed, in a mutation: the first one is enough."""
 
+
+def everything(path, quiet=False):
     def ok(good, what):
-        if not good:
-            bad.append(what)
+        if not good and quiet:
+            raise Found(what)
         if not quiet:
             say(bool(good), what)
 
@@ -176,11 +181,8 @@ def everything(path, quiet=False):
     lines, unseen = m.show_pc(sys_root)
     ok(unseen and len(lines) == 3 and '1022:43bd  class 010401  no driver' in lines[1] and '1022:7905  class 010400  driver ahci' in lines[2],
        'the controller without a driver is said, and one that is not RAID is not')
-    return bad
 
 
-everything(PROGRAM)
-SOURCE = open(PROGRAM, encoding='utf-8').read()
 MUTATIONS = (
     ('texts are not covered', "'..' if hidden[at + k] and at + k >= 8 else", "'..' if False else"),
     ('texts of Windows are not covered', 'for step in (1, 2):', 'for step in (1,):'),
@@ -190,18 +192,49 @@ MUTATIONS = (
     ('anybody can read the text', '0o600', '0o644'),
     ('a text that is there is replaced', 'os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW', 'os.O_CREAT | os.O_TRUNC'),
 )
-for i, (what, a, b) in enumerate(MUTATIONS, 1):
-    if SOURCE.count(a) != 1:
-        say(False, f'mutation R{i} does not apply ({SOURCE.count(a)} times): {what}')
-        continue
-    p = WORK + f'-mutation-R{i}.py'
-    open(p, 'w', encoding='utf-8').write(SOURCE.replace(a, b))
+
+
+def mutant(path):
+    """One mutation, in a process of its own: the first check that fails, or GOOD."""
     try:
-        bad = everything(p, quiet=True)
-    except Exception as e:  # noqa: BLE001 (a program that does not even run is caught too)
-        bad = [f'{type(e).__name__}: {e}']
-    os.remove(p)
-    say(bool(bad), f'mutation R{i} ' + (f'caught: {what} -> {bad[0][:90]}' if bad else f'NOT CAUGHT: {what}'))
-shutil.rmtree(WORK, ignore_errors=True)
-print('ALL PASSED' if not failed else f'{failed} FAILED')
-sys.exit(1 if failed else 0)
+        everything(path, quiet=True)
+    except Found as e:
+        return 'BAD ' + str(e)
+    except Exception as e:  # noqa: BLE001
+        # a program that stops where it should not is caught too; a fault of this test is not
+        if not any(f.filename == path for f in traceback.extract_tb(e.__traceback__)):
+            raise
+        return f'BAD {type(e).__name__}: {e}'
+    return 'GOOD'
+
+
+def main():
+    everything(PROGRAM)
+    source = open(PROGRAM, encoding='utf-8').read()
+    jobs = []
+    for i, (what, a, b) in enumerate(MUTATIONS, 1):
+        if source.count(a) != 1:
+            say(False, f'mutation R{i} does not apply ({source.count(a)} times): {what}')
+            continue
+        p = WORK + f'-mutation-R{i}.py'
+        with open(p, 'w', encoding='utf-8') as f:
+            f.write(source.replace(a, b))
+        jobs.append((i, what, p))
+    with ThreadPoolExecutor(int(os.environ.get('REGRESS_JOBS', '4'))) as pool:
+        runs = list(pool.map(lambda j: subprocess.run([sys.executable, '-IB', os.path.abspath(__file__), j[2], j[2] + '.work', 'mutant'],
+                                                      capture_output=True, text=True), jobs))
+    for (i, what, p), r in zip(jobs, runs):
+        os.remove(p)
+        shutil.rmtree(p + '.work', ignore_errors=True)
+        out = r.stdout.strip().split('\n')[-1]
+        bad = r.returncode == 0 and out.startswith('BAD ')
+        say(bad, f'mutation R{i} ' + (f'caught: {what} -> {out[4:94]}' if bad else f'NOT CAUGHT: {what} ({out[:80]}{r.stderr.strip()[-200:]})'))
+    shutil.rmtree(WORK, ignore_errors=True)
+    print('ALL PASSED' if not failed else f'{failed} FAILED')
+    sys.exit(1 if failed else 0)
+
+
+if sys.argv[3:] == ['mutant']:
+    print(mutant(PROGRAM))
+else:
+    main()
