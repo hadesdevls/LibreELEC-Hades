@@ -31,21 +31,24 @@ Installing
          program does not carry a paid signature.
        - "Do you want to allow this app to make changes to your device?": Yes. It is needed to write to
          the drive.
-     The installer is in English, or in Spanish when Windows is in Spanish. The link at the bottom left
-     of the dark side bar ("Español" / "English") changes it. It also follows Windows, light or dark.
+     The installer speaks 15 languages. It opens in the one of Windows where it is one of them, and in
+     English otherwise; the name of the language, at the bottom left, changes it. It also follows Windows,
+     light or dark.
   2. Choose where you want it:
-       - On a USB drive (recommended). The whole drive is erased. No disk of the PC is touched, and from
+       - "USB" (recommended). The whole drive is erased. No disk of the PC is touched, and from
          there Hades does not even see the disks of the PC.
-       - On a secondary internal disk (never the Windows one). The program explains the two ways: making
-         room without erasing anything, or using the whole disk. Installed there, Hades does not see the
-         other NVMe and SATA disks of the PC either, and it does not open the partitions that it shares
-         its disk with. The entry "Run (internal disks read-only)" of its start menu shows them all,
-         without being able to change them. A switch in the settings (LibreELEC, System, Internal
-         disks) makes that entry the one that starts by itself: it is off until you turn it on, it
-         explains what it means first, and updating with this installer turns it off again.
+       - "Internal disk": a secondary one, never that of Windows. There are two ways: making room without
+         erasing anything, or using the whole disk ("What this means" explains them). Installed there,
+         Hades does not see the other NVMe and SATA disks of the PC either, and it does not open the
+         partitions that it shares its disk with. The entry "Run (internal disks read-only)" of its start
+         menu shows them all, without being able to change them. A switch in the settings (LibreELEC,
+         System, Internal disks) makes that entry the one that starts by itself: it is off until you turn
+         it on, it explains what it means first, and updating with this installer turns it off again.
   3. The program asks you to type a word before it touches anything, writes, and reads back what it wrote
-     to check it. Each drive in the list shows its model, size and serial number, to be sure it is the
-     right one. At the end, the window tells you how to start Hades and what each entry of its menu does.
+     to check it. Each drive in the list shows its model, size and serial number, and the question shows
+     what that drive holds now and what it will hold, to be sure it is the right one. At the end, the
+     window tells you how to start Hades and how fast the drive is; "Good to know" says what each entry
+     of its menu does.
   Films on a USB disk or stick: plug it in. Hades opens USB drives by itself, however it was installed.
 
 Starting Hades
@@ -62,10 +65,9 @@ Starting Hades
   Windows, whatever comes first in the PC).
 
 Starting Hades from Windows, without the key
-  In the installer, the button "Restart into LibreELEC Hades" restarts the PC into Hades once: the next
-  time the PC starts, Windows starts as always. It is next to a drive or disk that already has Hades (when
-  you choose it), on the last screen after installing or updating, and, as a link, in the dark side bar
-  (above the language). It asks first. Next to it, the box "Also put a shortcut for this on the desktop"
+  In the installer, "Restart into Hades" restarts the PC into Hades once: the next time the PC starts,
+  Windows starts as always. It is in the bar at the left, above the language, and on the last page after
+  installing or updating. It asks first. There, the box "Also put a shortcut for this on the desktop"
   (off unless you tick it) puts there, when the PC restarts, a shortcut that does the same (Windows asks
   for permission every time); ticking it makes nothing by itself. It only works when the PC lists the
   drive with Hades in its boot menu: most PCs list a USB drive that was plugged in when they started; if
@@ -79,8 +81,8 @@ Starting Hades from Windows, without the key
 Updating to a new version
   1. Put the new image (.img.gz and its .sha256, with SHA256SUMS and SHA256SUMS.sig of its release) in
      this folder, or pick it with "Choose another...", or get it with "Download...".
-  2. Open the installer and choose the drive or the disk that already has Hades (it says so under its
-     name: "has LibreELEC Hades"). The green button "Update LibreELEC Hades" appears.
+  2. Open the installer and choose the drive or the disk that already has Hades (it has the mark
+     "Hades"). The button "Update" appears.
   3. Updating replaces only the system. Your settings, your add-ons and whatever you have saved stay as
      they were. "Install from scratch", on the other hand, erases everything.
   If a program has the Hades partition of that drive open (Windows calls it LIBREELEC), nothing is
@@ -94,15 +96,29 @@ Updating to a new version
   starts. The drive that is updated gets a new identifier of its own; unplug the other one before you
   restart.
 
+The tools
+  "Tools", in the bar at the left. None of them changes anything until you say so.
+  - "What you will have on this PC": which graphics card each display is on, and what Hades gives there:
+    Dolby Vision, HDR10+, HDR10 and HLG, the resolutions and rates, and the sound that the display says it
+    takes. It reads that from Windows, shows it, and keeps nothing.
+  - "Check and repair", for a drive that has Hades: whether its partitions, all that starts it and the
+    system are whole, how its storage is, the space and the speed. The drive is only read. It compares the
+    system with the checksums that Hades keeps on the drive and, when the image of the same version is
+    chosen in "Install", with those of the image. To repair is to update it with that image: the same
+    questions, and your settings and add-ons stay as they are.
+  - "Save the diagnostics here": see below.
+  - "Remove LibreELEC Hades...": see "Removing it".
+
 If something does not work: diagnostics
   Hades can keep what is needed to find out why: which graphics cards and displays the PC has, the logs
   of the system and of Hades with passwords, keys, network addresses and the names of your files and
   folders replaced by markers, and what is sent to the TV during Dolby Vision. It is off unless you turn
   it on, and it sends nothing anywhere: it all stays on the drive, in a folder named hades-diag.
-  1. Turn it on: tick "Save diagnostics there" in the installer, when you install or when you update. On
-     a USB drive it can also be done by hand: Windows shows a part of the drive as LIBREELEC, and there
-     the file DIAG-OFF.TXT is the switch. Change OFF to ON in its name, so that it is DIAG-ON.TXT. (If
-     Windows shows it as DIAG-OFF, without the ending, name it DIAG-ON: the ending stays as it is.)
+  1. Turn it on: "Save diagnostics", in "More options" of the installer, when you install or when you
+     update. On a USB drive it can also be done by hand: Windows shows a part of the drive as LIBREELEC,
+     and there the file DIAG-OFF.TXT is the switch. Change OFF to ON in its name, so that it is
+     DIAG-ON.TXT. (If Windows shows it as DIAG-OFF, without the ending, name it DIAG-ON: the ending stays
+     as it is.)
   2. Start Hades, do what does not work, wait five minutes, and turn the PC off from its menu. If what
      fails is the entry Installer of the boot menu, start that entry with the diagnostics on: it keeps
      its log too, as it goes. If the PC stops while it starts, turn it off, start it once more and wait
@@ -110,14 +126,16 @@ If something does not work: diagnostics
      ended. While the diagnostics are on, the boot menu also has the system write down each driver as
      it starts it, so that this tells which one it was waiting for (with the box of the installer, from
      the very first start; turned on by hand, from the start after the first one).
-  3. Back in Windows, a USB drive has the folder hades-diag on LIBREELEC. With Hades on an internal disk,
-     Windows does not show that part. Get the folder onto a USB stick (one that Windows reads: FAT32,
-     exFAT or NTFS) in one of two ways:
+  3. Back in Windows, open the installer, "Tools", choose the drive, and "Save the diagnostics here": it
+     copies the folder hades-diag into a folder of this PC that you choose, also from an internal disk,
+     whose part Windows does not show, and says first what is personal in it. (A USB drive also has that
+     folder on LIBREELEC.) Without this program, Hades itself puts it on a USB stick (one that Windows
+     reads: FAT32, exFAT or NTFS) in one of two ways:
        - in Hades: LibreELEC settings, System, "Copy the diagnostics to a USB drive", and choose the stick;
        - with nothing on the screen (when the TV stays dark): make a folder named hades-diag at the top of
          the stick in Windows, plug the stick into the PC while Hades is running, wait a minute, and pull
          it out. Hades copies its folder into that one, in a folder named after the date and time.
-     Either way the copy is checked file by file, and nothing is overwritten on the stick.
+     In all three the copy is checked file by file, and nothing that is there already is overwritten.
   Each start of the PC has its own folder in there (start-1, start-2, and so on; the last eight are
   kept), so one drive can be taken to several PCs. A note in that folder (README.txt) says what each part
   is and what of it is personal. Read it before you give the folder to anyone.
@@ -141,7 +159,7 @@ If the TV stays dark (a laptop, or a PC with two graphics cards)
 
 Secure Boot (optional)
   Without this option Hades needs Secure Boot turned off in the BIOS. If your PC keeps Secure Boot on,
-  as many Windows 11 PCs do, tick "Start with Secure Boot" in the installer. The box is off unless you
+  as many Windows 11 PCs do, turn on "Start with Secure Boot" in "More options". The box is off unless you
   tick it, and with it off nothing changes. What it does:
   - The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere
     else: not in Windows, not in a file of yours. GRUB and the kernel of Hades are signed with it, and
@@ -176,18 +194,17 @@ Secure Boot (optional)
     secret that only the Hades storage of that drive holds.
 
 Removing it
-  - From a USB drive: open the installer, choose "On a USB drive", the drive, and "Remove LibreELEC Hades
-    from this drive". It is left as a normal USB drive, empty, in exFAT (Windows, Mac and most TVs read
-    it). If Windows says that a part of the drive has to be formatted when you plug it in, that is the part
-    of Hades, which Windows cannot read: do not format it if you want to keep Hades.
-  - From an internal disk: open the installer, choose "internal disk", the disk, and "Remove LibreELEC
-    Hades". If it shared the disk with your files, the partition gets its space back and your files are
-    not touched.
+  Open the installer, "Tools", choose the drive or the disk, and "Remove LibreELEC Hades...".
+  - A USB drive is left as a normal USB drive, empty, in exFAT (Windows, Mac and most TVs read it). If
+    Windows says that a part of the drive has to be formatted when you plug it in, that is the part of
+    Hades, which Windows cannot read: do not format it if you want to keep Hades.
+  - On an internal disk: if it shared the disk with your files, the partition gets its space back and your
+    files are not touched.
 
 What the installer never does
   - It does not offer the disk that Windows starts from.
   - It does not erase the disk where this program, the image or your user files are: on that disk it can
-    make room ("Make room without erasing anything") and later update or remove Hades, but never "Use the
+    make room ("Make room on the disk") and later update or remove Hades, but never "Use the
     whole disk".
   - It does not touch the boot of Windows or its boot partition.
   - It does not change the keys of Secure Boot or the boot entries of the PC (only, with the Secure Boot box
@@ -195,6 +212,8 @@ What the installer never does
     list with which Hades recognizes its drive, from which removing Hades takes the drive off again).
   - It sends nothing anywhere. It uses the network only when you click "Download...", and then only to
     fetch from GitHub the signed list of the releases and the image that you choose.
+  - It does not read your passwords, your documents or your browser, and it leaves nothing running or
+    installed.
   What it does is written to LibreELEC-Hades-Installer.log, next to the program. That file names the
   disks of your PC: delete it before you pass this folder on to someone else.
 
@@ -205,6 +224,8 @@ The tests of the installer
 Licences
   This installer is free software under the GNU General Public License, version 2 or (at your option)
   any later version: COPYING.txt, next to it, is the text of that licence. It comes with no warranty.
+  The typeface of its window is Jost, by the Jost Project Authors, under the SIL Open Font License 1.1
+  (https://openfontlicense.org).
   LibreELEC Hades is LibreELEC (https://libreelec.tv) with changes, under the GPL-2.0 licence. Its media
   centre is Kodi (https://kodi.tv), modified: that is why it shows itself as LibreELEC Hades and not as
   Kodi, which is a registered trademark of the XBMC Foundation. It includes other free software as well,

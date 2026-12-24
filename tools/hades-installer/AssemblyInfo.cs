@@ -12,5 +12,5 @@ using System.Reflection;
 [assembly: AssemblyCompany("LibreELEC Hades")]
 [assembly: AssemblyProduct("LibreELEC Hades Installer")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Hades. GPL-2.0-or-later")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
