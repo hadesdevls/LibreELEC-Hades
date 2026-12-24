@@ -1,0 +1,396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:37:24 +0000
+Subject: [PATCH] [Hades][Video] Draw half of the picture without the
+ calibration
+
+To compare: the left half of the picture goes without the calibration
+and the right half with it, on every way of drawing it. It ends by
+itself if it is not asked for again, and native Dolby Vision is left as
+it is. While nobody compares, the bridge keeps the shaders it had.
+---
+ system/shaders/GLES/2.0/gles_lut3d.frag       |  9 ++++----
+ tools/dvbridge/dvbridge_lut.c                 | 18 +++++++++++++++-
+ tools/dvbridge/dvbridge_lut.h                 |  4 +++-
+ tools/dvbridge/dvbridge_render.c              | 13 +++++++++++-
+ tools/dvbridge/dvbridge_render.h              |  2 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           | 15 +++++++++++--
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  5 +++--
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  3 ++-
+ .../VideoRenderers/VideoShaders/Lut3dGLES.cpp |  2 +-
+ .../VideoRenderers/VideoShaders/Lut3dGLES.h   |  4 ++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 21 +++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  5 +++++
+ 12 files changed, 84 insertions(+), 17 deletions(-)
+
+diff --git a/system/shaders/GLES/2.0/gles_lut3d.frag b/system/shaders/GLES/2.0/gles_lut3d.frag
+index 3edebfa86f1fb3c827bc971ecc16c5a4f85163c2..dd451af45811768f359613f19ee533dfbd62e4d3 100644
+--- a/system/shaders/GLES/2.0/gles_lut3d.frag
++++ b/system/shaders/GLES/2.0/gles_lut3d.frag
+@@ -21,9 +21,10 @@ uniform highp vec2 m_lut3dIn;
+ uniform highp vec4 m_lut3dShaper;
+ // the output range of the LUT back to full: scale, offset
+ uniform highp vec2 m_lut3dOut;
+-// the range of the picture's signal (full: 1, 0; limited: utils/LimitedRange.h), and whether the LUT is applied
+-// (0: a picture drawn elsewhere than into the window)
+-uniform highp vec3 m_lut3dSignal;
++// the range of the picture's signal (full: 1, 0; limited: utils/LimitedRange.h), whether the LUT is applied
++// (0: a picture drawn elsewhere than into the window), and, to compare, the column of the window left of which it is
++// not (0: it is on all of the picture)
++uniform highp vec4 m_lut3dSignal;
+ 
+ // the value of the LUT at grid point i (integers)
+ highp vec3 KodiLut3dAt(highp vec3 i)
+@@ -37,7 +38,7 @@ highp vec3 KodiLut3dAt(highp vec3 i)
+ 
+ highp vec3 KodiLut3d(highp vec3 signal)
+ {
+-  if (m_lut3dSignal.z < 0.5)
++  if (m_lut3dSignal.z < 0.5 || gl_FragCoord.x < m_lut3dSignal.w)
+     return signal;
+   // the signal in full range within [0, 1], to the input range of the LUT; an output of limited range carries what is
+   // below its black and above its white (to 0 and 1023 of 1023), which goes on beside the LUT, as far from its black and
+diff --git a/tools/dvbridge/dvbridge_lut.c b/tools/dvbridge/dvbridge_lut.c
+index b8795047aaa8bc9869248879e482866404269343..15b03b549cce8aca71ae4a73320901f688c27eef 100644
+--- a/tools/dvbridge/dvbridge_lut.c
++++ b/tools/dvbridge/dvbridge_lut.c
+@@ -1113,6 +1113,13 @@ bool dvbridge_lut_shader(pl_gpu gpu, pl_shader sh, const struct dvbridge_lut *lu
+      * libplacebo's table takes. Nothing where the range is full and the grid uniform: the LUT alone. */
+     char body[640];
+     int at = 0;
++    /* Hades: the picture before the LUT, for the part of it that is drawn without it (split) */
++    const bool split = state->split > 0.0f;
++    if (split && !pl_shader_custom(sh, &(struct pl_custom_shader){
++                                           .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
++                                           .header = "vec4 dvbridge_no_lut;\n", .body = "dvbridge_no_lut = color;\n",
++                                           .description = "3D LUT: the picture without it"}))
++        return false;
+     if (!full(lut->in))
+         at += snprintf(body + at, sizeof(body) - (size_t)at,
+                        "color.rgb = (vec3(%.9g) + vec3(%.9g) * color.rgb) * vec3(%.9g);\n", (double)lut->in.lo,
+@@ -1144,7 +1151,16 @@ bool dvbridge_lut_shader(pl_gpu gpu, pl_shader sh, const struct dvbridge_lut *lu
+                  "1.0);\n", (double)lut->out.lo, 1.0 / (double)(lut->out.hi - lut->out.lo));
+     else
+         snprintf(body, sizeof(body), "color.rgb = clamp(color.rgb, 0.0, 1.0);\n");
++    if (!pl_shader_custom(sh, &(struct pl_custom_shader){
++                                  .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
++                                  .body = body, .description = "3D LUT: its output"}))
++        return false;
++    if (!split)
++        return true;
++    struct pl_shader_var column = {.var = pl_var_float("dvbridge_lut_split"), .data = &state->split, .dynamic = true};
+     return pl_shader_custom(sh, &(struct pl_custom_shader){
+                                     .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+-                                    .body = body, .description = "3D LUT: its output"});
++                                    .body = "if(gl_FragCoord.x < dvbridge_lut_split) color = dvbridge_no_lut;\n",
++                                    .variables = &column, .num_variables = 1,
++                                    .description = "3D LUT: only on one side of the picture"});
+ }
+diff --git a/tools/dvbridge/dvbridge_lut.h b/tools/dvbridge/dvbridge_lut.h
+index f6f5badfa2e322660b4103f32987471c27eff8e1..316e767be438bca53fa1d437b428c0c0c33a81b1 100644
+--- a/tools/dvbridge/dvbridge_lut.h
++++ b/tools/dvbridge/dvbridge_lut.h
+@@ -128,12 +128,14 @@ struct dvbridge_lut {
+ /*
+  * Hades: what the bridge keeps on the GPU for a LUT, the caller's (one for each renderer): the object of its 3D table
+  * (libplacebo's), and the texture of its 1D LUT with the signature of the LUT it holds. All zero: none yet;
+- * dvbridge_lut_state_destroy() lets them go.
++ * dvbridge_lut_state_destroy() lets them go. split: to compare, the pixels of the target left of this column (as
++ * gl_FragCoord.x has it) are drawn without the LUT; 0 (the default): none, and the shader is the one without it.
+  */
+ struct dvbridge_lut_state {
+     pl_shader_obj table;
+     pl_tex curve;
+     uint64_t curve_signature;
++    float split;
+ };
+ void dvbridge_lut_state_destroy(pl_gpu gpu, struct dvbridge_lut_state *state);
+ 
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 88a3c0ce8ded1a9667c16bddc05531ceffdbbe64..a7b4406cb5abbbafc07dd828455edb9350a25a38 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -115,7 +115,7 @@ struct reuse_key {
+     int step, base_transfer, gui_level, gamut_asked;
+     bool el_known, flip, early, legacy, mmr, identity_off, all_rows, ipt_wanted, source_wanted,
+         compute, ipt_compute, serializer, tunnel, low_latency, ll_pattern, ll_curve_failed,
+-        trim_failed, lut_failed, gamut_fine_failed;
++        trim_failed, lut_failed, lut_half, gamut_fine_failed;
+     uintptr_t lut;
+     uint64_t lut_signature;
+     struct dvbridge_hdr10_mapping ll_mapping;
+@@ -396,6 +396,7 @@ struct dvbridge_renderer {
+     const struct dvbridge_lut *lut;
+     struct dvbridge_lut_state lut_state;
+     bool lut_tried, lut_applied, lut_failed;
++    bool lut_half; /* the left half of the picture without it (dvbridge_render_set_lut_half()) */
+     /* Hades: the edges of the chroma cleaned (dvbridge_render_set_chroma_edges()), and the filter that does it */
+     bool chroma_edges;
+     struct pl_filter_config chroma_filter;
+@@ -1865,6 +1866,7 @@ static bool reuse_key_of(const struct dvbridge_renderer *r, const struct pl_fram
+     k->ll_curve_failed = r->ll_curve_failed;
+     k->trim_failed = r->trim_failed;
+     k->lut_failed = r->lut_failed;
++    k->lut_half = r->lut && r->lut_half;
+     k->gamut_fine_failed = r->gamut_fine_failed;
+     k->lut = (uintptr_t)r->lut;
+     k->lut_signature = r->lut ? r->lut->pl.signature : 0;
+@@ -2593,6 +2595,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+     r->lut_tried = mask.low_latency && r->lut && !r->lut_failed;
+     mask.lut = r->lut_tried ? r->lut : NULL;
+     mask.lut_state = &r->lut_state;
++    r->lut_state.split = r->lut_half ? (float)geometry.x + 0.5f * (float)geometry.width : 0.0f;
+     /* Only a picture that is not scaled is one shader from its planes to the target. */
+     mask.early_mask = early && !mask.pattern && dvbridge_geometry_whole(&geometry) &&
+                       geometry.source_width == 3840 && geometry.source_height == 2160 &&
+@@ -3899,6 +3902,12 @@ void dvbridge_render_set_chroma_edges(struct dvbridge_renderer *r, bool on)
+     }
+ }
+ 
++void dvbridge_render_set_lut_half(struct dvbridge_renderer *r, bool half)
++{
++    if (r)
++        r->lut_half = half;
++}
++
+ bool dvbridge_render_lut_applied(const struct dvbridge_renderer *r)
+ {
+     return r && r->lut_applied;
+@@ -4293,6 +4302,7 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     r->lut_tried = !tunnel && r->lut && !r->lut_failed;
+     const struct dvbridge_lut *lut = r->lut_tried ? r->lut : NULL;
+     const uint64_t lut_sig = lut ? 0x0000000000004c00ULL : 0;
++    r->lut_state.split = r->lut_half ? target.crop.x0 + 0.5f * (target.crop.x1 - target.crop.x0) : 0.0f;
+     struct picture_clamp clamped = {.codes = codes, .levels = 1023.0f, .lut = lut, .lut_state = &r->lut_state};
+     const struct pl_hook hook = {
+         .stages = PL_HOOK_OUTPUT, .input = PL_HOOK_SIG_COLOR, .priv = &clamped,
+@@ -4937,6 +4947,7 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
+     if (ref->lut != main->lut)
+         dvbridge_render_set_lut(ref, main->lut);
+     ref->lut_failed = main->lut_failed;
++    ref->lut_half = main->lut_half;
+     /* (and the gamut table of its mapping, which changes the picture on purpose) */
+     ref->gamut_asked = main->gamut_asked;
+     ref->gamut_fine_failed = main->gamut_fine_failed;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 430c7d3033aac85ab0b159529c066b9f5af6f355..306dfee3e8147e1a1452729e5e7d564ec77097ed 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -285,6 +285,8 @@ void dvbridge_render_set_lut(struct dvbridge_renderer *renderer, const struct dv
+ bool dvbridge_render_lut_applied(const struct dvbridge_renderer *renderer);
+ /* ... a render with it failed on this GPU: the pictures are drawn without it */
+ bool dvbridge_render_lut_failed(const struct dvbridge_renderer *renderer);
++/* ... to compare: the left half of each picture drawn without it. false (the default): all of it with the LUT */
++void dvbridge_render_set_lut_half(struct dvbridge_renderer *renderer, bool half);
+ bool dvbridge_render_plain(struct dvbridge_renderer *renderer, const struct pl_frame *source,
+                           const struct dvbridge_plain *plain, struct dvbridge_view view,
+                           int width, int height);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index bceea8fa161dead8d7bbed20924b7674bd00daa7..c889369c4712e300cc4cf9dbd9d1529361bc7669 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -597,7 +597,10 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
+     TimePasses(everyFrame);
+   // Hades: the 3D LUT of the display, where one is set (SetLut(); Low-Latency only)
+   if (m_renderer)
++  {
+     dvbridge_render_set_lut(m_renderer, m_lut);
++    dvbridge_render_set_lut_half(m_renderer, m_lutHalf);
++  }
+   // To measure on hardware what it saves, advancedsettings.xml can turn off the writing of the
+   // bars before the reconstruction: <video><dvearlymask>false</dvearlymask></video>
+   if (const auto settings = CServiceBroker::GetSettingsComponent();
+@@ -2942,7 +2945,10 @@ bool CDVBridgeGLES::InitializeConversion(bool allowSoftware)
+     TimePasses(everyFrame);
+   // Hades: the 3D LUT of the display, where one is set (SetLut())
+   if (m_renderer)
++  {
+     dvbridge_render_set_lut(m_renderer, m_lut);
++    dvbridge_render_set_lut_half(m_renderer, m_lutHalf);
++  }
+   if (m_renderer)
+     dvbridge_render_set_chroma_edges(m_renderer, m_chromaEdges);
+   UseGamutAheadSetting();
+@@ -3332,13 +3338,18 @@ void CDVBridgeGLES::DropAside()
+   }
+ }
+ 
+-void CDVBridgeGLES::SetLut(const dvbridge_lut* lut)
++void CDVBridgeGLES::SetLut(const dvbridge_lut* lut, bool half)
+ {
+-  if (lut == m_lut)
++  half = half && lut;
++  if (lut == m_lut && half == m_lutHalf)
+     return;
+   m_lut = lut;
++  m_lutHalf = half;
+   if (m_renderer)
++  {
+     dvbridge_render_set_lut(m_renderer, lut);
++    dvbridge_render_set_lut_half(m_renderer, half);
++  }
+   // a picture that is asked for again is drawn again, with it or without it
+   m_convertSerial = 0;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index ae02cc90a5a02a6a0510e9b56cba92ebd7ed8efe..b1fdcf59cfdc12f8b0fe077bc1599dd6c0678957 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -651,8 +651,8 @@ public:
+   //! pictures that this bridge maps to the display or draws as they are, from the next picture on (one that is asked
+   //! for again is drawn again); nullptr: none, every picture as before, bit for bit. The caller keeps it while it is
+   //! set, and a renderer made again takes it. Never applied to native Dolby Vision that the TV maps, nor to HDR over
+-  //! the tunnel, whatever is set (dvbridge_render_set_lut()).
+-  void SetLut(const dvbridge_lut* lut);
++  //! the tunnel, whatever is set (dvbridge_render_set_lut()). half: the left half of each picture without it, to compare
++  void SetLut(const dvbridge_lut* lut, bool half = false);
+   //! Hades: ... the last picture drawn had it
+   bool LutApplied() const { return m_renderer && dvbridge_render_lut_applied(m_renderer); }
+   //! Hades: ... a render with it failed on this GPU: the pictures are drawn without it until another one is set
+@@ -883,6 +883,7 @@ private:
+   std::array<dvbridge_renderer*, 2> m_aside{};
+   //! Hades: the 3D LUT of the display (SetLut()); the caller's
+   const dvbridge_lut* m_lut = nullptr;
++  bool m_lutHalf{false}; //!< ... and the left half of the picture without it
+   //! Hades: SetSharpness()
+   float m_sharpness = 0.0f;
+   std::array<float, 3> m_sharpnessLuma{};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index ac6a0fa344d312c0b4824fbf0645969f01fa948a..ef039ae519995bd06cb03e3d9560fb82eea48ff7 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -2123,6 +2123,7 @@ void CLinuxRendererGLES::Lut3dTake()
+     CLog::Log(LOGDEBUG, "3D LUT: the shaders of Kodi's renderer are made again {} it", want ? "with" : "without");
+   }
+   m_lut3d.SetSignal(!m_fullRange, want);
++  m_lut3d.SetFrom(window->LutHalf() ? 0.5f * (m_destRect.x1 + m_destRect.x2) : 0.0f);
+ }
+ 
+ void CLinuxRendererGLES::Lut3dDrawn()
+@@ -4340,7 +4341,7 @@ bool CLinuxRendererGLES::RepeatKeyOf(int index, KODI::REPEAT::RepeatKey& key)
+   key.inputs.Add(m_fullRange).Add(m_toneMap).Add(m_passthroughHDR).Add(m_sdrWide);
+   key.inputs.Add(static_cast<int>(m_intermediateFormat)).Add(m_fbo.fbo.Texture());
+ #ifdef HAVE_DVBRIDGE
+-  key.inputs.Add(m_lut3dOf).Add(m_lut3dSig).Add(m_lut3dShaders).Add(m_lut3d.Valid());
++  key.inputs.Add(m_lut3dOf).Add(m_lut3dSig).Add(m_lut3dShaders).Add(m_lut3d.Valid()).Add(m_lut3d.From());
+   // Hades: ... and what it has besides (PictureExtras.h)
+   key.inputs.Add(m_bandsOn).Add(m_sharpTarget).Add(m_sharpTarget ? m_sharpness : 0.0f).Add(m_sharpLink).Add(m_stretch);
+ #endif
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.cpp
+index d39044080105bf27e36607940168cc6177746d1e..ca5cd273250b1aea696ab478e0dbd96e5ae2a613 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.cpp
+@@ -204,7 +204,7 @@ void CLut3dGLES::Bind(const Handles& handles) const
+   // (the limited range of the output as CConvertMatrix::GetYuvMat() makes it)
+   const KODI::UTILS::LIMITED_RANGE::Range range = m_limited ? KODI::UTILS::LIMITED_RANGE::Of(m_codeBits)
+                                                             : KODI::UTILS::LIMITED_RANGE::Range{1.0f, 0.0f};
+-  glUniform3f(handles.signal, range.scale, range.black, m_apply && Valid() ? 1.0f : 0.0f);
++  glUniform4f(handles.signal, range.scale, range.black, m_apply && Valid() ? 1.0f : 0.0f, m_from);
+   if (handles.curveTable >= 0)
+   {
+     glActiveTexture(GL_TEXTURE0 + CURVE_UNIT);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.h
+index 9e4d553537f6e3750a60864eb777b457e37032a4..1d5b056bc89ab5ab0147fb9ae2d72b0a4ae899f4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.h
+@@ -85,6 +85,9 @@ public:
+   //! picture (BaseYUV2RGBGLSLShader::CodeBits()), also where a second pass applies the LUT
+   void SetCodeBits(int bits) { m_codeBits = bits; }
+   bool Applied() const { return m_apply; }
++  //! To compare: the column of the window from which on it is applied, the picture left of it going without it; 0: all
++  void SetFrom(float column) { m_from = column; }
++  float From() const { return m_from; }
+ 
+   //! Puts the shader files of the LUT into a pixel shader: its functions before main(), its call before marker (the
+   //! place where the dither goes, which is put in after it); the functions of its 1D LUT first, where it has one
+@@ -117,6 +120,7 @@ private:
+   bool m_limited{false};
+   int m_codeBits{10};
+   bool m_apply{true};
++  float m_from{0.0f};
+ };
+ 
+ } // namespace GLES
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 6b5889723e04b2af155dcc47b53c43020bddfec5..e8dafeb474f3fc226ef25485cf5c9eee0e37cad8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6933,7 +6933,7 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   m_dvConvertBridge->SetStepLevel(stepLevel);
+   // Hades: the 3D LUT of the display for what the picture goes out as (DisplayLut.h): mapped to SDR, the LUT for SDR;
+   // mapped to the display as HDR10, the LUT for HDR; HDR10 not mapped (the display maps it), none
+-  m_dvConvertBridge->SetLut(LutFor(ConversionLutOutput(), ConversionSdrGamut()));
++  m_dvConvertBridge->SetLut(LutFor(ConversionLutOutput(), ConversionSdrGamut()), LutHalf());
+   // (Hades: the views of a 3D picture timed together, from the first to the last of the frame; with the
+   // upscaler, by its own timers)
+   if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+@@ -7277,7 +7277,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   else
+     ConversionTimesDisjoint();
+   // Hades: the 3D LUT of the display for what the picture goes out as (DisplayLut.h)
+-  m_dvConvertBridge->SetLut(LutFor(ConversionLutOutput(), ConversionSdrGamut()));
++  m_dvConvertBridge->SetLut(LutFor(ConversionLutOutput(), ConversionSdrGamut()), LutHalf());
+   const bool mapped =
+       m_dvConvertBridge->PreparePlain(layer, plain, view, m_nWidth, m_nHeight, serial);
+   LutDrawn(mapped, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+@@ -7683,7 +7683,8 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+           : LutFor(plain.sdr != DVBRIDGE_PLAIN_HDR ? DISPLAY_LUT::Output::SDR_AS_IS
+                                                    : DISPLAY_LUT::Output::HDR_DISPLAY_MAPS,
+                    plain.sdr_container == DVBRIDGE_PLAIN_PRIM_BT2020 ? DISPLAY_LUT::GAMUT_BT2020
+-                                                                     : DISPLAY_LUT::GAMUT_BT709));
++                                                                     : DISPLAY_LUT::GAMUT_BT709),
++      LutHalf());
+   const bool drawn =
+       m_dvConvertBridge->PreparePlain(smoothed, plain, view, m_nWidth, m_nHeight, serial);
+   LutDrawn(drawn, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+@@ -8052,6 +8053,17 @@ void CWinSystemGbmGLESContext::LutAskPrime()
+                      "from the next video Kodi's renderer draws the videos and applies the LUT");
+ }
+ 
++void CWinSystemGbmGLESContext::ShowLutHalf(std::chrono::milliseconds lasts)
++{
++  m_lutHalfUntil = lasts.count() > 0 ? (std::chrono::steady_clock::now() + lasts).time_since_epoch().count() : 0;
++}
++
++bool CWinSystemGbmGLESContext::LutHalf() const
++{
++  const int64_t until = m_lutHalfUntil;
++  return until && std::chrono::steady_clock::now().time_since_epoch().count() < until;
++}
++
+ std::string CWinSystemGbmGLESContext::LutLine()
+ {
+   using namespace DISPLAY_LUT;
+@@ -10819,7 +10831,8 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   // Hades: the 3D LUT of the display (DisplayLut.h): Low-Latency, which the bridge maps to the display, takes the
+   // display's LUT for HDR; native Dolby Vision that the TV maps takes none (the bridge never applies one to it)
+   m_dvBridge->SetLut(LutFor(m_dvBridge->LowLatency() ? DISPLAY_LUT::Output::DV_LOW_LATENCY
+-                                                     : DISPLAY_LUT::Output::DV_TV_LED));
++                                                     : DISPLAY_LUT::Output::DV_TV_LED),
++                     LutHalf());
+   // (Hades: a layer without residual is set aside by the bridge, which tells the log of it)
+   m_dvFrame = m_dvBridge->PrepareHardware(layer, enhancement, metadata, geometry,
+                                           overlayFree && direct, layerWithoutResidual,
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 7392ebb27745f5d35cb344a59b579477bcf80fb8..105e72292ef622bc7449bda168bf43aa4cf3f63a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -586,6 +586,10 @@ public:
+   //! that cannot be read, a LUT made for another kind of picture, a GPU that cannot draw it), once each. pending: the
+   //! renderer is still putting its table on the GPU (Kodi's own renderer, a part in each frame): loading, not a failure
+   void LutDrawn(bool drawn, bool applied, bool failed, bool pending = false);
++  //! Hades: ... to compare: the left half of the pictures goes without it for this long, and then all of them have it
++  //! again (any thread)
++  void ShowLutHalf(std::chrono::milliseconds lasts);
++  bool LutHalf() const;
+   //! Hades: HDR10 mapped by its own scene, measured (videoscreen.hadeshdr10scenes,
+   //! dvbridge_scene_map.h), as the setting was when the video started (any thread)
+   bool SceneMappingWanted() const { return m_sceneWanted.load(std::memory_order_relaxed); }
+@@ -1404,6 +1408,7 @@ private:
+   };
+   mutable std::mutex m_lutLock; //!< m_lutNow: decided on the render thread, read by the player information
+   LutDecision m_lutNow;
++  std::atomic<int64_t> m_lutHalfUntil{0}; //!< ShowLutHalf(): the steady clock's
+   std::string m_lutTold;
+   std::set<std::string> m_lutNoticed;
+   //! the user was asked to turn the DRM PRIME decoder off for the LUT, in this run of Kodi (LutAskPrime())
