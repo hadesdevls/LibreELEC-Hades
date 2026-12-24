@@ -185,8 +185,9 @@
 #                (stage menus), of 1.0 RC6 to RC8 and of 1.0 RC4, with the busybox of the image and stand-ins for mount
 #                and internal-partitions (menu_label_test.sh); and an option whose word a menu has twice, put there
 #                by hand: refused with the line and the word to take out, sealed or not, through kernel-line.sh of
-#                hades-diag too, and no request left that every start would fail; each of its 13 mutations must fail
-#                a check
+#                hades-diag too, and no request left that every start would fail; and (3.0) an option whose default is
+#                the card's (amdgpu.dvbridge_dce): on, off by hand and no choice are three things, and off by hand is
+#                kept in the storage; each of its 27 mutations must fail a check
 #   targetgen    (2.0) the target that libreelec-target-generator makes the default, from the files of the storage
 #                (target_generator_test.sh, with the busybox of the image): a backup in /storage/.restore starts
 #                the restore, another file there does not; the first start only as the init decided it
@@ -1739,7 +1740,7 @@ stage_sealsettings() {
 }
 
 # (2.0, D5) what the entry of the boot menus that shows the internal disks says of itself (menu_label_test.sh, with the
-# busybox of the image), and each of its 13 mutations
+# busybox of the image), and each of its 27 mutations
 stage_menulabel() {
   local bb L v m T=$RG_W/le-menulabel ID=packages/sysutils/busybox/scripts/internal-disks
   local KL=packages/sysutils/hades-diag/scripts/kernel-line.sh
@@ -1755,7 +1756,7 @@ stage_menulabel() {
     "$RG_W/menu-label" "$T/$KL"
   v=$(rg_pass "$L" '^menu-label: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item menu-label "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 K1 K2 K3; do
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17 M18 M19 M20 M21 M22 M23 M24 K1 K2 K3; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item menu-label.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
     else rg_item menu-label.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
   done

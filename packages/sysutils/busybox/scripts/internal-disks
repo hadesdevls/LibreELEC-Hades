@@ -33,13 +33,16 @@
 #        internal-disks wait N   the menus wait N seconds, 1 to 30 (the setting "Boot menu" of the settings)
 #        internal-disks option NAME          print whether the menus start the system with the kernel option NAME on:
 #                                "on", "off", "mixed" (on in some of the entries and not in others), "other" (a
-#                                line that has the word twice, or with a value that is not 0 or 1), or
+#                                line that has the word twice, or with a value that is not one of its own), or
 #                                "unavailable" and why. NAME: i915.hdmi_hdr_gmp, amdgpu.dvbridge_dce,
-#                                i915.pcon_hd_audio, initcall_debug or dma
+#                                i915.pcon_hd_audio, initcall_debug or dma. amdgpu.dvbridge_dce can be "default"
+#                                too: nobody chose, and the graphics card says which it is (below, at OPTIONS)
 #        internal-disks option NAME on|off   the menus start the system with NAME=1, or NAME=0 (the settings of
 #                                Kodi that the kernel offers for the first three, videoscreen.hadeshdrgmp,
 #                                videoscreen.hadesdvdce and audiooutput.hadespconaudio; for initcall_debug, the
 #                                switch of the diagnostics: hades-diag, kernel-line.sh)
+#        internal-disks option amdgpu.dvbridge_dce on|off|default   the same with =1, =n and =0: what a person chose,
+#                                on or off, or nothing chosen (below, at OPTIONS)
 #        internal-disks option dma on|off    the entry that shows the internal disks keeps the memory protection of the
 #                                other entries, or not (off, as it is made: the way out where a device stops working
 #                                with it): the same words, and none (below, at OPTIONS)
@@ -1146,6 +1149,14 @@ wait_change() {
 # dma is the memory protection of the entries that hide the internal disks (scripts/mkimage, PROTECT_DMA: a device
 # reaches only the memory that the kernel mapped for it), on the entry that shows them alone: on, its two words at the end
 # of that line; off, neither of them, as scripts/mkimage makes it.
+# amdgpu.dvbridge_dce has a third value, because what it is without a choice depends on the card (the kernel says it:
+# the connector property HADES_BOOT_OPTION_DEFAULT; on for the Radeon RX 400 and RX 500, off for Vega M, Vega and
+# Radeon VII): 1 is on and n is off, both chosen by a person, and 0, or no word, is "default", nothing chosen, as the
+# menus have always been made. n, and not another number: a kernel of before, where this was a plain yes or no, reads it
+# as off too.
+# The programs that install Hades write the menus of a drive anew when they update it, and carry only the options that
+# are on. So that a choice of off is not lost there, it is kept in the storage as well (option_remember), and the check
+# of the output puts it back at the next start (hades-diag, output-check.sh).
 OPTIONS="i915.hdmi_hdr_gmp amdgpu.dvbridge_dce i915.pcon_hd_audio initcall_debug dma"
 
 # The entries whose kernel line carries the option $1: "all" for the kernel line of the diagnostics, "shows" (the entry
@@ -1162,7 +1173,15 @@ option_scope() {
 option_word() {
   case "$1" in
     dma) echo "iommu.passthrough 0 -" ;;
+    amdgpu.dvbridge_dce) echo "$1 1 n" ;;
     *) echo "$1 1 0" ;;
+  esac
+}
+# The value of the word of the option $1 that says that nobody chose, which is also what a line without the word is; or
+# nothing: the option has none, and a line without the word is off
+option_default() {
+  case "$1" in
+    amdgpu.dvbridge_dce) echo 0 ;;
   esac
 }
 # The word that goes with the option $1, and its values on and off: "NAME ON OFF", or nothing
@@ -1174,13 +1193,15 @@ option_partner() {
 }
 
 # The value of the option o in the menu (kind: syslinux or grub): on, off, mixed or other (also a menu without an
-# entry that starts the system for use, which a menu that this system makes always has). With set (0 or 1): the menu with the option so in each of those lines, the word put
-# where it was, or at the end of the line when it is turned on and was not there. With strip: the menu without
+# entry that starts the system for use, which a menu that this system makes always has). With set (0, 1 or d, its default):
+# the menu with the option so in each of those lines, the word put where it was, or at the end of the line when it was not
+# there and the option is turned on (or off, for one that has a default). With strip: the menu without
 # the word in those lines (what a change of the option must leave the same). scope: option_scope. p, pon, poff: the word
 # that goes with the option and its values (option_partner): a line is on only with both on, off with each off or not
 # there, and other with one on and the other not; set gives both, strip takes both out. von, voff: the values of the word
 # of the option (option_word). An option whose off is no word ("-") is off only without either, and set takes both out for
-# it. With why (1): where set cannot
+# it. vdef: the value of the word that says that nobody chose (option_default); with it the value can be "default" too,
+# and a line without the word is that, not off. With why (1): where set cannot
 # give a line the option, as it changes a word only where it is there once (a line that has the word, or the word that
 # goes with it, more than once: put there by hand): the first such line, as "line|name|times|words|those of the words
 # whose value is not one that this system writes", and nothing else.
@@ -1215,14 +1236,16 @@ function rewrite(line, name, v,    out, i, c, tok, sep, len) {
   }
   return out sep
 }
-# how many words "name=" the line has (cw), how many say onv (con), and how many neither onv nor offv (codd)
+# how many words "name=" the line has (cw), how many say onv (con), how many vdef (cdef), and how many neither onv nor
+# offv nor vdef (codd)
 function count(line, name, onv, offv,    n, w, i) {
-  cw = 0; con = 0; codd = 0
+  cw = 0; con = 0; cdef = 0; codd = 0
   n = split(line, w, " ")
   for (i = 1; i <= n; i++) {
     if (index(w[i], name "=") != 1) continue
     cw++
     if (w[i] == name "=" onv) con++
+    else if (vdef != "" && w[i] == name "=" vdef) cdef++
     else if (w[i] != name "=" offv) codd++
   }
 }
@@ -1235,7 +1258,7 @@ function twice(line, name, onv, offv,    n, w, i, k, all, odd) {
     if (index(w[i], name "=") != 1) continue
     k++
     all = all (all == "" ? "" : " ") w[i]
-    if (w[i] != name "=" onv && w[i] != name "=" offv) odd = odd (odd == "" ? "" : " ") w[i]
+    if (w[i] != name "=" onv && w[i] != name "=" offv && (vdef == "" || w[i] != name "=" vdef)) odd = odd (odd == "" ? "" : " ") w[i]
   }
   print FNR "|" name "|" k "|" all "|" odd
 }
@@ -1246,6 +1269,7 @@ function twice(line, name, onv, offv,    n, w, i, k, all, odd) {
   if (!concerned(line)) { emit(line); next }
   lines++
   count(line, o, von, voff); words = cw; one = con; odd = codd
+  if (vdef != "" && (cdef || !words)) unset++
   pw = 0; pone = 0; podd = 0
   if (p != "") { count(line, p, pon, poff); pw = cw; pone = con; podd = codd }
   if (why) {
@@ -1259,8 +1283,9 @@ function twice(line, name, onv, offv,    n, w, i, k, all, odd) {
   if (set == "0" && voff == "-") {
     line = rewrite(rewrite(line, o, ""), p, "")
   } else if (set != "") {
-    if (words == 1) line = rewrite(line, o, set == "1" ? von : voff)
+    if (words == 1) line = rewrite(line, o, set == "1" ? von : set == "d" ? vdef : voff)
     else if (words == 0 && set == "1") line = line " " o "=" von
+    else if (words == 0 && set == "0" && vdef != "") line = line " " o "=" voff
     if (p != "") {
       pv = set == "1" ? pon : poff
       if (pw == 1) line = rewrite(line, p, pv)
@@ -1277,7 +1302,8 @@ END {
   if (other) print "other"
   else if (lines == 0) print "other"
   else if (on == lines) print "on"
-  else if (on == 0) print "off"
+  else if (unset == lines) print "default"
+  else if (on == 0 && !unset) print "off"
   else print "mixed"
 }
 '
@@ -1296,13 +1322,13 @@ option_awk() {
   pt=$(option_partner "$2")
   set -- "$@" $w $pt
   awk -v kind="$1" -v o="$6" -v von="$7" -v voff="$8" -v set="$3" -v strip="$4" -v scope="$(option_scope "$2")" \
-    -v p="$9" -v pon="${10}" -v poff="${11}" "$OPTION" "$5"
+    -v vdef="$(option_default "$2")" -v p="$9" -v pon="${10}" -v poff="${11}" "$OPTION" "$5"
 }
 
 # The value of the option $3 in the menu $2 ($1: syslinux or grub)
 option_of() { option_awk "$1" "$3" "" 0 "$2" 2>/dev/null; }
 
-# The value of the option $1 in the menus there (after read_menus): on, off, mixed or other
+# The value of the option $1 in the menus there (after read_menus): on, off, default, mixed or other
 options() {
   local m t all=""
   for m in syslinux grub; do
@@ -1312,7 +1338,7 @@ options() {
     esac
     t=$(option_of "$m" "$(file_of "$m")" "$1")
     case "$t" in
-      on|off) ;;
+      on|off|default) ;;
       mixed) echo mixed; return ;;
       *) echo other; return ;;
     esac
@@ -1333,15 +1359,23 @@ option_status() {
   exit 0
 }
 
-# In RAM: the menu $1 as it is ($WORK/$1.old) and the same menu with the option $2 at $3 (0 or 1) ($WORK/$1.new). The
+# What a change to $1 (on, off or default) sets in the awk above
+option_set() {
+  case "$1" in
+    on) echo 1 ;;
+    default) echo d ;;
+    *) echo 0 ;;
+  esac
+}
+
+# In RAM: the menu $1 as it is ($WORK/$1.old) and the same menu with the option $2 at $3 (on, off or default) ($WORK/$1.new). The
 # new one must be known as the old one is, have the option so, and differ from the old one in that word only.
 make_option() {
-  local old="$WORK/$1.old" new="$WORK/$1.new" want=off
-  [ "$3" = 1 ] && want=on
+  local old="$WORK/$1.old" new="$WORK/$1.new"
   cp "$(file_of "$1")" "$old" 2>/dev/null && same "$(file_of "$1")" "$old" || return 1
-  option_awk "$1" "$2" "$3" 0 "$old" > "$new" 2>/dev/null || return 1
+  option_awk "$1" "$2" "$(option_set "$3")" 0 "$old" > "$new" 2>/dev/null || return 1
   [ "$(menu "$1" "$new" 2>/dev/null)" = "$(menu "$1" "$old" 2>/dev/null)" ] || return 1
-  [ "$(option_of "$1" "$new" "$2")" = "$want" ] || return 1
+  [ "$(option_of "$1" "$new" "$2")" = "$3" ] || return 1
   option_awk "$1" "$2" "" 1 "$old" > "$old.rest" 2>/dev/null &&
     option_awk "$1" "$2" "" 1 "$new" > "$new.rest" 2>/dev/null &&
     same "$old.rest" "$new.rest" && [ "$(wc -l < "$old")" = "$(wc -l < "$new")" ]
@@ -1355,7 +1389,7 @@ option_twice() {
   pt=$(option_partner "$2")
   set -- "$@" $w $pt
   awk -v kind="$1" -v o="$4" -v von="$5" -v voff="$6" -v set="" -v strip=0 -v why=1 -v scope="$(option_scope "$2")" \
-    -v p="$7" -v pon="$8" -v poff="$9" "$OPTION" "$3" 2>/dev/null
+    -v vdef="$(option_default "$2")" -v p="$7" -v pon="$8" -v poff="$9" "$OPTION" "$3" 2>/dev/null
 }
 
 # The new menu $1 for the option $2 could not be made: said, and where a line of it has a word more than once (put there
@@ -1377,12 +1411,11 @@ EOF
   fi
 }
 
-# Whether the menus there (after read_menus) can be given the option $1 at $2 (on or off): each new menu made in RAM as
+# Whether the menus there (after read_menus) can be given the option $1 at $2 (on, off or default): each new menu made in RAM as
 # option_change makes it, and nothing written. While the system is sealed a change is asked for only where the next
 # start can make it: one that it cannot make would be asked for, tried and refused at every start.
 option_possible() {
-  local m t value=0 ok=yes
-  [ "$2" = on ] && value=1
+  local m t ok=yes
   if ! mkdir -m 700 "$WORK" 2>/dev/null; then
     say "$WORK could not be made"
     return 1
@@ -1395,7 +1428,7 @@ option_possible() {
     [ "$t" = absent ] && continue
     t=$(option_of "$m" "$(file_of "$m")" "$1")
     [ "$t" = "$2" ] && continue
-    if ! make_option "$m" "$1" "$value"; then
+    if ! make_option "$m" "$1" "$2"; then
       option_cannot "$m" "$1"
       ok=no
       break
@@ -1405,14 +1438,33 @@ option_possible() {
   [ "$ok" = yes ]
 }
 
-# $1: the option; $2: on or off
+# That a person turned the option $1 off ($2: on, off or default), kept in the storage, for an option whose default is not
+# always off: the menus that a program that installs Hades writes on an update carry what is on, and say "default" of
+# the rest. $CHOSEN/NAME says "off", or is not there. Nothing depends on it but that: where it cannot be written, the
+# menus are as they were asked to be all the same. (Written next to it and renamed over it, and not through a link: the
+# init runs this too, before the seal.)
+CHOSEN=/storage/.cache/hades-boot-options
+option_remember() {
+  [ -n "$(option_default "$1")" ] || return 0
+  if [ "$2" != off ]; then
+    [ -L "$CHOSEN" ] || rm -f "$CHOSEN/$1" 2>/dev/null
+    return 0
+  fi
+  [ ! -L "$CHOSEN" ] && [ "$(cat "$CHOSEN/$1" 2>/dev/null)" = off ] && return 0
+  mkdir -p "$CHOSEN" 2>/dev/null && [ ! -L "$CHOSEN" ] || return 0
+  rm -f "$CHOSEN/.$1.new" 2>/dev/null
+  { echo off > "$CHOSEN/.$1.new" && mv -f "$CHOSEN/.$1.new" "$CHOSEN/$1"; } 2>/dev/null
+  return 0
+}
+
+# $1: the option; $2: on, off or default
 option_change() {
-  local name=$1 want=$2 value=0 m t todo="" changed="" failed=no certain=yes
-  [ "$want" = on ] && value=1
+  local name=$1 want=$2 m t todo="" changed="" failed=no certain=yes
 
   read_menus
   wait_known
   if [ "$(options "$name")" = "$want" ]; then
+    option_remember "$name" "$want"
     echo "$want"
     exit 0
   fi
@@ -1431,6 +1483,7 @@ option_change() {
   read_menus
   wait_known
   if [ "$(options "$name")" = "$want" ]; then
+    option_remember "$name" "$want"
     echo "$want"
     exit 0
   fi
@@ -1447,7 +1500,7 @@ option_change() {
     [ "$t" = absent ] && continue
     t=$(option_of "$m" "$(file_of "$m")" "$name")
     [ "$t" = "$want" ] && continue
-    if ! make_option "$m" "$name" "$value"; then
+    if ! make_option "$m" "$name" "$want"; then
       option_cannot "$m" "$name"
       exit 20
     fi
@@ -1486,6 +1539,7 @@ option_change() {
   fi
   read_menus
   if [ "$failed" = no ] && [ "$S" != unknown ] && [ "$G" != unknown ] && [ "$(options "$name")" = "$want" ]; then
+    option_remember "$name" "$want"
     echo "$want"
     exit 0
   fi
@@ -1777,7 +1831,7 @@ label_change() {
 
 # Hades: while the system is sealed (security/hades/seal.c: /sys/kernel/security/hades/seal says "sealed"), nothing
 # writes the boot partition. A change is asked for in the storage instead, in /storage/.hades-requests/menu, one line
-# per change as it is written here ("on", "off", "wait N", "option NAME on|off"), and the init makes it at the next
+# per change as it is written here ("on", "off", "wait N", "option NAME on|off|default"), and the init makes it at the next
 # start, before the seal (hades_requests), then starts the system again so that the start is made by the new menus;
 # turning the setting on waits there for a press of the power button or of Enter. A change is looked at first as it
 # is when it is made (the menus known, "on" not in live mode: exit status 10 to 13, nothing asked for; an option that
@@ -1832,7 +1886,7 @@ request_put() {
   sync
 }
 
-# The value asked for of a key (on, off, a number of seconds), or nothing
+# The value asked for of a key (on, off, default, a number of seconds), or nothing
 request_of() {
   local line
   [ -f "$REQUESTS/menu" ] && [ ! -L "$REQUESTS/menu" ] || return 0
@@ -1862,7 +1916,10 @@ if sealed; then
   elif [ $# -eq 2 ] && [ "$1" = wait ]; then
     case "$2" in [1-9]|[12][0-9]|30) line="wait $2" ;; esac
   elif [ $# -eq 3 ] && [ "$1" = option ] && known_option "$2"; then
-    case "$3" in on|off) line="option $2 $3" ;; esac
+    case "$3" in
+      on|off) line="option $2 $3" ;;
+      default) [ -n "$(option_default "$2")" ] && line="option $2 $3" ;;
+    esac
   fi
   if [ -n "$line" ]; then
     key=$(request_key "$line")
@@ -1884,6 +1941,7 @@ if sealed; then
     if [ "$now" = "$want" ] || { [ "$1" = off ] && [ "$now" = "off live" ]; } ||
        { [ "$want" = on ] && [ "$now" = "on libreelec-menu" ]; }; then
       request_put "$key" ""
+      [ "$1" = option ] && option_remember "$2" "$want"
       echo "$want"
       exit 0
     fi
@@ -1949,7 +2007,8 @@ elif [ $# -eq 2 ] && [ "$1" = option ] && known_option "$2"; then
 elif [ $# -eq 3 ] && [ "$1" = option ] && known_option "$2"; then
   case "$3" in
     on|off) option_change "$2" "$3" ;;
+    default) [ -z "$(option_default "$2")" ] || option_change "$2" "$3" ;;
   esac
 fi
-echo "usage: internal-disks status|on|off|wait [1-30]|option i915.hdmi_hdr_gmp|amdgpu.dvbridge_dce|i915.pcon_hd_audio|initcall_debug|dma [on|off]|label [status]" >&2
+echo "usage: internal-disks status|on|off|wait [1-30]|option i915.hdmi_hdr_gmp|amdgpu.dvbridge_dce|i915.pcon_hd_audio|initcall_debug|dma [on|off]|option amdgpu.dvbridge_dce default|label [status]" >&2
 exit 1

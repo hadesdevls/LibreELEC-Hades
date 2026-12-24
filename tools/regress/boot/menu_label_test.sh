@@ -37,6 +37,12 @@
 #      its two words, those of "Run", at the end of the kernel line of that entry alone, in both menus; off again, the
 #      menus of before byte for byte; with what the entry says changed, the same; one word of the two, put there by hand:
 #      neither on nor off, and off takes it out; sealed, asked for and not written
+#  13  (3.0) option amdgpu.dvbridge_dce, whose default is the card's: "default" in the menus of today and in those of 1.0
+#      RC4, which have no word for it; on, =1 on the three entries that start the system for use; off, =n there, also
+#      where the menus had no word; default again, the menus of today byte for byte. A choice of off is kept in the
+#      storage and nothing else is, and goes with on and with default, also where the menus say it already. "default" is
+#      not a value of the other options, which stay off without a choice. Sealed, asked for and not written, also
+#      "default"; and a folder that is a link is not written through
 # Then each mutation of the script (MUTATIONS below), and of kernel-line.sh (KMUTATIONS), must fail a check: "mutation
 # Mn caught", or "MUTATION Mn not caught". Last line: "menu-label: N checks passed, M failed".
 set -u
@@ -85,15 +91,16 @@ s|^WORK=/run/internal-disks.\$\$$|WORK=$TC/run/internal-disks.$$|
 s|^SEAL=/sys/kernel/security/hades/seal$|SEAL=$TC/seal|
 s|^REQUESTS=/storage/.hades-requests$|REQUESTS=$TC/requests|
 s|^PARTITIONS=/usr/lib/libreelec/internal-partitions$|PARTITIONS=$TC/partitions|
+s|^CHOSEN=/storage/.cache/hades-boot-options$|CHOSEN=$TC/chosen|
 '
 make_script() { # <out> [<mutation sed>]
   sed -e "$(echo "$SED_PATHS" | sed "s|@BIN@|$W/bin|")" ${2:+-e "$2"} "$SRC" > "$1"
 }
 make_script "$W/internal-disks"
-n=$(grep -c -E '^(PATH=|FLASH=|MOUNTS=|CMDLINE=|LOCK=|WORK=|SEAL=|REQUESTS=|PARTITIONS=)' "$W/internal-disks")
-m=$(grep -c -E "^(PATH=$W/bin|FLASH=\\\$TC/|MOUNTS=\\\$TC/|CMDLINE=\\\$TC/|LOCK=\\\$TC/|WORK=\\\$TC/|SEAL=\\\$TC/|REQUESTS=\\\$TC/|PARTITIONS=\\\$TC/)" "$W/internal-disks")
-if [ "$n" != 9 ] || [ "$m" != 9 ]; then
-  echo "FAIL 0 the paths of the script are not where they were ($m of 9 put, $n lines): nothing is run"
+n=$(grep -c -E '^(PATH=|FLASH=|MOUNTS=|CMDLINE=|LOCK=|WORK=|SEAL=|REQUESTS=|PARTITIONS=|CHOSEN=)' "$W/internal-disks")
+m=$(grep -c -E "^(PATH=$W/bin|FLASH=\\\$TC/|MOUNTS=\\\$TC/|CMDLINE=\\\$TC/|LOCK=\\\$TC/|WORK=\\\$TC/|SEAL=\\\$TC/|REQUESTS=\\\$TC/|PARTITIONS=\\\$TC/|CHOSEN=\\\$TC/)" "$W/internal-disks")
+if [ "$n" != 10 ] || [ "$m" != 10 ]; then
+  echo "FAIL 0 the paths of the script are not where they were ($m of 10 put, $n lines): nothing is run"
   echo "menu-label: 0 checks passed, 1 failed"
   exit 1
 fi
@@ -371,6 +378,74 @@ run_cases() {
   check "12 sealed: asked for" "on requested" "$(idisks option dma on | tr '\n' ' ' | sed 's/ $//')"
   check "12 sealed: the request" "option dma on" "$(cat "$TC/requests/menu" 2> /dev/null)"
   yes_if "12 sealed: the menus not written" 'cmp -s "$TODAY/syslinux.cfg" "$(S)" && cmp -s "$TODAY/EFI_BOOT_grub.cfg" "$(G)" && [ ! -s "$TC/mount.log" ]'
+
+  # 13: the Dolby Vision tunnel of the older Radeon cards: on, off, or what the card has by itself
+  local dce=amdgpu.dvbridge_dce v kept
+  # the words of it in both menus, each with how many times it is there; what the storage keeps of it
+  dce_words() { cat "$(S)" "$(G)" | grep -o ' amdgpu\.dvbridge_dce=[^ ]*' | sort | uniq -c | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'; }
+  dce_kept() { [ -d "$TC/chosen" ] && ( cd "$TC/chosen" && for v in .[!.]* *; do [ -f "$v" ] && echo "$v $(cat "$v")"; done ); }
+  case_new t13 "$TODAY" both
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
+  check "13 today" "default" "$(idisks option $dce)"
+  check "13 the others without a choice" "off off" "$(idisks option i915.hdmi_hdr_gmp) $(idisks option i915.pcon_hd_audio)"
+  idisks option $dce on > /dev/null; rc=$?
+  check "13 on: exit status, what it says then, the words and what is kept" "0 on 6 amdgpu.dvbridge_dce=1 " "$rc $(idisks option $dce) $(dce_words) $(dce_kept)"
+  idisks option $dce off > /dev/null; rc=$?
+  check "13 off: exit status, what it says then, the words and what is kept" "0 off 6 amdgpu.dvbridge_dce=n $dce off" "$rc $(idisks option $dce) $(dce_words) $(dce_kept)"
+  sed 's/ amdgpu\.dvbridge_dce=n/ amdgpu.dvbridge_dce=0/' "$(G)" > "$TC/g1"; sed 's/ amdgpu\.dvbridge_dce=n/ amdgpu.dvbridge_dce=0/' "$(S)" > "$TC/s1"
+  yes_if "13 off: nothing else of the menus changed" 'same_files "$TC/g0" "$TC/g1" && same_files "$TC/s0" "$TC/s1"'
+  # (the menus written anew by a program that installs Hades: the choice is still there to be put back)
+  cp "$TC/g0" "$(G)"; cp "$TC/s0" "$(S)"
+  check "13 menus written anew: what they say, and what is kept" "default $dce off" "$(idisks option $dce) $(dce_kept)"
+  check "13 ... and off again" "off" "$(idisks option $dce off)"
+  rm -rf -- "$TC/chosen"
+  idisks option $dce off > /dev/null
+  check "13 off where the menus say it already: kept" "$dce off" "$(dce_kept)"
+  idisks option $dce default > /dev/null; rc=$?
+  check "13 default: exit status, and what is kept" "0 " "$rc $(dce_kept)"
+  yes_if "13 default: the menus of today" 'same_files "$TC/g0" "$(G)" && same_files "$TC/s0" "$(S)"'
+  idisks option $dce off > /dev/null
+  idisks option $dce on > /dev/null
+  check "13 on after off: nothing kept" "on " "$(idisks option $dce) $(dce_kept)"
+  idisks option i915.hdmi_hdr_gmp default > /dev/null; rc=$?
+  check "13 the others have no default to go back to: exit status" "1" "$rc"
+  idisks option i915.hdmi_hdr_gmp on > /dev/null; idisks option i915.hdmi_hdr_gmp off > /dev/null
+  check "13 the others: off is not kept" "off " "$(idisks option i915.hdmi_hdr_gmp) $(dce_kept)"
+  sed -i '0,/ amdgpu\.dvbridge_dce=1/s// amdgpu.dvbridge_dce=n/' "$(S)"
+  check "13 off in one entry and on in the others" "mixed" "$(idisks option $dce)"
+  sed -i 's/ amdgpu\.dvbridge_dce=./ amdgpu.dvbridge_dce=n/' "$(S)" "$(G)"
+  sed -i '0,/ amdgpu\.dvbridge_dce=n/s// amdgpu.dvbridge_dce=0/' "$(S)"
+  check "13 off in the others and no choice in one entry" "mixed" "$(idisks option $dce)"
+  sed -i 's/ amdgpu\.dvbridge_dce=./ amdgpu.dvbridge_dce=2/' "$(S)" "$(G)"
+  check "13 a value that is none of its own" "other" "$(idisks option $dce)"
+  # (menus without the word)
+  case_new t13b "$OTEXT" none
+  if [ "$(dce_words)" = "" ]; then
+    check "13 1.0 RC4: no word is no choice" "default" "$(idisks option $dce)"
+    idisks option $dce off > /dev/null
+    check "13 1.0 RC4: off" "off yes" "$(idisks option $dce) $(dce_words | grep -q '^[1-6] amdgpu.dvbridge_dce=n$' && echo yes)"
+  else
+    fail "13 the menus of 1.0 RC4 have the word: $(dce_words)"
+  fi
+  # (sealed; and a folder that is a link)
+  case_new t13c "$TODAY" both
+  echo sealed > "$TC/seal"
+  check "13 sealed, off: asked for" "off requested" "$(idisks option $dce off | tr '\n' ' ' | sed 's/ $//')"
+  check "13 sealed, off: the request" "option $dce off" "$(cat "$TC/requests/menu" 2> /dev/null)"
+  check "13 sealed, what it says while it waits" "off requested" "$(idisks option $dce | tr '\n' ' ' | sed 's/ $//')"
+  echo unsealed > "$TC/seal"
+  idisks option $dce on > /dev/null; : > "$TC/mount.log"
+  echo sealed > "$TC/seal"
+  rm -rf -- "$TC/requests"
+  check "13 sealed, default: asked for" "default requested" "$(idisks option $dce default | tr '\n' ' ' | sed 's/ $//')"
+  check "13 sealed, default: the request" "option $dce default" "$(cat "$TC/requests/menu" 2> /dev/null)"
+  yes_if "13 sealed: the boot partition not remounted" '[ ! -s "$TC/mount.log" ]'
+  idisks option i915.hdmi_hdr_gmp default > /dev/null; rc=$?
+  check "13 sealed, the others have no default to go back to: exit status" "1" "$rc"
+  case_new t13d "$TODAY" both
+  mkdir "$TC/elsewhere"; ln -s "$TC/elsewhere" "$TC/chosen"
+  check "13 the folder of what is kept is a link: off all the same" "off" "$(idisks option $dce off)"
+  check "13 ... and nothing written through it" "0" "$(ls -A "$TC/elsewhere" | wc -l)"
 }
 
 # (what label says of the menus of 1.0 RC4: grub.cfg has none of the lines; syslinux.cfg may)
@@ -401,6 +476,16 @@ M10~s/^  t=\$(option_twice "\$1" "\$2" "\$(file_of "\$1")")$/  t=""/~the line an
 M11~s/^    dma) echo shows ;;$/    dma) echo use ;;/~the memory protection is changed on every entry
 M12~s/^    dma) echo "iommu.passthrough 0 -" ;;$/    dma) echo "iommu.passthrough 0 1" ;;/~off leaves a word
 M13~s/^    dma) echo "intel_iommu on,igfx_off -" ;;$/    dma) ;;/~Intel is left without it
+M15~s/^    amdgpu.dvbridge_dce) echo 0 ;;$/    amdgpu.dvbridge_dce) ;;/~no choice is off, as with the others
+M16~s/^    amdgpu.dvbridge_dce) echo "\$1 1 n" ;;$/    amdgpu.dvbridge_dce) echo "$1 1 0" ;;/~off by hand is what the menus always said
+M17~s/^    else if (words == 0 \&\& set == "0" \&\& vdef != "").*$//~off is not written where the menus had no word
+M18~s/^  { echo off > .*$/  :/~a choice of off is not kept in the storage
+M19~s/^    \[ -L "\$CHOSEN" \] || rm -f "\$CHOSEN\/\$1".*$/    :/~a choice of off outlives on and default
+M20~s/^  \[ -n "\$(option_default "\$1")" \] || return 0$/  [ "$1" != default ] || return 0/~a choice of off is kept for every option
+M21~s/^  mkdir -p "\$CHOSEN" 2>\/dev\/null \&\& \[ ! -L "\$CHOSEN" \] || return 0$/  mkdir -p "$CHOSEN"/~what is kept is written through a link
+M22~s/^      default) \[ -n "\$(option_default "\$2")" \] \&\& line=.*$//~sealed, no choice cannot be asked for
+M23~s/^  else if (unset == lines) print "default"$//~the menus do not say that nobody chose
+M24~s/^  else if (on == 0 \&\& !unset) print "off"$/  else if (on == 0) print "off"/~off in some entries is off
 M14~s/^\$l Live\$t.*$/(none)/~an entry keeps the name of before 3.0
 '
 KMUTATIONS='
