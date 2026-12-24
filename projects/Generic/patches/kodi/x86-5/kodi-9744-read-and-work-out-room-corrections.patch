@@ -1,0 +1,3329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:39:57 +0000
+Subject: [PATCH] [Hades][AudioEngine] Read and work out room corrections
+
+A room correction is a long filter for each speaker, made with a
+microphone. This reads it and works it out; nothing plays it yet.
+
+- WAV files with integers or floats, for one, two, six or eight channels
+  or with a mask that names them, the text of Convolver, and one file for
+  each sample rate. Each length is checked against the file before
+  anything is reserved for it.
+- What a filter takes comes from the main peak of the first speaker, and
+  the sound is lowered by the highest point of its exact response.
+- The convolution is partitioned, with FFmpeg's transform. A block that
+  is not complete is worked out with what there is and again with the
+  rest, so it adds no delay of its own.
+- It can take in what it needs ahead of time, leave out sound whose moment
+  has passed, and give what it still holds at the end.
+- A change plays both for 20 ms, each at the same moment of the program.
+- Before it is used it is measured on this computer: more than half of
+  one core, and the sound plays without it.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   8 +
+ .../AudioEngine/Utils/AERoomConvolver.cpp     | 299 ++++++++
+ .../cores/AudioEngine/Utils/AERoomConvolver.h | 126 ++++
+ xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp | 346 +++++++++
+ xbmc/cores/AudioEngine/Utils/AERoomDesign.h   |  63 ++
+ xbmc/cores/AudioEngine/Utils/AERoomFile.cpp   | 675 ++++++++++++++++++
+ xbmc/cores/AudioEngine/Utils/AERoomFile.h     | 144 ++++
+ .../AudioEngine/Utils/AERoomProcessor.cpp     | 262 +++++++
+ .../cores/AudioEngine/Utils/AERoomProcessor.h | 122 ++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   3 +
+ .../Utils/test/TestAERoomDesign.cpp           | 214 ++++++
+ .../AudioEngine/Utils/test/TestAERoomFile.cpp | 464 ++++++++++++
+ .../Utils/test/TestAERoomProcessor.cpp        | 459 ++++++++++++
+ 13 files changed, 3185 insertions(+)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AERoomConvolver.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AERoomConvolver.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AERoomDesign.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AERoomFile.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AERoomFile.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AERoomProcessor.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AERoomProcessor.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAERoomFile.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAERoomProcessor.cpp
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 254d4839abf5e3b469835f97842f5812b8f1b925..d0270eb80e849869b050e81db5677e97adb1acf6 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -20,6 +20,10 @@ set(SOURCES AEResampleFactory.cpp
+             Utils/AEPeqImport.cpp
+             Utils/AEPeqProcessor.cpp
+             Utils/AEPeqStore.cpp
++            Utils/AERoomConvolver.cpp
++            Utils/AERoomDesign.cpp
++            Utils/AERoomFile.cpp
++            Utils/AERoomProcessor.cpp
+             Utils/AEStreamInfo.cpp
+             Utils/AEUtil.cpp
+             Utils/PackerMAT.cpp)
+@@ -71,6 +75,10 @@ set(HEADERS AEResampleFactory.h
+             Utils/AEPeqStore.h
+             Utils/AEPeqText.h
+             Utils/AERingBuffer.h
++            Utils/AERoomConvolver.h
++            Utils/AERoomDesign.h
++            Utils/AERoomFile.h
++            Utils/AERoomProcessor.h
+             Utils/AEStreamData.h
+             Utils/AEStreamInfo.h
+             Utils/AEUtil.h
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomConvolver.cpp b/xbmc/cores/AudioEngine/Utils/AERoomConvolver.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d06dea5baa77db14369ad86d372e7d749faa4e8d
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AERoomConvolver.cpp
+@@ -0,0 +1,299 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AERoomConvolver.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++namespace AE::ROOM
++{
++namespace
++{
++constexpr size_t GROUP = 8;
++typedef float Group __attribute__((vector_size(GROUP * sizeof(float)), aligned(16), may_alias));
++
++// 140 dB under full scale: what is left of the arithmetic of a filter, not of a sound.
++constexpr float SILENCE = 1.e-7f;
++
++// Long filters share more work in long blocks. The engine plays blocks of a few
++// hundred to a few thousand frames, and shorter ones than a block cost a transform.
++size_t BlockFor(size_t taps)
++{
++  return taps > 32768 ? 4096 : taps > 8192 ? 2048 : taps > 1024 ? 1024 : 256;
++}
++} // namespace
++
++Ring::Ring(size_t speakers, size_t frames) : m_speakers(speakers)
++{
++  size_t size = 1;
++  while (size < frames)
++    size *= 2;
++  m_mask = size - 1;
++  m_samples.resize(speakers * size);
++}
++
++void Ring::Write(std::span<float* const> planes, size_t frames)
++{
++  // (longer than all of it: the last ones stay)
++  const size_t stride = planes.size() == 1 ? m_speakers : 1;
++  int64_t sound = NEVER;
++  for (size_t i = 0; i < m_speakers; ++i)
++  {
++    const float* sample = planes.empty() ? nullptr : planes.size() == 1 ? planes[0] + i : planes[i];
++    float* const to = &m_samples[i * Size()];
++    for (size_t n = 0; n < frames; ++n)
++    {
++      float value = sample ? sample[n * stride] : 0;
++      // One damaged sample must not stay in the filters. One too small to be a
++      // normal number would only make them slow.
++      if (!(std::abs(value) > 1.e-30f && std::abs(value) < 1.e30f))
++        value = 0;
++      else if (std::abs(value) > SILENCE)
++        sound = std::max(sound, m_end + static_cast<int64_t>(n));
++      to[(m_end + n) & m_mask] = value;
++    }
++  }
++  m_end += static_cast<int64_t>(frames);
++  m_begin = std::max(m_begin, m_end - static_cast<int64_t>(Size()));
++  m_lastSound = std::max(m_lastSound, sound);
++}
++
++void Ring::Read(size_t speaker, int64_t from, std::span<float> to) const
++{
++  const int64_t end = from + static_cast<int64_t>(to.size());
++  const int64_t first = std::clamp(m_begin, from, end);
++  const int64_t last = std::clamp(m_end, first, end);
++  std::fill(to.begin(), to.begin() + (first - from), 0.f);
++  std::fill(to.begin() + (last - from), to.end(), 0.f);
++  const float* const samples = &m_samples[speaker * Size()];
++  for (int64_t at = first; at < last;)
++  {
++    const size_t place = static_cast<size_t>(at) & m_mask;
++    const size_t count = std::min(static_cast<size_t>(last - at), Size() - place);
++    std::memcpy(&to[at - from], samples + place, count * sizeof(float));
++    at += static_cast<int64_t>(count);
++  }
++}
++
++void Ring::Clear()
++{
++  m_begin = m_end;
++  m_lastSound = NEVER;
++}
++
++void Ring::Take(const Ring& other)
++{
++  m_end = other.m_end;
++  m_begin = std::max(other.m_begin, m_end - static_cast<int64_t>(Size()));
++  m_lastSound = other.m_lastSound;
++  for (size_t i = 0; i < m_speakers; ++i)
++    for (int64_t at = m_begin; at < m_end;)
++    {
++      const size_t place = static_cast<size_t>(at) & m_mask;
++      const size_t count = std::min(static_cast<size_t>(m_end - at), Size() - place);
++      other.Read(i, at, {&m_samples[i * Size() + place], count});
++      at += static_cast<int64_t>(count);
++    }
++}
++
++Convolver::Floats Convolver::Allocate(size_t count)
++{
++  return Floats(static_cast<float*>(av_calloc(count, sizeof(float))));
++}
++
++Convolver::Convolver(const std::vector<std::vector<float>>& filters, std::vector<Path> paths)
++  : m_paths(std::move(paths))
++{
++  size_t longest = 0;
++  for (const auto& path : m_paths)
++  {
++    longest = std::max(longest, filters[path.filter].size());
++    if (std::find(m_inputs.begin(), m_inputs.end(), path.from) == m_inputs.end())
++      m_inputs.push_back(path.from);
++    if (std::find(m_outputs.begin(), m_outputs.end(), path.to) == m_outputs.end())
++      m_outputs.push_back(path.to);
++  }
++  if (longest == 0)
++    return;
++  m_block = BlockFor(longest);
++  m_parts = (longest + m_block - 1) / m_block;
++
++  const auto length = static_cast<int>(2 * m_block);
++  const float forward = 1;
++  const float inverse = 1.f / static_cast<float>(length);
++  AVTXContext* context = nullptr;
++  if (av_tx_init(&context, &m_forwardRun, AV_TX_FLOAT_RDFT, 0, length, &forward, 0) < 0)
++    return;
++  m_forward.reset(context);
++  context = nullptr;
++  if (av_tx_init(&context, &m_inverseRun, AV_TX_FLOAT_RDFT, 1, length, &inverse, 0) < 0)
++    return;
++  m_inverse.reset(context);
++
++  const size_t spectrum = 2 * m_block;
++  m_filters = Allocate(filters.size() * m_parts * spectrum);
++  m_sound = Allocate(m_inputs.size() * m_parts * spectrum);
++  m_now = Allocate(m_inputs.size() * spectrum);
++  m_rest = Allocate(m_outputs.size() * spectrum);
++  m_time = Allocate(spectrum + GROUP);
++  m_bins = Allocate(spectrum + 2 * GROUP);
++  m_sum = Allocate(spectrum);
++  if (!m_filters || !m_sound || !m_now || !m_rest || !m_time || !m_bins || !m_sum)
++    return;
++
++  for (size_t i = 0; i < filters.size(); ++i)
++    for (size_t part = 0; part * m_block < filters[i].size() && part < m_parts; ++part)
++    {
++      const size_t count = std::min(m_block, filters[i].size() - part * m_block);
++      std::memcpy(m_time.get(), &filters[i][part * m_block], count * sizeof(float));
++      std::fill(m_time.get() + count, m_time.get() + spectrum, 0.f);
++      Forward(Filter(i, part));
++    }
++  m_ready = true;
++}
++
++float* Convolver::Filter(size_t filter, size_t part) const
++{
++  return m_filters.get() + (filter * m_parts + part) * 2 * m_block;
++}
++
++float* Convolver::Sound(size_t input, size_t part) const
++{
++  const size_t slot = (m_newest + m_parts - (part - 1)) % m_parts;
++  return m_sound.get() + (input * m_parts + slot) * 2 * m_block;
++}
++
++void Convolver::Forward(float* spectrum)
++{
++  float* const bins = m_bins.get();
++  m_forwardRun(m_forward.get(), bins, m_time.get(), sizeof(float));
++  for (size_t bin = 0; bin < m_block; bin += GROUP)
++    for (size_t i = 0; i < GROUP; ++i)
++    {
++      spectrum[2 * bin + i] = bins[2 * (bin + i)];
++      spectrum[2 * bin + GROUP + i] = bins[2 * (bin + i) + 1];
++    }
++  // The first and the last bin are real. They share a place.
++  spectrum[GROUP] = bins[2 * m_block];
++}
++
++void Convolver::Add(float* sum, const float* a, const float* b, size_t block)
++{
++  const float first = sum[0] + a[0] * b[0];
++  const float last = sum[GROUP] + a[GROUP] * b[GROUP];
++  auto* to = reinterpret_cast<Group*>(sum);
++  const auto* x = reinterpret_cast<const Group*>(a);
++  const auto* y = reinterpret_cast<const Group*>(b);
++  for (size_t i = 0; i < 2 * block / GROUP; i += 2)
++  {
++    to[i] += x[i] * y[i] - x[i + 1] * y[i + 1];
++    to[i + 1] += x[i] * y[i + 1] + x[i + 1] * y[i];
++  }
++  sum[0] = first;
++  sum[GROUP] = last;
++}
++
++void Convolver::Start(int64_t at)
++{
++  m_start = at;
++  m_done = 0;
++  m_filled = 0;
++  m_toPrepare = m_parts - 1;
++  if (m_parts == 1)
++    Rest();
++}
++
++void Convolver::Prepare(const Ring& ring)
++{
++  if (m_toPrepare == 0)
++    return;
++  for (; m_toPrepare > 0; --m_toPrepare)
++  {
++    const int64_t from = m_start - static_cast<int64_t>(m_toPrepare * m_block);
++    const int64_t end = from + static_cast<int64_t>(m_block);
++    if (end > ring.End())
++      return;
++    if (end <= ring.Begin())
++      continue; // Nothing yet.
++    m_newest = (m_newest + 1) % m_parts;
++    for (size_t i = 0; i < m_inputs.size(); ++i)
++    {
++      ring.Read(m_inputs[i], from - static_cast<int64_t>(m_block), {m_time.get(), 2 * m_block});
++      Forward(Sound(i, 1));
++    }
++    ++m_filled;
++  }
++  Rest();
++}
++
++void Convolver::Rest()
++{
++  const size_t spectrum = 2 * m_block;
++  std::fill_n(m_rest.get(), m_outputs.size() * spectrum, 0.f);
++  for (const auto& path : m_paths)
++  {
++    const size_t to = std::find(m_outputs.begin(), m_outputs.end(), path.to) - m_outputs.begin();
++    const size_t from = std::find(m_inputs.begin(), m_inputs.end(), path.from) - m_inputs.begin();
++    for (size_t part = 1; part <= m_filled && part < m_parts; ++part)
++      Add(m_rest.get() + to * spectrum, Filter(path.filter, part), Sound(from, part), m_block);
++  }
++}
++
++void Convolver::Advance()
++{
++  const size_t spectrum = 2 * m_block;
++  m_newest = (m_newest + 1) % m_parts;
++  for (size_t i = 0; i < m_inputs.size(); ++i)
++    std::memcpy(Sound(i, 1), m_now.get() + i * spectrum, spectrum * sizeof(float));
++  m_filled = std::min(m_filled + 1, m_parts - 1);
++  m_start += static_cast<int64_t>(m_block);
++  m_done = 0;
++  Rest();
++}
++
++void Convolver::Play(const Ring& ring, size_t frames, std::span<float* const> planes)
++{
++  const size_t spectrum = 2 * m_block;
++  const size_t have = m_block + m_done + frames;
++  for (size_t i = 0; i < m_inputs.size(); ++i)
++  {
++    ring.Read(m_inputs[i], m_start - static_cast<int64_t>(m_block), {m_time.get(), have});
++    std::fill(m_time.get() + have, m_time.get() + spectrum, 0.f);
++    Forward(m_now.get() + i * spectrum);
++  }
++  for (size_t o = 0; o < m_outputs.size(); ++o)
++  {
++    float* sum = m_sum.get();
++    std::memcpy(sum, m_rest.get() + o * spectrum, spectrum * sizeof(float));
++    for (const auto& path : m_paths)
++    {
++      if (path.to != m_outputs[o])
++        continue;
++      const size_t from = std::find(m_inputs.begin(), m_inputs.end(), path.from) - m_inputs.begin();
++      Add(sum, Filter(path.filter, 0), m_now.get() + from * spectrum, m_block);
++    }
++    float* const bins = m_bins.get();
++    for (size_t bin = 0; bin < m_block; bin += GROUP, sum += 2 * GROUP)
++      for (size_t i = 0; i < GROUP; ++i)
++      {
++        bins[2 * (bin + i)] = sum[i];
++        bins[2 * (bin + i) + 1] = sum[GROUP + i];
++      }
++    bins[2 * m_block] = bins[1];
++    bins[2 * m_block + 1] = 0;
++    bins[1] = 0;
++    m_inverseRun(m_inverse.get(), m_time.get(), bins, 2 * sizeof(float));
++    std::memcpy(planes[m_outputs[o]], m_time.get() + m_block + m_done, frames * sizeof(float));
++  }
++  m_done += frames;
++  if (m_done == m_block)
++    Advance();
++}
++} // namespace AE::ROOM
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomConvolver.h b/xbmc/cores/AudioEngine/Utils/AERoomConvolver.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e09c208d17d7194bd427c6884411e99fed00e821
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AERoomConvolver.h
+@@ -0,0 +1,126 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <memory>
++#include <span>
++#include <vector>
++
++extern "C"
++{
++#include <libavutil/mem.h>
++#include <libavutil/tx.h>
++}
++
++namespace AE::ROOM
++{
++// The sound that came in, by the place of each frame since the start. It holds the
++// last ones, and silence stands for what it does not have.
++class Ring
++{
++public:
++  static constexpr int64_t NEVER = std::numeric_limits<int64_t>::min();
++
++  Ring(size_t speakers, size_t frames);
++  size_t Size() const { return m_mask + 1; }
++  int64_t Begin() const { return m_begin; } // The place of the oldest frame.
++  int64_t End() const { return m_end; } // And of the next one.
++  int64_t LastSound() const { return m_lastSound; } // Of the last frame that was not silence.
++  // One plane of interleaved samples, or one for each speaker. No planes: silence.
++  void Write(std::span<float* const> planes, size_t frames);
++  void Read(size_t speaker, int64_t from, std::span<float> to) const;
++  // Nothing came before the next frame.
++  void Clear();
++  // What another one holds, in the same places.
++  void Take(const Ring& other);
++
++private:
++  size_t m_speakers;
++  size_t m_mask;
++  std::vector<float> m_samples; // One speaker after another.
++  int64_t m_begin{0};
++  int64_t m_end{0};
++  int64_t m_lastSound{NEVER};
++};
++
++// Long filters, in blocks of the same length and in the frequency domain, without a
++// delay of its own: a block that is not complete yet is worked out with the frames
++// that there are, and again when the rest comes. The transform is FFmpeg's.
++class Convolver
++{
++public:
++  struct Path
++  {
++    size_t from; // The speaker whose sound goes in...
++    size_t to; // ... and the one that it is added to.
++    size_t filter;
++  };
++  // The filters start at their first sample. Not for the audio thread.
++  Convolver(const std::vector<std::vector<float>>& filters, std::vector<Path> paths);
++  explicit operator bool() const { return m_ready; }
++  size_t Block() const { return m_block; }
++
++  // The next frame to play is the one at that place, which may still have to come in.
++  void Start(int64_t at);
++  // What it needs of the sound before that place, as it comes in.
++  void Prepare(const Ring& ring);
++  // How many frames can be played at once.
++  size_t Room() const { return m_block - m_done; }
++  // The next frames of one plane for each speaker. Only those of its paths are written.
++  void Play(const Ring& ring, size_t frames, std::span<float* const> planes);
++  // As if there was sound in all of it, to measure what it costs.
++  void Fill()
++  {
++    m_filled = m_parts - 1;
++    Rest();
++  }
++
++private:
++  struct Free
++  {
++    void operator()(float* p) const { av_free(p); }
++    void operator()(AVTXContext* p) const { av_tx_uninit(&p); }
++  };
++  using Floats = std::unique_ptr<float[], Free>;
++  static Floats Allocate(size_t count);
++  // Spectra are kept as groups of real parts and then of imaginary parts.
++  void Forward(float* spectrum);
++  static void Add(float* sum, const float* a, const float* b, size_t block);
++  float* Filter(size_t filter, size_t part) const;
++  float* Sound(size_t input, size_t part) const; // 1: the last complete block.
++  void Advance();
++  void Rest();
++
++  std::vector<Path> m_paths;
++  std::vector<size_t> m_inputs; // The speakers that go in.
++  std::vector<size_t> m_outputs;
++  size_t m_block{0};
++  size_t m_parts{0};
++  bool m_ready{false};
++  std::unique_ptr<AVTXContext, Free> m_forward;
++  std::unique_ptr<AVTXContext, Free> m_inverse;
++  av_tx_fn m_forwardRun{};
++  av_tx_fn m_inverseRun{};
++  Floats m_filters;
++  Floats m_sound; // The spectrum of each block that came in, the newest at m_newest.
++  Floats m_now; // Of the block that is being played.
++  Floats m_rest; // For each output, what the complete blocks add to this one.
++  Floats m_time;
++  Floats m_bins;
++  Floats m_sum;
++  size_t m_newest{0};
++  size_t m_filled{0}; // Blocks before this one that hold sound.
++  int64_t m_start{0}; // Of this block.
++  size_t m_done{0}; // Frames of it that were played.
++  size_t m_toPrepare{0};
++};
++} // namespace AE::ROOM
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp b/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f07085cceb5bbf784a6f683b0b6c24a19a527ab
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp
+@@ -0,0 +1,346 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AERoomDesign.h"
++
++#include <algorithm>
++#include <cmath>
++#include <complex>
++#include <map>
++#include <numbers>
++#include <numeric>
++#include <tuple>
++
++extern "C"
++{
++#include <libavutil/channel_layout.h>
++#include <libavutil/opt.h>
++#include <libswresample/swresample.h>
++}
++
++namespace AE::ROOM
++{
++namespace
++{
++// Where the sound of a speaker is in an output. With one pair of surrounds, some
++// systems call it the back and others the side: a correction that only has the other
++// pair means this one.
++std::optional<size_t> Place(AEChannel speaker,
++                            std::span<const AEChannel> output,
++                            const Version& version)
++{
++  static constexpr std::pair<AEChannel, AEChannel> SAME[]{
++      {AE_CH_BL, AE_CH_SL}, {AE_CH_BR, AE_CH_SR}, {AE_CH_SL, AE_CH_BL}, {AE_CH_SR, AE_CH_BR}};
++  const auto find = [&](AEChannel wanted) -> std::optional<size_t>
++  {
++    const auto found = std::find(output.begin(), output.end(), wanted);
++    return found == output.end() ? std::nullopt : std::optional<size_t>(found - output.begin());
++  };
++  if (const auto own = find(speaker))
++    return own;
++  for (const auto& [name, other] : SAME)
++    if (name == speaker &&
++        std::none_of(version.routes.begin(), version.routes.end(),
++                     [&](const Route& route) { return route.from == other || route.to == other; }))
++      return find(other);
++  return {};
++}
++
++// The version for this rate. Otherwise one that has more, which loses nothing.
++const Version& Closest(const Room& room, unsigned int sampleRate)
++{
++  for (const auto& version : room.versions)
++    if (version.sampleRate >= sampleRate)
++      return version;
++  return room.versions.back();
++}
++
++// The same filter for another rate. It keeps a little silence before it: the first
++// sample of a filter that starts with its main sound is not one moment any more.
++std::vector<float> Resample(const std::vector<float>& filter, unsigned int from, unsigned int to)
++{
++  const unsigned int same = std::gcd(from, to);
++  const unsigned int in = from / same;
++  const unsigned int out = to / same;
++  // (as many as half of what the resampler looks at, in groups of `in` frames)
++  const size_t kept = 64 / std::min(in, out) + 1;
++  const size_t dropped = kept;
++  std::vector<double> source((kept + dropped) * in);
++  source.insert(source.end(), filter.begin(), filter.end());
++  source.resize(source.size() + (dropped + kept) * in);
++
++  SwrContext* context = nullptr;
++  const AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
++  std::vector<float> made;
++  if (swr_alloc_set_opts2(&context, &mono, AV_SAMPLE_FMT_DBL, static_cast<int>(to), &mono,
++                          AV_SAMPLE_FMT_DBL, static_cast<int>(from), 0, nullptr) == 0)
++  {
++    av_opt_set_int(context, "filter_size", 128, 0);
++    av_opt_set_int(context, "exact_rational", 1, 0);
++    av_opt_set_int(context, "linear_interp", 0, 0);
++    av_opt_set_double(context, "cutoff", 0.97, 0);
++    av_opt_set_sample_fmt(context, "internal_sample_fmt", AV_SAMPLE_FMT_DBLP, 0);
++    if (swr_init(context) == 0)
++    {
++      std::vector<double> result(source.size() * to / from + 4096);
++      const auto* bytes = reinterpret_cast<const uint8_t*>(source.data());
++      auto* place = reinterpret_cast<uint8_t*>(result.data());
++      const int first = swr_convert(context, &place, static_cast<int>(result.size()), &bytes,
++                                    static_cast<int>(source.size()));
++      if (first >= 0)
++      {
++        place = reinterpret_cast<uint8_t*>(result.data() + first);
++        const int last =
++            swr_convert(context, &place, static_cast<int>(result.size()) - first, nullptr, 0);
++        result.resize(first + std::max(last, 0));
++        const size_t skip = dropped * out;
++        // Each sample of a filter stands for less time at a higher rate.
++        for (size_t i = skip; i < result.size(); ++i)
++          made.push_back(static_cast<float>(result[i] * from / to));
++      }
++    }
++  }
++  swr_free(&context);
++  return made;
++}
++
++// How loud a filter makes each frequency, on top of what `levels` has: the first half of a
++// transform of `length` points. FFmpeg has no fast way for more than PART of them, so that a
++// longer one is made of several.
++constexpr int PART = 65536;
++bool AddLevels(const std::vector<float>& filter,
++               double gain,
++               int length,
++               std::vector<double>& levels)
++{
++  const int part = std::min(length, PART);
++  const int parts = length / part;
++  AVTXContext* context = nullptr;
++  av_tx_fn run{};
++  const double scale = 1;
++  if (av_tx_init(&context, &run, AV_TX_DOUBLE_FFT, 0, part, &scale, AV_TX_UNALIGNED) < 0)
++    return false;
++  std::vector<std::complex<double>> time(part + 16);
++  std::vector<std::complex<double>> bins(part + 16);
++  for (int first = 0; first < parts; ++first)
++  {
++    std::fill(time.begin(), time.end(), 0.);
++    const auto turn = std::polar(1., -2 * std::numbers::pi * first / length);
++    std::complex<double> now = 1;
++    for (size_t i = 0; i < filter.size(); ++i)
++    {
++      if (i % 1024 == 0)
++        now = std::polar(1., -2 * std::numbers::pi * first * static_cast<double>(i) / length);
++      time[i % part] += static_cast<double>(filter[i]) * now;
++      now *= turn;
++    }
++    run(context, bins.data(), time.data(), sizeof(std::complex<double>));
++    for (int i = 0; i < part && i * parts + first < static_cast<int>(levels.size()); ++i)
++      levels[i * parts + first] += gain * std::abs(bins[i]);
++  }
++  av_tx_uninit(&context);
++  return true;
++}
++
++// The loudest that the sum of some filters can make a frequency, whatever each one gets.
++double Loudest(const Version& version, const std::vector<const Route*>& routes)
++{
++  size_t longest = 0;
++  for (const auto* route : routes)
++    longest = std::max(longest, version.filters[route->filter].size());
++  int length = 64;
++  while (static_cast<size_t>(length) < 4 * longest)
++    length *= 2;
++  std::vector<double> levels(length / 2 + 1);
++  for (const auto* route : routes)
++    if (!AddLevels(version.filters[route->filter], std::abs(route->level), length, levels))
++      return 1;
++
++  const auto top = std::max_element(levels.begin(), levels.end());
++  double best = *top;
++  // The highest point can be between two of these.
++  const auto exact = [&](double place)
++  {
++    double sum = 0;
++    const auto turn = std::polar(1., -2 * std::numbers::pi * place / length);
++    for (const auto* route : routes)
++    {
++      const auto& filter = version.filters[route->filter];
++      std::complex<double> total = 0;
++      for (auto value = filter.rbegin(); value != filter.rend(); ++value)
++        total = total * turn + static_cast<double>(*value);
++      sum += std::abs(route->level) * std::abs(total);
++    }
++    return sum;
++  };
++  double low = static_cast<double>(top - levels.begin()) - 1;
++  double high = low + 2;
++  for (int i = 0; i < 12; ++i)
++  {
++    const double a = low + (high - low) / 3;
++    const double b = high - (high - low) / 3;
++    const double x = exact(a);
++    const double y = exact(b);
++    best = std::max({best, x, y});
++    (x < y ? low : high) = x < y ? a : b;
++  }
++  return best;
++}
++
++size_t Peak(const std::vector<float>& filter)
++{
++  return std::max_element(filter.begin(), filter.end(),
++                          [](float a, float b) { return std::abs(a) < std::abs(b); }) -
++         filter.begin();
++}
++} // namespace
++
++std::optional<Heard> Listen(const Room& room,
++                            std::span<const AEChannel> speakers,
++                            unsigned int sampleRate)
++{
++  if (room.versions.empty())
++    return {};
++  const auto& version = Closest(room, sampleRate);
++  Heard heard{&version, std::vector<std::vector<const Route*>>(speakers.size())};
++  bool any = false;
++  for (const auto& route : version.routes)
++  {
++    if (route.from == AE_CH_NULL)
++    {
++      for (auto& speaker : heard.speakers)
++        speaker.push_back(&route);
++      any |= !speakers.empty();
++      continue;
++    }
++    const auto from = Place(route.from, speakers, version);
++    const auto to = Place(route.to, speakers, version);
++    if (from && to)
++    {
++      heard.speakers[*to].push_back(&route);
++      any = true;
++    }
++    // Sound that this output has would go nowhere.
++    else if (from)
++      return {};
++  }
++  return any ? std::optional(std::move(heard)) : std::nullopt;
++}
++
++std::optional<Plan> Prepare(const Room& room,
++                            std::span<const AEChannel> speakers,
++                            unsigned int sampleRate)
++{
++  const auto heard = Listen(room, speakers, sampleRate);
++  if (!heard)
++    return {};
++  const auto& version = *heard->version;
++  const float lowered = static_cast<float>(std::pow(10., -room.loweredDb / 20));
++  std::vector<std::vector<float>> made(version.filters.size());
++
++  Plan plan;
++  std::map<std::tuple<size_t, double, double>, size_t> known;
++  std::optional<size_t> first; // When the first speaker gives its main sound.
++  std::optional<size_t> subwoofer;
++  for (size_t to = 0; to < speakers.size(); ++to)
++  {
++    float loudest = 0;
++    size_t main = 0;
++    for (const auto* route : heard->speakers[to])
++    {
++      auto& filter = made[route->filter];
++      if (filter.empty())
++        filter = version.sampleRate == sampleRate
++                     ? version.filters[route->filter]
++                     : Resample(version.filters[route->filter], version.sampleRate, sampleRate);
++      if (filter.empty())
++        return {};
++      const auto [entry, added] =
++          known.try_emplace({route->filter, route->level, route->delayMs}, plan.filters.size());
++      if (added)
++      {
++        const auto delay = std::lround(route->delayMs * sampleRate / 1000);
++        auto& taps = plan.filters.emplace_back(delay);
++        for (const float value : filter)
++          taps.push_back(static_cast<float>(static_cast<double>(value) * route->level) * lowered);
++      }
++      const size_t from = route->from == AE_CH_NULL ? to : *Place(route->from, speakers, version);
++      plan.paths.push_back({from, to, entry->second});
++      const auto& taps = plan.filters[entry->second];
++      const size_t peak = Peak(taps);
++      if (std::abs(taps[peak]) > loudest)
++      {
++        loudest = std::abs(taps[peak]);
++        main = peak;
++      }
++    }
++    if (heard->speakers[to].empty())
++      continue;
++    auto& when = speakers[to] == AE_CH_LFE ? subwoofer : first;
++    when = std::min(when.value_or(main), main);
++  }
++  plan.delay = first.value_or(subwoofer.value_or(0));
++  plan.speakers.assign(speakers.size(), {plan.delay, lowered});
++  plan.length = plan.delay + 1;
++  for (const auto& taps : plan.filters)
++  {
++    const float quiet = std::abs(taps[Peak(taps)]) * 1.e-5f;
++    const auto last =
++        std::find_if(taps.rbegin(), taps.rend(), [&](float tap) { return std::abs(tap) > quiet; });
++    plan.length = std::max<size_t>(plan.length, taps.rend() - last);
++  }
++  return plan;
++}
++
++double MissingDb(const Room& room)
++{
++  double loudest = 1;
++  for (const auto& version : room.versions)
++  {
++    std::map<AEChannel, std::vector<const Route*>> speakers;
++    for (const auto& route : version.routes)
++      speakers[route.to].push_back(&route);
++    for (const auto& [speaker, routes] : speakers)
++      loudest = std::max(loudest, Loudest(version, routes));
++  }
++  const double missing = 20 * std::log10(loudest);
++  return missing <= 0.05 ? 0 : std::ceil(missing * 10 - 1.e-5) / 10;
++}
++
++std::unique_ptr<Processor> Correction::Make(const Room* room, const SOUND::Output& output)
++{
++  bool refused = false;
++  if (auto plan = room ? Prepare(*room, output.speakers, output.sampleRate) : std::nullopt)
++  {
++    auto processor = std::make_unique<Processor>(std::move(*plan), output.sampleRate);
++    if (processor->Cost() < MAX_COST)
++      return processor;
++    refused = true;
++  }
++  return std::make_unique<Processor>(Plan{std::vector<Plan::Plain>(output.speakers.size())},
++                                     output.sampleRate, refused);
++}
++
++std::string Correction::Write(const Choice& choice)
++{
++  return (choice.on ? " on\n" : " off\n") + Pack(*choice.filters);
++}
++
++std::optional<Choice> Correction::Parse(std::string text)
++{
++  const bool on = text.starts_with(" on\n");
++  if (!on && !text.starts_with(" off\n"))
++    return {};
++  auto room = Unpack(std::string_view(text).substr(on ? 4 : 5));
++  if (!room)
++    return {};
++  return Choice{std::make_shared<const Room>(std::move(*room)), on};
++}
++} // namespace AE::ROOM
++
++template class AE::SOUND::Control<AE::ROOM::Correction>;
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomDesign.h b/xbmc/cores/AudioEngine/Utils/AERoomDesign.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1941cb00441c4614cb9e14667f5fd2834643a22
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AERoomDesign.h
+@@ -0,0 +1,63 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPcmControl.h"
++#include "AERoomFile.h"
++#include "AERoomProcessor.h"
++
++#include <memory>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++
++namespace AE::ROOM
++{
++// What an output does with a correction, at its rate and for its speakers. A speaker
++// without a filter waits for the others. Nothing: it sends sound to a speaker that this
++// output does not have, or it is for none of them. Not for the audio thread.
++[[nodiscard]] std::optional<Plan> Prepare(const Room& room,
++                                          std::span<const AEChannel> speakers,
++                                          unsigned int sampleRate);
++
++// Which filter each speaker has, for people. Nothing, as above.
++struct Heard
++{
++  const Version* version;
++  std::vector<std::vector<const Route*>> speakers; // The routes that end in each one.
++};
++[[nodiscard]] std::optional<Heard> Listen(const Room& room,
++                                          std::span<const AEChannel> speakers,
++                                          unsigned int sampleRate);
++
++// How far the volume has to go down, in steps of 0.1 dB, so that no speaker gets louder
++// at any frequency.
++[[nodiscard]] double MissingDb(const Room& room);
++
++// A processor busy for more than this with one thing cannot be trusted to reach the end
++// of a film without a cut.
++constexpr double MAX_COST = 0.5;
++
++struct Correction
++{
++  using Content = Room;
++  using Processor = ROOM::Processor;
++  static std::unique_ptr<Processor> Make(const Room* room, const SOUND::Output& output);
++
++  static constexpr std::string_view TITLE = "LibreELEC Hades room correction 1 ";
++  static constexpr size_t MAX_FILE = MAX_BYTES + 1024 * 1024;
++  static std::string Write(const SOUND::Choice<Room>& choice);
++  static std::optional<SOUND::Choice<Room>> Parse(std::string text);
++};
++using Choice = SOUND::Choice<Room>;
++using Control = SOUND::Control<Correction>;
++} // namespace AE::ROOM
++
++extern template class AE::SOUND::Control<AE::ROOM::Correction>;
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomFile.cpp b/xbmc/cores/AudioEngine/Utils/AERoomFile.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d56aec467cf0db2ce9444b95701dce52ad36f375
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AERoomFile.cpp
+@@ -0,0 +1,675 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AERoomFile.h"
++
++#include "AEPeqImport.h"
++#include "AERoomDesign.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <charconv>
++#include <cmath>
++#include <cstring>
++#include <utility>
++
++namespace AE::ROOM
++{
++namespace
++{
++template<class T>
++T Little(std::string_view bytes, size_t at)
++{
++  T value{};
++  for (size_t i = 0; i < sizeof(T); ++i)
++    value |= static_cast<T>(static_cast<unsigned char>(bytes[at + i])) << (8 * i);
++  return value;
++}
++
++// The speakers in the order in which WAV files number them. Those above the head and
++// the ones that no output of Kodi has are missing.
++constexpr std::pair<unsigned int, AEChannel> PLACES[]{
++    {0, AE_CH_FL},   {1, AE_CH_FR},   {2, AE_CH_FC}, {3, AE_CH_LFE}, {4, AE_CH_BL}, {5, AE_CH_BR},
++    {6, AE_CH_FLOC}, {7, AE_CH_FROC}, {8, AE_CH_BC}, {9, AE_CH_SL},  {10, AE_CH_SR}};
++
++// Which speaker each channel is for. None: nobody can know.
++std::vector<AEChannel> Speakers(size_t count, uint32_t mask)
++{
++  if (mask == 0)
++    mask = count == 2 ? 0x3 : count == 6 ? 0x3f : count == 8 ? 0x63f : 0;
++  std::vector<AEChannel> speakers;
++  for (const auto& [bit, speaker] : PLACES)
++    if (mask & (1U << bit))
++    {
++      speakers.push_back(speaker);
++      mask &= ~(1U << bit);
++    }
++  if (mask != 0 || speakers.size() != count)
++    return {};
++  return speakers;
++}
++
++bool Silent(const std::vector<float>& filter)
++{
++  return std::all_of(filter.begin(), filter.end(), [](float value) { return value == 0; });
++}
++
++// The lines of a text, without what editors leave around them.
++struct Lines
++{
++  std::string_view text;
++  size_t number{0};
++  std::optional<std::string_view> Next()
++  {
++    if (text.empty())
++      return {};
++    ++number;
++    const auto end = text.find('\n');
++    auto line = text.substr(0, end);
++    text.remove_prefix(std::min(text.size(), line.size() + 1));
++    const auto first = line.find_first_not_of(" \t\r");
++    if (first == line.npos)
++      return std::string_view{};
++    return line.substr(first, line.find_last_not_of(" \t\r") + 1 - first);
++  }
++};
++
++std::vector<std::string_view> Words(std::string_view line)
++{
++  std::vector<std::string_view> words;
++  while (true)
++  {
++    line.remove_prefix(std::min(line.find_first_not_of(" \t"), line.size()));
++    if (line.empty())
++      return words;
++    words.push_back(line.substr(0, line.find_first_of(" \t")));
++    line.remove_prefix(words.back().size());
++  }
++}
++
++template<class T>
++bool Number(std::string_view word, T& value, int base = 10)
++{
++  const auto [end, error] = std::from_chars(word.data(), word.data() + word.size(), value, base);
++  return error == std::errc() && end == word.data() + word.size();
++}
++
++bool Number(std::string_view word, double& value)
++{
++  const auto [end, error] =
++      std::from_chars(word.data(), word.data() + word.size(), value, std::chars_format::fixed);
++  return error == std::errc() && end == word.data() + word.size() && std::isfinite(value);
++}
++
++// What editors for Windows put before a text.
++std::string_view WithoutMark(std::string_view text)
++{
++  return text.starts_with("\xef\xbb\xbf") ? text.substr(3) : text;
++}
++
++// The folder that a file had on the computer where it was made says nothing here.
++std::string WithoutFolder(std::string_view name)
++{
++  return std::string(name.substr(name.find_last_of("/\\") + 1));
++}
++
++// "1.5": channel 1, half of it.
++bool Share(std::string_view word, size_t channels, size_t& channel, double& level)
++{
++  const double sign = word.starts_with('-') ? -1 : 1;
++  if (sign < 0)
++    word.remove_prefix(1);
++  const auto point = word.find('.');
++  if (!Number(word.substr(0, point), channel) || channel >= channels)
++    return false;
++  level = 0;
++  if (point != word.npos && word.size() > point + 1 &&
++      !Number("0" + std::string(word.substr(point)), level))
++    return false;
++  // (the manual of Convolver asks for "-0.99999" there: its "-0.0" is as "0.0")
++  if (sign < 0 && channel == 0 && level == 0)
++    return false;
++  level = sign * (level == 0 ? 1 : level);
++  return true;
++}
++} // namespace
++
++std::variant<Problem, Wave> ReadWave(std::string_view bytes)
++{
++  constexpr size_t HEAD = 12;
++  constexpr size_t CHUNK = 8;
++  if (bytes.size() < HEAD || bytes.substr(0, 4) != "RIFF" || bytes.substr(8, 4) != "WAVE")
++    return Problem{Code::WAVE};
++  std::string_view format;
++  std::optional<std::string_view> data;
++  for (size_t at = HEAD; at + CHUNK <= bytes.size() && !data;)
++  {
++    const auto name = bytes.substr(at, 4);
++    const size_t size = Little<uint32_t>(bytes, at + 4);
++    at += CHUNK;
++    if (size > bytes.size() - at)
++      return Problem{Code::DAMAGED};
++    if (name == "fmt ")
++      format = bytes.substr(at, size);
++    else if (name == "data")
++      data = bytes.substr(at, size);
++    at += size + (size & 1);
++  }
++  if (format.size() < 16 || !data)
++    return Problem{Code::WAVE};
++
++  Wave wave;
++  auto kind = Little<uint16_t>(format, 0);
++  const size_t channels = Little<uint16_t>(format, 2);
++  wave.sampleRate = Little<uint32_t>(format, 4);
++  const size_t frame = Little<uint16_t>(format, 12);
++  const size_t bits = Little<uint16_t>(format, 14);
++  if (kind == 0xfffe && format.size() >= 40)
++  {
++    wave.mask = Little<uint32_t>(format, 20);
++    // What the kind means is told by its first two bytes, if the rest is as always.
++    kind = Little<uint16_t>(format, 24);
++    if (format.substr(26, 14) != std::string_view("\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71", 14))
++      return Problem{Code::WAVE};
++  }
++  const bool real = kind == 3;
++  if ((!real && kind != 1) ||
++      (real ? bits != 32 && bits != 64 : bits != 16 && bits != 24 && bits != 32) || channels == 0 ||
++      channels > AE_CH_MAX || frame != channels * bits / 8 || wave.sampleRate < MIN_RATE ||
++      wave.sampleRate > MAX_RATE)
++    return Problem{Code::WAVE};
++  if (data->size() % frame != 0)
++    return Problem{Code::DAMAGED};
++  const size_t frames = data->size() / frame;
++  if (frames == 0)
++    return Problem{Code::SILENT};
++  if (static_cast<double>(frames) > MAX_SECONDS * wave.sampleRate)
++    return Problem{Code::TOO_LONG};
++
++  wave.channels.assign(channels, std::vector<float>(frames));
++  const size_t width = bits / 8;
++  for (size_t n = 0; n < frames; ++n)
++    for (size_t i = 0; i < channels; ++i)
++    {
++      const size_t at = n * frame + i * width;
++      double value;
++      if (real)
++        value = width == 4 ? static_cast<double>(std::bit_cast<float>(Little<uint32_t>(*data, at)))
++                           : std::bit_cast<double>(Little<uint64_t>(*data, at));
++      else
++      {
++        uint32_t sample = 0;
++        for (size_t byte = 0; byte < width; ++byte)
++          sample |= static_cast<uint32_t>(static_cast<unsigned char>((*data)[at + byte]))
++                    << (32 - bits + 8 * byte);
++        value = static_cast<int32_t>(sample) / 2147483648.;
++      }
++      // (written to also refuse what is not a number)
++      if (!(std::abs(value) < 1.e6))
++        return Problem{Code::DAMAGED};
++      wave.channels[i][n] = static_cast<float>(value);
++    }
++  return wave;
++}
++
++std::variant<Problem, Version> ForSpeakers(Wave wave)
++{
++  Version version{wave.sampleRate, std::move(wave.channels), {}};
++  std::vector<AEChannel> speakers{AE_CH_NULL};
++  if (version.filters.size() > 1)
++    speakers = Speakers(version.filters.size(), wave.mask);
++  if (speakers.empty())
++    return Problem{Code::SPEAKERS, version.filters.size()};
++  // A program that measured fewer speakers leaves the others silent. They keep their sound.
++  for (size_t i = 0; i < speakers.size(); ++i)
++    if (!Silent(version.filters[i]))
++      version.routes.push_back({speakers[i], speakers[i], i});
++  if (version.routes.empty())
++    return Problem{Code::SILENT};
++  return version;
++}
++
++std::variant<Problem, Recipe> ReadRecipe(std::string_view text)
++{
++  Lines lines{WithoutMark(text)};
++  const auto wrong = [&] { return Problem{Code::LINE, std::max<size_t>(lines.number, 1)}; };
++
++  Recipe recipe;
++  size_t inputs = 0;
++  size_t outputs = 0;
++  uint32_t mask = 0;
++  const auto head = lines.Next();
++  const auto words = Words(head.value_or(""));
++  if (words.size() < 3 || words.size() > 4 || !Number(words[0], recipe.sampleRate) ||
++      !Number(words[1], inputs) || !Number(words[2], outputs) || recipe.sampleRate < MIN_RATE ||
++      recipe.sampleRate > MAX_RATE)
++    return wrong();
++  if (words.size() == 4)
++  {
++    // Always hexadecimal, and Convolver writes it without "0x".
++    const bool marked = words[3].starts_with("0x") || words[3].starts_with("0X");
++    if (!Number(words[3].substr(marked ? 2 : 0), mask, 16))
++      return wrong();
++  }
++  // The mask says what comes out. What goes in is the same, or the usual for its number.
++  const auto to = Speakers(outputs, mask);
++  const auto from = inputs == outputs ? to : Speakers(inputs, 0);
++  if (to.empty() || from.empty())
++    return Problem{Code::SPEAKERS, to.empty() ? outputs : inputs};
++
++  std::vector<double> delays[2];
++  for (const size_t side : {0, 1})
++  {
++    const auto line = lines.Next();
++    for (const auto word : Words(line.value_or("")))
++      if (!Number(word, delays[side].emplace_back()) || delays[side].back() < 0 ||
++          delays[side].back() > 1000)
++        return wrong();
++    if (delays[side].size() != (side == 0 ? inputs : outputs))
++      return wrong();
++  }
++
++  size_t routes = 0;
++  while (auto line = lines.Next())
++  {
++    if (line->empty())
++      continue;
++    Recipe::Part part{WithoutFolder(*line), lines.number, 0, {}};
++    const auto channel = lines.Next();
++    if (part.file.empty() || !channel || !Number(*channel, part.channel))
++      return wrong();
++    std::vector<std::pair<size_t, double>> shares[2];
++    for (const size_t side : {0, 1})
++    {
++      const auto list = lines.Next();
++      for (const auto word : Words(list.value_or("")))
++      {
++        auto& [which, level] = shares[side].emplace_back();
++        if (!Share(word, side == 0 ? inputs : outputs, which, level))
++          return wrong();
++      }
++      if (shares[side].empty())
++        return wrong();
++    }
++    for (const auto& [in, taken] : shares[0])
++      for (const auto& [out, given] : shares[1])
++        part.routes.push_back(
++            {from[in], to[out], 0, taken * given, delays[0][in] + delays[1][out]});
++    routes += part.routes.size();
++    if (routes > MAX_ROUTES)
++      return wrong();
++    recipe.parts.push_back(std::move(part));
++  }
++  if (recipe.parts.empty())
++    return wrong();
++  return recipe;
++}
++
++std::vector<Listed> ReadList(std::string_view text)
++{
++  Lines lines{WithoutMark(text)};
++  std::vector<Listed> files;
++  while (const auto line = lines.Next())
++  {
++    if (line->empty())
++      continue;
++    // The first line of any other text is of numbers.
++    const auto kind = line->substr(std::min(line->rfind('.'), line->size() - 1) + 1);
++    if (files.empty() && !PEQ::detail::Is(kind, "wav") && !PEQ::detail::Is(kind, "cfg") &&
++        !PEQ::detail::Is(kind, "txt"))
++      return {};
++    files.push_back({WithoutFolder(*line), lines.number});
++  }
++  return files;
++}
++
++std::vector<Named> OtherRates(std::string_view name, unsigned int sampleRate)
++{
++  // The ways to write each one.
++  static constexpr std::pair<unsigned int, std::array<std::string_view, 4>> RATES[]{
++      {32000, {"32000", "32", "32", "32"}},      {44100, {"44100", "44.1", "44_1", "44"}},
++      {48000, {"48000", "48", "48", "48"}},      {88200, {"88200", "88.2", "88_2", "88"}},
++      {96000, {"96000", "96", "96", "96"}},      {176400, {"176400", "176.4", "176_4", "176"}},
++      {192000, {"192000", "192", "192", "192"}}, {352800, {"352800", "352.8", "352_8", "352"}},
++      {384000, {"384000", "384", "384", "384"}}};
++  const auto digit = [&](size_t at)
++  { return at < name.size() && name[at] >= '0' && name[at] <= '9'; };
++  std::vector<Named> others;
++  const auto own = std::find_if(std::begin(RATES), std::end(RATES),
++                                [&](const auto& rate) { return rate.first == sampleRate; });
++  if (own == std::end(RATES))
++    return others;
++  for (size_t way = 0; way < own->second.size(); ++way)
++  {
++    const auto word = own->second[way];
++    for (size_t at = name.rfind(word); at != name.npos;
++         at = at ? name.rfind(word, at - 1) : name.npos)
++    {
++      if ((at && digit(at - 1)) || digit(at + word.size()))
++        continue;
++      for (const auto& [rate, words] : RATES)
++      {
++        if (rate == sampleRate)
++          continue;
++        std::string other(name.substr(0, at));
++        other += words[way];
++        other += name.substr(at + word.size());
++        if (std::none_of(others.begin(), others.end(),
++                         [&](const Named& known) { return known.name == other; }))
++          others.push_back({rate, std::move(other)});
++      }
++      break;
++    }
++  }
++  return others;
++}
++
++namespace
++{
++template<class T>
++void Put(std::string& bytes, T value)
++{
++  for (size_t i = 0; i < sizeof(T); ++i)
++    bytes += static_cast<char>(value >> (8 * i));
++}
++
++// Takes them from the start of what is left. Nothing more once something was missing.
++struct Reader
++{
++  std::string_view bytes;
++  bool good{true};
++  std::string_view Take(size_t count)
++  {
++    good &= count <= bytes.size();
++    const auto taken = bytes.substr(0, good ? count : 0);
++    bytes.remove_prefix(taken.size());
++    return taken;
++  }
++  template<class T>
++  T Number()
++  {
++    const auto taken = Take(sizeof(T));
++    return good ? Little<T>(taken, 0) : T{};
++  }
++  double Real(double least, double most)
++  {
++    const auto value = std::bit_cast<double>(Number<uint64_t>());
++    good &= value >= least && value <= most;
++    return value;
++  }
++  // A speaker by its place in a WAV file.
++  AEChannel Speaker()
++  {
++    const auto place = Number<uint8_t>();
++    if (place == EVERY)
++      return AE_CH_NULL;
++    for (const auto& [number, speaker] : PLACES)
++      if (number == place)
++        return speaker;
++    good = false;
++    return AE_CH_NULL;
++  }
++  static constexpr uint8_t EVERY = 0xff;
++};
++
++uint8_t Number(AEChannel speaker)
++{
++  for (const auto& [number, known] : PLACES)
++    if (known == speaker)
++      return static_cast<uint8_t>(number);
++  return Reader::EVERY;
++}
++} // namespace
++
++std::string Pack(const Room& room)
++{
++  std::string bytes;
++  Put(bytes, static_cast<uint32_t>(room.name.size()));
++  bytes += room.name;
++  Put(bytes, std::bit_cast<uint64_t>(room.loweredDb));
++  Put(bytes, static_cast<uint32_t>(room.versions.size()));
++  for (const auto& version : room.versions)
++  {
++    Put(bytes, static_cast<uint32_t>(version.sampleRate));
++    Put(bytes, static_cast<uint32_t>(version.filters.size()));
++    for (const auto& filter : version.filters)
++    {
++      Put(bytes, static_cast<uint32_t>(filter.size()));
++      for (const float value : filter)
++        Put(bytes, std::bit_cast<uint32_t>(value));
++    }
++    Put(bytes, static_cast<uint32_t>(version.routes.size()));
++    for (const auto& route : version.routes)
++    {
++      bytes += static_cast<char>(Number(route.from));
++      bytes += static_cast<char>(Number(route.to));
++      Put(bytes, static_cast<uint32_t>(route.filter));
++      Put(bytes, std::bit_cast<uint64_t>(route.level));
++      Put(bytes, std::bit_cast<uint64_t>(route.delayMs));
++    }
++  }
++  return bytes;
++}
++
++std::optional<Room> Unpack(std::string_view bytes)
++{
++  Reader reader{bytes};
++  Room room;
++  room.name = reader.Take(reader.Number<uint32_t>());
++  room.loweredDb = reader.Real(0, 200);
++  const auto versions = reader.Number<uint32_t>();
++  for (uint32_t i = 0; i < versions && reader.good; ++i)
++  {
++    auto& version = room.versions.emplace_back();
++    version.sampleRate = reader.Number<uint32_t>();
++    if (version.sampleRate < MIN_RATE || version.sampleRate > MAX_RATE ||
++        (i && version.sampleRate <= room.versions[i - 1].sampleRate))
++      return {};
++    const auto filters = reader.Number<uint32_t>();
++    for (uint32_t f = 0; f < filters && reader.good; ++f)
++    {
++      const auto taps = reader.Number<uint32_t>();
++      const auto data = reader.Take(size_t{4} * taps);
++      if (!reader.good || taps == 0 || taps > MAX_SECONDS * version.sampleRate)
++        return {};
++      auto& filter = version.filters.emplace_back(taps);
++      for (size_t n = 0; n < taps; ++n)
++      {
++        filter[n] = std::bit_cast<float>(Little<uint32_t>(data, 4 * n));
++        if (!(std::abs(filter[n]) < 1.e6f))
++          return {};
++      }
++    }
++    const auto routes = reader.Number<uint32_t>();
++    if (routes == 0 || routes > MAX_ROUTES)
++      return {};
++    for (uint32_t r = 0; r < routes && reader.good; ++r)
++    {
++      auto& route = version.routes.emplace_back();
++      route.from = reader.Speaker();
++      route.to = reader.Speaker();
++      route.filter = reader.Number<uint32_t>();
++      route.level = reader.Real(-1.e6, 1.e6);
++      route.delayMs = reader.Real(0, 2000);
++      if (route.filter >= version.filters.size() ||
++          (route.from == AE_CH_NULL) != (route.to == AE_CH_NULL))
++        return {};
++    }
++  }
++  if (!reader.good || !reader.bytes.empty() || room.versions.empty())
++    return {};
++  return room;
++}
++
++#if defined(TARGET_LINUX)
++namespace
++{
++std::variant<Problem, std::string> Read(const std::string& path, const std::atomic<bool>& stop)
++{
++  auto read = PEQ::ReadLocal(path, MAX_BYTES, stop);
++  if (auto* bytes = std::get_if<std::string>(&read))
++    return std::move(*bytes);
++  switch (std::get<PEQ::InputError>(read))
++  {
++    case PEQ::InputError::TOO_LARGE:
++      return Problem{Code::TOO_LARGE};
++    case PEQ::InputError::CANCELLED:
++      return Problem{Code::CANCELLED};
++    default:
++      return Problem{Code::UNREADABLE};
++  }
++}
++
++// The files that a text names are beside it.
++std::variant<Problem, Version> MakeVersion(const std::string& path,
++                                           const std::string& bytes,
++                                           const std::atomic<bool>& stop)
++{
++  if (bytes.starts_with("RIFF"))
++  {
++    auto wave = ReadWave(bytes);
++    if (const auto* problem = std::get_if<Problem>(&wave))
++      return *problem;
++    return ForSpeakers(std::move(std::get<Wave>(wave)));
++  }
++  const auto name = path.substr(path.rfind('.') + 1);
++  if (PEQ::detail::Is(name, "wav"))
++    return Problem{Code::WAVE};
++
++  auto text = ReadRecipe(bytes);
++  if (const auto* problem = std::get_if<Problem>(&text))
++    return *problem;
++  auto& recipe = std::get<Recipe>(text);
++  Version version{recipe.sampleRate, {}, {}};
++  std::vector<std::pair<std::string, Wave>> waves;
++  size_t size = 0;
++  for (auto& part : recipe.parts)
++  {
++    auto wave = std::find_if(waves.begin(), waves.end(),
++                             [&](const auto& known) { return known.first == part.file; });
++    if (wave == waves.end())
++    {
++      auto file = Read(path.substr(0, path.rfind('/') + 1) + part.file, stop);
++      if (const auto* problem = std::get_if<Problem>(&file);
++          problem && problem->code == Code::CANCELLED)
++        return *problem;
++      const Problem missing{Code::MISSING, part.line, part.file};
++      if (std::holds_alternative<Problem>(file))
++        return missing;
++      auto one = ReadWave(std::get<std::string>(file));
++      if (const auto* problem = std::get_if<Problem>(&one))
++        return problem->code == Code::TOO_LONG ? *problem : missing;
++      waves.emplace_back(part.file, std::move(std::get<Wave>(one)));
++      wave = std::prev(waves.end());
++      if (wave->second.sampleRate != recipe.sampleRate)
++        return missing;
++    }
++    if (part.channel >= wave->second.channels.size())
++      return Problem{Code::LINE, part.line + 1};
++    const auto& filter = wave->second.channels[part.channel];
++    if (Silent(filter))
++      continue;
++    size += filter.size() * sizeof(float);
++    if (size > MAX_BYTES)
++      return Problem{Code::TOO_LARGE};
++    for (auto& route : part.routes)
++    {
++      route.filter = version.filters.size();
++      version.routes.push_back(route);
++    }
++    version.filters.push_back(filter);
++  }
++  if (version.routes.empty())
++    return Problem{Code::SILENT};
++  return version;
++}
++
++std::variant<Problem, Version> LoadVersion(const std::string& path, const std::atomic<bool>& stop)
++{
++  auto read = Read(path, stop);
++  if (const auto* problem = std::get_if<Problem>(&read))
++    return *problem;
++  return MakeVersion(path, std::get<std::string>(read), stop);
++}
++
++// The versions of one correction, one for each rate, as many as fit.
++struct Versions
++{
++  std::vector<Version> all;
++  size_t size{0};
++  bool Has(unsigned int rate) const
++  {
++    return std::any_of(all.begin(), all.end(),
++                       [rate](const Version& known) { return known.sampleRate == rate; });
++  }
++  void Add(Version version)
++  {
++    size_t more = 0;
++    for (const auto& filter : version.filters)
++      more += filter.size() * sizeof(float);
++    if (Has(version.sampleRate) || size + more > MAX_BYTES)
++      return;
++    size += more;
++    all.push_back(std::move(version));
++  }
++};
++} // namespace
++
++std::variant<Problem, Room> LoadRoom(const std::string& path, const std::atomic<bool>& stop)
++{
++  const size_t name = path.rfind('/') + 1;
++  const auto folder = path.substr(0, name);
++  Room room{path.substr(name), {}, 0};
++  Versions versions;
++
++  auto read = Read(path, stop);
++  if (const auto* problem = std::get_if<Problem>(&read))
++    return *problem;
++  const auto& bytes = std::get<std::string>(read);
++  const auto files = bytes.starts_with("RIFF") ? std::vector<Listed>{} : ReadList(bytes);
++  if (!files.empty())
++  {
++    for (const auto& [file, line] : files)
++    {
++      auto one = LoadVersion(folder + file, stop);
++      if (const auto* problem = std::get_if<Problem>(&one))
++        return problem->code == Code::CANCELLED || problem->code == Code::TOO_LONG
++                   ? *problem
++                   : Problem{Code::MISSING, line, file};
++      // (of two for the same rate the first one stays, as in Convolver)
++      versions.Add(std::move(std::get<Version>(one)));
++    }
++  }
++  else
++  {
++    auto first = MakeVersion(path, bytes, stop);
++    if (const auto* problem = std::get_if<Problem>(&first))
++      return *problem;
++    const auto own = std::get<Version>(first).sampleRate;
++    versions.Add(std::move(std::get<Version>(first)));
++    for (const auto& [rate, file] : OtherRates(room.name, own))
++    {
++      if (stop)
++        return Problem{Code::CANCELLED};
++      if (versions.Has(rate))
++        continue;
++      // One that is not there or is no good is made from another one.
++      auto other = LoadVersion(folder + file, stop);
++      if (auto* version = std::get_if<Version>(&other); version && version->sampleRate == rate)
++        versions.Add(std::move(*version));
++    }
++  }
++  room.versions = std::move(versions.all);
++  std::sort(room.versions.begin(), room.versions.end(),
++            [](const Version& a, const Version& b) { return a.sampleRate < b.sampleRate; });
++  room.loweredDb = MissingDb(room);
++  return room;
++}
++#endif
++} // namespace AE::ROOM
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomFile.h b/xbmc/cores/AudioEngine/Utils/AERoomFile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a5322027acacf62898f151290771244b52b1002
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AERoomFile.h
+@@ -0,0 +1,144 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEChannelData.h"
++
++#include <atomic>
++#include <cstddef>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <variant>
++#include <vector>
++
++namespace AE::ROOM
++{
++// A correction this long is already more than any room needs, and at 192 kHz in eight
++// speakers it is what a fast computer can play.
++constexpr double MAX_SECONDS = 3;
++constexpr size_t MAX_BYTES = 64 * 1024 * 1024; // Of each file, and of all the filters together.
++constexpr size_t MAX_ROUTES = 64;
++constexpr unsigned int MIN_RATE = 8000;
++constexpr unsigned int MAX_RATE = 384000;
++
++enum class Code
++{
++  CANCELLED,
++  UNREADABLE,
++  TOO_LARGE,
++  WAVE, // Not a WAV file, or of a kind that has no use here.
++  DAMAGED, // It ends too early, or a sample is not a number.
++  SILENT,
++  TOO_LONG,
++  SPEAKERS, // Which speakers it is for is not known.
++  LINE, // A line of a text cannot be used.
++  MISSING, // A file that a text names is not beside it, or cannot be used.
++};
++
++struct Problem
++{
++  Code code;
++  size_t line{0}; // Of a text, one-based.
++  std::string name{}; // Of a file that a text names.
++};
++
++struct Wave
++{
++  unsigned int sampleRate{0};
++  uint32_t mask{0}; // As WAV files number the speakers. None: it does not say.
++  std::vector<std::vector<float>> channels;
++};
++
++// The sound of one speaker that goes through a filter to a speaker.
++struct Route
++{
++  AEChannel from; // AE_CH_NULL in both: each speaker to itself.
++  AEChannel to;
++  size_t filter;
++  double level{1};
++  double delayMs{0};
++  bool operator==(const Route&) const = default;
++};
++
++// One of the sample rates that a correction was made for.
++struct Version
++{
++  unsigned int sampleRate{0};
++  std::vector<std::vector<float>> filters;
++  std::vector<Route> routes;
++  bool operator==(const Version&) const = default;
++};
++
++struct Room
++{
++  std::string name; // Of the file, for people.
++  std::vector<Version> versions;
++  double loweredDb{0}; // What the volume goes down, so that no speaker gets louder.
++  bool operator==(const Room&) const = default;
++};
++
++[[nodiscard]] std::variant<Problem, Wave> ReadWave(std::string_view bytes);
++
++// The text that Convolver, the program of that name for Windows, reads:
++//   rate, number of inputs, number of outputs, mask of the speakers. The mask is that of
++//   WAV files, hexadecimal and without "0x": 3f is 5.1. 0: the usual for that number
++//   the delay of each input in ms
++//   the delay of each output in ms
++// and for each filter
++//   its WAV file
++//   which channel of the file, from 0
++//   the inputs, and the outputs, from 0. After the point goes how much of it: 1.5 is
++//   half of input 1, 1.0 is all of it, and -1.0 all of it upside down
++struct Recipe
++{
++  struct Part
++  {
++    std::string file;
++    size_t line; // Where it is named.
++    size_t channel;
++    std::vector<Route> routes;
++  };
++  unsigned int sampleRate{0};
++  std::vector<Part> parts;
++};
++[[nodiscard]] std::variant<Problem, Recipe> ReadRecipe(std::string_view text);
++
++// The other text of Convolver: the names of the files to choose from, WAV or the text above,
++// one in each line. Empty: it is not one of these.
++struct Listed
++{
++  std::string file;
++  size_t line;
++};
++[[nodiscard]] std::vector<Listed> ReadList(std::string_view text);
++
++// A WAV file has a filter for all the speakers, for the front ones, or for each one.
++[[nodiscard]] std::variant<Problem, Version> ForSpeakers(Wave wave);
++
++// The same name for other sample rates: "Room 48 kHz.wav" and "Room 44.1 kHz.wav".
++struct Named
++{
++  unsigned int sampleRate;
++  std::string name;
++};
++[[nodiscard]] std::vector<Named> OtherRates(std::string_view name, unsigned int sampleRate);
++
++// All of it in bytes, and back. Nothing where they are not as they were written.
++[[nodiscard]] std::string Pack(const Room& room);
++[[nodiscard]] std::optional<Room> Unpack(std::string_view bytes);
++
++#if defined(TARGET_LINUX)
++// A WAV file or a text, with those of the same name for other rates, or all those of a list. Not for the audio
++// or the GUI thread. Only what it needs is kept: the files can go away.
++[[nodiscard]] std::variant<Problem, Room> LoadRoom(const std::string& path,
++                                                   const std::atomic<bool>& stop);
++#endif
++} // namespace AE::ROOM
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomProcessor.cpp b/xbmc/cores/AudioEngine/Utils/AERoomProcessor.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb09e9998461d8bdddec25f426a5d68fcfac4a46
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AERoomProcessor.cpp
+@@ -0,0 +1,262 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AERoomProcessor.h"
++
++#include "AEPeqProcessor.h"
++
++#include <algorithm>
++#include <ctime>
++
++namespace AE::ROOM
++{
++namespace
++{
++constexpr size_t PART = 1024;
++
++double ThreadSeconds()
++{
++  timespec now{};
++  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
++  return static_cast<double>(now.tv_sec) + 1.e-9 * static_cast<double>(now.tv_nsec);
++}
++
++// What it has to keep of the past: the longest filter, what it takes to come out, and
++// the blocks around them.
++size_t Past(const Plan& plan)
++{
++  size_t past = plan.delay;
++  for (const auto& speaker : plan.speakers)
++    past = std::max(past, speaker.delay);
++  for (const auto& filter : plan.filters)
++    past = std::max(past, filter.size());
++  return past;
++}
++} // namespace
++
++Processor::Voice::Voice(Plan what) : plan(std::move(what)), filtered(plan.speakers.size())
++{
++  if (!plan.paths.empty())
++    convolver = std::make_unique<Convolver>(plan.filters, plan.paths);
++  // Without memory for it, the sound goes on without the filters.
++  if (convolver && !*convolver)
++  {
++    convolver.reset();
++    plan = {std::vector<Plan::Plain>(plan.speakers.size())};
++  }
++  for (const auto& path : plan.paths)
++    filtered[path.to] = true;
++  plan.filters = {};
++}
++
++void Processor::Voice::Start(const Ring& ring, int64_t from)
++{
++  at = from;
++  if (!convolver)
++    return;
++  convolver->Start(from);
++  convolver->Prepare(ring);
++}
++
++size_t Processor::Voice::Room() const
++{
++  return convolver ? std::min(PART, convolver->Room()) : PART;
++}
++
++void Processor::Voice::Play(const Ring& ring, size_t frames, std::span<float* const> to)
++{
++  for (size_t i = 0; i < to.size(); ++i)
++  {
++    if (filtered[i])
++      continue;
++    const auto& [delay, gain] = plan.speakers[i];
++    ring.Read(i, at - static_cast<int64_t>(delay), {to[i], frames});
++    if (gain != 1)
++      for (size_t n = 0; n < frames; ++n)
++        to[i][n] *= gain;
++  }
++  if (convolver)
++    convolver->Play(ring, frames, to);
++  at += static_cast<int64_t>(frames);
++}
++
++Processor::Processor(Plan plan, unsigned int sampleRate, bool refused)
++  : m_rate(sampleRate),
++    m_refused(refused),
++    m_fadeFrames(static_cast<size_t>(PEQ::FADE_SECONDS * sampleRate))
++{
++  const size_t speakers = plan.speakers.size();
++  // A change of filter needs the past of the new one, the difference between the two,
++  // and the biggest block of the engine. The last is not known here: half a second.
++  const size_t past = Past(plan);
++  m_ring = std::make_unique<Ring>(speakers, 2 * past + sampleRate / 2 + 2 * 4096);
++  m_last = std::make_unique<Voice>(Plan{std::vector<Plan::Plain>(speakers)});
++  m_now = std::make_unique<Voice>(std::move(plan));
++  m_now->Start(*m_ring, 0);
++  m_samples.resize(2 * speakers * PART);
++  for (size_t i = 0; i < speakers; ++i)
++  {
++    m_to.push_back(&m_samples[2 * i * PART]);
++    m_from.push_back(&m_samples[(2 * i + 1) * PART]);
++  }
++}
++
++std::unique_ptr<Processor> Processor::Follow(std::unique_ptr<Processor> previous, bool fade)
++{
++  m_fadeLeft = 0;
++  if (!fade)
++  {
++    Discontinuity();
++    return previous;
++  }
++  bool heard = true;
++  if (previous && !previous->Idle())
++  {
++    // (one that waits for what it needs has not been heard. The one before it has)
++    const bool waits = previous->m_fadeLeft == m_fadeFrames;
++    heard = waits || previous->Needs() == 0;
++    if (previous->m_ring->Size() >= m_ring->Size())
++      std::swap(m_ring, previous->m_ring);
++    else
++      m_ring->Take(*previous->m_ring);
++    std::swap(m_last, waits ? previous->m_last : previous->m_now);
++  }
++  else if (m_now->plan.Neutral())
++  {
++    Discontinuity();
++    return previous;
++  }
++  else
++  {
++    // What came in until now was not kept. The untouched sound goes on from here.
++    m_ring->Clear();
++    m_last->at = m_ring->End();
++  }
++  m_now->Start(*m_ring, m_last->at + static_cast<int64_t>(m_now->plan.delay) -
++                            static_cast<int64_t>(m_last->plan.delay));
++  m_fadeLeft = heard ? m_fadeFrames : 0;
++  return previous;
++}
++
++void Processor::Discontinuity()
++{
++  m_fadeLeft = 0;
++  m_ring->Clear();
++  m_now->Start(*m_ring, m_ring->End() + static_cast<int64_t>(m_now->plan.delay));
++}
++
++void Processor::Skip(size_t frames)
++{
++  if (Idle())
++    return;
++  frames = std::min(frames, Latency());
++  m_fadeLeft = 0;
++  m_now->Start(*m_ring, m_now->at + static_cast<int64_t>(frames));
++}
++
++size_t Processor::Latency() const
++{
++  return static_cast<size_t>(
++      std::max<int64_t>(0, static_cast<int64_t>(m_now->plan.delay) + Ahead()));
++}
++
++size_t Processor::Surplus() const
++{
++  // (while one fades into the other, the last one needs what comes in)
++  return m_fadeLeft > 0 ? 0 : static_cast<size_t>(std::max<int64_t>(0, Ahead()));
++}
++
++size_t Processor::Rest() const
++{
++  if (Idle() || m_ring->LastSound() == Ring::NEVER)
++    return 0;
++  const size_t length = std::max(m_now->plan.length, m_fadeLeft > 0 ? m_last->plan.length : 0);
++  return static_cast<size_t>(
++      std::max<int64_t>(0, m_ring->LastSound() + static_cast<int64_t>(length) - m_now->at));
++}
++
++void Processor::Take(std::span<float* const> planes, size_t frames)
++{
++  m_ring->Write(planes, frames);
++  if (m_now->convolver)
++    m_now->convolver->Prepare(*m_ring);
++}
++
++size_t Processor::Process(std::span<float* const> planes, size_t frames)
++{
++  if (Idle())
++    return frames;
++  Take(planes, frames);
++  return Play(planes, std::min(frames, static_cast<size_t>(std::max<int64_t>(0, Ahead()))));
++}
++
++size_t Processor::Release(std::span<float* const> planes, size_t frames)
++{
++  return Play(planes, std::min(frames, Surplus()));
++}
++
++size_t Processor::Play(std::span<float* const> planes, size_t frames)
++{
++  const size_t speakers = m_to.size();
++  const size_t stride = planes.size() == 1 ? speakers : 1;
++  for (size_t done = 0; done < frames;)
++  {
++    size_t part = std::min(frames - done, m_now->Room());
++    const bool fading = m_fadeLeft > 0;
++    if (fading)
++      part = std::min({part, m_last->Room(), m_fadeLeft});
++    m_now->Play(*m_ring, part, m_to);
++    if (fading)
++      m_last->Play(*m_ring, part, m_from);
++    for (size_t i = 0; i < speakers; ++i)
++    {
++      float* sample = (planes.size() == 1 ? planes[0] + i : planes[i]) + done * stride;
++      const float* const to = m_to[i];
++      const float* const from = m_from[i];
++      if (!fading)
++      {
++        for (size_t n = 0; n < part; ++n)
++          sample[n * stride] = to[n];
++        continue;
++      }
++      for (size_t n = 0; n < part; ++n)
++      {
++        // Starts and ends without a corner, which would be heard as well.
++        const float t = 1 - static_cast<float>(m_fadeLeft - n) / static_cast<float>(m_fadeFrames);
++        sample[n * stride] = from[n] + t * t * (3 - 2 * t) * (to[n] - from[n]);
++      }
++    }
++    if (fading)
++      m_fadeLeft -= part;
++    done += part;
++  }
++  return frames;
++}
++
++double Processor::Cost()
++{
++  if (!m_now->convolver)
++    return 0;
++  auto& convolver = *m_now->convolver;
++  // Two blocks as the engine asks for them, the second with all that a block costs.
++  const size_t frames = convolver.Block();
++  convolver.Start(0);
++  convolver.Prepare(*m_ring);
++  convolver.Fill();
++  const double before = ThreadSeconds();
++  for (size_t done = 0; done < frames;)
++  {
++    const size_t part = std::min(m_now->Room(), frames - done);
++    m_now->Play(*m_ring, part, m_to);
++    done += part;
++  }
++  const double seconds = ThreadSeconds() - before;
++  Discontinuity();
++  return seconds * m_rate / static_cast<double>(frames);
++}
++} // namespace AE::ROOM
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomProcessor.h b/xbmc/cores/AudioEngine/Utils/AERoomProcessor.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c038319d81eb75bd114f8ca40969af73a38b24e8
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AERoomProcessor.h
+@@ -0,0 +1,122 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AERoomConvolver.h"
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <span>
++#include <vector>
++
++namespace AE::ROOM
++{
++// What to do with the sound of an output. A speaker that is in no path plays its own
++// sound, at a level and with a delay.
++struct Plan
++{
++  struct Plain
++  {
++    size_t delay{0};
++    float gain{1};
++    bool operator==(const Plain&) const = default;
++  };
++  std::vector<Plain> speakers;
++  std::vector<std::vector<float>> filters{}; // At the rate of the output.
++  std::vector<Convolver::Path> paths{};
++  size_t delay{0}; // What the program takes to come out, in frames.
++  size_t length{1}; // How long one frame of it is heard.
++  bool Neutral() const
++  {
++    return paths.empty() && delay == 0 &&
++           std::all_of(speakers.begin(), speakers.end(),
++                       [](const Plain& speaker) { return speaker == Plain{}; });
++  }
++};
++
++// Plays a plan in place, one block after another. It is made and destroyed away from
++// playback, and allocates nothing while it plays.
++//
++// A filter can take half a second to give its main sound. When one takes over from
++// another, both play the same moment of the program while one fades into the other.
++// For that, the new one can need sound that has not come in yet: then it takes some
++// without giving any. Or it is ahead, and gives what it still has without taking
++// any. Latency() counts that too: it does not jump, and the program does not either.
++//
++// A start is the same: it takes in what the filter needs to know, and the first thing
++// that comes out is the start of the sound. Nobody waits for the filter.
++class Processor
++{
++public:
++  // Refused: it stands for one that this computer cannot play in time.
++  Processor(Plan plan, unsigned int sampleRate, bool refused = false);
++  bool Refused() const { return m_refused; }
++
++  // Takes over from the version that plays, or from the untouched sound if there is
++  // none: little by little, or at once. Returns what nobody needs any more, which the
++  // audio thread must leave for another one to destroy.
++  std::unique_ptr<Processor> Follow(std::unique_ptr<Processor> previous, bool fade);
++  bool Fading() const { return m_fadeLeft > 0 || Ahead() < 0; }
++  // The sound stays as it is.
++  bool Idle() const { return m_now->plan.Neutral() && m_fadeLeft == 0 && Ahead() == 0; }
++
++  // How long the next frame that comes in takes to come out, in frames.
++  size_t Latency() const;
++  // Frames that can come out before any other comes in.
++  size_t Surplus() const;
++  // Frames that have to come in before any can come out.
++  size_t Needs() const { return static_cast<size_t>(std::max<int64_t>(0, -Ahead())); }
++  // Frames that have to come out until all that came in has been heard.
++  size_t Rest() const;
++
++  // One plane of interleaved samples, or one plane for each speaker. Returns the frames
++  // that come out, from the start of the block: all of them, but for the changes above.
++  size_t Process(std::span<float* const> planes, size_t frames);
++  // The same without any coming in, up to Surplus().
++  size_t Release(std::span<float* const> planes, size_t frames);
++  // Takes a block and gives nothing: what it has more than it needs is its surplus.
++  void Take(std::span<float* const> planes, size_t frames);
++  // Leaves out what would come out next, up to Latency(). Not while it is heard.
++  void Skip(size_t frames);
++  // The next block does not follow the last one.
++  void Discontinuity();
++
++  // The processor time that it takes, for each second of sound.
++  double Cost();
++
++private:
++  // One plan, and the place of the sound where it is.
++  struct Voice
++  {
++    explicit Voice(Plan what);
++    void Start(const Ring& ring, int64_t from);
++    void Play(const Ring& ring, size_t frames, std::span<float* const> to);
++    size_t Room() const;
++    Plan plan;
++    std::unique_ptr<Convolver> convolver;
++    std::vector<bool> filtered;
++    int64_t at{0};
++  };
++  // How many frames came in that it has not reached. Less than none: it needs them.
++  int64_t Ahead() const { return m_ring->End() - m_now->at; }
++  size_t Play(std::span<float* const> planes, size_t frames);
++
++  unsigned int m_rate;
++  bool m_refused;
++  std::unique_ptr<Ring> m_ring;
++  std::unique_ptr<Voice> m_now;
++  std::unique_ptr<Voice> m_last; // The one that fades out, or the untouched sound.
++  size_t m_fadeFrames;
++  size_t m_fadeLeft{0};
++  std::vector<float> m_samples; // Room for a part of a block of both.
++  std::vector<float*> m_to;
++  std::vector<float*> m_from;
++};
++} // namespace AE::ROOM
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index afcbad4398dd7e4369d333755ec3b6e3b7c56f45..f027b895ad652c359da693c73ad556a2ae8b34af 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -9,6 +9,9 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEPeqProcessor.cpp
+             TestAEPeqStore.cpp
+             TestAEPeqText.cpp
++            TestAERoomDesign.cpp
++            TestAERoomFile.cpp
++            TestAERoomProcessor.cpp
+             TestAESoftClamp.cpp
+             TestAEStreamParser.cpp
+             TestDTSFirstFrame.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f64c80be5f1e08e2d8b8601adcdd03bf75193eef
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp
+@@ -0,0 +1,214 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AERoomDesign.h"
++
++#include <cmath>
++#include <complex>
++#include <numbers>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace AE::ROOM;
++
++std::vector<float> Beat(size_t taps, size_t place, float level = 1)
++{
++  std::vector<float> filter(taps);
++  filter[place] = level;
++  return filter;
++}
++
++Room One(unsigned int rate, std::vector<std::vector<float>> filters, std::vector<Route> routes)
++{
++  return {"room", {{rate, std::move(filters), std::move(routes)}}, 0};
++}
++
++double LevelDb(const std::vector<float>& taps, double frequency, unsigned int rate)
++{
++  std::complex<double> sum = 0;
++  for (size_t i = 0; i < taps.size(); ++i)
++    sum += static_cast<double>(taps[i]) *
++           std::polar(1., -2 * std::numbers::pi * frequency * static_cast<double>(i) / rate);
++  return 20 * std::log10(std::abs(sum));
++}
++
++const std::vector<AEChannel> STEREO{AE_CH_FL, AE_CH_FR};
++const std::vector<AEChannel> FIVE{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR};
++const std::vector<AEChannel> SIDE{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_SL, AE_CH_SR};
++const std::vector<AEChannel> SEVEN{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE,
++                                   AE_CH_BL, AE_CH_BR, AE_CH_SL, AE_CH_SR};
++
++TEST(TestAERoomDesign, OneFilterForEverySpeaker)
++{
++  auto room = One(48000, {Beat(100, 30)}, {{AE_CH_NULL, AE_CH_NULL, 0}});
++  room.loweredDb = 6;
++  const auto plan = Prepare(room, FIVE, 48000);
++  ASSERT_TRUE(plan);
++  ASSERT_EQ(6U, plan->paths.size());
++  ASSERT_EQ(1U, plan->filters.size()); // It is kept once.
++  EXPECT_FLOAT_EQ(static_cast<float>(std::pow(10, -0.3)), plan->filters[0][30]);
++  for (size_t i = 0; i < 6; ++i)
++  {
++    EXPECT_EQ(i, plan->paths[i].from);
++    EXPECT_EQ(i, plan->paths[i].to);
++  }
++  EXPECT_EQ(30U, plan->delay);
++  EXPECT_EQ(31U, plan->length);
++}
++
++TEST(TestAERoomDesign, TheFirstSpeakerSaysWhatItTakes)
++{
++  // The subwoofer comes earlier, and the back one has nothing.
++  auto room = One(48000, {Beat(4000, 900), Beat(4000, 700, -0.5f), Beat(4000, 100)},
++                  {{AE_CH_FL, AE_CH_FL, 0}, {AE_CH_FR, AE_CH_FR, 1}, {AE_CH_LFE, AE_CH_LFE, 2}});
++  room.loweredDb = 20;
++  auto plan = Prepare(room, FIVE, 48000);
++  ASSERT_TRUE(plan);
++  EXPECT_EQ(700U, plan->delay);
++  EXPECT_EQ(901U, plan->length);
++  EXPECT_EQ(3U, plan->paths.size());
++  EXPECT_EQ((Plan::Plain{700, 0.1f}), plan->speakers[4]);
++  // A correction of the subwoofer alone.
++  room.versions[0].routes = {{AE_CH_LFE, AE_CH_LFE, 2}};
++  plan = Prepare(room, FIVE, 48000);
++  ASSERT_TRUE(plan);
++  EXPECT_EQ(100U, plan->delay);
++  // For stereo it has nothing.
++  EXPECT_FALSE(Prepare(room, STEREO, 48000));
++}
++
++TEST(TestAERoomDesign, TheSurroundsWithEitherName)
++{
++  const auto room =
++      One(48000, {Beat(9, 1), Beat(9, 2)}, {{AE_CH_BL, AE_CH_BL, 0}, {AE_CH_BR, AE_CH_BR, 1}});
++  for (const auto* speakers : {&FIVE, &SIDE, &SEVEN})
++  {
++    const auto plan = Prepare(room, *speakers, 48000);
++    ASSERT_TRUE(plan);
++    ASSERT_EQ(2U, plan->paths.size());
++    EXPECT_EQ(4U, plan->paths[0].to);
++    EXPECT_EQ(5U, plan->paths[1].to);
++  }
++  // Those of a correction for both pairs are not mixed up.
++  const auto both =
++      One(48000, {Beat(9, 1), Beat(9, 2)}, {{AE_CH_BL, AE_CH_BL, 0}, {AE_CH_SL, AE_CH_SL, 1}});
++  const auto plan = Prepare(both, SIDE, 48000);
++  ASSERT_TRUE(plan);
++  ASSERT_EQ(1U, plan->paths.size());
++  EXPECT_EQ(2U, plan->delay);
++}
++
++TEST(TestAERoomDesign, SoundForASpeakerThatIsNotThere)
++{
++  const auto room =
++      One(48000, {Beat(9, 1)}, {{AE_CH_FL, AE_CH_FL, 0}, {AE_CH_FL, AE_CH_LFE, 0, 0.5}});
++  EXPECT_FALSE(Prepare(room, STEREO, 48000));
++  const auto plan = Prepare(room, FIVE, 48000);
++  ASSERT_TRUE(plan);
++  ASSERT_EQ(2U, plan->paths.size());
++  EXPECT_EQ(0U, plan->paths[1].from);
++  EXPECT_EQ(3U, plan->paths[1].to);
++  EXPECT_EQ(0.5f, plan->filters[plan->paths[1].filter][1]);
++  EXPECT_FALSE(Prepare(Room{}, STEREO, 48000));
++}
++
++TEST(TestAERoomDesign, DelaysOfAText)
++{
++  const auto room =
++      One(48000, {Beat(9, 1)}, {{AE_CH_FL, AE_CH_FL, 0, 1, 2.5}, {AE_CH_FR, AE_CH_FR, 0}});
++  const auto plan = Prepare(room, STEREO, 48000);
++  ASSERT_TRUE(plan);
++  EXPECT_EQ(1, plan->filters[plan->paths[0].filter][121]);
++  EXPECT_EQ(1, plan->filters[plan->paths[1].filter][1]);
++  EXPECT_EQ(1U, plan->delay);
++}
++
++TEST(TestAERoomDesign, NoFrequencyGetsLouder)
++{
++  EXPECT_EQ(0, MissingDb(One(48000, {Beat(9, 1)}, {{AE_CH_NULL, AE_CH_NULL, 0}})));
++  EXPECT_EQ(0, MissingDb(One(48000, {Beat(9, 1, 0.1f)}, {{AE_CH_NULL, AE_CH_NULL, 0}})));
++  // Two equal ones after another add up at some frequencies.
++  std::vector<float> two(50);
++  two[3] = two[24] = 1;
++  EXPECT_NEAR(6.1, MissingDb(One(48000, {two}, {{AE_CH_NULL, AE_CH_NULL, 0}})), 1.e-9);
++  // Whatever sounds in both speakers, upside down as well.
++  EXPECT_NEAR(3.6,
++              MissingDb(One(48000, {Beat(9, 1), Beat(9, 5)},
++                            {{AE_CH_FL, AE_CH_FL, 0}, {AE_CH_FR, AE_CH_FL, 1, -0.5}})),
++              1.e-9);
++  // A narrow point between those that a transform looks at.
++  std::vector<float> narrow(4000);
++  for (size_t i = 0; i < narrow.size(); ++i)
++    narrow[i] = static_cast<float>(std::cos(2 * std::numbers::pi * 1000.123 * i / 48000) / 1000);
++  EXPECT_NEAR(6.1, MissingDb(One(48000, {narrow}, {{AE_CH_NULL, AE_CH_NULL, 0}})), 1.e-9);
++  // One of 131,072 points and more, as REW writes them: one transform does not hold it.
++  std::vector<float> most(140000);
++  most[5] = most[135005] = 0.5;
++  EXPECT_EQ(0, MissingDb(One(48000, {most}, {{AE_CH_NULL, AE_CH_NULL, 0}})));
++  std::vector<float> long_tone(140000);
++  for (size_t i = 0; i < long_tone.size(); ++i)
++    long_tone[i] = static_cast<float>(std::cos(2 * std::numbers::pi * 1000.123 * i / 48000) * 2 /
++                                      long_tone.size());
++  EXPECT_EQ(0, MissingDb(One(48000, {long_tone}, {{AE_CH_NULL, AE_CH_NULL, 0}})));
++  EXPECT_NEAR(6.1, MissingDb(One(48000, {long_tone}, {{AE_CH_NULL, AE_CH_NULL, 0, 2}})), 1.e-9);
++  // The worst of all its rates.
++  auto room = One(44100, {Beat(9, 1)}, {{AE_CH_NULL, AE_CH_NULL, 0}});
++  room.versions.push_back({48000, {two}, {{AE_CH_FL, AE_CH_FL, 0}}});
++  EXPECT_NEAR(6.1, MissingDb(room), 1.e-9);
++}
++
++TEST(TestAERoomDesign, AnotherRateSoundsTheSame)
++{
++  // An echo makes a comb: what it does at each frequency is known.
++  std::vector<float> comb(600);
++  comb[0] = 1;
++  comb[480] = 0.5; // 10 ms
++  const auto room = One(48000, {comb}, {{AE_CH_NULL, AE_CH_NULL, 0}});
++  for (const unsigned int rate : {44100U, 88200U, 96000U, 192000U, 32000U})
++  {
++    SCOPED_TRACE(rate);
++    const auto plan = Prepare(room, STEREO, rate);
++    ASSERT_TRUE(plan);
++    const auto& taps = plan->filters[0];
++    // The start of the filter is not cut, and the delay goes with it.
++    EXPECT_GE(plan->delay, rate / 1000);
++    EXPECT_LE(plan->delay, 48U + 700U);
++    EXPECT_LE(plan->length, plan->delay + rate / 100 + rate / 400);
++    for (const double frequency : {20., 1000., 1050., 7025., 13333.})
++      EXPECT_NEAR(LevelDb(comb, frequency, 48000), LevelDb(taps, frequency, rate), 0.01)
++          << frequency;
++  }
++}
++
++TEST(TestAERoomDesign, TheVersionOfEachRate)
++{
++  Room room{"room", {}, 0};
++  for (const unsigned int rate : {44100U, 48000U, 96000U})
++    room.versions.push_back(
++        {rate, {Beat(200000 / 1000, rate / 1000)}, {{AE_CH_NULL, AE_CH_NULL, 0}}});
++  for (const unsigned int rate : {44100U, 48000U, 96000U})
++    EXPECT_EQ(rate / 1000, Prepare(room, STEREO, rate)->delay);
++  EXPECT_EQ(96000U, Listen(room, STEREO, 88200)->version->sampleRate);
++  EXPECT_EQ(44100U, Listen(room, STEREO, 32000)->version->sampleRate);
++  EXPECT_EQ(96000U, Listen(room, STEREO, 192000)->version->sampleRate);
++}
++
++TEST(TestAERoomDesign, WhatTheEngineGets)
++{
++  const auto room = One(48000, {Beat(4000, 700)}, {{AE_CH_NULL, AE_CH_NULL, 0}});
++  const AE::SOUND::Output output{48000, STEREO};
++  const auto on = Correction::Make(&room, output);
++  EXPECT_EQ(700U, on->Needs());
++  EXPECT_FALSE(on->Refused());
++  const auto off = Correction::Make(nullptr, output);
++  EXPECT_TRUE(off->Idle());
++  EXPECT_FALSE(off->Refused());
++}
++} // namespace
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAERoomFile.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAERoomFile.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e8b242d8c9c5c6e0b0e0fa3de520e02e194fbeb
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAERoomFile.cpp
+@@ -0,0 +1,464 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AERoomFile.h"
++
++#include <bit>
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <limits>
++#include <stdlib.h>
++#include <string>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace AE::ROOM;
++namespace fs = std::filesystem;
++using Samples = std::vector<std::vector<double>>; // One for each channel.
++
++std::string Bytes(uint64_t value, size_t count)
++{
++  std::string bytes;
++  for (size_t i = 0; i < count; ++i)
++    bytes += static_cast<char>(value >> (8 * i));
++  return bytes;
++}
++
++struct Kind
++{
++  bool real{false};
++  unsigned int bits{16};
++  bool extensible{false};
++  uint32_t mask{0};
++};
++
++std::string Wav(unsigned int rate, const Samples& channels, const Kind& kind = {})
++{
++  const unsigned int frame = static_cast<unsigned int>(channels.size()) * kind.bits / 8;
++  std::string format = Bytes(kind.extensible ? 0xfffe
++                             : kind.real     ? 3
++                                             : 1,
++                             2) +
++                       Bytes(channels.size(), 2) + Bytes(rate, 4) + Bytes(rate * frame, 4) +
++                       Bytes(frame, 2) + Bytes(kind.bits, 2);
++  if (kind.extensible)
++    format += Bytes(22, 2) + Bytes(kind.bits, 2) + Bytes(kind.mask, 4) +
++              Bytes(kind.real ? 3 : 1, 2) +
++              std::string("\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71", 14);
++  std::string data;
++  for (size_t n = 0; n < channels[0].size(); ++n)
++    for (const auto& channel : channels)
++    {
++      const double value = channel[n];
++      if (!kind.real)
++        data += Bytes(static_cast<uint64_t>(std::llround(std::ldexp(value, kind.bits - 1))),
++                      kind.bits / 8);
++      else if (kind.bits == 32)
++        data += Bytes(std::bit_cast<uint32_t>(static_cast<float>(value)), 4);
++      else
++        data += Bytes(std::bit_cast<uint64_t>(value), 8);
++    }
++  // With a piece of another kind before the sound, of an odd length.
++  const std::string body = "WAVEfmt " + Bytes(format.size(), 4) + format + "note" + Bytes(3, 4) +
++                           std::string("abc\0", 4) + "data" + Bytes(data.size(), 4) + data;
++  return "RIFF" + Bytes(body.size(), 4) + body;
++}
++
++Code CodeOf(const auto& result)
++{
++  const auto* problem = std::get_if<Problem>(&result);
++  return problem ? problem->code : Code::CANCELLED;
++}
++
++const Samples TWO{{0.5, -0.25, 0}, {0.125, 1. / 256, -0.75}};
++
++TEST(TestAERoomFile, WavFilesOfEveryKind)
++{
++  for (const bool extensible : {false, true})
++    for (const auto& [real, bits] :
++         {std::pair{false, 16U}, {false, 24U}, {false, 32U}, {true, 32U}, {true, 64U}})
++    {
++      SCOPED_TRACE(testing::Message() << real << ' ' << bits << ' ' << extensible);
++      const auto read = ReadWave(Wav(44100, TWO, {real, bits, extensible, 0x3}));
++      const auto* wave = std::get_if<Wave>(&read);
++      ASSERT_TRUE(wave);
++      EXPECT_EQ(44100U, wave->sampleRate);
++      EXPECT_EQ(extensible ? 3U : 0U, wave->mask);
++      ASSERT_EQ(2U, wave->channels.size());
++      for (size_t i = 0; i < 2; ++i)
++        for (size_t n = 0; n < 3; ++n)
++          EXPECT_EQ(static_cast<float>(TWO[i][n]), wave->channels[i][n]);
++    }
++  // (a float file can go over the top)
++  const auto loud = ReadWave(Wav(48000, {{3.5}}, {true, 32}));
++  EXPECT_EQ(3.5f, std::get<Wave>(loud).channels[0][0]);
++}
++
++TEST(TestAERoomFile, WavFilesThatAreNoUse)
++{
++  const auto good = Wav(48000, TWO);
++  EXPECT_EQ(Code::WAVE, CodeOf(ReadWave("")));
++  EXPECT_EQ(Code::WAVE, CodeOf(ReadWave("RIFFxxxxAVI ")));
++  EXPECT_EQ(Code::WAVE, CodeOf(ReadWave(good.substr(0, 36)))); // Nothing after the format.
++  for (size_t size = 60; size < good.size(); ++size)
++    EXPECT_EQ(Code::DAMAGED, CodeOf(ReadWave(good.substr(0, size)))) << size;
++  EXPECT_EQ(Code::WAVE, CodeOf(ReadWave(Wav(48000, TWO, {false, 8}))));
++  EXPECT_EQ(Code::WAVE, CodeOf(ReadWave(Wav(4000, TWO))));
++  EXPECT_EQ(Code::WAVE, CodeOf(ReadWave(Wav(768000, TWO))));
++  EXPECT_EQ(Code::SILENT, CodeOf(ReadWave(Wav(48000, {{}}))));
++  EXPECT_EQ(Code::TOO_LONG, CodeOf(ReadWave(Wav(8000, {std::vector<double>(24001)}))));
++  for (const double value : {std::nan(""), HUGE_VAL, 1.e7})
++    EXPECT_EQ(Code::DAMAGED, CodeOf(ReadWave(Wav(48000, {{0.5, value}}, {true, 64}))));
++  // Half a frame at the end.
++  auto odd = good;
++  odd.replace(odd.size() - 16, 4, Bytes(11, 4));
++  EXPECT_EQ(Code::DAMAGED, CodeOf(ReadWave(odd)));
++}
++
++std::vector<AEChannel> For(size_t channels, uint32_t mask, size_t silent = 99)
++{
++  Wave wave{48000, mask, std::vector<std::vector<float>>(channels, {1.f})};
++  if (silent < channels)
++    wave.channels[silent][0] = 0;
++  const auto version = ForSpeakers(std::move(wave));
++  std::vector<AEChannel> speakers;
++  if (const auto* made = std::get_if<Version>(&version))
++    for (const auto& route : made->routes)
++    {
++      EXPECT_EQ(route.from, route.to);
++      EXPECT_EQ(1, route.level);
++      speakers.push_back(route.from);
++    }
++  else
++    EXPECT_EQ(channels == 1 ? Code::SILENT : Code::SPEAKERS, CodeOf(version));
++  return speakers;
++}
++
++TEST(TestAERoomFile, WhichSpeakerEachChannelIsFor)
++{
++  using Speakers = std::vector<AEChannel>;
++  EXPECT_EQ(Speakers{AE_CH_NULL}, For(1, 0));
++  EXPECT_EQ(Speakers{AE_CH_NULL}, For(1, 0x4)); // Mono files are marked as the centre.
++  EXPECT_EQ((Speakers{AE_CH_FL, AE_CH_FR}), For(2, 0));
++  EXPECT_EQ((Speakers{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR}), For(6, 0));
++  EXPECT_EQ((Speakers{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_SL, AE_CH_SR}), For(6, 0x60f));
++  EXPECT_EQ(
++      (Speakers{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR, AE_CH_SL, AE_CH_SR}),
++      For(8, 0));
++  EXPECT_EQ((Speakers{AE_CH_FL, AE_CH_FR, AE_CH_LFE}), For(3, 0xb));
++  EXPECT_EQ((Speakers{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_BL, AE_CH_BR}), For(6, 0, 3));
++  EXPECT_EQ(Speakers{}, For(1, 0, 0)); // All of it is silent.
++  EXPECT_EQ(Speakers{}, For(3, 0)); // Nobody can know.
++  EXPECT_EQ(Speakers{}, For(2, 0x7));
++  EXPECT_EQ(Speakers{}, For(2, 0x3000)); // Above the head.
++}
++
++TEST(TestAERoomFile, TheTextOfConvolver)
++{
++  const auto read = ReadRecipe("\xef\xbb\xbf"
++                               "44100 2 2 0\r\n"
++                               "0 0\r\n"
++                               "0 2.5\r\n"
++                               "C:\\Filters\\left.wav\r\n"
++                               "0\r\n"
++                               "0.0\r\n"
++                               "0.0\r\n"
++                               "\r\n"
++                               "/home/me/cross.wav\n"
++                               "1\n"
++                               "1 0.5\n"
++                               "-1.25 0\n");
++  const auto* recipe = std::get_if<Recipe>(&read);
++  ASSERT_TRUE(recipe);
++  EXPECT_EQ(44100U, recipe->sampleRate);
++  ASSERT_EQ(2U, recipe->parts.size());
++  EXPECT_EQ("left.wav", recipe->parts[0].file);
++  EXPECT_EQ(4U, recipe->parts[0].line);
++  EXPECT_EQ((std::vector<Route>{{AE_CH_FL, AE_CH_FL, 0, 1, 0}}), recipe->parts[0].routes);
++  EXPECT_EQ("cross.wav", recipe->parts[1].file);
++  EXPECT_EQ(9U, recipe->parts[1].line);
++  EXPECT_EQ(1U, recipe->parts[1].channel);
++  EXPECT_EQ((std::vector<Route>{{AE_CH_FR, AE_CH_FR, 0, -0.25, 2.5},
++                                {AE_CH_FR, AE_CH_FL, 0, 1, 0},
++                                {AE_CH_FL, AE_CH_FR, 0, -0.125, 2.5},
++                                {AE_CH_FL, AE_CH_FL, 0, 0.5, 0}}),
++            recipe->parts[1].routes);
++
++  // Two channels come in and a subwoofer goes out as well.
++  const auto more = ReadRecipe("48000 2 3 0xb\n0 0\n0 0 0\na.wav\n0\n0.0\n2.0\n");
++  ASSERT_TRUE(std::holds_alternative<Recipe>(more));
++  EXPECT_EQ((std::vector<Route>{{AE_CH_FL, AE_CH_LFE, 0, 1, 0}}),
++            std::get<Recipe>(more).parts[0].routes);
++}
++
++TEST(TestAERoomFile, TheSpeakersOfATextInHexadecimal)
++{
++  // The masks that the manual of Convolver gives: "33" is of four speakers, not thirty-three.
++  const auto outputs = [](size_t count, const std::string& mask)
++  {
++    std::string text = "48000 2 " + std::to_string(count) + ' ' + mask + "\n0 0\n";
++    for (size_t i = 0; i < count; ++i)
++      text += "0 ";
++    text += '\n';
++    for (size_t i = 0; i < count; ++i)
++      text += "a.wav\n0\n0.0\n" + std::to_string(i) + ".0\n";
++    const auto read = ReadRecipe(text);
++    std::vector<AEChannel> speakers;
++    if (const auto* recipe = std::get_if<Recipe>(&read))
++      for (const auto& part : recipe->parts)
++        speakers.push_back(part.routes[0].to);
++    return speakers;
++  };
++  using Speakers = std::vector<AEChannel>;
++  EXPECT_EQ((Speakers{AE_CH_FL, AE_CH_FR, AE_CH_BL, AE_CH_BR}), outputs(4, "33"));
++  const Speakers six{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR};
++  for (const auto* mask : {"3F", "3f", "0x3f", "0X3F", "0"})
++    EXPECT_EQ(six, outputs(6, mask)) << mask;
++  EXPECT_EQ(
++      (Speakers{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR, AE_CH_SL, AE_CH_SR}),
++      outputs(8, "63F"));
++  EXPECT_EQ(Speakers{}, outputs(6, "63"));
++  EXPECT_EQ(Speakers{}, outputs(8, "1599"));
++}
++
++TEST(TestAERoomFile, LinesOfATextThatCannotBeUsed)
++{
++  struct Case
++  {
++    const char* text;
++    Code code;
++    size_t line;
++  };
++  for (const auto& [text, code, line] :
++       {Case{"", Code::LINE, 1}, Case{"some words", Code::LINE, 1}, Case{"48000 2", Code::LINE, 1},
++        Case{"48000 2 2 0 0", Code::LINE, 1}, Case{"10 2 2 0\n", Code::LINE, 1},
++        Case{"48000 2 2 0xzz\n", Code::LINE, 1}, Case{"48000 2 2 0x\n", Code::LINE, 1},
++        Case{"48000 2 2 0\n0 0\n0 0\na.wav\n0\n-0.0\n0.0\n", Code::LINE, 6},
++        Case{"48000 3 3 0\n", Code::SPEAKERS, 3}, Case{"48000 2 2 0\n0\n0 0\n", Code::LINE, 2},
++        Case{"48000 2 2 0\n0 0\n0 -1\n", Code::LINE, 3},
++        Case{"48000 2 2 0\n0 0\n0 1e2\n", Code::LINE, 3},
++        Case{"48000 2 2 0\n0 0\n0 0\n", Code::LINE, 3},
++        Case{"48000 2 2 0\n0 0\n0 0\na.wav\nx\n0\n0\n", Code::LINE, 5},
++        Case{"48000 2 2 0\n0 0\n0 0\na.wav\n0\n2.0\n0\n", Code::LINE, 6},
++        Case{"48000 2 2 0\n0 0\n0 0\na.wav\n0\n0.0\n0.x\n", Code::LINE, 7},
++        Case{"48000 2 2 0\n0 0\n0 0\na.wav\n0\n0.0\n", Code::LINE, 6}})
++  {
++    const auto read = ReadRecipe(text);
++    const auto* problem = std::get_if<Problem>(&read);
++    ASSERT_TRUE(problem) << text;
++    EXPECT_EQ(code, problem->code) << text;
++    EXPECT_EQ(line, problem->line) << text;
++  }
++  std::string many = "48000 8 8 0\n0 0 0 0 0 0 0 0\n0 0 0 0 0 0 0 0\n";
++  const std::string all = "a.wav\n0\n0 1 2 3 4 5 6 7\n0 1 2 3 4 5 6 7\n";
++  EXPECT_TRUE(std::holds_alternative<Recipe>(ReadRecipe(many + all)));
++  EXPECT_EQ(Code::LINE, CodeOf(ReadRecipe(many + all + "a.wav\n0\n0\n0\n")));
++}
++
++TEST(TestAERoomFile, AListOfFiles)
++{
++  const auto files = ReadList("\xef\xbb\xbf"
++                              "\r\n"
++                              "C:\\Filters\\Room 48.CFG\r\n"
++                              "\r\n"
++                              " /home/me/room.wav \n"
++                              "whatever");
++  ASSERT_EQ(3U, files.size());
++  EXPECT_EQ("Room 48.CFG", files[0].file);
++  EXPECT_EQ(2U, files[0].line);
++  EXPECT_EQ("room.wav", files[1].file);
++  EXPECT_EQ(4U, files[1].line);
++  EXPECT_EQ("whatever", files[2].file);
++  EXPECT_EQ(5U, files[2].line);
++  for (const auto* text :
++       {"", "\n\n", "48000 2 2 0\n0 0\n0 0\na.wav\n0\n0\n0\n", "wav", "a.", "a letter.\na.wav\n"})
++    EXPECT_TRUE(ReadList(text).empty()) << text;
++}
++
++TEST(TestAERoomFile, NamesForOtherRates)
++{
++  const auto has =
++      [](std::string_view name, unsigned int rate, unsigned int other, std::string_view wanted)
++  {
++    for (const auto& [sampleRate, made] : OtherRates(name, rate))
++      if (sampleRate == other && made == wanted)
++        return true;
++    return false;
++  };
++  EXPECT_TRUE(has("Room 48000.wav", 48000, 44100, "Room 44100.wav"));
++  EXPECT_TRUE(has("Room 48 kHz.wav", 48000, 44100, "Room 44.1 kHz.wav"));
++  EXPECT_TRUE(has("Room 48k.wav", 48000, 88200, "Room 88_2k.wav"));
++  EXPECT_TRUE(has("Room 44.1 kHz.wav", 44100, 96000, "Room 96 kHz.wav"));
++  EXPECT_TRUE(has("96_room.cfg", 96000, 192000, "192_room.cfg"));
++  EXPECT_TRUE(has("48 speakers 48.wav", 48000, 96000, "48 speakers 96.wav")); // The last one.
++  EXPECT_TRUE(OtherRates("Room.wav", 48000).empty());
++  EXPECT_TRUE(OtherRates("Room 44100.wav", 48000).empty()); // It is not what the file has.
++  EXPECT_TRUE(OtherRates("Room 1480.wav", 48000).empty());
++  EXPECT_TRUE(OtherRates("Room 50000.wav", 50000).empty());
++}
++
++TEST(TestAERoomFile, InBytesAndBack)
++{
++  const Room room{"caf\xc3\xa9.wav",
++                  {{44100,
++                    {{1, -0.5f, 1.e-30f}, {3}},
++                    {{AE_CH_FL, AE_CH_LFE, 0, -0.25, 2.5}, {AE_CH_SR, AE_CH_BC, 1}}},
++                   {48000, {{0.5f}}, {{AE_CH_NULL, AE_CH_NULL, 0}}}},
++                  3.7};
++  const auto bytes = Pack(room);
++  const auto back = Unpack(bytes);
++  ASSERT_TRUE(back);
++  EXPECT_EQ(room, *back);
++  for (size_t size = 0; size < bytes.size(); ++size)
++    EXPECT_FALSE(Unpack(std::string_view(bytes).substr(0, size))) << size;
++  EXPECT_FALSE(Unpack(bytes + 'x'));
++  // None of them can make it read or write beyond what there is.
++  for (size_t at = 0; at < bytes.size(); ++at)
++    for (const char value : {'\0', '\x7f', '\xff'})
++    {
++      auto wrong = bytes;
++      wrong[at] = value;
++      const auto read = Unpack(wrong);
++      for (const auto& version : read ? read->versions : std::vector<Version>{})
++        for (const auto& route : version.routes)
++          ASSERT_LT(route.filter, version.filters.size());
++    }
++}
++
++#if defined(TARGET_LINUX)
++struct TestAERoomFolder : testing::Test
++{
++  void SetUp() override
++  {
++    auto pattern = (fs::temp_directory_path() / "room-XXXXXX").string();
++    ASSERT_NE(nullptr, mkdtemp(pattern.data()));
++    folder = pattern;
++  }
++  void TearDown() override
++  {
++    if (!folder.empty())
++      fs::remove_all(folder);
++  }
++  void Put(const std::string& name, const std::string& bytes) const
++  {
++    std::ofstream(folder / name, std::ios::binary) << bytes;
++  }
++  auto Load(const std::string& name) const { return LoadRoom((folder / name).string(), stop); }
++
++  fs::path folder;
++  std::atomic<bool> stop{false};
++};
++
++TEST_F(TestAERoomFolder, AllTheRatesOfOneName)
++{
++  Put("Room 48.wav", Wav(48000, TWO));
++  Put("Room 44.1.wav", Wav(44100, {{0.25}}));
++  Put("Room 96.wav", Wav(48000, TWO)); // Not what its name says.
++  Put("Room 192.wav", "nothing");
++  Put("Other 88.2.wav", Wav(88200, TWO));
++  const auto read = Load("Room 48.wav");
++  const auto* room = std::get_if<Room>(&read);
++  ASSERT_TRUE(room);
++  EXPECT_EQ("Room 48.wav", room->name);
++  ASSERT_EQ(2U, room->versions.size());
++  EXPECT_EQ(44100U, room->versions[0].sampleRate);
++  EXPECT_EQ(1U, room->versions[0].filters.size());
++  EXPECT_EQ(48000U, room->versions[1].sampleRate);
++  EXPECT_EQ(2U, room->versions[1].filters.size());
++  EXPECT_EQ(0, room->loweredDb);
++}
++
++TEST_F(TestAERoomFolder, ATextWithItsFiles)
++{
++  Put("a.wav", Wav(48000, TWO));
++  Put("b.wav", Wav(48000, {{2, 0}}, {true, 32}));
++  const std::string head = "48000 2 2 0\n0 0\n0 0\n";
++  Put("room.cfg", head + "a.wav\n1\n0.0\n0.0\nD:\\b.wav\n0\n1.0\n1.0\n");
++  const auto read = Load("room.cfg");
++  const auto* room = std::get_if<Room>(&read);
++  ASSERT_TRUE(room);
++  ASSERT_EQ(1U, room->versions.size());
++  const auto& version = room->versions[0];
++  ASSERT_EQ(2U, version.filters.size());
++  EXPECT_EQ((std::vector<float>{0.125f, 1.f / 256, -0.75f}), version.filters[0]);
++  EXPECT_EQ((std::vector<Route>{{AE_CH_FL, AE_CH_FL, 0}, {AE_CH_FR, AE_CH_FR, 1}}), version.routes);
++  EXPECT_NEAR(6.1, room->loweredDb, 1.e-9);
++
++  const auto problem = [&](const std::string& text)
++  {
++    Put("bad.cfg", head + text);
++    const auto result = Load("bad.cfg");
++    const auto* found = std::get_if<Problem>(&result);
++    return found ? *found : Problem{Code::CANCELLED};
++  };
++  const auto missing = problem("a.wav\n0\n0\n0\nc.wav\n0\n0\n0\n");
++  EXPECT_EQ(Code::MISSING, missing.code);
++  EXPECT_EQ(8U, missing.line);
++  EXPECT_EQ("c.wav", missing.name);
++  EXPECT_EQ(Code::LINE, problem("a.wav\n2\n0\n0\n").code);
++  EXPECT_EQ(5U, problem("a.wav\n2\n0\n0\n").line);
++  Put("slow.wav", Wav(44100, TWO));
++  EXPECT_EQ(Code::MISSING, problem("slow.wav\n0\n0\n0\n").code);
++  Put("silent.wav", Wav(48000, {{0, 0}}));
++  EXPECT_EQ(Code::SILENT, problem("silent.wav\n0\n0\n0\n").code);
++  EXPECT_EQ(Code::MISSING, problem("..\n0\n0\n0\n").code);
++}
++
++TEST_F(TestAERoomFolder, AListWithItsFiles)
++{
++  Put("a.wav", Wav(48000, TWO));
++  Put("a.cfg", "48000 2 2 3\n0 0\n0 0\na.wav\n1\n0.0\n0.0\n");
++  Put("b 44.1.wav", Wav(44100, TWO));
++  Put("b 96.wav", Wav(96000, TWO)); // The list does not name it.
++  Put("list.txt", "D:\\a.cfg\nb 44.1.wav\na.wav\n");
++  const auto read = Load("list.txt");
++  const auto* room = std::get_if<Room>(&read);
++  ASSERT_TRUE(room);
++  EXPECT_EQ("list.txt", room->name);
++  ASSERT_EQ(2U, room->versions.size());
++  EXPECT_EQ(44100U, room->versions[0].sampleRate);
++  EXPECT_EQ(2U, room->versions[0].filters.size());
++  EXPECT_EQ(48000U, room->versions[1].sampleRate);
++  EXPECT_EQ(1U, room->versions[1].filters.size()); // Of two, the first one.
++
++  const auto problem = [&](const std::string& text)
++  {
++    Put("bad.txt", text);
++    const auto result = Load("bad.txt");
++    const auto* found = std::get_if<Problem>(&result);
++    return found ? *found : Problem{Code::CANCELLED};
++  };
++  const auto missing = problem("a.wav\n\nc.wav\n");
++  EXPECT_EQ(Code::MISSING, missing.code);
++  EXPECT_EQ(3U, missing.line);
++  EXPECT_EQ("c.wav", missing.name);
++  EXPECT_EQ(Code::MISSING, problem("a.wav\nlist.txt\n").code); // No lists of lists.
++  EXPECT_EQ(Code::MISSING, problem("bad.txt\n").code);
++}
++
++TEST_F(TestAERoomFolder, FilesThatCannotBeRead)
++{
++  EXPECT_EQ(Code::UNREADABLE, CodeOf(Load("nothing.wav")));
++  Put("words.wav", "48000 2 2 0\n");
++  EXPECT_EQ(Code::WAVE, CodeOf(Load("words.wav")));
++  Put("words.txt", "a letter\n");
++  EXPECT_EQ(Code::LINE, CodeOf(Load("words.txt")));
++  Put("big.wav", "");
++  fs::resize_file(folder / "big.wav", MAX_BYTES + 1);
++  EXPECT_EQ(Code::TOO_LARGE, CodeOf(Load("big.wav")));
++  Put("one.wav", Wav(48000, TWO));
++  fs::create_symlink("one.wav", folder / "link.wav");
++  EXPECT_EQ(Code::UNREADABLE, CodeOf(Load("link.wav")));
++  stop = true;
++  EXPECT_EQ(Code::CANCELLED, CodeOf(Load("one.wav")));
++}
++#endif
++} // namespace
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAERoomProcessor.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAERoomProcessor.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..65d9af00e6e8192281bb44a1b82aad6ee0408054
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAERoomProcessor.cpp
+@@ -0,0 +1,459 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AERoomProcessor.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <random>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace AE::ROOM;
++constexpr unsigned int RATE = 48000;
++constexpr size_t FADE = 960;
++using Sound = std::vector<std::vector<float>>; // One for each speaker.
++
++std::vector<float> Noise(size_t frames, unsigned int seed, float level = 0.5f)
++{
++  std::mt19937 random(seed);
++  std::vector<float> noise(frames);
++  for (auto& value : noise)
++    value = level * (static_cast<float>(random() >> 8) / static_cast<float>(1 << 23) - 1);
++  return noise;
++}
++
++Sound Noises(size_t speakers, size_t frames)
++{
++  Sound sound;
++  for (size_t i = 0; i < speakers; ++i)
++    sound.push_back(Noise(frames, 100 + static_cast<unsigned int>(i)));
++  return sound;
++}
++
++// Some samples all along a filter, and its main sound at one place.
++std::vector<float> Filter(size_t taps, size_t main, unsigned int seed)
++{
++  const auto noise = Noise(taps, seed, 0.02f);
++  std::vector<float> filter(taps);
++  for (size_t i = 0; i < taps; i += 1 + taps / 200 + (i & 1))
++    filter[i] = noise[i];
++  filter[taps - 1] = 0.01f;
++  filter[main] = 0.7f;
++  return filter;
++}
++
++Plan One(size_t speakers, std::vector<float> filter, size_t delay)
++{
++  Plan plan{std::vector<Plan::Plain>(speakers, {delay, 1}), {std::move(filter)}, {}, delay, 0};
++  plan.length = plan.filters[0].size();
++  for (size_t i = 0; i < speakers; ++i)
++    plan.paths.push_back({i, i, 0});
++  return plan;
++}
++
++Plan Untouched(size_t speakers)
++{
++  return {std::vector<Plan::Plain>(speakers)};
++}
++
++// What a plan has to give, the long way.
++Sound Expected(const Plan& plan, const Sound& in, size_t frames)
++{
++  Sound out(in.size(), std::vector<float>(frames));
++  std::vector<bool> filtered(in.size());
++  std::vector<std::vector<double>> sum(in.size(), std::vector<double>(frames));
++  for (const auto& path : plan.paths)
++  {
++    filtered[path.to] = true;
++    const auto& taps = plan.filters[path.filter];
++    for (size_t k = 0; k < taps.size(); ++k)
++      for (size_t n = k; taps[k] != 0 && n < std::min(frames, k + in[0].size()); ++n)
++        sum[path.to][n] += static_cast<double>(taps[k]) * in[path.from][n - k];
++  }
++  for (size_t i = 0; i < in.size(); ++i)
++    for (size_t n = 0; n < frames; ++n)
++    {
++      const auto& [delay, gain] = plan.speakers[i];
++      if (filtered[i])
++        out[i][n] = static_cast<float>(sum[i][n]);
++      else if (n >= delay && n - delay < in[i].size())
++        out[i][n] = in[i][n - delay] * gain;
++    }
++  return out;
++}
++
++struct Player
++{
++  explicit Player(size_t speakers) : out(speakers) {}
++
++  void Take(Plan plan, bool fade = true)
++  {
++    auto next = std::make_unique<Processor>(std::move(plan), RATE);
++    processor.swap(next);
++    processor->Follow(std::move(next), fade);
++  }
++  // As the engine does: what the processor still has goes out before more comes in.
++  void Play(const Sound& in, size_t from, size_t frames, size_t block, bool interleaved = false)
++  {
++    const size_t speakers = in.size();
++    while (frames > 0)
++    {
++      const bool held = processor && processor->Surplus() > 0;
++      const size_t count = std::min(held ? block : frames, block);
++      std::vector<float> samples(speakers * count);
++      std::vector<float*> planes;
++      if (interleaved)
++        planes.push_back(samples.data());
++      for (size_t i = 0; i < speakers; ++i)
++      {
++        if (!interleaved)
++          planes.push_back(&samples[i * count]);
++        for (size_t n = 0; n < count && !held; ++n)
++          samples[interleaved ? n * speakers + i : i * count + n] = in[i][from + n];
++      }
++      size_t given = count;
++      if (held)
++        given = processor->Release(planes, count);
++      else
++      {
++        if (processor)
++          given = processor->Process(planes, count);
++        from += count;
++        frames -= count;
++        taken += count;
++      }
++      for (size_t i = 0; i < speakers; ++i)
++        for (size_t n = 0; n < given; ++n)
++          out[i].push_back(samples[interleaved ? n * speakers + i : i * count + n]);
++      // What the engine tells the players is always what really happens.
++      if (processor)
++        latencies.push_back(static_cast<long>(processor->Latency()) -
++                            static_cast<long>(taken - out[0].size()));
++    }
++  }
++
++  std::unique_ptr<Processor> processor;
++  Sound out;
++  size_t taken{0};
++  std::vector<long> latencies;
++};
++
++// Between what a filter gives and what came out, that starts with the start of the sound.
++double Difference(const std::vector<float>& given, size_t delay, const std::vector<float>& out)
++{
++  double most = 0;
++  for (size_t n = 0; n < out.size(); ++n)
++  {
++    if (!std::isfinite(out[n]))
++      return INFINITY;
++    most = std::max(most, std::abs(static_cast<double>(given.at(n + delay)) - out[n]));
++  }
++  return most;
++}
++
++TEST(TestAERoomProcessor, FiltersOfAnyLengthInBlocksOfAnySize)
++{
++  const auto in = Noises(2, 9000);
++  for (const size_t taps : {1, 7, 256, 257, 1025, 5000, 8193, 40000})
++  {
++    auto plan = One(2, Filter(taps, taps / 3, 5), taps / 3);
++    plan.filters.push_back(Filter(taps / 2 + 1, 0, 6));
++    plan.paths = {{0, 0, 0}, {1, 0, 1}, {1, 1, 1}};
++    const auto expected = Expected(plan, in, 9000);
++    for (const size_t block : {size_t{61}, size_t{441}, size_t{1024}, size_t{2048}, size_t{6000}})
++    {
++      SCOPED_TRACE(testing::Message() << taps << " taps, blocks of " << block);
++      Player player(2);
++      player.Take(plan, false);
++      player.Play(in, 0, 9000, block, block == 1024);
++      // (nothing comes out of one that needs more than all that came in)
++      const size_t delay = std::min<size_t>(taps / 3, 9000);
++      ASSERT_EQ(9000 - delay, player.out[0].size());
++      for (size_t i = 0; i < 2; ++i)
++        EXPECT_LT(Difference(expected[i], delay, player.out[i]), 2.e-6);
++      EXPECT_EQ(delay, player.processor->Latency());
++      EXPECT_EQ(taps / 3 - delay, player.processor->Needs());
++    }
++  }
++}
++
++TEST(TestAERoomProcessor, AllItsWorkIsKeptUntilTheSoundEnds)
++{
++  const size_t taps = 9000;
++  const auto in = Noises(1, 5000);
++  const auto plan = One(1, Filter(taps, 4000, 5), 4000);
++  const auto expected = Expected(plan, in, 5000 + taps);
++  Player player(1);
++  player.Take(plan, false);
++  player.Play(in, 0, 5000, 1024);
++  const size_t rest = player.processor->Rest();
++  EXPECT_EQ(taps - 1, rest);
++  player.Play({std::vector<float>(rest)}, 0, rest, 1024);
++  EXPECT_EQ(0, player.processor->Rest());
++  EXPECT_EQ(1000 + rest, player.out[0].size());
++  EXPECT_LT(Difference(expected[0], 4000, player.out[0]), 2.e-6);
++}
++
++TEST(TestAERoomProcessor, NothingToDoLeavesEveryBit)
++{
++  auto in = Noises(3, 5000);
++  in[1][20] = 1.e-40f; // Too small to be a normal number, and it stays.
++  in[2][30] = 7;
++  for (const bool fade : {false, true})
++  {
++    Player player(3);
++    player.Take(Untouched(3), fade);
++    player.Play(in, 0, FADE + 40, 500);
++    player.Play(in, FADE + 40, 5000 - FADE - 40, 777);
++    EXPECT_EQ(in, player.out);
++    EXPECT_EQ(1.e-40f, player.out[1][20]);
++    EXPECT_EQ(0, player.processor->Latency());
++    EXPECT_FALSE(player.processor->Fading());
++  }
++}
++
++TEST(TestAERoomProcessor, SpeakersWithoutAFilterWaitForTheOthers)
++{
++  const auto in = Noises(2, 9000);
++  auto plan = One(2, Filter(6000, 3000, 5), 3000);
++  plan.paths = {{0, 0, 0}};
++  plan.speakers[1].gain = 0.25f;
++  const auto expected = Expected(plan, in, 9000);
++  Player player(2);
++  player.Take(plan, false);
++  player.Play(in, 0, 9000, 1024);
++  EXPECT_LT(Difference(expected[0], 3000, player.out[0]), 2.e-6);
++  EXPECT_EQ(std::vector<float>(expected[1].begin() + 3000, expected[1].end()), player.out[1]);
++}
++
++// The heart of it: a film goes on at the same moment while the filter changes.
++TEST(TestAERoomProcessor, AChangeStaysAtTheSameMomentOfTheProgram)
++{
++  struct Case
++  {
++    size_t before;
++    size_t after;
++  };
++  for (const auto& [before, after] : {Case{0, 4000}, Case{4000, 0}, Case{300, 9000},
++                                      Case{9000, 300}, Case{2000, 2000}, Case{0, 1}})
++  {
++    SCOPED_TRACE(testing::Message() << before << " to " << after);
++    const auto in = Noises(2, 40000);
++    const auto plan = [&](size_t delay, unsigned int seed)
++    { return delay ? One(2, Filter(2 * delay, delay, seed), delay) : Untouched(2); };
++    const auto first = plan(before, 5);
++    const auto second = plan(after, 6);
++    Player player(2);
++    player.Take(first, false);
++    player.Play(in, 0, 15000, 1024);
++    player.Take(second);
++    EXPECT_TRUE(player.processor->Fading());
++    player.Play(in, 15000, 25000, 1024);
++    EXPECT_FALSE(player.processor->Fading());
++    EXPECT_EQ(after, player.processor->Latency());
++    EXPECT_EQ(0, player.processor->Surplus());
++    for (const long wrong : player.latencies)
++      ASSERT_EQ(0, wrong);
++
++    // By the moment of the program: the first thing that comes out is its start, and it goes
++    // on without a jump whatever each filter takes.
++    const auto a = Expected(first, in, 50000);
++    const auto b = Expected(second, in, 50000);
++    const size_t change = 15000 - before; // The first moment that both can play.
++    for (size_t i = 0; i < 2; ++i)
++    {
++      const auto& out = player.out[i];
++      const size_t end = out.size();
++      ASSERT_EQ(40000 - after, end);
++      double most = 0;
++      for (size_t n = 0; n < end; ++n)
++      {
++        const double now = out[n];
++        const double old = a[i][before + n];
++        const double fresh = b[i][after + n];
++        double wrong = 0;
++        if (n < change)
++          wrong = now - old;
++        // (a filter that comes in after nothing has none of the sound before it)
++        else if (n >= change + FADE && (before || n >= change + FADE + 2 * after))
++          wrong = now - fresh;
++        else if (n < change + FADE && before)
++        {
++          const double t = static_cast<double>(n - change) / FADE;
++          wrong = now - (old + t * t * (3 - 2 * t) * (fresh - old));
++        }
++        most = std::max(most, std::abs(wrong));
++      }
++      EXPECT_LT(most, 3.e-6);
++    }
++  }
++}
++
++TEST(TestAERoomProcessor, ChangesOnTopOfOneAnother)
++{
++  const auto in = Noises(1, 90000);
++  Player player(1);
++  size_t at = 0;
++  const auto play = [&](size_t frames)
++  {
++    player.Play(in, at, frames, 700);
++    at += frames;
++  };
++  play(3000);
++  const size_t delays[]{5000, 200, 0, 7000, 0, 3000};
++  Plan last;
++  for (const size_t delay : delays)
++  {
++    // The engine lets one end before the next: each one still has sound to give then.
++    while (player.processor && player.processor->Fading())
++      play(100);
++    last = delay ? One(1, Filter(2 * delay, delay, 9), delay) : Untouched(1);
++    player.Take(last);
++    play(1500);
++  }
++  play(90000 - at);
++  for (const long wrong : player.latencies)
++    ASSERT_EQ(0, wrong);
++  const auto expected = Expected(last, in, 90000);
++  ASSERT_EQ(90000 - 3000, player.out[0].size());
++  double most = 0;
++  for (size_t n = 60000; n < 87000; ++n)
++    most = std::max(most, std::abs(static_cast<double>(expected[0][n + 3000]) - player.out[0][n]));
++  EXPECT_LT(most, 2.e-6);
++}
++
++TEST(TestAERoomProcessor, AfterAJumpNothingOfTheLastSoundIsLeft)
++{
++  const auto in = Noises(1, 20000);
++  const auto plan = One(1, Filter(6000, 3000, 5), 3000);
++  Player player(1);
++  player.Take(plan, false);
++  player.Play(in, 0, 7000, 1024);
++  EXPECT_GT(player.processor->Rest(), 0);
++  player.processor->Discontinuity();
++  EXPECT_EQ(0, player.processor->Rest());
++  EXPECT_EQ(0, player.processor->Latency());
++  EXPECT_EQ(3000, player.processor->Needs());
++  player.out[0].clear();
++  player.Play(in, 7000, 9000, 1024);
++  const auto expected = Expected(plan, {{in[0].begin() + 7000, in[0].begin() + 16000}}, 9000);
++  EXPECT_EQ(6000, player.out[0].size());
++  EXPECT_LT(Difference(expected[0], 3000, player.out[0]), 2.e-6);
++
++  // Also in the middle of a change, in both directions.
++  for (const bool longer : {false, true})
++  {
++    player.Take(longer ? One(1, Filter(9000, 8000, 7), 8000) : Untouched(1));
++    player.Play(in, 0, 300, 100);
++    player.processor->Discontinuity();
++    EXPECT_EQ(longer ? 8000 : 0, player.processor->Needs());
++    EXPECT_EQ(0, player.processor->Latency());
++    EXPECT_EQ(0, player.processor->Surplus());
++  }
++}
++
++// A start that knows its place in time: what the filter needs goes in first, and what is late
++// by then is left out.
++TEST(TestAERoomProcessor, TakesInAheadAndLeavesOutWhatIsLate)
++{
++  const auto in = Noises(1, 20000);
++  const auto plan = One(1, Filter(6000, 3000, 5), 3000);
++  const auto expected = Expected(plan, in, 20000);
++  Processor room(plan, RATE);
++  room.Follow(nullptr, false);
++  std::vector<float> block(1024);
++  std::vector<float*> planes{block.data()};
++  size_t at = 0;
++  const auto take = [&](size_t frames)
++  {
++    std::copy_n(in[0].begin() + at, frames, block.begin());
++    room.Take(planes, frames);
++    at += frames;
++  };
++  room.Skip(500); // Nothing came in: there is nothing to leave out.
++  EXPECT_EQ(3000, room.Needs());
++  while (room.Needs() > 0)
++    take(1024);
++  EXPECT_EQ(3072, room.Latency());
++  ASSERT_EQ(72, room.Surplus());
++  ASSERT_EQ(50, room.Release(planes, 50));
++  EXPECT_LT(Difference(expected[0], 3000, {block.begin(), block.begin() + 50}), 2.e-6);
++
++  room.Skip(1000);
++  EXPECT_EQ(2022, room.Latency());
++  EXPECT_EQ(978, room.Needs());
++  take(1000);
++  ASSERT_EQ(22, room.Release(planes, 1024));
++  EXPECT_LT(Difference(expected[0], 4050, {block.begin(), block.begin() + 22}), 2.e-6);
++  // Everything that it has, at most: the next frame to come in is the next one to be heard.
++  room.Skip(100000);
++  EXPECT_EQ(0, room.Latency());
++  EXPECT_EQ(3000, room.Needs());
++  while (room.Needs() > 0)
++    take(1000);
++  take(500);
++  ASSERT_EQ(500, room.Release(planes, 1024));
++  EXPECT_LT(Difference(expected[0], 7072, {block.begin(), block.begin() + 500}), 2.e-6);
++}
++
++// Another filter before anything was heard of the last one: there is nothing to fade out.
++TEST(TestAERoomProcessor, AChangeBeforeTheFirstSound)
++{
++  const auto in = Noises(1, 20000);
++  for (const size_t delay : {500, 6000})
++  {
++    const auto plan = One(1, Filter(2 * delay, delay, 6), delay);
++    Player player(1);
++    player.Take(One(1, Filter(6000, 3000, 5), 3000), false);
++    player.Play(in, 0, 2000, 500);
++    ASSERT_TRUE(player.out[0].empty());
++    player.Take(plan);
++    player.Play(in, 2000, 18000, 1024);
++    for (const long wrong : player.latencies)
++      ASSERT_EQ(0, wrong);
++    ASSERT_EQ(20000 - delay, player.out[0].size());
++    EXPECT_LT(Difference(Expected(plan, in, 20000)[0], delay, player.out[0]), 2.e-6);
++  }
++}
++
++TEST(TestAERoomProcessor, ADamagedSampleDoesNotStay)
++{
++  auto in = Noises(1, 9000);
++  const auto plan = One(1, Filter(2000, 100, 5), 100);
++  auto clean = in;
++  clean[0][500] = clean[0][501] = clean[0][502] = 0;
++  in[0][500] = std::nanf("");
++  in[0][501] = INFINITY;
++  in[0][502] = -3.e35f;
++  const auto expected = Expected(plan, clean, 9000);
++  Player player(1);
++  player.Take(plan, false);
++  player.Play(in, 0, 9000, 1024);
++  EXPECT_LT(Difference(expected[0], 100, player.out[0]), 2.e-6);
++}
++
++TEST(TestAERoomProcessor, MeasuresItsCostWithoutATrace)
++{
++  const auto in = Noises(1, 9000);
++  const auto plan = One(1, Filter(6000, 3000, 5), 3000);
++  Processor measured(plan, RATE);
++  EXPECT_GT(measured.Cost(), 0);
++  EXPECT_EQ(0, measured.Rest());
++  EXPECT_EQ(0, Processor(Untouched(2), RATE).Cost());
++  Player player(1);
++  player.processor = std::make_unique<Processor>(plan, RATE);
++  player.processor->Cost();
++  player.Play(in, 0, 9000, 1024);
++  EXPECT_LT(Difference(Expected(plan, in, 9000)[0], 3000, player.out[0]), 2.e-6);
++}
++} // namespace
