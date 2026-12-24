@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Mon, 23 Nov 2026 10:16:53 -0600
+Subject: [PATCH] [filesystem][CFTPParse] Read an unparsable size or date as 0
+
+std::stoi/stol/stoull throw on an empty or out-of-range number, and
+CDirectory::GetDirectory then fails the whole listing. An EPLF directory
+has no size fact, so any EPLF listing with a subdirectory failed.
+
+(cherry picked from commit aca569d3c07c0a948383b46bdd2c29d1aa0223e5)
+
+Hades: the same change; only the context of the tests differs.
+---
+ xbmc/filesystem/FTPParse.cpp          | 24 +++++---
+ xbmc/filesystem/test/CMakeLists.txt   |  1 +
+ xbmc/filesystem/test/TestFTPParse.cpp | 86 +++++++++++++++++++++++++++
+ 3 files changed, 104 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/filesystem/test/TestFTPParse.cpp
+
+diff --git a/xbmc/filesystem/FTPParse.cpp b/xbmc/filesystem/FTPParse.cpp
+index 8996860ca4675b04285e061136135ed3cf8dc418..36df6b8b5dcb1698b3aab924ca16517f0b86444d 100644
+--- a/xbmc/filesystem/FTPParse.cpp
++++ b/xbmc/filesystem/FTPParse.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "FTPParse.h"
+ 
++#include <charconv>
+ #include <regex>
+ 
+ CFTPParse::CFTPParse()
+@@ -52,6 +53,15 @@ void setMonFromName(struct tm& time_struct, const std::string& name)
+       time_struct.tm_mon = pos / 3;
+   }
+ }
++
++// from_chars leaves value at 0 if str is empty or out of range for T
++template<typename T>
++T toNumber(const std::string& str)
++{
++  T value{};
++  std::from_chars(str.data(), str.data() + str.size(), value);
++  return value;
++}
+ } // namespace
+ 
+ void CFTPParse::setTime(const std::string& str)
+@@ -103,7 +113,7 @@ void CFTPParse::setTime(const std::string& str)
+     else
+     {
+       /* set the year */
+-      time_struct.tm_year = std::stol(year) - 1900;
++      time_struct.tm_year = toNumber<int>(year) - 1900;
+     }
+   }
+   // Regex to read MultiNet time format
+@@ -204,7 +214,7 @@ int CFTPParse::FTPParse(const std::string& str)
+     auto date = match[7].str();
+     m_name = match[8].str();
+ 
+-    m_size = std::stoull(size);
++    m_size = toNumber<uint64_t>(size);
+     if (type == "d")
+       m_flagtrycwd = 1;
+     if (type == "-")
+@@ -238,7 +248,7 @@ int CFTPParse::FTPParse(const std::string& str)
+     auto date = match[5].str();
+     m_name = match[6].str();
+ 
+-    m_size = std::stoull(size);
++    m_size = toNumber<uint64_t>(size);
+     if (type == "d")
+       m_flagtrycwd = 1;
+     if (type == "-")
+@@ -266,7 +276,7 @@ int CFTPParse::FTPParse(const std::string& str)
+     auto date = match[5].str();
+     m_name = match[6].str();
+ 
+-    m_size = std::stoull(size);
++    m_size = toNumber<uint64_t>(size);
+     if (type == "d")
+       m_flagtrycwd = 1;
+     if (type == "-")
+@@ -302,13 +312,13 @@ int CFTPParse::FTPParse(const std::string& str)
+     std::regex_search(facts, match, std::regex("(?:\\+|,)m(\\d+),"));
+     auto date = match[1].str();
+ 
+-    m_size = std::stoull(size);
++    m_size = toNumber<uint64_t>(size);
+     if (type == "/")
+       m_flagtrycwd = 1;
+     if (type == "r")
+       m_flagtryretr = 1;
+     /* eplf stores the date in time_t format already */
+-    m_time = std::stoi(date);
++    m_time = toNumber<time_t>(date);
+ 
+     return 1;
+   }
+@@ -363,7 +373,7 @@ int CFTPParse::FTPParse(const std::string& str)
+     else
+     {
+       m_flagtryretr = 1;
+-      m_size = std::stoull(size);
++      m_size = toNumber<uint64_t>(size);
+     }
+     setTime(date);
+ 
+diff --git a/xbmc/filesystem/test/CMakeLists.txt b/xbmc/filesystem/test/CMakeLists.txt
+index d7a4f57971ae974baefed8f01165653d38dda989..7800525c3d4db8d1de7273e315b185d60fa6c6d9 100644
+--- a/xbmc/filesystem/test/CMakeLists.txt
++++ b/xbmc/filesystem/test/CMakeLists.txt
+@@ -6,6 +6,7 @@ set(SOURCES TestAudioBookFileDirectory.cpp
+             TestFileCache.cpp
+             TestFileFactory.cpp
+             TestVideoDatabaseFile.cpp
++            TestFTPParse.cpp
+             TestCurlHttpClient.cpp
+             TestZipFile.cpp
+             TestZipManager.cpp)
+diff --git a/xbmc/filesystem/test/TestFTPParse.cpp b/xbmc/filesystem/test/TestFTPParse.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8630d1cf81fe96de6d077589288ae9c9e37f6e6
+--- /dev/null
++++ b/xbmc/filesystem/test/TestFTPParse.cpp
+@@ -0,0 +1,86 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "filesystem/FTPParse.h"
++
++#include <gtest/gtest.h>
++
++TEST(TestFTPParse, UnixListing)
++{
++  CFTPParse parse;
++  ASSERT_EQ(1, parse.FTPParse("-rw-r--r-- 1 owner group 1234 Jan 01 2024 file.txt"));
++  EXPECT_EQ(1, parse.getFlagtryretr());
++  EXPECT_EQ(0, parse.getFlagtrycwd());
++  EXPECT_EQ(1234, parse.getSize());
++  EXPECT_EQ("file.txt", parse.getName());
++}
++
++TEST(TestFTPParse, UnixListingDirectory)
++{
++  CFTPParse parse;
++  ASSERT_EQ(1, parse.FTPParse("drwxr-xr-x 2 owner group 4096 Jan 01 2024 dir name"));
++  EXPECT_EQ(1, parse.getFlagtrycwd());
++  EXPECT_EQ(0, parse.getFlagtryretr());
++  EXPECT_EQ("dir name", parse.getName());
++}
++
++TEST(TestFTPParse, UnixListingOversizedNumber)
++{
++  CFTPParse parse;
++  EXPECT_EQ(
++      1, parse.FTPParse("-rw-r--r-- 1 owner group 99999999999999999999999 Jan 01 2024 file.txt"));
++  EXPECT_EQ(0, parse.getSize());
++  EXPECT_EQ("file.txt", parse.getName());
++}
++
++TEST(TestFTPParse, EplfListing)
++{
++  CFTPParse parse;
++  ASSERT_EQ(1, parse.FTPParse("+i8388608.296938,m1698680000,r,s1234, file.txt"));
++  EXPECT_EQ(1, parse.getFlagtryretr());
++  EXPECT_EQ(1234, parse.getSize());
++  EXPECT_EQ(1698680000, parse.getTime());
++  EXPECT_EQ("file.txt", parse.getName());
++}
++
++TEST(TestFTPParse, EplfTimestampRange)
++{
++  CFTPParse parse;
++  ASSERT_EQ(1, parse.FTPParse("+i1,m4102444800,r, file.txt"));
++  EXPECT_EQ(sizeof(time_t) >= 8 ? 4102444800 : 0, parse.getTime());
++
++  CFTPParse oversized;
++  ASSERT_EQ(1, oversized.FTPParse("+i1,m99999999999999999999,r, file.txt"));
++  EXPECT_EQ(0, oversized.getTime());
++}
++
++TEST(TestFTPParse, EplfListingMissingFacts)
++{
++  CFTPParse parse;
++  EXPECT_EQ(1, parse.FTPParse("+i8388608.296938,r, file.txt"));
++  EXPECT_EQ(1, parse.getFlagtryretr());
++  EXPECT_EQ(0, parse.getSize());
++  EXPECT_EQ(0, parse.getTime());
++  EXPECT_EQ("file.txt", parse.getName());
++}
++
++TEST(TestFTPParse, UnreadableNumbersAreZero)
++{
++  for (const char* line : {
++           "- [RWCEAFMS] owner 99999999999999999999999 Jan 01 2024 file.txt", // NetWare
++           "drwxrwxr-x               folder   Jan 01  2024 file.txt", // NetPresenz, no size
++           "01-01-24  10:00AM 99999999999999999999999 file.txt", // MSDOS
++           "-rw-r--r-- 1 owner group 0 Jan 01 :123 file.txt", // Unix, unreadable year
++       })
++  {
++    CFTPParse parse;
++    EXPECT_EQ(1, parse.FTPParse(line)) << line;
++    EXPECT_EQ(0, parse.getSize()) << line;
++    EXPECT_EQ("file.txt", parse.getName()) << line;
++  }
++}
