@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:50:00 +0000
+Subject: [PATCH] avfilter/af_atempo: keep the position when the tempo changes
+
+atempo joins pieces of the input where they fit best, so its output runs
+a little ahead of or behind the position that the tempo asks for, by up
+to half a window (21 ms at 48 kHz), and each next piece makes up for it.
+The position is counted from where the tempo was last set.
+
+The "tempo" command set that start at the middle of the last piece, as
+if it were in place. What the output was off by then was never made up
+for, and neither was the difference of the two tempos over the output
+between that piece and the one sent on last. Each command left some of
+both for good. A player that changes the tempo to keep in sync, and
+counts the input that its output has used at the tempo of each frame,
+drifted from it without knowing: Kodi, with each small correction made
+by the tempo, was 61 ms behind the picture after 24 s at normal speed,
+and 153 ms at a speed of 2.085, while it read 0.
+
+Start the new tempo where the output that was sent on ends, at the input
+position that the previous tempo has there. The two lines then meet, the
+output off its position is still made up for, and what a caller counts
+from the frames that it gets is what the filter follows.
+---
+ libavfilter/af_atempo.c | 21 +++++++++++++--------
+ 1 file changed, 13 insertions(+), 8 deletions(-)
+
+--- a/libavfilter/af_atempo.c
++++ b/libavfilter/af_atempo.c
+@@ -126,8 +126,8 @@
+     // tempo scaling factor:
+     double tempo;
+ 
+-    // a snapshot of previous fragment input and output position values
+-    // captured when the tempo scale factor was set most recently:
++    // the input and output position that the tempo scale factor counts from:
++    // those where it was set most recently, 0 for the first one
+     int64_t origin[2];
+ 
+     // current/previous fragment ring-buffer:
+@@ -335,14 +335,17 @@
+     return ret;
+ }
+ 
+-static int yae_update(AVFilterContext *ctx)
++/**
++ * Start a new tempo where the output that was sent on ends, at the input
++ * position that the previous tempo has there.
++ */
++static int yae_update(AVFilterContext *ctx, double prev_tempo)
+ {
+-    const AudioFragment *prev;
+     ATempoContext *atempo = ctx->priv;
++    const int64_t output_position = atempo->nsamples_out;
+ 
+-    prev = yae_prev_frag(atempo);
+-    atempo->origin[0] = prev->position[0] + atempo->window / 2;
+-    atempo->origin[1] = prev->position[1] + atempo->window / 2;
++    atempo->origin[0] += llrint((output_position - atempo->origin[1]) * prev_tempo);
++    atempo->origin[1]  = output_position;
+     return 0;
+ }
+ 
+@@ -1151,12 +1154,14 @@
+                            int res_len,
+                            int flags)
+ {
++    ATempoContext *atempo = ctx->priv;
++    const double prev_tempo = atempo->tempo;
+     int ret = ff_filter_process_command(ctx, cmd, arg, res, res_len, flags);
+ 
+     if (ret < 0)
+         return ret;
+ 
+-    return yae_update(ctx);
++    return yae_update(ctx, prev_tempo);
+ }
+ 
+ static const AVFilterPad atempo_inputs[] = {
+-- 
+2.53.0
