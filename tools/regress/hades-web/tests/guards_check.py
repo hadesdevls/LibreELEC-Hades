@@ -166,6 +166,12 @@ places = functions('xbmc/network/hadesweb/WebLibrary.cpp')['NextAt'][0][1]
 check('g_played = {at,' in places and re.search(r'return there \? g_played\.at \+ 1 : 0;', places),
       'queue: a film that was stopped is not what comes next')
 
+# ... nor is what is being watched moved from its place, whatever the phone says; and the list is never shuffled again
+move = shelf.get('Move', '')
+check('const int first = NextAt();' in move and 'for (int i = first; i < queue.size(); ++i) next.push_back(' in move and
+      'const int to = first + places->second; for (int at = first + places->first; at != to;)' in move and
+      not re.search(r'Insert|Remove|Shuffle', move) and 'order.op == Op::QUEUE_MOVE' in perform, 'queue: only what comes next is moved, from its place')
+
 # What is told of each calibration file depends on the range that the setting says its values have
 through = functions('xbmc/network/hadesweb/WebCalibration.cpp').get('LookThrough', [('', '')])[0][1]
 check(' '.join(through.split()).startswith('if (std::exchange(g_foundRange, range) != range) g_found.clear();'),

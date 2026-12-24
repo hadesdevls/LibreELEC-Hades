@@ -29,7 +29,7 @@ export const OPS = {
   rest: [104, 'number'], restart: [105, 'number'],
   rows: [112], art: [113, 'number'], card: [114, 'number'], play: [115, 'number'], playanew: [116, 'number'],
   next: [117, 'number'], queueout: [118, 'number'], queueplay: [119, 'number'], proposal: [120, 'number'], find: [121, 'text'],
-  findthere: [122, 'text'], cardart: [123, 'number'],
+  findthere: [122, 'text'], cardart: [123, 'number'], queuemove: [215, 'text'],
   meters: [128, 'number'], look: [129, 'number', 'bytes'], try: [130, 'named'], trysave: [131, 'named'], trydrop: [132],
   tryside: [133, 'number'], profile: [134, 'number'], original: [135, 'number'], pattern: [136, 'number'], profiles: [137],
   profilesout: [138, null, 'words'], profilesin: [139], rulemove: [140, 'number'], ruleout: [141, 'number'], signal: [142],

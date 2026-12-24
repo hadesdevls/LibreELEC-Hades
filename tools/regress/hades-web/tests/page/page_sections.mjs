@@ -1097,6 +1097,160 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       return [page];
     },
 
+    /** The order of what comes next: a place at a time, with a finger, with the mouse and with the keyboard; and the list that changes meanwhile */
+    async sorts(far, browser) {
+      const film5 = (id, t) => ({id, t, dir: false, art: false, show: '', ep: '', y: 2020 + id, at: 0, of: 6900, seen: false});
+      const [wind, salt, light, paper, bell] = [film5(4, 'A house in the wind'), film5(2, 'The salt road'), film5(1, 'First light'), film5(3, 'Paper lanterns'), film5(5, 'The bell')];
+      const tells = (...items) => far.tell('next', 1, {items, asks: []});
+      const order = page => page.run(`[...document.querySelectorAll('[data-at] b')].map(b => b.textContent[0] === 'T' ? b.textContent[4] : b.textContent[0]).join('')`);
+      const is = (page, want, ms) => page.until(`[...document.querySelectorAll('[data-at] b')].map(b => b.textContent[0] === 'T' ? b.textContent[4] : b.textContent[0]).join('') === '${want}'`, ms);
+      const grip = (page, i) => page.run(`(() => { const r = document.querySelector('[data-at="${i}"] .grip').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+      const page = await enters(far, await browser.page(), 2);
+      film(far);
+      await house(far, browser);
+      tells(wind, salt, light, paper, bell);
+      await section(page, 'library');
+      check(await is(page, 'AsFPb'), `sorts: the titles in their order: ${await order(page)}`);
+      check(await page.run(`!document.querySelector('.sorts') && document.querySelectorAll('[data-at] .round').length === 10`), 'sorts: the lines are as always until it is asked for');
+      await touch(page, 'lib.order');
+      check(await page.until(`document.querySelectorAll('.sorts').length === 5 && document.querySelectorAll('[data-at] .round').length === 10`), 'sorts: each one with its buttons and where to take it from');
+      check(await page.run(`[...document.querySelectorAll('[data-at] .round')].map((b, i) => b.disabled ? i : '').join('')`) === '09', 'sorts: the first one does not go up, nor the last one down');
+      check(await page.run(`document.querySelector('[data-k="down 1"]').ariaLabel`) === `${T['rule.down']}: The salt road`, 'sorts: a button says what it moves');
+      const out = await page.run(LAYOUT);
+      check(out.length === 0, `sorts: ${out.join('; ')}`);
+      const title = await page.run(`document.querySelector('[data-at] .m').clientWidth`);
+      check(title >= 150, `sorts: room for the title on a phone: ${title}`);
+
+      // one place at a time: seen at once, though the player has not said it, and said to who hears the page
+      await does(far, 'sorts: up by one place', [['queuemove', '1 2 4 0']], async () => {
+        await page.tap('[data-k="up 2"]');
+        check(await is(page, 'AFsPb', 250), `sorts: it is seen at once: ${await order(page)}`);
+      });
+      check(await page.run(`[...document.querySelectorAll('main .sr')].some(e => e.role === 'status' && e.textContent === 'First light: 2 of 5')`), 'sorts: where it is now, for who hears it');
+      await sleep(900);
+      check(await order(page) === 'AFsPb', 'sorts: and stays so until the player says it');
+      tells(wind, light, salt, paper, bell);
+      await far.sure();
+      await does(far, 'sorts: two at once', [['queuemove', '1 1 2 2'], ['queuemove', '1 2 3 3']], async () => {
+        await page.run(`document.querySelector('[data-k="down 1"]').click(); document.querySelector('[data-k="down 2"]').click();`);
+        await sleep(100);
+        tells(wind, salt, light, paper, bell);
+        await sleep(400);
+        check(await order(page) === 'AsPFb', `sorts: not what the player says half way: ${await order(page)}`);
+      });
+      tells(wind, salt, paper, light, bell);
+      await far.sure();
+      await does(far, 'sorts: there and back', [['queuemove', '2 1 3 2'], ['queuemove', '2 2 4 0']], async () => {
+        await page.run(`document.querySelector('[data-k="down 1"]').click(); document.querySelector('[data-k="up 2"]').click();`);
+        await sleep(100);
+        tells(wind, paper, salt, light, bell);
+        await sleep(400);
+        check(await order(page) === 'AsPFb', `sorts: there and back, and not what the player says on the way: ${await order(page)}`);
+      });
+      tells(wind, salt, paper, light, bell);
+      await far.sure();
+
+      // with the keyboard: it stays with the title that it moves
+      await page.run(`document.querySelector('[data-k="up 2"]').focus()`);
+      await does(far, 'sorts: with the keyboard', [['queuemove', '3 2 4 0']], () => page.key('Enter'));
+      check(await page.run(`document.activeElement.dataset.k`) === 'up 1', `sorts: the keyboard goes with it: ${await page.run(`document.activeElement.dataset.k`)}`);
+      tells(wind, paper, salt, light, bell);
+      await far.sure();
+      await does(far, 'sorts: to the first', [['queuemove', '3 1 0 0']], () => page.key('Enter'));
+      check(await page.run(`document.activeElement.dataset.k`) === 'down 0', `sorts: and turns round at the end: ${await page.run(`document.activeElement.dataset.k`)}`);
+      tells(paper, wind, salt, light, bell);
+      await far.sure();
+      check(await page.until(`document.activeElement.dataset.k === 'down 0'`), 'sorts: and is not lost when the player says it');
+
+      // with a finger, and the list as it was
+      let [from, to] = [await grip(page, 4), await grip(page, 1)];
+      await does(far, 'sorts: dragged up', [['queuemove', '5 4 3 0']], () => page.drag([from], [[to[0], to[1] - 14]], {before: async () => {
+        check(await page.run(`document.querySelector('.lifted b').textContent`) === 'The bell', 'sorts: the line follows the finger');
+        await page.shot(join(pictures, '390-sorts-drag.png'));
+      }}));
+      check(await is(page, 'PbAsF', 250), `sorts: and stays where it is left: ${await order(page)}`);
+      tells(paper, bell, wind, salt, light);
+      await far.sure();
+      await does(far, 'sorts: left where it was', [], async () => {
+        [from, to] = [await grip(page, 2), await grip(page, 2)];
+        await page.drag([from], [[to[0], to[1] + 12]]);
+      });
+      // ... and one that changes under the finger: the first one begins, and another title is added
+      await does(far, 'sorts: the list changes meanwhile', [['queuemove', '4 1 2 2']], async () => {
+        [from, to] = [await grip(page, 2), await grip(page, 3)];
+        await page.drag([from], [[to[0], to[1] + 14]], {before: async () => {
+          tells(bell, wind, salt, light, paper);
+          await far.sure();
+          await sleep(400);
+          check(await order(page) === 'PbAsF', `sorts: nothing changes under a finger: ${await order(page)}`);
+        }});
+        check(await is(page, 'bsAFP', 300), `sorts: and then it is among those that there are: ${await order(page)}`);
+      });
+      tells(bell, salt, wind, light, paper);
+      await far.sure();
+      await does(far, 'sorts: what goes away under the finger', [], async () => {
+        [from, to] = [await grip(page, 0), await grip(page, 3)];
+        await page.drag([from], [to], {before: async () => {
+          tells(salt, wind, light, paper);
+          await far.sure();
+          await sleep(200);
+        }});
+        check(await is(page, 'sAFP', 300), `sorts: is gone: ${await order(page)}`);
+      });
+
+      // what the player says that it did and never shows: what there is comes back by itself
+      await does(far, 'sorts: said to be done', [['queuemove', '2 0 4 1']], () => page.tap('[data-k="down 0"]'));
+      check(await is(page, 'AsFP', 300) && await is(page, 'sAFP', 4000), `sorts: and not seen in the list, it is as it was: ${await order(page)}`);
+
+      // what the player does not do: it says so, and shows what there is
+      far.kodi('comes 215 nothing');
+      await far.sure();
+      await touch(page, `${T['rule.down']}: The salt road`);
+      check(await says(page, 'lib.gone'), 'sorts: the title is not there any more');
+      check(await is(page, 'sAFP', 1000), `sorts: and the list is what there is: ${await order(page)}`);
+      far.kodi('comes 215 done');
+
+      // the same film twice: the one that is moved
+      tells(salt, wind, salt, paper);
+      await far.sure();
+      await is(page, 'sAsP');
+      await does(far, 'sorts: the same film twice', [['queuemove', '2 2 0 0']], async () => {
+        [from, to] = [await grip(page, 2), await grip(page, 0)];
+        await page.drag([from], [[to[0], to[1] - 20]]);
+      });
+      tells(salt);
+      check(await page.until(`!document.querySelector('.sorts') && !document.querySelector('[data-k=sort]')`), 'sorts: with one title there is no order');
+
+      // a long list, longer than the screen: the page goes along
+      tells(...Array.from({length: 20}, (_, i) => film5(20 + i, `Film ${i}`)));
+      await far.sure();
+      await touch(page, 'lib.order');
+      await page.run(`document.querySelector('[data-at="2"]').scrollIntoView({block: 'center'})`);
+      await does(far, 'sorts: as far as the end of a long list', o => o.length === 1 && o[0][1] === '22 2 39 19', async () => {
+        from = await grip(page, 2);
+        await page.drag([from], [[from[0], 830]], {before: () => page.until(`document.querySelector('[data-at="19"]').getBoundingClientRect().bottom < 820`, 9000)});
+      }, 600);
+
+      const desk = await enters(far, await browser.page(DESK), 2);
+      tells(wind, salt, light, paper);
+      await section(desk, 'library');
+      await is(desk, 'AsFP');
+      await press(desk, 'lib.order');
+      await desk.until(`document.querySelector('.grip')`);
+      await does(far, 'sorts: with the mouse', [['queuemove', '4 0 1 2']], async () => {
+        [from, to] = [await grip(desk, 0), await grip(desk, 2)];
+        await mouse(desk, [from, [to[0], to[1] + 10]]);
+      });
+      check(await desk.run(`getSelection().toString()`) === '', 'sorts: and no text is chosen on the way');
+      await press(desk, 'done');
+      check(await desk.until(`!document.querySelector('.sorts') && document.querySelectorAll('[data-at] .round').length === 8`), 'sorts: and the lines are as always');
+
+      const guest = await enters(far, await browser.page(), 1);
+      await section(guest, 'library');
+      check(await guest.until(`document.querySelectorAll('[data-at]').length === 4`) && await guest.run(`!document.querySelector('[data-at] button, [data-k=sort]')`), 'sorts: a guest only sees the order');
+      return [page, desk, guest];
+    },
+
     async proposes(far, browser) {
       const page = await enters(far, await browser.page(), 1);
       film(far);
@@ -2540,6 +2694,16 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
 
   // [the scenario, the file, what is there once, what is put, what has to fail]
   const MUTANTS = {
+    'sorts-under-finger': ['sorts', 'queue.js', `if (held)\n      return; // (nothing changes`, `if (false)\n      return; // (nothing changes`, /nothing changes under a finger|the list changes meanwhile/],
+    'sorts-narrow': ['sorts', 'page.css', `.group.moves .row[data-at]>:first-child{display:none}`, ``, /room for the title on a phone/],
+    'sorts-by-place': ['sorts', 'queue.js', `const place = after < at ? after + 1 : after;`, `const place = to;`, /the list changes meanwhile|among those that there are/],
+    'sorts-loses-keys': ['sorts', 'queue.js', `(here.disabled ? back : here).focus();`, ``, /the keyboard goes with it|turns round/],
+    'sorts-for-guests': ['sorts', 'queue.js', `const guest = level() < 2, node`, `const guest = false, node`, /a guest only sees the order/],
+    'sorts-believes': ['sorts', 'queue.js', `if (came !== 'done')\n      mine = null;\n    else if (mine)`, `if (mine)`, /the list is what there is/],
+    'sorts-for-ever': ['sorts', 'queue.js', `performance.now() > mine.until`, `false`, /not seen in the list, it is as it was/],
+    'sorts-half-way': ['sorts', 'queue.js', `state.next !== mine.seen && same(`, `same(`, /there and back/],
+    'sorts-unsaid': ['sorts', 'queue.js', 'set(says, {text:', 'set(says, {title:', /for who hears it/],
+    'sorts-stops': ['sorts', 'queue.js', `scrollTo(0, scrollY + by / 7);`, ``, /as far as the end of a long list/],
     'keyed-compares': ['keyed', 'link.js', `if (!keyed)\n      change({phase: 'number', digits});`, `change({phase: 'number', digits});`, /there is no number to compare/],
     'keyed-again': ['keyed', 'enter.js', 'if (secret && keyed && isKnown())', 'if (false)', /the same code read again/],
     'keyed-more': ['keyed', 'unseen.js', `(rescue || l >= 4) && !keyed && mine(t('unseen.kodi')`, `(rescue || l >= 4) && mine(t('unseen.kodi')`, /keyed: what can be done/],

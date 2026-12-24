@@ -4,8 +4,9 @@
 // The rules of the page for a phone that need nothing else of Kodi (xbmc/network/hadesweb): the key agreement of RFC
 // 7748, the handshakes, the list of orders, which phone may give which one in which window, when what a phone is
 // allowed ends, the file of the phones, and the names that they give themselves; the keys for home automation; the hours
-// of the moments; what is undone; what is kept of the settings while the safe picture is on, and the names that screens
-// give themselves; and which settings a phone may see and change, against those that Kodi has.
+// of the moments; a title of what comes next that is moved; what is undone; what is kept of the settings while the safe
+// picture is on, and the names that screens give themselves; and which settings a phone may see and change, against those
+// that Kodi has.
 // Usage: core_test <WindowIDs.h> <table of settings_table.py>. Prints "FAIL: ..." for each check that fails, and "PASSED: 0 failed" at the end.
 #include "network/hadesweb/Actions.h"
 #include "network/hadesweb/CalibrationFiles.h"
@@ -15,6 +16,7 @@
 #include "network/hadesweb/InputLevel.h"
 #include "network/hadesweb/rescue/Key.h"
 #include "network/hadesweb/Moments.h"
+#include "network/hadesweb/NextUp.h"
 #include "network/hadesweb/SentFiles.h"
 #include "network/hadesweb/SettingsList.h"
 #include "network/hadesweb/SoundCurve.h"
@@ -551,6 +553,74 @@ static void Hours()
 }
 
 //! The files of subtitles that came from the phones, in memory
+//! The list after a move, as Kodi carries it out: one title after another one changes its place with the next
+static std::string Moved(const std::string& text, std::vector<int> next, int watched)
+{
+  const auto move = ParseQueueMove(text);
+  const auto places = move ? PlacesOf(*move, next, watched) : std::nullopt;
+  if (!places)
+    return move ? "nothing" : "not one";
+  if (places->first < 0 || places->second < 0 || std::max(places->first, places->second) >= static_cast<int>(next.size()))
+    return "outside";
+  const int title = next[places->first];
+  next.erase(next.begin() + places->first);
+  next.insert(next.begin() + places->second, title);
+  std::string is;
+  for (const int one : next)
+    is += std::to_string(one) + ' ';
+  return is;
+}
+
+static void NextUp()
+{
+  for (const char* bad : {"", "7", "7 0", "7 0 8", "7 0 8 1 ", "7 0 8 1 2", " 7 0 8 1", "7  0 8 1", "7 0 8 x", "7,0,8,1", "-7 0 8 1", "7 -1 8 1", "+7 0 8 1",
+                          "0 0 8 1", "7 0 7 0", "7 0 8 99999999999", "7 0 8 1\n"})
+    Check(!ParseQueueMove(bad), std::string("queue: that is not one: ") + bad);
+  const auto move = ParseQueueMove("7 2 8 1");
+  Check(move && move->title == 7 && move->place == 2 && move->after == 8 && move->afterPlace == 1, "queue: its parts");
+
+  struct
+  {
+    const char* what;
+    const char* order;
+    std::vector<int> next;
+    int watched;
+    const char* is;
+  } const TABLE[] = {
+      {"down by one", "1 0 2 1", {1, 2, 3, 4}, 9, "2 1 3 4 "},
+      {"up by one", "3 2 1 0", {1, 2, 3, 4}, 9, "1 3 2 4 "},
+      {"up to the first", "2 1 0 0", {1, 2, 3, 4}, 9, "2 1 3 4 "},
+      {"the last to the first", "4 3 0 0", {1, 2, 3, 4}, 9, "4 1 2 3 "},
+      {"the first to the last", "1 0 4 3", {1, 2, 3, 4}, 9, "2 3 4 1 "},
+      {"where it is", "2 1 1 0", {1, 2, 3, 4}, 9, "1 2 3 4 "},
+      {"the only one", "1 0 0 0", {1}, 9, "1 "},
+      // the list is another one by now
+      {"one was added before them", "3 2 1 0", {5, 1, 2, 3, 4}, 9, "5 1 3 2 4 "},
+      {"one was added after them", "3 2 0 0", {1, 2, 3, 4, 5}, 9, "3 1 2 4 5 "},
+      {"another one was taken off", "4 3 2 1", {2, 3, 4}, 9, "2 4 3 "},
+      {"the first one began", "4 3 2 1", {2, 3, 4}, 1, "2 4 3 "},
+      {"the one it goes after began", "4 3 1 0", {2, 3, 4}, 1, "4 2 3 "},
+      {"the one it goes after was taken off", "4 3 1 0", {2, 3, 4}, 9, "nothing"},
+      {"it was taken off itself", "1 0 3 2", {2, 3, 4}, 9, "nothing"},
+      {"it began itself", "1 0 3 2", {2, 3, 4}, 1, "nothing"},
+      {"nothing comes next", "1 0 0 0", {}, 1, "nothing"},
+      // the same film twice
+      {"the first of two", "1 0 3 2", {1, 2, 3, 1}, 9, "2 3 1 1 "},
+      {"the second of two", "1 3 0 0", {1, 2, 3, 1}, 9, "1 1 2 3 "},
+      {"after the first of two", "3 2 1 0", {1, 2, 3, 1}, 9, "1 3 2 1 "},
+      {"after the second of two", "2 1 1 3", {1, 2, 3, 1}, 9, "1 3 1 2 "},
+      {"one of two after the other", "1 3 1 0", {1, 2, 3, 1}, 9, "1 1 2 3 "},
+      {"after a film that is watched and is there again", "3 2 1 1", {2, 1, 3}, 1, "2 1 3 "},
+      // (no title has the number 0: a phone cannot name one that it was not told of)
+      {"after one that no phone knows", "3 2 0 0", {0, 0, 3}, 0, "3 0 0 "},
+  };
+  for (const auto& [what, order, next, watched, is] : TABLE)
+    if (const std::string got = Moved(order, next, watched); got != is)
+      Check(false, std::string("queue: ") + what + ": " + got);
+    else
+      Check(true, "");
+}
+
 static void Sent()
 {
   char folder[] = "/tmp/hades-web-sent-XXXXXX";
@@ -895,6 +965,7 @@ int main(int argc, char** argv)
   ByKey();
   Lines();
   Hours();
+  NextUp();
   Sent();
   Undo();
   UndoTogether();

@@ -5,8 +5,9 @@
 // Home), what comes next, and what the guests propose. Nothing of an add-on is run because this asks for it.
 import {el, set, fill, button, icon, sheet, shut, say, hide} from './dom.js';
 import {state, level, pull, order} from './link.js';
-import {page, part, num, every} from './kit.js';
+import {page, num, every} from './kit.js';
 import {plays} from './now.js';
+import {upNext} from './queue.js';
 import {t} from './text.js';
 
 // ------------------------------------------------------------------------------------------- the pictures
@@ -118,15 +119,18 @@ function open(shell, one) {
 }
 
 export default function library(shell) {
-  const guest = level() < 2, view = one => open(shell, one), found = el('div', {hidden: true}), rows = el('div'), next = el('div');
+  const guest = level() < 2, view = one => open(shell, one), found = el('div', {hidden: true}), rows = el('div');
   const input = el('input', {type: 'search', id: 'find-film', autocomplete: 'off', enterkeyhint: 'search', placeholder: t('lib.search'),
     'aria-label': t('lib.search')});
   const count = el('p', {class: 'sr', role: 'status'});
+  const line = one => el('span', {class: 'm'}, el('b', {text: title(one), dir: 'auto'}),
+    el('small', {text: one.by ? t('lib.by', {name: one.by}) : more(one), dir: 'auto'}));
+  const next = upNext({cover, line, title, act});
   let typed = 0, asked = '';
   const search = async () => {
     const words = input.value.trim();
     hide(found, words.length < 2);
-    rows.hidden = next.hidden = !found.hidden;
+    rows.hidden = next.node.hidden = !found.hidden;
     if (found.hidden || words === asked)
       return;
     asked = words;
@@ -156,10 +160,7 @@ export default function library(shell) {
       input.blur();
     }
   });
-  const node = page(t(guest ? 'lib.guest' : 'lib.what'), el('label', {class: 'find'}, icon('search'), input), count, found, next, rows);
-  const rest = one => el('span', {class: 'm'}, el('b', {text: title(one), dir: 'auto'}),
-    el('small', {text: one.by ? t('lib.by', {name: one.by}) : more(one), dir: 'auto'}));
-  const small = (name, drawn, run) => button({name, icon: drawn, bare: true, class: 'round', run});
+  const node = page(t(guest ? 'lib.guest' : 'lib.what'), el('label', {class: 'find'}, icon('search'), input), count, found, next.node, rows);
   // (Kodi says nothing when these are others: they are looked at again while somebody is here)
   const look = async () => {
     const came = await pull('rows');
@@ -177,14 +178,6 @@ export default function library(shell) {
       first = false;
       look();
     }
-    const {items = [], asks = []} = state.next || {};
-    fill(next, [items, asks, guest], () => (items.length || asks.length || !guest) && part(t('lib.queue'), el('div', {class: 'group'},
-      ...asks.map(one => el('div', {class: 'row'}, cover(one), rest(one), !guest
-        && small(t('lib.yes', {name: title(one)}), 'tick', () => act('proposal', one.n)),
-        !guest && small(t('remove.this', {name: title(one)}), 'x', () => act('proposal', -one.n)))),
-      ...items.map(one => el('div', {class: 'row'}, cover(one), rest(one), !guest
-        && small(t('lib.now', {name: title(one)}), 'play', () => act('queueplay', one)),
-        !guest && small(t('remove.this', {name: title(one)}), 'x', () => act('queueout', one)))),
-      !items.length && !asks.length && el('div', {class: 'row'}, el('span', {class: 'm soft', text: t('lib.queue.none')})))));
+    next.update();
   }};
 }

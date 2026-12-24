@@ -31,6 +31,7 @@ ORDERS = {
     'PLAY_ANEW': (116, REMOTE, 'NUMBER', 'NOTHING', 'the same'), 'NEXT': (117, GUEST, 'NUMBER', 'NOTHING', 'of a guest, only a proposal'),
     'QUEUE_OUT': (118, REMOTE, 'NUMBER', 'NOTHING', ''), 'QUEUE_PLAY': (119, REMOTE, 'NUMBER', 'NOTHING', ''),
     'PROPOSAL': (120, REMOTE, 'NUMBER', 'NOTHING', ''), 'FIND_THERE': (122, REMOTE, 'WORDS', 'PLACE', ''),
+    'QUEUE_MOVE': (215, REMOTE, 'WORDS', 'NOTHING', 'never what is being watched'),
     # a piece of a file, for the order that takes it
     'UPLOAD': (66, PICTURE, 'PIECE', 'NOTHING', '64 MB, and 80 MB of all the phones'),
     # the settings of SettingsList.h
