@@ -1,0 +1,1148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:06:44 +0000
+Subject: [PATCH] [Hades][Web] Try, measure and keep the picture of a film
+
+What is moved in the page is seen on the TV at once and is only tried:
+to stay it is saved in the profile, in a new one, or for every film. The
+page gets what Hades does with the light as a curve, the graphs of the
+video analyser as numbers, the picture small, before and now, the light
+of the film from its start, the rules of the profiles and their file,
+the test pictures, and the signal from the screen to the cable.
+
+A page is told which values can change the film that plays: not the
+bands of an HDR one, nor a sharpness where the film has one of its own.
+The sharpness of a profile, that is no setting of the TV, is offered
+with the others and kept only in a profile.
+
+Nothing of it is measured unless a page shows it, and it stops by itself
+when a phone goes away.
+---
+ xbmc/network/hadesweb/CMakeLists.txt |    1 +
+ xbmc/network/hadesweb/HadesWeb.cpp   |    4 +
+ xbmc/network/hadesweb/Parts.cpp      |    4 +
+ xbmc/network/hadesweb/Parts.h        |   12 +
+ xbmc/network/hadesweb/WebPicture.cpp | 1037 ++++++++++++++++++++++++++
+ 5 files changed, 1058 insertions(+)
+ create mode 100644 xbmc/network/hadesweb/WebPicture.cpp
+
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index 5d8c9e19f7a90fb20f5fb26b2c1608f08a9c523f..624cb2f5437fd7bd15149efbd652bf0ebb01f10e 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -6,6 +6,7 @@ set(SOURCES Channel.cpp
+             Service.cpp
+             WebFilm.cpp
+             WebLibrary.cpp
++            WebPicture.cpp
+             WebSettings.cpp)
+ 
+ set(HEADERS Actions.h
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 637533eaceb5d7b7ea2db2768f6fec652986d178..fc309e2775128e367df262b0d6357a4bf484a03d 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -282,6 +282,7 @@ void CHadesWeb::Stop()
+   Port(false);
+   m_service.Stop();
+   // (and nothing of what the phones had asked for stays: no notice, no timer, nothing measured)
++  PARTS::StopPicture();
+   PARTS::StopLibrary();
+   PARTS::StopFilm();
+   PARTS::StopSettings();
+@@ -569,6 +570,8 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return PARTS::Film(order, answer);
+   if (in(Op::ROWS, Op::CARD_ART))
+     return PARTS::Library(order, answer);
++  if (in(Op::METERS, Op::PAST) || order.op == Op::PROFILE_PUT)
++    return PARTS::Picture(order, answer);
+   const char* key = KeyOf(order.op);
+   if (key || order.op == Op::HOME)
+   {
+@@ -855,6 +858,7 @@ void CHadesWeb::Gather()
+   PARTS::TellFilm(tell);
+   PARTS::TellLibrary(tell);
+   PARTS::TellSettings(tell);
++  PARTS::TellPicture(tell);
+ 
+   m_service.Looked(
+       [sections = std::move(sections)](CChannel& channel, int64_t)
+diff --git a/xbmc/network/hadesweb/Parts.cpp b/xbmc/network/hadesweb/Parts.cpp
+index 14d2ef25ef35445df99992fa58d603826145aeb8..05c5093d045e95c35d9f79e4a9cc0b7b9572b77c 100644
+--- a/xbmc/network/hadesweb/Parts.cpp
++++ b/xbmc/network/hadesweb/Parts.cpp
+@@ -148,6 +148,10 @@ void Step(int way, const CAnswer& answer)
+   std::vector<std::pair<std::string, std::string>> to;
+   for (const Change& change : changes)
+     to.emplace_back(change.id, way < 0 ? change.before : change.after);
++  if (changes.front().tried)
++    return answer(TryAgain(to.front().first, to.front().second));
++  if (to.front().first == PROFILES_CHANGED)
++    return answer(ProfilesAgain(to.front().second));
+   const Result can = CheckSettings(to);
+   answer(can);
+   if (can == Result::DONE)
+diff --git a/xbmc/network/hadesweb/Parts.h b/xbmc/network/hadesweb/Parts.h
+index 2836c60d6348b660e51510a99f29e1f720bd7902..d40c7621e42985c01bac77a057ccb953444f51e2 100644
+--- a/xbmc/network/hadesweb/Parts.h
++++ b/xbmc/network/hadesweb/Parts.h
+@@ -111,4 +111,16 @@ std::string PictureName(const CFileItem& item);
+ //! It, as a small JPEG, away from the application thread. \param wide the one that lies down, if there is
+ void GivePicture(const CFileItem& item, bool wide, uint32_t most, const CAnswer& answer);
+ 
++// ---- the picture: what is tried, the profiles, the analyser, the signal (WebPicture.cpp)
++void Picture(const Order& order, const CAnswer& answer);
++void TellPicture(const Tell& tell);
++void StopPicture();
++//! What was tried and undone, or the other way round
++Result TryAgain(const std::string& id, const std::string& value);
++//! In History(), the text of all the profiles before and after
++constexpr const char* PROFILES_CHANGED = "videoscreen.hadesprofilestext";
++Result ProfilesAgain(const std::string& text);
++//! The profile with that name for the video that plays; empty: as the rules say
++Result ChooseProfile(const std::string& name);
++
+ } // namespace HADESWEB::PARTS
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..61b7a2f66a5581927b6009ec2d6bcd4c8f35e06b
+--- /dev/null
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -0,0 +1,1037 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++
++#include "FileItem.h"
++#include "Parts.h"
++#include "ServiceBroker.h"
++#include "application/Application.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "cores/DataCacheCore.h"
++#include "cores/VideoPlayer/VideoRenderers/HadesScopesService.h"
++#include "filesystem/File.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIUtils.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "jobs/JobManager.h"
++#include "messaging/ApplicationMessenger.h"
++#include "pictures/Picture.h"
++#include "settings/HadesProfileCompare.h"
++#include "settings/HadesProfilesKodi.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
++#include "threads/Timer.h"
++#include "utils/Base64.h"
++#include "utils/JSONVariantParser.h"
++#include "utils/PlayerInfoPublishing.h"
++#include "utils/StringUtils.h"
++#include "utils/Variant.h"
++#include "utils/log.h"
++#include "windowing/WinSystem.h"
++#ifdef HAVE_DVBRIDGE
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++#endif
++#ifdef HAVE_GBM
++#include "windowing/gbm/WinSystemGbm.h"
++#endif
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++
++using namespace std::chrono_literals;
++using namespace KODI::SETTINGS::PROFILES;
++
++namespace HADESWEB::PARTS
++{
++namespace
++{
++constexpr int64_t METERS_LEFT_MS = 4000; //!< nobody asked for this long: the analyser closes
++constexpr int64_t ORIGINAL_LEFT_MS = 5000; //!< a finger that holds it says so every two seconds
++
++std::shared_ptr<CApplicationPlayer> Player()
++{
++  return CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++}
++
++unsigned int Video()
++{
++#ifdef HAVE_DVBRIDGE
++  return Player()->IsPlayingVideo() ? DVBRIDGE::VideoNumber() : 0;
++#else
++  return 0;
++#endif
++}
++
++COMPARE::Route RouteNow()
++{
++#ifdef HAVE_DVBRIDGE
++  if (Player()->IsPlayingVideo())
++    return DVBRIDGE::PictureProfileRoute();
++#endif
++  return COMPARE::Route::UNKNOWN;
++}
++
++//! HDR that Kodi itself draws in SDR: none of these controls reaches it, nor does it go out as it is
++bool TurnedByKodi()
++{
++  VideoStreamInfo info;
++  Player()->GetVideoStreamInfo(CURRENT_STREAM, info);
++  const auto* window = CServiceBroker::GetWinSystem();
++  return info.hdrType != StreamHdrType::HDR_TYPE_NONE && !window->HasCaptureFramebuffer() &&
++         window->GetEotf() == KODI::UTILS::Eotf::TRADITIONAL_SDR;
++}
++
++/*!
++ * Whether a setting can change the picture of this film: what its way out reads (COMPARE::Reaches()), but for what the
++ * film itself leaves out: the bands are of SDR, the 4:3 of 4:3, and a sharpness of its own goes before that of a profile
++ */
++bool ReachesFilm(COMPARE::Route route, const std::string& id, Kind kind)
++{
++  if (!COMPARE::Reaches(route, id))
++    return false;
++  if (!Player()->IsPlayingVideo())
++    return true;
++  if (id == CSettings::SETTING_VIDEOSCREEN_HADESDEBAND)
++    return kind == Kind::SDR;
++  const CVideoSettings own = Player()->GetVideoSettings();
++  if (id == CSettings::SETTING_VIDEOSCREEN_HADESSHARPNESS)
++    return !(own.m_Sharpness > 0.0f);
++  if (id != CSettings::SETTING_VIDEOPLAYER_STRETCH43)
++    return true;
++  VideoStreamInfo info;
++  Player()->GetVideoStreamInfo(CURRENT_STREAM, info);
++  // (as CBaseRenderer::SetViewMode() tells one)
++  return own.m_ViewMode == ViewModeNormal && info.videoAspectRatio > 0.0f && info.videoAspectRatio < 8.f / (3.f * std::sqrt(3.f));
++}
++
++const char* NameOf(COMPARE::Route route)
++{
++  switch (route)
++  {
++    case COMPARE::Route::AS_IT_IS:
++      return TurnedByKodi() ? "kodi" : "asis";
++    case COMPARE::Route::HDR_TUNNEL:
++      return "asis";
++    case COMPARE::Route::DV_STANDARD:
++      return "dvtv";
++    case COMPARE::Route::DV_LOW_LATENCY:
++      return "dvll";
++    case COMPARE::Route::DV_AS_HDR10:
++      return "dvhdr10";
++    case COMPARE::Route::DV_AS_SDR:
++      return "dvsdr";
++    case COMPARE::Route::HDR10_ADAPTED:
++      return "hdr10";
++    case COMPARE::Route::HDR_AS_SDR:
++      return "hdrsdr";
++    default:
++      return "";
++  }
++}
++
++// ---------------------------------------------------------------------------------- what is tried in this film
++
++std::array<std::vector<Set>, 2> g_sides; //!< two tries beside each other
++int g_side = 0;
++int64_t g_held = 0; //!< the original is on the TV until then, unless it is asked for again
++int g_changes = 0; //!< the profiles, or what is tried, are others
++
++void Watch();
++
++std::string Whole(const std::vector<Profile>& profiles)
++{
++  return Serialize(profiles);
++}
++
++Result Try(const std::vector<Set>& values, bool remember)
++{
++  if (!TRIAL::State().can)
++    return Result::NOTHING;
++  std::vector<std::pair<Set, std::optional<int>>> before;
++  const auto now = TRIAL::State().values;
++  for (const Set& set : values)
++  {
++    const auto it = std::ranges::find_if(now, [&set](const Set& one) { return one.setting == set.setting; });
++    before.emplace_back(set, it != now.end() ? std::optional(it->value) : TRIAL::Own(set.setting));
++  }
++  if (!TRIAL::Put(values))
++    return Result::NOT_THAT;
++  ++g_changes;
++  if (remember)
++    for (const auto& [set, was] : before)
++      if (was)
++        History().Did({0, true, set.setting, std::to_string(*was), std::to_string(set.value)}, Clock());
++  return Result::DONE;
++}
++
++Result TryOne(const std::string& id, int value, bool remember)
++{
++  std::vector<Set> one(1);
++  one.front().setting = id;
++  one.front().value = value;
++  return Try(one, remember);
++}
++
++std::optional<int> Whole(const std::string& text)
++{
++  if (text.empty() || text.size() > 9 || text.find_first_not_of("0123456789", text[0] == '-' ? 1 : 0) != std::string::npos ||
++      text == "-")
++    return std::nullopt;
++  return std::stoi(text);
++}
++
++void EndTrial(const char* why)
++{
++  TRIAL::End(why);
++  History().ForgetTried();
++  g_sides = {};
++  g_side = 0;
++  g_held = 0;
++  ++g_changes;
++}
++
++//! The other of the two tries: what the first had is kept for when it is the turn of it again
++Result Side(int side)
++{
++  const auto state = TRIAL::State();
++  if (!state.can)
++    return Result::NOTHING;
++  if (side == g_side)
++    return Result::DONE;
++  g_sides[static_cast<size_t>(g_side)] = state.values;
++  std::vector<Set> to = g_sides[static_cast<size_t>(side)];
++  for (const Set& set : state.values)
++    if (std::ranges::find(to, set.setting, &Set::setting) == to.end())
++      if (const auto own = TRIAL::Own(set.setting))
++        to.push_back({set.setting, *own});
++  if (!to.empty() && !TRIAL::Put(to))
++    return Result::NOTHING;
++  g_side = side;
++  // (what was changed in the other one is not undone in this one)
++  History().ForgetTried();
++  ++g_changes;
++  return Result::DONE;
++}
++
++void Save(const Order& order, const CAnswer& answer)
++{
++  const auto said = [&answer](TRIAL::Kept kept)
++  {
++    if (kept == TRIAL::Kept::YES)
++    {
++      History().ForgetTried();
++      g_sides = {};
++      g_side = 0;
++      ++g_changes;
++    }
++    answer(kept == TRIAL::Kept::YES    ? Result::DONE
++           : kept == TRIAL::Kept::NAME ? Result::NOT_THAT
++           : kept == TRIAL::Kept::FULL ? Result::BUSY
++                                       : Result::NOTHING);
++  };
++  if (order.name == "profile" || order.name == "new")
++  {
++    const std::string before = Whole(LIST::All());
++    said(order.name == "new" ? TRIAL::KeepAsNew(order.text) : TRIAL::KeepInProfile());
++    if (const std::string after = Whole(LIST::All()); after != before)
++      History().Did({0, false, PROFILES_CHANGED, before, after}, Clock());
++    return;
++  }
++  if (order.name != "all")
++    return answer(Result::NOT_THAT);
++  // for every film: the settings themselves
++  std::vector<std::pair<std::string, std::string>> values;
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  for (const Set& set : TRIAL::State().values)
++  {
++    const auto setting = settings->GetSetting(set.setting);
++    values.emplace_back(set.setting, setting && setting->GetType() == SettingType::Boolean ? (set.value ? "true" : "false")
++                                                                                          : std::to_string(set.value));
++  }
++  const Result can = values.empty() ? Result::NOTHING : CheckSettings(values);
++  answer(can);
++  if (can != Result::DONE)
++    return;
++  EndTrial("kept in the settings");
++  PutSettings(values, true);
++#ifdef HAVE_DVBRIDGE
++  DVBRIDGE::PictureProfileChanged();
++#endif
++}
++
++Result Original(bool held)
++{
++  if (held)
++    g_held = Clock() + ORIGINAL_LEFT_MS;
++  else if (!g_held)
++    return Result::DONE;
++  else
++    g_held = 0;
++  Watch();
++  return TRIAL::Hold(held) || !held ? Result::DONE : Result::NOTHING;
++}
++
++// ---------------------------------------------------------------------------------- the profiles and their rules
++
++CVariant Told(const Profile& p)
++{
++  CVariant out(CVariant::VariantTypeObject);
++  out["n"] = p.name;
++  out["f"] = KeyOf(p.format).key;
++  out["fn"] = LIST::NameOf(p.format);
++  if (!p.peak.any)
++  {
++    CVariant peak(CVariant::VariantTypeArray);
++    peak.push_back(p.peak.above);
++    peak.push_back(p.peak.upTo);
++    out["p"] = std::move(peak);
++    out["pn"] = LIST::NameOf(p.peak);
++  }
++  if (!p.display.any)
++    out["dn"] = LIST::NameOf(p.display);
++  if (const std::string video = LIST::NameOf(p.video); !video.empty())
++  {
++    out["vn"] = video;
++    CVariant v(CVariant::VariantTypeObject);
++    v["w"] = p.video.width;
++    v["h"] = p.video.height;
++    v["r"] = p.video.milliFps;
++    v["s"] = static_cast<int>(p.video.scan);
++    out["v"] = std::move(v);
++  }
++  CVariant sets(CVariant::VariantTypeArray);
++  for (const Set& set : p.sets)
++  {
++    CVariant one(CVariant::VariantTypeArray);
++    one.push_back(set.setting);
++    one.push_back(set.value);
++    one.push_back(LIST::SettingName(set.setting));
++    one.push_back(LIST::ValueName(set));
++    sets.push_back(std::move(one));
++  }
++  out["s"] = std::move(sets);
++  return out;
++}
++
++CVariant Profiles()
++{
++  CVariant out(CVariant::VariantTypeObject), list(CVariant::VariantTypeArray), formats(CVariant::VariantTypeArray),
++      controls(CVariant::VariantTypeArray);
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  out["on"] = settings->GetSetting(SETTING_ON) && settings->GetBool(SETTING_ON);
++  for (const Profile& p : LIST::All())
++    list.push_back(Told(p));
++  out["list"] = std::move(list);
++  out["most"] = static_cast<int>(MAX_PROFILES);
++  for (const FormatKey& f : Formats())
++  {
++    CVariant one(CVariant::VariantTypeArray);
++    one.push_back(f.key);
++    one.push_back(LIST::NameOf(f.format));
++    formats.push_back(std::move(one));
++  }
++  out["formats"] = std::move(formats);
++  CVariant rates(CVariant::VariantTypeArray);
++  for (const int rate : PLAYBACK_RATES)
++    if (rate)
++      rates.push_back(rate);
++  out["rates"] = std::move(rates);
++  const auto route = RouteNow();
++  const auto tried = TRIAL::State().values;
++  const auto decision = DecisionOf(Video());
++  const auto facts = LIST::PlayingFacts();
++  for (const std::string& id : KODI::SETTINGS::PROFILES::Settings())
++  {
++    CVariant one = ControlTold(id);
++    if (!one.isObject())
++      continue;
++    // (what it is in this film, where that comes from, and whether it can change anything in it)
++    one["own"] = TRIAL::Own(id).value_or(0);
++    const auto t = std::ranges::find(tried, id, &Set::setting);
++    const bool ofProfile = decision && std::ranges::find(decision->applied, id, &Applied::setting) != decision->applied.end();
++    one["use"] = t != tried.end() ? t->value : TRIAL::Own(id).value_or(0);
++    one["from"] = t != tried.end() ? "try" : ofProfile ? "profile" : one["v"] == one["d"] ? "normal" : "set";
++    one["here"] = ReachesFilm(route, id, facts ? facts->kind : Kind::HDR10);
++    controls.push_back(std::move(one));
++  }
++  // (two of them can go by the same name: on the TV, what each is under tells them apart)
++  std::map<std::string, int> names;
++  for (auto one = controls.begin_array(); one != controls.end_array(); ++one)
++    ++names[(*one)["n"].asString()];
++  for (auto one = controls.begin_array(); one != controls.end_array(); ++one)
++    if (const auto setting = settings->GetSetting((*one)["id"].asString()); setting && names[(*one)["n"].asString()] > 1)
++      if (const std::string above = SettingName(setting->GetParent()); above != setting->GetParent())
++        (*one)["n"] = above + ": " + (*one)["n"].asString();
++  out["controls"] = std::move(controls);
++  if (facts && Player()->IsPlayingVideo())
++  {
++    CVariant film(CVariant::VariantTypeObject);
++    film["peak"] = facts->peak;
++    film["w"] = facts->video.width;
++    film["h"] = facts->video.height;
++    film["r"] = facts->video.milliFps;
++    film["s"] = static_cast<int>(facts->video.scan);
++    film["f"] = facts->kind == Kind::HDR10       ? "hdr10"
++                : facts->kind == Kind::HDR10PLUS ? "hdr10plus"
++                : facts->kind == Kind::HLG       ? "hlg"
++                : facts->kind == Kind::DV5       ? "dv5"
++                : facts->kind == Kind::DV7       ? "dv7"
++                : facts->kind == Kind::DV8       ? "dv8"
++                : facts->kind == Kind::DV_OTHER  ? "dv"
++                                                 : "sdr";
++    if (!facts->display.any)
++      film["dn"] = LIST::NameOf(facts->display);
++    out["film"] = std::move(film);
++  }
++  return out;
++}
++
++//! Another list of profiles, that can be undone
++Result Replace(const std::vector<Profile>& profiles)
++{
++  const std::string before = Whole(LIST::All());
++  if (!LIST::Replace(profiles))
++    return Result::NOT_THAT;
++  History().Did({0, false, PROFILES_CHANGED, before, Whole(LIST::All())}, Clock());
++  ++g_changes;
++  return Result::DONE;
++}
++
++//! A profile as the page writes it: only what this knows of it is read, and every part has to be good
++std::optional<Profile> Read(const std::string& text, const Profile& before)
++{
++  CVariant in;
++  if (!CJSONVariantParser::Parse(text, in) || !in.isObject())
++    return std::nullopt;
++  const auto number = [](const CVariant& v, int most) -> std::optional<int>
++  {
++    const int64_t n = v.asInteger(-1);
++    return v.isInteger() || v.isUnsignedInteger() ? (n >= 0 && n <= most ? std::optional(static_cast<int>(n)) : std::nullopt)
++                                                  : std::nullopt;
++  };
++  Profile p = before;
++  p.name = in["n"].asString();
++  if (!ValidName(p.name) || !DETAIL::Decode(DETAIL::Encode(p.name)))
++    return std::nullopt;
++  const auto format = std::ranges::find_if(Formats(), [&in](const FormatKey& f) { return in["f"].asString() == f.key; });
++  if (format == Formats().end())
++    return std::nullopt;
++  p.format = format->format;
++  p.peak = {};
++  if (in.isMember("p"))
++  {
++    const auto above = number(in["p"][0], MAX_PEAK), upTo = number(in["p"][1], MAX_PEAK);
++    if (in["p"].size() != 2 || !above || !upTo || (*upTo && *upTo <= *above) || (!*upTo && !*above))
++      return std::nullopt;
++    p.peak = {false, *above, *upTo};
++  }
++  // (the display: the one it had, the one that there is now, or any)
++  const std::string display = in["d"].asString();
++  if (display == "now")
++  {
++    const auto facts = LIST::PlayingFacts();
++    if (!facts || facts->display.any)
++      return std::nullopt;
++    p.display = facts->display;
++  }
++  else if (display != "same")
++    p.display = {};
++  p.video = {};
++  if (in.isMember("v"))
++  {
++    const auto w = number(in["v"]["w"], MAX_PIXELS), h = number(in["v"]["h"], MAX_PIXELS), r = number(in["v"]["r"], 120000),
++               s = number(in["v"]["s"], 2);
++    if (!w || !h || !r || !s || std::ranges::find(PLAYBACK_RATES, *r) == PLAYBACK_RATES.end())
++      return std::nullopt;
++    p.video = {static_cast<unsigned int>(*w), static_cast<unsigned int>(*h), *r, static_cast<Scan>(*s)};
++  }
++  p.sets.clear();
++  if (!in["s"].isObject() || in["s"].size() > MAX_SETTINGS)
++    return std::nullopt;
++  for (auto it = in["s"].begin_map(); it != in["s"].end_map(); ++it)
++  {
++    Set set{it->first, static_cast<int>(it->second.asInteger())};
++    if (!(it->second.isInteger() || it->second.isUnsignedInteger()) || !LIST::Valid(set))
++      return std::nullopt;
++    p.sets.push_back(std::move(set));
++  }
++  return p;
++}
++
++Result Put(const Order& order)
++{
++  std::vector<Profile> profiles = LIST::All();
++  const auto which = Whole(order.name);
++  if (!which || *which < 0 || *which > static_cast<int>(profiles.size()))
++    return Result::NOT_THAT;
++  if (!*which && profiles.size() >= MAX_PROFILES)
++    return Result::BUSY;
++  const auto p = Read(order.text, *which ? profiles[static_cast<size_t>(*which - 1)] : Profile{});
++  if (!p)
++    return Result::NOT_THAT;
++  if (*which)
++    profiles[static_cast<size_t>(*which - 1)] = *p;
++  else
++    profiles.push_back(*p);
++  return Replace(profiles);
++}
++
++Result Move(int which)
++{
++  std::vector<Profile> profiles = LIST::All();
++  const int from = std::abs(which) - 1, to = which > 0 ? from - 1 : from + 1;
++  if (from < 0 || to < 0 || from >= static_cast<int>(profiles.size()) || to >= static_cast<int>(profiles.size()))
++    return Result::NOTHING;
++  std::swap(profiles[static_cast<size_t>(from)], profiles[static_cast<size_t>(to)]);
++  return Replace(profiles);
++}
++
++Result Choose(int which)
++{
++  int current = -1;
++  uint64_t generation = 0;
++  std::optional<int> folder;
++  const auto choices = ChoicesInUse(current, generation, folder);
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (!Player()->IsPlayingVideo() || !settings->GetSetting(SETTING_ON) || !settings->GetBool(SETTING_ON))
++    return Result::NOTHING;
++  std::optional<Chosen> chosen;
++  if (which == -2)
++    chosen = Chosen{true, {}};
++  else if (which >= 0)
++  {
++    const auto profiles = LIST::All();
++    if (which >= static_cast<int>(profiles.size()))
++      return Result::NOT_THAT;
++    // (of those with the same name, the one of the same place among them)
++    const std::string& name = profiles[static_cast<size_t>(which)].name;
++    auto at = std::count_if(profiles.begin(), profiles.begin() + which, [&name](const Profile& p) { return p.name == name; });
++    for (const Chosen& choice : choices)
++      if (choice.name == name && (chosen = choice, at-- == 0))
++        break;
++    if (!chosen)
++      return Result::NOT_THAT;
++  }
++  EndTrial("another profile was chosen");
++  const bool done = ChooseForFile(chosen, generation);
++#ifdef HAVE_DVBRIDGE
++  DVBRIDGE::PictureProfileChanged();
++#endif
++  ++g_changes;
++  return done ? Result::DONE : Result::NOTHING;
++}
++
++void Import(const Order& order, const CAnswer& answer)
++{
++  const std::string before = Whole(LIST::All());
++  const std::string wrong = LIST::Import(std::string(order.file.begin(), order.file.end()));
++  CVariant out(CVariant::VariantTypeObject);
++  out["ok"] = wrong.empty();
++  if (!wrong.empty())
++    out["why"] = wrong;
++  else
++    out["count"] = static_cast<int>(LIST::All().size());
++  answer(out);
++  if (wrong.empty())
++    History().Did({0, false, PROFILES_CHANGED, before, Whole(LIST::All())}, Clock());
++  ++g_changes;
++}
++
++// ---------------------------------------------------------------------------------- what the analyser sees
++
++int64_t g_asked = INT64_MIN / 2; //!< for its numbers or its picture: when
++
++struct Photo
++{
++  uint64_t generation{0};
++  Bytes image[2];
++};
++std::mutex g_photoLock;
++std::shared_ptr<const Photo> g_photo; //!< made once for all the phones
++uint64_t g_making = 0;
++
++//! The light of the film as far as somebody measured it, a second at a time
++struct Second
++{
++  int at{0};
++  std::array<float, 4> light{-1.0f, -1.0f, -1.0f, -1.0f}; //!< cd/m2 out: the greatest, the average; and in
++  int late{0};
++};
++std::vector<Second> g_past;
++std::string g_pastOf;
++uint64_t g_pastSeen = 0;
++int g_lateSeen = 0;
++
++void Remember()
++{
++  if (!HADES_SCOPES::IsOpenAfar())
++    return;
++  const std::string film = Player()->IsPlayingVideo() ? g_application.CurrentFile() : "";
++  const auto& cache = CServiceBroker::GetDataCacheCore();
++  const int late = cache.GetVideoDropped() + cache.GetVideoSkipped();
++  if (film != g_pastOf)
++  {
++    g_past.clear();
++    g_pastOf = film;
++    g_lateSeen = late;
++  }
++  HADES_SCOPES::Afar afar;
++  if (film.empty() || !HADES_SCOPES::TakeAfar(afar, g_pastSeen))
++    return;
++  g_pastSeen = afar.generation;
++  for (const auto& point : afar.history)
++  {
++    if (point.second < 0.0)
++      continue;
++    const int second = static_cast<int>(point.second);
++    auto it = std::ranges::lower_bound(g_past, second, {}, &Second::at);
++    if (it == g_past.end() || it->at != second)
++      it = g_past.insert(it, Second{second});
++    const std::array<float, 4> now{point.outPeak, point.outAverage, point.inPeak, point.inAverage};
++    for (size_t i = 0; i < now.size(); ++i)
++      it->light[i] = std::max(it->light[i], now[i]);
++  }
++  if (late > g_lateSeen && !g_past.empty())
++  {
++    const int at = static_cast<int>(Player()->GetTime() / 1000);
++    auto it = std::ranges::lower_bound(g_past, at, {}, &Second::at);
++    (it == g_past.end() ? g_past.back() : *it).late += late - g_lateSeen;
++  }
++  g_lateSeen = late;
++}
++
++CVariant Past(int from)
++{
++  Remember();
++  CVariant out(CVariant::VariantTypeObject), points(CVariant::VariantTypeArray);
++  for (auto it = std::ranges::lower_bound(g_past, from, {}, &Second::at); it != g_past.end(); ++it)
++  {
++    CVariant one(CVariant::VariantTypeArray);
++    one.push_back(it->at);
++    for (const float light : it->light)
++      one.push_back(light < 0 ? -1.0 : std::round(static_cast<double>(light) * 10.0) / 10.0);
++    one.push_back(it->late);
++    points.push_back(std::move(one));
++  }
++  out["p"] = std::move(points);
++  out["d"] = Player()->GetTotalTime() / 1000;
++  return out;
++}
++
++std::string Coded(const std::vector<uint8_t>& bytes, size_t from = 0, size_t count = std::string::npos)
++{
++  from = std::min(from, bytes.size());
++  count = std::min(count, bytes.size() - from);
++  return Base64::Encode(reinterpret_cast<const char*>(bytes.data()) + from, static_cast<unsigned int>(count));
++}
++
++CVariant Numbers(const HADES_SCOPES::Signal& signal, const HADES_SCOPES::Stats& s)
++{
++  CVariant out(CVariant::VariantTypeObject);
++  const auto tenth = [](double v) { return std::round(v * 100.0) / 100.0; };
++  const bool hdr = signal.Hdr();
++  out["t"] = signal.transfer == HADES_SCOPES::Transfer::PQ ? "PQ" : signal.transfer == HADES_SCOPES::Transfer::HLG ? "HLG" : "SDR";
++  using enum HADES_SCOPES::Primaries;
++  out["c"] = signal.primaries == BT2020 ? "BT.2020" : signal.primaries == P3D65 ? "P3-D65" : signal.primaries == BT709 ? "BT.709" : "BT.601";
++  if (!s.valid)
++    return out;
++  out["peak"] = tenth(hdr ? s.peakNits : s.peakIre);
++  out["p99"] = tenth(s.p99);
++  out["avg"] = tenth(hdr ? s.averageNits : s.averageIre);
++  out["high"] = tenth(s.highPercent);
++  out["low"] = tenth(s.lowPercent);
++  return out;
++}
++
++CVariant Meters(int which)
++{
++  using namespace HADES_SCOPES;
++  Afar afar;
++  CVariant out(CVariant::VariantTypeObject);
++  const auto has = static_cast<uint64_t>(which >> 4);
++  if (!TakeAfar(afar, has))
++  {
++    out["g"] = static_cast<int64_t>(has);
++    return out;
++  }
++  const Shown& s = afar.shown;
++  out["g"] = static_cast<int64_t>(afar.generation & 0x7FFFFFF);
++  out["state"] = s.state == State::MEASURED     ? "on"
++                 : s.state == State::NO_COMPUTE ? "nogl"
++                 : s.state == State::OWN_PLANE  ? "plane"
++                 : s.state == State::STOPPED    ? "stop"
++                                                : "wait";
++  if (!s.why.empty())
++    out["why"] = s.why;
++  out["late"] = s.late;
++  const auto& cache = CServiceBroker::GetDataCacheCore();
++  out["lost"] = cache.GetVideoDropped() + cache.GetVideoSkipped();
++  if (s.state != State::MEASURED)
++    return out;
++  out["out"] = Numbers(s.output, s.outStats);
++  if (s.hasInput)
++    out["in"] = Numbers(s.input, s.inStats);
++  if (s.compare == Compare::MEASURED)
++    out["was"] = Numbers(s.compareSignal, s.compareStats);
++  out["pending"] = s.clippingPending;
++  out["limit"] = s.limitNits;
++  out["tvmaps"] = s.displayMaps && !s.lowLatency;
++  out["gpu"] = std::round(s.gpuMs * 100.0) / 100.0;
++  CVariant marks(CVariant::VariantTypeArray);
++  for (const Mark& mark : MarksOf(s.output))
++  {
++    CVariant one(CVariant::VariantTypeArray);
++    one.push_back(mark.code / 1023.0);
++    one.push_back(mark.text);
++    marks.push_back(std::move(one));
++  }
++  out["marks"] = std::move(marks);
++  if (s.output.Hdr() && s.limitNits > 0.0)
++    out["top"] = CodeOfNits(s.output, s.limitNits) / 1023.0;
++  if (which & 1)
++  {
++    out["hist"] = Coded(afar.numbers.histogram);
++    if (!afar.numbers.histogramIn.empty())
++      out["histin"] = Coded(afar.numbers.histogramIn);
++    CVariant curve(CVariant::VariantTypeArray);
++    for (const auto& [in, to] : afar.numbers.curve)
++    {
++      CVariant point(CVariant::VariantTypeArray);
++      point.push_back(std::round(static_cast<double>(in) * 100.0) / 100.0);
++      point.push_back(std::round(static_cast<double>(to) * 100.0) / 100.0);
++      curve.push_back(std::move(point));
++    }
++    if (!curve.empty())
++      out["curve"] = std::move(curve);
++  }
++  constexpr size_t PLANE = static_cast<size_t>(NUMBER_COLUMNS) * NUMBER_LEVELS / 2;
++  if (which & 8)
++    out["rgb"] = Coded(afar.numbers.wave, PLANE);
++  else if (which & 2)
++    out["wave"] = Coded(afar.numbers.wave, 0, PLANE);
++  if (which & 4)
++    out["chart"] = Coded(afar.numbers.chart);
++  return out;
++}
++
++Bytes Jpeg(const HADES_SCOPES::SmallPicture& small)
++{
++  if (small.pixels.empty())
++    return {};
++  std::vector<uint32_t> pixels(small.pixels.size());
++  std::ranges::transform(small.pixels, pixels.begin(),
++                         [](uint32_t p) { return 0xFF000000u | (p & 0xFF) << 16 | (p & 0xFF00) | (p >> 16 & 0xFF); });
++  uint8_t* data = nullptr;
++  size_t size = 0;
++  const bool made = CPicture::GetThumbnailFromSurface(reinterpret_cast<const uint8_t*>(pixels.data()), small.width, small.height,
++                                                      small.width * 4, "look.jpg", data, size);
++  const std::unique_ptr<uint8_t[]> owned(data);
++  return made && size <= CChannel::MOST_PACKET - 256 ? Bytes(data, data + size) : Bytes();
++}
++
++//! One of the two, after its number (4 bytes, little endian), that the page says the next time
++Bytes Numbered(const Photo& photo, bool before)
++{
++  Bytes out;
++  for (int i = 0; i < 4; ++i)
++    out.push_back(static_cast<uint8_t>((photo.generation & 0x3FFFFFFF) >> 8 * i));
++  out.insert(out.end(), photo.image[before].begin(), photo.image[before].end());
++  return out;
++}
++
++//! \param which 1: as it is without what is being tried; and from the second bit on, which one the page has already
++void Look(int which, const CAnswer& answer)
++{
++  const auto has = static_cast<uint64_t>(which >> 1);
++  const bool before = which & 1;
++  HADES_SCOPES::AskPicture();
++  std::shared_ptr<const Photo> photo;
++  {
++    const std::lock_guard lock(g_photoLock);
++    photo = g_photo;
++  }
++  auto picture = std::make_shared<HADES_SCOPES::AfarPicture>();
++  if (!HADES_SCOPES::TakePicture(*picture, photo ? photo->generation : 0) || g_making == picture->generation)
++  {
++    if (!photo || (photo->generation & 0x3FFFFFFF) == has)
++      return answer(Result::NOTHING);
++    return answer.Picture(Numbered(*photo, before));
++  }
++  g_making = picture->generation;
++  CServiceBroker::GetJobManager()->Submit(
++      [picture, answer, before]
++      {
++        auto made = std::make_shared<Photo>();
++        made->generation = picture->generation;
++        made->image[0] = Jpeg(picture->now);
++        made->image[1] = Jpeg(picture->before);
++        {
++          const std::lock_guard lock(g_photoLock);
++          g_photo = made;
++        }
++        answer.Picture(Numbered(*made, before));
++      },
++      CJob::PRIORITY_NORMAL);
++}
++
++// ---------------------------------------------------------------------------------- the signal
++
++CVariant Signal()
++{
++  using namespace KODI::UTILS::PLAYERINFO;
++  CVariant out(CVariant::VariantTypeObject), facts(CVariant::VariantTypeObject);
++  auto* home = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_HOME);
++  if (!home)
++    return out;
++  // (the same details as the player information, that are only made while somebody reads them)
++  home->SetPlayerInfoRequest(std::string(DETAIL_PREFIX) + "hades-web", true);
++  for (const char* key :
++       {"tv.hdr",           "tv.dv",           "tv.dvversion",    "tv.vrrmin",        "tv.vrrmax",       "tv.frl",
++        "tv.frllanes",      "tv.frlgbps",      "tv.tmdsmhz",      "tv.features",      "tv.path",         "tv.address",
++        "tv.audio",         "tv.converter",    "tv.converterdv",  "out.display",      "out.connector",   "out.driver",
++        "out.mode",         "out.signal",      "out.eotf",        "out.colorspace",   "out.primaries",   "out.depth",
++        "out.depthkind",    "out.depthwhy",    "out.linkformat",  "out.link",         "out.frllanes",    "out.frlgbps",
++        "out.tmdsmhz",      "out.pixelformat", "out.vrr",         "out.vrrtext",      "out.mastering",   "out.cll",
++        "out.hdr10plus",    "out.ratefit",     "out.fbformat",    "out.stereo",       "out.sdrashdr10",  "dv.state",
++        "dv.reason",        "dv.mode",         "dv.transport",    "dv.source",        "dv.layers",       "dv.fel",
++        "dv.vsif",          "dv.signal",       "src.hdrtype",     "src.dv",           "src.mastering",   "src.cll",
++        "sum.state",        "sum.head",        "sum.code",        "sum.arg",          "sum.todo",        "sum.vbadge",
++        "sum.abadge",       "video.size",      "video.color",     "video.decoding",   "video.tonemap",   "video.upscaler",
++        "video.bands",      "video.edges",     "video.sharpness", "video.stretch",
++        "audio.format",     "audio.path",      "audio.sent",      "audio.channels",   "audio.rate",      "audio.bits",
++        "audio.why",        "audio.decl",      "audio.objects",   "fix.name",         "fix.value",       "fix.kind",
++        "fix.setting"})
++    if (const std::string value = home->GetProperty(std::string("hades.") + key).asString(); !value.empty())
++      facts[key] = value;
++  out["facts"] = std::move(facts);
++  out["plays"] = Player()->IsPlayingVideo();
++#ifdef HAVE_GBM
++  if (const auto* gbm = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
++    if (const auto display = gbm->DeclaredDisplay())
++      out["edid"] = StringUtils::ToHexadecimal(
++          std::string_view(reinterpret_cast<const char*>(display->Edid().data()), display->Edid().size()));
++#endif
++  return out;
++}
++
++// ---------------------------------------------------------------------------------- test pictures
++
++struct Pattern
++{
++  const char* file;
++  uint32_t name;
++};
++constexpr std::array PATTERNS{Pattern{"hades-patterns-sdr.mkv", 63803}, Pattern{"hades-patterns-hdr10.mkv", 63805},
++                              Pattern{"hades-patterns-dv81.mkv", 63807}, Pattern{"hades-patterns-dv81-black.mkv", 63844}};
++constexpr const char* PATTERNS_IN = "/usr/share/hades/patterns/";
++
++int PatternNow()
++{
++  const std::string file = Player()->IsPlayingVideo() ? g_application.CurrentFile() : "";
++  for (size_t i = 0; i < PATTERNS.size(); ++i)
++    if (file == std::string(PATTERNS_IN) + PATTERNS[i].file)
++      return static_cast<int>(i) + 1;
++  return 0;
++}
++
++void ShowPattern(int which, const CAnswer& answer)
++{
++  if (!which)
++  {
++    const bool on = PatternNow() != 0;
++    answer(on ? Result::DONE : Result::NOTHING);
++    if (on)
++      g_application.StopPlaying();
++    return;
++  }
++  const Pattern& pattern = PATTERNS[static_cast<size_t>(which - 1)];
++  const std::string path = std::string(PATTERNS_IN) + pattern.file;
++  if (!XFILE::CFile::Exists(path))
++    return answer(Result::NOTHING);
++  answer(Result::DONE);
++  auto item = std::make_unique<CFileItem>(path, false);
++  item->SetLabel(CGUIUtils::GetHadesString(pattern.name, 55800 + (pattern.name - 63800)));
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PLAY, 0, 0, static_cast<void*>(item.release()));
++}
++
++// ---------------------------------------------------------------------------------- what ends by itself
++
++std::unique_ptr<CTimer> g_watch;
++
++void LetGo()
++{
++  const int64_t now = Clock();
++  if (g_held && now > g_held)
++    Original(false);
++  if (HADES_SCOPES::IsOpenAfar() && now - g_asked > METERS_LEFT_MS)
++  {
++    HADES_SCOPES::CloseAfar();
++    const std::lock_guard lock(g_photoLock);
++    g_photo.reset();
++    g_making = 0;
++  }
++  if (!g_held && !HADES_SCOPES::IsOpenAfar() && g_watch)
++    g_watch->Stop(false);
++}
++
++//! Looks after what a phone that went away would leave on
++void Watch()
++{
++  if (!g_watch)
++    g_watch = std::make_unique<CTimer>([] { OnApplication(LetGo); });
++  if (!g_watch->IsRunning())
++    g_watch->Start(1000ms, true);
++}
++
++//! The analyser is wanted, from now and for a few seconds
++bool Measure()
++{
++  if (!Player()->IsPlayingVideo())
++    return false;
++  g_asked = Clock();
++  HADES_SCOPES::OpenAfar();
++  Watch();
++  return true;
++}
++} // namespace
++
++Result TryAgain(const std::string& id, const std::string& value)
++{
++  const auto number = Whole(value);
++  return number ? TryOne(id, *number, false) : Result::NOT_THAT;
++}
++
++Result ProfilesAgain(const std::string& text)
++{
++  const auto profiles = Parse(text);
++  ++g_changes;
++  return profiles && LIST::Replace(*profiles) ? Result::DONE : Result::NOTHING;
++}
++
++void Picture(const Order& order, const CAnswer& answer)
++{
++  switch (order.op)
++  {
++    case Op::METERS:
++      return Measure() ? answer(Meters(order.number)) : answer(Result::NOTHING);
++    case Op::LOOK:
++      return Measure() ? Look(order.number, answer) : answer(Result::NOTHING);
++    case Op::PAST:
++      return answer(Past(order.number));
++    case Op::TRY:
++    {
++      const auto value = Whole(order.text);
++      return answer(value && IsProfileSetting(order.name) ? TryOne(order.name, *value, true) : Result::NOT_THAT);
++    }
++    case Op::TRY_SAVE:
++      return Save(order, answer);
++    case Op::TRY_DROP:
++      answer(TRIAL::State().values.empty() && !g_held ? Result::NOTHING : Result::DONE);
++      return EndTrial("dropped from a phone");
++    case Op::TRY_SIDE:
++      return answer(Side(order.number));
++    case Op::PROFILE:
++      return answer(Choose(order.number));
++    case Op::ORIGINAL:
++      return answer(Original(order.number != 0));
++    case Op::PATTERN:
++      return ShowPattern(order.number, answer);
++    case Op::PROFILES:
++      return answer(Profiles());
++    case Op::PROFILES_OUT:
++      return answer.Data(LIST::FileText());
++    case Op::PROFILES_IN:
++      return Import(order, answer);
++    case Op::PROFILE_PUT:
++      return answer(Put(order));
++    case Op::RULE_MOVE:
++      return answer(Move(order.number));
++    case Op::RULE_OUT:
++    {
++      std::vector<Profile> profiles = LIST::All();
++      if (order.number > static_cast<int>(profiles.size()))
++        return answer(Result::NOTHING);
++      profiles.erase(profiles.begin() + order.number - 1);
++      return answer(Replace(profiles));
++    }
++    case Op::SIGNAL:
++      return answer(Signal());
++    default:
++      return;
++  }
++}
++
++Result ChooseProfile(const std::string& name)
++{
++  if (name.empty())
++    return Choose(-1);
++  const auto profiles = LIST::All();
++  const auto found = std::ranges::find(profiles, name, &Profile::name);
++  return found == profiles.end() ? Result::NOT_THAT : Choose(static_cast<int>(found - profiles.begin()));
++}
++
++void TellPicture(const Tell& tell)
++{
++  Remember();
++  CVariant out(CVariant::VariantTypeObject);
++  const bool plays = Player()->IsPlayingVideo();
++  const auto trial = plays ? TRIAL::State() : TRIAL::Now{};
++  if (!plays && (g_side || !g_sides[0].empty() || !g_sides[1].empty()))
++    g_sides = {}, g_side = 0;
++  // (the values that were tried end with their film, and what they were with them)
++  static bool tried = false;
++  if (tried && trial.values.empty() && g_sides[0].empty() && g_sides[1].empty())
++    History().ForgetTried();
++  tried = !trial.values.empty();
++  out["v"] = g_changes;
++  out["can"] = trial.can;
++  out["held"] = trial.held;
++  out["side"] = g_side;
++  CVariant values(CVariant::VariantTypeObject);
++  for (const Set& set : trial.values)
++    values[set.setting] = set.value;
++  out["try"] = std::move(values);
++  if (const auto decision = plays ? DecisionOf(Video()) : nullptr)
++  {
++    out["on"] = decision->on;
++    out["profile"] = decision->profile;
++    out["name"] = decision->name;
++    out["by"] = decision->forced ? (decision->byFolder ? "folder" : "hand") : "rule";
++    out["route"] = NameOf(RouteNow());
++  }
++  out["pattern"] = PatternNow();
++  tell("pic", Level::PICTURE, out);
++}
++
++void StopPicture()
++{
++  if (g_held)
++    TRIAL::Hold(false);
++  EndTrial("Hades in the browser is off");
++  HADES_SCOPES::CloseAfar();
++  if (g_watch)
++    g_watch->Stop(true);
++  g_watch.reset();
++  g_past.clear();
++  g_pastOf.clear();
++  const std::lock_guard lock(g_photoLock);
++  g_photo.reset();
++  g_making = 0;
++}
++
++} // namespace HADESWEB::PARTS
