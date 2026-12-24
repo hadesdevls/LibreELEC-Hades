@@ -697,6 +697,17 @@ def check_variables(roots):
                 check(not missing, f"undefined in {scope or 'a window'}: {sorted(missing)}")
 
 
+def check_includes(roots):
+    """Every include that is called is there, also when a parameter gives its name: Kodi draws a list without one empty."""
+    named = {i.get("name") for root in roots for i in root.iter("include") if i.get("name")}
+    for root in roots:
+        used = {i.get("content") or (i.text or "").strip() for i in root.iter("include")
+                if not i.get("name") and not i.get("file")}
+        used |= {p.get("value") or p.text or "" for p in root.iter("param") if (p.get("name") or "").endswith("_include")}
+        missing = {name for name in used - named if name and "$" not in name}
+        check(not missing, f"an include that is not there: {sorted(missing)}")
+
+
 def check_layouts(roots):
     """A list takes these in its cards and no others: a button there says what the chosen card says, not its own."""
     takes = {"image", "multiimage", "borderedimage", "label", "textbox", "progress", "group", "gamewindow", "gamecontroller",
@@ -902,6 +913,13 @@ def exercise(tmp, estuary, system, before):
             for node in root.findall(f"variable[@name='{variable}']"):
                 root.remove(node)
         rejected(lambda: check_variables(cut))
+    check_includes(roots)
+    for include in ("HourlyItems", "HadesWeatherNow"):
+        cut = copy.deepcopy(roots)
+        for root in cut:
+            for node in root.findall(f"./include[@name='{include}']"):
+                root.remove(node)
+        rejected(lambda: check_includes(cut))
     check_layouts(roots)
     cut = copy.deepcopy(roots)
     marks = next(i for root in cut for i in root.iter("include") if i.get("name") == "HadesCardMarks")

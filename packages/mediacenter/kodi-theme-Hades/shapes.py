@@ -78,7 +78,7 @@ save("shadow.png", 0.62 * np.exp(-np.square(np.clip(away + 12, 0, None) / 30)), 
 
 for name, width, height, radius in (("wide", 760, 428, 40), ("poster", 520, 780, 40), ("square", 520, 520, 40),
                                     ("still", 1280, 720, 52), ("photo", 760, 507, 46), ("banner", 1704, 314, 44),
-                                    ("swatch", 292, 112, 44)):
+                                    ("swatch", 292, 112, 44), ("map", 864, 350, 12)):
     save(f"mask-{name}.png", cover(edge(width, height, radius)))
 
 down = np.linspace(0, 1, 256)[:, None]
