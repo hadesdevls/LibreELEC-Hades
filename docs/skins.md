@@ -101,26 +101,26 @@ For example, `1|sdr:0:0:-:1920:1080:23976|64568:3:64574:0|sdr:0:47952|-` describ
 
 ## Controlling the video analyzer
 
-Since 3.0 a skin or remote can select a waveform directly. Enable the analyzer under *Settings > Player > Videos* at the Expert level and play a video full screen. Leave the setting off to keep the analyzer disabled.
+The analyzer is a window of Hades, the same in every skin: a skin does not have to draw it, only to offer it. Since 3.0 a skin or a remote can also open one view directly. Enable the analyzer under *Settings > Player > Videos* at the Expert level and play a video full screen. With the setting off only the player information opens it, for the video that plays.
 
 | Action | Result |
 | --- | --- |
-| `PlayerControl(HadesScopes)` or **Shift+V** | Cycle through luma, RGB and RGB parade, then close |
-| `PlayerControl(HadesScopesOpen)` | Open on luma, or keep the current view if already open |
-| `PlayerControl(HadesScopesLuma)` | Show luma |
-| `PlayerControl(HadesScopesRGB)` | Show RGB |
-| `PlayerControl(HadesScopesParade)` | Show RGB parade |
+| `PlayerControl(HadesScopes)` or **Shift+V** | Open as it was last, or close |
+| `PlayerControl(HadesScopesOpen)` | Open as it was last, or keep the current view if already open |
+| `PlayerControl(HadesScopesLight)` | Show where the light goes |
+| `PlayerControl(HadesScopesLuma)` | Show the waveform of the light |
+| `PlayerControl(HadesScopesRGB)` | Show the waveform with red, green and blue together |
+| `PlayerControl(HadesScopesParade)` | Show the waveform of the light, red, green and blue, side by side |
+| `PlayerControl(HadesScopesColours)` | Show the colors on the CIE 1931 chart |
+| `PlayerControl(HadesScopesFilm)` | Show the light of the whole film, as far as it was seen |
+| `PlayerControl(HadesScopesAll)` | Show all of it at once |
 | `PlayerControl(HadesScopesClose)` | Close the analyzer if open |
 
-Back dismisses the analyzer first during normal playback. On the default keyboard map, Escape and Backspace do the same. Disc menus and modal dialogs keep their normal controls.
+While it is open, Left and Right change the view, Up and Down the size, OK marks the limits on the picture and Back closes it. Small in a corner, it leaves Left, Right and OK to the video, and Down moves it to the next corner. The other keys keep their use. Disc menus and modal dialogs keep their normal controls.
 
-Use `Window.IsActive(hadesscopes)` for the dialog and `Window(hadesscopes).Property(hades.scopes.mode)` for the requested view (`luma`, `rgb` or `parade`). To offer the control, check `System.GetBool(videoplayer.hadesscopes)`, `Player.HasVideo` and `Window.IsActive(fullscreenvideo)`.
+Use `Window.IsActive(hadesscopes)` for the dialog. While it is open, `Window(hadesscopes).Property(hades.scopes.view)` is `light`, `wave`, `colours`, `film` or `all`, `hades.scopes.size` is `small`, `normal` or `large`, and `hades.scopes.mode` says what the waveform shows: `luma`, `rgb` or `apart`. To offer the control, check `System.GetBool(videoplayer.hadesscopes)`, `Player.HasVideo` and `Window.IsActive(fullscreenvideo)`.
 
-Read `Window(hadesscopes).Property(hades.scopes.measurement)` before labeling a plot. The dialog clears its properties when it closes.
-
-`Window(hadesscopes).Property(hades.scopes.percentiles)` gives the display text for MaxRGB P95 and P99. Each pair gives the levels at or below which 95% and 99% of the sampled pixels fall, taking the brightest RGB channel at each pixel. The output comes first. Input and comparison appear when available. Use the units on each pair. The histogram can include black bars in the picture. The clipping marks and percentages still exclude confirmed bars.
-
-The history holds up to 240 measured pictures. A tick marks a change of video second. Pausing updates the held picture in place. Seeking, switching videos or changing the signal or scale starts a new history.
+Read `Window(hadesscopes).Property(hades.scopes.measurement)` before showing any of its figures elsewhere. The dialog clears its properties when it closes.
 
 | Value | Meaning |
 | --- | --- |

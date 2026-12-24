@@ -67,9 +67,13 @@ While it shows, frames are composed with it over the picture, as with any menu.
 
 ### The video analyzer
 
-**What it does.** Over a video that plays: a histogram of the brightness in cd/m² (HDR) or IRE (SDR) with the peak of the video and of your display; the waveform of the brightness, of RGB or the RGB parade; the colors on the CIE 1931 chart with the BT.709, P3 and BT.2020 gamuts; the peak and the average over time; where the picture clips; the picture profile that applies; and, where Hades maps the picture to your display, the picture as it comes in against the picture as it goes out. It measures on the graphics card a few times a second and never changes the picture or the Dolby Vision signal. Turned off, nothing of it runs.
+**What it does.** Over a video that plays, it shows what happens to its light and its colors on the way to your screen. *Light*, the view it opens on, has the light of the film above and that of your screen below, on one scale, with a line from each brightness to where it goes: lines that lean and are warm are light that Hades moved, straight and dim ones go out as in the film. One sentence says the same in words, and two figures say how bright the brightest part and the average are, in the film and on your screen.
 
-**Where.** *Settings > Player > Videos > Video analyser*, Expert, off; then Shift+V on a keyboard, or its button in the video controls of Estuary.
+The other views are *Wave* (the light by areas, from left to right as the picture, together or with red, green and blue apart), *Colours* (the colors of the picture on the CIE 1931 chart, with the triangles of BT.709, P3 and BT.2020, how much of them is inside each, and a dot after the name of the one that your TV has, where its Dolby Vision data say so), *Film* (the brightest part and the average of each second that you have seen, with the chapters) and *All* (everything at once). OK marks on the picture where it is at the limit of what goes out, and says how much of it loses detail there.
+
+The black bars above and below a film never count. For an SDR video the figures are in percent of the signal, for HDR in nits. With Dolby Vision that the TV itself adapts, it shows the film as it is sent and says so. It measures on the graphics card a few times a second and never changes the picture or the Dolby Vision signal. Closed, nothing of it runs.
+
+**Where.** The player information (O) offers it. To have it on a key, turn on *Settings > Player > Videos > Video analyser* (Expert): then Shift+V on a keyboard, or its button in the bar of the video in Estuary and LibreELEC Hades. Left and right change the view, up and down the size (small in a corner, normal, large), and Back closes it. It opens on the view you left it on.
 
 ### The light of a whole film
 
