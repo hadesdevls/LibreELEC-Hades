@@ -1,0 +1,610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 14 Sep 2026 20:26:15 +0100
+Subject: [PATCH] [Video][Bluray] Decouple context menu 'Choose Playlist' from
+ automatically playing the choice. This allows selection separately to
+ playback.
+
+(cherry picked from commit 9a1e3f8c5f05d59639186b71cf1ce3db8d1df5f2)
+
+Hades: the main title picked for a disc of the library is still saved at
+the end of its playback; the server of the disc is not asked for a date
+while the interface waits.
+---
+ .../resources/strings.po                      | 27 +++++-
+ xbmc/application/ApplicationPlay.cpp          | 28 +++++-
+ xbmc/filesystem/DiscDirectoryHelper.cpp       | 42 +++++----
+ xbmc/video/VideoUtils.cpp                     | 90 +++++++++++++++++--
+ xbmc/video/VideoUtils.h                       | 39 ++++++++
+ .../dialogs/GUIDialogVideoManagerVersions.cpp | 20 ++---
+ xbmc/video/guilib/VideoGUIUtils.cpp           | 18 ++++
+ xbmc/video/guilib/VideoGUIUtils.h             |  9 ++
+ xbmc/video/windows/GUIWindowVideoBase.cpp     | 63 ++++++++++++-
+ 9 files changed, 287 insertions(+), 49 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 1ec24a722b92d7b1b28ca5d396eb84518ddc9b6f..8100a2a3eecf82f0fe9fa8bf7010ee3c1dc69975 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -7500,8 +7500,8 @@ msgctxt "#13423"
+ msgid "Remember for this path"
+ msgstr ""
+ 
+-#. Shown on context menu when a bluray:// or dvd:// playlist has already been saved
+-#. Giving the user a chance to select a new one via the simple menu dialog
++#. Shown on context menu for a Blu-ray disc image, BDMV folder or an already saved bluray://
++#. playlist. Giving the user a chance to select a playlist via the simple menu dialog
+ #: xbmc/video/windows/GUIWindowVideoBase.cpp
+ msgctxt "#13424"
+ msgid "Choose playlist"
+@@ -7830,7 +7830,28 @@ msgctxt "#13483"
+ msgid "8 bit"
+ msgstr ""
+ 
+-#empty strings from id 13484 to 13504
++#. Shown on context menu for a Blu-ray disc image, BDMV folder or an already saved bluray://
++#. playlist, when further choices (see #13485 and #13486) will be offered
++#: xbmc/video/windows/GUIWindowVideoBase.cpp
++msgctxt "#13484"
++msgid "Choose playlist ..."
++msgstr ""
++
++#. Shown on the "Choose playlist ..." context menu of a library item, to assign the chosen
++#. Blu-ray playlist to it
++#: xbmc/video/windows/GUIWindowVideoBase.cpp
++msgctxt "#13485"
++msgid "and Save"
++msgstr ""
++
++#. Shown on the "Choose playlist ..." context menu of a library item, to assign the chosen
++#. Blu-ray playlist to it and play it
++#: xbmc/video/windows/GUIWindowVideoBase.cpp
++msgctxt "#13486"
++msgid "and Play"
++msgstr ""
++
++#empty strings from id 13487 to 13504
+ 
+ #: system/settings/settings.xml
+ msgctxt "#13505"
+diff --git a/xbmc/application/ApplicationPlay.cpp b/xbmc/application/ApplicationPlay.cpp
+index d9978a0f0aa492b1693cd0f99e911ce6f66b336e..b35655685589eca5c5f22da249bc9855972880f2 100644
+--- a/xbmc/application/ApplicationPlay.cpp
++++ b/xbmc/application/ApplicationPlay.cpp
+@@ -316,6 +316,10 @@ MenuDecision GetMenuDecisions(const CFileItem& item,
+   if (isExternalPlayer || isRemotePlayer)
+     return NO_ACTION;
+ 
++  // The playlist has just been chosen for this item, so play it as it is
++  if (item.GetProperty("playlist_chosen").asBoolean(false))
++    return NO_ACTION;
++
+   // See if disc image is a Blu-ray (as an image could be a DVD as well) or if the path is a BDMV folder
+   const bool isBluray{::UTILS::DISCS::IsBlurayDiscImage(item) ||
+                       URIUtils::IsBDFile(item.GetDynPath())};
+@@ -331,8 +335,9 @@ MenuDecision GetMenuDecisions(const CFileItem& item,
+   // See if choose (new) playlist has been selected from context menu
+   const bool forceSelectionAlways{item.GetProperty("force_playlist_selection").asBoolean(false)};
+ 
+-  // If we already have a playlist but Choose Playlist has been selected on the context menu
+-  if (forceSelectionAlways && isBlurayPath)
++  // Choose Playlist has been selected on the context menu, either for an already resolved
++  // playlist or for a disc (BDMV folder or ISO). This overrides the disc playback setting.
++  if (forceSelectionAlways && (isBlurayPath || isBluray))
+     return SHOW_SIMPLE_MENU;
+ 
+   // Show Disc menu
+@@ -380,13 +385,29 @@ bool CApplicationPlay::GetPlaylistIfDisc()
+       // Select playlist, showing simple menu if needed
+       CFileItemList items;
+       const std::string oldPath{m_item.GetDynPath()};
++      const int oldFileId{m_item.HasVideoInfoTag() ? m_item.GetVideoInfoTag()->m_iFileId : -1};
+       if (!CDiscDirectoryHelper::GetOrShowPlaylistSelection(m_item, items, menuDecision) ||
+           items.IsEmpty())
+         return false; // User cancelled
+       m_item = *items[0];
+ 
++      // A choice the user made is saved now rather than when playback finishes
++      if (menuDecision == SHOW_SIMPLE_MENU && m_item.GetDynPath() != oldPath)
++      {
++        if (KODI::VIDEO::UTILS::CanSaveDiscPlaylist(m_item))
++        {
++          if (!KODI::VIDEO::UTILS::SaveDiscPlaylist(m_item))
++            m_item.SetProperty("new_playlist_path", true); // Retried at playback end
++          // Lets a listing entry still holding the old file id match the update at playback end
++          else if (m_item.GetVideoInfoTag()->m_iFileId != oldFileId)
++            m_item.SetProperty("replaced_file_id", oldFileId);
++        }
++        else if (m_item.GetVideoContentType() == VideoDbContentType::UNKNOWN)
++          // Removable disc, saved at playback end
++          m_item.SetProperty("new_playlist_path", true);
++      }
+       // A main title picked for an item still stored as its disc is saved at playback end
+-      if (menuDecision == GET_MAIN_TITLE)
++      else if (menuDecision == GET_MAIN_TITLE)
+         KODI::VIDEO::UTILS::FlagMainTitleToSave(m_item, oldPath);
+ 
+       // Reset any resume state as new playlist chosen
+@@ -398,6 +419,7 @@ bool CApplicationPlay::GetPlaylistIfDisc()
+     case NO_ACTION:
+       break;
+   }
++  m_item.ClearProperty("playlist_chosen");
+   return true;
+ }
+ 
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.cpp b/xbmc/filesystem/DiscDirectoryHelper.cpp
+index bb6cbffb5528cddca38fa2dadb13e25a9c5d8887..d1de16c9d59a662df62de50aca1b29e00ccd2eee 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/DiscDirectoryHelper.cpp
+@@ -15,6 +15,7 @@
+ #include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogOK.h"
+ #include "dialogs/GUIDialogSimpleMenu.h"
++#include "media/MediaType.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+@@ -30,6 +31,7 @@
+ #include "utils/log.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoManagerTypes.h"
++#include "video/VideoUtils.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -4031,18 +4033,27 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
+   {
+     if (playback == MenuDecision::SHOW_SIMPLE_MENU)
+     {
+-      usedPlaylists =
+-          database.GetPlaylistsByPath(URIUtils::GetBlurayPlaylistPath(item.GetDynPath()));
+-
+-      // The playlist this item already uses is labelled like any other, but choosing it again
+-      // is no change and must not go through the reassignment
+-      std::vector<CVideoDatabase::PlaylistInfo> reusablePlaylists{usedPlaylists};
+-      if (CRegExp regex{true, CRegExp::autoUtf8, R"(\/(\d{5}).mpls$)"};
+-          regex.RegFind(item.GetDynPath()) != -1)
++      // Playlists used by other items are only of interest if this choice will be saved, as
++      // choosing one of them reassigns the item it belongs to. The version manager saves its
++      // (version typed) items itself, but only when it asked for the selection.
++      std::vector<CVideoDatabase::PlaylistInfo> reusablePlaylists;
++      if (KODI::VIDEO::UTILS::CanSaveDiscPlaylist(item) ||
++          (item.HasVideoInfoTag() && item.GetVideoInfoTag()->m_type == MediaTypeVideoVersion &&
++           item.GetProperty("force_playlist_selection").asBoolean(false)))
+       {
+-        const int playlist{std::stoi(regex.GetMatch(1))};
+-        std::erase_if(reusablePlaylists, [&playlist](const CVideoDatabase::PlaylistInfo& p)
+-                      { return p.playlist == playlist; });
++        usedPlaylists =
++            database.GetPlaylistsByPath(URIUtils::GetBlurayPlaylistPath(item.GetDynPath()));
++
++        // The playlist this item already uses is labelled like any other, but choosing it again
++        // is no change and must not go through the reassignment
++        reusablePlaylists = usedPlaylists;
++        if (CRegExp regex{true, CRegExp::autoUtf8, R"(\/(\d{5}).mpls$)"};
++            regex.RegFind(item.GetDynPath()) != -1)
++        {
++          const int playlist{std::stoi(regex.GetMatch(1))};
++          std::erase_if(reusablePlaylists, [&playlist](const CVideoDatabase::PlaylistInfo& p)
++                        { return p.playlist == playlist; });
++        }
+       }
+ 
+       // Use simple menu dialog to select playlist
+@@ -4105,14 +4116,7 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
+   if (!selectedItem.GetPath().empty())
+   {
+     // If SelectedItem is not empty then we have a user selected playlist, so return it
+-    const auto newItem{GenerateItem(item, selectedItem)};
+-
+-    // GenerateItem points the paths in the tag at the newly selected playlist
+-    // Flag so CSaveFileStateJob can tell playlist has changed
+-    if (selectedItem.GetDynPath() != item.GetDynPath())
+-      newItem->SetProperty("new_playlist_path", true);
+-
+-    items.Add(newItem);
++    items.Add(GenerateItem(item, selectedItem));
+   }
+   else if (!returnMultipleItems)
+     // Return single item
+diff --git a/xbmc/video/VideoUtils.cpp b/xbmc/video/VideoUtils.cpp
+index fcf62d29abee852aa3ac63a24292f5f7ad861106..b745de11eee02b5caf4db78eb2e337427e1ea1ed 100644
+--- a/xbmc/video/VideoUtils.cpp
++++ b/xbmc/video/VideoUtils.cpp
+@@ -10,13 +10,16 @@
+ 
+ #include "FileItem.h"
+ #include "FileItemList.h"
++#include "GUIPassword.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/StackDirectory.h"
++#include "media/MediaType.h"
+ #include "network/NetworkFileItemClassify.h"
+ #include "playlists/PlayListFileItemClassify.h"
++#include "profiles/ProfileManager.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingUtils.h"
+ #include "settings/Settings.h"
+@@ -528,17 +531,90 @@ std::string FindEditionInName(const std::string& name, const std::vector<std::st
+   return match;
+ }
+ 
+-bool FlagMainTitleToSave(CFileItem& item, const std::string& pathBeforePick)
++bool CanSaveDiscPlaylist(const CFileItem& item)
+ {
+-  // An item already stored as a playlist keeps it, as the user may have chosen it
+-  if (URIUtils::IsBlurayPath(pathBeforePick) || !URIUtils::IsBlurayPath(item.GetDynPath()) ||
+-      !item.HasVideoInfoTag())
++  if (!item.HasVideoInfoTag())
++    return false;
++
++  const auto profileManager{CServiceBroker::GetSettingsComponent()->GetProfileManager()};
++  if (!profileManager->GetCurrentProfile().canWriteDatabases() && !g_passwordManager.bMasterUser)
+     return false;
+ 
+-  // Only a movie or episode in the library has a record to store as the playlist
++  // The path is not a guide, as an item listed in Videos > Files carries the library's tag
++  // (see CGUIWindowVideoBase::LoadVideoInfo) but keeps its file path
+   const CVideoInfoTag* tag{item.GetVideoInfoTag()};
+-  if ((tag->m_type != MediaTypeMovie && tag->m_type != MediaTypeEpisode) || tag->m_iDbId <= 0 ||
+-      tag->m_iFileId <= 0)
++  return (tag->m_type == MediaTypeMovie || tag->m_type == MediaTypeEpisode) && tag->m_iDbId > 0 &&
++         tag->m_iFileId > 0;
++}
++
++int SaveDiscPlaylistToLibrary(const CFileItem& item, CVideoDatabase& db)
++{
++  return SaveDiscPlaylistToLibrary(item, item.GetVideoContentType(),
++                                   item.GetVideoInfoTag()->m_iDbId, db);
++}
++
++int SaveDiscPlaylistToLibrary(const CFileItem& item,
++                              VideoDbContentType type,
++                              int mediaId,
++                              CVideoDatabase& db)
++{
++  const CVideoInfoTag* tag{item.GetVideoInfoTag()};
++  const int idFile{db.SetFileForMedia(item.GetDynPath(), type, mediaId,
++                                      CVideoDatabase::FileRecord{.m_idFile = tag->m_iFileId,
++                                                                 .m_playCount = tag->GetPlayCount(),
++                                                                 .m_lastPlayed = tag->m_lastPlayed,
++                                                                 .m_dateAdded = tag->m_dateAdded})};
++  if (idFile <= 0)
++  {
++    CLog::LogF(LOGERROR, "Unable to save playlist {}", CURL::GetRedacted(item.GetDynPath()));
++    return -1;
++  }
++
++  if (!db.SetStreamDetailsForFileId(tag->m_streamDetails, idFile))
++    return -1;
++
++  return idFile;
++}
++
++bool SaveDiscPlaylist(CFileItem& item)
++{
++  CVideoDatabase db;
++  if (!db.Open())
++  {
++    CLog::LogF(LOGERROR, "Failed to open video database");
++    return false;
++  }
++  // The interface waits for this, so the disc's server is not asked for the date of its file, as in
++  // CSaveFileState::DoWork(): the record that is replaced has its own
++  db.SetAskServersForDates(false);
++
++  db.BeginTransaction();
++  const int idFile{SaveDiscPlaylistToLibrary(item, db)};
++  if (idFile < 0)
++  {
++    db.RollbackTransaction();
++    return false;
++  }
++  if (!db.CommitTransaction())
++  {
++    CLog::LogF(LOGERROR, "Failed to commit playlist {}", CURL::GetRedacted(item.GetDynPath()));
++    db.RollbackTransaction();
++    return false;
++  }
++
++  // Cached library listings still hold the old path, and widgets reload on the announcement
++  CUtil::DeleteVideoDatabaseDirectoryCache();
++  CVideoDatabase::AnnounceUpdate(item.GetVideoInfoTag()->m_type, item.GetVideoInfoTag()->m_iDbId);
++
++  item.GetVideoInfoTag()->m_iFileId = idFile;
++  return true;
++}
++
++bool FlagMainTitleToSave(CFileItem& item, const std::string& pathBeforePick)
++{
++  // An item already stored as a playlist keeps it, as the user may have chosen it
++  if (URIUtils::IsBlurayPath(pathBeforePick) || !URIUtils::IsBlurayPath(item.GetDynPath()) ||
++      !CanSaveDiscPlaylist(item))
+     return false;
+ 
+   item.SetProperty("new_playlist_path", true);
+diff --git a/xbmc/video/VideoUtils.h b/xbmc/video/VideoUtils.h
+index 1e05499313487827686b00cf010e4e0661fe0f9c..0c52fc204b1e51135de9317b458b995773d09be7 100644
+--- a/xbmc/video/VideoUtils.h
++++ b/xbmc/video/VideoUtils.h
+@@ -20,6 +20,8 @@
+ 
+ class CFileItem;
+ class CVideoDatabase;
++class CVideoInfoTag;
++enum class VideoDbContentType;
+ 
+ namespace KODI::VIDEO::UTILS
+ {
+@@ -155,6 +157,43 @@ std::string NormaliseEditionName(const std::string& name);
+  */
+ std::string FindEditionInName(const std::string& name, const std::vector<std::string>& editions);
+ 
++/*!
++ \brief Whether the playlist chosen for an item can be saved to the library, ie. there is a library
++ record to point at it and the profile is allowed to change it.
++ \return True if a chosen playlist can be saved
++ */
++bool CanSaveDiscPlaylist(const CFileItem& item);
++
++/*!
++ \brief Point the library record of a movie or episode at the disc playlist the item now has,
++ replacing the file it was scanned with. The caller owns the database transaction, so that this can
++ be rolled back along with any related change.
++ \param item [in] The library item, already pointed at the chosen playlist
++ \param db [in] An open video database, within a transaction
++ \return The file id that was updated, -1 on failure
++ */
++int SaveDiscPlaylistToLibrary(const CFileItem& item, CVideoDatabase& db);
++
++/*!
++ \brief As above, for an item whose library record is not the one in its tag, eg. a video version
++ whose tag holds the version's file id rather than the movie it belongs to.
++ \param item [in] The item, already pointed at the chosen playlist, whose file is replaced
++ \param db [in] An open video database, within a transaction
++ \return The file id that was updated, -1 on failure
++ */
++int SaveDiscPlaylistToLibrary(const CFileItem& item,
++                              VideoDbContentType type,
++                              int mediaId,
++                              CVideoDatabase& db);
++
++/*!
++ \brief Point the library record at the disc playlist the item now has, in its own transaction.
++ \param item [in,out] The library item, already pointed at the chosen playlist. Its file id is
++ updated to the one saved.
++ \return True if the playlist was saved
++ */
++bool SaveDiscPlaylist(CFileItem& item);
++
+ /*!
+  \brief Flag a library item that is still stored as its disc (BDMV folder or image), as a library
+  scanned before playlists were picked at scan time holds it, to be stored as the main title picked
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp b/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp
+index 4ed14353fc062b37376e2c6e5e325c920187bfbc..be02e3ea3962828e9a79b26ae71ea7e5d0ac91a4 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp
+@@ -20,7 +20,6 @@
+ #include "dialogs/GUIDialogOK.h"
+ #include "dialogs/GUIDialogSelect.h"
+ #include "dialogs/GUIDialogYesNo.h"
+-#include "filesystem/DiscDirectoryHelper.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "media/MediaType.h"
+@@ -39,6 +38,7 @@
+ #include "utils/log.h"
+ #include "video/VideoManagerTypes.h"
+ #include "video/VideoThumbLoader.h"
++#include "video/VideoUtils.h"
+ #include "video/guilib/VideoGUIUtils.h"
+ 
+ #include <algorithm>
+@@ -488,15 +488,11 @@ bool CGUIDialogVideoManagerVersions::ChoosePlaylist(const std::shared_ptr<CFileI
+ 
+   // Select the playlist using the simple menu
+   const std::string oldPath{item->GetDynPath()};
+-  item->SetProperty("force_playlist_selection", true);
+   const int idMovie{m_database.GetMovieId(oldPath)};
+ 
+-  CFileItemList items;
+-  if (!XFILE::CDiscDirectoryHelper::GetOrShowPlaylistSelection(
+-          *item, items, XFILE::MenuDecision::SHOW_SIMPLE_MENU) ||
+-      items.IsEmpty())
++  CFileItem chosen{*item};
++  if (!KODI::VIDEO::UTILS::ChooseDiscPlaylist(chosen))
+     return false;
+-  const CFileItem& chosen{*items[0]};
+ 
+   const CFileItem& owner{item->GetVideoInfoTag()->m_type == MediaTypeVideoVersion ? *m_videoAsset
+                                                                                   : *item};
+@@ -535,17 +531,11 @@ bool CGUIDialogVideoManagerVersions::ChoosePlaylist(const std::shared_ptr<CFileI
+     m_database.BeginTransaction();
+     if (replaceExistingFile == ReplaceExistingFile::YES)
+     {
+-      idFile = m_database.SetFileForMedia(
+-          item->GetDynPath(), owner.GetVideoContentType(), owner.GetVideoInfoTag()->m_iDbId,
+-          CVideoDatabase::FileRecord{.m_idFile = item->GetVideoInfoTag()->m_iFileId,
+-                                     .m_playCount = item->GetVideoInfoTag()->GetPlayCount(),
+-                                     .m_lastPlayed = item->GetVideoInfoTag()->m_lastPlayed,
+-                                     .m_dateAdded = item->GetVideoInfoTag()->m_dateAdded});
++      idFile = KODI::VIDEO::UTILS::SaveDiscPlaylistToLibrary(
++          *item, owner.GetVideoContentType(), owner.GetVideoInfoTag()->m_iDbId, m_database);
+       videoDbSuccess = idFile > 0;
+       if (videoDbSuccess)
+       {
+-        m_database.SetStreamDetailsForFile(item->GetVideoInfoTag()->m_streamDetails,
+-                                           item->GetDynPath());
+         CVideoInfoTag* tag{item->GetVideoInfoTag()};
+         const int oldFileId{tag->m_iFileId};
+         if (tag->m_type == MediaTypeVideoVersion)
+diff --git a/xbmc/video/guilib/VideoGUIUtils.cpp b/xbmc/video/guilib/VideoGUIUtils.cpp
+index 37953f64da4048e32c1fdc6c189ada481ac39594..a9a6ad6b43b6768421bf80bd34e368244cd5855a 100644
+--- a/xbmc/video/guilib/VideoGUIUtils.cpp
++++ b/xbmc/video/guilib/VideoGUIUtils.cpp
+@@ -21,6 +21,7 @@
+ #include "application/ApplicationPlayer.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/DiscDirectoryHelper.h"
+ #include "filesystem/VideoDatabaseDirectory.h"
+ #include "filesystem/VideoDatabaseDirectory/DirectoryNode.h"
+ #include "guilib/GUIComponent.h"
+@@ -739,6 +740,23 @@ std::string GetResumeString(int64_t startOffset, unsigned int partNumber)
+   return resumeString;
+ }
+ 
++bool ChooseDiscPlaylist(CFileItem& item)
++{
++  item.SetProperty("force_playlist_selection", true);
++
++  CFileItemList items;
++  const bool chosen{XFILE::CDiscDirectoryHelper::GetOrShowPlaylistSelection(
++                        item, items, XFILE::MenuDecision::SHOW_SIMPLE_MENU) &&
++                    !items.IsEmpty()};
++  if (chosen)
++    item = *items[0];
++
++  // The flag is copied, so clear it as choice made
++  item.ClearProperty("force_playlist_selection");
++
++  return chosen;
++}
++
+ void NotifyItemPathChanged(const CFileItem& item, const std::string& oldPath, int oldFileId)
+ {
+   CFileItem oldItem{item};
+diff --git a/xbmc/video/guilib/VideoGUIUtils.h b/xbmc/video/guilib/VideoGUIUtils.h
+index 665962adc4555231c82d8ddfeb2a2e25dcdba985..ba2bd168e21491cd19231ed3c5888fdcdb91b6f0 100644
+--- a/xbmc/video/guilib/VideoGUIUtils.h
++++ b/xbmc/video/guilib/VideoGUIUtils.h
+@@ -84,6 +84,15 @@ std::string GetResumeString(const CFileItem& item);
+  */
+ std::string GetResumeString(int64_t startOffset, unsigned int partNumber);
+ 
++/*!
++ \brief Prompt the user to choose a playlist from a disc, using the simple menu. The item can be a
++ disc image, a BDMV folder or an already resolved bluray:// playlist, in which case a different
++ playlist can be picked.
++ \param item [in,out] The disc item, pointed at the chosen playlist on success
++ \return True if a playlist was chosen, false if the user cancelled or none could be offered
++ */
++bool ChooseDiscPlaylist(CFileItem& item);
++
+ /*!
+  \brief Tell any open window and playlist that an item's path has changed, so that they update the
+  item.
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index 07af0704677ea344c2ce51fb621f8a11feb4c28c..e47bcca2c0f550d74a90162158cd725b46b7ddcf 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -52,6 +52,7 @@
+ #include "settings/dialogs/GUIDialogContentSettings.h"
+ #include "storage/MediaManager.h"
+ #include "utils/ArtUtils.h"
++#include "utils/DiscsUtils.h"
+ #include "utils/FileExtensionProvider.h"
+ #include "utils/FileUtils.h"
+ #include "utils/GroupUtils.h"
+@@ -1048,6 +1049,33 @@ private:
+   const int m_itemIndex{-1};
+   const std::string m_player;
+ };
++
++enum ChoosePlaylistAction
++{
++  CHOOSE_PLAYLIST_SAVE = 1,
++  CHOOSE_PLAYLIST_PLAY,
++};
++
++bool ChooseAndSaveDiscPlaylist(CFileItem& item)
++{
++  const std::string oldPath{item.GetDynPath()};
++  const int oldFileId{item.GetVideoInfoTag()->m_iFileId};
++  if (!VIDEO::UTILS::ChooseDiscPlaylist(item))
++    return false;
++
++  if (item.GetDynPath() == oldPath)
++    return true;
++
++  if (!VIDEO::UTILS::SaveDiscPlaylist(item))
++  {
++    CLog::LogF(LOGERROR, "Failed to save playlist {} for {}", CURL::GetRedacted(item.GetDynPath()),
++               item.GetVideoInfoTag()->m_strTitle);
++    return false;
++  }
++
++  VIDEO::UTILS::NotifyItemPathChanged(item, oldPath, oldFileId);
++  return true;
++}
+ } // namespace
+ 
+ bool CGUIWindowVideoBase::OnSelect(int iItem)
+@@ -1290,9 +1318,13 @@ void CGUIWindowVideoBase::GetContextButtons(int itemNumber, CContextButtons &but
+       if (PLAYLIST::IsSmartPlayList(*item) || PLAYLIST::IsSmartPlayList(*m_vecItems))
+         buttons.Add(CONTEXT_BUTTON_EDIT_SMART_PLAYLIST, 586);
+ 
+-      if (URIUtils::IsBlurayPath(item->GetDynPath()) && !item->IsFolder())
++      // Either a resolved bluray:// playlist, or a disc (BDMV folder or ISO) for which a
++      // playlist has not been chosen yet
++      if (!item->IsFolder() && (URIUtils::IsBlurayPath(item->GetDynPath()) ||
++                                VIDEO::IsBDFile(*item) || ::UTILS::DISCS::IsBlurayDiscImage(*item)))
+       {
+-        buttons.Add(CONTEXT_BUTTON_CHOOSE_PLAYLIST, 13424);
++        buttons.Add(CONTEXT_BUTTON_CHOOSE_PLAYLIST,
++                    VIDEO::UTILS::CanSaveDiscPlaylist(*item) ? 13484 : 13424);
+       }
+     }
+   }
+@@ -1358,6 +1390,31 @@ bool CGUIWindowVideoBase::OnContextButton(int itemNumber, CONTEXT_BUTTON button)
+   {
+     const CBackgroundInfoLoader::CItemHold itemHold{m_thumbLoader, item.get()};
+ 
++    // The chosen playlist is assigned to a library item either way, so ask whether to play it
++    if (VIDEO::UTILS::CanSaveDiscPlaylist(*item))
++    {
++      CContextButtons choices;
++      choices.Add(CHOOSE_PLAYLIST_SAVE, 13485); // and Save
++      choices.Add(CHOOSE_PLAYLIST_PLAY, 13486); // and Play
++      const int choice{CGUIDialogContextMenu::ShowAndGetChoice(choices)};
++      if (choice != CHOOSE_PLAYLIST_SAVE && choice != CHOOSE_PLAYLIST_PLAY)
++        return false;
++
++      const auto chosenItem{std::make_shared<CFileItem>(*item)};
++      if (!ChooseAndSaveDiscPlaylist(*chosenItem))
++        return false;
++
++      Refresh(true);
++
++      if (choice == CHOOSE_PLAYLIST_PLAY)
++      {
++        // The playlist is already chosen and saved, so don't ask again when playing it
++        chosenItem->SetProperty("playlist_chosen", true);
++        return OnPlayMedia(chosenItem, "");
++      }
++      return true;
++    }
++
+     item->SetProperty("force_playlist_selection", true);
+     return OnPlayMedia(itemNumber);
+   }
+@@ -1384,6 +1441,7 @@ bool CGUIWindowVideoBase::OnPlayMedia(const std::shared_ptr<CFileItem>& pItem,
+     PLAYLIST::CPlayList playlistTemp;
+     playlistTemp.Add(pItem);
+     g_partyModeManager.AddUserSongs(playlistTemp, true);
++    pItem->ClearProperty("playlist_chosen");
+     return true;
+   }
+ 
+@@ -1404,6 +1462,7 @@ bool CGUIWindowVideoBase::OnPlayMedia(const std::shared_ptr<CFileItem>& pItem,
+   itemCopy->SetProperty("playlist_type_hint", static_cast<int>(m_guiState->GetPlaylist()));
+ 
+   CServiceBroker::GetPlaylistPlayer().Play(itemCopy, player);
++  itemCopy->ClearProperty("playlist_chosen");
+ 
+   // Reset force selection flag
+   pItem->ClearProperty("force_playlist_selection");
