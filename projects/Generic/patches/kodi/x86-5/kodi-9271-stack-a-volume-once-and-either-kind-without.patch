@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 17:15:30 +0000
+Subject: [PATCH] [FileItemList] Stack a volume once, and either kind without
+ the other.
+
+Stack() told a stack's parts apart by their volume as written, so one
+volume written two ways counted as two: "Movie cd1.mkv",
+"Movie-cd1.mkv" and "Movie cd2.mkv" stacked as three parts. And since
+stacking files and stacking folders became one function, an empty list
+of either kind's expressions returned before both: an empty
+<folderstacking/>, which replaces the defaults, stopped files stacking
+too, and an empty <moviestacking/> stopped folders.
+
+A part's volume is now compared without its separators, so the files
+above are not stacked, as "Movie cd1.avi" and "Movie cd1.mkv" already
+weren't, and the parts are sorted that way. An empty list stops only
+its own kind of stacking, as it did before the two were joined. Custom
+expressions are read as before. Only a stack whose parts are written
+with different separators can change order, and with it its path, so
+that the next scan adds the movie again; that is rare.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6defead1719cd1368e249c647b80df123aafcc9b)
+---
+ xbmc/FileItemList.cpp          | 36 +++++++++++++++-------------
+ xbmc/video/test/TestStacks.cpp | 43 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 62 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/FileItemList.cpp b/xbmc/FileItemList.cpp
+index 1c82ad032560fc00beb56dbafa713db6118d6eda..0949678c0496e084875fc59dd1633efa6c7952dc 100644
+--- a/xbmc/FileItemList.cpp
++++ b/xbmc/FileItemList.cpp
+@@ -37,6 +37,8 @@
+ #include <algorithm>
+ #include <map>
+ #include <ranges>
++#include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ using namespace KODI;
+@@ -698,6 +700,16 @@ void ConvertDiscFoldersToFiles(std::vector<std::shared_ptr<CFileItem>> items)
+     }
+   }
+ }
++
++//! A stack part's volume as it tells the parts apart: without its separators, so " cd1" and "-cd1"
++//! are one volume
++std::string GetStackVolume(std::string_view volume)
++{
++  std::string name;
++  std::ranges::copy_if(volume, std::back_inserter(name), [](char c)
++                       { return std::string_view{" _.-"}.find(c) == std::string_view::npos; });
++  return name;
++}
+ } // namespace
+ 
+ void CFileItemList::Stack()
+@@ -721,25 +733,12 @@ void CFileItemList::Stack()
+     return;
+ 
+   // Get REs
+-  // Precompile our REs
++  // Precompile our REs. Either list may be empty, which stops only its own kind of stacking.
+   std::vector<CRegExp> folderRegExps{
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_folderStackRegExps};
+-
+-  if (folderRegExps.empty())
+-  {
+-    CLog::LogF(LOGDEBUG, "No stack expressions available. Skipping folder stacking");
+-    return;
+-  }
+-
+   std::vector<CRegExp> fileRegExps{
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoStackRegExps};
+ 
+-  if (fileRegExps.empty())
+-  {
+-    CLog::LogF(LOGDEBUG, "No stack expressions available. Skipping file stacking");
+-    return;
+-  }
+-
+   std::vector<StackCandidate> stackCandidates;
+   for (int i = 0; i < Size(); ++i)
+   {
+@@ -845,7 +844,7 @@ void CFileItemList::Stack()
+   for (const auto& [candidate, count] :
+        countedCandidates | std::views::filter([](const auto& c) { return c.second > 1; }))
+   {
+-    // Find all the parts of this stack (sorted by volume)
++    // Find all the parts of this stack
+     std::vector<StackCandidate> parts;
+     std::ranges::copy(stackCandidates | std::views::filter(
+                                             [type = candidate.type, title = candidate.title,
+@@ -855,8 +854,13 @@ void CFileItemList::Stack()
+                                             }),
+                       std::back_inserter(parts));
+ 
++    // Sort them by volume without its separators, so one volume written two ways lies together
++    const auto stackVolume{[](const StackCandidate& part) { return GetStackVolume(part.volume); }};
++    std::ranges::sort(parts, {}, [&stackVolume](const StackCandidate& part)
++                      { return std::pair{stackVolume(part), part.volume}; });
++
+     // Every part of a stack should be a different volume
+-    if (std::ranges::adjacent_find(parts, {}, &StackCandidate::volume) != parts.end())
++    if (std::ranges::adjacent_find(parts, {}, stackVolume) != parts.end())
+     {
+       CLog::LogF(LOGDEBUG,
+                  "Skipping stack '{}' - {} parts found, but not all of a different volume",
+diff --git a/xbmc/video/test/TestStacks.cpp b/xbmc/video/test/TestStacks.cpp
+index 2a445cc19530ffe45dc9853e3636d1ed6c748181..7ca155e14428a8550b6cfac58ab7d98ef2290ea6 100644
+--- a/xbmc/video/test/TestStacks.cpp
++++ b/xbmc/video/test/TestStacks.cpp
+@@ -21,6 +21,7 @@
+ #include "utils/URIUtils.h"
+ #include "video/VideoFileItemClassify.h"
+ 
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -54,7 +55,17 @@ class TestStacks : public ::testing::Test
+ {
+ protected:
+   TestStacks() = default;
+-  ~TestStacks() override = default;
++  ~TestStacks() override
++  {
++    // Put back the stack expressions a test may have changed
++    m_advancedSettings->m_folderStackRegExps = m_folderStackRegExps;
++    m_advancedSettings->m_videoStackRegExps = m_videoStackRegExps;
++  }
++
++  const std::shared_ptr<CAdvancedSettings> m_advancedSettings{
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
++  const std::vector<CRegExp> m_folderStackRegExps{m_advancedSettings->m_folderStackRegExps};
++  const std::vector<CRegExp> m_videoStackRegExps{m_advancedSettings->m_videoStackRegExps};
+ };
+ 
+ TEST_F(TestStacks, TestMovieFilesStackFilesAB)
+@@ -252,6 +263,36 @@ TEST_F(TestStacks, TestFolderStacksIgnoreAnyFurtherCapturesOfTheirExpression)
+   advancedSettings->m_folderStackRegExps = folderStackRegExps;
+ }
+ 
++TEST_F(TestStacks, TestOneVolumeWithOtherSeparatorsIsNotAnotherPart)
++{
++  // "cd1" and "-cd1" are the same part twice, so the files are not a stack of three parts
++  EXPECT_EQ(SizeAfterStacking({"Movie cd1.mkv", "Movie-cd1.mkv", "Movie cd2.mkv"}), 3);
++}
++
++TEST_F(TestStacks, TestFilesStackWithoutFolderExpressions)
++{
++  // An empty <folderstacking> stops folder stacking, not file stacking
++  m_advancedSettings->m_folderStackRegExps.clear();
++
++  EXPECT_EQ(SizeAfterStacking({"Movie part1.mkv", "Movie part2.mkv"}), 1);
++}
++
++TEST_F(TestStacks, TestFoldersStackWithoutFileExpressions)
++{
++  // An empty <moviestacking> stops file stacking, not folder stacking
++  m_advancedSettings->m_videoStackRegExps.clear();
++
++  const std::string movieFolder{
++      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_subfolder_parts/Movie_(2001)")};
++  CFileItemList items;
++  CDirectory::GetDirectory(movieFolder, items, "", DIR_FLAG_DEFAULTS);
++  ASSERT_EQ(items.Size(), 3);
++
++  items.Stack();
++  ASSERT_EQ(items.Size(), 1);
++  EXPECT_TRUE(items.Get(0)->IsStack());
++}
++
+ TEST_F(TestStacks, TestLoneFolderStackPartStaysAFolder)
+ {
+   // A folder that looks like a part of a folder stack but has no other part to stack with must
