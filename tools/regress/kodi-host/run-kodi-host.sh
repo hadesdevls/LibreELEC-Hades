@@ -575,6 +575,90 @@ gtest() {
 }
 
 # ------------------------------------------------------------------------------------------------- the tests
+# Work from one immutable tree per run. A mutant may change a source, a header
+# or an include path. Compare preprocessor output, with line markers, before
+# using any object from the fresh reference. Link and run every test again.
+cefix_ae_build() (
+  local dir=$1 tree=$2 ref=$RG_W/t/cefix-ae src pid failed=0 slots=1
+  local -a objects=() cc sources jobs=()
+  local FF=$FF GT=$GT RG_SHARED=$RG_SHARED
+  local a=xbmc/cores/AudioEngine/Utils
+  sources=("$a"/test/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor}.cpp
+           "$a"/AE{PeqDesign,PeqImport,PeqProcessor,PackIEC61937,StreamInfo,Util,ChannelInfo}.cpp
+           "$H/cefix/ae_clock.cpp")
+  [[ $tree = /* ]] || tree=$PWD/$tree
+  [[ $ref = /* ]] || ref=$PWD/$ref
+  [[ $dir = /* ]] || dir=$PWD/$dir
+  [[ $FF = /* ]] || FF=$PWD/$FF
+  [[ $GT = /* ]] || GT=$PWD/$GT
+  [[ $RG_SHARED = /* ]] || RG_SHARED=$PWD/$RG_SHARED
+  cd "$dir" && ln -sT "$tree" xbmc || return 1
+  # shellcheck disable=SC2206
+  cc=($CXX -DNDEBUG -DHAVE_SSE=1 $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX
+      -I "$H/fix/stubs" -I xbmc -I xbmc/platform/posix -isystem "$FF/include" -I "$GT")
+  compile_source() {
+    local src=$1 id=${1##*/} key
+    local object=$id.o
+    key=$( { printf '%s\0' "${cc[@]}" "$src" && "${cc[@]}" -E -fno-working-directory "$src"; } |
+           sha256sum) || return 1
+    if [[ $dir != "$ref" && -f $ref/$id.key && $key = "$(<"$ref/$id.key")" ]]; then
+      ( cd "$ref" && sha256sum --check --status "$id.sha256" ) || return 1
+      ln -sT "$ref/$object" "$object" || return 1
+      echo "reuse $src"
+    else
+      "${cc[@]}" -c "$src" -o "$object" || return 1
+      if [[ $dir = "$ref" ]]; then
+        sha256sum "$object" > "$id.sha256" && printf '%s\n' "$key" > "$id.key" || return 1
+      fi
+      echo "built $src"
+    fi
+  }
+  # The reference runs alone. Mutants already run in parallel outside this function.
+  if [[ $dir = "$ref" ]]; then
+    slots=$RG_JOBS
+    (( slots <= 4 )) || slots=4
+  fi
+  for src in "${sources[@]}"; do
+    objects+=("${src##*/}.o")
+    if (( slots <= 1 )); then
+      compile_source "$src" || return 1
+    else
+      compile_source "$src" &
+      jobs+=("$!")
+      if (( ${#jobs[@]} == slots )); then
+        wait "${jobs[0]}" || failed=1
+        jobs=("${jobs[@]:1}")
+      fi
+    fi
+  done
+  for pid in "${jobs[@]}"; do wait "$pid" || failed=1; done
+  (( failed == 0 )) || return 1
+  "${cc[@]}" "${objects[@]}" "$RG_SHARED/gtest/main.o" "$RG_SHARED/gtest/gtest-all.o" \
+    "$FF/lib/libavutil.a" -lm -o t
+)
+
+# A filtered or duplicated run must not pass as the whole audio suite.
+cefix_ae_cases() {
+  local a=$KT/xbmc/cores/AudioEngine/Utils/test
+  awk '
+    FILENAME != report {
+      if ($0 ~ /^TEST(_F)?\([A-Za-z0-9_]+, [A-Za-z0-9_]+\)$/) {
+        sub(/^TEST(_F)?\(/,""); sub(/, /,"."); sub(/\)$/,"")
+        if (++expected[$0] != 1) bad=1
+        total++
+      }
+      next
+    }
+    /^\[ RUN      \] / { if (!expected[$4] || ++started[$4] != 1) bad=1 }
+    /^\[       OK \] / { if (!started[$4] || ++passed[$4] != 1) bad=1 }
+    /^\[  PASSED  \] / { if ($4 != total || ++summaries != 1) bad=1 }
+    END {
+      for (test in expected) if (passed[test] != 1) bad=1
+      exit (bad || total < 79 || summaries != 1)
+    }
+  ' report="$1" "$a"/TestAE{PackIEC61937,StreamParser,ChannelLayout,SoftClamp,PeqText,PeqDesign,PeqImport,PeqProcessor}.cpp "$1"
+}
+
 # build <test> <tree> <dir>: the test against a tree into <dir> (<dir>/t and <dir>/build.log); WERR=-Werror for the
 # tree as it is (a mutant may leave a parameter unused)
 build() {
@@ -1202,15 +1286,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       picture_timing) $CXX $SAN -I $X -isystem "$(ffinc)" $H/picture_timing_test.cpp $X/utils/ProgressiveVideo.cpp -o $D/t ;;
       vrr_video-old-rule) $CXX $SAN -DOLD_RULE -I $X $H/vrr_video_test.cpp -o $D/t ;;
       # (Kodi's own files and tests as they are, as a release build compiles them: NDEBUG)
-      cefix-ae) A=$X/cores/AudioEngine/Utils
-                $CXX -DNDEBUG -DHAVE_SSE=1 $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/stubs -I $X -I $X/platform/posix \
-                  -isystem $FF/include -I $GT $A/test/TestAEPackIEC61937.cpp $A/test/TestAEStreamParser.cpp \
-                  $A/test/TestAEChannelLayout.cpp $A/test/TestAESoftClamp.cpp \
-                  $A/test/TestAEPeqText.cpp $A/test/TestAEPeqDesign.cpp $A/test/TestAEPeqImport.cpp \
-                  $A/test/TestAEPeqProcessor.cpp $A/AEPeqDesign.cpp $A/AEPeqImport.cpp $A/AEPeqProcessor.cpp \
-                  $A/AEPackIEC61937.cpp $A/AEStreamInfo.cpp $A/AEUtil.cpp $A/AEChannelInfo.cpp \
-                  $S/cefix/ae_clock.cpp \
-                  $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o $FF/lib/libavutil.a -lm -o $D/t ;;
+      cefix-ae) cefix_ae_build "$D" "$X" ;;
       # (Hades 1.2.3, av3: what the engine counts of a passthrough packet against its IEC 61937 burst on the wire, with
       # Kodi's own packers as a release build compiles them: not with -Werror)
       delay_accounting) A=$X/cores/AudioEngine/Utils
@@ -1823,7 +1899,10 @@ mix_cases() {
 check_built() {
   local t=$1 D=$2 L=$3 v
   rg_log "$L" run "$t" "$KT" "$D"
-  if [ "$t" = eac3packets ]; then
+  if [ "$t" = cefix-ae ]; then
+    v=$(rg_pass "$L" "$(pass_re "$t")" "$(fail_re "$t")")
+    cefix_ae_cases "$L" || v="FAILED incomplete audio utility suite"
+  elif [ "$t" = eac3packets ]; then
     v=$(packet_result "$L" positive 0)
   elif [ "$t" = dtspackets ]; then
     v=$(dts_result "$L" positive 0)
