@@ -8,7 +8,7 @@ import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {KEYED, NAME, sleep} from './browser.mjs';
 import {pq} from '../../../../../packages/mediacenter/hades-web/page/shape.js';
-import {CORRECTION, answers, byHand, guided, lines, measured, pixels, told} from './kodi.mjs';
+import {CORRECTION, FILM, answers, byHand, guided, lines, measured, pixels, told} from './kodi.mjs';
 
 export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
   const words = code => JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8')), T = words('en_gb');
@@ -1358,6 +1358,23 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await section(page, 'picture');
       check(await page.until(`document.querySelector('.screen:not([data-empty])') && document.querySelector('.cut').hidden`), 'picture: it is seen, and there is no other to compare');
       check((await later(far, 700)).filter(o => o[0] === 'look').every(o => o[1] % 2 === 0), 'picture: the other is not even asked for');
+      // while it rests: what the film had last, dim, or its cover, with why and the pause that shows it; and nothing to make large
+      const box = `(() => { const s = document.querySelector('.screen'), shown = e => !!e?.checkVisibility({visibilityProperty: true}); return [s.dataset.still || '', shown(s.querySelector('canvas')), shown(s.querySelector('.still')),
+        s.querySelector('.why p').textContent, [...s.querySelectorAll('.why button')].filter(shown).map(b => b.textContent).join(), shown(document.querySelector('.stage .large'))]; })()`;
+      const rests = {g: 90, state: 'stop', late: false, lost: 0}, is = wanted => page.until(`JSON.stringify(${box}) === ${JSON.stringify(JSON.stringify(wanted))}`, 9000);
+      gives(far, '128', rests);
+      far.kodi('give 129.0 picture @FAR/none.jpg');
+      far.kodi('seen 90');
+      check(await is(['last', true, false, T['screen.stop'], T.pause, false]), `picture: at rest, what there was last: ${JSON.stringify(await page.run(box))}`);
+      await does(far, 'picture: and the pause that shows it', [['playpause']], () => press(page, 'pause'));
+      far.tell('now', 1, {...FILM, title: 'Another film'});
+      check(await is(['cover', false, true, T['screen.stop'], T.pause, false]), `picture: of another film, its cover: ${JSON.stringify(await page.run(box))}`);
+      far.tell('now', 1, {...FILM, title: 'Another film', s: 'pause', speed: 0});
+      gives(far, '128', all[128]);
+      far.kodi('give 129.0 picture @FAR/look.jpg');
+      far.kodi('seen 91');
+      check(await page.until(`JSON.stringify(${box}).startsWith('["",true,false,"","",')`, 4000), `picture: paused, it is seen: ${JSON.stringify(await page.run(box))}`);
+      far.tell('now', 1, FILM);
       await does(far, 'picture: a control tries it', o => o.length > 0 && same(o.at(-1), ['try', 'videoscreen.hadesdvblacklift', '20']), () =>
         slide(page, '[data-id="videoscreen.hadesdvblacklift"] input', 20));
       far.tell('pic', 3, pic({v: 2, try: {'videoscreen.hadesdvblacklift': 20}}));
@@ -2974,6 +2991,9 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'numbers-below-as-some': ['analysernumbers', 'measured.js', `if (below > 0 && few(ways.slice(below)))`, `if (false)`, /what became of the light/],
     'light-line-of-nothing': ['analyser', 'light.js', `v ? goes(places, i / LINES) : null`, `goes(places, i / LINES)`, /and for no other/],
     'light-one-alone': ['analyser', 'light.js', `now.curve?.length && now.curve`, `now.curve?.length > 1 && now.curve`, /one light alone has its line/],
+    'rests-hole': ['picture', 'meters.js', `last === film() ? 'last' : url ? 'cover' : null`, `null`, /at rest, what there was last/],
+    'rests-mute': ['picture', 'meters.js', `hide(halt, !goes || reason !== 'screen.stop');`, `hide(halt, true);`, /at rest, what there was last/],
+    'other-film': ['picture', 'meters.js', `last === film() ? 'last' : url`, `last ? 'last' : url`, /of another film, its cover/],
     'last-rests-too': ['analyser', 'light.js', `const rests = (next.state === 'stop' || next.late) && next.last;`, `const rests = false;`, /with those of before/],
     'last-old-left': ['analyser', 'light.js', `const rests = (next.state === 'stop' || next.late) && next.last;`, `const rests = next.state === 'stop';`, /nothing old is left/],
     'last-one-unseen': ['analyser', 'light.js', `if (run.length > 1)`, `if (true)`, /one that was read alone/],

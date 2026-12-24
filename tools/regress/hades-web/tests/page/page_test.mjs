@@ -174,6 +174,10 @@ const LAYOUT = `(() => {
       const t = range.getBoundingClientRect();
       if (e.children.length === 0 && s0(e) && (rtl ? r.right - t.right : t.left - r.left) - parseFloat(getComputedStyle(e).paddingInlineStart) > 3) bad.push('not where the page begins: ' + e.textContent.slice(0, 30));
     }
+    for (const k of [...document.querySelectorAll('.trans button')].filter(shown)) {
+      const r = k.getBoundingClientRect();
+      if (Math.abs(r.width - r.height) > 1) bad.push('not round: ' + k.ariaLabel + ' ' + Math.round(r.width) + ' x ' + Math.round(r.height));
+    }
     const art = document.querySelector('.hero .art:not([hidden])'), sys = document.querySelector('.head .sys');
     if (art && sys && shown(sys) && innerWidth > innerHeight) {
       const a = art.getBoundingClientRect(), b = sys.getBoundingClientRect();
@@ -305,7 +309,7 @@ const SCENARIOS = {
     // the original, when the player has it: larger than what goes at once, and the small one is there until it comes
     const large = Buffer.from(await page.run(`(() => { const c = document.createElement('canvas'), g = c.getContext('2d'); c.width = 1080; c.height = 1620;
       const d = g.createImageData(1080, 1620); for (let i = 0; i < d.data.length; ++i) d.data[i] = i % 4 === 3 ? 255 : (i * 2654435761 >>> 24); g.putImageData(d, 0, 0);
-      window.gone = 0; new MutationObserver(() => { const art = document.querySelector('img.art'); gone += art.hidden || !art.getAttribute('src'); }).observe(document.querySelector('.hero'), {subtree: true, attributes: true});
+      window.gone = 0; new MutationObserver(() => { const art = document.querySelector('img.art'); art && (gone += art.hidden || !art.getAttribute('src')); }).observe(document.querySelector('.hero'), {subtree: true, attributes: true});
       return c.toDataURL('image/jpeg', .8).split(',')[1]; })()`), 'base64');
     far.file('give-64', large);
     far.kodi('give 64 data @FAR/give-64');
@@ -338,7 +342,20 @@ const SCENARIOS = {
       const from = await page.at('#volume', 0.6), to = await page.at('#volume', 0.3);
       await page.drag([from], [to]);
     });
-    await does(far, 'now: stop', [['stop']], () => press(page, 'StopAnd go back to where you were on the TV'));
+    // the stop: by its name, away from the pause; and where it is beside the pause, with two touches
+    const between = await page.run(`(() => { const r = b => b.getBoundingClientRect(); return r([...document.querySelectorAll('.now button')].find(b => b.textContent === 'Stop')).top - r(document.querySelector('.trans .big')).bottom; })()`);
+    check(between >= 12, `now: the stop is not against the pause: ${between}`);
+    await does(far, 'now: stop', [['stop']], () => press(page, 'Stop'));
+    await page.tap('[data-tab=library]');
+    check(await page.until(`document.querySelector('.mini')?.checkVisibility() && document.querySelector('main.library h1')`), 'now: what plays, under the other sections');
+    await does(far, 'now: one touch beside the pause stops nothing', [], () => page.tap('.mini .halt'));
+    check(await page.run(`document.querySelector('.mini .halt').innerText.trim()`) === 'Stop', 'now: it says what it is');
+    await does(far, 'now: another one does', [['stop']], () => page.tap('.mini .halt'));
+    await page.tap('.mini .halt');
+    check(await page.until(`!document.querySelector('.mini .halt.sure')`, 6000), 'now: nor does it wait for ever for the second');
+    await does(far, 'now: the pause, there too', [['playpause']], () => page.tap('.mini [aria-label=Pause]'));
+    await page.tap('[data-tab=now]');
+    await page.until(`document.querySelector('.hero h1')`);
     // what it is told changes what it shows
     far.tell('out', 1, {...OUT, signal: 'pq'});
     check(await page.until(`document.querySelector('.story .say').textContent === 'This film is in Dolby Vision, and your TV is getting HDR10.'`),
@@ -371,6 +388,7 @@ const SCENARIOS = {
     check(await page.text('.times span') === '1:00', 'now: paused, the time stands still');
     idle(far);
     check(await page.until(`document.querySelector('.hero h1').textContent === 'Nothing is playing'`), 'now: nothing');
+    check(await page.run(`![...document.querySelectorAll('button')].some(b => b.textContent === 'Stop' && b.checkVisibility())`), 'now: nor what to stop');
     await sleep(100);
     await page.shot(join(pictures, '390-now-nothing.png'));
     return [page];
@@ -381,6 +399,8 @@ const SCENARIOS = {
     idle(far);
     check(await page.until(`document.querySelector('.focus b')?.textContent === 'Films'`), 'remote: what is chosen on the TV');
     check(await page.text('.focus small') === 'On the TV: Home', 'remote: and where');
+    const keys = `[...document.querySelectorAll('.keys button')].filter(b => b.checkVisibility()).map(b => b.textContent + (b.disabled ? ' (off)' : '')).join()`;
+    check(await page.run(keys) === 'Back,Home,Options,Info,Keyboard,In the dark', `remote: with nothing on, no key that does nothing: ${await page.run(keys)}`);
     await page.shot(join(pictures, '390-remote.png'));
     await does(far, 'remote: the keys of the disc', [['up'], ['right'], ['down'], ['left'], ['ok']], async () => {
       for (const what of ['.hub .u', '.hub .r', '.hub .d', '.hub .l', '.hub .o']) {
@@ -389,11 +409,20 @@ const SCENARIOS = {
       }
     });
     await does(far, 'remote: the keys', [['back'], ['home'], ['options'], ['info'], ['mute']], async () => {
-      for (const what of ['Back', 'Home', 'Options', 'Info', 'Mute']) {
+      for (const what of ['Back', 'Home', 'Options', 'Info']) {
         await press(page, what);
         await sleep(60);
       }
+      await page.tap(button('Mute'));
     });
+    // what was pressed lights up on its side; the light of the eclipse is of the mark, and does not move
+    const light = `(() => { const d = document.querySelector('.disc'); return [d.dataset.went, getComputedStyle(d.querySelector('.sun')).transform, getComputedStyle(d.querySelector('.r svg')).transform]; })()`;
+    await page.run(`(() => { const d = document.querySelector('.disc'); window.lit = []; new MutationObserver(() => lit.push(${light})).observe(d, {attributes: true, attributeFilter: ['data-went']}); })()`);
+    const still = (await page.run(light))[1];
+    await does(far, 'remote: to the right', [['right']], () => page.tap('.hub .r'));
+    const lit = await page.run('lit');
+    check(lit.length >= 2 && lit[0][0] === 'right' && !lit.at(-1)[0], `remote: the arrow that was pressed lights up, a moment: ${JSON.stringify(lit)}`);
+    check(lit.every(l => l[1] === still), `remote: and nothing else moves: ${JSON.stringify(lit)}`);
     const middle = await page.at('.disc');
     await does(far, 'remote: a finger over the disc', [['right'], ['right']], () =>
       page.drag([middle], [[middle[0] + 90, middle[1] + 6]], {ms: 25}));
@@ -413,7 +442,7 @@ const SCENARIOS = {
         // from 40 (where it begins) a third of the way more round the ring
         const points = [], [x, y] = middle, r = await page.run(`document.querySelector('.disc').offsetWidth * 150 / 320`);
         for (let v = 0.4; v <= 0.7; v += 0.02) {
-          const a = (135 + 270 * v) * Math.PI / 180;
+          const a = (160 + 220 * v) * Math.PI / 180;
           points.push([x + r * Math.cos(a), y + r * Math.sin(a)]);
         }
         await page.touch('touchStart', [points[0]]);
@@ -423,6 +452,23 @@ const SCENARIOS = {
         }
         await page.touch('touchEnd', []);
       });
+    await does(far, 'remote: under the arc there is nothing to turn', [], async () => {
+      const r = await page.run(`document.querySelector('.disc').offsetWidth * 150 / 320`), a = 67 * Math.PI / 180;
+      await page.touch('touchStart', [[middle[0] + r * Math.cos(a), middle[1] + r * Math.sin(a)]]);
+      await page.touch('touchEnd', []);
+    });
+    // with something on: the pause and the stop, one at each end
+    film(far);
+    check(await page.until(`${keys} === 'Back,Home,Options,Info,Pause,Keyboard,In the dark,Stop'`), `remote: with a film: ${await page.run(keys)}`);
+    await does(far, 'remote: pause and stop', [['playpause'], ['stop']], async () => {
+      await press(page, 'Pause');
+      await sleep(60);
+      await press(page, 'Stop');
+    });
+    idle(far);
+    // (a window that says of what is chosen no more than its own name)
+    far.tell('focus', 2, {...HOME, text: 'Home'});
+    check(await page.until(`document.querySelector('.focus b').textContent === 'Home'`) && await page.text('.focus small') === 'On the TV', `remote: nothing is said twice: ${await page.text('.focus small')}`);
     // a window of the settings: it says why, and the way out works
     far.tell('focus', 2, {window: 'Settings', text: 'System', full: false, needs: 4, question: false});
     far.kodi('front 10004');
@@ -432,7 +478,7 @@ const SCENARIOS = {
     await page.shot(join(pictures, '390-remote-settings.png'));
     far.tell('vol', 1, {form: 'theirs', muted: false});
     check(await page.until(`document.querySelector('.disc .vols').textContent === 'Volume: on the TV or the sound bar'`) &&
-      await page.run(`[...document.querySelectorAll('.keys button')].find(b => b.textContent === 'Mute').disabled`), 'remote: a volume that is not the player\'s');
+      await page.run(`![...document.querySelectorAll('.volk, .disc .knob, .disc .arc')].some(e => e.checkVisibility())`), 'remote: a volume that is not the player\'s: nothing that would not turn it');
     far.tell('focus', 2, {window: 'Hades', text: '', full: false, needs: 2, question: true});
     check(await page.until(`document.querySelector('.focus b').textContent === 'Only the remote of the TV can answer this'`), 'remote: the question of the TV');
     return [page];
@@ -583,6 +629,10 @@ const SCENARIOS = {
     await does(far, 'guest: the time does not move', [], async () => page.drag([await page.at('.track', 0.6)], [await page.at('.track', 0.2)]));
     check(await page.run(`document.querySelector('.track').getAttribute('aria-disabled')`) === 'true' && /^1:1[78]:/.test(await page.text('.times span')),
       'guest: nor does it look as if it did');
+    await page.tap('[data-tab=library]');
+    check(await page.until(`document.querySelector('.mini')?.checkVisibility() && document.querySelector('main.library h1')`) &&
+      await page.run(`![...document.querySelectorAll('button')].some(b => /Stop/.test(b.ariaLabel + b.textContent))`), 'guest: nor stops the film');
+    await page.tap('[data-tab=now]');
     // more permission, from the TV: the page has more at once
     far.kodi(`level ${await id(far)} 2`);
     check(await page.until(`document.querySelector('[data-tab=remote]')`), 'guest: more permission shows at once');
@@ -668,6 +718,43 @@ const SCENARIOS = {
     return [phone, desk];
   },
 
+  /** The disc at every size, with the volume at its ends and with those that have no level: nothing touches, and a finger fits */
+  async disc(far, browser) {
+    const page = await enters(far, await browser.page());
+    film(far);
+    await page.until(`document.querySelector('.disc')`);
+    for (const [width, height] of [[320, 568], [360, 560], [360, 640], [412, 710], [412, 915], [430, 932], [568, 320], [640, 360], [915, 412], [820, 1180], [1024, 600], [1440, 900]]) {
+      await page.size(width, height, width < 1200, 1);
+      for (const vol of [{form: 'level', level: 0}, {form: 'level', level: 100}, {form: 'steps'}, {form: 'theirs'}]) {
+        far.tell('vol', 1, {muted: false, ...vol});
+        await page.until(`document.querySelector('.disc').dataset.form === '${vol.form}' && ('${vol.level ?? ''}' === '' || document.querySelector('.volk.c').textContent === '${vol.level}')`);
+        await sleep(200);
+        const bad = await page.run(`(() => {
+          const bad = [], R = e => e.getBoundingClientRect(), disc = document.querySelector('.disc'), all = s => [...disc.querySelectorAll(s)].filter(e => e.checkVisibility() && R(e).width > 1);
+          const least = (what, is, wanted) => is >= wanted || bad.push(what + ' ' + Math.round(is * 10) / 10 + ', not ' + wanted);
+          // (a round button, or a long one with round ends: the line in its middle, and how far it reaches from it)
+          const round = e => { const r = R(e), q = Math.min(r.width, r.height) / 2; return [[r.left + q, r.top + q], [r.right - q, r.bottom - q], q]; };
+          const far = ([x, y], [[a, b], [c, d], q]) => { const t = Math.max(0, Math.min(1, ((x - a) * (c - a) + (y - b) * (d - b)) / ((c - a) ** 2 + (d - b) ** 2 || 1))); return Math.hypot(x - a - t * (c - a), y - b - t * (d - b)) - q; };
+          const [hub, , r] = round(disc.querySelector('.hub')), keys = all('.volk'), shapes = keys.map(round), arc = disc.querySelector('.arc'), knob = disc.querySelector('.halo');
+          all('button').forEach(b => least('for a finger: ' + (b.ariaLabel || b.textContent), Math.min(R(b).width, R(b).height), 44));
+          shapes.forEach((s, i) => { least('from the eclipse to ' + keys[i].ariaLabel, far(hub, s) - r, 10); shapes.slice(i + 1).forEach(o => least('between two', Math.min(far(s[0], o), far(s[1], o)) - s[2], 8)); });
+          if (!!arc !== ${vol.form === 'level'}) bad.push('an arc where there is no level, or none where there is one');
+          if (arc) {
+            const m = arc.getScreenCTM(), long = arc.getTotalLength(), points = Array.from({length: 61}, (_, i) => { const p = arc.getPointAtLength(long * i / 60).matrixTransform(m); return [p.x, p.y]; });
+            const [middle, , half] = round(knob);
+            least('from the eclipse to the arc', Math.min(...points.map(p => far(p, [hub, hub, r]))) - 2.5 * R(disc).width / 320, 30);
+            shapes.forEach((s, i) => { least('from the arc to ' + keys[i].ariaLabel, Math.min(...points.map(p => far(p, s))), 16); least('from what is on the arc to ' + keys[i].ariaLabel, far(middle, s) - half, 8); });
+          }
+          const around = [document.querySelector('.focus'), document.querySelector('.keys')].map(R), mine = [disc.querySelector('.hub'), ...arc ? [arc, knob] : [], ...all('.volk, .vols')].map(R);
+          for (const a of around) for (const b of mine) if (a.left < b.right && b.left < a.right) least('from the disc to what is over it or under it', Math.max(a.top - b.bottom, b.top - a.bottom), 6);
+          if (document.documentElement.scrollHeight > innerHeight) bad.push('it does not fit: ' + (document.documentElement.scrollHeight - innerHeight));
+          return [...new Set(bad)]; })()`);
+        check(bad.length === 0, `disc: ${width} x ${height}, ${vol.form} ${vol.level ?? ''}: ${bad.join('; ')}`);
+      }
+    }
+    return [page];
+  },
+
   /** Every page at every size, in every language and in one that is written the other way with long words: all of it fits */
   async sizes(far, browser) {
     await longer(far);
@@ -721,6 +808,17 @@ const MUTANTS = {
   'wide-everywhere': ['wide', 'page.js', `(!s.wide || wide.matches)`, `true`, /a phone does not get it/],
   'one-picture': ['wide', 'link.js', `mine.tell.forEach(tell => tell());`, `[...mine.tell].slice(0, 1).forEach(tell => tell());`, /in both places at once/],
   'inline-style': ['now', 'dom.js', `const node = document.createElement(tag);`, `const node = document.createElement(tag);\n  node.setAttribute('style', 'top:0');`, /errors: /],
+  'eclipse-wide': ['disc', 'page.css', `.hub{position:absolute;inset:19.7%`, `.hub{position:absolute;inset:15%`, /from the eclipse to the arc/],
+  'arc-long': ['disc', 'remote.js', `FROM = 160, TURN = 220`, `FROM = 135, TURN = 270`, /on the arc to Volume/],
+  'sound-over': ['disc', 'page.css', `.volk.c{left:50%;bottom:-12px`, `.volk.c{left:50%;bottom:4px`, /from the eclipse to Mute/],
+  'arrow-unlit': ['remote', 'remote.js', `node.dataset.went = op;`, ``, /lights up, a moment/],
+  'mark-moves': ['remote', 'page.css', `[data-went]{--x:0;--y:0}`, `[data-went]{--x:0;--y:0}[data-went] .sun{transform:none}`, /nothing else moves/],
+  'keys-off': ['remote', 'remote.js', `hide(stop, !on);`, `stop.disabled = !on;`, /no key that does nothing/],
+  'twice-said': ['remote', 'remote.js', `return text && text !== window ?`, `return text ?`, /nothing is said twice/],
+  'under-the-arc': ['remote', 'remote.js', ` || before > TURN + 12 && before < 348`, ``, /nothing to turn/],
+  'stop-at-once': ['now', 'page.js', `if (halt.classList.toggle('sure'))`, `if (false)`, /beside the pause stops nothing/],
+  'guest-stops': ['guest', 'page.js', `const halt = level() >= 2 && button(`, `const halt = button(`, /guest: nor stops/],
+  'not-round': ['sizes', 'page.css', `.trans button{flex:none;width:clamp(44px,13.4vw,58px);aspect-ratio:1;`, `.trans button{width:58px;height:58px;`, /not round: /],
   'no-wrap': ['sizes', 'page.css', `.keys button{min-height:62px;`, `.keys button{min-height:62px;min-width:140px;`, /sizes: /],
   ...more.MUTANTS,
 };
