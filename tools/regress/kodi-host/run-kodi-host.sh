@@ -5342,5 +5342,33 @@ stage_pictureextras() {
 }
 STAGES="$STAGES pictureextras"
 
+# (3.0) The clock of an AMD GPU raised for a video that does not keep up (videoplayer.hadesgpuclock): when, what is kept
+# and what is undone (GPUClockRaise.h), the fidelity of Dolby Vision that waits for it (DVStepDown.h), and the thread
+# that writes and undoes it, in real time, on a GPU made of the files of amdgpu (GPUPowerProfile.h):
+# gpuclock/gpuclock_test.cpp, with address and undefined, and with thread sanitizers; and their mutants
+eval "build_before_gpuclock() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    gpuclock) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -I "$2/xbmc" $H/gpuclock/gpuclock_test.cpp -o "$3/t" -lpthread \
+                > "$3/build.log" 2>&1 < /dev/null ;;
+    gpuclock-tsan) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow -fsanitize=thread -I "$2/xbmc" $H/gpuclock/gpuclock_test.cpp \
+                     -o "$3/t" -lpthread > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_gpuclock "$@" ;;
+  esac
+}
+eval "run_before_gpuclock() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    gpuclock|gpuclock-tsan) timeout 120 "$3/t" ;;
+    *) run_before_gpuclock "$@" ;;
+  esac
+}
+stage_gpuclock() {
+  check gpuclock gpuclock-tsan
+  mutants gpuclock
+  mutants_clean
+}
+STAGES="$STAGES gpuclock"
+
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"
