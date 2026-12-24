@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 LibreELEC Hades
  *
- * The files that a phone sends to Hades' own readers: a calibration (.cube, .3dl, .3dlut, .cal, or nine numbers), the
+ * The files that a phone sends to Hades' own readers: a calibration (.cube, .3dl, .3dlut, .cal, .clf, or nine numbers), the
  * filters of the equalizer and the profiles of the picture. One that is wrong is refused, whatever is in it; of one that
  * is taken, nothing goes to the picture or to the sound that is no number. The readers as they are; what the calibration
  * would draw is kept here instead of being compiled for a GPU. Usage: readers_test <rounds> [<seed>] [<file: the last
@@ -91,6 +91,7 @@ struct pl_var pl_var_float(const char* name)
   var.name = name;
   return var;
 }
+struct pl_var pl_var_vec4(const char* name) { return pl_var_float(name); }
 }
 
 namespace
@@ -127,9 +128,19 @@ struct Lut
 //! What a LUT that was taken gives: numbers, for any colour, and a shader that a GPU can compile
 void Holds(const dvbridge_lut& lut, const std::string& what)
 {
-  Check(lut.size >= 2 && lut.size <= DVBRIDGE_LUT_MAX_SIZE && lut.curve_size >= 0 && lut.curve_size <= DVBRIDGE_LUT_MAX_CURVE &&
-            (lut.curve != nullptr) == (lut.curve_size > 0) && lut.pl.data == lut.data,
-        what + ": its size");
+  int steps = 0;
+  for (const dvbridge_lut* one = &lut; one; one = one->next, ++steps)
+  {
+    // (a step of a .clf may be a table, a curve alone, or arithmetic with neither)
+    Check((one->data ? one->size >= 2 && one->size <= DVBRIDGE_LUT_MAX_SIZE : one->curve_alone || one->math) && one->curve_size >= 0 &&
+              one->curve_size <= DVBRIDGE_LUT_MAX_CURVE && (one->curve != nullptr) == (one->curve_size > 0) && one->pl.data == one->data,
+          what + ": its size");
+    Check(!one->math || (one->math_at && one->value_count >= 2 && one->value_count <= DVBRIDGE_LUT_VALUES), what + ": its values");
+    for (int i = 0; i < one->value_count; ++i)
+      for (const float value : one->values[i])
+        Check(std::isfinite(value), what + ": a value that is no number");
+  }
+  Check(steps <= DVBRIDGE_LUT_STEPS, what + ": it has " + std::to_string(steps) + " steps");
   Check(strnlen(lut.title, sizeof(lut.title)) < sizeof(lut.title), what + ": its title has no end");
   for (const float r : {0.0f, 0.3f, 0.999f, 1.0f})
     for (const float g : {0.0f, 0.5f, 1.0f})
@@ -144,10 +155,13 @@ void Holds(const dvbridge_lut& lut, const std::string& what)
   char why[256];
   dvbridge_lut_shows(&lut, why, sizeof(why));
   g_drawn.clear();
-  dvbridge_lut_state state{};
+  dvbridge_lut_chain chain{};
+  chain.part[DVBRIDGE_LUT_PART_FILE] = &lut;
+  Check(dvbridge_lut_chain_signature(&chain) != 0, what + ": it is as if there were none");
+  dvbridge_lut_chain_state state{};
   state.split = 0.5f;
   static int gpu, shader;
-  Check(dvbridge_lut_shader(reinterpret_cast<pl_gpu>(&gpu), reinterpret_cast<pl_shader>(&shader), &lut, &state), what + ": it is not drawn");
+  Check(dvbridge_lut_chain_shader(reinterpret_cast<pl_gpu>(&gpu), reinterpret_cast<pl_shader>(&shader), &chain, &state), what + ": it is not drawn");
   for (const char* none : {"inf", "nan"})
     Check(g_drawn.find(none) == g_drawn.npos, what + ": a number of its shader is none: " + g_drawn.substr(0, 300));
 }
@@ -200,6 +214,35 @@ std::string ThreeDl(const std::string& grid, int side, int top)
 const std::string CAL = "CAL\n\nDESCRIPTOR \"Argyll Device Calibration State\"\nDEVICE_CLASS \"DISPLAY\"\nCOLOR_REP \"RGB\"\nNUMBER_OF_FIELDS 4\n"
                         "BEGIN_DATA_FORMAT\nRGB_I RGB_R RGB_G RGB_B\nEND_DATA_FORMAT\nNUMBER_OF_SETS 3\nBEGIN_DATA\n0.0 0.0 0.0 0.0\n0.5 0.4 0.5 0.6\n"
                         "1.0 1.0 1.0 1.0\nEND_DATA\n";
+//! A .clf of these steps, each one taking what the one before gives
+std::string Clf(const std::string& steps, const std::string& version = "3.0")
+{
+  return "\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- a display -->\n<ProcessList id=\"a\" compCLFversion=\"" + version +
+         "\" xmlns=\"urn:AMPAS:CLF:v3.0\">\n<Description>A <b>display</b></Description>\n" + steps + "</ProcessList>\n";
+}
+std::string Node(const std::string& name, const std::string& more, const std::string& in, const std::string& out, const std::string& inside)
+{
+  return "<" + name + " id=\"n\" inBitDepth=\"" + in + "\" outBitDepth=\"" + out + "\"" + more + ">\n" + inside + "</" + name + ">\n";
+}
+std::string Array(const std::string& dim, const std::string& values) { return "<Array dim=\"" + dim + "\">\n" + values + "\n</Array>\n"; }
+const std::string MATRIX = Node("Matrix", "", "10i", "32f", Array("3 4 3", "0.00097 0 0 0\n0 0.00097 0 0\n0 0 0.00097 1e-3"));
+const std::string RANGE = Node("Range", " style=\"Clamp\"", "32f", "16f",
+                               "<minInValue>0</minInValue><maxInValue> 1 </maxInValue><minOutValue>0</minOutValue><maxOutValue>1</maxOutValue>");
+const std::string CURVE1 = Node("LUT1D", " interpolation=\"linear\"", "16f", "12i", Array("4 1", "0 1000 2500 4095"));
+const std::string CURVE3 = Node("p:LUT1D", " rawHalfs=\"true\"", "12i", "16f", Array("2 3", "0 0 0 15360 15360 15360"));
+const std::string TABLE = Node("LUT3D", " interpolation=\"trilinear\"", "16f", "8i",
+                               Array("2 2 2 3", "0 0 0  0 0 255  0 255 0  0 255 255  255 0 0  255 0 255  255 255 0  255 255 255"));
+const std::string LOG = Node("Log", " style=\"log10\"", "8i", "32f", "") + Node("Log", " style=\"antiLog10\"", "32f", "32f", "<Description/>");
+const std::string CAMERA = Node("Log", " style=\"cameraLinToLog\"", "32f", "32f",
+                                "<LogParams base=\"10\" logSideSlope=\"0.25\" logSideOffset=\"0.6\" linSideSlope=\"1.1\" linSideOffset=\"0.01\" linSideBreak=\"0.01\"/>") +
+                           Node("Log", " style=\"cameraLogToLin\"", "32f", "32f",
+                                "<LogParams base=\"10\" logSideSlope=\"0.25\" logSideOffset=\"0.6\" linSideSlope=\"1.1\" linSideOffset=\"0.01\" linSideBreak=\"0.01\"></LogParams>");
+const std::string POWER = Node("Exponent", " style=\"monCurveRev\"", "32f", "32f", "<ExponentParams exponent=\"2.4\" offset=\"0.055\"/>") +
+                          Node("Exponent", " style=\"basicMirrorFwd\"", "32f", "32f",
+                               "<ExponentParams channel=\"R\" exponent=\"2\"/><ExponentParams channel=\"G\" exponent=\"2.2\"/><ExponentParams channel=\"B\" exponent=\"1\"/>");
+const std::string CDL = Node("ASC_CDL", " style=\"Fwd\"", "32f", "32f",
+                             "<SOPNode><Slope>1 1 0.9</Slope><Offset>0 0 0.01</Offset><Power>1 1.1 1</Power></SOPNode><SatNode><Saturation>0.95</Saturation></SatNode>") +
+                        Node("ASC_CDL", " style=\"RevNoClamp\"", "32f", "32f", "<SatNode><Saturation>1.05</Saturation></SatNode>");
 const std::string PARAMS = "Input_Range 16 235\nOutput_Range 16 235\nInput_Primaries 0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329\nInput_Transfer_Function BT.1886\n";
 
 const std::vector<std::pair<std::string, std::string>> LUTS{{"a.cube", Cube(0, 2)},
@@ -208,7 +251,10 @@ const std::vector<std::pair<std::string, std::string>> LUTS{{"a.cube", Cube(0, 2
                                                             {"a.3dl", ThreeDl("0 512 1023", 3, 1023)},
                                                             {"a.3dl", "3DMESH\nMesh 2 12\n" + ThreeDl("0 256 512 768 1023", 5, 4095)},
                                                             {"a.cal", CAL},
-                                                            {"a.3dlut", Madvr(PARAMS)}};
+                                                            {"a.3dlut", Madvr(PARAMS)},
+                                                            {"a.clf", Clf(MATRIX + RANGE + CURVE1 + CURVE3 + TABLE)},
+                                                            {"a.clf", Clf(CAMERA + POWER + CDL, "2.0.1")},
+                                                            {"a.clf", Clf(TABLE + LOG)}};
 
 void Calibrations()
 {
@@ -232,6 +278,8 @@ void Calibrations()
       else
         Check(!half.why.empty() && half.why.size() < 200, name + ", its first " + std::to_string(end) + " bytes: it is not said why");
 
+  for (const std::string values : {"1e300 0 0 0 1 0 0 0 1", "1 0 0 0 -1e300 0 0 0 1"})
+    Check(!Lut(Clf(Node("Matrix", "", "32f", "32f", Array("3 3", values))), "a.clf").lut, "a .clf of 1e300: it is taken");
   // The grid of a .3dl whose last two points are one, and ranges with nothing between their ends
   for (const auto& [name, bytes] : std::vector<std::pair<std::string, std::string>>{
            {"a.3dl", ThreeDl("0 1 2 3 3", 5, 1023)},
@@ -351,7 +399,10 @@ int main(int argc, char** argv)
                         "LUT_3D_INPUT_RANGE 0 1\n", "0 0 0\n", "1 1 1\n", "\n", "\r\n", "#", "3DMESH\n", "Mesh 8 16\n", "0 1 2 3 3\n", "0 64 128\n", "BEGIN_DATA\n",
                         "END_DATA\n", "BEGIN_DATA_FORMAT\n", "END_DATA_FORMAT\n", "NUMBER_OF_SETS 2\n", "RGB_I ", "RGB_R RGB_G RGB_B ", "\"", "CAL\n", "3DLT",
                         "Input_Range 0 255\n", "Output_Range 0 1e-50\n", "Input_Primaries ", "Input_Transfer_Function PQ\n", std::string(4, '\0'), Le32(1), Le32(96),
-                        Le32(0xFFFFFFFF), Le32(48), Le32(8), "\xC3", "\xFF", " "},
+                        Le32(0xFFFFFFFF), Le32(48), Le32(8), "\xC3", "\xFF", " ", MATRIX, RANGE, CURVE1, CURVE3, TABLE, LOG, CAMERA, POWER, CDL, "<", ">", "/>",
+                        "</", "</ProcessList>", "<!--", "-->", "<?", "?>", "<!DOCTYPE a [<!ENTITY b SYSTEM \"file:///etc/passwd\">]>", "&b;", "<![CDATA[",
+                        "\"", "'", "=", ":", "<Array dim=\"256 256 256 3\">", "<Array dim=\"65536 3\">", "<Array dim=\"2 1\">", "</Array>", "<Description>",
+                        "</Description>", " halfDomain=\"true\"", " rawHalfs=\"true\"", " style=\"noClamp\"", " channel=\"G\"", "1e308", "-1e308", "1e-320", "65504", "31744"},
                        256 * 1024);
   CChanged numbers(seed + 1, {"0.98 0.01 0.01\n0 1 0\n0 0.02 0.98\n", "[0,98 0,01 0,01; 0 1 0; 0 0,02 0,98]", "1 0 0 0\n0 1 0 0\n0 0 1 0\n"},
                    {"1 ", ",", "[", "]", ";", "#", "\n", "0.5", "-", "+", "8", "8.1", "1e-300", "inf", "nan"}, 64 * 1024);
@@ -370,7 +421,7 @@ int main(int argc, char** argv)
       std::ofstream(last, std::ios::binary | std::ios::trunc) << file;
   };
 
-  static const std::vector<std::string> ends{".cube", ".3dl", ".3dlut", ".cal", ""};
+  static const std::vector<std::string> ends{".cube", ".3dl", ".3dlut", ".cal", ".clf", ""};
   long taken[5]{};
   for (long i = 0; i < rounds; ++i)
   {

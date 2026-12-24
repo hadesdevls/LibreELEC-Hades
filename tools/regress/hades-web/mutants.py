@@ -258,6 +258,7 @@ MUTANTS = {
     'lut-range': ('readers', L, 'b <= 255 && b - a >= 1) {\n            lut->out', 'b <= 255 && b > a) {\n            lut->out',
                   '^FAIL: (one with no width: Output|a calibration )'),
     'lut-range-in': ('readers', L, 'b <= 255 &&\n            b - a >= 1) {', 'b <= 255 &&\n            b > a) {', '^FAIL: (one with no width: Input|a calibration )'),
+    'clf-range': ('readers', 'tools/dvbridge/dvbridge_clf.c', 'if (!isfinite(lut->values[i / 4][i % 4]))', 'if (false)', '^FAIL: (a .clf of 1e300: |a calibration [0-9]+ of [0-9]+: a value that is no number)'),
     'matrix-words': ('readers', 'xbmc/windowing/gbm/DisplayLutMatrix.h', 'if (text.size() > most)', 'if (false)', '^FAIL: a matrix: [0-9]+ MB'),
     'vtt-number': ('subtitles', V + 'webvtt/WebVTTHandler.cpp', 'std::strtod(digits.c_str(), nullptr)', 'std::stod(digits)',
                    '^FAIL: (hours|\\.\\.\\. that begins|a (clock|position|size|line)|file [0-9]+ of [0-9]+: the player would end)'),

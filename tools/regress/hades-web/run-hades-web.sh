@@ -80,7 +80,7 @@ prepare() {
     xbmc/network/{TCPServer,WebServer}.{cpp,h} xbmc/network/{websocket,httprequesthandler} \
     xbmc/utils/{HttpParser,HttpResponse,HttpRangeUtils,Base64,Digest}.{cpp,h} xbmc/utils/{LogPrivacy,LogAddress,EndianSwap}.h \
     $(git -C "$REGRESS_KODI_GIT" ls-tree --name-only "$REGRESS_KODI_REF" xbmc/network/ | grep '/WebOrigin\.\|/Projector') \
-    tools/dvbridge/dvbridge_lut.{c,h} xbmc/windowing/gbm/DisplayLutMatrix.h xbmc/settings/HadesProfiles{,File}.h \
+    tools/dvbridge/dvbridge_{lut,clf}.{c,h} xbmc/windowing/gbm/DisplayLutMatrix.h xbmc/settings/HadesProfiles{,File}.h \
     xbmc/cores/AudioEngine/Utils/{AEPeqDesign.cpp,AEPeqImport.cpp,AEPeqImport.h} \
     $SUBTITLES xbmc/cores/VideoPlayer/Interface/TimingConstants.h xbmc/utils/Map.h \
     xbmc/utils/{RegExp,HTMLUtil,CSSUtils,CharArrayParser,Utf8Utils,ColorUtils}.{cpp,h} \
@@ -181,7 +181,8 @@ build_readers() {
   local T=$1 O=$2 F="$3 -fsanitize=float-cast-overflow -I$HERE/tests -I$T/tools/dvbridge" f
   mkdir -p "$O/pl" && cp -r "$S/include/libplacebo" "$O/pl/" || return 1
   # shellcheck disable=SC2086
-  gcc ${F/-std=c++20/-std=gnu17} -I"$O/pl" -c "$T/tools/dvbridge/dvbridge_lut.c" -o "$O/dvbridge_lut.o" &&
+  gcc ${F/-std=c++20/-std=gnu17} -Wno-format-truncation -I"$O/pl" -c "$T/tools/dvbridge/dvbridge_lut.c" -o "$O/dvbridge_lut.o" &&
+    gcc ${F/-std=c++20/-std=gnu17} -I"$O/pl" -c "$T/tools/dvbridge/dvbridge_clf.c" -o "$O/dvbridge_clf.o" &&
     for f in "$T"/xbmc/cores/AudioEngine/Utils/AEPeq{Design,Import}.cpp "$HERE/tests/readers_test.cpp"; do echo "$f $O/$(basename "$f" .cpp).o"; done |
     xargs -P "$RG_JOBS" -n 2 sh -c 'g++ '"$(echo $F)"' -I'"$O"'/pl -c "$0" -o "$1"' && g++ $F "$O"/*.o -o "$O/readers_test"
 }
