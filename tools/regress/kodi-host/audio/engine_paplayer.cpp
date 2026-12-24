@@ -779,3 +779,29 @@ TEST_F(CuePlayback, SeekAgainDuringPausedSeekNotification)
   ResumeMusic(player, cb, 1000);
   player.CloseFile();
 }
+
+TEST_F(MusicPlayerTest, SpeedChangesDuringNotification)
+{
+  struct Listener : Callback
+  {
+    PAPlayer* player{nullptr};
+    std::vector<int> reported;
+    std::atomic<bool> done{false};
+    void OnPlayBackSpeedChanged(int speed) override
+    {
+      reported.push_back(speed);
+      if (speed == 2 && reported.size() == 1)
+        player->SetSpeed(1);
+      else
+        done = true;
+    }
+  } cb;
+  PAPlayer player(cb);
+  cb.player = &player;
+  ASSERT_TRUE(player.OpenFile(CFileItem("music.test"), CPlayerOptions{}));
+  ASSERT_TRUE(WaitFor([&] { return player.CanSeek() && Heard(); }, 3000));
+  player.SetSpeed(2);
+  EXPECT_TRUE(WaitFor([&] { return cb.done.load(); }, 1000));
+  player.CloseFile();
+  EXPECT_EQ(cb.reported, (std::vector<int>{2, 1}));
+}
