@@ -38,8 +38,10 @@ def generate(tree, directory):
         print(method(skin, 'struct CSkinInfo::PreparedHome') + ';', file=out)
         start = skin.index('\n};', skin.index('struct closestRes\n')) + 3
         out.write(skin[start:skin.index('bool CSkinInfo::IsResolutionChanged()', start)])
-        for signature in ('void CSkinInfo::Unload()', 'bool CSkinInfo::HasSkinFile(',
+        for signature in ('void CSkinInfo::DetachProfile()', 'bool CSkinInfo::SettingsLoaded(',
+                          'void CSkinInfo::Unload()', 'bool CSkinInfo::HasSkinFile(',
                           'void CSkinInfo::SettingOptionsSkinThemesFiller(',
+                          'void CSkinSettingUpdateHandler::Stop()',
                           'void CSkinSettingUpdateHandler::TriggerSave()',
                           'void CSkinSettingUpdateHandler::OnTimeout()'):
             print(method(skin, signature), file=out)
@@ -63,9 +65,100 @@ def generate(tree, directory):
         # Skip custom window enumeration and per-frame timers.
         start = app.index('using namespace KODI::MESSAGING;')
         out.write(app[start:app.index('bool CApplicationSkinHandling::LoadCustomWindows()', start)])
-        out.write(app[app.index('void CApplicationSkinHandling::ReloadSkin(bool confirm)'):
+        out.write(app[app.index('void CApplicationSkinHandling::AbortProfileLoad()'):
                       app.index('void CApplicationSkinHandling::ProcessSkin()')])
+
+
+def profile(tree, directory):
+    xbmc = tree / 'xbmc'
+    profiles = (xbmc / 'profiles/ProfileManager.cpp').read_text(encoding='utf-8')
+    app = (xbmc / 'application/Application.cpp').read_text(encoding='utf-8')
+    lang = (xbmc / 'LangInfo.cpp').read_text(encoding='utf-8')
+    with (directory / 'skin_profile.inc').open('w', encoding='utf-8') as out:
+        print('''struct LangContext
+{
+  void SetAudioLanguage(const string&) {}
+  void SetSubtitleLanguage(const string&) {}
+  bool SetLanguage(const string&, bool reloadServices);
+} g_langInfo;
+bool LangContext::SetLanguage(const string&, bool reloadServices)
+{
+  if (!languageOk)
+    return false;''', file=out)
+        language = method(lang, 'bool CLangInfo::SetLanguage(')
+        print(language[language.rindex('  if (reloadServices)'):], file=out)
+        print(method(app, 'bool CApplication::LoadLanguage('), file=out)
+        windows = (xbmc / 'guilib/GUIWindowManager.cpp').read_text(encoding='utf-8')
+        # Use the real add/remove and deferred-delete paths. A profile
+        # switch happens after UI_READY has retired the initial splash.
+        for signature in ('bool CGUIWindowManager::Add(CGUIWindow*',
+                          'void CGUIWindowManager::Remove(int id)',
+                          'void CGUIWindowManager::Delete(int id)',
+                          'void CGUIWindowManager::BeginProfileSwitch()',
+                          'void CGUIWindowManager::ResetProfileHistory()'):
+            print(method(windows, signature), file=out)
+        boot = method(windows, 'void CGUIWindowManager::CreateWindows()')
+        splash, = [line for line in boot.splitlines() if 'new CGUIWindowSplash' in line]
+        print('void CGUIWindowManager::CreateWindows()\n{\n' + splash + '\n}', file=out)
+        messages = (xbmc / 'application/ApplicationMessageHandling.cpp').read_text(encoding='utf-8')
+        ui = method(messages, 'bool CApplicationMessageHandling::OnMessage(const CGUIMessage&')
+        first = ui.index('if (message.GetParam1() == GUI_MSG_UI_READY)')
+        last = ui.index('else if (message.GetParam1() == GUI_MSG_WINDOW_RESIZE)', first)
+        print('bool handleReady(CApplication& m_app, const CGUIMessage& message)\n{', file=out)
+        print(ui[first:last] + '\n  return false;\n}', file=out)
+        # Exercise the guards in front of window activation, Back and
+        # global shortcuts. A modal can still process its own input.
+        action = method(app, 'bool CApplication::OnAction(const CAction &action)')
+        print(action[:action.index('  // special case for switching between GUI')] +
+              '  (void)action;\n  return false;\n}', file=out)
+        nav = method(windows, 'void CGUIWindowManager::PreviousWindow()')
+        print(nav[:nav.index('  m_windowHistory.pop_back();')] +
+              '  throw logic_error("unexpected previous window");\n}', file=out)
+        activation = method(windows, 'void CGUIWindowManager::ActivateWindow_Internal(')
+        print(activation[:activation.index('  // translate virtual windows')] +
+              '  (void)params;\n  (void)force;\n  Open(iWindowID, swappingWindows);\n}', file=out)
+        action = method(windows, 'bool CGUIWindowManager::HandleAction(')
+        start = action.index('\n  }', action.index('if (topmost > m_activeDialogs.size())')) + 4
+        print('''bool CGUIWindowManager::HandleAction(const CAction& action) const
+{
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  if (modal)
+    return modalHandled;''' + action[start:], file=out)
+        print(method(windows, 'bool CGUIWindowManager::OnAction('), file=out)
+        print('#define g_application (*app)', file=out)
+        start = profiles.index('namespace\n{', profiles.index('static CProfile EmptyProfile;'))
+        print(profiles[start:profiles.index('} // namespace', start) + 1], file=out)
+        for signature in ('void CProfileManager::SetCurrentProfileId(',
+                          'bool CProfileManager::LoadProfileInternal(',
+                          'bool CProfileManager::LoadLoginProfile()',
+                          'void CProfileManager::LogOff()',
+                          'bool CProfileManager::IsProfileWindowPending() const',
+                          'void CProfileManager::PrepareLoadProfile(',
+                          'const CProfile& CProfileManager::GetCurrentProfile() const',
+                          'CProfile* CProfileManager::GetProfile(unsigned int index)\n',
+                          'std::string CProfileManager::GetDatabaseFolder() const',
+                          'bool CProfileManager::DeleteProfile(',
+                          'bool CProfileManager::LoadProfile(',
+                          'void CProfileManager::AbortProfileLoad()',
+                          'bool CProfileManager::FinalizeLoadProfile(',
+                          'void CProfileManager::LoadMasterProfileForLogin()',
+                          'void CProfileManager::FinishProfileWindow('):
+            print(method(profiles, signature), file=out)
+        msg = method(windows, 'void CGUIWindowManager::OnApplicationMessage(')
+        start = msg.index('  case TMSG_GUI_ACTION:')
+        end = msg.index('  case TMSG_GUI_MESSAGE:', start)
+        print('void CGUIWindowManager::DispatchAction(ThreadMessage* pMsg)\n{\n'
+              '  switch (pMsg->dwMessage)\n  {', file=out)
+        print(msg[start:end] + '  }\n}', file=out)
+        start = messages.index('    case TMSG_LOADPROFILE:')
+        end = messages.index('    case TMSG_EVENT:', start)
+        print("void deliverProfile(int requested)\n{\n"
+              "  ThreadMessage msg{TMSG_LOADPROFILE, requested, nullptr};\n"
+              "  ThreadMessage* pMsg = &msg;\n"
+              "  switch (pMsg->dwMessage)\n  {\n" + messages[start:end] + "  }\n}", file=out)
+        print('#undef g_application', file=out)
 
 
 if __name__ == '__main__':
     generate(*map(Path, sys.argv[1:]))
+    profile(*map(Path, sys.argv[1:]))

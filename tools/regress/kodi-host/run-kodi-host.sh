@@ -589,8 +589,10 @@ build() {
       widths) cp $S/policy/measure_es.py $D/t ;;
       skinchoice)
         $RG_PY "$S/window/skin_choice_gen.py" "$K" "$D" &&
+          $CXX ${WERR:-} -O0 -g0 -pedantic $SAN -fno-sanitize-recover=all -fno-omit-frame-pointer \
+            -pthread -DTARGET_POSIX -I "$X" -c "$X/platform/posix/threads/RecursiveMutex.cpp" -o "$D/recursive.o" &&
           $CXX ${WERR:-} -O0 -g0 -Wshadow -pedantic $SAN -fno-sanitize-recover=all -no-pie -fno-omit-frame-pointer \
-            -I "$X" -I "$D" "$S/window/skin_choice_test.cpp" -o "$D/t" ;;
+            -pthread -DTARGET_POSIX -I "$X" -I "$D" "$S/window/skin_choice_test.cpp" "$D/recursive.o" -o "$D/t" ;;
       windowpreload) $CXX ${WERR:-} $SAN -I $X/guilib $S/window/windowpreload_test.cpp -o $D/t ;;
       dveos) $CXX ${WERR:-} $SAN -I $K/$GB $S/window/dveos_test.cpp -o $D/t ;;
       eos) RG_BRIDGE_SKIP="dvbridge_fel dvbridge_dmabuf" EXTRA_CF="$SAN" LDEXTRA="$SAN" \
@@ -1732,7 +1734,7 @@ check_built() {
   elif [ "$t" = scopesdr ]; then
     v=$(rg_exact_checks "$L" 36 0 "SCOPESDR PASSED (0 failed)")
   elif [ "$t" = skinchoice ]; then
-    v=$(rg_exact_checks "$L" 103 0 "SKIN CHOICE PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 204 0 "SKIN CHOICE PASSED (0 failed)")
   elif [ "$t" = replacement ]; then
     v=$(rg_exact_checks "$L" 48 0 "REPLACEMENT PASSED (0 failed)")
   elif [[ $t = bitmap || $t = bitmapwhen || $t = bitmaplive ]]; then
@@ -1895,7 +1897,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 36 "$want" "SCOPESDR FAILED ($want failed)" \
               "$H/scopes/scopesdr.tsv" "$name")
       elif [ "$t" = skinchoice ]; then
-        v=$(rg_exact_checks "$D/run.log" 103 "$want" "SKIN CHOICE FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 204 "$want" "SKIN CHOICE FAILED ($want failed)" \
               "$H/window/skin_choice.tsv" "$name")
       elif [ "$t" = replacement ]; then
         v=$(rg_exact_checks "$D/run.log" 48 "$want" "REPLACEMENT FAILED ($want failed)" \

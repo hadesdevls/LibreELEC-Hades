@@ -5,7 +5,8 @@
 
 // Use Kodi's load, unload, setting, reload and add-on persistence methods.
 // The display, disk, dialog, profiles, settings notifications and timer are
-// controlled here. In particular, special://profile follows the *current*
+// controlled here. Profile loading and final window selection come from Kodi.
+// In particular, special://profile follows the *current*
 // profile, while each loaded skin owns its existing preferences.
 #include "application/ApplicationSkinHandling.h"
 
@@ -17,6 +18,10 @@
 #include <deque>
 #include <functional>
 #include <iostream>
+#include "threads/SingleLock.h"
+
+#include <latch>
+#include <thread>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -36,12 +41,16 @@ enum
   GUI_MSG_SETFOCUS, GUI_MSG_LOAD_SKIN, GUI_MSG_NOTIFY_ALL, GUI_MSG_WINDOW_RESIZE,
   TMSG_EXECUTE_BUILT_IN, WINDOW_FULLSCREEN_VIDEO, WINDOW_FULLSCREEN_GAME, WINDOW_HOME,
   WINDOW_INVALID, WINDOW_SCREENSAVER, WINDOW_DIALOG_FULLSCREEN_INFO, WINDOW_STARTUP_ANIM,
-  GUI_MSG_LOSTFOCUS, WINDOW_OPTIONS, DIR_FLAG_NO_FILE_DIRS
+  GUI_MSG_LOSTFOCUS, WINDOW_OPTIONS, DIR_FLAG_NO_FILE_DIRS, GUI_MSG_WINDOW_RESET,
+  GUI_MSG_UI_READY, WINDOW_SETTINGS_PROFILES, WINDOW_SETTINGS_INTERFACE, WINDOW_SPLASH,
+  WINDOW_LOGIN_SCREEN, ACTION_NAV_BACK, ACTION_BUILT_IN_FUNCTION, ACTION_GESTURE_BEGIN,
+  ACTION_GESTURE_END, ACTION_GESTURE_ABORT, TMSG_GUI_ACTION, TMSG_LOADPROFILE
 };
 
 struct CLog
 {
   static void Log(auto&&...) {}
+  static void LogF(auto&&...) {}
 };
 struct StringUtils
 {
@@ -76,6 +85,18 @@ void RemoveExtension(string& path) { path = path.substr(0, path.rfind('.')); }
 namespace
 {
 int profile;
+unsigned ready, started, databaseOpened, loaded, mapped;
+bool settingsOk, databaseOk, languageOk;
+bool allowSettings, openSettings, focusSettings;
+function<void()> duringServices, duringClose, duringDelete, duringCleanup;
+function<void()> duringActivation, duringTimerStop, duringReinit;
+int playerStops{};
+vector<string> deletedPaths;
+bool deleteFiles, profileWriteOk, settingsWriteOk;
+int settingsWrites, serviceStops, configured, readyWrites;
+
+string targetSkin;
+vector<string> viewed;
 map<string, string> disk;
 set<string> broken;
 set<string> unavailable;
@@ -87,6 +108,7 @@ int parses, reads;
 string fileCharset;
 bool nested, video, paused;
 int active;
+int firstWindow;
 bool removeOptions, refuseOptions, saveControl;
 enum class Layout { SHARED, ABSENT, HIDDEN };
 Layout layout;
@@ -95,6 +117,11 @@ function<void()> duringDialog;
 
 struct CSpecialProtocol
 {
+  static void SetProfilePath(const string& path)
+  {
+    ++mapped;
+    profile = stoi(path);
+  }
   static string TranslatePath(const string& p)
   {
     if (!p.starts_with("special://profile/"))
@@ -106,8 +133,11 @@ struct CFile
 {
   static bool Exists(const string& p) { return disk.contains(CSpecialProtocol::TranslatePath(p)); }
 };
+struct CFileItem;
+using CFileItemPtr = shared_ptr<CFileItem>;
 struct CFileUtils
 {
+  static void DeleteItem(const CFileItemPtr&);
   static bool Exists(const string& p) { return !p.empty() && !broken.contains(p); }
 };
 // Model the XML API's distinct outcomes (an error, no root and the wrong
@@ -171,6 +201,8 @@ struct CXBMCTinyXML
   const TiXmlElement* RootElement() const { return root ? &*root : nullptr; }
   bool LoadFile(const string& p)
   {
+    if (p.ends_with("/guisettings.xml"))
+      return false;
     if (!p.ends_with("/settings.xml"))
     {
       XFILE::CFile file;
@@ -190,9 +222,22 @@ struct CXBMCTinyXML
 };
 struct CFileItem
 {
+  string path;
+  CFileItem() = default;
+  explicit CFileItem(const string& p) : path(p) {}
+  void SetPath(const string& p) { path = p; }
+  const string& GetPath() const { return path; }
+  void SetFolder(bool) {}
+  void Select(bool) {}
   bool IsFolder() const { return true; }
   string GetLabel() const { return "1080i"; }
 };
+void CFileUtils::DeleteItem(const CFileItemPtr& item)
+{
+  deletedPaths.push_back(item->path);
+  const auto prefix = item->path.substr(1);
+  erase_if(disk, [&](const auto& kv) { return kv.first.starts_with(prefix); });
+}
 struct CFileItemList
 {
   CFileItem item;
@@ -222,6 +267,7 @@ struct StringSettingOption
 };
 struct CUtil
 {
+  static void DeleteDirectoryCache() {}
   static void GetSkinThemes(vector<string>& names);
 };
 namespace ADDON
@@ -261,7 +307,8 @@ struct CAddon : enable_shared_from_this<CAddon>
   bool SaveSettings(unsigned id = 0);
   bool SettingsInitialized(unsigned id) const { return m_settings.contains(id); }
   bool FindInstanceSettings(unsigned id) const { return m_settings.contains(id); }
-  bool HasSettingsToSave(unsigned) const { return !localPreferences.empty(); }
+  virtual bool SettingsLoaded(unsigned) const { return true; }
+  bool HasSettingsToSave(unsigned id) const { return !localPreferences.empty() && SettingsLoaded(id); }
   auto GetSettings(unsigned id) { return m_settings.at(id).m_addonSettings; }
   bool SettingsFromXML(const CXBMCTinyXML& doc, bool, unsigned)
   {
@@ -281,11 +328,22 @@ struct CSkinSettingUpdateHandler
 {
   CAddon& m_addon;
   mutex m_critical;
+  bool m_stopped{};
+  void Stop();
   struct
   {
     bool running{false};
     bool IsRunning() const { return running; }
     void Restart() {}
+    void Stop(bool wait)
+    {
+      if (wait)
+      {
+        if (auto callback = exchange(duringTimerStop, {}))
+          callback();
+        running = false;
+      }
+    }
     void Start(chrono::milliseconds delay) { running = delay == 500ms; }
   } m_timer;
   explicit CSkinSettingUpdateHandler(CAddon& a) : m_addon(a) {}
@@ -298,6 +356,15 @@ struct CSkinInfo : CAddon
   unique_ptr<PreparedHome> m_preparedHome;
   bool PrepareHome();
   void DiscardPreparedHome();
+  void DetachProfile();
+  bool SettingsLoaded(unsigned) const override;
+  mutable recursive_mutex m_settingsCritical;
+  bool m_profileDetached{false};
+  struct TextItem { string& value; };
+  struct SwitchItem { bool value; };
+  map<int, shared_ptr<TextItem>> m_strings{{0, make_shared<TextItem>(localPreferences)}};
+  map<int, shared_ptr<SwitchItem>> m_bools{{1, make_shared<SwitchItem>(true)}};
+  map<string, int> m_settings{{"label", 0}, {"enabled", 1}};
   unique_ptr<TiXmlElement> TakePreparedHome(const string&);
   struct TimerManager
   {
@@ -305,6 +372,7 @@ struct CSkinInfo : CAddon
   };
   unique_ptr<TimerManager> m_skinTimerManager = make_unique<TimerManager>();
   CSkinSettingUpdateHandler timer{*this};
+  CSkinSettingUpdateHandler* m_settingsUpdateHandler{&timer};
   vector<RESOLUTION_INFO> m_resolutions;
   string m_currentAspect;
   ptrdiff_t m_currentResolution{-1};
@@ -313,6 +381,7 @@ struct CSkinInfo : CAddon
     if (id != "skin.legacy")
       m_resolutions.emplace_back();
   }
+  int GetFirstWindow() const { return firstWindow; }
   static void SettingOptionsSkinThemesFiller(const SettingConstPtr&, vector<StringSettingOption>&, string&);
   void LoadResolutions();
   void Start();
@@ -373,6 +442,22 @@ void CSetting::Reset()
 }
 struct CSettings
 {
+  static constexpr auto SETTING_LOCALE_AUDIOLANGUAGE = "locale.language";
+  static constexpr auto SETTING_LOCALE_SUBTITLELANGUAGE = "locale.language";
+  static constexpr auto SETTING_MASTERLOCK_MAXRETRIES = "lock.max";
+  static constexpr auto SETTING_MASTERLOCK_STARTUPLOCK = "lock.start";
+  static constexpr auto SETTING_INPUT_ENABLEMOUSE = "input.mouse";
+  void Unload() {}
+  bool Load()
+  {
+    if (settingsOk)
+      entries.at(SETTING_LOOKANDFEEL_SKIN)->value = targetSkin;
+    return settingsOk;
+  }
+  bool Save() { ++settingsWrites; return settingsWriteOk; }
+  void SetLoaded() { ++loaded; }
+  void LoadSetting(const TiXmlElement*, const string&) {}
+  bool GetBool(const string&) const { return false; }
   static constexpr auto SETTING_LOOKANDFEEL_SKIN = "lookandfeel.skin";
   static constexpr auto SETTING_LOOKANDFEEL_SKINTHEME = "lookandfeel.skintheme";
   static constexpr auto SETTING_LOOKANDFEEL_SKINCOLORS = "lookandfeel.skincolors";
@@ -401,21 +486,90 @@ struct CSettings
   void Notify(const CSetting&);
 };
 using S = CSettings;
+constexpr unsigned MASTER_PROFILE_ID = 0;
+enum class LockMode { EVERYONE, NUMERIC };
+struct CProfile
+{
+  int id{-1};
+  string folder;
+  string getName() const { return "profile" + to_string(id); }
+  int getId() const { return id; }
+  const string& getDirectory() const { return folder; }
+  const string& getLockCode() const { return pin; }
+  LockMode getLockMode() const { return pin.empty() ? LockMode::EVERYONE : LockMode::NUMERIC; }
+  bool hasDatabases() const { return true; }
+  string pin{};
+};
+static const CProfile EmptyProfile{-1, ""};
+constexpr int INVALID_PROFILE_ID = -1;
 struct CProfileManager
 {
+  vector<CProfile> m_profiles{{0, "0"}, {17, "1"}};
+  shared_ptr<CSettings> m_settings;
+  int m_autoLoginProfile{INVALID_PROFILE_ID};
+  unsigned m_currentProfile{0}, m_lastUsedProfile{0};
+  bool m_profileLoadedForLogin{}, m_previousProfileLoadedForLogin{};
+  mutable CCriticalSection m_critical;
+  bool IsMasterProfile() const { return m_currentProfile == 0; }
+  void SetCurrentProfileId(unsigned profileId, bool save = true);
+  string GetProfileUserDataFolder() const { return GetCurrentProfile().getDirectory(); }
+  string GetUserDataFolder() const { return "0"; }
+  string GetDatabaseFolder() const;
+  const CProfile& GetCurrentProfile() const;
+  CProfile* GetProfile(unsigned index);
+  size_t GetNumberOfProfiles() const { return m_profiles.size(); }
+  bool DeleteProfile(unsigned);
+  bool Save() { ++readyWrites; return profileWriteOk; }
+  void CreateProfileFolders() {}
+  void UpdateCurrentProfileDate() { Save(); }
+  void PrepareLoadProfile(unsigned);
+  bool IsProfileWindowPending() const;
+  bool LoadProfile(unsigned);
+  void AbortProfileLoad();
+  bool FinalizeLoadProfile(const CProfile& requested);
+  bool LoadProfileInternal(unsigned int index);
+  bool LoadLoginProfile();
+  std::atomic_flag m_profileChange{};
+  bool m_profileDataReady{true};
+  struct ProfileWindow
+  {
+    CProfile account;
+    bool loginOnly{false};
+    bool servicesReady{false};
+    std::optional<bool> skinAvailable;
+  };
+  std::shared_ptr<ProfileWindow> m_pendingWindow;
+  void FinishProfileWindow(bool);
+  void LoadMasterProfileForLogin();
+  void LogOff();
   int GetCurrentProfileId() const { return profile; }
 };
 struct SettingsComponent
 {
   shared_ptr<CSettings> current;
   auto GetSettings() { return current; }
-  auto GetProfileManager() { return make_shared<CProfileManager>(); }
+  shared_ptr<CProfileManager> owner;
+  auto GetProfileManager() { return owner; }
 } settingsComponent;
 struct CGUIMessage
 {
-  int type, id;
-  CGUIMessage(int event, int, int control, int = 0) : type(event), id(control) {}
+  int type, id, data, sender;
+  CGUIMessage(int event, int source, int control, int value = 0)
+    : type(event), id(control), data(value), sender(source) {}
+  int GetParam1() const { return data; }
+  int GetSenderId() const { return sender; }
   int GetControlId() const { return id; }
+};
+struct CAction
+{
+  int id;
+  int GetID() const { return id; }
+  bool IsGesture() const { return id >= ACTION_GESTURE_BEGIN; }
+};
+struct ThreadMessage
+{
+  int dwMessage, param1;
+  void* lpVoid;
 };
 struct CGUIControl
 {
@@ -485,47 +639,132 @@ struct CGUIWindow : CGUIControlGroup
     auto control = GetFocusedControl();
     return control ? control->GetID() : 0;
   }
-  bool CanBeActivated() const { return numberId != WINDOW_OPTIONS || !refuseOptions; }
+  bool CanBeActivated() const
+  {
+    if (numberId == WINDOW_HOME)
+      if (auto callback = exchange(duringActivation, {}))
+        callback();
+    if (numberId == WINDOW_SETTINGS_INTERFACE)
+      return allowSettings;
+    return numberId != WINDOW_OPTIONS || !refuseOptions;
+  }
+  void ResetControlStates() {}
   bool opened{false};
   bool IsWindowOpen() const { return opened; }
+  vector<int> GetIDRange() const { return {numberId}; }
+  int GetPreviousWindow() const { return WINDOW_INVALID; }
+  bool modalTarget{}, running{};
+  int actions{};
+  bool IsModalDialog() const { return modalTarget; }
+  bool IsDialogRunning() const { return running; }
+  bool OnAction(const CAction&) { ++actions; return false; }
+  void Close(bool, int = 0, bool = true)
+  {
+    if (auto fn = exchange(duringClose, {}))
+      fn();
+    opened = false;
+  }
   bool HasSaveLastControl() const { return saveControl; }
   bool OnMessage(CGUIMessage&) override;
+};
+struct CGUIWindowSplash : CGUIWindow
+{
+  CGUIWindowSplash() { numberId = WINDOW_SPLASH; }
 };
 struct CGUIDialogFullScreenInfo {};
 struct WindowManager
 {
-  CGUIWindow window;
+  mutable CGUIWindow surface;
   bool removed{false}, opened{false};
+  bool modal{}, modalHandled{};
+  mutable bool m_touchGestureActive{}, m_inhibitTouchGestureEvents{};
+  std::atomic_bool m_switchingProfile{false};
+  map<int, shared_ptr<CGUIWindow>> m_mapWindows;
+  vector<shared_ptr<CGUIWindow>> m_activeDialogs, m_deleteWindows;
+  int lastSender{-1}, previousCloses{}, dirty{}, prematureHome{};
+  bool Add(CGUIWindow*);
+  void Remove(int);
+  void Delete(int);
+  void CreateWindows();
+  void BeginProfileSwitch();
+  void EndProfileSwitch() { m_switchingProfile = false; }
+  bool IsSwitchingProfile() const { return m_switchingProfile; }
+  void MarkDirty() { ++dirty; }
+  bool OnAction(const CAction&) const;
+  bool HandleAction(const CAction&) const;
+  void PreviousWindow();
+  void DispatchAction(ThreadMessage*);
+  void CloseWindowSync(CGUIWindow* target)
+  {
+    ++previousCloses;
+    target->Close(false);
+  }
   bool IsNested() const { return nested; }
   int GetActiveWindow() const { return active; }
-  CGUIWindow* GetWindow(int w)
+  CGUIWindow* GetWindow(int w) const
   {
+    if (w == WINDOW_SPLASH)
+    {
+      auto it = m_mapWindows.find(w);
+      return it == m_mapWindows.end() ? nullptr : it->second.get();
+    }
     if (w == WINDOW_INVALID || (w == WINDOW_OPTIONS && removed))
       return nullptr;
-    window.numberId = w;
-    return &window;
+    surface.numberId = w;
+    return &surface;
   }
-  void ActivateWindow(int w)
+  void ActivateWindow_Internal(int, const vector<string>&, bool, bool);
+  void ActivateWindow(int w, const vector<string>& params = {}, bool replace = false, bool force = false)
   {
+    if (w == WINDOW_HOME && IsSwitchingProfile())
+      ++prematureHome;
+    ActivateWindow_Internal(w, params, replace, force);
+  }
+  void Open(int w, bool replace)
+  {
+    if (w == WINDOW_SETTINGS_INTERFACE && !openSettings)
+    {
+      active = w;
+      surface.opened = opened = false;
+      return;
+    }
     auto target = GetWindow(w);
     if (!target || !target->CanBeActivated())
       return;
+    if (replace && !m_windowHistory.empty())
+      m_windowHistory.pop_back();
     if (w == WINDOW_STARTUP_ANIM)
       ++starts;
     active = w;
-    opened = window.opened = true;
-    window.Build(w);
+    opened = surface.opened = true;
+    surface.Build(w);
+    if (w == WINDOW_SPLASH)
+      opened = surface.opened = false;
+    if (w == WINDOW_SETTINGS_INTERFACE && !focusSettings)
+      surface.primary.focused = surface.extra.focused = false;
+    ProfileOpened(w);
   }
   void SendMessage(CGUIMessage&) {}
-  void SendThreadMessage(CGUIMessage&) {}
+  void SendThreadMessage(CGUIMessage& msg)
+  {
+    if (msg.data == GUI_MSG_UI_READY)
+    {
+      lastSender = msg.GetSenderId();
+      ++ready;
+    }
+  }
+  deque<int> m_windowHistory;
+  void ClearWindowHistory() { m_windowHistory.clear(); }
+  void ChangeActiveWindow(int w);
+  void ProfileOpened(int w);
+  void ResetProfileHistory();
   void AddMsgTarget(auto*) {}
   void SetCallback(auto&) {}
   void Add(CGUIDialogFullScreenInfo* info) { delete info; }
-  void Delete(int) {}
   void Initialize() {}
   void DeInitialize()
   {
-    opened = window.opened = false;
+    opened = surface.opened = false;
     if (removeOptions && active == WINDOW_OPTIONS)
     {
       removed = true;
@@ -535,6 +774,12 @@ struct WindowManager
 };
 struct Manager
 {
+  void ResetCache() {}
+  auto& GetInfoProviders() { return *this; }
+  auto& GetGUIControlsInfoProvider() { return *this; }
+  auto& GetLibraryInfoProvider() { return *this; }
+  void ResetContainerMovingCache() {}
+  void ResetLibraryBools() {}
   void Load() {}
   void Load(const string&) {}
   void Clear() {}
@@ -551,6 +796,12 @@ struct GUIFontManager : Manager
 } g_fontManager;
 struct CGUIComponent
 {
+  bool ConfirmDelete(const string&)
+  {
+    if (auto fn = exchange(duringDelete, {}))
+      fn();
+    return deleteFiles;
+  }
   WindowManager wm;
   Manager m;
   shared_ptr<ADDON::CSkinInfo> skin;
@@ -582,8 +833,14 @@ struct CApplicationPowerHandling
   bool IsInScreenSaver() const { return false; }
   void WakeUpScreenSaverAndDPMS() {}
 };
+namespace PLAYLIST
+{
+enum class Id { TYPE_VIDEO, TYPE_MUSIC, TYPE_NONE };
+}
 struct Components
 {
+  void ClearPlaylist(PLAYLIST::Id) {}
+  void SetCurrentPlaylist(PLAYLIST::Id) {}
   shared_ptr<CApplicationSkinHandling> GetSkinHandling();
   template<class T>
   auto GetComponent()
@@ -607,6 +864,7 @@ struct WinSystem
 struct CURL { explicit CURL(const string&) {} };
 struct DirectoryCache
 {
+  void Clear() {}
   void ClearSubPaths(CURL) {}
 } g_directoryCache;
 struct CSkinSettings
@@ -616,6 +874,11 @@ struct CSkinSettings
 };
 struct AddonManager
 {
+  void ReInit()
+  {
+    if (auto fn = exchange(duringReinit, {}))
+      fn();
+  }
   bool GetAddon(const string& id, ADDON::AddonPtr& result, ADDON::AddonType, ADDON::OnlyEnabled)
   {
     if (unavailable.contains(id))
@@ -639,7 +902,7 @@ struct Announcer
 } announcer;
 struct CGUIDialogKaiToast
 {
-  enum { Error };
+  enum { Error, Warning };
   static void QueueNotification(int, const string&, const string&) { ++errors; }
 };
 struct CVariant { CVariant() = default; CVariant(int) {} CVariant(const char*) {} };
@@ -674,8 +937,77 @@ struct Messenger
   }
   void PostMsg(int, int, int, nullptr_t, const string& cmd) { queue.push_back(cmd); }
 } messenger;
+struct CDatabaseManager
+{
+  void Deinitialize()
+  {
+    if (auto fn = exchange(duringCleanup, {}))
+      fn();
+  }
+  bool Initialize() { databaseOpened += databaseOk; return databaseOk; }
+  void LocalizationChanged() {}
+} databaseManager;
+struct ProfileServices
+{
+  void Stop() {}
+  void Deinit() {}
+  void SetMouseEnabled(bool) {}
+  void LoadKeymaps() {}
+  void Start()
+  {
+    ++started;
+    if (auto callback = exchange(duringServices, {}))
+      callback();
+  }
+  void Init() const {}
+  void Refresh() {}
+  void LocalizationChanged() {}
+  void ReInit(const string&) {}
+  void NetworkMessage(int, int) {}
+  auto& GetServices() { return *this; }
+  bool StartEventServer() { return true; }
+  static constexpr int SERVICES_UP = 1, SERVICES_DOWN = 0;
+} profileServices;
+struct Passwords
+{
+  bool bMasterUser{};
+} g_passwordManager;
+struct CMusicLibraryQueue
+{
+  static auto& GetInstance() { static CMusicLibraryQueue q; return q; }
+  bool IsScanningLibrary() const { return false; }
+  void StopLibraryScanning() {}
+  void CancelAllJobs() {}
+};
+using CVideoLibraryQueue = CMusicLibraryQueue;
+struct CPasswordManager
+{
+  static CPasswordManager& GetInstance() { static CPasswordManager p; return p; }
+  void Clear() {}
+};
+using CGUIInfoManager = Manager;
+using CStereoscopicsManager = Manager;
+using CContextMenuManager = ProfileServices;
+namespace ADDON
+{
+using CServiceAddonManager = ProfileServices;
+using CAddonMgr = AddonManager;
+}
+namespace PVR { using CPVRManager = ProfileServices; }
+using CNetworkBase = ProfileServices;
+using CWeatherManager = ProfileServices;
+using CFavouritesService = ProfileServices;
+namespace PLAYLIST { using CPlayListPlayer = Components; }
 struct CServiceBroker
 {
+  static auto& GetDatabaseManager() { return databaseManager; }
+  static auto& GetInputManager() { return profileServices; }
+  static auto& GetContextMenuManager() { return profileServices; }
+  static auto& GetServiceAddons() { return profileServices; }
+  static auto& GetPVRManager() { return profileServices; }
+  static auto& GetNetwork() { return profileServices; }
+  static auto& GetWeatherManager() { return profileServices; }
+  static auto& GetFavouritesService() { return profileServices; }
   static auto GetGUI() { return &display; }
   static auto& GetAddonMgr() { return addons; }
   static auto& GetAppComponents() { return services; }
@@ -695,15 +1027,47 @@ struct TestHandling : CApplicationSkinHandling
   using CApplicationSkinHandling::CApplicationSkinHandling;
   using CApplicationSkinHandling::ProcessPendingSkinReload;
 };
+struct CApplicationVolumeHandling
+{
+  bool IsMuted() const { return false; }
+  float GetVolumeRatio() const { return 1; }
+  static constexpr float VOLUME_MINIMUM{0};
+  void ShowVolumeBar() {}
+};
 struct CApplication
 {
   bool init{false};
   IWindowManagerCallback cb;
   shared_ptr<TestHandling> handling{make_shared<TestHandling>(nullptr, &cb, init)};
-  template<class T> auto GetComponent() { return handling; }
+  template<class T>
+  auto GetComponent()
+  {
+    if constexpr (is_same_v<T, CApplicationSkinHandling>)
+      return handling;
+    else
+      return make_shared<T>();
+  }
+  void ConfigureAndEnableAddons() { ++configured; }
+  void DoneInitializing() { init = false; }
+  bool OnAction(const CAction&);
   void SetLoggingIn(bool);
+  bool LoadLanguage(bool);
+  void UpdateLibraries() {}
+  void StopServiceAddons() { ++serviceStops; }
+  void StopPlaying() { ++playerStops; }
 };
+using CGUIWindowManager = WindowManager;
 #include "skin_choice.inc"
+void WindowManager::ChangeActiveWindow(int w)
+{
+  ActivateWindow(w, {}, true);
+}
+void WindowManager::ProfileOpened(int w)
+{
+  m_windowHistory.emplace_back(w);
+  if (w == WINDOW_HOME && settingsComponent.owner && mapped && display.skin)
+    viewed.emplace_back(display.skin->localPreferences);
+}
 
 namespace
 {
@@ -747,6 +1111,30 @@ void start(const string& id = "skin.estuary", const Style& saved = first)
 {
   app = make_unique<CApplication>();
   settingsComponent.current = make_shared<S>();
+  settingsComponent.owner = make_shared<CProfileManager>();
+  settingsComponent.owner->m_settings = settingsComponent.current;
+  duringClose = duringDelete = duringCleanup = {};
+  duringActivation = duringTimerStop = duringReinit = {};
+  playerStops = 0;
+  deletedPaths.clear();
+  deleteFiles = false;
+  profileWriteOk = settingsWriteOk = true;
+  settingsWrites = serviceStops = configured = readyWrites = 0;
+  g_passwordManager.bMasterUser = true;
+  ready = started = databaseOpened = loaded = mapped = 0;
+  settingsOk = databaseOk = languageOk = allowSettings = openSettings = true;
+  targetSkin = "skin.estuary";
+  focusSettings = true;
+  duringServices = {};
+  display.wm.m_windowHistory.clear();
+  display.wm.m_mapWindows.clear();
+  display.wm.m_activeDialogs.clear();
+  display.wm.m_deleteWindows.clear();
+  display.wm.previousCloses = display.wm.dirty = display.wm.prematureHome = 0;
+  display.wm.lastSender = -1;
+  display.wm.m_switchingProfile = false;
+  display.wm.modal = display.wm.modalHandled = false;
+  viewed.clear();
   profile = 0;
   display.skin.reset();
   disk.clear();
@@ -755,6 +1143,7 @@ void start(const string& id = "skin.estuary", const Style& saved = first)
   history.clear();
   announcements.clear();
   queue.clear();
+  firstWindow = WINDOW_HOME;
   active = WINDOW_HOME;
   display.wm.removed = false;
   removeOptions = refuseOptions = false;
@@ -830,7 +1219,7 @@ void options(Layout next)
 {
   active = WINDOW_OPTIONS;
   layout = next;
-  display.wm.window.Build(WINDOW_OPTIONS, true);
+  display.wm.surface.Build(WINDOW_OPTIONS, true);
 }
 
 void dispatchOne()
@@ -1066,6 +1455,939 @@ void checkPendingDocuments()
   check("a stale confirmation cannot pass its document into a profile without a usable skin",
         display.skin && !display.skin->TakePreparedHome("skin.preview/Home.xml") &&
         !starts && queue.empty());
+}
+
+#include "skin_profile.inc"
+
+void checkProfileSession()
+{
+  start("skin.previous");
+  disk[key(1, "skin.previous")] = "beta";
+  const auto owner = settingsComponent.owner;
+  check("bad index cannot be treated as a new account", !owner->LoadProfile(4) && !profile &&
+        !loaded && !databaseOpened && !started && !ready && queue.empty());
+
+  start("skin.previous");
+  settingsOk = false;
+  check("a path switch without settings is not a completed login",
+        !settingsComponent.owner->LoadProfile(1) && profile == 1 && mapped == 1 &&
+        !loaded && !databaseOpened && !started && !ready && queue.empty());
+
+  start("skin.previous");
+  databaseOk = false;
+  check("a path switch without databases is not a completed login",
+        !settingsComponent.owner->LoadProfile(1) && profile == 1 && loaded == 1 &&
+        !databaseOpened && !started && !ready && queue.empty());
+
+  start("skin.previous");
+  languageOk = false;
+  settingsComponent.owner->LoadProfile(1);
+  check("a missing language does not publish a ready account",
+        profile == 1 && loaded == 1 && databaseOpened == 1 && !started && !ready && queue.empty());
+
+  start("skin.previous");
+  unavailable.insert("skin.previous");
+  broken.insert("skin.estuary/Home.xml");
+  disk[key(1, "skin.previous")] = "beta";
+  const auto old = display.skin;
+  check("this profile has loaded before the queued appearance change",
+        settingsComponent.owner->LoadProfile(1) && profile == 1 && mapped == 1 &&
+        loaded == 1 && databaseOpened == 1 && started == 1 && queue.size() == 1);
+  check("a new account never opens Home with the other user's preferences",
+        viewed.empty() && !ready);
+  drain();
+  check("neither old preferences nor a rejected appearance become active",
+        display.skin && display.skin->localPreferences.empty() &&
+        selected() == "skin.estuary" && profile == 1 && !starts && errors == 1);
+  check("the new account can choose a working appearance",
+        active == WINDOW_SETTINGS_INTERFACE && display.wm.opened && ready == 1 && queue.empty());
+  old->localPreferences = "after switch";
+  old->timer.TriggerSave();
+  old->timer.OnTimeout();
+  check("updates after failure cannot write into either user's file",
+        disk[key(0, "skin.previous")] == "alpha" && disk[key(1, "skin.previous")] == "beta");
+  answer.confirmed = true;
+  choose("skin.repaired");
+  drain();
+  check("an explicit replacement still requires confirmation and preserves both files",
+        shows("skin.repaired") && prompts == 1 && starts == 1 &&
+        disk[key(0, "skin.previous")] == "alpha" && disk[key(1, "skin.previous")] == "beta");
+
+  start("skin.previous");
+  unavailable.insert("skin.previous");
+  broken.insert("skin.estuary/Home.xml");
+  allowSettings = false;
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("a refused settings window returns to the login screen",
+        active == WINDOW_LOGIN_SCREEN && display.wm.opened && !starts && !prompts && ready == 1);
+
+  start("skin.previous");
+  unavailable.insert("skin.previous");
+  broken.insert("skin.estuary/Home.xml");
+  openSettings = false;
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("a window id without an open settings window cannot trap the user",
+        active == WINDOW_LOGIN_SCREEN && display.wm.opened && !starts && !prompts && ready == 1);
+
+  start("skin.previous");
+  disk[key(1, "skin.estuary")] = "beta";
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("a normal login opens Home only for its own account",
+        !display.wm.prematureHome &&
+        viewed == vector<string>{"beta"} && ready == 1 && !prompts && !starts &&
+        shows("skin.estuary") && profile == 1 && !errors && queue.empty());
+
+  start("skin.previous");
+  broken.insert("skin.estuary/Home.xml");
+  disk[key(1, "skin.previous")] = "beta";
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("the usable fallback opens Home with its own profile values",
+        !display.wm.prematureHome &&
+        viewed == vector<string>{"beta"} && ready == 1 && !prompts && !starts &&
+        shows("skin.previous") && profile == 1 && errors == 1 && queue.empty());
+
+  start("skin.previous");
+  targetSkin = "skin.missing";
+  unavailable.insert("skin.missing");
+  disk[key(1, "skin.estuary")] = "beta";
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("a queued return to the default still opens the correct first window exactly once",
+        !display.wm.prematureHome &&
+        viewed == vector<string>{"beta"} && ready == 1 && !prompts && !starts &&
+        shows("skin.estuary") && profile == 1 && errors == 1 && queue.empty());
+}
+
+void checkProfileEdgeCases()
+{
+  start("skin.previous");
+  targetSkin = "skin.estuary";
+  disk[key(1, targetSkin)] = "new";
+  duringServices = [] { drain(); };
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("an early reload during service startup cannot strand the user on the splash",
+        !display.wm.prematureHome &&
+        ready == 1 && active == WINDOW_HOME && viewed == vector<string>{"new"});
+
+  start("skin.previous");
+  targetSkin = "skin.estuary";
+  disk[key(1, targetSkin)] = "new";
+  display.wm.m_windowHistory = {WINDOW_OPTIONS, WINDOW_HOME};
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("Back cannot return to the old profile's window history",
+        count(display.wm.m_windowHistory.begin(), display.wm.m_windowHistory.end(),
+              WINDOW_OPTIONS) == 0);
+  check("a splash without the normal active bit cannot open Home twice",
+        !display.wm.prematureHome &&
+        viewed == vector<string>{"new"} && ready == 1 && active == WINDOW_HOME);
+
+  start("skin.previous");
+  unavailable.insert("skin.previous");
+  broken.insert("skin.estuary/Home.xml");
+  focusSettings = false;
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("a visible interface window without a working control falls back to login",
+        active == WINDOW_LOGIN_SCREEN && display.wm.opened && ready == 1);
+
+  start("skin.previous");
+  disk[key(1, "skin.estuary")] = "new";
+  auto account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  viewed.clear();
+  ready = 0;
+  account->LoadMasterProfileForLogin();
+  display.wm.ActivateWindow(WINDOW_LOGIN_SCREEN);
+  drain();
+  check("the temporary master never opens Home or settings",
+        active == WINDOW_LOGIN_SCREEN && display.wm.opened && viewed.empty() &&
+        !profile && ready == 1 && started == 1 && queue.empty());
+
+  start("skin.previous");
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  viewed.clear();
+  ready = 0;
+  unavailable.insert("skin.estuary");
+  account->LoadMasterProfileForLogin();
+  display.wm.ActivateWindow(WINDOW_LOGIN_SCREEN);
+  drain();
+  check("even a failed temporary master load can only open the login window",
+        active == WINDOW_LOGIN_SCREEN && display.wm.opened && viewed.empty() &&
+        !profile && ready == 1 && started == 1 && queue.empty());
+
+  start("skin.previous");
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  disk[key(0, "skin.estuary")] = "master";
+  account->LoadProfile(0);
+  drain();
+  check("a second switch cannot announce the old profile or show its data",
+        !profile && ready == 1 && !viewed.empty() &&
+        all_of(viewed.begin(), viewed.end(), [](const auto& item) { return item == "master"; }));
+}
+
+void checkProfileHandoff()
+{
+  auto& windows = display.wm;
+  const auto startup = [&]
+  {
+    start("skin.previous");
+    windows.CreateWindows();
+    windows.ActivateWindow(WINDOW_HOME);
+    handleReady(*app, {GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UI_READY});
+  };
+  startup();
+  check("startup really unregisters the splash before a profile switch",
+        !windows.GetWindow(WINDOW_SPLASH) && windows.m_deleteWindows.size() == 1);
+  // FrameMove drains pending deletions before the next interaction.
+  windows.m_deleteWindows.clear();
+  windows.ActivateWindow(WINDOW_OPTIONS);
+  const auto oldDialog = make_shared<CGUIWindow>();
+  oldDialog->opened = true;
+  windows.m_activeDialogs.push_back(oldDialog);
+  disk[key(1, "skin.estuary")] = "beta";
+  bool covered{};
+  duringServices = [&]
+  {
+    covered = windows.IsSwitchingProfile() && windows.GetWindow(WINDOW_SPLASH) &&
+              active == WINDOW_SPLASH && !oldDialog->opened;
+  };
+  settingsComponent.owner->LoadProfile(1);
+  check("the old view and dialogs are gone before services call back",
+        covered && windows.dirty == 1 && windows.m_windowHistory == deque<int>{WINDOW_SPLASH});
+  handleReady(*app, {GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UI_READY});
+  check("a late notification cannot retire the switch in progress",
+        windows.GetWindow(WINDOW_SPLASH) && windows.m_deleteWindows.empty());
+  windows.PreviousWindow();
+  check("direct Back cannot close the wait window or show another account",
+        !windows.previousCloses && viewed.empty() && active == WINDOW_SPLASH);
+  check("window actions and global shortcuts cannot fall through during login",
+        windows.OnAction({ACTION_NAV_BACK}) && app->OnAction({ACTION_BUILT_IN_FUNCTION}));
+  windows.modal = true;
+  windows.modalHandled = true;
+  check("a modal dialog can still handle input during startup", windows.OnAction({ACTION_NAV_BACK}));
+  windows.modalHandled = false;
+  check("a declined modal action cannot escape to a shortcut",
+        app->OnAction({ACTION_BUILT_IN_FUNCTION}));
+  windows.modal = false;
+  windows.ActivateWindow(WINDOW_HOME, {}, false, true);
+  windows.ChangeActiveWindow(WINDOW_OPTIONS);
+  check("direct activation cannot replace the wait window even when forced",
+        viewed.empty() && active == WINDOW_SPLASH && windows.GetWindow(active));
+  windows.prematureHome = 0;
+  drain();
+  check("the skin loader leaves the first window entirely to the profile",
+        !windows.prematureHome && active == WINDOW_HOME && ready == 1 &&
+        windows.lastSender == WINDOW_SETTINGS_PROFILES);
+  handleReady(*app, {GUI_MSG_NOTIFY_ALL, windows.lastSender, 0, GUI_MSG_UI_READY});
+  check("readiness removes the temporary splash without reloading the profile twice",
+        !windows.IsSwitchingProfile() && !windows.GetWindow(WINDOW_SPLASH) &&
+        windows.m_deleteWindows.size() == 1 && history.size() == 2 &&
+        viewed == vector<string>{"beta"} && !windows.OnAction({ACTION_NAV_BACK}) &&
+        !app->OnAction({ACTION_BUILT_IN_FUNCTION}));
+  windows.ChangeActiveWindow(WINDOW_OPTIONS);
+  windows.m_windowHistory = {WINDOW_OPTIONS};
+  windows.PreviousWindow();
+  check("ordinary Back with no previous window can still open Home",
+        active == WINDOW_HOME && windows.previousCloses == 1);
+
+  startup();
+  disk[key(1, "skin.previous")] = "saved";
+  const auto old = display.skin;
+  choose("skin.preview");
+  nested = true;
+  dispatchOne();
+  languageOk = false;
+  const bool accepted = settingsComponent.owner->LoadProfile(1);
+  check("a failed language cancels login with the account picker usable",
+        !accepted && !windows.IsSwitchingProfile() && !windows.GetWindow(WINDOW_SPLASH) &&
+        active == WINDOW_LOGIN_SCREEN && windows.opened && !ready && !started &&
+        !settingsComponent.owner->m_pendingWindow && display.skin->localPreferences.empty());
+  nested = false;
+  app->handling->ProcessPendingSkinReload();
+  queue.push_back("ReloadSkin(confirm)");
+  drain();
+  windows.m_windowHistory = {active};
+  windows.PreviousWindow();
+  check("deferred actions cannot revive a failed language or the old Home",
+        history.size() == 1 && !prompts && viewed.empty() && !ready &&
+        active == WINDOW_LOGIN_SCREEN && windows.opened && !windows.previousCloses);
+  old->localPreferences = "late";
+  old->timer.TriggerSave();
+  old->timer.OnTimeout();
+  check("a timer after the language failure cannot save either profile",
+        disk[key(0, "skin.previous")] == "alpha" && disk[key(1, "skin.previous")] == "saved");
+  languageOk = true;
+  disk[key(1, "skin.estuary")] = "beta";
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("a retry can open the selected account with only its own preferences",
+        shows("skin.estuary") && viewed == vector<string>{"beta"} &&
+        active == WINDOW_HOME && !windows.IsSwitchingProfile() && ready == 1 && !prompts);
+  answer.confirmed = true;
+  choose("skin.repaired");
+  drain();
+  check("the next choice still asks before it becomes permanent",
+        prompts == 1 && shows("skin.repaired") && starts == 1);
+
+  startup();
+  settingsOk = false;
+  check("failure before settings load also releases the wait window",
+        !settingsComponent.owner->LoadProfile(1) && !windows.IsSwitchingProfile() &&
+        active == WINDOW_LOGIN_SCREEN && !windows.GetWindow(WINDOW_SPLASH) &&
+        display.skin->localPreferences.empty() && !ready);
+  startup();
+  databaseOk = false;
+  check("failure during database startup also releases the wait window",
+        !settingsComponent.owner->LoadProfile(1) && !windows.IsSwitchingProfile() &&
+        active == WINDOW_LOGIN_SCREEN && !windows.GetWindow(WINDOW_SPLASH) &&
+        display.skin->localPreferences.empty() && !ready);
+  startup();
+  unavailable.insert("skin.previous");
+  broken.insert("skin.estuary/Home.xml");
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  handleReady(*app, {GUI_MSG_NOTIFY_ALL, windows.lastSender, 0, GUI_MSG_UI_READY});
+  check("a failed default does not trigger another failure after readiness",
+        errors == 1 && !windows.IsSwitchingProfile() && active == WINDOW_SETTINGS_INTERFACE &&
+        windows.opened && !windows.GetWindow(WINDOW_SPLASH) && queue.empty() && !prompts);
+}
+
+void checkProfileTarget()
+{
+  start("skin.previous");
+  auto& windows = display.wm;
+  const auto send = [&](int destination)
+  {
+    ThreadMessage message{TMSG_GUI_ACTION, destination, new CAction{ACTION_NAV_BACK}};
+    windows.DispatchAction(&message);
+  };
+  settingsComponent.owner->LoadProfile(1);
+  auto& target = windows.surface;
+  target.actions = 0;
+  target.modalTarget = target.running = false;
+  send(WINDOW_HOME);
+  check("a targeted action cannot reach the previous profile's Home", !target.actions);
+  target.modalTarget = true;
+  send(WINDOW_OPTIONS);
+  check("a retired dialog cannot receive a targeted action", !target.actions);
+  target.running = true;
+  target.modalTarget = false;
+  target.actions = 0;
+  send(WINDOW_OPTIONS);
+  check("a running overlay cannot intercept a targeted action during the switch", !target.actions);
+  target.modalTarget = true;
+  target.actions = 0;
+  send(WINDOW_OPTIONS);
+  check("a running modal can still receive a targeted action", target.actions == 1);
+  target.modalTarget = target.running = false;
+  drain();
+  target.actions = 0;
+  send(WINDOW_HOME);
+  check("targeted actions return with the new profile", active == WINDOW_HOME && target.actions == 1);
+}
+
+void checkProfileTiming()
+{
+  start("skin.previous");
+  auto& windows = display.wm;
+  windows.CreateWindows();
+  app->init = true;
+  disk[key(1, "skin.estuary")] = "beta";
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("a reload before startup readiness cannot release the old account",
+        active == WINDOW_SPLASH && viewed.empty() && !ready && windows.IsSwitchingProfile());
+  handleReady(*app, {GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UI_READY});
+  app->handling->ProcessPendingSkinReload();
+  check("the profile still opens after startup readiness",
+        active == WINDOW_HOME && viewed == vector<string>{"beta"} && ready == 1 &&
+        !windows.IsSwitchingProfile());
+
+  start("skin.previous");
+  answer.confirmed = true;
+  languageOk = false;
+  bool failed{};
+  duringDialog = [&] { failed = !settingsComponent.owner->LoadProfile(0); };
+  choose("skin.preview");
+  drain();
+  check("a reply to the old preview cannot dismiss login after the same account fails",
+        failed && !starts && active == WINDOW_LOGIN_SCREEN && !ready && !windows.IsSwitchingProfile());
+}
+
+void checkProfileStartWindow()
+{
+  start("skin.previous");
+  auto& windows = display.wm;
+  windows.CreateWindows();
+  firstWindow = WINDOW_OPTIONS;
+  refuseOptions = true;
+  disk[key(1, "skin.estuary")] = "beta";
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("a refused start window leaves Home for the signed-in account",
+        active == WINDOW_HOME && viewed == vector<string>{"beta"} && ready == 1);
+  start("skin.previous");
+  firstWindow = WINDOW_OPTIONS;
+  settingsComponent.owner->LoadProfile(1);
+  drain();
+  check("an available start window is respected without going through Home",
+        active == WINDOW_OPTIONS && viewed.empty() && ready == 1);
+}
+
+// A video view stops its loader when it closes. Probe the same recursive
+// lock from the reader thread before opening a database. The negative
+// control reports contention instead of joining a deadlocked thread.
+void checkProfileCycle()
+{
+  auto& windows = display.wm;
+  auto wire = [&](const shared_ptr<CProfileManager>& owner, string& folder)
+  {
+    windows.ChangeActiveWindow(WINDOW_OPTIONS);
+    duringClose = [owner, &folder]
+    {
+      latch armed{1}, read{1};
+      thread loader([&]
+      {
+        armed.count_down();
+        read.wait();
+        unique_lock lock(owner->m_critical, try_to_lock);
+        if (lock.owns_lock())
+          folder = owner->GetDatabaseFolder();
+      });
+      armed.wait();
+      read.count_down();
+      loader.join();
+    };
+  };
+  start();
+  auto account = settingsComponent.owner;
+  string folder;
+  wire(account, folder);
+  const bool changed = account->LoadProfile(1);
+  drain();
+  check("the closing video loader can open the source profile database",
+        changed && folder == "0/Database" && profile == 1 && ready == 1);
+
+  folder.clear();
+  wire(account, folder);
+  account->LoadMasterProfileForLogin();
+  drain();
+  check("login releases recursive profile locks for the closing loader",
+        folder == "1/Database" && !profile && active == WINDOW_LOGIN_SCREEN && ready == 2);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  folder.clear();
+  wire(account, folder);
+  deleteFiles = true;
+  const bool removed = account->DeleteProfile(1);
+  drain();
+  check("removing the active account closes the loader before erasing its identity",
+        removed && folder == "1/Database" && !profile && account->m_profiles.size() == 1 &&
+        deletedPaths == vector<string>{"0/1/"} && settingsWrites == 1);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  folder.clear();
+  wire(account, folder);
+  {
+    unique_lock outer(account->m_critical);
+    unique_lock inner(account->m_critical);
+    account->LoadProfile(0);
+    check("a caller's two outer locks are restored after the window closes",
+          account->m_critical.IsLocked() && folder == "1/Database");
+  }
+  check("the loader can still read after every outer lock leaves", !account->m_critical.IsLocked());
+  drain();
+
+  folder.clear();
+  wire(account, folder);
+  duringCleanup = exchange(duringClose, {});
+  account->LoadProfile(1);
+  drain();
+  check("database cleanup can finish its last read before remapping",
+        folder == "0/Database" && profile == 1);
+
+  start();
+  account = settingsComponent.owner;
+  account->m_profiles.push_back({33, "2"});
+  bool accepted = true;
+  duringClose = [&] { accepted = account->LoadProfile(2); };
+  account->LoadProfile(1);
+  drain();
+  check("a nested login while the old view closes cannot load another account",
+        !accepted && profile == 1 && mapped == 1 && loaded == 1 && started == 1 && ready == 1);
+
+  start();
+  account = settingsComponent.owner;
+  duringClose = [&] { account->m_profiles[1].id = 33; };
+  const bool replaced = account->LoadProfile(1);
+  drain();
+  check("a replacement at the same index is not the authorized account",
+        !replaced && !profile && !loaded && !mapped && !started && !ready &&
+        active == WINDOW_LOGIN_SCREEN && !windows.IsSwitchingProfile());
+
+  start();
+  account = settingsComponent.owner;
+  duringClose = [&] { account->m_profiles[1].folder = "2"; };
+  const bool redirected = account->LoadProfile(1);
+  drain();
+  check("a changed destination directory cancels the authorized switch",
+        !redirected && !profile && !mapped && !loaded && active == WINDOW_LOGIN_SCREEN);
+
+  start();
+  account = settingsComponent.owner;
+  duringClose = [&] { account->m_profiles[1].pin = "new"; };
+  const bool relocked = account->LoadProfile(1);
+  drain();
+  check("a lock change while closing requires identification again",
+        !relocked && !profile && !mapped && !loaded && active == WINDOW_LOGIN_SCREEN);
+
+  start();
+  account = settingsComponent.owner;
+  const auto old = display.skin;
+  old->localPreferences = "saving";
+  disk[key(1, "skin.estuary")] = "second";
+  duringClose = [&] { old->timer.TriggerSave(); old->timer.OnTimeout(); };
+  account->LoadProfile(1);
+  drain();
+  old->localPreferences = "late";
+  old->timer.OnTimeout();
+  check("the source timer cannot write to the newly activated account",
+        disk[key(1, "skin.estuary")] == "second" && profile == 1 &&
+        display.skin->localPreferences == "second");
+}
+
+void checkProfileRetry()
+{
+  for (bool settingsFailure : {true, false})
+  {
+    start();
+    auto account = settingsComponent.owner;
+    account->LoadProfile(1);
+    drain();
+    settingsOk = !settingsFailure;
+    databaseOk = settingsFailure;
+    const bool failed = !account->LoadProfile(0);
+    drain();
+    const bool retry = account->LoadProfile(0);
+    drain();
+    check(settingsFailure ? "the master retry must still open settings"
+                          : "the master retry must still open databases",
+          failed && !retry && active == WINDOW_LOGIN_SCREEN && started == 1 && ready == 1);
+    settingsOk = databaseOk = true;
+    const auto oldLoaded = loaded;
+    const auto oldOpened = databaseOpened;
+    const bool valid = account->LoadProfile(0);
+    drain();
+    check(settingsFailure ? "repaired master settings are read before activation"
+                          : "a repaired master database opens before activation",
+          valid && loaded == oldLoaded + 1 && databaseOpened == oldOpened + 1 && !profile &&
+          started == 2 && ready == 2 && active == WINDOW_HOME);
+  }
+
+  start();
+  auto account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  settingsOk = false;
+  account->LoadMasterProfileForLogin();
+  drain();
+  settingsOk = true;
+  account->LoadMasterProfileForLogin();
+  drain();
+  check("temporary master login retries its failed settings but cannot open Home",
+        !profile && loaded == 2 && databaseOpened == 2 && ready == 2 &&
+        active == WINDOW_LOGIN_SCREEN && started == 1 && account->m_lastUsedProfile == 1);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  deleteFiles = true;
+  databaseOk = false;
+  const bool removed = account->DeleteProfile(1);
+  drain();
+  check("a failed master switch cannot remove a profile or save its incomplete settings",
+        !removed && deletedPaths.empty() && !settingsWrites && account->m_profiles.size() == 2 &&
+        active == WINDOW_LOGIN_SCREEN && !account->m_pendingWindow);
+
+  start();
+  account = settingsComponent.owner;
+  check("an active master profile keeps its fast path", account->LoadProfile(0) &&
+        !mapped && !loaded && !databaseOpened);
+  drain();
+  languageOk = false;
+  const bool failedLanguage = !account->LoadProfile(0);
+  drain();
+  languageOk = true;
+  const bool repaired = account->LoadProfile(0);
+  drain();
+  check("a language retry keeps already initialized databases and can complete",
+        failedLanguage && repaired && !loaded && !databaseOpened && active == WINDOW_HOME &&
+        started == 2 && ready == 2);
+}
+
+void checkProfileMessages()
+{
+  auto& windows = display.wm;
+  start();
+  auto account = settingsComponent.owner;
+  account->m_profiles.push_back({33, "2"});
+  duringClose = [&]
+  {
+    deliverProfile(2);
+    account->LoadMasterProfileForLogin();
+  };
+  deliverProfile(1);
+  drain();
+  check("a nested load message cannot stop services or select a different account",
+        started == 1 && loaded == 1 && serviceStops == 1 && profile == 1 && ready == 1);
+
+  start();
+  account = settingsComponent.owner;
+  duringClose = [&]
+  {
+    queue.push_back("ReloadSkin(confirm)");
+    drain();
+  };
+  account->LoadProfile(1);
+  drain();
+  check("a reload during window closure cannot confirm the old account",
+        history.size() == 2 && !prompts && !starts && ready == 1 && viewed.size() == 1);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  bool waited{};
+  duringClose = [&]
+  {
+    account->FinishProfileWindow(true);
+    waited = !ready && windows.IsSwitchingProfile();
+  };
+  account->LoadProfile(0);
+  drain();
+  check("a retired pending window cannot open the previous account during closure",
+        waited && ready == 1 && !profile && active == WINDOW_HOME);
+
+  start();
+  account = settingsComponent.owner;
+  duringServices = [&] { deliverProfile(0); };
+  account->LoadProfile(1);
+  drain();
+  check("a nested login cannot interrupt service startup",
+        started == 1 && loaded == 1 && serviceStops == 1 && profile == 1 && ready == 1);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  account->m_profiles[1].pin = "changed";
+  drain();
+  check("a changed PIN before the deferred window opens returns to login",
+        active == WINDOW_LOGIN_SCREEN && viewed.empty() && !ready &&
+        !account->m_pendingWindow && !windows.IsSwitchingProfile());
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  ready = 0;
+  duringClose = [&] { account->m_profiles[1].folder = "3"; };
+  const bool canceled = !account->LoadProfile(0);
+  drain();
+  check("a changed source is not a valid profile to leave",
+        canceled && active == WINDOW_LOGIN_SCREEN && !ready && profile == 1);
+
+  start();
+  account = settingsComponent.owner;
+  duringCleanup = [&] { account->m_profiles[1].id = 39; };
+  const bool invalid = !account->LoadProfile(1);
+  drain();
+  check("a changed target during cleanup cannot inherit the login",
+        invalid && !mapped && !ready && !started && active == WINDOW_LOGIN_SCREEN);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  deleteFiles = true;
+  duringDelete = [&] { account->m_profiles[1].id = 35; };
+  const bool removed = account->DeleteProfile(1);
+  drain();
+  check("the deletion prompt cannot authorize the replacement of a profile",
+        !removed && deletedPaths.empty() && account->m_profiles.size() == 2 && profile == 1);
+
+  start();
+  account = settingsComponent.owner;
+  account->m_profiles[0].pin = "protected";
+  account->LoadProfile(1);
+  drain();
+  viewed.clear();
+  const bool switched = account->DeleteProfile(1);
+  drain();
+  check("removing a profile cannot open a locked master account",
+        switched && !profile && active == WINDOW_LOGIN_SCREEN && viewed.empty() &&
+        !settingsWrites && deletedPaths.empty() && !g_passwordManager.bMasterUser);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  account->LoadProfile(0);
+  account->LoadMasterProfileForLogin();
+  drain();
+  check("logging out during a queued master switch cannot open Home",
+        !profile && active == WINDOW_LOGIN_SCREEN && ready == 2 && !windows.IsSwitchingProfile());
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  handleReady(*app, {GUI_MSG_NOTIFY_ALL, WINDOW_SETTINGS_PROFILES, 0, GUI_MSG_UI_READY});
+  check("a retired user interface message cannot enable add-ons while switching",
+        windows.IsSwitchingProfile() && !configured);
+  drain();
+  handleReady(*app, {GUI_MSG_NOTIFY_ALL, WINDOW_SETTINGS_PROFILES, 0, GUI_MSG_UI_READY});
+  check("the current readiness message still enables add-ons once", configured == 1);
+
+  start();
+  settingsOk = false;
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  handleReady(*app, {GUI_MSG_NOTIFY_ALL, WINDOW_SETTINGS_PROFILES, 0, GUI_MSG_UI_READY});
+  check("a stale readiness message cannot configure a failed account",
+        active == WINDOW_LOGIN_SCREEN && !configured && !ready &&
+        !g_passwordManager.bMasterUser);
+}
+
+void checkProfileStorage()
+{
+  auto& windows = display.wm;
+  start();
+  auto account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  deleteFiles = true;
+  settingsOk = false;
+  readyWrites = 0;
+  const bool removed = account->DeleteProfile(1);
+  drain();
+  check("a failed settings load cannot save or erase the account being removed",
+        !removed && account->m_profiles.size() == 2 && !settingsWrites && deletedPaths.empty() &&
+        active == WINDOW_LOGIN_SCREEN && !readyWrites);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  deleteFiles = true;
+  languageOk = false;
+  const bool lostLanguage = account->DeleteProfile(1);
+  drain();
+  check("a language failure cannot commit an active profile deletion",
+        !lostLanguage && account->m_profiles.size() == 2 && !settingsWrites && deletedPaths.empty() &&
+        active == WINDOW_LOGIN_SCREEN);
+  languageOk = true;
+  const auto initialized = databaseOpened;
+  account->LoadMasterProfileForLogin();
+  drain();
+  check("temporary login after a language failure reuses the initialized database",
+        databaseOpened == initialized && ready == 2 && active == WINDOW_LOGIN_SCREEN);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  deleteFiles = true;
+  settingsWriteOk = false;
+  const bool saved = account->DeleteProfile(1);
+  drain();
+  check("failed settings persistence leaves both profiles and their files",
+        !saved && account->m_profiles.size() == 2 && settingsWrites == 1 && deletedPaths.empty());
+
+  start();
+  account = settingsComponent.owner;
+  deleteFiles = true;
+  profileWriteOk = false;
+  account->m_autoLoginProfile = 1;
+  account->m_lastUsedProfile = 1;
+  const bool persisted = account->DeleteProfile(1);
+  check("a failed profile list write cannot delete files or change account indexes",
+        !persisted && account->m_profiles.size() == 2 && deletedPaths.empty() &&
+        account->m_autoLoginProfile == 1 && account->m_lastUsedProfile == 1);
+
+  start();
+  account = settingsComponent.owner;
+  account->m_profiles.push_back({33, "2"});
+  account->LoadProfile(2);
+  drain();
+  account->m_lastUsedProfile = 2;
+  account->m_autoLoginProfile = 2;
+  const bool shifted = account->DeleteProfile(1);
+  check("deleting a preceding profile preserves the current account and its directory",
+        shifted && account->m_currentProfile == 1 && account->m_autoLoginProfile == 1 &&
+        account->m_lastUsedProfile == 1 && profile == 2 && deletedPaths.empty());
+
+  start();
+  account = settingsComponent.owner;
+  deleteFiles = true;
+  const bool master = account->DeleteProfile(0);
+  check("the master itself cannot be removed", !master && deletedPaths.empty() &&
+        account->m_profiles.size() == 2);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  readyWrites = 0;
+  databaseOk = false;
+  account->LoadMasterProfileForLogin();
+  drain();
+  queue.push_back("ReloadSkin(confirm)");
+  drain();
+  check("a failed temporary database load cannot save the mapping or accept a stale reload",
+        active == WINDOW_LOGIN_SCREEN && !readyWrites && !prompts && !windows.IsSwitchingProfile());
+  databaseOk = true;
+  account->LoadMasterProfileForLogin();
+  drain();
+  check("a database retry restores only temporary login and keeps the last user",
+        !profile && active == WINDOW_LOGIN_SCREEN && started == 1 &&
+        account->m_lastUsedProfile == 1 && ready == 2);
+}
+
+void checkRetiredTimer()
+{
+  start();
+  auto account = settingsComponent.owner;
+  disk[key(1, "skin.estuary")] = "retiring";
+  account->LoadProfile(1);
+  drain();
+  const auto old = display.skin;
+  old->timer.TriggerSave();
+  const bool pending = old->timer.m_timer.running;
+  deleteFiles = true;
+  const bool removed = account->DeleteProfile(1);
+  drain();
+  old->timer.TriggerSave();
+  old->timer.OnTimeout();
+  check("a retired 500 ms save cannot recreate the removed account's directory",
+        pending && removed && !old->timer.m_timer.running && !disk.contains(key(1, "skin.estuary")) &&
+        disk[key(0, "skin.estuary")] == "alpha" && deletedPaths == vector<string>{"0/1/"});
+}
+
+
+void checkLateMessages()
+{
+  start();
+  auto account = settingsComponent.owner;
+  duringReinit = [&] { account->m_profiles[1].pin = "changed"; };
+  const bool reinit = account->LoadProfile(1);
+  drain();
+  check("a new PIN during add-on discovery prevents service startup",
+        !reinit && !ready && !started && !account->m_pendingWindow &&
+        active == WINDOW_LOGIN_SCREEN && app->handling->ProfileLoadFailed());
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  deleteFiles = true;
+  duringServices = [&] { account->m_profiles[0].pin = "changed"; };
+  const bool removed = account->DeleteProfile(1);
+  drain();
+  check("a master lock change during startup cancels removal before saving settings",
+        !removed && account->m_profiles.size() == 2 && !settingsWrites && deletedPaths.empty() &&
+        active == WINDOW_LOGIN_SCREEN && app->handling->ProfileLoadFailed());
+
+  start();
+  account = settingsComponent.owner;
+  duringClose = [&] { account->m_profiles[0].id = 43; };
+  const bool interrupted = !account->LoadProfile(0);
+  drain();
+  const bool valid = account->LoadProfile(0);
+  drain();
+  check("a replaced master cannot reuse its predecessor's database",
+        interrupted && valid && loaded == 1 && databaseOpened == 1 && active == WINDOW_HOME &&
+        !app->handling->ProfileLoadFailed());
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  account->LoadProfile(0);
+  account->m_profiles[0].id = 44;
+  drain();
+  const bool first = active == WINDOW_LOGIN_SCREEN && app->handling->ProfileLoadFailed();
+  const auto opens = databaseOpened;
+  account->LoadProfile(0);
+  drain();
+  check("deferred replacement of the master cannot reuse the old database",
+        first && databaseOpened == opens + 1 && active == WINDOW_HOME &&
+        !app->handling->ProfileLoadFailed());
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  duringActivation = [&] { deliverProfile(0); };
+  drain();
+  check("a profile message during deferred activation cannot change the account",
+        profile == 1 && loaded == 1 && started == 1 && ready == 1 && active == WINDOW_HOME);
+
+  start();
+  account = settingsComponent.owner;
+  bool declined{};
+  duringClose = [&]
+  {
+    declined = !account->DeleteProfile(1);
+    account->LogOff();
+  };
+  account->LoadProfile(1);
+  drain();
+  check("neither sign-out nor deletion can interrupt the closing view",
+        declined && profile == 1 && started == 1 && ready == 1 &&
+        account->m_profiles.size() == 2 && active == WINDOW_HOME && !playerStops);
+  account->LogOff();
+  drain();
+  check("sign-out works after the switch and keeps the next login temporary",
+        !profile && ready == 2 && started == 1 && playerStops == 1 &&
+        account->m_lastUsedProfile == 1 && active == WINDOW_LOGIN_SCREEN);
+
+  start();
+  account = settingsComponent.owner;
+  account->LoadProfile(1);
+  drain();
+  const auto retiring = display.skin;
+  retiring->timer.TriggerSave();
+  bool available{};
+  duringTimerStop = [&]
+  {
+    thread callback([&]
+    {
+      unique_lock profileLock(account->m_critical, try_to_lock);
+      unique_lock handlerLock(retiring->timer.m_critical, try_to_lock);
+      unique_lock settingsLock(retiring->m_settingsCritical, try_to_lock);
+      available = profileLock && handlerLock && settingsLock && deletedPaths.empty();
+    });
+    callback.join();
+  };
+  deleteFiles = true;
+  const bool saved = account->DeleteProfile(1);
+  drain();
+  check("stopping an old timer waits outside all three locks before removing its files",
+        saved && available && deletedPaths == vector<string>{"0/1/"});
 }
 
 int main()
@@ -1392,44 +2714,44 @@ int main()
   options(Layout::SHARED);
   ReloadSkin({});
   check("the same available control still gets the focus",
-        active == WINDOW_OPTIONS && display.wm.opened && display.wm.window.GetFocusedControlID() == 200);
+        active == WINDOW_OPTIONS && display.wm.opened && display.wm.surface.GetFocusedControlID() == 200);
   start();
   options(Layout::SHARED);
   saveControl = false;
   ReloadSkin({});
   check("an unconditional default still wins",
-        active == WINDOW_OPTIONS && display.wm.opened && display.wm.window.GetFocusedControlID() == 100);
+        active == WINDOW_OPTIONS && display.wm.opened && display.wm.surface.GetFocusedControlID() == 100);
 
   start();
   options(Layout::ABSENT);
   ReloadSkin({});
   check("a missing control never strips focus from the destination default",
-        active == WINDOW_OPTIONS && display.wm.opened && display.wm.window.GetFocusedControlID() == 100);
+        active == WINDOW_OPTIONS && display.wm.opened && display.wm.surface.GetFocusedControlID() == 100);
   start();
   options(Layout::HIDDEN);
   ReloadSkin({});
   check("a disabled control never strips focus from the destination default",
-        active == WINDOW_OPTIONS && display.wm.opened && display.wm.window.GetFocusedControlID() == 100);
+        active == WINDOW_OPTIONS && display.wm.opened && display.wm.surface.GetFocusedControlID() == 100);
   start();
   options(Layout::ABSENT);
   choose("skin.preview");
   drain();
   check("cancelling an appearance with different controls keeps a usable focus",
         shows("skin.estuary") && prompts == 1 && active == WINDOW_OPTIONS && display.wm.opened &&
-        display.wm.window.GetFocusedControlID() == 100);
+        display.wm.surface.GetFocusedControlID() == 100);
 
   start();
   options(Layout::SHARED);
   removeOptions = true;
   ReloadSkin({});
   check("a vanished custom window opens Home even when history still names Home",
-        display.wm.opened && active == WINDOW_HOME && display.wm.window.GetFocusedControlID() == 100);
+        display.wm.opened && active == WINDOW_HOME && display.wm.surface.GetFocusedControlID() == 100);
   start();
   options(Layout::SHARED);
   refuseOptions = true;
   ReloadSkin({});
   check("an unavailable destination opens Home with its own focus",
-        display.wm.opened && active == WINDOW_HOME && display.wm.window.GetFocusedControlID() == 100);
+        display.wm.opened && active == WINDOW_HOME && display.wm.surface.GetFocusedControlID() == 100);
 
   start("skin.previous");
   choose("skin.preview");
@@ -1476,9 +2798,21 @@ int main()
   drain();
   check("a distinct preview before return restores the last accepted appearance and focus",
         shows("skin.previous") && prompts == 2 && !starts && style() == first &&
-        display.wm.opened && display.wm.window.GetFocusedControlID() == 200);
+        display.wm.opened && display.wm.surface.GetFocusedControlID() == 200);
   checkHome();
   checkPendingDocuments();
+  checkProfileSession();
+  checkProfileEdgeCases();
+  checkProfileHandoff();
+  checkProfileTarget();
+  checkProfileTiming();
+  checkProfileStartWindow();
+  checkProfileCycle();
+  checkProfileRetry();
+  checkProfileMessages();
+  checkProfileStorage();
+  checkRetiredTimer();
+  checkLateMessages();
   cout << "SKIN CHOICE " << (failures ? "FAILED" : "PASSED") << " (" << failures << " failed)\n";
   return failures ? 1 : 0;
 }
