@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: smp79 <sergey79@gmail.com>
+Date: Sun, 15 Nov 2026 00:42:19 +0300
+Subject: [PATCH] Don't publish the deinterlace method from a released decoder
+
+(cherry picked from commit 7705e62d7cf9d1757297f2408e075b296ffa3793)
+---
+ .../VideoPlayer/DVDCodecs/Video/VAAPI.cpp     | 42 ++++++++++++++-----
+ .../cores/VideoPlayer/DVDCodecs/Video/VAAPI.h |  9 ++++
+ 2 files changed, 40 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index 1d2c4122f7978e51d51da39ea128d9a60662abc7..5f38baf39ed871584835dd23025de3efbeaaa6b8 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -86,6 +86,20 @@ constexpr auto SETTING_VIDEOPLAYER_USEVAAPIVP8 = "videoplayer.usevaapivp8";
+ constexpr auto SETTING_VIDEOPLAYER_USEVAAPIVP9 = "videoplayer.usevaapivp9";
+ constexpr auto SETTING_VIDEOPLAYER_PREFERVAAPIRENDER = "videoplayer.prefervaapirender";
+ 
++// a released decoder must not overwrite the label of the codec that replaced it
++static void SetDeintLabel(const CVaapiConfig& config, const std::string& label)
++{
++  if (!config.deintLabelGate)
++  {
++    config.processInfo->SetVideoDeintMethod(label);
++    return;
++  }
++
++  std::lock_guard lock(config.deintLabelGate->mutex);
++  if (config.deintLabelGate->open)
++    config.processInfo->SetVideoDeintMethod(label);
++}
++
+ void VAAPI::VaErrorCallback(void *user_context, const char *message)
+ {
+   std::string str{message};
+@@ -536,6 +550,7 @@ CDecoder::CDecoder(CProcessInfo& processInfo) :
+   m_vaapiConfig.context = 0;
+   m_vaapiConfig.configId = VA_INVALID_ID;
+   m_vaapiConfig.processInfo = &m_processInfo;
++  m_vaapiConfig.deintLabelGate = &m_deintLabelGate;
+   m_getBufferError = 0;
+ }
+ 
+@@ -995,6 +1010,11 @@ void CDecoder::Close()
+ 
+ long CDecoder::Release()
+ {
++  {
++    std::lock_guard lock(m_deintLabelGate.mutex);
++    m_deintLabelGate.open = false;
++  }
++
+   if (m_presentPicture)
+   {
+     m_presentPicture->Release();
+@@ -2408,7 +2428,7 @@ void COutput::InitCycle()
+       m_discardedPostprocs.push_back(pp);
+       m_pp->Discard(this, &COutput::ReadyForDisposal);
+       m_pp = nullptr;
+-      m_config.processInfo->SetVideoDeintMethod("unknown");
++      SetDeintLabel(m_config, "unknown");
+     }
+     if (!m_pp)
+     {
+@@ -2445,7 +2465,7 @@ void COutput::InitCycle()
+       m_discardedPostprocs.push_back(pp);
+       m_pp->Discard(this, &COutput::ReadyForDisposal);
+       m_pp = nullptr;
+-      m_config.processInfo->SetVideoDeintMethod("unknown");
++      SetDeintLabel(m_config, "unknown");
+     }
+     if (!m_pp)
+     {
+@@ -2621,7 +2641,7 @@ bool CSkipPostproc::PreInit(CVaapiConfig &config, SDiMethods *methods)
+ 
+ bool CSkipPostproc::Init(EINTERLACEMETHOD method)
+ {
+-  m_config.processInfo->SetVideoDeintMethod("none");
++  SetDeintLabel(m_config, "none");
+   return true;
+ }
+ 
+@@ -2884,22 +2904,22 @@ bool CVppPostproc::UpdateDeintMethod(EINTERLACEMETHOD method)
+   {
+   case VS_INTERLACEMETHOD_VAAPI_BOB:
+     vppMethod = VAProcDeinterlacingBob;
+-    m_config.processInfo->SetVideoDeintMethod("vaapi-bob");
++    SetDeintLabel(m_config, "vaapi-bob");
+     break;
+   case VS_INTERLACEMETHOD_VAAPI_MADI:
+     vppMethod = VAProcDeinterlacingMotionAdaptive;
+-    m_config.processInfo->SetVideoDeintMethod("vaapi-madi");
++    SetDeintLabel(m_config, "vaapi-madi");
+     break;
+   case VS_INTERLACEMETHOD_VAAPI_MACI:
+     vppMethod = VAProcDeinterlacingMotionCompensated;
+-    m_config.processInfo->SetVideoDeintMethod("vaapi-mcdi");
++    SetDeintLabel(m_config, "vaapi-mcdi");
+     break;
+   case VS_INTERLACEMETHOD_NONE:
+     // Early exit, filter parameter buffer not needed then
+-    m_config.processInfo->SetVideoDeintMethod("vaapi-none");
++    SetDeintLabel(m_config, "vaapi-none");
+     return true;
+   default:
+-    m_config.processInfo->SetVideoDeintMethod("unknown");
++    SetDeintLabel(m_config, "unknown");
+     return false;
+   }
+ 
+@@ -3436,7 +3456,7 @@ bool CFFmpegPostproc::Init(EINTERLACEMETHOD method)
+       return false;
+     }
+ 
+-    m_config.processInfo->SetVideoDeintMethod("bwdif");
++    SetDeintLabel(m_config, "bwdif");
+   }
+   else if (method == VS_INTERLACEMETHOD_RENDER_BOB ||
+            method == VS_INTERLACEMETHOD_NONE)
+@@ -3444,13 +3464,13 @@ bool CFFmpegPostproc::Init(EINTERLACEMETHOD method)
+     CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI::CFFmpegPostproc::Init  - skip deinterlacing");
+     avfilter_inout_free(&outputs);
+     avfilter_inout_free(&inputs);
+-    m_config.processInfo->SetVideoDeintMethod("none");
++    SetDeintLabel(m_config, "none");
+   }
+   else
+   {
+     avfilter_inout_free(&outputs);
+     avfilter_inout_free(&inputs);
+-    m_config.processInfo->SetVideoDeintMethod("unknown");
++    SetDeintLabel(m_config, "unknown");
+     return false;
+   }
+   m_diMethod = method;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+index ba1b721d3374cfb612ba04e9ecd8fff732bd47a6..6d6fb9d0078c5c36e1a1809e5a9c31b74c639185 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+@@ -177,6 +177,12 @@ private:
+ class CVideoSurfaces;
+ class CVAAPIContext;
+ 
++struct CVaapiDeintLabelGate
++{
++  std::mutex mutex;
++  bool open{true};
++};
++
+ struct CVaapiConfig
+ {
+   int surfaceWidth;
+@@ -199,6 +205,8 @@ struct CVaapiConfig
+   int bitDepth;
+   // Decoder surfaces. A video processor can have a different target.
+   std::int32_t pixelFormat{};
++  // owned by CDecoder; a plain pointer as the config is passed as a raw message payload
++  CVaapiDeintLabelGate* deintLabelGate{nullptr};
+ };
+ 
+ /**
+@@ -625,6 +633,7 @@ protected:
+   int m_ErrorCount;
+ 
+   bool m_vaapiConfigured;
++  CVaapiDeintLabelGate m_deintLabelGate;
+   CVaapiConfig  m_vaapiConfig;
+   CVideoSurfaces m_videoSurfaces;
+   //! Hades: surfaces go out last given back first, each synced as it goes out (ConfigVAAPI())
