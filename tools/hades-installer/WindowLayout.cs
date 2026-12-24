@@ -22,7 +22,7 @@ namespace Hades.Installer
         internal static void R(Control c, int x, int y, int w, int h) { c.SetBounds(Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(h)); }
 
         // how tall a text is at that width (never less than least)
-        static int Tall(Say text, int w, int least)
+        internal static int Tall(Say text, int w, int least)
         {
             return Math.Max(least, (int)Math.Ceiling(Ui.TextHeight(text, Ui.S(w)) / Ui.Scale));
         }
@@ -65,12 +65,6 @@ namespace Hades.Installer
             empty.Font = Ui.F(16.5f);
             empty.ForeColor = Ui.Soft;
             beside.Font = whole.Font = Ui.F(16f, "medium");
-            volumeLabel.Font = sizeLabel.Font = Ui.F(15f);
-            volumeLabel.ForeColor = sizeLabel.ForeColor = Ui.Faint;
-            sizeUnit.ForeColor = Ui.Soft;
-            volumeBox.Font = sizeBox.Font = Ui.Plain(16f);
-            volumeBox.BackColor = sizeBox.BackColor = Ui.Field;
-            volumeBox.ForeColor = sizeBox.ForeColor = Ui.Text;
             foreach (LinkLabel link in new[] { missing, details, remove })
             {
                 link.Font = Ui.F(15f);
@@ -168,7 +162,8 @@ namespace Hades.Installer
             top += 48 + 12;
 
             // (what is under the list, from its foot)
-            int under = 0, way = 0, label = 0;
+            const int volumeWide = 368, sizeWide = Main - 2 * 14 - 16 - volumeWide;
+            int under = 0, way = 0, names = 0;
             if (internalPlace)
             {
                 beside.Width = whole.Width = Ui.S(286);
@@ -177,10 +172,8 @@ namespace Hades.Installer
             }
             if (volumes)
             {
-                volumeLabel.Width = Ui.S(330);
-                sizeLabel.Width = Ui.S(220);
-                label = Math.Max(Ui.Grown(volumeLabel, 20, 200), Ui.Grown(sizeLabel, 20, 200));
-                under += label + 4 + 32 + 10;
+                names = Math.Max(volume.Head(volumeWide), size.Head(sizeWide));
+                under += names + 5 + Capsule.High + 12;
             }
             // (that of each: Visible says no too while the page is not on show)
             hint.Visible = !Uefi;
@@ -217,12 +210,8 @@ namespace Hades.Installer
             }
             if (volumes)
             {
-                R(volumeLabel, 18, at, 330, label);
-                R(sizeLabel, 372, at, 220, label);
-                at += label + 4;
-                R(volumeBox, 18, at, 330, 32);
-                R(sizeBox, 372, at, 96, 32);
-                R(sizeUnit, 476, at + 4, 80, 24);
+                volume.Arrange(14, at, volumeWide, names);
+                size.Arrange(14 + volumeWide + 16, at, sizeWide, names);
             }
             if (hinted > 0) R(hint, 18, at, Main - 36, hinted + 1);
             Links(true, 18, room - foot + 8, Main - 36 - 60, links);

@@ -83,11 +83,9 @@ namespace Hades.Installer
         readonly Say empty = new Say();                  // in the place of the list when there is nothing in it
         readonly ThemedRadio beside = new ThemedRadio();
         readonly ThemedRadio whole = new ThemedRadio();
-        readonly Say volumeLabel = new Say();
-        readonly ComboBox volumeBox = new ComboBox();
-        readonly Say sizeLabel = new Say();
-        readonly NumericUpDown sizeBox = new NumericUpDown();
-        readonly Say sizeUnit = new Say();
+        readonly Choice volume = new Choice();           // which partition gives the room (VolumeChoice), and how much of it is for Hades
+        ComboBox volumeBox { get { return volume.Box; } }
+        readonly Amount size = new Amount("GB");
         readonly Say hint = new Say();                   // why there is only one place to choose (a PC that starts by BIOS)
         readonly LinkLabel missing = new LinkLabel(), details = new LinkLabel(), remove = new LinkLabel();
         readonly PillButton refresh = new PillButton();
@@ -208,16 +206,10 @@ namespace Hades.Installer
             beside.Checked = true;
             beside.CheckedChanged += delegate { if (beside.Checked) UpdateState(); };
             whole.CheckedChanged += delegate { if (whole.Checked) UpdateState(); };
-            volumeBox.DropDownStyle = ComboBoxStyle.DropDownList;
-            volumeBox.HandleCreated += delegate { Ui.DarkControl(volumeBox); };
-            sizeBox.HandleCreated += delegate { Ui.DarkControl(sizeBox); };
-            volumeBox.SelectedIndexChanged += delegate { VolumeChanged(); };
-            sizeBox.Minimum = 9;
-            sizeBox.Maximum = 9;
-            sizeBox.ValueChanged += delegate { UpdateState(); };
-            sizeUnit.Text = "GB";
-            driveBox.Controls.AddRange(new Control[] { where, places, list, empty, beside, whole, volumeLabel, volumeBox, sizeLabel, sizeBox,
-                                                       sizeUnit, hint, missing, details, remove, refresh });
+            volume.Chosen = VolumeChanged;
+            size.Range(9, 9, 9);
+            size.Changed = UpdateState;
+            driveBox.Controls.AddRange(new Control[] { where, places, list, empty, beside, whole, volume, size, hint, missing, details, remove, refresh });
             moreOptions.Click += delegate { Go(Page.Options); };
             installPage.Controls.AddRange(new Control[] { title, imageBox, driveBox, moreOptions });
 
@@ -341,10 +333,9 @@ namespace Hades.Installer
             beside.Detail = L.T("Nothing is erased");
             whole.Text = L.T("Use the whole disk");
             whole.Detail = L.T("Everything on it is erased");
-            volumeLabel.Text = L.T("Partition to shrink:");
-            volumeBox.AccessibleName = volumeLabel.Text;
-            sizeLabel.Text = L.T("Space for Hades:");
-            sizeBox.AccessibleName = sizeLabel.Text;
+            volume.Words(L.T("Partition to shrink:"));
+            // Translators: the second and the third are said by a screen reader of the two buttons that change that number, "-" and "+"
+            size.Words(L.T("Space for Hades:"), L.T("Less space for Hades"), L.T("More space for Hades"));
             hint.Text = L.T("This PC starts the old way (BIOS): here Hades goes on a USB drive.");
             details.Text = L.T("What this means");
             remove.Text = L.T("Remove LibreELEC Hades...");
@@ -844,10 +835,7 @@ namespace Hades.Installer
             }
             if (choice != null && choice.Spare > 0 && plan != null)
             {
-                decimal most = Math.Floor((decimal)(choice.Spare - plan.System.Size) / 1073741824m);
-                sizeBox.Minimum = 8;
-                sizeBox.Maximum = Math.Max(8, most);
-                sizeBox.Value = Math.Min(sizeBox.Maximum, 64);
+                size.Range(8, (int)Math.Min(99999, (choice.Spare - plan.System.Size) >> 30), 64);
             }
             UpdateState();
         }
@@ -964,7 +952,7 @@ namespace Hades.Installer
             bool has = disk != null && disk.HasHades;
             beside.Visible = whole.Visible = details.Visible = internalPlace;
             // (not for a disk that has Hades already: nothing is put next to it, so there is no partition to shrink)
-            volumeLabel.Visible = volumeBox.Visible = sizeLabel.Visible = sizeBox.Visible = sizeUnit.Visible = besideMode && disk != null && !has;
+            volume.Visible = size.Visible = besideMode && disk != null && !has;
             // (on a USB drive: when the chosen one has Hades, to make it a normal drive again)
             remove.Visible = internalPlace || has;
             missing.Text = internalPlace ? L.T("Don't see your disk?")
@@ -1020,7 +1008,7 @@ namespace Hades.Installer
             if (!busy) said = problem ?? "";
             if (besideMode && choice != null && choice.Spare > 0 && problem == null && !busy)
                 said = L.F("{0}: can give up to {1}. Hades will use {2} GB for your data and 1 GB for the system.",
-                           choice.Partition.Letter, Words.Size(choice.Spare), sizeBox.Value);
+                           choice.Partition.Letter, Words.Size(choice.Spare), size.Value);
 
             // a disk that already has Hades: updating it comes first, and installing anew is the other button
             updates = has;
@@ -1073,7 +1061,7 @@ namespace Hades.Installer
             if (diagnostics.Checked) on.Add(diagnostics.Text);
             moreOptions.Detail = on.Count > 0 ? L.List(on.ToArray()) : L.T("First start, space for films, Secure Boot and diagnostics");
             inside.Enabled = !busy && Uefi;
-            beside.Enabled = whole.Enabled = volumeBox.Enabled = sizeBox.Enabled = !busy;
+            beside.Enabled = whole.Enabled = volume.Enabled = size.Enabled = !busy;
             empty.Text = list.Items.Count > 0 ? "" : reading > 0 ? L.T("Looking at the drives of this PC...") : usable ? Disks.NothingToOffer(excluded, Where) : "";
 
             // what is going to happen, on the black panel

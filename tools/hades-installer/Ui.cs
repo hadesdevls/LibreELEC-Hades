@@ -289,6 +289,12 @@ namespace Hades.Installer
             return string.IsNullOrEmpty(text) ? 0 : Measure(g, text, font, int.MaxValue, flags & ~TextFormatFlags.WordBreak).Width;
         }
 
+        // ... and its height
+        public static int High(IDeviceContext g, string text, Font font, TextFormatFlags flags)
+        {
+            return string.IsNullOrEmpty(text) ? 0 : Measure(g, text, font, int.MaxValue, flags & ~TextFormatFlags.WordBreak).Height;
+        }
+
         // A text that is meant to be on one line (a button, an option, a heading), when a translation does not fit there: it is
         // broken first where it has two spaces, the place where such a text is meant to break ("Update LibreELEC Hades  (keeps
         // your settings)"), and then where Windows breaks lines.
@@ -492,7 +498,7 @@ namespace Hades.Installer
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
         static extern int SetWindowTheme(IntPtr hwnd, string subApp, string subIdList);
 
-        // The drop-down list and the spin box in the dark mode: the parts of Windows that draw them have a dark theme
+        // The drop-down list in the dark mode: the parts of Windows that draw it have a dark theme
         // (Windows 10 1809 and later; elsewhere the call fails and they stay as they are).
         public static void DarkControl(Control c)
         {

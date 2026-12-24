@@ -65,6 +65,133 @@ namespace Hades.Installer
             }
         }
 
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")]
+        static extern IntPtr Send(IntPtr hwnd, int msg, IntPtr wparam, IntPtr lparam);
+        static void Press(Control c, System.Windows.Forms.Keys k) { Send(c.Handle, 0x0100, (IntPtr)(int)k, (IntPtr)1); Send(c.Handle, 0x0101, (IntPtr)(int)k, (IntPtr)1); }
+        static void Type(TextBox box, string what)
+        {
+            box.SelectAll();
+            Send(box.Handle, 0x0102, (IntPtr)8, (IntPtr)1); // (what was there goes, as with the key that deletes)
+            foreach (char c in what) Send(box.Handle, 0x0102, (IntPtr)c, (IntPtr)1);
+        }
+
+        // The space for Hades and the partition that gives it, as the keyboard, the mouse and a screen reader have them. The messages are
+        // those that Windows sends.
+        static void Numbers(string image)
+        {
+            var orders = new List<string>();
+            string asked = "";
+            var answers = new Timer { Interval = 40 };
+            answers.Tick += delegate
+            {
+                foreach (Form f in Forms())
+                {
+                    var question = f as ConfirmForm;
+                    if (question != null && question.Visible) { asked = question.Said; question.AnswerYes(); }
+                }
+            };
+            Operations.Asked = delegate(string what) { orders.Add(what); };
+            try
+            {
+                using (var form = new MainForm(image))
+                {
+                    form.Show();
+                    form.ShowInternal();
+                    form.SelectFirst();
+                    Pump(delegate { return form.GoReady; }, 60);
+                    Amount size = form.SizeControl;
+                    TextBox box = size.Box;
+                    ComboBox from = form.VolumeControl.Box;
+                    var buttons = new List<PillButton>();
+                    foreach (Control c in box.Parent.Controls) if (c is PillButton) buttons.Add((PillButton)c);
+                    PillButton less = buttons[0], more = buttons[1];
+                    int told = 0;
+                    Action changed = size.Changed;
+                    size.Changed = delegate { ++told; changed(); };
+                    AccessibleObject a = box.AccessibilityObject, v = from.AccessibilityObject;
+                    Check("the space for Hades: what a screen reader says of it: " + a.Name + ", " + a.Role + ", " + a.Value,
+                          size.Visible && size.Value == 64 && size.Least == 8 && size.Most == 699 && a.Name == "Space for Hades (GB)" && a.Role == AccessibleRole.SpinButton && a.Value == "64");
+                    Check("... and of its two buttons, which the Tab key goes past: " + less.AccessibilityObject.Name + ", " + more.AccessibilityObject.Name,
+                          less.AccessibilityObject.Name == "Less space for Hades" && more.AccessibilityObject.Name == "More space for Hades" &&
+                          less.AccessibilityObject.Role == AccessibleRole.PushButton && !less.TabStop && !more.TabStop && box.TabStop);
+                    Check("... and of the partition: " + v.Name + ", " + v.Role + ", " + v.Value, form.VolumeControl.Visible && v.Name == "Partition to shrink:" &&
+                          v.Role == AccessibleRole.ComboBox && v.Value == from.SelectedItem.ToString() && v.Value.StartsWith("Z:"));
+
+                    Press(box, System.Windows.Forms.Keys.Up);
+                    bool up = size.Value == 65 && box.Text == "65" && told == 1 && form.StatusText.Contains("65 GB");
+                    Press(box, System.Windows.Forms.Keys.Down);
+                    Press(box, System.Windows.Forms.Keys.Down);
+                    bool down = size.Value == 63;
+                    Press(box, System.Windows.Forms.Keys.PageUp);
+                    bool pages = size.Value == 73;
+                    Press(box, System.Windows.Forms.Keys.PageDown);
+                    pages &= size.Value == 63;
+                    Send(box.Handle, 0x020A, (IntPtr)(120 << 16), IntPtr.Zero);
+                    bool wheel = size.Value == 64;
+                    Send(box.Handle, 0x020A, (IntPtr)(-120 << 16), IntPtr.Zero);
+                    wheel &= size.Value == 63;
+                    Check("... the arrows and the wheel change it one by one, Page Up and Page Down ten by ten, and the window says each: " + up + ", " + down + ", " + pages + ", " + wheel,
+                          up && down && pages && wheel);
+
+                    Type(box, "12x8");
+                    bool typed = size.Value == 128 && box.Text == "128" && form.StatusText.Contains("128 GB");
+                    Type(box, "5");
+                    bool waits = size.Value == 128 && box.Text == "5" && box.ForeColor == Ui.WarmText;
+                    Send(box.Handle, 0x0008, IntPtr.Zero, IntPtr.Zero); // WM_KILLFOCUS
+                    bool least = size.Value == 8 && box.Text == "8" && box.ForeColor == Ui.Text && !less.Enabled && more.Enabled;
+                    Type(box, "9999");
+                    Press(box, System.Windows.Forms.Keys.Enter);
+                    bool most = size.Value == 699 && box.Text == "699" && less.Enabled && !more.Enabled;
+                    Press(box, System.Windows.Forms.Keys.Up);
+                    most &= size.Value == 699;
+                    Type(box, "");
+                    Press(box, System.Windows.Forms.Keys.Enter);
+                    bool none = size.Value == 699 && box.Text == "699";
+                    Check("... what is typed counts when it may be; what may not is marked, and goes to the nearest once the box is left or with Enter; and no letter gets in: " +
+                          typed + ", " + waits + ", " + least + ", " + most + ", " + none, typed && waits && least && most && none);
+
+                    size.Range(8, 699, 64);
+                    more.PerformClick();
+                    less.PerformClick();
+                    less.PerformClick();
+                    bool one = size.Value == 63;
+                    Send(more.Handle, 0x0201, (IntPtr)1, (IntPtr)0x00080008);
+                    Pump(delegate { return size.Value >= 100; }, 10);
+                    int held = size.Value;
+                    Send(more.Handle, 0x0202, IntPtr.Zero, (IntPtr)0x00080008);
+                    int after = size.Value;
+                    Pump(delegate { return false; }, 1);
+                    bool stops = held >= 100 && held % 10 == 0 && after == held && size.Value == held;
+                    more.PerformClick();
+                    stops &= size.Value == held + 1;
+                    Send(less.Handle, 0x0201, (IntPtr)1, (IntPtr)0x00080008);
+                    Pump(delegate { return size.Value == 8; }, 20);
+                    bool foot = size.Value == 8 && !less.Enabled;
+                    Send(less.Handle, 0x0202, IntPtr.Zero, (IntPtr)0x00080008);
+                    size.Range(8, 699, 64);
+                    less.PerformClick();
+                    foot &= size.Value == 63;
+                    Check("... its buttons count one each click; held down they go on, by tens at last, and stop when they are let go, or at the end: " + one + ", " + stops + " (" + held + "), " + foot,
+                          one && stops && foot);
+
+                    // (a number that was typed and is still in the box when the button is pressed: what is asked is what is done)
+                    answers.Start();
+                    Type(box, "3");
+                    form.PressGo();
+                    Pump(delegate { return orders.Count > 0; }, 20);
+                    Check("... what is asked before making the room, and what is done, is the number that counts: " + string.Join("; ", orders.ToArray()) + "; " + asked.Replace("\r\n", " / "),
+                          orders.Count == 1 && orders[0].StartsWith("beside disk 1 volume Z storage " + (8L << 30)) && asked.Contains("8.1 GB smaller") && size.Value == 8);
+                    Pump(delegate { return true; }, 1);
+                }
+                ImageFile.Release();
+            }
+            finally
+            {
+                answers.Dispose();
+                Operations.Asked = null;
+            }
+        }
+
         static void Look(string directory)
         {
             string language = L.Language;
@@ -107,6 +234,28 @@ namespace Hades.Installer
             whole &= Ui.F(27, "semi").Name == "Yu Gothic UI Semibold";
             L.Language = "en";
             Check("a text keeps its size when the window goes to a display of another scale and back", sizes);
+            var cut = new List<string>();
+            foreach (string code in L.Codes)
+                foreach (float x in new[] { 1f, 1.25f, 1.5f, 2f })
+                {
+                    L.Language = code;
+                    Ui.Scale = x;
+                    using (var on = new Panel())
+                    using (var amount = new Amount("GB"))
+                    {
+                        on.Controls.Add(amount);
+                        amount.Range(8, 99999, 64);
+                        amount.Arrange(0, 0, 200);
+                        Control frame = amount.Box.Parent, unit = null;
+                        foreach (Control c in frame.Controls) if (c is Say) unit = c;
+                        Size needs = TextRenderer.MeasureText(unit.Text, unit.Font, Size.Empty, TextFormatFlags.NoPadding);
+                        if (unit.Height < needs.Height || unit.Width < needs.Width || unit.Bottom > frame.Height || unit.Top != amount.Box.Top || unit.Left < amount.Box.Right)
+                            cut.Add(code + " " + x + ": " + unit.Bounds + ", " + needs);
+                    }
+                }
+            Ui.Scale = scale;
+            L.Language = "en";
+            Check("the unit of a number is whole beside it, in every language and at each scale" + (cut.Count > 0 ? ": not " + string.Join("; ", cut.ToArray()) : ""), cut.Count == 0);
             Check("Chinese, Japanese and Korean have the typeface that Windows has for each", whole);
             Check("the window is drawn at the scale of its display where it fits there, and at the most that fits where not",
                   Ui.Fitted(1f, new Rectangle(0, 0, 1920, 1040)) == 1f && Ui.Fitted(1.5f, new Rectangle(0, 0, 3840, 2100)) == 1.5f &&
@@ -141,8 +290,7 @@ namespace Hades.Installer
                         {
                             for (Control c = form.GetNextControl(form, true); c != null; c = form.GetNextControl(c, true))
                             {
-                                if (!c.Visible || !(c is ButtonBase || c is ListControl || c is LinkLabel || c is NumericUpDown || c is TextBoxBase)) continue;
-                                if (c.Parent is NumericUpDown) continue; // (a part of it)
+                                if (!c.Visible || !(c is ButtonBase || c is ListControl || c is LinkLabel || c is TextBoxBase)) continue;
                                 string name = c.AccessibilityObject.Name;
                                 if (string.IsNullOrEmpty(name) || name.Trim().Length == 0) unnamed.Add(code + ", " + where + ": " + c.GetType().Name + " at " + c.Bounds);
                                 else ++named;
@@ -192,6 +340,8 @@ namespace Hades.Installer
 
                 Check("the window laid out again with nothing new moves nothing, in every language" + (moved.Count > 0 ? "; MOVED: " + string.Join("; ", moved.ToArray()) : ""),
                       moved.Count == 0);
+
+                Numbers(file);
 
                 // the disks are read away from the thread of the window: it opens without waiting for them, with nothing to press until they come
                 data.Slowly = true;

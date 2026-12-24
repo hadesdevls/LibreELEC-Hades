@@ -135,7 +135,8 @@ namespace Hades.Installer
             if (besideMode)
             {
                 if (choice == null || choice.Spare <= 0) return;
-                long storage = (long)sizeBox.Value * 1073741824L;
+                size.Settle(); // (a number that was typed and not left)
+                long storage = (long)size.Value << 30;
                 using (ConfirmForm confirm = AskBeside(disk, choice.Partition.Letter, storage + chosen.System.Size, notes))
                     if (confirm.ShowDialog(this) != DialogResult.OK) return;
                 Log.Line("start beside: disk " + disk.Number + " " + disk.Name + ", volume " + choice.Partition.Letter + ", storage " + storage +
