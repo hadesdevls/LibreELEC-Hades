@@ -1,0 +1,838 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:19:22 +0000
+Subject: [PATCH] [Hades][3D] Move the whole 3D picture nearer or farther
+
+How far a thing is seen in 3D depends on the distance between its two
+pictures as they lie on the screen, which a film gives as a share of the
+width: on a wide screen everything stands farther back than its makers
+chose, on a small one nearer. Kodi moved only the subtitles.
+
+Add videoplayer.hades3ddepth, 0 by default: the picture of each eye is
+drawn moved to a side by whole pixels, half of the way each, up to 2 %
+of the width in all. Every 3D video and every 3D output takes it, as it
+is a part of the place of the picture (CBaseRenderer::MoveInDepth()), on
+top of the disparity adjustment that a stream carries. A film fitted in
+the shape of the user's screen moves inside it. At 0 the place is Kodi's
+own.
+
+Where one of the eyes would have nothing left to show, both lose the
+same strip, at most a hundredth of the width at each side: no picture is
+made up, none is enlarged, and no strip is black in one eye alone.
+
+Subtitles, a disc's menus and its commentary go with the picture. The
+depth measured from the picture is kept without the move, so a change of
+it needs no new measure, and the interface stays in front of a picture
+that is brought nearer.
+
+It is set in Player > Videos, in the video settings of the player and,
+with a slider over the video, in the 3D menu of Estuary or with the
+action StereoPictureDepth.
+---
+ .../resources/strings.po                      | 15 ++++
+ .../xml/Includes_SettingsDialog.xml           |  7 ++
+ .../resource.language.es_ar/strings.po        | 15 ++++
+ .../resource.language.es_es/strings.po        | 15 ++++
+ .../resource.language.es_mx/strings.po        | 15 ++++
+ system/settings/settings.xml                  | 12 +++
+ .../VideoRenderers/BaseRenderer.cpp           | 36 +++++++-
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h | 14 +++
+ .../VideoRenderers/OverlayRenderer.cpp        |  8 ++
+ .../VideoRenderers/OverlayRenderer.h          |  7 ++
+ .../VideoRenderers/RenderManager.cpp          |  8 ++
+ .../VideoRenderers/StereoDepthMeter.cpp       | 22 ++++-
+ .../VideoRenderers/StereoDepthMeter.h         |  8 +-
+ .../VideoRenderers/StereoPictureDepth.h       | 89 +++++++++++++++++++
+ xbmc/guilib/StereoscopicsManager.cpp          | 53 +++++++++++
+ xbmc/guilib/StereoscopicsManager.h            |  6 ++
+ xbmc/input/actions/ActionIDs.h                |  3 +
+ xbmc/input/actions/ActionTranslator.cpp       |  1 +
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/Settings.h                      |  3 +
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp | 22 +++++
+ xbmc/video/dialogs/GUIDialogVideoSettings.h   |  2 +
+ 22 files changed, 355 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/StereoPictureDepth.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index afd48348399457e77b27074f7420f726480a424c..9a27e7bff94fe81ae18acd656377e654a05176e3 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -34713,6 +34713,21 @@ msgctxt "#66963"
+ msgid "Nothing is shown in 3D now: the eyes stay as they are"
+ msgstr ""
+ 
++#. Hades: a setting of Player > Videos, the 3D menu of the player and the settings of the video: how near or far the whole 3D picture is seen
++msgctxt "#66964"
++msgid "Depth of the whole 3D picture"
++msgstr ""
++
++#. Hades: the help of "Depth of the whole 3D picture"
++msgctxt "#66965"
++msgid "Moves the whole picture of 3D videos nearer or farther: each step moves the pictures of the two eyes apart by a thousandth of the width, half to each eye. 0 (the default) leaves the film as it was made. Above 0 everything comes towards you; below 0 everything moves back, behind the screen, which helps where things leave the screen too much or the edges of the screen cut them. Subtitles and menus go with it. It changes where everything stands, not how much depth there is between things. Where nothing of the film would be left for one of the eyes, a thin black strip is shown at both sides, a hundredth of the width at most: nothing is made up and the picture is not enlarged. On a large screen use small steps: your eyes must never have to turn outwards. It is seen as it changes in the 3D menu and the video settings of the player, and applies to every 3D video until it is changed."
++msgstr ""
++
++#. Hades: a notification: the action StereoPictureDepth while nothing is shown in 3D
++msgctxt "#66966"
++msgid "Nothing is shown in 3D now: there is no depth to change"
++msgstr ""
++
+ #. Hades, the page for a phone: the heading of the question about the safe picture
+ #: xbmc/network/hadesweb/WebScreen.cpp
+ msgctxt "#67000"
+diff --git a/addons/skin.estuary/xml/Includes_SettingsDialog.xml b/addons/skin.estuary/xml/Includes_SettingsDialog.xml
+index b5948ab055363a0356afa04fbb05deece2ef6b20..916b1b214aa54c8b62a342117b24e78b1248f967 100644
+--- a/addons/skin.estuary/xml/Includes_SettingsDialog.xml
++++ b/addons/skin.estuary/xml/Includes_SettingsDialog.xml
+@@ -376,6 +376,13 @@
+ 			<selected>System.StereoEyesSwapped</selected>
+ 			<visible>Integer.IsGreater(System.StereoscopicMode,0) + !Integer.IsEqual(System.StereoscopicMode,9)</visible>
+ 		</control>
++		<!-- Hades: the depth of the whole picture, with a slider over the video (ACTION_STEREO_PICTURE_DEPTH) -->
++		<control type="button" id="22105">
++			<include>DialogSettingButton</include>
++			<label>$LOCALIZE[66964]</label>
++			<onclick>StereoPictureDepth</onclick>
++			<visible>Integer.IsGreater(System.StereoscopicMode,0) + !Integer.IsEqual(System.StereoscopicMode,9)</visible>
++		</control>
+ 	</include>
+ 	<include name="SettingsDialogGameContent">
+ 		<control type="button" id="22101">
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index b5f9123b190141588ec06a31b862ad366e059c32..38910239072e8dad449d66352eff85097e5e105e 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -8035,6 +8035,21 @@ msgctxt "#66963"
+ msgid "Nothing is shown in 3D now: the eyes stay as they are"
+ msgstr "Ahora no se muestra nada en 3D: los ojos se quedan como están"
+ 
++#. Hades: a setting of Player > Videos, the 3D menu of the player and the settings of the video: how near or far the whole 3D picture is seen
++msgctxt "#66964"
++msgid "Depth of the whole 3D picture"
++msgstr "Profundidad de toda la imagen 3D"
++
++#. Hades: the help of "Depth of the whole 3D picture"
++msgctxt "#66965"
++msgid "Moves the whole picture of 3D videos nearer or farther: each step moves the pictures of the two eyes apart by a thousandth of the width, half to each eye. 0 (the default) leaves the film as it was made. Above 0 everything comes towards you; below 0 everything moves back, behind the screen, which helps where things leave the screen too much or the edges of the screen cut them. Subtitles and menus go with it. It changes where everything stands, not how much depth there is between things. Where nothing of the film would be left for one of the eyes, a thin black strip is shown at both sides, a hundredth of the width at most: nothing is made up and the picture is not enlarged. On a large screen use small steps: your eyes must never have to turn outwards. It is seen as it changes in the 3D menu and the video settings of the player, and applies to every 3D video until it is changed."
++msgstr "Acerca o aleja toda la imagen de los videos 3D: cada paso separa las imágenes de los dos ojos una milésima del ancho, la mitad en cada ojo. 0 (de fábrica) deja la película como se hizo. Por encima de 0, todo se acerca a vos; por debajo, todo se va hacia atrás, detrás de la pantalla, lo que ayuda cuando las cosas se salen demasiado o los bordes de la pantalla las cortan. Los subtítulos y los menús van con ella. Cambia dónde está todo, no cuánta profundidad hay entre las cosas. Donde a uno de los ojos no le quedaría nada de la película se ve una tira negra fina a los dos lados, de una centésima del ancho como mucho: no se inventa nada ni se amplía la imagen. En una pantalla grande usá pasos chicos: los ojos nunca tienen que girar hacia afuera. En el menú 3D y en los ajustes de video del reproductor se ve mientras cambia, y vale para todos los videos 3D hasta que lo cambies."
++
++#. Hades: a notification: the action StereoPictureDepth while nothing is shown in 3D
++msgctxt "#66966"
++msgid "Nothing is shown in 3D now: there is no depth to change"
++msgstr "Ahora no se ve nada en 3D: no hay profundidad para cambiar"
++
+ msgctxt "#67000"
+ msgid "Safe picture"
+ msgstr "Imagen segura"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 07eb83bb431ca38a454d37e80465f39903d6d6b7..3524cc51967fad226820d3e668201c3221d1016a 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -2807,6 +2807,21 @@ msgctxt "#66963"
+ msgid "Nothing is shown in 3D now: the eyes stay as they are"
+ msgstr "Ahora no se muestra nada en 3D: los ojos se quedan como están"
+ 
++#. Hades: a setting of Player > Videos, the 3D menu of the player and the settings of the video: how near or far the whole 3D picture is seen
++msgctxt "#66964"
++msgid "Depth of the whole 3D picture"
++msgstr "Profundidad de toda la imagen 3D"
++
++#. Hades: the help of "Depth of the whole 3D picture"
++msgctxt "#66965"
++msgid "Moves the whole picture of 3D videos nearer or farther: each step moves the pictures of the two eyes apart by a thousandth of the width, half to each eye. 0 (the default) leaves the film as it was made. Above 0 everything comes towards you; below 0 everything moves back, behind the screen, which helps where things leave the screen too much or the edges of the screen cut them. Subtitles and menus go with it. It changes where everything stands, not how much depth there is between things. Where nothing of the film would be left for one of the eyes, a thin black strip is shown at both sides, a hundredth of the width at most: nothing is made up and the picture is not enlarged. On a large screen use small steps: your eyes must never have to turn outwards. It is seen as it changes in the 3D menu and the video settings of the player, and applies to every 3D video until it is changed."
++msgstr "Acerca o aleja toda la imagen de los vídeos 3D: cada paso separa las imágenes de los dos ojos una milésima del ancho, la mitad en cada ojo. 0 (de serie) deja la película como se hizo. Por encima de 0, todo se acerca a ti; por debajo, todo se va hacia atrás, detrás de la pantalla, lo que ayuda cuando las cosas se salen demasiado o los bordes de la pantalla las cortan. Los subtítulos y los menús van con ella. Cambia dónde está todo, no cuánta profundidad hay entre las cosas. Donde a uno de los ojos no le quedaría nada de la película se ve una tira negra fina a los dos lados, de una centésima del ancho como mucho: no se inventa nada ni se amplía la imagen. En una pantalla grande usa pasos pequeños: los ojos nunca deben tener que girar hacia fuera. En el menú 3D y en los ajustes de vídeo del reproductor se ve mientras cambia, y vale para todos los vídeos 3D hasta que lo cambies."
++
++#. Hades: a notification: the action StereoPictureDepth while nothing is shown in 3D
++msgctxt "#66966"
++msgid "Nothing is shown in 3D now: there is no depth to change"
++msgstr "Ahora no se ve nada en 3D: no hay profundidad que cambiar"
++
+ msgctxt "#67000"
+ msgid "Safe picture"
+ msgstr "Imagen segura"
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index 7d4ecaa1512d2d705b3b728344ea9d029c13f2b4..fa5569c7f725e7991b7531ed6fbfe0ce43ea38a1 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -3651,6 +3651,21 @@ msgctxt "#66963"
+ msgid "Nothing is shown in 3D now: the eyes stay as they are"
+ msgstr "Ahora no se muestra nada en 3D: los ojos se quedan como están"
+ 
++#. Hades: a setting of Player > Videos, the 3D menu of the player and the settings of the video: how near or far the whole 3D picture is seen
++msgctxt "#66964"
++msgid "Depth of the whole 3D picture"
++msgstr "Profundidad de toda la imagen 3D"
++
++#. Hades: the help of "Depth of the whole 3D picture"
++msgctxt "#66965"
++msgid "Moves the whole picture of 3D videos nearer or farther: each step moves the pictures of the two eyes apart by a thousandth of the width, half to each eye. 0 (the default) leaves the film as it was made. Above 0 everything comes towards you; below 0 everything moves back, behind the screen, which helps where things leave the screen too much or the edges of the screen cut them. Subtitles and menus go with it. It changes where everything stands, not how much depth there is between things. Where nothing of the film would be left for one of the eyes, a thin black strip is shown at both sides, a hundredth of the width at most: nothing is made up and the picture is not enlarged. On a large screen use small steps: your eyes must never have to turn outwards. It is seen as it changes in the 3D menu and the video settings of the player, and applies to every 3D video until it is changed."
++msgstr "Acerca o aleja toda la imagen de los videos 3D: cada paso separa las imágenes de los dos ojos una milésima del ancho, la mitad en cada ojo. 0 (de fábrica) deja la película como se hizo. Por encima de 0, todo se acerca a ti; por debajo, todo se va hacia atrás, detrás de la pantalla, lo que ayuda cuando las cosas se salen demasiado o los bordes de la pantalla las cortan. Los subtítulos y los menús van con ella. Cambia dónde está todo, no cuánta profundidad hay entre las cosas. Donde a uno de los ojos no le quedaría nada de la película se ve una tira negra delgada a los dos lados, de una centésima del ancho como máximo: no se inventa nada ni se amplía la imagen. En una pantalla grande usa pasos pequeños: los ojos nunca deben tener que girar hacia afuera. En el menú 3D y en los ajustes de video del reproductor se ve mientras cambia, y vale para todos los videos 3D hasta que lo cambies."
++
++#. Hades: a notification: the action StereoPictureDepth while nothing is shown in 3D
++msgctxt "#66966"
++msgid "Nothing is shown in 3D now: there is no depth to change"
++msgstr "Ahora no se ve nada en 3D: no hay profundidad que cambiar"
++
+ msgctxt "#67000"
+ msgid "Safe picture"
+ msgstr "Imagen segura"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index b0e084a99445400fe94e0ff8948a75c888829eb4..d4b35242171f9541719da75cdc86ca10457079aa 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -612,6 +612,18 @@
+           <default>true</default>
+           <control type="toggle" />
+         </setting>
++        <!-- Hades: the depth of the whole 3D picture (KODI::STEREODEPTH, StereoPictureDepth.h): 0 leaves it as the
++             film has it -->
++        <setting id="videoplayer.hades3ddepth" type="integer" label="66964" help="66965">
++          <level>2</level>
++          <default>0</default>
++          <constraints>
++            <minimum>-20</minimum>
++            <step>1</step>
++            <maximum>20</maximum>
++          </constraints>
++          <control type="slider" format="integer" />
++        </setting>
+         <setting id="videoplayer.hades3dmvc" type="integer" label="59960" help="59961">
+           <level>3</level>
+           <default>1</default> <!-- automatic -->
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+index 793f83e17dd30a3fb4209293bc9d09221ed5d784..24e90f41af88769156c34a921d653a09d3f42cc2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -9,6 +9,7 @@
+ #include "BaseRenderer.h"
+ 
+ #include "ServiceBroker.h"
++#include "StereoPictureDepth.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -53,11 +54,36 @@ float CBaseRenderer::GetAspectRatio() const
+ 
+ void CBaseRenderer::GetVideoRect(CRect& source, CRect& dest, CRect& view) const
+ {
+-  source = m_sourceRect;
+-  dest = m_destRect;
++  source = m_movedInDepth ? m_placeSource : m_sourceRect;
++  dest = m_movedInDepth ? m_placeDest : m_destRect;
+   view = m_viewRect;
+ }
+ 
++void CBaseRenderer::SetPictureDepth(float depth)
++{
++  if (depth == m_pictureDepth)
++    return;
++  m_pictureDepth = depth;
++  // (the strips at the sides too: the whole window)
++  if (CGUIComponent* gui = CServiceBroker::GetGUI())
++    gui->GetWindowManager().MarkDirty();
++}
++
++void CBaseRenderer::MoveInDepth()
++{
++  m_movedInDepth = false;
++  if (m_pictureDepth == 0.0f || m_renderOrientation != 0)
++    return;
++  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  m_placeSource = m_sourceRect;
++  m_placeDest = m_destRect;
++  if (!KODI::STEREODEPTH::MoveEye(gfx.GetStereoMode(), gfx.GetStereoView(), m_pictureDepth,
++                                  m_sourceRect.x1, m_sourceRect.x2, m_destRect.x1, m_destRect.x2))
++    return;
++  m_movedInDepth = true;
++  ReorderDrawPoints();
++}
++
+ inline void CBaseRenderer::ReorderDrawPoints()
+ {
+   // 0 - top left, 1 - top right, 2 - bottom right, 3 - bottom left
+@@ -339,6 +365,7 @@ void CBaseRenderer::ManageRenderArea()
+               m_viewRect.Width(), m_viewRect.Height(), newRect.Width(), newRect.Height());
+   m_viewRect = newRect;
+ 
++  m_movedInDepth = false; // (Hades)
+   m_sourceRect.x1 = 0.0f;
+   m_sourceRect.y1 = 0.0f;
+   m_sourceRect.x2 = (float)m_sourceWidth;
+@@ -392,10 +419,15 @@ void CBaseRenderer::ManageRenderArea()
+   // Hades: the zoom to the active area of a Dolby Vision video, where it is asked and drawn
+   // (ActiveAreaZoom.h); Kodi's own place otherwise, as before
+   if (ZoomToActiveArea(stereo_mode, inputFrameRatio))
++  {
++    MoveInDepth(); // (Hades: ... and the depth of the whole 3D picture, of one in the shape of the screen)
+     return;
++  }
+   CalcNormalRenderRect(m_viewRect.x1, m_viewRect.y1, m_viewRect.Width(), m_viewRect.Height(),
+                        inputFrameRatio, CDisplaySettings::GetInstance().GetZoomAmount(),
+                        CDisplaySettings::GetInstance().GetVerticalShift());
++  // Hades: the depth of the whole 3D picture (StereoPictureDepth.h)
++  MoveInDepth();
+ }
+ 
+ bool CBaseRenderer::ZoomToActiveArea(unsigned int stereoMode, float inputFrameRatio)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index b134fc9df3ff50a8b52f2c6b1757814587a46892..0166564e03f4b891e1cf449317d0110027af6b90 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -139,6 +139,13 @@ public:
+   \param view is the entire target rendering area for the video (including black bars)
+   */
+   void GetVideoRect(CRect& source, CRect& dest, CRect& view) const;
++  /*!
++   * \brief Hades: the depth of the whole 3D picture (StereoPictureDepth.h): the picture of each eye is
++   *        drawn moved to a side. GetVideoRect() goes on giving the place without it, the same for both
++   *        eyes, which is what the subtitles are laid out in (they are moved apart from it).
++   * \param depth a share of the width of the picture, more is nearer; 0 for a 2D video
++   */
++  void SetPictureDepth(float depth);
+   float GetAspectRatio() const;
+   unsigned int GetOrientation() const { return m_renderOrientation; }
+ 
+@@ -237,6 +244,8 @@ protected:
+   void ClipRenderRect(float offsetX, float offsetY, float width, float height);
+   //! ... the cut itself
+   void CutTo(const CRect& view);
++  //! Hades: SetPictureDepth(), for the eye drawn now: after the place of the picture is known
++  void MoveInDepth();
+   //! Hades: the place of the zoom to the active area (ActiveAreaZoom.h), where it is asked and
+   //! drawn: true with m_destRect set; false where Kodi's own place is to be computed. Logs its
+   //! changes.
+@@ -290,6 +299,11 @@ protected:
+ 
+ private:
+   bool m_alwaysClip = false;
++  //! Hades: SetPictureDepth(), and the place of the picture where it is moved (GetVideoRect())
++  float m_pictureDepth = 0.0f;
++  bool m_movedInDepth = false;
++  CRect m_placeSource;
++  CRect m_placeDest;
+   //! Hades: the zoom to the active area (SetActiveAreaZoom()), whether the last place is it, and
+   //! what the log said last (a line only when it changes)
+   ACTIVEAREA::Decision m_activeArea;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 14120973db96dccdc7424aee6581c7e6f8409437..eb94539b8540ab8ebafb470ced71bd7aecc63f83 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -13,6 +13,7 @@
+ #include "OverlayRendererUtil.h"
+ #include "OverlayShape.h"
+ #include "ServiceBroker.h"
++#include "StereoPictureDepth.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
+@@ -770,6 +771,13 @@ void CRenderer::GetRenderState(COverlay* o, SRenderState& state) const
+     state.x += ACTIVEAREA::KeptInViewOffset(state.x, state.x + state.width, m_rv.x1, m_rv.x2);
+     state.y += ACTIVEAREA::KeptInViewOffset(state.y, state.y + state.height, m_rv.y1, m_rv.y2);
+   }
++  // Hades: ... and everything goes where the picture of this eye was moved, for the depth of the whole of it
++  if (m_pictureDepth != 0.0f)
++  {
++    CGraphicContext& gfx{CServiceBroker::GetWinSystem()->GetGfxContext()};
++    state.x += KODI::STEREODEPTH::EyeMove(gfx.GetStereoMode(), gfx.GetStereoView(), m_pictureDepth,
++                                          m_rd.Width());
++  }
+ }
+ 
+ float CRenderer::SubtitleDepth(const COverlay& o) const
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index 261851d8c4aa211db4637f674959d2a7c73c7547..23b8c89905b3d68acacd2fbe5a657380fcdfddc8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -178,6 +178,12 @@ namespace OVERLAY {
+      */
+     void SetMeasuredSubtitleDepth(std::optional<float> depth) { m_measuredDepth = depth; }
+ 
++    /*!
++     * \brief Hades: the depth of the whole 3D picture (StereoPictureDepth.h): all that is placed over
++     *        the video in depth is moved with it, on top of its own depth
++     */
++    void SetPictureDepth(float depth) { m_pictureDepth = depth; }
++
+     //! Hades: what subtitles are on the screen, for their depth to be chosen once for each one
+     struct SubtitleEvent
+     {
+@@ -415,6 +421,7 @@ namespace OVERLAY {
+     std::optional<int> m_subtitlePlaneOffset;
+     //! Hades: the depth measured from the picture (SetMeasuredSubtitleDepth())
+     std::optional<float> m_measuredDepth;
++    float m_pictureDepth{0.0f}; //!< Hades: SetPictureDepth()
+     //! Hades: the subtitles on screen (GetSubtitleEvent()): set by PrepareOverlays(), and their
+     //! place by the drawing of the left eye (or of the one picture)
+     bool m_subtitleVisible{false};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index e993986215cbc64ad3399da341a15565d4de1062..5d5a77f3a72fe755f3c21104bdd631ef3660bf6c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -16,6 +16,7 @@
+ #include "RenderQueueOrder.h"
+ #include "SceneAhead.h"
+ #include "ServiceBroker.h"
++#include "StereoPictureDepth.h"
+ #include "VideoInGuiPass.h"
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+@@ -589,6 +590,7 @@ void CRenderManager::StereoDepthFrame()
+   if (!m_pRenderer)
+   {
+     gfx.SetGuiDepthOverVideo(0.0f);
++    m_overlays.SetPictureDepth(0.0f); // (Hades: a disc's menu without a picture is in the plane of the screen)
+     return;
+   }
+ 
+@@ -599,6 +601,12 @@ void CRenderManager::StereoDepthFrame()
+   facts.fixedPixels = settings->GetInt(CSettings::SETTING_SUBTITLES_STEREOSCOPICDEPTH);
+   facts.mode = gfx.GetStereoMode();
+   facts.stereoVideo = StereoVideo(); // (Hades: under m_statelock)
++  // Hades: the depth of the whole picture, before its place is asked below
++  facts.pictureDepth =
++      facts.stereoVideo ? PictureDepth(settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADES3DDEPTH))
++                        : 0.0f;
++  m_pRenderer->SetPictureDepth(facts.pictureDepth);
++  m_overlays.SetPictureDepth(facts.pictureDepth);
+   // the video of a renderer that composites the interface over it (HDR) is drawn after the
+   // interface's passes (RenderEx(), for each eye: CApplication::Render()), under the interface
+   facts.drawnInGuiPass = m_pRenderer->IsGuiLayer();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.cpp
+index 08c19884b2b9a9584896c77bd46c6ad7736d92df..c44c608010f1b23b43a9eeffd544362d34927b75 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.cpp
+@@ -141,6 +141,7 @@ CStereoDepthMeter::Depths CStereoDepthMeter::Frame(const Facts& facts)
+ 
+   const bool threeD = facts.stereoVideo && facts.mode != RenderStereoMode::OFF &&
+                       facts.mode != RenderStereoMode::MONO;
++  m_pictureDepth = threeD ? facts.pictureDepth : 0.0f;
+   const bool measurable = threeD && Measurable(facts);
+   if (!threeD)
+     m_source = DepthSource::NONE;
+@@ -161,7 +162,10 @@ CStereoDepthMeter::Depths CStereoDepthMeter::Frame(const Facts& facts)
+       ++m_generation;
+     }
+     m_measure = false;
+-    return {};
++    // (not measured: only in front of a picture that was brought nearer)
++    Depths unmeasured;
++    unmeasured.guiPixels = std::max(m_pictureDepth, 0.0f) * 0.5f * facts.destWidth;
++    return unmeasured;
+   }
+   m_measure = true;
+ 
+@@ -174,7 +178,8 @@ CStereoDepthMeter::Depths CStereoDepthMeter::Frame(const Facts& facts)
+       m_pending.pop_front();
+     if (!m_pending.empty() && m_pending.front().tag == tag)
+     {
+-      Submit({m_generation, m_pending.front().t, m_pending.front().area, std::move(rgba)});
++      Submit({m_generation, m_pending.front().t, m_pending.front().area,
++              m_pending.front().pictureDepth, std::move(rgba)});
+       m_pending.pop_front();
+     }
+     rgba = {};
+@@ -215,7 +220,10 @@ CStereoDepthMeter::Depths CStereoDepthMeter::Frame(const Facts& facts)
+            facts.sourceWidth > 0.0f)
+     subtitles = 2.0f * static_cast<float>(*facts.discOffset) / facts.sourceWidth;
+ 
+-  depths.guiPixels = m_planner.Gui(now, facts.guiShown, subtitles) * 0.5f * facts.destWidth;
++  // the interface goes with the picture as the subtitles do, but never behind the screen
++  depths.guiPixels =
++      std::max(m_planner.Gui(now, facts.guiShown, subtitles) + m_pictureDepth, 0.0f) * 0.5f *
++      facts.destWidth;
+   return depths;
+ }
+ 
+@@ -300,7 +308,7 @@ void CStereoDepthMeter::AfterVideo(
+     m_broken = why;
+     return;
+   }
+-  m_pending.push_back({m_tag, now, SubtitleArea()});
++  m_pending.push_back({m_tag, now, SubtitleArea(), m_pictureDepth});
+   m_lastPicture = picture;
+   m_lastCopy = now;
+ }
+@@ -359,6 +367,12 @@ void CStereoDepthMeter::Work()
+     // is never taken as farther than that part (measured so on MV-HEVC conformance stream C)
+     if (result.area && (!result.whole || *result.whole < *result.area))
+       result.whole = result.area;
++    // (Hades: what was given to the whole picture is no depth of its own: the planner keeps the film's, and a
++    // change of the setting needs no new measure)
++    if (result.area)
++      *result.area -= job.pictureDepth;
++    if (result.whole)
++      *result.whole -= job.pictureDepth;
+     const Signature now = SignatureOf(left);
+     result.cut = IsCut(before, now);
+     before = now;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.h b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.h
+index 0ef57c777b70923f6cbd374487423258d3ac4cb8..084b20567738cf9424b53a0e920e0d3e75248433 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.h
+@@ -68,11 +68,14 @@ public:
+     uint64_t subtitleEvent{0};
+     std::optional<CRect> subtitleArea; //!< where they were drawn, in pixels of the screen
+     bool guiShown{false}; //!< the interface was drawn over the video in the frame before
++    //! the depth given to the whole picture (StereoPictureDepth.h), a share of its width, more is nearer
++    float pictureDepth{0.0f};
+   };
+ 
+   struct Depths
+   {
+-    //! the depth of the subtitles (a share of the width of the picture), where measured
++    //! the depth of the subtitles (a share of the width of the picture), where measured: in the picture
++    //! as the film has it, without Facts::pictureDepth, which moves them with the picture
+     std::optional<float> subtitles;
+     //! the shift of each eye's interface over the video, in pixels of the screen
+     float guiPixels{0.0f};
+@@ -109,6 +112,7 @@ private:
+     uint64_t generation{0};
+     double t{0.0};
+     Area area;
++    float pictureDepth{0.0f}; //!< Facts::pictureDepth as it was drawn
+     std::vector<uint8_t> rgba; //!< as CStereoDepthCapture::Collect() gives it
+   };
+   struct Result
+@@ -124,6 +128,7 @@ private:
+     uint64_t tag{0};
+     double t{0.0};
+     Area area;
++    float pictureDepth{0.0f};
+   };
+ 
+   void Work();
+@@ -144,6 +149,7 @@ private:
+   double m_lastPicture{-1.0};
+   double m_lastCopy{-1.0};
+   uint64_t m_tag{0};
++  float m_pictureDepth{0.0f};
+   std::deque<Pending> m_pending;
+   CRect m_copied; //!< the part of the eye's screen copied, in its pixels
+   std::optional<CRect> m_subtitleArea; //!< the last place of the subtitles, in the same pixels
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StereoPictureDepth.h b/xbmc/cores/VideoPlayer/VideoRenderers/StereoPictureDepth.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7db07928f54d5c377c5c63740019a3ce0a55c9b2
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StereoPictureDepth.h
+@@ -0,0 +1,89 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "rendering/RenderSystemTypes.h"
++
++#include <algorithm>
++#include <cmath>
++
++/*!
++ * \file
++ * \brief Hades: the depth of a whole 3D picture (the setting videoplayer.hades3ddepth): the picture of
++ *        each eye is moved to one side, half of the way each, so that all of the film comes nearer or
++ *        goes farther. Nothing of Kodi is here: a host test runs it.
++ *
++ * Why: how far a thing is seen depends on the distance between its two pictures as they lie on the
++ * screen. The film gives it as a share of the width, so on a wide screen all of it moves behind the
++ * plane that its makers chose, and on a small one it comes together. A film can also come with its two
++ * pictures badly placed.
++ *
++ * Where one eye's picture is moved to a side, that eye has nothing to see at the other one. Nothing is
++ * made up there, no picture is enlarged to cover it, and it is not left black in one eye alone, which
++ * the eyes would fight over: both eyes lose the same strip at each side, half of the move, at most a
++ * hundredth of the width. All that is left is seen by both, in the same frame. The move is of whole pixels of
++ * the output, so a picture drawn one pixel to one stays so.
++ */
++namespace KODI::STEREODEPTH
++{
++
++//! The setting goes from minus this (farther) to this (nearer), in thousandths of the width of the picture. With 2 %
++//! more behind the screen than the film has, what the film shows at infinity is still within the distance between
++//! two eyes on a screen 1.5 m wide; the same 2 % is the most in front of the screen that a subtitle is brought to
++//! (PlannerParams::comfort)
++constexpr int PICTURE_DEPTH_LIMIT = 20;
++
++//! The value of the setting as a crossed disparity: a share of the width of the picture, more is nearer
++constexpr float PictureDepth(int setting)
++{
++  return static_cast<float>(std::clamp(setting, -PICTURE_DEPTH_LIMIT, PICTURE_DEPTH_LIMIT)) / 1000.0f;
++}
++
++/*!
++ * \brief How far the picture of an eye is moved to the right (to the left where negative), in whole pixels
++ *        of the output: 0 where the two eyes are not both shown
++ * \param width the width of the picture of an eye as it is drawn
++ */
++inline float EyeMove(RenderStereoMode mode, RenderStereoView view, float depth, float width)
++{
++  if (depth == 0.0f || (view != RenderStereoView::LEFT && view != RenderStereoView::RIGHT) ||
++      mode == RenderStereoMode::OFF || mode == RenderStereoMode::MONO)
++    return 0.0f;
++  const float move = std::round(0.5f * depth * width);
++  return view == RenderStereoView::LEFT ? move : -move;
++}
++
++/*!
++ * \brief The picture of an eye moved: what of it is drawn, and where
++ * \param sourceX1, sourceX2 of the eye's picture, in its own pixels
++ * \param destX1, destX2 where it is drawn, in pixels of the output
++ * \return false where nothing changes
++ */
++inline bool MoveEye(RenderStereoMode mode,
++                    RenderStereoView view,
++                    float depth,
++                    float& sourceX1,
++                    float& sourceX2,
++                    float& destX1,
++                    float& destX2)
++{
++  const float width = destX2 - destX1;
++  const float move = EyeMove(mode, view, depth, width);
++  const float cut = std::abs(move);
++  if (cut == 0.0f || width <= 4.0f * cut)
++    return false;
++  const float scale = (sourceX2 - sourceX1) / width;
++  sourceX1 += (cut - move) * scale;
++  sourceX2 -= (cut + move) * scale;
++  destX1 += cut;
++  destX2 -= cut;
++  return true;
++}
++
++} // namespace KODI::STEREODEPTH
+diff --git a/xbmc/guilib/StereoscopicsManager.cpp b/xbmc/guilib/StereoscopicsManager.cpp
+index e4aa291c3ff9e1afeb570fe8da8075f7c78dcf23..740f8109402dc6b6d25fb854a2b8e49449a9aa57 100644
+--- a/xbmc/guilib/StereoscopicsManager.cpp
++++ b/xbmc/guilib/StereoscopicsManager.cpp
+@@ -20,10 +20,14 @@
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "cores/DataCacheCore.h"
++#include "cores/VideoPlayer/VideoRenderers/StereoPictureDepth.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "dialogs/GUIDialogSelect.h"
++#include "dialogs/GUIDialogSlider.h"
++#include "guilib/GUISliderControl.h"
+ #include "guilib/GUIUtils.h"
+ #include "guilib/GUIWindowManager.h"
++#include "guilib/ISliderCallback.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "messaging/ApplicationMessenger.h"
+@@ -42,6 +46,7 @@
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <cmath>
+ #include <stdlib.h>
+ #include <utility>
+ 
+@@ -707,6 +712,49 @@ void CStereoscopicsManager::SwapEyes()
+                                         strings.Get(told));
+ }
+ 
++namespace
++{
++//! Hades: the slider of the depth of the whole 3D picture: what it shows is what is seen
++class CPictureDepthSlider : public ISliderCallback
++{
++public:
++  void OnSliderChange(void* data, CGUISliderControl* slider) override
++  {
++    const int value = static_cast<int>(std::lround(slider->GetFloatValue()));
++    slider->SetTextValue(StringUtils::Format("{}", value));
++    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++    if (settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADES3DDEPTH) != value)
++      settings->SetInt(CSettings::SETTING_VIDEOPLAYER_HADES3DDEPTH, value);
++  }
++};
++} // namespace
++
++void CStereoscopicsManager::AskPictureDepth()
++{
++  auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  if (!KODI::GUILIB::STEREO_OUTPUT::TwoEyes(
++          CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode()))
++  {
++    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, strings.Get(36501),
++                                          strings.Get(66966));
++    return;
++  }
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const int before = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADES3DDEPTH);
++  constexpr float LIMIT = static_cast<float>(KODI::STEREODEPTH::PICTURE_DEPTH_LIMIT);
++  CPictureDepthSlider callback;
++  CGUIDialogSlider::ShowAndGetInput(strings.Get(66964), static_cast<float>(before), -LIMIT, 1.0f,
++                                    LIMIT, &callback);
++  const int now = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADES3DDEPTH);
++  if (now == before)
++    return;
++  settings->Save();
++  CLog::Log(LOGINFO,
++            "StereoscopicsManager: the depth of the whole 3D picture is {} thousandths of its width now "
++            "(it was {}): more is nearer",
++            now, before);
++}
++
+ bool CStereoscopicsManager::EyesSwapped() const
+ {
+   return CServiceBroker::GetWinSystem()->GetGfxContext().EyesSwapped();
+@@ -792,6 +840,11 @@ bool CStereoscopicsManager::OnAction(const CAction &action)
+     SwapEyes();
+     return true;
+   }
++  else if (action.GetID() == ACTION_STEREO_PICTURE_DEPTH) // (Hades)
++  {
++    AskPictureDepth();
++    return true;
++  }
+   else if (action.GetID() == ACTION_STEREOMODE_SET)
+   {
+     auto stereoMode = ConvertStringToGuiStereoMode(action.GetName());
+diff --git a/xbmc/guilib/StereoscopicsManager.h b/xbmc/guilib/StereoscopicsManager.h
+index 6fb92731de1bd6ec6f0e2135d3393ba7a99d33a2..4ec9334ff40d330cc4f266ec91930c91e1ae4a21 100644
+--- a/xbmc/guilib/StereoscopicsManager.h
++++ b/xbmc/guilib/StereoscopicsManager.h
+@@ -84,6 +84,12 @@ public:
+    *        3D is shown (on the GUI thread)
+    */
+   void SwapEyes();
++  /*!
++   * \brief Hades: the depth of the whole 3D picture, asked with a slider over the video, which follows it
++   *        as it moves (ACTION_STEREO_PICTURE_DEPTH); kept as the setting videoplayer.hades3ddepth when the
++   *        slider is closed. Only said, that nothing is shown in 3D, while nothing is (on the GUI thread)
++   */
++  void AskPictureDepth();
+   //! Hades: whether they are swapped now
+   bool EyesSwapped() const;
+ 
+diff --git a/xbmc/input/actions/ActionIDs.h b/xbmc/input/actions/ActionIDs.h
+index 0afc7694ba0eead3d35681043590882248cf1c81..5cbbb8b5428ea39e0b4a24b29ca78c22e47640e6 100644
+--- a/xbmc/input/actions/ActionIDs.h
++++ b/xbmc/input/actions/ActionIDs.h
+@@ -496,6 +496,9 @@ constexpr const int ACTION_DISC_COMMENTARY = 298;
+ //! Hades: each eye of a 3D output is given the picture of the other one, until pressed again or Kodi ends
+ constexpr const int ACTION_STEREO_SWAP_EYES = 297;
+ 
++//! Hades: a slider over the video for the depth of the whole 3D picture (videoplayer.hades3ddepth)
++constexpr const int ACTION_STEREO_PICTURE_DEPTH = 296;
++
+ // Voice actions
+ constexpr const int ACTION_VOICE_RECOGNIZE = 300;
+ 
+diff --git a/xbmc/input/actions/ActionTranslator.cpp b/xbmc/input/actions/ActionTranslator.cpp
+index 01de224068d52f6ebb5b079ada94492509d92665..f6f7862fd36a070ff632b885daaf015ed9c933d7 100644
+--- a/xbmc/input/actions/ActionTranslator.cpp
++++ b/xbmc/input/actions/ActionTranslator.cpp
+@@ -217,6 +217,7 @@ constexpr auto ActionMappings = make_map<ActionName, ActionID>({
+     {"togglestereomode", ACTION_STEREOMODE_TOGGLE},
+     {"stereomodetomono", ACTION_STEREOMODE_TOMONO},
+     {"stereoswapeyes", ACTION_STEREO_SWAP_EYES}, // Hades
++    {"stereopicturedepth", ACTION_STEREO_PICTURE_DEPTH}, // Hades
+ 
+     // HDR display support
+     {"hdrtoggle", ACTION_HDR_TOGGLE},
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 261fa236fad907f88e2dbeb641add53398043e23..b01c72d96204a9773e25fd6d0a91c383e7fa581c 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -333,6 +333,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadessharpness",
+     "videoplayer.hadesfilmfields",
+     "videoplayer.hadesgpuclock",
++    "videoplayer.hades3ddepth",
+     "videoplayer.hades3dmvc",
+     "videoplayer.hades3dmvcbase",
+     // Player > Discs
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index aefc29ea9ed5495dcc1c891658f5ca96fd2ccea9..94346ec0bc7397a095fc382e657d09c4154a9c5c 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -162,6 +162,9 @@ public:
+   //! H.264 MVC) are decoded, and it is shown as a stereoscopic video (0: never, 1: where the
+   //! display says that it takes 3D, 2: always; see KODI::MULTIVIEW)
+   static constexpr auto SETTING_VIDEOPLAYER_HADES3DMVC = "videoplayer.hades3dmvc";
++  //! Hades: the depth of the whole 3D picture, in thousandths of its width, more is nearer; the
++  //! limits are KODI::STEREODEPTH::PICTURE_DEPTH_LIMIT (StereoPictureDepth.h)
++  static constexpr auto SETTING_VIDEOPLAYER_HADES3DDEPTH = "videoplayer.hades3ddepth";
+   //! Hades: ask which edition to play when a Matroska file has several (MatroskaEditionChoice)
+   static constexpr auto SETTING_VIDEOPLAYER_HADESMKVEDITIONS = "videoplayer.hadesmkveditions";
+   //! Hades: the settings of films and episodes from add-ons kept by what they are (FilmMemory.h)
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index 8945fec3b4e901dcc08a6e78ff0adcc224c0803d..bcf7d9f35f59c78cbea7d33f766b64aaf6a5d15e 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -13,6 +13,7 @@
+ #include "addons/Skin.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "cores/VideoPlayer/VideoRenderers/StereoPictureDepth.h"
+ #include "dialogs/GUIDialogYesNo.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -77,6 +78,7 @@
+ #define SETTING_VIDEO_STEREOSCOPICMODE    "video.stereoscopicmode"
+ #define SETTING_VIDEO_STEREOSCOPICINVERT  "video.stereoscopicinvert"
+ #define SETTING_VIDEO_HADES_SWAP_EYES     "video.hadesswapeyes"
++#define SETTING_VIDEO_HADES_3D_DEPTH      "video.hades3ddepth"
+ 
+ #define SETTING_VIDEO_MAKE_DEFAULT        "video.save"
+ #define SETTING_VIDEO_CALIBRATION         "video.calibration"
+@@ -268,6 +270,18 @@ void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSett
+   // Hades: the eyes of everything that is drawn, until Kodi ends (not kept with the video)
+   else if (settingId == SETTING_VIDEO_HADES_SWAP_EYES)
+     CServiceBroker::GetGUI()->GetStereoscopicsManager().SwapEyes();
++  // Hades: the depth of the whole 3D picture: the setting of Player > Videos, seen as it moves
++  else if (settingId == SETTING_VIDEO_HADES_3D_DEPTH)
++    m_pictureDepthChanged |= CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(
++        CSettings::SETTING_VIDEOPLAYER_HADES3DDEPTH,
++        std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
++}
++
++void CGUIDialogVideoSettings::OnDeinitWindow(int nextWindowID)
++{
++  CGUIDialogSettingsManualBase::OnDeinitWindow(nextWindowID);
++  if (std::exchange(m_pictureDepthChanged, false))
++    CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
+ }
+ 
+ void CGUIDialogVideoSettings::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
+@@ -583,6 +597,14 @@ void CGUIDialogVideoSettings::InitializeSettings()
+             KODI::GUILIB::STEREO_OUTPUT::TwoEyes(
+                 CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode()),
+             66959);
++  AddSlider(groupStereoscopic, SETTING_VIDEO_HADES_3D_DEPTH, 66964, SettingLevel::Basic,
++            CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++                CSettings::SETTING_VIDEOPLAYER_HADES3DDEPTH),
++            "{}", -KODI::STEREODEPTH::PICTURE_DEPTH_LIMIT, 1, KODI::STEREODEPTH::PICTURE_DEPTH_LIMIT,
++            66964, usePopup, false,
++            KODI::GUILIB::STEREO_OUTPUT::TwoEyes(
++                CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode()),
++            66965);
+ 
+   // general settings
+   AddButton(groupSaveAsDefault, SETTING_VIDEO_MAKE_DEFAULT, 12376, SettingLevel::Basic);
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.h b/xbmc/video/dialogs/GUIDialogVideoSettings.h
+index d4e059deeec4ae09ac2154a285603925cded78aa..3d7ad1142aaeb10b2961004e223ee21d979c34c5 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.h
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.h
+@@ -99,6 +99,7 @@ protected:
+   bool AllowResettingSettings() const override { return false; }
+   bool Save() override;
+   void SetupView() override;
++  void OnDeinitWindow(int nextWindowID) override; // (Hades)
+ 
+   // specialization of CGUIDialogSettingsManualBase
+   void InitializeSettings() override;
+@@ -106,6 +107,7 @@ protected:
+ private:
+   int m_videoStream;
+   bool m_viewModeChanged = false;
++  bool m_pictureDepthChanged = false; //!< Hades: videoplayer.hades3ddepth, saved as the dialog closes
+   int m_dvOutput = 0; //!< Hades: the output chosen for the video (DVBRIDGE::OutputChoice)
+   int m_pictureProfile = -1; //!< Hades: the picture profile chosen (-1 automatic, -2 none, or its place)
+ #ifdef HAVE_DVBRIDGE
