@@ -1,0 +1,557 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:32:24 +0000
+Subject: [PATCH] colorspace: the tone mapping in light, its tables read by
+ the bits of floats
+
+Where the tone curve is read from its table in light (libplacebo-9991),
+each pixel went through scales and branches that the tables do not need:
+
+- the two tables of PQ (libplacebo-9982) chose among kinds of cells. Each
+  now has a cell for every 1/256 of every octave, found by the bits of the
+  float alone, with a cubic for the EOTF and a quadratic for its inverse:
+  within 2.5e-4 of a 12-bit code, 2e-5 in the mean square, rounding of the
+  GPU included;
+- the light between them is in units of 10000 cd/m^2, which is what the
+  tables take and give, not scaled to those of SDR white and back;
+- the film response is blended in one step from the light of the cones;
+- the exposure goes with the matrix that follows.
+
+And the table of the curve is more exact: 64 cells to an octave, not 16,
+by the bits of the light plus 2^-40, and the curve asked for in the scale
+of its own function. ST 2094-10 is defined in cd/m^2, and going there from
+PQ in single precision was most of its error.
+
+The curves, the response and the gamut are the same functions as before.
+Measured on Mesa's software OpenGL ES (llvmpipe through zink) against the
+same mapping in double precision, curve included, on 12 charts of 262144
+pixels in 47 mappings (stage tonelight of the render tests), the mean
+error in 12-bit codes, before and after:
+ - to 1000 cd/m^2, spline: 0.0001 to 0.0005, the same;
+ - to 600 cd/m^2, BT.2390: 0.0002 to 0.0009, now 0.0001 to 0.0005;
+ - to 400 cd/m^2, ST 2094-10: 0.0036 to 0.0053, now 0.0001 to 0.0027;
+ - to 150 cd/m^2, spline: 0.0001 to 0.0002, the same or less;
+ - to SDR of 100 and 203 cd/m^2: 0.0004 to 0.0014, now 0.0003 to 0.0012;
+ - with the table of the gamut mapping: 0.0004 to 0.0020, now 0.0004 to
+   0.0018.
+It is no higher in any of the 47. The furthest value, as light and in
+roundings of the brightest channel, is nearer in 46 and 0.4 % further in
+one. Neutral greys keep within 0.014 of a code of neutral (0.015 before),
+and no ramp steps back by more than 0.0024.
+
+Making the table takes 0.04 to 0.32 ms of a processor for a scene.
+
+License: LGPL-2.1-or-later, that of libplacebo and of the files changed,
+whose notices stay as they are.
+---
+
+diff --git a/src/colorspace.h b/src/colorspace.h
+index 5a13103..24576fd 100644
+--- a/src/colorspace.h
++++ b/src/colorspace.h
+@@ -58,8 +58,8 @@ static const float SLOG_A = 0.432699,
+ // that code. Normalizes `repr->bits` like pl_color_repr_normalize().
+ float pl_color_repr_code_scale(struct pl_color_repr *repr, int *out_depth);
+ 
+-// Hades: the tone curve at num inputs of any order and spacing, in place: from
+-// params->input_scaling to params->output_scaling, as pl_tone_map_generate()
+-// makes a table of evenly spaced ones
++// Hades: the tone curve at num inputs of any order and spacing, in place, in and
++// out in the scaling of its function (params->function->scaling), so that the
++// caller chooses with which precision it goes there and back
+ struct pl_tone_map_params;
+ void pl_tone_map_points(float *x, size_t num, const struct pl_tone_map_params *params);
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+index 6a01bca..77641df 100644
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -79,54 +79,47 @@ static ident_t pq_each(pl_shader sh, ident_t f1, int comps, const char *name)
+     return f;
+ }
+ 
+-// Hades: the EOTF of e, clamped to [0, 1] as sh_pq_eotf() clamps it, from the
+-// table (pq_tables_make()): the cell of e (of 1/4096 from 2^-6 on, of 1/256 of
+-// its octave from 2^-22 to 2^-6, by the bits of its float, 0 below) and the
+-// quadratic of the cell. No pow(), exp(), log() or division.
+-static ident_t pq_eotf_table(pl_shader sh, int comps)
+-{
+-    ident_t f1 = sh_fresh(sh, "pq_eotf_t");
+-    GLSLH("float "$"(float e)                                                   \n"
++// Hades: a function of one component from its table (pq_tables_make()): the cell
++// is what the bits of `x`, a positive float below 2, have above their lowest 15:
++// its exponent, the row, and 8 bits of its mantissa, the column; and those 15, as
++// they are, the place in it. `sum` is of the four numbers q of the cell and that
++// t. No pow(), exp(), log(), division or branch.
++static ident_t pq_table_fun(pl_shader sh, int i, const char *name,
++                            const char *x, const char *sum)
++{
++    ident_t f1 = sh_fresh(sh, name);
++    GLSLH("float "$"(float v)                                                   \n"
+           "{                                                                     \n"
+-          "    e = clamp(e, 0.0, 1.0);                                           \n"
+-          "    float f = e * 4096.0;                                             \n"
+-          "    int ju = min(int(f), 4095);                                       \n"
+-          "    uint b = floatBitsToUint(e);                                      \n"
+-          "    bool uni = e >= 0.015625, zero = e < 2.384185791015625e-07;       \n"
+-          "    int j = uni ? ju : zero ? 0 : int(b >> 15u) - 22784;              \n"
+-          "    float t = uni ? f - float(ju)                                     \n"
+-          "            : zero ? 0.0 : float(b & 32767u) * 3.0517578125e-05;      \n"
+-          "    vec4 q = texelFetch("$", ivec2(j & 255, j >> 8), 0);              \n"
+-          "    return q.x + t * (q.y + t * q.z);                                 \n"
++          "    uint b = floatBitsToUint(%s);                                     \n"
++          "    vec4 q = texelFetch("$", ivec2((b >> 15u) & 255u, b >> 23u), 0);  \n"
++          "    float t = float(b & 32767u);                                      \n"
++          "    return %s;                                                        \n"
+           "}                                                                     \n",
+-          f1, pq_table(sh, 0));
+-    return pq_each(sh, f1, comps, "pq_eotf_t3");
++          f1, x, pq_table(sh, i), sum);
++    return f1;
++}
++
++// Hades: the EOTF of e, clamped to [0, 1] as sh_pq_eotf() clamps it: the cell of
++// e + 2^-22, so that the cells grow narrower towards 0 without an end
++static ident_t pq_eotf_table(pl_shader sh, int comps)
++{
++    return pq_each(sh, pq_table_fun(sh, 0, "pq_eotf_t",
++                                    "clamp(v, 0.0, 1.0) + 2.384185791015625e-07",
++                                    "q.x + t * (q.y + t * (q.z + t * q.w))"),
++                   comps, "pq_eotf_t3");
+ }
+ 
+ static ident_t pq_eotf_inv_pow(pl_shader sh, int comps);
+ 
+-// Hades: the inverse EOTF of max(x, 0), as sh_pq_eotf_inv() takes it, from the
+-// table (pq_tables_make()): the cell of 1/128 of its octave (by the bits of its
+-// float; 0 and what a GPU flushes to 0, the value of 0), its value at the start
+-// held as hi + lo, and the quadratic of the rest. From 2 on (20000 cd/m^2, which
+-// no picture reaches) by pow(), as before.
++// Hades: the inverse EOTF of max(x, 0), as sh_pq_eotf_inv() takes it, the value
++// at the start of the cell held as hi + lo; what is past 2 (20000 cd/m^2, twice
++// what PQ goes to) as 2, whose signal is above 1 too
+ static ident_t pq_eotf_inv_table(pl_shader sh, int comps)
+ {
+-    ident_t f1 = sh_fresh(sh, "pq_eotf_inv_t");
+-    GLSLH("float "$"(float x)                                                   \n"
+-          "{                                                                     \n"
+-          "    float v = max(x, 0.0);                                            \n"
+-          "    if (!(v < 2.0))                                                   \n"
+-          "        return "$"(v);                                                \n"
+-          "    uint b = floatBitsToUint(v);                                      \n"
+-          "    bool tiny = b < 8388608u;                                         \n"
+-          "    int k = tiny ? 16383 : int(b >> 16u) - 128;                       \n"
+-          "    float t = tiny ? 0.0 : float(b & 65535u) * 1.52587890625e-05;     \n"
+-          "    vec4 q = texelFetch("$", ivec2(k & 255, k >> 8), 0);              \n"
+-          "    return q.x + (q.y + t * (q.z + t * q.w));                         \n"
+-          "}                                                                     \n",
+-          f1, pq_eotf_inv_pow(sh, 1), pq_table(sh, 1));
+-    return pq_each(sh, f1, comps, "pq_eotf_inv_t3");
++    return pq_each(sh, pq_table_fun(sh, 1, "pq_eotf_inv_t",
++                                    "clamp(v, 0.0, 1.99999988079071044921875)",
++                                    "q.x + (q.y + t * (q.z + t * q.w))"),
++                   comps, "pq_eotf_inv_t3");
+ }
+ 
+ // SMPTE ST 2084 EOTF
+@@ -1508,60 +1501,64 @@ static void pq_quadratic(double (*f)(double), double x0, double x1, double q[3])
+     q[2] = 2 * (a + b) - 4 * m;
+ }
+ 
++// ... and as the cubic through its ends and the points a quarter from them
++static void pq_cubic(double (*f)(double), double x0, double x1, double q[4])
++{
++    const double w = x1 - x0, a = f(x0);
++    const double d1 = (f(x0 + 0.25 * w) - a) / 0.25, // q[1] + t (q[2] + t q[3])
++                 d2 = (f(x0 + 0.75 * w) - a) / 0.75,
++                 d3 = f(x1) - a;
++    const double e1 = (d2 - d1) / 0.5, e2 = (d3 - d2) / 0.25;
++    q[0] = a;
++    q[3] = (e2 - e1) / 0.75;
++    q[2] = e1 - q[3];
++    q[1] = d1 - 0.25 * (q[2] + 0.25 * q[3]);
++}
++
+ // Hades: the two PQ tables of the colour mapping, made once in double
+ // precision, so that no pow() of the GPU enters the curves (its precision is
+-// each GPU's own). The EOTF, 256 x 32 RGBA32F: a quadratic in each cell of
+-// 1/4096 of [2^-6, 1] (cells 64 to 4095) and of 1/256 of each octave of
+-// [2^-22, 2^-6) (cells 4096 on, found from the bits of the float), 0 below
+-// 2^-22 (ST 2084 gives 0 up to 2^-20.4). The inverse EOTF, 256 x 64 RGBA32F: a
+-// cell for each 1/128 of an octave of [2^-126, 2), its value at the start of
+-// the cell held as two floats (hi + lo) and a quadratic for the rest; cell
+-// 16383 holds the value of 0. Against ST 2084 in double precision, with the
+-// entries in floats: within 6.2e-8 of Y (relative, where Y > 1e-6) and within
+-// 3.5e-6 of a 12-bit code respectively; the evaluation in floats adds its own
+-// rounding (the same tables as the IPT tunnel of LibreELEC Hades' bridge).
++// each GPU's own). Each is 256 x 128 RGBA32F, a cell for each 1/256 of each
++// octave of the positive floats below 2 (pq_table_fun()), with the powers of t in
++// units of 2^-15. The EOTF: a cubic, of e + 2^-22, which goes from the cell of
++// 2^-22 to that of 1. The inverse EOTF: the value at the start of the cell held as
++// two floats (hi + lo) and a quadratic for the rest; the cells of 0 and of the
++// floats that a GPU may flush to it hold the value of 0. Against ST 2084 in double
++// precision, the rounding of the evaluation in floats included, both are within
++// 2.5e-4 of a 12-bit code (rms 2e-5).
+ static bool pq_tables_make(pl_gpu gpu, struct sh_color_map_obj *obj)
+ {
+     pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+     if (!fmt)
+         return false;
+-    float *e = calloc((size_t) 256 * 32 * 4, sizeof(float));
+-    float *o = calloc((size_t) 256 * 64 * 4, sizeof(float));
++    const int w = 256, h = 128;
++    float *e = calloc((size_t) w * h * 4, sizeof(float));
++    float *o = calloc((size_t) w * h * 4, sizeof(float));
+     bool ok = e && o;
+-    for (int j = 64; ok && j < 8192; j++) {
+-        double x0, x1, q[3];
+-        if (j < 4096) {
+-            x0 = j / 4096.0;
+-            x1 = (j + 1) / 4096.0;
++    for (int k = 0; ok && k < w * h; k++) {
++        const double s = ldexp(1.0, (k >> 8) - 127), from = 0x1p-22;
++        const double x0 = s * (1.0 + (k & 255) / 256.0), x1 = x0 + s / 256.0;
++        double q[4];
++        if (x0 >= from && x0 <= 1.0) {
++            pq_cubic(pq_eotf_d, x0 - from, x1 - from, q);
++            for (int i = 0; i < 4; i++)
++                e[4 * k + i] = (float) ldexp(q[i], -15 * i);
++        }
++        if (k < 256) {
++            q[0] = pq_eotf_inv_d(0.0);
++            q[1] = q[2] = 0.0;
+         } else {
+-            const double s = ldexp(1.0, ((j - 4096) >> 8) - 22);
+-            x0 = s * (1.0 + ((j - 4096) & 255) / 256.0);
+-            x1 = x0 + s / 256.0;
++            pq_quadratic(pq_eotf_inv_d, x0, x1, q);
+         }
+-        pq_quadratic(pq_eotf_d, x0, x1, q);
+-        for (int i = 0; i < 3; i++)
+-            e[4 * j + i] = (float) q[i];
+-    }
+-    for (int k = 0; ok && k < 16256; k++) {
+-        const double s = ldexp(1.0, (k >> 7) - 126);
+-        const double x0 = s * (1.0 + (k & 127) / 128.0);
+-        double q[3];
+-        pq_quadratic(pq_eotf_inv_d, x0, x0 + s / 128.0, q);
+         o[4 * k + 0] = (float) q[0];
+         o[4 * k + 1] = (float) (q[0] - (double) o[4 * k]);
+-        o[4 * k + 2] = (float) q[1];
+-        o[4 * k + 3] = (float) q[2];
+-    }
+-    if (ok) {
+-        const double z = pq_eotf_inv_d(0.0);
+-        o[4 * 16383 + 0] = (float) z;
+-        o[4 * 16383 + 1] = (float) (z - (double) o[4 * 16383]);
++        o[4 * k + 2] = (float) ldexp(q[1], -15);
++        o[4 * k + 3] = (float) ldexp(q[2], -30);
+     }
+     if (ok) {
+         obj->pq_eotf = pl_tex_create(gpu, pl_tex_params(
+-            .w = 256, .h = 32, .format = fmt, .sampleable = true, .initial_data = e));
++            .w = w, .h = h, .format = fmt, .sampleable = true, .initial_data = e));
+         obj->pq_oetf = pl_tex_create(gpu, pl_tex_params(
+-            .w = 256, .h = 64, .format = fmt, .sampleable = true, .initial_data = o));
++            .w = w, .h = h, .format = fmt, .sampleable = true, .initial_data = o));
+         ok = obj->pq_eotf && obj->pq_oetf;
+     }
+     free(e);
+@@ -2307,45 +2304,73 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
+ }
+ 
+ // Hades: the tone curve from light to light, as one table: what goes into the
+-// curve is taken to PQ, through it and back to light. Its cells are of 1/16 of
+-// each of the 40 octaves below the input's peak, which is where a cell ends
+-// (the curve is flat from there on), and hold the quadratic through their ends
+-// and their middle, made in double precision but for the curve itself. Entry 0
+-// is what is below those octaves, and the last one the peak.
+-enum { TONE_CELLS = 16, TONE_OCTAVES = 40,
+-       TONE_ENTRIES = 1 + TONE_CELLS * TONE_OCTAVES + 1 };
++// curve is taken to the scale of its function, through it and back to light. Its
++// cells are those of v + 2^-TONE_OCTAVES, v the light as a share of the input's
++// peak, by the bits of that float: 1/64 of each octave up to 1, which is where a
++// cell ends (the curve is flat from the peak on). They hold the quadratic through
++// their ends and their middle, made in double precision but for the function
++// itself, with the powers of t in units of 2^-17; the last one is the peak.
++enum { TONE_CELLS = 64, TONE_OCTAVES = 40,
++       TONE_ENTRIES = TONE_CELLS * TONE_OCTAVES + 1 };
+ 
+ // The light at the start of entry i, as a share of the input's peak
+ static double tone_light_start(int i)
+ {
+-    if (i < 1)
+-        return 0.0;
+-    return ldexp(1.0 + ((i - 1) % TONE_CELLS) / (double) TONE_CELLS,
+-                 (i - 1) / TONE_CELLS - TONE_OCTAVES);
++    const double from = ldexp(1.0, -TONE_OCTAVES);
++    return PL_MIN(ldexp(from * (1.0 + (i % TONE_CELLS) / (double) TONE_CELLS),
++                        i / TONE_CELLS) - from, 1.0);
++}
++
++// ... and a light (1 = 10000 cd/m^2) in the scale of a function, and back
++static double tone_from_light(enum pl_hdr_scaling scaling, double y)
++{
++    switch (scaling) {
++    case PL_HDR_NITS:   return y * 10000.0;
++    case PL_HDR_NORM:   return y * 10000.0 / PL_COLOR_SDR_WHITE;
++    case PL_HDR_SQRT:   return sqrt(y * 10000.0 / PL_COLOR_SDR_WHITE);
++    case PL_HDR_PQ:     return pq_eotf_inv_d(y);
++    case PL_HDR_SCALING_COUNT: break;
++    }
++    pl_unreachable();
++}
++
++static double tone_to_light(enum pl_hdr_scaling scaling, double x)
++{
++    switch (scaling) {
++    case PL_HDR_NITS:   return x / 10000.0;
++    case PL_HDR_NORM:   return x * PL_COLOR_SDR_WHITE / 10000.0;
++    case PL_HDR_SQRT:   return x * x * PL_COLOR_SDR_WHITE / 10000.0;
++    case PL_HDR_PQ:     return pq_eotf_d(x);
++    case PL_HDR_SCALING_COUNT: break;
++    }
++    pl_unreachable();
+ }
+ 
+ static void fill_tone_light(void *data, const struct sh_lut_params *params)
+ {
+     const struct pl_tone_map_params *tone = params->priv;
++    const enum pl_hdr_scaling scaling = tone->function->scaling;
+     const double peak = pq_eotf_d(tone->input_max);
+     float *out = data, pts[2 * TONE_ENTRIES - 1];
+     double y[2 * TONE_ENTRIES - 1];
+     for (int i = 0; i < TONE_ENTRIES; i++) {
+         const double x0 = tone_light_start(i);
+-        pts[2 * i] = pq_eotf_inv_d(peak * x0);
+-        if (i < TONE_ENTRIES - 1)
+-            pts[2 * i + 1] = pq_eotf_inv_d(peak * 0.5 * (x0 + tone_light_start(i + 1)));
++        pts[2 * i] = tone_from_light(scaling, peak * x0);
++        if (i < TONE_ENTRIES - 1) {
++            pts[2 * i + 1] = tone_from_light(scaling,
++                peak * 0.5 * (x0 + tone_light_start(i + 1)));
++        }
+     }
+     pl_tone_map_points(pts, PL_ARRAY_SIZE(pts), tone);
+     for (int i = 0; i < PL_ARRAY_SIZE(pts); i++)
+-        y[i] = pq_eotf_d(pts[i]);
++        y[i] = tone_to_light(scaling, pts[i]);
+     for (int i = 0; i < TONE_ENTRIES; i++, out += 4) {
+         out[0] = y[2 * i];
+         out[1] = out[2] = out[3] = 0;
+         if (i == TONE_ENTRIES - 1)
+             break; // (nothing is past the peak, but what is read is all of it)
+-        out[1] = 4 * y[2 * i + 1] - 3 * y[2 * i] - y[2 * i + 2];
+-        out[2] = 2 * (y[2 * i] + y[2 * i + 2]) - 4 * y[2 * i + 1];
++        out[1] = ldexp(4 * y[2 * i + 1] - 3 * y[2 * i] - y[2 * i + 2], -17);
++        out[2] = ldexp(2 * (y[2 * i] + y[2 * i + 2]) - 4 * y[2 * i + 1], -34);
+     }
+ }
+ 
+@@ -2374,17 +2399,13 @@ static ident_t tone_light(pl_shader sh, struct sh_color_map_obj *obj,
+     ident_t fun = sh_fresh(sh, "tone_light");
+     GLSLH("float "$"(float y)                                                   \n"
+           "{                                                                     \n"
+-          "    float v = clamp("$" * y, 0.0, 1.0);                               \n"
+-          "    uint b = floatBitsToUint(v);                                      \n"
+-          "    int k = max(int(b >> 19u) - %d, 0);                               \n"
+-          "    float t = k == 0 ? v * "$"                                        \n"
+-          "                     : float(b & 524287u) * "$";                      \n"
+-          "    vec4 q = "$"(k);                                                  \n"
++          "    uint b = floatBitsToUint(clamp("$" * y, 0.0, 1.0) + "$");         \n"
++          "    vec4 q = "$"(int(b >> 17u) - %d);                                 \n"
++          "    float t = float(b & 131071u);                                     \n"
+           "    return q.x + t * (q.y + t * q.z);                                 \n"
+           "}                                                                     \n",
+           fun, SH_FLOAT_DYN(1.0 / pq_eotf_d(tone->input_max)),
+-          (127 - TONE_OCTAVES) * TONE_CELLS - 1, SH_FLOAT(ldexp(1.0, TONE_OCTAVES)),
+-          SH_FLOAT(ldexp(1.0, -19)), lut);
++          SH_FLOAT(ldexp(1.0, -TONE_OCTAVES)), lut, (127 - TONE_OCTAVES) * TONE_CELLS);
+     return fun;
+ }
+ 
+@@ -2883,8 +2904,32 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+ 
+     // Hades: PQ from the tables (pq_tables_use()), up to the end of the mapping
+     pq_tables_use(sh, obj);
+-    if (!args->prelinearized)
+-        pl_shader_linearize(sh, &src);
++
++    bool use_cr = need_tone_map && tone.input_max >= tone.output_max &&
++                  params->contrast_recovery && args->feature_map;
++    const bool fast_curve = can_fast && (tone.function == &pl_tone_map_clip ||
++                                         tone.function == &pl_tone_map_linear);
++    // Hades: the tone curve read from its table in light (tone_light()), and then
++    // the light in units of 10000 cd/m^2, which is what the PQ tables and that
++    // one take: from the EOTF of a source in PQ on, and up to the inverse EOTF of
++    // a target in it, nothing is scaled at a pixel. `unit`: PL_COLOR_SDR_WHITE
++    // in the units of color.rgb
++    ident_t curve = NULL_IDENT;
++    if (need_tone_map && !fast_curve && !use_cr && !params->show_clipping &&
++        !params->visualize_lut && obj && obj->pq_state > 0)
++        curve = tone_light(sh, obj, &tone);
++    const bool in_light = curve != NULL_IDENT;
++    const float unit = in_light ? PL_COLOR_SDR_WHITE / 10000.0f : 1.0f;
++    if (in_light && !args->prelinearized && src.transfer == PL_COLOR_TRC_PQ) {
++        ident_t pq_eotf = sh_pq_eotf(sh, 3);
++        GLSL("color.rgb = "$"(color.rgb); \n", pq_eotf);
++        src.transfer = PL_COLOR_TRC_LINEAR;
++    } else {
++        if (!args->prelinearized)
++            pl_shader_linearize(sh, &src);
++        if (in_light)
++            GLSL("color.rgb *= "$"; \n", SH_FLOAT(unit));
++    }
+ 
+     pl_matrix3x3 rgb2lms = pl_ipt_rgb2lms(pl_raw_primaries_get(src.primaries));
+     pl_matrix3x3 lms2rgb = pl_ipt_lms2rgb(pl_raw_primaries_get(dst.primaries));
+@@ -2941,29 +2986,20 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+         const float m_norm = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_NORM, master_nits);
+         #pragma GLSL /* mastering-peak soft clip */                             \
+         {                                                                       \
+-        vec3 mcn = color.rgb * ${dynamic float: 1.0f / m_norm};                 \
++        vec3 mcn = color.rgb * ${dynamic float: 1.0f / (unit * m_norm)};        \
+         vec3 mct = max(mcn - vec3(${float: knee}), 0.0) *                       \
+                    ${float: 1.0f / (1.0f - knee)};                              \
+         mcn = min(mcn, vec3(${float: knee})) +                                  \
+               ${float: 1.0f - knee} * mct / (1.0 + mct);                        \
+-        color.rgb = mix(color.rgb, ${dynamic float: m_norm} * mcn,              \
++        color.rgb = mix(color.rgb, ${dynamic float: unit * m_norm} * mcn,       \
+                         ${dynamic float: mclip});                               \
+         }
+     }
+ 
+     // Full path: convert input from normalized RGB to IPT
+     // Hades: only the light of the cones, where the tone curve is read from its
+-    // table in light (tone_light()): the gamut mapping takes the result to IPT
+-    bool use_cr = need_tone_map && tone.input_max >= tone.output_max &&
+-                  params->contrast_recovery && args->feature_map;
+-    const bool fast_curve = can_fast && (tone.function == &pl_tone_map_clip ||
+-                                         tone.function == &pl_tone_map_linear);
+-    ident_t curve = NULL_IDENT;
+-    if (need_tone_map && !fast_curve && !use_cr && !params->show_clipping &&
+-        !params->visualize_lut && obj && obj->pq_state > 0)
+-        curve = tone_light(sh, obj, &tone);
++    // table in light: the gamut mapping takes the result to IPT
+     ident_t rgb2lms_i = SH_MAT3(rgb2lms);
+-    const bool in_light = curve != NULL_IDENT;
+     if (in_light) {
+         GLSL("vec3 lms = "$" * color.rgb; \n"
+              "vec3 lmspq, ipt;            \n", rgb2lms_i);
+@@ -3084,8 +3120,25 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+         ident_t pq_eotf_inv1 = sh_pq_eotf_inv(sh, 1);
+ #pragma GLSL /* tone mapping */                                             \
+         @if (in_light) {                                                    \
+-            vec3 tm_i = ${const float: PL_COLOR_SDR_WHITE / 10000.0} * lms; \
+-            vec3 tm_o = vec3($curve(tm_i.x), $curve(tm_i.y), $curve(tm_i.z)); \
++            /* (Hades: what is below from the light of the cones, in units of \
++             * 10000 cd/m^2, where the curve is read from its table in light: \
++             * the weight as s (1 - u) + u of the source's ratio s, and the \
++             * floor added to the chromaticity-preserving end, not taken from \
++             * the other one and added to the blend of both) */             \
++            vec3 tm_o = vec3($curve(lms.x), $curve(lms.y), $curve(lms.z));  \
++            float tm_lx = clamp(max(color.r, max(color.g, color.b)), 0.0, 1.0); \
++            float tm_fl = ${dynamic float: flare_frac};                     \
++            float tm_ga = max($curve(tm_lx) - tm_fl, 0.0) / max(tm_lx, 1e-9); \
++            float tm_u = tm_lx > ${dynamic float: knee_in}                  \
++                ? clamp(1.0 - tm_ga * ${dynamic float: 1.0f / knee_gain}, 0.0, 1.0) \
++                : 0.0;                                                      \
++            tm_u = ${const float: film_str} * (tm_u * tm_u);                \
++            float tm_lm = max(max(lms.x, max(lms.y, lms.z)),                \
++                              ${const float: 1e-9f * unit});                \
++            vec3 tm_s = clamp(lms * (1.0 / tm_lm), 0.0, 1.0);               \
++            vec3 tm_w = tm_s * (${const float: film_str} - tm_u) + vec3(tm_u); \
++            vec3 tm_r = lms * tm_ga + vec3(tm_fl);                          \
++            lms = tm_r + tm_w * (tm_o - tm_r);                              \
+         @} else {                                                           \
+         @if (use_cr) {                                                      \
+             /* Detail-preserving recovery: shift down to the low-frequency  \
+@@ -3105,18 +3158,13 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+                              tone_map(lmspq.z));                            \
+         @}                                                                  \
+         tm_o = $pq_eotf3(tm_o);                                             \
+-        @}                                                                  \
+         /* Chromaticity-preserving endpoint: the maximum RGB channel's      \
+          * gain, so the output channel range is bounded by the curve for    \
+          * any hue */                                                       \
+         float tm_lx = clamp(${const float: PL_COLOR_SDR_WHITE / 10000.0} *  \
+                             max(color.r, max(color.g, color.b)), 0.0, 1.0); \
+-        @if (in_light) {                                                    \
+-            float tm_ox = $curve(tm_lx);                                    \
+-        @} else {                                                           \
+-            float tm_vx = $pq_eotf_inv1(tm_lx);                             \
+-            float tm_ox = $pq_eotf1(tone_map(tm_vx));                       \
+-        @}                                                                  \
++        float tm_vx = $pq_eotf_inv1(tm_lx);                                 \
++        float tm_ox = $pq_eotf1(tone_map(tm_vx));                           \
+         float tm_fl = ${dynamic float: flare_frac};                         \
+         float tm_ga = max(tm_ox - tm_fl, 0.0) / max(tm_lx, 1e-9);           \
+         /* The film response weight, per cone channel: proportional to the  \
+@@ -3135,12 +3183,18 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+                         tm_o - vec3(tm_fl), tm_w);                          \
+         float tm_e = ${dynamic float: dt_exposure * 10000.0f / PL_COLOR_SDR_WHITE}; \
+         /* (Hades: the light of the cones, and no longer to RGB and back) */ \
+-        lms = tm_e * (vec3(tm_fl) + tm_r);
++        lms = tm_e * (vec3(tm_fl) + tm_r);                                  \
++        @}
++
++        // Hades: in light, the exposure goes with the next product there is
++        if (in_light && !need_gamut_map)
++            pl_matrix3x3_scale(&lms2rgb, dt_exposure);
+ 
+         if (need_gamut_map) {
++            const float to_pq = in_light ? dt_exposure : PL_COLOR_SDR_WHITE / 10000.0f;
+             ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
+ #pragma GLSL                                                                    \
+-            lmspq = $pq_eotf_inv(${const float: PL_COLOR_SDR_WHITE / 10000} * lms); \
++            lmspq = $pq_eotf_inv(${dynamic float: to_pq} * lms);                    \
+             ipt = $lms2ipt * lmspq;
+         }
+     }
+@@ -3206,7 +3260,7 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+ #pragma GLSL                                                                    \
+         lmspq = $ipt2lms * ipt;                                                 \
+         lms = $pq_eotf(lmspq);                                                  \
+-        lms *= ${const float: 10000 / PL_COLOR_SDR_WHITE};
++        lms *= ${const float: unit * 10000 / PL_COLOR_SDR_WHITE};
+     }
+     GLSL("color.rgb = "$" * lms; \n", SH_MAT3(lms2rgb));
+ 
+@@ -3234,6 +3288,15 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+         GLSL("#undef tone_map \n");
+     }
+ 
++    // Hades: (light in units of 10000 cd/m^2, see `unit`)
++    if (in_light && dst.transfer == PL_COLOR_TRC_PQ) {
++        ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
++        GLSL("color.rgb = "$"(color.rgb); \n", pq_eotf_inv);
++        dst.transfer = PL_COLOR_TRC_LINEAR;
++    } else if (in_light) {
++        GLSL("color.rgb *= "$"; \n", SH_FLOAT(1.0f / unit));
++    }
++
+ done:
+     pl_shader_delinearize(sh, &dst);
+     pq_tables_done(sh);
+diff --git a/src/tone_mapping.c b/src/tone_mapping.c
+index b7c0ab4..ad7156d 100644
+--- a/src/tone_mapping.c
++++ b/src/tone_mapping.c
+@@ -171,15 +171,11 @@ void pl_tone_map_points(float *x, size_t num, const struct pl_tone_map_params *p
+ {
+     struct pl_tone_map_params fixed = fix_params(params);
+     fixed.lut_size = num;
+-    for (size_t i = 0; i < num; i++) {
+-        x[i] = pl_hdr_rescale(params->input_scaling, fixed.function->scaling,
+-                              PL_CLAMP(x[i], params->input_min, params->input_max));
+-    }
++    for (size_t i = 0; i < num; i++)
++        x[i] = PL_CLAMP(x[i], fixed.input_min, fixed.input_max);
+     map_lut(x, &fixed);
+-    for (size_t i = 0; i < num; i++) {
+-        x[i] = pl_hdr_rescale(fixed.function->scaling, params->output_scaling,
+-                              PL_CLAMP(x[i], fixed.output_min, fixed.output_max));
+-    }
++    for (size_t i = 0; i < num; i++)
++        x[i] = PL_CLAMP(x[i], fixed.output_min, fixed.output_max);
+ }
+ 
+ float pl_tone_map_sample(float x, const struct pl_tone_map_params *params)

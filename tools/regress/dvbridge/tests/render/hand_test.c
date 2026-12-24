@@ -452,11 +452,13 @@ static double FurthestCurve(const struct dvbridge_renderer* r, const struct rout
       const double scene = e <= 0.5 ? e * e / 3.0 : (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
       light = (double)told->film_peak * pow(scene, 1.2 * pow(1.111, log2((double)told->film_peak / 1000.0)));
     }
-    // (its sixteenth of an octave: where it begins, its middle, its end, and how far into it this light is)
+    // (its cell of the table of the curve, 1/64 of an octave of the light and 2^-40 (libplacebo-9996): where it begins,
+    // its middle, its end, and how far into it this light is)
     int octave = 0;
-    const double share = frexp(fmin(light / peak, 1.0 - 1e-9), &octave) * 32.0 - 16.0, cell = floor(share);
+    const double least = ldexp(1.0, -40);
+    const double share = frexp(fmin(light / peak + least, 1.0 - 1e-9), &octave) * 128.0 - 64.0, cell = floor(share);
     for (int k = 0; k < 3; ++k)
-      film[i][k] = (float)(peak * ldexp((16.0 + cell + 0.5 * k) / 32.0, octave));
+      film[i][k] = (float)(peak * fmax(ldexp((64.0 + cell + 0.5 * k) / 128.0, octave) - least, 0.0));
     place[i] = share - cell;
   }
   if (!dvbridge_render_curve(r, m, of_peak, film[0], shown[0], 3 * GREYS, told))

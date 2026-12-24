@@ -3303,10 +3303,12 @@ M
 }
 
 # The mapping to a display (tone curve, film response, gamut) against the same mapping computed in double precision
-# (tonelight_test.c, libplacebo-9991: the curve read from light to light): the mean distance of each display within its
-# limit; and a scene that the display holds as it went in, to the last bit (libplacebo-9992). Five mutants must each
-# fail: the curve in PQ from 256 values, as before; the cells of the table as lines; the table of a scene kept for the
-# next ones; the scene that nothing maps taken to light and back; the gamut of such a scene left out.
+# (tonelight_test.c, libplacebo-9991 and 9996: the curve read from light to light): the mean distance of each display
+# within its limit; and a scene that the display holds as it went in, to the last bit (libplacebo-9992). Eight mutants
+# must each fail: the curve in PQ from 256 values, as before; the cells of the table as lines; too few octaves under
+# the peak; the least that a color is divided by not in the units of the table; the table of a scene kept for the next
+# ones; the scene that nothing maps taken to light and back; the gamut of such a scene left out; the last entry of the
+# table not written whole.
 stage_tonelight() {
   local K L F O v m text
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -3328,6 +3330,8 @@ stage_tonelight() {
   done <<'M'
 pq;the curve in PQ from 256 values, as before
 line;the cells of the table as lines
+octaves;the table with 14 octaves under the peak, not 40
+floor;the least that a color is divided by not in the units of the table
 stale;the table of a scene kept for the next ones
 kept;a scene that nothing maps to light and back, as before
 gamut;the gamut of a scene that the display holds left out

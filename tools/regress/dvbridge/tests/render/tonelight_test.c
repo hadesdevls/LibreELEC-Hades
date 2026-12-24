@@ -13,13 +13,15 @@
 // curve of the bridge; dark, middling and bright scenes) the test prints how far the shader is from
 // the double precision, in codes of 12 bits of the output's own signal: the mean, which has a limit for each display
 // (with the curve in a table of 256 values, as before libplacebo-9991, the mean is past it), how many values are past
-// a tenth of a code, and the furthest, which is of values next to 0, where the matrix cancels the light of the cones.
+// a tenth of a code, and the furthest, which is of values next to 0, where the matrix cancels the light of the cones. So the furthest that
+// has a limit is that of the light of a channel, in 2^-24 (a rounding of single precision) of the brightest channel's.
 //
 // And a scene that the display holds, in the gamut of the display too, comes out as it went in, to the last bit
 // (libplacebo-9992): PQ to light and back is not the same value in single precision.
-// Usage: tonelight_test [<the limits times this, 1 by default>]
+// Usage: tonelight_test [<the limits times this, 1 by default> [<another chart: a number>]]
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,6 +30,7 @@
 
 #include <libplacebo/colorspace.h>
 #include <libplacebo/dispatch.h>
+#include <libplacebo/gpu.h>
 #include <libplacebo/opengl.h>
 #include <libplacebo/shaders/colorspace.h>
 #include <libplacebo/shaders/custom.h>
@@ -39,6 +42,7 @@
 
 #define N 512
 #define WHITE ((double)PL_COLOR_SDR_WHITE)
+#define LIGHT 500.0
 
 static int g_failures, g_checks;
 static void Check(int ok, const char* id, const char* what)
@@ -84,7 +88,7 @@ struct Mapping
   struct pl_tone_map_params tone;
   pl_matrix3x3 to_film, to_cones, to_display;
   bool film_space, mapped;
-  double floor, knee_in, knee_gain, film;
+  double floor, knee_in, knee_gain, film, exposure;
   struct pl_gamut_table gamut; // (bytes 0: the display holds the gamut of the film)
   uint16_t* table;
 };
@@ -123,8 +127,18 @@ static int Prepare(struct Mapping* m, pl_gpu gpu)
   const float black = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, PL_COLOR_HDR_BLACK);
   t->input_min = t->input_min <= black ? 0.0f : t->input_min;
   t->output_min = t->output_min <= black ? 0.0f : t->output_min;
+  // (a gain that the caller asks for: the curve maps into the range divided by it, and the result is raised by it)
+  m->exposure = 1;
+  if (m->params.target_gain > 1)
+  {
+    m->exposure = m->params.target_gain;
+    const float to = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, t->output_max) / m->params.target_gain;
+    t->output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, to);
+    t->output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
+                                   pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, t->output_min) / m->params.target_gain);
+  }
   t->input_max = fmaxf(t->input_max, t->output_max);
-  m->mapped = !pl_tone_map_params_noop(t);
+  m->mapped = m->exposure != 1 || !pl_tone_map_params_noop(t);
   const struct pl_tone_map_constants* c = &t->constants;
   const float range = t->input_max - t->input_min;
   float knee = t->input_avg ? t->input_avg : t->input_min + range * c->knee_default;
@@ -172,8 +186,18 @@ static void Gamut(const struct Mapping* m, double lms[3])
     lms[i] = PqLight(pq[i]);
 }
 
+// the curve at a light, by its function in the scale that it takes, in double precision to it and back
 static double Curve(const struct Mapping* m, double light)
 {
+  if (m->tone.function->scaling == PL_HDR_NITS)
+  {
+    struct pl_tone_map_params nits = m->tone;
+    float* const values[] = {&nits.input_min, &nits.input_max, &nits.input_avg, &nits.output_min, &nits.output_max};
+    for (int i = 0; i < 5; ++i)
+      *values[i] = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, *values[i]);
+    nits.input_scaling = nits.output_scaling = PL_HDR_NITS;
+    return pl_tone_map_sample((float)(fmin(fmax(light, 0), 1) * 10000), &nits) / 10000.0;
+  }
   return PqLight(pl_tone_map_sample((float)PqCode(fmin(fmax(light, 0), 1)), &m->tone));
 }
 
@@ -200,7 +224,7 @@ static void Model(const struct Mapping* m, const float in[4], double out[3])
     {
       const double share = fmin(fmax(lms[i] / most, 0), 1), w = m->film * (share + (1 - share) * u);
       const double kept = lms[i] * gain, own = Curve(m, lms[i]) - m->floor;
-      after[i] = m->floor + kept + (own - kept) * w;
+      after[i] = (m->floor + kept + (own - kept) * w) * m->exposure;
     }
     memcpy(lms, after, sizeof lms);
   }
@@ -225,13 +249,39 @@ static double Random(void)
 }
 
 // lines 0 to 63: greys through PQ up to <top>; 64 to 127: greys of 2^-32 to 2^-13 of 10000 cd/m2 (1 cd/m2); 128 to 255:
-// colours of that light; the rest: colours even in PQ. In the primaries of the film, written in BT.2020
-static void Chart(const pl_matrix3x3* film_to_container, bool film_space, double top, float* px)
+// colours of that light; to 455: colours even in PQ. In the primaries of the film, written in BT.2020. 456 to 503: greys
+// where a cell of the table of the curve starts and where one of the EOTF does, one value of single precision before it
+// and one after; 504 to 511: the greys of the 4096 codes of 12 bits
+enum { GREY, DARK_GREY, DARK, COLOUR, CURVE_EDGE, EDGE, CODE, SECTIONS };
+static const char* const section_names[SECTIONS] = {"greys", "dark greys", "dark colours", "colours", "curve cells",
+                                                    "EOTF cells", "12-bit greys"};
+static const int section_lines[SECTIONS + 1] = {0, 64, 128, 256, 456, 471, 504, 512};
+
+// where cell <k> of a table that is read by the bits of x + 2^-<octaves> starts, with <cells> to each octave
+static double CellStart(int k, int cells, int octaves)
 {
+  return ldexp(1.0 + (k % cells) / (double)cells, k / cells - octaves) - ldexp(1.0, -octaves);
+}
+
+static void Chart(const pl_matrix3x3* film_to_container, bool film_space, double curve_top, float* px)
+{
+  const double top = curve_top * 1.01, peak = PqLight(curve_top);
   for (int i = 0; i < N * N; ++i, px += 4)
   {
     const int line = i / N;
     double l[3], v[3];
+    if (line >= section_lines[CURVE_EDGE])
+    {
+      const int part = line < section_lines[EDGE] ? CURVE_EDGE : line < section_lines[CODE] ? EDGE : CODE;
+      const int k = i - N * section_lines[part];
+      px[0] = (float)(part == CODE ? k / 4095.0 : part == EDGE ? CellStart(1 + k / 3, 256, 22)
+                                                             : PqCode(peak * CellStart(1 + k / 3, 64, 40)));
+      if (part != CODE && k % 3 != 1)
+        px[0] = nextafterf(px[0], k % 3 ? 2 : 0);
+      px[0] = px[1] = px[2] = px[0] < FLT_MIN ? 0 : fminf(px[0], 1); // (a GPU may flush what is under that)
+      px[3] = 1.0f;
+      continue;
+    }
     if (line < 128)
       l[0] = l[1] = l[2] = line < 64 ? PqLight(top * i / (64.0 * N - 1)) : exp2(-32 + 19 * Random());
     else if (line < 256)
@@ -302,6 +352,9 @@ static int Draw(const struct Gpu* g, const struct Mapping* m, pl_shader_obj* sta
 {
   if (!pl_tex_upload(g->gl->gpu, pl_tex_transfer_params(.tex = g->from, .ptr = px)))
     return 0;
+  // (Mesa's driver over Direct3D 12, which is WSL's and in no image, waits for itself where an upload to a texture
+  // still in use has it look for memory: nothing is in use when the table of the next curve goes up)
+  pl_gpu_finish(g->gl->gpu);
   pl_shader sh = pl_dispatch_begin(g->dispatch);
   if (!pl_shader_sample_nearest(sh, pl_sample_src(.tex = g->from)))
     return 0;
@@ -341,22 +394,25 @@ int main(int argc, char** argv)
     enum dvbridge_hdr10_curve curve;
     int wide; // the film in DCI-P3 (0: in BT.709, 2: in BT.2020)
     double mean; // the furthest that the mean may be from the double precision, in codes
+    float gain;  // (a gain of the target: 0 none)
   } displays[] = {
-      {"hdr10-1000-spline", 1000, DVBRIDGE_HDR10_CURVE_SPLINE, 1, 0.001},
-      {"hdr10-600-bt2390", 600, DVBRIDGE_HDR10_CURVE_BT2390, 1, 0.002},
-      // (this function itself, in single precision, is that far from one value to the next)
-      {"hdr10-400-st2094", 400, DVBRIDGE_HDR10_CURVE_ST2094_10, 1, 0.009},
-      {"hdr10-150-spline", 150, DVBRIDGE_HDR10_CURVE_SPLINE, 1, 0.001},
-      {"sdr-100-shadows", 0, DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS, 0, 0.002},
-      {"sdr-100-bt2390", 0, DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO, 0, 0.002},
-      {"sdr-203-spline", -1, DVBRIDGE_HDR10_CURVE_SPLINE, 0, 0.002},
-      {"gamut-sdr-100-shadows", 0, DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS, 1, 0.004},
-      {"gamut-sdr-203-bt2390", -1, DVBRIDGE_HDR10_CURVE_BT2390, 1, 0.004},
-      {"gamut-hdr10-1000-spline", 1000, DVBRIDGE_HDR10_CURVE_SPLINE, 2, 0.004},
+      {"hdr10-1000-spline", 1000, DVBRIDGE_HDR10_CURVE_SPLINE, 1, 0.0007},
+      {"hdr10-600-bt2390", 600, DVBRIDGE_HDR10_CURVE_BT2390, 1, 0.0009},
+      {"hdr10-400-st2094", 400, DVBRIDGE_HDR10_CURVE_ST2094_10, 1, 0.0007},
+      {"hdr10-150-spline", 150, DVBRIDGE_HDR10_CURVE_SPLINE, 1, 0.0003},
+      {"sdr-100-shadows", 0, DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS, 0, 0.0008},
+      {"sdr-100-bt2390", 0, DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO, 0, 0.0008},
+      {"sdr-203-spline", -1, DVBRIDGE_HDR10_CURVE_SPLINE, 0, 0.0018},
+      {"gamut-sdr-100-shadows", 0, DVBRIDGE_HDR10_CURVE_SPLINE_SHADOWS, 1, 0.0019},
+      {"gamut-sdr-203-bt2390", -1, DVBRIDGE_HDR10_CURVE_BT2390, 1, 0.0027},
+      {"gamut-hdr10-1000-spline", 1000, DVBRIDGE_HDR10_CURVE_SPLINE, 2, 0.0009},
+      {"gain-sdr-100-spline", 0, DVBRIDGE_HDR10_CURVE_SPLINE, 0, 0.0014, 1.3f},
+      {"gain-gamut-sdr-100-spline", 0, DVBRIDGE_HDR10_CURVE_SPLINE, 1, 0.0021, 1.3f},
   };
   static const unsigned scenes[][2] = {{2900, 300}, {3200, 1100}, {3696, 1900}, {4095, 1500}};
   static const int size[3] = {48, 32, 256};
   const double scale = argc > 1 ? atof(argv[1]) : 1;
+  g_random ^= argc > 2 ? (uint32_t)atoi(argv[2]) * 0x9e3779b9u : 0u;
   struct Gpu g = {0};
   if (!Open(&g))
   {
@@ -396,11 +452,12 @@ int main(int argc, char** argv)
       level1.max = m.source.hdr.max_pq_y;
       level1.avg = m.source.hdr.avg_pq_y;
       dvbridge_display_mapping(&map, size, &m.source, &m.target, &m.params, &level1);
+      m.params.target_gain = displays[d].gain;
       if (!Prepare(&m, g.gl->gpu))
         Check(0, displays[d].name, "the table of its gamut mapping");
       const pl_matrix3x3 back = pl_get_color_mapping_matrix(&m.source.hdr.prim, pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020),
                                                             PL_INTENT_RELATIVE_COLORIMETRIC);
-      Chart(&back, m.film_space, m.tone.input_max * 1.01, in);
+      Chart(&back, m.film_space, m.tone.input_max, in);
       memcpy(px, in, N * N * 4 * sizeof *px);
       char id[80], what[400];
       snprintf(id, sizeof id, "%s-%u-%u", displays[d].name, scenes[s][0], scenes[s][1]);
@@ -416,32 +473,84 @@ int main(int argc, char** argv)
         ++kept;
         continue;
       }
-      double worst = 0, sum = 0, dark = 0;
+      double worst = 0, sum = 0, dark = 0, light = 0;
       long at = 0, far = 0;
-      for (long i = 0; i < N * N; ++i)
+      struct Section
       {
-        double want[3];
+        double sum, square, most, tint, back, step, past, past1, past5;
+      } parts[SECTIONS] = {0};
+      double before[2] = {0};
+      for (long i = 0, part = 0; i < N * N; ++i)
+      {
+        double want[3], e[3];
+        while (i / N >= section_lines[part + 1])
+          ++part;
+        struct Section* p = parts + part;
         Model(&m, in + 4 * i, want);
         for (int c = 0; c < 3; ++c)
         {
-          const double e = fabs(px[4 * i + c] - want[c]) * 4095;
-          sum += e;
-          far += e > 0.1;
-          if (!(e <= worst))
+          e[c] = (px[4 * i + c] - want[c]) * 4095;
+          const double a = fabs(e[c]);
+          sum += a;
+          far += a > 0.1;
+          p->sum += a;
+          p->square += a * a;
+          p->most = fmax(p->most, a);
+          p->past += a > 0.02;
+          p->past1 += a > 0.1;
+          p->past5 += a > 0.5;
+          if (!(a <= worst))
           {
-            worst = e;
+            worst = a;
             at = i;
           }
-          if (i / N >= 64 && i / N < 128)
-            dark = fmax(dark, e);
+          if (part == DARK_GREY)
+            dark = fmax(dark, a);
         }
+        if (part == COLOUR)
+        {
+          double a[3], b[3];
+          for (int c = 0; c < 3; ++c)
+          {
+            a[c] = m.target.transfer == PL_COLOR_TRC_PQ ? PqLight(want[c]) : pow(want[c], 2.4);
+            b[c] = m.target.transfer == PL_COLOR_TRC_PQ ? PqLight(px[4 * i + c]) : pow(fmax(px[4 * i + c], 0), 2.4);
+          }
+          const double most = fmax(a[0], fmax(a[1], a[2]));
+          for (int c = 0; c < 3 && most > 1e-4; ++c)
+            light = fmax(light, fabs(b[c] - a[c]) / most * 0x1p24);
+        }
+        // a grey: the colour that the model does not have; and up a ramp, how far a value is under the one before
+        // it, and how much more or less than the model it goes up
+        if (part != DARK && part != COLOUR)
+          p->tint = fmax(p->tint, fmax(fabs(e[0] - e[1]), fabs(e[2] - e[1])));
+        if ((part == GREY || part == CODE) && i > N * section_lines[part])
+        {
+          p->back = fmax(p->back, (before[0] - px[4 * i + 1]) * 4095);
+          p->step = fmax(p->step, fabs(e[1] - before[1]));
+        }
+        before[0] = px[4 * i + 1];
+        before[1] = e[1];
       }
       sum /= 3.0 * N * N;
+      for (int k = 0; k < SECTIONS; ++k)
+      {
+        const double n = 3.0 * N * (section_lines[k + 1] - section_lines[k]);
+        printf("  %s, %s: mean %.6f rms %.6f most %.5f past %.6f past1 %.7f past5 %.7f", id, section_names[k], parts[k].sum / n,
+               sqrt(parts[k].square / n), parts[k].most, parts[k].past / n, parts[k].past1 / n, parts[k].past5 / n);
+        if (k != DARK && k != COLOUR)
+          printf(" tint %.5f", parts[k].tint);
+        if (k == GREY || k == CODE)
+          printf(" down %.5f step %.5f", parts[k].back, parts[k].step);
+        printf("\n");
+      }
       free(m.table);
       snprintf(what, sizeof what, "%.5f of a 12-bit code from the double precision in the mean (limit %.4f); past 0.1: "
                "%ld of %d; the furthest %.4f (line %ld), of the greys below 1 cd/m2 %.4f", sum, displays[d].mean * scale,
                far, 3 * N * N, worst, at / N, dark);
       Check(sum <= displays[d].mean * scale, id, what);
+      snprintf(what, sizeof what, "the light of a channel of a colour within %.0f roundings of the brightest one's (limit "
+               "%.0f)", light, LIGHT * scale);
+      Check(light <= LIGHT * scale, id, what);
       ++cases;
     }
   printf("cases: %d mappings of %d pixels\n", cases, N * N);
