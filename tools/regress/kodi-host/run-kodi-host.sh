@@ -1225,10 +1225,11 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       alsawrites) bash "$S/audio/alsa/build.sh" "$X" "$D" "$REGRESS_LE_BUILD" ;;
       flacseek)
         local codec="$X/cores/paplayer" ff="$RG_SHARED/ff-audio-asan/prefix"
-        grep -Fxq '  m_flac = stream->codec == AV_CODEC_ID_FLAC;' "$codec/VideoPlayerCodec.cpp" &&
-          grep -Fxq '  bool m_flac{false};' "$codec/VideoPlayerCodec.h" &&
+        grep -Fxq '  m_seekCodec = stream->codec;' "$codec/VideoPlayerCodec.cpp" &&
+          grep -Fxq '  AVCodecID m_seekCodec{AV_CODEC_ID_NONE};' "$codec/VideoPlayerCodec.h" &&
           sed -n '/^#define READ_/p' "$codec/ICodec.h" > "$D/status.inc" &&
-          sed -n '/^static size_t FlacSeekPrefix(/,/^}$/p
+          sed -n '/^static bool IsWavPackPCM(/,/^}$/p
+                  /^static size_t LosslessSeekPrefix(/,/^}$/p
                   /^bool VideoPlayerCodec::Seek(/,/^}$/p
                   /^bool VideoPlayerCodec::PacketIsBeforeSeek(/,/^}$/p
                   /^int VideoPlayerCodec::ReadPCM(/,/^}$/p' "$codec/VideoPlayerCodec.cpp" > "$D/seek.inc" &&
@@ -1668,9 +1669,9 @@ dts_result() {
 }
 flac_result() {
   local log=$1 name=$2 want=$3 summary result file=$H/audio/music/flac_seek_expected.tsv
-  if [ "$want" = 0 ]; then summary="FLAC SEEK PASSED (0 failed)"
-  else summary="FLAC SEEK FAILED ($want failed)"; fi
-  result=$(rg_exact_checks "$log" 36 "$want" "$summary" "$file" "$name")
+  if [ "$want" = 0 ]; then summary="LOSSLESS SEEK PASSED (0 failed)"
+  else summary="LOSSLESS SEEK FAILED ($want failed)"; fi
+  result=$(rg_exact_checks "$log" 53 "$want" "$summary" "$file" "$name")
   if [[ $result != PASSED* ]]; then
     echo "$result"
     return
@@ -1688,11 +1689,11 @@ flac_result() {
       sub(/^(ok|FAIL): /, "")
       if ($0 != labels[++seen]) bad = 1
     }
-    END { exit (bad || n != 36 || seen != n) }
+    END { exit (bad || n != 53 || seen != n) }
   ' "$file" "$log"; then
     echo "$result"
   else
-    echo "FAILED $name: wrong FLAC case list or order"
+    echo "FAILED $name: wrong lossless case list or order"
   fi
 }
 music_result() {
@@ -2898,7 +2899,7 @@ AUDIO_KODI="cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
 RG_FF_AUDIO="--disable-programs --disable-everything --disable-stripping --enable-debug=1
   --enable-decoder=aac,aac_fixed,opus,vorbis,ac3,eac3,dca,truehd,mlp,flac,wavpack,pcm_s16le,pcm_s16le_planar,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_s64le,pcm_u8,mp3,mp2
   --enable-encoder=aac,ac3,eac3,dca,truehd,mlp,flac,opus,vorbis,wavpack,pcm_s16le,pcm_s16le_planar,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_s64le,pcm_u8
-  --enable-parser=aac,ac3,dca,mlp,flac,opus,vorbis,mpegaudio --enable-demuxer=matroska,wav,ac3,eac3,dts,truehd,mlp,flac,aac,mpegts
+  --enable-parser=aac,ac3,dca,mlp,flac,opus,vorbis,mpegaudio --enable-demuxer=matroska,wav,ac3,eac3,dts,truehd,mlp,flac,wv,aac,mpegts
   --enable-muxer=matroska,wav,mlp,truehd,eac3,ac3,dts,mpegts --enable-protocol=file
   --enable-filter=abuffer,abuffersink,atempo,aresample,aformat --enable-bsf=truehd_core,dca_core,eac3_core"
 ff_audio() { # <asan|tsan>: echoes the prefix
