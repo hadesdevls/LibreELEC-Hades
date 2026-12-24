@@ -985,6 +985,24 @@ An option since 3.0, off by default. The parts are `hades-tpm` (`packages/sysuti
 
 **For the time of the start.** The key itself is in the memory of the first program while it signs, and is wiped afterwards.
 
+## The encrypted storage
+
+An option since 3.0, off by default. The parts are `hades-crypt` (`packages/sysutils/hades-crypt`, whose head has all of the detail), the `hades_crypt_*` functions of the `init`, `hades-tpm wrap` and `give`, cryptsetup 2.8.9 with three patches, and `linux-9847`, with which the seal finds the partition under the encrypted device. Where nobody turned it on, a start reads the first four bytes of the storage and looks for two file names, and nothing else of it runs or is loaded.
+
+**The format** is LUKS2 as cryptsetup makes it: AES-XTS with 512 bits of key, sectors of 4096 bytes, the data from 16 MiB on. The header has the UUID that the file system had, so the boot menus do not change. A copy of the header is kept on the boot partition, in case the drive fails right there.
+
+**The keys.** Each way to open it is a key slot of LUKS2 with a token that says what it is. The recovery key has 128 random bits, in eight groups of six digits, each a multiple of 11, so a digit that is wrong is told at its group. A computer that opens the storage by itself has 32 random bytes in a slot of its own, sealed by its TPM under the same policy as [the Secure Boot key](#the-secure-boot-key-kept-in-the-tpm): PCR 7, and PCR 11 extended before anything else runs. A PIN goes through Argon2id together with 32 random bytes sealed in that same way, or alone where there is no TPM 2.0. A system that a person allowed at the computer gets nothing from the TPM.
+
+**The order of a start.** The drive is checked, the system file is checked, the storage is opened, and only then is anything in it read: the Secure Boot key with which an update is signed, the decisions and the requests of the settings.
+
+**Encrypting a storage with data.** `cryptsetup reencrypt` goes on after a cut once it has begun, but not in its first writes, nor does the tool that makes the file system smaller to leave room for the header. Those writes go first to a snapshot in the memory. The blocks that were free are written to the drive, where nothing reads them yet; the others go to a list on the boot partition, with its SHA-256, read back. Only when the list is whole are they copied to their places, and after a cut all of them are copied again. While that lasts, the first block of the partition says LUKS, so that no check of file systems of any system touches it, and it is the last one written. The file system is made about as large as what it holds, that part is encrypted, the rest of the partition is erased (discarded, and overwritten with zeros where it does not read as zeros), and the file system grows back while it is in use.
+
+**The way back** is the same, with the header on the boot partition while it lasts. Each piece moves 16 MiB towards the beginning, to a place that nothing needs any more, so a cut leaves the one that it is made of. Only the last one, 8 MiB, is decrypted where it is: all of it is copied to the file of the header before it is touched, since a drive can leave a block of 4096 bytes half written, which a checksum tells but does not mend.
+
+**Three defects of cryptsetup 2.8.9** that a power cut could meet are corrected here: at the very end of a decryption it could repeat the last step over data that was already in place; the checksums of a piece could reach the drive after the header that names them; and a decryption cut right before its last piece took that piece for one of 16 MiB, for which its copy has no room, and could not go on.
+
+**The cost.** With AES in the processor, as in nearly every PC of the last ten years, one core decrypts between 1 and 1.5 GB/s, far more than a film needs. Without it, about 100 MB/s.
+
 ## Updates from the system itself
 
 From 1.2, LibreELEC Hades finds its new versions itself. Every release on GitHub carries a small file, the manifest, that names the new version and its update file with its size and SHA-256, and a signature of the manifest made with a key that only the publisher holds. A system takes a version only when that signature holds for one of the two public keys inside its own image, so a version that anyone else made or changed is refused, even when GitHub itself serves it. With "manual", the default, nothing is downloaded or installed until you say yes.

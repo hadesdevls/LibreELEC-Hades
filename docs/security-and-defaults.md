@@ -86,6 +86,39 @@ Since 3.0, off by default. A drive that starts with Secure Boot has a key made f
 
 It is off as it comes because it gives something only where another system on the computer, or a drive that leaves your hands, matters to you, and it can ask for a new key one day. What it does not cover is in [known limits](known-limits.md#the-pc).
 
+## An encrypted storage
+
+Since 3.0, off by default. The storage has your settings, your add-ons with their passwords, the Wi-Fi password and the files that you keep there. The seal keeps them from other programs while LibreELEC Hades runs, but whoever takes the drive out of the computer, or copies it, can read all of it. With *Settings > LibreELEC > System > Encryption of the storage > Encrypt the storage* they cannot.
+
+**How it goes:**
+
+1. The settings say what it means, offer to make a [copy of the settings](install.md#copy-the-settings) first, and ask what opens the storage at each start.
+2. They show a **recovery key** of 48 digits, once. Write it down, on paper or in a password manager of another device.
+3. The next start asks for it. Until it is typed right, nothing changes: so you know that you have it, and that your keyboard or remote works on that screen. That screen takes a keyboard, or a remote with its own USB receiver: not Bluetooth, nor the remote of the TV over HDMI-CEC.
+4. That start encrypts what is there, in its place. It works on what the storage holds, not on all of the drive: a storage with settings and add-ons takes a minute or two, and one that is more than half full, as long as reading and writing the whole drive. You can press OK to use LibreELEC Hades meanwhile, and the rest is done in the next starts.
+
+**What it needs:** 64 MB free in the storage and 64 MB in the boot partition. Taking the encryption off needs 48 MB in the boot partition. If something is missing, it says so and changes nothing.
+
+**If the power goes,** in any moment of it, the next start goes on from there. The same holds for taking the encryption off, in the same place, which leaves every file where it was.
+
+**What opens it at each start,** your choice:
+
+| | At each start | Good for |
+| --- | --- | --- |
+| **This computer opens it by itself** | Asks for nothing. The TPM 2.0 of the computer, its security chip, keeps a key of the storage and gives it only to a LibreELEC Hades that was checked | A drive that is lost, or stolen without the computer |
+| **With a PIN** | 10 digits or more | The computer being taken with the drive in it too |
+| **With the recovery key** | Its 48 digits | A computer without a TPM 2.0 that starts now and then |
+
+- **On another computer** the storage asks for the recovery key, and offers to open by itself there too. *Forget the other computers* takes that back.
+- **Keep the recovery key.** One day the TPM may not give its key: after an update of the firmware or of its list of programs that may not start, which Windows brings now and then, with Secure Boot turned on or off, or with another motherboard. The start then asks for the recovery key once, and goes on opening by itself. Without that key nobody can open the storage, I included. *New recovery key* makes another, and the one of before stops working.
+- **The PIN** works together with a secret that the TPM keeps, so a copy of the drive is not enough to try PINs. On a computer without a TPM 2.0 the PIN is alone, and whoever copies the drive can try as many as they like: choose a long one. PINs that anybody would try first are refused. A wrong one makes you wait, longer each time, after five the recovery key is asked for, and nothing is ever deleted.
+- **Nothing of anybody else in the TPM changes,** as with the Secure Boot key: nothing is kept in it, and none of the tries that it counts for Windows is spent.
+- **It never stops the start.** Without the key, or if the storage cannot be opened, LibreELEC Hades starts without your settings and files, says so, and asks again the next time.
+- **What stays outside:** the boot partition (the system itself, and the diagnostics that you make) and the [space for films](install.md#a-space-for-films).
+- **What cannot open it:** any LibreELEC Hades before 3.0, and LibreELEC. The settings do not install one of them while the storage is encrypted. A Linux with `cryptsetup` opens it with the recovery key, without spaces: it is an ordinary LUKS2 volume.
+
+What it does not cover is in [known limits](known-limits.md#the-pc), and how it is made, in [How it works](how-it-works.md#the-encrypted-storage).
+
 ## What LibreELEC Hades keeps outside its drive
 
 The computer is yours, and the other systems on it start the same with LibreELEC Hades and without it. Take the drive out, and the computer is as it was.

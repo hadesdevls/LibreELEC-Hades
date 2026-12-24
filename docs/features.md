@@ -827,6 +827,14 @@ Hades is made for a PC that also holds your other disks and your Windows. The in
 
 **Where.** *Settings > LibreELEC > System > Seal > Keep the Secure Boot key in the TPM*.
 
+### An encrypted storage
+
+**What it does.** It encrypts the storage of LibreELEC Hades: settings, add-ons, their passwords and your files. Whoever takes the drive out of the computer, or copies it, cannot read any of it. Your computer opens it by itself with its TPM 2.0, or with a PIN that you type at each start, and you keep a recovery key of 48 digits for any other computer. What is there is encrypted in its place, a power cut does not lose it, and you can take the encryption off the same way. More in [Security and defaults](security-and-defaults.md#an-encrypted-storage).
+
+**When you would want it.** With LibreELEC Hades on a USB drive that you carry, or with accounts in it that matter to you.
+
+**Where.** *Settings > LibreELEC > System > Encryption of the storage*.
+
 ### Write access to a partition of an internal disk
 
 **What it does.** The internal disks are hidden, or shown read-only. *Partitions with write access* lets you choose a partition that LibreELEC Hades may write to. It is off for every partition until you choose one. Each time the partition is mounted it is checked first, and it is mounted read-only, with a notice, if Windows or the system it belongs to did not close it cleanly (Fast Startup, hibernation, a power cut) or it has errors. It also stays read-only if Hades cannot verify its state. An unrecognized NTFS flag alone does not establish that Windows shut down improperly. File sharing writes to it only with a password.
