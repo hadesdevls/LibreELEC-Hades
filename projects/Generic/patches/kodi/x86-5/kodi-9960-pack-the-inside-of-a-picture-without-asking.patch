@@ -1,0 +1,799 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:05:57 +0000
+Subject: [PATCH] [Hades][DV] Pack the inside of a picture without asking per
+ pixel
+
+Two passes make the pixels of native Dolby Vision that a 3840x2160 output
+sends: the rows of 4:2:2 chroma, and the packing. Each asked every one of
+its 8 million pixels whether it was outside the picture, on the edge of a
+plane, in the rows that carry the metadata, or made brighter: things that
+are so for a few rows, or for none.
+
+Both now draw the inside of the picture apart, in a rectangle that the
+scissor cuts, with a program that asks nothing of that; what is around it
+is drawn by the program for the whole raster, as before. With an odd
+margin, the black lifted or brighter than mastered, the whole raster is
+drawn by that one.
+
+And their sums are of whole numbers in floats, every one exact, where GPUs
+make a 32-bit integer multiply at a quarter of the speed or in two parts:
+the weights of the rows are split into two parts, so that no sum reaches
+2^24.
+
+The same bytes, on Mesa's software OpenGL ES and on a real GPU: films with
+and without an enhancement layer, native and in the IPT tunnel, at
+1920x1080 and 3840x2160, larger, moved, turned over, with odd margins and
+at each level of the fidelity step-down.
+
+On the integrated GPU of a Ryzen 9 7950X3D (2 units, through Mesa's d3d12),
+with libplacebo-9993 to 9997, a native frame at 3840x2160 takes 4.1 ms
+where it took 5.6, 7.0 where it took 9.4 with an enhancement layer (FEL),
+and 6.5 where it took 7.2 from 1920x1080.
+---
+ tools/dvbridge/dvbridge_source.c | 448 ++++++++++++++++++++-----------
+ 1 file changed, 297 insertions(+), 151 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index c020921f6c5160ca2530c8273a5e8bf96f7d814a..311d41865f51766affab8416d72ccd8bcad0c891 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -188,6 +188,17 @@ static void multiply3(const double a[9], const double b[9], double out[9])
+             out[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+ }
+ 
++/* Hades: a weight of pass 2 in the two parts that its shader adds up apart (ROWS): 64 high + low, low from 0 to 63 */
++static int weight_low(int weight)
++{
++    return weight & 63;
++}
++
++static int weight_high(int weight)
++{
++    return (weight - weight_low(weight)) / 64;
++}
++
+ #define WHY(text) do { if (why) *why = (text); return false; } while (0)
+ 
+ bool dvbridge_source_setup(struct dvbridge_source_params *out, const void *metadata, size_t bytes,
+@@ -276,6 +287,16 @@ bool dvbridge_source_setup(struct dvbridge_source_params *out, const void *metad
+                                    : 4095.0;
+     if (4095.0 * hsum >= 2147483647.0 || vsum * read >= 2147483647.0)
+         WHY("the filter of the chroma would overflow");
++    /* Hades: ... and those of pass 2 in floats, of the two parts of each weight, within 24 (ROWS) */
++    for (int parity = 0; parity < 2; ++parity) {
++        double high = 1 << (DVBRIDGE_SOURCE_WEIGHT_BITS + DVBRIDGE_SOURCE_FRAC_BITS - 7), low = 0.0;
++        for (int i = 0; i < out->vtaps[parity]; ++i) {
++            low += weight_low(out->vweights[parity][i]) * read;
++            high += abs(weight_high(out->vweights[parity][i])) * read;
++        }
++        if (low >= 16777216.0 || high + low / 64.0 >= 16777216.0)
++            WHY("the filter of the chroma would overflow");
++    }
+     out->bits = 12;
+     out->code_max = 4095;
+     out->shift_x = shift_x;
+@@ -366,27 +387,44 @@ static const char RESITE[] =
+     "}\n";
+ 
+ /* 2. The rows of 4:2:2 at a row of 4:2:0: fragment row i of the draw is rows 2 i (rg) and 2 i + 1
+- * (ba) of the picture. Each is the filter of its parity over rows i + first ... of 4:2:0, as the
+- * draw of each parity computed it before, in the same integer sums; the rows that the two read,
+- * i + lo ... i + lo + span - 1 (13 at most, ROWS_SPAN), are fetched once, and go into both sums as they
+- * come, each with its weight in either (0: not of that one's filter). Only the columns and rows
+- * that the transport reads (the active picture) are computed; the others are 0, as before. */
++ * (ba) of the picture. Each is the filter of its parity over rows i + first ... of 4:2:0; the rows
++ * that the two read, i + lo ... i + lo + span - 1 (13 at most, ROWS_SPAN), are fetched once, and go
++ * into both sums as they come, each with its weight in either (0: not of that one's filter). Only the
++ * columns and rows that the transport reads (the active picture) are computed; the others are 0.
++ * Hades: the sums are of whole numbers in floats, exact: a weight w (of 14 fractional bits) is 64 h + l, l from 0
++ * to 63, and the codes c (of 12 bits, or 2 more of the horizontal pass, which may go past the ends of the range) are
++ * added up apart by both, each sum below 2^24 (dvbridge_source_setup() takes no other filter);
++ * floor((sum w c + 2^(s - 1)) / 2^s) = floor((sum h c + floor(sum l c / 64) + 2^(s - 7)) / 2^(s - 6)).
++ * Two multiply-adds of floats for one of 32-bit integers, which GPUs make at a quarter of the speed or, on Intel, in
++ * two parts. With DVBRIDGE_SOURCE_INNER: for the fragments whose rows are all read, from rows of the plane and none
++ * beyond its edges, the most of them; the same bytes, with nothing of that asked for each. */
+ #define ROWS_SPAN 13
++#define ROWS_AT(K)                                                                                \
++    "    c = floor(texelFetch(chroma_plane, ivec2(q.x, ROW(top + " #K ")), 0).rg * chroma_read + 0.5);\n" \
++    "    h += weights[" #K "].xxyy * c.xyxy;\n"                                                  \
++    "    l += weights[" #K "].zzww * c.xyxy;\n"
+ static const char ROWS[] =
+     "#version 300 es\n"
+     "precision highp float;\n"
+     "precision highp int;\n"
+     "uniform highp sampler2D chroma_plane;\n"
+     "uniform float chroma_read;\n" /* the factor from a chroma value to an integer */
+-    "uniform int chroma_shift;\n"  /* 14 + the fractional bits of the chroma read */
+-    "uniform int lo, span;\n"      /* the rows read, from i + lo, relative to row i of 4:2:0 */
+-    "uniform int last_row, code_max;\n"
+-    "uniform ivec2 weights[" DRAWN_STRING(ROWS_SPAN) "];\n" /* of row i + lo + k in row 2 i and in row 2 i + 1 */
+-    "uniform ivec4 needed;\n" /* columns x0..x1 and rows y0..y1 (of the picture) read */
++    "uniform vec2 scale;\n" /* 2^(s - 7) and 2^-(s - 6), s: 14 + the fractional bits of the chroma read */
++    "uniform int lo;\n"
++    "uniform float code_top;\n"
++    "uniform vec4 weights[" DRAWN_STRING(ROWS_SPAN) "];\n" /* of row i + lo + k: h in rows 2 i and 2 i + 1, l in them */
+     "out uvec4 color;\n"
++    "#ifdef DVBRIDGE_SOURCE_INNER\n"
++    "#define ROW(r) (r)\n"
++    "#else\n"
++    "uniform int last_row;\n"
++    "uniform ivec4 needed;\n" /* columns x0..x1 and rows y0..y1 (of the picture) read */
++    "#define ROW(r) clamp(r, 0, last_row)\n"
++    "#endif\n"
+     "void main()\n"
+     "{\n"
+     "    ivec2 q = ivec2(gl_FragCoord.xy);\n"
++    "#ifndef DVBRIDGE_SOURCE_INNER\n"
+     "    bool column = q.x >= needed.x && q.x < needed.y;\n"
+     "    bool even = column && 2 * q.y >= needed.z && 2 * q.y < needed.w;\n"
+     "    bool odd = column && 2 * q.y + 1 >= needed.z && 2 * q.y + 1 < needed.w;\n"
+@@ -394,14 +432,16 @@ static const char ROWS[] =
+     "        color = uvec4(0u);\n"
+     "        return;\n"
+     "    }\n"
+-    "    ivec4 acc = ivec4(1 << (chroma_shift - 1));\n"
+-    "    for (int k = 0; k < span; k++) {\n"
+-    "        int row = clamp(q.y + lo + k, 0, last_row);\n"
+-    "        vec2 c = texelFetch(chroma_plane, ivec2(q.x, row), 0).rg;\n"
+-    "        acc += weights[k].xxyy * ivec2(floor(c * chroma_read + 0.5)).xyxy;\n"
+-    "    }\n"
+-    "    uvec4 made = uvec4(clamp(acc >> chroma_shift, 0, code_max));\n"
+-    "    color = uvec4(even ? made.xy : uvec2(0u), odd ? made.zw : uvec2(0u));\n"
++    "#endif\n"
++    "    int top = q.y + lo;\n"
++    "    vec4 h = vec4(scale.x), l = vec4(0.0);\n"
++    "    vec2 c;\n"
++    ROWS_AT(0) ROWS_AT(1) ROWS_AT(2) ROWS_AT(3) ROWS_AT(4) ROWS_AT(5) ROWS_AT(6)
++    ROWS_AT(7) ROWS_AT(8) ROWS_AT(9) ROWS_AT(10) ROWS_AT(11) ROWS_AT(12)
++    "    color = uvec4(clamp(floor((h + floor(l * (1.0 / 64.0))) * scale.y), 0.0, code_top));\n"
++    "#ifndef DVBRIDGE_SOURCE_INNER\n"
++    "    color = uvec4(even ? color.xy : uvec2(0u), odd ? color.zw : uvec2(0u));\n"
++    "#endif\n"
+     "}\n";
+ 
+ /* 2c. Hades: pass 2 as a compute shader (dvbridge_source_compute_rows()), with the technique of the
+@@ -666,13 +706,11 @@ static const char FEW_CHROMA_ROWS[] =
+     "uniform highp " SAMPLER " luma_plane;\n"                                                     \
+     "uniform highp usampler2D chroma_rows;\n" /* pass 2: rows 2 i (rg) and 2 i + 1 (ba) at row i */ \
+     "uniform ivec4 picture_rect;\n" /* x, y, width, height on the raster */                       \
+-    "uniform ivec4 active_rect;\n"  /* x0, y0, x1, y1 of the active picture */                    \
++    "uniform ivec4 active_rect;\n"  /* x0, y0, x1, y1 of the active picture, within picture_rect (active_rect()) */ \
+     "uniform ivec3 black;\n"                                                                      \
+     "bool inside(int x, int y)\n"                                                                 \
+     "{\n"                                                                                         \
+-    "    return x >= picture_rect.x && x < picture_rect.x + picture_rect.z &&\n"                  \
+-    "           y >= picture_rect.y && y < picture_rect.y + picture_rect.w &&\n"                  \
+-    "           x >= active_rect.x && x < active_rect.z && y >= active_rect.y && y < active_rect.w;\n" \
++    "    return x >= active_rect.x && x < active_rect.z && y >= active_rect.y && y < active_rect.w;\n" \
+     "}\n"
+ #define PAIR_CHROMA                                                                               \
+     /* the chroma of the pair whose even pixel is ex */                                           \
+@@ -1014,10 +1052,11 @@ static const char PICTURE[] =
+  * itself where neither is asked, so that the scrambling of the metadata bit takes the luma that is sent. */
+ #define CCM_END \
+     "    y = ccm_lift(ccm_bright(y));\n" \
++    /* (Hades: 16 packets, the most there are, end in the 13th row: the others ask nothing else) */ \
+     /* Clause 6.4.1: raster-order index of the pixel, i = W*row + column with */ \
+     /* W = 3840 (row 0 at the top). Only a pixel inside the picture's columns */ \
+     /* and rows is indexed; every pixel of a 3840x2160 target is. */ \
+-    "    if (p.x >= 0 && p.x < 3840 && p.y >= 0) {\n" \
++    "    if (p.y < 13 && p.x >= 0 && p.x < 3840 && p.y >= 0) {\n" \
+     "        highp uint ccm_row = uint(p.y);\n" \
+     "        highp uint ccm_i = ccm_row * 3840u + uint(p.x);\n" \
+     "        c = ccm_embed_metadata(ccm_i, y, c);\n" \
+@@ -1143,17 +1182,32 @@ static const char PACK[] =
+ 
+ /* Hades: 4 of a picture with nothing drawn over it that makes its own luma (dvbridge_source_pack_own()): LUMA
+  * defines own_luma(q), the 12-bit code of the picture's luma at its sample q, from luma_plane and what it declares.
+- * The luma was written by a pass over the whole picture, and read once a pixel by pass 4 alone. */
++ * The luma was written by a pass over the whole picture, and read once a pixel by pass 4 alone.
++ * With DVBRIDGE_SOURCE_INNER: the same bytes for a pixel of the active picture whose pair has its even pixel there too,
++ * below the rows of the metadata, where the luma is neither lifted nor made brighter: nothing of that is asked at each
++ * pixel, and the codes are split into the bytes of ccm_rgb888() in floats. */
+ #define PACK_OWN(LUMA) PACK_OWN_FROM("sampler2D", LUMA)
+ #define PACK_OWN_FROM(SAMPLER, LUMA)                                                              \
+     "#version 300 es\n"                                                                           \
+     PLACE_FROM(SAMPLER)                                                                           \
+     PAIR_CHROMA                                                                                   \
+     LUMA                                                                                          \
++    "out vec4 color;\n"                                                                           \
++    "#ifdef DVBRIDGE_SOURCE_INNER\n"                                                              \
++    "uniform ivec3 place;\n" /* the sample at the fragment 0, 0, and what a row of fragments adds: 1 or -1 */ \
++    "void main()\n"                                                                               \
++    "{\n"                                                                                         \
++    "    ivec2 f = ivec2(gl_FragCoord.xy), q = ivec2(f.x, f.y * place.z) + place.xy;\n"           \
++    "    uvec4 t = texelFetch(chroma_rows, q >> 1, 0);\n"                                         \
++    "    uvec2 cc = (q.y & 1) != 0 ? t.ba : t.rg;\n"                                              \
++    "    vec2 code = vec2(float((q.x & 1) != 0 ? cc.y : cc.x), own_luma(q));\n"                   \
++    "    vec2 high = floor(code * (1.0 / 16.0)), low = code - 16.0 * high;\n"                     \
++    "    color = vec4(high, 16.0 * low.x + low.y, 255.0) * (1.0 / 255.0);\n"                      \
++    "}\n"                                                                                         \
++    "#else\n"                                                                                     \
+     "uniform uvec4 metadata_words[128];\n"                                                        \
+     "uniform uint packet_count;\n"                                                                \
+     "uniform uint flip_y;\n"                                                                      \
+-    "out vec4 color;\n"                                                                           \
+     CCM_HELPERS                                                                                   \
+     "void main()\n"                                                                               \
+     "{\n"                                                                                         \
+@@ -1162,7 +1216,8 @@ static const char PACK[] =
+     "    uint y = inside(p.x, p.y) ? uint(own_luma(p - picture_rect.xy)) : uint(black.x);\n"      \
+     "    uvec2 cc = pair_chroma(p.x & ~1, p.y);\n"                                                \
+     "    uint c = (p.x & 1) != 0 ? cc.y : cc.x;\n"                                                \
+-    CCM_END
++    CCM_END                                                                                       \
++    "#endif\n"
+ 
+ /* the composer's luma, ccm_luma() of libplacebo's renderer.c (libplacebo-9930): the code s of the base layer through
+  * its mapping, and with an enhancement layer (layer_plane: its luma at the samples of the base layer, annex B.3, four
+@@ -1171,28 +1226,29 @@ static const char PACK[] =
+     "uniform highp sampler2D luma_table;\n"                                                       \
+     "uniform float base_scale;\n"                                                                 \
+     "uniform int base_max;\n"                                                                     \
+-    "int mapped(ivec2 q)\n"                                                                       \
++    "float mapped(ivec2 q)\n"                                                                     \
+     "{\n"                                                                                         \
+-    "    int s = clamp(int(texelFetch(luma_plane, q, 0).r * base_scale + 0.5), 0, base_max);\n"   \
+-    "    return int(texelFetch(luma_table, ivec2(s, 0), 0).r);\n"                                 \
++    "    int s = min(int(texelFetch(luma_plane, q, 0).r * base_scale + 0.5), base_max);\n"       \
++    "    return texelFetch(luma_table, ivec2(s, 0), 0).r;\n"                                      \
+     "}\n"
+-#define OWN_ROUND "clamp((v + 8) >> 4, 0, 4095)"
++/* (v, whole numbers below 2^23: floats hold every step exactly) */
++#define OWN_ROUND "clamp(floor((v + 8.0) * (1.0/16.0)), 0.0, 4095.0)"
+ static const char PACK_CODES[] = PACK_OWN(
+     OWN_CODES
+-    "int own_luma(ivec2 q)\n"
++    "float own_luma(ivec2 q)\n"
+     "{\n"
+-    "    int v = mapped(q);\n"
++    "    float v = mapped(q);\n"
+     "    return " OWN_ROUND ";\n"
+     "}\n");
+ static const char PACK_LAYER[] = PACK_OWN(
+     OWN_CODES
+     "uniform highp sampler2D layer_plane;\n" /* PL_DOVI_CCM_LAYER_TEXELS */
+-    "int own_luma(ivec2 q)\n"
++    "float own_luma(ivec2 q)\n"
+     "{\n"
+     "    vec4 t = texelFetch(layer_plane, q >> 1, 0);\n"
+     "    vec2 r = (q.x & 1) == 0 ? t.xy : t.zw;\n"
+     "    int e = int((q.y & 1) == 0 ? r.x : r.y);\n"
+-    "    int v = mapped(q) + int(texelFetch(luma_table, ivec2(e, 3), 0).r);\n"
++    "    float v = mapped(q) + texelFetch(luma_table, ivec2(e, 3), 0).r;\n"
+     "    return " OWN_ROUND ";\n"
+     "}\n");
+ /* the luma of a picture that is scaled, from the columns of 1s (luma_plane): what 2s writes */
+@@ -1200,14 +1256,14 @@ static const char PACK_ROWS[] = PACK_OWN(
+     "uniform highp isampler2D table;\n"
+     "uniform int last_row, code_max;\n"
+     SCALE_ENTRY
+-    "int own_luma(ivec2 q)\n"
++    "float own_luma(ivec2 q)\n"
+     "{\n"
+     "    int first, taps, w[12];\n"
+     "    entry(table, q.y, first, taps, w);\n"
+     "    int acc = 0;\n"
+     "    for (int i = 0; i < taps; i++)\n"
+     "        acc += w[i] * int(texelFetch(luma_plane, ivec2(q.x, clamp(first + i, 0, last_row)), 0).r);\n"
+-    "    return clamp((acc + (1 << 15)) >> 16, 0, code_max);\n"
++    "    return float(clamp((acc + (1 << 15)) >> 16, 0, code_max));\n"
+     "}\n");
+ /* ... from those of FEW_LUMA_COLUMNS. A table of luma rows: the first texel of the columns, then the weights of the
+  * nine rows from it, two to an integer */
+@@ -1215,14 +1271,14 @@ static const char PACK_ROWS_FEW[] = PACK_OWN_FROM("isampler2D",
+     "uniform highp isampler2D table;\n"
+     "uniform int last_texel, code_max;\n"
+     FEW_HALVES
+-    "int own_luma(ivec2 q)\n"
++    "float own_luma(ivec2 q)\n"
+     "{\n"
+     "    ivec4 a = texelFetch(table, ivec2(0, q.y), 0), b = texelFetch(table, ivec2(1, q.y), 0);\n"
+     "    ivec4 s = texelFetch(luma_plane, ivec2(q.x, a.x), 0), t = texelFetch(luma_plane, ivec2(q.x, a.x + 1), 0);\n"
+     "    int u = texelFetch(luma_plane, ivec2(q.x, min(a.x + 2, last_texel)), 0).r;\n"
+     "    int acc = lo(a.y) * s.x + hi(a.y) * s.y + lo(a.z) * s.z + hi(a.z) * s.w +\n"
+     "              lo(a.w) * t.x + hi(a.w) * t.y + lo(b.x) * t.z + hi(b.x) * t.w + lo(b.y) * u;\n"
+-    "    return clamp((acc + (1 << 15)) >> 16, 0, code_max);\n"
++    "    return float(clamp((acc + (1 << 15)) >> 16, 0, code_max));\n"
+     "}\n");
+ 
+ /* Hades: 4 with Kodi's GUI read in place (dvbridge_source_gui_in_place()). What CompositeGui()
+@@ -2256,7 +2312,7 @@ struct pack_uniforms {
+ };
+ 
+ struct dvbridge_source_packer {
+-    GLuint pack, picture, resite, rows, cover, vao, sampler;
++    GLuint pack, picture, resite, rows, rows_inner, cover, vao, sampler;
+     struct texture resited, chroma, edges;
+     GLint cover_drawn, cover_active;
+     /* Hades: the second draw of pass 5, and what the first leaves it */
+@@ -2357,8 +2413,8 @@ struct dvbridge_source_packer {
+         GLint chroma, code_scale, taps, first, last_col, weights;
+     } h;
+     struct {
+-        GLint chroma, chroma_read, chroma_shift, lo, span, last_row, code_max, weights, needed;
+-    } v;
++        GLint chroma, chroma_read, scale, lo, code_top, weights, last_row, needed;
++    } v, vi; /* (vi: of rows_inner, which has no last_row and no needed) */
+     /* Hades: a picture that is scaled (dvbridge_source_scale()): passes 1s, 2s and 3s and their
+      * uniforms (all three or none: without them a scaled picture goes converted, as before); the
+      * tables of the luma columns, the luma rows, the chroma columns and the chroma rows, and what they
+@@ -2382,7 +2438,7 @@ struct dvbridge_source_packer {
+     /* Hades: the same for a picture made larger that packs its own luma (FEW_LUMA_COLUMNS and those after it): the
+      * programs, all four or none (then the ones above draw it), with their uniforms; the tables; whether those of
+      * the last picture are such (few), and whether its luma was left in these columns (few_left) */
+-    GLuint few_program[4]; /* the columns of the luma and of the chroma, the rows of the chroma, the packing */
++    GLuint few_program[3]; /* the columns of the luma and of the chroma, the rows of the chroma */
+     struct {
+         GLint plane, table, code_scale, last_line, guard, code_top;
+     } few_cols[2];
+@@ -2394,19 +2450,16 @@ struct dvbridge_source_packer {
+     bool few, few_left;
+     struct texture few_luma, few_chroma;
+     /* Hades: pass 4 that makes its own luma (PACK_CODES, PACK_LAYER, PACK_ROWS; all three or none, and none after a
+-     * pack so failed on this GPU): its programs, their uniforms and those of each; and of a picture that is scaled,
+-     * whether the next one leaves its luma (leave_luma) and the rows of the columns that the last one left so
+-     * (luma_left, 0: none) */
+-    GLuint own[3];
+-    struct own_uniforms {
+-        GLint luma, chroma, picture, active, black, words, count, flip, lift, bright;
+-    } ou[4]; /* (3: from the columns of a picture made larger, few_program[3]) */
+-    struct {
+-        GLint table, base_scale, base_max, layer;
+-    } own_codes[2];
+-    struct {
+-        GLint table, last_row, code_max;
+-    } own_rows, few_own;
++     * pack so failed on this GPU; PACK_ROWS_FEW with few_program): the program for the whole raster and the one for the
++     * inside of the picture (DVBRIDGE_SOURCE_INNER), with their uniforms, -1 those that a program does not have; and of
++     * a picture that is scaled, whether the next one leaves its luma (leave_luma) and the rows of the columns that the
++     * last one left so (luma_left, 0: none) */
++    struct own_program {
++        GLuint program;
++        GLint luma, chroma, table, base_scale, base_max, layer, last, code_max; /* the luma's */
++        GLint place;                                                            /* of the inside */
++        GLint picture, active, black, words, count, flip, lift, bright;         /* of the whole */
++    } own[4][2];
+     bool own_failed, leave_luma;
+     int luma_left;
+     /* Hades: the GUI cache (dvbridge_source_gui_cache()): asked for, its programs made (none of them
+@@ -2493,9 +2546,9 @@ static GLuint compile(GLenum type, const char *source)
+     return shader;
+ }
+ 
+-static GLuint link_with(const char *vertex, const char *fragment)
++/* the program of two shaders, which are deleted; 0 where one is, or where they do not link */
++static GLuint link_stages(GLuint vs, GLuint fs)
+ {
+-    GLuint vs = compile(GL_VERTEX_SHADER, vertex), fs = compile(GL_FRAGMENT_SHADER, fragment);
+     GLuint program = 0;
+     if (vs && fs) {
+         program = glCreateProgram();
+@@ -2514,11 +2567,22 @@ static GLuint link_with(const char *vertex, const char *fragment)
+     return program;
+ }
+ 
++static GLuint link_with(const char *vertex, const char *fragment)
++{
++    GLuint vs = compile(GL_VERTEX_SHADER, vertex), fs = compile(GL_FRAGMENT_SHADER, fragment);
++    return link_stages(vs, fs);
++}
++
+ static GLuint link(const char *fragment)
+ {
+     return link_with(VERTEX, fragment);
+ }
+ 
++static int larger(int a, int b)
++{
++    return a > b ? a : b;
++}
++
+ /* Hades: a compute program (OpenGL ES 3.1), or 0 where the GL is older or does not make it */
+ static GLuint link_compute(const char *source)
+ {
+@@ -2588,27 +2652,52 @@ static GLuint link_quad(const char *vertex, const char *fragment)
+                                   "#define DVBRIDGE_SOURCE_QUAD 1\n";
+     GLuint vs = compile_first(GL_VERTEX_SHADER, vertex, version);
+     GLuint fs = vs ? compile_first(GL_FRAGMENT_SHADER, fragment, prelude) : 0;
+-    GLuint program = 0;
+-    if (vs && fs) {
+-        program = glCreateProgram();
+-        glAttachShader(program, vs);
+-        glAttachShader(program, fs);
+-        glLinkProgram(program);
+-        GLint linked = 0;
+-        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+-        if (!linked) {
+-            glDeleteProgram(program);
+-            program = 0;
+-        }
+-    }
+-    glDeleteShader(vs);
+-    glDeleteShader(fs);
++    GLuint program = link_stages(vs, fs);
+     dvbridge_gl_drain_errors();
+     return program;
+ }
+ 
++/* Hades: a program with DVBRIDGE_SOURCE_INNER, for the inside of what it draws, where nothing is asked about edges */
++static GLuint link_inner(const char *fragment)
++{
++    return link_stages(compile(GL_VERTEX_SHADER, VERTEX),
++                       compile_first(GL_FRAGMENT_SHADER, fragment, "#version 300 es\n"
++                                                                   "#define DVBRIDGE_SOURCE_INNER 1\n"));
++}
++
+ #define COUNT(a) (sizeof(a) / sizeof(*(a)))
+ 
++/* Hades: the two programs of a form of pass 4 that makes its own luma; last: a uniform that only this form has. Both or
++ * false (own_destroy() what is there) */
++static bool own_program(struct own_program own[2], const char *text, const char *last)
++{
++    for (int i = 0; i < 2; ++i) {
++        const GLuint program = own[i].program = i ? link_inner(text) : link(text);
++        if (!program)
++            return false;
++#define AT(NAME) glGetUniformLocation(program, NAME)
++        own[i] = (struct own_program){.program = program, .luma = AT("luma_plane"), .chroma = AT("chroma_rows"),
++            .table = larger(AT("luma_table"), AT("table")), .base_scale = AT("base_scale"), .base_max = AT("base_max"),
++            .layer = AT("layer_plane"), .last = larger(AT("last_row"), AT("last_texel")), .code_max = AT("code_max"),
++            .place = AT("place"), .picture = AT("picture_rect"), .active = AT("active_rect"), .black = AT("black"),
++            .words = AT("metadata_words"), .count = AT("packet_count"), .flip = AT("flip_y"), .lift = AT("black_lift"),
++            .bright = AT("brighter")};
++        if (own[i].luma < 0 || own[i].chroma < 0 || own[i].table < 0 || AT(last) < 0 ||
++            (i ? own[i].place < 0 : own[i].picture < 0 || own[i].active < 0 || own[i].black < 0 || own[i].words < 0 ||
++                                    own[i].count < 0 || own[i].flip < 0 || own[i].lift < 0 || own[i].bright < 0))
++            return false;
++#undef AT
++    }
++    return true;
++}
++
++static void own_destroy(struct own_program own[2])
++{
++    glDeleteProgram(own[0].program);
++    glDeleteProgram(own[1].program);
++    memset(own, 0, 2 * sizeof(*own));
++}
++
+ static struct dvbridge_source_packer *create_packer(bool allow_quad);
+ static bool cover_gui_blends(void);
+ 
+@@ -2649,8 +2738,8 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+         "drawn_tiles", "tiles_mode", "tiles_flip", "flags"};
+     static const char *const resite[] = {"chroma_plane", "code_scale", "taps", "first", "last_col",
+                                          "weights"};
+-    static const char *const rows[] = {"chroma_plane", "chroma_read", "chroma_shift", "lo", "span",
+-        "last_row", "code_max", "weights", "needed"};
++    static const char *const rows[] = {"chroma_plane", "chroma_read", "scale", "lo", "code_top", "weights",
++        "last_row", "needed"};
+     static const char *const rows_compute[] = {"chroma_plane", "chroma_read", "chroma_shift", "lo", "span",
+         "taps0", "first0", "taps1", "first1", "last_row", "code_max", "weights0", "weights1",
+         "needed"};
+@@ -2672,6 +2761,7 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     p->picture = link_with(TILED_VERTEX, PICTURE);
+     p->resite = link(RESITE);
+     p->rows = link(ROWS);
++    p->rows_inner = link_inner(ROWS);
+     p->cover = link(COVER);
+     p->cover_drawn = p->cover ? glGetUniformLocation(p->cover, "drawn") : -1;
+     p->cover_active = p->cover ? glGetUniformLocation(p->cover, "active_rect") : -1;
+@@ -2717,7 +2807,8 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+         !locate(p->picture, &p->cc.luma, COMMON_NAMES, COUNT(COMMON_NAMES)) ||
+         !locate(p->pack, &p->u.drawn, pack, COUNT(pack)) ||
+         !locate(p->resite, &p->h.chroma, resite, COUNT(resite)) ||
+-        !locate(p->rows, &p->v.chroma, rows, COUNT(rows))) {
++        !locate(p->rows, &p->v.chroma, rows, COUNT(rows)) ||
++        !p->rows_inner || !locate(p->rows_inner, &p->vi.chroma, rows, COUNT(rows) - 2)) {
+         glUseProgram(previous);
+         dvbridge_source_packer_destroy(p);
+         return NULL;
+@@ -2801,45 +2892,29 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     }
+     /* Hades: pass 4 that makes its own luma, all its forms or none (then its luma is drawn, as before) */
+     {
+-        static const char *const text[3] = {PACK_CODES, PACK_LAYER, PACK_ROWS};
+-        static const char *const own[] = {"luma_plane", "chroma_rows", "picture_rect", "active_rect", "black",
+-            "metadata_words", "packet_count", "flip_y", "black_lift", "brighter"};
+-        static const char *const codes[] = {"luma_table", "base_scale", "base_max", "layer_plane"};
+-        static const char *const left[] = {"table", "last_row", "code_max"};
+-        _Static_assert(sizeof(p->ou[0]) == COUNT(own) * sizeof(GLint), "own luma uniforms");
+-        _Static_assert(sizeof(p->own_codes[0]) == COUNT(codes) * sizeof(GLint), "own luma uniforms");
+-        _Static_assert(sizeof(p->own_rows) == COUNT(left) * sizeof(GLint), "own luma uniforms");
+-        bool made = true;
+-        for (int i = 0; i < 3; ++i) {
+-            p->own[i] = made ? link(text[i]) : 0;
+-            made = made && p->own[i] && locate(p->own[i], &p->ou[i].luma, own, COUNT(own)) &&
+-                   (i == 2 ? locate(p->own[i], &p->own_rows.table, left, COUNT(left))
+-                           : locate(p->own[i], &p->own_codes[i].table, codes, i ? COUNT(codes) : 3));
+-        }
++        bool made = own_program(p->own[0], PACK_CODES, "base_max") && own_program(p->own[1], PACK_LAYER, "layer_plane") &&
++                    own_program(p->own[2], PACK_ROWS, "last_row");
+         if (!made) {
+-            for (int i = 0; i < 3; ++i) {
+-                glDeleteProgram(p->own[i]);
+-                p->own[i] = 0;
+-            }
++            for (int i = 0; i < 3; ++i)
++                own_destroy(p->own[i]);
+             fprintf(stderr, "DV source transport: the packing that makes its own luma could not be made; the luma "
+                             "is drawn in a pass of its own, as before\n");
+         }
+         /* Hades: ... and the passes of a picture made larger, which leave the luma to that packing: all or none */
+         if (made && p->scale_columns) {
+-            static const char *const few[4] = {FEW_LUMA_COLUMNS, FEW_CHROMA_COLUMNS, FEW_CHROMA_ROWS, PACK_ROWS_FEW};
++            static const char *const few[3] = {FEW_LUMA_COLUMNS, FEW_CHROMA_COLUMNS, FEW_CHROMA_ROWS};
+             static const char *const cols[] = {"plane", "table", "code_scale", "last_line", "guard", "code_top"};
+             static const char *const rows[] = {"columns", "table", "last_texel", "code_max"};
+-            static const char *const last[] = {"table", "last_texel", "code_max"};
+             _Static_assert(sizeof(p->few_cols[0]) == COUNT(cols) * sizeof(GLint), "scale uniforms");
+             _Static_assert(sizeof(p->few_rows) == COUNT(rows) * sizeof(GLint), "scale uniforms");
+-            for (int i = 0; i < 4 && made; ++i)
++            for (int i = 0; i < 3 && made; ++i)
+                 made = (p->few_program[i] = link(few[i])) != 0;
+             if (!made || !locate(p->few_program[0], &p->few_cols[0].plane, cols, COUNT(cols)) ||
+                 !locate(p->few_program[1], &p->few_cols[1].plane, cols, 4) ||
+                 !locate(p->few_program[2], &p->few_rows.columns, rows, COUNT(rows)) ||
+-                !locate(p->few_program[3], &p->ou[3].luma, own, COUNT(own)) ||
+-                !locate(p->few_program[3], &p->few_own.table, last, COUNT(last))) {
+-                for (int i = 0; i < 4; ++i) {
++                !own_program(p->own[3], PACK_ROWS_FEW, "last_texel")) {
++                own_destroy(p->own[3]);
++                for (int i = 0; i < 3; ++i) {
+                     glDeleteProgram(p->few_program[i]);
+                     p->few_program[i] = 0;
+                 }
+@@ -3024,6 +3099,7 @@ void dvbridge_source_packer_destroy(struct dvbridge_source_packer *p)
+     glDeleteProgram(p->picture);
+     glDeleteProgram(p->resite);
+     glDeleteProgram(p->rows);
++    glDeleteProgram(p->rows_inner);
+     glDeleteProgram(p->rows_compute);
+     glDeleteProgram(p->cover);
+     glDeleteProgram(p->cover_blocks);
+@@ -3042,7 +3118,7 @@ void dvbridge_source_packer_destroy(struct dvbridge_source_packer *p)
+     texture_destroy(&p->few_luma);
+     texture_destroy(&p->few_chroma);
+     glDeleteTextures(4, p->few_table);
+-    for (int i = 0; i < 4; ++i)
++    for (int i = 0; i < 3; ++i)
+         glDeleteProgram(p->few_program[i]);
+     texture_destroy(&p->scaled_luma);
+     /* Hades: those of the GUI cache */
+@@ -3064,8 +3140,8 @@ void dvbridge_source_packer_destroy(struct dvbridge_source_packer *p)
+     glDeleteProgram(p->scale_columns);
+     glDeleteProgram(p->scale_luma_rows);
+     glDeleteProgram(p->scale_chroma_rows);
+-    for (int i = 0; i < 3; ++i)
+-        glDeleteProgram(p->own[i]);
++    for (int i = 0; i < 4; ++i)
++        own_destroy(p->own[i]);
+     /* Hades: those of the IPT tunnel */
+     texture_destroy(&p->ipt_luma);
+     texture_destroy(&p->ipt_rows);
+@@ -3111,6 +3187,24 @@ static const GLenum CAPS[] = {GL_BLEND, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_SCISS
+     GL_DITHER, GL_CULL_FACE, GL_RASTERIZER_DISCARD, GL_SAMPLE_ALPHA_TO_COVERAGE,
+     GL_SAMPLE_COVERAGE};
+ 
++/* Hades: under the scissor test, the pixels from x0, y0 to x1, y1 of the framebuffer drawn */
++static void draw_part(int x0, int y0, int x1, int y1)
++{
++    if (x1 <= x0 || y1 <= y0)
++        return;
++    glScissor(x0, y0, x1 - x0, y1 - y0);
++    glDrawArrays(GL_TRIANGLES, 0, 3);
++}
++
++/* ... and those of a framebuffer of w x h that are not among them */
++static void draw_around(int w, int h, int x0, int y0, int x1, int y1)
++{
++    draw_part(0, 0, w, y0);
++    draw_part(0, y1, w, h);
++    draw_part(0, y0, x0, y1);
++    draw_part(x1, y0, w, y1);
++}
++
+ /* the arguments that every call takes alike, checked; the active picture in the raster */
+ static bool picture_fits(const struct dvbridge_source_packer *p,
+                          const struct dvbridge_source_params *params, int width, int height,
+@@ -3301,27 +3395,53 @@ bool dvbridge_source_rows(struct dvbridge_source_packer *p,
+     /* Hades: by the compute form (2c) where it is asked for and was made; where it fails (a GL error),
+      * the rows are made again by pass 2 at once, and 2c is not tried again on this GPU */
+     bool compute = p->compute_rows && p->rows_compute && !p->compute_failed;
++    const float chroma_read = params->htaps ? 1.0f : (float)(1 << params->bits);
++    const int shift = DVBRIDGE_SOURCE_WEIGHT_BITS + (params->htaps ? DVBRIDGE_SOURCE_FRAC_BITS : 0);
+     for (;;) {
+         glUseProgram(compute ? p->rows_compute : p->rows);
+         bind(p, 0, chroma_in);
+-        glUniform1i(compute ? p->vc.chroma : p->v.chroma, 0);
+-        glUniform1f(compute ? p->vc.chroma_read : p->v.chroma_read, params->htaps ? 1.0f : (float)(1 << params->bits));
+-        glUniform1i(compute ? p->vc.chroma_shift : p->v.chroma_shift,
+-                    DVBRIDGE_SOURCE_WEIGHT_BITS + (params->htaps ? DVBRIDGE_SOURCE_FRAC_BITS : 0));
+-        glUniform1i(compute ? p->vc.last_row : p->v.last_row, ch - 1);
+-        glUniform1i(compute ? p->vc.code_max : p->v.code_max, params->code_max);
+-        glUniform4i(compute ? p->vc.needed : p->v.needed, needed[0], needed[1], needed[2], needed[3]);
+-        glUniform1i(compute ? p->vc.lo : p->v.lo, lo);
+-        glUniform1i(compute ? p->vc.span : p->v.span, span);
+         if (!compute) {
+-            GLint both[ROWS_SPAN][2] = {{0}};
++            GLfloat both[ROWS_SPAN][4] = {{0.0f}};
+             for (int k = 0; k < 2; ++k)
+-                for (int i = 0; i < params->vtaps[k]; ++i)
+-                    both[params->vfirst[k] - lo + i][k] = params->vweights[k][i];
+-            glUniform2iv(p->v.weights, ROWS_SPAN, both[0]);
+-            glDrawArrays(GL_TRIANGLES, 0, 3);
++                for (int i = 0; i < params->vtaps[k]; ++i) {
++                    both[params->vfirst[k] - lo + i][k] = (float)weight_high(params->vweights[k][i]);
++                    both[params->vfirst[k] - lo + i][2 + k] = (float)weight_low(params->vweights[k][i]);
++                }
++            /* the fragments of rows_inner, and the rest around them */
++            const int x0 = needed[0], x1 = needed[1], y0 = larger((needed[2] + 1) >> 1, -lo),
++                      y1 = -larger(-(needed[3] >> 1), -(ch - lo - (ROWS_SPAN - 1)));
++            const bool inner = x0 < x1 && y0 < y1;
++            for (int i = 0; i < 1 + inner; ++i) {
++                glUseProgram(i ? p->rows_inner : p->rows);
++                glUniform1i(i ? p->vi.chroma : p->v.chroma, 0);
++                glUniform1f(i ? p->vi.chroma_read : p->v.chroma_read, chroma_read);
++                glUniform2f(i ? p->vi.scale : p->v.scale, ldexpf(1.0f, shift - 7), ldexpf(1.0f, 6 - shift));
++                glUniform1i(i ? p->vi.lo : p->v.lo, lo);
++                glUniform1f(i ? p->vi.code_top : p->v.code_top, (float)params->code_max);
++                glUniform4fv(i ? p->vi.weights : p->v.weights, ROWS_SPAN, both[0]);
++                if (i) {
++                    draw_part(x0, y0, x1, y1);
++                    break;
++                }
++                glUniform1i(p->v.last_row, ch - 1);
++                glUniform4iv(p->v.needed, 1, needed);
++                if (inner) {
++                    glEnable(GL_SCISSOR_TEST);
++                    draw_around(cw, half, x0, y0, x1, y1);
++                } else
++                    glDrawArrays(GL_TRIANGLES, 0, 3);
++            }
++            glDisable(GL_SCISSOR_TEST);
+             break;
+         }
++        glUniform1i(p->vc.chroma, 0);
++        glUniform1f(p->vc.chroma_read, chroma_read);
++        glUniform1i(p->vc.chroma_shift, shift);
++        glUniform1i(p->vc.last_row, ch - 1);
++        glUniform1i(p->vc.code_max, params->code_max);
++        glUniform4iv(p->vc.needed, 1, needed);
++        glUniform1i(p->vc.lo, lo);
++        glUniform1i(p->vc.span, span);
+         glUniform1i(p->vc.taps0, params->vtaps[0]);
+         glUniform1i(p->vc.first0, params->vfirst[0]);
+         glUniform1i(p->vc.taps1, params->vtaps[1]);
+@@ -3701,6 +3821,16 @@ bool dvbridge_source_scale_from(struct dvbridge_source_packer *p,
+     return ok;
+ }
+ 
++/* Hades: active_rect: what the margins leave of the raster, within the picture's rectangle: a pixel asks four
++ * comparisons whether it is of the picture, not eight, twice a pixel in pass 4 */
++static void active_rect(int out[4], int width, int height, int x, int y, const unsigned margins[4])
++{
++    out[0] = larger((int)margins[0], x);
++    out[1] = larger((int)margins[2], y);
++    out[2] = -larger((int)margins[1] - 3840, -(x + width));
++    out[3] = -larger((int)margins[3] - 2160, -(y + height));
++}
++
+ /* the uniforms of COMMON; the luma on unit 0, the rows on unit 1 */
+ static void set_common(struct dvbridge_source_packer *p, const struct common_uniforms *u,
+                        const struct dvbridge_source_params *params, unsigned luma, int width,
+@@ -3711,8 +3841,9 @@ static void set_common(struct dvbridge_source_packer *p, const struct common_uni
+     glUniform1i(u->luma, 0);
+     glUniform1i(u->rows, 1);
+     glUniform4i(u->picture, x, y, width, height);
+-    glUniform4i(u->active, (int)margins[0], (int)margins[2], 3840 - (int)margins[1],
+-                2160 - (int)margins[3]);
++    int active[4];
++    active_rect(active, width, height, x, y, margins);
++    glUniform4iv(u->active, 1, active);
+     glUniform3i(u->black, params->black[0], params->black[1], params->black[2]);
+     glUniform1f(u->code_scale, (float)(1 << params->bits));
+     /* GLSL matrices are column-major */
+@@ -4636,7 +4767,7 @@ static bool transport_target(unsigned framebuffer)
+ 
+ bool dvbridge_source_can_own_luma(const struct dvbridge_source_packer *p)
+ {
+-    return p && p->own[0] && !p->own_failed;
++    return p && p->own[0][0].program && !p->own_failed;
+ }
+ 
+ void dvbridge_source_leave_luma(struct dvbridge_source_packer *p, bool leave)
+@@ -4662,46 +4793,61 @@ bool dvbridge_source_pack_own(struct dvbridge_source_packer *p, const struct dvb
+         (codes ? !codes->base || !codes->table : !p->luma_left))
+         return false;
+     const int form = !codes ? p->few_left ? 3 : 2 : codes->layer ? 1 : 0;
+-    const struct own_uniforms *u = &p->ou[form];
+     struct dvbridge_gl_state state;
+     begin(p, &state);
+     if (!transport_target(framebuffer))
+         return end(&state, false);
+     glViewport(0, 0, 3840, 2160);
+-    glUseProgram(form == 3 ? p->few_program[3] : p->own[form]);
+     bind(p, 0, codes ? codes->base : form == 3 ? p->few_luma.texture : p->luma_columns.texture);
+     bind(p, 1, p->rows_ipt ? p->ipt_rows.texture : p->chroma.texture);
+-    glUniform1i(u->luma, 0);
+-    glUniform1i(u->chroma, 1);
+-    glUniform4i(u->picture, x, y, width, height);
+-    glUniform4i(u->active, (int)margins[0], (int)margins[2], 3840 - (int)margins[1], 2160 - (int)margins[3]);
+-    glUniform3i(u->black, params->black[0], params->black[1], params->black[2]);
+-    if (codes) {
+-        bind(p, 2, codes->table);
+-        glUniform1i(p->own_codes[form].table, 2);
+-        glUniform1f(p->own_codes[form].base_scale, codes->base_scale);
+-        glUniform1i(p->own_codes[form].base_max, codes->base_max);
+-        if (form == 1) {
+-            bind(p, 3, codes->layer);
+-            glUniform1i(p->own_codes[1].layer, 3);
++    bind(p, 2, codes ? codes->table : form == 3 ? p->few_table[1] : p->tables[1]);
++    if (form == 1)
++        bind(p, 3, codes->layer);
++    int active[4], inside[4];
++    active_rect(active, width, height, x, y, margins);
++    memcpy(inside, active, sizeof(inside));
++    inside[0] += inside[0] & 1;
++    inside[1] = larger(inside[1], (int)((count * 3072 + 3839) / 3840)); /* the rows of the metadata */
++    if (flip_y) { /* as the framebuffer has them */
++        const int top = inside[1];
++        inside[1] = 2160 - inside[3];
++        inside[3] = 2160 - top;
++    }
++    const bool inner = inside[0] < inside[2] && inside[1] < inside[3] && !p->lift && !p->bright[2];
++    for (int i = 0; i < 1 + inner; ++i) {
++        const struct own_program *u = &p->own[form][i];
++        glUseProgram(u->program);
++        glUniform1i(u->luma, 0);
++        glUniform1i(u->chroma, 1);
++        glUniform1i(u->table, 2);
++        if (codes) {
++            glUniform1f(u->base_scale, codes->base_scale);
++            glUniform1i(u->base_max, codes->base_max);
++            glUniform1i(u->layer, 3);
++        } else {
++            glUniform1i(u->last, form == 3 ? (p->luma_left - 1) >> 2 : p->luma_left - 1);
++            glUniform1i(u->code_max, params->code_max);
+         }
+-    } else if (form == 3) {
+-        bind(p, 2, p->few_table[1]);
+-        glUniform1i(p->few_own.table, 2);
+-        glUniform1i(p->few_own.last_row, (p->luma_left - 1) >> 2);
+-        glUniform1i(p->few_own.code_max, params->code_max);
+-    } else {
+-        bind(p, 2, p->tables[1]);
+-        glUniform1i(p->own_rows.table, 2);
+-        glUniform1i(p->own_rows.last_row, p->luma_left - 1);
+-        glUniform1i(p->own_rows.code_max, params->code_max);
++        if (i) {
++            glUniform3i(u->place, -x, flip_y ? 2159 - y : -y, flip_y ? -1 : 1);
++            draw_part(inside[0], inside[1], inside[2], inside[3]);
++            break;
++        }
++        glUniform4i(u->picture, x, y, width, height);
++        glUniform4iv(u->active, 1, active);
++        glUniform3i(u->black, params->black[0], params->black[1], params->black[2]);
++        glUniform4uiv(u->words, 128, packets);
++        glUniform1ui(u->count, count);
++        glUniform1ui(u->flip, flip_y);
++        glUniform1ui(u->lift, p->lift);
++        glUniform3ui(u->bright, p->bright[0], p->bright[1], p->bright[2]);
++        if (!inner) {
++            glDrawArrays(GL_TRIANGLES, 0, 3);
++            break;
++        }
++        glEnable(GL_SCISSOR_TEST);
++        draw_around(3840, 2160, inside[0], inside[1], inside[2], inside[3]);
+     }
+-    glUniform4uiv(u->words, 128, packets);
+-    glUniform1ui(u->count, count);
+-    glUniform1ui(u->flip, flip_y);
+-    glUniform1ui(u->lift, p->lift);
+-    glUniform3ui(u->bright, p->bright[0], p->bright[1], p->bright[2]);
+-    glDrawArrays(GL_TRIANGLES, 0, 3);
+     const bool ok = glGetError() == GL_NO_ERROR;
+     if (!ok) {
+         dvbridge_gl_drain_errors();
