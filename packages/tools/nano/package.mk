@@ -12,7 +12,10 @@ PKG_DEPENDS_TARGET="toolchain ncurses"
 PKG_LONGDESC="Nano is an enhanced clone of the Pico text editor."
 PKG_BUILD_FLAGS="-cfg-libs"
 
-PKG_CONFIGURE_OPTS_TARGET="--enable-utf8 \
+# the flags of open() work on Linux, which configure cannot try when it builds for another system: it would build
+# its own open(), whose source in nano 9.4 does not declare close()
+PKG_CONFIGURE_OPTS_TARGET="gl_cv_header_working_fcntl_h=yes \
+                           --enable-utf8 \
                            --disable-nls \
                            --disable-libmagic \
                            --disable-wrapping"
