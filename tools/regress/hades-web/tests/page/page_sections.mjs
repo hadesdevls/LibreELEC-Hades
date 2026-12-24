@@ -1352,6 +1352,11 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       check((await asked()).marks === 8, 'analyser: they are asked for while they are wanted');
       goes({out: {...bright.out, lost: .3}});
       check(await is(says2, `${T['limit.high']} ${T['limit.lost']}`) && await is(figure(3), '0.3 %'), `analyser: and what it loses is said where it is known: ${await page.run(says2)}`);
+      // how much of it is in the shadows, in the midtones and in the highlights
+      const parts = `[...document.querySelectorAll('.zones')].filter(z => z.checkVisibility()).map(z => z.innerText.split(/\\s*\\n\\s*/).join(' ')).join('|')`;
+      check(await page.run(parts) === '', `analyser: no parts of the light where they are not told: ${await page.run(parts)}`);
+      goes({zones: {film: [62, 31, 7]}});
+      check(await is(parts, `${T['light.shades']} 62 % ${T['light.mids']} 31 % ${T['light.highs']} 7 %`), `analyser: the parts of the light: ${await page.run(parts)}`);
       goes({});
       await press(page, 'meter.more');
       await page.run(`document.querySelector('.stats .at[data-id=low]').click()`);
@@ -1526,20 +1531,21 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         const c = m.columns(h, {t: 'PQ', scale: [0, 1, 0, 0]}, 200, at => s.nits(at * s.pq(2000))), k = m.smooth(c), at = n => Math.floor(s.pq(n) / s.pq(2000) * 200);
         return [Math.max(...c.slice(at(100) - 2, at(100) + 3)), Math.max(...c.slice(at(1000) - 2, at(1000) + 3)), c.filter(v => v).length, k[at(400)], k.findLastIndex(v => v > 0) - c.findLastIndex(v => v > 0)]; }`);
       check(col[0] === 200 && col[1] === 100 && col[2] <= 6 && col[3] === 0 && col[4] === 0, `numbers: a histogram in the columns of a drawing: ${col}`);
-      const became = await run(`m => [[[1, 1], [10, 10], [100, 100], [300, 300]], [[1, 1], [10, 10], [100, 100], [200, 200], [500, 400], [1000, 600]],
-        [[1, 1], [10, 10], [50, 50], [100, 140], [200, 320]], [[1, 2], [10, 15], [100, 130], [300, 380]], [[1, .5], [10, 7], [100, 70], [300, 180]],
-        [[1, 1.5], [10, 12], [100, 100], [500, 400]], [[1, 1.5], [5, 7], [20, 20], [100, 100], [500, 500]], [[1, .6], [5, 3], [20, 20], [100, 100]],
-        [[1, 1], [5, 5], [20, 30], [50, 70], [100, 100], [500, 500]], [[.01, .01], [50, 50]], [], null,
-        [[1, 1], [10, 10.2], [100, 99], [200, 198]], [[0, 0], [1008, 100]]].map(m.became)`);
-      check(same(became, [{what: 'same'}, {what: 'down', where: 'above', from: 200}, {what: 'up', where: 'above', from: 50}, {what: 'up', where: 'all'},
-        {what: 'down', where: 'all'}, {what: 'both'}, {what: 'up', where: 'below', from: 20}, {what: 'down', where: 'below', from: 20},
-        {what: 'up', where: 'some'}, {what: 'same'}, null, null, {what: 'same'}, {what: 'down', where: 'all'}]), `numbers: what became of the light: ${JSON.stringify(became)}`);
+      // (light.txt: numbers_test.cpp holds the TV to the same: "became" what, where, from, and each light of the film with
+      // what it became; "step" the light of a scene and how far up the drawings go for it)
+      const told = readFileSync(join(import.meta.dirname, 'light.txt'), 'utf8').trim().split('\n').map(l => l.split(' ')), of = what => told.filter(l => l[0] === what);
+      const curves = of('became').map(l => l.slice(4).map(Number).reduce((all, n, i, by) => i % 2 ? [...all, [by[i - 1], n]] : all, []));
+      const became = await run(`m => ${JSON.stringify([...curves, null])}.map(m.became)`);
+      const wants = of('became').map(([, what, where, from]) => what === 'null' ? null : {what, ...where !== '-' && {where}, ...+from && {from: +from}});
+      check(wants.length === 17 && same(became, [...wants, null]), `numbers: what became of the light: ${JSON.stringify(became)}`);
+      const steps = await run(`m => ${JSON.stringify(of('step').map(l => +l[1]))}.map(peak => new m.Reach().see({out: {t: 'PQ', peak}}, 0))`);
+      check(steps.length === 12 && same(steps, of('step').map(l => +l[2])), `numbers: the scale of each scene, as the TV has it: ${steps}`);
       const shares = await run(`m => [{t: 'SDR', scale: [0, 1, 100, 2.4]}, {t: 'SDR', scale: [.1, .9, 100, 2.4]}].map(one => m.share(one, 18.946))`);
       check(close(shares, [50, 50]), `numbers: a light as a share of the white: ${shares}`);
       const reach = await run(`m => { const r = new m.Reach(), at = (peak, clock, film) => r.see({out: {t: 'PQ', peak}, in: film && {t: 'PQ', peak: film}}, clock);
-        const all = [at(4, 0), at(350, 100), at(790, 200, 3900), at(50, 1000), at(150, 2000), at(50, 4100), at(50, 4300), at(50, 7000), at(50, 8400), r.see({out: {t: 'SDR', peak: 90}}, 9000)];
-        r.fixed = true; return [...all, at(50, 9100)]; }`);
-      check(same(reach, [100, 400, 4000, 4000, 4000, 4000, 200, 200, 100, 0, 1e4]), `numbers: the scale goes up at once, and down after a while: ${reach}`);
+        const all = [at(4, 0), at(350, 100), at(790, 200, 3900), at(50, 1000), at(150, 2000), at(50, 4100), at(50, 4300), at(50, 7000), at(4, 8400), at(4, 12500), r.see({out: {t: 'SDR', peak: 90}}, 13000)];
+        r.fixed = true; return [...all, at(50, 13100)]; }`);
+      check(same(reach, [10, 400, 4000, 4000, 4000, 4000, 200, 200, 100, 10, 0, 1e4]), `numbers: the scale goes up at once, and down after a while: ${reach}`);
       const last = await run(`(m, s) => { const code = n => n < 0 ? 65535 : Math.round(s.pq(n) * 65534), piece = (from, ...all) => { const v = new DataView(new ArrayBuffer(all.length * 8));
           all.forEach((p, i) => p.forEach((n, k) => v.setUint16(i * 8 + k * 2, k ? code(n) : n, true))); return [{s: from}, new Uint8Array(v.buffer)]; };
         const l = new m.LastPictures(), out = [];
@@ -2511,10 +2517,13 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'last-rests-too': ['analyser', 'light.js', `const rests = (next.state === 'stop' || next.late) && next.last;`, `const rests = false;`, /with those of before/],
     'last-old-left': ['analyser', 'light.js', `const rests = (next.state === 'stop' || next.late) && next.last;`, `const rests = next.state === 'stop';`, /nothing old is left/],
     'last-one-unseen': ['analyser', 'light.js', `if (run.length > 1)`, `if (true)`, /one that was read alone/],
+    'light-parts-turned': ['analyser', 'light.js', `t(NAMES[i])`, `t(NAMES[2 - i])`, /the parts of the light/],
     'light-beyond-any': ['analyser', 'light.js', `now.out.peak > 1.05 * now.limit`, `true`, /within what the TV reaches/],
     'light-beyond-unsaid': ['analyser', 'light.js', `if (is?.what === 'same' && now.limit > 0`, `if (false`, /over what the TV reaches/],
     'light-only-unsaid': ['analyser', 'light.js', `if (!now.in && !isAsItIs(now))\n    return t('light.only');`, ``, /one side alone, and it is said/],
     'numbers-reach': ['analysernumbers', 'measured.js', `clock - this.#since > REST_MS`, `true`, /the scale goes up at once/],
+    'numbers-dim-as-any': ['analysernumbers', 'measured.js', `i ? most <= n : most < DIM`, `most <= n`, /the scale of each scene/],
+    'numbers-no-dim': ['analysernumbers', 'measured.js', `const LEVELS = [10, 100,`, `const LEVELS = [100, 100,`, /the scale of each scene/],
     'numbers-pieces': ['analysernumbers', 'measured.js', `all.filter(p => p[0] < first - 1e-4)`, `all`, /the last pictures, joined/],
     'notes-any': ['pc', 'pc.js', `new URL(link).protocol === 'https:'`, `true`, /what changes in a version, from (http|javascript):/],
     'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],

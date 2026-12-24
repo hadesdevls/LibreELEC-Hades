@@ -8,7 +8,7 @@ import {el, set, fill, hide} from './dom.js';
 import {state} from './link.js';
 import {clamp, num, some, drawing, line, bytes, INK} from './kit.js';
 import {pq, nits} from './shape.js';
-import {lights, inNits, share, columns, smooth, became, about, LastPictures} from './measured.js';
+import {LEVELS, lights, inNits, share, columns, smooth, became, about, LastPictures} from './measured.js';
 import {t} from './text.js';
 
 const COLUMNS = 220, LINES = 46, LEAST = .03, TICKS = [.1, 1, 10, 100, 500, 1000, 2000, 4000, 10000];
@@ -178,7 +178,7 @@ export function recent(ratio) {
     const end = Math.max(all.at(-1)?.[0] ?? -1, read.at(-1)?.[0] ?? -1);
     if (end < 0)
       return;
-    const most = Math.max(100, ...all.map(p => p[3]), ...read.map(p => Math.max(p[1], p[2])));
+    const most = Math.max(LEVELS[0], ...all.map(p => p[3]), ...read.map(p => Math.max(p[1], p[2])));
     const top = pq(Math.max(reach, most)), lo = pq(.05), b = {l: 60, r: w - 14, t: 12, b: h - 28};
     const X = s => b.r - (end - s) / SECONDS * (b.r - b.l), Y = n => b.b - (pq(Math.max(n, .05)) - lo) / (top - lo) * (b.b - b.t);
     x.fillStyle = INK.ash;

@@ -78,7 +78,7 @@ prepare() {
     xbmc/cores/AudioEngine/Utils xbmc/platform/posix/utils/FileHandle.h xbmc/utils/ScopeGuard.h xbmc/utils/Variant.{h,cpp} \
     xbmc/settings/Hades{Room,Speakers}.h xbmc/windowing/ScreenShape.h \
     system/hades/HadesIncludes.xml addons/skin.estuary/language addons/resource.language.en_gb system/language-overlay \
-    xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Numbers,Frames}.h xbmc/utils/LimitedRange.h \
+    xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Draw,Numbers,Frames}.h xbmc/utils/LimitedRange.h \
     xbmc/utils/{Variant,JSONVariantParser,JSONVariantWriter}.{cpp,h} xbmc/interfaces/json-rpc xbmc/interfaces/IAnnouncer.h \
     xbmc/network/{TCPServer,WebServer}.{cpp,h} xbmc/network/{websocket,httprequesthandler} \
     xbmc/utils/{HttpParser,HttpResponse,HttpRangeUtils,Base64,Digest}.{cpp,h} xbmc/utils/{LogPrivacy,LogAddress,EndianSwap}.h \

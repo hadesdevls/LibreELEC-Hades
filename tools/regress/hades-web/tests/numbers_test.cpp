@@ -4,6 +4,7 @@
  */
 // What the video analyser gives a phone (HadesScopesNumbers.h): the graphs as numbers, and the picture small and in SDR.
 // The counts are made as the shader makes them (AccumulateSample()), of pictures whose answer is known.
+#include "HadesScopesDraw.h"
 #include "HadesScopesFrames.h"
 #include "HadesScopesNumbers.h"
 #include "windowing/ScreenShape.h"
@@ -214,13 +215,50 @@ void Clip()
   Check(cells.size() == static_cast<size_t>(CLIP_COLUMNS) * CLIP_ROWS / 4 && at(0, 0) == Clipped::HIGH && at(1, 0) == Clipped::LOW &&
             at(2, 0) == Clipped::HIGH && at(5, CLIP_ROWS - 1) == Clipped::HIGH && some == 4,
         "limit: the cells at it, those of the highlights before black, and no others");
-  Image marks;
-  DrawClipMarks(marks, counts.data(), p);
-  bool same = true;
-  for (int r = 0; r < CLIP_ROWS; ++r)
-    for (int c = 0; c < CLIP_COLUMNS; ++c)
-      same = same && marks.Get(c, r) == (at(c, r) == Clipped::HIGH ? 0x90FF2020u : at(c, r) == Clipped::LOW ? 0x902060FFu : 0u);
+  const Detail marks = DetailOf(counts.data(), p, nullptr, s);
+  bool same = marks.any;
+  for (int r = 0; r < DETAIL_ROWS; ++r)
+    for (int c = 0; c < DETAIL_COLUMNS; ++c)
+    {
+      const Clipped here = at(c * CLIP_COLUMNS / DETAIL_COLUMNS, r * CLIP_ROWS / DETAIL_ROWS);
+      same = same && marks.cells[static_cast<size_t>(r * DETAIL_COLUMNS + c)] ==
+                         (here == Clipped::HIGH ? Cell::TOP : here == Clipped::LOW ? Cell::BLACK : Cell::CLEAR);
+    }
   Check(same, "limit: the same ones that the TV draws");
+}
+
+//! What is lost of the detail of the film: said of the cells that the TV draws thick, but for those that are black
+void Lost()
+{
+  Signal pq;
+  pq.transfer = Transfer::PQ;
+  pq.primaries = Primaries::BT2020;
+  // stripes in the film: in a quarter of it all of one light on the screen, in another black, and the rest as they were
+  const auto part = [](int x, int y) { return x < 640 ? (y < 360 ? 0 : 1) : 2; };
+  const auto stripe = [](int x, int low, int high) { return x / 2 % 2 ? high : low; };
+  const Params p = ParamsOf(pq, 1280, 720, 0.0);
+  const Counts film = Picture(pq, 1280, 720, [&](int x, int y) { return Grey(part(x, y) == 1 ? stripe(x, 200, 260) : stripe(x, 700, 800)); });
+  const Counts shown = Picture(pq, 1280, 720, [&](int x, int y)
+                               { return Grey(part(x, y) == 0 ? 640 : part(x, y) == 1 ? 0 : stripe(x, 700, 800)); });
+  const Detail detail = DetailOf(shown.data(), p, film.data(), pq);
+  auto cells = ClipNumbers(shown.data(), p);
+  const auto before = cells;
+  const auto at = [](const std::vector<uint8_t>& of, int c, int r)
+  { return static_cast<Clipped>(of[static_cast<size_t>((r * CLIP_COLUMNS + c) / 4)] >> (6 - c % 4 * 2) & 3); };
+  AddLost(cells, detail);
+  Check(std::abs(detail.lostPercent - 50.0) < 1.0 && at(cells, 20, 10) == Clipped::LOST && at(before, 20, 10) == Clipped::NO,
+        "lost: detail that goes out as one light, where it is");
+  Check(at(before, 20, 60) == Clipped::LOW && at(cells, 20, 60) == Clipped::LOW, "lost: what goes out black is still black");
+  Check(at(cells, 100, 10) == Clipped::NO && at(cells, 100, 60) == Clipped::NO, "lost: and nothing where the detail is there");
+  auto same = before;
+  AddLost(same, DetailOf(shown.data(), p, nullptr, pq));
+  Check(same == before, "lost: nothing is said of it where the film was not measured");
+  std::vector<uint8_t> none;
+  AddLost(none, detail);
+  Check(none.empty(), "lost: nor where the display decides it");
+  const Shares shares{true, 33.4, 33.2, 33.4, 0.0, 0.0}, most{true, 0.5, 0.0, 99.5, 0.0, 0.0};
+  Check(shares.Written() == std::array{33.0, 34.0, 33.0} && most.Written() == std::array{1.0, 0.0, 99.0},
+        "shares: as they are written, whole");
 }
 
 //! Who looks and how large, and what is done when it takes time from the film
@@ -319,6 +357,49 @@ void OfThePage(const char* file, bool write)
   Check(was.str() == all.str() && all.str().size() > 1000, "small: the pixels that the page is tried with are those of now");
 }
 
+//! What the TV says of the light, and how far up it draws it: the page is held to the same (analysernumbers), light.txt
+void LightOfThePage(const char* file)
+{
+  using enum Told;
+  const auto named = [](const std::string& what, const std::string& where)
+  {
+    const bool up = what == "up";
+    return what == "null"     ? NOTHING
+           : what == "same"   ? SAME
+           : what == "both"   ? CHANGES
+           : where == "above" ? (up ? LIFTS_ABOVE : LOWERS_ABOVE)
+           : where == "below" ? (up ? LIFTS_BELOW : LOWERS_BELOW)
+           : where == "all"   ? (up ? LIFTS_ALL : LOWERS_ALL)
+                              : (up ? LIFTS_SOME : LOWERS_SOME);
+  };
+  std::ifstream all(file);
+  int steps = 0, curves = 0;
+  for (std::string line; std::getline(all, line);)
+  {
+    std::istringstream in(line);
+    std::string kind, what, where;
+    in >> kind;
+    if (kind == "step")
+    {
+      double light = 0.0, top = 0.0;
+      in >> light >> top;
+      ++steps;
+      Check(AutoScale::StepFor(light, 0.0) == top, "light: how far up a scene is drawn: " + line);
+      continue;
+    }
+    float from = 0.0f;
+    std::array<float, 2> point;
+    std::vector<std::array<float, 2>> curve;
+    in >> what >> where >> from;
+    while (in >> point[0] >> point[1])
+      curve.push_back(point);
+    ++curves;
+    const Verdict told = VerdictOf(curve);
+    Check(told.told == named(what, where) && std::abs(told.from - from) < 1e-3, "light: what became of it: " + line);
+  }
+  Check(steps == 12 && curves == 17, "light: every line of light.txt");
+}
+
 //! What a screen of each shape shows of a frame, for the page to be held to the same: shapes.txt
 void ShapesOfThePage(const char* file, bool write)
 {
@@ -361,7 +442,7 @@ void ShapesOfThePage(const char* file, bool write)
 }
 } // namespace
 
-// Usage: numbers_test <folder of the tests of the page: pixels.txt, shapes.txt> [write]
+// Usage: numbers_test <folder of the tests of the page: pixels.txt, shapes.txt, light.txt> [write]
 int main(int argc, char** argv)
 {
   Histogram();
@@ -370,11 +451,13 @@ int main(int argc, char** argv)
   Curve();
   Pictures();
   Clip();
+  Lost();
   Sizes();
   Frames();
   const std::string page = argc > 1 ? argv[1] : "";
   OfThePage((page + "/pixels.txt").c_str(), argc > 2);
   ShapesOfThePage((page + "/shapes.txt").c_str(), argc > 2);
+  LightOfThePage((page + "/light.txt").c_str());
   std::printf("%s: %d failed of %d\n", failed ? "FAILED" : "PASSED", failed, total);
   return failed ? 1 : 0;
 }

@@ -18,6 +18,7 @@ T = 'xbmc/settings/HadesProfileTrial.h'
 P = 'xbmc/settings/HadesProfilesKodi.cpp'
 N = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h'
 G = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h'
+D = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h'
 F = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesFrames.h'
 MUTANTS = {
     # name: (test, file, text, in its place, failed checks)
@@ -144,7 +145,7 @@ MUTANTS = {
     'numbers-few': ('numbers', N, 'static_cast<uint8_t>(std::max(1.0, std::round(255.0 * Seen(bins[i], most))))', 'static_cast<uint8_t>(255.0 * bins[i] / most)',
                     '^FAIL: histogram: (one sample|the bars|and nothing)'),
     'numbers-turned': ('numbers', N, 'at % 2 ? seen : seen << 4);\n      }', 'at % 2 ? seen << 4 : seen);\n      }', '^FAIL: waveform: (red|green)'),
-    'numbers-planes': ('numbers', N, '((p * WAVE_COLUMNS) + c * across + x)', '(c * across + x)', '^FAIL: waveform: (red|green)'),
+    'numbers-planes': ('numbers', N, 'WaveCount(acc, p, c * across', 'WaveCount(acc, 0, c * across', '^FAIL: waveform: (red|green)'),
     'numbers-chart': ('numbers', N, 'cells[static_cast<size_t>(y / by * NUMBER_CELLS + x / by)]', 'cells[static_cast<size_t>(x / by * NUMBER_CELLS + y / by)]',
                       '^FAIL: colours: '),
     'numbers-curve': ('numbers', N, '(inSeen + here / 2.0) / inAll', 'inSeen / inAll', '^FAIL: curve: what became'),
@@ -157,7 +158,12 @@ MUTANTS = {
     'address-bytes': ('core', H + 'Orders.h', "return c > ' ' && c < 0x7F;", 'return c != 0;', '^FAIL: address: '),
     'address-marks': ('core', H + 'Orders.h', 'address.find_first_of("\\"<>\\\\") == std::string_view::npos', 'true', '^FAIL: address: '),
     'numbers-limit-cells': ('numbers', N, '<< (6 - at % 4 * 2));', '<< (at % 4 * 2));', '^FAIL: limit: '),
-    'numbers-limit-black': ('numbers', G, 'mark(c, r, high >= 0.02 * samples);', 'mark(c, r, low < 0.02 * samples);', '^FAIL: limit: the cells'),
+    'numbers-limit-black': ('numbers', G, 'mark(c, r, high);', 'mark(c, r, acc[OFF_CLIP_LOW + r * CLIP_COLUMNS + c] < least);', '^FAIL: limit: the cells'),
+    'numbers-lost-black': ('numbers', D, 'if (static_cast<Clipped>(clipped[at / 4] >> place & 3) != Clipped::LOW)', 'if (true)', '^FAIL: lost: what goes out black'),
+    'numbers-lost-unsaid': ('numbers', D, 'clipped[at / 4] |= static_cast<uint8_t>(static_cast<int>(Clipped::LOST) << place);', ';', '^FAIL: lost: detail'),
+    'numbers-shares-over': ('numbers', D, 'return {dark, 100.0 - dark - bright, bright};', 'return {dark, std::round(middle), bright};', '^FAIL: shares: '),
+    'numbers-light-steps': ('numbers', D, 'DIM = 5.0', 'DIM = 10.0', '^FAIL: light: how far up'),
+    'numbers-light-said': ('numbers', D, '* 10 > all)', '* 4 > all)', '^FAIL: light: what became'),
     'numbers-size-wider': ('numbers', N, 'std::min(SMALL_WIDTHS[std::min(size, SMALL_WIDTHS.size() - 1)], width)', 'SMALL_WIDTHS[std::min(size, SMALL_WIDTHS.size() - 1)]',
                            '^FAIL: small: in the size'),
     'numbers-taps': ('numbers', N, 'std::clamp((width + small.width - 1) / small.width, 1, SMALL_TAPS)', 'SMALL_TAPS', '^FAIL: small: and no more'),
@@ -408,6 +414,7 @@ MUTANTS = {
     'other-order': ('page', 'channel.js', "moment: [177, 'number']", "moment: [178, 'number']", '^FAIL: orders: 17[78] is '),
     'other-word': ('page', 'lang/es_es.json', '"f.sum.ok": "', '"f.sum.ok": "Vaya. ', '^FAIL: signal: es_es: f.sum.ok'),
     'by-name': ('page', 'unseen.js', "name: t('report.make')", "name: t('about.pc')", '^FAIL: texts: about.pc is the way'),
+    'other-light': ('page', 'lang/es_ar.json', '"curve.limit": "', '"curve.limit": "Vaya. ', '^FAIL: light: es_ar: curve.limit'),
     'nobodys': ('page', 'signal.js', "'sink', 'frl', ", "'sink', ", '^FAIL: signal: whose doing is f.dv.frl'),
 }
 

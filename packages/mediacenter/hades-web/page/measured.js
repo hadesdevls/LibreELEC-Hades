@@ -57,11 +57,13 @@ export function smooth(list) {
   });
 }
 
-export const LEVELS = [100, 200, 400, 1000, 2000, 4000, 10000];
+export const LEVELS = [10, 100, 200, 400, 1000, 2000, 4000, 10000];
+const DIM = 5; // nits: the least of them is for a scene with nothing brighter, that would be a sliver at the foot of 100
 const REST_MS = 4000;
 /**
  * How far up the drawings go: up at once with the light there is, and down only after a while without it, to the most that
- * there was meanwhile: a scale that jumps with each spark cannot be read. 0: SDR on both sides, all of its scale.
+ * there was meanwhile: a scale that jumps with each spark cannot be read. 0: SDR on both sides, all of its scale. The
+ * steps are those of the TV (AutoScale, in HadesScopesDraw.h), and so is what became of the light (VerdictOf()).
  */
 export class Reach {
   #top = 0;
@@ -73,7 +75,7 @@ export class Reach {
     if (now.out?.t === 'SDR' && (!now.in || now.in.t === 'SDR'))
       return this.#top = 0;
     const most = Math.max(inNits(now.out, 'peak') || 0, inNits(now.in, 'peak') || 0);
-    const need = LEVELS.find(n => most <= n) || 1e4;
+    const need = LEVELS.find((n, i) => i ? most <= n : most < DIM) || 1e4;
     if (need >= this.#top || clock - this.#since > REST_MS) {
       this.#top = Math.max(need, need >= this.#top ? 0 : this.#most);
       this.#since = clock;
