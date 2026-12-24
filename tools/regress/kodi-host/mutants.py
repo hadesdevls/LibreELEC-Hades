@@ -4140,6 +4140,8 @@ MUTANTS = [
     m('audio-mix-reopen', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
       [('m_route == m_bound && m_sink.MatchesPcmOpening(m_output->opening);', 'm_route == m_bound;')],
       {'audio-mix': 2}),
+    m('audio-mix-same-login', AAE,
+      [('engine->PcmControl().LeaveProfile();', '(void)engine;')], {'audio-mix': 2}),
     m('audio-mix-pair-retry', AAS,
       [('if (samples->HasPcmPair() && m_requestedFormat.m_dataFormat != AE_FMT_RAW)',
         'if (samples->HasPcmPair() && frames == totalFrames && m_requestedFormat.m_dataFormat != AE_FMT_RAW)'),

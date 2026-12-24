@@ -7,6 +7,7 @@
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAESound.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h"
 #include "cores/AudioEngine/Interfaces/AEResample.h"
+#include "cores/AudioEngine/Utils/AEPeqProfile.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1033,4 +1034,35 @@ TEST(AudioMix, SwitchingProfilesRevokesQueuedSound)
   owner.Unbind();
   EXPECT_EQ(current->pkt.get(), &current->ForPcmWrite(7));
   current->Return();
+}
+
+extern IAE* g_testActiveAE;
+
+TEST(AudioMix, LoginCannotReuseAnUnfinishedImport)
+{
+  auto format = Stereo(AE_FMT_FLOAT);
+  Opening sink;
+  sink.Set(31, format);
+  Mixer mixer;
+  auto& owner = mixer.Controls(sink);
+  owner.Publish(format, format, AE_QUALITY_MID, 10);
+  ASSERT_TRUE(owner.Bind(0));
+  ASSERT_TRUE(ApplyChoice(owner));
+  auto ticket = owner.Begin(0, LIMITS);
+  auto file = ReadChoice(ticket);
+  const auto* preview = std::get_if<AE::PEQ::Import::Candidate>(&file);
+  ASSERT_TRUE(preview);
+  auto* previous = g_testActiveAE;
+  g_testActiveAE = &mixer;
+  AE::PEQ::LeaveProfile();
+  g_testActiveAE = previous;
+  EXPECT_FALSE(owner.Selected(0));
+  EXPECT_FALSE(owner.CanUndo(0));
+  EXPECT_FALSE(owner.Confirm(0, ticket, *preview));
+  ASSERT_TRUE(owner.Bind(0));
+  EXPECT_FALSE(owner.Confirm(0, ticket, *preview));
+  EXPECT_FALSE(owner.CanUndo(0));
+  EXPECT_FALSE(owner.Selected(0));
+  EXPECT_TRUE(ApplyChoice(owner));
+  EXPECT_TRUE(owner.Selected(0));
 }

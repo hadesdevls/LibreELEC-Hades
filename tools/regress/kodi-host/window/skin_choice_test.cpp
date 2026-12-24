@@ -10,6 +10,11 @@
 // profile, while each loaded skin owns its existing preferences.
 #include "application/ApplicationSkinHandling.h"
 
+namespace AE::PEQ
+{
+void LeaveProfile() {}
+} // namespace AE::PEQ
+
 #include <algorithm>
 #include <atomic>
 #include <cassert>
