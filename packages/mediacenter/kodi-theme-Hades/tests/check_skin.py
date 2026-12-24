@@ -19,6 +19,7 @@ BRAND = KODI / "brand"
 REGISTER = KODI / "scripts/optional-hades-skin.py"
 STAGE = PACKAGE / "stage.py"
 ENTRY = b'  <addon optional="true">skin.hades</addon>\n'
+DISC_COMMENTARY = "string.isempty(player.process(disccommentary))"
 BRAND_FILES = {
     "fonts/Jost-VariableFont_wght.ttf": "src/Jost-VariableFont_wght.ttf",
     "fonts/Jost-OFL.txt": "src/OFL.txt",
@@ -165,6 +166,12 @@ def check_playback(skin):
         node = widget(osd, number)
         check(actions(node) == [(None, "Dialog.Close(VideoOSD)"), (None, command)] and
               node.findtext("visible") == guard, command)
+    node = widget(osd, 70060)
+    check(actions(node) == [(None, "Action(DiscCommentary)")] and
+          node.findtext("visible").lower() == "!" + DISC_COMMENTARY, "commentary of a disc")
+    names = ET.parse(xml / "Variables.xml").find("./variable[@name='OSDHelpTextVar']")
+    check([n.text for n in names if n.get("condition") == "Control.HasFocus(70060)"] ==
+          [node.find("include/param[@name='label']").get("value")], "name of the commentary of a disc")
     check_stream_navigation(xml, parts, choices)
     check(actions(widget(osd, 87), "onright") == [
         ("!Player.Paused", "StepForward"), ("Player.Paused", "PlayerControl(FrameAdvance(1))")],
@@ -185,13 +192,17 @@ def check_playback(skin):
           all(end <= after for (_, end), (after, _) in zip(boxes, boxes[1:])), "transport overlap")
     icon = part("HadesVideoButton").find("param[@name='side']")
     for group in (left, middle, right):
-        for live in (True, False):
+        for live, commentary in ((True, False), (False, False), (False, True)):
             sizes = []
             for button in group.findall("control"):
                 visible = [v.text.lower() for v in button.findall("visible")]
                 if live and any("!videoplayer.content(livetv)" in v for v in visible):
                     continue
                 if not live and any(v.startswith("videoplayer.content(livetv)") for v in visible):
+                    continue
+                # The commentary of a Blu-ray and teletext are never there together.
+                if any(("!" + DISC_COMMENTARY in v) if not commentary else
+                       (DISC_COMMENTARY in v and "!" + DISC_COMMENTARY not in v) for v in visible):
                     continue
                 side = button.find("include/param[@name='side']")
                 sizes.append(int(button.findtext("width") or (icon.text if side is None else side.get("value"))))

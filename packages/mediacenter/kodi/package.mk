@@ -374,6 +374,10 @@ post_patch() {
   # (PlayerControl(HadesScopes)), drawn by hades/make-scopes-icon.py, the same way
   cp ${PKG_DIR}/hades/scopes.png \
      ${PKG_BUILD}/addons/skin.estuary/media/osd/fullscreen/buttons/scopes.png
+  # Hades: texture of the button of the Estuary OSD that turns on the commentary of a Blu-ray in a
+  # window (the action DiscCommentary), drawn by hades/make-commentary-icon.py, the same way
+  cp ${PKG_DIR}/hades/commentary.png \
+     ${PKG_BUILD}/addons/skin.estuary/media/osd/fullscreen/buttons/commentary.png
   # Hades: the figure of the video calibration that is stretched until it is as wide as it is high,
   # with the mark of this build where Estuary's has the logo of Kodi, drawn by
   # hades/make-calibration-figure.py, the same way

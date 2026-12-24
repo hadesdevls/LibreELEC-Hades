@@ -265,6 +265,7 @@ for x, half in ((14, 10), (32, 26), (50, 42), (68, 20), (86, 34), (104, 12)):
 bars.save("scopes")
 screen().line((34, 53), (84, 53)).line((68, 37), (84, 53), (68, 69)).save("output")
 screen().line((40, 40), (80, 40)).line((60, 40), (60, 68)).save("teletext")
+screen().block(62, 46, 94, 66, 5).save("commentary")
 Icon().ring(60, 60, 46).dot(60, 60, 6).line((60, 60), (84, 36)).arc(60, 60, 28, 150, 270).save("meter")
 
 # the keyboard
