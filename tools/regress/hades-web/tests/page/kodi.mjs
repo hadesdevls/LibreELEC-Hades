@@ -53,6 +53,17 @@ function graphs() {
   return {hist: bars, histin: bars, wave: halves(wave), rgb: halves(rgb), chart: halves(chart)};
 }
 
+/** What a correction does to a speaker, in dB from 20 Hz to 20 kHz: the peaks of a room taken down, and all of it lower */
+export const curve = (peaks, lowered) => Array.from({length: 97}, (_, k) => {
+  const f = 20 * 1000 ** (k / 96);
+  return Math.round(100 * (peaks.reduce((sum, [at, db, wide]) => sum + db * Math.exp(-((Math.log2(f / at) / wide) ** 2)), 0) - lowered)) / 100;
+});
+/** The one in use, as WebRoom.cpp tells it */
+export const CORRECTION = {name: 'Living room, March.wav', lowered: 3.2, rate: 48000, fits: true, refused: false, delay: 170, rates: [44100, 48000], used: 48000, speakers: [
+  {n: 'FL', points: 65536, from: ['FL'], curve: curve([[42, -8, .35], [68, 3, .4], [125, -5, .3], [310, -2, .4], [9000, 1.5, 1.2]], 3.2)},
+  {n: 'FR', points: 65536, from: ['FR'], curve: curve([[44, -7, .35], [80, 2.6, .4], [140, -6, .25], [350, -1.5, .4], [9000, 1.2, 1.2]], 3.2)},
+  {n: 'FC', points: 65536, from: ['FC'], curve: curve([[70, -4, .5], [190, -3.5, .3], [2500, 1, .8]], 3.2)}, {n: 'LFE SL SR BL BR'}]};
+
 /** language: 0 English, 1 Spanish */
 export function answers(l = 0) {
   const w = (...both) => both[l] ?? both[0];
@@ -189,7 +200,7 @@ export function answers(l = 0) {
       '2026-12-22 08:02:40.007 T:902   error <general>: Repository: [redacted] could not be read'].join('\n'),
     164: [{id: 'aa11', name: w('My phone', 'Mi móvil'), level: 4, used: now, me: true}, {id: 'bb22', name: w('Ana’s phone', 'Móvil de Ana'), level: 1, used: now - 7200, ends: now + 40000},
       {id: 'cc33', name: 'iPad, Safari', level: 3, used: now - 90000}],
-    172: lut, 173: {ok: true, file: cube('C5 after 500 h.cube', 33, {gamut: 'BT.709'})},
+    151: {now: {...CORRECTION, name: w('Living room, March.wav', 'Salón, marzo.wav')}}, 172: lut, 173: {ok: true, file: cube('C5 after 500 h.cube', 33, {gamut: 'BT.709'})},
     176: [{id: 1, name: w('Night', 'Noche'), at: '23:00', profile: w('Dark room', 'Sala a oscuras'), values: [[S.level.id, '100'], [S.white.id, '40']], told: [{...S.level}, {...S.white, v: '40'}]}],
     184: [{id: 'k1', name: w('Living room lights', 'Luces del salón'), secret: '5f'.repeat(32), may: ['pause', 'play']}],
   };
@@ -203,7 +214,11 @@ export const told = (l = 0) => [
     asks: [{id: 6, n: 1, by: 'Ana', t: l ? 'Farolillos de papel' : 'Paper lanterns', dir: false, art: true, show: '', ep: '', y: 2024, at: 0, of: 5900, seen: false}]}],
   ['set', 3, {n: 1, back: true, again: false}],
   ['pic', 3, {v: 1, can: true, held: false, side: 0, try: {'videoscreen.hadesdvblacklift': 12}, on: true, profile: 0, name: l ? 'Sala a oscuras' : 'Dark room', by: 'rule', route: 'dvll', pattern: 0}],
-  ['sound', 3, {v: 1, eq: 'on', asis: false, speaks: -1, speakers: ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR', 'BL', 'BR']}],
+  ['sound', 3, {v: 1, eq: 'on', asis: false}],
+  ['speakers', 3, {can: true, place: 'LG TV SSCR2', on: true, any: true, undo: true, lowered: 1.5, louder: true, bass: true, sub: true, speaks: -1,
+    at: [['FL', 'front', 0, 3.1], ['FR', 'front', 0, 3.1], ['FC', 'centre', 1.5, 2.9], ['LFE', undefined, -2, 3.4], ['SL', 'side', 0, 1.9], ['SR', 'side', 0, 2.2],
+      ['BL', 'back', -1, 2.6], ['BR', 'back', -1, 2.6]].map(([n, g, db, m]) => ({n, g, db, m})), cuts: [0, 80, 80, 80]}],
+  ['room', 3, {v: 1, can: true, place: 'LG TV SSCR2', on: true, undo: false, name: l ? 'Salón, marzo.wav' : 'Living room, March.wav'}],
   ['moments', 3, {v: 1, last: 0, all: [{id: 1, name: l ? 'Noche' : 'Night', at: '23:00'}]}],
   ['projector', 3, {brand: 'JVC'}],
   ['lut', 3, {sdr: {f: 'C5 Cinema 2.4.cube'}, hdr: {f: ''}, on: true, now: {k: 'hdr', s: 'tvled', f: '', d: ''}, half: false, n: 1}],

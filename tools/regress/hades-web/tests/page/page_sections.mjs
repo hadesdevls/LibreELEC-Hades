@@ -6,7 +6,7 @@
 import {readFileSync, readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {sleep} from './browser.mjs';
-import {answers, pixels, told} from './kodi.mjs';
+import {CORRECTION, answers, pixels, told} from './kodi.mjs';
 
 export function sections({LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
   const words = code => JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8')), T = words('en_gb');
@@ -82,7 +82,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
   const PANELS = [['film', 'library', '.card'], ['audio', 'now', 'track.audio'], ['subs', 'now', 'track.subs'], ['sleep', 'now', 'sleep'],
     ['power', 'now', 'power.now'], ['own', 'now', 'own.add'], ['_meters', 'picture', 'meters'], ['_rules', 'picture', 'rules'],
     ['rule', 'picture', 'rules', 'rule.add'], ['_tests', 'picture', 'tests'], ['save', 'picture', 'look', 'save'], ['signal', 'picture', 'look', 'signal'],
-    ['moments', 'picture', 'look', 'moments'], ['projector', 'picture', 'look', 'projector'],
+    ['moments', 'picture', 'look', 'moments'], ['projector', 'picture', 'look', 'projector'], ['room', 'sound', 'room.open'], ['_speaker', 'sound', '.spk'],
     ['calibration', 'picture', 'tests', 'test.lut'], ['update', 'pc', 'update'], ['seal', 'pc', 'seal'], ['report', 'pc', 'report.make'], ['log', 'pc', 'log'],
     ['add', 'pc', 'phone.add'], ['homes', 'pc', 'homes'], ['programs', 'pc', 'programs'], ['power2', 'pc', 'power.all'], ['language', 'pc', 'language'],
     ['_settings', 'pc', 'settings'], ['_dv', 'pc', 'settings', 'Dolby Vision'], ['_subtitles', 'pc', 'settings', 'track.subs'],
@@ -579,6 +579,8 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         await sleep(100);
         await press(page, 'eq.undo');
       });
+      const rests = what => page.run(`!!document.querySelector('${what}').closest('.rests')`), curve0 = '.graph canvas';
+      check(!await rests(curve0), 'sound: on, its curve is seen whole');
       // an output has one of its own: said by its name, and given up only after a question
       const mine = all[144], other = more => {
         gives(far, '144', {...mine, ...more});
@@ -598,16 +600,210 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       other({own: false, others: false, place: undefined});
       check(await page.until(`![...document.querySelectorAll('main .row')].some(r => r.checkVisibility() && r.innerText.includes('separate equalizer'))`),
         'sound: an output that cannot be told apart is offered none');
+      other({on: false});
+      check(await page.until(`!!document.querySelector('${curve0}').closest('.rests')`), 'sound: off, its curve rests');
       other({});
-      check(await reads(page, 'h2', T.equalizer), 'sound: the only one there is');
-      check(await reads(page, '.cap', T['spk.busy']) && await page.run(`document.querySelector('.spk').disabled`), 'sound: the speakers are not tried over a film');
-      idle(far);
-      await does(far, 'sound: one speaker', [['speaker', 2]], () => press(page, `.spk[aria-label="${T['spk.fc']}"]`));
-      far.tell('sound', 3, {...told(0).find(p => p[0] === 'sound')[2], speaks: 2});
-      check(await reads(page, '.cap', text('spk.now', {name: T['spk.fc']})), 'sound: which one speaks');
-      film(far);
+      check(await page.until(`!document.querySelector('${curve0}').closest('.rests')`) && await reads(page, 'h2', T.equalizer), 'sound: the only one there is');
       far.tell('sound', 3, {...told(0).find(p => p[0] === 'sound')[2], v: 2, asis: true});
-      check(await reads(page, '.lead', T['sound.asis']) && await page.until(`document.querySelectorAll('main [inert]').length === 2`), 'sound: what rests while it goes untouched');
+      check(await reads(page, '.lead', T['sound.asis']) && await page.until(`document.querySelectorAll('main [inert]').length === 4`), 'sound: what rests while it goes untouched: the equalizer, the room, the speakers and the rest');
+      check(await page.run(`!document.querySelector('.spk').closest('[inert]')`), 'sound: but not the test of the speakers');
+      return [page];
+    },
+
+    /** Each speaker: a sound in it, how loud, how far and its bass; each change says of which output it is */
+    async speakers(far, browser) {
+      const page = await enters(far, await browser.page(), 3), spot = n => `.spk[aria-label="${T[`spk.${n}`]}"]`, at = 'LG TV SSCR2';
+      const is = more => far.tell('speakers', 3, {...told(0).find(p => p[0] === 'speakers')[2], ...more});
+      film(far);
+      await house(far, browser);
+      await section(page, 'sound');
+      check(await reads(page, '.cap', T['spk.over']), 'speakers: over a film they are not heard one by one');
+      check(await page.run(`document.querySelector('${spot('fc')} small').textContent`) === '+1.5 dB\n2.9 m', 'speakers: how each one is, where it is not as it comes');
+      await does(far, 'speakers: but one is chosen', [], () => press(page, spot('sl')));
+      check(await reads(page, 'h3', T['spk.sl']), 'speakers: its values');
+      idle(far);
+      await sleep(200);
+      await does(far, 'speakers: one of them, heard', [['speaker', 2]], () => press(page, spot('fc')));
+      is({speaks: 2});
+      check(await reads(page, '.cap', text('spk.now', {name: T['spk.fc']})) && await page.run(`document.querySelectorAll('[data-speaks]').length === 1 && document.querySelector('${spot('fc')}').matches('[data-speaks][aria-pressed=true]')`), 'speakers: which one sounds');
+      is({});
+      const inputs = await page.run(`[...document.querySelectorAll('main .sl')].filter(s => s.checkVisibility() && s.querySelector('label')).map(s => [s.querySelector('label').textContent, s.querySelector('input').id])`);
+      const id = name => '#' + inputs.find(i => i[0] === name)?.[1];
+      const move = (name, ...values) => page.run(`(async () => { const i = document.querySelector('${id(name)}');
+        i.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+        for (const v of ${JSON.stringify(values)}) { i.value = v; i.dispatchEvent(new Event('input', {bubbles: true})); await new Promise(d => setTimeout(d, 120)); }
+        i.dispatchEvent(new PointerEvent('pointerup', {bubbles: true})); i.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+      await does(far, 'speakers: a level under a finger is one change', [['speakerto', 'fc.db', `2 0 ${at}`], ['speakerto', 'fc.db', `3.5 1 ${at}`], ['speakerto', 'fc.db', `4 1 ${at}`]],
+        () => move(T['spk.level'], 2, 3.5, 4));
+      await does(far, 'speakers: and the next finger, another', [['speakerto', 'fc.db', `-6 0 ${at}`]], () => move(T['spk.level'], -6));
+      await does(far, 'speakers: how far', [['speakerto', 'fc.metres', `3 0 ${at}`]], () => move(T['spk.far'], 27));
+      check(await reads(page, '.sl output', '3.0 m, 9.8 ft, 8.7 ms'), 'speakers: as each one measures it');
+      // (what the player says is what is seen, also between two of the steps)
+      is({at: told(0).find(p => p[0] === 'speakers')[2].at.map(s => s.n === 'FC' ? {...s, db: 1.5, m: 6.3} : s)});
+      await sleep(1700);
+      is({undo: false, at: told(0).find(p => p[0] === 'speakers')[2].at.map(s => s.n === 'FC' ? {...s, db: -3, m: 6.3} : s)});
+      check(await reads(page, '.sl output', '6.3 m') && await reads(page, '.sl output', '-3.0 dB'), 'speakers: what the player says is what is seen');
+      check(!await page.run(`[...document.querySelectorAll('main button')].some(b => b.checkVisibility() && b.innerText === ${JSON.stringify(T.undo)})`), 'speakers: nothing to undo');
+      is({});
+      // the bass
+      await does(far, 'speakers: which ones leave their bass to the subwoofer', [['speakerto', 'front.cut', `80 0 ${at}`]], async () => {
+        await press(page, 'spk.front');
+        check(await page.run(`document.querySelector('.sheet [role=radio][aria-checked=true] b').textContent`) === T['spk.large'], 'speakers: how they are');
+        await press(page, 'spk.small', {n: 80});
+      });
+      await does(far, 'speakers: the channel of the subwoofer', [['speakerto', 'louder', `0 0 ${at}`]], () => press(page, 'spk.ten'));
+      is({sub: false, bass: false, at: told(0).find(p => p[0] === 'speakers')[2].at.filter(s => s.n !== 'LFE')});
+      check(await reads(page, '.cap', T['spk.nosub']) && await page.run(`[...document.querySelectorAll('main .row b')].every(b => !b.checkVisibility() || b.textContent !== ${JSON.stringify(T['spk.front'])})`),
+        'speakers: with no subwoofer nobody can leave it the bass, and it says so');
+      is({});
+      // all of them
+      await does(far, 'speakers: undone', [['speakersdo', 'undo', at]], () => press(page, 'undo'));
+      await does(far, 'speakers: off', [['speakersdo', 'off', at]], () => press(page, 'spk.use'));
+      is({on: false});
+      check(await page.until(`document.querySelector('${spot('fc')} small').matches('.rests')`), 'speakers: off, how each one is rests');
+      is({});
+      check(await page.until(`!document.querySelector('.spk .rests')`), 'speakers: on, it does not');
+      await does(far, 'speakers: back to normal, not with one press', [], () => press(page, 'spk.normal'));
+      await does(far, 'speakers: and with the second', [['speakersdo', 'normal', at]], () => press(page, 'spk.normal.yes'));
+      await does(far, 'speakers: one after another, by themselves, until somebody stops them', [['speaker', 0], ['speaker', 1], ['speaker', -1]], async () => {
+        await press(page, 'spk.all');
+        await sleep(2600);
+        await press(page, 'spk.stop');
+      }, 2300);
+      // the sound goes to another output by now
+      far.kodi('comes 155 nothing');
+      await far.sure();
+      await move(T['spk.level'], 1);
+      check(await says(page, 'sound.else'), 'speakers: of another output nothing is changed, and it says so');
+      far.kodi('comes 155 done');
+      is({can: false});
+      check(await page.until(`![...document.querySelectorAll('main .sl label')].some(l => l.checkVisibility() && l.textContent === ${JSON.stringify(T['spk.level'])})`), 'speakers: an output that cannot be told apart has nothing to keep');
+      return [page];
+    },
+
+    /** The correction of the room: what is in use, what comes from here, and what is wrong with it, before it is sent and after */
+    async room(far, browser) {
+      const page = await enters(far, await browser.page(), 3), place = 'LG TV SSCR2';
+      film(far);
+      await house(far, browser);
+      const is = more => far.tell('room', 3, {...told(0).find(p => p[0] === 'room')[2], ...more});
+      await section(page, 'sound');
+      check(await reads(page, 'section p', CORRECTION.name) && await page.until(`document.querySelectorAll('main .graph canvas').length === 2`), 'room: the one in use, drawn');
+      await does(far, 'room: off', [['roomdo', 'off', place]], () => press(page, 'room.on'));
+      const rests = `!!document.querySelectorAll('main .graph canvas')[1].closest('.rests')`;
+      check(!await page.run(rests), 'room: until the player says so, it is on');
+      is({on: false});
+      check(await page.until(rests), 'room: off, its curve rests');
+      is({});
+      check(await page.until(`!(${rests})`), 'room: on, it is seen whole');
+      await press(page, 'room.open');
+      check(await reads(page, '.sheet dd', '3.2 dB lower') && await reads(page, '.sheet dd', '170 ms') && await reads(page, '.sheet dd', '44.1 kHz and 48 kHz') && await reads(page, '.sheet dd', 'Subwoofer, Side left'),
+        'room: what it does');
+      await press(page, 'spk.fc');
+      check(await reads(page, '.sheet .cap', '65,536'), 'room: speaker by speaker');
+      await does(far, 'room: removed, not with one press', [], () => press(page, 'room.out'));
+      await does(far, 'room: and with the second', [['roomdo', 'out', place]], () => press(page, 'room.out.yes'));
+      is({v: 2, name: undefined, on: false, undo: true});
+      gives(far, '151', {});
+      await does(far, 'room: undone', [['roomdo', 'undo', place]], () => press(page, 'undo'));
+
+      // files of here. wav: [name, channels, rate, points, bits]
+      const drop = (...files) => page.run(`(() => { const d = new DataTransfer(), text = (v, at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+        for (const [name, ...more] of ${JSON.stringify(files)}) {
+          if (typeof more[0] === 'string') { d.items.add(new File([more[0]], name)); continue; }
+          const [channels, rate, points] = more, frame = channels * 4, v = new DataView(new ArrayBuffer(44)), long = frame * points;
+          text(v, 0, 'RIFF'); v.setUint32(4, 36 + long, true); text(v, 8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 3, true); v.setUint16(22, channels, true);
+          v.setUint32(24, rate, true); v.setUint32(28, rate * frame, true); v.setUint16(32, frame, true); v.setUint16(34, 32, true); text(v, 36, 'data'); v.setUint32(40, long, true);
+          d.items.add(new File([v, new Uint8Array(long)], name));
+        }
+        for (const type of ['dragenter', 'dragover', 'drop']) document.body.dispatchEvent(new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: d})); })()`);
+      const sent = o => o.filter(q => q[0] !== 'upload' && !(q[0] === 'roomlook' && q[1] === ''));
+      const seen = (name, more = {}) => ({now: {...CORRECTION, name, ...more}});
+      gives(far, '153.', seen('Sala.wav'));
+      const bytes = (channels, points) => `${44 + 4 * channels * points} bytes`;
+      await does(far, 'room: a file of here, and what it does is asked for', o => same(sent(o), [['roomfile', 'first', 'Sala.wav', bytes(8, 4096)], ['roomlook', 'Sala.wav']]), () => drop(['Sala.wav', 8, 48000, 4096]), 1500);
+      check(await reads(page, '.came b', 'Sala.wav') && await page.until(`document.querySelectorAll('.sheet .came canvas').length === 1`), 'room: seen before it is heard');
+      await page.shot(join(pictures, '390-room-came.png'), {whole: true});
+      await does(far, 'room: used where the page showed', [['roomdo', 'use', place]], () => press(page, 'room.use', {name: place}));
+      check(await says(page, 'room.used'), 'room: and it says so');
+
+      // one for each speaker: the names say which, and somebody says the rest; the page writes the text that goes with them
+      await does(far, 'room: one for each speaker, asked first', [], () => drop(['Sala L 48.wav', 1, 48000, 1024], ['Sala R 48.wav', 1, 48000, 1024], ['Sala X 48.wav', 1, 48000, 1024]), 500);
+      const chosen = () => page.run(`[...document.querySelectorAll('.files select')].map(s => s.value).join()`);
+      check(await chosen() === 'FL,FR,' && await page.run(`[...document.querySelectorAll('.came .btn')].find(b => b.innerText === ${JSON.stringify(T['room.see'])}).disabled`), `room: what the names say: ${await chosen()}`);
+      check(await page.run(`document.querySelectorAll('.files select')[2].querySelector('[value=FL]').disabled`), 'room: a speaker has one');
+      await page.shot(join(pictures, '390-room-files.png'));
+      await page.run(`(() => { const s = document.querySelectorAll('.files select')[2]; s.value = 'FC'; s.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+      const zeros = '0 0 0 0 0 0 0 0', mono = bytes(1, 1024);
+      const writes = `48000 8 8 63F\n${zeros}\n${zeros}\nSala L 48.wav\n0\n0.0\n0.0\nSala R 48.wav\n0\n1.0\n1.0\nSala X 48.wav\n0\n2.0\n2.0\n`;
+      await does(far, 'room: with the text that says it', o => same(sent(o), [['roomfile', 'first', 'Sala L 48.wav', mono], ['roomfile', 'next', 'Sala R 48.wav', mono], ['roomfile', 'next', 'Sala X 48.wav', mono],
+        ['roomfile', 'next', 'Sala', `${writes.length} bytes`], ['roomlook', 'Sala']]), () => press(page, 'room.see'), 1800);
+      const wrote = await page.run(`import('/room.js').then(m => m.convolver(48000, [['L', 'FL'], ['R', 'FR'], ['X', 'FC']].map(([n, to]) => ({name: 'Sala ' + n + ' 48.wav', to})), ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR', 'BL', 'BR']))`);
+      check(wrote === writes, `room: the text that it wrote: ${JSON.stringify(wrote)}`);
+      const guessed = await page.run(`import('/room.js').then(m => ['Front Left.wav', 'delantero_dcho-R.wav', 'CenterSpeaker.wav', 'Sub 1.wav', 'Left Surround.wav', 'RR.wav', 'SBL_96k.wav', 'Lateral izquierdo.wav', 'Trasero der.wav', 'Kitchen.wav']
+        .map(n => m.guess(n, ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR', 'BL', 'BR'])).join() + '|' + m.guess('SL.wav', ['FL', 'FR', 'FC', 'LFE', 'BL', 'BR']))`);
+      check(guessed === 'FL,FR,FC,LFE,SL,BR,BL,SL,BR,|BL', `room: what a name says: ${guessed}`);
+      await press(page, 'lut.later');
+
+      // a text that asks for files that are not there, and the ones that come later
+      const recipe = '48000 2 2 3\r\n0 0\r\n0 0\r\nC:\\REW\\Left.wav\r\n0\r\n0.0\r\n0.0\r\nC:\\REW\\Right.wav\r\n0\r\n1.0\r\n1.0\r\n';
+      await does(far, 'room: nothing goes while something is missing', [], () => drop(['Room.cfg', recipe], ['left.WAV', 1, 48000, 1024]), 500);
+      check(await reads(page, '.came .note', text('room.missing', {list: 'Right.wav'})), 'room: and it says what');
+      await does(far, 'room: with the last one, all of it', o => same(sent(o).map(q => q.slice(0, 3)), [['roomfile', 'first', 'Room.cfg'], ['roomfile', 'next', 'left.WAV'], ['roomfile', 'next', 'Right.wav'], ['roomlook', 'Room.cfg']]),
+        () => drop(['Right.wav', 1, 48000, 1024]), 1800);
+      await press(page, 'lut.later');
+      // several rates: a list of them
+      gives(far, '153.', seen('Room', {refused: true, rate: 96000, used: 96000}));
+      await does(far, 'room: one for each rate, and the list of them', o => same(sent(o), [['roomfile', 'first', 'Room 44.wav', bytes(2, 1024)], ['roomfile', 'next', 'Room 96.wav', bytes(2, 1024)],
+        ['roomfile', 'next', 'Room', `${'Room 44.wav\nRoom 96.wav\n'.length} bytes`], ['roomlook', 'Room']]), () => drop(['Room 44.wav', 2, 44100, 1024], ['Room 96.wav', 2, 96000, 1024]), 1800);
+      check(await reads(page, '.came .note', text('room.refused', {rate: '96 kHz'})), 'room: one that is too long says at which rate, and what to do');
+      // the player forgot the files: they go once more, and by themselves
+      await does(far, 'room: used too late, they go again', o => same(sent(o).map(q => q.slice(0, 2)), [['roomdo', 'use'], ['roomfile', 'first'], ['roomfile', 'next'], ['roomfile', 'next'], ['roomlook', 'Room']]), async () => {
+        far.kodi('comes 154 nothing');
+        await far.sure();
+        await press(page, 'room.use', {name: place});
+        await sleep(300);
+        far.kodi('comes 154 done');
+      }, 1500);
+      await press(page, 'lut.later');
+
+      // what is wrong, and is not even sent
+      await does(far, 'room: what cannot be is not sent', [], () => drop(['Long.wav', 1, 8000, 24001], ['Broken.wav', 'RIFF1234WAVEjunk'], ['notes.txt', 'Hello']), 500);
+      check(await reads(page, '.files small', text('room.why.long', {n: 3})) && await reads(page, '.files small', T['room.why.wave']) && await reads(page, '.files small', T['room.why.other']), 'room: and each one says why');
+      await press(page, 'cancel');
+      await does(far, 'room: nor what is too large', [], () => page.run(`(() => { const d = new DataTransfer(), b = new Uint8Array(1 << 20); b.set([82, 73, 70, 70]);
+        d.items.add(new File(Array(65).fill(b), 'Huge.wav')); document.body.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: d})); })()`), 900);
+      check(await reads(page, '.files small', text('room.why.large', {most: '64 MB'})), 'room: and how large it may be');
+      await press(page, 'cancel');
+      await does(far, 'room: two for the same rate', [], () => drop(['A.wav', 2, 48000, 1024], ['B.wav', 2, 48000, 1024]), 500);
+      check(await reads(page, '.came .note', text('room.two', {rate: '48 kHz'})), 'room: it says so');
+      await does(far, 'room: and without one of them, it goes', o => same(sent(o).at(-1), ['roomlook', 'B.wav']), () => press(page, 'room.leave', {name: 'A.wav'}), 1500);
+      await press(page, 'lut.later');
+      // what the player says of one
+      for (const [came, words] of [[{why: 'line', line: 7}, text('room.why.line', {line: 7})], [{why: 'missing', line: 4, name: 'Left.flac'}, text('room.why.missing', {line: 4, name: 'Left.flac'})],
+        [{why: 'silent', line: 0}, T['room.why.silent']]]) {
+        gives(far, '153.', came);
+        await drop(['Bad.wav', 1, 48000, 64]);
+        check(await reads(page, '.came .note', words), `room: ${came.why}`);
+      }
+      gives(far, '153.', seen('Bad.wav', {fits: false, speakers: [{n: 'FL FR'}]}));
+      await drop(['Bad.wav', 1, 48000, 64]);
+      check(await reads(page, '.came .note', T['room.not.here']) && !await click(page, text('room.use', {name: place})), 'room: one that is for no speaker of here is not offered');
+      await press(page, '.came .acts .btn');
+      // left half way, and what comes after it is whole
+      await does(far, 'room: left half way', o => !sent(o).length, async () => {
+        await drop(['Large.wav', 8, 48000, 80000]);
+        check(await page.until(`document.querySelector('.came progress')?.value > 0`), 'room: how much of it is there');
+        await press(page, 'cancel');
+      }, 700);
+      const goes = await later(far, 2500);
+      check(!goes.some(o => o[0] === 'roomfile'), 'room: and the rest of it does not go');
+      check(await page.run(`!document.querySelector('.came') || !document.querySelector('.came progress')`), 'room: and it is gone');
+      far.tell('sound', 3, {...told(0).find(p => p[0] === 'sound')[2], v: 2, asis: true});
+      check(await reads(page, '.sheet .note', T['room.asis']), 'room: while the sound goes untouched, it says that it does nothing to it');
+      await page.key('Escape');
+      const after = await later(far, 1500);
+      check(!after.some(o => o[0].startsWith('room')), `room: closed, nothing is asked for: ${JSON.stringify(after)}`);
       return [page];
     },
 
@@ -1130,6 +1326,26 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'lut-used-elsewhere': ['calibration', 'calibration.js', `f.used || `, ``, /that another screen uses/],
     'lut-any-signal': ['calibration', 'calibration.js', `!['sdr', 'hlg'].includes(f.signal)`, `true`, /and for HDR/],
     'lut-clips-unsaid': ['calibration', 'calibration.js', `> 1.0005)`, `> 9)`, /goes over white says so/],
+    'off-eq-as-on': ['sound', 'sound.js', `{class: told?.on ? null : 'rests'}`, `{class: null}`, /off, its curve rests/],
+    'off-room-as-on': ['room', 'room.js', `{class: r?.on ? null : 'rests'}`, `{class: null}`, /off, its curve rests/],
+    'off-speakers-as-on': ['speakers', 'speakers.js', `class: now().on ? null : 'rests'`, `class: null`, /off, how each one is rests/],
+    'speaker-each-step': ['speakers', 'speakers.js', `    since = now;\n    return same;`, `    since = now;\n    return false;`, /a level under a finger is one change/],
+    'speaker-all-one': ['speakers', 'speakers.js', `    since = -Infinity;\n    held = true;`, `    held = true;`, /and the next finger, another/],
+    'speaker-of-no-place': ['speakers', 'speakers.js', '`${value} ${+goes} ${now().place || \'\'}`', '`${value} ${+goes} `', /how far/],
+    'speaker-else-unsaid': ['speakers', 'speakers.js', `nothing: () => t('sound.else')`, `nothing: () => ''`, /of another output nothing is changed/],
+    'speaker-bass-nowhere': ['speakers', 'speakers.js', `hide(bass, !sub);`, `hide(bass, false);`, /nobody can leave it the bass/],
+    'speaker-normal-at-once': ['speakers', 'speakers.js', `run: () => sure(t('spk.normal'), t('spk.normal.sure'), t('spk.normal.yes'),\n    () => all('normal'))`,
+      `run: () => all('normal')`, /back to normal, not with one press/],
+    'speaker-goes-on': ['speakers', 'speakers.js', `my === turn && node.isConnected`, `node.isConnected`, /until somebody stops them/],
+    'room-large-sent': ['room', 'room.js', `const MOST = 64 << 20`, `const MOST = 128 << 20`, /and how large it may be/],
+    'room-long-sent': ['room', 'room.js', `points > SECONDS * one.rate ? {why: 'long'} : `, ``, /what cannot be is not sent|each one says why/],
+    'room-half-sent': ['room', 'room.js', `    if (missing.length)\n      return {missing};\n`, ``, /nothing goes while something is missing/],
+    'room-two-of-one': ['room', 'room.js', `disabled: taken(n)`, `disabled: false`, /a speaker has one/],
+    'room-other-speakers': ['room', 'room.js', `SL: 0x200`, `SL: 0x800`, /the text that it wrote/],
+    'room-goes-on': ['room', 'room.js', `        if (one !== tray)\n          throw new Error('left');\n`, `        if (one !== tray)\n          return;\n`, /the rest of it does not go/],
+    'room-too-late': ['room', 'room.js', `    if (came === 'nothing' && state.room?.place === place && mine === tray)\n      return go(true);\n`, ``, /used too late, they go again/],
+    'room-for-nobody': ['room', 'room.js', `c.told.fits && button(`, `button(`, /for no speaker of here is not offered/],
+    'room-out-at-once': ['room', 'room.js', `question(sure, t('room.out.sure'), t('room.out.yes'), () => ask('out'))`, `ask('out')`, /removed, not with one press/],
     'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],
   };
   return {SCENARIOS, MUTANTS, house, section};
