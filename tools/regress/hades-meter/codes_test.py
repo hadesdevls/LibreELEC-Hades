@@ -258,6 +258,24 @@ for name, data in {'a': row_of, 'b': TEXT}.items():
 code, text = gate('--others', 'voices')
 check('in a folder with the mark of an archive in its name', code == 1 and 'FOUND voices/!v/a:3' in text and 'NOT LOOKED' not in text, (code, text))
 
+# a file with holes, as tar keeps it: what it has is read, and not the holes (1 GB here; there are of 2 TB)
+os.makedirs('holes')
+for name, data in {'found': row_of, 'clean': TEXT}.items():
+    with open('holes/' + name, 'wb') as f:
+        f.write(TEXT)
+        f.seek(1 << 29)
+        f.write(data)
+        f.truncate(1 << 30)
+    for how in 'gnu', 'posix':
+        subprocess.run(['tar', '--sparse', '--format=' + how, '-C', 'holes', '-cf', '%s-%s.tar' % (name, how), name], check=True)
+        check('a tar of a file with holes is small', os.path.getsize('%s-%s.tar' % (name, how)) < 1 << 20)
+shutil.rmtree('holes')
+for how in 'gnu', 'posix':
+    code, text = gate('--others', 'found-%s.tar' % how)
+    check('in a file with holes (%s)' % how, code == 1 and 'FOUND found-%s.tar!found:' % how in text, (code, text))
+    code, text = gate('--others', 'clean-%s.tar' % how)
+    check('... of which the holes are not read', code == 0 and '(0.00 GB)' in text, (code, text))
+
 # what cannot be looked at is said
 open('broken.gz', 'wb').write(others['gz'][:-9])
 code, text = gate('--others', 'broken.gz')

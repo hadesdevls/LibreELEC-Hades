@@ -209,7 +209,7 @@ class Gate:
                             self.one('%s!%s' % (name, m.filename), inside, ours, m.file_size, deep)
         elif opens is tarfile.open:
             with tarfile.open(fileobj=f, mode='r|') as t:
-                for m in t:
+                for m in map(stored, t):
                     called = '%s!%s' % (name, m.name)
                     if m.isfile():
                         self.one(called, t.extractfile(m), ours, m.size, deep)
@@ -300,6 +300,13 @@ class Part:
         return data
 
 
+def stored(m):
+    """a file of a tar, with what is stored of it and not its holes (exfatprogs has a disk of 2 TB in 13 KB for its tests)"""
+    if m.issparse():
+        m.size, m.sparse = sum(size for _, size in m.sparse), None
+    return m
+
+
 def Archive(f):
     """a library, or a package of Debian"""
     f.read(8)
@@ -345,7 +352,7 @@ def files_of(kind, path):
             head = f.read(512)
         if head[257:262] == b'ustar' and os.path.getsize(name) > WHOLE:
             with tarfile.open(name, 'r:') as t:
-                yield from (Work(kind, '%s!%s' % (name, m.name), (name,), m.offset_data, m.size) for m in t if m.isfile())
+                yield from (Work(kind, '%s!%s' % (name, m.name), (name,), m.offset_data, m.size) for m in map(stored, t) if m.isfile())
         else:
             yield Work(kind, name)
 
