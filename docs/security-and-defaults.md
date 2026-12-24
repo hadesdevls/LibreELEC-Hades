@@ -17,6 +17,45 @@ Changes to the boot menu that you ask for in the settings are made at the next s
 
 *Protection of this computer*, in the same place (since 3.0), says line by line what protects this start, and what LibreELEC Hades keeps in the computer outside its own drive.
 
+## One choice for all of it
+
+Since 3.0, *Settings > LibreELEC > System > Seal > Protection* is one choice for the whole of it. Each part has its own setting below it, for whoever wants to choose.
+
+| Protection | The seal, and the questions at the start | A notice of what is new and starts by itself | A question before it starts | Memory protection with the internal disks shown |
+| --- | --- | --- | --- | --- |
+| **As it comes** | On | On | Off | Off |
+| **Everything on** | On | On | On | On |
+| **Everything off, as in LibreELEC** | Off | Off | Off | Off |
+
+- **An update changes nothing of yours.** Your add-ons, your `autostart.sh`, Docker, SSH and Samba run as before, and nothing of what you had on the day of the update is asked about or told.
+- **To lower the protection** the next start asks at the computer once, for all that you chose: its power button, or the code on the screen. Raising it asks nothing.
+- **Off means off.** With *Everything off*, no check of LibreELEC Hades acts: a changed system file, the scripts of the boot partition, an update placed by hand, and whatever is new in the storage start without a question and without a notice, as in LibreELEC. Secure Boot itself belongs to the firmware of your computer, which goes on asking for a signed kernel until you turn it off there.
+- The internal disks, Samba, SSH and the firewall keep their own settings with any of the three.
+
+## What starts by itself
+
+Some things run at every start without anybody opening them: scripts such as `autostart.sh`, services and timers of systemd, rules for devices, scheduled tasks, settings that name a command (a `samba.conf` of your own, the advanced settings of Kodi, a key that runs a script), the keys and the password that let someone in over SSH, and the add-ons that work in the background or that Kodi runs because they are chosen, such as the skin or the weather. Any add-on can leave one of them behind, and most have a good reason to.
+
+Since 3.0, when something of that kind is **new or has changed**, a notice names it once, when Kodi starts. The screen of that start says it too, in a line of text in the place of the picture, where no add-on can hide it. That is all it does: it judges nothing, it stops nothing, and nothing is sent anywhere. A script counts with the files of the storage that it names: if your `autostart.sh` runs another script, a change in that one is told too. An update of an add-on that you already have is not told. If a start cannot look at all of it, it says so once and goes on, and the next ones try again.
+
+- *Settings > LibreELEC > System > Seal > Things that start by themselves* lists all of it, with the new ones first. Turning one off keeps its files (their names get `.off` at the end), and it is turned on again in the same place.
+- *Say when something new starts by itself* turns the notices off.
+- *Ask before something new starts by itself* (off by default) goes further: what is new waits at the start for a yes at the computer. Without one it stays turned off, nothing of it is deleted, and it is not asked about again unless it changes.
+
+## A clean start
+
+Since 3.0 the system can start **once with nothing of yours**: no add-ons, no scripts, no services and no settings of yours. It is for when something misbehaves, and for looking at things calmly. Nothing is deleted, and the start after it is as always.
+
+Three ways to ask for it:
+
+- **In the settings:** *Settings > LibreELEC > System > Seal > Start once with nothing of yours*.
+- **From any other computer,** also when Kodi does not come up: put the drive in it and make an empty folder named `clean-start`, or a file named `CLEAN-START.TXT`, on the partition `LIBREELEC`. The start uses it up.
+- **By itself, as an offer:** when the interface did not come up in the last three starts, the next one asks at the computer whether to start clean. With no answer it starts as always, and it does not ask again until the interface has come up.
+
+In a clean start your files are in the folder `your-storage`. From there you can turn off something that starts by itself, put back a copy of your settings, or copy files to a USB drive. What else you change in that start is not kept. It has no Wi-Fi password, as that is one of your settings; a cable works.
+
+**The copies of your settings** that are made before an update have, since 3.0, their fingerprint noted on the boot partition. When you put one back, the settings say whether it is as LibreELEC Hades made it. That says that nobody changed it afterwards, not that everything in it was good on that day.
+
 ## The system file
 
 Since 3.0 the system file (`SYSTEM`) is checked as it is read: each block, when something needs it, against a list that was signed when the build was made. Nothing is read in advance, so the start does not wait for it. A file that you did not touch asks for nothing, and an update brings its own list.
@@ -51,7 +90,7 @@ Three things, in the memory of the firmware of the computer. It does not change 
 - **To show only some of them,** *Internal disks that are shown* keeps the NVMe and SATA disks that you untick (the one of Windows, a disk of personal files) away from the kernel. Disks are told by their model and serial number; one that cannot be told apart is kept away too while any is, and so is every disk if the list cannot be read. *Internal partitions that are shown* keeps the partitions that you untick from being mounted. A partition that is not mounted is still on its disk, where a program with full rights could read it.
 - **Write access to a partition, if you choose it.** Under *Settings > LibreELEC > System > Internal disks*, open *Internal partitions that are shown*. Select the media partitions by name and press **OK**. If any qualify, the next list is *Partitions with write access*. By default, none are selected. On a sealed system, confirm new write access at the PC on the next start. Each time such a partition is mounted it is checked first, and it is mounted read-only, with a notice, if Windows or the system it belongs to did not close it cleanly (Fast Startup, hibernation, a power cut) or it has errors. It also stays read-only if Hades cannot verify its state. An unrecognized NTFS flag alone does not establish that Windows shut down improperly. File sharing writes to it only with a password. The internal disks shown read-only are not written to: a Linux file system whose journal was left half applied is shown as it was left, and an NTFS drive that Windows did not close cleanly is mounted read-only, on USB as well.
 - **Kernel lock-down.** The entries that hide the disks start the kernel in "integrity" lock-down, and a start that keeps internal disks away locks it down before the system starts: it loads only the modules signed for that build. With the seal, every start is locked down to confidentiality.
-- **Devices keep to their own memory.** "Run" and "Live" start the kernel with DMA translation: where the PC has an IOMMU, a network card, a USB controller or the graphics card can use only the memory that the kernel gives it, so a device whose firmware was replaced cannot read the rest. On Intel, the integrated graphics are left out, as Debian does. "Run (internal disks read-only)" starts devices as LibreELEC does, and is the way back if a device misbehaves. If the USB drive of the system is not found with DMA translation, the USB controllers go without it for that start, and the screen says so.
+- **Devices keep to their own memory.** "Run" and "Live" start the kernel with DMA translation: where the PC has an IOMMU, a network card, a USB controller or the graphics card can use only the memory that the kernel gives it, so a device whose firmware was replaced cannot read the rest. On Intel, the integrated graphics are left out, as Debian does. "Run (internal disks read-only)" starts devices as LibreELEC does, and is the way back if a device misbehaves. If the USB drive of the system is not found with DMA translation, the USB controllers go without it for that start, and the screen says so. *Settings > LibreELEC > System > Seal > Keep the memory protection when the internal disks are shown* (since 3.0, off by default) keeps it with that entry too; if a device stops working, turn it off again.
 - **The installer entry** of the boot menu is there, but LibreELEC Hades starts in "Run".
 - **A copy of a drive.** Each drive written by the installers gets identifiers of its own. When a drive that carries the identifiers of the system drive is plugged in, Kodi says so at its start: if you did not make it, unplug it and do not start the computer from it.
 

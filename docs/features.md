@@ -658,6 +658,24 @@ Hades is made for a PC that also holds your other disks and your Windows. The in
 
 **Where.** *Settings > LibreELEC > System > Seal > Protection of this computer*. More in [Security and defaults](security-and-defaults.md#the-system-file).
 
+### One choice for the protection
+
+**What it does.** Since 3.0 one setting says how much LibreELEC Hades looks after: *As it comes*; *Everything on*, which also asks before anything new starts by itself; or *Everything off, as in LibreELEC*, with no seal, no checks and no questions. Each part can still be chosen by itself. The computer is yours, and off means off.
+
+**Where.** *Settings > LibreELEC > System > Seal > Protection*. More in [Security and defaults](security-and-defaults.md#one-choice-for-all-of-it).
+
+### What starts by itself
+
+**What it does.** Since 3.0 a notice names each new script, service or add-on that runs at every start without being opened, once, and a list shows all of them, where each can be turned off and on again with nothing deleted. If you choose it, what is new waits for a yes at the computer. What you had on the day of the update counts as seen.
+
+**Where.** *Settings > LibreELEC > System > Seal > Things that start by themselves*. More in [Security and defaults](security-and-defaults.md#what-starts-by-itself).
+
+### A clean start
+
+**What it does.** Since 3.0 the system can start once with nothing of yours, for when something misbehaves: from the settings, from another computer with an empty folder named `clean-start` on the partition `LIBREELEC`, or offered at the computer when Kodi did not come up three times in a row. From there you can turn something off or put back a copy of your settings. Nothing is deleted, and the start after it is as always.
+
+**Where.** *Settings > LibreELEC > System > Seal > Start once with nothing of yours*. More in [Security and defaults](security-and-defaults.md#a-clean-start).
+
 ### A new Secure Boot key
 
 **What it does.** On a computer whose Secure Boot key was made by a LibreELEC Hades before 2.0, it makes a new key, signs its own start with it, and has the firmware delete the old one, so that nothing signed with the old key starts on that computer any longer. It takes three starts and two blue screens of the firmware, where you choose "Enroll MOK" and then "Delete MOK" and type a code that Kodi shows. If the blue screen offers "Reset MOK", do not choose it: choose "Continue boot". Nothing forces the change, and a power cut at any moment leaves a computer that starts.

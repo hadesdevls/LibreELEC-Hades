@@ -54,7 +54,13 @@ To replace Hades on this drive, start from an installed system without Hades Sec
 
 *Settings > LibreELEC > System > Seal > Prepare this PC for another build* explains your current setup. Reading it changes nothing. You can review *Settings > LibreELEC > Services > Network access* separately.
 
-Hades offers optional Secure Boot support. With Hades Secure Boot, keep the installed drive and try another build on a separate drive. Check the other build's boot requirements first. Hades keeps its key and leaves firmware settings alone.
+**On a drive prepared for Secure Boot** (since 3.0; before, this was refused):
+
+- **Secure Boot is off on your PC:** the build is installed as on any other drive, without a signature. The computer's key stays on the drive. To use Secure Boot again, write the drive with the installer of LibreELEC Hades.
+- **Secure Boot is on:** the start asks twice, once for the build and once to sign it with the key of your own computer, so that it starts there. Before the second yes the screen says what changes: whether that build signs its own updates, and whether its kernel says that it stays closed with Secure Boot on. Most builds do neither. After its next update, such a build starts only with Secure Boot off, and the key of your computer is erased from the drive when it is installed, as nothing would keep it safe there. To go back to LibreELEC Hades with Secure Boot, write the drive with its installer again.
+- Without a yes nothing changes, and a power cut leaves either the system of before or the new one, whole.
+
+If you would rather keep your drive as it is, try the other build on a separate one. LibreELEC Hades leaves the settings of the firmware alone either way.
 
 ## Checking an installer image
 
