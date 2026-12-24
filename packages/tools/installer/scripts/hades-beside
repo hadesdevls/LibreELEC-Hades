@@ -298,6 +298,18 @@ class Fat:
         v = struct.unpack_from('<I', self.fat, c * 4)[0] & 0x0FFFFFFF
         return v if v < 0x0FFFFFF8 else None
 
+    def runs(self, *path):
+        '''Where a file is: [(first byte, how many)], or [] where it is not there or its chain is broken.'''
+        e, out, seen = (self.list(path[:-1]) or {}).get(path[-1].lower()), [], set()
+        c = e[1] if e and not e[3] and e[2] else None
+        while c is not None:
+            if c in seen or not 2 <= c < self.clusters + 2:
+                return []
+            seen.add(c)
+            out.append((self.data + (c - 2) * self.cluster, self.cluster))
+            c = self.next(c)
+        return out
+
     def bytes(self, c, most):
         out, seen = b'', set()
         while c is not None and len(out) < most:
@@ -422,14 +434,21 @@ def is_hades(fat):
     return 'kernel' in root and 'system' in root and bool(menu) and menu.startswith(b'# hades-features:')
 
 
+def storage_uuid(start):
+    '''The UUID of a storage of LibreELEC Hades, by its first 2048 bytes: an ext4, or one that a person encrypted (a LUKS2, which has the
+    UUID that its ext4 had). None: it is neither.'''
+    if len(start) == 2048 and start[0x438:0x43A] == b'\x53\xef':
+        return str(uuid.UUID(bytes=start[0x468:0x478]))
+    return H.luks_uuid(start)
+
+
 def holds_hades(read, pair, sector):
     '''Whether the two partitions hold a LibreELEC Hades: the menu of the first names the storage that the second is.'''
     fat = fat_of(read, pair[0], sector)
     if not fat or not is_hades(fat):
         return False
-    sb = within(read, pair[1], sector)[0](1024, 1024)
-    return len(sb) == 1024 and sb[0x38:0x3A] == b'\x53\xef' and \
-        f'disk=UUID={uuid.UUID(bytes=sb[0x68:0x78])}'.encode() in fat.file('EFI', 'BOOT', 'grub.cfg')
+    here = storage_uuid(within(read, pair[1], sector)[0](0, 2048))
+    return here is not None and f'disk=UUID={here}'.encode() in fat.file('EFI', 'BOOT', 'grub.cfg')
 
 
 MEDIUM = '/flash', '/storage'  # where the drive that this installer runs from is mounted
@@ -599,7 +618,7 @@ def table_of(read, sector):
 def contents(d):
     '''(the names of the systems of the disk, how much of it cannot be known: 0 nothing, 1 some of it, 2 all of it). It is
     read, never written, and what cannot be told for certain is said not to be known.'''
-    names, dark, known = [], 0, 0
+    names, dark, known, menus = [], 0, 0, b''
     try:
         with opened(d.path) as (read, _, sector, _fd):
             types = table_of(read, sector)
@@ -615,7 +634,11 @@ def contents(d):
                 with contextlib.suppress(ValueError, struct.error, IndexError):
                     fat = None if kind else Fat(part, p.size)
                     folders = fat.list(('EFI',)) or {} if fat else {}
-                if kind in LOCKED or H.is_member(p.fstype):
+                here = storage_uuid(part(0, 2048)) if kind == 'an encrypted volume (LUKS)' else None
+                if here and f'disk=UUID={here}'.encode() in menus:
+                    # (the storage of the LibreELEC Hades of the partition before it, which a person encrypted)
+                    known += 1
+                elif kind in LOCKED or H.is_member(p.fstype):
                     dark += 1
                 elif kind or fat or p.fstype:
                     known += 1
@@ -623,6 +646,7 @@ def contents(d):
                     dark += 1
                 if fat and is_hades(fat):
                     names.append('LibreELEC Hades')
+                    menus += fat.file('EFI', 'BOOT', 'grub.cfg') or b''
                 elif fat and {'kernel', 'system'} <= set(fat.root_names()):
                     names.append('LibreELEC')
                 if 'microsoft' in folders or (types or {}).get(p.number) == RECOVERY or \
@@ -1202,10 +1226,20 @@ def has_entry(look):
     return any(x and any(g == look.pair[0].guid for _, g in x.partitions) for x in entries_of(efi_vars()).values())
 
 
-def forget_key(fd, read, e, sector):
+def forget_key(fd, read, pair, sector):
     '''The key of Secure Boot of this PC in the storage overwritten, where it can be found. It is not needed any more, and
-    the space may be read by whoever gets it next.'''
+    the space may be read by whoever gets it next. Of a storage that is encrypted, what opens it: its start, and the copies of
+    its header on the other partition.'''
+    e = pair[1]
     part, size = within(read, e, sector)
+    if H.is_luks(part(0, 512)):
+        fat, copies = fat_of(read, pair[0], sector), []
+        with contextlib.suppress(ValueError, struct.error, IndexError):
+            for name in ('hades-crypt.header', 'hades-crypt.out') if fat else ():
+                for n in name, name + '.new':
+                    copies += [(fd, pair[0].first * sector + at, k) for at, k in fat.runs(n)]
+        H.forget_keys(fd, e.first * sector, size, copies)
+        return
     with contextlib.suppress(Exception):
         found = H.Ext4(part, size).find('.hades-secureboot/key', 4096)
         for run in found:
@@ -1235,7 +1269,7 @@ def remove(d, seq, notes):
             change(fd, table, 'name', {e.number: Entry.make(e.type, e.guid, e.first, e.last, e.attributes, UNFINISHED, table.entry)
                                        for e in pair}, notes)
             table = Table(read, size, sector)
-        forget_key(fd, read, pair[1], sector)
+        forget_key(fd, read, pair, sector)
         for e in pair:
             tell_kernel(fd, BLKPG_DEL, e.number)
             wipe(fd, e, sector)
@@ -1304,16 +1338,21 @@ def verify(folder, sums):
             raise Refused(f'What was written to the disk reads back otherwise ({n}).', say=(35065,))
 
 
+SB_CLOSED = ('The drive that this installer runs from starts with Secure Boot, and its storage is encrypted: the key of this PC that '
+             'LibreELEC Hades on the disk needs is in it. Nothing was written. Start that drive again, type what opens its storage '
+             'when it asks, and come back.')
+
+
 def secure(flash, dest=None):
     '''The key of this PC in the storage of the medium (the partition after its /flash, on the same drive, that its boot
-    menu names) is there, and is the one of its certificate; written to dest, for its owner only. Nothing of it is said. One
+    menu names; where a person encrypted it, as it is open in this start) is there, and is the one of its certificate; written to dest, for its owner only. Nothing of it is said. One
     that the TPM of this PC keeps goes as it is: the TPM gives it to this Hades as it starts, on whatever drive it is.'''
     try:
         with open(os.path.join(flash, 'HADES-SB.CER'), 'rb') as f:
             cert = f.read(65536)
         with open(os.path.join(flash, 'EFI/BOOT/grub.cfg')) as f:
             want = re.search(r'disk=UUID=([0-9a-fA-F-]{36})', f.read())[1].lower()
-        slot = None
+        slot, locked = None, False
         for path in neighbours(flash):
             with contextlib.suppress(OSError, ValueError, struct.error, IndexError):
                 with open(path, 'rb') as f:
@@ -1321,16 +1360,22 @@ def secure(flash, dest=None):
 
                     def read(at, n, fd=f.fileno()):
                         return os.pread(fd, n, at)
-                    sb = read(1024, 1024)
-                    if sb[0x38:0x3A] == b'\x53\xef' and str(uuid.UUID(bytes=sb[0x68:0x78])) == want:
-                        fs = H.Ext4(read, size)
-                        slot = fs.read_runs(fs.find('.hades-secureboot/key', 4096))
+                    start = read(0, 2048)
+                    if storage_uuid(start) != want:
+                        continue
+                    if H.is_luks(start):
+                        locked = True
+                        continue
+                    fs = H.Ext4(read, size)
+                    slot = fs.read_runs(fs.find('.hades-secureboot/key', 4096))
         spki = H.sb_cert_parts(cert)['spki']
         kept = H.slot_kept(slot) if slot else None
         key = H.SbKey.from_pem(slot.decode('ascii')) if slot and not kept and slot.startswith(b'hades-secureboot-slot 1\n') else None
         ok = kept == hashlib.sha256(spki).digest() if kept else key is not None and spki == key.spki()
     except (OSError, ValueError, TypeError, KeyError, H.SbError):
-        ok = False
+        ok = locked = False
+    if locked and not slot:
+        raise Refused(SB_CLOSED, say=(34846,))
     if not ok:
         raise Refused('The drive that this installer runs from starts with Secure Boot, but the key of this PC that it should have is '
                       'not there. LibreELEC Hades on the disk would not start with it, so nothing was written. Write that drive again '
@@ -1346,12 +1391,12 @@ def secure(flash, dest=None):
 
 
 def neighbours(flash):
-    '''The devices of the other partitions of the drive that flash is on.'''
+    '''The devices of the other partitions of the drive that flash is on, and of what is open of them.'''
     dev = os.stat(flash).st_dev
     here = os.path.realpath(f'/sys/dev/block/{os.major(dev)}:{os.minor(dev)}')
     disk = os.path.dirname(here)
-    return [f'/dev/{n}' for n in sorted(os.listdir(disk)) if os.path.isfile(os.path.join(disk, n, 'partition')) and
-            os.path.join(disk, n) != here]
+    parts = [n for n in sorted(os.listdir(disk)) if os.path.isfile(os.path.join(disk, n, 'partition')) and os.path.join(disk, n) != here]
+    return [f'/dev/{n}' for n in parts] + [f'/dev/{h}' for n in parts for h in sorted(os.listdir(os.path.join(disk, n, 'holders')))]
 
 
 def main(argv):

@@ -86,16 +86,19 @@ def fat16(size, files):
         out = b''
         for name, what in tree.items():
             base, _, ext = name.upper().partition('.')
-            short = ((base if len(base) < 9 else base[:6] + '~1').ljust(8) + ext.ljust(3)).encode()
+            short = ((base if len(base) < 9 else base[:6] + '~1').ljust(8) + ext[:3].ljust(3)).encode()
             sub = isinstance(what, dict)
             at = within(what, here) if sub else store(what)
-            if len(base) > 8:
-                # (a long name, in one entry before it: 13 letters)
+            if len(base) > 8 or len(ext) > 3:
+                # (a long name, 13 letters in each entry before it, the last ones first)
                 total = 0
                 for c in short:
                     total = ((total & 1) << 7) + (total >> 1) + c & 0xFF
-                w = (name + '\0').ljust(13, '\uffff').encode('utf-16-le')
-                out += b'\x41' + w[:10] + b'\x0f\0' + bytes([total]) + w[10:22] + b'\0\0' + w[22:26]
+                n = -(-len(name) // 13)
+                w = (name + ('\0' if len(name) % 13 else '')).ljust(13 * n, '\uffff').encode('utf-16-le')
+                for i in range(n, 0, -1):
+                    x = w[26 * (i - 1):26 * i]
+                    out += bytes([i | (0x40 if i == n else 0)]) + x[:10] + b'\x0f\0' + bytes([total]) + x[10:22] + b'\0\0' + x[22:26]
             out += short + bytes([0x10 if sub else 0x20]) + bytes(14) + \
                 struct.pack('<HI', at, 0 if sub else len(what))
         return out
@@ -596,6 +599,50 @@ def everything(program, quiet=False):
     ok(not any(b'PRIVATE KEY' in piece or key.pem().encode()[100:160] in piece for piece in data(pc.path).values()), 'and the key is not on the disk any more')
     pc.drop()
 
+    # one whose storage a person encrypted (3.0): LibreELEC Hades as any other; what opens it goes with it
+    pc = Pc(m, 'locked').firmware()
+    pc.begin()
+    copy = random.Random(3).randbytes(70000)
+    # (after the first MiB of its partition, which goes anyway)
+    pc.fill(key.pem().encode(), files={'HADES-SB.CER': cert, 'FILL': b'f' * (2 * MIB), 'hades-crypt.header': copy})
+    b, u = pc.pair()[1], re.search(rb'disk=UUID=(\S+)', data_of(pc, 0))[1].decode()
+    plain, locked = open(os.path.join(pc.folder, 'storage'), 'rb').read(), bytes(H._locked(u))
+    patch(pc.path, b.first * pc.sector, locked)
+    pc.finish()
+    ok(pc.state()[0] == 'installed', 'one whose storage is encrypted is a LibreELEC Hades')
+    before = list(pc.disk.partitions)
+    for e, kind in zip(pc.pair(), ('vfat', 'crypto_LUKS')):
+        p = m.H.Part(f'sdz{e.number}', e.number, e.first * pc.sector, (e.last - e.first + 1) * pc.sector, '')
+        p.label, p.fstype = '', kind
+        pc.disk.partitions.append(p)
+    told = m.contents(pc.disk)
+    patch(pc.path, b.first * pc.sector + 168, str(uuid.uuid4()).encode())
+    other = m.contents(pc.disk)
+    patch(pc.path, b.first * pc.sector, locked)
+    pc.disk.partitions[:] = before
+    ok(told[0] == other[0] == ['LibreELEC Hades'] and other[1] == told[1] + 1,
+       f'and the list says so, and knows what its storage is; an encrypted volume of somebody else beside it, it does not ({told}, {other})')
+    flash = os.path.join(pc.folder, 'flash')
+    os.makedirs(flash + '/EFI/BOOT')
+    open(flash + '/EFI/BOOT/grub.cfg', 'w').write(f'linux /KERNEL disk=UUID={u}\n')
+    open(flash + '/HADES-SB.CER', 'wb').write(cert)
+    closed, open_ = os.path.join(pc.folder, 'closed'), os.path.join(pc.folder, 'open')
+    open(closed, 'wb').write(locked + bytes(MIB))
+    open(open_, 'wb').write(plain)
+    m.neighbours = lambda flash: [closed]
+    ok(refused(m, lambda: m.secure(flash), 'its storage is encrypted'), 'a medium whose storage is encrypted, and closed, says that its key is in it')
+    try:
+        m.secure(flash)
+    except m.Refused as e:
+        ok(e.say == (34846,), 'on a screen of the installer too')
+    m.neighbours = lambda flash: [closed, open_]
+    ok(not refused(m, lambda: m.secure(flash)), 'and it is read where it is open in this start')
+    ok(pc.remove() == '' and pc.state()[0] == 'free', 'and it is removed')
+    left = list(data(pc.path).values())
+    ok(not any(piece[k:k + 64] in x for piece in (locked[4096:], copy) for k in range(0, len(piece) - 64, 4096) if any(piece[k:k + 64]) for x in left),
+       'with its header, and the copy of it on the other partition')
+    pc.drop()
+
     # what is not surely LibreELEC Hades is not removed
     pc = Pc(m, 'remove').firmware()
     pc.begin()
@@ -915,7 +962,9 @@ MUTATIONS = (
     ('the notes are not kept', '    notes.keep(table, what, table.regions(), new)\n', ''),
     ('any partition with the names is removed', 'and b.guid == second_guid(a.guid)', ''),
     ('what the partitions hold is not looked at', "if not pair or pair[0].name != UNFINISHED and not holds_hades(read, pair, sector):", 'if not pair:'),
-    ('the key of the PC is left on the disk', '        forget_key(fd, read, pair[1], sector)\n', ''),
+    ('the key of the PC is left on the disk', '        forget_key(fd, read, pair, sector)\n', ''),
+    ('an encrypted storage is none', '    return H.luks_uuid(start)\n', '    return None\n'),
+    ('the copy of its header is left', 'H.forget_keys(fd, e.first * sector, size, copies)', 'H.forget_keys(fd, e.first * sector, size)'),
     ('the drive stays in the list of the PC', '        if i >= 0:\n            rest', '        if False:\n            rest'),
     ('a disk that is in use is not shown', 'if d.size and not any(', 'if d.size and not d.system and not any('),
     ('any key that the TPM keeps is taken', 'ok = kept == hashlib.sha256(spki).digest() if kept else', 'ok = True if kept else'),
