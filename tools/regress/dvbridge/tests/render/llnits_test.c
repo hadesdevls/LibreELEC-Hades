@@ -23,7 +23,8 @@
 //     reference is its definition in libplacebo (spline() of src/tone_mapping.c: the same adaptation point as above, a
 //     straight line through it whose slope is tuned by the ratio of the peaks, a hyperbolic toe below it and, above a
 //     linear stretch, a hyperbolic shoulder to the display's peak), written out again here in double precision with
-//     libplacebo's default constants; its "spread" lines and the same check against BT.2390;
+//     libplacebo's default constants but the adaptation, which is the bridge's (spline_strength()); its "spread"
+//     lines and the same check against BT.2390;
 //   - Low-Latency brighter than mastered (videoscreen.hadesdvexpand, the cases "-expand1" for the highlights and
 //     "-expand2" for the mid-tones too; expand_ref()), written here again from its definition. A scene that it does
 //     not take up (one at or above the display's peak, or under 100 cd/m2) has the reference of its curve. The curve
@@ -109,8 +110,9 @@ static double eetf(double e, double smax_nits, double dmax_nits)
 // points (Cramer's rule on c1 + c2 x - c3 x y = y); a scene the display can show is left as it is (what is above the
 // display's peak, beyond the scene's level 1 maximum, clipped to it, as with BT.2390)
 // the adaptation point (sk, dk in PQ) of the scene [smin, smax] with its average savg (0: unknown) on the display
-// [dmin, dmax], cd/m2, as libplacebo's st2094_pick_knee() picks it
-static void pick_knee(double smin, double savg, double smax, double dmin, double dmax, double* out_sk, double* out_dk)
+// [dmin, dmax], cd/m2, as libplacebo's st2094_pick_knee() picks it with an adaptation of strength
+static void pick_knee(double smin, double savg, double smax, double dmin, double dmax, double strength, double* out_sk,
+                      double* out_dk)
 {
   const double pmin = pq_of(smin), pmax = pq_of(smax), qmin = pq_of(dmin), qmax = pq_of(dmax);
   const double skmin = pmin + 0.1 * (pmax - pmin), skmax = pmin + 0.8 * (pmax - pmin);
@@ -120,7 +122,7 @@ static void pick_knee(double smin, double savg, double smax, double dmin, double
   const double adapted = qmin + (qmax - qmin) * (sk - pmin) / (pmax - pmin);
   double t = (sk - qmin) / (dkmin - qmin);
   t = fmin(fmax(t, 0.0), 1.0);
-  const double adaptation = 1.0 + (0.3 - 1.0) * (t * t * (3.0 - 2.0 * t));
+  const double adaptation = 1.0 + (strength - 1.0) * (t * t * (3.0 - 2.0 * t));
   const double anchor = fmin(sk, dkmax);
   *out_sk = sk;
   *out_dk = fmax(anchor + (adapted - anchor) * adaptation, dkmin);
@@ -131,7 +133,7 @@ static double st2094_10(double nits, double smin, double savg, double smax, doub
   if (smax <= dmax)
     return fmin(nits, dmax);
   double sk, dk;
-  pick_knee(smin, savg, smax, dmin, dmax, &sk, &dk);
+  pick_knee(smin, savg, smax, dmin, dmax, 0.3, &sk, &dk);
   const double x[3] = {smin, nits_of(sk), smax}, y[3] = {dmin, nits_of(dk), dmax};
   // rows (1, x, -x y) . (c1, c2, c3) = y
   double a[3][3], det, c[3];
@@ -159,6 +161,15 @@ static double st2094_10(double nits, double smin, double savg, double smax, doub
   return fmin(fmax((c[0] + c[1] * l) / (1.0 + c[2] * l), dmin), dmax);
 }
 
+// the adaptation that the bridge gives the spline (2.1): libplacebo's 0.3 on a display under 1000 cd/m2 or without an
+// average; otherwise 0.4 up to an average of the 12-bit PQ code 1600, 0.8 from code 2081 up, on a line in between
+static double spline_strength(double savg, double dmax)
+{
+  if (dmax < 1000.0 || !(savg > 0.0))
+    return 0.3;
+  return 0.4 + 0.4 * fmin(fmax((4095.0 * pq_of(savg) - 1600.0) / 481.0, 0.0), 1.0);
+}
+
 // libplacebo's spline (spline() of its src/tone_mapping.c, in PQ) from the scene [smin, smax] with its average savg to
 // the display [dmin, dmax], with the constants of PL_TONE_MAP_CONSTANTS (slope tuning 1.5, slope offset 0.2, contrast
 // 0.5, shoulder 0.15): through the adaptation point with a slope (dk - dmin) / (sk - smin) raised to 0.5 times the
@@ -171,7 +182,7 @@ static double spline_ref(double nits, double smin, double savg, double smax, dou
     return fmin(nits, dmax);
   const double pmin = pq_of(smin), pmax = pq_of(smax), qmin = pq_of(dmin), qmax = pq_of(dmax);
   double sk, dk;
-  pick_knee(smin, savg, smax, dmin, dmax, &sk, &dk);
+  pick_knee(smin, savg, smax, dmin, dmax, spline_strength(savg, dmax), &sk, &dk);
   double slope = (dk - qmin) / (sk - pmin);
   const double ratio = fmin(fmax(1.5 * (pmax / qmax - 1.0), 0.2), 1.2);
   slope = pow(slope, (1.0 - 0.5) * ratio);
