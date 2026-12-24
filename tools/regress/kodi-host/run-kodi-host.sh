@@ -2324,8 +2324,8 @@ stage_ux() {
   mutants_clean
   check_summary home-pins ux/home_pins '82807 profile setting checks' \
     'Home pin failures: 0/82807' || return 1
-  check_summary home-sources ux/home_sources '84 source, profile, search and focus checks' \
-    'Home source failures: editor 0/16, profiles 0/20, availability 0/27, search 0/11, focus 0/10' || return 1
+  check_summary home-sources ux/home_sources '137 source, profile, search, focus and return checks' \
+    'Home source failures: editor 0/16, profiles 0/20, availability 0/27, search 0/11, focus 0/10, return 0/53' || return 1
   check_summary home-video-row ux/home_video_row '59 selection, navigation, lifetime and cancellation checks' \
     'Video row failures: sources 0/8, rows 0/15, cancellation 0/8, regular 0/10, clicks 0/18' || return 1
   check_summary folder-filter ux/folder_filter '137 plug-in URL, filter and return checks' \

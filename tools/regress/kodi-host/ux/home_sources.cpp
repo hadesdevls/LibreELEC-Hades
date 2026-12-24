@@ -22,10 +22,12 @@
 using Strings = std::vector<std::string>;
 enum
 {
-  WINDOW_HOME = 10000, WINDOW_SETTINGS_MENU = 10004, WINDOW_VIDEO_NAV = 10025,
+  WINDOW_INVALID = 9999, WINDOW_HOME = 10000, WINDOW_SETTINGS_MENU = 10004, WINDOW_VIDEO_NAV = 10025,
   WINDOW_SKIN_SETTINGS = 10035, WINDOW_MUSIC_NAV = 10502, WINDOW_DIALOG_SELECT = 12000,
   GUI_MSG_NOTIFY_ALL, GUI_MSG_WINDOW_RESET, GUI_MSG_UPDATE_SOURCES, GUI_MSG_REFRESH_THUMBS,
   GUI_MSG_LABEL_RESET, GUI_MSG_SETFOCUS, ACTION_NAV_BACK, ACTION_PREVIOUS_MENU,
+  GUI_MSG_WINDOW_INIT, GUI_MSG_FOCUSED, GUI_MSG_ITEM_SELECT, CONTAINER_ISUPDATING,
+  INFOFLAG_LISTITEM_ABSOLUTE, WINDOW_PREVIOUS, WINDOW_NEXT, WINDOW_FULLSCREEN_VIDEO,
   Video = 1, Audio = 2, Totals = 4
 };
 
@@ -41,7 +43,7 @@ struct Checks
       std::fprintf(stderr, "Home sources: %s\n", label);
     }
   }
-} editor, profiles, availability, searches, focus;
+} editor, profiles, availability, searches, focus, returns;
 
 struct Trace
 {
@@ -215,10 +217,12 @@ struct CFavouritesURL
   int GetWindowID() const { return path.starts_with("music:") ? WINDOW_MUSIC_NAV : WINDOW_VIDEO_NAV; }
   std::string GetTarget() const { return path.substr(path.find(':') + 1); }
 };
-struct CFileItem
+struct CGUIListItem { virtual ~CGUIListItem() = default; };
+struct CFileItem : CGUIListItem
 {
   std::string path, label;
-  std::string GetPath() const { return path; }
+  CFileItem(std::string p, std::string l) : path(std::move(p)), label(std::move(l)) {}
+  const std::string& GetPath() const { return path; }
   std::string GetLabel() const { return label; }
 };
 using CFileItemList = std::vector<std::shared_ptr<CFileItem>>;
@@ -330,8 +334,28 @@ struct CGUIDialogSelect
   int GetSelectedItem() const { return selected; }
 };
 
+namespace KODI::GUILIB::GUIINFO
+{
+struct CGUIInfo
+{
+  int code, window;
+};
+}
 struct Windows
 {
+  int previous{WINDOW_INVALID}, next{WINDOW_INVALID};
+  bool modal{};
+  bool HasModalDialog(bool) const { return modal; }
+  auto& GetInfoProviders() { return *this; }
+  auto& GetGUIControlsInfoProvider() { return *this; }
+  bool GetBool(bool& value, const CGUIListItem*, int context,
+               const KODI::GUILIB::GUIINFO::CGUIInfo& info) const
+  {
+    if ((info.code != WINDOW_PREVIOUS && info.code != WINDOW_NEXT) || context != WINDOW_HOME)
+      std::abort();
+    value = (info.code == WINDOW_PREVIOUS ? previous : next) == info.window;
+    return true;
+  }
   int active{WINDOW_HOME};
   bool switching{};
   CGUIDialogSelect dialog;
@@ -348,6 +372,7 @@ struct CGUIComponent
   Windows windows;
   auto GetSkinInfo() const { return skin; }
   auto& GetWindowManager() { return windows; }
+  auto& GetInfoManager() { return windows; }
 };
 struct CApplicationPlayer
 {
@@ -378,7 +403,11 @@ struct CServiceBroker
   static auto& GetFavouritesService() { return state.favourites; }
 };
 
-struct CVariant {};
+struct CVariant
+{
+  std::string value;
+  const std::string& asString() const { return value; }
+};
 struct CJob {};
 struct CAction
 {
@@ -390,6 +419,7 @@ struct CGUIMessage
 {
   int message, sender, target, first{}, second{};
   int GetMessage() const { return message; }
+  int GetControlId() const { return target; }
   int GetSenderId() const { return sender; }
   int GetParam1() const { return first; }
   int GetParam2() const { return second; }
@@ -408,31 +438,91 @@ struct CGUIControl { virtual ~CGUIControl() = default; };
 struct CGUIBaseContainer : CGUIControl
 {
   std::unique_ptr<CDirectoryProvider> provider;
-  bool canFocus{};
-  void SetListProvider(std::unique_ptr<CDirectoryProvider> next) { provider = std::move(next); }
+  bool canFocus{}, updating{};
+  int selected{};
+  CFileItemList items;
+  void SetListProvider(std::unique_ptr<CDirectoryProvider> next)
+  {
+    provider = std::move(next);
+    updating = !!provider;
+    canFocus = false;
+  }
   bool CanFocus() const { return canFocus; }
+  bool GetCondition(int condition, int) const
+  {
+    if (condition != CONTAINER_ISUPDATING)
+      std::abort();
+    return updating;
+  }
+  int GetSelectedItem() const { return selected; }
+  std::shared_ptr<CGUIListItem> GetListItem(int offset, unsigned int flags = 0) const
+  {
+    const int index = (flags & INFOFLAG_LISTITEM_ABSOLUTE) ? offset : offset + selected;
+    return index >= 0 && index < static_cast<int>(items.size()) ? items[index] : nullptr;
+  }
+  void Fetch(const Strings& paths, bool enable = true)
+  {
+    if (!provider)
+      return;
+    items.clear();
+    for (const auto& path : paths)
+      items.push_back(std::make_shared<CFileItem>(path, "Same title"));
+    if (!items.empty())
+      selected = std::min(selected, static_cast<int>(items.size()) - 1);
+    updating = false;
+    canFocus = enable && !items.empty();
+  }
   bool OnMessage(const CGUIMessage& message)
   {
-    if (provider || message.message != GUI_MSG_LABEL_RESET || message.target != 28113)
+    if (message.target != 28113)
       return false;
+    if (message.message == GUI_MSG_ITEM_SELECT)
+    {
+      if (message.first >= 0 && message.first < static_cast<int>(items.size()))
+        selected = message.first;
+      return true;
+    }
+    if (provider || message.message != GUI_MSG_LABEL_RESET)
+      return false;
+    // CGUIBaseContainer::Reset clears the listing but retains the cursor.
+    items.clear();
     ++trace.resets;
     return true;
   }
 };
+struct CGUIListContainer : CGUIBaseContainer {};
 struct CGUIWindow
 {
-  CGUIBaseContainer row;
+  CGUIListContainer row;
+  CGUIBaseContainer* source{&row};
   std::map<std::string, std::string> properties;
   std::set<int> visible{28104, 28105, 28112};
   int focused{9000};
   virtual ~CGUIWindow() = default;
-  virtual void OnInitWindow() {}
-  virtual void OnDeinitWindow(int) {}
+  int m_lastControlID{}, savedIndex{};
+  virtual void OnInitWindow()
+  {
+    row.OnMessage(CGUIMessage{GUI_MSG_ITEM_SELECT, WINDOW_HOME, 28113, savedIndex});
+    focused = m_lastControlID ? m_lastControlID : 9000;
+  }
+  virtual void OnDeinitWindow(int)
+  {
+    m_lastControlID = focused;
+    savedIndex = row.GetSelectedItem();
+    focused = 0;
+  }
+  virtual void OnWindowUnload() {}
+  void Unload() { OnWindowUnload(); }
   virtual void FrameMove() {}
   virtual bool OnAction(const CAction&) { return false; }
   virtual bool OnMessage(CGUIMessage& msg)
   {
-    if (msg.message != GUI_MSG_SETFOCUS)
+    if (msg.message == GUI_MSG_WINDOW_INIT)
+    {
+      OnInitWindow();
+      return true;
+    }
+    if (msg.message != GUI_MSG_SETFOCUS && msg.message != GUI_MSG_FOCUSED)
       return false;
     focused = msg.target;
     ++trace.focusEvents;
@@ -442,8 +532,13 @@ struct CGUIWindow
   bool IsActive() const { return state.gui.windows.active == GetID(); }
   int GetFocusedControlID() const { return focused; }
   CGUIControl* GetFirstFocusableControl(int id) { return visible.contains(id) ? &row : nullptr; }
-  CGUIControl* GetControl(int id) { return id == 28113 ? &row : nullptr; }
+  CGUIControl* GetControl(int id) { return id == 28113 ? source : nullptr; }
   void SetProperty(const std::string& key, const std::string& value) { properties[key] = value; }
+  CVariant GetProperty(const std::string& key) const
+  {
+    const auto item = properties.find(key);
+    return {item == properties.end() ? "" : item->second};
+  }
   std::string Prop(const std::string& key) { return properties["Hades.Home." + key]; }
 };
 namespace ANNOUNCEMENT
@@ -519,6 +614,27 @@ struct Home : CGUIWindowHome
   void Notify(int action)
   {
     CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, GetID(), action);
+    OnMessage(msg);
+  }
+  void Init(int origin, int previous)
+  {
+    windows.active = WINDOW_HOME;
+    windows.previous = previous;
+    CGUIMessage msg(GUI_MSG_WINDOW_INIT, 0, 0, origin, WINDOW_HOME);
+    OnMessage(msg);
+    windows.previous = WINDOW_INVALID;
+  }
+  void Back() { Init(WINDOW_INVALID, windows.active); }
+  void Leave(int next = WINDOW_VIDEO_NAV, bool animated = false)
+  {
+    windows.next = next;
+    OnDeinitWindow(animated ? 0 : next);
+    windows.next = WINDOW_INVALID;
+    windows.active = next;
+  }
+  void Focus(int control)
+  {
+    CGUIMessage msg(GUI_MSG_FOCUSED, GetID(), control);
     OnMessage(msg);
   }
   bool Listing(const std::string& path) const
@@ -839,6 +955,218 @@ void RestoreFocus()
   const bool consumed = h.OnAction(CAction{0});
   focus("discard click during switch", consumed && !h.row.provider && trace.opened.empty());
 }
+const std::string shelf = "v1:r" + Key(folder);
+const std::string first = alpha + "play?item=first";
+const std::string second = alpha + "play?item=$VAR[Two],2";
+const std::string third = alpha + "play?item=third";
+
+void SelectCard(Home& h, const Strings& paths = {first, second, third})
+{
+  Saved() = shelf;
+  h.OnInitWindow();
+  h.Act("next");
+  h.FrameMove();
+  h.row.Fetch(paths);
+  h.row.selected = 1;
+  h.Focus(28113);
+  trace = {};
+}
+
+void ReturnToSource()
+{
+  for (const int window : {WINDOW_VIDEO_NAV, WINDOW_FULLSCREEN_VIDEO})
+  {
+    Home h;
+    SelectCard(h);
+    h.Leave(window);
+    returns("detached while away", !h.row.provider && h.row.items.empty() &&
+            h.Prop("Label").empty() && !trace.writes && state.extensions.events.handlers.empty());
+    Saved() = "v1:s" + Key(mixed) + "r" + Key(folder);
+    h.Back();
+    for (int i = 0; i < 20; ++i)
+      h.FrameMove();
+    returns("back to the same source", h.Listing(folder) && h.Prop("Index") == "2" &&
+            h.focused == 28112 && trace.attached == 1);
+    h.row.Fetch({third, first, second}, false);
+    h.FrameMove();
+    returns("wait for skin enable", h.focused == 28112 && !h.row.selected);
+    h.row.canFocus = true;
+    h.FrameMove();
+    returns("same card after reorder", h.focused == 28113 && h.row.selected == 2 &&
+            trace.focusEvents == 1 && !trace.writes && trace.opened.empty());
+    h.row.selected = 1;
+    h.FrameMove();
+    returns("consume once", h.row.selected == 1 && trace.focusEvents == 1);
+    h.Act("next");
+    h.FrameMove();
+    returns("next after restore", !h.row.provider && h.Prop("Index").empty());
+  }
+  for (const int window : {WINDOW_VIDEO_NAV, WINDOW_MUSIC_NAV, WINDOW_INVALID})
+  {
+    Home h;
+    SelectCard(h);
+    h.Leave(window, true);
+    h.Back();
+    h.row.Fetch({second, first});
+    h.FrameMove();
+    if (window == WINDOW_VIDEO_NAV)
+      returns("animated close", h.Listing(folder) && h.focused == 28113 && !h.row.selected);
+    else
+      returns("unrelated animated destination", !h.row.provider && !trace.attached);
+  }
+  {
+    Home h;
+    SelectCard(h);
+    h.Leave();
+    h.Back();
+    h.row.Fetch({third, first, second}, false);
+    for (int i = 0; i < 10; ++i)
+      h.FrameMove();
+    h.row.canFocus = true;
+    h.FrameMove();
+    returns("late enable cannot steal focus", h.Listing(folder) && h.focused == 28112 &&
+            !h.row.selected && !trace.focusEvents);
+  }
+  {
+    Home h;
+    SelectCard(h);
+    h.Leave();
+    CGUIBaseContainer alternate;
+    h.source = &alternate;
+    h.Back();
+    alternate.Fetch({third, second, first});
+    h.FrameMove();
+    returns("non-list controls", h.focused == 28112 && !alternate.selected && !trace.focusEvents);
+    h.Act("clear");
+    h.source = &h.row;
+  }
+  for (auto action : std::array<std::function<void(Home&)>, 12>{
+           [](Home& h) { h.Init(WINDOW_VIDEO_NAV, WINDOW_VIDEO_NAV); },
+           [](Home& h) { h.Init(WINDOW_INVALID, WINDOW_INVALID); },
+           [](Home& h) { h.Init(WINDOW_INVALID, WINDOW_MUSIC_NAV); },
+           [](Home& h) { h.OnInitWindow(); },
+           [](Home& h) { Saved(19) = Saved(); state.profile.id = 19; h.Back(); },
+           [](Home& h) { windows.switching = true; h.Back(); },
+           [](Home& h) { state.gui.skin->id = "skin.estuary"; h.Back(); },
+           [](Home& h) { state.profile.video = true; h.Back(); },
+           [](Home& h) { h.Notify(GUI_MSG_UPDATE_SOURCES); h.Back(); },
+           [](Home& h) { h.Notify(GUI_MSG_WINDOW_RESET); h.Back(); },
+           [](Home& h) { h.Unload(); h.Back(); },
+           [](Home& h) { Saved() = "v1:r" + Key(mixed); h.Back(); }})
+  {
+    Home h;
+    SelectCard(h);
+    h.Leave();
+    action(h);
+    h.FrameMove();
+    returns("history, profile, skin and source boundaries", trace.Quiet() &&
+            !h.row.provider && h.Prop("Index").empty() && !h.row.selected && h.focused != 28113);
+  }
+  {
+    Home h;
+    SelectCard(h);
+    h.Leave();
+    Saved(19) = Saved();
+    state.profile.id = 19;
+    h.Back();
+    h.Act("next");
+    h.row.Fetch({third, first, second});
+    h.FrameMove();
+    returns("same IDs in new profile", h.Listing(folder) && !h.row.selected &&
+            h.focused == 28112 && trace.attached == 1);
+  }
+  for (auto change : std::array<std::function<void()>, 4>{
+           [] { state.extensions.installed.clear(); }, [] { state.favourites.saved.clear(); },
+           [] { shares.shares = {{alpha + "find", true}}; },
+           [] { Saved() = "v1:s" + Key(folder); }})
+  {
+    Home h;
+    SelectCard(h);
+    h.Leave();
+    change();
+    h.Back();
+    h.FrameMove();
+    returns("recheck eligibility", !h.row.provider && !trace.attached && !trace.writes &&
+            h.Prop("Index").empty() && h.Prop("Label").empty());
+  }
+  for (const auto& [before, after] : std::array<std::pair<Strings, Strings>, 5>{
+           {{ {first, second}, {first, third} }, { {first, second}, {second, second} },
+            { {second, second}, {third, second} }, { {first, ""}, {third, ""} },
+            { {first, second}, {} }}})
+  {
+    Home h;
+    SelectCard(h, before);
+    h.Leave();
+    h.Back();
+    h.row.Fetch(after);
+    h.FrameMove();
+    returns("absent or ambiguous card", h.Listing(folder) && h.focused == 28112 &&
+            !h.row.selected && !trace.focusEvents);
+  }
+  for (auto move : std::array<std::function<void(Home&)>, 5>{
+           [](Home& h) { h.Focus(28117); },
+           [](Home& h) { h.Focus(28117); h.Focus(28112); },
+           [](Home& h) { h.OnAction(CAction{8}); },
+           [](Home& h) { h.Act("edit", {{""}}); },
+           [](Home& h) { windows.modal = true; h.FrameMove(); windows.modal = false; }})
+  {
+    Home h;
+    SelectCard(h);
+    h.Leave();
+    h.Back();
+    move(h);
+    const int owner = h.focused;
+    const int prior = trace.focusEvents;
+    h.row.Fetch({third, first, second});
+    h.FrameMove();
+    returns("late result leaves focus alone", h.Listing(folder) && h.focused == owner &&
+            !h.row.selected && trace.focusEvents == prior);
+  }
+  for (auto cancel : std::array<std::function<void(Home&)>, 5>{
+           [](Home& h) { h.Act("clear"); }, [](Home& h) { h.Notify(GUI_MSG_WINDOW_RESET); },
+           [](Home& h) { h.OnAction(CAction{ACTION_NAV_BACK}); },
+           [](Home&) { state.favourites.events.Publish({}); },
+           [](Home&) { state.profile.id = 19; }})
+  {
+    Home h;
+    SelectCard(h);
+    h.Leave();
+    h.Back();
+    cancel(h);
+    h.row.Fetch({third, first, second});
+    h.FrameMove();
+    returns("cancel pending", !h.row.provider && h.focused != 28113 && h.Prop("Index").empty());
+  }
+  {
+    Home h;
+    SelectCard(h);
+    h.Act("clear");
+    h.Act("next");
+    h.row.Fetch({third, first, second});
+    h.FrameMove();
+    returns("do not inherit another cursor", h.Listing(folder) && !h.row.selected);
+    h.Focus(28112);
+    h.Leave();
+    h.Back();
+    h.row.Fetch({third, first, second});
+    h.FrameMove();
+    returns("keep button focus", h.Listing(folder) && h.focused == 28112);
+  }
+  {
+    Home h;
+    Saved() = "v1:s" + Key(folder);
+    h.OnInitWindow();
+    h.Act("next");
+    h.FrameMove();
+    h.Leave();
+    h.Back();
+    returns("shortcut remains lazy", !trace.attached && h.Prop("Index") == "1" && h.focused == 28112);
+    h.Leave();
+    Saved() = shelf;
+    h.Back();
+    returns("changed mode cannot trigger a listing", !trace.attached && h.Prop("Index").empty());
+  }
+}
 } // namespace
 
 int main()
@@ -848,9 +1176,12 @@ int main()
   Availability();
   Search();
   RestoreFocus();
+  ReturnToSource();
   std::printf("Home source failures: editor %d/%d, profiles %d/%d, availability %d/%d, "
-              "search %d/%d, focus %d/%d\n",
+              "search %d/%d, focus %d/%d, return %d/%d\n",
               editor.failed, editor.total, profiles.failed, profiles.total, availability.failed,
-              availability.total, searches.failed, searches.total, focus.failed, focus.total);
-  return editor.failed || profiles.failed || availability.failed || searches.failed || focus.failed;
+              availability.total, searches.failed, searches.total, focus.failed, focus.total,
+              returns.failed, returns.total);
+  return editor.failed || profiles.failed || availability.failed || searches.failed || focus.failed ||
+         returns.failed;
 }
