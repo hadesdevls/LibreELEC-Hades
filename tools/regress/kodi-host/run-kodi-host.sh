@@ -115,7 +115,7 @@
 #             starts again; check_verdict_test.py: the sentence as Check this setup says it, LibreELEC-settings-9087,
 #             and the same with 9087 reversed, which must fail; 2.0: every sentence of HadesSumSubVar, also those chosen
 #             by the argument of their code, 9440, and the same with it reversed; 3.0: an HDR10+ video that goes out
-#             as HDR10, why and what would carry the data of its scenes, 9942, and the same with it reversed), the settings that change the picture
+#             as HDR10, why and what would carry the data of its scenes, 9942; what does not keep up with a 3D video, 9943, and the same with each reversed), the settings that change the picture
 #             from the film (PictureDefaults.h), and (1.2.3) the pictures left out before the first one of a video or
 #             of its stream set up again and each choice that skips pictures, told (start_skips_test.cpp: StartSkips.h),
 #             where a correction of the sync of passthrough sound lands (sync_landing_test.cpp: ActiveAESyncLanding.h,
@@ -3074,6 +3074,22 @@ MUT
     fi
   else rg_item check-verdict.without-9942 FAILED "9942 does not reverse"; fi
   rg_rm $S/without-9942
+  # (3.0) ... and with 9943 reversed, which must fail: what does not keep up with the two views of a 3D video
+  rg_fresh $S/without-9943 && cp -a $S/src/. $S/without-9943/
+  L=$RG_W/logs/check-verdict.without-9943.log
+  for later in $(settings_after 9943); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9943 < "$later" || rg_item check-verdict.without-9943 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9943 < "$(ls $S/le/$P/patches/LibreELEC-settings-9943-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/without-9943/resources/lib "$K"
+    if verdict_failed_for "$L" 'second_view/draw: Check this setup' 'second_view/copy: Check this setup' \
+        'second_view/paced: Check this setup'; then
+      rg_item check-verdict.without-9943 PASSED "confirmed the expected failures without 9943"
+    else
+      rg_item check-verdict.without-9943 FAILED "expected failures missing or test incomplete without 9943"
+    fi
+  else rg_item check-verdict.without-9943 FAILED "9943 does not reverse"; fi
+  rg_rm $S/without-9943
   # (2.0, issue #14) "Drivers that do not start" (system.py of LibreELEC-settings-9251, with stand-ins for Kodi and a
   # made-up computer: what is offered, what is written, every answer), and the same with 9251 reversed, which must fail
   L=$RG_W/logs/drivers-settings.log

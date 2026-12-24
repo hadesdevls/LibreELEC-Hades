@@ -367,13 +367,19 @@ stage_note() {
     item note FAILED "$(grep -m3 FAIL "$W/logs/note.txt" | tr '\n' ' ')"
   try_note() { # <name> <old> <new>
     mutant note "$1" "$U/HadesPlayerInfo.h" "$2" "$3" || { item "note-mutant-$1" FAILED "not applied"; return; }
-    $CXX -I"$W/mut/$1/$U" -o "$W/mut/$1/t" "$HERE/mvhevc_note_test.cpp" > "$W/mut/$1/build.log" 2>&1 ||
+    $CXX -I"$W/mut/$1/$U" -I"$K/$U" -o "$W/mut/$1/t" "$HERE/mvhevc_note_test.cpp" > "$W/mut/$1/build.log" 2>&1 ||
       { item "note-mutant-$1" FAILED "does not build"; return; }
     if "$W/mut/$1/t" > "$W/mut/$1/out.txt" 2>&1; then item "note-mutant-$1" FAILED "NOT CAUGHT"
     else item "note-mutant-$1" PASSED "caught: $(grep -c '^FAIL' "$W/mut/$1/out.txt") checks fail"; fi
   }
   try_note slow-unsaid '  if (in.secondView == "slow")' '  if (in.secondView == "slow" && false)'
-  try_note slow-a-note '    warn.push_back({Severity::WARN, "second_view", in.secondView, "system"});' '    note.push_back({Severity::NOTE, "second_view", in.secondView, "system"});'
+  try_note slow-a-note '  if (in.secondView == "slow")
+    warn.push_back({Severity::WARN,' '  if (in.secondView == "slow")
+    note.push_back({Severity::NOTE,'
+  try_note held-unsaid '  if (views)' '  if (views && false)'
+  try_note held-said-twice '  else if (in.lostSustained && ' '  if (in.lostSustained && '
+  try_note paced-as-draw '  return every > 1 ? "paced" : heldBy;' '  return every > 1 && heldBy.empty() ? "paced" : heldBy;'
+  try_note not-shown-second '  if (!notShown.empty())' '  if (!notShown.empty() && every == 1)'
   try_note dvipt-unsaid '  if (in.secondView == "dvipt")' '  if (in.secondView == "dvipt" && false)'
 }
 
