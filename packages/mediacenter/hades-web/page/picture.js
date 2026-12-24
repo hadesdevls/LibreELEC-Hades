@@ -18,7 +18,8 @@ import {t} from './text.js';
 
 /** Look: the picture before and after, the profile, the curve and the controls */
 function look(shell, node, told) {
-  const eyes = analyser(node), view = screen({cut: true, meters: eyes}), bend = curve(w => w < 520 ? .74 : .56), words = el('p', {class: 'cap'});
+  const eyes = analyser(node), view = screen({cut: true, meters: eyes});
+  const bend = curve(w => w < 520 ? .74 : .56, true), words = el('p', {class: 'cap'});
   eyes.add(bend, {show: now => set(words, {text: curveWords(now)})});
   const some = chips(shell), first = controls((main, here) => main && here), more = controls((main, here) => !main && here);
   const others = controls((main, here) => !here), bar = saving(() => told.now()), way = el('p', {class: 'lead'}), none = el('div');
@@ -38,10 +39,10 @@ function look(shell, node, told) {
     hide(fine, !advanced.on() && !inUse());
   };
   show();
-  node.append(el('div', {class: 'wide2'},
+  node.append(el('div', {class: 'wide2 look'},
     el('div', {}, stage(view), el('div', {class: 'acts'}, hold()), cap(t('look.hold.why')), part(t('profile'), some.node)),
-    el('div', {}, part(t('curve.title'), way, bend.node, words), el('section', {}, none, first.node, open, fine, deep),
-      el('section', {class: 'group'}, row({icon: 'link', name: t('signal'), help: t('signal.short'), run: shell.signal}).node,
+    el('div', {}, part(t('curve.title'), way, bend.node, words), el('section', {}, none, first.node, open, fine)), deep,
+    el('div', {}, el('section', {class: 'group'}, row({icon: 'link', name: t('signal'), help: t('signal.short'), run: shell.signal}).node,
         beam.node, row({icon: 'timer', name: t('moments'), help: t('moments.short'), run: shell.moments}).node,
         row({icon: 'tune', name: t('look.all'), help: t('look.all.why'), run: () => shell.open('settings')}).node))), bar.node);
   return {told: now => {

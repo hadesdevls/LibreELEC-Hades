@@ -339,19 +339,24 @@ export function every(ms, node, run) {
 export const INK = {paper: '#F7F6F2', ash: '#9CA1AB', light: '#FFDEB3', grid: '#ffffff14', quiet: '#ffffff70'};
 /**
  * A drawing as large as its place: ratio: its height for its width, or 0 to fill what holds it; draw(ctx, width, height).
+ * grows: that height is the least, and it takes what is left where page.css lets it.
  * It is always from left to right: figures and curves are, in every language.
  */
-export function drawing(name, ratio, draw) {
-  const canvas = el('canvas', {role: 'img', 'aria-label': name}), node = el('div', {class: ratio ? 'graph' : 'graph fill', dir: 'ltr'}, canvas);
+export function drawing(name, ratio, draw, grows = false) {
+  const canvas = el('canvas', {role: 'img', 'aria-label': name}),
+    node = el('div', {class: grows ? 'graph grows' : ratio ? 'graph' : 'graph fill', dir: 'ltr'}, canvas);
   const paint = () => {
-    const w = node.clientWidth, h = ratio ? Math.round(w * (typeof ratio === 'function' ? ratio(w) : ratio)) : node.clientHeight;
+    const w = node.clientWidth, own = ratio && Math.round(w * (typeof ratio === 'function' ? ratio(w) : ratio));
+    if (grows)
+      node.style.minHeight = own + 'px';
+    const h = own && !grows ? own : node.clientHeight;
     if (!w || !h)
       return;
     const r = Math.min(3, devicePixelRatio || 1), [cw, ch] = [Math.round(w * r), Math.round(h * r)];
     if (canvas.width !== cw || canvas.height !== ch) {
       canvas.width = cw;
       canvas.height = ch;
-      if (ratio)
+      if (ratio && !grows)
         canvas.style.height = h + 'px';
     }
     const x = canvas.getContext('2d');

@@ -2200,6 +2200,36 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       return [page];
     },
 
+    /** Look on a computer: its two columns end together, whichever of them has more to say */
+    async columns(far, browser) {
+      const most = await longer(far), page = await enters(far, await browser.page(DESK), 4);
+      film(far);
+      for (const profiles of [1, 16]) {
+        await house(far, browser, 0, tells => (tells[137].list = Array.from({length: profiles}, (_, i) => ({...tells[137].list[0], n: `Films at night ${i}`})), tells));
+        for (const [width, height] of [[1180, 720], [1280, 800], [1440, 900], [1920, 1080]]) {
+          await page.size(width, height, false, 1);
+          for (const code of ['en_gb', 'he_il']) {
+            await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
+            await page.go(URL_);
+            await phase(page, 'in');
+            await section(page, 'picture', '*');
+            await click(page, 'look', code === 'he_il' ? most : words(code));
+            check(await page.until(`document.querySelectorAll('.look > div').length === 4 && document.querySelectorAll('.look .pills button').length === ${profiles + 2}`), `columns: ${width}, ${code}, ${profiles}: all of it`);
+            await sleep(400);
+            const out = await page.run(LAYOUT);
+            check(out.length === 0, `columns: ${width}, ${code}, with ${profiles} profiles: ${out.join('; ')}`);
+            const curve = await page.run(`(() => { const r = document.querySelector('.look .graph canvas').getBoundingClientRect(); return [r.width, r.height]; })()`);
+            check(curve[1] >= curve[0] * .55, `columns: ${width}, ${code}, and the curve is never squeezed: ${curve}`);
+            const empty = await page.run(`(() => { const s = document.querySelector('.look > div:nth-child(2) > section'), last = [...s.children].filter(e => e.offsetParent).at(-1); return s.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom; })()`);
+            check(Math.abs(empty) < 2, `columns: ${width}, ${code}, with ${profiles}: the curve takes what is left: ${empty}`);
+            if (code === 'en_gb')
+              await page.shot(join(pictures, `columns-${width}-${profiles}.png`), {whole: true});
+          }
+        }
+      }
+      return [page];
+    },
+
     /** A phone on its side: the sections beside the page, clear of the camera, and all of the height for what is read */
     async lying(far, browser) {
       const most = await longer(far), page = await enters(far, await browser.page({width: 844, height: 390}), 4);
@@ -2752,6 +2782,8 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'under-the-camera': ['lying', 'page.css', `padding-inline-start:calc(var(--side) + 5px);background`, `background`, /clear of the camera/],
     'top-stays': ['lying', 'page.css', `.head{position:absolute;inset-inline-start:var(--nav)`, `.head{inset-inline-start:var(--nav)`, /what is at the top goes with it/],
     'art-at-the-end': ['lying', 'page.css', `top:12px;inset-inline-start:var(--g);height:calc(38svh`, `top:12px;inset-inline-end:var(--g);height:calc(38svh`, /the picture under a button|something is over it/],
+    'columns-apart': ['columns', 'page.css', `.look .graph.grows{flex:1 1 auto}`, ``, /the curve takes what is left/],
+    'lines-apart': ['columns', 'page.css', `.look>div:nth-child(4)>.group{flex:1;display:flex;flex-direction:column}`, ``, /do not end together/],
     'sorts-under-finger': ['sorts', 'queue.js', `if (held)\n      return; // (nothing changes`, `if (false)\n      return; // (nothing changes`, /nothing changes under a finger|the list changes meanwhile/],
     'sorts-narrow': ['sorts', 'page.css', `.group.moves .row[data-at]>:first-child{display:none}`, ``, /room for the title on a phone/],
     'sorts-by-place': ['sorts', 'queue.js', `const place = after < at ? after + 1 : after;`, `const place = to;`, /the list changes meanwhile|among those that there are/],

@@ -192,6 +192,10 @@ const LAYOUT = `(() => {
           bad.push('something is over it: ' + e.className + ' ' + (e.ariaLabel || e.textContent).slice(0, 30));
       }
     }
+    // (the two columns of Look, where they are beside each other: the last thing in each)
+    const cols = [...document.querySelectorAll('.look > div')], ends = i => Math.max(...[...cols[i].querySelectorAll('button, .group')].filter(shown).map(e => e.getBoundingClientRect().bottom));
+    if (cols.length === 4 && shown(cols[0]) && cols[1].getBoundingClientRect().top < cols[0].getBoundingClientRect().bottom && Math.abs(ends(1) - ends(3)) > 1)
+      bad.push('the columns do not end together: ' + Math.round(ends(1)) + ' ' + Math.round(ends(3)));
     for (const b of [...document.querySelectorAll('#app button')].filter(shown)) {
       const r = b.getBoundingClientRect();
       if (r.width < 40 || r.height < 40) bad.push('small for a finger: ' + (b.ariaLabel || b.textContent) + ' ' + Math.round(r.width) + ' x ' + Math.round(r.height));

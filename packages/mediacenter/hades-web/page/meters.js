@@ -398,7 +398,7 @@ export const behind = now => {
   return from ? columns(bytes(from), one, 256, nits) : null;
 };
 /** What the light of the film became: measured in this scene, and the light that the scene has behind it */
-export function curve(ratio) {
+export function curve(ratio, grows) {
   let now = null, points = null, histogram = null;
   const graph = drawing(t('curve'), ratio, (x, w, h) => {
     const sdr = now?.out?.t === 'SDR', limit = now?.limit > 0 ? now.limit : 0;
@@ -410,7 +410,7 @@ export function curve(ratio) {
     line(x, as.map(n => [X(n), Y(n)]), points || !now ? '#ffffff55' : INK.paper, points || !now ? 1.5 : 2.5, points || !now ? [2, 5] : []);
     if (points)
       line(x, points.map(p => [X(p[0]), clamp(Y(p[1]), b.t, b.b)]), INK.paper, 2.5);
-  });
+  }, grows);
   return {node: graph.node, wants: () => 1, show(next) {
     const on = next.state === 'on';
     now = on ? next : null;
