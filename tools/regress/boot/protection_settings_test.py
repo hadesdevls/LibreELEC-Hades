@@ -447,7 +447,7 @@ MUTANTS = [
     ('W1', "([self.EFIVARS] if secure else [])", "[]"),
     ('W2', "run.returncode == 0 or run.returncode == 4 and not secure", "run.returncode in (0, 4)"),
     ('W3', "run.returncode == 0 or run.returncode == 4 and not secure", "run.stdout"),
-    ('W4', "        return bool(self.seal_kept(self.SEAL_UNSEALED))\n", "        return os.path.exists(self.SEAL_UNSEALED)\n"),
+    ('W4', "        return bool(self.seal_kept(self.SEAL_UNSEALED)) or ", "        return os.path.exists(self.SEAL_UNSEALED) or "),
     ('W5', "os.path.lexists(path) or os.path.lexists(f'{path}.2')", "os.path.lexists(path)"),
     ('W6', "                    if f.read().startswith('DMA'):\n", "                    if f.read():\n"),
     ('W7', "get(self.system_file(), 34606)", "get(self.system_file(), 34605)"),
