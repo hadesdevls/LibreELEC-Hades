@@ -1,0 +1,504 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:56:44 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Play on from the picture seen in fast
+ forward
+
+Going from fast forward to play, Kodi went on at the next key frame,
+where a decoder can begin: what lay between it and the picture on screen
+was not played, half the distance between two key frames on average. A
+pause after fast forward already goes on from the picture itself: it
+seeks to the key frame before it and decodes the pictures in between
+without showing them.
+
+Play does so too where the wait for it is short, 0.2 s at most. On an
+RTX 4080 SUPER the first picture after a step to a key frame came to the
+screen between 97 and 311 ms after the file was sought, for eight of
+every ten of 21 steps: a wait within that spread is not told from what a
+step takes anyway. The wait is that of the pictures to decode:
+
+- the key frames around the picture come from the index of the file,
+  Matroska or MP4, without reading or seeking. In 1800 places of six
+  files it named the key frame that the seek then went to, but for the
+  first look into a Matroska file whose index was not read yet, which
+  found it further back;
+- the pace of the decoder is the most pictures that it has given in a
+  second of this video, which in fast forward is as many times the
+  film's as the speed says, or what the decoder can;
+- the key frame before has to be in the cache or on a disk of the
+  machine. Where the next one is not there either, the source is asked
+  for one of the two in any case, and the bytes in between count at the
+  rate that it has given.
+
+Where the wait is longer or not known, play goes on at the next key
+frame, as before: discs, transport streams, interlaced video, files
+whose times jump. As after any exact seek, a few pictures can be missing,
+those decoded before the one on screen and shown after it.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   1 +
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  53 ++++++++
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |   4 +
+ .../DVDInputStreams/DVDInputStream.h          |   7 +
+ .../DVDInputStreams/DVDInputStreamFile.cpp    |  12 ++
+ .../DVDInputStreams/DVDInputStreamFile.h      |   1 +
+ xbmc/cores/VideoPlayer/IVideoPlayer.h         |   2 +
+ xbmc/cores/VideoPlayer/PlayFromPicture.h      | 127 ++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  38 +++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |   2 +
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |   2 +
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h     |   4 +
+ xbmc/filesystem/FileCache.cpp                 |   3 +
+ xbmc/filesystem/IFileTypes.h                  |   3 +
+ 14 files changed, 257 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/PlayFromPicture.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index c2b7ed19d6e0a5b869c6bac32dfc9174305af866..b415c73cb3631f3a4047270c447791c680ab50db 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -72,6 +72,7 @@ set(HEADERS AudioSinkAE.h
+             OverlayFrameMatch.h
+             OverlaySelection.h
+             PTSTracker.h
++            PlayFromPicture.h
+             RepeatedField.h
+             SeekLeftOut.h
+             SourceRate.h
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index c073e15f691bf52f5ccfa40fa0b4a6c7817adc55..0be0485e543734529831143a7cae7b3e17ccef03 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -3576,6 +3576,59 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
+     return false;
+ }
+ 
++bool CDVDDemuxFFmpeg::KeyFramesAround(double time,
++                                      KODI::VIDEOPLAYER::PLAY_FROM_PICTURE::KeyFrames& keys)
++{
++  std::unique_lock lock(m_critSection);
++  if (time < 0 || !m_pFormatContext || !m_pFormatContext->iformat || m_checkTransportStream)
++    return false;
++  const std::string_view format = m_pFormatContext->iformat->name;
++  const bool mp4 = format.starts_with("mov");
++  if (!mp4 && !format.starts_with("matroska"))
++    return false;
++  const int index =
++      m_seekStream >= 0 ? m_seekStream : av_find_default_stream_index(m_pFormatContext);
++  if (index < 0 || index >= static_cast<int>(m_pFormatContext->nb_streams))
++    return false;
++  AVStream* st = m_pFormatContext->streams[index];
++  if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || st->time_base.num <= 0)
++    return false;
++
++  // the time that SeekTime() gives av_seek_frame(), and what that makes of it
++  int64_t target = static_cast<int64_t>(time) * (AV_TIME_BASE / 1000);
++  if (m_pFormatContext->start_time != static_cast<int64_t>(AV_NOPTS_VALUE))
++    target += m_pFormatContext->start_time;
++  target =
++      av_rescale(target, st->time_base.den, AV_TIME_BASE * static_cast<int64_t>(st->time_base.num));
++  // The index of an MP4 has the times at which its pictures are decoded, and the seek takes from the
++  // target how much later they are shown, which the first one tells. That of a Matroska file has the
++  // times at which they are shown.
++  if (const AVIndexEntry* first = avformat_index_get_entry(st, 0);
++      mp4 && first && st->start_time != static_cast<int64_t>(AV_NOPTS_VALUE))
++    target -= std::max<int64_t>(0, st->start_time - first->timestamp);
++
++  const AVIndexEntry* before =
++      avformat_index_get_entry_from_timestamp(st, target, AVSEEK_FLAG_BACKWARD);
++  if (!before || before->timestamp > target)
++    return false;
++  keys = {};
++  keys.before = static_cast<double>(target - before->timestamp) * av_q2d(st->time_base);
++  double rate = m_pFormatContext->bit_rate / 8.0;
++  if (const AVIndexEntry* after = avformat_index_get_entry_from_timestamp(st, target, 0);
++      after && after->timestamp >= target)
++  {
++    keys.after = static_cast<double>(after->timestamp - target) * av_q2d(st->time_base);
++    keys.afterPos = after->pos;
++    if (after->pos > before->pos && after->timestamp > before->timestamp)
++      rate = static_cast<double>(after->pos - before->pos) / (keys.before + keys.after);
++  }
++  // The sound that goes with the picture is stored a little before it, and is read too: up to 1.5 s in
++  // an MP4, and the second layer or view of a Matroska file up to 0.2 s.
++  keys.beforePos = std::max<int64_t>(
++      0, before->pos - static_cast<int64_t>(std::max(0.0, rate) * (mp4 ? 2.0 : 0.25)));
++  return true;
++}
++
+ // Hades: the parts of a file whose times start again share their times: a seek in time lands in any of them
+ // (measured with FFmpeg: in a transport stream of two parts with the same times, a time of the first part was
+ // found in the second). The player knows where the part it wants lies (KODI::VIDEOPLAYER::TIMELINE_MAP): this
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 086563cce5d94f63b0d3caf9328cb746cac679cb..eab764bbd9113bff007c5f516df2751c42cbfc92 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -17,6 +17,7 @@
+ #include "cores/VideoPlayer/TimelineScan.h"
+ #endif
+ #include "cores/VideoPlayer/MultiviewChoice.h"
++#include "cores/VideoPlayer/PlayFromPicture.h"
+ #include "threads/CriticalSection.h"
+ #include "threads/SystemClock.h"
+ 
+@@ -124,6 +125,9 @@ public:
+   //! Hades: a seek in time within the bytes [first, end) of the file (end -1: to its end), for a file whose
+   //! times start again (KODI::VIDEOPLAYER::TIMELINE_MAP); the time is the demuxer's, as SeekTime()
+   bool SeekTimeWithin(double time, int64_t first, int64_t end, double* startpts);
++  //! Hades: the key frames around a time (as SeekTime()'s), from the index of a Matroska or MP4 file;
++  //! nothing is read or sought. False where it is not known
++  bool KeyFramesAround(double time, KODI::VIDEOPLAYER::PLAY_FROM_PICTURE::KeyFrames& keys);
+   //! Hades: the position in the file of the last packet read, or -1
+   int64_t LastPacketPosition() const { return m_lastPacketPos; }
+   //! Hades: the jumps of the times of the file found when it was opened, in its order (ScanTimeline()),
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+index 04d0e86bcd0d8a6886b1f964a0562fd8e1e403ed..4166196b803189e212fe056b7dafc81c160bc308 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+@@ -11,6 +11,7 @@
+ #include "FileItem.h"
+ #include "URL.h"
+ #include "cores/MenuType.h"
++#include "cores/VideoPlayer/PlayFromPicture.h"
+ #include "filesystem/IFileTypes.h"
+ #include "utils/BitstreamStats.h"
+ #include "utils/Geometry.h"
+@@ -200,6 +201,12 @@ public:
+    */
+   virtual bool GetCacheStatus(XFILE::SCacheStatus *status) { return false; }
+ 
++  //! Hades: whether a place of the file is read from memory, asked by the thread that reads
++  virtual KODI::VIDEOPLAYER::PLAY_FROM_PICTURE::Cached InCache(int64_t position)
++  {
++    return KODI::VIDEOPLAYER::PLAY_FROM_PICTURE::Cached::UNKNOWN;
++  }
++
+   /*!
+    * \brief Hades: around its reads of packets, a player gives the input a function to call while a
+    *        read waits for a source that stopped sending before the end of a file of known length
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
+index 654792baae545d7796348f015250c3b27db017e2..4651571daed1f654dff13806c24d9f9fd191a5f1 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
+@@ -186,6 +186,18 @@ bool CDVDInputStreamFile::GetCacheStatus(XFILE::SCacheStatus *status)
+     return false;
+ }
+ 
++KODI::VIDEOPLAYER::PLAY_FROM_PICTURE::Cached CDVDInputStreamFile::InCache(int64_t position)
++{
++  using enum KODI::VIDEOPLAYER::PLAY_FROM_PICTURE::Cached;
++  if (!m_pFile)
++    return UNKNOWN;
++  const int cached = m_pFile->IoControl(IOControl::CACHED_POSITION, &position);
++  if (cached >= 0)
++    return cached ? YES : NO;
++  // no cache: a file of a disk of this machine, or a source that is read as it is asked for
++  return URIUtils::IsHD(m_item.GetDynPath()) ? YES : UNKNOWN;
++}
++
+ BitstreamStats CDVDInputStreamFile::GetBitstreamStats() const
+ {
+   if (!m_pFile)
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
+index fac894a342a902c3dab94badcaec97bdc00039c9..14f9682808f3f11a8d1759b9a99d7adbfffe10eb 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
+@@ -27,6 +27,7 @@ public:
+   int GetBlockSize() override;
+   void SetReadRate(uint32_t rate) override;
+   bool GetCacheStatus(XFILE::SCacheStatus *status) override;
++  KODI::VIDEOPLAYER::PLAY_FROM_PICTURE::Cached InCache(int64_t position) override;
+   //! Hades: ends the wait of a read that is tried again (CPosixFile::SetReadRetry())
+   void Abort() override;
+   //! Hades: a player's reads wait for a source that stalls (IOControl::READ_WAIT)
+diff --git a/xbmc/cores/VideoPlayer/IVideoPlayer.h b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+index 641b606af34d6d4d4807862e9bf63d5d42cd83fa..214877a871c474b7ceb188e53445efb712f4b11f 100644
+--- a/xbmc/cores/VideoPlayer/IVideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+@@ -95,6 +95,8 @@ public:
+   virtual double GetCurrentPts() = 0;
+   virtual double GetOutputDelay() = 0;
+   virtual std::string GetPlayerInfo() = 0;
++  //! Hades: the pictures a second that the decoder has given (PLAY_FROM_PICTURE::CPace; 0: not known)
++  virtual double GetDecodePace() const { return 0.0; }
+   virtual int GetVideoBitrate() = 0;
+   virtual void SetSpeed(int iSpeed) = 0;
+   virtual bool IsEOS() { return false; }
+diff --git a/xbmc/cores/VideoPlayer/PlayFromPicture.h b/xbmc/cores/VideoPlayer/PlayFromPicture.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..06dca509de1ceaf534c30d73632e55cf7c247cfd
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/PlayFromPicture.h
+@@ -0,0 +1,127 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <limits>
++
++/*!
++ * \brief Hades: from fast forward to play, whether the playback goes on from the picture on screen
++ *
++ * A decoder can only begin at a key frame. From fast forward, Kodi went on at the next one: nothing
++ * to wait for, but up to the whole distance between two key frames of the film was skipped, half of
++ * it on average (half a second in most discs, five seconds in a file with one every ten). To go on
++ * from the picture that was on screen, the file is read from the key frame before it, and the
++ * pictures in between are decoded and not shown, which takes their number over the pace of the
++ * decoder.
++ *
++ * It is done where that wait is short: MAX_WAIT_S. On an RTX 4080 SUPER, the first picture after a
++ * step to a key frame came to the screen 240 ms after the file was sought (the median of 21 steps),
++ * and between 97 and 311 ms for eight of every ten: a wait within that spread is not told from what
++ * a step takes already. Where the wait would be longer, or any part of it is not known, the playback
++ * goes on at the next key frame, as before.
++ *
++ * Pure: a host test runs it (own/pausedseek.py).
++ */
++namespace KODI::VIDEOPLAYER::PLAY_FROM_PICTURE
++{
++constexpr double MAX_WAIT_S = 0.2;
++
++//! The key frames around the picture, from the index of the file (CDVDDemuxFFmpeg::KeyFramesAround())
++struct KeyFrames
++{
++  double before = -1.0; //!< seconds from the key frame before the picture to the picture
++  double after = -1.0; //!< ... and from the picture to the key frame after it (< 0: none known)
++  int64_t beforePos = -1; //!< where the file is read from for the one before
++  int64_t afterPos = -1; //!< ... and for the one after (-1: none known)
++};
++
++//! Whether a place of the file is read from memory (CDVDInputStream::InCache())
++enum class Cached
++{
++  UNKNOWN, //!< not known how the file is read
++  NO, //!< the source has to be asked for it again
++  YES, //!< in the cache, or the file is on a disk of this machine
++};
++
++struct Case
++{
++  KeyFrames keys;
++  double fps = 0.0; //!< pictures a second of the video
++  double pace = 0.0; //!< pictures a second that the decoder has given (CPace)
++  Cached before = Cached::UNKNOWN; //!< the key frame before the picture
++  Cached after = Cached::UNKNOWN; //!< the one after it
++  double sourceRate = 0.0; //!< bytes a second that the source has given (0: not known)
++};
++
++//! How much longer it takes to go on from the picture than from the next key frame, in seconds
++//! (infinity: not known)
++inline double Wait(const Case& c)
++{
++  constexpr double UNKNOWN = std::numeric_limits<double>::infinity();
++  if (!(c.keys.before >= 0.0) || !(c.fps > 0.0) || !(c.pace > 0.0))
++    return UNKNOWN;
++  const double decode = c.keys.before * c.fps / c.pace;
++  if (c.before == Cached::YES)
++    return decode;
++  // A source is asked again: a second or more over the internet. That is only no loss where the next
++  // key frame would have to be asked for too, and the bytes in between are waited for.
++  if (c.before != Cached::NO || c.after != Cached::NO || !(c.sourceRate > 0.0) ||
++      !(c.keys.after >= 0.0) || c.keys.before + c.keys.after <= 0.0 ||
++      c.keys.afterPos <= c.keys.beforePos)
++    return UNKNOWN;
++  const double bytes = static_cast<double>(c.keys.afterPos - c.keys.beforePos) * c.keys.before /
++                       (c.keys.before + c.keys.after);
++  return decode + bytes / c.sourceRate;
++}
++
++/*!
++ * \brief The pace of the decoder: the most pictures a second that it has given for a second
++ *
++ * What it has shown that it does on this machine with this video, never a guess: in fast forward it
++ * decodes as many times faster as the speed says, or as fast as it can, and the reading of the file
++ * counts in it. The video player's thread counts the pictures; the player's reads the pace.
++ */
++class CPace
++{
++public:
++  using Clock = std::chrono::steady_clock;
++
++  void Reset()
++  {
++    m_since = {};
++    m_best = 0.0;
++  }
++  void Picture(Clock::time_point now)
++  {
++    if (m_since == Clock::time_point{})
++    {
++      m_since = now;
++      m_pictures = 0;
++      return;
++    }
++    ++m_pictures;
++    const double window = std::chrono::duration<double>(now - m_since).count();
++    if (window < 1.0)
++      return;
++    m_best = std::max(m_best.load(), m_pictures / window);
++    m_since = now;
++    m_pictures = 0;
++  }
++  double Best() const { return m_best; }
++
++private:
++  Clock::time_point m_since{};
++  int m_pictures = 0;
++  std::atomic<double> m_best{0.0};
++};
++} // namespace KODI::VIDEOPLAYER::PLAY_FROM_PICTURE
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index b1f2ffa385efddd015ce53a818304855a687c84d..fa03ec227d167782658898015727703fb84c0f3e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -4166,6 +4166,39 @@ int64_t CVideoPlayer::LastPacketPosition() const
+   return ffmpeg ? ffmpeg->LastPacketPosition() : -1;
+ }
+ 
++// Hades: from fast forward to play: the playback goes on from the picture on screen where the wait for it
++// is short, and at the next key frame where it is not, or where it is not known (PlayFromPicture.h)
++bool CVideoPlayer::GoesOnFromPicture()
++{
++  namespace PFP = KODI::VIDEOPLAYER::PLAY_FROM_PICTURE;
++  auto* ffmpeg = dynamic_cast<CDVDDemuxFFmpeg*>(m_pDemuxer.get());
++  const double pts = m_VideoPlayerVideo->GetCurrentPts();
++  const CDVDStreamInfo& video = m_CurrentVideo.hint;
++  // (a video of fields can give two pictures for each one decoded: its pace is not known)
++  if (!ffmpeg || !m_pInputStream || m_pInputStream->GetIPosTime() || m_timeline.HasJumps() ||
++      pts == DVD_NOPTS_VALUE || video.fpsrate <= 0 || video.fpsscale <= 0 ||
++      m_processInfo->GetVideoInterlaced())
++    return false;
++
++  PFP::Case c;
++  if (!ffmpeg->KeyFramesAround(DVD_TIME_TO_MSEC(pts), c.keys))
++    return false;
++  c.fps = static_cast<double>(video.fpsrate) / video.fpsscale;
++  c.pace = m_VideoPlayerVideo->GetDecodePace();
++  c.before = m_pInputStream->InCache(c.keys.beforePos);
++  if (c.keys.afterPos >= 0)
++    c.after = m_pInputStream->InCache(c.keys.afterPos);
++  c.sourceRate = m_cacheReadRate;
++  const double wait = PFP::Wait(c);
++  const bool from = wait <= PFP::MAX_WAIT_S;
++  CLog::Log(LOGINFO,
++            "CVideoPlayer - from fast forward, the playback goes on {}: {:.2f} s after its key "
++            "frame, {:.0f} ms more to wait for it at {:.0f} pictures/s ({:.0f} at most)",
++            from ? "from the picture on screen" : "at the next key frame", c.keys.before,
++            wait * 1000.0, c.pace, PFP::MAX_WAIT_S * 1000.0);
++  return from;
++}
++
+ // Hades: after a seek in time of a file with jumps: where the demuxer landed is checked against the bytes
+ // of the part that holds the target, and sought again within them where it is another part with the same
+ // times (a file whose times start again); the start goes on the player's time and the packets read from
+@@ -5696,8 +5729,9 @@ void CVideoPlayer::HandleMessages()
+         CDVDMsgPlayerSeek::CMode mode;
+         mode.time = iTime;
+         // Hades: a pause holds the picture on screen: read from the keyframe before it. Forward,
+-        // the seek lands on the next one, seconds after the picture that was paused at
+-        mode.backward = m_playSpeed < 0 || speed == DVD_PLAYSPEED_PAUSE;
++        // the seek lands on the next one, seconds after the picture that was paused at. Play goes on
++        // from the picture on screen too, where the wait for it is short (GoesOnFromPicture())
++        mode.backward = m_playSpeed < 0 || speed == DVD_PLAYSPEED_PAUSE || GoesOnFromPicture();
+         mode.accurate = true;
+         mode.trickplay = true;
+         mode.sync = true;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 8fdfaaee70b28b675d6f61bb8a44a41d8d59b370..b2c26d22538470c6a1c8045c98c49c43775b63b5 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -650,6 +650,8 @@ protected:
+   int64_t LastPacketPosition() const;
+   double SeekIntoPart(double targetPlayer, double demuxMs, double start, double partOffset);
+   bool SeekPartBytes(double targetPlayer, double demuxMs, double* start);
++  //! Hades: from fast forward to play, whether to go on from the picture on screen (PlayFromPicture.h)
++  bool GoesOnFromPicture();
+   bool CheckSceneSkip(const CCurrentStream& current);
+   std::chrono::milliseconds GetEdlTime(const CCurrentStream& current) const;
+   std::chrono::milliseconds GetSourceStreamLength() const;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index c8893dfc9438d5ed5f17959cd72ed5e584b9143c..ccb5e4c1bf25a6fcd660c2397384287c0fd1692c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -217,6 +217,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
+ 
+   m_ptsTracker.ResetVFRDetection();
+   ResetFrameRateCalc();
++  m_decodePace.Reset(); // (Hades: that of another video, or of another decoder)
+   m_softTelecine = hint.softTelecine;
+   // (Hades: a film put back together from its fields, FieldCadence.h: the decoder marks the
+   // pictures it put back together, DVP_FLAG_FILM)
+@@ -925,6 +926,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+   if (decoderState == CDVDVideoCodec::VC_PICTURE)
+   {
+     bool hasTimestamp = true;
++    m_decodePace.Picture(std::chrono::steady_clock::now()); // (Hades)
+ 
+     // Hades: a stream whose demuxer gave no frame rate takes the one it declares as soon as the
+     // timestamps of its pictures confirm it (each with its own timestamp, not one made up below)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index 3192b4d3fcbff8ad4780b2a3393a9f1121b18809..e7ed1c0888c1e192a0fe0560dbb11be23f9a6370 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -20,6 +20,7 @@
+ #include "IVideoPlayer.h"
+ #include "LiveBitrateGap.h"
+ #include "PTSTracker.h"
++#include "PlayFromPicture.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+ #include "threads/Thread.h"
+ #include "utils/BitstreamStats.h"
+@@ -77,6 +78,7 @@ public:
+   double GetCurrentPts() override;
+   double GetOutputDelay() override; /* returns the expected delay, from that a packet is put in queue */
+   std::string GetPlayerInfo() override;
++  double GetDecodePace() const override { return m_decodePace.Best(); }
+   int GetVideoBitrate() override;
+   void SetSpeed(int iSpeed) override;
+ 
+@@ -160,6 +162,8 @@ protected:
+   BitstreamStats m_videoStats;
+   //! Hades: when the window of the bitrate "now" starts again (LiveBitrateGap.h)
+   KODI::VIDEOPLAYER::CLiveBitrateGap m_liveBitrateGap;
++  //! Hades: for the way from fast forward to play (PlayFromPicture.h)
++  KODI::VIDEOPLAYER::PLAY_FROM_PICTURE::CPace m_decodePace;
+ 
+   CDVDMessageQueue m_messageQueue;
+   CDVDMessageQueue& m_messageParent;
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index 61dcd0f2befba1ae3939ab0ebd35f4e7df92deca..95537e0d4a117cc9666319b918c5ea8a6928f85e 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -1270,6 +1270,9 @@ int CFileCache::IoControl(IOControl request, void* param)
+   if (request == IOControl::SOURCE_FAILED)
+     return m_sourceFailed ? 1 : 0;
+ 
++  if (request == IOControl::CACHED_POSITION)
++    return m_pCache && m_pCache->IsCachedPosition(*static_cast<const int64_t*>(param)) ? 1 : 0;
++
+   return -1;
+ }
+ 
+diff --git a/xbmc/filesystem/IFileTypes.h b/xbmc/filesystem/IFileTypes.h
+index 5f1314481fefa675963c010c552480434a606344..d71a567007ab48ef026e7ee5c29e59dab892c2ee 100644
+--- a/xbmc/filesystem/IFileTypes.h
++++ b/xbmc/filesystem/IFileTypes.h
+@@ -96,6 +96,9 @@ enum class IOControl
+   SOURCE_FAILED = 128, /**< returns 1 when the source of the file was given up on before the end of
+                             the file (a read that found nothing more failed: it was no end of the
+                             file), 0 otherwise (CFileCache) */
++  CACHED_POSITION = 256, /**< const int64_t*: returns 1 when the cache holds that place of the file
++                              and 0 when a seek there asks the source (CFileCache, asked by the
++                              thread that reads) */
+ };
+ 
+ enum class CURLOptionType
