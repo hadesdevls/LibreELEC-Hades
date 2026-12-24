@@ -85,13 +85,14 @@ stage_inputs() {
 }
 
 # --------------------------------------------------------------------------------------------------- serializer
-# bser <tree root> <output binary>: serializer_test.c with dvbridge_core.c and dvbridge_placebo.c of that tree
+# bser <tree root> <output binary>: serializer_test.c with dvbridge_core.c, _placebo.c, _shape.c and _film_black.c of that tree
 bser() {
   local S=$1/tools/dvbridge O=$2.obj CF
   rg_fresh "$O"
   CF="-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -I$LP/include -I$FF/include -I$GLINC -I$VK -I$S"
   # shellcheck disable=SC2086
   gcc $CF -c "$S/dvbridge_core.c" -o "$O/core.o" && gcc $CF -c "$S/dvbridge_placebo.c" -o "$O/placebo.o" &&
+    gcc $CF -c "$S/dvbridge_shape.c" -o "$O/shape.o" && gcc $CF -c "$S/dvbridge_film_black.c" -o "$O/film_black.o" &&
     gcc $CF -c "$T/serializer_test.c" -o "$O/test.o" &&
     gcc -o "$2" "$O"/*.o "$LP/lib/libplacebo.a" -L"$FF/lib" -lavutil -lm -lpthread -ldl -lstdc++ || { echo "BUILD FAILED"; rg_rm "$O"; return 1; }
   rg_rm "$O"
@@ -889,13 +890,14 @@ stage_mapping() {
 # demuxer, decoder and RPU parser and the serializer (synth81_test.c, 24 pictures): every picture sent, with a level 1
 # block of the inferred values made before its level 5 block, byte for byte the payload of the same picture with that
 # block explicit; and no level 1 for the mapping to a display to read. The mutants of mut_meta.py that name synth81.
-# bsyn <tree root> <output binary>: synth81_test.c with dvbridge_core.c and dvbridge_placebo.c of that tree
+# bsyn <tree root> <output binary>: synth81_test.c with dvbridge_core.c, _placebo.c, _shape.c and _film_black.c of that tree
 bsyn() {
   local S=$1/tools/dvbridge O=$2.obj CF
   rg_fresh "$O"
   CF="-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -I$LP/include -I$FF/include -I$GLINC -I$VK -I$S"
   # shellcheck disable=SC2086
   gcc $CF -c "$S/dvbridge_core.c" -o "$O/core.o" && gcc $CF -c "$S/dvbridge_placebo.c" -o "$O/placebo.o" &&
+    gcc $CF -c "$S/dvbridge_shape.c" -o "$O/shape.o" && gcc $CF -c "$S/dvbridge_film_black.c" -o "$O/film_black.o" &&
     gcc $CF -c "$T/synth81_test.c" -o "$O/test.o" &&
     gcc -o "$2" "$O"/*.o "$LP/lib/libplacebo.a" -L"$FF/lib" -lavformat -lavcodec -lavutil -lm -latomic -lpthread -ldl \
       -lstdc++ || { echo "BUILD FAILED"; rg_rm "$O"; return 1; }
