@@ -57,7 +57,7 @@ Settings that are not in the list are for fixing a problem, for projectors, or f
 | --- | --- |
 | A video that should be Dolby Vision plays as HDR10 | Press O (or the red key of a remote over HDMI-CEC). The first page says why in one sentence. The usual reasons are a TV input in game mode, a converter or receiver that does not carry Dolby Vision, or a video that is not Dolby Vision. |
 | A black or broken picture after turning on *Dolby Vision for the menus* | Wait 15 seconds without pressing anything: the setting goes back to Off by itself. |
-| The TV stays black after a change of its settings, and a phone may come in ([Hades in your browser](features.md#hades-in-your-browser)) | On a phone with the permission *Administer*: *The PC > Go back to a picture that any screen can show*. |
+| The TV shows nothing, and a phone was let in before ([Hades in your browser](features.md#hades-in-your-browser)) | On the phone: *Now > The TV shows nothing*. The safe picture needs the permission *Picture and sound* or *Administer*. |
 | Wrong colors after turning on *Dolby Vision for older TVs (HDMI 1.4b)* | Turn it off. Hades cannot tell whether the TV accepts that signaling. |
 | A black or broken picture on a 3D film | Turn off *Switch the display to 3D (HDMI)*, in the Display settings. |
 | On Intel or AMD graphics, an HDR video at 3840x2160 and 50 or 60 Hz shows a broken picture, or the TV changing mode twice as it starts bothers you | Turn off *HDR in 4:2:2 at 12 bits over HDMI 2.0*, in the Display settings. |

@@ -778,6 +778,10 @@ Placing a subtitle by the disparity nearest to the viewer in the area it covers,
 
 **What the page tries** is put over the settings of the picture and the sound while the film plays, as a picture profile is, and nothing is saved until you say so. A setting that can leave the screen black asks, and goes back after 15 seconds without an answer.
 
+**When the TV shows nothing.** The port belongs to the setting and not to the player, so the page still answers when the player ends, does not start or stands still, which is noticed in less than a minute. The program that gives the page then hands the phones to a small one, `hades-rescue`, made of the same code that checks the phones in the player: the same keys, the same permissions, and a list of what it may do that is much shorter. It tells what happens, gives the log and a report, both through the filter of the diagnostics, starts the player or the PC again, with the safe picture or once with everything as it comes, and nothing else: it changes no setting, no file, no add-on and no phone. systemd starts it with the first phone that asks, as a user with no permission of its own that sees neither the storage nor the network, and it ends when nobody uses it or when the player is back. What needs more permission than that is done by a script that takes nothing but the words of a fixed list.
+
+**The safe picture** is 1080p at 60 Hz in SDR with 8 bits, without Dolby Vision, HDR, 3D or a variable rate. It changes the settings of the picture that take part in the signal and writes down first what each one was. That stays until you say, on the phone or on the TV, whether to keep it or to go back to yours; to go back asks whether it looks right, as any other change of the signal.
+
 **The small picture, the meters and the curve** are made from the picture that the graphics card draws, a few times a second at most, and rest while a frame of the film would be late. A video that goes from the decoder straight to the display has none.
 
 ## Other parts

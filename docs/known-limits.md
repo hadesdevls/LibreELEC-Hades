@@ -48,6 +48,7 @@ This is an independent implementation written from public specifications. It has
 - **It cannot turn the PC on:** no browser can. An app that sends Wake-on-LAN messages can, or the remote of the PC.
 - **The small live picture** is in SDR and only shows where the graphics draw the film. It rests when a frame of the film would be late.
 - **A private window** forgets the permission when you close it.
+- **When the TV shows nothing,** the phone has to have been let in before, and the PC has to be in the network. The PC knows what it sends and what the display said of itself, not whether you see it: that is why the page asks you. *Start once with everything as on the first day* lasts until the player ends, and then your settings and add-ons are back.
 
 ## 3D and discs
 
