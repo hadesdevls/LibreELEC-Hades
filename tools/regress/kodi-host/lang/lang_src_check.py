@@ -75,7 +75,7 @@ def faults(text, en, labels=None):
             out.append('entry %d has no numeric id' % n)
             continue
         i = int(ctxt[1:])
-        if labels is not None and (65800 <= i <= 65808 or 65820 <= i <= 65837):
+        if labels is not None and (65800 <= i <= 65808 or 65820 <= i <= 65849):
             labels[i] = msgstr
         if i in seen:
             out.append('id %d twice' % i)
@@ -138,6 +138,36 @@ def picture_labels(labels):
     return all(words) and len(set(words)) == len(words)
 
 
+def equalizer_labels(labels):
+    words = [(labels.get(i) or '').strip() for i in range(65838, 65850)]
+    if not all(words) or len(set(words)) != len(words):
+        return False
+    if 'PCM' not in words[0] or 'PCM' not in words[7] or '64' not in words[8]:
+        return False
+    return all((s.count('{0}') == (i == 9) and
+                not any(c in s.replace('{0}', '') for c in '{}')) for i, s in enumerate(words))
+
+
+def equalizer_menu(k, core):
+    menu = ET.parse(os.path.join(k, 'system/settings/settings.xml'))
+    entries = menu.findall('.//setting[@id="audiooutput.hadesequalizer"]')
+    check(len(entries) == 1 and entries[0].get('label') == '65838' and
+          entries[0].get('help') == '65839' and entries[0].get('type') == 'action' and
+          entries[0].findtext('level') == '2' and entries[0].find('default') is None and
+          entries[0].find('control[@type="button"][@format="action"]') is not None,
+          'PCM equalizer must be an explicit action')
+    check(equalizer_labels(core), 'missing PCM equalizer labels in English')
+    for key in range(65838, 65850):
+        missing = dict(core)
+        missing.pop(key, None)
+        check(not equalizer_labels(missing), 'missing equalizer label accepted: #%d' % key)
+        same = dict(core)
+        same[key] = core.get(key + 1 if key < 65849 else 65838)
+        check(not equalizer_labels(same), 'duplicate equalizer label accepted: #%d' % key)
+    for broken in ('line', 'line {1}', 'line {0} {0}', 'line {0}}'):
+        check(not equalizer_labels({**core, 65847: broken}), 'invalid line placeholder accepted')
+
+
 def rate_options(k, core):
     root = ET.parse(os.path.join(k, 'system/settings/settings.xml'))
     settings = root.findall('.//setting[@id="audiooutput.samplerate"]')
@@ -188,6 +218,7 @@ def main():
     core = english(os.path.join(k, 'addons/resource.language.en_gb/resources/strings.po'))
     self_test(core)
     rate_options(k, core)
+    equalizer_menu(k, core)
     check(picture_labels(core), 'missing or ambiguous English picture profile conditions')
     for key in range(65830, 65838):
         missing = dict(core)
@@ -248,6 +279,7 @@ def main():
                 check(bool((labels.get(65802) or '').strip()), rel + ': missing PGS observation label')
                 check(bitmap_labels(labels), rel + ': missing or ambiguous bitmap options')
                 check(picture_labels(labels), rel + ': missing or ambiguous picture profile conditions')
+                check(equalizer_labels(labels), rel + ': missing PCM equalizer labels or line number')
                 check(divided_labels(labels), rel + ': incorrect downsampling translation')
                 resolution = labels.get(65803) or ''
                 check(resolution.count("3840×2160") == 1 and "Dolby Vision" in resolution,

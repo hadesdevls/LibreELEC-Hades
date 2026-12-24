@@ -8,6 +8,7 @@
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h"
 #include "cores/AudioEngine/Interfaces/AEResample.h"
 #include "cores/AudioEngine/Utils/AEPeqProfile.h"
+#include "settings/HadesPcmEditor.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1163,6 +1164,168 @@ TEST(AudioMix, PausePreservesTheSelectedSignal)
             << "frame " << frame;
       }
     }
+}
+
+namespace
+{
+using AE::PEQ::EDITOR::Action;
+
+struct LocalPicker
+{
+  CPcmControl& control;
+  Action choice{Action::IMPORT};
+  std::vector<Action> actions;
+  std::string contents{"Channel: L\nPreamp: -6 dB\nFilter 1: ON PK Fc 500 Hz Gain -3 dB Q 1"};
+  std::function<void()> interrupt;
+  bool cancelRead{false};
+  bool apply{true};
+  bool current{true};
+  bool inspect{false};
+  int changed{0};
+  int reports{0};
+  int previews{0};
+  int loads{0};
+  CPcmControl::Ticket last;
+
+  explicit LocalPicker(CPcmControl& owner) : control(owner) {}
+  bool SameOwner() const { return true; }
+  CPcmControl* Current(const AE::PEQ::Output& output) const
+  {
+    return current && control.IsCurrent(output) ? &control : nullptr;
+  }
+  std::optional<Action> Choose(const std::vector<Action>& items, const AE::PEQ::Output&, bool enabled)
+  {
+    actions = items;
+    EXPECT_EQ(enabled, std::find(items.begin(), items.end(), Action::INSPECT) != items.end());
+    return choice;
+  }
+  std::string Pick() const { return "/local.txt"; }
+  void Changed() { ++changed; }
+  void Report(const AE::PEQ::Import::Result&) { ++reports; }
+  std::optional<AE::PEQ::Import::Result> Load(CPcmControl::Ticket ticket, const std::string&)
+  {
+    last = ticket;
+    ++loads;
+    if (cancelRead)
+      return {};
+    return ReadChoice(ticket, contents);
+  }
+  bool Review(const AE::PEQ::Output& output, const AE::PEQ::Preview& view, bool offer)
+  {
+    ++previews;
+    inspect = !offer;
+    EXPECT_EQ(output.sampleRate, view.profile.sampleRate);
+    EXPECT_EQ(output.layout.size(), view.profile.channels.size());
+    for (size_t i = 0; i < std::min(output.layout.size(), view.profile.channels.size()); ++i)
+      EXPECT_EQ(output.layout[i], view.profile.channels[i].speaker);
+    if (interrupt)
+      interrupt();
+    return apply;
+  }
+};
+} // namespace
+
+TEST(AudioMix, EqualizerRequiresCurrentPreview)
+{
+  Opening sink;
+  CPcmControl control(sink);
+  auto format = Stereo(AE_FMT_FLOAT);
+  sink.Set(1, format);
+  control.Publish(format, format, AE_QUALITY_MID, 10);
+  const auto output = control.Bind(0);
+  ASSERT_TRUE(output);
+  LocalPicker ui(control);
+  const auto edit = [&] { AE::PEQ::EDITOR::Edit(ui, *output); };
+  ui.choice = Action::UNDO;
+  edit();
+  EXPECT_EQ(std::vector<Action>{Action::IMPORT}, ui.actions);
+  EXPECT_EQ(0, ui.changed);
+  EXPECT_EQ(0, ui.loads);
+
+  ui.choice = Action::IMPORT;
+  ui.cancelRead = true;
+  edit();
+  ASSERT_TRUE(ui.last);
+  EXPECT_FALSE(control.Cancel(ui.last));
+  EXPECT_FALSE(control.Pending());
+  EXPECT_EQ(0, ui.previews);
+  ui.cancelRead = false;
+  ui.apply = false;
+  edit();
+  EXPECT_EQ(1, ui.previews);
+  EXPECT_FALSE(control.Selected(0));
+  EXPECT_FALSE(control.Pending());
+  EXPECT_FALSE(control.Cancel(ui.last));
+  ui.apply = true;
+  edit();
+  ASSERT_EQ(2, ui.previews);
+  const auto first = control.Selected(0);
+  ASSERT_TRUE(first);
+  EXPECT_DOUBLE_EQ(-6, first->profile.channels.at(0).preDb);
+  EXPECT_EQ(1u, first->profile.channels.at(0).effects.size());
+  EXPECT_EQ(0u, first->profile.channels.at(1).effects.size());
+
+  ui.choice = Action::INSPECT;
+  edit();
+  EXPECT_TRUE(ui.inspect);
+  EXPECT_EQ(first, control.Selected(0));
+  EXPECT_EQ(3, ui.loads);
+  ui.choice = Action::IMPORT;
+  ui.contents = "Channel: R\nPreamp: -9 dB";
+  edit();
+  auto second = control.Selected(0);
+  ASSERT_TRUE(second);
+  EXPECT_NE(first, second);
+  EXPECT_DOUBLE_EQ(-9, second->profile.channels.at(1).preDb);
+  ui.contents = "Channel: R\nPreamp: -9 dB\nBogus";
+  edit();
+  EXPECT_EQ(1, ui.reports);
+  EXPECT_EQ(second, control.Selected(0));
+  EXPECT_FALSE(control.Cancel(ui.last));
+  ui.choice = Action::UNDO;
+  edit();
+  EXPECT_EQ(first, control.Selected(0));
+  ui.choice = Action::DISABLE;
+  edit();
+  EXPECT_FALSE(control.Selected(0));
+  ui.choice = Action::UNDO;
+  edit();
+  EXPECT_EQ((std::vector<Action>{Action::IMPORT, Action::UNDO}), ui.actions);
+  EXPECT_EQ(first, control.Selected(0));
+  EXPECT_EQ(0, ui.changed);
+}
+
+TEST(AudioMix, EqualizerRejectsLateResults)
+{
+  for (int change = 0; change < 3; ++change)
+  {
+    SCOPED_TRACE(change);
+    Opening sink;
+    CPcmControl control(sink);
+    auto format = Stereo(AE_FMT_FLOAT);
+    sink.Set(101, format);
+    control.Publish(format, format, AE_QUALITY_MID, 10);
+    const auto output = control.Bind(0);
+    ASSERT_TRUE(output);
+    LocalPicker ui(control);
+    ui.interrupt = [&] {
+      if (!change)
+        ui.current = false; // A different profile directory even with the same account.
+      else if (change == 1)
+        control.LeaveProfile();
+      else
+        sink.Set(102, format);
+    };
+    AE::PEQ::EDITOR::Edit(ui, *output);
+    EXPECT_EQ(1, ui.previews);
+    EXPECT_EQ(1, ui.changed);
+    EXPECT_EQ(0, ui.reports);
+    EXPECT_FALSE(control.Selected(0));
+    EXPECT_FALSE(control.Cancel(ui.last));
+    ASSERT_TRUE(control.Bind(0));
+    EXPECT_FALSE(control.Selected(0));
+    EXPECT_FALSE(control.CanUndo(0));
+  }
 }
 
 TEST(AudioMix, ImportBelongsToOneAccountAndOpening)

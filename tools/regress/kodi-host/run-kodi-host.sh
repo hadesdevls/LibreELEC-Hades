@@ -1881,6 +1881,9 @@ mix_cases() {
     audio-mix-keep-revoked)
       failed='PausePreservesTheSelectedSignal SwitchingProfilesRevokesQueuedSound' ;;
     audio-mix-same-login) failed=LoginCannotReuseAnUnfinishedImport ;;
+    audio-mix-review-skipped) failed=EqualizerRequiresCurrentPreview ;;
+    audio-mix-review-stale) failed=EqualizerRejectsLateResults ;;
+    audio-mix-review-retained) failed='EqualizerRequiresCurrentPreview EqualizerRejectsLateResults' ;;
     audio-mix-resume-tail|audio-mix-resume-partial|audio-mix-resume-queue)
       failed=PausePreservesTheSelectedSignal ;;
     audio-mix-pair-retry)
@@ -1913,7 +1916,7 @@ mix_cases() {
       else exit 1
     }
     END {
-      if (count!=20) exit 1
+      if (count!=22) exit 1
       n=split(bad, names, " ")
       for (i=1; i<=n; ++i) {
         if (!(names[i] in tests) || expected[names[i]]++) exit 1
