@@ -319,7 +319,7 @@ def controls(tree, expected, actual, files, package, options, header):
 
 def main(tree, build, system):
     recipe = regular(path(tree, PACKAGE + 'package.mk')).decode()
-    version, = re.findall(r'^PKG_VERSION="([0-9]+(?:\.[0-9]+)+)"$', recipe, re.M)
+    version, = re.findall(r'^PKG_VERSION="([0-9]+(?:\.[0-9]+)*)"$', recipe, re.M)
     meson = path(build, f'build/systemd-{version}/.x86_64-libreelec-linux-gnu')
     root = path(build, f'install_pkg/systemd-{version}')
     for folder in (meson, root):
