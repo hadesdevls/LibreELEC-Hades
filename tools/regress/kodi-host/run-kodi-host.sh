@@ -1140,7 +1140,10 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       dv_black_hold) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/dv_black_hold_test.cpp -o $D/t ;;
       # (Hades 1.2.3: the pictures left out before the first one of a video is shown, StartSkips.h; with the source of
       # RenderManager.cpp read where it takes it)
-      start_skips) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/start_skips_test.cpp -o $D/t ;;
+      start_skips)
+        sed -n '/^    auto iter = m_queued.begin();$/,/^    const int lateframes =/{ /^    const int lateframes =/!p; }' \
+          "$X/cores/VideoPlayer/VideoRenderers/RenderManager.cpp" >"$D/late_selection.inc" &&
+        $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I "$D" -I $X $S/ux/start_skips_test.cpp -o $D/t ;;
       # (2.0, issue #49: a repeat of a held key clicks only when it changed what one sees, input/HeldActionSound.h;
       # and in the source, where CInputManager takes it)
       held_sound) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/held_sound_test.cpp -o $D/t ;;

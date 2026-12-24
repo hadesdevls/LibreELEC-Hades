@@ -12,12 +12,14 @@
 // or the pictures came late), ten a video. Prints a line per failed check and PASSED or FAILED (n) last.
 #include "cores/VideoPlayer/VideoRenderers/StartSkips.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <deque>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 using KODI::RENDERQUEUE::CSkipsTold;
 using KODI::RENDERQUEUE::CStartSkips;
@@ -34,35 +36,53 @@ static void expect(bool ok, const std::string& what)
 
 namespace
 {
-// the choice of PrepareNextRender(): the latest of the queued pictures that are due is shown; each one left out goes
-// through m_presentsourcePast, the first of them uncounted (as Kodi has it), the others counted as skipped unless no
-// picture was shown yet
+// Run the late-picture selection loop from RenderManager.cpp. The previous presentation's
+// second buffer has already been retired here. The test only simulates the surrounding queues.
 struct Renderer
 {
   CStartSkips start;
-  int skipped = 0; // m_QueueSkip
-  bool past = false; // m_presentsourcePast >= 0
+  int skipped = 0;
+  int past = -1;
+  int discarded = 0;
   std::string said;
-  std::deque<double> queued; // pts in ms
+  std::deque<double> queued;
+  double period = 1000.0 / 23.976;
+  bool onlyCurrent = false;
 
   void Prepare(double renderPts)
   {
     if (queued.empty() || renderPts < queued.front())
       return;
-    size_t idx = 0;
-    while (idx + 1 < queued.size() && renderPts >= queued[idx + 1] + 0.98 * 41.708)
-      ++idx;
-    for (size_t i = 0; i < idx; ++i)
+    struct Frame
     {
-      if (past && !start.Skipped())
-        ++skipped;
-      past = true;
-      queued.pop_front();
+      double pts;
+    };
+    std::vector<Frame> m_Queue;
+    std::deque<int> m_queued;
+    for (double pts : queued)
+    {
+      m_queued.push_back(static_cast<int>(m_Queue.size()));
+      m_Queue.push_back({pts});
     }
-    const std::string line = start.Shown((renderPts - queued.front()) * 1000.0);
+    std::deque<int> m_discard;
+    int m_presentsourcePast = -1;
+    CStartSkips& m_startSkips = start;
+    std::atomic<int> m_QueueSkip{skipped};
+    const int m_lateframes = 0;
+    const double frametime = period;
+    [[maybe_unused]] const bool m_ignoresPastPicture = onlyCurrent;
+
+#include "late_selection.inc"
+
+    expect(skippedBefore == skipped, "skip count before selection");
+    expect(!m_queued.empty() && m_queued.front() == idx, "the selected picture stays queued");
+    past = m_presentsourcePast;
+    discarded = static_cast<int>(m_discard.size());
+    skipped = m_QueueSkip;
+    const std::string line = m_startSkips.Shown((renderPts - m_Queue[idx].pts) * 1000.0);
     if (!line.empty())
       said = line;
-    queued.pop_front();
+    queued.erase(queued.begin(), queued.begin() + idx + 1);
   }
 };
 
@@ -142,7 +162,7 @@ int main()
     r.Prepare(5.0);
     // set up again (CRenderManager::Configure() with a picture shown): the queue starts again, the clock runs on
     r.start.Start(true);
-    r.past = false;
+    r.past = -1;
     r.queued.clear();
     for (int i = 20; i < 32; ++i)
       r.queued.push_back(i * period);
@@ -194,9 +214,75 @@ int main()
     many.Start();
     expect(!many.Chosen(at(1000.0), 1, 0.0, period, 1).empty(), "the next video: told again");
   }
+  // Each queue entry is a whole picture, even when it carries two eyes.
+  for (double fps : {24000.0 / 1001.0, 24.0, 48000.0 / 1001.0, 48.0, 60.0})
+  {
+    for (bool onlyCurrent : {false, true})
+    {
+      for (int late = 0; late <= 6; ++late)
+      {
+        Renderer r;
+        r.onlyCurrent = onlyCurrent;
+        r.period = 1000.0 / fps;
+        const int counted = onlyCurrent ? late : std::max(0, late - 1);
+        const auto choose = [&]
+        {
+          r.queued.clear();
+          for (int i = 0; i <= late + 1; ++i)
+            r.queued.push_back(i * r.period);
+          r.Prepare((late + 0.99) * r.period);
+          expect(r.past == late - 1, "retain the same previous buffer on both renderers");
+          expect(r.discarded == std::max(0, late - 1), "unchanged discard queue");
+          expect(r.queued.size() == 1 && r.queued.front() == (late + 1) * r.period,
+                 "leave the same next picture for both renderers");
+        };
+        r.start.Start();
+        choose();
+        expect(r.start.Count() == counted && r.skipped == 0, "startup accounted separately");
+        choose();
+        expect(r.skipped == counted, "one omission per late picture the renderer does not use");
+        choose();
+        expect(r.skipped == 2 * counted, "do not count the old reference again");
+        r.start.Start(true);
+        choose();
+        expect(r.start.Count() == counted && r.skipped == 2 * counted,
+               "keep the playback count across a display change");
+        r.Prepare(-r.period);
+        expect(r.skipped == 2 * counted, "waiting for the next picture skips nothing");
+      }
+
+      Renderer r;
+      r.period = 1000.0 / fps;
+      r.onlyCurrent = onlyCurrent;
+      r.start.Start();
+      r.start.Shown(0.0);
+      r.queued = {0.0, r.period, 2 * r.period};
+      r.Prepare(1.979 * r.period);
+      expect(r.past == -1 && r.skipped == 0 && r.queued.size() == 2,
+             "just inside the grace interval the first picture is still due");
+    }
+  }
   // where RenderManager.cpp takes it
   {
     const std::string rm = Read(std::string(KODI_TREE) + "/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp");
+    const std::string path = std::string(KODI_TREE) + "/xbmc/cores/VideoPlayer/VideoRenderers/";
+    expect(Read(path + "RenderInfo.h").find("ignoresPastPicture = false;") != std::string::npos,
+           "keep counting unchanged unless the renderer opts in");
+    expect(rm.find("m_ignoresPastPicture = info.ignoresPastPicture;") != std::string::npos,
+           "read the renderer's choice again on configuration");
+    for (const char* file : {"LinuxRendererGLES.cpp", "HwDecRender/RendererDRMPRIME.cpp",
+                             "HwDecRender/RendererDRMPRIMEGLES.cpp"})
+    {
+      const std::string source = Read(path + file);
+      expect(source.find("info.ignoresPastPicture = true;") != std::string::npos &&
+                 source.find("index2") != std::string::npos &&
+                 source.find("index2") == source.rfind("index2"),
+             std::string(file) + " consumes only the selected picture");
+    }
+    const std::string gl = Read(path + "LinuxRendererGL.cpp");
+    expect(gl.find("m_iYUVRenderBuffer = index2;") != std::string::npos &&
+               gl.find("ignoresPastPicture = true;") == std::string::npos,
+           "GL can draw the previous buffer");
     expect(rm.find("  m_QueueSkip   = 0;\n  m_startSkips.Start();\n") != std::string::npos,
            "RenderManager.cpp: a video starts the count again where the skips are reset (PreInit())");
     expect(rm.find("        if (!m_startSkips.Skipped())\n          m_QueueSkip++;\n") != std::string::npos,
