@@ -252,6 +252,14 @@ int scene_read(struct studio *s, const char *text, const char *display, struct s
 		} else if (!strcmp(f[0], "cardline") && card && card->lines < S_LINES) {
 			field_text(s, out, f + 1, n - 1, card->line[card->lines], S_TEXT);
 			card->lines += card->line[card->lines][0] != 0;
+		} else if (!strcmp(f[0], "more") && n > 1 && out->cards < S_CARDS) {
+			out->card[out->cards++].more = f[1][0];
+			card = NULL;
+		} else if (!strcmp(f[0], "bar") && card && n > 2 && card->bars < S_BARS) {
+			card->bar[card->bars].kind = f[1][0];
+			card->bar[card->bars].share = fmaxf(0, (float)atof(f[2]));
+			field_text(s, out, f + 3, n - 3, card->bar[card->bars].text, sizeof(card->bar[0].text));
+			card->bars++;
 		} else if (!strcmp(f[0], "code") && card) {
 			card->code = s->code > 0;
 		} else if (!strcmp(f[0], "keys") && card && n > 1) {
@@ -334,6 +342,62 @@ static float side(const struct desk *d, float x, float w, float within, float at
 #define PAD 34.0f
 #define ICON 52.0f
 #define KEY 54.0f
+#define BAR 22.0f
+#define LEGEND 24.0f
+#define MORE 30.0f
+
+/* the parts of a disk, side by side, and what each is under them; how high that is */
+static float bar_draw(struct desk *d, const struct scene_card *k, float x, float y, float w, uint32_t soft, bool draw)
+{
+	float all = 0, room = w, at = 0, wide = 0, px = LEGEND, h = BAR;
+	struct block b[S_BARS];
+	int i;
+
+	for (i = 0; i < k->bars; i++)
+		all += k->bar[i].share;
+	/* (none is so narrow that it is not seen; they stand 5 apart) */
+	room -= 5.0f * (k->bars - 1) + 12.0f * k->bars;
+	for (i = 0; draw && i < k->bars; i++) {
+		char kind = k->bar[i].kind;
+		float wi = 12 + (all > 0 ? room * k->bar[i].share / all : 0);
+
+		paint_plate(d->c, side(d, at, wi, w, x) * d->k, y * d->k, wi * d->k, BAR * d->k, 6 * d->k,
+			    kind == 'o' ? C_WARM : kind == 'k' ? 0x8b8e97 : 0x24262d, 1, kind == 'f' ? fmaxf(1, 1.6f * d->k) : 0, 0x4a4d57);
+		at += wi + 5;
+	}
+	for (;;) {
+		wide = 0;
+		for (i = 0; i < k->bars; i++) {
+			memset(&b[i], 0, sizeof(b[i]));
+			if (k->bar[i].text[0] && !type_set(d->s->type, d->sc->lang, k->bar[i].text, px * d->k, REGULAR, 1.2f, 0, 0, &b[i]))
+				wide += b[i].width / d->k + 24 + (wide > 0 ? 30 : 0);
+		}
+		if (wide <= w || px < LEGEND * 0.6f)
+			break;
+		px *= fmaxf(0.8f, w / wide * 0.99f);
+		for (i = 0; i < k->bars; i++)
+			block_free(&b[i]);
+	}
+	if (wide > w)
+		d->s->lost = true;
+	if (wide > 0)
+		h += 14 + LEGEND * 1.2f;
+	at = 0;
+	for (i = 0; i < k->bars; i++) {
+		char kind = k->bar[i].kind;
+		float bw = b[i].width / d->k;
+
+		if (draw && bw > 0) {
+			paint_plate(d->c, side(d, at, 14, w, x) * d->k, (y + BAR + 14 + LEGEND * 0.6f - 7) * d->k, 14 * d->k, 14 * d->k, 5 * d->k,
+				    kind == 'o' ? C_WARM : kind == 'k' ? 0x8b8e97 : 0x24262d, 1, kind == 'f' ? fmaxf(1, 1.6f * d->k) : 0, 0x4a4d57);
+			type_draw(d->c, d->s->type, &b[i], side(d, at + 24, bw, w, x) * d->k,
+				  (y + BAR + 14 + LEGEND * 0.6f) * d->k - b[i].height / 2, b[i].width, AT_CENTER, soft, 1);
+		}
+		at += bw > 0 ? bw + 24 + 30 : 0;
+		block_free(&b[i]);
+	}
+	return h;
+}
 
 static float card_draw(struct desk *d, const struct scene_card *k, float x, float y, float w, bool draw)
 {
@@ -342,6 +406,11 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 	float tx = side(d, PAD + lead, tw, w, x), all;
 	int i, per = (int)((tw + 12) / (KEY + 12));
 
+	if (k->more) {
+		if (draw)
+			paint_icon(d->c, k->more == 'u' ? "up" : "down", (x + (w - MORE) / 2) * d->k, y * d->k, MORE * d->k, C_SOFT, 1);
+		return MORE;
+	}
 	th[0] = words(d, k->title, 34, MEDIUM, 1.22f, 0, 0, tw, 3, AT_START, 0, false);
 	h = th[0];
 	for (i = 0; i < k->lines; i++) {
@@ -350,6 +419,8 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 	}
 	if (k->nkeys)
 		h += 18 + ceilf((float)k->nkeys / per) * (KEY + 12) - 12;
+	if (k->bars)
+		h += 16 + bar_draw(d, k, 0, 0, tw, 0, false);
 	all = fmaxf(h, k->code ? code : ICON) + 2 * (k->code ? 26 : PAD - 6);
 	if (!draw)
 		return all;
@@ -369,6 +440,8 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 		words(d, k->line[i], 26, REGULAR, 1.30f, tx, y, tw, 8, AT_START, soft, true);
 		y += th[i + 1];
 	}
+	if (k->bars)
+		bar_draw(d, k, tx, y + 16, tw, soft, true);
 	/* (the keys are pressed from left to right in every language) */
 	y += 18;
 	for (i = 0; i < k->nkeys; i++) {

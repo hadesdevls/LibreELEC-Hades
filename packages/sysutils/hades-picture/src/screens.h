@@ -22,6 +22,9 @@
  *   step <done|now|next> <text>   the steps of the whole, side by side
  *   card <icon> <plain|on>        a card, which the lines cardtitle and cardline after it fill; "on" is the white one
  *   cardtitle <text>    cardline <text>
+ *   bar <kept|free|ours> <n> [<text>]   a part of a bar under the lines of the card, as wide as its share of all of
+ *                                 them, and what it is, under the bar
+ *   more <up|down>                in the place of a card: there are more of them above, or below
  *   code                          the card shows the code of the help (help.qr) in the place of its icon
  *   keys <U|D|L|R|ok ...>         the card shows these keys; typed <n> [<m>]: how many keys were pressed already, and
  *                                 how many of them, from the first, are these (all of them, when it is not said)
@@ -57,9 +60,10 @@ bool studio_has(struct studio *s, const char *lang);
 enum layout { L_RING, L_SIDE, L_CARD, L_PLAIN };
 enum how { H_NONE, H_SPIN, H_PERCENT, H_FILE, H_COUNT };
 
-#define S_LINES 6
+#define S_LINES 8
 #define S_STEPS 6
-#define S_CARDS 5
+#define S_CARDS 9
+#define S_BARS 8
 #define S_KEYS 14
 #define S_TEXT 700
 
@@ -71,6 +75,9 @@ struct scene_card {
 	int lines;
 	char keys[S_KEYS]; /* U D L R, k for ok */
 	int nkeys, typed, right; /* the keys pressed, and how many of them, from the first, are the ones shown */
+	struct { char kind; float share; char text[120]; } bar[S_BARS]; /* kind: k f o (kept, free, ours) */
+	int bars;
+	char more; /* u d: no card, but the sign that there are more above, or below */
 };
 
 struct scene {

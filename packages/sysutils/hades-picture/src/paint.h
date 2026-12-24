@@ -42,7 +42,7 @@ void paint_arc(struct canvas *c, float cx, float cy, float radius, float thick, 
 void paint_light(struct canvas *c, float cx, float cy, float radius, float at, float size);
 
 /* A small picture of one line, size pixels wide and high: "tv", "off", "again", "report", "drive", "enter", "lock",
- * "info", "check", "up", "down", "left", "right", "button". false: there is none of that name. */
+ * "info", "check", "add", "remove", "up", "down", "left", "right", "button". false: there is none of that name. */
 bool paint_icon(struct canvas *c, const char *name, float x, float y, float size, uint32_t rgb, float a);
 
 /* A code of squares (QR), n by n, true where it is dark, on a white plate of size pixels with its quiet zone. */
