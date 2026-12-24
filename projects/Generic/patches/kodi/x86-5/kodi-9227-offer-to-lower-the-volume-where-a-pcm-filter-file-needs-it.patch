@@ -1,0 +1,938 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:23:07 +0000
+Subject: [PATCH] [AE] Offer to lower the volume where a PCM filter file needs
+ it
+
+A file was refused if some signal, however unlikely, could make its
+filters pass full scale. Three cuts for a room asked for a preamp of
+-6 dB, and a headphone file with the usual -6.5 dB asked for -11.4.
+
+Compare the preamp with the highest point of the curve, as the programs
+that write these files do. If it covers it, accept the file. If it does
+not, say how many dB are missing and ask whether to apply the filters
+with all speakers lowered by that amount. The gain never changes without
+the question. The value holds for every rate at which an output opens.
+
+A sample that still passes full scale is limited by the output, as it is
+without the equalizer. The filters stay on.
+
+A file that leaves the sound as it is was reported as a change of the
+audio output. Say that it does not change the sound.
+---
+ .../resources/strings.po                      |  10 +-
+ xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp  | 233 +++++++----------
+ xbmc/cores/AudioEngine/Utils/AEPeqDesign.h    |  45 ++--
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp  |  33 ++-
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.h    |  13 +-
+ .../Utils/test/TestAEPeqDesign.cpp            | 246 ++++++++----------
+ .../Utils/test/TestAEPeqImport.cpp            |  10 +-
+ xbmc/settings/HadesEqualizer.cpp              |  21 +-
+ xbmc/settings/HadesPcmEditor.h                |   4 +-
+ 9 files changed, 274 insertions(+), 341 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 5b2161cb79667b43bb08eda6bbf753b18170cfdb..b0a13d8773d576f441bfbbc819bfc280fdc6deec 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30872,6 +30872,12 @@ msgctxt "#65808"
+ msgid "DSD64 + PCM"
+ msgstr ""
+ 
++#. Hades: PCM equalizer
++#: xbmc/settings/HadesEqualizer.cpp
++msgctxt "#65817"
++msgid "These filters do not change the sound."
++msgstr ""
++
+ #. Hades: bitmap subtitle placement
+ #: system/settings/settings.xml
+ msgctxt "#65820"
+@@ -31040,10 +31046,10 @@ msgctxt "#65847"
+ msgid "Check the filter settings on line {0}."
+ msgstr ""
+ 
+-#. Hades: PCM equalizer
++#. Hades: PCM equalizer (the number is in dB, like 3.5)
+ #: xbmc/settings/HadesEqualizer.cpp
+ msgctxt "#65848"
+-msgid "Lower the preamp gain to avoid clipping."
++msgid "The volume will be lowered by {0} dB to avoid distortion."
+ msgstr ""
+ 
+ #. Hades: PCM equalizer
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp
+index 9dbe756f31afaea2e2d5c8b216fc5541ea35deab..476ce3cf92c7448c81d8de2914fd97b3dd5ea2b3 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "AEPeqDesign.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <complex>
+ #include <numbers>
+ 
+@@ -15,9 +17,6 @@ namespace AE::PEQ
+ {
+ namespace
+ {
+-using Reason = DesignError::Reason;
+-using Complex = std::complex<long double>;
+-
+ // From the Audio EQ Cookbook by Robert Bristow-Johnson. A shelf has half its
+ // gain, in dB, at the frequency of the filter.
+ Biquad Section(const Band& band, unsigned int rate)
+@@ -50,170 +49,122 @@ bool Stable(const Biquad& b)
+          std::abs(b.a2) < 1. && 1.L + b.a1 + b.a2 > 0 && 1.L - b.a1 + b.a2 > 0;
+ }
+ 
+-struct State
++double Level(const Path& path, double angle)
+ {
+-  long double x{}, y{};
+-
+-  long double Next(const Biquad& b, long double input)
+-  {
+-    const long double output = b.b0 * input + x;
+-    x = b.b1 * input + y - b.a1 * output;
+-    y = b.b2 * input - b.a2 * output;
+-    return output;
+-  }
+-};
+-
+-// With zero input the remaining response is (x + y/z) / ((1 - p/z)(1 - q/z)).
+-// Bound its absolute sum by the product of the two geometric series. When the
+-// poles are distinct the partial fractions can give a much tighter estimate.
+-struct Decay
+-{
+-  Complex p, q;
+-  long double left, right, gap, impulse;
+-  State state;
+-
+-  long double Tail(const State& s) const
+-  {
+-    const long double product = (std::abs(s.x) + std::abs(s.y)) / (left * right);
+-    if (gap < 1.e-7L)
+-      return product;
+-    const long double separate =
+-        (std::abs(s.x * p + s.y) / left + std::abs(s.x * q + s.y) / right) / gap;
+-    return std::min(product, separate);
+-  }
+-
+-  bool Init(const Biquad& b)
+-  {
+-    const long double half = -static_cast<long double>(b.a1) / 2;
+-    const auto offset = std::sqrt(Complex{half * half - b.a2, 0});
+-    p = half + offset;
+-    q = half - offset;
+-    left = 1 - std::abs(p);
+-    right = 1 - std::abs(q);
+-    gap = std::abs(p - q);
+-    if (!(left > 0 && right > 0))
+-      return false;
+-    State unit;
+-    const long double first = unit.Next(b, 1);
+-    impulse = std::abs(first) + Tail(unit);
+-    return std::isfinite(impulse);
+-  }
+-};
+-
+-using Estimate = std::variant<Reason, double>;
++  const std::complex<double> z(std::cos(angle), -std::sin(angle));
++  double level = path.gain;
++  for (const auto& b : path.sections)
++    level *= std::abs((b.b0 + z * (b.b1 + z * b.b2)) / (1. + z * (b.a1 + z * b.a2)));
++  return level;
++}
+ 
+-Estimate Check(const Path& path, std::stop_token stop, size_t& budget)
++// The highest point of the curve. Between two filters it is broad. Next to one
++// it can be as narrow as that filter, so look closer there.
++double Loudest(const Path& path, const Channel& channel, unsigned int rate)
+ {
+-  // A sinusoidal sweep alone cannot bound a transient. Sum the absolute
+-  // impulse of the cascade, then propagate each stage's remaining state
+-  // through its successors. Reserve a margin for arithmetic and rounding.
+-  constexpr long double ceiling = 0.99999L;
+-  if (path.Neutral())
+-    return 1.;
+-  if (path.sections.empty())
++  const double top = rate / 2.;
++  std::vector<double> points{0, top};
++  for (double f = 1; f < top; f *= std::exp2(1. / 48))
++    points.push_back(f);
++  for (const Band& band : channel.effects)
+   {
+-    if (path.gain > ceiling)
+-      return Reason::INSUFFICIENT_HEADROOM;
+-    return path.gain;
++    if (!band.on)
++      continue;
++    points.push_back(band.frequency);
++    const double width = 1 / (band.q * std::pow(10., std::abs(band.db) / 40));
++    for (double step = width / 8; step < 0.02; step *= std::numbers::sqrt2)
++      for (const double f : {band.frequency * (1 - step), band.frequency * (1 + step)})
++        if (f > 0 && f < top)
++          points.push_back(f);
+   }
+-
+-  const size_t count = path.sections.size();
+-  std::vector<Decay> stages(count);
+-  for (size_t i = 0; i < count; ++i)
+-    if (!stages[i].Init(path.sections[i]))
+-      return Reason::UNSTABLE;
+-
+-  long double sum = 0;
+-  constexpr size_t batch = 128;
+-  for (size_t n = 0; n < (1u << 20); n += batch)
++  std::sort(points.begin(), points.end());
++
++  const double scale = 2 * std::numbers::pi / rate;
++  std::vector<double> levels;
++  levels.reserve(points.size());
++  for (const double f : points)
++    levels.push_back(Level(path, f * scale));
++  double best = *std::max_element(levels.begin(), levels.end());
++  const double close = best / 2;
++  for (size_t i = 1; i + 1 < points.size(); ++i)
+   {
+-    if (stop.stop_requested())
+-      return Reason::CANCELLED;
+-    if (budget < count * batch)
+-      return Reason::INDETERMINATE;
+-    budget -= count * batch;
+-    for (size_t j = 0; j < batch; ++j)
++    if (levels[i] < close || levels[i] < levels[i - 1] || levels[i] < levels[i + 1])
++      continue;
++    double low = points[i - 1];
++    double high = points[i + 1];
++    for (int n = 0; n < 60; ++n)
+     {
+-      long double value = n == 0 && j == 0 ? path.gain : 0.L;
+-      for (size_t i = 0; i < count; ++i)
+-        value = stages[i].state.Next(path.sections[i], value);
+-      sum += std::abs(value);
++      const double a = low + (high - low) / 3;
++      const double b = high - (high - low) / 3;
++      const double x = Level(path, a * scale);
++      const double y = Level(path, b * scale);
++      best = std::max({best, x, y});
++      (x < y ? low : high) = x < y ? a : b;
+     }
+-    if (!std::isfinite(sum))
+-      return Reason::INDETERMINATE;
+-    if (sum > ceiling)
+-      return Reason::INSUFFICIENT_HEADROOM;
+-
+-    long double tail = 0;
+-    for (const auto& stage : stages)
+-      tail = tail * stage.impulse + stage.Tail(stage.state);
+-    if (std::isfinite(tail) && sum + tail <= ceiling)
+-      return static_cast<double>(sum + tail);
+   }
+-  return Reason::INDETERMINATE;
++  return best;
+ }
+ } // namespace
+ 
+-DesignResult Prepare(std::string_view text,
+-                     std::span<const AEChannel> layout,
+-                     unsigned int sampleRate,
+-                     std::stop_token stop)
++std::variant<Failure, std::vector<Path>> Prepare(const Profile& profile,
++                                                 double loweredDb,
++                                                 std::span<const AEChannel> speakers,
++                                                 unsigned int sampleRate)
+ {
+-  if (stop.stop_requested())
+-    return DesignError{Reason::CANCELLED, AE_CH_NULL, 0};
+-  const auto read = Read(text);
+-  if (auto* error = std::get_if<Failure>(&read))
+-    return *error;
+-
+-  Preview result;
+-  for (const auto speaker : layout)
++  std::vector<Path> paths;
++  paths.reserve(speakers.size());
++  for (const auto speaker : speakers)
+   {
+-    result.profile.channels.push_back(std::get<Profile>(read).For(speaker));
+-    result.profile.channels.back().speaker = speaker;
+-  }
+-  result.paths.reserve(layout.size());
+-  size_t budget = 1u << 25; // Total section evaluations across all speakers.
+-  for (const auto& channel : result.profile.channels)
+-  {
+-    if (stop.stop_requested())
+-      return DesignError{Reason::CANCELLED, AE_CH_NULL, 0};
+-    Path path;
+-    path.gain = std::pow(10., channel.preDb / 20.);
+-    if (!(path.gain > 0) || !std::isfinite(path.gain))
+-      return DesignError{Reason::INDETERMINATE, channel.speaker, channel.preampLine};
+-    size_t first = channel.preampLine;
++    const auto& channel = profile.For(speaker);
++    Path path{std::pow(10., (channel.preDb - loweredDb) / 20.), {}};
+     for (const Band& band : channel.effects)
+     {
+       if (!band.on || band.db == 0)
+         continue;
+-      if (band.frequency >= sampleRate * 0.5)
++      if (band.frequency >= sampleRate / 2.)
+         return Failure{Code::FREQUENCY, band.line};
+       const auto section = Section(band, sampleRate);
+       if (!Stable(section))
+-        return DesignError{Reason::UNSTABLE, channel.speaker, band.line};
+-      if (!first)
+-        first = band.line;
++        return Failure{Code::FREQUENCY, band.line};
+       path.sections.push_back(section);
+     }
++    paths.push_back(std::move(path));
++  }
++  return paths;
++}
+ 
+-    // A shared setting often covers every speaker. Reuse only the estimate,
+-    // never the filter history of another channel.
+-    const auto same = std::find_if(result.paths.begin(), result.paths.end(), [&](const auto& old) {
+-      return old.gain == path.gain && old.sections == path.sections;
+-    });
+-    if (same != result.paths.end())
+-      path.peakBound = same->peakBound;
+-    else
++bool ChangesSound(const Profile& profile)
++{
++  return std::any_of(profile.channels.begin(), profile.channels.end(),
++                     [](const Channel& channel)
++                     {
++                       return channel.preDb != 0 ||
++                              std::any_of(channel.effects.begin(), channel.effects.end(),
++                                          [](const Band& band) { return band.on && band.db != 0; });
++                     });
++}
++
++double MissingDb(const Profile& profile)
++{
++  double loudest = 0;
++  for (size_t i = 0; i < profile.channels.size(); ++i)
++  {
++    const auto& channel = profile.channels[i];
++    const auto same = [&](const Channel& other)
++    { return other.preDb == channel.preDb && other.effects == channel.effects; };
++    if (std::any_of(profile.channels.begin(), profile.channels.begin() + i, same))
++      continue;
++    // Close to half the rate a filter has another curve at each rate.
++    for (const unsigned int rate :
++         {32000, 44100, 48000, 64000, 88200, 96000, 176400, 192000, 352800, 384000})
+     {
+-      const auto checked = Check(path, stop, budget);
+-      if (const auto* error = std::get_if<Reason>(&checked))
+-        return DesignError{*error, channel.speaker, first};
+-      path.peakBound = std::get<double>(checked);
++      const auto made = Prepare(profile, 0, std::span(&channel.speaker, 1), rate);
++      if (const auto* paths = std::get_if<std::vector<Path>>(&made))
++        loudest = std::max(loudest, Loudest(paths->front(), channel, rate));
+     }
+-    result.paths.emplace_back(std::move(path));
+   }
+-  if (stop.stop_requested())
+-    return DesignError{Reason::CANCELLED, AE_CH_NULL, 0};
+-  return result;
++  // Many programs round the preamp that they write to one decimal.
++  const double missing = 20 * std::log10(std::max(loudest, 1.));
++  return missing <= 0.05 ? 0 : std::ceil(missing * 10 - 1.e-5) / 10;
+ }
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqDesign.h b/xbmc/cores/AudioEngine/Utils/AEPeqDesign.h
+index f41366c2a6f969f5aadf0c3cbbdcf12dfaf37da6..a639bd802acb6120d57af430f07024ebe2afe669 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqDesign.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqDesign.h
+@@ -11,7 +11,6 @@
+ #include "AEPeqText.h"
+ 
+ #include <span>
+-#include <stop_token>
+ 
+ namespace AE::PEQ
+ {
+@@ -25,36 +24,22 @@ struct Path
+ {
+   double gain{1};
+   std::vector<Biquad> sections;
+-  double peakBound{1}; // Sample peak estimate for an input bounded by unity.
+   bool Neutral() const { return gain == 1 && sections.empty(); }
+ };
+ 
+-struct Preview
+-{
+-  Profile profile; // Only the speakers of the output, in their order.
+-  std::vector<Path> paths;
+-};
+-
+-struct DesignError
+-{
+-  enum class Reason
+-  {
+-    CANCELLED,
+-    UNSTABLE,
+-    INSUFFICIENT_HEADROOM,
+-    INDETERMINATE
+-  };
+-  Reason reason;
+-  AEChannel speaker;
+-  size_t line;
+-};
+-
+-using DesignResult = std::variant<Failure, DesignError, Preview>;
+-
+-// Prepare all speakers away from the audio thread. This never changes an active profile.
+-// A caller must also confirm that the same user, device and layout are still current.
+-[[nodiscard]] DesignResult Prepare(std::string_view text,
+-                                   std::span<const AEChannel> layout,
+-                                   unsigned int sampleRate,
+-                                   std::stop_token stop = {});
++// The filters of each speaker of an output, in its order. The volume of all of
++// them is lowered by the same amount, which keeps their balance. The failure
++// is the line of a filter that this rate cannot carry.
++[[nodiscard]] std::variant<Failure, std::vector<Path>> Prepare(const Profile& profile,
++                                                               double loweredDb,
++                                                               std::span<const AEChannel> speakers,
++                                                               unsigned int sampleRate);
++
++// Whether any speaker sounds different.
++[[nodiscard]] bool ChangesSound(const Profile& profile);
++
++// How far the volume has to go down, in steps of 0.1 dB, so that the preamp
++// covers the highest point of the curve of every speaker. It holds for all the
++// rates at which an output can open. Not for the audio thread.
++[[nodiscard]] double MissingDb(const Profile& profile);
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+index 17ce79c20c70027c1f5eab495d3ccd4a455e0adf..17a4350f5c2721595703ee5d4debaaa05c3e43f5 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+@@ -25,11 +25,6 @@ namespace AE::PEQ
+ {
+ namespace
+ {
+-DesignError Cancelled()
+-{
+-  return {DesignError::Reason::CANCELLED, AE_CH_NULL, 0};
+-}
+-
+ using Text = std::variant<InputError, std::string>;
+ 
+ Text ReadText(std::istream& input, uint64_t length)
+@@ -159,7 +154,7 @@ Import::Candidate::Candidate(std::stop_token token, Preview view)
+ std::optional<Import::Result> Import::Claim() const
+ {
+   if (m_cancel.stop_requested())
+-    return Cancelled();
++    return InputError::CANCELLED;
+   if (m_started.test_and_set(std::memory_order_relaxed))
+     return InputError::ALREADY_READ;
+   return std::nullopt;
+@@ -184,7 +179,7 @@ Import::Result LoadLocal(const Import& request, const std::string& path)
+   struct stat before{};
+   const auto file = PinFile(path, stop, before);
+   if (stop.stop_requested())
+-    return Cancelled();
++    return InputError::CANCELLED;
+   if (!file)
+     return InputError::UNREADABLE;
+   const auto length = static_cast<uint64_t>(before.st_size);
+@@ -200,7 +195,7 @@ Import::Result LoadLocal(const Import& request, const std::string& path)
+   };
+   const auto text = read();
+   if (stop.stop_requested())
+-    return Cancelled();
++    return InputError::CANCELLED;
+   if (const auto* error = std::get_if<InputError>(&text))
+     return *error;
+ 
+@@ -210,7 +205,7 @@ Import::Result LoadLocal(const Import& request, const std::string& path)
+   struct stat after{};
+   const auto selected = PinFile(path, stop, after);
+   if (stop.stop_requested())
+-    return Cancelled();
++    return InputError::CANCELLED;
+   if (!same || !selected || !Unchanged(before, after))
+     return InputError::UNREADABLE;
+   return request.MakePreview(std::get<std::string>(text));
+@@ -219,13 +214,23 @@ Import::Result LoadLocal(const Import& request, const std::string& path)
+ 
+ Import::Result Import::MakePreview(std::string_view text) const
+ {
+-  const auto stop = m_cancel.get_token();
+-  auto result = Prepare(text, m_output.layout, m_output.sampleRate, stop);
+-  if (auto* failure = std::get_if<Failure>(&result))
++  const auto read = Read(text);
++  if (const auto* failure = std::get_if<Failure>(&read))
+     return *failure;
+-  if (auto* failure = std::get_if<DesignError>(&result))
++  const auto& file = std::get<Profile>(read);
++  Preview view{{}, MissingDb(file), {}};
++  auto paths = Prepare(file, view.loweredDb, m_output.layout, m_output.sampleRate);
++  if (const auto* failure = std::get_if<Failure>(&paths))
+     return *failure;
+-  return Candidate(stop, std::get<Preview>(std::move(result)));
++  view.paths = std::get<std::vector<Path>>(std::move(paths));
++  for (const auto speaker : m_output.layout)
++  {
++    view.profile.channels.push_back(file.For(speaker));
++    view.profile.channels.back().speaker = speaker;
++  }
++  if (m_cancel.stop_requested())
++    return InputError::CANCELLED;
++  return Candidate(m_cancel.get_token(), std::move(view));
+ }
+ 
+ void Selection::Bind(std::optional<Output> output)
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+index 16207a64edc81bfb9ebc4cda5601a99e852c6409..7fd0ee319cb75d352ec3a22e35fa34efb58f3841 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+@@ -16,6 +16,7 @@
+ #include <iosfwd>
+ #include <memory>
+ #include <optional>
++#include <stop_token>
+ #include <string>
+ #include <string_view>
+ 
+@@ -38,7 +39,15 @@ enum class InputError
+   SHORT_READ,
+   EXTRA_DATA,
+   UNREADABLE,
+-  ALREADY_READ
++  ALREADY_READ,
++  CANCELLED
++};
++
++struct Preview
++{
++  Profile profile; // Only the speakers of the output, in their order.
++  double loweredDb; // What the volume goes down because the preamp of the file is not enough.
++  std::vector<Path> paths;
+ };
+ 
+ class Selection;
+@@ -61,7 +70,7 @@ public:
+     std::shared_ptr<const Preview> m_view;
+   };
+ 
+-  using Result = std::variant<InputError, Failure, DesignError, Candidate>;
++  using Result = std::variant<InputError, Failure, Candidate>;
+   [[nodiscard]] Result Load(std::istream& input, uint64_t length) const;
+   const Output& Destination() const { return m_output; }
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp
+index 45ab26bc61fd485c96f70397c53b38bd7e9daed4..0f50125feb406c0e4ed8779891cbe86cf4923514 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "cores/AudioEngine/Utils/AEPeqDesign.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <complex>
+ #include <numbers>
+ #include <string>
+@@ -17,7 +19,6 @@
+ namespace
+ {
+ using namespace AE::PEQ;
+-using Reason = DesignError::Reason;
+ constexpr AEChannel LAYOUT[]{AE_CH_FR, AE_CH_FL, AE_CH_LFE};
+ 
+ // Independent evaluation of the transfer function on the unit circle.
+@@ -31,6 +32,25 @@ double Gain(const Path& path, double frequency, unsigned int rate)
+   return 20 * std::log10(std::abs(value));
+ }
+ 
++Profile File(const std::string& text)
++{
++  const auto read = Read(text);
++  const auto* failure = std::get_if<Failure>(&read);
++  if (!failure)
++    return std::get<Profile>(read);
++  ADD_FAILURE() << "line " << failure->line << " of " << text;
++  return {{Channel{AE_CH_NULL}}};
++}
++
++std::vector<Path> Paths(const std::string& text, unsigned int rate = 48000, double loweredDb = 0)
++{
++  const auto made = Prepare(File(text), loweredDb, LAYOUT, rate);
++  if (const auto* paths = std::get_if<std::vector<Path>>(&made))
++    return *paths;
++  ADD_FAILURE() << text;
++  return std::vector<Path>(std::size(LAYOUT));
++}
++
+ TEST(TestAEPeqDesign, ImportsPerSpeakerOffsetsAndRepeatedPeaksInFileOrder)
+ {
+   constexpr auto text = "Preamp: -14 dB\n"
+@@ -40,17 +60,15 @@ TEST(TestAEPeqDesign, ImportsPerSpeakerOffsetsAndRepeatedPeaksInFileOrder)
+                         "Filter 1: ON PEQ Fc 1000 Hz Gain -2 dB Q 3\n"
+                         "Channel: LFE\n"
+                         "Preamp: -1.5 dB";
+-  const auto result = Prepare(text, LAYOUT, 48000);
+-  const auto* preview = std::get_if<Preview>(&result);
+-  ASSERT_NE(nullptr, preview);
+-  ASSERT_EQ(3u, preview->paths.size());
+-  ASSERT_EQ(1u, preview->paths[0].sections.size());
+-  ASSERT_EQ(2u, preview->paths[1].sections.size());
+-  ASSERT_EQ(1u, preview->paths[2].sections.size());
+-  EXPECT_NEAR(-11., Gain(preview->paths[0], 1000., 48000), 1.e-9);
+-  EXPECT_NEAR(-12.25, Gain(preview->paths[1], 1000., 48000), 1.e-9);
+-  EXPECT_NEAR(-12.5, Gain(preview->paths[2], 1000., 48000), 1.e-9);
+-  EXPECT_EQ(preview->paths[0].sections.front(), preview->paths[1].sections.front());
++  const auto paths = Paths(text);
++  ASSERT_EQ(3u, paths.size());
++  ASSERT_EQ(1u, paths[0].sections.size());
++  ASSERT_EQ(2u, paths[1].sections.size());
++  ASSERT_EQ(1u, paths[2].sections.size());
++  EXPECT_NEAR(-11., Gain(paths[0], 1000., 48000), 1.e-9);
++  EXPECT_NEAR(-12.25, Gain(paths[1], 1000., 48000), 1.e-9);
++  EXPECT_NEAR(-12.5, Gain(paths[2], 1000., 48000), 1.e-9);
++  EXPECT_EQ(paths[0].sections.front(), paths[1].sections.front());
+ }
+ 
+ // The values at both ends, at the frequency of the filter and, for this Q, at
+@@ -64,11 +82,8 @@ TEST(TestAEPeqDesign, AShelfHasHalfItsGainAtItsFrequency)
+         return "Preamp: -20 dB\nFilter: ON " + std::string(type) + " Fc 1000 Hz Gain " +
+                std::to_string(gain) + " dB Q 0.5\n";
+       };
+-      const auto low = Prepare(text("LSC"), LAYOUT, rate);
+-      const auto high = Prepare(text("HSC"), LAYOUT, rate);
+-      ASSERT_TRUE(std::holds_alternative<Preview>(low) && std::holds_alternative<Preview>(high));
+-      const auto& bass = std::get<Preview>(low).paths.front();
+-      const auto& treble = std::get<Preview>(high).paths.front();
++      const auto bass = Paths(text("LSC"), rate).front();
++      const auto treble = Paths(text("HSC"), rate).front();
+       EXPECT_NEAR(gain - 20, Gain(bass, 0, rate), 1.e-9);
+       EXPECT_NEAR(gain / 2 - 20, Gain(bass, 1000, rate), 1.e-9);
+       EXPECT_NEAR(-20, Gain(bass, rate / 2., rate), 1.e-9);
+@@ -93,139 +108,98 @@ TEST(TestAEPeqDesign, AShelfHasHalfItsGainAtItsFrequency)
+ // output cannot be made there, and leaving it out would not be the same sound.
+ TEST(TestAEPeqDesign, RefusesAFilterThatThisRateCannotCarry)
+ {
+-  constexpr auto text = "Preamp: -20 dB\nFilter: OFF PK Fc 23000 Hz Gain 3 dB Q 1\n"
+-                        "Channel: R\nFilter: ON PK Fc 22050 Hz Gain 3 dB Q 1";
+-  EXPECT_TRUE(std::holds_alternative<Preview>(Prepare(text, LAYOUT, 48000)));
+-  const auto result = Prepare(text, LAYOUT, 44100);
+-  const auto* error = std::get_if<Failure>(&result);
+-  ASSERT_NE(nullptr, error);
+-  EXPECT_EQ(Code::FREQUENCY, error->code);
+-  EXPECT_EQ(4u, error->line);
+-}
+-
+-TEST(TestAEPeqDesign, RejectsExcessiveCombinedGainOnOnlyOneSpeaker)
+-{
+-  const auto result = Prepare("Preamp: -14 dB\n"
+-                              "Filter 1: ON PK Fc 1000 Hz Gain 3 dB Q 2\n"
+-                              "Channel: L\nPreamp: 13 dB",
+-                              LAYOUT, 48000);
+-  const auto* error = std::get_if<DesignError>(&result);
+-  ASSERT_NE(nullptr, error);
+-  EXPECT_EQ(Reason::INSUFFICIENT_HEADROOM, error->reason);
+-  EXPECT_EQ(AE_CH_FL, error->speaker);
+-}
+-
+-TEST(TestAEPeqDesign, PreservesTheFullPreviewAndOnlyBuildsActiveStages)
+-{
+-  const auto result = Prepare("Channel: L\nPreamp: -18 dB\n"
+-                              "Filter 1: ON PK Fc 1000 Hz Gain 5 dB Q 2\n"
+-                              "Filter 2: OFF PK Fc 1000 Hz Gain 18 dB Q 1\n"
+-                              "Filter 3: ON PK Fc 1000 Hz Gain -2 dB Q 3\n"
+-                              "Channel: R\nFilter: ON PK Fc 100 Hz Gain 0 dB Q 4\n"
+-                              "Channel: SUB\nPreamp: -6 dB",
+-                              LAYOUT, 48000);
+-  const auto* preview = std::get_if<Preview>(&result);
+-  ASSERT_NE(nullptr, preview);
+-  ASSERT_EQ(3u, preview->paths.size());
+-  EXPECT_TRUE(preview->paths[0].Neutral());
+-  EXPECT_DOUBLE_EQ(1., preview->paths[0].peakBound);
+-  EXPECT_EQ(AE_CH_FL, preview->profile.channels[1].speaker);
+-  ASSERT_EQ(3u, preview->profile.channels[1].effects.size());
+-  EXPECT_FALSE(preview->profile.channels[1].effects[1].on);
+-  const auto& left = preview->paths[1];
+-  ASSERT_EQ(2u, left.sections.size());
+-  EXPECT_NEAR(-15., Gain(left, 1000., 48000), 1.e-9);
+-  EXPECT_NEAR(-18., Gain(left, 0., 48000), 1.e-9);
+-  EXPECT_GT(left.peakBound, left.gain);
+-  EXPECT_LT(left.peakBound, 1.);
+-  EXPECT_FALSE(preview->paths[2].Neutral());
+-  EXPECT_NEAR(-6., Gain(preview->paths[2], 1000., 48000), 1.e-9);
++  const auto line = [](const std::string& text, std::span<const AEChannel> speakers, unsigned int rate)
++  {
++    const auto made = Prepare(File(text), 0, speakers, rate);
++    const auto* failure = std::get_if<Failure>(&made);
++    return failure && failure->code == Code::FREQUENCY ? failure->line : 0;
++  };
++  const std::string text = "Preamp: -20 dB\nFilter: OFF PK Fc 23000 Hz Gain 3 dB Q 1\n"
++                           "Channel: R\nFilter: ON PK Fc 22050 Hz Gain 3 dB Q 1";
++  EXPECT_EQ(0u, line(text, LAYOUT, 48000));
++  EXPECT_EQ(4u, line(text, LAYOUT, 44100));
++  // It does not matter for a speaker that the output does not have.
++  EXPECT_EQ(0u, line(text, std::span(LAYOUT).last(2), 44100));
++  // So close to half the rate that rounding would leave it unstable.
++  EXPECT_EQ(1u, line("Filter: ON PK Fc 23999.999999999996 Hz Gain 6 dB Q 20", LAYOUT, 48000));
+ }
+ 
+-TEST(TestAEPeqDesign, BoundsTheImpulseIncludingTheDecayOfNarrowSections)
++TEST(TestAEPeqDesign, OnlyBuildsTheFiltersThatDoSomething)
+ {
+-  for (unsigned rate : {44100u, 48000u, 96000u, 192000u, 384000u})
+-  {
+-    const auto r = Prepare("Preamp: -40 dB\nFilter: ON PK Fc 20 Hz Gain 18 dB Q 20",
+-                           LAYOUT, rate);
+-    const auto* preview = std::get_if<Preview>(&r);
+-    ASSERT_NE(nullptr, preview) << rate;
+-    ASSERT_EQ(3u, preview->paths.size());
+-    const auto& path = preview->paths.front();
+-    ASSERT_EQ(1u, path.sections.size());
+-    EXPECT_NEAR(-22., Gain(path, 20, rate), 1.e-5);
+-    EXPECT_DOUBLE_EQ(path.peakBound, preview->paths.back().peakBound);
+-    EXPECT_NE(path.sections.data(), preview->paths.back().sections.data());
+-
+-    // Direct form I. Matching the sign of the reversed impulse gives the
+-    // largest possible output at the last sample for that finite history.
+-    const auto& b = path.sections.front();
+-    long double previous = 0, older = 0, absolute = 0;
+-    for (size_t i = 0; i < 262144; ++i)
+-    {
+-      const long double feed = i == 0 ? b.b0 : i == 1 ? b.b1 : i == 2 ? b.b2 : 0.;
+-      const long double sample = feed * path.gain - b.a1 * previous - b.a2 * older;
+-      older = previous;
+-      previous = sample;
+-      absolute += std::abs(sample);
+-    }
+-    EXPECT_LE(absolute, path.peakBound + 1.e-9);
+-    EXPECT_LT(path.peakBound, 1.);
+-  }
++  const auto paths = Paths("Channel: L\nPreamp: -18 dB\n"
++                           "Filter 1: ON PK Fc 1000 Hz Gain 5 dB Q 2\n"
++                           "Filter 2: OFF PK Fc 1000 Hz Gain 18 dB Q 1\n"
++                           "Filter 3: ON PK Fc 1000 Hz Gain -2 dB Q 3\n"
++                           "Channel: R\nFilter: ON PK Fc 100 Hz Gain 0 dB Q 4\n"
++                           "Channel: SUB\nPreamp: -6 dB");
++  ASSERT_EQ(3u, paths.size());
++  EXPECT_TRUE(paths[0].Neutral());
++  ASSERT_EQ(2u, paths[1].sections.size());
++  EXPECT_NEAR(-15., Gain(paths[1], 1000., 48000), 1.e-9);
++  EXPECT_NEAR(-18., Gain(paths[1], 0., 48000), 1.e-9);
++  EXPECT_FALSE(paths[2].Neutral());
++  EXPECT_NEAR(-6., Gain(paths[2], 1000., 48000), 1.e-9);
+ }
+ 
+-TEST(TestAEPeqDesign, ChecksTheCombinedResponseEvenWhenEachStageFits)
++TEST(TestAEPeqDesign, KnowsAFileThatLeavesTheSoundAsItIs)
+ {
+-  const std::string tone = "Filter: ON PK Fc 1000 Hz Gain 6 dB Q 1\n";
+-  const std::string text = "Channel: R\nPreamp: -9 dB\nChannel: L\nPreamp: -9 dB\n";
+-  ASSERT_TRUE(std::holds_alternative<Preview>(Prepare(text + tone, LAYOUT, 48000)));
+-  const auto result = Prepare(text + tone + tone, LAYOUT, 48000);
+-  const auto* failure = std::get_if<DesignError>(&result);
+-  ASSERT_NE(nullptr, failure);
+-  EXPECT_EQ(Reason::INSUFFICIENT_HEADROOM, failure->reason);
+-  EXPECT_EQ(AE_CH_FL, failure->speaker);
+-  EXPECT_EQ(4u, failure->line);
++  for (const auto* text : {"Preamp: 0 dB", "Channel: L", "Preamp: 3 dB\nPreamp: -3 dB",
++                           "Filter: OFF PK Fc 100 Hz Gain 9 dB Q 1",
++                           "Filter: ON LSC Fc 100 Hz Gain 0 dB Q 1"})
++    EXPECT_FALSE(ChangesSound(File(text))) << text;
++  for (const auto* text : {"Preamp: -0.1 dB", "Channel: SR\nPreamp: 3 dB",
++                           "Channel: BC\nFilter: ON PK Fc 100 Hz Gain -1 dB Q 1"})
++    EXPECT_TRUE(ChangesSound(File(text))) << text;
+ }
+ 
+-TEST(TestAEPeqDesign, RejectsBoostThatOnlyExceedsUnityAfterTheFirstBatch)
++TEST(TestAEPeqDesign, NothingIsMissingWhereThePreampCoversTheCurve)
+ {
+-  // The center gain is +12 dB after the preamp. At 192 kHz the first
+-  // 128 samples cover less than 1/70 of one cycle of this 20 Hz tone.
+-  const auto r = Prepare("Preamp: -6 dB\nFilter: ON PK Fc 20 Hz Gain 18 dB Q 20",
+-                         LAYOUT, 192000);
+-  const auto* failure = std::get_if<DesignError>(&r);
+-  ASSERT_NE(nullptr, failure);
+-  EXPECT_EQ(Reason::INSUFFICIENT_HEADROOM, failure->reason);
+-  EXPECT_EQ(AE_CH_FR, failure->speaker);
++  // Cuts need no preamp. The other three are the usual exports.
++  for (const auto* text :
++       {"Filter: ON PK Fc 60 Hz Gain -3 dB Q 4",
++        "Filter: ON PK Fc 41.3 Hz Gain -7.2 dB Q 6.5\nFilter: ON PK Fc 63.8 Hz Gain -4.1 dB Q 5\n"
++        "Filter: ON HSC Fc 8000 Hz Gain -2 dB Q 0.7",
++        "Preamp: -6 dB\nFilter: ON PK Fc 1000 Hz Gain 6 dB Q 1",
++        "Preamp: -6.3 dB\nFilter: ON LSC Fc 105 Hz Gain 6.3 dB Q 0.7",
++        "Preamp: -3.96 dB\nFilter: ON PK Fc 100 Hz Gain 4 dB Q 1"})
++    EXPECT_EQ(0, MissingDb(File(text))) << text;
+ }
+ 
+-TEST(TestAEPeqDesign, DoesNotConfuseIdenticalBandsWithIdenticalHeadroom)
++TEST(TestAEPeqDesign, SaysHowFarTheVolumeHasToGoDown)
+ {
+-  constexpr auto text = "Channel: R\nPreamp: -15 dB\nChannel: ALL\n"
+-                        "Filter: ON PK Fc 900 Hz Gain 3 dB Q 1";
+-  const auto r = Prepare(text, LAYOUT, 48000);
+-  const auto* failure = std::get_if<DesignError>(&r);
+-  ASSERT_NE(nullptr, failure);
+-  EXPECT_EQ(AE_CH_FL, failure->speaker);
+-  EXPECT_EQ(4u, failure->line);
+-  EXPECT_EQ(Reason::INSUFFICIENT_HEADROOM, failure->reason);
++  EXPECT_DOUBLE_EQ(6, MissingDb(File("Filter: ON PK Fc 1000 Hz Gain 6 dB Q 1")));
++  EXPECT_DOUBLE_EQ(2.6, MissingDb(File("Preamp: -1 dB\nFilter: ON HSC Fc 9000 Hz Gain 3.55 dB Q 0.7")));
++  EXPECT_DOUBLE_EQ(1.5, MissingDb(File("Preamp: 1.5 dB")));
++  // The loudest speaker decides, also when this output does not have it.
++  EXPECT_DOUBLE_EQ(9, MissingDb(File("Preamp: -4 dB\nChannel: SL\nPreamp: 1 dB\n"
++                                     "Filter: ON PK Fc 90 Hz Gain 12 dB Q 3")));
++  // The narrowest and highest filter of all, away from every round frequency.
++  EXPECT_DOUBLE_EQ(30, MissingDb(File("Filter: ON PK Fc 12.345 Hz Gain 30 dB Q 100")));
++  EXPECT_DOUBLE_EQ(30, MissingDb(File("Filter: ON PK Fc 95432.1 Hz Gain 30 dB Q 100")));
+ }
+ 
+-TEST(TestAEPeqDesign, ReturnsNoPartialPlanForBadInputCancellationOrUnstableFilters)
++// Filters add up between their frequencies, where no line of the file says how
++// much. Look for the highest point in steps far smaller than any filter here.
++TEST(TestAEPeqDesign, TheLoweredCurveNeverPassesFullScale)
+ {
+-  const auto bad = Prepare("Preamp: -5 dB\nInclude: foo", LAYOUT, 48000);
+-  ASSERT_TRUE(std::holds_alternative<Failure>(bad));
+-  EXPECT_EQ(Code::UNKNOWN_DIRECTIVE, std::get<Failure>(bad).code);
+-  std::stop_source cancel;
+-  cancel.request_stop();
+-  const auto stopped = Prepare("Preamp: -5 dB", LAYOUT, 48000, cancel.get_token());
+-  ASSERT_TRUE(std::holds_alternative<DesignError>(stopped));
+-  EXPECT_EQ(Reason::CANCELLED, std::get<DesignError>(stopped).reason);
+-  const auto edge = Prepare("Preamp: -60 dB\nFilter: ON PK Fc 23999.999999999996 Hz Gain 6 dB Q 20",
+-                            LAYOUT, 48000);
+-  const auto* failure = std::get_if<DesignError>(&edge);
+-  ASSERT_NE(nullptr, failure);
+-  EXPECT_EQ(Reason::UNSTABLE, failure->reason);
+-  EXPECT_EQ(2u, failure->line);
++  for (const auto* text :
++       {"Filter: ON PK Fc 800 Hz Gain 6 dB Q 1\nFilter: ON PK Fc 1100 Hz Gain 6 dB Q 1",
++        "Filter: ON LSC Fc 80 Hz Gain 9 dB Q 1.4\nFilter: ON PK Fc 70 Hz Gain -5 dB Q 8\n"
++        "Filter: ON PK Fc 19000 Hz Gain 4 dB Q 0.4",
++        "Filter: ON PK Fc 300 Hz Gain 8 dB Q 30\nFilter: ON PK Fc 306 Hz Gain 8 dB Q 30"})
++  {
++    const double missing = MissingDb(File(text));
++    double worst = -100;
++    for (const unsigned int rate : {44100u, 48000u, 192000u})
++    {
++      const auto path = Paths(text, rate, missing).front();
++      double loudest = -100;
++      for (double f = 5; f < rate / 2.; f *= 1.0002)
++        loudest = std::max(loudest, Gain(path, f, rate));
++      EXPECT_LE(loudest, 1.e-3) << rate << " Hz, " << text;
++      worst = std::max(worst, loudest);
++    }
++    EXPECT_GT(worst, -0.11) << text;
++  }
+ }
+ } // namespace
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp
+index ed88c13dbcbfa4cc737ea82db345bd8788d40fa8..10d0b59cace564f7c50ac3a8eea2948412ac8079 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp
+@@ -85,7 +85,7 @@ TEST(TestAEPeqImport, RejectedOrCancelledEditsKeepTheActiveProfileAndUndo)
+   auto broken = Load(selection.Begin(), FIRST + "\nUnknown: 1");
+   EXPECT_EQ(3u, std::get<Failure>(broken).line);
+   auto loud = Load(selection.Begin(), "Filter: ON PK Fc 1000 Hz Gain 12 dB Q 1");
+-  EXPECT_EQ(DesignError::Reason::INSUFFICIENT_HEADROOM, std::get<DesignError>(loud).reason);
++  EXPECT_DOUBLE_EQ(12, std::get<Import::Candidate>(loud).Contents().loweredDb);
+   const auto edit = selection.Begin();
+   auto candidate = Load(edit, "Preamp: -30 dB");
+   EXPECT_TRUE(selection.Cancel(edit));
+@@ -168,7 +168,7 @@ TEST(TestAEPeqImport, AWorkerCanOutliveTheDialogWithoutPublishingItsResult)
+   }
+   start.set_value();
+   const auto result = future.get();
+-  EXPECT_EQ(DesignError::Reason::CANCELLED, std::get<DesignError>(result).reason);
++  EXPECT_EQ(InputError::CANCELLED, std::get<InputError>(result));
+ }
+ 
+ #if defined(TARGET_LINUX)
+@@ -270,8 +270,8 @@ TEST_F(TestAEPeqLocal, OnlyAFreshSelectionReadsAnEditedFile)
+   EXPECT_EQ(3u, std::get<Failure>(malformed).line);
+   ASSERT_TRUE(Write("Filter: ON PK Fc 1000 Hz Gain 12 dB Q 1"));
+   const auto loud = load();
+-  ASSERT_TRUE(std::holds_alternative<DesignError>(loud));
+-  EXPECT_EQ(DesignError::Reason::INSUFFICIENT_HEADROOM, std::get<DesignError>(loud).reason);
++  ASSERT_TRUE(std::holds_alternative<Import::Candidate>(loud));
++  EXPECT_DOUBLE_EQ(12, std::get<Import::Candidate>(loud).Contents().loweredDb);
+   ASSERT_TRUE(Write("Preamp: -20 dB"));
+   const auto changed = load();
+   ASSERT_TRUE(std::holds_alternative<Import::Candidate>(changed));
+@@ -302,7 +302,7 @@ TEST_F(TestAEPeqLocal, DoesNotOpenRedirectedOrCancelledSelections)
+   const auto cancelled = selection.Begin();
+   ASSERT_TRUE(selection.Cancel(cancelled));
+   const auto stopped = LoadLocal(*cancelled, path);
+-  EXPECT_EQ(DesignError::Reason::CANCELLED, std::get<DesignError>(stopped).reason);
++  EXPECT_EQ(InputError::CANCELLED, std::get<InputError>(stopped));
+   const auto leaf = path.substr(folder.size());
+   const auto parent = folder.substr(folder.rfind('/'));
+   const std::vector<std::string> rejected{
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index ebcba814d4ad1e7af1275d81413d271140f4ca0a..8820d9bdc10ee7eaee55c085e3b20915c395a0eb 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -170,20 +170,15 @@ struct Dialog
+ 
+   void Report(const Import::Result& result) const
+   {
+-    if (const auto* design = std::get_if<DesignError>(&result))
+-    {
+-      if (design->reason == DesignError::Reason::CANCELLED)
+-        return;
+-      if (design->reason == DesignError::Reason::INSUFFICIENT_HEADROOM)
+-        return Message(Label(65848));
+-      if (design->line)
+-        return Message(StringUtils::Format(Label(65847), design->line));
+-    }
++    if (const auto* error = std::get_if<InputError>(&result); error && *error == InputError::CANCELLED)
++      return;
+     if (const auto* failure = std::get_if<Failure>(&result); failure && failure->line)
+       return Message(StringUtils::Format(Label(65847), failure->line));
+     Message(Label(65846));
+   }
+ 
++  void Neutral() const { Message(Label(65817)); }
++
+   bool Review(const Output& output, const Preview& preview, bool apply) const
+   {
+     std::vector<std::string> rows;
+@@ -210,8 +205,14 @@ struct Dialog
+         return false;
+       }
+       if (static_cast<size_t>(selected) == preview.profile.channels.size())
+-        return apply && HELPERS::ShowYesNoDialogText(CVariant{Label(65844)}, CVariant{Label(65839)}) ==
++      {
++        const auto text = preview.loweredDb > 0
++                              ? StringUtils::Format(Label(65848),
++                                                    StringUtils::Format("{:.1f}", preview.loweredDb))
++                              : Label(65839);
++        return apply && HELPERS::ShowYesNoDialogText(CVariant{Label(65844)}, CVariant{text}) ==
+                             HELPERS::DialogResponse::CHOICE_YES;
++      }
+       const auto& channel = preview.profile.channels[selected];
+       std::vector<std::string> bands;
+       for (const auto& band : channel.effects)
+diff --git a/xbmc/settings/HadesPcmEditor.h b/xbmc/settings/HadesPcmEditor.h
+index a4b2a9afa1ec923c54678c2972ea9c3a8518640a..91e4d9bc27bd3ca8fbe0c79a64491d9a0730aeea 100644
+--- a/xbmc/settings/HadesPcmEditor.h
++++ b/xbmc/settings/HadesPcmEditor.h
+@@ -82,7 +82,9 @@ void Edit(Dialog& dialog, const Output& output)
+   {
+     if (const auto* candidate = std::get_if<Import::Candidate>(&*result))
+     {
+-      if (dialog.Review(output, candidate->Contents(), true))
++      if (!ChangesSound(candidate->Contents().profile))
++        dialog.Neutral();
++      else if (dialog.Review(output, candidate->Contents(), true))
+       {
+         changed = dialog.Current(output) != owner;
+         if (!changed && owner->Confirm(output.account, ticket, *candidate))
