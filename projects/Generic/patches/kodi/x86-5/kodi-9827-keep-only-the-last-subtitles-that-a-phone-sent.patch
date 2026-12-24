@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:36 +0000
+Subject: [PATCH] [Hades][Web] Keep only the last subtitles that a phone sent
+
+The files of subtitles that come from a phone are written in memory
+(/run), 2 MB each at most, and stayed there until the PC was turned off:
+one phone could fill it. The last 16 are kept.
+
+Fixes: fc19f566ccb2 ("[Hades][Web] Change the tracks and subtitles, and sleep at an hour")
+---
+ xbmc/network/hadesweb/CMakeLists.txt |  1 +
+ xbmc/network/hadesweb/SentFiles.h    | 39 ++++++++++++++++++++++++++++
+ xbmc/network/hadesweb/WebFilm.cpp    |  5 ++++
+ 3 files changed, 45 insertions(+)
+ create mode 100644 xbmc/network/hadesweb/SentFiles.h
+
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index ecff11b4d0e80e30b3efa13bc541c6ec5f56cb0a..bae368482120bb4debea479ba5fbb519d0693299 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -29,6 +29,7 @@ set(HEADERS Actions.h
+             Orders.h
+             Parts.h
+             Phones.h
++            SentFiles.h
+             Service.h
+             SettingsList.h
+             SoundCurve.h
+diff --git a/xbmc/network/hadesweb/SentFiles.h b/xbmc/network/hadesweb/SentFiles.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..10125c53307c1c6b9f9493763a0d9118cd702880
+--- /dev/null
++++ b/xbmc/network/hadesweb/SentFiles.h
+@@ -0,0 +1,39 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <deque>
++#include <string>
++#include <utility>
++
++#include <unistd.h>
++
++namespace HADESWEB
++{
++
++//! Hades: the files that came from the phones for the film that plays ("Hades in your browser"). They are kept in memory
++//! (/run), so only the last ones are: a phone could send others without end
++class CSentFiles
++{
++public:
++  static constexpr size_t MOST = 16;
++
++  void Add(std::string path)
++  {
++    m_files.push_back(std::move(path));
++    for (; m_files.size() > MOST; m_files.pop_front())
++      unlink(m_files.front().c_str());
++  }
++
++private:
++  std::deque<std::string> m_files;
++};
++
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index 7d1e585442d28f042a8dd548cff19fc310f992dd..ca49c4bb726e74af7cd5f467352b45912c1a5f69 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -9,6 +9,7 @@
+ #include "FileItem.h"
+ #include "FileItemList.h"
+ #include "Parts.h"
++#include "SentFiles.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "addons/AddonManager.h"
+@@ -268,8 +269,12 @@ void AddSubtitle(const Order& order, const CAnswer& answer)
+     return answer(Result::NOTHING);
+   const bool good = write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+   close(fd);
++  static CSentFiles sent;
+   if (good)
++  {
+     Player()->AddSubtitle(path);
++    sent.Add(path);
++  }
+   else
+     unlink(path.c_str());
+   answer(good ? Result::DONE : Result::NOTHING);
