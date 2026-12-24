@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:29:33 +0000
+Subject: [PATCH] [Hades][Web] Keep the keys for home automation in a file of
+ their own
+
+hades-rescue is given the phones that Kodi let in, to know them, and the
+file had the keys for home automation beside them, which it has no use
+for: who took it over would have had them. They are in a file apart now,
+which it is not given. One after the other, the two files are the same
+text as before.
+---
+ xbmc/network/hadesweb/HadesWeb.cpp | 27 +++++++++++++++++++++++----
+ xbmc/network/hadesweb/Phones.cpp   |  6 ++++++
+ xbmc/network/hadesweb/Phones.h     |  7 +++++++
+ 3 files changed, 36 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index b6014be4c00c09ac3b4b84479b04cb494717d3d4..079dc721e9892dc5cd868f4d08b6148b4106f321 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -111,19 +111,30 @@ void MakeFolder()
+   chmod(folder.c_str(), 0700);
+ }
+ 
+-std::string ReadPhones()
++//! The phones, and apart from them the keys for home automation: hades-rescue.service is given the first file
++constexpr const char* PHONES = "/phones";
++constexpr const char* KEYS = "/keys";
++
++std::string ReadText(const char* name)
+ {
+-  std::ifstream file(Folder() + "/phones", std::ios::binary);
++  std::ifstream file(Folder() + name, std::ios::binary);
+   std::string text(std::istreambuf_iterator<char>(file), {});
+   return text;
+ }
+ 
++std::string ReadPhones()
++{
++  const std::string phones = ReadText(PHONES), both = phones + ReadText(KEYS);
++  // (keys that cannot be read do not put the phones out)
++  return both == phones || CPhones().Read(both) ? both : phones;
++}
++
+ //! Whole or not at all, and only for root
+-bool WritePhones(const std::string& text)
++bool WriteText(const char* file, std::string_view text)
+ {
+   const std::string folder = Folder();
+   MakeFolder();
+-  const std::string name = folder + "/phones", next = name + ".new";
++  const std::string name = folder + file, next = name + ".new";
+   unlink(next.c_str());
+   const int fd = open(next.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+   if (fd < 0)
+@@ -143,6 +154,14 @@ bool WritePhones(const std::string& text)
+   return true;
+ }
+ 
++bool WritePhones(const std::string& text)
++{
++  const auto [phones, keys] = InTwo(text);
++  // (the keys hardly ever change, and that a phone was used is written down once an hour)
++  const bool good = keys == ReadText(KEYS) || WriteText(KEYS, keys);
++  return WriteText(PHONES, phones) && good;
++}
++
+ std::shared_ptr<CApplicationPlayer> Player()
+ {
+   return CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+diff --git a/xbmc/network/hadesweb/Phones.cpp b/xbmc/network/hadesweb/Phones.cpp
+index 909a4d069c5d5aad67d9542bc84be82e36470784..0b8feedf4cde72f21069b985f957b7a170ccca85 100644
+--- a/xbmc/network/hadesweb/Phones.cpp
++++ b/xbmc/network/hadesweb/Phones.cpp
+@@ -219,6 +219,12 @@ std::string CPhones::Text() const
+   return out;
+ }
+ 
++std::pair<std::string_view, std::string_view> InTwo(std::string_view text)
++{
++  const size_t at = text.find("\naction ");
++  return at == std::string_view::npos ? std::pair(text, std::string_view()) : std::pair(text.substr(0, at + 1), text.substr(at + 1));
++}
++
+ const ActionKey* CPhones::FindKey(std::string_view id) const
+ {
+   const auto key = std::ranges::find(m_keys, id, &ActionKey::id);
+diff --git a/xbmc/network/hadesweb/Phones.h b/xbmc/network/hadesweb/Phones.h
+index e35b05db0dae1ea3d65206b6bd19a85ab8a36d00..0bf66e3cd7b10fe7c91dd30854a91245d0a8d1ed 100644
+--- a/xbmc/network/hadesweb/Phones.h
++++ b/xbmc/network/hadesweb/Phones.h
+@@ -136,4 +136,11 @@ private:
+   std::vector<ActionKey> m_keys;
+ };
+ 
++/*!
++ * \brief The text of CPhones as the two files that it is kept in: the phones, with the key of this side, and the keys for
++ *        home automation, which who answers the phones while Kodi does not has no use for (rescue/Rescue.cpp) and is not
++ *        given. One after the other they are the whole text again.
++ */
++std::pair<std::string_view, std::string_view> InTwo(std::string_view text);
++
+ } // namespace HADESWEB
