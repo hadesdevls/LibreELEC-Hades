@@ -250,6 +250,9 @@
 #                yes the new system stays; the journal of an older init; without Secure Boot as before;
 #                hades-flash-clear run before the seal only with Secure Boot, on the boot partition mounted once and
 #                read-only, once for its files as they are; each of its 25 mutations must fail a check
+#   sbclosed     (3.0) whether the kernel of another build says that it stays closed with Secure Boot (hades-sb-sign
+#                closed, sb_closed_test.py), on kernels made here and on the one of the build folder; each of its 5
+#                mutations must fail a check
 #   powercut     (2.1) the power cut at every write of an update, of the return to the system of before and of a new GRUB
 #                (flash_cuts.py): the functions of the init and of update.sh run in QEMU (it needs KVM) on the kernel of
 #                the build folder, every write and every flush of the disk is logged, and the disk that each cut can
@@ -320,7 +323,7 @@
 #                                                              servicessettings flash clockzone twolooks wifips wakeonlan internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
-#                                                              fsresize sbrenew sbkeysettings flashclear sbroll
+#                                                              fsresize sbrenew sbkeysettings flashclear sbroll sbclosed
 #                                                              powercut bootnext bootallow systemsmenu grubpatches protectionsettings
 #                                                              systemstart systemcut raiddisks installerdisk versionfile
 set -uo pipefail
@@ -1652,6 +1655,25 @@ stage_sbroll() {
   rg_rm "$RG_W/sb-roll" "$T"
 }
 
+# (3.0) whether the kernel of another build says that it stays closed with Secure Boot (hades-sb-sign closed)
+stage_sbclosed() {
+  local k L v m T=$RG_W/le-sbclosed S=packages/sysutils/hades-secureboot/scripts/hades-sb-sign
+  k=$(ls "${REGRESS_LE_BUILD:-}"/build/linux-*/arch/x86/boot/bzImage 2> /dev/null | sort | tail -n 1)
+  rg_le_tree "$T" $S
+  if [ -z "$k" ] || [ ! -f "$T/$S" ]; then
+    rg_item sb-closed FAILED "no kernel in the build folder, or no hades-sb-sign at $REGRESS_LE_REF"; return 1
+  fi
+  L=$RG_W/logs/sb-closed.log
+  rg_log "$L" python3 -I "$HERE/sb_closed_test.py" "$T/$S" "$RG_W/sb-closed" "$k"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item sb-closed "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' $L) ok)"
+  for m in X1 X2 X3 X4 X5; do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item sb-closed.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item sb-closed.mut.$m FAILED "$(grep -a -m1 "MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/sb-closed" "$T"
+}
+
 # (2.1) the power cut at every write of an update (flash_cuts.py), and its mutations
 stage_powercut() {
   local L k v m T=$RG_W/le-powercut
@@ -1914,4 +1936,4 @@ EOF
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut raiddisks installerdisk versionfile" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut raiddisks installerdisk versionfile" "$@"

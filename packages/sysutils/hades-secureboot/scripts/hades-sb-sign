@@ -25,6 +25,10 @@
 #   hades-sb-sign resign --key KEY --cert CERT --old-cert OLD --in FILE --out FILE [--signing-time YYMMDDHHMMSSZ]
 #                                                     a file signed once, with OLD, signed instead with CERT alone (a
 #                                                     file signed with CERT already is written as it is)
+#   hades-sb-sign closed --in KERNEL                  whether a kernel says that it stays closed when it starts with Secure
+#                                                     Boot (locked down: nothing but signed code in it): its words for it
+#                                                     are in the kernel that it unpacks. Exit status 1: it does not, or it
+#                                                     cannot be told (what it says is printed). Nothing of it is run
 # KEY may have text before its PEM blocks and more than one of them (the key slot of the storage,
 # /storage/.hades-secureboot/key, holds two while a new key of the computer is being enrolled): the one whose public
 # key is CERT's is used. CERT is PEM or DER. Exit status 0 when it worked, 1 when the file or the signature is not
@@ -732,11 +736,69 @@ def cmd_hash(a):
     return 0
 
 
+# What a kernel that locks itself down with Secure Boot says of itself in its log, and nothing else has: the reason that
+# setup_arch() gives (the patch that Debian, Fedora, Ubuntu and LibreELEC Hades carry), or the one of a kernel built to
+# be always locked down (CONFIG_LOCK_DOWN_KERNEL_FORCE_*, security/lockdown/lockdown.c)
+CLOSED = (b"EFI Secure Boot mode", b"Kernel configuration\0")
+LOCKDOWN = b"man kernel_lockdown.7"
+KERNEL_MAX = 512 << 20     # (what a kernel is unpacked to, at most)
+PIECE = 4 << 20
+
+
+def unpacked_kernel(data):
+    """the kernel that a bzImage unpacks at its start (the x86 boot protocol: Documentation/arch/x86/boot.rst), in pieces,
+    never whole in memory. ValueError where this is not one, or cannot unpack it"""
+    if data[0x202:0x206] != b"HdrS" or struct.unpack_from("<H", data, 0x206)[0] < 0x208:
+        raise ValueError("no kernel of a PC")
+    at = ((data[0x1F1] or 4) + 1) * 512 + struct.unpack_from("<I", data, 0x248)[0]
+    body = data[at:at + struct.unpack_from("<I", data, 0x24C)[0]]
+    if body[:6] == b"\xfd7zXZ\0":
+        import lzma
+        d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=256 << 20)
+    elif body[:4] == b"\x28\xb5\x2f\xfd":
+        from compression import zstd
+        d = zstd.ZstdDecompressor()
+    elif body[:3] == b"BZh":
+        import bz2
+        d = bz2.BZ2Decompressor()
+    elif body[:2] == b"\x1f\x8b":
+        import zlib
+        d = zlib.decompressobj(31)
+    else:
+        raise ValueError("packed in a way that is not known here")
+    n = 0
+    while body is not None and not d.eof and n < KERNEL_MAX:
+        piece = d.decompress(body, PIECE)
+        body = getattr(d, "unconsumed_tail", b"")
+        if not piece:
+            return
+        n += len(piece)
+        yield piece
+
+
+def cmd_closed(a):
+    data = open(a["in"], "rb").read()
+    found, end = set(), b""
+    try:
+        for piece in unpacked_kernel(data):
+            found.update(w for w in (LOCKDOWN,) + CLOSED if w in end + piece)
+            end = piece[-64:]
+    except Exception as e:
+        # (a file that is not what it says it is: each way of unpacking raises its own)
+        print("%s: what it unpacks cannot be read here (%s)" % (a["in"], e))
+        return 1
+    if LOCKDOWN in found and len(found) > 1:
+        print(a["in"] + ": it says that it stays closed with Secure Boot")
+        return 0
+    print(a["in"] + ": it does not say that it stays closed with Secure Boot")
+    return 1
+
+
 def main(argv):
     cmds = {"sign": cmd_sign, "verify": cmd_verify, "check": cmd_check, "hash": cmd_hash, "strip": cmd_strip,
-            "resign": cmd_resign}
+            "resign": cmd_resign, "closed": cmd_closed}
     if len(argv) < 2 or argv[1] not in cmds:
-        sys.stderr.write("usage: hades-sb-sign sign|verify|check|hash|strip|resign ...\n")
+        sys.stderr.write("usage: hades-sb-sign sign|verify|check|hash|strip|resign|closed ...\n")
         return 2
     a = {"anchor": []}
     rest = argv[2:]
@@ -751,7 +813,7 @@ def main(argv):
         else:
             a[k[2:]] = rest[i + 1]
         i += 2
-    need = {"sign": ("key", "cert", "in", "out"), "verify": ("cert", "in"), "check": ("in",), "hash": ("in",),
+    need = {"sign": ("key", "cert", "in", "out"), "verify": ("cert", "in"), "check": ("in",), "hash": ("in",), "closed": ("in",),
             "strip": ("in", "out"), "resign": ("key", "cert", "old-cert", "in", "out")}
     for k in need[argv[1]]:
         if k not in a:
