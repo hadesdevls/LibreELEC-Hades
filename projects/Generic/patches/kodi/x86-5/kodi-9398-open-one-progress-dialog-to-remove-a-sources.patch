@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 9 Nov 2026 17:33:25 +0000
+Subject: [PATCH] [Video][Database] Open one progress dialog to remove a
+ source's content.
+
+Changing a source's content and agreeing to refresh its items removes
+what the library holds under the source before the scan starts. For a
+source of several folders that ran once for each folder and again for
+the source itself, and each run opened the progress dialog before it
+looked for anything to remove, waiting for its opening animation. A
+new source of three folders, with nothing in the library to remove,
+so flashed the dialog four times in 1.7 s before its scan.
+
+Gather the records under the source and each of its folders first,
+then open the dialog once for them all, or not at all when there are
+none. The source's own record is still cleared, in the same pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2eaf324267f60ff8a3ed4635807e196c0ac59672)
+---
+ xbmc/video/VideoDatabase.cpp          | 29 +++++++++++++++++----------
+ xbmc/video/test/TestVideoDatabase.cpp | 27 +++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 93c9f837b815a6f21a1760685ae7e4224d0a6735..0f5bc7b5f937f31b21a2d76fdcb06569f5ff006d 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -6343,15 +6343,6 @@ void CVideoDatabase::SetStackTimes(const std::string& filePath,
+ void CVideoDatabase::RemoveContentForPath(const std::string& strPath,
+                                           CGUIDialogProgress* progress /* = nullptr */)
+ {
+-  if(URIUtils::IsMultiPath(strPath))
+-  {
+-    std::vector<std::string> paths;
+-    CMultiPathDirectory::GetPaths(strPath, paths);
+-
+-    for (const auto& path : paths)
+-      RemoveContentForPath(path, progress);
+-  }
+-
+   try
+   {
+     if (nullptr == m_pDB)
+@@ -6359,6 +6350,24 @@ void CVideoDatabase::RemoveContentForPath(const std::string& strPath,
+     if (nullptr == m_pDS)
+       return;
+ 
++    // The records under the path, and for a multipath those under each of its paths, so that one
++    // progress dialog covers them all
++    std::vector<std::pair<int, std::string>> paths;
++    std::vector<std::string> pending{strPath};
++    while (!pending.empty())
++    {
++      const std::string pendingPath{std::move(pending.back())};
++      pending.pop_back();
++      GetSubPaths(pendingPath, paths, false);
++      std::vector<std::string> multiPaths;
++      if (URIUtils::IsMultiPath(pendingPath) &&
++          CMultiPathDirectory::GetPaths(pendingPath, multiPaths))
++        pending.insert(pending.end(), multiPaths.begin(), multiPaths.end());
++    }
++    // Nothing to remove, so no progress to show
++    if (paths.empty())
++      return;
++
+     if (progress)
+     {
+       progress->SetHeading(CVariant{700});
+@@ -6369,8 +6378,6 @@ void CVideoDatabase::RemoveContentForPath(const std::string& strPath,
+       progress->Open();
+       progress->ShowProgressBar(true);
+     }
+-    std::vector<std::pair<int, std::string> > paths;
+-    GetSubPaths(strPath, paths, false);
+     int iCurr = 0;
+     for (const auto& [pathId, path] : paths)
+     {
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index d9194c5f79e173e4850686ea6f406a992a2c98c9..4b9d128945259d7c2ae6e40e56ef6397e51f7b86 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -936,6 +936,33 @@ TEST_F(TestVideoDatabase, RemoveContentForPathRemovesDiscRips)
+   EXPECT_EQ(-1, m_db.GetMovieId(playlist));
+ }
+ 
++TEST_F(TestVideoDatabase, RemoveContentForPathRemovesEachPathOfANestedMultiPath)
++{
++  const std::string inner{XFILE::CMultiPathDirectory::ConstructMultiPath(
++      std::vector<std::string>{"/other/", "/more/"})};
++  const std::string source{
++      XFILE::CMultiPathDirectory::ConstructMultiPath(std::vector<std::string>{"/movies/", inner})};
++  for (const std::string& path :
++       {source, inner, std::string{"/movies/"}, std::string{"/other/"}, std::string{"/more/"}})
++  {
++    const int idPath{m_db.AddPath(path)};
++    ASSERT_GT(idPath, 0);
++    ASSERT_TRUE(m_db.ExecuteQuery(m_db.PrepareSQL(
++        "UPDATE path SET strContent='movies', strScraper='metadata.local' WHERE idPath=%i",
++        idPath)));
++  }
++  const std::vector<std::string> files{"/movies/Film/Film.mkv", "/other/Other.mkv",
++                                       "/more/More/More.mkv"};
++  for (const auto& file : files)
++    ASSERT_GT(AddMovie(file), 0);
++
++  m_db.RemoveContentForPath(source);
++
++  for (const auto& file : files)
++    EXPECT_EQ(-1, m_db.GetMovieId(file)) << file;
++  EXPECT_EQ(0, m_db.GetSingleValueInt("SELECT COUNT(*) FROM path WHERE strContent<>''"));
++}
++
+ namespace
+ {
+ // A silent library clean of real files, below a temporary folder
