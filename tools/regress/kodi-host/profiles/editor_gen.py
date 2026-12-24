@@ -4,6 +4,7 @@
 """Build the picture profile editor with synthetic Kodi dialogs and private local files."""
 from pathlib import Path
 import sys
+import xml.etree.ElementTree as ET
 
 
 def part(text, start, stop):
@@ -30,6 +31,24 @@ insert('PROFILE_DIRECTORY', 'namespace\n{\n' + part(
     'void CSpecialProtocol::SetXBMCPath('))
 insert('EDITOR_KEYS', next(line for line in kh.splitlines()
                            if line.startswith('constexpr const char* SETTING_TEXT =')))
+# The other three brightness controls must stay separate even if their values overlap.
+definitions = (root / 'settings/Settings.h').read_text(encoding='utf-8')
+xml = ET.parse(root.parent / 'system/settings/settings.xml')
+constants = []
+levels = []
+for suffix in ('dvllpeak', 'dvcm40peak', 'dvhdr10peak', 'hdr10limit', 'dvsdrwhite', 'guiwhite'):
+    key = 'videoscreen.hades' + suffix
+    line, = [line for line in definitions.splitlines() if f'"{key}"' in line]
+    constants.append(line)
+    setting, = xml.findall(f".//setting[@id='{key}']")
+    scale = [int(setting.findtext('constraints/' + name)) for name in ('minimum', 'maximum', 'step')]
+    if len(levels) < 3 and (setting.get('type') != 'integer' or scale != [40, 4000, 10] or
+                            setting.findtext('control/formatlabel') != '59838'):
+        raise SystemExit(f"Check the peak brightness scale of {key}")
+    low, high, step = scale
+    levels.append(f'      Level{{"{key}", {low}, {high}, {step}, {int(setting.findtext("default"))}}}')
+insert('BRIGHTNESS_KEYS', '\n'.join(constants))
+insert('BRIGHTNESS_LEVELS', ',\n'.join(levels))
 insert('VALIDATION', part(pk, 'std::optional<int> CurrentOf(', '\n} // namespace\n\nstatic void DecideProfile('))
 insert('EDITOR_CODE', part(pk, 'std::string ScanName(',
                            '\n} // namespace\n\nCProfilesSettings& CProfilesSettings::GetInstance()'))

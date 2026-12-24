@@ -4,6 +4,7 @@
  */
 
 #include "settings/HadesProfilesFile.h"
+#include "windowing/gbm/DVPeak.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -170,8 +171,11 @@ void ShowOKDialogText(const CVariant&, const CVariant& text)
   late |= switched;
   notices.push_back(text);
 }
-DialogResponse ShowYesNoDialogText(const CVariant&, const CVariant& text)
+DialogResponse ShowYesNoDialogText(const CVariant& title, const CVariant& text,
+                                   const CVariant& no = {}, const CVariant& yes = {})
 {
+  if (!no.empty() || !yes.empty() || text.starts_with("60808"))
+    wrong |= title != "60805" || no != "222" || yes != "115";
   questions.push_back(text);
   const int result = Reply("confirm");
   return result < 0 ? DialogResponse::CHOICE_CANCELLED :
@@ -196,29 +200,86 @@ namespace KODI::SETTINGS::PROFILES
 // EDITOR_KEYS
 
 enum class SettingType { Integer, Boolean };
-struct CSetting { SettingType GetType() const { return SettingType::Integer; } };
+struct CSetting
+{
+  std::string key;
+  bool visible{true}, available{true};
+  SettingType type{SettingType::Integer};
+  SettingType GetType() const { return type; }
+  const std::string& GetId() const { return key; }
+  bool MeetsRequirements() const { return available; }
+  bool IsVisible() const { return visible; }
+};
 struct CSettingBool : CSetting { bool GetValue() const { return false; } };
 struct TranslatableIntegerSettingOption { int value, label; };
 using TranslatableIntegerSettingOptions = std::vector<TranslatableIntegerSettingOption>;
 struct CSettingInt : CSetting
 {
-  int GetValue() const { return 1; }
-  int GetMinimum() const { return 0; }
-  int GetMaximum() const { return 2; }
-  int GetStep() const { return 1; }
+  int low{0}, high{2}, step{1}, value{1};
+  int GetValue() const { return value; }
+  int GetMinimum() const { return low; }
+  int GetMaximum() const { return high; }
+  int GetStep() const { return step; }
   bool CheckValidity(int n) const { return n >= GetMinimum() && n <= GetMaximum(); }
-  TranslatableIntegerSettingOptions GetTranslatableOptions() const { return {{0, 0}, {1, 1}, {2, 2}}; }
+  TranslatableIntegerSettingOptions GetTranslatableOptions() const
+  {
+    if (key.empty())
+      return {{0, 0}, {1, 1}, {2, 2}};
+    return {};
+  }
 };
 
+struct Level
+{
+  std::string id;
+  int low, high, step, value;
+};
 struct CSettings
 {
+  // BRIGHTNESS_KEYS
+  std::array<Level, 6> levels{
+      // BRIGHTNESS_LEVELS
+  };
+  std::array<std::shared_ptr<CSettingInt>, 6> numbers{};
+  void ShowBrightness()
+  {
+    for (size_t i = 0; i < levels.size(); ++i)
+    {
+      auto number = std::make_shared<CSettingInt>();
+      number->key = levels[i].id;
+      number->low = levels[i].low;
+      number->high = levels[i].high;
+      number->step = levels[i].step;
+      number->value = levels[i].value;
+      numbers[i] = number;
+    }
+  }
   std::string text;
-  int writes{};
+  int writes{}, copies{};
+  bool veto{}, ignore{};
   std::function<bool()> beforeSave;
   std::function<void()> afterSave;
   std::shared_ptr<CSetting> GetSetting(const std::string& id) const
   {
+    for (size_t i = 0; i < levels.size(); ++i)
+      if (id == levels[i].id)
+        return numbers[i];
     return id == SETTING_TEXT || id == Settings()[0] ? std::make_shared<CSettingInt>() : nullptr;
+  }
+  int GetInt(const std::string& id) const
+  {
+    const auto s = GetSetting(id);
+    return s ? std::static_pointer_cast<CSettingInt>(s)->GetValue() : 0;
+  }
+  bool SetInt(const std::string& id, int value)
+  {
+    ++copies;
+    const auto s = GetSetting(id);
+    if (!s || veto)
+      return false;
+    if (!ignore)
+      std::static_pointer_cast<CSettingInt>(s)->value = value;
+    return true;
   }
   std::string GetString(const std::string&) const { return text; }
   bool SetString(const std::string& id, const std::string& value)
@@ -429,6 +490,163 @@ void TestEditor()
   fs::remove(otherBackup);
   fs::remove(input);
 }
+
+namespace
+{
+void BeginPeaks()
+{
+  Begin();
+  store->ShowBrightness();
+  store->numbers[0]->value = 40;
+  store->numbers[1]->value = 700;
+  store->numbers[2]->value = 4000;
+}
+
+void TestPeaks()
+{
+  using KODI::WINDOWING::GBM::Cm40Peak;
+  const auto values = []
+  {
+    std::array<int, 6> result{};
+    for (size_t i = 0; i < result.size(); ++i)
+      result[i] = store->GetInt(store->levels[i].id);
+    return result;
+  };
+  const auto offered = []
+  {
+    return !menus.empty() && menus.front().size() == 5 && menus.front().back() == "60805";
+  };
+  Begin();
+  store->ShowBrightness();
+  Run({});
+  Need(!offered(), "omit the copy when every saved peak is equal");
+  BeginPeaks();
+  Run({});
+  Need(offered(), "offer an explicit copy after the file actions");
+  if (!offered())
+    return;
+
+  // Exercise every value on each directed edge. The stored number must never be a PQ code.
+  const std::string first = Rule("First");
+  const std::array names{"LLDV", "CMv4", "HDR10"};
+  for (int i = 0; i < 3; ++i)
+  {
+    for (int j = 0; j < 3; ++j)
+    {
+      if (i == j)
+        continue;
+      unsigned int count = 0, lastPq = 0;
+      for (int n = 0; n < 397; ++n)
+      {
+        BeginPeaks();
+        const int nits = 40 + n * 10;
+        for (int k = 0; k < 3; ++k)
+          store->numbers[(i + k) % 3]->value = 40 + ((n + k) % 397) * 10;
+        auto expected = values();
+        expected[j] = nits;
+        Run({{"60570", 4}, {"60806", i}, {"60807", j - (j > i)}, {"confirm", 1}});
+        const unsigned int pq = Cm40Peak(0, true, nits);
+        if (values() == expected && !store->writes && store->text == first && store->copies == 1 &&
+            questions.size() == 1 && notices.empty() && menus.at(1).size() == 3 &&
+            menus.at(2).size() == 2 && pq > lastPq && pq <= 4095)
+          ++count;
+        lastPq = pq;
+      }
+      Need(count == 397, std::string("all 397 steps from ") + names[i] + " to " + names[j]);
+    }
+  }
+
+  BeginPeaks();
+  const auto original = values();
+  Run({{"60570", 4}, {"60806", 0}, {"60807", 1}, {"confirm", -1}});
+  Need(questions == std::vector<std::string>{"60808 59823 / 64553 4000 cd/m² 40 cd/m²"} &&
+           values() == original && !store->copies,
+       "confirm the affected HDR10 output and both levels, Back makes no change");
+  BeginPeaks();
+  Run({{"60570", 4}, {"60806", 1}, {"60807", 0}, {"confirm", 0}});
+  Need(values() == original && !store->copies, "Cancel makes no change");
+  BeginPeaks();
+  Run({{"60570", 4}, {"60806", -1}});
+  Need(!store->copies && questions.empty(), "Back from the source list");
+  BeginPeaks();
+  Run({{"60570", 4}, {"60806", 2}, {"60807", -1}});
+  Need(!store->copies && questions.empty(), "Back from the destination list");
+  BeginPeaks();
+  store->numbers[1]->value = 40;
+  Run({{"60570", 4}, {"60806", 0}, {"60807", 0}, {"confirm", 1}});
+  Need(menus.at(2).size() == 1 && store->copies == 1 && store->numbers[2]->value == 40,
+       "omit equal destinations without shifting the selected setting");
+
+  const auto exclude = [&](const std::string& reason, auto change)
+  {
+    BeginPeaks();
+    change(store->numbers[1]);
+    Run({{"60570", 4}, {"60806", -1}});
+    Need(menus.at(1).size() == 2 && menus[1][0].ends_with("(40 cd/m²)") &&
+             menus[1][1].ends_with("(4000 cd/m²)"), "exclude " + reason);
+  };
+  exclude("an absent setting", [](auto& p) { p.reset(); });
+  exclude("a hidden setting", [](auto& p) { p->visible = false; });
+  exclude("an unavailable setting", [](auto& p) { p->available = false; });
+  exclude("an alias", [](auto& p) { p->key = store->levels[3].id; });
+  exclude("a different type", [](auto& p) { p->type = SettingType::Boolean; });
+  exclude("a different step", [](auto& p) { p->step = 1; });
+  exclude("a different range", [](auto& p) { p->low = 10; });
+  exclude("an off-step value", [](auto& p) { p->value = 701; });
+  exclude("an out-of-range value", [](auto& p) { p->value = 4010; });
+
+  BeginPeaks();
+  for (int i = 3; i < 6; ++i)
+  {
+    store->numbers[i]->low = 40;
+    store->numbers[i]->high = 4000;
+    store->numbers[i]->step = 10;
+    store->numbers[i]->value = 500;
+  }
+  Run({{"60570", 4}, {"60806", -1}});
+  Need(menus.at(1).size() == 3, "never offer metadata, SDR white or GUI white even on the same scale");
+
+  BeginPeaks();
+  Run({{"60570", 4}, {"60806", 0}, {"60807", 0, [] { store->numbers[0]->value = 60; }}});
+  Need(!store->copies && questions.empty() && store->numbers[0]->value == 60,
+       "discard a stale source before confirmation");
+  for (int at : {0, 1})
+  {
+    BeginPeaks();
+    Run({{"60570", 4}, {"60806", 0}, {"60807", 0},
+         {"confirm", 1, [&] { store->numbers[at]->value = 620; }}});
+    Need(!store->copies && notices == std::vector<std::string>{"60653"} &&
+             store->numbers[at]->value == 620, at == 0 ? "source changed" : "destination changed");
+  }
+  for (bool same : {false, true})
+  {
+    BeginPeaks();
+    Run({{"60570", 4}, {"60806", 0}, {"60807", 0}, {"confirm", 1, [&] { Change(same); }}});
+    Need(!late && !store->copies && values() == original && store->text == Rule("Second", 2),
+         same ? "do not copy after the same path is reopened" : "do not copy into another account");
+  }
+  for (bool silent : {false, true})
+  {
+    BeginPeaks();
+    store->veto = !silent;
+    store->ignore = silent;
+    Run({{"60570", 4}, {"60806", 0}, {"60807", 0}, {"confirm", 1}});
+    Need(store->copies == 1 && notices == std::vector<std::string>{"60653"} && values() == original,
+         silent ? "detect an unchanged readback" : "report a rejected setting");
+  }
+  BeginPeaks();
+  const std::string backup = firstDir + FILES::BACKUP_NAME;
+  std::ofstream(backup) << Rule("Undo") << '\n';
+  Run({{"60570", 5}, {"60806", 0}, {"60807", 0}, {"confirm", 1}});
+  Need(menus.front().at(4) == "60783" && FILES::ReadLocal(backup).bytes == Rule("Undo") + "\n" &&
+           store->numbers[1]->value == 40 && store->text == first, "keep Undo after a peak copy");
+  fs::remove(backup);
+  Run({{"60570", 2}, {"folder", 1}});
+  const std::string path = folder + "/" + FILES::DefaultName(2026, 1, 2);
+  Need(FILES::ReadLocal(path).bytes == first + "\n", "display settings stay out of exported profiles");
+  fs::remove(path);
+}
+} // namespace
 } // namespace
 } // namespace KODI::SETTINGS::PROFILES
 
@@ -448,6 +666,7 @@ int main()
   fs::create_directory(secondDir);
   input = folder + "/import.txt";
   TestEditor();
+  TestPeaks();
   fs::remove(firstDir);
   fs::remove(secondDir);
   fs::remove(folder);
