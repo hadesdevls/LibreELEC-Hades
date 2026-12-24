@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:29:15 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Tell when a PC cannot keep a window up
+
+The film never waits for the window of a commentary. CCope looks at the last
+ten seconds of steady playback and says when the window is to go: when more
+than half of its pictures came too late to be shown, or when the film itself
+lost a second of its own while the window was there. What a film loses with
+the interface over it is not counted, nor what it always skips where it has
+more pictures than the display has refreshes.
+
+Nothing uses it yet.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt       |   1 +
+ xbmc/cores/VideoPlayer/DiscPipCope.h        | 135 ++++++++++++++++++++
+ xbmc/cores/VideoPlayer/test/TestDiscPip.cpp | 114 +++++++++++++++++
+ 3 files changed, 250 insertions(+)
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPipCope.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 2a44fe3cb48d5b3223d783c9b8a7d40954755c1d..c1822e16e44e750907ae9ba31003f0b8880e7104 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -45,6 +45,7 @@ set(HEADERS AudioSinkAE.h
+             PtsOffsetHistory.h
+             TimelineMap.h
+             TimelineScan.h
++            DiscPipCope.h
+             DiscPipLevels.h
+             DrainProgress.h
+             FileBitRate.h
+diff --git a/xbmc/cores/VideoPlayer/DiscPipCope.h b/xbmc/cores/VideoPlayer/DiscPipCope.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3000d3780483c08aef33d8df1868e839bc60e79c
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPipCope.h
+@@ -0,0 +1,135 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <deque>
++#include <optional>
++#include <utility>
++
++namespace KODI::DISCPIP
++{
++/*!
++ * \brief Hades: whether the machine can show the window of a disc and the film at once. Where it
++ *        cannot, the window goes, never the film.
++ *
++ * It looks at the last SPAN seconds of steady playback, while the window has pictures: from SETTLE
++ * after the first one that comes when it begins, after a seek or after a pause between two parts of
++ * the commentary. All times are in seconds of any clock that does not stop.
++ */
++class CCope
++{
++public:
++  static constexpr double SPAN{10.0};
++  static constexpr double SETTLE{5.0};
++  static constexpr double APART{1.0}; //!< between two pictures: the window was not there
++  static constexpr size_t PICTURES{48}; //!< of the window in SPAN, from which it is judged
++  static constexpr int FILM_PICTURES{24}; //!< of the film left out in SPAN: too many
++
++  enum class Verdict
++  {
++    COPES,
++    WINDOW_LATE, //!< more than half of the pictures of the window come too late to be shown
++    FILM_DROPS, //!< the film loses pictures while there is a window
++  };
++
++  //! What is asked of the film. The counts are since any moment
++  struct Film
++  {
++    int dropped{0}; //!< its pictures left out before they were shown
++    int skipped{0}; //!< those that were ready and that the display did not get in time
++    double fps{0.0}; //!< at the speed at which it plays
++    bool interlaced{false};
++    double displayFps{0.0};
++    bool covered{false}; //!< the interface is over the video: what is lost then is by it
++  };
++
++  //! It begins, or begins again
++  void Begin()
++  {
++    m_last.reset();
++    m_pictures.clear();
++    m_film.clear();
++  }
++
++  //! A picture of the window was ready in time, or not
++  void Picture(double now, bool late)
++  {
++    if (!m_last || now - *m_last > APART)
++    {
++      Begin();
++      m_from = now + SETTLE;
++    }
++    m_last = now;
++    if (now >= m_from)
++      m_pictures.push_back({now, late});
++  }
++
++  /*!
++   * \brief Whether the display has a refresh for each picture of the film. Where it has not, some
++   *        are skipped all the time, and that says nothing of the machine
++   */
++  static bool EveryPictureFits(const Film& film)
++  {
++    return film.fps > 0.0 && film.fps * (film.interlaced ? 2.0 : 1.0) <= film.displayFps * 1.01;
++  }
++
++  Verdict Look(double now, const Film& film)
++  {
++    const int dropped{Since(m_dropped, film.dropped)};
++    const int skipped{Since(m_skipped, film.skipped)};
++    const int lost{film.covered ? 0 : dropped + (EveryPictureFits(film) ? skipped : 0)};
++
++    while (!m_pictures.empty() && m_pictures.front().time < now - SPAN)
++      m_pictures.pop_front();
++    if (m_pictures.size() >= PICTURES &&
++        2 * static_cast<size_t>(std::ranges::count_if(m_pictures, &Shown::late)) >
++            m_pictures.size())
++      return Verdict::WINDOW_LATE;
++
++    if (!m_last || now < m_from || now - *m_last > APART)
++      return Verdict::COPES;
++    if (lost > 0)
++      m_film.push_back({now, lost});
++    while (!m_film.empty() && m_film.front().time < now - SPAN)
++      m_film.pop_front();
++    int all{0};
++    for (const Lost& some : m_film)
++      all += some.count;
++    return all >= FILM_PICTURES ? Verdict::FILM_DROPS : Verdict::COPES;
++  }
++
++private:
++  struct Shown
++  {
++    double time;
++    bool late;
++  };
++  struct Lost
++  {
++    double time;
++    int count;
++  };
++
++  //! What a count has more than the last time (one that is less has begun again)
++  static int Since(std::optional<int>& last, int count)
++  {
++    const int before{std::exchange(last, count).value_or(count)};
++    return std::max(0, count - before);
++  }
++
++  std::optional<double> m_last; //!< the last picture of the window
++  double m_from{0.0};
++  std::deque<Shown> m_pictures;
++  std::deque<Lost> m_film;
++  std::optional<int> m_dropped;
++  std::optional<int> m_skipped;
++};
++} // namespace KODI::DISCPIP
+diff --git a/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp b/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
+index 0f41f29e58717f24fffc3085bf16ad367141f9d3..f396b04e321f9b91ef31cf19a393efe972e8eceb 100644
+--- a/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h"
++#include "cores/VideoPlayer/DiscPipCope.h"
+ #include "cores/VideoPlayer/DiscPipLevels.h"
+ 
+ #include <algorithm>
+@@ -755,3 +756,116 @@ TEST(TestBlurayPipTail, WhatIsNoStream)
+   CTail::Picture before;
+   EXPECT_TRUE(tail.After(0x1B00, Bytes(184, 0x01), before).empty());
+ }
++
++// ------------------------------------------------------------------------- a machine that is slow
++
++namespace
++{
++using Verdict = CCope::Verdict;
++
++//! Seconds of film with the window over it. dropped and skipped: how many are lost each second
++Verdict Play(CCope& cope,
++             double& now,
++             double seconds,
++             CCope::Film& film,
++             int dropped,
++             int skipped,
++             bool window = true)
++{
++  for (const double end{now + seconds}; now < end; now += 0.5)
++  {
++    film.dropped += dropped * (static_cast<int>(now * 2) % 2);
++    film.skipped += skipped * (static_cast<int>(now * 2) % 2);
++    for (int n = 0; window && n < 12; ++n)
++      cope.Picture(now + n / 24.0, false);
++    if (const Verdict verdict{cope.Look(now + 0.49, film)}; verdict != Verdict::COPES)
++      return verdict;
++  }
++  return Verdict::COPES;
++}
++
++constexpr CCope::Film FILM{.dropped = 500, .skipped = 80, .fps = 23.976, .displayFps = 23.976};
++} // namespace
++
++TEST(TestDiscPipCope, TheWindowIsLate)
++{
++  CCope cope;
++  double now{100};
++  // all of them late while it settles: not judged
++  for (; now < 105; now += 1 / 24.0)
++    cope.Picture(now, true);
++  EXPECT_EQ(cope.Look(now, FILM), Verdict::COPES);
++  // one of three late: it copes
++  for (int n = 0; n < 480; ++n, now += 1 / 24.0)
++  {
++    cope.Picture(now, n % 3 == 0);
++    ASSERT_EQ(cope.Look(now, FILM), Verdict::COPES);
++  }
++  // two of three
++  bool late{false};
++  double began{now};
++  for (int n = 0; n < 480 && !late; ++n, now += 1 / 24.0)
++  {
++    cope.Picture(now, n % 3 != 0);
++    late = cope.Look(now, FILM) == Verdict::WINDOW_LATE;
++  }
++  EXPECT_TRUE(late);
++  EXPECT_LT(now - began, 10.0);
++}
++
++TEST(TestDiscPipCope, TheFilmLosesPictures)
++{
++  for (const auto& [dropped, skipped] : {std::pair{6, 0}, {0, 6}, {3, 3}})
++  {
++    CCope cope;
++    CCope::Film film{FILM};
++    double now{0};
++    // not while it settles, nor one now and then
++    EXPECT_EQ(Play(cope, now, 5, film, 12 * dropped, 12 * skipped), Verdict::COPES);
++    EXPECT_EQ(Play(cope, now, 60, film, dropped / 3, skipped / 3), Verdict::COPES);
++    // a count that begins again has lost none
++    film.dropped = film.skipped = 0;
++    EXPECT_EQ(Play(cope, now, 20, film, 0, 0), Verdict::COPES);
++    const double before{now};
++    EXPECT_EQ(Play(cope, now, 20, film, dropped, skipped), Verdict::FILM_DROPS);
++    EXPECT_LT(now - before, 10.0);
++  }
++}
++
++TEST(TestDiscPipCope, WhatIsNotOfTheWindow)
++{
++  // there is no window yet, or not now
++  CCope cope;
++  CCope::Film film{FILM};
++  double now{0};
++  EXPECT_EQ(Play(cope, now, 30, film, 12, 12, false), Verdict::COPES);
++  EXPECT_EQ(Play(cope, now, 4, film, 12, 12), Verdict::COPES);
++  EXPECT_EQ(Play(cope, now, 30, film, 12, 12, false), Verdict::COPES);
++  EXPECT_EQ(Play(cope, now, 4, film, 12, 12), Verdict::COPES);
++  EXPECT_EQ(Play(cope, now, 10, film, 0, 0), Verdict::COPES);
++
++  // the interface is over the video
++  film.covered = true;
++  EXPECT_EQ(Play(cope, now, 30, film, 12, 12), Verdict::COPES);
++  film.covered = false;
++  EXPECT_EQ(Play(cope, now, 30, film, 12, 12), Verdict::FILM_DROPS);
++
++  // the film has more pictures than the display has refreshes: some are skipped always
++  cope.Begin();
++  film.fps = 59.94;
++  EXPECT_EQ(Play(cope, now, 30, film, 0, 36), Verdict::COPES);
++  EXPECT_EQ(Play(cope, now, 30, film, 12, 36), Verdict::FILM_DROPS);
++
++  const auto fits{[](double fps, bool interlaced, double display)
++                  {
++                    return CCope::EveryPictureFits(
++                        {.fps = fps, .interlaced = interlaced, .displayFps = display});
++                  }};
++  EXPECT_TRUE(fits(23.976, false, 23.976));
++  EXPECT_TRUE(fits(24.0, false, 23.976));
++  EXPECT_TRUE(fits(25.0, true, 50.0));
++  EXPECT_FALSE(fits(25.0, true, 25.0));
++  EXPECT_FALSE(fits(59.94, false, 50.0));
++  EXPECT_FALSE(fits(23.976 * 1.5, false, 23.976));
++  EXPECT_FALSE(fits(0.0, false, 60.0));
++}
