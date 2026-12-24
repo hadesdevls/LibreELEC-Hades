@@ -181,5 +181,17 @@ for name in sorted(os.listdir(f'{ROOT}/xbmc/network/hadesweb')):
             mangled.append(name)
 check(not mangled, f'bridge: its headers are of C ({mangled})')
 
+# The log of Kodi is given to others: nothing in it says how somebody named a phone, a curve, a room or a file
+told = []
+for name in sorted(os.listdir(f'{ROOT}/xbmc/network/hadesweb')):
+    if name.endswith('.cpp'):
+        text = open(f'{ROOT}/xbmc/network/hadesweb/{name}', encoding='utf-8').read()
+        for line in re.findall(r'CLog::Log\w*\((?:"(?:\\.|[^"\\])*"|[^;"])*;', text):
+            given = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+            # (the name of the file of moments is Kodi's own)
+            if re.search(r'\border\.(by|text|name)\b|(\.|->)name\b|\bNameOf\(', given) or name != 'WebMoments.cpp' and re.search(r', name\b', given):
+                told.append((name, ' '.join(line.split())[:100]))
+check(not told, f'log: a name that somebody gave is written ({told})')
+
 print(f'{"FAILED" if failed else "PASSED"}: {failed} failed of {total} checks')
 sys.exit(failed != 0)
