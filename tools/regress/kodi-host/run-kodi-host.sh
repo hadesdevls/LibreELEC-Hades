@@ -4178,12 +4178,17 @@ STAGES="$STAGES mode48"
 # (2.0) what the debug log writes of a request, and the options of an address kept for that address: utils/LogPrivacy.h
 # and filesystem/OptionHeaders.h (netprivacy/netprivacy_test.cpp); where CCurlFile, CDVDDemuxFFmpeg and CWebServer take
 # them, in the source (netprivacy/netprivacy_src.py); Kodi's user agent, in full or minimal as the user chose it
-# (utils/UserAgent.h in netprivacy_test.cpp, its readers and its setting in netprivacy_src.py); and their mutants
+# (utils/UserAgent.h in netprivacy_test.cpp, its readers and its setting in netprivacy_src.py); (2.1) the addresses in
+# any line of the log, without their keys (utils/LogAddress.h and CHttpSourceMemory::ShortForLog() in
+# netprivacy/logaddress_test.cpp); and their mutants
 eval "build_before_netprivacy() $(declare -f build | tail -n +2)"
 build() {
   case $1 in
     netprivacy) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$2/xbmc" \
                   $H/netprivacy/netprivacy_test.cpp -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
+    logaddress) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$H/fix/credstubs" \
+                  -I "$H/fix/netstubs" -I "$2/xbmc" "$2/xbmc/filesystem/HttpSourceMemory.cpp" \
+                  "$H/netprivacy/logaddress_test.cpp" -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
     netprivacy_src) mkdir -p "$3" && cp $H/netprivacy/netprivacy_src.py "$3/t" ;;
     ptroom_src) mkdir -p "$3" && cp $H/audio/ptroom_src_check.py "$3/t" ;;
     *) build_before_netprivacy "$@" ;;
@@ -4192,7 +4197,7 @@ build() {
 eval "run_before_netprivacy() $(declare -f run | tail -n +2)"
 run() {
   case $1 in
-    netprivacy) "$3/t" ;;
+    netprivacy|logaddress) "$3/t" ;;
     netprivacy_src|ptroom_src) $RG_PY "$3/t" "$2" ;;
     *) run_before_netprivacy "$@" ;;
   esac
@@ -4200,17 +4205,17 @@ run() {
 eval "pass_re_before_netprivacy() $(declare -f pass_re | tail -n +2)"
 pass_re() {
   case $1 in
-    netprivacy) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
+    netprivacy|logaddress) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     netprivacy_src) echo '^NETPRIVACY-SRC PASSED$' ;;
     ptroom_src) echo '^PTROOM-SRC PASSED$' ;;
     *) pass_re_before_netprivacy "$@" ;;
   esac
 }
 eval "fail_re_before_netprivacy() $(declare -f fail_re | tail -n +2)"
-fail_re() { case $1 in netprivacy) echo '^FAIL: ' ;; *) fail_re_before_netprivacy "$@" ;; esac; }
+fail_re() { case $1 in netprivacy|logaddress) echo '^FAIL: ' ;; *) fail_re_before_netprivacy "$@" ;; esac; }
 stage_netprivacy() {
-  check netprivacy netprivacy_src
-  mutants netprivacy netprivacy_src
+  check netprivacy netprivacy_src logaddress
+  mutants netprivacy netprivacy_src logaddress
   mutants_clean
 }
 STAGES="$STAGES netprivacy"

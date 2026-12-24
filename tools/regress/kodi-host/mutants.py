@@ -8538,6 +8538,55 @@ MUTANTS += [
         'm_logger->debug("[OUT] {}: {}", name, value);')], {'netprivacy_src': 1}),
 ]
 
+# ---- (2.1) the addresses in the log, without their keys (utils/LogAddress.h), in netprivacy/logaddress_test.cpp
+LADR = 'xbmc/utils/LogAddress.h'
+MUTANTS += [
+    m('logaddress-keys-written', LADR,
+      [('  if (!std::ranges::all_of(word, IsAscii))\n', '  if (!word.empty())\n')], {'logaddress': 32}),
+    m('logaddress-secret-by-its-look', LADR,
+      [('        out += NamesASecret(name) ? std::string(NO_NAME) : ValueInAddress(value, depth);',
+        '        out += ValueInAddress(value, depth);')], {'logaddress': 2}),
+    m('logaddress-user-written', LADR,
+      [('    out += user.find(\':\') == std::string_view::npos ? "USERNAME@" : "USERNAME:PASSWORD@";',
+        '    out.append(user).append("@");')], {'logaddress': 4}),
+    m('logaddress-user-of-a-picture', LADR,
+      [(' && scheme != "image")', ')')], {'logaddress': 1}),
+    m('logaddress-inside-unseen', LADR,
+      [('  if (FindEncoded(value) == std::string_view::npos)\n    return NameForLog(value);',
+        '  if (!value.empty())\n    return NameForLog(value);')], {'logaddress': 4}),
+    m('logaddress-server-as-it-is', LADR,
+      [('  return DETAIL::FindEncoded(host) == std::string_view::npos ? std::string(host)',
+        '  return depth >= 0 ? std::string(host)')], {'logaddress': 7}),
+    m('logaddress-headers-written', LADR,
+      [('IsKnownOption(name) ? option.substr(name.size() + 1) : NO_NAME)', 'option.substr(name.size() + 1))')],
+      {'logaddress': 2}),
+    m('logaddress-ends-at-a-space', LADR, [('    if (start == at || start == from ||', '    if (at > 0 || start == from ||')],
+      {'logaddress': 3}),
+    m('logaddress-json-unseen', LADR, [('  std::size_t escaped = text.find(ESCAPED);', '  std::size_t escaped = NONE;')],
+      {'logaddress': 2}),
+    m('logaddress-quote-taken', LADR, [(" && !(quoted && text[end] == '\\'')", '')], {'logaddress': 1}),
+    m('logaddress-second-part-unseen', LADR, [('  if (scheme == "stack")\n', '  if (scheme.empty())\n')],
+      {'logaddress': 1}),
+    m('logaddress-behind-unseen', LADR,
+      [('  if (const std::size_t end = path.find("://"); end != std::string_view::npos)',
+        '  if (const std::size_t end = path.find("://"); end == 0)')], {'logaddress': 1}),
+    m('logaddress-behind-other-unseen', LADR,
+      [('  else if (rest.find("://") != std::string_view::npos ||\n           FindEncoded(rest)', '  else if (FindEncoded(rest)')],
+      {'logaddress': 2}),
+    m('logaddress-any-depth', LADR, [('  if (depth > 8)\n', '  if (depth > 99)\n', 2)], {'logaddress': 2}),
+    m('logaddress-episodes-hidden', LADR, [('  if (IsEpisode(word))\n', '  if (word.empty())\n')], {'logaddress': 1}),
+    m('logaddress-short-key', 'xbmc/filesystem/HttpSourceMemory.cpp',
+      [('           KODI::UTILS::LOG_PRIVACY::NameForLog(name);', '           name;')], {'logaddress': 3}),
+    m('logaddress-short-server', 'xbmc/filesystem/HttpSourceMemory.cpp',
+      [('KODI::UTILS::LOG_PRIVACY::HostForLog(host)', 'host')], {'logaddress': 1}),
+    m('logaddress-request-path', LPV, [('  return PathForLog(uri.substr(0, at)) +', '  return std::string(uri.substr(0, at)) +')],
+      {'logaddress': 1}),
+    m('logaddress-log-of-add-ons', 'xbmc/utils/log.cpp',
+      [('  auto message = KODI::UTILS::LOG_PRIVACY::TextForLog(fmt::vformat(format, args));\n  FormatLineBreaks(message);\n'
+        '  GetLogger(loggerName)', '  auto message = fmt::vformat(format, args);\n  FormatLineBreaks(message);\n'
+        '  GetLogger(loggerName)')], {'netprivacy_src': 1}),
+]
+
 # ---- (2.0) the passthrough audio codec copies only where its buffer has room (audio/ptroom_src_check.py)
 PTC = 'xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp'
 MUTANTS += [

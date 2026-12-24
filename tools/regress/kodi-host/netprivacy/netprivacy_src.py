@@ -13,9 +13,10 @@ writes the headers sent and received through it, and Kodi's log of FFmpeg the me
 headers. (2.0) Kodi's user agent: the full one as Kodi has always written it (CSysInfo::GetFullUserAgent(), the body of
 Kodi's GetUserAgent() byte for byte), or its minimal form where the user chose it (network.hadesminimaluseragent, off
 by default), read at each request by CCurlFile, the demuxer of FFmpeg and the RSS reader and given to add-ons as it is;
-the setting and its strings, translated in Estuary. One line per check,
-"ok: <check>" or "FAIL: <check>: <why>", then NETPRIVACY-SRC PASSED or NETPRIVACY-SRC FAILED (n). Each mutant of
-mutants.py that names this check takes one rule out, and the check of that rule must fail."""
+the setting and its strings, translated in Estuary. (2.1) CLog takes every line through
+utils/LogAddress.h. One line per check, "ok: <check>" or "FAIL: <check>: <why>", then NETPRIVACY-SRC PASSED or
+NETPRIVACY-SRC FAILED (n). Each mutant of mutants.py that names this check takes one rule out, and the check of that
+rule must fail."""
 import hashlib
 import os
 import re
@@ -166,10 +167,17 @@ check('webserver-added-headers-masked',
       'm_logger->debug("[OUT] {}: {}", name, KODI::UTILS::LOG_PRIVACY::ValueForLog(name, value));' in add,
       'the values of the headers of an answer are logged without LOG_PRIVACY')
 
+# ---- every line of the log, whoever writes it: the addresses in it without their keys (logaddress_test.cpp)
+log = read('xbmc/utils/log.cpp')
+check('log-lines-without-keys',
+      log.count('fmt::vformat(') == log.count('KODI::UTILS::LOG_PRIVACY::TextForLog(fmt::vformat(format, args));') == 2,
+      'CLog writes a line without TextForLog()')
+
 # ---- built with Kodi
 check('cmake-lists', re.search(r'^\s+LogPrivacy\.h$', read('xbmc/utils/CMakeLists.txt'), re.M) is not None and
+      re.search(r'^\s+LogAddress\.h$', read('xbmc/utils/CMakeLists.txt'), re.M) is not None and
       re.search(r'^\s+OptionHeaders\.h$', read('xbmc/filesystem/CMakeLists.txt'), re.M) is not None,
-      'LogPrivacy.h or OptionHeaders.h is not in the headers of its folder')
+      'LogPrivacy.h, LogAddress.h or OptionHeaders.h is not in the headers of its folder')
 
 # ---- (2.0) the user agent: in full as Kodi has always written it, or minimal where the user chose it
 # (the body of Kodi's CSysInfo::GetUserAgent() as Kodi has it, piers d3c8102: where Kodi changes it, it is read, and its
