@@ -15,7 +15,8 @@ shadow.png             the shadow below a panel or a card, border="96", 60 wider
 mask-*.png             the round corners of a picture, as its diffuse texture
 mask-continue.png      the same for a film in progress, whose left goes into its card
 over.png               the ground above the rows, once they move under the menu
-fade.png               the darkness below the name on a picture
+fade.png               the darkness at the foot of the controls of the player
+cardfade.png           the darkness below the year and the name on a card: both are read on a white picture
 guide-veil.png         the darkness on the picture behind the guide: the left side and all below the words
 bar.png                a thin line with round ends, border="5"
 rail.png               the line of a slider, as high as its knob, border="13,0,13,0"
@@ -88,6 +89,7 @@ for name, width, height, radius in (("wide", 760, 428, 40), ("poster", 520, 780,
     save(f"mask-{name}.png", cover(edge(width, height, radius)))
 
 down = np.linspace(0, 1, 256)[:, None]
+save("cardfade.png", np.repeat(0.86 * np.clip((down - 0.25) / 0.60, 0, 1) ** 1.2, 8, 1), (0, 0, 0))
 save("fade.png", np.repeat(0.78 * np.clip((down - 0.42) / 0.58, 0, 1) ** 1.35, 8, 1), (0, 0, 0))
 y = np.arange(230)[:, None] + 0.5
 save("over.png", np.repeat(1 - np.clip((y - 150) / 80, 0, 1) ** 0.8, 8, 1))

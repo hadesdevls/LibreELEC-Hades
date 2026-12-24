@@ -562,7 +562,7 @@ def check_card(xml):
             if g.findtext("visible") == "$PARAM[name_visible]"]
     check(len(text) == 1, "card text")
     shade, kicker, name = text[0].findall("control")
-    check(shade.findtext("texture") == "hades/fade.png" and
+    check(shade.findtext("texture") == "hades/cardfade.png" and
           shade.find("texture").get("diffuse") == "$PARAM[mask]" and
           kicker.findtext("label") == "$PARAM[kicker]" and kicker.find("scroll") is None,
           "card caption over a shade")
