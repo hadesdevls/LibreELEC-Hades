@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:48:50 +0000
+Subject: [PATCH] [Hades][Network] Limit what a client of JSON-RPC may send
+
+A WebSocket message in several frames may have 4 MB, as a request has.
+With more, the connection is closed and what was kept is freed.
+
+There may be 64 connections at once. For one more, the oldest that has
+asked for nothing yet makes room; if there is none, the new one is
+refused.
+---
+ xbmc/network/TCPServer.cpp           | 22 ++++++++++++++++++++++
+ xbmc/network/TCPServer.h             |  4 ++++
+ xbmc/network/websocket/WebSocket.cpp | 18 ++++++++++++++++++
+ xbmc/network/websocket/WebSocket.h   |  1 +
+ 4 files changed, 45 insertions(+)
+
+diff --git a/xbmc/network/TCPServer.cpp b/xbmc/network/TCPServer.cpp
+index e624e3858d2e56ca6d80b19276f91686d7f8c45d..56e9b35c0e95962fbdf4e64e695506f00b4242fe 100644
+--- a/xbmc/network/TCPServer.cpp
++++ b/xbmc/network/TCPServer.cpp
+@@ -78,6 +78,9 @@ constexpr size_t maxRequestBufferLength = 4 * 1024 * 1024;
+ // Output queued for a peer that has stopped reading, beyond which it is dropped
+ constexpr size_t maxQueuedOutput = 16 * 1024 * 1024;
+ 
++// Hades: remote controls, home automation and the web interface at once. Each may have a request that is not whole.
++constexpr size_t maxConnections = 64;
++
+ // Hades: the head of the request for a WebSocket, with what a browser puts in it
+ constexpr size_t maxHead = 16 * 1024;
+ 
+@@ -410,12 +413,21 @@ void CTCPServer::Process()
+             newconnection->m_socket = INVALID_SOCKET;
+           }
+ #endif
++          else if (m_connections.size() >= maxConnections && !MakeRoom())
++          {
++            // (said once until there is room again: whoever asks may ask again at once)
++            if (!std::exchange(m_full, true))
++              CLog::Log(LOGERROR, "JSONRPC Server: Refused a connection, there are {} already", maxConnections);
++            closesocket(newconnection->m_socket);
++            newconnection->m_socket = INVALID_SOCKET;
++          }
+           else
+           {
+             CLog::Log(LOGINFO, "JSONRPC Server: New connection added");
+             if (!SetNonBlocking(newconnection->m_socket))
+               CLog::Log(LOGWARNING, "JSONRPC Server: Could not make the connection non-blocking");
+             SuppressSigPipe(newconnection->m_socket);
++            m_full = false;
+             m_connections.push_back(std::move(newconnection));
+           }
+         }
+@@ -426,6 +438,16 @@ void CTCPServer::Process()
+   Deinitialize();
+ }
+ 
++bool CTCPServer::MakeRoom()
++{
++  const auto silent = std::ranges::find_if(m_connections, [](const auto& client) { return !client->m_opened; });
++  if (silent == m_connections.end())
++    return false;
++  (*silent)->Disconnect();
++  m_connections.erase(silent);
++  return true;
++}
++
+ void CTCPServer::Open(std::shared_ptr<CTCPClient>& client, const char* buffer, int length)
+ {
+   client->m_first.append(buffer, length);
+diff --git a/xbmc/network/TCPServer.h b/xbmc/network/TCPServer.h
+index 4ad0ac0e649a0d781b72b614c6839bcd26965092..376ee538381d3ce98468d41a58ea933d1cff6a5c 100644
+--- a/xbmc/network/TCPServer.h
++++ b/xbmc/network/TCPServer.h
+@@ -66,6 +66,9 @@ namespace JSONRPC
+     //! Hades: what a connection is for, by the first that comes of it: JSON, a WebSocket, or neither, and then it ends
+     void Open(std::shared_ptr<CTCPClient>& client, const char* buffer, int length);
+ 
++    //! Hades: ends the oldest connection that has asked for nothing yet, if there is one
++    bool MakeRoom();
++
+     class CTCPClient : public IClient
+     {
+     public:
+@@ -254,6 +257,7 @@ namespace JSONRPC
+     // Until when the listening sockets are left out of the select, after accept() found no
+     // descriptor or memory for a connection. The server thread's alone.
+     std::chrono::steady_clock::time_point m_acceptResume{};
++    bool m_full{false}; //!< Hades: a connection was refused, as there were too many
+ 
+     static std::shared_ptr<CTCPServer> ServerInstance;
+   };
+diff --git a/xbmc/network/websocket/WebSocket.cpp b/xbmc/network/websocket/WebSocket.cpp
+index 48b21622f3d062af1b2b01980dcee5d00b46087a..b903355111068c4033ad03cc849583829e0a9d76 100644
+--- a/xbmc/network/websocket/WebSocket.cpp
++++ b/xbmc/network/websocket/WebSocket.cpp
+@@ -30,6 +30,12 @@
+ 
+ #define LENGTH_MIN    0x2
+ 
++namespace
++{
++//! Hades: of a message in several frames, until the last one comes
++constexpr uint64_t MOST_MESSAGE = 4 * 1024 * 1024;
++} // namespace
++
+ CWebSocketFrame::CWebSocketFrame(const char* data, uint64_t length)
+ {
+   reset();
+@@ -381,6 +387,17 @@ const CWebSocketMessage* CWebSocket::Handle(const char* &buffer, size_t &length,
+         {
+           // The caller's buffer is used again before the rest of the message comes
+           frame->Keep();
++          // Hades: ... and that may never come
++          m_messageBytes += frame->GetFrameLength() + sizeof(CWebSocketFrame);
++          if (m_messageBytes > MOST_MESSAGE)
++          {
++            CLog::Log(LOGWARNING, "WebSocket: a message of more than {} bytes: closed", MOST_MESSAGE);
++            delete m_message;
++            m_message = NULL;
++            m_messageBytes = 0;
++            m_state = WebSocketStateClosed;
++            return NULL;
++          }
+           if (length > 0)
+             continue;
+           else
+@@ -389,6 +406,7 @@ const CWebSocketMessage* CWebSocket::Handle(const char* &buffer, size_t &length,
+ 
+         CWebSocketMessage *msg = m_message;
+         m_message = NULL;
++        m_messageBytes = 0;
+         return msg;
+       }
+ 
+diff --git a/xbmc/network/websocket/WebSocket.h b/xbmc/network/websocket/WebSocket.h
+index ed9beabf988ff477f8a58bf38768714e82e7f788..67894699f7766ac67708049129668bb29332ba30 100644
+--- a/xbmc/network/websocket/WebSocket.h
++++ b/xbmc/network/websocket/WebSocket.h
+@@ -132,6 +132,7 @@ protected:
+   int m_version;
+   WebSocketState m_state;
+   CWebSocketMessage *m_message;
++  uint64_t m_messageBytes{0}; //!< Hades: what the frames of the one that has not ended take
+ 
+   virtual CWebSocketFrame* GetFrame(const char* data, uint64_t length) = 0;
+   virtual CWebSocketFrame* GetFrame(WebSocketFrameOpcode opcode, const char* data = NULL, uint32_t length = 0, bool final = true, bool masked = false, int32_t mask = 0, int8_t extension = 0) = 0;
