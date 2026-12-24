@@ -1584,7 +1584,7 @@ run() {
     netcache) ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=16 timeout 1500 \
                 $RG_PY $D/check.py $D/t --jobs 6 --out $D/out ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
-    fontweight) $D/t $S/../../../packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf \
+    fontweight) $D/t $H/../../../packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf \
                   $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     scopes_gl) timeout 900 $D/t ;;
