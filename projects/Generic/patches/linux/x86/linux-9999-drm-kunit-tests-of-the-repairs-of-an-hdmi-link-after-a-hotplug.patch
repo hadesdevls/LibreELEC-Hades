@@ -20,16 +20,19 @@ Tests of the five patches before this one:
 - intel_hotplug (i915 display/tests): the real hotplug work with two
   HDMI connectors: an event while the retry of the other one is pending,
   or while the other one is looked at, retries of both, an event of the
-  same one, and events while the detection is off.
+  same one, another EDID without a disconnect, and events while the
+  detection is off. Its option selects the helpers that it uses, so that
+  it can be built without the tests of the DRM core.
 ---
  .../tests/amdgpu_dm_connector_test.c          | 524 ++++++++++++++++++
+ drivers/gpu/drm/i915/Kconfig.debug            |   1 +
  drivers/gpu/drm/i915/display/intel_hotplug.c  |  16 +
  drivers/gpu/drm/i915/display/intel_hotplug.h  |  16 +
  drivers/gpu/drm/i915/display/tests/Makefile   |   3 +-
- .../i915/display/tests/intel_hotplug_test.c   | 288 ++++++++++
+ .../i915/display/tests/intel_hotplug_test.c   | 321 ++++++++++
  drivers/gpu/drm/tests/Makefile                |   1 +
  .../drm/tests/drm_hdmi_descrambling_test.c    | 422 ++++++++++++++
- 7 files changed, 1269 insertions(+), 1 deletion(-)
+ 8 files changed, 1303 insertions(+), 1 deletion(-)
  create mode 100644 drivers/gpu/drm/i915/display/tests/intel_hotplug_test.c
  create mode 100644 drivers/gpu/drm/tests/drm_hdmi_descrambling_test.c
 
@@ -584,6 +587,18 @@ index 25e3e3823509..4b0eee47450e 100644
  	/* get_subconnector_type */
  	KUNIT_CASE(dm_test_subconnector_type_none),
  	KUNIT_CASE(dm_test_subconnector_type_vga),
+diff --git a/drivers/gpu/drm/i915/Kconfig.debug b/drivers/gpu/drm/i915/Kconfig.debug
+index dc43dcfbadb6..8504e79e9c94 100644
+--- a/drivers/gpu/drm/i915/Kconfig.debug
++++ b/drivers/gpu/drm/i915/Kconfig.debug
+@@ -223,6 +223,7 @@
+ config DRM_I915_KUNIT_TEST
+ 	tristate "KUnit tests for the drm i915 driver" if !KUNIT_ALL_TESTS
+ 	depends on DRM_I915 && KUNIT && DEBUG_FS
++	select DRM_KUNIT_TEST_HELPERS
+ 	default KUNIT_ALL_TESTS
+ 	help
+ 	  Choose this option to allow the driver to perform selftests under
 diff --git a/drivers/gpu/drm/i915/display/intel_hotplug.c b/drivers/gpu/drm/i915/display/intel_hotplug.c
 index 202b903d684a..b5a29988f880 100644
 --- a/drivers/gpu/drm/i915/display/intel_hotplug.c
@@ -653,10 +668,10 @@ index ad250974160f..19851a5e1b7c 100644
 +	intel_hotplug_test.o
 diff --git a/drivers/gpu/drm/i915/display/tests/intel_hotplug_test.c b/drivers/gpu/drm/i915/display/tests/intel_hotplug_test.c
 new file mode 100644
-index 000000000000..481a9e9ef5da
+index 000000000000..1c4dba127598
 --- /dev/null
 +++ b/drivers/gpu/drm/i915/display/tests/intel_hotplug_test.c
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,321 @@
 +// SPDX-License-Identifier: MIT
 +/*
 + * Hades: KUnit tests of the hotplug work of i915/xe (intel_hotplug.c) with two HDMI connectors: the
@@ -691,6 +706,7 @@ index 000000000000..481a9e9ef5da
 +	struct intel_connector connector;
 +	struct hpd_test *t;
 +	int retries;		/* looks that ask for another one after them */
++	bool changed;		/* the first look finds another EDID, still connected */
 +	unsigned int busy_ms;	/* time that a look takes */
 +	u32 meanwhile;		/* pins with an event during the next look */
 +	unsigned int looks;
@@ -728,7 +744,11 @@ index 000000000000..481a9e9ef5da
 +	if (pins)
 +		hpd_test_event(c->t, pins);
 +	msleep(c->busy_ms);
++	/* as intel_ddi_hotplug() asks for more looks at the SCDC of a sink */
++	connector->hdmi_scdc_recheck = connector->hotplug_retries < c->retries;
 +	WRITE_ONCE(c->looks, look + 1);
++	if (c->changed && !look)
++		return INTEL_HOTPLUG_CHANGED;
 +	return connector->hotplug_retries < c->retries ? INTEL_HOTPLUG_RETRY :
 +							  INTEL_HOTPLUG_UNCHANGED;
 +}
@@ -908,6 +928,33 @@ index 000000000000..481a9e9ef5da
 +	KUNIT_EXPECT_EQ(test, a->looks, 3);
 +}
 +
++/*
++ * A display that shows another EDID without a disconnect may drop the setup of its link after that:
++ * it is looked at again as often as one that comes back the same, and only where its encoder asks
++ */
++static void hpd_test_other_edid(struct kunit *test)
++{
++	struct hpd_test *t = test->priv;
++	struct hpd_test_connector *a = t->c[0], *b = t->c[1];
++	unsigned int look;
++
++	a->changed = true;
++	a->retries = 4;
++	b->changed = true;
++	hpd_test_event(t, hpd_test_pin(0));
++	KUNIT_ASSERT_GE(test, hpd_test_look(a, 0, jiffies, 2000), 0);
++	hpd_test_event(t, hpd_test_pin(1));
++	KUNIT_ASSERT_GE(test, hpd_test_look(b, 0, jiffies, 2000), 0);
++	for (look = 1; look <= 4; look++) {
++		hpd_test_expect_ms(test, hpd_test_look(a, look, a->at[look - 1], 3000),
++				   HPD_TEST_RETRY_MS - 10, HPD_TEST_RETRY_MS + HPD_TEST_SOON_MS);
++		KUNIT_EXPECT_EQ(test, a->retry[look], look);
++	}
++	msleep(1300);
++	KUNIT_EXPECT_EQ(test, a->looks, 5);
++	KUNIT_EXPECT_EQ(test, b->looks, 1);
++}
++
 +/* What waits while the detection is off comes when it is on again */
 +static void hpd_test_detection_off(struct kunit *test)
 +{
@@ -934,6 +981,7 @@ index 000000000000..481a9e9ef5da
 +	KUNIT_CASE_SLOW(hpd_test_event_during_pass),
 +	KUNIT_CASE_SLOW(hpd_test_two_deadlines),
 +	KUNIT_CASE_SLOW(hpd_test_event_of_the_same),
++	KUNIT_CASE_SLOW(hpd_test_other_edid),
 +	KUNIT_CASE_SLOW(hpd_test_detection_off),
 +	{}
 +};
