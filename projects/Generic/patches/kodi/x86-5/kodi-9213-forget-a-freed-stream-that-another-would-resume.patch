@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:53:23 +0000
+Subject: [PATCH] [Hades][ActiveAE] Forget a freed stream that another would
+ resume
+
+A stream that drains resumes the one registered to follow it. Stopping
+music as one song gives way to the next frees the second stream first. If
+the first one drained before it was freed too, the engine wrote to the
+stream that was gone.
+
+Clear the registration when a stream is discarded. Both steps run on the
+engine thread.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 2539197f9803ea25181b30cdf6e7378bf90312c4..dfc39599a138711c8cee65159a66d459f7ff79da 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2272,6 +2272,13 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
+         m_discardBufferPools.push_back((*it)->m_processingBuffers->GetResampleBuffers());
+         m_discardBufferPools.push_back((*it)->m_processingBuffers->GetAtempoBuffers());
+       }
++      // Hades: a stream still draining must not resume this one once it is gone
++      for (CActiveAEStream* other : m_streams)
++      {
++        std::unique_lock lock(other->m_streamLock);
++        if (other->m_streamSlave == stream)
++          other->m_streamSlave = nullptr;
++      }
+       CLog::Log(LOGDEBUG, "CActiveAE::DiscardStream - audio stream deleted");
+       m_stats.RemoveStream((*it)->m_id);
+       delete (*it);
