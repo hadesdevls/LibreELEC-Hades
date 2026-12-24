@@ -134,7 +134,7 @@ If the phone does not find that name, look for the address of the PC in the page
 **How long.** It lets one phone in, the first that comes with it, and ends 24 hours of the PC being on later, also for that phone. The file leaves the drive at the start that reads it. When the TV has a picture again, it says which phone came in and asks whether you want to leave it; with *Hades in your browser* on, *Phones that can control this TV* takes it away as well.
 
 - A file that cannot be used, because it has fewer letters or they repeat too much, is left there with the name `hades-key-not-read.txt`, and nobody gets in with it. The kernel log says it too (`hades-key: ...`).
-- The first start of an installation makes its storage again, so it leaves the file for the start after it. A start of the *Installer* entry does not take it either.
+- The first start of an installation makes its storage again, so it leaves the file for the start after it. A start of the *Install on a disk* entry does not take it either.
 - Windows does not show the boot partition of a system on a disk inside the PC, so by hand that needs a computer that does, such as one started with Linux from a USB drive. The installer does not need Windows to show it.
 - With the firewall set to Public nobody gets in, with a key or without it.
 - [Known limits](known-limits.md#hades-in-your-browser) says what a key does not protect from.
