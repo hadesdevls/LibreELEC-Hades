@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:24:15 +0000
+Subject: [PATCH] [Hades][Addons] Start Kodi when the add-on database can't be
+ written
+
+A rescan now stops at the first failed database call and keeps the
+catalog it had. The first scan has nothing to keep, so with a full disk
+one new or removed add-on folder was enough for Kodi to give up at
+startup and leave the TV without an interface.
+
+Publish what the database can still tell in the first scan. Add-ons
+without a readable record stay out until a later scan, so a disabled
+one is never enabled by mistake. System add-ons always load, because
+Kodi can't start without them. Later scans are as strict as before.
+
+Fixes: cdc4172223da ("[Hades][Addons] Publish a replacement only when registration succeeds")
+---
+ xbmc/addons/AddonManager.cpp | 33 ++++++++++++++++++++++++---------
+ 1 file changed, 24 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/addons/AddonManager.cpp b/xbmc/addons/AddonManager.cpp
+index 680144fd850cebb2167d9affa513f9551da4815c..5e86306e41219ba14c7784a25b3f4eaf75725829 100644
+--- a/xbmc/addons/AddonManager.cpp
++++ b/xbmc/addons/AddonManager.cpp
+@@ -803,22 +803,37 @@ bool CAddonMgr::FindAddons()
+       installed.erase(id);
+   }
+ 
+-  // Sync with db
+-  if (!m_database->SyncInstalled(installed, m_systemAddons, m_optionalSystemAddons))
++  // Sync with db. A failed rescan keeps the published catalog. At startup there
++  // is none, and Kodi must also start with a full disk or a damaged database.
++  const bool startup = m_publishedScan == 0;
++  if (!m_database->SyncInstalled(installed, m_systemAddons, m_optionalSystemAddons) && !startup)
+     return false;
+-  for (const auto& [_, addon] : installedAddons)
++
++  // A failed read must never turn disabled entries into enabled ones.
++  std::map<std::string, AddonDisabledReason, std::less<>> tmpDisabled;
++  const bool disabledKnown = m_database->GetDisabled(tmpDisabled);
++  if (!disabledKnown && !startup)
++    return false;
++
++  for (auto it = installedAddons.begin(); it != installedAddons.end();)
+   {
+-    if (!m_database->GetInstallData(addon))
++    const auto& [id, addon] = *it;
++    const bool recorded = m_database->GetInstallData(addon);
++    if (!recorded && !startup)
+       return false;
++    // Without its record nobody knows whether an add-on is disabled. Leave it out
++    // until a later scan can tell, except what Kodi needs to start.
++    if (!(recorded && disabledKnown) && !m_systemAddons.contains(id))
++    {
++      CLog::Log(LOGERROR, "ADDONS: '{}' is left out, its record can't be read or written", id);
++      it = installedAddons.erase(it);
++      continue;
++    }
+     CLog::Log(LOGINFO, "Addon Manager: Found addon: '{} v{}'", addon->ID(),
+               addon->Version().asString());
++    ++it;
+   }
+ 
+-  // A failed read must never turn disabled entries into enabled ones.
+-  std::map<std::string, AddonDisabledReason, std::less<>> tmpDisabled;
+-  if (!m_database->GetDisabled(tmpDisabled))
+-    return false;
+-
+   installedAddons.merge(retained);
+   m_installedAddons = std::move(installedAddons);
+   m_publishedScan = scan;
