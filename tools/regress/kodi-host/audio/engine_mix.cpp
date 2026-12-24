@@ -1183,6 +1183,7 @@ struct LocalPicker
   bool inspect{false};
   int changed{0};
   int reports{0};
+  int neutral{0};
   int previews{0};
   int loads{0};
   CPcmControl::Ticket last;
@@ -1202,6 +1203,7 @@ struct LocalPicker
   std::string Pick() const { return "/local.txt"; }
   void Changed() { ++changed; }
   void Report(const AE::PEQ::Import::Result&) { ++reports; }
+  void Neutral() { ++neutral; }
   std::optional<AE::PEQ::Import::Result> Load(CPcmControl::Ticket ticket, const std::string&)
   {
     last = ticket;
@@ -1281,6 +1283,14 @@ TEST(AudioMix, EqualizerRequiresCurrentPreview)
   EXPECT_EQ(1, ui.reports);
   EXPECT_EQ(second, control.Selected(0));
   EXPECT_FALSE(control.Cancel(ui.last));
+  // A file that changes nothing is neither applied nor taken for a failure.
+  const int previews = ui.previews;
+  ui.contents = "Preamp: 0 dB\nFilter: OFF PK Fc 100 Hz Gain 3 dB Q 1";
+  edit();
+  EXPECT_EQ(1, ui.neutral);
+  EXPECT_EQ(previews, ui.previews);
+  EXPECT_EQ(1, ui.reports);
+  EXPECT_EQ(second, control.Selected(0));
   ui.choice = Action::UNDO;
   edit();
   EXPECT_EQ(first, control.Selected(0));
@@ -1555,6 +1565,40 @@ TEST(AudioMix, DecodedPeaksKeepTheFilter)
       out->Return();
     }
   }
+}
+
+// Where the preamp is not enough, the choice carries the volume that the user
+// agreed to lower. The loudest tone then reaches full scale and no more.
+TEST(AudioMix, ABoostPlaysWithTheVolumeLowered)
+{
+  auto format = Stereo(AE_FMT_FLOAT);
+  Mixer mixer;
+  CActiveAEBufferPool pool(format);
+  Input first(format, 1, mixer);
+  Input second(format, 2, mixer);
+  ASSERT_TRUE(pool.Create(10));
+  ASSERT_TRUE(mixer.Prepare(format, first, second));
+  second.Park();
+  auto effect = Profile(format, format, "Filter: ON PK Fc 1000 Hz Gain 6 dB Q 1");
+  ASSERT_TRUE(effect);
+  mixer.Effect(std::move(effect));
+  float loudest = 0;
+  for (int block = 0; block < 40; ++block)
+  {
+    auto* in = pool.GetFreeBuffer();
+    ASSERT_TRUE(first.Queue(in, 0));
+    for (int i = 0; i < FRAMES; ++i)
+      for (int ch = 0; ch < 2; ++ch)
+        reinterpret_cast<float*>(in->pkt->data[0])[2 * i + ch] =
+            std::sin(2 * M_PI * 1000 * (block * FRAMES + i) / 48000);
+    auto* out = mixer.Step();
+    ASSERT_TRUE(out);
+    ASSERT_TRUE(out->HasPcmPair());
+    for (int i = 0; i < FRAMES && block >= 20; ++i)
+      loudest = std::max(loudest, std::abs(Sample(out->ForPcmWrite(17), i, 0)));
+    out->Return();
+  }
+  EXPECT_NEAR(1, loudest, 0.005);
 }
 
 extern IAE* g_testActiveAE;
