@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Tue, 13 Oct 2026 22:27:09 +0100
+Subject: [PATCH] [Util] Find the playlists folder wherever the user keeps it
+ (#29726)
+
+* [Util] Find the playlists folder wherever the user keeps it
+
+The UPnP server, the remote access check in CFileUtils and the music
+and video playability checks recognised the playlists folder by its
+default location, special://profile/playlists/. Once a user moved their
+playlists, the UPnP server gave a playlist the video sources as its
+parent and loaded no thumbnails for a playlists folder, and every check
+still took the old default folder for the playlists folder. The
+playability checks carried a second, hand-built test against the
+setting to make up for it.
+
+CUtil::IsInPlaylistsFolder() answers from the setting, through the
+section's special:// path or the folders it resolves to, and every
+check uses it. CUtil::PlaylistsPathOf() names special://musicplaylists/
+and special://videoplaylists/ once.
+
+A music check now takes the mixed playlists folder as the video check
+already did, since special://musicplaylists/ resolves to it as well.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* [Util] Wrap the two playlist folder lines that passed 100 columns
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* [Util] Count nothing as a playlists folder while the playlists path is empty
+
+With the setting empty the playlists folders come out as the relative paths
+"music", "video" and "mixed", and IsInPlaylistsFolder() matched any relative
+path under them. CFileUtils::RemoteAccessAllowed() then allowed "music/..."
+to a remote client.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 0a18f1848bce2f479b59e27597a740f65a689ad6)
+
+Hades: the enum of the sections comes from 4c97c8c, which names them all
+over Kodi and is not taken. The folder itself counts too, with or
+without a slash at its end, and in any case, as these paths were
+compared before, so that a remote client that asks for
+special://musicplaylists is still answered.
+---
+ xbmc/Util.cpp                       | 70 ++++++++++++++++++++++++-----
+ xbmc/Util.h                         |  9 ++++
+ xbmc/media/CMakeLists.txt           |  1 +
+ xbmc/media/MediaSection.h           | 25 +++++++++++
+ xbmc/music/MusicUtils.cpp           | 12 ++---
+ xbmc/network/upnp/UPnPServer.cpp    |  8 ++--
+ xbmc/test/TestUtil.cpp              | 18 ++++++++
+ xbmc/utils/FileUtils.cpp            |  8 ++--
+ xbmc/utils/test/TestFileUtils.cpp   |  2 +
+ xbmc/video/guilib/VideoGUIUtils.cpp | 13 +-----
+ 10 files changed, 124 insertions(+), 42 deletions(-)
+ create mode 100644 xbmc/media/MediaSection.h
+
+diff --git a/xbmc/Util.cpp b/xbmc/Util.cpp
+index ce299c7945e9b9fe10e65fae4ce3f201bf28f405..2fe9dc31fc9f16fe332af86cb82d75dbe83d1dda 100644
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -1369,9 +1369,11 @@ std::string CUtil::TranslateSpecialSource(const std::string &strSpecial)
+     else if (StringUtils::StartsWithNoCase(strSpecial, "$screenshots"))
+       return URIUtils::AddFileToFolder("special://screenshots/", strSpecial.substr(12));
+     else if (StringUtils::StartsWithNoCase(strSpecial, "$musicplaylists"))
+-      return URIUtils::AddFileToFolder("special://musicplaylists/", strSpecial.substr(15));
++      return URIUtils::AddFileToFolder(PlaylistsPathOf(KODI::MEDIA::MediaSection::MUSIC),
++                                       strSpecial.substr(15));
+     else if (StringUtils::StartsWithNoCase(strSpecial, "$videoplaylists"))
+-      return URIUtils::AddFileToFolder("special://videoplaylists/", strSpecial.substr(15));
++      return URIUtils::AddFileToFolder(PlaylistsPathOf(KODI::MEDIA::MediaSection::VIDEO),
++                                       strSpecial.substr(15));
+     else if (StringUtils::StartsWithNoCase(strSpecial, "$cdrips"))
+       return URIUtils::AddFileToFolder("special://cdrips/", strSpecial.substr(7));
+     // this one will be removed post 2.0
+@@ -1381,22 +1383,66 @@ std::string CUtil::TranslateSpecialSource(const std::string &strSpecial)
+   return strSpecial;
+ }
+ 
+-std::string CUtil::MusicPlaylistsLocation()
++namespace
++{
++//! The folders holding the playlists of \p section: its own, and the mixed one
++std::vector<std::string> PlaylistsFoldersOf(KODI::MEDIA::MediaSection section)
+ {
+   const std::string path = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH);
+-  std::vector<std::string> vec;
+-  vec.push_back(URIUtils::AddFileToFolder(path, "music"));
+-  vec.push_back(URIUtils::AddFileToFolder(path, "mixed"));
+-  return XFILE::CMultiPathDirectory::ConstructMultiPath(vec);
++  return {URIUtils::AddFileToFolder(path, section == KODI::MEDIA::MediaSection::MUSIC ? "music"
++                                                                                      : "video"),
++          URIUtils::AddFileToFolder(path, "mixed")};
++}
++} // namespace
++
++std::string CUtil::MusicPlaylistsLocation()
++{
++  return XFILE::CMultiPathDirectory::ConstructMultiPath(
++      PlaylistsFoldersOf(KODI::MEDIA::MediaSection::MUSIC));
+ }
+ 
+ std::string CUtil::VideoPlaylistsLocation()
+ {
+-  const std::string path = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH);
+-  std::vector<std::string> vec;
+-  vec.push_back(URIUtils::AddFileToFolder(path, "video"));
+-  vec.push_back(URIUtils::AddFileToFolder(path, "mixed"));
+-  return XFILE::CMultiPathDirectory::ConstructMultiPath(vec);
++  return XFILE::CMultiPathDirectory::ConstructMultiPath(
++      PlaylistsFoldersOf(KODI::MEDIA::MediaSection::VIDEO));
++}
++
++std::string CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection section)
++{
++  switch (section)
++  {
++    case KODI::MEDIA::MediaSection::MUSIC:
++      return "special://musicplaylists/";
++    case KODI::MEDIA::MediaSection::VIDEO:
++      return "special://videoplaylists/";
++    default:
++      return {};
++  }
++}
++
++bool CUtil::IsInPlaylistsFolder(const std::string& path, KODI::MEDIA::MediaSection section)
++{
++  const std::string playlists{PlaylistsPathOf(section)};
++  if (playlists.empty())
++    return false;
++  // Hades: the folder itself too, with or without a slash at its end, and in any case, as these
++  // paths were compared before: a remote client may write them its own way
++  std::string child{path};
++  URIUtils::AddSlashAtEnd(child);
++  const auto isUnder = [&child](std::string folder)
++  {
++    URIUtils::AddSlashAtEnd(folder);
++    return StringUtils::StartsWithNoCase(child, folder);
++  };
++  if (isUnder(playlists))
++    return true;
++  // With no playlists path set the folders are relative paths, which name no place
++  if (CServiceBroker::GetSettingsComponent()
++          ->GetSettings()
++          ->GetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH)
++          .empty())
++    return false;
++  return std::ranges::any_of(PlaylistsFoldersOf(section), isUnder);
+ }
+ 
+ void CUtil::DeleteMusicDatabaseDirectoryCache()
+diff --git a/xbmc/Util.h b/xbmc/Util.h
+index c07ed0986552d3702fda737a3ba8a8f61cd28bc6..7441a98fc21c47982725afab23f24c1f826d68e7 100644
+--- a/xbmc/Util.h
++++ b/xbmc/Util.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "MediaSource.h" // Definition of std::vector<CMediaSource>
++#include "media/MediaSection.h"
+ #include "utils/Digest.h"
+ #include "utils/LanguageTag.h"
+ #include "utils/RegExp.h"
+@@ -186,6 +187,14 @@ public:
+   static std::string MusicPlaylistsLocation();
+   static std::string VideoPlaylistsLocation();
+ 
++  //! \brief The path listing the playlists of \p section: special://musicplaylists/ or
++  //! special://videoplaylists/. Empty for a section without playlists of its own.
++  static std::string PlaylistsPathOf(KODI::MEDIA::MediaSection section);
++
++  //! \brief Whether \p path lies in the playlists folder of \p section, under its special:// path or
++  //! the folders that path resolves to, wherever the user keeps playlists.
++  static bool IsInPlaylistsFolder(const std::string& path, KODI::MEDIA::MediaSection section);
++
+   static void GetSkinThemes(std::vector<std::string>& vecTheme);
+   static void GetRecursiveListing(const std::string& strPath, CFileItemList& items, const std::string& strMask, unsigned int flags = 0 /* DIR_FLAG_DEFAULTS */);
+   static void GetRecursiveDirsListing(const std::string& strPath, CFileItemList& items, unsigned int flags = 0 /* DIR_FLAG_DEFAULTS */);
+diff --git a/xbmc/media/CMakeLists.txt b/xbmc/media/CMakeLists.txt
+index 76b07376840453541c1e36271a47c6c8fccb012b..b2110bfbbb19486c9eac91b0f368d2a2528b34c9 100644
+--- a/xbmc/media/CMakeLists.txt
++++ b/xbmc/media/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(SOURCES MediaType.cpp)
+ 
+ set(HEADERS MediaLockState.h
++            MediaSection.h
+             MediaType.h)
+ 
+ core_add_library(media)
+diff --git a/xbmc/media/MediaSection.h b/xbmc/media/MediaSection.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5bb73633924d196f3b46de2ffb010d06e2acec7d
+--- /dev/null
++++ b/xbmc/media/MediaSection.h
+@@ -0,0 +1,25 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI::MEDIA
++{
++
++//! \brief A section of Kodi, each with sources of its own.
++enum class MediaSection
++{
++  VIDEO,
++  MUSIC,
++  PICTURES,
++  FILES,
++  PROGRAMS,
++  GAMES,
++};
++
++} // namespace KODI::MEDIA
+diff --git a/xbmc/music/MusicUtils.cpp b/xbmc/music/MusicUtils.cpp
+index 7ceceae2508784b1bc3ba4150fde00609363e7c4..b36e7c91838caec174347f71f7daeb3d465e1a0c 100644
+--- a/xbmc/music/MusicUtils.cpp
++++ b/xbmc/music/MusicUtils.cpp
+@@ -14,6 +14,7 @@
+ #include "PartyModeManager.h"
+ #include "PlayListPlayer.h"
+ #include "ServiceBroker.h"
++#include "Util.h"
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlay.h"
+@@ -61,6 +62,7 @@
+ 
+ using namespace KODI;
+ using namespace KODI::VIDEO;
++using KODI::MEDIA::MediaSection;
+ using namespace MUSIC_INFO;
+ using namespace XFILE;
+ using namespace std::chrono_literals;
+@@ -991,15 +993,7 @@ bool IsItemPlayable(const CFileItem& item)
+     if (StringUtils::StartsWithNoCase(item.GetMimeType(), "audio/"))
+       return true;
+ 
+-    if (StringUtils::StartsWithNoCase(item.GetPath(), "special://musicplaylists/") ||
+-        StringUtils::StartsWithNoCase(item.GetPath(), "special://profile/playlists/music/"))
+-      return true;
+-
+-    // Has user changed default playlists location and the list is located there?
+-    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-    std::string path = settings->GetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH);
+-    StringUtils::TrimRight(path, "/");
+-    if (StringUtils::StartsWith(item.GetPath(), StringUtils::Format("{}/music/", path)))
++    if (CUtil::IsInPlaylistsFolder(item.GetPath(), MediaSection::MUSIC))
+       return true;
+ 
+     if (!item.IsFolder() && !item.HasMusicInfoTag())
+diff --git a/xbmc/network/upnp/UPnPServer.cpp b/xbmc/network/upnp/UPnPServer.cpp
+index 47b6e230f48ea6990a0d166086ab217d35ab29dc..b9c23aa8314faadb7ea2e21bb75ecdd72f54b306 100644
+--- a/xbmc/network/upnp/UPnPServer.cpp
++++ b/xbmc/network/upnp/UPnPServer.cpp
+@@ -719,9 +719,9 @@ NPT_Result CUPnPServer::OnBrowseMetadata(PLT_ActionReference& action,
+         parent = "library://video/";
+       else if (StringUtils::StartsWithNoCase(child_id, "sources://video/"))
+         parent = "library://video/";
+-      else if (StringUtils::StartsWithNoCase(child_id, "special://profile/playlists/music/"))
++      else if (CUtil::IsInPlaylistsFolder(child_id, KODI::MEDIA::MediaSection::MUSIC))
+         parent = "special://musicplaylists/";
+-      else if (StringUtils::StartsWithNoCase(child_id, "special://profile/playlists/video/"))
++      else if (CUtil::IsInPlaylistsFolder(child_id, KODI::MEDIA::MediaSection::VIDEO))
+         parent = "special://videoplaylists/";
+       else
+         parent = "sources://video/"; // this can only match video sources
+@@ -899,13 +899,13 @@ NPT_Result CUPnPServer::BuildResponse(PLT_ActionReference& action,
+ 
+   if (URIUtils::IsVideoDb(items.GetPath()) ||
+       StringUtils::StartsWithNoCase(items.GetPath(), "library://video/") ||
+-      StringUtils::StartsWithNoCase(items.GetPath(), "special://profile/playlists/video/"))
++      CUtil::IsInPlaylistsFolder(items.GetPath(), KODI::MEDIA::MediaSection::VIDEO))
+   {
+ 
+     thumb_loader = NPT_Reference<CThumbLoader>(new CVideoThumbLoader());
+   }
+   else if (URIUtils::IsMusicDb(items.GetPath()) ||
+-           StringUtils::StartsWithNoCase(items.GetPath(), "special://profile/playlists/music/"))
++           CUtil::IsInPlaylistsFolder(items.GetPath(), KODI::MEDIA::MediaSection::MUSIC))
+   {
+ 
+     thumb_loader = NPT_Reference<CThumbLoader>(new CMusicThumbLoader());
+diff --git a/xbmc/test/TestUtil.cpp b/xbmc/test/TestUtil.cpp
+index aa05c0f6d78bdf3ef082a40cf77b2d163260d474..c6090ab13f77320204fa23ab1e46bbd6715173ae 100644
+--- a/xbmc/test/TestUtil.cpp
++++ b/xbmc/test/TestUtil.cpp
+@@ -62,6 +62,24 @@ TEST(TestUtil, GetQualifiedFilename)
+   EXPECT_EQ(file, "smb://foo/bar/");
+ }
+ 
++TEST(TestUtil, IsInPlaylistsFolderFollowsThePlaylistsSetting)
++{
++  using KODI::MEDIA::MediaSection;
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const std::string original{settings->GetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH)};
++  settings->SetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH, "special://temp/lists/");
++
++  EXPECT_TRUE(CUtil::IsInPlaylistsFolder("special://temp/lists/video/a.m3u", MediaSection::VIDEO));
++  EXPECT_FALSE(CUtil::IsInPlaylistsFolder("special://temp/lists/video/a.m3u", MediaSection::MUSIC));
++  EXPECT_TRUE(CUtil::IsInPlaylistsFolder("special://temp/lists/mixed/a.m3u", MediaSection::MUSIC));
++  EXPECT_TRUE(CUtil::IsInPlaylistsFolder("special://musicplaylists/a.xsp", MediaSection::MUSIC));
++  EXPECT_FALSE(
++      CUtil::IsInPlaylistsFolder("special://profile/playlists/video/a.m3u", MediaSection::VIDEO));
++  EXPECT_FALSE(CUtil::IsInPlaylistsFolder("special://temp/lists/video/a.m3u", MediaSection::FILES));
++
++  settings->SetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH, original);
++}
++
+ TEST(TestUtil, MakeLegalPath)
+ {
+   std::string path;
+diff --git a/xbmc/utils/FileUtils.cpp b/xbmc/utils/FileUtils.cpp
+index 567890ec40f69ad07cb310669562d8236f239ed2..5c8e422a8e880051765741e0810c1dd33504399f 100644
+--- a/xbmc/utils/FileUtils.cpp
++++ b/xbmc/utils/FileUtils.cpp
+@@ -39,6 +39,7 @@
+ #include <vector>
+ 
+ using namespace XFILE;
++using KODI::MEDIA::MediaSection;
+ 
+ bool CFileUtils::DeleteItem(const std::string &strPath)
+ {
+@@ -122,11 +123,8 @@ bool CFileUtils::RemoteAccessAllowed(const std::string &strPath)
+     return true;
+   else if (StringUtils::StartsWithNoCase(realPath, "sources://video"))
+     return true;
+-  else if (StringUtils::StartsWithNoCase(realPath, "special://musicplaylists"))
+-    return true;
+-  else if (StringUtils::StartsWithNoCase(realPath, "special://profile/playlists"))
+-    return true;
+-  else if (StringUtils::StartsWithNoCase(realPath, "special://videoplaylists"))
++  else if (CUtil::IsInPlaylistsFolder(realPath, MediaSection::MUSIC) ||
++           CUtil::IsInPlaylistsFolder(realPath, MediaSection::VIDEO))
+     return true;
+   else if (StringUtils::StartsWithNoCase(realPath, "special://skin"))
+     return true;
+diff --git a/xbmc/utils/test/TestFileUtils.cpp b/xbmc/utils/test/TestFileUtils.cpp
+index 8df96a0c6847be25d7deb864f64e5a3686a6ad6b..f6b611066444f3cefe708de0a42c8182ef3bff98 100644
+--- a/xbmc/utils/test/TestFileUtils.cpp
++++ b/xbmc/utils/test/TestFileUtils.cpp
+@@ -52,6 +52,8 @@ TEST(TestFileUtils, AnEmptyPlaylistsPathSharesNothing)
+ 
+   settings->SetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH, "");
+   EXPECT_FALSE(CFileUtils::RemoteAccessAllowed("special://temp/remote-access.txt"));
++  EXPECT_FALSE(CFileUtils::RemoteAccessAllowed("music/remote-access.m3u"));
++  EXPECT_FALSE(CFileUtils::RemoteAccessAllowed("mixed/remote-access.m3u"));
+ 
+   settings->SetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH, "special://temp/playlists/");
+   EXPECT_TRUE(CFileUtils::RemoteAccessAllowed("special://temp/playlists/remote-access.m3u"));
+diff --git a/xbmc/video/guilib/VideoGUIUtils.cpp b/xbmc/video/guilib/VideoGUIUtils.cpp
+index 1374ebb79ec7916669e31bf753ede12bb2c7a02e..37953f64da4048e32c1fdc6c189ada481ac39594 100644
+--- a/xbmc/video/guilib/VideoGUIUtils.cpp
++++ b/xbmc/video/guilib/VideoGUIUtils.cpp
+@@ -35,7 +35,6 @@
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/MediaSettings.h"
+-#include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/IRunnable.h"
+ #include "utils/FileUtils.h"
+@@ -631,17 +630,7 @@ bool IsItemPlayable(const CFileItem& item)
+     if (StringUtils::StartsWithNoCase(item.GetMimeType(), "video/"))
+       return true;
+ 
+-    if (StringUtils::StartsWithNoCase(item.GetPath(), "special://videoplaylists/") ||
+-        StringUtils::StartsWithNoCase(item.GetPath(), "special://profile/playlists/video/") ||
+-        StringUtils::StartsWithNoCase(item.GetPath(), "special://profile/playlists/mixed/"))
+-      return true;
+-
+-    // Has user changed default playlists location and the list is located there?
+-    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-    std::string path = settings->GetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH);
+-    StringUtils::TrimRight(path, "/");
+-    if (StringUtils::StartsWith(item.GetPath(), StringUtils::Format("{}/video/", path)) ||
+-        StringUtils::StartsWith(item.GetPath(), StringUtils::Format("{}/mixed/", path)))
++    if (CUtil::IsInPlaylistsFolder(item.GetPath(), KODI::MEDIA::MediaSection::VIDEO))
+       return true;
+ 
+     if (!item.IsFolder() && !item.HasVideoInfoTag())
