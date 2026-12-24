@@ -10,11 +10,12 @@
 # them what ArgyllCMS does, not that a real one answers this way.
 #
 # A meter is asked with out(bytes) and answers with (seconds that it took, bytes) for its endpoint 0x81, or None for
-# nothing at all.
+# nothing at all. The Spyder 4 and 5 are asked by control requests: what they have to say after one is in `later`.
 import math
 import random
 import struct
 import threading
+import zlib
 
 import physics
 
@@ -41,11 +42,13 @@ HID_REPORT = bytes((0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x19, 0x01, 0x29, 
 class Meter:
     vendor = product = 0
     noise = 0.0
+    busy = 0  # how many times it is another program's when it is asked for
 
     def __init__(self, screen, seed=1):
         self.screen = screen  # anything with light(), and .covered and .room
         self.random = random.Random(seed)
         self.lock = threading.Lock()
+        self.later = []  # (seconds, bytes) for the endpoint 0x81, after a control request
 
     def seen(self, sensor):
         """what a sensor sees of the screen"""
@@ -337,6 +340,93 @@ class Spyder2024(SpyderX2):
     high = 0b0011111
 
 
+class Spyder5(Meter):
+    """seven sensors, each of which gives a frequency; what each of them sees, in its memory"""
+    vendor, product = 0x085c, 0x0500
+    version, bits = 10, 1
+    where, order = 0x12c, '<'  # of its memory: the sensors
+    places = (1, 0, 5, 2, 7, 6, 4)  # what each of them has among the eight numbers of an answer
+    SCALE = 1000
+
+    def __init__(self, screen, seed=1):
+        super().__init__(screen, seed)
+        # Hz for each mW/m2/sr/nm, times nm, over 8.125; and what it is at 380, 390... 780 nm is what it knows of them
+        self.sensors = [physics.mix((40.0, s)) for s in physics.SEVEN]
+        self.bent = 0.0  # how far from a straight line it is, and says that it is: of Y at 100 cd/m2
+        self.asked, self.wrong = [], []
+        self.memory = self.made()
+
+    def config(self):
+        return config([(0, (255, 0, 0, b'', ((0x81, 3, 8, 10),)))])
+
+    def device(self):
+        return device(self.vendor, self.product, 255)
+
+    def made(self):
+        out = bytearray(1024)
+        out[5], out[6] = self.version, self.bits
+        out[8:16] = b'87654321'
+        struct.pack_into('>H', out, 21, self.SCALE)
+        straight = [[1.0 if i == k else 0.0 for k in range(9)] for i in range(3)]
+        for i in range(3):
+            straight[i][6 + i] = self.bent / 100.0  # (of its own square)
+        struct.pack_into('>27f', out, 60, *(v for row in straight for v in row))
+        for j, sensor in enumerate(self.sensors):
+            struct.pack_into(self.order + '41H', out, self.where + 82 * j, *(int(sensor[10 * i] * self.SCALE + 0.5) for i in range(41)))
+        return self.sign(out)
+
+    @staticmethod
+    def sign(memory):
+        struct.pack_into('>I', memory, 1020, zlib.crc32(bytes(memory[:1020])))
+        return memory
+
+    def hertz(self, j):
+        return 8.125 * self.seen(self.sensors[j])
+
+    def reading(self, clocks):
+        """of each sensor, the clock of its last edge and of its first one, and how many there were"""
+        three = [[0] * 8 for _ in range(3)]
+        for j, place in enumerate(self.places):
+            rate = self.hertz(j)
+            first = self.random.random() / rate if rate > 0.0 else 1e9
+            edges = int((clocks / 1e6 - first) * rate) + 1 if first < clocks / 1e6 else 0
+            if edges:
+                values = int((first + (edges - 1) / rate) * 1e6), int(first * 1e6), edges
+                for row, value in zip(three, values):
+                    row[place] = min(value, 0xffffff)
+        return b''.join(struct.pack('<I', v)[:3] for row in three for v in row)
+
+    def control(self, kind, request, value, index, length, data):
+        if kind not in (0x40, 0xc0):
+            return super().control(kind, request, value, index, length, data)
+        self.asked.append(request)
+        clocks = (value & 0xff) << 16 | value & 0xff00 | index & 0xff
+        if kind == 0xc0 and request == 0xc4:
+            return bytes(self.memory[value:value + index]) if index == length and value + index <= 1024 else None
+        if kind == 0x40 and request in (0xc1, 0xc2) and self.later:
+            self.wrong.append('asked again before it had answered')
+        if kind == 0x40 and request == 0xc2 and not length:
+            rate = self.hertz(1)
+            period = min(65534, int(1e6 / rate)) if rate * clocks / 1e6 > 2.0 else -1  # (0, 0: there is not enough light)
+            self.later = [(clocks / 1e6, struct.pack('>2H', max(period, 0), period + 1) + bytes(4))]
+            return b''
+        if kind == 0x40 and request == 0xc1 and length == 8:
+            all_of_it = bytes(8) + self.reading(clocks)
+            self.later = [(clocks / 1e6 if at == 0 else 0.0, all_of_it[at:at + 8]) for at in range(0, 80, 8)]
+            return b''
+        if kind == 0x40 and request == 0xf6 and not length:
+            return b''
+        self.wrong.append('%02x %02x' % (kind, request))
+        return None
+
+
+class Spyder4(Spyder5):
+    product = 0x0400
+    version, bits = 7, 6
+    where, order = 0xaa, '>'
+    places = (0, 1, 2, 5, 6, 7, 4)
+
+
 class ColorHug2(Meter):
     """as its firmware 2.0.7 says"""
     vendor, product = 0x273f, 0x1004
@@ -421,6 +511,56 @@ class Faulty:
     def __getattr__(self, name):
         return getattr(self.meter, name)
 
+    @property
+    def busy(self):
+        return self.meter.busy
+
+    @busy.setter
+    def busy(self, times):
+        self.meter.busy = times
+
+    @property
+    def later(self):
+        return self.meter.later
+
+    @later.setter
+    def later(self, what):
+        self.meter.later = what
+
+    def control(self, kind, request, value, index, length, data):
+        """(of those that are asked by control requests: what is read by one is its answer, and else what is left for later)"""
+        mine = kind in (0x40, 0xc0) and isinstance(self.meter, Spyder5) and (self.only is None or request in self.only)
+        self.count += mine
+        now = mine and self.count > self.at and not (self.once and self.count > self.at + 1)
+        if now and self.what in ('gone', 'stall'):
+            return 'gone' if self.what == 'gone' else None
+        answer = self.meter.control(kind, request, value, index, length, data)
+        if not now:
+            return answer
+        if self.what in ('silent', 'late'):
+            self.meter.later = [(s + 100.0, b) for s, b in self.meter.later] if self.what == 'late' else []
+            return answer if kind == 0x40 else 'silent'
+        if kind == 0xc0:
+            return self.changed(answer) if answer else answer
+        if self.meter.later:
+            at = self.random.randrange(len(self.meter.later))
+            seconds, body = self.meter.later[at]
+            self.meter.later[at] = seconds, self.changed(body)
+        return answer
+
+    def changed(self, body):
+        r = self.random
+        if self.what == 'short':
+            return body[:r.randrange(len(body))]
+        if self.what == 'long':
+            return body + bytes(r.randrange(1, 200))
+        if self.what == 'flip':
+            out = bytearray(body)
+            for _ in range(r.randrange(1, 6)):
+                out[r.randrange(len(out))] ^= 1 << r.randrange(8)
+            return bytes(out)
+        return bytes(r.randrange(256) for _ in range(len(body)))
+
     def out(self, data):
         if self.only is None or (data and data[0] in self.only):
             self.count += 1
@@ -468,6 +608,8 @@ METERS = {
     'i1d3-b': lambda screen, seed=1: I1d3(screen, seed, aio=True),
     'i1d3-oem': lambda screen, seed=1: I1d3(screen, seed, aio=True, key=5),
     'colormunki': lambda screen, seed=1: I1d3(screen, seed, kind=2),
+    'spyder4': Spyder4,
+    'spyder5': Spyder5,
     'spyderx': SpyderX,
     'spyderx2': SpyderX2,
     'spyder2024': Spyder2024,

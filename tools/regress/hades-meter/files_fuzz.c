@@ -91,7 +91,7 @@ int main(int count, char** names)
         struct usb_layout layout;
         if (descriptors_read(tight, now, &layout))
         {
-          if (layout.in_packet < 1 || layout.out_packet < 1 || layout.in_packet > 1024 || layout.out_packet > 1024 ||
+          if (layout.in_packet < 1 || layout.out_packet < 0 || layout.in_packet > 1024 || layout.out_packet > 1024 ||
               layout.interface < 0 || layout.interface > 31)
             abort();
           ++taken;

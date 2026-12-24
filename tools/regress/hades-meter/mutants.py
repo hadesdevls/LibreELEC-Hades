@@ -52,24 +52,34 @@ MUTANTS = {
 
     'command-for-answer': ('faults', 'argyll/spectro/colorhug.c', '\tif (se != ICOM_OK && se != ICOM_SHORT)\n', '\tif (0)\n', '^FAIL: colorhug'),
     'any-reading': ('faults', P + 'hades-meter.c', '!value.XYZ_v || !possible(xyz)', '!value.XYZ_v', '^FAIL: '),
+    'any-spyder': ('faults', P + 'hades-meter.c', '      if (!(fabs(said - white[i] * scale) < 60.0))\n        return false;\n', '',
+                   '^FAIL: a spyder[45] whose memory has'),
+    'of-any-version': ('faults', 'argyll/spectro/spyd2.c', '\tif (p->hwver != 7 && p->hwver != 10)\n', '\tif (0)\n', '^FAIL: a spyder[45] whose memory has [a-z ]*version'),
+    'leaves-the-rest': ('faults', P + 'hades-meter.c', 'if (left && !(deadline && has_to_end()))', 'if (left)', '^FAIL: spyder[45]: ends what it reads'),
+    'does-not-wait': ('faults', P + 'hades-meter.c', 'id && id->controlled && clock_ms() < until', 'false && clock_ms() < until',
+                      '^FAIL: a Spyder 5 whose program'),
     'any-memory': ('faults', P + 'hades-meter.c', '  if (g_meter.id->driver != METER_I1D3)\n    return true;\n  i1d3* p',
                    '  if (g_meter.id)\n    return true;\n  i1d3* p', '^FAIL: an i1Display whose memory has'),
     'any-code': ('faults', P + 'hades-meter.c', "    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))\n      return false;\n", '',
                  '^FAIL: no codes, '),
     'too-many': ('faults', P + 'hades-meter.c', 'if (count == MOST_CODES || ', 'if (', 'SANITIZER'),
     'none-that-are': ('faults', P + 'hades-meter.c', 'return g_codes ? "locked" : "codes";', 'return "locked";', '^FAIL: (one that asks for a code|no codes, )'),
-    'stays': ('faults', P + 'hades-meter.c', '500) > 0 && one.revents)', '500) > 0 && false)', '^FAIL: .*ends when the player goes away'),
+    'stays': ('faults', P + 'hades-meter.c', '500) > 0 && one.revents;', '500) > 0 && false;', '^FAIL: .*ends when the player goes away'),
 
     'matrix-of-another': ('corrections', P + 'hades-meter.c', '      return strstr(instrument, "SpyderX2") != NULL;', '      return true;',
                           '^FAIL: spyderx2: a matrix of a '),
+    'no-observer': ('corrections', P + 'drivers.c', '    p->base.observer[c] = p->sensitivities ? customObserver[c] : *standard[c];\n', '    ;\n',
+                    '^FAIL: spyder[45]: takes spectra'),
     'one-colour': ('corrections', P + 'correction.c', '  return best > 0.01 ? true :', '  return best >= 0.0 ? true :', '^FAIL: .*: refused'),
     'cut-short': ('corrections', P + 'correction.c', '  if (!next(&t, &word) || !is(&word, "END_DATA"))\n    return fail(why, "it has more',
                   '  if (next(&t, &word) && false)\n    return fail(why, "it has more', '^FAIL: .*: refused'),
 
     'a-line': ('corrections', P + 'drivers.c', '> 5.01 * (s->spec_n - 1)', '> 5000.0 * (s->spec_n - 1)', '^FAIL: ccss of every 10 nm'),
 
-    'other-light': ('lights', P + 'hades-meter.c', '    known_light_spectra(g_types[which].light, spectra);',
-                    '    known_light_spectra((g_types[which].light + 3) % KNOWN_LIGHTS_COUNT, spectra);', '^FAIL: '),
+    'other-light': ('lights', P + 'hades-meter.c', '    known_light_spectra(g_types[which].light, 0, spectra);',
+                    '    known_light_spectra((g_types[which].light + 3) % KNOWN_LIGHTS_COUNT, 0, spectra);', '^FAIL: i1Display'),
+    'one-display': ('lights', P + 'spectra.c', 'light->lasers ? moves[i % 3] : 0.0', 'light->lasers ? 0.0 * moves[i % 3] : 0.0', '^FAIL: Spyder'),
+    'that-kind-alone': ('lights', P + 'hades-meter.c', 'told && i != light ? 0.1 : 1.0', 'told && i != light ? 0.0001 : 1.0', '^FAIL: Spyder: told another'),
 
     'beyond': ('fuzz', P + 'correction.c', '    if (size - at < SET + (size_t)bands * 8)', '    if (size - at < SET)', 'SANITIZER'),
 

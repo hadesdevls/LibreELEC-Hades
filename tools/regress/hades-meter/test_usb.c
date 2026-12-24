@@ -3,7 +3,8 @@
  *
  * In place of usbfs.c in the tests: each transfer goes to a fake meter (fake_meters.py) at the other end of a socket,
  * the one whose number is in HADES_METER_TEST_USB.
- *   asked:    what (one letter), type or endpoint, request, 0, value (2), index (2), size (4), milliseconds (4), and the
+ *   asked:    what (one letter: d, its descriptors; k, to take it; c, a control request; t, a transfer; h, to clear a
+ *             halt; r, to reset it), type or endpoint, request, 0, value (2), index (2), size (4), milliseconds (4), and the
  *             bytes of a write
  *   answered: the result (4, signed) and, of a read, as many bytes
  */
@@ -70,8 +71,6 @@ enum usb_opened usb_open(const struct meter_id** id)
   if (g_fd < 0)
     return USB_NONE;
   const int size = ask('d', 0, 0, 0, 0, descriptors, sizeof descriptors, 0, true);
-  if (size == -EBUSY)
-    return USB_BUSY;
   if (size <= 0)
     return USB_NONE;
   if (!descriptors_read(descriptors, (size_t)size, &g_layout))
@@ -79,8 +78,10 @@ enum usb_opened usb_open(const struct meter_id** id)
   for (int i = 0; i < METERS_COUNT; ++i)
     if (METERS[i].vendor == g_layout.vendor && METERS[i].product == g_layout.product)
     {
+      if (!g_layout.out_packet && !METERS[i].controlled)
+        return USB_WRONG;
       *id = &METERS[i];
-      return USB_OPENED;
+      return ask('k', 0, 0, 0, 0, NULL, 0, 0, false) == -EBUSY ? USB_BUSY : USB_OPENED;
     }
   return USB_NONE;
 }

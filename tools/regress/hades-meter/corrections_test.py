@@ -178,7 +178,7 @@ p.close()
 
 # ---- a matrix, for each meter: from what it says to what is right
 NAMES = {'i1d3-b': ('X-Rite i1 DisplayPro, ColorMunki Display', 1), 'spyderx': ('Datacolor SpyderX', None),
-         'spyderx2': ('Datacolor SpyderX2', None), 'spyder2024': ('Datacolor Spyder 2024', None),
+         'spyder4': ('Datacolor Spyder4', 1), 'spyder5': ('Datacolor Spyder5', 1), 'spyderx2': ('Datacolor SpyderX2', None), 'spyder2024': ('Datacolor Spyder 2024', None),
          'colorhug': ('Hughski ColorHug', None), 'colorhug2': ('Hughski ColorHug2', None)}
 for name, (instrument, base) in NAMES.items():
     screen = Screen(physics.Display('laser', peak=100.0))
@@ -188,6 +188,9 @@ for name, (instrument, base) in NAMES.items():
         screen.covered = True
         p.ask('black')
         screen.covered = False
+    if name in ('spyder4', 'spyder5'):  # (its matrices are over what it reads by a flat spectrum, which is no kind of display)
+        check('%s: a matrix that changes nothing' % name, give(p, ccmx([[1, 0, 0], [0, 1, 0], [0, 0, 1]], instrument, base)) ==
+              'ok matrix Another display')
     before = wrong(p, screen)
     seen, true = [], []
     for rgb in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
@@ -200,7 +203,11 @@ for name, (instrument, base) in NAMES.items():
         if other != name:
             answer = give(p, ccmx(m, theirs, base))
             check('%s: a matrix of a %s is not for it' % (name, other), answer == 'error file it was made for another meter', answer)
-    if name != 'i1d3-b':
+    if name in ('spyder4', 'spyder5'):
+        answer = give(p, ccss(screen.display.primaries))
+        now = wrong(p, screen)
+        check('%s: takes spectra' % name, answer == 'ok spectra A display' and now < 0.06 < before, (answer, now, before))
+    elif name != 'i1d3-b':
         answer = give(p, ccss(screen.display.primaries))
         check('%s: takes no spectra' % name, answer.startswith('error file it has spectra, and this meter does not say'), answer)
     answer = give(p, ccmx(m, instrument, base))
@@ -208,16 +215,17 @@ for name, (instrument, base) in NAMES.items():
     check('%s: its matrix is taken' % name, answer == 'ok matrix Another display', answer)
     check('%s: and its readings are right' % name, now < 0.012 < before, (before, now))
     p.ask('type 0')
-    check('%s: until another kind is chosen' % name, abs(wrong(p, screen) - before) < 0.01)
+    after = wrong(p, screen)
+    check('%s: until another kind is chosen' % name, now < after < 0.12 if name in ('spyder4', 'spyder5') else abs(after - before) < 0.01, after)
     code, text = p.close()
     check('%s: ends well' % name, code == 0 and text == '', text[-2000:])
 
 # ---- some of them, for files_fuzz to change
 if len(sys.argv) > 3:
-    from fake_meters import ColorHug, I1d3, SpyderX
+    from fake_meters import ColorHug, I1d3, Spyder5, SpyderX
     samples = {'a.ccss': ccss(laser, first=380, last=730, step=10.0 / 3.0), 'b.ccmx': ccmx(m), 'c.edr': edr(laser, step=5.0),
                'd.edr': edr(laser, step=4.0, factors=factors)}
-    for name, kind in (('e.usb', I1d3), ('f.usb', SpyderX), ('g.usb', ColorHug)):
+    for name, kind in (('e.usb', I1d3), ('f.usb', SpyderX), ('g.usb', ColorHug), ('h.usb', Spyder5)):
         samples[name] = kind(screen).device() + kind(screen).config()
     os.makedirs(sys.argv[3], exist_ok=True)
     for name, data in samples.items():

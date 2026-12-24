@@ -21,6 +21,8 @@ OPEN = {
     'i1d3': 'ok model=i1d3 black=no ambient=1 lights=1 version=v1.03 name=i1Display Pro, ColorChecker Display',
     'i1d3-b': 'ok model=i1d3 black=no ambient=1 lights=1 version=v2.28 name=i1Display Pro, ColorChecker Display',
     'colormunki': 'ok model=colormunki black=no ambient=1 lights=1 version=v1.03 name=ColorMunki Display',
+    'spyder4': 'ok model=spyder4 black=no ambient=0 lights=1 version=7.6 name=Spyder4',
+    'spyder5': 'ok model=spyder5 black=no ambient=0 lights=1 version=10.1 name=Spyder5',
     'spyderx': 'ok model=spyderx black=must ambient=1 lights=0 version=1.00 name=SpyderX',
     'spyderx2': 'ok model=spyderx2 black=may ambient=1 lights=0 version=2.00 name=SpyderX2',
     'spyder2024': 'ok model=spyder2024 black=no ambient=1 lights=0 version=2.00 name=Spyder, SpyderPro',
@@ -69,7 +71,7 @@ for name, make in METERS.items():
         check('%s: has no black to take' % name, p.ask('black') == 'error unsupported')
 
     # the lights of the display that its maker had: every one of them, from 0.05 to 120 cd/m2
-    if name.startswith(('i1d3', 'colormunki')):
+    if 'lights=1' in opened:
         check('%s: is told that it is an OLED' % name, p.ask('type %d' % words.index('oled')) == 'ok')
     worst, spread = 0.0, []
     for rgb in ((1, 1, 1), (1, 0, 0), (0, 1, 0), (0, 0, 1), (.2, .2, .2), (.02, .02, .02), (.004, .004, .004), (.5, .1, .02)):
@@ -79,7 +81,9 @@ for name, make in METERS.items():
         wrong = 9.9 if isinstance(got, str) else max(abs(g - t) for g, t in zip(got, true)) / (true[1] + 2.0)
         worst = max(worst, wrong)
         spread.append('%s %.4f' % (rgb, wrong))
-    check('%s: reads the light that there is' % name, worst < 0.02, spread)
+    # (the ones with seven sensors work out X, Y and Z of a display that they were not told of exactly: of a blue that is
+    # as much as 0.3 % of its Z, which is ten times its Y)
+    check('%s: reads the light that there is' % name, worst < (0.04 if name in ('spyder4', 'spyder5') else 0.02), spread)
 
     # and as any other kind of display, not far from it
     screen.display.rgb = (1, 1, 1)

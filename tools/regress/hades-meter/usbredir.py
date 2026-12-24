@@ -98,9 +98,17 @@ class Plug(threading.Thread):
         elif kind == CONTROL:
             endpoint, request, what, _, value, index, size = struct.unpack_from('<4B3H', body)
             answer = self.meter.control(what, request, value, index, size, body[10:]) if self.meter else None
+            if answer == 'gone':
+                self.unplug()
+                return
+            if answer == 'silent':
+                return
             status, out = (STALL, b'') if answer is None else (SUCCESS, answer[:size] if what & 0x80 else b'')
             self.send(CONTROL, struct.pack('<4B3H', endpoint, request, what, status, value, index,
                                            len(out) if what & 0x80 else size) + out, number)
+            if self.meter.later:  # (one that is asked this way answers through its endpoint, all of it when it has it)
+                later, self.meter.later = self.meter.later, []
+                threading.Thread(target=self.later, args=(self.meter, later, kind), daemon=True).start()
         elif kind in (BULK, INTERRUPT_DATA):
             head = 10 if kind == BULK else 4
             endpoint, _, size = struct.unpack_from('<BBH', body)
@@ -122,13 +130,13 @@ class Plug(threading.Thread):
             self.wrong.append(kind)
 
     def later(self, meter, answer, kind):
-        seconds, body = answer
-        time.sleep(seconds * self.speed)
-        with self.lock:
-            if self.meter is not meter:
-                return
-            self.answers.append(body)
-        self.serve()
+        for seconds, body in answer if isinstance(answer, list) else [answer]:
+            time.sleep(seconds * self.speed)
+            with self.lock:
+                if self.meter is not meter:
+                    return
+                self.answers.append(body)
+            self.serve()
 
     def serve(self):
         """a device keeps its answer until it is asked for it"""

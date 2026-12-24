@@ -243,7 +243,7 @@ try:
     check('and it ends', nobody())
 
     # ---- each meter, with the image's own controller, kernel and drivers of USB
-    for name in ('i1d3-b',) if short else ('i1d3', 'i1d3-b', 'spyderx', 'spyderx2', 'spyder2024', 'colorhug', 'colorhug2'):
+    for name in ('i1d3-b',) if short else ('i1d3', 'i1d3-b', 'spyder4', 'spyder5', 'spyderx', 'spyderx2', 'spyder2024', 'colorhug', 'colorhug2'):
         screen = Screen(physics.Display('oled', peak=100.0))
         plug.plug(METERS[name](screen))
         node = there()
@@ -255,7 +255,7 @@ try:
             screen.covered = True
             check('%s: takes its black' % name, p.ask('black') == 'ok')
             screen.covered = False
-        if name.startswith('i1d3'):
+        if 'lights=1' in opened:
             p.ask('type 4')
         worst, slowest = 0.0, 0.0
         for rgb in ((1, 1, 1), (1, 0, 0), (0, 1, 0), (0, 0, 1), (.05, .05, .05)):
@@ -264,8 +264,8 @@ try:
             true, got = physics.xyz(screen.display.light()), p.xyz()
             slowest = max(slowest, time.monotonic() - start)
             worst = max(worst, 9.9 if isinstance(got, str) else max(abs(g - t) for g, t in zip(got, true)) / (true[1] + 2.0))
-        check('%s: reads the light that there is' % name, worst < 0.02, worst)
-        if name in ('i1d3', 'i1d3-b', 'spyderx'):
+        check('%s: reads the light that there is' % name, worst < (0.04 if name in ('spyder4', 'spyder5') else 0.02), worst)
+        if name in ('i1d3', 'i1d3-b', 'spyder5', 'spyderx'):
             screen.display.rgb = (0, 0, 0)
             start = time.monotonic()
             got = p.xyz()
@@ -284,9 +284,12 @@ try:
                   ['/dev/bus/usb', 'socket:', 'socket:', 'socket:'], run('ls -l /proc/%s/fd' % pid))
             print('  (it takes %s of memory)' % field('VmRSS'))
             other = Remote()
-            check('another cannot ask at the same time', other.greeting == '', (other.greeting, other.failed))
-            if not other.failed:
-                other.close()
+            check('another cannot have it at the same time', other.ask('open') == 'error busy', (other.greeting, other.failed))
+            third = Remote()
+            check('nor a third even ask', third.greeting == '', (third.greeting, third.failed))
+            for one in (other, third):
+                if not one.failed:
+                    one.close()
             check('and the first goes on', isinstance(p.xyz(), list))
         if short:
             p.close()
@@ -319,6 +322,25 @@ try:
         guest('say', name=p.name, line='read')
         p.close()
         check('the player goes away in the middle, and it ends', nobody())
+
+        # ---- a Spyder 5, which cannot be told to stop: in the dark, for as long as it reads
+        plug.unplug()
+        plug.plug(METERS['spyder5'](screen))
+        there()
+        p = Remote()
+        p.ask('open')
+        screen.display.rgb = (0, 0, 0)
+        guest('say', name=p.name, line='read')
+        time.sleep(4)
+        p.close()
+        screen.display.rgb = (1, 1, 1)
+        start = time.monotonic()
+        p = Remote()
+        opened, true, got = p.ask('open'), physics.xyz(screen.display.light()), p.xyz()
+        print('  (it was back after %.1f s)' % (time.monotonic() - start))
+        check('the player comes back while it ends what it read: it waits, and what it reads next is right', opened.startswith('ok ') and
+              isinstance(got, list) and max(abs(g - t) for g, t in zip(got, true)) < 0.05 * true[1], (opened, got, true))
+        p.close()
 
         # ---- what does not answer
         plug.unplug()

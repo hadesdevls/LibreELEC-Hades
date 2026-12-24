@@ -114,6 +114,22 @@ def matrix(rows, columns):
             for r in range(len(rows))]
 
 
+def filtered(sensors):
+    """what is left of them by a filter for the infrared, and what silicon sees of each colour"""
+    silicon = ((380, .25), (450, .45), (550, .72), (650, .95), (700, 1.0), (781, .95))
+    out = []
+    for s in sensors:
+        one = []
+        for nm, v in zip(NM, s):
+            (a, low), (b, high) = [(p, q) for p, q in zip(silicon, silicon[1:]) if p[0] <= nm < q[0]][0]
+            one.append(v * (low + (high - low) * (nm - a) / (b - a)) / (1.0 + math.exp((nm - 680.0) / 8.0)))
+        out.append(one)
+    return out
+
+
+# Those of a meter with seven sensors: none of them is of X, Y or Z, and what makes them of all of them is worked out
+SEVEN = filtered([lobe(434, 52), lobe(462, 44), lobe(503, 70), lobe(541, 88), lobe(577, 60), lobe(617, 74), lobe(652, 48)])
+
 # The filters of a meter are not those of the eye: their tops are some nm away, they are wider, and red's has not all of
 # the blue lobe of X. (tristimulus colorimeters: f1' of 3 to 10 %.)
 SENSORS = [

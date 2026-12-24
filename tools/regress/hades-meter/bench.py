@@ -53,8 +53,11 @@ class Usb(threading.Thread):
     def one(self, what, kind, request, value, index, size, wait, data):
         good = lambda body: (len(body), body)
         if what == 'd':
-            busy = getattr(self.meter, 'busy', False)
-            return (-errno.EBUSY, b'') if busy else good((self.meter.device() + self.meter.config())[:size])
+            return good((self.meter.device() + self.meter.config())[:size])
+        if what == 'k':
+            busy = self.meter.busy
+            self.meter.busy = max(0, busy - 1)
+            return -errno.EBUSY if busy else 0, b''
         if self.gone:
             return ENODEV, b''
         if what == 'r':
@@ -67,6 +70,18 @@ class Usb(threading.Thread):
             answer = self.meter.control(kind, request, value, index, size, data)
             if answer is None:
                 return EPIPE, b''
+            if answer == 'gone':
+                self.gone = True
+                return ENODEV, b''
+            if answer == 'silent':
+                self.pause(1e9, wait)
+                return ETIMEDOUT, b''
+            if self.meter.later:
+                # (who asked waits by itself for as long as the first one takes, and reads after that)
+                self.waiting += [(0.0 if s < 60.0 else s, b) for s, b in self.meter.later]
+                self.meter.later = []
+            if len(answer) > size:
+                return EOVERFLOW, b''
             return good(answer[:size]) if kind & 0x80 else (size, b'')
         if self.halted:
             return EPIPE, b''

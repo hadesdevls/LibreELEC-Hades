@@ -12,13 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import physics
 from bench import CODES, Checks, Program, Screen
-from fake_meters import METERS, Faulty, I1d3, Meter, config
+from fake_meters import METERS, Faulty, I1d3, Meter, Spyder5, config
 
 path = sys.argv[1]
 many = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 check = Checks()
 WORDS = 'none busy wrong codes locked gone silent black light position bright misread impossible unsupported file internal'.split()
-READ = {'i1d3': (0x01, 0x02), 'i1d3-b': (0x04,), 'spyderx': (0xd2,), 'spyderx2': (0xf2,), 'spyder2024': (0xfa,),
+READ = {'i1d3': (0x01, 0x02), 'i1d3-b': (0x04,), 'spyder4': (0xc1,), 'spyder5': (0xc1,), 'spyderx': (0xd2,), 'spyderx2': (0xf2,), 'spyder2024': (0xfa,),
         'colorhug': (0x23,), 'colorhug2': (0x23,)}
 
 
@@ -74,6 +74,10 @@ with ThreadPoolExecutor(12) as pool:
         pool.submit(named, name, 'error', 'wrong')
     for name in ('i1d3', 'spyderx', 'spyderx2', 'colorhug2'):
         pool.submit(named, name, 'garbage', 'silent' if name.startswith('spyder') else 'wrong', reading=False)
+    for name in ('spyder4', 'spyder5'):  # (it is asked again, five times, for what is not of the size that it has)
+        pool.submit(named, name, 'stall', 'silent')
+        pool.submit(named, name, 'short', 'silent')
+        pool.submit(named, name, 'garbage', 'wrong', reading=False)
     # numbers that are none
     pool.submit(named, 'spyder2024', 'nan', 'impossible')
     pool.submit(named, 'spyder2024', 'big', 'impossible')
@@ -87,8 +91,13 @@ def opened(meter, screen=None):
 
 check('no meter', opened(None) == ('error none', (0, '')))
 meter, _ = make('i1d3')
-meter.busy = True
+meter.busy = 1
 check('one that another program has', opened(meter) == ('error busy', (0, '')))
+meter, _ = make('spyder5')
+meter.busy = 5
+check('a Spyder 5 whose program is still ending what it read: is waited for', opened(meter)[0].startswith('ok '))
+meter.busy = 10 ** 9
+check('... and not for ever', opened(meter) == ('error busy', (0, '')))
 
 # ---- one that asks for a code
 def asks(codes, key=5, kind=1):
@@ -204,8 +213,47 @@ memory('a sensor that sees less than nothing', lambda m: scale(m, 1, -1.0))
 memory('a sensor with half the others\' scale', lambda m: scale(m, 1, 0.5), word=None)  # (as they may: it is its own scale)
 memory('a sum that is wrong, and nothing else', lambda m: m.external.__setitem__(2, m.external[2] ^ 1), sign=False, word=None)
 
+
+# ---- a Spyder 4 or 5 whose memory is wrong
+def spyder(what, change, sign=True, word='wrong'):
+    for name in ('spyder4', 'spyder5'):
+        meter, _ = make(name)
+        change(meter)
+        if sign:
+            meter.sign(meter.memory)
+        got = opened(meter)
+        check('a %s whose memory has %s: %s' % (name, what, word or 'is good'),
+              (got[0] == 'error ' + word if word else got[0].startswith('ok')) and got[1] == (0, ''), got)
+
+
+def seven(meter, value):
+    struct.pack_into(meter.order + '287H', meter.memory, meter.where, *([value] * 287))
+
+
+def straight(meter, *values):
+    struct.pack_into('>%df' % len(values), meter.memory, 60, *values)
+
+
+def any_of_it(meter):
+    r = random.Random(7)
+    meter.memory[21:1020] = bytes(r.randrange(256) for _ in range(999))
+
+
+spyder('the version of a Spyder 3', lambda m: m.memory.__setitem__(5, 5))
+spyder('a version that there is not', lambda m: m.memory.__setitem__(5, 11))
+spyder('a sum that is wrong', lambda m: m.memory.__setitem__(700, m.memory[700] ^ 1), sign=False)
+spyder('nothing of its sensors (zeros)', lambda m: seven(m, 0))
+spyder('the same of its seven sensors', lambda m: seven(m, 65535))
+spyder('a scale of nothing', lambda m: m.memory.__setitem__(slice(21, 23), b'\0\0'))
+spyder('a scale a hundred times smaller', lambda m: struct.pack_into('>H', m.memory, 21, 10), word=None)  # (it is its own)
+spyder('a number that is none', lambda m: straight(m, float('nan')))
+spyder('nothing of what is not straight', lambda m: straight(m, *([0.0] * 27)))
+spyder('X, Y and Z ten times as much as they are', lambda m: straight(m, 10.0, 0.0, 0.0))
+spyder('anything', any_of_it)
+spyder('what a real one may be bent', lambda m: straight(m, 1.0, 0, 0, 1e-5, 0, 0, 1e-4, 0, 0, 0, 1.01), word=None)
+
 # ---- light that it cannot read
-for name in ('i1d3', 'i1d3-b', 'colorhug2'):
+for name in ('i1d3', 'i1d3-b', 'spyder4', 'spyder5', 'colorhug2'):
     meter, screen = make(name, Screen(physics.Display('oled', peak=60000.0)))
     result = session(meter, screen)
     check('%s: more light than it can read' % name, well(result) and result[0][-1] in ('error bright', 'error impossible'), result)
@@ -289,6 +337,18 @@ for name in ('i1d3-b', 'spyderx2', 'colorhug2'):
     code, text = p.close()
     check('%s: ends when the player goes away while it reads' % name,
           code == 0 and text == '' and time.monotonic() - start < 1.5, (code, text, time.monotonic() - start))
+for name in ('spyder4', 'spyder5'):
+    meter, screen = make(name)
+    screen.display.rgb = (0.0, 0.0, 0.0)  # it reads for the longest
+    p = Program(path, meter)
+    p.ask('open')
+    p.say('read')
+    time.sleep(0.08)
+    before = len(p.usb.waiting)
+    code, text = p.close()
+    check('%s: ends what it reads when the player goes away, and leaves nothing for who comes next' % name,
+          code == 0 and text == '' and before > 0 and p.usb.waiting == [] and not meter.wrong,
+          (code, text, before, len(p.usb.waiting), meter.wrong))
 
 
 # ---- anything at all
@@ -301,6 +361,10 @@ def at_random(seed):
         for _ in range(r.randrange(1, 400)):
             meter.external[r.randrange(8192)] = r.randrange(256)
         meter.sign(meter.external)
+    if r.random() < 0.5 and isinstance(meter, Spyder5):
+        for _ in range(r.randrange(1, 60)):
+            meter.memory[r.randrange(6, 1020)] = r.randrange(256)
+        meter.sign(meter.memory)
     faulty = Faulty(meter, what, at=r.choice((0, 1, 2, 5, 9, 15, 40, 160, 170, 180)), seed=seed, once=r.random() < 0.5)
     then = [r.choice(('read', 'read', 'ambient', 'black', 'type %d' % r.randrange(9))) for _ in range(6)]
     result = session(faulty, screen, then)

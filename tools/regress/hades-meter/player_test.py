@@ -117,6 +117,8 @@ with ThreadPoolExecutor(6) as pool:
         **({} if short else {
             'pro-b': ('i1d3-b', 'oled', 'oled', 'oled', 1.0),
             'qd': ('i1d3', 'qd-oled', 'qd-oled', 'qd-oled', 4.0),
+            '5': ('spyder5', 'oled', 'oled', 'oled', 2.0),
+            '4': ('spyder4', 'laser', 'laser', 'laser', 6.0),
             'x': ('spyderx', 'lcd', 'lcd', 'lcd', 3.0),
             'x2': ('spyderx2', 'lcd', 'lcd', 'lcd', 3.0),
             '2024': ('spyder2024', 'lcd', 'lcd', 'lcd', 3.0),

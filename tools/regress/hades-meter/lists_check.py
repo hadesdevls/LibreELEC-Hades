@@ -21,7 +21,8 @@ TAKEN = {
     'spectro/colorhug.c': 'GPL2', 'spectro/colorhug.h': 'GPL2', 'spectro/conv.h': 'GPL2', 'spectro/dev.h': 'GPL2',
     'spectro/disptechs.h': 'GPL2', 'spectro/hidio.h': 'GPL2', 'spectro/i1d3.c': 'GPL2', 'spectro/i1d3.h': 'GPL2',
     'spectro/icoms.h': 'GPL2', 'spectro/inst.h': 'GPL2', 'spectro/insttypes.h': 'GPL2', 'spectro/iusb.h': 'GPL2',
-    'spectro/rspec.h': 'GPL2', 'spectro/sa_conv.h': 'GPL2', 'spectro/spydX.c': 'GPL2', 'spectro/spydX.h': 'GPL2',
+    'spectro/rspec.h': 'GPL2', 'spectro/sa_conv.h': 'GPL2', 'spectro/spyd2.c': 'GPL2', 'spectro/spyd2.h': 'GPL2',
+    'spectro/spydX.c': 'GPL2', 'spectro/spydX.h': 'GPL2',
     'spectro/spydX2.c': 'GPL2', 'spectro/spydX2.h': 'GPL2', 'spectro/usbio.h': 'GPL2', 'spectro/xdg_bds.h': 'MIT',
 }
 recipe = read(package + '/package.mk')
@@ -62,7 +63,7 @@ ids = lambda text, form: sorted(re.findall(form, text))
 known = ids(read(package + '/sources/meters.c'), r'\{0x([0-9a-f]{4}), 0x([0-9a-f]{4}), METER_')
 rule = read(package + '/udev.d/70-hades-meter.rules')
 allowed = ids(rule, r'ATTR\{idVendor\}=="([0-9a-f]{4})", ATTR\{idProduct\}=="([0-9a-f]{4})", GROUP="hadesmeter", MODE="0660"')
-check('its user may open the meters that it knows, and no other device', known == allowed and len(known) == 6 and rule.count('GROUP') == 6,
+check('its user may open the meters that it knows, and no other device', known == allowed and len(known) == 8 and rule.count('GROUP') == 8,
       (known, allowed))
 if os.path.isdir(kodi):
     seen = ids(read(kodi + '/measure/Plugged.cpp'), r'\{"([0-9a-f]{4}):([0-9a-f]{4})", "')

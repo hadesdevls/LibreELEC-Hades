@@ -85,7 +85,7 @@ build() {
   rg_fresh "$o"
   own="-Wall -Wextra -Wshadow -Wformat=2 -Wno-unused-function"
   case $kind in
-    asan) c="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -DHADES_METER_TEST_NO_FILTER" more="-lm -lpthread" ;;
+    asan) c="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -DHADES_METER_TEST_NO_FILTER -DSLEEPS_FASTER=100" more="-lm -lpthread" ;;
     plain) c="-g -O2" more="-lseccomp -lm -lpthread" ;;
     image)
       local s
