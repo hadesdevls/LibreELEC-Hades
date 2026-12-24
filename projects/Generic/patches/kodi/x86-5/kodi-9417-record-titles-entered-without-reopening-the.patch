@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 24 Oct 2026 19:16:36 +0100
+Subject: [PATCH] [VideoPlayer][DVD] Record titles entered without reopening
+ the demuxer
+
+Played DVD titles were only recorded when the demuxer was opened and at
+close. A title change that arrives while the navigator is already held
+(eg. for DVDNAV_WAIT) doesn't reopen the demuxer, so the main title was
+never recorded. When it then ended in a menu, no played title was long
+enough to be the main title: the part wasn't marked watched, a disc
+stack didn't continue or record its times, and debug builds asserted as
+two menu entries with different lengths were merged.
+
+Also record the state on each DVD cell change. DVD menus are all title 0
+and a title's program chains can differ in length, so keep the longer
+duration when merging entries rather than asserting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8ca93458fe5276120850068b5b2e6a2011cce956)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ .../VideoPlayer/DVDInputStreams/DVDInputStream.cpp   |  4 +++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp               | 12 ++++++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h                 |  1 +
+ 3 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+index f8d26b6dc53709ae414dec1db29f6e621e3f3f43..168cfe11068517273872eda67e387b165fd64fe9 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+@@ -16,6 +16,7 @@
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstdint>
+ #include <functional>
+@@ -76,7 +77,8 @@ void CDVDInputStream::SavePlaylistDetails(std::vector<PlaylistInformation>& play
+     // Update last playlist entry
+     auto& lastPlaylist = playedPlaylists.back();
+ 
+-    assert(lastPlaylist.duration == currentPlaylistInformation.duration); // Should be the same
++    // DVD menus are all title 0 and a title's program chains can differ in length
++    lastPlaylist.duration = std::max(lastPlaylist.duration, currentPlaylistInformation.duration);
+ 
+     lastPlaylist.watchedTime += watchedTime;
+     lastPlaylist.details = currentPlaylistInformation.details;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 9829d2b3e7a5722ee5076748c454f64922208b26..594f8c12e35909a0d3ca7572eb980056baa91a5e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1519,6 +1519,13 @@ bool CVideoPlayer::OpenDemuxStream()
+   m_timelineFoundApart = true; // (Hades)
+   SeedTimeline();
+ 
++  SaveInputStreamState();
++
++  return true;
++}
++
++void CVideoPlayer::SaveInputStreamState()
++{
+   if (m_updateStreamDetails)
+   {
+     CFileItem item;
+@@ -1528,8 +1535,6 @@ bool CVideoPlayer::OpenDemuxStream()
+   }
+   else
+     m_pInputStream->SaveCurrentState({});
+-
+-  return true;
+ }
+ 
+ void CVideoPlayer::CloseDemuxer()
+@@ -8224,6 +8229,9 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+ 
+         if (m_dvd.state != DVDSTATE_STILL)
+           m_dvd.state = DVDSTATE_NORMAL;
++
++        // A title can change without the demuxer being reopened, so record it here too
++        SaveInputStreamState();
+       }
+       break;
+     case DVDNAV_NAV_PACKET:
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 0ad2dab0a0b7ed2233a5bbe2e0e2e6ffc152be94..09af7fec13a970928a4ddfd3e05e5a9dfdb526ee 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -743,6 +743,7 @@ protected:
+    * what it would have played (Hades: and for a file that never opened)
+    */
+   bool UpdateClosingItem(CFileItem& item, bool& closed);
++  void SaveInputStreamState();
+   int GetPreviousChapter();
+   //! Hades: the chapter before, from the one asked for while a step to it is under way
+   //! (m_chapterTarget), else GetPreviousChapter()
