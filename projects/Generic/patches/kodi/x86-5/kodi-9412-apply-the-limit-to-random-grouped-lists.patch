@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexander Golovanov <sasha_spb_ru@yahoo.com>
+Date: Sun, 29 Nov 2026 17:31:57 +0300
+Subject: [PATCH] [SmartPlaylistDirectory] Apply the limit to random grouped
+ lists
+
+The video database doesn't apply the limit of a playlist to its groups,
+and neither does the music database for genres, years, sources and roles.
+A random grouped playlist listed all of its groups whatever limit it had,
+although the playlist editor offers one for these playlists too.
+
+Apply the limit after shuffling the groups, so a random playlist with
+a limit lists that many random groups. Other orders can't be applied to
+the groups, so a limit would only cut the list by label. They keep the
+behaviour they had. Virtual folders are sorted on top and don't count.
+
+Movie sets are built from the movies, which the database limits before
+they are grouped. Don't pass the limit of a random playlist on to the
+database for sets, so it counts the sets as well.
+(cherry picked from commit b2bdf69e9d0435fc7685b467400b4b74726e498f)
+
+Hades: the same change; the group is named as in this tree.
+---
+ xbmc/filesystem/SmartPlaylistDirectory.cpp | 26 +++++++++++++++++++---
+ 1 file changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/filesystem/SmartPlaylistDirectory.cpp b/xbmc/filesystem/SmartPlaylistDirectory.cpp
+index 0e8d0ccb63a3e27c96df5927a86adfd420d64a15..7d2f1c81aed448a1e1ad10f5ff10900e04019011 100644
+--- a/xbmc/filesystem/SmartPlaylistDirectory.cpp
++++ b/xbmc/filesystem/SmartPlaylistDirectory.cpp
+@@ -26,6 +26,7 @@
+ #include "video/VideoDatabase.h"
+ #include "video/VideoDbUrl.h"
+ 
++#include <algorithm>
+ #include <memory>
+ 
+ #define PROPERTY_PATH_DB            "path.db"
+@@ -134,11 +135,18 @@ namespace XFILE
+         if (!videoUrl.FromString(baseDir))
+           return false;
+ 
++        // Movie sets are built from the movies, and the database limits those of a random playlist
++        // before they are grouped. The limit is for the sets, which are limited below.
++        PLAYLIST::CSmartPlaylist listed(playlist);
++        if (isGrouped && StringUtils::EqualsNoCase(group, "sets") &&
++            playlist.GetOrder() == SortBy::RANDOM)
++          listed.SetLimit(0);
++
+         // store the smartplaylist as JSON in the URL as well
+         std::string xsp;
+-        if (!playlist.IsEmpty(filter))
++        if (!listed.IsEmpty(filter))
+         {
+-          if (!playlist.SaveAsJson(xsp, !filter))
++          if (!listed.SaveAsJson(xsp, !filter))
+             return false;
+         }
+ 
+@@ -300,7 +308,8 @@ namespace XFILE
+     }
+ 
+     // The database can't order the groups of a grouped list by the order of the playlist.
+-    // So sort them by label, or randomly if the playlist asks for it.
++    // So sort them by label, or randomly if the playlist asks for it. A limit only has a meaning
++    // for a random list, and the database doesn't apply it to every kind of group, so apply it here.
+     // A playlist with a group setting that is not applied ("none" or a mixed group) is not grouped,
+     // so the order of the database is kept, unless the playlist has no order.
+     if (items.Size() > 1 &&
+@@ -312,6 +321,17 @@ namespace XFILE
+                      CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING)
+                      ? SortAttributeIgnoreArticle
+                      : SortAttributeNone);
++
++      if (isGrouped && playlist.GetOrder() == SortBy::RANDOM && playlist.GetLimit() > 0)
++      {
++        // Virtual folders are sorted on top and don't count. The database can discard them,
++        // e.g. when grouping movies by sets, so count the ones that are left.
++        const size_t numOnTop = static_cast<size_t>(std::count_if(
++            items.begin(), items.end(), [](const auto& item) { return item->SortsOnTop(); }));
++        const size_t maxItems = numOnTop + playlist.GetLimit();
++        while (static_cast<size_t>(items.Size()) > maxItems)
++          items.Remove(items.Size() - 1);
++      }
+     }
+ 
+     if (auto watchedMode = playlist.GetWatchedMode(); watchedMode.has_value())
