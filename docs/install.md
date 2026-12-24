@@ -84,7 +84,7 @@ What it does to the PC:
 
 **To remove it,** start the PC from the USB drive, choose *Installer*, then *Remove LibreELEC Hades from a disk*. Its two partitions and its entry go away, with its settings and add-ons, and the space is free again. If you have no USB drive of LibreELEC Hades any more, make one again: LibreELEC Hades cannot remove itself from the disk that it runs from.
 
-It leaves alone a disk with Windows on it (the installer for Windows has [its own ways](#windows-and-libreelec-hades-on-one-pc)), a disk that is part of a RAID, a disk with an old partition table (MBR), and a disk whose two copies of the partition table are damaged or do not agree. LibreELEC Hades from a USB drive works on those PCs too.
+It leaves alone a disk with Windows on it (the installer for Windows has [its own ways](#windows-and-libreelec-hades-on-one-pc)), a disk that is part of a RAID, any SATA disk of a motherboard with an AMD chipset that is in RAID mode, a disk with an old partition table (MBR), and a disk whose two copies of the partition table are damaged or do not agree. LibreELEC Hades from a USB drive works on those PCs too.
 
 **With Secure Boot on,** make the USB drive with [Secure Boot](#secure-boot-optional) first and start the PC from it once. LibreELEC Hades then starts from the disk with the same key.
 

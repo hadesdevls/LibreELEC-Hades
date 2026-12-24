@@ -19,6 +19,7 @@ If you try Hades, please say what you see in the [forum](https://forum.libreelec
 - **LibreELEC Hades beside another Linux on one disk** has been installed, cut in the middle, finished and removed only on virtual disks, with the kernel's own partition code and a simulated firmware. I still need to see it on a real disk, with an entry that a real firmware keeps last.
 - **Asking which system when Hades starts** is checked against a simulated firmware only.
 - **The boot menu on the right screen:** with two outputs, the menu goes to one that has a display. I still need to see it on a graphics card that offers one output for each connector.
+- **SATA disks of a motherboard with an AMD chipset in RAID mode** (issue #77): which are shown and which are left alone is tested on simulated disks, and in a virtual machine whose controller presents itself as that of AMD, where not one byte of any disk changed. I still need to know, from a real one, that the driver for AHCI runs the controller.
 - **DisplayPort converters** have separate checks for the output mode and the exact picture codes. A successful Standard Dolby Vision test does not qualify a converter for Low-Latency Dolby Vision.
 - **Video analyzer and chroma** still need a check on a display, including the time each frame takes on integrated graphics.
 

@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:22:33 +0000
+Subject: [PATCH] ata: ahci: show the standalone disks of an AMD controller in
+ RAID mode
+
+An AMD chipset whose SATA ports the firmware has in RAID mode is still
+an AHCI controller, with another PCI class. ahci already takes the class
+0x010400 of AMD for that reason; other boards say 0x010401 (1022:43bd,
+issue #77 of LibreELEC Hades), which no driver takes: every disk on it
+is missing, also the ones that are not part of any RAID.
+
+ahci takes that class too, with ATA_HOST_OWN_TABLE and
+ATA_HOST_READ_ONLY: only the disks that are certainly on their own are
+shown, and nobody writes anything to any disk of the controller.
+How the firmware writes its RAID on the disks is not public, so no
+volume is put together here, and what is not understood stays out.
+
+A function of that class without the registers of an AHCI controller in
+its BAR 5 is left alone, as before. ahci.amd_raid=0 on the kernel line
+leaves these controllers without a driver, as Linux does.
+
+hades_raid_disks, in the folder of the controller in sysfs, says each
+disk that it has, whether it is shown, and why in one word, for the
+settings of LibreELEC Hades.
+
+The controllers that ahci already took are as they were: 0x010400, and
+the devices that it names.
+---
+ drivers/ata/ahci.c | 56 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+
+diff --git a/drivers/ata/ahci.c b/drivers/ata/ahci.c
+index 839adb0..bd49055 100644
+--- a/drivers/ata/ahci.c
++++ b/drivers/ata/ahci.c
+@@ -68,6 +68,7 @@ enum board_ids {
+ 
+ 	/* board IDs for specific chipsets in alphabetical order */
+ 	board_ahci_al,
++	board_ahci_amd_raid,
+ 	board_ahci_avn,
+ 	board_ahci_mcp65,
+ 	board_ahci_mcp77,
+@@ -206,6 +207,12 @@ static const struct ata_port_info ahci_port_info[] = {
+ 		.udma_mask	= ATA_UDMA6,
+ 		.port_ops	= &ahci_ops,
+ 	},
++	[board_ahci_amd_raid] = {
++		.flags		= AHCI_FLAG_COMMON,
++		.pio_mask	= ATA_PIO4,
++		.udma_mask	= ATA_UDMA6,
++		.port_ops	= &ahci_ops,
++	},
+ 	[board_ahci_avn] = {
+ 		AHCI_HFLAGS	(AHCI_HFLAG_INTEL_PCS_QUIRK),
+ 		.flags		= AHCI_FLAG_COMMON,
+@@ -1029,6 +1036,13 @@ static const struct pci_device_id ahci_pci_tbl[] = {
+ 		.class_mask = 0xffffff,
+ 		.driver_data = board_ahci,
+ 	},
++	/* and with this programming interface where the firmware has a RAID on it */
++	{
++		PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_ANY_ID),
++		.class = PCI_CLASS_STORAGE_RAID << 8 | 0x01,
++		.class_mask = 0xffffff,
++		.driver_data = board_ahci_amd_raid,
++	},
+ 
+ 	/* Dell S140/S150 */
+ 	{
+@@ -1603,6 +1617,13 @@ MODULE_PARM_DESC(mobile_lpm_policy,
+ 		 "Default LPM policy. Despite its name, this parameter applies "
+ 		 "to all chipsets, including desktop and server chipsets");
+ 
++static bool ahci_amd_raid = true;
++module_param_named(amd_raid, ahci_amd_raid, bool, 0444);
++MODULE_PARM_DESC(amd_raid,
++		 "Show the disks that are on their own on an AMD controller "
++		 "in RAID mode, read only (default: true). With false, the "
++		 "controller is left without a driver, as Linux leaves it");
++
+ static char *ahci_mask_port_map;
+ module_param_named(mask_port_map, ahci_mask_port_map, charp, 0444);
+ MODULE_PARM_DESC(mask_port_map,
+@@ -2835,6 +2856,15 @@ static ssize_t remapped_nvme_show(struct device *dev,
+ 
+ static DEVICE_ATTR_RO(remapped_nvme);
+ 
++/* the disks of an AMD controller in RAID mode, and which are shown */
++static ssize_t hades_raid_disks_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	return hades_raid_print(dev_get_drvdata(dev), buf);
++}
++
++static DEVICE_ATTR_RO(hades_raid_disks);
++
+ static int ahci_validate_bar_size(struct pci_dev *pdev, int bar,
+ 				  struct ahci_host_priv *hpriv)
+ {
+@@ -2901,6 +2931,15 @@ static int ahci_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
+ 			ahci_pci_bar = AHCI_PCI_BAR_LOONGSON;
+ 	}
+ 
++	/*
++	 * The class of an AMD controller in RAID mode does not say that it is
++	 * an AHCI one: what has no registers there is not touched.
++	 */
++	if (board_id == board_ahci_amd_raid &&
++	    (!ahci_amd_raid || !pci_resource_len(pdev, ahci_pci_bar) ||
++	     !(pci_resource_flags(pdev, ahci_pci_bar) & IORESOURCE_MEM)))
++		return -ENODEV;
++
+ 	/* acquire resources */
+ 	rc = pcim_enable_device(pdev);
+ 	if (rc)
+@@ -3049,6 +3088,13 @@ static int ahci_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
+ 	}
+ 	host->private_data = hpriv;
+ 
++	/*
++	 * Which of its disks the firmware joined into a volume is not public:
++	 * those that are plainly on their own are shown, and none is written.
++	 */
++	if (board_id == board_ahci_amd_raid)
++		host->flags |= ATA_HOST_OWN_TABLE | ATA_HOST_READ_ONLY;
++
+ 	ahci_init_irq(pdev, n_ports, hpriv);
+ 
+ 	hpriv->irq = pci_irq_vector(pdev, 0);
+@@ -3114,6 +3160,10 @@ static int ahci_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
+ 	if (rc)
+ 		goto err_rm_sysfs_file;
+ 
++	if (board_id == board_ahci_amd_raid)
++		sysfs_add_file_to_group(&pdev->dev.kobj,
++					&dev_attr_hades_raid_disks.attr, NULL);
++
+ 	pm_runtime_put_noidle(&pdev->dev);
+ 	return 0;
+ 
+@@ -3130,6 +3180,12 @@ static void ahci_shutdown_one(struct pci_dev *pdev)
+ 
+ static void ahci_remove_one(struct pci_dev *pdev)
+ {
++	struct ata_host *host = pci_get_drvdata(pdev);
++
++	if (host->flags & ATA_HOST_OWN_TABLE)
++		sysfs_remove_file_from_group(&pdev->dev.kobj,
++					     &dev_attr_hades_raid_disks.attr,
++					     NULL);
+ 	sysfs_remove_file_from_group(&pdev->dev.kobj,
+ 				     &dev_attr_remapped_nvme.attr,
+ 				     NULL);
+-- 
+2.53.0
+
