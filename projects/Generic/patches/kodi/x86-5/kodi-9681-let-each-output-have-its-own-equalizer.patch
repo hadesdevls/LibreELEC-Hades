@@ -1,0 +1,1285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:50:55 +0000
+Subject: [PATCH] [Hades][AudioEngine] Let each output have its own equalizer
+
+There was one set of filters for every PCM output, so the ones made
+for some headphones also played on the television.
+
+An output can now have its own. The others keep the general one, as
+does everybody who asks for nothing: the same file, the same menu and
+the same sound. The menu says which one is in use, starts the one of an
+output with a copy of the general one, or with a file where there is
+none, and can go back. Going back asks first, and can be undone.
+
+An output is known by the display or receiver that is on it, which its
+audio data names, because the number of an HDMI output can change by
+itself. Bluetooth is known by the device that plays, and any other
+output by its name. Two displays of the same model are one.
+
+The filters of an output are ready before it plays anything. If the
+display is only known later, with the output open, they change in the
+same fade of 20 ms as any other change. During passthrough the menu
+shows the filters of the output that is for PCM.
+
+Each output has a file beside the general one, named by a digest: the
+name that PulseAudio gives to some headphones has their address. An
+earlier version reads the general file as before.
+
+Control::Set() and Undo() now return what to save and whose it is.
+---
+ .../resources/strings.po                      |  30 +++
+ .../resource.language.es_ar/strings.po        |  20 ++
+ .../resource.language.es_es/strings.po        |  20 ++
+ .../resource.language.es_mx/strings.po        |  20 ++
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   1 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  54 ++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |   4 +
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp | 133 +++++++++---
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.h   |  75 +++++--
+ xbmc/cores/AudioEngine/Utils/AEPeqOutput.h    |  63 ++++++
+ xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp   |  48 +++--
+ xbmc/cores/AudioEngine/Utils/AEPeqStore.h     |   7 +
+ .../Utils/test/TestAEPeqControl.cpp           | 189 ++++++++++++++++++
+ .../AudioEngine/Utils/test/TestAEPeqStore.cpp |  38 ++++
+ xbmc/settings/HadesEqualizer.cpp              |  73 +++++--
+ xbmc/settings/HadesPcmEditor.h                |  75 +++++--
+ 16 files changed, 760 insertions(+), 90 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqOutput.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index b0a8aec9f868a0069e062bcd39793fc98ff12829..81d3a08881bc93dbe78e8a5467caa4c8d3d1eb00 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32602,3 +32602,33 @@ msgstr ""
+ msgctxt "#66641"
+ msgid "You can try it: \"HDR10+ over DisplayPort\" in Settings > System > Display (Expert level)."
+ msgstr ""
++
++#. Hades: title of the menu of the PCM equalizer (#65838) while the output in use plays the filters of its own. {0} is the name of the output: a television, a pair of headphones.
++#: xbmc/settings/HadesEqualizer.cpp
++msgctxt "#66650"
++msgid "Equalizer for {0}"
++msgstr ""
++
++#. Hades: title of the same menu while the output in use plays the filters that every output shares, and another output has its own
++#: xbmc/settings/HadesEqualizer.cpp
++msgctxt "#66651"
++msgid "General equalizer"
++msgstr ""
++
++#. Hades: entry of the same menu. The output in use, {0}, gets filters of its own.
++#: xbmc/settings/HadesEqualizer.cpp
++msgctxt "#66652"
++msgid "Use a separate equalizer for {0}"
++msgstr ""
++
++#. Hades: entry of the same menu, and title of the question in #66654. The output in use gives up the filters of its own.
++#: xbmc/settings/HadesEqualizer.cpp
++msgctxt "#66653"
++msgid "Go back to the general equalizer"
++msgstr ""
++
++#. Hades: question before #66653. {0} is the name of the output.
++#: xbmc/settings/HadesEqualizer.cpp
++msgctxt "#66654"
++msgid "{0} will use the general equalizer again. Its separate one will be deleted."
++msgstr ""
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index 6a86b945078c53bf0325af678fd088885ae1cf6c..7116b259c7723629c8c72c668a498535ec210752 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -6346,3 +6346,23 @@ msgstr "LibreELEC Hades guarda el brillo máximo de tu pantalla en tres ajustes:
+ msgctxt "#66633"
+ msgid "There is nothing to copy: the peak brightness is already the same in all of them."
+ msgstr "No hay nada que copiar: el brillo máximo ya es el mismo en todos."
++
++msgctxt "#66650"
++msgid "Equalizer for {0}"
++msgstr "Ecualizador de {0}"
++
++msgctxt "#66651"
++msgid "General equalizer"
++msgstr "Ecualizador general"
++
++msgctxt "#66652"
++msgid "Use a separate equalizer for {0}"
++msgstr "Usar un ecualizador aparte para {0}"
++
++msgctxt "#66653"
++msgid "Go back to the general equalizer"
++msgstr "Volver al ecualizador general"
++
++msgctxt "#66654"
++msgid "{0} will use the general equalizer again. Its separate one will be deleted."
++msgstr "{0} volverá a usar el ecualizador general. El que tenía aparte se borrará."
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 09df04fcc19d5346e2880206759a2fb932dcb019..123e2d17aa09eb7138714e66c805f395b61c4e01 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -1118,3 +1118,23 @@ msgstr "LibreELEC Hades guarda el brillo máximo de tu pantalla en tres ajustes:
+ msgctxt "#66633"
+ msgid "There is nothing to copy: the peak brightness is already the same in all of them."
+ msgstr "No hay nada que copiar: el brillo máximo ya es el mismo en todos."
++
++msgctxt "#66650"
++msgid "Equalizer for {0}"
++msgstr "Ecualizador de {0}"
++
++msgctxt "#66651"
++msgid "General equalizer"
++msgstr "Ecualizador general"
++
++msgctxt "#66652"
++msgid "Use a separate equalizer for {0}"
++msgstr "Usar un ecualizador aparte para {0}"
++
++msgctxt "#66653"
++msgid "Go back to the general equalizer"
++msgstr "Volver al ecualizador general"
++
++msgctxt "#66654"
++msgid "{0} will use the general equalizer again. Its separate one will be deleted."
++msgstr "{0} volverá a usar el ecualizador general. El que tenía aparte se borrará."
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index 5ecd9b7b3118b072df1cb1a843ad1020b010495f..3c9e66c25ad9466e86134cf5b7dad39401534be6 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -1962,3 +1962,23 @@ msgstr "LibreELEC Hades guarda el brillo máximo de tu pantalla en tres ajustes:
+ msgctxt "#66633"
+ msgid "There is nothing to copy: the peak brightness is already the same in all of them."
+ msgstr "No hay nada que copiar: el brillo máximo ya es el mismo en todos."
++
++msgctxt "#66650"
++msgid "Equalizer for {0}"
++msgstr "Ecualizador de {0}"
++
++msgctxt "#66651"
++msgid "General equalizer"
++msgstr "Ecualizador general"
++
++msgctxt "#66652"
++msgid "Use a separate equalizer for {0}"
++msgstr "Usar un ecualizador aparte para {0}"
++
++msgctxt "#66653"
++msgid "Go back to the general equalizer"
++msgstr "Volver al ecualizador general"
++
++msgctxt "#66654"
++msgid "{0} will use the general equalizer again. Its separate one will be deleted."
++msgstr "{0} volverá a usar el ecualizador general. El que tenía aparte se borrará."
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index a79e4e2e65d169978cae5fc2cd21ff2c3c6f3290..019ef2df8a398d386d7566f73abb8fde0d5b53f8 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -62,6 +62,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AEPeqControl.h
+             Utils/AEPeqDesign.h
+             Utils/AEPeqImport.h
++            Utils/AEPeqOutput.h
+             Utils/AEPeqProcessor.h
+             Utils/AEPeqStore.h
+             Utils/AEPeqText.h
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index f4bdf69eda1b32941da36f2858b989fab2294cd5..bc794c23fc238349d5f8e6540ad1a5168785276b 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -22,6 +22,7 @@
+ #include "cores/AudioEngine/Interfaces/IAudioCallback.h"
+ #include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
+ #include "cores/AudioEngine/Utils/AEPcmChannels.h"
++#include "cores/AudioEngine/Utils/AEPeqOutput.h"
+ #include "cores/AudioEngine/Utils/AEStreamData.h"
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+@@ -2308,7 +2309,53 @@ void CActiveAE::ConfigureEqualizer()
+     for (unsigned int i = 0; i < layout.Count(); ++i)
+       output->speakers.push_back(layout[i]);
+   }
+-  m_equalizer.Open(std::move(output), m_filters);
++  m_equalizer.Open(std::move(output), m_filters, EqualizerPlace());
++  SayEqualizer();
++}
++
++AE::PEQ::Place CActiveAE::EqualizerPlace() const
++{
++  std::string key = m_openedDriver + ':' + m_openedDevice;
++  if (m_mode != MODE_PCM || m_openedDevice.empty())
++  {
++    AESinkDevice dev = CAESinkFactory::ParseDevice(m_settings.device);
++    // (a value that names no driver, Kodi's "Default", as PublishSoundOutputs())
++    if (dev.driver.empty() || dev.name.empty())
++      dev = CAESinkFactory::ParseDevice(m_sink.FallbackOutput(false));
++    if (dev.driver.empty() || dev.name.empty())
++      return {};
++    key = dev.driver + ':' + dev.name;
++  }
++
++  // Its display, or the last one that it had: one in standby can say nothing of itself
++  std::string title;
++  KODI::UTILS::DisplayIdentity display;
++  if (const auto seen = m_soundSeen.find(key); seen != m_soundSeen.end())
++    display = seen->second.identity;
++  for (const auto& [listed, info] : m_sink.ListedOutputs())
++  {
++    if (listed != key)
++      continue;
++    title = info.GetFriendlyName();
++    if (info.m_display == CAEDeviceInfo::Display::PRESENT && info.m_displayIdentity.Known())
++      display = info.m_displayIdentity;
++  }
++  const auto played = m_played.find(key);
++  const auto [name, playedTitle] = played != m_played.end() ? played->second : AEPlayedOutput{};
++  return AE::PEQ::PlaceOf(key, title, display, name, playedTitle);
++}
++
++// (by its key, as its file: the name of some headphones can be that of a person)
++void CActiveAE::SayEqualizer()
++{
++  const std::string whose = m_equalizer.Get().Whose();
++  if (whose == m_equalizerTold)
++    return;
++  m_equalizerTold = whose;
++  if (whose.empty())
++    CLog::Log(LOGINFO, "ActiveAE - this output plays the general equalizer");
++  else
++    CLog::Log(LOGINFO, "ActiveAE - this output has its own equalizer ({})", whose);
+ }
+ 
+ bool CActiveAE::ResamplerFailed()
+@@ -6803,7 +6850,12 @@ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultD
+       IsSameDevice(currentDriver, currentDevice, validated)};
+ 
+   if (!INTERNAL::ShouldReconfigure(decision))
++  {
++    // Hades: the output stays open, and its display can be known only now or be another one
++    m_equalizer.Move(EqualizerPlace());
++    SayEqualizer();
+     return;
++  }
+ 
+   UnconfigureSink();
+   LoadSettings();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 20888d5976f0ed3e613e12299d833673a3cf8014..a54d9f8759f7954070694e368deab6d5eb17d701 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -530,6 +530,9 @@ protected:
+                      const std::string& device);
+   void Configure(AEAudioFormat *desiredFmt = NULL);
+   void ConfigureEqualizer();
++  //! Hades: the output whose own filters are for its PCM, which passthrough can leave for another
++  AE::PEQ::Place EqualizerPlace() const;
++  void SayEqualizer();
+   AEAudioFormat GetInputFormat(AEAudioFormat *desiredFmt = NULL);
+   CActiveAEStream* CreateStream(MsgStreamNew *streamMsg);
+   void DiscardStream(CActiveAEStream *stream);
+@@ -732,6 +735,7 @@ protected:
+   // buffers
+   std::unique_ptr<CActiveAEBufferPoolResample> m_sinkBuffers;
+   AE::PEQ::Control m_equalizer; //!< Hades: the filters that the user chose, and off by default
++  std::string m_equalizerTold; //!< whose they were in the log
+   std::unique_ptr<AE::PEQ::Processor> m_filters; //!< those that play, of the engine thread
+   std::unique_ptr<CActiveAEBufferPoolResample> m_vizBuffers;
+   std::unique_ptr<CActiveAEBufferPool> m_vizBuffersInput;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+index 7978664d32fd4648eb3e156c22f2db3ef65cc853..8162bdaba9004de9dd6afba1ac7bbf8b2baca222 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+@@ -10,58 +10,119 @@
+ 
+ namespace AE::PEQ
+ {
++bool Control::Owns(const std::string& key) const
++{
++  const auto own = m_own.find(key);
++  return own != m_own.end() && own->second.choice.filters;
++}
++
++std::optional<std::string> Control::Newest(const std::string& key) const
++{
++  const auto own = m_own.find(key);
++  const bool here = own != m_own.end() && own->second.previous;
++  // A change of the general one is not heard here while this output has its own.
++  if (here && (Owns(key) || !m_general.previous || own->second.turn > m_general.turn))
++    return key;
++  return !Owns(key) && m_general.previous ? std::optional<std::string>("") : std::nullopt;
++}
++
+ Control::State Control::Get() const
+ {
+   std::lock_guard lock(m_lock);
+-  return m_state;
++  State state{m_session, Played(), Owns(m_place.key), false, {}, m_place, m_output};
++  for (const auto& [key, kept] : m_own)
++    state.others |= kept.choice.filters != nullptr;
++  if (const auto whose = Newest(m_place.key))
++  {
++    state.previous = whose->empty() ? m_general.previous : m_own.at(*whose).previous;
++    if (!whose->empty() && !state.previous->filters)
++      state.previous = m_general.choice;
++  }
++  return state;
+ }
+ 
+ std::vector<Path> Control::Paths() const
+ {
+-  const auto& [filters, on] = m_state.choice;
+-  if (!on || !filters || !m_state.output)
++  const auto [filters, on] = Played();
++  if (!on || !filters || !m_output)
+     return {};
+-  return Prepare(filters->profile, filters->loweredDb, m_state.output->speakers,
+-                 m_state.output->sampleRate);
++  return Prepare(filters->profile, filters->loweredDb, m_output->speakers, m_output->sampleRate);
+ }
+ 
+ void Control::Offer()
+ {
+   auto paths = Paths();
+   // Without an output there is nothing to play. Opening one makes its own.
+-  if (!m_state.output)
++  if (!m_output)
+     return;
+-  m_next = std::make_unique<Processor>(std::move(paths), m_state.output->sampleRate);
++  m_next = std::make_unique<Processor>(std::move(paths), m_output->sampleRate);
+   m_pending.store(true, std::memory_order_release);
+ }
+ 
+-bool Control::Set(uint64_t session, Choice choice)
++Control::Change Control::Keep(const std::string& whose, Choice choice)
++{
++  // An output cannot have one of its own that is nothing.
++  if (!whose.empty() && !choice.filters)
++    choice.on = false;
++  Kept& kept = whose.empty() ? m_general : m_own[whose];
++  kept.previous = std::exchange(kept.choice, choice);
++  kept.turn = ++m_turn;
++  return {whose, std::move(choice)};
++}
++
++std::optional<Control::Change> Control::Set(uint64_t session, Choice choice)
+ {
+   std::lock_guard lock(m_lock);
+-  if (session != m_state.session)
+-    return false;
+-  m_state.previous = std::exchange(m_state.choice, std::move(choice));
++  if (session != m_session)
++    return {};
++  auto change = Keep(Owns(m_place.key) ? m_place.key : std::string(), std::move(choice));
+   Offer();
+-  return true;
++  return change;
+ }
+ 
+-bool Control::Restore(uint64_t session, Choice choice)
++std::optional<Control::Change> Control::Set(uint64_t session,
++                                            const std::string& whose,
++                                            Choice choice)
+ {
+   std::lock_guard lock(m_lock);
+-  if (session != m_state.session)
+-    return false;
+-  m_state.choice = std::move(choice);
+-  m_state.previous.reset();
+-  Offer();
+-  return true;
++  if (session != m_session)
++    return {};
++  const auto before = Played();
++  auto change = Keep(whose, std::move(choice));
++  // The filters of an output that is not open now, or that this one does not play.
++  if (Played() != before)
++    Offer();
++  return change;
++}
++
++std::optional<Control::Change> Control::Undo(uint64_t session)
++{
++  return Undo(session, Get().place.key);
++}
++
++std::optional<Control::Change> Control::Undo(uint64_t session, const std::string& key)
++{
++  std::lock_guard lock(m_lock);
++  const auto whose = Newest(key);
++  if (session != m_session || !whose)
++    return {};
++  const auto before = Played();
++  Kept& kept = whose->empty() ? m_general : m_own.at(*whose);
++  kept.choice = *std::exchange(kept.previous, std::nullopt);
++  if (Played() != before)
++    Offer();
++  return Change{*whose, kept.choice};
+ }
+ 
+-bool Control::Undo(uint64_t session)
++bool Control::Restore(uint64_t session, Choice general, Own own)
+ {
+   std::lock_guard lock(m_lock);
+-  if (session != m_state.session || !m_state.previous)
++  if (session != m_session)
+     return false;
+-  m_state.choice = *std::exchange(m_state.previous, std::nullopt);
++  m_general = {std::move(general), {}, 0};
++  m_own.clear();
++  for (auto& [key, choice] : own)
++    m_own[key] = {std::move(choice), {}, 0};
+   Offer();
+   return true;
+ }
+@@ -69,24 +130,38 @@ bool Control::Undo(uint64_t session)
+ void Control::Leave()
+ {
+   std::lock_guard lock(m_lock);
+-  ++m_state.session;
+-  m_state.choice = {};
+-  m_state.previous.reset();
++  ++m_session;
++  m_general = {};
++  m_own.clear();
+   Offer();
+ }
+ 
+-void Control::Open(std::optional<Output> output, std::unique_ptr<Processor>& active)
++void Control::Open(std::optional<Output> output,
++                   std::unique_ptr<Processor>& active,
++                   std::optional<Place> place)
+ {
+   std::lock_guard lock(m_lock);
+-  if (output == m_state.output)
++  const auto before = Played();
++  if (place)
++    m_place = std::move(*place);
++  if (output == m_output && Played() == before)
+     return;
+-  m_state.output = std::move(output);
++  m_output = std::move(output);
+   m_next.reset();
+   m_pending.store(false, std::memory_order_release);
+   auto paths = Paths();
+   active.reset();
+   if (!paths.empty())
+-    active = std::make_unique<Processor>(std::move(paths), m_state.output->sampleRate);
++    active = std::make_unique<Processor>(std::move(paths), m_output->sampleRate);
++}
++
++void Control::Move(Place place)
++{
++  std::lock_guard lock(m_lock);
++  const auto before = Played();
++  m_place = std::move(place);
++  if (Played() != before)
++    Offer();
+ }
+ 
+ void Control::Exchange(std::unique_ptr<Processor>& active, bool playing)
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.h b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+index 6015c00a076aef55b470cad4696e584562d059bc..cbd2e131d9b24a9460ea25297380579177a580fa 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+@@ -12,9 +12,11 @@
+ #include "AEPeqProcessor.h"
+ 
+ #include <cstdint>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
++#include <string>
+ 
+ namespace AE::PEQ
+ {
+@@ -32,30 +34,62 @@ struct Output
+   bool operator==(const Output&) const = default;
+ };
+ 
+-// The filters that one user chose, for every PCM output that opens meanwhile.
+-// The mixer takes each version ready to play. It never waits for this lock.
++// Where the sound goes: what makes one output another (OutputKey(), AEPeqOutput.h)
++// and its name for people. No key: it is not known, and it cannot have its own.
++struct Place
++{
++  std::string key;
++  std::string name;
++  bool operator==(const Place&) const = default;
++};
++
++// The filters that one user chose: the general ones, which every PCM output plays,
++// and those of an output that has its own. The mixer takes each version ready to
++// play. It never waits for this lock.
+ class Control
+ {
+ public:
++  using Own = std::map<std::string, Choice>; // By the key of the output.
+   struct State
+   {
+     uint64_t session{1}; // Another one after each Leave().
+-    Choice choice;
+-    std::optional<Choice> previous; // What Undo() goes back to.
++    Choice choice; // What this output plays: its own, or the general one.
++    bool own{false}; // It is its own.
++    bool others{false}; // Some output has its own, this one or another.
++    std::optional<Choice> previous; // What this output plays after Undo().
++    Place place; // The last one known, also without PCM.
+     std::optional<Output> output; // None without PCM, also during passthrough.
++    // Whose the choice is: the key of this output, or nothing for the general one.
++    std::string Whose() const { return own ? place.key : std::string(); }
+   };
+   State Get() const;
+ 
+-  // False, and nothing changes, if that session has ended.
+-  bool Set(uint64_t session, Choice choice);
+-  // The same for what the user chose another day. There is nothing to undo.
+-  bool Restore(uint64_t session, Choice choice);
+-  bool Undo(uint64_t session);
++  // What changed, for whoever saves it. A choice without filters: that one has
++  // none any more, and an output without its own plays the general one.
++  struct Change
++  {
++    std::string whose;
++    Choice choice;
++  };
++  // Nothing, and nothing changes, if that session has ended. Without a name, it is
++  // for whichever plays at that moment. A dialog says whose filters it showed.
++  std::optional<Change> Set(uint64_t session, Choice choice);
++  std::optional<Change> Set(uint64_t session, const std::string& whose, Choice choice);
++  // The last change of what the output with this key plays, or of this output.
++  std::optional<Change> Undo(uint64_t session);
++  std::optional<Change> Undo(uint64_t session, const std::string& key);
++  // What the user chose another day. There is nothing to undo.
++  bool Restore(uint64_t session, Choice general, Own own = {});
+   // The user has gone. Nothing that was started for this one can be set later.
+   void Leave();
+ 
+-  // Engine thread, while the output is set up and nothing plays.
+-  void Open(std::optional<Output> output, std::unique_ptr<Processor>& active);
++  // Engine thread, while the output is set up and nothing plays. No place: the same.
++  void Open(std::optional<Output> output,
++            std::unique_ptr<Processor>& active,
++            std::optional<Place> place = {});
++  // Engine thread, at any time: the output stays open, and who is there is another
++  // one or is known now (the display of an HDMI output that has just turned on).
++  void Move(Place place);
+   // Engine thread.
+   bool Pending() const { return m_pending.load(std::memory_order_acquire); }
+   // Between two blocks. While a program plays, the change is a short fade, and
+@@ -63,10 +97,27 @@ public:
+   void Exchange(std::unique_ptr<Processor>& active, bool playing);
+ 
+ private:
++  // One choice and the one before it. An output without filters here has none of its own.
++  struct Kept
++  {
++    Choice choice;
++    std::optional<Choice> previous;
++    uint64_t turn{0}; // Of the last change, to undo the newest first.
++  };
++  bool Owns(const std::string& key) const;
++  Choice Played() const { return Owns(m_place.key) ? m_own.at(m_place.key).choice : m_general.choice; }
++  // Whose last change Undo() takes back for that output. Nothing: there is none.
++  std::optional<std::string> Newest(const std::string& key) const;
++  Change Keep(const std::string& whose, Choice choice);
+   std::vector<Path> Paths() const;
+   void Offer();
+   mutable std::mutex m_lock;
+-  State m_state;
++  uint64_t m_session{1};
++  uint64_t m_turn{0};
++  Kept m_general;
++  std::map<std::string, Kept> m_own;
++  Place m_place;
++  std::optional<Output> m_output;
+   // The version to play next. After the exchange, the one that is not needed
+   // any more waits here for another thread to destroy it.
+   std::unique_ptr<Processor> m_next;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqOutput.h b/xbmc/cores/AudioEngine/Utils/AEPeqOutput.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..47915f7d4a6e667a28a737773fc76c01d9e52a42
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqOutput.h
+@@ -0,0 +1,63 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPeqControl.h"
++#include "utils/DisplayIdentity.h"
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <string_view>
++
++namespace AE::PEQ
++{
++// Sixteen digits for a text (FNV-1a). It finds a file that was cut short, and it
++// names one without saying what it is of: the name that PulseAudio gives to a pair
++// of headphones has their Bluetooth address.
++inline std::string Digits(std::string_view text)
++{
++  uint64_t sum = 0xcbf29ce484222325;
++  for (const char c : text)
++    sum = (sum ^ static_cast<unsigned char>(c)) * 0x100000001b3;
++  std::array<char, 17> digits;
++  std::snprintf(digits.data(), digits.size(), "%016llx", static_cast<unsigned long long>(sum));
++  return digits.data();
++}
++
++// Which output it is, for the filters that only this one plays:
++// - The display or receiver on an HDMI output, by what it says of itself. The same
++//   television can be on another connector tomorrow, and the number that ALSA gives
++//   to a connector can change by itself.
++// - Where the device is only "the default one" (Bluetooth), the one that plays.
++// - Any other output, by its device: a USB sound card, the analog output.
++// Two displays of the same model are one, and so are the headphones and the
++// speakers of the same jack: nothing tells them apart.
++inline Place PlaceOf(const std::string& device, // "ALSA:hdmi:CARD=NVidia,DEV=0"
++                     const std::string& title, // As the settings show it.
++                     const KODI::UTILS::DisplayIdentity& display,
++                     const std::string& playing = {}, // IAESink::GetPlayedOutput()
++                     const std::string& playingTitle = {})
++{
++  if (device.empty())
++    return {};
++  if (display.Known())
++  {
++    const auto model = KODI::UTILS::DISPLAY_IDENTITY::Trimmed(display.model);
++    return {Digits("display:" + std::to_string(display.maker) + ':' +
++                   std::to_string(display.product) + ':' + model),
++            !model.empty() ? model : !title.empty() ? title : device};
++  }
++  if (!playing.empty())
++    return {Digits(device.substr(0, device.find(':') + 1) + playing),
++            playingTitle.empty() ? playing : playingTitle};
++  return {Digits(device), title.empty() ? device : title};
++}
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
+index f9e9f70b9a81e325b3c74869f231df09e0a8a322..bbbd71c8f2db573e4411bee281552896b4b2019c 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
+@@ -9,16 +9,18 @@
+ #include "AEPeqStore.h"
+ 
+ #if defined(TARGET_LINUX)
++#include "AEPeqOutput.h"
+ #include "platform/posix/utils/FileHandle.h"
+ 
+-#include <array>
+ #include <cerrno>
+ #include <charconv>
+ #include <cmath>
+ #include <cstdio>
++#include <memory>
+ #include <string_view>
+ #include <utility>
+ 
++#include <dirent.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -36,23 +38,13 @@ constexpr std::string_view TITLE = "# LibreELEC Hades PCM equalizer 1 ";
+ constexpr size_t DIGITS = 16;
+ constexpr size_t MAX_LINE = 128;
+ 
+-// A file that was cut short can still be valid filters, and much louder ones.
+-std::string Checksum(std::string_view text)
+-{
+-  uint64_t sum = 0xcbf29ce484222325; // FNV-1a
+-  for (const char c : text)
+-    sum = (sum ^ static_cast<unsigned char>(c)) * 0x100000001b3;
+-  std::array<char, DIGITS + 1> digits;
+-  std::snprintf(digits.data(), digits.size(), "%016llx", static_cast<unsigned long long>(sum));
+-  return digits.data();
+-}
+-
+ std::optional<Choice> Parse(std::string_view text)
+ {
+   if (!text.starts_with(TITLE))
+     return {};
+   text.remove_prefix(TITLE.size());
+-  if (text.size() < DIGITS || text.substr(0, DIGITS) != Checksum(text.substr(DIGITS)))
++  // A file that was cut short can still be valid filters, and much louder ones.
++  if (text.size() < DIGITS || text.substr(0, DIGITS) != Digits(text.substr(DIGITS)))
+     return {};
+   text.remove_prefix(DIGITS);
+   const bool on = text.starts_with(" on ");
+@@ -136,11 +128,39 @@ bool SaveChoice(const std::string& file, const Choice& choice)
+                     choice.filters->text;
+   const auto next = file + ".new";
+   unlink(next.c_str());
+-  if (Write(next, std::string(TITLE) + Checksum(body) + body) &&
++  if (Write(next, std::string(TITLE) + Digits(body) + body) &&
+       rename(next.c_str(), file.c_str()) == 0)
+     return fsync(folder) == 0;
+   unlink(next.c_str());
+   return false;
+ }
++
++std::string OwnFile(const std::string& file, const std::string& key)
++{
++  return key.empty() ? file : file.substr(0, file.rfind('.')) + '-' + key + ".txt";
++}
++
++Control::Own LoadOwn(const std::string& file, std::vector<std::string>& damaged)
++{
++  Control::Own own;
++  const auto folder = file.substr(0, file.rfind('/') + 1);
++  const std::unique_ptr<DIR, decltype([](DIR* d) { closedir(d); })> names(opendir(folder.c_str()));
++  while (const auto* entry = names ? readdir(names.get()) : nullptr)
++  {
++    const std::string path = folder + entry->d_name;
++    if (path.size() != OwnFile(file, std::string(DIGITS, '0')).size())
++      continue;
++    const auto key = path.substr(path.size() - DIGITS - 4, DIGITS);
++    if (path != OwnFile(file, key) ||
++        key.find_first_not_of("0123456789abcdef") != std::string::npos)
++      continue;
++    auto saved = LoadChoice(path);
++    if (saved.damaged)
++      damaged.push_back(path);
++    else if (saved.choice.filters)
++      own[key] = std::move(saved.choice);
++  }
++  return own;
++}
+ } // namespace AE::PEQ
+ #endif
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqStore.h b/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
+index 6bf9d8bab74e7e2794688c5b73524efe61d5523b..6e336e1021e49c884c9857d8b0583b8c65c8cd86 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
+@@ -11,6 +11,7 @@
+ #include "AEPeqControl.h"
+ 
+ #include <string>
++#include <vector>
+ 
+ namespace AE::PEQ
+ {
+@@ -28,5 +29,11 @@ struct Saved
+ // All of it or nothing: until the new file is on the disk, the last one stays.
+ // A damaged one is kept with another name. No filters means no file.
+ [[nodiscard]] bool SaveChoice(const std::string& file, const Choice& choice);
++
++// An output that has its own has another file beside that one, by its key. No key:
++// the same file.
++[[nodiscard]] std::string OwnFile(const std::string& file, const std::string& key);
++// All of them. The files that cannot be trusted are named, and left out.
++[[nodiscard]] Control::Own LoadOwn(const std::string& file, std::vector<std::string>& damaged);
+ #endif
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+index 67125c5a873cabffaca0d761df6dd233eec40bcf..00e0bbe0ef9051a7cd1bad80b172d651bc4e0120 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "cores/AudioEngine/Utils/AEPeqControl.h"
++#include "cores/AudioEngine/Utils/AEPeqOutput.h"
+ 
+ #include <cmath>
+ #include <string>
+@@ -175,4 +176,192 @@ TEST_F(TestAEPeqControl, AChangeWaitsForTheOneThatIsHeard)
+   control.Exchange(active, false);
+   EXPECT_EQ(Lowered(-20), frames(1));
+ }
++
++// An output with its own plays it, and the others the general one. Where nobody
++// asked for a separate one, there is nothing new.
++TEST_F(TestAEPeqControl, EachOutputCanHaveItsOwn)
++{
++  const Place tv{"tv", "TV"}, phones{"phones", "Headphones"};
++  const auto general = On("Preamp: -6 dB"), own = On("Preamp: -20 dB");
++  ASSERT_TRUE(control.Set(Session(), general));
++  control.Open(STEREO, active, tv);
++  EXPECT_EQ(Lowered(-6), Play());
++  EXPECT_FALSE(control.Get().own || control.Get().others);
++  EXPECT_EQ("", control.Get().Whose());
++
++  auto change = control.Set(Session(), phones.key, own);
++  ASSERT_TRUE(change);
++  EXPECT_EQ(phones.key, change->whose);
++  EXPECT_EQ(own, change->choice);
++  // Another output is not touched, and it knows that there are two.
++  EXPECT_FALSE(control.Pending());
++  EXPECT_EQ(Lowered(-6), Play());
++  EXPECT_FALSE(control.Get().own);
++  EXPECT_TRUE(control.Get().others);
++
++  // The same rate and the same speakers, on another output: not one block of the old one.
++  control.Open(STEREO, active, phones);
++  EXPECT_FALSE(control.Pending());
++  EXPECT_EQ(Lowered(-20), Play());
++  auto state = control.Get();
++  EXPECT_TRUE(state.own && state.others);
++  EXPECT_EQ(own, state.choice);
++  EXPECT_EQ(phones, state.place);
++  EXPECT_EQ(phones.key, state.Whose());
++  // It stays after a pause without an output, as during passthrough.
++  control.Open({}, active);
++  EXPECT_EQ(own, control.Get().choice);
++  control.Open(STEREO, active);
++  EXPECT_EQ(Lowered(-20), Play());
++
++  // Off is off for this one only.
++  change = control.Set(Session(), {own.filters, false});
++  ASSERT_TRUE(change);
++  EXPECT_EQ(phones.key, change->whose);
++  EXPECT_EQ(0.5f, Play());
++  // The general one changes unheard.
++  ASSERT_TRUE(control.Set(Session(), "", On("Preamp: -12 dB")));
++  EXPECT_FALSE(control.Pending());
++  EXPECT_EQ(0.5f, Play());
++  control.Open(STEREO, active, tv);
++  EXPECT_EQ(Lowered(-12), Play());
++  // An output that is not known plays the general one.
++  control.Open(STEREO, active, Place{});
++  EXPECT_EQ(Lowered(-12), Play());
++
++  // Back to the general one: there is nothing to keep of its own.
++  control.Open(STEREO, active, phones);
++  change = control.Set(Session(), phones.key, {});
++  ASSERT_TRUE(change);
++  EXPECT_EQ(phones.key, change->whose);
++  EXPECT_EQ(Choice{}, change->choice);
++  EXPECT_EQ(Lowered(-12), Play());
++  EXPECT_FALSE(control.Get().own || control.Get().others);
++}
++
++TEST_F(TestAEPeqControl, UndoIsOfTheOutputInUse)
++{
++  const Place tv{"tv", "TV"}, phones{"phones", "Headphones"};
++  const auto general = On("Preamp: -6 dB"), own = On("Preamp: -20 dB");
++  ASSERT_TRUE(control.Restore(Session(), general));
++  control.Open(STEREO, active, phones);
++  // The first of its own goes, and what is left is the general one.
++  ASSERT_TRUE(control.Set(Session(), phones.key, own));
++  EXPECT_EQ(general, control.Get().previous);
++  auto change = control.Undo(Session());
++  ASSERT_TRUE(change);
++  EXPECT_EQ(phones.key, change->whose);
++  EXPECT_EQ(Choice{}, change->choice);
++  EXPECT_EQ(general, control.Get().choice);
++  EXPECT_FALSE(control.Get().previous);
++  EXPECT_EQ(Lowered(-6), Play());
++
++  // Its own filters come back after a wrong key.
++  ASSERT_TRUE(control.Set(Session(), phones.key, own));
++  ASSERT_TRUE(control.Set(Session(), phones.key, {}));
++  EXPECT_EQ(Lowered(-6), Play());
++  EXPECT_EQ(own, control.Get().previous);
++  // Not for the one who looks at another output.
++  EXPECT_FALSE(control.Undo(Session(), tv.key));
++  // The newest first: a change of the general one came after it.
++  const auto later = On("Preamp: -12 dB");
++  ASSERT_TRUE(control.Set(Session(), later));
++  change = control.Undo(Session());
++  ASSERT_TRUE(change);
++  EXPECT_EQ("", change->whose);
++  EXPECT_EQ(general, change->choice);
++  change = control.Undo(Session());
++  ASSERT_TRUE(change);
++  EXPECT_EQ(phones.key, change->whose);
++  EXPECT_EQ(own, change->choice);
++  EXPECT_EQ(Lowered(-20), Play());
++
++  // While it plays its own, a change of the general one is not its last change.
++  ASSERT_TRUE(control.Set(Session(), "", later));
++  EXPECT_FALSE(control.Get().previous);
++  EXPECT_FALSE(control.Undo(Session()));
++  control.Open(STEREO, active, tv);
++  EXPECT_EQ(general, control.Get().previous);
++}
++
++// The display of an HDMI output says who it is after the output opened.
++TEST_F(TestAEPeqControl, AnotherPlaceWhileItPlaysIsAShortFade)
++{
++  const Place hdmi{"hdmi", "HDMI 0"}, tv{"tv", "TV"};
++  control.Open(STEREO, active, hdmi);
++  ASSERT_TRUE(control.Restore(Session(), On("Preamp: -6 dB"), {{tv.key, On("Preamp: -20 dB")}}));
++  EXPECT_EQ(Lowered(-6), Play());
++  const auto* playing = active.get();
++  // Another name for the same filters changes nothing.
++  control.Move({"hdmi", "HDMI 1"});
++  EXPECT_FALSE(control.Pending());
++  EXPECT_EQ(playing, active.get());
++  control.Move(tv);
++  ASSERT_TRUE(control.Pending());
++  control.Exchange(active, true);
++  EXPECT_TRUE(active->Fading());
++  std::vector<float> sound(2 * 961, 0.5f);
++  float* const planes[]{sound.data()};
++  active->Process(planes, 2, 961);
++  EXPECT_NEAR(Lowered(-6), sound[2], 1.e-3);
++  EXPECT_NEAR(Lowered(-20), sound.back(), 1.e-5);
++  EXPECT_EQ(tv, control.Get().place);
++}
++
++TEST_F(TestAEPeqControl, TheOutputsOfOneUserAreNotOfTheNext)
++{
++  const Place tv{"tv", "TV"};
++  control.Open(STEREO, active, tv);
++  const auto old = Session();
++  ASSERT_TRUE(control.Restore(old, {}, {{tv.key, On("Preamp: -20 dB")}}));
++  EXPECT_EQ(Lowered(-20), Play());
++  control.Leave();
++  EXPECT_EQ(0.5f, Play());
++  EXPECT_FALSE(control.Get().own || control.Get().others);
++  EXPECT_EQ(tv, control.Get().place);
++  EXPECT_FALSE(control.Set(old, tv.key, On("Preamp: -20 dB")));
++  EXPECT_FALSE(control.Restore(old, {}, {{tv.key, On("Preamp: -20 dB")}}));
++  EXPECT_EQ(0.5f, Play());
++  // A user without any of its own starts with none, whatever was there.
++  ASSERT_TRUE(control.Restore(Session(), On("Preamp: -6 dB"), {{tv.key, On("Preamp: -20 dB")}}));
++  ASSERT_TRUE(control.Restore(Session(), On("Preamp: -6 dB")));
++  EXPECT_EQ(Lowered(-6), Play());
++}
++
++TEST(TestAEPeqOutput, KnowsAnOutputAgain)
++{
++  using KODI::UTILS::DisplayIdentity;
++  const DisplayIdentity lg{0x1E6D, 0xC0A0, "LG TV SSCR2 ", "HDMI-A-1"};
++  const auto tv = PlaceOf("ALSA:hdmi:CARD=NVidia,DEV=0", "HDA NVidia, LG TV SSCR2", lg);
++  EXPECT_EQ("LG TV SSCR2", tv.name);
++  // A file is named by it.
++  ASSERT_EQ(16u, tv.key.size());
++  EXPECT_EQ(std::string::npos, tv.key.find_first_not_of("0123456789abcdef"));
++  // The same television on another connector, or on another graphics card.
++  const DisplayIdentity moved{0x1E6D, 0xC0A0, "LG TV SSCR2", "HDMI-A-2"};
++  EXPECT_EQ(tv, PlaceOf("ALSA:hdmi:CARD=HDMI,DEV=1", "HD-Audio", moved));
++  // Another display on the same connector.
++  for (const DisplayIdentity& other :
++       {DisplayIdentity{0x1E6E, 0xC0A0, "LG TV SSCR2", ""}, DisplayIdentity{0x1E6D, 0xC0A1, "LG TV SSCR2", ""},
++        DisplayIdentity{0x1E6D, 0xC0A0, "LG TV", ""}, DisplayIdentity{}})
++    EXPECT_NE(tv.key, PlaceOf("ALSA:hdmi:CARD=NVidia,DEV=0", "", other).key);
++
++  // Bluetooth: always the same device, and not always the same headphones.
++  const auto phones = PlaceOf("PULSE:Default", "Bluetooth Audio (PULSEAUDIO)", {},
++                              "bluez_sink.00_11_22_33_44_55.a2dp_sink", "Headphones");
++  const auto speaker = PlaceOf("PULSE:Default", "Bluetooth Audio (PULSEAUDIO)", {},
++                               "bluez_sink.00_11_22_33_44_66.a2dp_sink", "Speaker");
++  EXPECT_EQ("Headphones", phones.name);
++  EXPECT_EQ("Speaker", speaker.name);
++  EXPECT_NE(phones.key, speaker.key);
++  // Chosen by its own name in the settings, it is the same one.
++  EXPECT_EQ(phones.key,
++            PlaceOf("PULSE:bluez_sink.00_11_22_33_44_55.a2dp_sink", "Headphones", {}).key);
++
++  const auto dac = PlaceOf("ALSA:sysdefault:CARD=DAC", "USB DAC", {});
++  EXPECT_EQ("USB DAC", dac.name);
++  EXPECT_NE(dac.key, PlaceOf("ALSA:sysdefault:CARD=PCH", "USB DAC", {}).key);
++  EXPECT_EQ("ALSA:sysdefault:CARD=DAC", PlaceOf("ALSA:sysdefault:CARD=DAC", "", {}).name);
++  EXPECT_EQ(Place{}, PlaceOf("", "", lg));
++}
+ } // namespace
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp
+index 874540b89be42199c30308a0b3445a5bfdc89818..f0d58eb582671f6b7456dedac8bcba41f6987acc 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp
+@@ -161,5 +161,43 @@ TEST_F(TestAEPeqStore, AFailureLeavesTheLastFile)
+   EXPECT_FALSE(SaveChoice(file, Chosen("Preamp: -9 dB")));
+   EXPECT_EQ(good, Bytes(file));
+ }
++
++TEST_F(TestAEPeqStore, EachOutputHasItsFile)
++{
++  const std::string tv = "0123456789abcdef", phones = "fedcba9876543210";
++  EXPECT_EQ(file, OwnFile(file, ""));
++  EXPECT_EQ(folder / ("equalizer-" + tv + ".txt"), OwnFile(file, tv));
++  std::vector<std::string> damaged;
++  EXPECT_TRUE(LoadOwn(file, damaged).empty());
++
++  const auto general = Chosen("Preamp: -6 dB"), own = Chosen("Preamp: -20 dB", false);
++  ASSERT_TRUE(SaveChoice(file, general));
++  ASSERT_TRUE(SaveChoice(OwnFile(file, tv), own));
++  ASSERT_TRUE(SaveChoice(OwnFile(file, phones), general));
++  // What is not one of them is not read, whatever it holds.
++  for (const std::string name : {"equalizer-0123456789abcdeg.txt", "equalizer-0123456789ABCDEF.txt",
++                                 "equalizer-0123456789abcdef.txt.new", "equalizer-0123456789abcde.txt",
++                                 "equalizes-0123456789abcdef.txt"})
++    Put(folder / name, Bytes(file));
++  auto all = LoadOwn(file, damaged);
++  EXPECT_TRUE(damaged.empty());
++  ASSERT_EQ(2u, all.size());
++  EXPECT_EQ("Preamp: -20 dB", all.at(tv).filters->text);
++  EXPECT_FALSE(all.at(tv).on);
++  EXPECT_TRUE(all.at(phones).on);
++  EXPECT_EQ("Preamp: -6 dB", LoadChoice(file).choice.filters->text);
++
++  // One that cannot be trusted leaves the rest alone.
++  Put(OwnFile(file, tv), "Preamp: -20 dB");
++  all = LoadOwn(file, damaged);
++  EXPECT_EQ(std::vector<std::string>{OwnFile(file, tv)}, damaged);
++  EXPECT_EQ(1u, all.count(phones));
++  EXPECT_EQ(0u, all.count(tv));
++  // Back to the general one: no file, and after a restart none either.
++  ASSERT_TRUE(SaveChoice(OwnFile(file, phones), {}));
++  damaged.clear();
++  EXPECT_TRUE(LoadOwn(file, damaged).empty());
++  EXPECT_TRUE(LoadOwn("/nowhere/equalizer.txt", damaged).empty());
++}
+ } // namespace
+ #endif
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index 19467f69bf4826be6bfad8ccdf7f0e53d84d5882..57bb2100f82f1fc66543ca90bc6cb1a60917de1e 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -87,16 +87,20 @@ Control* Equalizer()
+   return engine ? &engine->Equalizer() : nullptr;
+ }
+ 
+-// Of the profile that is loaded now.
+-std::string File()
++// Of the profile that is loaded now: the general one, or the one of an output.
++std::string File(const std::string& whose)
+ {
+-  return CSpecialProtocol::TranslatePath("special://profile/hades-pcm-equalizer.txt");
++  const auto file = CSpecialProtocol::TranslatePath("special://profile/hades-pcm-equalizer.txt");
++#if defined(TARGET_LINUX)
++  return OwnFile(file, whose);
++#else
++  return file;
++#endif
+ }
+ 
+ struct Dialog
+ {
+   std::shared_ptr<const std::string> session;
+-  std::string file;
+ 
+   Control* Engine() const { return session == Session() ? Equalizer() : nullptr; }
+ 
+@@ -122,10 +126,20 @@ struct Dialog
+         case Action::UNDO:
+           items.emplace_back(Label(65843));
+           break;
++        case Action::SEPARATE:
++          items.emplace_back(StringUtils::Format(Label(66652), state.place.name));
++          break;
++        case Action::GENERAL:
++          items.emplace_back(Label(66653));
++          break;
+       }
+     }
+-    const int index = Select(
+-        StringUtils::Format("{}   {}", Label(65838), Label(state.choice.on ? 16041 : 351)), items);
++    // Which one it is. Where no output has its own, there is only one.
++    const auto title = state.own      ? StringUtils::Format(Label(66650), state.place.name)
++                       : state.others ? Label(66651)
++                                      : Label(65838);
++    const int index =
++        Select(StringUtils::Format("{}   {}", title, Label(state.choice.on ? 16041 : 351)), items);
+     return index < 0 ? std::nullopt : std::optional{actions[index]};
+   }
+ 
+@@ -160,15 +174,24 @@ struct Dialog
+       Message(Label(65846));
+   }
+ 
++  bool Give(const Control::State& state) const
++  {
++    return HELPERS::ShowYesNoDialogText(
++               CVariant{Label(66653)},
++               CVariant{StringUtils::Format(Label(66654), state.place.name)}) ==
++           HELPERS::DialogResponse::CHOICE_YES;
++  }
++
+   void Neutral() const { Message(Label(65817)); }
+   void NotSaved() const { Message(Label(65819)); }
+ 
+   // The disk can take a while to confirm.
+-  bool Save(const Choice& choice) const
++  bool Save(const Control::Change& change) const
+   {
++    const auto file = File(change.whose);
+     auto done = std::make_shared<bool>(false);
+ #if defined(TARGET_LINUX)
+-    CGUIDialogBusy::WaitDetached([path = file, choice, done](const std::atomic<bool>&)
++    CGUIDialogBusy::WaitDetached([path = file, choice = change.choice, done](const std::atomic<bool>&)
+                                  { *done = SaveChoice(path, choice); },
+                                  100, false);
+ #endif
+@@ -273,13 +296,19 @@ void ShowEqualizer()
+ 
+   const auto settings = CServiceBroker::GetSettingsComponent();
+   const auto profiles = settings ? settings->GetProfileManager() : nullptr;
+-  Dialog dialog{Session(), File()};
++  Dialog dialog{Session()};
+   if (!dialog.session || !profiles || profiles->GetReadyProfileId() < 0)
+     return;
+ #if defined(TARGET_LINUX)
+-  const auto* control = dialog.Engine();
+-  if (control && !control->Get().choice.filters && LoadChoice(dialog.file).damaged)
+-    Message(Label(65818));
++  if (const auto* control = dialog.Engine())
++  {
++    const auto state = control->Get();
++    if (!state.own && !state.place.key.empty() && LoadChoice(File(state.place.key)).damaged)
++      HELPERS::ShowOKDialogText(CVariant{StringUtils::Format(Label(66650), state.place.name)},
++                                CVariant{Label(65818)});
++    if (!state.choice.filters && LoadChoice(File({})).damaged)
++      Message(Label(65818));
++  }
+ #endif
+   EDITOR::Edit(dialog);
+ }
+@@ -291,12 +320,24 @@ void EnterProfile()
+   if (!control)
+     return;
+   const auto session = control->Get().session;
+-  const auto file = File();
++  const auto file = File({});
+   auto saved = LoadChoice(file);
++  std::vector<std::string> damaged;
++  auto own = LoadOwn(file, damaged);
+   if (saved.damaged)
+-    CLog::Log(LOGWARNING, "PCM equalizer: {} is damaged and is not used", file);
+-  else if (saved.choice.filters && control->Restore(session, std::move(saved.choice)))
+-    CLog::Log(LOGINFO, "PCM equalizer: {}", control->Get().choice.on ? "on" : "off");
++    damaged.push_back(file);
++  for (const auto& path : damaged)
++    CLog::Log(LOGWARNING, "PCM equalizer: {} is damaged and is not used", path);
++  const auto outputs = own.size();
++  if ((saved.choice.filters || outputs) &&
++      control->Restore(session, std::move(saved.choice), std::move(own)))
++  {
++    const auto state = control->Get();
++    CLog::Log(LOGINFO, "PCM equalizer: {}{}", state.choice.on ? "on" : "off",
++              outputs == 0 ? std::string()
++                           : StringUtils::Format(", {} for this output. Outputs with their own: {}",
++                                                 state.own ? "its own" : "the general one", outputs));
++  }
+ #endif
+ }
+ 
+diff --git a/xbmc/settings/HadesPcmEditor.h b/xbmc/settings/HadesPcmEditor.h
+index a28babf79bc27fad5331abafaf8b9044ab500e98..65cae71eaa7823c33aeb42d0d7c10dc5f20091d5 100644
+--- a/xbmc/settings/HadesPcmEditor.h
++++ b/xbmc/settings/HadesPcmEditor.h
+@@ -25,18 +25,22 @@ enum class Action
+   VIEW,
+   ENABLE,
+   DISABLE,
+-  UNDO
++  UNDO,
++  SEPARATE, // This output gets its own.
++  GENERAL // It goes back to the general one.
+ };
+ 
+-// One visit to the equalizer, from the menu to the change. Every dialog can stay
+-// open while the user signs out or Kodi closes. Ask for the engine again after
+-// each one, and let it refuse a change that belongs to an earlier session.
++// From the menu to the change. Every dialog can stay open while the user signs
++// out, Kodi closes or the sound goes to another output. Ask for the engine again
++// after each one, let it refuse a change that belongs to an earlier session, and
++// change the filters that the menu showed. True: the menu has something else to
++// offer.
+ template<class Dialog>
+-void Edit(Dialog& dialog)
++bool Visit(Dialog& dialog)
+ {
+   auto* control = dialog.Engine();
+   if (!control)
+-    return;
++    return false;
+   const auto state = control->Get();
+   std::vector<Action> actions{Action::IMPORT};
+   if (state.choice.filters)
+@@ -46,39 +50,74 @@ void Edit(Dialog& dialog)
+   }
+   if (state.previous)
+     actions.push_back(Action::UNDO);
++  if (state.own)
++    actions.push_back(Action::GENERAL);
++  else if (!state.place.key.empty())
++    actions.push_back(Action::SEPARATE);
+   const auto action = dialog.Choose(actions, state);
+   if (!action || std::find(actions.begin(), actions.end(), *action) == actions.end())
+-    return;
++    return false;
+ 
+   Choice next{state.choice.filters, *action == Action::ENABLE};
+   if (*action == Action::VIEW)
+   {
+     dialog.Review(*next.filters, state, false);
+-    return;
++    return false;
++  }
++  // An output starts with a copy of the general one, and sounds the same. If there
++  // is nothing to copy, with a file.
++  const bool copy = *action == Action::SEPARATE && state.choice.filters;
++  if (copy)
++    next = state.choice;
++  else if (*action == Action::GENERAL)
++  {
++    if (!dialog.Give(state))
++      return false;
++    next = {};
+   }
+-  if (*action == Action::IMPORT)
++  else if (*action == Action::IMPORT || *action == Action::SEPARATE)
+   {
+     const auto path = dialog.Pick();
+     if (path.empty())
+-      return;
++      return false;
+     auto result = dialog.Load(path);
+     if (!result)
+-      return;
++      return false;
+     auto* filters = std::get_if<Filters>(&*result);
+     if (!filters)
+-      return dialog.Report(*result);
++    {
++      dialog.Report(*result);
++      return false;
++    }
+     if (!ChangesSound(filters->profile))
+-      return dialog.Neutral();
++    {
++      dialog.Neutral();
++      return false;
++    }
+     if (!dialog.Review(*filters, state, true))
+-      return;
++      return false;
+     next = {std::make_shared<const Filters>(std::move(*filters)), true};
+   }
+ 
+   control = dialog.Engine();
+-  if (!control || !(*action == Action::UNDO ? control->Undo(state.session)
+-                                            : control->Set(state.session, std::move(next))))
+-    return;
+-  if (!dialog.Save(control->Get().choice))
++  if (!control)
++    return false;
++  const auto whose = *action == Action::SEPARATE ? state.place.key : state.Whose();
++  const auto change = *action == Action::UNDO
++                          ? control->Undo(state.session, state.place.key)
++                          : control->Set(state.session, whose, std::move(next));
++  if (!change)
++    return false;
++  if (!dialog.Save(*change))
+     dialog.NotSaved();
++  return copy;
++}
++
++template<class Dialog>
++void Edit(Dialog& dialog)
++{
++  while (Visit(dialog))
++  {
++  }
+ }
+ } // namespace AE::PEQ::EDITOR
