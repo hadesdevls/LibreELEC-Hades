@@ -202,7 +202,7 @@ MUTANTS = [
      'vsif', '2', 'the payload said to be sent is the last one queued, not the one the kernel keeps'),
     ('h10-nothing-queued', O,
      [('    m_queued = payload;\n    m_recent[m_next] = value;', '    m_queued = std::nullopt;\n    m_recent[m_next] = value;')],
-     'h10', '7', 'nothing is queued for a frame'),
+     'h10', '9', 'forgetting the queued payload also treats its rejection as a failed clear'),
     ('gap-no-hold', V,
      [('      if (++m_missing < MISSING_MAX)\n        return m_lastStale ? std::nullopt : m_last;',
        '      if (++m_missing < MISSING_MAX)\n        return std::nullopt;')],

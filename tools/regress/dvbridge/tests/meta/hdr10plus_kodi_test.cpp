@@ -213,7 +213,7 @@ static Run Simulate(Driver driver, bool dvPath, int latency, bool l1, bool modeS
   for (int f = 0; f < frames; ++f)
   {
     const bool modeset = f == 0;
-    // the window's payload for this frame (DVConversionHDR10Plus() before it is drawn)
+    // DVConversionHDR10Plus() after the copy and before the measurement of this frame
     std::optional<Payload> p;
     if (!dvPath)
       p = MakePayload(1, static_cast<uint8_t>(f));
@@ -255,7 +255,7 @@ static Run Simulate(Driver driver, bool dvPath, int latency, bool l1, bool modeS
       }
     };
     apply(p);
-    // ... after it is drawn (DVPlusMeasure()): the first picture in the commit of the mode
+    // DVPlusMeasure() can update this packet for the first picture in the commit of the mode.
     if (dvPath && !p && modeStart && !modeStartDone && !sent)
     {
       modeStartDone = true;

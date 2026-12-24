@@ -27,6 +27,7 @@ BLOCK = r'''  if (getenv("TUNNEL_REUSE"))
     int reused = 0, drawn = 0;
     for (int i = 0; ok && i < 4; ++i)
     {
+      dvbridge_render_set_picture(t, 1); // the same paused picture for all four refreshes
       ok = dvbridge_render_plain(t, &b.frame, &plain, WHOLE, W, H);
       reused += ok && dvbridge_render_reused(t);
       pl_tex pic = ok ? dvbridge_render_texture(t) : NULL;
