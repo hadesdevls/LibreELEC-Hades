@@ -10,6 +10,7 @@ pad.png, round.png     the same with an empty margin of 20, for the buttons that
 ring.png               the outline of the picture that has the focus, border="28"
 badge.png              the outline of a badge, such as 4K, border="12"
 sheet.png              a panel with its hairline, border="34"
+sheet-inset.png        the same with an empty margin of 40, for a panel that Kodi places by its picture, border="74"
 shadow.png             the shadow below a panel or a card, border="96", 60 wider on each side
 mask-*.png             the round corners of a picture, as its diffuse texture
 mask-continue.png      the same for a film in progress, whose left goes into its card
@@ -75,6 +76,7 @@ light = (line * 0.09)[..., None]
 sheet[..., :3] = np.round(np.array((21, 23, 28)) * (1 - light) + 255 * light)
 sheet[..., 3] = np.round(inside * (0.93 + line * 0.04) * 255)
 Image.fromarray(sheet).save(out / "sheet.png", optimize=True)
+Image.fromarray(np.pad(sheet, ((40, 40), (40, 40), (0, 0)))).save(out / "sheet-inset.png", optimize=True)
 
 side = 200
 away = -edge(side, side, 94, 60)
