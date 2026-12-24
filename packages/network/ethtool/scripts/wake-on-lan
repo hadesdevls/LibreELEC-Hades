@@ -1,0 +1,93 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present LibreELEC Hades
+#
+# Hades: turning the computer on over the network (Wake-on-LAN), on for every wired adapter as LibreELEC has it at each
+# start, unless the user turns it off for one of them (LibreELEC settings > Network > Wired Networks).
+#
+#   device <interface>        sets one as the choice says: udev, each time an adapter appears
+#                             (udev.d/99-wakeup-eth.rules)
+#   list                      one line for each wired adapter that can be turned on by a magic packet:
+#                             "<interface> <address> <on|off>", what the adapter says now
+#   set <interface> <on|off>  keeps the choice and sets the adapter now. Exit status 3: the choice could not be kept, and
+#                             nothing was changed; 4: kept, but the adapter does not say so now.
+#
+# The choice is a line "off <adapter>" in /storage/.cache/hades-wake-on-lan for each adapter that is off, by the address
+# it was made with (ethtool -P; the name of its device where it has none), since eth0 and eth1 may change places. No
+# file, or no line of an adapter: on.
+
+CHOICE="${HADES_WOL_CHOICE:-/storage/.cache/hades-wake-on-lan}"
+NET="${HADES_SYS_NET:-/sys/class/net}"
+# (udev runs it without PATH)
+ETHTOOL="${HADES_ETHTOOL:-/usr/sbin/ethtool}"
+
+adapter() {
+  made=$("$ETHTOOL" -P "$1" 2>/dev/null | sed -n 's/^Permanent address: *\([0-9A-Fa-f:]\{17\}\)$/\1/p' | tr 'A-F' 'a-f')
+  case "$made" in
+    ''|00:00:00:00:00:00) basename "$(readlink -f "$NET/$1/device")" ;;
+    *) echo "$made" ;;
+  esac
+}
+
+# the lines of the choice, without the line ends of Windows, but those of the adapter $1
+others() {
+  [ -r "$CHOICE" ] && tr -d '\r' < "$CHOICE" | grep -v -i -x -F "off $1"
+}
+
+choice() {
+  if [ -r "$CHOICE" ] && tr -d '\r' < "$CHOICE" | grep -q -i -x -F "off $1"; then echo off; else echo on; fi
+}
+
+# sets the adapter $1 on or off ($2)
+arm() {
+  if [ "$2" = off ]; then wakeup=disabled; wol=d; else wakeup=enabled; wol=g; fi
+  [ -e "$NET/$1/device/power/wakeup" ] && echo $wakeup > "$NET/$1/device/power/wakeup"
+  "$ETHTOOL" -s "$1" wol $wol
+}
+
+# what the adapter $1 says now: on, off, or nothing where a magic packet cannot turn the computer on
+now() {
+  "$ETHTOOL" "$1" 2>/dev/null | sed -n 's/^[ \t]*Supports Wake-on: *\([a-z]*\)$/can \1/p; s/^[ \t]*Wake-on: *\([a-z]*\)$/is \1/p' |
+    { can=; is=
+      while read -r what flags; do
+        [ $what = can ] && can=$flags
+        [ $what = is ] && is=$flags
+      done
+      case "$can" in *g*) case "$is" in *g*) echo on ;; *) echo off ;; esac ;; esac; }
+}
+
+case "$1" in
+  device)
+    [ -e "$NET/$2" ] || exit 0
+    arm "$2" "$(choice "$(adapter "$2")")"
+    ;;
+  list)
+    for i in "$NET"/eth*; do
+      i=${i##*/}
+      state=$(now "$i")
+      [ -n "$state" ] && echo "$i $(cat "$NET/$i/address") $state"
+    done
+    exit 0
+    ;;
+  set)
+    case "$3" in on|off) ;; *) exit 2 ;; esac
+    [ -e "$NET/$2" ] || exit 2
+    id=$(adapter "$2")
+    new="$CHOICE.new"
+    mkdir -p "$(dirname "$CHOICE")" 2>/dev/null
+    { others "$id"; [ "$3" = off ] && echo "off $id"; true; } > "$new" || exit 3
+    if [ -s "$new" ]; then mv -f "$new" "$CHOICE"; else rm -f "$new" "$CHOICE"; fi
+    if [ "$(choice "$id")" != "$3" ]; then
+      echo "$2: the choice $3 could not be kept in $CHOICE"
+      rm -f "$new"
+      exit 3
+    fi
+    arm "$2" "$3" 2>&1
+    state=$(now "$2")
+    echo "$2: turning on over the network: $3, the adapter says ${state:-nothing}"
+    [ "$state" = "$3" ] || exit 4
+    ;;
+  *)
+    exit 2
+    ;;
+esac

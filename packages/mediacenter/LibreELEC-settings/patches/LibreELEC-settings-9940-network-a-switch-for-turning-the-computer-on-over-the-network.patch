@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:48:16 +0000
+Subject: [PATCH] network: a switch for turning the computer on over the
+ network
+
+LibreELEC has always let the wired adapters turn the computer on with a
+Wake-on-LAN message, without a word about it in the settings: neither that
+it does, nor the address that an app asks for, nor how to turn it off.
+
+Network > Wired Networks has now "Turn On over the Network" for each adapter
+that can, with its address in the name. On stays the default. The help says
+what to look at when the computer does not turn on.
+
+wake-on-lan of the ethtool package says which adapters can, keeps the choice
+of each one, and sets it now and at each start.
+---
+ .../resource.language.en_gb/strings.po        | 12 ++++
+ resources/lib/defaults.py                     |  3 +
+ resources/lib/modules/connman.py              | 64 +++++++++++++++++++
+ 3 files changed, 79 insertions(+)
+
+diff --git a/resources/language/resource.language.en_gb/strings.po b/resources/language/resource.language.en_gb/strings.po
+index 7bbc81e..6598ef2 100644
+--- a/resources/language/resource.language.en_gb/strings.po
++++ b/resources/language/resource.language.en_gb/strings.po
+@@ -4043,3 +4043,15 @@ msgstr ""
+ msgctxt "#31943"
+ msgid "An app"
+ msgstr ""
++
++msgctxt "#34940"
++msgid "Turn On over the Network"
++msgstr ""
++
++msgctxt "#34941"
++msgid "On (the default), a phone, a remote control app or another computer of your network can turn this computer on, or wake it from sleep, with a Wake-on-LAN message to the address shown in the name of this setting.[CR][CR]If it does not turn on, look at this: the computer stays plugged in, with its network cable; in its firmware setup (BIOS or UEFI), ErP or Deep Sleep is off, and Wake on LAN or Power On By PCI-E, where there is one, is on; the app has the same address. After a power cut, some computers have to be turned on with their button once.[CR][CR]A change applies at once and is kept after a restart."
++msgstr ""
++
++msgctxt "#34942"
++msgid "The choice is kept and is used from the next start, but the network adapter did not take it now: the log of Kodi says why."
++msgstr ""
+diff --git a/resources/lib/defaults.py b/resources/lib/defaults.py
+index 7143a19..3dc7621 100644
+--- a/resources/lib/defaults.py
++++ b/resources/lib/defaults.py
+@@ -36,6 +36,9 @@ connman = {
+     # reads when it starts.
+     'WIFI_PS_CHOICE': f'{CONFIG_CACHE}/hades-wifi-power-save',
+     'WIFI_PS_HELPER': '/usr/lib/hades-iwd/wifi-power-save',
++    # Hades: turning the computer on over the network (Wired Networks): of the ethtool package, it says which adapters
++    # can, keeps the choice of each one, and sets it now and at each start.
++    'WOL_HELPER': '/usr/lib/hades-ethtool/wake-on-lan',
+     'ENABLED': lambda : (True if os.path.exists(connman['CONNMAN_DAEMON']) and not os.path.exists('/dev/.kernel_ipconfig') else False),
+     }
+ connman['ENABLED'] = connman['ENABLED']()
+diff --git a/resources/lib/modules/connman.py b/resources/lib/modules/connman.py
+index b7542a2..3b3420c 100644
+--- a/resources/lib/modules/connman.py
++++ b/resources/lib/modules/connman.py
+@@ -68,6 +68,10 @@ def write_wifi_ps_choice(path, choice):
+         raise OSError(f'{path} does not say {choice}')
+ 
+ 
++# Hades: the entry of each wired adapter that can turn the computer on over the network: this and its name (eth0)
++WOL_ENTRY = 'wake_on_lan_'
++
++
+ ####################################################################
+ ## Connection properties class
+ ####################################################################
+@@ -488,6 +492,7 @@ class connman(modules.Module):
+     WAIT_CONF_FILE = None
+     WIFI_PS_CHOICE = None
+     WIFI_PS_HELPER = None
++    WOL_HELPER = None
+     NF_CUSTOM_PATH = "/storage/.config/iptables/"
+     SYSTEMCTL = '/usr/bin/systemctl'
+     connect_attempt = 0
+@@ -1012,6 +1017,7 @@ class connman(modules.Module):
+             clock = dbus_connman.clock_get_properties()
+             if clock is None or oe.xbmcm.abortRequested() or page is not self.current_page(window, 'menu_loader'):
+                 return
++            self.load_wake_on_lan()
+             with self._refresh_lock:
+                 if self._network_query is not request:
+                     return
+@@ -1200,6 +1206,64 @@ class connman(modules.Module):
+         if not self.apply_wifi_ps():
+             xbmcgui.Dialog().ok(oe._(31354), oe._(31356))
+ 
++    # Hades: turning the computer on over the network (Wake-on-LAN), a switch for each wired adapter that can, with the
++    # address that an app asks for. wake-on-lan of the ethtool package keeps the choice and sets the adapter, now and
++    # at each start; on is the default, as LibreELEC has it.
++    def run_wake_on_lan(self, *args):
++        '''The exit status of wake-on-lan and the lines it wrote; None where it could not run.'''
++        try:
++            # (not in the environment of Kodi, where add-ons put folders of their own into PATH)
++            done = subprocess.run(['/bin/sh', self.WOL_HELPER, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
++                                  stderr=subprocess.STDOUT, timeout=30,
++                                  env={'PATH': '/usr/bin:/usr/sbin', 'LC_ALL': 'C'})
++        except (OSError, subprocess.SubprocessError) as e:
++            log.log(f'wake-on-lan {" ".join(args)}: {e!r}', log.ERROR)
++            return None, []
++        return done.returncode, done.stdout.decode(errors='replace').splitlines()
++
++    def load_wake_on_lan(self):
++        '''The switches of the adapters as each one says it is set now; none where the system has no wake-on-lan.'''
++        group = self.struct[dbus_connman.PATH_TECH_ETHERNET]
++        settings = {name: setting for name, setting in group['settings'].items() if not name.startswith(WOL_ENTRY)}
++        adapters = []
++        if self.WOL_HELPER and os.path.exists(self.WOL_HELPER):
++            adapters = [words for words in map(str.split, self.run_wake_on_lan('list')[1])
++                        if len(words) == 3 and words[2] in ('on', 'off')]
++        for (number, (interface, address, state)) in enumerate(adapters):
++            which = address if len(adapters) == 1 else f'{interface}, {address}'
++            settings[WOL_ENTRY + interface] = {
++                'order': 10 + number,
++                'name': f'{oe._(34940)} ({which})',
++                'menuname': 34940,
++                'value': '1' if state == 'on' else '0',
++                'action': 'set_wake_on_lan',
++                'type': 'bool',
++                'InfoText': 34941,
++            }
++        # (a new dictionary: the list may be on its way to the window in another thread)
++        group['settings'] = settings
++
++    @log.log_function()
++    def set_wake_on_lan(self, listItem=None):
++        if listItem is None:
++            return
++        entry = listItem.getProperty('entry')
++        choice = 'on' if listItem.getProperty('value') == '1' else 'off'
++        status, lines = self.run_wake_on_lan('set', entry[len(WOL_ENTRY):], choice)
++        for line in lines:
++            log.log(f'wake-on-lan: {line}', log.INFO if status == 0 else log.ERROR)
++        if status != 0:
++            log.log(f'wake-on-lan set {entry[len(WOL_ENTRY):]} {choice}: exit status {status}', log.ERROR)
++        # (the item shows what the adapter says now)
++        self.load_wake_on_lan()
++        setting = self.struct[dbus_connman.PATH_TECH_ETHERNET]['settings'].get(entry)
++        if setting is not None:
++            listItem.setProperty('value', setting['value'])
++        if status == 4:
++            xbmcgui.Dialog().ok(oe._(34940), oe._(34942))
++        elif status != 0:
++            xbmcgui.Dialog().ok(oe._(34940), oe._(31357))
++
+     @log.log_function()
+     def configure_network(self, listItem=None):
+         if listItem == None:

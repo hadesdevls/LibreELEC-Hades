@@ -116,6 +116,13 @@
 #                fail a check. And the setting of the LibreELEC settings add-on (LibreELEC-settings-9442, with
 #                stand-ins for Kodi: wifi_power_save_settings_test.py) on the add-on of the recipe, and the same with
 #                9442 reversed, which must fail
+#   wakeonlan    (3.0) turning the computer on over the network: wake-on-lan of packages/network/ethtool/scripts, which
+#                the rule of udev runs for each wired adapter, with the busybox of the image and a stand-in for ethtool:
+#                on for every one without a choice, as the rule had it before, and off only for the adapter of the
+#                choice (wake_on_lan_test.sh); each of its 10 mutations must fail a check. And the switches of the
+#                LibreELEC settings add-on (LibreELEC-settings-9940, with stand-ins for Kodi and the same wake-on-lan:
+#                wake_on_lan_settings_test.py) on the add-on of the recipe, and the same with 9940 reversed, which
+#                must fail
 #   firewallsettings (2.0) the firewall of the LibreELEC settings add-on when its service failed
 #                (LibreELEC-settings-9881, with stand-ins for Kodi: firewall_settings_test.py): said in its name and
 #                its help in every language, as before where it started well or is off; on the add-on of the
@@ -274,7 +281,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone wifips internalwrite
+#                                                              servicessettings flash clockzone wifips wakeonlan internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
@@ -1064,6 +1071,39 @@ stage_wifips() {
   rg_rm $S/without
 }
 
+# (3.0) turning the computer on over the network: wake-on-lan, its rule of udev and the recipe (wake_on_lan_test.sh, with
+# the busybox of the image), and the switches of the settings add-on (wake_on_lan_settings_test.py), and the same without
+# 9940
+stage_wakeonlan() {
+  local bb L v m T=$RG_W/le-wakeonlan S=$RG_W/wakeonlan P=packages/network/ethtool
+  bb=$(busybox_of_image)
+  rg_le_tree "$T" $P
+  rg_fresh $S/src
+  if [ -z "$bb" ] || [ ! -f "$T/$P/scripts/wake-on-lan" ]; then
+    rg_item wake-on-lan FAILED "no busybox of the image, or no wake-on-lan at $REGRESS_LE_REF"; return 1
+  fi
+  L=$RG_W/logs/wake-on-lan.log
+  rg_log "$L" bash "$HERE/wake_on_lan_test.sh" "$bb" "$T/$P/scripts/wake-on-lan" "$T/$P/udev.d/99-wakeup-eth.rules" "$T/$P/package.mk"
+  v=$(rg_pass "$L" '^wake-on-lan: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
+  rg_item wake-on-lan "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10; do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item wake-on-lan.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item wake-on-lan.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
+  done
+  addon_of_recipe $S/src wake-on-lan-settings || return 1
+  L=$RG_W/logs/wake-on-lan-settings.log
+  rg_log "$L" python3 -I -B "$HERE/wake_on_lan_settings_test.py" $S/src "$T/$P/scripts/wake-on-lan"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item wake-on-lan-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9940 $S/without; then
+    L=$RG_W/logs/wake-on-lan-settings.without-9940.log
+    rg_log "$L" python3 -I -B "$HERE/wake_on_lan_settings_test.py" $S/without "$T/$P/scripts/wake-on-lan"
+    [ "$(rg_exit $L)" != 0 ] && rg_item wake-on-lan-settings.without-9940 PASSED "it fails without 9940: $(rg_last $L | cut -c1-120)" ||
+      rg_item wake-on-lan-settings.without-9940 FAILED "it passes without 9940"
+  else rg_item wake-on-lan-settings.without-9940 FAILED "it does not reverse"; fi
+  rg_rm $S/without
+}
+
 # (2.0) the firewall of the settings add-on when its service failed (firewall_settings_test.py, with stand-ins for
 # Kodi), and the same without 9881
 stage_firewallsettings() {
@@ -1618,4 +1658,4 @@ stage_grubpatches() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches" "$@"
