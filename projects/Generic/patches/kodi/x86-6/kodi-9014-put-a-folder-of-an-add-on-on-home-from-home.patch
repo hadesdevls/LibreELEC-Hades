@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:19:41 +0000
+Subject: [PATCH] [Hades] Put a folder of an add-on on Home from Home itself
+
+A folder of a video add-on goes on Home from its own menu ("Show on
+Home") or from the editor of Home. Neither can be found by who has
+nothing there yet: the editor opens from what is already on Home.
+
+Skin.HadesHome(add) asks for the add-on, its folder and how to show it,
+and nothing more, so that a skin can offer it on Home from the first
+day. What is added is shown there at once. The limit of 24, the lock of
+the settings and the folders that ask for words are those of the editor,
+which goes on asking where to put each one, on Home or in the search.
+---
+ xbmc/windows/HomeEditor.cpp  | 37 +++++++++++++++++++++---------------
+ xbmc/windows/HomeSources.cpp | 14 ++++++++++----
+ xbmc/windows/HomeSources.h   |  2 ++
+ 3 files changed, 34 insertions(+), 19 deletions(-)
+
+diff --git a/xbmc/windows/HomeEditor.cpp b/xbmc/windows/HomeEditor.cpp
+index c0065761c26b8df32bc73fcd2e254a0b1be32934..9c4ae8f82830e79ab8d7a95789e21773a79c1d7a 100644
+--- a/xbmc/windows/HomeEditor.cpp
++++ b/xbmc/windows/HomeEditor.cpp
+@@ -229,13 +229,8 @@ bool Put(Config& config, const Note& note, bool row, bool search)
+   return FindSource(Sources(config.notes), note.url) != nullptr;
+ }
+ 
+-std::optional<Config> AddFolder(int profile, const Config& saved)
++std::optional<Edited> AddFolder(int profile, const Config& saved, bool search)
+ {
+-  const int place = Select(profile, Text(15019), {Text(66005), Text(66006)});
+-  if (place < 0)
+-    return std::nullopt;
+-  const bool search = place == 1;
+-
+   // The add-ons, and the folders that already are favourites.
+   std::vector<Source> origins;
+   std::vector<std::string> labels;
+@@ -284,7 +279,16 @@ std::optional<Config> AddFolder(int profile, const Config& saved)
+   auto config = saved;
+   if (!Put(config, note, !search && row == 0, search))
+     return std::nullopt;
+-  return config;
++  const size_t position = config.pins.Find(Key(note.url)) + 1;
++  return Edited{std::move(config), position};
++}
++
++bool Full(int profile, const Config& saved)
++{
++  if (saved.pins.Count() < Pins::MAX_PINS)
++    return false;
++  Select(profile, Text(15019), {NoRoom()});
++  return true;
+ }
+ 
+ std::optional<Config> Rename(const Config& saved, const Source& source)
+@@ -311,6 +315,11 @@ int TargetWindow()
+ }
+ } // namespace
+ 
++std::optional<Edited> Add(int profile, const Config& saved)
++{
++  return Full(profile, saved) ? std::nullopt : AddFolder(profile, saved, false);
++}
++
+ std::optional<Edited> Edit(int profile, const Config& saved, size_t position)
+ {
+   const auto& pins = saved.pins;
+@@ -336,15 +345,13 @@ std::optional<Edited> Edit(int profile, const Config& saved, size_t position)
+   const auto index = static_cast<size_t>(selected);
+   if (index == pins.Count())
+   {
+-    if (pins.Count() >= Pins::MAX_PINS)
+-    {
+-      Select(profile, Text(15019), {NoRoom()});
+-      return std::nullopt;
+-    }
+-    auto config = AddFolder(profile, saved);
+-    if (!config)
++    if (Full(profile, saved))
+       return std::nullopt;
+-    return Edited{std::move(*config), std::nullopt};
++    const int place = Select(profile, Text(15019), {Text(66005), Text(66006)});
++    auto added = place < 0 ? std::nullopt : AddFolder(profile, saved, place == 1);
++    if (added)
++      added->next.reset();
++    return added;
+   }
+ 
+   constexpr int RENAME = -1;
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index 56a9749a480b15b3e334e5fc57cd585b18fa8b89..9883140fedb722328b7b35c4b99675229fe1c6ac 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -1013,7 +1013,8 @@ void CGUIWindowHome::HadesHome(std::string_view operation)
+   auto pins = ReadPins(profile);
+   if (!pins)
+     return;
+-  if (operation == "edit")
++  const bool add = operation == "add";
++  if (operation == "edit" || add)
+   {
+     if (!g_passwordManager.CheckMenuLock(WINDOW_SETTINGS_MENU))
+       return;
+@@ -1023,16 +1024,21 @@ void CGUIWindowHome::HadesHome(std::string_view operation)
+     while (true)
+     {
+       const auto config = ReadConfig(profile);
+-      auto edited = config ? Edit(profile, *config, position) : std::nullopt;
++      auto edited = !config ? std::nullopt
++                    : add   ? Add(profile, *config)
++                            : Edit(profile, *config, position);
+       if (!edited || profile != ActiveProfile() || window != manager.GetActiveWindow() ||
+           skin != CServiceBroker::GetGUI()->GetSkinInfo())
+         break;
+       pins = edited->config.pins;
+       if (!WriteConfig(profile, *config, std::move(edited->config)))
+         break;
++      // (what is added from Home is seen there at once)
+       if (window == WINDOW_HOME)
+-        ShowSource(pins->Restore(m_sourceKey, m_sourcePosition), true);
+-      if (!edited->next)
++        ShowSource(add && edited->next ? *edited->next
++                                       : pins->Restore(m_sourceKey, m_sourcePosition),
++                   true);
++      if (add || !edited->next)
+         break;
+       position = *edited->next;
+     }
+diff --git a/xbmc/windows/HomeSources.h b/xbmc/windows/HomeSources.h
+index e9e4456a9087d3291230952faca88255b82e8273..f510ba72916620aaf1f4ee74c649302d54f7964e 100644
+--- a/xbmc/windows/HomeSources.h
++++ b/xbmc/windows/HomeSources.h
+@@ -116,6 +116,8 @@ struct Edited
+   std::optional<size_t> next; //!< the editor goes on, at this position
+ };
+ std::optional<Edited> Edit(int profile, const Config& saved, size_t position);
++//! \brief Choose the folder of an add-on for Home. Its position is the one that \ref Edited::next says.
++std::optional<Edited> Add(int profile, const Config& saved);
+ 
+ enum class Place
+ {
