@@ -37,18 +37,16 @@ need(s is not None and [(d.get('type'), d.get('setting'), d.text) for d in s.ite
 ds = read('xbmc/settings/DisplaySettings.cpp')
 reset = re.search(r'HADES_RESET\[\] = \{\n(.*?)^\};', ds, re.M | re.S)
 need(reset is not None and f'    "{ID}",\n' in reset.group(1), 'reset with the settings of Hades')
-need(re.search(r'if \(settingId == CSettings::SETTING_VIDEOSCREEN_HADESDV1080\)\n  \{\n'
+need(re.search(r'if \(settingId == CSettings::SETTING_VIDEOSCREEN_HADESDV1080 \|\|\n'
+               r'           settingId == CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP\)\n  \{\n'
                r'    if \(CWinSystemBase\* winSystem = CServiceBroker::GetWinSystem\(\)\)\n'
-               r'      winSystem->DVRaster1080Changed\(\n', body(ds, 'void CDisplaySettings::OnSettingChanged(')) is not None,
+               r'      winSystem->TriedSettingChanged\(\n', body(ds, 'void CDisplaySettings::OnSettingChanged(')) is not None,
      'its change is told to the window system once it is done')
 need('CSettings::SETTING_VIDEOSCREEN_HADESDV1080' in body(read('xbmc/settings/Settings.cpp'),
                                                           'void CSettings::InitializeISettingCallbacks()'),
      'registered for that')
 
 ws = read(G + 'WinSystemGbm.cpp')
-changed = body(ws, 'void CWinSystemGbm::DVRaster1080Changed(bool on)')
-need('messenger->PostMsg(TMSG_CALLBACK' in changed and 'gbm->TryDVRaster1080();' in changed and
-     changed.count('TryDVRaster1080') == 1, 'its trial runs from the thread of the GUI, not within the change')
 need('  m_dvRaster1080On = -1;\n' in body(ws, 'bool CWinSystemGbm::DVNewVideo()'), 'read again with each video')
 native = body(ws, 'bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const')
 need(native.count('DVRasters()') == 1 and 'IsDVTransportMode(*mode, rasters)' in native and

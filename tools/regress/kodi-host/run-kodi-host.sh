@@ -427,6 +427,10 @@
 #             answers (output/dvraster_test.cpp: DVPlaybackPolicy.h, DVViewGeometry.h, DVTrial.h); its setting, and
 #             the size of what is drawn over it, in the source (output/dv1080_src.py); with their mutants. Its trial
 #             is in the stage "converter" (output/converter_flow_test.cpp)
+#   hdr10plusdp (3.0) HDR10+ over DisplayPort on Intel graphics (videoscreen.hadeshdr10plusdp): its setting, that
+#             nothing sends or tells of HDR10+ there while it is off, and its texts, in the source
+#             (output/hdr10plusdp_src.py), with its mutants. Its trial, and which connectors ask, are in the stage
+#             "converter" (output/converter_flow_test.cpp); the driver, in the stage dphdr10plus of linux/run-linux.sh
 #   underscan (2.0) "Ask the TV to show the whole picture" on NVIDIA (videoscreen.hadesaviunderscan): the text of
 #             nvidia-modeset.hades_avi_underscan and what is done with the setting, the output turned off and on only
 #             where it is on, drives HDMI and no Dolby Vision goes out (output/aviunderscan_test.cpp: AviUnderscan.h);
@@ -775,6 +779,7 @@ build() {
                 $CXX ${WERR:-} -Wshadow $SAN -I $D -I $K/$GB/drm -I $X/cores/VideoPlayer/VideoRenderers/HwDecRender \
                   -I $K/tools/dvbridge -I $X $S/output/dvraster_test.cpp -o $D/t ;;
       dv1080_src) cp $S/output/dv1080_src.py $D/t ;;
+      hdr10plusdp_src) cp $S/output/hdr10plusdp_src.py $D/t ;;
       dvconverter) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/dvconverter_test.cpp -o $D/t ;;
       display) ff=$(ffinc) && printf "%s\n" "$ff" > "$D/ffmpeg" ;;
       converter_precision)
@@ -1636,7 +1641,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|hdr10plusdp_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     udf-lifetime|udf-lifetime-tsan)
       TSAN_OPTIONS=halt_on_error=1 timeout 60 "$D/t" \
         "$K/xbmc/video/test/testdata/moviestack_blurayiso/Movie_(2001)/Movie_(2001)_part1.iso" ;;
@@ -1830,6 +1835,7 @@ pass_re() {
     declares_src) echo '^DECLARES-SRC PASSED$' ;;
     dvraster) echo '^DVRASTER-TEST PASSED ' ;;
     dv1080_src) echo '^DV1080-SRC PASSED$' ;;
+    hdr10plusdp_src) echo '^HDR10PLUSDP-SRC PASSED$' ;;
     aviunderscan_src) echo '^AVIUNDERSCAN-SRC PASSED$' ;;
     playback_controls) echo '^PLAYBACK CONTROLS PASSED$' ;;
     sdr_panel) echo '^SDR selection: three signals, 29 exclusions, three failed starts, next video, hotplug and double press passed$' ;;
@@ -3803,6 +3809,15 @@ stage_dv1080() {
   mutants_clean
 }
 STAGES="$STAGES dv1080"
+
+# (3.0) HDR10+ over DisplayPort on Intel graphics (videoscreen.hadeshdr10plusdp), in the source
+# (output/hdr10plusdp_src.py), and its mutants
+stage_hdr10plusdp() {
+  check hdr10plusdp_src
+  mutants hdr10plusdp_src
+  mutants_clean
+}
+STAGES="$STAGES hdr10plusdp"
 
 # (2.0) "Ask the TV to show the whole picture" on NVIDIA: AviUnderscan.h (output/aviunderscan_test.cpp); the setting
 # and its look from PresentRender() in the source (output/aviunderscan_src.py); and their mutants

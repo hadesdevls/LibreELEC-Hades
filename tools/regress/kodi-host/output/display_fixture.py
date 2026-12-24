@@ -39,13 +39,17 @@ types+=block((b/'dvbridge_upscale.c').read_text(),'const char *dvbridge_upscale_
 (d/'menu_methods.inc').write_text(''.join(block(f,'void CWinSystemGbmGLESContext::SdrMenus'+name+'(','\n}') for name in ('KeepStep','AskKeep','Revert','Try','Check','End')))
 (d/'menu_present.inc').write_text(block(f,'  if (m_sdrMenus && rendered &&','    m_sdrMenusCheck = true;'))
 m=(g/'WinSystemGbm.cpp').read_text()
-trial=block(m,'std::string DVTrialConverterKey(','\n}')
+trial=block(m,'struct TriedSetting\n','\n};')+block(m,'constexpr TriedSetting TRIED_SETTINGS[] = {','\n};')
+trial+=block(m,'const TriedSetting& TriedSettingOf(','\n}')+block(m,'std::string DVTrialConverterKey(','\n}')
 trial+=''.join(block(m,head,'\n}') for head in (
     'DVBRIDGE::Rasters CWinSystemGbm::DVRasters() const','void CWinSystemGbm::SetDVConverterDisplay(',
     'void CWinSystemGbm::NoteDVTrial(bool native,',
     'CWinSystemGbm::DVTrialOutput CWinSystemGbm::DVTrialOutputNow()','DV_TRIAL::End CWinSystemGbm::RunDVTrial(',
     'void CWinSystemGbm::TestDVConverter()','bool CWinSystemGbm::DVTrialKept(','bool CWinSystemGbm::KeepDVTrial(',
-    'void CWinSystemGbm::TryDVRaster1080()'))
+    'bool CWinSystemGbm::TriedSettingOn(DV_TRIAL::Way way) const',
+    'void CWinSystemGbm::TriedSettingChanged(const std::string& setting, bool on)',
+    'void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)','bool CWinSystemGbm::HDR10PlusOnRequest(',
+    'bool CWinSystemGbm::HDR10PlusSends(','bool CWinSystemGbm::SupportsHdr10PlusDpChoice() const'))
 trial=trial.replace('#ifdef HAVE_DVBRIDGE\n','').replace('#endif\n','').replace('const std::vector<uint8_t>& edid','const std::string& edid')
 trial=trial.replace('std::chrono::steady_clock::now()', 'Clock::now()').replace('std::this_thread::sleep_for(', 'Wait(')
 (d/'converter_methods.inc').write_text(trial)
@@ -53,6 +57,9 @@ wh=(g/'WinSystemGbm.h').read_text()
 (d/'converter_types.inc').write_text(block(wh,'  struct DVTrialOutput\n','  bool KeepDVTrial(DV_TRIAL::Way way, bool yes);'))
 frame=block(f,'        if (presented && !m_dvSignalling)','          m_dvSignalling = true;')
 (d/'converter_frame.inc').write_text(frame+'        }\n')
+(d/'converter_plus.inc').write_text(block(m,'  const bool refused =\n','refused ? "refused" : HdrNotSentCode());'))
+(d/'converter_choice.inc').write_text(block(m,'  m_hdr10PlusDpChoice =\n',';'))
+(d/'HDR10PlusOutput.h').write_text((g/'HDR10PlusOutput.h').read_text())
 c=(b/'dvbridge_render.c').read_text()
 (d/'cache_types.inc').write_text(types[:types.index('enum dvbridge_upscale_method')]+sdr)
 (d/'cache_get.inc').write_text(block(c,'const struct dvbridge_picture_info *dvbridge_render_picture_info(', '\n}'))
