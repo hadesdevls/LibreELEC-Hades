@@ -677,10 +677,7 @@ build() {
                     $S/fix/vaapireuse_test.cpp $FF/lib/libavutil.a -lm -o $D/t ;;
       dialnorm) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I $X $S/fix/dialnorm_test.cpp -o $D/t ;;
       # (no -Werror: Kodi's headers of the file system have parameters that they do not use)
-      filecache) $CXX $SAN -fno-sanitize-recover=all -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/cachestubs -I $X \
-                   -I $X/platform/posix $X/filesystem/CacheStrategy.cpp $X/filesystem/CircularCache.cpp \
-                   $X/filesystem/IFile.cpp $X/threads/Event.cpp $X/platform/posix/threads/RecursiveMutex.cpp \
-                   $S/fix/filecache_test.cpp -pthread -o $D/t ;;
+      filecache|cacheturns) file_test "$t" "$X" "$D" ;;
       # (2.0) the translations that the build brings over Kodi's language add-ons and the strings of Hades read
       # from Estuary in every skin: Kodi's own LocalizeStrings.cpp, POUtils.cpp and GUIUtils.cpp on the stubs of
       # lang/stubs (Kodi's files built without -Werror: their warnings are Kodi's own)
@@ -691,10 +688,6 @@ build() {
                       $D/gu.o -o $D/t ;;
       lang-src) cp $S/lang/lang_src_check.py $D/t ;;
       filecache_src) cp $S/fix/filecache_src_check.py $D/t ;;
-      cacheturns) $CXX $SAN -fno-sanitize-recover=all -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/cachestubs -I $X \
-                    -I $X/platform/posix $X/filesystem/CacheStrategy.cpp $X/filesystem/CircularCache.cpp \
-                    $X/filesystem/IFile.cpp $X/threads/Event.cpp $X/platform/posix/threads/RecursiveMutex.cpp \
-                    $S/fix/cacheturns_test.cpp -pthread -o $D/t ;;
       # (the real FileCache.cpp with its thread: CThread, the settings and the log of fix/netstubs)
       netcache) $CXX $SAN -fno-sanitize-recover=all -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/netstubs \
                   -I $S/fix/cachestubs -I $X -I $X/platform/posix $X/filesystem/FileCache.cpp \
@@ -1482,10 +1475,14 @@ check() {
     if ! WERR=-Werror build $t "$KT" "$D"; then
       rg_item "$t" FAILED "not built: $(grep -a -m1 -E 'error|FAIL' $D/build.log | cut -c1-180)"; continue
     fi
-    rg_log "$L" run $t "$KT" "$D"
-    v=$(rg_pass "$L" "$(pass_re $t)" "$(fail_re $t)")
-    rg_item "$t" "$(rg_say "$v")" "$(rg_rest "$v")"
+    check_built "$t" "$D" "$L"
   done
+}
+check_built() {
+  local t=$1 D=$2 L=$3 v
+  rg_log "$L" run "$t" "$KT" "$D"
+  v=$(rg_pass "$L" "$(pass_re "$t")" "$(fail_re "$t")")
+  rg_item "$t" "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 # must_fail <test> <expected>: a test built with the rule before it carries (-DOLD_RULE and the like) must fail
 must_fail() {
@@ -1500,19 +1497,44 @@ must_fail() {
 }
 # mutants <test>...: every mutant of mutants.py that names one of these tests, in parallel (the heavy ones one at a
 # time): the tree copied with the mutant's edit, the test built against it and run; it must fail as written there
+# Start the longest display sweeps first, and leave the quick checks for
+# workers that finish early. Always grade in the original inventory order.
+mode48_order() {
+  awk '
+    NF != 3 || seen[$1, $2]++ {exit 1}
+    {
+      slot = 5
+      if ($2 == "mode48_choice") {
+        split($3, choice, "/")
+        slot = (choice[1] == "on-none" ? 1 : choice[1] == "off-made" ? 2 : choice[1] == "off" ? 3 : 4)
+      }
+      row[slot, ++n[slot]] = $0
+    }
+    END {
+      if (!NR) exit 1
+      for (i = 1; i <= 5; ++i)
+        for (j = 1; j <= n[i]; ++j) print row[i,j]
+    }
+  ' "$1" > "$2" && [ "$(wc -l < "$1")" = "$(wc -l < "$2")" ]
+}
 mutants() {
-  local list=$RG_W/mutants-$1.txt name t want n=0
+  local list=$RG_W/mutants-$1.txt name t want n=0 order
   $MUT list "$@" > "$list" || { rg_item "mutants-$1" FAILED "mutate.py list failed"; return; }
+  order=$list
+  if [ "$1" = mode48 ] && [ -n "${mode48_cache:-}" ] && [ "$RG_JOBS" -gt 1 ]; then
+    order=$list.order
+    mode48_order "$list" "$order" || rg_fail "display test order"
+  fi
   while read -r name t want; do
     n=$((n + 1))
     while [ "$(jobs -r | wc -l)" -ge "$RG_JOBS" ]; do wait -n; done
-    if heavy $t; then mutant_one "$name" "$t"; else mutant_one "$name" "$t" & fi
-  done < "$list"
+    if heavy $t; then mutant_one "$name" "$t" "$want"; else mutant_one "$name" "$t" "$want" & fi
+  done < "$order"
   wait
   while read -r name t want; do mutant_item "$name" "$t" "$want"; done < "$list"
   [ $n -gt 0 ] || rg_item "mutants-$1" FAILED "no mutant names $*"
 }
-mutant_one() { # <mutant> <test>: into $RG_W/m/<mutant>/<test>
+mutant_one() { # <mutant> <test> <expected>: into $RG_W/m/<mutant>/<test>
   local name=$1 t=$2 M=$RG_W/m/$1 D
   D=$M/run-$t
   rg_fresh "$D"
@@ -1520,8 +1542,23 @@ mutant_one() { # <mutant> <test>: into $RG_W/m/<mutant>/<test>
     [ -d "$M/tree" ] || $MUT make "$name" "$KT" "$M/tree" > "$M/make.log" 2>&1 ) 9> "$M.lock"
   [ -d "$M/tree" ] && grep -q '^mutant ' "$M/make.log" || { echo "no tree" > "$D/state"; return; }
   build $t "$M/tree" "$D" || { echo "not built" > "$D/state"; return; }
+  if [ "${4:-}" = prepare ]; then echo built > "$D/state"; return; fi
+  local first_choice=
+  if [ "$t" = mode48_choice ]; then first_choice=${3%/*}; fi
   rg_log "$D/run.log" run $t "$M/tree" "$D"
   echo ran > "$D/state"
+}
+audio_race() {
+  local log=$1 first second
+  case $2 in
+    audio-space-unlocked) first=CActiveAE::Configure; second=CActiveAEStream::GetSpace ;;
+    audio-counted-buffer-unlocked) first=CEngineStats::UpdateStream; second=CActiveAEStream::AddData ;;
+    *) return 1 ;;
+  esac
+  [ "$(rg_san "$log")" = 2 ] &&
+    grep -q '^WARNING: ThreadSanitizer: data race' "$log" &&
+    grep -q '^SUMMARY: ThreadSanitizer: data race' "$log" &&
+    grep -qF "ActiveAE::$first(" "$log" && grep -qF "ActiveAE::$second(" "$log"
 }
 mutant_item() { # <mutant> <test> <expected>
   local name=$1 t=$2 want=$3 M=$RG_W/m/$1 D v e
@@ -1533,9 +1570,25 @@ mutant_item() { # <mutant> <test> <expected>
         v="PASSED it fails as it must: a static assertion of the test fails ($(grep -a -m1 'static assertion failed' $D/build.log | sed 's/.*error: //' | cut -c1-100))"
       else v="FAILED the test does not build against the mutant: $(grep -a -m1 -E 'error|FAIL' $D/build.log | cut -c1-160)"; fi ;;
     ran) e=$(rg_exit $D/run.log)
-      if [ "$want" = exit ]; then
+      if [ "$want" = exit ] && [[ $t = audio-* ]]; then
+        if [ "$e" = 66 ] && audio_race "$D/run.log" "$name"; then
+          v="PASSED ThreadSanitizer reports a data race, exit $e"
+        else v="FAILED expected a ThreadSanitizer data race, exit $e"; fi
+      elif [ "$want" = exit ]; then
         if [ -n "$e" ] && [ "$e" != 0 ]; then v="PASSED it fails as it must: exit $e; $(grep -a -m1 -E 'ERROR: [A-Za-z]+Sanitizer|WARNING: ThreadSanitizer|^FAIL' $D/run.log | cut -c1-120)"
         else v="FAILED nothing fails on the mutant: exit $e"; fi
+      elif [ "$t" = mode48_choice ]; then
+        if [ "$e" = 1 ] && [ "$(rg_san "$D/run.log")" = 0 ] &&
+           [ "$(grep -c '^MODE48-REJECT ' "$D/run.log")" = 1 ] &&
+           grep -Fxq "MODE48-REJECT ${want%/*}" "$D/run.log" && ! grep -q '^ERROR:' "$D/run.log"; then
+          v=$(rg_fails "$D/run.log" "${want#*/}" "$(fail_re "$t")")
+        else v="FAILED expected a clean rejection in ${want%/*}, exit $e"; fi
+      elif [[ ( $t = audio-* && $t != audio-follow && $t != audio-kept ) || $t = vpaudio-src ||
+              $t = keepalive-src || $t = jobmanager || $t = largetexture || $t = filecache ||
+              $t = cacheturns || $t = mode48 || $t = mode48_src ]]; then
+        if [ "$e" = 1 ] && [ "$(rg_san "$D/run.log")" = 0 ]; then
+          v=$(rg_fails "$D/run.log" "$want" "$(fail_re "$t")")
+        else v="FAILED expected a failed $t check, exit $e"; fi
       else v=$(rg_fails "$D/run.log" "$want" "$(fail_re $t)"); fi ;;
     *) v="FAILED it did not run" ;;
   esac
@@ -2217,7 +2270,76 @@ ff_audio() { # <asan|tsan>: echoes the prefix
 # (the audio tests run in real time: their mutants one at a time, as the heavy ones)
 eval "heavy_before_audio() $(declare -f heavy | tail -n +2)"
 heavy() { case $1 in audio-*) return 0 ;; *) heavy_before_audio "$1" ;; esac; }
+# One compiler queue and one real-time player. Only the producer touches the
+# compiler cache. A token on fd 3 means all output files for that test are closed.
+# Give the kernel time to finish writing an object before requesting
+# eviction. Keep at most one completed audio link pending per producer.
+linked_audio() {
+  [ -n "${REGRESS_AUDIO_CACHE:-}" ] || return 0
+  if [ "$#" = 1 ]; then
+    [[ $1 = audio-* && -f $D/o/inputs && -s $D/t ]] || return 0
+  fi
+  if [ -n "$pending" ]; then
+    python3 -I -B "$H/audio/after_link.py" "$pending" || return 1
+  fi
+  pending=${D:-}
+}
+prepare_queue() {
+  local t D name want n=0 pending=
+  for t in "${positive[@]}"; do
+    D=$RG_W/t/$t
+    rg_fresh "$D" || return 1
+    WERR=-Werror build "$t" "$KT" "$D" || { echo "Failed to build $t: $D/build.log" >&2; return 1; }
+    printf '%s\n' "$t" >&3 || return 1
+    linked_audio "$t" || return 1
+  done
+  while read -r name t want; do
+    mutant_one "$name" "$t" "$want" prepare || return 1
+    printf '%s\n' "$name/$t" >&3 || return 1
+    D=$RG_W/m/$name/run-$t
+    linked_audio "$t" || return 1
+    ((++n))
+  done < "$list"
+  linked_audio || return 1
+  [ "$n" -gt 0 ] && printf 'end\n' >&3
+}
+run_queue() {
+  local t name want D key n=0
+  for t in "${positive[@]}"; do
+    read -r key && [ "$key" = "$t" ] || return 1
+    check_built "$t" "$RG_W/t/$t" "$RG_W/logs/$t.log" || return 1
+  done
+  while read -r name t want <&4; do
+    read -r key && [ "$key" = "$name/$t" ] || return 1
+    D=$RG_W/m/$name/run-$t
+    if [ "$(cat "$D/state")" = built ]; then
+      rg_log "$D/run.log" run "$t" "$RG_W/m/$name/tree" "$D"
+      echo ran > "$D/state" || return 1
+    fi
+    mutant_item "$name" "$t" "$want" || return 1
+    ((++n))
+  done 4< "$list"
+  [ "$n" -gt 0 ] && read -r key && [ "$key" = end ] && ! read -r key && [ -z "$key" ]
+}
+queued_checks() {
+  if [ "$1" = 1 ] && [ "$RG_JOBS" -ge 2 ]; then
+    local list=$RG_W/mutants-${negative[0]}.txt
+    $MUT list "${negative[@]}" > "$list" && [ -s "$list" ] &&
+      awk 'NF != 3 || seen[$1, $2]++ {exit 1}' "$list" &&
+      [ "$(tail -c 1 "$list" | wc -l)" = 1 ] || rg_fail "the ${negative[0]} mutant list"
+    ( export RG_JOBS=$((RG_JOBS - 1)); prepare_queue 3>&1 >&2 ) | run_queue || rg_fail "the ${positive[0]} queue"
+  else
+    check "${positive[@]}"
+    mutants "${negative[@]}"
+  fi
+}
 stage_audio() {
+  # One private, empty cache per stage. Mutants of this engine run one at a time.
+  unset REGRESS_AUDIO_CACHE
+  if [ "${REGRESS_AUDIO_CCACHE:-0}" = 1 ]; then
+    REGRESS_AUDIO_CACHE=$(mktemp -d "$RG_W/tmp/audio.XXXXXXXX") || rg_fail "audio cache"
+    export REGRESS_AUDIO_CACHE RG_JOBS
+  fi
   GT=$(gtest) || rg_fail "googletest of the build folder"
   FMT=$(ls -d "$REGRESS_LE_BUILD"/build/libfmt-*/include 2> /dev/null | sort | tail -n 1)
   [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
@@ -2225,10 +2347,11 @@ stage_audio() {
   ff_audio asan > /dev/null && ff_audio tsan > /dev/null || rg_fail "the FFmpeg of the audio tests"
   # (2.0: audio-pause_long, a pause longer than the time the output is kept alive, three minutes: alone, not in the
   # whole of audio-asan and audio-tsan)
-  check audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src audio-pause_long \
-    keepalive-src
-  mutants audio-sync audio-races audio-remap audio-sink audio-seek_raw audio-pause_pcm audio-sync_raw audio-units \
-    audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src
+  local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
+                     audio-pause_long keepalive-src)
+  local -a negative=(audio-sync audio-races audio-remap audio-sink audio-seek_raw audio-pause_pcm audio-sync_raw
+                     audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src)
+  queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   mutants_clean
 }
 
@@ -2333,14 +2456,20 @@ uhdr_host() {
   unshare -rn true 2> /dev/null && nonet="unshare -rn"
   d=$RG_SHARED/uhdr-${sha:0:12}
   rg_locked "uhdr-${sha:0:12}" bash -c '
-    [ -f "$1/.regress-done" ] && exit 0
+    installed() {
+      [ -s "$1/prefix/lib/libuhdr.a" ] && [ -s "$1/prefix/include/ultrahdr_api.h" ] && return 0
+      echo "Incomplete libultrahdr installation in $1/prefix" >&2
+      return 1
+    }
+    if [ -f "$1/.regress-done" ]; then installed "$1"; exit $?; fi
     rm -rf -- "$1" && mkdir -p "$1/src" && tar -xzf "$2" -C "$1/src" --strip-components=1 || exit 1
     $5 "$3/bin/cmake" -S "$1/src" -B "$1/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$3/bin/ninja" \
-      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$1/prefix" -DBUILD_SHARED_LIBS=OFF -DUHDR_BUILD_DEPS=OFF \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$1/prefix" -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF -DUHDR_BUILD_DEPS=OFF \
       -DUHDR_BUILD_EXAMPLES=OFF -DUHDR_BUILD_TESTS=OFF -DUHDR_BUILD_BENCHMARK=OFF -DUHDR_BUILD_FUZZERS=OFF \
       -DUHDR_BUILD_JAVA=OFF -DUHDR_ENABLE_HEIF=OFF -DUHDR_ENABLE_SMPTE2094_50=OFF -DUHDR_ENABLE_GLES=OFF \
       -DUHDR_WRITE_XMP=ON -DJPEG_INCLUDE_DIR="$3/include" -DJPEG_LIBRARY="$3/lib/libjpeg.a" > "$1/cmake.log" 2>&1 &&
-    $5 "$3/bin/ninja" -C "$1/build" -j"$4" install > "$1/build.log" 2>&1 && rm -rf -- "$1/src" && touch "$1/.regress-done"
+    $5 "$3/bin/ninja" -C "$1/build" -j"$4" install > "$1/build.log" 2>&1 &&
+    installed "$1" && rm -rf -- "$1/src" && touch "$1/.regress-done"
   ' _ "$d" "$arch" "$tc" "$RG_JOBS" "$nonet" || { tail -n 20 "$d/cmake.log" "$d/build.log" >&2; return 1; }
   echo "$d/prefix"
 }
@@ -2575,7 +2704,41 @@ STAGES="$STAGES guiinfo"
 # (2.0) the cache of a video read over the network in several places (issue #51): its memory shared among four zones
 # (filecache, filecache_src), its zones filled by turns (cacheturns), and the whole of it in real time against a
 # source with latency (netcache, alone: it is timed), with their mutants
+# Mutants run concurrently in separate directories. Each process compiles at
+# most one unit at a time. Keep the order and the options of the original link.
+file_test() (
+  local name=$1 x=$2 out=$3 src var
+  local -a cc=() opts=() files objs=()
+  if [ -n "${REGRESS_FILE_CACHE:-}" ]; then
+    cc=("${REGRESS_LE_BUILD:?}/toolchain/bin/ccache")
+    [ -x "${cc[0]}" ] && cd "$out" && ln -sT "$x" xbmc || return 1
+    echo "$x" > inputs || return 1
+    x=xbmc
+    for var in "${!CCACHE_@}"; do unset "$var" || return 1; done
+    export CCACHE_BASEDIR=$PWD CCACHE_DIR=$REGRESS_FILE_CACHE/objects CCACHE_CONFIGPATH=/dev/null
+    export CCACHE_NODIRECT=1 CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=1G
+  fi
+  opts=(-fno-sanitize-recover=all -DTARGET_POSIX -DTARGET_LINUX -I "$H/fix/cachestubs" -I "$x" -I "$x/platform/posix")
+  files=("$x/filesystem/CacheStrategy.cpp" "$x/filesystem/CircularCache.cpp" "$x/filesystem/IFile.cpp"
+         "$x/threads/Event.cpp" "$x/platform/posix/threads/RecursiveMutex.cpp" "$H/fix/${name}_test.cpp")
+  if [ ${#cc[@]} = 0 ]; then
+    $CXX $SAN "${opts[@]}" "${files[@]}" -pthread -o "$out/t"
+    return
+  fi
+  for src in "${files[@]}"; do
+    "${cc[@]}" $CXX $SAN "${opts[@]}" -pthread "-fdebug-prefix-map=$PWD=." -c "$src" -o "${src##*/}.o" || return 1
+    objs+=("${src##*/}.o")
+  done
+  $CXX $SAN -pthread "${objs[@]}" -o t
+)
+file_cache_init() {
+  unset REGRESS_FILE_CACHE
+  if [ "${REGRESS_FILE_CCACHE:-0}" = 1 ]; then
+    REGRESS_FILE_CACHE=$(mktemp -d "$RG_W/tmp/files.XXXXXXXX") || rg_fail "file cache tests"
+  fi
+}
 stage_cache() {
+  file_cache_init
   check filecache filecache_src cacheturns fileopen credentials credentials_src httpaddress onecon_src \
     knownredirect knownredirect_src
   check netcache
@@ -2604,8 +2767,14 @@ stage_jobs() {
   FMT=$(ls -d "$REGRESS_LE_BUILD"/build/libfmt-*/include 2> /dev/null | sort | tail -n 1)
   [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
   export GT FMT
-  check jobmanager jobmanager-tsan largetexture largetexture-tsan
-  mutants jobmanager largetexture
+  unset REGRESS_JOBS_CACHE
+  if [ "${REGRESS_JOBS_CCACHE:-0}" = 1 ]; then
+    REGRESS_JOBS_CACHE=$(mktemp -d "$RG_W/tmp/jobs.XXXXXXXX") || rg_fail "job manager cache"
+    export REGRESS_JOBS_CACHE RG_JOBS
+  fi
+  local -a positive=(jobmanager jobmanager-tsan largetexture largetexture-tsan)
+  local -a negative=(jobmanager largetexture)
+  queued_checks "${REGRESS_JOBS_CCACHE:-0}"
   mutants_clean
 }
 STAGES="$STAGES jobs"
@@ -2813,12 +2982,40 @@ mode48_kernel() { # the tables of Linux and the modes of each EDID, into $RG_W/m
   # shellcheck disable=SC2086
   $RG_PY $H/mode48/kernel_modes.py "$lx" "$RG_W/mode48-k" $args
 }
+# Compile the actual preprocessed sources in each test directory. Only compiler
+# output for identical inputs is reused. Never share a test executable or a verdict.
+mode48_objects() (
+  local cc=$REGRESS_LE_BUILD/toolchain/bin/ccache slot var src
+  local -a sources=("$H/mode48/mode48_choice.cpp" Resolution.cpp extracted.cpp) objects=()
+  [ "$1" != now ] || sources+=(Mode48Trial.cpp)
+  [ -x "$cc" ] && cd "$3/$1" && ln -sT "$2/xbmc" xbmc || exit 1
+  # Three slots for the larger translation units. A sleeping runner takes none.
+  while :; do
+    for slot in 1 2 3; do
+      exec 8>"$mode48_cache/slot.$slot" || exit 1
+      flock -n -E 75 8 && break 2
+      [ "$?" = 75 ] || exit 1
+    done
+    sleep 0.2 || exit 1
+  done
+  for var in "${!CCACHE_@}"; do unset "$var" || exit 1; done
+  export CCACHE_BASEDIR=$PWD CCACHE_DIR=$mode48_cache/objects CCACHE_CONFIGPATH=/dev/null CCACHE_MAXSIZE=1G
+  export CCACHE_NODIRECT=1 CCACHE_COMPILERCHECK=content
+  printf '%s\n' "$2" "$PWD" > inputs || exit 1
+  for src in "${sources[@]}"; do
+    "$cc" $CXX $SAN $def -DHAVE_DVBRIDGE -DFMT_HEADER_ONLY -isystem "$FMT" -I inc -I . -I "$H/mode48" \
+      -I "$RG_W/mode48-k" -I xbmc "-fdebug-prefix-map=$PWD=." -c "$src" -o "${src##*/}.o" || exit 1
+    objects+=("${src##*/}.o")
+  done
+  $CXX $SAN "${objects[@]}" -o t
+)
 mode48_build() { # <before|now> <tree> <dir>: Kodi's choice, of the code before the setting or of the tree
   local def="" extra=""
   [ "$1" = now ] && { def=-DMODE48_NOW; extra=$3/now/Mode48Trial.cpp; }
   # (the code of the tree is built as Kodi's is, without -Werror; the test's own files have no warning)
-  $RG_PY $H/mode48/prep.py "$2" "$3/$1" "$1" &&
-    $CXX $SAN $def -DHAVE_DVBRIDGE -DFMT_HEADER_ONLY -isystem "$FMT" -I "$3/$1/inc" -I "$3/$1" -I $H/mode48 \
+  $RG_PY "$H/mode48/prep.py" "$2" "$3/$1" "$1" || return 1
+  if [ -n "$mode48_cache" ]; then mode48_objects "$@"; return; fi
+  $CXX $SAN $def -DHAVE_DVBRIDGE -DFMT_HEADER_ONLY -isystem "$FMT" -I "$3/$1/inc" -I "$3/$1" -I $H/mode48 \
       -I "$RG_W/mode48-k" -I "$2/xbmc" $H/mode48/mode48_choice.cpp "$3/$1/Resolution.cpp" "$3/$1/extracted.cpp" \
       $extra -o "$3/$1/t"
 }
@@ -2836,10 +3033,17 @@ eval "run_before_mode48() $(declare -f run | tail -n +2)"
 run() {
   case $1 in
     mode48) "$3/t" ;;
-    mode48_choice) timeout 3600 bash $H/mode48/choice.sh "$RG_W/mode48-before/before.txt" "$3/now" "$2" ;;
+    mode48_choice)
+      local workers=1 first=
+      if [ "$2" = "$KT" ]; then workers=$RG_JOBS; else first=${first_choice:?}; fi
+      timeout 3600 bash "$H/mode48/choice.sh" "$RG_W/mode48-before/before.txt" "$3/now" "$2" "$workers" "$first" ;;
     mode48_src) $RG_PY "$3/t" "$2" $H/mode48/mode48_choice.cpp ;;
     *) run_before_mode48 "$@" ;;
   esac
+}
+mode48_reference() {
+  { mode48_build before "$KT" "$RG_W/mode48-before" &&
+    "$RG_W/mode48-before/before/t" "$KT" off "$RG_W/mode48-before/before.txt"; } > "$RG_W/logs/mode48-before.log" 2>&1
 }
 stage_mode48() {
   inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
@@ -2847,11 +3051,27 @@ stage_mode48() {
   [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
   mode48_kernel > "$RG_W/logs/mode48-kernel.log" 2>&1 ||
     rg_fail "the modes of Linux: $(tail -n 1 "$RG_W/logs/mode48-kernel.log" | cut -c1-160)"
+  local mode48_cache=
+  if [ "${REGRESS_MODE48_CCACHE:-0}" = 1 ]; then
+    mode48_cache=$(mktemp -d "$RG_W/tmp/mode48.XXXXXXXX") || rg_fail "mode cache"
+  fi
   rg_fresh "$RG_W/mode48-before"
-  { mode48_build before "$KT" "$RG_W/mode48-before" &&
-      "$RG_W/mode48-before/before/t" "$KT" off "$RG_W/mode48-before/before.txt"; } > "$RG_W/logs/mode48-before.log" 2>&1 ||
-    rg_fail "the choices of the code before the setting: $(grep -a -m1 -E 'error|FAIL' "$RG_W/logs/mode48-before.log" | cut -c1-160)"
-  check mode48 mode48_src mode48_choice
+  if [ -n "$mode48_cache" ] && [ "$RG_JOBS" -ge 2 ]; then
+    # The two compilations are independent. Wait for the reference before
+    # starting any comparisons, even when the new build finished first.
+    local pid bad=0 d=$RG_W/t/mode48_choice
+    mode48_reference &
+    pid=$!
+    check mode48 mode48_src
+    rg_fresh "$d" && WERR=-Werror build mode48_choice "$KT" "$d" || bad=1
+    wait "$pid" || rg_fail "the choices of the code before the setting"
+    [ "$bad" = 0 ] || rg_fail "the choice test did not build"
+    check_built mode48_choice "$d" "$RG_W/logs/mode48_choice.log"
+  else
+    mode48_reference ||
+      rg_fail "the choices of the code before the setting: $(grep -a -m1 -E 'error|FAIL' "$RG_W/logs/mode48-before.log" | cut -c1-160)"
+    check mode48 mode48_src mode48_choice
+  fi
   grep -a -e '^off' -e '^on-' -e '^flow' -e '^PASSED' $RG_W/logs/mode48_choice.log || true
   mutants mode48 mode48_src mode48_choice
   mutants_clean

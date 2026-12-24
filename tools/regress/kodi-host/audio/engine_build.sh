@@ -24,6 +24,33 @@ esac
 mkdir -p "$D/o" "$D/gen/settings"
 # the settings the engine reads, with the names of the tree
 python3 -I -B "$A/gensettings.py" "$X/settings/Settings.h" "$D/gen/settings/Settings.h" || exit 1
+# Mutants have different tree and output directories. Keep the compiler's input names
+# stable, but always preprocess the actual tree, generated settings and test headers.
+gen=$D/gen
+cwd=$X
+unset RG_AUDIO_CCACHE
+if [ -n "${REGRESS_AUDIO_CACHE:-}" ]; then
+  cache=$REGRESS_AUDIO_CACHE
+  cc=${REGRESS_LE_BUILD:?}/toolchain/bin/ccache
+  [[ $cache = /* && $D = /* && $X = /* && -x $cc ]] || exit 2
+  mkdir -p -m 700 "$cache" || exit 2
+  [[ ! -L $cache && -O $cache && $(stat -c %a "$cache") = 700 ]] || exit 2
+  # No other compiler may see a different mutant under one of these names.
+  exec 8>"$cache/.lock" || exit 2
+  flock -x 8 || exit 2
+  ln -sT "$X" "$cache/xbmc" || exit 2
+  trap 'unlink "$cache/xbmc"' EXIT
+  ln -sT "$gen" "$cache/gen" || exit 2
+  trap 'unlink "$cache/gen"; unlink "$cache/xbmc"' EXIT
+  printf '%s\n' "$X" "$gen" > "$D/o/inputs" || exit 2
+  X=$cache/xbmc
+  gen=$cache/gen
+  cwd=$cache
+  # Use only this run's local cache, independently of any image build settings.
+  for var in "${!CCACHE_@}"; do unset "$var" || exit 2; done
+  export CCACHE_DIR=$cache/objects CCACHE_CONFIGPATH=/dev/null CCACHE_MAXSIZE=2G
+  export CCACHE_NODIRECT=1 CCACHE_COMPILERCHECK=content RG_AUDIO_CCACHE=$cc
+fi
 defs=""
 incs=""
 list=$D/o/list
@@ -51,15 +78,15 @@ for t in "$@"; do
   esac
 done
 while read -r f; do [ -f "$f" ] || { echo "engine_build.sh: no $f"; exit 1; }; done < "$list"
-I="$incs -I$D/gen -I$A/estubs -I$A/stubs -I$A -I$X -I$X/platform/linux -I$X/platform/posix -I$X/cores/VideoPlayer -isystem $FF/include -isystem $FMT -isystem $GT"
+I="$incs -I$gen -I$A/estubs -I$A/stubs -I$A -I$X -I$X/platform/linux -I$X/platform/posix -I$X/cores/VideoPlayer -isystem $FF/include -isystem $FMT -isystem $GT"
 # (each object named by its place in the list: two sources may share a name)
 cat > "$D/o/one.sh" << EOF
 #!/bin/bash
 n=\$(grep -n -x -F "\$1" "$list" | head -n 1 | cut -d: -f1)
-nice -n 19 g++ -std=c++20 -O1 -g -w $san $defs -D__STDC_CONSTANT_MACROS -DFMT_HEADER_ONLY -DTARGET_POSIX -DTARGET_LINUX \
+nice -n 19 \${RG_AUDIO_CCACHE:+"\$RG_AUDIO_CCACHE"} g++ -std=c++20 -O1 -g -w $san $defs -D__STDC_CONSTANT_MACROS -DFMT_HEADER_ONLY -DTARGET_POSIX -DTARGET_LINUX \
   -D_LARGEFILE64_SOURCE -pthread $I -c "\$1" -o "$D/o/\$n.o" > "$D/o/\$n.log" 2>&1 || { echo "FAILED \$1"; cat "$D/o/\$n.log"; exit 1; }
 EOF
-( cd "$X" && xargs -r -a "$list" -d '\n' -P "${RG_JOBS:-8}" -n 1 bash "$D/o/one.sh" ) || { echo "engine_build.sh: an object of the engine failed"; exit 1; }
+( cd "$cwd" && xargs -r -a "$list" -d '\n' -P "${RG_JOBS:-8}" -n 1 bash "$D/o/one.sh" ) || { echo "engine_build.sh: an object of the engine failed"; exit 1; }
 objs=$(seq 1 "$(wc -l < "$list")" | sed "s#.*#$D/o/&.o#")
 # shellcheck disable=SC2086
 g++ $san $objs "$GTO/main.o" "$GTO/gtest-all.o" -L"$FF/lib" -lavfilter -lavformat -lavcodec -lswresample -lavutil -lm \

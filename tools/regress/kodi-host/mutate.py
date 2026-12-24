@@ -12,7 +12,8 @@ is then out of date, and whoever keeps the test updates it. <expected>: the numb
 on the mutant (its lines that start with FAIL, the FAILED of
 its last line included), '-' for any number above 0, 'static' for a test that no longer compiles because a static
 assertion of it fails, or 'exit' for a test that ends with a status other than 0 without a check of its own failing
-(a sanitizer stops it).
+(a sanitizer stops it). For mode48_choice, scenario/count names the first scenario to try and the exact number
+of failure lines required from it.
 """
 import os
 import runpy

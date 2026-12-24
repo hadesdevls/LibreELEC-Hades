@@ -800,7 +800,7 @@ int RunOff(const char* out, [[maybe_unused]] bool made)
   std::FILE* f = std::fopen(out, "w");
   if (!f)
   {
-    std::printf("FAIL: %s cannot be written\n", out);
+    std::printf("ERROR: %s cannot be written\n", out);
     return 1;
   }
   Tally tally;
@@ -893,7 +893,12 @@ int RunOff(const char* out, [[maybe_unused]] bool made)
       }
     }
   }
-  std::fclose(f);
+  const bool writeError = std::ferror(f) != 0;
+  if (std::fclose(f) != 0 || writeError || choices == 0)
+  {
+    std::printf("ERROR: no complete choice list in %s\n", out);
+    return 1;
+  }
 #ifdef MODE48_NOW
   if (made)
   {
@@ -1269,7 +1274,7 @@ int RunFlow()
       g_c5 = &d;
   if (!g_c5)
   {
-    std::printf("FAIL: flow: the LG C5 of the tests is not among the displays\n");
+    std::printf("ERROR: flow: the LG C5 of the tests is not among the displays\n");
     return 1;
   }
   UseDisplay(*g_c5);
@@ -1526,21 +1531,38 @@ int main(int argc, char** argv)
   const std::string run = argv[2];
   S().bools["videoscreen.hadestry48hz"] = false;
   Apply(Setups()[0], RES_DESKTOP);
+  int status;
   if (run == "off" && argc >= 4)
-    RunOff(argv[3], false);
+    status = RunOff(argv[3], false);
 #ifdef MODE48_NOW
   else if (run == "off-made" && argc >= 4)
-    RunOff(argv[3], true);
+    status = RunOff(argv[3], true);
   else if (run.rfind("on-", 0) == 0)
-    RunOn(run);
+    status = RunOn(run);
   else if (run == "flow")
-    RunFlow();
+    status = RunFlow();
 #endif
   else
   {
     std::printf("FAIL: no run %s\n", run.c_str());
     return 2;
   }
+  if (status != 0)
+    return 2;
+#ifdef MODE48_NOW
+  if (g_checks == 0)
+  {
+    std::printf("ERROR: no checks for %s\n", run.c_str());
+    return 2;
+  }
+#else
+  // The reference writes choices for comparison. It runs no assertions of its own.
+  if (!g_failures)
+  {
+    std::printf("REFERENCE %s written\n", run.c_str());
+    return 0;
+  }
+#endif
   if (g_failures)
     std::printf("FAILED %s (%d of %d)\n", run.c_str(), g_failures, g_checks);
   else
