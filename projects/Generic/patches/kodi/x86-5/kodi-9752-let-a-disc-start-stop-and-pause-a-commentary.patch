@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:42:42 +0000
+Subject: [PATCH] [Hades][Bluray] Let a disc start, stop and pause a commentary
+
+A Java program of a disc controls a commentary that has a clock
+of its own with AsynchronousPiPControl: it starts it, which is
+from its beginning, stops it, or makes it wait where it is, and
+asks how long it has played.  libbluray tells the first ones,
+BD_EVENT_SECONDARY_VIDEO_CONTROL, and is told the last one.
+
+One that is on plays without a start, as from the menu of a disc
+without Java, where being on is all there is.
+---
+ .../VideoPlayer/DVDInputStreams/BlurayPip.h   |  5 +++
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  | 14 ++++++++
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  2 ++
+ xbmc/cores/VideoPlayer/DiscPip.cpp            | 35 +++++++++++++++++--
+ xbmc/cores/VideoPlayer/DiscPip.h              |  3 ++
+ xbmc/cores/VideoPlayer/DiscPipFile.h          |  2 ++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  6 ++--
+ 7 files changed, 63 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+index 5c1c1e58eff61a2b03d0296589f210f2b7ab8e70..b4c468e7295bb58f9bab5e2bf5ed8d86cb1e6a0e 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+@@ -605,6 +605,11 @@ struct Choice
+   unsigned int audio{0}; //!< from 1
+   unsigned int size{0}; //!< see Window()
+   Rect part; //!< the part of the picture that a Java program shows, in its pixels; empty: all of it
++  //! What a Java program does with one that has a clock of its own: how many times it started it,
++  //! which is from its beginning, and whether it stopped it or makes it wait where it is
++  unsigned int starts{0};
++  bool stopped{false};
++  bool waits{false};
+   float filmGain{1.0f}; //!< what a Java program sets of the mix, as amplitudes
+   float commentaryGain{1.0f};
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 437b252b957bf8d82306363e7633ae736f98820d..50d5409f5c31c408e1f3c961c969d76726712950 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -1180,6 +1180,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
+   case BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION:
+   case BD_EVENT_SECONDARY_VIDEO_CLIP_SIZE:
+   case BD_EVENT_AUDIO_GAIN:
++  case BD_EVENT_SECONDARY_VIDEO_CONTROL:
+ #endif
+     if (m_pipWanted)
+       UpdatePip(m_event);
+@@ -2433,6 +2434,7 @@ void CDVDInputStreamBluray::ReadPip()
+   m_pip.playlist.reset();
+   m_pip.tail.reset();
+   m_pip.item = 0;
++  m_pip.choice.stopped = m_pip.choice.waits = false;
+   m_pipTail.reset();
+   const std::string path{StringUtils::Format("BDMV/PLAYLIST/{:05}.mpls", m_playlist)};
+   void* data{nullptr};
+@@ -2495,6 +2497,13 @@ std::shared_ptr<CDVDInputStream> CDVDInputStreamBluray::OpenPipClip(const std::s
+   return stream;
+ }
+ 
++void CDVDInputStreamBluray::TellPipTime(std::optional<double> time) const
++{
++#if defined(BLURAY_GAIN_OVERALL)
++  bd_set_secondary_video_time(m_bd, time ? std::llround(*time * 90000.0 / DVD_TIME_BASE) : -1);
++#endif
++}
++
+ std::vector<uint8_t> CDVDInputStreamBluray::ReadPipClipInfo(const std::string& clip) const
+ {
+   std::vector<uint8_t> info;
+@@ -2544,6 +2553,11 @@ void CDVDInputStreamBluray::UpdatePip(const BD_EVENT& event)
+                      static_cast<int>(m_pipClipPosition & 0xFFFF),
+                      static_cast<int>(event.param >> 16), static_cast<int>(event.param & 0xFFFF)};
+       break;
++    case BD_EVENT_SECONDARY_VIDEO_CONTROL:
++      choice.starts += event.param == BLURAY_PIP_START ? 1 : 0;
++      choice.stopped = event.param == BLURAY_PIP_STOP;
++      choice.waits = event.param == BLURAY_PIP_PAUSE;
++      break;
+     case BD_EVENT_AUDIO_GAIN:
+     {
+       const uint32_t attenuation{event.param & 0xFFFF};
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 8629a305c4a9715fd1d816b336a5ac1b8e7a0b63..a5b36531afba18a12dff65def4caf3515f0c813d 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -155,6 +155,8 @@ public:
+    */
+   std::shared_ptr<CDVDInputStream> OpenPipClip(const std::string& clip) const;
+   std::vector<uint8_t> ReadPipClipInfo(const std::string& clip) const;
++  //! Hades: ... and where it is, from its beginning, for a program of the disc; nothing: it is over
++  void TellPipTime(std::optional<double> time) const;
+   bool MouseMove(const CPoint &point);
+   bool MouseClick(const CPoint &point);
+ 
+diff --git a/xbmc/cores/VideoPlayer/DiscPip.cpp b/xbmc/cores/VideoPlayer/DiscPip.cpp
+index 2cd0f216bf3b5f7dae8bf2d24dcec7112bc68852..87323c5444658c974d4aa42996986deab262bcca 100644
+--- a/xbmc/cores/VideoPlayer/DiscPip.cpp
++++ b/xbmc/cores/VideoPlayer/DiscPip.cpp
+@@ -45,6 +45,8 @@ constexpr size_t MOST_KEPT{20000};
+ constexpr double WITH_FILM{0.5 * DVD_TIME_BASE};
+ //! ... and, with a clock of its own, this much before it is due
+ constexpr double BEFORE_DUE{2.0 * DVD_TIME_BASE};
++//! The disc is told where that one is no more often than this
++constexpr double TELL{0.25 * DVD_TIME_BASE};
+ 
+ double FromPlaylistTime(int64_t time)
+ {
+@@ -134,6 +136,13 @@ void CDiscPip::Choose(const State& state)
+ 
+   if (!before.videoOn || before.video != choice.video)
+     m_fell = false;
++  if (before.starts != choice.starts)
++  {
++    m_own.Start();
++    OwnAgain(false);
++  }
++  else if (before.waits != choice.waits)
++    OwnAgain(true);
+   if (!Offered(m_state, StreamType::VIDEO))
+     m_window.reset();
+   else if (!m_fell)
+@@ -308,7 +317,8 @@ void CDiscPip::OwnAgain(bool held)
+ std::vector<CDiscPip::File> CDiscPip::FilesOf(size_t item, Clock clock) const
+ {
+   std::vector<File> files;
+-  if (!m_state.playlist || item >= m_state.playlist->items.size())
++  if (!m_state.playlist || item >= m_state.playlist->items.size() ||
++      (clock == Clock::OWN && m_state.choice.stopped))
+     return files;
+   const Playlist& playlist{*m_state.playlist};
+   const Item& now{playlist.items[item]};
+@@ -491,12 +501,17 @@ void CDiscPip::FollowOwn(const Film& film)
+     }
+   }
+   if (!HasFiles(Clock::OWN))
++  {
++    TellTime();
+     return;
++  }
+ 
+   bool ready{true};
+   for (const File& file : m_files)
+     ready &= file.clock != Clock::OWN || (!m_ownAgain && file.reader->Ready());
+-  if (!m_own.Look(now, film.inSync && m_normal && m_speed != DVD_PLAYSPEED_PAUSE, ready))
++  const bool goes{film.inSync && m_normal && m_speed != DVD_PLAYSPEED_PAUSE &&
++                  !m_state.choice.waits};
++  if (!m_own.Look(now, goes, ready))
+     OwnAgain(true);
+   for (File& file : m_files)
+   {
+@@ -508,6 +523,22 @@ void CDiscPip::FollowOwn(const Film& film)
+       Give(file, m_own.Path() + BEFORE_DUE, film);
+   }
+   m_ownAgain = false;
++  TellTime();
++}
++
++void CDiscPip::TellTime()
++{
++  const bool over{std::ranges::none_of(
++      m_files,
++      [&](const File& file)
++      {
++        return file.clock == Clock::OWN &&
++               (file.repeat || m_own.Path() < FromPlaylistTime(file.segments.back().End()));
++      })};
++  if (over ? !m_timeTold : m_timeTold && std::abs(m_own.Path() - *m_timeTold) < TELL)
++    return;
++  m_timeTold = over ? std::nullopt : std::optional<double>(m_own.Path());
++  m_disc.tell(m_timeTold);
+ }
+ 
+ void CDiscPip::Look(const Film& film)
+diff --git a/xbmc/cores/VideoPlayer/DiscPip.h b/xbmc/cores/VideoPlayer/DiscPip.h
+index 79c5ff56330a9d7e5161e8f5248e7c2a286023e2..9a29eecb5a69726548d2ef75aac9e2e28598309e 100644
+--- a/xbmc/cores/VideoPlayer/DiscPip.h
++++ b/xbmc/cores/VideoPlayer/DiscPip.h
+@@ -146,6 +146,8 @@ private:
+   void Give(File& file, double until, const Film& film);
+   //! The time of the player for one of the title
+   double PlayerTime(double title, double read) const;
++  //! Now and then, to the disc: where the one with a clock of its own is
++  void TellTime();
+ 
+   CDVDClock& m_clock;
+   CDVDOverlayContainer& m_overlays;
+@@ -175,6 +177,7 @@ private:
+   double m_title{0.0}; //!< the time of the title that was read last
+   KODI::DISCPIP::COwnClock m_own;
+   bool m_ownAgain{false}; //!< those with a clock of their own are to be read from where it is
++  std::optional<double> m_timeTold; //!< to the disc
+   double m_now{0.0}; //!< the player's clock at the last Look()
+   bool m_failedTold{false};
+ };
+diff --git a/xbmc/cores/VideoPlayer/DiscPipFile.h b/xbmc/cores/VideoPlayer/DiscPipFile.h
+index 6c9ec36f8c78f603504e253ffdc23b3c20627a34..390d8ea820e672214d44775dc10fe55d0f629893 100644
+--- a/xbmc/cores/VideoPlayer/DiscPipFile.h
++++ b/xbmc/cores/VideoPlayer/DiscPipFile.h
+@@ -38,6 +38,8 @@ struct Disc
+   std::function<std::shared_ptr<CDVDInputStream>(const std::string& clip)> open;
+   //! The bytes of its CLIPINF/nnnnn.clpi
+   std::function<std::vector<uint8_t>(const std::string& clip)> index;
++  //! Where a commentary with a clock of its own is, from its beginning; nothing: it does not play
++  std::function<void(std::optional<double>)> tell;
+ };
+ } // namespace KODI::DISCPIP
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 49820b9edca9d8c38534769821c353722b57cbcb..941c43f665c4c9406dfa07ea5a134239a5b51d13 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3186,10 +3186,12 @@ KODI::DISCPIP::Disc DiscPipDisc(const CDVDInputStream* input)
+ #if defined(HAVE_LIBBLURAY)
+   if (const auto* disc{dynamic_cast<const CDVDInputStreamBluray*>(input)})
+     return {.open = [disc](const std::string& clip) { return disc->OpenPipClip(clip); },
+-            .index = [disc](const std::string& clip) { return disc->ReadPipClipInfo(clip); }};
++            .index = [disc](const std::string& clip) { return disc->ReadPipClipInfo(clip); },
++            .tell = [disc](std::optional<double> time) { disc->TellPipTime(time); }};
+ #endif
+   return {.open = [](const std::string&) { return nullptr; },
+-          .index = [](const std::string&) { return std::vector<uint8_t>{}; }};
++          .index = [](const std::string&) { return std::vector<uint8_t>{}; },
++          .tell = [](std::optional<double>) {}};
+ }
+ } // unnamed namespace
+ 
