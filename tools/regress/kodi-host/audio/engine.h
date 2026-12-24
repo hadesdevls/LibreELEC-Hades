@@ -51,8 +51,15 @@ inline const std::vector<std::pair<int, int>> RAPID_PAUSES = {
     {0, 0},     {1, 20},   {20, 1},   {100, 10}, {10, 100}, {3, 60},   {60, 3},  {0, 40},  {40, 0},  {33, 33}};
 // ms of sound after each seek; 0: the next seek comes before the player has filled its cache again
 inline const std::vector<int> RAPID_SEEKS = {400, 150, 0, 60, 30, 0, 0, 250, 10, 100, 0, 50, 20, 0, 80, 120};
+// ThreadSanitizer makes each step of the engine several times slower, and its run is there for the races: the times of
+// the quick orders have three times the room in it. The run with AddressSanitizer is the one that holds them
+#ifdef __SANITIZE_THREAD__
+constexpr double SLOWER = 3.0;
+#else
+constexpr double SLOWER = 1.0;
+#endif
 // the slowest that an order may take to reach the output, ms (the host loaded: scheduling)
-constexpr double REACTION_MAX_MS = 20.0;
+constexpr double REACTION_MAX_MS = 20.0 * SLOWER;
 
 // What the device was given, and when each piece of it plays
 struct Piece

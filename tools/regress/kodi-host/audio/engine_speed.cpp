@@ -27,7 +27,7 @@ constexpr double SCALE = 1048576.0; // 2^20: 43 s at 48 kHz stay under 2
 constexpr unsigned int RATE = 48000;
 // the sound within this of the picture (ms): what atempo leaves (12 at the most at these speeds), and
 // what the thread that reads the clock may be late by
-constexpr double IN_SYNC = 25;
+constexpr double IN_SYNC = 25 * SLOWER;
 
 // The clock of the player: it runs at a speed, and keeps it while it stands still (CDVDClock)
 class SpeedClock : public IAEClockCallback
@@ -400,13 +400,13 @@ struct EngineSpeed : EngineTest
     m_startedAt = NowMs();
   }
   // from the first sound to now, in sync and without a hole
-  void PlaysInSync(int ms)
+  void PlaysInSync(int ms, double within = IN_SYNC)
   {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     const Played p = Read(*m_feeder, *m_clock, m_startedAt + 5, NowMs());
-    EXPECT_LE(p.First() - m_startedAt, 350);
+    EXPECT_LE(p.First() - m_startedAt, 350 * SLOWER);
     Say(p, m_startedAt);
-    EXPECT_LE(Errors(p, m_startedAt).Worst(), IN_SYNC);
+    EXPECT_LE(Errors(p, m_startedAt).Worst(), within);
     EXPECT_LE(p.longestSilentMs, 1);
   }
   static void Say(const Played& p, double from)
@@ -451,7 +451,9 @@ TEST_P(AtASpeed, SeeksWithTheOutputNotKept)
   m_clock->Run(false);
   m_feeder->Seek(500000);
   Start();
-  PlaysInSync(1500);
+  // (an engine as slow as ThreadSanitizer makes it gives its first packet past the 25 ms that the output waits for it:
+  // the output fills up with its silence, 200 ms, and the resampler takes some seconds to put that right)
+  PlaysInSync(1500, SLOWER > 1 ? 210 : IN_SYNC);
 }
 // A stopped output has a period of silence to put first, 50 ms, and the player starts its clock by it. The sink is
 // late to hear that the stream goes on, and finds its first packet waiting: the period goes before it all the same.
@@ -587,7 +589,7 @@ TEST_P(EncodedToDolby, StartsWhereThePictureIs)
   EXPECT_LE(p.First() - m_startedAt, 500);
   // (what goes to the encoder waits for a whole packet of 32 ms: now and then a start is one of them late, 48 ms
   // of the film at 1.5, and what is less than 50 ms the engine leaves to the tempo, which takes some seconds)
-  EXPECT_LE(Errors(p, m_startedAt).Worst(), GetParam() == 1.0 ? IN_SYNC : 50);
+  EXPECT_LE(Errors(p, m_startedAt).Worst(), GetParam() == 1.0 ? IN_SYNC : 50 * SLOWER);
   EXPECT_LE(Errors(p, m_startedAt + 2000).Worst(), 35);
   EXPECT_LE(p.longestSilentMs, 10);
 }

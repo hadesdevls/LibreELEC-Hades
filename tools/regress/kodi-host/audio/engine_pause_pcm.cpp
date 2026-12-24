@@ -873,8 +873,9 @@ void PausePcm::RapidPauses(const Case& c)
   EXPECT_LE(mostLeftOut, REACTION_MAX_MS) << "a resume reached the engine late";
   EXPECT_EQ(s.twice, 0);
   EXPECT_LE(latest, REACTION_MAX_MS) << "a resume reached the sink late";
-  EXPECT_LE(ahead, 1.0) << "of the picture";
-  EXPECT_LE(behind, 1.0 + late) << "the picture";
+  EXPECT_LE(ahead, 1.0 * SLOWER) << "of the picture";
+  // (with ThreadSanitizer, up to what Kodi lets be)
+  EXPECT_LE(behind, (SLOWER > 1 ? 50.0 : 1.0) + late) << "the picture";
   EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
   EXPECT_EQ(Device::Get().Opens(), opens);
 }
@@ -947,7 +948,7 @@ void PausePcm::Stepped(const Case& c, int frames, double within)
       printf("PCMSTEP   log %s\n", line.c_str());
   }
   ASSERT_GE(first, 0) << "no sound after the resume";
-  EXPECT_LE(worst, within);
+  EXPECT_LE(worst, within * SLOWER);
   if (within == START_MS)
     EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
 }

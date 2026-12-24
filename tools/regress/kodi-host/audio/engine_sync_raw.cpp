@@ -496,7 +496,7 @@ void SyncRaw::RapidPauses(const RawFormat& f, int keepAlive)
   EXPECT_LE(lost, behind > REACTION_MAX_MS ? out : 0u) << "the engine was " << behind << " ms behind the player";
   EXPECT_EQ(0u, again);
   EXPECT_LE(latest, REACTION_MAX_MS) << "a resume reached the sink late";
-  EXPECT_LE(worst, 2.0 + late) << "the sound against the video";
+  EXPECT_LE(worst, 2.0 * SLOWER + late) << "the sound against the video";
   EXPECT_EQ(opens, Device::Get().Opens());
 }
 // Paused, the picture moved on a frame at a time (CVideoPlayer, PLAYER_FRAME_ADVANCE), and resumed: the sound goes
