@@ -64,12 +64,14 @@ COUNT_SIZES = []  # the sizes of the fonts of Jost that theme.cfg loads
 #     an internal disk (scripts/mkimage, the init): the NVMe and SATA disks other than its own
 #   Run (internal disks read-only): those disks mounted read-only (the init)
 #   Live: /storage in memory (grub_live: LIVE=yes in the init)
-#   Installer: two questions, "no" chosen first, before the disk is wiped (installer: do_install_quick)
+#   Installer: two questions, "no" chosen first, before a disk is wiped or its free space is used (installer:
+#     do_install_quick, hades_beside_new). The menu of a BIOS computer says only the first: beside another system it
+#     needs UEFI
 ENTRIES = (
     ("hades-run", "Run", "The normal start. This computer's other NVMe and SATA disks stay hidden.", "Recommended"),
     ("hades-internal", "Run (internal disks read-only)", "Like Run, and shows the internal disks, mounted read-only.", None),
     ("hades-live", "Live", "Settings and add-ons stay in memory only, gone at power off.", None),
-    ("hades-installer", "Installer", "Installs LibreELEC Hades on a disk you choose, erasing it. Asks twice first.", None),
+    ("hades-installer", "Installer", "Installs it on a whole disk or beside another system. Asks twice first.", None),
 )
 # The other picture of the entry that shows the internal disks: the system gives the entry this class in place of its
 # own while a start by it mounts the partitions chosen in the settings with write access (the setting on, and
