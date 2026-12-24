@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 LibreELEC Hades
-// The two places where the engine and the player share a value without a lock. Run with TSan: the
-// question is whether it reports a race on m_streamSpace (Configure()) or on the nb_samples of a buffer
-// (UpdateStream() against AddData()). The checks below only make sure that the tests really ran.
+// The places where the engine and the player shared a value without a lock. Run with TSan: the
+// question is whether it reports a race on m_streamSpace (Configure()), on the nb_samples of a buffer
+// (UpdateStream() against AddData()), or on the latency and the cache of the output (InitSink() against
+// GetSyncInfo() and GetMaxDelay()). The checks below only make sure that the tests really ran.
 #include "engine.h"
 using Races = EngineTest;
+struct RacesHdmi : EngineTest // an output that goes with the display
+{
+  RacesHdmi() { m_hdmi = true; }
+};
 
 namespace
 {
@@ -54,4 +59,39 @@ TEST_F(Races, BuffersCountedAsThePlayerTakesThem)
     EXPECT_TRUE(WaitFor([&] { return Heard(); }, 2000));
     m_stream.reset();
   }
+}
+
+// the player asks where the sound is, and how much there may be before it, while the output is opened again. Each asks all
+// the time, and more than once: the engine takes the same lock right before and right after, and only an answer that
+// falls between the two tells
+TEST_F(RacesHdmi, OutputMeasuredAsItOpensAgain)
+{
+  MakePcm(false);
+  FeedPcm(300);
+  std::atomic<bool> stop{false};
+  std::atomic<size_t> places{0}, limits{0};
+  std::vector<std::thread> player;
+  for (int i = 0; i < 2; ++i)
+    player.emplace_back([&] {
+      while (!stop)
+        places += std::isfinite(m_stream->GetSyncInfo().delay);
+    });
+  player.emplace_back([&] {
+    while (!stop)
+      limits += m_stream->GetMaxDelay() > 0;
+  });
+  for (int round = 0; round < 20; ++round)
+  {
+    const int opens = Device::Get().Opens();
+    m_ae->OnLostDisplay();
+    std::this_thread::sleep_for(20ms);
+    m_ae->OnResetDisplay();
+    EXPECT_TRUE(WaitFor([&] { return Device::Get().Opens() > opens; }, 3000));
+    std::this_thread::sleep_for(30ms);
+  }
+  stop = true;
+  for (std::thread& t : player)
+    t.join();
+  EXPECT_GT(places, 1000u);
+  EXPECT_GT(limits, 1000u);
 }

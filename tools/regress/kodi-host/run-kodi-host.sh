@@ -2193,6 +2193,8 @@ audio_race() {
   case $2 in
     audio-space-unlocked) first=CActiveAE::Configure; second=CActiveAEStream::GetSpace ;;
     audio-counted-buffer-unlocked) first=CEngineStats::UpdateStream; second=CActiveAEStream::AddData ;;
+    audio-latency-unlocked) first=CEngineStats::SetSinkLatency; second=CEngineStats::GetSyncInfo ;;
+    audio-cache-total-unlocked) first=CEngineStats::SetSinkCacheTotal; second=CEngineStats::GetMaxDelay ;;
     *) return 1 ;;
   esac
   [ "$(rg_san "$log")" = 2 ] &&

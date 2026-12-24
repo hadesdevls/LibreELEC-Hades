@@ -4269,6 +4269,12 @@ MUTANTS = [
     m('audio-space-unlocked', AAE, [('          std::unique_lock lock((*it)->m_streamLock);\n'
                                     '          (*it)->m_streamSpace', '          (*it)->m_streamSpace')],
       {'audio-races': 'exit'}),
+    m('audio-latency-unlocked', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h',
+      [('    std::unique_lock lock(m_lock);\n    m_sinkLatency = time;\n', '    m_sinkLatency = time;\n')],
+      {'audio-races': 'exit'}),
+    m('audio-cache-total-unlocked', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h',
+      [('    std::unique_lock lock(m_lock);\n    m_sinkCacheTotal = time;\n', '    m_sinkCacheTotal = time;\n')],
+      {'audio-races': 'exit'}),
     m('audio-counted-buffer-unlocked', AAST, [('          std::unique_lock lock(m_statsLock);\n'
                                               '          m_currentBuffer->pkt->nb_samples = 0;',
                                               '          m_currentBuffer->pkt->nb_samples = 0;')],
