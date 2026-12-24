@@ -123,7 +123,7 @@ void Subtitles()
             !Has(libass, "(opts.m_par - 2.0f)"),
         "DVDSubtitlesLibass.cpp: libass is given LibassPixelAspect(), not 2 - ratio");
   const std::string gc = Body(Read("xbmc/windowing/GraphicContext.cpp"),
-                              "const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output) const");
+                              "const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output, bool shaped) const");
   // (1.3, point 64: the rule is STEREO_OUTPUT::EyeOf(), which GetResInfo() calls; side by side in a frame twice as
   // wide keeps the frame's pixels, tested by video/stereo64_test.cpp)
   const std::string eyeOf = Read("xbmc/guilib/StereoOutputChoice.h");
