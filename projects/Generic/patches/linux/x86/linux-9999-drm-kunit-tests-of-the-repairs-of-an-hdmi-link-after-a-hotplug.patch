@@ -1,0 +1,1390 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:27:26 +0000
+Subject: [PATCH] drm: KUnit tests of the repairs of an HDMI link after a
+ hotplug
+
+Tests of the five patches before this one:
+
+- drm_hdmi_descrambling (drivers/gpu/drm/tests): the rules, with a
+  simulated display behind an i2c adapter. It keeps its setup and loses
+  the lock, never says the lock, does not answer, goes in the middle of
+  a look, changes its answer, loses the lock twice, is off, is another
+  one, or gets a link at 340 MHz or less.
+- dm_test_look_* (amdgpu_dm_connector_test.c): the restore after a
+  hot-plug event and the looks after it, with commits of a CRTC that
+  writes the SCDC of a simulated display as DC does: a second loss
+  within the 30 s, a display that never takes the setup, two connectors,
+  a loss after the first look, the repair at the end of the gap, a lost
+  descrambling, and the look after a mode set that only learns.
+- intel_hotplug (i915 display/tests): the real hotplug work with two
+  HDMI connectors: an event while the retry of the other one is pending,
+  or while the other one is looked at, retries of both, an event of the
+  same one, and events while the detection is off.
+---
+ .../tests/amdgpu_dm_connector_test.c          | 524 ++++++++++++++++++
+ drivers/gpu/drm/i915/display/intel_hotplug.c  |  16 +
+ drivers/gpu/drm/i915/display/intel_hotplug.h  |  16 +
+ drivers/gpu/drm/i915/display/tests/Makefile   |   3 +-
+ .../i915/display/tests/intel_hotplug_test.c   | 288 ++++++++++
+ drivers/gpu/drm/tests/Makefile                |   1 +
+ .../drm/tests/drm_hdmi_descrambling_test.c    | 422 ++++++++++++++
+ 7 files changed, 1269 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/gpu/drm/i915/display/tests/intel_hotplug_test.c
+ create mode 100644 drivers/gpu/drm/tests/drm_hdmi_descrambling_test.c
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/tests/amdgpu_dm_connector_test.c b/drivers/gpu/drm/amd/display/amdgpu_dm/tests/amdgpu_dm_connector_test.c
+index 25e3e3823509..4b0eee47450e 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/tests/amdgpu_dm_connector_test.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/tests/amdgpu_dm_connector_test.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <kunit/test.h>
++#include <drm/display/drm_scdc_helper.h>
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_state_helper.h>
+ #include <drm/drm_connector.h>
+@@ -27,6 +28,7 @@
+ #include "amdgpu_display.h"
+ #include "amdgpu_dm.h"
+ #include "amdgpu_dm_connector.h"
++#include "amdgpu_dm_crtc.h"
+ #include "amdgpu_dm_backlight.h"
+ #include "amdgpu_dm_hdcp.h"
+ #include "amdgpu_dm_psr.h"
+@@ -10710,8 +10712,530 @@ static void dm_test_hdr_packet_kept_stale(struct kunit *test)
+ 	KUNIT_EXPECT_STREQ(test, amdgpu_dm_hdr_packet_name(pq2), "HLG");
+ }
+ 
++/*
++ * Hades: the looks at the scrambling setup of an HDMI link after a hot-plug event
++ * (dm_restore_drm_connector_state() and amdgpu_dm_hdmi_look_work()), with a simulated display at
++ * the SCDC of the connector and a CRTC whose set up writes it, as DC does.
++ */
++#define DM_TEST_LOOK_SETUP (SCDC_SCRAMBLING_ENABLE | SCDC_TMDS_BIT_CLOCK_RATIO_BY_40)
++#define DM_TEST_LOOK_LOCKED (SCDC_CLOCK_DETECT | SCDC_CH0_LOCK | SCDC_CH1_LOCK | SCDC_CH2_LOCK)
++
++struct dm_test_look_ctx {
++	struct device *dev;
++	struct drm_device *drm;
++	struct amdgpu_device *adev;
++	struct amdgpu_dm_connector *aconnector;
++	struct dc_link *link;
++	struct dc_stream_state *stream;
++	struct i2c_adapter ddc;
++	u8 scdc[256];
++	bool answers;		/* the display answers the reads */
++	bool takes;		/* it keeps the setup that the source writes */
++	bool descrambles;	/* it descrambles the link that comes up */
++	unsigned int commits;	/* times that the output was set up */
++	unsigned int off_ms;	/* time that it was kept off for that */
++};
++
++static int dm_test_look_xfer(struct i2c_adapter *ddc, struct i2c_msg *msgs, int num)
++{
++	struct dm_test_look_ctx *ctx = i2c_get_adapdata(ddc);
++
++	if (!ctx->answers || num != 2 || !(msgs[1].flags & I2C_M_RD) || msgs[1].len != 1)
++		return -ENXIO;
++	msgs[1].buf[0] = ctx->scdc[msgs[0].buf[0]];
++	return num;
++}
++
++static u32 dm_test_look_functionality(struct i2c_adapter *ddc)
++{
++	return I2C_FUNC_I2C;
++}
++
++static const struct i2c_algorithm dm_test_look_algo = {
++	.master_xfer = dm_test_look_xfer,
++	.functionality = dm_test_look_functionality,
++};
++
++static void dm_test_look_set_up(struct dm_test_look_ctx *ctx)
++{
++	ctx->scdc[SCDC_TMDS_CONFIG] = ctx->takes ? DM_TEST_LOOK_SETUP : 0;
++	ctx->scdc[SCDC_SCRAMBLER_STATUS] =
++		ctx->takes && ctx->descrambles ? SCDC_SCRAMBLING_STATUS : 0;
++	ctx->scdc[SCDC_STATUS_FLAGS_0] =
++		ctx->takes && ctx->descrambles ? DM_TEST_LOOK_LOCKED : SCDC_CLOCK_DETECT;
++}
++
++static void dm_test_look_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	struct drm_connector_state *conn_state;
++	struct drm_connector *connector;
++	struct dm_test_look_ctx *ctx;
++	int i;
++
++	for_each_new_connector_in_state(state, connector, conn_state, i) {
++		if (conn_state->crtc != crtc)
++			continue;
++		ctx = i2c_get_adapdata(connector->ddc);
++		/* DC leaves a stream whose link is valid as it is */
++		if (ctx->link->link_state_valid)
++			continue;
++		ctx->link->link_state_valid = true;
++		ctx->commits++;
++		ctx->off_ms += ctx->link->hdmi_off_ms;
++		ctx->link->hdmi_off_ms = 0;
++		dm_test_look_set_up(ctx);
++		amdgpu_dm_hdmi_link_set_up(connector, to_dm_crtc_state(crtc->state));
++	}
++}
++
++static void dm_test_look_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++}
++
++static const struct drm_crtc_helper_funcs dm_test_look_crtc_helper_funcs = {
++	.atomic_enable = dm_test_look_enable,
++	.atomic_disable = dm_test_look_disable,
++};
++
++static const struct drm_crtc_funcs dm_test_look_crtc_funcs = {
++	.atomic_create_state = amdgpu_dm_crtc_create_state,
++	.atomic_duplicate_state = amdgpu_dm_crtc_duplicate_state,
++	.atomic_destroy_state = amdgpu_dm_crtc_destroy_state,
++};
++
++static void dm_test_look_del_ddc(void *data)
++{
++	i2c_del_adapter(data);
++}
++
++static void dm_test_look_stop(void *data)
++{
++	struct dm_test_look_ctx *ctx = data;
++
++	cancel_delayed_work_sync(&ctx->aconnector->hdmi_look_work);
++}
++
++/*
++ * 2160p59.94 at 594 MHz on a display that kept the setup of the link and descrambles it; @other: a
++ * second one next to that one
++ */
++static struct dm_test_look_ctx *
++dm_test_look_ctx_alloc(struct kunit *test, const struct dm_test_look_ctx *other)
++{
++	struct drm_modeset_acquire_ctx acquire_ctx;
++	struct amdgpu_dm_connector *aconnector;
++	struct drm_display_mode *mode;
++	struct dm_test_look_ctx *ctx;
++	struct drm_encoder *encoder;
++	struct drm_plane *primary;
++	struct dc_sink *sink;
++	struct drm_crtc *crtc;
++	int ret;
++
++	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ctx);
++	ctx->answers = true;
++	ctx->takes = true;
++	ctx->descrambles = true;
++
++	/* (one for each test: its driver has a fixed name) */
++	ctx->dev = other ? other->dev : drm_kunit_helper_alloc_device(test);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->dev);
++	ctx->drm = __drm_kunit_helper_alloc_drm_device(test, ctx->dev, sizeof(struct amdgpu_device),
++						       offsetof(struct amdgpu_device, ddev),
++						       DRIVER_MODESET | DRIVER_ATOMIC);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->drm);
++	ctx->adev = drm_to_adev(ctx->drm);
++	mutex_init(&ctx->adev->dm.dc_lock);
++	ctx->adev->dm.dc = kunit_kzalloc(test, sizeof(*ctx->adev->dm.dc), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ctx->adev->dm.dc);
++	ctx->adev->reset_domain = kunit_kzalloc(test, sizeof(*ctx->adev->reset_domain), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ctx->adev->reset_domain);
++
++	ctx->link = kunit_kzalloc(test, sizeof(*ctx->link), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ctx->link);
++	sink = kunit_kzalloc(test, sizeof(*sink), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, sink);
++	sink->sink_signal = SIGNAL_TYPE_HDMI_TYPE_A;
++	sink->edid_caps.scdc_present = true;
++	sink->dc_edid.length = 128;
++	sink->dc_edid.raw_edid[8] = 0x1e;
++	ctx->stream = kunit_kzalloc(test, sizeof(*ctx->stream), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ctx->stream);
++	ctx->stream->sink = sink;
++	ctx->stream->signal = SIGNAL_TYPE_HDMI_TYPE_A;
++	ctx->stream->phy_pix_clk = 594000;
++	kref_init(&ctx->stream->refcount);
++
++	ctx->ddc.owner = THIS_MODULE;
++	ctx->ddc.algo = &dm_test_look_algo;
++	strscpy(ctx->ddc.name, "display", sizeof(ctx->ddc.name));
++	i2c_set_adapdata(&ctx->ddc, ctx);
++	KUNIT_ASSERT_EQ(test, i2c_add_adapter(&ctx->ddc), 0);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dm_test_look_del_ddc, &ctx->ddc), 0);
++
++	primary = drm_kunit_helper_create_primary_plane(test, ctx->drm, NULL, NULL, NULL, 0, NULL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, primary);
++	crtc = drm_kunit_helper_create_crtc(test, ctx->drm, primary, NULL, &dm_test_look_crtc_funcs,
++					    &dm_test_look_crtc_helper_funcs);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, crtc);
++
++	aconnector = drmm_kzalloc(ctx->drm, sizeof(*aconnector), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, aconnector);
++	ctx->aconnector = aconnector;
++	KUNIT_ASSERT_EQ(test, drmm_connector_init(ctx->drm, &aconnector->base,
++						  &dm_test_connector_funcs,
++						  DRM_MODE_CONNECTOR_HDMIA, &ctx->ddc), 0);
++	drm_connector_helper_add(&aconnector->base, &dm_test_force_conn_helper_funcs);
++	mutex_init(&aconnector->hpd_lock);
++	aconnector->dc_link = ctx->link;
++	aconnector->dc_sink = sink;
++	INIT_DELAYED_WORK(&aconnector->hdmi_look_work, amdgpu_dm_hdmi_look_work);
++	aconnector->hdmi_look_ready = true;
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dm_test_look_stop, ctx), 0);
++
++	encoder = drmm_kzalloc(ctx->drm, sizeof(*encoder), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, encoder);
++	KUNIT_ASSERT_EQ(test, drmm_encoder_init(ctx->drm, encoder, NULL,
++						DRM_MODE_ENCODER_TMDS, NULL), 0);
++	encoder->possible_crtcs = drm_crtc_mask(crtc);
++	KUNIT_ASSERT_EQ(test, drm_connector_attach_encoder(&aconnector->base, encoder), 0);
++
++	drm_mode_config_reset(ctx->drm);
++	/* (a reference more than its states have: it is not freed with them) */
++	dc_stream_retain(ctx->stream);
++	to_dm_crtc_state(crtc->state)->stream = ctx->stream;
++
++	mode = drm_kunit_display_mode_from_cea_vic(test, ctx->drm, 97);
++	KUNIT_ASSERT_NOT_NULL(test, mode);
++	drm_modeset_acquire_init(&acquire_ctx, 0);
++	do {
++		ret = drm_kunit_helper_enable_crtc_connector(test, ctx->drm, crtc,
++							     &aconnector->base, mode,
++							     &acquire_ctx);
++	} while (ret == -EDEADLK && !drm_modeset_backoff(&acquire_ctx));
++	drm_modeset_drop_locks(&acquire_ctx);
++	drm_modeset_acquire_fini(&acquire_ctx);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_EQ(test, ctx->commits, 1);
++	cancel_delayed_work_sync(&aconnector->hdmi_look_work);
++	ctx->commits = 0;
++	return ctx;
++}
++
++/* HPD back up with the same display, detected and restored: the times that the output was set up */
++static unsigned int dm_test_look_event(struct dm_test_look_ctx *ctx)
++{
++	const unsigned int before = ctx->commits;
++
++	mutex_lock(&ctx->aconnector->hpd_lock);
++	ctx->link->link_state_valid = false;
++	drm_modeset_lock_all(ctx->drm);
++	dm_restore_drm_connector_state(ctx->drm, &ctx->aconnector->base);
++	drm_modeset_unlock_all(ctx->drm);
++	mutex_unlock(&ctx->aconnector->hpd_lock);
++	return ctx->commits - before;
++}
++
++/* The display stops descrambling the link that it has the setup of */
++static void dm_test_look_unlock(struct dm_test_look_ctx *ctx)
++{
++	ctx->scdc[SCDC_SCRAMBLER_STATUS] = 0;
++	ctx->scdc[SCDC_STATUS_FLAGS_0] = SCDC_CLOCK_DETECT;
++}
++
++/**
++ * dm_test_look_lost_again - Test a second and a third loss of the setup within the gap
++ * @test: The KUnit test context
++ */
++static void dm_test_look_lost_again(struct kunit *test)
++{
++	struct dm_test_look_ctx *ctx = dm_test_look_ctx_alloc(test, NULL);
++	int i;
++
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	for (i = 0; i < 3; i++) {
++		ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++		KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 1);
++		KUNIT_EXPECT_EQ(test, ctx->scdc[SCDC_TMDS_CONFIG], DM_TEST_LOOK_SETUP);
++	}
++	/* and no more until the gap is over */
++	for (i = 0; i < 5; i++) {
++		ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++		KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	}
++	KUNIT_EXPECT_EQ(test, ctx->off_ms, 0);
++}
++
++/**
++ * dm_test_look_never_takes - Test a display that never has the setup, which is set up once
++ * @test: The KUnit test context
++ */
++static void dm_test_look_never_takes(struct kunit *test)
++{
++	struct dm_test_look_ctx *ctx = dm_test_look_ctx_alloc(test, NULL);
++	int i;
++
++	ctx->takes = false;
++	ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 1);
++	for (i = 0; i < 5; i++)
++		KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++}
++
++/**
++ * dm_test_look_two_connectors - Test the gap of one connector next to the repair of another
++ * @test: The KUnit test context
++ */
++static void dm_test_look_two_connectors(struct kunit *test)
++{
++	struct dm_test_look_ctx *one = dm_test_look_ctx_alloc(test, NULL);
++	struct dm_test_look_ctx *other = dm_test_look_ctx_alloc(test, one);
++
++	one->takes = false;
++	other->takes = false;
++	one->scdc[SCDC_TMDS_CONFIG] = 0;
++	other->scdc[SCDC_TMDS_CONFIG] = 0;
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(one), 1);
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(other), 1);
++	/* the repair of the other one must not make this one start again */
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(one), 0);
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(other), 0);
++}
++
++/**
++ * dm_test_look_unlocked - Test a display that keeps the setup and stops descrambling the link
++ * @test: The KUnit test context
++ */
++static void dm_test_look_unlocked(struct kunit *test)
++{
++	struct dm_test_look_ctx *ctx = dm_test_look_ctx_alloc(test, NULL);
++	int i;
++
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	dm_test_look_unlock(ctx);
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	msleep(210);
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 1);
++	KUNIT_EXPECT_EQ(test, ctx->scdc[SCDC_SCRAMBLER_STATUS], SCDC_SCRAMBLING_STATUS);
++
++	/* one that does not come back with that is left alone */
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	ctx->descrambles = false;
++	dm_test_look_unlock(ctx);
++	for (i = 0; i < 5; i++) {
++		dm_test_look_event(ctx);
++		msleep(210);
++	}
++	KUNIT_EXPECT_EQ(test, ctx->commits, 2);
++}
++
++/* (what follows needs the looks after the first one) */
++
++/* The next look, now: whether one was waiting */
++static bool dm_test_look_next(struct dm_test_look_ctx *ctx)
++{
++	if (!cancel_delayed_work_sync(&ctx->aconnector->hdmi_look_work))
++		return false;
++	amdgpu_dm_hdmi_look_work(&ctx->aconnector->hdmi_look_work.work);
++	return true;
++}
++
++/**
++ * dm_test_look_later - Test a setup that is lost after the look of the event
++ * @test: The KUnit test context
++ */
++static void dm_test_look_later(struct kunit *test)
++{
++	struct dm_test_look_ctx *ctx = dm_test_look_ctx_alloc(test, NULL);
++	int looks = 1;
++
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->commits, 0);
++	/* the link of the stream is valid by now, and it is set up again all the same */
++	ctx->link->link_state_valid = true;
++	ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->commits, 1);
++	/* the looks start again after that, and end */
++	while (looks < 100 && dm_test_look_next(ctx))
++		looks++;
++	KUNIT_EXPECT_EQ(test, looks, 6);
++	KUNIT_EXPECT_EQ(test, ctx->commits, 1);
++}
++
++/**
++ * dm_test_look_gap_end - Test the one repair that waits for the end of the gap
++ * @test: The KUnit test context
++ */
++static void dm_test_look_gap_end(struct kunit *test)
++{
++	struct dm_test_look_ctx *ctx = dm_test_look_ctx_alloc(test, NULL);
++	struct delayed_work *work = &ctx->aconnector->hdmi_look_work;
++	int i;
++
++	for (i = 0; i < 3; i++) {
++		ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++		KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 1);
++	}
++	ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	KUNIT_EXPECT_TRUE(test, delayed_work_pending(work));
++	KUNIT_EXPECT_TRUE(test, time_after(work->timer.expires, jiffies + 25 * HZ));
++	KUNIT_EXPECT_TRUE(test, time_before(work->timer.expires, jiffies + 31 * HZ));
++
++	/* 30 s later */
++	ctx->aconnector->hdmi_resets.last -= 30 * HZ;
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->commits, 4);
++	/* it is the last one: neither another at once nor another wait */
++	ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_FALSE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	KUNIT_EXPECT_EQ(test, ctx->commits, 4);
++
++	/* until an event after the gap */
++	ctx->aconnector->hdmi_resets.last -= 30 * HZ;
++	for (i = 0; i < 3; i++) {
++		ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++		KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 1);
++	}
++	ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++}
++
++/**
++ * dm_test_look_unlocked_later - Test a descrambling that is lost after the look of the event
++ * @test: The KUnit test context
++ *
++ * The output stays off for 300 ms, once, and the setup that comes after it does not.
++ */
++static void dm_test_look_unlocked_later(struct kunit *test)
++{
++	struct dm_test_look_ctx *ctx = dm_test_look_ctx_alloc(test, NULL);
++	int looks = 0;
++
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	ctx->link->link_state_valid = true;
++	dm_test_look_unlock(ctx);
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->commits, 0);
++	msleep(210);
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->commits, 1);
++	KUNIT_EXPECT_EQ(test, ctx->off_ms, 300);
++	ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->commits, 2);
++	KUNIT_EXPECT_EQ(test, ctx->off_ms, 300);
++	KUNIT_EXPECT_EQ(test, ctx->link->hdmi_off_ms, 0);
++
++	/* off, for as long as it says so: looked at for a while, and nothing else */
++	while (dm_test_look_next(ctx))
++		;
++	dm_test_look_event(ctx);
++	ctx->scdc[SCDC_SCRAMBLER_STATUS] = 0;
++	ctx->scdc[SCDC_STATUS_FLAGS_0] = 0;
++	while (looks < 100 && dm_test_look_next(ctx))
++		looks++;
++	KUNIT_EXPECT_EQ(test, looks, 14);
++	KUNIT_EXPECT_EQ(test, ctx->commits, 2);
++}
++
++/**
++ * dm_test_look_left_alone - Test the displays and links that are not set up again
++ * @test: The KUnit test context
++ */
++static void dm_test_look_left_alone(struct kunit *test)
++{
++	struct dm_test_look_ctx *ctx = dm_test_look_ctx_alloc(test, NULL);
++	struct dc_sink *sink = ctx->aconnector->dc_sink;
++	int i;
++
++	/* one that has never said that it descrambles a link */
++	dm_test_look_unlock(ctx);
++	for (i = 0; i < 3; i++) {
++		KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++		msleep(210);
++	}
++	/* one that has, and does not answer */
++	dm_test_look_set_up(ctx);
++	dm_test_look_event(ctx);
++	dm_test_look_unlock(ctx);
++	ctx->answers = false;
++	for (i = 0; i < 3; i++) {
++		KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++		msleep(210);
++	}
++	ctx->answers = true;
++	/* one that is gone between two looks */
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	msleep(210);
++	ctx->aconnector->dc_sink = NULL;
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_FALSE(test, dm_test_look_next(ctx));
++	ctx->aconnector->dc_sink = sink;
++	/* a link at 340 MHz or less */
++	ctx->stream->phy_pix_clk = 340000;
++	ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++	for (i = 0; i < 3; i++) {
++		KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++		msleep(210);
++	}
++	KUNIT_EXPECT_EQ(test, ctx->commits, 0);
++}
++
++/**
++ * dm_test_look_learns - Test the look after a mode set, which repairs nothing
++ * @test: The KUnit test context
++ */
++static void dm_test_look_learns(struct kunit *test)
++{
++	struct dm_test_look_ctx *ctx = dm_test_look_ctx_alloc(test, NULL);
++	struct drm_crtc *crtc = ctx->aconnector->base.state->crtc;
++	int i;
++
++	amdgpu_dm_hdmi_link_set_up(&ctx->aconnector->base, to_dm_crtc_state(crtc->state));
++	ctx->scdc[SCDC_TMDS_CONFIG] = 0;
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_FALSE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->commits, 0);
++	/* the display is known now: no look after the next one, and its loss is one */
++	amdgpu_dm_hdmi_link_set_up(&ctx->aconnector->base, to_dm_crtc_state(crtc->state));
++	KUNIT_EXPECT_FALSE(test, dm_test_look_next(ctx));
++	ctx->scdc[SCDC_TMDS_CONFIG] = DM_TEST_LOOK_SETUP;
++	dm_test_look_unlock(ctx);
++	KUNIT_EXPECT_EQ(test, dm_test_look_event(ctx), 0);
++	msleep(210);
++	KUNIT_EXPECT_TRUE(test, dm_test_look_next(ctx));
++	KUNIT_EXPECT_EQ(test, ctx->commits, 1);
++
++	/* one that never says it is not asked for ever */
++	ctx = dm_test_look_ctx_alloc(test, ctx);
++	crtc = ctx->aconnector->base.state->crtc;
++	dm_test_look_unlock(ctx);
++	for (i = 0; i < 100; i++) {
++		amdgpu_dm_hdmi_link_set_up(&ctx->aconnector->base, to_dm_crtc_state(crtc->state));
++		if (!dm_test_look_next(ctx))
++			break;
++	}
++	KUNIT_EXPECT_LE(test, i, 8);
++	KUNIT_EXPECT_EQ(test, ctx->commits, 0);
++}
++
+ static struct kunit_case amdgpu_dm_connector_tests[] = {
+ 	KUNIT_CASE(dm_test_hdr_packet_kept_stale), /* Hades */
++	KUNIT_CASE(dm_test_look_lost_again), /* Hades */
++	KUNIT_CASE(dm_test_look_never_takes), /* Hades */
++	KUNIT_CASE(dm_test_look_two_connectors), /* Hades */
++	KUNIT_CASE(dm_test_look_unlocked), /* Hades */
++	KUNIT_CASE(dm_test_look_later), /* Hades */
++	KUNIT_CASE(dm_test_look_gap_end), /* Hades */
++	KUNIT_CASE(dm_test_look_unlocked_later), /* Hades */
++	KUNIT_CASE(dm_test_look_left_alone), /* Hades */
++	KUNIT_CASE(dm_test_look_learns), /* Hades */
+ 	/* get_subconnector_type */
+ 	KUNIT_CASE(dm_test_subconnector_type_none),
+ 	KUNIT_CASE(dm_test_subconnector_type_vga),
+diff --git a/drivers/gpu/drm/i915/display/intel_hotplug.c b/drivers/gpu/drm/i915/display/intel_hotplug.c
+index 202b903d684a..b5a29988f880 100644
+--- a/drivers/gpu/drm/i915/display/intel_hotplug.c
++++ b/drivers/gpu/drm/i915/display/intel_hotplug.c
+@@ -21,6 +21,8 @@
+  * IN THE SOFTWARE.
+  */
+ 
++#include <kunit/visibility.h>
++
+ #include <linux/debugfs.h>
+ #include <linux/kernel.h>
+ 
+@@ -1497,3 +1499,17 @@ void intel_hpd_debugfs_register(struct intel_display *display)
+ 	debugfs_create_bool("i915_ignore_long_hpd", 0644, debugfs_root,
+ 			    &display->hotplug.ignore_long_hpd);
+ }
++
++#if IS_ENABLED(CONFIG_KUNIT)
++/* Hades: for tests/intel_hotplug_test.c */
++#ifdef I915
++#define intel_display_hotplug_test_ops i915_display_hotplug_test_ops
++#endif
++const struct intel_hotplug_test_ops intel_display_hotplug_test_ops = {
++	.init_early = intel_hpd_init_early,
++	.irq_handler = intel_hpd_irq_handler,
++	.enable_detection_work = intel_hpd_enable_detection_work,
++	.disable_detection_work = intel_hpd_disable_detection_work,
++};
++EXPORT_SYMBOL_IF_KUNIT(intel_display_hotplug_test_ops);
++#endif /* CONFIG_KUNIT */
+diff --git a/drivers/gpu/drm/i915/display/intel_hotplug.h b/drivers/gpu/drm/i915/display/intel_hotplug.h
+index edc41c9d3d65..61f4036ccafc 100644
+--- a/drivers/gpu/drm/i915/display/intel_hotplug.h
++++ b/drivers/gpu/drm/i915/display/intel_hotplug.h
+@@ -35,4 +35,20 @@ void intel_hpd_enable_detection_work(struct intel_display *display);
+ void intel_hpd_disable_detection_work(struct intel_display *display);
+ bool intel_hpd_schedule_detection(struct intel_display *display);
+ 
++#if IS_ENABLED(CONFIG_KUNIT)
++/* Hades: for tests/intel_hotplug_test.c */
++struct intel_hotplug_test_ops {
++	typeof(intel_hpd_init_early) *init_early;
++	typeof(intel_hpd_irq_handler) *irq_handler;
++	typeof(intel_hpd_enable_detection_work) *enable_detection_work;
++	typeof(intel_hpd_disable_detection_work) *disable_detection_work;
++};
++
++#ifdef I915
++extern const struct intel_hotplug_test_ops i915_display_hotplug_test_ops;
++#else
++extern const struct intel_hotplug_test_ops intel_display_hotplug_test_ops;
++#endif
++#endif /* CONFIG_KUNIT */
++
+ #endif /* __INTEL_HOTPLUG_H__ */
+diff --git a/drivers/gpu/drm/i915/display/tests/Makefile b/drivers/gpu/drm/i915/display/tests/Makefile
+index ad250974160f..19851a5e1b7c 100644
+--- a/drivers/gpu/drm/i915/display/tests/Makefile
++++ b/drivers/gpu/drm/i915/display/tests/Makefile
+@@ -4,4 +4,5 @@ subdir-ccflags-y += -I$(srctree)/drivers/gpu/drm/i915/display/
+ 
+ obj-$(CONFIG_DRM_I915_KUNIT_TEST) += i915_display_test.o
+ i915_display_test-y = \
+-	intel_dp_link_test.o
++	intel_dp_link_test.o \
++	intel_hotplug_test.o
+diff --git a/drivers/gpu/drm/i915/display/tests/intel_hotplug_test.c b/drivers/gpu/drm/i915/display/tests/intel_hotplug_test.c
+new file mode 100644
+index 000000000000..481a9e9ef5da
+--- /dev/null
++++ b/drivers/gpu/drm/i915/display/tests/intel_hotplug_test.c
+@@ -0,0 +1,288 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Hades: KUnit tests of the hotplug work of i915/xe (intel_hotplug.c) with two HDMI connectors: the
++ * retries of each one are due on their own, whatever happens on the other.
++ */
++
++#include <kunit/test.h>
++
++#include <linux/delay.h>
++#include <linux/jiffies.h>
++
++#include <drm/drm_atomic_state_helper.h>
++#include <drm/drm_kunit_helpers.h>
++#include <drm/drm_managed.h>
++
++#include <drm/intel/display_member.h>
++
++#include "intel_display_core.h"
++#include "intel_display_types.h"
++#include "intel_hotplug.h"
++
++#define HPD_TEST_CONNECTORS	2
++#define HPD_TEST_LOOKS		16
++/* HPD_RETRY_DELAY, and what a pass that is due at once may take to come */
++#define HPD_TEST_RETRY_MS	1000
++#define HPD_TEST_SOON_MS	300
++
++struct hpd_test;
++
++struct hpd_test_connector {
++	struct intel_digital_port port;
++	struct intel_connector connector;
++	struct hpd_test *t;
++	int retries;		/* looks that ask for another one after them */
++	unsigned int busy_ms;	/* time that a look takes */
++	u32 meanwhile;		/* pins with an event during the next look */
++	unsigned int looks;
++	unsigned long at[HPD_TEST_LOOKS];
++	int retry[HPD_TEST_LOOKS];
++};
++
++struct hpd_test {
++	struct __intel_generic_device *dev;
++	struct intel_display *display;
++	struct hpd_test_connector *c[HPD_TEST_CONNECTORS];
++	const struct intel_hotplug_test_ops *ops;
++};
++
++static void hpd_test_event(struct hpd_test *t, u32 pins)
++{
++	local_irq_disable();
++	t->ops->irq_handler(t->display, pins, pins);
++	local_irq_enable();
++}
++
++static enum intel_hotplug_state hpd_test_hotplug(struct intel_encoder *encoder,
++						 struct intel_connector *connector)
++{
++	struct hpd_test_connector *c =
++		container_of(connector, struct hpd_test_connector, connector);
++	const unsigned int look = c->looks;
++	const u32 pins = c->meanwhile;
++
++	if (look < HPD_TEST_LOOKS) {
++		c->at[look] = jiffies;
++		c->retry[look] = connector->hotplug_retries;
++	}
++	c->meanwhile = 0;
++	if (pins)
++		hpd_test_event(c->t, pins);
++	msleep(c->busy_ms);
++	WRITE_ONCE(c->looks, look + 1);
++	return connector->hotplug_retries < c->retries ? INTEL_HOTPLUG_RETRY :
++							  INTEL_HOTPLUG_UNCHANGED;
++}
++
++static const struct drm_connector_funcs hpd_test_connector_funcs = {
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static u32 hpd_test_pin(unsigned int i)
++{
++	return BIT(HPD_PORT_B + i);
++}
++
++static void hpd_test_stop(void *data)
++{
++	struct hpd_test *t = data;
++
++	t->ops->disable_detection_work(t->display);
++}
++
++static int hpd_test_init(struct kunit *test)
++{
++	struct device *dev;
++	struct hpd_test *t;
++	unsigned int i;
++
++	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, t);
++#ifdef I915
++	t->ops = &i915_display_hotplug_test_ops;
++#else
++	t->ops = &intel_display_hotplug_test_ops;
++#endif
++
++	dev = drm_kunit_helper_alloc_device(test);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
++	t->dev = drm_kunit_helper_alloc_drm_device(test, dev, struct __intel_generic_device, drm,
++						   DRIVER_MODESET);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->dev);
++	t->display = kunit_kzalloc(test, sizeof(*t->display), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, t->display);
++	t->display->drm = &t->dev->drm;
++	t->dev->display = t->display;
++	DISPLAY_INFO(t->display) = kunit_kzalloc(test, sizeof(*DISPLAY_INFO(t->display)),
++						 GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, DISPLAY_INFO(t->display));
++	spin_lock_init(&t->display->irq.lock);
++	t->display->wq.unordered = system_dfl_wq;
++	t->display->hotplug.dp_wq = system_dfl_wq;
++	t->ops->init_early(t->display);
++
++	for (i = 0; i < HPD_TEST_CONNECTORS; i++) {
++		struct hpd_test_connector *c = drmm_kzalloc(&t->dev->drm, sizeof(*c), GFP_KERNEL);
++
++		KUNIT_ASSERT_NOT_NULL(test, c);
++		t->c[i] = c;
++		c->t = t;
++		KUNIT_ASSERT_EQ(test, drmm_encoder_init(&t->dev->drm, &c->port.base.base, NULL,
++							DRM_MODE_ENCODER_TMDS, NULL), 0);
++		c->port.base.type = INTEL_OUTPUT_HDMI;
++		c->port.base.hpd_pin = HPD_PORT_B + i;
++		c->port.base.hotplug = hpd_test_hotplug;
++		KUNIT_ASSERT_EQ(test, drmm_connector_init(&t->dev->drm, &c->connector.base,
++							  &hpd_test_connector_funcs,
++							  DRM_MODE_CONNECTOR_HDMIA, NULL), 0);
++		c->connector.encoder = &c->port.base;
++	}
++
++	t->ops->enable_detection_work(t->display);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, hpd_test_stop, t), 0);
++	test->priv = t;
++	return 0;
++}
++
++/* The ms after @from at which the look of @c came, waiting for it for @ms at most; -1: none */
++static int hpd_test_look(const struct hpd_test_connector *c, unsigned int look,
++			 unsigned long from, unsigned int ms)
++{
++	const unsigned long end = jiffies + msecs_to_jiffies(ms);
++
++	while (READ_ONCE(c->looks) <= look && time_before(jiffies, end))
++		msleep(20);
++	return READ_ONCE(c->looks) > look ? jiffies_to_msecs(c->at[look] - from) : -1;
++}
++
++static void hpd_test_expect_ms(struct kunit *test, int ms, int low, int high)
++{
++	KUNIT_EXPECT_GE(test, ms, low);
++	KUNIT_EXPECT_LE(test, ms, high);
++}
++
++/* An event of one connector does not wait for the retry of the other, nor moves it */
++static void hpd_test_event_with_retry_pending(struct kunit *test)
++{
++	struct hpd_test *t = test->priv;
++	struct hpd_test_connector *a = t->c[0], *b = t->c[1];
++	unsigned long start = jiffies, event;
++
++	a->retries = 1;
++	hpd_test_event(t, hpd_test_pin(0));
++	hpd_test_expect_ms(test, hpd_test_look(a, 0, start, 2000), 0, HPD_TEST_SOON_MS);
++	msleep(300);
++	event = jiffies;
++	hpd_test_event(t, hpd_test_pin(1));
++	hpd_test_expect_ms(test, hpd_test_look(b, 0, event, 3000), 0, HPD_TEST_SOON_MS);
++	hpd_test_expect_ms(test, hpd_test_look(a, 1, a->at[0], 3000), HPD_TEST_RETRY_MS - 10,
++			   HPD_TEST_RETRY_MS + HPD_TEST_SOON_MS);
++	KUNIT_EXPECT_EQ(test, a->retry[1], 1);
++	KUNIT_EXPECT_EQ(test, b->retry[0], 0);
++	msleep(1300);
++	KUNIT_EXPECT_EQ(test, a->looks, 2);
++	KUNIT_EXPECT_EQ(test, b->looks, 1);
++}
++
++/* Nor does one that comes while the other connector is looked at */
++static void hpd_test_event_during_pass(struct kunit *test)
++{
++	struct hpd_test *t = test->priv;
++	struct hpd_test_connector *a = t->c[0], *b = t->c[1];
++
++	a->retries = 1;
++	a->busy_ms = 50;
++	a->meanwhile = hpd_test_pin(1);
++	hpd_test_event(t, hpd_test_pin(0));
++	KUNIT_ASSERT_GE(test, hpd_test_look(a, 0, jiffies, 2000), 0);
++	hpd_test_expect_ms(test, hpd_test_look(b, 0, a->at[0], 3000), 0, 50 + HPD_TEST_SOON_MS);
++	hpd_test_expect_ms(test, hpd_test_look(a, 1, a->at[0], 3000), HPD_TEST_RETRY_MS - 10,
++			   HPD_TEST_RETRY_MS + 50 + HPD_TEST_SOON_MS);
++	KUNIT_EXPECT_EQ(test, a->retry[1], 1);
++}
++
++/* The retries of both come a second after the look that asked for each, all of them */
++static void hpd_test_two_deadlines(struct kunit *test)
++{
++	struct hpd_test *t = test->priv;
++	struct hpd_test_connector *a = t->c[0], *b = t->c[1];
++	unsigned int i, look;
++
++	a->retries = 3;
++	b->retries = 3;
++	hpd_test_event(t, hpd_test_pin(0));
++	KUNIT_ASSERT_GE(test, hpd_test_look(a, 0, jiffies, 2000), 0);
++	msleep(500);
++	hpd_test_event(t, hpd_test_pin(1));
++	for (look = 1; look <= 3; look++) {
++		for (i = 0; i < HPD_TEST_CONNECTORS; i++) {
++			struct hpd_test_connector *c = t->c[i];
++
++			hpd_test_expect_ms(test, hpd_test_look(c, look, c->at[look - 1], 3000),
++					   HPD_TEST_RETRY_MS - 10,
++					   HPD_TEST_RETRY_MS + HPD_TEST_SOON_MS);
++			KUNIT_EXPECT_EQ(test, c->retry[look], look);
++		}
++	}
++	msleep(1300);
++	KUNIT_EXPECT_EQ(test, a->looks, 4);
++	KUNIT_EXPECT_EQ(test, b->looks, 4);
++}
++
++/* An event of a connector starts its own looks again, once */
++static void hpd_test_event_of_the_same(struct kunit *test)
++{
++	struct hpd_test *t = test->priv;
++	struct hpd_test_connector *a = t->c[0];
++
++	a->retries = 1;
++	hpd_test_event(t, hpd_test_pin(0));
++	KUNIT_ASSERT_GE(test, hpd_test_look(a, 0, jiffies, 2000), 0);
++	msleep(300);
++	hpd_test_event(t, hpd_test_pin(0));
++	KUNIT_EXPECT_GE(test, hpd_test_look(a, 1, a->at[0], 3000), 0);
++	KUNIT_EXPECT_EQ(test, a->retry[1], 0);
++	KUNIT_EXPECT_GE(test, hpd_test_look(a, 2, a->at[1], 3000), HPD_TEST_RETRY_MS - 10);
++	KUNIT_EXPECT_EQ(test, a->retry[2], 1);
++	msleep(1300);
++	KUNIT_EXPECT_EQ(test, a->looks, 3);
++}
++
++/* What waits while the detection is off comes when it is on again */
++static void hpd_test_detection_off(struct kunit *test)
++{
++	struct hpd_test *t = test->priv;
++	struct hpd_test_connector *a = t->c[0], *b = t->c[1];
++	unsigned long on;
++
++	a->retries = 1;
++	hpd_test_event(t, hpd_test_pin(0));
++	KUNIT_ASSERT_GE(test, hpd_test_look(a, 0, jiffies, 2000), 0);
++	t->ops->disable_detection_work(t->display);
++	hpd_test_event(t, hpd_test_pin(1));
++	msleep(1200);
++	KUNIT_EXPECT_EQ(test, a->looks, 1);
++	KUNIT_EXPECT_EQ(test, b->looks, 0);
++	on = jiffies;
++	t->ops->enable_detection_work(t->display);
++	hpd_test_expect_ms(test, hpd_test_look(a, 1, on, 3000), 0, HPD_TEST_SOON_MS);
++	hpd_test_expect_ms(test, hpd_test_look(b, 0, on, 3000), 0, HPD_TEST_SOON_MS);
++}
++
++static struct kunit_case intel_hotplug_test_cases[] = {
++	KUNIT_CASE_SLOW(hpd_test_event_with_retry_pending),
++	KUNIT_CASE_SLOW(hpd_test_event_during_pass),
++	KUNIT_CASE_SLOW(hpd_test_two_deadlines),
++	KUNIT_CASE_SLOW(hpd_test_event_of_the_same),
++	KUNIT_CASE_SLOW(hpd_test_detection_off),
++	{}
++};
++
++static struct kunit_suite intel_hotplug_test_suite = {
++	.name = "intel_hotplug",
++	.init = hpd_test_init,
++	.test_cases = intel_hotplug_test_cases,
++};
++
++kunit_test_suites(&intel_hotplug_test_suite);
+diff --git a/drivers/gpu/drm/tests/Makefile b/drivers/gpu/drm/tests/Makefile
+index a2e8c3836ed7..2dccaf4f3d60 100644
+--- a/drivers/gpu/drm/tests/Makefile
++++ b/drivers/gpu/drm/tests/Makefile
+@@ -18,6 +18,7 @@ obj-$(CONFIG_DRM_KUNIT_TEST) += \
+ 	drm_hdmi_vsif_test.o \
+ 	drm_hdmi_scdc_settle_test.o \
+ 	drm_hdmi_scrambling_test.o \
++	drm_hdmi_descrambling_test.o \
+ 	drm_dp_mst_helper_test.o \
+ 	drm_exec_test.o \
+ 	drm_format_helper_test.o \
+diff --git a/drivers/gpu/drm/tests/drm_hdmi_descrambling_test.c b/drivers/gpu/drm/tests/drm_hdmi_descrambling_test.c
+new file mode 100644
+index 000000000000..52c045bb53c1
+--- /dev/null
++++ b/drivers/gpu/drm/tests/drm_hdmi_descrambling_test.c
+@@ -0,0 +1,422 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Hades: KUnit tests of drm_hdmi_descrambling.h, with a simulated display that answers the SCDC
++ * reads of i915/xe and amdgpu over an i2c adapter: when a display that keeps the setup of its HDMI
++ * link and stops descrambling it has the output set up again, and when it is left alone.
++ */
++#include <kunit/test.h>
++
++#include <linux/i2c.h>
++#include <linux/module.h>
++
++#include <drm/drm_hdmi_descrambling.h>
++
++#define SCDC_ADDRESS	0x54
++#define ALL_LOCKED	(SCDC_CLOCK_DETECT | SCDC_CH0_LOCK | SCDC_CH1_LOCK | SCDC_CH2_LOCK)
++
++struct test_display {
++	struct i2c_adapter ddc;
++	u8 scdc[256];
++	u8 edid;		/* which display it is */
++	unsigned int reads;	/* of a register, that it answered */
++	unsigned int answers;	/* reads that it answers before it is gone */
++	bool flickers;		/* its lock changes between two reads */
++	/* the source */
++	struct drm_hdmi_descrambling state;
++	unsigned int policy;
++	u32 output;
++	int clock;
++	s64 now;
++	unsigned int relinks;
++};
++
++static int test_display_xfer(struct i2c_adapter *ddc, struct i2c_msg *msgs, int num)
++{
++	struct test_display *t = i2c_get_adapdata(ddc);
++	u8 reg;
++
++	if (num != 2 || msgs[0].addr != SCDC_ADDRESS || msgs[0].len != 1 ||
++	    !(msgs[1].flags & I2C_M_RD) || msgs[1].len != 1 || !t->answers)
++		return -ENXIO;
++	t->answers--;
++	t->reads++;
++	reg = msgs[0].buf[0];
++	msgs[1].buf[0] = t->scdc[reg];
++	if (t->flickers && reg == SCDC_SCRAMBLER_STATUS)
++		t->scdc[reg] ^= SCDC_SCRAMBLING_STATUS;
++	return num;
++}
++
++static u32 test_display_func(struct i2c_adapter *ddc)
++{
++	return I2C_FUNC_I2C;
++}
++
++static const struct i2c_algorithm test_display_algo = {
++	.master_xfer = test_display_xfer,
++	.functionality = test_display_func,
++};
++
++static void test_display_answers(struct test_display *t, bool locked, u8 flags)
++{
++	t->scdc[SCDC_SCRAMBLER_STATUS] = locked ? SCDC_SCRAMBLING_STATUS : 0;
++	t->scdc[SCDC_STATUS_FLAGS_0] = flags;
++}
++
++static int test_display_init(struct kunit *test)
++{
++	struct test_display *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, t);
++	t->ddc.owner = THIS_MODULE;
++	t->ddc.algo = &test_display_algo;
++	t->ddc.dev.parent = NULL;
++	strscpy(t->ddc.name, "display", sizeof(t->ddc.name));
++	i2c_set_adapdata(&t->ddc, t);
++	KUNIT_ASSERT_EQ(test, i2c_add_adapter(&t->ddc), 0);
++	t->edid = 1;
++	t->answers = UINT_MAX;
++	t->policy = DRM_HDMI_DESCRAMBLING_DECLARED;
++	t->output = 80;
++	t->clock = 594000;
++	t->now = 1000000;
++	test_display_answers(t, true, ALL_LOCKED);
++	test->priv = t;
++	return 0;
++}
++
++static void test_display_exit(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++
++	if (t)
++		i2c_del_adapter(&t->ddc);
++}
++
++/* A look of the driver, @after ms after the one before: what it finds, and the relink where due */
++static enum drm_hdmi_descrambling_verdict look(struct test_display *t, unsigned int after)
++{
++	struct drm_hdmi_descrambling_look l = {
++		.display = drm_hdmi_descrambling_display(&t->edid, sizeof(t->edid)),
++		.output = t->output,
++		.clock = t->clock,
++		.high_rate = t->clock > 340000,
++	};
++	enum drm_hdmi_descrambling_verdict verdict;
++
++	t->now += after;
++	l.now_ms = t->now;
++	if (l.high_rate)
++		drm_hdmi_descrambling_read(&t->ddc, &l);
++	verdict = drm_hdmi_descrambling_verdict(&t->state, &l, t->policy);
++	if (verdict == DRM_HDMI_DESCRAMBLING_RELINK) {
++		t->relinks++;
++		drm_hdmi_descrambling_set_up(&t->state);
++		drm_hdmi_descrambling_relink(&t->state, l.display);
++	}
++	return verdict;
++}
++
++/* A hot-plug event and the looks after it, a second apart */
++static unsigned int event(struct test_display *t, unsigned int looks)
++{
++	const unsigned int before = t->relinks;
++
++	t->now += 60000;
++	drm_hdmi_descrambling_hotplug(&t->state);
++	while (looks--)
++		look(t, 1000);
++	return t->relinks - before;
++}
++
++/* The display keeps the setup of the link and loses the descrambling */
++static void drm_test_descrambling_lost(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++
++	drm_hdmi_descrambling_hotplug(&t->state);
++	KUNIT_EXPECT_EQ(test, look(t, 0), DRM_HDMI_DESCRAMBLING_LOCKED);
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	KUNIT_EXPECT_EQ(test, look(t, 199), DRM_HDMI_DESCRAMBLING_WAIT);
++	KUNIT_EXPECT_EQ(test, look(t, 1), DRM_HDMI_DESCRAMBLING_RELINK);
++	/* it did not help: not again, whatever comes */
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_TRIED);
++	KUNIT_EXPECT_EQ(test, event(t, 5), 0);
++	KUNIT_EXPECT_EQ(test, t->relinks, 1);
++}
++
++/* A lock that comes back by itself between two looks is no loss */
++static void drm_test_descrambling_back(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++	int i;
++
++	drm_hdmi_descrambling_hotplug(&t->state);
++	for (i = 0; i < 10; i++) {
++		test_display_answers(t, true, ALL_LOCKED);
++		KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_LOCKED);
++		test_display_answers(t, false, ALL_LOCKED);
++		KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	}
++	KUNIT_EXPECT_EQ(test, t->relinks, 0);
++}
++
++/* A display that never fills the register in shows its picture, and must not lose it */
++static void drm_test_descrambling_never(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++	int i;
++
++	test_display_answers(t, false, ALL_LOCKED);
++	for (i = 0; i < 20; i++)
++		KUNIT_EXPECT_EQ(test, event(t, 14), 0);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_NEVER);
++
++	/* hdmi_descrambling=2: once, and not at each event */
++	t->policy = DRM_HDMI_DESCRAMBLING_ANY;
++	KUNIT_EXPECT_EQ(test, event(t, 14), 1);
++	for (i = 0; i < 20; i++)
++		KUNIT_EXPECT_EQ(test, event(t, 14), 0);
++}
++
++/* hdmi_descrambling=0: only said */
++static void drm_test_descrambling_off(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++
++	t->policy = DRM_HDMI_DESCRAMBLING_LOG;
++	KUNIT_EXPECT_EQ(test, event(t, 1), 0);
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, event(t, 5), 0);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_LEFT);
++}
++
++/* A read that fails neither confirms a loss nor clears it */
++static void drm_test_descrambling_unread(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++	int i;
++
++	drm_hdmi_descrambling_hotplug(&t->state);
++	KUNIT_EXPECT_EQ(test, look(t, 0), DRM_HDMI_DESCRAMBLING_LOCKED);
++	t->answers = 0;
++	for (i = 0; i < 20; i++)
++		KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_UNREAD);
++	t->answers = UINT_MAX;
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	t->answers = 0;
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_UNREAD);
++	KUNIT_EXPECT_EQ(test, t->relinks, 0);
++	t->answers = UINT_MAX;
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_RELINK);
++}
++
++/* The display goes in the middle of a look: no register is taken for one that says no */
++static void drm_test_descrambling_gone(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++	unsigned int answers;
++
++	drm_hdmi_descrambling_hotplug(&t->state);
++	KUNIT_EXPECT_EQ(test, look(t, 0), DRM_HDMI_DESCRAMBLING_LOCKED);
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	for (answers = 0; answers < 2; answers++) {
++		t->answers = answers;
++		KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_UNREAD);
++	}
++	KUNIT_EXPECT_EQ(test, t->relinks, 0);
++	/* gone before Status_Flags_0: the lock was read, whether it has the clock was not */
++	t->answers = 2;
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	t->answers = 2;
++	KUNIT_EXPECT_EQ(test, look(t, 2999), DRM_HDMI_DESCRAMBLING_WAIT);
++	t->answers = 2;
++	KUNIT_EXPECT_EQ(test, look(t, 1), DRM_HDMI_DESCRAMBLING_RELINK);
++}
++
++/* An answer that changes when it is read again says nothing, and makes no display a known one */
++static void drm_test_descrambling_flickers(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++	int i;
++
++	t->flickers = true;
++	for (i = 0; i < 20; i++)
++		KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_UNREAD);
++	t->flickers = false;
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, event(t, 5), 0);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_NEVER);
++}
++
++/* Two losses in a row: each has its attempt where the lock was seen and an event came in between */
++static void drm_test_descrambling_twice(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++
++	KUNIT_EXPECT_EQ(test, event(t, 1), 0);
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, event(t, 2), 1);
++	test_display_answers(t, true, ALL_LOCKED);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_LOCKED);
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, event(t, 2), 1);
++
++	/* a lock that goes by itself after the attempt, with no event: no blinking */
++	test_display_answers(t, true, ALL_LOCKED);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_LOCKED);
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_TRIED);
++	KUNIT_EXPECT_EQ(test, t->relinks, 2);
++	/* ... the event of a later loss has its attempt, as the lock was seen */
++	KUNIT_EXPECT_EQ(test, event(t, 2), 1);
++}
++
++/* The lock said right after the mode set of an attempt does not earn another one */
++static void drm_test_descrambling_declared(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++	struct drm_hdmi_descrambling_look l = {
++		.display = drm_hdmi_descrambling_display(&t->edid, sizeof(t->edid)),
++	};
++
++	/* ... and is enough to know a display that no look saw */
++	drm_hdmi_descrambling_read(&t->ddc, &l);
++	KUNIT_EXPECT_TRUE(test, l.locked);
++	drm_hdmi_descrambling_declared(&t->state, &l);
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, event(t, 2), 1);
++	drm_hdmi_descrambling_declared(&t->state, &l);
++	KUNIT_EXPECT_EQ(test, event(t, 5), 0);
++}
++
++/* At 340 MHz or less the display is not even read */
++static void drm_test_descrambling_low_rate(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++
++	KUNIT_EXPECT_EQ(test, event(t, 1), 0);
++	t->reads = 0;
++	t->clock = 340000;
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, event(t, 5), 0);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_NOT_HERE);
++	KUNIT_EXPECT_EQ(test, t->reads, 0);
++}
++
++/* The two reads are of one display, one output and one clock, with no mode set between them */
++static void drm_test_descrambling_same(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++
++	/* both displays have said the lock */
++	KUNIT_EXPECT_EQ(test, event(t, 1), 0);
++	t->edid = 2;
++	KUNIT_EXPECT_EQ(test, event(t, 1), 0);
++
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	drm_hdmi_descrambling_hotplug(&t->state);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	t->edid = 1;
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	t->output = 132;
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	t->clock = 593407;
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	drm_hdmi_descrambling_set_up(&t->state);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	KUNIT_EXPECT_EQ(test, t->relinks, 0);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_RELINK);
++
++	/* another display in between has its own attempt, and the first one no new one */
++	t->edid = 2;
++	KUNIT_EXPECT_EQ(test, event(t, 5), 1);
++	t->edid = 1;
++	KUNIT_EXPECT_EQ(test, event(t, 5), 0);
++	/* one that was never seen before has none */
++	t->edid = 3;
++	KUNIT_EXPECT_EQ(test, event(t, 5), 0);
++	/* nor one without an EDID */
++	KUNIT_EXPECT_EQ(test, drm_hdmi_descrambling_display(NULL, 0), 0);
++}
++
++/* A display that is off keeps its attempt for when it is on */
++static void drm_test_descrambling_asleep(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++
++	KUNIT_EXPECT_EQ(test, event(t, 1), 0);
++	test_display_answers(t, false, 0);
++	KUNIT_EXPECT_EQ(test, event(t, 14), 0);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_ASLEEP);
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_RELINK);
++}
++
++/* One that says the lock and never the clock is given a moment more to start */
++static void drm_test_descrambling_no_flags(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++
++	test_display_answers(t, true, 0);
++	KUNIT_EXPECT_EQ(test, event(t, 1), 0);
++	test_display_answers(t, false, 0);
++	drm_hdmi_descrambling_hotplug(&t->state);
++	KUNIT_EXPECT_EQ(test, look(t, 1000), DRM_HDMI_DESCRAMBLING_WAIT);
++	KUNIT_EXPECT_EQ(test, look(t, 2999), DRM_HDMI_DESCRAMBLING_WAIT);
++	KUNIT_EXPECT_EQ(test, look(t, 1), DRM_HDMI_DESCRAMBLING_RELINK);
++}
++
++/* The displays seen last are known, and one that comes back after many others starts again */
++static void drm_test_descrambling_known(struct kunit *test)
++{
++	struct test_display *t = test->priv;
++	int i;
++
++	for (i = 1; i <= DRM_HDMI_DESCRAMBLING_DISPLAYS + 1; i++) {
++		t->edid = i;
++		KUNIT_EXPECT_EQ(test, event(t, 1), 0);
++	}
++	test_display_answers(t, false, SCDC_CLOCK_DETECT);
++	for (i = 2; i <= DRM_HDMI_DESCRAMBLING_DISPLAYS + 1; i++) {
++		t->edid = i;
++		KUNIT_EXPECT_EQ(test, event(t, 5), 1);
++	}
++	t->edid = 1;
++	KUNIT_EXPECT_EQ(test, event(t, 5), 0);
++}
++
++static struct kunit_case drm_hdmi_descrambling_tests[] = {
++	KUNIT_CASE(drm_test_descrambling_lost),
++	KUNIT_CASE(drm_test_descrambling_back),
++	KUNIT_CASE(drm_test_descrambling_never),
++	KUNIT_CASE(drm_test_descrambling_off),
++	KUNIT_CASE(drm_test_descrambling_unread),
++	KUNIT_CASE(drm_test_descrambling_gone),
++	KUNIT_CASE(drm_test_descrambling_flickers),
++	KUNIT_CASE(drm_test_descrambling_twice),
++	KUNIT_CASE(drm_test_descrambling_declared),
++	KUNIT_CASE(drm_test_descrambling_low_rate),
++	KUNIT_CASE(drm_test_descrambling_same),
++	KUNIT_CASE(drm_test_descrambling_asleep),
++	KUNIT_CASE(drm_test_descrambling_no_flags),
++	KUNIT_CASE(drm_test_descrambling_known),
++	{}
++};
++
++static struct kunit_suite drm_hdmi_descrambling_test_suite = {
++	.name = "drm_hdmi_descrambling",
++	.init = test_display_init,
++	.exit = test_display_exit,
++	.test_cases = drm_hdmi_descrambling_tests,
++};
++
++kunit_test_suite(drm_hdmi_descrambling_test_suite);
++
++MODULE_DESCRIPTION("KUnit tests of the descrambling of an HDMI display");
++MODULE_LICENSE("Dual MIT/GPL");
+-- 
+2.53.0
+
