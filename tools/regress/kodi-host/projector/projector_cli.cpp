@@ -7,7 +7,8 @@
 //   options: hash (JVC: the hashed password first), lens-ms=N, mode-ms=N, answer-ms=N, gap-ms=N
 //   ops:     open, power, model, lens=N, mode=N (decimal), anamorphic=N (Hades 1.2.3), on, off,
 //            endby=N (nothing waits beyond N ms from then on), close
-// Every line of the session's log is printed as "LOG <line>", every result as "RESULT <op> <failure> <detail>",
+// Every line of the session's log is printed as "LOG <line>" and then "KIND L|C|Q" (Line: the connection, a change, a
+// question), every result as "RESULT <op> <failure> <detail>",
 // and at the end "HASHED yes|no". The SHA-256 here is the test's own (FIPS 180-4), which the simulators check
 // against Python's hashlib: Kodi gives its own (CDigest).
 #include "ProjectorLink.h"
@@ -131,7 +132,8 @@ int main(int argc, char** argv)
   std::atomic<bool> stop{false};
   PROJECTOR::CSession session(
       brand, "127.0.0.1", port, password, Sha256Hex,
-      [](const std::string& line) { std::printf("LOG %s\n", line.c_str()); }, &stop, timeouts);
+      [](PROJECTOR::Line of, const std::string& line)
+      { std::printf("LOG %s\nKIND %c\n", line.c_str(), "LCQ"[static_cast<int>(of)]); }, &stop, timeouts);
   session.PreferHashedPassword(hash);
   for (int i = 4; i < argc; i++)
   {

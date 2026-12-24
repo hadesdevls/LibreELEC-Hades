@@ -294,6 +294,24 @@ took = time.monotonic() - t0
 s.stop()
 check(took < 2.5 and failure(r[1]) != 'done', 'a talk that ends by a moment does, with one that says nothing (%.1f s, %s)' % (took, r))
 
+# ---- (3.0) what each line of the log is of: a change and its answer are told from what is only asked
+def kinds(kind, sim, *ops):
+    r, v, logs, out = cli(kind, sim.port, '', *ops)
+    sim.stop()
+    return [k + ' ' + l for l, k in zip(logs, [l[5:] for l in out.splitlines() if l.startswith('KIND ')])]
+
+
+for kind, sim, mode, changes in (
+        ('jvc', Jvc(), 'mode=12', ('INML1', 'PMPM0C')), ('adcp', Adcp(), 'mode=1', ('pic_pos_sel', 'picture_mode')),
+        ('sdcp', Sdcp(), 'mode=0', ('\\x00\\x00f', '\\x00\\x00\\x02')), ('epson', Epson(), 'mode=21', ('POPLP', 'CMODE'))):
+    said = kinds(kind, sim, 'open', 'power', 'lens=2', mode, 'close')
+    sent = [l for l in said if l.startswith('C sent: ')]
+    check(len(sent) == 2 and changes[0] in sent[0] and changes[1] in sent[1] and sum(l.startswith('C received: ') for l in said) == 2,
+          '%s: what changes something, and its answers (%s)' % (kind, [l for l in said if l[0] == 'C']))
+    check(all(l[0] == 'L' for l in said if 'connected to' in l or l.endswith(' closed')) and
+          all('connected to' in l or l.endswith(' closed') for l in said if l[0] == 'L') and any(l[0] == 'Q' for l in said),
+          '%s: the connection, and the rest is asked' % kind)
+
 print('%d checks' % projector_sims.CHECKS)
 print('PROJECTOR-LINK PASSED' if projector_sims.FAILS == 0 else 'PROJECTOR-LINK FAILED (%d)' % projector_sims.FAILS)
 sys.exit(1 if projector_sims.FAILS else 0)

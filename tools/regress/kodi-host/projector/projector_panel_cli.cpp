@@ -11,6 +11,7 @@
 //   skip=S          the clock S seconds ahead (the panel's: the projector does not know)
 //   set=item:value  memory=N  lens=step  power=0|1  unlock=0|1: asked, and what is said of it at once
 //   told            all that is told of it
+// What there is to write in the log (Diary()) is printed as "DIARY <line>" as it comes.
 // The seconds between two talks, and before trying again, are fewer than the control's, to be quick.
 #include "ProjectorPanel.h"
 
@@ -94,14 +95,14 @@ int main(int argc, char** argv)
         return;
       talk = std::make_unique<CSession>(
           brand, "127.0.0.1", port, "", [](const std::string&) { return std::string(); },
-          [](const std::string& line) { std::printf("LOG %s\n", line.c_str()); }, &stop,
+          [](Line, const std::string& line) { std::printf("LOG %s\n", line.c_str()); }, &stop,
           Timeouts{1000, 1500, 3000, 3000, 20});
       const Result result = talk->Open();
       if (!result.Ok())
       {
         end();
         after += 0.3;
-        panel.Unreachable(result.failure, Now());
+        panel.Unreachable(result, Now());
         return;
       }
     }
@@ -117,7 +118,12 @@ int main(int argc, char** argv)
     }
     end();
     if (first)
-      panel.Unreachable(turned.result.failure, Now());
+      panel.Unreachable(turned.result, Now());
+  };
+  const auto diary = [&panel](bool all)
+  {
+    for (const std::string& line : panel.Diary(Now(), all))
+      std::printf("DIARY %s\n", line.c_str());
   };
   const auto run = [&](double seconds, bool whole)
   {
@@ -127,6 +133,7 @@ int main(int argc, char** argv)
       if (looks)
         panel.Watch(Now());
       turn();
+      diary(false);
       if (!whole && !panel.Wants(Now()) && !panel.Now(Now()).reading)
         break;
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -163,6 +170,7 @@ int main(int argc, char** argv)
     std::fflush(stdout);
   }
   end();
+  diary(true);
   std::printf("TURNED %d\n", turnedTo);
   return 0;
 }

@@ -8,8 +8,8 @@
 // usage: projector_control_cli <folder of its file> <op>...
 //   set=ID=VALUE (without "videoscreen.hadesprojector"), start, stop, for=SECONDS, play=0|1, feed=KIND (sdr, hdr10; told
 //   again from then on), shape=RATIO (a picture presented, the same), goes=off|suspend, answer=1|-1|0, woke, restarts, look=0|1 (from then on
-//   each second), ask=ITEM:VALUE, askmemory=N
-// Prints LOG, NOTICE, QUESTION lines as they come, "WENT <what> <seconds since goes=>", "SLOW <call> <ms>" for a call
+//   each second), ask=ITEM:VALUE, askmemory=N, test (that of the connection, from the settings)
+// Prints LOG (DEBUG where only its debug level has it), NOTICE, QUESTION lines as they come, "WENT <what> <seconds since goes=>", "SLOW <call> <ms>" for a call
 // that took this thread more than 100 ms, and "STOPPED <ms>".
 #include "ProjectorControl.h"
 #include "ProjectorDialog.h"
@@ -164,6 +164,11 @@ int main(int argc, char** argv)
       ask.item = *ItemOf(v.substr(0, v.find(':')));
       ask.value = v.substr(v.find(':') + 1);
       World().Say(Quick("Request", [&] { return Request(ask); }) == Outcome::WAITS ? "ASKED waits" : "ASKED no");
+    }
+    else if (a == "test")
+    {
+      auto& callback = *settings->GetSettingsManager()->callback;
+      callback.OnSettingAction(std::make_shared<CSetting>("videoscreen.hadesprojectortest"));
     }
     else if (is("askmemory="))
     {

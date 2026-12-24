@@ -107,9 +107,9 @@ struct StringUtils
 struct CLog
 {
   template<typename... A>
-  static void Log(int, std::string_view f, const A&... a)
+  static void Log(int level, std::string_view f, const A&... a)
   {
-    World().Say("LOG " + StringUtils::Format(f, a...));
+    World().Say((level == LOGDEBUG ? "DEBUG " : "LOG ") + StringUtils::Format(f, a...));
   }
 };
 class CEvent

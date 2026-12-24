@@ -277,6 +277,34 @@ def goes_away():
     check(stopped and stopped[0] < 900, 'Kodi ends while a projector is being waited for: at once (%s ms)' % stopped)
 
 
+def the_log():
+    s = jvc()
+    out, kept = run(s.host, 'start', 'look=1', 'for=9', 'ask=gamma:08', 'for=9', 'look=0', 'for=14')
+    s.stop()
+    log, rest = said(out, 'LOG'), said(out, 'DEBUG')
+    asked = [line for line in rest if 'sent: ?' in line]
+    check(len(asked) > 40 and not [line for line in log if 'sent: ' in line or 'received: ' in line],
+          'somebody looks for a while: the questions are for the debug level (%d, %s)' % (len(asked), log))
+    check([line.split(': ', 2)[2][:24] for line in log[1:]] == ['it is on, B8A2', 'it says mode=0B light=2 ', 'by hand: gamma=08: done'],
+          'and in the log there are what it is, what it has and what was changed (%s)' % log)
+    s = jvc()
+    out, kept = run(s.host, KINDS, 'set=modehdr10=4', 'play=1', 'feed=hdr10', 'start', 'for=8', 'test')
+    s.stop()
+    log = said(out, 'LOG')
+    test = next((i for i, line in enumerate(log) if 'test of the connection' in line), len(log))
+    film = [line for line in log[:test] if 'sent: ' in line or 'connected' in line or line.endswith('closed')]
+    check(len(film) == 5 and 'connected to' in film[0] and all('sent: !' in line for line in film[1:4]) and film[4].endswith('closed'),
+          'a film: the connection and what is changed, not what is asked (%s)' % film)
+    check(sum('sent: ?' in line for line in log[test:]) == 2 and sum('received: ' in line for line in log[test:]) == 6,
+          'the test of the connection: all of it (%s)' % log[test:])
+    s = jvc(power='0')
+    out, kept = run(s.host, KINDS, 'play=1', 'feed=hdr10', 'start', 'for=20')
+    s.stop()
+    log, rest = said(out, 'LOG'), said(out, 'DEBUG')
+    check(s.connections >= 2 and sum('it is standby' in line for line in log) == 1 and sum('it is standby' in line for line in rest) >= 1 and
+          sum('connected to' in line for line in log) == 1, 'one that is off, asked again and again: said once (%d, %s)' % (s.connections, log))
+
+
 def the_hours():
     s = jvc()
     out, kept = run(s.host, 'set=hours=true', 'set=hourslimit=1300', 'start', 'for=34', memory='1 %s 0 0 5 1300 0' % boot())
@@ -296,7 +324,7 @@ with ThreadPoolExecutor(32) as pool:
     for done in [pool.submit(f) for f in (
             as_it_comes, off_mine, off_of_others, off_yes, off_no, off_already, off_mute, off_nobody, off_twice,
             off_while_the_lens_moves, on_with_the_pc, on_when_it_wakes, on_with_a_late_network, restarts_keep_it,
-            what_goes_with_a_film, what_is_refused, a_film_before_who_looks, goes_away, the_hours, epson)]:
+            what_goes_with_a_film, what_is_refused, a_film_before_who_looks, goes_away, the_log, the_hours, epson)]:
         done.result()
 check(re.fullmatch(r'[0-9a-f-]{36}', boot()) is not None, 'the kernel says which start this is')
 

@@ -4132,7 +4132,7 @@ MUTANTS = [
     m('projector-test-unbounded', 'xbmc/network/ProjectorControl.cpp',
       [('    if (elapsedMs >= limitMs)\n      break;\n', '')], {'projector_src': 1}),
     m('projector-test-not-stopped', 'xbmc/network/ProjectorControl.cpp',
-      [('MakeSession(config, &m_testStop)', 'MakeSession(config)')], {'projector_src': 1}),
+      [('MakeSession(config, &m_testStop, {}, Written::ALL)', 'MakeSession(config, nullptr, {}, Written::ALL)')], {'projector_src': 1}),
     m('projector-test-old-answer', 'xbmc/network/ProjectorControl.cpp',
       [('      if (m_testDoneNumber == number)', '      if (true)')], {'projector_src': 1}),
     # (Hades 1.2.3) the anamorphic mode of a JVC (INVS) with the lens memory of each class
@@ -4224,6 +4224,17 @@ MUTANTS = [
       {'projector_control': 2}),
     m('projector-nobody-confirmed', PRT, [('         (address.home || config.address == config.confirmed);', '         true;')],
       {'projector_control': 1}),
+    # the log: the questions in its normal level, as before; what is as it was written again; the same trouble at each try;
+    # and the same thing by hand, a line each time
+    m('projector-questions-in-the-log-before', PRT, [('CLog::Log(written >= least ? LOGINFO : LOGDEBUG, ', 'CLog::Log(LOGINFO, ')],
+      {'projector_control': 5}),
+    m('projector-test-not-whole-in-the-log', PRT, [('MakeSession(config, &m_testStop, {}, Written::ALL)', 'MakeSession(config, &m_testStop)')],
+      {'projector_control': 2, 'projector_src': 1}),
+    m('projector-trouble-said-each-time-before', PRT, [('  return again ? LOGDEBUG : level;', '  return level;')], {'projector_control': 2}),
+    m('projector-diary-says-it-again', PRN, [('      m_written[i] = reading.known ? reading.value : "";\n', '')], {'projector_panel': 3}),
+    m('projector-diary-a-line-each', PRN, [('  if (m_run && m_run->outcome == outcome && SameThing(m_run->ask, ask))', '  if (false)')],
+      {'projector_panel': 2}),
+    m('projector-change-said-as-a-question', PRL, [('  m_saying = Line::CHANGE;\n', '')], {'projector_link': 3}),
     m('projector-off-by-hand-unasked', 'xbmc/network/ProjectorDialog.cpp', [('CVariant{Text(66411)}, CVariant{Text(66412)}',
                                                                             'CVariant{Text(66411)}, CVariant{Text(66411)}')],
       {'projector_src': 1}),

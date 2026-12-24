@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -29,7 +30,7 @@ def check(cond, what):
 
 class Said:
     def __init__(self, out):
-        self.puts, self.told, self.ran, self.logs, self.turned = [], [], [], [], None
+        self.puts, self.told, self.ran, self.logs, self.diary, self.turned = [], [], [], [], [], None
         for line in out.splitlines():
             head, _, rest = line.partition(' ')
             if head == 'PUT':
@@ -38,6 +39,8 @@ class Said:
                 self.ran.append(float(rest))
             elif head == 'LOG':
                 self.logs.append(rest)
+            elif head == 'DIARY':
+                self.diary.append(rest)
             elif head == 'TURNED':
                 self.turned = int(rest)
             elif head == 'TOLD':
@@ -265,6 +268,38 @@ def scenario_12():
     check(a.puts == ['not that', 'not that', 'waits', 'waits', 'not that'], 'Sony: the modes and the lens memories only (%s)' % a.puts)
     check(('cmd', 'picture_mode "reference"') in s.commands and ('cmd', 'pic_pos_sel "2.35_1"') in s.commands, 'Sony: by the commands that it had')
     check(a.told[1]['items'] == {'mode': '3'}, 'Sony: the mode that was set is shown (%s)' % a.told[1]['items'])
+
+
+def once_all_is_read(sim, change):
+    """does it to the projector, as its own remote control would, once all of it was asked for the first time"""
+    def wait():
+        while 'INMA' not in refs(sim):
+            time.sleep(0.02)
+        change()
+    threading.Thread(target=wait, daemon=True).start()
+
+
+def scenario_13():
+    # the log: what was done, and what is not as it was
+    s = JvcOfManual(model='B8A2', refuse=('PMPR26',), silent=('PMDC',))
+    once_all_is_read(s, lambda: s.state.update(PMGT='09', PMLA='0011'))
+    a = panel('jvc', s.port, 'look=1', 'for=12', 'skip=100', 'run=8', 'skip=100', 'run=8', 'set=profile:26', 'run=6', 'set=gamma:08', 'for=3',
+              'unlock=1', 'lens=up', 'lens=up', 'lens=up', 'for=3', 'set=laser:0078', 'run=3', 'set=laser:0079', 'run=3', 'set=laser:007A', 'for=3',
+              'skip=100', 'run=8')
+    s.stop()
+    d = a.diary
+    check(d[0] == 'it is on, B8A2' and d[1].startswith('it says mode=0B light=') and 'name1="' in d[1], 'first what it is and all that it has, in a line each (%s)' % d[:2])
+    check(d[2] == 'it says nothing of dynamic', 'and what it says nothing of, once (%s)' % d[2:3])
+    check(d[3] == 'it says gamma=09 iris=0011', 'then only what is another (%s)' % d[3:4])
+    check(d[4:] == ['by hand: profile=26: not taken', 'by hand: gamma=08: done', 'by hand: lens up, 3 times: done',
+                    'by hand: laser=007A, the last of 3: done'], 'and what was done by hand, the same thing once (%s)' % d[4:])
+    check(len(a.logs) > 200, 'of %d lines' % len(a.logs))
+    port = free_port()
+    a = panel('jvc', port, 'look=1', 'for=2', 'set=mode:01', 'for=1')
+    check(a.diary == ['it does not answer: no connection: Connection refused', 'by hand: mode=01: no answer'],
+          'nobody there: said once, however often it is tried (%s)' % a.diary)
+    a = panel('jvc', port, 'for=1')
+    check(a.diary == [], 'nobody looks: nothing (%s)' % a.diary)
 
 
 # (each with a projector and a process of its own, all at once: most of it is waiting)

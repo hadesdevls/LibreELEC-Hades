@@ -111,7 +111,7 @@ check(re.search(r'const int limitMs = TestWaitMs\(Timeouts\(\)\);', action) and
 check('m_testAsked.compare_exchange_strong(asked, 0)' in action and re.search(r'm_testStop = true;', action),
       'a test given up is taken back, or stopped')
 check('if (m_testDoneNumber == number)' in action, 'the answer of a test given up is never shown for the next one')
-check('MakeSession(config, &m_testStop)' in body(src, 'std::string CProjectorControl::RunTest('),
+check('MakeSession(config, &m_testStop, {}, Written::ALL)' in body(src, 'std::string CProjectorControl::RunTest('),
       'the talk of the test stops when it is given up')
 check(re.search(r'm_bStop = true;\s*m_stopTalk = true;\s*m_testStop = true;\s*m_wake\.Set\(\);\s*StopThread\(true\);',
                 body(src, 'CProjectorControl::~CProjectorControl(')),
