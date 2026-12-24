@@ -112,6 +112,12 @@ PKG_MESON_OPTS_TARGET+=" -Drust=disabled"
 # sessions of systemd's (no PAM, no machined), so nothing would ever ask it for one
 PKG_MESON_OPTS_TARGET+=" -Dptybroker=disabled"
 
+# Hades: build it as distributions do. Without this meson takes "developer", where a wrong argument
+# to a function of libsystemd or libudev ends the program that passed it, whichever it is (Kodi, an
+# add-on, systemd itself), and variables are not cleared before their first use. What the other mode
+# would change by default besides stays as it was: the names of the units in the messages, and vmspawn
+PKG_MESON_OPTS_TARGET+=" -Dmode=release -Dstatus-unit-format-default=name -Dvmspawn=enabled"
+
 # libarchive support stays off, as in the builds so far: meson finds libarchive
 # only when it happens to be built (for elfutils) before systemd
 PKG_MESON_OPTS_TARGET+=" -Dlibarchive=disabled"
