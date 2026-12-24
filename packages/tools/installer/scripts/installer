@@ -628,6 +628,415 @@ hades_install_boot() {
   return 1
 }
 
+# Hades: "Install beside another system" and "Remove LibreELEC Hades from a disk". What is on a disk, its free space, its
+# partition table and the entry in the firmware are the work of hades-beside, which never changes a partition of another
+# system; here are the questions, the file systems of the two new partitions, and the copy.
+BESIDE=/usr/lib/libreelec/hades-beside
+BESIDE_NOTES=/flash/hades-beside
+BESIDE_TITLE="Install beside another system"
+
+# hades-beside with the arguments: its answer in BESIDE_SAID and in the log, and its status
+hades_beside() {
+  local rc
+  echo "# hades-beside $*" >> $LOGFILE
+  BESIDE_SAID=$($BESIDE "$@" 2>> $LOGFILE)
+  rc=$?
+  printf '%s\nstatus: %s\n' "$BESIDE_SAID" $rc >> $LOGFILE
+  return $rc
+}
+
+# a text in a window: $1 its title, $2 the text, then the options of whiptail, the last one --msgbox or --yesno; one that
+# is longer than the screen is scrolled
+hades_window() {
+  local title="$1" text="$2" lines
+  shift 2
+  lines=$(($(printf '%s\n' "$text" | wc -l) + 8))
+  if [ $lines -gt 23 ]; then
+    lines=23
+    set -- --scrolltext "$@"
+  fi
+  # (whiptail takes a backslash for a sign of its own)
+  text=$(printf '%s' "$text" | tr '\\' '/')
+  whiptail --backtitle "$BACKTITLE" --title "$title" "$@" "\n$text\n" $lines 77
+}
+
+# the medium written to for the notes of hades-beside, with the lock that the diagnostics share (logfile_save), and read
+# only again
+hades_notes_open() {
+  local w=0
+  BESIDE_HELD=
+  while [ $w -lt 10 ]; do
+    mkdir /run/hades-flash.lock 2>/dev/null && { BESIDE_HELD=1; break; }
+    w=$((w + 1))
+    sleep 1
+  done
+  mount -o remount,rw /flash >> $LOGFILE 2>&1
+}
+
+hades_notes_close() {
+  sync
+  mount -o remount,ro /flash >> $LOGFILE 2>&1
+  [ -n "$BESIDE_HELD" ] && rmdir /run/hades-flash.lock 2>/dev/null
+  BESIDE_HELD=
+}
+
+# a change of hades-beside to the disk chosen ($1 which), with its notes on the medium
+hades_beside_change() {
+  local what="$1" rc
+  shift
+  hades_notes_open
+  hades_beside "$what" "$INSTALL_DEVICE" "$HADES_DISKSEQ" "$@" $BESIDE_NOTES
+  rc=$?
+  hades_notes_close
+  return $rc
+}
+
+# the state of the disk chosen, as hades-beside lists it now
+hades_beside_state() {
+  $BESIDE list 2>> $LOGFILE | grep -F "$INSTALL_DEVICE|" | cut -d'|' -f3
+}
+
+# a disk chosen in a menu: $1 its title, $2 the question, $3 the states that are shown, or all. 1: none was chosen; 2:
+# there is none to show.
+# provides: INSTALL_DEVICE, HADES_DISKSEQ (as it was listed: another disk in its place is not written), BESIDE_STATE
+hades_beside_choose() {
+  local title="$1" question="$2" states="$3" dev seq state what
+  $BESIDE list > "$TMPDIR/beside_disks" 2>> $LOGFILE
+  cat "$TMPDIR/beside_disks" >> $LOGFILE
+  set --
+  while IFS='|' read -r dev seq state what; do
+    case " $states " in
+      " all "|*" $state "*) set -- "$@" "$dev" "$what";;
+    esac
+  done < "$TMPDIR/beside_disks"
+  [ $# = 0 ] && return 2
+  whiptail --backtitle "$BACKTITLE" --cancel-button "Back" --title "$title" \
+    --menu "\n$question" 18 77 8 "$@" 2> "$TMPDIR/beside_disk" || return 1
+  INSTALL_DEVICE=$(cat "$TMPDIR/beside_disk")
+  HADES_DISKSEQ=$(grep -F "$INSTALL_DEVICE|" "$TMPDIR/beside_disks" | cut -d'|' -f2)
+  BESIDE_STATE=$(grep -F "$INSTALL_DEVICE|" "$TMPDIR/beside_disks" | cut -d'|' -f3)
+}
+
+do_install_beside() {
+  if [ ! -d /sys/firmware/efi ]; then
+    hades_window "$BESIDE_TITLE" "This PC started this drive in the old way (BIOS). Beside another system,
+$PRODUCT_NAME needs the new one (UEFI), which nearly every PC has:
+open the boot menu of the PC, choose the entry of this drive that says
+UEFI, and come back here.
+
+Nothing was written." --msgbox
+    return
+  fi
+  hades_beside_choose "$BESIDE_TITLE" "Uses only free space. Nothing that is on the disk is changed.\n\nPlease select a disk:" all
+  case $? in
+    1) return;;
+    2) msg_no_device; return;;
+  esac
+  hades_beside look "$INSTALL_DEVICE"
+  case $BESIDE_STATE in
+    free) hades_beside_new;;
+    unfinished) hades_beside_unfinished;;
+    cut) hades_beside_repair;;
+    installed) hades_beside_installed;;
+    *) hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox;;
+  esac
+}
+
+# what the copy needs of the medium, looked at before anything is written: its boot menus, and, where it starts with
+# Secure Boot, the key of this PC (the disk then starts with it too: the same key, which this PC knows already)
+hades_beside_ready() {
+  if ! hades_prepare_boot; then
+    hades_window "$BESIDE_TITLE" "The boot menus or the boot loader of this drive are not the ones that this
+installer knows, so it cannot give the installed system its boot
+entries.
+
+Nothing was written. The reason is in the installation log." --msgbox
+    return 1
+  fi
+  BESIDE_SECURE=
+  if [ -f /flash/HADES-SB.CER ] && [ -f /flash/EFI/BOOT/grubx64.efi ] && [ -f /flash/EFI/BOOT/mmx64.efi ]; then
+    if ! hades_beside secure /flash; then
+      hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+      return 1
+    fi
+    BESIDE_SECURE=1
+  fi
+  return 0
+}
+
+hades_beside_new() {
+  local question="$BESIDE_SAID" mb text first="" plan
+  hades_beside_ready || return
+  if ! hades_beside sizes "$INSTALL_DEVICE"; then
+    hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+    return
+  fi
+  printf '%s\n' "$BESIDE_SAID" > "$TMPDIR/beside_sizes"
+  set --
+  while IFS='|' read -r mb text plan; do
+    [ "$plan" = "*" ] && first=$mb
+    set -- "$@" "$mb" "$text"
+  done < "$TMPDIR/beside_sizes"
+  whiptail --backtitle "$BACKTITLE" --cancel-button "Back" --title "$BESIDE_TITLE" --notags --default-item "$first" \
+    --menu "\n$question" 18 77 7 "$@" 2> "$TMPDIR/beside_size" || return
+  mb=$(cat "$TMPDIR/beside_size")
+
+  # what stays and what is added, and once more before the first byte is written
+  if ! hades_beside confirm "$INSTALL_DEVICE" "$mb"; then
+    hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+    return
+  fi
+  plan=$(printf '%s\n' "$BESIDE_SAID" | head -n 1)
+  text=$(printf '%s\n' "$BESIDE_SAID" | sed 1d)
+  hades_window "Ready to install" "$text" --defaultno --yes-button "Continue" --no-button "Back" --yesno || return
+  hades_window "Ready to install" "This is the last question. $PRODUCT_NAME is installed now in the free
+space of this disk:
+
+$(printf '%s\n' "$text" | head -n 1)
+
+Do not turn the PC off until it ends. If something interrupts it, your
+other system still starts, and this installer finishes or removes what
+was begun." --defaultno --yes-button "Install" --no-button "Back" --yesno || return
+  hades_beside_write begin "$plan" "$mb"
+}
+
+hades_beside_unfinished() {
+  hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --yes-button "Finish" --no-button "Remove" --yesno
+  case $? in
+    0) hades_beside_ready && hades_beside_write resume;;
+    1) hades_beside_remove;;
+  esac
+}
+
+hades_beside_installed() {
+  if $BESIDE has-entry "$INSTALL_DEVICE" 2>> $LOGFILE; then
+    hades_window "$BESIDE_TITLE" "$BESIDE_SAID
+
+To update it, start it and use Settings > LibreELEC > Updates: your
+settings stay. To take it away, choose \"Remove $PRODUCT_NAME
+from a disk\" in the menu of this installer." --msgbox
+    return
+  fi
+  hades_window "$BESIDE_TITLE" "$BESIDE_SAID
+
+This PC has no entry for it in its boot menu. Add it, after all the
+others? Your other system keeps starting by default." --yes-button "Add" --no-button "Back" --yesno || return
+  hades_beside entry "$INSTALL_DEVICE" "$HADES_DISKSEQ"
+  hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+}
+
+hades_beside_repair() {
+  hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --yes-button "Complete" --no-button "Back" --yesno || return
+  if hades_beside_change repair; then
+    BESIDE_SAID="The partition table of this disk is whole again. Choose the disk again
+to go on."
+  fi
+  hades_window "$BESIDE_TITLE" "$BESIDE_SAID" --msgbox
+}
+
+do_remove_beside() {
+  hades_beside_choose "Remove $PRODUCT_NAME" "Only disks where $PRODUCT_NAME is beside another system are shown.\n\nPlease select a disk:" \
+    "installed unfinished cut"
+  case $? in
+    1) return;;
+    2)
+      hades_window "Remove $PRODUCT_NAME" "$PRODUCT_NAME is beside another system on no disk of this PC.
+
+The disk that this installer runs from is not shown: to remove
+$PRODUCT_NAME from it, start this installer from a USB drive.
+Where $PRODUCT_NAME has a disk for itself, the disk tool of another
+system can erase that disk." --msgbox
+      return
+      ;;
+  esac
+  hades_beside look "$INSTALL_DEVICE"
+  if [ "$BESIDE_STATE" = cut ]; then
+    hades_beside_repair
+  else
+    hades_beside_remove
+  fi
+}
+
+hades_beside_remove() {
+  local title="Remove $PRODUCT_NAME"
+  if ! hades_beside remove-text "$INSTALL_DEVICE"; then
+    hades_window "$title" "$BESIDE_SAID" --msgbox
+    return
+  fi
+  hades_window "$title" "$BESIDE_SAID" --defaultno --yes-button "Continue" --no-button "Back" --yesno || return
+  hades_window "$title" "This is the last question. Everything that $PRODUCT_NAME keeps on this
+disk is deleted now, and it cannot be undone:
+
+$(printf '%s\n' "$BESIDE_SAID" | head -n 1)" --defaultno --yes-button "Remove" --no-button "Back" --yesno || return
+  if hades_beside_change remove; then
+    hades_window "$title" "$PRODUCT_NAME was removed from this disk, and its space is free again.
+Your other systems are as they were.${BESIDE_SAID:+
+
+$BESIDE_SAID}" --msgbox
+  else
+    hades_window "$title" "$BESIDE_SAID
+
+Your other systems are as they were. What is left of $PRODUCT_NAME, if
+anything, can be removed from here again." --msgbox
+  fi
+}
+
+# the two partitions of the disk chosen are there for the system, at the places that hades-beside gave them; within 5 s
+hades_beside_seen() {
+  local i=0
+  udevadm settle --timeout=10 >> $LOGFILE 2>&1
+  while :; do
+    if [ -b "$BESIDE_SYSTEM" ] && [ -b "$BESIDE_STORAGE" ] && hades_same_disk &&
+       [ "$(cat /sys/class/block/${BESIDE_SYSTEM##*/}/start) $(cat /sys/class/block/${BESIDE_SYSTEM##*/}/size)" = "$BESIDE_SYSTEM_AT" ] &&
+       [ "$(cat /sys/class/block/${BESIDE_STORAGE##*/}/start) $(cat /sys/class/block/${BESIDE_STORAGE##*/}/size)" = "$BESIDE_STORAGE_AT" ]; then
+      return 0
+    fi
+    [ $i -ge 10 ] && return 1
+    sleep .5
+    i=$((i + 1))
+  done 2>> $LOGFILE
+}
+
+# a file copied and its sum noted ($1 from, $2 to), the bar going from $3 to $4 with the words $5
+hades_beside_copy() {
+  local n
+  echo 1 > "$TMPDIR/beside_status"
+  : > "$TMPDIR/beside_why"
+  { $BESIDE copy "$1" "$2" "$TMPDIR/beside_sums" 2>> $LOGFILE; echo "status $?"; } |
+    while read -r n; do
+      case $n in
+        "status "*) echo "${n#status }" > "$TMPDIR/beside_status";;
+        ""|*[!0-9]*) echo "$n" >> "$TMPDIR/beside_why";;
+        *) printf 'XXX\n%s\n%s ...\nXXX\n' $(($3 + ($4 - $3) * n / 100)) "$5";;
+      esac
+    done
+  [ "$(cat "$TMPDIR/beside_status")" = 0 ]
+}
+
+# the installation, from the two partitions on ($1: begin, with the plan $2 and the size $3; or resume)
+hades_beside_write() {
+  local how="$1" plan="$2" mb="$3" state
+  rm -f "$TMPDIR/install_failed" "$TMPDIR/install_done" "$TMPDIR/install_notes" "$TMPDIR/beside_sums"
+  {
+    msg_progress_install "1" "Preparing the free space of $INSTALL_DEVICE"
+    if [ "$how" = begin ]; then
+      hades_beside_change begin "$plan" "$mb"
+    else
+      hades_beside resume "$INSTALL_DEVICE" "$HADES_DISKSEQ"
+    fi || { hades_fail "$BESIDE_SAID"; exit 1; }
+    BESIDE_SYSTEM=$(printf '%s\n' "$BESIDE_SAID" | sed -n 's/^SYSTEM=//p')
+    BESIDE_STORAGE=$(printf '%s\n' "$BESIDE_SAID" | sed -n 's/^STORAGE=//p')
+    BESIDE_SYSTEM_AT=$(printf '%s\n' "$BESIDE_SAID" | sed -n 's/^SYSTEM_AT=//p')
+    BESIDE_STORAGE_AT=$(printf '%s\n' "$BESIDE_SAID" | sed -n 's/^STORAGE_AT=//p')
+    # (nothing is formatted by its name alone: the partition of that name has to be the one just made)
+    hades_beside_seen || { hades_fail "The new partitions did not appear. Restart the PC and choose the disk again."; exit 1; }
+
+    msg_progress_install "5" "Creating the file systems"
+    hades_still_disk || exit 1
+    mkfs.vfat -F 16 $BESIDE_SYSTEM >> $LOGFILE 2>&1 && dosfslabel $BESIDE_SYSTEM $DISKLABEL_SYSTEM >> $LOGFILE 2>&1 ||
+      { hades_fail "The system partition could not be formatted."; exit 1; }
+    hades_still_disk || exit 1
+    mke2fs -t ext4 -m 0 $BESIDE_STORAGE >> $LOGFILE 2>&1 &&
+      tune2fs -U random -L $DISKLABEL_STORAGE $BESIDE_STORAGE >> $LOGFILE 2>&1 ||
+      { hades_fail "The storage partition could not be formatted."; exit 1; }
+    UUID_SYSTEM="$(blkid --output udev $BESIDE_SYSTEM | grep ^ID_FS_UUID= | cut -d= -f2)"
+    UUID_STORAGE="$(blkid --output udev $BESIDE_STORAGE | grep ^ID_FS_UUID= | cut -d= -f2)"
+    echo "UUID_SYSTEM: $UUID_SYSTEM, UUID_STORAGE: $UUID_STORAGE" >> $LOGFILE
+
+    # the storage: whole from the start (nothing of it is made larger later), with the places for Secure Boot that an
+    # image has (scripts/mkimage): the key slot, and the file of the secrets of the drive
+    msg_progress_install "10" "Preparing the storage"
+    mkdir -p $TMPDIR/part1 $TMPDIR/part2
+    hades_still_disk || exit 1
+    mount -t ext4 $BESIDE_STORAGE $TMPDIR/part2 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part2 ||
+      { hades_fail "The storage partition could not be mounted."; exit 1; }
+    if ! hades_beside_slots $TMPDIR/part2/.hades-secureboot; then
+      hades_fail "The storage partition could not be written."
+      exit 1
+    fi
+    umount $TMPDIR/part2 >> $LOGFILE 2>&1 || { hades_fail "The storage partition could not be written to the end."; exit 1; }
+
+    hades_still_disk || exit 1
+    mount -t vfat $BESIDE_SYSTEM $TMPDIR/part1 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part1 ||
+      { hades_fail "The system partition could not be mounted."; exit 1; }
+    hades_beside_copy "/flash/$IMAGE_KERNEL" $TMPDIR/part1/KERNEL 12 20 "Installing Kernel" &&
+      hades_beside_copy "/flash/$IMAGE_SYSTEM" $TMPDIR/part1/SYSTEM 20 70 "Installing System" ||
+      { hades_fail "The system could not be copied. $(cat "$TMPDIR/beside_why")"; exit 1; }
+
+    msg_progress_install "72" "Installing the boot loader and its menu"
+    mkdir -p $TMPDIR/part1/EFI/BOOT
+    hades_install_boot $TMPDIR/part1 >> $LOGFILE 2>&1 && hades_beside_secure $TMPDIR/part1 >> $LOGFILE 2>&1 ||
+      { hades_fail "The boot loader could not be written."; exit 1; }
+    $BESIDE sums $TMPDIR/part1 "$TMPDIR/beside_sums" >> $LOGFILE 2>&1 && umount $TMPDIR/part1 >> $LOGFILE 2>&1 ||
+      { hades_fail "The system partition could not be written to the end."; exit 1; }
+
+    # all of it read back from the disk, not from memory
+    msg_progress_install "78" "Checking what was written"
+    hades_still_disk || exit 1
+    mount -t vfat -o ro $BESIDE_SYSTEM $TMPDIR/part1 >> $LOGFILE 2>&1 && mountpoint -q $TMPDIR/part1 ||
+      { hades_fail "The system partition could not be read back."; exit 1; }
+    hades_beside verify $TMPDIR/part1 "$TMPDIR/beside_sums" || { hades_fail "$BESIDE_SAID"; exit 1; }
+    umount $TMPDIR/part1 >> $LOGFILE 2>&1 || { hades_fail "The system partition is still in use."; exit 1; }
+
+    msg_progress_install "97" "Adding $PRODUCT_NAME to the boot menu of this PC"
+    udevadm settle --timeout=10 >> $LOGFILE 2>&1
+    hades_beside_change finish || { hades_fail "$BESIDE_SAID"; exit 1; }
+    printf '%s\n' "$BESIDE_SAID" > "$TMPDIR/install_done"
+    msg_progress_install "100" "Done"
+  } | whiptail --backtitle "$BACKTITLE" --gauge "Please wait while $PRODUCT_NAME is installed ..." 6 73 0
+
+  if [ -s "$TMPDIR/install_done" ] && [ ! -s "$TMPDIR/install_failed" ]; then
+    hades_window "$PRODUCT_NAME is installed" "$(cat "$TMPDIR/install_done" "$TMPDIR/install_notes" 2>/dev/null)" --msgbox
+    return
+  fi
+  [ -s "$TMPDIR/install_failed" ] || echo "The installation did not finish." > "$TMPDIR/install_failed"
+  state=$(hades_beside_state)
+  if [ "$state" != unfinished ] && [ "$state" != cut ]; then
+    hades_window "$BESIDE_TITLE" "$(cat "$TMPDIR/install_failed")
+
+Your other system is not affected. The details are in the installation
+log." --msgbox
+    return
+  fi
+  hades_window "$BESIDE_TITLE" "$(cat "$TMPDIR/install_failed")
+
+Your other system is not affected. What was begun can be finished later
+from this menu, or removed now. The details are in the installation log." \
+    --yes-button "Leave it" --no-button "Remove" --yesno
+  if [ $? = 1 ]; then
+    hades_beside look "$INSTALL_DEVICE"
+    if [ "$state" = cut ]; then hades_beside_repair; else hades_beside_remove; fi
+  fi
+}
+
+# the folder $1 with the key slot (the key of this PC where the medium starts with Secure Boot, else empty) and the empty
+# file of the secrets of the drive, as scripts/mkimage makes them
+hades_beside_slots() {
+  mkdir -m 0700 "$1" || return 1
+  if [ -n "$BESIDE_SECURE" ]; then
+    hades_beside secure /flash "$1/key" || return 1
+  else
+    { printf 'hades-secureboot-slot 1\n'; head -c 4072 /dev/zero | tr '\0' '\n'; } > "$1/key"
+  fi
+  { printf 'HadesMap\001'; head -c 71 /dev/zero; head -c 69552 /dev/zero | tr '\0' '\n'; } > "$1/drive"
+  chmod 0600 "$1/key" "$1/drive"
+  sync
+  [ "$(wc -c < "$1/key")" -eq 4096 ] && [ "$(wc -c < "$1/drive")" -eq 69632 ]
+} 2>> $LOGFILE
+
+# the boot loader of a medium that starts with Secure Boot, over the one of hades_install_boot ($1 the system partition);
+# and the programs that the installers turn it on with, where the medium has them
+hades_beside_secure() {
+  local f
+  if [ -d /flash/secureboot ]; then
+    cp -r /flash/secureboot "$1/" || return 1
+  fi
+  [ -n "$BESIDE_SECURE" ] || return 0
+  for f in HADES-SB.CER EFI/BOOT/mmx64.efi EFI/BOOT/grubx64.efi EFI/BOOT/bootx64.efi; do
+    cp "/flash/$f" "$1/$f" || return 1
+  done
+}
+
 msg_no_device() {
   # show a warning dialog if we dont find not mounted devices for install and return to main menu
   MSG_TITLE="WARNING"
@@ -686,26 +1095,32 @@ menu_main() {
 \n
 This tool is used to copy $PRODUCT_NAME from the installation media \
 to your disk or other device. You'll be up and running in no time! \
-Please note that the contents of the disk you choose will be wiped \
-out during the installation. \
+Please note that \"Install $PRODUCT_NAME\" wipes out the contents of the \
+disk you choose; \"Install beside another system\" keeps them. \
 \n\nPlease select:"
   MSG_CANCEL="Close"
 
   whiptail --backtitle "$BACKTITLE" --cancel-button "$MSG_CANCEL" \
-    --title "$MSG_TITLE" --menu "$MSG_MENU" 18 73 4 \
+    --title "$MSG_TITLE" --menu "$MSG_MENU" 22 73 7 \
       1 "Install $PRODUCT_NAME" \
-      2 "View installation log" \
-      3 "Save installation log" \
-      4 "Reboot" 2> $TMPDIR/mainmenu
+      2 "Install beside another system" \
+      3 "Remove $PRODUCT_NAME from a disk" \
+      4 "How to make room on a disk" \
+      5 "View installation log" \
+      6 "Save installation log" \
+      7 "Reboot" 2> $TMPDIR/mainmenu
 
   case $? in
     0)
       ITEM_MAINMENU=$(cat "$TMPDIR/mainmenu")
       case $ITEM_MAINMENU in
         1) do_install_quick;;
-        2) logfile_show;;
-        3) logfile_save;;
-        4) do_reboot;;
+        2) do_install_beside;;
+        3) do_remove_beside;;
+        4) hades_beside make-room && hades_window "How to make room on a disk" "$BESIDE_SAID" --msgbox;;
+        5) logfile_show;;
+        6) logfile_save;;
+        7) do_reboot;;
       esac
       ;;
     1)
