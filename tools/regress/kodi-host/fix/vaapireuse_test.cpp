@@ -8,6 +8,7 @@
  * ff_get_format(). A sequence of another depth (AV1 Main of 8 and 10 bits, HEVC Main 10 of 8 bits) or another chroma
  * is not one for the same surfaces, whatever pix_fmt or the hints say; one of the same is. And in the source
  * (KODI_TREE): CDecoder::Reuse() refuses another kind, and Open() keeps the kind of the stream with its depth.
+ * Also run the output and return methods on a simulated surface pool.
  * Prints FAIL lines and "ALL PASSED: n of n" last.
  */
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPIStreamFormat.h"
@@ -57,6 +58,8 @@ std::string Body(const std::string& text, const std::string& head)
 }
 } // namespace
 
+#include "vaapi_output_test.h"
+
 int main()
 {
   using VAAPI::StreamSurfaceKind;
@@ -97,6 +100,9 @@ int main()
   Need(open.find("m_vaapiConfig.bitDepth = VAAPI::StreamBitDepth(*avctx);\n") != std::string::npos &&
            open.find("m_streamKind = VAAPI::StreamSurfaceKind(*avctx);") != std::string::npos,
        "VAAPI.cpp: Open() keeps the kind of the stream, its depth the one the surfaces are made for");
+
+  OutputTest::CheckSurfaces();
+  OutputTest::CheckReturns();
 
   if (g_failed)
     std::printf("NOT ALL PASSED: %d of %d failed\n", g_failed, g_checks);

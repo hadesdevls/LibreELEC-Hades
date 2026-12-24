@@ -12,6 +12,13 @@ typedef unsigned int VAGenericID;
 typedef VAGenericID VASurfaceID;
 typedef VAGenericID VAConfigID;
 typedef int VAStatus;
+/* Distinct host-test values. No VA driver is loaded. */
+#ifndef VA_STATUS_SUCCESS
+#define VA_STATUS_SUCCESS 0
+#endif
+#ifndef VA_STATUS_ERROR_DECODING_ERROR
+#define VA_STATUS_ERROR_DECODING_ERROR (-29)
+#endif
 typedef struct _VASurfaceAttrib VASurfaceAttrib;
 #ifndef vaQueryVendorString
 static inline const char *vaQueryVendorString(VADisplay display)
