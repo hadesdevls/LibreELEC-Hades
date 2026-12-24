@@ -152,6 +152,8 @@ for f in [H + 'DialogHadesPlayerInfo.xml', H + 'HadesIncludes.xml'] + [ESTUARY +
 def over_another(xml):
     root = ET.fromstring(xml)
     for q in root.iter():
+        if q.get('type') == 'grouplist':
+            continue  # (one after the other)
         places = {}
         for c in q.findall('control'):
             if c.get('type') != 'label' or not (c.findtext('label') or '').strip():

@@ -33,12 +33,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 rg_init playerinfo
 
 setup() { K=$(rg_kodi) || rg_fail "no Kodi tree of $REGRESS_KODI_REF"; }
-# same_shapes <folder>: each shape is the one of the Hades skin with its name (enable.png, what is on, is of the panel
-# alone: no other window of the skin has it)
+# same_shapes <folder>: each shape is the one of the Hades skin with its name (enable.png, what is on, and those that
+# make-shapes.py draws are of the panel alone: no other window of the skin has them)
 same_shapes() {
   local f n=0
   for f in "$1"/*.png; do
-    [ "${f##*/}" = enable.png ] && continue
+    case ${f##*/} in enable.png | tab-first.png | tab-last.png | thin.png | place.png) continue ;; esac
     cmp "$f" "$HERE/../../../packages/mediacenter/kodi-theme-Hades/overlay/media/hades/$(basename "$f")" || return 1
     n=$((n + 1))
   done

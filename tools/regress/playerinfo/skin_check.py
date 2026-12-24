@@ -129,6 +129,11 @@ SAMPLES = {
     "hades.dv.l1": "0.0050 / 1000 / 10000",  # "{:.4f} / {:.0f} / {:.0f}"
     "hades.dv.l1trimmed": "0.0050 / 1000 / 10000",  # the same, after the trims of level 3
     "hades.dv.l1pq": "4095 / 4095 / 4095",
+    "hades.dv.l1black": "0.0050",  # hades.dv.l1 and hades.dv.source, a figure each
+    "hades.dv.l1average": "1000",
+    "hades.dv.l1peak": "10000",
+    "hades.dv.sourceblack": "0.0050",
+    "hades.dv.sourcepeak": "10000",
     "hades.dv.l2": "5",  # the L2 trims (the targets below are five); 0 is the variable's own "none"
     "hades.dv.l2targets": "100" + D + "600" + D + "1000" + D + "2000" + D + "4000",  # "{}{:.0f}" with ", "
     "hades.dv.l3": "-2048 / -2048 / -2048",  # "{:+d} / {:+d} / {:+d}"
@@ -391,11 +396,13 @@ SAMPLES = {
     "VideoPlayer.AudioBitrate": "18432",
     "VideoPlayer.AudioChannels": "8",
     "VideoPlayer.AudioLanguage": "Portuguese (Brazil)",
+    "VideoPlayer.AudioLanguageEx": "Portuguese (Brazil)",  # in the language of the interface
     "VideoPlayer.AudioCodec": ["truehd_atmos", "eac3_ddp_atmos", "dtshd_ma_x_imax", "dtshd_ma", "pcm_bluray", "aac_latm"],
     # the source's detail and, with Dolby Vision presented, the output's (DVPlaybackInfo.h Detail())
     "VideoPlayer.HdrDetail": ["7FEL, CM2.9, HDMI DV", "8.4, CM2.9, HDMI DV", "7MEL, HDR10", "5"],  # VideoPlayer.cpp 8052-8064
     "VideoPlayer.HdrType": ["dolbyvision", "hdr10plus", "hdr10", "hlg"],
     "VideoPlayer.SubtitlesLanguage": "Portuguese (Brazil)",
+    "VideoPlayer.SubtitlesLanguageEx": "Portuguese (Brazil)",
     "VideoPlayer.SubtitleCodec": ["hdmv_pgs_subtitle", "subrip", "ass", "dvd_subtitle", "dvb_subtitle"],
     "VideoPlayer.VideoAspect": "2.39",
     "VideoPlayer.VideoBitrate": "130500",
@@ -495,6 +502,14 @@ for f in fs.findall("font"):
 SPACING = {f.findtext("name"): float(f.findtext("linespacing") or 1) for f in fs.findall("font")}
 # (the weight of a variable font, GUIFontTTF.cpp SetWeight(): the one of the file where Font.xml says none)
 WEIGHT = {f.findtext("name"): int(f.findtext("weight") or 0) for f in fs.findall("font")}
+# (the fonts of Hades that this skin does not define are Kodi's own: HADES_FONTS of GUIFontManager.cpp, in Jost)
+JOST = pathlib.Path(__file__).resolve().parents[3] / "packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf"
+for name, size, weight, spacing in re.findall(
+        r'HadesFont\{"(\w+)", (\d+), FONT_STYLE_NORMAL, (\d+)(?:, ([\d.]+)f)?\}',
+        (ROOT / "xbmc/guilib/GUIFontManager.cpp").read_text(encoding="utf-8")):
+    if name not in FONTS:
+        FONTS[name] = (str(JOST), int(size), [])
+        WEIGHT[name], SPACING[name] = int(weight), float(spacing or 1)
 
 # The width as Kodi takes it (xbmc/guilib/GUIFontTTF.cpp): FreeType with the size that CFreeTypeLibrary::GetFont sets
 # (FT_Set_Char_Size, size * 64 + 0.5, 72 dpi), each glyph loaded with FT_LOAD_TARGET_LIGHT, then emboldened for "bold"
@@ -832,7 +847,12 @@ def clean(t):
     return re.sub(r"\[UPPERCASE\](.*?)\[/UPPERCASE\]", lambda m: m.group(1).upper(), t, flags=re.S)
 
 
+# (a size and a name for it that never go together: DefaultResolutionMap)
+NEVER_TOGETHER = re.compile(r"\b(1080|576) UHD\b|\b(4K|576) HD\b|\b(4K|1080) SD\b")
+
+
 def widest(cands, font):
+    cands = [c for c in cands if not NEVER_TOGETHER.search(clean(c))]
     return sorted(set(cands), key=lambda c: (-measure(clean(c), font), c))[:KEEP]
 
 
