@@ -45,7 +45,8 @@ struct CDRMConnector
   std::string type{"DP"};
   uint32_t id{23};
   std::map<std::string_view, uint64_t> properties{{KERNEL_DV, 0}, {KERNEL_LOW_LATENCY, 0},
-                                                  {KERNEL_HDMI14B, 0}, {KERNEL_HDR_TUNNEL, 0}};
+                                                  {KERNEL_HDMI14B, 0}, {KERNEL_HDR_TUNNEL, 0},
+                                                  {KERNEL_UNREAD, 0}};
   std::vector<uint8_t> identity;
   std::string_view unavailable;
   unsigned int errors = 0;
@@ -109,6 +110,7 @@ void StandardOnly()
           Check(!Output::SupportsLowLatency(p), "no Low-Latency through an active converter");
           Check(!Output::SupportsHdmi14b(p), "no HDMI 1.4b through an active converter");
           Check(!Output::SupportsHdr10Tunnel(p), "no HDR tunnel without a known LSPCON");
+          Check(!Output::SupportsUnread(p), "no display of an unknown block through an active converter");
           Check(p.reads == 1, "one read per stable display and connector");
         }
       }
@@ -126,6 +128,11 @@ void NativePaths()
   Check(Output::SupportsLowLatency(p) && Output::SupportsHdmi14b(p) &&
             Output::SupportsHdr10Tunnel(p),
         "direct HDMI keeps all three capabilities");
+  Check(Output::SupportsUnread(p), "a display of an unknown block on direct HDMI");
+  p.properties.erase(KERNEL_UNREAD);
+  Check(!Output::SupportsUnread(p) && Output::DriverOf(p) == Driver::KMS_PROPERTIES,
+        "a kernel that knows nothing of such a display");
+  p.properties[KERNEL_UNREAD] = 0;
   p.properties.erase(KERNEL_LOW_LATENCY);
   Check(!Output::SupportsLowLatency(p) && Output::DriverOf(p) == Driver::KMS_PROPERTIES,
         "Standard without Low-Latency on HDMI");
@@ -169,6 +176,7 @@ void MissingReads()
   Check(!Output::SupportsLowLatency(p), "unread converter status must not grant Low-Latency");
   Check(!Output::SupportsHdmi14b(p), "unread converter status must not grant HDMI 1.4b");
   Check(!Output::SupportsHdr10Tunnel(p), "unread converter status must not grant the HDR tunnel");
+  Check(!Output::SupportsUnread(p), "unread converter status must not grant an unknown display");
   Output::SetConverterTrial(true);
   p.errors = 1;
   Check(Output::DriverOf(p) == Driver::NONE, "a trial cannot override an unread status");
@@ -224,6 +232,7 @@ void Nvidia()
   p.properties = {{NVIDIA_VSIF, 0}, {"max bpc", 8}, {"dithering mode", 0}, {NVIDIA_LOW_LATENCY, 0},
                   {NVIDIA_DUAL_MODE::PROPERTY, 1}};
   Check(Output::SupportsLowLatency(p), "native NVIDIA TMDS without the adapter property");
+  Check(Output::SupportsUnread(p), "NVIDIA does not look at the block of the display");
   p.properties[NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY] = 3;
   p.unavailable = NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY;
   p.errors = 1;
@@ -238,6 +247,41 @@ void Nvidia()
   p.properties[NVIDIA_DUAL_MODE::PROPERTY] = 0;
   CDetectedProperty::DisplayLooked();
   Check(Output::DriverOf(p) == Driver::NONE, "NVIDIA DisplayPort stays DisplayPort");
+  Check(!Output::SupportsUnread(p), "nor to an unknown display over it");
+}
+
+// What the output is set to: with a display that is tried, the kernel's backends get one property more, which must be
+// there; without one, and on NVIDIA, nothing of what was set changes
+void Transport()
+{
+  const auto text = [](const Kind& kind)
+  {
+    std::vector<std::string> all;
+    for (const auto& s : TransportSpecs(kind))
+      all.push_back(s.name + "=" + std::to_string(static_cast<int>(s.role)) + "," +
+                    std::to_string(static_cast<int>(s.how)) + "," + std::to_string(s.number) + "," +
+                    s.enumName + (s.required ? ",required" : ""));
+    return all;
+  };
+  for (unsigned int bits = 0; bits < 64; ++bits)
+  {
+    Kind kind;
+    kind.nvidia = bits & 1;
+    kind.lowLatency = bits & 2;
+    kind.hdmi14b = bits & 4;
+    kind.hdr10Tunnel = bits & 8;
+    kind.aviBt2020 = bits & 16;
+    kind.contentType = bits & 32 ? "Cinema" : nullptr;
+    kind.signal = kind.nvidia ? 7 : 0;
+    const auto before = text(kind);
+    kind.unread = true;
+    auto after = text(kind);
+    const auto more = std::erase_if(after, [](const std::string& s)
+                                    { return s == std::string(KERNEL_UNREAD) + "=0,0,1,,required"; });
+    Check(before == after && more == (kind.nvidia ? 0u : 1u), "one property more, on the kernel's backends");
+    Check(std::none_of(before.begin(), before.end(), [](const std::string& s) { return s.starts_with(KERNEL_UNREAD); }),
+          "and none without a display that is tried");
+  }
 }
 } // namespace
 
@@ -248,6 +292,7 @@ int main()
   MissingReads();
   Uncached();
   Nvidia();
+  Transport();
   std::printf("%d checks, %d failed\n", checks, failures);
   std::puts(failures ? "CONVERTER-PATHS FAILED" : "CONVERTER-PATHS PASSED");
   return failures ? 1 : 0;

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Hades
-// Exercise the trials of native Dolby Vision themselves: TestDVConverter(), "Dolby Vision at 1080p"
-// and "HDR10+ over DisplayPort" from their settings (TriedSettingChanged(), TrySetting()) to what the output
-// takes from them (DVRasters(), HDR10PlusSends()), and what they share, RunDVTrial().
+// Exercise the trials of native Dolby Vision themselves: TestDVConverter(), "Dolby Vision at 1080p",
+// "HDR10+ over DisplayPort" and "Try Dolby Vision on this display" from their settings (TriedSettingChanged(),
+// TrySetting()) to what the output takes from them (DVRasters(), HDR10PlusSends(), DVDisplayInfo()), and what they
+// share, RunDVTrial().
 // Time advances only in the event loop or in a modal dialog.
 #include "DVConverter.h"
+#include "DVDisplaySignal.h"
 #include "DVTrial.h"
 #include "HDR10PlusOutput.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
@@ -13,18 +15,21 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <format>
 #include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <type_traits>
 #include <utility>
 namespace DV_CONVERTER = KODI::WINDOWING::GBM::DV_CONVERTER;
 namespace DV_TRIAL = KODI::WINDOWING::GBM::DV_TRIAL;
 using KODI::WINDOWING::GBM::CHDR10PlusOutput;
-namespace DV_DISPLAY { enum class Signal {STANDARD,LOW_LATENCY,HDMI14B}; }
+namespace DV_DISPLAY = KODI::WINDOWING::GBM::DV_DISPLAY;
+namespace UTILS = KODI::UTILS;
 struct CWinSystemGbm;
 using namespace std::chrono_literals;
 constexpr int WINDOW_DIALOG_PROGRESS=1, WINDOW_DIALOG_YES_NO=2, TMSG_MEDIA_PLAY=3,TMSG_MEDIA_STOP=4,
@@ -36,11 +41,13 @@ constexpr auto DV_TRIAL_PATTERN="/test/visible.mkv",HDR10PLUS_TRIAL_PATTERN="/te
 struct CSettings {
   static constexpr auto SETTING_VIDEOSCREEN_HADESDV1080="videoscreen.hadesdv1080";
   static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10PLUSDP="videoscreen.hadeshdr10plusdp";
+  static constexpr auto SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY="videoscreen.hadesdvtrydisplay";
   bool GetSetting(const char*)const{return true;}
   bool GetBool(const char*)const;
   void SetBool(const char*,bool);
 };
-constexpr auto RASTER=CSettings::SETTING_VIDEOSCREEN_HADESDV1080,PLUS=CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP;
+constexpr auto RASTER=CSettings::SETTING_VIDEOSCREEN_HADESDV1080,PLUS=CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP,
+  TRY=CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY;
 namespace KODI::MESSAGING {
 struct ThreadMessageCallback {
   void (*callback)(void*);
@@ -73,6 +80,9 @@ struct Sim {
   int settingReads{},fileReads{},closed{};
   DV_DISPLAY::Signal signal{DV_DISPLAY::Signal::STANDARD};
   std::string answers;
+  bool report{},reportEscape{},reportWritten{true};
+  int offered{},shown{};
+  std::string saved;
   CWinSystemGbm* win{};
   std::string chip="A",display="0123456789abcdef";
   std::shared_ptr<CFileItem> current;
@@ -85,7 +95,46 @@ void Wait(std::chrono::milliseconds howLong){state.now+=howLong;}
 std::string DVConverterString(int n){return std::to_string(n);}
 std::string DVConverterDisplayKey(const std::string& v){return v;}
 struct CGUIUtils { static std::string GetHadesString(int,int){return "";} };
-struct StringUtils { static std::string Format(std::string x,const std::string& v){return x+v;} };
+struct StringUtils {
+  template<class... A> static std::string Format(std::string_view text,A&&... a){return std::vformat(text,std::make_format_args(a...));}
+};
+struct CSysInfo {
+  static std::string GetOsPrettyNameWithVersion(){return "LibreELEC Hades 3.0";}
+  static std::string GetKernelVersionFull(){return "7.4.0";}
+};
+struct CHadesPanelActions {
+  static std::string SaveReport(const std::string& what,const std::string& text){
+    assert(what=="display");
+    state.saved=text;
+    return state.reportWritten?"/logs/report.txt":"";
+  }
+};
+struct CGUIDialogTextViewer {static void ShowForFile(const std::string& path,bool){assert(path=="/logs/report.txt");++state.shown;}};
+using namespace KODI::UTILS;
+#include "dolby_reader.inc"
+std::unique_ptr<CDisplayInfo> CDisplayInfo::Create(const std::vector<uint8_t>& edid,bool) {
+  auto info=std::unique_ptr<CDisplayInfo>(new CDisplayInfo(edid));
+  info->m_make="TST";info->m_model="Test TV";
+  return info;
+}
+void CDisplayInfo::DiInfoDeleter::operator()(di_info*) {}
+CDisplayInfo::~CDisplayInfo()=default;
+// a display with a Dolby Vision block of a version, and QS; its serial number is in its base block, twice
+std::shared_ptr<const UTILS::CDisplayInfo> Display(unsigned version,bool qs=true,uint8_t product=0x5b) {
+  std::vector<uint8_t> edid(256),data;
+  std::fill_n(edid.begin()+1,6,255);
+  const std::string serial="SERIAL-4711";
+  edid[12]=0x15;edid[13]=0xcd;edid[14]=product;edid[15]=0x07;
+  edid[57]=0xff;std::copy(serial.begin(),serial.end(),edid.begin()+59);
+  edid[126]=1;
+  if(qs)data={0xe2,0,0x40};
+  if(version==2)data.insert(data.end(),{0xeb,1,0x46,0xd0,0,0x40,0,3,0,0,0,0});
+  else data.insert(data.end(),{0xe9,1,0x46,0xd0,0,uint8_t(version<<5|1),0,0,0,0});
+  edid[128]=2;edid[129]=3;edid[130]=4+data.size();
+  std::copy(data.begin(),data.end(),edid.begin()+132);
+  for(int at:{0,128})edid[at+127]=-std::accumulate(edid.begin()+at,edid.begin()+at+127,0);
+  return UTILS::CDisplayInfo::Create(edid,false);
+}
 bool CSettings::GetBool(const char* id)const{++state.settingReads;return state.on[id];}
 struct CLog { template<class... A> static void Log(A...){} };
 struct CDetectedProperty {static void DisplayLooked(){}};
@@ -158,6 +207,12 @@ struct CGUIDialogYesNo {
   static bool ShowAndGetInput(CVariant,CVariant,bool&,CVariant,CVariant,int);
 } yesBox;
 bool CGUIDialogYesNo::ShowAndGetInput(CVariant h,CVariant t,bool& cancel,CVariant,CVariant,int ms) {
+  if(t.s=="66616"){
+    assert(ms==0 && !state.playing);
+    ++state.offered;
+    cancel=state.reportEscape;
+    return state.report;
+  }
   yesBox.head=h.s;yesBox.text=t.s;
   ++yesBox.count;
   if(ms==0){
@@ -193,7 +248,7 @@ struct CServiceBroker {
   CSettings* GetSettings(){static CSettings s;return &s;}
   static CServiceBroker& GetResourcesComponent(){return *GetGUI();}
   CServiceBroker& GetLocalizeStrings(){return *this;}
-  std::string Get(uint32_t id)const{return std::to_string(id);}
+  std::string Get(uint32_t id)const{return id==66136?"Saved in {0:s}":std::to_string(id);}
   void PostMsg(int what,int,int,void* arg) {
     if(what==TMSG_CALLBACK){
       assert(!state.callback);
@@ -218,7 +273,11 @@ struct CWinSystemGbm : CWinSystemBase {
   std::atomic<bool> m_dvTrialNative{};
   mutable std::atomic<int> m_dvRaster1080On{-1};
   mutable std::atomic<int> m_hdr10PlusDpOn{-1};
-  std::atomic<bool> m_hdr10PlusDpChoice{};
+  mutable std::atomic<int> m_dvDisplayOn{-1};
+  std::atomic<bool> m_hdr10PlusDpChoice{},m_dvTryDisplayChoice{};
+  mutable std::mutex m_infoLock;
+  mutable std::shared_ptr<const UTILS::CDisplayInfo> m_dvInfo=Display(2),m_dvTried,m_dvTriedOf;
+  DVBRIDGE::RasterSize m_dvRaster;
   bool m_dvTrialAnswered{};
   std::optional<uint64_t> m_dvConverterVerdict{1};
   DV_CONVERTER::Identity m_dvConverterId=COutputHandover::ConverterIdentity(m_DRM->port);
@@ -234,10 +293,11 @@ struct CWinSystemGbm : CWinSystemBase {
   void UpdateDVConverterTested(){}
   bool DisplayDisconnected() const{return !state.connected;}
   unsigned DVMenusHotplugs()const{return state.events;}
-  CWinSystemGbm* DVDisplayInfo(){return this;}
+  std::shared_ptr<const UTILS::CDisplayInfo> DVDisplayInfo()const;
+  bool SupportsDVTryDisplayChoice()const;
+  void OfferDVDisplayReport(const std::string&);
   const CWinSystemGbm* DisplayInfo()const{return this;}
   bool SupportsHDR10Plus()const{return state.plusDisplay;}
-  bool SupportsStandardDolbyVision()const{return true;}
   bool OffersDVRaster1080(const CDRMConnector&)const{return state.offers;}
   bool DVTurnedOff()const{return state.off;}
   DV_DISPLAY::Signal NativeDVSignal()const{return state.signal;}
@@ -282,13 +342,15 @@ void DuringTrial(){
   using DV_TRIAL::Way;
   auto& win=*state.win;
   const Way way=win.m_dvTrial;
-  const bool raster=way==Way::RASTER_1080,plus=way==Way::HDR10PLUS_DP;
-  assert(raster || plus || way==Way::CONVERTER);
+  const bool raster=way==Way::RASTER_1080,plus=way==Way::HDR10PLUS_DP,display=way==Way::DISPLAY;
+  assert(raster || plus || display || way==Way::CONVERTER);
   assert(state.trial==(way==Way::CONVERTER));
   assert((!raster || !state.on[RASTER]) && (!plus || !state.on[PLUS])); // a power cut finds the setting off,
-  assert((!raster && !plus) || !win.DVTrialKept(way)); // and no answer
+  assert(!display || !state.on[TRY]);
+  assert((!raster && !plus && !display) || !win.DVTrialKept(way)); // and no answer
   assert(win.DVRasters()==(raster?DVBRIDGE::Rasters::ONLY_1080:DVBRIDGE::Rasters::ONLY_2160));
   assert(win.HDR10PlusSends(win.m_DRM->port)==plus);
+  assert(win.DVDisplayInfo()->DolbyVisionTried()==display);
 }
 // the callback of the setting (CDisplaySettings::OnSettingChanged())
 void CSettings::SetBool(const char* id,bool on){
@@ -507,4 +569,114 @@ int main() {
     assert(!state.starts);
   }
   puts("ok: HDR10+ by itself on every other connector; off, one read of the setting for a video and none of the file");
+
+  // "Try Dolby Vision on this display", whose block is of version 4. expected: on, kept, and taken as Standard
+  auto tried=[&](bool expected,auto setup){
+    state={};
+    state.noChip=true;state.answer=1000ms;
+    const std::string before="display "+B+"\n1080p "+A+"\n";
+    state.answers=before;
+    CWinSystemGbm win;
+    state.win=&win;
+    win.m_dvInfo=Display(4);win.m_dvTryDisplayChoice=true;
+    state.onFrame=[&]{win.frame(win.DVDisplayInfo()->SupportsStandardDolbyVision(),false,false,true,false);};
+    setup(win);
+    TurnOn(TRY);
+    assert(win.m_dvTrial==DV_TRIAL::Way::NONE && !state.queued);
+    assert(state.on[TRY]==expected);
+    assert(state.answers==(expected?before+"display "+A+"\n":before));
+    assert(state.offered==int(expected));
+    // what the next video finds: this display, the one that said Yes before, one that nobody asked, a known one
+    for(const auto& [key,yes]:{std::pair{A,expected},{B,expected},{std::string("0000000000000000"),false}}){
+      const auto raw=win.m_dvInfo=Display(4,true,key[0]);
+      win.SetDVConverterDisplay("");win.SetDVConverterDisplay(key);
+      const auto info=win.DVDisplayInfo();
+      assert(info->DolbyVisionTried()==yes && info->SupportsStandardDolbyVision()==yes);
+      assert(yes || info==raw);
+      assert(!raw->DolbyVisionTried() && !raw->SupportsStandardDolbyVision() && info->Edid()==raw->Edid());
+    }
+    win.SetDVConverterDisplay(A);
+    win.m_dvInfo=Display(2);
+    assert(win.DVDisplayInfo()==win.m_dvInfo);
+    win.m_dvInfo=nullptr;
+    assert(!win.DVDisplayInfo());
+  };
+  tried(true,[](auto&){}); assert(state.starts==1 && state.questions==1 && state.stops==1 && state.notices==1);
+  tried(false,[](auto&){state.yes=false;state.no=true;}); assert(state.stops==1 && state.notices==1);
+  tried(false,[](auto&){state.yes=false;state.timeout=true;state.answer=15000ms;}); assert(state.stops==1);
+  tried(false,[](auto&){state.escape=true;}); assert(state.stops==1);
+  tried(false,[](auto&){state.written=false;}); assert(state.questions==1);
+  puts("ok: Dolby Vision on a display of an unknown block is on after a Yes that was kept, and off after a No, no answer or Esc");
+  tried(false,[](auto&){state.onQuestion=[]{state.connected=false;};}); assert(state.stops==1);
+  tried(false,[](auto&){state.onQuestion=[]{state.events+=2;};}); assert(state.stops==1);
+  tried(false,[](auto&){state.onQuestion=[]{state.display="fedcba9876543210";};}); assert(state.stops==1);
+  tried(false,[](auto&){state.onFrame=[]{};}); assert(state.now==20s && state.stops==1 && state.unavailable==1);
+  tried(false,[](auto& w){state.onFrame=[&w]{if(state.now==0s)w.NoteDVTrial(false,"rate");};}); assert(state.unavailable==1);
+  tried(false,[](auto&){state.onQuestion=[]{state.stopping=true;};}); assert(state.notices==0);
+  puts("ok: ... and after the cable goes, another display, no frame in 20 s, or the end of Kodi");
+  tried(false,[](auto& w){w.m_dvInfo=Display(2);}); assert(!state.starts && state.unavailable==1);
+  tried(false,[](auto& w){w.m_dvInfo=Display(4,false);}); assert(!state.starts && state.unavailable==1);
+  tried(false,[](auto& w){w.m_dvTryDisplayChoice=false;}); assert(!state.starts && state.unavailable==1);
+  tried(false,[](auto&){state.off=true;}); assert(!state.starts && state.unavailable==1);
+  tried(false,[](auto&){state.playing=true;}); assert(!state.starts && !state.stops && state.unavailable==1);
+  tried(false,[](auto& w){w.m_dvConverterDisplay=state.display="";}); assert(!state.starts);
+  puts("ok: ... and to a known display, one without the RGB range, or an output that cannot, nothing plays");
+  {
+    state={};
+    state.answers="display "+A+"\n";
+    CWinSystemGbm win;
+    state.win=&win;
+    auto videos=[&](int n){
+      auto first=win.DVDisplayInfo();
+      for(int video=0;video<n;++video){
+        win.m_dvDisplayOn=-1;
+        for(int call=0;call<1000;++call)assert(win.DVDisplayInfo()==first);
+      }
+      return first;
+    };
+    // a display whose block is known, or without one: nothing is read, whatever the setting says
+    for(const bool on:{false,true}){
+      state.on[TRY]=on;
+      for(const unsigned version:{0u,1u,2u}){
+        win.m_dvInfo=Display(version);win.m_dvDisplayOn=-1;
+        assert(videos(3)==win.m_dvInfo);
+      }
+    }
+    assert(state.settingReads==0 && state.fileReads==0);
+    // off, a display of an unknown block: the setting is read once for a video, the file never
+    state.on[TRY]=false;
+    win.m_dvInfo=Display(4);win.m_dvDisplayOn=0;
+    assert(videos(3)==win.m_dvInfo);
+    assert(state.settingReads==3 && state.fileReads==0);
+    // on: the file once for a video, and one copy of the display for all
+    state.on[TRY]=true;win.m_dvDisplayOn=-1;
+    assert(videos(3)->DolbyVisionTried());
+    assert(state.settingReads==7 && state.fileReads==4);
+    // turned off while a video plays: that one goes on as it is, and the next is as before
+    state.playing=true;
+    CSettings().SetBool(TRY,false);
+    assert(state.answers.empty() && win.DVDisplayInfo()->DolbyVisionTried());
+    win.m_dvDisplayOn=-1;
+    assert(win.DVDisplayInfo()==win.m_dvInfo);
+    // with none, at once
+    state.playing=false;state.on[TRY]=true;state.answers="display "+A+"\n";win.m_dvDisplayOn=-1;
+    assert(win.DVDisplayInfo()->DolbyVisionTried());
+    CSettings().SetBool(TRY,false);
+    assert(win.DVDisplayInfo()==win.m_dvInfo && !state.callback);
+  }
+  puts("ok: a known display is asked nothing; off, one read of the setting for a video and none of the file");
+  tried(true,[](auto&){state.reportEscape=state.report=true;}); assert(state.saved.empty() && !state.shown && state.notices==1);
+  tried(true,[](auto&){state.report=true;state.reportWritten=false;}); assert(!state.shown && state.notices==2);
+  tried(true,[](auto&){}); assert(state.saved.empty() && !state.shown && state.notices==1);
+  tried(true,[](auto& w){state.report=true;w.m_dvRaster={1920,1080};}); assert(state.shown==1 && state.notices==2);
+  // (all that it says: neither of the two serial numbers of the EDID, nor anything of the person)
+  assert(state.saved==
+    "A display with a Dolby Vision block of an unknown version shows Dolby Vision\n\n"
+    "System: LibreELEC Hades 3.0\nGraphics driver: i915, kernel 7.4.0\nDisplay: TST Test TV\n"
+    "Sent: Dolby Vision Standard at 1920x1080\n"
+    "Seen: the test pattern, with its colours right (the person said Yes)\n"
+    "EDID: 256 bytes, 2 blocks; the base block counts 1 extension; blocks: 0 base; 1 CTA rev 3; the Dolby OUI 46 d0 00 "
+    "at byte 137 (block 1, at 9); Dolby VSVDB in block 1 at 7: e9 01 46 d0 00 81 00 00 00 00 (version 4 of 10 bytes, "
+    "not known)\n");
+  puts("ok: the report is offered after a Yes alone, saved and shown only when asked, and says what it says here");
 }

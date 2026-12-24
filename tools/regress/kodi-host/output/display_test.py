@@ -15,8 +15,8 @@ import xml.etree.ElementTree as ET
 HERE = Path(__file__).resolve().parent
 
 # Each named test must actually reach every group of checks.
-GROUPS = {"sdr_menu": 6, "converter_trial": 4, "converter_flow": 15,
-          "processing": 5, "processing_cache": 1, "display_dolby": 4}
+GROUPS = {"sdr_menu": 6, "converter_trial": 4, "converter_flow": 20,
+          "processing": 5, "processing_cache": 1, "display_dolby": 5}
 # Verify why a change fails. A compiler or sanitizer failure is never a successful control.
 MUTATIONS = [
     ("SDR white", "processing_cache", "cache_write.inc",
@@ -86,7 +86,8 @@ MUTATIONS = [
     ("Yes that starts a trial", "converter_flow", "converter_methods.inc",
      "|| m_dvTrialAnswered)", ")", "!state.callback"),
     ("HDR10+ of the display before", "converter_flow", "converter_methods.inc",
-     "  m_dvRaster1080On = -1;\n  m_hdr10PlusDpOn = -1;\n}", "  m_dvRaster1080On = -1;\n}", "win.HDR10PlusSends(port)"),
+     "  m_dvRaster1080On = -1;\n  m_hdr10PlusDpOn = -1;\n  m_dvDisplayOn = -1;\n}",
+     "  m_dvRaster1080On = -1;\n  m_dvDisplayOn = -1;\n}", "win.HDR10PlusSends(port)"),
     ("HDR10+ over DisplayPort by itself", "converter_flow", "converter_methods.inc",
      "!HDR10PlusOnRequest(connector) || ", "true || ", "win.HDR10PlusSends(win.m_DRM->port)==plus"),
     ("HDR10+ on request everywhere", "converter_flow", "converter_methods.inc",
@@ -104,6 +105,45 @@ MUTATIONS = [
      "      m_hdr10PlusDpOn = 0;\n", "      m_hdr10PlusDpOn = 1;\n", "!win.HDR10PlusSends(port) && state.answers.empty()"),
     ("HDR10+ tried with any display", "converter_flow", "converter_methods.inc",
      "way == DV_TRIAL::Way::HDR10PLUS_DP && !SupportsHdr10PlusDpChoice()", "false", "state.on[PLUS]==expected"),
+    ("unknown display of the display before", "converter_flow", "converter_methods.inc",
+     "  m_hdr10PlusDpOn = -1;\n  m_dvDisplayOn = -1;\n}", "  m_hdr10PlusDpOn = -1;\n}",
+     "info->DolbyVisionTried()==yes"),
+    ("unknown display by itself", "converter_flow", "converter_methods.inc",
+     "|| !TriedSettingOn(DV_TRIAL::Way::DISPLAY))", ")", "info->DolbyVisionTried()==yes"),
+    ("setting read for every display", "converter_flow", "converter_methods.inc",
+     "if (!info || !info->DolbyVisionUnknownVersion() || !TriedSettingOn(DV_TRIAL::Way::DISPLAY))",
+     "if (!info || !TriedSettingOn(DV_TRIAL::Way::DISPLAY) || !info->DolbyVisionUnknownVersion())",
+     "state.settingReads==0 && state.fileReads==0"),
+    ("a copy for each question", "converter_flow", "converter_methods.inc",
+     "    m_dvTriedOf = info;\n", "", "win.DVDisplayInfo()==first"),
+    ("the copy of another display", "converter_flow", "converter_methods.inc",
+     "if (m_dvTriedOf != info)", "if (!m_dvTried)", "info->Edid()==raw->Edid()"),
+    ("unknown display tried with any display", "converter_flow", "converter_methods.inc",
+     "(DVTurnedOff() || !SupportsDVTryDisplayChoice())", "DVTurnedOff()", "win.DVDisplayInfo()->DolbyVisionTried()==display"),
+    ("unknown display without the RGB range", "converter_flow", "converter_methods.inc",
+     " &&\n         m_dvInfo->SupportsRGBQuantizationSelection();", ";", "state.on[TRY]==expected"),
+    ("unknown display kept while nothing plays", "converter_flow", "converter_methods.inc",
+     "way == DV_TRIAL::Way::DISPLAY && !(player && player->IsPlaying())", "way == DV_TRIAL::Way::DISPLAY && !player",
+     "win.DVDisplayInfo()==win.m_dvInfo && !state.callback"),
+    ("unknown display let go under a video", "converter_flow", "converter_methods.inc",
+     "way == DV_TRIAL::Way::DISPLAY && !(player && player->IsPlaying())", "way == DV_TRIAL::Way::DISPLAY && (player || true)",
+     "win.DVDisplayInfo()->DolbyVisionTried()"),
+    ("report of any trial", "converter_flow", "converter_methods.inc",
+     "if (kept && way == DV_TRIAL::Way::DISPLAY)", "if (way == DV_TRIAL::Way::DISPLAY)", "state.offered==int(expected)"),
+    ("report after Esc", "converter_flow", "converter_methods.inc",
+     "0) ||\n      closed)", "0))", "state.saved.empty() && !state.shown && state.notices==1"),
+    ("report with the whole EDID", "converter_flow", "converter_methods.inc",
+     "info->EdidShape()", "std::string(info->Edid().begin(), info->Edid().end())", "not known"),
+    ("block taken for a known one", "display_dolby", "DVDisplaySignal.h",
+     """  if (info->GetDolbyVideoBlock().ModeUnknown())
+    return "unread";
+  if (info->SupportsStandardDolbyVision())
+    return "standard";
+""", """  if (info->SupportsStandardDolbyVision())
+    return "standard";
+  if (info->GetDolbyVideoBlock().ModeUnknown())
+    return "unread";
+""", "DV::DisplayState(before.get())"),
     ("trial left allowed", "converter_flow", "converter_methods.inc",
      "  m_dvTrial = DV_TRIAL::Way::NONE;\n", "", "win.m_dvTrial==DV_TRIAL::Way::NONE"),
     ("link after the answer", "converter_flow", "converter_methods.inc",

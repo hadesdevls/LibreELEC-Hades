@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <format>
 #include <map>
 #include <numeric>
 #include <utility>
@@ -18,6 +19,15 @@ using namespace KODI::UTILS;
 namespace DV = KODI::WINDOWING::GBM::DV_DISPLAY;
 using Bytes = std::vector<uint8_t>;
 using Keys = std::map<std::string, std::string>;
+
+struct StringUtils
+{
+  template<class... A>
+  static std::string Format(std::string_view text, A&&... a)
+  {
+    return std::vformat(text, std::make_format_args(a...));
+  }
+};
 
 #include "dolby_reader.inc"
 
@@ -143,4 +153,27 @@ int main()
   check(Edid({}), "none", "", "none", "nodv", S::STANDARD);
   check({}, "", "", "", "display", S::STANDARD);
   std::puts("ok: malformed, conflicting, incomplete and absent declarations");
+  // The display whose user tries it, or saw it: the Standard mode up to 2160p30, and both pages go on
+  // saying that its block is not known. A block that is known stays as it is.
+  for (unsigned int version = 0; version <= 7; ++version)
+    for (const auto& block : {Dolby(version, 9), Dolby(version, 11, 1), Dolby(version, 11, 2), Dolby(version, 14)})
+    {
+      const auto edid = Edid(Both(qs, block));
+      const auto before = CDisplayInfo::Create(edid);
+      const auto after = CDisplayInfo::Create(edid);
+      after->TakeDolbyVisionAsTried();
+      const bool unknown = version > 2;
+      assert(before->DolbyVisionUnknownVersion() == unknown && after->DolbyVisionTried() == unknown);
+      assert((DV::Capabilities(before.get(), true) == DV::Capabilities(after.get(), true)) == !unknown);
+      assert(Declared(before.get()) == Declared(after.get()));
+      assert(std::string(DV::DisplayState(before.get())) == DV::DisplayState(after.get()));
+      if (!unknown)
+        continue;
+      const auto never = [] { return true; };
+      const S signal = DV::SignalOf(after.get(), never, never);
+      assert(signal == S::STANDARD && *DV::Reason(before.get(), signal) && !*DV::Reason(after.get(), signal));
+      assert(!DV::Takes2160p60(*after, signal) && DV::DmVersion(*after, signal) == 0);
+      assert(Player(after.get(), "").at("hades.dv.display").empty() && Player(after.get(), "").at("hades.dv.reason").empty());
+    }
+  std::puts("ok: a display of an unknown block that its user tries takes the Standard mode, and no other one changes");
 }

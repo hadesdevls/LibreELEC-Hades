@@ -49,7 +49,10 @@ trial+=''.join(block(m,head,'\n}') for head in (
     'bool CWinSystemGbm::TriedSettingOn(DV_TRIAL::Way way) const',
     'void CWinSystemGbm::TriedSettingChanged(const std::string& setting, bool on)',
     'void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)','bool CWinSystemGbm::HDR10PlusOnRequest(',
-    'bool CWinSystemGbm::HDR10PlusSends(','bool CWinSystemGbm::SupportsHdr10PlusDpChoice() const'))
+    'bool CWinSystemGbm::HDR10PlusSends(','bool CWinSystemGbm::SupportsHdr10PlusDpChoice() const',
+    'bool CWinSystemGbm::SupportsDVTryDisplayChoice() const','CWinSystemGbm::DVDisplayInfo() const',
+    'void CWinSystemGbm::OfferDVDisplayReport('))
+trial=trial.replace('\nCWinSystemGbm::DVDisplayInfo() const','\nstd::shared_ptr<const KODI::UTILS::CDisplayInfo> CWinSystemGbm::DVDisplayInfo() const')
 trial=trial.replace('#ifdef HAVE_DVBRIDGE\n','').replace('#endif\n','').replace('const std::vector<uint8_t>& edid','const std::string& edid')
 trial=trial.replace('std::chrono::steady_clock::now()', 'Clock::now()').replace('std::this_thread::sleep_for(', 'Wait(')
 (d/'converter_methods.inc').write_text(trial)
@@ -69,10 +72,11 @@ c=(b/'dvbridge_render.c').read_text()
 # the decision to send a signal separate from what a skin can say about it.
 di=(q/'xbmc/utils/DisplayInfo.cpp').read_text()
 reader=''.join(block(di,head,'\n}') for head in (
-    'DolbyVideoBlock ScanDolbyVideo(', 'int HfEeodbCount(',
-    'unsigned int KODI::UTILS::EdidBaseBlockCopy(', 'unsigned int KODI::UTILS::EdidMissingBlocks('))
+    'DolbyVideoBlock ScanDolbyVideo(', 'int HfEeodbCount(', 'std::string DolbyBlockKind(', 'std::string Hex(',
+    'unsigned int KODI::UTILS::EdidBaseBlockCopy(', 'unsigned int KODI::UTILS::EdidMissingBlocks(',
+    'std::string KODI::UTILS::EdidShapeOf('))
 reader+='CDisplayInfo::CDisplayInfo(const std::vector<uint8_t>& edid)\n{\n'
-reader+=block(di,'  m_dolbyVideo = ScanDolbyVideo(edid);','  m_edidMissingBlocks = KODI::UTILS::EdidMissingBlocks(edid);')+'}\n'
+reader+=block(di,'  m_dolbyVideo = ScanDolbyVideo(edid);','  m_edid = edid;')+'}\n'
 (d/'dolby_reader.inc').write_text(reader)
 (d/'DVDisplaySignal.h').write_text((g/'DVDisplaySignal.h').read_text())
 (d/'dolby_declared.inc').write_text(block(f,'  const KODI::UTILS::DolbyVideoBlock& dv = display->GetDolbyVideoBlock();',

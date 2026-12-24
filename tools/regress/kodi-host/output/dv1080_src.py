@@ -38,6 +38,7 @@ ds = read('xbmc/settings/DisplaySettings.cpp')
 reset = re.search(r'HADES_RESET\[\] = \{\n(.*?)^\};', ds, re.M | re.S)
 need(reset is not None and f'    "{ID}",\n' in reset.group(1), 'reset with the settings of Hades')
 need(re.search(r'if \(settingId == CSettings::SETTING_VIDEOSCREEN_HADESDV1080 \|\|\n'
+               r'(?:           settingId == CSettings::\w+ \|\|\n)*'
                r'           settingId == CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP\)\n  \{\n'
                r'    if \(CWinSystemBase\* winSystem = CServiceBroker::GetWinSystem\(\)\)\n'
                r'      winSystem->TriedSettingChanged\(\n', body(ds, 'void CDisplaySettings::OnSettingChanged(')) is not None,
