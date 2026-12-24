@@ -9044,7 +9044,7 @@ MUTANTS += [
       [('  key.inputs.Add(m_fullRange).Add(m_toneMap)', '  key.inputs.Add(m_toneMap)')], {'repeat_src': 2}),
     # the 3D LUT of the display not in the key
     m('repeat-lut-not-in-the-key', REPEAT_R,
-      [('  key.inputs.Add(m_lut3dOf).Add(m_lut3dSig).Add(m_lut3dShaders).Add(m_lut3d.Valid());\n', '')],
+      [('  key.inputs.Add(m_lut3dOf).Add(m_lut3dSig).Add(m_lut3dShaders).Add(m_lut3d.Valid()).Add(m_lut3d.From());\n', '')],
       {'repeat_src': 2}),
     # kept through a flush
     m('repeat-flush-keeps', REPEAT_R,
