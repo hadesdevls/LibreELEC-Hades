@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:43:34 +0000
+Subject: [PATCH] [Hades][SystemInfo] Show the temperature of SATA drives and
+ DDR5
+
+System information > Hardware shows what the loaded drivers give. The
+drivers of the SATA drives (drivetemp) and of the DDR5 memory modules
+(spd5118) are loaded by nothing, so a PC with these showed neither.
+
+The first reading of the page that finds one of these devices now asks
+for its driver, once. A PC without them, and a person who never opens
+the page, load nothing. The driver is loaded by the job that reads the
+sensors, which waits for it, so its devices are in that same reading and
+the thread that draws the page never waits.
+
+Only the disks of a SATA port count: libata gives them the vendor "ATA",
+and a USB drive has the name of its maker.
+---
+ xbmc/platform/linux/HwmonSensors.h   | 52 ++++++++++++++++++++++++++--
+ xbmc/windows/GUIWindowSystemInfo.cpp | 26 +++++++++++++-
+ 2 files changed, 74 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/platform/linux/HwmonSensors.h b/xbmc/platform/linux/HwmonSensors.h
+index 6d36d7ff4fee81dc1410f338b14c01a6e1fcf2bb..4db3822dc3197d0b6f97d18d6cd36cfd695fc295 100644
+--- a/xbmc/platform/linux/HwmonSensors.h
++++ b/xbmc/platform/linux/HwmonSensors.h
+@@ -50,8 +50,10 @@ struct Reading
+ /*!
+  * \brief The fans and temperatures of the PC, read from the hwmon devices that the kernel has.
+  *
+- * It only reads: no driver is loaded for it, nothing is written and no fan is controlled. Many
+- * boards need a driver that nothing loads by itself, and then give nothing here.
++ * It only reads: nothing is written and no fan is controlled. The drivers of the SATA drives and of
++ * the DDR5 memory modules are loaded by nothing else, and are asked for by the first reading that
++ * finds one of these in the PC: whoever never looks has neither. Many boards need a driver too, one
++ * that has to search the PC for its chip: it is not asked for, and they give nothing here.
+  *
+  * A chip of a motherboard has inputs that go nowhere on most boards, and they still give a number.
+  * So only what names itself is taken: a drive, a memory module, the input that the driver calls the
+@@ -65,11 +67,18 @@ struct Reading
+ class CSensors
+ {
+ public:
+-  explicit CSensors(std::string sys = "/sys") : m_sys(std::move(sys)) {}
++  //! Loads a driver of the kernel by its name, and returns when it has looked for its devices
++  using Loader = std::function<void(const std::string& driver)>;
++
++  explicit CSensors(std::string sys = "/sys", Loader load = {})
++    : m_sys(std::move(sys)), m_load(std::move(load))
++  {
++  }
+ 
+   //! In the order of Kind, and within one in the order of the kernel. One thread at a time.
+   std::vector<Reading> Read()
+   {
++    LoadDrivers();
+     std::vector<Reading> readings;
+     for (const auto& device : Devices())
+     {
+@@ -100,6 +109,41 @@ private:
+   static constexpr double FAN_MIN = 60.0;
+   static constexpr double FAN_MAX = 20000.0;
+ 
++  //! Asks once for each driver that a device of this PC needs to say its temperature
++  void LoadDrivers()
++  {
++    struct Driver
++    {
++      const char* name;
++      const char* devices;
++      const char* attribute;
++      std::string_view value;
++    };
++    // the disks of a SATA port (those of a USB bridge name themselves), and the hub of a DDR5 module
++    // that the driver of the bus found by what the firmware says of the memory
++    static constexpr std::array<Driver, 2> DRIVERS = {{
++        {"drivetemp", "/class/scsi_disk", "/device/vendor", "ATA"},
++        {"spd5118", "/bus/i2c/devices", "/name", "spd5118"},
++    }};
++    if (!m_load)
++      return;
++    for (const auto& driver : DRIVERS)
++    {
++      if (m_asked.contains(driver.name))
++        continue;
++      std::error_code error;
++      std::filesystem::directory_iterator it(m_sys + driver.devices, error);
++      for (; !error && it != std::filesystem::directory_iterator(); it.increment(error))
++      {
++        if (Text(it->path().string() + driver.attribute) != driver.value)
++          continue;
++        m_asked.insert(driver.name);
++        m_load(driver.name);
++        break;
++      }
++    }
++  }
++
+   //! The hwmon devices, by their number
+   std::vector<std::string> Devices() const
+   {
+@@ -218,6 +262,8 @@ private:
+   }
+ 
+   std::string m_sys;
++  Loader m_load;
++  std::set<std::string> m_asked; //!< the drivers that were asked for
+   std::set<std::string> m_turned; //!< the fans that have turned
+ };
+ 
+diff --git a/xbmc/windows/GUIWindowSystemInfo.cpp b/xbmc/windows/GUIWindowSystemInfo.cpp
+index 368f365e7feb2a060686cb63e4baf6173c9635bc..966d05b9b9f78b6f1c1255de83a4c588554cd18a 100644
+--- a/xbmc/windows/GUIWindowSystemInfo.cpp
++++ b/xbmc/windows/GUIWindowSystemInfo.cpp
+@@ -34,6 +34,15 @@
+ #include <memory>
+ #include <utility>
+ 
++#if defined(TARGET_LINUX)
++#include <cerrno>
++#include <string>
++
++#include <spawn.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#endif
++
+ constexpr int CONTROL_TEXT_START = 2;
+ constexpr int CONTROL_TEXT_END = 13; // 12 lines
+ 
+@@ -64,6 +73,20 @@ bool RunAside(std::function<void()> task)
+   return jobs && jobs->AddJob(new CLambdaJob<std::function<void()>>(std::move(task)), nullptr,
+                               CJob::PRIORITY_LOW) != 0;
+ }
++
++//! Hades: where it cannot (a Kodi without the rights, a kernel without the driver), the page has
++//! what the other drivers give
++void LoadDriver(const std::string& driver)
++{
++  const char* const argv[] = {"modprobe", "-q", "--", driver.c_str(), nullptr};
++  pid_t pid{0};
++  int status{0};
++  if (posix_spawnp(&pid, argv[0], nullptr, nullptr, const_cast<char* const*>(argv), environ) != 0)
++    return;
++  while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
++  {
++  }
++}
+ } // namespace
+ #endif
+ 
+@@ -71,7 +94,8 @@ CGUIWindowSystemInfo::CGUIWindowSystemInfo(void) :
+     CGUIWindow(WINDOW_SYSTEM_INFORMATION, "SettingsSystemInfo.xml")
+ #if defined(TARGET_LINUX)
+     ,
+-    m_sensors([sensors = std::make_shared<KODI::PLATFORM::LINUX::HWMON::CSensors>()]
++    m_sensors([sensors = std::make_shared<KODI::PLATFORM::LINUX::HWMON::CSensors>(
++                   "/sys", LoadDriver)]
+               { return sensors->Read(); },
+               std::chrono::seconds(2),
+               RunAside)
