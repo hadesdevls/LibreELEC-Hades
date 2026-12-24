@@ -7,7 +7,7 @@
 #   fate      FATE, the test suite of FFmpeg, on what the patches change: ac3/eac3 (ffmpeg-9945, 9946), IMF (9934),
 #             Matroska (9932-01, 9940, 9950, 9953), FLV (9932-02), Ogg (9932-03 to 05), the coded bitstreams and LCEVC
 #             (9932-06 to 08), CDXL (9933-01), G2M (9933-02), Sun raster (9933-03, 06), PCX (9933-04), HuffYUV
-#             (9933-05). Every selected test needs a fresh, matching report. Missing samples fail the group.
+#             (9933-05), FLAC (9995). A missing sample or a stale or mismatched report fails the group.
 #             The two references of ffmpeg-9946 must give the new output (and the old _v2 ones a
 #             difference), and the reference of the IMF unit test of before ffmpeg-9934 must fail.
 #   hls       ffmpeg-9972 (the HLS demuxer loads one variant of a master playlist with load_all_variants=0, the one
@@ -54,7 +54,8 @@ cdxl:9933-01:^fate-cdxl
 g2meet:9933-02:^fate-g2m
 sunrast:9933-03+06:^fate-(lavf-sun|lavf-sunrast|sunraster)
 pcx:9933-04:^fate-(lavf-pcx|pcx)
-huffyuv:9933-05:(huffyuv|ffvhuff)"
+huffyuv:9933-05:(huffyuv|ffvhuff)
+flac:9995:^fate-((seek-)?acodec-flac(-exact-rice)?$|flac-(16-|24-))"
 
 stage_inputs() {
   if rg_inputs "$HERE/inputs-ffmpeg.tsv" "$IN" > "$RG_W/logs/inputs.log" 2>&1; then
