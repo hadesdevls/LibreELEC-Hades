@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Thu, 10 Dec 2026 01:54:16 +0000
+Subject: [PATCH] [addons] Fix unbounded traversal in
+ CAddonMgr::GetDepsRecursive
+
+Cyclic dependency metadata kept re-adding the same dependencies to
+the work queue, hanging the GUI thread when the add-on info dialog
+asked for dependencies. Each add-on is now expanded at most once and
+the queue is walked by index instead of erasing begin().
+
+Because each add-on is expanded once, duplicates reached through
+several paths must merge into the kept entry: the highest versionMin
+wins and the dependency stays required if any occurrence is
+required.
+
+Dependencies that name the root add-on itself are skipped rather than
+listed as its own dependency.
+
+(cherry picked from commit 0a7376c67f98ccc1c939854581255b0a14cba1a6)
+
+Hades: the same change; only the context of the tests differs.
+---
+ xbmc/addons/AddonManager.cpp              |  22 +++-
+ xbmc/addons/test/CMakeLists.txt           |   1 +
+ xbmc/addons/test/TestGetDepsRecursive.cpp | 129 ++++++++++++++++++++++
+ 3 files changed, 147 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/addons/test/TestGetDepsRecursive.cpp
+
+diff --git a/xbmc/addons/AddonManager.cpp b/xbmc/addons/AddonManager.cpp
+index aa659674675f48cc5dd7d96e73d9c3cc393eecf6..df46a8669031e020d24a1834e7f14f9883a8b103 100644
+--- a/xbmc/addons/AddonManager.cpp
++++ b/xbmc/addons/AddonManager.cpp
+@@ -1327,12 +1327,14 @@ std::vector<DependencyInfo> CAddonMgr::GetDepsRecursive(const std::string& id,
+   for (const auto& dep : root_addon->GetDependencies())
+     toProcess.push_back(dep);
+ 
+-  while (!toProcess.empty())
++  // Expand each addon at most once so cyclic dependency metadata cannot loop forever
++  std::set<std::string> expanded{root_addon->ID()};
++
++  for (size_t i = 0; i < toProcess.size(); ++i)
+   {
+-    auto current_dep = *toProcess.begin();
+-    toProcess.erase(toProcess.begin());
++    auto current_dep = toProcess[i];
+     if (StringUtils::StartsWith(current_dep.id, "xbmc.") ||
+-        StringUtils::StartsWith(current_dep.id, "kodi."))
++        StringUtils::StartsWith(current_dep.id, "kodi.") || current_dep.id == root_addon->ID())
+       continue;
+ 
+     const auto added_it = std::ranges::find_if(added, [&current_dep](const DependencyInfo& d)
+@@ -1340,9 +1342,18 @@ std::vector<DependencyInfo> CAddonMgr::GetDepsRecursive(const std::string& id,
+     if (added_it != added.end())
+     {
+       if (current_dep.version < added_it->version)
++      {
++        if (added_it->versionMin < current_dep.versionMin)
++          added_it->versionMin = current_dep.versionMin;
++        added_it->optional = added_it->optional && current_dep.optional;
+         continue;
++      }
++
++      if (current_dep.versionMin < added_it->versionMin)
++        current_dep.versionMin = added_it->versionMin;
+ 
+       bool aopt = added_it->optional;
++      current_dep.optional = current_dep.optional && aopt;
+       added.erase(added_it);
+       added.push_back(current_dep);
+       if (!current_dep.optional && aopt)
+@@ -1352,7 +1363,8 @@ std::vector<DependencyInfo> CAddonMgr::GetDepsRecursive(const std::string& id,
+       added.push_back(current_dep);
+ 
+     AddonPtr current_addon;
+-    if (FindInstallableById(current_dep.id, current_addon))
++    if (FindInstallableById(current_dep.id, current_addon) &&
++        expanded.insert(current_addon->ID()).second)
+     {
+       for (const auto& item : current_addon->GetDependencies())
+         toProcess.push_back(item);
+diff --git a/xbmc/addons/test/CMakeLists.txt b/xbmc/addons/test/CMakeLists.txt
+index 06d0d621b3fc5b48b389c9060e919662b5418c95..ed650cb431d4059cdeefe4df9b10706910fd6a46 100644
+--- a/xbmc/addons/test/CMakeLists.txt
++++ b/xbmc/addons/test/CMakeLists.txt
+@@ -2,6 +2,7 @@ set(SOURCES TestAddonBuilder.cpp
+             TestAddonDatabase.cpp
+             TestAddonInfoBuilder.cpp
+             TestAddonVersion.cpp
++            TestGetDepsRecursive.cpp
+             TestVFSEntry.cpp)
+ 
+ core_add_test_library(addons_test)
+diff --git a/xbmc/addons/test/TestGetDepsRecursive.cpp b/xbmc/addons/test/TestGetDepsRecursive.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..acee7793cefe95596c35029716059ee0ca2a2693
+--- /dev/null
++++ b/xbmc/addons/test/TestGetDepsRecursive.cpp
+@@ -0,0 +1,129 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "ServiceBroker.h"
++#include "addons/AddonDatabase.h"
++#include "addons/AddonManager.h"
++#include "addons/addoninfo/AddonInfo.h"
++#include "addons/addoninfo/AddonInfoBuilder.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <memory>
++#include <set>
++#include <thread>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace ADDON;
++
++namespace
++{
++constexpr const char* REPO_ID = "test.deps.repo";
++
++AddonInfoPtr MakeAddon(const std::string& id, std::vector<DependencyInfo> deps = {})
++{
++  CAddonInfoBuilderFromDB builder;
++  builder.SetId(id);
++  builder.SetVersion(CAddonVersion("1.0.0"));
++  builder.SetDependencies(std::move(deps));
++  return builder.get();
++}
++
++DependencyInfo Dep(const std::string& id,
++                   const char* versionMin,
++                   const char* version,
++                   bool optional = false)
++{
++  return DependencyInfo{id, CAddonVersion(versionMin), CAddonVersion(version), optional};
++}
++} // namespace
++
++class TestGetDepsRecursive : public ::testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    ASSERT_TRUE(m_database.Open());
++
++    std::set<std::string, std::less<>> installed{REPO_ID};
++    m_database.SyncInstalled(installed, installed, {});
++    m_database.SetRepoUpdateData(REPO_ID, {});
++  }
++
++  void TearDown() override { m_database.Close(); }
++
++  void PublishRepoContent(std::vector<AddonInfoPtr> addons)
++  {
++    ASSERT_TRUE(m_database.UpdateRepositoryContent(REPO_ID, CAddonVersion("1.0.0"), "test",
++                                                   std::move(addons)));
++  }
++
++  CAddonDatabase m_database;
++};
++
++TEST_F(TestGetDepsRecursive, CycleTerminates)
++{
++  PublishRepoContent({MakeAddon("cycle.a", {Dep("cycle.b", "", "1.0.0")}),
++                      MakeAddon("cycle.b", {Dep("cycle.a", "", "1.0.0")})});
++
++  // On unfixed code this loops forever; run it on a thread so the test can fail
++  // instead of hanging the suite. The result outlives the test on the timeout
++  // path, where the detached worker may still be running.
++  struct Result
++  {
++    std::atomic<bool> done{false};
++    std::vector<DependencyInfo> deps;
++  };
++  const auto result = std::make_shared<Result>();
++  std::thread worker(
++      [result]()
++      {
++        result->deps = CServiceBroker::GetAddonMgr().GetDepsRecursive(
++            "cycle.a", OnlyEnabledRootAddon::CHOICE_NO);
++        result->done = true;
++      });
++  worker.detach();
++
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
++  while (!result->done && std::chrono::steady_clock::now() < deadline)
++    std::this_thread::sleep_for(std::chrono::milliseconds(10));
++
++  ASSERT_TRUE(result->done);
++  EXPECT_NE(result->deps.end(), std::ranges::find_if(result->deps, [](const DependencyInfo& d)
++                                                     { return d.id == "cycle.b"; }));
++  EXPECT_EQ(result->deps.end(), std::ranges::find_if(result->deps, [](const DependencyInfo& d)
++                                                     { return d.id == "cycle.a"; }));
++}
++
++TEST_F(TestGetDepsRecursive, DiamondKeepsHighestVersionMinAndRequired)
++{
++  // y.dep's entries merge into x.dep's: lower.dep has the lower version there,
++  // higher.dep the higher one
++  PublishRepoContent(
++      {MakeAddon("diamond.root", {Dep("x.dep", "", "1.0.0"), Dep("y.dep", "", "1.0.0")}),
++       MakeAddon("x.dep", {Dep("lower.dep", "1.0.0", "2.0.0", /*optional=*/true),
++                           Dep("higher.dep", "1.5.0", "1.5.0")}),
++       MakeAddon("y.dep", {Dep("lower.dep", "1.5.0", "1.5.0"),
++                           Dep("higher.dep", "1.0.0", "2.0.0", /*optional=*/true)})});
++
++  const auto deps = CServiceBroker::GetAddonMgr().GetDepsRecursive("diamond.root",
++                                                                   OnlyEnabledRootAddon::CHOICE_NO);
++
++  for (const char* id : {"lower.dep", "higher.dep"})
++  {
++    const auto it =
++        std::ranges::find_if(deps, [id](const DependencyInfo& d) { return d.id == id; });
++    ASSERT_NE(deps.end(), it) << id;
++    EXPECT_EQ("2.0.0", it->version.asString()) << id;
++    EXPECT_EQ("1.5.0", it->versionMin.asString()) << id;
++    EXPECT_FALSE(it->optional) << id;
++  }
++}
