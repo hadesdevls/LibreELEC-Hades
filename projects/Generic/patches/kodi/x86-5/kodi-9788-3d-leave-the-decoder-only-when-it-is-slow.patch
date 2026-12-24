@@ -1,0 +1,486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:32 +0000
+Subject: [PATCH] [Hades][VideoPlayer] 3D: leave the decoder only when it is
+ slow
+
+A 3D video of two views that fell behind was always put down to the
+processor: the stream was opened again with the graphics card's decoder
+for the base view, and then in 2D. On a Radeon 780M, with 4K per eye at
+48 pictures a second, the player waited 0.12 ms a picture for the
+decoder and 28 ms went from one picture to the next: drawing and copying
+took them, and the other decoder made each picture take 37 ms.
+
+Measure where the time between two pictures goes: in the decoder, in
+copies, or waiting for the pictures before to be drawn. Only a decoder
+that holds the playback back is left; otherwise both views stay, and the
+log says what is slow. NVDEC is judged in the same way.
+
+When the picture falls so far behind that the sound runs out, the player
+flushes the decoder. That forgot the slow window found before, there was
+time for one window only between two of them, and a processor that was
+really short was never found: the sound jumped every ten seconds until
+the end. The count now stands through a flush made while behind; a seek
+of a video that keeps up starts it again, as before.
+---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  45 +++++---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |   4 +
+ .../DVDCodecs/Video/MultiviewPacker.cpp       |  75 +++++++++++--
+ .../DVDCodecs/Video/MultiviewPacker.h         |  23 +++-
+ xbmc/cores/VideoPlayer/MultiviewChoice.h      | 102 +++++++++++++++++-
+ 5 files changed, 220 insertions(+), 29 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 7bdb229da87470f3a17bc4ae7318dd88c82d14cb..9121b8599bd38bc8eb1b844eedcc11499fa0e6bc 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1045,11 +1045,17 @@ int CDVDVideoCodecFFmpeg::ReceiveMultiviewFrame(int result)
+     CMultiviewPacker::Result made = CMultiviewPacker::Result::NONE;
+     // Hades: a view that NVDEC decoded is on the card: it is copied to memory first, with all
+     // that the decoder said of it (DownloadView())
+-    if (result == 0 && m_pDecodedFrame->format == AV_PIX_FMT_CUDA && !DownloadView())
++    if (result == 0 && m_pDecodedFrame->format == AV_PIX_FMT_CUDA)
+     {
+-      av_frame_unref(m_pDecodedFrame);
+-      m_multiview->Fail("a view could not be copied from the graphics card");
+-      return AVERROR(EAGAIN);
++      const auto downloadStart = std::chrono::steady_clock::now();
++      const bool downloaded = DownloadView();
++      m_multiviewCopy += std::chrono::steady_clock::now() - downloadStart;
++      if (!downloaded)
++      {
++        av_frame_unref(m_pDecodedFrame);
++        m_multiview->Fail("a view could not be copied from the graphics card");
++        return AVERROR(EAGAIN);
++      }
+     }
+     // Hades: what the picture says of its base view, where the graphics card's decoder gives it
+     if (result == 0 && m_multiviewHybrid && !HybridSaw(m_pDecodedFrame))
+@@ -1071,14 +1077,23 @@ int CDVDVideoCodecFFmpeg::ReceiveMultiviewFrame(int result)
+       // of a seek), which this decoder never does (SetCodecControl())
+       // ... and, where the processor decodes them, by the work of the decoder since the picture
+       // before, which finds a processor that cannot keep up sooner (KODI::MULTIVIEW::Worked())
+-      const double busyMs =
+-          std::chrono::duration<double, std::milli>(std::exchange(m_multiviewBusy, {})).count();
++      // ... and only where the decoder is what holds the playback back, by where the time since
++      // the picture before went (KODI::MULTIVIEW::WhoHoldsBack()), NVDEC's too
++      const auto ms = [](std::chrono::steady_clock::duration time)
++      { return std::chrono::duration<double, std::milli>(time).count(); };
++      const auto now = std::chrono::steady_clock::now();
++      KODI::MULTIVIEW::PairTimes times;
++      times.decoderMs = ms(std::exchange(m_multiviewBusy, {}));
++      times.copyMs = ms(std::exchange(m_multiviewCopy, {}));
++      const auto before = std::exchange(m_multiviewLast, now);
++      if (before != std::chrono::steady_clock::time_point{})
++        times.elapsedMs = ms(now - before);
+       const double fps = m_hints.fpsrate > 0 && m_hints.fpsscale > 0
+                              ? static_cast<double>(m_hints.fpsrate) / m_hints.fpsscale
+                              : 0.0;
+       m_multiview->Paced(
+           (m_codecControlFlags & DVD_CODEC_CTRL_DROP_ANY) != 0,
+-          !(m_codecControlFlags & (DVD_CODEC_CTRL_NO_POSTPROC | DVD_CODEC_CTRL_DROP)), busyMs,
++          !(m_codecControlFlags & (DVD_CODEC_CTRL_NO_POSTPROC | DVD_CODEC_CTRL_DROP)), times,
+           m_multiviewNvdec ? 0.0 : fps);
+       return 0;
+     }
+@@ -1089,8 +1104,7 @@ int CDVDVideoCodecFFmpeg::ReceiveMultiviewFrame(int result)
+       return AVERROR(EAGAIN);
+     const auto receiveStart = std::chrono::steady_clock::now();
+     result = avcodec_receive_frame(m_pCodecContext, m_pDecodedFrame);
+-    if (!m_multiviewNvdec)
+-      m_multiviewBusy += std::chrono::steady_clock::now() - receiveStart;
++    m_multiviewBusy += std::chrono::steady_clock::now() - receiveStart;
+   }
+ }
+ 
+@@ -1719,8 +1733,8 @@ bool CDVDVideoCodecFFmpeg::SendPacket(AVPacket* avpkt, const CDrainRestart::Info
+     }
+   }
+ 
+-  // Hades: the time in the decoder of both views that the processor runs (CMultiviewPacker::Paced())
+-  const bool timed = m_multiview && !m_multiviewNvdec;
++  // Hades: the time in the decoder of both views (CMultiviewPacker::Paced())
++  const bool timed = m_multiview != nullptr;
+   const auto sendStart =
+       timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+   int ret = avcodec_send_packet(m_pCodecContext, avpkt);
+@@ -2541,7 +2555,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetBasePicture(VideoPicture* pVid
+ 
+   const auto receiveStart = std::chrono::steady_clock::now();
+   int ret = avcodec_receive_frame(m_pCodecContext, m_pDecodedFrame);
+-  if (m_multiview && !m_multiviewNvdec)
++  if (m_multiview)
+     m_multiviewBusy += std::chrono::steady_clock::now() - receiveStart;
+ 
+   // Hades: the two views of an access unit come as two pictures and go on as one. A stream
+@@ -2872,7 +2886,12 @@ void CDVDVideoCodecFFmpeg::Reset()
+   avcodec_flush_buffers(m_pCodecContext);
+   av_frame_unref(m_pFrame);
+   if (m_multiview)
+-    m_multiview->Reset();
++  {
++    // Hades: ... which the player also does when the picture fell so far behind that the sound ran
++    // out: what was found of the pace until then stands (KODI::MULTIVIEW::PaceAfterFlush())
++    m_multiview->Reset((m_codecControlFlags & DVD_CODEC_CTRL_DROP_ANY) != 0);
++    m_multiviewLast = {};
++  }
+ 
+   if (m_pHardware)
+     m_pHardware->Reset();
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 1ea60acc9b6766f42ebe56dca1d5c3e474deff58..d17b6d5e7449477256060a86de5c7aba1ce1d619 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -321,6 +321,10 @@ protected:
+   //! Hades: the time spent in the decoder of both views that the processor runs since the last
+   //! picture of two views (CMultiviewPacker::Paced())
+   std::chrono::steady_clock::duration m_multiviewBusy{};
++  //! Hades: ... the time that copying its views from the graphics card took since then
++  std::chrono::steady_clock::duration m_multiviewCopy{};
++  //! Hades: ... and when that picture went out; none after a seek
++  std::chrono::steady_clock::time_point m_multiviewLast{};
+   bool m_multiviewNvdecLost = false;
+   bool m_multiviewNvdecFailed = false;
+   AVFrame* m_viewDownload = nullptr;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+index 188210bf8cbbec1112d4530bb511f652e3ed8104..0ed04b042d9012520e74ab9ecea3e62e945e4367 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+@@ -16,6 +16,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <utility>
+ 
+ #if defined(__x86_64__) && defined(__SSE2__)
+ #include <emmintrin.h>
+@@ -506,6 +507,15 @@ bool CMultiviewPacker::Pack(const AVFrame* base, const AVFrame* other)
+   return true;
+ }
+ 
++bool CMultiviewPacker::PackTimed(const AVFrame* base, const AVFrame* other)
++{
++  const auto start = std::chrono::steady_clock::now();
++  const bool packed = Pack(base, other);
++  m_packMs +=
++      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++  return packed;
++}
++
+ void CMultiviewPacker::Keep(AVFrame* frame, const View& view)
+ {
+   av_frame_unref(m_waiting);
+@@ -564,14 +574,14 @@ CMultiviewPacker::Result CMultiviewPacker::Add(AVFrame* frame)
+     case Step::PAIR:
+     {
+       const bool packed =
+-          IsBase(*m_waitingView, baseId) ? Pack(m_waiting, frame) : Pack(frame, m_waiting);
++          IsBase(*m_waitingView, baseId) ? PackTimed(m_waiting, frame) : PackTimed(frame, m_waiting);
+       Forget();
+       av_frame_unref(frame);
+       return Out(frame, packed, true);
+     }
+     case Step::ALONE_THEN_KEEP:
+     {
+-      const bool packed = Pack(m_waiting, nullptr);
++      const bool packed = PackTimed(m_waiting, nullptr);
+       Keep(frame, view);
+       return Out(frame, packed, false);
+     }
+@@ -588,20 +598,21 @@ CMultiviewPacker::Result CMultiviewPacker::Flush(AVFrame* frame)
+     Forget();
+     return Result::NONE;
+   }
+-  const bool packed = Pack(m_waiting, nullptr);
++  const bool packed = PackTimed(m_waiting, nullptr);
+   Forget();
+   av_frame_unref(frame);
+   return Out(frame, packed, false);
+ }
+ 
+-void CMultiviewPacker::Reset()
++void CMultiviewPacker::Reset(bool behind)
+ {
+   Forget();
+   av_frame_unref(m_packed);
+   m_refused = 0;
+   m_withoutPicture = 0;
+   // (the pace is judged anew after a seek, from its grace on)
+-  m_pace = {};
++  m_pace = PaceAfterFlush(m_pace, behind);
++  m_packMs = 0.0;
+   m_work = {};
+   m_workSpan = {};
+   m_workWindows = 0;
+@@ -609,8 +620,15 @@ void CMultiviewPacker::Reset()
+ 
+ void CMultiviewPacker::Paced(bool late, bool judged, double busyMs, double fps)
+ {
++  Paced(late, judged, PairTimes{busyMs, 0.0, 0.0}, fps);
++}
++
++void CMultiviewPacker::Paced(bool late, bool judged, PairTimes times, double fps)
++{
++  times.copyMs += std::exchange(m_packMs, 0.0);
+   if (m_slow)
+     return;
++  const double busyMs = times.decoderMs;
+   const unsigned int inWindow = m_work.inWindow;
+   const bool slow = KODI::MULTIVIEW::Worked(m_work, busyMs, fps, judged);
+   const auto elapsed = m_workSpan.Advance(m_work, judged && fps > 0.0,
+@@ -644,18 +662,53 @@ void CMultiviewPacker::Paced(bool late, bool judged, double busyMs, double fps)
+       return;
+     }
+   }
+-  Paced(late, judged);
++  Judge(late, judged, times);
+ }
+ 
+ void CMultiviewPacker::Paced(bool late, bool judged)
+ {
+-  if (m_slow || !KODI::MULTIVIEW::Paced(m_pace, late, judged))
++  Judge(late, judged, {});
++}
++
++void CMultiviewPacker::Judge(bool late, bool judged, const PairTimes& times)
++{
++  if (m_slow)
++    return;
++  const unsigned int inWindow = m_pace.inWindow;
++  const bool slow = KODI::MULTIVIEW::Paced(m_pace, late, judged, times);
++  if (inWindow + 1 == PACE_WINDOW && m_pace.inWindow == 0 && !slow &&
++      (m_pace.heldBy == HeldBy::DRAW || m_pace.heldBy == HeldBy::COPY))
++  {
++    // said when it starts, when it is another stage, and every 30 windows
++    if (m_pace.heldBy != m_heldTold || ++m_heldWindows % 30 == 0)
++    {
++      m_heldTold = m_pace.heldBy;
++      m_heldWindows = 0;
++      CLog::Log(LOGWARNING,
++                "CMultiviewPacker: the playback falls behind ({} of {} pictures late), and not for "
++                "the decoder: of {:.1f} ms from one picture to the next, the player waited {:.1f} ms "
++                "for the decoder of both views, {:.1f} ms went in copies of the pictures and "
++                "{:.1f} ms in waiting for the pictures before to be uploaded and drawn: {}; both "
++                "views are kept, with the decoder they have",
++                m_pace.saidLate, PACE_WINDOW, m_pace.said.elapsedMs, m_pace.said.decoderMs,
++                m_pace.said.copyMs,
++                m_pace.said.elapsedMs - m_pace.said.decoderMs - m_pace.said.copyMs,
++                m_pace.heldBy == HeldBy::DRAW ? "the graphics card holds it back"
++                                              : "the memory holds it back");
++    }
++  }
++  if (!slow)
+     return;
+   m_slow = true;
+-  char text[192];
+-  std::snprintf(text, sizeof(text),
+-                "playback fell behind on at least %u of %u pictures in each of %u consecutive windows",
+-                PACE_LATE_IN_WINDOW, PACE_WINDOW, PACE_SLOW_WINDOWS);
++  char text[320];
++  const int length = std::snprintf(
++      text, sizeof(text),
++      "playback fell behind on at least %u of %u pictures in each of %u consecutive windows",
++      PACE_LATE_IN_WINDOW, PACE_WINDOW, PACE_SLOW_WINDOWS);
++  if (m_pace.said.elapsedMs > 0.0 && length > 0 && length < static_cast<int>(sizeof(text)))
++    std::snprintf(text + length, sizeof(text) - length,
++                  " and the decoder held it back (%.1f ms of wait in %.1f ms a picture)",
++                  m_pace.said.decoderMs, m_pace.said.elapsedMs);
+   m_slowText = text;
+   Fail(m_slowText.c_str());
+ }
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+index 58d4f93e9e4ce0fd23312fdf8fd3597e98194038..b12552d42633a6abb4af21cc1e34d41bf84e924f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h
+@@ -82,8 +82,12 @@ public:
+    */
+   Result Flush(AVFrame* frame);
+ 
+-  //! The pictures from before are not followed by those to come (a seek)
+-  void Reset();
++  /*!
++   * \brief The pictures from before are not followed by those to come (a seek)
++   * \param behind (Hades) the playback was behind: the pictures are let go because the sound ran
++   *        out while the picture was late (KODI::MULTIVIEW::PaceAfterFlush())
++   */
++  void Reset(bool behind = false);
+ 
+   /*!
+    * \brief The disparity adjustment of the stream (Apple's spatial video), in ten-thousandths of
+@@ -110,6 +114,14 @@ public:
+    * \param fps the pictures a second of the video (0: not known)
+    */
+   void Paced(bool late, bool judged, double busyMs, double fps);
++  /*!
++   * \brief (Hades) The same, knowing where the time since the picture before went, so that only a
++   *        decoder that holds the playback back is left (KODI::MULTIVIEW::WhoHoldsBack()). The time
++   *        that Pack() took is added here.
++   */
++  void Paced(bool late, bool judged, KODI::MULTIVIEW::PairTimes times, double fps);
++  //! (Hades) What held the playback back in the last window of KODI::MULTIVIEW::Paced()
++  KODI::MULTIVIEW::HeldBy HeldBack() const { return m_pace.heldBy; }
+   //! Whether playback fell behind or the decoder wait exceeded its limit
+   bool Slow() const { return m_slow; }
+ 
+@@ -124,6 +136,9 @@ public:
+ 
+ private:
+   bool Pack(const AVFrame* base, const AVFrame* other);
++  //! (Hades) Pack(), its time measured
++  bool PackTimed(const AVFrame* base, const AVFrame* other);
++  void Judge(bool late, bool judged, const KODI::MULTIVIEW::PairTimes& times);
+   //! The planes of m_packed, of its format and size, from m_pools
+   bool GetBuffers();
+   void Keep(AVFrame* frame, const KODI::MULTIVIEW::View& view);
+@@ -142,6 +157,10 @@ private:
+   KODI::MULTIVIEW::WorkSpan m_workSpan;
+   //! (Hades) count windows since the start or a seek. Log the first three and every 30th.
+   unsigned int m_workWindows{0};
++  double m_packMs{0.0}; //!< (Hades) the time in Pack() since the last picture that was judged
++  //! (Hades) what was last said to hold the playback back, and the windows held back since
++  KODI::MULTIVIEW::HeldBy m_heldTold{KODI::MULTIVIEW::HeldBy::NOTHING};
++  unsigned int m_heldWindows{0};
+   //! Storage for either timing diagnostic. Fail() retains its address.
+   std::string m_slowText;
+   bool m_slow{false};
+diff --git a/xbmc/cores/VideoPlayer/MultiviewChoice.h b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+index f5642eaa2b6832e7dc1aad0cc7a2fe34b2431c36..0e89239a9ad0c10b3a54eafe8426b79b06157438 100644
+--- a/xbmc/cores/VideoPlayer/MultiviewChoice.h
++++ b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+@@ -1777,13 +1777,70 @@ inline constexpr unsigned int PACE_LATE_IN_WINDOW = 12;
+ //! Consecutive slow windows needed to signal sustained playback delay
+ inline constexpr unsigned int PACE_SLOW_WINDOWS = 2;
+ 
++//! Hades: what holds back a playback of two views that falls behind (WhoHoldsBack())
++enum class HeldBy
++{
++  NOTHING, //!< it does not fall behind
++  DECODER, //!< the player waits for the decoder of the views
++  COPY, //!< the copies of the pictures: out of the graphics card, the two views into one picture
++  DRAW, //!< what comes after: the player waits for the pictures before to be uploaded and drawn
++};
++
++/*!
++ * \brief Hades: where the time from a picture of two views to the next one went, in the thread that
++ *        asks the decoder for them (all of them 0: not measured)
++ */
++struct PairTimes
++{
++  double decoderMs{0.0}; //!< in the decoder: sending it packets, asking it for pictures
++  double copyMs{0.0}; //!< copying: a view out of the graphics card, both views into one picture
++  double elapsedMs{0.0}; //!< from the picture before to this one, with all that is not above
++};
++
++//! Hades: the share of the time spent neither in the decoder nor in copies (it is spent waiting
++//! for a free picture of the render queue) from which it is the drawing that holds back: the
++//! render queue is full only where the pictures come sooner than they are drawn
++inline constexpr double HELD_BY_DRAW_SHARE = 0.25;
++//! Hades: with less than that, the share of the time spent in the decoder from which it is the
++//! decoder, and under which it is the copies
++inline constexpr double HELD_BY_DECODER_SHARE = 0.25;
++//! Hades: a longer time between two pictures is a pause or a source that had nothing: not counted
++inline constexpr double PAIR_GAP_MS = 1000.0;
++
++/*!
++ * \brief Hades: which stage holds back a playback that falls behind, by where the time went
++ *
++ * A thread that takes from a stage and gives to the next one waits for the slower of the two.
++ * Measured on a Radeon 780M with 3D of 4K per eye at 48 pictures a second (its log): 0.12 ms a
++ * picture of wait for the decoder and 28 ms from one to the next; until then such a playback was
++ * put down to the processor, the stream opened again with the graphics card's decoder for the base
++ * view, and there each picture took 37 ms.
++ * Where the time was not measured, it is taken for the decoder.
++ */
++inline HeldBy WhoHoldsBack(const PairTimes& times)
++{
++  if (!(times.elapsedMs > 0.0))
++    return HeldBy::DECODER;
++  const double elsewhere = times.elapsedMs - times.decoderMs - times.copyMs;
++  if (elsewhere >= HELD_BY_DRAW_SHARE * times.elapsedMs)
++    return HeldBy::DRAW;
++  return times.decoderMs >= HELD_BY_DECODER_SHARE * times.elapsedMs ? HeldBy::DECODER
++                                                                   : HeldBy::COPY;
++}
++
+ //! How the pictures of two views keep up with the playback (Paced())
+ struct Pace
+ {
+   unsigned int seen{0}; //!< pictures since the start or the last seek, up to PACE_GRACE
+   unsigned int inWindow{0};
+   unsigned int lateInWindow{0};
+-  unsigned int slowWindows{0}; //!< slow windows in a row
++  unsigned int slowWindows{0}; //!< slow windows in a row that the decoder is to blame for
++  // Hades:
++  PairTimes window; //!< the times of the window, added up
++  unsigned int timed{0}; //!< the pictures that they are of
++  PairTimes said; //!< the times of the last whole window, a picture on average
++  unsigned int saidLate{0}; //!< the late pictures of the last whole window
++  HeldBy heldBy{HeldBy::NOTHING}; //!< what held back the playback in the last whole window
+ };
+ 
+ /*!
+@@ -1800,8 +1857,13 @@ struct Pace
+  * windows of PACE_WINDOW pictures must each have at least PACE_LATE_IN_WINDOW late pictures.
+  * One window that keeps up resets the streak. The caller can try hardware decoding of the
+  * base view before switching to 2D.
++ *
++ * Hades: and only the windows that the decoder is to blame for count (WhoHoldsBack()): another
++ * decoder, or one view, changes nothing where the drawing or the copies take the time, and a view
++ * is never lost for them.
++ * \param times where the time since the picture before went; nothing in it: not measured
+  */
+-inline bool Paced(Pace& pace, bool late, bool judged)
++inline bool Paced(Pace& pace, bool late, bool judged, const PairTimes& times = {})
+ {
+   if (!judged)
+     return false;
+@@ -1813,14 +1875,48 @@ inline bool Paced(Pace& pace, bool late, bool judged)
+   ++pace.inWindow;
+   if (late)
+     ++pace.lateInWindow;
++  if (times.elapsedMs > 0.0 && times.elapsedMs < PAIR_GAP_MS)
++  {
++    pace.window.decoderMs += times.decoderMs;
++    pace.window.copyMs += times.copyMs;
++    pace.window.elapsedMs += times.elapsedMs;
++    ++pace.timed;
++  }
+   if (pace.inWindow < PACE_WINDOW)
+     return false;
+-  pace.slowWindows = pace.lateInWindow >= PACE_LATE_IN_WINDOW ? pace.slowWindows + 1 : 0;
++  const bool behind = pace.lateInWindow >= PACE_LATE_IN_WINDOW;
++  pace.heldBy = behind ? WhoHoldsBack(pace.window) : HeldBy::NOTHING;
++  pace.slowWindows = pace.heldBy == HeldBy::DECODER ? pace.slowWindows + 1 : 0;
++  const double pictures = pace.timed ? pace.timed : 1.0;
++  pace.said = {pace.window.decoderMs / pictures, pace.window.copyMs / pictures,
++               pace.window.elapsedMs / pictures};
++  pace.saidLate = pace.lateInWindow;
++  pace.window = {};
++  pace.timed = 0;
+   pace.inWindow = 0;
+   pace.lateInWindow = 0;
+   return pace.slowWindows >= PACE_SLOW_WINDOWS;
+ }
+ 
++/*!
++ * \brief Hades: the pace after the pictures from before are let go
++ * \param behind the playback was behind then: the player let them go because the picture had fallen
++ *        so far behind the sound that the sound ran out (a jump), or the user moved in a video that
++ *        does not keep up
++ *
++ * After a seek of a playback that keeps up, all starts again. Behind, the slow windows in a row are
++ * kept: from a jump of the sound to the next there was time for one window only (a Radeon 780M:
++ * about ten seconds), so that a processor that did not keep up was never found, and the sound
++ * jumped until the end of the film.
++ */
++inline Pace PaceAfterFlush(const Pace& pace, bool behind)
++{
++  Pace after;
++  if (behind)
++    after.slowWindows = pace.slowWindows;
++  return after;
++}
++
+ /*!
+  * \brief Hades: the frame threads of the decoder of both views that the processor runs, at most
+  *
