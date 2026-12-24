@@ -6,20 +6,22 @@
 # stand-ins of the kernel and the system, with the tools of a LibreELEC build folder (read only), each run into a folder
 # of its own. A run that goes well must end with status 0 and an image that is what it says: its archive whole and its
 # checksum right, its partition table with the two partitions where they belong (the first one bootable), the kernel,
-# the system and the menus on its boot partition, the marks of the first start in its storage, and the virtual
-# appliance with its two files. And a run where one step fails (each tool in its turn, through a stand-in that fails
+# the system and the menus on its boot partition, the marks of the first start in its storage, the virtual appliance
+# with its two files, and VERSION.TXT, which says the version of that system, or nothing where the build has none. And a run where one step fails (each tool in its turn, through a stand-in that fails
 # at that call; a partition table that does not name the partitions that were written; a slot of a wrong size; an
 # archive cut short) must end with an error and leave nothing made under the name of the image, also where an earlier
 # run left an image, an archive and checksums under the same names.
 #
-# Usage: mkimage_test.sh <build folder> <mkimage> <folder with projects/Generic/config/ovf.template>
+# Usage: mkimage_test.sh <build folder> <mkimage> <tree>
+# <tree>: a folder with projects/Generic/config/ovf.template and packages/sysutils/hades-update-channel/scripts
 # One line per check, "  ok   <check>" or "  FAIL <check>", and "MKIMAGE: <n> checks passed, <f> failed". Exit 0 when
 # every check passes, 1 when one fails, 2 when it could not run.
 set -u
 export LC_ALL=C
 B=${1:-}; MK=${2:-}; TREE=${3:-}
-[ -d "$B/toolchain/bin" ] && [ -f "$MK" ] && [ -f "$TREE/projects/Generic/config/ovf.template" ] ||
-  { echo "usage: $0 <build folder> <mkimage> <tree with projects/Generic/config/ovf.template>"; exit 2; }
+SERIAL=packages/sysutils/hades-update-channel/scripts/release-serial.sh
+[ -d "$B/toolchain/bin" ] && [ -f "$MK" ] && [ -f "$TREE/projects/Generic/config/ovf.template" ] && [ -f "$TREE/$SERIAL" ] ||
+  { echo "usage: $0 <build folder> <mkimage> <tree with projects/Generic/config/ovf.template and $SERIAL>"; exit 2; }
 TPATH=$B/toolchain/bin:$B/toolchain/sbin:/usr/bin:/bin:/usr/sbin:/sbin
 for t in parted mformat mcopy mmd mtype syslinux.mtools populatefs mke2fs tune2fs e2fsck fsck.fat qemu-img pigz; do
   PATH=$TPATH command -v $t > /dev/null || { echo "no $t in the build folder or the host"; exit 2; }
@@ -44,16 +46,17 @@ head -c 1048576 /dev/urandom > "$R/target/SYSTEM"
 echo "a licence" > "$R/licenses/test.txt"
 echo "the notice" > "$R/NOTICE.md"
 echo "the switch" > "$R/DIAG-OFF.TXT"
+mkdir -p "$W/${SERIAL%/*}" && cp "$TREE/$SERIAL" "$W/$SERIAL"  # (ROOT is $W)
 
-# mkimage of the project Generic into <target folder>, with the tools of <PATH>; its output into <log>
-run() { # <target folder> <PATH> <log>
+# mkimage of the project Generic into <target folder>, with the tools of <PATH>; its output into <log>; its version, 3.0
+run() { # <target folder> <PATH> <log> [<version>]
   mkdir -p "$1"
   cp "$R/target/KERNEL" "$1/$NAME.kernel"; cp "$R/target/SYSTEM" "$1/$NAME.system"
   env -i PATH="$2" HOME="$W" ROOT="$W" SCRIPTS="$W" TOOLCHAIN="$B/toolchain" PROJECT_DIR="$TREE/projects" \
     PROJECT=Generic DEVICE=Generic DISTRO=LibreELEC DISTRO_HOME_URL=https://example.invalid TARGET_IMG="$1" \
     BUILD_NAME=$NAME IMAGE_NAME=$NAME BOOTLOADER=syslinux KERNEL_NAME=KERNEL TARGET_KERNEL_ARCH=x86 RELEASE_DIR="$R" \
     UUID_SYSTEM=$UUID_SYS UUID_STORAGE=$UUID_STO DISTRO_BOOTLABEL=LIBREELEC DISTRO_DISKLABEL=STORAGE UBOOT_SYSTEM= \
-    EXTRA_CMDLINE= SYSTEM_SIZE=64 SYSTEM_PART_START=8192 STORAGE_SIZE=32 OVA_SIZE=4096 SOURCE_DATE_EPOCH=1765843200 \
+    EXTRA_CMDLINE= BUILDER_VERSION="${4-3.0}" SYSTEM_SIZE=64 SYSTEM_PART_START=8192 STORAGE_SIZE=32 OVA_SIZE=4096 SOURCE_DATE_EPOCH=1765843200 \
     /usr/bin/timeout 300 bash "$MK" > "$3" 2>&1
 }
 # what a run makes under the name of the image
@@ -87,7 +90,15 @@ check "1f its storage: the mark of the first start and the key slot of 4096 byte
 st=$? m=$(made "$G")
 # (the status is taken before the message: a command substitution in it would set $? to its own)
 check "1g the appliance with its two files, and nothing else made (made: $m)" $st
-rm -f "$W/img" "$W/part2"
+told=$(PATH=$TPATH mtype -i "$W/img@@$o" ::/VERSION.TXT 2> /dev/null | tr -d '\r' | tail -n +2)
+[ "$told" = "$(head -c 4096 "$R/target/SYSTEM" | md5sum | cut -d' ' -f1) $(bash "$TREE/$SERIAL" 3.0) 3.0" ]
+check "1h VERSION.TXT says the version of that system: $told" $?
+run "$W/own" "$TPATH" "$W/own.log" "20261222"; rc=$?
+gzip -dc "$W/own/$NAME.img.gz" > "$W/img" 2> /dev/null
+[ $rc = 0 ] && PATH=$TPATH mdir -b -i "$W/img@@$o" :: 2> /dev/null | grep -q SYSTEM &&
+  ! PATH=$TPATH mdir -b -i "$W/img@@$o" :: 2> /dev/null | grep -q VERSION
+check "1i a build whose version is not one of LibreELEC Hades has no such file" $?
+rm -rf "$W/img" "$W/part2" "$W/own"
 
 # fails <n> <what> <tool> <shell code that runs before the tool, with \$real and its arguments> [stale]: a run with that
 # tool in its place; it must end with an error and leave nothing made. With "stale", the target folder first holds

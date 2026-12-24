@@ -303,6 +303,10 @@
 #                (LibreELEC-settings-9941, in every language) say of the ones that the kernel leaves alone, no write
 #                access to any of them, none offered by the installer of the image, and nothing new on a computer
 #                without them; each of its 13 mutations must fail a check
+#   versionfile  (3.0) VERSION.TXT, by which the installers say which version a drive has, in an update in place
+#                (update.sh, version_update) through the busybox of the initramfs: it says the version of the SYSTEM that
+#                is there, also after the init puts the one of before back, and nothing where it cannot be compared; read
+#                with the installer for Linux of the tree (version_file_test.sh); each of its 3 mutations must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -315,7 +319,7 @@
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
 #                                                              powercut bootnext bootallow systemsmenu grubpatches protectionsettings
-#                                                              systemstart systemcut raiddisks
+#                                                              systemstart systemcut raiddisks versionfile
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1856,5 +1860,33 @@ stage_raiddisks() {
   rg_rm $S "$T"
 }
 
+# (3.0) VERSION.TXT in an update in place (version_file_test.sh), and an update.sh with each of its rules taken out
+stage_versionfile() {
+  local bb L v m what n old new U=projects/Generic/filesystem/usr/share/bootloader/update.sh T=$RG_W/le-versionfile
+  local I=tools/hades-installer-linux/LibreELEC-Hades-Installer.py
+  bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox
+  rg_le_tree "$T" $U $I
+  if [ ! -x "$bb" ] || [ ! -f "$T/$U" ] || [ ! -f "$T/$I" ]; then
+    rg_item version-file FAILED "no busybox of the initramfs, or no update.sh or installer for Linux at $REGRESS_LE_REF"; return 1
+  fi
+  L=$RG_W/logs/version-file.log
+  rg_log "$L" bash "$HERE/version_file_test.sh" "$bb" "$T/$U" "$T/$I"
+  v=$(rg_pass "$L" '^version-file: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
+  rg_item version-file "$(rg_say "$v")" "$(rg_rest "$v")"
+  while IFS='~' read -r m n what old new; do
+    awk -v old="$old" -v new="$new" 'BEGIN { rc = 1 } { i = index($0, old); if (i) { rc = 0; $0 = substr($0, 1, i - 1) new substr($0, i + length(old)) } print }
+      END { exit rc }' "$T/$U" > "$T/$m.sh" || { rg_item version-file.mut.$m FAILED "the mutation does not apply to update.sh"; continue; }
+    L=$RG_W/logs/version-file-$m.log
+    rg_log "$L" bash "$HERE/version_file_test.sh" "$bb" "$T/$m.sh" "$T/$I"
+    v=$(rg_fails "$L" "$n" '^FAIL ')
+    rg_item version-file.mut.$m "$(rg_say "$v")" "$what: $(rg_rest "$v")"
+  done << 'EOF'
+compared~1~the SYSTEM that is there is not compared with that of the update~"$line" != "$(version_head "$from")"~"$line" = none
+kept~3~the lines of the SYSTEMs of before are not kept~head -n 3)~head -n 0)
+form~1~any version is written as it comes~grep -q "$VERSION_LINE" || return 0~grep -q .
+EOF
+  rg_rm "$T"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut raiddisks" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut raiddisks versionfile" "$@"

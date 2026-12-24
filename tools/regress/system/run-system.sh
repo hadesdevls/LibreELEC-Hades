@@ -200,7 +200,8 @@ stage_harness() {
 stage_mkimage() {
   local T=$RG_W/mkimage/tree P=$RG_W/mkimage/before L v
   [ -d "${REGRESS_LE_BUILD:-}/toolchain/bin" ] || { rg_item mkimage FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
-  rg_le_tree "$T" scripts/mkimage projects/Generic/config/ovf.template
+  rg_le_tree "$T" scripts/mkimage projects/Generic/config/ovf.template \
+    packages/sysutils/hades-update-channel/scripts/release-serial.sh
   L=$RG_W/logs/mkimage.log
   rg_log "$L" bash "$HERE/mkimage_test.sh" "$REGRESS_LE_BUILD" "$T/scripts/mkimage" "$T"
   v=$(rg_pass "$L" '^MKIMAGE: [0-9]+ checks passed, 0 failed$' '^  FAIL ')
@@ -208,7 +209,7 @@ stage_mkimage() {
   before "$P" scripts/mkimage || { rg_item mkimage.before FAILED "no scripts/mkimage at $BEFORE"; return 1; }
   L=$RG_W/logs/mkimage.before.log
   rg_log "$L" bash "$HERE/mkimage_test.sh" "$REGRESS_LE_BUILD" "$P/scripts/mkimage" "$T"
-  v=$(rg_fails "$L" 8 '^  FAIL ' '^  FAIL 2[a-h] ')
+  v=$(rg_fails "$L" 9 '^  FAIL ' '^  FAIL (1h|2[a-h]) ')
   rg_item mkimage.before "$(rg_say "$v")" "$(rg_rest "$v") (the mkimage of $BEFORE)"
   rg_rm "$RG_W/mkimage"
 }

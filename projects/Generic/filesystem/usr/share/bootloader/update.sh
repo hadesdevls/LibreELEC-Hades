@@ -41,6 +41,8 @@
 # system takes the block out again at its next start (usr/lib/libreelec/hades-menu-once).
 # Before that last step, menus of before 1.0 get their wait written as 1.0 writes it, once: the 10 s that they
 # had by themselves become the 5 s of 1.0, and any other wait is kept (wait_update below).
+# And VERSION.TXT, which says to the installers which version the SYSTEM of the partition is, gets the line of this one
+# (version_update below).
 # What was done is said on the console of the update and in the kernel log, on lines that start with
 # "hades-update:". The exit status is always 0: nothing here stops the update.
 # (Run by the busybox of the initramfs of the system that applies the update: no cmp, wc, cut or chmod.)
@@ -943,11 +945,66 @@ wait_update() {
   return 0
 }
 
+# VERSION.TXT, by which the installers say which version a drive has (scripts/mkimage writes it, and says what is in it):
+# the line of the SYSTEM that this update has written, first, and after it the last three that were there, one of them of
+# the SYSTEM that the init puts back where the new one does not start (hades_roll_*, which knows nothing of this file). A
+# drive made before 3.0 has no such file: it gets one with this line alone. The line is of the SYSTEM that is on the
+# partition now, and only when that is the one this script comes from: both start with the same bytes. Where anything of
+# it does not hold, the file stays as it is: its lines are of other SYSTEMs, and say nothing of this one.
+VERSION_FILE="$BOOT_ROOT/VERSION.TXT"
+VERSION_LINE='^[0-9a-f]\{32\} [0-9]\{1,10\} [0-9A-Za-z][0-9A-Za-z .+_-]\{0,39\}$'
+
+version_head() { # the MD5 of the first 4096 bytes of $1
+  dd if="$1" bs=4096 count=1 2>/dev/null | md5sum | awk '{ print $1 }'
+}
+
+version_update() {
+  local serial version from line kept was
+  serial=$(cat "$SYSTEM_ROOT/usr/share/hades/update/release-serial" 2>/dev/null)
+  version=$(sed -n 's/^BUILDER_VERSION="\([^"]*\)"$/\1/p' "$SYSTEM_ROOT/etc/os-release" 2>/dev/null)
+  [ -n "$serial" ] && [ -n "$version" ] && [ -f "$BOOT_ROOT/SYSTEM" ] || return 0
+  from=$(awk -v m="$SYSTEM_ROOT" '$2 == m { print $1 }' "$MOUNTS" 2>/dev/null | tail -n 1)
+  line=$(version_head "$BOOT_ROOT/SYSTEM")
+  if [ -z "$from" ] || [ ! -r "$from" ] || [ "$line" != "$(version_head "$from")" ]; then
+    say "the installers will not say the version of this drive: the system on the boot partition could not be compared with that of the update"
+    return 0
+  fi
+  line="$line $serial $version"
+  echo "$line" | grep -q "$VERSION_LINE" || return 0
+  mkdir -p "$WORK"
+  kept=$(tr -d '\r' <"$VERSION_FILE" 2>/dev/null | grep "$VERSION_LINE" | grep -v "^${line%% *} " | head -n 3)
+  { echo "LibreELEC Hades: the version of the SYSTEM of this partition, by the MD5 of its first 4096 bytes"
+    echo "$line"
+    [ -n "$kept" ] && echo "$kept"; } | awk '{ printf "%s\r\n", $0 }' >"$WORK/version.new"
+  if same "$WORK/version.new" "$VERSION_FILE"; then
+    rm -rf "$WORK"
+    return 0
+  fi
+  was=$(flash_is)
+  if [ "$was" = ro ] && ! mount -o remount,rw "$BOOT_ROOT"; then
+    say "the installers will not say the version of this drive: the boot partition could not be made writable"
+    rm -rf "$WORK"
+    return 0
+  fi
+  if wait_put "$WORK/version.new" "$VERSION_FILE"; then
+    say "VERSION.TXT says that this drive has LibreELEC Hades $version"
+  else
+    say "the installers will not say the version of this drive: VERSION.TXT could not be written"
+  fi
+  sync
+  if [ "$was" = ro ] && ! mount -o remount,ro "$BOOT_ROOT"; then
+    say "the boot partition could not be made read-only again"
+  fi
+  rm -rf "$WORK"
+  return 0
+}
+
 efi_update
 sb_update
 theme_update
 menu_update
 dma_update
 wait_update
+version_update
 once_update
 exit 0
