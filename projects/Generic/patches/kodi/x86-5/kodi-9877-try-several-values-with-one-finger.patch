@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:20:35 +0000
+Subject: [PATCH] [Hades][Web] Try several values with one finger
+
+A finger on the wheel of the colours moves the hue and the strength of
+one of them at once. They are sent and applied together (Op::TRY_MANY),
+and all of the gesture is one step for Undo. Two gestures can also be
+kept apart, for what is drawn in several strokes.
+---
+ xbmc/network/hadesweb/HadesWeb.cpp   |  2 +
+ xbmc/network/hadesweb/History.h      | 60 ++++++++++++++++++++++++----
+ xbmc/network/hadesweb/Orders.h       |  4 ++
+ xbmc/network/hadesweb/WebPicture.cpp | 34 ++++++++++++++--
+ 4 files changed, 88 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index ea8746956946fb6ab6c91db51cd2f59d3fdcb4ae..80786604faba6f73045be1e300695475925a48f5 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -707,6 +707,8 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return PARTS::Projector(order, answer);
+   if (in(Op::CALIBRATION, Op::CALIBRATION_OUT) || order.op == Op::CALIBRATION_HALF)
+     return PARTS::Calibration(order, answer);
++  if (order.op == Op::TRY_MANY)
++    return PARTS::Picture(order, answer);
+   if (in(Op::MOMENTS, Op::MOMENT_OUT))
+     return PARTS::Moments(order, answer);
+   const char* key = KeyOf(order.op);
+diff --git a/xbmc/network/hadesweb/History.h b/xbmc/network/hadesweb/History.h
+index 7e6232756eb4478a23bd1acb01e9be1f78adc55f..7cd4294b58919677804307de786a0d8067514dce 100644
+--- a/xbmc/network/hadesweb/History.h
++++ b/xbmc/network/hadesweb/History.h
+@@ -8,8 +8,10 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <string>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -50,16 +52,45 @@ public:
+     }
+     else
+       m_changes.push_back(std::move(change));
+-    while (m_changes.size() > MOST)
++    Ends(now);
++  }
++
++  //! Several that one finger moves at once, as it does with a colour on a wheel: a step, and the same one as the last
++  //! where they are those of it and follow at once
++  void DidTogether(std::vector<Change> changes, int64_t now)
++  {
++    const auto still = [](const Change& c) { return c.before == c.after; };
++    m_changes.resize(m_at);
++    const size_t n = changes.size(), from = m_at - std::min(n, m_at);
++    const auto last = m_changes.begin() + static_cast<std::ptrdiff_t>(from);
++    if (n && now - m_when < SAME_MS && last != m_changes.end() && last->batch && Steps(from, m_at) == 1 &&
++        (!from || m_changes[from - 1].batch != last->batch) &&
++        std::equal(last, m_changes.end(), changes.begin(), changes.end(),
++                   [](const Change& a, const Change& b) { return a.id == b.id && a.tried == b.tried; }))
+     {
+-      // (never half of what was changed together)
+-      const int batch = m_changes.front().batch;
+-      do
+-        m_changes.erase(m_changes.begin());
+-      while (batch && !m_changes.empty() && m_changes.front().batch == batch);
++      for (size_t i = 0; i < n; ++i)
++        m_changes[from + i].after = std::move(changes[i].after);
++      if (std::all_of(last, m_changes.end(), still))
++        m_changes.erase(last, m_changes.end());
+     }
+-    m_at = m_changes.size();
+-    m_when = now;
++    else if (!std::ranges::all_of(changes, still))
++    {
++      const int batch = Batch();
++      for (Change& change : changes)
++      {
++        change.batch = batch;
++        m_changes.push_back(std::move(change));
++      }
++    }
++    Ends(now);
++  }
++
++  //! What comes next is a change of its own, also where it is of the same and follows at once
++  void Apart() { m_when = NEVER; }
++  //! Whether one can still go back, or again, to that value of it
++  bool Names(std::string_view id, std::string_view value) const
++  {
++    return std::ranges::any_of(m_changes, [&](const Change& c) { return c.id == id && (c.before == value || c.after == value); });
+   }
+ 
+   //! For the next of those that are changed together
+@@ -105,6 +136,19 @@ public:
+   }
+ 
+ private:
++  void Ends(int64_t now)
++  {
++    while (m_changes.size() > MOST)
++    {
++      // (never half of what was changed together)
++      const int batch = m_changes.front().batch;
++      do
++        m_changes.erase(m_changes.begin());
++      while (batch && !m_changes.empty() && m_changes.front().batch == batch);
++    }
++    m_at = m_changes.size();
++    m_when = now;
++  }
+   size_t Steps(size_t from, size_t to) const
+   {
+     size_t steps = 0;
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index a716135f8fcb2dae4edfe13fe4a02fb41b68f397..68bd0e927c03707c84526f1a6627a34a41a11799 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -183,6 +183,8 @@ enum class Op : uint8_t
+   SCREEN_SEEN = 191, //!< whether the picture is seen: 1 yes, 0 no; it answers what the TV asks of that too
+   RESTART_KODI = 192, //!< Kodi alone, also when it does not answer
+   START_CLEAN = 193, //!< 1 the PC again, with Kodi as it comes and what there is kept aside; 0 back to it
++
++  TRY_MANY = 214, //!< "id=value;id=value...": several values at once, that are undone together
+ };
+ 
+ enum class Arg : uint8_t
+@@ -349,6 +351,8 @@ inline constexpr std::array RULES{
+     Rule{Op::SCREEN_SEEN, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 1},
+     Rule{Op::RESTART_KODI, Level::REMOTE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::START_CLEAN, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 1},
++
++    Rule{Op::TRY_MANY, Level::PICTURE, Arg::WORDS, Needs::NOTHING},
+ };
+ 
+ // A permission that is left out would be 0, which every phone has: each order says one, and once
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 58c43192e088fe73fdbc3fe89f1d868b564320dc..54b4a0fb3d3d453b2f7e629d8d637d0556d2b0c5 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -194,10 +194,16 @@ Result Try(const std::vector<Set>& values, bool remember)
+   if (!TRIAL::Put(values))
+     return Result::NOT_THAT;
+   ++g_changes;
+-  if (remember)
+-    for (const auto& [set, was] : before)
+-      if (was)
+-        History().Did({0, true, set.setting, std::to_string(*was), std::to_string(set.value)}, Clock());
++  if (!remember)
++    return Result::DONE;
++  std::vector<Change> did;
++  for (const auto& [set, was] : before)
++    if (was)
++      did.push_back({0, true, set.setting, std::to_string(*was), std::to_string(set.value)});
++  if (did.size() == 1)
++    History().Did(std::move(did.front()), Clock());
++  else
++    History().DidTogether(std::move(did), Clock());
+   return Result::DONE;
+ }
+ 
+@@ -217,6 +223,24 @@ std::optional<int> Whole(const std::string& text)
+   return std::stoi(text);
+ }
+ 
++//! "id=value;id=value...", each of them once
++Result TryMany(const std::string& text)
++{
++  std::vector<Set> values;
++  for (const std::string& one : StringUtils::Split(text, ';'))
++  {
++    const size_t at = one.find('=');
++    const auto value = at == std::string::npos ? std::nullopt : Whole(one.substr(at + 1));
++    Set set;
++    set.setting = one.substr(0, at);
++    if (!value || !IsProfileSetting(set.setting) || std::ranges::find(values, set.setting, &Set::setting) != values.end())
++      return Result::NOT_THAT;
++    set.value = *value;
++    values.push_back(std::move(set));
++  }
++  return Try(values, true);
++}
++
+ void EndTrial(const char* why)
+ {
+   TRIAL::End(why);
+@@ -971,6 +995,8 @@ void Picture(const Order& order, const CAnswer& answer)
+       const auto value = Whole(order.text);
+       return answer(value && IsProfileSetting(order.name) ? TryOne(order.name, *value, true) : Result::NOT_THAT);
+     }
++    case Op::TRY_MANY:
++      return answer(TryMany(order.text));
+     case Op::TRY_SAVE:
+       return Save(order, answer);
+     case Op::TRY_DROP:
