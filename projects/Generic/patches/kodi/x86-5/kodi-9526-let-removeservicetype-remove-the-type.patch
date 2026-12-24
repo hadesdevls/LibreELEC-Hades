@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 12 Dec 2026 00:44:10 +0000
+Subject: [PATCH] [Zeroconf] Let RemoveServiceType remove the type
+
+RemoveServiceType() stopped browsing a type but kept it in the list of
+types. A later AddServiceType() of the same type then returned early
+without browsing it again, and the next Start() browsed the removed type
+again. Erase the type from the list. Stop() keeps the list for the next
+Start() by calling doRemoveServiceType() itself.
+
+A VFS add-on's type is now browsed again when the add-on is disabled and
+enabled, and a type whose browse failed is tried again when it is
+removed and added. AirTunes does that with the dacp type for each
+stream.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d58fa17c0c81f26e26e6cdf0d2695d010c172676)
+---
+ xbmc/network/ZeroconfBrowser.cpp          |  8 +--
+ xbmc/network/ZeroconfBrowser.h            |  4 +-
+ xbmc/network/test/CMakeLists.txt          |  3 +-
+ xbmc/network/test/TestZeroconfBrowser.cpp | 86 +++++++++++++++++++++++
+ 4 files changed, 94 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/network/test/TestZeroconfBrowser.cpp
+
+diff --git a/xbmc/network/ZeroconfBrowser.cpp b/xbmc/network/ZeroconfBrowser.cpp
+index 373463ca31062dcbcad7dae03383d09247db66ad..353c3270ffa98b362ce463bcdf6bf6df2d01adc3 100644
+--- a/xbmc/network/ZeroconfBrowser.cpp
++++ b/xbmc/network/ZeroconfBrowser.cpp
+@@ -79,8 +79,9 @@ void CZeroconfBrowser::Stop()
+   std::unique_lock lock(*mp_crit_sec);
+   if(!m_started)
+     return;
++  // keep the types for the next Start()
+   for (const auto& it : m_services)
+-    RemoveServiceType(it);
++    doRemoveServiceType(it);
+   m_started = false;
+ }
+ 
+@@ -102,12 +103,11 @@ bool CZeroconfBrowser::AddServiceType(const std::string& fcr_service_type /*cons
+ bool CZeroconfBrowser::RemoveServiceType(const std::string& fcr_service_type)
+ {
+   std::unique_lock lock(*mp_crit_sec);
+-  tServices::iterator ret = m_services.find(fcr_service_type);
+-  if(ret == m_services.end())
++  if (m_services.erase(fcr_service_type) == 0)
+     return false;
+   if(m_started)
+     return doRemoveServiceType(fcr_service_type);
+-  //not yet started, so its just queued
++  //not started, so there's no browser to remove
+   return true;
+ }
+ 
+diff --git a/xbmc/network/ZeroconfBrowser.h b/xbmc/network/ZeroconfBrowser.h
+index 7f104eabc576c1384eb403667c2e9c62bcfe157a..8fa67fd44f05b7cafeea68578195c40b063c3e79 100644
+--- a/xbmc/network/ZeroconfBrowser.h
++++ b/xbmc/network/ZeroconfBrowser.h
+@@ -121,9 +121,9 @@ public:
+   /// @return false if it was already there
+   bool AddServiceType(const std::string& fcr_service_type);
+ 
+-  /// remove the specified service from discovery
++  /// remove the specified service from discovery, until it is added again
+   /// @param fcr_service_type the service type as string, e.g. _smb._tcp.
+-  /// @return if it was not found
++  /// @return false if it was not found
+   bool RemoveServiceType(const std::string& fcr_service_type);
+ 
+ protected:
+diff --git a/xbmc/network/test/CMakeLists.txt b/xbmc/network/test/CMakeLists.txt
+index d1480fe049f918764dd63f27d5ccb57ece74f12e..94f32514e25e741df1da3f812b304b23d6eaa23a 100644
+--- a/xbmc/network/test/CMakeLists.txt
++++ b/xbmc/network/test/CMakeLists.txt
+@@ -1,7 +1,8 @@
+ set(SOURCES TestDNSNameCache.cpp
+             TestNetwork.cpp
+             TestNetworkFileItemClassify.cpp
+-            TestTCPServer.cpp)
++            TestTCPServer.cpp
++            TestZeroconfBrowser.cpp)
+ 
+ if(TARGET ${APP_NAME_LC}::MicroHttpd)
+   list(APPEND SOURCES TestWebServer.cpp)
+diff --git a/xbmc/network/test/TestZeroconfBrowser.cpp b/xbmc/network/test/TestZeroconfBrowser.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..376acba7abea8e7260241f40596ed8cda90562dd
+--- /dev/null
++++ b/xbmc/network/test/TestZeroconfBrowser.cpp
+@@ -0,0 +1,86 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "network/ZeroconfBrowser.h"
++
++#include <set>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++const std::string TEST_TYPE = "_test._tcp.";
++
++// Records which types the platform browser would browse
++class CTestZeroconfBrowser : public CZeroconfBrowser
++{
++public:
++  std::set<std::string> m_browsing;
++  bool m_failAdd = false;
++
++protected:
++  bool doAddServiceType(const std::string& type) override
++  {
++    return !m_failAdd && m_browsing.insert(type).second;
++  }
++  bool doRemoveServiceType(const std::string& type) override { return m_browsing.erase(type) > 0; }
++  std::vector<ZeroconfService> doGetFoundServices() override { return {}; }
++  bool doResolveService(ZeroconfService&, double) override { return false; }
++};
++} // namespace
++
++TEST(TestZeroconfBrowser, RemovedTypeCanBeAddedAgain)
++{
++  CTestZeroconfBrowser browser;
++  browser.Start();
++  EXPECT_TRUE(browser.AddServiceType(TEST_TYPE));
++  EXPECT_TRUE(browser.RemoveServiceType(TEST_TYPE));
++  EXPECT_FALSE(browser.m_browsing.contains(TEST_TYPE));
++
++  EXPECT_TRUE(browser.AddServiceType(TEST_TYPE));
++  EXPECT_TRUE(browser.m_browsing.contains(TEST_TYPE));
++}
++
++TEST(TestZeroconfBrowser, FailedTypeIsRetriedAfterRemove)
++{
++  // AirTunes adds the dacp type for each stream and removes it when the stream ends
++  CTestZeroconfBrowser browser;
++  browser.Start();
++  browser.m_failAdd = true;
++  EXPECT_FALSE(browser.AddServiceType(TEST_TYPE));
++  browser.m_failAdd = false;
++  browser.RemoveServiceType(TEST_TYPE);
++
++  EXPECT_TRUE(browser.AddServiceType(TEST_TYPE));
++  EXPECT_TRUE(browser.m_browsing.contains(TEST_TYPE));
++}
++
++TEST(TestZeroconfBrowser, RemovedTypeStaysRemovedAfterRestart)
++{
++  CTestZeroconfBrowser browser;
++  browser.Start();
++  browser.AddServiceType(TEST_TYPE);
++  browser.RemoveServiceType(TEST_TYPE);
++  browser.Stop();
++  browser.Start();
++  EXPECT_FALSE(browser.m_browsing.contains(TEST_TYPE));
++}
++
++TEST(TestZeroconfBrowser, RestartBrowsesTypesAgain)
++{
++  CTestZeroconfBrowser browser;
++  browser.Start();
++  browser.AddServiceType(TEST_TYPE);
++  browser.Stop();
++  EXPECT_TRUE(browser.m_browsing.empty());
++
++  browser.Start();
++  EXPECT_TRUE(browser.m_browsing.contains(TEST_TYPE));
++}
