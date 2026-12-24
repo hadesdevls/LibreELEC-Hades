@@ -37,7 +37,17 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 What it says of the signal is what the graphics driver says that it sends (the format, the bits, the colors and the range, since 3.0 in SDR too), not what was asked of it. Where the two differ, one line names both: *The display is being sent ..., not ...*.
 
-![The overview of the player information: the film, Hades and your TV, with a bar at the bottom](images/player-information.png)
+<p align="center">
+  <img alt="The overview of the player information over a film: the path of the signal from the film through Hades to the TV, the details of each part, and a bar with the use of the PC and the button for the output of the video" src="images/player-information.jpg" width="760">
+  <br><sub>The overview. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>. The profile 7, the sound, the TV and the figures of the PC are an example.</sub>
+</p>
+
+On the Dolby Vision page, a row for each part says where each level of the metadata is: *In the file*, *Used by Hades* and *Sent to the TV*. With native Dolby Vision, Hades uses few of them on purpose: the TV applies the rest itself, and what counts is that they reach it.
+
+<p align="center">
+  <img alt="The Dolby Vision page of the player information: how the video goes out, the light of the scene, the brightness of the whole film drawn as a graph, and the levels of the metadata in the file, used by Hades and sent to the TV" src="images/player-information-dolby-vision.jpg" width="760">
+  <br><sub>The Dolby Vision page. The brightness is that of the Dolby Vision master of the film (<a href="../CREDITS.md#the-films-in-the-pictures">an open film</a>); the enhancement layer, the other levels and the TV are an example.</sub>
+</p>
 
 **You would want it** to check that Dolby Vision is really on, or to see why it is not, and to change how a video goes out while it plays: O, then OK, opens the choice of output.
 
@@ -48,6 +58,11 @@ What it says of the signal is what the graphics driver says that it sends (the f
 ### What arrives, and what happened: the Playback page
 
 **What it does.** The last page of the player information is about the playback itself. *Connection* says where the video is read from (this device, the home network or the Internet), and in plain words whether what arrives is more than enough, just enough or not enough. Beside it, two bars compare what arrives with what the film needs, and under it is how much is held ahead; if the video ran out of data, when. What cannot be known is not shown: an HLS stream or an input stream add-on does not say what it reads. *Since it began* says how many pictures were lost, and lists what went wrong with the minute of the film (pictures lost, waits for data, a new synchronization of sound and picture, another output). What a start, a seek or a pause loses by design does not count.
+
+<p align="center">
+  <img alt="The Playback page of the player information: whether what arrives is enough for the film, how much is held ahead, and what has gone wrong since it began" src="images/player-information-playback.jpg" width="760">
+  <br><sub>The Playback page, with example figures. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>.</sub>
+</p>
 
 Where the first line of the panel names something that one setting of Kodi or Hades decides, *Change it here* opens that setting over the video, without stopping it. It is offered only for settings that the chosen level of settings shows, and asks for the code where the settings are locked.
 
@@ -71,19 +86,29 @@ While it shows, frames are composed with it over the picture, as with any menu.
 
 **What it does.** Over a video that plays, it shows what happens to its light and its colors on the way to your screen. *Light*, the view it opens on, has the light of the film above and that of your screen below, on one scale, with a line from each brightness to where it goes: lines that lean and are warm are light that Hades moved, straight and dim ones go out as in the film. One sentence says the same in words, and two figures say how bright the brightest part and the average are, in the film and on your screen.
 
-The other views are *Wave* (the light by areas, from left to right as the picture, together or with red, green and blue apart), *Colours* (the colors of the picture on the CIE 1931 chart, with the triangles of BT.709, P3 and BT.2020, how much of them is inside each, and a dot after the name of the one that your TV has, where its Dolby Vision data say so), *Film* (the brightest part and the average of each second that you have seen, with the chapters) and *All* (everything at once). OK marks on the picture where it is at the limit of what goes out, and says how much of it loses detail there.
+<p align="center">
+  <img alt="The video analyzer over a film, on its Light view: the light of the film above, that of the screen below, and the lines from each brightness to where it goes" src="images/video-analyzer.jpg" width="760">
+  <br><sub>The analyzer on its <i>Light</i> view: an HDR film on an SDR screen. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>.</sub>
+</p>
+
+The other views are *Waveform* (the light by areas, from left to right as the picture, together or with red, green and blue apart), *Colours* (the colors of the picture on the CIE 1931 chart, with the triangles of BT.709, P3 and BT.2020, how much of them is inside each, and a dot after the name of the one that your TV has, where its Dolby Vision data say so), *Film* (the brightest part and the average of each second that you have seen, with the chapters) and *All* (everything at once). OK marks on the picture where it is at the limit of what goes out, and says how much of it loses detail there.
+
+<p align="center">
+  <img alt="The video analyzer on its Waveform view: the red, green and blue light of the picture from left to right, under the picture itself" src="images/video-analyzer-waveform.jpg" width="760">
+  <br><sub><i>Waveform</i>: the light by areas, in the same order as the picture above it. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>.</sub>
+</p>
 
 The black bars above and below a film never count. For an SDR video the figures are in percent of the signal, for HDR in nits. With Dolby Vision that the TV itself adapts, it shows the film as it is sent and says so. It measures on the graphics card a few times a second and never changes the picture or the Dolby Vision signal. Closed, nothing of it runs.
 
-**Where.** The player information (O) offers it. To have it on a key, turn on *Settings > Player > Videos > Video analyser* (Expert): then Shift+V on a keyboard, or its button in the bar of the video in Estuary and LibreELEC Hades. Left and right change the view, up and down the size (small in a corner, normal, large), and Back closes it. It opens on the view you left it on.
+**Where.** The player information (O) offers it. To have it on a key, turn on *Settings > Player > Videos > Video analyser* (Expert): then Shift+V on a keyboard, or its button in the bar of the video in Estuary and LibreELEC Hades. Left and right change the view, up and down the size (small in a corner, normal, large), and Back closes it. It opens on the view you left it on. If it is open when you change the picture by hand over a film, it goes on small in a corner, so you see what each step does.
 
 ### The light of a whole film
 
-**What it does.** The Dolby Vision page of the player information draws a graph of a whole Dolby Vision film: the brightest frame and the average light of each moment, from the metadata of every frame, with the brightest frame and the average light of the film in nits and the place you are at. It is read once in the background, at the lowest priority, and kept for the next time.
+**What it does.** The Dolby Vision page of the player information draws the light of a Dolby Vision film: the brightest frame and the average light of each moment, from the metadata of every frame, with the brightest frame and the average light of the film in nits and the place you are at. A film on a disk of this device is drawn whole: it is read once in the background, at the lowest priority, and kept for the next time. One from your network or from the internet is drawn as it plays (since 3.0), and nothing more is read for it.
 
 **You would want it** to see at a glance how bright a film is mastered, and where its brightest scenes are.
 
-**Where.** *Settings > System > Dolby Vision > Brightness graph of the film*, on by default. Only for a film on a disk of this device; films from the network or from streaming add-ons are not read. The Dolby Vision page opens with Shift+O on a keyboard, or by holding Y on a game controller.
+**Where.** *Settings > System > Dolby Vision > Brightness graph of the film*, on by default. The Dolby Vision page opens with Shift+O on a keyboard, or by holding Y on a game controller.
 
 ### Check this setup
 
@@ -201,7 +226,7 @@ The black bars above and below a film never count. For an SDR video the figures 
 
 **What it does.** A projector is much dimmer than a TV, and many map HDR badly. Hades can do the mapping in the PC, to the peak brightness, the colors and the black that you set: for Dolby Vision shown as HDR10 (*Adapt Dolby Vision to my display*), for HDR10 and HDR10+ (*HDR10 and HDR10+ adapted to the display*, which follows the HDR10+ data of each scene), and for Low-Latency (its manual peak, colors and black). *Black of the display* lifts the darkest parts of the film above a projector's own black. *Dolby Vision: ignore the studio's fine-tuning (trims)* stops sending the trims to a display that shows washed-out blacks. *HDR10: limit the luminance told to the display* tells the display a lower peak. *Play HDR videos as SDR* sends HLG, or every HDR video, as SDR to a display whose SDR picture you prefer.
 
-**Where.** All at Expert level. The [settings guide](settings.md#for-projectors-and-displays-that-map-hdr-poorly) has a short section for projectors.
+**Where.** At the Expert level, but *Play HDR videos as SDR*, which is at Advanced. The [settings guide](settings.md#for-projectors-and-displays-that-map-hdr-poorly) has a short section for projectors.
 
 **Trims.** Where Hades maps Dolby Vision to an HDR display itself (shown as HDR10 adjusted to the display, or in Low-Latency), it applies the colorist's trims made for your display's peak, the way a licensed Dolby Vision player applies them, as measured on one: compared with a studio's own HDR10 version of a film, they brought the picture closer (*Dolby Vision: apply the trims when adjusting to an HDR display*, Expert, on by default). Where Hades converts Dolby Vision to SDR, the trims for SDR are off by default, because there they took the darkest parts further away from the studios' own SDR versions (*Dolby Vision: apply the trims when converting to SDR*, Expert). Neither applies while *Dolby Vision: ignore the studio's fine-tuning (trims)* is on. Native Dolby Vision is not affected: the TV applies the trims itself.
 
@@ -216,6 +241,11 @@ The black bars above and below a film never count. For an SDR video the figures 
 **The player controls inside a scope picture.** When the projector zooms or stretches the 16:9 picture for a scope film, what Kodi draws above and below the film is off the screen. While the projector shows a scope picture, Hades keeps the player controls, the seek bar, the clock, the notices and the subtitles inside the picture of the film, in a band of 2.40:1 (or of the film's own shape, where it is wider). *Player controls inside a scope picture* can also keep them there always while a video plays, for a projector that you zoom by hand, with no projector control at all.
 
 **The projector's own controls** (since 3.0). *Projector controls* opens a panel at one side of the film, so you see on the screen what each one does: the light or the laser, the aperture, the gamma, the color, the lens memories, and the hours of the lamp or laser. It shows only what your projector answers to, and what it says of the signal that it receives, which tells you whether something in between changes what Hades sends. When the projector does not take a value, the control goes back and says why. The same controls are in [Hades in your browser](#hades-in-your-browser). Moving the lens during a film and turning the projector off are asked first.
+
+<p align="center">
+  <img alt="The controls of a projector in a panel at one side of the film: the light, the laser power, the dynamic light control, the picture mode and the hours of its light" src="images/projector.jpg" width="760">
+  <br><sub>The controls of the projector over the film, here with a simulator of a JVC projector. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>.</sub>
+</p>
 
 **By the kind of film, by itself.** In the panel, each kind of signal can have its own light, aperture, gamma or color, as it can have its picture mode: more light for HDR than for SDR, for example. What you leave alone stays as the projector has it.
 
@@ -285,7 +315,7 @@ The rate is the one Kodi first gives the video renderer. When Kodi detects inter
 
 ### The refresh rate that Kodi would choose
 
-**What it does.** Dolby Vision never changes the refresh rate that Kodi would choose. Progressive video gets its exact rate: 25 fps at 25 Hz, 29.97 fps at 29.97 Hz. On NVIDIA, the modes at exactly 24, 30, 60 and 120 Hz that the driver did not offer are added. With *Whole-number multiples of the frame rate*, 24 fps can play at 120 Hz without a change of mode.
+**What it does.** Dolby Vision never changes the refresh rate that Kodi would choose. Progressive video gets its exact rate: 25 fps at 25 Hz, 29.97 fps at 29.97 Hz. On NVIDIA, the modes at exactly 24, 30, 60 and 120 Hz that the driver did not offer are added. With *Allow whole-number multiples of the frame rate (e.g. 24 fps at 120 Hz)*, 24 fps can play at 120 Hz without a change of mode.
 
 ### A 48 Hz mode that the display does not announce
 
@@ -416,6 +446,11 @@ Since 3.0, four more things, none of which touches native Dolby Vision:
 
 **Where.** *Settings > System > Picture calibration*, *Your display, by hand* and *The film, to your taste*. While a film plays, the video settings of the player have the same values in *The film, by hand* and *Your display, by hand*: a window at the side of the film whose sliders change the picture as you move them. It says whether each value acts and, if not, why, and one press takes all of it back to normal. *Your display, by hand* can also show the left half of the film without the adjustments of the display, for 15 seconds: the window moves out of the way meanwhile, and **OK** brings it back.
 
+<p align="center">
+  <img alt="The film by hand over a film: a list of controls at one side, the midtones raised with a slider, and the video analyzer below showing how the light of the scene moves" src="images/picture-by-hand.jpg" width="760">
+  <br><sub>The midtones of a film, raised by hand, with the analyzer open below. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>.</sub>
+</p>
+
 How it is done, and how far it is from the exact result: [The picture by hand](how-it-works.md#the-picture-by-hand).
 
 **A film whose black is grey.** Some films were made with their black too light, and no scene of them is ever truly dark. *A film whose black is grey* (off by default) learns the black of the film over several minutes and many scenes, and then lowers it at a cut. A scene in fog stays as it is, because nothing is learned from one scene, and it all goes back at once if a darker picture appears. The film's window says what it has found: still learning, a true black with nothing to take out, or lowered.
@@ -486,7 +521,10 @@ It changes only together with a change of the display mode that happens anyway (
 
 **What it does.** TrueHD with Atmos, Dolby Digital Plus with Atmos and DTS-HD go to the receiver untouched. This is Kodi's own passthrough, kept as in LibreELEC. Hades adds a few things around it: sound that Hades decodes goes out in no more channels than your TV says it takes, so that a multichannel track does not go silent; where a TV takes only stereo PCM but also takes Dolby Digital, surround sound is encoded to Dolby Digital Plus 5.1 so it stays surround; and *Dialogue normalisation at 0 dB in passthrough* (off) stops the receiver from lowering the sound.
 
-![The Audio page of the player information: the sound of the film, the sound that goes out, and the speakers on a plan of the room](images/player-information-audio.png)
+<p align="center">
+  <img alt="The Audio page of the player information: the sound of the film, the sound that goes out, and the speakers on a plan of the room" src="images/player-information-audio.jpg" width="760">
+  <br><sub>The Audio page. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>. The track and the receiver are an example.</sub>
+</p>
 
 **The speakers on the Audio page.** A plan of the room with four kinds of mark, explained under it: a full mark for a speaker that gets sound (passed through: the channels of the track; decoded: the channels sent, with the downmix said in words, such as "FC > FL+FR"); a ring of the same color for a speaker of the receiver that renders the Atmos objects (passed through to a receiver that declares Atmos, its declared speakers beyond the base); a gray ring for a speaker that the TV or receiver declares and that gets no sound; a faint ring where nothing is known. The declared speakers are read from the EDID of the display that Kodi plays to. The Dolby Atmos label says "+ objects" when it is passed through and "no Atmos" when it is decoded, which is when the heights are lost. The speakers your TV or receiver declares come from the EDID of the display that the sound goes to, on whichever output it is, with its Room Configuration and Speaker Location blocks where it has them, or from its ELD where no output has it, and they are worked out again as soon as the receiver says something new.
 
@@ -706,6 +744,21 @@ Files on this PC and on the local network, discs and the library keep their sett
 
 **What it does.** Since 3.0 there are two looks to choose from. Estuary is Kodi's own and stays the default. Hades is made for this build: rounded cards and panels, a home screen led by the artwork of what is selected, its own pages for films, series, music, live TV and photos, its own player controls and settings, and the same player information as everywhere else. Its letters, shapes and icons are drawn for it and stay sharp at 4K. Everything Estuary has is there.
 
+<p align="center">
+  <img alt="The home screen of the Hades look: the artwork of the selected film behind its title, and a row of rounded cards" src="images/home.jpg" width="760">
+  <br><sub>The home screen of the Hades look. The films are open films, as samples: <a href="../CREDITS.md#the-films-in-the-pictures">whose they are</a>.</sub>
+</p>
+
+<p align="center">
+  <img alt="The films of the library in the Hades look: a wall of posters, and the details of the selected one" src="images/library.jpg" width="760">
+  <br><sub>The library.</sub>
+</p>
+
+<p align="center">
+  <img alt="The controls of the player in the Hades look over a film" src="images/player.jpg" width="760">
+  <br><sub>The controls of the player.</sub>
+</p>
+
 The first start shows the two side by side, a picture of each, and asks once. A system that was updated asks once too, while Kodi rests on its home screen. Estuary is the one selected, and Back leaves it. If you already use another skin, it does not ask.
 
 **Where.** *Settings > Interface > Skin*, at any time. Each look keeps its own options: *Settings > Interface > Skin > Configure skin*.
@@ -750,6 +803,11 @@ It lasts until Kodi closes: the *Monitor* setting is never changed. A disc with 
 
 **What it does.** Turns a phone, a tablet or a computer of your home into a remote control and a second screen for the TV, in the browser it already has. There is nothing to install and no account. It is new in 3.0 and off until you turn it on.
 
+<p align="center">
+  <img alt="Four screens of Hades in your browser on a phone: what plays, the remote control, the library and the picture" src="images/browser-phone.jpg" width="760">
+  <br><sub>On a phone. The films are open films, as samples: <a href="../CREDITS.md#the-films-in-the-pictures">whose they are</a>.</sub>
+</p>
+
 **What it is for:**
 
 - **Now.** What is playing, how much is left, and in one sentence what the TV is getting ("Your TV is getting Dolby Vision, as it is in the film"). The sound track, the subtitles (those of the film, a search online, or a file from the phone), lips and voices, and *Turn off by itself* after the film, the chapter or some minutes.
@@ -763,6 +821,11 @@ It lasts until Kodi closes: the *Monitor* setting is never changed. A disc with 
 - **The TV shows nothing.** What the PC knows of the picture, and what to try, one thing at a time: the signal that was seen last, a safe picture (1080p at 60 Hz, without Dolby Vision or HDR), the link made again, the other display, the player or the PC started again, and a start with everything as it comes. Your own settings are kept until you decide. It works also while the player does not start, and it can save a report in the phone, with your addresses, names and keys taken out. A phone that was never let in can use the essential part of it with [a key that you make on another computer](diagnostics.md#a-key-for-a-phone-that-was-never-let-in).
 
 Changes are tried first. A setting that may leave the screen black asks whether it looks right, and goes back by itself after 15 seconds without an answer. What you like is saved for every film or in a picture profile, and can be undone.
+
+<p align="center">
+  <img alt="Hades in your browser on a computer, on Picture tuning: the picture of the film before and now, the curve that Hades gives its light, drawn by hand, and the controls, side by side" src="images/browser-computer.jpg" width="760">
+  <br><sub><i>Picture tuning</i> on the screen of a computer. An open film, as a sample: <a href="../CREDITS.md#the-films-in-the-pictures">whose it is</a>.</sub>
+</p>
 
 **Letting a phone in.** On the TV, *Let a phone in* shows a code for the camera of the phone. The same number appears on the phone and on the TV, and you choose on the TV what that phone may do:
 
@@ -883,7 +946,10 @@ Since 1.1, on a UEFI PC, the picture of the start (the eclipse over the name, on
 
 Since 3.0 everything that comes before the interface has the look of the rest: the boot menu, an update and how far it is, the first start of a drive, the factory settings, a backup put back, the questions at the PC and the notices. They are in the language that you chose, and in English before that. Where a screen may leave you without a next step, it has a code for your phone that leads to [the steps, one by one](screens.md). With several displays, the one that the interface takes says so, and the others name it, where that is known beforehand. No start is longer for it, and where a screen cannot be drawn there is the text of before.
 
-![The boot menu of LibreELEC Hades](images/boot-menu.png)
+<p align="center">
+  <img alt="The boot menu of LibreELEC Hades: the eclipse on the right, and an entry for each way to start, with a line that says what it does" src="images/boot-menu.png" width="760">
+  <br><sub>The boot menu on a UEFI PC (a capture of the real menu in a virtual machine).</sub>
+</p>
 
 ### LibreELEC Hades beside other systems
 

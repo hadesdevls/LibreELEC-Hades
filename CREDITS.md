@@ -18,6 +18,7 @@ Patch names such as `kodi-9110` or `linux-9935` are files of the version in whos
 - [Findings and measurements](#findings-and-measurements)
 - [Where requests came from](#where-requests-came-from)
 - [Reports and tests](#reports-and-tests)
+- [The films in the pictures](#the-films-in-the-pictures)
 
 ## The base
 
@@ -91,7 +92,7 @@ Patch names such as `kodi-9110` or `linux-9935` are files of the version in whos
 
 ### Look, start and boot
 
-- **Estuary**, Kodi's skin (phil65 and Team Kodi): the player information of Hades is made from its files for every skin, with four of its images.
+- **Estuary**, Kodi's skin (phil65 and Team Kodi): the player information of Hades is made from its files for every skin, with two of its images.
 - **Jost**, a typeface by indestructible type*: the name of the build in its pictures.
 - **Noto** (the Noto project): nine fonts of Noto Sans, the fallback fonts of Kodi for the scripts that its own fonts do not have, and, since 3.0, Noto Sans Symbols 2, for symbols, as Kodi's `master` takes it.
 - **HarfBuzz** and **GNU FriBidi**: since 3.0, the letters of the screens before the interface, in every script and direction.
@@ -265,3 +266,21 @@ Thanks to curttard for suggesting SDR menus in BT.2020 and asking how to tell wh
 For 3.0, thanks to [none12ragh](https://github.com/hadesdevls/LibreELEC-Hades/issues/73) for the Dolby Vision block of a new monitor; to [pjg and Thomiehawk](https://github.com/hadesdevls/LibreELEC-Hades/issues/75) for the report and the logs of the silence after a pause; to [tleanon](https://github.com/hadesdevls/LibreELEC-Hades/issues/76) for the sound of a NUC 11 through its converter; to [ameyap17, COMPsmith and mkelm326](https://github.com/hadesdevls/LibreELEC-Hades/issues/56) for Dolby Vision on the converters of a NUC 8 and of an OptiPlex; to [tianiue](https://github.com/hadesdevls/LibreELEC-Hades/issues/48) for the sound of a virtual machine that starts again; to [thec0re3](https://github.com/hadesdevls/LibreELEC-Hades/issues/66) for asking to start another system from Hades; and to [VViktorr](https://github.com/hadesdevls/LibreELEC-Hades/issues/77) for the RAID of an AMD motherboard.
 
 skull-01 and dtop129 reported to CroqueMr's build two faults that Hades fixed in its own way: the keys that a Blu-ray Java disc kept for the whole film, and the colors of SDR videos made in BT.2020.
+
+## The films in the pictures
+
+The pictures of LibreELEC Hades in the README, in `docs` and in the notes of a release show open films, which their authors let anyone use. They are samples only: no film comes with LibreELEC Hades, and the people who made them have no part in it and do not endorse it.
+
+| Film | Whose it is | License |
+| --- | --- | --- |
+| *Cosmos Laundromat* (2015): [poster](https://commons.wikimedia.org/wiki/File:CosmosLaundromatPoster.jpg) | CC-BY 2015, Blender Foundation, cloud.blender.org; by Andy Goralczyk and the Blender Foundation | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0) |
+| *Cosmos Laundromat*: the film that plays, and its Dolby Vision master | [Netflix Open Content](https://opencontent.netflix.com), from the film of the Blender Foundation | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0) |
+| *Sintel* (2010): [poster](https://commons.wikimedia.org/wiki/File:Sintel_poster.jpg) and [frame](https://commons.wikimedia.org/wiki/File:Sintel_1920x1080.png) | © copyright Blender Foundation, durian.blender.org | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0) |
+| *Tears of Steel* (2012): [poster](https://commons.wikimedia.org/wiki/File:Tos-poster.png) and [frame](https://commons.wikimedia.org/wiki/File:Tears_of_Steel_frame_01_2a.jpg) | (CC) Blender Foundation, Project Mango | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0) |
+| *Big Buck Bunny* (2008): [poster](https://commons.wikimedia.org/wiki/File:Big_buck_bunny_poster_big.jpg) | (c) copyright Blender Foundation, www.bigbuckbunny.org | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0) |
+| *Spring* (2019): [poster](https://commons.wikimedia.org/wiki/File:Spring2019AlphaPosterBlender.jpg) | Blender Foundation | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0) |
+| *Sprite Fright* (2021): [poster](https://commons.wikimedia.org/wiki/File:Sprite_Fright-movie_poster.jpg) | Blender Studio | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0) |
+| *Elephants Dream* (2006): [poster](https://commons.wikimedia.org/wiki/File:ElephantsDreamPoster.jpg) | Bassam Kurdali, Andy Goralczyk and the Blender Foundation | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0) |
+| *Coffee Run* (2020): [poster](https://commons.wikimedia.org/wiki/File:Coffee_Run-movie_poster.png) | Hjalti Hjalmarsson (Blender Cloud) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0) |
+
+What was changed: the pictures were made smaller or cropped and are seen under the menus, and *Cosmos Laundromat* was encoded again as Dolby Vision profile 8.1, with the light of each shot from its own master. Where a picture shows a disc with an enhancement layer, a TV, a receiver or a projector, those values are an example, and its caption says so.

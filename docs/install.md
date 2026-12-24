@@ -17,6 +17,11 @@ A USB drive of 8 GB or more is enough; a USB SSD runs more smoothly than a stick
 
 Run `LibreELEC-Hades-Installer.exe`. It lists your drives with their model, size and serial number, asks you to type a word before it touches anything, writes the image, and checks what it wrote. It can also update LibreELEC Hades on a drive without touching your settings, [move it to another disk](#move-to-another-disk) with everything it has (since 3.0), download a release (*Download...*, the newest or an earlier one that has not been withdrawn, kept only when it matches the signed list), restart the PC once into LibreELEC Hades, and remove LibreELEC Hades. It speaks 15 languages.
 
+<p align="center">
+  <img alt="The installer for Windows: the version it installs, signed and complete, the drives to choose from, and what happens to the one you choose" src="images/installer-windows.png" width="760">
+  <br><sub>The installer for Windows. The drives in it are an example.</sub>
+</p>
+
 The program alone is enough. Since 3.0, with no image next to it, its main button is *Download and install* (*Download and update* on a drive that has LibreELEC Hades): it gets the newest release, checks its signature and its checksum, and goes on with the drive that you chose, with the same question before anything is erased.
 
 ## With Linux
@@ -89,6 +94,11 @@ A drive made so starts with Secure Boot turned off. For Secure Boot, use the ins
 4. **Tell LibreELEC Hades about your display.** *Your display* says what it found (the display, what it takes, a sound bar or receiver in between, the TV remote over HDMI-CEC) and asks only whether it is a projector (and how bright) and whether you want HDR videos as HDR or SDR. Going on without an answer changes nothing.
 
 **If the TV shows nothing,** your phone can say why, and ask for a picture that any TV shows. Open the installer on a computer, choose the drive in *Tools*, then *The TV shows nothing*, and read its code with the camera of the phone ([how](diagnostics.md#a-key-for-a-phone-that-was-never-let-in), since 3.0).
+
+<p align="center">
+  <img alt="The first start of LibreELEC Hades: the eclipse, and the language to choose from a list" src="images/first-start.jpg" width="760">
+  <br><sub>The first page of the wizard: the language.</sub>
+</p>
 
 <p align="center">
   <img alt="The boot menu of LibreELEC Hades: the eclipse on the right, and four entries with a line each: Start LibreELEC Hades, Start and see the disks of the PC, Try without saving anything and Install on a disk, with the ring that counts the wait of 5 seconds" src="images/boot-menu.png" width="760">

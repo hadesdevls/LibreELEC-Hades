@@ -21,6 +21,11 @@ Changes to the boot menu that you ask for in the settings are made at the next s
 
 Since 3.0, *Settings > LibreELEC > System > Seal > Protection* is one choice for the whole of it. Each part has its own setting below it, for whoever wants to choose.
 
+<p align="center">
+  <img alt="The settings of LibreELEC Hades on the System page: the protection, the seal of this start, the notices of what starts by itself and the memory protection" src="images/protection.jpg" width="760">
+  <br><sub><i>Protection</i> and the settings below it, in the Hades look.</sub>
+</p>
+
 | Protection | The seal, and the questions at the start | A notice of what is new and starts by itself | A question before it starts | Memory protection with the internal disks shown |
 | --- | --- | --- | --- | --- |
 | **As it comes** | On | On | Off | Off |

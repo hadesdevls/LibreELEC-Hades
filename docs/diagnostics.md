@@ -80,7 +80,7 @@ A folder that an earlier version wrote before its filter took the names of Bluet
 
 A system on a disk inside the PC may have no USB drive to plug in. A diagnostic report (`hades-report-<date>-<time>.zip`) and the line of *Share my results* (`hades-results.txt`) are kept in `/storage/logfiles`, which can be taken over the home network:
 
-- **File sharing (Samba):** off by default. Turn on *Settings > LibreELEC > Services > Samba > Enable Samba*: it then shows the address to open, the user and the password, and *How to connect* under the switch shows them again at any time. From another computer, open the share **Logfiles** (on Windows, `\\<name of this system>\Logfiles` in File Explorer). Opening it also adds the log of the session through the filter of the diagnostics, as `filtered-log-<date>.zip`.
+- **File sharing (Samba):** off by default. Turn on *Settings > LibreELEC > Services > Samba > Enable Samba*: it then shows the address to open, the user and the password, and *How to connect* under the switch shows them again at any time. From another computer, open the share **Logfiles** (on Windows, `\\<name of this system>\Logfiles` in File Explorer). Opening it also adds the log of the session through the filter of the diagnostics, as `filtered-log-<date>-<time>.zip`.
 - **SSH:** *Settings > LibreELEC > Services > SSH*; the files are in `/storage/logfiles`. With the recommended network access, SSH accepts only keys until root has a password of its own.
 
 What the diagnostics saved at each start is on the boot partition, which the network does not reach: *Create a diagnostic report* puts it into the report (the newest starts first, 16 MB at most). The dialogs that find no USB drive (the report, *Copy the diagnostics to a USB drive*, *Share my results* and the clip of the A/B comparison) say where the file is and how to take it.
@@ -107,6 +107,11 @@ Since 3.0. A phone is let in at the TV, which is of no use when the TV shows not
 
 **With the installer.** The installers for Windows and for Linux make it, also on a disk inside the PC.
 
+<p align="center">
+  <img alt="The tools of the installer for Windows, among them the one for when the TV shows nothing" src="images/installer-tools.png" width="760">
+  <br><sub>The tools of the installer for Windows. The drive in it is an example.</sub>
+</p>
+
 1. Turn Hades off. Plug its USB drive into a computer and open the [installer](install.md) there. If Hades is on a disk inside the PC, start the other system of that PC and open it there.
 2. In *Tools*, choose the drive, then *The TV shows nothing* and *Make the code*.
 3. Read the code with the camera of the phone. The page that opens does not load yet, because Hades is not on: leave it open.
@@ -125,7 +130,7 @@ The page of the installer has the address of the code below it, for a phone that
 
    In Linux or macOS: `echo "key=$(head -c 16 /dev/urandom | base64 | tr -d = | tr +/ -_)"`. Do not think of the letters yourself: that is the one thing that another person could guess.
 3. Send this address to the phone, for example in a message to yourself, with the 22 letters after the `#`: `http://libreelec.local:8421/#<the 22 letters>`. If you gave the system another name (*Settings > LibreELEC > System > System Name*), it is that name in the place of `libreelec`.
-4. Put the drive back, turn the PC on, wait a minute, and open the address in the phone, which has to be on the same home network as the PC.
+4. Put the drive back, turn the PC on, wait two minutes (five at the first start of an installation), and open the address in the phone, which has to be on the same home network as the PC.
 
 If the phone does not find that name, look for the address of the PC in the page of your router (the list of devices that are connected) and open `http://<that address>:8421/#<the 22 letters>`. That happens with older phones, with a VPN or a private DNS turned on in the phone, and with networks that keep their devices apart, such as many for guests. Where two devices of the network have the same name, the PC answers as `libreelec-2.local`.
 
@@ -283,7 +288,7 @@ The lines of the Dolby Vision output start with `DVBridge:`. The ones that tell 
 | `CEC: the connection to the adapter ... is open: the keys of the TV's remote are taken from now on ...` | The keys of the TV remote are taken from the start; a later line says when the TV answered that it is on. `CEC: nothing answers on the line of the adapter ...` says that a line is left alone, and is asked again every 30 seconds |
 | `BootOption: ... names i915.pcon_hd_audio (HADES_BOOT_OPTION): the setting "audiooutput.hadespconaudio" is offered` | A DisplayPort to HDMI converter (a USB-C hub or adapter) is behind a port of Intel graphics, and *Surround sound through this USB-C adapter or hub* is shown. The kernel log names the converter (`HADES_BOOT_OPTION i915.pcon_hd_audio: a DisplayPort to HDMI converter is behind this port ...`) |
 
-In the kernel log (`dmesg`, or `journal-kernel` of the diagnostics), the lines of this version that tell most: on Intel graphics, `HDMI mode set: ...` for each HDMI mode set (the timing, the TMDS clock, the format and depth, and whether the link is scrambled), and `HPD came back ... ms ago from a drop that no modeset of this output explains: the port was kept off ...` where a receiver dropped its signal (`i915.hdmi_relink_off_ms`, 300 by default; 0 turns it off), and `Sink's TMDS config lost ... ms after its link was set up again after a drop of HPD (its status: ...): the port is kept off ...` where the receiver lost the setup of that link again a few seconds later (what it reports of the link it gets: clock detected, channels locked, scrambling seen), and `Sink's SCDC at look 1 after a hotplug: ...` with what the display says of a link above 340 MHz after each hot-plug event, and what is done about it (`i915.hdmi_descrambling`); on AMD graphics, the same as `SCDC at look 1 after a hot-plug event: ...` (`amdgpu.hdmi_descrambling`), `passive DisplayPort dual-mode adaptor: ...; no EDID came from the display through it ...` where a display behind such an adapter gave no EDID; and the wait of the driver of the ASUS Xonar sound cards for the NVIDIA driver. With the diagnostic switch on, `previous-boot/not-returned.txt` lists the drivers that a start that hung was starting.
+In the kernel log (`dmesg`, or `journal-kernel` of the diagnostics), the lines that tell most: on Intel graphics, `HDMI mode set: ...` for each HDMI mode set (the timing, the TMDS clock, the format and depth, and whether the link is scrambled), and `HPD came back ... ms ago from a drop that no modeset of this output explains: the port was kept off ...` where a receiver dropped its signal (`i915.hdmi_relink_off_ms`, 300 by default; 0 turns it off), and `Sink's TMDS config lost ... ms after its link was set up again after a drop of HPD (its status: ...): the port is kept off ...` where the receiver lost the setup of that link again a few seconds later (what it reports of the link it gets: clock detected, channels locked, scrambling seen), and `Sink's SCDC at look 1 after a hotplug: ...` with what the display says of a link above 340 MHz after each hot-plug event, and what is done about it (`i915.hdmi_descrambling`); on AMD graphics, the same as `SCDC at look 1 after a hot-plug event: ...` (`amdgpu.hdmi_descrambling`), `passive DisplayPort dual-mode adaptor: ...; no EDID came from the display through it ...` where a display behind such an adapter gave no EDID; and the wait of the driver of the ASUS Xonar sound cards for the NVIDIA driver. With the diagnostic switch on, `previous-boot/not-returned.txt` lists the drivers that a start that hung was starting.
 
 ## The player information
 
