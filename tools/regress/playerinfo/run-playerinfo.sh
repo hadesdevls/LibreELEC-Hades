@@ -177,8 +177,10 @@ PY
   rg_log "$L" $RG_PY "$HERE/validate_hades_dialog.py" "$K"
   v=$(rg_pass "$L" '^generated pages: all checks passed')
   rg_item validate-hades-dialog "$(rg_say "$v")" "$(rg_rest "$v")"
+  local HADES_PAGES="system/hades addons/skin.estuary/xml/DialogPlayerProcessInfo.xml addons/skin.estuary/xml/Variables.xml
+    addons/skin.estuary/language/resource.language.en_gb/strings.po addons/resource.language.en_gb/resources/strings.po"
   M=$RG_W/hd-mut
-  copy "$M" system/hades addons/skin.estuary/language/resource.language.en_gb/strings.po addons/resource.language.en_gb/resources/strings.po || rg_fail "copy"
+  copy "$M" $HADES_PAGES || rg_fail "copy"
   n=$(grep -o -m1 '\$VAR\[[A-Za-z0-9_]*\]' "$M/system/hades/DialogHadesPlayerInfo.xml" | head -n 1)
   L=$RG_W/logs/validate-hades-dialog-mutant.log
   if [ -n "$n" ] && $RG_PY -c "import sys; p, o = sys.argv[1:3]; t = open(p, encoding='utf-8').read(); open(p, 'w', encoding='utf-8').write(t.replace(o, '\$VAR[HadesNoSuchVariable]', 1))" "$M/system/hades/DialogHadesPlayerInfo.xml" "$n"; then
@@ -188,9 +190,20 @@ PY
       "a copy of the generated dialog with $n made \$VAR[HadesNoSuchVariable]: exit $v; $(grep -a -m1 'HadesNoSuchVariable' "$L" | cut -c1-100)"
   else rg_item validate-hades-dialog-mutant FAILED "no \$VAR in the generated dialog to change"; fi
   rg_rm "$M"
+  # one where "not known" is said also where the light of the scene is known, over it
+  M=$RG_W/hd-over
+  copy "$M" $HADES_PAGES || rg_fail "copy"
+  L=$RG_W/logs/validate-hades-dialog-over.log
+  if $RG_PY -c "import sys; p = sys.argv[1]; t = open(p, encoding='utf-8').read(); a = '<label>\$ADDON[skin.estuary 51853]</label>'; i = t.index('<visible>String.IsEmpty(Window(Home).Property(hades.dv.l1))', t.index(a)); open(p, 'w', encoding='utf-8').write(t[:i] + '<visible>!' + t[i + 9:])" "$M/system/hades/DialogHadesPlayerInfo.xml"; then
+    rg_log "$L" $RG_PY "$HERE/validate_hades_dialog.py" "$M"
+    v=$(rg_exit "$L")
+    rg_item validate-hades-dialog-over "$([ "$v" = 1 ] && grep -a -q 'drawn one over the other' "$L" && echo PASSED || echo FAILED)" \
+      "a copy of the generated dialog with \"not known\" where the light is known: exit $v; $(grep -a -m1 'drawn one over' "$L" | cut -c1-150)"
+  else rg_item validate-hades-dialog-over FAILED "no \"not known\" of the light in the generated dialog to change"; fi
+  rg_rm "$M"
   # and a copy of system/hades where the first control that runs PlayerControl(HadesDVOutput) closes the dialog instead
   M=$RG_W/hd-out
-  copy "$M" system/hades addons/skin.estuary/language/resource.language.en_gb/strings.po addons/resource.language.en_gb/resources/strings.po || rg_fail "copy"
+  copy "$M" $HADES_PAGES || rg_fail "copy"
   L=$RG_W/logs/validate-hades-dialog-output.log
   if $RG_PY -c "import sys; p = sys.argv[1]; t = open(p, encoding='utf-8').read(); assert 'PlayerControl(HadesDVOutput)' in t; open(p, 'w', encoding='utf-8').write(t.replace('PlayerControl(HadesDVOutput)', 'Close', 1))" "$M/system/hades/DialogHadesPlayerInfo.xml"; then
     rg_log "$L" $RG_PY "$HERE/validate_hades_dialog.py" "$M"
@@ -201,7 +214,7 @@ PY
   rg_rm "$M"
   # and one where the first control that runs PlayerControl(HadesUpscaler) closes the dialog instead
   M=$RG_W/hd-ups
-  copy "$M" system/hades addons/skin.estuary/language/resource.language.en_gb/strings.po addons/resource.language.en_gb/resources/strings.po || rg_fail "copy"
+  copy "$M" $HADES_PAGES || rg_fail "copy"
   L=$RG_W/logs/validate-hades-dialog-upscaler.log
   if $RG_PY -c "import sys; p = sys.argv[1]; t = open(p, encoding='utf-8').read(); assert 'PlayerControl(HadesUpscaler)' in t; open(p, 'w', encoding='utf-8').write(t.replace('PlayerControl(HadesUpscaler)', 'Close', 1))" "$M/system/hades/DialogHadesPlayerInfo.xml"; then
     rg_log "$L" $RG_PY "$HERE/validate_hades_dialog.py" "$M"

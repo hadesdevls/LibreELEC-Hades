@@ -145,5 +145,26 @@ ESTUARY = ROOT + 'addons/skin.estuary/xml/'
 for f in [H + 'DialogHadesPlayerInfo.xml', H + 'HadesIncludes.xml'] + [ESTUARY + f for f in ('DialogPlayerProcessInfo.xml', 'Variables.xml')]:
     for words in nested(open(f, encoding='utf-8').read()):
         fails.append('%s: a value inside of the words of another is shown as it is written: %s' % (os.path.basename(f), words[:160]))
+
+
+# two texts of the same place, shown by the same conditions, are drawn one over the other ("not known" over the value that
+# is known: its condition has to be the opposite one)
+def over_another(xml):
+    root = ET.fromstring(xml)
+    for q in root.iter():
+        places = {}
+        for c in q.findall('control'):
+            if c.get('type') != 'label' or not (c.findtext('label') or '').strip():
+                continue
+            at = tuple((c.findtext(k) or '').strip() for k in ('left', 'top', 'right', 'bottom', 'align'))
+            when = tuple(sorted((v.text or '').strip() for v in c.findall('visible')))
+            if (at, when) in places:
+                yield places[at, when], c.findtext('label')
+            places[at, when] = c.findtext('label')
+
+
+for f in (H + 'DialogHadesPlayerInfo.xml', ESTUARY + 'DialogPlayerProcessInfo.xml'):
+    for one, other in over_another(open(f, encoding='utf-8').read()):
+        fails.append('%s: drawn one over the other: %s and %s' % (os.path.basename(f), one[:100], other[:100]))
 print('FAILED %d\n  ' % len(fails) + '\n  '.join(fails) if fails else 'generated pages: all checks passed (%d variables, %d maps)' % (len(defined), len(maps)))
 sys.exit(1 if fails else 0)
