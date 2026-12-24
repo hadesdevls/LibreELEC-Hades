@@ -2,7 +2,7 @@
 // Copyright (C) 2026-present Hades
 //
 // The page: its sections, and where each thing goes on a phone, a tablet and a wide screen. page.css has the shapes.
-import {el, set, fill, draw, hide, button, icon, shortcut, covered, shut, say} from './dom.js';
+import {el, set, fill, draw, hide, button, icon, shortcut, covered, shut, say, snugly} from './dom.js';
 import {state, keyed, level, watch, hurry, picture} from './link.js';
 import {start, gate} from './enter.js';
 import {about, tongues} from './about.js';
@@ -104,9 +104,9 @@ async function build() {
   const dock = docked && [focusBox(), disc(), keys(shell)];
   set(app, {class: ['in', docked ? 'docked' : '', `on-${one.id}`].join(' ')});
   app.replaceChildren(
-    el('nav', {class: 'rail', 'aria-label': t('sections')}, el('span', {class: 'ecl'}), ...shown.map(tab),
+    snugly(el('nav', {class: 'rail', 'aria-label': t('sections')}, el('span', {class: 'ecl'}), ...shown.map(tab),
       level() >= 3 && !alone && button({name: t('find'), icon: 'search', class: 'end', run: shell.find}),
-        button({name: t('about'), icon: computer() ? 'laptop' : 'phone', class: 'end', run: more})),
+        button({name: t('about'), icon: computer() ? 'laptop' : 'phone', class: 'end', run: more}))),
     el('div', {class: 'body'},
       el('header', {class: 'head'}, el('span', {class: 'ecl'}), el('div', {class: 'where'}, 'Hades', name),
         level() >= 3 && !alone && button({name: t('find.setting'), icon: 'search', bare: true, class: 'round sys', run: shell.find}),
@@ -114,7 +114,7 @@ async function build() {
           'aria-current': s.id === section ? 'page' : null, run: () => shell.open(s.id)})),
         button({name: t('about'), icon: computer() ? 'laptop' : 'phone', bare: true, class: 'round sys', run: more})), main),
     ...dock ? [el('aside', {class: 'dock', 'aria-label': t('remote')}, ...dock.map(p => p.node))] : [],
-    el('div', {class: 'nav'}, mini, feet.length > 1 && el('nav', {class: 'tabs', 'aria-label': t('sections')}, ...feet.map(tab))),
+    el('div', {class: 'nav'}, mini, feet.length > 1 && snugly(el('nav', {class: 'tabs', 'aria-label': t('sections')}, ...feet.map(tab)))),
     lost);
   parts.push(...dock || [], {update() {
     set(name, {text: state.tv?.name || ''});

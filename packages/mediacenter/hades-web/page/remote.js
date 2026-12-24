@@ -3,7 +3,7 @@
 //
 // The remote control: what has the focus on the TV, the disc (arrows, OK, and the volume around it) and the keys. It is
 // a section of its own, and stays beside the others on a wide screen.
-import {el, set, svg, button, icon, shortcut, covered, draw, hide} from './dom.js';
+import {el, set, svg, button, icon, shortcut, covered, draw, hide, snug, snugly} from './dom.js';
 import {state, level, order, picture, isBusy} from './link.js';
 import {act} from './act.js';
 import {plain, plays} from './now.js';
@@ -91,8 +91,8 @@ export function disc() {
       e.currentTarget.blur();
     press('ok');
   }}});
-  const hub = el('div', {class: 'hub', role: 'group', 'aria-label': t('arrows')},
-    key('u', 'up', 'up'), key('r', 'right', 'right'), key('d', 'down', 'down'), key('l', 'left', 'left'), ok);
+  const hub = snugly(el('div', {class: 'hub', role: 'group', 'aria-label': t('arrows')},
+    key('u', 'up', 'up'), key('r', 'right', 'right'), key('d', 'down', 'down'), key('l', 'left', 'left'), ok));
   const vol = (cls, by, name, drawing) =>
     held(button({name: t(name), icon: drawing, bare: true, class: `volk ${cls}`, run: () => louder(by)}), () => louder(by));
   const less = vol('a', -1, 'volume.down', 'minus'), more = vol('b', 1, 'volume.up', 'plus');
@@ -212,14 +212,17 @@ export function focusBox() {
 export function keys({write, dark}) {
   const key = (name, drawn, run, more = {}) => button({name: t(name), icon: drawn, run, ...more});
   const pp = key('play', 'play', () => act('playpause')), mute = key('mute', 'speaker', () => act('mute'));
-  const node = el('div', {class: 'keys'},
+  const node = snugly(el('div', {class: 'keys'},
     key('back', 'back', () => act('back')), key('home', 'home', () => act('home')),
     key('options', 'options', () => act('options')), key('info', 'info', () => act('info')),
-    pp, key('keyboard', 'key', () => write(true)), mute, key('dark', 'moon', dark));
+    pp, key('keyboard', 'key', () => write(true)), mute, key('dark', 'moon', dark)));
   return {node, update() {
-    const on = state.now?.s === 'play';
+    const on = state.now?.s === 'play', name = on ? t('pause') : t('play');
     draw(pp, on ? 'pause' : 'play');
-    set(pp.lastChild, {text: on ? t('pause') : t('play')});
+    if (pp.lastChild.textContent !== name) {
+      set(pp.lastChild, {text: name});
+      snug(node);
+    }
     set(pp, {disabled: !plays()});
     set(mute, {'aria-pressed': String(!!state.vol?.muted)});
     set(mute, {disabled: state.vol?.form === 'theirs'});

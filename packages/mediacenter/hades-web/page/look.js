@@ -171,7 +171,8 @@ export function save(told) {
 /** What says that something is being tried, with its two ways out */
 export function saving(told) {
   const node = el('div', {class: 'save', role: 'status', hidden: true}, el('span', {text: t('trying')}),
-    button({name: t('undo'), class: 'btn', run: () => order('trydrop')}), button({name: t('save'), class: 'btn on', run: () => save(told())}));
+    el('div', {class: 'ways'}, button({name: t('undo'), class: 'btn', run: () => order('trydrop')}),
+      button({name: t('save'), class: 'btn on', run: () => save(told())})));
   return {node, update() {
     hide(node, !Object.keys(state.pic?.try || {}).length);
   }};

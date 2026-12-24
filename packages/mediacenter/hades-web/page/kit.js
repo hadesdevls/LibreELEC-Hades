@@ -3,7 +3,7 @@
 //
 // The controls that the sections share. Each one is {node, set(...)}: what it shows is given to it with set(), and it
 // touches only what changes. What it does is given to it with run.
-import {el, set, fill, hide, button, icon, sheet, shut, say, buzz, draw} from './dom.js';
+import {el, set, fill, hide, button, icon, sheet, shut, say, buzz, draw, snug, snugly} from './dom.js';
 import {state, inTouch} from './link.js';
 import {locale, t} from './text.js';
 
@@ -223,11 +223,14 @@ export function stepper({less, more, by}) {
     buzz(8);
     by(n);
   }});
-  return {node: el('div', {class: 'big3'}, press(less, 'minus', -1),
-    el('div', {class: 'num', role: 'status'}, big, small), press(more, 'plus', 1)),
-  set(text, help) {
-    set(big, {text});
+  const node = snugly(el('div', {class: 'big3'}, press(less, 'minus', -1),
+    el('div', {class: 'num', role: 'status'}, big, small), press(more, 'plus', 1)), '.num');
+  return {node, set(text, help) {
     set(small, {text: help});
+    if (big.textContent !== text) {
+      set(big, {text});
+      snug(node, '.num');
+    }
   }};
 }
 

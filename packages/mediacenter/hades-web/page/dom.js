@@ -41,6 +41,29 @@ export function fill(node, key, make) {
   node.replaceChildren(...[make()].flat(9).filter(one => one));
   return true;
 }
+/**
+ * Names that have a place of a size: where a language has a word that is wider than its place, the letters of all of them
+ * are made smaller, the same for each (page.css: --snug), and never less than what the bars of the phones themselves have:
+ * what is wider yet goes on in another line, and is not cut.
+ */
+const LEAST = 10;
+export function snug(box, which = 'button') {
+  const names = [...box.querySelectorAll(which)].map(b => b.querySelector('span:not(.i)') || b).filter(n => n.clientWidth);
+  box.style.removeProperty('--snug');
+  set(box, {'data-snug': null});
+  const [most, name] = names.reduce((all, n) => n.scrollWidth / n.clientWidth > all[0] ? [n.scrollWidth / n.clientWidth, n] : all, [1]);
+  if (!name)
+    return;
+  const least = LEAST / parseFloat(getComputedStyle(name).fontSize), wanted = Math.floor(98 / most) / 100;
+  box.style.setProperty('--snug', Math.max(least, wanted));
+  set(box, {'data-snug': wanted < least ? 'least' : null});
+}
+/** ... each time that the box has another size, and once the letter of the page is there */
+export function snugly(box, which) {
+  new ResizeObserver(() => snug(box, which)).observe(box);
+  document.fonts.ready.then(() => snug(box, which));
+  return box;
+}
 /** The icon of something that has one already */
 export const draw = (node, name) => shows.get(node) !== name && (shows.set(node, name), node.querySelector('svg.i').replaceWith(icon(name)));
 
