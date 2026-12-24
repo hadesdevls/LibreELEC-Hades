@@ -17,6 +17,14 @@ PKG_DEPENDS_TARGET+=" hades-fonts"
 PKG_LONGDESC="A free and open source cross-platform media player."
 PKG_BUILD_FLAGS="+speed"
 
+# Keep the Kodi install stamp in sync with the optional skin on Generic.
+PKG_HADES_SKIN="no"
+if [ "${PROJECT}" = "Generic" ] && listcontains "${SKINS}" "Hades"; then
+  PKG_HADES_SKIN="yes"
+  PKG_DEPENDS_TARGET+=" Python3:host"
+  PKG_STAMP+=" optional-skin.hades"
+fi
+
 if [ "${TARGET_ARCH}" = "arm" ]; then
   PKG_BUILD_FLAGS+=" -gold"
 fi
@@ -522,6 +530,10 @@ post_makeinstall_target() {
 
   if [ "${DRIVER_ADDONS_SUPPORT}" = "yes" ]; then
     xmlstarlet ed -L --subnode "/addons" -t elem -n "addon" -v "script.program.driverselect" ${ADDON_MANIFEST}
+  fi
+  if [ "${PKG_HADES_SKIN}" = "yes" ]; then
+    "${TOOLCHAIN}/bin/python3" -I -B "${PKG_DIR}/scripts/optional-hades-skin.py" \
+      "${ADDON_MANIFEST}" || die "Could not register the Hades skin"
   fi
 
   # more binaddons cross compile badness meh

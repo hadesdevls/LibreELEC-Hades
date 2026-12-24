@@ -67,7 +67,7 @@ Jost, by indestructible type* (The Jost Project Authors, https://github.com/inde
 
     6343b70971000b04c5d401c96ae08ce371086135e999d5e1e1413039c0213076  Jost-VariableFont_wght.ttf
 
-It is here as the source of the pictures; the image of the build holds only the pictures.
+Jost is the source typeface of the pictures. The optional Hades skin also includes the unchanged font file and its license.
 
 The pictures and the script are this project's own work, under the licence of the recipe (GPL-2.0-or-later).
 

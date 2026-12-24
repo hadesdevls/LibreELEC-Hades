@@ -1,0 +1,342 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Hades
+"""Exercise both host tools on staged inputs without modifying either input."""
+
+import argparse
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+PACKAGE = Path(__file__).resolve().parents[1]
+KODI = PACKAGE.parent / "kodi"
+BRAND = KODI / "brand"
+REGISTER = KODI / "scripts/optional-hades-skin.py"
+STAGE = PACKAGE / "stage.py"
+ENTRY = b'  <addon optional="true">skin.hades</addon>\n'
+BRAND_FILES = {
+    "fonts/Jost-VariableFont_wght.ttf": "src/Jost-VariableFont_wght.ttf",
+    "fonts/Jost-OFL.txt": "src/OFL.txt",
+    "resources/hades.png": "icon256x256.png",
+}
+
+
+def check(ok, detail):
+    if not ok:
+        raise AssertionError(detail)
+
+
+def invoke(tool, *args, failure=None):
+    result = subprocess.run([sys.executable, "-I", "-B", tool, *args],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    if failure is None:
+        check(result.returncode == 0, result.stderr.decode())
+    else:
+        check(result.returncode != 0 and failure.encode() in result.stderr,
+              (failure, result.returncode, result.stderr))
+    return result.stdout
+
+
+def hashes(root):
+    paths = {}
+    for path in root.rglob("*"):
+        check(not path.is_symlink(), path)
+        if path.is_file():
+            paths[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).digest()
+    return paths
+
+
+def check_registration(tmp, system, before):
+    setting = ET.parse(system / "settings/settings.xml").find(".//setting[@id='lookandfeel.skin']")
+    check(setting.findtext("default") == "skin.estuary", "default skin")
+    original = (system / "addon-manifest.xml").read_bytes()
+    manifest = tmp / "addon-manifest.xml"
+    pristine = original if before else original.replace(ENTRY, b"")
+    manifest.write_bytes(pristine)
+    invoke(REGISTER, manifest)
+    installed = manifest.read_bytes()
+    if not before:
+        check(installed == original, "staged manifest differs from registered manifest")
+    check(installed.count(ENTRY) == 1 and installed.replace(ENTRY, b"") == pristine,
+          "registration must leave other add-ons intact")
+    root = ET.fromstring(installed)
+    skins = [(a.text, a.get("optional")) for a in root.findall("addon")
+             if a.text in ("skin.estuary", "skin.hades")]
+    check(skins == [("skin.estuary", None), ("skin.hades", "true")], skins)
+    check(any(a.text == "service.libreelec.settings" and a.get("optional") != "true"
+              for a in root.findall("addon")), "LibreELEC settings must remain required")
+    for invalid, reason in [(installed, "duplicate Hades"),
+                            (installed.replace(ENTRY, b"  <addon>skin.hades</addon>\n"),
+                             "duplicate Hades"),
+                            (pristine.replace(b"skin.estuary", b"missing"), "required Estuary"),
+                            (pristine.replace(b"<addon>skin.estuary",
+                                              b'<addon optional="true">skin.estuary'),
+                             "required Estuary")]:
+        manifest.write_bytes(invalid)
+        invoke(REGISTER, manifest, failure=reason)
+        check(manifest.read_bytes() == invalid, "manifest changed after rejection")
+    print("OK optional registration, duplicate and required add-on checks, Estuary default")
+
+
+def check_catalogs(estuary, skin):
+    # Compare complete stanzas independently of the package's numeric-ID filter.
+    paths = sorted(estuary.glob("language/*/strings.po"))
+    english = "resource.language.en_gb"
+    check(len(paths) == 75, "review changes to the installed language set")
+    by_locale = {}
+    for path in paths:
+        local_file = skin / path.relative_to(estuary)
+        source = path.read_bytes().split(b"\n\n")
+        stanzas = local_file.read_bytes().rstrip(b"\n").split(b"\n\n")
+        expected = [source[0]]
+        local_ids = set()
+        for chunk in source[1:]:
+            for line in chunk.splitlines():
+                match = re.fullmatch(rb'msgctxt "#([0-9]+)"', line)
+                if match and 31000 <= int(match[1]) <= 31999:
+                    local_ids.add(int(match[1]))
+                    expected.append(chunk.rstrip(b"\n"))
+        check(stanzas == expected, local_file)
+        check(len(local_ids) == len(stanzas) - 1 and local_ids, path)
+        by_locale[path.parent.name] = local_ids
+    check(all(ids == by_locale[english] for ids in by_locale.values()), "missing translations")
+    print(f"OK {len(paths)} languages, {sum(map(len, by_locale.values()))} local PO entries")
+    return by_locale[english]
+
+
+def check_assets(estuary, skin, system, local):
+    addon = ET.parse(skin / "addon.xml").getroot()
+    check(addon.get("id") == "skin.hades", "wrong add-on id")
+    check(f'PKG_VERSION="{addon.get("version")}"' in (PACKAGE / "package.mk").read_text(),
+          "skin and recipe versions differ")
+    check([a.attrib for a in addon.findall("requires/import")] ==
+          [{"addon": "xbmc.gui", "version": "5.18.0"}], "unexpected dependency")
+    resolutions = addon.findall("extension[@point='xbmc.gui.skin']/res")
+    check(len(resolutions) == 8 and [r.get("aspect") for r in resolutions
+                                   if r.get("default") == "true"] == ["16:9"], "resolutions")
+    check(addon.findtext("extension[@point='xbmc.addon.metadata']/assets/icon") ==
+          "resources/hades.png", "skin icon")
+    fonts = ET.parse(skin / "xml/Font.xml").findall("fontset")
+    check({font.get("id") for font in fonts} == {"Default", "Arial"}, "font sets")
+    for font in fonts:
+        names = {entry.text for entry in font.findall("font/name")}
+        check({"font10", "font12", "font13", "font13_title", "font16caps",
+               "font23_title", "font24_title"} <= names, "settings font names")
+        for file in font.findall("font/filename"):
+            check((skin / "fonts" / file.text).is_file() or
+                  (system.parent / "media/Fonts" / file.text).is_file(), file.text)
+    for key in ("HadesOvAudioOutVar", "HadesAudioOutVar"):
+        xpath = f".//variable[@name='{key}']"
+        original = ET.parse(estuary / "xml/Variables.xml").find(xpath)
+        current = ET.parse(skin / "xml/Variables.xml").find(xpath)
+        check(original is not None and current is not None and
+              [(v.get("condition"), v.text) for v in original] ==
+              [(v.get("condition"), v.text) for v in current], key)
+    settings = (skin / "xml/Settings.xml").read_text()
+    check("RunAddon(service.libreelec.settings)" in settings and
+          "System.AddonIsEnabled(service.libreelec.settings)" in settings, "settings entry")
+    check((skin / "xml/Home.xml").is_file() and (skin / "xml/SkinSettings.xml").is_file(),
+          "home and skin settings")
+    for path in skin.rglob("*"):
+        if path.suffix in {".xml", ".xsp"}:
+            ET.parse(path)
+    documents = "\n".join(path.read_text() for path in (skin / "xml").glob("*.xml"))
+    for name in re.findall(r"special://skin/([\w./-]+\.(?:xsp|png|jpg))", documents):
+        check((skin / name).is_file(), name)
+    names = set(re.findall(r"hades/([\w.-]+\.png)", documents))
+    check(names and names == {p.name for p in (skin / "media/hades").glob("*.png")},
+          "missing or unused Hades artwork")
+    common = (estuary / "language/resource.language.en_gb/strings.po").read_text()
+    common_ids = set(re.findall(r'^msgctxt "#(\d+)"', common, re.MULTILINE))
+    references = set(re.findall(r"\$ADDON\[skin\.estuary (\d+)\]", documents))
+    check(references and references <= common_ids, "shared strings")
+    local_refs = set(map(int, re.findall(r"\$LOCALIZE\[(31\d{3})\]", documents)))
+    check(local_refs and local_refs <= local, "local skin strings")
+    print(f"OK {len(names)} textures, {len(references)} shared and {len(local_refs)} local IDs")
+
+
+def check_titles(home, fonts):
+    # Measure the actual text in the active font. Character counts do not
+    # predict wrapping across languages. Only long titles need a second line.
+    check({f.get("id") for f in fonts.findall("./fontset")} >= {"Default", "Arial"}, "font sets")
+    for family in fonts.findall("./fontset"):
+        by_name = {c.findtext("name"): c for c in family.findall("font")}
+        large, small = (by_name[key] for key in ("HadesTitle", "HadesLongTitle"))
+        check(large.findtext("filename") == small.findtext("filename") and
+              int(large.findtext("size")) > int(small.findtext("size")) > 0,
+              f"title fonts in {family.get('id')}")
+    for key, name in ((28108, "HadesHeroTitle"), (28109, "HadesRailTitle")):
+        entries = [c for c in home.iter("control") if c.findtext("label") == f"$VAR[{name}]"]
+        check(len(entries) == 3, f"{name} title variants")
+        probe, single, wrapped = entries
+        test = f"Integer.IsGreater(Container({key}).NumPages,1)"
+        check(probe.get("type") == "textbox" and probe.get("id") == str(key) and
+              probe.findtext("visible") == "false" and probe.findtext("font") == "HadesTitle" and
+              len({c.findtext("width") for c in entries}) == 1, f"{name} measure")
+        check(single.get("type") == "label" and single.findtext("visible") == "!" + test and
+              single.findtext("font") == probe.findtext("font") and
+              single.findtext("scroll", "false") == "false", f"{name} single")
+        scroll = wrapped.find("autoscroll")
+        check(wrapped.get("type") == "textbox" and wrapped.findtext("visible") == test and
+              wrapped.findtext("font") == "HadesLongTitle" and
+              int(wrapped.findtext("height")) >= 120 and
+              int(wrapped.findtext("top")) + int(wrapped.findtext("height")) <= 166 and
+              scroll is not None and scroll.text == "true" and int(scroll.get("delay")) >= 6000,
+              f"{name} wrapped")
+    captions = [c for c in home.iter("control") if c.findtext("label") == "$VAR[HadesCardName]"]
+    check(len(captions) == 4 and all(c.findtext("scroll") == "false" for c in captions),
+          "stable card titles")
+    for measure, source in ((28110, 28101), (28111, 28104)):
+        item = f"Container({source}).ListItem."
+        title = f"$INFO[{item}Title]"
+        prefix = f"$LOCALIZE[20373] $INFO[{item}Season]    $LOCALIZE[20359] $INFO[{item}Episode]"
+        compact = f"$INFO[{item}Season,,×]$INFO[{item}Episode,,   ]"
+        visible = f"String.IsEqual({item}DBType,episode) + "
+        long = f"Integer.IsGreater(Container({measure}).NumPages,1)"
+        labels = {c.get("id") or c.findtext("visible"): c for c in home.iter("control")
+                  if c.findtext("label", "").endswith(title)}
+        check(str(measure) in labels and visible + "!" + long in labels and visible + long in labels,
+              f"episode title options {source}")
+        probe, full, short = labels[str(measure)], labels[visible + "!" + long], labels[visible + long]
+        check(probe.get("type") == "textbox" and probe.findtext("visible") == "false" and
+              full.findtext("label") == probe.findtext("label") == prefix + "     " + title and
+              short.findtext("label") == compact + title and short.findtext("scroll") == "true" and
+              len({(c.findtext("font"), c.findtext("width")) for c in (probe, full, short)}) == 1,
+              f"episode title contents {source}")
+
+
+def check_home(home, includes):
+    # A second PlayMedia can seek to the old bookmark even if Kodi already
+    # has this title open. The action, caption and glyph must change together.
+    resume = home.findall(".//control[@id='28101']")
+    check(len(resume) == 1, "resume control")
+    item = "Container(28101).ListItem."
+    playing = f"Player.HasVideo + {item}IsPlaying"
+    commands = [(a.get("condition"), a.text) for a in resume[0].findall("onclick")]
+    shared = f"![{playing}] + "
+    valid_id = f"Integer.IsGreater({item}DBID,0) + "
+    series = f"Integer.IsGreater({item}TVShowDBID,0) + !String.IsEmpty({item}Season) + "
+    check(commands == [
+        (playing, "Fullscreen"),
+        (shared + valid_id + f"String.IsEqual({item}DBType,movie)",
+         f"PlayMedia(videodb://movies/titles/$INFO[{item}DBID],resume)"),
+        (shared + series + valid_id + f"String.IsEqual({item}DBType,episode)",
+         f"PlayMedia(videodb://tvshows/titles/$INFO[{item}TVShowDBID]/"
+         f"$INFO[{item}Season]/$INFO[{item}DBID],resume)"),
+    ], "resume actions")
+    for name, current, other in (
+            ("HadesResumeLabel", "$LOCALIZE[244]", "$LOCALIZE[13404]"),
+            ("HadesResumeIcon", "hades/fullscreen.png", "hades/play.png")):
+        values = includes.findall(f"./variable[@name='{name}']/value")
+        check([(v.get("condition"), v.text) for v in values] == [(playing, current), (None, other)],
+              name)
+    # Missing art and a stale URL are distinct. Keep the title and year for
+    # the first case, and a local image if asynchronous loading fails.
+    scene = "special://skin/media/hades/meridian.png"
+    pictures = [x for x in home.iter("control") if x.findtext("texture") == "$VAR[HadesBackdrop]"]
+    check(len(pictures) == 1 and pictures[0].findtext("aspectratio") == "scale" and
+          pictures[0].find("texture").get("fallback") == scene and
+          pictures[0].find("texture").get("background") == "true", "backdrop texture")
+    paths = includes.findall("./variable[@name='HadesBackdrop']/value")
+    check(len(paths) == 3 and paths[-1].get("condition") is None and paths[-1].text == scene and
+          all("!Skin.HasSetting(no_fanart)" in v.get("condition", "") for v in paths[:-1]),
+          "backdrop selection")
+    cards = home.findall(".//control[@id='28104']")
+    check(len(cards) == 1, "movie and episode shelf")
+    for state in ("itemlayout", "focusedlayout"):
+        labels = [c for c in resume[0].findall(f"./{state}//control")
+                  if c.findtext("label") == "$VAR[HadesResumeLabel]"]
+        check(len(labels) == 2 and all(c.findtext("textcolor") and
+              c.findtext("textcolor") == c.findtext("selectedcolor") for c in labels),
+              f"{state} resume contrast")
+        artwork = cards[0].findall(f"./{state}//control[@type='image']")
+        for key in ("fanart", "thumb", "poster"):
+            field = f"ListItem.Art({key})"
+            images = [c for c in artwork if c.findtext("texture") == f"$INFO[{field}]"]
+            check(len(images) == 1 and images[0].find("texture").get("fallback") == scene and
+                  images[0].find("texture").get("background") == "true" and
+                  f"!String.IsEmpty({field})" in images[0].findtext("visible", ""),
+                  f"{state} {key} fallback")
+        captions = cards[0].findall(f"./{state}//control[@type='label']")
+        year = [c.findtext("visible") for c in captions if c.findtext("label") == "$INFO[ListItem.Year]"]
+        titles = [c.findtext("visible") for c in captions if c.findtext("label") == "$VAR[HadesCardName]"]
+        check(len(year) == 1 and year[0] and sorted(titles) == sorted([year[0], f"![{year[0]}]"]),
+              f"{state} text-only card")
+
+
+def check_failures(tmp, estuary, skin):
+    sentinel = hashes(skin)
+    invoke(STAGE, "install", estuary, BRAND, skin, failure="expected a fresh")
+    check(hashes(skin) == sentinel, "existing output modified")
+    missing = tmp / "absent/skin.hades"
+    invoke(STAGE, "install", tmp / "missing", BRAND, missing, failure="missing or linked")
+    check(not missing.exists(), "output survived a missing source")
+    # Even a change masked by the overlay must stop the build.
+    copy = tmp / "skin.estuary"
+    shutil.copytree(estuary, copy)
+    home = copy / "xml/Home.xml"
+    home.write_bytes(home.read_bytes() + b"\n")
+    invoke(STAGE, "install", copy, BRAND, missing, failure="estuary changed")
+    home.unlink()
+    home.symlink_to(estuary / "xml/Home.xml")
+    invoke(STAGE, "install", copy, BRAND, missing, failure="unexpected entry")
+    for name in ("icon256x256.png", "src/Jost-VariableFont_wght.ttf", "src/OFL.txt"):
+        source = tmp / "brand" / name
+        source.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(BRAND / name, source)
+    license_file = tmp / "brand/src/OFL.txt"
+    license_file.write_bytes(license_file.read_bytes() + b"\n")
+    invoke(STAGE, "install", estuary, tmp / "brand", missing, failure="overlay changed")
+    check(not missing.exists(), "output survived a rejected input")
+    print("OK stale output, missing base, masked change, link and altered font license rejected")
+
+
+def exercise(tmp, estuary, system, before):
+    check_registration(tmp, system, before)
+    original = hashes(estuary)
+    addon_dir = tmp / "addons"
+    skin = addon_dir / "skin.hades"
+    check(not skin.exists(), "unexpected preexisting installation")
+    for family, path in (("estuary", estuary), ("overlay", BRAND)):
+        inventory = invoke(STAGE, "inventory", family, path)
+        check(inventory == (PACKAGE / f"{family}.sha256").read_bytes(), family)
+    invoke(STAGE, "install", estuary, BRAND, skin)
+    check(list(addon_dir.iterdir()) == [skin], "another add-on was installed")
+    actual = hashes(skin)
+    expected = original.copy()
+    expected.update(hashes(PACKAGE / "overlay"))
+    for path, brand in BRAND_FILES.items():
+        expected[path] = hashlib.sha256((BRAND / brand).read_bytes()).digest()
+    notice = "HADES-LICENSE.txt"
+    expected[notice] = hashlib.sha256((PACKAGE / notice).read_bytes()).digest()
+    check(actual.keys() == expected.keys(), "incomplete or unexpected files")
+    for name, sha in expected.items():
+        if not name.startswith("language/"):
+            check(actual[name] == sha, name)
+        check((skin / name).stat().st_mode & 0o777 == 0o644, name)
+    print(f"OK {len(actual)} staged files including themes, playlists, fonts and notices")
+    local = check_catalogs(estuary, skin)
+    check_assets(estuary, skin, system, local)
+    home = ET.parse(skin / "xml/Home.xml")
+    check_titles(home, ET.parse(skin / "xml/Font.xml"))
+    check_home(home, ET.parse(skin / "xml/Includes.xml"))
+    print("OK Home title layout, playback actions, contrast and missing artwork")
+    check_failures(tmp, estuary, skin)
+    check(hashes(estuary) == original, "Estuary changed")
+    print("OK Estuary unchanged")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("estuary", type=Path)
+    parser.add_argument("system", type=Path)
+    parser.add_argument("--before-registration", action="store_true",
+                        help="the supplied system predates registration of the Hades skin")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as work:
+        exercise(Path(work), args.estuary.absolute(), args.system.absolute(),
+                 args.before_registration)
