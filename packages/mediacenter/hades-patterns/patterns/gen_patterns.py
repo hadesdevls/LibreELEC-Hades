@@ -6,7 +6,8 @@ pictures with an RPU each), every pattern a chapter of its own, and patterns.jso
 regions and their codes). And one more of Dolby Vision, "Dolby Vision black": the patterns near black, mastered
 for 4000 cd/m2, brighter than the peak any TV declares, so that a TV that maps the picture itself maps them and
 applies to them the black adjustment of Hades (videoscreen.hadesdvblackstep, which moves the trim offset of the
-metadata; issue #37: a TV applies trims only to a video mastered brighter than its own target). Runs at build time on the build host: x265 encodes, the rest is Python of this
+metadata; issue #37: a TV applies trims only to a video mastered brighter than its own target). And two for the
+trials of a way of sending a signal (CWinSystemGbm::RunDVTrial()): one card in Dolby Vision, and in HDR10+. Runs at build time on the build host: x265 encodes, the rest is Python of this
 directory and of the clips of "Check this setup" (hades-check: card.py, hevc.py, mkv.py, dovi.py), standard
 library only. Deterministic: the same bytes on every run.
 
@@ -55,6 +56,10 @@ FORMATS = [
     {"id": "converter", "label": "Dolby Vision converter test", "file": "hades-converter-dv81.mkv",
      "width": 3840, "height": 2160, "bits": 10, "signal": "pq", "matrix": 9, "transfer": 16,
      "primaries": 9, "dovi_profile": 8},
+    # (the same card in HDR10+: the trial of "HDR10+ over DisplayPort")
+    {"id": "hdr10plus", "label": "HDR10+ trial", "file": "hades-trial-hdr10plus.mkv",
+     "width": 3840, "height": 2160, "bits": 10, "signal": "pq", "matrix": 9, "transfer": 16,
+     "primaries": 9, "hdr10plus": True},
 ]
 
 # grid of 1920x1080 (as card.py): rectangles in grid pixels, multiples of 8, doubled at 3840x2160
@@ -325,6 +330,53 @@ def light(f, bg, rects):
     return peak, mean, l1
 
 
+def hdr10plus(f, bg, rects):
+    """the HDR10+ metadata of a picture of PQ, as they are coded: {field: value}; one window, no tone curve and
+    no target, all measured on the picture. The places of 5 and 10 % of the distribution are those of application
+    version 1: a luminance (99.99th percentile), and the percentage of pixels up to 100 cd/m2"""
+    pixels = []
+    for codes, n in areas(f, bg, rects).items():
+        rgb = [card.pq_eotf(min(max(e, 0.0), 1.0)) for e in rgbp_of(codes, f)]
+        pixels.append((rgb, 0.2627 * rgb[0] + 0.6780 * rgb[1] + 0.0593 * rgb[2], n))
+    total = float(sum(n for _, _, n in pixels))
+    coded = lambda nits: int(math.floor(nits * 10.0 + 0.5))  # 1/100000 of 10000 cd/m2
+
+    def at(key, q):
+        seen = 0
+        for v, n in sorted((key(p), p[2]) for p in pixels):
+            seen += n
+            if seen >= q * total:
+                return coded(v)
+
+    most, luma = (lambda p: max(p[0])), (lambda p: p[1])
+    spread = {p: at(most, (99.98 if p == 99 else p) / 100.0) for p in (1, 5, 10, 25, 50, 75, 90, 95, 99)}
+    spread[5] = at(luma, 0.9999)
+    spread[10] = int(100.0 * sum(p[2] for p in pixels if luma(p) <= 100.0) / total + 0.5)
+    return {"maxscl": [coded(max(p[0][c] for p in pixels)) for c in range(3)],
+            "average_maxrgb": coded(sum(most(p) * p[2] for p in pixels) / total),
+            "distribution": [[p, spread[p]] for p in sorted(spread)]}
+
+
+def hdr10plus_nal(m):
+    """... as an HEVC prefix SEI message (user data registered by ITU-T T.35, SMPTE ST 2094-40 with application
+    identifier 4 and version 1; the syntax as FFmpeg's libavutil/hdr_dynamic_metadata.c reads it)"""
+    w = dovi.BitWriter()
+    for n, v in ((8, 0xB5), (16, 0x003C), (16, 0x0001), (8, 4), (8, 1), (2, 1),
+                 (27, 0), (1, 0)):  # one window; no targeted display, no actual peak of one
+        w.u(n, v)
+    for v in m["maxscl"] + [m["average_maxrgb"]]:
+        w.u(17, v)
+    w.u(4, len(m["distribution"]))
+    for percentage, v in m["distribution"]:
+        w.u(7, percentage)
+        w.u(17, v)
+    w.u(10, 0)  # fraction_bright_pixels
+    w.u(3, 0)  # no actual peak of the mastering display, no tone curve, no colour saturation mapping
+    w.align()
+    data = w.tobytes()
+    return bytes([hevc.SEI_PREFIX << 1, 1]) + dovi.emulation_prevent(bytes([4, len(data)]) + data + b"\x80")
+
+
 # ------------------------------------------------------------------------------------------ the files
 
 def encode(x265, f, pats, path, log, master_display=None, cll=None):
@@ -485,6 +537,11 @@ def make(f, pats, x265, out_dir, tmp):
                          "l6": {"max_luminance": card.rnd(mm["max_nits"], "L6"),
                                 "min_luminance": card.rnd(mm["min_nits"] * 10000, "L6"),
                                 "max_cll": cll[0], "max_fall": cll[1]}}
+    if f.get("hdr10plus"):
+        entry["hdr10plus"] = [hdr10plus(f, bg, rects) for _, bg, rects in pats]
+        for k, m in enumerate(entry["hdr10plus"]):  # before the first slice of its picture
+            first = next(i for i, n in enumerate(aus[k]) if hevc.nal_type(n) < 32)
+            aus[k] = aus[k][:first] + [hdr10plus_nal(m)] + aus[k][first:]
     path = os.path.join(out_dir, f["file"])
     write_mkv(path, f, hv, [hevc.length_prefixed(au) for au in aus], names,
               (f["matrix"], 1, f["transfer"], f["primaries"]), mastering, cll, dv)
@@ -514,7 +571,8 @@ def load_clips(d):
 
 
 def all_patterns(fid):
-    return {"sdr": patterns_sdr, "dv81black": patterns_black, "converter": converter_card}.get(fid, patterns_hdr)()
+    return {"sdr": patterns_sdr, "dv81black": patterns_black, "converter": converter_card,
+            "hdr10plus": converter_card}.get(fid, patterns_hdr)()
 
 
 def main():

@@ -30,7 +30,13 @@ import gen_patterns as g  # noqa: E402
 
 fails = 0
 # the peak of the mastering display of each format of HDR, in cd/m2: written here, not taken from gen_patterns.py
-PEAK = {"hdr10": 1000, "dv81": 1000, "dv81black": 4000, "converter": 1000}
+PEAK = {"hdr10": 1000, "dv81": 1000, "dv81black": 4000, "converter": 1000, "hdr10plus": 1000}
+# the metadata of the HDR10+ card, written here too: 3840x2160 with two patches of 100 cd/m2 (BT.709) of each
+# primary, on 3 cd/m2: in 1/100000 of 10000 cd/m2, so 1000 for 100 cd/m2 and 30 for the ground
+# (and 10 at 1 %: the bars of 0 cd/m2 are less than that, and the ones of 1 cd/m2 come next)
+PLUS = {"application version": 1, "num_windows": 1, "targeted_system_display_maximum_luminance": "0/1",
+        "distribution_maxrgb_percentage": [1, 5, 10, 25, 50, 75, 90, 95, 99],
+        "ground": 30, "white": 1000}
 
 
 def check(ok, what):
@@ -59,8 +65,8 @@ def main():
     meta = json.load(open(os.path.join(a.dir, "patterns.json"), encoding="utf-8"))
     check(meta["hold_ms"] == g.HOLD_MS, "patterns.json: hold of %d ms" % meta["hold_ms"])
     made = {e["format"]: e for e in meta["formats"]}
-    check(set(made) == {"sdr", "hdr10", "dv81", "dv81black", "converter"} and len(meta["formats"]) == 5,
-          "one file for each calibration format and the converter")
+    check(set(made) == {"sdr", "hdr10", "dv81", "dv81black", "converter", "hdr10plus"} and
+          len(meta["formats"]) == 6, "one file for each calibration format and the two trials")
     check(sorted(made) == sorted(f["id"] for f in g.FORMATS), "patterns.json lists %s" % ", ".join(sorted(made)))
     for f in g.FORMATS:
         e = made.get(f["id"])
@@ -70,9 +76,10 @@ def main():
         data = open(path, "rb").read()
         check(len(data) == e["bytes"] and hashlib.sha256(data).hexdigest() == e["sha256"],
               "%s: %d bytes, the SHA256 of patterns.json" % (e["file"], len(data)))
-        if f["id"] == "converter":
-            check(e["file"] == "hades-converter-dv81.mkv" and g.HOLD_MS >= 35000,
-                  "converter chart at the path Kodi plays, long enough for startup and confirmation")
+        if f["id"] in ("converter", "hdr10plus"):
+            check(e["file"] == {"converter": "hades-converter-dv81.mkv",
+                                "hdr10plus": "hades-trial-hdr10plus.mkv"}[f["id"]] and g.HOLD_MS >= 35000,
+                  "%s: the chart at the path Kodi plays, long enough for startup and confirmation" % f["id"])
             subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "converter_test.py"),
                             a.ffmpeg, path], check=True)
         pats = g.all_patterns(f["id"])
@@ -144,6 +151,30 @@ def main():
             check(smax == {g.dovi.pq_code12(peak)} and l6 == {int(peak)},
                   "%s: every RPU mastered for %g cd/m2: source_max_pq %s (%d), level 6 %s" %
                   (f["id"], peak, sorted(smax, key=str), g.dovi.pq_code12(peak), sorted(l6, key=str)))
+
+        # the HDR10+ metadata of each picture, as FFmpeg's HEVC decoder exports them; none in the others
+        plus = [d for x in fr for d in x.get("side_data_list", []) if "2094-40" in d.get("side_data_type", "")]
+        check(len(plus) == (n + 1 if f.get("hdr10plus") else 0), "%s: %d pictures with HDR10+ metadata" % (f["id"], len(plus)))
+        if f.get("hdr10plus"):
+            text = subprocess.run([a.ffprobe, "-v", "error", "-of", "default=nw=1", "-show_frames", "-show_entries",
+                                   "frame_side_data", path], capture_output=True, check=True, text=True).stdout
+            said = [x.split("=", 1) for x in text.splitlines() if "=" in x]
+            many = lambda key: [v for k, v in said if k == key]
+            coded = lambda key: [int(Fraction(v) * 100000) for v in many(key)]
+            dist = coded("distribution_maxrgb_percentile")
+            check(set(many("application version")) == {str(PLUS["application version"])} and
+                  set(many("num_windows")) == {str(PLUS["num_windows"])} and
+                  set(many("targeted_system_display_maximum_luminance")) == {PLUS["targeted_system_display_maximum_luminance"]} and
+                  not many("knee_point_x"), "hdr10plus: version 1, one window, no target and no tone curve")
+            check([int(v) for v in many("distribution_maxrgb_percentage")] ==
+                  PLUS["distribution_maxrgb_percentage"] * (n + 1), "hdr10plus: the nine places of the distribution")
+            near = lambda v, w: abs(v - w) <= max(1, 0.015 * w)
+            check(all(near(v, PLUS["white"]) for v in coded("maxscl")) and
+                  all(abs(v / 10.0 - e["max_fall"]) <= 0.51 for v in coded("average_maxrgb")),
+                  "hdr10plus: the brightest components %s, the average %s" % (coded("maxscl")[:3], coded("average_maxrgb")[:1]))
+            check(len(dist) == 9 * (n + 1) and dist[0] == 10 and near(dist[1], PLUS["white"]) and dist[2] == 100 and
+                  near(dist[4], PLUS["ground"]) and near(dist[8], PLUS["white"]) and
+                  dist[3:9] == sorted(dist[3:9]), "hdr10plus: the distribution %s" % dist[:9])
 
         # every sample
         pix = "yuv420p10le" if f["bits"] > 8 else "yuv420p"
