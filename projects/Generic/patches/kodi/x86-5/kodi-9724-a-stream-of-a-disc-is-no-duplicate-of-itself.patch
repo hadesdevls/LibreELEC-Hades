@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:29:15 +0000
+Subject: [PATCH] [Hades][Bluray] A stream of a disc is no duplicate of itself
+
+AddStream() leaves out a stream of a Blu-ray whose PID is already known, as
+the AC-3 core of a TrueHD track is. A stream that begins later than the film
+has no channels nor sampling rate until its first packet, and ReadInternal()
+adds it again with them: it was found among the known ones, as itself, set
+to be discarded, and nothing more was read of it. That is what happened to
+the sound of a picture-in-picture commentary.
+
+The film's own sound was not affected: one whose channels change in the
+middle of a title goes through the change of the program, which makes every
+stream anew (seen with a disc made for it, the same before and after).
+---
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 0be0485e543734529831143a7cae7b3e17ccef03..368b30145b3ba3017663cd06a2664e2fdbcb600c 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -5097,9 +5097,12 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+       }
+       stream->dvdNavId = pStream->id;
+ 
++      // Hades: a stream is not a duplicate of itself. One that begins later than the film has no
++      // channels nor sampling rate until its first packet, and is added again with them: it was
++      // found here, and nothing more was read of it
+       auto it = std::find_if(m_streams.begin(), m_streams.end(),
+-        [&stream](const std::pair<int, CDemuxStream*>& v)
+-        {return (v.second->dvdNavId == stream->dvdNavId) && (v.second->type == stream->type); });
++        [&stream, streamIdx](const std::pair<int, CDemuxStream*>& v)
++        {return v.first != streamIdx && (v.second->dvdNavId == stream->dvdNavId) && (v.second->type == stream->type); });
+ 
+       if (it != m_streams.end())
+       {
