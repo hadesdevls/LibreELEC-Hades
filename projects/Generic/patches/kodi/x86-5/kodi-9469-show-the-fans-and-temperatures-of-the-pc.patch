@@ -1,0 +1,440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:03:58 +0000
+Subject: [PATCH] [Hades][SystemInfo] Show the fans and temperatures of the PC
+
+System information > Hardware told the temperature of the processor and
+nothing else of the PC. The kernel gives more through hwmon, and the
+page had free lines for it.
+
+The page now also shows the temperature of the motherboard, of the
+memory modules and of each drive, by its model, and the speed of the
+fans. It only reads what the drivers that are loaded give: nothing is
+written, no driver is loaded and no fan is controlled.
+
+The chip of a motherboard has inputs that go nowhere on most boards, and
+they still give a number. So only what names itself is shown: a drive, a
+memory module, the input that the driver calls the temperature of the
+board. A number that cannot be a reading, and one that the driver marks
+as a fault, is left out. A fan that says 0 is shown for a graphics card,
+which has the input because it has the fan, and for a fan that has
+turned since Kodi started; the others are headers with nothing on them.
+
+The sensors are read on the job manager every two seconds while the page
+is open, because a drive can take its time to answer and the thread that
+draws the page also presents the frames of a video.
+---
+ xbmc/platform/linux/CMakeLists.txt   |   1 +
+ xbmc/platform/linux/HwmonSensors.h   | 257 +++++++++++++++++++++++++++
+ xbmc/windows/GUIWindowSystemInfo.cpp |  52 ++++++
+ xbmc/windows/GUIWindowSystemInfo.h   |  12 ++
+ 4 files changed, 322 insertions(+)
+ create mode 100644 xbmc/platform/linux/HwmonSensors.h
+
+diff --git a/xbmc/platform/linux/CMakeLists.txt b/xbmc/platform/linux/CMakeLists.txt
+index 31d4c17460bd85ff336fbc6be850f076b40b8286..b4de1e9703896e638a99ead811902b98d81180e5 100644
+--- a/xbmc/platform/linux/CMakeLists.txt
++++ b/xbmc/platform/linux/CMakeLists.txt
+@@ -14,6 +14,7 @@ set(HEADERS AppParamParserLinux.h
+             GPUInfoLinux.h
+             HadesBootState.h
+             HadesFirmwareBoot.h
++            HwmonSensors.h
+             OptionalsReg.h
+             PlatformLinux.h
+             SysfsPath.h
+diff --git a/xbmc/platform/linux/HwmonSensors.h b/xbmc/platform/linux/HwmonSensors.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d36d7ff4fee81dc1410f338b14c01a6e1fcf2bb
+--- /dev/null
++++ b/xbmc/platform/linux/HwmonSensors.h
+@@ -0,0 +1,257 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <optional>
++#include <set>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <utility>
++#include <vector>
++
++namespace KODI::PLATFORM::LINUX::HWMON
++{
++
++/*!
++ * \brief A fan or a temperature of the PC that the kernel gives (hwmon) and that can be named for
++ *        certain.
++ */
++struct Reading
++{
++  enum class Kind
++  {
++    BOARD, //!< the temperature of the motherboard; the name is that of the board
++    MEMORY, //!< the temperature of a memory module
++    FAN, //!< the speed of a fan in turns per minute; the name may be empty
++    DRIVE, //!< the temperature of a drive; the name is its model
++  };
++  Kind kind;
++  std::string name;
++  double value; //!< degrees Celsius, or turns per minute
++
++  bool operator==(const Reading&) const = default;
++};
++
++/*!
++ * \brief The fans and temperatures of the PC, read from the hwmon devices that the kernel has.
++ *
++ * It only reads: no driver is loaded for it, nothing is written and no fan is controlled. Many
++ * boards need a driver that nothing loads by itself, and then give nothing here.
++ *
++ * A chip of a motherboard has inputs that go nowhere on most boards, and they still give a number.
++ * So only what names itself is taken: a drive, a memory module, the input that the driver calls the
++ * temperature of the board. A number that cannot be one (a driver without a reading gives 0, 127 or
++ * a negative one), and one that the driver marks as a fault, is left out. An input of a fan that
++ * says 0 is a fan that stands still or a header with nothing on it: it is given only for a graphics
++ * card, whose driver has the input because the card has the fan, and for a fan that has turned
++ * since Kodi started. The temperatures of the processor and of the graphics have their own lines in
++ * Kodi.
++ */
++class CSensors
++{
++public:
++  explicit CSensors(std::string sys = "/sys") : m_sys(std::move(sys)) {}
++
++  //! In the order of Kind, and within one in the order of the kernel. One thread at a time.
++  std::vector<Reading> Read()
++  {
++    std::vector<Reading> readings;
++    for (const auto& device : Devices())
++    {
++      const std::string chip = Text(device + "/name").value_or("");
++      if (chip == "nvme" || chip == "drivetemp")
++      {
++        const std::string model = Text(device + "/device/model").value_or("");
++        const auto celsius = Temperature(device, 1);
++        if (celsius && !model.empty())
++          readings.push_back({Reading::Kind::DRIVE, model, *celsius});
++      }
++      else if (chip == "jc42" || chip == "spd5118")
++      {
++        if (const auto celsius = Temperature(device, 1))
++          readings.push_back({Reading::Kind::MEMORY, "RAM", *celsius});
++      }
++      else
++        ReadBoard(device, readings);
++      ReadFans(device, chip, readings);
++    }
++    std::ranges::stable_sort(readings, {}, &Reading::kind);
++    return readings;
++  }
++
++private:
++  static constexpr int CHANNELS = 16;
++  static constexpr double TEMPERATURE_MAX = 110.0;
++  static constexpr double FAN_MIN = 60.0;
++  static constexpr double FAN_MAX = 20000.0;
++
++  //! The hwmon devices, by their number
++  std::vector<std::string> Devices() const
++  {
++    std::vector<std::pair<int, std::string>> found;
++    std::error_code error;
++    std::filesystem::directory_iterator it(m_sys + "/class/hwmon", error);
++    for (; !error && it != std::filesystem::directory_iterator(); it.increment(error))
++    {
++      const std::string name = it->path().filename().string();
++      if (name.starts_with("hwmon"))
++        found.emplace_back(std::atoi(name.c_str() + 5), it->path().string());
++    }
++    std::ranges::sort(found);
++    std::vector<std::string> devices;
++    std::ranges::transform(found, std::back_inserter(devices),
++                           &std::pair<int, std::string>::second);
++    return devices;
++  }
++
++  //! The first line of an attribute, without the spaces around it; nothing where it cannot be read
++  static std::optional<std::string> Text(const std::string& path)
++  {
++    std::ifstream file(path);
++    std::string line;
++    if (!std::getline(file, line))
++      return std::nullopt;
++    constexpr std::string_view SPACE = " \t\r\n";
++    const size_t first = line.find_first_not_of(SPACE);
++    if (first == std::string::npos)
++      return std::string();
++    return line.substr(first, line.find_last_not_of(SPACE) - first + 1);
++  }
++
++  static std::optional<long> Number(const std::string& path)
++  {
++    const auto text = Text(path);
++    if (!text)
++      return std::nullopt;
++    long value = 0;
++    const char* end = text->data() + text->size();
++    const auto [last, error] = std::from_chars(text->data(), end, value);
++    if (error != std::errc() || last != end)
++      return std::nullopt;
++    return value;
++  }
++
++  //! \a input is temp1, fan2...: its driver says that it is broken or turned off
++  static bool Out(const std::string& input)
++  {
++    return Number(input + "_fault").value_or(0) != 0 || Number(input + "_enable").value_or(1) == 0;
++  }
++
++  static std::optional<double> Temperature(const std::string& device, int channel)
++  {
++    const std::string input = device + "/temp" + std::to_string(channel);
++    const auto millidegrees = Number(input + "_input");
++    if (!millidegrees || Out(input))
++      return std::nullopt;
++    const double celsius = static_cast<double>(*millidegrees) / 1000.0;
++    if (celsius <= 0.0 || celsius > TEMPERATURE_MAX)
++      return std::nullopt;
++    return celsius;
++  }
++
++  //! The temperature of the board: the first input with one of the names that drivers give to it
++  void ReadBoard(const std::string& device, std::vector<Reading>& readings) const
++  {
++    static constexpr std::array<std::string_view, 5> NAMES = {
++        "SYSTIN", "Motherboard", "Motherboard Temperature", "MB Temperature", "Ambient"};
++    for (int channel = 1; channel <= CHANNELS; ++channel)
++    {
++      const auto label = Text(device + "/temp" + std::to_string(channel) + "_label");
++      if (!label || std::ranges::find(NAMES, *label) == NAMES.end())
++        continue;
++      if (const auto celsius = Temperature(device, channel))
++      {
++        readings.push_back({Reading::Kind::BOARD, BoardName(*label), *celsius});
++        return;
++      }
++    }
++  }
++
++  //! The name of the board as its maker wrote it in the firmware, or the one of the sensor where
++  //! the maker left the text of the template
++  std::string BoardName(const std::string& sensor) const
++  {
++    static constexpr std::array<std::string_view, 7> TEMPLATES = {
++        "",     "default string", "to be filled by o.e.m.", "not applicable", "not specified",
++        "none", "unknown"};
++    const std::string name = Text(m_sys + "/class/dmi/id/board_name").value_or("");
++    std::string lower = name;
++    std::ranges::transform(lower, lower.begin(),
++                           [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; });
++    return std::ranges::find(TEMPLATES, lower) == TEMPLATES.end() ? name : sensor;
++  }
++
++  void ReadFans(const std::string& device, const std::string& chip, std::vector<Reading>& readings)
++  {
++    static constexpr std::array<std::string_view, 5> GRAPHICS = {"amdgpu", "radeon", "nouveau",
++                                                                 "i915", "xe"};
++    const bool graphics = std::ranges::find(GRAPHICS, chip) != GRAPHICS.end();
++    for (int channel = 1; channel <= CHANNELS; ++channel)
++    {
++      const std::string input = device + "/fan" + std::to_string(channel);
++      const auto turns = Number(input + "_input");
++      if (!turns || Out(input))
++        continue;
++      const auto rpm = static_cast<double>(*turns);
++      if (rpm >= FAN_MIN && rpm <= FAN_MAX)
++        m_turned.insert(input);
++      else if (rpm != 0.0 || !(graphics || m_turned.contains(input)))
++        continue;
++      readings.push_back(
++          {Reading::Kind::FAN, graphics ? "GPU" : Text(input + "_label").value_or(""), rpm});
++    }
++  }
++
++  std::string m_sys;
++  std::set<std::string> m_turned; //!< the fans that have turned
++};
++
++/*!
++ * \brief The lines that say \a readings: one for the board, one for the memory, one for the fans
++ *        (or more, where they do not fit in \a width characters) and one for each drive.
++ * \param fans the words before the speeds of the fans
++ * \param temperature the text of a temperature in degrees Celsius, in the unit of the user
++ */
++inline std::vector<std::string> Lines(const std::vector<Reading>& readings,
++                                      const std::string& fans,
++                                      size_t width,
++                                      const std::function<std::string(double)>& temperature)
++{
++  std::vector<std::string> lines;
++  std::optional<Reading::Kind> last;
++  for (const auto& reading : readings)
++  {
++    const bool fan = reading.kind == Reading::Kind::FAN;
++    std::string value;
++    if (fan)
++      value = (reading.name.empty() ? "" : reading.name + " ") +
++              std::to_string(static_cast<int>(reading.value)) + " rpm";
++    else
++      value = temperature(reading.value);
++    const bool together = last == reading.kind && reading.kind != Reading::Kind::DRIVE &&
++                          reading.kind != Reading::Kind::BOARD;
++    if (together && lines.back().size() + 2 + value.size() <= width)
++      lines.back() += ", " + value;
++    else
++      lines.push_back((fan ? fans : reading.name) + ": " + value);
++    last = reading.kind;
++  }
++  return lines;
++}
++
++} // namespace KODI::PLATFORM::LINUX::HWMON
+diff --git a/xbmc/windows/GUIWindowSystemInfo.cpp b/xbmc/windows/GUIWindowSystemInfo.cpp
+index 541570cfcdc6db7e4daffa1d13882213c5459ff6..368f365e7feb2a060686cb63e4baf6173c9635bc 100644
+--- a/xbmc/windows/GUIWindowSystemInfo.cpp
++++ b/xbmc/windows/GUIWindowSystemInfo.cpp
+@@ -9,12 +9,14 @@
+ #include "GUIWindowSystemInfo.h"
+ 
+ #include "GUIInfoManager.h"
++#include "LangInfo.h"
+ #include "ServiceBroker.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIMessage.h"
+ #include "guilib/GUIUtils.h"
+ #include "guilib/WindowIDs.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "jobs/JobManager.h"
+ #include "pvr/PVRManager.h"
+ #include "rendering/RenderSystem.h"
+ #include "resources/LocalizeStrings.h"
+@@ -24,8 +26,14 @@
+ #include "utils/ProductName.h"
+ #include "utils/StringUtils.h"
+ #include "utils/SystemInfo.h"
++#include "utils/Temperature.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <chrono>
++#include <functional>
++#include <memory>
++#include <utility>
++
+ constexpr int CONTROL_TEXT_START = 2;
+ constexpr int CONTROL_TEXT_END = 13; // 12 lines
+ 
+@@ -47,8 +55,27 @@ constexpr int CONTROL_GROUP_SYSTEM_BAR = 104;
+ constexpr int CONTROL_START = CONTROL_BT_STORAGE;
+ constexpr int CONTROL_END = CONTROL_BT_DONATE;
+ 
++#if defined(TARGET_LINUX)
++namespace
++{
++bool RunAside(std::function<void()> task)
++{
++  const auto jobs = CServiceBroker::GetJobManager();
++  return jobs && jobs->AddJob(new CLambdaJob<std::function<void()>>(std::move(task)), nullptr,
++                              CJob::PRIORITY_LOW) != 0;
++}
++} // namespace
++#endif
++
+ CGUIWindowSystemInfo::CGUIWindowSystemInfo(void) :
+     CGUIWindow(WINDOW_SYSTEM_INFORMATION, "SettingsSystemInfo.xml")
++#if defined(TARGET_LINUX)
++    ,
++    m_sensors([sensors = std::make_shared<KODI::PLATFORM::LINUX::HWMON::CSensors>()]
++              { return sensors->Read(); },
++              std::chrono::seconds(2),
++              RunAside)
++#endif
+ {
+   m_section = CONTROL_BT_DEFAULT;
+   m_loadType = KEEP_IN_MEMORY;
+@@ -251,6 +278,7 @@ void CGUIWindowSystemInfo::FrameMove()
+       if (cpuFreq > 0)
+         SetControlLabel(i++, "{} {}", 13284, SYSTEM_CPUFREQUENCY);
+     }
++    SetSensorLabels(i);
+   }
+ 
+   else if (m_section == CONTROL_BT_PVR)
+@@ -304,6 +332,30 @@ void CGUIWindowSystemInfo::SetControlLabel(int id, const char *format, int label
+   SET_CONTROL_LABEL(id, tmpStr);
+ }
+ 
++void CGUIWindowSystemInfo::SetSensorLabels(int id)
++{
++#if defined(TARGET_LINUX)
++  // Hades: the fans and temperatures of the PC (HwmonSensors.h), in the lines that are left, of
++  // which the skins show some 85 characters
++  const auto readings = m_sensors.Get(false);
++  if (!readings)
++    return;
++  const auto lines = KODI::PLATFORM::LINUX::HWMON::Lines(
++      *readings, CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13300), 85,
++      [](double celsius)
++      { return g_langInfo.GetTemperatureAsString(CTemperature::CreateFromCelsius(celsius)); });
++  for (const auto& line : lines)
++  {
++    if (id > CONTROL_TEXT_END)
++      break;
++    SET_CONTROL_LABEL(id++, line);
++  }
++  // (a sensor that was there and gives nothing now leaves no line behind)
++  while (id <= CONTROL_TEXT_END)
++    SET_CONTROL_LABEL(id++, "");
++#endif
++}
++
+ void CGUIWindowSystemInfo::LoadPrivacyPolicy()
+ {
+   if (!m_privacyPolicyLoaded)
+diff --git a/xbmc/windows/GUIWindowSystemInfo.h b/xbmc/windows/GUIWindowSystemInfo.h
+index 545793853d14584be8b9f7b2abb36bc80020c626..46df4b6cc89038164a0f7dc4981d1df8f7c59401 100644
+--- a/xbmc/windows/GUIWindowSystemInfo.h
++++ b/xbmc/windows/GUIWindowSystemInfo.h
+@@ -10,6 +10,12 @@
+ 
+ #include "guilib/GUIWindow.h"
+ 
++#if defined(TARGET_LINUX)
++#include "utils/BackgroundReading.h"
++
++#include "platform/linux/HwmonSensors.h"
++#endif
++
+ #include <string>
+ #include <vector>
+ 
+@@ -25,7 +31,13 @@ private:
+   void ResetLabels();
+   void SetControlLabel(int id, const char *format, int label, int info);
+   void LoadPrivacyPolicy();
++  void SetSensorLabels(int id);
+   std::vector<std::string> m_diskUsage;
+   bool m_privacyPolicyLoaded{false};
++#if defined(TARGET_LINUX)
++  //! Hades: the fans and temperatures of the PC, read away from the thread that draws: a drive can
++  //! take its time to answer
++  KODI::UTILS::CBackgroundReading<std::vector<KODI::PLATFORM::LINUX::HWMON::Reading>> m_sensors;
++#endif
+ };
+ 
