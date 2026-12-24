@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 8 Oct 2026 16:42:10 +0100
+Subject: [PATCH] [Video] Write all of a disc's entries to its nfo when
+ exporting.
+
+An export to separate files puts the entries of one file, as a disc's
+default and its playlists, into one nfo, but took them together only
+where they came one after the other. A movie's rows come in path order
+after its default, so another of its files could sort between, as a
+file extra between a disc's raw default and its playlists. The disc's
+playlists then made a second nfo of the same name, which was dropped,
+or written over the first.
+
+Gather each file's entries before writing them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a698d91b59c95653341d815bb3f1dbedec8f1114)
+
+Hades: with the names of this branch.
+---
+ xbmc/video/VideoDatabase.cpp          | 37 ++++++++++++++++---
+ xbmc/video/test/TestVideoDatabase.cpp | 53 +++++++++++++++++++++++++++
+ 2 files changed, 84 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 2f4b632579fb992a18e34d0df3eb33843f21caec..d8166bc2eca5095635922ce70c69e50c2eb9f941 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -72,6 +72,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdint>
++#include <iterator>
+ #include <map>
+ #include <memory>
+ #include <optional>
+@@ -11739,11 +11740,34 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
+ 
+         pDS3->next();
+       }
+-      pDS3->first();
++    }
++
++    // The rows of a file go into its one nfo together, but need not come one after the other (eg. a
++    // raw disc's default and its playlists, with a file extra sorting between them), so are gathered
++    std::vector<int> order;
++    order.reserve(total);
++    if (singleFile)
++    {
++      for (int row = 0; row < total; ++row)
++        order.emplace_back(row);
++    }
++    else
++    {
++      std::map<std::string, std::vector<int>, std::less<>> rowsOfFile;
++      std::vector<std::string> files;
++      for (int row = 0; row < total; ++row)
++      {
++        std::vector<int>& rows{rowsOfFile[versions[row].hash]};
++        if (rows.empty())
++          files.emplace_back(versions[row].hash);
++        rows.emplace_back(row);
++      }
++      for (const std::string& file : files)
++        std::ranges::copy(rowsOfFile[file], std::back_inserter(order));
+     }
+ 
+     CLog::LogF(LOGDEBUG, "Starting...");
+-    while (!pDS3->eof())
++    while (current < total)
+     {
+       // reset old skip state
+       bool bSkip = false;
+@@ -11753,16 +11777,17 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
+ 
+       // To be XML compliant multiple <movie> tags need to be enclosed in a <movies> tag
+       bool multiMovie{false};
+-      if (!singleFile && fileHashMap[versions[current].hash] > 1)
++      if (!singleFile && fileHashMap[versions[order[current]].hash] > 1)
+       {
+         TiXmlElement xmlMainElement("movies");
+         pMain = xmlDoc.InsertEndChild(xmlMainElement);
+         multiMovie = true;
+-        CLog::Log(LOGDEBUG, "Exporting multiple movies for file {}", versions[current].path);
++        CLog::Log(LOGDEBUG, "Exporting multiple movies for file {}", versions[order[current]].path);
+       }
+ 
+       do
+       {
++        pDS3->seek(order[current]);
+         CVideoInfoTag movie = GetDetailsForMovie(*pDS3, VideoDbDetailsAll);
+         // GetStreamDetails() replaces the runtime with the stream duration, so take the stored one
+         movie.SetDuration(GetDetailsForMovie(*pDS3).GetStaticDuration());
+@@ -11893,9 +11918,9 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
+             ExportActorThumbs(actorsDir, singlePath, movie, !singleFile, overwrite);
+         }
+ 
+-        pDS3->next();
+         current++;
+-      } while (!singleFile && !pDS3->eof() && versions[current - 1].hash == versions[current].hash);
++      } while (!singleFile && current < total &&
++               versions[order[current - 1]].hash == versions[order[current]].hash);
+ 
+       if (!singleFile)
+       {
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 24ef4ab7c59cb7d1b5eea3e972aff6411d845bb8..96e70bd63a3ca6b8d133645fcb493aa29ec0d56c 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -703,6 +703,59 @@ TEST_F(TestVideoDatabase, ExportToXMLWritesStoredRuntime)
+   EXPECT_EQ(22, runtime);
+ }
+ 
++// The entries of a disc share its nfo even where another of the movie's files sorts between them,
++// as a file extra's folder does between the disc's raw default and its playlists
++TEST_F(TestVideoDatabase, ExportToSeparateFilesKeepsADiscsEntriesTogether)
++{
++  const std::string root{
++      CSpecialProtocol::TranslatePath("special://temp/ExportDisc/Movie (2020)/")};
++  XFILE::CDirectory::RemoveRecursive(root);
++  const std::string bdmv{URIUtils::AddFileToFolder(root, "Disc 1", "BDMV")};
++  const std::string extras{URIUtils::AddFileToFolder(root, "Extras")};
++  for (const std::string& folder : {root, URIUtils::AddFileToFolder(root, "Disc 1"), bdmv,
++                                    URIUtils::AddFileToFolder(bdmv, "PLAYLIST"), extras})
++    ASSERT_TRUE(XFILE::CDirectory::Create(folder));
++  const std::string disc{URIUtils::AddFileToFolder(bdmv, "index.bdmv")};
++  const std::string trailer{URIUtils::AddFileToFolder(extras, "trailer.mkv")};
++  for (const std::string& file :
++       {disc, URIUtils::AddFileToFolder(bdmv, "PLAYLIST", "00801.mpls"), trailer})
++  {
++    XFILE::CFile out;
++    ASSERT_TRUE(out.OpenForWrite(file, true));
++    out.Close();
++  }
++
++  const int idMovie{AddMovie(disc)};
++  ASSERT_GT(idMovie, 0);
++  CFileItem version{URIUtils::GetBlurayPlaylistPath(disc, 801), false};
++  ASSERT_TRUE(m_db.AddVideoAsset(
++      VideoDbContentType::MOVIES, idMovie,
++      m_db.AddVideoVersionType("Extended", VideoAssetTypeOwner::USER, VideoAssetType::VERSION),
++      VideoAssetType::VERSION, version));
++  CFileItem extra{trailer, false};
++  ASSERT_TRUE(m_db.AddVideoAsset(
++      VideoDbContentType::MOVIES, idMovie,
++      m_db.AddVideoVersionType("Trailer", VideoAssetTypeOwner::AUTO, VideoAssetType::EXTRA),
++      VideoAssetType::EXTRA, extra));
++
++  m_db.ExportToXML(root, false);
++
++  CXBMCTinyXML doc;
++  const bool loaded{doc.LoadFile(URIUtils::AddFileToFolder(bdmv, "index.nfo"))};
++  std::vector<int> playlists;
++  for (const TiXmlElement* movie{loaded ? doc.RootElement()->FirstChildElement("movie") : nullptr};
++       movie; movie = movie->NextSiblingElement("movie"))
++  {
++    int playlist{-1};
++    XMLUtils::GetInt(movie, "playlist", playlist);
++    playlists.emplace_back(playlist);
++  }
++  XFILE::CDirectory::RemoveRecursive(CSpecialProtocol::TranslatePath("special://temp/ExportDisc/"));
++  ASSERT_TRUE(loaded);
++  EXPECT_EQ(2u, playlists.size());
++  EXPECT_NE(playlists.end(), std::ranges::find(playlists, 801));
++}
++
+ // The converted movie's file is kept as the version, so its streamdetails must be kept too
+ TEST_F(TestVideoDatabase, ConvertVideoToVersionKeepsStreamDetails)
+ {
