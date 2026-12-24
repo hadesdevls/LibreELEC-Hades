@@ -1,0 +1,573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:29:08 +0000
+Subject: [PATCH] [Hades][Storage] Read the disc from a job on Linux as well
+
+"Leave reading the disc to a job when the GUI polls" covered Windows. On
+Linux, listing the sources read every mounted disc on the GUI thread, and
+the first read of a Blu-ray opens it with libbluray and libaacs. The same
+read held the application thread when the disc was played on its own.
+
+The sources now list a disc by what is known of it, and a job reads it
+and has them listed again. A disc that arrives is read as soon as the OS
+has mounted it, so it is known when it is played. Whoever is about to use
+the disc still asks it: for the same Blu-ray that costs a stat.
+
+System.HasMediaBlurayPlaylist looked for the Blu-ray in the device node,
+which holds no BDMV folder, so it was never true on Linux. It now looks
+where the disc is mounted, from a job, and is forgotten with the disc.
+
+The tray waits for a read of the disc, which would keep it from being
+unmounted, and the application thread no longer waits for the unmount to
+look for storage events. A drive counts as one whether an event calls it
+/dev/sr0 or the tray /dev/cdrom.
+---
+ xbmc/filesystem/VirtualDirectory.cpp |   2 +-
+ xbmc/storage/DetectDVDType.cpp       |   4 +
+ xbmc/storage/MediaManager.cpp        | 239 ++++++++++++++++++++++++---
+ xbmc/storage/MediaManager.h          |  47 +++++-
+ 4 files changed, 259 insertions(+), 33 deletions(-)
+
+diff --git a/xbmc/filesystem/VirtualDirectory.cpp b/xbmc/filesystem/VirtualDirectory.cpp
+index 49bf8fad384c3802fb3498229c06cdd3878adaaa..6942c404abcd295f07802d7afe5baaef08f1678f 100644
+--- a/xbmc/filesystem/VirtualDirectory.cpp
++++ b/xbmc/filesystem/VirtualDirectory.cpp
+@@ -262,7 +262,7 @@ void CVirtualDirectory::GetSources(std::vector<CMediaSource>& shares) const
+       else
+       {
+         share.strStatus = CServiceBroker::GetMediaManager().GetDiskLabel(share.strPath);
+-        share.strDiskUniqueId = CServiceBroker::GetMediaManager().GetDiskUniqueId(share.strPath);
++        share.strDiskUniqueId = CServiceBroker::GetMediaManager().GetDiskUniqueId(share.strPath, true);
+         if (share.strPath.empty()) // unmounted CD
+         {
+           if (CServiceBroker::GetMediaManager().GetDiscPath() == "iso9660://")
+diff --git a/xbmc/storage/DetectDVDType.cpp b/xbmc/storage/DetectDVDType.cpp
+index fbfd22f7e531a508569e1e4a5295bab20351e3e9..87d83fe71846f3e19d2541356178f522514fbdf5 100644
+--- a/xbmc/storage/DetectDVDType.cpp
++++ b/xbmc/storage/DetectDVDType.cpp
+@@ -166,6 +166,7 @@ void CDetectDVDMedia::UpdateDvdrom()
+         CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+         // Discard the details of the disc that was in the drive
+         Clear();
++        CServiceBroker::GetMediaManager().DiscGone();
+         // Update drive state - under the lock, so readers cannot see the cleared
+         // disc info still paired with the previous drive state
+         m_DriveState = DriveState::OPEN;
+@@ -183,6 +184,7 @@ void CDetectDVDMedia::UpdateDvdrom()
+         m_DriveState = DriveState::NOT_READY;
+         // DVD-ROM in undefined state - discard the details of the old disc
+         Clear();
++        CServiceBroker::GetMediaManager().DiscGone();
+         waitLock.unlock();
+         CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_SOURCES);
+         CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+@@ -201,6 +203,7 @@ void CDetectDVDMedia::UpdateDvdrom()
+         m_DriveState = DriveState::CLOSED_NO_MEDIA;
+         // Nothing in the drive, so discard the details of the old disc
+         Clear();
++        CServiceBroker::GetMediaManager().DiscGone();
+         // Send Message to GUI that disc has changed
+         CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_SOURCES);
+         waitLock.unlock();
+@@ -221,6 +224,7 @@ void CDetectDVDMedia::UpdateDvdrom()
+           waitLock.unlock(); // Locking occurs in DetectMediaType()
+           // Detect ISO9660(mode1/mode2) or CDDA filesystem
+           DetectMediaType();
++          CServiceBroker::GetMediaManager().DiscArrived();
+           CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_SOURCES);
+           CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+           // Tell the application object that a new Cd is inserted
+diff --git a/xbmc/storage/MediaManager.cpp b/xbmc/storage/MediaManager.cpp
+index e7773c1a2c263115d1132885eb60c33cf1c25477..7f14b99f7a383a16de9de143c1f9aa5cdb5c8ee3 100644
+--- a/xbmc/storage/MediaManager.cpp
++++ b/xbmc/storage/MediaManager.cpp
+@@ -64,7 +64,9 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <chrono>
++#include <filesystem>
+ #include <string>
++#include <system_error>
+ #include <thread>
+ #include <vector>
+ 
+@@ -74,18 +76,31 @@ using namespace MEDIA_DETECT;
+ 
+ const char MEDIA_SOURCES_XML[] = { "special://profile/mediasources.xml" };
+ 
+-#if defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
++#ifdef HAS_OPTICAL_DRIVE
+ namespace
+ {
+-constexpr auto DRIVE_STATUS_RETRY_INTERVAL{std::chrono::seconds(2)};
+-/*! Windows does not always report a disc change made with the drive's own eject button, so even a
+-    stable state is confirmed now and then. One verify IOCTL, which does not spin the disc up */
+-constexpr auto DRIVE_STATUS_REFRESH_INTERVAL{std::chrono::seconds(10)};
+ /*! A disc with no label yet is still mounting, so it is read again soon */
+ constexpr auto MOUNTING_DISC_RETRY_INTERVAL{std::chrono::seconds(5)};
+ /*! A labelled disc that did not identify itself is usually a data disc, or a Blu-ray libbluray
+     cannot open - a stable condition, and each attempt can cost seconds on the main thread */
+ constexpr auto UNIDENTIFIED_DISC_RETRY_INTERVAL{std::chrono::seconds(60)};
++#ifndef TARGET_WINDOWS
++/*! How long the OS is given to mount a disc that the drive has just found, before it is read */
++constexpr auto DISC_MOUNT_TIMEOUT{std::chrono::seconds(10)};
++/*! How long the tray waits for a read of the disc, which would keep it from being unmounted */
++constexpr auto DISC_READ_TIMEOUT{std::chrono::seconds(10)};
++constexpr auto DISC_WAIT_INTERVAL{std::chrono::milliseconds(250)};
++#endif
++} // namespace
++#endif
++
++#if defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
++namespace
++{
++constexpr auto DRIVE_STATUS_RETRY_INTERVAL{std::chrono::seconds(2)};
++/*! Windows does not always report a disc change made with the drive's own eject button, so even a
++    stable state is confirmed now and then. One verify IOCTL, which does not spin the disc up */
++constexpr auto DRIVE_STATUS_REFRESH_INTERVAL{std::chrono::seconds(10)};
+ /*! How long a disc whose TOC could not be read is left alone before trying again - see GetCdInfo */
+ constexpr auto CDINFO_RETRY_INTERVAL{std::chrono::seconds(30)};
+ /*! A drive answers NOT_READY while it is busy, and goes on answering it once the drive itself
+@@ -142,6 +157,17 @@ bool IsSameDevice(const std::string& path1, const std::string& path2)
+ #ifdef HAS_OPTICAL_DRIVE
+ namespace
+ {
++/*! \brief One name for a drive, which an event calls /dev/sr0 and the tray /dev/cdrom */
++std::string DriveKey(const std::string& translatedDevicePath)
++{
++#ifndef TARGET_WINDOWS
++  std::error_code ec;
++  if (const auto device{std::filesystem::canonical(translatedDevicePath, ec)}; !ec)
++    return device.string();
++#endif
++  return translatedDevicePath;
++}
++
+ struct PostedWork
+ {
+   KODI::MESSAGING::ThreadMessageCallback message;
+@@ -798,7 +824,7 @@ DriveState CMediaManager::GetDriveStatusNow(const std::string& devicePath)
+ #ifdef HAS_OPTICAL_DRIVE
+ uint64_t CMediaManager::BumpDiscGeneration(const std::string& devicePath)
+ {
+-  const std::string strDevice{TranslateDevicePath(devicePath, false)};
++  const std::string strDevice{DriveKey(TranslateDevicePath(devicePath, false))};
+ 
+   std::unique_lock lock(m_muAutoSource);
+   return ++m_discGeneration[strDevice];
+@@ -806,7 +832,7 @@ uint64_t CMediaManager::BumpDiscGeneration(const std::string& devicePath)
+ 
+ uint64_t CMediaManager::DiscGeneration(const std::string& devicePath)
+ {
+-  const std::string strDevice{TranslateDevicePath(devicePath, false)};
++  const std::string strDevice{DriveKey(TranslateDevicePath(devicePath, false))};
+ 
+   std::unique_lock lock(m_muAutoSource);
+   return DiscGenerationLocked(strDevice);
+@@ -1007,12 +1033,20 @@ bool CMediaManager::RemoveCdInfo(const std::string& devicePath)
+ CMediaManager::DiscInfoCacheEntry CMediaManager::GetCachedDiscInfo(const std::string& mediaPath,
+                                                                    bool polling)
+ {
+-#if defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
++#ifdef HAS_OPTICAL_DRIVE
++#ifdef TARGET_WINDOWS
++  constexpr bool fromCache{true};
++#else
++  // Whoever is about to use the disc has it asked again. For the same Blu-ray that costs a stat
++  // (CBlurayDiscCache), and a disc that was changed without an event is noticed
++  const bool fromCache{polling};
++#endif
+   uint64_t generation{0};
+   {
+     std::unique_lock lock(m_discInfoSection);
+     const auto cached{m_mapDiscInfo.find(mediaPath)};
+-    if (cached != m_mapDiscInfo.end() && std::chrono::steady_clock::now() < cached->second.expires)
++    if (fromCache && cached != m_mapDiscInfo.end() &&
++        std::chrono::steady_clock::now() < cached->second.expires)
+       return cached->second;
+ 
+     if (polling)
+@@ -1021,9 +1055,20 @@ CMediaManager::DiscInfoCacheEntry CMediaManager::GetCachedDiscInfo(const std::st
+         CServiceBroker::GetJobManager()->Submit(
+             [this, mediaPath]()
+             {
+-              GetCachedDiscInfo(mediaPath);
+-              std::unique_lock lock(m_discInfoSection);
+-              m_discInfoFilling.erase(mediaPath);
++#ifndef TARGET_WINDOWS
++              // Not beside the thread that is still finding out what kind of disc it is
++              MEDIA_DETECT::CDetectDVDMedia::WaitMediaReady();
++#endif
++              [[maybe_unused]] const bool identified{!GetCachedDiscInfo(mediaPath).info.empty()};
++              {
++                std::unique_lock lock(m_discInfoSection);
++                m_discInfoFilling.erase(mediaPath);
++              }
++#ifndef TARGET_WINDOWS
++              // The sources that are on screen were listed without it
++              if (identified)
++                SendSourcesUpdate();
++#endif
+             },
+             CJob::PRIORITY_HIGH);
+       return cached != m_mapDiscInfo.end() ? cached->second : DiscInfoCacheEntry{};
+@@ -1032,6 +1077,14 @@ CMediaManager::DiscInfoCacheEntry CMediaManager::GetCachedDiscInfo(const std::st
+   }
+ #endif
+ 
++#if defined(HAS_OPTICAL_DRIVE) && !defined(TARGET_WINDOWS)
++  // One read of a disc at a time. The second one finds what the first left in CBlurayDiscCache,
++  // where it would open the same disc beside it
++  std::unique_lock readLock(m_discReadSection, std::defer_lock);
++  if (!URIUtils::IsRemote(mediaPath))
++    readLock.lock();
++#endif
++
+   // Reading the disc is slow, so this is done without holding m_discInfoSection
+   DiscInfoCacheEntry entry;
+   entry.info = GetDiscInfo(mediaPath);
+@@ -1059,14 +1112,14 @@ CMediaManager::DiscInfoCacheEntry CMediaManager::GetCachedDiscInfo(const std::st
+   }
+ #endif
+ 
+-#if defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
++#ifdef HAS_OPTICAL_DRIVE
+   CacheDiscInfo(mediaPath, entry, generation);
+ #endif
+ 
+   return entry;
+ }
+ 
+-#ifdef TARGET_WINDOWS
++#ifdef HAS_OPTICAL_DRIVE
+ void CMediaManager::CacheDiscInfo(const std::string& mediaPath,
+                                   DiscInfoCacheEntry& entry,
+                                   uint64_t generation)
+@@ -1075,9 +1128,12 @@ void CMediaManager::CacheDiscInfo(const std::string& mediaPath,
+   if (generation == m_discInfoGeneration)
+   {
+     // A volume label does not prove that disc identification succeeded
++#ifdef TARGET_WINDOWS
+     if (entry.label.empty())
+       entry.expires = std::chrono::steady_clock::now() + MOUNTING_DISC_RETRY_INTERVAL;
+-    else if (entry.info.empty())
++    else
++#endif
++    if (entry.info.empty())
+       entry.expires = std::chrono::steady_clock::now() + UNIDENTIFIED_DISC_RETRY_INTERVAL;
+     m_mapDiscInfo.insert_or_assign(mediaPath, entry);
+   }
+@@ -1104,7 +1160,7 @@ std::string CMediaManager::GetDiskLabel(const std::string& devicePath, bool poll
+ #endif
+ }
+ 
+-std::string CMediaManager::GetDiskUniqueId(const std::string& devicePath)
++std::string CMediaManager::GetDiskUniqueId(const std::string& devicePath, bool polling)
+ {
+   std::string mediaPath;
+ 
+@@ -1129,7 +1185,7 @@ std::string CMediaManager::GetDiskUniqueId(const std::string& devicePath)
+ #endif
+ 
+   // Shares the read with the label AddOpticalSource() reads immediately before this
+-  UTILS::DISCS::DiscInfo info{GetCachedDiscInfo(mediaPath).info};
++  UTILS::DISCS::DiscInfo info{GetCachedDiscInfo(mediaPath, polling).info};
+   if (info.empty())
+   {
+     CLog::Log(LOGDEBUG, "GetDiskUniqueId: Retrieving ID for path {} failed, ID is empty.",
+@@ -1156,23 +1212,35 @@ bool CMediaManager::HasMediaBlurayPlaylist(const std::string& devicePath)
+ #ifdef HAVE_LIBBLURAY
+   // When the disc node is displayed, this gets called by the GUI via SYSTEM_MEDIA_BLURAY_PLAYLIST
+   // in CSystemCGUIInfo at every refresh - so cache result until eject.
+-  if (m_hasBlurayPlaylist != HasBlurayPlaylist::UNKNOWN)
+-    return m_hasBlurayPlaylist == HasBlurayPlaylist::YES;
++  if (const HasBlurayPlaylist known{m_hasBlurayPlaylist}; known != HasBlurayPlaylist::UNKNOWN)
++    return known == HasBlurayPlaylist::YES;
+ 
++#ifndef TARGET_WINDOWS
++  // The disc has to be found where the OS mounted it, read, and looked for in the database, none
++  // of which is for the GUI thread
++  uint64_t generation{0};
++  {
++    std::unique_lock lock(m_discInfoSection);
++    if (m_playlistStatusFilling || std::chrono::steady_clock::now() < m_playlistStatusRetry)
++      return false;
++    m_playlistStatusFilling = true;
++    generation = m_playlistStatusGeneration;
++  }
++  CServiceBroker::GetJobManager()->Submit([this, devicePath, generation]()
++                                          { FillBlurayPlaylistStatus(devicePath, generation); },
++                                          CJob::PRIORITY_HIGH);
++  return false;
++#else
+   const std::string mediaPath{TranslateDevicePath(devicePath)};
+   UTILS::DISCS::DiscInfo info{GetCachedDiscInfo(mediaPath, true).info};
+-#ifdef TARGET_WINDOWS
+   // Let the timed identification cache retry before remembering that no playlist exists.
+   if (info.empty())
+     return false;
+-#endif
+   if (!info.empty() && info.type == UTILS::DISCS::DiscType::BLURAY)
+   {
+-#ifdef TARGET_WINDOWS
+     // GetDiskUniqueId() reads the TOC, so leave that to a job and ask again once it is cached
+     if (!GetCdInfo("", true, true))
+       return false;
+-#endif
+     const std::string blurayPath{GetDiskUniqueId()};
+     CVideoDatabase db;
+     if (db.Open())
+@@ -1184,12 +1252,118 @@ bool CMediaManager::HasMediaBlurayPlaylist(const std::string& devicePath)
+     }
+   }
+   m_hasBlurayPlaylist = HasBlurayPlaylist::NO;
++  return false;
+ #endif
++#else
+   return false;
++#endif
+ }
+ 
++#ifndef TARGET_WINDOWS
++void CMediaManager::FillBlurayPlaylistStatus(const std::string& devicePath, uint64_t generation)
++{
++  // Not beside the thread that is still finding out what kind of disc it is
++  MEDIA_DETECT::CDetectDVDMedia::WaitMediaReady();
++
++  HasBlurayPlaylist status{HasBlurayPlaylist::UNKNOWN};
++  auto retry{MOUNTING_DISC_RETRY_INTERVAL};
++#ifdef HAVE_LIBBLURAY
++  if (IsAudio(devicePath))
++  {
++    status = HasBlurayPlaylist::NO;
++  }
++  else if (const auto mountPoints{GetDiscMountPoints(TranslateDevicePath(devicePath))};
++           !mountPoints.empty())
++  {
++    // As CAutorun::PlayDisc() names the disc when it looks for the playlist to play
++    if (const std::string id{GetDiskUniqueId(mountPoints.front())}; id.empty())
++    {
++      retry = UNIDENTIFIED_DISC_RETRY_INTERVAL;
++    }
++    else if (!URIUtils::IsBlurayPath(id))
++    {
++      status = HasBlurayPlaylist::NO;
++    }
++    else if (CVideoDatabase db; db.Open())
++    {
++      status = db.GetRemovableBlurayPath(id).empty() ? HasBlurayPlaylist::NO
++                                                     : HasBlurayPlaylist::YES;
++      db.Close();
++    }
++  }
++#endif
++
++  std::unique_lock lock(m_discInfoSection);
++  m_playlistStatusFilling = false;
++  // The disc was changed, or a playlist of it chosen, while it was read
++  if (generation != m_playlistStatusGeneration)
++    return;
++#ifdef HAVE_LIBBLURAY
++  m_hasBlurayPlaylist = status;
++#endif
++  if (status == HasBlurayPlaylist::UNKNOWN)
++    m_playlistStatusRetry = std::chrono::steady_clock::now() + retry;
++}
++
++void CMediaManager::DiscGone()
++{
++  {
++    std::unique_lock lock(m_discInfoSection);
++    ++m_discChanges;
++    ++m_discInfoGeneration;
++    m_mapDiscInfo.clear();
++  }
++  ResetBlurayPlaylistStatus();
++}
++
++void CMediaManager::DiscArrived()
++{
++  DiscGone();
++
++  uint64_t change{0};
++  {
++    std::unique_lock lock(m_discInfoSection);
++    change = m_discChanges;
++  }
++  CServiceBroker::GetJobManager()->Submit(
++      [this, change]()
++      {
++        // Played, listed and resumed by where it is mounted, which the OS does in its own time
++        for (std::chrono::milliseconds waited{0}; waited < DISC_MOUNT_TIMEOUT;
++             waited += DISC_WAIT_INTERVAL)
++        {
++          {
++            std::unique_lock lock(m_discInfoSection);
++            if (change != m_discChanges)
++              return;
++          }
++          if (const auto mountPoints{GetDiscMountPoints(TranslateDevicePath(""))};
++              !mountPoints.empty())
++          {
++            GetDiskUniqueId(mountPoints.front());
++            return;
++          }
++          std::this_thread::sleep_for(DISC_WAIT_INTERVAL);
++        }
++      },
++      CJob::PRIORITY_HIGH);
++}
++
++void CMediaManager::SendSourcesUpdate()
++{
++  CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_SOURCES);
++  if (CGUIComponent* gui = CServiceBroker::GetGUI())
++    gui->GetWindowManager().SendThreadMessage(msg);
++}
++#endif
++
+ void CMediaManager::ResetBlurayPlaylistStatus()
+ {
++#ifndef TARGET_WINDOWS
++  std::unique_lock lock(m_discInfoSection);
++  ++m_playlistStatusGeneration;
++  m_playlistStatusRetry = {};
++#endif
+ #ifdef HAVE_LIBBLURAY
+   m_hasBlurayPlaylist = HasBlurayPlaylist::UNKNOWN;
+ #endif
+@@ -1236,8 +1410,8 @@ void CMediaManager::SetHasOpticalDrive(bool bstatus)
+ bool CMediaManager::Eject(const std::string& mountpath)
+ {
+   std::unique_lock lock(m_CritSecStorageProvider);
+-#ifdef HAVE_LIBBLURAY
+-  m_hasBlurayPlaylist = HasBlurayPlaylist::UNKNOWN;
++#ifdef HAS_OPTICAL_DRIVE
++  ResetBlurayPlaylistStatus();
+ #endif
+   const bool ejected{m_platformStorage->Eject(mountpath)};
+ #ifdef HAS_OPTICAL_DRIVE
+@@ -1342,6 +1516,14 @@ void CMediaManager::OperateTray(
+       {
+         if (mayOpen)
+         {
++#ifndef TARGET_WINDOWS
++          // A drive that Kodi itself has open doesn't eject, nor is a disc it reads unmounted
++          MEDIA_DETECT::CDetectDVDMedia::WaitMediaReady();
++          std::unique_lock readLock(m_discReadSection, std::defer_lock);
++          for (std::chrono::milliseconds waited{0};
++               !readLock.try_lock() && waited < DISC_READ_TIMEOUT; waited += DISC_WAIT_INTERVAL)
++            std::this_thread::sleep_for(DISC_WAIT_INTERVAL);
++#endif
+ #if !defined(TARGET_WINDOWS) && !defined(TARGET_DARWIN)
+           // On macOS the storage provider's Eject() ejects the disc as well as unmounting it
+           for (const auto& mountPoint : GetDiscMountPoints(trayDevicePath))
+@@ -1452,7 +1634,12 @@ std::vector<std::string> CMediaManager::GetDiscMountPoints(const std::string& tr
+ 
+ void CMediaManager::ProcessEvents()
+ {
+-  std::unique_lock lock(m_CritSecStorageProvider);
++  // The application thread asks twice a second, and a job that unmounts a disc holds this until
++  // the OS has let go of it. What happened meanwhile waits for the next time
++  std::unique_lock lock(m_CritSecStorageProvider, std::try_to_lock);
++  if (!lock.owns_lock())
++    return;
++
+   if (m_platformStorage->PumpDriveChangeEvents(this))
+   {
+ #ifndef TARGET_WINDOWS
+diff --git a/xbmc/storage/MediaManager.h b/xbmc/storage/MediaManager.h
+index bb1ddafa49ce7dc896540151ea9db1f2a2fd6a17..cabf3b33c9a578cdaed1da57b2695aeb8b2dd380 100644
+--- a/xbmc/storage/MediaManager.h
++++ b/xbmc/storage/MediaManager.h
+@@ -15,6 +15,7 @@
+ #include "threads/CriticalSection.h"
+ #include "utils/DiscsUtils.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <cstdint>
+ #include <functional>
+@@ -140,7 +141,11 @@ public:
+    *        the disc
+    */
+   std::string GetDiskLabel(const std::string& devicePath = "", bool polling = false);
+-  std::string GetDiskUniqueId(const std::string& devicePath="");
++
++  /*! \brief The path that names a disc wherever it is, for what is kept about it
++   * \param polling For the GUI - answer from the cache alone while a job reads the disc
++   */
++  std::string GetDiskUniqueId(const std::string& devicePath = "", bool polling = false);
+   bool HasMediaBlurayPlaylist(const std::string& devicePath = "");
+ 
+   /*! \brief Reset flag for removable bluray playlist status
+@@ -150,6 +155,17 @@ public:
+   */
+   void ResetBlurayPlaylistStatus();
+ 
++#ifndef TARGET_WINDOWS
++  /*! \brief A new disc is in the drive that CDetectDVDMedia watches
++   * Forgets the previous one and has a job read this one where the OS mounts it, so that listing
++   * the sources and playing the disc find it read.
++   */
++  void DiscArrived();
++
++  /*! \brief The disc in the drive that CDetectDVDMedia watches is no longer there */
++  void DiscGone();
++#endif
++
+   /*! \brief Gets the platform disc drive handler
+   * @todo this likely doesn't belong here but in some discsupport component owned by media manager
+   * let's keep it here for now
+@@ -333,6 +349,27 @@ private:
+ #endif
+   uint64_t m_discInfoGeneration{0};
+   CCriticalSection m_discInfoSection;
++#ifdef HAS_OPTICAL_DRIVE
++  void CacheDiscInfo(const std::string& mediaPath, DiscInfoCacheEntry& entry, uint64_t generation);
++  /*! Drives whose disc a job is identifying for GUI polling, so only one is submitted per drive.
++      Guarded by m_discInfoSection */
++  std::set<std::string> m_discInfoFilling;
++#ifndef TARGET_WINDOWS
++  /*! Held while a disc is read, and never with another lock of this class already taken */
++  CCriticalSection m_discReadSection;
++
++  /*! \brief Find out, as a job, what HasMediaBlurayPlaylist() answers
++   * \param generation m_playlistStatusGeneration when it was asked for
++   */
++  void FillBlurayPlaylistStatus(const std::string& devicePath, uint64_t generation);
++  /*! \brief Have the windows that show sources list them again */
++  static void SendSourcesUpdate();
++  uint64_t m_discChanges{0}; //!< guarded by m_discInfoSection, as the next three
++  bool m_playlistStatusFilling{false};
++  uint64_t m_playlistStatusGeneration{0};
++  std::chrono::steady_clock::time_point m_playlistStatusRetry{};
++#endif
++#endif
+ #if defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
+   friend class TestMediaManager;
+ 
+@@ -342,7 +379,6 @@ private:
+   std::shared_ptr<MEDIA_DETECT::CCdInfo> CacheCdInfo(const std::string& devicePath,
+                                                      std::unique_ptr<MEDIA_DETECT::CCdInfo> info,
+                                                      uint64_t generation);
+-  void CacheDiscInfo(const std::string& mediaPath, DiscInfoCacheEntry& entry, uint64_t generation);
+ 
+   struct DriveStatusCacheEntry
+   {
+@@ -375,12 +411,11 @@ private:
+       m_muAutoSource like m_mapCdInfo - see GetCdInfo */
+   std::map<std::string, std::chrono::steady_clock::time_point> m_cdInfoUnavailable;
+   uint64_t m_cdInfoGeneration{0};
+-  /*! Drives a job is reading for GUI polling, so only one is submitted per drive. Guarded by
+-      m_muAutoSource for the TOC and m_discInfoSection for the disc identity */
++  /*! Drives a job is reading the TOC of for GUI polling, so only one is submitted per drive.
++      Guarded by m_muAutoSource */
+   std::set<std::string> m_cdInfoFilling;
+-  std::set<std::string> m_discInfoFilling;
+ #endif
+ #ifdef HAVE_LIBBLURAY
+-  HasBlurayPlaylist m_hasBlurayPlaylist{HasBlurayPlaylist::UNKNOWN};
++  std::atomic<HasBlurayPlaylist> m_hasBlurayPlaylist{HasBlurayPlaylist::UNKNOWN};
+ #endif
+ };
