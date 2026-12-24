@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:29:34 +0000
+Subject: [PATCH] [Hades][Web] Give up most system calls in who answers
+ meanwhile
+
+hades-rescue reads what strangers of the network send. systemd takes the
+drives and the network from it, but is built with no filter of system
+calls in LibreELEC, so it has one of its own, as the porter has: a list of
+what it needs once it has read which phones there are. What is left is to
+answer the porter, to read files and to ask at a local socket. It cannot
+start a program, open a file to write, make memory that runs, or make
+another process, and one that tries ends at once. It answers nobody if the
+filter cannot be put.
+---
+ xbmc/network/hadesweb/CMakeLists.txt    |  1 +
+ xbmc/network/hadesweb/rescue/Confine.h  | 92 +++++++++++++++++++++++++
+ xbmc/network/hadesweb/rescue/Rescue.cpp | 15 +++-
+ 3 files changed, 105 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/rescue/Confine.h
+
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index bae368482120bb4debea479ba5fbb519d0693299..7236258a13ef61161a9e7a61813de2100c467edd 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -35,6 +35,7 @@ set(HEADERS Actions.h
+             SoundCurve.h
+             Told.h
+             Windows.h
++            rescue/Confine.h
+             rescue/Helper.h)
+ 
+ core_add_library(network_hadesweb)
+diff --git a/xbmc/network/hadesweb/rescue/Confine.h b/xbmc/network/hadesweb/rescue/Confine.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1c02a0e7c6847eac4f8327adb01ab602986b26c
+--- /dev/null
++++ b/xbmc/network/hadesweb/rescue/Confine.h
+@@ -0,0 +1,92 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <fcntl.h>
++#include <sched.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/socket.h>
++#ifndef HADES_RESCUE_TEST_NO_FILTER // (the sanitizers of a test need more system calls)
++#include <cerrno>
++#include <initializer_list>
++
++#include <seccomp.h>
++#endif
++
++/*!
++ * \file
++ * \brief Hades: what the program that answers while Kodi does not can still ask of the kernel, once it has read who may
++ *        come in: it reads what strangers send, and this is what is left to somebody who takes it over
++ *
++ * systemd is built without seccomp in LibreELEC, so the unit cannot say it. What is not here ends the program at once.
++ */
++namespace HADESWEB::RESCUE
++{
++
++/*!
++ * \brief From here to the end of the program: it answers its porter, reads files and asks at a local socket (Helper.h)
++ * \param lock the file that it writes, which is open already; -1: none
++ * \return false: it could not be done, and nobody is to be answered then
++ */
++inline bool Confine([[maybe_unused]] int lock)
++{
++  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
++    return false;
++#ifndef HADES_RESCUE_TEST_NO_FILTER
++  scmp_filter_ctx filter = seccomp_init(SCMP_ACT_KILL_PROCESS);
++  bool good = filter != nullptr;
++  const auto allow = [&](int call, std::initializer_list<scmp_arg_cmp> only = {})
++  {
++    good = good && seccomp_rule_add_array(filter, SCMP_ACT_ALLOW, call, static_cast<unsigned int>(only.size()), only.begin()) == 0;
++  };
++  const auto has = [](unsigned int argument, scmp_datum_t mask, scmp_datum_t value)
++  { return scmp_arg_cmp{argument, SCMP_CMP_MASKED_EQ, mask, value}; };
++  const auto is = [](unsigned int argument, scmp_datum_t value)
++  { return scmp_arg_cmp{argument, SCMP_CMP_EQ, value, 0}; };
++
++  for (const int call :
++       {SCMP_SYS(read), SCMP_SYS(readv), SCMP_SYS(write), SCMP_SYS(writev), SCMP_SYS(close), SCMP_SYS(lseek),
++        SCMP_SYS(fstat), SCMP_SYS(newfstatat), SCMP_SYS(getdents64), SCMP_SYS(poll), SCMP_SYS(ppoll),
++        SCMP_SYS(accept4), SCMP_SYS(connect), SCMP_SYS(recvfrom), SCMP_SYS(sendto), SCMP_SYS(shutdown),
++        SCMP_SYS(getsockopt), SCMP_SYS(eventfd2), SCMP_SYS(clock_gettime), SCMP_SYS(clock_nanosleep), SCMP_SYS(futex),
++        SCMP_SYS(munmap), SCMP_SYS(mremap), SCMP_SYS(brk), SCMP_SYS(madvise), SCMP_SYS(getrandom), SCMP_SYS(getpid),
++        SCMP_SYS(gettid), SCMP_SYS(sched_getaffinity), SCMP_SYS(sched_yield), SCMP_SYS(set_robust_list), SCMP_SYS(rseq),
++        SCMP_SYS(rt_sigreturn), SCMP_SYS(rt_sigprocmask), SCMP_SYS(rt_sigaction), SCMP_SYS(restart_syscall),
++        SCMP_SYS(exit), SCMP_SYS(exit_group)})
++    allow(call);
++  // files, but only to read what there is
++  allow(SCMP_SYS(openat), {has(2, O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | (O_TMPFILE & ~O_DIRECTORY), O_RDONLY)});
++  // the socket of the few words, which is of this system
++  allow(SCMP_SYS(socket), {is(0, AF_UNIX), has(1, ~static_cast<scmp_datum_t>(SOCK_CLOEXEC) & 0xffffffff, SOCK_STREAM)});
++  // memory, but none that a program could run from
++  allow(SCMP_SYS(mmap), {has(2, PROT_EXEC, 0), has(3, MAP_ANONYMOUS, MAP_ANONYMOUS)});
++  allow(SCMP_SYS(mprotect), {has(2, PROT_EXEC, 0)});
++  // the flags of what is open already
++  for (const scmp_datum_t flags : {F_GETFL, F_SETFL, F_GETFD, F_SETFD})
++    allow(SCMP_SYS(fcntl), {is(1, flags)});
++  // a thread of its own, never another process. (What clone3 is asked for cannot be looked at from here: with "there is
++  // no such call" the C library asks with clone)
++  allow(SCMP_SYS(clone), {has(0, CLONE_THREAD | CLONE_VM | CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET,
++                              CLONE_THREAD | CLONE_VM)});
++  good = good && seccomp_rule_add(filter, SCMP_ACT_ERRNO(ENOSYS), SCMP_SYS(clone3), 0) == 0;
++  allow(SCMP_SYS(prctl), {is(0, PR_SET_NAME)});
++  if (lock >= 0)
++    for (const int call : {SCMP_SYS(pwrite64), SCMP_SYS(ftruncate), SCMP_SYS(fsync)})
++      allow(call, {is(0, static_cast<scmp_datum_t>(lock))});
++  good = good && seccomp_load(filter) == 0;
++  if (filter)
++    seccomp_release(filter);
++  return good;
++#else
++  return true;
++#endif
++}
++
++} // namespace HADESWEB::RESCUE
+diff --git a/xbmc/network/hadesweb/rescue/Rescue.cpp b/xbmc/network/hadesweb/rescue/Rescue.cpp
+index 687881f0a237a2b3de475b0beb79a3905f89cec7..709954d21c01497174e565388d95e6a0d335bedf 100644
+--- a/xbmc/network/hadesweb/rescue/Rescue.cpp
++++ b/xbmc/network/hadesweb/rescue/Rescue.cpp
+@@ -16,9 +16,10 @@
+  * messages (Channel.h, Noise.h). It lets nobody in and changes nothing of the phones, and it has a list of its own of
+  * what it carries out (Carry()): all the rest is answered that there is nothing to do it to, whatever the phone may.
+  *
+- * It is a program of its own with no rights (hades-rescue.service): it sees neither the drives nor the network, and has
+- * the phones as systemd gives them to it. What takes root are the fixed words of Helper.h. It is there from the first
+- * phone that comes with Kodi away until a minute after the last one leaves.
++ * It is a program of its own with no rights (hades-rescue.service): it sees neither the drives nor the network, has
++ * the phones as systemd gives them to it, without the keys for home automation (Phones.h InTwo()), keeps no file that a
++ * phone sends, and can ask the kernel for little (Confine.h). What takes root are the fixed
++ * words of Helper.h. It is there from the first phone that comes with Kodi away until a minute after the last one leaves.
+  *
+  * packages/mediacenter/kodi of LibreELEC Hades builds it, of these files and no others of Kodi: Noise.cpp, Phones.cpp,
+  * Channel.cpp, Service.cpp and this one.
+@@ -26,6 +27,7 @@
+ 
+ #include "../Displays.h"
+ #include "../Service.h"
++#include "Confine.h"
+ #include "Helper.h"
+ 
+ #include <atomic>
+@@ -170,6 +172,13 @@ bool CRescue::Start(const std::string& phones)
+     Log("it is started by its socket, for the porter of the page");
+     return false;
+   }
++  // (the library of the keys reads what it needs of the system the first time that it is used)
++  Key first{};
++  if (!CRYPTO::Random(first) || !RESCUE::Confine(-1))
++  {
++    Log("it cannot be confined, and does not answer anybody without that");
++    return false;
++  }
+   return m_service.Start({"", user->pw_uid, user->pw_gid, 3}, phones);
+ }
+ 
