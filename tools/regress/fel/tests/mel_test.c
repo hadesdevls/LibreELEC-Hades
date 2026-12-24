@@ -742,7 +742,7 @@ int main(int argc, char** argv)
         const AVFrameSideData* parsed = av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
         const AVFrameSideData* coded = av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
         if (parsed && coded)
-          dvbridge_fel_base_metadata(r.fel, coded->data, coded->size, parsed->data, parsed->size);
+          dvbridge_fel_base_metadata(r.fel, frame->pts, coded->data, coded->size, parsed->data, parsed->size);
       }
       av_frame_unref(frame);
       if (!pump(r.fel))

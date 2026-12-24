@@ -945,7 +945,7 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
 #endif
 #if HAVE_RING
         if (parsed && coded)
-          dvbridge_fel_base_metadata(s.fel, coded->data, coded->size, parsed->data, parsed->size);
+          dvbridge_fel_base_metadata(s.fel, frame->pts, coded->data, coded->size, parsed->data, parsed->size);
 #endif
       }
       av_frame_unref(frame);

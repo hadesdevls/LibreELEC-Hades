@@ -4,6 +4,8 @@
 #
 # run-fel.sh: the host tests of the profile 7 enhancement layer in Kodi, on real dual-layer Dolby Vision streams decoded
 # in software, built with the sanitizers of address and undefined behaviour (tests/):
+#   rpu_buffer_test   lifetime of the picture metadata after FFmpeg releases a frame;
+#   rpu_context_test  overlapping interpretations, missing carriers and seeks, without a video file;
 #   fel_rpu_test    Kodi's enhancement-layer module (tools/dvbridge/dvbridge_fel.c, the file itself) on the one-track
 #                   FEL test stream, its pictures paired as Kodi pairs them: whole, with start codes, an RPU taken out of
 #                   one access unit in seven, an RPU that FFmpeg refuses, a fixed pool of 12 surfaces, a seek, two later
@@ -48,6 +50,12 @@ build() {
   rg_fresh "$O"
   {
     case $what in
+      buffer)
+        g++ -std=c++20 $SAN -Wall -Wextra -Werror -I"$H" -I"$FF/include" \
+          -o "$OUT" "$TESTS/rpu_buffer_test.cpp" $LIBS ;;
+      context)
+        gcc -std=gnu11 $SAN -Wall -Wextra -Werror -Wno-unused-function -I"$FF/include" -I"$S" -I"$VA" \
+          -c "$TESTS/rpu_context_test.c" -o "$O/t.o" && g++ $SAN -o "$OUT" "$O/t.o" $LIBS ;;
       rpu)
         gcc -std=gnu11 $SAN -Wall -Wextra -Wno-unused-function -I"$FF/include" -I"$S" -I"$TESTS" -I"$VA" \
           -c "$TESTS/fel_rpu_test.c" -o "$O/t.o" && g++ $SAN -o "$OUT" "$O/t.o" $LIBS ;;
@@ -86,7 +94,7 @@ mutant_tree() {
   K=$(rg_kodi) || return 1
   rg_fresh "$M/$n/$DVL" "$M/$n/$DRH" "$M/$n/tools"
   cp -a "$K/tools/dvbridge" "$M/$n/tools/" && cp -a "$K/$DVL/DVLayerMerge.cpp" "$K/$DVL/DVLayerMerge.h" "$K/$DVL/StreamGroupStreams.h" "$M/$n/$DVL/" &&
-    cp -a "$K/$DRH/DrainRestart.h" "$M/$n/$DRH/" || return 1
+    cp -a "$K/$DRH/DrainRestart.h" "$K/$DRH/DVMetadataBuffer.h" "$M/$n/$DRH/" || return 1
   f=$($RG_PY -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["FILE"])' "$HERE/mutants/$n.py") || return 1
   rg_edit "$M/$n/$f" "$HERE/mutants/$n.py"
 }
@@ -119,15 +127,22 @@ stage_build() {
   rg_ff_bridge > /dev/null || { rg_item build FAILED "the FFmpeg of the recipe for the host was not built: $RG_SHARED/ff-bridge.log"; return 1; }
   rg_fresh "$B"
   echo "Kodi $REGRESS_KODI_REF $(rg_kodi_commit): $(sha256sum "$K/tools/dvbridge/dvbridge_fel.c" "$K/tools/dvbridge/dvbridge_mel.h" \
-    "$K/$DVL/DVLayerMerge.cpp" "$K/$DRH/DrainRestart.h" | cut -c1-12 | tr '\n' ' ')"
+    "$K/$DVL/DVLayerMerge.cpp" "$K/$DRH/DrainRestart.h" "$K/$DRH/DVMetadataBuffer.h" | cut -c1-12 | tr '\n' ' ')"
   local t
-  for t in rpu tracks mel merge drain; do
+  for t in rpu tracks mel merge drain context buffer; do
     while [ "$(jobs -r | wc -l)" -ge "$RG_JOBS" ]; do wait -n; done
     build $t "$K" "$B/$t" &
   done
   wait
-  built_item build "$B/rpu" "$B/tracks" "$B/mel" "$B/merge" "$B/drain"
-  [ -x "$B/rpu" ] && [ -x "$B/tracks" ] && [ -x "$B/mel" ] && [ -x "$B/merge" ] && [ -x "$B/drain" ]
+  built_item build "$B/rpu" "$B/tracks" "$B/mel" "$B/merge" "$B/drain" "$B/context" "$B/buffer"
+  local v
+  rg_log "$RG_W/logs/context.log" timeout 15 "$B/context"
+  v=$(rg_exact_checks "$RG_W/logs/context.log" 37 0 "RPU CONTEXT PASSED (0 failed)")
+  rg_item context "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_log "$RG_W/logs/buffer.log" timeout 15 "$B/buffer"
+  v=$(rg_exact_checks "$RG_W/logs/buffer.log" 14 0 "RPU BUFFER PASSED (0 failed)")
+  rg_item buffer "$(rg_say "$v")" "$(rg_rest "$v")"
+  [ -x "$B/buffer" ] && [ -x "$B/context" ] && [ -x "$B/rpu" ] && [ -x "$B/tracks" ] && [ -x "$B/mel" ] && [ -x "$B/merge" ] && [ -x "$B/drain" ]
 }
 
 # ------------------------------------------------------------------------------------------------- runs
@@ -197,7 +212,10 @@ stage_suite() {
     gok=$(grep -a -c '^ok:' "$L" 2> /dev/null); gfl=$(grep -a -c '^FAIL' "$L" 2> /dev/null); san=$(rg_san "$L"); x=$(rg_exit "$L")
     if [ "$n" = badterm ]; then
       # by design: the picture whose RPU FFmpeg refuses has no readable RPU, with the module as before it
-      if [ "$gok" = "$ok" ] && [ "${san:-0}" = 0 ] && [ -n "$x" ] && grep -a '^FAIL' "$L" | cmp -s - "$HERE/ref/badterm.fail"; then
+      if [ "$gok" = "$ok" ] && [ "$gfl" = "$fl" ] && [ "$san" = 0 ] && [ "$x" = 1 ] &&
+         [ "$(grep -ac '^== exit ' "$L")" = 1 ] &&
+         tail -n 2 "$L" | paste -sd ' ' | grep -Eq '^FAILED == exit 1 after [0-9]+ s$' &&
+         grep -a '^FAIL' "$L" | cmp -s - "$HERE/ref/badterm.fail"; then
         v="PASSED $gok ok, and the $gfl FAIL lines of ref/badterm.fail (the picture without a readable RPU)"
       else v="FAILED exit ${x:-none}, $gok ok (want $ok), $gfl FAIL lines ($(grep -a '^FAIL' "$L" | cmp -s - "$HERE/ref/badterm.fail" && echo 'those' || echo 'NOT those') of ref/badterm.fail), ${san:-0} sanitizer lines"; fi
     elif [ "$x" = 0 ] && [ "$gok" = "$ok" ] && [ "$gfl" = 0 ] && [ "${san:-0}" = 0 ]; then
@@ -259,37 +277,38 @@ stage_mutants() {
   if [ $ok_nowait = 1 ]; then
     # without the wait, a fixed pool of 12 runs out where the layer needs 16: the layer stops 86 times, so the check
     # of the pool and four of what follows from it fail (pictures not paired, and so with other RPUs)
-    v=$(rg_fails "$R/m-nowait-enough.log" 5 '^FAIL:')
+    v=$(rg_exact_checks "$R/m-nowait-enough.log" 26 5 "FAILED" "$HERE/ref/failures.expected" "m-nowait-enough")
     rg_item mutant-fel-nowait "$(rg_say "$v")" "$(rg_rest "$v") (no wait for a free surface, a fixed pool of 12: $(grep -a -m1 '^FAIL:' "$R/m-nowait-enough.log" | cut -c7-120))"
     # ... and the module says so, every time, with its count of the surfaces right (what the wait is built on)
-    if grep -a -q -x 'ok:   the module counts the surfaces of its layer as they are held, at most and now' "$R/m-nowait-named.log" &&
-       grep -a -q -x 'ok:   the pool runs out, and every time the layer stops for it the module says so (not a decoder error)' "$R/m-nowait-named.log" &&
-       [ "$(rg_san "$R/m-nowait-named.log")" = 0 ]; then
+    v=$(rg_exact_checks "$R/m-nowait-named.log" 26 4 FAILED "$HERE/ref/failures.expected" m-nowait-named)
+    if [ "$(rg_say "$v")" = PASSED ] &&
+       grep -a -q -x 'ok:   the module counts the surfaces of its layer as they are held, at most and now' "$R/m-nowait-named.log" &&
+       grep -a -q -x 'ok:   the pool runs out, and every time the layer stops for it the module says so (not a decoder error)' "$R/m-nowait-named.log"; then
       rg_item surfaces-named PASSED "without the wait the pool of 12 runs out ($(grep -a -m1 -o '[0-9]* times none was free' "$R/m-nowait-named.log")), and each time the layer stops the module says why, with its count of the surfaces as they were held"
     else
-      rg_item surfaces-named FAILED "the exhaustion of the pool is not named, or the count is wrong: $(grep -a -E '^FAIL: .*(surfaces|pool)' "$R/m-nowait-named.log" | head -n 2 | tr '\n' ' ' | cut -c1-200)"
+      rg_item surfaces-named FAILED "$(rg_rest "$v"); check pool exhaustion and surface count: $(grep -a -E '^FAIL: .*(surfaces|pool)' "$R/m-nowait-named.log" | head -n 2 | tr '\n' ' ' | cut -c1-200)"
     fi
   else
     rg_item surfaces-named FAILED "not run: the mutant fel-nowait was not built"
   fi
   if [ $ok_nopeak = 1 ]; then
-    v=$(rg_fails "$R/m-nopeak.log" 1 '^FAIL:')
+    v=$(rg_exact_checks "$R/m-nopeak.log" 25 1 "FAILED" "$HERE/ref/failures.expected" "m-nopeak")
     rg_item mutant-fel-nopeak "$(rg_say "$v")" "$(rg_rest "$v") (the most surfaces held not counted: $(grep -a -m1 '^FAIL:' "$R/m-nopeak.log" | cut -c7-120))"
   fi
   if [ $ok_rev = 1 ]; then
     # as before that rule: the group of FEL_test_dual_blrecord.mkv and of BL_EL_plus_1080.mkv refused for their size
-    v=$(rg_fails "$R/m-reversed.log" 3 '^FAIL:')
+    v=$(rg_exact_checks "$R/m-reversed.log" 176 3 "FAILED (3 failures)" "$HERE/ref/failures.expected" "m-reversed")
     rg_item mutant-merge-reversed "$(rg_say "$v")" "$(rg_rest "$v") (a Matroska group the wrong way round refused for its size)"
   fi
   if [ $ok_discnum = 1 ]; then
     # the tracks of a transport stream taken by their sizes, whatever their numbers: the file with other numbers is
     # found, and so are the tracks made here without them (of the Matroska check and of the transport stream one)
-    v=$(rg_fails "$R/m-discnum.log" 3 '^FAIL:')
+    v=$(rg_exact_checks "$R/m-discnum.log" 183 3 "FAILED (3 failures)" "$HERE/ref/failures.expected" "m-discnum")
     rg_item mutant-merge-disc-numbers "$(rg_say "$v")" "$(rg_rest "$v") (two tracks of a transport stream taken whatever their stream numbers)"
   fi
   if [ $ok_discver = 1 ]; then
     # joined before their packets show it: found verified, not pending, and so the tracks made here
-    v=$(rg_fails "$R/m-discver.log" 3 '^FAIL:')
+    v=$(rg_exact_checks "$R/m-discver.log" 183 3 "FAILED (3 failures)" "$HERE/ref/failures.expected" "m-discver")
     rg_item mutant-merge-disc-verified "$(rg_say "$v")" "$(rg_rest "$v") (two tracks of a transport stream at the numbers of a disc joined before their packets show it)"
   fi
   if [ $ok_content = 1 ]; then
@@ -297,8 +316,32 @@ stage_mutants() {
     # the five pairs made here whose RPUs are for a base of another bit depth, or use no enhancement layer over a base
     # in the colour of HDR10, are joined with the layer; the ones the rule joins as before pass (the real files are
     # pairs either way)
-    v=$(rg_fails "$R/m-content.log" 5 '^FAIL:')
+    v=$(rg_exact_checks "$R/m-content.log" 183 5 "FAILED (5 failures)" "$HERE/ref/failures.expected" "m-content")
     rg_item mutant-merge-layer-content "$(rg_say "$v")" "$(rg_rest "$v") (the RPUs of an unverified pair not held to the bit depth of its base)"
+  fi
+  local context want
+  while read -r context want; do
+    if mutated "$context" context "$B/$context"; then
+      rg_log "$R/$context.log" timeout 15 "$B/$context"
+      v=$(rg_exact_checks "$R/$context.log" 37 "$want" "RPU CONTEXT FAILED ($want failed)" \
+            "$HERE/ref/rpu-context.tsv" "$context")
+      rg_item "mutant-$context" "$(rg_say "$v")" "$(rg_rest "$v")"
+    fi
+  done <<'CONTEXT_CASES'
+rpu-different-carrier 9
+rpu-same-bytes 14
+rpu-skip-mapping 1
+rpu-skip-compression 2
+rpu-old-offset 1
+rpu-latest-only 8
+rpu-unrelated-bytes 2
+rpu-clamped-pts 1
+CONTEXT_CASES
+  if mutated rpu-buffer-copy buffer "$B/rpu-buffer-copy"; then
+    rg_log "$R/rpu-buffer-copy.log" timeout 15 "$B/rpu-buffer-copy"
+    v=$(rg_exact_checks "$R/rpu-buffer-copy.log" 14 4 "RPU BUFFER FAILED (4 failed)" \
+          "$HERE/ref/rpu-context.tsv" rpu-buffer-copy)
+    rg_item mutant-rpu-buffer-copy "$(rg_say "$v")" "$(rg_rest "$v")"
   fi
 }
 
@@ -350,17 +393,17 @@ stage_drain() {
   done <<< "$DRAIN_MUTANTS"
   runs "$RG_W/logs/drain-jobs.txt"
   while IFS='|' read -r n a; do
-    v=$(rg_pass "$R/$n.log" '^ALL PASSED$' '^FAIL')
+    v=$(rg_exact_checks "$R/$n.log" 5 0 "ALL PASSED")
     rg_item "drain-$n" "$(rg_say "$v")" "$(rg_rest "$v")"
   done < <(drain_cases)
-  v=$(rg_pass "$R/units.log" '^ALL PASSED$' '^FAIL')
+  v=$(rg_exact_checks "$R/units.log" 5 0 "ALL PASSED")
   rg_item drain-units "$(rg_say "$v")" "$(rg_rest "$v")"
   while IFS='|' read -r m cases; do
     case " $built " in *" $m "*) ;; *) continue ;; esac
     local det="" bad=""
     for c in $cases; do
       want=${c#*:}; c=${c%%:*}
-      v=$(rg_fails "$R/m-$m-$c.log" "$want" '^FAIL:')
+      v=$(rg_exact_checks "$R/m-$m-$c.log" 5 "$want" "FAILED" "$HERE/ref/failures.expected" "m-$m-$c")
       case $v in PASSED*) det="$det $c: $want ($(grep -a -m1 '^FAIL:' "$R/m-$m-$c.log" | cut -c7-80));" ;; *) bad="$bad $c: $(rg_rest "$v");" ;; esac
     done
     if [ -z "$bad" ]; then rg_item "mutant-$m" PASSED "it fails as it must:$det"
