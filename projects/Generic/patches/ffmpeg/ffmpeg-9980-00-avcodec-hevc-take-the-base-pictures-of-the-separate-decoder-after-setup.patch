@@ -1,0 +1,729 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:10:00 +0000
+Subject: [PATCH] avcodec/hevc: take the base pictures of the separate decoder
+ after setup
+
+With base_layer_decoder=separate on a hardware device, the picture of
+each packet was had in memory while its frame thread set the picture up:
+the setup waited until the device had decoded it and copied it out. Setup
+is one thread at a time, so the decoder never went faster than one
+picture decoded plus one copied, one after the other, and the device
+never had more than one picture to work on.
+
+Setup now only gives the packet to the separate decoder and keeps the
+surface that its picture will be in. What is needed to choose how the
+picture is decoded (whether there is one, its POC, format, size, whether
+it is all intra or corrupt) comes from parsing and is known then. The
+frame thread waits for its picture after setup, when the next threads
+have started: the device has up to 8 pictures ahead (the next one is
+waited for in setup, as before), and they are taken out one at a time.
+Where the device can map a picture, it is no longer copied twice.
+
+The pictures of the device are compared with this decoder's as before.
+What is new is that the device can fail for a picture whose setup has
+ended. Such a picture is treated as one that could not be copied in: it
+is mid grey, the separate decoder is given up, and it says so and is
+marked corrupt when it is returned. The pictures decoded here after it
+may refer to it until the next random access point; whether one was lost
+is only certain when they are returned, and then they are marked too.
+
+The hardware decoder of the separate decoder is not made again or freed
+while one of its pictures is waited for: not every driver allows that.
+
+Hades: tested on the host with FFmpeg's VA-API decoder on a stand-in for
+libva that gives the pictures after a given time (1 to 16 frame threads,
+8 and 10 bits, a seek, streams that change size and depth, the device
+failing in each place), with mutants, ASan and TSan. Not tested on a
+graphics card.
+---
+ libavcodec/hevc/baselayer.c | 322 ++++++++++++++++++++++++++++++++++----------
+ libavcodec/hevc/baselayer.h |  47 +++++--
+ libavcodec/hevc/hevcdec.c   |   6 +
+ 3 files changed, 290 insertions(+), 85 deletions(-)
+
+diff --git a/libavcodec/hevc/baselayer.c b/libavcodec/hevc/baselayer.c
+index 01f3400..593248f 100644
+--- a/libavcodec/hevc/baselayer.c
++++ b/libavcodec/hevc/baselayer.c
+@@ -63,6 +63,7 @@ typedef struct HEVCBaseLayerInfo {
+  * pictures whose base layer it gave, which say so when they are returned (returned()) */
+ typedef struct HEVCBaseLayerVerdict {
+     atomic_int given_up;
++    atomic_int lost;        ///< a picture that was to be used could not be copied in
+     char       reason[256]; ///< written once, before given_up turns 1
+ } HEVCBaseLayerVerdict;
+ 
+@@ -72,6 +73,8 @@ struct HEVCBaseLayer {
+     AVCodecContext *dec;
+     AVPacket       *pkt;
+     AVFrame        *out;
++    AVMutex         transfer;   ///< one picture of the device had in memory at a time
++    atomic_int      ahead;      ///< pictures of the device not in memory yet
+     int             want_hw;    ///< a hardware device was given
+     int             semiplanar;
+ 
+@@ -80,12 +83,14 @@ struct HEVCBaseLayer {
+     HEVCBaseLayerVerdict *verdict;
+ 
+     atomic_int      checks;     ///< pictures found the same
+-    atomic_llong    used, checked, transfer_ns, fill_ns;
++    atomic_llong    used, checked, feed_ns, transfer_ns, fill_ns;
+ 
+     // touched only while a frame thread sets its picture up, one at a time
+     unsigned        aus;
+     unsigned        window_start;
+     int             window_left;
++    int             in_use;     ///< one of its pictures was to be used
++    int             iraps;      ///< random access points since it was given up, up to 2
+ };
+ 
+ static void give_up(HEVCBaseLayer *bl, void *logctx, const char *fmt, ...)
+@@ -125,23 +130,44 @@ static int returned(void *logctx, AVFrame *frame)
+     return av_dict_set(&frame->metadata, "lavc.hevc.base_layer_error", v->reason, 0);
+ }
+ 
+-/* whether returned() can be had for the picture f (another post-processing of
+- * it, LCEVC's, would be replaced) */
++/* The same for a picture decoded here once the separate decoder was given up, that
++ * may refer to one it gave: only if one of those could not be copied in, which may
++ * happen after this one was set up, but not after it is returned */
++static int returned_after(void *logctx, AVFrame *frame)
++{
++    const FrameDecodeData *fdd = frame->private_ref;
++    const HEVCBaseLayerVerdict *v = fdd->post_process_opaque;
++
++    return atomic_load(&v->lost) ? returned(logctx, frame) : 0;
++}
++
++/* whether those can be had for the picture f (another post-processing of it,
++ * LCEVC's, would be replaced) */
+ static int returnable(const AVFrame *f)
+ {
+     const FrameDecodeData *fdd = f->private_ref;
+ 
+-    return fdd && (!fdd->post_process || fdd->post_process == returned);
++    return fdd && (!fdd->post_process || fdd->post_process == returned ||
++                   fdd->post_process == returned_after);
+ }
+ 
+-static void say_when_returned(HEVCBaseLayer *bl, AVFrame *f)
++static void say_when_returned(HEVCBaseLayer *bl, AVFrame *f,
++                              int (*say)(void *logctx, AVFrame *frame))
+ {
+     FrameDecodeData *fdd = f->private_ref;
+ 
+-    if (fdd->post_process == returned)
+-        return;
+-    fdd->post_process_opaque = av_refstruct_ref(bl->verdict);
+-    fdd->post_process        = returned;
++    if (!fdd->post_process)
++        fdd->post_process_opaque = av_refstruct_ref(bl->verdict);
++    fdd->post_process = say;
++}
++
++/* a picture decoded here that may refer to one the separate decoder gave */
++static void say_if_lost(HEVCContext *s, HEVCFrame *f)
++{
++    if (returnable(f->f))
++        say_when_returned(s->base_layer, f->f, returned_after);
++    else
++        f->flags |= HEVC_FRAME_FLAG_CORRUPT;
+ }
+ 
+ static enum AVPixelFormat get_format(AVCodecContext *avctx, const enum AVPixelFormat *fmts)
+@@ -179,8 +205,10 @@ static void base_layer_free(AVRefStructOpaque unused, void *obj)
+     if (bl->dec || used || checked)
+         av_log(NULL, AV_LOG_VERBOSE,
+                "HEVC base layer: %lld pictures from the separate decoder, %lld compared "
+-               "(%d found the same), %.2f ms to get each in memory, %.2f ms to copy each in%s%s\n",
++               "(%d found the same), %.2f ms of setup to give it each, %.2f ms to get each in "
++               "memory, %.2f ms to copy each in%s%s\n",
+                used, checked, atomic_load(&bl->checks),
++               used + checked ? atomic_load(&bl->feed_ns) / 1e6 / (used + checked) : 0.0,
+                used + checked ? atomic_load(&bl->transfer_ns) / 1e6 / (used + checked) : 0.0,
+                used ? atomic_load(&bl->fill_ns) / 1e6 / used : 0.0,
+                atomic_load(&bl->state) == STATE_GIVEN_UP ? "; given up: " : "",
+@@ -189,6 +217,7 @@ static void base_layer_free(AVRefStructOpaque unused, void *obj)
+     av_frame_free(&bl->out);
+     av_packet_free(&bl->pkt);
+     av_refstruct_unref(&bl->verdict);
++    ff_mutex_destroy(&bl->transfer);
+     ff_mutex_destroy(&bl->lock);
+ }
+ 
+@@ -204,6 +233,7 @@ int ff_hevc_base_layer_alloc(HEVCContext *s)
+     if (!bl)
+         return AVERROR(ENOMEM);
+     ff_mutex_init(&bl->lock, NULL);
++    ff_mutex_init(&bl->transfer, NULL);
+     s->base_layer = bl;
+     bl->verdict = av_refstruct_allocz(sizeof(*bl->verdict));
+     if (!bl->verdict)
+@@ -239,6 +269,8 @@ int ff_hevc_base_layer_alloc(HEVCContext *s)
+         if (!dec->hw_device_ctx)
+             return AVERROR(ENOMEM);
+         bl->want_hw = 1;
++        // (where its pool is of a fixed size)
++        dec->extra_hw_frames = HEVC_BASE_LAYER_AHEAD + 1;
+     }
+ 
+     // it gives every base-layer picture it decodes, at once, in decoding order
+@@ -257,11 +289,67 @@ int ff_hevc_base_layer_alloc(HEVCContext *s)
+     return 0;
+ }
+ 
+-void ff_hevc_base_layer_unit_reset(HEVCBaseLayerUnit *u)
++static void let_go(HEVCBaseLayer *bl, HEVCBaseLayerPicture *p)
+ {
++    if (p->device)
++        atomic_fetch_sub(&bl->ahead, 1);
++    av_frame_free(&p->device);
++    av_frame_free(&p->frame);
++}
++
++void ff_hevc_base_layer_unit_reset(HEVCContext *s)
++{
++    HEVCBaseLayerUnit *u = &s->base_unit;
++
+     for (int i = 0; i < HEVC_BASE_LAYER_MAX_PICTURES; i++)
+-        av_frame_free(&u->pic[i].frame);
++        let_go(s->base_layer, &u->pic[i]);
+     memset(u, 0, sizeof(*u));
++    for (int i = 0; i < HEVC_BASE_LAYER_MAX_PICTURES; i++)
++        u->pic[i].format = AV_PIX_FMT_NONE;
++}
++
++void ff_hevc_base_layer_device_lock(HEVCContext *s, int lock)
++{
++    HEVCBaseLayer *bl = s->avctx->opaque;
++
++    if (lock)
++        ff_mutex_lock(&bl->transfer);
++    else
++        ff_mutex_unlock(&bl->transfer);
++}
++
++/* A picture of the device in memory, in the format of the device's pictures
++ * (NV12, P010): where the device can, as its own copy, which ends when the frame
++ * is freed, so that the samples are copied once more only, into the frame that
++ * they are for. This waits until the device has decoded it, and one at a time:
++ * they are decoded one after the other anyway, and no driver is asked for two at
++ * once. */
++static int in_memory(HEVCBaseLayer *bl, HEVCBaseLayerPicture *p)
++{
++    AVFrame *f;
++    int ret;
++
++    if (!p->device)
++        return p->frame ? 0 : AVERROR(EINVAL);
++    f = av_frame_alloc();
++    if (!f)
++        return AVERROR(ENOMEM);
++    ff_mutex_lock(&bl->transfer);
++    ret = av_hwframe_map(f, p->device, AV_HWFRAME_MAP_READ);
++    if (ret == AVERROR(ENOSYS)) {
++        av_frame_unref(f);
++        ret = av_hwframe_transfer_data(f, p->device, 0);
++    }
++    ff_mutex_unlock(&bl->transfer);
++    if (ret >= 0 && f->format != p->format)
++        ret = AVERROR(EINVAL);
++    if (ret < 0)
++        av_frame_free(&f);
++    // (a copy that is the device's own keeps the picture that it is of)
++    av_frame_free(&p->device);
++    atomic_fetch_sub(&bl->ahead, 1);
++    p->frame = f;
++    return ret < 0 ? ret : 0;
+ }
+ 
+ /* a software picture of 8 or 10 bits as a hardware decoder gives it in memory */
+@@ -315,8 +403,10 @@ void ff_hevc_base_layer_feed(HEVCContext *s, const AVPacket *pkt)
+     int64_t t0;
+     int ret;
+ 
+-    ff_hevc_base_layer_unit_reset(u);
+-    if (!bl || atomic_load(&bl->state) == STATE_GIVEN_UP)
++    if (!bl)
++        return;
++    ff_hevc_base_layer_unit_reset(s);
++    if (atomic_load(&bl->state) == STATE_GIVEN_UP)
+         return;
+ 
+     ff_mutex_lock(&bl->lock);
+@@ -366,14 +456,23 @@ void ff_hevc_base_layer_feed(HEVCContext *s, const AVPacket *pkt)
+         p->intra   = info->intra;
+         p->corrupt = info->corrupt;
+         if (f->hw_frames_ctx) {
+-            // into memory, in the format of the device's pictures (NV12, P010)
+-            p->frame = av_frame_alloc();
+-            if (!p->frame || av_hwframe_transfer_data(p->frame, f, 0) < 0) {
+-                av_frame_free(&p->frame);
++            // had in memory once setup has ended (ff_hevc_base_layer_fill(),
++            // ff_hevc_base_layer_compare()): the device decodes it meanwhile, and
++            // the pictures of the next threads after it
++            p->format = ((const AVHWFramesContext *)f->hw_frames_ctx->data)->sw_format;
++            p->width  = f->width;
++            p->height = f->height;
++            p->device = av_frame_alloc();
++            if (p->device) {
++                av_frame_move_ref(p->device, f);
++                if (atomic_fetch_add(&bl->ahead, 1) >= HEVC_BASE_LAYER_AHEAD &&
++                    in_memory(bl, p) < 0) {
++                    u->failed = 1;
++                    give_up(bl, s->avctx, "a picture of the separate decoder could not be had "
++                            "in memory");
++                }
++            } else
+                 u->failed = 1;
+-                give_up(bl, s->avctx, "a picture of the separate decoder could not be had "
+-                        "in memory");
+-            }
+         } else if (bl->want_hw) {
+             u->failed = 1;
+             give_up(bl, s->avctx, "the hardware device does not decode this stream's base "
+@@ -391,12 +490,20 @@ void ff_hevc_base_layer_feed(HEVCContext *s, const AVPacket *pkt)
+             else
+                 u->failed = 1;
+         }
++        if (p->frame) {
++            p->format = p->frame->format;
++            p->width  = p->frame->width;
++            p->height = p->frame->height;
++        }
+         av_frame_unref(f);
+     }
+-    u->transfer_ns = (av_gettime_relative() - t0) * 1000;
++    u->feed_ns = (av_gettime_relative() - t0) * 1000;
+     // once given up it is not needed any more
+-    if (atomic_load(&bl->state) == STATE_GIVEN_UP)
++    if (atomic_load(&bl->state) == STATE_GIVEN_UP) {
++        ff_mutex_lock(&bl->transfer);
+         avcodec_free_context(&bl->dec);
++        ff_mutex_unlock(&bl->transfer);
++    }
+     ff_mutex_unlock(&bl->lock);
+ }
+ 
+@@ -406,18 +513,20 @@ static int supported_pix_fmt(enum AVPixelFormat fmt)
+            fmt == AV_PIX_FMT_YUV420P10;
+ }
+ 
+-/* whether a picture of the separate decoder can be copied into a frame of this format */
+-static int copyable(const AVFrame *src, enum AVPixelFormat dst_fmt, int width, int height)
++/* whether a picture of the separate decoder, in memory in the format src, can be
++ * copied into a frame of the format dst */
++static int copyable(enum AVPixelFormat src, int src_width, int src_height,
++                    enum AVPixelFormat dst, int width, int height)
+ {
+-    if (!src || src->width < width || src->height < height)
++    if (src == AV_PIX_FMT_NONE || src_width < width || src_height < height)
+         return 0;
+-    if (src->format == dst_fmt)
++    if (src == dst)
+         return 1;
+-    if (dst_fmt == AV_PIX_FMT_YUV420P || dst_fmt == AV_PIX_FMT_YUVJ420P)
+-        return src->format == AV_PIX_FMT_NV12 ||
+-               src->format == AV_PIX_FMT_YUV420P || src->format == AV_PIX_FMT_YUVJ420P;
+-    if (dst_fmt == AV_PIX_FMT_YUV420P10)
+-        return src->format == AV_PIX_FMT_P010;
++    if (dst == AV_PIX_FMT_YUV420P || dst == AV_PIX_FMT_YUVJ420P)
++        return src == AV_PIX_FMT_NV12 ||
++               src == AV_PIX_FMT_YUV420P || src == AV_PIX_FMT_YUVJ420P;
++    if (dst == AV_PIX_FMT_YUV420P10)
++        return src == AV_PIX_FMT_P010;
+     return 0;
+ }
+ 
+@@ -466,6 +575,12 @@ static void set_metadata(HEVCContext *s, AVFrame *f, enum HEVCBaseLayerMode mode
+         av_dict_set(&f->metadata, "lavc.hevc.base_layer_error", bl->verdict->reason, 0);
+ }
+ 
++/* whether the access unit may refer to pictures before its random access point */
++static int is_rasl(const HEVCContext *s)
++{
++    return s->nal_unit_type == HEVC_NAL_RASL_N || s->nal_unit_type == HEVC_NAL_RASL_R;
++}
++
+ enum HEVCBaseLayerMode ff_hevc_base_layer_choose(HEVCContext *s)
+ {
+     HEVCBaseLayer     *bl = s->base_layer;
+@@ -495,7 +610,7 @@ enum HEVCBaseLayerMode ff_hevc_base_layer_choose(HEVCContext *s)
+                     s->poc);
+         else {
+             for (int i = 0; i < FFMIN(u->nb_pics, HEVC_BASE_LAYER_MAX_PICTURES); i++)
+-                if (u->pic[i].frame && u->pic[i].poc == s->poc) {
++                if (u->pic[i].format != AV_PIX_FMT_NONE && u->pic[i].poc == s->poc) {
+                     pic = &u->pic[i];
+                     s->base_pic = i;
+                 }
+@@ -503,12 +618,13 @@ enum HEVCBaseLayerMode ff_hevc_base_layer_choose(HEVCContext *s)
+                 give_up(bl, s->avctx, "the separate decoder gave %d picture(s) for the access "
+                         "unit of POC %d (POC %d)", u->nb_pics, s->poc,
+                         u->nb_pics ? u->pic[0].poc : -1);
+-            else if (!copyable(pic->frame, s->avctx->pix_fmt, sps->width, sps->height) ||
++            else if (!copyable(pic->format, pic->width, pic->height, s->avctx->pix_fmt,
++                               sps->width, sps->height) ||
+                      f->f->format != s->avctx->pix_fmt ||
+                      f->f->width < sps->width || f->f->height < sps->height)
+                 give_up(bl, s->avctx, "the separate decoder gave a picture of %s %dx%d for one "
+-                        "of %s %dx%d", av_get_pix_fmt_name(pic->frame->format),
+-                        pic->frame->width, pic->frame->height,
++                        "of %s %dx%d", av_get_pix_fmt_name(pic->format),
++                        pic->width, pic->height,
+                         av_get_pix_fmt_name(s->avctx->pix_fmt), sps->width, sps->height);
+             else if (pic->corrupt)
+                 give_up(bl, s->avctx, "the separate decoder said the picture of POC %d is "
+@@ -522,7 +638,13 @@ enum HEVCBaseLayerMode ff_hevc_base_layer_choose(HEVCContext *s)
+     state = atomic_load(&bl->state);
+     if (state == STATE_GIVEN_UP) {
+         // decoded here: as it would have been, unless it needs a motion field
+-        // that was never decoded
++        // that was never decoded, or samples that cannot be copied in
++        if (bl->in_use && bl->iraps < 2) {
++            bl->iraps   += !!IS_IRAP(s);
++            u->after_use = !bl->iraps || (bl->iraps == 1 && is_rasl(s));
++        }
++        if (u->after_use)
++            say_if_lost(s, f);
+         if (picture_lacks_motion(s)) {
+             f->flags |= HEVC_FRAME_FLAG_CORRUPT;
+             av_log(s->avctx, AV_LOG_WARNING, "The picture of POC %d refers to the motion of one "
+@@ -542,6 +664,9 @@ enum HEVCBaseLayerMode ff_hevc_base_layer_choose(HEVCContext *s)
+         if (bl->window_left && !picture_lacks_motion(s)) {
+             bl->window_left--;
+             mode = HEVC_BASE_LAYER_CHECKED;
++            // (it may refer to one the separate decoder gave)
++            if (is_rasl(s))
++                say_when_returned(bl, f->f, returned);
+         } else
+             mode = HEVC_BASE_LAYER_USED;
+     }
+@@ -549,7 +674,8 @@ enum HEVCBaseLayerMode ff_hevc_base_layer_choose(HEVCContext *s)
+     if (mode == HEVC_BASE_LAYER_USED) {
+         f->separate = 1;
+         s->base_fill_pending = 1;
+-        say_when_returned(bl, f->f);
++        bl->in_use = 1;
++        say_when_returned(bl, f->f, returned);
+     }
+     set_metadata(s, f->f, mode);
+     s->base_mode = mode;
+@@ -571,8 +697,12 @@ int ff_hevc_base_layer_check_upper(HEVCContext *s)
+         s->cur_frame->flags |= HEVC_FRAME_FLAG_CORRUPT;
+         give_up(bl, s->avctx, "the pictures are post-processed otherwise when they are "
+                 "returned");
+-    } else if (s->base_mode == HEVC_BASE_LAYER_USED)
+-        say_when_returned(bl, s->cur_frame->f);
++    } else if (s->base_mode == HEVC_BASE_LAYER_USED ||
++               (s->base_mode == HEVC_BASE_LAYER_CHECKED && is_rasl(s) &&
++                returnable(s->cur_frame->f)))
++        say_when_returned(bl, s->cur_frame->f, returned);
++    if (s->base_unit.after_use)
++        say_if_lost(s, s->cur_frame);
+     set_metadata(s, s->cur_frame->f, s->base_mode);
+     return 0;
+ }
+@@ -589,11 +719,51 @@ int ff_hevc_base_layer_check_slice(HEVCContext *s)
+     return 0;
+ }
+ 
++/* The samples of a row of NV12 or P010: chroma apart, the 10 bits of P010 (the high
++ * ones of 16) in the low ones */
++static void luma_10(uint8_t *y, uint8_t *unused, const uint8_t *src, int n)
++{
++    for (int i = 0; i < n; i++)
++        AV_WN16(y + 2 * i, AV_RN16(src + 2 * i) >> 6);
++}
++
++static void chroma_10(uint8_t *u, uint8_t *v, const uint8_t *src, int n)
++{
++    for (int i = 0; i < n; i++) {
++        AV_WN16(u + 2 * i, AV_RN16(src + 4 * i)     >> 6);
++        AV_WN16(v + 2 * i, AV_RN16(src + 4 * i + 2) >> 6);
++    }
++}
++
++static void chroma_8(uint8_t *u, uint8_t *v, const uint8_t *src, int n)
++{
++    for (int i = 0; i < n; i++) {
++        u[i] = src[2 * i];
++        v[i] = src[2 * i + 1];
++    }
++}
++
++/* A row of n samples (or pairs of them, chroma) through one of those, by blocks that
++ * are read with memcpy() first: the picture may be the device's own memory, which
++ * some drivers map without the processor's cache, where the widest reads count */
++static void row(void (*samples)(uint8_t *, uint8_t *, const uint8_t *, int),
++                uint8_t *a, uint8_t *b, const uint8_t *src, int n, int bytes_in, int bytes_out)
++{
++    uint8_t t[256 * 4];
++
++    for (int i = 0; i < n; i += 256) {
++        const int m = FFMIN(n - i, 256);
++
++        memcpy(t, src + i * bytes_in, m * bytes_in);
++        samples(a + i * bytes_out, b + i * bytes_out, t, m);
++    }
++}
++
+ int ff_hevc_base_layer_copy(AVFrame *dst, const AVFrame *src, int width, int height)
+ {
+     const int cw = (width + 1) >> 1, ch = (height + 1) >> 1;
+ 
+-    if (!copyable(src, dst->format, width, height) ||
++    if (!src || !copyable(src->format, src->width, src->height, dst->format, width, height) ||
+         dst->width < width || dst->height < height)
+         return AVERROR(ENOSYS);
+ 
+@@ -609,34 +779,22 @@ int ff_hevc_base_layer_copy(AVFrame *dst, const AVFrame *src, int width, int hei
+     if (src->format == AV_PIX_FMT_NV12) {
+         av_image_copy_plane(dst->data[0], dst->linesize[0], src->data[0], src->linesize[0],
+                             width, height);
+-        for (int y = 0; y < ch; y++) {
+-            const uint8_t *uv = src->data[1] + (ptrdiff_t)y * src->linesize[1];
+-            uint8_t *u = dst->data[1] + (ptrdiff_t)y * dst->linesize[1];
+-            uint8_t *v = dst->data[2] + (ptrdiff_t)y * dst->linesize[2];
+-            for (int x = 0; x < cw; x++) {
+-                u[x] = uv[2 * x];
+-                v[x] = uv[2 * x + 1];
+-            }
+-        }
++        for (int y = 0; y < ch; y++)
++            row(chroma_8, dst->data[1] + (ptrdiff_t)y * dst->linesize[1],
++                dst->data[2] + (ptrdiff_t)y * dst->linesize[2],
++                src->data[1] + (ptrdiff_t)y * src->linesize[1], cw, 2, 1);
+         return 0;
+     }
+ 
+     // P010: 10 bits in the high bits of 16
+     for (int y = 0; y < height; y++) {
+-        const uint8_t *s0 = src->data[0] + (ptrdiff_t)y * src->linesize[0];
+-        uint8_t *d0 = dst->data[0] + (ptrdiff_t)y * dst->linesize[0];
+-        for (int x = 0; x < width; x++)
+-            AV_WN16(d0 + 2 * x, AV_RN16(s0 + 2 * x) >> 6);
+-    }
+-    for (int y = 0; y < ch; y++) {
+-        const uint8_t *uv = src->data[1] + (ptrdiff_t)y * src->linesize[1];
+-        uint8_t *u = dst->data[1] + (ptrdiff_t)y * dst->linesize[1];
+-        uint8_t *v = dst->data[2] + (ptrdiff_t)y * dst->linesize[2];
+-        for (int x = 0; x < cw; x++) {
+-            AV_WN16(u + 2 * x, AV_RN16(uv + 4 * x)     >> 6);
+-            AV_WN16(v + 2 * x, AV_RN16(uv + 4 * x + 2) >> 6);
+-        }
++        uint8_t *d = dst->data[0] + (ptrdiff_t)y * dst->linesize[0];
++        row(luma_10, d, d, src->data[0] + (ptrdiff_t)y * src->linesize[0], width, 2, 2);
+     }
++    for (int y = 0; y < ch; y++)
++        row(chroma_10, dst->data[1] + (ptrdiff_t)y * dst->linesize[1],
++            dst->data[2] + (ptrdiff_t)y * dst->linesize[2],
++            src->data[1] + (ptrdiff_t)y * src->linesize[1], cw, 4, 2);
+     return 0;
+ }
+ 
+@@ -664,16 +822,23 @@ void ff_hevc_base_layer_fill(HEVCContext *s)
+     HEVCBaseLayer *bl = s->base_layer;
+     HEVCFrame *f = s->layers[0].cur_frame;
+     const HEVCSPS *sps = s->layers[0].sps;
+-    int64_t t0 = av_gettime_relative();
++    int64_t t0 = av_gettime_relative(), t1;
++    HEVCBaseLayerPicture *p = s->base_pic < 0 ? NULL : &s->base_unit.pic[s->base_pic];
++    int ret;
+ 
+     s->base_fill_pending = 0;
+     if (!f)
+         return;
+-    if (s->base_pic < 0 ||
+-        ff_hevc_base_layer_copy(f->f, s->base_unit.pic[s->base_pic].frame,
+-                                sps->width, sps->height) < 0) {
+-        // not to be: what it gave was checked when the picture started
+-        give_up(bl, s->avctx, "its picture of POC %d could not be copied in", f->poc);
++    // the thread waits here for its own picture alone, the next ones set theirs up
++    ret = p ? in_memory(bl, p) : AVERROR(EINVAL);
++    s->base_unit.transfer_ns = ((t1 = av_gettime_relative()) - t0) * 1000;
++    if (ret < 0 ||
++        ff_hevc_base_layer_copy(f->f, p->frame, sps->width, sps->height) < 0) {
++        // the device failed (what it gave was checked when the picture started):
++        // too late to decode it here, the threads after this one refer to it
++        atomic_store(&bl->verdict->lost, 1);
++        give_up(bl, s->avctx, "its picture of POC %d could not be %s", f->poc,
++                ret < 0 ? "had in memory" : "copied in");
+         // mid grey of the bit depth, every sample a valid one
+         for (int i = 0; i < 3; i++) {
+             const int w    = i ? (sps->width + 1) >> 1 : sps->width;
+@@ -695,8 +860,9 @@ void ff_hevc_base_layer_fill(HEVCContext *s)
+     // all intra as far as anything that reads it knows (col_lacks_motion())
+     memset(f->tab_mvf, 0, sizeof(*f->tab_mvf) * sps->min_pu_width * sps->min_pu_height);
+     atomic_fetch_add(&bl->used, 1);
++    atomic_fetch_add(&bl->feed_ns, s->base_unit.feed_ns);
+     atomic_fetch_add(&bl->transfer_ns, s->base_unit.transfer_ns);
+-    atomic_fetch_add(&bl->fill_ns, (av_gettime_relative() - t0) * 1000);
++    atomic_fetch_add(&bl->fill_ns, (av_gettime_relative() - t1) * 1000);
+ 
+     if (s->avctx->active_thread_type == FF_THREAD_FRAME)
+         ff_progress_frame_report(&f->tf, INT_MAX);
+@@ -707,7 +873,8 @@ void ff_hevc_base_layer_compare(HEVCContext *s, int decoded)
+     HEVCBaseLayer *bl = s->base_layer;
+     HEVCFrame *f = s->layers[0].cur_frame;
+     const HEVCSPS *sps = s->layers[0].sps;
+-    const HEVCBaseLayerPicture *p;
++    HEVCBaseLayerPicture *p;
++    int64_t t0;
+     const int bytes = s->avctx->pix_fmt == AV_PIX_FMT_YUV420P10 ? 2 : 1;
+     AVFrame *tmp = s->base_compare;
+     int plane = -1, row = -1;
+@@ -718,8 +885,14 @@ void ff_hevc_base_layer_compare(HEVCContext *s, int decoded)
+     if (!f || s->base_pic < 0 || !decoded || atomic_load(&bl->state) == STATE_GIVEN_UP)
+         return;
+     p = &s->base_unit.pic[s->base_pic];
++    t0 = av_gettime_relative();
++    if (in_memory(bl, p) < 0) {
++        give_up(bl, s->avctx, "its picture of POC %d could not be had in memory", s->poc);
++        return;
++    }
+     atomic_fetch_add(&bl->checked, 1);
+-    atomic_fetch_add(&bl->transfer_ns, s->base_unit.transfer_ns);
++    atomic_fetch_add(&bl->feed_ns, s->base_unit.feed_ns);
++    atomic_fetch_add(&bl->transfer_ns, (av_gettime_relative() - t0) * 1000);
+ 
+     if (!tmp || tmp->format != f->f->format || tmp->width != sps->width ||
+         tmp->height != sps->height) {
+@@ -771,12 +944,12 @@ void ff_hevc_base_layer_flush(HEVCContext *s)
+ {
+     HEVCBaseLayer *bl = s->base_layer;
+ 
+-    ff_hevc_base_layer_unit_reset(&s->base_unit);
+     s->base_fill_pending = 0;
+     s->base_mode = HEVC_BASE_LAYER_INTERNAL;
+     s->base_pic = -1;
+     if (!bl)
+         return;
++    ff_hevc_base_layer_unit_reset(s);
+     ff_mutex_lock(&bl->lock);
+     if (bl->dec)
+         avcodec_flush_buffers(bl->dec);
+@@ -785,7 +958,8 @@ void ff_hevc_base_layer_flush(HEVCContext *s)
+ 
+ void ff_hevc_base_layer_uninit(HEVCContext *s)
+ {
+-    ff_hevc_base_layer_unit_reset(&s->base_unit);
++    if (s->base_layer)
++        ff_hevc_base_layer_unit_reset(s);
+     av_frame_free(&s->base_compare);
+     av_refstruct_unref(&s->base_layer);
+ }
+diff --git a/libavcodec/hevc/baselayer.h b/libavcodec/hevc/baselayer.h
+index a8effd8..9e2f848 100644
+--- a/libavcodec/hevc/baselayer.h
++++ b/libavcodec/hevc/baselayer.h
+@@ -55,18 +55,30 @@
+  * HEVC_BASE_LAYER_PERIOD pictures, starting at a random access point. Any
+  * difference, a picture the separate decoder does not give, an error of it, or
+  * a picture it cannot be used for, and this decoder decodes the base layer
+- * itself again, for good. A picture whose base layer the separate decoder gave
++ * itself again, for good.
++ *
++ * On a hardware device the separate decoder goes some pictures ahead: a packet is
++ * given to it while its frame thread sets its picture up, which does not wait for
++ * the device, and the thread waits for its own picture, and has it in memory, only
++ * once setup has ended and the next threads have started. Everything that decides
++ * how a picture is decoded (whether there is a picture, its POC, format, size,
++ * whether it is all intra or corrupt) is known from the separate decoder's
++ * parsing, without waiting. A picture that then cannot be had in memory is as
++ * one that cannot be copied in, below.
++ *
++ * A picture whose base layer the separate decoder gave
+  * and that is returned after it was given up (one set up while an earlier
+  * picture whose comparison found the fault was still being decoded, or one whose
+  * picture could not be copied in) says so too, and is marked corrupt
+  * (AV_FRAME_FLAG_CORRUPT): this is done as it is returned, when every frame
+  * thread that set a picture up before it has ended (FrameDecodeData.post_process).
+- * Where a picture then needs the motion field of one
+- * that came from the separate decoder, it cannot be decoded as it would have
+- * been, and is marked corrupt, as is every picture that refers to it until the
+- * next random access point (HEVC_FRAME_FLAG_CORRUPT); a caller that wants every
+- * picture as it would have been decodes from the last key frame again with the
+- * option off.
++ * After one that could not be copied in, so are the pictures decoded here, which
++ * may refer to it, up to the next random access point.
++ * Where a picture then needs the motion field of one that came from the separate
++ * decoder, it cannot be decoded as it would have been, and is marked corrupt, as
++ * is every picture that refers to it until the next random access point
++ * (HEVC_FRAME_FLAG_CORRUPT); a caller that wants every picture as it would have
++ * been decodes from the last key frame again with the option off.
+  *
+  * Each picture says how its base layer was decoded in its metadata:
+  * "lavc.hevc.base_layer" is "separate", "checking" (decoded here and compared)
+@@ -100,9 +112,17 @@ enum HEVCBaseLayerMode {
+ 
+ #define HEVC_BASE_LAYER_MAX_PICTURES 2
+ 
+-/** The pictures the separate decoder gave for a packet, in memory */
++/** Pictures of a device that may be ahead at once: given by the separate decoder,
++ * and not in memory yet. More than these go no faster, and each holds a picture
++ * of the device's memory: the next one is waited for while its packet is set up */
++#define HEVC_BASE_LAYER_AHEAD 8
++
++/** The pictures the separate decoder gave for a packet */
+ typedef struct HEVCBaseLayerPicture {
+-    AVFrame *frame;
++    AVFrame *frame;     ///< in memory, NULL while it is only on the device
++    AVFrame *device;    ///< on the device, until it is in memory
++    enum AVPixelFormat format;  ///< of its samples in memory (AV_PIX_FMT_NONE: no picture)
++    int      width, height;
+     int      poc;
+     int      intra;     ///< every slice of it is intra
+     int      corrupt;
+@@ -113,7 +133,9 @@ typedef struct HEVCBaseLayerUnit {
+     int nb_pics;        ///< the pictures it gave (more than it keeps, if so)
+     int fed;            ///< the packet went to the separate decoder
+     int failed;         ///< it returned an error for it
+-    int64_t transfer_ns;
++    int after_use;      ///< decoded here, and may refer to a picture it gave
++    int64_t feed_ns;    ///< the time of the setup that it took
++    int64_t transfer_ns; ///< the time to have its picture in memory, after setup
+ } HEVCBaseLayerUnit;
+ 
+ struct HEVCContext;
+@@ -141,7 +163,10 @@ int  ff_hevc_base_layer_check_slice(struct HEVCContext *s);
+ /** The separate decoder: give a base-layer picture it decoded, at once */
+ int  ff_hevc_base_layer_give(struct HEVCContext *s, struct HEVCFrame *f);
+ /** The end of a packet: drop what the separate decoder gave for it. */
+-void ff_hevc_base_layer_unit_reset(HEVCBaseLayerUnit *u);
++void ff_hevc_base_layer_unit_reset(struct HEVCContext *s);
++/** The separate decoder: its hardware decoder is about to be made again (1), or
++ * has been (0): no picture is had in memory meanwhile */
++void ff_hevc_base_layer_device_lock(struct HEVCContext *s, int lock);
+ void ff_hevc_base_layer_flush(struct HEVCContext *s);
+ void ff_hevc_base_layer_uninit(struct HEVCContext *s);
+ /** The motion field of a picture is needed: whether it was not decoded */
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index 4effbb3..da7e2e9 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3547,7 +3547,11 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+                 ret = keep_format(s, sps);
+             } else {
+                 export_stream_params(s, sps);
++                if (s->base_layer_feeder)
++                    ff_hevc_base_layer_device_lock(s, 1);
+                 ret = get_format(s, sps);
++                if (s->base_layer_feeder)
++                    ff_hevc_base_layer_device_lock(s, 0);
+             }
+             if (ret < 0) {
+                 set_sps(s, l, NULL);
+@@ -4311,6 +4315,8 @@ fail:
+ 
+     if (s->base_mode == HEVC_BASE_LAYER_CHECKED)
+         ff_hevc_base_layer_compare(s, ret >= 0);
++    if (s->base_layer)
++        ff_hevc_base_layer_unit_reset(s);
+ 
+     for (int i = 0; i < FF_ARRAY_ELEMS(s->layers); i++) {
+         HEVCLayerContext *l = &s->layers[i];
+-- 
+2.51.0
+

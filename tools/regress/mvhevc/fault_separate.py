@@ -26,21 +26,21 @@ if kind == 'inter':
     old = '    if (s->cur_layer > 0 && col == s->layers[0].cur_frame && col->intra)\n'
     new = '    if (s->cur_layer > 0 && col == s->layers[0].cur_frame && col->intra && 0)\n'
 elif kind == 'fillfail':
-    old = '''    if (s->base_pic < 0 ||
+    old = '''    if (ret < 0 ||
         ff_hevc_base_layer_copy('''
     new = '''    static atomic_int fault_fills;
-    if (s->base_pic < 0 || atomic_fetch_add(&fault_fills, 1) + 1 == %d ||
+    if (ret < 0 || atomic_fetch_add(&fault_fills, 1) + 1 == %d ||
         ff_hevc_base_layer_copy(''' % n
 else:
     old = '''        av_frame_unref(f);
     }
-    u->transfer_ns'''
+    u->feed_ns'''
     act = {
         'flip': '''if (p->frame && av_frame_make_writable(p->frame) >= 0)
                 p->frame->data[0][0] ^= p->frame->format == AV_PIX_FMT_P010 ? 0x40 : 1;''',
         'flipfrom': '''if (p->frame && av_frame_make_writable(p->frame) >= 0)
                 p->frame->data[0][0] ^= p->frame->format == AV_PIX_FMT_P010 ? 0x40 : 1;''',
-        'drop': 'av_frame_free(&p->frame);',
+        'drop': 'av_frame_free(&p->frame); p->format = AV_PIX_FMT_NONE;',
         'stale': '''if (fault_prev && p->frame) {
                 AVFrame *x = p->frame; int xp = p->poc;
                 p->frame = fault_prev; p->poc = fault_prev_poc;
@@ -64,7 +64,7 @@ else:
 faulted:
         av_frame_unref(f);
     }
-    u->transfer_ns''' % ('>=' if kind == 'flipfrom' else '==', n, act)
+    u->feed_ns''' % ('>=' if kind == 'flipfrom' else '==', n, act)
 if t.count(old) != 1:
     sys.exit('fault_separate %s: not applied' % kind)
 t = t.replace(old, new)

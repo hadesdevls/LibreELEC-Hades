@@ -40,6 +40,10 @@
 #            card gives them): every picture of FFmpeg without it with 1 thread, 1-16 threads, on the streams of
 #            threads and more (a stream of twenty times A, MP4 files, seeks); damaged streams with cleared buffers;
 #            injected faults of the separate decoder (fault_separate.py); and the mutants of its checks
+#   ahead    the base layer by VA-API, some pictures ahead (ffmpeg-9980-00): FFmpeg's own VA-API decoder of HEVC on a libva
+#            that decodes nothing (fake_va.c), which gives back the pictures of this decoder after the time asked for: every
+#            picture the same with 1 to 16 frame threads, more than one picture ahead and not more than its limit; the
+#            device failing in every place, a picture lost while others that refer to it are being decoded; and mutants
 # Settings (environment):
 #   MVHEVC_WORK    the work folder (required; nothing is written anywhere else)
 #   MVHEVC_KODI    the Kodi tree under test (read only; required)
@@ -51,7 +55,8 @@
 #   MVHEVC_LE      for threads and base: the LibreELEC tree whose FFmpeg patches are built (default: the one of this runner)
 #   MVHEVC_GL      for halves: a folder with the headers EGL, GLES2, GLES3 and KHR (of Mesa, as the toolchain has them);
 #                  the libraries are the host's libEGL.so.1 and libGLESv2.so.2
-#   MVHEVC_JOBS    for ffmpeg, threads and base: jobs at once (default 8)
+#   MVHEVC_VA      for ahead: the libva release tarball of the tree's package (its SHA256 is checked): its headers only
+#   MVHEVC_JOBS    for ffmpeg, threads, base and ahead: jobs at once (default 8)
 # usage: run-mvhevc.sh all | <stage>...     Prints MVHEVC PASSED or MVHEVC FAILED (n) at the end.
 set -uo pipefail
 export LC_ALL=C
@@ -496,12 +501,12 @@ thr_build() { # <dir> <ERE of patch names left out>: FFmpeg of the tree in <dir>
   done
   (cd "$D" && unshare -rn ./configure --disable-everything --disable-autodetect --disable-doc --disable-network \
     --disable-x86asm --enable-static --disable-shared --disable-programs --enable-decoder=hevc --enable-parser=hevc \
-    --enable-demuxer=hevc,mov --enable-protocol=file > configure.log 2>&1 &&
+    --enable-demuxer=hevc,mov --enable-protocol=file ${THR_CONF:-} > configure.log 2>&1 &&
     nice -n 19 unshare -rn make -j"${MVHEVC_JOBS:-8}" > make.log 2>&1) || return 1
 }
 thr_frames() { # <ffmpeg dir> <out>
   gcc -O1 -Wall -Wextra -Werror -I"$1" -o "$2" "$HERE/mvhevc_frames.c" -L"$1/libavformat" -L"$1/libavcodec" \
-    -L"$1/libavutil" -lavformat -lavcodec -lavutil -lm -lpthread
+    -L"$1/libavutil" -lavformat -lavcodec -lavutil ${THR_LIBS:-} -lm -lpthread
 }
 # thr_run <tool> <list> <out dir> <runs above 1 thread> <threads...>: each line of the list with each thread count
 thr_run() {
@@ -524,7 +529,7 @@ stage_threads() {
   [ -s "$W/files/A.mp4" ] && [ -s "$W/files/E.mp4" ] || { item threads FAILED "no MP4 files: run the stage files first"; return; }
   rm -rf "$T" && mkdir -p "$TI"
   # (without 9976, 9978 and 9979 too, which are made on 9974; kept has them, 9976's option off)
-  { thr_build "$T/before" '^ffmpeg-997[45689]-' > "$W/logs/threads-build-before.log" 2>&1 && thr_frames "$T/before" "$T/frames-before" &&
+  { thr_build "$T/before" '^ffmpeg-(997[45689]|9980-00)-' > "$W/logs/threads-build-before.log" 2>&1 && thr_frames "$T/before" "$T/frames-before" &&
     thr_build "$T/kept" '^$' > "$W/logs/threads-build-kept.log" 2>&1 && thr_frames "$T/kept" "$T/frames-kept"; } ||
     { item threads FAILED "the builds (logs/threads-build-*.log)"; return; }
   # the inputs: <label> <file> <views> [options]; "same" lines are compared with the same threads
@@ -724,8 +729,8 @@ stage_base() {
   ls "$LE"/projects/Generic/patches/ffmpeg/ffmpeg-9976-*.patch > /dev/null 2>&1 || { item base FAILED "no ffmpeg-9976 in $LE"; return; }
   [ -s "$W/files/A.mp4" ] && [ -s "$W/files/E.mp4" ] || { item base FAILED "no MP4 files: run the stage files first"; return; }
   rm -rf "$T" && mkdir -p "$TI"
-  # (without 9978 too, whose lines are made on 9976's)
-  { thr_build "$T/before" '^ffmpeg-997[68]-' > "$W/logs/base-build-before.log" 2>&1 && thr_frames "$T/before" "$T/frames-before" &&
+  # (without 9978 and 9980-00 too, whose lines are made on 9976's)
+  { thr_build "$T/before" '^ffmpeg-(997[68]|9980-00)-' > "$W/logs/base-build-before.log" 2>&1 && thr_frames "$T/before" "$T/frames-before" &&
     thr_build "$T/kept" '^$' > "$W/logs/base-build-kept.log" 2>&1 && thr_frames "$T/kept" "$T/frames-kept"; } ||
     { item base FAILED "the builds (logs/base-build-*.log)"; return; }
   # a copy of the build with an edit of baselayer.c (a test-only one, or a mutant), rebuilt: base_variant <dir> <cmd...>
@@ -912,15 +917,14 @@ PY
     rm -rf "$D"
   }
   E1="its picture of POC [0-9]+ is not this decoder's"
-  base_mutant fill-no-copy '        ff_hevc_base_layer_copy(f->f, s->base_unit.pic[s->base_pic].frame,
-                                sps->width, sps->height) < 0) {' '        0) {' - 0 itu-A same '-$'
+  base_mutant fill-no-copy '        ff_hevc_base_layer_copy(f->f, p->frame, sps->width, sps->height) < 0) {' '        0) {' - 0 itu-A same '-$'
   base_mutant no-progress '        ff_progress_frame_report(&f->tf, INT_MAX);
 }' '        ;
 }' - 0 x265-mv8-1080-nowpp same '-$'
   base_mutant compare-blind '    if (plane >= 0) {' '    if (0) {' flip 3 long-A same "$E1"
   base_mutant trusted-at-once '    } else if (state == STATE_CHECKING) {' '    } else if (0) {' flip 3 long-A same "$E1"
   base_mutant no-window '        bl->window_left  = HEVC_BASE_LAYER_WINDOW;' '        bl->window_left  = 0;' flip $BASE_FAULT_WINDOW long-A same "$E1"
-  base_mutant poc-blind 'if (u->pic[i].frame && u->pic[i].poc == s->poc) {' 'if (u->pic[i].frame) {' stale 200 longmp4-A flagged 'the separate decoder gave'
+  base_mutant poc-blind 'if (u->pic[i].format != AV_PIX_FMT_NONE && u->pic[i].poc == s->poc) {' 'if (u->pic[i].format != AV_PIX_FMT_NONE) {' stale 200 longmp4-A flagged 'the separate decoder gave'
   base_mutant motion-blind '    return col_lacks_motion(s);
 }' '    return 0;
 }' drop 200 longmp4-A flagged 'the separate decoder gave'
@@ -943,7 +947,170 @@ PY
   rm -rf "$T/fault-"* "$T/zero" "$T/before" "$T/kept"
 }
 
-[ "${1:-}" = all ] && set -- ffmpeg streams views files choice pack halves mkv note depth p20 threads base
+# va_build <stage>: FFmpeg of this tree with its VA-API decoder of HEVC on fake_va.c in place of libva, in $T/ff;
+# T, TI, LE, I, THR_CONF and THR_LIBS are of the stage
+va_build() {
+  local stage=$1 VA=${MVHEVC_VA:?set MVHEVC_VA to the libva tarball} mk vsha vver n x
+  mk=$LE/packages/multimedia/libva/package.mk
+  vsha=$(sed -n 's/^PKG_SHA256="\(.*\)"/\1/p' "$mk"); vver=$(sed -n 's/^PKG_VERSION="\(.*\)"/\1/p' "$mk")
+  [ "$(sha256sum "$VA" | cut -c1-64)" = "$vsha" ] || { item $stage FAILED "$VA is not libva $vver of $mk"; return 1; }
+  [ "$(sha256sum "$FFT" | cut -c1-64)" = "$FFSHA" ] || { item $stage FAILED "$FFT is not $FFSHA"; return 1; }
+  [ -s "$W/files/A.mp4" ] || { item $stage FAILED "no MP4 files: run the stage files first"; return 1; }
+  rm -rf "$T" && mkdir -p "$TI" "$I/src" "$I/lib"
+  tar --no-same-owner -xf "$VA" --strip-components=1 -C "$I/src" --wildcards '*/va/*.h' '*/va/*.h.in' || { item $stage FAILED "$VA"; return 1; }
+  n=${vver#*.}; n=${n%%.*} # (libva 2.n is VA-API 1.n)
+  sed "s/@VA_API_MAJOR_VERSION@/1/; s/@VA_API_MINOR_VERSION@/$n/; s/@VA_API_MICRO_VERSION@/0/; s/@VA_API_VERSION@/1.$n.0/" \
+    "$I/src/va/va_version.h.in" > "$I/src/va/va_version.h"
+  cp "$I/src/va/drm/va_drm.h" "$I/src/va/"
+  for x in libva libva-drm; do
+    printf 'Name: %s\nDescription: stand-in\nVersion: 1.%s.0\nCflags: -I%s\nLibs: -L%s -lva -lpthread\n' $x "$n" "$I/src" "$I/lib" > "$I/lib/$x.pc"
+  done
+  va_lib() { # <out dir> [gcc options]
+    local O=$1; shift
+    gcc -O1 -g -Wall -Wextra -Werror "$@" -I"$I/src" -c -o "$O/fake_va.o" "$HERE/fake_va.c" && rm -f "$O/libva.a" && ar rc "$O/libva.a" "$O/fake_va.o"
+  }
+  va_lib "$I/lib" || { item $stage FAILED "fake_va.c does not build"; return 1; }
+  THR_CONF="--enable-vaapi --enable-hwaccel=hevc_vaapi"; THR_LIBS="-L$I/lib -lva"
+  (export PKG_CONFIG_LIBDIR=$I/lib PKG_CONFIG_PATH=$I/lib; thr_build "$T/ff" '^$') > "$W/logs/$stage-build.log" 2>&1 &&
+    grep -q '^#define CONFIG_HEVC_VAAPI_HWACCEL 1' "$T/ff/config_components.h" && thr_frames "$T/ff" "$T/ff/frames" ||
+    { item $stage FAILED "the build (logs/$stage-build.log)"; return 1; }
+}
+
+# ahead: the base layer by VA-API, some pictures ahead of the frame thread that waits for them (ffmpeg-9980-00). FFmpeg of
+# this tree with its VA-API decoder of HEVC, on fake_va.c in place of libva: a surface takes, after the time asked for, the
+# picture that this decoder made of the same slice (mvhevc_frames.c, dump), so the pictures must be those of this decoder
+# alone with 1 thread: ITU A and E, x265 streams of 8 and 10 bits, a seek, and streams of two sizes and depths one
+# after the other (its decoder made again with pictures of the one before on their way). With 8 threads and a slow card,
+# more than one picture must be ahead and never more than HEVC_BASE_LAYER_AHEAD and the one waited for; and one copy at a
+# time. Faults: found among the first pictures, the same pictures; later, every picture not marked corrupt is right, no
+# picture is missing, and they are not marked any more at the end. notmvp.hevc.b64 is a stream of x265 4.2 (two views,
+# 208x120, 10 bits, 56 pictures, no temporal motion prediction: a picture that refers to a lost one is not
+# marked for its motion then), of drawn content made for this test. A build where a lost picture is known late
+# (60 ms) must give the same: a picture set up before that refers to it already.
+stage_ahead() {
+  local T=$W/ahead TI=$W/ahead/in LE=${MVHEVC_LE:-$(cd "$HERE/../../.." && pwd)} I=$W/ahead/va
+  local f t x sum name bad=0 total=0 most=0 THR_CONF THR_LIBS
+  va_build ahead || return
+  base64 -d "$HERE/notmvp.hevc.b64" > "$TI/notmvp.hevc" || { item ahead FAILED "notmvp.hevc.b64"; return; }
+  "$P/bin/ffmpeg" -nostdin -hide_banner -loglevel error -y -fflags +genpts -r 24 -i "$TI/notmvp.hevc" -c copy -tag:v hvc1 \
+    -disposition:v:0 +multilayer "$TI/notmvp.mp4" || { item ahead FAILED "notmvp.mp4"; return; }
+  cat "$S/MVHEVCS_A.bit" "$TI/notmvp.hevc" "$S/MVHEVCS_C.bit" "$TI/notmvp.hevc" > "$TI/sizes.bit"
+  while read -r sum name; do
+    f=$(thr_find "$sum" hevc) || { item ahead FAILED "$name ($sum) is not in MVHEVC_INPUTS"; return; }
+    cp "$f" "$TI/$name"
+  done <<< "$X265SUMS"
+  cp "$S/MVHEVCS_A.bit" "$TI/A.bit"; cp "$S/MVHEVCS_E.bit" "$TI/E.bit"; cp "$W/files/A.mp4" "$TI/A.mp4"
+  # ahead_run <build> <input> <threads> <decode us> <copy us> <fault or -> <out> [options]: exit code of the run
+  ahead_run() {
+    local b=$1 in=$2 t=$3 d=$4 c=$5 k=$6 o=$7; shift 7
+    env FAKE_VA_SAY=1 FAKE_VA_PICTURES="$TI/${in%.*}.${in##*.}.pic" FAKE_VA_DECODE_US="$d" FAKE_VA_COPY_US="$c" \
+      $([ "$k" = - ] || echo FAKE_VA_FAULT="$k") timeout 300 "$b/frames" "$TI/$in" "$t" -1 "$@" base vaapi > "$o.txt" 2> "$o.err"
+  }
+  ahead_of() { sed -n 's/^fake-va decoded [0-9]* copied [0-9]* ahead \([0-9]*\) together \([0-9]*\)$/\1 \2/p' "$1.err"; }
+  for f in A.bit E.bit A.mp4 notmvp.mp4 sizes.bit mv8-1080-nowpp.hevc mv10-1080-s4.hevc; do
+    "$T/ff/frames" "$TI/$f" 1 none dump "$TI/$f.pic" > /dev/null 2>&1; "$T/ff/frames" "$TI/$f" 1 -1 > "$TI/$f.ref" 2> /dev/null
+    [ -s "$TI/$f.pic" ] && grep -q '^eof' "$TI/$f.ref" || { item ahead FAILED "the pictures of $f"; return; }
+  done
+  "$T/ff/frames" "$TI/A.mp4" 1 -1 seek 50 > "$TI/seek.ref" 2> /dev/null
+  for f in A.bit E.bit A.mp4 seek notmvp.mp4 sizes.bit mv8-1080-nowpp.hevc mv10-1080-s4.hevc; do
+    for t in 1 2 4 8 16; do
+      total=$((total + 1)); x=$T/run.$f.$t
+      if [ $f = seek ]; then ahead_run "$T/ff" A.mp4 $t 6000 3000 - "$x" seek 50; else ahead_run "$T/ff" $f $t 6000 3000 - "$x"; fi ||
+        { echo "$f $t: ended with an error: $(tail -1 "$x.err")"; bad=$((bad + 1)); continue; }
+      cmp -s "$TI/$f.ref" "$x.txt" || { echo "$f $t: other pictures"; bad=$((bad + 1)); continue; }
+      grep '^base ' "$x.err" | grep -v '^base separate 0 ' | grep -q -- ' error -$' || { echo "$f $t: not used to the end: $(grep '^base ' "$x.err")"; bad=$((bad + 1)); }
+      set -- $(ahead_of "$x")
+      [ "${1:-99}" -le 9 ] && [ "${2:-9}" = 1 ] || { echo "$f $t: ${1:-?} ahead, ${2:-?} copies at once"; bad=$((bad + 1)); }
+      [ "${1:-0}" -gt $most ] && most=$1
+    done
+  done
+  [ $most -gt 2 ] || { echo "never more than $most ahead"; bad=$((bad + 1)); }
+  [ $bad = 0 ] && item ahead PASSED "$total runs: the pictures of this decoder alone with 1 thread, the device used to the end, up to $most pictures ahead" ||
+    item ahead FAILED "$bad of $total runs"
+
+  # ahead_fault <build> <name> <fault> <same|flagged> <error ERE> <decode us>: says what is wrong (nothing: as it must be)
+  ahead_fault() {
+    local b=$1 x=$T/$2 k=$3 expect=$4 ere=$5 d=$6 t out
+    for t in 1 8; do
+      ahead_run "$b" notmvp.mp4 $t $d 3000 "$k" "$x.$t" || { echo "$t: ended with an error: $(grep '^fake-va' "$x.$t.err" | head -1)"; continue; }
+      case $expect in
+        same) cmp -s "$TI/notmvp.mp4.ref" "$x.$t.txt" || echo "$t: other pictures" ;;
+        flagged) out=$(python3 -I "$HERE/mvhevc_base_check.py" "$TI/notmvp.mp4.ref" "$x.$t.txt") || echo "$t: $out" | cut -c1-200
+          [ "${out##* }" = 0 ] || echo "$t: pictures missing: $out"
+          grep '^frame ' "$x.$t.txt" | tail -4 | grep -q corrupt && echo "$t: marked to the end" ;;
+      esac
+      grep '^base ' "$x.$t.err" | grep -E -q -- "error $ere" || echo "$t: $(grep '^base ' "$x.$t.err") (want error $ere)"
+      grep -q -x 'range 0' "$x.$t.err" || echo "$t: samples above the bit depth"
+    done
+  }
+  local REFUSED="the separate decoder refused a packet" LOST="its picture of POC [0-9]+ could not be had in memory" E1="its picture of POC [0-9]+ is not this decoder's"
+  ahead_item() { # <name> <text> <what is wrong>
+    [ -z "$3" ] && item "ahead-$1" PASSED "$2" || { echo "$3"; item "ahead-$1" FAILED "$2"; }
+  }
+  # a copy of the build with edits: ahead_variant <dir> <file> <old> <new> [<file> <old> <new>...]
+  ahead_variant() {
+    local D=$1; shift
+    rm -rf "$D" && cp -a "$T/ff" "$D" && python3 -I - "$D/libavcodec/hevc" "$@" << 'PY' > "$D/edit.log" 2>&1 &&
+import sys
+root, edits = sys.argv[1], sys.argv[2:]
+for i in range(0, len(edits), 3):
+    p, old, new = root + '/' + edits[i], edits[i + 1], edits[i + 2]
+    t = open(p, encoding='utf-8').read()
+    if t.count(old) != 1:
+        sys.exit('NOT APPLIED: the text is there %d times: %r' % (t.count(old), old[:80]))
+    open(p, 'w', encoding='utf-8').write(t.replace(old, new))
+PY
+      (cd "$D" && nice -n 19 make -j"${MVHEVC_JOBS:-8}" > make-variant.log 2>&1) && thr_frames "$D" "$D/frames"
+  }
+  ahead_item fault-wrong "a picture with one bit wrong among the first" "$(ahead_fault "$T/ff" f-wrong flip:3 same "$E1" 3000)"
+  ahead_item fault-low "a picture of more than 10 bits" "$(ahead_fault "$T/ff" f-low low:3 same "the picture of POC [0-9]+ of the separate decoder has more than 10 bits" 3000)"
+  ahead_item fault-refused "a packet refused among the first" "$(ahead_fault "$T/ff" f-refused end:4 same "$REFUSED" 3000)"
+  ahead_item fault-wait "a wait that fails" "$(ahead_fault "$T/ff" f-wait sync:33 flagged "$LOST" 3000)"
+  ahead_item fault-copy "a copy that fails" "$(ahead_fault "$T/ff" f-copy get:20 flagged "$LOST" 3000)"
+  ahead_item fault-dies "the card fails from a picture on, those on their way too" "$(ahead_fault "$T/ff" f-dies die:30 flagged "($REFUSED|$LOST)" 20000)"
+  local LATE='        atomic_store(&bl->verdict->lost, 1);' SLOW='        av_usleep(60000); atomic_store(&bl->verdict->lost, 1);'
+  if ahead_variant "$T/late" baselayer.c "$LATE" "$SLOW"; then
+    ahead_item fault-late "a packet refused, then a wait before it that fails, known late" "$(ahead_fault "$T/late" f-late end:20,sync:19 flagged "($REFUSED|$LOST)" 20000)"
+  else item ahead-fault-late FAILED "not built"; fi
+
+  # mutants: <name> <what must be found wrong (ERE)> <how: fault arguments as above, or "clean <input> <threads>"> <edits>
+  ahead_mutant() {
+    local D=$T/mut-$1 want=$2 how=$3 out= x; x=$1; shift 3
+    ahead_variant "$D" "$@" || { item "ahead-mutant-$x" FAILED "not built: $(tail -1 "$D/edit.log")"; return; }
+    if [ "${how%% *}" = clean ]; then
+      set -- $how
+      if ahead_run "$D" $2 $3 12000 6000 - "$T/m-$x"; then
+        cmp -s "$TI/$2.ref" "$T/m-$x.txt" || out="other pictures"
+        set -- $(ahead_of "$T/m-$x"); out="$out ahead $1 copies $2"
+      else out="ended with an error: $(grep '^fake-va' "$T/m-$x.err" | head -1)"; fi
+    else
+      out=$(eval "ahead_fault \"$D\" m-$x $how")
+    fi
+    echo "$out" | grep -E -q "$want" && item "ahead-mutant-$x" PASSED "caught: $(echo "$out" | head -1 | cut -c1-120)" ||
+      item "ahead-mutant-$x" FAILED "NOT CAUGHT: $out"
+    rm -rf "$D"
+  }
+  ahead_mutant waits-in-setup ' ahead 1 ' 'clean A.bit 8' baselayer.c '>= HEVC_BASE_LAYER_AHEAD &&' '>= 0 &&'
+  ahead_mutant no-limit ' ahead 1[0-9] ' 'clean A.bit 16' baselayer.c '>= HEVC_BASE_LAYER_AHEAD &&' '>= 1000 &&'
+  ahead_mutant two-copies ' copies [2-9]' 'clean A.bit 8' baselayer.c '    ff_mutex_lock(&bl->transfer);
+    ret = av_hwframe_map' '    ret = av_hwframe_map' baselayer.c '    ff_mutex_unlock(&bl->transfer);
+    if (ret >= 0 && f->format' '    if (ret >= 0 && f->format'
+  ahead_mutant made-again-meanwhile 'destroyed while a picture' 'clean sizes.bit 8' hevcdec.c '                    ff_hevc_base_layer_device_lock(s, 1);' '                    (void)s;' \
+    hevcdec.c '                    ff_hevc_base_layer_device_lock(s, 0);' '                    (void)s;'
+  ahead_mutant freed-meanwhile 'destroyed while a picture' "end:33 flagged '$REFUSED' 20000" baselayer.c '        ff_mutex_lock(&bl->transfer);
+        avcodec_free_context(&bl->dec);
+        ff_mutex_unlock(&bl->transfer);' '        avcodec_free_context(&bl->dec);'
+  ahead_mutant lost-unsaid 'not marked corrupt' "sync:15 flagged '$LOST' 3000" baselayer.c "$LATE" ''
+  ahead_mutant lost-by-setup 'not marked corrupt' "end:20,sync:19 flagged '($REFUSED|$LOST)' 20000" baselayer.c "$LATE" "$SLOW" \
+    baselayer.c '        if (u->after_use)
+            say_if_lost(s, f);' '        if (u->after_use && atomic_load(&bl->verdict->lost))
+            say_if_lost(s, f);'
+  ahead_mutant lost-for-good 'marked to the end' "sync:15 flagged '$LOST' 3000" baselayer.c 'u->after_use = !bl->iraps || (bl->iraps == 1 && is_rasl(s));' 'u->after_use = 1;' \
+    baselayer.c 'bl->in_use && bl->iraps < 2' 'bl->in_use'
+  rm -rf "$T/late" "$T/ff" "$TI"
+}
+
+[ "${1:-}" = all ] && set -- ffmpeg streams views files choice pack halves mkv note depth p20 threads base ahead
 : > "$W/logs/items.txt"
 for s in "$@"; do "stage_$s"; done
 rm -rf "$W/mut"

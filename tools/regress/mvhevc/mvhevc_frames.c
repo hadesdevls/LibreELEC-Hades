@@ -8,7 +8,7 @@
  * different numbers of threads, must give the same lines.
  *
  * usage: mvhevc_frames <input> <threads> <views|none> [seek <percent>] [skip <n>] [explode] [zero] [base <mode>]
- *                      [trace] [verbose]
+ *                      [dump <file>] [trace] [verbose]
  *   seek:    after 16 packets, a seek back to the key frame before <percent> % of the duration and a flush of the
  *            decoder, as Kodi seeks; only the pictures after the seek are listed (those before it depend on how
  *            many the threads had finished)
@@ -16,7 +16,10 @@
  *   explode: AV_EF_EXPLODE
  *   zero:    every picture buffer cleared when it is taken (get_buffer2), so that the parts of a damaged picture
  *            that no slice decoded are the same whichever buffer of the pool it got
- *   base:    the decoder's option base_layer_decoder (ffmpeg-9976: separate, separate_semiplanar)
+ *   base:    the decoder's option base_layer_decoder (ffmpeg-9976: separate, separate_semiplanar); vaapi: separate, on
+ *            a VAAPI device (FFmpeg built with fake_va.c in place of libva)
+ *   dump:    the pictures of the base view, whole, into a file for fake_va.c: before each, the hash of the first slice
+ *            it was decoded from; <views> is then none
  *   trace:   on stderr, what each picture says of its base layer ("picture pts <pts> view <id> base <mode>")
  *   verbose: FFmpeg's messages on stderr
  *   An Annex B input (.bit, .hevc) is read by the hevc demuxer, whatever its probe says. An input .aus is a list
@@ -33,6 +36,7 @@
  */
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/md5.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -119,6 +123,83 @@ static void take(const AVFrame* f)
     counts[k]++;
 }
 
+// dump: the first slice of the base layer in a packet, as the decoder of a graphics card is given it (from its NAL unit
+// header on, without start code), hashed (FNV-1a), and the pictures by it (fake_va.c, struct record)
+static FILE* dump;
+static uint64_t* dump_hash;
+static int dump_n;
+
+static uint64_t slice_hash(const uint8_t* d, size_t n)
+{
+  uint64_t h = 0xcbf29ce484222325u;
+  while (n && !d[n - 1])
+    n--;
+  for (size_t i = 0; i < n; i++)
+    h = (h ^ d[i]) * 0x100000001b3u;
+  return h;
+}
+
+static uint64_t first_slice(const uint8_t* d, size_t size, int length_size)
+{
+  size_t at = 0;
+  while (at + 4 < size)
+  {
+    size_t n = 0;
+    if (length_size)
+    {
+      for (int i = 0; i < length_size; i++)
+        n = n << 8 | d[at + (size_t)i];
+      at += (size_t)length_size;
+      if (n > size - at)
+        break;
+    }
+    else
+    {
+      while (at + 3 < size && !(d[at] == 0 && d[at + 1] == 0 && d[at + 2] == 1))
+        at++;
+      at += 3;
+      while (at + n < size && !(at + n + 2 < size && d[at + n] == 0 && d[at + n + 1] == 0 && d[at + n + 2] <= 1))
+        n++;
+    }
+    if (n > 2 && (d[at] >> 1 & 0x3f) < 32 && !((d[at] & 1) << 5 | d[at + 1] >> 3))
+      return slice_hash(d + at, n);
+    at += n;
+  }
+  return 0;
+}
+
+static void dump_take(const AVFrame* f)
+{
+  const int ten = f->format == AV_PIX_FMT_YUV420P10;
+  const int index = (int)(intptr_t)f->opaque - 1;
+  const struct
+  {
+    uint64_t hash;
+    uint32_t width, height, ten, pad;
+  } r = {index >= 0 && index < dump_n ? dump_hash[index] : 0, (uint32_t)f->width, (uint32_t)f->height, (uint32_t)ten, 0};
+  uint8_t* row = malloc((size_t)f->width * 2 + 4);
+  fwrite(&r, sizeof(r), 1, dump);
+  for (int y = 0; y < f->height * 3 / 2; y++)
+  {
+    const int luma = y < f->height, cy = y - f->height;
+    for (int x = 0; x < f->width; x++)
+    {
+      const int p = luma ? 0 : 1 + (x & 1), sx = luma ? x : x / 2;
+      const uint8_t* s = f->data[p] + (ptrdiff_t)(luma ? y : cy) * f->linesize[p];
+      if (ten)
+      {
+        const unsigned v = (unsigned)(s[2 * sx] | s[2 * sx + 1] << 8) << 6;
+        row[2 * x] = (uint8_t)v;
+        row[2 * x + 1] = (uint8_t)(v >> 8);
+      }
+      else
+        row[x] = s[sx];
+    }
+    fwrite(row, ten ? 2 : 1, (size_t)f->width, dump);
+  }
+  free(row);
+}
+
 // what the decoder says of the base layer of each picture (base_layer_decoder): every picture,
 // listed or not, counted by its view's frames
 static int base_counts[3], base_checks, base_corrupt, base_trace;
@@ -196,6 +277,11 @@ int main(int argc, char** argv)
       seek = atoi(argv[++i]);
     else if (!strcmp(argv[i], "base") && i + 1 < argc)
       base = argv[++i];
+    else if (!strcmp(argv[i], "dump") && i + 1 < argc)
+    {
+      if (!(dump = fopen(argv[++i], "wb")))
+        return 2;
+    }
     else if (!strcmp(argv[i], "trace"))
       base_trace = 1;
     else if (!strcmp(argv[i], "verbose"))
@@ -248,8 +334,20 @@ int main(int argc, char** argv)
     ctx->err_recognition |= AV_EF_EXPLODE;
   if (zero)
     ctx->get_buffer2 = get_buffer_zero;
+  if (base && !strcmp(base, "vaapi"))
+  {
+    if (av_hwdevice_ctx_create(&ctx->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI, "/dev/null", NULL, 0) < 0)
+      return 3;
+    base = "separate";
+  }
   if (base && av_opt_set(ctx, "base_layer_decoder", base, AV_OPT_SEARCH_CHILDREN) < 0)
     return 3;
+  const int length_size = ctx->extradata_size > 21 && ctx->extradata[0] == 1 ? (ctx->extradata[21] & 3) + 1 : 0;
+  if (dump)
+  {
+    ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+    ctx->apply_cropping = 0;
+  }
   if (avcodec_open2(ctx, codec, NULL) < 0)
     return 2;
   AVPacket* pkt = av_packet_alloc();
@@ -280,6 +378,13 @@ int main(int argc, char** argv)
       if (pkt->stream_index == si)
       {
         sent++;
+        if (dump)
+        {
+          dump_hash = realloc(dump_hash, (size_t)(dump_n + 1) * sizeof(*dump_hash));
+          dump_hash[dump_n++] = first_slice(pkt->data, (size_t)pkt->size, length_size);
+          pkt->opaque = (void*)(intptr_t)dump_n;
+          pkt->flags &= ~AV_PKT_FLAG_DISCARD; // (every picture, also one that is not shown)
+        }
         if (avcodec_send_packet(ctx, pkt) < 0)
           errors++;
       }
@@ -287,7 +392,9 @@ int main(int argc, char** argv)
     }
     while ((r = avcodec_receive_frame(ctx, f)) == 0)
     {
-      if (listing)
+      if (dump)
+        dump_take(f);
+      else if (listing)
         take(f);
       base_of(f);
       av_frame_unref(f);
@@ -312,5 +419,8 @@ int main(int argc, char** argv)
     avformat_close_input(&fmt);
   if (aus)
     fclose(aus);
+  free(dump_hash);
+  if (dump && fclose(dump))
+    return 2;
   return 0;
 }
