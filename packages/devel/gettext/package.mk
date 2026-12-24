@@ -35,6 +35,20 @@ PKG_CONFIGURE_OPTS_TARGET="${PKG_CONFIGURE_OPTS_COMMON} \
                            --with-libxml2-prefix=${SYSROOT_PREFIX}/usr \
                            --with-sysroot=yes"
 
+# Two independent pairs can overlap, with up to three active subconfigures.
+# Respect a serial build, small job budgets and an explicit opt-out.
+pre_configure_host() {
+  if [[ ${MAKEFLAGS:-} =~ ^-j([3-9]|[1-9][0-9]+)([[:space:]]|$) && ${HADES_GETTEXT_HOST_JOBS:-2} == 2 ]]; then
+    export HADES_GETTEXT_HOST_JOBS=2
+  else
+    export HADES_GETTEXT_HOST_JOBS=1
+  fi
+}
+
+post_configure_host() {
+  unset HADES_GETTEXT_HOST_JOBS
+}
+
 post_configure_target() {
   libtool_remove_rpath gettext-runtime/libasprintf/libtool
   libtool_remove_rpath gettext-tools/libtool

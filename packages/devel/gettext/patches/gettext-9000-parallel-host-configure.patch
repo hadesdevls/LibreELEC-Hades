@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:02:18 +0000
+Subject: [PATCH] gettext: configure independent native subdirectories together
+
+Start gettext-runtime alongside libtextstyle. The runtime can
+configure intl and libasprintf independently. Wait for both results
+at each level, report both logs and start the tools only after the
+two inputs are ready.
+
+Keep serial configuration for cross builds, a shared cache, an
+unexpected directory list or a caller that has not opted in.
+---
+ configure                 | 27 ++++++++++++++++++++++++++-
+ gettext-runtime/configure | 25 ++++++++++++++++++++++++-
+ 2 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/configure b/configure
+index e9e7722..7987bed 100755
+--- a/configure
++++ b/configure
+@@ -5190,7 +5190,8 @@ if test "$no_recursion" != yes; then
+   ac_sub_configure_args="--disable-option-checking $ac_sub_configure_args"
+ 
+   ac_popdir=`pwd`
+-  for ac_dir in : $subdirs; do test "x$ac_dir" = x: && continue
++  hades_configure_subdirs () {
++  for ac_dir in "$@"; do
+ 
+     # Do not complain, so a configure script can configure whichever
+     # parts of a large source tree are present.
+@@ -5268,6 +5269,30 @@ printf "%s\n" "$as_me: running $SHELL $ac_sub_configure $ac_sub_configure_args -
+ 
+     cd "$ac_popdir"
+   done
++  }
++
++  # Only the native build has been checked. Never share a writable cache.
++  if test "x$HADES_GETTEXT_HOST_JOBS" = x2 &&
++     test "x$build_alias" = xx86_64-linux-gnu &&
++     test "x$host_alias" = "x$build_alias" &&
++     test "x$cache_file" = x/dev/null &&
++     test "x$subdirs" = "x gettext-runtime libtextstyle gettext-tools"; then
++    hades_configure_subdirs gettext-runtime >gettext-runtime.configure.log 2>&1 &
++    hades_child=$!
++    hades_left=0
++    hades_right=0
++    (hades_configure_subdirs libtextstyle) >libtextstyle.configure.log 2>&1 || hades_right=$?
++    wait "$hades_child" || hades_left=$?
++    cat gettext-runtime.configure.log libtextstyle.configure.log ||
++      as_fn_error 1 "cannot read subconfigure logs" "$LINENO" 5
++    if test "$hades_left" != 0 || test "$hades_right" != 0; then
++      as_fn_error 1 "gettext-runtime: $hades_left, libtextstyle: $hades_right" "$LINENO" 5
++    fi
++    # The tools check for both generated trees.
++    hades_configure_subdirs gettext-tools
++  else
++    hades_configure_subdirs $subdirs
++  fi
+ fi
+ if test -n "$ac_unrecognized_opts" && test "$enable_option_checking" != no; then
+   { printf "%s\n" "$as_me:${as_lineno-$LINENO}: WARNING: unrecognized options: $ac_unrecognized_opts" >&5
+diff --git a/gettext-runtime/configure b/gettext-runtime/configure
+index 2d1444b..aec74e2 100755
+--- a/gettext-runtime/configure
++++ b/gettext-runtime/configure
+@@ -67973,7 +67973,8 @@ if test "$no_recursion" != yes; then
+   ac_sub_configure_args="--disable-option-checking $ac_sub_configure_args"
+ 
+   ac_popdir=`pwd`
+-  for ac_dir in : $subdirs; do test "x$ac_dir" = x: && continue
++  hades_configure_subdirs () {
++  for ac_dir in "$@"; do
+ 
+     # Do not complain, so a configure script can configure whichever
+     # parts of a large source tree are present.
+@@ -68051,6 +68052,28 @@ printf "%s\n" "$as_me: running $SHELL $ac_sub_configure $ac_sub_configure_args -
+ 
+     cd "$ac_popdir"
+   done
++  }
++
++  # Only the native build has been checked. Never share a writable cache.
++  if test "x$HADES_GETTEXT_HOST_JOBS" = x2 &&
++     test "x$build_alias" = xx86_64-linux-gnu &&
++     test "x$host_alias" = "x$build_alias" &&
++     test "x$cache_file" = x/dev/null &&
++     test "x$subdirs" = "x intl libasprintf"; then
++    hades_configure_subdirs intl >intl.configure.log 2>&1 &
++    hades_child=$!
++    hades_left=0
++    hades_right=0
++    (hades_configure_subdirs libasprintf) >libasprintf.configure.log 2>&1 || hades_right=$?
++    wait "$hades_child" || hades_left=$?
++    cat intl.configure.log libasprintf.configure.log ||
++      as_fn_error 1 "cannot read subconfigure logs" "$LINENO" 5
++    if test "$hades_left" != 0 || test "$hades_right" != 0; then
++      as_fn_error 1 "intl: $hades_left, libasprintf: $hades_right" "$LINENO" 5
++    fi
++  else
++    hades_configure_subdirs $subdirs
++  fi
+ fi
+ if test -n "$ac_unrecognized_opts" && test "$enable_option_checking" != no; then
+   { printf "%s\n" "$as_me:${as_lineno-$LINENO}: WARNING: unrecognized options: $ac_unrecognized_opts" >&5
