@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Sun, 11 Oct 2026 18:30:14 +0100
+Subject: [PATCH] [AirTunes] Clear the previous track's cover when a track has
+ no cover art (#29629)
+
+Cover art arrives per track and is written to a temporary file. An
+empty cover returned early, leaving the previous track's file in place,
+so the GUI kept showing it and the item reported through JSON-RPC
+carried it too. An empty cover now deletes the temporary files and
+refreshes, as resetting the metadata already does.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d3630f5ecd932e90e1e4d9c1f1dd54355888bfab)
+---
+ xbmc/network/AirTunesServer.cpp | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/network/AirTunesServer.cpp b/xbmc/network/AirTunesServer.cpp
+index 474a841ff5a345a3aa51cf95ea5f6281ae1eaccb..0b22dda35864e2c84f0b31271849f0aea5a22793 100644
+--- a/xbmc/network/AirTunesServer.cpp
++++ b/xbmc/network/AirTunesServer.cpp
+@@ -317,11 +317,17 @@ void CAirTunesServer::SetCoverArtFromBuffer(const char *buffer, unsigned int siz
+   XFILE::CFile tmpFile;
+   std::string tmpFilename = TMP_COVERART_PATH_PNG;
+ 
+-  if(!size)
+-    return;
+-
+   std::unique_lock lock(m_metadataLock);
+ 
++  // A track without art, so the previous track's cover must not stay on disk and on screen
++  if (!size)
++  {
++    XFILE::CFile::Delete(TMP_COVERART_PATH_JPG);
++    XFILE::CFile::Delete(TMP_COVERART_PATH_PNG);
++    RefreshCoverArt();
++    return;
++  }
++
+   if (IsJPEG(buffer, size))
+     tmpFilename = TMP_COVERART_PATH_JPG;
+ 
