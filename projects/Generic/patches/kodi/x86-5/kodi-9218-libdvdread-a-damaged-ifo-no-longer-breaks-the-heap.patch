@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:14:12 +0000
+Subject: [PATCH] [depends] libdvdread: a damaged IFO no longer breaks the heap
+
+Two tables of a DVD's IFO files could damage Kodi's memory while the
+disc was being opened:
+
+- the commands of the first play program chain, when they end past the
+  file, were freed twice,
+- a title, cell or VOBU table with a length of about 4 GiB got a buffer
+  of 2 KiB, and the rest of the file was written past the end of that
+  buffer. It takes a VIDEO_TS folder, or an image whose IFO file is
+  128 KiB or larger.
+
+Upstream libdvdread c499e7fb77d2 and 1dc61295c238 (sepro), taken as they
+are as the 26th and 27th patches of Kodi's libdvdread 7.1.1. Such a
+table is now refused, and a good one reads as before.
+---
+ cmake/modules/FindLibDvdRead.cmake            |  4 +-
+ ...ree-a-partly-read-command-table-once.patch | 85 +++++++++++++++++++
+ ...r-DVDReadBytes-buffer-size-in-size_t.patch | 31 +++++++
+ tools/depends/target/libdvdread/Makefile      |  4 +-
+ 4 files changed, 122 insertions(+), 2 deletions(-)
+ create mode 100644 tools/depends/target/libdvdread/26-all-ifo_read-free-a-partly-read-command-table-once.patch
+ create mode 100644 tools/depends/target/libdvdread/27-all-dvd_reader-DVDReadBytes-buffer-size-in-size_t.patch
+
+diff --git a/cmake/modules/FindLibDvdRead.cmake b/cmake/modules/FindLibDvdRead.cmake
+index 1f06523482145ef2b2ca9b7a045477a0fed6616a..ff815cb9348049931ea6d96cad5a5b3c9e8358b2 100644
+--- a/cmake/modules/FindLibDvdRead.cmake
++++ b/cmake/modules/FindLibDvdRead.cmake
+@@ -39,7 +39,9 @@ if(NOT TARGET LIBRARY::${CMAKE_FIND_PACKAGE_NAME})
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/22-all-dvd_udf-backup-VDS-from-rvds.patch"
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/23-all-ifo_read-avoid-large-negative-info_length.patch"
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/24-all-ifo_read-error-if-vobu_admap-last_byte-too-small.patch"
+-                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch")
++                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch"
++                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/26-all-ifo_read-free-a-partly-read-command-table-once.patch"
++                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/27-all-dvd_reader-DVDReadBytes-buffer-size-in-size_t.patch")
+ 
+     if(WIN32 OR WINDOWS_STORE)
+       list(APPEND patches "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/03-win-add_defines.patch"
+diff --git a/tools/depends/target/libdvdread/26-all-ifo_read-free-a-partly-read-command-table-once.patch b/tools/depends/target/libdvdread/26-all-ifo_read-free-a-partly-read-command-table-once.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..e22000978264095ece79d174f9ae61e807fe4b13
+--- /dev/null
++++ b/tools/depends/target/libdvdread/26-all-ifo_read-free-a-partly-read-command-table-once.patch
+@@ -0,0 +1,85 @@
++From c499e7fb77d289d1b8fd20fcb0e85faf935edb99 Mon Sep 17 00:00:00 2001
++From: sepro <sepro@sepr0.com>
++Date: Sun, 1 Nov 2026 00:03:03 +0100
++Subject: [PATCH] ifo_read: free a partly read PGC command table only in
++ ifoFree_PGC()
++
++When reading the commands of a PGC failed, ifoRead_PGC_COMMAND_TBL()
++freed the commands it had read so far but kept the pointers in the
++table. ifoRead_FP_PGC() then frees the PGC with ifoFree_PGC(), which
++freed the same commands a second time.
++
++Leave the cleanup to ifoFree_PGC(), as ifoRead_PGC() already does for
++everything else it reads. ifoRead_PGCIT_internal() freed a PGC that
++failed to read with free() and leaked what had been read of it. Free
++it with ifoFree_PGC() too.
++(cherry picked from commit c499e7fb77d289d1b8fd20fcb0e85faf935edb99)
++---
++ src/ifo_read.c | 32 ++++++--------------------------
++ 1 file changed, 6 insertions(+), 26 deletions(-)
++
++diff --git a/src/ifo_read.c b/src/ifo_read.c
++index 37b7bf2..e71a701 100644
++--- a/src/ifo_read.c
+++++ b/src/ifo_read.c
++@@ -2073,46 +2073,26 @@ static int ifoRead_PGC_COMMAND_TBL(ifo_handle_t *ifofile,
++     if(!cmd_tbl->pre_cmds)
++       return 0;
++ 
++-    if(!(DVDReadBytes(ifop->file, cmd_tbl->pre_cmds, pre_cmds_size))) {
++-      free(cmd_tbl->pre_cmds);
+++    if(!(DVDReadBytes(ifop->file, cmd_tbl->pre_cmds, pre_cmds_size)))
++       return 0;
++-    }
++   }
++ 
++   if(cmd_tbl->nr_of_post != 0) {
++     unsigned int post_cmds_size = cmd_tbl->nr_of_post * COMMAND_DATA_SIZE;
++     cmd_tbl->post_cmds = malloc(post_cmds_size);
++-    if(!cmd_tbl->post_cmds) {
++-      if(cmd_tbl->pre_cmds)
++-        free(cmd_tbl->pre_cmds);
+++    if(!cmd_tbl->post_cmds)
++       return 0;
++-    }
++-    if(!(DVDReadBytes(ifop->file, cmd_tbl->post_cmds, post_cmds_size))) {
++-      if(cmd_tbl->pre_cmds)
++-        free(cmd_tbl->pre_cmds);
++-      free(cmd_tbl->post_cmds);
+++    if(!(DVDReadBytes(ifop->file, cmd_tbl->post_cmds, post_cmds_size)))
++       return 0;
++-    }
++   }
++ 
++   if(cmd_tbl->nr_of_cell != 0) {
++     unsigned int cell_cmds_size = cmd_tbl->nr_of_cell * COMMAND_DATA_SIZE;
++     cmd_tbl->cell_cmds = malloc(cell_cmds_size);
++-    if(!cmd_tbl->cell_cmds) {
++-      if(cmd_tbl->pre_cmds)
++-        free(cmd_tbl->pre_cmds);
++-      if(cmd_tbl->post_cmds)
++-        free(cmd_tbl->post_cmds);
+++    if(!cmd_tbl->cell_cmds)
++       return 0;
++-    }
++-    if(!(DVDReadBytes(ifop->file, cmd_tbl->cell_cmds, cell_cmds_size))) {
++-      if(cmd_tbl->pre_cmds)
++-        free(cmd_tbl->pre_cmds);
++-      if(cmd_tbl->post_cmds)
++-        free(cmd_tbl->post_cmds);
++-      free(cmd_tbl->cell_cmds);
+++    if(!(DVDReadBytes(ifop->file, cmd_tbl->cell_cmds, cell_cmds_size)))
++       return 0;
++-    }
++   }
++ 
++   /*
++@@ -3289,7 +3269,7 @@ static int ifoRead_PGCIT_internal(ifo_handle_t *ifofile, pgcit_t *pgcit,
++                     offset + pgcit->pgci_srp[i].pgc_start_byte)) {
++       Log0(ifop->ctx, "Unable to read invalid PCG");
++       //E-One releases provide bogus PGC, ie: out of bound start_byte
++-      free(pgcit->pgci_srp[i].pgc);
+++      ifoFree_PGC(pgcit->pgci_srp[i].pgc);
++       pgcit->pgci_srp[i].pgc = NULL;
++     }
++   }
+diff --git a/tools/depends/target/libdvdread/27-all-dvd_reader-DVDReadBytes-buffer-size-in-size_t.patch b/tools/depends/target/libdvdread/27-all-dvd_reader-DVDReadBytes-buffer-size-in-size_t.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d0de73b6d860f81aca20fc872d72618a197ead9
+--- /dev/null
++++ b/tools/depends/target/libdvdread/27-all-dvd_reader-DVDReadBytes-buffer-size-in-size_t.patch
+@@ -0,0 +1,31 @@
++From 1dc61295c238d3a6fee5c287ef8c51c08a7ea591 Mon Sep 17 00:00:00 2001
++From: sepro <sepro@sepr0.com>
++Date: Sat, 31 Oct 2026 21:51:41 +0100
++Subject: [PATCH] dvd_reader: compute the DVDReadBytes() buffer size in size_t
++
++The block count numsec was an unsigned int, so the buffer size
++numsec * DVD_VIDEO_LB_LEN was computed in 32 bits. Where size_t is
++64 bits, a byte_size of 4 GiB or more makes it wrap, a small buffer is
++allocated, and the block read writes past it, up to the end of the IFO
++file, or of the disc image when the file is not cached.
++
++Make numsec a size_t.
++(cherry picked from commit 1dc61295c238d3a6fee5c287ef8c51c08a7ea591)
++---
++ src/dvd_reader.c | 3 ++-
++ 1 file changed, 2 insertions(+), 1 deletion(-)
++
++diff --git a/src/dvd_reader.c b/src/dvd_reader.c
++index 4615a23..c0244a6 100644
++--- a/src/dvd_reader.c
+++++ b/src/dvd_reader.c
++@@ -1980,7 +1980,8 @@ ssize_t DVDReadBytes( dvd_file_t *dvd_file, void *data, size_t byte_size )
++   dvd_reader_t *ctx = dvd_file->ctx;
++   dvd_reader_device_t *dvd = ctx->rd;
++   unsigned char *secbuf_base, *secbuf;
++-  unsigned int numsec, seek_sector, seek_byte;
+++  unsigned int seek_sector, seek_byte;
+++  size_t numsec;
++   int ret;
++ 
++   /* Check arguments. */
+diff --git a/tools/depends/target/libdvdread/Makefile b/tools/depends/target/libdvdread/Makefile
+index 9476c9451459d1938e7c60669332b13684aac02e..f503e726aa57aaacbaa3344368648e5796c6e0ee 100644
+--- a/tools/depends/target/libdvdread/Makefile
++++ b/tools/depends/target/libdvdread/Makefile
+@@ -24,7 +24,9 @@ DEPS = ../../Makefile.include LIBDVDREAD-VERSION Makefile ../../download-files.i
+                                   22-all-dvd_udf-backup-VDS-from-rvds.patch \
+                                   23-all-ifo_read-avoid-large-negative-info_length.patch \
+                                   24-all-ifo_read-error-if-vobu_admap-last_byte-too-small.patch \
+-                                  25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch
++                                  25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch \
++                                  26-all-ifo_read-free-a-partly-read-command-table-once.patch \
++                                  27-all-dvd_reader-DVDReadBytes-buffer-size-in-size_t.patch
+ 
+ MESON_BUILD_TYPE=release
+ 
