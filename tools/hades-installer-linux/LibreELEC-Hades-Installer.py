@@ -337,6 +337,10 @@ _LOG_WORDS = {}
 _UUID = re.compile(r'(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'
                    r'(?![0-9A-Fa-f])')
 _VOLUME_SERIAL = re.compile(r'(?<![0-9A-Fa-f-])[0-9A-F]{4}-[0-9A-F]{4}(?![0-9A-Fa-f-])')
+# Who uses this PC, by the folder of a user in a path (where an image that was downloaded is, or a drive is mounted), and
+# a computer of the network and its share, where a file manager has the image there: a word for each in their place
+_USER_FOLDER = re.compile(r'(/home/)[^/\s\'",;:)]+|(/(?:run/)?media/)[^/\s\'"]+(?=/)')
+_NET_SHARE = re.compile(r'(?<=[:,])(server|share|user|host|domain)=[^,/\s\'"]+(?=[^\s\'"]*)')
 KNOWN_UUIDS = frozenset((
     'c12a7328-f81f-11d2-ba4b-00a0c93ec93b',  # the type of an EFI system partition
     '0fc63daf-8483-4772-8e79-3d69d8477de4',  # the type of a Linux partition
@@ -364,12 +368,15 @@ def log_drive(serial):
 
 
 def log_private(text):
-    '''text with what identifies a drive in it replaced by its name of this run (log_name).'''
+    '''text with what identifies a drive in it replaced by its name of this run (log_name), and without who uses this PC.'''
     for word in sorted(_LOG_WORDS, key=len, reverse=True):
         text = re.sub(r'(?<![0-9A-Za-z])' + re.escape(word) + r'(?![0-9A-Za-z])', _LOG_WORDS[word], text,
                       flags=re.IGNORECASE)
     text = _UUID.sub(lambda m: m.group(0) if m.group(0).lower() in KNOWN_UUIDS else log_name('uuid', m.group(0).lower()),
                      text)
+    text = _USER_FOLDER.sub(lambda m: (m.group(1) or m.group(2)) + '[user]', text)
+    if '/gvfs/' in text:
+        text = _NET_SHARE.sub(lambda m: f'{m.group(1)}=[{m.group(1)}]', text)
     return _VOLUME_SERIAL.sub(lambda m: log_name('volume', m.group(0)), text)
 
 
@@ -17046,6 +17053,17 @@ def selftest_log(t):
                              log_name('uuid', other_part), log_name('volume', '1A2B-3C4D')] and
                 len(set(names[1])) == 4 and
                 log_name('uuid', part) != 'uuid~' + hashlib.sha256(f'uuid:{part}'.encode()).hexdigest()[:8])
+        wrong = [log_private(was) for was, is_now in (
+            ('write: /home/ana/Downloads/x.img.gz, 12 bytes', 'write: /home/[user]/Downloads/x.img.gz, 12 bytes'),
+            ("the folder is '/home/ana' now; /home/ana: none", "the folder is '/home/[user]' now; /home/[user]: none"),
+            ('mounted at /run/media/ana/HADES and /media/ana/HADES1', 'mounted at /run/media/[user]/HADES and /media/[user]/HADES1'),
+            ('/run/user/501/gvfs/smb-share:server=nas-ana,share=films,user=ana/x.img',
+             '/run/user/501/gvfs/smb-share:server=[server],share=[share],user=[user]/x.img'),
+            # (nobody's: as they are)
+            ('/mnt/x.img, /opt/hades, /media, /dev/sdb1, /home, a=b,share=2', '/mnt/x.img, /opt/hades, /media, /dev/sdb1, /home, a=b,share=2'))
+                 if log_private(was) != is_now or log_private(is_now) != is_now]
+        t.check('the log does not say who uses this PC (the folder of a user in a path), nor the computer and the share where '
+                f'an image is; the folders of nobody as they are {wrong or ""}', not wrong)
     finally:
         for fd in _LOG:
             os.close(fd)

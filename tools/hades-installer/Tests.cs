@@ -1704,6 +1704,24 @@ namespace Hades.Installer
             Check("the log names a disk, its partitions and file systems by names of this run (kind~...): no serial number, GUID, " +
                   "UUID nor FAT serial in it, also inside a path of Windows, the same name for the same one in every line and in any " +
                   "case, another for another; the types of partitions and the vendors of EFI variables as they are", ok);
+
+            string[,] paths =
+            {
+                { @"writing C:\Users\Ana Gil\Downloads\LibreELEC-Hades.img.gz: 12 bytes", @"writing C:\Users\[user]\Downloads\LibreELEC-Hades.img.gz: 12 bytes" },
+                { @"cannot open 'c:\users\ana\x.img' or D:\Users\ANA~1\y (denied)", @"cannot open 'c:\users\[user]\x.img' or D:\Users\[user]\y (denied)" },
+                { @"the folder is C:\Users\ana now", @"the folder is C:\Users\[user] now" },
+                { @"\\?\C:\Users\ana\x", @"\\?\C:\Users\[user]\x" },
+                { @"image \\NAS-ANA\Films of Ana\hades\x.img.gz", @"image \\[computer]\[share]\hades\x.img.gz" },
+                { @"image \\?\UNC\NAS-ANA\Films\x.img.gz", @"image \\?\UNC\[computer]\[share]\x.img.gz" },
+                // nobody's: as they are
+                { @"C:\Users\Public\Downloads\x.img, D:\Hades\x.img.gz, E:\", @"C:\Users\Public\Downloads\x.img, D:\Hades\x.img.gz, E:\" },
+                { @"\\.\PhysicalDrive3, \\?\GLOBALROOT\Device\Harddisk3\Partition1\x, \\.\pipe\y", @"\\.\PhysicalDrive3, \\?\GLOBALROOT\Device\Harddisk3\Partition1\x, \\.\pipe\y" }
+            };
+            string wrong = "";
+            for (int i = 0; i < paths.GetLength(0); ++i)
+                if (Log.Private(paths[i, 0]) != paths[i, 1] || Log.Private(paths[i, 1]) != paths[i, 1]) wrong += " <" + Log.Private(paths[i, 0]) + ">";
+            Check("the log does not say who uses this PC (the folder of a user in a path), nor the computer and the share where an image " +
+                  "is; the folders of nobody and the paths of disks as they are" + wrong, wrong == "");
         }
 
         // The image that the person chose is held from then on (ImageFile): no program can write it, rename it or delete it,

@@ -259,6 +259,13 @@ namespace Hades.Installer
             "(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![0-9A-Fa-f])");
         static readonly System.Text.RegularExpressions.Regex volumeSerial = new System.Text.RegularExpressions.Regex(
             "(?<![0-9A-Fa-f-])[0-9A-F]{4}-[0-9A-F]{4}(?![0-9A-Fa-f-])");
+        // Who uses this PC, by the folder of a user in a path (where an image that was downloaded is), and a computer of the
+        // network and its share, where the image is there: "[user]", "[computer]" and "[share]" in their place
+        static readonly System.Text.RegularExpressions.Regex userFolder = new System.Text.RegularExpressions.Regex(
+            "([A-Za-z]:[\\\\/]+(?:Users|Documents and Settings)[\\\\/]+)(?!(?:Public|Default|All Users)(?![^\\\\/\\s]))" +
+            "(?:[^\\\\/:*?\"<>|\\r\\n]+(?=[\\\\/])|[^\\\\/:*?\"<>|\\s]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        static readonly System.Text.RegularExpressions.Regex netShare = new System.Text.RegularExpressions.Regex(
+            "(?<![\\\\:A-Za-z0-9])\\\\\\\\(\\?\\\\UNC\\\\)?(?![?.]\\\\)[^\\\\/:*?\"<>|\\s]+\\\\[^\\\\/:*?\"<>|\\r\\n]+(?=\\\\)");
         public static readonly string[] Known = {
             "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", // the type of an EFI system partition
             "0fc63daf-8483-4772-8e79-3d69d8477de4", // the type of a Linux partition
@@ -298,7 +305,7 @@ namespace Hades.Installer
                 if (!drives.ContainsKey(serial)) drives[serial] = Id("serial", serial);
         }
 
-        // text with what identifies a disk in it replaced by its name of this run (Id)
+        // text with what identifies a disk in it replaced by its name of this run (Id), and without who uses this PC
         public static string Private(string text)
         {
             if (string.IsNullOrEmpty(text)) return text;
@@ -314,6 +321,8 @@ namespace Hades.Installer
                 string lower = m.Value.ToLowerInvariant();
                 return Array.IndexOf(Known, lower) >= 0 ? m.Value : Id("uuid", lower);
             });
+            text = userFolder.Replace(text, "$1[user]");
+            text = netShare.Replace(text, "\\\\$1[computer]\\[share]");
             return volumeSerial.Replace(text, delegate(System.Text.RegularExpressions.Match m) { return Id("volume", m.Value); });
         }
 
