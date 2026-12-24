@@ -136,13 +136,13 @@ must_fail() {
 # 9200), 9740, 9790, 9791, 9795 and 9798 (on 9731), 9796 and 9797 (on 9730), and 9867 (on 9798))
 # (and 9870 to 9873, 9907 and 9923, on the client as these leave it; 9910, 9911, 9913, 9921, 9922, 9924, 9925, 9927 to 9929,
 # 9931, 9933, 9935, 9945, 9946, 9955 to 9957, 9965 to 9968 and 9970, on the pages and the texts of 9795, 9798 and 9893; 9944, on the Spanish of 9867;
-# 9975 and 9978, on the wizard of 9945; 9979, on the messages of the service as 9931 leaves them; 9981 to 9988, the other languages, on the texts of all of them; 9989, on the service of 9931, and 9990, on the texts)
+# 9975 and 9978, on the wizard of 9945; 9979, on the messages of the service as 9931 leaves them; 9981 to 9988, the other languages, on the texts of all of them; 9989, on the service of 9931, and 9990 to 9992, on the texts)
 WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893 9907 9910 9911 9913 9921
   9922 9923 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9956 9957 9965 9966 9967 9968 9970 9975 9978 9979
-  9981 9982 9983 9984 9985 9986 9987 9988 9989 9990"
+  9981 9982 9983 9984 9985 9986 9987 9988 9989 9990 9991 9992"
 # (made on top of the pages and the texts of the patches that these tests leave out, and nothing that they look at)
 LATER="9910 9911 9913 9921 9922 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9956 9957 9965 9966 9967 9968 9970 9975 9978 9979
-  9981 9982 9983 9984 9985 9986 9987 9988 9989 9990"
+  9981 9982 9983 9984 9985 9986 9987 9988 9989 9990 9991 9992"
 # (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
 # top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {

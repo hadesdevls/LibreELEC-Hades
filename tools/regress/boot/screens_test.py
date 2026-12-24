@@ -484,6 +484,11 @@ def main():
           f'{len(crypt)}; {sorted(crypt - set(english) or crypt - shown)}')
     left = sorted(n for n in english if n in OWN and n not in INSTALLER and n not in MENU and n not in shown)
     check('every text of the screens is on a screen of this test', not left, ' '.join(map(str, left)) or 'all of them')
+    # (a scene is in one language: a text that a language does not have would be in English among the others. The first
+    # sentence of a question and its last word are of the console alone, which is in English for the languages without them)
+    half = [f'{lang} {n}' for lang in languages for n in sorted(set(english) - {31660, 31674} - set(texts(KIT, lang)))]
+    check('every text of the screens is in each of the %d languages' % len(languages), len(languages) > 60 and not half,
+          f'{len(half)}: {" ".join(half[:6])}' if half else 'none is half in English')
     spoiled = dict(english)
     spoiled.pop(34715, None)
     check('a text that is taken away is missed (spoiled)', 34715 in where and 34715 not in spoiled)

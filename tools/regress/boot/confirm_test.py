@@ -22,7 +22,9 @@ the clock and the console:
     English where the language has no text or a text with a wrong %, and never a folder that a crafted language would
     name; the settings that send a person to that screen (#31611, #31623, #31625, #31627, #31631) say what it asks:
     the power button, or the code with the arrows and then OK or Enter, within the seconds that the init gives;
-    a language that the screen does not have has none of its texts there, not even those that the settings have too;
+    a language that the console does not have has neither its first sentence nor its last word (#31660 and #31674), and
+    the console says it all in English there; the rest is in every language, for the same question on a screen that is
+    drawn, which is in one language too;
   - (3.0) the facts that a question says besides what it asks (--facts): each part of the protection on a line of its
     own, what another build does with Secure Boot as sentences; only those that the program knows;
   - (3.0) say: the one line that a start only says, and nothing else;
@@ -86,7 +88,7 @@ NAMES = [31600, 34639, 34641, 34643, 34691]
 IDS = (list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600] + NAMES +
        [34633, 34634, 34662, 34664, 34672, 34677, 34678, 34679, 34680, 34681, 34700, 34701, 34702])
 # (of them, those that nothing else shows: neither the settings nor the screens that are drawn)
-SCREEN_ONLY = set(range(31660, 31675)) | set(range(31771, 31780)) | {31914}
+SCREEN_ONLY = {31660, 31674}
 # (the texts of the settings that send a person to that screen)
 ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
@@ -744,9 +746,9 @@ def strings_and_init(say):
     for n in IDS:
         if len(en.get(n, [])) == 1 and en[n][0][0] != mod.TEXTS[n]:
             print(f'  #{n}: {en[n][0][0]!r}\n   screen: {mod.TEXTS[n]!r}')
-    # (Spanish always; every other language that has any text that is of the screen alone, all of them as Spanish. One whose
-    # letters the console's font does not have has none of those, and there the screen is all in English, whatever it has
-    # for the settings and for the screens that are drawn: one language at a time)
+    # (Spanish always; every other language that has any text that is of the console alone, all of them as Spanish. One
+    # whose letters the console's font does not have has none of those, and there the console is all in English, whatever it
+    # has for the settings; it has all the others, for the screens that are drawn: one language at a time)
     others = sorted(d[len('resource.language.'):] for d in os.listdir(LANGUAGES) if d.startswith('resource.language.')
                     and d[len('resource.language.'):] not in SPANISH + ('en_gb',))
     has = {d: set(po(os.path.join(LANGUAGES, f'resource.language.{d}', 'strings.po'))) & set(IDS) for d in others}
@@ -756,6 +758,12 @@ def strings_and_init(say):
     mixed = [(d, n) for d in english for n in IDS if mod.Texts(d, LANGUAGES)(n) != mod.Texts('en_gb', LANGUAGES)(n)]
     say(len(english) > 40 and not mixed, f'the screen all in English in the {len(english)} languages that have only what is'
         f' shown elsewhere too: {mixed[:5]}')
+    drawn = [n for n in IDS if n not in SCREEN_ONLY]
+    for lang in english:
+        tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
+        bad = [n for n in drawn if len(tr.get(n, [])) != 1 or tr[n][0][0] != mod.TEXTS[n] or not tr[n][0][1] or
+               re.findall(r'%[sd]', tr[n][0][1]) != re.findall(r'%[sd]', mod.TEXTS[n])]
+        say(not bad, f'{lang}: what a drawn question says, each of it once, translated and with the same % as in English: {bad[:5]}')
     for lang in langs:
         tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
         ok = all(len(tr.get(n, [])) == 1 for n in IDS)
