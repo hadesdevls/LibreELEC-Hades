@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Malard <malard@gmail.com>
+Date: Tue, 1 Sep 2026 10:07:20 +0100
+Subject: [PATCH] fixed: hide the file extension of a name that carries a
+ percent escape
+
+Two defects sit one behind the other, and both have to go for a WebDAV file with a space in its
+name to lose its extension.
+
+CLabelFormatter's %L keeps the label it already has unless that label is the file's own name, in
+which case it shortens it through CUtil::GetTitleFromPath. It decided that by comparing the label
+against URIUtils::GetFileName, which returns the escaped name, while the label arrives decoded -
+CDAVDirectory sets it with CURL::Decode. So "file name.mkv" never matched "file%20name.mkv" and
+nothing was shortened. The comparison now accepts either form, which leaves an unescaped name
+behaving exactly as before.
+
+That alone would still have produced an escaped title, because GetTitleFromPath decoded only on
+the path where the extension is kept: the branch that removes the extension returned before
+reaching CURL::Decode.
+
+Decoding at the end was the wrong place for it either way. By then strFilename may no longer be a
+file name at all - the protocol branches above substitute friendly and localised text, and a UPnP
+device called "C++ Media" came back as "C   Media" because URLDecode maps + to space - and a local
+path has no escapes to resolve, so decoding one corrupts every name holding a plus. The decode
+moves to where the name is read off the path, and happens only when that path is a URL. The
+escaped name is resolved, and nothing else is touched.
+
+Nothing about this is specific to WebDAV. Any VFS that escapes its names reaches both of these.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+(cherry picked from commit 9320ae38dd6621191b83d0baf3f32a66f746d663)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/Util.cpp                          | 14 +++++-----
+ xbmc/test/TestUtil.cpp                 | 38 ++++++++++++++++++++++++++
+ xbmc/utils/LabelFormatter.cpp          |  9 ++++--
+ xbmc/utils/test/TestLabelFormatter.cpp | 38 ++++++++++++++++++++++++++
+ 4 files changed, 90 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/Util.cpp b/xbmc/Util.cpp
+index fdaa3539bbb29e91c9a0d21883e5581fa4c433c6..9161beff811bea649e51c86fda6a86f33eea4f44 100644
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -344,7 +344,10 @@ std::string CUtil::GetTitleFromPath(const CURL& url, bool bIsFolder /* = false *
+   // use above to get the filename
+   std::string path(url.Get());
+   URIUtils::RemoveSlashAtEnd(path);
+-  std::string strFilename = URIUtils::GetFileName(path);
++  // A VFS path carries percent escapes; a local path and the friendly names assigned
++  // below do not, so only this one is decoded.
++  std::string strFilename = URIUtils::IsURL(path) ? CURL::Decode(URIUtils::GetFileName(path))
++                                                  : URIUtils::GetFileName(path);
+ 
+ #ifdef HAS_UPNP
+   // UPNP
+@@ -414,14 +417,11 @@ std::string CUtil::GetTitleFromPath(const CURL& url, bool bIsFolder /* = false *
+     strFilename = URIUtils::GetFileName(url.GetHostName());
+ 
+   // now remove the extension if needed
+-  if (!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_FILELISTS_SHOWEXTENSIONS) && !bIsFolder)
+-  {
++  if (!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++          CSettings::SETTING_FILELISTS_SHOWEXTENSIONS) &&
++      !bIsFolder)
+     URIUtils::RemoveExtension(strFilename);
+-    return strFilename;
+-  }
+ 
+-  // URLDecode since the original path may be an URL
+-  strFilename = CURL::Decode(strFilename);
+   return strFilename;
+ }
+ 
+diff --git a/xbmc/test/TestUtil.cpp b/xbmc/test/TestUtil.cpp
+index ab27564c01a239201e7c53cc9c4755eb1a52f271..6fa0e2b3ae642ed6c3e5fd3bbbe7b17e85660497 100644
+--- a/xbmc/test/TestUtil.cpp
++++ b/xbmc/test/TestUtil.cpp
+@@ -19,6 +19,7 @@
+ #include "settings/AdvancedSettings.h"
+ #include "settings/MediaSettings.h"
+ #include "settings/Settings.h"
++#include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "test/TestUtils.h"
+ #include "utils/StringUtils.h"
+@@ -1936,3 +1937,40 @@ TEST_F(TestVersionAudioUsingAll, AnExtraThatIsAWholeDiscHasAllTheAudioBesideIt)
+   tracks.insert(tracks.begin(), URIUtils::GetBlurayPlaylistPath(iso, 805));
+   EXPECT_EQ(tracks, ExtrasVideoAndAudio(iso, Extra(iso)));
+ }
++
++/*!
++ * A percent-encoded path reaches here from any VFS that escapes its names - WebDAV among them.
++ * Hiding the extension must not hand back the escaped form.
++ */
++class TestTitleFromPath : public Test
++{
++protected:
++  void SetUp() override
++  {
++    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++    m_showExtensions = settings->GetBool(CSettings::SETTING_FILELISTS_SHOWEXTENSIONS);
++    settings->SetBool(CSettings::SETTING_FILELISTS_SHOWEXTENSIONS, false);
++  }
++
++  void TearDown() override
++  {
++    CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
++        CSettings::SETTING_FILELISTS_SHOWEXTENSIONS, m_showExtensions);
++  }
++
++private:
++  bool m_showExtensions{true};
++};
++
++TEST_F(TestTitleFromPath, DecodesAnEscapedNameWhileHidingTheExtension)
++{
++  EXPECT_EQ("file name", CUtil::GetTitleFromPath("davs://server/files/file%20name.mkv"));
++  EXPECT_EQ("file_name", CUtil::GetTitleFromPath("davs://server/files/file_name.mkv"));
++}
++
++/*! A local path is not escaped, so decoding one would corrupt every name holding a plus. */
++TEST_F(TestTitleFromPath, LeavesALocalNameAlone)
++{
++  EXPECT_EQ("C++ Media", CUtil::GetTitleFromPath("/path/to/C++ Media.mkv"));
++  EXPECT_EQ("100% proof", CUtil::GetTitleFromPath("/path/to/100% proof.mkv"));
++}
+diff --git a/xbmc/utils/LabelFormatter.cpp b/xbmc/utils/LabelFormatter.cpp
+index 26a132c1105092b04c6eb39cbf5354877a23fcf2..a87ef20b36d4e4a22da7513a9b23fdf653462b2e 100644
+--- a/xbmc/utils/LabelFormatter.cpp
++++ b/xbmc/utils/LabelFormatter.cpp
+@@ -13,6 +13,7 @@
+ #include "ServiceBroker.h"
+ #include "StringUtils.h"
+ #include "URIUtils.h"
++#include "URL.h"
+ #include "Util.h"
+ #include "Variant.h"
+ #include "addons/IAddon.h"
+@@ -214,13 +215,17 @@ std::string CLabelFormatter::GetMaskContent(const CMaskString &mask, const CFile
+     value = CUtil::GetTitleFromPath(item->GetPath(), item->IsFolder() && !item->IsFileFolder());
+     break;
+   case 'L':
++  {
+     value = item->GetLabel();
+-    // is the label the actual file or folder name?
+-    if (value == URIUtils::GetFileName(item->GetPath()))
++    // is the label the actual file or folder name? A VFS that escapes its names hands the
++    // label over decoded, so the escaped form has to be compared as well.
++    const std::string fileName = URIUtils::GetFileName(item->GetPath());
++    if (value == fileName || value == CURL::Decode(fileName))
+     { // label is the same as filename, clean it up as appropriate
+       value = CUtil::GetTitleFromPath(item->GetPath(), item->IsFolder() && !item->IsFileFolder());
+     }
+     break;
++  }
+   case 'D':
+     { // duration
+       int nDuration=0;
+diff --git a/xbmc/utils/test/TestLabelFormatter.cpp b/xbmc/utils/test/TestLabelFormatter.cpp
+index 7eae305266bc4fafda712e9462651ed08f964cdd..175fe5bef9ea38a7b74f6ae782e04807dde98025 100644
+--- a/xbmc/utils/test/TestLabelFormatter.cpp
++++ b/xbmc/utils/test/TestLabelFormatter.cpp
+@@ -86,3 +86,41 @@ TEST_F(TestLabelFormatter, FillMusicTagReadsTheUserRatingAsANumber)
+   ASSERT_TRUE(formatter.FillMusicTag("Artist - 7", &tag));
+   EXPECT_EQ(7, tag.GetUserrating());
+ }
++
++class TestLabelFormatterHiddenExtensions : public testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++    m_showExtensions = settings->GetBool(CSettings::SETTING_FILELISTS_SHOWEXTENSIONS);
++    settings->SetBool(CSettings::SETTING_FILELISTS_SHOWEXTENSIONS, false);
++  }
++
++  void TearDown() override
++  {
++    CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
++        CSettings::SETTING_FILELISTS_SHOWEXTENSIONS, m_showExtensions);
++  }
++
++  static std::string LabelFor(const std::string& path, const std::string& label)
++  {
++    CFileItem item;
++    item.SetPath(path);
++    item.SetLabel(label);
++    item.SetFolder(false);
++
++    CLabelFormatter formatter("%L", "");
++    formatter.FormatLabel(&item);
++    return item.GetLabel();
++  }
++
++private:
++  bool m_showExtensions{true};
++};
++
++TEST_F(TestLabelFormatterHiddenExtensions, HidesTheExtensionOfAnEscapedName)
++{
++  EXPECT_EQ("file_name", LabelFor("davs://server/files/file_name.mkv", "file_name.mkv"));
++  EXPECT_EQ("file name", LabelFor("davs://server/files/file%20name.mkv", "file name.mkv"));
++}
