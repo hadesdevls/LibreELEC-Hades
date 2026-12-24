@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Wed, 9 Dec 2026 21:20:56 +0000
+Subject: [PATCH] [Video][Database] Move stream details with a statement MySQL
+ accepts
+
+MySQL rejects an UPDATE whose subquery reads the table being updated
+(error 1093), so on MySQL a movie, or a file not in the library, that
+moved onto a played disc playlist failed at its stream details, and the
+move was rolled back. Move them as the settings are moved, reading the
+new file's rows through a derived table.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 255b1983c8ebcb19d190eb2750823c7a8c185dde)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/video/VideoDatabase.cpp | 10 ++--------
+ 1 file changed, 2 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index b09031a2f6111b689cb559b72e2bca804952bb29..89fd48b2b4abb1bac1323a851f2c61d5c100983b 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -3164,10 +3164,7 @@ int CVideoDatabase::SetFileForMovie(const std::string& fileAndPath,
+     m_pDS->exec(
+         PrepareSQL("UPDATE art SET media_id=%i WHERE media_id=%i AND media_type='videoversion'",
+                    newIdFile, oldIdFile));
+-    m_pDS->exec(
+-        PrepareSQL("UPDATE streamdetails SET idFile=%i WHERE idFile=%i AND NOT EXISTS (SELECT 1 "
+-                   "FROM streamdetails WHERE idFile=%i)",
+-                   newIdFile, oldIdFile, newIdFile));
++    MoveFileRows("streamdetails", oldIdFile, newIdFile);
+     MoveFileRows("settings", oldIdFile, newIdFile);
+     return DeleteFile(oldIdFile) ? newIdFile : -1;
+   }
+@@ -3191,10 +3188,7 @@ int CVideoDatabase::SetFileForUnknown(const std::string& fileAndPath, int oldIdF
+ 
+   try
+   {
+-    m_pDS->exec(
+-        PrepareSQL("UPDATE streamdetails SET idFile=%i WHERE idFile=%i AND NOT EXISTS (SELECT 1 "
+-                   "FROM streamdetails WHERE idFile=%i)",
+-                   newIdFile, oldIdFile, newIdFile));
++    MoveFileRows("streamdetails", oldIdFile, newIdFile);
+     MoveFileRows("settings", oldIdFile, newIdFile);
+ 
+     return DeleteFile(oldIdFile) ? newIdFile : -1;
