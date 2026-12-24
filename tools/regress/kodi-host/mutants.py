@@ -4254,6 +4254,31 @@ MUTANTS = [
       {'audio-paplayer': '-'}),
     # A correction can leave the second input shorter than the first, or replace
     # it with a pause while the first input already supplies the output packet.
+    # The file with the filters: what it cannot mean is refused, and what changes nothing is not.
+    m('peq-read-thousands', AEU + 'AEPeqText.h',
+      [("    if (thousands && digits.size() - comma == 4 && comma <= 3 && digits.front() != '0')\n      return false;\n", '')],
+      {'cefix-ae': 2}),
+    m('peq-read-off-refused', AEU + 'AEPeqText.h',
+      [('      if (band.on)\n        return Failure{*error, number};\n      continue;\n',
+        '      return Failure{*error, number};\n')], {'cefix-ae': 4}),
+    m('peq-read-passes-over', AEU + 'AEPeqText.h',
+      [('(!found && IsHeading(line))', 'IsHeading(line)')], {'cefix-ae': 8}),
+    m('peq-read-shelves', AEU + 'AEPeqText.h',
+      [('Is(type, "LSC") ? Shape::LOW_SHELF : Shape::HIGH_SHELF', 'Shape::LOW_SHELF')], {'cefix-ae': 4}),
+    m('peq-read-later-speaker', AEU + 'AEPeqText.h',
+      [('channel.speaker == AE_CH_NULL ? others : selected[channel.speaker]',
+        'channel.speaker == AE_CH_NULL || selected[channel.speaker]')], {'cefix-ae': 6}),
+    m('peq-volume-not-lowered', AEU + 'AEPeqDesign.cpp',
+      [('(channel.preDb - loweredDb) / 20.', 'channel.preDb / 20.')], {'cefix-ae': 2}),
+    m('peq-volume-one-rate', AEU + 'AEPeqDesign.cpp',
+      [('{32000, 44100, 48000, 64000, 88200, 96000, 176400, 192000, 352800, 384000}', '{48000}')],
+      {'cefix-ae': 2}),
+    m('peq-volume-between', AEU + 'AEPeqDesign.cpp',
+      [('  std::vector<double> points{0, top};\n  for (double f = 1; f < top; f *= std::exp2(1. / 48))\n    points.push_back(f);\n',
+        '  std::vector<double> points{0, top};\n')], {'cefix-ae': 2}),
+    m('peq-half-the-rate', AEU + 'AEPeqDesign.cpp',
+      [('      if (band.frequency >= sampleRate / 2.)\n        return Failure{Code::FREQUENCY, band.line};\n', '')],
+      {'cefix-ae': 2}),
     # The filters of the user: only for the program, in PCM, and only the ones that this user
     # accepted. engine_mix.tsv names the tests that must fail.
     m('audio-mix-eq-late-session', AEU + 'AEPeqControl.cpp',
