@@ -13,8 +13,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <sstream>
+#include <thread>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -59,6 +62,16 @@ public:
     m_processingBuffers->m_outputSamples.push_back(buffer);
     return true;
   }
+
+  void Synced()
+  {
+    m_pClock = std::make_unique<CActiveAEStreamClock>(nullptr);
+    m_syncState = CAESyncInfo::SYNC_INSYNC;
+    m_syncError.Flush(std::chrono::seconds(1));
+    m_rawClockRead = AE::PTPAUSE::ClockRead{std::chrono::steady_clock::now(), 0};
+  }
+
+  bool Held() const { return m_rawHold && m_rawHold->pcm; }
 
   void Adjust(double ms)
   {
@@ -168,10 +181,46 @@ public:
     return m_sounds_playing.empty() ? -1 : m_sounds_playing.front().samples_played;
   }
 
-  CSampleBuffer* Step()
+  bool Pause(Input& input, const std::function<void(Actor::Message*)>& reply)
+  {
+    m_streams = {&input};
+    m_state = 8; // AE_TOP_CONFIGURED_PLAY in ActiveAE.cpp.
+    std::jthread sink([&](std::stop_token stop) {
+      while (!stop.stop_requested())
+      {
+        Actor::Message* request = nullptr;
+        if (m_sink.m_controlPort.ReceiveOutMessage(&request))
+        {
+          if (request->signal == CSinkControlProtocol::HOLDPCM)
+            reply(request);
+          request->Release();
+          return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+    input.Synced();
+    return HoldPcmStream(&input) && input.Held();
+  }
+
+  bool Resume(Input& input)
+  {
+    if (!ResumePcmStream(&input))
+      return false;
+    Actor::Message* gap = nullptr;
+    if (!m_sink.m_controlPort.ReceiveOutMessage(&gap))
+      return false;
+    const bool resuming = gap->signal == CSinkControlProtocol::RESUMEGAP;
+    gap->Release();
+    return resuming;
+  }
+
+  CSampleBuffer* Step() { return RunStages() ? Copy() : nullptr; }
+
+  CSampleBuffer* Copy()
   {
     Actor::Message* msg = nullptr;
-    if (!RunStages() || !m_sink.m_dataPort.ReceiveOutMessage(&msg))
+    if (!m_sink.m_dataPort.ReceiveOutMessage(&msg))
       return nullptr;
     CSampleBuffer* out = nullptr;
     if (msg->signal == CSinkDataProtocol::SAMPLE && msg->data)
@@ -893,6 +942,228 @@ bool ApplyChoice(CPcmControl& owner, int account = 0,
   return candidate && owner.Confirm(account, ticket, *candidate);
 }
 } // namespace
+
+namespace
+{
+// Stop after a short write, take back part of it and leave another whole
+// packet queued. Capture only the frames the device actually consumes.
+class PartialDevice final : public IAESink
+{
+public:
+  explicit PartialDevice(unsigned int frameSize) : stride(frameSize) {}
+  const char* GetName() override { return "PartialDevice"; }
+  bool Initialize(AEAudioFormat&, std::string&) override { return true; }
+  void Deinitialize() override {}
+  double GetCacheTotal() override { return 0.01; }
+  void GetDelay(AEDelayStatus& delay) override
+  {
+    delay.SetDelay(full ? GetCacheTotal() : 0);
+    delay.maxcorrection = 0; // The test device advances only on explicit writes.
+  }
+  bool CanTakeBack() override { return true; }
+  unsigned int TakeBack(unsigned int frames) override
+  {
+    const unsigned int n = std::min(frames, rewind);
+    if (heard.size() < n * stride)
+      return 0;
+    heard.resize(heard.size() - n * stride);
+    full = false;
+    return n;
+  }
+
+  unsigned int AddPackets(uint8_t** data, unsigned int frames, unsigned int offset) override
+  {
+    const unsigned int n = afterWrite ? std::min(frames, 37u) : frames;
+    heard.insert(heard.end(), data[0] + offset * stride, data[0] + (offset + n) * stride);
+    if (afterWrite)
+      std::exchange(afterWrite, {})();
+    return n;
+  }
+
+  const unsigned int stride;
+  unsigned int rewind{31};
+  bool full{false};
+  std::vector<uint8_t> heard;
+  std::function<void()> afterWrite;
+};
+
+class PauseWriter final : public CActiveAESink
+{
+public:
+  explicit PauseWriter(const AEAudioFormat& format) : CActiveAESink(nullptr)
+  {
+    m_stats = &m_testStats;
+    m_stats->Reset(48000, true);
+    m_stats->SetCurrentSinkFormat(format);
+    m_stats->AddSamples(4 * FRAMES, {});
+    m_sinkFormat = m_requestedFormat = format;
+    m_device = "PCM";
+    m_canTakeBack = true;
+    m_written.Reset(format.m_frameSize, 2 * FRAMES);
+    PublishPcmOpening(m_device);
+    m_sink = std::make_unique<PartialDevice>(format.m_frameSize);
+  }
+
+  PartialDevice& Device() { return static_cast<PartialDevice&>(*m_sink); }
+  void Reopen() { PublishPcmOpening(m_device); }
+
+  void Silence()
+  {
+    m_sampleOfSilence.pkt->nb_samples = 24;
+    std::memset(m_sampleOfSilence.pkt->data[0], 0, 24 * Device().stride);
+    OutputSamples(&m_sampleOfSilence);
+    m_sampleOfSilence.pkt->nb_samples = FRAMES;
+  }
+
+  void Play(CSampleBuffer* buffer)
+  {
+    if (!m_sampleOfSilence.pkt)
+    {
+      m_sampleOfSilence.pkt = std::make_unique<CSoundPacket>(buffer->pkt->config, FRAMES);
+      m_sampleOfSilence.pkt->nb_samples = FRAMES;
+    }
+    OutputSamples(buffer);
+    buffer->Return();
+  }
+
+  void Reply(Actor::Message* request) { HoldPcm(request); }
+
+private:
+  CEngineStats m_testStats;
+};
+} // namespace
+
+TEST(AudioMix, PausePreservesTheSelectedSignal)
+{
+  enum class Change
+  {
+    NONE, DISABLE, REOPEN, REPLACE, LOGOUT, OFF, NO_REWIND, MID_REOPEN, MID_DISABLE, PREFIX, QUEUED
+  };
+  for (const auto type : {AE_FMT_FLOAT, AE_FMT_S16NE})
+    for (const auto change : {Change::NONE, Change::DISABLE, Change::REOPEN, Change::REPLACE,
+                              Change::LOGOUT, Change::OFF, Change::NO_REWIND, Change::MID_REOPEN,
+                              Change::MID_DISABLE, Change::PREFIX, Change::QUEUED})
+    {
+      SCOPED_TRACE(static_cast<int>(change));
+      SCOPED_TRACE(static_cast<int>(type));
+      auto format = Stereo(AE_FMT_FLOAT);
+      auto sink = Stereo(type);
+      if (type == AE_FMT_S16NE)
+        sink.m_frameSize = 4;
+      PauseWriter writer(sink);
+      auto& device = writer.Device();
+      Mixer mixer;
+      CActiveAEBufferPool pool(format);
+      Input first(format, 1, mixer);
+      Input second(format, 2, mixer);
+      ASSERT_TRUE(pool.Create(10));
+      ASSERT_TRUE(mixer.Prepare(format, first, second));
+      if (type != AE_FMT_FLOAT)
+        ASSERT_TRUE(mixer.Device(sink));
+      second.Park();
+      auto& owner = mixer.Controls(writer);
+      owner.Publish(format, sink, AE_QUALITY_MID, 10);
+      const auto output = owner.Bind(0);
+      ASSERT_TRUE(output);
+      std::vector<uint8_t> original, processed;
+      if (change == Change::PREFIX)
+      {
+        // Wrap the tail. Of the 73 frames returned, 12 precede the choice,
+        // 24 are the device's own silence and the last 37 are processed.
+        for (int i = 0; i < 2; ++i)
+        {
+          ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), -FIRST));
+          auto* dry = mixer.Step();
+          ASSERT_NE(nullptr, dry);
+          writer.Play(dry);
+        }
+        original = processed = device.heard;
+        writer.Silence();
+        device.rewind = 73;
+      }
+      if (change != Change::OFF)
+        ASSERT_TRUE(ApplyChoice(owner));
+      if (change == Change::NO_REWIND)
+        device.rewind = 0;
+      for (int block = 0; block < 2; ++block)
+      {
+        auto* in = pool.GetFreeBuffer();
+        ASSERT_TRUE(first.Queue(in, 0));
+        for (int frame = 0; frame < FRAMES; ++frame)
+        {
+          const float value = (block * FRAMES + frame + 1) / 1024.f;
+          reinterpret_cast<float*>(in->pkt->data[0])[2 * frame] = value;
+          reinterpret_cast<float*>(in->pkt->data[0])[2 * frame + 1] = -value;
+        }
+        auto* out = mixer.Step();
+        ASSERT_NE(nullptr, out);
+        ASSERT_EQ(change != Change::OFF, out->HasPcmPair());
+        const auto bytes = FRAMES * device.stride;
+        const auto* dry = out->pkt->data[0];
+        const auto* wet = out->ForPcmWrite(output->opening).data[0];
+        original.insert(original.end(), dry, dry + bytes);
+        processed.insert(processed.end(), wet, wet + bytes);
+        if (!block && change == Change::QUEUED)
+          writer.Play(out);
+        else if (!block)
+        {
+          const auto previous = device.heard.size();
+          device.afterWrite = [&] {
+            device.full = true;
+            writer.WantHold();
+          };
+          writer.Play(out);
+          ASSERT_EQ(previous + 37 * device.stride, device.heard.size());
+        }
+        else
+          mixer.KeepForShutdown(out);
+      }
+      ASSERT_EQ(change == Change::OFF, original == processed);
+      ASSERT_TRUE(mixer.Pause(first, [&](Actor::Message* request) { writer.Reply(request); }));
+      const auto alreadyPlayed = change == Change::PREFIX ? 2 * FRAMES - 12
+                                 : change == Change::QUEUED ? FRAMES
+                                                            : 37 - device.rewind;
+      ASSERT_EQ(alreadyPlayed * device.stride, device.heard.size());
+      unsigned int selected = alreadyPlayed;
+      switch (change)
+      {
+        case Change::REPLACE:
+          ASSERT_TRUE(ApplyChoice(owner, 0, "Channel: R\nPreamp: -12 dB"));
+          break;
+        case Change::DISABLE:
+          ASSERT_TRUE(owner.Disable(0));
+          break;
+        case Change::LOGOUT:
+          owner.LeaveProfile();
+          break;
+        case Change::REOPEN:
+          writer.Reopen();
+          break;
+        case Change::MID_REOPEN:
+          device.afterWrite = [&] { writer.Reopen(); };
+          selected += 37;
+          break;
+        case Change::MID_DISABLE:
+          device.afterWrite = [&] { EXPECT_TRUE(owner.Disable(0)); };
+          selected += 37;
+          break;
+        default:
+          selected = processed.size() / device.stride;
+          break;
+      }
+      ASSERT_TRUE(mixer.Resume(first));
+      while (auto* buffer = mixer.Copy())
+        writer.Play(buffer);
+      ASSERT_EQ(processed.size(), device.heard.size());
+      for (size_t frame = 0; frame < processed.size() / device.stride; ++frame)
+      {
+        const auto& expected = frame < selected ? processed : original;
+        const auto at = frame * device.stride;
+        ASSERT_EQ(0, std::memcmp(device.heard.data() + at, expected.data() + at, device.stride))
+            << "frame " << frame;
+      }
+    }
+}
 
 TEST(AudioMix, ImportBelongsToOneAccountAndOpening)
 {
