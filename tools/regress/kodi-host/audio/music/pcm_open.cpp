@@ -61,8 +61,11 @@ struct CServiceBroker
 };
 struct URIUtils
 {
-  static bool IsOnLAN(int) { return false; }
+  static bool IsHD(const std::string&) { return true; }
+  static bool IsOnDVD(const std::string&) { return false; }
+  static bool IsOnLAN(const std::string&) { return false; }
 };
+enum class SourceType { LOCAL, OPTICAL_DISC };
 struct ReplayGain
 {
   enum { ALBUM, TRACK };
@@ -83,8 +86,9 @@ class CFileItem
 public:
   bool IsHD() const { return true; }
   bool IsOnDVD() const { return false; }
-  int GetPath() const { return 0; }
-  int GetDynPath() const { return 0; }
+  SourceType GetDriveType() const { return SourceType::LOCAL; }
+  std::string GetPath() const { return {}; }
+  std::string GetDynPath() const { return {}; }
   bool HasMusicInfoTag() const { return false; }
   const Tag* GetMusicInfoTag() const { return &tag; }
   Tag tag;

@@ -11,21 +11,30 @@
 
 namespace
 {
-struct CFileItem
-{
-  std::string path, mime;
-  const std::string& GetDynPath() const { return path; }
-  const std::string& GetPath() const { return path; }
-  const std::string& GetMimeType() const { return mime; }
-};
+enum class SourceType { LOCAL, OPTICAL_DISC };
 namespace URIUtils
 {
+bool IsHD(const std::string& path) { return path.starts_with("/"); }
+bool IsOnDVD(const std::string& path) { return path.starts_with("cdda://"); }
+bool IsOnLAN(const std::string& path) { return path.starts_with("smb://"); }
 std::string GetExtension(const std::string& path)
 {
   auto i = path.rfind('.');
   return i == std::string::npos ? "" : path.substr(i);
 }
 }
+struct CFileItem
+{
+  std::string path, mime;
+  std::string dyn{}; // what a library item or an add-on's item plays
+  SourceType drive{SourceType::LOCAL};
+  const std::string& GetDynPath() const { return dyn.empty() ? path : dyn; }
+  const std::string& GetPath() const { return path; }
+  const std::string& GetMimeType() const { return mime; }
+  SourceType GetDriveType() const { return drive; }
+  bool IsHD() const { return URIUtils::IsHD(path); }
+  bool IsOnDVD() const { return URIUtils::IsOnDVD(path) || drive == SourceType::OPTICAL_DISC; }
+};
 namespace StringUtils
 {
 void ToLower(std::string& s)
@@ -70,9 +79,25 @@ struct CExtsMimeSupportList
   List GetExtensionSupportedAddonInfos(const std::string&, FilterSelect) { return extension; }
   List GetMimetypeSupportedAddonInfos(const std::string&, FilterSelect) { return mime; }
 };
+struct CSettings
+{
+  enum Id
+  {
+    SETTING_CACHE_HARDDISK = 1,
+    SETTING_CACHEAUDIO_DVDROM,
+    SETTING_CACHEAUDIO_LAN,
+    SETTING_CACHEAUDIO_INTERNET
+  };
+  int GetInt(Id id) const { return id; }
+};
+struct CSettingsComponent
+{
+  std::shared_ptr<CSettings> GetSettings() const { return std::make_shared<CSettings>(); }
+};
 struct CServiceBroker
 {
   static CExtsMimeSupportList GetExtsMimeSupportList() { return {}; }
+  static std::shared_ptr<CSettingsComponent> GetSettingsComponent() { return std::make_shared<CSettingsComponent>(); }
 };
 struct ICodec
 {
@@ -173,7 +198,7 @@ bool candidates(bool tags, bool byExtension, int first, int second)
 
 int main()
 {
-  int wav = 0, tags = 0, audio = 0, ext = 0;
+  int wav = 0, tags = 0, audio = 0, ext = 0, cache = 0;
   for (const auto& file : std::vector<CFileItem>{{"a.wav", ""}, {"a.track", "audio/wav"},
                                                  {"a.track", "audio/x-wav"}})
     for (bool isCompressed : {false, true})
@@ -190,7 +215,18 @@ int main()
       tags += !candidates(true, false, first, second);
       ext += !candidates(false, true, first, second);
     }
-  std::printf("Music factory failures: WAV %d/6, MIME %d/4, tags %d/4, extension %d/4\n",
-              wav, audio, tags, ext);
-  return wav || audio || tags || ext;
+  // the cache is that of where the file is, played by its path or from the library
+  for (const auto& [file, size] : std::vector<std::pair<std::string, CSettings::Id>>{
+           {"/storage/music/a.flac", CSettings::SETTING_CACHE_HARDDISK},
+           {"cdda://local/01.cdda", CSettings::SETTING_CACHEAUDIO_DVDROM},
+           {"smb://server/music/a.flac", CSettings::SETTING_CACHEAUDIO_LAN},
+           {"https://server/a.flac", CSettings::SETTING_CACHEAUDIO_INTERNET}})
+  {
+    cache += cacheSize({file, ""}) != size;
+    cache += cacheSize({"musicdb://songs/1.flac", "", file}) != size;
+  }
+  cache += cacheSize({"disc://1.flac", "", "", SourceType::OPTICAL_DISC}) != CSettings::SETTING_CACHEAUDIO_DVDROM;
+  std::printf("Music factory failures: WAV %d/6, MIME %d/4, tags %d/4, extension %d/4, cache %d/9\n",
+              wav, audio, tags, ext, cache);
+  return wav || audio || tags || ext || cache;
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""Verify the music player and tag loader fallback paths without loading add-ons."""
+"""Verify the music player and tag loader fallback paths, and the cache size of a song, without loading add-ons."""
 import re
 import subprocess
 import sys
@@ -21,6 +21,10 @@ def factories(xbmc):
         for signature in signatures:
             match, = re.findall('^' + re.escape(signature) + r'\(.*?^}', text, re.M | re.S)
             methods.append(match)
+    # (the size of the cache that CAudioDecoder::Create() asks its codec for)
+    size, = re.findall(r'^  const std::shared_ptr<CSettings> settings = .*?(?=^  // create our codec$)',
+                       (xbmc / 'cores/paplayer/AudioDecoder.cpp').read_text(), re.M | re.S)
+    methods.append('int cacheSize(const CFileItem& file)\n{\n' + size + '  return filecache;\n}')
     return '\n'.join(methods) + '\n'
 
 

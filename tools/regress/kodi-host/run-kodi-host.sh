@@ -3399,8 +3399,8 @@ stage_audio() {
     $'PCM failures: packets 0/80, short 0/120, writes 0/400, seeks 0/40, CUE 0/360\nPCM buffer failures: opens 0/23, switches 0/7, restoration 0/19, raw 0/5' || return 1
   check_summary audio-position audio/position '74 clock, cache and pause checks' \
     'Audio position failures: 0/74' || return 1
-  check_summary music-factory audio/music/factory '18 music decoder and tag reader choices' \
-    'Music factory failures: WAV 0/6, MIME 0/4, tags 0/4, extension 0/4' || return 1
+  check_summary music-factory audio/music/factory '27 music decoder, tag reader and cache choices' \
+    'Music factory failures: WAV 0/6, MIME 0/4, tags 0/4, extension 0/4, cache 0/9' || return 1
   check_summary music-scan audio/music/scanner '123 checks of a music scan cut short or without its share' \
     'Music scan failures: 0/123' || return 1
   check_summary music-rescan audio/music/rescan '652 folders scanned again, with songs added, moved and removed' \
