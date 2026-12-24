@@ -279,10 +279,14 @@
 #                grub.cfg differs only by the lines of the menu, and is the one of before once it is off; names of the
 #                firmware with quotes and orders; which entry starts in each case, by the menus themselves; a failure at
 #                each write; the pictures for the 16 screens; internal-disks and installer-bootmenus on the same menu;
-#                each of its 12 mutations must fail
-#   grubpatches  two changes of GRUB, compiled for this computer with stand-ins for the firmware (grub_patches_test.py):
-#                the output that the boot menu is drawn on (grub-9028), on lists of outputs, and the picture that the
-#                selected entry has of its own (grub-9029); each of its 9 mutations must fail
+#                a system that cannot start asked for twice and no more, with a clock that is right, goes back, stands
+#                still or is not there; only the systems that the firmware has as they were; each of its 26 mutations
+#                must fail
+#   grubpatches  the changes of Hades to GRUB, compiled for this computer with stand-ins for the firmware
+#                (grub_patches_test.py): the output that the boot menu is drawn on (grub-9028), on lists of outputs, the
+#                picture that the selected entry has of its own (grub-9029), and what the menu of the systems needs to
+#                end (grub-9030 to grub-9033): who chose an entry, the seconds of the clock, a write that is on the disk
+#                before the restart, and a boot entry found by its contents; each of its 24 mutations must fail
 #   protectionsettings (3.0) the page "Protection of this computer" of the LibreELEC settings add-on (its patches 9922,
 #                9924 and 9925, with stand-ins for Kodi: protection_settings_test.py, with the hades-verity of the tree,
 #                and the words of the init and of hades-sb-renew): its texts in every language; what the init keeps on
@@ -1770,7 +1774,7 @@ stage_systemsmenu() {
   rg_log "$L" $RG_PY "$HERE/systems_menu_test.py" "$T/$S" "$T/$D" "$T/$I" "$bb" "$MN/today" "$T/$TH" "$T/$J" "$RG_W/systems-menu" "$C"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item systems-menu "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq 1 12); do
+  for m in $(seq 1 26); do
     if grep -a -q "^ok: mutation S$m caught" "$L"; then rg_item systems-menu.mut.S$m PASSED "$(grep -a -m1 "^ok: mutation S$m caught" "$L" | cut -c5-150)"
     else rg_item systems-menu.mut.S$m FAILED "$(grep -a -m1 "mutation S$m " "$L" || echo 'no line of it')"; fi
   done

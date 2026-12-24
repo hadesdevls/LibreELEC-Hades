@@ -7,7 +7,8 @@ The script of the tree works here on a boot partition that is a folder: the grub
 theme of the tree and a file with the word of a GRUB that can start another system. What is looked at: that grub.cfg is
 byte for byte the one of before once it is turned off, and never different by anything but the lines of the menu; that
 no name of the firmware can be more than a name; which entry starts in each case (the script of the menus, run by bash
-with the commands of GRUB as functions that say what they were asked); the pictures; a failure at every single write;
+with the commands of GRUB as functions that say what they were asked); that a system that cannot start is not asked for
+without end, whatever the clock says; the pictures; a failure at every single write;
 and the other readers of grub.cfg: internal-disks and installer-bootmenus, run by the busybox of the image. The menus
 are given to grub-script-check too, where there is one. No disk, no firmware: only the work folder.
 
@@ -17,6 +18,7 @@ usage: systems_menu_test.py <hades-systems-menu> <internal-disks> <installer-boo
 import hashlib
 import importlib.machinery
 import importlib.util
+import multiprocessing
 import os
 import re
 import shutil
@@ -38,7 +40,7 @@ def say(ok, what):
     return ok
 
 
-def flash(name, menu=GRUB_CFG, grub=b'no such boot entry `%s\'', modes=('1280x800', '1920x1080')):
+def flash(name, menu=GRUB_CFG, grub=b'bootentry unixtime', modes=('1280x800', '1920x1080')):
     """a boot partition; modes: the folders of the theme that it has"""
     root = os.path.join(WORK, name)
     shutil.rmtree(root, ignore_errors=True)
@@ -68,12 +70,21 @@ def run(script, root, *args, font=FONT, python=('-I', '-B')):
     return p.returncode, p.stdout.split('\n')[:-1], p.stderr
 
 
-ON = ('on', '--storage', STORAGE, '--default', '0001', '--system', '0001=SteamOS')
+def entry_sum(number):
+    """the SHA-256 of a boot entry of these tests"""
+    return hashlib.sha256(number.encode()).hexdigest()
+
+
+def system(number, name):
+    return '%s:%s=%s' % (number, entry_sum(number), name)
+
+
+WINDOWS = ('--windows', '0000:' + entry_sum('0000'))
+ON = ('on', '--storage', STORAGE, '--default', '0001', '--system', system('0001', 'SteamOS'))
 
 
 def entry_names(menu):
     return re.findall(r"^menuentry '([^']*)' --class hades-system-(\d+) --id (\w+) \{$", menu, re.M)
-
 
 SHELL = r'''
 # the commands of GRUB that the menus use, as functions of bash
@@ -84,11 +95,20 @@ function export { for v; do exported="$exported $v"; done; }
 function search { hades_storage=hd1,gpt2; [ -n "$STORAGE_THERE" ]; }
 function [ { case "$1" in
   -f) case "$2" in '(hd1,gpt2)/.hades-back') [[ -n $BACK ]] ;; *) [[ -f ${2/#$prefix/$HERE} ]] ;; esac ;;
+  -e) [[ $2 == "$CLEAN" ]] ;;
   -n) [[ -n $2 ]] ;; -z) [[ -z $2 ]] ;; !) [[ ! -f ${3/#$prefix/$HERE} ]] ;;
-  *) case "$2" in =) [[ $1 == "$3" ]] ;; !=) [[ $1 != "$3" ]] ;; esac ;; esac; }
+  *) case "$2" in =) [[ $1 == "$3" ]] ;; !=) [[ $1 != "$3" ]] ;; -le) (( $1 <= $3 )) ;; -gt) (( $1 > $3 )) ;; esac ;; esac; }
 function configfile { say "configfile ${1/#$prefix/PREFIX} menu=${hades_menu-} exported:$exported"; }
 function source { say "theme.cfg"; theme=$THEME; gfxterm_mode=$MODE; quiet_start=1; }
 function bootnext { say "bootnext $1"; [[ -z $REFUSES ]]; }
+function bootentry { local e; for e in ${3:+$3:$2} $ENTRIES; do
+  [[ " $ENTRIES " == *" $e "* && $e == *":$2" ]] && { eval "$1=${e%%:*}"; return 0; }; done; return 1; }
+function unixtime { [[ -n $NOW ]] && eval "$1=$((NOW + ${2:-0}))"; }
+# (an environment block, read and written as GRUB does: whole, in place, 1024 bytes)
+function load_env { local f=${2/#$prefix/$HERE} l k; shift 2; [[ -f $f ]] || return 1
+  while IFS= read -r l || [[ -n $l ]]; do for k; do [[ $l == "$k="* ]] && eval "$k=\${l#*=}"; done; done <"$f"; return 0; }
+function save_env { local f=${2/#$prefix/$HERE} k o=$'# GRUB Environment Block\n'; shift 2; [[ -f $f && -z $READONLY ]] || return 1
+  for k; do o+="$k=${!k}"$'\n'; done; while (( ${#o} < 1024 )); do o+='#'; done; printf '%s' "$o" >"$f"; }
 function reboot { say reboot; exit 0; }
 function terminal_output { say "terminal $1"; }
 function echo { say "echo $*"; }
@@ -114,8 +134,80 @@ def as_shell(menu):
 def grub(menu, root, after, **env):
     """what a menu does, run by bash; after: what is run once it was read"""
     p = subprocess.run(['/bin/bash', '--norc', '-c', SHELL + as_shell(menu) + '\n' + after], capture_output=True, text=True,
-                       env={'PATH': '/nonexistent', 'HERE': os.path.join(root, 'EFI', 'BOOT'), 'STORAGE_THERE': 'y', **env})
+                       env={'PATH': '/nonexistent', 'HERE': os.path.join(root, 'EFI', 'BOOT'), 'STORAGE_THERE': 'y', 'NOW': '1000000',
+                            'ENTRIES': ' '.join('%s:%s' % (n, entry_sum(n)) for n in ('0000', '0001')), 'LC_ALL': 'C', **env})
     return p.stdout.split('\n')[:-1] + (['STDERR ' + p.stderr] if p.stderr else [])
+
+
+GAVE = {'': 'asked', 'back': 'CAME BACK', 'clock': 'THE CLOCK', 'note': 'NO NOTE'}
+
+
+def starts(text, root, clock, **env):
+    """the default entry started by itself at each time of the clock, one after another: "asked" where GRUB asked the
+    firmware for the other system, else why LibreELEC Hades started"""
+    out = []
+    for now in clock:
+        got = grub(text, root, 'entry1', **{'chosen_by': 'timeout', 'NOW': '' if now is None else str(now), **env})
+        said = [l for l in got if l.startswith('echo SteamOS ')]
+        if got == ['bootnext 0001', 'reboot']:
+            out.append('asked')
+        elif len(said) == 1 and got[-3:] == ['echo LibreELEC Hades starts in 10 seconds. Press Esc for the menu.', 'sleep --interruptible 10',
+                                             'configfile PREFIX/grub.cfg menu=run exported: hades_menu'] and not any('bootnext' in l for l in got):
+            out.append(next((w for w, s in (('CAME BACK', 'came back here twice'), ('THE CLOCK', 'the clock of this PC'),
+                                            ('NO NOTE', 'could not write it down')) if s in said[0]), said[0]))
+        else:
+            out.append(repr(got))
+    return out
+
+
+def no_endless_round(text, root, ok):
+    """what the entry that starts by itself does when the computer keeps coming back to the menu"""
+    note = f'{root}/EFI/BOOT/hades-systems/tries'
+    fresh = open(note, 'rb').read() if os.path.exists(note) else b''
+    ok(len(fresh) == 1024 and fresh.startswith(b'# GRUB Environment Block\n') and not fresh[25:].strip(b'#'), 'the note of GRUB: an empty environment block of 1024 bytes')
+
+    def anew():
+        if fresh:
+            open(note, 'wb').write(fresh)
+
+    def noted(name):
+        return re.findall(b'(?m)^%s=(.*)$' % name.encode(), open(note, 'rb').read())
+
+    t = 1800000000
+    for what, clock, want in (
+            ('a loader that never starts, a round every 20 s: two rounds, and LibreELEC Hades', [t, t + 20, t + 40], ['asked', 'asked', 'CAME BACK']),
+            ('and again within the ten minutes', [t, t + 20, t + 40, t + 300], ['asked', 'asked', 'CAME BACK', 'CAME BACK']),
+            ('after them, it is tried again', [t, t + 20, t + 40, t + 621, t + 641, t + 661], ['asked', 'asked', 'CAME BACK', 'asked', 'asked', 'CAME BACK']),
+            ('rounds of nine minutes', [t, t + 540, t + 1080], ['asked', 'asked', 'CAME BACK']),
+            ('a system that updates itself restarts once, on its own', [t, t + 240], ['asked', 'asked']),
+            ('a start a day', [t + 86400 * d for d in range(5)], ['asked'] * 5),
+            ('starts a quarter of an hour apart', [t + 900 * d for d in range(5)], ['asked'] * 5),
+            ('Windows sets the clock five hours back, once', [t, t - 18000, t - 17980, t - 17960], ['asked', 'asked', 'asked', 'CAME BACK']),
+            ('another system sets it two hours on, once', [t, t + 7200, t + 7220, t + 7240], ['asked', 'asked', 'asked', 'CAME BACK']),
+            ('a clock that begins anew without power, at each start: eight times, then a word, and on', [946684810 + d % 2 for d in range(11)],
+             ['asked'] * 9 + ['THE CLOCK', 'asked']),
+            ('a clock that stands still', [t] * 10, ['asked'] * 9 + ['THE CLOCK']),
+            ('a clock that goes back an hour at each round', [t - 3600 * d for d in range(10)], ['asked'] * 9 + ['THE CLOCK']),
+            ('no clock', [None] * 3, ['NO NOTE'] * 3)):
+        anew()
+        got = starts(text, root, clock)
+        ok(got == want, f'{what} ({", ".join(got)[:150]})')
+    anew()
+    ok(starts(text, root, [t, t + 20], READONLY='y') == ['NO NOTE'] * 2, 'a drive that cannot be written: nothing is started by itself')
+    os.rename(note, note + '.away')
+    ok(starts(text, root, [t, t + 20]) == ['NO NOTE'] * 2, 'nor without the file of the note')
+    os.rename(note + '.away', note)
+    starts(text, root, [t, t + 20, t + 40])
+    gave = noted('hades_gave') if fresh else []
+    chosen = grub(text, root, 'entry1', chosen_by='person', NOW=str(t + 45))
+    ok(gave == [b'back'] and chosen == ['bootnext 0001', 'reboot'] and noted('hades_gave') == [b''] and
+       starts(text, root, [t + 60, t + 80, t + 100]) == ['asked', 'asked', 'CAME BACK'], 'chosen with a key, it is asked for, and the count begins anew')
+    anew()
+    got = [grub(text, root, 'entry1', chosen_by='person', NOW=str(t + 20 * d), READONLY='y' if d == 3 else '') for d in range(5)]
+    ok(got == [['bootnext 0001', 'reboot']] * 5, 'and as many times as a person wants, also where nothing can be noted')
+    anew()
+    ok(starts(text, root, [t, t + 20, t + 40], chosen_by='') == ['asked', 'asked', 'CAME BACK'], 'without a word of who chose, nobody did')
+    anew()
 
 
 def script_check(path, what):
@@ -159,11 +251,20 @@ def everything(script, quiet=False):
     ok(r[1] == ['text=off', 'grub=yes', 'default=0001', 'system=0001|SteamOS', 'systems=on'], 'status says what is on')
     run(script, f, *ON)
     ok(all_of(f) == now, 'on again: the same files, byte for byte')
-    r = run(script, f, 'on', '--storage', STORAGE, '--default', 'hades', '--windows', '0000')
-    ok(r[0] == 0 and run(script, f, 'status')[1][2:] == ['default=hades', 'system=0000|Windows', 'systems=on'] and
+    r = run(script, f, 'on', '--storage', STORAGE, '--default', 'hades', *WINDOWS, '--mark', '00ff')
+    ok(r[0] == 0 and run(script, f, 'status')[1][2:] == ['default=hades', 'system=0000|Windows', 'mark=00ff', 'systems=on'] and
        not [n for n in os.listdir(f'{f}/EFI/BOOT') if n.endswith(('.new', '.old'))], 'on with others: only the new ones, and no leftovers')
+    note = f'{f}/EFI/BOOT/hades-systems/tries'
+    fresh = open(note, 'rb').read()
+    open(note, 'wb').write(fresh.replace(b'#' * 14, b'hades_times=x\n', 1))
+    now = all_of(f)
+    r = run(script, f, 'forget')
+    ok(r[:2] == (0, ['tries=0']) and open(note, 'rb').read() == fresh and {k for k, v in all_of(f).items() if v != now.get(k)} == {'EFI/BOOT/hades-systems/tries'},
+       'forget: the note of GRUB is empty again, and nothing else changes')
     r = run(script, f, 'off')
     ok(r[0] == 0 and all_of(f) == was, 'off: every file is the one of before, byte for byte')
+    r = run(script, f, 'forget')
+    ok(r[0] == 0 and all_of(f) == was, 'forget, where it is off: not a byte changes')
 
     # a menu whose lines end as those of Windows
     crlf = GRUB_CFG.replace(b'\n', b'\r\n')
@@ -193,9 +294,10 @@ def everything(script, quiet=False):
     ok(r[0] == 1 and r[1][-1:] == ['error=grub'] and all_of(f) == was, 'a GRUB that cannot start another system: left as it is, and said')
     f = flash('args')
     was = all_of(f)
-    for bad_args in (('on',), ON[:3], ON[:-2], (*ON, '--system', '0001=Again'), (*ON, '--windows', '0001'),
-                     ('on', '--storage', 'x; reboot', *ON[3:]), (*ON[:4], '00g1', *ON[5:]),
-                     (*ON[:5], *sum((['--system', '%04X=S%d' % (n, n)] for n in range(1, 10)), [])), ('text', 'maybe'), ()):
+    for bad_args in (('on',), ON[:3], ON[:-2], (*ON, '--system', system('0001', 'Again')), (*ON, '--windows', '0001:' + entry_sum('0001')),
+                     ('on', '--storage', 'x; reboot', *ON[3:]), (*ON[:4], '00g1', *ON[5:]), (*ON[:6], '0001=SteamOS'),
+                     (*ON[:6], '0001:%s=SteamOS' % ('g' * 64)), (*ON, '--windows', '0000'), (*ON, '--mark', 'a; reboot'),
+                     (*ON[:5], *sum((['--system', system('%04X' % n, 'S%d' % n)] for n in range(1, 10)), [])), ('text', 'maybe'), ()):
         r = run(script, f, *bad_args)
         if not ok(r[0] == 2 and r[1][-1:] == ['error=usage'] and all_of(f) == was, 'refused: ' + ' '.join(bad_args)[:70]):
             break
@@ -206,7 +308,7 @@ def everything(script, quiet=False):
     evil = [("0001", "Steam'OS\nreboot"), ("0002", "$(reboot) ${prefix}"), ("0003", "\"; halt #"), ("0004", "a}\nmenuentry"),
             ("0005", "Ubuntu 26.04 LTS (rescue)"), ("0006", "???"), ("0007", "x" * 90), ("0008", "SteamOS")]
     f = flash('names')
-    r = run(script, f, *ON[:5], *sum((['--system', n + '=' + t] for n, t in evil), []), '--windows', '0000')
+    r = run(script, f, *ON[:5], *sum((['--system', system(n, t)] for n, t in evil), []), *WINDOWS)
     path = f'{f}/EFI/BOOT/hades-systems/menu.cfg'
     text = open(path, encoding='ascii', errors='replace').read() if os.path.exists(path) else ''
     names = entry_names(text)
@@ -216,9 +318,10 @@ def everything(script, quiet=False):
                                         'Ubuntu 26.04 LTS (rescue)', 'Other system 0006', 'x' * 40, 'SteamOS'] and
        [i for _, _, i in names] == ['hades'] + ['boot000%d' % n for n in range(1, 9)] + ['boot0000', 'more'],
        'names of the firmware with quotes, orders, line ends and nothing: only names are left (%s)' % [n for n, _, _ in names][1:5])
-    allowed = re.compile(r'''\t?(if bootnext [0-9A-F]{4}; then reboot; fi|terminal_output console|echo "[A-Za-z0-9 .]+"|\}|fi|'''
-                         r'''\t?if sleep --interruptible 30; then|\t?set hades_menu="(run|all)"|\t?export hades_menu|\t?configfile "\$\{prefix\}/grub\.cfg")''')
-    ok(bool(names) and all(l.startswith('menuentry ') or allowed.fullmatch(l) for l in text[text.index('\nmenuentry ') + 1:].split('\n')[:-1]),
+    allowed = re.compile(r'''menuentry '[A-Za-z0-9 ._()-]{1,40}' --class hades-system-[0-9]+ --id [a-z0-9]+ \{|\}|fi|if \[ -n "\$\{hades_boot[0-9]\}" \]; then|'''
+                         r'''\thades_other "\$\{hades_boot[0-9]\}" "[A-Za-z0-9 ._()-]{1,40}"|'''
+                         r'''\tset hades_menu="(run|all)"|\texport hades_menu|\tconfigfile "\$\{prefix\}/grub\.cfg"''')
+    ok(bool(names) and all(allowed.fullmatch(l) for l in text[text.index('\nmenuentry ') + 1:].split('\n')[:-1]),
        'the entries have no line but the ones that this system knows')
     ok('/systems-list.txt"' in text, 'more than four entries: one line for each')
     if not quiet:
@@ -226,7 +329,7 @@ def everything(script, quiet=False):
 
     # which entry starts, by the script itself
     f = flash('go')
-    run(script, f, *ON, '--windows', '0000')
+    run(script, f, *ON, *WINDOWS)
     base = open(f'{f}/EFI/BOOT/grub.cfg', encoding='latin-1').read()
     text = open(f'{f}/EFI/BOOT/hades-systems/menu.cfg', encoding='ascii').read() if os.path.exists(f'{f}/EFI/BOOT/hades-systems/menu.cfg') else ''
     if not quiet:
@@ -251,20 +354,38 @@ def everything(script, quiet=False):
     end = 'say "timeout=$timeout default=$default theme=${theme-none} icondir=${icondir-none}"'
     drawn = 'theme=(hd1,gpt1)/EFI/BOOT/hades/1280x800/systems.txt icondir=(hd1,gpt1)/EFI/BOOT/hades-systems/1280x800'
     ok(grub(text, f, end, **G) == ['timeout=05 default=boot0001 ' + drawn], 'the menu of the systems: the wait of grub.cfg, the chosen default, its theme and its pictures')
+    here = 'say "default=$default"; for e in 0 1 2 3; do declare -F entry$e >/dev/null && say "entry$e"; done'
+    there = {n: '%s:%s' % (n, entry_sum(n)) for n in ('0000', '0001')}
+    whole = ['default=boot0001', 'entry0', 'entry1', 'entry2', 'entry3']
+    ok(grub(text, f, here, **G) == whole, 'the systems that the firmware has, between LibreELEC Hades and More options')
+    ok(grub(text, f, here, **G, ENTRIES=there['0000']) == ['default=hades', 'entry0', 'entry2', 'entry3'],
+       'the system by default has no entry any more: it is not in the menu, and LibreELEC Hades is the default')
+    ok(grub(text, f, here, **G, ENTRIES='0000:%s 0001:%s' % (entry_sum('0000'), entry_sum('changed'))) == ['default=hades', 'entry0', 'entry2', 'entry3'],
+       'nor with an entry that is not as it was')
+    ok(grub(text, f, here, **G, ENTRIES=there['0001']) == ['default=boot0001', 'entry0', 'entry1', 'entry3'], 'another system that is gone leaves the rest')
+    ok(grub(text, f, here, **G, ENTRIES='') == ['default=hades'] and grub(text, f, here, **G, ENTRIES='0001:' + entry_sum('of another computer')) == ['default=hades'],
+       'none of them, as in another computer: no entry at all, so GRUB goes on with the start menu')
+    ok(grub(text, f, 'entry1', **G, ENTRIES='0007:%s' % entry_sum('0001'), chosen_by='person') == ['bootnext 0007', 'reboot'],
+       'an entry that the firmware gave another number is asked for under that number')
+    ok([grub(text, f, 'say "default=$default timeout=$timeout"', **G, CLEAN='/' + n) for n in ('clean-start', 'clean-start.txt', 'clean-start.txt.txt', 'clean')] ==
+       [['default=hades timeout=05']] * 3 + [['default=boot0001 timeout=05']], 'a clean start was asked for from another computer: LibreELEC Hades is the default')
     ok(grub(text, f, end, **G, BACK='y') == ['timeout=0 default=hades ' + drawn], 'a restart that LibreELEC Hades asked for comes back to it at once')
     ok(grub(text, f, end, **G, BACK='y', STORAGE_THERE='') == ['timeout=05 default=boot0001 ' + drawn], 'without its storage there is no such restart')
     ok(grub(text, f, end, **{**G, 'gfxterm_mode': '640x480'}) ==
        ['timeout=05 default=boot0001 theme=(hd1,gpt1)/EFI/BOOT/hades/640x480/systems-text.txt icondir=none'], 'a screen without pictures: the names written by GRUB')
     ok(grub(text, f, end, timeout='05') == ['timeout=05 default=boot0001 theme=none icondir=none'], 'the text menu stays the text menu')
+    G['chosen_by'] = 'person'
     ok(grub(text, f, 'entry1', **G) == ['bootnext 0001', 'reboot'], 'another system: its entry of the firmware for the next start, and a restart')
-    refused = ['bootnext 0001', 'terminal console', 'echo This PC did not accept the choice. Nothing was changed. Press Esc to go back.',
-               'echo LibreELEC Hades starts in 30 seconds.', 'sleep --interruptible 30']
+    refused = ['bootnext 0001', 'terminal console', 'echo This PC did not accept the choice. Nothing was changed.',
+               'echo LibreELEC Hades starts in 30 seconds. Press Esc for the menu.', 'sleep --interruptible 30']
     ok(grub(text, f, 'entry1', **G, REFUSES='y', ESC='y') == refused, 'refused by the firmware: said, and Esc goes back to the menu')
     ok(grub(text, f, 'entry1', **G, REFUSES='y') == refused + ['configfile PREFIX/grub.cfg menu=run exported: hades_menu'],
        'refused by the firmware and nobody there: LibreELEC Hades starts')
     ok(grub(text, f, 'entry0', **G) == ['configfile PREFIX/grub.cfg menu=run exported: hades_menu'] and
        grub(text, f, 'entry3', **G) == ['configfile PREFIX/grub.cfg menu=all exported: hades_menu'], 'LibreELEC Hades and More options: grub.cfg, each its way')
     ok('chainloader' not in text + base and 'BootOrder' not in text + base, 'no loader of another system is started from here')
+    run(script, f, 'forget')
+    no_endless_round(text, f, ok)
 
     # the pictures
     from PIL import Image
@@ -292,7 +413,7 @@ def everything(script, quiet=False):
     ok(modes and good == len(modes) == (1 if quiet else 16), f'the names are drawn for {good} of {len(modes)} screens, light and dark, in the size of their row')
     f = flash('nofont')
     r = run(script, f, *ON, font='/nonexistent')
-    ok(r[0] == 0 and r[1] == ['drawn=0', 'systems=on'] and os.listdir(f'{f}/EFI/BOOT/hades-systems') == ['menu.cfg'],
+    ok(r[0] == 0 and r[1] == ['drawn=0', 'systems=on'] and sorted(os.listdir(f'{f}/EFI/BOOT/hades-systems')) == ['menu.cfg', 'tries'],
        'without the font the menu is there all the same, and GRUB writes the names')
 
     # the text-only menu
@@ -358,7 +479,7 @@ def cuts(script, ok):
                 break
             menu = open(f'{f}/EFI/BOOT/grub.cfg', 'rb').read()
             path = f'{f}/EFI/BOOT/hades-systems/menu.cfg'
-            whole = not os.path.exists(path) or open(path, 'rb').read().endswith(b'}\n')
+            whole = not os.path.exists(path) or open(path, 'rb').read().endswith(b'}\nfi\n')
             block = b'# hades-systems-begin' in menu
             if not (code == 1 and whole and (menu == GRUB_CFG or block and m.without_block(menu) == GRUB_CFG)):
                 ok(False, f'{way}, a failure at step {n + 1}: grub.cfg or the menu is not whole')
@@ -418,26 +539,55 @@ MUTATIONS = (
     ('the lines stay when it is turned off', 'swap(MENU, after)\n    for path', 'pass\n    for path'),
     ('the menu also in the start that follows an update', "'elif [ \"${timeout_style}\" != \"hidden\" ]; then',", "'else',"),
     ('the entry "Run" written as the one that LibreELEC Hades starts', "'\\tset timeout=0',", "'\\tset timeout=0; set default=\"Run\"',"),
-    ('a refusal is not said', "'\\tterminal_output console',\n            '\\techo \"%s\"' % REFUSED,", "'\\tterminal_output console',"),
+    ('a refusal is not said', '\t\techo "%(refused)s"\n', ''),
     ('no look at the GRUB of the disk', 'if not has_bootnext():', 'if False:'),
     ('the lines in grub.cfg before the menu that they show', "        if os.path.lexists(FOLDER):\n            os.rename(FOLDER, FOLDER + '.old')",
      "        swap(MENU, after)\n        if os.path.lexists(FOLDER):\n            os.rename(FOLDER, FOLDER + '.old')"),
     ('the chosen name in the light of the others', "'-on': ((11, 11, 13), (85, 87, 93))", "'-on': ((245, 247, 255), (158, 166, 181))"),
     ('a block of other lines taken as its own', 'or lines[marks[0]:marks[1] + 1] != BLOCK', ''),
     ('restarts of LibreELEC Hades stop at the menu', "'\\t\\tset default=\"hades\"',\n        '\\t\\tset timeout=0',", ''),
-    ('it starts the loader of the other system', "'\\tif bootnext %s; then reboot; fi' % n,", "'\\tchainloader /EFI/x/%s' % n,"),
+    ('it starts the loader of the other system', '\t\tif bootnext "$1"; then\n\t\t\treboot\n\t\tfi\n', '\t\tchainloader "/EFI/x/$1"\n'),
+    ('an endless round: it is asked for whatever the note says', '\t\t\tset hades_gave="back"\n', '\t\t\tset hades_times="xx"\n'),
+    ('three times in place of two', '\t\telif [ "${hades_times}" = "x" ]; then\n\t\t\tset hades_times="xx"\n',
+     '\t\telif [ "${hades_times}" = "xx" ]; then\n\t\t\tset hades_times="xxx"\n\t\telif [ "${hades_times}" = "x" ]; then\n\t\t\tset hades_times="xx"\n'),
+    ('one time in place of two', '\t\telif [ "${hades_times}" = "x" ]; then\n\t\t\tset hades_times="xx"\n', ''),
+    ('a note that could not be written counts as one', '\t\tif hades_note; then\n\t\t\tset hades_why="${hades_gave}"\n\t\tfi\n',
+     '\t\thades_note\n\t\tset hades_why="${hades_gave}"\n'),
+    ('without a clock it is asked for', '\tset hades_why="note"\n\tset hades_until="0"\n', '\tset hades_why=""\n\tset hades_until="0"\n'),
+    ('a clock that stands still is an endless round', '\t\t\tif [ "${hades_odd}" = "xxxxxxxx" ]; then\n', '\t\t\tif [ "${hades_odd}" = "never" ]; then\n'),
+    ('an hour of another system counts as a round', '\t\telif [ "${hades_until}" -gt "${hades_least}" ]; then\n', '\t\telif [ "" = "x" ]; then\n'),
+    ('the note counts for ever', '\t\tif [ "${hades_until}" -le "${hades_now}" ]; then\n', '\t\tif [ "${hades_until}" = "0" ]; then\n'),
+    ('a choice with a key is counted too', '\tif [ "${chosen_by}" = "person" ]; then\n', '\tif [ "${chosen_by}" = "nobody" ]; then\n'),
+    ('a choice with a key does not begin the count anew', '\tset hades_why=""\n\tset hades_until="0"\n\tset hades_times=""\n\tset hades_odd=""\n\tset hades_gave=""\n\thades_note\n',
+     '\tset hades_why=""\n'),
+    ('an entry is asked for by its number alone', "'if bootentry hades_boot%d %s %s; then' % (n, s, i[4:]),", "'set hades_boot%d=\"%s\"' % (n, i[4:]), 'if [ -n \"%s\" ]; then' % s,"),
+    ('a system that is gone stays the default', "'set default=\"hades\"',\n        'set hades_there=\"\"',", "'set default=\"%s\"' % default,\n        'set hades_there=\"\"',"),
+    ('the menu also where there is no other system', "'if [ -n \"${hades_there}\" ]; then',", "'if [ -n \"yes\" ]; then',"),
+    ('a clean start that was asked for goes to the other system', "'\\tif [ -e \"/${hades_file}\" ]; then',", "'\\tif [ -e \"/x${hades_file}\" ]; then',"),
 )
-for i, (what, a, b) in enumerate(MUTATIONS, 1):
+
+
+def mutation(i):
+    """(right, what is said) of the i-th, in a folder of its own"""
+    global WORK
+    what, a, b = MUTATIONS[i - 1]
     if SOURCE.count(a) != 1:
-        say(False, f'mutation S{i} does not apply ({SOURCE.count(a)} times): {what}')
-        continue
-    p = os.path.join(WORK, f'mutation-S{i}')
+        return False, f'mutation S{i} does not apply ({SOURCE.count(a)} times): {what}'
+    WORK = os.path.join(WORK, f'S{i}')
+    os.makedirs(WORK)
+    p = os.path.join(WORK, 'mutation')
     open(p, 'w', encoding='utf-8').write(SOURCE.replace(a, b))
     try:
         bad = everything(p, quiet=True)
     except Exception as e:  # noqa: BLE001 (nobody knows then whether the script or this test is wrong)
-        say(False, f'mutation S{i} did not get to a check: {what}: {type(e).__name__}: {e}')
-        continue
-    say(bool(bad), f'mutation S{i} ' + (f'caught: {what} -> {bad[0][:90]}' if bad else f'NOT CAUGHT: {what}'))
+        return False, f'mutation S{i} did not get to a check: {what}: {type(e).__name__}: {e}'
+    shutil.rmtree(WORK)
+    return bool(bad), f'mutation S{i} ' + (f'caught: {what} -> {bad[0][:90]}' if bad else f'NOT CAUGHT: {what}')
+
+
+sys.stdout.flush()
+with multiprocessing.get_context('fork').Pool(6, maxtasksperchild=1) as pool:
+    for right, said in pool.imap(mutation, range(1, len(MUTATIONS) + 1)):
+        say(right, said)
 print('ALL PASSED' if not failed else f'{failed} FAILED')
 sys.exit(1 if failed else 0)

@@ -4,8 +4,10 @@
 """The menu of the systems of this computer: LibreELEC Hades, the other systems that a person allowed, and the start
 menu that there always was. GRUB shows it when the computer starts this disk; the one that is chosen starts.
 
-usage: hades-systems-menu on --storage <UUID> --default <hades or NNNN> [--system NNNN=<name>]... [--windows NNNN]
+usage: hades-systems-menu on --storage <UUID> --default <hades or NNNN> [--system NNNN:<SHA-256>=<name>]...
+                             [--windows NNNN:<SHA-256>] [--mark <word>]
        hades-systems-menu off
+       hades-systems-menu forget
        hades-systems-menu text on|off
        hades-systems-menu status
 
@@ -14,15 +16,32 @@ is there where the computer already starts this disk first. Another system is st
 GRUB asks the firmware for its entry for the next start (BootNext, one start only) and restarts the computer. The
 loader of another system is never started from here.
 
+A system is in the menu while the firmware has its entry byte for byte as it was (the SHA-256 of its variable, as
+hades-bootnext status says it), under that number or another one. Where none is there, as in another computer that this
+drive is taken to, there is no menu of the systems: the start menu that there always was, and LibreELEC Hades by itself.
+
+No endless round. A system that the firmware cannot start (its loader is refused by Secure Boot, its disk is gone)
+brings the computer back here, and with nobody there the menu would ask for it again, for ever. So before GRUB asks for
+a system that nobody chose with a key, it notes in EFI/BOOT/hades-systems/tries how many times it did so in a row, and
+until when that counts, ten minutes. Seen again within them after two, it is not asked for: a line says that it did not
+start, and LibreELEC Hades starts. Two and not one, as a system that updates itself restarts on its own and has to be
+come back to. Chosen with a key it is always asked for, and the count starts anew. A clock that went back or stood
+still (another system may set it to its own hour; one without a battery begins anew when the power was off) makes a
+note of before worth nothing, so the count starts anew too, but only eight times in a row. Without a clock, or where
+the note cannot be written, nothing starts by itself but LibreELEC Hades.
+
 It is off until a person turns it on, and then the boot partition gets
   EFI/BOOT/hades-systems/menu.cfg            the entries
+  EFI/BOOT/hades-systems/tries               the note of above, which GRUB writes in place (an environment block)
   EFI/BOOT/hades-systems/<mode>/<n>.png      the names, drawn, light and dark (<n>-on.png), for each screen that the
                                              theme of the boot menu has a folder for (GRUB writes with fonts of one bit
                                              per pixel). Without them GRUB writes the names itself.
   a block of lines in EFI/BOOT/grub.cfg, before its first entry, which shows that menu where the file is there.
-"off" takes the three away: grub.cfg is byte for byte the one of before. The entries of grub.cfg are not touched, and
+"off" takes them all away: grub.cfg is byte for byte the one of before. The entries of grub.cfg are not touched, and
 what goes wrong with the menu of the systems leaves the start menu that there always was: no file, a file that GRUB
 cannot read, a name that cannot be drawn.
+
+"forget" makes the note anew: nothing was asked for in a row.
 
 "text on" leaves the file EFI/BOOT/hades-text, with which the menus are written by the console of the firmware, on
 every screen of the computer (theme.cfg), for one where the drawn menu is not seen; "text off" takes it away.
@@ -32,10 +51,11 @@ and to 40 characters, and what is left cannot be anything but a name in the menu
 "Other system NNNN".
 
 The boot partition is $HADES_FLASH (or /flash), which the caller makes writable. Every file is written next to its
-place, through to the disk, read back, and renamed: a power cut leaves the menu of before or the new one. What is so
-is said in lines "systems=on" or "systems=off" and, of status, "text=on" or "off", "grub=yes" or "no" (whether the boot
-loader of this disk can start another system), "default=" and a "system=NNNN|<name>" for each. "error=<reason>" and exit
-status 1 where it could not be done, and then nothing was changed that is seen at a start.
+place, through to the disk, read back, and renamed: a power cut leaves the menu of before or the new one. What is so is
+said in lines "systems=on" or "systems=off" and, of status, "text=on" or "off", "grub=yes" or "no" (whether the boot
+loader of this disk can start another system), "default=", a "system=NNNN|<name>" for each and the "mark=" that it was
+made with (what the caller knows it by). "error=<reason>" and exit status 1 where it could not be done, and then
+nothing was changed that is seen at a start.
 """
 import os
 import re
@@ -49,6 +69,7 @@ MENU = os.path.join(BOOT, 'grub.cfg')
 THEME = os.path.join(BOOT, 'hades')
 FOLDER = os.path.join(BOOT, 'hades-systems')
 TEXT = os.path.join(BOOT, 'hades-text')
+TRIES = 'tries'  # (in the folder of the menu)
 MOST = 8  # the systems that a person can allow (hades-boot-allowed)
 
 BEGIN = '# hades-systems-begin'
@@ -81,7 +102,94 @@ MORE = 'More options'
 SAY_HADES = 'Starts the system of this disk.'
 SAY_OTHER = 'Restarts the computer into it, for this start only.'
 SAY_MORE = 'The internal disks, Live and the installer.'
-REFUSED = 'This PC did not accept the choice. Nothing was changed. Press Esc to go back.'
+REFUSED = 'This PC did not accept the choice. Nothing was changed.'
+CAME_BACK = 'did not start: this PC came back here twice.'
+NO_CLOCK = 'may not start: the clock of this PC does not keep the time, so it cannot be told.'
+NO_NOTE = 'is not started by itself: LibreELEC Hades could not write it down on its drive.'
+
+# What the menu runs before it starts another system ($1: the number of its entry now, $2: its name). chosen_by,
+# unixtime and bootentry are of the GRUB of this system (grub-9030 to grub-9033), as is the write that reaches the
+# disk before the restart. hades_why: why it is not asked for ("" where it is).
+FUNCTIONS = '''
+function hades_note {
+	save_env -f "${prefix}/hades-systems/tries" hades_until hades_times hades_odd hades_gave
+}
+
+function hades_alone {
+	set hades_why="note"
+	set hades_until="0"
+	set hades_times=""
+	set hades_odd=""
+	set hades_gave=""
+	load_env -f "${prefix}/hades-systems/tries" hades_until hades_times hades_odd
+	if unixtime hades_now; then
+		unixtime hades_least 597
+		if [ "${hades_until}" -le "${hades_now}" ]; then
+			set hades_times="x"
+			set hades_odd=""
+		elif [ "${hades_until}" -gt "${hades_least}" ]; then
+			set hades_times="x"
+			if [ "${hades_odd}" = "xxxxxxxx" ]; then
+				set hades_gave="clock"
+				set hades_odd=""
+			else
+				set hades_odd="${hades_odd}x"
+			fi
+		elif [ "${hades_times}" = "x" ]; then
+			set hades_times="xx"
+		else
+			set hades_gave="back"
+		fi
+		if [ "${hades_gave}" != "back" ]; then
+			unixtime hades_until 600
+		fi
+		if hades_note; then
+			set hades_why="${hades_gave}"
+		fi
+	fi
+}
+
+function hades_chosen {
+	set hades_why=""
+	set hades_until="0"
+	set hades_times=""
+	set hades_odd=""
+	set hades_gave=""
+	hades_note
+}
+
+function hades_other {
+	if [ "${chosen_by}" = "person" ]; then
+		hades_chosen
+	else
+		hades_alone
+	fi
+	set hades_wait="10"
+	if [ -z "${hades_why}" ]; then
+		if bootnext "$1"; then
+			reboot
+		fi
+		terminal_output console
+		echo "%(refused)s"
+		set hades_wait="30"
+	else
+		terminal_output console
+		if [ "${hades_why}" = "back" ]; then
+			echo "$2 %(back)s"
+		elif [ "${hades_why}" = "clock" ]; then
+			echo "$2 %(clock)s"
+		else
+			echo "$2 %(note)s"
+		fi
+	fi
+	echo "%(hades)s starts in ${hades_wait} seconds. Press Esc for the menu."
+	if sleep --interruptible "${hades_wait}"; then
+		set hades_menu="run"
+		export hades_menu
+		configfile "${prefix}/grub.cfg"
+	fi
+}
+''' % {'refused': REFUSED, 'back': CAME_BACK, 'clock': NO_CLOCK, 'note': NO_NOTE, 'hades': HADES}
 # The chosen entry is written dark on a white plate, the others light on the background, as in the boot menu
 # (packages/tools/grub/theme/src/make-boot-theme.py: TITLE, DESC, ON_FOCUS, ON_FOCUS_SOFT)
 INK = {'': ((245, 247, 255), (158, 166, 181)), '-on': ((11, 11, 13), (85, 87, 93))}
@@ -190,29 +298,21 @@ def without_block(data):
 # ---- the file of the menu
 
 def entries(args):
-    """[(identifier, name, what is said of it, the lines that start it)], the first the one of this disk"""
+    """[(identifier, name, what is said of it, the lines that start it, the SHA-256 of its entry)], the first the one of
+    this disk"""
     out = [('hades', HADES, SAY_HADES, [
-        '\tset hades_menu="run"', '\texport hades_menu', '\tconfigfile "${prefix}/grub.cfg"'])]
-    others = [(n, clean(name, n)) for n, name in args['systems']]
+        '\tset hades_menu="run"', '\texport hades_menu', '\tconfigfile "${prefix}/grub.cfg"'], '')]
+    others = [(n, s, clean(name, n)) for n, s, name in args['systems']]
     if args['windows']:
-        others.append((args['windows'], 'Windows'))
+        others.append((*args['windows'], 'Windows'))
     seen = [HADES, MORE]
-    for n, name in others:
+    for i, (n, s, name) in enumerate(others, 1):
         if name in seen:
             name = '%s Boot%s' % (name[:30].rstrip(), n)
         seen.append(name)
-        # (bootnext refuses a number that the firmware has no entry for, and then nothing was written. Without a person
-        # to read it, LibreELEC Hades starts: "sleep" says whether Esc was pressed)
-        out.append(('boot' + n, name, SAY_OTHER, [
-            '\tif bootnext %s; then reboot; fi' % n,
-            '\tterminal_output console',
-            '\techo "%s"' % REFUSED,
-            '\techo "%s starts in 30 seconds."' % HADES,
-            '\tif sleep --interruptible 30; then',
-            '\t\tset hades_menu="run"', '\t\texport hades_menu', '\t\tconfigfile "${prefix}/grub.cfg"',
-            '\tfi']))
+        out.append(('boot' + n, name, SAY_OTHER, ['\thades_other "${hades_boot%d}" "%s"' % (i, name)], s))
     out.append(('more', MORE, SAY_MORE, [
-        '\tset hades_menu="all"', '\texport hades_menu', '\tconfigfile "${prefix}/grub.cfg"']))
+        '\tset hades_menu="all"', '\texport hades_menu', '\tconfigfile "${prefix}/grub.cfg"'], ''))
     return out
 
 
@@ -227,9 +327,23 @@ def menu_file(args, rows):
         '# again when it changes; it can be turned off in Settings > LibreELEC > System.',
         '# hades-systems: default=%s' % args['default'],
     ]
-    lines += ['# hades-system: %s %s' % (i, name) for i, name, _, _ in rows[1:-1]]
+    lines += ['# hades-system: %s %s' % (i, name) for i, name, _, _, _ in rows[1:-1]]
+    if args['mark']:
+        lines += ['# hades-mark: ' + args['mark']]
+    lines += FUNCTIONS.split('\n')
     lines += [
-        'set default="%s"' % default,
+        '# Those that the firmware of this computer has now, as they were',
+        'set default="hades"',
+        'set hades_there=""',
+    ]
+    for n, (i, _, _, _, s) in enumerate(rows[1:-1], 1):
+        lines += [
+            'set hades_boot%d=""' % n,
+            'if bootentry hades_boot%d %s %s; then' % (n, s, i[4:]),
+            '\tset hades_there="yes"',
+            *(['\tset default="%s"' % i] if i == default else []),
+            'fi']
+    lines += [
         '# (LibreELEC Hades restarts into itself without asking: it leaves this file in its storage, for one start)',
         'if search --no-floppy --fs-uuid --set=hades_storage %s; then' % args['storage'],
         '\tif [ -f "(${hades_storage})/.hades-back" ]; then',
@@ -237,6 +351,12 @@ def menu_file(args, rows):
         '\t\tset timeout=0',
         '\tfi',
         'fi',
+        '# (somebody asked for a clean start of LibreELEC Hades, from another computer: docs/settings.md)',
+        'for hades_file in clean-start clean-start.txt clean-start.txt.txt; do',
+        '\tif [ -e "/${hades_file}" ]; then',
+        '\t\tset default="hades"',
+        '\tfi',
+        'done',
         'if [ -n "${theme}" ]; then',
         '\tif [ -f "${prefix}/hades-systems/${gfxterm_mode}/drawn" ]; then',
         '\t\tset icondir="${prefix}/hades-systems/${gfxterm_mode}"',
@@ -245,10 +365,22 @@ def menu_file(args, rows):
         '\t\tset theme="${prefix}/hades/${gfxterm_mode}/systems-text.txt"',
         '\tfi',
         'fi',
+        '# (without another system there is no entry, and GRUB goes on with grub.cfg)',
+        'if [ -n "${hades_there}" ]; then',
     ]
-    for n, (i, name, _, body) in enumerate(rows):
+    for n, (i, name, _, body, s) in enumerate(rows):
+        if s:
+            lines += ['if [ -n "${hades_boot%d}" ]; then' % n]
         lines += ["menuentry '%s' --class hades-system-%d --id %s {" % (name, n, i)] + body + ['}']
+        if s:
+            lines += ['fi']
+    lines += ['fi']
     return ('\n'.join(lines) + '\n').encode('ascii')
+
+
+def tries_file():
+    """the note of what was started by itself, with nothing in it: 1024 bytes, which GRUB writes in place"""
+    return b'# GRUB Environment Block\n'.ljust(1024, b'#')
 
 
 def geometry(path):
@@ -284,7 +416,7 @@ def draw(rows, geo, folder):
         return img.resize((size[0] // ss, size[1] // ss), Image.Resampling.BOX), base // ss
 
     w, h = geo['icon_width'], geo['icon_height']
-    for n, (_, name, say, _) in enumerate(rows):
+    for n, (_, name, say, _, _) in enumerate(rows):
         for tail, inks in INK.items():
             out = Image.new('RGBA', (w, h), (0, 0, 0, 0))
             for text, px, y, weight, tracking, ink in (
@@ -312,7 +444,7 @@ def has_bootnext():
             data = read(os.path.join(BOOT, name))
         except OSError:
             continue
-        if b'no such boot entry' in data:  # (what its command "bootnext" says of a number without an entry)
+        if b'bootentry' in data and b'unixtime' in data:  # (two of its commands that the menu needs)
             return True
     return False
 
@@ -352,6 +484,7 @@ def turn_on(args):
             except Exception as e:  # noqa: BLE001 (whatever it is, GRUB writes the names itself)
                 print('the names are not drawn for %s: %s' % (mode, e), file=sys.stderr)
                 clear(folder)
+        write(os.path.join(new, TRIES), tries_file())
         write(os.path.join(new, 'menu.cfg'), menu_file(args, rows))
         os.sync()  # (all of the pictures at once: one by one takes long on a USB drive)
         # (between the two renames there is no menu.cfg: the start menu that there always was)
@@ -398,6 +531,7 @@ def status():
         if m:
             out = ['default=' + m.group(1)]
             out += ['system=%s|%s' % x for x in re.findall(r'^# hades-system: boot([0-9A-F]{4}) (.*)$', text, re.M)]
+            out += ['mark=' + x for x in re.findall('^# hades-mark: (.*)$', text, re.M)]
             out += ['systems=on']
     except Stop as e:
         out = ['error=' + e.args[0], 'systems=unknown']
@@ -408,19 +542,21 @@ def status():
 
 def arguments(argv):
     """the arguments of "on", or None"""
-    d = {'systems': [], 'windows': '', 'default': '', 'storage': ''}
+    d = {'systems': [], 'windows': (), 'default': '', 'storage': '', 'mark': ''}
     it = iter(argv)
     for a in it:
         v = next(it, None)
         if v is None:
             return None
         if a == '--system':
-            m = re.fullmatch('([0-9A-F]{4})=(.*)', v, re.S)
-            if not m or m.group(1) in [n for n, _ in d['systems']]:
+            m = re.fullmatch('([0-9A-F]{4}):([0-9a-f]{64})=(.*)', v, re.S)
+            if not m or m.group(1) in [s[0] for s in d['systems']]:
                 return None
             d['systems'].append(m.groups())
-        elif a == '--windows' and re.fullmatch('[0-9A-F]{4}', v):
-            d['windows'] = v
+        elif a == '--windows' and re.fullmatch('[0-9A-F]{4}:[0-9a-f]{64}', v):
+            d['windows'] = tuple(v.split(':'))
+        elif a == '--mark' and re.fullmatch('[0-9a-f]{1,64}', v):
+            d['mark'] = v
         elif a == '--default' and re.fullmatch('hades|[0-9A-F]{4}', v):
             d['default'] = v
         elif a == '--storage' and re.fullmatch('[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', v):
@@ -428,7 +564,7 @@ def arguments(argv):
         else:
             return None
     if not d['default'] or not d['storage'] or len(d['systems']) > MOST or not (d['systems'] or d['windows']) or \
-            d['windows'] in [n for n, _ in d['systems']]:
+            d['windows'][:1] in [s[:1] for s in d['systems']]:
         return None
     return d
 
@@ -444,6 +580,11 @@ def main(argv):
         elif argv == ['off']:
             turn_off()
             print('systems=off')
+            return 0
+        elif argv == ['forget']:
+            if os.path.isdir(FOLDER):
+                swap(os.path.join(FOLDER, TRIES), tries_file())
+            print('tries=0')
             return 0
         elif argv == ['status']:
             print('\n'.join(status()))
