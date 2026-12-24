@@ -1,0 +1,1024 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:20:35 +0000
+Subject: [PATCH] [Hades][Web] Offer the picture by hand to the page
+
+The page can now change what the windows "The film, to your taste" and
+"Your display, by hand" of the TV do, and what they cannot do: draw the
+curve. It is asked for its names, limits and values, the saved curves
+and who uses each one, and the lines of the film that plays; it draws a
+curve in the film, saves it, names it and deletes it, and sets the fine
+adjustment, the greys and the measured colours of the display.
+
+A curve that would leave the film in the dark, or a file or a colour
+that the picture could not take, is refused before it is set. Every step
+can be undone: also a deleted curve, with the profiles that had it. When
+a drawn curve is saved in a profile it is kept with the others first,
+since a profile says which one by its number.
+
+A file of the calibration that is deleted is no longer left as the table
+of greys of a display.
+---
+ .../resources/strings.po                      |   6 +
+ .../resource.language.es_ar/strings.po        |   4 +
+ .../resource.language.es_es/strings.po        |   4 +
+ .../resource.language.es_mx/strings.po        |   4 +
+ xbmc/network/hadesweb/CMakeLists.txt          |   1 +
+ xbmc/network/hadesweb/HadesWeb.cpp            |   2 +
+ xbmc/network/hadesweb/Orders.h                |  11 +-
+ xbmc/network/hadesweb/Parts.cpp               |  29 +-
+ xbmc/network/hadesweb/Parts.h                 |  17 +
+ xbmc/network/hadesweb/WebCalibration.cpp      |  30 +
+ xbmc/network/hadesweb/WebHand.cpp             | 663 ++++++++++++++++++
+ xbmc/network/hadesweb/WebPicture.cpp          |  16 +-
+ 12 files changed, 776 insertions(+), 11 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/WebHand.cpp
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 886ebfea5c73ba012f2801987d5e04d09d47bc28..b675c22dd7aa0f49d404c3e10da24e316a7d6feb 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -34653,6 +34653,12 @@ msgctxt "#66931"
+ msgid "A curve that is not saved yet"
+ msgstr ""
+ 
++#. Hades, the picture by hand: the name of a curve that is saved without one; {} is a number
++#: xbmc/network/hadesweb/WebHand.cpp
++msgctxt "#66932"
++msgid "Curve {}"
++msgstr ""
++
+ #. Hades: label of setting "videoplayer.hadesgpuclock"
+ #: system/settings/settings.xml
+ msgctxt "#66950"
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index 1764b262bd0859d799cb52be541f78a06d070847..f61f590a66fed028d40d898b22f6be8bb2b6c4d3 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -7975,6 +7975,10 @@ msgctxt "#66931"
+ msgid "A curve that is not saved yet"
+ msgstr "Una curva sin guardar"
+ 
++msgctxt "#66932"
++msgid "Curve {}"
++msgstr "Curva {}"
++
+ msgctxt "#66950"
+ msgid "Raise the clock of the graphics card when a video falls behind"
+ msgstr "Subir el reloj de la tarjeta gráfica cuando un video se retrasa"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index f1eaad205f8cbdea3bc8c40a94d6ecb596829a95..915a6b3415ac52c9caa566115843941841cd05c8 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -2747,6 +2747,10 @@ msgctxt "#66931"
+ msgid "A curve that is not saved yet"
+ msgstr "Una curva sin guardar"
+ 
++msgctxt "#66932"
++msgid "Curve {}"
++msgstr "Curva {}"
++
+ msgctxt "#66950"
+ msgid "Raise the clock of the graphics card when a video falls behind"
+ msgstr "Subir el reloj de la tarjeta gráfica cuando un vídeo se retrasa"
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index c06453b24b50de761440d952c5b987c1af52e0ac..19cd83af0ab9e3a8a024ef6c57cbd421c56bb1cc 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -3591,6 +3591,10 @@ msgctxt "#66931"
+ msgid "A curve that is not saved yet"
+ msgstr "Una curva sin guardar"
+ 
++msgctxt "#66932"
++msgid "Curve {}"
++msgstr "Curva {}"
++
+ msgctxt "#66950"
+ msgid "Raise the clock of the graphics card when a video falls behind"
+ msgstr "Subir el reloj de la tarjeta gráfica cuando un video se retrasa"
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index c22416b15f622d4baec7906319c9117f44aeab03..1d6ef04b54e93fc976fdf02a2486a76b5fcf2bcd 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -6,6 +6,7 @@ set(SOURCES Channel.cpp
+             Service.cpp
+             WebCalibration.cpp
+             WebFilm.cpp
++            WebHand.cpp
+             WebKey.cpp
+             WebLibrary.cpp
+             WebMoments.cpp
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 80786604faba6f73045be1e300695475925a48f5..8d55adf8eacb1a93b1b123a00515dbc05e0077c7 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -709,6 +709,8 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return PARTS::Calibration(order, answer);
+   if (order.op == Op::TRY_MANY)
+     return PARTS::Picture(order, answer);
++  if (in(Op::HAND, Op::HAND_LINES))
++    return PARTS::Hand(order, answer);
+   if (in(Op::MOMENTS, Op::MOMENT_OUT))
+     return PARTS::Moments(order, answer);
+   const char* key = KeyOf(order.op);
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 68bd0e927c03707c84526f1a6627a34a41a11799..9f7a8e6eb42a27a5a0e7ab87ea63747de6ad3956 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -184,6 +184,11 @@ enum class Op : uint8_t
+   RESTART_KODI = 192, //!< Kodi alone, also when it does not answer
+   START_CLEAN = 193, //!< 1 the PC again, with Kodi as it comes and what there is kept aside; 0 back to it
+ 
++  // the picture by hand (windowing/gbm/PictureByHand.h); the values of the film are tried as any other (Op::TRY)
++  HAND = 210, //!< what the display is corrected with, and the curves that there are
++  HAND_PUT = 211, //!< "sdr.black", "hdr.temperature"... and its value; "colours"; "greys.sdr" and a file: of the display
++  HAND_CURVE = 212, //!< "draw" a curve in the film, "drag" it on; "keep.0", "keep.3", "name.3", "out.3"
++  HAND_LINES = 213, //!< the tone curve of the picture of now: "peak of another film;profile;profile"
+   TRY_MANY = 214, //!< "id=value;id=value...": several values at once, that are undone together
+ };
+ 
+@@ -352,6 +357,10 @@ inline constexpr std::array RULES{
+     Rule{Op::RESTART_KODI, Level::REMOTE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::START_CLEAN, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 1},
+ 
++    Rule{Op::HAND, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::HAND_PUT, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::HAND_CURVE, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::HAND_LINES, Level::PICTURE, Arg::WORDS, Needs::NOTHING},
+     Rule{Op::TRY_MANY, Level::PICTURE, Arg::WORDS, Needs::NOTHING},
+ };
+ 
+@@ -487,7 +496,7 @@ inline bool OnlyLooks(Op op)
+                              Op::SIGNAL, Op::PAST,   Op::PROFILES_OUT, Op::EQUALIZER,     Op::PC,   Op::LOG,
+                              Op::REPORT, Op::PHONES, Op::REPORT_PART,  Op::MOMENTS,
+                              Op::KEYS,   Op::PROJECTOR, Op::CALIBRATION, Op::CALIBRATION_HALF, Op::SCREEN,
+-                             Op::ROOM};
++                             Op::ROOM,   Op::HAND,   Op::HAND_LINES};
+   return std::ranges::find(LOOKS, op) != LOOKS.end();
+ }
+ 
+diff --git a/xbmc/network/hadesweb/Parts.cpp b/xbmc/network/hadesweb/Parts.cpp
+index 956222843d7e187c40be5e89bdb5c36b59b884f9..583fc6f7036fff50295045eff335ac2fafca98d8 100644
+--- a/xbmc/network/hadesweb/Parts.cpp
++++ b/xbmc/network/hadesweb/Parts.cpp
+@@ -143,15 +143,30 @@ void Step(int way, const CAnswer& answer)
+   const auto changes = way < 0 ? history.Back() : history.Again();
+   if (changes.empty())
+     return answer(Result::NOTHING);
++  // (what is of a part goes back by itself; the settings, all of them together, after)
+   std::vector<std::pair<std::string, std::string>> to;
++  Result parts = Result::DONE;
+   for (const Change& change : changes)
+-    to.emplace_back(change.id, way < 0 ? change.before : change.after);
+-  if (changes.front().tried)
+-    return answer(TryAgain(to.front().first, to.front().second));
+-  if (to.front().first == PROFILES_CHANGED)
+-    return answer(ProfilesAgain(to.front().second));
+-  if (to.front().first == CALIBRATION_CHANGED)
+-    return answer(CalibrationAgain(to.front().second));
++  {
++    const std::string& value = way < 0 ? change.before : change.after;
++    Result one = Result::DONE;
++    if (change.tried)
++      one = TryAgain(change.id, value);
++    else if (change.id == PROFILES_CHANGED)
++      one = ProfilesAgain(value);
++    else if (change.id == CALIBRATION_CHANGED)
++      one = CalibrationAgain(value);
++    else if (change.id == HAND_CHANGED)
++      one = HandAgain(value);
++    else if (change.id == CURVES_CHANGED)
++      one = CurvesAgain(value);
++    else
++      to.emplace_back(change.id, value);
++    if (one != Result::DONE)
++      parts = one;
++  }
++  if (to.empty())
++    return answer(parts);
+   const Result can = CheckSettings(to);
+   answer(can);
+   if (can == Result::DONE)
+diff --git a/xbmc/network/hadesweb/Parts.h b/xbmc/network/hadesweb/Parts.h
+index 3d1c397e68067da6cd4a1f7257efa2ba1bb29c56..d670301b7d0a3a751aea0c2ed134581b2f063013 100644
+--- a/xbmc/network/hadesweb/Parts.h
++++ b/xbmc/network/hadesweb/Parts.h
+@@ -123,6 +123,8 @@ void TellPicture(const Tell& tell);
+ void StopPicture();
+ //! What was tried and undone, or the other way round
+ Result TryAgain(const std::string& id, const std::string& value);
++//! Whether one of the two tries beside each other has that value, also the one that is not on now
++bool OnASide(const std::string& id, int value);
+ //! In History(), the text of all the profiles before and after
+ constexpr const char* PROFILES_CHANGED = "videoscreen.hadesprofilestext";
+ Result ProfilesAgain(const std::string& text);
+@@ -166,6 +168,21 @@ void StopCalibration();
+ //! In History(), which ones were in use before and after
+ constexpr const char* CALIBRATION_CHANGED = "videoscreen.hadeslut3dfiles";
+ Result CalibrationAgain(const std::string& text);
++//! What a setting has for one of its files, and the file that it has; empty: it is none of them
++std::string CalibrationPath(const std::string& name);
++std::string CalibrationName(const std::string& path);
++
++// ---- the picture by hand: what corrects the display, and the curves (WebHand.cpp)
++void Hand(const Order& order, const CAnswer& answer);
++//! It is another number where any of it is another thing: the page asks again
++int HandIs();
++//! In History(), what the display was corrected with before and after, and the text of the curves
++constexpr const char* HAND_CHANGED = "videoscreen.hadeshand";
++constexpr const char* CURVES_CHANGED = "videoscreen.hadescurves";
++Result HandAgain(const std::string& text);
++Result CurvesAgain(const std::string& text);
++//! The curve that is being drawn in the film, if any, is kept with those that are saved: what is saved next names it
++Result KeepTriedCurve();
+ 
+ // ---- several values at once, by hand or at an hour (WebMoments.cpp)
+ void StartMoments();
+diff --git a/xbmc/network/hadesweb/WebCalibration.cpp b/xbmc/network/hadesweb/WebCalibration.cpp
+index cb280bd5f316351b29968ff5c2849573cf557db4..5f1532838e5f538d090d6452b52000da78401b14 100644
+--- a/xbmc/network/hadesweb/WebCalibration.cpp
++++ b/xbmc/network/hadesweb/WebCalibration.cpp
+@@ -115,6 +115,11 @@ constexpr const char* SettingOf(Kind kind)
+   return kind == Kind::SDR ? CSettings::SETTING_VIDEOSCREEN_HADESLUT3DSDR : CSettings::SETTING_VIDEOSCREEN_HADESLUT3DHDR;
+ }
+ 
++constexpr const char* GreysOf(Kind kind)
++{
++  return kind == Kind::SDR ? CSettings::SETTING_VIDEOSCREEN_HADESGREYSDR : CSettings::SETTING_VIDEOSCREEN_HADESGREYHDR;
++}
++
+ //! The file of the folder that the path of a setting is; empty: it is none of them
+ std::string OfFolder(const std::string& path)
+ {
+@@ -525,8 +530,12 @@ void Out(const Order& order, const CAnswer& answer)
+   // (nothing is left pointing at a file that is not there, nor for another display)
+   const auto settings = Kodi();
+   for (const Kind kind : {Kind::SDR, Kind::HDR})
++  {
+     if (OfFolder(settings->GetString(SettingOf(kind))) == order.text)
+       settings->SetString(SettingOf(kind), "");
++    if (OfFolder(settings->GetString(GreysOf(kind))) == order.text)
++      settings->SetString(GreysOf(kind), "");
++  }
+   for (const std::string& folder : {std::string(FOLDER), Folder()})
+     Screen()->ForgetDisplayLut(folder + order.text);
+   Changed(settings);
+@@ -573,6 +582,8 @@ void All(const CAnswer& answer)
+   {
+     for (const std::string& path : output->DisplayLutPaths())
+       used.push_back(OfFolder(path));
++    for (const Kind kind : {Kind::SDR, Kind::HDR})
++      used.push_back(OfFolder(settings->GetString(GreysOf(kind))));
+     if (const auto display = output->DeclaredDisplay())
+       out["display"] = display->GetModel();
+     out["kept"] = !output->DisplayLutKey().empty();
+@@ -638,6 +649,7 @@ void TellCalibration(const Tell& tell)
+   out["hand"] = ByHand();
+   out["half"] = Screen()->LutHalf();
+   out["n"] = g_changes.load();
++  out["h"] = HandIs();
+   tell("lut", Level::PICTURE, out);
+ }
+ 
+@@ -650,6 +662,16 @@ void StopCalibration()
+     output->ShowLutHalf(0ms);
+ }
+ 
++std::string CalibrationPath(const std::string& name)
++{
++  return IsFileName(name) && About(Folder() + name) ? FOLDER + name : "";
++}
++
++std::string CalibrationName(const std::string& path)
++{
++  return OfFolder(path);
++}
++
+ Result CalibrationAgain(const std::string& text)
+ {
+   const auto settings = Kodi();
+@@ -689,6 +711,14 @@ Result CalibrationAgain(const std::string& text)
+ {
+   return Result::NOTHING;
+ }
++std::string CalibrationPath(const std::string& name)
++{
++  return "";
++}
++std::string CalibrationName(const std::string& path)
++{
++  return "";
++}
+ } // namespace HADESWEB::PARTS
+ 
+ #endif
+diff --git a/xbmc/network/hadesweb/WebHand.cpp b/xbmc/network/hadesweb/WebHand.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3559ea46212b514969b86f322618a163498e136a
+--- /dev/null
++++ b/xbmc/network/hadesweb/WebHand.cpp
+@@ -0,0 +1,663 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Parts.h"
++#include "utils/Variant.h"
++
++#if defined(HAVE_GBM) && defined(HAS_GLES) && defined(HAVE_DVBRIDGE)
++#include "ServiceBroker.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIWindowManager.h"
++#include "settings/HadesProfilesKodi.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/StringUtils.h"
++#include "utils/log.h"
++#include "windowing/gbm/PictureByHandKodi.h"
++#include "windowing/gbm/WinSystemGbmGLESContext.h"
++
++extern "C"
++{
++#include "dvbridge_colorimetry.h"
++}
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <functional>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: the picture by hand from a phone (windowing/gbm/PictureByHand.h). What corrects the display is kept for
++ *        it, as from the window of the TV; what changes the film is tried like any other value of the picture
++ *        (Op::TRY), with one thing more: a curve that is being drawn is of the film as soon as it is moved, and is not
++ *        among those that are kept until somebody saves it.
++ */
++namespace HADESWEB::PARTS
++{
++namespace
++{
++using namespace KODI::SETTINGS::PROFILES;
++using namespace KODI::WINDOWING::GBM::BY_HAND;
++namespace BY = KODI::WINDOWING::GBM::BY_HAND;
++using KODI::WINDOWING::GBM::CWinSystemGbmGLESContext;
++using KODI::WINDOWING::GBM::DISPLAY_LUT::Kind;
++
++constexpr const char* CURVE = CSettings::SETTING_VIDEOSCREEN_HADESCURVE;
++constexpr const char* CURVES = CSettings::SETTING_VIDEOSCREEN_HADESCURVES;
++constexpr int LIGHTS = 97; //!< greys of a line that the page draws, evenly spaced in PQ up to 10000 cd/m2
++constexpr size_t MOST_BESIDE = 2; //!< profiles whose lines are drawn beside
++
++//! What there is for each display, in the order in which History() keeps it after which display it is
++constexpr std::array<const char*, 5> OF_DISPLAY{
++    CSettings::SETTING_VIDEOSCREEN_HADESFINESDR, CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR,
++    CSettings::SETTING_VIDEOSCREEN_HADESGREYSDR, CSettings::SETTING_VIDEOSCREEN_HADESGREYHDR,
++    CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS};
++
++CWinSystemGbmGLESContext* Window()
++{
++  return dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++}
++
++std::shared_ptr<CSettings> Kodi()
++{
++  auto settings = BY::Settings();
++  return settings && settings->GetSetting(CURVES) ? settings : nullptr;
++}
++
++const char* SettingOf(bool greys, bool sdr)
++{
++  return OF_DISPLAY[(greys ? 2 : 0) + (sdr ? 0 : 1)];
++}
++
++void Changed()
++{
++  SettingsChanged();
++  // (a picture that is still is drawn again)
++  if (auto* gui = CServiceBroker::GetGUI())
++    gui->GetWindowManager().MarkDirty();
++}
++
++// ---------------------------------------------------------------------------------- the display
++
++std::string State(const std::shared_ptr<CSettings>& settings)
++{
++  const auto* window = Window();
++  std::string state = window ? window->DisplayLutKey() : "";
++  for (const char* id : OF_DISPLAY)
++    state += '\n' + settings->GetString(id);
++  return state;
++}
++
++/*!
++ * \brief "sdr.black", "hdr.temperature" a value of the fine adjustment, none: its centre; "sdr", "hdr" all of it (as its
++ *        text, or none); "greys.sdr", "greys.hdr" one of the files of the calibration, or none; "colours" x and y of
++ *        red, green, blue and white, or none
++ */
++void Put(const std::shared_ptr<CSettings>& settings, const Order& order, const CAnswer& answer)
++{
++  const std::string_view name = order.name;
++  const char* id = nullptr;
++  std::string value;
++  if (name == "colours")
++  {
++    id = CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS;
++    if (!order.text.empty())
++    {
++      const auto colours = ColoursOf(order.text);
++      if (!colours)
++        return answer(Result::NOT_THAT);
++      if (const std::string why = ColoursWhy(*colours); !why.empty())
++      {
++        CVariant no(CVariant::VariantTypeObject);
++        no["ok"] = false;
++        no["why"] = why;
++        return answer(no);
++      }
++      value = ColoursText(*colours);
++    }
++  }
++  else if (name == "greys.sdr" || name == "greys.hdr")
++  {
++    id = SettingOf(true, name == "greys.sdr");
++    if (!order.text.empty() && (value = CalibrationPath(order.text)).empty())
++      return answer(Result::NOT_THAT);
++  }
++  else if (const std::string_view kind = name.substr(0, 3); (kind == "sdr" || kind == "hdr") && (name.size() == 3 || name[3] == '.'))
++  {
++    id = SettingOf(false, kind == "sdr");
++    if (name.size() == 3)
++    {
++      const auto fine = FineOf(order.text);
++      if (!fine)
++        return answer(Result::NOT_THAT);
++      value = FineText(*fine);
++    }
++    else
++    {
++      const auto one = std::ranges::find(FineValues(), name.substr(4), &FineValue::name);
++      const auto number = order.text.empty() ? std::nullopt : BY::NumberOf(order.text);
++      if (one == FineValues().end() || (!order.text.empty() && !number))
++        return answer(Result::NOT_THAT);
++      dvbridge_fine fine = Fine(kind == "sdr" ? Kind::SDR : Kind::HDR);
++      one->of(fine) = number ? std::clamp(static_cast<float>(*number), one->low, one->high) : one->centre;
++      value = FineText(fine);
++    }
++  }
++  else
++    return answer(Result::NOT_THAT);
++  // (another value of them can be undone by itself, also one that is moved next)
++  static std::string last;
++  if (std::exchange(last, order.name) != order.name)
++    History().Apart();
++  const std::string before = State(settings);
++  settings->SetString(id, value);
++  History().Did({0, false, HAND_CHANGED, before, State(settings)}, Clock());
++  Changed();
++  answer(Result::DONE);
++}
++
++// ---------------------------------------------------------------------------------- the curves
++
++//! A light with four figures: what a page draws of it, and what a person reads
++double Light(double v)
++{
++  if (!(v > 0.0))
++    return 0.0;
++  const double by = std::pow(10.0, 3.0 - std::floor(std::log10(v)));
++  return std::round(v * by) / by;
++}
++
++//! ... and a value of the display with as many decimals as its text has
++double Rounded(double v, int decimals)
++{
++  return BY::NumberOf(BY::Number(v, decimals)).value_or(0.0);
++}
++
++CVariant Told(const Curve& curve)
++{
++  CVariant one(CVariant::VariantTypeObject), points(CVariant::VariantTypeArray);
++  one["id"] = curve.id;
++  one["n"] = curve.name;
++  one["fixed"] = curve.fixed;
++  one["peak"] = Light(static_cast<double>(curve.peak));
++  for (const auto& [film, display] : curve.points)
++  {
++    CVariant point(CVariant::VariantTypeArray);
++    for (const float light : {film, display})
++      point.push_back(std::round(static_cast<double>(light) * 1e4) / 1e4);
++    points.push_back(std::move(point));
++  }
++  one["p"] = std::move(points);
++  return one;
++}
++
++//! The one that the film has now, or that the films have where none plays: 0, the automatic one
++int CurveNow(const std::shared_ptr<CSettings>& settings)
++{
++  const auto tried = TRIAL::State().values;
++  if (const auto it = std::ranges::find(tried, CURVE, &Set::setting); it != tried.end())
++    return it->value;
++  return TRIAL::Own(CURVE).value_or(settings->GetInt(CURVE));
++}
++
++bool IsSaved(int id)
++{
++  return std::ranges::any_of(Curves(), [id](const Curve& one) { return one.id == id; });
++}
++
++//! Whether something can still go back to the curve with that number
++bool Named(int id)
++{
++  const auto tried = TRIAL::State().values;
++  const auto it = std::ranges::find(tried, CURVE, &Set::setting);
++  return (it != tried.end() && it->value == id) || OnASide(CURVE, id) || History().Names(CURVE, std::to_string(id));
++}
++
++//! Another curve in the film that plays, which can be undone together with those of the same batch
++Result TryCurve(int id, int batch)
++{
++  const auto settings = Kodi();
++  const int before = CurveNow(settings);
++  const Result done = TryAgain(CURVE, std::to_string(id));
++  if (done == Result::DONE)
++    History().Did({batch, true, CURVE, std::to_string(before), std::to_string(id)}, Clock());
++  return done;
++}
++
++//! Another list of those that are kept. \return false: it cannot be, and nothing changed
++bool Keep(const std::shared_ptr<CSettings>& settings, const std::vector<Curve>& curves, int batch)
++{
++  const std::string before = settings->GetString(CURVES), after = CurvesText(curves);
++  if (!CurvesOf(after) || (settings->SetString(CURVES, after), settings->GetString(CURVES) != after))
++    return false;
++  History().Did({batch, false, CURVES_CHANGED, before, after}, Clock());
++  Changed();
++  return true;
++}
++
++//! A name that none of the others has: the one that was asked for, with a number where it is taken; "Curve 3" with none
++std::string NameFor(std::string wanted, int id, const std::vector<Curve>& curves)
++{
++  const auto taken = [&](const std::string& name)
++  { return std::ranges::any_of(curves, [&](const Curve& one) { return one.id != id && one.name == name; }); };
++  if (wanted.empty())
++    for (int n = 1;; ++n)
++      if (std::string name = StringUtils::Format(Text(66932), n); !taken(name))
++        return name;
++  std::string name = wanted;
++  for (int n = 2; taken(name); ++n)
++  {
++    const std::string end = " " + std::to_string(n);
++    // (never a letter in half)
++    size_t room = std::min(wanted.size(), MAX_CURVE_NAME - end.size());
++    while (room && room < wanted.size() && (static_cast<uint8_t>(wanted[room]) & 0xC0) == 0x80)
++      --room;
++    name = wanted.substr(0, room) + end;
++  }
++  return name;
++}
++
++//! \param which 0: a new one; else, in place of the one with that number. \return its number; 0: it cannot be
++int SaveCurve(const std::shared_ptr<CSettings>& settings, int which, Curve curve, Result& why)
++{
++  auto curves = Curves();
++  const auto old = std::ranges::find(curves, which, &Curve::id);
++  why = Result::NOT_THAT;
++  if (which && old == curves.end())
++    return 0;
++  if (!which && curves.size() >= MAX_CURVES)
++  {
++    why = Result::BUSY;
++    return 0;
++  }
++  curve.id = which;
++  for (int id = 1; !curve.id; ++id)
++    if (std::ranges::find(curves, id, &Curve::id) == curves.end() && !Named(id))
++      curve.id = id;
++  curve.name = NameFor(curve.name, curve.id, curves);
++  if (which)
++    *old = curve;
++  else
++    curves.push_back(curve);
++  if (!CurveValid(curve))
++    return 0;
++  const int id = curve.id, now = CurveNow(settings), batch = History().Batch();
++  // (the film that plays goes from the one that was being drawn to the one that is kept: it draws the same)
++  const bool drawn = TRIAL::State().can && now != id && !IsSaved(now) && Draft(now);
++  if (!Keep(settings, curves, batch))
++  {
++    why = Result::BUSY;
++    return 0;
++  }
++  if (drawn)
++    TryCurve(id, batch);
++  why = Result::DONE;
++  CLog::Log(LOGINFO, "Hades in the browser: the curve \"{}\" was saved from a phone, with {} points", curve.name, curve.points.size());
++  return id;
++}
++
++//! It is not kept any longer, and what had it has the automatic one: all of it goes back together
++Result DeleteCurve(const std::shared_ptr<CSettings>& settings, int id)
++{
++  auto curves = Curves();
++  if (!std::erase_if(curves, [id](const Curve& one) { return one.id == id; }))
++    return Result::NOTHING;
++  const int batch = History().Batch();
++  if (TRIAL::State().can && CurveNow(settings) == id)
++  {
++    const auto tried = TRIAL::State().values;
++    if (std::ranges::find(tried, CURVE, &Set::setting) != tried.end())
++      TryCurve(0, batch);
++  }
++  if (settings->GetInt(CURVE) == id && settings->SetInt(CURVE, 0))
++    History().Did({batch, false, CURVE, std::to_string(id), "0"}, Clock());
++  auto profiles = LIST::All();
++  const std::string before = Serialize(profiles);
++  for (Profile& profile : profiles)
++    for (Set& set : profile.sets)
++      if (set.setting == CURVE && set.value == id)
++        set.value = 0;
++  if (const std::string after = Serialize(profiles); after != before && ProfilesAgain(after) == Result::DONE)
++    History().Did({batch, false, PROFILES_CHANGED, before, after}, Clock());
++  return Keep(settings, curves, batch) ? Result::DONE : Result::NOTHING;
++}
++
++std::optional<int> NumberIn(std::string_view text, int most)
++{
++  const auto number = BY::NumberOf(text);
++  return number && *number >= 0 && *number <= most && *number == std::floor(*number) ? std::optional(static_cast<int>(*number))
++                                                                                    : std::nullopt;
++}
++
++/*!
++ * \brief "draw" the curve of the text (CurveOf()) in the film, and "drag" the same, as one more place of the finger that is
++ *        still down; "keep.0" keeps it as a new one, and "keep.3" in place of that one; "name.3" another name for it;
++ *        "out.3" deletes it
++ */
++void DoCurve(const std::shared_ptr<CSettings>& settings, const Order& order, const CAnswer& answer)
++{
++  if (order.name == "draw" || order.name == "drag")
++  {
++    auto curve = CurveOf(order.text, 1);
++    if (!curve)
++      return answer(Result::NOT_THAT);
++    if (!TRIAL::State().can)
++      return answer(Result::NOTHING);
++    // (a name that the TV can show, as that of a phone; "-": none)
++    if ((curve->name = CleanName(curve->name, MAX_CURVE_NAME)).empty())
++      curve->name = "-";
++    const int id = KeepDraft(std::move(*curve), Named);
++    if (!id)
++      return answer(Result::BUSY);
++    // (each time that the finger goes down can be undone by itself)
++    if (order.name == "draw")
++      History().Apart();
++    const Result done = CurveNow(settings) == id ? Result::DONE : TryCurve(id, 0);
++    if (done != Result::DONE)
++      return answer(done);
++    CVariant out(CVariant::VariantTypeObject);
++    out["id"] = id;
++    return answer(out);
++  }
++  const size_t dot = order.name.find('.');
++  const auto which = dot == std::string::npos ? std::nullopt : NumberIn(std::string_view(order.name).substr(dot + 1), MAX_CURVE_ID);
++  if (!which)
++    return answer(Result::NOT_THAT);
++  const std::string what = order.name.substr(0, dot);
++  if (what == "keep")
++  {
++    // (with no name it takes one: any does to read the rest)
++    std::string text = order.text;
++    const bool named = !text.empty() && text.back() != '|';
++    auto curve = CurveOf(named ? text : text + "-", 1);
++    if (!curve)
++      return answer(Result::NOT_THAT);
++    curve->name = named ? CleanName(curve->name, MAX_CURVE_NAME) : "";
++    Result why = Result::DONE;
++    const int id = SaveCurve(settings, *which, std::move(*curve), why);
++    if (!id)
++      return answer(why);
++    CVariant out(CVariant::VariantTypeObject);
++    out["id"] = id;
++    return answer(out);
++  }
++  if (what == "name")
++  {
++    auto curves = Curves();
++    const auto it = std::ranges::find(curves, *which, &Curve::id);
++    if (it == curves.end())
++      return answer(Result::NOT_THAT);
++    it->name = CleanName(order.text, MAX_CURVE_NAME);
++    if (!CurveValid(*it))
++      return answer(Result::NOT_THAT);
++    it->name = NameFor(it->name, it->id, curves);
++    return answer(Keep(settings, curves, 0) ? Result::DONE : Result::NOTHING);
++  }
++  answer(what == "out" ? DeleteCurve(settings, *which) : Result::NOT_THAT);
++}
++
++/*!
++ * \brief The lines of the picture that plays: "0;" as it is, "4000;" also as in a film of that peak, "0;2;5" also with the
++ *        profiles 2 and 5 of the list
++ */
++void Lines(const Order& order, const CAnswer& answer)
++{
++  const auto parts = Split(order.text, ';');
++  const auto peak = NumberIn(parts.front(), 10000);
++  if (!peak || (*peak && *peak < 100) || parts.size() > 1 + MOST_BESIDE)
++    return answer(Result::NOT_THAT);
++  std::vector<Profile> beside;
++  const auto profiles = LIST::All();
++  for (size_t i = 1; i < parts.size(); ++i)
++  {
++    if (parts[i].empty())
++      continue;
++    const auto one = NumberIn(parts[i], static_cast<int>(MAX_PROFILES));
++    if (!one || static_cast<size_t>(*one) >= profiles.size())
++      return answer(Result::NOT_THAT);
++    beside.push_back(profiles[static_cast<size_t>(*one)]);
++  }
++  static const std::vector<float> film = []
++  {
++    std::vector<float> lights;
++    for (int i = 0; i < LIGHTS; ++i)
++      lights.push_back(static_cast<float>(dvbridge_pq_nits(static_cast<double>(i) / (LIGHTS - 1))));
++    return lights;
++  }();
++  const auto* window = Window();
++  const auto lines = window ? window->HandLines(film, static_cast<float>(*peak), beside) : std::nullopt;
++  if (!lines)
++    return answer(Result::NOTHING);
++  const auto told = [](const std::vector<float>& line)
++  {
++    CVariant all(CVariant::VariantTypeArray);
++    for (const float light : line)
++      all.push_back(Light(static_cast<double>(light)));
++    return all;
++  };
++  CVariant out(CVariant::VariantTypeObject), others(CVariant::VariantTypeArray);
++  out["peak"] = Light(static_cast<double>(lines->of.peak));
++  out["black"] = Light(static_cast<double>(lines->of.black));
++  out["most"] = Light(static_cast<double>(lines->of.brightest));
++  out["sdr"] = lines->of.sdr;
++  if (lines->of.hlg)
++    out["hlg"] = Light(static_cast<double>(lines->of.film_peak));
++  out["scene"] = lines->of.scene;
++  out["own"] = lines->of.own_curve;
++  out["trims"] = lines->of.trims;
++  // (the curve that is in "now": what a page draws while a finger moves goes from that one to the next)
++  if (const dvbridge_shape& shape = lines->shape; shape.curve != DVBRIDGE_SHAPE_NO_CURVE)
++  {
++    Curve curve;
++    curve.fixed = shape.curve == DVBRIDGE_SHAPE_FIXED;
++    curve.peak = shape.made_for;
++    for (int i = 0; i < shape.points; ++i)
++      curve.points.push_back({shape.point[i][0], shape.point[i][1]});
++    out["curve"] = Told(curve);
++  }
++  out["now"] = told(lines->now);
++  out["auto"] = told(lines->automatic);
++  if (!lines->other.empty())
++    out["other"] = told(lines->other);
++  for (const auto& line : lines->profiles)
++    others.push_back(told(line));
++  out["beside"] = std::move(others);
++  answer(out);
++}
++
++void All(const std::shared_ptr<CSettings>& settings, const CAnswer& answer)
++{
++  CVariant out(CVariant::VariantTypeObject), words(CVariant::VariantTypeArray);
++  const auto* window = Window();
++  // (which of the two the film that plays goes out in; with none, the one of the menus)
++  out["kind"] = window && window->OutputTakesSdrAdjustment() ? "sdr" : "hdr";
++  if (window)
++  {
++    if (const auto display = window->DeclaredDisplay())
++      out["display"] = display->GetModel();
++    out["kept"] = !window->DisplayLutKey().empty();
++  }
++  for (size_t i = 0; i < FineValues().size(); ++i)
++  {
++    const FineValue& value = FineValues()[i];
++    CVariant one(CVariant::VariantTypeObject);
++    one["k"] = value.name;
++    one["n"] = Text(static_cast<uint32_t>(FINE_WORDS[i].label));
++    one["h"] = Text(static_cast<uint32_t>(FINE_WORDS[i].help));
++    one["lo"] = Rounded(static_cast<double>(value.low), value.decimals);
++    one["hi"] = Rounded(static_cast<double>(value.high), value.decimals);
++    one["st"] = Rounded(static_cast<double>(value.step), value.decimals);
++    one["c"] = static_cast<double>(value.centre);
++    one["dec"] = value.decimals;
++    words.push_back(std::move(one));
++  }
++  out["words"] = std::move(words);
++  for (const bool sdr : {true, false})
++  {
++    CVariant one(CVariant::VariantTypeObject), values(CVariant::VariantTypeObject);
++    bool bad = false;
++    dvbridge_fine fine = Fine(sdr ? Kind::SDR : Kind::HDR, &bad);
++    for (const FineValue& value : FineValues())
++      values[value.name] = Rounded(static_cast<double>(value.of(fine)), value.decimals);
++    one["v"] = std::move(values);
++    one["bad"] = bad;
++    if (const std::string path = settings->GetString(SettingOf(true, sdr)); !path.empty())
++    {
++      const std::string name = CalibrationName(path);
++      one["greys"] = name.empty() ? path.substr(path.find_last_of('/') + 1) : name;
++      one["else"] = name.empty();
++    }
++    out[sdr ? "sdr" : "hdr"] = std::move(one);
++  }
++  bool bad = false;
++  if (const auto colours = DisplayColours(&bad))
++  {
++    CVariant xy(CVariant::VariantTypeArray);
++    for (const float v : *colours)
++      xy.push_back(Rounded(static_cast<double>(v), 4));
++    out["colours"] = std::move(xy);
++  }
++  if (const std::string why = ColoursWhy(); !why.empty())
++    out["why"] = why;
++  // the curves, and who has each
++  const int now = CurveNow(settings), all = settings->GetInt(CURVE);
++  const auto profiles = LIST::All();
++  CVariant curves(CVariant::VariantTypeArray);
++  const auto saved = Curves(&bad);
++  for (const Curve& curve : saved)
++  {
++    CVariant one = Told(curve), by(CVariant::VariantTypeArray);
++    for (const Profile& profile : profiles)
++      if (std::ranges::any_of(profile.sets, [&curve](const Set& set) { return set.setting == CURVE && set.value == curve.id; }))
++        by.push_back(profile.name);
++    one["by"] = std::move(by);
++    one["all"] = all == curve.id;
++    curves.push_back(std::move(one));
++  }
++  out["curves"] = std::move(curves);
++  out["bad"] = bad;
++  out["now"] = now;
++  if (now && std::ranges::find(saved, now, &Curve::id) == saved.end())
++    if (const auto draft = Draft(now))
++      out["draft"] = Told(*draft);
++  out["most"] = static_cast<int>(MAX_CURVES);
++  out["points"] = DVBRIDGE_SHAPE_POINTS;
++  answer(out);
++}
++} // namespace
++
++void Hand(const Order& order, const CAnswer& answer)
++{
++  const auto settings = Kodi();
++  if (!settings || !Window())
++    return answer(Result::NOTHING);
++  switch (order.op)
++  {
++    case Op::HAND:
++      return All(settings, answer);
++    case Op::HAND_PUT:
++      return Put(settings, order, answer);
++    case Op::HAND_CURVE:
++      return DoCurve(settings, order, answer);
++    case Op::HAND_LINES:
++      return Lines(order, answer);
++    default:
++      return answer(Result::NOT_THAT);
++  }
++}
++
++int HandIs()
++{
++  const auto settings = Kodi();
++  if (!settings)
++    return 0;
++  std::string all = State(settings) + '\n' + settings->GetString(CURVES) + '\n' + std::to_string(CurveNow(settings)) + '\n' +
++                    std::to_string(settings->GetInt(CURVE));
++  if (const auto* window = Window())
++    all += window->OutputTakesSdrAdjustment() ? "s" : "h";
++  return static_cast<int>(std::hash<std::string>{}(all) & 0x3FFFFFFF);
++}
++
++Result HandAgain(const std::string& text)
++{
++  const auto settings = Kodi();
++  const auto* window = Window();
++  const std::vector<std::string> was = StringUtils::Split(text, '\n');
++  // (they are of the display that Kodi showed on then)
++  if (!settings || !window || was.size() != OF_DISPLAY.size() + 1 || was[0] != window->DisplayLutKey())
++    return Result::NOTHING;
++  for (size_t i = 0; i < OF_DISPLAY.size(); ++i)
++    settings->SetString(OF_DISPLAY[i], was[i + 1]);
++  Changed();
++  return Result::DONE;
++}
++
++Result CurvesAgain(const std::string& text)
++{
++  const auto settings = Kodi();
++  if (!settings || !CurvesOf(text))
++    return Result::NOTHING;
++  settings->SetString(CURVES, text);
++  Changed();
++  return Result::DONE;
++}
++
++Result KeepTriedCurve()
++{
++  const auto settings = Kodi();
++  if (!settings || !TRIAL::State().can)
++    return Result::DONE;
++  const int now = CurveNow(settings);
++  if (!now || IsSaved(now))
++    return Result::DONE;
++  auto draft = Draft(now);
++  if (!draft)
++    return Result::DONE;
++  // (one that was drawn from another one has its name, and one that nobody named has none)
++  Result why = Result::DONE;
++  draft->name = draft->name == "-" ? "" : draft->name;
++  return SaveCurve(settings, 0, std::move(*draft), why) ? Result::DONE : why;
++}
++
++} // namespace HADESWEB::PARTS
++
++#else
++
++namespace HADESWEB::PARTS
++{
++// (a Kodi that has no window system of its own, or was built without the bridge, maps no picture)
++void Hand(const Order& order, const CAnswer& answer)
++{
++  answer(Result::NOTHING);
++}
++int HandIs()
++{
++  return 0;
++}
++Result HandAgain(const std::string& text)
++{
++  return Result::NOTHING;
++}
++Result CurvesAgain(const std::string& text)
++{
++  return Result::NOTHING;
++}
++Result KeepTriedCurve()
++{
++  return Result::DONE;
++}
++} // namespace HADESWEB::PARTS
++
++#endif
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 54b4a0fb3d3d453b2f7e629d8d637d0556d2b0c5..f160dbb966c62271ef72fa9c124609bbfea0dfac 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -290,7 +290,12 @@ void Save(const Order& order, const CAnswer& answer)
+            : kept == TRIAL::Kept::FULL ? Result::BUSY
+                                        : Result::NOTHING);
+   };
+-  if (order.name == "profile" || order.name == "new")
++  if (order.name != "profile" && order.name != "new" && order.name != "all")
++    return answer(Result::NOT_THAT);
++  // (a curve that is being drawn is kept first: what is saved names one that is there)
++  if (const Result kept = KeepTriedCurve(); kept != Result::DONE)
++    return answer(kept);
++  if (order.name != "all")
+   {
+     const std::string before = Whole(LIST::All());
+     said(order.name == "new" ? TRIAL::KeepAsNew(order.text) : TRIAL::KeepInProfile());
+@@ -298,8 +303,6 @@ void Save(const Order& order, const CAnswer& answer)
+       History().Did({0, false, PROFILES_CHANGED, before, after}, Clock());
+     return;
+   }
+-  if (order.name != "all")
+-    return answer(Result::NOT_THAT);
+   // for every film: the settings themselves
+   std::vector<std::pair<std::string, std::string>> values;
+   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+@@ -973,6 +976,13 @@ Result TryAgain(const std::string& id, const std::string& value)
+   return number ? TryOne(id, *number, false) : Result::NOT_THAT;
+ }
+ 
++bool OnASide(const std::string& id, int value)
++{
++  return std::ranges::any_of(g_sides,
++                             [&](const std::vector<Set>& side)
++                             { return std::ranges::any_of(side, [&](const Set& set) { return set.setting == id && set.value == value; }); });
++}
++
+ Result ProfilesAgain(const std::string& text)
+ {
+   const auto profiles = Parse(text);
