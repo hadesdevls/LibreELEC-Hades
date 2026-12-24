@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:22:27 +0000
+Subject: [PATCH] [Hades][Settings] Picture profiles: keep the row after each
+ change
+
+The editor went back to its first row after every change, so a second
+setting of a long profile took up to twenty presses of the remote. Each
+list opens on the row just used now, without the mark of a choice on it,
+and never on "Remove this profile" by itself: at the top, where "Move
+up" is gone and "Remove" takes its place, it opens on the first row.
+---
+ xbmc/dialogs/GUIDialogSelect.cpp    |  8 ++++++--
+ xbmc/dialogs/GUIDialogSelect.h      |  3 +++
+ xbmc/settings/HadesProfilesKodi.cpp | 31 ++++++++++++++++++++---------
+ 3 files changed, 31 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogSelect.cpp b/xbmc/dialogs/GUIDialogSelect.cpp
+index ffbb327908f0f4822b2d587c8ae383b21cb70df1..bfddcf0cf4788d264a10becbe008d77fc4bf9b14 100644
+--- a/xbmc/dialogs/GUIDialogSelect.cpp
++++ b/xbmc/dialogs/GUIDialogSelect.cpp
+@@ -18,6 +18,7 @@
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <utility>
+ 
+@@ -230,6 +231,7 @@ void CGUIDialogSelect::Reset()
+   m_selectedItem = nullptr;
+   m_vecList->Clear();
+   m_selectedItems.clear();
++  m_focusedRow = 0;
+   m_countdown.clear();
+ }
+ 
+@@ -450,8 +452,10 @@ void CGUIDialogSelect::OnInitWindow()
+       SET_CONTROL_FOCUS(CONTROL_CANCEL_BUTTON, 0);
+   }
+ 
+-  // if nothing is selected, select first item
+-  m_viewControl.SetSelectedItem(std::max(GetSelectedItem(), 0));
++  // if nothing is selected, select first item (Hades: or the row asked for)
++  const int selected = GetSelectedItem();
++  m_viewControl.SetSelectedItem(selected >= 0 ? selected
++                                              : std::clamp(m_focusedRow, 0, std::max(m_vecList->Size() - 1, 0)));
+ }
+ 
+ void CGUIDialogSelect::OnDeinitWindow(int nextWindowID)
+diff --git a/xbmc/dialogs/GUIDialogSelect.h b/xbmc/dialogs/GUIDialogSelect.h
+index 503181d073207d619c4684aeaabd08ef4da43700..92f16c1b01024c000d9d8b7362e81b190c6d232f 100644
+--- a/xbmc/dialogs/GUIDialogSelect.h
++++ b/xbmc/dialogs/GUIDialogSelect.h
+@@ -59,6 +59,8 @@ public:
+   void SetSelected(const std::string &strSelectedLabel);
+   void SetSelected(const std::vector<int>& selectedIndexes);
+   void SetSelected(const std::vector<std::string> &selectedLabels);
++  /*! \brief Hades: the row that the list opens on where none is selected, with no mark of a choice on it */
++  void SetFocusedRow(int row) { m_focusedRow = row; }
+   void SetUseDetails(bool useDetails);
+   void SetMultiSelection(bool multiSelection);
+   void SetButtonFocus(bool buttonFocus);
+@@ -91,4 +93,5 @@ private:
+   std::string m_countdown;
+ 
+   std::vector<int> m_selectedItems;
++  int m_focusedRow{0};
+ };
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index 5e4f55d82fc376bfb4416e72d90bca67e37eacdf..a2933b7377c8b5cb2a76603e34685392fd308d08 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -712,8 +712,12 @@ struct Editor
+   }
+ };
+ 
+-//! A choice in Kodi's list dialog; -1 where none was made (the dialog closed otherwise too)
+-int Choose(const std::string& heading, const std::vector<std::string>& items, int selected = -1)
++//! A choice in Kodi's list dialog; -1 where none was made (the dialog closed otherwise too). It opens on the value
++//! there is now (selected), or on a row without marking it (focused)
++int Choose(const std::string& heading,
++           const std::vector<std::string>& items,
++           int selected = -1,
++           int focused = 0)
+ {
+   auto* gui = CServiceBroker::GetGUI();
+   auto* dialog =
+@@ -726,6 +730,7 @@ int Choose(const std::string& heading, const std::vector<std::string>& items, in
+     dialog->Add(item);
+   if (selected >= 0)
+     dialog->SetSelected(selected);
++  dialog->SetFocusedRow(focused);
+   const auto directory = EditingDirectory();
+   if (!directory)
+     return -1;
+@@ -1020,9 +1025,11 @@ bool AddSetting(const CSettings& settings, Profile& p)
+   return true;
+ }
+ 
+-void EditProfile(const Editor& editor, std::vector<Profile>& profiles, size_t index)
++//! \return where the profile is now, for the list to open on it
++size_t EditProfile(const Editor& editor, std::vector<Profile>& profiles, size_t index)
+ {
+   CSettings& settings = *editor.settings;
++  int row = 0; // the one just used: the next change is most often beside it
+   while (editor.Current() && index < profiles.size())
+   {
+     Profile& p = profiles[index];
+@@ -1046,9 +1053,10 @@ void EditProfile(const Editor& editor, std::vector<Profile>& profiles, size_t in
+       items.push_back(Text(60582));
+     const int removeAt = static_cast<int>(items.size());
+     items.push_back(Text(60583));
+-    const int chosen = Choose(p.name, items);
++    const int chosen = Choose(p.name, items, -1, row);
+     if (chosen < 0)
+-      return;
++      return index;
++    row = chosen;
+     Profile next = p;
+     bool changed = false;
+     if (chosen == 0)
+@@ -1114,7 +1122,9 @@ void EditProfile(const Editor& editor, std::vector<Profile>& profiles, size_t in
+       if (Save(editor, moved))
+       {
+         profiles = std::move(moved);
+-        --index;
++        // (at the top there is nothing more to move: "Remove" is in that place then)
++        if (--index == 0)
++          row = 0;
+       }
+       continue;
+     }
+@@ -1128,7 +1138,7 @@ void EditProfile(const Editor& editor, std::vector<Profile>& profiles, size_t in
+       fewer.erase(fewer.begin() + static_cast<std::ptrdiff_t>(index));
+       if (Save(editor, fewer))
+         profiles = std::move(fewer);
+-      return;
++      return index;
+     }
+     if (changed)
+     {
+@@ -1138,6 +1148,7 @@ void EditProfile(const Editor& editor, std::vector<Profile>& profiles, size_t in
+         profiles = std::move(saved);
+     }
+   }
++  return index;
+ }
+ 
+ //! A new profile: its videos, peak, display and first setting, then its name
+@@ -1454,6 +1465,7 @@ void Edit()
+   std::vector<Profile> profiles = Saved(*editor.settings, &why);
+   if (!why.empty())
+     Tell(Text(60660));
++  size_t row = 0;
+   while (editor.Current())
+   {
+     std::vector<std::string> items;
+@@ -1470,12 +1482,13 @@ void Edit()
+     const size_t copyAt = items.size();
+     if (!peaks.empty())
+       items.push_back(FileText(60805));
+-    const int chosen = Choose(Text(60570), items);
++    const int chosen = Choose(Text(60570), items, -1, static_cast<int>(row));
+     if (chosen < 0 || static_cast<size_t>(chosen) >= items.size() || !editor.Current())
+       return;
+     const size_t at = static_cast<size_t>(chosen);
++    row = at;
+     if (at < profiles.size())
+-      EditProfile(editor, profiles, at);
++      row = EditProfile(editor, profiles, at);
+     else if (at == profiles.size())
+       AddProfile(editor, profiles);
+     else if (at == profiles.size() + 1)
