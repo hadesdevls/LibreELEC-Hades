@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 29 Oct 2026 23:58:44 +0000
+Subject: [PATCH] [video] Refresh a Blu-ray movie with the settings of its
+ disc's folder
+
+A movie or music video on a Blu-ray is stored under a playlist path
+below its disc (bluray://.../BDMV/PLAYLIST/00800.mpls). The scan
+settings found from that path count the disc as a folder of its own,
+so a Blu-ray ISO directly in the root of a source using folder names
+was refreshed as though it were in a folder of its own, and looked up
+by the source folder's name. Take the settings from the disc's own
+path, as the scan does. A stack's settings are those of its first
+part, so a stack of discs takes them from its first disc's path.
+Episodes are left as they are.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e935004b3b175f535e2be9d9dd8513153dd78b18)
+---
+ xbmc/video/jobs/VideoLibraryRefreshingJob.cpp | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+index 121b97d3c07531155b9f8eee2dbcf1805ff61531..064280defc569f90880d965e7b23f4e340b539d9 100644
+--- a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
++++ b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+@@ -21,6 +21,7 @@
+ #include "dialogs/GUIDialogYesNo.h"
+ #include "filesystem/DiscDirectoryHelper.h"
+ #include "filesystem/PluginDirectory.h"
++#include "filesystem/StackDirectory.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIKeyboardFactory.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -133,10 +134,21 @@ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
+             "CVideoLibraryRefreshingJob: refreshing '{}' (ignore nfo: {}, refresh all: {})",
+             CURL::GetRedacted(m_item->GetPath()), m_ignoreNfo, m_refreshAll);
+ 
+-  // determine the scraper for the item's path
++  // determine the scraper for the item's path. The Blu-ray playlist path of a movie or music video
++  // is below its disc, so the settings are taken from the disc's own path, as the scan does. A
++  // stack's settings are those of its first part, as GetScraperForPath() finds them.
++  std::string settingsPath{m_item->GetPath()};
++  if (m_item->GetVideoContentType() == VideoDbContentType::MOVIES ||
++      m_item->GetVideoContentType() == VideoDbContentType::MUSICVIDEOS)
++  {
++    if (URIUtils::IsStack(settingsPath))
++      settingsPath = XFILE::CStackDirectory::GetFirstStackedFile(settingsPath);
++    if (URIUtils::IsBlurayPath(settingsPath))
++      settingsPath = URIUtils::GetDiscFile(settingsPath);
++  }
+   VIDEO::SScanSettings scanSettings;
+   CVideoDatabase::ScraperCache scrapers;
+-  ScraperPtr scraper = db.GetScraperForPath(m_item->GetPath(), scanSettings, &scrapers);
++  ScraperPtr scraper = db.GetScraperForPath(settingsPath, scanSettings, &scrapers);
+   if (!scraper && m_item->GetVideoContentType() == VideoDbContentType::MOVIE_SETS)
+   {
+     // Deal with refreshing movie set
