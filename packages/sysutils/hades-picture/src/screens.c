@@ -225,8 +225,7 @@ int scene_read(struct studio *s, const char *text, const char *display, struct s
 			out->stretch = n > 2 && !strcmp(f[2], "stretch");
 		} else if (!strcmp(f[0], "title")) {
 			field_text(s, out, f + 1, n - 1, out->title, sizeof(out->title));
-		} else if ((!strcmp(f[0], "line") || !strcmp(f[0], "subtitle")) && out->lines < S_LINES) {
-			out->sub[out->lines] = f[0][0] == 's';
+		} else if (!strcmp(f[0], "line") && out->lines < S_LINES) {
 			field_text(s, out, f + 1, n - 1, out->line[out->lines], S_TEXT);
 			out->lines += out->line[out->lines][0] != 0;
 		} else if (!strcmp(f[0], "spin")) {
@@ -250,8 +249,7 @@ int scene_read(struct studio *s, const char *text, const char *display, struct s
 			card->on = n > 2 && !strcmp(f[2], "on");
 		} else if (!strcmp(f[0], "cardtitle") && card) {
 			field_text(s, out, f + 1, n - 1, card->title, sizeof(card->title));
-		} else if ((!strcmp(f[0], "cardline") || !strcmp(f[0], "cardsubtitle")) && card && card->lines < S_LINES) {
-			card->sub[card->lines] = f[0][4] == 's';
+		} else if (!strcmp(f[0], "cardline") && card && card->lines < S_LINES) {
 			field_text(s, out, f + 1, n - 1, card->line[card->lines], S_TEXT);
 			card->lines += card->line[card->lines][0] != 0;
 		} else if (!strcmp(f[0], "code") && card) {
@@ -347,8 +345,8 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 	th[0] = words(d, k->title, 34, MEDIUM, 1.22f, 0, 0, tw, 3, AT_START, 0, false);
 	h = th[0];
 	for (i = 0; i < k->lines; i++) {
-		th[i + 1] = words(d, k->line[i], k->sub[i] ? 28 : 26, k->sub[i] ? MEDIUM : REGULAR, 1.30f, 0, 0, tw, 8, AT_START, 0, false);
-		h += th[i + 1] + (k->sub[i] ? 12 : i || k->title[0] ? 4 : 0);
+		th[i + 1] = words(d, k->line[i], 26, REGULAR, 1.30f, 0, 0, tw, 8, AT_START, 0, false);
+		h += th[i + 1] + (i || k->title[0] ? 4 : 0);
 	}
 	if (k->nkeys)
 		h += 18 + ceilf((float)k->nkeys / per) * (KEY + 12) - 12;
@@ -367,8 +365,8 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 	words(d, k->title, 34, MEDIUM, 1.22f, tx, y, tw, 3, AT_START, strong, true);
 	y += th[0];
 	for (i = 0; i < k->lines; i++) {
-		y += k->sub[i] ? 12 : i || k->title[0] ? 4 : 0;
-		words(d, k->line[i], k->sub[i] ? 28 : 26, k->sub[i] ? MEDIUM : REGULAR, 1.30f, tx, y, tw, 8, AT_START, k->sub[i] ? strong : soft, true);
+		y += i || k->title[0] ? 4 : 0;
+		words(d, k->line[i], 26, REGULAR, 1.30f, tx, y, tw, 8, AT_START, soft, true);
 		y += th[i + 1];
 	}
 	/* (the keys are pressed from left to right in every language) */
@@ -398,9 +396,8 @@ static float column(struct desk *d, float x, float y, float w, enum align align,
 
 	y += words(d, sc->title, 58, MEDIUM, 1.16f, x, y, w, 3, align, C_TEXT, draw);
 	for (i = 0; i < sc->lines; i++) {
-		y += sc->sub[i] ? 22 : i ? 10 : 12;
-		y += sc->sub[i] ? words(d, sc->line[i], 40, MEDIUM, 1.22f, x, y, w, 3, align, C_TEXT, draw) :
-				  words(d, sc->line[i], 31, REGULAR, 1.32f, x, y, w, 9, align, C_SOFT, draw);
+		y += i ? 10 : 12;
+		y += words(d, sc->line[i], 31, REGULAR, 1.32f, x, y, w, 9, align, C_SOFT, draw);
 	}
 	if (sc->cards && (sc->lines || sc->title[0]))
 		y += 28;
@@ -453,17 +450,10 @@ static void steps(struct desk *d, float y)
 #define RING_WIDE 1400
 #define EDGE 60.0f
 
-/* how wide the card over the picture of the start is: wider with two languages in it, so that it stays low */
+/* how wide the card over the picture of the start is */
 static float card_wide(const struct desk *d)
 {
-	const struct scene *sc = d->sc;
-	bool two = false;
-	int i, k;
-
-	for (i = 0; i < sc->cards; i++)
-		for (k = 0; k < sc->card[i].lines; k++)
-			two = two || (sc->card[i].sub[k] && sc->card[i].lines > 1);
-	return fminf(d->W - 160, two ? 1400 : 1180);
+	return fminf(d->W - 160, 1180);
 }
 
 static float ring_size(const struct desk *d)

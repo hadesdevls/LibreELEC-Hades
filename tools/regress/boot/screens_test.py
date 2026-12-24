@@ -196,7 +196,6 @@ DISK = '=Western Digital WD_BLACK SN850X HS 2000GB, 2000.4 GB'
 SERIAL = 'S7DNNJ0WB12345678901'
 KEYS = 'keys\tL U R R D D L U L R D U'
 HELP = ['card\t-\tplain', 'code', 'cardtitle\t34744', 'cardline\t34745']
-EN, ES = ['lang\ten_gb'], ['lang\tes_es']
 VERSION = 'cardline\t=LibreELEC (Hades 3.0): devel-20261222180313-3ea7eec'
 NEW = 'the script autostart.sh, the add-on Some Long Name, the service example-with-a-name.service, 4 more'
 SCREENS = {
@@ -227,17 +226,6 @@ SCREENS = {
     'there': ['layout\tplain', 'title\t34753', 'line\t34754\tLG TV SSCR2'],
     'there-no-name': ['layout\tplain', 'title\t34753', 'line\t34755'],
     'one': ['layout\tcard', 'card\ttv\tplain', 'cardtitle\t34755', 'cardline\t34756'],
-    # (nobody chose a language yet: English and Spanish, whatever the language of the rest)
-    'here-two': ['layout\tcard', 'card\ttv\ton'] + EN + ['cardtitle\t34752'] + ES + ['cardsubtitle\t34752'],
-    'there-two': ['layout\tplain'] + EN + ['title\t34753', 'line\t34754\tLG TV SSCR2'] + ES +
-                 ['subtitle\t34753', 'line\t34754\tLG TV SSCR2'],
-    'one-two': ['layout\tcard', 'card\ttv\tplain'] + EN + ['cardtitle\t34755', 'cardline\t34756'] + ES +
-               ['cardsubtitle\t34755', 'cardline\t34756'],
-    'failed-two': ['layout\tside'] + EN + ['title\t34757', 'line\t34758'] + ES + ['subtitle\t34757', 'line\t34758',
-                   'card\tagain\tplain'] + EN + ['cardtitle\t34759', 'cardline\t34760'] + ES +
-                  ['cardsubtitle\t34759', 'cardline\t34760', 'card\treport\tplain'] + EN + ['cardtitle\t34761',
-                   'cardline\t34762'] + ES + ['cardsubtitle\t34761', 'cardline\t34762', 'card\t-\tplain', 'code'] + EN +
-                  ['cardtitle\t34744', 'cardline\t34745'] + ES + ['cardsubtitle\t34744', 'cardline\t34745', VERSION],
     'failed': ['layout\tside', 'title\t34757', 'line\t34758', 'card\tagain\tplain', 'cardtitle\t34759', 'cardline\t34760',
                'card\treport\tplain', 'cardtitle\t34761', 'cardline\t34762'] + HELP +
               [VERSION],

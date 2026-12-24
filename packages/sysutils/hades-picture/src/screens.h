@@ -15,14 +15,13 @@
  *   lang <es_es>                  of the texts, and which way they run
  *   splash <prefix> <fit|stretch> the picture of the layout card (picture.h, picture_choose())
  *   title <text>    line <text>   (as many lines as needed: each its own paragraph)
- *   subtitle <text>               a line that begins something of its own: the title again, in another language
  *   spin                          how much is left is not known: the light goes round, and no number
  *   percent <0..100>
  *   file <bytes> <path>           how much of a file of that size is there
  *   count <seconds>               from when the scene is first drawn: the number, and the ring that empties
  *   step <done|now|next> <text>   the steps of the whole, side by side
  *   card <icon> <plain|on>        a card, which the lines cardtitle and cardline after it fill; "on" is the white one
- *   cardtitle <text>    cardline <text>    cardsubtitle <text>
+ *   cardtitle <text>    cardline <text>
  *   code                          the card shows the code of the help (help.qr) in the place of its icon
  *   keys <U|D|L|R|ok ...>         the card shows these keys; typed <n> [<m>]: how many keys were pressed already, and
  *                                 how many of them, from the first, are these (all of them, when it is not said)
@@ -69,7 +68,6 @@ struct scene_card {
 	bool on, code;
 	char title[S_TEXT];
 	char line[S_LINES][S_TEXT];
-	bool sub[S_LINES]; /* a subtitle */
 	int lines;
 	char keys[S_KEYS]; /* U D L R, k for ok */
 	int nkeys, typed, right; /* the keys pressed, and how many of them, from the first, are the ones shown */
@@ -82,7 +80,6 @@ struct scene {
 	bool stretch;
 	char title[S_TEXT];
 	char line[S_LINES][S_TEXT];
-	bool sub[S_LINES];
 	int lines;
 	enum how how;
 	double percent, count, bytes;
