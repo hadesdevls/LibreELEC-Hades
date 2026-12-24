@@ -177,7 +177,7 @@ def place(label):
 
 def home():
     for _ in range(3):
-        if not until(lambda: true('Window.IsActive(home)'), 1):
+        if not until(lambda: true('Window.IsActive(home) + !System.HasModalDialog'), 1):
             do('Dialog.Close(all,true)')
             do('ActivateWindow(home)', 1)
     do('Skin.HadesHome(clear)', 0.6)
@@ -199,8 +199,10 @@ def reaches(state, seconds):
 def setup():
     for addon in (CATALOG, OTHER, 'skin.hades'):
         rpc('Addons.SetAddonEnabled', addonid=addon, enabled=True)
-    check('the skin', rpc('Settings.GetSettingValue', setting='lookandfeel.skin').get('value') ==
-          'skin.hades')
+    with open(f'{LOGS}/kodi.log', encoding='utf-8', errors='replace') as file:
+        skins = re.findall(r'load skin from: \S*/(skin\.\w+)/', file.read())
+    check('the skin', skins[-1:] == ['skin.hades'] and rpc(
+        'Settings.GetSettingValue', setting='lookandfeel.skin').get('value') == 'skin.hades', skins)
     check('the add-ons', all(true(f'System.AddonIsEnabled({addon})') for addon in (CATALOG, OTHER)))
 
 
@@ -363,8 +365,8 @@ def started():
     time.sleep(1)
     home()
     check('and it comes back', show('Films') and reaches('ready', 15))
+    places = info(HOME % 'Count')  # (Home empties it on the way out)
     do(f'ActivateWindow(Videos,plugin://{CATALOG}/,return)', 2)
-    places = info(HOME % 'Count')
     check('off Home from its menu', focus('Films') and menu('Remove from Home'))
     home()
     check('gone from Home', int(info(HOME % 'Count')) == int(places) - 1)
@@ -376,7 +378,9 @@ def hostile():
     home()
     check('addresses are only addresses', show('Hostile') and reaches('ready', 10))
     key('Right')
-    key('Select', 1.5)
+    key('Select')
+    check('it is a title that does not play', until(lambda: true('Window.IsActive(okdialog)'), 10))
+    key('Select', 1)
     check('nothing of the add-on is run by the skin', not info('Skin.String(hostile)'))
     home()
 

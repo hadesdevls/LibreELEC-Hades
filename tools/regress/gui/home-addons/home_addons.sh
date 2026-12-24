@@ -43,6 +43,12 @@ K=/usr/share/kodi; P=/storage/pay
 [ -f $P/kodi.bin ] && mount -o bind $P/kodi.bin /usr/lib/kodi/kodi.bin
 [ -f $K/addons/skin.hades/xml/HadesSearch.xml ] || [ -f $P/share/addons/skin.hades/xml/HadesSearch.xml ] ||
   cp $P/page/*.xml $P/share/addons/skin.hades/xml/
+# (an image from before the skin does not count it among the add-ons of the system, so Kodi would leave it off)
+M=system/addon-manifest.xml
+if [ -f $P/share/addons/skin.hades/addon.xml ] && ! grep -q '>skin\.hades<' $K/$M && [ ! -f $P/share/$M ]; then
+  mkdir -p $P/share/system
+  sed 's|</addons>|  <addon optional="true">skin.hades</addon>\n</addons>|' $K/$M > $P/share/$M
+fi
 mount -t overlay overlay -o lowerdir=$P/share:$K $K
 mkdir -p /storage/.kodi/userdata
 [ -f /storage/.kodi/userdata/guisettings.xml ] ||
