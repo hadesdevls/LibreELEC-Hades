@@ -1,0 +1,417 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:08:45 +0000
+Subject: [PATCH] [guiinfo] Look for what a video lacks on a thread of the jobs
+
+When a video starts, CVideoGUIInfo::InitCurrentItem() looks for its art
+and its streams beside its file: a name per type of art, one after
+another, on the application's thread. With a network folder whose server
+does not answer, each name waits some 10 s for its address, several times
+over, and the interface stood still for minutes, also after the player
+had already given up. With a server that does answer, the interface
+waited for every reply while the video started.
+
+What the databases and the name of the file say is still taken at once.
+The rest is looked for on a thread of the jobs, once the player has
+opened the file: beside a file that does not open there is nothing to
+look for, and the player no longer waits for its turn between those
+names. It is looked for once for a video that is set more than once, and
+given to the item on the application's thread, where nothing else
+changed it meanwhile. Another video, the end of the playback or the
+closing of Kodi stop the look at its next name.
+---
+ xbmc/GUIInfoManager.cpp                | 14 ++++
+ xbmc/GUIInfoManager.h                  |  6 ++
+ xbmc/cores/VideoPlayer/DVDFileInfo.cpp |  5 ++
+ xbmc/cores/VideoPlayer/DVDFileInfo.h   |  3 +
+ xbmc/guilib/guiinfo/CMakeLists.txt     |  1 +
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp   | 90 +++++++++++++++++++++++++-
+ xbmc/guilib/guiinfo/VideoGUIInfo.h     | 10 ++-
+ xbmc/guilib/guiinfo/VideoLook.h        | 72 +++++++++++++++++++++
+ xbmc/video/VideoThumbLoader.cpp        |  7 ++
+ xbmc/video/VideoThumbLoader.h          |  8 +--
+ 10 files changed, 210 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/guilib/guiinfo/VideoLook.h
+
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index 263dff3b66b5a56f882add0300ec183bc9b0ff90..e4db3b326b4129c3910055a0c8bd3b3c4799a20d 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -12820,6 +12820,20 @@ void CGUIInfoManager::SetCurrentItem(const CFileItem& item)
+   ApplySetCurrentItem(item);
+ }
+ 
++void CGUIInfoManager::CompleteCurrentItem(std::function<bool(CFileItem&)> complete)
++{
++  QueueChange(
++      [this, complete = std::move(complete)]
++      {
++        std::shared_ptr<const CFileItem> currentFile;
++        auto updated = std::make_shared<CFileItem>(*m_currentFile.Get(currentFile));
++        if (!complete(*updated))
++          return;
++        m_currentFile.Set(std::move(updated));
++        CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Info, "OnChanged");
++      });
++}
++
+ void CGUIInfoManager::SetCurrentAlbumThumb(const std::string& thumbFileName)
+ {
+   // looked for on the thread that asks, as before
+diff --git a/xbmc/GUIInfoManager.h b/xbmc/GUIInfoManager.h
+index e8c96d8b4270904503cfeb3d1e0661d11d63f1b0..a70e9f05c5969bcb1d66ff27baf0c5e1ba31becf 100644
+--- a/xbmc/GUIInfoManager.h
++++ b/xbmc/GUIInfoManager.h
+@@ -140,6 +140,12 @@ public:
+   void ResetCurrentItem();
+   void UpdateCurrentItem(const CFileItem& item, bool replaceLabels = true);
+ 
++  /*! \brief Hades: Adds to the playing item what was looked for on another thread
++   \param complete changes it, on the application's thread. It returns false where the playing item
++   is not the one that it was looked for: that one then stays as it is
++   */
++  void CompleteCurrentItem(std::function<bool(CFileItem&)> complete);
++
+   // Current song stuff
+   void SetCurrentAlbumThumb(const std::string& thumbFileName);
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+index e9390fe28f0996c7ea7fd1ea4897124edc2489c4..5092e15ee43c1cd8b12d25e8bbc14ce2ce8f2c0e 100644
+--- a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+@@ -90,6 +90,11 @@ void CDVDFileInfo::StopReadings()
+   g_readingsStopped = true;
+ }
+ 
++bool CDVDFileInfo::AreReadingsStopped()
++{
++  return ReadingsStopped(nullptr);
++}
++
+ bool CDVDFileInfo::GetFileDuration(const std::string& path,
+                                    int& duration,
+                                    const std::atomic<bool>* stop)
+diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.h b/xbmc/cores/VideoPlayer/DVDFileInfo.h
+index 3354678cc4d1f7e3387effa590e8247bc4b3d0ec..9a4e361bdf283662fadc544cfcdd558bdcb6bd1f 100644
+--- a/xbmc/cores/VideoPlayer/DVDFileInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDFileInfo.h
+@@ -97,6 +97,9 @@ public:
+    */
+   static void StopReadings();
+ 
++  //! @brief Hades: Whether StopReadings() was called: Kodi is closing. Called from any thread.
++  static bool AreReadingsStopped();
++
+ private:
+   static bool DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>& pInputStream,
+                                      CDVDDemux* pDemux,
+diff --git a/xbmc/guilib/guiinfo/CMakeLists.txt b/xbmc/guilib/guiinfo/CMakeLists.txt
+index fa60c62cf4e6ddbcf10a7272e90ae7ca46f8de31..9c97afe1df862048f68c47401b06cf997283c2f8 100644
+--- a/xbmc/guilib/guiinfo/CMakeLists.txt
++++ b/xbmc/guilib/guiinfo/CMakeLists.txt
+@@ -41,6 +41,7 @@ set(HEADERS CoreELECLabels.h
+             SkinGUIInfo.h
+             SystemGUIInfo.h
+             VideoGUIInfo.h
++            VideoLook.h
+             VisualisationGUIInfo.h
+             WeatherGUIInfo.h)
+ 
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index 32da4bd046e1b300f922676aa1cc1cedb1104e63..f7a893ac83f3fa7ad5a3e3f5fe855950d1712d85 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -9,6 +9,7 @@
+ #include "guilib/guiinfo/VideoGUIInfo.h"
+ 
+ #include "FileItem.h"
++#include "GUIInfoManager.h"
+ #include "PlayListPlayer.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+@@ -31,6 +32,8 @@
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "guilib/guiinfo/GUIInfoUtils.h"
+ #include "guilib/guiinfo/GUIInfoWindowsLock.h"
++#include "guilib/guiinfo/VideoLook.h"
++#include "jobs/IJobManager.h"
+ #include "network/NetworkFileItemClassify.h"
+ #include "playlists/PlayList.h"
+ #include "resources/LocalizeStrings.h"
+@@ -52,16 +55,61 @@
+ 
+ #include <math.h>
+ #include <memory>
++#include <utility>
+ 
+ using namespace KODI::GUILIB;
+ using namespace KODI::GUILIB::GUIINFO;
+ using namespace KODI;
+ 
++/*!
++ * Hades: what a video that plays lacks (its art, its streams) is looked for beside its file, on a
++ * thread of the jobs, once the player has opened the file. It was looked for on the application's
++ * thread, one name after another, while the player opened it: with a server that does not answer,
++ * the interface stood still for minutes, and the player waited for its turn between those names.
++ */
++class CVideoGUIInfo::CLook : public CVideoThumbLoader
++{
++public:
++  explicit CLook(const CFileItem& item) : m_before(item), m_found(item) {}
++
++  bool IsOf(const CFileItem& item) const { return item.GetPath() == m_before.GetPath(); }
++  void Stop() { m_stopReads = true; }
++
++  //! On a thread of the jobs. \return false where it was stopped
++  bool Find() { return LoadItemLookup(&m_found) && !m_stopReads; }
++
++  //! On the application's thread, once Find() has ended. \return false where the video is another
++  bool Give(CFileItem& item)
++  {
++    if (m_stopReads || !IsOf(item))
++      return false;
++    m_ended = true;
++    TakeWhatWasFound(item, m_before, m_found);
++    return true;
++  }
++  bool HasEnded() const { return m_ended; }
++
++  //! \return true the first time
++  bool Begin() { return !std::exchange(m_begun, true); }
++
++private:
++  const CFileItem m_before;
++  CFileItem m_found;
++  bool m_begun{false};
++  bool m_ended{false};
++};
++
+ CVideoGUIInfo::CVideoGUIInfo()
+   : m_appPlayer(CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>())
+ {
+ }
+ 
++CVideoGUIInfo::~CVideoGUIInfo()
++{
++  if (m_look)
++    m_look->Stop();
++}
++
+ int CVideoGUIInfo::GetPercentPlayed(const CVideoInfoTag* tag) const
+ {
+   CBookmark bookmark = tag->GetResumePoint();
+@@ -74,6 +122,12 @@ int CVideoGUIInfo::GetPercentPlayed(const CVideoInfoTag* tag) const
+ 
+ bool CVideoGUIInfo::InitCurrentItem(CFileItem* item)
+ {
++  if (m_look && (!item || !m_look->IsOf(*item)))
++  {
++    m_look->Stop();
++    m_look.reset();
++  }
++
+   if (item && VIDEO::IsVideo(*item))
+   {
+     // special case where .strm is used to start an audio stream
+@@ -86,7 +140,17 @@ bool CVideoGUIInfo::InitCurrentItem(CFileItem* item)
+     if (!item->HasArt("thumb"))
+     {
+       CVideoThumbLoader loader;
+-      loader.LoadItem(item);
++      loader.LoadItemCached(item);
++      loader.DetectAndAddMissingItemData(*item);
++
++      // the item is set again as its playback starts: it is looked for once
++      if (m_look && m_look->HasEnded())
++        m_look->Give(*item);
++      else if (!m_look)
++      {
++        m_look = std::make_shared<CLook>(*item);
++        LookOnceOpen();
++      }
+     }
+ 
+     // find a thumb for this stream
+@@ -108,6 +172,30 @@ bool CVideoGUIInfo::InitCurrentItem(CFileItem* item)
+   return false;
+ }
+ 
++void CVideoGUIInfo::UpdateAVInfo(const AudioStreamInfo& audioInfo,
++                                 const VideoStreamInfo& videoInfo,
++                                 const SubtitleStreamInfo& subtitleInfo)
++{
++  CGUIInfoProvider::UpdateAVInfo(audioInfo, videoInfo, subtitleInfo);
++  LookOnceOpen();
++}
++
++void CVideoGUIInfo::LookOnceOpen()
++{
++  // (the player has its streams before it says that they changed)
++  if (!m_look || !(m_appPlayer->HasVideo() || m_appPlayer->HasAudio()) || !m_look->Begin())
++    return;
++  CServiceBroker::GetJobManager()->Submit(
++      [look = m_look]
++      {
++        CGUIComponent* gui = look->Find() ? CServiceBroker::GetGUI() : nullptr;
++        if (gui)
++          gui->GetInfoManager().CompleteCurrentItem([look](CFileItem& current)
++                                                    { return look->Give(current); });
++      },
++      CJob::PRIORITY_NORMAL);
++}
++
+ bool CVideoGUIInfo::GetLabel(std::string& value,
+                              const CFileItem* item,
+                              int contextWindow,
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.h b/xbmc/guilib/guiinfo/VideoGUIInfo.h
+index fd03bc5a637a53ef0f39a2970f5afff3d3fe2135..a97430a9868035491be6512563910b17d0d47283 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.h
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.h
+@@ -24,10 +24,13 @@ class CVideoGUIInfo : public CGUIInfoProvider
+ {
+ public:
+   CVideoGUIInfo();
+-  ~CVideoGUIInfo() override = default;
++  ~CVideoGUIInfo() override;
+ 
+   // KODI::GUILIB::GUIINFO::IGUIInfoProvider implementation
+   bool InitCurrentItem(CFileItem* item) override;
++  void UpdateAVInfo(const AudioStreamInfo& audioInfo,
++                    const VideoStreamInfo& videoInfo,
++                    const SubtitleStreamInfo& subtitleInfo) override;
+   bool GetLabel(std::string& value,
+                 const CFileItem* item,
+                 int contextWindow,
+@@ -52,6 +55,11 @@ private:
+   bool GetPlaylistInfo(std::string& value, const CGUIInfo& info) const;
+ 
+   const std::shared_ptr<CApplicationPlayer> m_appPlayer;
++
++  void LookOnceOpen();
++
++  class CLook;
++  std::shared_ptr<CLook> m_look; //!< of the video that plays; only the application's thread uses it
+ };
+ 
+ } // namespace KODI::GUILIB::GUIINFO
+diff --git a/xbmc/guilib/guiinfo/VideoLook.h b/xbmc/guilib/guiinfo/VideoLook.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a815c3370ee7dfeb057f362e478b247918fa1355
+--- /dev/null
++++ b/xbmc/guilib/guiinfo/VideoLook.h
+@@ -0,0 +1,72 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "FileItem.h"
++#include "utils/Artwork.h"
++#include "utils/StreamDetails.h"
++#include "video/VideoInfoTag.h"
++
++namespace KODI::GUILIB::GUIINFO
++{
++
++/*!
++ * \brief Hades: Adds to the video that plays what was looked for beside its file meanwhile.
++ *
++ * What something else changed in that time stays as it is.
++ *
++ * \param item the video that plays, as it is now
++ * \param before the same video, as it was when the look began
++ * \param found the same video, with what the look found
++ */
++inline void TakeWhatWasFound(CFileItem& item, const CFileItem& before, const CFileItem& found)
++{
++  // (a picture that was known and is not there any more goes)
++  KODI::ART::Artwork art = item.GetArt();
++  const auto of = [](const KODI::ART::Artwork& from, const std::string& type)
++  {
++    const auto it = from.find(type);
++    return it == from.end() ? std::string() : it->second;
++  };
++  for (const KODI::ART::Artwork* types : {&found.GetArt(), &before.GetArt()})
++  {
++    for (const auto& [type, url] : *types)
++    {
++      const std::string now = of(found.GetArt(), type);
++      if (of(art, type) != of(before.GetArt(), type) || of(art, type) == now)
++        continue;
++      if (now.empty())
++        art.erase(type);
++      else
++        art[type] = now;
++    }
++  }
++  if (art != item.GetArt())
++    item.SetArt(art);
++
++  if (found.HasVideoInfoTag() && found.GetVideoInfoTag()->HasStreamDetails())
++  {
++    const CVideoInfoTag none;
++    const CVideoInfoTag& had = before.HasVideoInfoTag() ? *before.GetVideoInfoTag() : none;
++    const CVideoInfoTag& has = *found.GetVideoInfoTag();
++    CVideoInfoTag& tag = *item.GetVideoInfoTag();
++    if (tag.m_streamDetails == had.m_streamDetails)
++      tag.m_streamDetails = has.m_streamDetails;
++    if (tag.GetStaticDuration() == had.GetStaticDuration())
++      tag.SetDuration(has.GetStaticDuration());
++  }
++
++  for (const auto& [name, value] : found.GetProperties())
++  {
++    if (item.GetProperty(name) == before.GetProperty(name))
++      item.SetProperty(name, value);
++  }
++}
++
++} // namespace KODI::GUILIB::GUIINFO
+diff --git a/xbmc/video/VideoThumbLoader.cpp b/xbmc/video/VideoThumbLoader.cpp
+index ce12c717b7e22cf8f19d8ad927957093bffe085e..9d3fb18b893d2bf7e8ac4b63aa10fcd9ef20e6af 100644
+--- a/xbmc/video/VideoThumbLoader.cpp
++++ b/xbmc/video/VideoThumbLoader.cpp
+@@ -279,6 +279,13 @@ bool CVideoThumbLoader::LoadItemLookup(CFileItem* pItem)
+       artTypes.emplace_back("thumb"); // always look for "thumb" art for files
+     for (const auto& type : artTypes)
+     {
++      // Hades: with a server that does not answer, each of these waits; nothing of it is stored
++      if (m_stopReads || CDVDFileInfo::AreReadingsStopped())
++      {
++        m_videoDatabase->Close();
++        return false;
++      }
++
+       // for items not in the library, a plain file equal to the art cached in the texture database
+       // for the item's path is looked up again, so that local art which was replaced or removed
+       // since it was cached is noticed. Any other art the item already has is kept
+diff --git a/xbmc/video/VideoThumbLoader.h b/xbmc/video/VideoThumbLoader.h
+index 145876291d382a1293c1f04f2780ed44cb0641c0..aee11d722f1e5b982f5fa99f95ce33f356153739 100644
+--- a/xbmc/video/VideoThumbLoader.h
++++ b/xbmc/video/VideoThumbLoader.h
+@@ -73,16 +73,16 @@ public:
+    */
+  bool FillLibraryArt(CFileItem &item) override;
+ 
+-protected:
+-  CVideoDatabase *m_videoDatabase;
+-  ArtCache m_artCache;
+-
+   /*! \brief Tries to detect missing data/info from a file and adds those
+    \param item The CFileItem to process
+    \return void
+    */
+   void DetectAndAddMissingItemData(CFileItem &item);
+ 
++protected:
++  CVideoDatabase *m_videoDatabase;
++  ArtCache m_artCache;
++
+   const KODI::ART::Artwork& GetArtFromCache(const std::string& mediaType, const int id);
+ 
+ private:
