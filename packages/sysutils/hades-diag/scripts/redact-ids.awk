@@ -1391,8 +1391,8 @@ function account(s,   out, o, m, v, n) {
 }
 
 # ---- Hades: the mount of a share of the network, in the table of mounts and in what the kernel says of it: the
-# computer, the share and what is below it, and the user and the domain of the mount ("//NAS/Films /storage/movies cifs
-# rw,username=juan,domain=HOME,...", "nas:/volume1/films /storage/movies nfs4 rw,...", "CIFS: Attempting to mount
+# computer, the share and what is below it, and the user and the domain of the mount ("//NAS/Films /storage/videos cifs
+# rw,username=juan,domain=HOME,...", "nas:/volume1/films /storage/videos nfs4 rw,...", "CIFS: Attempting to mount
 # //NAS/Films", "CIFS: VFS: \\NAS\Films ..."). An address in the place of the name has its marker already
 function netmount(s,   out, m, i, h, p, c) {
 	out = ""
