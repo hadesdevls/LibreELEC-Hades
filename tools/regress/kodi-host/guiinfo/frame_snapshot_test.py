@@ -85,6 +85,10 @@ with tempfile.TemporaryDirectory() as w:
         cmd = ["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O3", file, "-o", binary]
         subprocess.run(cmd, check=True)
         run = subprocess.run([binary], stdout=subprocess.PIPE, timeout=10)
+        # The reference deliberately returns 1 for its non-atomic clock.
+        expected = 1 if label == "reference" else 0
+        if run.returncode != expected:
+            sys.exit(f"FAIL {label} frame clock returned {run.returncode}, expected {expected}")
         assert len(run.stdout) == 524288 * 4
         samples.append(run.stdout)
         # Compare just the two memory accesses. With a double argument,
@@ -102,6 +106,4 @@ with tempfile.TemporaryDirectory() as w:
     if platform.machine() == "x86_64":
         assert machine[0] and machine[0] == machine[1]
     print("samples", hashlib.sha256(samples[1]).hexdigest(), "code bytes", len(machine[1]))
-    if run.returncode != 0:
-        sys.exit("FAIL frame time is not atomic")
     print("PASS 524288 timestamps including wraparound and skipped refreshes")

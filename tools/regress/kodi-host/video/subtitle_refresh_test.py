@@ -23,7 +23,9 @@ test = r"""
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -56,8 +58,24 @@ struct CDVDMsg
   virtual ~CDVDMsg() = default;
   bool IsType(Message t) const { return t == type; }
 };
-struct DemuxPacket { int iSize; };
-struct CDVDMsgDemuxerPacket : CDVDMsg { DemuxPacket* GetPacket() { return nullptr; } };
+// This test only puts control messages on the queue. A packet read
+// or a wait on an audio drain here would be a regression.
+constexpr unsigned int SYNCSOURCE_ANY = 0x08;
+struct CDVDMsgGeneralSynchronize
+{
+  bool Wait(std::chrono::milliseconds, unsigned int) { std::abort(); }
+};
+struct DemuxPacket
+{
+  int iSize, iStreamId, iGroupId;
+  int64_t demuxerId;
+  bool m_inputDropped;
+};
+struct CDVDMsgDemuxerPacket : CDVDMsg
+{
+  DemuxPacket* GetPacket() { std::abort(); }
+  bool GetPacketDrop() { std::abort(); }
+};
 @SEEK@
 @HEADER@
 @QUEUE@

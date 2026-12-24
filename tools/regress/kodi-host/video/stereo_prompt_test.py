@@ -37,7 +37,9 @@ class CDataCacheCore
 public:
   std::recursive_mutex m_videoPlayerSection;
 """
-code += section(header, "  struct SPlayerVideoInfo", "  CCriticalSection m_audioPlayerSection")
+# Stop at the video state itself. Unrelated owner and audio fields can follow it.
+end = "  } m_playerVideoInfo;"
+code += section(header, "  struct SPlayerVideoInfo", end) + end + "\n"
 code += section(header, "  void SetVideoStereoMode(", "  void SetVideoSecondView(")
 code += "  void Reset()\n  {\n"
 code += section(section(cache, "void CDataCacheCore::Reset()", "void CDataCacheCore::ResetAudioCache()"),
