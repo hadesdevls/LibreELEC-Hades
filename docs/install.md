@@ -14,7 +14,7 @@ Any other program that writes disk images works too, without the check of the si
 
 ## With Windows
 
-Run `LibreELEC-Hades-Installer.exe`. It lists your drives with their model, size and serial number, asks you to type a word before it touches anything, writes the image, and checks what it wrote. It can also update LibreELEC Hades on a drive without touching your settings, download a release (*Download...*, the newest or an earlier one that has not been withdrawn, kept only when it matches the signed list), restart the PC once into LibreELEC Hades, and remove LibreELEC Hades. It speaks 15 languages.
+Run `LibreELEC-Hades-Installer.exe`. It lists your drives with their model, size and serial number, asks you to type a word before it touches anything, writes the image, and checks what it wrote. It can also update LibreELEC Hades on a drive without touching your settings, [move it to another disk](#move-to-another-disk) with everything it has (since 3.0), download a release (*Download...*, the newest or an earlier one that has not been withdrawn, kept only when it matches the signed list), restart the PC once into LibreELEC Hades, and remove LibreELEC Hades. It speaks 15 languages.
 
 ## With Linux
 
@@ -31,6 +31,8 @@ It also does, as the installer for Windows does:
 - `update` and an update file (`.tar`): LibreELEC Hades on a drive is updated at its next start, keeping its settings and add-ons;
 - `remove` (since 3.0): takes LibreELEC Hades off a drive. Where the disk has something else, only its two partitions go;
 - `--leave-ready` with `write` (since 3.0): asks you here for what the first start would ask on the TV ([below](#leave-it-ready));
+- `--films` and a number of GB with `write` (since 3.0): that much of a USB drive is for LibreELEC Hades, and the rest is [a space for films](#a-space-for-films);
+- `move` (since 3.0): LibreELEC Hades goes [to another disk](#move-to-another-disk) with everything it has;
 - `this-pc`, `check`, `copy-settings` and `diagnostics` (since 3.0): what you will have with the graphics card and the display of this PC; whether a drive with LibreELEC Hades is whole, and its speed; [a copy of its settings](#copy-the-settings); and a copy of the diagnostics that it saved. None of them writes anything to a drive;
 - `write` to a whole disk inside the PC that your Linux does not use (not the disk it starts from, nor one with anything mounted, a swap, LVM, RAID or an encrypted volume on it): it shows the model, serial number, size and partitions of the disk, and to confirm you type ERASE, a space and the last 4 characters of its serial number;
 - `forget`: this PC forgets a drive that it starts with Secure Boot without asking (the drive keeps everything on it);
@@ -63,6 +65,17 @@ A drive made so starts with Secure Boot turned off. For Secure Boot, use the ins
 - **Shared folders without a password of yours:** LibreELEC Hades makes one and shows it, as the wizard does.
 - **If the power goes** in the first start, at worst the answers are lost and the wizard asks on the TV, as always.
 - It is for a new installation. An update keeps what your LibreELEC Hades has, and an image from before 3.0 has no place for the answers: the installer says so and installs it as it is.
+
+## A space for films
+
+*Since 3.0, optional, not tried on hardware yet.* In *More options > Space for films* of both installers, or with `--films` in a terminal, part of the USB drive or the memory card is for LibreELEC Hades and the rest is one more drive, named *Films*, that you fill from your computer. Without it the whole drive is for LibreELEC Hades, and what the installers write is what they have always written.
+
+- **Where you see it:** Windows, macOS and Linux open it as any other drive (it is exFAT, so a film of more than 4 GB fits). In LibreELEC Hades it is among the drives when you add a folder with your videos, and it can be written there too.
+- **The sizes:** it takes a drive of 16 GB or more. The installers offer a quarter of the drive for LibreELEC Hades, from 16 to 64 GB, and you choose. The library, the thumbnails and the add-ons are in the part of LibreELEC Hades.
+- **It is chosen once,** when you install from scratch. Updating does not touch it, and does not offer it. To share the drive out in another way, copy your films somewhere else and install from scratch.
+- **Only on a USB drive or a memory card.** On a disk inside the PC, LibreELEC Hades leaves the rest of the disk to the system that shares it.
+- **To take LibreELEC Hades off** such a drive, use the installer: its two partitions go, and the space for films stays with what it holds.
+- **If the power goes** while the installer writes, the drive has no partitions yet: start again. After that, treat it as any USB drive: eject it in your computer, and turn LibreELEC Hades off from its menu.
 
 ## The first start
 
@@ -162,6 +175,24 @@ Good to know before you choose it:
 - **The installers never write settings into a drive.** Only LibreELEC Hades restores them.
 - **If it is stopped,** or the power goes, nothing changes on the drive. A copy that did not end is deleted; after a power cut its file can stay, and LibreELEC Hades does not take it: the line that vouches for it is written last.
 - **In Linux** the password needs the `openssl` program, which most distributions have. The installer for Windows needs nothing.
+
+## Move to another disk
+
+*Since 3.0, not tried on hardware yet.* *Tools > Move to another disk* of both installers, or `move` in a terminal, takes LibreELEC Hades with everything it has to another disk: from a USB stick to an SSD, to a larger drive, or to a disk inside the PC that no other system uses, and back.
+
+1. Turn LibreELEC Hades off from its menu, so that everything is saved, and connect both drives.
+2. Choose the disk that it goes to. It is erased, after the same questions as for an installation. The installer says how much it needs, and why it leaves a disk alone.
+3. Start the PC from the other disk. Keep the old drive until you have seen that all is well.
+
+- **What goes:** the system of that version, your settings, the add-ons and their accounts, the library, the Wi-Fi, the choices of the boot menu and of *Seal*, the diagnostics, and the space for films with what it holds.
+- **What is made new:** the identifiers of the disk, its partitions and its file systems, so that both drives can be connected without the PC taking one for the other, and the lines of the boot menu that name them. A disk inside the PC gets the boot menu of such a disk, and a USB drive that of a USB drive.
+- **With Secure Boot** there is nothing to enroll again on the same computer: the key goes with the storage. The secret with which that computer knows the drive stays behind, and the new one gets its own.
+- **On a larger disk** LibreELEC Hades makes its storage larger by itself, while it runs, the first time that it starts there. An older version does so once it is updated to 3.0. With a space for films, that space gets what the new disk has more.
+- **The old drive is only read,** and stays as it is, so your accounts and the Secure Boot key are on both. **Before you give it to somebody, erase it whole:** *Remove LibreELEC Hades*, and then a full format, in Windows with *Quick Format* unticked, in Linux with the option of your disks program that overwrites what was there. Removing LibreELEC Hades takes its partitions away, and like a quick format it does not write over what they had, which a recovery program could still read. If both are connected, their two spaces for films are shown as *Films* and *Films-2*.
+- **It is one LibreELEC Hades that moved,** not a second one: both drives have the same name on the network and the same keys. For a second PC, install from scratch and [take your settings there](#copy-the-settings).
+- **If it is stopped, or the power goes,** the other disk has no partition table, so it does not start by halves. Start the move again. The old drive has not been written to.
+- **What stays behind:** other partitions that you made on that drive.
+- **From a LibreELEC Hades that shares its disk** with Windows or another Linux, the new drive starts on PCs with UEFI, not on those that start by BIOS.
 
 ## Updating without the update channel
 
