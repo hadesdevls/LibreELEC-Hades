@@ -35,6 +35,11 @@ CD = 'tools/dvbridge/dvbridge_gl_pack.c'
 CF = 'system/shaders/GLES/2.0/gles_yuv2rgb_chroma.frag'
 CB = 'system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag'
 C31 = 'system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag'
+PEX = 'xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h'
+PXG = 'xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.cpp'
+DBC = 'tools/dvbridge/dvbridge_gl_deband.c'
+EGLES_R = 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp'
+EGLES_B = 'xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp'
 AEU = 'xbmc/cores/AudioEngine/Utils/'
 PAP = 'xbmc/cores/paplayer/PAPlayer.cpp'
 CUED = 'xbmc/CueDocument.cpp'
@@ -10564,4 +10569,53 @@ MUTANTS += [
       {'chroma_step': 1}),
     m('chroma-step-edges-of-any-filter', CS, [('edges(e && f == Filter::LANCZOS3)', 'edges(e)')], {'chroma_step': 1}),
     m('chroma-step-edges-next-video', CS, [('    m_edgesOut = false;\n', '')], {'chroma_step': 1}),
+    # ---- (3.0) what a picture is given besides being drawn as it is: the rules
+    m('picextras-bands-hdr', PEX, [('  if (f.hdr)\n    return BandsWhy::HDR;\n', '')], {'pic_extras': 3}),
+    m('picextras-bands-ten-bits', PEX, [('  if (f.depth != 8)\n    return BandsWhy::DEPTH;\n', '')], {'pic_extras': 3}),
+    m('picextras-bands-lost-at-8-bits', PEX, [('  if (!f.deep && !f.dither)\n    return BandsWhy::OUTPUT;\n', '')],
+      {'pic_extras': 3}),
+    m('picextras-sharpness-first', PEX, [('m_bands ? Extra::BANDS : Extra::SHARPNESS;',
+                                          'm_sharpness ? Extra::SHARPNESS : Extra::BANDS;')], {'pic_extras': 4}),
+    m('picextras-comes-back', PEX, [('    (extra == Extra::BANDS ? m_bandsOut : m_sharpnessOut) = true;\n', '')],
+      {'pic_extras': 2}),
+    m('picextras-window-kept', PEX, [('    m_sharpness = sharpness;\n    Again();\n', '    m_sharpness = sharpness;\n')],
+      {'pic_extras': 1}),
+    m('picextras-sharpness-past-one', PEX, [('static_cast<float>(std::clamp(*profile, 0, 100))', 'static_cast<float>(*profile)')],
+      {'pic_extras': 1}),
+    m('picextras-profile-over-video', PEX, [('  return own > 0.0f ? own : given;', '  return given > 0.0f ? given : own;')],
+      {'pic_extras': 1}),
+    m('picextras-compared-the-same', PEX, [('  if (comparing && profile)\n    return given;\n', '')], {'pic_extras': 1}),
+    m('picextras-stretch-linear', PEX, [('  return bent + (x - bent) * stretch + 0.5;', '  return bent * 0.0 + x * stretch / stretch + 0.5;')],
+      {'pic_extras': 2}),
+    m('picextras-stretch-few-steps', PEX, [('STRETCH_STEPS = 256;', 'STRETCH_STEPS = 32;')], {'pic_extras': 1}),
+    m('picextras-dither-lost', PEX, [('static_cast<float>((1 << depth) - 1) : 0.0f;', '0.0f : 0.0f;')], {'pic_extras': 2}),
+    # ... the passes
+    m('bands-past-half-a-code', DBC, [('const float HALF = 128.0 / 257.0;', 'const float HALF = 1.0;')], {'pic_extras_gl': 6}),
+    m('bands-across-an-edge', DBC, [('const float STEP = 1.3;', 'const float STEP = 6.0;')], {'pic_extras_gl': 9}),
+    m('bands-everywhere', DBC, [('vec2 plateau = clamp((same - 7.0) / 3.0, 0.0, 1.0) * near;',
+                                 'vec2 plateau = max(vec2(1.0), same * near);')], {'pic_extras_gl': 60}),
+    m('bands-red-from-blue', DBC, [('return vec2(t[pick.x], t[pick.y]) * 255.0;', 'return vec2(t[pick.x], t[pick.x]) * 255.0;')],
+      {'pic_extras_gl': 32}),
+    m('bands-of-the-last-picture', PXG, [('  if (picture != 0 && picture == m_picture)', '  if (m_picture != 0)')],
+      {'pic_extras_gl': 1}),
+    m('sharpness-halo', CD, [('(clamp(y + sharpen.x * d, low, high) - y)', '(y + sharpen.x * d - y)')], {'pic_extras_gl': 10}),
+    m('sharpness-of-the-grain', CD, [('const float NOISE = 1.5 / 255.0;', 'const float NOISE = 0.001 / 255.0;')],
+      {'pic_extras_gl': 10}),
+    m('sharpness-reads-past-the-picture', CD, [('texelFetch(picture, clamp(p, bounds.xy, bounds.zw), 0)',
+                                                'texelFetch(picture, p + min(bounds.xy, ivec2(0)), 0)')], {'pic_extras_gl': 12}),
+    m('sharpness-over-a-blend', PXG, [('glIsEnabled(GL_BLEND) || ', '')], {'pic_extras_gl': 1}),
+    # ... and where they are used
+    m('picextras-src-native', EGLES_R, [('      m_dvRequested ? 0.0f', '      false ? 0.0f')], {'pic_extras_src': 1}),
+    m('picextras-src-stretch-told', EGLES_R, [('  info.stretched = ours && stretch != 1.0;', '  info.stretched = stretch != 1.0;')],
+      {'pic_extras_src': 1}),
+    m('picextras-src-any-target', EGLES_R, [('  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))\n    return;\n  const auto component',
+                                             '  const auto component')], {'pic_extras_src': 1}),
+    m('picextras-src-next-copy-too', EGLES_B, [('  dvbridge_gl_copier_sharpen(m_copier, 0.0f, nullptr);\n', '')],
+      {'pic_extras_src': 1}),
+    m('picextras-src-sharpness-on', 'system/settings/settings.xml',
+      [('<setting id="videoscreen.hadessharpness" type="integer" label="66524" help="66525">',
+        '<setting id="videoscreen.hadessharpness" type="integer" label="66524" help="66525"><default>30</default>')],
+      {'pic_extras_src': 1}),
+    m('picextras-src-untranslated', 'system/language-overlay/resource.language.es_mx/strings.po',
+      [('msgctxt "#66520"\nmsgid "', 'msgctxt "#66520"\nmsgid "X')], {'pic_extras_src': 1}),
 ]

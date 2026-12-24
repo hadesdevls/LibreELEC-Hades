@@ -524,6 +524,11 @@
 #             image read once and without holding up its menu, with Kodi's own tests of each (disc/extras_build.sh)
 #   nfs       (2.1) Kodi's NFS client with the libnfs of the image, over an NFSv3 server made here (nfs/nfs_test.cpp): its
 #             reads ahead, its connections, a server that takes one, and the links of a folder in the libraries
+#   pictureextras (3.0) what a picture is given besides being drawn as it is: the rules (extras/extras_test.cpp: when the
+#             bands of 8-bit SDR are smoothed, which sharpness counts, the places of the non-linear stretch, what a GPU
+#             that does not keep up loses first), the passes on the software OpenGL ES (extras/extras_gl_test.cpp: never
+#             more than half a code from the video, grain, texture and edges as they are, no halo), and in the source
+#             where they are used (extras/extras_src.py: never in native Dolby Vision, nothing where they are off)
 #   compare   (2.1) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
 #             stand-ins for Kodi's (compare/compare_dialog_test.cpp), the mapping made again when the profile of the
 #             video changes (compare/reread_test.cpp), and where the source starts and ends it, with their mutants
@@ -5123,6 +5128,59 @@ stage_cuedocument() {
   mutants_clean
 }
 STAGES="$STAGES cuedocument"
+
+# ---- (3.0) what a picture is given besides being drawn as it is (PictureExtras.h)
+eval "build_before_pictureextras() $(declare -f build | tail -n +2)"
+build() {
+  local K=$2 D=$3 R=$2/xbmc/cores/VideoPlayer/VideoRenderers f
+  case $1 in
+    pic_extras) mkdir -p "$D" && $CXX ${WERR:-} -Wshadow $SAN -I "$K/xbmc" -I "$R" "$H/extras/extras_test.cpp" -o "$D/t" \
+                  > "$D/build.log" 2>&1 < /dev/null ;;
+    pic_extras_gl)
+      mkdir -p "$D" && {
+        for f in pack deband; do
+          gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" -isystem "$FFB/include" -isystem "$LPB/include" \
+            -I "$K/tools/dvbridge" -c "$K/tools/dvbridge/dvbridge_gl_$f.c" -o "$D/$f.o" || break
+        done
+        [ -f "$D/pack.o" ] && [ -f "$D/deband.o" ] &&
+          $CXX ${WERR:-} -Wshadow $SAN -DHAS_GLES=3 -I "$H/stereo/glstub" -I "$K/xbmc" -I "$R" -I "$K/tools/dvbridge" \
+            -isystem "$GLINC" -isystem "$FFB/include" -isystem "$LPB/include" "$H/extras/extras_gl_test.cpp" \
+            "$R/PictureExtrasGLES.cpp" "$D/pack.o" "$D/deband.o" -o "$D/t" \
+            /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2
+      } > "$D/build.log" 2>&1 < /dev/null ;;
+    pic_extras_src) mkdir -p "$D" && cp "$H/extras/extras_src.py" "$D/t" ;;
+    *) build_before_pictureextras "$@" ;;
+  esac
+}
+eval "run_before_pictureextras() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    pic_extras) timeout 60 "$3/t" "$2" ;;
+    pic_extras_gl) env $RG_GPU_ENV ASAN_OPTIONS=detect_leaks=0 timeout 600 "$3/t" ;;
+    pic_extras_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_pictureextras "$@" ;;
+  esac
+}
+eval "pass_re_before_pictureextras() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    pic_extras) echo '^PICTURE-EXTRAS PASSED$' ;;
+    pic_extras_gl) echo '^EXTRAS-GL PASSED$' ;;
+    pic_extras_src) echo '^EXTRAS-SRC PASSED$' ;;
+    *) pass_re_before_pictureextras "$@" ;;
+  esac
+}
+eval "heavy_before_pictureextras() $(declare -f heavy | tail -n +2)"
+heavy() { case $1 in pic_extras_gl) return 0 ;; *) heavy_before_pictureextras "$1" ;; esac; }
+stage_pictureextras() {
+  GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
+  LPB=$(rg_lp_shared) || rg_fail "libplacebo not built"
+  FFB=$(rg_ff_bridge) || rg_fail "FFmpeg not built"
+  check pic_extras pic_extras_gl pic_extras_src
+  mutants pic_extras pic_extras_gl pic_extras_src
+  mutants_clean
+}
+STAGES="$STAGES pictureextras"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"
