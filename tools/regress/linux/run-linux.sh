@@ -69,6 +69,12 @@
 #           bytes of each slot, that the vendor slot is never written, what stops for the metadata of the next scene
 #           (their packet alone), the way back to HDR10 and to the tunnel, the read back that the driver's check of the
 #           state compares, and what is refused. And the other way: each mutant of dp_hdr10plus.py caught by a check.
+#   dvunread  Dolby Vision tried on a display whose Dolby block is of a version above 2, on i915 and amdgpu (linux-9869):
+#           the EDID rule of drm_dvbridge.h on 200000 EDIDs made of known data blocks (dv_unread_test.c), with the same
+#           answers as the recipe without that patch (found by its content) for everything that is not the trial, and
+#           which display is tried; and the rules of dv_unread.py on the sources of the two drivers: the property is off
+#           and only where the tunnel goes, what it is refused with, who drops it, and that nothing but the rule of the
+#           display reads it. And the other way: each mutant of dv_unread.py caught by a check.
 #   dcetunnel  Dolby Vision on AMD DCE 11.2 and 12 (the byte tunnel of linux-9969, 9970, 9888, 9889, 9280 and 9281): the
 #           display core of the source, with what every patch of the recipe changes in drivers/gpu/drm/amd and
 #           include/linux/hdmi.h (in the order of scripts/unpack and with -F0), built on the host over a fake register
@@ -97,7 +103,7 @@
 #           such a controller still takes, none of which writes. And the other way: one mutant for each check marked
 #           "raid-check:" in the header, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, converterlayout, hdmiclock, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, converterlayout, hdmiclock, pconid, lspconls, dphdr, dphdr10plus, dvunread and dcetunnel; pconpolicy,
 # pconcommon, sealrules and raidrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -145,7 +151,8 @@ kernel_archive() {
       tar -xf "$tb" --strip-components=1 -C "$subset/source" --wildcards \
           '*/drivers/gpu/drm/amd/display/*' '*/drivers/gpu/drm/amd/include/*' '*/include/linux/hdmi.h' \
           '*/sound/hda/codecs/hdmi/'{hdmi.c,intelhdmi.c,eld.c,hdmi_local.h} '*/sound/hda/controllers/intel.c' \
-          '*/drivers/gpu/drm/i915/display/intel_'{audio,ddi,dp,hdmi,lspcon,color,display_driver}.c \
+          '*/drivers/gpu/drm/i915/display/intel_'{atomic,audio,ddi,dp,hdmi,lspcon,color,display_driver}.c \
+          '*/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c' \
           '*/drivers/gpu/drm/i915/display/intel_display_types.h' '*/drivers/gpu/drm/drm_edid.c' \
           '*/drivers/gpu/drm/i915/display/intel_display_regs.h' '*/drivers/video/hdmi.c' &&
       tar -cf "$subset/part" -C "$subset" source &&
@@ -619,6 +626,58 @@ stage_dphdr10plus() {
   rg_rm "$T" "$S"
 }
 
+stage_dvunread() {
+  local T=$RG_W/le-dvunread S=$RG_W/src-dvunread L tb x n total=0 made=0 caught=0 missed=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item dvunread FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item dvunread FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  # (the patterns are for tar, not for the shell; drm_dvbridge.h and amdgpu_dm_dvbridge_refused.c are made by the patches)
+  set -f
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_atomic.c' \
+    '*/drivers/gpu/drm/i915/display/intel_hdmi.c' '*/drivers/gpu/drm/i915/display/intel_display_types.h' \
+    '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c' \
+    '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c' '*/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c'
+  x=$?
+  set +f
+  [ $x = 0 ] || { rg_item dvunread FAILED "unpack $tb"; return 1; }
+  L=$RG_W/logs/dvunread.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/dv_unread.py" patch "$S"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/dvunread-check.log && rg_log "$L" $RG_PY "$HERE/dv_unread.py" check "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] && ! grep -aq '^FAILED' "$L" &&
+     grep -aq '^without the trial: the same answers as before to 200000 EDIDs$' "$L" &&
+     grep -aq '^dv unread: [1-9][0-9]* checks, 0 failed$' "$L"; then
+    rg_item dvunread PASSED "$(grep -a -m1 '^patches:' "$RG_W/logs/dvunread.log"); $(grep -a -m1 '^without' "$L"); $(grep -a -m1 '^dv unread:' "$L")"
+  else
+    rg_item dvunread FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED|NOT BUILT)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant made, built, and caught by a check (status 1 with a FAILED line)
+  L=$RG_W/logs/dvunread-mutants.log
+  : > "$L"
+  local names
+  names=$(mutation_list $RG_PY "$HERE/dv_unread.py" mutants) || rg_fail "dvunread list"
+  local dir
+  dir=$(mktemp -d "$RG_W/tmp/dvunread.XXXXXXXX") || rg_fail "dvunread directory"
+  control_batch dv_unread "$dir/tests" $names || rg_fail "dvunread queue"
+  for n in $names; do
+    total=$((total + 1))
+    x=$(cat "$dir/tests/$n/exit") || rg_fail "no status for $n"
+    [ "$x" != 2 ] && made=$((made + 1))
+    if control_failed "$dir/tests/$n" "dv unread"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$dir/tests/$n/log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
+    fi
+  done
+  if [ "$total" -ge 28 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+    rg_item dvunread.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item dvunread.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$S"
+}
+
 # A failed comparison, an interrupted process and a sanitizer report are
 # not evidence that a mutation was detected.
 dce_rejection() {
@@ -832,4 +891,4 @@ stage_raidrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus intelhdmi displaycodec converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dphdr10plus dcetunnel sealrules raidrules" "$@"
+rg_main "dcnhdr10plus intelhdmi displaycodec converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dphdr10plus dvunread dcetunnel sealrules raidrules" "$@"

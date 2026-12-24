@@ -1,0 +1,583 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:00:00 +0000
+Subject: [PATCH] drm/i915, drm/amd/display: the Dolby Vision tunnel tried on a
+ display whose Dolby block is of an unknown version
+
+The EDID of a display can carry a Dolby vendor-specific video data block of a
+version above 2 (a report has one of version 4 and 10 bytes: e9 01 46 d0 00 81
+00 00 00 00). Nothing public says what such a block asks for, so the rule of
+drm_dvbridge.h takes no mode from it and the drivers refuse the tunnel there.
+
+A person in front of that display can see in a few seconds what no EDID says:
+whether it shows Dolby Vision. DVBRIDGE_DV_UNREAD_LAB, a connector property
+that is off, lets user space ask for that trial: with it and
+DVBRIDGE_DV_STANDARD_LAB, the Standard tunnel goes out as it does to any other
+display, up to 2160p30, where the EDID has QS and that block alone, whatever
+its length. The block is not read: only its version is.
+
+It opens nothing else. A block of version 0, 1 or 2 is never tried, nor is a
+display without a Dolby block; Low-Latency, the HDMI 1.4b signal, HDR over the
+tunnel and a converter in the path are refused with it. It is dropped with the
+tunnel: by a connector that is turned off, and by the console when it takes the
+display back. A change of it with the tunnel on computes the output again, so
+that the rule of the sink is asked again. Without the property nothing changes:
+the fields that the other modes are decided from come from the same walk.
+
+i915 logs "the Dolby Vision block does not advertise 2160p60" where it said
+"the version 1 Dolby Vision block": the block of the trial does not either.
+
+Checked: the objects compiled with the command of the kernel's build and
+-Wextra, without warnings; the EDID rule on the host, on 200000 EDIDs made of
+known data blocks, with the same answers as before to all of them for every
+other mode. Not tried on hardware yet.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_display.c        |  6 +++
+ drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h           |  2 +
+ drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c  |  3 +-
+ drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h  |  7 +++-
+ .../amd/display/amdgpu_dm/amdgpu_dm_connector.c    | 28 +++++++++++++
+ .../display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c | 23 ++++++++++-
+ drivers/gpu/drm/i915/display/intel_atomic.c        | 21 ++++++++++
+ drivers/gpu/drm/i915/display/intel_display_types.h |  7 ++++
+ drivers/gpu/drm/i915/display/intel_hdmi.c          | 31 ++++++++++++---
+ drivers/gpu/drm/tests/drm_dvbridge_test.c          | 41 +++++++++++++++++++
+ include/drm/drm_dvbridge.h                         | 46 +++++++++++++++++++++-
+ 11 files changed, 205 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
+index 43e431d..bf96824 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
+@@ -1635,6 +1635,12 @@ int amdgpu_display_modeset_create_props(struct amdgpu_device *adev)
+ 					 "DVBRIDGE_DV_STANDARD_LAB");
+ 	if (!adev->mode_info.dvbridge_dv_standard_property)
+ 		return -ENOMEM;
++	/* Hades: that tunnel tried on a display of an unknown Dolby block (drm_dvbridge.h) */
++	adev->mode_info.dvbridge_dv_unread_property =
++		drm_property_create_bool(adev_to_drm(adev), DRM_MODE_PROP_ATOMIC,
++					 "DVBRIDGE_DV_UNREAD_LAB");
++	if (!adev->mode_info.dvbridge_dv_unread_property)
++		return -ENOMEM;
+ 	/* Hades: Dolby Vision Low-Latency over that tunnel (drm_dvbridge_ll.h) */
+ 	adev->mode_info.dvbridge_dv_low_latency_property =
+ 		drm_property_create_bool(adev_to_drm(adev), DRM_MODE_PROP_ATOMIC,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h
+index dd686b9..4f53382 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h
+@@ -330,6 +330,8 @@ struct amdgpu_mode_info {
+ 	struct drm_property *abm_level_property;
+ 	/* Dolby Vision Standard tunnel over HDMI, requested by user space */
+ 	struct drm_property *dvbridge_dv_standard_property;
++	/* Hades: that tunnel tried on a display of an unknown Dolby block (drm_dvbridge.h) */
++	struct drm_property *dvbridge_dv_unread_property;
+ 	/* Hades: Dolby Vision Low-Latency over that tunnel (drm_dvbridge_ll.h) */
+ 	struct drm_property *dvbridge_dv_low_latency_property;
+ 	/* Hades: the HDMI 1.4b signal of that tunnel (drm_dvbridge.h) */
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 5e470d9..7cd1886 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -5855,7 +5855,8 @@ STATIC_IFN_KUNIT int dm_update_crtc_state(struct amdgpu_display_manager *dm,
+ 								  new_stream,
+ 								  dm_new_conn_state->dvbridge_dv_low_latency,
+ 								  dm_new_conn_state->dvbridge_dv_hdmi14b,
+-								  dm_new_conn_state->dvbridge_hdr10t);
++								  dm_new_conn_state->dvbridge_hdr10t,
++								  dm_new_conn_state->dvbridge_dv_unread);
+ 				goto fail;
+ 			}
+ 		}
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 771e803..17d966b 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -1151,6 +1151,11 @@ struct dm_connector_state {
+ 	uint64_t pbn;
+ 	/* DVBRIDGE_DV_STANDARD_LAB: Dolby Vision Standard tunnel requested */
+ 	bool dvbridge_dv_standard;
++	/*
++	 * Hades: DVBRIDGE_DV_UNREAD_LAB: with the tunnel requested, the display is one whose Dolby block
++	 * is of a version that nobody has published (drm_dvbridge.h); without it, nothing
++	 */
++	bool dvbridge_dv_unread;
+ 	/*
+ 	 * Hades: DVBRIDGE_DV_LOW_LATENCY_LAB: with the tunnel requested, it carries Dolby Vision
+ 	 * Low-Latency (drm_dvbridge_ll.h); without it, nothing
+@@ -1185,7 +1190,7 @@ void amdgpu_dm_dvbridge_refused_connector(struct amdgpu_dm_connector *aconn,
+ void amdgpu_dm_dvbridge_refused_stream(struct drm_connector *connector,
+ 				       const struct drm_display_mode *mode,
+ 				       const struct dc_stream_state *stream, bool low_latency,
+-				       bool hdmi14b, bool hdr10t);
++				       bool hdmi14b, bool hdr10t, bool unread);
+ int amdgpu_dm_dvbridge_refused_scanout(struct drm_atomic_commit *state, struct drm_crtc *crtc,
+ 				       const struct drm_crtc_state *crtc_state);
+ void amdgpu_dm_dvbridge_refused_out_tf(struct drm_atomic_commit *state, struct drm_crtc *crtc,
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 6d0ed32..a349a1f 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -1926,6 +1926,8 @@ int amdgpu_dm_dvbridge_fill_stream(struct drm_connector *connector,
+ 	u8 vic = drm_dvbridge_avi_vic(drm_match_cea_mode(mode));
+ 	/* Hades: Dolby Vision Low-Latency over the tunnel (drm_dvbridge_ll.h) */
+ 	const bool low_latency = to_dm_connector_state(con_state)->dvbridge_dv_low_latency;
++	/* Hades: ... or the Standard tunnel tried on a sink of an unknown block (drm_dvbridge.h) */
++	const bool unread = to_dm_connector_state(con_state)->dvbridge_dv_unread;
+ 	/* Hades: ... or the Standard tunnel with the HDMI 1.4b signal (drm_dvbridge.h) */
+ 	const bool hdmi14b = to_dm_connector_state(con_state)->dvbridge_dv_hdmi14b;
+ 	/* Hades: ... or HDR sent over it as YCbCr 4:2:2 (drm_dvbridge_hdr10t.h) */
+@@ -1957,8 +1959,12 @@ int amdgpu_dm_dvbridge_fill_stream(struct drm_connector *connector,
+ 		      BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422)))
+ 			return -EOPNOTSUPP;
+ 	} else if (hdmi14b ? low_latency || !drm_dvbridge_sink_takes_hdmi14b(&sink) :
++		   unread ? !drm_dvbridge_sink_takes_unread(&sink) :
+ 			     !drm_dvbridge_sink_takes(&sink, low_latency))
+ 		return -EOPNOTSUPP;
++	/* Hades: a display is tried with the Standard tunnel over HDMI, nothing else */
++	if (unread && (low_latency || hdmi14b || hdr10t || dc_is_dp_signal(stream->signal)))
++		return -EINVAL;
+ 	if (!vic || (mode->flags & DRM_MODE_FLAG_3D_MASK))
+ 		return -EINVAL;
+ 	/* 2160p50 and 2160p60 need a sink that advertises Dolby Vision at 2160p60. */
+@@ -3801,6 +3807,14 @@ int amdgpu_dm_connector_atomic_set_property(struct drm_connector *connector,
+ 			return -EOPNOTSUPP;
+ 		dm_new_state->dvbridge_dv_standard = val;
+ 		ret = 0;
++	} else if (property == adev->mode_info.dvbridge_dv_unread_property) {
++		/* Hades: the tunnel tried on a display of an unknown Dolby block (drm_dvbridge.h) */
++		if (val > 1 || !amdgpu_dm_dvbridge_connector(connector))
++			return -EINVAL;
++		if (val && !amdgpu_dm_dvbridge)
++			return -EOPNOTSUPP;
++		dm_new_state->dvbridge_dv_unread = val;
++		ret = 0;
+ 	} else if (property == adev->mode_info.dvbridge_dv_low_latency_property) {
+ 		/* Hades: Low-Latency over the tunnel (drm_dvbridge_ll.h) */
+ 		if (val > 1 || !amdgpu_dm_dvbridge_connector(connector))
+@@ -3895,6 +3909,9 @@ int amdgpu_dm_connector_atomic_get_property(struct drm_connector *connector,
+ 	} else if (property == adev->mode_info.dvbridge_dv_standard_property) {
+ 		*val = dm_state->dvbridge_dv_standard;
+ 		ret = 0;
++	} else if (property == adev->mode_info.dvbridge_dv_unread_property) {
++		*val = dm_state->dvbridge_dv_unread;
++		ret = 0;
+ 	} else if (property == adev->mode_info.dvbridge_dv_low_latency_property) {
+ 		*val = dm_state->dvbridge_dv_low_latency;
+ 		ret = 0;
+@@ -4127,6 +4144,8 @@ static void amdgpu_dm_connector_client_restore(struct drm_connector *connector,
+ 			 "[CONNECTOR:%d:%s] DVBRIDGE: the console takes the display: tunnel %d, Low-Latency %d, HDR10 depth guard %d turned off\n",
+ 			 connector->base.id, connector->name, s->dvbridge_dv_standard,
+ 			 s->dvbridge_dv_low_latency, s->dvbridge_hdr10_deep_color);
++	/* (Hades: the trial of a display goes with the tunnel, which the line above names) */
++	s->dvbridge_dv_unread = false;
+ 	s->dvbridge_dv_standard = false;
+ 	s->dvbridge_dv_low_latency = false;
+ 	/* (Hades: the HDMI 1.4b signal goes with the tunnel, which the line above names) */
+@@ -4879,6 +4898,8 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+ 
+ 	crtc = new_con_state->crtc;
+ 	if (!crtc) {
++		/* Hades: ... the trial of a display, */
++		dm_new_con_state->dvbridge_dv_unread = false;
+ 		/* A disabled connector drops the Dolby Vision tunnel request. */
+ 		dm_new_con_state->dvbridge_dv_standard = false;
+ 		/* Hades: ... and that of Low-Latency over it */
+@@ -4897,6 +4918,9 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
+ 	 * HDMI 1.4b signal or back)
+ 	 */
+ 	if (dm_new_con_state->dvbridge_dv_standard != dm_old_con_state->dvbridge_dv_standard ||
++	    /* Hades: ... and trying a display, or no longer: the rule of the sink is another */
++	    (dm_new_con_state->dvbridge_dv_standard &&
++	     dm_new_con_state->dvbridge_dv_unread != dm_old_con_state->dvbridge_dv_unread) ||
+ 	    (dm_new_con_state->dvbridge_dv_standard &&
+ 	     dm_new_con_state->dvbridge_dv_low_latency != dm_old_con_state->dvbridge_dv_low_latency) ||
+ 	    (dm_new_con_state->dvbridge_dv_standard &&
+@@ -5723,6 +5747,10 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 	    amdgpu_dm_dvbridge_reviewed(adev)) {
+ 		drm_object_attach_property(&aconnector->base.base,
+ 					   adev->mode_info.dvbridge_dv_standard_property, 0);
++		/* Hades: that tunnel tried on a display of an unknown Dolby block (drm_dvbridge.h) */
++		if (adev->mode_info.dvbridge_dv_unread_property)
++			drm_object_attach_property(&aconnector->base.base,
++						   adev->mode_info.dvbridge_dv_unread_property, 0);
+ 		/* Hades: Low-Latency over the same tunnel (drm_dvbridge_ll.h) */
+ 		if (adev->mode_info.dvbridge_dv_low_latency_property)
+ 			drm_object_attach_property(&aconnector->base.base,
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+index 28b0604..92e7cd6 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+@@ -296,7 +296,7 @@ void amdgpu_dm_dvbridge_refused_connector(struct amdgpu_dm_connector *aconn,
+ void amdgpu_dm_dvbridge_refused_stream(struct drm_connector *connector,
+ 				       const struct drm_display_mode *mode,
+ 				       const struct dc_stream_state *stream, bool low_latency,
+-				       bool hdmi14b, bool hdr10t)
++				       bool hdmi14b, bool hdr10t, bool unread)
+ {
+ 	struct amdgpu_dm_connector *aconn = to_amdgpu_dm_connector(connector);
+ 	u8 vic = drm_dvbridge_avi_vic(drm_match_cea_mode(mode));
+@@ -309,7 +309,26 @@ void amdgpu_dm_dvbridge_refused_stream(struct drm_connector *connector,
+ 	/* (Hades: the rule of drm_dvbridge.h, as amdgpu_dm_dvbridge_fill_stream() read it) */
+ 	drm_dvbridge_edid_read(stream->sink ? stream->sink->dc_edid.raw_edid : NULL,
+ 			       stream->sink ? stream->sink->dc_edid.length : 0, &sink);
+-	if (hdr10t) {
++	if (unread && (low_latency || hdmi14b || hdr10t || dc_is_dp_signal(stream->signal))) {
++		/* Hades: a display is tried with the Standard tunnel over HDMI, nothing else */
++		bits |= REFUSED(FORMAT);
++		len += scnprintf(detail + len, sizeof(detail) - len,
++				 "%sthe trial of a display through a converter or with another signal than Standard",
++				 len ? "; " : "");
++	} else if (unread && (!stream->sink || !drm_dvbridge_sink_takes_unread(&sink))) {
++		/* Hades: what the EDID lacks for the trial of a display (drm_dvbridge.h) */
++		const char *why = stream->sink ? drm_dvbridge_sink_takes_unread_why(&sink) : "no sink";
++
++		bits |= REFUSED(EDID);
++		len += scnprintf(detail + len, sizeof(detail) - len, "%strial: %s",
++				 len ? "; " : "", why ? why : "the EDID changed while it was read");
++	} else if (unread) {
++		if (drm_dvbridge_vic_needs_p60(vic)) {
++			bits |= REFUSED(EDID_2160P30);
++			len += scnprintf(detail + len, sizeof(detail) - len,
++					 "%sthe trial of a display goes up to 2160p30", len ? "; " : "");
++		}
++	} else if (hdr10t) {
+ 		/* Hades: HDR over the tunnel (drm_dvbridge_hdr10t.h): no Dolby block is needed */
+ 		const struct drm_dvbridge_hdr10t_request request = {
+ 			.sink_ycbcr422 = connector->display_info.color_formats &
+diff --git a/drivers/gpu/drm/i915/display/intel_atomic.c b/drivers/gpu/drm/i915/display/intel_atomic.c
+index 5752594..256785b 100644
+--- a/drivers/gpu/drm/i915/display/intel_atomic.c
++++ b/drivers/gpu/drm/i915/display/intel_atomic.c
+@@ -69,6 +69,11 @@ int intel_digital_connector_atomic_get_property(struct drm_connector *connector,
+ 		*val = intel_conn_state->dv_lab_standard;
+ 		return 0;
+ 	}
++	if (to_intel_connector(connector)->dv_lab_unread_property &&
++	    property == to_intel_connector(connector)->dv_lab_unread_property) {
++		*val = intel_conn_state->dv_lab_unread;
++		return 0;
++	}
+ 	if (to_intel_connector(connector)->dv_lab_ll_property &&
+ 	    property == to_intel_connector(connector)->dv_lab_ll_property) {
+ 		*val = intel_conn_state->dv_lab_low_latency;
+@@ -141,6 +146,16 @@ int intel_digital_connector_atomic_set_property(struct drm_connector *connector,
+ 		intel_conn_state->dv_lab_standard = val;
+ 		return 0;
+ 	}
++	/* Hades: the tunnel tried on a display whose Dolby block is not known (drm_dvbridge.h) */
++	if (to_intel_connector(connector)->dv_lab_unread_property &&
++	    property == to_intel_connector(connector)->dv_lab_unread_property) {
++		if (val > 1 || connector->connector_type != DRM_MODE_CONNECTOR_HDMIA)
++			return -EINVAL;
++		if (val && !display->params.enable_dv_lab)
++			return -EOPNOTSUPP;
++		intel_conn_state->dv_lab_unread = val;
++		return 0;
++	}
+ 	/* Hades: Low-Latency over the tunnel (drm_dvbridge_ll.h) */
+ 	if (to_intel_connector(connector)->dv_lab_ll_property &&
+ 	    property == to_intel_connector(connector)->dv_lab_ll_property) {
+@@ -219,6 +234,8 @@ void intel_digital_connector_client_restore(struct drm_connector *connector,
+ 			 "[CONNECTOR:%d:%s] DVBRIDGE: the console takes the display: tunnel %d, Low-Latency %d, HDR10 depth guard %d turned off\n",
+ 			 connector->base.id, connector->name, s->dv_lab_standard,
+ 			 s->dv_lab_low_latency, s->dv_hdr10_deep_color);
++	/* (Hades: the trial of a display goes with the tunnel, which the line above names) */
++	s->dv_lab_unread = false;
+ 	s->dv_lab_standard = false;
+ 	s->dv_lab_low_latency = false;
+ 	/* (Hades: the HDMI 1.4b signal goes with the tunnel, which the line above names) */
+@@ -244,6 +261,7 @@ int intel_digital_connector_atomic_check(struct drm_connector *conn,
+ 	intel_hdcp_atomic_check(conn, old_state, new_state);
+ 
+ 	if (!new_state->crtc) {
++		new_conn_state->dv_lab_unread = false;
+ 		new_conn_state->dv_lab_standard = false;
+ 		/* Hades: ... and Low-Latency over the tunnel */
+ 		new_conn_state->dv_lab_low_latency = false;
+@@ -268,6 +286,9 @@ int intel_digital_connector_atomic_check(struct drm_connector *conn,
+ 	 * signal or back.)
+ 	 */
+ 	if (new_conn_state->dv_lab_standard != old_conn_state->dv_lab_standard ||
++	    /* Hades: ... and trying a display, or no longer: the rule of the sink is another */
++	    (new_conn_state->dv_lab_standard &&
++	     new_conn_state->dv_lab_unread != old_conn_state->dv_lab_unread) ||
+ 	    (new_conn_state->dv_lab_standard &&
+ 	     new_conn_state->dv_lab_low_latency != old_conn_state->dv_lab_low_latency) ||
+ 	    (new_conn_state->dv_lab_standard &&
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index 0c6dfae..d6cf9bb 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -530,6 +530,8 @@ struct intel_connector {
+ 	struct drm_connector base;
+ 	/* Private experimental property; gated by enable_dv_lab. */
+ 	struct drm_property *dv_lab_property;
++	/* Hades: DVBRIDGE_DV_UNREAD_LAB, that tunnel tried on a display of an unknown block (drm_dvbridge.h) */
++	struct drm_property *dv_lab_unread_property;
+ 	/* Hades: DVBRIDGE_DV_LOW_LATENCY_LAB, Low-Latency over that tunnel (drm_dvbridge_ll.h) */
+ 	struct drm_property *dv_lab_ll_property;
+ 	/* Hades: DVBRIDGE_DV_HDMI14B_LAB, that tunnel with the HDMI 1.4b signal (drm_dvbridge.h) */
+@@ -681,6 +683,11 @@ struct intel_digital_connector_state {
+ 	struct drm_connector_state base;
+ 	/* Scalar copy/reset lifecycle, no property-blob reference to leak. */
+ 	bool dv_lab_standard;
++	/*
++	 * Hades: DVBRIDGE_DV_UNREAD_LAB: with the tunnel requested, the display is one whose Dolby block
++	 * is of a version that nobody has published (drm_dvbridge.h); without it, nothing
++	 */
++	bool dv_lab_unread;
+ 	/*
+ 	 * Hades: DVBRIDGE_DV_LOW_LATENCY_LAB: with the tunnel requested, it carries Dolby Vision
+ 	 * Low-Latency (drm_dvbridge_ll.h); without it, nothing
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
+index bca01c5..f0a7181 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.c
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
+@@ -3103,7 +3103,8 @@ static void intel_hdmi_dvbridge_tunnel_detail(struct intel_encoder *encoder,
+ 					      struct intel_connector *connector,
+ 					      const struct intel_crtc_state *pipe_config,
+ 					      const struct intel_dv_lab_link *link, u64 bits,
+-					      bool low_latency, bool hdmi14b, char *buf, size_t size)
++					      bool low_latency, bool hdmi14b, bool unread, char *buf,
++					      size_t size)
+ {
+ 	struct intel_hdmi *hdmi = enc_to_intel_hdmi(encoder);
+ 	const bool vbt_dual_mode = intel_bios_encoder_supports_dp_dual_mode(encoder->devdata);
+@@ -3115,7 +3116,11 @@ static void intel_hdmi_dvbridge_tunnel_detail(struct intel_encoder *encoder,
+ 				 len ? "; " : "", DISPLAY_VER(to_intel_display(encoder)),
+ 				 to_intel_display(encoder)->params.enable_dv_lab);
+ 	/* (Hades: what the EDID read at detect lacks, drm_dvbridge.h) */
+-	if ((bits & BIT_ULL(DRM_DVBRIDGE_REFUSED_EDID)) && hdmi14b)
++	if ((bits & BIT_ULL(DRM_DVBRIDGE_REFUSED_EDID)) && unread)
++		/* Hades: the rule of the trial of a display (drm_dvbridge.h) */
++		len += scnprintf(buf + len, size - len, "%strial: %s", len ? "; " : "",
++				 drm_dvbridge_sink_takes_unread_why(&connector->dv_sink) ?: "EDID");
++	else if ((bits & BIT_ULL(DRM_DVBRIDGE_REFUSED_EDID)) && hdmi14b)
+ 		/* Hades: the rule of the HDMI 1.4b signal (drm_dvbridge.h) */
+ 		len += scnprintf(buf + len, size - len, "%sHDMI 1.4b: %s", len ? "; " : "",
+ 				 drm_dvbridge_sink_takes_hdmi14b_why(&connector->dv_sink) ?: "EDID");
+@@ -3128,7 +3133,7 @@ static void intel_hdmi_dvbridge_tunnel_detail(struct intel_encoder *encoder,
+ 				 drm_dvbridge_sink_takes_why(&connector->dv_sink, false) ?: "EDID");
+ 	if (bits & BIT_ULL(DRM_DVBRIDGE_REFUSED_EDID_2160P30))
+ 		len += scnprintf(buf + len, size - len,
+-				 "%sthe version 1 Dolby Vision block does not advertise 2160p60",
++				 "%sthe Dolby Vision block does not advertise 2160p60",
+ 				 len ? "; " : "");
+ 	/*
+ 	 * (Hades: on a dual-mode port, an adaptor that identifies itself as an HDMI one carries the
+@@ -3323,6 +3328,8 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 			to_intel_digital_connector_state(conn_state)->dv_lab_low_latency;
+ 		/* Hades: ... or the Standard tunnel with the HDMI 1.4b signal (drm_dvbridge.h) */
+ 		const bool hdmi14b = to_intel_digital_connector_state(conn_state)->dv_lab_hdmi14b;
++		/* Hades: ... or it is tried on a sink whose Dolby block is not known (drm_dvbridge.h) */
++		const bool unread = to_intel_digital_connector_state(conn_state)->dv_lab_unread;
+ 		/*
+ 		 * Hades: what HDR over the tunnel asks of the request and of the sink's EDID
+ 		 * (drm_dvbridge_hdr10t.h)
+@@ -3342,6 +3349,7 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 				intel_dv_lab_platform_supported(DISPLAY_VER(display)),
+ 			.sink_standard = hdr10t ? hdr10t_request.sink_ycbcr422 :
+ 					 hdmi14b ? drm_dvbridge_sink_takes_hdmi14b(sink) :
++					 unread ? drm_dvbridge_sink_takes_unread(sink) :
+ 					 drm_dvbridge_sink_takes(sink, low_latency),
+ 			/* (Hades: HDR over the tunnel is no Dolby Vision: its block says nothing of it) */
+ 			.sink_2160p60 = hdr10t ? true : hdmi14b ? sink->hdmi14b_p60 : sink->p60,
+@@ -3376,6 +3384,12 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 						    drm_dvbridge_hdr10t_why(&hdr10t_request));
+ 			return -EINVAL;
+ 		}
++		/* Hades: a display is tried with the Standard tunnel and its Dolby VSIF, nothing else */
++		if (unread && (low_latency || hdmi14b || hdr10t)) {
++			intel_hdmi_dvbridge_refused(connector, BIT_ULL(DRM_DVBRIDGE_REFUSED_FORMAT),
++						    "the trial of a display with another signal than Standard");
++			return -EINVAL;
++		}
+ 		/* Hades: no display asks for Low-Latency with the HDMI 1.4b signal */
+ 		if (low_latency && hdmi14b) {
+ 			intel_hdmi_dvbridge_refused(connector, BIT_ULL(DRM_DVBRIDGE_REFUSED_FORMAT),
+@@ -3389,8 +3403,8 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 							       INTEL_OUTPUT_FORMAT_YCBCR420);
+ 
+ 			intel_hdmi_dvbridge_tunnel_detail(encoder, connector, pipe_config, &link,
+-							  bits, low_latency, hdmi14b, detail,
+-							  sizeof(detail));
++							  bits, low_latency, hdmi14b, unread,
++							  detail, sizeof(detail));
+ 			intel_hdmi_dvbridge_refused(connector, bits, detail);
+ 			return ret;
+ 		}
+@@ -3879,6 +3893,13 @@ intel_hdmi_add_properties(struct intel_hdmi *intel_hdmi, struct drm_connector *_
+ 			DRM_MODE_PROP_ATOMIC, "DVBRIDGE_DV_STANDARD_LAB");
+ 		if (connector->dv_lab_property)
+ 			drm_object_attach_property(&_connector->base, connector->dv_lab_property, 0);
++		/* Hades: the same tunnel tried on a display of an unknown Dolby block (drm_dvbridge.h) */
++		if (connector->dv_lab_property)
++			connector->dv_lab_unread_property = drm_property_create_bool(display->drm,
++				DRM_MODE_PROP_ATOMIC, "DVBRIDGE_DV_UNREAD_LAB");
++		if (connector->dv_lab_unread_property)
++			drm_object_attach_property(&_connector->base,
++						   connector->dv_lab_unread_property, 0);
+ 		/* Hades: Low-Latency over the same tunnel (drm_dvbridge_ll.h) */
+ 		if (connector->dv_lab_property) {
+ 			connector->dv_lab_ll_property = drm_property_create_bool(display->drm,
+diff --git a/drivers/gpu/drm/tests/drm_dvbridge_test.c b/drivers/gpu/drm/tests/drm_dvbridge_test.c
+index aa417b0..91c32c9 100644
+--- a/drivers/gpu/drm/tests/drm_dvbridge_test.c
++++ b/drivers/gpu/drm/tests/drm_dvbridge_test.c
+@@ -311,6 +311,46 @@ static void dvb_read1(u8 *e, const u8 *a, size_t na, const u8 *b, size_t nb,
+ 	drm_dvbridge_edid_read(e, 256, s);
+ }
+ 
++/* Hades: a Dolby block of a version above 2 (4, of 10 bytes, as a display sends it): tried, not read */
++static void drm_test_dvbridge_unread_edid(struct kunit *test)
++{
++	static const u8 v4[10] = {0xe9, 0x01, 0x46, 0xd0, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00};
++	u8 v3[12], e[384];
++	struct drm_dvbridge_sink s;
++
++	/* QS after the block: the walk of the other fields stops at it, the trial's does not */
++	dvb_read1(e, v4, sizeof(v4), dvb_vcdb_qs, sizeof(dvb_vcdb_qs), &s);
++	KUNIT_EXPECT_EQ(test, s.result, DRM_DVBRIDGE_EDID_SHORT);
++	KUNIT_EXPECT_FALSE(test, s.standard || s.low_latency || s.hdmi14b || s.p60 || s.qs);
++	KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes(&s, false) || drm_dvbridge_sink_takes(&s, true) ||
++			   drm_dvbridge_sink_takes_hdmi14b(&s));
++	KUNIT_EXPECT_TRUE(test, drm_dvbridge_sink_takes_unread(&s));
++	KUNIT_EXPECT_NULL(test, drm_dvbridge_sink_takes_unread_why(&s));
++
++	/* version 3 of 12 bytes: the same; without QS, or with another Dolby block: no */
++	memcpy(v3, dvb_vsvdb_v2, sizeof(v3));
++	v3[5] = 0x60;
++	dvb_read1(e, v3, sizeof(v3), dvb_vcdb_qs, sizeof(dvb_vcdb_qs), &s);
++	KUNIT_EXPECT_EQ(test, s.result, DRM_DVBRIDGE_EDID_VERSION);
++	KUNIT_EXPECT_TRUE(test, drm_dvbridge_sink_takes_unread(&s));
++	dvb_read1(e, v3, sizeof(v3), NULL, 0, &s);
++	KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes_unread(&s));
++	KUNIT_EXPECT_NOT_NULL(test, drm_dvbridge_sink_takes_unread_why(&s));
++	dvb_db(e, 1, dvb_vcdb_qs, sizeof(dvb_vcdb_qs));
++	dvb_db(e, 1, dvb_vsvdb_v2, sizeof(dvb_vsvdb_v2));
++	drm_dvbridge_edid_read(e, 256, &s);
++	KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes_unread(&s) || drm_dvbridge_sink_takes(&s, false));
++
++	/* the versions that the rule reads are never tried */
++	dvb_read1(e, dvb_vcdb_qs, sizeof(dvb_vcdb_qs), dvb_vsvdb_v2, sizeof(dvb_vsvdb_v2), &s);
++	KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes_unread(&s));
++	KUNIT_EXPECT_NOT_NULL(test, drm_dvbridge_sink_takes_unread_why(&s));
++	dvb_read1(e, dvb_vcdb_qs, sizeof(dvb_vcdb_qs), dvb_vsvdb_v1_15, sizeof(dvb_vsvdb_v1_15), &s);
++	KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes_unread(&s));
++	dvb_read1(e, dvb_vcdb_qs, sizeof(dvb_vcdb_qs), dvb_vsvdb_v0, sizeof(dvb_vsvdb_v0), &s);
++	KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes_unread(&s));
++}
++
+ static void drm_test_dvbridge_hdmi14b_edid(struct kunit *test)
+ {
+ 	struct drm_dvbridge_sink s;
+@@ -514,6 +554,7 @@ static struct kunit_case drm_dvbridge_tests[] = {
+ 	KUNIT_CASE(drm_test_dvbridge_avi),
+ 	KUNIT_CASE(drm_test_dvbridge_vic),
+ 	KUNIT_CASE(drm_test_dvbridge_edid),
++	KUNIT_CASE(drm_test_dvbridge_unread_edid),
+ 	KUNIT_CASE(drm_test_dvbridge_hdmi14b_edid),
+ 	KUNIT_CASE(drm_test_dvbridge_hdmi14b_frames),
+ 	{}
+diff --git a/include/drm/drm_dvbridge.h b/include/drm/drm_dvbridge.h
+index 1d3f62e..a8f607d 100644
+--- a/include/drm/drm_dvbridge.h
++++ b/include/drm/drm_dvbridge.h
+@@ -21,6 +21,10 @@
+  *   one of 24 payload bytes (struct hdmi_dolby_hdmi14b_infoframe), with the HDMI VIC of 2160p24, 25
+  *   and 30, whose AVI InfoFrame then carries VIC 0. 42 of the 603 EDIDs of the host test ask for it,
+  *   41 of them with QS (the other has no CTA block).
++ * - Hades: a Dolby VSVDB of a version above 2, of any length: nothing public says what it asks for, so
++ *   no mode is taken from it. DVBRIDGE_DV_UNREAD_LAB with DVBRIDGE_DV_STANDARD_LAB sends such a
++ *   display the Standard tunnel as it is, up to 2160p30: a trial that a person starts, looks at and
++ *   ends. It needs that block to be the only one of an EDID read to its end, and QS.
+  * - Low-Latency in YCbCr 4:2:2 at 12 bits (drm_dvbridge_ll.h): version 2 with any interface, or the
+  *   12-byte version 1 block with the low-latency field 1. No display management version is needed.
+  * - 2160p50 and 2160p60: always with version 2; with version 1, its 2160p60 bit.
+@@ -82,6 +86,13 @@ enum drm_dvbridge_edid_result {
+  * reads it) before the walk stopped lets the source select the RGB quantization range.
+  */
+ struct drm_dvbridge_sink {
++	/*
++	 * Hades: the Dolby block is of a version above 2 and the only one of an EDID read to its end
++	 * (walked past that block, where the walk of the fields below stops), and QS anywhere in that
++	 * EDID: drm_dvbridge_sink_takes_unread()
++	 */
++	bool unread;
++	bool unread_qs;
+ 	enum drm_dvbridge_edid_result result;
+ 	/* Hades: the extension blocks that the walk skipped, of which nothing was taken */
+ 	unsigned int skipped;
+@@ -117,7 +128,8 @@ static inline bool __drm_dvbridge_same_db(const u8 *a, const u8 *b)
+ 
+ /*
+  * The walk of drm_dvbridge_edid_read(). past_version0: (Hades) a version 0 Dolby block does not stop
+- * it, for the HDMI 1.4b signal, which a version 0 block may ask for.
++ * it, for the HDMI 1.4b signal, which a version 0 block may ask for; nor does one of a version above
++ * 2, for the trial of such a display.
+  */
+ static inline void __drm_dvbridge_edid_walk(const u8 *edid, size_t size,
+ 					    struct drm_dvbridge_sink *sink, bool past_version0)
+@@ -128,6 +140,8 @@ static inline void __drm_dvbridge_edid_walk(const u8 *edid, size_t size,
+ 	const u8 *dolby = NULL;
+ 	enum drm_dvbridge_edid_result skipped = DRM_DVBRIDGE_EDID_NO_BLOCK;
+ 
++	sink->unread = false;
++	sink->unread_qs = false;
+ 	sink->result = DRM_DVBRIDGE_EDID_NONE;
+ 	sink->skipped = 0;
+ 	sink->version = 0;
+@@ -203,6 +217,12 @@ static inline void __drm_dvbridge_edid_walk(const u8 *edid, size_t size,
+ 					goto refused;
+ 				}
+ 				dolby = b + pos;
++				/* Hades: of a version above 2: named, nothing of it is read */
++				if (past_version0 && len >= 5 && data[4] >> 5 > 2) {
++					sink->unread = true;
++					pos += len + 1;
++					continue;
++				}
+ 				if (len < 11) {
+ 					sink->result = DRM_DVBRIDGE_EDID_SHORT;
+ 					goto refused;
+@@ -266,6 +286,12 @@ static inline void drm_dvbridge_edid_read(const u8 *edid, size_t size,
+ 		sink->hdmi14b_result = past.result;
+ 		return;
+ 	}
++	/* Hades: ... and past a block of a version above 2, short or not, for its trial */
++	if (sink->result == DRM_DVBRIDGE_EDID_SHORT || sink->result == DRM_DVBRIDGE_EDID_VERSION) {
++		__drm_dvbridge_edid_walk(edid, size, &past, true);
++		sink->unread = past.result == DRM_DVBRIDGE_EDID_TAKEN && past.unread;
++		sink->unread_qs = past.qs;
++	}
+ 	sink->hdmi14b = sink->result == DRM_DVBRIDGE_EDID_TAKEN && sink->hdmi14b;
+ 	sink->hdmi14b_p60 = sink->p60;
+ 	sink->hdmi14b_qs = sink->qs;
+@@ -354,6 +380,24 @@ static inline const char *drm_dvbridge_sink_takes_why(const struct drm_dvbridge_
+ 	return "the EDID has no video capability data block with QS, so the full range RGB of the tunnel's AVI InfoFrame cannot be signalled (CTA-861)";
+ }
+ 
++/*
++ * Hades: the Standard tunnel can be tried on the sink (DVBRIDGE_DV_UNREAD_LAB): its Dolby block is of a
++ * version above 2, and it has QS for the full range RGB of the AVI InfoFrame.
++ */
++static inline bool drm_dvbridge_sink_takes_unread(const struct drm_dvbridge_sink *sink)
++{
++	return sink->unread && sink->unread_qs;
++}
++
++/* Why drm_dvbridge_sink_takes_unread() is false, for the kernel log; NULL when it is true. */
++static inline const char *drm_dvbridge_sink_takes_unread_why(const struct drm_dvbridge_sink *sink)
++{
++	if (!sink->unread)
++		return "the EDID has no Dolby Vision block of a version above 2, or not that one alone";
++	return sink->unread_qs ? NULL :
++	       "the EDID has no video capability data block with QS, so the full range RGB of the tunnel's AVI InfoFrame cannot be signalled (CTA-861)";
++}
++
+ /*
+  * Hades: the sink takes the Standard tunnel with the HDMI 1.4b signal: its Dolby block asks for it,
+  * and QS for the full range RGB of the AVI InfoFrame.

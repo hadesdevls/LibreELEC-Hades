@@ -82,14 +82,14 @@ MUTANTS = (
 )
 
 
-def patch(src):
+def patch(src, names=FILES, made=MADE, what='send HDR10+ over DisplayPort'):
     tree = os.environ['RG_TREE']
     before = os.path.join(src, 'before')
-    for f in FILES:
+    for f in names:
         if os.path.exists(os.path.join(src, f)):
             os.makedirs(os.path.dirname(os.path.join(before, f)), exist_ok=True)
             shutil.copyfile(os.path.join(src, f), os.path.join(before, f))
-    wanted, files, parts, left = set(FILES), 0, 0, []
+    wanted, files, parts, left = set(names), 0, 0, []
     for d in DIRS:
         for p in sorted(glob.glob(os.path.join(tree, d, '*.patch'))):
             text = open(p, 'rb').read().decode('utf-8', 'surrogateescape')
@@ -98,7 +98,7 @@ def patch(src):
                      for x in re.split(r'(?m)^(?=--- [^\n]*\n\+\+\+ )', text)[1:]
                      if re.match(r'--- [^\n]*\n\+\+\+ (\S+)', x).group(1).split('/', 1)[-1] in wanted]
             files += bool(found)
-            makes = any('\n+' + MADE in x for x in found)
+            makes = any('\n+' + made in x for x in found)
             if makes:
                 left.append(os.path.basename(p))
             for x in found:
@@ -111,9 +111,9 @@ def patch(src):
                                                               r.stdout.decode(errors='replace')[:300]))
                 parts += 1
     if len(left) != 1:
-        sys.exit('PATCH FAILED: %d patches send HDR10+ over DisplayPort: %s' % (len(left), left))
+        sys.exit('PATCH FAILED: %d patches %s: %s' % (len(left), what, left))
     print('patches: %d change the %d files, %d parts applied with -F0; before: without %s'
-          % (files, len(FILES), parts, left[0]))
+          % (files, len(names), parts, left[0]))
 
 
 def func(src, name):
@@ -212,7 +212,9 @@ def check(src, mutant):
         sys.exit(1 if failed else 0)
 
 
-if len(sys.argv) >= 3 and sys.argv[1] == 'patch':
+if __name__ != '__main__':
+    pass  # (dv_unread.py takes patch() and func())
+elif len(sys.argv) >= 3 and sys.argv[1] == 'patch':
     patch(sys.argv[2])
 elif len(sys.argv) in (3, 4) and sys.argv[1] == 'check':
     check(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None)
