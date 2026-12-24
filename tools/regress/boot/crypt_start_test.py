@@ -12,9 +12,14 @@ gives what it kept in the same computer, and nothing in another one or once it w
   tpm        opened by itself on the computer where it was encrypted; on another one the recovery key is asked for, and that one
              can be remembered too; and the other computers are forgotten
   pin        a PIN of the first ones that anybody tries is refused; a wrong one waits; with the TPM, without it, and changed for
-             opening by itself; a cut that leaves the PIN of before, which is the one that opens it and has to go
+             opening by itself, with a yes; a cut that leaves the PIN of before, which is the one that opens it and has to go;
+             and nothing that opens it without the PIN is left in the boot partition, nor in its free space
+  forged     what whoever has the drive in the hands can write in it: in the state, that the encryption is to be taken off, or
+             that it is to open by itself, is done only with a yes at the computer (as where an add-on asks for it); and a
+             header with a cipher that does not encrypt is not opened
   recovery   a new recovery key, and the one of before no longer opens it
-  pause      the conversion stopped at the computer, the storage used half converted, and gone on with in the next start
+  pause      the conversion stopped at the computer, the storage used half converted, and gone on with in the next start; but not
+             one that nobody with a key of the storage began
   closed     Back at the question: a start without the storage, and nothing of it changed; so is one that cannot be opened
   allowed    a system that was allowed at the computer: the TPM gives it nothing
   room       a boot partition without room, and one that fills up before the end: not begun, and said; so with the way back
@@ -260,6 +265,21 @@ class Home:
     def results(self):
         return re.findall(r'^RESULT (.*)$', self.pc.log, re.M)
 
+    def says(self, more):
+        """the state in the boot partition with these words more, as a cut leaves them, or somebody with the drive in the hands"""
+        for n in 'hades-crypt', 'hades-crypt.2':
+            text = self.pc.read(n).decode().split('\n\n', 1)[1].rsplit('end ', 1)[0]
+            self.pc.write(n, decision('hades-crypt', text + more))
+
+    def leaves(self):
+        """something in the free space of the boot partition, as a cut leaves what was being written: whether it is there"""
+        words = os.urandom(32)
+        self.pc.write('left', words * 700)
+        self.pc.write('left', None)
+        if words not in get(self.pc.flash):
+            raise RuntimeError('nothing is left in the free space')
+        return lambda: words in get(self.pc.flash)
+
     def whole(self):
         """what must be true of a storage in every start that has it"""
         return self.said('DATA') == self.w.sums and self.said('FSCK') == '0' and int(self.said('SIZE')) > 850
@@ -277,6 +297,21 @@ PLAIN, OPEN = ('none', '/dev/ubdb', True), '/dev/mapper/hades-storage'
 
 def opened(how):
     return f'open {how}', OPEN, True
+
+
+def forge(path, change):
+    """the two headers of a LUKS2 with their JSON changed, and their sums right: all that somebody with the drive needs"""
+    with open(path, 'r+b') as f:
+        for at in 0, 64 << 10:
+            f.seek(at)
+            h = f.read(64 << 10)
+            j = json.loads(h[4096:].split(b'\0')[0])
+            change(j)
+            h = bytearray(h[:4096] + json.dumps(j, separators=(',', ':')).encode().ljust(len(h) - 4096, b'\0'))
+            h[448:512] = bytes(64)
+            h[448:480] = hashlib.sha256(h).digest()
+            f.seek(at)
+            f.write(h)
 
 
 def heads(path):
@@ -308,12 +343,13 @@ def whole(g):
     with open(h.pc.disk, 'rb') as f:
         g.check('nothing of what was on the disk is in the clear, of its files or of its lists', (0, True), (len(was & heads(h.pc.disk)), f.read(6) == b'LUKS\xba\xbe'))
     # (as a cut in the last write of the boot partition leaves it)
-    for n in 'hades-crypt.2.new', 'hades-crypt.header.new':
+    for n in 'hades-crypt.2.new', 'hades-crypt.header.new', 'hades-crypt.fill':
         h.pc.write(n, os.urandom(9000))
     g.check('the next start asks for the key, and opens it', ('A', opened('recovery'), [0]),
             (h.start((EMPTY_KEY, key), then=g.w.request('decrypt')), h.state(), h.pc.typed))
     g.check('... and what a cut left of a file is gone', 'hades-crypt hades-crypt.2 hades-crypt.header', h.said('FLASH'))
-    g.check('the encryption taken off', ('A', PLAIN, ['crypt: off'], '', ()), (h.start((EMPTY_KEY, key)), h.state(), h.results(), h.said('FLASH'), h.about()))
+    g.check('the encryption taken off, with a yes', ('A', PLAIN, ['crypt: off'], '', (), [0, 1]),
+            (h.start((EMPTY_KEY, key), (YES, 'E')), h.state(), h.results(), h.said('FLASH'), h.about(), h.pc.typed))
     g.check('and the next start asks nothing', ('A', PLAIN, []), (h.start((EMPTY_KEY, key)), h.state(), h.pc.typed))
 
 
@@ -354,8 +390,8 @@ def tpm(g):
     h.tpm, h.board = 'second', 'two'
     g.check('... the second one asks', ('A', opened('recovery'), [0, 1]), (h.start((EMPTY_KEY, key), (YES, 'B')), h.state(), h.pc.typed))
     h.tpm, h.board = 'first-after-a-firmware-update', 'one'
-    g.check('the TPM of the first one no longer gives it: asked for once, with why, and kept again', ('A', opened('recovery'), [0], True),
-            (h.start((EMPTY_KEY, key), (YES, 'B')), h.state(), h.pc.typed, 'opened it by itself before' in h.pc.log))
+    g.check('the TPM of the first one no longer gives it: asked for once, with why, and kept again with a yes', ('A', opened('recovery'), [0, 1], True),
+            (h.start((EMPTY_KEY, key), (YES, 'E')), h.state(), h.pc.typed, 'opened it by itself before' in h.pc.log))
     g.check('... and the next start asks nothing', ('A', opened('tpm'), []), (h.start((EMPTY_KEY, key)), h.state(), h.pc.typed))
     g.check('nothing of the key is in the log', True, h.keeps_quiet(g.w.key))
 
@@ -368,15 +404,22 @@ def pin(g):
             (got, h.results(), h.whole(), h.pc.typed))
     g.check('... each one said', (True, True), tuple(w in h.pc.log for w in ('one of the first that anybody tries', 'They are not the same')))
     g.check('nothing of the PIN or of the key is in the log', True, h.logs('a PIN opens the storage from now on') and h.keeps_quiet(good, g.w.key))
+    g.check('what the TPM kept of the recovery key meanwhile is nowhere in the boot partition', False,
+            g.w.m.recovery_bytes(g.w.key).hex().encode() in get(h.pc.flash))
     g.check('the next start asks for the PIN, a wrong one is said, and it opens', ('A', opened('pin'), [0, 0], True, ('pin', 0, '')),
             (h.start((EMPTY_PIN, ['9999999999E', good + 'E'])), h.state(), h.pc.typed, 'That is not the PIN' in h.pc.log, h.about()))
     h.tpm = ''
     g.check('without that TPM the PIN is not even asked for: the recovery key is', ('A', opened('recovery'), [1]),
             (h.start((EMPTY_PIN, good + 'E'), (EMPTY_KEY, key)), h.state(), h.pc.typed))
-    h.tpm = 'first'
+    h.tpm, h.board = 'second', 'two'
+    g.check('on another computer, a yes to a PIN and then none: it does not open by itself there', ('A', opened('recovery'), [0, 1, 2], ('ask', 1, '')),
+            (h.start((EMPTY_KEY, key), (YES, 'E'), (EMPTY_PIN, 'B')), h.state(), h.pc.typed, h.about()))
+    h.tpm, h.board = 'first', 'one'
     ask_pin = (EMPTY_PIN, good + 'E')
     h.start(ask_pin, then=g.w.request('door', door='tpm'))
-    g.check('changed to open by itself', ('A', ['crypt: opens tpm'], [0]), (h.start(ask_pin), h.results(), h.pc.typed))
+    g.check('to open by itself is asked again there: Back, and the PIN stays', ('A', opened('pin'), ['crypt: not typed'], [0, 1]),
+            (h.start(ask_pin, (YES, 'B'), then=g.w.request('door', door='tpm')), h.state(), h.results(), h.pc.typed))
+    g.check('changed to open by itself, with a yes', ('A', ['crypt: opens tpm'], [0, 1]), (h.start(ask_pin, (YES, 'E')), h.results(), h.pc.typed))
     g.check('... which it does, and no PIN is left', ('A', opened('tpm'), []), (h.start(ask_pin, then=g.w.request('door', door='pin')), h.state(), h.pc.typed))
     g.check('and back to a PIN, another one', ('A', ['crypt: opens pin'], [0, 0]), (h.start((EMPTY_PIN, new + 'E')), h.results(), h.pc.typed))
     g.check('... which is asked for: it no longer opens by itself', ('A', opened('pin'), [0]),
@@ -392,14 +435,14 @@ def pin(g):
     def cut_at(name, more):
         other = copy.copy(h)
         other.pc = h.pc.copy(f'{os.path.basename(h.pc.dir)[3:]}-{name}')
-        for n in 'hades-crypt', 'hades-crypt.2':
-            text = other.pc.read(n).decode().split('\n\n', 1)[1].rsplit('end ', 1)[0]
-            other.pc.write(n, decision('hades-crypt', text + more))
+        other.says(more)
         return other
 
     other = cut_at('door', 'door ask\ncopy old\n')
+    left = other.leaves()
     g.check('a cut left the PIN of before, which opens it and goes', ('A', opened('pin'), [0], ('ask', 0, '')),
             (other.start((EMPTY_PIN, good + 'E')), other.state(), other.pc.typed, other.about()))
+    g.check('... with what it left in the free space of the boot partition', (False, 'hades-crypt hades-crypt.2 hades-crypt.header'), (left(), other.said('FLASH')))
     g.check('... and the next start does not ask for it', ('A', opened('recovery'), [1]),
             (other.start((EMPTY_PIN, good + 'E'), (EMPTY_KEY, key)), other.state(), other.pc.typed))
     other.pc.gone()
@@ -412,6 +455,38 @@ def pin(g):
     got = h.start((EMPTY_PIN, '7777777777E'), (EMPTY_KEY, key), timeout=600)
     g.check('five wrong ones: the recovery key is asked for, and nothing is lost', ('A', opened('recovery'), 6), (got, h.state(), len(h.pc.typed)))
     g.check('... each one after a longer wait', ['2', '5', '15', '30'], re.findall(r'The next try is in (\d+) seconds', h.pc.log))
+
+
+def forged(g):
+    h, key, good = Home(g, tpm='first'), g.w.key + 'E', '8352907146'
+    # (as a cut before the first write leaves it, but for what the TPM kept of the key: only the boot partition says it)
+    text = f'uuid {uuid_of(h.pc.disk)}\ndo encrypt\nstep room\ndoor tpm\nsalt {g.w.salt}\nsum {g.w.m.check_sum(g.w.salt, g.w.key)}\n'
+    for n in 'hades-crypt', 'hades-crypt.2':
+        h.pc.write(n, decision('hades-crypt', text))
+    left = h.leaves()
+    g.check('an encryption gone on with: the key is typed again, and to open by itself is asked', ('A', True, [0, 1], ('tpm', 0, '')),
+            (h.start((EMPTY_KEY, key), (YES, 'E')), h.whole(), h.pc.typed, h.about()))
+    g.check('... and what the cut left in the free space of the boot partition is gone', False, left())
+    h.start(then=g.w.request('decrypt'))
+    g.check('the encryption is not taken off without a yes: Back', ('A', opened('tpm'), ['crypt: not typed'], [0], True),
+            (h.start((YES, 'B')), h.state(), h.results(), h.pc.typed, 'Take the encryption off?' in h.pc.log))
+    h.says('do decrypt\nstep room\n')
+    g.check('nor where the boot partition says that it was begun, with nobody there', ('A', opened('tpm'), ['crypt: not typed'] * 2, ('tpm', 0, '')),
+            (h.start(), h.state(), h.results(), h.about()))
+    head = get(h.pc.disk)[:128 << 10]
+    forge(h.pc.disk, lambda j: j['segments']['0'].update(encryption='cipher_null-ecb'))
+    was = md5_of(h.pc.disk)
+    g.check('a header with a cipher that does not encrypt: said, not opened, and nothing written', ('A', 'failed', 'none', True, True),
+            (h.start(('OK or Enter: go on', 'E')), *h.state()[:2], md5_of(h.pc.disk) == was, h.logs('the header of the storage has another cipher')))
+    with open(h.pc.disk, 'r+b') as f:
+        f.write(head)
+    h.start(then=g.w.request('door', door='pin'))
+    h.start((EMPTY_PIN, good + 'E'))
+    h.says('do encrypt\nstep keys\ndoor tpm\n')
+    g.check('a storage with a PIN, and a boot partition that says that it is to open by itself: Back', ('A', opened('pin'), [0, 1]),
+            (h.start((EMPTY_PIN, good + 'E'), (YES, 'B')), h.state(), h.pc.typed))
+    g.check('... and the next start asks for the PIN', ('A', opened('pin'), [0], ('pin', 0, '')),
+            (h.start((EMPTY_PIN, good + 'E')), h.state(), h.pc.typed, h.about()))
 
 
 def recovery(g):
@@ -434,6 +509,22 @@ def pause(g):
     state = h.pc.read('hades-crypt').decode()
     g.check('stopped at the computer: the storage is used half converted', ('A', opened('recovery'), True, [0, 1], ('ask', 0, 'encrypt')),
             (got, h.state()[:2] + (h.whole_data(),), 'step convert' in state, h.pc.typed, h.about()))
+
+    # (a conversion of before, or of the other way round, that somebody wrote into the header: the proof that it was begun by who
+    # has a key is not there, and the first version of it had none)
+    def unsigned(j):
+        slot = next(n for n, k in j['keyslots'].items() if k['type'] == 'reencrypt')
+        j['digests'] = {n: d for n, d in j['digests'].items() if slot not in d['keyslots']}
+        j['config']['requirements']['mandatory'] = ['online-reencrypt']
+
+    other = copy.copy(h)
+    other.pc = h.pc.copy(os.path.basename(h.pc.dir)[3:] + '-unsigned')
+    forge(other.pc.disk, unsigned)
+    was = md5_of(other.pc.disk)
+    g.check('one that nobody with its key began is not gone on with, nor opened, and nothing is written', ('A', 'failed', 'none', True, True),
+            (other.start((EMPTY_KEY, key), ('OK or Enter: go on', 'E')), *other.state()[:2], md5_of(other.pc.disk) == was,
+             other.logs('the header of the storage has a conversion that nobody with its key began')))
+    other.pc.gone()
     g.check('the next start goes on to the end', ('A', opened('recovery'), ['crypt: encrypted ask']), (h.start((EMPTY_KEY, key)), h.state(), h.results()))
 
 
@@ -499,7 +590,7 @@ def room(g):
     text = f'uuid {uuid_of(h.pc.disk)}\non yes\ndo decrypt\nstep room\n'
     for n in 'hades-crypt', 'hades-crypt.2':
         h.pc.write(n, decision('hades-crypt', text))
-    got = h.start((EMPTY_KEY, key))
+    got = h.start((EMPTY_KEY, key), (YES, 'E'))
     g.check('one that filled up before its first write: the encryption stays, all is whole, and said', ('A', opened('recovery')[:2] + (True,), True, files),
             (got, h.state()[:2] + (h.whole_data(),), h.logs('the encryption stays: '), h.said('FLASH')))
 
@@ -586,6 +677,19 @@ def parts(g):
     luks.sweep()
     m.cryptsetup = real
     g.check('a token whose key slot is gone goes too, and no other', [('token', 'remove', '--token-id', '1', 'dev')], took)
+
+    # (what opens it on another computer says nothing of this one: a cut before this one kept its key leaves the PIN)
+    gone = []
+    for whose in 'other', 'this':
+        real, m.Luks = m.Luks, lambda *_, whose=whose: types.SimpleNamespace(
+            tokens=lambda kind=None: [x for x in ((0, {'type': 'hades-pin', 'keyslots': ['1'], 'computer': 'this'}),
+                                                  (1, {'type': 'hades-tpm', 'keyslots': ['2'], 'computer': whose})) if kind in (None, x[1]['type'][6:])],
+            forget=lambda n, slots: gone.append((whose, n)))
+        s = object.__new__(m.Storage)
+        s.dev, s.state, s.computer = path, {'do': 'encrypt'}, lambda: 'this'
+        s.other_doors('tpm')
+        m.Luks = real
+    g.check('the PIN goes where this computer opens it by itself, not where another one does', [('this', 0)], gone)
 
     # (the first block of the ext4 half written: 1 has its time and its number of mounts, 2 its checksum)
     top, told = path + '-d', []
@@ -681,7 +785,7 @@ def md5_of(path):
     return hashlib.md5(get(path)).hexdigest()
 
 
-GROUPS = {f.__name__: f for f in (whole, typed, tpm, pin, recovery, pause, closed, allowed, room, reset, before, parts)}
+GROUPS = {f.__name__: f for f in (whole, typed, tpm, pin, forged, recovery, pause, closed, allowed, room, reset, before, parts)}
 MUTANTS = (
     ('P1', P, 'typed', 'any recovery key is taken for the one that was written down', '        if hmac.compare_digest(check_sum(salt, got), want):\n',
      '        if got:\n'),
@@ -701,7 +805,7 @@ MUTANTS = (
     ('P14', P, 'whole', 'what a cut left of a file stays in the boot partition', "    if not st.get('do'):\n        tidy()\n", ''),
     ('P15', P, 'room', 'the way back begun without looking at the boot partition', "    if r['do'] == 'decrypt' and flash_free() < BACK_ROOM:", '    if False:'),
     ('P16', P, 'room', 'the header of a way back that was given up stays in the boot partition',
-     "            with flash_open():\n                flash_drop(OUTSIDE, LIST)\n            log(", '            log('),
+     "        with flash_open():\n            flash_drop(OUTSIDE, LIST)\n        log(", '        log('),
     ('P17', P, 'parts', 'the copy of the first block is used again after it was erased in part', '        if read_at(self.dev, 0, 6) == MAGIC:\n            first = read_at(self.dev, last, BLOCK)\n',
      "        first = read_at(self.dev, last, BLOCK)\n        if read_at(self.dev, 0, 6) == MAGIC or first[1080:1082] == b'\\x53\\xef':\n"),
     ('P18', P, 'parts', 'a key is asked for where none is left', "        if not any(k.get('type') == 'luks2'", "        if False and not any(k.get('type') == 'luks2'"),
@@ -713,6 +817,22 @@ MUTANTS = (
     ('P23', P, 'parts', 'its journal is played back, and the ext4 is not checked', '    for _ in range(3):\n        got = run(', '    for _ in range(1):\n        got = run('),
     ('P21', P, 'pin', 'the storage is opened after the key that opened it is gone', "        s.open()\n        try:\n", "        try:\n"),
     ('P22', P, 'pin', 'after a new PIN, the one that is gone is used', "            self.key = new\n            self.remember()\n", "            pass\n"),
+    ('P26', P, 'forged', 'the encryption is taken off because the boot partition says so', "        if not sure(s, 'decrypt'):\n            s.stays('not typed')\n", ''),
+    ('P27', P, 'forged', 'the encryption is taken off because an add-on asks for it', "        if not sure(s, 'decrypt'):\n            return 'not typed'\n", ''),
+    ('P28', P, 'pin', 'it opens by itself because an add-on asks for it', " and s.by != 'tpm' and not sure(s, 'tpm'):", ' and False:'),
+    ('P29', P, 'forged', 'it opens by itself because the boot partition says so', "os.path.exists(ASKED) or sure(self, 'tpm'))", 'True)'),
+    ('P30', P, 'tpm', 'it opens by itself again because the header says that it did', '        if s.ask().yes(34812, [34841 if pin else 34831]):',
+     '        if s.was_here and not pin or s.ask().yes(34812, [34841 if pin else 34831]):'),
+    ('P31', P, 'forged', 'any cipher is taken', "            raise Failed('the header of the storage has another cipher')\n", '            pass\n'),
+    ('P32', P, 'pause', 'a conversion that nobody with its key began is gone on with', '        if begun and not (proven and all(', '        if False and not (proven and all('),
+    ('P33', P, 'pin', 'what the TPM kept of the recovery key is taken away, and not written over',
+     "            with flash_open():\n                flash_drop(RECORD)\n            self.sweep()\n",
+     "            with flash_open(), contextlib.suppress(OSError):\n                os.unlink(RECORD)\n            self.sweep()\n"),
+    ('P34', P, 'forged', 'what a cut left in the free space of the boot partition stays', '            flash_sweep()\n', '            pass\n'),
+    ('P35', P, 'pin', 'what a cut in a change of the keys left there stays', "    if cut:\n", '    if False:\n'),
+    ('P36', P, 'pin', 'without the PIN that was asked for, it opens by itself', '            elif not pin:\n', '            else:\n'),
+    ('P37', P, 'parts', 'the PIN goes because another computer opens it by itself', "any(t.get('computer') in (None, self.computer()) for _, t in luks.tokens(door)):",
+     'luks.tokens(door):'),
     ('I1', I, 'allowed', 'the TPM gives the key to a system that was allowed at the computer', '    once | always)\n      hades-tpm close', '    never)\n      hades-tpm close'),
     ('I2', I, 'closed', 'a start without the storage tries to mount it', '    disk="" LIVE=yes\n  elif [ "$dev"', '    LIVE=no\n  elif [ "$dev"'),
     ('I3', I, 'before', 'an update that could not open the storage', '  if [ -n "$HADES_CRYPT_PART" ] && [ ! -f /update$HADES_CRYPT_PROG ]; then', '  if false; then'),

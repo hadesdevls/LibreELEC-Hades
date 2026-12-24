@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades (3.0): the encryption of the storage in the LibreELEC settings add-on (LibreELEC-settings-9947): its strings in
+# Hades (3.0): the encryption of the storage in the LibreELEC settings add-on (LibreELEC-settings-9956): its strings in
 # every language, those of the screens of the start among them, with the English of hades-crypt; what the page shows in each
 # state; what is said and asked before anything is, with a way out at each step that leaves nothing asked for; a recovery
 # key that is seen again until it is written down, and that neither the log nor a file has; the choices of a computer

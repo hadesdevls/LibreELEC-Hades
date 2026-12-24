@@ -395,9 +395,10 @@
 #   cryptstart   (3.0) a storage that a person encrypts, in the lab of systemstart (crypt_start_test.py): the init and
 #                hades-crypt of the tree with the real cryptsetup, device mapper and ext4, on a storage with data that is
 #                compared file by file: encrypted, opened by the TPM, by a PIN and by the recovery key, on this computer and
-#                on another, stopped half way, reset, and taken off again; a start that does not open it; a boot partition
-#                without room; and a system of before. The person types on an input device of that kernel. Each of its 31
-#                mutations (of hades-crypt and of the init) must fail a check. About 40 minutes with REGRESS_JOBS=4
+#                on another, stopped half way, reset, and taken off again; what somebody with the drive wrote in its header or
+#                in the boot partition, or an add-on asks for; a start that does not open it; a boot partition without room;
+#                and a system of before. The person types on an input device of that kernel. Each of its 43 mutations (of
+#                hades-crypt and of the init) must fail a check. About an hour with REGRESS_JOBS=4
 #   cryptcut     (3.0) the power cut while a storage with data is encrypted, while the encryption is taken off and while
 #                what opens it changes (crypt_cut_test.py): what was written and not flushed is there or not, whichever, the
 #                last write whole or torn, and one start in four that goes on with it is cut too. No file is lost, and one

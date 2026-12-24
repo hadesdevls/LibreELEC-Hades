@@ -11,7 +11,8 @@ of that disk, all, or only some of them, whichever (a drive keeps no order betwe
 the last one whole, or torn (a drive writes by sectors of 512: some of them are there, whichever). The next start, with that
 person at the computer, must end what was begun or have it as before, and every file is compared. One in four of those starts
 is cut too, and so on. The cases:
-  encrypt   a storage with data, encrypted
+  encrypt   a storage with data, encrypted, on a computer whose TPM keeps the recovery key until its end: after it, nothing of
+            that is in the boot partition, nor in its free space
   decrypt   the way back
   keys      a new recovery key, and a PIN in the place of opening by itself: one of the two opens it, always, and no key is
             left that nothing names
@@ -64,7 +65,10 @@ class Log:
                 at += n if chr(what) == 'W' else 0
         # (the ones that matter most: the boot partition, and the headers)
         # (flushes: the last write before each flush, where the most is still to be flushed)
-        self.few = [i for i in self.writes if self.ops[i][1] == FLASH or self.ops[i][2] < 5 * MIB]
+        # (but for the zeros over its free space, after a cut, which are many and take the place of nothing)
+        with open(path, 'rb') as f:
+            self.few = [i for i in self.writes for what, file, where, n, at in [self.ops[i]] if (file == FLASH or where < 5 * MIB) and not (
+                file == FLASH and what == 'W' and n >= 1 << 16 and not any(os.pread(f.fileno(), 4096, at)))]
         self.places = {}
 
     def find_places(self, size, way):
@@ -240,17 +244,17 @@ class Case:
         self.g, self.key, self.new = Group(w, name), w.key + 'E', w.other + 'E'
         self.pin, self.fell = '8352907146E', collections.Counter()
         # (with the check of the disks at each start, as in an image: a cut leaves a FAT to mend)
-        h = self.h = Home(self.g, tpm='first' if name == 'keys' else '', fsck=True)
+        h = self.h = Home(self.g, tpm='' if name == 'decrypt' else 'first', fsck=True)
         h.pc.mem = 1024
         if name == 'encrypt':
             h.ask('encrypt', w.key, door='ask')
-            self.types = ((EMPTY_KEY, self.key),)
+            self.types = ((EMPTY_KEY, self.key), (YES, 'B'))
         else:
             h.ask('encrypt', w.key, door='tpm' if name == 'keys' else 'ask')
             got = h.start((EMPTY_KEY, self.key), then=w.request('decrypt') if name == 'decrypt' else w.request('recovery', w.other))
             if got != 'A' or not h.whole():
                 raise RuntimeError(f'it does not begin: {got} {h.pc.log[-800:]}')
-            self.types = ((EMPTY_KEY, self.key),) if name == 'decrypt' else ((EMPTY_KEY, [self.new, self.key]), (YES, 'B'))
+            self.types = ((EMPTY_KEY, self.key), (YES, 'E')) if name == 'decrypt' else ((EMPTY_KEY, [self.new, self.key]), (YES, 'B'))
         self.path = w.lab.path(name + '.log')
         self.logs = [self.record(h, self.path)]
         if name == 'keys':
@@ -297,7 +301,7 @@ class Case:
             return f'the storage: {h.said("DATA") == self.w.sums} fsck {h.said("FSCK")} size {h.said("SIZE")}'
         state, files = h.state()[:2], h.said('FLASH').split()
         kept = h.pc.read('hades-crypt') or b''
-        if re.search(rb'^(do|step|list|record|slot|at|then-\S+) ', kept, re.M):
+        if re.search(rb'^(do|step|list|slot|at|sweep|then-\S+) ', kept, re.M):
             return f'it is not at its end: {kept!r}'
         plain = state == ('none', '/dev/ubdb')
         if self.name in ('encrypt', 'decrypt'):
@@ -305,6 +309,8 @@ class Case:
                 return f'opened: {state}'
             if set(files) - ({'hades-crypt', 'hades-crypt.2', 'hades-crypt.header'} if not plain else set()):
                 return f'left in the boot partition: {files}'
+            if self.name == 'encrypt' and self.w.m.recovery_bytes(self.w.key).hex().encode() in get(h.pc.flash, -1):
+                return 'what the TPM kept of the recovery key is still in the boot partition'
             return None
         if state[1] != OPEN:
             return f'opened: {state}'
