@@ -13,6 +13,7 @@
 
 #include "settings/HadesProfiles.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <optional>
@@ -32,6 +33,8 @@ static void Need(bool ok, const std::string& what)
     ++g_failed;
     std::printf("FAIL: %s\n", what.c_str());
   }
+  else
+    std::printf("ok: %s\n", what.c_str());
 }
 
 static std::map<std::string, int> g_now{{"videoscreen.hadesdvcm40", 0}, {"videoscreen.hadesdvexpand", 0}};
@@ -65,8 +68,98 @@ static P::Chosen Name(const std::string& name)
   return P::Chosen{false, name};
 }
 
+// A repeatable key for each rule under test. Kodi uses its digest of the same single-rule text.
+static std::vector<std::string> g_rules;
+static unsigned int g_lookups = 0;
+static std::string Variant(const P::Profile& profile)
+{
+  ++g_lookups;
+  const auto text = P::Serialize({profile});
+  auto it = std::find(g_rules.begin(), g_rules.end(), text);
+  if (it == g_rules.end())
+  {
+    g_rules.push_back(text);
+    return Key(g_rules.size());
+  }
+  return Key(1 + (it - g_rules.begin()));
+}
+
+static void CheckNamesakes()
+{
+  auto profiles = P::Parse("v1;Night,any,*,*,videoscreen.hadesdvcm40=1;"
+                           "Night,any,*,*,videoscreen.hadesdvcm40=2;"
+                           "Day,any,*,*,videoscreen.hadesdvcm40=3").value();
+  int selected = 100;
+  const auto choices = P::ManualChoices(profiles, Name("Night"), Variant, selected);
+  Need(choices.size() == 3 && selected == 0, "a name alone still picks the first matching profile");
+  Need(choices.size() == 3 && choices[2] == Name("Day") && g_lookups == 2,
+       "only namesakes need a second key");
+  // Build the expected choices independently. A faulty menu must not skip the file checks.
+  const P::Chosen first{false, "Night", Variant(profiles[0])};
+  const P::Chosen second{false, "Night", Variant(profiles[1])};
+  Need(!(first == second) && choices == std::vector<P::Chosen>{first, second, Name("Day")},
+       "two different profiles with one name are separate choices");
+  Need(P::ManualChoices(profiles, second, Variant, selected) == choices && selected == 1,
+       "the menu highlights the chosen profile, even when another has the same name");
+  P::CChosenMemory saved;
+  const std::string film = Key(20);
+  Need(saved.Keep(film, first) && saved.Keep(film, second), "switch between two namesakes");
+  Need(saved.Text() == film + " @" + second.variant + "=Night\n", "one unambiguous entry per film");
+  P::CChosenMemory reopened;
+  reopened.Parse(saved.Text());
+  const auto choice = reopened.Find(film);
+  Need(choice == second && !reopened.Keep(film, second), "read back without an extra write");
+  const int forced = P::ForcedOf(choice, profiles, nullptr, Variant);
+  Need(forced == 1, "the second profile can be chosen by hand");
+  const auto result = P::Decide(P::Facts{}, profiles, true, Valid, Now, forced);
+  Need(result.forced && P::ValueFor(result, "videoscreen.hadesdvcm40") == 2,
+       "the picture uses the setting of the row selected");
+  std::swap(profiles[0], profiles[1]);
+  profiles[2].video.width = 3840;
+  Need(P::ForcedOf(choice, profiles, nullptr, Variant) == 0, "move a rule and change a different rule");
+  profiles.erase(profiles.begin() + 1);
+  Need(P::ForcedOf(choice, profiles, nullptr, Variant) == 0, "the chosen rule remains as the only one");
+  Need(P::ForcedOf(first, profiles, nullptr, Variant) == -1,
+       "a removed rule cannot redirect a film to its namesake");
+  profiles.front().sets.front().value = 4;
+  std::string why;
+  Need(P::ForcedOf(choice, profiles, &why, Variant) == -1 && !why.empty(),
+       "a missing variant goes back to automatic with a reason");
+  g_lookups = 0;
+  const auto unique = P::ManualChoices(profiles, Name("Day"), Variant, selected);
+  Need(unique.size() == 2 && selected == 1 && !g_lookups,
+       "existing unique names use no additional keys");
+  profiles.insert(profiles.begin(), P::Profile(profiles.front()));
+  const auto folded = P::ManualChoices(profiles, Name("Day"), Variant, selected);
+  Need(folded.size() == 2 && selected == 1 && folded[1] == Name("Day"),
+       "an identical rule appears once and the next row keeps its selection");
+  P::ManualChoices(profiles, std::nullopt, Variant, selected);
+  Need(selected == -1, "the menu preserves automatic");
+  P::ManualChoices(profiles, P::Chosen{true, {}}, Variant, selected);
+  Need(selected == P::NO_PROFILE, "the menu preserves none");
+
+  const auto invalid = [&](const std::string& payload) { return Read(film + " " + payload + "\n") == 0; };
+  Need(invalid("@" + std::string(64, 'g') + "=Night"), "reject a non-hex profile key");
+  Need(invalid("@" + Key(1).substr(1) + "=Night") && invalid("@" + Key(1) + "0=Night"),
+       "reject short and long profile keys");
+  Need(invalid("@" + Key(1) + "-") && invalid("@" + Key(1) + "=") &&
+           invalid("@" + Key(1) + "=Night%00") && invalid("@" + Key(1) + "=%5Btag%5D"),
+       "a key requires a valid name");
+  Need(!reopened.Keep(film, P::Chosen{false, "Night", "short"}) &&
+           !reopened.Keep(film, P::Chosen{true, {}, Key(1)}) && reopened.Find(film) == second,
+       "invalid choices cannot replace the saved preference");
+  P::CChosenMemory accents;
+  auto named = second;
+  named.name = "Noche = @ \xC3\xB1";
+  const bool kept = accents.Keep(film, named);
+  accents.Parse(accents.Text());
+  Need(kept && accents.Find(film) == named, "an encoded name is independent of its variant");
+  Need(reopened.Keep(film, std::nullopt) && !reopened.Find(film), "automatic forgets the chosen variant");
+}
+
 int main()
 {
+  CheckNamesakes();
   const std::vector<P::Profile> list =
       *P::Parse("v1;Films,dv,*,*,videoscreen.hadesdvcm40=2;Night,any,*,*,videoscreen.hadesdvexpand=1");
   const std::vector<P::Profile> moved =

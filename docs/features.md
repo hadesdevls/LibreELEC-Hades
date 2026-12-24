@@ -197,7 +197,7 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 The rate is the one Kodi first gives the video renderer. When Kodi detects interlacing and presents 25 frames per second as 50, choose 50. For 29.97 presented as 59.94, choose 59.94. The display can refresh at another rate. A condition that needs an unknown value cannot match. Later changes in the picture or its timing do not switch profiles.
 
-**For one film.** *Picture profile (this video)* in the player's video settings takes priority. *None* uses the saved settings and *Automatic* goes back to the rules. A change to processing set up at the start of the video takes effect the next time you play it.
+**For one film.** *Picture profile (this video)* in the player's video settings takes priority. *None* uses the saved settings and *Automatic* goes back to the rules. When different profiles share a name, the menu numbers the choices. The player remembers which one you picked even if you move it. Editing or removing that particular rule returns the film to automatic selection. Earlier choices saved by name still use the first match. A change to processing set up at the start of the video takes effect the next time you play it.
 
 **Moving profiles.** Lists without the new conditions still use the previous file format. A list using any new condition requires Hades 2.1 or later. Older versions decline that whole file.
 

@@ -1604,7 +1604,7 @@ pass_re() {
     scopes|scopes_gl) echo '^PASSED$' ;;
     scopes_src) echo '^SCOPES-SRC PASSED$' ;;
     profilesio) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
-    chosen) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
+    chosen) echo '^ALL PASSED: 48 of 48$' ;;
     chosen_src) echo '^CHOSEN-SRC PASSED$' ;;
     summary) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     summary_src) echo '^SUMMARY-SRC PASSED$' ;;
@@ -1801,6 +1801,10 @@ check_built() {
     v=$(rg_exact_checks "$L" 20 0 "SCOPEDRAWER PASSED (0 failed)")
   elif [ "$t" = scopesdr ]; then
     v=$(rg_exact_checks "$L" 36 0 "SCOPESDR PASSED (0 failed)")
+  elif [ "$t" = chosen ]; then
+    v=$(rg_exact_checks "$L" 48 0 "ALL PASSED: 48 of 48")
+  elif [ "$t" = chosen_src ]; then
+    v=$(rg_exact_checks "$L" 16 0 "CHOSEN-SRC PASSED")
   elif [ "$t" = filmfiles ]; then
     v=$(rg_exact_checks "$L" 53 0 "FILM CHOICES PASSED (0 failed)")
   elif [ "$t" = libraryselection ]; then
@@ -1974,6 +1978,12 @@ mutant_item() { # <mutant> <test> <expected>
       elif [ "$t" = scopesdr ]; then
         v=$(rg_exact_checks "$D/run.log" 36 "$want" "SCOPESDR FAILED ($want failed)" \
               "$H/scopes/scopesdr.tsv" "$name")
+      elif [ "$t" = chosen ]; then
+        v=$(rg_exact_checks "$D/run.log" 48 "$want" "NOT ALL PASSED: $want of 48 failed" \
+              "$H/profiles/chosen.tsv" "$name")
+      elif [ "$t" = chosen_src ]; then
+        v=$(rg_exact_checks "$D/run.log" 16 "$want" "CHOSEN-SRC FAILED ($want)" \
+              "$H/profiles/chosen.tsv" "$name")
       elif [ "$t" = filmfiles ]; then
         v=$(rg_exact_checks "$D/run.log" 53 "$want" "FILM CHOICES FAILED ($want failed)" \
               "$H/profiles/filmfiles.tsv" "$name")
@@ -3240,7 +3250,8 @@ stage_deeprgb() {
 STAGES="$STAGES deeprgb"
 
 # (2.0) the picture profiles: their rules (profiles/profiles_test.cpp), the source (profiles/profiles_src.py), the
-# manual selection (profiles/chosen_test.cpp, profiles/chosen_src.py), both lists across account switches
+# handling namesakes in manual selection (profiles/chosen_test.cpp, profiles/chosen_src.py, profiles/chosen.tsv),
+# both lists across account switches
 # (profiles/filmfiles_test.cpp), and their mutants
 stage_profiles() {
   check profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo

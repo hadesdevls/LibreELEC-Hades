@@ -23,7 +23,7 @@ def need(cond, text):
         fails.append(text)
         print('FAIL: ' + text)
     else:
-        print('ok   ' + text)
+        print('ok: ' + text)
 
 
 def read(rel):
@@ -47,19 +47,24 @@ add = body(dlg, 'void CGUIDialogVideoSettings::AddPictureProfile(')
 need(re.search(r'#ifdef HAVE_DVBRIDGE\n(?:.*\n)*?  AddDVOutput\(groupVideoStream\);\n  AddPictureProfile\(groupVideoStream\);\n#endif',
                init) is not None and
      re.search(r'if \(!group \|\| !appPlayer \|\| !appPlayer->IsPlayingVideo\(\)\)\n\s*return;', add) is not None and
-     'm_pictureProfileNames = KODI::SETTINGS::PROFILES::NamesInUse();\n  if (m_pictureProfileNames.empty())\n    return;'
+     'm_pictureProfiles = KODI::SETTINGS::PROFILES::ChoicesInUse(m_pictureProfile);\n  if (m_pictureProfiles.empty())\n    return;'
      in add and 'AddList(group, SETTING_VIDEO_HADES_PICTURE_PROFILE, 60800, SettingLevel::Basic, m_pictureProfile,' in add,
      'the entry is in the video settings of the player, after the output of the video, only while a video plays with '
      'the profiles used and some kept')
-fill = body(dlg, 'void CGUIDialogVideoSettings::PictureProfileFiller(')
-a, n, z = fill.find('GetHadesString(60801, 60801), PROFILE_AUTOMATIC'), fill.find('list.emplace_back(names[i], static_cast<int>(i));'), \
-    fill.find('GetHadesString(60802, 60802), PROFILE_NONE')
-need(0 <= a < n < z and 'constexpr int PROFILE_AUTOMATIC = -1;' in dlg and 'constexpr int PROFILE_NONE = -2;' in dlg,
-     'its values: automatic first, each profile by its name, none last')
+a = add.find('GetHadesString(60801, 60801), PROFILE_AUTOMATIC')
+n = add.find('list.emplace_back(label, static_cast<int>(i));')
+z = add.find('GetHadesString(60802, 60802), PROFILE_NONE')
+need(0 <= a < n < z and 'constexpr int PROFILE_AUTOMATIC = -1;' in dlg and 'constexpr int PROFILE_NONE = -2;' in dlg
+     and 'for (size_t i = 0; i < m_pictureProfiles.size(); ++i)' in add and 'const auto& choice = m_pictureProfiles[i];' in add
+     and 'return !item.variant.empty();' in add and 'number ? std::to_string(i + 1) + ". " + choice.name : choice.name;' in add
+     and 'list, 60800);' in add and add.count('ChoicesInUse(') == 1,
+     'one list for the labels and choices, numbered for namesakes, automatic first and none last')
 choose = body(dlg, 'void CGUIDialogVideoSettings::ChoosePictureProfile(')
 c, t = choose.find('KODI::SETTINGS::PROFILES::ChooseForFile(chosen);'), choose.find('DVBRIDGE::PictureProfileChanged();')
 need(0 <= c < t and 'chosen = Chosen{true, {}};' in choose and
-     'chosen = Chosen{false, m_pictureProfileNames[static_cast<size_t>(value)]};' in choose,
+     'chosen = m_pictureProfiles[static_cast<size_t>(value)];' in choose and
+     'static_cast<size_t>(value) < m_pictureProfiles.size()' in choose and
+     'else if (value != PROFILE_AUTOMATIC)\n    return;' in choose,
      'a choice is kept for the film, by the name of the profile, and native output is told')
 need(re.search(r'else if \(settingId == SETTING_VIDEO_HADES_PICTURE_PROFILE\)\n\s*\{\n(?:.*\n){2}\s*ChoosePictureProfile\(value\);',
                body(dlg, 'void CGUIDialogVideoSettings::OnSettingChanged(')) is not None,
@@ -77,6 +82,12 @@ need(re.search(r'const std::string keptBy = m_film\.identity \? KODI::FILMMEMORY
 
 # ---- the memory, the decision again
 pk = read('xbmc/settings/HadesProfilesKodi.cpp')
+options = body(pk, 'std::vector<Chosen> ChoicesInUse(')
+need('!settings->GetSetting(SETTING_ON) || !settings->GetBool(SETTING_ON)' in options and
+     'ManualChoices(Saved(*settings, nullptr), ChosenForFile(), VariantOf, current)' in options and
+     'CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, Serialize({profile}))' in
+     body(pk, 'std::string VariantOf('),
+     'the menu distinguishes rules with the same name using only the selected rule')
 opened = body(pk, 'void FileOpened(')
 need(re.search(r'KODI::UTILITY::CDigest::Calculate\(\s*KODI::UTILITY::CDigest::Type::SHA256, path\)', opened)
      is not None and 'g_chosenMemory{"hades-picture-profile.txt"};' in pk and
@@ -98,7 +109,7 @@ need('std::unique_lock memoryLock(g_memoryLock);\n    if (!g_chosenMemory.Curren
      ch.rstrip().endswith('if (again)\n    DecideFor(video, facts);'),
      'save under the storage lock after releasing the picture lock and reconsider the active video')
 dec = body(pk, 'void DecideFor(unsigned int video, const Facts& facts)')
-need('const int forced = on ? ForcedOf(chosen, profiles, &gone) : -1;' in dec and
+need('const int forced = on ? ForcedOf(chosen, profiles, &gone, VariantOf) : -1;' in dec and
      re.search(r'if \(generation != g_chosenGeneration\)\n\s*continue;', dec) is not None and
      re.search(r'if \(g_kept\[1\]\.decision && g_kept\[1\]\.video == video\)\n\s*g_kept\[1\] = \{video, decision, facts\};',
                dec) is not None and
