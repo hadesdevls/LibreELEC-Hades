@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:25:03 +0000
+Subject: [PATCH] [Hades][ActiveAE] Leave out sound the picture is past at a
+ resume
+
+A pause keeps the sound that the output has not played, and the resume
+goes on with it from where it stopped. The picture may be further on by
+then: Kodi can step it a frame at a time while it is paused. All that
+was kept played all the same, so the sound was late by as much as the
+picture had been stepped, for a second or so. Then the sync cut that
+much out of the sound while it played, or the player moved the picture
+back to it.
+
+At the resume, leave out what the picture is past: PCM to the frame,
+passthrough in whole packets, with the gap before the sound for the
+rest. When all that was kept goes, the sync takes the rest from what
+the stream has queued, as it does at a start. It hands the sink empty
+packets for that, and the first of them took the gap that puts the
+sound in place, and periods of silence went out in front of it: the
+gap waits for the first packet with sound.
+
+On the simulated device, 0.5 s of steps left the sound 375 to 496 ms
+late. Now it is within 1.6 ms from the first sound on, for PCM, TrueHD,
+E-AC-3, AC-3 and DTS. After 1.25 s, more than the engine holds, PCM is
+104 ms late at first, rather than 1.25 s. A resume that the engine
+hears of late is put right the same way.
+
+Fixes: aee7958f7021 ("ActiveAESink: a pause of passthrough gives back what it had not written")
+Fixes: b2a1fc2e9445 ("ActiveAE: a pause keeps decoded sound, none plays over a stopped picture")
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 112 ++++++++++++++++--
+ .../Engines/ActiveAE/ActiveAESink.cpp         |   7 ++
+ .../Engines/ActiveAE/ActiveAEStream.h         |   2 +
+ 3 files changed, 111 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806fd97b365 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -105,6 +105,39 @@ void ConsumeFrames(CSampleBuffer& buffer, int frames)
+   }
+ }
+ 
++// Hades: the sound kept at a pause that the picture is past at the resume: it was moved on a frame at
++// a time while it stood still (CVideoPlayer, PLAYER_FRAME_ADVANCE), or ran on for longer before the
++// engine heard of the resume than the sound had after the pause. That much is left out here, where the
++// sound starts again anyway: PCM to the frame, passthrough by packets of packetMs, until it is not
++// behind (the gap before the sound has what that leaves ahead). Played whole it is late by it, until
++// the player takes the picture back or the sync, a second later, cuts it out while it plays.
++// Returns what is still behind once nothing is kept (ms, less than 0), or how far ahead it is.
++double LeaveOutPassed(std::deque<CSampleBuffer*>& kept, double aheadMs, double packetMs, bool pcm)
++{
++  while (aheadMs < 0 && !kept.empty())
++  {
++    CSampleBuffer& first = *kept.front();
++    CSoundPacket& pkt = *first.pkt;
++    if (pcm)
++    {
++      const double rate = pkt.config.sample_rate;
++      const int frames =
++          std::min(pkt.nb_samples, static_cast<int>(std::lround(-aheadMs * rate / 1000)));
++      if (frames == 0)
++        break;
++      ConsumeFrames(first, frames);
++      aheadMs += frames * 1000 / rate;
++      if (pkt.nb_samples > 0)
++        break;
++    }
++    else
++      aheadMs += pkt.nb_samples > 0 ? packetMs : pkt.pause_burst_ms;
++    first.Return();
++    kept.pop_front();
++  }
++  return aheadMs;
++}
++
+ void KeepMixTail(CSampleBuffer& buffer, int frames)
+ {
+   ConsumeFrames(buffer, frames);
+@@ -2814,13 +2847,27 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+   SinkResumeGap gap;
+   gap.aheadMs = hold.heardMs - movedMs;
+   gap.at = now;
+-  stream->m_resumePlaceMs = hold.clockMs + hold.heardMs * stream->GetForwardClockSpeed();
++  // What the output holds plays before the sound does. Where the picture is past the sound by then,
++  // by as much as its first average would be put back for, that much of the sound is left out.
++  AEDelayStatus sinkDelay;
++  m_stats.GetDelay(sinkDelay);
++  const double soonestMs = sinkDelay.GetDelay() * 1000;
++  double behindMs = 0;
++  if (gap.aheadMs - soonestMs <= -AE::SYNC::RAW_RESUME_CHECK_MS)
++  {
++    const double left =
++        LeaveOutPassed(hold.packets, gap.aheadMs - soonestMs,
++                       stream->m_format.m_streamInfo.GetDuration(), false);
++    gap.aheadMs = soonestMs + std::max(0.0, left);
++    behindMs = std::max(0.0, -left);
++  }
++  const size_t leftOut = packets - hold.packets.size();
++  const double scale{IsTrueHDPassthrough() ? TRUEHD_SYNC_ERROR_SCALE : 1.0};
++  stream->m_resumePlaceMs = clockMs + gap.aheadMs * stream->GetForwardClockSpeed();
+   m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::RESUMEGAP, &gap, sizeof(gap));
+   // Nothing of the stream plays before that: the engine counts the sink to hold at least that much
+   // until it says what it holds, or the measurements of the packets it sends now (all of them at
+   // once for TrueHD) would take a device that the pause let empty for the time to the sound.
+-  AEDelayStatus sinkDelay;
+-  m_stats.GetDelay(sinkDelay);
+   if (sinkDelay.GetDelay() * 1000 < gap.aheadMs)
+   {
+     sinkDelay.SetDelay(gap.aheadMs / 1000);
+@@ -2847,10 +2894,18 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+       stream->m_syncError.Flush(stream->GetErrorInterval());
+       stream->m_startHandedOver = false;
+       stream->m_rawResumeCheck = true;
++      // (none of the sound kept is left and the picture is further on still: that average is known,
++      // and the sync leaves the rest out of what the stream has queued)
++      if (behindMs > 0)
++      {
++        stream->m_syncError.Flush(0ms);
++        stream->m_syncError.Add(-behindMs * scale);
++      }
+       break;
+     case CAESyncInfo::AESyncState::SYNC_ADJUST:
+       // the error left to correct stays (m_lastError)
+       stream->m_syncError.SetErrorInterval(100ms);
++      stream->m_syncError.Correction(-behindMs * scale);
+       stream->m_rawSilenceWaitSince.reset();
+       stream->m_rawAdjustSince += paused;
+       break;
+@@ -2862,7 +2917,7 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+       if (hold.averageSoFar)
+       {
+         stream->m_syncError.Flush(0ms);
+-        stream->m_syncError.Add(*hold.averageSoFar);
++        stream->m_syncError.Add(*hold.averageSoFar - behindMs * scale);
+       }
+       else
+         stream->m_syncError.SetErrorInterval(std::max<std::chrono::milliseconds>(
+@@ -2877,8 +2932,15 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+             "ActiveAE - the passthrough stream ({}) resumes after {} ms where it stopped: the {} "
+             "packets kept at the pause go first, after a pause of what the device played with the "
+             "picture stopped ({:.0f} ms, the picture moved {:.0f} ms before the engine heard of "
+-            "the resume), and its sync goes on as it was",
+-            type, paused.count(), packets, hold.heardMs, movedMs);
++            "the resume), and its sync goes on as it was{}",
++            type, paused.count(), packets, hold.heardMs, movedMs,
++            leftOut > 0 || behindMs > 0
++                ? StringUtils::Format(": the picture is past {} of them, which are left out{}",
++                                      leftOut,
++                                      behindMs > 0 ? StringUtils::Format(
++                                                         ", and {:.0f} ms more of the stream", behindMs)
++                                                   : std::string())
++                : std::string());
+   return true;
+ }
+ 
+@@ -3106,6 +3168,8 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+   const double deviceMs = held.device.delay * 1000;
+   hold.clockMs = clockMs;
+   hold.heardMs = held.gapPending ? stream->StillAheadMs(clockMs) : stoppingMs + deviceMs;
++  hold.givesBack =
++      held.canTakeBack && deviceMs <= 1000.0 * m_sinkFormat.m_frames / m_sinkFormat.m_sampleRate;
+   hold.syncState = state;
+   hold.averageLeft = averageLeft;
+   if (measured)
+@@ -3190,7 +3254,20 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+   SinkResumeGap gap;
+   gap.aheadMs = hold.heardMs - movedMs;
+   gap.at = now;
+-  stream->m_resumePlaceMs = hold.clockMs + hold.heardMs * stream->GetForwardClockSpeed();
++  // The sound that the picture is past by the time that it can be heard is left out (as in
++  // ResumeRawStream()): an output that gives back what it holds has it heard at once.
++  double soonestMs = 0;
++  if (!hold.givesBack)
++  {
++    AEDelayStatus output;
++    m_stats.GetDelay(output);
++    soonestMs = output.GetDelay() * 1000;
++  }
++  const double passedMs = LeaveOutPassed(hold.packets, gap.aheadMs - soonestMs, 0, true);
++  const double leftOutMs = passedMs - (gap.aheadMs - soonestMs);
++  const double behindMs = hold.packets.empty() ? std::max(0.0, -passedMs) : 0.0;
++  gap.aheadMs += leftOutMs + behindMs;
++  stream->m_resumePlaceMs = clockMs + gap.aheadMs * stream->GetForwardClockSpeed();
+   m_sink.WakeForOrder();
+   m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::RESUMEGAP, &gap, sizeof(gap));
+   // The engine counts the device to hold that silence until the sink says what it holds (it takes
+@@ -3214,15 +3291,23 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+     case CAESyncInfo::AESyncState::SYNC_INSYNC:
+       stream->m_syncError.Flush(stream->GetErrorInterval());
+       stream->m_startHandedOver = false;
++      if (behindMs > 0)
++      {
++        stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;
++        stream->m_syncError.Flush(100ms);
++        stream->m_syncError.Correction(-behindMs * stream->GetSyncSpeed());
++        stream->m_lastSyncError = -behindMs * stream->GetSyncSpeed();
++      }
+       break;
+     case CAESyncInfo::AESyncState::SYNC_ADJUST:
+       stream->m_syncError.SetErrorInterval(100ms);
++      stream->m_syncError.Correction(-behindMs * stream->GetSyncSpeed());
+       break;
+     default:
+       if (hold.averageSoFar)
+       {
+         stream->m_syncError.Flush(0ms);
+-        stream->m_syncError.Add(*hold.averageSoFar);
++        stream->m_syncError.Add(*hold.averageSoFar - behindMs * stream->GetSyncSpeed());
+       }
+       else
+         stream->m_syncError.SetErrorInterval(
+@@ -3236,8 +3321,15 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+       "ActiveAE - the PCM stream resumes after {} ms where it stopped: the {:.1f} ms of sound "
+       "kept at the pause ({} packets) go first, where the picture reaches them ({:.2f} ms "
+       "played with the picture stopped, the picture moved {:.2f} ms before the engine heard "
+-      "of the resume), and its sync goes on as it was",
+-      paused.count(), keptMs, copies, hold.heardMs, movedMs);
++      "of the resume), and its sync goes on as it was{}",
++      paused.count(), keptMs, copies, hold.heardMs, movedMs,
++      leftOutMs > 0 || behindMs > 0
++          ? StringUtils::Format(": the picture is past {:.2f} ms of it, which are left out{}",
++                                leftOutMs,
++                                behindMs > 0 ? StringUtils::Format(
++                                                   ", and {:.2f} ms more of the stream", behindMs)
++                                             : std::string())
++          : std::string());
+   return true;
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index f474380903ce9e172839fa8a5cc597d641403aee..c2b2f9721b541414fc0a8a9c7b9aabc179d19484 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -701,6 +701,13 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             msg->Reply(CSinkDataProtocol::RETURNUNWRITTEN, &samples, sizeof(CSampleBuffer*));
+             return;
+           }
++          // (PCM that the sync left out whole comes empty: there is no sound yet to put in place)
++          if (m_resumeGap && samples->pkt->nb_samples == 0 &&
++              m_requestedFormat.m_dataFormat != AE_FMT_RAW)
++          {
++            msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
++            return;
++          }
+           // Hades: the first packet after a stream resumed from a pause that kept its sound: the
+           // pause (passthrough) or the silence (PCM) before it that puts it where the picture is
+           if (m_resumeGap)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 912b374ff1e12c7cb12bb0a62be13119cc8bc782..2ca8ef7d3c9153572fb08925cc1fd9b71fac3fab 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -445,6 +445,8 @@ protected:
+     //! the sink as they are
+     bool pcm{false};
+     AEAudioFormat format;
++    //! of a PCM stream: the output gave back all but a few ms, and gives its silence back as well
++    bool givesBack{false};
+   };
+   std::optional<RawHold> m_rawHold;
+   //! Hades: where the picture was to be, ms, when the first of the sound kept at the last pause
