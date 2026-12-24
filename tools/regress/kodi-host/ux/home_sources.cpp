@@ -362,7 +362,8 @@ struct CGUIDialogSelect
   bool active{};
   void Reset() { entries.clear(); selected = -1; }
   bool IsActive() const { return active; }
-  void SetHeading(const std::string&) {}
+  std::string heading;
+  void SetHeading(const std::string& text) { heading = text; }
   void Add(const std::string& text) { entries.push_back(text); }
   void SetSelected(int i) { selected = i; }
   void Open()
@@ -457,8 +458,13 @@ struct Broker
   bool IsProcessThread() const { return processThread; }
   template<class T> const T* GetComponent() const { static T component; return &component; }
   const Broker& GetLocalizeStrings() const { return *this; }
-  std::string Get(int id) const { return std::to_string(id); }
+  // the strings of the skin are kept under its name
+  std::string Get(int id) const { return id / 1000 == 31 ? "" : std::to_string(id); }
 } state;
+struct CGUIUtils
+{
+  static std::string GetLocalizedString(int id) { return std::to_string(id); }
+};
 struct CServiceBroker
 {
   static auto* GetAppMessenger() { return &state; }
@@ -1031,6 +1037,7 @@ void Configure()
   editor("unconfigured Home", trace.Quiet() && dialog.history.empty() && h.Prop("Count").empty());
 
   h.Act("edit", {{""}});
+  editor("it says what it is, in the words of the skin", dialog.heading == "31040");
   h.Act("edit", {{"15019"}, {"66005"}, {""}});
   editor("eligible folders only", dialog.entries == Strings{"Alpha", "Alpha / Find", "Alpha / Fire", "Mix"});
   h.Act("edit", {{"15019"}, {""}});

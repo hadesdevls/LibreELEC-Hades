@@ -86,6 +86,8 @@ HOME = (
     ('a file that was not written', SOURCES, '  if (written && XFILE::CFile::Rename(part, NOTES_FILE))',
      '  if (XFILE::CFile::Rename(part, NOTES_FILE))'),
     ('labels with tags', SOURCES, '  CGUITextLayout::Filter(text);\n', ''),
+    ('a name of the skin that is not found', 'windows/HomeSources.cpp', 'CGUIUtils::GetLocalizedString(id)',
+     'CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id)'),
     ('a folder that asks taken for a row', EDITOR, '    if (asks)\n      Select(', '    if (false)\n      Select('),
     ('a folder that asks not found', EDITOR, 'if (asks && search)', 'if (asks && !search)'),
     ('a favourite that asks made a row', EDITOR, '!CanBeRow(profile, source.url, source.label)', 'false'),
