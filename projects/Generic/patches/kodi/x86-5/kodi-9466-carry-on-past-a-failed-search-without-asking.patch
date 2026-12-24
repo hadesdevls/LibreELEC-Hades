@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 19 Nov 2026 18:49:17 +0000
+Subject: [PATCH] [Video][Scanner] Carry on past a failed search without
+ asking.
+
+A scan in the background asked "Couldn't download information. Unable to
+connect to remote server. Would you like to continue scanning?" for every
+search that failed, and waited for the answer. Since a python search that
+fails counts as an error rather than as finding nothing, every failed
+python search reaches that question, including one whose script crashed on
+its own data. In one session with a TV scraper it came 16 times: three
+shows whose search failed in every scan asked again at each update, and the
+scan waited 21 minutes for one answer.
+
+A scan in the background now carries on without asking. The failure is
+already counted: the item isn't added, its folder is looked up again by the
+next scan, the event log has an entry for it, and the scan's summary counts
+it as failed. When anything failed, the summary's event log entry is now
+also shown as a notification, so a scan's failures are still seen, once,
+when it ends. A lookup with a progress dialog still shows its error and
+stops, and advancedsettings.xml's videoscanner/ignoreerrors still passes
+over that too. A refresh without a progress dialog no longer asks either.
+
+The test scraper no longer needs ignoreerrors to get past a failed search.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 3d443d5353e3a836f58f0a62b640c680292ae760)
+
+Hades: What the scan says of the extras of a movie is of other commits.
+---
+ xbmc/video/VideoInfoScanner.cpp          | 33 ++++++++++++------------
+ xbmc/video/VideoInfoScanner.h            |  6 +++++
+ xbmc/video/test/TestVideoInfoScanner.cpp |  8 +-----
+ 3 files changed, 24 insertions(+), 23 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 3323b139e21ed14b91017a69d170cfeda9488b19..d3db6e257b43f413e9c01445975487a000fc800f 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -32,7 +32,6 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "interfaces/AnnouncementManager.h"
+-#include "messaging/helpers/DialogHelper.h"
+ #include "messaging/helpers/DialogOKHelper.h"
+ #include "playlists/PlayListFileItemClassify.h"
+ #include "resources/LocalizeStrings.h"
+@@ -78,7 +77,6 @@ using namespace ADDON;
+ using namespace KODI::MESSAGING;
+ using namespace KODI;
+ 
+-using KODI::MESSAGING::HELPERS::DialogResponse;
+ using KODI::UTILITY::CDigest;
+ 
+ namespace
+@@ -3154,16 +3152,15 @@ CVideoInfoScanner::~CVideoInfoScanner()
+ 
+   bool CVideoInfoScanner::DownloadFailed(CGUIDialogProgress* pDialog)
+   {
+-    if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors)
++    // A scan in the background carries on without asking: the failure is counted, has its entry in
++    // the event log and its place in the notification at the end, and its folder is looked up again
++    // by the next scan
++    if (!pDialog ||
++        CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors)
+       return true;
+ 
+-    if (pDialog)
+-    {
+-      HELPERS::ShowOKDialogText(CVariant{20448}, CVariant{20449});
+-      return false;
+-    }
+-    return HELPERS::ShowYesNoDialogText(CVariant{20448}, CVariant{20450}) ==
+-           DialogResponse::CHOICE_YES;
++    HELPERS::ShowOKDialogText(CVariant{20448}, CVariant{20449});
++    return false;
+   }
+ 
+   bool CVideoInfoScanner::ProgressCancelled(CGUIDialogProgress* progress, int heading, const std::string &line1)
+@@ -3472,12 +3469,16 @@ CVideoInfoScanner::~CVideoInfoScanner()
+ 
+     if (auto* eventLog{CServiceBroker::GetEventLog()}; eventLog)
+     {
+-      eventLog->Add(std::make_shared<CNotificationEvent>(
+-          24145,
+-          StringUtils::Format(
+-              CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24190), added.size(),
+-              existing.size(), unchangedDirectories, notFound.size(), failed.size()),
+-          notFound.empty() && failed.empty() ? EventLevel::Basic : EventLevel::Warning));
++      // Shown when a lookup failed, as a scan in the background no longer asks about each failure
++      eventLog->Add(
++          std::make_shared<CNotificationEvent>(
++              24145,
++              StringUtils::Format(
++                  CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24190),
++                  added.size(), existing.size(), unchangedDirectories, notFound.size(),
++                  failed.size()),
++              notFound.empty() && failed.empty() ? EventLevel::Basic : EventLevel::Warning),
++          !failed.empty(), false);
+     }
+   }
+ 
+diff --git a/xbmc/video/VideoInfoScanner.h b/xbmc/video/VideoInfoScanner.h
+index 8809931d900629ee39219576e3c0bd562feb9f2e..9d3f8438eca917aa93c4ab89701388f689b4dfd7 100644
+--- a/xbmc/video/VideoInfoScanner.h
++++ b/xbmc/video/VideoInfoScanner.h
+@@ -142,6 +142,12 @@ typedef struct SScanSettings
+      */
+     void LookUpBy(const ADDON::CScraper::UniqueIDs& uniqueIDs) { m_uniqueIDs = uniqueIDs; }
+ 
++    /*! \brief Whether to carry on after a lookup failed. A lookup with a progress dialog shows an
++     error and stops; a scan in the background carries on without asking, as the failure is counted
++     and its folder looked up again by the next scan.
++     \param pDlgProgress the lookup's progress dialog, if it has one
++     \return true to carry on
++     */
+     static bool DownloadFailed(CGUIDialogProgress* pDlgProgress);
+ 
+     /*! \brief Update the set information from a SET.NFO in the Movie Set Information Folder
+diff --git a/xbmc/video/test/TestVideoInfoScanner.cpp b/xbmc/video/test/TestVideoInfoScanner.cpp
+index 1c5a8d84fa76c41ccf351bc80a1b00c0d2419635..2c3a9d72129f699e918cec4228134ce71814e2c8 100644
+--- a/xbmc/video/test/TestVideoInfoScanner.cpp
++++ b/xbmc/video/test/TestVideoInfoScanner.cpp
+@@ -298,8 +298,6 @@ protected:
+                   [this](const CMediaSource& source) { return source.strPath == m_root; });
+     CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoLibraryUseFastHash =
+         m_fastHash;
+-    CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors =
+-        m_ignoreErrors;
+     CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
+         CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS, m_extractFlags);
+     if (!m_installedScraper.empty())
+@@ -459,7 +457,7 @@ protected:
+   }
+ 
+   //! Looks the source's videos up with the test scraper, rather than reading them only from their
+-  //! nfos. A failed lookup is passed over, as it would otherwise ask whether to carry on.
++  //! nfos
+   void UseTestScraper(ADDON::AddonType type)
+   {
+     const std::string addon{Folder(
+@@ -473,8 +471,6 @@ protected:
+     ASSERT_TRUE(m_db.ExecuteQuery(
+         m_db.PrepareSQL("UPDATE path SET strScraper='%s', strSettings='' WHERE idPath=%i",
+                         SCRAPER_ID, m_db.GetPathId(m_root))));
+-    CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors =
+-        true;
+   }
+ 
+   //! Installs the test scraper, as a refresh finds the scraper of a path through the add-on manager
+@@ -656,8 +652,6 @@ protected:
+   std::shared_ptr<XFILE::CBlurayDiscCache> m_previousDiscCache;
+   const bool m_fastHash{
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoLibraryUseFastHash};
+-  const bool m_ignoreErrors{
+-      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors};
+   const bool m_extractFlags{CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+       CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS)};
+   ADDON::AddonInfoPtr m_scraperInfo;
