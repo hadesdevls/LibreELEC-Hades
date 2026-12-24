@@ -183,7 +183,7 @@ struct CWinSystemGbm
   }
   bool m_hdr10PlusInVideo = false;
   std::array<CDRMPropertyBlob,4> m_hdr10PlusBlobs{};
-  unsigned m_hdr10PlusNextBlob = 0, m_hdr10PlusTold = 0, waited = 0, settled = 0;
+  unsigned m_hdr10PlusNextBlob = 0, m_hdr10PlusTold = 0, waited = 0, settled = 0, staged = 0;
   std::shared_ptr<CDRMAtomic> m_DRM = std::make_shared<CDRMAtomic>();
   void ResetHDR10Plus();
   bool RequeueHdr10TunnelEntry();
@@ -229,7 +229,7 @@ print(r'''
     auto drm = m_DRM;
     auto* bo = this;
     bool valid = true, accepted = false, inPlace = true, ahead = false;
-    const auto stage = [](bool) { return true; };
+    const auto stage = [this](bool) { return ++staged > 0; };
 ''')
 flip = method(win, 'bool CWinSystemGbm::FlipDVBridgePage(')
 print(indent(between(flip, '  if (!accepted && inPlace)', '  surface.CompleteTransactionalBuffer'), '  '))
@@ -409,6 +409,16 @@ static void Transactions()
   normal.m_outputHandover.tunnel = false;
   normal.SetHDR10Plus(b);
   Check(normal.m_DRM->next == 2 && !normal.m_DRM->out.current, "ordinary HDR still queues before its flip");
+}
+
+static void Staging()
+{
+  CWinSystemGbmGLESContext w;
+  w.Show(Make(1));
+  w.staged = 0;
+  w.m_DRM->refused = 1;
+  Check(w.Show(Make(2), true, true) && w.staged == 2,
+        "a refused request is staged again before the retry without a fence");
 }
 
 static void Entry()
@@ -662,6 +672,7 @@ int main()
   Pictures();
   CaptureAndCallers();
   LightRetry();
+  Staging();
   std::printf("HDR tunnel: %u checks, %u failed\n", checks, errors);
   return errors ? 1 : 0;
 }

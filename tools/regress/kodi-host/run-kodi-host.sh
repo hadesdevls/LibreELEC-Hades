@@ -2428,7 +2428,7 @@ hdr_frame_result() {
   local log=$1 want=$2 name=$3 task=$4 n label
   case $task in
     hdr_frame) n=179; label="HDR frame" ;;
-    hdr_tunnel) n=62; label="HDR tunnel" ;;
+    hdr_tunnel) n=63; label="HDR tunnel" ;;
     dv_signal) n=14; label="DV signal" ;;
     first_draw) n=160; label="First draw" ;;
     *) echo "FAILED unknown output test $task"; return ;;
@@ -2472,7 +2472,7 @@ hdr_frame_inventory() {
   local task=$2 total
   case $task in
     hdr_frame) total=31 ;;
-    hdr_tunnel) total=24 ;;
+    hdr_tunnel) total=25 ;;
     dv_signal) total=4 ;;
     first_draw) total=30 ;;
     *) return 1 ;;
