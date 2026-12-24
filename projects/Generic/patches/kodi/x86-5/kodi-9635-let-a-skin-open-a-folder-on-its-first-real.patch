@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:35:05 +0000
+Subject: [PATCH] [Hades][GUI] Let a skin open a folder on its first real item
+
+A folder that is opened for the first time has ".." selected, so that in
+a wall of covers the way back stands out, and not the first film.
+
+With <views skipparent="true"> in the window of a skin the first item
+after ".." is selected. What was selected in a folder is still selected
+on the way back to it, and the first unwatched episode still comes first
+where that is set.
+
+The path of ".." is the folder one comes from. When the parent of a
+folder is opened from Home, ".." matched that folder in the history and
+took the selection from the folder itself. For such a skin the real item
+is the one selected.
+---
+ xbmc/video/windows/GUIWindowVideoNav.cpp |  5 +++--
+ xbmc/windows/GUIMediaWindow.cpp          | 15 ++++++++++++++-
+ xbmc/windows/GUIMediaWindow.h            |  8 ++++++++
+ 3 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/video/windows/GUIWindowVideoNav.cpp b/xbmc/video/windows/GUIWindowVideoNav.cpp
+index aab0db80e0f4ad2731ac837cee20e1d7cb9eb3ff..393337385508b60be96d61df42e5c30e1e9736e4 100644
+--- a/xbmc/video/windows/GUIWindowVideoNav.cpp
++++ b/xbmc/video/windows/GUIWindowVideoNav.cpp
+@@ -348,7 +348,8 @@ void CGUIWindowVideoNav::SelectDefaultItem()
+     return;
+ 
+   const NodeType nodeType{CVideoDatabaseDirectory::GetDirectoryChildType(m_vecItems->GetPath())};
+-  const bool isItemSelected{m_viewControl.GetSelectedItem() > 0};
++  // Hades: what a folder opens with (GetFirstItemIndex()) has not been selected by anybody
++  const bool isItemSelected{!m_isFirstEntry && m_viewControl.GetSelectedItem() > 0};
+ 
+   switch (nodeType)
+   {
+@@ -372,7 +373,7 @@ void CGUIWindowVideoNav::SelectDefaultItem()
+                incAllSeasonsSpecials == IncludeAllSeasonsAndSpecials::SPECIALS)};
+ 
+           const int index{GetFirstUnwatchedItemIndex(includeAllSeasons, includeSpecials)};
+-          m_viewControl.SetSelectedItem(index);
++          m_viewControl.SetSelectedItem(index > 0 ? index : GetFirstItemIndex());
+         }
+       }
+       break;
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index ed0e35f4f933ed336d1377c37f20fa08d6c35cf5..689ea514740b6d9ab341553f6a84e1d36c80afc9 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -289,6 +289,8 @@ bool CGUIMediaWindow::Load(TiXmlElement *pRootElement)
+   m_viewControl.Reset();
+   m_viewControl.SetParentWindow(GetID());
+   TiXmlElement *element = pRootElement->FirstChildElement("views");
++  const char* const skipParent = element ? element->Attribute("skipparent") : nullptr;
++  m_skipParentItem = skipParent && StringUtils::EqualsNoCase(skipParent, "true");
+   if (element && element->FirstChild())
+   { // format is <views>50,29,51,95</views>
+     const std::string &allViews = element->FirstChild()->ValueStr();
+@@ -1662,6 +1664,7 @@ void CGUIMediaWindow::SaveSelectedItemInHistory()
+ void CGUIMediaWindow::RestoreSelectedItemFromHistory()
+ {
+   std::string strSelectedItem = m_history.GetSelectedItem(m_vecItems->GetPath());
++  m_isFirstEntry = false;
+ 
+   if (!strSelectedItem.empty())
+   {
+@@ -1673,6 +1676,10 @@ void CGUIMediaWindow::RestoreSelectedItemFromHistory()
+       // set selected item if equals with history
+       if (strHistory == strSelectedItem)
+       {
++        // Hades: ".." goes back to where one comes from, and that can be a folder of this list. When
++        // it was ".." itself, its place says so
++        if (m_skipParentItem && pItem->IsParentFolder())
++          continue;
+         m_viewControl.SetSelectedItem(i);
+         return;
+       }
+@@ -1690,7 +1697,13 @@ void CGUIMediaWindow::RestoreSelectedItemFromHistory()
+   }
+ 
+   // Fallback: select the first item
+-  m_viewControl.SetSelectedItem(0);
++  m_isFirstEntry = true;
++  m_viewControl.SetSelectedItem(GetFirstItemIndex());
++}
++
++int CGUIMediaWindow::GetFirstItemIndex() const
++{
++  return m_skipParentItem && m_vecItems->Size() > 1 && m_vecItems->Get(0)->IsParentFolder() ? 1 : 0;
+ }
+ 
+ /*!
+diff --git a/xbmc/windows/GUIMediaWindow.h b/xbmc/windows/GUIMediaWindow.h
+index 19e317fa09eea6c788db851fa4b29ff8a24b378f..a2bd763dc10bca0c8d76e4de35aacc2e01cb9049 100644
+--- a/xbmc/windows/GUIMediaWindow.h
++++ b/xbmc/windows/GUIMediaWindow.h
+@@ -152,6 +152,11 @@ protected:
+ 
+   void SaveSelectedItemInHistory();
+   void RestoreSelectedItemFromHistory();
++  /*!
++   * \brief Hades: the item that a folder opens with, where nothing is known of it: the first one, or
++   * the first after ".." for a skin that says <views skipparent="true">
++   */
++  int GetFirstItemIndex() const;
+   void GetDirectoryHistoryString(const CFileItem* pItem, std::string& strHistoryString) const;
+   void SetHistoryForPath(const std::string& strDirectory);
+   virtual void LoadPlayList(const std::string& strFileName) {}
+@@ -212,6 +217,9 @@ protected:
+     std::atomic_bool &m_update;
+   };
+ 
++  bool m_skipParentItem{false}; //!< Hades: <views skipparent="true">
++  bool m_isFirstEntry{false}; //!< Hades: no selection was known when the last one was restored
++
+   // save control state on window exit
+   int m_iLastControl;
+   std::string m_startDirectory;
