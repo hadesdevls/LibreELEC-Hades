@@ -4324,5 +4324,34 @@ stage_addoncache() {
 }
 STAGES="$STAGES addoncache"
 
+# (2.1) the optical disc and its tray off the threads that draw the menus and run the application, on Linux: the
+# sources listed while a job reads the disc, one read for all who ask, the playlist chosen before found where the disc
+# is mounted, a disc read as soon as it is mounted and not after it left, the tray after a read of ours, the
+# application not waiting for an unmount, and a drive that does not answer asked without the lock of the menus: the
+# code of CMediaManager and CDetectDVDMedia over a drive made here (disc/disc_reads_test.cpp); and its mutants
+eval "build_before_disc() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    discreads)
+      mkdir -p "$3" && {
+        $RG_PY "$H/disc/disc_reads_gen.py" "$2" "$3" &&
+          $CXX ${WERR:-} $SAN -fno-sanitize-recover=all -pthread -I "$3" "$H/disc/disc_reads_test.cpp" -o "$3/t"
+      } > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_disc "$@" ;;
+  esac
+}
+eval "run_before_disc() $(declare -f run | tail -n +2)"
+run() { case $1 in discreads) timeout 60 "$3/t" ;; *) run_before_disc "$@" ;; esac; }
+eval "pass_re_before_disc() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in discreads) echo '^ALL PASSED: 35 of 35$' ;; *) pass_re_before_disc "$@" ;; esac; }
+eval "fail_re_before_disc() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in discreads) echo '^FAIL: ' ;; *) fail_re_before_disc "$@" ;; esac; }
+stage_disc() {
+  check discreads
+  mutants discreads
+  mutants_clean
+}
+STAGES="$STAGES disc"
+
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

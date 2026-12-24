@@ -57,6 +57,7 @@ PVPV = 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp'
 POR = 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp'
 KEPT = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h'
 SAH = 'xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h'
+MMGR = 'xbmc/storage/MediaManager.cpp'
 FPO, OWN = G + 'FramePackedOwn.h', G + 'OwnScanout.cpp'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
 LS, WSG, EGLES = G + 'drm/LinkStatus.h', G + 'WinSystemGbm.cpp', G + 'WinSystemGbmGLESContext.cpp'
@@ -9522,4 +9523,15 @@ MUTANTS += [
     m('filmfiles-late-decision', 'xbmc/settings/HadesProfilesKodi.cpp',
       [('    if (directory != CSpecialProtocol::ProfileDirectory())\n      return;\n',
         '')], {'filmfiles': 1}),
+    # (2.1) the optical disc read by jobs on Linux, disc/disc_reads_test.cpp
+    m('disc-read-by-the-menus-before', MMGR, [('    if (polling)\n    {\n      if (m_discInfoFilling', '    if (false)\n    {\n      if (m_discInfoFilling')], {'discreads': '-'}),
+    m('disc-a-job-per-listing', MMGR, [('if (m_discInfoFilling.insert(mediaPath).second)', 'm_discInfoFilling.insert(mediaPath);')], {'discreads': 5}),
+    m('disc-not-listed-again', MMGR, [('              if (identified)\n', '              if (false)\n')], {'discreads': 2}),
+    m('disc-playlist-of-the-device-before', MMGR, [('GetDiskUniqueId(mountPoints.front())}; id.empty())', 'GetDiskUniqueId(TranslateDevicePath(devicePath))}; id.empty())')], {'discreads': 2}),
+    m('disc-playlist-kept-from-before-the-choice', MMGR, [('  if (generation != m_playlistStatusGeneration)\n    return;\n', '')], {'discreads': 1}),
+    m('disc-waited-for-after-it-left', MMGR, [('            if (change != m_discChanges)\n              return;\n', '')], {'discreads': 1}),
+    m('disc-tray-over-a-read', MMGR, [('waited < DISC_READ_TIMEOUT;', 'false;')], {'discreads': 3}),
+    m('disc-drive-of-two-names-before', MMGR, [('return device.string();', 'return translatedDevicePath;')], {'discreads': 1}),
+    m('disc-events-wait-for-the-unmount-before', MMGR, [('lock(m_CritSecStorageProvider, std::try_to_lock);\n', 'lock(m_CritSecStorageProvider);\n')], {'discreads': 1}),
+    m('disc-drive-asked-under-the-lock-before', 'xbmc/storage/DetectDVDType.cpp', [('  const DriveState polledState{PollDriveState()};\n', ''), ('switch (polledState)', 'switch (PollDriveState())')], {'discreads': 1}),
 ]
