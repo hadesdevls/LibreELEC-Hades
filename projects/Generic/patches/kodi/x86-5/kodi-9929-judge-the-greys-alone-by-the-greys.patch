@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 07:29:33 +0000
+Subject: [PATCH] [Hades][Calibration] Judge the greys alone by the greys
+
+Whoever chose to correct only the greys of a display that shows
+everything with its own colours, which are too strong, got nothing:
+the greys went from 10 to 1 from what they should be and the colours
+were better on average, but the strongest ones, 28 away as they were,
+went to 30, and no colour could pay for a correction.
+
+A table of greys cannot put those right, with it or without it. The
+greys alone are kept now if the greys are better and all the colours
+are, on average, and what is far off may go a little further. On four
+displays like that, their greys go from 10.6 to 0.2 and all of their
+colours from 12.4 to 7.2, by what they really show.
+
+Fixes: 23dcff641e71 ("[Hades][GBM] Work out a calibration from the readings of a meter")
+---
+ xbmc/windowing/gbm/measure/Calibration.cpp | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/measure/Calibration.cpp b/xbmc/windowing/gbm/measure/Calibration.cpp
+index 1fe87bf9264367a3d6e612e27dae94fc8ffcef8e..8af723fae1a7d5e770176a5634228cce1fc57b86 100644
+--- a/xbmc/windowing/gbm/measure/Calibration.cpp
++++ b/xbmc/windowing/gbm/measure/Calibration.cpp
+@@ -59,14 +59,18 @@ Error ErrorOf(std::vector<double> away)
+ }
+ 
+ //! Whether what comes after is better than what was before by more than the readings can be wrong,
+-//! and no colour pays it
+-bool IsBetter(const Error& after, const Error& before)
++//! and no colour pays it: none is further than it was by more than a share of what it was, if a share is given
++bool IsBetter(const Error& after, const Error& before, double share = 0.0)
+ {
+   return after.mean < before.mean - std::max(0.15, 0.05 * before.mean) &&
+-         after.most < before.most + 0.3 &&
+-         after.worst < before.worst + 1.0;
++         after.most < before.most + std::max(0.3, share * before.most) &&
++         after.worst < before.worst + std::max(1.0, share * before.worst);
+ }
+ 
++//! ... that share, for the greys alone: where a display has colours of its own, its strong ones are far off with them and
++//! without them, and a little of that is nothing next to greys, skins and skies that are right
++constexpr double GREYS_MAY_COST = 0.3;
++
+ //! Colours of things (red, green and blue of a BT.709 video): skins, leaves, skies, fruit, cloth.
+ //! None is one that a correction is made with
+ constexpr std::array<std::array<int, 3>, 16> THINGS{{
+@@ -1095,7 +1099,8 @@ void CCalibration::Prove(bool look)
+     m_result.after2000 = ErrorOf(known[2]);
+     m_result.greysAfter = ErrorOf(grey[2]);
+   }
+-  else if (IsBetter(m_result.afterGreys, m_result.before))
++  else if (IsBetter(m_result.greysAfter, m_result.greysBefore) &&
++           IsBetter(m_result.afterGreys, m_result.before, GREYS_MAY_COST))
+   {
+     m_result.greys = true;
+     m_result.after = m_result.afterGreys;
