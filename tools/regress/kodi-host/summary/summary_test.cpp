@@ -10,9 +10,12 @@
  *  SUMMARY-COST, and "ALL PASSED: n of n" last.
  */
 
+#include "utils/AudioPlaybackTime.h"
 #include "utils/PlaybackSummary.h"
 
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <cstdio>
 #include <set>
 #include <string>
@@ -49,6 +52,44 @@ static bool Is(const S::Step& s, S::State state, bool publish, bool clear)
 
 int main()
 {
+  // A track can be in progress before the first packet reaches the player.
+  // The sender's clock wraps. The receiving player reports whole milliseconds
+  // of audible music and counts frames at the source rate, including the queue.
+  {
+    namespace T = KODI::UTILS::AUDIO_TIME;
+    constexpr uint32_t start = 0xfffffc00u;
+    Need(T::RtpMilliseconds(start, start + 77175, 44100) == 1750,
+         "the clock wraps within a track, preserving fractions of a second");
+    Need(T::RtpMilliseconds(0, 0xffff0000u, 44100) == 97390062,
+         "the full unsigned interval is scaled before division");
+    Need(T::RtpMilliseconds(1, 2, 0) == -1 && T::FrameForPosition(1, 0) == -1,
+         "no conversion without a sample rate");
+    Need(T::FrameForPosition(std::numeric_limits<double>::infinity(), 48000) == -1 &&
+             T::FrameForPosition(std::numeric_limits<int64_t>::max(), 192000) == -1,
+         "an unrepresentable position cannot wrap the frame counter");
+    Need(T::WholeFrames(1, 44100) == 44 && T::FrameForPosition(1, 44100) == 45,
+         "a boundary counts complete samples, a seek must reach its millisecond");
+    Need(T::WholeFrames(18000987, 192000) == 3456189504LL &&
+             T::WholeFrames(std::numeric_limits<int64_t>::max(), 192000) ==
+                 std::numeric_limits<int64_t>::max(),
+         "preparation and crossfade markers stay wide on a long track");
+
+    unsigned int mismatches = 0;
+    for (const unsigned int rate : {8000u, 44100u, 48000u, 192000u, 352800u, 768000u})
+      for (const double delay : {0.0, 0.0031746222, 0.125})
+        for (const int64_t base : {0LL, 50000000LL})
+          for (int n = 0; n < 1000; ++n)
+          {
+            const int64_t time = base + n;
+            const int64_t frames = T::FrameForPosition(time, rate, delay);
+            const double ideal = (static_cast<double>(time) / 1000.0 + delay) * rate;
+            if (static_cast<int64_t>(T::Milliseconds(frames, rate, delay)) != time ||
+                std::abs(frames - ideal) > 1.00001)
+              ++mismatches;
+          }
+    Need(mismatches == 0, "36,000 playback positions round trip with at most one sample of error");
+  }
+
   // ---- the keys
   {
     std::set<std::string> keys;

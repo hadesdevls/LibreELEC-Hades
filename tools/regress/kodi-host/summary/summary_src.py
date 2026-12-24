@@ -163,6 +163,26 @@ for field,method in (('m_newForcedPlayerTime', 'ApplyPendingTime'),
          apply_time.find(field + '.exchange(-1, std::memory_order_relaxed);') <
          apply_time.find('if (time == -1)') and music.count(field) == 3,
          'music: take a pending time once and leave later updates for the next pass in ' + method)
+air = read('xbmc/network/AirTunesServer.cpp')
+session = body(air, 'void* CAirTunesServer::AudioOutputFunctions::audio_init(')
+progress = body(air, 'void CAirTunesServer::InformPlayerAboutPlayTimes(')
+need(0 < session.find('m_cachedEndTime = 0;') < session.find('PostMsg(TMSG_MEDIA_PLAY') and
+     'if (m_cachedEndTime > 0 && m_sampleRate > 0)' in progress and
+     all('RtpMilliseconds(m_cachedStartTime, ' + stamp + ', m_sampleRate)' in progress
+         for stamp in ('m_cachedCurrentTime', 'm_cachedEndTime')),
+     'AirTunes: scale position and duration in the current session only')
+position = body(music, 'void PAPlayer::ApplyPendingTime(')
+need(0 < position.find('if (!rate)') < position.find('m_newForcedPlayerTime.exchange(') <
+     position.find('AudioTime::FrameForPosition(time, rate, delay)') and
+     'AudioTime::Milliseconds(' in body(music, 'int64_t PAPlayer::GetTimeInternal('),
+     'music: take the request when a rate exists and use the same clock to read it back')
+need(all('int64_t ' + name + ';' in music_h
+         for name in ('m_framesSent', 'm_prepareNextAtFrame', 'm_playNextAtFrame',
+                      'm_seekNextAtFrame', 'm_seekFrame')) and
+     'static_cast<int64_t>(rate) * (m_playbackSpeed - 1)' in music and
+     'AudioTime::FrameForPosition(time - si->m_startOffset, rate)' in music and
+     'AudioTime::FrameForPosition(currentTime - si->m_startOffset,' in pa_switch,
+     'music: wide frame counters, signed rewind and track-relative time after a seek or switch')
 app = read('xbmc/application/ApplicationPlayer.cpp')
 video = body(read('xbmc/cores/VideoPlayer/VideoPlayer.cpp'), 'bool CVideoPlayer::CloseFile(')
 need('SetPlayerOwner(m_pPlayer.get());' in body(app, 'void CApplicationPlayer::CreatePlayer(') and
