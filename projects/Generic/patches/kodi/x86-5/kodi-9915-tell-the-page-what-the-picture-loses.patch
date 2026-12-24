@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 07:27:34 +0000
+Subject: [PATCH] [Hades][Web] Tell the page what the picture loses
+
+The page has the same views as the analyser of the TV, and lacked three
+things that only it knew: how much of the picture loses detail, where
+that is, and how much of the film is in the shadows, the midtones and the
+highlights.
+
+They go with the rest: out.lost, in percent, where the film was measured
+too; the value 3 of a cell of the picture that is marked, for what loses
+detail and is not black; and zones.film, three whole numbers that add up
+to 100.
+---
+ .../VideoPlayer/VideoRenderers/HadesScopesDraw.h | 16 ++++++++++++++++
+ .../VideoRenderers/HadesScopesNumbers.h          |  5 +++--
+ .../VideoRenderers/HadesScopesService.cpp        |  4 ++++
+ xbmc/network/hadesweb/WebPicture.cpp             | 10 ++++++++++
+ 4 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+index ac8207053cdec8db3ab3480f2d1e3fdfd5d9c1ef..12bc96a1ce60c58af7e5ec268a8c930f73529612 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+@@ -909,6 +909,22 @@ inline Detail DetailOf(const uint32_t* out, const Params& shown, const uint32_t*
+   return detail;
+ }
+ 
++//! What is lost, in the cells of ClipNumbers(): but for that of black, which are black there
++inline void AddLost(std::vector<uint8_t>& clipped, const Detail& detail)
++{
++  if (detail.cells.empty() || clipped.empty())
++    return;
++  for (int r = 0; r < DETAIL_ROWS; ++r)
++    for (int c = 0; c < DETAIL_COLUMNS; ++c)
++      if (detail.cells[static_cast<size_t>(r) * DETAIL_COLUMNS + c] == Cell::LOST)
++      {
++        const auto at = static_cast<size_t>(r * CLIP_ROWS / DETAIL_ROWS * CLIP_COLUMNS + c * CLIP_COLUMNS / DETAIL_COLUMNS);
++        const int place = 6 - static_cast<int>(at % 4) * 2;
++        if (static_cast<Clipped>(clipped[at / 4] >> place & 3) != Clipped::LOW)
++          clipped[at / 4] |= static_cast<uint8_t>(static_cast<int>(Clipped::LOST) << place);
++      }
++}
++
+ //! Hatched over the picture: lightly what reaches a limit, and thick what loses detail there. step pixels from one
+ //! stroke to the next
+ inline void DrawMarks(Mask& mask, const Detail& detail, int step)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+index 75e7fffa868f18d9f328383aed259adedec8cba9..8b67ed04c5dab485fc9fe7e3eac2c0f516f575ac 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+@@ -278,12 +278,13 @@ inline std::vector<uint8_t> WaveNumbers(const uint32_t* acc, int planes)
+   return out;
+ }
+ 
+-//! What ClipNumbers() says of a cell
++//! What is said of a cell: by ClipNumbers(), and of what is lost by AddLost(), where the film was measured too
+ enum class Clipped : uint8_t
+ {
+   NO = 0,
+   HIGH = 1,
+-  LOW = 2
++  LOW = 2,
++  LOST = 3 //!< the film has detail there that goes out as one light
+ };
+ //! Where the picture is at its limit (ForClipped()): two bits a cell, from the top left, the first ones the highest
+ inline std::vector<uint8_t> ClipNumbers(const uint32_t* acc, const Params& p)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 311ec8d6fb52b564623f3f7a470ff228a34d5a0a..996db48e058006fdb1411698cd3fa55815bded24 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -497,7 +497,11 @@ private:
+     afar.numbers.chart = ChartNumbers(out);
+     std::vector<uint8_t> clipped;
+     if (!p.small[0].pixels.empty() && !s.clippingPending && (!s.displayMaps || s.lowLatency))
++    {
+       clipped = ClipNumbers(out, p.output);
++      if (s.lostPercent > 0.0)
++        AddLost(clipped, m_detail);
++    }
+     const std::array rows{static_cast<float>(p.output.clipFirst) / static_cast<float>(std::max(p.output.height, 1)),
+                           static_cast<float>(p.output.clipEnd) / static_cast<float>(std::max(p.output.height, 1))};
+     std::unique_lock lock(m_mutex);
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index c26a2fefd0d3728afb621b29dfa7866f8d9bf89d..00c654e53c61131e2943600b5fa37bdeca7341dc 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -758,10 +758,20 @@ CVariant Meters(int which)
+   if (s.state != State::MEASURED)
+     return out;
+   out["out"] = Numbers(s.output, s.outStats);
++  // (of the picture, what the film has detail in that goes out as one light: only where the film was measured)
++  if (s.lostPercent >= 0.0)
++    out["out"]["lost"] = std::round(s.lostPercent * 10.0) / 10.0;
+   if (s.hasInput)
+     out["in"] = Numbers(s.input, s.inStats);
+   if (s.compare == Compare::MEASURED)
+     out["was"] = Numbers(s.compareSignal, s.compareStats);
++  if (s.shares.valid)
++  {
++    CVariant film(CVariant::VariantTypeArray);
++    for (const double part : s.shares.Written())
++      film.push_back(part);
++    out["zones"]["film"] = std::move(film);
++  }
+   out["pending"] = s.clippingPending;
+   out["limit"] = s.limitNits;
+   out["tvmaps"] = s.displayMaps && !s.lowLatency;
