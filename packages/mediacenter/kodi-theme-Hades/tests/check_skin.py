@@ -531,7 +531,7 @@ def check_home(home, includes):
               f"{state} text-only card")
 
 
-def check_home_search(dialog):
+def check_home_search(dialog, includes):
     items = dialog.findall(".//control[@id='9000']/content/item")
     check([i.findtext("label") for i in items] == [
         "$LOCALIZE[137] / $LOCALIZE[1037]", "$LOCALIZE[31113]", "$LOCALIZE[31145]",
@@ -542,6 +542,34 @@ def check_home_search(dialog):
     check([(v.get("condition"), v.text) for v in items[0].findall("onclick")] ==
           [(None, "Dialog.Close(all)"), (None, "Skin.HadesHome(search)")],
           "native search action without a URL")
+    group = dialog.find("./controls/control[@type='group']")
+    panel = group.find("./control[@id='9000']")
+    check(dialog.findtext("defaultcontrol") == "9000" and
+          all(panel.findtext(direction) == "9000" for direction in ("onup", "ondown", "onleft", "onright")),
+          "keep remote navigation in the search list")
+    check(group.find("height") is None and group.findtext("centertop") == "50%" and
+          panel.find("height") is None and panel.findtext("orientation") == "vertical",
+          "size the search list inside its centered frame")
+    frame = includes.find("include[@name='HadesSearchFrame']")
+    sheet = frame.find("include[@content='DialogBackgroundCommons']")
+    check(frame.findtext("height") == "$PARAM[height]" and
+          sheet.findtext("param[@name='height']") == "$PARAM[height]" and
+          sheet.findtext("param[@name='width']") == group.findtext("width") and
+          sheet.findtext("param[@name='header_label']") == "$LOCALIZE[137]",
+          "search sheet follows the frame")
+    layouts = [panel.find(widget) for widget in ("itemlayout", "focusedlayout")]
+    check(all(item.get("width") == panel.findtext("width") and item.get("height") == "83"
+              for item in layouts), "consistent search rows")
+    frames = group.findall("include[@content='HadesSearchFrame']")
+    present = items[0].findtext("visible")
+    check(len(frames) == 2 and {f.get("condition") for f in frames} == {present, present[1:]},
+          "one search frame per profile state")
+    for call in frames:
+        count = len(items) if call.get("condition") == present else len(items) - 1
+        height = int(call.find("param[@name='height']").get("value"))
+        space = height - int(panel.findtext("top")) - int(panel.findtext("bottom"))
+        check(height <= 1080 and space == count * int(layouts[0].get("height")) + 9,
+              "show every available search action without scrolling")
 
 
 def check_home_sections(home, includes, settings):
@@ -679,7 +707,8 @@ def exercise(tmp, estuary, system, before):
     print("OK Home title layout, playback actions, contrast and missing artwork")
     check_home_sections(home, ET.parse(skin / "xml/Includes.xml"),
                         ET.parse(skin / "xml/SkinSettings.xml"))
-    check_home_search(ET.parse(skin / "xml/Custom_1107_SearchDialog.xml"))
+    check_home_search(ET.parse(skin / "xml/Custom_1107_SearchDialog.xml"),
+                      ET.parse(skin / "xml/Includes.xml"))
     print("OK Home section navigation, labels, optional search and native list binding")
     check_video_navigation(skin)
     print("OK video actions, plot and metadata with or without a cast")
