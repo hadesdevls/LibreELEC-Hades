@@ -4430,6 +4430,10 @@ MUTANTS = [
     m('audio-place-wait-as-zeros', AAE,
       [('      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::PLACEWAIT);\n', '      {}\n')],
       {'audio-seek_raw': '-'}),
+    # (24-bit stereo listed at 48 kHz alone: 44.1 kHz, which basic audio has, not resampled)
+    m('audio-stereo-basic-rates-narrow-only', AEU + 'AEPcmChannels.h',
+      [('    if (profiles.wide[ch])\n      profiles.wide[ch] |= BASIC_AUDIO_RATES & offered;\n', '')],
+      {'audio-units': '-'}),
     # Keep the negative cases bounded. Restoring the old zero step would allocate forever.
     m('audio-pool-short-as-one-ms', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp',
       [('      requested *= format.m_sampleRate;', '      requested *= scaledFrames;')],

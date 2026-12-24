@@ -1386,10 +1386,12 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
-      # (1.3.1: Kodi unit tests that a mutant needs alone: the time of the buffers through atempo, and the packer)
+      # (1.3.1: Kodi unit tests that a mutant needs alone: the time of the buffers through atempo, the packer, and
+      # since 2.1 what a display takes of PCM)
       audio-units) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
                     cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp \
-                    cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp ;;
+                    cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp \
+                    cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp ;;
       # (2.0: the music player of the tree, PAPlayer.cpp, on that engine; its decoder is the test's, and the services
       # that it asks for and that are not under test are in audio/pstubs)
       audio-paplayer) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
