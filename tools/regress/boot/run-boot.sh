@@ -277,12 +277,19 @@
 #   grubpatches  two changes of GRUB, compiled for this computer with stand-ins for the firmware (grub_patches_test.py):
 #                the output that the boot menu is drawn on (grub-9028), on lists of outputs, and the picture that the
 #                selected entry has of its own (grub-9029); each of its 9 mutations must fail
+#   protectionsettings (3.0) the page "Protection of this computer" of the LibreELEC settings add-on (its patches 9922,
+#                9924 and 9925, with stand-ins for Kodi: protection_settings_test.py, with the hades-verity of the tree,
+#                and the words of the init and of hades-sb-renew): its texts in every language; what the init keeps on
+#                the boot partition read as the init reads it; a line for each thing that protects a start, and what is
+#                kept in the computer outside the drive; the scripts of the boot partition asked about again; a system
+#                file read damaged said once; a Secure Boot key removed with a code; each of its 22 mutations must fail a
+#                check, and the same without 9922 and what came after it
 #   systemstart  (3.0) what a start does with a system that it can check and with one that it cannot, with the scripts of
 #                the boot partition and with what was decided at the computer (system_start_test.py): the init of the
 #                tree, whole, in User-Mode Linux (a kernel that runs as a program of the host: no virtual machine and no
 #                right of root), with the programs of the system tree of the build folder, on a boot partition and a
 #                storage in files, with two releases that are two builds with a key each; who is at the computer is an
-#                input device of that kernel; each of its 30 mutations (of the init, of hades-verity and of hades-ask)
+#                input device of that kernel; each of its 32 mutations (of the init, of hades-verity and of hades-ask)
 #                must fail a check
 #   systemcut    (3.0) the power cut at every step of an update between releases that check their system, and from and
 #                to 2.0.1, with Secure Boot and without it, in the same lab (system_cut_test.py): after each cut a
@@ -299,7 +306,8 @@
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
-#                                                              powercut bootnext bootallow systemsmenu grubpatches systemstart systemcut
+#                                                              powercut bootnext bootallow systemsmenu grubpatches protectionsettings
+#                                                              systemstart systemcut
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1684,6 +1692,34 @@ stage_grubpatches() {
   rg_rm "$T"
 }
 
+# (3.0) the page "Protection of this computer" in the settings, and the removal of a key (protection_settings_test.py)
+stage_protectionsettings() {
+  local L v m S=$RG_W/protectionsettings T=$RG_W/le-protectionsettings I=packages/sysutils/busybox/scripts/init
+  local P=packages/sysutils/hades-secureboot/scripts/hades-sb-renew
+  rg_le_tree "$T" $I $P $HADES_VERITY
+  rg_fresh $S/src
+  if [ ! -f "$T/$I" ] || [ ! -f "$T/$P" ]; then
+    rg_item protection-settings FAILED "no init or no hades-sb-renew at $REGRESS_LE_REF"; return 1
+  fi
+  verity_here "$T" "$T/hades-verity" || { rg_item protection-settings FAILED "hades-verity does not compile"; return 1; }
+  addon_of_recipe $S/src protection-settings || return 1
+  L=$RG_W/logs/protection-settings.log
+  rg_log "$L" python3 -I -B "$HERE/protection_settings_test.py" $S/src "$T/$I" "$T/$P" "$T/hades-verity"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item protection-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(seq 1 22); do
+    if grep -a -q "^ok:   mutation W$m caught" "$L"; then rg_item protection-settings.mut.W$m PASSED "it fails as it must"
+    else rg_item protection-settings.mut.W$m FAILED "$(grep -a -m1 "mutation W$m " "$L" || echo 'no line of it')"; fi
+  done
+  if addon_without $S/src 9922 $S/without; then
+    L=$RG_W/logs/protection-settings.without-9922.log
+    rg_log "$L" python3 -I -B "$HERE/protection_settings_test.py" $S/without "$T/$I" "$T/$P" "$T/hades-verity"
+    [ "$(rg_exit $L)" != 0 ] && rg_item protection-settings.without-9922 PASSED "it fails without 9922: $(rg_last $L | cut -c1-120)" ||
+      rg_item protection-settings.without-9922 FAILED "it passes without 9922"
+  else rg_item protection-settings.without-9922 FAILED "it does not reverse"; fi
+  rg_rm $S "$T"
+}
+
 # (3.0) the two kernels for User-Mode Linux that systemstart and systemcut run the init in, of the archive of the
 # kernel of Generic (uml_kernels.sh); made once for the two stages: their folder, or, with status 1, why not
 uml_of_recipe() {
@@ -1747,4 +1783,4 @@ stage_systemcut() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches systemstart systemcut" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut" "$@"

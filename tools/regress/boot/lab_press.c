@@ -11,6 +11,8 @@
  *   once FILE    a USB keyboard that types the first code of arrows that FILE shows, and Enter
  *   always FILE  the second one
  *   wrong FILE   the first one with its first arrow changed: a wrong code, again and again
+ *   again FILE   as once, by a keyboard that is unplugged once the question is there, and plugged in again: the kernel
+ *                gives it the name of before
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +23,25 @@
 #include <unistd.h>
 
 static int fd;
+
+/* a new device of the kernel, with these keys; 0, or -1 */
+static int plug(const char *what, int power, int repeat, int bus)
+{
+	struct uinput_setup s = { .id = { .bustype = bus, .vendor = 1, .product = 1 } };
+	int k;
+
+	ioctl(fd, UI_SET_EVBIT, EV_KEY);
+	if (repeat)
+		ioctl(fd, UI_SET_EVBIT, EV_REP);
+	if (power)
+		ioctl(fd, UI_SET_KEYBIT, KEY_POWER);
+	else
+		for (k = 1; k < 255; k++)
+			ioctl(fd, UI_SET_KEYBIT, k);
+	strcpy(s.name, power ? "Power Button" : "USB Keyboard");
+	ioctl(fd, UI_SET_PHYS, power || !strcmp(what, "usb-as-power") ? "LNXPWRBN/button/input0" : "usb-0000:00:14.0-3/input0");
+	return ioctl(fd, UI_DEV_SETUP, &s) || ioctl(fd, UI_DEV_CREATE) ? -1 : 0;
+}
 
 static void event(int type, int code, int value)
 {
@@ -75,26 +96,16 @@ int main(int argc, char **argv)
 {
 	static const int KEY[4] = { KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN };
 	const char *what = argc > 1 ? argv[1] : "";
-	int held = !strcmp(what, "held"), virtual = !strcmp(what, "virtual");
+	int held = !strcmp(what, "held"), virtual = !strcmp(what, "virtual"), again = !strcmp(what, "again");
 	int power = !strcmp(what, "power") || held || virtual, k, code[6];
-	struct uinput_setup s = { .id = { .bustype = virtual ? BUS_VIRTUAL : power ? BUS_HOST : BUS_USB, .vendor = 1, .product = 1 } };
+	int bus = virtual ? BUS_VIRTUAL : power ? BUS_HOST : BUS_USB;
 
 	fd = open("/dev/uinput", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		perror("lab_press: /dev/uinput");
 		return 1;
 	}
-	ioctl(fd, UI_SET_EVBIT, EV_KEY);
-	if (held)
-		ioctl(fd, UI_SET_EVBIT, EV_REP);
-	if (power)
-		ioctl(fd, UI_SET_KEYBIT, KEY_POWER);
-	else
-		for (k = 1; k < 255; k++)
-			ioctl(fd, UI_SET_KEYBIT, k);
-	strcpy(s.name, power ? "Power Button" : "USB Keyboard");
-	ioctl(fd, UI_SET_PHYS, power || !strcmp(what, "usb-as-power") ? "LNXPWRBN/button/input0" : "usb-0000:00:14.0-3/input0");
-	if (ioctl(fd, UI_DEV_SETUP, &s) || ioctl(fd, UI_DEV_CREATE)) {
+	if (plug(what, power, held, bus)) {
 		perror("lab_press: the device");
 		return 1;
 	}
@@ -110,6 +121,15 @@ int main(int argc, char **argv)
 		} else if (argc > 2) {
 			if (!arrows(argv[2], strcmp(what, "always") ? 1 : 2, code))
 				continue;
+			if (again) {
+				again = 0;
+				usleep(500000);
+				ioctl(fd, UI_DEV_DESTROY);
+				usleep(700000);
+				if (plug(what, power, held, bus))
+					perror("lab_press: the device, again");
+				usleep(700000);
+			}
 			for (k = 0; k < 6; k++)
 				key(KEY[k || strcmp(what, "wrong") ? code[k] : (code[k] + 1) % 4]);
 			key(KEY_ENTER);

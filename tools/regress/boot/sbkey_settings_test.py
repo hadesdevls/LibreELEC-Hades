@@ -335,7 +335,7 @@ MUTANTS = [
     ('M4', "                if oe.read_setting('hades', 'sbkeyoffer') == told:\n                    return\n", ""),
     ('M5', "            index = xbmcDialog.select(title, [oe._(n) for _, n in choices])",
      "            index = xbmcDialog.select(title, [oe._(n) for _, n in choices], preselect=0)"),
-    ('M6', "        if self.seal_pending('sbkey'):\n            return 'asked'\n", ""),
+    ('M6', "        if self.seal_pending('sbkey') and not self.sbkey_leaving():\n            return 'asked'\n", ""),
     ('M7', "            self.sbkey_ask(title, f'renew {code}', oe._(31810) % code)",
      "            self.sbkey_ask(title, f'renew {self.sbkey_code()}', oe._(31810) % code)"),
 ]

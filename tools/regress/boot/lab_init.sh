@@ -17,6 +17,7 @@ HADES_SYSTEM_ASK=${LAB_ASK:-3} HADES_DRIVE_ASK=${LAB_ASK:-3}
 : >/dev/.lab-ask
 hades-ask() {
   : >/dev/.lab-ask
+  sed 's/^/LAB VERITY /' /tmp/hades-verity.log >/dev/console 2>/dev/null
   echo "LAB ASKS ($2)" >/dev/console
   { /usr/bin/busybox usleep 500000; echo "LAB CTRL-ALT-DEL $(cat /proc/sys/kernel/ctrl-alt-del)" >/dev/console; } &
   /usr/bin/hades-ask "$1" "$2" /dev/.lab-ask /dev/input /sys/class/input /proc
@@ -27,7 +28,7 @@ hades-ask() {
 }
 case "$LAB_PRESS" in
   "") ;;
-  once | always | wrong) lab_press $LAB_PRESS /dev/.lab-ask & ;;
+  once | always | wrong | again) lab_press $LAB_PRESS /dev/.lab-ask & ;;
   *) lab_press $LAB_PRESS & ;;
 esac
 usleep() { /usr/bin/busybox usleep 20000; }

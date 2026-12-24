@@ -148,6 +148,7 @@ def other(g):
     g.check('wrong codes: three, and no fourth', ('stopped', ['1'], 3), (pc.start('wrong', ask=9), pc.asked, pc.log.count('That was not the code')))
     g.check('the power button of the computer: it starts', ('started B', 'once | asked 0'), (pc.start('power'), where(pc)))
     g.check('asked again at the next start; the code', ('started B', 'once | asked 0'), (pc.start('once'), where(pc)))
+    g.check('... from a keyboard that was unplugged and plugged in again', ('started B', 'once | asked 0'), (pc.start('again', ask=9), where(pc)))
     g.check('the boot partition as it was', sha(g.w.b.system), sha(pc.read('SYSTEM')))
 
 
@@ -201,6 +202,7 @@ def torn(g):
         pc = g.pc(g.w.a, sb=True)
         pc.write('SYSTEM', data)
         g.check(f'{what}: asked before anything of it runs', ('stopped', ['1'], True), (pc.start(), pc.asked, why in pc.log))
+        g.check('... with the file let go before', False, 'still holds its file' in pc.log)
 
 
 def keep(g):
@@ -366,12 +368,14 @@ MUTANTS = (
     ('V4', V, 'unseal', 'one copy is kept', '\tdone += copy_write(dir, name, !first, out, at);\n', '\tdone++;\n'),
     ('V5', V, 'before', 'a damaged copy is read', 'memcmp(d->raw + at + d->n, "end ", 4) ||', 'false &&'),
     ('V6', V, 'mine', 'only the first part of the list is read', 'k < 64; k++) {\n\t\tif (k)', 'k < 1; k++) {\n\t\tif (k)'),
+    ('V7', V, 'torn', 'the program waits for itself to let the file go', '\tclose(loop);\n\tmemset', '\tmemset'),
     ('A1', A, 'other', 'the power key of a keyboard counts', 'd->power = bus == BUS_HOST && bit(keys, KEY_POWER) &&', 'd->power = bit(keys, KEY_POWER) || 0 &&'),
     ('A2', A, 'other', 'the place alone makes a power button', 'd->power = bus == BUS_HOST && ', 'd->power = '),
     ('A3', A, 'other', 'a device of a program counts', '\tif (bus == BUS_VIRTUAL)\n\t\treturn;\n', '\tif (bus == BUS_VIRTUAL)\n\t\tbus = BUS_HOST;\n'),
     ('A4', A, 'other', 'a button held down counts', 'if (e[k].value != 1 || bit(d->held, key))', 'if (0)'),
     ('A5', A, 'other', 'wrong codes without end', '--tries ?', 'tries ?'),
     ('A6', A, 'other', 'Ctrl+Alt+Del starts the computer again', '\tset(proc, "ctrl-alt-del", "0", cad, sizeof(cad));\n', '\tset(proc, "ctrl-alt-del", "", cad, sizeof(cad));\n'),
+    ('A7', A, 'other', 'a keyboard plugged in again is not looked at', '\tdev[i] = dev[--devs];\n', '\tdev[i].fd = -1;\n'),
 )
 
 
