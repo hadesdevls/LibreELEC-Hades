@@ -221,7 +221,10 @@ export function projector(shell) {
     shell.open('hand', 'fit');
   }});
 
-  const all = {light: card(t('beam.light'), light.node), picture: card(t('beam.picture'), first.node, more, deep.node),
+  // (some 3D gets to it without its knowing: whether Hades switches it then)
+  const three = only('system.projector', {[`${ID}stereo`]: [t('beam.with.3d'), t('beam.with.3d.why')]});
+  const threes = el('div', {hidden: true}, three.node);
+  const all = {light: card(t('beam.light'), light.node), picture: card(t('beam.picture'), first.node, more, deep.node, threes),
     lens: card(t('beam.lens'), cap(t('beam.memories')), memories, shape.node, lens.node, hand,
       el('div', {class: 'group'}, screen.node)),
     kinds: card(t('beam.kinds'), cap(t('beam.kinds.why')), kinds),
@@ -247,6 +250,7 @@ export function projector(shell) {
     show(first, of('picture'));
     const others = of('more');
     show(deep, advanced.on() ? others : []);
+    hide(threes, !advanced.on() || !others.some(i => i.id === 'stereo'));
     set(more, {'aria-expanded': String(advanced.on())});
     set(more.lastChild, {text: advanced.on() ? t('advanced.less') : t('advanced')});
     hide(more, !others.length);
@@ -278,6 +282,7 @@ export function projector(shell) {
   node.classList.add('large', 'beam');
   follow(cards, () => {
     own.update();
+    three.update();
     shape.update();
   });
   every(400, cards, async () => {
