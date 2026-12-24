@@ -217,21 +217,24 @@ export function focusBox() {
 
 export function keys({write, dark}) {
   const key = (name, drawn, run, more = {}) => button({name: t(name), icon: drawn, run, ...more});
-  const pp = key('play', 'play', () => act('playpause')), mute = key('mute', 'speaker', () => act('mute'));
+  // (those of what plays are there while something does, each at one end: who looks for the pause does not find the stop)
+  const pp = key('play', 'play', () => act('playpause')), stop = key('stop', 'stop', () => act('stop'), {title: t('stop.more')});
   const node = snugly(el('div', {class: 'keys'},
     key('back', 'back', () => act('back')), key('home', 'home', () => act('home')),
     key('options', 'options', () => act('options')), key('info', 'info', () => act('info')),
-    pp, key('keyboard', 'key', () => write(true)), mute, key('dark', 'moon', dark)));
+    pp, key('keyboard', 'key', () => write(true)), key('dark', 'moon', dark), stop));
+  let shown = '';
   return {node, update() {
-    const on = state.now?.s === 'play', name = on ? t('pause') : t('play');
-    draw(pp, on ? 'pause' : 'play');
-    if (pp.lastChild.textContent !== name) {
-      set(pp.lastChild, {text: name});
-      snug(node);
-    }
-    set(pp, {disabled: !plays()});
-    set(mute, {'aria-pressed': String(!!state.vol?.muted)});
-    set(mute, {disabled: state.vol?.form === 'theirs'});
+    const on = plays(), goes = state.now?.s === 'play', now = `${on} ${goes}`;
+    if (shown === now)
+      return;
+    shown = now;
+    draw(pp, goes ? 'pause' : 'play');
+    set(pp.lastChild, {text: goes ? t('pause') : t('play')});
+    hide(pp, !on);
+    hide(stop, !on);
+    set(node, {class: on ? 'keys' : 'keys six'});
+    snug(node);
   }};
 }
 

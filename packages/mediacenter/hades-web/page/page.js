@@ -99,8 +99,17 @@ async function build() {
   const lost = el('div', {class: 'lost', role: 'status', hidden: true}, el('span', {class: 'spin'}), el('span'));
   const film = {pic: el('span', {class: 'ph'}), title: el('b', {dir: 'auto'}), rest: el('span', {class: 'num'})};
   const pp = button({name: '', icon: 'play', bare: true, class: 'round', run: () => act('playpause')});
+  // (beside the pause there is no room for a stop by its name, so the first touch only says what it is: it takes another)
+  let sure = 0;
+  const halt = level() >= 2 && button({name: t('stop'), icon: 'stop', class: 'round halt', title: t('stop.more'), run: () => {
+    clearTimeout(sure);
+    if (halt.classList.toggle('sure'))
+      sure = setTimeout(() => halt.classList.remove('sure'), 4000);
+    else
+      act('stop');
+  }});
   const mini = el('div', {class: 'mini'}, film.pic,
-    el('button', {type: 'button', class: 't', on: {click: () => shell.open('now')}}, film.title, film.rest), pp);
+    el('button', {type: 'button', class: 't', on: {click: () => shell.open('now')}}, film.title, film.rest), halt, pp);
   const dock = docked && [focusBox(), disc(), keys(shell)];
   set(app, {class: ['in', docked ? 'docked' : '', `on-${one.id}`].join(' ')});
   app.replaceChildren(

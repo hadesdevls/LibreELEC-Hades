@@ -206,20 +206,21 @@ export function now(shell) {
   for (const skip of skips)
     skip.append(el('em', {text: '10', 'aria-hidden': 'true'}));
   const keys = el('div', {class: 'trans', dir: 'ltr'}, ...guest ? [pp] : [chapters[0], skips[0], pp, skips[1], chapters[1]]);
-  const stop = !guest && el('button', {class: 'row', type: 'button', on: {click: () => act('stop')}}, icon('stop'),
-    el('span', {class: 'm'}, el('b', {text: t('stop')}), el('small', {text: t('stop.more')})));
+  // (by its name, and a line below the pause: nobody stops a film who only wanted to pause it)
+  const stop = !guest && button({name: t('stop'), icon: 'stop', class: 'btn', title: t('stop.more'), run: () => act('stop')});
+  const under = !guest && el('div', {class: 'own'}, stop);
   const says = guest && el('span'), ends = guest && el('p', {class: 'note'}, icon('info'), says);
-  const mine = el('section', {}, ends, sound.node, stop && el('div', {class: 'group'}, stop)), pad = el('div', {class: 'pad two'}, mine, tv.node);
+  const mine = el('section', {}, ends, sound.node), pad = el('div', {class: 'pad two'}, mine, tv.node);
   const remote = !guest && button({name: t('now.choose'), icon: 'remote', class: 'btn on', run: () => shell.open('remote')});
   const none = el('div', {class: 'none pad'}, el('p', {class: 'soft', text: t(guest ? 'now.none.guest' : 'now.none.more')}), remote);
-  const node = el('div', {class: 'now'}, hero, none, time, keys, pad);
+  const node = el('div', {class: 'now'}, hero, none, time, keys, under, pad);
   let extra = null, drawn = '';
   new ResizeObserver(() => entire(title)).observe(hero);
   document.fonts.ready.then(() => entire(title));
   if (!guest)
     import('./playing.js').then(m => {
       extra = m.extra(shell);
-      keys.after(extra.own);
+      under.append(extra.own);
       mine.append(extra.rows);
       update();
     }, () => { /* (what is here works without it, and the page asks for it again when it is opened again) */ });
@@ -255,7 +256,7 @@ export function now(shell) {
     hide(time, !on || !(is.d > 0));
     hide(keys, !on);
     if (stop)
-      hide(stop.parentNode, !on);
+      hide(stop, !on);
     if (guest) {
       set(says, {text: state.me?.soon ? '' : `${t('guest.may')} ${until()}`});
       hide(ends, !!state.me?.soon);
