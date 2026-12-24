@@ -100,6 +100,8 @@ Patch numbers are those of the version in whose section they appear. In 1.0 the 
 - **A switch for turning the PC on over the network** (Wake-on-LAN) for each network card, with the address that the message needs (*Settings > LibreELEC > Network > Wired Networks*). It was always on, and stays on.
 - **An add-on is installed or updated whole, or not at all,** with everything that it needs. If the power goes out in the middle, the next start puts back what there was. The message of a failure names what is missing.
 - **The keys inside links are left out of `kodi.log`,** so that a log is safer to share.
+- **A power cut in the middle of an update** could still leave a PC that did not start, on a drive that keeps writes in its own memory for a moment. The kernel and the start menu of before now stay until the new ones are on the drive.
+- **Realtek USB Wi-Fi adapters that show up first as a CD drive** with their Windows driver change to Wi-Fi by themselves in more models, such as those with the RTL8192FU, also with two of the same connected.
 - **Backups leave out the data of Docker,** and a restore leaves them in place. A network adapter shows in the settings as soon as it is connected, and the lists of Bluetooth devices no longer show an old state.
 
 **The installers**
