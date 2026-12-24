@@ -720,6 +720,8 @@ Nothing is there until you add it, and no add-on runs when you turn the PC on. A
 
 **What it does.** You type the words once, and a page shows a row of results for each add-on that you chose for it, up to 12. A slow add-on does not hold up the others. From each row you can see all the results or open the search in the add-on itself.
 
+The next time, the page starts with your last eight searches, to choose one without typing it again, and with the names of the add-ons where it searches. *Clear recent searches* forgets them. Each Kodi profile has its own, only on this PC.
+
 The first search opens in the add-on, because that is how Hades learns where its results are. The next ones show them on the page. Where an add-on gives no way to know, its search keeps opening in it.
 
 **Where.** In the Hades look, open the menu of the folder or entry of an add-on that searches, and choose *Use in Hades search*. Then choose *Search* on the home screen.
