@@ -65,6 +65,7 @@ struct Answer
 std::deque<Answer> steps;
 std::vector<std::string> notices, questions;
 std::vector<std::vector<std::string>> menus;
+std::vector<int> offered; // the row that each menu opens on, -1 where it has none
 bool switched{}, late{}, wrong{}, switching{}, login{};
 std::string folder, input;
 int Reply(const std::string& dialog)
@@ -84,14 +85,19 @@ struct CGUIDialogSelect
 {
   std::string title;
   std::vector<std::string> rows;
-  int result{};
-  void Reset() { rows.clear(); }
+  int result{}, selected{-1};
+  void Reset()
+  {
+    rows.clear();
+    selected = -1;
+  }
   void SetHeading(const std::string& name) { title = name; }
   void Add(const std::string& name) { rows.push_back(name); }
-  void SetSelected(int) {}
+  void SetSelected(int row) { selected = row; }
   void Open()
   {
     menus.push_back(rows);
+    offered.push_back(selected);
     result = Reply(title);
     if (result >= static_cast<int>(rows.size()))
       throw std::runtime_error("Choice outside the offered list");
@@ -331,6 +337,7 @@ void Begin()
   notices.clear();
   questions.clear();
   menus.clear();
+  offered.clear();
   CSpecialProtocol::SetProfilePath(firstDir);
   *store = {};
   store->text = Rule("First");
@@ -493,6 +500,57 @@ void TestEditor()
 
 namespace
 {
+// Every row of a rule changes its own condition and nothing else, and opens on what the rule has now
+void TestConditions()
+{
+  const auto edit = [](const std::string& what, const std::string& before, int row, std::deque<Answer> script,
+                       int now, const auto& change)
+  {
+    std::vector<Profile> want = *Parse(before);
+    change(want.front());
+    Begin();
+    store->text = before;
+    script.push_front({"First", row});
+    script.push_front({"60570", 0});
+    Run(script);
+    Need(store->text == Serialize(want) && store->writes == (store->text != before) && offered.at(2) == now, what);
+  };
+  const std::string rule = Rule("First");
+  const std::string setting = Settings()[0];
+  const auto nothing = [](Profile&) {};
+  std::vector<Profile> typed = *Parse(rule);
+  typed.front().video.width = 3832;
+
+  edit("the format", rule, 1, {{"60674", 2}}, 0, [](Profile& p) { p.format = Formats()[2].format; });
+  edit("a peak up to a level", rule, 2, {{"60675", 1}, {"number", 1}}, 0,
+       [](Profile& p) { p.peak = {false, 0, 300}; });
+  edit("a peak above a level", rule, 2, {{"60675", 2}, {"number", 1}}, 0,
+       [](Profile& p) { p.peak = {false, 300, 0}; });
+  edit("no range that ends where it starts", rule, 2, {{"60675", 3}, {"number", 1}, {"number", 1}}, 0, nothing);
+  Need(notices == std::vector<std::string>{"60653"}, "that range is refused aloud");
+  edit("a width of the list", rule, 4, {{"65830", 3}}, 5, [](Profile& p) { p.video.width = 1920; });
+  edit("any height", rule, 5, {{"65831", 0}}, 6, [](Profile& p) { p.video.height = 0; });
+  edit("the last height of the list", rule, 5, {{"65831", 7}}, 6, [](Profile& p) { p.video.height = 4320; });
+  edit("a typed width", rule, 4, {{"65830", 8}, {"number", 1}}, 5, [](Profile& p) { p.video.width = 300; });
+  edit("Back while typing a height", rule, 5, {{"65831", 8}, {"number", -1}}, 6, nothing);
+  edit("a width out of the list opens on the typed one", Serialize(typed), 4, {{"65830", -1}}, 8, nothing);
+  edit("the frame rate", rule, 6, {{"65832", 1}}, 6, [](Profile& p) { p.video.milliFps = 23976; });
+  edit("the scan", rule, 7, {{"65833", 2}}, 1, [](Profile& p) { p.video.scan = Scan::INTERLACED; });
+  edit("the value of a setting", rule, 8, {{setting, 0}, {setting, 2}}, -1,
+       [](Profile& p) { p.sets.front().value = 2; });
+  edit("the only setting stays", rule, 8, {{setting, 1}}, -1, nothing);
+  Need(notices == std::vector<std::string>{"60659"}, "and why it stays is said");
+
+  std::vector<Profile> two = *Parse(rule);
+  two.push_back(Parse(Rule("Second", 2))->front());
+  Begin();
+  store->text = Serialize(two);
+  Run({{"60570", 1}, {"Second", 10}});
+  std::swap(two[0], two[1]);
+  Need(store->text == Serialize(two) && store->writes == 1 && menus.at(2).front() == "60577 Second",
+       "a rule moves up and stays open");
+}
+
 void BeginPeaks()
 {
   Begin();
@@ -666,6 +724,7 @@ int main()
   fs::create_directory(secondDir);
   input = folder + "/import.txt";
   TestEditor();
+  TestConditions();
   TestPeaks();
   fs::remove(firstDir);
   fs::remove(secondDir);
