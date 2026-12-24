@@ -256,6 +256,7 @@ SAMPLES = {
     "hades.conn.out": [("$LOCALIZE[66116]", "02:20:00"), ("$LOCALIZE[66115]", "02:20:00", "100"), "$LOCALIZE[13170]"],
     "hades.conn.note": "$LOCALIZE[66118]",
     "hades.ev.lost": [("$LOCALIZE[66121]", "9999")],
+    "hades.ev.lostcount": "9999",
     # what happened (PlaybackWatch.cpp EventText(); the output as WatchPlayback() says it)
     **{"hades.ev.%d.time" % n: "09:20:00" for n in range(1, 9)},
     **{"hades.ev.%d.text" % n: [("$LOCALIZE[66121]", "9999"), "$LOCALIZE[66122]", "$LOCALIZE[66123]",
@@ -337,6 +338,11 @@ SAMPLES = {
     "hades.pic.profile": "W" * 40,
     "hades.pic.reason": ("16/16 · $ADDON[skin.estuary 52116] · HDR10+ · 65535×65535i · 119.88 fps · "
                          "$ADDON[skin.estuary 52579] · $ADDON[skin.estuary 51667]", ">9999, ≤10000 cd/m²"),
+    # SoundChanges.h Line(): what the user set that changes the sound, the first three (Kodi #67411 to #67422) and how
+    # many more: every three of the six widest, with " +7" (ten at once at most: the two delays are one or the other,
+    # and the dialogue is of passthrough alone)
+    "hades.audio.changed": [tuple([", ".join("$LOCALIZE[%d]" % n for n in three) + " +7"] + ["-10.5 dB"])
+                            for three in itertools.combinations((67412, 67413, 67416, 67415, 67418, 67419), 3)],
     # H ColourText(), in the words of the interface (W ColourWordsOf(): Estuary #51834, #52007-#52010)
     "hades.video.color": ["BT.601 (NTSC) ($ADDON[skin.estuary 52007])" + D + "BT.709/BT.1886" + D +
                           "$ADDON[skin.estuary 52009]",
@@ -485,6 +491,10 @@ if fs is None:
     finish()
 for f in fs.findall("font"):
     FONTS[f.findtext("name")] = (f.findtext("filename"), int(f.findtext("size")), (f.findtext("style") or "").split())
+# (how far apart the lines of a font are, of its own distance: Font.xml's <linespacing>, 1 where it says none)
+SPACING = {f.findtext("name"): float(f.findtext("linespacing") or 1) for f in fs.findall("font")}
+# (the weight of a variable font, GUIFontTTF.cpp SetWeight(): the one of the file where Font.xml says none)
+WEIGHT = {f.findtext("name"): int(f.findtext("weight") or 0) for f in fs.findall("font")}
 
 # The width as Kodi takes it (xbmc/guilib/GUIFontTTF.cpp): FreeType with the size that CFreeTypeLibrary::GetFont sets
 # (FT_Set_Char_Size, size * 64 + 0.5, 72 dpi), each glyph loaded with FT_LOAD_TARGET_LIGHT, then emboldened for "bold"
@@ -557,6 +567,7 @@ FT.FT_Set_Char_Size.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, c
 FT.FT_Outline_Embolden.argtypes = [ctypes.c_void_p, ctypes.c_long]
 FT.FT_Outline_Get_CBox.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 FT.FT_New_Face.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_void_p]
+FT.FT_Set_Var_Design_Coordinates.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_long)]
 FT_LOAD_TARGET_LIGHT = 1 << 16
 FT_GLYPH_FORMAT_OUTLINE = 0x6F75746C  # 'outl'
 _lib = ctypes.c_void_p()
@@ -574,14 +585,18 @@ def face(name):
         fail("font %s is not in the fontset Default of Font.xml" % name)
         FONTS[name] = FONTS["font13"]
     fn, size, style = FONTS[name]
-    if (fn, size) not in _faces:
+    key = (fn, size, WEIGHT.get(name, 0))
+    if key not in _faces:
         fp = ctypes.c_void_p()
         if FT.FT_New_Face(_lib, str(SKIN / "fonts" / fn).encode(), 0, ctypes.byref(fp)) or \
                 FT.FT_Set_Char_Size(fp, 0, int(size * 64 + 0.5), 72, 72):
             fail("FreeType cannot open %s at %d" % (fn, size))
             finish()
-        _faces[(fn, size)] = fp
-    return _faces[(fn, size)], size, style
+        # (a font without the axis refuses, and stays as it is)
+        if key[2]:
+            FT.FT_Set_Var_Design_Coordinates(fp, 1, (ctypes.c_long * 1)(key[2] * 65536))
+        _faces[key] = fp
+    return _faces[key], size, style
 
 
 def glyph(fp, ch, strength):
@@ -624,7 +639,7 @@ def measure(text, font):
 
 def line_height(font):
     fp, size, style = face(font)
-    return ctypes.cast(fp, ctypes.POINTER(_Face)).contents.size.contents.metrics.height / 64.0
+    return SPACING.get(font, 1.0) * (ctypes.cast(fp, ctypes.POINTER(_Face)).contents.size.contents.metrics.height / 64.0)
 
 
 # ------------------------------------------------------------------ the strings
@@ -1098,7 +1113,7 @@ if closest[3]:
 
 # ------------------------------------------------------------------ 2. conditions, for the lists
 ATOM = re.compile(r"(String\.IsEqual|String\.IsEmpty|String\.Contains|String\.StartsWith|Integer\.IsGreater)\(((?:[^()]|\([^()]*\))*)\)"
-                  r"|(VideoPlayer\.Content|Control\.IsVisible|Window\.IsActive)\(([^()]*)\)"
+                  r"|(VideoPlayer\.Content|Control\.IsVisible|Window\.IsActive|Skin\.HasSetting|Control\.HasFocus)\(([^()]*)\)"
                   r"|(Player\.HasVideo|VideoPlayer\.HasSubtitles|VideoPlayer\.SubtitlesEnabled|true|false)\b"
                   r"|(Player\.Process\(videohwdecoder\))")
 
@@ -1198,6 +1213,10 @@ FACTS = [
     ("native Dolby Vision carries no 3D (KODI::UTILS::STEREO3D::NativeOutputTakes())",
      ("hades.out.stereo", "hades.out.signal"),
      lambda s: not s.get("hades.out.stereo") or s.get("hades.out.signal") != "dv"),
+    ("another level of the dialogue is sent with passthrough alone, and the speakers that Hades sends sound to are said "
+     "of what it decodes (DialnormOverride.h; W SpeakerPlanInfo())",
+     ("Player.Process(audiodialnormsent)", "hades.audio.sent"),
+     lambda s: not s.get("Player.Process(audiodialnormsent)") or not s.get("hades.audio.sent")),
 ]
 
 
@@ -1322,6 +1341,9 @@ def worst_of(gl, extra):
     kids = gl.findall("control")
     gap = num(gl.findtext("itemgap")) or 0
     e2, t2 = compile_cond(extra)
+    if e2 is None:
+        fail("%s: a condition this check cannot read: %s" % (where(gl), extra))
+        return height_of(gl)
     compiled, tested = [], {}
     for k in kids:
         e, tk = visible_expr(k)
@@ -1435,6 +1457,43 @@ for b in buttons:
         if ob and ob[0] < bb[2] and bb[0] < ob[2] and ob[1] < bb[3] and bb[1] < ob[3]:
             fail("button %s of page %s lies on button %s" % (b.get("id"), pid, o.get("id")))
 print("buttons of one page under its columns: %d" % page_buttons)
+
+# ------------------------------------------------------------------ nothing over the rows of a column
+def shown_when(c):
+    """The conditions of a control and of what it is in, but for the page"""
+    conds = []
+    while c is not None:
+        if c.tag == "control":
+            conds += [v.text.strip() for v in c.findall("visible") if (v.text or "").strip() and not PAGE.fullmatch(v.text.strip())]
+        c = PARENT.get(c)
+    return conds
+
+
+def nothing_over_rows():
+    """What a page draws beside its columns stays off their rows, in each state where both are shown (the graph of the
+    light of a film lay over the last rows of the Dolby Vision page, and nothing looked)"""
+    looked = 0
+    lists = [g for g in dialog.iter("control") if g.get("type") == "grouplist" and not is_auto(g) and page_of(g)
+             and (g.findtext("orientation") or "vertical").strip() == "vertical" and abs_box(g)]
+    for g in lists:
+        pid, (x0, y0, x1, y1) = page_of(g), abs_box(g)
+        inside = set(map(id, g.iter("control")))
+        for o in dialog.iter("control"):
+            if o.get("type") in ("group", None) or id(o) in inside or page_of(o) != pid:
+                continue
+            b = abs_box(o)
+            if not b or not (b[0] < x1 and x0 < b[2] and b[1] < y1 and y0 < b[3]):
+                continue
+            both = shown_when(g) + shown_when(o)
+            low = y0 + worst_of(g, " + ".join("[%s]" % v for v in both) or "true")
+            looked += 1
+            if low > max(b[1], y0):  # (y0: no row is shown with it)
+                fail("page %s: a control at %g,%g (%s) lies over the column at %g,%g, whose rows reach %g" % (
+                    pid, b[0], b[1], (o.findtext("label") or o.findtext("texture") or o.get("type"))[:60], x0, y0, low))
+    print("controls of a page in the way of a column, each with the rows above it: %d" % looked)
+
+
+nothing_over_rows()
 
 # Both lines share the strip with the upscaler button, even if that button is absent.
 def processing_boxes():

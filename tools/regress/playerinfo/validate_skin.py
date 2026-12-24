@@ -183,10 +183,10 @@ for tid in ('5556', '5551', '5557', '5555', '5558', '5559', '5554'):
     if tid not in pages:
         fail('no page for tab %s' % tid)
 for p in pages:
-    if p not in tabs and p not in ('5560', '5561', '5562', '5563', '5564'):
+    if p not in tabs and p not in ('5560', '5561', '5562', '5563', '5564', '5565'):
         fail('page %s has no tab' % p)
 for tid, c in tabs.items():
-    if tid in ('5560', '5561', '5562', '5563', '5564'):
+    if tid in ('5560', '5561', '5562', '5563', '5564', '5565'):
         continue
     if 'SetProperty(PlayerInfoDialogFocus,%s,Home)' % tid not in alltext(c):
         fail('tab %s does not set its page' % tid)
@@ -330,12 +330,15 @@ if os.path.exists(gen_inc) and os.path.exists(gen_dlg):
         n_ll = check_low_latency('system/hades', g_defs, alltext(g_dlg) + ' ' + alltext(g_inc))
         notes.append('Low-Latency in system/hades: %d variables that its pages show, none says %s' % (n_ll, TV_LED))
 
-# 8. the row Live bitrate (#51676): its video part only while a video plays (issue #53: with music it said "Video 0.0
-# Mb/s", as Player.Process(videolivebitrate) is never empty there), the audio part with music, both with a video; in
-# Estuary's panel and in the pages made for every skin
+# 8. the bitrates of now, in Estuary's panel and in the pages made for every skin. With music, the row Live bitrate
+# (#51676) of the page of the sound has the audio part alone (issue #53: it said "Video 0.0 Mb/s", as
+# Player.Process(videolivebitrate) is never empty there). With a video that row is not shown, and each bitrate has a row
+# of its own (#51812) on its page: hades.video.bitrate on the one of the video, hades.audio.bitrate on that of the sound
 VB, AB = 'Player.Process(videolivebitrate)', 'Player.Process(audiolivebitrate)'
 RATE_STATES = (('music', {'Player.HasVideo': False, VB: '0.0 Mb/s', AB: '82 Kb/s'}, False),
                ('a video', {'Player.HasVideo': True, VB: '24.1 Mb/s', AB: '640 Kb/s'}, True))
+RATES = (('5557', 'hades.video.bitrate'), ('5558', 'hades.audio.bitrate'))
+PAGE_OF = {'Estuary': 'PlayerInfoDialogFocus', 'system/hades': 'HadesPlayerInfoPage'}
 
 
 def expand(defs, text, state, depth=0):
@@ -410,16 +413,48 @@ def check_bitrate(where, defs, visible, value):
         return
     for label, state, video in RATE_STATES:
         shown, text = cond_true(visible, state), expand(defs, value, state)
-        if not shown or (VB in text) != video or AB not in text:
-            fail('%s: the row Live bitrate with %s: %s, the video part %s, the audio part %s (must be shown, %s and '
-                 'there)' % (where, label, 'shown' if shown else 'not shown', 'there' if VB in text else 'not there',
-                            'there' if AB in text else 'not there', 'there' if video else 'not there'))
+        if video:
+            if shown:
+                fail('%s: the row Live bitrate is shown with a video, whose rates have rows of their own' % where)
+        elif not shown or VB in text or AB not in text:
+            fail('%s: the row Live bitrate with %s: %s, the video part %s, the audio part %s (must be shown, not there '
+                 'and there)' % (where, label, 'shown' if shown else 'not shown', 'there' if VB in text else 'not there',
+                                'there' if AB in text else 'not there'))
+
+
+def check_own_rates(where, root, element, words):
+    """Each rate of a video in the row of its page: the text of the row says it, and it shows while there is one"""
+    for pid, prop in RATES:
+        page = next((c for c in root.iter('control') if c.get('type') == 'group' and any(
+            (v.text or '').strip() == 'String.IsEqual(Window(Home).Property(%s),%s)' % (PAGE_OF[where], pid)
+            for v in c.findall('visible'))), None)
+        rows = [e for e in (page.iter(element) if page is not None else ()) if words(e) and
+                '$ADDON[skin.estuary 51812]' in words(e)[0] and 'Property(%s)' % prop in words(e)[0]]
+        state = {'Window(Home).Property(%s)' % prop: '24.1', 'VideoPlayer.AudioCodec': 'eac3', 'Player.HasVideo': True}
+        if not any(cond_true(words(e)[1], state) for e in rows):
+            fail('%s: page %s does not show %s in a row of its own' % (where, pid, prop))
 
 
 row = [e for e in dialog.iter('include') if e.get('content', '').startswith('HadesPanelRow') and
        any(p.get('name') == 'name' and p.get('value') == '$ADDON[skin.estuary 51676]' for p in e.findall('param'))]
 params = {p.get('name'): p.get('value') for p in row[0].findall('param')} if len(row) == 1 else {}
 check_bitrate('Estuary', own_vars, params.get('visible'), params.get('value'))
+
+
+def row_words(e):
+    if not e.get('content', '').startswith('HadesPanelRow'):
+        return None
+    p = {q.get('name'): q.get('value') or '' for q in e.findall('param')}
+    return ' '.join(p.values()), p.get('visible')
+
+
+def group_words(e):
+    if e.get('type') not in ('group', 'grouplist') or e.find('visible') is None or len(list(e.iter('control'))) > 6:
+        return None
+    return ' '.join(lab.text or '' for lab in e.iter('label')), e.find('visible').text
+
+
+check_own_rates('Estuary', dialog, 'include', row_words)
 if os.path.exists(gen_inc) and os.path.exists(gen_dlg) and g_inc is not None and g_dlg is not None:
     groups = [e for e in g_dlg.iter() if e.find('visible') is not None and
               any(lab.text == '$ADDON[skin.estuary 51676]' for lab in e.iter('label'))]
@@ -427,7 +462,8 @@ if os.path.exists(gen_inc) and os.path.exists(gen_dlg) and g_inc is not None and
     box = g.find('.//control[@type="textbox"]/label') if g is not None else None
     check_bitrate('system/hades', g_defs, g.find('visible').text if g is not None else None,
                   box.text if box is not None else None)
-notes.append('Live bitrate: the video part only while a video plays, in Estuary and in system/hades')
+    check_own_rates('system/hades', g_dlg, 'control', group_words)
+notes.append('Live bitrate: with music alone; with a video each rate in the row of its page, in Estuary and in system/hades')
 
 print('\n'.join('note: ' + n for n in notes))
 if fails:

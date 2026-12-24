@@ -239,6 +239,34 @@ stage_skinpasses() {
   rg_log "$L" $RG_PY "$HERE/skin_check.py" "$K"
   v=$(rg_pass "$L" '^SKIN-CHECK ALL PASSED')
   rg_item skin-check "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^FAIL' "$L") texts cut"
+  # ... and with the letter of the Hades skin, which takes the pages of Estuary and has variables and fonts of its own
+  local S J
+  S=$(cd "$HERE/../../../packages/mediacenter" && pwd) || rg_fail "no Hades skin in this tree"
+  J=$RG_W/sc-hades
+  rg_fresh "$J"
+  cp -as "$K/." "$J/" || rg_fail "the tree of links"
+  for f in Font.xml Variables.xml; do
+    rm -f "$J/addons/skin.estuary/xml/$f"
+    cp "$S/kodi-theme-Hades/overlay/xml/$f" "$J/addons/skin.estuary/xml/$f" || rg_fail "no $f in the Hades skin"
+  done
+  cp "$S/kodi/brand/src/Jost-VariableFont_wght.ttf" "$J/addons/skin.estuary/fonts/" || rg_fail "no letter of the Hades skin"
+  L=$RG_W/logs/skin-check-hades.log
+  rg_log "$L" $RG_PY "$HERE/skin_check.py" "$J"
+  v=$(rg_pass "$L" '^SKIN-CHECK ALL PASSED')
+  rg_item skin-check-hades "$(rg_say "$v")" "with the letter of the Hades skin: $(rg_rest "$v"); $(grep -a -c '^FAIL' "$L") texts cut"
+  # a copy with that letter at 30 px must be found to cut
+  $RG_PY - "$J/addons/skin.estuary/xml/Font.xml" <<'PY'
+import re, sys
+s = open(sys.argv[1], encoding="utf-8").read()
+s2 = re.sub(r"(<name>HadesPanel</name>\s*<filename>[^<]*</filename>\s*<size>)\d+", r"\g<1>30", s)
+assert s2 != s
+open(sys.argv[1], "w", encoding="utf-8").write(s2)
+PY
+  L=$RG_W/logs/skin-check-hades-mutant.log
+  rg_log "$L" $RG_PY "$HERE/skin_check.py" "$J"
+  rg_item skin-check-hades-mutant "$([ "$(rg_exit "$L")" = 1 ] && [ "$(grep -a -c '^FAIL.*HadesPanel' "$L")" -gt 0 ] && echo PASSED || echo FAILED)" \
+    "that letter at 30 px: exit $(rg_exit "$L"), $(grep -a -c '^FAIL' "$L") texts cut"
+  rg_rm "$J"
   # its other direction: the tree with every width of the panel (in its include and in the dialog, as a <width> or as
   # the width parameter of an include) made a third of what it is (copies of those two files in a tree of links to the
   # files of the tree)
@@ -298,6 +326,9 @@ PY
     rg_item skin-check-page-button-column NOT-RUN "the panel of this tree has no button of the upscaler"
     rg_item skin-check-page-button-bar NOT-RUN "the panel of this tree has no button of the upscaler"
   fi
+  # the graph of the light of a film over the rows of the Dolby Vision page, as it was up to 2.0
+  sc_mutant skin-check-graph-over-rows 's2 = s.replace("<visible>!Skin.HasSetting(HadesPanelAllValues)</visible>", "")' \
+    "the light of the film and every value of the page at once" 'lies over the column' "$D"
   M=$RG_W/sp-mut
   copy "$M" system/hades addons/skin.estuary/xml/DialogPlayerProcessInfo.xml || rg_fail "copy"
   sed -i 's/hades\.dv\.passes/hades.dv.nopasses/g' "$M/system/hades/DialogHadesPlayerInfo.xml"

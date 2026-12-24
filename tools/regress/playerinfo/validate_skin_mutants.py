@@ -117,7 +117,10 @@ mutants = [
     # (issue #53: with music, the row Live bitrate said "Video 0.0 Mb/s")
     ('the video part of Live bitrate with music too', lambda: edit(D, '<param name="value" value="$VAR[HadesLiveBitrateVar]"/>', '<param name="value" value="$INFO[Player.Process(videolivebitrate),$LOCALIZE[291] ]$INFO[Player.Process(audiolivebitrate),  $LOCALIZE[292] ]"/>'), 'the row Live bitrate with music'),
     ('the video line of Live bitrate without its condition', lambda: edit(V, '<value condition="Player.HasVideo">$INFO[Player.Process(videolivebitrate)', '<value>$INFO[Player.Process(videolivebitrate)'), 'the row Live bitrate with music'),
-    ('the row Live bitrate hidden with music', lambda: edit(D, ' | [!Player.HasVideo + !String.IsEmpty(Player.Process(audiolivebitrate))]"/>', '"/>'), 'the row Live bitrate with music: not shown'),
+    ('the row Live bitrate hidden with music', lambda: edit(D, 'value="!Player.HasVideo + !String.IsEmpty(Player.Process(audiolivebitrate))"/>', 'value="Player.HasVideo + !String.IsEmpty(Player.Process(audiolivebitrate))"/>'), 'the row Live bitrate with music: not shown'),
+    ('the row Live bitrate with a video too', lambda: edit(D, 'value="!Player.HasVideo + !String.IsEmpty(Player.Process(audiolivebitrate))"/>', 'value="!String.IsEmpty(Player.Process(audiolivebitrate))"/>'), 'Estuary: the row Live bitrate is shown with a video'),
+    ('the bitrate of the video of now without its row', lambda: edit(D, 'Property(hades.video.bitrate)', 'Property(hades.video.avgbitrate)', 100), 'Estuary: page 5557 does not show hades.video.bitrate'),
+    ('the bitrate of the sound of now without its row', lambda: edit(D, 'Property(hades.audio.bitrate)', 'Property(hades.audio.rate)', 100), 'Estuary: page 5558 does not show hades.audio.bitrate'),
     ('the Output row of Standard without TV-led', lambda: edit(V, '<value condition="String.IsEqual(Window(Home).Property(hades.dv.state),native)">$ADDON[skin.estuary 52780]</value>', '<value condition="String.IsEqual(Window(Home).Property(hades.dv.state),native)">$ADDON[skin.estuary 52781]</value>'), 'the check of Low-Latency sees nothing'),
 ]
 # (a mutant may name a text that its failure must have: it fails for that reason, not for another)
