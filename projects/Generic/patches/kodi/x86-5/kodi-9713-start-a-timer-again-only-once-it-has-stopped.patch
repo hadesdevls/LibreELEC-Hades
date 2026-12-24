@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:19:30 +0000
+Subject: [PATCH] [Hades][Web] Start a timer again only once it has stopped
+
+CTimer::Stop(false) does not wait for the thread, and Start() does
+nothing while that thread is there. So the settings that a phone
+changed twice in a row could stay unsaved until Kodi closed, and a PC
+that was to go to sleep in 60 minutes and not in 30 could stay awake.
+
+Two changes of the moments in a row were two jobs that wrote the same
+file, at once or in the other order: now one writes at a time, and only
+the last one. HadesProfileTrial.h gets the guard that it did not have.
+---
+ xbmc/network/hadesweb/WebFilm.cpp     |  3 ++-
+ xbmc/network/hadesweb/WebMoments.cpp  | 11 ++++++++++-
+ xbmc/network/hadesweb/WebPicture.cpp  |  2 +-
+ xbmc/network/hadesweb/WebSettings.cpp |  5 +++--
+ xbmc/settings/HadesProfileTrial.h     |  2 ++
+ 5 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index f6f56aaa1d0090184ebb83aac252b03b2ce5ff77..13f7b28494766f5dc298212193df5e7b37b52d93 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -83,8 +83,9 @@ void SleepTick();
+ void Wake()
+ {
+   g_sleep = {};
++  // (until it has stopped: SetSleep() starts it again, and one that still runs does not start)
+   if (g_tick)
+-    g_tick->Stop(false);
++    g_tick->Stop(true);
+ }
+ 
+ void SetSleep(int minutes)
+diff --git a/xbmc/network/hadesweb/WebMoments.cpp b/xbmc/network/hadesweb/WebMoments.cpp
+index 3ec2c7adf4b1ffa5d97dd4725779d9b199a3e6c1..9d6cd9b4284d32c473b631a36d7b884500fbf6f6 100644
+--- a/xbmc/network/hadesweb/WebMoments.cpp
++++ b/xbmc/network/hadesweb/WebMoments.cpp
+@@ -22,12 +22,14 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <ctime>
+ #include <fstream>
+ #include <iterator>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -138,9 +140,16 @@ void Save()
+   for (const Moment& moment : g_moments)
+     moments.push_back(AsJson(moment));
+   all["moments"] = std::move(moments);
++  // Two changes in a row are two jobs, that could be carried out at once or in the other order: one writes at a time,
++  // and only the last
++  static std::atomic<uint64_t> last{0};
+   CServiceBroker::GetJobManager()->Submit(
+-      [name = File(), text = Json(all)]
++      [name = File(), text = Json(all), turn = ++last]
+       {
++        static std::mutex writing;
++        const std::lock_guard lock(writing);
++        if (turn != last)
++          return;
+         // (whole or not at all)
+         const std::string next = name + ".new";
+         const int fd = open(next.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 61b7a2f66a5581927b6009ec2d6bcd4c8f35e06b..b9fdebd53e3e817c3cdfa8c38228a94ee763edc2 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -886,7 +886,7 @@ void LetGo()
+     g_making = 0;
+   }
+   if (!g_held && !HADES_SCOPES::IsOpenAfar() && g_watch)
+-    g_watch->Stop(false);
++    g_watch->Stop(true); // (Watch() starts it again, and one that still runs does not start)
+ }
+ 
+ //! Looks after what a phone that went away would leave on
+diff --git a/xbmc/network/hadesweb/WebSettings.cpp b/xbmc/network/hadesweb/WebSettings.cpp
+index 0fbafc63df4477ed7c2d30c0cda7b72f7f9a0663..68a731f15f6170f234d5f22d1a2c7a9906d0bc10 100644
+--- a/xbmc/network/hadesweb/WebSettings.cpp
++++ b/xbmc/network/hadesweb/WebSettings.cpp
+@@ -467,8 +467,9 @@ void SaveSoon()
+           if (const auto settings = Kodi())
+             settings->Save();
+         });
+-  g_save->Stop(false);
+-  g_save->Start(1500ms);
++  // (a timer that was told to stop is still running for a moment, and then Start() does nothing)
++  if (!g_save->Restart())
++    g_save->Start(1500ms);
+ }
+ 
+ using Puts = std::vector<std::pair<std::shared_ptr<CSetting>, std::string>>;
+diff --git a/xbmc/settings/HadesProfileTrial.h b/xbmc/settings/HadesProfileTrial.h
+index e5bc32a2319fc2add9820d48bc4db8340a9644ce..10e4b3b2536a2278a76f168b75462ec060eadf52 100644
+--- a/xbmc/settings/HadesProfileTrial.h
++++ b/xbmc/settings/HadesProfileTrial.h
+@@ -6,6 +6,8 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#pragma once
++
+ #include "settings/HadesProfiles.h"
+ 
+ #include <algorithm>
