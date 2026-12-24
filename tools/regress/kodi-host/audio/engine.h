@@ -2,6 +2,7 @@
 // Copyright (C) 2026 LibreELEC Hades
 // The real audio engine (CActiveAE, CActiveAESink, their streams, buffers and threads) on a simulated device
 #pragma once
+#include "hostcounter.h"
 #include "ServiceBroker.h"
 #include "cores/AudioEngine/AESinkFactory.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"

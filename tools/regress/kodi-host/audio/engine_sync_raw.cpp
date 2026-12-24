@@ -36,16 +36,76 @@ const RawFormat EAC3{"E-AC-3", CAEStreamInfo::STREAM_TYPE_EAC3, 2, 1792, 32};
 // what a landed stream may be off the video (the corrections of the user's kodi.log land within 5 ms)
 constexpr double LANDED_MS = 5.0;
 
+// Stops the thread of the engine once, in the measure of a placed start, after it has taken the delay of the output and as
+// it reads the clock (CActiveAE::StartError()): before the packet that it measures goes to the sink. Or it makes that
+// reading a slow one, which is taken again, and stops the thread between the two, before it takes the delay anew; the
+// readings after that are slower still, so that the first is the closest of all
+class StartHold
+{
+public:
+  void Arm(ActiveAE::CActiveAE& ae, double ms, bool between = false)
+  {
+    m_ae = &ae;
+    m_between = between;
+    m_ms = ms;
+  }
+  void Read()
+  {
+    if ((m_ms <= 0 && m_slower <= 0) || !Measured(*m_ae))
+      return;
+    if (m_slower > 0)
+    {
+      --m_slower;
+      std::this_thread::sleep_for(2ms);
+      return;
+    }
+    if (const double ms = m_ms.exchange(0); ms > 0)
+    {
+      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(m_between ? 1 : ms));
+      if (m_between)
+      {
+        HostCounterStop::After(2, ms); // (the one after the clock, and the one before the next delay)
+        m_slower = 16; // (START_CLOCK_READS_MAX: all that there are)
+      }
+    }
+  }
+  bool Done() const { return m_ae && m_ms <= 0; }
+
+private:
+  static bool Measured(ActiveAE::CActiveAE& ae)
+  {
+    struct Engine : ActiveAE::CActiveAE
+    {
+      static ActiveAE::CEngineStats& Stats(ActiveAE::CActiveAE& ae) { return ae.*(&Engine::m_stats); }
+    };
+    struct Figures : ActiveAE::CEngineStats
+    {
+      static bool Held(ActiveAE::CEngineStats& stats)
+      {
+        std::unique_lock lock(stats.*(&Figures::m_lock));
+        return stats.*(&Figures::m_silenceHeld);
+      }
+    };
+    return Figures::Held(Engine::Stats(ae));
+  }
+  ActiveAE::CActiveAE* m_ae = nullptr;
+  std::atomic<double> m_ms{0};
+  std::atomic<bool> m_between{false};
+  std::atomic<int> m_slower{0};
+};
+
 // a clock with its history: what it said at any time of the run
 class StepClock : public IAEClockCallback
 {
 public:
   double GetClock() override
   {
+    m_startHold.Read();
     std::lock_guard<std::mutex> l(m_lock);
     return Value(NowMs());
   }
   double GetClockSpeed() override { return 1.0; }
+  StartHold m_startHold;
   void Set(double v, bool run)
   {
     std::lock_guard<std::mutex> l(m_lock);
@@ -338,7 +398,9 @@ struct SyncRaw : EngineTest
   };
   void Reopened(const RawFormat& f, int playedMs, int closedMs, Paused paused = Paused::NOT, int keepAlive = 1);
   void AheadFor(const RawFormat& f, double aheadMs, bool atTheStart);
-  void Rebuffered(const RawFormat& f, double leftMs);
+  // the engine: in the measure of a placed start, between two of them, or after it
+  enum class Held { NOT, MEASURING, BETWEEN, MEASURED };
+  void Rebuffered(const RawFormat& f, double leftMs, Held held = Held::NOT);
   void Overtaken(const RawFormat& f);
 
   const RawFormat* m_f = nullptr;
@@ -609,22 +671,35 @@ void SyncRaw::Overtaken(const RawFormat& f)
 // The film runs out of data and the player pauses to fill its cache (CVideoPlayer, CACHESTATE_FULL) with leftMs of the
 // sound still to play (less than none: it ended that long before) and none to come. At the resume the sound goes on
 // where the picture is from its first packet heard, soon: the silence that keeps the output going meanwhile does not
-// put it late. What is left out is what the picture was past by then
-void SyncRaw::Rebuffered(const RawFormat& f, double leftMs)
+// put it late. What is left out is what the picture was past by then. (held: the engine is held up as it measures the
+// packet that it places there, for longer than the device holds sound; or after that, before the packet goes to the sink,
+// for less than the 100 ms that a new average of the sync takes, which would put it right)
+void SyncRaw::Rebuffered(const RawFormat& f, double leftMs, Held held)
 {
+  const double engineHeldMs = held == Held::NOT ? 0 : held == Held::MEASURED ? 90 : 120;
   Make(f);
   Start(10000);
   Feed(1500);
   const uint32_t next = m_next;
-  std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(m_stream->GetDelay() * 1000 - leftMs));
+  // (by the clock, which the sound is in sync with: the stream tells passthrough that plays a longer delay than it has,
+  // by 192 ms of E-AC-3 and 224 ms of DTS once it has none left, and by up to 636 ms before)
+  std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(m_pts - m_clock.At(NowMs()) - leftMs));
   m_clock.Run(false);
   m_stream->Pause();
   std::this_thread::sleep_for(600ms);
+  if (held == Held::MEASURING || held == Held::BETWEEN)
+    m_clock.m_startHold.Arm(*m_ae, engineHeldMs, held == Held::BETWEEN);
+  if (held == Held::MEASURED)
+    TestLogStop::At("is placed at its start", engineHeldMs);
   const double tResume = NowMs();
   m_clock.Run(true);
   m_stream->Resume();
   Feed(2000);
   std::this_thread::sleep_for(100ms);
+  if (held == Held::MEASURING || held == Held::BETWEEN)
+    EXPECT_TRUE(m_clock.m_startHold.Done()) << "nothing was placed at the resume";
+  if (held == Held::MEASURED)
+    EXPECT_TRUE(TestLogStop::Done()) << "nothing was placed at the resume";
   double worst = 0;
   std::optional<PlayedPacket> first;
   for (const PlayedPacket& h : PlayedPackets())
@@ -647,7 +722,7 @@ void SyncRaw::Rebuffered(const RawFormat& f, double leftMs)
          "against the video, %.2f ms at most\n",
          f.name, leftMs, out, first->at - tResume, m_ptsOf[first->n] - m_clock.At(first->at), worst);
   EXPECT_LE(worst, LANDED_MS);
-  EXPECT_LE(first->at - tResume, 150.0);
+  EXPECT_LE(first->at - tResume, 150.0 + engineHeldMs);
 }
 // Short seeks one right after the other (RAPID_SEEKS): nothing of an old place plays after the seek away from it,
 // and each place that lasts is heard from its first packet that is not late, where the video is
@@ -790,6 +865,17 @@ TEST_F(SyncRaw, SteppedTwelveFramesDts) { Stepped(DTS, 12); }
 TEST_F(SyncRaw, OvertakenResumesTrueHD) { Overtaken(TRUEHD); }
 TEST_F(SyncRaw, RebufferedWithSomeLeftTrueHD) { Rebuffered(TRUEHD, 90); }
 TEST_F(SyncRaw, RebufferedWithNoneLeftTrueHD) { Rebuffered(TRUEHD, -20); }
+// the pauses that the output had to put before a packet already measured (engine_pause_pcm.cpp,
+// RebufferedWithTheEngineHeldUp): packets are left out for them, and none of the rest is late
+TEST_F(SyncRaw, RebufferedWithTheEngineHeldUpTrueHD) { Rebuffered(TRUEHD, -20, Held::MEASURED); }
+TEST_F(SyncRaw, RebufferedWithTheEngineHeldUpEAc3) { Rebuffered(EAC3, -20, Held::MEASURED); }
+TEST_F(SyncRaw, RebufferedWithTheEngineHeldUpDts) { Rebuffered(DTS, -20, Held::MEASURED); }
+// and none is ahead for a delay that was from before the engine was held up
+TEST_F(SyncRaw, RebufferedWithTheMeasureHeldUpTrueHD) { Rebuffered(TRUEHD, -20, Held::MEASURING); }
+TEST_F(SyncRaw, RebufferedWithTheMeasureHeldUpEAc3) { Rebuffered(EAC3, -20, Held::MEASURING); }
+// (the silence that went out between two measures is in the second only, and the first is the closer to its clock)
+TEST_F(SyncRaw, RebufferedWithTheMeasureTakenAgainTrueHD) { Rebuffered(TRUEHD, -20, Held::BETWEEN); }
+TEST_F(SyncRaw, RebufferedWithTheMeasureTakenAgainEAc3) { Rebuffered(EAC3, -20, Held::BETWEEN); }
 TEST_F(SyncRaw, RebufferedWithNoneLeftEAc3) { Rebuffered(EAC3, -20); }
 TEST_F(SyncRaw, RapidSeeksTrueHD) { RapidSeeks(TRUEHD, 1); }
 TEST_F(SyncRaw, RapidSeeksEAc3) { RapidSeeks(EAC3, 1); }

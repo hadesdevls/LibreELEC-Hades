@@ -2,10 +2,13 @@
 // Copyright (C) 2026 LibreELEC Hades
 #pragma once
 // host tests: Kodi's log, to a list that a test may read and, with SHOWLOG, to stderr
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -25,11 +28,40 @@ template<typename... Args> std::string TestLogFormat(fmt::string_view f, Args&&.
 {
   return [&](auto&&... a) { return fmt::vformat(f, fmt::make_format_args(a...)); }(TestLogArg(std::forward<Args>(args))...);
 }
+// Stops the thread that logs a line with this text, there and once, for that long: a loaded host may switch a thread out
+// anywhere, and a test that needs it at one point has it there each time. And once more, for thenMs, as it
+// next reads the host counter (NextTime(), engine_services.cpp): it measures the packet after the one that it logged
+struct TestLogStop
+{
+  static void At(const char* text, double ms, double thenMs = 0) { Ms() = ms, ThenMs() = thenMs, Text() = text; }
+  static bool Done() { return !Text(); }
+  static void Reached(const std::string& line)
+  {
+    const char* text = Text();
+    if (text && line.find(text) != std::string::npos && Text().compare_exchange_strong(text, nullptr))
+    {
+      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(Ms().load()));
+      Next() = ThenMs();
+    }
+  }
+  static void NextTime()
+  {
+    if (Next() > 0)
+      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::exchange(Next(), 0)));
+  }
+
+private:
+  static std::atomic<const char*>& Text() { static std::atomic<const char*> t{nullptr}; return t; }
+  static std::atomic<double>& Ms() { static std::atomic<double> ms{0}; return ms; }
+  static std::atomic<double>& ThenMs() { static std::atomic<double> ms{0}; return ms; }
+  static double& Next() { static thread_local double ms = 0; return ms; }
+};
 class CLog
 {
 public:
   static void Put(int level, std::string text)
   {
+    TestLogStop::Reached(text);
     if (getenv("SHOWLOG")) fprintf(stderr, "LOG%d %s\n", level, text.c_str());
     std::lock_guard<std::mutex> lock(TestLogLock());
     TestLog().emplace_back(level, std::move(text));

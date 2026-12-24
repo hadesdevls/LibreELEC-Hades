@@ -495,7 +495,7 @@ struct PausePcm : EngineTest
   void RapidPauses(const Case& c);
   void Stepped(const Case& c, int frames, double within = START_MS);
   void RapidSeeks(const Case& c);
-  void Rebuffered(const Case& c, double leftMs);
+  void Rebuffered(const Case& c, double leftMs, double engineHeldMs = 0, double thenMs = 0);
   void Overtaken(const Case& c, int times, double mostMs);
   void Reopened(const Case& c, int playedMs, int closedMs, bool inPause = false);
   void StartsOff(const Case& c, double aheadMs);
@@ -982,8 +982,10 @@ void PausePcm::Stepped(const Case& c, int frames, double within)
 }
 // The film runs out of data and the player pauses to fill its cache (CVideoPlayer, CACHESTATE_FULL) with leftMs of the
 // sound still to play (less than none: it ended that long before) and none to come. At the resume the sound goes on
-// where the picture is
-void PausePcm::Rebuffered(const Case& c, double leftMs)
+// where the picture is, also where the engine is held up for engineHeldMs after it has measured the packet that it
+// places there and before it sends it: the output holds little by then, and has to go on with silence of its own. And for
+// thenMs before the packet after that one, of which little or nothing is left once that silence is made up for
+void PausePcm::Rebuffered(const Case& c, double leftMs, double engineHeldMs, double thenMs)
 {
   Fresh(c);
   HistClock& clock = NewClock();
@@ -997,8 +999,12 @@ void PausePcm::Rebuffered(const Case& c, double leftMs)
   std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(player.RunDry() - leftMs));
   const double tPause = player.Pause();
   std::this_thread::sleep_for(600ms);
+  if (engineHeldMs > 0)
+    TestLogStop::At("is placed at its start", engineHeldMs, thenMs);
   const double tResume = player.Resume();
   std::this_thread::sleep_for(1700ms);
+  if (engineHeldMs > 0)
+    EXPECT_TRUE(TestLogStop::Done()) << "nothing was placed at the resume";
   unsigned int outRate = 0;
   const auto f = Played(Device::Get().Pieces(), outRate);
   ASSERT_GT(outRate, 0u);
@@ -1026,7 +1032,7 @@ void PausePcm::Rebuffered(const Case& c, double leftMs)
   }
   ASSERT_GE(first, 0) << "no sound after the resume";
   EXPECT_LE(worst, 5.0);
-  EXPECT_LE(first - tResume, 180.0);
+  EXPECT_LE(first - tResume, 180.0 + engineHeldMs + thenMs);
   EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
 }
 // Pauses that come before the output has heard of the resume before them (engine_sync_raw.cpp): the picture moves 40 ms
@@ -1239,6 +1245,26 @@ TEST_F(PausePcm, RebufferedOnAnOutputThatCannotGiveBack)
   c.takeBack = false;
   Rebuffered(c, 20);
   Rebuffered(c, -20);
+}
+// The engine held up between the measure of the packet that it places and the packet, for longer than what the output has:
+// the period of silence that went out meanwhile went before the packet, and it was 50 ms late, 100 in some, for good
+// (the limit of the player is 50). It is taken back, or left out of the sound where the output gives nothing back
+constexpr double ENGINE_HELD_MS = 120;
+TEST_F(PausePcm, RebufferedWithTheEngineHeldUp)
+{
+  Rebuffered({"PCM 48 kHz, the engine held up", 48000, 1}, 20, ENGINE_HELD_MS);
+  Rebuffered({"PCM 48 kHz, the engine held up", 48000, 1}, -20, ENGINE_HELD_MS);
+}
+TEST_F(PausePcm, RebufferedWithTheEngineHeldUpTwice)
+{
+  Rebuffered({"PCM 48 kHz, the engine held up twice", 48000, 1}, 20, ENGINE_HELD_MS, 40);
+  Rebuffered({"PCM 48 kHz, the engine held up twice", 48000, 1}, -20, ENGINE_HELD_MS, 40);
+}
+TEST_F(PausePcm, RebufferedWithTheEngineHeldUpOnAnOutputThatCannotGiveBack)
+{
+  Case c{"PCM 48 kHz, cannot give back, the engine held up", 48000, 1};
+  c.takeBack = false;
+  Rebuffered(c, -20, ENGINE_HELD_MS);
 }
 TEST_F(PausePcm, SteppedAFrame) { Stepped({"PCM 48 kHz", 48000, 1}, 1); }
 TEST_F(PausePcm, SteppedFourFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 4); }

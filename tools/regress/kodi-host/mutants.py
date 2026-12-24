@@ -4408,7 +4408,7 @@ MUTANTS = [
     # (K: a placed start reads the delay of the output and the clock of the player at one time; put back,
     # the delay is taken before the clock is read, once: PlaceStart.Pcm48kAhead120WithSlowClockReads)
     m('audio-start-clock-read-apart', AAE, [('    if (closest <= halfSample)\n      break;\n', '    break;\n'),
-                                            ('DelayAt(status, before + closest / 2)', 'DelayAt(status, before)')],
+                                            ('DelayAt(status, before + (after - before) / 2)', 'DelayAt(status, before)')],
       {'audio-sync': '-'}),
     # (the space of a stream, and a buffer the engine counts, changed only under the locks they are read
     # with)
@@ -4792,7 +4792,9 @@ MUTANTS = [
       {'audio-recovery': 12}),
     m('audio-recovery-clock', AAS,
       [('m_stats->SinkGap(status, m_ownAfter);',
-        'm_stats->UpdateSinkDelay(status, 0, m_ownAfter);', 2)],
+        'm_stats->UpdateSinkDelay(status, 0, m_ownAfter);'),
+       ('m_stats->SinkGap(status, m_ownAfter, lateMs / 1000);',
+        'm_stats->UpdateSinkDelay(status, 0, m_ownAfter);')],
       {'audio-recovery': 4}),
     m('audio-recovery-unbounded', AAS,
       [('    CloseSink(false);\n'
@@ -4802,9 +4804,9 @@ MUTANTS = [
         '    m_bStateMachineSelfTrigger = true;')],
       {'audio-recovery': 12}),
     m('audio-recovery-replay', AAS,
-      [('          delay = OutputSamples(samples);\n'
+      [('          delay = OutputSamples(samples, MakeUpForSilence(*samples)); // (Hades)\n'
         '          msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));',
-        '          delay = OutputSamples(samples);\n'
+        '          delay = OutputSamples(samples, MakeUpForSilence(*samples)); // (Hades)\n'
         '          if (m_extError)\n'
         '          {\n'
         '            RetryPendingSample();\n'
@@ -4985,11 +4987,34 @@ MUTANTS = [
     m('audio-short-pause-as-a-packet', AAE,
       [('  return pkt.nb_samples > 0 ? 0.0 : (packetMs - pkt.pause_burst_ms) / 1000;\n', '  return 0.0;\n')],
       {'audio-sync_raw': '-'}),
-    # (3.0: a pause of a fast forward is none at 1, however short a time ago the clock was read;
-    # and a pause that leaves the device alone leaves what it holds in the delay)
+    # (3.0: a resume a period of the output's own silence off its place. What must hold: a pause of a fast
+    # forward is none at 1, however short a time ago the clock was read; the delay of a placed start is from after a stop of
+    # the engine; the silence that has to go out before a packet already measured is made up for, by that packet and by
+    # none from before the measure, and voids a measure from before it; and a pause that leaves the device alone leaves
+    # what it holds in the delay)
     m('audio-speed-kept-after-a-reading', AAST,
       [('  if (runs && fabs(m_pClock->GetClockSpeed() - 1.0) > 0.05)\n', '  if (false)\n')],
       {'audio-speed': '-'}),
+    m('audio-start-delay-from-before-a-stop', AAE,
+      [('  for (int i = 0; i < START_CLOCK_READS_MAX; ++i)\n  {\n    const int64_t asked = CurrentHostCounter();\n',
+        '  AEDelayStatus status;\n  m_stats.GetDelayHoldingSilence(status);\n'
+        '  for (int i = 0; i < START_CLOCK_READS_MAX; ++i)\n  {\n    const int64_t asked = CurrentHostCounter();\n'),
+       ('    AEDelayStatus status;\n    // (one that went out since the measure before this one is only in this one)\n'
+        '    if (m_stats.GetDelayHoldingSilence(status))\n      error.reset();\n', '')],
+      {'audio-sync_raw': '-'}),
+    m('audio-measure-kept-past-a-silence', AAE,
+      [('    if (m_stats.GetDelayHoldingSilence(status))\n      error.reset();', '    m_stats.GetDelayHoldingSilence(status);')],
+      {'audio-sync_raw': '-'}),
+    m('audio-slipped-silence-forgotten', AAS,
+      [('  m_stats->SinkSilenceSlips(seconds + m_ownAfter);\n',
+        '  m_stats->ReleaseSilence();\n  m_stats->SinkSilenceMayStart(seconds + m_ownAfter);\n')],
+      {'audio-pause_pcm': '-', 'audio-sync_raw': '-'}),
+    m('audio-held-silence-freed-by-any-packet', AAE,
+      [('    if (m_beforeMeasured > 0)\n      return 0.0;\n', '')],
+      {'audio-sync_raw': '-'}),
+    m('audio-hold-ended-by-a-packet-left-out', AAE,
+      [('    if (sound && m_sinkSlipped == 0.0)\n', '    if (sound)\n')],
+      {'audio-pause_pcm': '-'}),
     m('audio-flush-forgets-the-device', AAE,
       [('  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, flushed);\n',
         '  m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, discardOutput && flushed);\n')],

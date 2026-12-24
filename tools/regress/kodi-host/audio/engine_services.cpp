@@ -4,7 +4,9 @@
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h"
 #include "cores/DataCacheCore.h"
 #include "filesystem/File.h"
+#include "hostcounter.h"
 #include "settings/SettingsComponent.h"
+#include "utils/log.h"
 #include "windowing/WinSystem.h"
 
 #include <chrono>
@@ -26,7 +28,10 @@ CWinSystemBase* CServiceBroker::GetWinSystem()
 }
 int64_t CurrentHostCounter(void)
 {
-  return std::chrono::steady_clock::now().time_since_epoch().count();
+  TestLogStop::NextTime();
+  const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+  HostCounterStop::Read();
+  return now;
 }
 int64_t CurrentHostFrequency(void)
 {
