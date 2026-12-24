@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:15:51 +0000
+Subject: [PATCH] [Hades][guilib] Move the bar of the player pixel by pixel
+
+The bars and sliders of a skin took the place of a video in whole
+percents. On a film of two hours that is one step each 72 s, of 17
+pixels on a bar of 1728: the dot stood still for more than a minute and
+then jumped, and two parts of the bar that were not rounded at the same
+moment drew it twice, side by side.
+
+CGUIInfoManager::GetPlayerPercent() gives Player.Progress,
+Player.ProgressCache and Player.Seekbar with their fraction, and a bar
+goes to the pixel nearest to it. A place between two pixels would only
+draw the bar again with nothing to see. Labels, conditions and any other
+information stay in whole values.
+
+The slider of the player now also goes at once to where the steps
+chosen so far will take the video, as the time beside it does. And it
+stays with the pointer while it is dragged: with an <info> in the skin,
+as Estuary has, it went back to the film in each frame.
+---
+ xbmc/GUIInfoManager.cpp                |  5 ++++
+ xbmc/GUIInfoManager.h                  |  6 +++++
+ xbmc/dialogs/GUIDialogSeekBar.cpp      | 27 +++++++--------------
+ xbmc/dialogs/GUIDialogSeekBar.h        |  1 -
+ xbmc/guilib/CMakeLists.txt             |  1 +
+ xbmc/guilib/GUIBarPlace.h              | 33 ++++++++++++++++++++++++++
+ xbmc/guilib/GUIProgressControl.cpp     | 14 +++++++----
+ xbmc/guilib/GUISliderControl.cpp       | 23 ++++++++++++++----
+ xbmc/guilib/GUISliderControl.h         |  2 ++
+ xbmc/guilib/guiinfo/GUIInfoProviders.h |  1 +
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp  | 24 +++++++++++++++++++
+ xbmc/guilib/guiinfo/PlayerGUIInfo.h    |  8 +++++++
+ 12 files changed, 116 insertions(+), 29 deletions(-)
+ create mode 100644 xbmc/guilib/GUIBarPlace.h
+
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index f879494112a74966760758d66289ba57cd5fed67..55aae733ee23a28ccec57633c30bcbfe847ff06c 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -12394,6 +12394,11 @@ bool CGUIInfoManager::GetInt(int& value,
+       { return m_infoProviders.GetInt(value, currentFile, contextWindow, CGUIInfo(info)); });
+ }
+ 
++std::optional<float> CGUIInfoManager::GetPlayerPercent(int info) const
++{
++  return m_infoProviders.GetPlayerInfoProvider().GetPercent(info);
++}
++
+ INFO::InfoPtr CGUIInfoManager::Register(const std::string& expression, int context)
+ {
+   std::string condition(CGUIInfoLabel::ReplaceLocalize(expression));
+diff --git a/xbmc/GUIInfoManager.h b/xbmc/GUIInfoManager.h
+index 624fa73f8b0a561e8c1efe0ae1589bb9225e77bf..e8c96d8b4270904503cfeb3d1e0661d11d63f1b0 100644
+--- a/xbmc/GUIInfoManager.h
++++ b/xbmc/GUIInfoManager.h
+@@ -18,6 +18,7 @@
+ #include <functional>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <string_view>
+@@ -104,6 +105,11 @@ public:
+   std::string GetImage(int info, int contextWindow, std::string* fallback = nullptr);
+   bool GetInt(int& value, int info, int contextWindow, const CGUIListItem* item = nullptr) const;
+   bool GetBool(int condition, int contextWindow, const CGUIListItem* item = nullptr);
++  /*! \brief Hades: a place of the playback for a bar, not rounded to a whole percent
++   \return nothing where the info is not one: GetInt() has it
++   \sa CPlayerGUIInfo::GetPercent
++   */
++  std::optional<float> GetPlayerPercent(int info) const;
+ 
+   std::string GetItemLabel(const CFileItem* item,
+                            int contextWindow,
+diff --git a/xbmc/dialogs/GUIDialogSeekBar.cpp b/xbmc/dialogs/GUIDialogSeekBar.cpp
+index 735cb09ec9d67622c30a463e0cf41e4353f5c978..ef0a3f6d389b058654c5ea9d4385190a0b79293c 100644
+--- a/xbmc/dialogs/GUIDialogSeekBar.cpp
++++ b/xbmc/dialogs/GUIDialogSeekBar.cpp
+@@ -15,6 +15,7 @@
+ #include "application/ApplicationPlayer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIMessage.h"
++#include "guilib/GUISliderControl.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ 
+ #include <cmath>
+@@ -65,9 +66,13 @@ void CGUIDialogSeekBar::FrameMove()
+     return;
+   }
+ 
+-  int progress = GetProgress();
+-  if (progress != m_lastProgress)
+-    CONTROL_SELECT_ITEM(POPUP_SEEK_PROGRESS, m_lastProgress = progress);
++  // Hades: a slider goes on by pixels. A message carries whole percents, for any other control of a skin
++  const float progress =
++      CServiceBroker::GetGUI()->GetInfoManager().GetPlayerPercent(PLAYER_SEEKBAR).value_or(0.0f);
++  if (auto* slider = dynamic_cast<CGUISliderControl*>(GetControl(POPUP_SEEK_PROGRESS)))
++    slider->SetPlace(progress);
++  else if (const int percent = static_cast<int>(std::lrintf(progress)); percent != m_lastProgress)
++    CONTROL_SELECT_ITEM(POPUP_SEEK_PROGRESS, m_lastProgress = percent);
+ 
+   int epgEventProgress = GetEpgEventProgress();
+   if (epgEventProgress != m_lastEpgEventProgress)
+@@ -80,22 +85,6 @@ void CGUIDialogSeekBar::FrameMove()
+   CGUIDialog::FrameMove();
+ }
+ 
+-int CGUIDialogSeekBar::GetProgress() const
+-{
+-  const CGUIInfoManager& infoMgr = CServiceBroker::GetGUI()->GetInfoManager();
+-
+-  int progress = 0;
+-
+-  const auto& components = CServiceBroker::GetAppComponents();
+-  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+-  if (appPlayer->GetSeekHandler().GetSeekSize() != 0)
+-    infoMgr.GetInt(progress, PLAYER_SEEKBAR, INFO::DEFAULT_CONTEXT);
+-  else
+-    infoMgr.GetInt(progress, PLAYER_PROGRESS, INFO::DEFAULT_CONTEXT);
+-
+-  return progress;
+-}
+-
+ int CGUIDialogSeekBar::GetEpgEventProgress() const
+ {
+   CGUIInfoManager& infoMgr = CServiceBroker::GetGUI()->GetInfoManager();
+diff --git a/xbmc/dialogs/GUIDialogSeekBar.h b/xbmc/dialogs/GUIDialogSeekBar.h
+index 314bf2724ecee0794d50581b9aea1b1e597c21ea..9f18989feff1ffbeceefb9c2435a567fb6bb7fab 100644
+--- a/xbmc/dialogs/GUIDialogSeekBar.h
++++ b/xbmc/dialogs/GUIDialogSeekBar.h
+@@ -18,7 +18,6 @@ public:
+   bool OnMessage(CGUIMessage& message) override;
+   void FrameMove() override;
+ private:
+-  int GetProgress() const;
+   int GetEpgEventProgress() const;
+   int GetTimeshiftProgress() const;
+ 
+diff --git a/xbmc/guilib/CMakeLists.txt b/xbmc/guilib/CMakeLists.txt
+index 4eba9740ee262e9dafb1103021c4b2e4611c5f09..59ee6779dcfd0d7b3c1eba0dcb8a3e073f00d357 100644
+--- a/xbmc/guilib/CMakeLists.txt
++++ b/xbmc/guilib/CMakeLists.txt
+@@ -87,6 +87,7 @@ set(HEADERS AspectRatio.h
+             GUIAction.h
+             GUIAudioManager.h
+             GUIBaseContainer.h
++            GUIBarPlace.h
+             GUIBorderedImage.h
+             GUIButtonControl.h
+             GUIColorButtonControl.h
+diff --git a/xbmc/guilib/GUIBarPlace.h b/xbmc/guilib/GUIBarPlace.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b7ba0b67032cb91fdf70db2719bb903e454ba4f
+--- /dev/null
++++ b/xbmc/guilib/GUIBarPlace.h
+@@ -0,0 +1,33 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++
++namespace KODI::GUILIB
++{
++/*!
++ * \brief The place of a bar that is nearest to a percentage, itself in percent
++ *
++ * A whole percent of a film of two hours is 72 seconds, and 17 pixels of the bar of the player, which jumped them at
++ * once. With a fraction the bar goes on pixel by pixel. A place between two pixels would only draw it again with
++ * nothing to see, so there are as many places as the bar has pixels (and never fewer than whole percents).
++ * \param percent any value; it is kept from 0 to 100
++ * \param length the length of the bar in the pixels of the skin
++ */
++inline float BarPlace(float percent, float length)
++{
++  if (!(percent > 0.0f))
++    return 0.0f;
++  if (percent >= 100.0f)
++    return 100.0f;
++  const float places = std::max(std::floor(length), 100.0f);
++  return std::round(percent * places / 100.0f) * 100.0f / places;
++}
++} // namespace KODI::GUILIB
+diff --git a/xbmc/guilib/GUIProgressControl.cpp b/xbmc/guilib/GUIProgressControl.cpp
+index fdc676ef8bb5e5d26d96b799cddd8a828c563fd4..cb21927677c4e4b4c06df111ee16d3ee797bad60 100644
+--- a/xbmc/guilib/GUIProgressControl.cpp
++++ b/xbmc/guilib/GUIProgressControl.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "GUIProgressControl.h"
+ 
++#include "GUIBarPlace.h"
+ #include "GUIInfoManager.h"
+ #include "GUIListItem.h"
+ #include "GUIMessage.h"
+@@ -342,16 +343,21 @@ void CGUIProgressControl::UpdateInfo(const CGUIListItem *item)
+ {
+   if (!IsDisabled())
+   {
+-    if (m_iInfoCode)
++    const CGUIInfoManager& infoManager = CServiceBroker::GetGUI()->GetInfoManager();
++    if (const auto percent = infoManager.GetPlayerPercent(m_iInfoCode))
++      m_fPercent = KODI::GUILIB::BarPlace(*percent, m_width);
++    else if (m_iInfoCode)
+     {
+       int value;
+-      if (CServiceBroker::GetGUI()->GetInfoManager().GetInt(value, m_iInfoCode, m_parentID, item))
++      if (infoManager.GetInt(value, m_iInfoCode, m_parentID, item))
+         m_fPercent = std::max(0.0f, std::min(static_cast<float>(value), 100.0f));
+     }
+-    if (m_iInfoCode2)
++    if (const auto percent = infoManager.GetPlayerPercent(m_iInfoCode2))
++      m_fPercent2 = KODI::GUILIB::BarPlace(*percent, m_width);
++    else if (m_iInfoCode2)
+     {
+       int value;
+-      if (CServiceBroker::GetGUI()->GetInfoManager().GetInt(value, m_iInfoCode2, m_parentID, item))
++      if (infoManager.GetInt(value, m_iInfoCode2, m_parentID, item))
+         m_fPercent2 = std::max(0.0f, std::min(static_cast<float>(value), 100.0f));
+     }
+   }
+diff --git a/xbmc/guilib/GUISliderControl.cpp b/xbmc/guilib/GUISliderControl.cpp
+index 8c82b0a25c3425daa6a53f9526dc6c655745e74f..eb3f1fbf4ee1e4062db48d278556796fe6b7241f 100644
+--- a/xbmc/guilib/GUISliderControl.cpp
++++ b/xbmc/guilib/GUISliderControl.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "GUISliderControl.h"
+ 
++#include "GUIBarPlace.h"
+ #include "GUIComponent.h"
+ #include "GUIInfoManager.h"
+ #include "GUIWindowManager.h"
+@@ -24,7 +25,8 @@
+ using namespace KODI;
+ 
+ static const SliderAction actions[] = {
+-    {"seek", "PlayerControl(SeekPercentage({:2f}))", PLAYER_PROGRESS, false},
++    // Hades: at once where the steps chosen so far will go, as the time beside it and the bar of a skin (401)
++    {"seek", "PlayerControl(SeekPercentage({:2f}))", PLAYER_SEEKBAR, false},
+     {"pvr.seek", "PVR.SeekPercentage({:2f})", PVR_TIMESHIFT_PROGRESS_PLAY_POS, false},
+     {"volume", "SetVolume({:2f})", PLAYER_VOLUME, true}};
+ 
+@@ -113,13 +115,18 @@ void CGUISliderControl::Process(unsigned int currentTime, CDirtyRegionList &dirt
+       !IsDisabled() ? m_guiBackground.get() : m_guiBackgroundDisabled.get();
+ 
+   dirty |= guiBackground->SetPosition(m_posX, m_posY);
+-  int infoCode = m_iInfoCode;
+-  if (m_action && (!m_dragging || m_action->fireOnDrag))
+-    infoCode = m_action->infoCode;
++  // Hades: while it is dragged, a slider that acts once it is let go stays where the pointer has it
++  int infoCode = m_action ? m_action->infoCode : m_iInfoCode;
++  if (m_dragging && m_action && !m_action->fireOnDrag)
++    infoCode = 0;
+   if (infoCode)
+   {
++    const CGUIInfoManager& infoManager = CServiceBroker::GetGUI()->GetInfoManager();
+     int val;
+-    if (CServiceBroker::GetGUI()->GetInfoManager().GetInt(val, infoCode, INFO::DEFAULT_CONTEXT))
++    if (const auto percent = infoManager.GetPlayerPercent(infoCode);
++        percent && m_iType == SLIDER_CONTROL_TYPE_PERCENTAGE)
++      SetPlace(*percent);
++    else if (infoManager.GetInt(val, infoCode, INFO::DEFAULT_CONTEXT))
+       SetIntValue(val);
+   }
+ 
+@@ -458,6 +465,11 @@ void CGUISliderControl::SetPercentage(float percent, RangeSelector selector /* =
+     MarkDirtyRegion();
+ }
+ 
++void CGUISliderControl::SetPlace(float percent)
++{
++  SetPercentage(KODI::GUILIB::BarPlace(percent, m_orientation == HORIZONTAL ? m_width : m_height));
++}
++
+ float CGUISliderControl::GetPercentage(RangeSelector selector /* = RangeSelectorLower */) const
+ {
+   return m_percentValues[selector];
+@@ -611,6 +623,7 @@ void CGUISliderControl::DynamicResourceAlloc(bool bOnOff)
+ 
+ void CGUISliderControl::AllocResources()
+ {
++  m_dragging = false; // Hades: a window can close with the pointer still on it
+   CGUIControl::AllocResources();
+   m_guiBackground->AllocResources();
+   m_guiBackgroundDisabled->AllocResources();
+diff --git a/xbmc/guilib/GUISliderControl.h b/xbmc/guilib/GUISliderControl.h
+index eacf51d9ecb3e17b3118c02fd52e85e389ca5dec..ba03eb9c5d5c710a05801c580d3e2480c02d8c61 100644
+--- a/xbmc/guilib/GUISliderControl.h
++++ b/xbmc/guilib/GUISliderControl.h
+@@ -82,6 +82,8 @@ public:
+   void SetInfo(int iInfo);
+   void SetPercentage(float iPercent, RangeSelector selector = RangeSelectorLower, bool updateCurrent = false);
+   float GetPercentage(RangeSelector selector = RangeSelectorLower) const;
++  //! Hades: a percentage with a fraction, at the pixel nearest to it (GUIBarPlace.h)
++  void SetPlace(float percent);
+   void SetIntValue(int iValue, RangeSelector selector = RangeSelectorLower, bool updateCurrent = false);
+   int GetIntValue(RangeSelector selector = RangeSelectorLower) const;
+   void SetFloatValue(float fValue, RangeSelector selector = RangeSelectorLower, bool updateCurrent = false);
+diff --git a/xbmc/guilib/guiinfo/GUIInfoProviders.h b/xbmc/guilib/guiinfo/GUIInfoProviders.h
+index 2fa29d61b2d9da82ef742afd825f75446a81de30..a35b4d3b3adb4119f0f49d03136c4c48fccf86d1 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoProviders.h
++++ b/xbmc/guilib/guiinfo/GUIInfoProviders.h
+@@ -129,6 +129,7 @@ public:
+    * @return The player guiinfo provider.
+    */
+   CPlayerGUIInfo& GetPlayerInfoProvider() { return m_playerGUIInfo; }
++  const CPlayerGUIInfo& GetPlayerInfoProvider() const { return m_playerGUIInfo; }
+ 
+   /*!
+    * @brief Get the system guiinfo provider.
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index e88214c1b59cb40e8754dbc26bd9207b7e94abb8..bb8776a438177e78fb5facf35e2645a4a52925b4 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -44,6 +44,7 @@
+ #include "video/dialogs/GUIDialogVideoSettings.h"
+ #endif
+ 
++#include <algorithm>
+ #include <charconv>
+ #include <chrono>
+ #include <cmath>
+@@ -136,6 +137,29 @@ float CPlayerGUIInfo::GetSeekPercent() const
+   return fPercent;
+ }
+ 
++std::optional<float> CPlayerGUIInfo::GetPercent(int info) const
++{
++  switch (info)
++  {
++    case PLAYER_PROGRESS:
++      return g_application.GetPercentage();
++    case PLAYER_PROGRESS_CACHE:
++      return g_application.GetCachePercentage();
++    case PLAYER_SEEKBAR:
++    {
++      // where a seek that is still being chosen will go
++      const float percent = g_application.GetPercentage();
++      const int seek = m_appPlayer->GetSeekHandler().GetSeekSize();
++      const double total = g_application.GetTotalTime();
++      if (seek == 0 || total <= 0.0)
++        return percent;
++      return std::clamp(percent + static_cast<float>(100.0 * seek / total), 0.0f, 100.0f);
++    }
++    default:
++      return std::nullopt;
++  }
++}
++
+ std::string CPlayerGUIInfo::GetCurrentPlayTime(TIME_FORMAT format) const
+ {
+   if (format == TIME_FORMAT_GUESS && GetTotalPlayTime() >= 3600)
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.h b/xbmc/guilib/guiinfo/PlayerGUIInfo.h
+index c92f61f086913b9619e15f7edeaa8affecea908a..38457dca9cca21a3c815b44090c80d2b219ff6fe 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.h
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.h
+@@ -17,6 +17,7 @@
+ #include <atomic>
+ #include <ctime>
+ #include <memory>
++#include <optional>
+ #include <utility>
+ #include <vector>
+ 
+@@ -66,6 +67,13 @@ public:
+   bool GetShowInfo() const { return m_playerShowInfo; }
+   bool ToggleShowInfo();
+ 
++  /*!
++   * \brief Hades: a place of the playback in percent, not rounded to a whole one
++   * \param info PLAYER_PROGRESS, PLAYER_PROGRESS_CACHE or PLAYER_SEEKBAR
++   * \return nothing for any other
++   */
++  std::optional<float> GetPercent(int info) const;
++
+ private:
+   int GetTotalPlayTime() const;
+   int GetPlayTime() const;
