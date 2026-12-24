@@ -65,8 +65,9 @@ wu = body(lr, 'bool CLinuxRendererGLES::WantsUpscale(')
 need(re.search(r'else if \(picture\.iFlags & DVP_FLAG_INTERLACED\)\s*no = "the picture is interlaced";', wu) is not None,
      'a picture still interlaced (deinterlaced by the renderer, or not at all) is not upscaled')
 pv = read('xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp')
-need(re.search(r'double config_framerate = m_bFpsInvalid \? 0\.0 : m_fFrameRate;\s*(//[^\n]*\n\s*)*'
-               r'if \(m_processInfo\.GetVideoInterlaced\(\) && !m_filmCadence\)\s*\{\s*'
+need(re.search(r'const auto \[decodedInterlaced, stereoChanged\] = m_processInfo\.GetPictureFlags\(pPicture->stereoMode\);\s+'
+               r'double config_framerate = m_bFpsInvalid \? 0\.0 : m_fFrameRate;\s*(//[^\n]*\n\s*)*'
+               r'if \(decodedInterlaced && !m_filmCadence\)\s*\{\s*'
                r'if \(MathUtils::FloatEquals\(config_framerate, 25\.0, 0\.02\)\)\s*config_framerate = 50\.0;\s*'
                r'else if \(MathUtils::FloatEquals\(config_framerate, 29\.97, 0\.02\)\)\s*config_framerate = 59\.94;', pv)
      is not None and

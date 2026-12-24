@@ -231,7 +231,7 @@ static void ReadRules()
   Need(F::ReadLocal(In("brackets.txt")).refusal == F::Refusal::NOT_PROFILES,
        "a file with a name with [ or ]: refused, as the saved text would be");
   Put(In("v2.txt"), "v2;Night,dv7,*,*,videoscreen.hadesdvexpand=1\n");
-  Need(F::ReadLocal(In("v2.txt")).refusal == F::Refusal::NOT_PROFILES, "another version: refused");
+  Need(F::ReadLocal(In("v2.txt")).refusal == F::Refusal::NOT_PROFILES, "v2 without the video field: refused");
   Put(In("binary.txt"), std::string("\x7f" "ELF\x02\x01\x01\0\0\0", 10));
   Need(F::ReadLocal(In("binary.txt")).refusal == F::Refusal::NOT_PROFILES, "a program: refused");
   Put(In("empty.txt"), "");

@@ -113,7 +113,7 @@ int main()
   Need(P::Serialize({}).empty(), "no profiles: no text");
 
   // ---- the text: refused whole where any part is not as written
-  Need(!Reads("v2;A,dv,*,*,videoscreen.hadesdvcm40=1"), "another version is refused");
+  Need(!Reads("v2;A,dv,*,*,videoscreen.hadesdvcm40=1"), "v2 without the video field is refused");
   Need(!Reads("v1;A,dv,*,*,videoscreen.hadesdvcm40=1;"), "an empty profile is refused");
   Need(!Reads("v1;,dv,*,*,videoscreen.hadesdvcm40=1"), "an empty name is refused");
   Need(!Reads("v1;A%c3,dv,*,*,videoscreen.hadesdvcm40=1"), "%xx in lower case is refused");

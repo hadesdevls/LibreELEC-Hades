@@ -193,6 +193,14 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 **What it does.** A profile gives some settings of the picture values of their own for the videos it is for, chosen by their format, the peak of the display they were mastered on, and the display they play on: for example another tone mapping curve, or *Brighter than mastered* only for films mastered above 1000 cd/m², or only on your projector. The first profile in the list that a video meets applies; the player information and `kodi.log` say which. A profile can also be chosen by hand for one film (*Picture profile* in the video settings of the player), and is then remembered for it. The editor exports the profiles to a file, imports them and undoes the last import.
 
+**Which videos.** Open *Edit the picture profiles* and select a profile after adding it. You can match the width and height of the decoded picture separately, its initial playback rate and whether the video is progressive or interlaced. Leave a condition at *Any* to ignore it. For instance, choose a width of 3840 and leave the height at *Any* to include both 3840×2160 and 3840×1600. Put a more specific profile before a more general one if you want it to win.
+
+The rate is the one Kodi first gives the video renderer. When Kodi detects interlacing and presents 25 frames per second as 50, choose 50. For 29.97 presented as 59.94, choose 59.94. The display can refresh at another rate. A condition that needs an unknown value cannot match. Later changes in the picture or its timing do not switch profiles.
+
+**For one film.** *Picture profile (this video)* in the player's video settings takes priority. *None* uses the saved settings and *Automatic* goes back to the rules. A change to processing set up at the start of the video takes effect the next time you play it.
+
+**Moving profiles.** Lists without the new conditions still use the previous file format. A list using any new condition requires Hades 2.1 or later. Older versions decline that whole file.
+
 **Where.** *Settings > System > Dolby Vision > Picture profiles*, Expert, off. Not tried on hardware yet.
 
 ### Tone mapping v4.0

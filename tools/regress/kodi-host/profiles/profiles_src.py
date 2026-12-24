@@ -70,11 +70,37 @@ need(text is not None and text.get('type') == 'string' and text.findtext('level'
 # ---- the decision of each video, in the video thread, before its renderer is set up
 vpv = read('xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp')
 op = body(vpv, 'CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(')
-d, c = op.find('KODI::SETTINGS::PROFILES::DecideFor(video, ProfileFactsOf(*pPicture, m_hints));'), \
+d, c = op.find('KODI::SETTINGS::PROFILES::DecideFor(video, facts);'), \
     op.find('m_renderManager.Configure(')
 need(0 <= d < c and re.search(r'if \(!m_profilesDecided \|\| video != m_profilesVideo\)', op) is not None and
      'video = pPicture->doviVideo ? pPicture->doviVideo : DVBRIDGE::VideoNumber();' in op,
      'the profile of each video is decided with its first picture, before its renderer is set up')
+compact = ' '.join(re.sub(r'//[^\n]*', '', op).split())
+need('const auto [decodedInterlaced, stereoChanged] = m_processInfo.GetPictureFlags(pPicture->stereoMode);' in compact and
+     'if (decodedInterlaced && !m_filmCadence)' in compact and
+     'auto facts = ProfileFactsOf(*pPicture, m_hints); '
+     'const float rate = m_profileRateFallback || m_hints.hadesStills || m_hints.vfr '
+     '? 0.0f : static_cast<float>(config_framerate); '
+     'facts.video = KODI::SETTINGS::PROFILES::FirstPicture( '
+     'pPicture->iWidth, pPicture->iHeight, rate, m_filmCadence, '
+     'decodedInterlaced || m_hints.interlaced || (pPicture->iFlags & DVP_FLAG_INTERLACED), '
+     'm_hints.progressive || m_hints.softTelecine);' in compact and
+     op.find('facts.video = ') < op.find('m_renderManager.Configure('),
+     'the first decision uses the decoded dimensions, initial renderer rate, film cadence and scan')
+process = read('xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp')
+flags = ' '.join(body(process, 'CProcessInfo::PictureFlags CProcessInfo::GetPictureFlags(').split())
+need('std::unique_lock lock(m_videoCodecSection); return {m_videoIsInterlaced, m_videoStereoMode != stereoMode};'
+     in flags and compact.count('m_processInfo.GetPictureFlags(') == 1 and
+     'm_processInfo.GetVideoInterlaced(' not in compact and 'm_processInfo.GetVideoStereoMode(' not in compact and
+     'if (stereoChanged) { m_processInfo.SetVideoStereoMode(pPicture->stereoMode); '
+     'm_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE)); }' in compact and
+     'm_hints.progressive && (m_filmCadence || (!decodedInterlaced && '
+     '!(pPicture->iFlags & DVP_FLAG_INTERLACED)))' in compact,
+     'one read per picture supplies its scan and keeps the stereo notification and progressive test')
+opened = body(vpv, 'void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,')
+need(re.search(r'm_profileRateFallback = false;\s+if\( m_fFrameRate > 120 \|\| m_fFrameRate < 5 \)\s+'
+               r'\{.*?m_fFrameRate = 25;\s+m_profileRateFallback = true;\s+\}', opened, re.S) is not None,
+     'a rejected rate does not count as 25 fps and the flag resets for each stream')
 facts = body(vpv, 'KODI::SETTINGS::PROFILES::Facts ProfileFactsOf(')
 need('f.peak = P::PeakOfPq(pq);' in facts and 'av_dovi_get_color(metadata)->source_max_pq' in facts and
      'metadata->color_offset <= size - sizeof(AVDOVIColorMetadata)' in facts and
@@ -159,6 +185,24 @@ pk = read('xbmc/settings/HadesProfilesKodi.cpp')
 need(re.search(r'return !si->GetTranslatableOptions\(\)\.empty\(\) \|\| si->GetStep\(\) <= 1 \|\|\n'
                r'\s*\(value - si->GetMinimum\(\)\) % si->GetStep\(\) == 0;', body(pk, 'bool ValidFor(')) is not None,
      'a profile takes a number of a setting only on the step of the setting')
+editor = body(pk, 'void EditProfile(')
+need('const int settingsAt = static_cast<int>(items.size());\n    for (const Set& s : p.sets)' in editor and
+     'else if (chosen >= settingsAt && chosen < addAt)' in editor and
+     'const size_t at = static_cast<size_t>(chosen - settingsAt);' in editor,
+     'the four video conditions do not shift the settings they edit')
+need(all('if (chosen == %d)\n      changed = %s;' % (i, expression) in editor
+         for i, expression in enumerate(['ChooseSize(next.video.width, true)', 'ChooseSize(next.video.height, false)',
+                                         'ChooseRate(next.video.milliFps)', 'ChooseScan(next.video.scan)'], 4)) and
+     all('items.push_back(VideoLabel(%d)' % i in editor for i in range(65830, 65834)) and
+     'AskNumber(heading, 1, MAX_PIXELS,' in body(pk, 'bool ChooseSize(') and
+     'for (const int rate : PLAYBACK_RATES)' in body(pk, 'bool ChooseRate(') and
+     'static_cast<Scan>(chosen)' in body(pk, 'bool ChooseScan('),
+     'the controls edit the corresponding video conditions using the file reader limits')
+summary = body(pk, 'std::string Summary(')
+need('p.video.width ? std::to_string(p.video.width)' in summary and
+     'p.video.height ? std::to_string(p.video.height)' in summary and
+     'RateText(p.video.milliFps)' in summary and 'format += " " + ScanName(p.video.scan);' in summary,
+     'the list shows the video conditions next to the format')
 cv = body(pk, 'std::optional<int> ChooseValue(')
 need('if (step > 1 && count >= 2 && count <= STEPPED_LIST)' in cv and
      'return chosen < 0 ? std::nullopt : std::optional<int>(si->GetMinimum() + chosen * step);' in cv and

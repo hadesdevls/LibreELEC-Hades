@@ -12,7 +12,7 @@
 #     tree, byte for byte. An entry made from another English text is never shown (LocalizeStrings.cpp leaves it
 #     out): here it fails, so that it is translated again rather than carried along unused.
 #   - the sample rate list still accepts the stored values and every core overlay has the new rate, help, PGS label and menu resolution,
-#     plus both bitmap placement lists and their help.
+#     plus both bitmap placement lists, their help and the picture profile conditions.
 # Before the files of the tree, it shows on entries made up for it that each of those faults is found.
 # Prints "FAIL: ..." for each fault and a last line "ALL PASSED: ..." or "NOT ALL PASSED: ...".
 import os
@@ -75,7 +75,7 @@ def faults(text, en, labels=None):
             out.append('entry %d has no numeric id' % n)
             continue
         i = int(ctxt[1:])
-        if labels is not None and (65800 <= i <= 65808 or 65820 <= i <= 65829):
+        if labels is not None and (65800 <= i <= 65808 or 65820 <= i <= 65836):
             labels[i] = msgstr
         if i in seen:
             out.append('id %d twice' % i)
@@ -133,6 +133,11 @@ def bitmap_labels(labels):
                for ids in [(65820, 65825), (65821, 65826), (65822, 65823, 65824), (65827, 65828, 65829)])
 
 
+def picture_labels(labels):
+    words = [(labels.get(i) or '').strip() for i in range(65830, 65837)]
+    return all(words) and len(set(words)) == len(words)
+
+
 def rate_options(k, core):
     root = ET.parse(os.path.join(k, 'system/settings/settings.xml'))
     settings = root.findall('.//setting[@id="audiooutput.samplerate"]')
@@ -183,6 +188,14 @@ def main():
     core = english(os.path.join(k, 'addons/resource.language.en_gb/resources/strings.po'))
     self_test(core)
     rate_options(k, core)
+    check(picture_labels(core), 'missing or ambiguous English picture profile conditions')
+    for key in range(65830, 65837):
+        missing = dict(core)
+        missing.pop(key, None)
+        check(not picture_labels(missing), 'missing picture profile label accepted: #%d' % key)
+        same = dict(core)
+        same[key] = core.get(key + 1 if key < 65836 else 65830)
+        check(not picture_labels(same), 'duplicate picture profile label accepted: #%d' % key)
     check(bitmap_labels(core), 'incomplete English bitmap controls')
     for key in range(65820, 65830):
         missing = dict(core)
@@ -234,6 +247,7 @@ def main():
                 check(labels.get(65800) in ('176.4', '176,4'), rel + ': missing or incorrect 176.4 kHz label')
                 check(bool((labels.get(65802) or '').strip()), rel + ': missing PGS observation label')
                 check(bitmap_labels(labels), rel + ': missing or ambiguous bitmap options')
+                check(picture_labels(labels), rel + ': missing or ambiguous picture profile conditions')
                 check(divided_labels(labels), rel + ': incorrect downsampling translation')
                 resolution = labels.get(65803) or ''
                 check(resolution.count("3840×2160") == 1 and "Dolby Vision" in resolution,
