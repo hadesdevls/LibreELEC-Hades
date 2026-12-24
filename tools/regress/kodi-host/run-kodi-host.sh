@@ -1093,6 +1093,10 @@ build() {
       # -DOLD_RULE, CloseStream() and HasData() before, must fail)
       drainprogress|drainprogress-old-rule) $CXX $([ $t = drainprogress ] && echo "${WERR:-}" || echo -DOLD_RULE) \
                   -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X/cores/VideoPlayer $S/video/drainprogress_test.cpp -o $D/t ;;
+      # (2.1: a picture kept for the renderer goes out before another packet, PendingPicture.h; -DOLD_RULE,
+      # priority messages only for the message after the refusal, must fail)
+      pendingpicture|pendingpicture-old-rule) $CXX $([ $t = pendingpicture ] && echo "${WERR:-}" || echo -DOLD_RULE) \
+                  -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X/cores/VideoPlayer $S/video/pendingpicture_test.cpp -o $D/t ;;
       # (1.3: the map of the parts of a file with jumps in its times, TimelineMap.h, and the source of the
       # seek; the seeks in real files with FFmpeg run with the files of the front, timeline_test <dir>)
       timeline) $CXX ${WERR:-} $SAN -DKODI_TREE="\"$K\"" -I $X/cores/VideoPlayer -DTIMELINE_NO_FFMPEG \
@@ -1690,6 +1694,7 @@ pass_re() {
     refclock) echo '^REFCLOCK-TEST PASSED' ;;
     bdjstill*) echo '^BDJ-STILL PASSED' ;;
     drainprogress*) echo '^DRAIN-PROGRESS PASSED' ;;
+    pendingpicture*) echo '^PENDING-PICTURE PASSED' ;;
     timeline) echo '^TIMELINE PASSED' ;;
     linkbad_src) echo '^LINKBAD-SRC PASSED$' ;;
     relink_src) echo '^RELINK-SRC PASSED$' ;;
@@ -2978,12 +2983,12 @@ check_probe() {
 # Also check the active mode on leaving calibration, the 3D prompt and pending seeks during a subtitle refresh.
 stage_video() {
   check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
-    fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress timeline stereo64 interleave_gl \
+    fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress pendingpicture timeline stereo64 interleave_gl \
     ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel fpprobe twopictures titleshift crop demuxorder \
     demuxorder_src pgsequence linebreak framerate48 pausesubs keptposition keptposition-src
   local t
   for t in bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter queuelevel fpdeep fpdeep_gl \
-    shiftkept bdjstill drainprogress stereo64 interleave_gl ptsoffset guidepth stereoinplace filebitrate mvwork \
+    shiftkept bdjstill drainprogress pendingpicture stereo64 interleave_gl ptsoffset guidepth stereoinplace filebitrate mvwork \
     stereolabel fpprobe twopictures titleshift crop demuxorder pgsequence pausesubs keptposition; do
     must_fail $t-old-rule exit
   done
