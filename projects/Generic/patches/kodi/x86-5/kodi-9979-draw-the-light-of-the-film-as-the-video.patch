@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:44:54 +0000
+Subject: [PATCH] [Hades][Video] Draw the light of the film as the video
+ analyser does
+
+The graph of the brightness of a Dolby Vision film was drawn a pixel at
+a time: steps for edges, dots for lines, a black ground, and stretched
+to its place. It has soft edges now, thin whole lines, the colours of
+the video analyser (grey for the brightest point, warm for the average)
+and no ground of its own, at twice the pixels of its place, so it is
+sharp in 2160p too. No peak is drawn lower than it is: each is first
+made as wide as what softens it. A short film goes from one second into
+the next one.
+---
+ .../VideoPlayer/DVDDemuxers/DoviL1Graph.cpp   |   5 +-
+ .../DVDDemuxers/DoviL1GraphDraw.cpp           | 174 +++++++++++++-----
+ 2 files changed, 127 insertions(+), 52 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
+index 1581d4228ff6c64a67d3b63b7e4764072b15aa4e..5bf96c729af365f20d41b206f7831fa4d3435157 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
+@@ -50,8 +50,9 @@ namespace KODI::DOVI
+ namespace
+ {
+ constexpr const char* SETTING = "videoplayer.hadesbrightnessgraph";
+-constexpr int WIDTH = 1200;
+-constexpr int HEIGHT = 240;
++// (twice what the player information gives it, 1024x132 of 1080p: sharp on a display of 2160p too)
++constexpr int WIDTH = 2048;
++constexpr int HEIGHT = 264;
+ constexpr size_t IO_BUFFER = 1 << 20;
+ //! packets of the file's HEVC streams read without finding an RPU, after which it is not Dolby Vision
+ constexpr int PACKETS_WITHOUT_RPU = 2000;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp
+index 715832c83cb27ed1946c577c8143778826b4a806..d7f8b5c2f5205db97a3ecaa56493ca29eb55c586 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp
+@@ -13,6 +13,9 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <iterator>
++#include <numbers>
++#include <numeric>
+ 
+ namespace KODI::DOVI
+ {
+@@ -69,68 +72,139 @@ void CL1Graph::Finish(L1Series& series)
+ 
+ std::vector<uint8_t> CL1Graph::Draw(const L1Series& series, double duration, int width, int height)
+ {
+-  std::vector<uint8_t> px(static_cast<size_t>(width) * height * 4, 0);
++  std::vector<uint8_t> px(static_cast<size_t>(std::max(width, 0)) * std::max(height, 0) * 4, 0);
+   if (width < 2 || height < 2)
+     return px;
+-  const auto put = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+-  {
+-    if (x < 0 || y < 0 || x >= width || y >= height)
+-      return;
+-    uint8_t* p = &px[(static_cast<size_t>(y) * width + x) * 4];
+-    p[0] = b;
+-    p[1] = g;
+-    p[2] = r;
+-    p[3] = a;
+-  };
+-  // row of a PQ code: 0 at the bottom, 4095 (10000 nits) at the top
+-  const auto row = [&](unsigned int pq)
+-  { return height - 1 - static_cast<int>(std::lround(pq / 4095.0 * (height - 1))); };
++  const auto columns = static_cast<size_t>(width);
+ 
+-  // the background, and the lines of 100, 1000 and 4000 nits
+-  for (int y = 0; y < height; ++y)
+-    for (int x = 0; x < width; ++x)
+-      put(x, y, 0, 0, 0, 150);
+-  for (const uint16_t pq : LINES_PQ)
+-    for (int x = 0; x < width; x += 2)
+-      put(x, row(pq), 140, 140, 140, 200);
+-
+-  const double span = std::max(duration, static_cast<double>(series.buckets.size()));
+-  if (span <= 0.0 || series.buckets.empty())
+-    return px;
+-  // each column: the brightest frame of the seconds it spans, and the mean light of their frames
+-  int lastTop = -1;
+-  for (int x = 0; x < width; ++x)
++  // each column: the brightest frame of its seconds, and the mean light of their frames (-1: none came)
++  std::vector<double> peak(columns, -1.0);
++  std::vector<double> mean(columns, -1.0);
++  const auto& seconds = series.buckets;
++  const double span = std::max(duration, static_cast<double>(seconds.size()));
++  const double step = span / width;
++  for (size_t x = 0; x < columns && !seconds.empty(); ++x)
+   {
+-    const size_t from = static_cast<size_t>(x * span / width);
+-    const size_t to = std::max(from + 1, static_cast<size_t>((x + 1) * span / width));
+-    uint16_t maxPq = 0;
++    if (step < 1.0)
++    {
++      // (a short film: a second is wider than a column, and goes into the next one)
++      const double at = (static_cast<double>(x) + 0.5) * step;
++      const auto here = static_cast<size_t>(at);
++      if (here >= seconds.size() || !seconds[here].count)
++        continue;
++      const double to = at - static_cast<double>(here) - 0.5; // from the middle of the second
++      const size_t next =
++          to < 0.0 ? (here ? here - 1 : here) : std::min(here + 1, seconds.size() - 1);
++      const auto& a = seconds[here];
++      const auto& b = seconds[next].count ? seconds[next] : a;
++      const double part = 0.5 - 0.5 * std::cos(std::numbers::pi * std::abs(to));
++      peak[x] = a.maxPq + (static_cast<double>(b.maxPq) - a.maxPq) * part;
++      mean[x] = a.AvgPq() + (static_cast<double>(b.AvgPq()) - a.AvgPq()) * part;
++      continue;
++    }
++    const auto from = static_cast<size_t>(static_cast<double>(x) * step);
++    const size_t to = std::max(from + 1, static_cast<size_t>(static_cast<double>(x + 1) * step));
+     uint64_t sum = 0;
+     uint64_t count = 0;
+-    for (size_t i = from; i < to && i < series.buckets.size(); ++i)
++    for (size_t i = from; i < to && i < seconds.size(); ++i)
+     {
+-      maxPq = std::max(maxPq, series.buckets[i].maxPq);
+-      sum += series.buckets[i].avgSum;
+-      count += series.buckets[i].count;
++      if (!seconds[i].count)
++        continue;
++      peak[x] = std::max(peak[x], static_cast<double>(seconds[i].maxPq));
++      sum += seconds[i].avgSum;
++      count += seconds[i].count;
+     }
+-    if (!count)
++    if (count)
++      mean[x] = static_cast<double>(sum) / static_cast<double>(count);
++  }
++
++  // Soft, and true: a peak is first made as wide as what it is softened with, so that none is drawn lower than it is
++  const int reach = std::max(1, width / 680);
++  const auto over = [&](const std::vector<double>& of, auto&& with)
++  {
++    std::vector<double> out(columns, -1.0);
++    for (int x = 0; x < width; ++x)
+     {
+-      lastTop = -1;
+-      continue;
++      if (of[static_cast<size_t>(x)] < 0.0)
++        continue;
++      // (up to where nothing came, on either side)
++      int first = x;
++      int last = x;
++      while (first > 0 && first > x - reach && of[static_cast<size_t>(first - 1)] >= 0.0)
++        --first;
++      while (last < width - 1 && last < x + reach && of[static_cast<size_t>(last + 1)] >= 0.0)
++        ++last;
++      out[static_cast<size_t>(x)] = with(of.begin() + first, of.begin() + last + 1);
+     }
+-    const int avgRow = row(static_cast<unsigned int>(sum / count));
+-    for (int y = avgRow; y < height; ++y)
+-      put(x, y, 142, 153, 173,
+-          210); // the mean light, filled (the grey blue of the film's own light)
+-    const int top = row(maxPq);
+-    // the brightest frame, a line joined to the column before (the warm white of Hades)
+-    const int a = lastTop < 0 ? top : std::min(top, lastTop);
+-    const int b = lastTop < 0 ? top : std::max(top, lastTop);
+-    for (int y = a; y <= b; ++y)
++    return out;
++  };
++  const auto most = [](auto first, auto last) { return *std::max_element(first, last); };
++  const auto average = [](auto first, auto last)
++  { return std::accumulate(first, last, 0.0) / static_cast<double>(last - first); };
++  peak = over(over(peak, most), average);
++  mean = over(mean, average);
++
++  // The colours of the video analyser (GUIDialogHadesScopes.cpp): the light of the film, and the warm one of Hades for
++  // the average. Each is stronger towards the top of the scale, and the first has a line along it
++  struct Colour
++  {
++    double r, g, b;
++  };
++  constexpr Colour LINE{255.0, 255.0, 255.0};
++  constexpr Colour FILM{142.0, 153.0, 173.0};
++  constexpr Colour CREST{201.0, 209.0, 224.0};
++  constexpr Colour WARM{255.0, 222.0, 179.0};
++  const double tall = height;
++  const double line = std::max(1.0, tall / 148.0);
++  // how many rows a PQ code is high: 4095, 10000 nits, is all of them
++  const auto rows = [&](double pq) { return std::max(pq / 4095.0 * tall, line); };
++  for (int x = 0; x < width; ++x)
++  {
++    const double top = peak[static_cast<size_t>(x)];
++    const double middle = mean[static_cast<size_t>(x)];
++    // (the line joins the columns beside this one, or it would break where the light changes at once)
++    double low = top;
++    for (const int beside : {x - 1, x + 1})
++      if (beside >= 0 && beside < width && peak[static_cast<size_t>(beside)] >= 0.0)
++        low = std::min(low, peak[static_cast<size_t>(beside)]);
++    for (int y = 0; y < height; ++y)
+     {
+-      put(x, y, 255, 222, 179, 255);
+-      put(x, y + 1, 255, 222, 179, 255);
++      const double foot = tall - 1.0 - y; // the rows below this one
++      double alpha = 0.0;
++      Colour at{0.0, 0.0, 0.0};
++      const auto lay = [&](const Colour& colour, double much)
++      {
++        if (much <= 0.0)
++          return;
++        const double under = alpha * (1.0 - much);
++        const double all = much + under;
++        at = {(colour.r * much + at.r * under) / all, (colour.g * much + at.g * under) / all,
++              (colour.b * much + at.b * under) / all};
++        alpha = all;
++      };
++      // how much of this row is between two heights
++      const auto between = [&](double from, double to)
++      { return std::clamp(std::min(to, foot + 1.0) - std::max(from, foot), 0.0, 1.0); };
++      for (const uint16_t pq : LINES_PQ)
++      {
++        const double at100 = std::round(pq / 4095.0 * tall);
++        lay(LINE, 0.11 * between(at100 - line, at100));
++      }
++      lay(LINE, 0.18 * between(0.0, line));
++      const double strong = foot / tall;
++      if (top >= 0.0)
++      {
++        lay(FILM, between(0.0, rows(top)) * (0.42 + 0.5 * strong));
++        lay(CREST, 0.9 * between(rows(low) - 1.5 * line, rows(top)));
++      }
++      if (middle >= 0.0)
++        lay(WARM, between(0.0, rows(middle)) * (0.8 + 0.2 * strong));
++      uint8_t* p = &px[(static_cast<size_t>(y) * columns + static_cast<size_t>(x)) * 4];
++      p[0] = static_cast<uint8_t>(std::lround(at.b));
++      p[1] = static_cast<uint8_t>(std::lround(at.g));
++      p[2] = static_cast<uint8_t>(std::lround(at.r));
++      p[3] = static_cast<uint8_t>(std::lround(alpha * 255.0));
+     }
+-    lastTop = top;
+   }
+   return px;
+ }
