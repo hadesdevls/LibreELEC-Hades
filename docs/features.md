@@ -181,7 +181,7 @@ The rows with a technical term (FEL, L1, L5, dialogue level, FRL and others) exp
 
 ### Projector control over the network
 
-**What it does.** For a home-cinema projector on your network, Hades selects its lens memory by the shape of the picture (on a JVC, its anamorphic mode too) and its picture mode by the kind of signal, and keeps the player controls inside the picture of a scope film. For a wide screen with constant image height, up to three lens memories (narrower pictures, wide pictures from 2.10:1, and the widest from a shape you set) are chosen by the shape of the picture without its black bars: from the Dolby Vision level 5 of the video where it has one, otherwise measured on the picture as *Subtitles in the black bars* does. At the start of a video the lens moves after 2 seconds; in the middle of a video only when a new shape lasts (10 seconds by default), so an IMAX scene moves it once and not back and forth; when the video ends it goes back to the memory of the menus. A picture mode can be set for SDR, HDR10 and HDR10+, HLG, Dolby Vision and 3D, sent once when that signal starts: a mode that you then choose with the projector's remote stays until the signal changes. In 3D the lens does not move.
+**What it does.** For a home-cinema projector on your network, Hades selects its lens memory by the shape of the picture (on a JVC, its anamorphic mode too) and its picture mode by the kind of signal, and keeps the player controls inside the picture of a scope film. For a wide screen with constant image height, up to three lens memories (narrower pictures, wide pictures from 2.10:1, and the widest from a shape you set) are chosen by the shape of the picture without its black bars: from the Dolby Vision level 5 of the video where it has one, otherwise measured on the picture as *Subtitles in films with black bars* does. At the start of a video the lens moves after 2 seconds; in the middle of a video only when a new shape lasts (10 seconds by default), so an IMAX scene moves it once and not back and forth; when the video ends it goes back to the memory of the menus. A picture mode can be set for SDR, HDR10 and HDR10+, HLG, Dolby Vision and 3D, sent once when that signal starts: a mode that you then choose with the projector's remote stays until the signal changes. In 3D the lens does not move.
 
 **The menus and SDR in BT.2020.** The menus can have a picture mode of their own (a user mode in Rec.709 or DCI, say), apart from the one of the videos (a user mode in BT.2020 for HDR that Hades maps to SDR in BT.2020): *Picture mode for the menus*, *Picture mode for SDR in BT.2020*, and *for SDR in DCI-P3*. Each takes the mode for SDR video until you set it, so nothing changes for anyone who does not. A paused video with its controls shown is still the video, and the next video of a playlist does not bring the mode of the menus in between.
 
@@ -231,7 +231,7 @@ The rate is the one Kodi first gives the video renderer. When Kodi detects inter
 
 **Comparing two.** *Compare two picture profiles*, below it, asks for a first and a second one (*None* is also in the list) and goes back to the video. OK switches between them, and a corner of the screen shows both names with the current one highlighted. Press Back to finish: leave the video as it was, keep one of the two for this film, or go on comparing. Nothing is saved until you keep one. If you pause, stop, open another film or leave the full screen, or if the display goes to sleep or is unplugged, the video has the profile it had before. When two profiles give the same picture with this video, because what they change is not used in the way it goes out, Hades says so instead of comparing them.
 
-**Moving profiles.** Lists without the new conditions still use the previous file format. A list using any new condition requires Hades 2.1 or later. Older versions decline that whole file.
+**Moving profiles.** Lists without the new conditions still use the previous file format. A list using any new condition requires Hades 3.0 or later. Older versions decline that whole file.
 
 **Where.** *Settings > System > Dolby Vision > Picture profiles*, Expert, off. Not tried on hardware yet.
 
@@ -359,7 +359,7 @@ It changes only together with a change of the display mode that happens anyway (
 
 ### Picture in step with its sound
 
-**What it does.** On every driver, the picture left the PC one refresh before its sound: 42 ms at 24 Hz. Hades now measures when each frame really reaches the screen and shows it with its sound. Which frames are seen, and for how long, does not change. A film on a display that stays at 60 Hz cannot start every frame with its sound: since 2.1 each starts around it, 8 ms from it at most. If you had set *Audio offset* to make up for it, set it back to 0.
+**What it does.** On every driver, the picture left the PC one refresh before its sound: 42 ms at 24 Hz. Hades now measures when each frame really reaches the screen and shows it with its sound. Which frames are seen, and for how long, does not change. A film on a display that stays at 60 Hz cannot start every frame with its sound: since 3.0 each starts around it, 8 ms from it at most. If you had set *Audio offset* to make up for it, set it back to 0.
 
 **Where.** *Settings > Player > Videos > Picture in step with its sound*, Advanced, on.
 

@@ -11,7 +11,7 @@ I test on an AMD Ryzen 9 7950X3D with an NVIDIA GeForce RTX 4080 SUPER, using bo
 
 If you try Hades, please say what you see in the [forum](https://forum.libreelec.tv/thread/30682-x86-64-hadesdevls-builds-libreelec-hades-native-dolby-vision-hdr10-and-3d/) or the [issues](https://github.com/hadesdevls/LibreELEC-Hades/issues): reports from more hardware help the most.
 
-## 2.1 changes awaiting hardware tests
+## 3.0 changes awaiting hardware tests
 
 - **AMD HDMI with HDR10+ and VRR** is off by default. Separate packet slots are verified in the driver source. I still need to check scene changes, seeks, pause and the return to the menus on the wire.
 - **Intel HDMI audio** needs a mode change with an active stream on Tiger Lake. The codec tests use a simulated device.

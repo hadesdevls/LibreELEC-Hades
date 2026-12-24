@@ -8,9 +8,9 @@ During video playback, press **O** to open the skin's player information. If the
 
 To open the Hades pages directly, assign `ActivateWindow(hadesplayerinfo)` to a remote button or a keyboard shortcut. A skin can supply `DialogHadesPlayerInfo.xml`. Hades supplies the dialog when that file is absent.
 
-With *Show the player information of Hades first* on (`videoscreen.hadesplayerinfofirst`, 2.1), **O** opens the Hades pages in such a skin, the second press the skin's own dialog, and the third closes it. `ActivateWindow(hadesplayerinfo,playback)` opens them on the Playback page.
+With *Show the player information of Hades first* on (`videoscreen.hadesplayerinfofirst`, 3.0), **O** opens the Hades pages in such a skin, the second press the skin's own dialog, and the third closes it. `ActivateWindow(hadesplayerinfo,playback)` opens them on the Playback page.
 
-In 2.1 a skin that provides the full set of pages, including the overview and Dolby Vision, can use `<window hadesplayerinfo="full">` in `DialogPlayerProcessInfo.xml`. Set `hadesplayerinfo="partial"` to keep the second press available, for example when a page depends on an optional add-on. Without this attribute Hades recognizes the original Estuary and standalone page layouts after resolving includes. A badge or a single property alone keeps the second press available.
+In 3.0 a skin that provides the full set of pages, including the overview and Dolby Vision, can use `<window hadesplayerinfo="full">` in `DialogPlayerProcessInfo.xml`. Set `hadesplayerinfo="partial"` to keep the second press available, for example when a page depends on an optional add-on. Without this attribute Hades recognizes the original Estuary and standalone page layouts after resolving includes. A badge or a single property alone keeps the second press available.
 
 ### Picture profiles in player information
 
@@ -20,7 +20,7 @@ Label the reason **Picture profile** even when `hades.pic.profile` (the name) is
 
 ### The Playback page
 
-Since 2.1, while the player information is open:
+Since 3.0, while the player information is open:
 
 | Property | What it holds |
 | --- | --- |
@@ -49,7 +49,7 @@ While the player information is open, `hades.video.sdrwhite` gives the white in 
 
 For a badge or an overview, use [the playback summary](#the-playback-summary). It stays available with the dialog closed. An add-on with its own details page can request the player information that **O** shows, including `hades.video.scaling` and `hades.video.tonemap`. An empty field means there is no value to report. When the player information is closed, this request leaves the GPU sampler off.
 
-In 2.1, start with `home = xbmcgui.Window(10000)`. Check `home.getProperty('hades.info.api') == '1'` before writing anything. Older versions can echo a property even when they have no support for it. The following controls belong to the Python window object. Read them with `getProperty`.
+In 3.0, start with `home = xbmcgui.Window(10000)`. Check `home.getProperty('hades.info.api') == '1'` before writing anything. Older versions can echo a property even when they have no support for it. The following controls belong to the Python window object. Read them with `getProperty`.
 
 - For a dialog or a short check, call `home.setProperty('hades.info.request', '1')` once. Keep that object for the entire request and call `home.clearProperty('hades.info.request')` in `finally`. Releasing the object also ends its request. Other objects can keep reading.
 - For a periodic reader, use a distinct key such as `hades.info.request.example.status`. Set it to `'1'` once a second while in use and clear it on close. Each name expires after three seconds without renewal. Use 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`. Names ignore case. Home accepts up to 16 active names. A read of the key returns `'1'` while it is active.
@@ -84,7 +84,7 @@ For example, `1|sdr:0:0:-:1920:1080:23976|64568:3:64574:0|sdr:0:47952|-` describ
 
 ## Controlling the video analyzer
 
-Since 2.1 a skin or remote can select a waveform directly. Enable the analyzer under *Settings > Player > Videos* at the Expert level and play a video full screen. Leave the setting off to keep the analyzer disabled.
+Since 3.0 a skin or remote can select a waveform directly. Enable the analyzer under *Settings > Player > Videos* at the Expert level and play a video full screen. Leave the setting off to keep the analyzer disabled.
 
 | Action | Result |
 | --- | --- |
