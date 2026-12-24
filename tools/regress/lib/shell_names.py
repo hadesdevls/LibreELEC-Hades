@@ -22,6 +22,7 @@ NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 OPS = (';;&', '<<<', '<<-', '&>>', ';;', ';&', '&&', '||', '|&', '<<', '>>', '>&', '<&', '&>', '>|', '<>', ';', '&', '|', '(', ')', '<', '>', '\n')
 KEY = {'do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time'}
 LIMIT = 4000  # alternatives of one word
+ROOM = 100000  # characters of all of them: a sentence that grows in a loop, never a name
 TOOL = re.compile(r'\.(?:py|c|cpp|sh|java|patch)"?$')
 
 
@@ -562,7 +563,7 @@ class Follow:
         total = 1
         for values, q in parts:
             total *= max(1, len(values))
-        if total > LIMIT:
+        if total > LIMIT or (total > 1 and sum(sum(map(len, v)) * (total // len(v)) for v, _ in parts if v) > ROOM):
             return [ANY]
         if not split:
             return [''.join(p) for p in itertools.product(*[v for v, _ in parts])]
@@ -777,7 +778,7 @@ class Follow:
         if m[2]:
             value = [a + b for a in (old or ['']) for b in value]
         if not sure and old is not None:
-            value = old + [v for v in value if v not in old]
+            value = list(dict.fromkeys(old + value))
         self.env[name] = value[:LIMIT]
         return True
 

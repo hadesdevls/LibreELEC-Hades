@@ -7,6 +7,7 @@ usage: census.py tree [--names <file>]
            The declarations alone, nothing run: every stage of every group has its function and is called, once; no
            stage function that nobody calls; no runner out of run-regress.sh that README.md does not name; no test or
            table of mutants that no file of the bench names. --names writes the case names read from the runners.
+           It reads the shell of every runner and asks every table of mutants: about a minute on a busy PC.
        census.py changes <before> [--why <file>]
            What the runners declare now against an earlier census or inventory: cases that would be gone.
        census.py take <new folder> <LE commit> <Kodi commit> <logs> --before <before> [--why <file>]
@@ -148,9 +149,11 @@ def orphans(named):
         # in the folder of a test and in those above it, also by the name without "_test")
         stem = p.name.rsplit('.', 1)[0]
         short = re.sub(r'(_test|_src_check|_src|_mutants|_mut|_bench)$', '', stem)
-        said = any(q != p and (p.name in t or re.search(r'(?<![\w-])%s(?![\w-])' % re.escape(stem), t)
-                               or re.search(r'%s/\*\.\w+' % re.escape(p.parent.name), t)
-                               or (q.parent in p.parents and q.suffix in ('.sh', '.py')
+        # (each expression only where its fixed part is: "in" is a hundred times as fast, on 5 MB for every test)
+        taken, near = p.parent.name + '/*.', set(p.parents)
+        said = any(q != p and (p.name in t or (stem in t and re.search(r'(?<![\w-])%s(?![\w-])' % re.escape(stem), t))
+                               or (taken in t and re.search(r'%s\w+' % re.escape(taken), t))
+                               or (short in t and q.suffix in ('.sh', '.py') and q.parent in near
                                    and re.search(r'(?<![\w])%s(?![\w])' % re.escape(short), t)))
                    for q, t in texts.items())
         if not said:
