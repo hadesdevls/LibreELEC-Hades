@@ -110,6 +110,8 @@ MUTANTS = {
                    '^FAIL: the (meter falls|brightness is changed)'),
     'always-better': ('calibration', M + 'Calibration.cpp', '  return after.mean < before.mean - ', '  return true || after.mean < before.mean - ',
                       '^FAIL: a display that is right'),
+    'believes-all': ('calibration', M + 'Calibration.cpp', '  if (judged.size() < 4)\n    return {};', '  if (judged.size() < 4 || true)\n    return {};',
+                     '^FAIL: a colour in twenty that gets to the screen late'),
     'not-proved': ('calibration', M + 'Calibration.cpp', '  if (!m_result.greys)\n    m_result.correction.greys = Greys{};\n', '', '^FAIL: '),
     'the-first-light': ('calibration', M + 'Calibration.cpp', 'light[c] *= now[c] / then[c];', 'light[c] *= 1.0;',
                         '^FAIL: a display that warms up'),

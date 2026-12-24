@@ -287,6 +287,25 @@ void Faults()
     Check(run.result.why == Why::DONE && run.result.cube && is.reach.mean < 1.0 && is.greys < 1.3, "a display that warms up while it is read: %.2f over the best that it can, its greys %.2f", is.reach.mean, is.greys);
   }
   {
+    // one colour in twenty gets to the screen late, or somebody walks by: that reading is of two things at once
+    // (believing them all: 3 of the 12 are put right)
+    double over = 0.0, most = 0.0;
+    int done = 0, read = 0, usual = 0;
+    for (const unsigned seed : {1u, 2u, 3u, 4u, 5u, 6u})
+      for (const bool hdr : {false, true})
+      {
+        const Wanted wanted{hdr ? Transfer::PQ : Transfer::BT1886, hdr ? BT2020 : BT709};
+        const Run run(Some(hdr), [seed](Bench& b) { b.late = 0.05; b.Luck(seed); });
+        const Judged is = Judge(run.bench, wanted, run.result.white, FromXy(D65, Some(hdr).black), run.result.correction, 7, 450, true);
+        done += run.result.why == Why::DONE && run.result.Better();
+        over += is.reach.mean / 12.0;
+        most = std::max(most, is.reach.mean);
+        read += run.bench.reads;
+        usual += Run(Some(hdr), [](Bench&) {}).bench.reads;
+      }
+    Check(done == 12 && over < 1.0 && most < 1.6, "a colour in twenty that gets to the screen late: %d of 12 are put right, %.2f over the best that they can and %.2f the worst, with %d readings instead of %d", done, over, most, read, usual);
+  }
+  {
     const Run run(Some(true), [](Bench&) {});
     Check(run.bench.longest < CCalibration::MOST_ON, "in HDR nothing bright is still for longer than %.0f s", run.bench.longest);
     const std::string report = CCalibration::Report(run.result, {Transfer::PQ, BT2020, 60, 33, 0.1}, "a meter", "a display");

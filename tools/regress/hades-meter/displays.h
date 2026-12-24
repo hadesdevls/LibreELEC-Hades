@@ -122,6 +122,9 @@ public:
       m_lit = 0.0;
     m_patch = patch;
     m_at = m_clock;
+    // (now and then what is asked for gets there late, or somebody walks by: a reading is of two things at once)
+    if (late > 0.0 && std::uniform_real_distribution<double>()(m_luck) < late)
+      m_at += 0.3 + 0.9 * std::uniform_real_distribution<double>()(m_luck);
     return true;
   }
 
@@ -214,8 +217,10 @@ public:
   std::string error = "misread";
   bool comesBack = true, stuck = false, moved = false, ordered = true;
   double movedTo = 0.5;
+  double late = 0.0; // the share of the colours that get to the screen late
   double longest = 0.0; // seconds that one colour of more than 100 cd/m2 was on the screen
   Patch Last() const { return m_patch; }
+  void Luck(unsigned seed) { m_luck.seed(seed); }
 
 private:
   double Bent(double v, size_t c) const
@@ -243,7 +248,7 @@ private:
 
   Display m_d;
   Meter m_m;
-  std::mt19937 m_random;
+  std::mt19937 m_random, m_luck{7};
   Mat m_own{}, m_from{}, m_back{};
   double m_clock = 0.0, m_at = 0.0, m_heat = 0.0, m_lit = 0.0;
   Vec m_before = FromXy(D65, 0.01);
