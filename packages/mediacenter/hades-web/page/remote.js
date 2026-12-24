@@ -9,29 +9,21 @@ import {act} from './act.js';
 import {plain, plays} from './now.js';
 import {t} from './text.js';
 
-const ANGLE = {up: 0, right: 90, down: 180, left: 270};
-const rings = new Set(); // what turns to where one went: the disc, and the ring of the dark
-const words = new Set(); // the same, in words (the dark)
+const rings = new Set(); // what lights up on the side that one pressed: the disc, and the ring of the dark
+const words = new Set(); // the volume, in words (the dark)
 
-/** An arrow or OK */
+/** An arrow or OK: what was pressed lights up a moment. The light of the eclipse is of the mark, and stays where it is */
 export function press(op) {
-  for (const {node, turns} of rings) {
+  for (const node of rings) {
     if (!node.isConnected)
       continue;
     clearTimeout(node.back);
-    if (op === 'ok') {
-      node.classList.add('hit');
-      node.back = setTimeout(() => node.classList.remove('hit'), 180);
-    } else {
-      turns.style.setProperty('--a', ANGLE[op] + 'deg');
-      node.back = setTimeout(() => turns.style.removeProperty('--a'), 1100);
-    }
+    node.dataset.went = op;
+    node.back = setTimeout(() => delete node.dataset.went, 240);
   }
   return act(op);
 }
-export function ring(node, turns = node) {
-  rings.add({node, turns});
-}
+export const ring = node => rings.add(node);
 export const tell = fn => words.add(fn);
 
 /** The volume by a finger or a key: +1, -1 */
@@ -104,7 +96,7 @@ export function disc() {
   const mute = button({name: t('mute'), icon: 'speaker', bare: true, class: 'volk c', run: () => act('mute')});
   mute.append(count);
   const node = el('div', {class: 'disc', dir: 'ltr'}, drawn, hub, sun, less, mute, more, says);
-  ring(node, sun);
+  ring(node);
   let shown = '', until = 0, local = 0;
   const paint = () => {
     const {form = 'theirs', muted, level: now = 0} = state.vol || {}, v = (performance.now() < until ? local : now) / 100;
