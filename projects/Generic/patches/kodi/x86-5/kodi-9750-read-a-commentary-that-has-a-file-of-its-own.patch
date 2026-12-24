@@ -1,0 +1,1440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:42:40 +0000
+Subject: [PATCH] [Hades][Bluray] Read a commentary that has a file of its own
+
+A picture-in-picture commentary may be in a clip that is not the
+film's: sub-paths of type 5, whose moments go with those of the
+film, and of type 6, which has a clock of its own. Kodi reads one
+clip, that of the film.
+
+BlurayPip.h tells the clock of each stream and where in a playlist
+the parts of a file are. BlurayPipClip.h finds in the CLIPINF file
+of a clip where the picture of a time begins, and puts together
+the pictures and the sound of the streams that are wanted from its
+packets. Both are headers with no other part of Kodi, tested alone,
+also with files that are cut or broken. The packets of a clip are
+read in one place, BlurayPipPackets.h, for this and for the last
+pictures of BlurayPipTail.h.
+
+Nothing uses it yet.
+---
+ .../VideoPlayer/DVDInputStreams/BlurayPip.h   | 188 ++++++++++-
+ .../DVDInputStreams/BlurayPipClip.h           | 258 +++++++++++++++
+ .../DVDInputStreams/BlurayPipPackets.h        | 122 +++++++
+ .../DVDInputStreams/BlurayPipTail.h           |  63 +---
+ .../DVDInputStreams/CMakeLists.txt            |   2 +
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |   1 +
+ xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp | 155 +++++++--
+ .../VideoPlayer/test/TestBlurayPipClip.cpp    | 306 ++++++++++++++++++
+ 8 files changed, 1017 insertions(+), 78 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipClip.h
+ create mode 100644 xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipPackets.h
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestBlurayPipClip.cpp
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+index e0964aaecc098c390ec91ced62849ea1cfa5a74d..5c1c1e58eff61a2b03d0296589f210f2b7ab8e70 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+@@ -57,6 +57,10 @@ struct Stream
+   uint16_t pid{0};
+   uint8_t coding{0};
+   std::vector<uint8_t> audio; //!< of a video: the secondary audio streams (from 1) that go with it
++  std::vector<uint8_t> text; //!< of a video: its subtitles, as numbers of TextOf()
++  uint8_t format{0}; //!< of a video: how large its picture is, and its rate
++  std::string language; //!< of subtitles
++  bool readable{true}; //!< there is a clip to read it from
+ 
+   //! Whether it is read with the film, in its clip
+   bool WithFilm() const { return where != static_cast<uint8_t>(Where::SUB_PATH); }
+@@ -70,11 +74,13 @@ struct Item
+   uint64_t start{0}; //!< where it starts in the playlist
+   std::vector<Stream> video; //!< the secondary video streams, in the disc's order
+   std::vector<Stream> audio; //!< the secondary audio streams
++  std::vector<Stream> filmText; //!< the subtitles of the film
++  std::vector<Stream> text; //!< those of the secondary videos
+ };
+ 
+ struct SubItem
+ {
+-  std::string clip;
++  std::vector<std::string> clips; //!< the same time in several of them: a stream says which
+   uint32_t in{0};
+   uint32_t out{0};
+   uint16_t syncItem{0};
+@@ -118,6 +124,8 @@ struct Block
+ };
+ 
+ constexpr uint8_t TIMELINE_MAIN = 1;
++constexpr uint8_t TIMELINE_SUB_PATH = 2;
++constexpr uint8_t SUB_PATH_SYNC_PIP = 5;
+ constexpr uint8_t SUB_PATH_ASYNC_PIP = 6;
+ constexpr uint8_t SUB_PATH_IN_CLIP_PIP = 7;
+ 
+@@ -195,6 +203,10 @@ inline Stream ReadStream(CReader& r)
+   end = r.Get(1);
+   end += r.Pos();
+   s.coding = static_cast<uint8_t>(r.Get(1));
++  if (s.coding == 0x90) // subtitles made of pictures
++    s.language = r.Text(3);
++  else
++    s.format = static_cast<uint8_t>(r.Get(1));
+   r.Seek(end);
+   return s;
+ }
+@@ -233,8 +245,14 @@ inline Item ReadItem(CReader& r)
+   for (uint32_t& c : count)
+     c = r.Get(1);
+   r.Skip(4);
+-  // video, audio, subtitles with those of the picture-in-picture, menus
+-  for (uint32_t n = count[0] + count[1] + count[2] + count[6] + count[3]; n > 0 && r.Ok(); --n)
++  // video, audio, subtitles, those of the picture-in-picture, menus
++  for (uint32_t n = count[0] + count[1]; n > 0 && r.Ok(); --n)
++    ReadStream(r);
++  for (uint32_t n = 0; n < count[2] && r.Ok(); ++n)
++    item.filmText.push_back(ReadStream(r));
++  for (uint32_t n = 0; n < count[6] && r.Ok(); ++n)
++    item.text.push_back(ReadStream(r));
++  for (uint32_t n = 0; n < count[3] && r.Ok(); ++n)
+     ReadStream(r);
+   for (uint32_t n = 0; n < count[4] && r.Ok(); ++n)
+   {
+@@ -245,7 +263,7 @@ inline Item ReadItem(CReader& r)
+   {
+     item.video.push_back(ReadStream(r));
+     item.video.back().audio = ReadReferences(r);
+-    ReadReferences(r); // its subtitles
++    item.video.back().text = ReadReferences(r);
+   }
+   r.Seek(end);
+   return item;
+@@ -265,12 +283,30 @@ inline SubPath ReadSubPath(CReader& r)
+     SubItem item;
+     const size_t itemLength{r.Get(2)};
+     const size_t itemEnd{r.Pos() + itemLength};
+-    item.clip = r.Text(5);
+-    r.Skip(4 + 4 + 1);
++    item.clips.push_back(r.Text(5));
++    r.Skip(4); // "M2TS"
++    const bool more{(r.Get(4) & 1) != 0};
++    r.Skip(1); // the clock of the clip
+     item.in = r.Get(4);
+     item.out = r.Get(4);
+     item.syncItem = static_cast<uint16_t>(r.Get(2));
+     item.syncTime = r.Get(4);
++    if (more)
++    {
++      // the others: a clip, "M2TS" and its clock each, at the end of the item (what is between
++      // their count and them is not used)
++      const uint32_t count{std::max(r.Get(1), 1u)};
++      const size_t size{(count - 1) * size_t{10}};
++      if (r.Ok() && r.Pos() + size <= itemEnd)
++      {
++        r.Seek(itemEnd - size);
++        for (uint32_t c = 1; c < count && r.Ok(); ++c)
++        {
++          item.clips.push_back(r.Text(5));
++          r.Skip(4 + 1);
++        }
++      }
++    }
+     path.items.push_back(std::move(item));
+     r.Seek(itemEnd);
+   }
+@@ -315,6 +351,18 @@ inline std::vector<Block> ReadBlocks(std::span<const uint8_t> data)
+   }
+   return blocks;
+ }
++
++//! Whether a stream that is in a clip of its own has one that can be read
++inline bool Readable(const std::vector<SubPath>& paths, const Stream& s)
++{
++  if (s.WithFilm())
++    return true;
++  return s.subPath < paths.size() &&
++         (paths[s.subPath].type == SUB_PATH_SYNC_PIP ||
++          paths[s.subPath].type == SUB_PATH_ASYNC_PIP) &&
++         std::ranges::any_of(paths[s.subPath].items, [&](const SubItem& item)
++                             { return s.subClip < item.clips.size() && item.out > item.in; });
++}
+ } // namespace DETAIL
+ 
+ //! A playlist (.mpls) of the disc, or nothing where the bytes are not one
+@@ -346,6 +394,14 @@ inline std::optional<Playlist> Parse(std::span<const uint8_t> data)
+     playlist.subPaths.push_back(DETAIL::ReadSubPath(r));
+   if (!r.Ok())
+     return std::nullopt;
++  for (Item& item : playlist.items)
++  {
++    for (auto* streams : {&item.video, &item.audio, &item.text})
++    {
++      for (Stream& s : *streams)
++        s.readable = DETAIL::Readable(playlist.subPaths, s);
++    }
++  }
+ 
+   // the extension data: only its entry 1.1, the metadata of the picture-in-picture. Broken, the
+   // playlist still has its streams (a window with no place is not shown)
+@@ -408,6 +464,89 @@ inline const Place* PlaceAt(const Block& block, uint32_t time)
+   return place;
+ }
+ 
++/*!
++ * \brief The place of the window for a picture, by the clock that its block names
++ * \param filmTime the time of the film then, on the clock of the clip of its play item
++ * \param pathTime of a window with a clock of its own: the time on that of its own clip
++ */
++inline const Place* PlaceOf(const Block& block,
++                            uint32_t filmTime,
++                            std::optional<uint32_t> pathTime = std::nullopt)
++{
++  if (block.timeline == TIMELINE_MAIN)
++    return PlaceAt(block, filmTime);
++  // it begins when it is turned on, and not at the first of these times: it has a place from then
++  const Place* place{
++      PlaceAt(block, block.timeline == TIMELINE_SUB_PATH ? pathTime.value_or(filmTime) : filmTime)};
++  return place || block.places.empty() ? place : &block.places.front();
++}
++
++//! Whose clock a commentary goes by
++enum class Clock : uint8_t
++{
++  FILM, //!< it is shown with a moment of the film
++  OWN, //!< it begins when it is turned on, wherever the film is
++};
++
++inline Clock ClockOf(const Playlist& playlist, size_t item, const Stream& stream)
++{
++  if (stream.WithFilm() || stream.subPath >= playlist.subPaths.size() ||
++      playlist.subPaths[stream.subPath].type != SUB_PATH_ASYNC_PIP)
++    return Clock::FILM;
++  // (a window of that sub-path may say that it goes with the film all the same)
++  if (item < playlist.items.size())
++  {
++    const std::vector<Stream>& videos{playlist.items[item].video};
++    for (size_t v = 0; v < videos.size(); ++v)
++    {
++      if (videos[v].WithFilm() || videos[v].subPath != stream.subPath)
++        continue;
++      if (const Block* block{BlockOf(playlist, item, static_cast<unsigned int>(v + 1))};
++          block && block->timeline == TIMELINE_MAIN)
++        return Clock::FILM;
++    }
++  }
++  return Clock::OWN;
++}
++
++//! A part of a commentary that is in a file of its own
++struct Segment
++{
++  std::string clip;
++  uint32_t in{0}; //!< on the clock of the clip
++  uint32_t out{0};
++  int64_t at{0}; //!< where that is: on the playlist, or on the clock of the commentary
++
++  int64_t End() const { return at + (static_cast<int64_t>(out) - in); }
++
++  bool operator==(const Segment&) const = default;
++};
++
++//! The parts of a stream that is in a file of its own, one after another
++inline std::vector<Segment> SegmentsOf(const Playlist& playlist, const Stream& stream, Clock clock)
++{
++  std::vector<Segment> segments;
++  if (stream.WithFilm() || !stream.readable || stream.subPath >= playlist.subPaths.size())
++    return segments;
++  int64_t end{0};
++  for (const SubItem& item : playlist.subPaths[stream.subPath].items)
++  {
++    if (stream.subClip >= item.clips.size() || item.out <= item.in)
++      continue;
++    Segment segment{item.clips[stream.subClip], item.in, item.out, end};
++    if (clock == Clock::FILM)
++    {
++      if (item.syncItem >= playlist.items.size())
++        continue;
++      const Item& with{playlist.items[item.syncItem]};
++      segment.at = static_cast<int64_t>(with.start) + item.syncTime - with.in;
++    }
++    end = segment.End();
++    segments.push_back(std::move(segment));
++  }
++  return segments;
++}
++
+ struct Rect
+ {
+   int x{0};
+@@ -472,14 +611,41 @@ struct Choice
+   bool operator==(const Choice&) const = default;
+ };
+ 
+-//! The secondary stream that a choice names in a play item, where it is one that comes with the
+-//! film
++//! The secondary stream that a choice names in a play item, where it is one that can be read
+ inline const Stream* Chosen(const std::vector<Stream>& streams, bool on, unsigned int number)
+ {
+   if (!on || number < 1 || number > streams.size())
+     return nullptr;
+   const Stream& s{streams[number - 1]};
+-  return s.WithFilm() ? &s : nullptr;
++  return s.readable ? &s : nullptr;
++}
++
++/*!
++ * \brief The subtitles of a window by the number of PSR 2 or of the table of the play item, where
++ *        those of the film come first: one more than theirs is the first one
++ *
++ * A number that is one of the film's is taken as if it counted only the others: nothing says to
++ * a player that another reading of it was meant.
++ */
++inline const Stream* TextOf(const Item& item, unsigned int number)
++{
++  if (number > item.filmText.size())
++    number -= static_cast<unsigned int>(item.filmText.size());
++  const Stream* text{Chosen(item.text, true, number)};
++  return text && text->coding == 0x90 ? text : nullptr;
++}
++
++//! The subtitles that go with a window (from 1) in a language, as a number of PSR 2; 0: none
++inline unsigned int TextFor(const Item& item, unsigned int video, const std::string& language)
++{
++  if (video < 1 || video > item.video.size())
++    return 0;
++  for (const uint8_t number : item.video[video - 1].text)
++  {
++    if (const Stream* text{TextOf(item, number)}; text && text->language == language)
++      return static_cast<unsigned int>(item.filmText.size() + (text - item.text.data()) + 1);
++  }
++  return 0;
+ }
+ 
+ //! A commentary that can be turned on in a play item: a window, a sound (0: none), from 1
+@@ -498,7 +664,7 @@ inline std::vector<Offer> Offers(const Item& item, unsigned int chosenAudio)
+   std::vector<Offer> offers;
+   for (size_t v = 0; v < item.video.size(); ++v)
+   {
+-    if (!item.video[v].WithFilm())
++    if (!item.video[v].readable)
+       continue;
+     Offer offer{static_cast<unsigned int>(v + 1), 0};
+     for (const uint8_t number : item.video[v].audio)
+@@ -511,7 +677,7 @@ inline std::vector<Offer> Offers(const Item& item, unsigned int chosenAudio)
+   const bool soundAlone{offers.empty()};
+   for (size_t a = 0; a < item.audio.size(); ++a)
+   {
+-    if (soundAlone && item.audio[a].WithFilm())
++    if (soundAlone && item.audio[a].readable)
+       offers.push_back({0, static_cast<unsigned int>(a + 1)});
+   }
+   return offers;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipClip.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipClip.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..217d91825b6165be18afa02e30e3e79c525cb533
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipClip.h
+@@ -0,0 +1,258 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file BlurayPipClip.h
++ * \brief Hades: a clip of a Blu-ray that has only a picture-in-picture commentary (a sub-path of
++ *        type 5 or 6), read without a demuxer: the playlist names its streams and says what they
++ *        are, its index where a picture can begin, and a unit of a stream is what the disc puts in
++ *        one PES packet.
++ */
++
++#include "BlurayPipPackets.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <span>
++#include <utility>
++#include <vector>
++
++namespace KODI::BLURAYPIP
++{
++//! The units of the streams that are wanted, put together from the packets of a clip
++class CUnits
++{
++public:
++  struct Unit
++  {
++    uint16_t pid{0};
++    std::vector<uint8_t> data;
++    std::optional<int64_t> pts; //!< 1/90000 s, 33 bits
++    std::optional<int64_t> dts;
++  };
++
++  explicit CUnits(const std::vector<uint16_t>& pids)
++  {
++    for (const uint16_t pid : pids)
++      m_streams[pid];
++  }
++
++  //! \param give void(CUnits::Unit&&): a unit is given when it is whole
++  template<typename Give>
++  void Read(std::span<const uint8_t> data, Give&& give)
++  {
++    m_packets.Read(data, [&](std::span<const uint8_t> packet) { Take(packet, give); });
++  }
++
++  //! There is no more: what is still open is given as it is
++  template<typename Give>
++  void End(Give&& give)
++  {
++    for (auto& [pid, open] : m_streams)
++      Close(open, give);
++    m_packets.Clear();
++  }
++
++  //! The bytes that follow are of another place, where a packet begins
++  void Clear()
++  {
++    for (auto& [pid, open] : m_streams)
++      open.reset();
++    m_packets.Clear();
++  }
++
++private:
++  static constexpr size_t MOST_BYTES{8 * 1024 * 1024};
++
++  struct Open
++  {
++    Unit unit;
++    std::optional<size_t> missing;
++  };
++
++  template<typename Give>
++  static void Close(std::optional<Open>& open, Give&& give)
++  {
++    if (open && !open->unit.data.empty())
++      give(std::move(open->unit));
++    open.reset();
++  }
++
++  template<typename Give>
++  void Take(std::span<const uint8_t> packet, Give&& give)
++  {
++    const auto stream{m_streams.find(PidOf(packet))};
++    if (stream == m_streams.end())
++      return;
++    std::optional<Open>& open{stream->second};
++    std::span<const uint8_t> payload{PayloadOf(packet)};
++    if (payload.empty())
++      return;
++    if (Begins(packet))
++    {
++      Close(open, give);
++      const std::optional<UnitHeader> header{ReadUnitHeader(payload)};
++      if (!header)
++        return;
++      open = Open{{stream->first, {}, header->pts, header->dts}, header->length};
++      payload = payload.subspan(header->size);
++    }
++    if (!open)
++      return; // (of one whose beginning was not read)
++    if (open->missing)
++    {
++      payload = payload.first(std::min(payload.size(), *open->missing));
++      *open->missing -= payload.size();
++    }
++    std::vector<uint8_t>& data{open->unit.data};
++    if (data.size() + payload.size() > MOST_BYTES)
++    {
++      open.reset();
++      return;
++    }
++    data.insert(data.end(), payload.begin(), payload.end());
++    if (open->missing && *open->missing == 0)
++      Close(open, give);
++  }
++
++  CPackets m_packets;
++  std::map<uint16_t, std::optional<Open>> m_streams;
++};
++
++/*!
++ * \brief Where the pictures of a clip can begin (the entry points of CLIPINF/nnnnn.clpi): of each
++ *        stream that has them, the time and the place in the file, in the file's order
++ */
++class CIndex
++{
++public:
++  //! \return an index with nothing where the bytes are not one
++  static CIndex Parse(std::span<const uint8_t> data)
++  {
++    CIndex index;
++    const auto get{[&](size_t at, size_t bytes) -> std::optional<uint64_t>
++                   {
++                     if (at > data.size() || data.size() - at < bytes)
++                       return std::nullopt;
++                     uint64_t value{0};
++                     for (size_t n = 0; n < bytes; ++n)
++                       value = value << 8 | data[at + n];
++                     return value;
++                   }};
++    if (data.size() < 40 || data[0] != 'H' || data[1] != 'D' || data[2] != 'M' || data[3] != 'V')
++      return index;
++    const size_t cpi{static_cast<size_t>(*get(16, 4))};
++    // after its length and its type: a reserved byte and how many streams have entry points
++    const size_t map{cpi + 6};
++    const uint64_t streams{get(map + 1, 1).value_or(0)};
++    if (get(cpi, 4).value_or(0) == 0)
++      return index;
++    size_t total{0};
++    for (uint64_t s = 0; s < streams; ++s)
++    {
++      const auto pid{get(map + 2 + 12 * s, 2)};
++      const auto counts{get(map + 4 + 12 * s, 6)}; // 10 reserved bits, 4 of the type, 16 and 18
++      const auto from{get(map + 10 + 12 * s, 4)};
++      if (!pid || !counts || !from)
++        break;
++      const size_t coarse{static_cast<size_t>(*counts >> 18 & 0xFFFF)};
++      const size_t fine{static_cast<size_t>(*counts & 0x3FFFF)};
++      const size_t table{map + static_cast<size_t>(*from)};
++      const auto fineTable{get(table, 4)};
++      if (!fineTable)
++        continue;
++      std::vector<Entry> entries;
++      size_t begun{0}; // each fine entry is of one coarse entry
++      for (size_t c = 0; c < coarse; ++c)
++      {
++        const auto entry{get(table + 4 + 8 * c, 8)};
++        if (!entry)
++          break;
++        const auto next{c + 1 < coarse ? get(table + 4 + 8 * (c + 1), 8) : std::nullopt};
++        const size_t first{std::max(begun, static_cast<size_t>(*entry >> 46))};
++        const size_t last{next ? std::min(static_cast<size_t>(*next >> 46), fine) : fine};
++        // (of the time its lowest bit is in both; so is the highest of the place, which the coarse
++        // one has whole)
++        const uint32_t time{static_cast<uint32_t>(*entry >> 32 & 0x3FFE) << 18};
++        const uint32_t place{static_cast<uint32_t>(*entry) & ~0x1FFFFu};
++        begun = std::max(first, last);
++        for (size_t f = first; f < last && total < MOST_ENTRIES; ++f, ++total)
++        {
++          const auto point{get(table + static_cast<size_t>(*fineTable) + 4 * f, 4)};
++          if (!point)
++            break;
++          entries.push_back({time + (static_cast<uint32_t>(*point >> 17 & 0x7FF) << 8),
++                             static_cast<int64_t>(place + static_cast<uint32_t>(*point & 0x1FFFF)) *
++                                 static_cast<int64_t>(PACKET)});
++        }
++      }
++      index.m_streams[static_cast<uint16_t>(*pid)] = std::move(entries);
++    }
++    return index;
++  }
++
++  /*!
++   * \brief Where to read from for the picture of a time
++   * \param pid the stream that is wanted first: where it has no entry points, those of another
++   * \param time on the clock of the clip, 1/45000 s
++   * \return in bytes; 0, the start of the clip, where nothing before that time is known
++   */
++  int64_t Find(uint16_t pid, uint32_t time) const
++  {
++    auto stream{m_streams.find(pid)};
++    if (stream == m_streams.end())
++      stream = m_streams.begin();
++    int64_t place{0};
++    if (stream != m_streams.end())
++    {
++      for (const Entry& entry : stream->second)
++      {
++        if (entry.time <= time)
++          place = entry.place;
++      }
++    }
++    return place;
++  }
++
++private:
++  //! Of all the streams of a clip: some days of video
++  static constexpr size_t MOST_ENTRIES{1u << 20};
++
++  struct Entry
++  {
++    uint32_t time;
++    int64_t place;
++  };
++  std::map<uint16_t, std::vector<Entry>> m_streams;
++};
++
++//! The headers that the decoder of VC-1 needs before anything else, of a unit that has them: from
++//! the sequence header to the picture
++inline std::vector<uint8_t> HeadersOfVc1(std::span<const uint8_t> unit)
++{
++  std::optional<size_t> from;
++  for (size_t n = 0; n + 3 < unit.size(); ++n)
++  {
++    if (unit[n] != 0 || unit[n + 1] != 0 || unit[n + 2] != 1)
++      continue;
++    const uint8_t what{unit[n + 3]};
++    if (what == 0x0F && !from)
++      from = n;
++    else if (what == 0x0D || what == 0x0C || what == 0x0B) // a picture, a field, a slice
++      return from ? std::vector<uint8_t>(unit.begin() + static_cast<std::ptrdiff_t>(*from),
++                                         unit.begin() + static_cast<std::ptrdiff_t>(n))
++                  : std::vector<uint8_t>{};
++  }
++  return {};
++}
++} // namespace KODI::BLURAYPIP
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipPackets.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipPackets.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6aa33e1716e37d8eefa138b7354eda7a4677a93d
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipPackets.h
+@@ -0,0 +1,122 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <utility>
++#include <vector>
++
++/*!
++ * \file BlurayPipPackets.h
++ * \brief Hades: the packets of a clip of a Blu-ray, for what is read of one beside the demuxer: the
++ *        last pictures of a window (BlurayPipTail.h), its subtitles, and a commentary that has a
++ *        file of its own (BlurayPipClip.h).
++ */
++namespace KODI::BLURAYPIP
++{
++//! 4 bytes with the time that it arrives, and 188 of MPEG-TS
++inline constexpr size_t PACKET{192};
++
++//! Bytes read one after another, given as whole packets: a read may end inside one
++class CPackets
++{
++public:
++  //! \param give void(std::span<const uint8_t>): a packet, its first byte of MPEG-TS seen
++  template<typename Give>
++  void Read(std::span<const uint8_t> data, Give&& give)
++  {
++    const auto one{[&](std::span<const uint8_t> packet)
++                   {
++                     if (packet[4] == 0x47)
++                       give(packet);
++                   }};
++    if (!m_rest.empty())
++    {
++      const size_t size{std::min(PACKET - m_rest.size(), data.size())};
++      m_rest.insert(m_rest.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(size));
++      data = data.subspan(size);
++      if (m_rest.size() < PACKET)
++        return;
++      const std::vector<uint8_t> packet{std::exchange(m_rest, {})};
++      one(packet);
++    }
++    for (; data.size() >= PACKET; data = data.subspan(PACKET))
++      one(data.first(PACKET));
++    m_rest.assign(data.begin(), data.end());
++  }
++
++  //! The bytes that follow are of another place, where a packet begins
++  void Clear() { m_rest.clear(); }
++
++private:
++  std::vector<uint8_t> m_rest;
++};
++
++inline uint16_t PidOf(std::span<const uint8_t> packet)
++{
++  return static_cast<uint16_t>((packet[5] & 0x1F) << 8 | packet[6]);
++}
++
++//! Whether a unit of its stream (a picture, some sound, a part of a subtitle) begins in a packet
++inline bool Begins(std::span<const uint8_t> packet)
++{
++  return (packet[5] & 0x40) != 0;
++}
++
++//! What a packet has of its stream; nothing where it has none
++inline std::span<const uint8_t> PayloadOf(std::span<const uint8_t> packet)
++{
++  const unsigned int control{packet[7] >> 4 & 3u};
++  size_t from{8};
++  if (control & 2)
++    from += 1 + packet[8];
++  if (!(control & 1) || from >= PACKET)
++    return {};
++  return packet.subspan(from);
++}
++
++//! What is before the bytes of a unit
++struct UnitHeader
++{
++  size_t size{0}; //!< of the header itself
++  std::optional<size_t> length; //!< of the bytes that follow, where it is said
++  std::optional<int64_t> pts; //!< 1/90000 s, 33 bits
++  std::optional<int64_t> dts;
++};
++
++inline std::optional<UnitHeader> ReadUnitHeader(std::span<const uint8_t> payload)
++{
++  if (payload.size() < 9 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 ||
++      payload.size() < 9u + payload[8])
++    return std::nullopt;
++  const auto time{[&](size_t from) -> int64_t
++                  {
++                    const auto at{payload.subspan(from, 5)};
++                    return static_cast<int64_t>(at[0] >> 1 & 7) << 30 |
++                           static_cast<int64_t>(at[1]) << 22 |
++                           static_cast<int64_t>(at[2] >> 1) << 15 |
++                           static_cast<int64_t>(at[3]) << 7 | at[4] >> 1;
++                  }};
++  UnitHeader header;
++  const size_t length{static_cast<size_t>(payload[4]) << 8 | payload[5]};
++  const size_t more{payload[8]};
++  header.size = 9 + more;
++  if (length > 3 + more)
++    header.length = length - 3 - more;
++  if (payload[7] & 0x80 && more >= 5)
++    header.pts = time(9);
++  if (payload[7] & 0x40 && more >= 10)
++    header.dts = time(14);
++  return header;
++}
++} // namespace KODI::BLURAYPIP
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h
+index 988b9cf8317f2556e909b9007eba3d645452289f..b95033204e55e13202ef8ca961f7f06f68b19dcc 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h
+@@ -20,6 +20,7 @@
+  * else comes. The demuxer and the film know nothing of it.
+  */
+ 
++#include "BlurayPipPackets.h"
+ #include "threads/CriticalSection.h"
+ 
+ #include <algorithm>
+@@ -38,8 +39,6 @@ namespace KODI::BLURAYPIP
+ class CTail
+ {
+ public:
+-  //! 4 bytes with the time that it arrives, and 188 of MPEG-TS
+-  static constexpr size_t PACKET{192};
+   static constexpr uint16_t FIRST_PID{0x1B00}; //!< the secondary video streams
+   static constexpr uint16_t LAST_PID{0x1B1F};
+ 
+@@ -53,25 +52,13 @@ public:
+   //! What was read from the disc, in its order. A read may end inside a packet
+   void Read(std::span<const uint8_t> data)
+   {
+-    if (!m_rest.empty())
+-    {
+-      const size_t size{std::min(PACKET - m_rest.size(), data.size())};
+-      m_rest.insert(m_rest.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(size));
+-      data = data.subspan(size);
+-      if (m_rest.size() < PACKET)
+-        return;
+-      ReadPacket(m_rest);
+-      m_rest.clear();
+-    }
+-    for (; data.size() >= PACKET; data = data.subspan(PACKET))
+-      ReadPacket(data.first(PACKET));
+-    m_rest.assign(data.begin(), data.end());
++    m_packets.Read(data, [this](std::span<const uint8_t> packet) { ReadPacket(packet); });
+   }
+ 
+   //! The bytes that follow are of another place, where a packet begins
+   void Clear()
+   {
+-    m_rest.clear();
++    m_packets.Clear();
+     std::unique_lock lock(m_section);
+     m_streams.clear();
+   }
+@@ -122,9 +109,7 @@ private:
+ 
+   void ReadPacket(std::span<const uint8_t> packet)
+   {
+-    if (packet[4] != 0x47)
+-      return;
+-    const uint16_t pid{static_cast<uint16_t>((packet[5] & 0x1F) << 8 | packet[6])};
++    const uint16_t pid{PidOf(packet)};
+     if (pid >= FIRST_PID && pid <= LAST_PID)
+     {
+       std::unique_lock lock(m_section);
+@@ -140,12 +125,6 @@ private:
+            ARRIVAL_MASK;
+   }
+ 
+-  static int64_t Time(std::span<const uint8_t> at)
+-  {
+-    return static_cast<int64_t>(at[0] >> 1 & 7) << 30 | static_cast<int64_t>(at[1]) << 22 |
+-           static_cast<int64_t>(at[2] >> 1) << 15 | static_cast<int64_t>(at[3]) << 7 | at[4] >> 1;
+-  }
+-
+   //! Whether a packet has bytes that are there only to fill it
+   static bool Filled(std::span<const uint8_t> packet)
+   {
+@@ -170,35 +149,25 @@ private:
+   static void Take(std::deque<Kept>& kept, std::span<const uint8_t> packet)
+   {
+     const uint32_t arrival{Arrival(packet)};
+-    const bool begins{(packet[5] & 0x40) != 0};
+-    const unsigned int control{packet[7] >> 4 & 3u};
+-    size_t from{8};
+-    if (control & 2)
+-      from += 1 + packet[8];
+-    if (!(control & 1) || from >= PACKET)
++    std::span<const uint8_t> payload{PayloadOf(packet)};
++    if (payload.empty())
+       return;
+-    std::span<const uint8_t> payload{packet.subspan(from)};
+-    if (begins)
++    if (Begins(packet))
+     {
+-      if (payload.size() < 9 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 ||
+-          payload.size() < 9u + payload[8])
++      const std::optional<UnitHeader> header{ReadUnitHeader(payload)};
++      if (!header)
+       {
+         kept.clear();
+         return;
+       }
+-      Kept next;
+-      const size_t length{static_cast<size_t>(payload[4]) << 8 | payload[5]};
+-      const size_t header{payload[8]};
+-      next.bounded = length > 3 + header;
+-      next.missing = next.bounded ? length - 3 - header : 0;
+-      if (payload[7] & 0x80 && header >= 5)
+-        next.picture.pts = Time(payload.subspan(9));
+-      if (payload[7] & 0x40 && header >= 10)
+-        next.picture.dts = Time(payload.subspan(14));
+-      kept.push_back(std::move(next));
++      kept.push_back({{{}, header->pts, header->dts},
++                      header->length.value_or(0),
++                      header->length.has_value(),
++                      false,
++                      0});
+       if (kept.size() > MOST)
+         kept.pop_front();
+-      payload = payload.subspan(9 + header);
++      payload = payload.subspan(header->size);
+     }
+     if (kept.empty())
+       return;
+@@ -245,7 +214,7 @@ private:
+     return since > QUIET && since < ARRIVAL_MASK / 2;
+   }
+ 
+-  std::vector<uint8_t> m_rest; //!< the beginning of a packet, of the read before
++  CPackets m_packets;
+   mutable CCriticalSection m_section;
+   std::map<uint16_t, std::deque<Kept>> m_streams;
+   std::atomic<uint32_t> m_now{0};
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+index a5504b77d2906fecd931d3d5cc414e96dda63936..6c33043c4a4b2cc77bdded34e8bbb6835958bb63 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+@@ -14,6 +14,8 @@ set(SOURCES BlurayStateSerializer.cpp
+             InputStreamPVRRecording.cpp)
+ 
+ set(HEADERS BlurayPip.h
++            BlurayPipClip.h
++            BlurayPipPackets.h
+             BlurayPipTail.h
+             BluraySecondaryStreams.h
+             BlurayStateSerializer.h
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index ba67bb133220c288c0ff4f51787a8ce136082e22..7681cea30ac088b54b52c2ba4acf2d908c066e24 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -2,6 +2,7 @@ set(SOURCES TestActiveAreaZoom.cpp
+             TestAudioFrameChannels.cpp
+             TestBlurayDiscImage.cpp
+             TestBlurayPip.cpp
++            TestBlurayPipClip.cpp
+             TestDiscPip.cpp
+             TestDVDSubtitlesLibass.cpp
+             TestFieldShader.cpp
+diff --git a/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp b/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp
+index 621e57a4c550033cb9e4eaceaa11de4eabbefe2e..1c6943bf8a79775ad36e80b8d145c4c5b8baa26a 100644
+--- a/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp
+@@ -10,7 +10,9 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -46,8 +48,12 @@ Bytes Sized(const Bytes& what, size_t bytes)
+   return b;
+ }
+ 
+-Bytes StreamEntry(
+-    uint8_t where, uint16_t pid, uint8_t coding, uint8_t subPath = 0, uint8_t subClip = 0)
++Bytes StreamEntry(uint8_t where,
++                  uint16_t pid,
++                  uint8_t coding,
++                  uint8_t subPath = 0,
++                  uint8_t subClip = 0,
++                  const Bytes& more = {})
+ {
+   Bytes entry;
+   Put(entry, where, 1);
+@@ -59,35 +65,39 @@ Bytes StreamEntry(
+   entry.resize(9);
+   Bytes attributes;
+   Put(attributes, coding, 1);
++  Put(attributes, more);
+   attributes.resize(5);
+   Bytes b{Sized(entry, 1)};
+   Put(b, Sized(attributes, 1));
+   return b;
+ }
+ 
+-//! Two play items; the second one has a window inside its clip (1) and one in a clip of its own (2)
++//! Two play items; the second one has a window inside its clip (1) and one in a clip of its own
++//! (2), the second one of its sub-path, with subtitles
+ Bytes Mpls()
+ {
+   Bytes items;
+   for (const bool pip : {false, true})
+   {
+     Bytes streams;
+-    for (const int count : {1, 1, 0, 0, pip ? 1 : 0, pip ? 2 : 0, 0, 0})
++    for (const int count : {1, 1, pip ? 1 : 0, 0, pip ? 1 : 0, pip ? 2 : 0, pip ? 2 : 0, 0})
+       Put(streams, count, 1);
+     Put(streams, 0, 4);
+     Put(streams, StreamEntry(1, 0x1011, 0x1B));
+     Put(streams, StreamEntry(1, 0x1100, 0x83));
+     if (pip)
+     {
++      Put(streams, StreamEntry(1, 0x1200, 0x90, 0, 0, {'e', 'n', 'g'}));
++      Put(streams, StreamEntry(2, 0x1201, 0x90, 1, 1, {'s', 'p', 'a'}));
++      Put(streams, StreamEntry(2, 0x1202, 0x90, 1, 1, {'e', 'n', 'g'}));
+       Put(streams, StreamEntry(3, 0x1A00, 0xA1, 0));
+       Put(streams, 0x01000100, 4); // with the first sound of the film, and a byte to make them even
+-      for (const auto& entry :
+-           {StreamEntry(3, 0x1B00, 0x1B, 0), StreamEntry(2, 0x1B01, 0xEA, 1, 0)})
+-      {
+-        Put(streams, entry);
+-        Put(streams, 0x01000100, 4); // with the first commentary
+-        Put(streams, 0x0000, 2); // with no subtitles
+-      }
++      Put(streams, StreamEntry(3, 0x1B00, 0x1B, 0));
++      Put(streams, 0x01000100, 4); // with the first commentary
++      Put(streams, 0x0000, 2); // with no subtitles
++      Put(streams, StreamEntry(2, 0x1B01, 0xEA, 1, 1, {0x34}));
++      Put(streams, 0x01000100, 4);
++      Put(streams, 0x02000203, 4); // with those, after the ones of the film
+     }
+     Bytes item;
+     Put(item, pip ? "00002" : "00001");
+@@ -108,11 +118,20 @@ Bytes Mpls()
+     Bytes sub;
+     Put(sub, "00003");
+     Put(sub, "M2TS");
+-    Put(sub, 0, 5);
++    Put(sub, type == 6 ? 1 : 0, 4); // whether there are more clips
++    Put(sub, 0, 1);
+     Put(sub, 1000, 4);
+     Put(sub, 2000, 4);
+     Put(sub, 1, 2);
+     Put(sub, 123456, 4);
++    if (type == 6)
++    {
++      Put(sub, 2, 1);
++      Put(sub, 0, 1);
++      Put(sub, "00004");
++      Put(sub, "M2TS");
++      Put(sub, 0, 1);
++    }
+     Bytes path;
+     Put(path, 0, 1);
+     Put(path, type, 1);
+@@ -201,9 +220,18 @@ TEST(TestBlurayPip, StreamsAndSubPaths)
+   ASSERT_EQ(playlist->subPaths[1].items.size(), 1u);
+   EXPECT_EQ(playlist->subPaths[1].items[0].syncItem, 1);
+   EXPECT_EQ(playlist->subPaths[1].items[0].syncTime, 123456u);
++  EXPECT_EQ(playlist->subPaths[0].items[0].clips, std::vector<std::string>{"00003"});
++  EXPECT_EQ(playlist->subPaths[1].items[0].clips, (std::vector<std::string>{"00003", "00004"}));
++  EXPECT_EQ(playlist->items[1].video[1].format, 0x34);
++  EXPECT_EQ(playlist->items[1].video[1].coding, 0xEA);
++  ASSERT_EQ(playlist->items[1].filmText.size(), 1u);
++  EXPECT_EQ(playlist->items[1].filmText[0].pid, 0x1200);
++  ASSERT_EQ(playlist->items[1].text.size(), 2u);
++  EXPECT_EQ(playlist->items[1].text[0].pid, 0x1201);
++  EXPECT_EQ(playlist->items[1].text[0].language, "spa");
+ }
+ 
+-TEST(TestBlurayPip, OnlyTheStreamsThatComeWithTheFilmAreChosen)
++TEST(TestBlurayPip, OnlyTheStreamsThatCanBeReadAreChosen)
+ {
+   const auto playlist{Parse(Mpls())};
+   ASSERT_TRUE(playlist);
+@@ -211,9 +239,78 @@ TEST(TestBlurayPip, OnlyTheStreamsThatComeWithTheFilmAreChosen)
+   ASSERT_NE(Chosen(video, true, 1), nullptr);
+   EXPECT_EQ(Chosen(video, true, 1)->pid, 0x1B00);
+   EXPECT_EQ(Chosen(video, false, 1), nullptr);
+-  EXPECT_EQ(Chosen(video, true, 2), nullptr); // in a file of its own
++  ASSERT_NE(Chosen(video, true, 2), nullptr); // in a file of its own
++  EXPECT_FALSE(Chosen(video, true, 2)->WithFilm());
+   EXPECT_EQ(Chosen(video, true, 0), nullptr);
+   EXPECT_EQ(Chosen(video, true, 3), nullptr);
++
++  Playlist other{*playlist};
++  Stream stream{video[1]};
++  EXPECT_TRUE(DETAIL::Readable(other.subPaths, stream));
++  stream.subClip = 2; // the sub-path has two
++  EXPECT_FALSE(DETAIL::Readable(other.subPaths, stream));
++  stream.subClip = 1;
++  stream.subPath = 2;
++  EXPECT_FALSE(DETAIL::Readable(other.subPaths, stream));
++  stream.subPath = 1;
++  other.subPaths[1].type = 5;
++  EXPECT_TRUE(DETAIL::Readable(other.subPaths, stream));
++  other.subPaths[1].type = 2; // of something else
++  EXPECT_FALSE(DETAIL::Readable(other.subPaths, stream));
++}
++
++TEST(TestBlurayPip, TheClockOfEach)
++{
++  Playlist playlist{*Parse(Mpls())};
++  const Stream with{playlist.items[1].video[0]};
++  const Stream apart{playlist.items[1].video[1]};
++  EXPECT_EQ(ClockOf(playlist, 1, with), Clock::FILM);
++  EXPECT_EQ(ClockOf(playlist, 1, apart), Clock::OWN);
++  // the places of its window go by the film: so does it
++  playlist.blocks[1].timeline = TIMELINE_MAIN;
++  EXPECT_EQ(ClockOf(playlist, 1, apart), Clock::FILM);
++  playlist.blocks[1].timeline = TIMELINE_SUB_PATH;
++  playlist.subPaths[1].type = SUB_PATH_SYNC_PIP;
++  EXPECT_EQ(ClockOf(playlist, 1, apart), Clock::FILM);
++}
++
++TEST(TestBlurayPip, PartsOfAFileOfItsOwn)
++{
++  Playlist playlist{*Parse(Mpls())};
++  const Stream apart{playlist.items[1].video[1]};
++  EXPECT_TRUE(SegmentsOf(playlist, playlist.items[1].video[0], Clock::FILM).empty());
++  std::vector<SubItem>& items{playlist.subPaths[1].items};
++  items.push_back({{"00005", "00006"}, 5000, 9000, 1, 90000 + 45000 * 3});
++  items.push_back({{"00007"}, 5000, 9000, 1, 90000 + 45000 * 9}); // not in the clip it wants
++  items[0].syncTime = 90000 + 45000;
++
++  // with the film: where the moment of the film that each one goes with is, on the playlist
++  EXPECT_EQ(SegmentsOf(playlist, apart, Clock::FILM),
++            (std::vector<Segment>{{"00004", 1000, 2000, 450000 + 45000},
++                                  {"00006", 5000, 9000, 450000 + 45000 * 3}}));
++  // with a clock of its own: one after another
++  EXPECT_EQ(SegmentsOf(playlist, apart, Clock::OWN),
++            (std::vector<Segment>{{"00004", 1000, 2000, 0}, {"00006", 5000, 9000, 1000}}));
++  items[1].syncItem = 7;
++  EXPECT_EQ(SegmentsOf(playlist, apart, Clock::FILM).size(), 1u);
++}
++
++TEST(TestBlurayPip, SubtitlesOfTheWindow)
++{
++  const auto playlist{Parse(Mpls())};
++  ASSERT_TRUE(playlist);
++  const Item& item{playlist->items[1]};
++  ASSERT_NE(TextOf(item, 2), nullptr);
++  EXPECT_EQ(TextOf(item, 2)->pid, 0x1201);
++  EXPECT_EQ(TextOf(item, 3)->pid, 0x1202);
++  EXPECT_EQ(TextOf(item, 1)->pid, 0x1201); // the number is one of the film's: as if only of these
++  EXPECT_EQ(TextOf(item, 4), nullptr);
++  EXPECT_EQ(TextOf(item, 0), nullptr);
++  EXPECT_EQ(TextFor(item, 2, "eng"), 3u);
++  EXPECT_EQ(TextFor(item, 2, "spa"), 2u);
++  EXPECT_EQ(TextFor(item, 2, "fra"), 0u);
++  EXPECT_EQ(TextFor(item, 1, "eng"), 0u); // they do not go with that window
++  EXPECT_EQ(TextFor(item, 3, "eng"), 0u);
+ }
+ 
+ TEST(TestBlurayPip, WhatCanBeTurnedOn)
+@@ -223,9 +320,9 @@ TEST(TestBlurayPip, WhatCanBeTurnedOn)
+   state.playlist = std::make_shared<const Playlist>(*Parse(Mpls()));
+   EXPECT_TRUE(state.OffersNow().empty()); // nothing in the first play item
+   state.item = 1;
+-  // the one in a file of its own is not one of them
++  // the one in a file of its own is one of them
+   EXPECT_EQ(state.playlist->items[1].video[1].audio, std::vector<uint8_t>{1});
+-  EXPECT_EQ(state.OffersNow(), (std::vector<Offer>{{1, 1}}));
++  EXPECT_EQ(state.OffersNow(), (std::vector<Offer>{{1, 1}, {2, 1}}));
+   EXPECT_EQ(state.ChosenNow(), 0u);
+   state.choice.video = 1;
+   EXPECT_EQ(state.ChosenNow(), 0u);
+@@ -235,10 +332,17 @@ TEST(TestBlurayPip, WhatCanBeTurnedOn)
+   // each window with a sound of those that go with it: the one that is chosen, where it is one
+   Item item;
+   const uint8_t with{static_cast<uint8_t>(Where::SAME_CLIP)};
+-  item.video = {
+-      {with, 0, 0, 0x1B00, 2, {1, 3}}, {with, 0, 0, 0x1B01, 2, {2}}, {with, 0, 0, 0x1B02, 2, {}}};
+-  item.audio = {
+-      {with, 0, 0, 0x1A00, 0xA1, {}}, {2, 0, 0, 0x1A01, 0xA1, {}}, {with, 0, 0, 0x1A02, 0xA1, {}}};
++  const auto video{[&](uint16_t pid, std::vector<uint8_t> audio)
++                   {
++                     Stream s;
++                     s.where = with;
++                     s.pid = pid;
++                     s.audio = std::move(audio);
++                     return s;
++                   }};
++  item.video = {video(0x1B00, {1, 3}), video(0x1B01, {2}), video(0x1B02, {})};
++  item.audio = {video(0x1A00, {}), video(0x1A01, {}), video(0x1A02, {})};
++  item.audio[1].readable = false;
+   EXPECT_EQ(Offers(item, 0), (std::vector<Offer>{{1, 1}, {2, 0}, {3, 0}}));
+   EXPECT_EQ(Offers(item, 3), (std::vector<Offer>{{1, 3}, {2, 0}, {3, 0}}));
+   // a commentary of sound alone
+@@ -272,6 +376,17 @@ TEST(TestBlurayPip, PlacesByTime)
+   EXPECT_EQ(PlaceAt(*block, at->time)->y, 60);
+   EXPECT_EQ(PlaceAt(*block, 90000 + 45000 * 9 - 1)->x, 1200);
+   EXPECT_EQ(PlaceAt(*block, 90000 + 45000 * 9)->x, 100);
++
++  // by the film where the block says so, and otherwise by its own clip, from when it is turned on
++  EXPECT_EQ(PlaceOf(*block, at->time), PlaceAt(*block, at->time));
++  EXPECT_EQ(PlaceOf(*block, at->time - 1), nullptr);
++  Block own{*block};
++  own.timeline = TIMELINE_SUB_PATH;
++  EXPECT_EQ(PlaceOf(own, at->time, 90000 + 45000 * 9), &own.places[1]);
++  EXPECT_EQ(PlaceOf(own, at->time, 0), &own.places[0]);
++  EXPECT_EQ(PlaceOf(own, at->time), &own.places[0]);
++  own.places.clear();
++  EXPECT_EQ(PlaceOf(own, at->time, 0), nullptr);
+   EXPECT_FALSE(AtTime(*playlist, -1));
+   EXPECT_FALSE(AtTime(*playlist, 450000 + 45000 * 60));
+ }
+diff --git a/xbmc/cores/VideoPlayer/test/TestBlurayPipClip.cpp b/xbmc/cores/VideoPlayer/test/TestBlurayPipClip.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bebdc0dc7b0af4a426fb5bde43e66e35f40dff01
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestBlurayPipClip.cpp
+@@ -0,0 +1,306 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/DVDInputStreams/BlurayPipClip.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <numeric>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace KODI::BLURAYPIP;
++
++namespace
++{
++using Bytes = std::vector<uint8_t>;
++
++void Put(Bytes& to, uint64_t value, size_t bytes)
++{
++  while (bytes--)
++    to.push_back(static_cast<uint8_t>(value >> (8 * bytes)));
++}
++
++void PutTime(Bytes& to, unsigned int mark, int64_t time)
++{
++  Put(to, static_cast<uint64_t>(mark << 4 | (time >> 30 & 7) << 1 | 1), 1);
++  Put(to, static_cast<uint64_t>((time >> 15 & 0x7FFF) << 1 | 1), 2);
++  Put(to, static_cast<uint64_t>((time & 0x7FFF) << 1 | 1), 2);
++}
++
++//! A unit as packets: what does not fill the last one is an adaptation field
++Bytes Packets(uint16_t pid,
++              const Bytes& data,
++              std::optional<int64_t> pts,
++              std::optional<int64_t> dts = std::nullopt,
++              bool sized = true)
++{
++  Bytes unit{0, 0, 1, 0xFD};
++  const size_t times{(pts ? 5u : 0u) + (dts ? 5u : 0u)};
++  Put(unit, sized ? 3 + times + data.size() : 0, 2);
++  Put(unit, 0x80, 1);
++  Put(unit, (pts ? 0x80 : 0) | (dts ? 0x40 : 0), 1);
++  Put(unit, times, 1);
++  if (pts)
++    PutTime(unit, dts ? 3 : 2, *pts);
++  if (dts)
++    PutTime(unit, 1, *dts);
++  unit.insert(unit.end(), data.begin(), data.end());
++
++  Bytes b;
++  for (size_t at = 0; at < unit.size();)
++  {
++    const size_t size{std::min<size_t>(unit.size() - at, 184)};
++    Put(b, 0, 4);
++    Put(b, 0x47, 1);
++    Put(b, (at == 0 ? 0x4000 : 0) | pid, 2);
++    Put(b, size < 184 ? 0x30 : 0x10, 1);
++    if (size < 184)
++    {
++      Put(b, 183 - size, 1);
++      b.resize(b.size() + 183 - size, 0xFF);
++    }
++    b.insert(b.end(), unit.begin() + static_cast<std::ptrdiff_t>(at),
++             unit.begin() + static_cast<std::ptrdiff_t>(at + size));
++    at += size;
++  }
++  return b;
++}
++
++Bytes Data(size_t size, uint8_t first)
++{
++  Bytes b(size);
++  std::iota(b.begin(), b.end(), first);
++  return b;
++}
++
++//! What is given of some bytes, read in pieces
++std::vector<CUnits::Unit> Units(const Bytes& bytes,
++                                const std::vector<uint16_t>& pids,
++                                size_t piece,
++                                size_t from = 0)
++{
++  std::vector<CUnits::Unit> units;
++  const auto give{[&](CUnits::Unit&& unit) { units.push_back(std::move(unit)); }};
++  CUnits reader{pids};
++  for (std::span<const uint8_t> rest{std::span(bytes).subspan(from)}; !rest.empty();)
++  {
++    const size_t size{std::min(piece, rest.size())};
++    reader.Read(rest.first(size), give);
++    rest = rest.subspan(size);
++  }
++  reader.End(give);
++  return units;
++}
++
++struct Point
++{
++  uint32_t time; //!< 1/45000 s
++  uint32_t packet;
++};
++
++//! A CLIPINF file with the entry points of some streams
++Bytes Clpi(const std::vector<std::pair<uint16_t, std::vector<Point>>>& streams)
++{
++  Bytes head;
++  Bytes tables;
++  Put(head, 0, 1);
++  Put(head, streams.size(), 1);
++  for (const auto& [pid, points] : streams)
++  {
++    Bytes coarse;
++    Bytes fine;
++    std::optional<uint64_t> last;
++    for (size_t n = 0; n < points.size(); ++n)
++    {
++      // one coarse entry for each time and place whose high bits are other ones
++      const uint64_t high{static_cast<uint64_t>(points[n].time >> 19) << 32 |
++                          points[n].packet >> 17};
++      if (high != last)
++        Put(coarse,
++            static_cast<uint64_t>(n) << 46 |
++                static_cast<uint64_t>(points[n].time >> 18 & 0x3FFF) << 32 | points[n].packet,
++            8);
++      last = high;
++      Put(fine, (points[n].time >> 8 & 0x7FF) << 17 | (points[n].packet & 0x1FFFF), 4);
++    }
++    Put(head, pid, 2);
++    Put(head, 1ull << 34 | coarse.size() / 8 << 18 | points.size(), 6);
++    Put(head, 2 + 12 * streams.size() + tables.size(), 4);
++    Put(tables, 4 + coarse.size(), 4);
++    tables.insert(tables.end(), coarse.begin(), coarse.end());
++    tables.insert(tables.end(), fine.begin(), fine.end());
++  }
++  Bytes b{'H', 'D', 'M', 'V', '0', '2', '0', '0'};
++  Put(b, 0, 8);
++  Put(b, 40, 4); // where it is
++  b.resize(40);
++  Put(b, 2 + head.size() + tables.size(), 4);
++  Put(b, 1, 2);
++  b.insert(b.end(), head.begin(), head.end());
++  b.insert(b.end(), tables.begin(), tables.end());
++  return b;
++}
++} // namespace
++
++TEST(TestBlurayPipClip, UnitsOfTheStreamsThatAreWanted)
++{
++  // two streams, one packet of each in turns, and one that is not wanted
++  const Bytes picture{Data(1000, 1)};
++  const Bytes sound{Data(400, 7)};
++  const int64_t late{0x1FFFFFF00}; // (all the 33 bits)
++  const Bytes a{Packets(0x1B00, picture, late, late - 3003)};
++  const Bytes b{Packets(0x1A00, sound, 90000)};
++  const Bytes c{Packets(0x1011, Data(300, 3), 90000)};
++  Bytes bytes;
++  for (size_t at = 0; at < a.size(); at += PACKET)
++  {
++    for (const Bytes* stream : {&a, &b, &c})
++    {
++      if (at < stream->size())
++        bytes.insert(bytes.end(), stream->begin() + static_cast<std::ptrdiff_t>(at),
++                     stream->begin() + static_cast<std::ptrdiff_t>(at + PACKET));
++    }
++  }
++  for (const size_t piece : {size_t{1}, size_t{100}, size_t{192}, size_t{6144}})
++  {
++    const auto units{Units(bytes, {0x1B00, 0x1A00}, piece)};
++    ASSERT_EQ(units.size(), 2u) << piece;
++    EXPECT_EQ(units[0].pid, 0x1A00); // it was whole first
++    EXPECT_EQ(units[0].data, sound);
++    EXPECT_EQ(units[0].pts, 90000);
++    EXPECT_FALSE(units[0].dts);
++    EXPECT_EQ(units[1].pid, 0x1B00);
++    EXPECT_EQ(units[1].data, picture);
++    EXPECT_EQ(units[1].pts, late);
++    EXPECT_EQ(units[1].dts, late - 3003);
++  }
++}
++
++TEST(TestBlurayPipClip, UnitsThatDoNotSayTheirSize)
++{
++  // as pictures are: each one ends where the next one begins, and the last one with the clip
++  Bytes bytes{Packets(0x1B00, Data(500, 1), 1000, std::nullopt, false)};
++  const size_t second{bytes.size()};
++  const Bytes next{Packets(0x1B00, Data(600, 2), 4754, std::nullopt, false)};
++  bytes.insert(bytes.end(), next.begin(), next.end());
++  auto units{Units(bytes, {0x1B00}, 6144)};
++  ASSERT_EQ(units.size(), 2u);
++  EXPECT_EQ(units[0].data, Data(500, 1));
++  EXPECT_EQ(units[1].data, Data(600, 2));
++  EXPECT_EQ(units[1].pts, 4754);
++  // from the middle of the first one: only the whole one
++  units = Units(bytes, {0x1B00}, 6144, PACKET);
++  ASSERT_EQ(units.size(), 1u);
++  EXPECT_EQ(units[0].pts, 4754);
++  EXPECT_GT(second, PACKET);
++}
++
++TEST(TestBlurayPipClip, AUnitThatEndsInsideAPacket)
++{
++  Bytes bytes{Packets(0x1B00, Data(100, 1), 1000)};
++  ASSERT_EQ(bytes.size(), PACKET);
++  // its size, after the packet's head, its adaptation field and 00 00 01 and what it is
++  bytes[9 + bytes[8] + 5] = 3 + 5 + 60;
++  const auto units{Units(bytes, {0x1B00}, 6144)};
++  ASSERT_EQ(units.size(), 1u);
++  EXPECT_EQ(units[0].data, Data(60, 1));
++}
++
++TEST(TestBlurayPipClip, UnitsOfAnotherPlace)
++{
++  const Bytes a{Packets(0x1B00, Data(500, 1), 1000)};
++  const Bytes b{Packets(0x1B00, Data(500, 2), 2000)};
++  std::vector<CUnits::Unit> units;
++  const auto give{[&](CUnits::Unit&& unit) { units.push_back(std::move(unit)); }};
++  CUnits reader{{0x1B00}};
++  reader.Read(std::span(a).first(PACKET + 50), give);
++  reader.Clear();
++  reader.Read(b, give);
++  reader.End(give);
++  ASSERT_EQ(units.size(), 1u);
++  EXPECT_EQ(units[0].data, Data(500, 2));
++}
++
++TEST(TestBlurayPipClip, WhereToReadFrom)
++{
++  // some of them after 2^19 of time and 2^17 packets, where only the coarse entries say it
++  const std::vector<Point> video{{45000 * 1, 0},
++                                 {45000 * 2, 5000},
++                                 {45000 * 12, 100000},
++                                 {45000 * 13, 140000},
++                                 {45000 * 32, 300000}};
++  const CIndex index{CIndex::Parse(Clpi({{0x1B00, video}, {0x1B01, {{45000 * 3, 77}}}}))};
++  EXPECT_EQ(index.Find(0x1B00, 0), 0);
++  for (size_t n = 0; n < video.size(); ++n)
++  {
++    // (their times are kept in 256ths)
++    const uint32_t until{n + 1 < video.size() ? video[n + 1].time - 256 : video[n].time + 900000};
++    EXPECT_EQ(index.Find(0x1B00, video[n].time), int64_t{video[n].packet} * 192) << n;
++    EXPECT_EQ(index.Find(0x1B00, video[n].time & ~0xFFu), int64_t{video[n].packet} * 192) << n;
++    EXPECT_EQ(index.Find(0x1B00, until), int64_t{video[n].packet} * 192) << n;
++  }
++  EXPECT_EQ(index.Find(0x1B01, 45000 * 9), 77 * 192);
++  EXPECT_EQ(index.Find(0x1A00, 45000 * 2), 5000 * 192); // sound: with the pictures
++  EXPECT_EQ(CIndex{}.Find(0x1B00, 45000), 0);
++}
++
++TEST(TestBlurayPipClip, AnIndexThatIsCut)
++{
++  const Bytes whole{Clpi({{0x1B00, {{45000, 0}, {90000, 5000}, {900000, 200000}}}})};
++  // (with the address sanitizer: nothing is read out of the bytes)
++  for (size_t n = 0; n < whole.size(); ++n)
++  {
++    const CIndex index{CIndex::Parse(std::span(whole).first(n))};
++    EXPECT_LE(index.Find(0x1B00, 0xFFFFFFFF), 200000 * 192);
++  }
++  for (size_t n = 40; n < whole.size(); ++n)
++  {
++    Bytes broken{whole};
++    broken[n] = 0xFF;
++    CIndex::Parse(broken);
++  }
++}
++
++TEST(TestBlurayPipClip, AnIndexThatGoesBack)
++{
++  // the last one of the coarse entries says that its fine ones are from the first on
++  Bytes broken{Clpi({{0x1B00,
++                      {{45000 * 1, 0},
++                       {45000 * 2, 5000},
++                       {45000 * 12, 100000},
++                       {45000 * 13, 140000},
++                       {45000 * 25, 300000}}}})};
++  const auto get{[&broken](size_t at)
++                 {
++                   return static_cast<size_t>(broken[at]) << 24 |
++                          static_cast<size_t>(broken[at + 1]) << 16 |
++                          static_cast<size_t>(broken[at + 2]) << 8 | broken[at + 3];
++                 }};
++  const size_t map{get(16) + 6};
++  const size_t last{map + get(map + 10) + 4 + 8 * 3};
++  ASSERT_EQ(get(last) >> 14, 4u);
++  broken[last] = broken[last + 1] = 0;
++  broken[last + 2] &= 0x3F;
++  // each of them is read once: those of before are not read with its time
++  const CIndex index{CIndex::Parse(broken)};
++  EXPECT_EQ(index.Find(0x1B00, (4u << 18) + 50000), 100000 * 192);
++  EXPECT_EQ(index.Find(0x1B00, 45000 * 25), 300000 * 192);
++}
++
++TEST(TestBlurayPipClip, HeadersOfTheDecoder)
++{
++  const Bytes unit{0, 0, 1, 0x0F, 0xC1, 0x02, 0, 0, 1, 0x0E, 0x55, 0, 0, 1, 0x0D, 0x99, 0x98};
++  EXPECT_EQ(HeadersOfVc1(unit), Bytes(unit.begin(), unit.begin() + 11));
++  EXPECT_TRUE(HeadersOfVc1(std::span(unit).subspan(11)).empty()); // a picture without them
++  EXPECT_TRUE(HeadersOfVc1({}).empty());
++}
