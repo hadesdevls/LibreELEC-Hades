@@ -2583,7 +2583,7 @@ bitmap_result() {
   case $task in
     bitmap) n=74 label=BITMAP ;;
     bitmapwhen) n=108 label=CONDITION ;;
-    bitmaplive) n=25 label=BITMAPLIVE ;;
+    bitmaplive) n=26 label=BITMAPLIVE ;;
     *) echo "FAILED unknown bitmap test $task"; return ;;
   esac
   if [[ $name = reference && $want = 0 ]]; then

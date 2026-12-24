@@ -60,6 +60,7 @@ def fixture(root):
   std::string m_stereomode;
   std::optional<int> m_subtitlePlaneOffset;
   std::optional<float> m_measuredDepth;
+  float m_pictureDepth{0};
   int m_subtitlePosition{1027};
   int m_subtitleVerticalMargin{53};
   struct { int left{0}; int top{0}; } m_crop;

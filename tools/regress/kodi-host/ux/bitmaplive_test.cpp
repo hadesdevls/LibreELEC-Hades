@@ -36,6 +36,16 @@ struct CApplicationPlayer
   }
 };
 
+struct CGraphicContext
+{
+  struct
+  {
+    bool set{false};
+    bool Any() const { return set; }
+  } shape;
+  const auto& GetScreenShape() const { return shape; }
+};
+
 namespace PROJECTOR
 {
 bool on{false};
@@ -66,6 +76,11 @@ namespace ACTIVEAREA
 {
 constexpr int OFF_NO_METADATA = 1;
 constexpr int OFF_MEASURED = 2;
+struct Decision
+{
+  int frame{0};
+  bool byShape{false};
+};
 struct Picture
 {
   int width{0}, height{0}, noArea{0};
@@ -79,7 +94,7 @@ struct Active
 {
   int frames{0};
   void Reset() {}
-  int Next(const ACTIVEAREA::Picture&) { return ++frames; }
+  ACTIVEAREA::Decision Next(const ACTIVEAREA::Picture&) { return {++frames}; }
 };
 
 struct CDVBridgeGLES
@@ -253,15 +268,23 @@ void Sharing()
             r.m_barsMeasure.count == 0 && o.m_bars.rows == 112,
         "the projector takes over without enabling subtitle placement");
   PROJECTOR::on = false;
+  service.screen.shape.set = true;
+  r.m_barsSettingRead = {};
+  invoke();
+  Check(!o.BitmapAreaWanted() && r.BarsMeasured() && !r.SubtitleBarsOn() && r.m_barsMeasure.count == 0 &&
+            r.m_barsMeasure.period == BARS::CBarsMeasureGLES::PERIOD_SHAPE && m.m_Queue[0].zoom.byShape,
+        "the shape of the screen takes over, measures more often and asks for the zoom on its own");
+  service.screen.shape.set = false;
   service.Toggle();
   r.m_barsSettingRead = {};
   invoke();
-  Check(o.BitmapAreaWanted() && r.BarsMeasured() && r.m_barsMeasure.count == 0,
-        "an active bitmap request keeps the detector after the projector lets go");
+  Check(o.BitmapAreaWanted() && r.BarsMeasured() && r.m_barsMeasure.count == 0 &&
+            r.m_barsMeasure.period == BARS::CBarsMeasureGLES::PERIOD && !m.m_Queue[0].zoom.byShape,
+        "an active bitmap request keeps the detector after the projector and the shape let go");
   service.Toggle();
   invoke();
   Check(!r.BarsMeasured() && !o.BitmapAreaWanted() && r.m_barsMeasure.count == 1,
-        "the detector closes once the last of three independent users lets go");
+        "the detector closes once the last of four independent users lets go");
   values.clear();
 }
 
@@ -293,12 +316,12 @@ void Metadata()
   input.doviVideo = true;
   settings["videoplayer.hadesactiveareazoom"] = 1;
   m.Frame(input);
-  Check(reads == 2 && m.m_Queue[0].zoom == 1 && m.m_Queue[0].l5Height == 1080 &&
+  Check(reads == 2 && m.m_Queue[0].zoom.frame == 1 && !m.m_Queue[0].zoom.byShape && m.m_Queue[0].l5Height == 1080 &&
             m.m_Queue[0].l5Bottom == 112 && m.m_Queue[0].l5Top == 154,
         "zoom and bitmap placement use one accepted metadata read for both edges");
   input.doviMetadata.available = false;
   m.Frame(input);
-  Check(reads == 2 && m.m_Queue[0].zoom == 2 && m.m_Queue[0].l5Height == 0 &&
+  Check(reads == 2 && m.m_Queue[0].zoom.frame == 2 && m.m_Queue[0].l5Height == 0 &&
             m.m_Queue[0].l5Top == 0 && m.m_Queue[0].l5Bottom == 0,
         "the next picture cannot inherit a previous slot's metadata");
 }

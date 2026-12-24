@@ -2079,15 +2079,17 @@ MUTANTS = [
     # ---- the settings that change the picture from the film (PictureDefaults.h)
     # (2.0: 31 with the two checks of the trim pass for an HDR display that a setting at its default fails)
     # (2.0: one more, the check that HDR10+ given a curve that maps nothing is made Dolby Vision: hdr10plusfits)
+    # (3.0: one more, the check of what is given by hand to the film: its black and the subtitles in its picture)
     m('picture-default-counts', PD, [('    if (!v || v->isDefault || (e.value != ANY_VALUE && v->value != e.value))',
                                       '    if (!v || (e.value != ANY_VALUE && v->value != e.value))')],
-      {'picture_defaults': 32}),
+      {'picture_defaults': 33}),
     m('picture-any-value', PD, [('    if (!v || v->isDefault || (e.value != ANY_VALUE && v->value != e.value))',
                                  '    if (!v || v->isDefault)')], {'picture_defaults': 5}),
     # (2.0: 25 with the trim pass for an HDR display named for HDR10)
     # (2.0: one more, the check that HDR10+ given a curve that maps nothing is made Dolby Vision: hdr10plusfits)
+    # (3.0: one more, the check of what is given by hand to the film)
     m('picture-scope-ignored', PD, [('    if (!(e.scope & scope))\n      continue;\n', '')],
-      {'picture_defaults': 26}),
+      {'picture_defaults': 27}),
     m('picture-choice-ignored', PD, [('      scope |= DV_NATIVE | (automatic ? MadeDolbyVisionBy(origin) : 0u);',
                                       '      scope |= DV_NATIVE | MadeDolbyVisionBy(origin);')],
       {'picture_defaults': 6}),
@@ -2290,7 +2292,7 @@ MUTANTS = [
       {'bitmaplive': 2}),
     m('bitmaplive-no-switch', 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp',
       [('m_bitmapPosition = settings.IsBitmapPositionEnabled();', 'm_bitmapPosition = true;')],
-      {'bitmaplive': 6}),
+      {'bitmaplive': 7}),
     m('bitmaplive-forget-when', 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp',
       [('m_bitmapWhen = m_bitmapPosition ? settings.GetBitmapWhen() : 0;', 'm_bitmapWhen = 0;')],
       {'bitmaplive': 12}),
@@ -7248,7 +7250,7 @@ MUTANTS = [
       [('          d.display = !p.display.any;', '          d.display = false;')], {'profilevideo': 1}),
     m('profiles-reason-show-name', HPR,
       [('  return text;\n}\n\n//! The value that the profile', '  return text + d.name;\n}\n\n//! The value that the profile')],
-      {'profilevideo': 13}),
+      {'profilevideo': 17}), # (3.0: the four that say why a video is as it is, too)
     m('profiles-reason-open-bound', HPR,
       [('      bounds = ">" + std::to_string(d.peak.above);',
         '      bounds = ">=" + std::to_string(d.peak.above);')], {'profilevideo': 3}),
@@ -7285,7 +7287,7 @@ MUTANTS = [
       [('if (scan != "*" && scan != "p" && scan != "i")', 'if (scan.empty())')], {'profilevideo': 2}),
     m('profiles-log-no-first-match', HPR,
       [('line += " (first match, " + VideoText(d.matched, "any") + ")";',
-        'line += " (matched)";')], {'profilevideo': 1}),
+        'line += " (matched)";')], {'profilevideo': 2}), # (3.0: the line with the light of the master, too)
     m('profiles-rate-not-configured', VPV,
       [('                             : static_cast<float>(config_framerate);',
         '                             : static_cast<float>(m_fFrameRate);')], {'profiles_src': 1}),
@@ -7406,7 +7408,7 @@ MUTANTS = [
         '  return DVBRIDGE::VideoNumber();\n')], {'profiles_src': 1}),
     m('profiles-not-decided', VPV,
       [('      KODI::SETTINGS::PROFILES::DecideFor(video, facts);\n', '')],
-      {'profiles_src': 1}),
+      {'profiles_src': 2}), # (3.0: nor is it told whether the video is shown in 3D)
     m('profiles-decided-once', VPV,
       [('    if (!m_profilesDecided || video != m_profilesVideo)\n', '    if (!m_profilesDecided)\n')],
       {'profiles_src': 1}),
@@ -11179,13 +11181,13 @@ MUTANTS += [
       [('if (expectedChoice && *expectedChoice != g_chosenGeneration)',
         'if (expectedChoice && *expectedChoice == 0)')], {'filmfiles': 1}),
     m('filmfiles-menu-not-advanced', 'xbmc/settings/HadesProfilesKodi.cpp',
-      [('      generation = ++g_chosenGeneration;', '      ++g_chosenGeneration;')], {'filmfiles': 22}),
+      [('      generation = ++g_chosenGeneration;', '      ++g_chosenGeneration;')], {'filmfiles': 23}), # (3.0: nor what the conditions choose again)
     m('chosen-stale-menu-left-open', 'xbmc/video/dialogs/GUIDialogVideoSettings.cpp',
       [('    Close();\n    return;\n  }\n  if (scope == KODI::SETTINGS::PROFILES::Scope::FOLDER)', '    return;\n  }\n  if (scope == KODI::SETTINGS::PROFILES::Scope::FOLDER)')],
       {'chosen_src': 1}),
     m('filmfiles-first-account', 'xbmc/cores/VideoPlayer/FilmChoiceFile.h',
       [('if (m_directory == directory && m_loaded)',
-        'if (m_loaded)')], {'filmfiles': 69}),
+        'if (m_loaded)')], {'filmfiles': 70}),
     m('filmfiles-late-choice', 'xbmc/cores/VideoPlayer/FilmChoiceFile.h',
       [('return m_directory && m_directory == CSpecialProtocol::ProfileDirectory();',
         'return m_directory != nullptr;')], {'filmfiles': 18}),
@@ -11442,7 +11444,7 @@ MUTANTS += [
       {'filmfiles': 5}),
     m('filmfiles-compare-told-under-lock', PROFILES_KODI,
       [('  Withdraw compared;\n  std::unique_lock lock(g_lock);\n  if (auto shown = g_compare.Switch())',
-        '  std::unique_lock lock(g_lock);\n  Withdraw compared;\n  if (auto shown = g_compare.Switch())')], {'filmfiles': 1}),
+        '  std::unique_lock lock(g_lock);\n  Withdraw compared;\n  if (auto shown = g_compare.Switch())')], {'filmfiles': 2}),
     # ---- Kodi's NFS client: its reads ahead, its connections and the links of a folder (nfs/)
     m('nfs-nothing-ahead-before', NFSF, [('CHUNKS_PER_READ_AHEAD = 4;', 'CHUNKS_PER_READ_AHEAD = 1u << 30;')], {'nfs': 1}),
     m('nfs-ahead-at-once', NFSF, [('CHUNKS_PER_READ_AHEAD = 4;', 'CHUNKS_PER_READ_AHEAD = 1;')], {'nfs': 2}),

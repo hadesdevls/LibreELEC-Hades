@@ -89,6 +89,7 @@ def fixture(tree):
     manager = (vr / 'RenderManager.cpp').read_text()
     gl = (vr / 'LinuxRendererGLES.cpp').read_text()
     base = (vr / 'BaseRenderer.h').read_text()
+    detector = (vr / 'SubtitleBarsGLES.h').read_text()
     header = (vr / 'OverlayRenderer.h').read_text()
     code = (vr / 'OverlayRenderer.cpp').read_text()
     menu(tree, root, code, manager, getters)
@@ -122,6 +123,7 @@ struct CSubtitlesSettings
   CSettings values;
   CSubtitlesSettings subtitles{&values};
   CApplicationPlayer player;
+  CGraphicContext screen;
   bool connected{true};
   static CServiceBroker* GetSettingsComponent()
   {
@@ -129,6 +131,8 @@ struct CSubtitlesSettings
     return &host;
   }
   static CServiceBroker& GetAppComponents() { return *GetSettingsComponent(); }
+  static CServiceBroker* GetWinSystem() { return GetSettingsComponent(); }
+  CGraphicContext& GetGfxContext() { return screen; }
   CSubtitlesSettings* GetSubtitlesSettings() { return &subtitles; }
   CSettings* GetSettings() { return &values; }
   template<class Client> Client* GetComponent() { return connected ? &player : nullptr; }
@@ -158,6 +162,10 @@ struct CRenderer
     yield function(code, 'void CRenderer::LoadBitmapOptions(')
     yield function(code, 'void CRenderer::SetStereoMode(')
 
+    yield 'namespace KODI::SUBTITLES::BARS\n{\nstruct CBarsMeasureGLES\n{\n'
+    for name in ('PERIOD{', 'PERIOD_SHAPE{'):
+        yield part(detector, '  static constexpr std::chrono::milliseconds ' + name, '\n') + '\n'
+    yield '};\n}\n'
     yield '''struct CLinuxRendererGLES
 {
   std::chrono::steady_clock::time_point m_barsSettingRead{};
@@ -165,7 +173,9 @@ struct CRenderer
   struct
   {
     int count{0};
+    std::chrono::milliseconds period{0};
     void Release() { ++count; }
+    void SetPeriod(std::chrono::milliseconds wanted) { period = wanted; }
   } m_barsMeasure;
   void SubtitleBarsTick(int);
 '''
@@ -183,7 +193,8 @@ struct CRenderManager
   Active m_activeArea;
   struct SPresent
   {
-    int l5Height{0}, l5Bottom{0}, l5Top{0}, zoom{0};
+    int l5Height{0}, l5Bottom{0}, l5Top{0};
+    ACTIVEAREA::Decision zoom;
   };
   SPresent m_Queue[1];
   int m_presentsource{0};

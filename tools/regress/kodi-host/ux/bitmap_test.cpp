@@ -5,6 +5,7 @@
 // and for HDR overlays. The input is a set of synthetic decoded images.
 
 #include "cores/VideoPlayer/VideoRenderers/OverlayShape.h"
+#include "cores/VideoPlayer/VideoRenderers/StereoPictureDepth.h"
 #include "cores/VideoPlayer/VideoRenderers/SubtitleBars.h"
 #include "rendering/RenderSystemTypes.h"
 #include "utils/Geometry.h"
