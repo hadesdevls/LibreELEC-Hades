@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:27:50 +0000
+Subject: [PATCH] [Hades][Storage] Ask the drive without the lock that the GUI
+ takes
+
+The thread that watches the optical drive asked it for its state every two
+seconds while it held m_muReadingMedia. A drive that is loading a disc
+does not answer for seconds, and System.DVDLabel and System.HasMediaAudioCD
+take that lock at every frame, so the menus stopped for as long as the
+drive took.
+
+The state is now asked for first, under m_muDetect alone, which no reader
+takes, and m_muReadingMedia is held only to publish the answer. Windows
+asks its drives from a job since "Keep the optical drive off the GUI and
+application threads."
+---
+ xbmc/storage/DetectDVDType.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/storage/DetectDVDType.cpp b/xbmc/storage/DetectDVDType.cpp
+index 2155f15cd1d00c97bc5ba72bd02a3832d2427a53..fbfd22f7e531a508569e1e4a5295bab20351e3e9 100644
+--- a/xbmc/storage/DetectDVDType.cpp
++++ b/xbmc/storage/DetectDVDType.cpp
+@@ -141,12 +141,16 @@ void CDetectDVDMedia::UpdateDvdrom()
+   // detected here would otherwise finish after it and republish the old disc
+   std::unique_lock detectLock(m_muDetect);
+ 
++  // Asked before m_muReadingMedia is taken: a drive that is loading a disc does not answer for
++  // seconds, and the GUI takes that lock at every frame, for the name and the type of the disc
++  const DriveState polledState{PollDriveState()};
++
+   // Signal for WaitMediaReady()
+   // that we are busy detecting the
+   // newly inserted media.
+   {
+     std::unique_lock waitLock(m_muReadingMedia);
+-    switch (PollDriveState())
++    switch (polledState)
+     {
+       case DriveState::NONE:
+         //! @todo reduce / stop polling for drive updates
