@@ -1,0 +1,35 @@
+From fa897b76667d4785652528fd19fbd5ab74c89b8f Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:23:12 +0000
+Subject: [PATCH] meta_parse: the global state of libxml2 is not freed after a
+ disc
+
+meta_parse() ended with xmlCleanupParser(), which frees the global state of
+libxml2 for the whole process. libxml2 says that it is to be called right
+before the process exits, if at all: while another thread parses a document,
+memory corruption is likely. Since 2.9.11 it cleans up by itself at the end.
+
+Kodi opens two discs at once when the library is scanned while a disc
+plays, or when two folders are scanned, and each of them parses its
+BDMV/META so.
+
+The state is now left as it is, as the documents of a disc are freed one by
+one (xmlFreeDoc()); it is the same for every disc, so it does not grow.
+Kodi does it from the other side, one disc opened at a time ("[Bluray] Open
+one disc at a time.", 55dcb69), which leaves out the other users of libxml2.
+---
+ src/libbluray/bdnav/meta_parse.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/src/libbluray/bdnav/meta_parse.c b/src/libbluray/bdnav/meta_parse.c
+index 95c18c2..6f9c287 100644
+--- a/src/libbluray/bdnav/meta_parse.c
++++ b/src/libbluray/bdnav/meta_parse.c
+@@ -273,7 +273,6 @@ META_ROOT *meta_parse(BD_DISC *disc)
+         }
+     }
+ 
+-    xmlCleanupParser();
+     return root;
+ #else
+     (void)disc;
