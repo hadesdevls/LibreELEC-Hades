@@ -88,7 +88,9 @@ L = {
                         ('videoscreen.hadesdvconverter', 3), ('videoscreen.hadesdvdce', 3), ('videoscreen.hadesdvnotrims', 3),
                         # (2.0: the trim pass by output, for an HDR display and for SDR)
                         ('videoscreen.hadesdvtrimpasshdr', 3), ('videoscreen.hadesdvtrimpass', 3), ('videoscreen.hadesdvcm40', 3),
-                        ('videoscreen.hadesdvcm40manual', 3), ('videoscreen.hadesdvcm40peak', 3)]),
+                        ('videoscreen.hadesdvcm40manual', 3), ('videoscreen.hadesdvcm40peak', 3),
+                        # (3.0: a peak copied from one of these settings to another)
+                        ('videoscreen.hadespeakcopy', 3)]),
         # (1.2.3: "Play HDR10+ videos as Dolby Vision" of three values; its boolean of before stays, hidden)
         ('2', '62500', [('videoscreen.hadesdvfromhdr10plusmode', 2), ('videoscreen.hadesdvfromhdr10', 2),
                          ('videoscreen.hadeshlgasdv', 2), ('videoscreen.hadesdualhdr', 3)]),

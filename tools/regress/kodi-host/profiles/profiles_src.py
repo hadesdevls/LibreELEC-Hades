@@ -224,9 +224,11 @@ need(re.search(r'if \(Parse\(std::static_pointer_cast<const CSettingString>\(set
 st = read('xbmc/settings/Settings.cpp')
 need(re.search(r'RegisterCallback\(\s*&KODI::SETTINGS::PROFILES::CProfilesSettings::GetInstance\(\),\s*'
                r'\{KODI::SETTINGS::PROFILES::SETTING_ON, KODI::SETTINGS::PROFILES::SETTING_EDIT,\s*'
-               r'KODI::SETTINGS::PROFILES::SETTING_TEXT\}\);', st) is not None and
+               r'KODI::SETTINGS::PROFILES::SETTING_TEXT, KODI::SETTINGS::PROFILES::SETTING_PEAK_COPY\}\);',
+               st) is not None and
      'UnregisterCallback(\n      &KODI::SETTINGS::PROFILES::CProfilesSettings::GetInstance());' in st,
-     'the callback of the profiles is registered for the switch, the editor and the text, and unregistered')
+     'the callback of the profiles is registered for the switch, the editor, the text and the copy of a peak, and '
+     'unregistered')
 ds = read('xbmc/settings/DisplaySettings.cpp')
 
 
@@ -239,6 +241,20 @@ need('videoscreen.hadesprofiles' in reset_list('HADES_RESET') and
      'videoscreen.hadesprofilestext' in reset_list('HADES_RESET_KEPT') and
      'videoscreen.hadesprofilesedit' in reset_list('HADES_RESET_KEPT'),
      'the reset of Hades turns the profiles off and keeps them')
+
+# (one peak brightness copied from a setting to another, HadesProfilesKodi.cpp CopyPeak(): beside them, not in the
+# editor of the profiles)
+copy = [s for g in groups for s in g.findall('setting') if s.get('id') == 'videoscreen.hadespeakcopy']
+before = [s.get('id') for s in groups[0].findall('setting')][-2:] if groups else []
+act = body(pk, 'void CProfilesSettings::OnSettingAction(')
+need(len(copy) == 1 and before == ['videoscreen.hadesdvcm40peak', 'videoscreen.hadespeakcopy'] and
+     (copy[0].get('type'), copy[0].get('label'), copy[0].get('help')) == ('action', '60805', '66632') and
+     copy[0].findtext('level') == '3' and copy[0].find('control').get('type') == 'button' and
+     copy[0].find('dependencies') is None and
+     '"videoscreen.hadespeakcopy";' in read('xbmc/settings/HadesProfilesKodi.h') and
+     'videoscreen.hadespeakcopy' in reset_list('HADES_RESET_KEPT') and
+     'setting->GetId() == SETTING_PEAK_COPY)\n    CopyPeak();' in act,
+     'the copy of a peak brightness is a button under the peaks, expert, that the reset accounts for')
 
 # ---- the question of the button, the overview page
 vs = body(read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp'), 'void CGUIDialogVideoSettings::RestorePictureDefaults(')

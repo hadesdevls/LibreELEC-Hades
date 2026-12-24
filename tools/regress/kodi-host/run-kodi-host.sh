@@ -2093,7 +2093,7 @@ check_built() {
   elif [ "$t" = chosen_src ]; then
     v=$(rg_exact_checks "$L" 20 0 "CHOSEN-SRC PASSED")
   elif [ "$t" = profileeditor ]; then
-    v=$(rg_exact_checks "$L" 91 0 "ALL PASSED: 91 of 91")
+    v=$(rg_exact_checks "$L" 90 0 "ALL PASSED: 90 of 90")
   elif [ "$t" = filmfiles ]; then
     v=$(rg_exact_checks "$L" 139 0 "FILM CHOICES PASSED (0 failed)")
   elif [ "$t" = libraryselection ]; then
@@ -2286,7 +2286,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 20 "$want" "CHOSEN-SRC FAILED ($want)" \
               "$H/profiles/chosen.tsv" "$name")
       elif [ "$t" = profileeditor ]; then
-        v=$(rg_exact_checks "$D/run.log" 91 "$want" "NOT ALL PASSED: $want of 91 failed" \
+        v=$(rg_exact_checks "$D/run.log" 90 "$want" "NOT ALL PASSED: $want of 90 failed" \
               "$H/profiles/editor.tsv" "$name")
       elif [ "$t" = filmfiles ]; then
         v=$(rg_exact_checks "$D/run.log" 139 "$want" "FILM CHOICES FAILED ($want failed)" \

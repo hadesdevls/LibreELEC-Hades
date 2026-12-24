@@ -6362,6 +6362,8 @@ MUTANTS = [
         '                        "before are kept", why);\n  return true;\n')], {'profiles_src': 1}),
     m('profiles-reset-keeps-switch', 'xbmc/settings/DisplaySettings.cpp',
       [('    "videoscreen.hadesprofiles",\n', '')], {'profiles_src': 1}),
+    m('peak-copy-dead-button', 'xbmc/settings/HadesProfilesKodi.cpp',
+      [('  else if (setting && setting->GetId() == SETTING_PEAK_COPY)\n    CopyPeak();\n', '')], {'profiles_src': 1}),
     m('profiles-on-by-default', 'system/settings/settings.xml',
       [('          <default>false</default>\n          <control type="toggle" />\n        </setting>\n'
         '        <setting id="videoscreen.hadesprofilesedit"',
@@ -7505,7 +7507,7 @@ MUTANTS = [
         '!saved')], {'profileeditor': 1}),
     m('profile-peak-reversed', PROFILES_KODI,
       [('settings.SetInt(target->id, source->nits)',
-        'settings.SetInt(source->id, target->nits)')], {'profileeditor': 8}),
+        'settings.SetInt(source->id, target->nits)')], {'profileeditor': 7}),
     m('profile-peak-stale', PROFILES_KODI,
       [('const bool saved = unchanged() && settings.SetInt',
         'const bool saved = settings.SetInt')], {'profileeditor': 2}),

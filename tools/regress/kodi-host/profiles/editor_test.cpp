@@ -362,6 +362,14 @@ void Run(const std::deque<Answer>& script)
     throw std::runtime_error("The editor did not visit the expected dialogs");
 }
 
+void RunCopy(const std::deque<Answer>& script)
+{
+  steps = script;
+  CopyPeak();
+  if (!steps.empty() || wrong)
+    throw std::runtime_error("The copy did not visit the expected dialogs");
+}
+
 void TestEditor()
 {
   const std::string first = Rule("First");
@@ -586,19 +594,13 @@ void TestPeaks()
       result[i] = store->GetInt(store->levels[i].id);
     return result;
   };
-  const auto offered = []
-  {
-    return !menus.empty() && menus.front().size() == 5 && menus.front().back() == "60805";
-  };
   Begin();
   store->ShowBrightness();
-  Run({});
-  Need(!offered(), "omit the copy when every saved peak is equal");
+  RunCopy({});
+  Need(menus.empty() && notices == std::vector<std::string>{"66633"}, "say so when every saved peak is equal");
   BeginPeaks();
   Run({});
-  Need(offered(), "offer an explicit copy after the file actions");
-  if (!offered())
-    return;
+  Need(menus.size() == 1 && menus.front().size() == 4, "the editor of the profiles does not hold the copy");
 
   // Exercise every value on each directed edge. The stored number must never be a PQ code.
   const std::string first = Rule("First");
@@ -618,11 +620,11 @@ void TestPeaks()
           store->numbers[(i + k) % 3]->value = 40 + ((n + k) % 397) * 10;
         auto expected = values();
         expected[j] = nits;
-        Run({{"60570", 4}, {"60806", i}, {"60807", j - (j > i)}, {"confirm", 1}});
+        RunCopy({{"60806", i}, {"60807", j - (j > i)}, {"confirm", 1}});
         const unsigned int pq = Cm40Peak(0, true, nits);
         if (values() == expected && !store->writes && store->text == first && store->copies == 1 &&
-            questions.size() == 1 && notices.empty() && menus.at(1).size() == 3 &&
-            menus.at(2).size() == 2 && pq > lastPq && pq <= 4095)
+            questions.size() == 1 && notices.empty() && menus.at(0).size() == 3 &&
+            menus.at(1).size() == 2 && pq > lastPq && pq <= 4095)
           ++count;
         lastPq = pq;
       }
@@ -632,32 +634,32 @@ void TestPeaks()
 
   BeginPeaks();
   const auto original = values();
-  Run({{"60570", 4}, {"60806", 0}, {"60807", 1}, {"confirm", -1}});
+  RunCopy({{"60806", 0}, {"60807", 1}, {"confirm", -1}});
   Need(questions == std::vector<std::string>{"60808 59823 / 64553 4000 cd/m² 40 cd/m²"} &&
            values() == original && !store->copies,
        "confirm the affected HDR10 output and both levels, Back makes no change");
   BeginPeaks();
-  Run({{"60570", 4}, {"60806", 1}, {"60807", 0}, {"confirm", 0}});
+  RunCopy({{"60806", 1}, {"60807", 0}, {"confirm", 0}});
   Need(values() == original && !store->copies, "Cancel makes no change");
   BeginPeaks();
-  Run({{"60570", 4}, {"60806", -1}});
+  RunCopy({{"60806", -1}});
   Need(!store->copies && questions.empty(), "Back from the source list");
   BeginPeaks();
-  Run({{"60570", 4}, {"60806", 2}, {"60807", -1}});
+  RunCopy({{"60806", 2}, {"60807", -1}});
   Need(!store->copies && questions.empty(), "Back from the destination list");
   BeginPeaks();
   store->numbers[1]->value = 40;
-  Run({{"60570", 4}, {"60806", 0}, {"60807", 0}, {"confirm", 1}});
-  Need(menus.at(2).size() == 1 && store->copies == 1 && store->numbers[2]->value == 40,
+  RunCopy({{"60806", 0}, {"60807", 0}, {"confirm", 1}});
+  Need(menus.at(1).size() == 1 && store->copies == 1 && store->numbers[2]->value == 40,
        "omit equal destinations without shifting the selected setting");
 
   const auto exclude = [&](const std::string& reason, auto change)
   {
     BeginPeaks();
     change(store->numbers[1]);
-    Run({{"60570", 4}, {"60806", -1}});
-    Need(menus.at(1).size() == 2 && menus[1][0].ends_with("(40 cd/m²)") &&
-             menus[1][1].ends_with("(4000 cd/m²)"), "exclude " + reason);
+    RunCopy({{"60806", -1}});
+    Need(menus.at(0).size() == 2 && menus[0][0].ends_with("(40 cd/m²)") &&
+             menus[0][1].ends_with("(4000 cd/m²)"), "exclude " + reason);
   };
   exclude("an absent setting", [](auto& p) { p.reset(); });
   exclude("a hidden setting", [](auto& p) { p->visible = false; });
@@ -677,17 +679,17 @@ void TestPeaks()
     store->numbers[i]->step = 10;
     store->numbers[i]->value = 500;
   }
-  Run({{"60570", 4}, {"60806", -1}});
-  Need(menus.at(1).size() == 3, "never offer metadata, SDR white or GUI white even on the same scale");
+  RunCopy({{"60806", -1}});
+  Need(menus.at(0).size() == 3, "never offer metadata, SDR white or GUI white even on the same scale");
 
   BeginPeaks();
-  Run({{"60570", 4}, {"60806", 0}, {"60807", 0, [] { store->numbers[0]->value = 60; }}});
+  RunCopy({{"60806", 0}, {"60807", 0, [] { store->numbers[0]->value = 60; }}});
   Need(!store->copies && questions.empty() && store->numbers[0]->value == 60,
        "discard a stale source before confirmation");
   for (int at : {0, 1})
   {
     BeginPeaks();
-    Run({{"60570", 4}, {"60806", 0}, {"60807", 0},
+    RunCopy({{"60806", 0}, {"60807", 0},
          {"confirm", 1, [&] { store->numbers[at]->value = 620; }}});
     Need(!store->copies && notices == std::vector<std::string>{"60653"} &&
              store->numbers[at]->value == 620, at == 0 ? "source changed" : "destination changed");
@@ -695,7 +697,7 @@ void TestPeaks()
   for (bool same : {false, true})
   {
     BeginPeaks();
-    Run({{"60570", 4}, {"60806", 0}, {"60807", 0}, {"confirm", 1, [&] { Change(same); }}});
+    RunCopy({{"60806", 0}, {"60807", 0}, {"confirm", 1, [&] { Change(same); }}});
     Need(!late && !store->copies && values() == original && store->text == Rule("Second", 2),
          same ? "do not copy after the same path is reopened" : "do not copy into another account");
   }
@@ -704,17 +706,11 @@ void TestPeaks()
     BeginPeaks();
     store->veto = !silent;
     store->ignore = silent;
-    Run({{"60570", 4}, {"60806", 0}, {"60807", 0}, {"confirm", 1}});
+    RunCopy({{"60806", 0}, {"60807", 0}, {"confirm", 1}});
     Need(store->copies == 1 && notices == std::vector<std::string>{"60653"} && values() == original,
          silent ? "detect an unchanged readback" : "report a rejected setting");
   }
   BeginPeaks();
-  const std::string backup = firstDir + FILES::BACKUP_NAME;
-  std::ofstream(backup) << Rule("Undo") << '\n';
-  Run({{"60570", 5}, {"60806", 0}, {"60807", 0}, {"confirm", 1}});
-  Need(menus.front().at(4) == "60783" && FILES::ReadLocal(backup).bytes == Rule("Undo") + "\n" &&
-           store->numbers[1]->value == 40 && store->text == first, "keep Undo after a peak copy");
-  fs::remove(backup);
   Run({{"60570", 2}, {"folder", 1}});
   const std::string path = folder + "/" + FILES::DefaultName(2026, 1, 2);
   Need(FILES::ReadLocal(path).bytes == first + "\n", "display settings stay out of exported profiles");

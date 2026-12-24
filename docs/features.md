@@ -233,8 +233,6 @@ The rate is the one Kodi first gives the video renderer. When Kodi detects inter
 
 **Comparing two.** *Compare two picture profiles*, below it, asks for a first and a second one (*None* is also in the list) and goes back to the video. OK switches between them, and a corner of the screen shows both names with the current one highlighted. Press Back to finish: leave the video as it was, keep one of the two for this film, or go on comparing. Nothing is saved until you keep one. If you pause, stop, open another film or leave the full screen, or if the display goes to sleep or is unplugged, the video has the profile it had before. When two profiles give the same picture with this video, because what they change is not used in the way it goes out, Hades says so instead of comparing them.
 
-**The same peak everywhere.** Hades keeps the peak brightness of your display in three settings: for Low-Latency, for tone mapping v4.0, and for HDR10 and Dolby Vision mapped to the display. When they differ, the editor also has *Copy peak brightness*, which copies one of them to another after asking. It changes nothing else.
-
 **Moving profiles.** Lists without the new conditions still use the previous file format. A list using any new condition requires Hades 3.0 or later. Older versions decline that whole file.
 
 **Where.** *Settings > System > Dolby Vision > Picture profiles*, Expert, off. Not tried on hardware yet.
