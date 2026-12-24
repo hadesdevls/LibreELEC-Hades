@@ -17,6 +17,16 @@ CHECKS = 0
 JVC_UNIT = b'\x89\x01'
 
 
+# (3.0) what somebody who answers in the place of a projector could say: orders of the texts of Kodi, the codes of a
+# terminal, a right to left mark, UTF-8 that is none
+NASTY = b'[COLOR red]X[/COLOR]$INFO[System.Time]{0}\x1b[2J\x07\xc3\x28\xe2\x80\xae\x7f\\'
+
+
+def shown_safely(text, most):
+    """only printable ASCII, nothing that a text of Kodi takes for an order, and no longer than that"""
+    return len(text) <= most and all(' ' <= c <= '~' and c not in '[]{}$' for c in text)
+
+
 def check(cond, what):
     global FAILS, CHECKS
     CHECKS += 1
@@ -166,7 +176,8 @@ class Jvc(Sim):
 
 
 class Adcp(Sim):
-    # opts: password (the projector's: '' NOKEY), power ('on'), refuse (picture modes refused), model
+    # opts: password (the projector's: '' NOKEY), power ('on'), refuse (picture modes refused), model, says {command:
+    # the bytes that it answers, whatever they are}
     POSITIONS = ['1.85_1', '2.35_1', 'custom1', 'custom2', 'custom3', 'custom4', 'custom5']
     MODES = ['cinema_film1', 'cinema_film2', 'reference', 'tv', 'photo', 'game', 'brt_cinema', 'brt_tv', 'user',
              'user1', 'user2', 'user3']
@@ -199,7 +210,7 @@ class Adcp(Sim):
             reply = 'ok' if mode in self.MODES and mode not in o.get('refuse', ()) else 'err_val'
         else:
             reply = 'err_cmd'
-        conn.sendall(reply.encode() + b'\r\n')
+        conn.sendall(o.get('says', {}).get(line, reply.encode()) + b'\r\n')
 
 
 class Sdcp(Sim):
@@ -349,7 +360,8 @@ class JvcOfManual(Jvc):
     answer to a reference, and nothing at all to what it does not have, does not take, or while it is not on.
     opts: model; power; late {command: seconds}, the answer to a reference that comes late (somebody has its menu
     open), as many times as late_times; cut {command}, half an answer; other {command}, the answer to something else;
-    silent {command}; refuse {command and value}; warm, seconds to warm up; gone {command}: the connection ends there"""
+    silent {command}; refuse {command and value}; warm, seconds to warm up; gone {command}: the connection ends there;
+    says {command: the bytes of its answer, whatever they are}"""
 
     def __init__(self, **opts):
         self.state = {k: v[0] for k, v in JVC_MODELS[opts['model']].items()}
@@ -386,7 +398,7 @@ class JvcOfManual(Jvc):
                 conn.sendall(ack + answer + power.encode() + b'\n')
                 continue
             if head == b'?' and body == 'MD':
-                conn.sendall(ack + answer + b'ILAFPJ -- ' + o['model'].encode() + b'\n')
+                conn.sendall(ack + answer + b'ILAFPJ -- ' + o.get('says', {}).get('MD', o['model'].encode()) + b'\n')
                 continue
             if power != '1':
                 continue
@@ -407,7 +419,7 @@ class JvcOfManual(Jvc):
                 continue
             if name not in table:
                 continue
-            whole = answer + self.state[name].encode() + b'\n'
+            whole = answer + o.get('says', {}).get(name, self.state[name].encode()) + b'\n'
             if name in o.get('cut', ()):
                 conn.sendall(ack + whole[:-2])
                 time.sleep(0.2)

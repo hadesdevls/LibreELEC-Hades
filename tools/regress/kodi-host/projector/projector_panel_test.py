@@ -58,7 +58,7 @@ class Said:
 
 
 def panel(kind, port, *ops):
-    p = subprocess.run([CLI, kind, str(port)] + list(ops), capture_output=True, text=True, timeout=180)
+    p = subprocess.run([CLI, kind, str(port)] + list(ops), capture_output=True, encoding='utf-8', errors='backslashreplace', timeout=180)
     if p.returncode != 0:
         check(False, 'projector_panel_cli exits 0 (exit %d): %s' % (p.returncode, p.stderr[-600:]))
     return Said(p.stdout)
@@ -211,6 +211,28 @@ def scenario_9():
     check(a.puts == ['locked', 'waits', 'waits', 'waits', 'waits', 'locked', 'locked'], 'locked until it is unlocked, for two minutes after the last step (%s)' % a.puts)
     check(ops(s) == ['IN1U', 'IN1T', 'IN1N', 'IN1F'], 'each step by its command (%s)' % ops(s))
     check(a.told[0]['lens'] == '1' and a.told[1]['lens'] == '0', 'and it is told')
+
+
+def scenario_16():
+    # whoever answers at that address chooses what it says: it is kept, shown and written all the same
+    s = JvcOfManual(model='B8A2', says={'MD': projector_sims.NASTY})
+    a = panel('jvc', s.port, 'look=1', 'for=12', 'told')
+    s.stop()
+    check(a.told[0]['model'] == '(COLOR red)X(/COLOR)INFO(System.', 'the model (%r)' % a.told[0]['model'])
+    check(len(a.diary) >= 2 and all(projector_sims.shown_safely(d, 900) for d in a.diary), 'what is written of it (%s)' % a.diary)
+    check(all(projector_sims.shown_safely(l, 460) for l in a.logs), 'and what it says, byte by byte')
+    # (another, with a model that is known: only that one is asked for all of these)
+    s = JvcOfManual(model='B8A2', says={'INM1': b'[B]{0}$\x01\xffJV', 'INM2': b'\x1b\xff$', 'PMHP': b'\x01\xff', 'PMCT': b'[]', 'PMGT': b'$',
+                                       'IFRH': b'FFFF', 'IFLT': b'8000', 'PMPM': b'0B'})
+    a = panel('jvc', s.port, 'look=1', 'for=12', 'told')
+    s.stop()
+    t = a.told[0]
+    check({'PMHP', 'PMCT', 'PMGT', 'IFRH', 'IFLT', 'INM1', 'INM2'} <= set(refs(s)), 'it was asked for them (%s)' % sorted(set(refs(s))))
+    check(t['items'].get('name1') == '(B)(0)JV' and t['items'].get('name2') == '' and t['items'].get('mode') == '0B',
+          'the name of a lens memory (%r, %r)' % (t['items'].get('name1'), t['items'].get('name2')))
+    check(not {'hdrprocess', 'content', 'gamma', 'width', 'hours'} & set(t['items']), 'a value that is no code, and a number under 0, are none (%s)' % t['items'])
+    check(len(a.diary) >= 2 and all(projector_sims.shown_safely(d, 900) for d in a.diary), 'what is written (%s)' % a.diary)
+    check(all(projector_sims.shown_safely(l, 460) for l in a.logs), 'and what it says, byte by byte')
 
 
 def scenario_10():

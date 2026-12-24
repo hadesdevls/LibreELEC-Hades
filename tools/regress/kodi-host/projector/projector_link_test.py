@@ -23,7 +23,7 @@ CLI = sys.argv[1]
 
 
 def cli(kind, port, password, *ops):
-    p = subprocess.run([CLI, kind, str(port), password or '-'] + list(ops), capture_output=True, text=True, timeout=120)
+    p = subprocess.run([CLI, kind, str(port), password or '-'] + list(ops), capture_output=True, encoding='utf-8', errors='backslashreplace', timeout=120)
     out = p.stdout
     results = [l[7:] for l in out.splitlines() if l.startswith('RESULT ')]
     values = dict(l[6:].split(' ', 1) for l in out.splitlines() if l.startswith('VALUE '))
@@ -311,6 +311,23 @@ for kind, sim, mode, changes in (
     check(all(l[0] == 'L' for l in said if 'connected to' in l or l.endswith(' closed')) and
           all('connected to' in l or l.endswith(' closed') for l in said if l[0] == 'L') and any(l[0] == 'Q' for l in said),
           '%s: the connection, and the rest is asked' % kind)
+
+# ---- (3.0) whoever answers at that address chooses what it says: it is shown and written all the same
+s = Adcp(says={'modelname ?': b'"' + projector_sims.NASTY + b'A' * 900 + b'"', 'pic_pos_sel "1.85_1"': b'err_' + projector_sims.NASTY * 12})
+r, v, logs, out = cli('adcp', s.port, '', 'open', 'model', 'lens=1')
+s.stop()
+check(v.get('model') == '(COLOR red)X(/COLOR)INFO(System.', 'Sony: of a model that is anything, the letters that can be shown, 32 at most (%r)' % v.get('model'))
+check(failure(r[2]) == 'the command was refused' and projector_sims.shown_safely(r[2], 460), 'Sony: and the reason of a failure (%r)' % r[2])
+check(len(logs) > 6 and all(projector_sims.shown_safely(l, 460) for l in logs), 'and each line of the log (%s)' % [l for l in logs if not projector_sims.shown_safely(l, 460)])
+check(any('bytes)' in l and '\\x5BCOLOR red\\x5D' in l and '\\xC3(' in l for l in logs), 'which says what it was, and how long')
+s = JvcOfManual(model='B8A2', says={'MD': projector_sims.NASTY})
+r, v, logs, out = cli('jvc', s.port, '', 'open', 'model', 'power')
+s.stop()
+check(v.get('model') == '(COLOR red)X(/COLOR)INFO(System.' and v.get('power') == 'on', 'JVC: the same (%r)' % v)
+s = JvcOfManual(model='B8A2', says={'MD': b' \x01$ '})
+r, v, logs, out = cli('jvc', s.port, '', 'open', 'model')
+s.stop()
+check(v.get('model', '') == '' and failure(r[1]) == 'done', 'JVC: one with no letter has no name (%r)' % v)
 
 print('%d checks' % projector_sims.CHECKS)
 print('PROJECTOR-LINK PASSED' if projector_sims.FAILS == 0 else 'PROJECTOR-LINK FAILED (%d)' % projector_sims.FAILS)
