@@ -1,0 +1,360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:50 +0000
+Subject: [PATCH] [Hades][DVBridge] Add the fine adjustment of a display
+
+Black, white, gamma, red, green and blue in the light and in the dark,
+and the temperature and the tint of the white, as eleven values that
+make one curve of 4096 points for each channel. The curve never goes
+down, black and the maximum stay within the signal, and with every value
+in its centre there is no curve.
+---
+ tools/dvbridge/CMakeLists.txt         |   1 +
+ tools/dvbridge/dvbridge_colorimetry.h |  91 ++++++++++++++++
+ tools/dvbridge/dvbridge_fine.c        | 151 ++++++++++++++++++++++++++
+ tools/dvbridge/dvbridge_fine.h        |  68 ++++++++++++
+ 4 files changed, 311 insertions(+)
+ create mode 100644 tools/dvbridge/dvbridge_colorimetry.h
+ create mode 100644 tools/dvbridge/dvbridge_fine.c
+ create mode 100644 tools/dvbridge/dvbridge_fine.h
+
+diff --git a/tools/dvbridge/CMakeLists.txt b/tools/dvbridge/CMakeLists.txt
+index dedd302368f13726485872b18af001a73b8d2e36..f6255ad38db8cd3c6a9fcbcad5c0057f18d89ee1 100644
+--- a/tools/dvbridge/CMakeLists.txt
++++ b/tools/dvbridge/CMakeLists.txt
+@@ -22,6 +22,7 @@ add_library(dvbridge_core STATIC dvbridge_core.c dvbridge_placebo.c dvbridge_ren
+                                 dvbridge_upscale.c dvbridge_scene_map.c dvbridge_l5area.c
+                                 dvbridge_lut.c dvbridge_lut_atlas.c dvbridge_gl_part.c
+                                 dvbridge_gl_widen.c dvbridge_gl_deband.c
++                                dvbridge_fine.c
+                                 dvbridge_lut_glsl.c)
+ set_target_properties(dvbridge_core PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11)
+ target_include_directories(dvbridge_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+diff --git a/tools/dvbridge/dvbridge_colorimetry.h b/tools/dvbridge/dvbridge_colorimetry.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c1063705204efe32e22460e987d83181b87bc7f
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_colorimetry.h
+@@ -0,0 +1,91 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_COLORIMETRY_H
++#define DVBRIDGE_COLORIMETRY_H
++
++/*
++ * Hades: the arithmetic of colour that the fine adjustment of a display (dvbridge_fine.h) and the colour that the user
++ * gives a film (dvbridge_colour.h) share, in double precision: the PQ curve (SMPTE ST 2084), the matrix of a set of
++ * primaries (SMPTE RP 177), the LMS of BT.2100 and 3x3 matrices, by rows.
++ */
++
++#include <math.h>
++#include <string.h>
++
++/* cd/m2 to the signal of [0, 1], and back */
++static inline double dvbridge_pq_of(double nits)
++{
++    const double y = pow(fmax(nits, 0.0) / 10000.0, 2610.0 / 16384.0);
++    return pow((3424.0 / 4096.0 + 2413.0 / 128.0 * y) / (1.0 + 2392.0 / 128.0 * y), 2523.0 / 32.0);
++}
++
++static inline double dvbridge_pq_nits(double signal)
++{
++    const double e = pow(fmin(fmax(signal, 0.0), 1.0), 32.0 / 2523.0);
++    return 10000.0 * pow(fmax(e - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * e), 16384.0 / 2610.0);
++}
++
++static inline void dvbridge_mat_mul(const double a[9], const double b[9], double out[9])
++{
++    double m[9];
++    for (int r = 0; r < 3; ++r)
++        for (int c = 0; c < 3; ++c)
++            m[3 * r + c] = a[3 * r] * b[c] + a[3 * r + 1] * b[3 + c] + a[3 * r + 2] * b[6 + c];
++    memcpy(out, m, sizeof(m));
++}
++
++static inline void dvbridge_mat_apply(const double m[9], const double in[3], double out[3])
++{
++    const double v[3] = {in[0], in[1], in[2]};
++    for (int r = 0; r < 3; ++r)
++        out[r] = m[3 * r] * v[0] + m[3 * r + 1] * v[1] + m[3 * r + 2] * v[2];
++}
++
++/* false: it has none */
++static inline int dvbridge_mat_invert(const double m[9], double out[9])
++{
++    const double a = m[4] * m[8] - m[5] * m[7], b = m[5] * m[6] - m[3] * m[8], c = m[3] * m[7] - m[4] * m[6];
++    const double det = m[0] * a + m[1] * b + m[2] * c;
++    if (!(fabs(det) > 1e-9))
++        return 0;
++    const double v[9] = {a, m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
++                         b, m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
++                         c, m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]};
++    for (int i = 0; i < 9; ++i)
++        out[i] = v[i] / det;
++    return 1;
++}
++
++/* the RGB of a set of primaries (the x and y of red, green, blue and white) to XYZ, its white at Y = 1 */
++static inline int dvbridge_rgb_to_xyz(const double xy[8], double out[9])
++{
++    double m[9], inverse[9], white[3], scale[3];
++    for (int c = 0; c < 3; ++c) {
++        if (!(xy[2 * c + 1] > 1e-6))
++            return 0;
++        m[c] = xy[2 * c] / xy[2 * c + 1];
++        m[3 + c] = 1.0;
++        m[6 + c] = (1.0 - xy[2 * c] - xy[2 * c + 1]) / xy[2 * c + 1];
++    }
++    if (!(xy[7] > 1e-6) || !dvbridge_mat_invert(m, inverse))
++        return 0;
++    white[0] = xy[6] / xy[7];
++    white[1] = 1.0;
++    white[2] = (1.0 - xy[6] - xy[7]) / xy[7];
++    dvbridge_mat_apply(inverse, white, scale);
++    for (int r = 0; r < 3; ++r)
++        for (int c = 0; c < 3; ++c)
++            out[3 * r + c] = m[3 * r + c] * scale[c];
++    return 1;
++}
++
++static const double dvbridge_xy_bt709[8] = {0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290};
++static const double dvbridge_xy_p3[8] = {0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290};
++static const double dvbridge_xy_bt2020[8] = {0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290};
++
++#endif
+diff --git a/tools/dvbridge/dvbridge_fine.c b/tools/dvbridge/dvbridge_fine.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..60d73dd112beba025044a953bdcce1c3cbfe35b5
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_fine.c
+@@ -0,0 +1,151 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#include "dvbridge_fine.h"
++
++#include "dvbridge_colorimetry.h"
++
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++void dvbridge_fine_centre(struct dvbridge_fine *fine)
++{
++    memset(fine, 0, sizeof(*fine));
++    fine->temperature = DVBRIDGE_FINE_TEMPERATURE;
++}
++
++bool dvbridge_fine_neutral(const struct dvbridge_fine *fine)
++{
++    return !fine || (fine->black == 0.0f && fine->white == 0.0f && fine->gamma == 0.0f && fine->gain[0] == 0.0f &&
++                     fine->gain[1] == 0.0f && fine->gain[2] == 0.0f && fine->offset[0] == 0.0f &&
++                     fine->offset[1] == 0.0f && fine->offset[2] == 0.0f &&
++                     fine->temperature == DVBRIDGE_FINE_TEMPERATURE && fine->tint == 0.0f);
++}
++
++static float within(float v, float lo, float hi, float centre)
++{
++    return !isfinite(v) ? centre : v < lo ? lo : v > hi ? hi : v;
++}
++
++void dvbridge_fine_hold(struct dvbridge_fine *fine)
++{
++    fine->black = within(fine->black, -5.0f, 5.0f, 0.0f);
++    fine->white = within(fine->white, -50.0f, 0.0f, 0.0f);
++    fine->gamma = within(fine->gamma, -0.5f, 0.5f, 0.0f);
++    for (int c = 0; c < 3; ++c) {
++        fine->gain[c] = within(fine->gain[c], -20.0f, 20.0f, 0.0f);
++        fine->offset[c] = within(fine->offset[c], -5.0f, 5.0f, 0.0f);
++    }
++    fine->temperature = within(fine->temperature, 4000.0f, 10000.0f, DVBRIDGE_FINE_TEMPERATURE);
++    fine->tint = within(fine->tint, -20.0f, 20.0f, 0.0f);
++}
++
++/* the x and y of daylight of a temperature (CIE 15), whose constants are of the c2 of 1.4380: 6504 K is D65 */
++static void daylight(double kelvin, double xy[2])
++{
++    const double t = 1000.0 / (kelvin * 1.4388 / 1.4380);
++    xy[0] = kelvin <= 7000.0 ? ((-4.6070 * t + 2.9678) * t + 0.09911) * t + 0.244063
++                             : ((-2.0064 * t + 1.9018) * t + 0.24748) * t + 0.237040;
++    xy[1] = (-3.000 * xy[0] + 2.870) * xy[0] - 0.275;
++}
++
++/* the white of a temperature and a tint: daylight moved so that its centre is D65 to the last place, and then along
++ * the normal of its locus in the u, v of CIE 1960 (Duv) */
++static void white_of(double kelvin, double tint, double xy[2])
++{
++    double at[2], centre[2], before[2], after[2];
++    daylight(kelvin, at);
++    daylight((double)DVBRIDGE_FINE_TEMPERATURE, centre);
++    daylight(kelvin - 50.0, before);
++    daylight(kelvin + 50.0, after);
++    xy[0] = 0.3127 + (at[0] - centre[0]);
++    xy[1] = 0.3290 + (at[1] - centre[1]);
++    if (tint == 0.0)
++        return;
++    double uv[3][2];
++    const double *from[3] = {xy, before, after};
++    for (int i = 0; i < 3; ++i) {
++        const double d = -2.0 * from[i][0] + 12.0 * from[i][1] + 3.0;
++        uv[i][0] = 4.0 * from[i][0] / d;
++        uv[i][1] = 6.0 * from[i][1] / d;
++    }
++    /* (towards a higher temperature u and v fall: its normal to the side of green has v rising) */
++    const double du = uv[2][0] - uv[1][0], dv = uv[2][1] - uv[1][1], length = hypot(du, dv);
++    const double u = uv[0][0] + tint * 0.001 * dv / length, v = uv[0][1] - tint * 0.001 * du / length;
++    const double d = 2.0 * u - 8.0 * v + 4.0;
++    xy[0] = 3.0 * u / d;
++    xy[1] = 2.0 * v / d;
++}
++
++void dvbridge_fine_light(const struct dvbridge_fine *fine, const struct dvbridge_fine_signal *signal, double factor[3])
++{
++    double white[3] = {1.0, 1.0, 1.0};
++    double to_xyz[9], from_xyz[9];
++    if ((fine->temperature != DVBRIDGE_FINE_TEMPERATURE || fine->tint != 0.0f) &&
++        dvbridge_rgb_to_xyz(signal->primaries, to_xyz) && dvbridge_mat_invert(to_xyz, from_xyz)) {
++        double xy[2];
++        white_of((double)fine->temperature, (double)fine->tint, xy);
++        const double xyz[3] = {xy[0] / xy[1], 1.0, (1.0 - xy[0] - xy[1]) / xy[1]};
++        dvbridge_mat_apply(from_xyz, xyz, white);
++        const double most = fmax(fmax(white[0], white[1]), white[2]);
++        for (int c = 0; c < 3; ++c)
++            white[c] = fmax(white[c], 0.0) / most;
++    }
++    double most = 1.0;
++    for (int c = 0; c < 3; ++c) {
++        factor[c] = white[c] * (1.0 + (double)fine->gain[c] / 100.0);
++        most = fmax(most, factor[c]);
++    }
++    for (int c = 0; c < 3; ++c)
++        factor[c] = factor[c] / most * (1.0 + (double)fine->white / 100.0);
++}
++
++/* a value of the signal, with the factor of its channel worked out */
++static double channel_at(const struct dvbridge_fine *fine, const struct dvbridge_fine_signal *signal, int c,
++                         double factor, double v)
++{
++    const double top = signal->pq ? dvbridge_pq_of(signal->peak) : 1.0;
++    const double gamma = signal->pq ? 2.4 : signal->gamma;
++    v = fmin(fmax(v, 0.0), 1.0);
++    double full = top;
++    if (fine->gamma != 0.0f)
++        v = top * pow(v / top, (gamma + (double)fine->gamma) / gamma);
++    if (factor != 1.0) {
++        v = signal->pq ? dvbridge_pq_of(dvbridge_pq_nits(v) * factor) : v * pow(factor, 1.0 / gamma);
++        full = signal->pq ? dvbridge_pq_of(signal->peak * factor) : pow(factor, 1.0 / gamma);
++    }
++    /* (a share of what comes out of all of that: it always rises, as that does) */
++    const double share = fmin(v / full, 1.0);
++    const double low = ((double)fine->black + (double)fine->offset[c]) / 100.0;
++    v += low * (1.0 - share) * (1.0 - share);
++    return fmin(fmax(v, 0.0), 1.0);
++}
++
++double dvbridge_fine_at(const struct dvbridge_fine *fine, const struct dvbridge_fine_signal *signal, int c, double v)
++{
++    double factor[3];
++    dvbridge_fine_light(fine, signal, factor);
++    return channel_at(fine, signal, c, factor[c], v);
++}
++
++struct dvbridge_lut *dvbridge_fine_lut(const struct dvbridge_fine *fine, const struct dvbridge_fine_signal *signal)
++{
++    if (dvbridge_fine_neutral(fine))
++        return NULL;
++    struct dvbridge_lut *lut = dvbridge_lut_step_curve(DVBRIDGE_FINE_POINTS);
++    if (!lut)
++        return NULL;
++    double factor[3];
++    dvbridge_fine_light(fine, signal, factor);
++    for (int i = 0; i < DVBRIDGE_FINE_POINTS; ++i)
++        for (int c = 0; c < 3; ++c)
++            lut->curve[3 * i + c] =
++                (float)channel_at(fine, signal, c, factor[c], (double)i / (DVBRIDGE_FINE_POINTS - 1));
++    dvbridge_lut_step_sign(lut);
++    return lut;
++}
+diff --git a/tools/dvbridge/dvbridge_fine.h b/tools/dvbridge/dvbridge_fine.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c9f4ca2c47568140ac43fa5d636392e64201d65
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_fine.h
+@@ -0,0 +1,68 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_FINE_H
++#define DVBRIDGE_FINE_H
++
++/*
++ * Hades: the fine adjustment of a display, in steps finer than those of its own menu: its black, its white and its
++ * gamma, the gain and the offset of each colour, and the temperature and the tint of its white. It works on the signal
++ * that goes to the display, each channel by itself, before the display's 3D LUT (dvbridge_lut_chain).
++ *
++ * What each value does, u being the signal as a share of the display's peak (in PQ where the output is PQ):
++ *   gamma:       u to the power of (g + gamma) / g, g being the gamma of the display (2.4 where the output is PQ): the
++ *                black and the peak stay where they are;
++ *   white, gain, temperature and tint: a factor of the light of each channel. The factors never add up to more than the
++ *                display has: where one of them would pass 1, the three are divided by it, and white takes the light down;
++ *   black, offset: added to what comes out of that, all of it at black and none at the peak, by (1 - w) squared, w being
++ *                its share of what the peak comes out as. What comes out always rises with what goes in.
++ * With every value in its centre there is nothing to apply (dvbridge_fine_neutral()), and no shader is made for it.
++ */
++
++#include "dvbridge_lut.h"
++
++#include <stdbool.h>
++
++#define DVBRIDGE_FINE_TEMPERATURE 6500.0f
++
++struct dvbridge_fine {
++    float black;       /* % of the signal, -5 to 5 */
++    float white;       /* % of the light, -50 to 0 */
++    float gamma;       /* added to the gamma of the display, -0.5 to 0.5 */
++    float gain[3];     /* % of the light of red, green and blue, -20 to 20 */
++    float offset[3];   /* % of the signal of red, green and blue at black, -5 to 5 */
++    float temperature; /* of the white, in kelvin: 4000 to 10000; 6500 (the centre): D65 */
++    float tint;        /* thousandths of Duv: -20 (magenta) to 20 (green) */
++};
++
++/* the signal that it works on: PQ, up to the display's peak (cd/m2), or a gamma; and the primaries of the signal (the
++ * container: the x and y of red, green, blue and white) */
++struct dvbridge_fine_signal {
++    bool pq;
++    double peak;
++    double gamma;
++    double primaries[8];
++};
++
++/* every value in its centre */
++void dvbridge_fine_centre(struct dvbridge_fine *fine);
++bool dvbridge_fine_neutral(const struct dvbridge_fine *fine);
++/* every value held within its limits; one that is no number, in its centre */
++void dvbridge_fine_hold(struct dvbridge_fine *fine);
++
++/* What a value of channel c (0: red) of the signal comes out as, in double precision */
++double dvbridge_fine_at(const struct dvbridge_fine *fine, const struct dvbridge_fine_signal *signal, int c, double v);
++
++/* The factors of light of red, green and blue (white, gain, temperature and tint together) */
++void dvbridge_fine_light(const struct dvbridge_fine *fine, const struct dvbridge_fine_signal *signal, double factor[3]);
++
++/* The step of a chain that applies it: a curve of DVBRIDGE_FINE_POINTS points a channel. NULL: every value in its
++ * centre, or no memory */
++#define DVBRIDGE_FINE_POINTS 4096
++struct dvbridge_lut *dvbridge_fine_lut(const struct dvbridge_fine *fine, const struct dvbridge_fine_signal *signal);
++
++#endif
