@@ -206,7 +206,7 @@ need(0 < direct.find('AudioTime::TrackPosition(time - si->m_startOffset,') <
      direct.find('time = si->m_startOffset + position;') <
      direct.find('if (si == m_currentStream)\n      {\n        m_playerGUIData.m_time = position;') <
      direct.find('SetPlayTimes(0, position, 0, m_playerGUIData.m_totalTime)') <
-     direct.find('si->m_decoder.Seek(time);'),
+     direct.find('if (si->m_decoder.Seek(time))\n      si->m_decoder.PrepareCue(*si->m_fileItem, time);'),
      'CUE: only publish the current track and keep the decoder in file time')
 absolute = body(music, 'void PAPlayer::SeekPercentage(')
 need(0 < absolute.find('if (std::isnan(fPercent))') <
@@ -239,7 +239,7 @@ need(0 < seek_time.find('std::unique_lock lock(m_streamsLock);') <
 need(0 < pa_switch.find('if (const int64_t pending = si->PendingSeek(); pending >= 0)') <
      pa_switch.find('currentTime = si->m_startOffset + pending;') <
      pa_switch.find('if (!si->m_decoder.SetStream(iStream))') <
-     pa_switch.find('si->m_decoder.Seek(currentTime);') < pa_switch.find('si->m_seekFrame = -1;'),
+     pa_switch.find('if (si->m_decoder.Seek(currentTime))\n    si->m_decoder.PrepareCue(*si->m_fileItem, currentTime);') < pa_switch.find('si->m_seekFrame = -1;'),
      'music: carry the requested file position into a new stream before clearing it')
 need('if (bLargeStep)' in relative and all(
      f'{variable} = bPlus ? settings->m_music{kind}SeekForward{suffix} : '
