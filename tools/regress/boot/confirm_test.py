@@ -85,6 +85,8 @@ DEV = {
 NAMES = [31600, 34639, 34641, 34643, 34691]
 IDS = (list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600] + NAMES +
        [34633, 34634, 34662, 34664, 34672, 34677, 34678, 34679, 34680, 34681, 34700, 34701, 34702])
+# (of them, those that nothing else shows: neither the settings nor the screens that are drawn)
+SCREEN_ONLY = set(range(31660, 31675)) | set(range(31771, 31780)) | {31914}
 # (the texts of the settings that send a person to that screen)
 ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
@@ -742,12 +744,18 @@ def strings_and_init(say):
     for n in IDS:
         if len(en.get(n, [])) == 1 and en[n][0][0] != mod.TEXTS[n]:
             print(f'  #{n}: {en[n][0][0]!r}\n   screen: {mod.TEXTS[n]!r}')
-    # (Spanish always; every other language that has any text of the screen, all of them as Spanish)
-    langs = list(SPANISH) + sorted(
-        d[len('resource.language.'):] for d in os.listdir(LANGUAGES)
-        if d.startswith('resource.language.') and d[len('resource.language.'):] not in SPANISH + ('en_gb',)
-        and set(po(os.path.join(LANGUAGES, d, 'strings.po'))) & (set(IDS) - set(NAMES)))
+    # (Spanish always; every other language that has any text that is of the screen alone, all of them as Spanish. One whose
+    # letters the console's font does not have has none of those, and there the screen is all in English, whatever it has
+    # for the settings and for the screens that are drawn: one language at a time)
+    others = sorted(d[len('resource.language.'):] for d in os.listdir(LANGUAGES) if d.startswith('resource.language.')
+                    and d[len('resource.language.'):] not in SPANISH + ('en_gb',))
+    has = {d: set(po(os.path.join(LANGUAGES, f'resource.language.{d}', 'strings.po'))) & set(IDS) for d in others}
+    langs = list(SPANISH) + [d for d in others if has[d] & SCREEN_ONLY]
+    english = [d for d in others if has[d] and d not in langs]
     print(f'the languages with the texts of the screen: {" ".join(langs)}')
+    mixed = [(d, n) for d in english for n in IDS if mod.Texts(d, LANGUAGES)(n) != mod.Texts('en_gb', LANGUAGES)(n)]
+    say(len(english) > 40 and not mixed, f'the screen all in English in the {len(english)} languages that have only what is'
+        f' shown elsewhere too: {mixed[:5]}')
     for lang in langs:
         tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
         ok = all(len(tr.get(n, [])) == 1 for n in IDS)
