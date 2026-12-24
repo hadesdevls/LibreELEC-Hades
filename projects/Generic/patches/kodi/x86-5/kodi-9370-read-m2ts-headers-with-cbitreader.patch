@@ -1,0 +1,751 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 31 Oct 2026 22:51:23 +0000
+Subject: [PATCH] [Bluray] Read M2TS headers with CBitReader
+
+The Blu-ray bit reader threw on a short read, and GetStreamsFromFile
+caught it, so one truncated or corrupt header discarded every stream
+detail of the clip. It also returned 0 silently from an Exp-Golomb read
+at the end of the data and did not check skips.
+
+Read the elementary stream headers with CBitReader. Each header is
+parsed into a copy of the stream's details and written back only when
+it parsed completely, so a header that fails contributes nothing and
+the scan moves on to the next one. A DTS frame with a core still counts
+when only its extension substream fails; a frame without one does not,
+even when its sync word has no header after it at all. The H.265 SPS
+keeps its size when the reference picture sets cannot be followed, as
+before. Counts read from the stream that size a loop or a vector are
+capped at the specification's limits, which the exceptions used to stop
+by running out of data.
+
+The new tests run synthetic clips with an oversized reference picture
+set count, a truncated H.265 SPS, a truncated H.264 SPS followed by a
+valid one, a truncated dependent E-AC-3 frame, truncated and empty DTS
+substreams followed by valid ones, and a DTS core with a truncated
+extension.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+(cherry picked from commit 43c32d050e450a9e266b903cbd24e4418b77cfdc)
+
+Hades: the same change; the check of the long-term reference pictures that
+this tree already had stays, with the size and bit depth read before it
+kept.
+---
+ xbmc/filesystem/bluray/M2TSParser.cpp   | 125 +++++----
+ xbmc/filesystem/test/TestM2TSParser.cpp | 320 ++++++++++++++++++++++++
+ 2 files changed, 399 insertions(+), 46 deletions(-)
+
+diff --git a/xbmc/filesystem/bluray/M2TSParser.cpp b/xbmc/filesystem/bluray/M2TSParser.cpp
+index face02f67e114db443ed9701c188c74f2cbcf2cc..d4522881a68a738f534aa3c6b1fcaa061ba1acc9 100644
+--- a/xbmc/filesystem/bluray/M2TSParser.cpp
++++ b/xbmc/filesystem/bluray/M2TSParser.cpp
+@@ -12,6 +12,7 @@
+ #include "PlaylistStructure.h"
+ #include "filesystem/DiscDirectoryHelper.h"
+ #include "filesystem/File.h"
++#include "utils/BitReader.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+@@ -669,7 +670,7 @@ struct EAC3BitStreamInfo
+   bool lfeon;
+ };
+ 
+-bool GetEAC3ChannelCountAndSampleRate(BitReader& br,
++bool GetEAC3ChannelCountAndSampleRate(CBitReader& br,
+                                       EAC3BitStreamInfo& bsi,
+                                       TSAudioStreamInfo* streamInfo)
+ {
+@@ -744,7 +745,7 @@ bool GetEAC3ChannelCountAndSampleRate(BitReader& br,
+   return true;
+ }
+ 
+-void SkipEAC3MixingMetadata(BitReader& br, const EAC3BitStreamInfo& bsi)
++void SkipEAC3MixingMetadata(CBitReader& br, const EAC3BitStreamInfo& bsi)
+ {
+   if (bsi.acmod > 2)
+     br.SkipBits(2); // dmixmod
+@@ -834,7 +835,7 @@ void SkipEAC3MixingMetadata(BitReader& br, const EAC3BitStreamInfo& bsi)
+   }
+ }
+ 
+-void SkipEAC3InfoMetadata(BitReader& br, const EAC3BitStreamInfo& bsi)
++void SkipEAC3InfoMetadata(CBitReader& br, const EAC3BitStreamInfo& bsi)
+ {
+   br.SkipBits(3); // bsmod
+   br.SkipBits(1); // copyrightb
+@@ -860,7 +861,7 @@ void SkipEAC3InfoMetadata(BitReader& br, const EAC3BitStreamInfo& bsi)
+     br.SkipBits(1); // sourcefscod
+ }
+ 
+-void SkipEAC3HeaderBits(BitReader& br, const EAC3BitStreamInfo& bsi)
++void SkipEAC3HeaderBits(CBitReader& br, const EAC3BitStreamInfo& bsi)
+ {
+   // Mixing metadata exists
+   if (br.ReadBits(1)) // mixmdate
+@@ -877,7 +878,7 @@ void SkipEAC3HeaderBits(BitReader& br, const EAC3BitStreamInfo& bsi)
+     br.SkipBits(6); // frmsizecod
+ }
+ 
+-void GetAtmos(BitReader& br, TSAudioStreamInfo* streamInfo)
++void GetAtmos(CBitReader& br, TSAudioStreamInfo* streamInfo)
+ {
+   // Additional bitstream info exists (contains JOC/ATMOS)
+   if (br.ReadBits(1)) // addbsie
+@@ -899,16 +900,22 @@ void GetAtmos(BitReader& br, TSAudioStreamInfo* streamInfo)
+ 
+ bool ParseEAC3Bitstream(const std::span<std::byte>& buffer, TSAudioStreamInfo* streamInfo)
+ {
+-  BitReader br(buffer.subspan(2));
++  CBitReader br(buffer.subspan(2));
+ 
++  // Parsed into a copy, so that a header cut short contributes nothing
++  TSAudioStreamInfo parsed{*streamInfo};
+   EAC3BitStreamInfo bsi;
+-  if (!GetEAC3ChannelCountAndSampleRate(br, bsi, streamInfo))
++  if (!GetEAC3ChannelCountAndSampleRate(br, bsi, &parsed))
+     return false; // Not EAC3 bitstream
+ 
+   // Continue to parse for JOC (Atmos)
+   SkipEAC3HeaderBits(br, bsi);
+-  GetAtmos(br, streamInfo);
++  GetAtmos(br, &parsed);
+ 
++  if (br.Error())
++    return false;
++
++  *streamInfo = parsed;
+   streamInfo->completed = (++streamInfo->seen) >= HEADERS_PARSED_FOR_COMPLETE;
+ 
+   return true;
+@@ -970,7 +977,7 @@ std::optional<unsigned int> FindDTSSyncWord(const std::span<std::byte>& buffer,
+   return std::nullopt;
+ }
+ 
+-std::optional<unsigned int> ParseDTSExtensionSubstreamChannels(BitReader& br)
++std::optional<unsigned int> ParseDTSExtensionSubstreamChannels(CBitReader& br)
+ {
+   br.SkipBits(8); // UserDefinedBits
+   const unsigned int substreamIndex{br.ReadBits(2)}; // nExtSSIndex
+@@ -1042,6 +1049,8 @@ bool ParseDTSBitstream(const std::span<std::byte>& buffer, TSAudioStreamInfo* st
+   if (!dtsData)
+     return false;
+ 
++  TSAudioStreamInfo parsed{*streamInfo};
++
+   // A frame that starts with the substream sync word has no core
+   std::optional<unsigned int> substreamPos{dtsData->syncWord == DTSSyncWords::SUBSTREAM
+                                                ? std::optional{dtsData->syncPos}
+@@ -1063,13 +1072,13 @@ bool ParseDTSBitstream(const std::span<std::byte>& buffer, TSAudioStreamInfo* st
+     const auto& channelCounts{DTS_CHANNEL_COUNTS};
+ 
+     if (sfreq < sampleRates.size() && sampleRates[sfreq] != 0)
+-      streamInfo->sampleRate = sampleRates[sfreq];
++      parsed.sampleRate = sampleRates[sfreq];
+ 
+     if (amode < channelCounts.size())
+-      streamInfo->channels = channelCounts[amode];
++      parsed.channels = channelCounts[amode];
+ 
+     if (lff == 1 || lff == 2)
+-      streamInfo->channels++; // Add LFE channel
++      parsed.channels++; // Add LFE channel
+ 
+     // See if there is a DTS substream header in this block
+     const unsigned int searchStart{dtsData->syncPos + DTS_HEADER_SIZE};
+@@ -1081,29 +1090,38 @@ bool ParseDTSBitstream(const std::span<std::byte>& buffer, TSAudioStreamInfo* st
+   if (substreamPos.has_value())
+   {
+     // Substream header found
+-    streamInfo->hasSubstream = true;
++    parsed.hasSubstream = true;
+     if (auto xll{FindDTSSyncWord(buffer, dtsData->syncPos + 10, DTS_SYNCWORD_XLL)}; xll.has_value())
+-      streamInfo->isXLL = true;
++      parsed.isXLL = true;
+ 
+     if (auto xllx{FindDTSSyncWord(buffer, dtsData->syncPos + 10, DTS_SYNCWORD_XLL_X)};
+         xllx.has_value())
+-      streamInfo->isXLLX = true;
++      parsed.isXLLX = true;
+ 
+     if (auto xllximax{FindDTSSyncWord(buffer, dtsData->syncPos + 10, DTS_SYNCWORD_XLL_X_IMAX)};
+         xllximax.has_value())
+-      streamInfo->isXLLXIMAX = true;
++      parsed.isXLLXIMAX = true;
+ 
+-    // The extension describes the full mix, of which the core is only a downmix
++    // The extension describes the full mix, of which the core is only a downmix. A sync word with
++    // no header after it reads as a failure, like a header cut short
+     if (const unsigned int headerPos{substreamPos.value() + DTS_SYNCWORD_SIZE};
+-        headerPos < buffer.size())
++        headerPos <= buffer.size())
+     {
+-      BitReader br(buffer.subspan(headerPos));
+-      if (const auto channels{ParseDTSExtensionSubstreamChannels(br)};
+-          channels.has_value() && channels.value() > streamInfo->channels)
+-        streamInfo->channels = channels.value();
++      CBitReader br(buffer.subspan(headerPos));
++      const auto channels{ParseDTSExtensionSubstreamChannels(br)};
++      if (br.Error())
++      {
++        // Without a core, the frame holds nothing else to go on
++        if (dtsData->syncWord != DTSSyncWords::CORE_16BIT_BE)
++          return false;
++      }
++      else if (channels.has_value() && channels.value() > parsed.channels)
++        parsed.channels = channels.value();
+     }
+   }
+ 
++  *streamInfo = parsed;
++
+   // An XLL substream may still be DTS:X or DTS:X IMAX - neither marker is in every frame, so keep
+   // examining frames until one of them is found. An IMAX stream is identified by its own marker,
+   // so finding either marker is enough to name the codec.
+@@ -1241,7 +1259,7 @@ bool ParseLPCMBitstream(const std::span<std::byte>& buffer, TSAudioStreamInfo* s
+ 
+ void SkipProfileTierLevelBits(bool profilePresentFlag,
+                               unsigned int sps_max_sub_layers_minus1,
+-                              BitReader& br)
++                              CBitReader& br)
+ {
+   if (profilePresentFlag)
+     br.SkipBits(88); // The general profile/tier/level section is always 88 bits
+@@ -1272,7 +1290,7 @@ void SkipProfileTierLevelBits(bool profilePresentFlag,
+   }
+ }
+ 
+-void ParseScalingListData(BitReader& br)
++void ParseScalingListData(CBitReader& br)
+ {
+   for (unsigned int sizeId = 0; sizeId < 4; sizeId++)
+   {
+@@ -1298,7 +1316,7 @@ void ParseScalingListData(BitReader& br)
+ // explicitly - deriving it for a predicted set means reproducing the DeltaPoc derivation of the
+ // H.265 specification (7.4.8), which this parser has no other use for. Returns false when the count
+ // is needed but unknown, leaving the reader mid-set with nothing after it readable.
+-bool ParseShortTermRefPicSet(BitReader& br,
++bool ParseShortTermRefPicSet(CBitReader& br,
+                              unsigned int idx,
+                              unsigned int numSets,
+                              std::vector<std::optional<unsigned int>>& numDeltaPocs)
+@@ -1323,8 +1341,8 @@ bool ParseShortTermRefPicSet(BitReader& br,
+     return true;
+   }
+ 
+-  const unsigned int numNegative{br.ReadUE()};
+-  const unsigned int numPositive{br.ReadUE()};
++  const unsigned int numNegative{br.ReadUE(16)};
++  const unsigned int numPositive{br.ReadUE(16)};
+ 
+   for (unsigned int i = 0; i < numNegative; i++)
+   {
+@@ -1344,7 +1362,7 @@ bool ParseShortTermRefPicSet(BitReader& br,
+   return true;
+ }
+ 
+-float ParseVUI(BitReader& br)
++float ParseVUI(CBitReader& br)
+ {
+   float ar{0.0};
+ 
+@@ -1368,7 +1386,8 @@ bool ParseH265SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+ {
+   CLog::LogFC(LOGDEBUG, LOGBLURAY, "Parsing H265 SPS");
+ 
+-  BitReader br(buffer);
++  CBitReader br(buffer);
++  TSVideoStreamInfo parsed{*streamInfo};
+ 
+   br.SkipBits(4); // sps_video_parameter_set_id
+   const unsigned int sps_max_sub_layers_minus1{br.ReadBits(3)};
+@@ -1381,8 +1400,8 @@ bool ParseH265SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+   if (chroma_format_idc == 3)
+     br.SkipBits(1);
+ 
+-  streamInfo->width = br.ReadUE();
+-  streamInfo->height = br.ReadUE();
++  parsed.width = br.ReadUE();
++  parsed.height = br.ReadUE();
+ 
+   if (br.ReadBits(1) == 1)
+   { // conformance_window_flag
+@@ -1394,11 +1413,11 @@ bool ParseH265SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+     const unsigned int sub_width_c{(chroma_format_idc == 1 || chroma_format_idc == 2) ? 2u : 1u};
+     const unsigned int sub_height_c{(chroma_format_idc == 1) ? 2u : 1u};
+ 
+-    streamInfo->width -= (left_offset + right_offset) * sub_width_c;
+-    streamInfo->height -= (top_offset + bottom_offset) * sub_height_c;
++    parsed.width -= (left_offset + right_offset) * sub_width_c;
++    parsed.height -= (top_offset + bottom_offset) * sub_height_c;
+   }
+ 
+-  streamInfo->bitDepth = br.ReadUE() + 8;
++  parsed.bitDepth = br.ReadUE() + 8;
+ 
+   br.SkipUE(); // bit_depth_chroma_minus8
+   const unsigned int log2_max_pic_order_cnt_lsb{br.ReadUE() + 4};
+@@ -1443,14 +1462,19 @@ bool ParseH265SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+     br.SkipBits(1); // pcm_loop_filter_disabled_flag
+   }
+ 
+-  const unsigned int num_short_term_ref_pic_sets{br.ReadUE()};
++  // Counts that size a loop are capped at the limits the specification sets for them
++  const unsigned int num_short_term_ref_pic_sets{br.ReadUE(64)};
+   std::vector<std::optional<unsigned int>> numDeltaPocs(num_short_term_ref_pic_sets);
+   for (unsigned int i = 0; i < num_short_term_ref_pic_sets; i++)
+   {
+     if (!ParseShortTermRefPicSet(br, i, num_short_term_ref_pic_sets, numDeltaPocs))
+     {
++      if (br.Error())
++        return false;
++
+       // The frame size and bit depth read above still stand, but the VUI can no longer be located
+       // and a sample aspect ratio read from the wrong position would override the .clpi's
++      *streamInfo = parsed;
+       streamInfo->completed = true;
+       return true;
+     }
+@@ -1462,6 +1486,7 @@ bool ParseH265SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+     if (num_long_term_ref_pics_sps > 32)
+     {
+       // Not a valid SPS (H.265 7.4.3.2.1): the VUI can no longer be located
++      *streamInfo = parsed;
+       streamInfo->completed = true;
+       return true;
+     }
+@@ -1476,14 +1501,18 @@ bool ParseH265SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+   br.SkipBits(1); // strong_intra_smoothing_enabled_flag
+ 
+   if (br.ReadBits(1) == 1) // vui_parameters_present_flag
+-    streamInfo->sampleAspectRatio = ParseVUI(br);
++    parsed.sampleAspectRatio = ParseVUI(br);
++
++  if (br.Error())
++    return false;
+ 
++  *streamInfo = parsed;
+   streamInfo->completed = true;
+ 
+   return true;
+ }
+ 
+-void ParseH264ScalingList(BitReader& br, int sizeOfScalingList)
++void ParseH264ScalingList(CBitReader& br, int sizeOfScalingList)
+ {
+   int lastScale{8};
+   int nextScale{8};
+@@ -1500,7 +1529,8 @@ bool ParseH264SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+ {
+   CLog::LogFC(LOGDEBUG, LOGBLURAY, "Parsing H264 SPS");
+ 
+-  BitReader br(buffer);
++  CBitReader br(buffer);
++  TSVideoStreamInfo parsed{*streamInfo};
+ 
+   unsigned int profile_idc{br.ReadBits(8)};
+   br.SkipBits(8); // constraint flags
+@@ -1516,7 +1546,7 @@ bool ParseH264SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+     if (chroma_format == 3)
+       br.SkipBits(1);
+ 
+-    streamInfo->bitDepth = br.ReadUE() + 8; // bit_depth_luma_minus8
++    parsed.bitDepth = br.ReadUE() + 8; // bit_depth_luma_minus8
+     br.SkipUE(); // bit_depth_chroma_minus8
+     br.SkipBits(1); // qpprime_y_zero_transform_bypass
+ 
+@@ -1528,7 +1558,7 @@ bool ParseH264SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+     }
+   }
+   else
+-    streamInfo->bitDepth = 8;
++    parsed.bitDepth = 8;
+ 
+   br.SkipUE(); // log2_max_frame_num_minus4
+ 
+@@ -1539,7 +1569,7 @@ bool ParseH264SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+     br.SkipBits(1); // delta_pic_order_always_zero_flag
+     br.SkipSE(); // offset_for_non_ref_pic
+     br.SkipSE(); // offset_for_top_to_bottom_field
+-    unsigned int num_ref_frames_in_pic_order_cnt_cycle{br.ReadUE()};
++    unsigned int num_ref_frames_in_pic_order_cnt_cycle{br.ReadUE(255)};
+     for (unsigned int i = 0; i < num_ref_frames_in_pic_order_cnt_cycle; i++)
+       br.SkipSE(); // offset_for_ref_frame[i]
+   }
+@@ -1572,14 +1602,17 @@ bool ParseH264SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+   // Crop offsets are in units of CropUnitX/CropUnitY, not luma samples (7-19 to 7-22). Blurays are
+   // always 4:2:0, so CropUnitX is 2 and CropUnitY is 2 * (2 - frame_mbs_only_flag)
+   const unsigned int cropUnitY{frame_mbs_only_flag ? 2u : 4u};
+-  streamInfo->width =
+-      pic_width_in_mbs * 16 - (frame_crop_left_offset + frame_crop_right_offset) * 2;
+-  streamInfo->height = (2 - (frame_mbs_only_flag ? 1 : 0)) * pic_height_in_map_units * 16 -
+-                       (frame_crop_top_offset + frame_crop_bottom_offset) * cropUnitY;
++  parsed.width = pic_width_in_mbs * 16 - (frame_crop_left_offset + frame_crop_right_offset) * 2;
++  parsed.height = (2 - (frame_mbs_only_flag ? 1 : 0)) * pic_height_in_map_units * 16 -
++                  (frame_crop_top_offset + frame_crop_bottom_offset) * cropUnitY;
+ 
+   if (br.ReadBits(1) == 1) // vui_parameters_present_flag
+-    streamInfo->sampleAspectRatio = ParseVUI(br);
++    parsed.sampleAspectRatio = ParseVUI(br);
++
++  if (br.Error())
++    return false;
+ 
++  *streamInfo = parsed;
+   streamInfo->completed = true;
+ 
+   return true;
+diff --git a/xbmc/filesystem/test/TestM2TSParser.cpp b/xbmc/filesystem/test/TestM2TSParser.cpp
+index 1eabb56d258101a6db81e09109a9eada4c6da48b..bd210a988bc6892d86410490cb54e81753a50ed2 100644
+--- a/xbmc/filesystem/test/TestM2TSParser.cpp
++++ b/xbmc/filesystem/test/TestM2TSParser.cpp
+@@ -9,6 +9,7 @@
+ #include "filesystem/bluray/M2TSParser.h"
+ 
+ #include <algorithm>
++#include <bit>
+ #include <cstdint>
+ #include <filesystem>
+ #include <fstream>
+@@ -25,6 +26,7 @@ using namespace XFILE;
+ namespace
+ {
+ constexpr unsigned int PMT_PID = 0x100;
++constexpr unsigned int VIDEO_PID = 0x1011;
+ constexpr unsigned int AUDIO_PID = 0x1100;
+ 
+ constexpr size_t TS_PAYLOAD_SIZE = 184;
+@@ -171,9 +173,156 @@ const TSAudioStreamInfo* GetAudio(const StreamMap& streams, unsigned int pid)
+   return it == streams.end() ? nullptr : dynamic_cast<const TSAudioStreamInfo*>(it->second.get());
+ }
+ 
++const TSVideoStreamInfo* GetVideo(const StreamMap& streams, unsigned int pid)
++{
++  const auto it{streams.find(pid)};
++  return it == streams.end() ? nullptr : dynamic_cast<const TSVideoStreamInfo*>(it->second.get());
++}
++
+ // E-AC-3 independent frame: 48 kHz, six blocks, acmod 7 with LFE (5.1), no metadata
+ const std::vector<uint8_t> EAC3_FRAME{0x0B, 0x77, 0x00, 0x00, 0x3F, 0x86, 0xC0, 0x00,
+                                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
++
++class CBitWriter
++{
++public:
++  void Put(uint32_t value, unsigned int bits)
++  {
++    for (unsigned int i = bits; i > 0; --i)
++    {
++      if (m_bits % 8 == 0)
++        m_data.push_back(0);
++      m_data.back() |= static_cast<uint8_t>(((value >> (i - 1)) & 1) << (7 - m_bits % 8));
++      ++m_bits;
++    }
++  }
++
++  void PutUE(uint32_t value)
++  {
++    const unsigned int length{static_cast<unsigned int>(std::bit_width(value + 1ull))};
++    Put(0, length - 1);
++    Put(value + 1, length);
++  }
++
++  size_t Bits() const { return m_bits; }
++  const std::vector<uint8_t>& Bytes() const { return m_data; }
++
++private:
++  std::vector<uint8_t> m_data;
++  size_t m_bits{0};
++};
++
++// An Annex B NAL unit, with emulation prevention bytes inserted into its RBSP
++std::vector<uint8_t> MakeNal(const std::vector<uint8_t>& header, const std::vector<uint8_t>& rbsp)
++{
++  std::vector<uint8_t> nal{0x00, 0x00, 0x00, 0x01};
++  nal.insert(nal.end(), header.begin(), header.end());
++  unsigned int zeros{0};
++  for (const uint8_t byte : rbsp)
++  {
++    if (zeros >= 2 && byte <= 0x03)
++    {
++      nal.push_back(0x03);
++      zeros = 0;
++    }
++    nal.push_back(byte);
++    zeros = byte == 0x00 ? zeros + 1 : 0;
++  }
++  return nal;
++}
++
++// An HEVC SPS for 1920x1080 up to pic_height_in_luma_samples, which ends on a byte boundary
++CBitWriter HevcSpsToHeight()
++{
++  CBitWriter sps;
++  sps.Put(0, 4); // sps_video_parameter_set_id
++  sps.Put(0, 3); // sps_max_sub_layers_minus1
++  sps.Put(1, 1); // sps_temporal_id_nesting_flag
++  sps.Put(0x02, 8); // general_profile_space, general_tier_flag, general_profile_idc (Main 10)
++  sps.Put(0x20000000, 32); // general_profile_compatibility_flag
++  sps.Put(0x9000, 16); // progressive, interlaced, ..., reserved
++  sps.Put(0, 32);
++  sps.Put(153, 8); // general_level_idc
++  sps.PutUE(1); // sps_seq_parameter_set_id
++  sps.PutUE(1); // chroma_format_idc
++  sps.PutUE(1920); // pic_width_in_luma_samples
++  sps.PutUE(1080); // pic_height_in_luma_samples
++  return sps;
++}
++
++// An H.264 Main profile SPS for 1920x1080 up to pic_height_in_map_units_minus1, which ends on a
++// byte boundary
++CBitWriter H264SpsToHeight()
++{
++  CBitWriter sps;
++  sps.Put(77, 8); // profile_idc
++  sps.Put(0, 8); // constraint flags
++  sps.Put(41, 8); // level_idc
++  sps.PutUE(0); // seq_parameter_set_id
++  sps.PutUE(0); // log2_max_frame_num_minus4
++  sps.PutUE(0); // pic_order_cnt_type
++  sps.PutUE(0); // log2_max_pic_order_cnt_lsb_minus4
++  sps.PutUE(0); // max_num_ref_frames
++  sps.Put(0, 1); // gaps_in_frame_num_value_allowed_flag
++  sps.PutUE(119); // pic_width_in_mbs_minus1
++  sps.PutUE(67); // pic_height_in_map_units_minus1
++  return sps;
++}
++
++std::vector<uint8_t> H264Sps()
++{
++  CBitWriter sps{H264SpsToHeight()};
++  sps.Put(1, 1); // frame_mbs_only_flag
++  sps.Put(1, 1); // direct_8x8_inference_flag
++  sps.Put(1, 1); // frame_cropping_flag
++  sps.PutUE(0); // frame_crop_left_offset
++  sps.PutUE(0); // frame_crop_right_offset
++  sps.PutUE(0); // frame_crop_top_offset
++  sps.PutUE(4); // frame_crop_bottom_offset
++  sps.Put(0, 1); // vui_parameters_present_flag
++  sps.Put(1, 1); // rbsp_stop_one_bit
++  return sps.Bytes();
++}
++
++// A DTS extension substream header after its sync word, for one asset of 8 channels
++std::vector<uint8_t> DTSExtensionHeader()
++{
++  CBitWriter header;
++  header.Put(0, 8); // UserDefinedBits
++  header.Put(0, 2); // nExtSSIndex
++  header.Put(0, 1); // bHeaderSizeType
++  header.Put(13, 8); // nuExtSSHeaderSize
++  header.Put(100, 16); // nuExtSSFsize
++  header.Put(1, 1); // bStaticFieldsPresent
++  header.Put(0, 2); // nuRefClockCode
++  header.Put(0, 3); // nuExSSFrameDurationCode
++  header.Put(0, 1); // bTimeStampFlag
++  header.Put(0, 3); // nuNumAudioPresnt
++  header.Put(0, 3); // nuNumAssets
++  header.Put(1, 1); // nuActiveExSSMask
++  header.Put(1, 8); // nuActiveAssetMask
++  header.Put(0, 1); // bMixMetadataEnbl
++  header.Put(100, 16); // nuAssetFsize
++  header.Put(20, 9); // nuAssetDescriptFsize
++  header.Put(0, 3); // nuAssetIndex
++  header.Put(0, 1); // bAssetTypeDescrPresent
++  header.Put(0, 1); // bLanguageDescrPresent
++  header.Put(0, 1); // bInfoTextPresent
++  header.Put(23, 5); // nuBitResolution
++  header.Put(5, 4); // nuMaxSampleRate
++  header.Put(7, 8); // nuTotalNumChs
++  return header.Bytes();
++}
++
++// A DTS frame with only an extension substream, its header cut to the given number of bytes
++std::vector<uint8_t> DTSSubstreamFrame(size_t headerBytes)
++{
++  // Six leading bytes, as a frame shorter than the 14 byte core header is not examined
++  std::vector<uint8_t> frame{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x58, 0x20, 0x25};
++  const auto header{DTSExtensionHeader()};
++  frame.insert(frame.end(), header.begin(), header.begin() + std::min(headerBytes, header.size()));
++  return frame;
++}
+ } // namespace
+ 
+ TEST(TestM2TSParser, EAC3AtSyncWord)
+@@ -227,3 +376,174 @@ TEST(TestM2TSParser, AC3EmptyPayload)
+   EXPECT_EQ(audio->seen, 2u);
+   EXPECT_TRUE(audio->completed);
+ }
++
++TEST(TestM2TSParser, OversizedShortTermRpsCount)
++{
++  CBitWriter sps{HevcSpsToHeight()};
++  sps.Put(0, 1); // conformance_window_flag
++  sps.PutUE(2); // bit_depth_luma_minus8
++  sps.PutUE(2); // bit_depth_chroma_minus8
++  sps.PutUE(4); // log2_max_pic_order_cnt_lsb_minus4
++  sps.Put(1, 1); // sps_sub_layer_ordering_info_present_flag
++  sps.PutUE(4); // sps_max_dec_pic_buffering_minus1
++  sps.PutUE(2); // sps_max_num_reorder_pics
++  sps.PutUE(0); // sps_max_latency_increase_plus1
++  sps.PutUE(0); // log2_min_luma_coding_block_size_minus3
++  sps.PutUE(2); // log2_diff_max_min_luma_coding_block_size
++  sps.PutUE(0); // log2_min_luma_transform_block_size_minus2
++  sps.PutUE(3); // log2_diff_max_min_luma_transform_block_size
++  sps.PutUE(0); // max_transform_hierarchy_depth_inter
++  sps.PutUE(0); // max_transform_hierarchy_depth_intra
++  sps.Put(0, 1); // scaling_list_enabled_flag
++  sps.Put(1, 1); // amp_enabled_flag
++  sps.Put(1, 1); // sample_adaptive_offset_enabled_flag
++  sps.Put(0, 1); // pcm_enabled_flag
++  sps.PutUE(0x80000000); // num_short_term_ref_pic_sets, at most 64
++  sps.Put(1, 1); // rbsp_stop_one_bit
++
++  CClipBuilder clip({{ENCODING_TYPE::VIDEO_HEVC, VIDEO_PID}});
++  clip.AddPES(VIDEO_PID, MakeNal({0x42, 0x01}, sps.Bytes()));
++
++  StreamMap streams;
++  ASSERT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
++
++  const auto* video{GetVideo(streams, VIDEO_PID)};
++  ASSERT_NE(video, nullptr);
++  EXPECT_EQ(video->width, 0u);
++  EXPECT_FALSE(video->completed);
++}
++
++TEST(TestM2TSParser, TruncatedSpsWritesNothing)
++{
++  // Cut before conformance_window_flag, after the width and height have been read
++  const CBitWriter sps{HevcSpsToHeight()};
++  ASSERT_EQ(sps.Bits() % 8, 0u);
++
++  CClipBuilder clip({{ENCODING_TYPE::VIDEO_HEVC, VIDEO_PID}});
++  clip.AddPES(VIDEO_PID, MakeNal({0x42, 0x01}, sps.Bytes()));
++
++  StreamMap streams;
++  ASSERT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
++
++  const auto* video{GetVideo(streams, VIDEO_PID)};
++  ASSERT_NE(video, nullptr);
++  EXPECT_EQ(video->width, 0u);
++  EXPECT_EQ(video->height, 0u);
++  EXPECT_EQ(video->bitDepth, 0u);
++  EXPECT_FALSE(video->completed);
++}
++
++TEST(TestM2TSParser, TruncatedSpsThenValidSps)
++{
++  // Cut before frame_mbs_only_flag
++  const CBitWriter truncated{H264SpsToHeight()};
++  ASSERT_EQ(truncated.Bits() % 8, 0u);
++
++  CClipBuilder clip({{ENCODING_TYPE::VIDEO_H264, VIDEO_PID}});
++  clip.AddPES(VIDEO_PID, MakeNal({0x67}, truncated.Bytes()));
++  clip.AddPES(VIDEO_PID, MakeNal({0x67}, H264Sps()));
++
++  StreamMap streams;
++  ASSERT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
++
++  const auto* video{GetVideo(streams, VIDEO_PID)};
++  ASSERT_NE(video, nullptr);
++  EXPECT_EQ(video->width, 1920u);
++  EXPECT_EQ(video->height, 1080u);
++  EXPECT_EQ(video->bitDepth, 8u);
++  EXPECT_TRUE(video->completed);
++}
++
++TEST(TestM2TSParser, FailedEAC3HeaderContributesNothing)
++{
++  // A dependent frame with a channel map, cut inside its mixing metadata
++  const std::vector<uint8_t> dependent{0x0B, 0x77, 0x40, 0x00, 0x3F, 0x86, 0xDF, 0xFF, 0xF8, 0x00};
++
++  CClipBuilder clip({{ENCODING_TYPE::AUDIO_AC3PLUS, AUDIO_PID}});
++  clip.AddPES(AUDIO_PID, dependent);
++  clip.AddPES(AUDIO_PID, EAC3_FRAME);
++  clip.AddPES(AUDIO_PID, EAC3_FRAME);
++
++  StreamMap streams;
++  ASSERT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
++
++  const auto* audio{GetAudio(streams, AUDIO_PID)};
++  ASSERT_NE(audio, nullptr);
++  EXPECT_FALSE(audio->hasDependantStream);
++  EXPECT_EQ(audio->channels, 6u);
++  EXPECT_EQ(audio->seen, 2u);
++}
++
++TEST(TestM2TSParser, TruncatedDTSSubstreamThenValid)
++{
++  // Cut before bStaticFieldsPresent
++  const auto truncated{DTSSubstreamFrame(4)};
++  const auto valid{DTSSubstreamFrame(DTSExtensionHeader().size())};
++
++  CClipBuilder clip({{ENCODING_TYPE::AUDIO_DTSHD, AUDIO_PID}});
++  clip.AddPES(AUDIO_PID, truncated);
++  clip.AddPES(AUDIO_PID, truncated);
++  clip.AddPES(AUDIO_PID, valid);
++  clip.AddPES(AUDIO_PID, valid);
++
++  StreamMap streams;
++  ASSERT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
++
++  const auto* audio{GetAudio(streams, AUDIO_PID)};
++  ASSERT_NE(audio, nullptr);
++  EXPECT_EQ(audio->channels, 8u);
++  EXPECT_EQ(audio->seen, 2u);
++  EXPECT_TRUE(audio->completed);
++}
++
++TEST(TestM2TSParser, EmptyDTSSubstreamThenValid)
++{
++  // The sync word ends the frame, with no header after it. Four more leading bytes make the frame
++  // as long as a core header, so that it is examined at all.
++  auto empty{DTSSubstreamFrame(0)};
++  empty.insert(empty.begin(), 4, 0x00);
++  const auto valid{DTSSubstreamFrame(DTSExtensionHeader().size())};
++
++  CClipBuilder clip({{ENCODING_TYPE::AUDIO_DTSHD, AUDIO_PID}});
++  clip.AddPES(AUDIO_PID, empty);
++  clip.AddPES(AUDIO_PID, empty);
++  clip.AddPES(AUDIO_PID, valid);
++  clip.AddPES(AUDIO_PID, valid);
++
++  StreamMap streams;
++  ASSERT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
++
++  const auto* audio{GetAudio(streams, AUDIO_PID)};
++  ASSERT_NE(audio, nullptr);
++  EXPECT_EQ(audio->channels, 8u);
++  EXPECT_EQ(audio->seen, 2u);
++  EXPECT_TRUE(audio->completed);
++}
++
++TEST(TestM2TSParser, DTSCoreWithTruncatedExtension)
++{
++  // A core header for 5 channels (amode 9) at 48 kHz (sfreq 13) with LFE (lff 1)
++  const uint64_t header{(9ull << 30) | (13ull << 26) | (1ull << 9)};
++  std::vector<uint8_t> frame{0x7F, 0xFE, 0x80, 0x01};
++  for (int shift = 56; shift >= 0; shift -= 8)
++    frame.push_back(static_cast<uint8_t>(header >> shift));
++  frame.insert(frame.end(), {0x00, 0x00});
++
++  // The extension substream after the core, cut before bStaticFieldsPresent
++  const auto extension{DTSSubstreamFrame(4)};
++  frame.insert(frame.end(), extension.begin() + 6, extension.end());
++
++  CClipBuilder clip({{ENCODING_TYPE::AUDIO_DTSHD, AUDIO_PID}});
++  clip.AddPES(AUDIO_PID, frame);
++  clip.AddPES(AUDIO_PID, frame);
++
++  StreamMap streams;
++  ASSERT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
++
++  const auto* audio{GetAudio(streams, AUDIO_PID)};
++  ASSERT_NE(audio, nullptr);
++  EXPECT_EQ(audio->channels, 6u);
++  EXPECT_EQ(audio->sampleRate, 48000u);
++  EXPECT_EQ(audio->seen, 2u);
++  EXPECT_TRUE(audio->completed);
++}
