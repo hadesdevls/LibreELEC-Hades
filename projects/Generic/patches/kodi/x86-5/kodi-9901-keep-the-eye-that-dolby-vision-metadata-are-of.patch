@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:59:22 +0000
+Subject: [PATCH] [Hades][3D] Keep the eye that Dolby Vision metadata are of in
+ 2D
+
+"Invert stereoscopic 3D mode (flip eyes)" turns the eyes of every 3D film. In
+2D that shows the other eye. A Dolby Vision film whose two views are coded
+apart (MV-HEVC, profile 20) has metadata for each of them, and only those of
+the base view are read: the other eye would be made with metadata that are not
+its own.
+
+One eye alone of such a film stays the one it is. In 3D its eyes are turned as
+those of any other, and so is one eye of a film with both views in one frame,
+which share their metadata.
+---
+ xbmc/cores/VideoPlayer/StereoEyeSize.h            | 13 +++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp       |  6 +++++-
+ xbmc/cores/VideoPlayer/test/TestStereoEyeSize.cpp | 15 +++++++++++++++
+ 3 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/StereoEyeSize.h b/xbmc/cores/VideoPlayer/StereoEyeSize.h
+index 270574436951d5f88d19596a492e2e023fc69f66..9b9a4d361e196678a3c048c0261045d128a05387 100644
+--- a/xbmc/cores/VideoPlayer/StereoEyeSize.h
++++ b/xbmc/cores/VideoPlayer/StereoEyeSize.h
+@@ -55,6 +55,19 @@ inline std::string_view Inverted(std::string_view mode)
+   return mode;
+ }
+ 
++/*!
++ * \brief Whether the one eye that is shown of a 3D film has to stay the one it is, whatever the setting
++ *        above says: the metadata that its picture is made with are those of that eye
++ *
++ * A Dolby Vision film whose two views are coded apart (MV-HEVC, profile 20) has an RPU for each, and the
++ * one of the base view is read. Both views side by side in one coded frame share theirs: either will do.
++ * \param coded how the stream is coded (CDVDStreamInfo::stereo_mode)
++ */
++inline bool EyeOfItsMetadata(std::string_view coded, bool dolbyVision, bool oneEye)
++{
++  return dolbyVision && oneEye && (coded == "block_lr" || coded == "block_rl");
++}
++
+ /*!
+  * \brief The display size of a picture of two views is the size of one eye: the renderer takes its
+  *        aspect for the eye's (CBaseRenderer::ManageRenderArea()). That holds for a half frame of
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 88be69f637bedb3a008d5ab1de3acdfbcb50577a..751eb40c1c81ae5c031d4df79380506649024f19 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -993,7 +993,11 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+     }
+ 
+     // Hades: the eyes of the film the other way round, whoever gave its layout (STEREO_EYE::Inverted())
+-    if (m_processInfo.GetVideoSettings().m_StereoInvert)
++    if (m_processInfo.GetVideoSettings().m_StereoInvert &&
++        !KODI::STEREO_EYE::EyeOfItsMetadata(
++            m_hints.stereo_mode, m_picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION,
++            CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode() ==
++                RenderStereoMode::MONO))
+       m_picture.stereoMode = KODI::STEREO_EYE::Inverted(m_picture.stereoMode);
+ 
+     // Hades: one eye of a full frame of side by side or top and bottom given the size of the whole
+diff --git a/xbmc/cores/VideoPlayer/test/TestStereoEyeSize.cpp b/xbmc/cores/VideoPlayer/test/TestStereoEyeSize.cpp
+index 359d8a35141fd259fff085f7d011827aa62c324d..a7b81787318657512470a3f4e52e7352514de25f 100644
+--- a/xbmc/cores/VideoPlayer/test/TestStereoEyeSize.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestStereoEyeSize.cpp
+@@ -62,3 +62,18 @@ TEST(TestStereoEyeSize, OtherPicturesStay)
+   EXPECT_EQ((Size{0, 1080}), Eye("left_right", {0, 1080}));
+   EXPECT_EQ((Size{3840, 0}), Eye("left_right", {3840, 0}));
+ }
++
++//! One eye alone of a film whose views are coded apart, in Dolby Vision, is the one whose metadata are
++//! read: it is not turned; in 3D, without Dolby Vision, or with both views in one frame, it is
++TEST(TestStereoEyeSize, TheEyeOfItsMetadataStays)
++{
++  using KODI::STEREO_EYE::EyeOfItsMetadata;
++  for (const char* coded : {"block_lr", "block_rl"})
++  {
++    EXPECT_TRUE(EyeOfItsMetadata(coded, true, true)) << coded;
++    EXPECT_FALSE(EyeOfItsMetadata(coded, true, false)) << coded;
++    EXPECT_FALSE(EyeOfItsMetadata(coded, false, true)) << coded;
++  }
++  for (const char* coded : {"left_right", "right_left", "top_bottom", "bottom_top", "mono", ""})
++    EXPECT_FALSE(EyeOfItsMetadata(coded, true, true)) << coded;
++}
