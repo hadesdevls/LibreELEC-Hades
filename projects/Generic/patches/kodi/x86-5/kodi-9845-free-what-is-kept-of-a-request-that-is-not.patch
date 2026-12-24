@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:31:34 +0000
+Subject: [PATCH] [Hades][Network] Free what is kept of a request that is not
+ whole
+
+MHD asks for something to be kept of each request from its first line
+on, and says when the request is over. What is still there then, because
+the rest never came, is freed, with what was read of it.
+---
+ xbmc/network/WebServer.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/network/WebServer.cpp b/xbmc/network/WebServer.cpp
+index f169772cc91b42bd0a9f064aa5ba8564dbbba814..129dd819afc94bfb2bb6fea1f8398cb434411fc9 100644
+--- a/xbmc/network/WebServer.cpp
++++ b/xbmc/network/WebServer.cpp
+@@ -252,9 +252,14 @@ void CWebServer::AfterThisRequest(std::function<void()> action)
+ 
+ void CWebServer::RequestCompleted(void* /* cls */,
+                                   struct MHD_Connection* /* connection */,
+-                                  void** /* con_cls */,
++                                  void** con_cls,
+                                   enum MHD_RequestTerminationCode /* toe */)
+ {
++  // Hades: one that did not come whole, which HandlePartialRequest() did not end
++  if (const std::unique_ptr<ConnectionHandler> unfinished(static_cast<ConnectionHandler*>(std::exchange(*con_cls, nullptr)));
++      unfinished && unfinished->postprocessor)
++    MHD_destroy_post_processor(unfinished->postprocessor);
++
+   // the response has been sent (MHD_REQUEST_TERMINATED_COMPLETED_OK) or the connection has ended:
+   // what the request left is run on the application thread, where it may stop this server
+   std::vector<std::function<void()>> actions;
