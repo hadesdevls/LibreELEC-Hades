@@ -1,0 +1,687 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 18 Dec 2026 15:11:32 +0000
+Subject: [PATCH] [NFS] Keep reads in flight ahead of a reader of whole chunks.
+
+CNFSFile::Read() sent one READ and waited for it, so a stream read over
+NFS paid a full round trip for every chunk, with the link idle in the
+meantime. Over a link with a 25 ms round trip and 25 Mbit/s, 128 KiB
+chunks gave 14 Mbit/s, and a 20 Mbit/s video kept stopping to buffer
+(#31159). A larger chunk size only shortens the idle part, and libnfs
+6.0 and later no longer split a large read into parallel READs.
+
+The second whole-chunk read in a row, as the file cache and CFile's
+stream buffer make, now starts up to 512 KiB of reads with
+nfs_pread_async(), at least two, and the reads that carry on from it
+are answered from them while new ones are sent. A tag reader that reads
+one chunk and then seeks doesn't start them. Kodi services the context
+while it waits, as libnfs does in its own blocking calls. A read
+elsewhere, as after a seek, first waits for the reads in flight, since
+a sent READ can't be taken back, and so do a write, a truncation and
+Close(). Smaller reads, and reads past the size the file had when it
+was opened, are made as before.
+
+TestNfsRead runs against the export TestNfsListing uses. Its check
+that reads stay in flight fails without this change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 0ef8cbfe8952b80304a7cc1d43d44797a6ef7502)
+
+Hades: with the test against a real export of "Read a folder's listing
+from the server each time", which this tree did not have.
+---
+ xbmc/filesystem/NFSDirectory.cpp     |   4 +-
+ xbmc/filesystem/NFSFile.cpp          | 215 +++++++++++++++++++++-
+ xbmc/filesystem/NFSFile.h            |  18 ++
+ xbmc/filesystem/test/TestNfsFile.cpp | 266 +++++++++++++++++++++++++++
+ 4 files changed, 498 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/filesystem/NFSDirectory.cpp b/xbmc/filesystem/NFSDirectory.cpp
+index 8641fa897592d53492f27729efe99afc76909484..ce9298193a8312e10d618e2b048028a1a72fabfd 100644
+--- a/xbmc/filesystem/NFSDirectory.cpp
++++ b/xbmc/filesystem/NFSDirectory.cpp
+@@ -254,8 +254,8 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+     return false;
+   }
+   // nfs_readdir() only walks the entries nfs_opendir() read, in an nfsdir that nothing else on the
+-  // context touches until nfs_closedir() returns it to the context's cache. So the context is
+-  // locked only for the calls that use it, and other users of a shared context get in between.
++  // context touches until nfs_closedir() frees it. So the context is locked only for the calls
++  // that use it, and other users of a shared context get in between.
+   lock.unlock();
+ 
+   std::string myStrPath(url.Get());
+diff --git a/xbmc/filesystem/NFSFile.cpp b/xbmc/filesystem/NFSFile.cpp
+index f54d98991293cfe1e11a5cbcaebb2a66b0844632..26739826578b7a0f41f5fb09c699e9b5ac14a25c 100644
+--- a/xbmc/filesystem/NFSFile.cpp
++++ b/xbmc/filesystem/NFSFile.cpp
+@@ -25,6 +25,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cerrno>
++#include <cstring>
+ #include <inttypes.h>
+ #include <mutex>
+ #include <random>
+@@ -38,6 +39,8 @@
+ #ifndef S_ISDIR
+ #define S_ISDIR(m) (((m) & _S_IFDIR) != 0)
+ #endif
++#else
++#include <poll.h>
+ #endif
+ 
+ #if defined(TARGET_WINDOWS)
+@@ -67,6 +70,11 @@ constexpr auto SETTING_NFS_VERSION = "nfs.version";
+ constexpr int DEFAULT_NFS_VERSION = 3; // libnfs's, when none is set
+ constexpr auto SETTING_NFS_CHUNKSIZE = "nfs.chunksize";
+ 
++// Read-ahead for a reader of whole chunks, so that a link's round trip isn't paid for every chunk:
++// at least two reads, and more while they add up to less than this.
++constexpr uint64_t READ_AHEAD_BYTES = 512 * 1024;
++constexpr int POLL_TIMEOUT_MS = 100;
++
+ // libnfs names a context's NFSv4 client after the process ID and the second it was created in.
+ // The server treats a second context with the same name as that client rebooting and discards
+ // the first one's state, so give every context a name of its own.
+@@ -129,8 +137,39 @@ void ToStat64(const nfs_stat_64& nfsStat, struct __stat64* buffer)
+   buffer->st_mtime = nfsStat.nfs_mtime;
+   buffer->st_ctime = nfsStat.nfs_ctime;
+ }
++
++// Services the context until done() holds, as libnfs does while it waits in its blocking calls.
++// Returns false if the connection failed.
++template<typename Predicate>
++bool ServiceUntil(struct nfs_context* nfs, Predicate done)
++{
++  while (!done())
++  {
++    pollfd pfd{};
++    pfd.fd = static_cast<decltype(pfd.fd)>(nfs_get_fd(nfs));
++    pfd.events = static_cast<short>(nfs_which_events(nfs));
++#ifdef TARGET_WINDOWS
++    const int ret = WSAPoll(&pfd, 1, POLL_TIMEOUT_MS);
++#else
++    const int ret = poll(&pfd, 1, POLL_TIMEOUT_MS);
++#endif
++    if (nfs_service(nfs, ret < 0 ? -1 : pfd.revents) < 0)
++      return false;
++  }
++  return true;
++}
+ } // unnamed namespace
+ 
++struct CNFSFile::ReadAheadSlot
++{
++  uint64_t offset = 0;
++  std::vector<char> buffer; // sized to the read
++  ssize_t result = 0; // bytes read, or a negative errno
++  size_t consumed = 0;
++  bool done = false;
++  bool abandoned = false; // libnfs still owns it, and its callback deletes it
++};
++
+ class CNfsConnection::CMaintenanceJob : public CJob
+ {
+ public:
+@@ -1009,11 +1048,32 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
+     return -1;
+ 
+   std::unique_lock lock(*m_context);
++  uint64_t position = 0;
++  nfs_lseek(m_context->GetNfsContext(), m_pFileHandle, 0, SEEK_CUR, &position);
++
++  if (!m_readAhead.empty() &&
++      m_readAhead.front()->offset + m_readAhead.front()->consumed != position)
++    DiscardReadAhead();
++
++  // Read-ahead starts at the second whole chunk read in a row, as the file cache and CFile's stream
++  // buffer read, not for one chunk read before a seek or close, as by a tag reader. It stops at the
++  // size the file had when it was opened, which a growing file passes.
++  const bool wholeChunk = uiBufSize >= m_context->GetMaxReadChunkSize();
++  if (m_readAhead.empty() && wholeChunk && m_wholeChunkEnd == position &&
++      position < static_cast<uint64_t>(m_fileSize))
++    FillReadAhead(position);
++
++  if (!m_readAhead.empty())
++    numberOfBytesRead = ReadFromReadAhead(position, lpBuf, uiBufSize);
++  else
++  {
+ #ifdef LIBNFS_API_V2
+-  numberOfBytesRead = nfs_read(m_context->GetNfsContext(), m_pFileHandle, lpBuf, uiBufSize);
++    numberOfBytesRead = nfs_read(m_context->GetNfsContext(), m_pFileHandle, lpBuf, uiBufSize);
+ #else
+-  numberOfBytesRead = nfs_read(m_context->GetNfsContext(), m_pFileHandle, uiBufSize, (char*)lpBuf);
++    numberOfBytesRead =
++        nfs_read(m_context->GetNfsContext(), m_pFileHandle, uiBufSize, (char*)lpBuf);
+ #endif
++  }
+ 
+   m_context->resetKeepAlive(m_pFileHandle); //triggers keep alive timer reset for this filehandle
+ 
+@@ -1022,9 +1082,144 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
+     CLog::Log(LOGERROR, "{} - Error( {}, {} )", __FUNCTION__, (int64_t)numberOfBytesRead,
+               nfs_get_error(m_context->GetNfsContext()));
+ 
++  if (wholeChunk && numberOfBytesRead > 0)
++    m_wholeChunkEnd = position + numberOfBytesRead;
++  else
++    m_wholeChunkEnd.reset();
++
+   return numberOfBytesRead;
+ }
+ 
++void CNFSFile::FillReadAhead(uint64_t position)
++{
++  const uint64_t chunkSize = m_context->GetMaxReadChunkSize();
++  const size_t maxReads = static_cast<size_t>(std::max<uint64_t>(2, READ_AHEAD_BYTES / chunkSize));
++  uint64_t offset = m_readAhead.empty()
++                        ? position
++                        : m_readAhead.back()->offset + m_readAhead.back()->buffer.size();
++
++  while (m_readAhead.size() < maxReads && offset < static_cast<uint64_t>(m_fileSize))
++  {
++    auto slot = std::make_unique<ReadAheadSlot>();
++    slot->offset = offset;
++    slot->buffer.resize(
++        static_cast<size_t>(std::min(chunkSize, static_cast<uint64_t>(m_fileSize) - offset)));
++#ifdef LIBNFS_API_V2
++    if (nfs_pread_async(m_context->GetNfsContext(), m_pFileHandle, slot->buffer.data(),
++                        slot->buffer.size(), offset, OnReadAhead, slot.get()) != 0)
++#else
++    if (nfs_pread_async(m_context->GetNfsContext(), m_pFileHandle, offset, slot->buffer.size(),
++                        OnReadAhead, slot.get()) != 0)
++#endif
++      break;
++
++    offset += slot->buffer.size();
++    m_readAhead.push_back(std::move(slot));
++  }
++}
++
++ssize_t CNFSFile::ReadFromReadAhead(uint64_t position, void* lpBuf, size_t uiBufSize)
++{
++  struct nfs_context* nfs = m_context->GetNfsContext();
++  size_t copied = 0;
++
++  while (copied < uiBufSize && !m_readAhead.empty())
++  {
++    ReadAheadSlot& slot = *m_readAhead.front();
++    if (!ServiceUntil(nfs, [&slot] { return slot.done; }))
++    {
++      DiscardReadAhead();
++      if (copied == 0)
++        return -EIO;
++      break;
++    }
++
++    if (slot.result < 0)
++    {
++      const ssize_t error = slot.result;
++      DiscardReadAhead();
++      if (copied == 0)
++        return error;
++      break;
++    }
++
++    const size_t bytes =
++        std::min(static_cast<size_t>(slot.result) - slot.consumed, uiBufSize - copied);
++    std::memcpy(static_cast<char*>(lpBuf) + copied, slot.buffer.data() + slot.consumed, bytes);
++    slot.consumed += bytes;
++    copied += bytes;
++
++    if (slot.consumed == static_cast<size_t>(slot.result))
++    {
++      // the reads after a short one don't follow on from it
++      const bool shortRead = slot.consumed < slot.buffer.size();
++      m_readAhead.pop_front();
++      if (shortRead)
++      {
++        DiscardReadAhead();
++        break;
++      }
++      FillReadAhead(position + copied);
++    }
++  }
++
++  uint64_t offset = 0;
++  nfs_lseek(nfs, m_pFileHandle, position + copied, SEEK_SET, &offset);
++  return copied;
++}
++
++void CNFSFile::DiscardReadAhead()
++{
++  if (m_readAhead.empty())
++    return;
++
++  // libnfs writes a read's data until its callback has run
++  if (!ServiceUntil(m_context->GetNfsContext(),
++                    [this]
++                    {
++                      return std::ranges::all_of(m_readAhead,
++                                                 [](const auto& slot) { return slot->done; });
++                    }))
++  {
++    // libnfs runs their callbacks when it fails them or destroys the context
++    for (auto& slot : m_readAhead)
++    {
++      if (!slot->done)
++      {
++        slot->abandoned = true;
++        slot.release();
++        m_readsLeftToLibnfs = true;
++      }
++    }
++  }
++  m_readAhead.clear();
++}
++
++void CNFSFile::OnReadAhead(int err,
++                           struct nfs_context* /* nfs */,
++                           [[maybe_unused]] void* data,
++                           void* privateData)
++{
++  auto* slot = static_cast<ReadAheadSlot*>(privateData);
++  if (slot->abandoned)
++  {
++    delete slot;
++    return;
++  }
++
++#ifndef LIBNFS_API_V2
++  // libnfs before 6.0 passes the data, valid during the callback only, and over NFSv4 as much as
++  // the server sent
++  if (err > 0)
++  {
++    err = std::min(err, static_cast<int>(slot->buffer.size()));
++    std::memcpy(slot->buffer.data(), data, err);
++  }
++#endif
++  slot->result = err;
++  slot->done = true;
++}
++
+ int64_t CNFSFile::Seek(int64_t iFilePosition, int iWhence)
+ {
+   int ret = 0;
+@@ -1051,6 +1246,7 @@ int CNFSFile::Truncate(int64_t iSize)
+   if (m_pFileHandle == NULL || !m_context)
+     return -1;
+   std::unique_lock lock(*m_context);
++  DiscardReadAhead();
+ 
+   ret = nfs_ftruncate(m_context->GetNfsContext(), m_pFileHandle, iSize);
+   if (ret < 0)
+@@ -1069,10 +1265,19 @@ void CNFSFile::Close()
+     std::unique_lock lock(*m_context);
+     int ret = 0;
+     CLog::Log(LOGDEBUG, "CNFSFile::Close closing file {}", m_url.GetFileName());
++    DiscardReadAhead();
+     // remove it from keep alive list before closing
+     // so keep alive code doesn't process it anymore
+     m_context->removeFromKeepAliveList(m_pFileHandle);
+-    ret = nfs_close(m_context->GetNfsContext(), m_pFileHandle);
++#ifndef LIBNFS_API_V2
++    // before libnfs 6.0, the callback of a read uses the handle that nfs_close() frees, and a
++    // read left to libnfs on a failed connection can still be answered after a reconnect
++    if (m_readsLeftToLibnfs)
++      CLog::Log(LOGWARNING, "CNFSFile::Close: reads in flight, leaving {} open",
++                m_url.GetFileName());
++    else
++#endif
++      ret = nfs_close(m_context->GetNfsContext(), m_pFileHandle);
+ 
+     if (ret < 0)
+     {
+@@ -1081,6 +1286,8 @@ void CNFSFile::Close()
+     }
+     m_pFileHandle = NULL;
+     m_fileSize = 0;
++    m_wholeChunkEnd.reset();
++    m_readsLeftToLibnfs = false;
+   }
+   m_context.Reset();
+ }
+@@ -1103,6 +1310,8 @@ ssize_t CNFSFile::Write(const void* lpBuf, size_t uiBufSize)
+                          : static_cast<size_t>(m_context->GetMaxWriteChunkSize());
+ 
+   std::unique_lock lock(*m_context);
++  // read-ahead from before the write would give the old data
++  DiscardReadAhead();
+ 
+   //write as long as some bytes are left to be written
+   while( leftBytes )
+diff --git a/xbmc/filesystem/NFSFile.h b/xbmc/filesystem/NFSFile.h
+index 3cba243a1af8c0e5fb32131ef99fe65154c54971..cdb32265d221a5cd5f5d672161f3fda337144f08 100644
+--- a/xbmc/filesystem/NFSFile.h
++++ b/xbmc/filesystem/NFSFile.h
+@@ -16,10 +16,12 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <deque>
+ #include <functional>
+ #include <list>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -241,6 +243,22 @@ namespace XFILE
+     int64_t m_fileSize = 0;
+     struct nfsfh *m_pFileHandle;
+     CNfsContextLease m_context;
++
++  private:
++    struct ReadAheadSlot;
++
++    // The read-ahead members are used with the context lock held.
++    void FillReadAhead(uint64_t position);
++    ssize_t ReadFromReadAhead(uint64_t position, void* lpBuf, size_t uiBufSize);
++    void DiscardReadAhead();
++    static void OnReadAhead(int err, struct nfs_context* nfs, void* data, void* privateData);
++
++    // reads in flight ahead of the position, in file order
++    std::deque<std::unique_ptr<ReadAheadSlot>> m_readAhead;
++    // where the last read of a whole chunk ended
++    std::optional<uint64_t> m_wholeChunkEnd;
++    // reads were left to libnfs when it failed to answer them, as on a failed connection
++    bool m_readsLeftToLibnfs{false};
+   };
+ }
+ 
+diff --git a/xbmc/filesystem/test/TestNfsFile.cpp b/xbmc/filesystem/test/TestNfsFile.cpp
+index 8be0e4c2325859f4f329a49c74a054843e5ff84f..cc197e0569970e6ba2d525fd6540c832537a2c1f 100644
+--- a/xbmc/filesystem/test/TestNfsFile.cpp
++++ b/xbmc/filesystem/test/TestNfsFile.cpp
+@@ -6,12 +6,21 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "FileItem.h"
++#include "FileItemList.h"
+ #include "URL.h"
++#include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "filesystem/IDirectory.h"
+ #include "filesystem/NFSFile.h"
+ #include "test/TestUtils.h"
++#include "utils/URIUtils.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cstdint>
++#include <cstdlib>
+ #include <errno.h>
+ #include <map>
+ #include <memory>
+@@ -20,6 +29,7 @@
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
++#include <nfsc/libnfs.h>
+ 
+ using ::testing::Test;
+ using ::testing::WithParamInterface;
+@@ -265,3 +275,259 @@ TEST_F(TestNfsContextPool, RetiredContextIsDestroyedWithItsLastLease)
+   second.Reset();
+   EXPECT_TRUE(created.expired());
+ }
++
++/*!
++ A folder on an NFS export, listed through NFS and written through another protocol that reaches the
++ same folder, from KODI_TEST_NFS_ROOT and KODI_TEST_NFS_WRITE_ROOT, eg.
++   KODI_TEST_NFS_ROOT=nfs://192.168.1.25/volume1/Media/KodiTest/
++   KODI_TEST_NFS_WRITE_ROOT=smb://MediaMaster/Media/KodiTest/
++ Each test works in a folder of its own below them, removed once it is done.
++ */
++class TestNfsListing : public Test
++{
++protected:
++  void SetUp() override
++  {
++    const char* const nfs{std::getenv("KODI_TEST_NFS_ROOT")};
++    const char* const write{std::getenv("KODI_TEST_NFS_WRITE_ROOT")};
++    if (!nfs || !write)
++      GTEST_SKIP() << "set KODI_TEST_NFS_ROOT and KODI_TEST_NFS_WRITE_ROOT to run against an NFS "
++                      "export";
++
++    const std::string name{::testing::UnitTest::GetInstance()->current_test_info()->name()};
++    m_nfs = URIUtils::AddFileToFolder(nfs, name);
++    URIUtils::AddSlashAtEnd(m_nfs);
++    m_write = URIUtils::AddFileToFolder(write, name);
++    URIUtils::AddSlashAtEnd(m_write);
++    RemoveTree(m_write);
++    ASSERT_TRUE(XFILE::CDirectory::Create(m_write));
++  }
++
++  void TearDown() override
++  {
++    if (!m_write.empty())
++      RemoveTree(m_write);
++  }
++
++  //! Removes a folder and all it holds, which CDirectory::RemoveRecursive() doesn't over every
++  //! protocol
++  static void RemoveTree(const std::string& folder)
++  {
++    CFileItemList items;
++    if (XFILE::CDirectory::GetDirectory(folder, items, "",
++                                        XFILE::DIR_FLAG_NO_FILE_DIRS | XFILE::DIR_FLAG_GET_HIDDEN |
++                                            XFILE::DIR_FLAG_BYPASS_CACHE))
++    {
++      for (const auto& item : items)
++      {
++        if (item->IsFolder())
++          RemoveTree(item->GetPath());
++        else
++          XFILE::CFile::Delete(item->GetPath());
++      }
++    }
++    XFILE::CDirectory::Remove(folder);
++  }
++
++  //! The modified time a listing of the test's folder over NFS gives \p name, 0 where it gives none
++  int64_t ListedTime(const std::string& name) const
++  {
++    CFileItemList items;
++    if (!XFILE::CDirectory::GetDirectory(
++            m_nfs, items, "", XFILE::DIR_FLAG_NO_FILE_DIRS | XFILE::DIR_FLAG_BYPASS_CACHE))
++      return 0;
++    for (const auto& item : items)
++    {
++      if (item->GetLabel() == name)
++        return item->GetProperty(XFILE::DIR_PROPERTY_STAT_MTIME).asInteger(0);
++    }
++    return 0;
++  }
++
++  //! The test's folder through NFS, which is listed, and through the protocol that writes to it
++  std::string m_nfs;
++  std::string m_write;
++};
++
++// A file added to a subfolder moves the subfolder's time in its parent's next listing, though the
++// parent's own time doesn't move. libnfs would give that listing from its cache, with the
++// subfolder's old time, where its directory cache is on.
++TEST_F(TestNfsListing, AListingGivesASubfoldersTimeAsTheServerHasItNow)
++{
++  ASSERT_TRUE(XFILE::CDirectory::Create(URIUtils::AddFileToFolder(m_write, "Folder/")));
++  const int64_t before{ListedTime("Folder")};
++  ASSERT_NE(0, before);
++
++  // The time listed has a second's resolution
++  std::this_thread::sleep_for(1100ms);
++  XFILE::CFile file;
++  ASSERT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(m_write, "Folder/added.txt"), true));
++  file.Close();
++
++  EXPECT_GT(ListedTime("Folder"), before);
++}
++
++namespace
++{
++//! Each 8 bytes of a test file hold their own offset
++char ByteAt(uint64_t offset)
++{
++  return static_cast<char>(((offset & ~UINT64_C(7)) >> (8 * (offset & 7))) & 0xff);
++}
++
++class CNFSFileUnderTest : public XFILE::CNFSFile
++{
++public:
++  //! The calls on the file's context that wait for an answer
++  int InFlight() { return nfs_queue_length(m_context->GetNfsContext()); }
++};
++} // namespace
++
++//! Files written and read as in TestNfsListing
++class TestNfsRead : public TestNfsListing
++{
++protected:
++  //! The test file's bytes from \p from to \p to
++  static std::vector<char> Bytes(uint64_t from, uint64_t to)
++  {
++    std::vector<char> data(to - from);
++    for (uint64_t offset = from; offset < to; ++offset)
++      data[offset - from] = ByteAt(offset);
++    return data;
++  }
++
++  //! Writes a test file of \p size bytes, returns its URL over NFS
++  std::string WriteFile(const std::string& name, uint64_t size)
++  {
++    const std::vector<char> data{Bytes(0, size)};
++    XFILE::CFile file;
++    if (!file.OpenForWrite(URIUtils::AddFileToFolder(m_write, name), true) ||
++        file.Write(data.data(), data.size()) != static_cast<ssize_t>(data.size()))
++      return {};
++    file.Close();
++    return URIUtils::AddFileToFolder(m_nfs, name);
++  }
++
++  //! Reads \p size bytes, or to the end of the file, and checks them against their offsets
++  static ::testing::AssertionResult ReadAndCheck(XFILE::CNFSFile& file, size_t size)
++  {
++    const int64_t position{file.GetPosition()};
++    std::vector<char> data(size);
++    const ssize_t read{file.Read(data.data(), size)};
++    if (read < 0)
++      return ::testing::AssertionFailure() << "read failed with " << read;
++    const int64_t expected{std::min<int64_t>(size, file.GetLength() - position)};
++    if (read != expected)
++      return ::testing::AssertionFailure() << "read " << read << " bytes at " << position
++                                           << " where " << expected << " were expected";
++    for (ssize_t i = 0; i < read; ++i)
++    {
++      if (data[i] != ByteAt(position + i))
++        return ::testing::AssertionFailure() << "wrong byte at " << position + i;
++    }
++    if (file.GetPosition() != position + read)
++      return ::testing::AssertionFailure() << "position " << file.GetPosition() << " after reading "
++                                           << read << " bytes at " << position;
++    return ::testing::AssertionSuccess();
++  }
++
++  // leaves reads to send ahead after the first reads of ReadsInWholeChunksKeepReadsInFlight, with
++  // chunks of up to 1 MiB
++  static constexpr uint64_t FILE_SIZE{6 * 1024 * 1024 + 1234};
++};
++
++TEST_F(TestNfsRead, ReadsInWholeChunksKeepReadsInFlight)
++{
++  const std::string url{WriteFile("file.bin", FILE_SIZE)};
++  ASSERT_FALSE(url.empty());
++  CNFSFileUnderTest file;
++  ASSERT_TRUE(file.Open(CURL(url)));
++  const size_t chunk{static_cast<size_t>(file.GetChunkSize())};
++
++  // one chunk, as a tag reader reads before it seeks, isn't read ahead
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  EXPECT_EQ(0, file.InFlight());
++  ASSERT_EQ(static_cast<int64_t>(2 * chunk), file.Seek(2 * chunk, SEEK_SET));
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  EXPECT_EQ(0, file.InFlight());
++
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  EXPECT_GT(file.InFlight(), 0);
++
++  while (file.GetPosition() < file.GetLength())
++    ASSERT_TRUE(ReadAndCheck(file, chunk));
++  std::vector<char> data(chunk);
++  EXPECT_EQ(0, file.Read(data.data(), chunk));
++  EXPECT_EQ(0, file.InFlight());
++}
++
++TEST_F(TestNfsRead, SmallReadsAreNotReadAhead)
++{
++  const std::string url{WriteFile("file.bin", FILE_SIZE)};
++  ASSERT_FALSE(url.empty());
++  CNFSFileUnderTest file;
++  ASSERT_TRUE(file.Open(CURL(url)));
++
++  ASSERT_TRUE(ReadAndCheck(file, static_cast<size_t>(file.GetChunkSize())));
++  ASSERT_TRUE(ReadAndCheck(file, 100));
++  ASSERT_TRUE(ReadAndCheck(file, 100));
++  EXPECT_EQ(0, file.InFlight());
++}
++
++TEST_F(TestNfsRead, SeeksAndReadsOfAnySizeGiveTheFilesBytes)
++{
++  const std::string url{WriteFile("file.bin", FILE_SIZE)};
++  ASSERT_FALSE(url.empty());
++  CNFSFileUnderTest file;
++  ASSERT_TRUE(file.Open(CURL(url)));
++  const size_t chunk{static_cast<size_t>(file.GetChunkSize())};
++
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  ASSERT_TRUE(ReadAndCheck(file, chunk / 2));
++  ASSERT_TRUE(ReadAndCheck(file, chunk * 3 / 2));
++  ASSERT_TRUE(ReadAndCheck(file, 100));
++  ASSERT_TRUE(ReadAndCheck(file, chunk * 4));
++
++  ASSERT_EQ(1000, file.Seek(1000, SEEK_SET));
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  ASSERT_EQ(static_cast<int64_t>(FILE_SIZE - 10), file.Seek(FILE_SIZE - 10, SEEK_SET));
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  ASSERT_EQ(static_cast<int64_t>(FILE_SIZE / 2), file.Seek(FILE_SIZE / 2, SEEK_SET));
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  ASSERT_EQ(static_cast<int64_t>(FILE_SIZE / 2 + 2 * chunk + 1), file.Seek(1, SEEK_CUR));
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++}
++
++// A file still being written, as a recording, is read past the size it had when it was opened
++TEST_F(TestNfsRead, ReadsGoOnPastTheSizeTheFileWasOpenedWith)
++{
++  const std::string url{WriteFile("file.bin", FILE_SIZE)};
++  ASSERT_FALSE(url.empty());
++  CNFSFileUnderTest file;
++  ASSERT_TRUE(file.Open(CURL(url)));
++  const size_t chunk{static_cast<size_t>(file.GetChunkSize())};
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++
++  const uint64_t grown{FILE_SIZE + 2 * chunk};
++  const std::vector<char> added{Bytes(FILE_SIZE, grown)};
++  XFILE::CFile writer;
++  ASSERT_TRUE(writer.OpenForWrite(URIUtils::AddFileToFolder(m_write, "file.bin"), false));
++  ASSERT_EQ(static_cast<int64_t>(FILE_SIZE), writer.Seek(0, SEEK_END));
++  ASSERT_EQ(static_cast<ssize_t>(added.size()), writer.Write(added.data(), added.size()));
++  writer.Close();
++
++  std::vector<char> data(chunk);
++  uint64_t offset{static_cast<uint64_t>(file.GetPosition())};
++  while (offset < grown)
++  {
++    const ssize_t read{file.Read(data.data(), chunk)};
++    ASSERT_GT(read, 0) << "at " << offset;
++    for (ssize_t i = 0; i < read; ++i)
++      ASSERT_EQ(ByteAt(offset + i), data[i]) << "at " << offset + i;
++    offset += read;
++  }
++  EXPECT_EQ(0, file.Read(data.data(), chunk));
++}
