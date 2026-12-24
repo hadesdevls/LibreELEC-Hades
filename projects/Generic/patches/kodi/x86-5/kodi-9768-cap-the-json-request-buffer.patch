@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec cadr <letrec@gmail.com>
+Date: Wed, 16 Dec 2026 07:57:52 +0000
+Subject: [PATCH] [TCPServer] Cap the JSON request buffer
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+CTCPClient::PushBuffer appended every byte of an unfinished request to
+m_buffer with no bound, so a peer could grow it forever with a request
+that never closes — memory exhaustion on the unauthenticated port. The
+websocket client already caps its buffer at maxBufferLength; raw TCP
+clients had no equivalent.
+
+The cap is checked as the buffer grows rather than per received chunk,
+so pipelined small requests sharing one read are not penalized. A
+client that exceeds it is dropped like any other backlogged peer.
+
+(cherry picked from commit d4a4406a32fc2b4057e0255662f017877784d3be)
+---
+ xbmc/network/TCPServer.cpp          |  6 ++++++
+ xbmc/network/test/TestTCPServer.cpp | 30 +++++++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/xbmc/network/TCPServer.cpp b/xbmc/network/TCPServer.cpp
+index 2778eb946679411448228ffd9fcc04b996542270..d47ea43e00b4c192e6b8d93db0e3d09d64839702 100644
+--- a/xbmc/network/TCPServer.cpp
++++ b/xbmc/network/TCPServer.cpp
+@@ -1046,6 +1046,12 @@ void CTCPServer::CTCPClient::PushBuffer(CTCPServer* host, const char* buffer, in
+     if (m_beginChar != 0)
+     {
+       m_buffer.push_back(c);
++      if (m_buffer.size() > maxBufferLength)
++      {
++        CLog::Log(LOGINFO, "JSONRPC Server: client buffer size {} exceeded", maxBufferLength);
++        RequestClose();
++        return;
++      }
+       if (inObject)
+       {
+         if (!inString)
+diff --git a/xbmc/network/test/TestTCPServer.cpp b/xbmc/network/test/TestTCPServer.cpp
+index 8d0255d7529ce681bc7219080246bc4f2b924e7c..1069b0bce9e579aeb335d1adb1c97e4687377790 100644
+--- a/xbmc/network/test/TestTCPServer.cpp
++++ b/xbmc/network/test/TestTCPServer.cpp
+@@ -385,6 +385,36 @@ TEST_F(TestTCPServer, AnIncompleteRequestHoldsNoWorker)
+   EXPECT_TRUE(ReadReply(client)) << "the request was not answered once complete";
+ }
+ 
++TEST_F(TestTCPServer, AnOversizedRequestIsDropped)
++{
++  const SOCKET client = Connect();
++  ASSERT_NE(INVALID_SOCKET, client);
++
++  // Never closed, so the partial request would be buffered forever
++  std::string request = R"({"jsonrpc":"2.0","id":"oversized")";
++  request.append(70 * 1024, 'x');
++  size_t sent = 0;
++  while (sent < request.size())
++  {
++    // The server may close before the rest is sent
++    const int written =
++        send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
++    if (written <= 0)
++      break;
++    sent += written;
++  }
++
++  // The server drops the connection rather than buffering it without bound
++  fd_set readable;
++  FD_ZERO(&readable);
++  FD_SET(client, &readable);
++  timeval wait{5, 0};
++  ASSERT_EQ(1, select(static_cast<int>(client) + 1, &readable, nullptr, nullptr, &wait))
++      << "the connection was not dropped";
++  char discarded[1];
++  EXPECT_LE(recv(client, discarded, sizeof(discarded), 0), 0) << "the connection was not dropped";
++}
++
+ TEST_F(TestTCPServer, APeerThatStopsReadingHoldsUpNoAnnouncement)
+ {
+   // The test environment never starts its announcement thread, so run one for this test
