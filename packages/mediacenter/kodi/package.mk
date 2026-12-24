@@ -167,8 +167,9 @@ configure_package() {
   # x86-2 is full at kodi-9992 (1.3.1); the series goes on in x86-3 from kodi-9001, applied after it.
   # x86-3 is full at kodi-9999 (2.0); the series goes on in x86-4 from kodi-9001, applied after it.
   # x86-4 is full at kodi-9999 (2.0); the series goes on in x86-5 from kodi-9001, applied after it.
+  # x86-5 is full at kodi-9995 (3.0); the series goes on in x86-6 from kodi-9001, applied after it.
   if [ "${TARGET_ARCH}" = "x86_64" ]; then
-    PKG_PATCH_DIRS+=" x86-2 x86-3 x86-4 x86-5"
+    PKG_PATCH_DIRS+=" x86-2 x86-3 x86-4 x86-5 x86-6"
   fi
 
   if [ "${KODI_OPTICAL_SUPPORT}" = yes ]; then
