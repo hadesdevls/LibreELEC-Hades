@@ -142,7 +142,7 @@ saved() {
     return 0
   fi
   mkdir -p "$into"
-  for f in README.txt LEEME.txt NO-ROOM.txt; do [ -f "$D/$f" ] && cp "$D/$f" "$into/"; done
+  for f in README.txt NO-ROOM.txt; do [ -f "$D/$f" ] && cp "$D/$f" "$into/"; done
   for f in $(ls "$D" 2>/dev/null | sed -n 's/^[Ss][Tt][Aa][Rr][Tt]-0*\([0-9]\{1,9\}\)$/\1 &/p' | sort -rn | awk '{ print $2 }'); do
     [ -d "$D/$f" ] || continue
     if [ "$(cat "$D/$f/.filtered" 2>/dev/null)" != "$FILTERED" ]; then
@@ -224,14 +224,6 @@ share() {
       echo "The log of Kodi is ${mb:-?} MB. A few MB take seconds; with debug logging on it can be hundreds of MB, which"
       echo "takes up to a few minutes. Open (or refresh) this folder again in a minute."
       echo "Nothing is sent anywhere: the log stays on this computer until you copy it."
-      echo
-      echo "Esto todavía no es el registro: es una nota de que se está haciendo uno nuevo."
-      echo
-      echo "LibreELEC Hades está pasando sus registros por el filtro que quita direcciones, nombres y contraseñas,"
-      echo "desde las $(date '+%T') (del $(date '+%F')): $name.zip estará aquí cuando esté listo, y esta nota ya no."
-      echo "El registro de Kodi ocupa ${mb:-?} MB. Unos pocos MB tardan segundos; con el registro de depuración puede"
-      echo "ocupar cientos de MB, que tardan hasta unos minutos. Vuelve a abrir (o actualiza) esta carpeta en un minuto."
-      echo "No se envía nada a ningún sitio: el registro se queda en este equipo hasta que lo copies."
     } > "$LOGS/$NOTE" 2>/dev/null && chmod 0644 "$LOGS/$NOTE" && NOTED=1
   fi
   # (createlog with a folder leaves its files there, as it wrote them, and packs nothing; the folder that it makes for

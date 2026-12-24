@@ -1,6 +1,5 @@
 LIBREELEC HADES  -  DIAGNOSTICS
 ===============================
-(Versión en español: LEEME.txt)
 
 While a file named DIAG-ON.TXT is at the top of this drive (the boot partition of LibreELEC Hades), LibreELEC
 Hades leaves in this folder what is needed to find out why something does not work on a PC. It changes no

@@ -25,7 +25,7 @@ makeinstall_target() {
      ${PKG_DIR}/scripts/shutdown.sh ${PKG_DIR}/scripts/redact.sh ${PKG_DIR}/scripts/redact-ids.awk ${PKG_DIR}/scripts/not-returned.awk ${PKG_DIR}/scripts/edid-path.awk \
      ${PKG_DIR}/scripts/codec-state.awk \
      ${PKG_DIR}/scripts/redact.sed ${PKG_DIR}/scripts/folder.sh ${PKG_DIR}/scripts/installer.sh \
-     ${PKG_DIR}/scripts/README.txt ${PKG_DIR}/scripts/LEEME.txt ${PKG_DIR}/scripts/NO-ROOM.txt \
+     ${PKG_DIR}/scripts/README.txt ${PKG_DIR}/scripts/NO-ROOM.txt \
      ${PKG_DIR}/scripts/perf.sh \
      ${INSTALL}/usr/lib/hades-diag
   # (the report made on demand and the log of the share Logfiles; the switch of the settings, which makes the

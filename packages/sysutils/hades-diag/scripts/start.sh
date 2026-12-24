@@ -28,7 +28,8 @@ gone=$(old_starts 7)
 old=
 grep -q '^# Hades test stick' /flash/mount-storage.sh 2>/dev/null && old=1
 new=1
-[ "$(cat $D/README.txt 2>/dev/null)" = "$(cat $L/README.txt)" ] && [ "$(cat $D/LEEME.txt 2>/dev/null)" = "$(cat $L/LEEME.txt)" ] && new=
+# (LEEME.txt: the note in Spanish that earlier versions left beside it)
+[ "$(cat $D/README.txt 2>/dev/null)" = "$(cat $L/README.txt)" ] && [ ! -e $D/LEEME.txt ] && new=
 if [ -n "$old$new$gone" ] && mount -o remount,rw /flash; then
   if [ -n "$old" ]; then
     rm -f /flash/mount-storage.sh
@@ -36,7 +37,7 @@ if [ -n "$old$new$gone" ] && mount -o remount,rw /flash; then
       grep -q '^# Hades test stick' $D/$f 2>/dev/null && rm -f $D/$f
     done
   fi
-  [ -n "$new" ] && mkdir -p $D && cp $L/README.txt $L/LEEME.txt $D/
+  [ -n "$new" ] && mkdir -p $D && cp $L/README.txt $D/ && rm -f $D/LEEME.txt
   for k in $gone; do rm -rf $D/$k; done
   mount -o remount,ro /flash
 fi

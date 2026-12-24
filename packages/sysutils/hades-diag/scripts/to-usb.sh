@@ -220,23 +220,15 @@ why() {
   case $1 in
     10) echo "There was nothing to copy: the diagnostics are off on that PC, or have saved nothing yet. Turn them on (the
 setting \"Save diagnostics at every start\" of LibreELEC Hades, in System, or the box \"Save diagnostics there\" of the
-installer when you install or update), start the PC, wait five minutes, and plug this drive in again.|No había nada
-que copiar: el diagnóstico está apagado en ese PC, o todavía no ha guardado nada. Enciéndelo (el ajuste \"Guardar el
-diagnóstico en cada arranque\" de LibreELEC Hades, en Sistema, o la casilla \"Guardar diagnóstico ahí\" del instalador
-al instalar o actualizar), arranca el PC, espera cinco minutos y vuelve a conectar esta unidad." ;;
-    11) echo "This drive cannot be used for it: it has to be a USB drive that the system mounts with writing allowed.|Esta
-unidad no sirve para eso: tiene que ser una unidad USB que el sistema monte con escritura." ;;
-    12) echo "There is not enough room on this drive.|No hay sitio suficiente en esta unidad." ;;
+installer when you install or update), start the PC, wait five minutes, and plug this drive in again." ;;
+    11) echo "This drive cannot be used for it: it has to be a USB drive that the system mounts with writing allowed." ;;
+    12) echo "There is not enough room on this drive." ;;
     13) echo "What was read back from this drive was not what had been written: the drive may be failing. Nothing was left
-on it: try another drive.|Lo que se releyó de esta unidad no era lo que se había escrito: puede que la unidad falle. No
-se dejó nada en ella: prueba con otra." ;;
-    14) echo "The copy could not be written to this drive. Nothing was left on it.|No se pudo escribir la copia en esta
-unidad. No se dejó nada en ella." ;;
-    15) echo "The PC was busy writing its diagnostics, or another copy, for too long. Plug this drive in again.|El PC
-estuvo demasiado tiempo escribiendo su diagnóstico, u otra copia. Vuelve a conectar esta unidad." ;;
-    16) echo "The PC did not have enough free memory for the copy.|El PC no tenía memoria libre suficiente para la
-copia." ;;
-    *) echo "Something went wrong ($1).|Algo salió mal ($1)." ;;
+on it: try another drive." ;;
+    14) echo "The copy could not be written to this drive. Nothing was left on it." ;;
+    15) echo "The PC was busy writing its diagnostics, or another copy, for too long. Plug this drive in again." ;;
+    16) echo "The PC did not have enough free memory for the copy." ;;
+    *) echo "Something went wrong ($1)." ;;
   esac
 }
 
@@ -264,13 +256,9 @@ auto() {
   fi
   echo "$dev: not copied (exit status $status)"
   text=$(why $status)
-  { echo "LibreELEC Hades did not copy its diagnostics to this drive. (En español, más abajo.)"
+  { echo "LibreELEC Hades did not copy its diagnostics to this drive."
     echo
-    echo "${text%%|*}"
-    echo
-    echo "LibreELEC Hades no copió su diagnóstico a esta unidad."
-    echo
-    echo "${text#*|}"
+    echo "$text"
   } > "$m/$into/NOT-COPIED.txt" 2>/dev/null && sync -f "$m/$into" 2>/dev/null
   exit $status
 }

@@ -140,7 +140,7 @@ look() {
         for k in $GONE; do rm -rf $D/$k; done
         rm -f $D/NO-ROOM.txt
         [ "$(cat $D/README.txt 2>/dev/null)" = "$(cat $L/README.txt)" ] || cp $L/README.txt $D/
-        [ "$(cat $D/LEEME.txt 2>/dev/null)" = "$(cat $L/LEEME.txt)" ] || cp $L/LEEME.txt $D/
+        rm -f $D/LEEME.txt
         grep -q '^kind: ' $D/$H/start.txt || echo "kind: a start of the boot entry Installer" >> $D/$H/start.txt
         mkdir -p $D/$H/installer
         this_build > $D/$H/installer/build.txt
