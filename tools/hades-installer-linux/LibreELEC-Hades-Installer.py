@@ -6,6 +6,7 @@
 '''LibreELEC Hades installer for Linux: writes an image of LibreELEC Hades to a USB drive or a memory card, updates
 LibreELEC Hades on a drive with the update file of a release (.tar), keeping its settings, and downloads a release.
 
+       python3 LibreELEC-Hades-Installer.py            (its window; with no screen or no Tk, a menu in the terminal)
   sudo python3 LibreELEC-Hades-Installer.py write  [IMAGE] [--to DEVICE] [--diagnostics] [--secure-boot]
   sudo python3 LibreELEC-Hades-Installer.py update [FILE.tar] [--to DEVICE] [--secure-boot]
   sudo python3 LibreELEC-Hades-Installer.py forget [--to DEVICE | --all]
@@ -33,7 +34,7 @@ Only Python 3.8 or newer and its standard library; the programs mount, umount an
 ext4, vfat and squashfs of the kernel; and, for --secure-boot of write, the program openssl of the system, which makes
 the key (without it, that option says so and nothing is written; everything else works). Nothing runs in the
 background and nothing is installed: the program does what it is asked, says it, and ends. It goes to the network
-only for "download", and only to the release page of LibreELEC Hades on GitHub (over HTTPS, following redirects only
+only for "download" (or its page in the window), and only to the release page of LibreELEC Hades on GitHub (over HTTPS, following redirects only
 to GitHub's hosts of the files of a release; through the HTTPS proxy that the environment names, https_proxy, when it
 names one).
 
@@ -95,6 +96,12 @@ What it checks:
     entry that names only the device is not taken), read back, and the PC is restarted after a question. No entry is
     made or changed and the boot order is not touched; where no entry names it, nothing is changed.
 
+The window (Tk, on X11 or on Wayland through its X server) has no rights of its own: it shows, and a second run of this
+same file does what is asked, as root by pkexec, which is the program of the system that asks for it (this one never sees
+a password; where there is no pkexec, the window says what to type in a terminal). That run takes a closed list of
+commands and values by its standard input, looks at the drive by itself, and works only on the one that was shown: the
+same model, serial number, size and place. It says what will be erased and waits for the same word as in a terminal.
+
 What only reads (the drive is opened for reading, by a descriptor that cannot write, and nothing of it is mounted):
   - this-pc: the graphics, what each display declares (its EDID, as the kernel keeps it in /sys/class/drm) and how this PC
     starts, and what LibreELEC Hades gives with them: what is not known is said as not read. It needs no rights;
@@ -113,6 +120,7 @@ And what puts a drive of LibreELEC Hades right, or takes it off, once the drive 
 import array
 import base64
 import binascii
+import contextlib
 import calendar
 import errno
 import fcntl
@@ -125,8 +133,11 @@ import json
 import math
 import os
 import pwd
+import queue
 import re
+import shlex
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -134,12 +145,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import unicodedata
 import uuid
+import zlib
 
 PROGRAM_VERSION = '2.0'
 
@@ -272,8 +285,14 @@ class Stop(Exception):
     '''Something that ends what was asked, with what the person is told (already in their language).'''
 
 
+FRONT = None  # (the window that this program works for: Front)
+
+
 def say(text=''):
-    print(text, flush=True)
+    if FRONT:
+        FRONT.tell(say=text)
+    else:
+        print(text, flush=True)
 
 
 # The log, as the installer for Windows keeps it (Model.cs, Log): LibreELEC-Hades-Installer.log next to this program, or
@@ -354,7 +373,9 @@ def log_open(folders=None):
             except OSError:
                 pass
         user, group = os.environ.get('SUDO_UID', ''), os.environ.get('SUDO_GID', '')
-        if os.geteuid() == 0 and st.st_uid == 0 and st.st_size == 0 and user.isdigit() and group.isdigit():
+        if not user and os.environ.get('PKEXEC_UID', '').isdigit():
+            user, group = os.environ['PKEXEC_UID'], '-1'
+        if os.geteuid() == 0 and st.st_uid == 0 and st.st_size == 0 and user.isdigit() and re.fullmatch(r'-1|[0-9]+', group):
             try:
                 os.fchown(fd, int(user), int(group))
             except OSError:
@@ -384,6 +405,8 @@ def log_says_why():
 
 
 def ask(prompt):
+    if FRONT:
+        return FRONT.ask(prompt).strip()
     try:
         return input(prompt).strip()
     except EOFError:
@@ -399,8 +422,11 @@ def plain(word):
 
 def ask_word(text, words):
     '''Whether the person types one of words (case and accents do not matter) after text.'''
-    say(text)
-    answer = plain(ask('> '))
+    if FRONT:
+        answer = plain(FRONT.ask(text, [plain(w) for w in words]))
+    else:
+        say(text)
+        answer = plain(ask('> '))
     return answer != '' and answer in [plain(w) for w in words]
 
 
@@ -408,6 +434,8 @@ def ask_yes(text):
     '''Whether the person answers yes: yes or y, or the word of the language for it, or its first letter.'''
     # Translators: the word for yes that the person can type to answer, in small letters (one word)
     word = T('yes')
+    if FRONT:
+        return FRONT.ask(text, yes=True) == 'yes'
     return ask_word(text, ('yes', 'y', word, word[:1]))
 
 
@@ -2705,6 +2733,9 @@ class Progress:
     def __call__(self, stage, done, total):
         '''stage: what is being done, with its markers for the percentage, what is done and the whole ({0}, {1}, {2}), in
         the language of the person (T).'''
+        if FRONT:
+            FRONT.progress(stage, done, total)
+            return
         now = time.monotonic()
         if stage != self.stage or done >= total or now - self.last >= (1 if self.tty else 15):
             self.last = now
@@ -2752,6 +2783,8 @@ def choose_disk(disks, problem_of, wanted, refused):
         name = os.path.basename(os.path.realpath(wanted)) if wanted.startswith('/dev/') else wanted
         for d in disks:
             if d.name == name:
+                if FRONT and not FRONT.is_shown(d):
+                    raise Stop(T('The disk has changed since you chose it. Nothing was written: choose it again.'))
                 p = problem_of(d)
                 if p:
                     raise Stop(refused(d.path, p))
@@ -2772,9 +2805,12 @@ def choose_disk(disks, problem_of, wanted, refused):
     return usable[int(answer) - 1]
 
 
-def show_disk(d):
+def show_disk(d, gone=()):
     '''The disk as a person tells it apart: its path, size, model, serial number and kind, and each partition with its
-    size, file system, label and where it is mounted.'''
+    size, file system, label and where it is mounted. gone: the partitions that are erased (a window marks them).'''
+    if FRONT:
+        FRONT.tell(card=disk_card(d, gone))
+        return
     say(d.title())
     for p in d.partitions:
         mounted = [m for m, s in d.mounts if s == p.path]
@@ -2808,6 +2844,17 @@ def find_file(arg, patterns, missing):
         if not os.path.isfile(arg):
             raise Stop(F('There is no file {0}.', arg))
         return os.path.abspath(arg)
+    path = newest_file(patterns)
+    if not path:
+        raise Stop(missing)
+    if not ask_yes(F('Use {0}? (yes/no)', path)):
+        raise Stop(T('Cancelled: give the path of the file.'))
+    return path
+
+
+def newest_file(patterns):
+    '''The newest file that one of patterns matches in the current folder, the folder of this program or ~/Downloads; None
+    where there is none.'''
     found = []
     folders = [os.getcwd(), os.path.dirname(os.path.abspath(__file__))]
     user = os.environ.get('SUDO_USER')
@@ -2820,12 +2867,7 @@ def find_file(arg, patterns, missing):
                     found.append(os.path.join(folder, name))
         except OSError:
             pass
-    if not found:
-        raise Stop(missing)
-    path = max(found, key=os.path.getmtime)
-    if not ask_yes(F('Use {0}? (yes/no)', path)):
-        raise Stop(T('Cancelled: give the path of the file.'))
-    return path
+    return max(found, key=os.path.getmtime) if found else None
 
 
 def check_file(path, roots=None, fd=None):
@@ -2865,10 +2907,11 @@ def open_image(path):
 def checked_image(arg, command):
     '''(its path, Image, Vouch) of the image named arg, or of the one that is found here, once it is checked and the person
     goes on with it. command: its name, for the log.'''
-    path = find_file(arg, [r'LibreELEC-Hades-.*\.img\.gz', r'LibreELEC-Hades-.*\.img'],
-                     T('No image was found here: give its path, or download one first ("download").'))
-    image = open_image(path)
-    v = check_file(path, fd=image.fd)
+    with own_files():
+        path = find_file(arg, [r'LibreELEC-Hades-.*\.img\.gz', r'LibreELEC-Hades-.*\.img'],
+                         T('No image was found here: give its path, or download one first ("download").'))
+        image = open_image(path)
+        v = check_file(path, fd=image.fd)
     # (from here on every read of the image is a read of the file that was checked, whole: the scan, what Secure Boot
     # reads again, and the write)
     image.bind(v.hash)
@@ -2960,7 +3003,7 @@ def command_write(args):
     patches = ident + patches
     say()
     say(T('This drive will be ERASED, whole, and left for LibreELEC Hades alone:'))
-    show_disk(d)
+    show_disk(d, d.partitions)
     if inside(d):
         say(T('Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.')
             if plan.ids.others else
@@ -6070,18 +6113,19 @@ def renew_drive(d, system, storage, sys_part, store_part, serial, fs, still):
 def command_update(args):
     tar_arg, to, secure = args.get('file'), args.get('to'), bool(args.get('secure_boot'))
     need_root()
-    tar = find_file(tar_arg, [r'LibreELEC-Hades-.*\.tar'],
-                    T('No update file was found here: give its path, or download one first ("download").'))
-    if not tar.endswith('.tar'):
-        raise Stop(T('An update is the .tar file of a release.'))
-    say(F('Checking {0}...', os.path.basename(tar)))
-    # (what is checked is what is copied: the file stays open, and it is copied from there)
-    try:
-        tar_fd = os.open(tar, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError as e:
-        raise Stop(F('There is no file {0}.', tar) if e.errno == errno.ENOENT else
-                   F('{0} cannot be read: {1}', tar, e.strerror))
-    v = vouch(tar, fd=tar_fd)
+    with own_files():
+        tar = find_file(tar_arg, [r'LibreELEC-Hades-.*\.tar'],
+                        T('No update file was found here: give its path, or download one first ("download").'))
+        if not tar.endswith('.tar'):
+            raise Stop(T('An update is the .tar file of a release.'))
+        say(F('Checking {0}...', os.path.basename(tar)))
+        # (what is checked is what is copied: the file stays open, and it is copied from there)
+        try:
+            tar_fd = os.open(tar, os.O_RDONLY | os.O_CLOEXEC)
+        except OSError as e:
+            raise Stop(F('There is no file {0}.', tar) if e.errno == errno.ENOENT else
+                       F('{0} cannot be read: {1}', tar, e.strerror))
+        v = vouch(tar, fd=tar_fd)
     for line in vouch_text(v):
         say('  ' + line)
     if v.bad and not v.signed:
@@ -6336,6 +6380,8 @@ def command_download(args):
             raise Stop(F('{0} is not one of the releases offered.', wanted))
         r = chosen[0]
     else:
+        if FRONT:
+            FRONT.tell(releases=[[r['version'], r.get('notes') or '', human((r.get('image') or r['file'])['size'])] for r in releases])
         answer = ask(T('Number of the release (Enter: the newest):') + ' ')
         if answer and (not answer.isdigit() or not 1 <= int(answer) <= len(releases)):
             raise Stop(T('Cancelled.'))
@@ -6388,6 +6434,8 @@ def command_download(args):
     log(f'download: {r["version"]} ({f["name"]}, {f["size"]} bytes, SHA-256 {f["sha256"]}) into {folder}, with ' +
         (', '.join(name for name, _ in keep) or 'nothing signed next to it'))
     say(F('Done: {0}, its size and SHA-256 those of the signed list.', dest))
+    if FRONT:
+        FRONT.tell(file=dest)
     me = os.path.basename(__file__)
     say(F('Next: sudo python3 {0} {1} "{2}"', me, "write" if kind == "image" else "update", dest))
     return 0
@@ -7773,10 +7821,11 @@ def command_check(args):
     '''check [IMAGE] [--to DEVICE]: what DriveCheck finds; 0 where everything is in its place, 1 where it can be repaired.'''
     facts, path = None, args.get('file')
     if path:
-        path = find_file(path, (), '')
-        image = open_image(path)
-        say(F('Checking {0}...', os.path.basename(path)))
-        v = vouch(path, fd=image.fd)
+        with own_files():
+            path = find_file(path, (), '')
+            image = open_image(path)
+            say(F('Checking {0}...', os.path.basename(path)))
+            v = vouch(path, fd=image.fd)
         image.bind(v.hash)
         try:
             facts = image_facts(image, os.path.basename(path), v.signed)
@@ -7812,6 +7861,9 @@ def command_check(args):
 
 
 def show_check(c):
+    if FRONT:
+        FRONT.tell(rows=[[r.name, r.text, r.broken] for r in c.rows], broken=c.broken)
+        return
     say()
     for r in c.rows:
         say(('! ' if r.broken else '  ') + r.name)
@@ -7958,6 +8010,12 @@ class as_person:
             os.seteuid(0)
             os.setegid(self.was[0])
             os.setgroups(self.was[1])
+
+
+def own_files():
+    '''For a window: its half opens the files of the person as the person (a folder that root may not read, or that the person
+    may not). A command that is typed opens them as whoever types it.'''
+    return as_person() if FRONT else contextlib.nullcontext()
 
 
 def command_diagnostics(args):
@@ -8258,7 +8316,7 @@ def command_repair(args):
     diagnostics = bool(args.get('diagnostics')) or switch == 'on'
     patches = repair_patches(plan, serial, fs, inside(d), choices, diagnostics, build)
     say()
-    show_disk(d)
+    show_disk(d, [sys_part])
     say()
     say(sentences(T('Its system partition is written again from the image. What you put in that partition by hand is lost.'),
                   T('Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.')))
@@ -8504,7 +8562,7 @@ def command_remove(args):
         raise Stop(F('{0}: {1}', d.path, writable_problem(d, 0)))
     gone = [p for p in d.partitions if r.whole or p.start in (r.found[0][0], r.found[1][0])]
     say()
-    show_disk(d)
+    show_disk(d, gone)
     say()
     say(T('The whole disk is erased, with these partitions:') if r.whole else T('These partitions are deleted:'))
     for p in gone:
@@ -8592,6 +8650,3701 @@ def remove_two(d, r, gone, look):
         for h in held:
             os.close(h)
     return T('Its space is free: the disks program of this system can use it for a partition.')
+
+
+# ------------------------------------------------------------------------------------------------- the two halves of the window
+# The window runs as the person who opened it, never as root, and does nothing to a drive. What it is asked for is done by
+# this same program, started again as
+#     <python> -I <this file> --half
+# with the rights of root (pkexec: the system asks for them, with its own window) only for what needs them, and only while it
+# lasts. That other half runs the command of HALF that it is given, as when it is typed: it lists the disks, checks the image,
+# asks, and looks at the drive once more before it writes. What the window sends is a line of JSON, and nothing in it is taken
+# as true: the command is one of the table and has only the values of its row; a file is opened as the person who asks; and the
+# drive has to be the one that the window showed (disk_shown), or nothing is done. What it says, asks and shows goes back in
+# lines of JSON (FRONT), and the answers to what it asks come in others.
+
+# command: (needs root, may be stopped: it writes to no drive, its values)
+HALF = {'write': (True, False, ('file', 'to', 'secure_boot', 'diagnostics')),
+        'repair': (True, False, ('file', 'to', 'diagnostics')), 'update': (True, False, ('file', 'to', 'secure_boot')),
+        'remove': (True, False, ('to',)), 'check': (True, True, ('file', 'to')),
+        'diagnostics': (True, True, ('to', 'folder')), 'boot-next': (True, False, ()),
+        'download': (False, True, ('version', 'folder'))}
+HALF_LINE = 65536
+
+
+def disk_shown(d):
+    '''What tells the disk d apart, as a window showed it: another half that lists the same disk gives the same.'''
+    return {'name': d.name, 'size': d.size, 'model': d.model, 'serial': d.serial, 'transport': d.transport, 'seq': d.seq}
+
+
+def drive_line(d):
+    '''How the disk d is connected, for its card.'''
+    if d.transport == 'mmc':
+        return T('SD card') if d.mmc_type == 'SD' else T('MMC card')
+    return TRANSPORT_NAMES.get(d.transport, '') if d.transport == 'usb' else \
+        listed(*[x for x in (T('Internal disk'), TRANSPORT_NAMES.get(d.transport, '')) if x])
+
+
+def disk_card(d, gone=()):
+    '''The disk d as its card says it, in the order of the installer for Windows and of the one of the image: model, how it is
+    connected, size, serial number, and its partitions, with those that are erased (gone).'''
+    return {'path': d.path, 'model': d.model or d.path, 'link': drive_line(d), 'size': human(d.size),
+            'serial': F('Serial number: {0}', d.serial) if d.serial else T('Serial number: not reported by this drive'),
+            'parts': [[F('Partition {0}: {1}, {2}', p.number, human(p.size), p.label or p.fstype or '-'), p in gone]
+                      for p in d.partitions]}
+
+
+def half_request(line):
+    '''(command, its values, the disk that the window showed or None, the language) of the line that a window sends; a
+    ValueError for anything that is not one.'''
+    asked = json.loads(line)
+    if not isinstance(asked, dict) or set(asked) - {'command', 'args', 'disk', 'language'}:
+        raise ValueError('not a request')
+    command, args, disk, language = asked.get('command'), asked.get('args', {}), asked.get('disk'), asked.get('language')
+    if not isinstance(command, str) or command not in HALF or language not in LANGUAGES or not isinstance(args, dict):
+        raise ValueError('not a command of a window')
+    for k, v in args.items():
+        good = (isinstance(v, bool) if k in ('secure_boot', 'diagnostics') else isinstance(v, str) and 0 < len(v) <= 4096 and
+                '\0' not in v and
+                (os.path.isabs(v) if k in ('file', 'folder') else re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z .+_-]*', v)))
+        if k not in HALF[command][2] or not good:
+            raise ValueError(f'not a value of {command}: {k}')
+    if 'to' in HALF[command][2]:
+        kinds = {'name': str, 'size': int, 'model': str, 'serial': str, 'transport': str, 'seq': str}
+        if (not isinstance(disk, dict) or set(disk) != set(kinds) or any(type(disk[k]) is not t for k, t in kinds.items()) or
+                args.get('to') != disk['name']):
+            raise ValueError('no drive')
+    elif disk is not None:
+        raise ValueError(f'{command} takes no drive')
+    return command, args, disk, language
+
+
+class Front:
+    '''The window that asked for this half: what is said goes to it, and its answers come back. A window that is gone is
+    not waited for, and does not stop a write: what was confirmed goes on to its end.'''
+
+    def __init__(self, source, out, disk=None, stops=False):
+        self.source, self.out, self.disk, self.stops = source, out, disk, stops
+        self.answers, self.last, self.lock = queue.Queue(), 0, threading.Lock()
+
+    def listen(self):
+        '''The thread that reads what the window sends, to the end of it.'''
+        for line in iter(lambda: self.source.readline(HALF_LINE), b''):
+            try:
+                said = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(said, dict) and isinstance(said.get('answer'), str):
+                self.answers.put(said['answer'])
+            elif said == {'stop': True}:
+                self.stop()
+        self.answers.put(None)
+        self.stop()  # (nobody is there to read what it finds)
+
+    def stop(self):
+        '''Once: another one, in the middle of what it does when it is stopped, would leave that half done.'''
+        if self.stops:
+            self.stops = False
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+    def tell(self, **what):
+        with self.lock:
+            try:
+                self.out.write((json.dumps(what) + '\n').encode())
+                self.out.flush()
+            except (OSError, ValueError):
+                pass
+
+    def ask(self, text, words=None, yes=False):
+        '''What the person answers to text; '' where there is nobody. words: those that go on, any of them; yes: a question of
+        yes or no.'''
+        self.tell(ask=text, words=words, yes=yes)
+        said = self.answers.get()
+        if said is None:
+            self.answers.put(None)
+        return said or ''
+
+    def progress(self, stage, done, total):
+        now = time.monotonic()
+        if done >= total or now - self.last >= 0.1:
+            self.last = now
+            part = done / total if total else 1
+            self.tell(part=round(part, 4), text=fill(stage, int(100 * part), human(done), human(total)))
+
+    def is_shown(self, d):
+        '''Whether d is the drive that the window showed: everything that it said of it holds.'''
+        now = disk_shown(d)
+        return self.disk is not None and all(now[k] == v for k, v in self.disk.items() if v or k in ('name', 'size'))
+
+
+def half_main():
+    '''The half that does it, for the window at the other end of its standard input and output.'''
+    global FRONT, LANGUAGE
+    # (what this program runs, or a warning of it, must not get into what the window reads)
+    source, out = os.fdopen(os.dup(0), 'rb'), os.fdopen(os.dup(1), 'wb')
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    os.dup2(2, 1)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        command, args, disk, LANGUAGE = half_request(source.readline(HALF_LINE))
+    except (ValueError, RecursionError) as e:
+        print(f'--half: {e}: it is for the window of this program', file=sys.stderr)
+        return 2
+    FRONT = Front(source, out, disk, HALF[command][1])
+    try:
+        threading.Thread(target=FRONT.listen, daemon=True).start()
+        rc = run_command(command, args)
+        FRONT.stops = False
+    except KeyboardInterrupt:
+        rc = 1
+    FRONT.tell(end=rc, log=_LOG_PATH[0] if _LOG_PATH else '')
+    return rc
+
+
+def trusted_python():
+    '''The Python that a half with the rights of root runs with: this one, or that of the system where somebody other than
+    root could change this one (one in the folder of a person).'''
+    for path in (sys.executable, '/usr/bin/python3'):
+        real = os.path.realpath(path) if path else ''
+        try:
+            st = os.stat(real)
+        except (OSError, ValueError):
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022 and os.access(real, os.X_OK):
+            return real
+    return '/usr/bin/python3'
+
+
+def typed_command(command, args, root=None):
+    '''The command as the person can type it in a terminal, whole: the same thing, without the window.'''
+    out = (['sudo'] if (HALF[command][0] if root is None else root) else []) + ['python3', os.path.abspath(__file__), command]
+    if args.get('file'):
+        out.append(args['file'])
+    if args.get('to'):
+        out += ['--to', '/dev/' + args['to']]
+    for k in ('version', 'folder'):
+        if args.get(k):
+            out += ['--' + k, args[k]]
+    out += ['--' + k.replace('_', '-') for k in ('secure_boot', 'diagnostics') if args.get(k)]
+    return ' '.join(shlex.quote(x) for x in out + (['--language', LANGUAGE] if LANGUAGE != 'en' else []))
+
+
+class Half:
+    '''A half at work, seen from the window. told(dict) gets each line of it, from a thread of its own; the last one is
+    {'end': its exit status}, or {'refused': True} where the person did not give the rights that it needs, or {'cannot': True}
+    where this system has no way to ask for them.'''
+
+    def __init__(self, command, args, disk, told, asks=None):
+        self.told, self.ended = told, False
+        run = [trusted_python() if HALF[command][0] else sys.executable, '-I', os.path.abspath(__file__), '--half']
+        if HALF[command][0] and os.geteuid() != 0:
+            asks = shutil.which('pkexec') if asks is None else asks
+            if not asks:
+                self.process = None
+                told({'cannot': True})
+                return
+            run = [asks, '--disable-internal-agent'] + run
+        self.process = subprocess.Popen(run, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.send({'command': command, 'args': args, 'disk': disk, 'language': LANGUAGE})
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self):
+        for line in self.process.stdout:
+            try:
+                said = json.loads(line)
+            except ValueError:
+                continue
+            self.ended = self.ended or 'end' in said
+            self.told(said)
+        rc = self.process.wait()
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        if not self.ended:
+            # (pkexec: 126, the person closed its window or may not; 127, there is nobody to ask, or it could not)
+            self.told({'refused': True} if rc == 126 else {'cannot': True} if rc == 127 else {'end': rc or 1, 'log': ''})
+
+    def send(self, what):
+        try:
+            self.process.stdin.write((json.dumps(what) + '\n').encode())
+            self.process.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+    def answer(self, text):
+        self.send({'answer': text})
+
+    def stop(self):
+        self.send({'stop': True})
+
+
+# ------------------------------------------------------------------------------------------------- the menu
+# With no command and no window (no display, no Tk, or as root), in a terminal: a menu with what the program does. What is
+# chosen is the command itself, which is shown, run in this terminal: by sudo where it needs the rights of root.
+
+def menu():
+    '''The menu, to its end.'''
+    can = [(T('Install Hades on a drive, erasing it'), 'write'), (T('Update Hades on a drive from an image'), 'repair'),
+           (T('Copy an update file to a drive'), 'update'), (T('Download LibreELEC Hades'), 'download'),
+           (T('What you will have on this PC'), 'this-pc'), (T('Check and repair'), 'check'),
+           (T('Save the diagnostics here'), 'diagnostics'), (T('Remove LibreELEC Hades'), 'remove'),
+           (T('Restart into LibreELEC Hades'), 'boot-next')]
+    while True:
+        say()
+        say(f'LibreELEC Hades {PROGRAM_VERSION}')
+        say()
+        for i, (name, _) in enumerate(can):
+            say(f'  [{i + 1}] {name}')
+        say()
+        answer = ask(T('Number (Enter: leave):') + ' ')
+        if not answer:
+            return 0
+        if not answer.isdigit() or not 1 <= int(answer) <= len(can):
+            continue
+        command, args = can[int(answer) - 1][1], {}
+        if command in ('write', 'repair', 'update'):
+            path = ask(T('File (Enter: the newest one that is here or in Downloads):') + ' ').strip('\'"')
+            if path:
+                args['file'] = os.path.abspath(os.path.expanduser(path))
+        for option, name in (('secure_boot', T('Start with Secure Boot')), ('diagnostics', T('Save diagnostics'))):
+            if command == 'write' and ask_yes(F('{0}? (yes/no)', name)):
+                args[option] = True
+        run_typed(command, args)
+
+
+def run_typed(command, args, run=None):
+    '''Runs the command in this terminal, by sudo where it needs it, and shows it as it can be typed.'''
+    root = command != 'this-pc' and HALF[command][0] and os.geteuid() != 0
+    by = [shutil.which('sudo') or shutil.which('pkexec')] if root else []
+    line = typed_command(command, args, root)
+    say()
+    say('$ ' + line)
+    say()
+    if root and not by[0]:
+        say(T('This needs the rights of root: run it with sudo.'))
+        return
+    # (Ctrl+C is for the command, which says what it leaves; this menu goes on)
+    before = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        (run or subprocess.call)(by + [trusted_python()] + shlex.split(line)[2 if root else 1:])
+    except OSError as e:
+        say(str(e))
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+WINDOW_PACKAGES = 'python3-tk (Debian, Ubuntu, Mint), python3-tkinter (Fedora), python-tk / tk (Arch), python3-tk (openSUSE)'
+
+
+def start(args):
+    '''The program with no command: its window, else its menu, else its help.'''
+    if os.geteuid() != 0 and (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        try:
+            return command_window(args)
+        except NoWindow as e:
+            log(f'no window: {e}')
+            why = e.said
+    else:
+        why = ''
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        if why:
+            say(why)
+        try:
+            return menu()
+        except KeyboardInterrupt:
+            say()
+            return 0
+    if why:
+        say(why)
+    say(usage())
+    return 2
+
+
+# ------------------------------------------------------------------------------------------------- the window
+# With Tk, on X11 and on Wayland (through its X server): what the installer for Windows has, with the same words, colours and
+# order. It only shows and asks: a half of this program does what is asked (Half). The disks, the image and this PC are read
+# in threads of their own, and nothing is looked at again and again: the kernel says when a drive comes or goes.
+
+WINDOW_WIDE, WINDOW_HIGH, RAIL_WIDE, HERO_WIDE = 1136, 700, 148, 318
+SCALES = (100, 125, 150, 175, 200)
+LIGHT = {'back': '#EFEEE9', 'rail': '#E5E4DE', 'surface': '#FFFFFF', 'surface2': '#F4F3EF', 'text': '#0B0B0D', 'soft': '#45474E',
+         'faint': '#5E616A', 'quiet': '#EEEEEE', 'main': '#0B0B0D', 'main_on': '#2A2B2F', 'main_text': '#F7F6F2',
+         'focus': '#B07014', 'warm': '#7D4D06', 'danger': '#A61E1E', 'off': '#6E7078'}
+DARK = {'back': '#0B0B0D', 'rail': '#101114', 'surface': '#15161A', 'surface2': '#1D1F24', 'text': '#F7F6F2', 'soft': '#C6C9D0',
+        'faint': '#9CA1AB', 'quiet': '#2A2B2F', 'main': '#F7F6F2', 'main_on': '#DDDCD8', 'main_text': '#0B0B0D',
+        'focus': '#FFDEB3', 'warm': '#FFDEB3', 'danger': '#FF968C', 'off': '#9CA1AB'}
+HERO = {'surface': '#000000', 'text': '#F7F6F2', 'soft': '#D6D8DD', 'faint': '#9CA1AB',
+        'main': '#F7F6F2', 'main_on': '#DDDCD8', 'main_text': '#0B0B0D', 'focus': '#FFDEB3', 'warm': '#FFDEB3', 'off': '#9CA1AB'}
+
+
+# ---- PICTURES: tools/hades-installer-linux/make-pictures.py writes them (not by hand)
+PICTURES = {
+    'eclipse': {
+        82: (
+            'iVBORw0KGgoAAAANSUhEUgAAATgAAAE0CAMAAACPY98jAAABgFBMVEXz8fDR0M+1srGgnp2Rjo6EgoJ5eHlxb3FoZ2lhYWNbW11WVlhSUVJNTlJKSUtG'
+            'RktDQkQ/P0M8PD45Oj43Nzk0NDgyMjQwMDQuLzAtLTEsLC0qKi4oKSsnJyolJigkJCgiIyUhIiYgISMfICQeHyIdHiEdHR4cHSAbHCAaGx8ZGh4aGhoY'
+            'GRwXGBoXFxgWFxkVFhgUFRcTFBYUFBUTExQSExUSEhMREhQREREQERMQEBIPEBIPDxEPDxAODxEODg8NDg8NDQ4MDQ4MDA0MDAwMCw0LDA0LCwwLCwsK'
+            'CwwKCgsKCgoKCQoJCgsJCQsJCQoJCQkICQoJCAoICAoICAkICAgIBwgHCAkHBwkHBwgHBwcGBwgHBgcGBggGBgcGBgYGBgUGBQUFBgYFBQcFBQYFBQUF'
+            'BQQFBAYEBQUEBAYEBAUEBAQDBAQEBAMEAwQDAwQDAwMDAwIDAgMCAwMCAgMCAgICAgECAQIBAgIBAQIBAQEBAQAAAQEBAAEAAAEAAABVhx/7AAA1L0lE'
+            'QVR42u2dW08bWdaGDRiDDQ4BB2hzchw3BMxBGEuxLdpGsYwVosiauXATyY1EvrqKSnPR7ailuqq//q3TPpRNEuMDVM94Qwihe2a6n3nXetdae9euiD9d'
+            'Q63IFMEU3BTcFNwU3HRNwU3BTcFNwU3BTdcU3P8GOM8s13f1J/6BPqbgHoTW9T2NiDD1fPqEkX5NwSmddf2uBYs1Zz75p64FcAqOIWksnoukcFmhyr95'
+            '+IkYRZHu/y44zw5NgNbt6oTm2R9Ikz4Rl+cGI/d/DhwKyFORiVQMrR8uS4m+/3ymEXm28GQnYGYD8OpbnsSw/zyWG3menOZJCD5MzLE/YNE36i8F1ee7'
+            'tgf/F4PTVZqnSrTvEnMFmfrqmJ/2sPPdp9dd5Omx6QB1u/BhMWMwbfimjR/t9n1bLxf/RD83EB9S3pOhizxHiEp+6tEZfCIip82ABB79yGmbHyLNe/gG'
+            '/wNAuQ/efxs4JTZfqo0gNlqkJ03rBwv+pnv+2ktO/Pa/B5wnZS7LzQpQhNZp33cYRJBPCxd9/dBuyYcNj36DGO7NeE+S6yJPhU3KNN/ixkrD3NWBpWgx'
+            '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'),
+        110: (
+            'iVBORw0KGgoAAAANSUhEUgAAAaIAAAGcCAMAAACspVSAAAABgFBMVEXy8e/S0NC1s7Kgnp2Qjo2DgYJ5d3hwb3BoZ2lhYGJbWltVVlpSUVJMTVFJSEpF'
+            'RkpDQkQ/P0M8PD45Oj43Nzo0NDYxMjUvMDMuLjAsLTErLC0qKi4oKSwnKColJigkJCgiIyUhIiYgISMfICQeHyIdHiEdHR4cHSAbHB4aGx8ZGh0YGR0Z'
+            'GRoXGBsWFxkVFhkWFhcUFRcUFBUTFBYSExUTExQSEhMREhQQERMRERIQEBIPEBIPDxEPDxAODxAODg8NDg8NDQ4MDQ4MDA0LDA0LCw0LCwsLCgoKCwwK'
+            'CgsKCgoJCgsKCQkJCQsJCQoJCQkICQoJCAoICAoICAkIBwkICAgHCAkHBwkHBwgHBwcGBwgGBggHBgcGBgcHBgYGBgYFBgYFBQcFBQYGBgUFBgQFBQUF'
+            'BQQFBAQEBQUEBAYEBAUEBAQDBAQEBAMEAwQDAwQDAwMDAwIDAgICAwMCAgMCAgICAgECAQEBAgIBAQIBAQEAAQEBAQABAAEAAAEAAACp/DhVAABX7ElE'
+            'QVR42u19+09bydKteUMcQgiPxITwCAcSAoFgJGxkMBo/rv1DrHxX+jYjmRG6W0I6Gu2rK53Po3Pkn/yv365Xd/W2M8PDBuxxO5lJMjmPYWVVrVpVXZ1o'
+            'Dc8zP4nhl2AI0fAMIRpCNDxDiIZnCNEQouEZQjSEaHiGEA3PEKIhRMMzhGh4hhANIXrC03Q/jFpNfczP9T8dQvRE+DTxL4xJM2pF8h0AilryA/zJEKIn'
+            'wEeOwwK5xN8ZJAQnYpr1I1J9BxFEMA2Lg4YBatJ3BxB/6JfVf2IIUW8SDwAgX+tWAyHBr7j5pUj+it/xm0bJ/FMP075BKdFPAJEIAJDoy9wANtF3/NJr'
+            'aiFU9BcCj36rYly/oNQnEEUq4cDXOsIveKNhfhTB96b90M8j/j0Rabsm/R6GqxUPkkOIHg6Q/mZ502wIJi35gXea7lcZIo50VpPLf/XzBirRB/g0WQhQ'
+            'zmk2fc7c6aj/TCuK+oNJzxmifyEiEpKaogV+Dk9oPvIj+ctPoGpGkrFaLnc9T6ieMURUlkbiGqAYoK/mnxEoNAewCkP7Q/rlTr9ZKT8l/YYQ3Tq+cXmD'
+            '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'),
+        150: (
+            'iVBORw0KGgoAAAANSUhEUgAAAjoAAAIyCAMAAAD1xZCfAAABgFBMVEXx8O7S0NC1s7Khnp2Rjo6EgoJ5d3hwb3BoZ2lhYGNbWltVVlpSUVJNTlJKSUtG'
+            'RkpDQkQ/P0M8PD45Oj43Nzk0NTgyMjQwMDQuLjEsLTErLC0qKi4oKSwnJyolJigkJCgiIyUhIiYgISMfICQeHyIdHiAcHSEcHB0bHCAaGx4aGhoZGhwY'
+            'GRwYGBkXGBoWFxoVFhkWFhYUFRcUFBUTFBYTExQSExUSEhQREhQRERIQERMQEBEPEBIPDxAODxAODg8NDg8NDQ4MDQ4MDA4MDA0LDA0LCwwLCwsKCwwK'
+            'CgsKCgoJCgsKCQsJCQsJCQoJCQkICQoICAoICAkIBwkICAgHCAkHBwkHBwgHBwcGBwgHBggGBggGBgcGBQgHBgUGBgYGBgUGBQYFBgYFBQcFBQYFBQUF'
+            'BQQFBAUEBQUEBAYEBAUEBAQEBAMDBAQEAwQDAwQDAwMDAgQDAwICAwMCAgMCAgICAgECAQIBAgIBAQIBAQEAAQEBAQABAAEAAAEAAAArnlADAACUV0lE'
+            'QVR42u19a09b2bIt4U0IIQQITcIzdMAQuDaPqI1tgdI2wh/aypHu4kjeUlB016fWOudDb6Qt+ZP/+p31mrPmXMvkwRvWMiGEpPfuhpFRo6pGVfV18yd/'
+            'funpy78E+ZNDJ39y6ORPDp38yaGTP/mTQyd/cujkTw6d/Mmhkz85dPInf3Lo5E8OnfzJoZM/OXTyJ4dO/uRPDp38yaGTPzl08ieHzqN+OvpD9/I/mz85'
+            'dELY9ERFIm/pP5jk0Mlh46hGkNKRB34X3joWKRpMSQ6dpx2mOg4+8pZ0M1+JAksSICnJofNEmIY5pqMfB5KMN/4RvnLWeWJM02EEdSg2BYjJxI79E0nq'
+            'N7rBP5VD53ECx4SnCyKbixAKPkpS7OL+jA8cDbynJIH6nhDbdJhnuoibC/x+w8/dpOPCkRe/ROHgAx/ZuOXw0vGxkygJlEPnMTwJMQ6TRIeZxADHfI7f'
+            'EDWJfRRwugpC3UR+jf9jHfrHfLp6Gvl735Ogm64kTl7Ike87MQyAJzOn8vCjEEQg6iDqgv/hsDCUQ+dhimInhCXEdIRqIHJdXDAQBD/0Mo/9sON9jP+s'
+            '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'
+            'tkP3oUWshxuwsj+VcQU78XaDdS/FTkoFqQVJqhzspVKObOK0zsFsit51ZK9Sh9a5aTnckU8/oIj1cANWlpenm3KhdrtdNaf+Y8HL9b5iIZY4ozbjrd1K'
+            'ekgbMRujwNHWvzTdPLTnQWud1N3rwNCTBDPH3/OHhawT0ooDCjmg4yDtTlQJh5SMbm3qwZgky3adQ+fug1ho6enyKeyAfr6Xtme+volxXhRP3CvgWeMf'
+            'D8V07NKBxB8MylnnntQJk27qr7O63nLZEGBmcvQDD/xzf1/8DYN3iUqetJMCp/G6nVT5Lw9Yd881GREr8dVyV/NPz2uRP4GWnmCjZIpv13eCmlMWzzxM'
+            '7nk8ASv46mfEL2UpVIPrP1Z09gPRRRIQjP9IQgX5FO6MTPwqgjeO+GAZqO9RgSZJlXyCbSvqEwFwfgY7HRZCHV5Lm/5tuzjSd6c/llj1uFinVw8o8ao9'
+            'SfrUaDc1hPz9V0dqw/gj9ftBsTglcJIcOveafFLfpCQNmdTdth988x1+we923DmHbkc3SLIUfA6d+4ieQDn7q0aSoPSTpDchXPLWTfwEij9vtwskbslA'
+            'N+OEQR6wHoJa9r5hSU/gdDPqhb1fiV5IQXUibw+Hb329XMPn0LmvuicjEfba69732ZOzfj0xcXmZ6B1tQg+DYRY6HhHhPF7odDMNhV5ZMLPkk2SzhqYP'
+            'i65O17cmBvVH/x9JHiOAHit0vv8X3h/kymINdYY0BFWnk/hRsJfsfWRZ1dOBTpLSqGlPfJLy/oSJWBDEUkSVMXB3OYxy6DxE4Zx0e+gQHcNCy09mLz78'
+            '8xmguU9bjnPoXGvESn3XU5SSKYL8hurlQSl5vF/TJwKdblrpZqLnOupIj5lpnix0esMkuHmc9IJGki7V9NY4SQ6dR4mfJKP8kvQG06VqKXmKX8QnCJ3k'
+            '1+VIcmnxKHliSHqSrJPCwo/GK9/WkUbKk6KfvqcOm+Qn49VTy6Ny6FxzqEu6Gb6JJIfOUw9c34tX+ZNDJ39y6ORPDp38yaGTPzl08id/cujkTw6d/Mmh'
+            'kz85dPInh07+5E8OnfzJoZM/OXTyJ4dO/uRPDp38yaGTPzl08ieHTv7k0Mmf/Mmhkz85dPInh07+5NDJnxw6+ZM/OXTyJ4dO/uTQyZ8cOvmTQyd/8ieH'
+            'Tv7k0MmfHDr5k0Mnf/Inh07+5NDJnxw6+ZNDJ39y6ORP/uTQyZ8cOvmTQyd/cujkTw6d/MmfHDr5k0Mnf3Lo5E8OnfzJnxw6+ZNDJ39y6ORPDp38yaGT'
+            'P/mTQyd/cujkTw6d/Mmhkz85dPInf3Lo5E8OnfzJoZM/OXTyJ3/o+f94vuOvbtqtOwAAAABJRU5ErkJggg=='),
+        200: (
+            'iVBORw0KGgoAAAANSUhEUgAAAvgAAALuCAMAAADsc5JXAAABgFBMVEXx8O7S0NC1s7Kgnp2Rjo6EgoJ5d3hwb3BpZ2hhYWRcWltVVlpSUVJMTlJKSUtG'
+            'RkpDQkQ/P0M8PD45Oj03Nzk0NTgyMjQwMDQuLjErLC0pKi0nJyomJiclJigkJCgiIyUhIiYgISMfICQeHyIdHiEcHR8bHB4aGx8ZGhwYGRwYGBkXGBoW'
+            'FxoVFhgVFRYUFRYTFBYTExQSExUSEhQREhQRERIQERMQEBEPEBIODxEODxANDxEPDw8ODhANDg8ODg4MDg8NDQ4MDQ4MDA4MDA0MCwsLDA0LCwwLCwsK'
+            'CwwKCgsKCgoJCgsLCQkJCQsJCQoJCQkJCAgICQoICAoICAkICAgHCAkHBwkHBwgHBwcGBwgHBgcGBggGBgcGBgYGBQgFBgYFBQcFBQYGBgUFBgUFBQUF'
+            'BQQFBAQEBQUEBAYEBAUEBAQEBAMDBAQEAwQDAwQDAwMDAgMDAwICAwMCAgMCAgICAgECAQIBAgIBAQIBAQEAAQEBAQABAAEAAAEAAADn5VhkAADvZElE'
+            'QVR42u39609bWbY1DudCIIQQQgghITRFqFAEfjjBKsduyUEcySZ63FJbOUfaacnPhzxbRDoqbb0fumiV5E/+19+95m3NufYySVW4GFjbhFCpS3dVhgdj'
+            'jTXmmLdG6UnPDXxupf8E6UnAT096EvDTk54E/PSkJwE/PelJwE9PehLw05OeBPz0pCcBPz3pScBPT3oS8NOTngT89KQnAT896UnAT096EvDTk54E/PSk'
+            'JwE/PelJwE9PehLw05OeBPz0JOCnJz0J+OlJTwJ+etKTgJ+eH3+GlVfkT6YnAf9aIP3Up1Af3/v3pCcB/0phvoh9VP58ehLwr7Sg0erlz0A6fEsU6R2R'
+            'gH8dVM5w3BN/B6RvCAn4VwXwHqHM1sPvfooRvr77G0J6EvAvFe32ZyJ298fucxTb8Rd+qNc4pBfBz+lJwL9gzJ+4n07gBTg8ndPjZ1yPeECyvAkU7Kvw'
+            'V38mPQn4l6DjTzzPj0Jqr3D8aR/hXzQK/r6xUidhPwH/gs+uBXxxglg/icqWCqufqnX0X1cVP/4XiqR5EvAvR9KThh/K8XU0rMiWMWJmrNIJGL76T9HH'
+            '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'),
+    },
+    'disc': {
+        50: (
+            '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'
+            'pFZB3wAAAABJRU5ErkJggg=='),
+        62: (
+            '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'),
+        75: (
+            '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'
+            'B2c+y+YD9t9+4q22VvmNywAAAABJRU5ErkJggg=='),
+        88: (
+            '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'),
+        100: (
+            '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'),
+    },
+    'icon': {
+        64: (
+            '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'),
+    },
+}
+# ---- end of PICTURES
+
+
+class NoWindow(Exception):
+    '''Why there is no window here: for the log, and as the person is told (said).'''
+
+    def __init__(self, why, said=''):
+        super().__init__(why)
+        self.said = said
+
+
+def command_window(args):
+    '''The window, until it is closed.'''
+    try:
+        import tkinter
+    except ImportError as e:
+        # Translators: {0} are the names of a package in several systems
+        raise NoWindow(str(e), F('For the window of this program, install Tk: {0}.', WINDOW_PACKAGES)) from None
+    try:
+        root = tkinter.Tk(className='LibreELEC-Hades-Installer')
+    except tkinter.TclError as e:
+        raise NoWindow(str(e)) from None
+    wanted = str(args.get('scale') or '').rstrip('%')
+    Window(root, int(wanted) if wanted.isdigit() else 0).run()
+    return 0
+
+
+def mixed(a, b, part):
+    '''The colour a with that part (0 to 1) of b.'''
+    x, y = (tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in (a, b))
+    return tuple(round(p + (q - p) * part) for p, q in zip(x, y))
+
+
+def tint(a, b, part):
+    '''The colour a with that part of b, as Tk takes it.'''
+    return '#%02X%02X%02X' % mixed(a, b, part)
+
+
+def png(wide, rows, alpha=False):
+    '''A PNG of those rows of bytes (RGB, or RGBA).'''
+    def piece(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', binascii.crc32(kind + data))
+    return (b'\x89PNG\r\n\x1a\n' + piece(b'IHDR', struct.pack('>IIBBBBB', wide, len(rows), 8, 6 if alpha else 2, 0, 0, 0)) +
+            piece(b'IDAT', zlib.compress(b''.join(b'\0' + bytes(r) for r in rows), 6)) + piece(b'IEND', b''))
+
+
+def corner_rows(radius, outside, fill, ring, width):
+    '''The top left corner of a rounded panel, its edge smooth: rows of RGB.'''
+    out = []
+    for y in range(radius):
+        row = bytearray()
+        for x in range(radius):
+            far = math.hypot(radius - x - 0.5, radius - y - 0.5)
+            within = min(1, max(0, radius - far + 0.5))
+            inner = min(1, max(0, radius - width - far + 0.5)) if width else within
+            row += bytes(round(o * (1 - within) + r * (within - inner) + f * inner) for o, r, f in zip(outside, ring, fill))
+        out.append(bytes(row))
+    return out
+
+
+NO_SPACES = ('zh_cn', 'zh_tw', 'ja')  # (written without spaces between the words)
+
+
+def lines_without_spaces(text, room, wide):
+    '''The lines of a text of a language of NO_SPACES, at most room wide each (wide(text): how wide it is). Tk breaks a line at a
+    space where there is one, however near its start; here it is broken after any character, but not inside a word or a
+    number of Latin letters, nor before a mark that closes or after one that opens.'''
+    lines, line, width = [], '', 0
+    for piece in re.findall('[「『（《【〈“‘]*(?:[!-~\u00a0-\u024f]+|\\s|[^\\s])[。、，．：；！？）」』】》〉”’…ー々ぁぃぅぇぉっゃゅょァィゥェォッャュョ％]*', text):
+        more = wide(piece)
+        if line and width + more > room and piece.strip():
+            lines.append(line.rstrip())
+            line, width = '', 0
+        if line or piece.strip():
+            line, width = line + piece, width + more
+    return lines + [line.rstrip()] if line or not lines else lines
+
+
+def names_broken(text, room, wide):
+    '''text with a new line inside of each word that is wider than room (wide(text): how wide it is), as the name of a file can
+    be: after a dash of its own or before its extension. Tk breaks such a word at the letter where the line ends.'''
+    out = []
+    for word in re.split(r'(\s+)', text):
+        if word.strip() and wide(word) > room:
+            line = ''
+            for piece in re.findall(r'\.?(?:[^-_.]|\.(?![A-Za-z]))*[-_]?', word):
+                if line and wide(line + piece) > room:
+                    out.append(line + '\n')
+                    line = ''
+                line += piece
+            word = line
+        out.append(word)
+    return ''.join(out)
+
+
+def looks_hades(d):
+    '''Whether the disk d looks like one with LibreELEC Hades, by what any program can read of it: which card gets its mark. (The
+    half that works on it looks at the disk itself.)'''
+    for p, after in zip(d.partitions, d.partitions[1:]):
+        if p.label == HADES_LABEL and p.fstype == 'vfat' and p.size >= 512 << 20 and after.fstype == 'ext4':
+            return True
+    return False
+
+
+def system_is_dark():
+    '''Whether the person has chosen dark colours for the programs of this system.'''
+    for run, word in ((['gdbus', 'call', '--session', '--dest', 'org.freedesktop.portal.Desktop', '--object-path',
+                        '/org/freedesktop/portal/desktop', '--method', 'org.freedesktop.portal.Settings.ReadOne',
+                        'org.freedesktop.appearance', 'color-scheme'], 'uint32 1'),
+                      (['gsettings', 'get', 'org.gnome.desktop.interface', 'color-scheme'], 'prefer-dark')):
+        try:
+            r = subprocess.run(run, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            return word in r.stdout
+    return False
+
+
+def system_scale():
+    '''The size that the desktop has for its texts, in per cent of the usual one.'''
+    try:
+        r = subprocess.run(['xrdb', '-query'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True,
+                           timeout=2)
+        dpi = re.search(r'(?m)^Xft\.dpi:\s*([0-9]+)', r.stdout)
+        if dpi:
+            return round(int(dpi.group(1)) / 0.96)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    scale = os.environ.get('GDK_SCALE', '')
+    return 100 * int(scale) if scale in ('1', '2') else 100
+
+
+def drives_come_and_go(told):
+    '''Waits, in its thread, for the kernel to say that a disk or a partition came, went or changed, and calls told.'''
+    try:
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC, 15)  # (NETLINK_KOBJECT_UEVENT)
+        s.bind((0, 1))
+    except (OSError, AttributeError):
+        return
+    while True:
+        try:
+            data = s.recv(65536)
+        except OSError:
+            continue
+        if b'\0SUBSYSTEM=block\0' in data:
+            told()
+
+
+def downloads_folder():
+    '''The folder of downloads of the person.'''
+    try:
+        r = subprocess.run(['xdg-user-dir', 'DOWNLOAD'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True,
+                           timeout=2)
+        path = r.stdout.strip()
+        if r.returncode == 0 and os.path.isabs(path) and os.path.isdir(path):
+            return path
+    except (OSError, subprocess.SubprocessError):
+        pass
+    home = os.path.expanduser('~')
+    return next((p for p in (os.path.join(home, 'Downloads'), home) if os.path.isdir(p)), '/')
+
+
+def choosers(folder, title, start_in):
+    '''The programs of the desktop that ask for a file (folder: for a folder), as they are run, the one of this desktop first.'''
+    kinds = 'LibreELEC Hades (*.img.gz *.img *.tar)'
+    kde = ['kdialog', '--title', title] + (['--getexistingdirectory', start_in] if folder else
+                                           ['--getopenfilename', start_in, kinds])
+    gtk = ['zenity', '--file-selection', '--title=' + title, '--filename=' + start_in.rstrip('/') + '/'] + (
+        ['--directory'] if folder else ['--file-filter=LibreELEC Hades | *.img.gz *.img *.tar'])
+    both = [kde, gtk] if 'KDE' in os.environ.get('XDG_CURRENT_DESKTOP', '').upper() else [gtk, kde]
+    return [x for x in both if shutil.which(x[0])]
+
+
+class ImageFile:
+    '''The file that is chosen, as its card says it: kind ('good', 'unsigned', 'bad'), said, and the bytes that it needs.'''
+
+    def __init__(self, path):
+        self.path, self.name, self.tar = path, os.path.basename(path), path.endswith('.tar')
+        self.kind, self.said, self.size = 'bad', '', 0
+        version = re.fullmatch(r'LibreELEC-Hades-.*[-_]([0-9]+(\.[0-9]+)+)\.(img\.gz|img|tar)', self.name)
+        self.title = 'LibreELEC Hades ' + version.group(1) if version else self.name
+        try:
+            if self.tar:
+                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            else:
+                image = open_image(path)
+                fd, self.size = image.fd, image.size
+            v = vouch(path, fd=fd)
+        except Stop as e:
+            self.said = str(e)
+            return
+        except OSError as e:
+            self.said = F('{0} cannot be read: {1}', path, e.strerror or str(e))
+            return
+        if v.withdrawn or v.bad and not v.signed:
+            self.said = '\n'.join(vouch_text(v))
+        elif v.signed:
+            self.kind, self.said = 'good', T('Signed by Hades and complete')
+        else:
+            self.kind, self.said = 'unsigned', T('This image is not signed by LibreELEC Hades')
+
+
+class Window:
+    '''The window: self.page is what it shows, and what it knows is in its other fields; a page is made again whole when
+    something of it changes.'''
+
+    def __init__(self, root, scale=0, dark=None, look=True):
+        import tkinter
+        import tkinter.font
+        global Panel, Press, Scroll
+        Panel, Press, Scroll = make_widgets(tkinter)
+        self.tk, self.root = tkinter, root
+        self.family = tkinter.font.nametofont('TkDefaultFont').actual('family')
+        self.pictures, self.widths, self.kept, self.whole = {}, {}, [], None
+        self.scale = 1.0
+        self.dark = system_is_dark() if dark is None else dark
+        self.jobs = queue.Queue()
+        self.page, self.note, self.before = 'install', '', []
+        self.file, self.checking = None, ''
+        self.disks, self.disk, self.inside, self.drives_read = [], '', False, False
+        self.secure = self.diagnostics = False
+        self.pc, self.shown = None, 0
+        self.half, self.command, self.origin = None, '', 'install'
+        self.part, self.stage, self.lines, self.card, self.question = None, '', [], None, None
+        self.rows, self.broken, self.end, self.releases, self.release = None, False, None, None, 0
+        self.folder = ''
+        self.canceled = self.closing = False
+        root.title(T('LibreELEC Hades Installer'))
+        root.iconphoto(True, self.picture('icon', lambda: base64.b64decode(PICTURES['icon'][64])))
+        root.bind('<<Job>>', self.work)
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        root.bind('<Escape>', lambda e: self.escape())
+        self.sized(scale or system_scale())
+        if look:
+            self.thread(drives_come_and_go, lambda: self.post(self.drives_soon))
+            self.look_at_drives()
+            found = newest_file((r'LibreELEC-Hades-.*\.img\.gz', r'LibreELEC-Hades-.*\.img'))
+            if found:
+                self.take_file(found)
+        self.make()
+
+    def run(self):
+        self.root.after(0, self.work)  # (what the threads had for it before it was here)
+        self.root.mainloop()
+
+    # what threads do for the window
+
+    def thread(self, what, *args):
+        threading.Thread(target=what, args=args, daemon=True).start()
+
+    def post(self, what, *args):
+        '''From any thread: what(*args) in the thread of the window.'''
+        self.jobs.put((what, args))
+        try:
+            self.root.event_generate('<<Job>>', when='tail')
+        except (RuntimeError, self.tk.TclError):
+            pass  # (the window is closing)
+
+    def work(self, _=None):
+        while not self.jobs.empty():
+            what, args = self.jobs.get()
+            what(*args)
+
+    def away(self, what, then):
+        '''what() in a thread of its own, and then(its result) in the window.'''
+        self.thread(lambda: self.post(then, what()))
+
+    # the drives, the file and this PC
+
+    def drives_soon(self):
+        '''Looks at the drives once what the kernel says of them has settled.'''
+        if getattr(self, 'soon', None):
+            self.root.after_cancel(self.soon)
+        self.soon = self.root.after(800, self.look_at_drives)
+
+    def look_at_drives(self):
+        keep = (os.path.abspath(__file__),) + ((self.file.path,) if self.file else ())
+
+        def look():
+            try:
+                return list_disks(keep)
+            except OSError:
+                return []
+
+        self.away(look, self.take_drives)
+
+    def take_drives(self, disks):
+        shown = [disk_shown(d) for d in self.disks]
+        self.disks, first, self.drives_read = disks, not self.drives_read, True
+        if self.disk not in [d.name for d in disks]:
+            self.disk = ''
+        if first and not any(self.can_be_used(d) for d in disks if not inside(d)) and any(self.can_be_used(d) for d in disks):
+            self.inside = True
+        if self.page in ('install', 'tools', 'missing') and (first or shown != [disk_shown(d) for d in disks]):
+            self.make()
+
+    def drive(self):
+        return next((d for d in self.disks if d.name == self.disk), None)
+
+    def why_not(self, d):
+        '''Why the disk d is not offered in the page of installing, or None.'''
+        if self.file and self.file.tar:
+            return update_problem(d) or (None if looks_hades(d) else T('It has no LibreELEC Hades.'))
+        return writable_problem(d, self.file.size if self.file else 0)
+
+    def can_be_used(self, d):
+        return not self.why_not(d)
+
+    def take_file(self, path):
+        if path:
+            self.checking, self.file = path, None
+            self.away(lambda: ImageFile(path), self.file_checked)
+            if self.page == 'install':
+                self.make()
+
+    def file_checked(self, file):
+        if file.path == self.checking:
+            self.checking, self.file = '', file
+            self.look_at_drives()
+            if self.page == 'install':
+                self.make()
+
+    def ask_path(self, folder, title, then):
+        '''Asks for a file (folder: for a folder) with the program of the desktop, else with that of Tk; then(path).'''
+        start_in = downloads_folder()
+        programs = choosers(folder, title, start_in)
+
+        def ask_there():
+            for run in programs:
+                try:
+                    r = subprocess.run(run, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+                except OSError:
+                    continue
+                if r.returncode in (0, 1):
+                    return r.stdout.rstrip('\n')
+            return ''
+
+        if programs:
+            self.away(ask_there, lambda path: then(path) if path else None)
+            return
+        from tkinter import filedialog
+        path = (filedialog.askdirectory(parent=self.root, title=title, initialdir=start_in, mustexist=True) if folder else
+                filedialog.askopenfilename(parent=self.root, title=title, initialdir=start_in,
+                                           filetypes=[('LibreELEC Hades', '*.gz *.img *.tar')]))
+        if path:
+            then(path)
+
+    # a half at work
+
+    def do(self, command, args, d=None):
+        self.command, self.origin = command, self.page if self.page not in ('work', 'ask', 'end', 'cannot') else self.origin
+        self.part, self.stage, self.lines, self.card, self.question, self.end = None, '', [], None, None, None
+        self.rows, self.releases, self.canceled, self.note, self.asked = None, None, False, '', args
+        if d:
+            args['to'] = d.name
+        self.show('work')
+        self.half = Half(command, args, disk_shown(d) if d else None, lambda said: self.post(self.told, said))
+
+    def told(self, said):
+        '''A line of the half.'''
+        if 'say' in said:
+            if said['say'].strip():
+                self.lines.append(said['say'].strip())
+                self.now_at(self.part, said['say'].strip())
+        elif 'part' in said:
+            self.lines = []
+            self.now_at(said['part'], said['text'])
+        elif 'card' in said:
+            self.card, self.before, self.lines = said['card'], self.lines, []
+        elif 'rows' in said:
+            self.rows, self.broken = said['rows'], said['broken']
+        elif 'releases' in said:
+            self.releases, self.release = said['releases'], 0
+        elif 'file' in said:
+            self.take_file(said['file'])
+        elif 'ask' in said:
+            self.question = said
+            self.show('releases' if self.releases else 'ask')
+        elif 'refused' in said:
+            self.half = None
+            self.note = T('The rights of root were not given: nothing was changed.')
+            self.show(self.origin)
+        elif 'cannot' in said:
+            self.half = None
+            self.show('cannot')
+        elif 'end' in said:
+            self.half, self.end = None, said
+            if self.closing:
+                self.root.destroy()
+            elif self.canceled:
+                self.show(self.origin)
+            elif self.rows is not None:
+                self.show('checked')
+            elif self.command == 'download' and said['end'] == 0:
+                self.show('install')
+            else:
+                self.show('end')
+            if self.command in ('write', 'repair', 'remove', 'update'):
+                self.look_at_drives()
+
+    def answer(self, text):
+        self.lines, self.question, self.releases = [], None, None
+        self.show('work')
+        self.half.answer(text)
+
+    def cancel(self):
+        if self.command == 'remove' and self.question['yes']:
+            return self.answer('')  # (it is removed already: only what is left to ask)
+        self.canceled = True
+        self.half.answer('')
+
+    def escape(self):
+        if self.page in ('ask', 'releases') and self.half:
+            self.cancel()
+        elif self.page in ('more', 'missing', 'pc', 'checked', 'end', 'cannot'):
+            self.show({'more': 'install', 'missing': 'install'}.get(self.page, self.origin if self.page != 'pc' else 'tools'))
+
+    def close(self):
+        if self.half and self.page in ('ask', 'releases'):
+            self.closing = True
+            self.cancel()
+        elif self.half and not HALF[self.command][1]:
+            self.now_at(self.part, T('The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half '
+                                     'done.'))
+            self.root.bell()
+        else:
+            if self.half:
+                self.half.stop()
+            self.root.destroy()
+
+    # the pieces of a page
+
+    def px(self, n):
+        return max(1, round(n * self.scale))
+
+    def sized(self, per_cent):
+        '''The window at that size of its letters: the largest one that the screen has room for, up to it.'''
+        wide, high = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        fits = [s for s in SCALES if WINDOW_WIDE * s <= 100 * wide and WINDOW_HIGH * s <= 96 * high]
+        chosen = max([s for s in fits if s <= per_cent] or [SCALES[0]])
+        self.scale = chosen / 100
+        w, h = min(wide, self.px(WINDOW_WIDE)), min(high, self.px(WINDOW_HIGH))
+        self.root.geometry(f'{w}x{h}')  # (where, the desktop knows)
+        self.root.minsize(min(wide, self.px(860)), min(high, self.px(520)))
+        self.pictures = {}
+
+    def font(self, size=15, bold=False):
+        return (self.family, -self.px(size), 'bold' if bold else 'normal')
+
+    def longest(self, text, font):
+        '''How wide the longest word of text is.'''
+        return max(self.wide(font, x) for x in text.split() or [''])
+
+    def wide(self, font, text):
+        '''How wide text is in that font.'''
+        if (font, text) not in self.widths:
+            self.widths[font, text] = int(self.root.tk.call('font', 'measure', font, text))
+        return self.widths[font, text]
+
+    def picture(self, key, make):
+        if key not in self.pictures:
+            self.pictures[key] = self.tk.PhotoImage(master=self.root, data=base64.b64encode(make()))
+        return self.pictures[key]
+
+    def eclipse(self, radius):
+        '''The eclipse of LibreELEC Hades nearest to that radius of its disk: (picture, its radius).'''
+        r = min(PICTURES['eclipse'], key=lambda r: abs(r - self.px(radius)))
+        return self.picture(('eclipse', r), lambda: base64.b64decode(PICTURES['eclipse'][r])), r
+
+    def corners(self, radius, outside, fill, ring, width):
+        def flipped(rows, across, down):
+            rows = [b''.join(r[i:i + 3] for i in range(len(r) - 3, -1, -3)) for r in rows] if across else rows
+            return rows[::-1] if down else rows
+
+        def make(across, down):
+            colours = [mixed(c, c, 0) for c in (outside, fill, ring)]
+            return png(radius, flipped(corner_rows(radius, colours[0], colours[1], colours[2], width), across, down))
+
+        return [self.picture((radius, outside, fill, ring, width, a, d), lambda a=a, d=d: make(a, d))
+                for d in (0, 1) for a in (0, 1)]
+
+    def show(self, page):
+        self.page = page
+        self.make()
+
+    def make(self):
+        '''The window made again, with the page that it shows.'''
+        self.c = c = dict(DARK if self.dark else LIGHT)
+        try:
+            focused = getattr(self.root.focus_get(), 'known', None)
+        except KeyError:  # (a menu of its own)
+            focused = None
+        # (under the page of before, which goes once this one is whole: nothing blinks)
+        before, self.main, self.percent = self.whole, None, None
+        self.root.configure(bg=c['back'])
+        self.whole = self.tk.Frame(self.root, bg=c['back'])
+        self.rail(self.whole)
+        body = self.tk.Frame(self.whole, bg=c['back'])
+        body.pack(side='left', fill='both', expand=True, padx=self.px(22), pady=self.px(22))
+        getattr(self, 'page_' + self.page)(body)
+        self.whole.place(x=0, y=0, relwidth=1, relheight=1)
+        self.whole.lower()
+        self.root.update_idletasks()
+        if before:
+            before.destroy()
+        again = [w for w in self.every(self.whole) if focused and getattr(w, 'known', None) == focused]
+        first = again[0] if again else self.main
+        if first:
+            first.focus_set()
+
+    def every(self, w):
+        yield w
+        for x in w.winfo_children():
+            yield from self.every(x)
+
+    def words(self, parent, text, size=15, bold=False, colour='text', on=None, **pack):
+        '''A text that takes the lines that its width needs.'''
+        c, font = on or self.c, self.font(size, bold)
+        w = self.tk.Label(parent, text=text, font=font, fg=c[colour], bg=parent.cget('bg'), justify='left', anchor='nw', bd=0,
+                          padx=0, pady=0, wraplength=self.px(200))
+        w.fitted, w.said = 0, text
+
+        def say(text=None):
+            w.said = w.said if text is None else text
+            wide = max(self.px(60), w.fitted or self.px(200))
+            shown = names_broken(w.said, wide, lambda x: self.wide(font, x))
+            if LANGUAGE in NO_SPACES:
+                shown = '\n'.join(x for line in shown.split('\n')
+                                  for x in lines_without_spaces(line, wide, lambda x: self.wide(font, x)))
+            w.configure(wraplength=wide, text=shown)
+
+        def fit(e):
+            if abs(e.width - w.fitted) > 1:
+                w.fitted = e.width
+                say()
+
+        w.tell = say
+        say()
+
+        w.bind('<Configure>', fit)
+        w.pack(**{'fill': 'x', 'anchor': 'w', **pack})
+        return w
+
+    def panel(self, parent, paper=None, radius=20, pad=(18, 14), **pack):
+        p = Panel(self, parent, paper or self.c['surface'], radius, pad)
+        if pack:
+            p.pack(**pack)
+        return p
+
+    def button(self, parent, text, press, kind='quiet', on=None, known=None, enabled=True, **pack):
+        '''A button: its colours those of kind (main, quiet), on a panel of the colours on.'''
+        c, paper = on or self.c, parent.cget('bg')
+        fill, lit = (c['main'], c['main_on']) if kind == 'main' else (tint(paper, c['text'], 0.08), tint(paper, c['text'], 0.16))
+        b = Press(self, parent, fill, lit, press, radius=22, pad=(22, 0), focus=c['focus'], known=known or text)
+        b.label = self.tk.Label(b.inside, text=text, font=self.font(15, True), bg=fill, bd=0, wraplength=self.px(250),
+                                fg=c['main_text'] if kind == 'main' else c['text'])
+        b.label.pack(expand=True, fill='both', ipady=self.px(12))
+        b.colours = (c['main_text'] if kind == 'main' else c['text'], c['off'])
+        b.ready()
+        b.enable(enabled)
+        b.pack(**pack)
+        return b
+
+    def link(self, parent, text, press, **pack):
+        b = Press(self, parent, parent.cget('bg'), self.c['quiet'], press, radius=10, pad=(8, 0), focus=self.c['focus'], known=text)
+        self.tk.Label(b.inside, text=text, font=self.font(14), fg=self.c['warm'], bg=parent.cget('bg'), bd=0).pack(ipady=self.px(6))
+        b.ready()
+        b.pack(**pack)
+        return b
+
+    def title(self, parent, text, under='', back=None):
+        row = self.tk.Frame(parent, bg=parent.cget('bg'))
+        row.pack(fill='x', pady=(0, self.px(14)))
+        if back:
+            self.button(row, T('Back'), back, side='left', padx=(0, self.px(14)))
+        box = self.tk.Frame(row, bg=row.cget('bg'))
+        box.pack(side='left', fill='x', expand=True)
+        self.words(box, text, 25, True)
+        if self.note:
+            self.words(box, self.note, 14, colour='warm', pady=(self.px(4), 0))
+        elif under:
+            self.words(box, under, 14, colour='soft', pady=(self.px(4), 0))
+        return row
+
+    def rail(self, whole):
+        c = self.c
+        rail = self.tk.Frame(whole, bg=c['rail'], width=self.px(RAIL_WIDE))
+        rail.pack(side='left', fill='y')
+        rail.pack_propagate(False)
+        size = min(PICTURES['disc'], key=lambda n: abs(n - self.px(50)))
+        disc = self.picture(('disc', size), lambda: base64.b64decode(PICTURES['disc'][size]))
+        self.tk.Label(rail, image=disc, bg=c['rail'], bd=0).pack(pady=(self.px(20), self.px(14)))
+        busy = self.half is not None
+        installing = self.page in ('install', 'more', 'missing', 'releases') or (
+            self.page not in ('tools', 'pc', 'checked') and self.origin == 'install')
+
+        def item(text, press, chosen=False, **pack):
+            fill, room = c['main'] if chosen else c['rail'], self.px(RAIL_WIDE - 2 * 8 - 2 * 18)
+            b = Press(self, rail, fill, c['main'] if chosen else tint(c['rail'], c['text'], 0.08), press, radius=18, pad=(18, 0),
+                      focus=c['focus'], known=text)
+            # (a longer word than there is room for, in a wider letter: a little smaller, never cut)
+            font = next((f for f in (self.font(s, chosen) for s in (13, 12, 11)) if self.longest(text, f) <= room), self.font(11, chosen))
+            b.label = self.tk.Label(b.inside, text=text, font=font, bg=fill, bd=0, justify='center',
+                                    fg=c['main_text'] if chosen else c['soft'], wraplength=room, padx=0)
+            b.label.pack(ipady=self.px(11), fill='x')
+            b.colours = (b.label.cget('fg'), c['off'])
+            b.ready()
+            b.enable(not busy)
+            b.pack(fill='x', padx=self.px(8), pady=self.px(3), **pack)
+            return b
+
+        def go(page):
+            self.note = ''
+            self.show(page)
+
+        item(T('Install'), lambda: go('install'), installing)
+        item(T('Tools'), lambda: go('tools'), not installing)
+        languages = item(NAMES[LANGUAGES.index(LANGUAGE)], lambda: self.menu(languages, [
+            (name, lambda n=name: self.speak(LANGUAGES[NAMES.index(n)]),
+             name == NAMES[LANGUAGES.index(LANGUAGE)]) for name in NAMES]),
+            side='bottom')
+        looks = item(T('Appearance'), lambda: self.menu(looks, [
+            # Translators: the colours of the window
+            (T('Light'), lambda: self.lit(False), not self.dark), (T('Dark'), lambda: self.lit(True), self.dark), None] + [
+            (F('{0}%', s), lambda s=s: self.resize(s), round(self.scale * 100) == s) for s in SCALES]), side='bottom')
+        item(T('Restart into Hades'), lambda: self.do('boot-next', {}), side='bottom')
+
+    def menu(self, by, items):
+        c = self.c
+        m = self.tk.Menu(self.root, tearoff=False, font=self.font(14), bg=c['surface'], fg=c['text'], activebackground=c['main'],
+                         activeforeground=c['main_text'], selectcolor=c['text'], bd=1, relief='flat')
+        chosen = self.tk.IntVar(self.root, next((i for i, x in enumerate(items) if x and x[2]), -1))
+        for i, x in enumerate(items):
+            if x:
+                m.add_radiobutton(label=x[0], command=x[1], variable=chosen, value=i)
+            else:
+                m.add_separator()
+        self.kept = [m, chosen]
+        m.tk_popup(by.winfo_rootx() + by.winfo_width(), by.winfo_rooty())
+
+    def speak(self, language):
+        global LANGUAGE
+        LANGUAGE = language
+        self.root.title(T('LibreELEC Hades Installer'))
+        if self.file:
+            self.take_file(self.file.path)
+        self.make()
+
+    def lit(self, dark):
+        self.dark = dark
+        self.make()
+
+    def resize(self, per_cent):
+        self.sized(per_cent)
+        self.make()
+
+    def hero(self, parent, name, lines=(), radius=82, wide=HERO_WIDE, **pack):
+        '''The black panel: the eclipse, name, lines under it, and a frame for its buttons.'''
+        p = Panel(self, parent, HERO['surface'], 28, (0, 0), over=True)
+        p.configure(width=self.px(wide))
+        p.pack_propagate(False)
+        p.pack(**{'side': 'right', 'fill': 'y', 'padx': (self.px(16), 0), **pack})
+        picture, _ = self.eclipse(radius)
+        self.tk.Label(p.inside, image=picture, bg='#000000', bd=0).pack(side='top')
+        feet = self.tk.Frame(p.inside, bg='#000000')
+        feet.pack(side='bottom', fill='x', padx=self.px(20), pady=(self.px(20), self.px(28)))  # (clear of the corners)
+        box = self.tk.Frame(p.inside, bg='#000000')
+        box.pack(side='bottom', fill='x', padx=self.px(20))
+        self.words(box, name, 22, True, on=HERO)
+        for x in lines:
+            self.words(box, x, 14, colour='soft', on=HERO, pady=(self.px(8), 0))
+        return feet
+
+    def drive_card(self, parent, d, press=None, chosen=False, hades=False):
+        '''The card of a disk: the same lines, in the same order, as those of the installer for Windows.'''
+        c, card = self.c, disk_card(d) if isinstance(d, Disk) else d
+        p = Press(self, parent, c['surface2'], c['quiet'] if press else c['surface2'], press, radius=18, pad=(16, 11),
+                  focus=c['focus'],
+                  known='drive ' + card['path'], chosen=c['text'] if chosen else None)
+        top = self.tk.Frame(p.inside, bg=c['surface2'])
+        top.pack(fill='x')
+        if hades:
+            self.tk.Label(top, text='Hades', font=self.font(13, True), fg=c['text'], bg=c['surface2'], bd=0).pack(side='right')
+        self.tk.Label(top, text=card['size'], font=self.font(14), fg=c['faint'], bg=c['surface2'], bd=0).pack(
+            side='right', padx=(self.px(12), self.px(12) if hades else 0))
+        self.words(top, card['model'], 15, True, side='left', expand=True)
+        self.words(p.inside, listed(*[x for x in (card['link'], card['path']) if x]), 14, colour='soft')
+        self.words(p.inside, card['serial'], 14, colour='soft')
+        p.ready()
+        p.pack(fill='x', pady=(0, self.px(8)))
+        return p
+
+    # the pages
+
+    def page_install(self, body):
+        c, f, d = self.c, self.file, self.drive()
+        if d and not self.can_be_used(d):
+            d = None
+        hades = d is not None and looks_hades(d)
+        lines = [] if not d else [T('Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is '
+                                    'touched.')] if hades else [T('What is on this drive now is erased'),
+                                                                T('No other disk of this PC is touched.')]
+        feet = self.hero(body, F('Hades on your {0}', d.model or d.path) if d else 'LibreELEC Hades', lines)
+        ready = d is not None and f is not None and f.kind != 'bad'
+        if hades:
+            self.button(feet, T('Update'), lambda: self.install('update' if f.tar else 'repair'), 'main', HERO, 'go', ready,
+                        fill='x')
+            if f is None or not f.tar:
+                self.button(feet, T('Install from scratch...'), lambda: self.install('write'), 'quiet', HERO, 'scratch', ready,
+                            fill='x',
+                            pady=(self.px(8), 0))
+        else:
+            self.button(feet, T('Install'), lambda: self.install('write'), 'main', HERO, 'go', ready, fill='x')
+
+        left = self.tk.Frame(body, bg=c['back'])
+        left.pack(side='left', fill='both', expand=True)
+        self.title(left, T('Install or update Hades'))
+        file = self.panel(left, fill='x', pady=(0, self.px(14)))
+        buttons = self.tk.Frame(file.inside, bg=c['surface'])
+        buttons.pack(side='right')
+        self.button(buttons, T('Download...'), self.download, side='left', padx=(self.px(12), self.px(8)))
+        self.main = self.button(buttons, T('Choose another...'),
+                                lambda: self.ask_path(False, T('Choose another...'), self.take_file), side='left')
+        said = self.tk.Frame(file.inside, bg=c['surface'])
+        said.pack(side='left', fill='x', expand=True)
+        if self.checking:
+            self.words(said, os.path.basename(self.checking), 15, True)
+            self.words(said, T('Checking the image...'), 14, colour='soft')
+        elif f:
+            self.words(said, f.title, 15, True)
+            self.words(said, f.said, 14, colour={'good': 'soft', 'unsigned': 'warm', 'bad': 'danger'}[f.kind])
+            if f.title != f.name:
+                self.words(said, f.name, 13, colour='faint')
+        else:
+            self.words(said, T('There is no image yet'), 15, True)
+        self.more(left, T('More options'), T('Secure Boot and diagnostics'), lambda: self.show('more'), side='bottom', fill='x')
+
+        where = self.panel(left, fill='both', expand=True, pady=(0, self.px(14)))
+        head = self.tk.Frame(where.inside, bg=c['surface'])
+        head.pack(fill='x', pady=(0, self.px(10)))
+        for name, is_in in ((T('Internal disk'), True), ('USB', False)):
+            self.button(head, name, lambda i=is_in: self.kind_of_drive(i), 'main' if self.inside == is_in else 'quiet',
+                        known=f'kind {is_in}', side='right', padx=(self.px(6), 0))
+        self.words(head, T('Where do you want it?'), 17, True, side='left', expand=True)
+        foot = self.tk.Frame(where.inside, bg=c['surface'])
+        foot.pack(side='bottom', fill='x', pady=(self.px(8), 0))
+        self.link(foot, T('Don\'t see your disk?') if self.inside else T('Don\'t see your drive?'), lambda: self.show('missing'),
+                  side='left')
+        self.button(foot, T('Refresh list'), self.look_at_drives, side='right')
+        drives = Scroll(self, where.inside, c['surface'])
+        drives.pack(fill='both', expand=True)
+        usable = [x for x in self.disks if inside(x) == self.inside and self.can_be_used(x)]
+        for x in usable:
+            self.drive_card(drives.inside, x, lambda n=x.name: self.choose(n), x.name == self.disk, looks_hades(x))
+        if not usable:
+            self.words(drives.inside, T('Looking at the drives of this PC...') if not self.drives_read else
+                       self.nothing_offered(), 15, colour='soft')
+
+    def nothing_offered(self):
+        '''What is said where no disk of the kind chosen is offered. (A PC whose other disks are all left out has disks.)'''
+        there = [d for d in self.disks if inside(d) == self.inside and not d.running and not d.system]
+        if self.inside:
+            if not there:
+                return T('This PC has no internal disk other than the one that this system starts from.')
+            return (T('This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.')
+                    if len(there) == 1 else
+                    F('This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.',
+                      len(there)))
+        if not there:
+            return T('Plug in a USB stick or a USB disk. The list updates by itself.')
+        return (T('The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.') if len(there) == 1 else
+                F('None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.', len(there)))
+
+    def kind_of_drive(self, is_in):
+        self.inside, self.disk = is_in, ''
+        self.make()
+
+    def choose(self, name):
+        self.disk = name
+        self.make()
+
+    def more(self, parent, name, under, press, **pack):
+        '''A row that leads somewhere else: its name and what is there.'''
+        c = self.c
+        p = Press(self, parent, c['surface'], c['quiet'], press, radius=20, pad=(18, 12), focus=c['focus'], known=name)
+        self.words(p.inside, name, 15, True)
+        self.words(p.inside, under, 14, colour='soft')
+        p.ready()
+        p.pack(**pack)
+        return p
+
+    def install(self, command):
+        args = {'file': self.file.path}
+        if command != 'repair' and self.secure:
+            args['secure_boot'] = True
+        if command != 'update' and self.diagnostics:
+            args['diagnostics'] = True
+        self.do(command, args, self.drive())
+
+    def page_more(self, body):
+        self.title(body, T('More options'), T('None of them changes anything until you say so'), lambda: self.show('install'))
+        for field, name, text in (('secure', T('Start with Secure Boot'), T('Only if this PC keeps Secure Boot turned on.')),
+                                  ('diagnostics', T('Save diagnostics'),
+                                   T('Hades writes on its drive what happens as it runs, to find '
+                                                                           'out why something does not work.'))):
+            self.switch(body, name, text, field)
+
+    def switch(self, parent, name, text, field):
+        c, is_on = self.c, getattr(self, field)
+
+        def turn():
+            setattr(self, field, not is_on)
+            self.make()
+
+        p = Press(self, parent, c['surface'], c['quiet'], turn, radius=20, pad=(18, 14), focus=c['focus'], known=name)
+        self.tk.Label(p.inside, image=self.switched(is_on), bg=c['surface'], bd=0).pack(side='right', padx=(self.px(16), 0))
+        box = self.tk.Frame(p.inside, bg=c['surface'])
+        box.pack(side='left', fill='x', expand=True)
+        self.words(box, name, 15, True)
+        self.words(box, text, 14, colour='soft')
+        p.ready()
+        p.pack(fill='x', pady=(0, self.px(12)))
+        self.main = self.main or p
+
+    def switched(self, is_on):
+        '''The picture of a switch, smooth, with room around it (its background shows through).'''
+        wide, high = self.px(46), self.px(26)
+        track, knob = ((mixed(self.c[a], self.c[a], 0)) for a in (('main', 'main_text') if is_on else ('off', 'surface')))
+
+        def make():
+            r, rows = high / 2, []
+            at = wide - r if is_on else r
+            for y in range(high):
+                row = bytearray()
+                for x in range(wide):
+                    px, py = x + 0.5, y + 0.5
+                    far = math.hypot(px - min(max(px, r), wide - r), py - r)
+                    cover = min(1, max(0, r - far + 0.5))
+                    dot = min(1, max(0, r * 0.7 - math.hypot(px - at, py - r) + 0.5))
+                    row += bytes(round(a + (b - a) * dot) for a, b in zip(track, knob)) + bytes([round(255 * cover)])
+                rows.append(row)
+            return png(wide, rows, True)
+
+        return self.picture(('switch', wide, is_on, track, knob), make)
+
+    def page_missing(self, body):
+        c = self.c
+        self.title(body, T('Don\'t see your disk?') if self.inside else T('Don\'t see your drive?'),
+                   T('If you have just plugged yours in, wait a few seconds and press "Refresh list".'),
+                   lambda: self.show('install'))
+        p = self.panel(body, fill='both', expand=True)
+        self.words(p.inside, T('Disks of this PC that are not offered:'), 17, True, pady=(0, self.px(10)))
+        self.main = self.button(p.inside, T('Refresh list'), self.look_at_drives, side='bottom', anchor='e')
+        s = Scroll(self, p.inside, c['surface'])
+        s.pack(fill='both', expand=True)
+        left_out = [d for d in self.disks if inside(d) == self.inside and self.why_not(d)]
+        if not left_out:
+            self.words(s.inside, self.nothing_offered(), 15, colour='soft')
+        for d in left_out:
+            card = self.drive_card(s.inside, d)
+            self.words(card.inside, self.why_not(d), 14, colour='warm')
+
+    def page_tools(self, body):
+        c, d = self.c, self.drive()
+        self.title(body, T('Tools'), T('None of them changes anything until you say so'))
+        top = Press(self, body, HERO['surface'], '#16171A', self.look_at_pc, radius=28, pad=(24, 20), focus=c['focus'], known='pc')
+        self.words(top.inside, T('What you will have on this PC'), 20, True, on=HERO)
+        self.words(top.inside, T('Your graphics card, your TV and your sound, before you install anything'), 15, colour='soft',
+                   on=HERO)
+        top.ready()
+        top.pack(fill='x', pady=(0, self.px(14)))
+        self.main = top
+        p = self.panel(body, pad=(18, 16), fill='both', expand=True)
+        right = self.tk.Frame(p.inside, bg=c['surface'])
+        left = self.tk.Frame(p.inside, bg=c['surface'])
+        p.inside.columnconfigure((0, 1), weight=1, uniform='half')
+        p.inside.rowconfigure(0, weight=1)
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, self.px(16)))
+        right.grid(row=0, column=1, sticky='nsew')
+        self.words(left, T('A drive that has Hades'), 17, True, pady=(0, self.px(10)))
+        with_it = [x for x in self.disks if looks_hades(x)]
+        if d not in with_it:
+            d = with_it[0] if len(with_it) == 1 else None
+            self.disk = d.name if d else ''
+        s = Scroll(self, left, c['surface'])
+        s.pack(fill='both', expand=True)
+        for x in with_it:
+            self.drive_card(s.inside, x, lambda n=x.name: self.choose(n), x is d, True)
+        if not with_it:
+            self.words(s.inside, T('Looking at the drives of this PC...') if not self.drives_read else
+                       T('Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.'),
+                       15, colour='soft')
+        for name, text, press in (
+                (T('Check and repair'), T('Checks whether the drive is whole, and puts it right without touching your settings'),
+                 lambda: self.check(d)),
+                (T('Save the diagnostics here'), T('Copies what Hades saved into a folder of this PC, also from a disk inside it'),
+                 lambda: self.ask_path(True, T('Choose a folder...'), lambda path: self.do('diagnostics', {'folder': path}, d))),
+                (T('Remove LibreELEC Hades...'), T('Deletes it and leaves its space free'), lambda: self.do('remove', {}, d))):
+            q = Press(self, right, c['surface2'], c['quiet'], press, radius=18, pad=(18, 14), focus=c['focus'], known=name)
+            q.label = self.words(q.inside, name, 15, True)
+            q.colours = (c['text'], c['off'])
+            self.words(q.inside, text, 14, colour='soft')
+            q.ready()
+            q.enable(d is not None)
+            q.pack(fill='x', pady=(0, self.px(10)))
+
+    def check(self, d):
+        args = {'file': self.file.path} if self.file and not self.file.tar and self.file.kind == 'good' else {}
+        self.do('check', args, d)
+
+    def look_at_pc(self):
+        self.pc = None
+        self.show('pc')
+
+        def seen(pc):
+            self.pc, self.shown = pc, max(0, pc.first())
+            if self.page == 'pc':
+                self.make()
+
+        self.away(PcReading.now, seen)
+
+    def page_pc(self, body):
+        c, pc = self.c, self.pc
+        row = self.title(body, T('What you will have on this PC'), back=lambda: self.show('tools'))
+        self.main = self.button(row, T('Look again'), self.look_at_pc, side='right')
+        if pc is None:
+            self.words(body, T('Looking at this PC...'), 15, colour='soft')
+            return
+        v = PcView(pc, pc.displays[self.shown] if pc.displays else None)
+        if len(pc.displays) > 1:
+            tabs = self.tk.Frame(body, bg=c['back'])
+            tabs.pack(fill='x', pady=(0, self.px(12)))
+            for i, d in enumerate(pc.displays):
+                def turn(i=i):
+                    self.shown = i
+                    self.make()
+                self.button(tabs, display_name(d), turn, 'main' if i == self.shown else 'quiet', known=f'display {i}', side='left',
+                            padx=(0, self.px(8)))
+        foot = self.panel(body, '#FFDEB3', pad=(20, 14), side='bottom', fill='x')
+        self.button(foot.inside, T('Prepare a USB drive'), lambda: self.show('install'), 'main', LIGHT, side='right',
+                    padx=(self.px(16), 0))
+        said = self.tk.Frame(foot.inside, bg='#FFDEB3')
+        said.pack(side='left', fill='x', expand=True)
+        self.words(said, T('The best way to know is to try it.'), 15, True, on=LIGHT)
+        self.words(said, T('From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, '
+                           'and that is all.'), 14, colour='soft', on=LIGHT)
+        top = self.panel(body, pad=(22, 16), fill='x', pady=(0, self.px(12)))
+        top.inside.columnconfigure((0, 2), weight=1, uniform='end')
+        for column, (name, under) in enumerate(((v.graphics, T('This PC')), (v.link, ''), (v.display, v.size))):
+            box = self.tk.Frame(top.inside, bg=c['surface'])
+            box.grid(row=0, column=column, sticky='nsew', padx=self.px(8))
+            self.words(box, name, 17 if column != 1 else 14, True, 'text' if column != 1 else 'warm')
+            if under:
+                self.words(box, under, 14, colour='soft')
+        tiles = Scroll(self, body, c['back'])
+        tiles.pack(fill='both', expand=True, pady=(0, self.px(12)))
+        tiles.inside.columnconfigure((0, 1), weight=1, uniform='tile')
+        for i, (name, has, note) in enumerate(((T('Picture'), v.picture, v.picture_note), (T('Sound'), v.sound, v.sound_note),
+                                               (T('Starting'), [], v.start), ('3D', [], v.three_d))):
+            p = self.panel(tiles.inside)
+            p.grid(row=i // 2, column=i % 2, sticky='nsew', padx=(0, self.px(6)) if i % 2 == 0 else (self.px(6), 0),
+                   pady=(0, self.px(12)))
+            self.words(p.inside, name, 16, True)
+            if has:
+                self.words(p.inside, listed(*has), 15, colour='warm', pady=(self.px(4), 0))
+            self.words(p.inside, note, 14, colour='soft', pady=(self.px(4), 0))
+
+    def now_at(self, part, text):
+        '''How far the half is, on the page that shows it.'''
+        self.part, self.stage = part, text
+        if self.page == 'work' and self.percent:
+            self.percent.configure(text='' if part is None else F('{0}%', int(100 * part)))
+            self.said.tell(text)
+            self.light()
+
+    def page_work(self, body):
+        '''The eclipse, around which a point of light goes as the work does.'''
+        p = Panel(self, body, '#000000', 28, (0, 0), over=True)
+        p.pack(fill='both', expand=True)
+        stops = HALF[self.command][1]
+        feet = self.tk.Frame(p.inside, bg='#000000')
+        feet.pack(side='bottom', fill='x', padx=self.px(60), pady=(0, self.px(30)))
+        if stops:
+            self.main = self.button(feet, T('Stop'), lambda: self.half and self.half.stop(), 'quiet', HERO)
+        else:
+            w = self.words(feet, T('Do not unplug the drive or turn the PC off while it lasts.') if self.command != 'boot-next' else '', 14,
+                           colour='faint', on=HERO)
+            w.configure(justify='center', anchor='center')
+        self.said = self.words(p.inside, self.stage, 17, on=HERO, side='bottom', padx=self.px(60), pady=(0, self.px(24)))
+        self.said.configure(justify='center', anchor='center')
+        picture, self.ring = self.eclipse(110)
+        sky = self.sky = self.tk.Canvas(p.inside, bg='#000000', bd=0, highlightthickness=0, width=picture.width(),
+                                        height=picture.height())
+        sky.pack(expand=True)
+        sky.create_image(0, 0, image=picture, anchor='nw')
+        self.lit_to, self.sun = -1, (picture.width() / 2, 1.75 * self.ring)  # (its centre: make-pictures.py)
+        self.percent = self.tk.Label(sky, font=(self.family, -self.px(46)), fg=HERO['text'], bg='#000000', bd=0)
+        sky.create_window(*self.sun, window=self.percent)
+        self.now_at(self.part, self.stage)
+
+    def glow(self, size, colour, strength=1.0, x_off=0.0, y_off=0.0):
+        '''A round light, brightest in its middle, which is that part of a pixel off the middle of the picture.'''
+        r, g, b = mixed(colour, colour, 0)
+
+        def make():
+            rows = []
+            for y in range(size):
+                row = bytearray()
+                for x in range(size):
+                    near = max(0.0, 1 - math.hypot(x + 0.5 - size / 2 - x_off, y + 0.5 - size / 2 - y_off) * 2 / size)
+                    row += bytes((r, g, b, round(255 * min(1, strength * near * near * 2.2))))
+                rows.append(row)
+            return png(size, rows, True)
+
+        return self.picture(('glow', size, colour, strength, x_off, y_off), make)
+
+    def light(self):
+        '''The light on the edge of the eclipse, from its top on: as much of it as is done.'''
+        sky, steps = self.sky, 400
+        sky.delete('point')
+        done = -1 if self.part is None else int(steps * self.part)
+        if done < self.lit_to:
+            sky.delete('light')
+            self.lit_to = -1
+        if self.part is None:
+            return
+        size = 2 * (max(5, self.px(6)) // 2 + 1)
+        for i in range(self.lit_to + 1, done + 1):
+            # (Tk puts a picture at a whole pixel: there is one of the dot for each quarter of it, for the ring to be smooth)
+            turn = 2 * math.pi * i / steps
+            x, y = (round(4 * v) for v in (self.sun[0] + self.ring * math.sin(turn), self.sun[1] - self.ring * math.cos(turn)))
+            sky.create_image(x // 4 - size // 2, y // 4 - size // 2, image=self.glow(size, '#F7F6F2', 1.4, x % 4 / 4, y % 4 / 4),
+                             anchor='nw', tags='light')
+        self.lit_to = done
+        turn = 2 * math.pi * self.part
+        sky.create_image(self.sun[0] + self.ring * math.sin(turn), self.sun[1] - self.ring * math.cos(turn),
+                         image=self.glow(self.px(44), '#FFDEB3'), tags='point')
+
+    def page_ask(self, body):
+        '''What the half asks before it goes on: the drive as the half sees it, what happens to it, and the word to type.'''
+        c, q = self.c, self.question
+        titles = {'write': T('EVERYTHING on this disk will be ERASED'), 'repair': T('Update LibreELEC Hades on this drive'),
+                  'update': T('Update LibreELEC Hades on this drive'), 'remove': T('Remove LibreELEC Hades from this drive'),
+                  'boot-next': T('Restart into LibreELEC Hades')}
+        go = {'write': T('Erase and install'), 'repair': T('Update'), 'update': T('Update'), 'remove': T('Remove LibreELEC Hades'),
+              'boot-next': T('Restart now')}
+        about_file = self.card is None and self.command != 'boot-next'
+        if self.command == 'remove' and q['yes']:
+            titles['remove'], go['remove'] = T('A request is waiting in the firmware'), T('Delete the request')
+            self.card = None
+        self.title(body, T('This image is not signed by LibreELEC Hades') if about_file else titles[self.command])
+        feet = self.tk.Frame(body, bg=c['back'])
+        feet.pack(side='bottom', fill='x', pady=(self.px(14), 0))
+        typed, words = self.tk.StringVar(self.root), q.get('words')
+
+        def right():
+            return q['yes'] or plain(typed.get()) in words
+
+        def send():
+            if right():
+                self.answer('yes' if q['yes'] else typed.get())
+
+        act = self.button(feet, T('Use this image') if about_file else go[self.command], send, 'main', enabled=right(),
+                          side='right')
+        self.main = self.button(feet, T('Cancel'), self.cancel, side='right', padx=self.px(10))
+        p = self.panel(body, pad=(22, 18), fill='both', expand=True)
+        if not q['yes']:
+            field = Panel(self, p.inside, c['surface2'], 18, (18, 10))
+            field.pack(side='bottom', fill='x')
+            entry = self.tk.Entry(field.inside, textvariable=typed, font=self.font(18), bg=c['surface2'], fg=c['text'], bd=0,
+                                  highlightthickness=0, insertbackground=c['text'], insertwidth=self.px(2))
+            entry.pack(fill='x', ipady=self.px(4))
+            entry.bind('<Return>', lambda e: send())
+            entry.bind('<FocusIn>', lambda e: field.paint(ring=c['focus'], width=self.px(2)))
+            entry.bind('<FocusOut>', lambda e: field.paint())
+            typed.trace_add('write', lambda *_: act.enable(right()))
+            self.main = entry
+        self.kept = [typed]
+        # (in a window there are buttons for it)
+        text = re.sub(r'\s*[(（][^()（）]*/[^()（）]*[)）]\s*$', '', q['ask']) if q['yes'] else q['ask']
+        self.words(p.inside, text, 15, True, side='bottom', pady=(self.px(12), self.px(8)))
+        s = Scroll(self, p.inside, c['surface'])
+        s.pack(fill='both', expand=True)
+        for x in self.before if self.card else ():
+            self.words(s.inside, x, 14, colour='soft', pady=(0, self.px(10)))
+        if self.card:
+            self.drive_card(s.inside, self.card)
+            for name, gone in self.card['parts']:
+                row = self.tk.Frame(s.inside, bg=c['surface'])
+                row.pack(fill='x', pady=(0, self.px(3)), padx=self.px(16))
+                # Translators: what happens to a partition of the drive, at the right of its name
+                what = (T('is written again') if self.command == 'repair' else T('is erased')) if gone else T('stays as it is')
+                self.tk.Label(row, text=what, font=self.font(14, gone), fg=c['danger' if gone and
+                                                                             self.command != 'repair' else 'soft'],
+                              bg=c['surface'], bd=0).pack(side='right', padx=(self.px(12), 0))
+                self.words(row, name, 14, side='left', expand=True)
+        for x in self.lines:
+            self.words(s.inside, x, 14, colour='soft', pady=(self.px(8), 0))
+
+    def page_end(self, body):
+        '''What came of it.'''
+        c, good = self.c, self.end['end'] == 0
+        name = self.card['model'] if self.card else ''
+        titles = {'write': F('Hades is ready on your {0}', name), 'repair': T('LibreELEC Hades is updated'),
+                  'remove': T('LibreELEC Hades is removed')}
+        said = [x for x in self.lines if x not in titles.values()]
+        feet = self.hero(body, titles.get(self.command, T('Copied') if self.command != 'boot-next' else T('Restart into LibreELEC Hades'))
+                         if good else T('It was not completed.'), wide=HERO_WIDE + 60, side='left', padx=(0, self.px(16)))
+        self.main = self.button(feet, T('Close') if good else T('Try again'), lambda: self.show(self.origin), 'main', HERO,
+                                fill='x')
+        p = self.panel(body, pad=(24, 20), fill='both', expand=True)
+        if good and self.command in ('write', 'update', 'repair'):
+            self.words(p.inside, T('Now, try it'), 19, True, pady=(0, self.px(8)))
+        s = Scroll(self, p.inside, c['surface'])
+        s.pack(fill='both', expand=True)
+        for x in said:
+            self.words(s.inside, x, 15, colour='text' if not good and x is said[-1] else 'soft', pady=(0, self.px(12)))
+        if not good and self.end.get('log'):
+            self.words(s.inside, self.end['log'], 13, colour='faint')
+
+    def page_checked(self, body):
+        c, d = self.c, self.drive()
+        lines = [T('Your settings and your add-ons stay as they are')] if self.broken else [T('There is nothing to repair.')]
+        feet = self.hero(body, T('It can be repaired') if self.broken else T('Everything is in its place'), lines)
+        good = self.file is not None and not self.file.tar and self.file.kind != 'bad'
+        if self.broken:
+            self.main = self.button(feet, T('Repair'), lambda: self.do('repair', {'file': self.file.path},
+                                                                       d) if good else self.show('install'),
+                                    'main', HERO, fill='x', pady=(0, self.px(8)))
+        again = self.button(feet, T('Check again'), lambda: self.check(d), 'quiet', HERO, fill='x', enabled=d is not None)
+        self.main = self.main or again
+        left = self.tk.Frame(body, bg=c['back'])
+        left.pack(side='left', fill='both', expand=True)
+        self.title(left, T('Check and repair'), T('While it checks, the drive is only read.'), lambda: self.show('tools'))
+        if self.card:
+            self.drive_card(left, self.card, hades=True)
+        p = self.panel(left, pad=(20, 16), fill='both', expand=True)
+        s = Scroll(self, p.inside, c['surface'])
+        s.pack(fill='both', expand=True)
+        for name, text, broken in self.rows:
+            self.words(s.inside, name, 15, True, 'warm' if broken else 'text')
+            self.words(s.inside, text, 14, colour='soft', pady=(self.px(2), self.px(12)))
+
+    def download(self, folder=''):
+        self.folder = folder or self.folder or downloads_folder()
+        self.do('download', {'folder': self.folder})
+
+    def page_releases(self, body):
+        c = self.c
+        self.title(body, T('Download LibreELEC Hades'),
+                   T('Releases signed by LibreELEC Hades, newest first. The image is checked against that '
+                                                          'signed list before it is used.'), self.cancel)
+        feet = self.panel(body, side='bottom', fill='x', pady=(self.px(14), 0))
+        self.main = self.button(feet.inside, F('Download ({0})', self.releases[self.release][2]),
+                                lambda: self.answer(str(self.release + 1)),
+                                'main', known='get', side='right', padx=(self.px(10), 0))
+
+        def elsewhere(path):
+            self.half.answer('')
+            self.half = None
+            self.page = 'install'
+            self.download(path)
+
+        self.button(feet.inside, T('Change...'), lambda: self.ask_path(True, T('Choose a folder...'), elsewhere), side='right')
+        self.words(feet.inside, T('Save in'), 14, colour='soft')
+        self.words(feet.inside, self.folder, 15, True)
+        s = Scroll(self, body, c['back'])
+        s.pack(fill='both', expand=True)
+        for i, (name, note, size) in enumerate(self.releases):
+            def pick(i=i):
+                self.release = i
+                self.make()
+            q = Press(self, s.inside, c['surface'], c['quiet'], pick, radius=18, pad=(18, 12), focus=c['focus'],
+                      known=f'release {i}',
+                      chosen=c['text'] if i == self.release else None)
+            self.words(q.inside, 'LibreELEC Hades ' + name, 15, True)
+            self.words(q.inside, listed(*[x for x in (size, note) if x]), 14, colour='soft')
+            q.ready()
+            q.pack(fill='x', pady=(0, self.px(8)))
+
+    def page_cannot(self, body):
+        '''Where the system has no window of its own to ask for the rights: the same thing, to be typed.'''
+        c, line = self.c, typed_command(self.command, self.asked)
+        # Translators: the title of a page: what is asked has to be typed in a terminal
+        self.title(body, T('One step in a terminal'), back=lambda: self.show(self.origin))
+        p = self.panel(body, pad=(24, 20), fill='x')
+        self.words(p.inside, T('This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, '
+                               'and it does the same:'), 15, colour='soft', pady=(0, self.px(12)))
+        box = Panel(self, p.inside, c['surface2'], 16, (16, 14))
+        box.pack(fill='x', pady=(0, self.px(14)))
+        self.words(box.inside, line, 15, True)
+
+        def copy():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(line)
+            self.main.label.configure(text=T('Copied'))
+
+        self.main = self.button(p.inside, T('Copy'), copy, 'main', anchor='e')
+
+
+Panel = Press = Scroll = None  # (Tk is loaded only for the window: make_widgets)
+
+
+def make_widgets(tk):
+    '''The rounded pieces of the window, made of what Tk has: a frame, four corners drawn smooth and four lines.'''
+
+    class Panel(tk.Frame):
+        def __init__(self, window, parent, fill, radius=20, pad=(18, 14), over=False):
+            super().__init__(parent, bg=fill, bd=0, highlightthickness=0)
+            self.window, self.radius, self.outside, self.lifted = window, window.px(radius), parent.cget('bg'), over
+            self.fill, self.width, self.now = fill, 0, None
+            self.inside = tk.Frame(self, bg=fill, bd=0)
+            self.inside.pack(fill='both', expand=True, padx=window.px(pad[0]) if pad[0] else 0,
+                             pady=window.px(pad[1]) if pad[1] else 0)
+            self.corner = [tk.Label(self, bd=0, padx=0, pady=0, bg=fill) for _ in range(4)]
+            self.line = [tk.Frame(self, bd=0) for _ in range(4)]
+            for i, w in enumerate(self.corner):
+                w.place(relx=i % 2, rely=i // 2, anchor=('nw', 'ne', 'sw', 'se')[i])
+                (w.lift if over else w.lower)(self.inside)
+            self.paint()
+
+        def paint(self, fill=None, ring=None, width=0):
+            fill = fill or self.fill
+            if self.now == (fill, ring, width):
+                return
+            was, self.now = self.now[0] if self.now else fill, (fill, ring, width)
+            pictures = self.window.corners(self.radius, self.outside, fill, ring or fill, width)
+            for w, x in zip(self.corner, pictures):
+                w.configure(image=x, bg=fill)
+            for i, w in enumerate(self.line):
+                if not width:
+                    w.place_forget()
+                    continue
+                w.configure(bg=ring)
+                across = i < 2
+                w.place(relx=0 if i != 3 else 1, rely=0 if i != 1 else 1, anchor=('nw', 'sw', 'nw', 'ne')[i],
+                        x=self.radius if across else 0,
+                        y=0 if across else self.radius, relwidth=1 if across else 0, relheight=0 if across else 1,
+                        width=-2 * self.radius if across else width, height=width if across else -2 * self.radius)
+            if was != fill:
+                for w in [self, *self.window.every(self.inside)]:
+                    if w.cget('bg') == was:
+                        w.configure(bg=fill)
+
+    class Press(Panel):
+        '''A panel that is pressed: with the mouse, Return or the space bar; the one that has the keyboard has a ring.'''
+
+        def __init__(self, window, parent, fill, over, press, radius=20, pad=(18, 14), focus='#B07014', known=None,
+                     chosen=None):
+            super().__init__(window, parent, fill, radius, pad)
+            self.over, self.press, self.focus_ring, self.known, self.chosen = over, press, focus, known, chosen
+            self.enabled, self.hot, self.held, self.label, self.colours = press is not None, False, False, None, None
+
+        def ready(self):
+            '''Once what it shows is in it.'''
+            if self.press is None:
+                return self.look()
+            self.configure(takefocus=1, cursor='hand2')
+            for w in self.window.every(self):
+                w.bind('<Enter>', lambda e: self.look(hot=True))
+                w.bind('<Leave>', lambda e: self.look(hot=False))
+                w.bind('<ButtonRelease-1>', self.released)
+            for key in ('<Return>', '<KP_Enter>', '<space>'):
+                self.bind(key, lambda e: self.go())
+            self.bind('<FocusIn>', lambda e: self.look(held=True))
+            self.bind('<FocusOut>', lambda e: self.look(held=False))
+            self.look()
+
+        def released(self, e):
+            w = self.winfo_containing(e.x_root, e.y_root)
+            if w is not None and str(w).startswith(str(self)):
+                self.go()
+
+        def go(self):
+            if self.enabled:
+                self.press()
+            return 'break'
+
+        def enable(self, enabled):
+            self.enabled = enabled
+            self.configure(takefocus=1 if enabled else 0, cursor='hand2' if enabled else '')
+            if self.label:
+                self.label.configure(fg=self.colours[0 if enabled else 1])
+            self.look()
+
+        def look(self, hot=None, held=None):
+            self.hot, self.held = self.hot if hot is None else hot, self.held if held is None else held
+            ring = self.focus_ring if self.held else self.chosen
+            self.paint(self.over if self.hot and self.enabled else self.fill, ring, self.window.px(2.5) if ring else 0)
+            if self.held:
+                into_view(self)
+
+    class Scroll(tk.Frame):
+        '''What does not fit goes up and down: with the wheel, with the bar, and with the keyboard as it goes from one to the
+        next.'''
+
+        def __init__(self, window, parent, fill):
+            super().__init__(parent, bg=fill)
+            self.window, self.fill = window, fill
+            self.bar = tk.Canvas(self, width=window.px(8), bg=fill, bd=0, highlightthickness=0)
+            self.canvas = tk.Canvas(self, bg=fill, bd=0, highlightthickness=0, width=window.px(60), height=window.px(60),
+                                    yscrollcommand=self.at, yscrollincrement=window.px(20))
+            self.canvas.pack(side='left', fill='both', expand=True)
+            self.inside = tk.Frame(self.canvas, bg=fill)
+            self.item = self.canvas.create_window(0, 0, window=self.inside, anchor='nw')
+            self.inside.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=(0, 0, 1, max(e.height, 1))))
+            self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.item, width=e.width))
+            self.bar.bind('<B1-Motion>', lambda e: self.canvas.yview_moveto((e.y - self.held) / max(1, self.bar.winfo_height())))
+            self.bar.bind('<Button-1>', self.hold)
+            self.held, self.span = 0, (0.0, 1.0)
+            for name, way in (('<Button-4>', -3), ('<Button-5>', 3)):
+                self.window.root.bind_class('Hades-wheel', name, lambda e, way=way: wheel(e, way))
+            self.window.root.bind_class('Hades-wheel', '<MouseWheel>', lambda e: wheel(e, -3 if e.delta > 0 else 3))
+            self.bind('<Map>', lambda e: self.wire())
+
+        def wire(self):
+            for w in self.window.every(self):
+                if 'Hades-wheel' not in w.bindtags():
+                    w.bindtags(w.bindtags() + ('Hades-wheel',))
+
+        def hold(self, e):
+            self.held = e.y - self.span[0] * self.bar.winfo_height()
+
+        def at(self, first, last):
+            self.span = first, last = float(first), float(last)
+            if last - first >= 0.999:
+                self.bar.pack_forget()
+                return
+            if not self.bar.winfo_ismapped():
+                self.bar.pack(side='right', fill='y', padx=(self.window.px(6), 0))
+            high = self.bar.winfo_height()
+            self.bar.delete('all')
+            half = self.window.px(8) / 2
+            self.bar.create_line(half, first * high + half, half, max(first * high + 2 * half, last * high - half), width=2 * half,
+                                 capstyle='round', fill=self.window.c['off'])
+
+    def scroll_of(w):
+        while w is not None and not isinstance(w, Scroll):
+            w = w.master
+        return w
+
+    def wheel(e, way):
+        s = scroll_of(e.widget)
+        if s and s.span[1] - s.span[0] < 0.999:
+            s.canvas.yview_scroll(way, 'units')
+
+    def into_view(w):
+        s = scroll_of(w)
+        if s and s.span[1] - s.span[0] < 0.999:
+            top, high, whole = w.winfo_rooty() - s.inside.winfo_rooty(), s.canvas.winfo_height(), max(1, s.inside.winfo_height())
+            now = s.span[0] * whole
+            if top < now:
+                s.canvas.yview_moveto(top / whole)
+            elif top + w.winfo_height() > now + high:
+                s.canvas.yview_moveto((top + w.winfo_height() - high) / whole)
+
+    return Panel, Press, Scroll
 
 
 # ------------------------------------------------------------------------------------------------------- self-test
@@ -12061,7 +15814,7 @@ def selftest(folder):
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
                  selftest_source, selftest_download, selftest_diag, selftest_ids, selftest_copies, selftest_log, selftest_language,
                  selftest_reasons, selftest_secure_boot, selftest_drive_secret, selftest_sb_write, selftest_inside,
-                 selftest_same_drive, selftest_inside_write, selftest_forget, selftest_boot_next, selftest_this_pc, selftest_check, selftest_diagnostics, selftest_repair, selftest_remove):
+                 selftest_same_drive, selftest_inside_write, selftest_forget, selftest_boot_next, selftest_this_pc, selftest_check, selftest_diagnostics, selftest_repair, selftest_remove, selftest_half, selftest_menu, selftest_window):
         try:
             part(t)
         except Exception as e:
@@ -12839,6 +16592,655 @@ def _parts_of(made):
         return head, system, rest, f.read(HEAD)
 
 
+# ------------------------------------------------------------------------ self-test: the two halves of the window
+
+HALF_TEST = []
+
+
+def _half(asked, *then, env=None):
+    '''Runs a half as a window does, with the bytes of its request (a dict: one line of JSON) and then what is sent after: (its
+    exit status, [what it says]). The program is a copy in HALF_TEST, where its log stays too.'''
+    program = os.path.join(HALF_TEST[0], os.path.basename(__file__))
+    if not os.path.exists(program):
+        shutil.copyfile(os.path.abspath(__file__), program)
+    first, said = (json.dumps(asked) + '\n').encode() if isinstance(asked, dict) else asked, []
+    p = subprocess.Popen([sys.executable, '-I', '-B', program, '--half'], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    p.stdin.write(first + b''.join((json.dumps(x) + '\n').encode() for x in then))
+    p.stdin.flush()
+    for line in p.stdout:
+        said.append(json.loads(line))
+        if 'end' in said[-1]:
+            break
+    p.stdin.close()
+    p.stdout.close()
+    return p.wait(), said
+
+
+def selftest_half(t):
+    '''What the half that does it takes from a window, and what it does not.'''
+    global FRONT, LANGUAGE
+    disk = {'name': 'sdz', 'size': 32 << 30, 'model': 'A stick', 'serial': 'S1', 'transport': 'usb', 'seq': '9'}
+    good = {'command': 'write', 'args': {'file': '/a/x.img.gz', 'to': 'sdz', 'secure_boot': True}, 'disk': disk, 'language': 'es'}
+    taken = half_request(json.dumps(good))
+    t.check('a request of the window is taken as it is', taken == ('write', good['args'], disk, 'es'))
+
+    def but(**how):
+        return {**good, **how}
+
+    refused = {'nothing': b'\n', 'not JSON': b'write /dev/sda\n', 'a list': b'[]\n', 'deep': b'[' * 60000 + b'\n',
+               'another command': but(command='list'),
+               'one of the tests': but(command='drive-secret'), 'a value of the tests': but(args={**good['args'], 'to-file': '/a'}),
+               'a folder of variables': but(args={**good['args'], 'efivars': '/a'}), 'another key': {**good, 'run': 'x'},
+               'a path that is not whole': but(args={**good['args'], 'file': 'x.img'}),
+               'a path with a zero': but(args={**good['args'], 'file': '/a\0b'}),
+               'a file that is a number': but(args={**good['args'], 'file': 3}),
+               'a switch that is a word': but(args={**good['args'], 'secure_boot': 'yes'}),
+               'a drive that is a path': but(args={**good['args'], 'to': '../sda'}),
+               'another drive than the one shown': but(args={**good['args'], 'to': 'sda'}),
+               'no drive shown': but(disk=None), 'a drive with less': but(disk={'name': 'sdz'}),
+               'a size that is a word': but(disk={**disk, 'size': '1'}),
+               'a language that is not one': but(language='../x'), 'an option of another command': but(command='remove'),
+               'a version that is an option': {'command': 'download', 'args': {'version': '--list'}, 'disk': None,
+                                               'language': 'en'}}
+    wrong = []
+    for what, asked in refused.items():
+        try:
+            half_request(json.dumps(asked) if isinstance(asked, dict) else asked)
+            wrong.append(what)
+        except (ValueError, RecursionError):
+            pass
+    t.check(f'... and nothing else is: {len(refused)} that are not one are refused' + ''.join(': ' + w for w in wrong), not wrong)
+    HALF_TEST[:] = [t.fresh('half-program')]
+    rc, said = _half(b'{"command": "write"}\n')
+    t.check('... with nothing done and nothing said to the window', rc == 2 and said == [])
+
+    def made(**how):
+        d = Disk('sdz')
+        d.size, d.model, d.serial, d.transport, d.seq = 32 << 30, 'A stick', 'S1', 'usb', '9'
+        for k, v in how.items():
+            setattr(d, k, v)
+        return d
+
+    was, found = FRONT, []
+    try:
+        FRONT = Front(io.BytesIO(), io.BytesIO(), disk)
+        found.append(('the drive that the window showed is that drive', choose_disk([made()], lambda d: None, 'sdz',
+                                                                                    None).name == 'sdz'))
+        others = [made(size=16 << 30), made(serial='S2'), made(seq='10'), made(model='Another'), made(transport='sata')]
+        said = [_stops(choose_disk, [d], lambda d: None, 'sdz', None) for d in others]
+        found.append(('... one with another size, serial number, sequence number, model or connection is not, and nothing is done to it',
+                all('has changed since you chose it' in x for x in said)))
+        found.append(('... nor is one that this system uses, whatever the window says of it',
+                'uses it' in _stops(choose_disk, [made(system=['/home'])], lambda d: writable_problem(d, 0), 'sdz', lambda path,
+                                    p: p)))
+        less = {**disk, 'serial': '', 'seq': ''}
+        found.append(('... and one of which the window could read less is taken, for what it did read',
+                Front(None, None, less).is_shown(made()) and not Front(None, None, less).is_shown(made(model='Another'))))
+        found.append(('with no drive shown, none is taken', not Front(None, None, None).is_shown(made())))
+        d = made()
+        d.partitions = [Part('sdz1', 1, HEAD, 512 << 20, '8:1'), Part('sdz2', 2, 600 << 20, 8 << 20, '8:2')]
+        d.partitions[0].label = HADES_LABEL
+        card = disk_card(d, d.partitions[:1])
+        found.append(('the card of a drive: its model, connection, size, serial number and partitions, with those that are erased',
+                (card['model'], card['link'], card['size'], card['serial']) == ('A stick', 'USB', human(d.size),
+                                                                                'Serial number: S1') and
+                [g for _, g in card['parts']] == [True, False] and HADES_LABEL in card['parts'][0][0]))
+        out = io.BytesIO()
+        FRONT = Front(io.BytesIO(b'{"answer": "erase"}\nnoise\n[1]\n{"answer": 5}\n{"answer": "yes"}\n'), out)
+        FRONT.listen()
+        answers = ask_word('Type ERASE', ('ERASE',)), ask_yes('Sure?'), ask_word('Type ERASE', ('ERASE',)), ask_yes('Sure?')
+        asked = [json.loads(x) for x in out.getvalue().splitlines()]
+        found.append(('what is asked goes to the window, and its answers count as those that are typed; with the '
+                      'window gone, the answer is no',
+                answers == (True, True, False, False) and [x.get('yes') for x in asked] == [False, True, False, True]))
+
+        class Gone(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError
+
+        FRONT = Front(io.BytesIO(), Gone())
+        FRONT.listen()
+        say('nobody')
+        Progress()(T('Writing: {0}% ({1} / {2})'), 1, 2)
+        found.append(('a window that is gone does not stop what goes on', True))
+    finally:
+        FRONT = was
+    for what, holds in found:  # (what is said goes to the window while there is one)
+        t.check(what, holds)
+    stopped = []
+    before = signal.signal(signal.SIGINT, lambda *_: stopped.append(kind))
+    try:
+        for kind in (False, True):
+            Front(io.BytesIO(b'{"stop": true}\n{"stop": true}\n'), io.BytesIO(), stops=kind).listen()
+            time.sleep(0.01)
+    finally:
+        signal.signal(signal.SIGINT, before)
+    t.check('a window that asks to stop, or that is gone, stops only what can be stopped, and once', stopped == [True])
+    t.check('only what writes to no drive can be stopped from the window',
+            {n for n, (_, stops, _) in HALF.items() if stops} == {'check', 'diagnostics', 'download'} and
+            set(HALF) <= set(commands()) and set(commands()) - set(HALF) == {'list', 'this-pc', 'forget', 'verify'})
+
+    folder = t.fresh('half')
+    path = os.path.join(folder, 'LibreELEC-Hades-Generic.x86_64-9.9.img.gz')
+    _write(path, gzip.compress(b'not one'))
+    asked = {'command': 'check', 'args': {'file': path, 'to': 'sdz'}, 'disk': disk, 'language': 'es'}
+    rc, said = _half(asked)
+    before = LANGUAGE
+    try:
+        LANGUAGE = 'es'
+        want = F('{0}: {1}', path, T('It is not an image of a disk (its size).'))
+    finally:
+        LANGUAGE = before
+    t.check('a whole half: what a command says comes to the window in its language, and how it ended',
+            rc == said[-1].get('end') and said[0].get('say') == want and all(isinstance(x, dict) for x in said))
+    big = os.path.join(folder, 'LibreELEC-Hades-Generic.x86_64-9.8.img')
+    with open(big, 'wb') as f:
+        for at, data in _gpt_pieces(30 << 30, [(ESP_TYPE_TEST, HEAD, 600 << 20), (LINUX_TYPE, 601 << 20, 64 << 20)]):
+            f.seek(at)
+            f.write(data)
+    start_, (rc, said) = time.monotonic(), _half({**asked, 'args': {'file': big, 'to': 'sdz'}}, {'stop': True})
+    os.unlink(big)
+    t.check('... and is stopped from the window, where it only reads', rc == 1 and time.monotonic() - start_ < 20 and
+            (not said or said[-1].get('end') == 1))
+    if os.geteuid() != 0:
+        rc, said = _half(good)
+        t.check('... and what needs the rights of root does nothing without them',
+                rc == 1 and [k for x in said for k in x] == ['say', 'end', 'log'])
+    told = []
+    h = Half('write', {'to': 'sdz'}, disk, told.append, asks='')
+    refuses = os.path.join(folder, 'pkexec')
+    for status in (126, 127):
+        _write(refuses, f'#!/bin/sh\nexit {status}\n')
+        os.chmod(refuses, 0o755)
+        n = len(told)
+        h = Half('write', {'to': 'sdz'}, disk, told.append, asks=refuses)
+        h.process.wait()
+        for _ in range(200):
+            if len(told) > n:
+                break
+            time.sleep(0.05)
+    want = [{'cannot': True}, {'refused': True}, {'cannot': True}] if os.geteuid() != 0 else told
+    t.check('a system that cannot ask for the rights, and a person who does not give them, are told apart', told == want)
+    line = typed_command('write', {'file': "/a b/it's.img.gz", 'to': 'sdz', 'secure_boot': True})
+    words = shlex.split(line)
+    t.check('the command to type in place of the window is whole: ' + line.replace(os.path.abspath(__file__), 'x.py'),
+            words[:2] == ['sudo', 'python3'] and words[3:] == ['write', "/a b/it's.img.gz", '--to', '/dev/sdz', '--secure-boot'] and
+            typed_command('download', {'folder': '/x'}).startswith('python3 '))
+    real, mine = sys.executable, os.path.join(folder, 'python3')
+    _write(mine, '#!/bin/sh\n')
+    os.chmod(mine, 0o777)
+    try:
+        sys.executable = mine
+        python = trusted_python()
+    finally:
+        sys.executable = real
+    t.check('a Python that others can change is not run with the rights of root', python != mine and os.stat(python).st_uid == 0)
+
+    # as root for a person, the files of the person are opened as the person: through the environment that sudo and pkexec leave
+    calls = []
+    kept = {n: getattr(os, n) for n in ('geteuid', 'getegid', 'getgroups', 'setgroups', 'setegid', 'seteuid')}
+    env = dict(os.environ)
+    try:
+        os.environ.pop('SUDO_UID', None)
+        os.environ['PKEXEC_UID'] = str(kept['geteuid']() or 65534)
+        os.geteuid, os.getegid, os.getgroups = lambda: 0, lambda: 0, lambda: [0]
+        for n in ('setgroups', 'setegid', 'seteuid'):
+            setattr(os, n, lambda x, n=n: calls.append((n, x)))
+        FRONT = Front(io.BytesIO(), io.BytesIO())
+        with own_files():
+            calls.append('open')
+        FRONT = None
+        with own_files():
+            calls.append('typed')
+    finally:
+        FRONT = was
+        for n, f in kept.items():
+            setattr(os, n, f)
+        os.environ.clear()
+        os.environ.update(env)
+    t.check('a half with the rights of root opens the files of the person as the person, and has them back after; a command that is '
+            'typed opens them as today',
+            [c if isinstance(c, str) else c[0] for c in calls] == ['setgroups', 'setegid', 'seteuid', 'open', 'seteuid',
+                                                                   'setegid', 'setgroups',
+                                                                   'typed'] and calls[2][1] != 0 and calls[4][1] == 0)
+
+
+def _stops(f, *args):
+    '''What a Stop of f says; 'went on' without one.'''
+    try:
+        f(*args)
+        return 'went on'
+    except Stop as e:
+        return str(e)
+
+
+def selftest_menu(t):
+    '''The menu of a terminal, and how the program starts with no command.'''
+    global command_window
+    ran = []
+    kept = globals()['run_typed']
+    globals()['run_typed'] = lambda command, args: ran.append((command, args))
+    try:
+        rc, said = _run(lambda _: menu(), None, '1', '~/x.img.gz', 'yes', 'no', '2', '', '77', 'x', '9', '')
+    finally:
+        globals()['run_typed'] = kept
+    t.check('the menu: what is chosen is the command, with the file and the options that are said; Enter leaves',
+            rc == 0 and ran == [('write', {'file': os.path.expanduser('~/x.img.gz'), 'secure_boot': True}), ('repair', {}),
+                                ('boot-next', {})] and
+            all(f'[{n}]' in said for n in range(1, 10)))
+    got = []
+    _, said = _run(lambda _: run_typed('check', {'file': '/a b'}, run=got.append), None)
+    root = os.geteuid() == 0
+    t.check('... run in this terminal by sudo where it needs the rights of root, and shown as it can be typed',
+            got and got[0][0 if root else 1:][1:] == [os.path.abspath(__file__), 'check', '/a b'] and "check '/a b'" in said and
+            (root or os.path.basename(got[0][0]) in ('sudo', 'pkexec')))
+    asked, env, real = [], dict(os.environ), command_window
+
+    def none(args):
+        asked.append(1)
+        raise NoWindow('no Tk', 'no Tk here')
+
+    try:
+        command_window = none
+        for name in ('DISPLAY', 'WAYLAND_DISPLAY'):
+            os.environ.pop(name, None)
+        rc, said = _run(lambda _: start({}), None)
+        first = rc == 2 and said.strip() == usage() and not asked
+        os.environ['DISPLAY'] = ':none'
+        rc, said = _run(lambda _: start({}), None)
+        second = rc == 2 and said.strip().endswith(usage()) and len(asked) == (0 if root else 1)
+    finally:
+        command_window = real
+        os.environ.clear()
+        os.environ.update(env)
+    t.check('with no command: the window where there is a display; with neither a window nor a terminal, the help and exit 2 as before',
+            first and second)
+
+
+# ------------------------------------------------------------------------ self-test: the window
+
+def _made_disk(name, model, size, transport, parts=(), running=()):
+    d, at = Disk(name), 1 << 20
+    d.size, d.model, d.serial, d.transport, d.known, d.running = size, model, 'SERIAL-' + name, transport, True, list(running)
+    for i, (long, label, fstype) in enumerate(parts):
+        p = Part(f'{name}{i + 1}', i + 1, at, long, '')
+        p.label, p.fstype = label, fstype
+        at += long
+        d.partitions.append(p)
+    return d
+
+
+def _window_disks():
+    G = 10 ** 9
+    return [_made_disk('nvme0n1', 'Samsung SSD 990 PRO 2TB', 2000 * G, 'nvme', [(G, '', 'vfat'), (1999 * G, '', 'ext4')], ['/']),
+            _made_disk('sdb', 'USB Flash Drive 32GB', 32 * G, 'usb', [(32 * G, 'USB', 'exfat')]),
+            _made_disk('sdc', 'Samsung T7', 1000 * G, 'usb', [(1000 * G, 'Backups', 'exfat')]),
+            _made_disk('sdd', 'Portable SSD', 120 * G, 'usb', [(G, HADES_LABEL, 'vfat'), (119 * G, 'STORAGE', 'ext4')]),
+            _made_disk('nvme1n1', 'WD Blue SN580 1TB', 1000 * G, 'nvme', [(1000 * G, 'Data', 'ntfs')])]
+
+
+WINDOW_STATES = ('install', 'install-hades', 'install-inside', 'install-none', 'install-unsigned', 'install-refused', 'more',
+                 'missing',
+                 'tools', 'tools-none', 'pc', 'pc-two', 'pc-none', 'work', 'work-check', 'ask', 'ask-repair', 'ask-remove',
+                 'ask-request',
+                 'ask-restart', 'ask-unsigned', 'end', 'end-removed', 'end-bad', 'checked', 'checked-bad', 'releases', 'cannot')
+
+
+def _window_state(w, state):
+    '''Puts the window w as it is when it shows that, with made up disks, displays and results: the page to show.'''
+    class Made:
+        path, name, title = '/home/ana/Downloads/LibreELEC-Hades-3.0.img.gz', 'LibreELEC-Hades-3.0.img.gz', 'LibreELEC Hades 3.0'
+        tar, kind, size = False, 'good', 700 << 20
+
+    system, stick, _, hades, inner = disks = _window_disks()
+    page, file = state.split('-')[0], Made()
+    file.said = T('Signed by Hades and complete')
+    w.half, w.command, w.origin, w.note, w.question = None, '', 'install', '', None
+    w.disks, w.drives_read, w.file, w.disk, w.inside, w.checking = disks, True, file, 'sdb', False, ''
+    w.card, w.lines, w.before, w.part, w.stage, w.rows, w.broken = None, [], [], None, '', None, False
+    w.releases, w.secure, w.diagnostics = None, True, False
+
+    def asks(command, text, words, d=None, gone=(), *before):
+        w.command, w.half = command, object()
+        w.card, w.before = disk_card(d, gone) if d else None, list(before)
+        w.question = {'ask': text, 'words': words, 'yes': words is None}
+
+    if state == 'install-none':
+        w.file, w.disk, w.disks = None, '', [system]
+    elif state == 'install-hades':
+        w.disk = 'sdd'
+    elif state == 'install-inside':
+        w.inside, w.disk = True, 'nvme1n1'
+    elif state == 'install-unsigned':
+        file.kind, file.said = 'unsigned', T('This image is not signed by LibreELEC Hades')
+    elif state == 'install-refused':
+        w.note = T('The rights of root were not given: nothing was changed.')
+    elif page == 'missing':
+        w.inside = True
+    elif page == 'tools':
+        w.disk, w.disks = 'sdd', [system] if state == 'tools-none' else disks
+    elif page == 'pc':
+        pc, made = PcReading(), _displays()
+        pc.uefi, pc.secure_boot, pc.vendor, pc.device, pc.graphics = True, False, 0x10de, 0x2702, 'GeForce RTX 4080 SUPER'
+        seen = [SeenDisplay('HDMI-A-1', made['standard'][0], pc.graphics, 0x10de, 0x2702),
+                SeenDisplay('eDP-1', made['monitor'][0], pc.graphics, 0x10de, 0x2702)]
+        pc.displays = seen[:{'pc-none': 0, 'pc-two': 2}.get(state, 1)]
+        w.pc, w.shown = pc, 0
+    elif page == 'work':
+        w.command, w.half, w.part = 'write', object(), 0.7
+        w.stage = fill(T('Writing: {0}% ({1} / {2})'), 70, human(490 * 10 ** 6), human(700 * 10 ** 6))
+        if state == 'work-check':
+            w.command, w.origin = 'check', 'tools'
+    elif state == 'ask':
+        asks('write', F('Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:', 'sdb'),
+             ['sdb'], stick,
+             stick.partitions, T('This drive will be ERASED, whole, and left for LibreELEC Hades alone:'))
+    elif state == 'ask-repair':
+        asks('repair', F('To continue, type {0}:', T('UPDATE')), [plain(T('UPDATE'))], hades, hades.partitions[:1])
+        w.lines = [T('Its system partition is written again from the image. What you put in that partition by hand is lost.'),
+                   T('Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.')]
+    elif state in ('ask-remove', 'ask-request'):
+        asks('remove', F('To continue, type {0}:', T('REMOVE')), [plain(T('REMOVE'))], hades, hades.partitions)
+        w.origin, w.lines = 'tools', [T('With them goes everything that LibreELEC Hades saved: its settings and its add-ons.')]
+        if state == 'ask-request':
+            w.question = {'ask': T('A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for '
+                                   'its next start. Delete that request? (yes/no)'), 'words': None, 'yes': True}
+            w.lines = [T('LibreELEC Hades is removed')]
+    elif state == 'ask-restart':
+        asks('boot-next', T('Restart the PC now? (yes/no)'), None)
+        w.lines = [T('The PC restarts and starts LibreELEC Hades from:'), hades.model,
+                   T('Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.')]
+    elif state == 'ask-unsigned':
+        asks('write', F('Only continue if you know where it comes from (your own build, for one). Type {0} to go on:',
+                        T('CONTINUE')),
+             [plain(T('CONTINUE'))])
+        w.lines = [T('Nothing signed by LibreELEC Hades vouches for this file.')]
+    elif page == 'end':
+        w.command, w.card, w.end = 'write', disk_card(stick), {'end': 0, 'log': ''}
+        w.lines = [F('Done: {0} written and read back, identical (SHA-256 {1}...).', human(700 * 10 ** 6), '6e340b9cffb37a98'),
+                   T('Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The '
+                     'first start makes the storage as large as the drive.')]
+        if state == 'end-removed':
+            w.command, w.origin, w.card = 'remove', 'tools', disk_card(hades)
+            w.lines = [T('LibreELEC Hades is removed'),
+                       T('It is a normal USB drive again, with one empty exFAT volume, which Windows, Mac, '
+                                                          'Linux and most TVs can read.')]
+        elif state == 'end-bad':
+            w.end = {'end': 1, 'log': '/home/ana/Downloads/LibreELEC-Hades-Installer.log'}
+            w.lines = [T('What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use '
+                         'another drive.')]
+    elif page == 'checked':
+        w.command, w.origin, w.disk, w.card, w.broken = 'check', 'tools', 'sdd', disk_card(hades), state == 'checked-bad'
+        system = (F('Not as it was written: {0}.', 'SYSTEM') if w.broken else
+                  sentences(F('LibreELEC Hades {0}.', '3.0'),
+                            T('Read whole, and its own checksums say that it is as it was written.')))
+        w.rows = [[T('Partitions and start'),
+                   T('The partition table, the boot menus and everything that starts Hades are in place.'), False],
+                  [T('System'), system, w.broken], [T('Your settings and add-ons'), T('In order, and as Hades left them.'), False],
+                  [T('Space'), F('{0} free of {1} for your settings, add-ons and library.', human(10 ** 11),
+                                 human(119 * 10 ** 9)), False],
+                  [T('Speed'), F('It reads at {0} MB/s.', 412), False]]
+    elif page == 'releases':
+        w.half, w.command, w.folder, w.release = object(), 'download', '/home/ana/Downloads', 0
+        w.releases = [['3.0', '', human(702 * 10 ** 6)], ['2.0.1', '', human(688 * 10 ** 6)], ['1.3.2', '', human(655 * 10 ** 6)]]
+        w.question = {'ask': '', 'words': None, 'yes': False}
+    elif page == 'cannot':
+        w.command, w.asked = 'write', {'file': file.path, 'to': 'sdb', 'secure_boot': True}
+    return page
+
+
+def _over(a, b):
+    '''Whether the widget a, a corner that is above the others, covers some of the words of the label b.'''
+    wide = b.winfo_reqwidth()
+    left = b.winfo_rootx() + (0 if 'w' in str(b.cget('anchor')) else (b.winfo_width() - wide) // 2)
+    return (a.winfo_rootx() < left + wide and left < a.winfo_rootx() + a.winfo_width() and
+            a.winfo_rooty() < b.winfo_rooty() + b.winfo_height() and b.winfo_rooty() < a.winfo_rooty() + a.winfo_height())
+
+
+def _cut(w):
+    '''What the window w does not show whole: a text with less room than it needs, a button outside of the window, a page that needs
+    more than there is.'''
+    out, root = [], w.root
+    for x in w.every(w.whole):
+        if not x.winfo_ismapped() or isinstance(x, w.tk.Canvas):
+            continue
+        text = x.cget('text') if isinstance(x, w.tk.Label) else getattr(x, 'known', None)
+        if not text:
+            continue
+        if x.winfo_reqwidth() > x.winfo_width() + 1 or x.winfo_reqheight() > x.winfo_height() + 1:
+            out.append(f'{text!r} has {x.winfo_width()}x{x.winfo_height()} and needs {x.winfo_reqwidth()}x{x.winfo_reqheight()}')
+        if isinstance(x, w.tk.Label):
+            room = int(str(x.cget('wraplength')))
+            if room and w.longest(text, x.cget('font')) > room and not re.search('[\u3000-\u9fff\uac00-\ud7af/]', text):
+                out.append(f'a word of {text!r} is broken: {w.longest(text, x.cget("font"))} in {room}')
+            out += [f'{text!r} is under a corner' for p in w.every(w.whole) if isinstance(p, Panel) and p.lifted and
+                    any(_over(k, x) for k in p.corner)]
+        above, rolls = x, False
+        while above is not None and not rolls:
+            above, rolls = above.master, isinstance(above, Scroll)
+        bottom, right = x.winfo_rooty() + x.winfo_height() - root.winfo_rooty(), x.winfo_rootx() + x.winfo_width() - root.winfo_rootx()
+        if not rolls and (bottom > root.winfo_height() or right > root.winfo_width()):
+            out.append(f'{text!r} ends at {right},{bottom}')
+    return out
+
+
+def selftest_window(t):
+    '''The window: what it is made of, and, where there is a screen, all its pages in all the languages.'''
+    global LANGUAGE
+    square = corner_rows(20, (9, 9, 9), (200, 100, 50), (0, 0, 255), 3)
+    at = [tuple(square[i][3 * i:3 * i + 3]) for i in range(20)]
+    t.check('a corner goes from what is outside, by its ring, to what is inside', at[0] == (9, 9, 9) and
+            at[-1] == (200, 100, 50) and
+            (0, 0, 255) in at and len(square) == 20 and all(len(r) == 60 for r in square))
+    t.check('... and is the same across and down',
+            all(square[y][3 * x:3 * x + 3] == square[x][3 * y:3 * y + 3] for x in range(20) for y in range(20)))
+    wide, bad = (lambda x: sum(2 if ord(c) > 0x2E80 else 1 for c in x)), []
+    for language in NO_SPACES:
+        for text in (x for x in TEXTS[language].values() if isinstance(x, str)):
+            for room in (24, 40, 61):
+                lines = lines_without_spaces(text, room, wide)
+                if (''.join(''.join(lines).split()) != ''.join(text.split()) or any(x[0] in '。、，）」；：' for x in lines[1:] if x) or
+                        any(wide(x) > room and len(x.split()) > 1 for x in lines) or
+                        any(re.search('[A-Za-z]$', a) and re.match('[A-Za-z]', b) and a.split()[-1] + b.split()[0] in text
+                            for a, b in zip(lines, lines[1:]))):
+                    bad.append(lines)
+    t.check('a text of a language without spaces is broken after any of its characters, but not before a mark that closes nor '
+            f'inside a word of Latin letters {bad[:1] or ""}', not bad and lines_without_spaces('ab cd', 9, wide) == ['ab cd'])
+    name = 'LibreELEC-Hades-Generic.x86_64-3.0.1.img.gz'
+    t.check('a name that is wider than its line is broken after a dash or before its extension, and any other text is not',
+            [names_broken(x, room, len) for x, room in ((name, 26), (name, 18), (name, 60), ('a well-known text of 3.0', 12))] ==
+            ['LibreELEC-Hades-Generic\n.x86_64-3.0.1.img.gz', 'LibreELEC-Hades-\nGeneric.x86_64-\n3.0.1.img.gz', name,
+             'a well-known text of 3.0'])
+    whole = [base64.b64decode(x) for kind in PICTURES.values() for x in kind.values()] + [png(20, square)]
+    good = 0
+    for data in whole:
+        at, seen = 8, []
+        while at < len(data):
+            long, kind = struct.unpack_from('>I4s', data, at)
+            seen.append(kind if binascii.crc32(data[at + 4:at + 8 + long]) == struct.unpack_from('>I', data, at + 8 +
+                                                                                                 long)[0] else b'')
+            at += 12 + long
+        good += data[:8] == b'\x89PNG\r\n\x1a\n' and seen[0] == b'IHDR' and seen[-1] == b'IEND' and b'' not in seen
+    t.check(f'its {len(whole)} pictures are whole', good == len(whole))
+    disks = _window_disks()
+    t.check('a drive that looks like one of Hades is told', [looks_hades(d) for d in disks] == [False, False, False, True, False])
+    odd = _window_disks()[3]
+    odd.partitions[1].fstype = 'ntfs'
+    t.check('... and one with something else after a partition of that name is not', not looks_hades(odd))
+
+    image, bad = os.path.join(t.folder, 'LibreELEC-Hades-Generic.x86_64-9.7.img'), os.path.join(t.folder, 'photo.img')
+    with open(image, 'wb') as f:
+        f.write(_gpt_image(8 << 20, [(ESP_TYPE_TEST, HEAD, 1 << 20)]))
+    with open(bad, 'wb') as f:
+        f.write(b'\xff\xd8' * 4096)
+    a, b, c = ImageFile(image), ImageFile(bad), ImageFile(os.path.join(t.folder, 'not there.img'))
+    t.check('the card of a file: its version by its name, and what vouches for it', a.title == 'LibreELEC Hades 9.7' and
+            a.name in image and
+            a.kind != 'good' and a.size == 8 << 20)
+    t.check('... and a file that is not an image, or cannot be read, is not used', b.kind == c.kind == 'bad' and b.said and
+            c.said and
+            b.title == 'photo.img')
+
+    colours = [x for look in (LIGHT, DARK) for x in ((look, 'text', 'back'), (look, 'text', 'surface'), (look, 'soft', 'surface2'),
+               (look, 'soft', 'rail'), (look, 'faint', 'surface'), (look, 'faint', 'surface2'), (look, 'warm', 'surface2'),
+                                                     (look, 'warm', 'back'),
+               (look, 'danger', 'surface2'), (look, 'main_text', 'main'), (look, 'main_text', 'main_on'),
+                                                     (look, 'text', 'quiet'))] + [
+        (HERO, 'text', 'surface'), (HERO, 'soft', 'surface'), (HERO, 'faint', 'surface'), (HERO, 'main_text', 'main')]
+
+    def bright(c):
+        parts = [x / 255 for x in mixed(c, c, 0)]
+        return sum(k * (x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4)
+                   for k, x in zip((0.2126, 0.7152, 0.0722), parts))
+
+    weak = []
+    for look, ink, paper in colours:
+        high, low = sorted((bright(look[ink]), bright(look[paper])), reverse=True)
+        if (high + 0.05) / (low + 0.05) < 4.5:
+            weak.append(f'{ink} on {paper}: {(high + 0.05) / (low + 0.05):.2f}')
+    t.check('its texts are read on their colours (4.5 to 1 or more)' + ''.join('; ' + x for x in weak), not weak)
+
+    try:
+        import tkinter
+        root = tkinter.Tk()
+    except Exception as e:  # (ImportError, TclError)
+        say(f'  not run here: the pages of the window ({e})')
+        return
+    was, problems, errors, count = LANGUAGE, [], [], 0
+    root.report_callback_exception = lambda kind, e, tb: errors.append(f'{kind.__name__}: {e}')
+    try:
+        w = Window(root, 100, False, look=False)
+        for scale in [s for s in SCALES if s in (100, 200)]:
+            w.sized(scale)
+            for LANGUAGE in LANGUAGES if scale == 100 else ('en', 'de', 'ru'):
+                for state in WINDOW_STATES:
+                    try:
+                        w.show(_window_state(w, state))
+                        root.update()
+                        count += 1
+                        problems += [f'{state}, {LANGUAGE}, {w.scale:.2f}: {x}' for x in _cut(w)]
+                    except Exception as e:
+                        errors.append(f'{state}, {LANGUAGE}: {type(e).__name__}: {e}')
+        for x in problems + errors:
+            say('    ' + x)
+        t.check(f'its {len(WINDOW_STATES)} pages in all the languages, at 100 and {round(100 * w.scale)} %: {count} drawn, '
+                f'each text whole', count and not problems and not errors)
+        LANGUAGE = 'en'
+        w.sized(100)
+        _window_keys(t, w)
+    finally:
+        LANGUAGE = was
+        try:
+            root.destroy()
+        except tkinter.TclError:
+            pass
+
+
+def _window_keys(t, w):
+    '''The window with the keyboard alone, and what it does with what a half says.'''
+    root, done = w.root, []
+
+    class NoHalf:
+        def __init__(self):
+            self.answers, self.stops = [], 0
+
+        def answer(self, text):
+            self.answers.append(text)
+
+        def stop(self):
+            self.stops += 1
+
+    def do(command, args, d=None):
+        done.append((command, args, d and d.name))
+
+    w.do = do
+    short = []
+    for state in WINDOW_STATES:
+        w.show(_window_state(w, state))
+        root.update()
+        there = [x for x in w.every(w.whole) if isinstance(x, Press) and x.press and x.enabled and x.winfo_ismapped()]
+        if not there:
+            continue
+        at, seen = w.main or there[0], []
+        if not all(x.bind(k) for x in there for k in ('<Return>', '<space>')):
+            short.append(f'{state}: not pressed with a key')
+        for _ in range(len(there) + 3):
+            seen.append(at)
+            at = at.tk_focusNext()
+        if [x.known for x in there if x not in seen]:
+            short.append(f'{state}: {[x.known for x in there if x not in seen]}')
+    t.check('the Tab key goes through all that can be pressed on each page' + ''.join('; ' + x for x in short), not short)
+
+    def press(known):
+        x = next(x for x in w.every(w.whole) if getattr(x, 'known', None) == known)
+        x.go()
+        root.update()
+
+    w.show(_window_state(w, 'install'))
+    press('go')
+    press('drive /dev/sdd')
+    press('go')
+    press('scratch')
+    file = w.file.path
+    t.check('Install, Update and Install from scratch ask for just that', done == [
+        ('write', {'file': file, 'secure_boot': True}, 'sdb'), ('repair', {'file': file}, 'sdd'),
+        ('write', {'file': file, 'secure_boot': True}, 'sdd')])
+    done.clear()
+    w.show(_window_state(w, 'install-none'))
+    press('go')
+    w.show(_window_state(w, 'tools-none'))
+    press(T('Remove LibreELEC Hades...'))
+    t.check('... and nothing is asked for without an image, or without a drive', done == [])
+    w.show(_window_state(w, 'more'))
+    was = w.secure, w.diagnostics
+    press(T('Save diagnostics'))
+    t.check('a switch turns, and the other one does not', (w.secure, w.diagnostics) == (was[0], not was[1]))
+    w.escape()
+    t.check('Escape goes back', w.page == 'install')
+
+    _window_state(w, 'work')
+    w.half = half = NoHalf()
+    w.told({'say': 'about it'})
+    w.told({'card': disk_card(w.disks[1], w.disks[1].partitions)})
+    w.told({'ask': 'Type sdb', 'words': ['sdb'], 'yes': False})
+    root.update()
+    t.check('what the half asks is shown', w.page == 'ask' and w.before == ['about it'])
+    entry = w.main
+    entry.insert(0, 'sda')
+    press(T('Erase and install'))
+    t.check('... another word does not go on', half.answers == [])
+    entry.delete(0, 'end')
+    entry.insert(0, 'SDB')
+    press(T('Erase and install'))
+    t.check('... that word does', half.answers == ['SDB'] and w.page == 'work')
+    w.told({'part': 0.5, 'text': 'half'})
+    t.check('... and how far it is, is seen', w.percent.cget('text') == '50%' and w.said.cget('text') == 'half')
+    w.told({'part': 0.25, 'text': 'the next part'})
+    w.close()
+    t.check('the window is not closed while a disk is written', w.root.winfo_exists() and half.stops == 0)
+    w.look_at_drives = lambda: None
+    w.told({'end': 1, 'log': ''})
+    t.check('what came of it is shown', w.page == 'end' and w.half is None)
+    _window_state(w, 'ask')
+    w.half = half = NoHalf()
+    w.show('ask')
+    w.escape()
+    w.told({'end': 1, 'log': ''})
+    t.check('to cancel answers nothing, and goes back to where it was asked from', half.answers == [''] and w.page == 'install')
+    _window_state(w, 'work')
+    w.told({'refused': True})
+    t.check('without the rights nothing was changed, and it says so', w.page == 'install' and w.note != '')
+    _window_state(w, 'work-check')
+    w.half = half = NoHalf()
+    w.close()
+    try:
+        there = bool(root.winfo_exists())
+    except w.tk.TclError:
+        there = False
+    t.check('a check, which only reads, is stopped with the window', half.stops == 1 and not there)
+
+
 # ------------------------------------------------------------------------------------------------------- main
 
 def usage():
@@ -12885,9 +17287,39 @@ def usage():
                           'Its settings stay.'),
              f'  sudo python3 {me} remove [--to {device}]',
              '      ' + T('Deletes it and leaves its space free'),
+             f'       python3 {me} [--scale 100|125|150|175|200]',
+             '      ' + T('Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.'),
              '  --language ' + '|'.join(LANGUAGES),
              '      ' + T('The language of the texts (else that of the system).')]
     return '\n'.join(lines)
+
+
+def commands():
+    '''What the program does, by the word of each command.'''
+    return {'write': command_write, 'update': command_update, 'download': command_download,
+            'verify': command_verify, 'list': command_list, 'forget': command_forget, 'boot-next': command_boot_next,
+            'this-pc': command_this_pc, 'check': command_check, 'diagnostics': command_diagnostics,
+            'repair': command_repair, 'remove': command_remove}
+
+
+def run_command(name, args):
+    '''Runs the command name: its exit status, once what stopped it is said.'''
+    if name not in ('list', 'this-pc'):
+        log_open()
+        log(f'started: {name}; {PROGRAM_VERSION}, Python {sys.version.split()[0]}, language {LANGUAGE}; what '
+            f'identifies a drive is written as a name of this run (kind~...)')
+    try:
+        rc = commands()[name](args)
+        log(f'{name}: done')
+        return rc
+    except Stop as e:
+        log(f'{name}: stopped: {e}')
+        say(str(e))
+        return 1
+    except KeyboardInterrupt:
+        log(f'{name}: stopped by the person')
+        say(T('Stopped.'))
+        return 1
 
 
 def parse_args(argv):
@@ -12895,9 +17327,9 @@ def parse_args(argv):
     it = iter(argv)
     for a in it:
         if a in ('--to', '--version', '--folder', '--language', '--lang', '--selftest', '--drive-secret', '--efivars',
-                 '--to-file'):
+                 '--to-file', '--scale'):
             args['language' if a == '--lang' else a[2:]] = next(it, None)
-        elif a in ('--list', '--update-file', '--keys', '--diagnostics', '--secure-boot', '--all'):
+        elif a in ('--list', '--update-file', '--keys', '--diagnostics', '--secure-boot', '--all', '--half'):
             args[a[2:].replace('-', '_')] = True
         elif a in ('-h', '--help'):
             args['help'] = True
@@ -12933,34 +17365,17 @@ def main(argv):
         for text in ROOT_KEYS:
             say(f'root {text}')
         return 0
-    commands = {'write': command_write, 'update': command_update, 'download': command_download,
-                'verify': command_verify, 'list': command_list, 'forget': command_forget, 'boot-next': command_boot_next,
-                'this-pc': command_this_pc, 'check': command_check, 'diagnostics': command_diagnostics,
-                'repair': command_repair, 'remove': command_remove}
-    command = commands.get(args.get('command'))
-    if args.get('help') or command is None or args.get('extra'):
+    if args.get('half'):
+        return half_main()
+    if not set(args) - {'language', 'scale'}:
+        return start(args)
+    if args.get('help') or args.get('command') not in commands() or args.get('extra'):
         say(usage())
         return 0 if args.get('help') else 2
     if sys.platform != 'linux':
         say(T('This program is for Linux.'))
         return 2
-    if command not in (command_list, command_this_pc):
-        log_open()
-        log(f'started: {args["command"]}; {PROGRAM_VERSION}, Python {sys.version.split()[0]}, language {LANGUAGE}; what '
-            f'identifies a drive is written as a name of this run (kind~...)')
-    try:
-        rc = command(args)
-        log(f'{args["command"]}: done')
-        return rc
-    except Stop as e:
-        log(f'{args["command"]}: stopped: {e}')
-        say(str(e))
-        return 1
-    except KeyboardInterrupt:
-        log(f'{args["command"]}: stopped by the person')
-        say(T('Stopped.'))
-        return 1
-
+    return run_command(args['command'], args)
 
 
 # ---- TEXTS: the translations, written by tools/hades-installer/texts.py from its catalogs (not by hand)
@@ -12977,38 +17392,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: para un LibreELEC Hades que arranca con Secure Boot: se comprueban su clave y su certificado, se exige la prueba firmada de la actualización y se le presenta la unidad a este PC. No activa Secure Boot: para eso hay que volver a escribir su partición del sistema, y aquí eso solo lo hace «write».',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: arranca con Secure Boot, con una clave de este PC que se crea aquí y se guarda solo en el almacenamiento de la unidad (hace falta el programa openssl).',
         '4K up to {0} Hz': '4K hasta {0} Hz',
+        'A drive that has Hades': 'Una unidad que tiene Hades',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Una versión que LibreELEC Hades ha retirado: no se escribe',
+        'A request is waiting in the firmware': 'Hay una petición esperando en el firmware',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'En el firmware de este PC espera una petición para aceptar la clave de Secure Boot de un LibreELEC Hades, para su próximo arranque. ¿Borrar esa petición? (sí/no)',
         'A sound bar or a receiver counts here when it is on.': 'Una barra de sonido o un receptor cuentan aquí cuando están encendidos.',
         'An update is the .tar file of a release.': 'Una actualización es el archivo .tar de una versión.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Una actualización quedó a medias: Hades la termina, o vuelve a la anterior, al arrancar.',
+        'Appearance': 'Apariencia',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Pidiendo a GitHub las versiones de LibreELEC Hades...',
+        'Back': 'Atrás',
+        'Cancel': 'Cancelar',
         'Cancelled.': 'Cancelado.',
         'Cancelled. Nothing was changed.': 'Cancelado. No se ha cambiado nada.',
         'Cancelled. Nothing was copied.': 'Cancelado. No se copió nada.',
         'Cancelled. Nothing was written.': 'Cancelado. No se escribió nada.',
         'Cancelled: give the path of the file.': 'Cancelado: indica la ruta del archivo.',
+        'Change...': 'Cambiar...',
+        'Check again': 'Revisar otra vez',
+        'Check and repair': 'Revisar y reparar',
         'Checking the drive...': 'Revisando la unidad...',
+        'Checking the image...': 'Comprobando la imagen...',
         'Checking {0}...': 'Comprobando {0}...',
         'Checking: {0}% ({1} / {2})': 'Comprobando: {0} % ({1} / {2})',
         'Checks a file against the signatures next to it.': 'Comprueba un archivo con las firmas que tiene al lado.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'Comprueba si una unidad de LibreELEC Hades está entera; solo la lee. Con la imagen con la que se escribió, compara las dos.',
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'Comprueba que la unidad está entera, y la arregla sin tocar tus ajustes',
+        'Choose a folder...': 'Elegir una carpeta...',
+        'Choose another...': 'Elegir otra...',
+        'Close': 'Cerrar',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': 'Teclas habituales: ASUS F8 (portátiles Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. El manual del PC lo dice con seguridad.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Conecta la unidad que tiene Hades y aparecerá aquí. Si está dentro de este PC, se encuentra sola.',
         'Connect the TV and look again to see what you get on it.': 'Conecta la tele y mira otra vez para ver qué tendrás en ella.',
         'CONTINUE': 'CONTINUAR',
         'Copied': 'Copiado',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copia lo que guardó Hades en una carpeta de este PC, también desde un disco interno',
+        'Copy': 'Copiar',
+        'Copy an update file to a drive': 'Copiar un archivo de actualización a una unidad',
         'Copying...': 'Copiando...',
+        'Dark': 'Oscura',
         'Delete the damaged list of this PC? (yes/no)': '¿Borrar la lista dañada de este PC? (sí/no)',
+        'Delete the request': 'Borrar la petición',
         'Deletes it and leaves its space free': 'Lo borra y deja libre su espacio',
         'Deleting the Hades partitions...': 'Borrando las particiones de Hades...',
         'DEVICE': 'DISPOSITIVO',
+        'Disks of this PC that are not offered:': 'Discos de este PC que no se ofrecen:',
         'Display': 'Pantalla',
+        'Do not unplug the drive or turn the PC off while it lasts.': 'No desconectes la unidad ni apagues el PC mientras dure.',
+        "Don't see your disk?": '¿No aparece tu disco?',
+        "Don't see your drive?": '¿No aparece tu unidad?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Hecho: la unidad ya no está en la lista de este PC (leída de vuelta); queda {0} unidad en ella.', 'Hecho: la unidad ya no está en la lista de este PC (leída de vuelta); quedan {0} unidades en ella.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Hecho: este PC ya no tiene ninguna unidad de LibreELEC Hades en su lista (leída de vuelta).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': 'Hecho: {0} está en la carpeta de actualizaciones de la unidad, escrito y leído de vuelta. Arranca LibreELEC Hades desde ella: instala la actualización y vuelve a arrancar.',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Hecho: {0} escritos y leídos de vuelta, idénticos (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': 'Hecho: {0}, con el tamaño y el SHA-256 de la lista firmada.',
+        'Download ({0})': 'Descargar ({0})',
+        'Download LibreELEC Hades': 'Descargar LibreELEC Hades',
+        'Download...': 'Descargar...',
         'Downloading {0} ({1})...': 'Descargando {0} ({1})...',
         'Downloading: {0}% ({1} / {2})': 'Descargando: {0} % ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'Descarga una versión de GitHub, comprobada con su firma.',
@@ -13016,28 +17456,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Cada unidad conserva LibreELEC Hades y todo lo que tiene: solo ha cambiado la lista de este PC. Para usar una unidad para otra cosa, formatéala con las herramientas de este sistema.',
         'entry “{0}” of the boot menu of the PC': 'entrada «{0}» del menú de arranque del PC',
         'ERASE': 'BORRAR',
+        'Erase and install': 'Borrar e instalar',
         'Erasing the disk...': 'Borrando el disco...',
         'Every release of the list has been withdrawn.': 'Todas las versiones de la lista están retiradas.',
         'Everything is in its place': 'Todo está en su sitio',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Se pierde todo lo que tenga. Escribe el nombre de la unidad ({0}) para borrarla y escribir la imagen:',
+        'EVERYTHING on this disk will be ERASED': 'Se va a BORRAR TODO lo que hay en este disco',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Todo lo que arranca Hades está en su sitio. De las dos copias de la tabla de particiones, una no está entera.',
         'FILE': 'ARCHIVO',
+        'File (Enter: the newest one that is here or in Downloads):': 'Archivo (Intro: el más nuevo que haya aquí o en Descargas):',
         'Films in 3D are seen in 2D on this display': 'Las películas en 3D se ven en 2D en esta pantalla',
         'Films in 3D are seen in 3D on this display': 'Las películas en 3D se ven en 3D en esta pantalla',
         'Films in Dolby Vision are seen in HDR10.': 'Las películas en Dolby Vision se ven en HDR10.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Las películas en Dolby Vision se ven en HDR10. En esta Radeon, el propio Dolby Vision es una opción de los ajustes, todavía en pruebas.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Las películas en HDR y Dolby Vision se ven con sus colores adaptados a esta pantalla.',
         'FOLDER': 'CARPETA',
+        'For the window of this program, install Tk: {0}.': 'Para la ventana de este programa, instala Tk: {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': 'Desde una unidad USB no se toca ni este sistema ni tus discos. Si no es para ti, saca la unidad, y ya está.',
         'GitHub could not be asked: {0}': 'No se pudo preguntar a GitHub: {0}',
         'Give the file to check.': 'Indica el archivo que comprobar.',
         'Graphics': 'Gráfica',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'Hades está hecho para PC con procesador Intel o AMD, y este tiene otro: prepara aquí la unidad USB y arranca con ella uno de esos PC.',
+        'Hades is ready on your {0}': 'Hades está listo en tu {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades anotó un fallo en ellos, y los comprueba al arrancar. Desde aquí no se tocan.',
+        'Hades on your {0}': 'Hades en tu {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades escribe en su unidad lo que va pasando, para averiguar por qué algo no va bien.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Si acabas de conectar la tuya, espera unos segundos y pulsa «Actualizar lista».',
         'IMAGE': 'IMAGEN',
         'In order, and as Hades left them.': 'En orden, y como los dejó Hades.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'Dentro del PC, Hades no ve los demás discos NVMe/SATA, como desde USB; una entrada de su menú los muestra.',
+        'Install': 'Instalar',
+        'Install from scratch...': 'Instalar de cero...',
+        'Install Hades on a drive, erasing it': 'Instalar Hades en una unidad, borrándola',
+        'Install or update Hades': 'Instalar o actualizar Hades',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'Dentro del PC, Hades ve los demás discos en solo lectura. Desde USB no los ve.',
+        'Internal disk': 'Disco interno',
+        'is erased': 'se borra',
+        'is written again': 'se vuelve a escribir',
         'It can be repaired': 'Se puede reparar',
         'It can be written.': 'Se puede escribir.',
         'It depends on the TV': 'Depende de la tele',
@@ -13056,6 +17511,7 @@ TEXTS = {
         'It is read only.': 'Es de solo lectura.',
         'It is too small ({0}; the image needs {1}).': 'Es demasiado pequeña ({0}; la imagen necesita {1}).',
         'It reads at {0} MB/s.': 'Lee a {0} MB/s.',
+        'It was not completed.': 'No se completó.',
         'It was not read.': 'No se ha leído.',
         'Its files are written again with the repair.': 'Sus archivos se escriben de nuevo con la reparación.',
         'Its partition table cannot be read.': 'No se puede leer su tabla de particiones.',
@@ -13063,15 +17519,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Su número de serie no se puede leer: un disco dentro del PC solo se escribe cuando su número de serie lo distingue.',
         'Its space is free: the disks program of this system can use it for a partition.': 'Su espacio queda libre: el programa de discos de este sistema puede usarlo para una partición.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Su partición del sistema se vuelve a escribir desde la imagen. Lo que hayas puesto a mano en esa partición se pierde.',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'Su ventana, y el tamaño que tiene (si no, el del escritorio); sin pantalla, lo mismo en el terminal.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ha RETIRADO esta versión ({0}): su política ya no deja instalarla (lo más probable, un problema de seguridad). Usa una más nueva.',
+        'LibreELEC Hades Installer': 'Instalador de LibreELEC Hades',
         'LibreELEC Hades installer for Linux {0}': 'Instalador de LibreELEC Hades para Linux {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades se ha quitado',
         'LibreELEC Hades is updated': 'LibreELEC Hades está actualizado',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades que tiene: aquí no se puede leer su versión',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades que tiene: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Clara',
+        'Look again': 'Mirar otra vez',
+        'Looking at the drives of this PC...': 'Mirando las unidades de este PC...',
+        'Looking at this PC...': 'Mirando este PC...',
         'Looking at what it saved...': 'Mirando lo que guardó...',
         'Missing or cut short: {0}.': 'Falta o está incompleto: {0}.',
+        'MMC card': 'tarjeta MMC',
+        'More options': 'Más opciones',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'Hay más de una unidad con LibreELEC Hades: se usa la primera en el orden de arranque del PC. Desconecta la otra para usar esa.',
         'Name one drive with --to, or every drive with --all.': 'Indica una unidad con --to, o todas con --all.',
         'Next: sudo python3 {0} {1} "{2}"': 'Después: sudo python3 {0} {1} "{2}"',
@@ -13081,6 +17545,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'No se toca ningún otro disco de este PC.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Aún no hay publicada una política de las claves raíz: se usan las claves escritas en este programa.',
         'No update file was found here: give its path, or download one first ("download").': 'No se encontró ningún archivo de actualización aquí: indica su ruta, o descárgalo antes ("download").',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Ninguna de las {0} unidades USB conectadas se puede usar aquí: «¿No aparece tu unidad?» dice por qué.',
+        'None of them changes anything until you say so': 'Ninguna cambia nada hasta que tú lo digas',
         'Not as it was written: {0}.': 'No está como se escribió: {0}.',
         'Not offered: {0}': 'No se ofrece: {0}',
         'Not written: {0}': 'No se escribe: {0}',
@@ -13088,6 +17554,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada firmado que el sistema lea nombra este archivo: en su próximo arranque LibreELEC Hades pregunta en su pantalla antes de instalarlo, y con Secure Boot no lo instala.',
         'Nothing was copied: the system would install one of those in place of this one.': 'No se copió nada: el sistema instalaría uno de esos en lugar de este.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'No se ha enviado nada. Ningún filtro es perfecto: mira los archivos antes de dárselos a nadie.',
+        'Now, try it': 'Ahora, pruébalo',
+        'Number (Enter: leave):': 'Número (Intro: salir):',
         'Number of the drive (Enter: cancel):': 'Número de la unidad (Intro: cancelar):',
         'Number of the release (Enter: the newest):': 'Número de la versión (Intro: la más nueva):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'De los trozos pequeños de los que se componen los menús y las carátulas, lee {0} por segundo.',
@@ -13097,14 +17565,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'En estos gráficos Intel, el HDR10 sale en cuanto lo enciendas en los ajustes de Hades.',
         'On {0}, with your settings as they were. Checked by reading back what was written.': 'En {0}, con tus ajustes como estaban. Comprobado releyendo lo escrito.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Una de las dos copias de la tabla de particiones de ese disco no está entera. Por seguridad, no se borró nada.',
+        'One step in a terminal': 'Un paso en un terminal',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Aquí solo se pudo leer una parte de lo que declara esta pantalla: Hades lo lee todo cuando arranca.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Continúa solo si sabes de dónde viene (una compilación tuya, por ejemplo). Escribe {0} para seguir:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Solo para ese arranque: la próxima vez que el PC arranque, arrancará como siempre. No se cambia nada más del PC.',
+        'Only if this PC keeps Secure Boot turned on.': 'Solo si este PC mantiene activado Secure Boot.',
         'Only the keys written in this program are used.': 'Solo se usan las claves escritas en este programa.',
         'Partition {0}: {1}, {2}': 'Partición {0}: {1}, {2}',
         'Partitions and start': 'Particiones y arranque',
         'Picture': 'Imagen',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'Conecta una memoria o un disco USB. La lista se actualiza sola.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} de las claves raíz: {1} claves, suelo {2}, versiones retiradas: {3}.',
+        'Prepare a USB drive': 'Preparar una unidad USB',
         'Read whole, and its own checksums say that it is as it was written.': 'Leído entero, y sus propias huellas dicen que está como se escribió.',
         'Read whole, and the same as that of {0}, which Hades signed.': 'Leído entero, e igual que el de {0}, que firmó Hades.',
         'Read whole, and the same as that of {0}.': 'Leído entero, e igual que el de {0}.',
@@ -13112,24 +17584,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Leyendo: {0} % ({1} / {2})',
         'Ready to start from a USB drive': 'Listo para arrancar desde una unidad USB',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'Listo para arrancar desde una unidad USB. Secure Boot está activado: enciende «Arrancar con Secure Boot» en «Más opciones» cuando la prepares.',
+        'Refresh list': 'Actualizar lista',
         'Releases (newest first):': 'Versiones (la más nueva primero):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'Versiones firmadas por LibreELEC Hades, la más nueva primero. La imagen se comprueba con esa lista firmada antes de usarla.',
         'REMOVE': 'QUITAR',
+        'Remove LibreELEC Hades': 'Quitar LibreELEC Hades',
+        'Remove LibreELEC Hades from this drive': 'Quitar LibreELEC Hades de esta unidad',
+        'Remove LibreELEC Hades...': 'Quitar LibreELEC Hades...',
+        'Repair': 'Reparar',
+        'Restart into Hades': 'Reiniciar en Hades',
         'Restart into LibreELEC Hades': 'Reiniciar en LibreELEC Hades',
+        'Restart now': 'Reiniciar ahora',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Reinicia el PC y, en cuanto salga su logotipo, pulsa la tecla de su menú de arranque; después elige la unidad con LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Reinicia el PC y, en cuanto salga su logotipo, pulsa {0} (la tecla del menú de arranque de este PC); después elige la unidad con LibreELEC Hades.',
         'Restart the PC now? (yes/no)': '¿Reiniciar el PC ahora? (sí/no)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': 'Reinicia el PC una vez en LibreELEC Hades desde una unidad, con la entrada del menú de arranque del PC que nombra su partición (como hace el instalador para Windows: una entrada que solo nombra el dispositivo no se usa). No crea ninguna entrada ni cambia el orden de arranque; el arranque siguiente es como siempre.',
+        'Save diagnostics': 'Guardar diagnóstico',
+        'Save in': 'Guardar en',
+        'Save the diagnostics here': 'Guardar aquí el diagnóstico',
         'Save your work first: the PC restarts at once, and your programs are closed.': 'Guarda antes tu trabajo: el PC se reinicia en el acto y tus programas se cierran.',
+        'SD card': 'tarjeta SD',
+        'Secure Boot and diagnostics': 'Secure Boot y diagnóstico',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot está desactivado ahora en este PC: actívalo en la BIOS para arrancar LibreELEC Hades con él.',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot necesita el programa openssl, que este sistema no tiene: instálalo (el paquete openssl) y vuelve a ejecutar esto, o escribe sin --secure-boot. No se escribió nada.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: acepta la llave en el primer arranque',
         'Secure Boot: one step the first time': 'Secure Boot: un paso la primera vez',
+        'Serial number: not reported by this drive': 'N.º de serie: este disco no lo da',
+        'Serial number: {0}': 'N.º de serie: {0}',
         'serial {0}': 'serie {0}',
         'Set and read back: the PC restarts now.': 'Configurado y leído de vuelta: el PC se reinicia ahora.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS y SHA256SUMS.sig, junto a este archivo, no son de la misma versión, o uno de los dos se cambió. Pon junto a él los dos de la versión de este archivo (descárgalos otra vez, en una carpeta propia) y vuelve a ejecutar la orden.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'No se puede leer SHA256SUMS o SHA256SUMS.sig, junto a este archivo.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'El SHA256SUMS.sig que hay junto a este archivo no es una firma de LibreELEC Hades. Vuelve a descargar la versión.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'El SHA256SUMS.sig que hay junto a este archivo no se hizo con una clave de LibreELEC Hades. Vuelve a descargar la versión.',
+        'Signed by Hades and complete': 'Firmada por Hades y completa',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Firmado por LibreELEC Hades: SHA256SUMS lo incluye como {0} (clave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Firmado por LibreELEC Hades: {0} lo nombra ({1}, {2}).',
         'Sound': 'Sonido',
@@ -13139,7 +17627,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Arranca el PC desde ese disco (el menú de arranque del PC: F8, F11, F12 o Esc, según el fabricante). El primer arranque hace el almacenamiento tan grande como el disco.',
         'Start with Secure Boot': 'Arrancar con Secure Boot',
         'Starting': 'Arranque',
+        'stays as it is': 'se queda como está',
         'stereo': 'estéreo',
+        'Stop': 'Detener',
         'Stopped.': 'Detenido.',
         'Stopped. The drive is left without a valid system: write it again.': 'Detenido. La unidad queda sin un sistema válido: vuelve a escribirla.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Detenido. Lo descargado se guarda: vuelve a ejecutar la misma descarga para seguir desde ahí.',
@@ -13161,6 +17651,7 @@ TEXTS = {
         'The copy was not made: {0}': 'No se hizo la copia: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'El diagnóstico está encendido: LibreELEC Hades guarda lo que encuentra en la carpeta hades-diag, en la parte de la unidad llamada LIBREELEC, y no envía nada a ningún sitio. Para apagarlo, vuelve a llamar DIAG-OFF.TXT al archivo DIAG-ON.TXT de ahí.',
         'The disk has changed since you chose it. Nothing was written: choose it again.': 'El disco ha cambiado desde que lo elegiste. No se ha escrito nada: vuelve a elegirlo.',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'Se está trabajando en el disco. Espera a que termine: si se interrumpe, queda a medias.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'El disco está vacío: formatéalo con las herramientas de este sistema antes de usarlo para otra cosa.',
         'The download failed: {0}': 'La descarga falló: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'La unidad cambió mientras se preparaba. No se escribió nada: vuelve a empezar.',
@@ -13210,6 +17701,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'El resto se decodifica y sale en {0}.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'El resto se decodifica, y el sonido envolvente sale en Dolby 5.1.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'El resto de la unidad será para tus ajustes, tus addons y tu biblioteca, en cuanto Hades arranque por primera vez.',
+        'The rights of root were not given: nothing was changed.': 'No se dieron los permisos de root: no se ha cambiado nada.',
         'The signed SHA256SUMS next to this file does not list it.': 'El SHA256SUMS firmado que hay junto a este archivo no lo incluye.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'El SHA256SUMS firmado que hay junto a este archivo le da otra huella: se cambió. Vuelve a descargarlo.',
         'The start menu of the drive could not be put right: it still names another drive.': 'No se pudo corregir el menú de arranque de la unidad: sigue nombrando otra unidad.',
@@ -13222,10 +17714,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'La partición de sistema de ese disco mide {0} y la de esta imagen {1}: no se puede actualizar, hay que instalar de cero. No se ha tocado nada.',
         'The two copies of its table of files are not the same.': 'Las dos copias de su tabla de archivos no son iguales.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'No se pudo copiar la actualización a la unidad: {0}. No se dejó nada de ella.',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'La unidad USB conectada no se puede usar aquí: «¿No aparece tu unidad?» dice por qué.',
         'The whole disk is erased, with these partitions:': 'Se borra el disco entero, con estas particiones:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Hay un SHA256SUMS.sig junto a este archivo, pero ningún SHA256SUMS.',
         'There is no drive {0}.': 'No hay ninguna unidad {0}.',
         'There is no file {0}.': 'No existe el archivo {0}.',
+        'There is no image yet': 'Todavía no hay imagen',
         'There is no LibreELEC Hades on {0}.': 'No hay LibreELEC Hades en {0}.',
         'There is no room for three more entries in the folders of the image.': 'No hay sitio para tres entradas más en las carpetas de la imagen.',
         'There is no SHA256SUMS.sig next to this file.': 'No hay ningún SHA256SUMS.sig junto a este archivo.',
@@ -13248,15 +17742,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Esta imagen no puede arrancar con Secure Boot: no trae los programas que Secure Boot necesita (shimx64.efi y mmx64.efi, en la carpeta /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Esta imagen no puede arrancar con Secure Boot: ya tiene {0}, así que ya se preparó antes para arrancar con Secure Boot. Usa la imagen tal como se descargó.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Esta imagen ya tiene el diagnóstico encendido: lo que se escriba con ella lo tendrá encendido.',
+        'This image is not signed by LibreELEC Hades': 'Esta imagen no está firmada por LibreELEC Hades',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Esta imagen de LibreELEC Hades no tiene diagnóstico que encender: hace falta una más reciente. No se escribió nada.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Este LibreELEC Hades no arranca con Secure Boot, y una actualización no lo activa (para eso hay que volver a escribir su partición del sistema). Escribe la imagen con --secure-boot (borra la unidad), o usa el instalador para Windows. No se ha cambiado nada.',
         'This Linux system starts from it ({0}).': 'Este sistema Linux arranca desde ella ({0}).',
         'This Linux system uses it ({0}).': 'Este sistema Linux la usa ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': 'Para escribir en una unidad hacen falta permisos de root: ejecútalo con sudo.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'Esto necesita los permisos de root, y este sistema no tiene una ventana para pedírtelos. Escribe esto en un terminal, y hace lo mismo:',
         'This needs the rights of root: run it with sudo.': 'Hacen falta permisos de root: ejecútalo con sudo.',
+        'This PC': 'Este PC',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'No se pudo presentar la unidad a este PC: cuando arranque con Secure Boot, puede que pregunte en el equipo antes de seguir.',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Este PC no ha aceptado la petición que hace que la pantalla azul ofrezca la llave sola. En el primer arranque elige «Enroll key from disk», el disco de Hades, el archivo HADES-SB.CER, y después «Continue», «Yes» y «Reboot». No se pide código.',
         'This PC does not list {0}: there is nothing to forget.': 'Este PC no tiene {0} en su lista: no hay nada que olvidar.',
+        'This PC has no internal disk other than the one that this system starts from.': 'Este PC no tiene ningún disco interno que no sea el que arranca este sistema.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'Este PC tiene otro disco interno, pero no se ofrece: «¿No aparece tu disco?» dice por qué.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'Este PC tiene otros {0} discos internos, pero ninguno se ofrece: «¿No aparece tu disco?» dice por qué.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Este PC conoce la unidad: cuando arranque con Secure Boot, comprobará que es esta unidad, sin preguntar.',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Este PC no tiene ninguna unidad de LibreELEC Hades en su lista: no hay nada que olvidar.',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': 'Este PC arranca a la antigua (BIOS): aquí Hades va en una unidad USB.',
@@ -13269,18 +17769,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Con un adaptador, Hades tiene en sus ajustes una prueba que enseña si llega.',
         'To continue, type {0}:': 'Para continuar, escribe {0}:',
         'To repair it: {0}': 'Para repararla: {0}',
+        'Tools': 'Herramientas',
+        'Try again': 'Reintentar',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Enciende la tele y mira otra vez: esto se lee de ella. Hades también lo lee solo al arrancar.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Dos unidades conectadas son copias una de la otra: {0} y {1}. Tu PC puede confundirlas al arrancar.',
         'Unmounted {0}.': 'Desmontado {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Desconecta la unidad y arranca el PC desde ella (el menú de arranque del PC: F8, F11, F12 o Esc, según el fabricante). El primer arranque hace el almacenamiento tan grande como la unidad.',
         'Unplug the other drive before you restart.': 'Desconecta la otra unidad antes de reiniciar.',
         'UPDATE': 'ACTUALIZAR',
+        'Update': 'Actualizar',
+        'Update Hades on a drive from an image': 'Actualizar Hades en una unidad con una imagen',
+        'Update LibreELEC Hades on this drive': 'Actualizar LibreELEC Hades en esta unidad',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Actualiza LibreELEC Hades en una unidad, conservando sus ajustes.',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Para actualizar desde Hades hacen falta unos {0} libres; desde este programa, nada.',
+        'Use this image': 'Usar esta imagen',
         'Use {0}? (yes/no)': '¿Usar {0}? (sí/no)',
         'VERSION': 'VERSIÓN',
         'What else is on that disk stays as it is.': 'Lo demás que hay en ese disco se queda como está.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Lo que dio GitHub NO está firmado por LibreELEC Hades, y no se descarga nada: {0}',
+        'What is on this drive now is erased': 'Se borra lo que tiene ahora esta unidad',
         'What it took out': 'Lo que quitó',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Lo que escribe en el firmware de este PC, una vez, al terminar: una petición de 1 KB más o menos para que el programa de arranque de Hades (shim) ofrezca esa clave al arrancar Hades la próxima vez, y la entrada de esta unidad en la lista de las unidades de Hades que arranca este PC (HadesDrives), para que la reconozca en su primer arranque. Nada más: no cambia las listas de Secure Boot del PC (db, KEK, PK, dbx), el orden de arranque ni el arranque de otro sistema, y no deja nada en marcha.',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Lo que había guardado su diagnóstico (la carpeta hades-diag) no se pudo conservar, y se pierde.',
@@ -13292,6 +17799,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': 'Lo que se ha vuelto a leer de {0} no es lo que se escribió.',
         'What you will have on this PC': 'Qué tendrás en este PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Al arrancar con Secure Boot, el arranque de Hades (que viene de Debian 13) actualiza en el firmware una lista que bloquea cargadores de Linux antiguos con fallos conocidos (de antes de febrero de 2025). Si este PC tiene otro Linux con Secure Boot sin actualizar desde entonces, actualízalo antes. A Windows no le afecta.',
+        'Where do you want it?': '¿Dónde lo quieres?',
         'While it checks, the drive is only read.': 'Mientras revisa, la unidad solo se lee.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': 'Con --secure-boot la actualización necesita a su lado el manifiesto firmado o la lista firmada de versiones que la nombre (hades-manifest.json o hades-releases.json, con su .sig: lo que «download --update-file» guarda con ella). SHA256SUMS no basta: LibreELEC Hades con Secure Boot no lo lee, y no instala nada más por sí solo. No se copió nada.',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Con el diagnóstico encendido, arranca el PC con Hades, espera cinco minutos, apágalo desde su menú y vuelve aquí.',
@@ -13350,9 +17858,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('{0} arranque del PC, {1}.', '{0} arranques del PC, {1}.',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0} hasta {1} Hz',
+        '{0}%': '{0} %',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}, la carpeta de actualizaciones de la unidad, no está en su almacenamiento: hay algo montado ahí. Desmóntalo antes. No se copió nada.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '¿{0}? (sí/no)',
     },
     'de': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '(Ein LibreELEC Hades, das älter als 2.0 ist, liest diese Liste nicht: Es fragt zuerst auf seinem Bildschirm nach.)',
@@ -13366,38 +17876,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: für ein LibreELEC Hades, das mit Secure Boot startet: Sein Schlüssel und sein Zertifikat werden geprüft, der signierte Nachweis des Updates ist erforderlich, und dieser PC lernt das Laufwerk kennen. Secure Boot wird damit nicht eingeschaltet: Dafür muss seine Systempartition neu geschrieben werden, und das tut hier nur „write“.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Es startet mit Secure Boot, mit einem Schlüssel dieses PCs, der hier erstellt und nur im Speicher des Laufwerks aufbewahrt wird (dafür wird das Programm openssl benötigt).',
         '4K up to {0} Hz': '4K bis {0} Hz',
+        'A drive that has Hades': 'Ein Laufwerk mit Hades',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Eine Version, die LibreELEC Hades zurückgezogen hat: Sie wird nicht geschrieben',
+        'A request is waiting in the firmware': 'Eine Anforderung wartet in der Firmware',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'In der Firmware dieses PCs wartet eine Anforderung, beim nächsten Start den Secure-Boot-Schlüssel eines LibreELEC Hades anzunehmen. Diese Anforderung löschen? (ja/nein)',
         'A sound bar or a receiver counts here when it is on.': 'Eine Soundbar oder ein Receiver zählt hier, wenn sie eingeschaltet sind.',
         'An update is the .tar file of a release.': 'Ein Update ist die .tar-Datei einer Version.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Ein Update wurde unterbrochen: Hades schließt es beim Start ab oder kehrt zum vorherigen Stand zurück.',
+        'Appearance': 'Darstellung',
         'Asking GitHub for the releases of LibreELEC Hades...': 'GitHub wird nach den Versionen von LibreELEC Hades gefragt...',
+        'Back': 'Zurück',
+        'Cancel': 'Abbrechen',
         'Cancelled.': 'Abgebrochen.',
         'Cancelled. Nothing was changed.': 'Abgebrochen. Es wurde nichts geändert.',
         'Cancelled. Nothing was copied.': 'Abgebrochen. Es wurde nichts kopiert.',
         'Cancelled. Nothing was written.': 'Abgebrochen. Es wurde nichts geschrieben.',
         'Cancelled: give the path of the file.': 'Abgebrochen: Geben Sie den Pfad der Datei an.',
+        'Change...': 'Ändern...',
+        'Check again': 'Erneut prüfen',
+        'Check and repair': 'Prüfen und reparieren',
         'Checking the drive...': 'Das Laufwerk wird geprüft...',
+        'Checking the image...': 'Das Abbild wird geprüft...',
         'Checking {0}...': '{0} wird geprüft...',
         'Checking: {0}% ({1} / {2})': 'Prüfung: {0} % ({1} / {2})',
         'Checks a file against the signatures next to it.': 'Prüft eine Datei anhand der Signaturen daneben.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'Prüft, ob ein Laufwerk mit LibreELEC Hades vollständig ist, und liest es dabei nur. Mit dem Abbild, von dem es geschrieben wurde, werden beide verglichen.',
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'Prüft, ob das Laufwerk vollständig ist, und bringt es in Ordnung, ohne Ihre Einstellungen anzutasten',
+        'Choose a folder...': 'Ordner auswählen...',
+        'Choose another...': 'Andere auswählen...',
+        'Close': 'Schließen',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': 'Gängige Tasten: ASUS F8 (Laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. Das Handbuch des PCs nennt sie verlässlich.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Schließen Sie das Laufwerk mit Hades an, und es erscheint hier. Befindet es sich in diesem PC, wird es von selbst gefunden.',
         'Connect the TV and look again to see what you get on it.': 'Schließen Sie den Fernseher an und sehen Sie erneut nach, was Sie darauf bekommen.',
         'CONTINUE': 'FORTFAHREN',
         'Copied': 'Kopiert',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Kopiert, was Hades gespeichert hat, in einen Ordner dieses PCs, auch von einem internen Datenträger',
+        'Copy': 'Kopieren',
+        'Copy an update file to a drive': 'Eine Update-Datei auf ein Laufwerk kopieren',
         'Copying...': 'Kopieren...',
+        'Dark': 'Dunkel',
         'Delete the damaged list of this PC? (yes/no)': 'Die beschädigte Liste dieses PCs löschen? (ja/nein)',
+        'Delete the request': 'Anforderung löschen',
         'Deletes it and leaves its space free': 'Löscht es und gibt seinen Platz frei',
         'Deleting the Hades partitions...': 'Die Hades-Partitionen werden gelöscht...',
         'DEVICE': 'GERÄT',
+        'Disks of this PC that are not offered:': 'Datenträger dieses PCs, die nicht angeboten werden:',
         'Display': 'Bildschirm',
+        'Do not unplug the drive or turn the PC off while it lasts.': 'Ziehen Sie das Laufwerk währenddessen nicht ab und schalten Sie den PC nicht aus.',
+        "Don't see your disk?": 'Ihr Datenträger wird nicht angezeigt?',
+        "Don't see your drive?": 'Ihr Laufwerk wird nicht angezeigt?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Fertig: Das Laufwerk ist nicht mehr in der Liste dieses PCs (zurückgelesen); {0} Laufwerk bleibt darin.', 'Fertig: Das Laufwerk ist nicht mehr in der Liste dieses PCs (zurückgelesen); {0} Laufwerke bleiben darin.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Fertig: Dieser PC führt jetzt kein Laufwerk mit LibreELEC Hades mehr (zurückgelesen).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': 'Fertig: {0} befindet sich im Update-Ordner des Laufwerks, geschrieben und zurückgelesen. Starten Sie LibreELEC Hades davon: Es installiert das Update und startet neu.',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Fertig: {0} geschrieben und zurückgelesen, identisch (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': 'Fertig: {0}, Größe und SHA-256 stimmen mit der signierten Liste überein.',
+        'Download ({0})': 'Herunterladen ({0})',
+        'Download LibreELEC Hades': 'LibreELEC Hades herunterladen',
+        'Download...': 'Herunterladen...',
         'Downloading {0} ({1})...': '{0} ({1}) wird heruntergeladen...',
         'Downloading: {0}% ({1} / {2})': 'Download: {0} % ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'Lädt eine Version von GitHub herunter und prüft sie anhand ihrer Signatur.',
@@ -13405,28 +17940,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Jedes Laufwerk behält LibreELEC Hades und alles darauf: Nur die Liste dieses PCs wurde geändert. Um ein Laufwerk für etwas anderes zu verwenden, formatieren Sie es mit den Werkzeugen dieses Systems.',
         'entry “{0}” of the boot menu of the PC': 'Eintrag „{0}“ des Bootmenüs des PCs',
         'ERASE': 'LÖSCHEN',
+        'Erase and install': 'Löschen und installieren',
         'Erasing the disk...': 'Der Datenträger wird gelöscht...',
         'Every release of the list has been withdrawn.': 'Jede Version der Liste wurde zurückgezogen.',
         'Everything is in its place': 'Alles ist an seinem Platz',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Alles darauf geht verloren. Geben Sie den Namen des Laufwerks ({0}) ein, um es zu löschen und das Abbild zu schreiben:',
+        'EVERYTHING on this disk will be ERASED': 'ALLES auf diesem Datenträger wird GELÖSCHT',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Alles, was Hades startet, ist an seinem Platz. Von den beiden Kopien der Partitionstabelle ist eine nicht vollständig.',
         'FILE': 'DATEI',
+        'File (Enter: the newest one that is here or in Downloads):': 'Datei (Eingabetaste: die neueste, die hier oder in Downloads liegt):',
         'Films in 3D are seen in 2D on this display': 'Filme in 3D sind auf diesem Bildschirm in 2D zu sehen',
         'Films in 3D are seen in 3D on this display': 'Filme in 3D sind auf diesem Bildschirm in 3D zu sehen',
         'Films in Dolby Vision are seen in HDR10.': 'Filme in Dolby Vision sind in HDR10 zu sehen.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Filme in Dolby Vision sind in HDR10 zu sehen. Auf dieser Radeon ist Dolby Vision selbst eine Option der Einstellungen, noch in Erprobung.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Filme in HDR und Dolby Vision sind mit an diesen Bildschirm angepassten Farben zu sehen.',
         'FOLDER': 'ORDNER',
+        'For the window of this program, install Tk: {0}.': 'Installieren Sie für das Fenster dieses Programms Tk: {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': "Von einem USB-Laufwerk aus werden weder dieses System noch Ihre Datenträger angetastet. Wenn es nichts für Sie ist, ziehen Sie das Laufwerk ab, und das war's.",
         'GitHub could not be asked: {0}': 'GitHub konnte nicht abgefragt werden: {0}',
         'Give the file to check.': 'Geben Sie die zu prüfende Datei an.',
         'Graphics': 'Grafik',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'Hades ist für PCs mit einem Prozessor von Intel oder AMD gemacht, und dieser hat einen anderen: Bereiten Sie das USB-Laufwerk hier vor und starten Sie damit einen solchen PC.',
+        'Hades is ready on your {0}': 'Hades ist bereit auf {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades hat darin einen Fehler vermerkt und prüft sie beim Start. Von hier aus werden sie nicht angetastet.',
+        'Hades on your {0}': 'Hades auf {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades schreibt während des Betriebs auf sein Laufwerk, was geschieht, um herauszufinden, warum etwas nicht klappt.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Wenn Sie Ihres gerade erst angeschlossen haben, warten Sie ein paar Sekunden und klicken Sie auf „Liste aktualisieren“.',
         'IMAGE': 'ABBILD',
         'In order, and as Hades left them.': 'In Ordnung und so, wie Hades sie hinterlassen hat.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'Im PC sieht Hades die anderen NVMe-/SATA-Datenträger nicht, ebenso wie von USB aus; ein Eintrag seines Menüs zeigt sie an.',
+        'Install': 'Installieren',
+        'Install from scratch...': 'Neu installieren...',
+        'Install Hades on a drive, erasing it': 'Hades auf einem Laufwerk installieren und es dabei löschen',
+        'Install or update Hades': 'Hades installieren oder aktualisieren',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'Im PC installiert, sieht Hades die anderen Datenträger nur lesend. Von einem USB-Laufwerk aus sieht es sie nicht.',
+        'Internal disk': 'Interner Datenträger',
+        'is erased': 'wird gelöscht',
+        'is written again': 'wird neu geschrieben',
         'It can be repaired': 'Es lässt sich reparieren',
         'It can be written.': 'Es kann beschrieben werden.',
         'It depends on the TV': 'Das hängt vom Fernseher ab',
@@ -13445,6 +17995,7 @@ TEXTS = {
         'It is read only.': 'Es ist schreibgeschützt (nur Lesen).',
         'It is too small ({0}; the image needs {1}).': 'Es ist zu klein ({0}; das Abbild benötigt {1}).',
         'It reads at {0} MB/s.': 'Es liest mit {0} MB/s.',
+        'It was not completed.': 'Der Vorgang wurde nicht abgeschlossen.',
         'It was not read.': 'Es wurde nicht gelesen.',
         'Its files are written again with the repair.': 'Ihre Dateien werden bei der Reparatur neu geschrieben.',
         'Its partition table cannot be read.': 'Seine Partitionstabelle kann nicht gelesen werden.',
@@ -13452,15 +18003,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Seine Seriennummer lässt sich nicht lesen: Ein Datenträger im PC wird nur beschrieben, wenn ihn seine Seriennummer unterscheidet.',
         'Its space is free: the disks program of this system can use it for a partition.': 'Sein Platz ist frei: Das Datenträgerprogramm dieses Systems kann ihn für eine Partition verwenden.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Seine Systempartition wird vom Abbild neu geschrieben. Was Sie selbst in diese Partition gelegt haben, geht verloren.',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'Sein Fenster und dessen Größe (sonst die des Desktops); ohne Bildschirm dasselbe im Terminal.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades hat diese Version ({0}) ZURÜCKGEZOGEN: Seine Richtlinie erlaubt ihre Installation nicht mehr (höchstwahrscheinlich ein Sicherheitsproblem). Verwenden Sie eine neuere.',
+        'LibreELEC Hades Installer': 'LibreELEC Hades Installationsprogramm',
         'LibreELEC Hades installer for Linux {0}': 'Installationsprogramm von LibreELEC Hades für Linux {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades ist entfernt',
         'LibreELEC Hades is updated': 'LibreELEC Hades ist aktualisiert',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades darauf: Seine Version kann hier nicht gelesen werden',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades darauf: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Hell',
+        'Look again': 'Erneut nachsehen',
+        'Looking at the drives of this PC...': 'Die Laufwerke dieses PCs werden angesehen...',
+        'Looking at this PC...': 'Dieser PC wird angesehen...',
         'Looking at what it saved...': 'Es wird nachgesehen, was gespeichert wurde...',
         'Missing or cut short: {0}.': 'Fehlt oder ist unvollständig: {0}.',
+        'MMC card': 'MMC-Karte',
+        'More options': 'Weitere Optionen',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'Mehr als ein Laufwerk enthält LibreELEC Hades: Es wird das verwendet, das in der Startreihenfolge des PCs zuerst kommt. Ziehen Sie das andere ab, um stattdessen dieses zu verwenden.',
         'Name one drive with --to, or every drive with --all.': 'Nennen Sie ein Laufwerk mit --to oder alle Laufwerke mit --all.',
         'Next: sudo python3 {0} {1} "{2}"': 'Als Nächstes: sudo python3 {0} {1} "{2}"',
@@ -13470,6 +18029,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'Kein anderer Datenträger dieses PCs wird angetastet.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Es ist noch keine Richtlinie der Stammschlüssel veröffentlicht: Die in diesem Programm eingetragenen Schlüssel werden verwendet.',
         'No update file was found here: give its path, or download one first ("download").': 'Hier wurde keine Update-Datei gefunden: Geben Sie ihren Pfad an, oder laden Sie zuerst eine herunter („download“).',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Keines der {0} angeschlossenen USB-Laufwerke kann hier verwendet werden: „Ihr Laufwerk wird nicht angezeigt?“ nennt den Grund.',
+        'None of them changes anything until you say so': 'Keines davon ändert etwas, bevor Sie es sagen',
         'Not as it was written: {0}.': 'Nicht so, wie es geschrieben wurde: {0}.',
         'Not offered: {0}': 'Nicht angeboten: {0}',
         'Not written: {0}': 'Nicht geschrieben: {0}',
@@ -13477,6 +18038,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nichts Signiertes, das das System liest, nennt diese Datei: Beim nächsten Start fragt LibreELEC Hades auf seinem Bildschirm nach, bevor es sie installiert, und mit Secure Boot installiert es sie nicht.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Es wurde nichts kopiert: Das System würde eine davon anstelle dieser installieren.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Es wurde nichts gesendet. Kein Filter ist perfekt: Sehen Sie sich die Dateien an, bevor Sie sie jemandem geben.',
+        'Now, try it': 'Jetzt ausprobieren',
+        'Number (Enter: leave):': 'Nummer (Eingabetaste: beenden):',
         'Number of the drive (Enter: cancel):': 'Nummer des Laufwerks (Eingabetaste: abbrechen):',
         'Number of the release (Enter: the newest):': 'Nummer der Version (Eingabetaste: die neueste):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'Von den kleinen Stücken, aus denen Menüs und Cover bestehen, liest es {0} pro Sekunde.',
@@ -13486,14 +18049,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Auf dieser Intel-Grafik wird HDR10 ausgegeben, sobald Sie es in den Einstellungen von Hades einschalten.',
         'On {0}, with your settings as they were. Checked by reading back what was written.': 'Auf {0}, mit Ihren Einstellungen wie zuvor. Geprüft durch Zurücklesen des Geschriebenen.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Eine der beiden Kopien der Partitionstabelle dieses Datenträgers ist nicht vollständig. Sicherheitshalber wurde nichts gelöscht.',
+        'One step in a terminal': 'Ein Schritt im Terminal',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Hier ließ sich nur ein Teil dessen lesen, was dieser Bildschirm angibt: Hades liest beim Start alles.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Fahren Sie nur fort, wenn Sie wissen, woher sie stammt (zum Beispiel Ihr eigener Build). Geben Sie {0} ein, um fortzufahren:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Nur für diesen Start: Beim nächsten Start des PCs startet er wie immer. Sonst wird am PC nichts geändert.',
+        'Only if this PC keeps Secure Boot turned on.': 'Nur, wenn dieser PC Secure Boot eingeschaltet lässt.',
         'Only the keys written in this program are used.': 'Es werden nur die in diesem Programm eingetragenen Schlüssel verwendet.',
         'Partition {0}: {1}, {2}': 'Partition {0}: {1}, {2}',
         'Partitions and start': 'Partitionen und Start',
         'Picture': 'Bild',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'Schließen Sie einen USB-Stick oder einen USB-Datenträger an. Die Liste aktualisiert sich selbst.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Richtlinie {0} der Stammschlüssel: {1} Schlüssel, Untergrenze {2}, zurückgezogene Versionen: {3}.',
+        'Prepare a USB drive': 'USB-Laufwerk vorbereiten',
         'Read whole, and its own checksums say that it is as it was written.': 'Vollständig gelesen, und laut den eigenen Prüfsummen ist es so, wie es geschrieben wurde.',
         'Read whole, and the same as that of {0}, which Hades signed.': 'Vollständig gelesen und gleich wie das von {0}, das Hades signiert hat.',
         'Read whole, and the same as that of {0}.': 'Vollständig gelesen und gleich wie das von {0}.',
@@ -13501,24 +18068,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Lesen: {0} % ({1} / {2})',
         'Ready to start from a USB drive': 'Bereit für den Start von einem USB-Laufwerk',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'Bereit für den Start von einem USB-Laufwerk. Secure Boot ist eingeschaltet: Schalten Sie „Mit Secure Boot starten“ unter „Weitere Optionen“ ein, wenn Sie es vorbereiten.',
+        'Refresh list': 'Liste aktualisieren',
         'Releases (newest first):': 'Versionen (neueste zuerst):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'Von LibreELEC Hades signierte Versionen, neueste zuerst. Das Abbild wird vor der Verwendung anhand dieser signierten Liste geprüft.',
         'REMOVE': 'ENTFERNEN',
+        'Remove LibreELEC Hades': 'LibreELEC Hades entfernen',
+        'Remove LibreELEC Hades from this drive': 'LibreELEC Hades von diesem Laufwerk entfernen',
+        'Remove LibreELEC Hades...': 'LibreELEC Hades entfernen...',
+        'Repair': 'Reparieren',
+        'Restart into Hades': 'In Hades neu starten',
         'Restart into LibreELEC Hades': 'In LibreELEC Hades neu starten',
+        'Restart now': 'Jetzt neu starten',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Starten Sie den PC neu und drücken Sie, sobald sein Logo erscheint, die Taste seines Bootmenüs; wählen Sie dann das Laufwerk mit LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Starten Sie den PC neu und drücken Sie, sobald sein Logo erscheint, {0} (die Taste des Bootmenüs dieses PCs); wählen Sie dann das Laufwerk mit LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Den PC jetzt neu starten? (ja/nein)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': 'Startet den PC einmal in LibreELEC Hades auf einem Laufwerk neu, über den Eintrag des Bootmenüs des PCs, der dessen Partition nennt (wie das Installationsprogramm für Windows: Ein Eintrag, der nur das Gerät nennt, wird nicht genommen). Es legt keinen Eintrag an und ändert keine Bootreihenfolge; der Start danach ist wie immer.',
+        'Save diagnostics': 'Diagnose speichern',
+        'Save in': 'Speichern in',
+        'Save the diagnostics here': 'Diagnose hier speichern',
         'Save your work first: the PC restarts at once, and your programs are closed.': 'Speichern Sie zuerst Ihre Arbeit: Der PC startet sofort neu, und Ihre Programme werden geschlossen.',
+        'SD card': 'SD-Karte',
+        'Secure Boot and diagnostics': 'Secure Boot und Diagnose',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot ist auf diesem PC gerade ausgeschaltet: Schalten Sie es im BIOS ein, um LibreELEC Hades damit zu starten.',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot benötigt das Programm openssl, das dieses System nicht hat: Installieren Sie es (das Paket openssl) und führen Sie dies erneut aus, oder schreiben Sie ohne --secure-boot. Es wurde nichts geschrieben.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: den Schlüssel beim ersten Start akzeptieren',
         'Secure Boot: one step the first time': 'Secure Boot: ein Schritt beim ersten Mal',
+        'Serial number: not reported by this drive': 'Seriennummer: von diesem Laufwerk nicht gemeldet',
+        'Serial number: {0}': 'Seriennummer: {0}',
         'serial {0}': 'Seriennummer {0}',
         'Set and read back: the PC restarts now.': 'Eingestellt und zurückgelesen: Der PC startet jetzt neu.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS und SHA256SUMS.sig neben dieser Datei gehören nicht zur selben Version, oder eine von ihnen wurde verändert. Legen Sie die beiden der Version dieser Datei daneben (laden Sie sie erneut herunter, in einen eigenen Ordner) und führen Sie den Befehl erneut aus.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS oder SHA256SUMS.sig neben dieser Datei kann nicht gelesen werden.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig neben dieser Datei ist keine Signatur von LibreELEC Hades. Laden Sie die Version erneut herunter.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig neben dieser Datei wurde nicht mit einem Schlüssel von LibreELEC Hades erstellt. Laden Sie die Version erneut herunter.',
+        'Signed by Hades and complete': 'Von Hades signiert und vollständig',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Von LibreELEC Hades signiert: SHA256SUMS führt es als {0} auf (Schlüssel {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Von LibreELEC Hades signiert: {0} nennt es ({1}, {2}).',
         'Sound': 'Ton',
@@ -13528,7 +18111,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Starten Sie den PC von diesem Datenträger (das Bootmenü des PCs: F8, F11, F12 oder Esc, je nach Hersteller). Beim ersten Start wird der Speicher so groß wie der Datenträger.',
         'Start with Secure Boot': 'Mit Secure Boot starten',
         'Starting': 'Start',
+        'stays as it is': 'bleibt, wie es ist',
         'stereo': 'Stereo',
+        'Stop': 'Stopp',
         'Stopped.': 'Angehalten.',
         'Stopped. The drive is left without a valid system: write it again.': 'Angehalten. Das Laufwerk bleibt ohne gültiges System zurück: Schreiben Sie es erneut.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Angehalten. Das bisher Empfangene bleibt erhalten: Führen Sie denselben Download erneut aus, um dort fortzufahren.',
@@ -13550,6 +18135,7 @@ TEXTS = {
         'The copy was not made: {0}': 'Die Kopie wurde nicht erstellt: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Die Diagnose ist eingeschaltet: LibreELEC Hades speichert, was es findet, im Ordner hades-diag auf dem Teil des Laufwerks namens LIBREELEC und sendet nichts irgendwohin. Um sie auszuschalten, nennen Sie die Datei DIAG-ON.TXT dort wieder DIAG-OFF.TXT.',
         'The disk has changed since you chose it. Nothing was written: choose it again.': 'Der Datenträger hat sich geändert, seit Sie ihn gewählt haben. Es wurde nichts geschrieben: Wählen Sie ihn erneut aus.',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'Der Datenträger wird gerade bearbeitet. Warten Sie, bis der Vorgang beendet ist: Wird er unterbrochen, bleibt der Datenträger halb fertig zurück.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'Der Datenträger ist leer: Formatieren Sie ihn mit den Werkzeugen dieses Systems, bevor Sie ihn für etwas anderes verwenden.',
         'The download failed: {0}': 'Der Download ist fehlgeschlagen: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Das Laufwerk hat sich während der Vorbereitung geändert. Es wurde nichts geschrieben: Beginnen Sie von vorn.',
@@ -13599,6 +18185,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'Der Rest wird dekodiert und in {0} ausgegeben.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'Der Rest wird dekodiert, und Surround wird in Dolby 5.1 ausgegeben.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'Der Rest des Laufwerks ist für Ihre Einstellungen, Add-ons und Bibliothek, sobald Hades zum ersten Mal startet.',
+        'The rights of root were not given: nothing was changed.': 'Die Root-Rechte wurden nicht erteilt: Es wurde nichts geändert.',
         'The signed SHA256SUMS next to this file does not list it.': 'Die signierte SHA256SUMS neben dieser Datei führt sie nicht auf.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Die signierte SHA256SUMS neben dieser Datei nennt für sie eine andere Prüfsumme: Die Datei wurde verändert. Laden Sie sie erneut herunter.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Das Startmenü des Laufwerks konnte nicht berichtigt werden: Es nennt weiterhin ein anderes Laufwerk.',
@@ -13611,10 +18198,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'Die Systempartition dieses Datenträgers ist {0} groß und die dieses Abbilds {1}: Es kann nicht aktualisiert werden, es muss neu installiert werden. Es wurde nichts angetastet.',
         'The two copies of its table of files are not the same.': 'Die beiden Kopien ihrer Dateitabelle sind nicht gleich.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Das Update konnte nicht auf das Laufwerk kopiert werden: {0}. Davon ist nichts zurückgeblieben.',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Das angeschlossene USB-Laufwerk kann hier nicht verwendet werden: „Ihr Laufwerk wird nicht angezeigt?“ nennt den Grund.',
         'The whole disk is erased, with these partitions:': 'Der gesamte Datenträger wird gelöscht, mit diesen Partitionen:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Neben dieser Datei liegt eine SHA256SUMS.sig, aber keine SHA256SUMS.',
         'There is no drive {0}.': 'Es gibt kein Laufwerk {0}.',
         'There is no file {0}.': 'Es gibt keine Datei {0}.',
+        'There is no image yet': 'Es gibt noch kein Abbild',
         'There is no LibreELEC Hades on {0}.': 'Auf {0} ist kein LibreELEC Hades.',
         'There is no room for three more entries in the folders of the image.': 'In den Ordnern des Abbilds ist kein Platz für drei weitere Einträge.',
         'There is no SHA256SUMS.sig next to this file.': 'Neben dieser Datei liegt keine SHA256SUMS.sig.',
@@ -13637,15 +18226,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Dieses Abbild kann nicht mit Secure Boot starten: Es enthält die Programme nicht, die Secure Boot braucht (shimx64.efi und mmx64.efi im Ordner /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Dieses Abbild kann nicht mit Secure Boot starten: Es hat bereits {0}, wurde also schon zuvor für den Start mit Secure Boot eingerichtet. Verwenden Sie das Abbild so, wie es heruntergeladen wurde.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Bei diesem Abbild ist die Diagnose bereits eingeschaltet: Was davon geschrieben wird, hat sie eingeschaltet.',
+        'This image is not signed by LibreELEC Hades': 'Dieses Abbild ist nicht von LibreELEC Hades signiert',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Dieses Abbild von LibreELEC Hades hat keine Diagnose zum Einschalten: Ein neueres wird benötigt. Es wurde nichts geschrieben.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Dieses LibreELEC Hades startet nicht mit Secure Boot, und ein Update schaltet es nicht ein (dafür muss seine Systempartition neu geschrieben werden). Schreiben Sie das Abbild mit --secure-boot (das Laufwerk wird gelöscht), oder verwenden Sie das Installationsprogramm für Windows. Es wurde nichts geändert.',
         'This Linux system starts from it ({0}).': 'Dieses Linux-System startet davon ({0}).',
         'This Linux system uses it ({0}).': 'Dieses Linux-System verwendet es ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': 'Zum Schreiben auf ein Laufwerk sind Root-Rechte nötig: Führen Sie es mit sudo aus.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'Dafür sind Root-Rechte nötig, und dieses System hat kein Fenster, um Sie danach zu fragen. Geben Sie dies in einem Terminal ein, es bewirkt dasselbe:',
         'This needs the rights of root: run it with sudo.': 'Dafür sind Root-Rechte nötig: Führen Sie es mit sudo aus.',
+        'This PC': 'Dieser PC',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Dieser PC konnte das Laufwerk nicht kennenlernen: Wenn es mit Secure Boot startet, fragt es möglicherweise am Computer nach, bevor es weitermacht.',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Dieser PC hat die Anforderung nicht übernommen, die den blauen Bildschirm den Schlüssel von selbst anbieten lässt. Wählen Sie beim ersten Start „Enroll key from disk“, den Hades-Datenträger, die Datei HADES-SB.CER, dann „Continue“, „Yes“ und „Reboot“. Es wird kein Code verlangt.',
         'This PC does not list {0}: there is nothing to forget.': 'Dieser PC führt {0} nicht: Es gibt nichts zu vergessen.',
+        'This PC has no internal disk other than the one that this system starts from.': 'Dieser PC hat keinen internen Datenträger außer dem, von dem dieses System startet.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'Dieser PC hat einen weiteren internen Datenträger, aber er wird nicht angeboten: „Ihr Datenträger wird nicht angezeigt?“ nennt den Grund.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'Dieser PC hat {0} weitere interne Datenträger, aber keiner davon wird angeboten: „Ihr Datenträger wird nicht angezeigt?“ nennt den Grund.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Dieser PC kennt das Laufwerk: Wenn es mit Secure Boot startet, weist es ohne Nachfrage nach, dass es dieses Laufwerk ist.',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Dieser PC führt kein Laufwerk mit LibreELEC Hades: Es gibt nichts zu vergessen.',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': 'Dieser PC startet auf die alte Art (BIOS): Hier kommt Hades auf ein USB-Laufwerk.',
@@ -13658,18 +18253,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Für einen Adapter hat Hades in seinen Einstellungen einen Test, der zeigt, ob es ankommt.',
         'To continue, type {0}:': 'Geben Sie zum Fortfahren {0} ein:',
         'To repair it: {0}': 'So reparieren Sie es: {0}',
+        'Tools': 'Werkzeuge',
+        'Try again': 'Erneut versuchen',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Schalten Sie den Fernseher ein und sehen Sie erneut nach: Das wird von ihm gelesen. Hades liest es beim Start auch von selbst.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Zwei angeschlossene Laufwerke sind Kopien voneinander: {0} und {1}. Ihr PC kann sie beim Start verwechseln.',
         'Unmounted {0}.': '{0} ausgehängt.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Ziehen Sie das Laufwerk ab und starten Sie den PC davon (das Bootmenü des PCs: F8, F11, F12 oder Esc, je nach Hersteller). Beim ersten Start wird der Speicher so groß wie das Laufwerk.',
         'Unplug the other drive before you restart.': 'Trennen Sie das andere Laufwerk, bevor Sie neu starten.',
         'UPDATE': 'AKTUALISIEREN',
+        'Update': 'Aktualisieren',
+        'Update Hades on a drive from an image': 'Hades auf einem Laufwerk mit einem Abbild aktualisieren',
+        'Update LibreELEC Hades on this drive': 'LibreELEC Hades auf diesem Laufwerk aktualisieren',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Aktualisiert LibreELEC Hades auf einem Laufwerk und behält dessen Einstellungen.',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Ein Update aus Hades heraus braucht etwa {0} freien Platz; aus diesem Programm keinen.',
+        'Use this image': 'Dieses Abbild verwenden',
         'Use {0}? (yes/no)': '{0} verwenden? (ja/nein)',
         'VERSION': 'VERSION',
         'What else is on that disk stays as it is.': 'Alles andere auf diesem Datenträger bleibt, wie es ist.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Was GitHub geliefert hat, ist NICHT von LibreELEC Hades signiert, und es wird nichts heruntergeladen: {0}',
+        'What is on this drive now is erased': 'Was jetzt auf diesem Laufwerk ist, wird gelöscht',
         'What it took out': 'Was es entfernt hat',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Was es in die Firmware dieses PCs schreibt, einmalig, wenn es fertig ist: eine Anforderung von etwa 1 KB an das Boot-Programm von Hades (shim), diesen Schlüssel beim nächsten Start von Hades anzubieten, und den Eintrag dieses Laufwerks in der Liste der Hades-Laufwerke, die dieser PC startet (HadesDrives), damit er das Laufwerk bei seinem ersten Start erkennt. Sonst nichts: Es ändert weder die Secure-Boot-Listen des PCs (db, KEK, PK, dbx) noch die Startreihenfolge oder den Start eines anderen Systems, und nichts davon bleibt laufend.',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Was seine Diagnose gespeichert hatte (der Ordner hades-diag), konnte nicht behalten werden und ist verloren.',
@@ -13681,6 +18283,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': 'Was von {0} zurückgelesen wurde, ist nicht das, was geschrieben wurde.',
         'What you will have on this PC': 'Was Sie auf diesem PC haben werden',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Wenn es mit Secure Boot startet, aktualisiert das Boot-Programm von Hades (es stammt aus Debian 13) in der Firmware eine Liste, die alte Linux-Bootloader mit bekannten Fehlern sperrt (von vor Februar 2025). Wenn dieser PC ein anderes Linux mit Secure Boot hat, das seitdem nicht aktualisiert wurde, aktualisieren Sie es zuerst. Windows ist nicht betroffen.',
+        'Where do you want it?': 'Wohin soll es?',
         'While it checks, the drive is only read.': 'Während der Prüfung wird das Laufwerk nur gelesen.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': 'Mit --secure-boot braucht das Update daneben das signierte Manifest oder die signierte Liste der Versionen, die es nennt (hades-manifest.json oder hades-releases.json, mit ihrer .sig: was „download --update-file“ damit aufbewahrt). SHA256SUMS reicht nicht: LibreELEC Hades mit Secure Boot liest sie nicht und installiert sonst nichts von selbst. Es wurde nichts kopiert.',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Starten Sie den PC bei eingeschalteter Diagnose mit Hades, warten Sie fünf Minuten, schalten Sie ihn über das Menü aus und kommen Sie hierher zurück.',
@@ -13739,9 +18342,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('{0} Start des PCs, {1}.', '{0} Starts des PCs, {1}.',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0} bis {1} Hz',
+        '{0}%': '{0} %',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}, der Update-Ordner des Laufwerks, liegt nicht in seinem Speicher: Dort ist etwas eingehängt. Hängen Sie es zuerst aus. Es wurde nichts kopiert.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}? (ja/nein)',
     },
     'fr': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': "(Une version de LibreELEC Hades antérieure à la 2.0 ne lit pas cette liste : elle pose d'abord la question à l'écran.)",
@@ -13755,38 +18360,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': "--secure-boot : pour un LibreELEC Hades qui démarre avec Secure Boot : sa clé et son certificat sont vérifiés, la preuve signée de la mise à jour est exigée, et ce PC apprend à reconnaître le lecteur. Cela n'active pas Secure Boot : il faudrait réécrire sa partition système, ce que seul « write » fait ici.",
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot : il démarre avec Secure Boot, avec une clé de ce PC créée ici et conservée uniquement dans le stockage du lecteur (le programme openssl est nécessaire).',
         '4K up to {0} Hz': "4K jusqu'à {0} Hz",
+        'A drive that has Hades': 'Un lecteur qui contient Hades',
         'A release that LibreELEC Hades has withdrawn: it is not written': "Une version retirée par LibreELEC Hades\xa0: elle n'est pas écrite",
+        'A request is waiting in the firmware': 'Une demande est en attente dans le microprogramme',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': "Une demande d'accepter la clé Secure Boot d'un LibreELEC Hades attend dans le microprogramme de ce PC, pour son prochain démarrage. Supprimer cette demande ? (oui/non)",
         'A sound bar or a receiver counts here when it is on.': 'Une barre de son ou un ampli compte ici quand il est allumé.',
         'An update is the .tar file of a release.': "Une mise à jour est le fichier .tar d'une version.",
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Une mise à jour a été interrompue : Hades la termine, ou revient à la précédente, à son démarrage.',
+        'Appearance': 'Apparence',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Interrogation de GitHub sur les versions de LibreELEC Hades...',
+        'Back': 'Retour',
+        'Cancel': 'Annuler',
         'Cancelled.': 'Annulé.',
         'Cancelled. Nothing was changed.': "Annulé. Rien n'a été modifié.",
         'Cancelled. Nothing was copied.': "Annulé. Rien n'a été copié.",
         'Cancelled. Nothing was written.': "Annulé. Rien n'a été écrit.",
         'Cancelled: give the path of the file.': 'Annulé\xa0: indiquez le chemin du fichier.',
+        'Change...': 'Modifier...',
+        'Check again': 'Vérifier de nouveau',
+        'Check and repair': 'Vérifier et réparer',
         'Checking the drive...': 'Vérification du lecteur...',
+        'Checking the image...': "Vérification de l'image...",
         'Checking {0}...': 'Vérification de {0}...',
         'Checking: {0}% ({1} / {2})': 'Vérification\xa0: {0}\xa0% ({1} / {2})',
         'Checks a file against the signatures next to it.': "Vérifie un fichier à l'aide des signatures qui l'accompagnent.",
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': "Vérifie si un lecteur de LibreELEC Hades est entier ; il est seulement lu. Avec l'image à partir de laquelle il a été écrit, les deux sont comparés.",
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'Vérifie que le lecteur est entier, et le remet en état sans toucher à vos réglages',
+        'Choose a folder...': 'Choisir un dossier...',
+        'Choose another...': 'Choisir un autre...',
+        'Close': 'Fermer',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': "Touches courantes\xa0: ASUS F8 (portables\xa0: Échap), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. Le manuel du PC l'indique avec certitude.",
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': "Branchez le lecteur qui contient Hades, et il apparaîtra ici. S'il est dans ce PC, il est trouvé tout seul.",
         'Connect the TV and look again to see what you get on it.': 'Branchez le téléviseur et regardez de nouveau pour voir ce que vous y aurez.',
         'CONTINUE': 'CONTINUER',
         'Copied': 'Copié',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copie ce que Hades a enregistré dans un dossier de ce PC, même depuis un disque interne',
+        'Copy': 'Copier',
+        'Copy an update file to a drive': 'Copier un fichier de mise à jour sur un lecteur',
         'Copying...': 'Copie...',
+        'Dark': 'Sombre',
         'Delete the damaged list of this PC? (yes/no)': 'Supprimer la liste endommagée de ce PC\xa0? (oui/non)',
+        'Delete the request': 'Supprimer la demande',
         'Deletes it and leaves its space free': "L'efface et libère son espace",
         'Deleting the Hades partitions...': 'Suppression des partitions Hades...',
         'DEVICE': 'PÉRIPHÉRIQUE',
+        'Disks of this PC that are not offered:': 'Disques de ce PC qui ne sont pas proposés\xa0:',
         'Display': 'Écran',
+        'Do not unplug the drive or turn the PC off while it lasts.': "Ne débranchez pas le lecteur et n'éteignez pas le PC tant que cela dure.",
+        "Don't see your disk?": 'Vous ne voyez pas votre disque\xa0?',
+        "Don't see your drive?": 'Vous ne voyez pas votre lecteur\xa0?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Terminé\xa0: le lecteur ne figure plus dans la liste de ce PC (relue)\xa0; il y reste {0} lecteur.', 'Terminé\xa0: le lecteur ne figure plus dans la liste de ce PC (relue)\xa0; il y reste {0} lecteurs.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Terminé\xa0: ce PC ne liste plus aucun lecteur LibreELEC Hades (liste relue).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': 'Terminé\xa0: {0} se trouve dans le dossier des mises à jour du lecteur, écrit puis relu. Démarrez LibreELEC Hades depuis ce lecteur\xa0: il installe la mise à jour et redémarre.',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Terminé\xa0: {0} écrit puis relu, identique (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': 'Terminé\xa0: {0}, dont la taille et le SHA-256 sont ceux de la liste signée.',
+        'Download ({0})': 'Télécharger ({0})',
+        'Download LibreELEC Hades': 'Télécharger LibreELEC Hades',
+        'Download...': 'Télécharger...',
         'Downloading {0} ({1})...': 'Téléchargement de {0} ({1})...',
         'Downloading: {0}% ({1} / {2})': 'Téléchargement\xa0: {0}\xa0% ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'Télécharge une version depuis GitHub, vérifiée par rapport à sa signature.',
@@ -13794,28 +18424,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': "Chaque lecteur conserve LibreELEC Hades et tout ce qu'il contient\xa0: seule la liste de ce PC a changé. Pour utiliser un lecteur à autre chose, formatez-le avec les outils de ce système.",
         'entry “{0}” of the boot menu of the PC': 'entrée «\xa0{0}\xa0» du menu de démarrage du PC',
         'ERASE': 'EFFACER',
+        'Erase and install': 'Effacer et installer',
         'Erasing the disk...': 'Effacement du disque...',
         'Every release of the list has been withdrawn.': 'Toutes les versions de la liste ont été retirées.',
         'Everything is in its place': 'Tout est en place',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': "Tout ce qu'il contient sera perdu. Saisissez le nom du lecteur ({0}) pour l'effacer et écrire l'image\xa0:",
+        'EVERYTHING on this disk will be ERASED': 'TOUT ce qui se trouve sur ce disque sera EFFACÉ',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': "Tout ce qui démarre Hades est en place. Des deux copies de la table des partitions, l'une n'est pas entière.",
         'FILE': 'FICHIER',
+        'File (Enter: the newest one that is here or in Downloads):': 'Fichier (Entrée : le plus récent qui se trouve ici ou dans Téléchargements) :',
         'Films in 3D are seen in 2D on this display': "Les films en 3D s'affichent en 2D sur cet écran",
         'Films in 3D are seen in 3D on this display': "Les films en 3D s'affichent en 3D sur cet écran",
         'Films in Dolby Vision are seen in HDR10.': "Les films en Dolby Vision s'affichent en HDR10.",
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': "Les films en Dolby Vision s'affichent en HDR10. Sur cette Radeon, Dolby Vision lui-même est une option des réglages, encore à l'essai.",
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': "Les films en HDR et en Dolby Vision s'affichent avec leurs couleurs adaptées à cet écran.",
         'FOLDER': 'DOSSIER',
+        'For the window of this program, install Tk: {0}.': 'Pour la fenêtre de ce programme, installez Tk : {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': "Depuis un lecteur USB, ni ce système ni vos disques ne sont touchés. Si ce n'est pas pour vous, retirez le lecteur, et c'est tout.",
         'GitHub could not be asked: {0}': "Impossible d'interroger GitHub\xa0: {0}",
         'Give the file to check.': 'Indiquez le fichier à vérifier.',
         'Graphics': 'Carte graphique',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': "Hades est fait pour les PC à processeur Intel ou AMD, et celui-ci en a un autre : préparez ici le lecteur USB et démarrez avec lui l'un de ces PC.",
+        'Hades is ready on your {0}': 'Hades est prêt sur votre {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': "Hades y a noté une erreur, et il les vérifie à son démarrage. D'ici, on n'y touche pas.",
+        'Hades on your {0}': 'Hades sur votre {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': "Hades écrit sur son lecteur ce qui se passe pendant qu'il tourne, pour comprendre pourquoi quelque chose ne va pas.",
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Si vous venez de brancher le vôtre, patientez quelques secondes et cliquez sur «\xa0Actualiser la liste\xa0».',
         'IMAGE': 'IMAGE',
         'In order, and as Hades left them.': 'En ordre, et tels que Hades les a laissés.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': "Dans le PC, Hades ne voit pas les autres disques NVMe/SATA, comme depuis l'USB\xa0; une entrée de son menu les affiche.",
+        'Install': 'Installer',
+        'Install from scratch...': 'Installer à neuf...',
+        'Install Hades on a drive, erasing it': "Installer Hades sur un lecteur, en l'effaçant",
+        'Install or update Hades': 'Installer ou mettre à jour Hades',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'Installé dans le PC, Hades voit les autres disques en lecture seule. Depuis un lecteur USB, il ne les voit pas.',
+        'Internal disk': 'Disque interne',
+        'is erased': 'est effacée',
+        'is written again': 'est réécrite',
         'It can be repaired': 'Il peut être réparé',
         'It can be written.': 'Il peut être écrit.',
         'It depends on the TV': 'Cela dépend du téléviseur',
@@ -13834,6 +18479,7 @@ TEXTS = {
         'It is read only.': 'Il est en lecture seule.',
         'It is too small ({0}; the image needs {1}).': "Il est trop petit ({0}\xa0; l'image demande {1}).",
         'It reads at {0} MB/s.': 'Il lit à {0} Mo/s.',
+        'It was not completed.': "L'opération n'a pas été menée à terme.",
         'It was not read.': "Il n'a pas été lu.",
         'Its files are written again with the repair.': 'Ses fichiers sont réécrits lors de la réparation.',
         'Its partition table cannot be read.': 'Sa table de partitions est illisible.',
@@ -13841,15 +18487,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': "Son numéro de série est illisible\xa0: un disque interne du PC n'est écrit que si son numéro de série permet de le distinguer.",
         'Its space is free: the disks program of this system can use it for a partition.': "Son espace est libre : le programme de disques de ce système peut l'utiliser pour une partition.",
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': "Sa partition système est réécrite à partir de l'image. Ce que vous avez mis vous-même dans cette partition est perdu.",
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'Sa fenêtre, et sa taille (sinon, celle du bureau) ; sans écran, la même chose dans le terminal.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': "LibreELEC Hades a RETIRÉ cette version ({0})\xa0: sa politique ne permet plus de l'installer (très probablement un problème de sécurité). Utilisez-en une plus récente.",
+        'LibreELEC Hades Installer': "Programme d'installation de LibreELEC Hades",
         'LibreELEC Hades installer for Linux {0}': "Programme d'installation de LibreELEC Hades pour Linux {0}",
         'LibreELEC Hades is removed': 'LibreELEC Hades est supprimé',
         'LibreELEC Hades is updated': 'LibreELEC Hades est mis à jour',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades dessus\xa0: sa version ne peut pas être lue ici',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades dessus\xa0: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Clair',
+        'Look again': 'Regarder de nouveau',
+        'Looking at the drives of this PC...': 'Recherche des lecteurs de ce PC...',
+        'Looking at this PC...': 'Examen de ce PC...',
         'Looking at what it saved...': "Lecture de ce qu'il a enregistré...",
         'Missing or cut short: {0}.': 'Absent ou incomplet : {0}.',
+        'MMC card': 'Carte MMC',
+        'More options': "Plus d'options",
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': "Plusieurs lecteurs contiennent LibreELEC Hades\xa0: celui qui vient en premier dans l'ordre de démarrage du PC est utilisé. Débranchez l'autre pour utiliser celui-là à la place.",
         'Name one drive with --to, or every drive with --all.': 'Indiquez un lecteur avec --to, ou tous les lecteurs avec --all.',
         'Next: sudo python3 {0} {1} "{2}"': 'Ensuite\xa0: sudo python3 {0} {1} "{2}"',
@@ -13859,6 +18513,8 @@ TEXTS = {
         'No other disk of this PC is touched.': "Aucun autre disque de ce PC n'est touché.",
         'No policy of the root keys is published yet: the keys written in this program are used.': "Aucune politique des clés racines n'est encore publiée\xa0: les clés écrites dans ce programme sont utilisées.",
         'No update file was found here: give its path, or download one first ("download").': "Aucun fichier de mise à jour trouvé ici\xa0: indiquez son chemin, ou téléchargez-en un d'abord («\xa0download\xa0»).",
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Aucun des {0} lecteurs USB branchés ne peut être utilisé ici\xa0: «\xa0Vous ne voyez pas votre lecteur\xa0?\xa0» explique pourquoi.',
+        'None of them changes anything until you say so': 'Aucun ne change quoi que ce soit sans votre accord',
         'Not as it was written: {0}.': 'Différent de ce qui avait été écrit : {0}.',
         'Not offered: {0}': 'Non proposé\xa0: {0}',
         'Not written: {0}': 'Non écrit\xa0: {0}',
@@ -13866,6 +18522,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': "Aucune signature lue par le système ne nomme ce fichier\xa0: à son prochain démarrage, LibreELEC Hades pose la question à l'écran avant de l'installer, et avec Secure Boot il ne l'installe pas.",
         'Nothing was copied: the system would install one of those in place of this one.': "Rien n'a été copié\xa0: le système installerait l'une d'elles à la place de ce fichier.",
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': "Rien n'a été envoyé. Aucun filtre n'est parfait : regardez les fichiers avant de les donner à quelqu'un.",
+        'Now, try it': 'Maintenant, essayez-le',
+        'Number (Enter: leave):': 'Numéro (Entrée : quitter) :',
         'Number of the drive (Enter: cancel):': 'Numéro du lecteur (Entrée\xa0: annuler)\xa0:',
         'Number of the release (Enter: the newest):': 'Numéro de la version (Entrée\xa0: la plus récente)\xa0:',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'Des petits morceaux dont sont faits les menus et les jaquettes, il en lit {0} par seconde.',
@@ -13875,14 +18533,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': "Avec cette puce graphique Intel, le HDR10 sort dès que vous l'activez dans les réglages de Hades.",
         'On {0}, with your settings as they were. Checked by reading back what was written.': 'Sur {0}, avec vos réglages comme avant. Vérifié en relisant ce qui a été écrit.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': "L'une des deux copies de la table de partitions de ce disque n'est pas entière. Par sécurité, rien n'a été supprimé.",
+        'One step in a terminal': 'Une étape dans un terminal',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Seule une partie de ce que cet écran déclare a pu être lue ici : Hades lit le tout au démarrage.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': "Ne continuez que si vous savez d'où il vient (votre propre version compilée, par exemple). Saisissez {0} pour continuer\xa0:",
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': "Uniquement pour ce démarrage\xa0: au prochain démarrage, le PC démarre comme toujours. Rien d'autre sur le PC n'est modifié.",
+        'Only if this PC keeps Secure Boot turned on.': 'Seulement si ce PC garde Secure Boot activé.',
         'Only the keys written in this program are used.': 'Seules les clés écrites dans ce programme sont utilisées.',
         'Partition {0}: {1}, {2}': 'Partition {0} : {1}, {2}',
         'Partitions and start': 'Partitions et démarrage',
         'Picture': 'Image',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'Branchez une clé USB ou un disque USB. La liste se met à jour toute seule.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Politique {0} des clés racines\xa0: {1} clés, plancher {2}, versions retirées\xa0: {3}.',
+        'Prepare a USB drive': 'Préparer un lecteur USB',
         'Read whole, and its own checksums say that it is as it was written.': "Lu en entier, et ses propres sommes de contrôle disent qu'il est tel qu'il a été écrit.",
         'Read whole, and the same as that of {0}, which Hades signed.': 'Lu en entier, et identique à celui de {0}, signé par Hades.',
         'Read whole, and the same as that of {0}.': 'Lu en entier, et identique à celui de {0}.',
@@ -13890,24 +18552,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Lecture\xa0: {0}\xa0% ({1} / {2})',
         'Ready to start from a USB drive': 'Prêt à démarrer depuis un lecteur USB',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': "Prêt à démarrer depuis un lecteur USB. Secure Boot est activé : activez « Démarrer avec Secure Boot » dans « Plus d'options » quand vous le préparez.",
+        'Refresh list': 'Actualiser la liste',
         'Releases (newest first):': "Versions (les plus récentes d'abord)\xa0:",
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': "Versions signées par LibreELEC Hades, les plus récentes d'abord. L'image est vérifiée par rapport à cette liste signée avant d'être utilisée.",
         'REMOVE': 'SUPPRIMER',
+        'Remove LibreELEC Hades': 'Supprimer LibreELEC Hades',
+        'Remove LibreELEC Hades from this drive': 'Supprimer LibreELEC Hades de ce lecteur',
+        'Remove LibreELEC Hades...': 'Supprimer LibreELEC Hades...',
+        'Repair': 'Réparer',
+        'Restart into Hades': 'Redémarrer dans Hades',
         'Restart into LibreELEC Hades': 'Redémarrer dans LibreELEC Hades',
+        'Restart now': 'Redémarrer maintenant',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': "Redémarrez le PC et, dès que son logo s'affiche, appuyez sur la touche de son menu de démarrage\xa0; puis choisissez le lecteur avec LibreELEC Hades.",
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': "Redémarrez le PC et, dès que son logo s'affiche, appuyez sur {0} (la touche du menu de démarrage de ce PC)\xa0; puis choisissez le lecteur avec LibreELEC Hades.",
         'Restart the PC now? (yes/no)': 'Redémarrer le PC maintenant\xa0? (oui/non)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': "Redémarre le PC une fois dans LibreELEC Hades sur un lecteur, par l'entrée du menu de démarrage du PC qui désigne sa partition (comme le programme d'installation pour Windows\xa0: une entrée qui ne désigne que le périphérique n'est pas retenue). Il ne crée aucune entrée et ne modifie aucun ordre de démarrage\xa0; le démarrage suivant se fait comme toujours.",
+        'Save diagnostics': 'Enregistrer les diagnostics',
+        'Save in': 'Enregistrer dans',
+        'Save the diagnostics here': 'Enregistrer les diagnostics ici',
         'Save your work first: the PC restarts at once, and your programs are closed.': "Enregistrez d'abord votre travail\xa0: le PC redémarre aussitôt et vos programmes sont fermés.",
+        'SD card': 'Carte SD',
+        'Secure Boot and diagnostics': 'Secure Boot et diagnostics',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': "Secure Boot est désactivé sur ce PC pour l'instant : activez-le dans le BIOS pour démarrer LibreELEC Hades avec lui.",
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': "Secure Boot nécessite le programme openssl, que ce système n'a pas : installez-le (le paquet openssl) et relancez ceci, ou écrivez sans --secure-boot. Rien n'a été écrit.",
         'Secure Boot: accept the key on the first start': 'Secure Boot\xa0: accepter la clé au premier démarrage',
         'Secure Boot: one step the first time': 'Secure Boot\xa0: une étape la première fois',
+        'Serial number: not reported by this drive': 'Numéro de série\xa0: non communiqué par ce lecteur',
+        'Serial number: {0}': 'Numéro de série\xa0: {0}',
         'serial {0}': 'série {0}',
         'Set and read back: the PC restarts now.': 'Défini et relu\xa0: le PC redémarre maintenant.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": "SHA256SUMS et SHA256SUMS.sig à côté de ce fichier ne sont pas de la même version, ou l'un d'eux a été modifié. Placez les deux de la version de ce fichier à côté de lui (téléchargez-les de nouveau, dans un dossier à part) et relancez la commande.",
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS ou SHA256SUMS.sig à côté de ce fichier est illisible.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': "SHA256SUMS.sig à côté de ce fichier n'est pas une signature de LibreELEC Hades. Téléchargez de nouveau la version.",
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': "SHA256SUMS.sig à côté de ce fichier n'a pas été créé avec une clé de LibreELEC Hades. Téléchargez de nouveau la version.",
+        'Signed by Hades and complete': 'Signée par Hades et complète',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Signé par LibreELEC Hades\xa0: SHA256SUMS le liste sous {0} (clé {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Signé par LibreELEC Hades\xa0: {0} le nomme ({1}, {2}).',
         'Sound': 'Son',
@@ -13917,7 +18595,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Démarrez le PC sur ce disque (le menu de démarrage du PC\xa0: F8, F11, F12 ou Échap, selon le fabricant). Au premier démarrage, le stockage prend la taille du disque.',
         'Start with Secure Boot': 'Démarrer avec Secure Boot',
         'Starting': 'Démarrage',
+        'stays as it is': 'reste telle quelle',
         'stereo': 'stéréo',
+        'Stop': 'Arrêter',
         'Stopped.': 'Arrêté.',
         'Stopped. The drive is left without a valid system: write it again.': 'Arrêté. Le lecteur reste sans système valide\xa0: écrivez-le de nouveau.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Arrêté. Ce qui est arrivé est conservé\xa0: relancez le même téléchargement pour continuer à partir de là.',
@@ -13939,6 +18619,7 @@ TEXTS = {
         'The copy was not made: {0}': "La copie n'a pas été faite : {0}",
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': "Les diagnostics sont activés\xa0: LibreELEC Hades conserve ce qu'il trouve dans le dossier hades-diag, sur la partie du lecteur nommée LIBREELEC, et n'envoie rien nulle part. Pour les désactiver, renommez de nouveau le fichier DIAG-ON.TXT en DIAG-OFF.TXT à cet endroit.",
         'The disk has changed since you chose it. Nothing was written: choose it again.': "Le disque a changé depuis que vous l'avez choisi. Rien n'a été écrit\xa0: choisissez-le de nouveau.",
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': "Le disque est en cours de traitement. Attendez la fin\xa0: en cas d'interruption, le disque reste à moitié traité.",
         'The disk is empty: format it with the tools of this system before you use it for something else.': "Le disque est vide : formatez-le avec les outils de ce système avant de l'utiliser pour autre chose.",
         'The download failed: {0}': 'Le téléchargement a échoué\xa0: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': "Le lecteur a changé pendant sa préparation. Rien n'a été écrit\xa0: recommencez.",
@@ -13988,6 +18669,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'Le reste est décodé et sort en {0}.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'Le reste est décodé, et le son surround sort en Dolby 5.1.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'Le reste du lecteur sera pour vos réglages, vos greffons et votre bibliothèque, dès le premier démarrage de Hades.',
+        'The rights of root were not given: nothing was changed.': "Les droits de root n'ont pas été accordés : rien n'a été modifié.",
         'The signed SHA256SUMS next to this file does not list it.': 'Le SHA256SUMS signé à côté de ce fichier ne le contient pas.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Le SHA256SUMS signé à côté de ce fichier lui donne une autre somme de contrôle\xa0: il a été modifié. Téléchargez-le de nouveau.',
         'The start menu of the drive could not be put right: it still names another drive.': "Le menu de démarrage du disque n'a pas pu être corrigé : il désigne toujours un autre disque.",
@@ -14000,10 +18682,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': "La partition système de ce disque fait {0} et celle de cette image fait {1}\xa0: elle ne peut pas être mise à jour, il faut l'installer à neuf. Rien n'a été touché.",
         'The two copies of its table of files are not the same.': 'Les deux copies de sa table de fichiers ne sont pas identiques.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': "La mise à jour n'a pas pu être copiée sur le lecteur : {0}. Rien n'en a été laissé.",
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Le lecteur USB branché ne peut pas être utilisé ici\xa0: «\xa0Vous ne voyez pas votre lecteur\xa0?\xa0» explique pourquoi.',
         'The whole disk is erased, with these partitions:': 'Le disque entier est effacé, avec ces partitions :',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Il y a un SHA256SUMS.sig à côté de ce fichier, mais pas de SHA256SUMS.',
         'There is no drive {0}.': "Il n'y a pas de lecteur {0}.",
         'There is no file {0}.': "Il n'y a pas de fichier {0}.",
+        'There is no image yet': "Il n'y a pas encore d'image",
         'There is no LibreELEC Hades on {0}.': "Il n'y a pas de LibreELEC Hades sur {0}.",
         'There is no room for three more entries in the folders of the image.': "Il n'y a pas de place pour trois entrées de plus dans les dossiers de l'image.",
         'There is no SHA256SUMS.sig next to this file.': "Il n'y a pas de SHA256SUMS.sig à côté de ce fichier.",
@@ -14026,15 +18710,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Cette image ne peut pas démarrer avec Secure Boot\xa0: elle ne contient pas les programmes dont Secure Boot a besoin (shimx64.efi et mmx64.efi, dans le dossier /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': "Cette image ne peut pas démarrer avec Secure Boot\xa0: elle contient déjà {0}, elle a donc déjà été préparée pour démarrer avec Secure Boot. Utilisez l'image telle qu'elle a été téléchargée.",
         'This image has its diagnostics on already: what is written from it has them on.': 'Cette image a déjà ses diagnostics activés\xa0: ce qui en est écrit les a activés.',
+        'This image is not signed by LibreELEC Hades': "Cette image n'est pas signée par LibreELEC Hades",
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': "Cette image de LibreELEC Hades n'a pas de diagnostics à activer\xa0: il en faut une plus récente. Rien n'a été écrit.",
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': "Ce LibreELEC Hades ne démarre pas avec Secure Boot, et une mise à jour ne l'active pas (il faudrait réécrire sa partition système). Écrivez l'image avec --secure-boot (cela efface le lecteur), ou utilisez le programme d'installation pour Windows. Rien n'a été modifié.",
         'This Linux system starts from it ({0}).': 'Ce système Linux démarre dessus ({0}).',
         'This Linux system uses it ({0}).': "Ce système Linux l'utilise ({0}).",
         'This needs the rights of root to write to a drive: run it with sudo.': 'Il faut les droits de root pour écrire sur un lecteur\xa0: lancez la commande avec sudo.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': "Il faut pour cela les droits de root, et ce système n'a pas de fenêtre pour vous les demander. Tapez ceci dans un terminal, cela fait la même chose :",
         'This needs the rights of root: run it with sudo.': 'Il faut les droits de root\xa0: lancez la commande avec sudo.',
+        'This PC': 'Ce PC',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': "Ce PC n'a pas pu apprendre à reconnaître le lecteur : quand il démarrera avec Secure Boot, il pourra poser une question sur l'ordinateur avant de continuer.",
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': "Ce PC n'a pas pris en compte la demande qui fait proposer la clé par l'écran bleu lui-même. Au premier démarrage, choisissez «\xa0Enroll key from disk\xa0», le disque de Hades, le fichier HADES-SB.CER, puis «\xa0Continue\xa0», «\xa0Yes\xa0» et «\xa0Reboot\xa0». Aucun code n'est demandé.",
         'This PC does not list {0}: there is nothing to forget.': "Ce PC ne liste pas {0}\xa0: il n'y a rien à oublier.",
+        'This PC has no internal disk other than the one that this system starts from.': "Ce PC n'a aucun disque interne autre que celui sur lequel ce système démarre.",
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': "Ce PC a un disque interne de plus, mais il n'est pas proposé\xa0: «\xa0Vous ne voyez pas votre disque\xa0?\xa0» explique pourquoi.",
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': "Ce PC a {0} disques internes de plus, mais aucun n'est proposé\xa0: «\xa0Vous ne voyez pas votre disque\xa0?\xa0» explique pourquoi.",
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': "Ce PC connaît le lecteur : quand il démarrera avec Secure Boot, il prouvera que c'est bien ce lecteur, sans rien demander.",
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': "Ce PC ne liste aucun lecteur LibreELEC Hades\xa0: il n'y a rien à oublier.",
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': "Ce PC démarre à l'ancienne (BIOS) : ici, Hades va sur un lecteur USB.",
@@ -14047,18 +18737,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': "Avec un adaptateur, Hades a dans ses réglages un test qui montre s'il arrive.",
         'To continue, type {0}:': 'Pour continuer, saisissez {0}\xa0:',
         'To repair it: {0}': 'Pour le réparer : {0}',
+        'Tools': 'Outils',
+        'Try again': 'Réessayer',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Allumez le téléviseur et regardez de nouveau : cela se lit sur lui. Hades le lit aussi tout seul à son démarrage.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': "Deux disques connectés sont des copies l'un de l'autre : {0} et {1}. Votre PC peut les confondre au démarrage.",
         'Unmounted {0}.': '{0} démonté.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Débranchez le lecteur et démarrez le PC dessus (le menu de démarrage du PC\xa0: F8, F11, F12 ou Échap, selon le fabricant). Au premier démarrage, le stockage prend la taille du lecteur.',
         'Unplug the other drive before you restart.': "Débranchez l'autre disque avant de redémarrer.",
         'UPDATE': 'METTRE À JOUR',
+        'Update': 'Mettre à jour',
+        'Update Hades on a drive from an image': "Mettre à jour Hades sur un lecteur à partir d'une image",
+        'Update LibreELEC Hades on this drive': 'Mettre à jour LibreELEC Hades sur ce lecteur',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Met à jour LibreELEC Hades sur un lecteur, en conservant ses réglages.',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Une mise à jour depuis Hades demande environ {0} libres ; depuis ce programme, rien.',
+        'Use this image': 'Utiliser cette image',
         'Use {0}? (yes/no)': 'Utiliser {0}\xa0? (oui/non)',
         'VERSION': 'VERSION',
         'What else is on that disk stays as it is.': 'Tout le reste de ce disque reste tel quel.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': "Ce que GitHub a fourni n'est PAS signé par LibreELEC Hades, et rien n'est téléchargé\xa0: {0}",
+        'What is on this drive now is erased': 'Ce que contient ce lecteur est effacé',
         'What it took out': "Ce qu'il en a retiré",
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': "Ce qu'il écrit dans le microprogramme de ce PC, une seule fois, à la fin : une demande d'environ 1 Ko pour que le programme de démarrage de Hades (shim) propose cette clé au prochain démarrage de Hades, et l'entrée de ce lecteur dans la liste des lecteurs Hades que ce PC démarre (HadesDrives), pour qu'il reconnaisse le lecteur à son premier démarrage. Rien d'autre : il ne modifie pas les listes Secure Boot du PC (db, KEK, PK, dbx), l'ordre de démarrage ni le démarrage d'un autre système, et rien de lui ne reste en cours d'exécution.",
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': "Ce que ses diagnostics avaient enregistré (le dossier hades-diag) n'a pas pu être conservé, et il est perdu.",
@@ -14070,6 +18767,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': "Ce qui a été relu de {0} n'est pas ce qui a été écrit.",
         'What you will have on this PC': 'Ce que vous aurez sur ce PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': "Quand il démarre avec Secure Boot, le programme de démarrage de Hades (il provient de Debian 13) met à jour, dans le microprogramme, une liste qui bloque d'anciens chargeurs de démarrage Linux présentant des failles connues (antérieurs à février 2025). Si ce PC a un autre Linux avec Secure Boot qui n'a pas été mis à jour depuis, mettez-le d'abord à jour. Windows n'est pas concerné.",
+        'Where do you want it?': 'Où le voulez-vous\xa0?',
         'While it checks, the drive is only read.': 'Pendant la vérification, le lecteur est seulement lu.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': "Avec --secure-boot, la mise à jour a besoin à côté d'elle du manifeste signé ou de la liste signée des versions qui la nomme (hades-manifest.json ou hades-releases.json, avec son .sig : ce que « download --update-file » conserve avec elle). SHA256SUMS ne suffit pas : LibreELEC Hades avec Secure Boot ne le lit pas et n'installe rien d'autre tout seul. Rien n'a été copié.",
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Avec les diagnostics activés, démarrez le PC avec Hades, attendez cinq minutes, éteignez-le depuis son menu et revenez ici.',
@@ -14128,9 +18826,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('{0} démarrage du PC, {1}.', '{0} démarrages du PC, {1}.',),
         '{0} TB': '{0} To',
         '{0} up to {1} Hz': "{0} jusqu'à {1} Hz",
+        '{0}%': '{0} %',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': "{0}, le dossier des mises à jour du lecteur, n'est pas dans son stockage : quelque chose y est monté. Démontez-le d'abord. Rien n'a été copié.",
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}\xa0: {1}',
+        '{0}? (yes/no)': '{0} ? (oui/non)',
     },
     'it': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '(Una versione di LibreELEC Hades precedente alla 2.0 non legge questo elenco: prima lo chiede sullo schermo.)',
@@ -14144,38 +18844,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': "--secure-boot: per un LibreELEC Hades che si avvia con Secure Boot: vengono verificati la sua chiave e il suo certificato, è richiesta la prova firmata dell'aggiornamento e questo PC impara a riconoscere l'unità. Non attiva Secure Boot: per farlo bisogna riscrivere la sua partizione di sistema, cosa che qui fa solo «write».",
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': "--secure-boot: si avvia con Secure Boot, con una chiave di questo PC creata qui e conservata solo nell'archivio dell'unità (serve il programma openssl).",
         '4K up to {0} Hz': '4K fino a {0} Hz',
+        'A drive that has Hades': "Un'unità che ha Hades",
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Una versione ritirata da LibreELEC Hades: non viene scritta',
+        'A request is waiting in the firmware': 'Una richiesta è in attesa nel firmware',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'Nel firmware di questo PC è in attesa, per il prossimo avvio, una richiesta di accettare la chiave Secure Boot di un LibreELEC Hades. Eliminare quella richiesta? (sì/no)',
         'A sound bar or a receiver counts here when it is on.': 'Una soundbar o un ricevitore conta qui quando è acceso.',
         'An update is the .tar file of a release.': 'Un aggiornamento è il file .tar di una versione.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': "Un aggiornamento è rimasto a metà: Hades lo completa, o torna a quello precedente, all'avvio.",
+        'Appearance': 'Aspetto',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Richiesta a GitHub delle versioni di LibreELEC Hades...',
+        'Back': 'Indietro',
+        'Cancel': 'Annulla',
         'Cancelled.': 'Annullato.',
         'Cancelled. Nothing was changed.': 'Annullato. Non è stato modificato nulla.',
         'Cancelled. Nothing was copied.': 'Annullato. Non è stato copiato nulla.',
         'Cancelled. Nothing was written.': 'Annullato. Non è stato scritto nulla.',
         'Cancelled: give the path of the file.': 'Annullato: indica il percorso del file.',
+        'Change...': 'Cambia...',
+        'Check again': 'Controlla di nuovo',
+        'Check and repair': 'Controlla e ripara',
         'Checking the drive...': "Controllo dell'unità...",
+        'Checking the image...': "Verifica dell'immagine...",
         'Checking {0}...': 'Verifica di {0}...',
         'Checking: {0}% ({1} / {2})': 'Verifica: {0}% ({1} / {2})',
         'Checks a file against the signatures next to it.': 'Verifica un file con le firme che lo accompagnano.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': "Controlla se un'unità di LibreELEC Hades è integra; la legge soltanto. Con l'immagine da cui è stata scritta, confronta le due.",
+        'Checks whether the drive is whole, and puts it right without touching your settings': "Controlla che l'unità sia integra, e la rimette a posto senza toccare le tue impostazioni",
+        'Choose a folder...': 'Scegli una cartella...',
+        'Choose another...': "Scegli un'altra...",
+        'Close': 'Chiudi',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': 'Tasti comuni: ASUS F8 (portatili Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. Il manuale del PC lo indica con certezza.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': "Collega l'unità che ha Hades e apparirà qui. Se è dentro questo PC, viene trovata da sola.",
         'Connect the TV and look again to see what you get on it.': 'Collega la TV e guarda di nuovo per vedere che cosa avrai.',
         'CONTINUE': 'CONTINUA',
         'Copied': 'Copiato',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copia ciò che ha salvato Hades in una cartella di questo PC, anche da un disco interno',
+        'Copy': 'Copia',
+        'Copy an update file to a drive': "Copia un file di aggiornamento su un'unità",
         'Copying...': 'Copia in corso...',
+        'Dark': 'Scuro',
         'Delete the damaged list of this PC? (yes/no)': "Eliminare l'elenco danneggiato di questo PC? (sì/no)",
+        'Delete the request': 'Elimina la richiesta',
         'Deletes it and leaves its space free': 'Lo cancella e lascia libero il suo spazio',
         'Deleting the Hades partitions...': 'Eliminazione delle partizioni Hades...',
         'DEVICE': 'DISPOSITIVO',
+        'Disks of this PC that are not offered:': 'Dischi di questo PC che non vengono proposti:',
         'Display': 'Schermo',
+        'Do not unplug the drive or turn the PC off while it lasts.': "Non scollegare l'unità né spegnere il PC finché dura.",
+        "Don't see your disk?": 'Non vedi il tuo disco?',
+        "Don't see your drive?": 'Non vedi la tua unità?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ("Fatto: l'unità non è più nell'elenco di questo PC (riletto); vi resta {0} unità.", "Fatto: l'unità non è più nell'elenco di questo PC (riletto); vi restano {0} unità.",),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Fatto: ora questo PC non elenca nessuna unità di LibreELEC Hades (riletto).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': "Fatto: {0} è nella cartella degli aggiornamenti dell'unità, scritto e riletto. Avvia LibreELEC Hades da essa: installa l'aggiornamento e si riavvia.",
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Fatto: {0} scritto e riletto, identico (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': "Fatto: {0}, con dimensione e SHA-256 uguali a quelli dell'elenco firmato.",
+        'Download ({0})': 'Scarica ({0})',
+        'Download LibreELEC Hades': 'Scarica LibreELEC Hades',
+        'Download...': 'Scarica...',
         'Downloading {0} ({1})...': 'Download di {0} ({1})...',
         'Downloading: {0}% ({1} / {2})': 'Download: {0}% ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'Scarica una versione da GitHub, verificata con la sua firma.',
@@ -14183,28 +18908,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': "Ogni unità conserva LibreELEC Hades e tutto ciò che contiene: è cambiato solo l'elenco di questo PC. Per usare un'unità per altro, formattala con gli strumenti di questo sistema.",
         'entry “{0}” of the boot menu of the PC': 'voce «{0}» del menu di avvio del PC',
         'ERASE': 'CANCELLA',
+        'Erase and install': 'Cancella e installa',
         'Erasing the disk...': 'Cancellazione del disco...',
         'Every release of the list has been withdrawn.': "Tutte le versioni dell'elenco sono state ritirate.",
         'Everything is in its place': 'Tutto è al suo posto',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': "Tutto ciò che contiene andrà perso. Scrivi il nome dell'unità ({0}) per cancellarla e scrivere l'immagine:",
+        'EVERYTHING on this disk will be ERASED': 'TUTTO ciò che si trova su questo disco verrà CANCELLATO',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Tutto ciò che avvia Hades è al suo posto. Delle due copie della tabella delle partizioni, una non è integra.',
         'FILE': 'FILE',
+        'File (Enter: the newest one that is here or in Downloads):': 'File (Invio: il più recente che si trova qui o in Scaricati):',
         'Films in 3D are seen in 2D on this display': 'I film in 3D si vedono in 2D su questo schermo',
         'Films in 3D are seen in 3D on this display': 'I film in 3D si vedono in 3D su questo schermo',
         'Films in Dolby Vision are seen in HDR10.': 'I film in Dolby Vision si vedono in HDR10.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': "I film in Dolby Vision si vedono in HDR10. Su questa Radeon, Dolby Vision vero e proprio è un'opzione delle impostazioni, ancora in prova.",
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'I film in HDR e Dolby Vision si vedono con i colori adattati a questo schermo.',
         'FOLDER': 'CARTELLA',
+        'For the window of this program, install Tk: {0}.': 'Per la finestra di questo programma, installa Tk: {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': "Da un'unità USB non si toccano né questo sistema né i tuoi dischi. Se non fa per te, togli l'unità, ed è tutto.",
         'GitHub could not be asked: {0}': 'Impossibile interrogare GitHub: {0}',
         'Give the file to check.': 'Indica il file da verificare.',
         'Graphics': 'Grafica',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': "Hades è fatto per PC con processore Intel o AMD, e questo ne ha un altro: prepara qui l'unità USB e usala per avviare uno di quei PC.",
+        'Hades is ready on your {0}': 'Hades è pronto su {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': "Hades vi ha annotato un errore, e li controlla all'avvio. Da qui non vengono toccati.",
+        'Hades on your {0}': 'Hades su {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades scrive sulla sua unità ciò che accade mentre è in funzione, per scoprire perché qualcosa non va.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Se hai appena collegato il tuo, attendi qualche secondo e premi «Aggiorna elenco».',
         'IMAGE': 'IMMAGINE',
         'In order, and as Hades left them.': 'In ordine, e come li ha lasciati Hades.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'Dentro il PC, Hades non vede gli altri dischi NVMe/SATA, come da USB; una voce del suo menu li mostra.',
+        'Install': 'Installa',
+        'Install from scratch...': 'Installa da zero...',
+        'Install Hades on a drive, erasing it': "Installa Hades su un'unità, cancellandola",
+        'Install or update Hades': 'Installa o aggiorna Hades',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': "Installato dentro il PC, Hades vede gli altri dischi in sola lettura. Da un'unità USB non li vede.",
+        'Internal disk': 'Disco interno',
+        'is erased': 'viene cancellata',
+        'is written again': 'viene riscritta',
         'It can be repaired': 'Si può riparare',
         'It can be written.': 'Si può scrivere.',
         'It depends on the TV': 'Dipende dalla TV',
@@ -14223,6 +18963,7 @@ TEXTS = {
         'It is read only.': 'È di sola lettura.',
         'It is too small ({0}; the image needs {1}).': "È troppo piccolo ({0}; l'immagine richiede {1}).",
         'It reads at {0} MB/s.': 'Legge a {0} MB/s.',
+        'It was not completed.': 'Non è stata completata.',
         'It was not read.': 'Non è stato letto.',
         'Its files are written again with the repair.': 'I suoi file vengono riscritti con la riparazione.',
         'Its partition table cannot be read.': 'La sua tabella delle partizioni non può essere letta.',
@@ -14230,15 +18971,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Il suo numero di serie non si può leggere: un disco interno del PC viene scritto solo quando il suo numero di serie lo distingue.',
         'Its space is free: the disks program of this system can use it for a partition.': 'Il suo spazio è libero: il programma dei dischi di questo sistema può usarlo per una partizione.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': "La sua partizione di sistema viene riscritta dall'immagine. Ciò che hai messo a mano in quella partizione va perso.",
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'La sua finestra e la sua dimensione (altrimenti quella del desktop); senza schermo, lo stesso nel terminale.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ha RITIRATO questa versione ({0}): la sua politica non permette più di installarla (molto probabilmente un problema di sicurezza). Usa una versione più recente.',
+        'LibreELEC Hades Installer': 'Programma di installazione di LibreELEC Hades',
         'LibreELEC Hades installer for Linux {0}': 'Programma di installazione di LibreELEC Hades per Linux {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades è stato rimosso',
         'LibreELEC Hades is updated': 'LibreELEC Hades è aggiornato',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades al suo interno: la versione non può essere letta qui',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades al suo interno: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Chiaro',
+        'Look again': 'Guarda di nuovo',
+        'Looking at the drives of this PC...': 'Ricerca delle unità di questo PC...',
+        'Looking at this PC...': 'Analisi di questo PC...',
         'Looking at what it saved...': 'Lettura di ciò che ha salvato...',
         'Missing or cut short: {0}.': 'Manca o è incompleto: {0}.',
+        'MMC card': 'Scheda MMC',
+        'More options': 'Altre opzioni',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': "Più di un'unità contiene LibreELEC Hades: viene usata quella che viene prima nell'ordine di avvio del PC. Scollega l'altra per usare invece quella.",
         'Name one drive with --to, or every drive with --all.': "Indica un'unità con --to, oppure tutte con --all.",
         'Next: sudo python3 {0} {1} "{2}"': 'Poi: sudo python3 {0} {1} "{2}"',
@@ -14248,6 +18997,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'Nessun altro disco di questo PC viene toccato.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Non è ancora pubblicata nessuna politica delle chiavi radice: vengono usate le chiavi scritte in questo programma.',
         'No update file was found here: give its path, or download one first ("download").': 'Qui non è stato trovato nessun file di aggiornamento: indica il suo percorso, oppure scaricane prima uno («download»).',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Nessuna delle {0} unità USB collegate può essere usata qui: «Non vedi la tua unità?» ne spiega il motivo.',
+        'None of them changes anything until you say so': 'Nessuno cambia niente finché non lo dici tu',
         'Not as it was written: {0}.': 'Non è come era stato scritto: {0}.',
         'Not offered: {0}': 'Non proposto: {0}',
         'Not written: {0}': 'Non scritto: {0}',
@@ -14255,6 +19006,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nulla di firmato che il sistema legga nomina questo file: al prossimo avvio LibreELEC Hades lo chiede sullo schermo prima di installarlo, e con Secure Boot non lo installa.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Non è stato copiato nulla: il sistema installerebbe uno di quelli al posto di questo.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Non è stato inviato niente. Nessun filtro è perfetto: guarda i file prima di darli a qualcuno.',
+        'Now, try it': 'Ora provalo',
+        'Number (Enter: leave):': 'Numero (Invio: esci):',
         'Number of the drive (Enter: cancel):': "Numero dell'unità (Invio: annulla):",
         'Number of the release (Enter: the newest):': 'Numero della versione (Invio: la più recente):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'Dei piccoli pezzi di cui sono fatti i menu e le copertine, ne legge {0} al secondo.',
@@ -14264,14 +19017,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': "Su questa grafica Intel, l'HDR10 esce appena lo attivi nelle impostazioni di Hades.",
         'On {0}, with your settings as they were. Checked by reading back what was written.': "Su {0}, con le tue impostazioni com'erano. Verificato rileggendo ciò che è stato scritto.",
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Una delle due copie della tabella delle partizioni di quel disco non è integra. Per sicurezza non è stato eliminato nulla.',
+        'One step in a terminal': 'Un passo in un terminale',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Qui si è potuta leggere solo una parte di ciò che questo schermo dichiara: Hades legge tutto quando si avvia.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Continua solo se sai da dove viene (una tua compilazione, per esempio). Scrivi {0} per procedere:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': "Solo per quell'avvio: la prossima volta che il PC si avvia, si avvia come sempre. Nient'altro del PC viene modificato.",
+        'Only if this PC keeps Secure Boot turned on.': 'Solo se questo PC tiene attivo Secure Boot.',
         'Only the keys written in this program are used.': 'Vengono usate solo le chiavi scritte in questo programma.',
         'Partition {0}: {1}, {2}': 'Partizione {0}: {1}, {2}',
         'Partitions and start': 'Partizioni e avvio',
         'Picture': 'Immagine',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': "Collega una chiavetta USB o un disco USB. L'elenco si aggiorna da solo.",
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Politica {0} delle chiavi radice: {1} chiavi, soglia minima {2}, versioni ritirate: {3}.',
+        'Prepare a USB drive': "Prepara un'unità USB",
         'Read whole, and its own checksums say that it is as it was written.': 'Letto per intero, e i suoi stessi checksum dicono che è come era stato scritto.',
         'Read whole, and the same as that of {0}, which Hades signed.': 'Letto per intero, e uguale a quello di {0}, firmato da Hades.',
         'Read whole, and the same as that of {0}.': 'Letto per intero, e uguale a quello di {0}.',
@@ -14279,24 +19036,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Lettura: {0}% ({1} / {2})',
         'Ready to start from a USB drive': "Pronto per l'avvio da un'unità USB",
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': "Pronto per l'avvio da un'unità USB. Secure Boot è attivo: attiva «Avvia con Secure Boot» in «Altre opzioni» quando la prepari.",
+        'Refresh list': 'Aggiorna elenco',
         'Releases (newest first):': 'Versioni (prima le più recenti):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': "Versioni firmate da LibreELEC Hades, prima le più recenti. L'immagine viene verificata con quell'elenco firmato prima di essere usata.",
         'REMOVE': 'RIMUOVI',
+        'Remove LibreELEC Hades': 'Rimuovi LibreELEC Hades',
+        'Remove LibreELEC Hades from this drive': 'Rimuovi LibreELEC Hades da questa unità',
+        'Remove LibreELEC Hades...': 'Rimuovi LibreELEC Hades...',
+        'Repair': 'Ripara',
+        'Restart into Hades': 'Riavvia in Hades',
         'Restart into LibreELEC Hades': 'Riavvia in LibreELEC Hades',
+        'Restart now': 'Riavvia ora',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': "Riavvia il PC e, appena compare il suo logo, premi il tasto del suo menu di avvio; poi scegli l'unità con LibreELEC Hades.",
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': "Riavvia il PC e, appena compare il suo logo, premi {0} (il tasto del menu di avvio di questo PC); poi scegli l'unità con LibreELEC Hades.",
         'Restart the PC now? (yes/no)': 'Riavviare il PC ora? (sì/no)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': "Riavvia una volta il PC in LibreELEC Hades su un'unità, tramite la voce del menu di avvio del PC che indica la sua partizione (come fa il programma di installazione per Windows: una voce che indica solo il dispositivo non viene usata). Non crea nessuna voce e non cambia nessun ordine di avvio; l'avvio successivo è come sempre.",
+        'Save diagnostics': 'Salva la diagnostica',
+        'Save in': 'Salva in',
+        'Save the diagnostics here': 'Salva qui la diagnostica',
         'Save your work first: the PC restarts at once, and your programs are closed.': 'Prima salva il tuo lavoro: il PC si riavvia subito e i tuoi programmi vengono chiusi.',
+        'SD card': 'Scheda SD',
+        'Secure Boot and diagnostics': 'Secure Boot e diagnostica',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot è disattivato su questo PC al momento: attivalo nel BIOS per avviare LibreELEC Hades con esso.',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot richiede il programma openssl, che questo sistema non ha: installalo (il pacchetto openssl) ed esegui di nuovo questo comando, oppure scrivi senza --secure-boot. Non è stato scritto nulla.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: accetta la chiave al primo avvio',
         'Secure Boot: one step the first time': 'Secure Boot: un passaggio la prima volta',
+        'Serial number: not reported by this drive': 'Numero di serie: non comunicato da questa unità',
+        'Serial number: {0}': 'Numero di serie: {0}',
         'serial {0}': 'serie {0}',
         'Set and read back: the PC restarts now.': 'Impostato e riletto: il PC si riavvia ora.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS e SHA256SUMS.sig accanto a questo file non sono della stessa versione, oppure uno dei due è stato modificato. Metti accanto al file i due della sua versione (scaricali di nuovo, in una cartella a parte) e ripeti il comando.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS o SHA256SUMS.sig accanto a questo file non può essere letto.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig accanto a questo file non è una firma di LibreELEC Hades. Scarica di nuovo la versione.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig accanto a questo file non è stato creato con una chiave di LibreELEC Hades. Scarica di nuovo la versione.',
+        'Signed by Hades and complete': 'Firmata da Hades e completa',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Firmato da LibreELEC Hades: SHA256SUMS lo elenca come {0} (chiave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Firmato da LibreELEC Hades: {0} lo nomina ({1}, {2}).',
         'Sound': 'Audio',
@@ -14306,7 +19079,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': "Avvia il PC da quel disco (il menu di avvio del PC: F8, F11, F12 o Esc, a seconda del produttore). Il primo avvio rende l'archivio grande quanto il disco.",
         'Start with Secure Boot': 'Avvia con Secure Boot',
         'Starting': 'Avvio',
+        'stays as it is': "resta com'è",
         'stereo': 'stereo',
+        'Stop': 'Interrompi',
         'Stopped.': 'Interrotto.',
         'Stopped. The drive is left without a valid system: write it again.': "Interrotto. L'unità resta senza un sistema valido: scrivila di nuovo.",
         'Stopped. What came is kept: run the same download again to go on from there.': 'Interrotto. Ciò che è arrivato è conservato: esegui di nuovo lo stesso download per proseguire da lì.',
@@ -14328,6 +19103,7 @@ TEXTS = {
         'The copy was not made: {0}': 'La copia non è stata fatta: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': "La diagnostica è attiva: LibreELEC Hades conserva ciò che trova nella cartella hades-diag, nella parte dell'unità chiamata LIBREELEC, e non invia nulla da nessuna parte. Per disattivarla, rinomina di nuovo il file DIAG-ON.TXT in DIAG-OFF.TXT lì.",
         'The disk has changed since you chose it. Nothing was written: choose it again.': "Il disco è cambiato da quando l'hai scelto. Non è stato scritto nulla: sceglilo di nuovo.",
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'Si sta lavorando sul disco. Attendi che finisca: se viene interrotto, il disco resta a metà.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'Il disco è vuoto: formattalo con gli strumenti di questo sistema prima di usarlo per altro.',
         'The download failed: {0}': 'Il download non è riuscito: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': "L'unità è cambiata durante la preparazione. Non è stato scritto nulla: ricomincia.",
@@ -14377,6 +19153,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'Il resto viene decodificato ed esce in {0}.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': "Il resto viene decodificato, e l'audio surround esce in Dolby 5.1.",
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': "Il resto dell'unità sarà per le tue impostazioni, i tuoi add-on e la tua libreria, dal primo avvio di Hades.",
+        'The rights of root were not given: nothing was changed.': 'I diritti di root non sono stati concessi: non è stato cambiato nulla.',
         'The signed SHA256SUMS next to this file does not list it.': 'Il SHA256SUMS firmato accanto a questo file non lo elenca.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Il SHA256SUMS firmato accanto a questo file gli dà un altro checksum: è stato modificato. Scaricalo di nuovo.',
         'The start menu of the drive could not be put right: it still names another drive.': "Non è stato possibile correggere il menu di avvio dell'unità: indica ancora un'altra unità.",
@@ -14389,10 +19166,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'La partizione di sistema di quel disco è {0} e quella di questa immagine è {1}: non può essere aggiornato, deve essere installato da zero. Non è stato toccato nulla.',
         'The two copies of its table of files are not the same.': 'Le due copie della sua tabella dei file non sono uguali.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': "Non è stato possibile copiare l'aggiornamento sull'unità: {0}. Non ne è rimasto nulla.",
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': "L'unità USB collegata non può essere usata qui: «Non vedi la tua unità?» ne spiega il motivo.",
         'The whole disk is erased, with these partitions:': "Viene cancellato l'intero disco, con queste partizioni:",
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': "Accanto a questo file c'è un SHA256SUMS.sig, ma non un SHA256SUMS.",
         'There is no drive {0}.': "Non esiste l'unità {0}.",
         'There is no file {0}.': 'Non esiste il file {0}.',
+        'There is no image yet': "Non c'è ancora un'immagine",
         'There is no LibreELEC Hades on {0}.': "Su {0} non c'è LibreELEC Hades.",
         'There is no room for three more entries in the folders of the image.': "Non c'è spazio per altre tre voci nelle cartelle dell'immagine.",
         'There is no SHA256SUMS.sig next to this file.': "Accanto a questo file non c'è nessun SHA256SUMS.sig.",
@@ -14415,15 +19194,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Questa immagine non può avviarsi con Secure Boot: non contiene i programmi di cui Secure Boot ha bisogno (shimx64.efi e mmx64.efi, nella cartella /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': "Questa immagine non può avviarsi con Secure Boot: ha già {0}, quindi è già stata preparata in precedenza per avviarsi con Secure Boot. Usa l'immagine così come è stata scaricata.",
         'This image has its diagnostics on already: what is written from it has them on.': "Questa immagine ha già la diagnostica attiva: ciò che ne viene scritto ce l'ha attiva.",
+        'This image is not signed by LibreELEC Hades': 'Questa immagine non è firmata da LibreELEC Hades',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Questa immagine di LibreELEC Hades non ha una diagnostica da attivare: ne serve una più recente. Non è stato scritto nulla.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': "Questo LibreELEC Hades non si avvia con Secure Boot, e un aggiornamento non lo attiva (per farlo bisogna riscrivere la sua partizione di sistema). Scrivi l'immagine con --secure-boot (cancella l'unità), oppure usa il programma di installazione per Windows. Non è stato modificato nulla.",
         'This Linux system starts from it ({0}).': 'Questo sistema Linux si avvia da essa ({0}).',
         'This Linux system uses it ({0}).': 'Questo sistema Linux la usa ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': "Servono i diritti di root per scrivere su un'unità: eseguilo con sudo.",
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'Servono i diritti di root, e questo sistema non ha una finestra per chiederteli. Scrivi questo in un terminale, e fa la stessa cosa:',
         'This needs the rights of root: run it with sudo.': 'Servono i diritti di root: eseguilo con sudo.',
+        'This PC': 'Questo PC',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': "Non è stato possibile far riconoscere l'unità a questo PC: quando si avvierà con Secure Boot, potrebbe fare una domanda sul computer prima di proseguire.",
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Questo PC non ha accettato la richiesta che fa proporre la chiave dalla schermata blu da sola. Al primo avvio scegli «Enroll key from disk», il disco di Hades, il file HADES-SB.CER, poi «Continue», «Yes» e «Reboot». Non viene chiesto nessun codice.',
         'This PC does not list {0}: there is nothing to forget.': "Questo PC non elenca {0}: non c'è niente da dimenticare.",
+        'This PC has no internal disk other than the one that this system starts from.': 'Questo PC non ha nessun disco interno oltre a quello da cui si avvia questo sistema.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'Questo PC ha un altro disco interno, ma non viene proposto: «Non vedi il tuo disco?» ne spiega il motivo.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'Questo PC ha altri {0} dischi interni, ma nessuno viene proposto: «Non vedi il tuo disco?» ne spiega il motivo.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': "Questo PC conosce l'unità: quando si avvierà con Secure Boot, dimostrerà di essere questa unità, senza chiedere nulla.",
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': "Questo PC non elenca nessuna unità di LibreELEC Hades: non c'è niente da dimenticare.",
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': "Questo PC si avvia alla vecchia maniera (BIOS): qui Hades va su un'unità USB.",
@@ -14436,18 +19221,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Con un adattatore, Hades ha nelle sue impostazioni un test che mostra se arriva.',
         'To continue, type {0}:': 'Per continuare, digita {0}:',
         'To repair it: {0}': 'Per ripararla: {0}',
+        'Tools': 'Strumenti',
+        'Try again': 'Riprova',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': "Accendi la TV e guarda di nuovo: questo si legge da lei. Hades lo legge anche da solo all'avvio.",
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': "Due unità collegate sono copie l'una dell'altra: {0} e {1}. Il PC può confonderle all'avvio.",
         'Unmounted {0}.': '{0} smontato.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': "Scollega l'unità e avvia il PC da essa (il menu di avvio del PC: F8, F11, F12 o Esc, a seconda del produttore). Il primo avvio rende l'archivio grande quanto l'unità.",
         'Unplug the other drive before you restart.': "Scollega l'altra unità prima di riavviare.",
         'UPDATE': 'AGGIORNA',
+        'Update': 'Aggiorna',
+        'Update Hades on a drive from an image': "Aggiorna Hades su un'unità da un'immagine",
+        'Update LibreELEC Hades on this drive': 'Aggiorna LibreELEC Hades su questa unità',
         'Updates LibreELEC Hades on a drive, keeping its settings.': "Aggiorna LibreELEC Hades su un'unità, conservandone le impostazioni.",
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Per aggiornare da Hades servono circa {0} liberi; da questo programma, niente.',
+        'Use this image': 'Usa questa immagine',
         'Use {0}? (yes/no)': 'Usare {0}? (sì/no)',
         'VERSION': 'VERSIONE',
         'What else is on that disk stays as it is.': "Il resto di quel disco resta com'è.",
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Ciò che GitHub ha fornito NON è firmato da LibreELEC Hades e non viene scaricato nulla: {0}',
+        'What is on this drive now is erased': "Ciò che c'è ora su questa unità viene cancellato",
         'What it took out': 'Che cosa ha tolto',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': "Ciò che scrive nel firmware di questo PC, una volta, quando finisce: una richiesta di circa 1 KB perché il programma di avvio di Hades (shim) proponga quella chiave al prossimo avvio di Hades, e la voce di questa unità nell'elenco delle unità di Hades che questo PC avvia (HadesDrives), perché riconosca l'unità al suo primo avvio. Nient'altro: non modifica gli elenchi di Secure Boot del PC (db, KEK, PK, dbx), l'ordine di avvio né l'avvio di un altro sistema, e nulla di esso resta in esecuzione.",
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Ciò che la sua diagnostica aveva salvato (la cartella hades-diag) non ha potuto essere conservato ed è andato perso.',
@@ -14459,6 +19251,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': 'Ciò che è stato riletto di {0} non è ciò che era stato scritto.',
         'What you will have on this PC': 'Che cosa avrai su questo PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Quando parte con Secure Boot, il programma di avvio di Hades (proviene da Debian 13) aggiorna, nel firmware, un elenco che blocca i vecchi boot loader di Linux con difetti noti (precedenti a febbraio 2025). Se questo PC ha un altro Linux con Secure Boot che non è stato aggiornato da allora, aggiornalo prima. Windows non è interessato.',
+        'Where do you want it?': 'Dove lo vuoi?',
         'While it checks, the drive is only read.': "Durante il controllo, l'unità viene solo letta.",
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': "Con --secure-boot l'aggiornamento ha bisogno accanto a sé del manifesto firmato o dell'elenco firmato delle versioni che lo nomina (hades-manifest.json o hades-releases.json, con il suo .sig: ciò che «download --update-file» conserva con esso). SHA256SUMS non basta: LibreELEC Hades con Secure Boot non lo legge, e non installa nient'altro da solo. Non è stato copiato nulla.",
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Con la diagnostica attiva, avvia il PC con Hades, aspetta cinque minuti, spegnilo dal suo menu e torna qui.',
@@ -14517,9 +19310,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('{0} avvio del PC, {1}.', '{0} avvii del PC, {1}.',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0} fino a {1} Hz',
+        '{0}%': '{0}%',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': "{0}, la cartella degli aggiornamenti dell'unità, non è nel suo archivio: lì è montato qualcos'altro. Smontalo prima. Non è stato copiato nulla.",
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}? (sì/no)',
     },
     'pt_br': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '(Um LibreELEC Hades anterior à versão 2.0 não lê essa lista: ele pergunta primeiro na tela.)',
@@ -14533,38 +19328,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: para um LibreELEC Hades que inicia com o Secure Boot: a chave e o certificado dele são verificados, a prova assinada da atualização é exigida e este PC passa a conhecer a unidade. Isso não ativa o Secure Boot: para isso é preciso gravar de novo a partição do sistema dele, o que aqui só o "write" faz.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: ele inicia com o Secure Boot, com uma chave deste PC que é criada aqui e guardada só no armazenamento da unidade (é preciso o programa openssl).',
         '4K up to {0} Hz': '4K até {0} Hz',
+        'A drive that has Hades': 'Uma unidade que tem o Hades',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Uma versão retirada pelo LibreELEC Hades: ela não é gravada',
+        'A request is waiting in the firmware': 'Há uma solicitação aguardando no firmware',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'No firmware deste PC há uma solicitação aguardando a próxima inicialização, para aceitar a chave do Secure Boot de um LibreELEC Hades. Excluir essa solicitação? (sim/não)',
         'A sound bar or a receiver counts here when it is on.': 'Uma soundbar ou um receiver conta aqui quando está ligado.',
         'An update is the .tar file of a release.': 'Uma atualização é o arquivo .tar de uma versão.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Uma atualização foi interrompida: o Hades a conclui, ou volta à anterior, ao iniciar.',
+        'Appearance': 'Aparência',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Consultando o GitHub sobre as versões do LibreELEC Hades...',
+        'Back': 'Voltar',
+        'Cancel': 'Cancelar',
         'Cancelled.': 'Cancelado.',
         'Cancelled. Nothing was changed.': 'Cancelado. Nada foi alterado.',
         'Cancelled. Nothing was copied.': 'Cancelado. Nada foi copiado.',
         'Cancelled. Nothing was written.': 'Cancelado. Nada foi gravado.',
         'Cancelled: give the path of the file.': 'Cancelado: informe o caminho do arquivo.',
+        'Change...': 'Alterar...',
+        'Check again': 'Verificar de novo',
+        'Check and repair': 'Verificar e reparar',
         'Checking the drive...': 'Verificando a unidade...',
+        'Checking the image...': 'Verificando a imagem...',
         'Checking {0}...': 'Verificando {0}...',
         'Checking: {0}% ({1} / {2})': 'Verificação: {0}% ({1} / {2})',
         'Checks a file against the signatures next to it.': 'Verifica um arquivo com as assinaturas ao lado dele.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'Verifica se uma unidade do LibreELEC Hades está inteira; ela é apenas lida. Com a imagem a partir da qual foi gravada, compara as duas.',
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'Verifica se a unidade está inteira, e a conserta sem tocar nas suas configurações',
+        'Choose a folder...': 'Escolher uma pasta...',
+        'Choose another...': 'Escolher outra...',
+        'Close': 'Fechar',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': 'Teclas comuns: ASUS F8 (notebooks Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. O manual do PC informa com certeza.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Conecte a unidade que tem o Hades, e ela aparecerá aqui. Se estiver dentro deste PC, ela é encontrada sozinha.',
         'Connect the TV and look again to see what you get on it.': 'Conecte a TV e olhe de novo para ver o que você terá nela.',
         'CONTINUE': 'CONTINUAR',
         'Copied': 'Copiado',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copia o que o Hades salvou para uma pasta deste PC, também de um disco interno',
+        'Copy': 'Copiar',
+        'Copy an update file to a drive': 'Copiar um arquivo de atualização para uma unidade',
         'Copying...': 'Copiando...',
+        'Dark': 'Escura',
         'Delete the damaged list of this PC? (yes/no)': 'Excluir a lista danificada deste PC? (sim/não)',
+        'Delete the request': 'Excluir a solicitação',
         'Deletes it and leaves its space free': 'Apaga-o e deixa livre o espaço dele',
         'Deleting the Hades partitions...': 'Excluindo as partições do Hades...',
         'DEVICE': 'DISPOSITIVO',
+        'Disks of this PC that are not offered:': 'Discos deste PC que não são oferecidos:',
         'Display': 'Tela',
+        'Do not unplug the drive or turn the PC off while it lasts.': 'Não desconecte a unidade nem desligue o PC enquanto isso durar.',
+        "Don't see your disk?": 'Não vê o seu disco?',
+        "Don't see your drive?": 'Não vê a sua unidade?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Concluído: a unidade saiu da lista deste PC (relida); resta {0} unidade nela.', 'Concluído: a unidade saiu da lista deste PC (relida); restam {0} unidades nela.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Concluído: este PC não lista mais nenhuma unidade do LibreELEC Hades (relida).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': 'Concluído: {0} está na pasta de atualizações da unidade, gravado e relido. Inicie o LibreELEC Hades por ela: ele instala a atualização e reinicia.',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Concluído: {0} gravado e relido, idêntico (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': 'Concluído: {0}, com tamanho e SHA-256 iguais aos da lista assinada.',
+        'Download ({0})': 'Baixar ({0})',
+        'Download LibreELEC Hades': 'Baixar o LibreELEC Hades',
+        'Download...': 'Baixar...',
         'Downloading {0} ({1})...': 'Baixando {0} ({1})...',
         'Downloading: {0}% ({1} / {2})': 'Baixando: {0}% ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'Baixa uma versão do GitHub, verificada com a assinatura dela.',
@@ -14572,28 +19392,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Cada unidade mantém o LibreELEC Hades e tudo o que há nela: só a lista deste PC mudou. Para usar uma unidade para outra coisa, formate-a com as ferramentas deste sistema.',
         'entry “{0}” of the boot menu of the PC': 'entrada "{0}" do menu de inicialização do PC',
         'ERASE': 'APAGAR',
+        'Erase and install': 'Apagar e instalar',
         'Erasing the disk...': 'Apagando o disco...',
         'Every release of the list has been withdrawn.': 'Todas as versões da lista foram retiradas.',
         'Everything is in its place': 'Tudo está no lugar',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Tudo o que há nela será perdido. Digite o nome da unidade ({0}) para apagá-la e gravar a imagem:',
+        'EVERYTHING on this disk will be ERASED': 'TUDO neste disco será APAGADO',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Tudo o que inicia o Hades está no lugar. Das duas cópias da tabela de partições, uma não está inteira.',
         'FILE': 'ARQUIVO',
+        'File (Enter: the newest one that is here or in Downloads):': 'Arquivo (Enter: o mais recente que estiver aqui ou em Downloads):',
         'Films in 3D are seen in 2D on this display': 'Filmes em 3D são vistos em 2D nesta tela',
         'Films in 3D are seen in 3D on this display': 'Filmes em 3D são vistos em 3D nesta tela',
         'Films in Dolby Vision are seen in HDR10.': 'Filmes em Dolby Vision são vistos em HDR10.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Filmes em Dolby Vision são vistos em HDR10. Nesta Radeon, o próprio Dolby Vision é uma opção das configurações, ainda em teste.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Filmes em HDR e Dolby Vision são vistos com as cores adaptadas a esta tela.',
         'FOLDER': 'PASTA',
+        'For the window of this program, install Tk: {0}.': 'Para a janela deste programa, instale o Tk: {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': 'A partir de uma unidade USB, nem este sistema nem seus discos são tocados. Se não for para você, retire a unidade, e pronto.',
         'GitHub could not be asked: {0}': 'Não foi possível consultar o GitHub: {0}',
         'Give the file to check.': 'Informe o arquivo a verificar.',
         'Graphics': 'Vídeo',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'O Hades é feito para PCs com processador Intel ou AMD, e este tem outro: prepare aqui a unidade USB e inicie com ela um desses PCs.',
+        'Hades is ready on your {0}': 'O Hades está pronto em {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'O Hades anotou uma falha neles, e os verifica ao iniciar. Daqui eles não são tocados.',
+        'Hades on your {0}': 'O Hades em {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'O Hades grava na unidade dele o que acontece enquanto funciona, para descobrir por que algo não vai bem.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Se você acabou de conectar a sua, aguarde alguns segundos e clique em "Atualizar lista".',
         'IMAGE': 'IMAGEM',
         'In order, and as Hades left them.': 'Em ordem, e como o Hades os deixou.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'Dentro do PC, o Hades não vê os outros discos NVMe/SATA, como a partir do USB; uma entrada do menu dele os mostra.',
+        'Install': 'Instalar',
+        'Install from scratch...': 'Instalar do zero...',
+        'Install Hades on a drive, erasing it': 'Instalar o Hades em uma unidade, apagando-a',
+        'Install or update Hades': 'Instalar ou atualizar o Hades',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'Instalado dentro do PC, o Hades vê os outros discos somente para leitura. A partir de uma unidade USB, ele não os vê.',
+        'Internal disk': 'Disco interno',
+        'is erased': 'é apagada',
+        'is written again': 'é gravada de novo',
         'It can be repaired': 'Dá para reparar',
         'It can be written.': 'Pode ser gravada.',
         'It depends on the TV': 'Depende da TV',
@@ -14612,6 +19447,7 @@ TEXTS = {
         'It is read only.': 'É somente leitura.',
         'It is too small ({0}; the image needs {1}).': 'É pequeno demais ({0}; a imagem precisa de {1}).',
         'It reads at {0} MB/s.': 'Lê a {0} MB/s.',
+        'It was not completed.': 'Não foi concluída.',
         'It was not read.': 'Não foi lido.',
         'Its files are written again with the repair.': 'Os arquivos dela são gravados de novo com o reparo.',
         'Its partition table cannot be read.': 'A tabela de partições dele não pode ser lida.',
@@ -14619,15 +19455,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Não é possível ler o número de série dele: um disco interno do PC só é gravado quando o número de série o distingue.',
         'Its space is free: the disks program of this system can use it for a partition.': 'O espaço dele está livre: o programa de discos deste sistema pode usá-lo para uma partição.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'A partição do sistema é gravada de novo a partir da imagem. O que você colocou nessa partição por conta própria se perde.',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'A janela dele e o tamanho dela (senão, o da área de trabalho); sem tela, o mesmo no terminal.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'O LibreELEC Hades RETIROU esta versão ({0}): a política dele não permite mais instalá-la (provavelmente um problema de segurança). Use uma mais recente.',
+        'LibreELEC Hades Installer': 'Instalador do LibreELEC Hades',
         'LibreELEC Hades installer for Linux {0}': 'Instalador do LibreELEC Hades para Linux {0}',
         'LibreELEC Hades is removed': 'O LibreELEC Hades foi removido',
         'LibreELEC Hades is updated': 'O LibreELEC Hades está atualizado',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades nela: a versão não pode ser lida aqui',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades nela: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Clara',
+        'Look again': 'Olhar de novo',
+        'Looking at the drives of this PC...': 'Procurando as unidades deste PC...',
+        'Looking at this PC...': 'Olhando este PC...',
         'Looking at what it saved...': 'Vendo o que ele salvou...',
         'Missing or cut short: {0}.': 'Falta ou está incompleto: {0}.',
+        'MMC card': 'Cartão MMC',
+        'More options': 'Mais opções',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'Mais de uma unidade tem o LibreELEC Hades: é usada a que vem primeiro na ordem de inicialização do PC. Desconecte a outra para usar esta.',
         'Name one drive with --to, or every drive with --all.': 'Indique uma unidade com --to, ou todas com --all.',
         'Next: sudo python3 {0} {1} "{2}"': 'Em seguida: sudo python3 {0} {1} "{2}"',
@@ -14637,6 +19481,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'Nenhum outro disco deste PC é tocado.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Ainda não há uma política das chaves raiz publicada: são usadas as chaves escritas neste programa.',
         'No update file was found here: give its path, or download one first ("download").': 'Nenhum arquivo de atualização foi encontrado aqui: informe o caminho dele ou baixe um primeiro ("download").',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Nenhuma das {0} unidades USB conectadas pode ser usada aqui: "Não vê a sua unidade?" explica o motivo.',
+        'None of them changes anything until you say so': 'Nenhuma delas muda nada até você mandar',
         'Not as it was written: {0}.': 'Não está como foi gravado: {0}.',
         'Not offered: {0}': 'Não oferecido: {0}',
         'Not written: {0}': 'Não gravado: {0}',
@@ -14644,6 +19490,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada assinado que o sistema leia cita este arquivo: na próxima inicialização, o LibreELEC Hades pergunta na tela antes de instalá-lo e, com o Secure Boot, não o instala.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Nada foi copiado: o sistema instalaria um desses no lugar deste.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Nada foi enviado. Nenhum filtro é perfeito: olhe os arquivos antes de dá-los a alguém.',
+        'Now, try it': 'Agora, experimente',
+        'Number (Enter: leave):': 'Número (Enter: sair):',
         'Number of the drive (Enter: cancel):': 'Número da unidade (Enter: cancelar):',
         'Number of the release (Enter: the newest):': 'Número da versão (Enter: a mais recente):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'Dos pedaços pequenos de que são feitos os menus e as capas, lê {0} por segundo.',
@@ -14653,14 +19501,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Neste vídeo Intel, o HDR10 sai assim que você o ativa nas configurações do Hades.',
         'On {0}, with your settings as they were. Checked by reading back what was written.': 'Em {0}, com as suas configurações como estavam. Verificado relendo o que foi gravado.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Uma das duas cópias da tabela de partições desse disco não está inteira. Por segurança, nada foi excluído.',
+        'One step in a terminal': 'Um passo em um terminal',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Aqui só foi possível ler uma parte do que esta tela declara: o Hades lê tudo quando inicia.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Só continue se souber de onde ele vem (uma compilação sua, por exemplo). Digite {0} para prosseguir:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Só para essa inicialização: na próxima vez que o PC ligar, ele inicia como sempre. Nada mais do PC é alterado.',
+        'Only if this PC keeps Secure Boot turned on.': 'Só se este PC mantém o Secure Boot ativado.',
         'Only the keys written in this program are used.': 'São usadas apenas as chaves escritas neste programa.',
         'Partition {0}: {1}, {2}': 'Partição {0}: {1}, {2}',
         'Partitions and start': 'Partições e inicialização',
         'Picture': 'Imagem',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'Conecte um pendrive ou um disco USB. A lista se atualiza sozinha.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} das chaves raiz: {1} chaves, piso {2}, versões retiradas: {3}.',
+        'Prepare a USB drive': 'Preparar uma unidade USB',
         'Read whole, and its own checksums say that it is as it was written.': 'Lido por inteiro, e as próprias somas de verificação dizem que está como foi gravado.',
         'Read whole, and the same as that of {0}, which Hades signed.': 'Lido por inteiro, e igual ao de {0}, assinado pelo Hades.',
         'Read whole, and the same as that of {0}.': 'Lido por inteiro, e igual ao de {0}.',
@@ -14668,24 +19520,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Leitura: {0}% ({1} / {2})',
         'Ready to start from a USB drive': 'Pronto para iniciar de uma unidade USB',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'Pronto para iniciar de uma unidade USB. O Secure Boot está ativado: ative "Iniciar com Secure Boot" em "Mais opções" quando a preparar.',
+        'Refresh list': 'Atualizar lista',
         'Releases (newest first):': 'Versões (a mais recente primeiro):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'Versões assinadas pelo LibreELEC Hades, a mais recente primeiro. A imagem é verificada com essa lista assinada antes de ser usada.',
         'REMOVE': 'REMOVER',
+        'Remove LibreELEC Hades': 'Remover o LibreELEC Hades',
+        'Remove LibreELEC Hades from this drive': 'Remover o LibreELEC Hades desta unidade',
+        'Remove LibreELEC Hades...': 'Remover o LibreELEC Hades...',
+        'Repair': 'Reparar',
+        'Restart into Hades': 'Reiniciar no Hades',
         'Restart into LibreELEC Hades': 'Reiniciar no LibreELEC Hades',
+        'Restart now': 'Reiniciar agora',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Reinicie o PC e, assim que o logotipo aparecer, pressione a tecla do menu de inicialização; depois escolha a unidade com o LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Reinicie o PC e, assim que o logotipo aparecer, pressione {0} (a tecla do menu de inicialização deste PC); depois escolha a unidade com o LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Reiniciar o PC agora? (sim/não)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': 'Reinicia o PC uma vez no LibreELEC Hades de uma unidade, pela entrada do menu de inicialização do PC que indica a partição dela (como faz o instalador para Windows: uma entrada que indica só o dispositivo não é usada). Não cria nenhuma entrada nem muda a ordem de inicialização; a inicialização seguinte é como sempre.',
+        'Save diagnostics': 'Salvar o diagnóstico',
+        'Save in': 'Salvar em',
+        'Save the diagnostics here': 'Salvar o diagnóstico aqui',
         'Save your work first: the PC restarts at once, and your programs are closed.': 'Salve seu trabalho antes: o PC reinicia na hora, e seus programas são fechados.',
+        'SD card': 'Cartão SD',
+        'Secure Boot and diagnostics': 'Secure Boot e diagnóstico',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'O Secure Boot está desativado neste PC agora: ative-o no BIOS para iniciar o LibreELEC Hades com ele.',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'O Secure Boot precisa do programa openssl, que este sistema não tem: instale-o (o pacote openssl) e execute isto de novo, ou grave sem --secure-boot. Nada foi gravado.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: aceite a chave na primeira inicialização',
         'Secure Boot: one step the first time': 'Secure Boot: uma etapa na primeira vez',
+        'Serial number: not reported by this drive': 'Número de série: não informado por esta unidade',
+        'Serial number: {0}': 'Número de série: {0}',
         'serial {0}': 'série {0}',
         'Set and read back: the PC restarts now.': 'Definido e relido: o PC reinicia agora.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS e SHA256SUMS.sig ao lado deste arquivo não são da mesma versão, ou um deles foi alterado. Coloque os dois da versão deste arquivo ao lado dele (baixe-os de novo, em uma pasta só deles) e execute o comando de novo.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS ou SHA256SUMS.sig ao lado deste arquivo não pode ser lido.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig ao lado deste arquivo não é uma assinatura do LibreELEC Hades. Baixe a versão de novo.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig ao lado deste arquivo não foi feito com uma chave do LibreELEC Hades. Baixe a versão de novo.',
+        'Signed by Hades and complete': 'Assinada pelo Hades e completa',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Assinado pelo LibreELEC Hades: o SHA256SUMS a lista como {0} (chave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Assinado pelo LibreELEC Hades: {0} a cita ({1}, {2}).',
         'Sound': 'Som',
@@ -14695,7 +19563,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Inicie o PC por esse disco (o menu de inicialização do PC: F8, F11, F12 ou Esc, conforme o fabricante). A primeira inicialização deixa o armazenamento do tamanho do disco.',
         'Start with Secure Boot': 'Iniciar com Secure Boot',
         'Starting': 'Inicialização',
+        'stays as it is': 'fica como está',
         'stereo': 'estéreo',
+        'Stop': 'Parar',
         'Stopped.': 'Interrompido.',
         'Stopped. The drive is left without a valid system: write it again.': 'Interrompido. A unidade ficou sem um sistema válido: grave-a de novo.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Interrompido. O que chegou foi mantido: execute o mesmo download de novo para continuar daí.',
@@ -14717,6 +19587,7 @@ TEXTS = {
         'The copy was not made: {0}': 'A cópia não foi feita: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'O diagnóstico está ativado: o LibreELEC Hades guarda o que encontra na pasta hades-diag, na parte da unidade chamada LIBREELEC, e não envia nada a lugar nenhum. Para desativá-lo, renomeie de novo o arquivo DIAG-ON.TXT para DIAG-OFF.TXT lá.',
         'The disk has changed since you chose it. Nothing was written: choose it again.': 'O disco mudou desde que você o escolheu. Nada foi gravado: escolha-o de novo.',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'O disco está sendo trabalhado. Aguarde o fim: se for interrompido, o disco fica pela metade.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'O disco está vazio: formate-o com as ferramentas deste sistema antes de usá-lo para outra coisa.',
         'The download failed: {0}': 'O download falhou: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'A unidade mudou enquanto era preparada. Nada foi gravado: comece de novo.',
@@ -14766,6 +19637,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'O resto é decodificado e sai em {0}.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'O resto é decodificado, e o som surround sai em Dolby 5.1.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'O resto da unidade será para suas configurações, seus add-ons e sua biblioteca, assim que o Hades iniciar pela primeira vez.',
+        'The rights of root were not given: nothing was changed.': 'Os direitos de root não foram concedidos: nada foi alterado.',
         'The signed SHA256SUMS next to this file does not list it.': 'O SHA256SUMS assinado ao lado deste arquivo não o inclui.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'O SHA256SUMS assinado ao lado deste arquivo informa outra soma de verificação para ele: ele foi alterado. Baixe-o de novo.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Não foi possível corrigir o menu de inicialização da unidade: ele ainda indica outra unidade.',
@@ -14778,10 +19650,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'A partição de sistema desse disco tem {0} e a desta imagem tem {1}: ele não pode ser atualizado, precisa ser instalado do zero. Nada foi tocado.',
         'The two copies of its table of files are not the same.': 'As duas cópias da tabela de arquivos dela não são iguais.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Não foi possível copiar a atualização para a unidade: {0}. Nada dela ficou na unidade.',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'A unidade USB conectada não pode ser usada aqui: "Não vê a sua unidade?" explica o motivo.',
         'The whole disk is erased, with these partitions:': 'O disco inteiro é apagado, com estas partições:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Há um SHA256SUMS.sig ao lado deste arquivo, mas não há SHA256SUMS.',
         'There is no drive {0}.': 'Não existe a unidade {0}.',
         'There is no file {0}.': 'Não existe o arquivo {0}.',
+        'There is no image yet': 'Ainda não há imagem',
         'There is no LibreELEC Hades on {0}.': 'Não há LibreELEC Hades em {0}.',
         'There is no room for three more entries in the folders of the image.': 'Não há espaço para mais três entradas nas pastas da imagem.',
         'There is no SHA256SUMS.sig next to this file.': 'Não há SHA256SUMS.sig ao lado deste arquivo.',
@@ -14804,15 +19678,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Esta imagem não pode iniciar com o Secure Boot: ela não traz os programas de que o Secure Boot precisa (shimx64.efi e mmx64.efi, na pasta /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Esta imagem não pode iniciar com o Secure Boot: ela já tem {0}, então já foi preparada antes para iniciar com o Secure Boot. Use a imagem como ela foi baixada.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Esta imagem já tem o diagnóstico ativado: o que for gravado a partir dela também o terá.',
+        'This image is not signed by LibreELEC Hades': 'Esta imagem não está assinada pelo LibreELEC Hades',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Esta imagem do LibreELEC Hades não tem diagnóstico para ativar: é preciso uma mais recente. Nada foi gravado.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Este LibreELEC Hades não inicia com o Secure Boot, e uma atualização não o ativa (para isso é preciso gravar de novo a partição do sistema dele). Grave a imagem com --secure-boot (isso apaga a unidade) ou use o instalador para Windows. Nada foi alterado.',
         'This Linux system starts from it ({0}).': 'Este sistema Linux inicia por ela ({0}).',
         'This Linux system uses it ({0}).': 'Este sistema Linux a usa ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': 'Isto precisa dos direitos de root para gravar em uma unidade: execute com sudo.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'Isto precisa dos direitos de root, e este sistema não tem uma janela para pedi-los a você. Digite isto em um terminal, que faz o mesmo:',
         'This needs the rights of root: run it with sudo.': 'Isto precisa dos direitos de root: execute com sudo.',
+        'This PC': 'Este PC',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Não foi possível apresentar a unidade a este PC: quando ela iniciar com o Secure Boot, talvez faça uma pergunta no computador antes de continuar.',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Este PC não aceitou a solicitação que faz a tela azul oferecer a chave sozinha. Na primeira inicialização, escolha "Enroll key from disk", o disco do Hades, o arquivo HADES-SB.CER, depois "Continue", "Yes" e "Reboot". Nenhum código é pedido.',
         'This PC does not list {0}: there is nothing to forget.': 'Este PC não lista {0}: não há nada para esquecer.',
+        'This PC has no internal disk other than the one that this system starts from.': 'Este PC não tem nenhum disco interno além daquele em que este sistema inicia.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'Este PC tem mais um disco interno, mas ele não é oferecido: "Não vê o seu disco?" explica o motivo.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'Este PC tem mais {0} discos internos, mas nenhum é oferecido: "Não vê o seu disco?" explica o motivo.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Este PC conhece a unidade: quando ela iniciar com o Secure Boot, vai provar que é esta unidade, sem perguntar nada.',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Este PC não lista nenhuma unidade do LibreELEC Hades: não há nada para esquecer.',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': 'Este PC inicia do jeito antigo (BIOS): aqui o Hades vai em uma unidade USB.',
@@ -14825,18 +19705,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Com um adaptador, o Hades tem um teste nas configurações que mostra se ele chega.',
         'To continue, type {0}:': 'Para continuar, digite {0}:',
         'To repair it: {0}': 'Para repará-la: {0}',
+        'Tools': 'Ferramentas',
+        'Try again': 'Tentar de novo',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Ligue a TV e olhe de novo: isto é lido dela. O Hades também lê isso sozinho ao iniciar.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Duas unidades conectadas são cópias uma da outra: {0} e {1}. O PC pode confundi-las ao iniciar.',
         'Unmounted {0}.': '{0} desmontado.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Desconecte a unidade e inicie o PC por ela (o menu de inicialização do PC: F8, F11, F12 ou Esc, conforme o fabricante). A primeira inicialização deixa o armazenamento do tamanho da unidade.',
         'Unplug the other drive before you restart.': 'Desconecte a outra unidade antes de reiniciar.',
         'UPDATE': 'ATUALIZAR',
+        'Update': 'Atualizar',
+        'Update Hades on a drive from an image': 'Atualizar o Hades em uma unidade a partir de uma imagem',
+        'Update LibreELEC Hades on this drive': 'Atualizar o LibreELEC Hades nesta unidade',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Atualiza o LibreELEC Hades em uma unidade, mantendo as configurações dele.',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Atualizar a partir do Hades precisa de cerca de {0} livres; a partir deste programa, nada.',
+        'Use this image': 'Usar esta imagem',
         'Use {0}? (yes/no)': 'Usar {0}? (sim/não)',
         'VERSION': 'VERSÃO',
         'What else is on that disk stays as it is.': 'O resto desse disco fica como está.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'O que o GitHub entregou NÃO está assinado pelo LibreELEC Hades, e nada é baixado: {0}',
+        'What is on this drive now is erased': 'O que há agora nesta unidade é apagado',
         'What it took out': 'O que ele retirou',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'O que ele grava no firmware deste PC, uma vez, ao terminar: uma solicitação de cerca de 1 KB para o programa de inicialização do Hades (shim) oferecer essa chave na próxima inicialização do Hades, e a entrada desta unidade na lista das unidades do Hades que este PC inicia (HadesDrives), para que ele reconheça a unidade na primeira inicialização. Nada mais: ele não altera as listas do Secure Boot do PC (db, KEK, PK, dbx), a ordem de inicialização nem a inicialização de outro sistema, e nada dele continua em execução.',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'O que o diagnóstico dele tinha salvo (a pasta hades-diag) não pôde ser mantido e foi perdido.',
@@ -14848,6 +19735,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': 'O que foi lido de volta de {0} não é o que foi gravado.',
         'What you will have on this PC': 'O que você terá neste PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Quando inicia com o Secure Boot, o programa de inicialização do Hades (vem do Debian 13) atualiza, no firmware, uma lista que bloqueia gerenciadores de inicialização antigos do Linux com falhas conhecidas (anteriores a fevereiro de 2025). Se este PC tem outro Linux com Secure Boot que não é atualizado desde então, atualize-o antes. O Windows não é afetado.',
+        'Where do you want it?': 'Onde você quer?',
         'While it checks, the drive is only read.': 'Durante a verificação, a unidade é apenas lida.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': 'Com --secure-boot, a atualização precisa ter ao lado o manifesto assinado ou a lista assinada de versões que a cita (hades-manifest.json ou hades-releases.json, com o .sig: o que o "download --update-file" guarda com ela). SHA256SUMS não basta: o LibreELEC Hades com o Secure Boot não o lê e não instala mais nada sozinho. Nada foi copiado.',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Com o diagnóstico ativado, inicie o PC com o Hades, espere cinco minutos, desligue-o pelo menu dele e volte aqui.',
@@ -14906,9 +19794,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('{0} inicialização do PC, {1}.', '{0} inicializações do PC, {1}.',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0} até {1} Hz',
+        '{0}%': '{0}%',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}, a pasta de atualizações da unidade, não está no armazenamento dela: há algo montado ali. Desmonte-o primeiro. Nada foi copiado.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}? (sim/não)',
     },
     'pt_pt': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '(Um LibreELEC Hades anterior à versão 2.0 não lê esta lista: pergunta primeiro no ecrã.)',
@@ -14922,38 +19812,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: para um LibreELEC Hades que arranca com o Secure Boot: a chave e o certificado dele são verificados, a prova assinada da atualização é exigida e este PC fica a conhecer a unidade. Não ativa o Secure Boot: para isso é preciso voltar a gravar a partição do sistema dele, e aqui só o "write" o faz.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: arranca com o Secure Boot, com uma chave deste PC que é criada aqui e guardada só no armazenamento da unidade (é preciso o programa openssl).',
         '4K up to {0} Hz': '4K até {0} Hz',
+        'A drive that has Hades': 'Uma unidade que tem o Hades',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Uma versão retirada pelo LibreELEC Hades: não é gravada',
+        'A request is waiting in the firmware': 'Está um pedido à espera no firmware',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'No firmware deste PC está um pedido à espera do próximo arranque, para aceitar a chave do Secure Boot de um LibreELEC Hades. Eliminar esse pedido? (sim/não)',
         'A sound bar or a receiver counts here when it is on.': 'Uma barra de som ou um recetor conta aqui quando está ligado.',
         'An update is the .tar file of a release.': 'Uma atualização é o ficheiro .tar de uma versão.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Uma atualização ficou a meio: o Hades conclui-a, ou volta à anterior, ao arrancar.',
+        'Appearance': 'Aspeto',
         'Asking GitHub for the releases of LibreELEC Hades...': 'A consultar o GitHub sobre as versões do LibreELEC Hades...',
+        'Back': 'Voltar',
+        'Cancel': 'Cancelar',
         'Cancelled.': 'Cancelado.',
         'Cancelled. Nothing was changed.': 'Cancelado. Não foi alterado nada.',
         'Cancelled. Nothing was copied.': 'Cancelado. Não foi copiado nada.',
         'Cancelled. Nothing was written.': 'Cancelado. Não foi gravado nada.',
         'Cancelled: give the path of the file.': 'Cancelado: indique o caminho do ficheiro.',
+        'Change...': 'Alterar...',
+        'Check again': 'Verificar de novo',
+        'Check and repair': 'Verificar e reparar',
         'Checking the drive...': 'A verificar a unidade...',
+        'Checking the image...': 'A verificar a imagem...',
         'Checking {0}...': 'A verificar {0}...',
         'Checking: {0}% ({1} / {2})': 'Verificação: {0}% ({1} / {2})',
         'Checks a file against the signatures next to it.': 'Verifica um ficheiro com as assinaturas que estão junto dele.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'Verifica se uma unidade do LibreELEC Hades está inteira; esta é apenas lida. Com a imagem a partir da qual foi escrita, compara as duas.',
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'Verifica se a unidade está inteira, e repara-a sem tocar nas suas definições',
+        'Choose a folder...': 'Escolher uma pasta...',
+        'Choose another...': 'Escolher outra...',
+        'Close': 'Fechar',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': 'Teclas comuns: ASUS F8 (portáteis Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. O manual do PC indica-o com certeza.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Ligue a unidade que tem o Hades, e ela aparecerá aqui. Se estiver dentro deste PC, é encontrada sozinha.',
         'Connect the TV and look again to see what you get on it.': 'Ligue a TV e veja de novo para saber o que terá nela.',
         'CONTINUE': 'CONTINUAR',
         'Copied': 'Copiado',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Copia o que o Hades guardou para uma pasta deste PC, também de um disco interno',
+        'Copy': 'Copiar',
+        'Copy an update file to a drive': 'Copiar um ficheiro de atualização para uma unidade',
         'Copying...': 'A copiar...',
+        'Dark': 'Escuro',
         'Delete the damaged list of this PC? (yes/no)': 'Eliminar a lista danificada deste PC? (sim/não)',
+        'Delete the request': 'Eliminar o pedido',
         'Deletes it and leaves its space free': 'Apaga-o e deixa livre o espaço dele',
         'Deleting the Hades partitions...': 'A eliminar as partições do Hades...',
         'DEVICE': 'DISPOSITIVO',
+        'Disks of this PC that are not offered:': 'Discos deste PC que não são oferecidos:',
         'Display': 'Ecrã',
+        'Do not unplug the drive or turn the PC off while it lasts.': 'Não retire a unidade nem desligue o PC enquanto isto durar.',
+        "Don't see your disk?": 'Não vê o seu disco?',
+        "Don't see your drive?": 'Não vê a sua unidade?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Concluído: a unidade saiu da lista deste PC (relida); fica {0} unidade nela.', 'Concluído: a unidade saiu da lista deste PC (relida); ficam {0} unidades nela.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Concluído: este PC já não lista nenhuma unidade do LibreELEC Hades (relida).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': 'Concluído: {0} está na pasta de atualizações da unidade, gravado e relido. Inicie o LibreELEC Hades a partir dela: instala a atualização e reinicia.',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Concluído: {0} gravado e relido, idêntico (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': 'Concluído: {0}, com o tamanho e o SHA-256 da lista assinada.',
+        'Download ({0})': 'Transferir ({0})',
+        'Download LibreELEC Hades': 'Transferir o LibreELEC Hades',
+        'Download...': 'Transferir...',
         'Downloading {0} ({1})...': 'A transferir {0} ({1})...',
         'Downloading: {0}% ({1} / {2})': 'A transferir: {0}% ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'Transfere uma versão do GitHub, verificada com a respetiva assinatura.',
@@ -14961,28 +19876,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Cada unidade mantém o LibreELEC Hades e tudo o que contém: só mudou a lista deste PC. Para usar uma unidade para outra coisa, formate-a com as ferramentas deste sistema.',
         'entry “{0}” of the boot menu of the PC': 'entrada "{0}" do menu de arranque do PC',
         'ERASE': 'APAGAR',
+        'Erase and install': 'Apagar e instalar',
         'Erasing the disk...': 'A apagar o disco...',
         'Every release of the list has been withdrawn.': 'Todas as versões da lista foram retiradas.',
         'Everything is in its place': 'Está tudo no sítio',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Tudo o que ela contém será perdido. Escreva o nome da unidade ({0}) para a apagar e gravar a imagem:',
+        'EVERYTHING on this disk will be ERASED': 'TUDO neste disco será APAGADO',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Tudo o que arranca o Hades está no sítio. Das duas cópias da tabela de partições, uma não está inteira.',
         'FILE': 'FICHEIRO',
+        'File (Enter: the newest one that is here or in Downloads):': 'Ficheiro (Enter: o mais recente que estiver aqui ou em Transferências):',
         'Films in 3D are seen in 2D on this display': 'Os filmes em 3D veem-se em 2D neste ecrã',
         'Films in 3D are seen in 3D on this display': 'Os filmes em 3D veem-se em 3D neste ecrã',
         'Films in Dolby Vision are seen in HDR10.': 'Os filmes em Dolby Vision veem-se em HDR10.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Os filmes em Dolby Vision veem-se em HDR10. Nesta Radeon, o próprio Dolby Vision é uma opção das definições, ainda em teste.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Os filmes em HDR e Dolby Vision veem-se com as cores adaptadas a este ecrã.',
         'FOLDER': 'PASTA',
+        'For the window of this program, install Tk: {0}.': 'Para a janela deste programa, instale o Tk: {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': 'A partir de uma unidade USB, nem este sistema nem os seus discos são tocados. Se não for para si, retire a unidade, e pronto.',
         'GitHub could not be asked: {0}': 'Não foi possível consultar o GitHub: {0}',
         'Give the file to check.': 'Indique o ficheiro a verificar.',
         'Graphics': 'Gráficos',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'O Hades é feito para PCs com processador Intel ou AMD, e este tem outro: prepare aqui a unidade USB e arranque com ela um desses PCs.',
+        'Hades is ready on your {0}': 'O Hades está pronto em {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'O Hades anotou uma falha neles, e verifica-os ao arrancar. Daqui não são tocados.',
+        'Hades on your {0}': 'O Hades em {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'O Hades escreve na unidade dele o que acontece enquanto funciona, para descobrir porque é que algo não está bem.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Se acabou de ligar a sua, aguarde alguns segundos e clique em "Atualizar lista".',
         'IMAGE': 'IMAGEM',
         'In order, and as Hades left them.': 'Em ordem, e como o Hades os deixou.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'Dentro do PC, o Hades não vê os outros discos NVMe/SATA, tal como a partir de USB; uma entrada do seu menu mostra-os.',
+        'Install': 'Instalar',
+        'Install from scratch...': 'Instalar de raiz...',
+        'Install Hades on a drive, erasing it': 'Instalar o Hades numa unidade, apagando-a',
+        'Install or update Hades': 'Instalar ou atualizar o Hades',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'Instalado dentro do PC, o Hades vê os outros discos só de leitura. A partir de uma unidade USB, não os vê.',
+        'Internal disk': 'Disco interno',
+        'is erased': 'é apagada',
+        'is written again': 'é escrita de novo',
         'It can be repaired': 'Pode ser reparado',
         'It can be written.': 'Pode ser gravada.',
         'It depends on the TV': 'Depende da TV',
@@ -15001,6 +19931,7 @@ TEXTS = {
         'It is read only.': 'É só de leitura.',
         'It is too small ({0}; the image needs {1}).': 'É demasiado pequeno ({0}; a imagem precisa de {1}).',
         'It reads at {0} MB/s.': 'Lê a {0} MB/s.',
+        'It was not completed.': 'Não foi concluída.',
         'It was not read.': 'Não foi lido.',
         'Its files are written again with the repair.': 'Os ficheiros dela são escritos de novo com a reparação.',
         'Its partition table cannot be read.': 'A sua tabela de partições não pode ser lida.',
@@ -15008,15 +19939,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Não é possível ler o respetivo número de série: um disco interno do PC só é gravado quando o número de série o distingue.',
         'Its space is free: the disks program of this system can use it for a partition.': 'O espaço dele está livre: o programa de discos deste sistema pode usá-lo para uma partição.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'A partição do sistema é escrita de novo a partir da imagem. O que colocou nessa partição por sua conta perde-se.',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'A janela dele e o respetivo tamanho (senão, o do ambiente de trabalho); sem ecrã, o mesmo no terminal.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'O LibreELEC Hades RETIROU esta versão ({0}): a sua política já não permite instalá-la (provavelmente um problema de segurança). Use uma mais recente.',
+        'LibreELEC Hades Installer': 'Instalador do LibreELEC Hades',
         'LibreELEC Hades installer for Linux {0}': 'Instalador do LibreELEC Hades para Linux {0}',
         'LibreELEC Hades is removed': 'O LibreELEC Hades foi removido',
         'LibreELEC Hades is updated': 'O LibreELEC Hades está atualizado',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades nela: a versão não pode ser lida aqui',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades nela: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Claro',
+        'Look again': 'Ver de novo',
+        'Looking at the drives of this PC...': 'A procurar as unidades deste PC...',
+        'Looking at this PC...': 'A ver este PC...',
         'Looking at what it saved...': 'A ver o que guardou...',
         'Missing or cut short: {0}.': 'Falta ou está incompleto: {0}.',
+        'MMC card': 'Cartão MMC',
+        'More options': 'Mais opções',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'Mais do que uma unidade tem o LibreELEC Hades: é usada a que vem primeiro na ordem de arranque do PC. Retire a outra para usar esta.',
         'Name one drive with --to, or every drive with --all.': 'Indique uma unidade com --to, ou todas com --all.',
         'Next: sudo python3 {0} {1} "{2}"': 'A seguir: sudo python3 {0} {1} "{2}"',
@@ -15026,6 +19965,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'Nenhum outro disco deste PC é tocado.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Ainda não há nenhuma política das chaves de raiz publicada: são usadas as chaves escritas neste programa.',
         'No update file was found here: give its path, or download one first ("download").': 'Não foi encontrado aqui nenhum ficheiro de atualização: indique o caminho dele ou transfira um primeiro ("download").',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Nenhuma das {0} unidades USB ligadas pode ser usada aqui: "Não vê a sua unidade?" explica porquê.',
+        'None of them changes anything until you say so': 'Nenhuma muda nada até o dizer',
         'Not as it was written: {0}.': 'Não está como foi escrito: {0}.',
         'Not offered: {0}': 'Não oferecido: {0}',
         'Not written: {0}': 'Não gravado: {0}',
@@ -15033,6 +19974,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada assinado que o sistema leia refere este ficheiro: no próximo arranque, o LibreELEC Hades pergunta no ecrã antes de o instalar e, com o Secure Boot, não o instala.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Não foi copiado nada: o sistema instalaria uma dessas em vez desta.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Nada foi enviado. Nenhum filtro é perfeito: veja os ficheiros antes de os dar a alguém.',
+        'Now, try it': 'Agora, experimente',
+        'Number (Enter: leave):': 'Número (Enter: sair):',
         'Number of the drive (Enter: cancel):': 'Número da unidade (Enter: cancelar):',
         'Number of the release (Enter: the newest):': 'Número da versão (Enter: a mais recente):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'Dos pedaços pequenos de que são feitos os menus e as capas, lê {0} por segundo.',
@@ -15042,14 +19985,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Nestes gráficos Intel, o HDR10 sai assim que o ativar nas definições do Hades.',
         'On {0}, with your settings as they were. Checked by reading back what was written.': 'Em {0}, com as suas definições como estavam. Verificado a reler o que foi gravado.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Uma das duas cópias da tabela de partições desse disco não está inteira. Por segurança, não foi eliminado nada.',
+        'One step in a terminal': 'Um passo num terminal',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Aqui só foi possível ler uma parte do que este ecrã declara: o Hades lê tudo quando arranca.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Só continue se souber de onde vem (uma compilação sua, por exemplo). Escreva {0} para prosseguir:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Apenas para esse arranque: da próxima vez que o PC arrancar, arranca como sempre. Nada mais do PC é alterado.',
+        'Only if this PC keeps Secure Boot turned on.': 'Só se este PC mantém o Secure Boot ativado.',
         'Only the keys written in this program are used.': 'São usadas apenas as chaves escritas neste programa.',
         'Partition {0}: {1}, {2}': 'Partição {0}: {1}, {2}',
         'Partitions and start': 'Partições e arranque',
         'Picture': 'Imagem',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'Ligue uma pen USB ou um disco USB. A lista atualiza-se sozinha.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} das chaves de raiz: {1} chaves, mínimo {2}, versões retiradas: {3}.',
+        'Prepare a USB drive': 'Preparar uma unidade USB',
         'Read whole, and its own checksums say that it is as it was written.': 'Lido por inteiro, e as próprias somas de verificação dizem que está como foi escrito.',
         'Read whole, and the same as that of {0}, which Hades signed.': 'Lido por inteiro, e igual ao de {0}, assinado pelo Hades.',
         'Read whole, and the same as that of {0}.': 'Lido por inteiro, e igual ao de {0}.',
@@ -15057,24 +20004,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Leitura: {0}% ({1} / {2})',
         'Ready to start from a USB drive': 'Pronto para arrancar de uma unidade USB',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'Pronto para arrancar de uma unidade USB. O Secure Boot está ativado: ative "Arrancar com Secure Boot" em "Mais opções" quando a preparar.',
+        'Refresh list': 'Atualizar lista',
         'Releases (newest first):': 'Versões (as mais recentes primeiro):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'Versões assinadas pelo LibreELEC Hades, as mais recentes primeiro. A imagem é verificada com essa lista assinada antes de ser usada.',
         'REMOVE': 'REMOVER',
+        'Remove LibreELEC Hades': 'Remover o LibreELEC Hades',
+        'Remove LibreELEC Hades from this drive': 'Remover o LibreELEC Hades desta unidade',
+        'Remove LibreELEC Hades...': 'Remover o LibreELEC Hades...',
+        'Repair': 'Reparar',
+        'Restart into Hades': 'Reiniciar no Hades',
         'Restart into LibreELEC Hades': 'Reiniciar no LibreELEC Hades',
+        'Restart now': 'Reiniciar agora',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Reinicie o PC e, assim que o logótipo aparecer, prima a tecla do menu de arranque; depois escolha a unidade com o LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Reinicie o PC e, assim que o logótipo aparecer, prima {0} (a tecla do menu de arranque deste PC); depois escolha a unidade com o LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Reiniciar o PC agora? (sim/não)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': 'Reinicia o PC uma vez no LibreELEC Hades de uma unidade, através da entrada do menu de arranque do PC que indica a respetiva partição (tal como o instalador para Windows: uma entrada que indica apenas o dispositivo não é usada). Não cria nenhuma entrada nem altera a ordem de arranque; o arranque seguinte é como sempre.',
+        'Save diagnostics': 'Guardar os diagnósticos',
+        'Save in': 'Guardar em',
+        'Save the diagnostics here': 'Guardar aqui os diagnósticos',
         'Save your work first: the PC restarts at once, and your programs are closed.': 'Guarde primeiro o seu trabalho: o PC reinicia de imediato, e os seus programas são fechados.',
+        'SD card': 'Cartão SD',
+        'Secure Boot and diagnostics': 'Secure Boot e diagnósticos',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'O Secure Boot está desativado neste PC neste momento: ative-o na BIOS para arrancar o LibreELEC Hades com ele.',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'O Secure Boot precisa do programa openssl, que este sistema não tem: instale-o (o pacote openssl) e volte a executar isto, ou grave sem --secure-boot. Não foi gravado nada.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: aceite a chave no primeiro arranque',
         'Secure Boot: one step the first time': 'Secure Boot: um passo na primeira vez',
+        'Serial number: not reported by this drive': 'Número de série: não comunicado por esta unidade',
+        'Serial number: {0}': 'Número de série: {0}',
         'serial {0}': 'série {0}',
         'Set and read back: the PC restarts now.': 'Definido e relido: o PC reinicia agora.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS e SHA256SUMS.sig junto deste ficheiro não são da mesma versão, ou um deles foi alterado. Coloque os dois da versão deste ficheiro junto dele (transfira-os de novo, para uma pasta só deles) e execute o comando de novo.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS ou SHA256SUMS.sig junto deste ficheiro não pode ser lido.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig junto deste ficheiro não é uma assinatura do LibreELEC Hades. Transfira a versão de novo.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig junto deste ficheiro não foi feito com uma chave do LibreELEC Hades. Transfira a versão de novo.',
+        'Signed by Hades and complete': 'Assinada pelo Hades e completa',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Assinado pelo LibreELEC Hades: o SHA256SUMS lista-a como {0} (chave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Assinado pelo LibreELEC Hades: {0} refere-a ({1}, {2}).',
         'Sound': 'Som',
@@ -15084,7 +20047,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Arranque o PC a partir desse disco (o menu de arranque do PC: F8, F11, F12 ou Esc, consoante o fabricante). O primeiro arranque dá ao armazenamento o tamanho do disco.',
         'Start with Secure Boot': 'Arrancar com Secure Boot',
         'Starting': 'Arranque',
+        'stays as it is': 'fica como está',
         'stereo': 'estéreo',
+        'Stop': 'Parar',
         'Stopped.': 'Interrompido.',
         'Stopped. The drive is left without a valid system: write it again.': 'Interrompido. A unidade ficou sem um sistema válido: grave-a de novo.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Interrompido. O que chegou foi mantido: execute a mesma transferência de novo para continuar daí.',
@@ -15106,6 +20071,7 @@ TEXTS = {
         'The copy was not made: {0}': 'A cópia não foi feita: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Os diagnósticos estão ativados: o LibreELEC Hades guarda o que encontra na pasta hades-diag, na parte da unidade chamada LIBREELEC, e não envia nada para lado nenhum. Para os desativar, volte a dar ao ficheiro DIAG-ON.TXT o nome DIAG-OFF.TXT, lá.',
         'The disk has changed since you chose it. Nothing was written: choose it again.': 'O disco mudou desde que o escolheu. Não foi gravado nada: escolha-o de novo.',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'Está a ser feito trabalho no disco. Aguarde até terminar: se for interrompido, o disco fica a meio.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'O disco está vazio: formate-o com as ferramentas deste sistema antes de o usar para outra coisa.',
         'The download failed: {0}': 'A transferência falhou: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'A unidade mudou enquanto era preparada. Não foi gravado nada: comece de novo.',
@@ -15155,6 +20121,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'O resto é descodificado e sai em {0}.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'O resto é descodificado, e o som surround sai em Dolby 5.1.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'O resto da unidade será para as suas definições, os seus add-ons e a sua biblioteca, assim que o Hades arrancar pela primeira vez.',
+        'The rights of root were not given: nothing was changed.': 'Os direitos de root não foram concedidos: não foi alterado nada.',
         'The signed SHA256SUMS next to this file does not list it.': 'O SHA256SUMS assinado junto deste ficheiro não o inclui.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'O SHA256SUMS assinado junto deste ficheiro dá-lhe outra soma de verificação: foi alterado. Transfira-o de novo.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Não foi possível corrigir o menu de arranque da unidade: ainda indica outra unidade.',
@@ -15167,10 +20134,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'A partição de sistema desse disco tem {0} e a desta imagem tem {1}: não pode ser atualizado, tem de ser instalado de raiz. Não foi tocado em nada.',
         'The two copies of its table of files are not the same.': 'As duas cópias da tabela de ficheiros dela não são iguais.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Não foi possível copiar a atualização para a unidade: {0}. Não ficou nada dela.',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'A unidade USB ligada não pode ser usada aqui: "Não vê a sua unidade?" explica porquê.',
         'The whole disk is erased, with these partitions:': 'O disco inteiro é apagado, com estas partições:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Junto deste ficheiro há um SHA256SUMS.sig, mas não há SHA256SUMS.',
         'There is no drive {0}.': 'Não existe a unidade {0}.',
         'There is no file {0}.': 'Não existe o ficheiro {0}.',
+        'There is no image yet': 'Ainda não há imagem',
         'There is no LibreELEC Hades on {0}.': 'Não existe LibreELEC Hades em {0}.',
         'There is no room for three more entries in the folders of the image.': 'Não há espaço para mais três entradas nas pastas da imagem.',
         'There is no SHA256SUMS.sig next to this file.': 'Não há nenhum SHA256SUMS.sig junto deste ficheiro.',
@@ -15193,15 +20162,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Esta imagem não pode arrancar com o Secure Boot: não traz os programas de que o Secure Boot precisa (shimx64.efi e mmx64.efi, na pasta /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Esta imagem não pode arrancar com o Secure Boot: já tem {0}, por isso já foi preparada antes para arrancar com o Secure Boot. Use a imagem tal como foi transferida.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Esta imagem já tem os diagnósticos ativados: o que for gravado a partir dela também os tem.',
+        'This image is not signed by LibreELEC Hades': 'Esta imagem não está assinada pelo LibreELEC Hades',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Esta imagem do LibreELEC Hades não tem diagnósticos para ativar: é preciso uma mais recente. Não foi gravado nada.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Este LibreELEC Hades não arranca com o Secure Boot, e uma atualização não o ativa (para isso é preciso voltar a gravar a partição do sistema dele). Grave a imagem com --secure-boot (apaga a unidade) ou utilize o instalador para Windows. Não foi alterado nada.',
         'This Linux system starts from it ({0}).': 'Este sistema Linux arranca a partir dela ({0}).',
         'This Linux system uses it ({0}).': 'Este sistema Linux usa-a ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': 'Isto precisa dos direitos de root para gravar numa unidade: execute com sudo.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'Isto precisa dos direitos de root, e este sistema não tem uma janela para lhos pedir. Escreva isto num terminal, que faz o mesmo:',
         'This needs the rights of root: run it with sudo.': 'Isto precisa dos direitos de root: execute com sudo.',
+        'This PC': 'Este PC',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Não foi possível dar a conhecer a unidade a este PC: quando arrancar com o Secure Boot, pode fazer uma pergunta no computador antes de continuar.',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Este PC não aceitou o pedido que faz o ecrã azul oferecer a chave sozinho. No primeiro arranque, escolha "Enroll key from disk", o disco do Hades, o ficheiro HADES-SB.CER, depois "Continue", "Yes" e "Reboot". Não é pedido nenhum código.',
         'This PC does not list {0}: there is nothing to forget.': 'Este PC não lista {0}: não há nada para esquecer.',
+        'This PC has no internal disk other than the one that this system starts from.': 'Este PC não tem nenhum disco interno além daquele em que este sistema arranca.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'Este PC tem mais um disco interno, mas não é oferecido: "Não vê o seu disco?" explica porquê.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'Este PC tem mais {0} discos internos, mas nenhum é oferecido: "Não vê o seu disco?" explica porquê.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Este PC conhece a unidade: quando arrancar com o Secure Boot, prova que é esta unidade, sem perguntar nada.',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Este PC não lista nenhuma unidade do LibreELEC Hades: não há nada para esquecer.',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': 'Este PC arranca à antiga (BIOS): aqui o Hades vai numa unidade USB.',
@@ -15214,18 +20189,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Com um adaptador, o Hades tem um teste nas definições que mostra se chega.',
         'To continue, type {0}:': 'Para continuar, escreva {0}:',
         'To repair it: {0}': 'Para a reparar: {0}',
+        'Tools': 'Ferramentas',
+        'Try again': 'Tentar de novo',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Ligue a TV e veja de novo: isto é lido dela. O Hades também o lê sozinho ao arrancar.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Duas unidades ligadas são cópias uma da outra: {0} e {1}. O PC pode confundi-las ao arrancar.',
         'Unmounted {0}.': '{0} desmontado.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Retire a unidade e arranque o PC a partir dela (o menu de arranque do PC: F8, F11, F12 ou Esc, consoante o fabricante). O primeiro arranque dá ao armazenamento o tamanho da unidade.',
         'Unplug the other drive before you restart.': 'Desligue a outra unidade antes de reiniciar.',
         'UPDATE': 'ATUALIZAR',
+        'Update': 'Atualizar',
+        'Update Hades on a drive from an image': 'Atualizar o Hades numa unidade a partir de uma imagem',
+        'Update LibreELEC Hades on this drive': 'Atualizar o LibreELEC Hades nesta unidade',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Atualiza o LibreELEC Hades numa unidade, mantendo as respetivas definições.',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Atualizar a partir do Hades precisa de cerca de {0} livres; a partir deste programa, nada.',
+        'Use this image': 'Usar esta imagem',
         'Use {0}? (yes/no)': 'Usar {0}? (sim/não)',
         'VERSION': 'VERSÃO',
         'What else is on that disk stays as it is.': 'O resto desse disco fica como está.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'O que o GitHub devolveu NÃO está assinado pelo LibreELEC Hades, e não é transferido nada: {0}',
+        'What is on this drive now is erased': 'O que esta unidade tem agora é apagado',
         'What it took out': 'O que retirou',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'O que escreve no firmware deste PC, uma vez, quando acaba: um pedido de cerca de 1 KB para o programa de arranque do Hades (shim) oferecer essa chave no próximo arranque do Hades, e a entrada desta unidade na lista das unidades do Hades que este PC arranca (HadesDrives), para que reconheça a unidade no primeiro arranque. Nada mais: não altera as listas do Secure Boot do PC (db, KEK, PK, dbx), a ordem de arranque nem o arranque de outro sistema, e nada dele fica em execução.',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'O que os diagnósticos dele tinham guardado (a pasta hades-diag) não pôde ser mantido e perdeu-se.',
@@ -15237,6 +20219,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': 'O que foi lido de volta de {0} não é o que foi escrito.',
         'What you will have on this PC': 'O que terá neste PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Quando arranca com o Secure Boot, o programa de arranque do Hades (vem do Debian 13) atualiza, no firmware, uma lista que bloqueia gestores de arranque antigos do Linux com falhas conhecidas (anteriores a fevereiro de 2025). Se este PC tem outro Linux com Secure Boot que não é atualizado desde então, atualize-o primeiro. O Windows não é afetado.',
+        'Where do you want it?': 'Onde o quer?',
         'While it checks, the drive is only read.': 'Durante a verificação, a unidade é apenas lida.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': 'Com --secure-boot, a atualização precisa de ter ao lado o manifesto assinado ou a lista assinada de versões que a refere (hades-manifest.json ou hades-releases.json, com o .sig: o que o "download --update-file" guarda com ela). SHA256SUMS não chega: o LibreELEC Hades com o Secure Boot não o lê e não instala mais nada sozinho. Não foi copiado nada.',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Com os diagnósticos ativados, arranque o PC com o Hades, espere cinco minutos, desligue-o pelo menu dele e volte aqui.',
@@ -15295,9 +20278,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('{0} arranque do PC, {1}.', '{0} arranques do PC, {1}.',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0} até {1} Hz',
+        '{0}%': '{0}%',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}, a pasta de atualizações da unidade, não está no armazenamento dela: há algo montado aí. Desmonte-o primeiro. Não foi copiado nada.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}? (sim/não)',
     },
     'nl': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '(Een LibreELEC Hades ouder dan 2.0 leest die lijst niet: het vraagt eerst op zijn scherm.)',
@@ -15311,38 +20296,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: voor een LibreELEC Hades dat met Secure Boot start: de sleutel en het certificaat worden gecontroleerd, het ondertekende bewijs van de update is vereist en deze pc leert het station kennen. Secure Boot wordt hiermee niet ingeschakeld: daarvoor moet de systeempartitie opnieuw worden geschreven, en dat doet hier alleen "write".',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: het start met Secure Boot, met een sleutel van deze pc die hier wordt gemaakt en alleen in de opslag van het station wordt bewaard (hiervoor is het programma openssl nodig).',
         '4K up to {0} Hz': '4K tot {0} Hz',
+        'A drive that has Hades': 'Een station met Hades',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Een release die LibreELEC Hades heeft ingetrokken: wordt niet geschreven',
+        'A request is waiting in the firmware': 'Er wacht een verzoek in de firmware',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'In de firmware van deze pc wacht een verzoek om bij de volgende start de Secure Boot-sleutel van een LibreELEC Hades te accepteren. Dat verzoek verwijderen? (ja/nee)',
         'A sound bar or a receiver counts here when it is on.': 'Een soundbar of een receiver telt hier mee wanneer die aanstaat.',
         'An update is the .tar file of a release.': 'Een update is het .tar-bestand van een release.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Een update is afgebroken: Hades maakt die af, of gaat terug naar de vorige, wanneer het start.',
+        'Appearance': 'Weergave',
         'Asking GitHub for the releases of LibreELEC Hades...': 'GitHub wordt om de releases van LibreELEC Hades gevraagd...',
+        'Back': 'Terug',
+        'Cancel': 'Annuleren',
         'Cancelled.': 'Geannuleerd.',
         'Cancelled. Nothing was changed.': 'Geannuleerd. Er is niets gewijzigd.',
         'Cancelled. Nothing was copied.': 'Geannuleerd. Er is niets gekopieerd.',
         'Cancelled. Nothing was written.': 'Geannuleerd. Er is niets geschreven.',
         'Cancelled: give the path of the file.': 'Geannuleerd: geef het pad van het bestand op.',
+        'Change...': 'Wijzigen...',
+        'Check again': 'Opnieuw controleren',
+        'Check and repair': 'Controleren en repareren',
         'Checking the drive...': 'Het station wordt gecontroleerd...',
+        'Checking the image...': 'Het image controleren...',
         'Checking {0}...': '{0} controleren...',
         'Checking: {0}% ({1} / {2})': 'Controleren: {0}% ({1} / {2})',
         'Checks a file against the signatures next to it.': 'Controleert een bestand aan de hand van de handtekeningen ernaast.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'Kijkt of een station met LibreELEC Hades heel is; het wordt alleen gelezen. Met het image waarmee het is geschreven, worden de twee vergeleken.',
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'Kijkt of het station heel is, en brengt het in orde zonder uw instellingen aan te raken',
+        'Choose a folder...': 'Kies een map...',
+        'Choose another...': 'Kies een ander...',
+        'Close': 'Sluiten',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': 'Veelgebruikte toetsen: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. Zeker weten doet u het in de handleiding van de pc.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Sluit het station met Hades aan, en het verschijnt hier. Zit het in deze pc, dan wordt het vanzelf gevonden.',
         'Connect the TV and look again to see what you get on it.': 'Sluit de tv aan en kijk opnieuw om te zien wat u erop krijgt.',
         'CONTINUE': 'DOORGAAN',
         'Copied': 'Gekopieerd',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Kopieert wat Hades heeft opgeslagen naar een map op deze pc, ook vanaf een interne schijf',
+        'Copy': 'Kopiëren',
+        'Copy an update file to a drive': 'Een updatebestand naar een station kopiëren',
         'Copying...': 'Kopiëren...',
+        'Dark': 'Donker',
         'Delete the damaged list of this PC? (yes/no)': 'De beschadigde lijst van deze pc verwijderen? (ja/nee)',
+        'Delete the request': 'Het verzoek verwijderen',
         'Deletes it and leaves its space free': 'Wist het en laat de ruimte vrij',
         'Deleting the Hades partitions...': 'De Hades-partities verwijderen...',
         'DEVICE': 'APPARAAT',
+        'Disks of this PC that are not offered:': 'Schijven van deze pc die niet worden aangeboden:',
         'Display': 'Scherm',
+        'Do not unplug the drive or turn the PC off while it lasts.': 'Koppel het station niet los en zet de pc niet uit zolang dit duurt.',
+        "Don't see your disk?": 'Ziet u uw schijf niet?',
+        "Don't see your drive?": 'Ziet u uw station niet?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Klaar: het station staat niet meer in de lijst van deze pc (teruggelezen); er blijft {0} station in staan.', 'Klaar: het station staat niet meer in de lijst van deze pc (teruggelezen); er blijven {0} stations in staan.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Klaar: deze pc heeft nu geen enkel station met LibreELEC Hades meer in zijn lijst (teruggelezen).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': 'Klaar: {0} staat in de updatemap van het station, geschreven en teruggelezen. Start LibreELEC Hades ervan: het installeert de update en start opnieuw.',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Klaar: {0} geschreven en teruggelezen, identiek (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': 'Klaar: {0}, de grootte en de SHA-256 ervan komen overeen met die van de ondertekende lijst.',
+        'Download ({0})': 'Downloaden ({0})',
+        'Download LibreELEC Hades': 'LibreELEC Hades downloaden',
+        'Download...': 'Downloaden...',
         'Downloading {0} ({1})...': '{0} ({1}) wordt gedownload...',
         'Downloading: {0}% ({1} / {2})': 'Downloaden: {0}% ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'Downloadt een release van GitHub, gecontroleerd aan de hand van de handtekening.',
@@ -15350,28 +20360,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Elk station behoudt LibreELEC Hades en alles wat erop staat: alleen de lijst van deze pc is gewijzigd. Om een station voor iets anders te gebruiken, formatteert u het met de hulpmiddelen van dit systeem.',
         'entry “{0}” of the boot menu of the PC': 'item “{0}” van het opstartmenu van de pc',
         'ERASE': 'WISSEN',
+        'Erase and install': 'Wissen en installeren',
         'Erasing the disk...': 'De schijf wordt gewist...',
         'Every release of the list has been withdrawn.': 'Elke release van de lijst is ingetrokken.',
         'Everything is in its place': 'Alles staat op zijn plaats',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Alles erop gaat verloren. Typ de naam van het station ({0}) om het te wissen en het image te schrijven:',
+        'EVERYTHING on this disk will be ERASED': 'ALLES op deze schijf wordt GEWIST',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Alles wat Hades start, staat op zijn plaats. Van de twee kopieën van de partitietabel is er één niet heel.',
         'FILE': 'BESTAND',
+        'File (Enter: the newest one that is here or in Downloads):': 'Bestand (Enter: het nieuwste dat hier of in Downloads staat):',
         'Films in 3D are seen in 2D on this display': 'Films in 3D ziet u op dit scherm in 2D',
         'Films in 3D are seen in 3D on this display': 'Films in 3D ziet u op dit scherm in 3D',
         'Films in Dolby Vision are seen in HDR10.': 'Films in Dolby Vision ziet u in HDR10.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Films in Dolby Vision ziet u in HDR10. Op deze Radeon is Dolby Vision zelf een optie in de instellingen, die nog wordt beproefd.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Films in HDR en Dolby Vision ziet u met kleuren die aan dit scherm zijn aangepast.',
         'FOLDER': 'MAP',
+        'For the window of this program, install Tk: {0}.': 'Installeer Tk voor het venster van dit programma: {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': 'Vanaf een USB-station worden dit systeem en uw schijven niet aangeraakt. Is het niets voor u, haal het station er dan uit, en dat is alles.',
         'GitHub could not be asked: {0}': 'GitHub kon niet worden geraadpleegd: {0}',
         'Give the file to check.': 'Geef het te controleren bestand op.',
         'Graphics': 'Graphics',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': "Hades is gemaakt voor pc's met een processor van Intel of AMD, en deze heeft een andere: maak het USB-station hier klaar en start er zo'n pc mee.",
+        'Hades is ready on your {0}': 'Hades staat klaar op uw {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades heeft er een fout in genoteerd en controleert ze wanneer het start. Van hieruit worden ze niet aangeraakt.',
+        'Hades on your {0}': 'Hades op uw {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades schrijft op zijn station wat er gebeurt terwijl het draait, om uit te zoeken waarom iets niet goed gaat.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Als u de uwe net hebt aangesloten, wacht dan een paar seconden en klik op "Lijst vernieuwen".',
         'IMAGE': 'IMAGE',
         'In order, and as Hades left them.': 'In orde, en zoals Hades ze heeft achtergelaten.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'In de pc ziet Hades de andere NVMe/SATA-schijven niet, net als vanaf USB; een item van het menu toont ze.',
+        'Install': 'Installeren',
+        'Install from scratch...': 'Schoon installeren...',
+        'Install Hades on a drive, erasing it': 'Hades op een station installeren en het daarbij wissen',
+        'Install or update Hades': 'Hades installeren of bijwerken',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'In de pc geïnstalleerd ziet Hades de andere schijven alleen-lezen. Vanaf een USB-station ziet het ze niet.',
+        'Internal disk': 'Interne schijf',
+        'is erased': 'wordt gewist',
+        'is written again': 'wordt opnieuw geschreven',
         'It can be repaired': 'Het kan worden gerepareerd',
         'It can be written.': 'Er kan naar worden geschreven.',
         'It depends on the TV': 'Dat hangt van de tv af',
@@ -15390,6 +20415,7 @@ TEXTS = {
         'It is read only.': 'Het is alleen-lezen.',
         'It is too small ({0}; the image needs {1}).': 'Het is te klein ({0}; het image heeft {1} nodig).',
         'It reads at {0} MB/s.': 'Het leest met {0} MB/s.',
+        'It was not completed.': 'Het is niet voltooid.',
         'It was not read.': 'Het is niet gelezen.',
         'Its files are written again with the repair.': 'De bestanden erop worden bij de reparatie opnieuw geschreven.',
         'Its partition table cannot be read.': 'De partitietabel ervan kan niet worden gelezen.',
@@ -15397,15 +20423,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Het serienummer is niet te lezen: een schijf in de pc wordt alleen beschreven als het serienummer hem onderscheidt.',
         'Its space is free: the disks program of this system can use it for a partition.': 'De ruimte is vrij: het schijfprogramma van dit systeem kan er een partitie van maken.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'De systeempartitie wordt opnieuw geschreven vanaf het image. Wat u zelf in die partitie hebt gezet, gaat verloren.',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'Het venster en de grootte ervan (anders die van het bureaublad); zonder scherm hetzelfde in de terminal.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades heeft deze release ({0}) INGETROKKEN: volgens het beleid mag ze niet meer worden geïnstalleerd (hoogstwaarschijnlijk een beveiligingsprobleem). Gebruik een nieuwere.',
+        'LibreELEC Hades Installer': 'LibreELEC Hades-installatieprogramma',
         'LibreELEC Hades installer for Linux {0}': 'LibreELEC Hades-installatieprogramma voor Linux {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades is verwijderd',
         'LibreELEC Hades is updated': 'LibreELEC Hades is bijgewerkt',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades erop: de versie kan hier niet worden gelezen',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades erop: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Licht',
+        'Look again': 'Opnieuw kijken',
+        'Looking at the drives of this PC...': 'De stations van deze pc worden bekeken...',
+        'Looking at this PC...': 'Deze pc wordt bekeken...',
         'Looking at what it saved...': 'Er wordt gekeken wat het heeft opgeslagen...',
         'Missing or cut short: {0}.': 'Ontbreekt of is onvolledig: {0}.',
+        'MMC card': 'MMC-kaart',
+        'More options': 'Meer opties',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'Meer dan één station bevat LibreELEC Hades: het station dat in de opstartvolgorde van de pc als eerste komt, wordt gebruikt. Koppel het andere los om dat te gebruiken.',
         'Name one drive with --to, or every drive with --all.': 'Geef één station op met --to, of alle stations met --all.',
         'Next: sudo python3 {0} {1} "{2}"': 'Volgende: sudo python3 {0} {1} "{2}"',
@@ -15415,6 +20449,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'Geen enkele andere schijf van deze pc wordt aangeraakt.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Er is nog geen beleid voor de rootsleutels gepubliceerd: de sleutels die in dit programma staan worden gebruikt.',
         'No update file was found here: give its path, or download one first ("download").': 'Hier is geen updatebestand gevonden: geef het pad op, of download er eerst een ("download").',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Geen van de {0} aangesloten USB-stations kan hier worden gebruikt: "Ziet u uw station niet?" legt uit waarom.',
+        'None of them changes anything until you say so': 'Geen ervan verandert iets voordat u het zegt',
         'Not as it was written: {0}.': 'Niet zoals het is geschreven: {0}.',
         'Not offered: {0}': 'Niet aangeboden: {0}',
         'Not written: {0}': 'Niet geschreven: {0}',
@@ -15422,6 +20458,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Niets wat het systeem leest en dat is ondertekend, noemt dit bestand: bij de volgende start vraagt LibreELEC Hades op zijn scherm of het mag worden geïnstalleerd, en met Secure Boot installeert het dit niet.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Er is niets gekopieerd: het systeem zou een van die in plaats van deze installeren.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Er is niets verzonden. Geen filter is perfect: bekijk de bestanden voordat u ze aan iemand geeft.',
+        'Now, try it': 'Probeer het nu',
+        'Number (Enter: leave):': 'Nummer (Enter: afsluiten):',
         'Number of the drive (Enter: cancel):': 'Nummer van het station (Enter: annuleren):',
         'Number of the release (Enter: the newest):': 'Nummer van de release (Enter: de nieuwste):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': "Van de kleine stukjes waaruit menu's en hoezen bestaan, leest het er {0} per seconde.",
@@ -15431,14 +20469,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Met deze Intel-graphics gaat HDR10 naar buiten zodra u het aanzet in de instellingen van Hades.',
         'On {0}, with your settings as they were. Checked by reading back what was written.': 'Op {0}, met uw instellingen zoals ze waren. Gecontroleerd door het geschrevene terug te lezen.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Een van de twee kopieën van de partitietabel van die schijf is niet heel. Voor de veiligheid is er niets verwijderd.',
+        'One step in a terminal': 'Eén stap in een terminal',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Hier kon maar een deel worden gelezen van wat dit scherm opgeeft: Hades leest alles wanneer het start.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Ga alleen verder als u weet waar het vandaan komt (bijvoorbeeld uw eigen build). Typ {0} om door te gaan:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Alleen voor die start: de volgende keer dat de pc start, start hij zoals altijd. Verder wordt er niets aan de pc gewijzigd.',
+        'Only if this PC keeps Secure Boot turned on.': 'Alleen als deze pc Secure Boot aan houdt.',
         'Only the keys written in this program are used.': 'Alleen de sleutels die in dit programma staan worden gebruikt.',
         'Partition {0}: {1}, {2}': 'Partitie {0}: {1}, {2}',
         'Partitions and start': 'Partities en opstarten',
         'Picture': 'Beeld',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'Sluit een USB-stick of een USB-schijf aan. De lijst wordt vanzelf bijgewerkt.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Beleid {0} van de rootsleutels: {1} sleutels, ondergrens {2}, ingetrokken releases: {3}.',
+        'Prepare a USB drive': 'Een USB-station klaarmaken',
         'Read whole, and its own checksums say that it is as it was written.': 'Helemaal gelezen, en volgens de eigen controlesommen is het zoals het is geschreven.',
         'Read whole, and the same as that of {0}, which Hades signed.': 'Helemaal gelezen, en gelijk aan dat van {0}, dat Hades heeft ondertekend.',
         'Read whole, and the same as that of {0}.': 'Helemaal gelezen, en gelijk aan dat van {0}.',
@@ -15446,24 +20488,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Lezen: {0}% ({1} / {2})',
         'Ready to start from a USB drive': 'Klaar om vanaf een USB-station te starten',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'Klaar om vanaf een USB-station te starten. Secure Boot staat aan: zet "Starten met Secure Boot" bij "Meer opties" aan wanneer u het klaarmaakt.',
+        'Refresh list': 'Lijst vernieuwen',
         'Releases (newest first):': 'Releases (nieuwste eerst):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'Door LibreELEC Hades ondertekende releases, nieuwste eerst. Het image wordt gecontroleerd aan de hand van die ondertekende lijst voordat het wordt gebruikt.',
         'REMOVE': 'VERWIJDEREN',
+        'Remove LibreELEC Hades': 'LibreELEC Hades verwijderen',
+        'Remove LibreELEC Hades from this drive': 'LibreELEC Hades van dit station verwijderen',
+        'Remove LibreELEC Hades...': 'LibreELEC Hades verwijderen...',
+        'Repair': 'Repareren',
+        'Restart into Hades': 'Opnieuw opstarten in Hades',
         'Restart into LibreELEC Hades': 'Opnieuw opstarten in LibreELEC Hades',
+        'Restart now': 'Nu opnieuw opstarten',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Start de pc opnieuw op en druk, zodra het logo verschijnt, op de toets van het opstartmenu; kies dan het station met LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Start de pc opnieuw op en druk, zodra het logo verschijnt, op {0} (de toets van het opstartmenu van deze pc); kies dan het station met LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'De pc nu opnieuw opstarten? (ja/nee)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': 'Start de pc één keer opnieuw op in LibreELEC Hades op een station, via het item van het opstartmenu van de pc dat de partitie ervan noemt (zoals het installatieprogramma voor Windows: een item dat alleen het apparaat noemt, wordt niet gebruikt). Het maakt geen item aan en wijzigt geen opstartvolgorde; de start daarna is zoals altijd.',
+        'Save diagnostics': 'Diagnose opslaan',
+        'Save in': 'Opslaan in',
+        'Save the diagnostics here': 'Diagnose hier opslaan',
         'Save your work first: the PC restarts at once, and your programs are closed.': "Sla eerst uw werk op: de pc start meteen opnieuw op, en uw programma's worden gesloten.",
+        'SD card': 'SD-kaart',
+        'Secure Boot and diagnostics': 'Secure Boot en diagnose',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot staat op deze pc nu uit: schakel het in het BIOS in om LibreELEC Hades ermee te starten.',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot heeft het programma openssl nodig, dat dit systeem niet heeft: installeer het (het pakket openssl) en voer dit opnieuw uit, of schrijf zonder --secure-boot. Er is niets geschreven.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: de sleutel accepteren bij de eerste start',
         'Secure Boot: one step the first time': 'Secure Boot: de eerste keer één stap',
+        'Serial number: not reported by this drive': 'Serienummer: niet gemeld door dit station',
+        'Serial number: {0}': 'Serienummer: {0}',
         'serial {0}': 'serienummer {0}',
         'Set and read back: the PC restarts now.': 'Ingesteld en teruggelezen: de pc start nu opnieuw op.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS en SHA256SUMS.sig naast dit bestand zijn niet van dezelfde release, of een van beide is gewijzigd. Zet de twee van de release van dit bestand ernaast (download ze opnieuw, in een eigen map) en voer de opdracht opnieuw uit.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS of SHA256SUMS.sig naast dit bestand kan niet worden gelezen.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig naast dit bestand is geen handtekening van LibreELEC Hades. Download de release opnieuw.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig naast dit bestand is niet gemaakt met een sleutel van LibreELEC Hades. Download de release opnieuw.',
+        'Signed by Hades and complete': 'Door Hades ondertekend en volledig',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Ondertekend door LibreELEC Hades: SHA256SUMS vermeldt het als {0} (sleutel {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Ondertekend door LibreELEC Hades: {0} vermeldt het ({1}, {2}).',
         'Sound': 'Geluid',
@@ -15473,7 +20531,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Start de pc van die schijf (het opstartmenu van de pc: F8, F11, F12 of Esc, afhankelijk van de fabrikant). Bij de eerste start wordt de opslag zo groot als de schijf.',
         'Start with Secure Boot': 'Starten met Secure Boot',
         'Starting': 'Opstarten',
+        'stays as it is': 'blijft zoals het is',
         'stereo': 'stereo',
+        'Stop': 'Stoppen',
         'Stopped.': 'Gestopt.',
         'Stopped. The drive is left without a valid system: write it again.': 'Gestopt. Het station heeft geen geldig systeem meer: schrijf het opnieuw.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Gestopt. Wat binnen is, blijft bewaard: voer dezelfde download opnieuw uit om daar verder te gaan.',
@@ -15495,6 +20555,7 @@ TEXTS = {
         'The copy was not made: {0}': 'De kopie is niet gemaakt: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'De diagnose staat aan: LibreELEC Hades bewaart wat het vindt in de map hades-diag, op het deel van het station dat LIBREELEC heet, en verstuurt niets naar buiten. Om haar uit te zetten, geeft u het bestand DIAG-ON.TXT daar weer de naam DIAG-OFF.TXT.',
         'The disk has changed since you chose it. Nothing was written: choose it again.': 'De schijf is veranderd sinds u hem koos. Er is niets geschreven: kies hem opnieuw.',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'Er wordt aan de schijf gewerkt. Wacht tot het klaar is: als het wordt onderbroken, blijft de schijf half klaar achter.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'De schijf is leeg: formatteer hem met het gereedschap van dit systeem voordat u hem voor iets anders gebruikt.',
         'The download failed: {0}': 'De download is mislukt: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Het station is veranderd terwijl het werd voorbereid. Er is niets geschreven: begin opnieuw.',
@@ -15544,6 +20605,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'De rest wordt gedecodeerd en gaat naar buiten in {0}.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'De rest wordt gedecodeerd, en surround gaat naar buiten in Dolby 5.1.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'De rest van het station is voor uw instellingen, uw add-ons en uw bibliotheek, zodra Hades voor het eerst start.',
+        'The rights of root were not given: nothing was changed.': 'De rootrechten zijn niet gegeven: er is niets gewijzigd.',
         'The signed SHA256SUMS next to this file does not list it.': 'De ondertekende SHA256SUMS naast dit bestand vermeldt het niet.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'De ondertekende SHA256SUMS naast dit bestand geeft het een andere controlesom: het is gewijzigd. Download het opnieuw.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Het opstartmenu van de schijf kon niet worden rechtgezet: het noemt nog steeds een andere schijf.',
@@ -15556,10 +20618,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'De systeempartitie van die schijf is {0} en die van dit image is {1}: hij kan niet worden bijgewerkt, hij moet helemaal opnieuw worden geïnstalleerd. Er is niets aangeraakt.',
         'The two copies of its table of files are not the same.': 'De twee kopieën van de bestandstabel zijn niet gelijk.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'De update kon niet naar het station worden gekopieerd: {0}. Er is niets van achtergebleven.',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Het aangesloten USB-station kan hier niet worden gebruikt: "Ziet u uw station niet?" legt uit waarom.',
         'The whole disk is erased, with these partitions:': 'De hele schijf wordt gewist, met deze partities:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Er staat een SHA256SUMS.sig naast dit bestand, maar geen SHA256SUMS.',
         'There is no drive {0}.': 'Er is geen station {0}.',
         'There is no file {0}.': 'Er is geen bestand {0}.',
+        'There is no image yet': 'Er is nog geen image',
         'There is no LibreELEC Hades on {0}.': 'Er staat geen LibreELEC Hades op {0}.',
         'There is no room for three more entries in the folders of the image.': 'Er is geen ruimte voor nog drie items in de mappen van het image.',
         'There is no SHA256SUMS.sig next to this file.': 'Er staat geen SHA256SUMS.sig naast dit bestand.',
@@ -15582,15 +20646,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': "Dit image kan niet starten met Secure Boot: het bevat de programma's niet die Secure Boot nodig heeft (shimx64.efi en mmx64.efi, in de map /secureboot).",
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Dit image kan niet starten met Secure Boot: het heeft al {0}, dus het is al eerder klaargemaakt om met Secure Boot te starten. Gebruik het image zoals het is gedownload.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Dit image heeft zijn diagnose al aan: wat ervan wordt geschreven, heeft haar aan.',
+        'This image is not signed by LibreELEC Hades': 'Dit image is niet ondertekend door LibreELEC Hades',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Dit image van LibreELEC Hades heeft geen diagnose om in te schakelen: een recenter image is nodig. Er is niets geschreven.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Deze LibreELEC Hades start niet met Secure Boot, en een update schakelt het niet in (daarvoor moet de systeempartitie opnieuw worden geschreven). Schrijf het image met --secure-boot (dit wist het station), of gebruik het installatieprogramma voor Windows. Er is niets gewijzigd.',
         'This Linux system starts from it ({0}).': 'Dit Linux-systeem start ervan ({0}).',
         'This Linux system uses it ({0}).': 'Dit Linux-systeem gebruikt het ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': 'Om naar een station te schrijven zijn rootrechten nodig: voer het uit met sudo.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'Hiervoor zijn rootrechten nodig, en dit systeem heeft geen venster om u erom te vragen. Typ dit in een terminal, dat doet hetzelfde:',
         'This needs the rights of root: run it with sudo.': 'Hiervoor zijn rootrechten nodig: voer het uit met sudo.',
+        'This PC': 'Deze pc',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Deze pc kon het station niet leren kennen: als het met Secure Boot start, kan het op de computer iets vragen voordat het verdergaat.',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Deze pc nam het verzoek niet over waardoor het blauwe scherm de sleutel zelf aanbiedt. Kies bij de eerste start “Enroll key from disk”, de schijf van Hades, het bestand HADES-SB.CER, dan “Continue”, “Yes” en “Reboot”. Er wordt geen code gevraagd.',
         'This PC does not list {0}: there is nothing to forget.': 'Deze pc heeft {0} niet in zijn lijst: er is niets te vergeten.',
+        'This PC has no internal disk other than the one that this system starts from.': 'Deze pc heeft geen andere interne schijf dan die waarvan dit systeem start.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'Deze pc heeft nog een interne schijf, maar die wordt niet aangeboden: "Ziet u uw schijf niet?" legt uit waarom.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'Deze pc heeft nog {0} interne schijven, maar geen ervan wordt aangeboden: "Ziet u uw schijf niet?" legt uit waarom.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Deze pc kent het station: als het met Secure Boot start, bewijst het zonder te vragen dat het dit station is.',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Deze pc heeft geen enkel station met LibreELEC Hades in zijn lijst: er is niets te vergeten.',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': 'Deze pc start op de oude manier (BIOS): hier komt Hades op een USB-station.',
@@ -15603,18 +20673,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Voor een adapter heeft Hades in zijn instellingen een test die laat zien of het aankomt.',
         'To continue, type {0}:': 'Typ {0} om door te gaan:',
         'To repair it: {0}': 'Zo herstelt u het: {0}',
+        'Tools': 'Hulpmiddelen',
+        'Try again': 'Opnieuw proberen',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Zet de tv aan en kijk opnieuw: dit wordt van de tv gelezen. Hades leest het ook zelf wanneer het start.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Twee aangesloten schijven zijn kopieën van elkaar: {0} en {1}. Je pc kan ze bij het opstarten verwisselen.',
         'Unmounted {0}.': '{0} ontkoppeld.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Koppel het station los en start de pc ervan (het opstartmenu van de pc: F8, F11, F12 of Esc, afhankelijk van de fabrikant). Bij de eerste start wordt de opslag zo groot als het station.',
         'Unplug the other drive before you restart.': 'Koppel de andere schijf los voordat je opnieuw opstart.',
         'UPDATE': 'BIJWERKEN',
+        'Update': 'Bijwerken',
+        'Update Hades on a drive from an image': 'Hades op een station bijwerken vanaf een image',
+        'Update LibreELEC Hades on this drive': 'LibreELEC Hades op dit station bijwerken',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Werkt LibreELEC Hades op een station bij, met behoud van de instellingen.',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Bijwerken vanuit Hades zelf vraagt ongeveer {0} vrije ruimte; vanuit dit programma niets.',
+        'Use this image': 'Dit image gebruiken',
         'Use {0}? (yes/no)': '{0} gebruiken? (ja/nee)',
         'VERSION': 'VERSIE',
         'What else is on that disk stays as it is.': 'De rest van die schijf blijft zoals hij is.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Wat GitHub gaf is NIET ondertekend door LibreELEC Hades, en er wordt niets gedownload: {0}',
+        'What is on this drive now is erased': 'Wat nu op dit station staat, wordt gewist',
         'What it took out': 'Wat het eruit heeft gehaald',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Wat het in de firmware van deze pc schrijft, eenmalig, als het klaar is: een verzoek van ongeveer 1 KB voor het opstartprogramma van Hades (shim) om die sleutel bij de volgende start van Hades aan te bieden, en de vermelding van dit station in de lijst van Hades-stations die deze pc start (HadesDrives), zodat het station bij de eerste start wordt herkend. Verder niets: het wijzigt de Secure Boot-lijsten van de pc (db, KEK, PK, dbx), de opstartvolgorde of de start van een ander systeem niet, en er blijft niets van actief.',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Wat de diagnose had opgeslagen (de map hades-diag) kon niet worden bewaard en is verloren.',
@@ -15626,6 +20703,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': 'Wat van {0} is teruggelezen, is niet wat er is geschreven.',
         'What you will have on this PC': 'Wat u op deze pc krijgt',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Als het met Secure Boot start, werkt het opstartprogramma van Hades (het komt uit Debian 13) in de firmware een lijst bij die oude Linux-bootloaders met bekende fouten blokkeert (van vóór februari 2025). Als deze pc een ander Linux met Secure Boot heeft dat sindsdien niet is bijgewerkt, werk het dan eerst bij. Windows wordt er niet door beïnvloed.',
+        'Where do you want it?': 'Waar wilt u het hebben?',
         'While it checks, the drive is only read.': 'Tijdens de controle wordt het station alleen gelezen.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': 'Met --secure-boot heeft de update het ondertekende manifest of de ondertekende lijst met releases ernaast nodig die hem noemt (hades-manifest.json of hades-releases.json, met de .sig ervan: wat "download --update-file" erbij bewaart). SHA256SUMS is niet genoeg: LibreELEC Hades met Secure Boot leest het niet en installeert verder niets uit zichzelf. Er is niets gekopieerd.',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Start de pc met Hades terwijl de diagnose aanstaat, wacht vijf minuten, zet hem uit via het menu en kom hier terug.',
@@ -15684,9 +20762,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('{0} start van de pc, {1}.', '{0} starts van de pc, {1}.',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0} tot {1} Hz',
+        '{0}%': '{0}%',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}, de updatemap van het station, staat niet in de opslag ervan: er is daar iets gekoppeld. Koppel dat eerst los. Er is niets gekopieerd.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}? (ja/nee)',
     },
     'pl': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '(LibreELEC Hades starszy niż 2.0 nie odczytuje tej listy: najpierw pyta na swoim ekranie.)',
@@ -15700,38 +20780,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: dla LibreELEC Hades uruchamianego z Secure Boot: sprawdzany jest jego klucz i certyfikat, wymagany jest podpisany dowód aktualizacji, a ten komputer poznaje napęd. Nie włącza to Secure Boot: do tego trzeba ponownie zapisać jego partycję systemową, a tutaj robi to tylko „write”.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: uruchamia się z Secure Boot, z kluczem tego komputera, który jest tworzony tutaj i przechowywany tylko w magazynie napędu (wymaga to programu openssl).',
         '4K up to {0} Hz': '4K do {0} Hz',
+        'A drive that has Hades': 'Napęd, na którym jest Hades',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Wydanie wycofane przez LibreELEC Hades: nie zostanie zapisane',
+        'A request is waiting in the firmware': 'W oprogramowaniu układowym czeka żądanie',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'W oprogramowaniu układowym tego komputera czeka na następne uruchomienie żądanie przyjęcia klucza Secure Boot systemu LibreELEC Hades. Usunąć to żądanie? (tak/nie)',
         'A sound bar or a receiver counts here when it is on.': 'Soundbar lub amplituner liczy się tutaj, gdy jest włączony.',
         'An update is the .tar file of a release.': 'Aktualizacja to plik .tar wydania.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Aktualizacja została przerwana: Hades dokończy ją albo wróci do poprzedniej wersji przy uruchomieniu.',
+        'Appearance': 'Wygląd',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Pobieranie z GitHuba listy wydań LibreELEC Hades...',
+        'Back': 'Wstecz',
+        'Cancel': 'Anuluj',
         'Cancelled.': 'Anulowano.',
         'Cancelled. Nothing was changed.': 'Anulowano. Nic nie zostało zmienione.',
         'Cancelled. Nothing was copied.': 'Anulowano. Nic nie zostało skopiowane.',
         'Cancelled. Nothing was written.': 'Anulowano. Nic nie zostało zapisane.',
         'Cancelled: give the path of the file.': 'Anulowano: podaj ścieżkę pliku.',
+        'Change...': 'Zmień...',
+        'Check again': 'Sprawdź ponownie',
+        'Check and repair': 'Sprawdź i napraw',
         'Checking the drive...': 'Sprawdzanie napędu...',
+        'Checking the image...': 'Sprawdzanie obrazu...',
         'Checking {0}...': 'Sprawdzanie {0}...',
         'Checking: {0}% ({1} / {2})': 'Sprawdzanie: {0}% ({1} / {2})',
         'Checks a file against the signatures next to it.': 'Sprawdza plik na podstawie podpisów obok niego.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'Sprawdza, czy napęd z LibreELEC Hades jest cały; tylko go odczytuje. Z obrazem, z którego go zapisano, porównuje jedno z drugim.',
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'Sprawdza, czy napęd jest cały, i naprawia go, nie ruszając Twoich ustawień',
+        'Choose a folder...': 'Wybierz folder...',
+        'Choose another...': 'Wybierz inny...',
+        'Close': 'Zamknij',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': 'Częste klawisze: ASUS F8 (laptopy Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. Pewną odpowiedź daje instrukcja komputera.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Podłącz napęd, na którym jest Hades, a pojawi się tutaj. Jeśli jest wewnątrz tego komputera, znajdzie się sam.',
         'Connect the TV and look again to see what you get on it.': 'Podłącz telewizor i sprawdź jeszcze raz, co na nim zobaczysz.',
         'CONTINUE': 'KONTYNUUJ',
         'Copied': 'Skopiowano',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Kopiuje to, co zapisał Hades, do folderu na tym komputerze, także z dysku wewnętrznego',
+        'Copy': 'Kopiuj',
+        'Copy an update file to a drive': 'Skopiuj plik aktualizacji na napęd',
         'Copying...': 'Kopiowanie...',
+        'Dark': 'Ciemny',
         'Delete the damaged list of this PC? (yes/no)': 'Usunąć uszkodzoną listę tego komputera? (tak/nie)',
+        'Delete the request': 'Usuń żądanie',
         'Deletes it and leaves its space free': 'Usuwa go i zostawia wolne miejsce',
         'Deleting the Hades partitions...': 'Usuwanie partycji Hades...',
         'DEVICE': 'URZĄDZENIE',
+        'Disks of this PC that are not offered:': 'Dyski tego komputera, które nie są oferowane:',
         'Display': 'Ekran',
+        'Do not unplug the drive or turn the PC off while it lasts.': 'Nie odłączaj napędu ani nie wyłączaj komputera, dopóki to trwa.',
+        "Don't see your disk?": 'Nie widzisz swojego dysku?',
+        "Don't see your drive?": 'Nie widzisz swojego napędu?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Gotowe: napęd usunięto z listy tego komputera (odczytana z powrotem); pozostał na niej {0} napęd.', 'Gotowe: napęd usunięto z listy tego komputera (odczytana z powrotem); pozostały na niej {0} napędy.', 'Gotowe: napęd usunięto z listy tego komputera (odczytana z powrotem); pozostało na niej {0} napędów.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Gotowe: ten komputer nie ma już na liście żadnego napędu z LibreELEC Hades (odczytana z powrotem).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': 'Gotowe: {0} znajduje się w folderze aktualizacji napędu, zapisany i odczytany z powrotem. Uruchom z niego LibreELEC Hades: zainstaluje aktualizację i uruchomi się ponownie.',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Gotowe: {0} zapisano i odczytano z powrotem, identyczne (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': 'Gotowe: {0}, jego rozmiar i SHA-256 zgadzają się z podpisaną listą.',
+        'Download ({0})': 'Pobierz ({0})',
+        'Download LibreELEC Hades': 'Pobierz LibreELEC Hades',
+        'Download...': 'Pobierz...',
         'Downloading {0} ({1})...': 'Pobieranie {0} ({1})...',
         'Downloading: {0}% ({1} / {2})': 'Pobieranie: {0}% ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'Pobiera wydanie z GitHuba, sprawdzone na podstawie jego podpisu.',
@@ -15739,28 +20844,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Każdy napęd zachowuje LibreELEC Hades i wszystko, co na nim jest: zmieniła się tylko lista tego komputera. Aby użyć napędu do czegoś innego, sformatuj go narzędziami tego systemu.',
         'entry “{0}” of the boot menu of the PC': 'pozycja „{0}” menu rozruchowego komputera',
         'ERASE': 'WYMAŻ',
+        'Erase and install': 'Wymaż i zainstaluj',
         'Erasing the disk...': 'Wymazywanie dysku...',
         'Every release of the list has been withdrawn.': 'Każde wydanie z listy zostało wycofane.',
         'Everything is in its place': 'Wszystko jest na swoim miejscu',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Wszystko na nim zostanie utracone. Wpisz nazwę napędu ({0}), aby go wymazać i zapisać obraz:',
+        'EVERYTHING on this disk will be ERASED': 'WSZYSTKO na tym dysku zostanie WYMAZANE',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Wszystko, co uruchamia Hades, jest na swoim miejscu. Z dwóch kopii tablicy partycji jedna nie jest cała.',
         'FILE': 'PLIK',
+        'File (Enter: the newest one that is here or in Downloads):': 'Plik (Enter: najnowszy, który jest tutaj lub w Pobranych):',
         'Films in 3D are seen in 2D on this display': 'Filmy 3D widać na tym ekranie w 2D',
         'Films in 3D are seen in 3D on this display': 'Filmy 3D widać na tym ekranie w 3D',
         'Films in Dolby Vision are seen in HDR10.': 'Filmy w Dolby Vision widać w HDR10.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Filmy w Dolby Vision widać w HDR10. Na tym Radeonie samo Dolby Vision jest opcją w ustawieniach, wciąż na próbę.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Filmy w HDR i Dolby Vision widać z kolorami dopasowanymi do tego ekranu.',
         'FOLDER': 'FOLDER',
+        'For the window of this program, install Tk: {0}.': 'Aby program miał okno, zainstaluj Tk: {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': 'Z napędu USB nie są ruszane ani ten system, ani Twoje dyski. Jeśli to nie dla Ciebie, wyjmij napęd i to wszystko.',
         'GitHub could not be asked: {0}': 'Nie udało się zapytać GitHuba: {0}',
         'Give the file to check.': 'Podaj plik do sprawdzenia.',
         'Graphics': 'Grafika',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'Hades jest przeznaczony dla komputerów z procesorem Intel lub AMD, a ten ma inny: przygotuj tutaj napęd USB i uruchom z niego taki komputer.',
+        'Hades is ready on your {0}': 'Hades jest gotowy na {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades odnotował w nich błąd i sprawdza je przy uruchomieniu. Stąd nie są ruszane.',
+        'Hades on your {0}': 'Hades na {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades zapisuje na swoim napędzie, co się dzieje, gdy działa, aby ustalić, dlaczego coś nie idzie dobrze.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Jeśli dysk został dopiero co podłączony, poczekaj kilka sekund i naciśnij „Odśwież listę”.',
         'IMAGE': 'OBRAZ',
         'In order, and as Hades left them.': 'W porządku i takie, jak zostawił je Hades.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'Wewnątrz komputera Hades nie widzi pozostałych dysków NVMe/SATA, tak jak z USB; pozycja jego menu je pokazuje.',
+        'Install': 'Zainstaluj',
+        'Install from scratch...': 'Zainstaluj od nowa...',
+        'Install Hades on a drive, erasing it': 'Zainstaluj Hades na napędzie, wymazując go',
+        'Install or update Hades': 'Zainstaluj lub zaktualizuj Hades',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'Zainstalowany wewnątrz komputera, Hades widzi pozostałe dyski tylko do odczytu. Z napędu USB ich nie widzi.',
+        'Internal disk': 'Dysk wewnętrzny',
+        'is erased': 'zostanie wymazana',
+        'is written again': 'zostanie zapisana od nowa',
         'It can be repaired': 'Można to naprawić',
         'It can be written.': 'Można na nim zapisywać.',
         'It depends on the TV': 'To zależy od telewizora',
@@ -15779,6 +20899,7 @@ TEXTS = {
         'It is read only.': 'Jest tylko do odczytu.',
         'It is too small ({0}; the image needs {1}).': 'Jest za mały ({0}; obraz wymaga {1}).',
         'It reads at {0} MB/s.': 'Odczytuje z prędkością {0} MB/s.',
+        'It was not completed.': 'Nie dokończono.',
         'It was not read.': 'Nie odczytano go.',
         'Its files are written again with the repair.': 'Jej pliki są zapisywane od nowa podczas naprawy.',
         'Its partition table cannot be read.': 'Nie można odczytać jego tablicy partycji.',
@@ -15786,15 +20907,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Nie da się odczytać jego numeru seryjnego: dysk wewnątrz komputera jest zapisywany tylko wtedy, gdy numer seryjny go odróżnia.',
         'Its space is free: the disks program of this system can use it for a partition.': 'Jego miejsce jest wolne: program do obsługi dysków tego systemu może utworzyć na nim partycję.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Jego partycja systemowa zostanie zapisana od nowa z obrazu. To, co ręcznie umieszczono na tej partycji, przepadnie.',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'Jego okno i rozmiar okna (inaczej taki jak na pulpicie); bez ekranu to samo w terminalu.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades WYCOFAŁ to wydanie ({0}): jego zasady nie pozwalają już go instalować (najpewniej problem z bezpieczeństwem). Użyj nowszego.',
+        'LibreELEC Hades Installer': 'Instalator LibreELEC Hades',
         'LibreELEC Hades installer for Linux {0}': 'Instalator LibreELEC Hades dla Linuksa {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades został usunięty',
         'LibreELEC Hades is updated': 'LibreELEC Hades jest zaktualizowany',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades na nim: nie można tu odczytać jego wersji',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades na nim: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Jasny',
+        'Look again': 'Sprawdź jeszcze raz',
+        'Looking at the drives of this PC...': 'Wyszukiwanie napędów tego komputera...',
+        'Looking at this PC...': 'Sprawdzanie tego komputera...',
         'Looking at what it saved...': 'Sprawdzanie, co zapisał...',
         'Missing or cut short: {0}.': 'Brakuje lub jest niekompletne: {0}.',
+        'MMC card': 'Karta MMC',
+        'More options': 'Więcej opcji',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'Więcej niż jeden napęd ma LibreELEC Hades: używany jest ten, który jest pierwszy w kolejności rozruchu komputera. Odłącz drugi, aby użyć tamtego.',
         'Name one drive with --to, or every drive with --all.': 'Wskaż jeden napęd przez --to albo wszystkie przez --all.',
         'Next: sudo python3 {0} {1} "{2}"': 'Dalej: sudo python3 {0} {1} "{2}"',
@@ -15804,6 +20933,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'Żaden inny dysk tego komputera nie jest dotykany.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Nie opublikowano jeszcze żadnych zasad kluczy głównych: używane są klucze zapisane w tym programie.',
         'No update file was found here: give its path, or download one first ("download").': 'Nie znaleziono tu pliku aktualizacji: podaj jego ścieżkę lub najpierw jeden pobierz („download”).',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Żaden z {0} podłączonych napędów USB nie może być tu użyty: „Nie widzisz swojego napędu?” wyjaśnia, dlaczego.',
+        'None of them changes anything until you say so': 'Żadne niczego nie zmienia, dopóki tego nie zechcesz',
         'Not as it was written: {0}.': 'Inne niż to, co zapisano: {0}.',
         'Not offered: {0}': 'Nie oferowany: {0}',
         'Not written: {0}': 'Nie zapisano: {0}',
@@ -15811,6 +20942,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nic podpisanego, co czyta system, nie wymienia tego pliku: przy następnym uruchomieniu LibreELEC Hades zapyta na swoim ekranie, zanim go zainstaluje, a przy Secure Boot go nie zainstaluje.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Nic nie skopiowano: system zainstalowałby któryś z nich zamiast tego.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Nic nie zostało wysłane. Żaden filtr nie jest doskonały: przejrzyj pliki, zanim je komuś dasz.',
+        'Now, try it': 'Teraz wypróbuj',
+        'Number (Enter: leave):': 'Numer (Enter: wyjście):',
         'Number of the drive (Enter: cancel):': 'Numer napędu (Enter: anuluj):',
         'Number of the release (Enter: the newest):': 'Numer wydania (Enter: najnowsze):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'Małych fragmentów, z których składają się menu i okładki, odczytuje {0} na sekundę.',
@@ -15820,14 +20953,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Na tej grafice Intel HDR10 jest wysyłane, gdy włączysz je w ustawieniach Hades.',
         'On {0}, with your settings as they were. Checked by reading back what was written.': 'Na {0}, z Twoimi ustawieniami bez zmian. Sprawdzono, odczytując z powrotem to, co zapisano.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Jedna z dwóch kopii tablicy partycji tego dysku nie jest cała. Dla bezpieczeństwa nic nie zostało usunięte.',
+        'One step in a terminal': 'Jeden krok w terminalu',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Tutaj dało się odczytać tylko część tego, co podaje ten ekran: Hades odczytuje wszystko przy uruchomieniu.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Kontynuuj tylko wtedy, gdy wiesz, skąd pochodzi (na przykład własna kompilacja). Wpisz {0}, aby przejść dalej:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Tylko na ten jeden start: przy następnym uruchomieniu komputer startuje jak zwykle. Nic innego w komputerze nie jest zmieniane.',
+        'Only if this PC keeps Secure Boot turned on.': 'Tylko jeśli na tym komputerze Secure Boot ma pozostać włączony.',
         'Only the keys written in this program are used.': 'Używane są tylko klucze zapisane w tym programie.',
         'Partition {0}: {1}, {2}': 'Partycja {0}: {1}, {2}',
         'Partitions and start': 'Partycje i uruchamianie',
         'Picture': 'Obraz',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'Podłącz pendrive USB lub dysk USB. Lista odświeża się sama.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Zasady {0} kluczy głównych: kluczy {1}, dolny próg {2}, wycofanych wydań: {3}.',
+        'Prepare a USB drive': 'Przygotuj napęd USB',
         'Read whole, and its own checksums say that it is as it was written.': 'Odczytany w całości, a jego własne sumy kontrolne mówią, że jest taki, jak go zapisano.',
         'Read whole, and the same as that of {0}, which Hades signed.': 'Odczytany w całości i taki sam jak w {0}, podpisany przez Hades.',
         'Read whole, and the same as that of {0}.': 'Odczytany w całości i taki sam jak w {0}.',
@@ -15835,24 +20972,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Odczyt: {0}% ({1} / {2})',
         'Ready to start from a USB drive': 'Gotowy do uruchomienia z napędu USB',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'Gotowy do uruchomienia z napędu USB. Secure Boot jest włączony: włącz „Uruchamiaj z Secure Boot” w „Więcej opcji”, gdy będziesz go przygotowywać.',
+        'Refresh list': 'Odśwież listę',
         'Releases (newest first):': 'Wydania (od najnowszego):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'Wydania podpisane przez LibreELEC Hades, od najnowszego. Obraz jest sprawdzany na podstawie tej podpisanej listy, zanim zostanie użyty.',
         'REMOVE': 'USUŃ',
+        'Remove LibreELEC Hades': 'Usuń LibreELEC Hades',
+        'Remove LibreELEC Hades from this drive': 'Usuń LibreELEC Hades z tego napędu',
+        'Remove LibreELEC Hades...': 'Usuń LibreELEC Hades...',
+        'Repair': 'Napraw',
+        'Restart into Hades': 'Uruchom ponownie w Hades',
         'Restart into LibreELEC Hades': 'Uruchom ponownie w LibreELEC Hades',
+        'Restart now': 'Uruchom ponownie teraz',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Uruchom ponownie komputer i zaraz po pojawieniu się logo naciśnij klawisz jego menu rozruchowego; potem wybierz napęd z LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Uruchom ponownie komputer i zaraz po pojawieniu się logo naciśnij {0} (klawisz menu rozruchowego tego komputera); potem wybierz napęd z LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Uruchomić teraz ponownie komputer? (tak/nie)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': 'Uruchamia komputer jeden raz ponownie w LibreELEC Hades z napędu, przez pozycję menu rozruchowego komputera, która wskazuje jego partycję (tak jak instalator dla systemu Windows: pozycja wskazująca tylko urządzenie nie jest brana). Nie tworzy żadnej pozycji ani nie zmienia kolejności rozruchu; następny start jest jak zwykle.',
+        'Save diagnostics': 'Zapisuj diagnostykę',
+        'Save in': 'Zapisz w',
+        'Save the diagnostics here': 'Zapisz diagnostykę tutaj',
         'Save your work first: the PC restarts at once, and your programs are closed.': 'Najpierw zapisz swoją pracę: komputer od razu uruchamia się ponownie, a programy zostają zamknięte.',
+        'SD card': 'Karta SD',
+        'Secure Boot and diagnostics': 'Secure Boot i diagnostyka',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot jest teraz wyłączony na tym komputerze: włącz go w BIOS, aby uruchomić z nim LibreELEC Hades.',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot wymaga programu openssl, którego ten system nie ma: zainstaluj go (pakiet openssl) i uruchom to ponownie albo zapisz bez --secure-boot. Nic nie zostało zapisane.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: zaakceptuj klucz przy pierwszym uruchomieniu',
         'Secure Boot: one step the first time': 'Secure Boot: jeden krok za pierwszym razem',
+        'Serial number: not reported by this drive': 'Numer seryjny: ten napęd go nie zgłasza',
+        'Serial number: {0}': 'Numer seryjny: {0}',
         'serial {0}': 'numer seryjny {0}',
         'Set and read back: the PC restarts now.': 'Ustawiono i odczytano z powrotem: komputer uruchamia się teraz ponownie.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS i SHA256SUMS.sig obok tego pliku nie pochodzą z tego samego wydania albo jeden z nich został zmieniony. Umieść obok niego oba pliki wydania tego pliku (pobierz je ponownie, do osobnego folderu) i uruchom polecenie ponownie.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'Nie można odczytać SHA256SUMS lub SHA256SUMS.sig obok tego pliku.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig obok tego pliku nie jest podpisem LibreELEC Hades. Pobierz wydanie ponownie.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig obok tego pliku nie został wykonany kluczem LibreELEC Hades. Pobierz wydanie ponownie.',
+        'Signed by Hades and complete': 'Podpisany przez Hades i kompletny',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Podpisano przez LibreELEC Hades: SHA256SUMS wymienia go jako {0} (klucz {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Podpisano przez LibreELEC Hades: {0} wymienia go ({1}, {2}).',
         'Sound': 'Dźwięk',
@@ -15862,7 +21015,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Uruchom komputer z tego dysku (menu rozruchowe komputera: F8, F11, F12 lub Esc, zależnie od producenta). Pierwszy start powiększa magazyn do rozmiaru dysku.',
         'Start with Secure Boot': 'Uruchamiaj z Secure Boot',
         'Starting': 'Uruchamianie',
+        'stays as it is': 'zostaje bez zmian',
         'stereo': 'stereo',
+        'Stop': 'Zatrzymaj',
         'Stopped.': 'Zatrzymano.',
         'Stopped. The drive is left without a valid system: write it again.': 'Zatrzymano. Napęd został bez prawidłowego systemu: zapisz go ponownie.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Zatrzymano. To, co przyszło, zostało zachowane: uruchom to samo pobieranie ponownie, aby kontynuować od tego miejsca.',
@@ -15884,6 +21039,7 @@ TEXTS = {
         'The copy was not made: {0}': 'Kopia nie została wykonana: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Diagnostyka jest włączona: LibreELEC Hades zapisuje to, co znajdzie, w folderze hades-diag, na części napędu o nazwie LIBREELEC, i nigdzie niczego nie wysyła. Aby ją wyłączyć, zmień tam nazwę pliku DIAG-ON.TXT z powrotem na DIAG-OFF.TXT.',
         'The disk has changed since you chose it. Nothing was written: choose it again.': 'Dysk zmienił się od chwili, gdy go wybrano. Nic nie zostało zapisane: wybierz go ponownie.',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'Trwa praca na dysku. Poczekaj, aż się skończy: jeśli zostanie przerwana, dysk pozostanie w połowie gotowy.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'Dysk jest pusty: sformatuj go narzędziami tego systemu, zanim użyjesz go do czegoś innego.',
         'The download failed: {0}': 'Pobieranie nie powiodło się: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Napęd zmienił się podczas przygotowywania. Nic nie zostało zapisane: zacznij od nowa.',
@@ -15933,6 +21089,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'Reszta jest dekodowana i wychodzi w {0}.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'Reszta jest dekodowana, a dźwięk przestrzenny wychodzi w Dolby 5.1.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'Reszta napędu będzie na Twoje ustawienia, dodatki i bibliotekę, gdy Hades uruchomi się po raz pierwszy.',
+        'The rights of root were not given: nothing was changed.': 'Nie nadano uprawnień roota: niczego nie zmieniono.',
         'The signed SHA256SUMS next to this file does not list it.': 'Podpisany SHA256SUMS obok tego pliku go nie zawiera.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Podpisany SHA256SUMS obok tego pliku podaje dla niego inną sumę kontrolną: został zmieniony. Pobierz go ponownie.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Nie udało się poprawić menu startowego dysku: nadal wskazuje inny dysk.',
@@ -15945,10 +21102,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'Partycja systemowa tego dysku ma {0}, a partycja tego obrazu {1}: nie można go zaktualizować, trzeba zainstalować od nowa. Niczego nie dotknięto.',
         'The two copies of its table of files are not the same.': 'Dwie kopie jej tabeli plików nie są takie same.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Nie udało się skopiować aktualizacji na napęd: {0}. Nic z niej nie zostało.',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Podłączony napęd USB nie może być tu użyty: „Nie widzisz swojego napędu?” wyjaśnia, dlaczego.',
         'The whole disk is erased, with these partitions:': 'Cały dysk zostanie wymazany, razem z tymi partycjami:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Obok tego pliku jest SHA256SUMS.sig, ale nie ma SHA256SUMS.',
         'There is no drive {0}.': 'Nie ma napędu {0}.',
         'There is no file {0}.': 'Nie ma pliku {0}.',
+        'There is no image yet': 'Nie ma jeszcze obrazu',
         'There is no LibreELEC Hades on {0}.': 'Na {0} nie ma LibreELEC Hades.',
         'There is no room for three more entries in the folders of the image.': 'W folderach obrazu nie ma miejsca na trzy kolejne pozycje.',
         'There is no SHA256SUMS.sig next to this file.': 'Obok tego pliku nie ma SHA256SUMS.sig.',
@@ -15971,15 +21130,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Ten obraz nie może startować z Secure Boot: nie zawiera programów potrzebnych do Secure Boot (shimx64.efi i mmx64.efi w folderze /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Ten obraz nie może startować z Secure Boot: ma już {0}, więc został już wcześniej przygotowany do startu z Secure Boot. Użyj obrazu w takiej postaci, w jakiej został pobrany.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Ten obraz ma już włączoną diagnostykę: to, co z niego zapisano, ma ją włączoną.',
+        'This image is not signed by LibreELEC Hades': 'Ten obraz nie jest podpisany przez LibreELEC Hades',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Ten obraz LibreELEC Hades nie ma diagnostyki do włączenia: potrzebny jest nowszy. Nic nie zostało zapisane.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Ten LibreELEC Hades nie uruchamia się z Secure Boot, a aktualizacja go nie włącza (do tego trzeba ponownie zapisać jego partycję systemową). Zapisz obraz z --secure-boot (wymaże to napęd) albo użyj instalatora dla Windows. Nic nie zostało zmienione.',
         'This Linux system starts from it ({0}).': 'Ten system Linux uruchamia się z niego ({0}).',
         'This Linux system uses it ({0}).': 'Używa go ten system Linux ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': 'Zapis na napęd wymaga uprawnień roota: uruchom to przez sudo.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'To wymaga uprawnień roota, a ten system nie ma okna, w którym mógłby o nie poprosić. Wpisz to w terminalu, a zrobi to samo:',
         'This needs the rights of root: run it with sudo.': 'To wymaga uprawnień roota: uruchom to przez sudo.',
+        'This PC': 'Ten komputer',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Nie udało się przedstawić napędu temu komputerowi: gdy uruchomi się z Secure Boot, może zadać pytanie na komputerze, zanim przejdzie dalej.',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Ten komputer nie przyjął żądania, dzięki któremu niebieski ekran sam oferuje klucz. Przy pierwszym uruchomieniu wybierz „Enroll key from disk”, dysk Hades, plik HADES-SB.CER, potem „Continue”, „Yes” i „Reboot”. Kod nie jest wymagany.',
         'This PC does not list {0}: there is nothing to forget.': 'Ten komputer nie ma {0} na liście: nie ma czego zapominać.',
+        'This PC has no internal disk other than the one that this system starts from.': 'Ten komputer nie ma dysku wewnętrznego innego niż dysk, z którego uruchamia się ten system.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'Ten komputer ma jeszcze jeden dysk wewnętrzny, ale nie jest on oferowany: „Nie widzisz swojego dysku?” wyjaśnia, dlaczego.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'Ten komputer ma jeszcze {0} dysków wewnętrznych, ale żaden z nich nie jest oferowany: „Nie widzisz swojego dysku?” wyjaśnia, dlaczego.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Ten komputer zna napęd: gdy uruchomi się z Secure Boot, udowodni, że to ten napęd, bez pytania.',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Ten komputer nie ma na liście żadnego napędu z LibreELEC Hades: nie ma czego zapominać.',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': 'Ten komputer uruchamia się po staremu (BIOS): tutaj Hades trafia na napęd USB.',
@@ -15992,18 +21157,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Dla przejściówki Hades ma w ustawieniach test, który pokazuje, czy sygnał dociera.',
         'To continue, type {0}:': 'Aby kontynuować, wpisz {0}:',
         'To repair it: {0}': 'Aby go naprawić: {0}',
+        'Tools': 'Narzędzia',
+        'Try again': 'Spróbuj ponownie',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Włącz telewizor i sprawdź jeszcze raz: to jest odczytywane z niego. Hades odczyta to też sam przy uruchomieniu.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Dwa podłączone dyski są swoimi kopiami: {0} i {1}. Komputer może je pomylić podczas uruchamiania.',
         'Unmounted {0}.': 'Odmontowano {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Odłącz napęd i uruchom z niego komputer (menu rozruchowe komputera: F8, F11, F12 lub Esc, zależnie od producenta). Pierwszy start powiększa magazyn do rozmiaru napędu.',
         'Unplug the other drive before you restart.': 'Odłącz drugi dysk przed ponownym uruchomieniem.',
         'UPDATE': 'AKTUALIZUJ',
+        'Update': 'Aktualizuj',
+        'Update Hades on a drive from an image': 'Zaktualizuj Hades na napędzie z obrazu',
+        'Update LibreELEC Hades on this drive': 'Aktualizuj LibreELEC Hades na tym napędzie',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Aktualizuje LibreELEC Hades na napędzie, zachowując jego ustawienia.',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Aktualizacja z poziomu Hades wymaga około {0} wolnego miejsca; z tego programu – nic.',
+        'Use this image': 'Użyj tego obrazu',
         'Use {0}? (yes/no)': 'Użyć {0}? (tak/nie)',
         'VERSION': 'WERSJA',
         'What else is on that disk stays as it is.': 'Reszta tego dysku zostaje bez zmian.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'To, co dał GitHub, NIE jest podpisane przez LibreELEC Hades i nic nie jest pobierane: {0}',
+        'What is on this drive now is erased': 'To, co jest teraz na tym napędzie, zostanie wymazane',
         'What it took out': 'Co usunął',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Co zapisuje w oprogramowaniu układowym tego komputera, jednorazowo, na końcu: żądanie o rozmiarze około 1 KB, aby program rozruchowy Hades (shim) zaoferował ten klucz przy następnym uruchomieniu Hades, oraz wpis tego napędu na liście napędów Hades, które uruchamia ten komputer (HadesDrives), aby rozpoznał napęd przy jego pierwszym uruchomieniu. Nic poza tym: nie zmienia list Secure Boot komputera (db, KEK, PK, dbx), kolejności rozruchu ani startu innego systemu, i nic z tego nie pozostaje uruchomione.',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Tego, co zapisała jego diagnostyka (folder hades-diag), nie udało się zachować i zostało utracone.',
@@ -16015,6 +21187,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': 'To, co odczytano z powrotem z {0}, nie jest tym, co zapisano.',
         'What you will have on this PC': 'Co będziesz mieć na tym komputerze',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Gdy startuje z Secure Boot, program rozruchowy Hades (pochodzi z Debiana 13) aktualizuje w oprogramowaniu układowym listę blokującą stare programy rozruchowe Linuksa ze znanymi błędami (sprzed lutego 2025). Jeśli ten komputer ma inny Linux z Secure Boot, który nie był od tego czasu aktualizowany, zaktualizuj go najpierw. Windows nie jest tym dotknięty.',
+        'Where do you want it?': 'Gdzie to ma być?',
         'While it checks, the drive is only read.': 'Podczas sprawdzania napęd jest tylko odczytywany.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': 'Z --secure-boot aktualizacja potrzebuje obok siebie podpisanego manifestu lub podpisanej listy wydań, w których jest wymieniona (hades-manifest.json lub hades-releases.json, z plikiem .sig: to, co „download --update-file” przechowuje razem z nią). SHA256SUMS nie wystarczy: LibreELEC Hades z Secure Boot go nie odczytuje i nie instaluje sam niczego innego. Nic nie zostało skopiowane.',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Z włączoną diagnostyką uruchom komputer z Hades, odczekaj pięć minut, wyłącz go z jego menu i wróć tutaj.',
@@ -16073,9 +21246,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('{0} uruchomienie komputera, {1}.', '{0} uruchomienia komputera, {1}.', '{0} uruchomień komputera, {1}.',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0} do {1} Hz',
+        '{0}%': '{0}%',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}, folder aktualizacji napędu, nie jest w jego magazynie: coś jest tam zamontowane. Najpierw to odmontuj. Nic nie skopiowano.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}? (tak/nie)',
     },
     'ru': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '(LibreELEC Hades старше 2.0 не читает этот список: сначала он спрашивает на своём экране.)',
@@ -16089,38 +21264,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: для LibreELEC Hades, который запускается с Secure Boot: проверяются его ключ и сертификат, требуется подписанное подтверждение обновления, и этот компьютер узнаёт накопитель. Secure Boot это не включает: для этого нужно заново записать его системный раздел, а здесь это делает только «write».',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: он запускается с Secure Boot, с ключом этого компьютера, который создаётся здесь и хранится только в хранилище накопителя (для этого нужна программа openssl).',
         '4K up to {0} Hz': '4K до {0} Гц',
+        'A drive that has Hades': 'Накопитель с Hades',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'Выпуск, отозванный LibreELEC Hades: он не записывается',
+        'A request is waiting in the firmware': 'В микропрограмме ожидает запрос',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'В микропрограмме этого компьютера ожидает следующего запуска запрос на принятие ключа Secure Boot системы LibreELEC Hades. Удалить этот запрос? (да/нет)',
         'A sound bar or a receiver counts here when it is on.': 'Саундбар или ресивер учитывается здесь, когда он включён.',
         'An update is the .tar file of a release.': 'Обновление — это файл .tar выпуска.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Обновление было прервано: Hades завершит его или вернётся к предыдущему при запуске.',
+        'Appearance': 'Вид',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Запрос у GitHub списка выпусков LibreELEC Hades...',
+        'Back': 'Назад',
+        'Cancel': 'Отмена',
         'Cancelled.': 'Отменено.',
         'Cancelled. Nothing was changed.': 'Отменено. Ничего не изменено.',
         'Cancelled. Nothing was copied.': 'Отменено. Ничего не скопировано.',
         'Cancelled. Nothing was written.': 'Отменено. Ничего не записано.',
         'Cancelled: give the path of the file.': 'Отменено: укажите путь к файлу.',
+        'Change...': 'Изменить...',
+        'Check again': 'Проверить ещё раз',
+        'Check and repair': 'Проверить и исправить',
         'Checking the drive...': 'Проверка накопителя...',
+        'Checking the image...': 'Проверка образа...',
         'Checking {0}...': 'Проверка {0}...',
         'Checking: {0}% ({1} / {2})': 'Проверка: {0}% ({1} / {2})',
         'Checks a file against the signatures next to it.': 'Проверяет файл по подписям рядом с ним.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'Проверяет, цел ли накопитель с LibreELEC Hades; он только читается. С образом, с которого он записан, сравнивает одно с другим.',
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'Проверяет, цел ли накопитель, и исправляет его, не трогая ваши настройки',
+        'Choose a folder...': 'Выбрать папку...',
+        'Choose another...': 'Выбрать другой...',
+        'Close': 'Закрыть',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': 'Обычные клавиши: ASUS F8 (ноутбуки Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. Точно это сказано в руководстве к компьютеру.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Подключите накопитель с Hades, и он появится здесь. Если он внутри этого компьютера, он найдётся сам.',
         'Connect the TV and look again to see what you get on it.': 'Подключите телевизор и посмотрите ещё раз, что вы на нём получите.',
         'CONTINUE': 'ПРОДОЛЖИТЬ',
         'Copied': 'Скопировано',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Копирует сохранённое Hades в папку на этом компьютере, в том числе с внутреннего диска',
+        'Copy': 'Копировать',
+        'Copy an update file to a drive': 'Скопировать файл обновления на накопитель',
         'Copying...': 'Копирование...',
+        'Dark': 'Тёмный',
         'Delete the damaged list of this PC? (yes/no)': 'Удалить повреждённый список этого компьютера? (да/нет)',
+        'Delete the request': 'Удалить запрос',
         'Deletes it and leaves its space free': 'Удаляет его и освобождает место',
         'Deleting the Hades partitions...': 'Удаление разделов Hades...',
         'DEVICE': 'УСТРОЙСТВО',
+        'Disks of this PC that are not offered:': 'Диски этого компьютера, которые не предлагаются:',
         'Display': 'Экран',
+        'Do not unplug the drive or turn the PC off while it lasts.': 'Не отключайте накопитель и не выключайте компьютер, пока это продолжается.',
+        "Don't see your disk?": 'Не видите свой диск?',
+        "Don't see your drive?": 'Не видите свой накопитель?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Готово: накопитель удалён из списка этого компьютера (список прочитан обратно); в нём остаётся {0} накопитель.', 'Готово: накопитель удалён из списка этого компьютера (список прочитан обратно); в нём остаются {0} накопителя.', 'Готово: накопитель удалён из списка этого компьютера (список прочитан обратно); в нём остаётся {0} накопителей.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Готово: в списке этого компьютера больше нет ни одного накопителя с LibreELEC Hades (список прочитан обратно).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': 'Готово: {0} лежит в папке обновлений накопителя, записан и прочитан обратно. Запустите с него LibreELEC Hades: он установит обновление и запустится снова.',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Готово: {0} записано и прочитано обратно, совпадает (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': 'Готово: {0}, его размер и SHA-256 совпадают с подписанным списком.',
+        'Download ({0})': 'Скачать ({0})',
+        'Download LibreELEC Hades': 'Скачать LibreELEC Hades',
+        'Download...': 'Скачать...',
         'Downloading {0} ({1})...': 'Скачивание {0} ({1})...',
         'Downloading: {0}% ({1} / {2})': 'Скачивание: {0}% ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'Скачивает выпуск с GitHub и проверяет его по подписи.',
@@ -16128,28 +21328,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': 'Каждый накопитель сохраняет LibreELEC Hades и всё, что на нём есть: изменился только список этого компьютера. Чтобы использовать накопитель для чего-то другого, отформатируйте его средствами этой системы.',
         'entry “{0}” of the boot menu of the PC': 'пункт «{0}» меню загрузки компьютера',
         'ERASE': 'СТЕРЕТЬ',
+        'Erase and install': 'Стереть и установить',
         'Erasing the disk...': 'Стирание диска...',
         'Every release of the list has been withdrawn.': 'Все выпуски из списка отозваны.',
         'Everything is in its place': 'Всё на своих местах',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Всё на нём будет потеряно. Введите имя накопителя ({0}), чтобы стереть его и записать образ:',
+        'EVERYTHING on this disk will be ERASED': 'ВСЁ на этом диске будет СТЁРТО',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Всё, что запускает Hades, на месте. Из двух копий таблицы разделов одна не цела.',
         'FILE': 'ФАЙЛ',
+        'File (Enter: the newest one that is here or in Downloads):': 'Файл (Enter: самый новый из тех, что здесь или в «Загрузках»):',
         'Films in 3D are seen in 2D on this display': 'Фильмы в 3D на этом экране видны в 2D',
         'Films in 3D are seen in 3D on this display': 'Фильмы в 3D на этом экране видны в 3D',
         'Films in Dolby Vision are seen in HDR10.': 'Фильмы в Dolby Vision показываются в HDR10.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Фильмы в Dolby Vision показываются в HDR10. На этой Radeon сам Dolby Vision — параметр в настройках, пока на испытании.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Фильмы в HDR и Dolby Vision показываются с цветами, приведёнными к этому экрану.',
         'FOLDER': 'ПАПКА',
+        'For the window of this program, install Tk: {0}.': 'Чтобы у этой программы было окно, установите Tk: {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': 'С USB-накопителя не затрагиваются ни эта система, ни ваши диски. Если это не для вас, выньте накопитель — и всё.',
         'GitHub could not be asked: {0}': 'Не удалось обратиться к GitHub: {0}',
         'Give the file to check.': 'Укажите файл для проверки.',
         'Graphics': 'Графика',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'Hades создан для компьютеров с процессором Intel или AMD, а в этом другой: подготовьте USB-накопитель здесь и запустите с него такой компьютер.',
+        'Hades is ready on your {0}': 'Hades готов на {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades отметил в них ошибку и проверяет их при запуске. Отсюда их не трогают.',
+        'Hades on your {0}': 'Hades на {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades записывает на свой накопитель, что происходит во время работы, чтобы выяснить, почему что-то идёт не так.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Если свой вы только что подключили, подождите несколько секунд и нажмите «Обновить список».',
         'IMAGE': 'ОБРАЗ',
         'In order, and as Hades left them.': 'В порядке и такие, какими их оставил Hades.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'Внутри компьютера Hades не видит другие диски NVMe/SATA, как и с USB; их показывает пункт его меню.',
+        'Install': 'Установить',
+        'Install from scratch...': 'Установить с нуля...',
+        'Install Hades on a drive, erasing it': 'Установить Hades на накопитель, стерев его',
+        'Install or update Hades': 'Установить или обновить Hades',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'Установленный внутри компьютера, Hades видит остальные диски только для чтения. С USB-накопителя он их не видит.',
+        'Internal disk': 'Внутренний диск',
+        'is erased': 'стирается',
+        'is written again': 'записывается заново',
         'It can be repaired': 'Это можно исправить',
         'It can be written.': 'На него можно записывать.',
         'It depends on the TV': 'Это зависит от телевизора',
@@ -16168,6 +21383,7 @@ TEXTS = {
         'It is read only.': 'Он только для чтения.',
         'It is too small ({0}; the image needs {1}).': 'Он слишком мал ({0}; образу нужно {1}).',
         'It reads at {0} MB/s.': 'Читает со скоростью {0} МБ/с.',
+        'It was not completed.': 'Не завершено.',
         'It was not read.': 'Не прочитано.',
         'Its files are written again with the repair.': 'Его файлы записываются заново при исправлении.',
         'Its partition table cannot be read.': 'Его таблицу разделов не удаётся прочитать.',
@@ -16175,15 +21391,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Его серийный номер не читается: диск внутри компьютера записывается, только если серийный номер позволяет его отличить.',
         'Its space is free: the disks program of this system can use it for a partition.': 'Его место свободно: программа для работы с дисками этой системы может создать на нём раздел.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Его системный раздел записывается заново из образа. То, что вы сами положили в этот раздел, будет потеряно.',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'Её окно и его размер (иначе как у рабочего стола); без экрана то же самое в терминале.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades ОТОЗВАЛ этот выпуск ({0}): его политика больше не позволяет его устанавливать (скорее всего, проблема безопасности). Используйте более новый.',
+        'LibreELEC Hades Installer': 'Установщик LibreELEC Hades',
         'LibreELEC Hades installer for Linux {0}': 'Установщик LibreELEC Hades для Linux {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades удалён',
         'LibreELEC Hades is updated': 'LibreELEC Hades обновлён',
         'LibreELEC Hades on it: its version cannot be read here': 'LibreELEC Hades на нём: его версию здесь прочитать нельзя',
         'LibreELEC Hades on it: {0}': 'LibreELEC Hades на нём: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Светлый',
+        'Look again': 'Посмотреть ещё раз',
+        'Looking at the drives of this PC...': 'Поиск накопителей этого компьютера...',
+        'Looking at this PC...': 'Просмотр этого компьютера...',
         'Looking at what it saved...': 'Просмотр сохранённого...',
         'Missing or cut short: {0}.': 'Отсутствует или неполно: {0}.',
+        'MMC card': 'Карта MMC',
+        'More options': 'Другие параметры',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'LibreELEC Hades есть более чем на одном накопителе: используется тот, который идёт первым в порядке загрузки компьютера. Отключите другой, чтобы использовать этот.',
         'Name one drive with --to, or every drive with --all.': 'Укажите один накопитель через --to или все накопители через --all.',
         'Next: sudo python3 {0} {1} "{2}"': 'Далее: sudo python3 {0} {1} "{2}"',
@@ -16193,6 +21417,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'Ни один другой диск этого компьютера не затрагивается.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Политика корневых ключей ещё не опубликована: используются ключи, записанные в этой программе.',
         'No update file was found here: give its path, or download one first ("download").': 'Здесь файл обновления не найден: укажите путь к нему или сначала скачайте его («download»).',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Ни один из {0} подключённых USB-накопителей нельзя использовать здесь: «Не видите свой накопитель?» объясняет почему.',
+        'None of them changes anything until you say so': 'Ни один из них ничего не меняет, пока вы не скажете',
         'Not as it was written: {0}.': 'Не такое, каким было записано: {0}.',
         'Not offered: {0}': 'Не предлагается: {0}',
         'Not written: {0}': 'Не записывается: {0}',
@@ -16200,6 +21426,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Ничто подписанное, что читает система, не называет этот файл: при следующем запуске LibreELEC Hades спросит на своём экране, прежде чем установить его, а при Secure Boot не установит его.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Ничего не скопировано: система установила бы один из них вместо этого.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Ничего не отправлено. Идеальных фильтров нет: просмотрите файлы, прежде чем кому-то их отдать.',
+        'Now, try it': 'Теперь попробуйте',
+        'Number (Enter: leave):': 'Номер (Enter: выйти):',
         'Number of the drive (Enter: cancel):': 'Номер накопителя (Enter: отмена):',
         'Number of the release (Enter: the newest):': 'Номер выпуска (Enter: самый новый):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'Мелких фрагментов, из которых состоят меню и обложки, читает {0} в секунду.',
@@ -16209,14 +21437,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'На этой графике Intel HDR10 выводится, как только вы включите его в настройках Hades.',
         'On {0}, with your settings as they were. Checked by reading back what was written.': 'На {0}, с вашими настройками без изменений. Проверено чтением записанного обратно.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Одна из двух копий таблицы разделов этого диска не цела. В целях безопасности ничего не удалено.',
+        'One step in a terminal': 'Один шаг в терминале',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Здесь удалось прочитать только часть того, что сообщает этот экран: Hades читает всё при запуске.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Продолжайте, только если знаете, откуда он (например, ваша собственная сборка). Введите {0}, чтобы продолжить:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Только для этого запуска: при следующем включении компьютер запустится как обычно. Больше ничего в компьютере не меняется.',
+        'Only if this PC keeps Secure Boot turned on.': 'Только если на этом компьютере Secure Boot остаётся включённым.',
         'Only the keys written in this program are used.': 'Используются только ключи, записанные в этой программе.',
         'Partition {0}: {1}, {2}': 'Раздел {0}: {1}, {2}',
         'Partitions and start': 'Разделы и запуск',
         'Picture': 'Изображение',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'Подключите USB-флешку или USB-диск. Список обновляется сам.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Политика {0} корневых ключей: ключей {1}, нижний порог {2}, отозванных выпусков: {3}.',
+        'Prepare a USB drive': 'Подготовить USB-накопитель',
         'Read whole, and its own checksums say that it is as it was written.': 'Прочитана целиком, и её собственные контрольные суммы говорят, что она такая, какой была записана.',
         'Read whole, and the same as that of {0}, which Hades signed.': 'Прочитана целиком и совпадает с системой из {0}, подписанной Hades.',
         'Read whole, and the same as that of {0}.': 'Прочитана целиком и совпадает с системой из {0}.',
@@ -16224,24 +21456,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Чтение: {0}% ({1} / {2})',
         'Ready to start from a USB drive': 'Готов к запуску с USB-накопителя',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'Готов к запуску с USB-накопителя. Secure Boot включён: включите «Запускать с Secure Boot» в разделе «Другие параметры», когда будете его готовить.',
+        'Refresh list': 'Обновить список',
         'Releases (newest first):': 'Выпуски (сначала новые):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'Выпуски, подписанные LibreELEC Hades, сначала новые. Образ проверяется по этому подписанному списку, прежде чем его использовать.',
         'REMOVE': 'УДАЛИТЬ',
+        'Remove LibreELEC Hades': 'Удалить LibreELEC Hades',
+        'Remove LibreELEC Hades from this drive': 'Удалить LibreELEC Hades с этого накопителя',
+        'Remove LibreELEC Hades...': 'Удалить LibreELEC Hades...',
+        'Repair': 'Исправить',
+        'Restart into Hades': 'Перезагрузить в Hades',
         'Restart into LibreELEC Hades': 'Перезагрузить в LibreELEC Hades',
+        'Restart now': 'Перезагрузить сейчас',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Перезагрузите компьютер и, как только появится логотип, нажмите клавишу его меню загрузки; затем выберите накопитель с LibreELEC Hades.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Перезагрузите компьютер и, как только появится логотип, нажмите {0} (клавишу меню загрузки этого компьютера); затем выберите накопитель с LibreELEC Hades.',
         'Restart the PC now? (yes/no)': 'Перезагрузить компьютер сейчас? (да/нет)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': 'Один раз перезагружает компьютер в LibreELEC Hades на накопителе через пункт меню загрузки компьютера, в котором указан его раздел (как это делает установщик для Windows: пункт, где указано только устройство, не используется). Не создаёт пунктов и не меняет порядок загрузки; следующий запуск проходит как обычно.',
+        'Save diagnostics': 'Сохранять диагностику',
+        'Save in': 'Сохранить в',
+        'Save the diagnostics here': 'Сохранить диагностику здесь',
         'Save your work first: the PC restarts at once, and your programs are closed.': 'Сначала сохраните свою работу: компьютер сразу перезагрузится, и ваши программы будут закрыты.',
+        'SD card': 'Карта SD',
+        'Secure Boot and diagnostics': 'Secure Boot и диагностика',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot сейчас выключен на этом компьютере: включите его в BIOS, чтобы запускать LibreELEC Hades с ним.',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Для Secure Boot нужна программа openssl, которой нет в этой системе: установите её (пакет openssl) и запустите это снова или запишите без --secure-boot. Ничего не записано.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: принять ключ при первом запуске',
         'Secure Boot: one step the first time': 'Secure Boot: один шаг в первый раз',
+        'Serial number: not reported by this drive': 'Серийный номер: этот накопитель его не сообщает',
+        'Serial number: {0}': 'Серийный номер: {0}',
         'serial {0}': 'серийный номер {0}',
         'Set and read back: the PC restarts now.': 'Установлено и прочитано обратно: компьютер перезагружается.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS и SHA256SUMS.sig рядом с этим файлом — не от одного выпуска, или один из них изменён. Положите рядом с ним оба файла выпуска этого файла (скачайте их снова, в отдельную папку) и запустите команду снова.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS или SHA256SUMS.sig рядом с этим файлом не удаётся прочитать.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig рядом с этим файлом не является подписью LibreELEC Hades. Скачайте выпуск снова.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig рядом с этим файлом сделан не ключом LibreELEC Hades. Скачайте выпуск снова.',
+        'Signed by Hades and complete': 'Подписан Hades и полон',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Подписано LibreELEC Hades: SHA256SUMS перечисляет его как {0} (ключ {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Подписано LibreELEC Hades: {0} называет его ({1}, {2}).',
         'Sound': 'Звук',
@@ -16251,7 +21499,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Запустите компьютер с этого диска (меню загрузки компьютера: F8, F11, F12 или Esc, в зависимости от производителя). При первом запуске хранилище становится размером с диск.',
         'Start with Secure Boot': 'Запускать с Secure Boot',
         'Starting': 'Запуск',
+        'stays as it is': 'остаётся как есть',
         'stereo': 'стерео',
+        'Stop': 'Остановить',
         'Stopped.': 'Остановлено.',
         'Stopped. The drive is left without a valid system: write it again.': 'Остановлено. На накопителе нет допустимой системы: запишите её снова.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Остановлено. Полученное сохранено: запустите то же скачивание снова, чтобы продолжить с этого места.',
@@ -16273,6 +21523,7 @@ TEXTS = {
         'The copy was not made: {0}': 'Копия не сделана: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Диагностика включена: LibreELEC Hades сохраняет то, что находит, в папке hades-diag, на части накопителя с именем LIBREELEC, и ничего никуда не отправляет. Чтобы отключить её, снова назовите там файл DIAG-ON.TXT именем DIAG-OFF.TXT.',
         'The disk has changed since you chose it. Nothing was written: choose it again.': 'Диск изменился с тех пор, как вы его выбрали. Ничего не записано: выберите его снова.',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'С диском идёт работа. Дождитесь её окончания: если её прервать, диск останется в полусделанном состоянии.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'Диск пуст: отформатируйте его средствами этой системы, прежде чем использовать для чего-то другого.',
         'The download failed: {0}': 'Не удалось скачать: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Накопитель изменился во время подготовки. Ничего не записано: начните заново.',
@@ -16322,6 +21573,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'Остальное декодируется и выводится в {0}.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'Остальное декодируется, а объёмный звук выводится в Dolby 5.1.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'Остальная часть накопителя будет для ваших настроек, дополнений и медиатеки, как только Hades запустится в первый раз.',
+        'The rights of root were not given: nothing was changed.': 'Права root не были предоставлены: ничего не изменено.',
         'The signed SHA256SUMS next to this file does not list it.': 'Подписанный SHA256SUMS рядом с этим файлом не содержит его.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Подписанный SHA256SUMS рядом с этим файлом указывает для него другую контрольную сумму: он изменён. Скачайте его снова.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Не удалось исправить меню запуска накопителя: оно по-прежнему указывает на другой накопитель.',
@@ -16334,10 +21586,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'Системный раздел этого диска — {0}, а у этого образа — {1}: обновить его нельзя, нужно установить с нуля. Ничего не затронуто.',
         'The two copies of its table of files are not the same.': 'Две копии его таблицы файлов не одинаковы.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Не удалось скопировать обновление на накопитель: {0}. От него ничего не осталось.',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Подключённый USB-накопитель нельзя использовать здесь: «Не видите свой накопитель?» объясняет почему.',
         'The whole disk is erased, with these partitions:': 'Будет стёрт весь диск вместе с этими разделами:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Рядом с этим файлом есть SHA256SUMS.sig, но нет SHA256SUMS.',
         'There is no drive {0}.': 'Накопителя {0} нет.',
         'There is no file {0}.': 'Файла {0} нет.',
+        'There is no image yet': 'Образа пока нет',
         'There is no LibreELEC Hades on {0}.': 'На {0} нет LibreELEC Hades.',
         'There is no room for three more entries in the folders of the image.': 'В папках образа нет места для ещё трёх записей.',
         'There is no SHA256SUMS.sig next to this file.': 'Рядом с этим файлом нет SHA256SUMS.sig.',
@@ -16360,15 +21614,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Этот образ не может запускаться с Secure Boot: в нём нет программ, которые нужны Secure Boot (shimx64.efi и mmx64.efi в папке /secureboot).',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Этот образ не может запускаться с Secure Boot: в нём уже есть {0}, значит, он уже был подготовлен к запуску с Secure Boot. Используйте образ в том виде, в каком он был скачан.',
         'This image has its diagnostics on already: what is written from it has them on.': 'В этом образе диагностика уже включена: записанное с него имеет её включённой.',
+        'This image is not signed by LibreELEC Hades': 'Этот образ не подписан LibreELEC Hades',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'В этом образе LibreELEC Hades нет диагностики, которую можно включить: нужен более новый. Ничего не записано.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Этот LibreELEC Hades не запускается с Secure Boot, и обновление его не включает (для этого нужно заново записать его системный раздел). Запишите образ с --secure-boot (это сотрёт накопитель) или воспользуйтесь установщиком для Windows. Ничего не изменено.',
         'This Linux system starts from it ({0}).': 'С него запускается эта система Linux ({0}).',
         'This Linux system uses it ({0}).': 'Его использует эта система Linux ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': 'Для записи на накопитель нужны права root: запустите это через sudo.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'Для этого нужны права root, а в этой системе нет окна, чтобы запросить их у вас. Введите это в терминале — результат будет тот же:',
         'This needs the rights of root: run it with sudo.': 'Нужны права root: запустите это через sudo.',
+        'This PC': 'Этот компьютер',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Не удалось сообщить этому компьютеру о накопителе: при запуске с Secure Boot он может задать вопрос на компьютере, прежде чем продолжить.',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Этот компьютер не принял запрос, из-за которого синий экран сам предлагает ключ. При первом запуске выберите «Enroll key from disk», диск Hades, файл HADES-SB.CER, затем «Continue», «Yes» и «Reboot». Код не запрашивается.',
         'This PC does not list {0}: there is nothing to forget.': 'В списке этого компьютера нет {0}: забывать нечего.',
+        'This PC has no internal disk other than the one that this system starts from.': 'В этом компьютере нет внутреннего диска, кроме того, с которого запускается эта система.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'В этом компьютере есть ещё один внутренний диск, но он не предлагается: «Не видите свой диск?» объясняет почему.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'В этом компьютере есть ещё {0} внутренних дисков, но ни один из них не предлагается: «Не видите свой диск?» объясняет почему.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Этот компьютер знает накопитель: при запуске с Secure Boot он без вопросов докажет, что это именно этот накопитель.',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'В списке этого компьютера нет ни одного накопителя с LibreELEC Hades: забывать нечего.',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': 'Этот компьютер запускается по-старому (BIOS): здесь Hades ставится на USB-накопитель.',
@@ -16381,18 +21641,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'Для переходника у Hades в настройках есть проверка, которая показывает, доходит ли сигнал.',
         'To continue, type {0}:': 'Чтобы продолжить, введите {0}:',
         'To repair it: {0}': 'Чтобы исправить его: {0}',
+        'Tools': 'Инструменты',
+        'Try again': 'Повторить',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Включите телевизор и посмотрите ещё раз: это читается с него. Hades тоже прочитает это сам при запуске.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Два подключённых накопителя — копии друг друга: {0} и {1}. Компьютер может перепутать их при запуске.',
         'Unmounted {0}.': 'Размонтировано {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Отключите накопитель и запустите с него компьютер (меню загрузки компьютера: F8, F11, F12 или Esc, в зависимости от производителя). При первом запуске хранилище становится размером с накопитель.',
         'Unplug the other drive before you restart.': 'Отключите другой накопитель перед перезагрузкой.',
         'UPDATE': 'ОБНОВИТЬ',
+        'Update': 'Обновить',
+        'Update Hades on a drive from an image': 'Обновить Hades на накопителе из образа',
+        'Update LibreELEC Hades on this drive': 'Обновить LibreELEC Hades на этом накопителе',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Обновляет LibreELEC Hades на накопителе, сохраняя его настройки.',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Для обновления из самого Hades нужно около {0} свободного места; из этой программы — нисколько.',
+        'Use this image': 'Использовать этот образ',
         'Use {0}? (yes/no)': 'Использовать {0}? (да/нет)',
         'VERSION': 'ВЕРСИЯ',
         'What else is on that disk stays as it is.': 'Всё остальное на этом диске остаётся как есть.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'То, что дал GitHub, НЕ подписано LibreELEC Hades, и ничего не скачивается: {0}',
+        'What is on this drive now is erased': 'То, что сейчас на этом накопителе, стирается',
         'What it took out': 'Что он убрал',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Что он записывает в микропрограмму этого компьютера, один раз, по завершении: запрос размером около 1 КБ, чтобы загрузчик Hades (shim) предложил этот ключ при следующем запуске Hades, и запись об этом накопителе в списке накопителей Hades, которые запускает этот компьютер (HadesDrives), чтобы он узнал накопитель при первом запуске. Больше ничего: он не меняет списки Secure Boot компьютера (db, KEK, PK, dbx), порядок загрузки или запуск другой системы, и ничего из него не остаётся работать.',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'То, что сохранила его диагностика (папка hades-diag), не удалось сохранить, и оно потеряно.',
@@ -16404,6 +21671,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': 'Прочитанное обратно из {0} не совпадает с тем, что было записано.',
         'What you will have on this PC': 'Что вы получите на этом компьютере',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'При запуске с Secure Boot загрузчик Hades (он из Debian 13) обновляет в микропрограмме список, блокирующий старые загрузчики Linux с известными ошибками (до февраля 2025). Если на этом компьютере есть другой Linux с Secure Boot, не обновлявшийся с тех пор, сначала обновите его. Windows это не затрагивает.',
+        'Where do you want it?': 'Куда его установить?',
         'While it checks, the drive is only read.': 'Во время проверки накопитель только читается.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': 'С --secure-boot обновлению нужен рядом с ним подписанный манифест или подписанный список выпусков, где оно названо (hades-manifest.json или hades-releases.json, с его .sig: то, что «download --update-file» хранит вместе с ним). SHA256SUMS недостаточно: LibreELEC Hades с Secure Boot его не читает и больше ничего не устанавливает сам. Ничего не скопировано.',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'С включённой диагностикой запустите компьютер с Hades, подождите пять минут, выключите его из меню и вернитесь сюда.',
@@ -16462,9 +21730,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('{0} запуск компьютера, {1}.', '{0} запуска компьютера, {1}.', '{0} запусков компьютера, {1}.',),
         '{0} TB': '{0} ТБ',
         '{0} up to {1} Hz': '{0} до {1} Гц',
+        '{0}%': '{0} %',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}, папка обновлений накопителя, находится не в его хранилище: туда что-то смонтировано. Сначала размонтируйте это. Ничего не скопировано.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}? (да/нет)',
     },
     'tr': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': "(2.0'dan eski bir LibreELEC Hades bu listeyi okumaz: önce ekranında sorar.)",
@@ -16478,38 +21748,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: Secure Boot ile başlayan bir LibreELEC Hades için: anahtarı ve sertifikası denetlenir, güncellemenin imzalı kanıtı istenir ve bu bilgisayar sürücüyü tanır. Secure Boot\'u açmaz: bunun için sistem bölümünün yeniden yazılması gerekir ve bunu burada yalnızca "write" yapar.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot ile, burada oluşturulan ve yalnızca sürücünün deposunda saklanan bu bilgisayara ait bir anahtarla başlar (openssl programı gerekir).',
         '4K up to {0} Hz': "4K, {0} Hz'ye kadar",
+        'A drive that has Hades': 'Hades olan bir sürücü',
         'A release that LibreELEC Hades has withdrawn: it is not written': "LibreELEC Hades'in geri çektiği bir sürüm: yazılmaz",
+        'A request is waiting in the firmware': 'Bellenimde bir istek bekliyor',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': "Bu bilgisayarın belleniminde, bir LibreELEC Hades'in Secure Boot anahtarını kabul etmek için sonraki başlatmayı bekleyen bir istek var. Bu istek silinsin mi? (evet/hayır)",
         'A sound bar or a receiver counts here when it is on.': 'Ses çubuğu ya da alıcı, açıkken burada sayılır.',
         'An update is the .tar file of a release.': 'Güncelleme, bir sürümün .tar dosyasıdır.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': 'Bir güncelleme yarıda kaldı: Hades başlarken onu tamamlar ya da öncekine döner.',
+        'Appearance': 'Görünüm',
         'Asking GitHub for the releases of LibreELEC Hades...': "GitHub'dan LibreELEC Hades sürümleri isteniyor...",
+        'Back': 'Geri',
+        'Cancel': 'İptal',
         'Cancelled.': 'İptal edildi.',
         'Cancelled. Nothing was changed.': 'İptal edildi. Hiçbir şey değiştirilmedi.',
         'Cancelled. Nothing was copied.': 'İptal edildi. Hiçbir şey kopyalanmadı.',
         'Cancelled. Nothing was written.': 'İptal edildi. Hiçbir şey yazılmadı.',
         'Cancelled: give the path of the file.': 'İptal edildi: dosyanın yolunu verin.',
+        'Change...': 'Değiştir...',
+        'Check again': 'Yeniden denetle',
+        'Check and repair': 'Denetle ve onar',
         'Checking the drive...': 'Sürücü denetleniyor...',
+        'Checking the image...': 'Görüntü denetleniyor...',
         'Checking {0}...': '{0} denetleniyor...',
         'Checking: {0}% ({1} / {2})': 'Denetleniyor: %{0} ({1} / {2})',
         'Checks a file against the signatures next to it.': 'Bir dosyayı yanındaki imzalara göre denetler.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'LibreELEC Hades bulunan bir sürücünün tam olup olmadığına bakar; sürücüyü yalnızca okur. Yazıldığı görüntü verilirse ikisini karşılaştırır.',
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'Sürücünün tam olup olmadığına bakar ve ayarlarınıza dokunmadan düzeltir',
+        'Choose a folder...': 'Klasör seç...',
+        'Choose another...': 'Başka seç...',
+        'Close': 'Kapat',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': 'Yaygın tuşlar: ASUS F8 (dizüstülerde Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. Kesin bilgi bilgisayarın kılavuzundadır.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Hades olan sürücüyü takın, burada görünür. Bu bilgisayarın içindeyse kendiliğinden bulunur.',
         'Connect the TV and look again to see what you get on it.': 'Televizyonu bağlayın ve üzerinde neler olacağını görmek için yeniden bakın.',
         'CONTINUE': 'DEVAM',
         'Copied': 'Kopyalandı',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': "Hades'in kaydettiklerini bu bilgisayardaki bir klasöre kopyalar, iç diskten de",
+        'Copy': 'Kopyala',
+        'Copy an update file to a drive': 'Bir güncelleme dosyasını sürücüye kopyala',
         'Copying...': 'Kopyalanıyor...',
+        'Dark': 'Koyu',
         'Delete the damaged list of this PC? (yes/no)': 'Bu bilgisayarın bozuk listesi silinsin mi? (evet/hayır)',
+        'Delete the request': 'İsteği sil',
         'Deletes it and leaves its space free': 'Siler ve alanını boş bırakır',
         'Deleting the Hades partitions...': 'Hades bölümleri siliniyor...',
         'DEVICE': 'AYGIT',
+        'Disks of this PC that are not offered:': 'Bu bilgisayarın sunulmayan diskleri:',
         'Display': 'Ekran',
+        'Do not unplug the drive or turn the PC off while it lasts.': 'Bu sürerken sürücüyü çıkarmayın ve bilgisayarı kapatmayın.',
+        "Don't see your disk?": 'Diskinizi görmüyor musunuz?',
+        "Don't see your drive?": 'Sürücünüzü görmüyor musunuz?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('Tamam: sürücü bu bilgisayarın listesinden çıkarıldı (geri okundu); listede {0} sürücü kaldı.', 'Tamam: sürücü bu bilgisayarın listesinden çıkarıldı (geri okundu); listede {0} sürücü kaldı.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': 'Tamam: bu bilgisayarın listesinde artık LibreELEC Hades olan hiçbir sürücü yok (geri okundu).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': "Bitti: {0}, sürücünün güncelleme klasöründe, yazıldı ve geri okundu. LibreELEC Hades'i buradan başlatın: güncellemeyi yükler ve yeniden başlar.",
         'Done: {0} written and read back, identical (SHA-256 {1}...).': 'Bitti: {0} yazıldı ve geri okundu, aynı (SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': "Bitti: {0}, boyutu ve SHA-256'sı imzalı listeyle aynı.",
+        'Download ({0})': 'İndir ({0})',
+        'Download LibreELEC Hades': "LibreELEC Hades'i indir",
+        'Download...': 'İndir...',
         'Downloading {0} ({1})...': '{0} indiriliyor ({1})...',
         'Downloading: {0}% ({1} / {2})': 'İndiriliyor: %{0} ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': "GitHub'dan bir sürüm indirir, imzasına göre denetler.",
@@ -16517,28 +21812,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': "Her sürücü LibreELEC Hades'i ve üzerindeki her şeyi korur: yalnızca bu bilgisayarın listesi değişti. Bir sürücüyü başka bir şey için kullanmak için onu bu sistemin araçlarıyla biçimlendirin.",
         'entry “{0}” of the boot menu of the PC': 'bilgisayarın önyükleme menüsünün “{0}” girdisi',
         'ERASE': 'SİL',
+        'Erase and install': 'Sil ve yükle',
         'Erasing the disk...': 'Disk siliniyor...',
         'Every release of the list has been withdrawn.': 'Listedeki her sürüm geri çekildi.',
         'Everything is in its place': 'Her şey yerinde',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'Üzerindeki her şey kaybolur. Silmek ve görüntüyü yazmak için sürücünün adını ({0}) yazın:',
+        'EVERYTHING on this disk will be ERASED': 'Bu diskteki HER ŞEY SİLİNECEK',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': "Hades'i başlatan her şey yerinde. Bölüm tablosunun iki kopyasından biri tam değil.",
         'FILE': 'DOSYA',
+        'File (Enter: the newest one that is here or in Downloads):': "Dosya (Enter: burada veya İndirilenler'de bulunan en yenisi):",
         'Films in 3D are seen in 2D on this display': '3D filmler bu ekranda 2D görünür',
         'Films in 3D are seen in 3D on this display': '3D filmler bu ekranda 3D görünür',
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision filmler HDR10 olarak görünür.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': "Dolby Vision filmler HDR10 olarak görünür. Bu Radeon'da Dolby Vision'ın kendisi, hâlâ denenmekte olan bir ayar seçeneğidir.",
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR ve Dolby Vision filmler, renkleri bu ekrana uyarlanmış olarak görünür.',
         'FOLDER': 'KLASÖR',
+        'For the window of this program, install Tk: {0}.': "Bu programın penceresi için Tk'yi yükleyin: {0}.",
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': 'USB sürücüden ne bu sisteme ne de disklerinize dokunulur. Size göre değilse sürücüyü çıkarın, hepsi bu.',
         'GitHub could not be asked: {0}': "GitHub'a sorulamadı: {0}",
         'Give the file to check.': 'Denetlenecek dosyayı verin.',
         'Graphics': 'Grafik',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'Hades, Intel veya AMD işlemcili bilgisayarlar için yapıldı ve bunda başka bir işlemci var: USB sürücüyü burada hazırlayın ve o bilgisayarlardan birini onunla başlatın.',
+        'Hades is ready on your {0}': 'Hades hazır: {0}',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades bunlarda bir hata not etti ve başlarken denetler. Buradan bunlara dokunulmaz.',
+        'Hades on your {0}': 'Hades şurada: {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades, bir şeyin neden yolunda gitmediğini anlamak için çalışırken olanları kendi sürücüsüne yazar.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': 'Sürücünüzü yeni taktıysanız birkaç saniye bekleyin ve "Listeyi yenile"ye basın.',
         'IMAGE': 'GÖRÜNTÜ',
         'In order, and as Hades left them.': "Düzgün ve Hades'in bıraktığı gibi.",
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': "Bilgisayarın içinde Hades diğer NVMe/SATA disklerini, USB'den olduğu gibi görmez; menüsündeki bir girdi onları gösterir.",
+        'Install': 'Yükle',
+        'Install from scratch...': 'Sıfırdan yükle...',
+        'Install Hades on a drive, erasing it': "Hades'i bir sürücüye, onu silerek yükle",
+        'Install or update Hades': "Hades'i yükle veya güncelle",
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'Bilgisayarın içine yüklenen Hades diğer diskleri salt okunur görür. USB sürücüden onları görmez.',
+        'Internal disk': 'İç disk',
+        'is erased': 'silinir',
+        'is written again': 'yeniden yazılır',
         'It can be repaired': 'Onarılabilir',
         'It can be written.': 'Yazılabilir.',
         'It depends on the TV': 'Televizyona bağlı',
@@ -16557,6 +21867,7 @@ TEXTS = {
         'It is read only.': 'Salt okunur.',
         'It is too small ({0}; the image needs {1}).': 'Çok küçük ({0}; görüntü {1} gerektiriyor).',
         'It reads at {0} MB/s.': '{0} MB/sn hızla okuyor.',
+        'It was not completed.': 'Tamamlanmadı.',
         'It was not read.': 'Okunmadı.',
         'Its files are written again with the repair.': 'Dosyaları onarımla yeniden yazılır.',
         'Its partition table cannot be read.': 'Bölüm tablosu okunamıyor.',
@@ -16564,15 +21875,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'Seri numarası okunamıyor: bilgisayarın içindeki bir disk yalnızca seri numarası onu ayırt ettiğinde yazılır.',
         'Its space is free: the disks program of this system can use it for a partition.': 'Alanı boş: bu sistemin disk programı onu bir bölüm için kullanabilir.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'Sistem bölümü görüntüden yeniden yazılır. O bölüme elle koyduklarınız kaybolur.',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'Penceresi ve pencerenin boyutu (yoksa masaüstününki); ekran yoksa aynısı terminalde.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades bu sürümü ({0}) GERİ ÇEKTİ: ilkesi artık yüklenmesine izin vermiyor (büyük olasılıkla bir güvenlik sorunu). Daha yenisini kullanın.',
+        'LibreELEC Hades Installer': 'LibreELEC Hades Yükleyicisi',
         'LibreELEC Hades installer for Linux {0}': 'Linux için LibreELEC Hades yükleyicisi {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades kaldırıldı',
         'LibreELEC Hades is updated': 'LibreELEC Hades güncellendi',
         'LibreELEC Hades on it: its version cannot be read here': 'Üzerinde LibreELEC Hades var: sürümü burada okunamıyor',
         'LibreELEC Hades on it: {0}': 'Üzerinde LibreELEC Hades var: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': 'Açık',
+        'Look again': 'Yeniden bak',
+        'Looking at the drives of this PC...': 'Bu bilgisayarın sürücülerine bakılıyor...',
+        'Looking at this PC...': 'Bu bilgisayara bakılıyor...',
         'Looking at what it saved...': 'Kaydettiklerine bakılıyor...',
         'Missing or cut short: {0}.': 'Eksik ya da yarım: {0}.',
+        'MMC card': 'MMC kartı',
+        'More options': 'Diğer seçenekler',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'Birden fazla sürücüde LibreELEC Hades var: bilgisayarın önyükleme sırasında önce gelen kullanılır. Onun yerine diğerini kullanmak için ilkini çıkarın.',
         'Name one drive with --to, or every drive with --all.': '--to ile bir sürücüyü ya da --all ile tüm sürücüleri belirtin.',
         'Next: sudo python3 {0} {1} "{2}"': 'Sonraki: sudo python3 {0} {1} "{2}"',
@@ -16582,6 +21901,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'Bu bilgisayarın hiçbir başka diskine dokunulmaz.',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'Kök anahtarların ilkesi henüz yayımlanmadı: bu programda yazılı anahtarlar kullanılır.',
         'No update file was found here: give its path, or download one first ("download").': 'Burada güncelleme dosyası bulunamadı: yolunu verin veya önce bir tane indirin ("download").',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': 'Takılı {0} USB sürücüden hiçbiri burada kullanılamaz: "Sürücünüzü görmüyor musunuz?" nedenini söyler.',
+        'None of them changes anything until you say so': 'Siz söyleyene kadar hiçbiri bir şey değiştirmez',
         'Not as it was written: {0}.': 'Yazıldığı gibi değil: {0}.',
         'Not offered: {0}': 'Sunulmuyor: {0}',
         'Not written: {0}': 'Yazılmadı: {0}',
@@ -16589,6 +21910,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Sistemin okuduğu imzalı hiçbir şey bu dosyayı adlandırmıyor: bir sonraki başlatmada LibreELEC Hades onu yüklemeden önce ekranında sorar ve Secure Boot ile yüklemez.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Hiçbir şey kopyalanmadı: sistem bunun yerine onlardan birini yüklerdi.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': 'Hiçbir şey gönderilmedi. Hiçbir süzgeç kusursuz değildir: birine vermeden önce dosyalara bakın.',
+        'Now, try it': 'Şimdi deneyin',
+        'Number (Enter: leave):': 'Numara (Enter: çık):',
         'Number of the drive (Enter: cancel):': 'Sürücünün numarası (Enter: iptal):',
         'Number of the release (Enter: the newest):': 'Sürümün numarası (Enter: en yeni):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'Menülerin ve kapakların oluştuğu küçük parçalardan saniyede {0} tane okuyor.',
@@ -16598,14 +21921,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'Bu Intel grafikte HDR10, Hades ayarlarında açtığınızda çıkar.',
         'On {0}, with your settings as they were. Checked by reading back what was written.': '{0} üzerinde, ayarlarınız olduğu gibi. Yazılanlar geri okunarak denetlendi.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'Bu diskin bölüm tablosunun iki kopyasından biri tam değil. Güvenlik için hiçbir şey silinmedi.',
+        'One step in a terminal': 'Terminalde tek bir adım',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'Bu ekranın bildirdiklerinin burada yalnızca bir kısmı okunabildi: Hades başladığında hepsini okur.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Yalnızca nereden geldiğini biliyorsanız devam edin (örneğin kendi derlemeniz). Devam etmek için {0} yazın:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'Yalnızca o başlatma için: bilgisayar bir sonraki açıldığında her zamanki gibi başlar. Bilgisayarda başka hiçbir şey değiştirilmez.',
+        'Only if this PC keeps Secure Boot turned on.': "Yalnızca bu bilgisayar Secure Boot'u açık tutuyorsa.",
         'Only the keys written in this program are used.': 'Yalnızca bu programda yazılı anahtarlar kullanılır.',
         'Partition {0}: {1}, {2}': 'Bölüm {0}: {1}, {2}',
         'Partitions and start': 'Bölümler ve başlatma',
         'Picture': 'Görüntü',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'Bir USB bellek veya USB disk takın. Liste kendiliğinden güncellenir.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Kök anahtarların {0} ilkesi: {1} anahtar, alt sınır {2}, geri çekilen sürümler: {3}.',
+        'Prepare a USB drive': 'USB sürücü hazırla',
         'Read whole, and its own checksums say that it is as it was written.': 'Tamamı okundu; kendi sağlama değerleri de yazıldığı gibi olduğunu söylüyor.',
         'Read whole, and the same as that of {0}, which Hades signed.': "Tamamı okundu ve Hades'in imzaladığı {0} içindekiyle aynı.",
         'Read whole, and the same as that of {0}.': 'Tamamı okundu ve {0} içindekiyle aynı.',
@@ -16613,24 +21940,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Okunuyor: %{0} ({1} / {2})',
         'Ready to start from a USB drive': 'USB sürücüden başlamaya hazır',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'USB sürücüden başlamaya hazır. Secure Boot açık: sürücüyü hazırlarken "Diğer seçenekler" içinde "Secure Boot ile başlat"ı açın.',
+        'Refresh list': 'Listeyi yenile',
         'Releases (newest first):': 'Sürümler (en yeni önce):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'LibreELEC Hades tarafından imzalanmış sürümler, en yeni önce. Görüntü, kullanılmadan önce bu imzalı listeye göre denetlenir.',
         'REMOVE': 'KALDIR',
+        'Remove LibreELEC Hades': "LibreELEC Hades'i kaldır",
+        'Remove LibreELEC Hades from this drive': "LibreELEC Hades'i bu sürücüden kaldır",
+        'Remove LibreELEC Hades...': "LibreELEC Hades'i kaldır...",
+        'Repair': 'Onar',
+        'Restart into Hades': "Hades'e yeniden başlat",
         'Restart into LibreELEC Hades': "LibreELEC Hades'e yeniden başlat",
+        'Restart now': 'Şimdi yeniden başlat',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'Bilgisayarı yeniden başlatın ve logosu görünür görünmez önyükleme menüsünün tuşuna basın; sonra LibreELEC Hades olan sürücüyü seçin.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'Bilgisayarı yeniden başlatın ve logosu görünür görünmez {0} tuşuna basın (bu bilgisayarın önyükleme menüsü tuşu); sonra LibreELEC Hades olan sürücüyü seçin.',
         'Restart the PC now? (yes/no)': 'Bilgisayar şimdi yeniden başlatılsın mı? (evet/hayır)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': "Bilgisayarı, önyükleme menüsünde bölümünü adlandıran girdi üzerinden bir kez bir sürücüdeki LibreELEC Hades'e yeniden başlatır (Windows yükleyicisinin yaptığı gibi: yalnızca aygıtı adlandıran bir girdi kullanılmaz). Hiçbir girdi oluşturmaz ve önyükleme sırasını değiştirmez; ondan sonraki başlatma her zamanki gibidir.",
+        'Save diagnostics': 'Tanılamayı kaydet',
+        'Save in': 'Kaydedilecek yer',
+        'Save the diagnostics here': 'Tanılamayı buraya kaydet',
         'Save your work first: the PC restarts at once, and your programs are closed.': 'Önce çalışmanızı kaydedin: bilgisayar hemen yeniden başlar ve programlarınız kapatılır.',
+        'SD card': 'SD kart',
+        'Secure Boot and diagnostics': 'Secure Boot ve tanılama',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': "Secure Boot şu anda bu bilgisayarda kapalı: LibreELEC Hades'i onunla başlatmak için BIOS'ta açın.",
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot için bu sistemde olmayan openssl programı gerekir: onu yükleyin (openssl paketi) ve bunu yeniden çalıştırın ya da --secure-boot olmadan yazın. Hiçbir şey yazılmadı.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: anahtarı ilk başlatmada kabul edin',
         'Secure Boot: one step the first time': 'Secure Boot: ilk seferde tek bir adım',
+        'Serial number: not reported by this drive': 'Seri numarası: bu sürücü bildirmiyor',
+        'Serial number: {0}': 'Seri numarası: {0}',
         'serial {0}': 'seri no {0}',
         'Set and read back: the PC restarts now.': 'Ayarlandı ve geri okundu: bilgisayar şimdi yeniden başlıyor.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'Bu dosyanın yanındaki SHA256SUMS ve SHA256SUMS.sig aynı sürümden değil veya biri değiştirilmiş. Bu dosyanın sürümüne ait ikisini yanına koyun (yeniden, kendi klasörlerine indirin) ve komutu yeniden çalıştırın.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'Bu dosyanın yanındaki SHA256SUMS veya SHA256SUMS.sig okunamıyor.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'Bu dosyanın yanındaki SHA256SUMS.sig bir LibreELEC Hades imzası değil. Sürümü yeniden indirin.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'Bu dosyanın yanındaki SHA256SUMS.sig bir LibreELEC Hades anahtarıyla yapılmamış. Sürümü yeniden indirin.',
+        'Signed by Hades and complete': 'Hades tarafından imzalı ve tam',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'LibreELEC Hades tarafından imzalandı: SHA256SUMS bunu {0} olarak listeliyor (anahtar {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'LibreELEC Hades tarafından imzalandı: {0} bunu adlandırıyor ({1}, {2}).',
         'Sound': 'Ses',
@@ -16640,7 +21983,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'Bilgisayarı o diskten başlatın (bilgisayarın önyükleme menüsü: üreticiye göre F8, F11, F12 veya Esc). İlk başlatma depoyu disk kadar büyük yapar.',
         'Start with Secure Boot': 'Secure Boot ile başlat',
         'Starting': 'Başlatma',
+        'stays as it is': 'olduğu gibi kalır',
         'stereo': 'stereo',
+        'Stop': 'Durdur',
         'Stopped.': 'Durduruldu.',
         'Stopped. The drive is left without a valid system: write it again.': 'Durduruldu. Sürücüde geçerli bir sistem kalmadı: yeniden yazın.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Durduruldu. Gelenler saklandı: kaldığı yerden devam etmek için aynı indirmeyi yeniden çalıştırın.',
@@ -16662,6 +22007,7 @@ TEXTS = {
         'The copy was not made: {0}': 'Kopya yapılamadı: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': 'Tanılama açık: LibreELEC Hades bulduklarını sürücünün LIBREELEC adlı bölümündeki hades-diag klasöründe saklar ve hiçbir yere bir şey göndermez. Kapatmak için oradaki DIAG-ON.TXT dosyasının adını yeniden DIAG-OFF.TXT yapın.',
         'The disk has changed since you chose it. Nothing was written: choose it again.': 'Disk, onu seçtiğinizden beri değişti. Hiçbir şey yazılmadı: yeniden seçin.',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'Disk üzerinde çalışılıyor. Bitmesini bekleyin: kesilirse disk yarım kalır.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'Disk boş: başka bir iş için kullanmadan önce bu sistemin araçlarıyla biçimlendirin.',
         'The download failed: {0}': 'İndirme başarısız oldu: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': 'Sürücü hazırlanırken değişti. Hiçbir şey yazılmadı: baştan başlayın.',
@@ -16711,6 +22057,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'Kalanı çözülür ve {0} olarak çıkar.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'Kalanı çözülür ve surround ses Dolby 5.1 olarak çıkar.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'Hades ilk kez başladıktan sonra sürücünün geri kalanı ayarlarınız, eklentileriniz ve kitaplığınız içindir.',
+        'The rights of root were not given: nothing was changed.': 'Root hakları verilmedi: hiçbir şey değiştirilmedi.',
         'The signed SHA256SUMS next to this file does not list it.': 'Bu dosyanın yanındaki imzalı SHA256SUMS onu listelemiyor.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Bu dosyanın yanındaki imzalı SHA256SUMS onun için başka bir sağlama toplamı veriyor: değiştirilmiş. Yeniden indirin.',
         'The start menu of the drive could not be put right: it still names another drive.': 'Sürücünün başlangıç menüsü düzeltilemedi: hâlâ başka bir sürücüyü gösteriyor.',
@@ -16723,10 +22070,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'O diskin sistem bölümü {0}, bu görüntüninki {1}: güncellenemez, sıfırdan yüklenmesi gerekir. Hiçbir şeye dokunulmadı.',
         'The two copies of its table of files are not the same.': 'Dosya tablosunun iki kopyası aynı değil.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': 'Güncelleme sürücüye kopyalanamadı: {0}. Ondan hiçbir şey bırakılmadı.',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': 'Takılı USB sürücü burada kullanılamaz: "Sürücünüzü görmüyor musunuz?" nedenini söyler.',
         'The whole disk is erased, with these partitions:': 'Diskin tamamı şu bölümlerle birlikte silinir:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Bu dosyanın yanında bir SHA256SUMS.sig var, ancak SHA256SUMS yok.',
         'There is no drive {0}.': '{0} sürücüsü yok.',
         'There is no file {0}.': '{0} dosyası yok.',
+        'There is no image yet': 'Henüz görüntü yok',
         'There is no LibreELEC Hades on {0}.': '{0} üzerinde LibreELEC Hades yok.',
         'There is no room for three more entries in the folders of the image.': 'Görüntünün klasörlerinde üç girdi daha için yer yok.',
         'There is no SHA256SUMS.sig next to this file.': 'Bu dosyanın yanında SHA256SUMS.sig yok.',
@@ -16749,15 +22098,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': "Bu görüntü Secure Boot ile başlayamaz: Secure Boot'un ihtiyaç duyduğu programları içermiyor (/secureboot klasöründeki shimx64.efi ve mmx64.efi).",
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Bu görüntü Secure Boot ile başlayamaz: içinde zaten {0} var, yani daha önce Secure Boot ile başlayacak şekilde hazırlanmış. Görüntüyü indirildiği haliyle kullanın.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Bu görüntüde tanılama zaten açık: ondan yazılanda da açık olur.',
+        'This image is not signed by LibreELEC Hades': 'Bu görüntü LibreELEC Hades tarafından imzalanmamış',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': "LibreELEC Hades'in bu görüntüsünde açılacak tanılama yok: daha yenisi gerekir. Hiçbir şey yazılmadı.",
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Bu LibreELEC Hades Secure Boot ile başlamıyor ve bir güncelleme onu açmaz (bunun için sistem bölümünün yeniden yazılması gerekir). Görüntüyü --secure-boot ile yazın (sürücüyü siler) ya da Windows yükleyicisini kullanın. Hiçbir şey değiştirilmedi.',
         'This Linux system starts from it ({0}).': 'Bu Linux sistemi ondan başlıyor ({0}).',
         'This Linux system uses it ({0}).': 'Bu Linux sistemi onu kullanıyor ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': 'Bir sürücüye yazmak için root hakları gerekir: sudo ile çalıştırın.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'Bunun için root hakları gerekir ve bu sistemde bunları sizden isteyecek bir pencere yok. Bunu bir terminale yazın, aynısını yapar:',
         'This needs the rights of root: run it with sudo.': 'Bunun için root hakları gerekir: sudo ile çalıştırın.',
+        'This PC': 'Bu bilgisayar',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Sürücü bu bilgisayara tanıtılamadı: Secure Boot ile başladığında, devam etmeden önce bilgisayarda bir soru sorabilir.',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Bu bilgisayar, mavi ekranın anahtarı kendisinin sunmasını sağlayan isteği kabul etmedi. İlk başlatmada “Enroll key from disk”, Hades diskini, HADES-SB.CER dosyasını, sonra “Continue”, “Yes” ve “Reboot” seçin. Kod istenmez.',
         'This PC does not list {0}: there is nothing to forget.': 'Bu bilgisayarın listesinde {0} yok: unutulacak bir şey yok.',
+        'This PC has no internal disk other than the one that this system starts from.': 'Bu bilgisayarda, bu sistemin başladığı disk dışında iç disk yok.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'Bu bilgisayarda bir iç disk daha var, ancak sunulmuyor: "Diskinizi görmüyor musunuz?" nedenini söyler.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'Bu bilgisayarda {0} iç disk daha var, ancak hiçbiri sunulmuyor: "Diskinizi görmüyor musunuz?" nedenini söyler.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Bu bilgisayar sürücüyü tanıyor: Secure Boot ile başladığında, sormadan bu sürücü olduğunu kanıtlar.',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Bu bilgisayarın listesinde LibreELEC Hades olan hiçbir sürücü yok: unutulacak bir şey yok.',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': 'Bu bilgisayar eski yöntemle (BIOS) başlıyor: burada Hades bir USB sürücüye yüklenir.',
@@ -16770,18 +22125,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': "Adaptör için Hades'in ayarlarında, ulaşıp ulaşmadığını gösteren bir test var.",
         'To continue, type {0}:': 'Devam etmek için {0} yazın:',
         'To repair it: {0}': 'Onarmak için: {0}',
+        'Tools': 'Araçlar',
+        'Try again': 'Yeniden dene',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'Televizyonu açın ve yeniden bakın: bu ondan okunur. Hades de başlarken bunu kendisi okur.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Bağlı iki sürücü birbirinin kopyası: {0} ve {1}. Bilgisayarınız açılırken bunları karıştırabilir.',
         'Unmounted {0}.': '{0} bağlantısı kesildi.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Sürücüyü çıkarın ve bilgisayarı ondan başlatın (bilgisayarın önyükleme menüsü: üreticiye göre F8, F11, F12 veya Esc). İlk başlatma depoyu sürücü kadar büyük yapar.',
         'Unplug the other drive before you restart.': 'Yeniden başlatmadan önce diğer sürücüyü çıkarın.',
         'UPDATE': 'GÜNCELLE',
+        'Update': 'Güncelle',
+        'Update Hades on a drive from an image': "Bir sürücüdeki Hades'i görüntüden güncelle",
+        'Update LibreELEC Hades on this drive': "LibreELEC Hades'i bu sürücüde güncelle",
         'Updates LibreELEC Hades on a drive, keeping its settings.': "Bir sürücüdeki LibreELEC Hades'i ayarlarını koruyarak günceller.",
         'Updating from Hades itself needs about {0} free; from this program, none.': "Hades'in içinden güncellemek için yaklaşık {0} boş alan gerekir; bu programdan ise hiç gerekmez.",
+        'Use this image': 'Bu görüntüyü kullan',
         'Use {0}? (yes/no)': '{0} kullanılsın mı? (evet/hayır)',
         'VERSION': 'SÜRÜM',
         'What else is on that disk stays as it is.': 'O diskteki diğer her şey olduğu gibi kalır.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': "GitHub'ın verdiği LibreELEC Hades tarafından İMZALANMAMIŞ ve hiçbir şey indirilmiyor: {0}",
+        'What is on this drive now is erased': 'Bu sürücüde şu an olanlar silinir',
         'What it took out': 'Çıkardıkları',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': "Bitince bu bilgisayarın bellenimine bir kez yazdığı şey: Hades'in önyükleme programının (shim) bu anahtarı Hades'in bir sonraki başlatılışında sunması için yaklaşık 1 KB'lık bir istek ve bu sürücünün, bu bilgisayarın başlattığı Hades sürücüleri listesindeki kaydı (HadesDrives); böylece sürücüyü ilk başlatılışında tanır. Başka hiçbir şey: bilgisayarın Secure Boot listelerini (db, KEK, PK, dbx), önyükleme sırasını veya başka bir sistemin başlatılmasını değiştirmez ve hiçbir parçası çalışır durumda kalmaz.",
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': 'Tanılamasının kaydettikleri (hades-diag klasörü) saklanamadı ve kayboldu.',
@@ -16793,6 +22155,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': '{0} için geri okunan, yazılanla aynı değil.',
         'What you will have on this PC': 'Bu bilgisayarda neler olacak',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': "Secure Boot ile başladığında Hades'in önyükleme programı (Debian 13'ten gelir), bellenimde bilinen hataları olan eski Linux önyükleyicilerini (Şubat 2025'ten öncekileri) engelleyen bir listeyi günceller. Bu bilgisayarda o zamandan beri güncellenmemiş Secure Boot'lu başka bir Linux varsa önce onu güncelleyin. Windows etkilenmez.",
+        'Where do you want it?': 'Nerede olsun?',
         'While it checks, the drive is only read.': 'Denetlerken sürücü yalnızca okunur.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': '--secure-boot ile güncellemenin yanında onu listeleyen imzalı manifest ya da imzalı sürümler listesi bulunmalıdır (hades-manifest.json ya da hades-releases.json, .sig dosyasıyla: "download --update-file" komutunun onunla birlikte sakladığı şey). SHA256SUMS yetmez: Secure Boot ile LibreELEC Hades onu okumaz ve kendiliğinden başka hiçbir şey yüklemez. Hiçbir şey kopyalanmadı.',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': 'Tanılama açıkken bilgisayarı Hades ile başlatın, beş dakika bekleyin, menüsünden kapatın ve buraya dönün.',
@@ -16851,9 +22214,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('Bilgisayarın {0} başlatması, {1}.', 'Bilgisayarın {0} başlatması, {1}.',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': "{0}, {1} Hz'ye kadar",
+        '{0}%': '%{0}',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}, sürücünün güncelleme klasörü, depolamasında değil: oraya bir şey bağlanmış. Önce onun bağlantısını kesin. Hiçbir şey kopyalanmadı.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}? (evet/hayır)',
     },
     'zh_cn': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '（早于 2.0 的 LibreELEC Hades 不会读取该列表：它会先在屏幕上询问。）',
@@ -16867,38 +22232,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot：用于以 Secure Boot 启动的 LibreELEC Hades：会检查它的密钥和证书，要求提供更新的已签名证明，并让这台电脑认识该驱动器。它不会开启 Secure Boot：那需要重新写入它的系统分区，而在这里只有“write”会这样做。',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot：以 Secure Boot 启动，使用这台电脑的密钥，该密钥在此生成，只保存在驱动器的存储中（需要 openssl 程序）。',
         '4K up to {0} Hz': '4K，最高 {0} Hz',
+        'A drive that has Hades': '装有 Hades 的驱动器',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'LibreELEC Hades 已撤回的版本：不会写入',
+        'A request is waiting in the firmware': '固件中有一个待处理的请求',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': '这台电脑的固件中有一个请求在等待下次启动：接受某个 LibreELEC Hades 的 Secure Boot 密钥。要删除该请求吗？（是/否）',
         'A sound bar or a receiver counts here when it is on.': '回音壁或功放开启时也计算在内。',
         'An update is the .tar file of a release.': '更新是某个版本的 .tar 文件。',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '有一次更新中途中断：Hades 启动时会完成它，或恢复到之前的版本。',
+        'Appearance': '外观',
         'Asking GitHub for the releases of LibreELEC Hades...': '正在向 GitHub 查询 LibreELEC Hades 的版本……',
+        'Back': '返回',
+        'Cancel': '取消',
         'Cancelled.': '已取消。',
         'Cancelled. Nothing was changed.': '已取消。未做任何更改。',
         'Cancelled. Nothing was copied.': '已取消。未复制任何内容。',
         'Cancelled. Nothing was written.': '已取消。未写入任何内容。',
         'Cancelled: give the path of the file.': '已取消：请提供文件的路径。',
+        'Change...': '更改…',
+        'Check again': '重新检查',
+        'Check and repair': '检查与修复',
         'Checking the drive...': '正在检查驱动器…',
+        'Checking the image...': '正在检查镜像……',
         'Checking {0}...': '正在检查 {0}……',
         'Checking: {0}% ({1} / {2})': '正在检查：{0}%（{1} / {2}）',
         'Checks a file against the signatures next to it.': '根据旁边的签名检查文件。',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': '检查装有 LibreELEC Hades 的驱动器是否完好；只读取，不写入。如果提供写入时所用的镜像，会将两者进行比较。',
+        'Checks whether the drive is whole, and puts it right without touching your settings': '检查驱动器是否完好，并在不触碰你设置的情况下修复',
+        'Choose a folder...': '选择文件夹…',
+        'Choose another...': '选择其他…',
+        'Close': '关闭',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': '常用按键：ASUS F8（笔记本为 Esc）、MSI F11、Gigabyte F12、ASRock F11、Dell F12、HP F9、Lenovo F12、Acer F12、Intel NUC F10。具体请以电脑的说明书为准。',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': '连接装有 Hades 的驱动器，它就会出现在这里。如果它在此电脑内部，会自动找到。',
         'Connect the TV and look again to see what you get on it.': '连接电视并重新查看，了解你将获得什么。',
         'CONTINUE': '继续',
         'Copied': '已复制',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': '将 Hades 保存的内容复制到此电脑的文件夹中，也可从内部磁盘复制',
+        'Copy': '复制',
+        'Copy an update file to a drive': '将更新文件复制到驱动器',
         'Copying...': '正在复制……',
+        'Dark': '深色',
         'Delete the damaged list of this PC? (yes/no)': '要删除这台电脑已损坏的列表吗？（是/否）',
+        'Delete the request': '删除该请求',
         'Deletes it and leaves its space free': '将其删除，并腾出空间',
         'Deleting the Hades partitions...': '正在删除 Hades 分区……',
         'DEVICE': '设备',
+        'Disks of this PC that are not offered:': '此电脑中未列出供选择的磁盘：',
         'Display': '显示器',
+        'Do not unplug the drive or turn the PC off while it lasts.': '在此期间请勿拔出驱动器或关闭电脑。',
+        "Don't see your disk?": '没有看到你的磁盘？',
+        "Don't see your drive?": '没有看到你的驱动器？',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('完成：该驱动器已从这台电脑的列表中移除（已回读验证）；列表中还剩 {0} 个驱动器。',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': '完成：这台电脑的列表中现在没有任何 LibreELEC Hades 驱动器（已回读验证）。',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': '完成：{0} 已写入该驱动器的更新文件夹，并已回读验证。请从该驱动器启动 LibreELEC Hades：它会安装更新并重新启动。',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': '完成：已写入 {0} 并回读，内容一致（SHA-256 {1}……）。',
         'Done: {0}, its size and SHA-256 those of the signed list.': '完成：{0}，其大小和 SHA-256 与已签名的列表一致。',
+        'Download ({0})': '下载（{0}）',
+        'Download LibreELEC Hades': '下载 LibreELEC Hades',
+        'Download...': '下载…',
         'Downloading {0} ({1})...': '正在下载 {0}（{1}）……',
         'Downloading: {0}% ({1} / {2})': '正在下载：{0}%（{1} / {2}）',
         'Downloads a release from GitHub, checked against its signature.': '从 GitHub 下载某个版本，并根据其签名进行检查。',
@@ -16906,28 +22296,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '每个驱动器都保留 LibreELEC Hades 及其上的所有内容：只有这台电脑的列表改变了。要把驱动器用于其他用途，请用此系统的工具将其格式化。',
         'entry “{0}” of the boot menu of the PC': '电脑引导菜单中的“{0}”项',
         'ERASE': '清除',
+        'Erase and install': '清除并安装',
         'Erasing the disk...': '正在清除磁盘……',
         'Every release of the list has been withdrawn.': '列表中的所有版本均已被撤回。',
         'Everything is in its place': '一切就位',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': '其上的所有内容都将丢失。请输入该驱动器的名称（{0}）以清除它并写入镜像：',
+        'EVERYTHING on this disk will be ERASED': '此磁盘上的所有内容都将被清除',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': '启动 Hades 所需的一切都已就位。分区表的两份副本中有一份不完整。',
         'FILE': '文件',
+        'File (Enter: the newest one that is here or in Downloads):': '文件（按 Enter：此处或“下载”中最新的文件）：',
         'Films in 3D are seen in 2D on this display': '3D 影片在此显示器上以 2D 显示',
         'Films in 3D are seen in 3D on this display': '3D 影片在此显示器上以 3D 显示',
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision 影片以 HDR10 显示。',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Dolby Vision 影片以 HDR10 显示。在这块 Radeon 上，Dolby Vision 本身是设置中的一个选项，仍在试验中。',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR 和 Dolby Vision 影片会以适配此显示器的色彩显示。',
         'FOLDER': '文件夹',
+        'For the window of this program, install Tk: {0}.': '要使用本程序的窗口，请安装 Tk：{0}。',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': '从 USB 驱动器运行时，不会触碰本系统和你的磁盘。如果不适合你，拔下驱动器即可。',
         'GitHub could not be asked: {0}': '无法向 GitHub 查询：{0}',
         'Give the file to check.': '请提供要检查的文件。',
         'Graphics': '显卡',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'Hades 面向使用 Intel 或 AMD 处理器的电脑，而这台使用的是其他处理器：请在这里准备 USB 驱动器，然后用它启动那样的电脑。',
+        'Hades is ready on your {0}': 'Hades 已在 {0} 上就绪',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades 在其中记录到一个错误，启动时会进行检查。此处不会触碰它们。',
+        'Hades on your {0}': '将 Hades 装到 {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades 会把运行时发生的情况写入其驱动器，以便查明某些功能为何不正常。',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': '如果你刚插入了自己的驱动器，请等待几秒钟，然后按“刷新列表”。',
         'IMAGE': '镜像',
         'In order, and as Hades left them.': '状态正常，与 Hades 离开时一致。',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': '在电脑内部运行时，Hades 与从 USB 启动时一样，看不到其他 NVMe/SATA 磁盘；其菜单中有一个条目可以显示它们。',
+        'Install': '安装',
+        'Install from scratch...': '全新安装…',
+        'Install Hades on a drive, erasing it': '将 Hades 安装到驱动器（会清除其内容）',
+        'Install or update Hades': '安装或更新 Hades',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': '安装在电脑内部时，Hades 以只读方式查看其他磁盘。从 USB 驱动器运行时则看不到它们。',
+        'Internal disk': '内部磁盘',
+        'is erased': '会被清除',
+        'is written again': '会重新写入',
         'It can be repaired': '可以修复',
         'It can be written.': '可以写入。',
         'It depends on the TV': '取决于电视',
@@ -16946,6 +22351,7 @@ TEXTS = {
         'It is read only.': '它是只读的。',
         'It is too small ({0}; the image needs {1}).': '它太小了（{0}；镜像需要 {1}）。',
         'It reads at {0} MB/s.': '读取速度 {0} MB/s。',
+        'It was not completed.': '未完成。',
         'It was not read.': '未读取。',
         'Its files are written again with the repair.': '其中的文件会在修复时重新写入。',
         'Its partition table cannot be read.': '无法读取其分区表。',
@@ -16953,15 +22359,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': '无法读取其序列号：只有当序列号能区分电脑内部的磁盘时，才会写入它。',
         'Its space is free: the disks program of this system can use it for a partition.': '其空间已腾出：可以用本系统的磁盘程序在上面创建分区。',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': '其系统分区会用镜像重新写入。你手动放进该分区的内容会丢失。',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': '它的窗口及其大小（否则与桌面一致）；没有屏幕时，在终端中提供同样的功能。',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades 已撤回此版本（{0}）：其策略不再允许安装它（很可能是存在安全问题）。请使用较新的版本。',
+        'LibreELEC Hades Installer': 'LibreELEC Hades 安装程序',
         'LibreELEC Hades installer for Linux {0}': '适用于 Linux 的 LibreELEC Hades 安装程序 {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades 已移除',
         'LibreELEC Hades is updated': 'LibreELEC Hades 已更新',
         'LibreELEC Hades on it: its version cannot be read here': '其中的 LibreELEC Hades：在此处无法读取其版本',
         'LibreELEC Hades on it: {0}': '其中的 LibreELEC Hades：{0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}。',
+        'Light': '浅色',
+        'Look again': '重新查看',
+        'Looking at the drives of this PC...': '正在查看此电脑的驱动器…',
+        'Looking at this PC...': '正在查看这台电脑…',
         'Looking at what it saved...': '正在查看它保存的内容…',
         'Missing or cut short: {0}.': '缺失或不完整：{0}。',
+        'MMC card': 'MMC 卡',
+        'More options': '更多选项',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': '有多个驱动器含有 LibreELEC Hades：将使用在电脑启动顺序中排在最前的那个。若要改用另一个，请拔出这一个。',
         'Name one drive with --to, or every drive with --all.': '请用 --to 指定一个驱动器，或用 --all 指定所有驱动器。',
         'Next: sudo python3 {0} {1} "{2}"': '下一步：sudo python3 {0} {1} "{2}"',
@@ -16971,6 +22385,8 @@ TEXTS = {
         'No other disk of this PC is touched.': '这台电脑的其他磁盘都不会被改动。',
         'No policy of the root keys is published yet: the keys written in this program are used.': '尚未发布根密钥的策略：使用写在本程序中的密钥。',
         'No update file was found here: give its path, or download one first ("download").': '这里没有找到更新文件：请提供其路径，或先下载一个（“download”）。',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': '已插入的 {0} 个 USB 驱动器都无法在这里使用：“没有看到你的驱动器？”会说明原因。',
+        'None of them changes anything until you say so': '在你确认之前，它们不会更改任何内容',
         'Not as it was written: {0}.': '与写入时不一致：{0}。',
         'Not offered: {0}': '不提供：{0}',
         'Not written: {0}': '未写入：{0}',
@@ -16978,6 +22394,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': '系统读取的已签名文件中没有提到此文件：下次启动时，LibreELEC Hades 会先在屏幕上询问，然后才安装它；启用 Secure Boot 时则不会安装它。',
         'Nothing was copied: the system would install one of those in place of this one.': '未复制：系统会安装其中之一，而不是这个文件。',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': '没有发送任何内容。没有完美的过滤器：在交给他人之前，请先查看文件。',
+        'Now, try it': '现在来试试',
+        'Number (Enter: leave):': '编号（按 Enter：退出）：',
         'Number of the drive (Enter: cancel):': '驱动器编号（按 Enter：取消）：',
         'Number of the release (Enter: the newest):': '版本编号（按 Enter：最新版）：',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': '菜单和封面由许多小块组成，每秒可读取 {0} 块。',
@@ -16987,14 +22405,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': '在此 Intel 显卡上，在 Hades 的设置中打开后即可输出 HDR10。',
         'On {0}, with your settings as they were. Checked by reading back what was written.': '在 {0} 上，你的设置保持原样。已通过回读写入的内容进行检查。',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': '该磁盘分区表的两个副本中有一个不完整。为安全起见，未删除任何内容。',
+        'One step in a terminal': '在终端中执行一步',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': '在这里只能读取此显示器所声明内容的一部分：Hades 启动时会全部读取。',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '只有在你知道它的来源时才继续（例如你自己构建的镜像）。输入 {0} 继续：',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': '仅限这一次启动：电脑下次启动时会像往常一样启动。电脑的其他设置不会改变。',
+        'Only if this PC keeps Secure Boot turned on.': '仅当这台电脑保持开启 Secure Boot 时。',
         'Only the keys written in this program are used.': '仅使用写在本程序中的密钥。',
         'Partition {0}: {1}, {2}': '分区 {0}：{1}，{2}',
         'Partitions and start': '分区与启动',
         'Picture': '画面',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': '请插入 U 盘或 USB 磁盘。列表会自动更新。',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': '根密钥策略 {0}：{1} 个密钥，下限 {2}，已撤回的版本：{3}。',
+        'Prepare a USB drive': '准备 USB 驱动器',
         'Read whole, and its own checksums say that it is as it was written.': '已完整读取，其自身的校验和表明它与写入时一致。',
         'Read whole, and the same as that of {0}, which Hades signed.': '已完整读取，与 {0}（由 Hades 签名）中的系统相同。',
         'Read whole, and the same as that of {0}.': '已完整读取，与 {0} 中的系统相同。',
@@ -17002,24 +22424,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': '正在读取：{0}%（{1} / {2}）',
         'Ready to start from a USB drive': '可以从 USB 驱动器启动',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': '可以从 USB 驱动器启动。Secure Boot 已开启：准备驱动器时，请在“更多选项”中打开“以 Secure Boot 启动”。',
+        'Refresh list': '刷新列表',
         'Releases (newest first):': '版本（最新的在前）：',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': '由 LibreELEC Hades 签名的版本，最新的在前。使用镜像之前，会根据该签名列表对其进行检查。',
         'REMOVE': '移除',
+        'Remove LibreELEC Hades': '移除 LibreELEC Hades',
+        'Remove LibreELEC Hades from this drive': '从此驱动器中移除 LibreELEC Hades',
+        'Remove LibreELEC Hades...': '移除 LibreELEC Hades…',
+        'Repair': '修复',
+        'Restart into Hades': '重启进入 Hades',
         'Restart into LibreELEC Hades': '重启进入 LibreELEC Hades',
+        'Restart now': '立即重启',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': '重启电脑，并在出现其徽标时立即按下其引导菜单的按键；然后选择含有 LibreELEC Hades 的驱动器。',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': '重启电脑，并在出现其徽标时立即按下 {0}（这台电脑引导菜单的按键）；然后选择含有 LibreELEC Hades 的驱动器。',
         'Restart the PC now? (yes/no)': '现在重启电脑吗？（是/否）',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': '通过电脑引导菜单中指明其分区的条目，让电脑重启一次并进入驱动器上的 LibreELEC Hades（与 Windows 版安装程序相同：只指明设备的条目不会被采用）。它不创建任何条目，也不更改引导顺序；之后的启动照常进行。',
+        'Save diagnostics': '保存诊断信息',
+        'Save in': '保存到',
+        'Save the diagnostics here': '将诊断信息保存到此处',
         'Save your work first: the PC restarts at once, and your programs are closed.': '请先保存你的工作：电脑会立即重启，你的程序将被关闭。',
+        'SD card': 'SD 卡',
+        'Secure Boot and diagnostics': 'Secure Boot 与诊断',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': '这台电脑目前已关闭 Secure Boot：请在 BIOS 中开启它，才能以它启动 LibreELEC Hades。',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot 需要 openssl 程序，而此系统没有：请安装它（openssl 软件包）后重新运行，或者不带 --secure-boot 写入。未写入任何内容。',
         'Secure Boot: accept the key on the first start': 'Secure Boot：首次启动时接受密钥',
         'Secure Boot: one step the first time': 'Secure Boot：首次需要一个步骤',
+        'Serial number: not reported by this drive': '序列号：此驱动器未提供',
+        'Serial number: {0}': '序列号：{0}',
         'serial {0}': '序列号 {0}',
         'Set and read back: the PC restarts now.': '已设置并回读验证：电脑现在重启。',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": '此文件旁边的 SHA256SUMS 和 SHA256SUMS.sig 不属于同一个版本，或其中之一已被更改。请把此文件所属版本的这两个文件放到它旁边（重新下载，放到单独的文件夹中），然后重新运行该命令。',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': '无法读取此文件旁边的 SHA256SUMS 或 SHA256SUMS.sig。',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': '此文件旁边的 SHA256SUMS.sig 不是 LibreELEC Hades 的签名。请重新下载该版本。',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': '此文件旁边的 SHA256SUMS.sig 不是用 LibreELEC Hades 的密钥生成的。请重新下载该版本。',
+        'Signed by Hades and complete': '已由 Hades 签名且完整',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': '由 LibreELEC Hades 签名：SHA256SUMS 将其列为 {0}（密钥 {1}）。',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': '由 LibreELEC Hades 签名：{0} 提到了它（{1}，{2}）。',
         'Sound': '声音',
@@ -17029,7 +22467,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': '从该磁盘启动电脑（电脑的引导菜单：F8、F11、F12 或 Esc，视厂商而定）。首次启动会把存储扩大到磁盘的大小。',
         'Start with Secure Boot': '以 Secure Boot 启动',
         'Starting': '启动',
+        'stays as it is': '保持不变',
         'stereo': '立体声',
+        'Stop': '停止',
         'Stopped.': '已停止。',
         'Stopped. The drive is left without a valid system: write it again.': '已停止。驱动器上没有有效的系统：请重新写入。',
         'Stopped. What came is kept: run the same download again to go on from there.': '已停止。已收到的内容会保留：再次运行同一个下载，即可从该处继续。',
@@ -17051,6 +22491,7 @@ TEXTS = {
         'The copy was not made: {0}': '未能复制：{0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': '诊断已开启：LibreELEC Hades 会把发现的内容保存在驱动器上名为 LIBREELEC 的部分的 hades-diag 文件夹中，不会向任何地方发送任何内容。要关闭它，请把那里的 DIAG-ON.TXT 文件重新命名为 DIAG-OFF.TXT。',
         'The disk has changed since you chose it. Nothing was written: choose it again.': '自你选择以来，该磁盘已发生变化。未写入任何内容：请重新选择。',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': '正在处理该磁盘。请等待其完成：如果中途中断，磁盘会处于未完成的状态。',
         'The disk is empty: format it with the tools of this system before you use it for something else.': '磁盘是空的：用于其他用途之前，请先用本系统的工具将其格式化。',
         'The download failed: {0}': '下载失败：{0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': '驱动器在准备过程中发生了变化。未写入任何内容：请重新开始。',
@@ -17100,6 +22541,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': '其余的会解码并以 {0} 输出。',
         'The rest is decoded, and surround goes out in Dolby 5.1.': '其余的会解码，环绕声以 Dolby 5.1 输出。',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'Hades 首次启动后，驱动器的其余空间将用于你的设置、附加组件和媒体库。',
+        'The rights of root were not given: nothing was changed.': '未授予 root 权限：没有进行任何更改。',
         'The signed SHA256SUMS next to this file does not list it.': '此文件旁边的已签名 SHA256SUMS 中没有列出它。',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '此文件旁边的已签名 SHA256SUMS 给出的此文件校验和不同：它被更改过。请重新下载。',
         'The start menu of the drive could not be put right: it still names another drive.': '无法纠正驱动器的启动菜单：它仍指向另一个驱动器。',
@@ -17112,10 +22554,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': '该磁盘的系统分区为 {0}，而此镜像的为 {1}：无法更新，必须全新安装。未改动任何内容。',
         'The two copies of its table of files are not the same.': '其文件表的两份副本不一致。',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '无法将更新复制到驱动器：{0}。未留下任何部分。',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': '已插入的 USB 驱动器无法在这里使用：“没有看到你的驱动器？”会说明原因。',
         'The whole disk is erased, with these partitions:': '将清除整个磁盘，包括以下分区：',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': '此文件旁边有 SHA256SUMS.sig，但没有 SHA256SUMS。',
         'There is no drive {0}.': '没有驱动器 {0}。',
         'There is no file {0}.': '没有文件 {0}。',
+        'There is no image yet': '还没有镜像',
         'There is no LibreELEC Hades on {0}.': '{0} 上没有 LibreELEC Hades。',
         'There is no room for three more entries in the folders of the image.': '镜像的文件夹中没有再容纳三个条目的空间。',
         'There is no SHA256SUMS.sig next to this file.': '此文件旁边没有 SHA256SUMS.sig。',
@@ -17138,15 +22582,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': '此镜像无法以 Secure Boot 启动：它不含 Secure Boot 所需的程序（/secureboot 文件夹中的 shimx64.efi 和 mmx64.efi）。',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': '此镜像无法以 Secure Boot 启动：它已经含有 {0}，说明之前已被处理为以 Secure Boot 启动。请使用下载时的原始镜像。',
         'This image has its diagnostics on already: what is written from it has them on.': '此镜像已开启诊断：由它写入的内容也已开启诊断。',
+        'This image is not signed by LibreELEC Hades': '此镜像没有 LibreELEC Hades 的签名',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': '此 LibreELEC Hades 镜像没有可开启的诊断：需要较新的镜像。未写入任何内容。',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': '此 LibreELEC Hades 不以 Secure Boot 启动，而更新不会开启它（那需要重新写入它的系统分区）。请用 --secure-boot 写入镜像（会清除驱动器），或者使用 Windows 版安装程序。未做任何更改。',
         'This Linux system starts from it ({0}).': '此 Linux 系统从它启动（{0}）。',
         'This Linux system uses it ({0}).': '此 Linux 系统正在使用它（{0}）。',
         'This needs the rights of root to write to a drive: run it with sudo.': '写入驱动器需要 root 权限：请使用 sudo 运行。',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': '此操作需要 root 权限，而本系统没有可以向你请求权限的窗口。请在终端中输入以下命令，效果相同：',
         'This needs the rights of root: run it with sudo.': '这需要 root 权限：请使用 sudo 运行。',
+        'This PC': '此电脑',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': '无法让这台电脑认识该驱动器：以 Secure Boot 启动时，它可能会先在电脑上询问，然后才继续。',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': '这台电脑没有接受让蓝色屏幕自动提供密钥的请求。首次启动时，请选择“Enroll key from disk”，选择 Hades 的磁盘和文件 HADES-SB.CER，然后选择“Continue”、“Yes”和“Reboot”。不需要输入代码。',
         'This PC does not list {0}: there is nothing to forget.': '这台电脑的列表中没有 {0}：没有可忘记的内容。',
+        'This PC has no internal disk other than the one that this system starts from.': '这台电脑除了本系统启动所用的磁盘外，没有其他内部磁盘。',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': '这台电脑还有一块内部磁盘，但没有列出：“没有看到你的磁盘？”会说明原因。',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': '这台电脑还有 {0} 块内部磁盘，但都没有列出：“没有看到你的磁盘？”会说明原因。',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': '这台电脑认识该驱动器：以 Secure Boot 启动时，它会证明自己就是这个驱动器，无需询问。',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': '这台电脑的列表中没有任何 LibreELEC Hades 驱动器：没有可忘记的内容。',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': '这台电脑以传统方式（BIOS）启动：在这里，Hades 安装到 USB 驱动器上。',
@@ -17159,18 +22609,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': '如果使用转接器，Hades 的设置中有一项测试，可显示信号是否到达。',
         'To continue, type {0}:': '要继续，请输入 {0}：',
         'To repair it: {0}': '修复方法：{0}',
+        'Tools': '工具',
+        'Try again': '重试',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': '请打开电视并重新查看：这些信息是从电视读取的。Hades 启动时也会自行读取。',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '两个已连接的驱动器互为副本：{0} 和 {1}。电脑启动时可能会把它们弄混。',
         'Unmounted {0}.': '已卸载 {0}。',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': '拔出驱动器，并从它启动电脑（电脑的引导菜单：F8、F11、F12 或 Esc，视厂商而定）。首次启动会把存储扩大到驱动器的大小。',
         'Unplug the other drive before you restart.': '重新启动前，请拔下另一个驱动器。',
         'UPDATE': '更新',
+        'Update': '更新',
+        'Update Hades on a drive from an image': '用镜像更新驱动器上的 Hades',
+        'Update LibreELEC Hades on this drive': '更新此驱动器上的 LibreELEC Hades',
         'Updates LibreELEC Hades on a drive, keeping its settings.': '更新驱动器上的 LibreELEC Hades，并保留其设置。',
         'Updating from Hades itself needs about {0} free; from this program, none.': '从 Hades 内部更新约需 {0} 可用空间；用本程序更新则不需要。',
+        'Use this image': '使用此镜像',
         'Use {0}? (yes/no)': '使用 {0}？（是/否）',
         'VERSION': '版本',
         'What else is on that disk stays as it is.': '该磁盘上的其他内容保持不变。',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'GitHub 返回的内容没有 LibreELEC Hades 的签名，因此不会下载任何内容：{0}',
+        'What is on this drive now is erased': '此驱动器上现有的内容会被清除',
         'What it took out': '去除了什么',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '它在完成时会向这台电脑的固件写入一次的内容：一个约 1 KB 的请求，要求 Hades 的引导程序（shim）在 Hades 下次启动时提供该密钥；以及此驱动器在这台电脑所启动的 Hades 驱动器列表（HadesDrives）中的条目，以便在首次启动时认出该驱动器。仅此而已：它不会更改电脑的 Secure Boot 列表（db、KEK、PK、dbx）、启动顺序或其他系统的启动，也不会有任何东西继续运行。',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': '其诊断程序保存的内容（文件夹 hades-diag）无法保留，已丢失。',
@@ -17182,6 +22639,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': '从 {0} 读回的内容与写入的内容不同。',
         'What you will have on this PC': '你在这台电脑上将获得什么',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': '以 Secure Boot 启动时，Hades 的引导程序（来自 Debian 13）会更新固件中的一个列表，该列表会阻止已知有缺陷的旧 Linux 引导加载程序（2025 年 2 月之前的）。如果这台电脑上还有另一个使用 Secure Boot 且此后没有更新过的 Linux，请先更新它。Windows 不受影响。',
+        'Where do you want it?': '你想把它放在哪里？',
         'While it checks, the drive is only read.': '检查期间只读取驱动器。',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': '使用 --secure-boot 时，更新旁边需要有列出它的已签名清单或已签名版本列表（hades-manifest.json 或 hades-releases.json，及其 .sig：即“download --update-file”随之保存的内容）。仅有 SHA256SUMS 不够：启用 Secure Boot 的 LibreELEC Hades 不读取它，也不会自行安装其他任何东西。未复制任何内容。',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': '打开诊断后，用 Hades 启动电脑，等待五分钟，从其菜单关机，然后回到这里。',
@@ -17240,9 +22698,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('电脑启动 {0} 次，{1}。',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0}，最高 {1} Hz',
+        '{0}%': '{0}%',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}（驱动器的更新文件夹）不在其存储中：那里挂载了其他内容。请先将其卸载。未复制。',
         '{0}, {1}': '{0}、{1}',
         '{0}: {1}': '{0}：{1}',
+        '{0}? (yes/no)': '{0}？（是/否）',
     },
     'zh_tw': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '（早於 2.0 的 LibreELEC Hades 不會讀取該清單：它會先在畫面上詢問。）',
@@ -17256,38 +22716,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot：用於以 Secure Boot 啟動的 LibreELEC Hades：會檢查它的金鑰和憑證，要求提供更新的已簽署證明，並讓這台電腦認識該磁碟機。它不會開啟 Secure Boot：那需要重新寫入它的系統磁碟分割，而在這裡只有「write」會這樣做。',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot：以 Secure Boot 啟動，使用這台電腦的金鑰，該金鑰在此產生，只保存在磁碟機的儲存空間中（需要 openssl 程式）。',
         '4K up to {0} Hz': '4K，最高 {0} Hz',
+        'A drive that has Hades': '裝有 Hades 的磁碟機',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'LibreELEC Hades 已撤回的版本：不會寫入',
+        'A request is waiting in the firmware': '韌體中有一個等待處理的要求',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': '這台電腦的韌體中有一個要求在等待下次啟動：接受某個 LibreELEC Hades 的 Secure Boot 金鑰。要刪除該要求嗎？（是/否）',
         'A sound bar or a receiver counts here when it is on.': '聲霸或擴大機開啟時也計算在內。',
         'An update is the .tar file of a release.': '更新檔就是某個版本的 .tar 檔案。',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '有一次更新中途中斷：Hades 啟動時會完成它，或回復到先前的版本。',
+        'Appearance': '外觀',
         'Asking GitHub for the releases of LibreELEC Hades...': '正在向 GitHub 查詢 LibreELEC Hades 的版本……',
+        'Back': '返回',
+        'Cancel': '取消',
         'Cancelled.': '已取消。',
         'Cancelled. Nothing was changed.': '已取消。未做任何變更。',
         'Cancelled. Nothing was copied.': '已取消。未複製任何內容。',
         'Cancelled. Nothing was written.': '已取消。未寫入任何內容。',
         'Cancelled: give the path of the file.': '已取消：請提供檔案的路徑。',
+        'Change...': '變更…',
+        'Check again': '重新檢查',
+        'Check and repair': '檢查與修復',
         'Checking the drive...': '正在檢查磁碟機…',
+        'Checking the image...': '正在檢查映像檔……',
         'Checking {0}...': '正在檢查 {0}……',
         'Checking: {0}% ({1} / {2})': '正在檢查：{0}%（{1} / {2}）',
         'Checks a file against the signatures next to it.': '依據檔案旁邊的簽章檢查檔案。',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': '檢查裝有 LibreELEC Hades 的磁碟機是否完好；只讀取，不寫入。如果提供寫入時所用的映像檔，會將兩者進行比較。',
+        'Checks whether the drive is whole, and puts it right without touching your settings': '檢查磁碟機是否完好，並在不更動您設定的情況下修復',
+        'Choose a folder...': '選擇資料夾…',
+        'Choose another...': '選擇其他…',
+        'Close': '關閉',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': '常用按鍵：ASUS F8（筆記型電腦為 Esc）、MSI F11、Gigabyte F12、ASRock F11、Dell F12、HP F9、Lenovo F12、Acer F12、Intel NUC F10。確切按鍵請以電腦的使用手冊為準。',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': '連接裝有 Hades 的磁碟機，它就會出現在這裡。如果它在此電腦內部，會自動找到。',
         'Connect the TV and look again to see what you get on it.': '連接電視並重新查看，了解您會得到什麼。',
         'CONTINUE': '繼續',
         'Copied': '已複製',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': '將 Hades 儲存的內容複製到此電腦的資料夾中，也可從內部磁碟複製',
+        'Copy': '複製',
+        'Copy an update file to a drive': '將更新檔複製到磁碟機',
         'Copying...': '正在複製……',
+        'Dark': '深色',
         'Delete the damaged list of this PC? (yes/no)': '要刪除這台電腦已損壞的清單嗎？（是/否）',
+        'Delete the request': '刪除該要求',
         'Deletes it and leaves its space free': '將其刪除，並騰出空間',
         'Deleting the Hades partitions...': '正在刪除 Hades 分割區……',
         'DEVICE': '裝置',
+        'Disks of this PC that are not offered:': '這台電腦中未列出供選擇的磁碟：',
         'Display': '顯示器',
+        'Do not unplug the drive or turn the PC off while it lasts.': '作業期間請勿拔除磁碟機或關閉電腦。',
+        "Don't see your disk?": '沒有看到您的磁碟嗎？',
+        "Don't see your drive?": '沒有看到您的磁碟機嗎？',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('完成：該磁碟機已從這台電腦的清單中移除（已讀回驗證）；清單中還剩 {0} 個磁碟機。',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': '完成：這台電腦的清單中現在沒有任何 LibreELEC Hades 磁碟機（已讀回驗證）。',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': '完成：{0} 已寫入磁碟機的更新資料夾，並已讀回驗證。請從該磁碟機啟動 LibreELEC Hades：它會安裝更新並重新啟動。',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': '完成：已寫入 {0} 並讀回，內容相同（SHA-256 {1}……）。',
         'Done: {0}, its size and SHA-256 those of the signed list.': '完成：{0}，其大小與 SHA-256 皆與已簽署的清單相符。',
+        'Download ({0})': '下載（{0}）',
+        'Download LibreELEC Hades': '下載 LibreELEC Hades',
+        'Download...': '下載…',
         'Downloading {0} ({1})...': '正在下載 {0}（{1}）……',
         'Downloading: {0}% ({1} / {2})': '正在下載：{0}%（{1} / {2}）',
         'Downloads a release from GitHub, checked against its signature.': '從 GitHub 下載某個版本，並依其簽章進行檢查。',
@@ -17295,28 +22780,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '每個磁碟機都保留 LibreELEC Hades 及其中的所有內容：只有這台電腦的清單變更了。要將磁碟機用於其他用途，請用此系統的工具將其格式化。',
         'entry “{0}” of the boot menu of the PC': '電腦開機選單中的「{0}」項目',
         'ERASE': '清除',
+        'Erase and install': '清除並安裝',
         'Erasing the disk...': '正在清除磁碟……',
         'Every release of the list has been withdrawn.': '清單中的所有版本都已被撤回。',
         'Everything is in its place': '一切就緒',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': '其中所有內容都會遺失。請輸入該磁碟機的名稱（{0}）以清除它並寫入映像檔：',
+        'EVERYTHING on this disk will be ERASED': '此磁碟上的所有內容都會被清除',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': '啟動 Hades 所需的一切都已就緒。分割表的兩份副本中有一份不完整。',
         'FILE': '檔案',
+        'File (Enter: the newest one that is here or in Downloads):': '檔案（按 Enter：此處或「下載」中最新的檔案）：',
         'Films in 3D are seen in 2D on this display': '3D 影片在此顯示器上以 2D 顯示',
         'Films in 3D are seen in 3D on this display': '3D 影片在此顯示器上以 3D 顯示',
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision 影片以 HDR10 顯示。',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Dolby Vision 影片以 HDR10 顯示。在這張 Radeon 上，Dolby Vision 本身是設定中的一個選項，仍在試驗中。',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR 和 Dolby Vision 影片會以配合此顯示器的色彩顯示。',
         'FOLDER': '資料夾',
+        'For the window of this program, install Tk: {0}.': '若要使用本程式的視窗，請安裝 Tk：{0}。',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': '從 USB 磁碟機執行時，不會更動本系統和您的磁碟。如果不適合您，拔下磁碟機即可。',
         'GitHub could not be asked: {0}': '無法向 GitHub 查詢：{0}',
         'Give the file to check.': '請提供要檢查的檔案。',
         'Graphics': '顯示卡',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'Hades 適用於使用 Intel 或 AMD 處理器的電腦，而這台使用的是其他處理器：請在這裡準備 USB 磁碟機，然後用它啟動那樣的電腦。',
+        'Hades is ready on your {0}': 'Hades 已在 {0} 上就緒',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades 在其中記錄到一個錯誤，啟動時會進行檢查。此處不會更動它們。',
+        'Hades on your {0}': '將 Hades 裝到 {0}',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades 會把執行時發生的情況寫入其磁碟機，以便找出某些功能為何不正常。',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': '如果您剛插入自己的磁碟機，請等待幾秒鐘，然後按「重新整理清單」。',
         'IMAGE': '映像檔',
         'In order, and as Hades left them.': '狀態正常，與 Hades 離開時一致。',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': '在電腦內部執行時，Hades 和從 USB 啟動時一樣，看不到其他 NVMe/SATA 磁碟；其選單中有一個項目可以顯示它們。',
+        'Install': '安裝',
+        'Install from scratch...': '全新安裝…',
+        'Install Hades on a drive, erasing it': '將 Hades 安裝到磁碟機（會清除其內容）',
+        'Install or update Hades': '安裝或更新 Hades',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': '安裝在電腦內部時，Hades 會以唯讀方式查看其他磁碟。從 USB 磁碟機執行時則看不到它們。',
+        'Internal disk': '內部磁碟',
+        'is erased': '會被清除',
+        'is written again': '會重新寫入',
         'It can be repaired': '可以修復',
         'It can be written.': '可以寫入。',
         'It depends on the TV': '視電視而定',
@@ -17335,6 +22835,7 @@ TEXTS = {
         'It is read only.': '它是唯讀的。',
         'It is too small ({0}; the image needs {1}).': '它太小了（{0}；映像檔需要 {1}）。',
         'It reads at {0} MB/s.': '讀取速度 {0} MB/s。',
+        'It was not completed.': '未完成。',
         'It was not read.': '未讀取。',
         'Its files are written again with the repair.': '其中的檔案會在修復時重新寫入。',
         'Its partition table cannot be read.': '無法讀取其分割表。',
@@ -17342,15 +22843,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': '無法讀取其序號：只有在序號能區分電腦內部的磁碟時，才會寫入它。',
         'Its space is free: the disks program of this system can use it for a partition.': '其空間已騰出：可以用本系統的磁碟程式在上面建立分割區。',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': '其系統分割區會用映像檔重新寫入。您手動放進該分割區的內容會遺失。',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': '它的視窗及其大小（否則與桌面一致）；沒有螢幕時，在終端機中提供同樣的功能。',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades 已撤回此版本（{0}）：其原則不再允許安裝它（很可能是有安全性問題）。請使用較新的版本。',
+        'LibreELEC Hades Installer': 'LibreELEC Hades 安裝程式',
         'LibreELEC Hades installer for Linux {0}': '適用於 Linux 的 LibreELEC Hades 安裝程式 {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades 已移除',
         'LibreELEC Hades is updated': 'LibreELEC Hades 已更新',
         'LibreELEC Hades on it: its version cannot be read here': '其中的 LibreELEC Hades：在此處無法讀取其版本',
         'LibreELEC Hades on it: {0}': '其中的 LibreELEC Hades：{0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}。',
+        'Light': '淺色',
+        'Look again': '重新查看',
+        'Looking at the drives of this PC...': '正在查看此電腦的磁碟機…',
+        'Looking at this PC...': '正在查看這台電腦…',
         'Looking at what it saved...': '正在查看它儲存的內容…',
         'Missing or cut short: {0}.': '缺少或不完整：{0}。',
+        'MMC card': 'MMC 卡',
+        'More options': '更多選項',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': '有多個磁碟機含有 LibreELEC Hades：將使用在電腦開機順序中排在最前面的那個。若要改用另一個，請拔除這一個。',
         'Name one drive with --to, or every drive with --all.': '請用 --to 指定一個磁碟機，或用 --all 指定所有磁碟機。',
         'Next: sudo python3 {0} {1} "{2}"': '下一步：sudo python3 {0} {1} "{2}"',
@@ -17360,6 +22869,8 @@ TEXTS = {
         'No other disk of this PC is touched.': '這台電腦的其他磁碟都不會被變更。',
         'No policy of the root keys is published yet: the keys written in this program are used.': '尚未發布根金鑰的原則：使用寫在本程式中的金鑰。',
         'No update file was found here: give its path, or download one first ("download").': '這裡找不到更新檔：請提供其路徑，或先下載一個（「download」）。',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': '已插入的 {0} 個 USB 磁碟機都無法在這裡使用：「沒有看到您的磁碟機嗎？」會說明原因。',
+        'None of them changes anything until you say so': '在您確認之前，它們不會變更任何內容',
         'Not as it was written: {0}.': '與寫入時不一致：{0}。',
         'Not offered: {0}': '不提供：{0}',
         'Not written: {0}': '未寫入：{0}',
@@ -17367,6 +22878,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': '系統所讀取的已簽署內容中沒有提到此檔案：下次啟動時，LibreELEC Hades 會先在畫面上詢問，才會安裝它；啟用 Secure Boot 時則不會安裝它。',
         'Nothing was copied: the system would install one of those in place of this one.': '未複製：系統會安裝其中之一，而不是這個檔案。',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': '沒有傳送任何內容。沒有完美的過濾器：在交給他人之前，請先查看檔案。',
+        'Now, try it': '現在來試試',
+        'Number (Enter: leave):': '編號（按 Enter：離開）：',
         'Number of the drive (Enter: cancel):': '磁碟機編號（按 Enter：取消）：',
         'Number of the release (Enter: the newest):': '版本編號（按 Enter：最新版）：',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': '選單和封面由許多小區塊組成，每秒可讀取 {0} 塊。',
@@ -17376,14 +22889,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': '在此 Intel 顯示晶片上，在 Hades 的設定中開啟後即可輸出 HDR10。',
         'On {0}, with your settings as they were. Checked by reading back what was written.': '在 {0} 上，您的設定維持原狀。已透過讀回所寫入的內容進行檢查。',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': '該磁碟分割區表的兩個副本中有一個不完整。為安全起見，未刪除任何內容。',
+        'One step in a terminal': '在終端機中執行一個步驟',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': '在這裡只能讀取此顯示器所宣告內容的一部分：Hades 啟動時會全部讀取。',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '只有在您知道它的來源時才繼續（例如您自己建置的映像檔）。輸入 {0} 即可繼續：',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': '僅限這一次啟動：電腦下次啟動時會照常啟動。電腦的其他設定不會改變。',
+        'Only if this PC keeps Secure Boot turned on.': '僅當這台電腦保持開啟 Secure Boot 時。',
         'Only the keys written in this program are used.': '僅使用寫在本程式中的金鑰。',
         'Partition {0}: {1}, {2}': '分割區 {0}：{1}，{2}',
         'Partitions and start': '分割區與啟動',
         'Picture': '畫面',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': '請插入隨身碟或 USB 磁碟。清單會自動更新。',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': '根金鑰原則 {0}：{1} 個金鑰，下限 {2}，已撤回的版本：{3}。',
+        'Prepare a USB drive': '準備 USB 磁碟機',
         'Read whole, and its own checksums say that it is as it was written.': '已完整讀取，其自身的總和檢查碼顯示它與寫入時一致。',
         'Read whole, and the same as that of {0}, which Hades signed.': '已完整讀取，與 {0}（由 Hades 簽署）中的系統相同。',
         'Read whole, and the same as that of {0}.': '已完整讀取，與 {0} 中的系統相同。',
@@ -17391,24 +22908,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': '正在讀取：{0}%（{1} / {2}）',
         'Ready to start from a USB drive': '可以從 USB 磁碟機啟動',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': '可以從 USB 磁碟機啟動。Secure Boot 已開啟：準備磁碟機時，請在「更多選項」中開啟「以 Secure Boot 啟動」。',
+        'Refresh list': '重新整理清單',
         'Releases (newest first):': '版本（最新的在前）：',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': '由 LibreELEC Hades 簽署的版本，最新的在前。使用映像檔之前，會依該已簽署清單對其進行檢查。',
         'REMOVE': '移除',
+        'Remove LibreELEC Hades': '移除 LibreELEC Hades',
+        'Remove LibreELEC Hades from this drive': '從此磁碟機移除 LibreELEC Hades',
+        'Remove LibreELEC Hades...': '移除 LibreELEC Hades…',
+        'Repair': '修復',
+        'Restart into Hades': '重新啟動並進入 Hades',
         'Restart into LibreELEC Hades': '重新啟動並進入 LibreELEC Hades',
+        'Restart now': '立即重新啟動',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': '重新啟動電腦，並在出現其標誌時立即按下其開機選單的按鍵；然後選擇含有 LibreELEC Hades 的磁碟機。',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': '重新啟動電腦，並在出現其標誌時立即按下 {0}（這台電腦開機選單的按鍵）；然後選擇含有 LibreELEC Hades 的磁碟機。',
         'Restart the PC now? (yes/no)': '現在重新啟動電腦嗎？（是/否）',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': '透過電腦開機選單中指明其分割區的項目，讓電腦重新啟動一次並進入磁碟機上的 LibreELEC Hades（與 Windows 版安裝程式相同：只指明裝置的項目不會被採用）。它不建立任何項目，也不變更開機順序；之後的啟動照常進行。',
+        'Save diagnostics': '儲存診斷資料',
+        'Save in': '儲存到',
+        'Save the diagnostics here': '將診斷資料儲存到此處',
         'Save your work first: the PC restarts at once, and your programs are closed.': '請先儲存您的工作：電腦會立即重新啟動，您的程式將被關閉。',
+        'SD card': 'SD 卡',
+        'Secure Boot and diagnostics': 'Secure Boot 與診斷',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': '這台電腦目前已關閉 Secure Boot：請在 BIOS 中開啟它，才能以它啟動 LibreELEC Hades。',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot 需要 openssl 程式，而此系統沒有：請安裝它（openssl 套件）後重新執行，或不加 --secure-boot 寫入。未寫入任何內容。',
         'Secure Boot: accept the key on the first start': 'Secure Boot：第一次啟動時接受金鑰',
         'Secure Boot: one step the first time': 'Secure Boot：第一次需要一個步驟',
+        'Serial number: not reported by this drive': '序號：此磁碟機未提供',
+        'Serial number: {0}': '序號：{0}',
         'serial {0}': '序號 {0}',
         'Set and read back: the PC restarts now.': '已設定並讀回驗證：電腦現在重新啟動。',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": '此檔案旁邊的 SHA256SUMS 與 SHA256SUMS.sig 不屬於同一個版本，或其中之一已被變更。請把此檔案所屬版本的這兩個檔案放到它旁邊（重新下載，放到單獨的資料夾中），然後重新執行該命令。',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': '無法讀取此檔案旁邊的 SHA256SUMS 或 SHA256SUMS.sig。',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': '此檔案旁邊的 SHA256SUMS.sig 不是 LibreELEC Hades 的簽章。請重新下載該版本。',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': '此檔案旁邊的 SHA256SUMS.sig 不是以 LibreELEC Hades 的金鑰產生的。請重新下載該版本。',
+        'Signed by Hades and complete': '已由 Hades 簽署且完整',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': '由 LibreELEC Hades 簽署：SHA256SUMS 將其列為 {0}（金鑰 {1}）。',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': '由 LibreELEC Hades 簽署：{0} 提到了它（{1}，{2}）。',
         'Sound': '聲音',
@@ -17418,7 +22951,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': '從該磁碟啟動電腦（電腦的開機選單：F8、F11、F12 或 Esc，視廠商而定）。第一次啟動會把儲存空間擴大到磁碟的大小。',
         'Start with Secure Boot': '以 Secure Boot 啟動',
         'Starting': '啟動',
+        'stays as it is': '保持不變',
         'stereo': '立體聲',
+        'Stop': '停止',
         'Stopped.': '已停止。',
         'Stopped. The drive is left without a valid system: write it again.': '已停止。磁碟機上沒有有效的系統：請重新寫入。',
         'Stopped. What came is kept: run the same download again to go on from there.': '已停止。已收到的內容會保留：再執行一次相同的下載，即可從該處繼續。',
@@ -17440,6 +22975,7 @@ TEXTS = {
         'The copy was not made: {0}': '未能複製：{0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': '診斷已開啟：LibreELEC Hades 會把發現的內容儲存在磁碟機上名為 LIBREELEC 的部分的 hades-diag 資料夾中，不會把任何內容傳送到任何地方。要關閉它，請把那裡的 DIAG-ON.TXT 檔案重新命名為 DIAG-OFF.TXT。',
         'The disk has changed since you chose it. Nothing was written: choose it again.': '自您選擇之後，該磁碟已有變動。未寫入任何內容：請重新選擇。',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': '正在處理該磁碟。請等待其完成：若中途中斷，磁碟會停在未完成的狀態。',
         'The disk is empty: format it with the tools of this system before you use it for something else.': '磁碟是空的：用於其他用途之前，請先用本系統的工具將其格式化。',
         'The download failed: {0}': '下載失敗：{0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': '磁碟機在準備過程中發生了變動。未寫入任何內容：請重新開始。',
@@ -17489,6 +23025,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': '其餘的會解碼並以 {0} 輸出。',
         'The rest is decoded, and surround goes out in Dolby 5.1.': '其餘的會解碼，環繞音效以 Dolby 5.1 輸出。',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'Hades 首次啟動後，磁碟機的其餘空間將用於您的設定、附加元件和媒體庫。',
+        'The rights of root were not given: nothing was changed.': '未授予 root 權限：沒有進行任何變更。',
         'The signed SHA256SUMS next to this file does not list it.': '此檔案旁邊的已簽署 SHA256SUMS 中沒有列出它。',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '此檔案旁邊的已簽署 SHA256SUMS 給出的此檔案總和檢查碼不同：它被變更過。請重新下載。',
         'The start menu of the drive could not be put right: it still names another drive.': '無法修正磁碟機的開機選單：它仍指向另一個磁碟機。',
@@ -17501,10 +23038,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': '該磁碟的系統分割區為 {0}，而此映像檔的為 {1}：無法更新，必須全新安裝。未變更任何內容。',
         'The two copies of its table of files are not the same.': '其檔案表的兩份副本不一致。',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '無法將更新複製到磁碟機：{0}。未留下任何部分。',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': '已插入的 USB 磁碟機無法在這裡使用：「沒有看到您的磁碟機嗎？」會說明原因。',
         'The whole disk is erased, with these partitions:': '將清除整個磁碟，包括下列分割區：',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': '此檔案旁邊有 SHA256SUMS.sig，但沒有 SHA256SUMS。',
         'There is no drive {0}.': '沒有磁碟機 {0}。',
         'There is no file {0}.': '沒有檔案 {0}。',
+        'There is no image yet': '還沒有映像檔',
         'There is no LibreELEC Hades on {0}.': '{0} 上沒有 LibreELEC Hades。',
         'There is no room for three more entries in the folders of the image.': '映像檔的資料夾中沒有再容納三個項目的空間。',
         'There is no SHA256SUMS.sig next to this file.': '此檔案旁邊沒有 SHA256SUMS.sig。',
@@ -17527,15 +23066,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': '此映像檔無法以 Secure Boot 啟動：它不含 Secure Boot 所需的程式（/secureboot 資料夾中的 shimx64.efi 與 mmx64.efi）。',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': '此映像檔無法以 Secure Boot 啟動：它已經含有 {0}，表示先前已被處理為以 Secure Boot 啟動。請使用下載時的原始映像檔。',
         'This image has its diagnostics on already: what is written from it has them on.': '此映像檔已開啟診斷：由它寫入的內容也已開啟診斷。',
+        'This image is not signed by LibreELEC Hades': '此映像檔沒有 LibreELEC Hades 的簽署',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': '此 LibreELEC Hades 映像檔沒有可開啟的診斷：需要較新的映像檔。未寫入任何內容。',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': '此 LibreELEC Hades 不以 Secure Boot 啟動，而更新不會開啟它（那需要重新寫入它的系統磁碟分割）。請用 --secure-boot 寫入映像檔（會清除磁碟機），或使用 Windows 版安裝程式。未做任何變更。',
         'This Linux system starts from it ({0}).': '此 Linux 系統從它啟動（{0}）。',
         'This Linux system uses it ({0}).': '此 Linux 系統正在使用它（{0}）。',
         'This needs the rights of root to write to a drive: run it with sudo.': '寫入磁碟機需要 root 權限：請使用 sudo 執行。',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': '此操作需要 root 權限，而本系統沒有可以向您要求權限的視窗。請在終端機中輸入以下指令，效果相同：',
         'This needs the rights of root: run it with sudo.': '這需要 root 權限：請使用 sudo 執行。',
+        'This PC': '此電腦',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': '無法讓這台電腦認識該磁碟機：以 Secure Boot 啟動時，它可能會先在電腦上詢問，然後才繼續。',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': '這台電腦沒有接受讓藍色畫面自動提供金鑰的要求。第一次啟動時，請選擇「Enroll key from disk」，選擇 Hades 的磁碟與檔案 HADES-SB.CER，然後選擇「Continue」、「Yes」與「Reboot」。不需要輸入代碼。',
         'This PC does not list {0}: there is nothing to forget.': '這台電腦的清單中沒有 {0}：沒有可遺忘的內容。',
+        'This PC has no internal disk other than the one that this system starts from.': '這台電腦除了本系統啟動所用的磁碟外，沒有其他內部磁碟。',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': '這台電腦還有一個內部磁碟，但沒有列出：「沒有看到您的磁碟嗎？」會說明原因。',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': '這台電腦還有 {0} 個內部磁碟，但都沒有列出：「沒有看到您的磁碟嗎？」會說明原因。',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': '這台電腦認識該磁碟機：以 Secure Boot 啟動時，它會證明自己就是這個磁碟機，無需詢問。',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': '這台電腦的清單中沒有任何 LibreELEC Hades 磁碟機：沒有可遺忘的內容。',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': '這台電腦以傳統方式（BIOS）啟動：在這裡，Hades 安裝到 USB 磁碟機上。',
@@ -17548,18 +23093,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': '如果使用轉接器，Hades 的設定中有一項測試，可顯示訊號是否到達。',
         'To continue, type {0}:': '若要繼續，請輸入 {0}：',
         'To repair it: {0}': '修復方法：{0}',
+        'Tools': '工具',
+        'Try again': '再試一次',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': '請開啟電視並重新查看：這些資訊是從電視讀取的。Hades 啟動時也會自行讀取。',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '兩個已連接的磁碟機互為副本：{0} 與 {1}。電腦啟動時可能會將它們搞混。',
         'Unmounted {0}.': '已卸載 {0}。',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': '拔除磁碟機，並從它啟動電腦（電腦的開機選單：F8、F11、F12 或 Esc，視廠商而定）。第一次啟動會把儲存空間擴大到磁碟機的大小。',
         'Unplug the other drive before you restart.': '重新啟動前，請拔除另一個磁碟機。',
         'UPDATE': '更新',
+        'Update': '更新',
+        'Update Hades on a drive from an image': '用映像檔更新磁碟機上的 Hades',
+        'Update LibreELEC Hades on this drive': '更新此磁碟機上的 LibreELEC Hades',
         'Updates LibreELEC Hades on a drive, keeping its settings.': '更新磁碟機上的 LibreELEC Hades，並保留其設定。',
         'Updating from Hades itself needs about {0} free; from this program, none.': '從 Hades 內部更新約需 {0} 可用空間；用本程式更新則不需要。',
+        'Use this image': '使用此映像檔',
         'Use {0}? (yes/no)': '使用 {0}？（是/否）',
         'VERSION': '版本',
         'What else is on that disk stays as it is.': '該磁碟上的其他內容保持不變。',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'GitHub 傳回的內容沒有 LibreELEC Hades 的簽署，因此不會下載任何內容：{0}',
+        'What is on this drive now is erased': '此磁碟機上現有的內容會被清除',
         'What it took out': '移除了什麼',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '它在完成時會向這台電腦的韌體寫入一次的內容：一個約 1 KB 的要求，請 Hades 的開機程式（shim）在 Hades 下次啟動時提供該金鑰；以及此磁碟機在這台電腦所啟動的 Hades 磁碟機清單（HadesDrives）中的項目，以便在第一次啟動時認出該磁碟機。僅此而已：它不會變更電腦的 Secure Boot 清單（db、KEK、PK、dbx）、開機順序或其他系統的啟動，也不會有任何東西繼續執行。',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': '其診斷功能儲存的內容（資料夾 hades-diag）無法保留，已遺失。',
@@ -17571,6 +23123,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': '從 {0} 讀回的內容與寫入的內容不同。',
         'What you will have on this PC': '您在這台電腦上會得到什麼',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': '以 Secure Boot 啟動時，Hades 的開機程式（來自 Debian 13）會更新韌體中的一份清單，該清單會封鎖已知有缺陷的舊 Linux 開機載入程式（2025 年 2 月以前的）。如果這台電腦上還有另一個使用 Secure Boot 且此後沒有更新過的 Linux，請先更新它。Windows 不受影響。',
+        'Where do you want it?': '您想把它放在哪裡？',
         'While it checks, the drive is only read.': '檢查期間只會讀取磁碟機。',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': '使用 --secure-boot 時，更新旁邊需要有列出它的已簽署資訊清單或已簽署版本清單（hades-manifest.json 或 hades-releases.json，及其 .sig：即「download --update-file」隨之保存的內容）。僅有 SHA256SUMS 不夠：啟用 Secure Boot 的 LibreELEC Hades 不會讀取它，也不會自行安裝其他任何東西。未複製任何內容。',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': '開啟診斷後，用 Hades 啟動電腦，等候五分鐘，從其選單關機，然後回到這裡。',
@@ -17629,9 +23182,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('電腦啟動 {0} 次，{1}。',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0}，最高 {1} Hz',
+        '{0}%': '{0}%',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}（磁碟機的更新資料夾）不在其儲存空間中：那裡掛載了其他內容。請先將其卸載。未複製。',
         '{0}, {1}': '{0}、{1}',
         '{0}: {1}': '{0}：{1}',
+        '{0}? (yes/no)': '{0}？（是/否）',
     },
     'ja': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '（2.0 より前の LibreELEC Hades はこの一覧を読み取りません。先に画面で確認を求めます。）',
@@ -17645,38 +23200,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: Secure Boot で起動する LibreELEC Hades 用です。キーと証明書を確認し、更新の署名済みの証明を必須とし、この PC にドライブを認識させます。Secure Boot はオンになりません。それにはシステム パーティションを書き直す必要があり、ここでそれを行うのは「write」だけです。',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot で起動します。この PC のキーを使います。キーはここで作成され、ドライブのストレージにのみ保存されます（openssl プログラムが必要です）。',
         '4K up to {0} Hz': '4K、最大 {0} Hz',
+        'A drive that has Hades': 'Hades が入ったドライブ',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'LibreELEC Hades が取り下げたリリースです。書き込まれません',
+        'A request is waiting in the firmware': 'ファームウェアに要求が待機しています',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': 'この PC のファームウェアに、LibreELEC Hades の Secure Boot キーを受け入れる要求が次回の起動を待っています。この要求を削除しますか?（はい/いいえ）',
         'A sound bar or a receiver counts here when it is on.': 'サウンドバーやレシーバーは、電源が入っているときにここに反映されます。',
         'An update is the .tar file of a release.': '更新とは、リリースの .tar ファイルのことです。',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '更新が途中で中断されています。Hades が起動時に完了するか、前の状態に戻します。',
+        'Appearance': '外観',
         'Asking GitHub for the releases of LibreELEC Hades...': 'GitHub に LibreELEC Hades のリリースを問い合わせています...',
+        'Back': '戻る',
+        'Cancel': 'キャンセル',
         'Cancelled.': 'キャンセルしました。',
         'Cancelled. Nothing was changed.': 'キャンセルしました。何も変更されていません。',
         'Cancelled. Nothing was copied.': 'キャンセルしました。何もコピーされていません。',
         'Cancelled. Nothing was written.': 'キャンセルしました。何も書き込まれていません。',
         'Cancelled: give the path of the file.': 'キャンセルしました。ファイルのパスを指定してください。',
+        'Change...': '変更...',
+        'Check again': 'もう一度確認',
+        'Check and repair': '確認と修復',
         'Checking the drive...': 'ドライブを確認しています...',
+        'Checking the image...': 'イメージを確認しています...',
         'Checking {0}...': '{0} を確認しています...',
         'Checking: {0}% ({1} / {2})': '確認中: {0}% ({1} / {2})',
         'Checks a file against the signatures next to it.': 'ファイルを、隣にある署名と照合して確認します。',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'LibreELEC Hades のドライブに問題がないか確認します。読み取るだけです。書き込みに使ったイメージを指定すると、両者を比較します。',
+        'Checks whether the drive is whole, and puts it right without touching your settings': 'ドライブに問題がないか確認し、設定に触れずに直します',
+        'Choose a folder...': 'フォルダーを選択...',
+        'Choose another...': '別のものを選択...',
+        'Close': '閉じる',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': '主なキー: ASUS F8（ノート PC は Esc）、MSI F11、Gigabyte F12、ASRock F11、Dell F12、HP F9、Lenovo F12、Acer F12、Intel NUC F10。確実なキーは PC のマニュアルに記載されています。',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Hades が入ったドライブを接続すると、ここに表示されます。この PC の内部にある場合は、自動的に見つかります。',
         'Connect the TV and look again to see what you get on it.': 'テレビを接続してもう一度調べると、何が得られるかを確認できます。',
         'CONTINUE': '続行',
         'Copied': 'コピーしました',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Hades が保存したものを、この PC のフォルダーにコピーします（内蔵ディスクからも可能）',
+        'Copy': 'コピー',
+        'Copy an update file to a drive': 'アップデートファイルをドライブにコピー',
         'Copying...': 'コピーしています...',
+        'Dark': 'ダーク',
         'Delete the damaged list of this PC? (yes/no)': 'この PC の破損した一覧を削除しますか?（はい/いいえ）',
+        'Delete the request': '要求を削除',
         'Deletes it and leaves its space free': '削除して、その領域を空けます',
         'Deleting the Hades partitions...': 'Hades のパーティションを削除しています...',
         'DEVICE': 'デバイス',
+        'Disks of this PC that are not offered:': 'この PC のディスクのうち、選択肢に表示されないもの:',
         'Display': '画面',
+        'Do not unplug the drive or turn the PC off while it lasts.': '処理中はドライブを取り外したり、PC の電源を切ったりしないでください。',
+        "Don't see your disk?": 'ディスクが表示されませんか?',
+        "Don't see your drive?": 'ドライブが表示されませんか?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('完了: ドライブをこの PC の一覧から外しました（読み戻して確認済み）。一覧には {0} 台のドライブが残っています。',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': '完了: この PC の一覧に LibreELEC Hades のドライブはなくなりました（読み戻して確認済み）。',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': '完了: {0} をドライブの更新フォルダーに書き込み、読み戻して確認しました。ドライブから LibreELEC Hades を起動してください。更新をインストールして、再び起動します。',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': '完了: {0} を書き込み、読み戻して、同一であることを確認しました（SHA-256 {1}...）。',
         'Done: {0}, its size and SHA-256 those of the signed list.': '完了: {0}。そのサイズと SHA-256 は、署名済みの一覧と一致しています。',
+        'Download ({0})': 'ダウンロード ({0})',
+        'Download LibreELEC Hades': 'LibreELEC Hades のダウンロード',
+        'Download...': 'ダウンロード...',
         'Downloading {0} ({1})...': '{0} ({1}) をダウンロードしています...',
         'Downloading: {0}% ({1} / {2})': 'ダウンロード中: {0}% ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'GitHub からリリースをダウンロードし、署名と照合して確認します。',
@@ -17684,28 +23264,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '各ドライブには LibreELEC Hades とその中のものがすべて残っています。変更されたのはこの PC の一覧だけです。ドライブを別の用途に使うには、このシステムのツールでフォーマットしてください。',
         'entry “{0}” of the boot menu of the PC': 'PC のブートメニューの「{0}」エントリ',
         'ERASE': '消去',
+        'Erase and install': '消去してインストール',
         'Erasing the disk...': 'ディスクを消去しています...',
         'Every release of the list has been withdrawn.': '一覧のすべてのリリースが取り下げられています。',
         'Everything is in its place': 'すべてそろっています',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': 'その中のものはすべて失われます。消去してイメージを書き込むには、ドライブの名前（{0}）を入力してください:',
+        'EVERYTHING on this disk will be ERASED': 'このディスク上のすべてが消去されます',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Hades の起動に必要なものは、すべてそろっています。パーティションテーブルの 2 つのコピーのうち、1 つは完全ではありません。',
         'FILE': 'ファイル',
+        'File (Enter: the newest one that is here or in Downloads):': 'ファイル（Enter: ここまたは「ダウンロード」にある最新のもの）:',
         'Films in 3D are seen in 2D on this display': 'この画面では、3D 映画を 2D で見られます',
         'Films in 3D are seen in 3D on this display': 'この画面では、3D 映画を 3D で見られます',
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision の映画は HDR10 で表示されます。',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Dolby Vision の映画は HDR10 で表示されます。この Radeon では、Dolby Vision での出力は設定のオプションで、まだ試験中です。',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR と Dolby Vision の映画は、この画面に合わせた色で表示されます。',
         'FOLDER': 'フォルダー',
+        'For the window of this program, install Tk: {0}.': 'このプログラムのウィンドウを使うには、Tk をインストールしてください: {0}。',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': 'USB ドライブから使えば、このシステムにもディスクにも触れません。合わなければ、ドライブを抜くだけです。',
         'GitHub could not be asked: {0}': 'GitHub に問い合わせできませんでした: {0}',
         'Give the file to check.': '確認するファイルを指定してください。',
         'Graphics': 'グラフィックス',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'Hades は Intel または AMD のプロセッサーを搭載した PC 用で、この PC のプロセッサーは別のものです。ここで USB ドライブを準備し、対象の PC をそのドライブで起動してください。',
+        'Hades is ready on your {0}': '{0} に Hades の準備ができました',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades がエラーを記録しており、起動時に確認します。ここからは変更しません。',
+        'Hades on your {0}': '{0} に Hades',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades は、うまくいかない原因を調べられるように、動作中の出来事を自分のドライブに書き込みます。',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': '接続したばかりの場合は、数秒待ってから「一覧を更新」を押してください。',
         'IMAGE': 'イメージ',
         'In order, and as Hades left them.': '正常です。Hades が最後に使ったときのままです。',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'PC の内部では、Hades は USB から起動したときと同様に、他の NVMe/SATA ディスクを認識しません。メニューのエントリを選ぶと表示できます。',
+        'Install': 'インストール',
+        'Install from scratch...': '新規インストール...',
+        'Install Hades on a drive, erasing it': 'ドライブを消去して Hades をインストール',
+        'Install or update Hades': 'Hades をインストールまたは更新',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'PC 内部にインストールした場合、Hades は他のディスクを読み取り専用で認識します。USB ドライブから起動した場合は認識しません。',
+        'Internal disk': '内蔵ディスク',
+        'is erased': '消去されます',
+        'is written again': '書き直されます',
         'It can be repaired': '修復できます',
         'It can be written.': '書き込めます。',
         'It depends on the TV': 'テレビによって異なります',
@@ -17724,6 +23319,7 @@ TEXTS = {
         'It is read only.': '読み取り専用です。',
         'It is too small ({0}; the image needs {1}).': '小さすぎます（{0}。イメージには {1} が必要です）。',
         'It reads at {0} MB/s.': '読み取り {0} MB/s です。',
+        'It was not completed.': '完了しませんでした。',
         'It was not read.': '読み取っていません。',
         'Its files are written again with the repair.': 'そのファイルは、修復で書き直されます。',
         'Its partition table cannot be read.': 'パーティションテーブルを読み取れません。',
@@ -17731,15 +23327,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': 'シリアル番号を読み取れません。PC 内部のディスクは、シリアル番号で見分けられる場合にのみ書き込みます。',
         'Its space is free: the disks program of this system can use it for a partition.': '領域は空いています。このシステムのディスク用プログラムで、パーティションの作成に使えます。',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': 'システムパーティションはイメージから書き直されます。このパーティションに自分で入れたものは失われます。',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': 'ウィンドウとその大きさ（指定しなければデスクトップの設定）。画面がなければ、同じことをターミナルで行います。',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades はこのリリース（{0}）を取り下げました。ポリシーによりインストールできなくなっています（おそらくセキュリティ上の問題です）。新しいものを使ってください。',
+        'LibreELEC Hades Installer': 'LibreELEC Hades インストーラー',
         'LibreELEC Hades installer for Linux {0}': 'Linux 用 LibreELEC Hades インストーラー {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades を削除しました',
         'LibreELEC Hades is updated': 'LibreELEC Hades を更新しました',
         'LibreELEC Hades on it: its version cannot be read here': 'その LibreELEC Hades: ここではバージョンを読み取れません',
         'LibreELEC Hades on it: {0}': 'その LibreELEC Hades: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}。',
+        'Light': 'ライト',
+        'Look again': 'もう一度調べる',
+        'Looking at the drives of this PC...': 'この PC のドライブを調べています...',
+        'Looking at this PC...': 'この PC を調べています...',
         'Looking at what it saved...': '保存された内容を調べています...',
         'Missing or cut short: {0}.': '見つからないか、不完全です: {0}。',
+        'MMC card': 'MMC カード',
+        'More options': 'その他のオプション',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'LibreELEC Hades が入っているドライブが複数あります。PC の起動順序で先にあるものが使われます。もう一方を使うには、こちらを取り外してください。',
         'Name one drive with --to, or every drive with --all.': '--to でドライブを 1 台指定するか、--all ですべてのドライブを指定してください。',
         'Next: sudo python3 {0} {1} "{2}"': '次のコマンド: sudo python3 {0} {1} "{2}"',
@@ -17749,6 +23353,8 @@ TEXTS = {
         'No other disk of this PC is touched.': 'この PC の他のディスクには手を加えません。',
         'No policy of the root keys is published yet: the keys written in this program are used.': 'ルートキーのポリシーはまだ公開されていません。このプログラムに書かれているキーを使用します。',
         'No update file was found here: give its path, or download one first ("download").': 'ここには更新ファイルが見つかりませんでした。パスを指定するか、先にダウンロードしてください（「download」）。',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': '接続されている {0} 台の USB ドライブは、どれもここでは使えません。理由は「ドライブが表示されませんか?」に表示されます。',
+        'None of them changes anything until you say so': '指示があるまで、どれも何も変更しません',
         'Not as it was written: {0}.': '書き込んだときと異なります: {0}。',
         'Not offered: {0}': '表示されません: {0}',
         'Not written: {0}': '書き込まれません: {0}',
@@ -17756,6 +23362,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'システムが読み取る署名済みの内容に、このファイルの名前がありません。次回の起動時、LibreELEC Hades はインストールする前に画面で確認します。Secure Boot が有効な場合はインストールしません。',
         'Nothing was copied: the system would install one of those in place of this one.': 'コピーされませんでした。システムはこれではなく、そのうちの 1 つをインストールしてしまいます。',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': '何も送信していません。完璧なフィルターはありません。誰かに渡す前に、ファイルを確認してください。',
+        'Now, try it': 'さっそく試しましょう',
+        'Number (Enter: leave):': '番号（Enter: 終了）:',
         'Number of the drive (Enter: cancel):': 'ドライブの番号（Enter: キャンセル）:',
         'Number of the release (Enter: the newest):': 'リリースの番号（Enter: 最新）:',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': 'メニューやカバー画像を構成する小さなデータは、1 秒に {0} 個読み取れます。',
@@ -17765,14 +23373,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': 'この Intel グラフィックスでは、Hades の設定でオンにすると HDR10 が出力されます。',
         'On {0}, with your settings as they were. Checked by reading back what was written.': '{0} に。設定は以前のままです。書き込んだ内容を読み戻して確認しました。',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': 'そのディスクのパーティションテーブルの 2 つのコピーのうち、1 つが完全ではありません。安全のため、何も削除していません。',
+        'One step in a terminal': 'ターミナルでの操作が 1 つあります',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': 'ここでは、このディスプレイが申告する内容の一部しか読み取れませんでした。Hades は起動時にすべて読み取ります。',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '入手元がわかっている場合（たとえば自分でビルドしたもの）にのみ続けてください。続けるには {0} と入力してください:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': 'その 1 回の起動のみです。次に PC を起動したときは、いつもどおりに起動します。PC のその他の設定は変更されません。',
+        'Only if this PC keeps Secure Boot turned on.': 'この PC で Secure Boot をオンのままにする場合のみ。',
         'Only the keys written in this program are used.': 'このプログラムに書かれているキーだけを使用します。',
         'Partition {0}: {1}, {2}': 'パーティション {0}: {1}、{2}',
         'Partitions and start': 'パーティションと起動',
         'Picture': '映像',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'USB メモリまたは USB ディスクを接続してください。一覧は自動的に更新されます。',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'ルートキーのポリシー {0}: キー {1} 個、下限 {2}、取り下げられたリリース: {3}。',
+        'Prepare a USB drive': 'USB ドライブを準備',
         'Read whole, and its own checksums say that it is as it was written.': 'すべて読み取りました。自身のチェックサムによると、書き込んだときのままです。',
         'Read whole, and the same as that of {0}, which Hades signed.': 'すべて読み取りました。Hades が署名した {0} のものと同じです。',
         'Read whole, and the same as that of {0}.': 'すべて読み取りました。{0} のものと同じです。',
@@ -17780,24 +23392,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': '読み取り中: {0}% ({1} / {2})',
         'Ready to start from a USB drive': 'USB ドライブから起動できます',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'USB ドライブから起動できます。Secure Boot がオンになっています。ドライブを準備するときに、「その他のオプション」で「Secure Boot で起動」をオンにしてください。',
+        'Refresh list': '一覧を更新',
         'Releases (newest first):': 'リリース（新しい順）:',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'LibreELEC Hades が署名したリリースです（新しい順）。イメージは、使用する前にこの署名済みの一覧と照合して確認されます。',
         'REMOVE': '削除',
+        'Remove LibreELEC Hades': 'LibreELEC Hades を削除',
+        'Remove LibreELEC Hades from this drive': 'このドライブから LibreELEC Hades を削除',
+        'Remove LibreELEC Hades...': 'LibreELEC Hades を削除...',
+        'Repair': '修復',
+        'Restart into Hades': 'Hades で再起動',
         'Restart into LibreELEC Hades': 'LibreELEC Hades で再起動',
+        'Restart now': '今すぐ再起動',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'PC を再起動し、ロゴが表示されたらすぐにブートメニューのキーを押します。続けて、LibreELEC Hades が入っているドライブを選択してください。',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'PC を再起動し、ロゴが表示されたらすぐに {0}（この PC のブートメニューのキー）を押します。続けて、LibreELEC Hades が入っているドライブを選択してください。',
         'Restart the PC now? (yes/no)': '今すぐ PC を再起動しますか?（はい/いいえ）',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': 'PC のブートメニューにある、そのパーティションを指すエントリを使って、ドライブ上の LibreELEC Hades で PC を 1 回だけ再起動します（Windows 用のインストーラーと同じく、デバイスだけを指すエントリは使いません）。エントリの作成や起動順序の変更は行わず、その次の起動はいつもどおりです。',
+        'Save diagnostics': '診断を保存',
+        'Save in': '保存先',
+        'Save the diagnostics here': '診断をここに保存',
         'Save your work first: the PC restarts at once, and your programs are closed.': '先に作業内容を保存してください。PC はすぐに再起動し、プログラムは終了されます。',
+        'SD card': 'SD カード',
+        'Secure Boot and diagnostics': 'Secure Boot と診断',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'この PC では現在 Secure Boot がオフです。Secure Boot で LibreELEC Hades を起動するには、BIOS でオンにしてください。',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot には openssl プログラムが必要ですが、このシステムにはありません。インストール（openssl パッケージ）してからもう一度実行するか、--secure-boot なしで書き込んでください。何も書き込まれていません。',
         'Secure Boot: accept the key on the first start': 'Secure Boot: 初回起動時にキーを受け入れる',
         'Secure Boot: one step the first time': 'Secure Boot: 初回のみ 1 つ手順があります',
+        'Serial number: not reported by this drive': 'シリアル番号: このドライブからは報告されません',
+        'Serial number: {0}': 'シリアル番号: {0}',
         'serial {0}': 'シリアル番号 {0}',
         'Set and read back: the PC restarts now.': '設定し、読み戻して確認しました。PC を今から再起動します。',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'このファイルの隣にある SHA256SUMS と SHA256SUMS.sig が同じリリースのものではないか、どちらかが変更されています。このファイルのリリースの 2 つを隣に置いてください（専用のフォルダーにダウンロードし直してください）。その後、コマンドをもう一度実行してください。',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'このファイルの隣にある SHA256SUMS または SHA256SUMS.sig を読み取れません。',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'このファイルの隣にある SHA256SUMS.sig は LibreELEC Hades の署名ではありません。リリースをダウンロードし直してください。',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'このファイルの隣にある SHA256SUMS.sig は LibreELEC Hades のキーで作成されたものではありません。リリースをダウンロードし直してください。',
+        'Signed by Hades and complete': 'Hades の署名があり、完全です',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'LibreELEC Hades が署名: SHA256SUMS ではこれを {0} として記載しています（キー {1}）。',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'LibreELEC Hades が署名: {0} がこれを示しています（{1}、{2}）。',
         'Sound': '音声',
@@ -17807,7 +23435,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': 'そのディスクから PC を起動してください（PC のブートメニュー: メーカーにより F8、F11、F12、Esc）。初回起動でストレージがディスクいっぱいに拡張されます。',
         'Start with Secure Boot': 'Secure Boot で起動',
         'Starting': '起動',
+        'stays as it is': 'そのまま残ります',
         'stereo': 'ステレオ',
+        'Stop': '停止',
         'Stopped.': '停止しました。',
         'Stopped. The drive is left without a valid system: write it again.': '停止しました。ドライブには有効なシステムがありません。もう一度書き込んでください。',
         'Stopped. What came is kept: run the same download again to go on from there.': '停止しました。受信済みの内容は保持されています。同じダウンロードをもう一度実行すると、続きから再開します。',
@@ -17829,6 +23459,7 @@ TEXTS = {
         'The copy was not made: {0}': 'コピーできませんでした: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': '診断はオンです。LibreELEC Hades は、見つけた内容をドライブの LIBREELEC という名前の部分にある hades-diag フォルダーに保存し、どこにも何も送信しません。オフにするには、そこにある DIAG-ON.TXT というファイルの名前を DIAG-OFF.TXT に戻してください。',
         'The disk has changed since you chose it. Nothing was written: choose it again.': '選択した後で、ディスクが変更されました。何も書き込まれていません。もう一度選択してください。',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': 'ディスクを処理中です。完了するまでお待ちください。中断すると、ディスクが中途半端な状態になります。',
         'The disk is empty: format it with the tools of this system before you use it for something else.': 'ディスクは空です。ほかの用途に使う前に、このシステムのツールでフォーマットしてください。',
         'The download failed: {0}': 'ダウンロードに失敗しました: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': '準備中にドライブが変更されました。何も書き込まれていません。最初からやり直してください。',
@@ -17878,6 +23509,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': 'それ以外はデコードされ、{0} で出力されます。',
         'The rest is decoded, and surround goes out in Dolby 5.1.': 'それ以外はデコードされ、サラウンドは Dolby 5.1 で出力されます。',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'ドライブの残りは、Hades が初めて起動したときから、設定、アドオン、ライブラリに使われます。',
+        'The rights of root were not given: nothing was changed.': 'root の権限が与えられませんでした。何も変更していません。',
         'The signed SHA256SUMS next to this file does not list it.': 'このファイルの隣にある署名済みの SHA256SUMS に、このファイルが記載されていません。',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'このファイルの隣にある署名済みの SHA256SUMS が示すこのファイルのチェックサムが異なります。変更されています。ダウンロードし直してください。',
         'The start menu of the drive could not be put right: it still names another drive.': 'ドライブの起動メニューを直せませんでした。まだ別のドライブを指しています。',
@@ -17890,10 +23522,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': 'そのディスクのシステムパーティションは {0} で、このイメージのものは {1} です。更新できないため、新規インストールが必要です。何も変更されていません。',
         'The two copies of its table of files are not the same.': 'ファイルテーブルの 2 つのコピーが一致しません。',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '更新をドライブにコピーできませんでした: {0}。その一部も残していません。',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': '接続されている USB ドライブは、ここでは使えません。理由は「ドライブが表示されませんか?」に表示されます。',
         'The whole disk is erased, with these partitions:': 'ディスク全体が消去されます。対象のパーティション:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'このファイルの隣に SHA256SUMS.sig はありますが、SHA256SUMS がありません。',
         'There is no drive {0}.': 'ドライブ {0} はありません。',
         'There is no file {0}.': 'ファイル {0} はありません。',
+        'There is no image yet': 'イメージがまだありません',
         'There is no LibreELEC Hades on {0}.': '{0} に LibreELEC Hades はありません。',
         'There is no room for three more entries in the folders of the image.': 'イメージのフォルダーに、あと 3 つのエントリを追加する空きがありません。',
         'There is no SHA256SUMS.sig next to this file.': 'このファイルの隣に SHA256SUMS.sig がありません。',
@@ -17916,15 +23550,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'このイメージは Secure Boot では起動できません。Secure Boot に必要なプログラム（/secureboot フォルダーの shimx64.efi と mmx64.efi）が含まれていません。',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'このイメージは Secure Boot では起動できません。すでに {0} があり、以前に Secure Boot で起動するよう変更されています。ダウンロードしたままのイメージを使ってください。',
         'This image has its diagnostics on already: what is written from it has them on.': 'このイメージでは診断がすでにオンです。これから書き込まれるものも診断がオンになります。',
+        'This image is not signed by LibreELEC Hades': 'このイメージは LibreELEC Hades によって署名されていません',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'この LibreELEC Hades のイメージには、オンにできる診断がありません。より新しいイメージが必要です。何も書き込まれていません。',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'この LibreELEC Hades は Secure Boot で起動せず、更新でもオンになりません（それにはシステム パーティションを書き直す必要があります）。--secure-boot を付けてイメージを書き込む（ドライブは消去されます）か、Windows 用インストーラーを使ってください。何も変更されていません。',
         'This Linux system starts from it ({0}).': 'この Linux システムはそこから起動しています（{0}）。',
         'This Linux system uses it ({0}).': 'この Linux システムが使用しています（{0}）。',
         'This needs the rights of root to write to a drive: run it with sudo.': 'ドライブへの書き込みには root の権限が必要です。sudo を付けて実行してください。',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': 'これには root の権限が必要ですが、このシステムには権限を求めるウィンドウがありません。ターミナルで次のように入力すると、同じことを行います:',
         'This needs the rights of root: run it with sudo.': 'root の権限が必要です。sudo を付けて実行してください。',
+        'This PC': 'この PC',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'この PC にドライブを認識させることができませんでした。Secure Boot で起動したとき、続行する前にコンピューターで確認を求める場合があります。',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'この PC は、青い画面が自動でキーを提示するようにする依頼を受け付けませんでした。初回起動時に「Enroll key from disk」を選択し、Hades のディスクとファイル HADES-SB.CER を選んでから、「Continue」、「Yes」、「Reboot」を選択してください。コードの入力は求められません。',
         'This PC does not list {0}: there is nothing to forget.': 'この PC の一覧に {0} はありません。外すものはありません。',
+        'This PC has no internal disk other than the one that this system starts from.': 'この PC には、このシステムが起動するディスク以外に内蔵ディスクがありません。',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': 'この PC には内蔵ディスクがもう 1 つありますが、表示されていません。理由は「ディスクが表示されませんか?」に表示されます。',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': 'この PC には内蔵ディスクがさらに {0} 台ありますが、どれも表示されていません。理由は「ディスクが表示されませんか?」に表示されます。',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'この PC はドライブを認識しています。Secure Boot で起動したとき、確認なしでこのドライブであることを証明します。',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'この PC の一覧に LibreELEC Hades のドライブはありません。外すものはありません。',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': 'この PC は従来の方式（BIOS）で起動します。ここでは、Hades は USB ドライブに入れます。',
@@ -17937,18 +23577,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': 'アダプターを使う場合は、信号が届くかどうかを確かめるテストが Hades の設定にあります。',
         'To continue, type {0}:': '続けるには、{0} と入力してください:',
         'To repair it: {0}': '修復するには: {0}',
+        'Tools': 'ツール',
+        'Try again': '再試行',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'テレビの電源を入れて、もう一度調べてください。この情報はテレビから読み取ります。Hades も起動時に自動的に読み取ります。',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '接続されている 2 台のドライブは互いのコピーです: {0} と {1}。PC の起動時に取り違えられることがあります。',
         'Unmounted {0}.': '{0} をアンマウントしました。',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'ドライブを取り外し、そこから PC を起動してください（PC のブートメニュー: メーカーにより F8、F11、F12、Esc）。初回起動でストレージがドライブいっぱいに拡張されます。',
         'Unplug the other drive before you restart.': '再起動する前に、もう一方のドライブを取り外してください。',
         'UPDATE': '更新',
+        'Update': '更新',
+        'Update Hades on a drive from an image': 'ドライブの Hades をイメージから更新',
+        'Update LibreELEC Hades on this drive': 'このドライブの LibreELEC Hades を更新',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'ドライブ上の LibreELEC Hades を、設定を保持したまま更新します。',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Hades から更新するには約 {0} の空きが必要です。このプログラムからの更新には不要です。',
+        'Use this image': 'このイメージを使用',
         'Use {0}? (yes/no)': '{0} を使用しますか?（はい/いいえ）',
         'VERSION': 'バージョン',
         'What else is on that disk stays as it is.': 'そのディスクにあるほかのものは、そのまま残ります。',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'GitHub から返された内容は LibreELEC Hades によって署名されていないため、何もダウンロードしません: {0}',
+        'What is on this drive now is erased': 'このドライブに現在あるものは消去されます',
         'What it took out': '取り除いたもの',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '完了時に、この PC のファームウェアに 1 回だけ書き込む内容: Hades の次回の起動時に、Hades のブートプログラム（shim）がそのキーを提示するようにする約 1 KB の依頼と、この PC が起動する Hades のドライブの一覧（HadesDrives）へのこのドライブの項目です。これにより、初回の起動時にドライブを認識します。それ以外は何もしません。PC の Secure Boot の一覧（db、KEK、PK、dbx）、起動順序、ほかのシステムの起動は変更せず、常駐するものもありません。',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': '診断が保存していた内容（フォルダー hades-diag）を保持できず、失われました。',
@@ -17960,6 +23607,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': '{0} の読み戻した内容が、書き込んだ内容と異なります。',
         'What you will have on this PC': 'この PC でできること',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Secure Boot で起動すると、Hades のブートプログラム（Debian 13 のもの）は、既知の欠陥がある古い Linux ブートローダー（2025 年 2 月より前のもの）をブロックする一覧を、ファームウェア内で更新します。この PC に、それ以降更新していない Secure Boot 対応の別の Linux がある場合は、先に更新してください。Windows には影響しません。',
+        'Where do you want it?': 'どこに入れますか?',
         'While it checks, the drive is only read.': '確認中は、ドライブを読み取るだけです。',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': '--secure-boot を付けた場合、更新の隣に、それを記載した署名済みのマニフェストまたはリリース一覧（hades-manifest.json または hades-releases.json と、その .sig。「download --update-file」が一緒に保存するもの）が必要です。SHA256SUMS だけでは足りません。Secure Boot の LibreELEC Hades はそれを読み取らず、それ以外のものを自動でインストールしません。何もコピーされていません。',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': '診断をオンにした状態で PC を Hades で起動し、5 分待ってから、メニューから電源を切って、ここに戻ってください。',
@@ -18018,9 +23666,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('PC の起動 {0} 回分、{1}。',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0}、最大 {1} Hz',
+        '{0}%': '{0}%',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': 'ドライブの更新フォルダー {0} がストレージ内にありません。そこに何かがマウントされています。先にアンマウントしてください。コピーされませんでした。',
         '{0}, {1}': '{0}、{1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}?（はい/いいえ）',
     },
     'ko': {
         '(A LibreELEC Hades older than 2.0 does not read that list: it asks on its screen first.)': '(2.0 이전의 LibreELEC Hades는 이 목록을 읽지 않고, 먼저 화면에서 묻습니다.)',
@@ -18034,38 +23684,63 @@ TEXTS = {
         '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: Secure Boot로 시작하는 LibreELEC Hades용입니다. 키와 인증서를 확인하고, 업데이트의 서명된 증명을 요구하며, 이 PC가 드라이브를 알게 합니다. Secure Boot를 켜지는 않습니다. 그러려면 시스템 파티션을 다시 써야 하며, 여기서는 “write”만 그렇게 합니다.',
         '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot로 시작하며, 여기서 만들어 드라이브의 저장소에만 보관하는 이 PC의 키를 사용합니다(openssl 프로그램이 필요합니다).',
         '4K up to {0} Hz': '4K, 최대 {0} Hz',
+        'A drive that has Hades': 'Hades가 있는 드라이브',
         'A release that LibreELEC Hades has withdrawn: it is not written': 'LibreELEC Hades가 철회한 릴리스입니다: 쓰지 않습니다',
+        'A request is waiting in the firmware': '펌웨어에 대기 중인 요청이 있습니다',
         'A request to accept the Secure Boot key of a LibreELEC Hades is waiting in the firmware of this PC, for its next start. Delete that request? (yes/no)': '이 PC의 펌웨어에 LibreELEC Hades의 Secure Boot 키를 받아들이라는 요청이 다음 시작을 기다리고 있습니다. 이 요청을 삭제할까요? (예/아니요)',
         'A sound bar or a receiver counts here when it is on.': '사운드바나 리시버는 켜져 있을 때 여기에 반영됩니다.',
         'An update is the .tar file of a release.': '업데이트는 릴리스의 .tar 파일입니다.',
         'An update was cut short: Hades finishes it, or goes back to the one before, when it starts.': '업데이트가 도중에 중단되었습니다. Hades가 시작할 때 완료하거나 이전 상태로 돌아갑니다.',
+        'Appearance': '모양',
         'Asking GitHub for the releases of LibreELEC Hades...': 'GitHub에서 LibreELEC Hades 릴리스를 조회하는 중...',
+        'Back': '뒤로',
+        'Cancel': '취소',
         'Cancelled.': '취소했습니다.',
         'Cancelled. Nothing was changed.': '취소했습니다. 아무것도 변경하지 않았습니다.',
         'Cancelled. Nothing was copied.': '취소했습니다. 아무것도 복사하지 않았습니다.',
         'Cancelled. Nothing was written.': '취소했습니다. 아무것도 쓰지 않았습니다.',
         'Cancelled: give the path of the file.': '취소했습니다. 파일의 경로를 지정하세요.',
+        'Change...': '변경...',
+        'Check again': '다시 확인',
+        'Check and repair': '확인 및 복구',
         'Checking the drive...': '드라이브를 확인하는 중...',
+        'Checking the image...': '이미지를 확인하는 중...',
         'Checking {0}...': '{0} 확인 중...',
         'Checking: {0}% ({1} / {2})': '확인 중: {0}% ({1} / {2})',
         'Checks a file against the signatures next to it.': '파일을 옆에 있는 서명과 대조해 확인합니다.',
         'Checks whether a drive of LibreELEC Hades is whole; it only reads it. With the image that it was written from, it compares the two.': 'LibreELEC Hades 드라이브가 온전한지 확인합니다. 드라이브는 읽기만 합니다. 기록에 사용한 이미지를 지정하면 둘을 비교합니다.',
+        'Checks whether the drive is whole, and puts it right without touching your settings': '드라이브가 온전한지 확인하고, 설정을 건드리지 않고 바로잡습니다',
+        'Choose a folder...': '폴더 선택...',
+        'Choose another...': '다른 항목 선택...',
+        'Close': '닫기',
         'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The manual of the PC says it for sure.': '주요 키: ASUS F8(노트북은 Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. 정확한 키는 PC 설명서에 나와 있습니다.',
+        'Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.': 'Hades가 있는 드라이브를 연결하면 여기에 나타납니다. 이 PC 안에 있으면 저절로 찾습니다.',
         'Connect the TV and look again to see what you get on it.': 'TV를 연결하고 다시 살펴보면 무엇을 누릴 수 있는지 알 수 있습니다.',
         'CONTINUE': '계속',
         'Copied': '복사했습니다',
         'Copies what Hades saved into a folder of this PC, also from a disk inside it': 'Hades가 저장한 것을 이 PC의 폴더로 복사합니다. 내장 디스크에서도 가능합니다',
+        'Copy': '복사',
+        'Copy an update file to a drive': '업데이트 파일을 드라이브에 복사',
         'Copying...': '복사하는 중...',
+        'Dark': '어둡게',
         'Delete the damaged list of this PC? (yes/no)': '이 PC의 손상된 목록을 삭제할까요? (예/아니요)',
+        'Delete the request': '요청 삭제',
         'Deletes it and leaves its space free': '삭제하고 공간을 비워 둡니다',
         'Deleting the Hades partitions...': 'Hades 파티션을 삭제하는 중...',
         'DEVICE': '장치',
+        'Disks of this PC that are not offered:': '이 PC의 디스크 중 선택 대상에 표시되지 않는 디스크:',
         'Display': '화면',
+        'Do not unplug the drive or turn the PC off while it lasts.': '작업하는 동안 드라이브를 빼거나 PC의 전원을 끄지 마세요.',
+        "Don't see your disk?": '디스크가 보이지 않나요?',
+        "Don't see your drive?": '드라이브가 보이지 않나요?',
         ('Done: the drive is out of the list of this PC (read back); {0} drive is left in it.', 'Done: the drive is out of the list of this PC (read back); {0} drives are left in it.'): ('완료: 드라이브를 이 PC의 목록에서 뺐습니다(다시 읽어 확인함). 목록에 드라이브 {0}개가 남아 있습니다.',),
         'Done: this PC lists no drive of LibreELEC Hades now (read back).': '완료: 이제 이 PC의 목록에 LibreELEC Hades 드라이브가 없습니다(다시 읽어 확인함).',
         'Done: {0} is in the folder of updates of the drive, written and read back. Start LibreELEC Hades from it: it installs the update and starts again.': '완료: {0}을(를) 드라이브의 업데이트 폴더에 쓰고 다시 읽어 확인했습니다. 이 드라이브로 LibreELEC Hades를 시작하세요. 업데이트를 설치한 뒤 다시 시작합니다.',
         'Done: {0} written and read back, identical (SHA-256 {1}...).': '완료: {0}을(를) 쓰고 다시 읽어 동일함을 확인했습니다(SHA-256 {1}...).',
         'Done: {0}, its size and SHA-256 those of the signed list.': '완료: {0}, 크기와 SHA-256이 서명된 목록과 일치합니다.',
+        'Download ({0})': '다운로드({0})',
+        'Download LibreELEC Hades': 'LibreELEC Hades 다운로드',
+        'Download...': '다운로드...',
         'Downloading {0} ({1})...': '{0}({1}) 다운로드 중...',
         'Downloading: {0}% ({1} / {2})': '다운로드 중: {0}% ({1} / {2})',
         'Downloads a release from GitHub, checked against its signature.': 'GitHub에서 릴리스를 다운로드하고 서명과 대조해 확인합니다.',
@@ -18073,28 +23748,43 @@ TEXTS = {
         'Each drive keeps LibreELEC Hades and everything on it: only the list of this PC changed. To use a drive for something else, format it with the tools of this system.': '각 드라이브에는 LibreELEC Hades와 그 안의 모든 것이 그대로 남아 있습니다. 바뀐 것은 이 PC의 목록뿐입니다. 드라이브를 다른 용도로 쓰려면 이 시스템의 도구로 포맷하세요.',
         'entry “{0}” of the boot menu of the PC': 'PC 부팅 메뉴의 “{0}” 항목',
         'ERASE': '지우기',
+        'Erase and install': '지우고 설치',
         'Erasing the disk...': '디스크를 지우는 중...',
         'Every release of the list has been withdrawn.': '목록의 모든 릴리스가 철회되었습니다.',
         'Everything is in its place': '모든 것이 제자리에 있습니다',
         'Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:': '그 안의 모든 것이 사라집니다. 지우고 이미지를 쓰려면 드라이브 이름({0})을 입력하세요:',
+        'EVERYTHING on this disk will be ERASED': '이 디스크의 모든 것이 지워집니다',
         'Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.': 'Hades를 시작하는 모든 것이 제자리에 있습니다. 파티션 테이블의 두 사본 중 하나가 온전하지 않습니다.',
         'FILE': '파일',
+        'File (Enter: the newest one that is here or in Downloads):': '파일(Enter: 여기 또는 다운로드 폴더에 있는 최신 파일):',
         'Films in 3D are seen in 2D on this display': '이 화면에서는 3D 영화를 2D로 볼 수 있습니다',
         'Films in 3D are seen in 3D on this display': '이 화면에서는 3D 영화를 3D로 볼 수 있습니다',
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision 영화는 HDR10으로 표시됩니다.',
         'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Dolby Vision 영화는 HDR10으로 표시됩니다. 이 Radeon에서 Dolby Vision 자체는 설정의 옵션이며 아직 시험 중입니다.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR과 Dolby Vision 영화는 이 화면에 맞춘 색으로 표시됩니다.',
         'FOLDER': '폴더',
+        'For the window of this program, install Tk: {0}.': '이 프로그램의 창을 사용하려면 Tk를 설치하세요: {0}.',
         'From a USB drive, neither this system nor your disks are touched. If it is not for you, take the drive out, and that is all.': 'USB 드라이브에서 실행하면 이 시스템도 디스크도 건드리지 않습니다. 마음에 들지 않으면 드라이브를 빼기만 하면 됩니다.',
         'GitHub could not be asked: {0}': 'GitHub에 조회할 수 없습니다: {0}',
         'Give the file to check.': '확인할 파일을 지정하세요.',
         'Graphics': '그래픽',
         'Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.': 'Hades는 Intel 또는 AMD 프로세서를 쓰는 PC용이며, 이 PC의 프로세서는 다른 것입니다. 여기서 USB 드라이브를 준비한 다음 그런 PC를 그 드라이브로 시작하세요.',
+        'Hades is ready on your {0}': '{0}에 Hades가 준비되었습니다',
         'Hades noted a fault in them, and it checks them when it starts. From here they are not touched.': 'Hades가 오류를 기록해 두었으며, 시작할 때 확인합니다. 여기서는 건드리지 않습니다.',
+        'Hades on your {0}': '{0}에 Hades를',
+        'Hades writes on its drive what happens as it runs, to find out why something does not work.': 'Hades는 무엇이 왜 잘 안되는지 알아낼 수 있도록 실행 중에 일어나는 일을 자신의 드라이브에 기록합니다.',
+        'If you have just plugged yours in, wait a few seconds and press "Refresh list".': '방금 연결했다면 몇 초 기다린 뒤 “목록 새로 고침”을 누르세요.',
         'IMAGE': '이미지',
         'In order, and as Hades left them.': '정상이며, Hades가 남긴 그대로입니다.',
         'Inside the PC, Hades cannot see the other NVMe/SATA disks, as from USB; an entry of its menu shows them.': 'PC 내부에서 Hades는 USB로 시작할 때처럼 다른 NVMe/SATA 디스크를 볼 수 없습니다. 메뉴의 한 항목으로 표시할 수 있습니다.',
+        'Install': '설치',
+        'Install from scratch...': '새로 설치...',
+        'Install Hades on a drive, erasing it': '드라이브를 지우고 Hades 설치',
+        'Install or update Hades': 'Hades 설치 또는 업데이트',
         'Installed inside the PC, Hades sees the other disks read-only. From a USB drive it does not see them.': 'PC 내부에 설치하면 Hades는 다른 디스크를 읽기 전용으로 봅니다. USB 드라이브에서 시작하면 볼 수 없습니다.',
+        'Internal disk': '내장 디스크',
+        'is erased': '지워집니다',
+        'is written again': '다시 기록됩니다',
         'It can be repaired': '복구할 수 있습니다',
         'It can be written.': '쓸 수 있습니다.',
         'It depends on the TV': 'TV에 따라 다릅니다',
@@ -18113,6 +23803,7 @@ TEXTS = {
         'It is read only.': '읽기 전용입니다.',
         'It is too small ({0}; the image needs {1}).': '너무 작습니다({0}, 이미지에는 {1} 필요).',
         'It reads at {0} MB/s.': '읽기 {0} MB/s입니다.',
+        'It was not completed.': '완료되지 않았습니다.',
         'It was not read.': '읽지 않았습니다.',
         'Its files are written again with the repair.': '그 파일은 복구할 때 다시 기록됩니다.',
         'Its partition table cannot be read.': '파티션 테이블을 읽을 수 없습니다.',
@@ -18120,15 +23811,23 @@ TEXTS = {
         'Its serial number cannot be read: a disk inside the PC is only written when its serial number tells it apart.': '일련 번호를 읽을 수 없습니다. PC 내부의 디스크는 일련 번호로 구별될 때만 씁니다.',
         'Its space is free: the disks program of this system can use it for a partition.': '공간이 비었습니다. 이 시스템의 디스크 프로그램으로 파티션을 만드는 데 쓸 수 있습니다.',
         'Its system partition is written again from the image. What you put in that partition by hand is lost.': '시스템 파티션이 이미지에서 다시 기록됩니다. 그 파티션에 직접 넣은 것은 사라집니다.',
+        'Its window, and the size of it (else that of the desktop); without a screen, the same in the terminal.': '창과 그 크기(지정하지 않으면 데스크톱의 크기). 화면이 없으면 터미널에서 똑같이 진행합니다.',
         'LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be installed (a security problem, most likely). Use a newer one.': 'LibreELEC Hades가 이 릴리스({0})를 철회했습니다. 정책상 더 이상 설치할 수 없습니다(아마 보안 문제). 더 최신 릴리스를 사용하세요.',
+        'LibreELEC Hades Installer': 'LibreELEC Hades 설치 프로그램',
         'LibreELEC Hades installer for Linux {0}': 'Linux용 LibreELEC Hades 설치 프로그램 {0}',
         'LibreELEC Hades is removed': 'LibreELEC Hades를 제거했습니다',
         'LibreELEC Hades is updated': 'LibreELEC Hades가 업데이트되었습니다',
         'LibreELEC Hades on it: its version cannot be read here': '그 안의 LibreELEC Hades: 여기서는 버전을 읽을 수 없습니다',
         'LibreELEC Hades on it: {0}': '그 안의 LibreELEC Hades: {0}',
         'LibreELEC Hades {0}.': 'LibreELEC Hades {0}.',
+        'Light': '밝게',
+        'Look again': '다시 살펴보기',
+        'Looking at the drives of this PC...': '이 PC의 드라이브를 살펴보는 중...',
+        'Looking at this PC...': '이 PC를 살펴보는 중...',
         'Looking at what it saved...': '저장된 내용을 살펴보는 중...',
         'Missing or cut short: {0}.': '없거나 불완전합니다: {0}.',
+        'MMC card': 'MMC 카드',
+        'More options': '추가 옵션',
         'More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is used. Unplug the other one to use that one instead.': 'LibreELEC Hades가 있는 드라이브가 둘 이상입니다. PC의 부팅 순서에서 먼저 오는 것이 사용됩니다. 다른 쪽을 사용하려면 이 드라이브를 분리하세요.',
         'Name one drive with --to, or every drive with --all.': '--to로 드라이브 하나를 지정하거나 --all로 모든 드라이브를 지정하세요.',
         'Next: sudo python3 {0} {1} "{2}"': '다음: sudo python3 {0} {1} "{2}"',
@@ -18138,6 +23837,8 @@ TEXTS = {
         'No other disk of this PC is touched.': '이 PC의 다른 디스크는 건드리지 않습니다.',
         'No policy of the root keys is published yet: the keys written in this program are used.': '루트 키의 정책이 아직 게시되지 않았습니다. 이 프로그램에 적힌 키를 사용합니다.',
         'No update file was found here: give its path, or download one first ("download").': '여기서 업데이트 파일을 찾지 못했습니다. 경로를 지정하거나 먼저 다운로드하세요(“download”).',
+        'None of the {0} USB drives plugged in can be used here: "Don\'t see your drive?" says why.': '연결된 USB 드라이브 {0}개 중 여기서 사용할 수 있는 것이 없습니다. 이유는 “드라이브가 보이지 않나요?”에 나와 있습니다.',
+        'None of them changes anything until you say so': '지시하기 전에는 어느 것도 아무것도 바꾸지 않습니다',
         'Not as it was written: {0}.': '기록한 것과 다릅니다: {0}.',
         'Not offered: {0}': '표시되지 않음: {0}',
         'Not written: {0}': '쓰지 않음: {0}',
@@ -18145,6 +23846,8 @@ TEXTS = {
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': '시스템이 읽는 서명된 내용 중 이 파일을 언급하는 것이 없습니다. 다음에 시작할 때 LibreELEC Hades는 설치하기 전에 화면에서 묻고, Secure Boot에서는 설치하지 않습니다.',
         'Nothing was copied: the system would install one of those in place of this one.': '복사하지 않았습니다. 시스템이 이 파일 대신 그중 하나를 설치하게 됩니다.',
         'Nothing was sent. No filter is perfect: look at the files before you give them to anyone.': '아무것도 전송하지 않았습니다. 완벽한 필터는 없습니다. 다른 사람에게 주기 전에 파일을 살펴보세요.',
+        'Now, try it': '이제 사용해 보세요',
+        'Number (Enter: leave):': '번호(Enter: 나가기):',
         'Number of the drive (Enter: cancel):': '드라이브 번호(Enter: 취소):',
         'Number of the release (Enter: the newest):': '릴리스 번호(Enter: 최신):',
         'Of the small pieces that menus and cover art are made of, it reads {0} a second.': '메뉴와 표지를 이루는 작은 조각은 초당 {0}개를 읽습니다.',
@@ -18154,14 +23857,18 @@ TEXTS = {
         'On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades.': '이 Intel 그래픽에서는 Hades의 설정에서 켜면 HDR10이 출력됩니다.',
         'On {0}, with your settings as they were. Checked by reading back what was written.': '{0}에. 설정은 그대로입니다. 쓴 내용을 다시 읽어 확인했습니다.',
         'One of the two copies of the partition table of that disk is not whole. To be safe, nothing was deleted.': '그 디스크의 파티션 테이블 사본 두 개 중 하나가 온전하지 않습니다. 안전을 위해 아무것도 삭제하지 않았습니다.',
+        'One step in a terminal': '터미널에서 한 단계',
         'Only a part of what this display declares could be read here: Hades reads all of it when it starts.': '여기서는 이 디스플레이가 알리는 내용의 일부만 읽을 수 있었습니다. Hades는 시작할 때 모두 읽습니다.',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '출처를 아는 경우(예: 직접 빌드한 것)에만 계속하세요. 계속하려면 {0}을(를) 입력하세요:',
         'Only for that start: the next time the PC starts, it starts as it always does. Nothing else of the PC is changed.': '그 한 번의 시작에만 해당합니다. PC를 다음에 시작할 때는 평소처럼 시작됩니다. PC의 다른 설정은 바뀌지 않습니다.',
+        'Only if this PC keeps Secure Boot turned on.': '이 PC에서 Secure Boot를 켜 둘 때만 필요합니다.',
         'Only the keys written in this program are used.': '이 프로그램에 적힌 키만 사용합니다.',
         'Partition {0}: {1}, {2}': '파티션 {0}: {1}, {2}',
         'Partitions and start': '파티션과 시작',
         'Picture': '영상',
+        'Plug in a USB stick or a USB disk. The list updates by itself.': 'USB 메모리나 USB 디스크를 연결하세요. 목록은 자동으로 갱신됩니다.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': '루트 키의 정책 {0}: 키 {1}개, 하한 {2}, 철회된 릴리스: {3}.',
+        'Prepare a USB drive': 'USB 드라이브 준비',
         'Read whole, and its own checksums say that it is as it was written.': '전부 읽었으며, 자체 체크섬에 따르면 기록한 그대로입니다.',
         'Read whole, and the same as that of {0}, which Hades signed.': '전부 읽었으며, Hades가 서명한 {0}의 것과 같습니다.',
         'Read whole, and the same as that of {0}.': '전부 읽었으며, {0}의 것과 같습니다.',
@@ -18169,24 +23876,40 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': '읽는 중: {0}% ({1} / {2})',
         'Ready to start from a USB drive': 'USB 드라이브에서 시작할 준비가 되었습니다',
         'Ready to start from a USB drive. Secure Boot is on: turn on "Start with Secure Boot" in "More options" when you prepare it.': 'USB 드라이브에서 시작할 준비가 되었습니다. Secure Boot가 켜져 있습니다. 드라이브를 준비할 때 “추가 옵션”에서 “Secure Boot로 시작”을 켜세요.',
+        'Refresh list': '목록 새로 고침',
         'Releases (newest first):': '릴리스(최신순):',
+        'Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list before it is used.': 'LibreELEC Hades가 서명한 릴리스이며 최신순입니다. 이미지는 사용하기 전에 이 서명된 목록과 대조해 확인합니다.',
         'REMOVE': '제거',
+        'Remove LibreELEC Hades': 'LibreELEC Hades 제거',
+        'Remove LibreELEC Hades from this drive': '이 드라이브에서 LibreELEC Hades 제거',
+        'Remove LibreELEC Hades...': 'LibreELEC Hades 제거...',
+        'Repair': '복구',
+        'Restart into Hades': 'Hades로 다시 시작',
         'Restart into LibreELEC Hades': 'LibreELEC Hades로 다시 시작',
+        'Restart now': '지금 다시 시작',
         'Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive with LibreELEC Hades.': 'PC를 다시 시작하고, 로고가 표시되면 바로 부팅 메뉴 키를 누르세요. 그런 다음 LibreELEC Hades가 있는 드라이브를 선택하세요.',
         'Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then choose the drive with LibreELEC Hades.': 'PC를 다시 시작하고, 로고가 표시되면 바로 {0}(이 PC의 부팅 메뉴 키)을(를) 누르세요. 그런 다음 LibreELEC Hades가 있는 드라이브를 선택하세요.',
         'Restart the PC now? (yes/no)': '지금 PC를 다시 시작할까요? (예/아니요)',
         'Restarts the PC once into LibreELEC Hades on a drive, by the entry of the boot menu of the PC that names its partition (as the installer for Windows does: an entry that names only the device is not taken). It makes no entry and changes no boot order; the start after that one is as always.': 'PC 부팅 메뉴에서 해당 파티션을 가리키는 항목을 사용해, 드라이브의 LibreELEC Hades로 PC를 한 번 다시 시작합니다(Windows용 설치 프로그램과 같이 장치만 가리키는 항목은 사용하지 않습니다). 항목을 만들거나 부팅 순서를 바꾸지 않으며, 그다음 시작은 평소와 같습니다.',
+        'Save diagnostics': '진단 저장',
+        'Save in': '저장 위치',
+        'Save the diagnostics here': '여기에 진단 저장',
         'Save your work first: the PC restarts at once, and your programs are closed.': '먼저 작업을 저장하세요. PC가 바로 다시 시작되고 프로그램이 닫힙니다.',
+        'SD card': 'SD 카드',
+        'Secure Boot and diagnostics': 'Secure Boot 및 진단',
         'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': '지금 이 PC에서 Secure Boot가 꺼져 있습니다. Secure Boot로 LibreELEC Hades를 시작하려면 BIOS에서 켜세요.',
         'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot에는 openssl 프로그램이 필요한데 이 시스템에는 없습니다. 설치(openssl 패키지)한 다음 다시 실행하거나, --secure-boot 없이 쓰세요. 아무것도 쓰지 않았습니다.',
         'Secure Boot: accept the key on the first start': 'Secure Boot: 처음 시작할 때 키 수락',
         'Secure Boot: one step the first time': 'Secure Boot: 처음에만 한 단계',
+        'Serial number: not reported by this drive': '일련 번호: 이 드라이브가 알려 주지 않음',
+        'Serial number: {0}': '일련 번호: {0}',
         'serial {0}': '일련 번호 {0}',
         'Set and read back: the PC restarts now.': '설정하고 다시 읽어 확인했습니다. 이제 PC를 다시 시작합니다.',
         "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": '이 파일 옆에 있는 SHA256SUMS와 SHA256SUMS.sig 파일이 같은 릴리스의 것이 아니거나 둘 중 하나가 변경되었습니다. 이 파일의 릴리스에 해당하는 둘을 옆에 두고(전용 폴더에 다시 다운로드) 명령을 다시 실행하세요.',
         'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': '이 파일 옆에 있는 SHA256SUMS 또는 SHA256SUMS.sig 파일을 읽을 수 없습니다.',
         'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': '이 파일 옆에 있는 SHA256SUMS.sig 파일은 LibreELEC Hades의 서명이 아닙니다. 릴리스를 다시 다운로드하세요.',
         'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': '이 파일 옆에 있는 SHA256SUMS.sig 파일은 LibreELEC Hades의 키로 만든 것이 아닙니다. 릴리스를 다시 다운로드하세요.',
+        'Signed by Hades and complete': 'Hades가 서명했으며 온전합니다',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'LibreELEC Hades가 서명: SHA256SUMS에 {0}(으)로 나열되어 있습니다(키 {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'LibreELEC Hades가 서명: {0}이(가) 이를 지정합니다({1}, {2}).',
         'Sound': '소리',
@@ -18196,7 +23919,9 @@ TEXTS = {
         'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the disk.': '그 디스크로 PC를 시작하세요(PC의 부팅 메뉴: 제조사에 따라 F8, F11, F12 또는 Esc). 처음 시작하면 저장소가 디스크 크기만큼 커집니다.',
         'Start with Secure Boot': 'Secure Boot로 시작',
         'Starting': '시작',
+        'stays as it is': '그대로 남습니다',
         'stereo': '스테레오',
+        'Stop': '중지',
         'Stopped.': '중지했습니다.',
         'Stopped. The drive is left without a valid system: write it again.': '중지했습니다. 드라이브에 유효한 시스템이 없습니다. 다시 쓰세요.',
         'Stopped. What came is kept: run the same download again to go on from there.': '중지했습니다. 받은 내용은 보관되어 있습니다. 같은 다운로드를 다시 실행하면 거기서부터 이어집니다.',
@@ -18218,6 +23943,7 @@ TEXTS = {
         'The copy was not made: {0}': '복사하지 못했습니다: {0}',
         'The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there DIAG-OFF.TXT again.': '진단이 켜져 있습니다. LibreELEC Hades는 찾은 내용을 드라이브의 LIBREELEC이라는 부분에 있는 hades-diag 폴더에 보관하며, 어디로도 보내지 않습니다. 끄려면 그곳의 파일 이름 “DIAG-ON.TXT”를 다시 “DIAG-OFF.TXT”로 바꾸세요.',
         'The disk has changed since you chose it. Nothing was written: choose it again.': '선택한 이후 디스크가 변경되었습니다. 아무것도 쓰지 않았습니다. 다시 선택하세요.',
+        'The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done.': '디스크를 작업하는 중입니다. 끝날 때까지 기다리세요. 중단하면 디스크가 반쯤 작업된 상태로 남습니다.',
         'The disk is empty: format it with the tools of this system before you use it for something else.': '디스크가 비어 있습니다. 다른 용도로 쓰기 전에 이 시스템의 도구로 포맷하세요.',
         'The download failed: {0}': '다운로드에 실패했습니다: {0}',
         'The drive changed while it was being prepared. Nothing was written: start again.': '준비하는 동안 드라이브가 변경되었습니다. 아무것도 쓰지 않았습니다. 처음부터 다시 시작하세요.',
@@ -18267,6 +23993,7 @@ TEXTS = {
         'The rest is decoded and goes out in {0}.': '나머지는 디코딩되어 {0}(으)로 출력됩니다.',
         'The rest is decoded, and surround goes out in Dolby 5.1.': '나머지는 디코딩되며, 서라운드는 Dolby 5.1로 출력됩니다.',
         'The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.': 'Hades가 처음 시작되면 드라이브의 나머지 공간은 설정, 애드온, 라이브러리에 쓰입니다.',
+        'The rights of root were not given: nothing was changed.': 'root 권한이 주어지지 않았습니다. 아무것도 변경하지 않았습니다.',
         'The signed SHA256SUMS next to this file does not list it.': '이 파일 옆에 있는 서명된 SHA256SUMS에 이 파일이 없습니다.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '이 파일 옆에 있는 서명된 SHA256SUMS가 이 파일에 다른 체크섬을 지정합니다. 변경되었습니다. 다시 다운로드하세요.',
         'The start menu of the drive could not be put right: it still names another drive.': '드라이브의 시작 메뉴를 바로잡지 못했습니다. 여전히 다른 드라이브를 가리킵니다.',
@@ -18279,10 +24006,12 @@ TEXTS = {
         'The system partition of that disk is {0} and the one of this image is {1}: it cannot be updated, it has to be installed from scratch. Nothing was touched.': '그 디스크의 시스템 파티션은 {0}이고 이 이미지의 것은 {1}입니다. 업데이트할 수 없으며 새로 설치해야 합니다. 아무것도 건드리지 않았습니다.',
         'The two copies of its table of files are not the same.': '파일 테이블의 두 사본이 서로 다릅니다.',
         'The update could not be copied to the drive: {0}. Nothing of it was left.': '업데이트를 드라이브에 복사하지 못했습니다: {0}. 그 일부도 남기지 않았습니다.',
+        'The USB drive that is plugged in cannot be used here: "Don\'t see your drive?" says why.': '연결된 USB 드라이브는 여기서 사용할 수 없습니다. 이유는 “드라이브가 보이지 않나요?”에 나와 있습니다.',
         'The whole disk is erased, with these partitions:': '디스크 전체가 지워지며, 다음 파티션도 함께 지워집니다:',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': '이 파일 옆에 SHA256SUMS.sig 파일은 있지만 SHA256SUMS 파일이 없습니다.',
         'There is no drive {0}.': '드라이브 {0}이(가) 없습니다.',
         'There is no file {0}.': '파일 {0}이(가) 없습니다.',
+        'There is no image yet': '아직 이미지가 없습니다',
         'There is no LibreELEC Hades on {0}.': '{0}에 LibreELEC Hades가 없습니다.',
         'There is no room for three more entries in the folders of the image.': '이미지의 폴더에 항목 세 개를 더 넣을 공간이 없습니다.',
         'There is no SHA256SUMS.sig next to this file.': '이 파일 옆에 SHA256SUMS.sig 파일이 없습니다.',
@@ -18305,15 +24034,21 @@ TEXTS = {
         'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': '이 이미지는 Secure Boot로 시작할 수 없습니다. Secure Boot에 필요한 프로그램(/secureboot 폴더의 shimx64.efi 및 mmx64.efi)이 들어 있지 않습니다.',
         'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': '이 이미지는 Secure Boot로 시작할 수 없습니다. 이미 {0} 파일이 있어, 이전에 Secure Boot로 시작하도록 만들어진 것입니다. 다운로드한 그대로의 이미지를 사용하세요.',
         'This image has its diagnostics on already: what is written from it has them on.': '이 이미지는 이미 진단이 켜져 있습니다. 이 이미지에서 쓴 것도 진단이 켜져 있습니다.',
+        'This image is not signed by LibreELEC Hades': '이 이미지는 LibreELEC Hades가 서명한 것이 아닙니다',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': '이 LibreELEC Hades 이미지에는 켤 수 있는 진단이 없습니다. 더 최신 이미지가 필요합니다. 아무것도 쓰지 않았습니다.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': '이 LibreELEC Hades는 Secure Boot로 시작하지 않으며, 업데이트로는 켜지지 않습니다(그러려면 시스템 파티션을 다시 써야 합니다). --secure-boot로 이미지를 쓰거나(드라이브가 지워집니다), Windows용 설치 프로그램을 사용하세요. 아무것도 변경하지 않았습니다.',
         'This Linux system starts from it ({0}).': '이 Linux 시스템이 거기서 시작됩니다({0}).',
         'This Linux system uses it ({0}).': '이 Linux 시스템이 사용 중입니다({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': '드라이브에 쓰려면 root 권한이 필요합니다. sudo로 실행하세요.',
+        'This needs the rights of root, and this system has no window to ask you for them. Type this in a terminal, and it does the same:': '이 작업에는 root 권한이 필요하지만, 이 시스템에는 권한을 요청할 창이 없습니다. 터미널에 다음을 입력하면 똑같이 진행합니다:',
         'This needs the rights of root: run it with sudo.': 'root 권한이 필요합니다. sudo로 실행하세요.',
+        'This PC': '이 PC',
         'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': '이 PC에 드라이브를 알릴 수 없었습니다. Secure Boot로 시작할 때 계속하기 전에 컴퓨터에서 물어볼 수 있습니다.',
         'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': '이 PC는 파란 화면이 키를 자동으로 제시하게 하는 요청을 받아들이지 않았습니다. 처음 시작할 때 “Enroll key from disk”를 선택하고, Hades의 디스크와 HADES-SB.CER 파일을 고른 다음 “Continue”, “Yes”, “Reboot”를 선택하세요. 코드는 요구되지 않습니다.',
         'This PC does not list {0}: there is nothing to forget.': '이 PC의 목록에 {0}이(가) 없습니다. 뺄 것이 없습니다.',
+        'This PC has no internal disk other than the one that this system starts from.': '이 PC에는 이 시스템이 시작하는 디스크 외에 내장 디스크가 없습니다.',
+        'This PC has one more internal disk, but it is not offered: "Don\'t see your disk?" says why.': '이 PC에는 내장 디스크가 하나 더 있지만 표시되지 않습니다. 이유는 “디스크가 보이지 않나요?”에 나와 있습니다.',
+        'This PC has {0} more internal disks, but none of them is offered: "Don\'t see your disk?" says why.': '이 PC에는 내장 디스크가 {0}개 더 있지만 어느 것도 표시되지 않습니다. 이유는 “디스크가 보이지 않나요?”에 나와 있습니다.',
         'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': '이 PC는 드라이브를 알고 있습니다. Secure Boot로 시작할 때 묻지 않고 이 드라이브임을 증명합니다.',
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': '이 PC의 목록에 LibreELEC Hades 드라이브가 없습니다. 뺄 것이 없습니다.',
         'This PC starts the old way (BIOS): here Hades goes on a USB drive.': '이 PC는 예전 방식(BIOS)으로 시작합니다. 여기서는 Hades를 USB 드라이브에 설치합니다.',
@@ -18326,18 +24061,25 @@ TEXTS = {
         'Through an adapter, Hades has a test in its settings that shows whether it arrives.': '어댑터를 쓰는 경우, 신호가 도착하는지 보여 주는 테스트가 Hades의 설정에 있습니다.',
         'To continue, type {0}:': '계속하려면 {0}을(를) 입력하세요:',
         'To repair it: {0}': '복구하려면: {0}',
+        'Tools': '도구',
+        'Try again': '다시 시도',
         'Turn the TV on and look again: this is read from it. Hades also reads it by itself when it starts.': 'TV를 켜고 다시 살펴보세요. 이 정보는 TV에서 읽습니다. Hades도 시작할 때 스스로 읽습니다.',
         'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '연결된 두 드라이브가 서로의 복사본입니다: {0}, {1}. PC가 시작할 때 둘을 혼동할 수 있습니다.',
         'Unmounted {0}.': '{0}을(를) 마운트 해제했습니다.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': '드라이브를 빼고 그 드라이브로 PC를 시작하세요(PC의 부팅 메뉴: 제조사에 따라 F8, F11, F12 또는 Esc). 처음 시작하면 저장소가 드라이브 크기만큼 커집니다.',
         'Unplug the other drive before you restart.': '다시 시작하기 전에 다른 드라이브를 분리하세요.',
         'UPDATE': '업데이트',
+        'Update': '업데이트',
+        'Update Hades on a drive from an image': '이미지로 드라이브의 Hades 업데이트',
+        'Update LibreELEC Hades on this drive': '이 드라이브의 LibreELEC Hades 업데이트',
         'Updates LibreELEC Hades on a drive, keeping its settings.': '드라이브의 LibreELEC Hades를 설정을 유지한 채 업데이트합니다.',
         'Updating from Hades itself needs about {0} free; from this program, none.': 'Hades 안에서 업데이트하려면 약 {0}의 여유 공간이 필요합니다. 이 프로그램에서는 필요 없습니다.',
+        'Use this image': '이 이미지 사용',
         'Use {0}? (yes/no)': '{0}을(를) 사용할까요? (예/아니요)',
         'VERSION': '버전',
         'What else is on that disk stays as it is.': '그 디스크에 있는 다른 것은 그대로 남습니다.',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'GitHub가 준 내용은 LibreELEC Hades의 서명이 아니므로 아무것도 다운로드하지 않습니다: {0}',
+        'What is on this drive now is erased': '이 드라이브에 지금 있는 것은 지워집니다',
         'What it took out': '제거한 것',
         'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '완료될 때 이 PC의 펌웨어에 한 번 쓰는 내용: Hades의 다음 시작 때 Hades의 부팅 프로그램(shim)이 그 키를 제시하게 하는 약 1 KB의 요청과, 이 PC가 시작하는 Hades 드라이브 목록(HadesDrives)에 들어갈 이 드라이브의 항목입니다. 이 항목으로 첫 시작 때 드라이브를 알아봅니다. 그 외에는 아무것도 하지 않습니다. PC의 Secure Boot 목록(db, KEK, PK, dbx), 부팅 순서, 다른 시스템의 시작은 바꾸지 않으며, 계속 실행되는 것도 없습니다.',
         'What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.': '진단이 저장했던 내용(폴더 hades-diag)을 보존할 수 없어 사라졌습니다.',
@@ -18349,6 +24091,7 @@ TEXTS = {
         'What was read back of {0} is not what was written.': '{0}에서 다시 읽은 내용이 기록한 내용과 다릅니다.',
         'What you will have on this PC': '이 PC에서 누릴 수 있는 것',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Secure Boot로 시작하면 Hades의 부팅 프로그램(Debian 13에서 온 것)이 알려진 결함이 있는 오래된 Linux 부트 로더(2025년 2월 이전)를 차단하는 목록을 펌웨어에서 업데이트합니다. 이 PC에 그 이후 업데이트하지 않은 Secure Boot 사용 Linux가 따로 있다면 먼저 업데이트하세요. Windows는 영향을 받지 않습니다.',
+        'Where do you want it?': '어디에 설치할까요?',
         'While it checks, the drive is only read.': '확인하는 동안 드라이브는 읽기만 합니다.',
         'With --secure-boot the update needs next to it the signed manifest or list of releases that names it (hades-manifest.json or hades-releases.json, with its .sig: what "download --update-file" keeps with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs nothing else by itself. Nothing was copied.': '--secure-boot를 쓰면 업데이트 옆에 그것이 실린 서명된 매니페스트나 릴리스 목록(hades-manifest.json 또는 hades-releases.json, 그리고 그 .sig: “download --update-file”가 함께 보관하는 것)이 있어야 합니다. SHA256SUMS만으로는 안 됩니다. Secure Boot를 쓰는 LibreELEC Hades는 그것을 읽지 않으며, 그 밖의 것을 스스로 설치하지 않습니다. 아무것도 복사하지 않았습니다.',
         'With the diagnostics on, start the PC with Hades, wait five minutes, turn it off from its menu and come back here.': '진단을 켠 상태로 PC를 Hades로 시작하고 5분 기다린 다음, 메뉴에서 끄고 여기로 돌아오세요.',
@@ -18407,9 +24150,11 @@ TEXTS = {
         ('{0} start of the PC, {1}.', '{0} starts of the PC, {1}.'): ('PC 시작 {0}회, {1}.',),
         '{0} TB': '{0} TB',
         '{0} up to {1} Hz': '{0}, 최대 {1} Hz',
+        '{0}%': '{0}%',
         '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '드라이브의 업데이트 폴더인 {0}이(가) 저장소 안에 있지 않습니다. 그곳에 무언가가 마운트되어 있습니다. 먼저 마운트 해제하세요. 복사하지 않았습니다.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
+        '{0}? (yes/no)': '{0}? (예/아니요)',
     },
 }
 # ---- end of TEXTS
