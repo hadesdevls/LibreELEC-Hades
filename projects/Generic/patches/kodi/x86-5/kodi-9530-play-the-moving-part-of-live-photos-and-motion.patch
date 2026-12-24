@@ -1,0 +1,1102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris <meischris39@hotmail.com>
+Date: Sun, 1 Nov 2026 08:43:21 +0000
+Subject: [PATCH] [pictures] Play the moving part of Live Photos and Motion
+ Photos
+
+Phones save a short clip with many photos. An iPhone Live Photo is a
+picture plus a .mov of the same name, and a Google Motion Photo has the
+clip appended to the JPEG. Kodi listed the .mov as a separate item and
+ignored the embedded clip.
+
+Group a .mov with the picture of the same name when Apple's maker note
+marks that picture as a Live Photo, and when a moving photo comes up
+while browsing pictures by hand, play its clip once in place. A running
+slideshow still shows the still picture.
+
+Co-authored-by: Kel Modderman <kelvmod@gmail.com>
+(cherry picked from commit e3d15f5e6e04c1cd7f5acd7693c598c9c8285443)
+
+Hades: a photo of HDR that goes out as HDR (HdrPicture.h) is a slide of
+the video player, so its clip does not play; the video under the
+interface is that of IsGuiComposite().
+---
+ cmake/treedata/common/tests.txt        |   1 +
+ xbmc/pictures/CMakeLists.txt           |   2 +
+ xbmc/pictures/GUIWindowPictures.cpp    |   3 +
+ xbmc/pictures/GUIWindowSlideShow.cpp   | 192 +++++++++++++--
+ xbmc/pictures/GUIWindowSlideShow.h     |  25 +-
+ xbmc/pictures/MotionPhoto.cpp          | 325 +++++++++++++++++++++++++
+ xbmc/pictures/MotionPhoto.h            |  36 +++
+ xbmc/pictures/test/CMakeLists.txt      |   3 +
+ xbmc/pictures/test/TestMotionPhoto.cpp | 165 +++++++++++++
+ 9 files changed, 734 insertions(+), 18 deletions(-)
+ create mode 100644 xbmc/pictures/MotionPhoto.cpp
+ create mode 100644 xbmc/pictures/MotionPhoto.h
+ create mode 100644 xbmc/pictures/test/CMakeLists.txt
+ create mode 100644 xbmc/pictures/test/TestMotionPhoto.cpp
+
+diff --git a/cmake/treedata/common/tests.txt b/cmake/treedata/common/tests.txt
+index bbb830f5a853b544d38c0c9cbb8f67b232b55472..83247200ba78d0838b7dfdcc96c137163ea2c079 100644
+--- a/cmake/treedata/common/tests.txt
++++ b/cmake/treedata/common/tests.txt
+@@ -47,6 +47,7 @@ xbmc/music/tags/test              test/music_tags
+ xbmc/music/test                   test/music
+ xbmc/network/test                 test/network
+ xbmc/pictures/metadata/test       test/pictures/metadata
++xbmc/pictures/test                test/pictures
+ xbmc/peripherals/test             test/peripherals
+ xbmc/playlists/test               test/playlists
+ xbmc/pvr/channels/test            test/pvrchannels
+diff --git a/xbmc/pictures/CMakeLists.txt b/xbmc/pictures/CMakeLists.txt
+index d1739cc6d7ce3a30836e5fe9a0315c305feeba0f..7f3e4c9ac4357b64e5d667582fc9da346d530f74 100644
+--- a/xbmc/pictures/CMakeLists.txt
++++ b/xbmc/pictures/CMakeLists.txt
+@@ -6,6 +6,7 @@ set(SOURCES GUIDialogPictureInfo.cpp
+             HdrGainMapHeif.cpp
+             HdrPicture.cpp
+             HdrStill.cpp
++            MotionPhoto.cpp
+             Picture.cpp
+             PictureFolderImageFileLoader.cpp
+             PictureInfoLoader.cpp
+@@ -25,6 +26,7 @@ set(HEADERS interfaces/ISlideShowDelegate.h
+             HdrGainMapHeif.h
+             HdrPicture.h
+             HdrStill.h
++            MotionPhoto.h
+             Picture.h
+             PictureFolderImageFileLoader.h
+             PictureInfoLoader.h
+diff --git a/xbmc/pictures/GUIWindowPictures.cpp b/xbmc/pictures/GUIWindowPictures.cpp
+index 6dc3be4e53fdfbd06dd68dae35ffd0fdadb90e56..0b1846d21fe83db082d73912399328281fde8114 100644
+--- a/xbmc/pictures/GUIWindowPictures.cpp
++++ b/xbmc/pictures/GUIWindowPictures.cpp
+@@ -14,6 +14,7 @@
+ #include "GUIDialogPictureInfo.h"
+ #include "GUIPassword.h"
+ #include "GUIWindowSlideShow.h"
++#include "MotionPhoto.h"
+ #include "PictureInfoLoader.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+@@ -194,6 +195,8 @@ void CGUIWindowPictures::OnPrepareFileItems(CFileItemList& items)
+   erase_if(items, [](const std::shared_ptr<CFileItem>& item)
+            { return StringUtils::EqualsNoCase(item->GetLabel(), "folder.jpg"); });
+ 
++  KODI::PICTURE::GroupLivePhotos(items);
++
+   if (items.GetFolderCount() == items.Size() || !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_PICTURES_USETAGS))
+     return;
+ 
+diff --git a/xbmc/pictures/GUIWindowSlideShow.cpp b/xbmc/pictures/GUIWindowSlideShow.cpp
+index d9554948602a728ca45821c98086ff9cfcf24c74..81ddb020d9d729a6e4a66a1f8c23bf1ea0f26ed9 100644
+--- a/xbmc/pictures/GUIWindowSlideShow.cpp
++++ b/xbmc/pictures/GUIWindowSlideShow.cpp
+@@ -20,6 +20,7 @@
+ #include "application/ApplicationPlayer.h"
+ #include "application/ApplicationPowerHandling.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/File.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUILabelControl.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -31,6 +32,7 @@
+ #include "interfaces/AnnouncementManager.h"
+ #include "pictures/GUIViewStatePictures.h"
+ #include "pictures/HdrPicture.h"
++#include "pictures/MotionPhoto.h"
+ #include "pictures/PictureThumbLoader.h"
+ #include "pictures/SlideShowDelegator.h"
+ #include "playlists/PlayListTypes.h"
+@@ -51,6 +53,7 @@
+ 
+ #include <algorithm>
+ #include <memory>
++#include <mutex>
+ 
+ using namespace KODI;
+ using namespace KODI::VIDEO;
+@@ -119,6 +122,9 @@ void CBackgroundPicLoader::Process()
+         auto start = std::chrono::steady_clock::now();
+         std::unique_ptr<CTexture> texture =
+             CTexture::LoadFromFile(m_strFileName, m_maxWidth, m_maxHeight);
++        std::string motionClip;
++        if (texture && m_checkMotion)
++          motionClip = KODI::PICTURE::ExtractMotionPhotoClip(m_strFileName);
+ 
+         auto end = std::chrono::steady_clock::now();
+         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
+@@ -141,8 +147,8 @@ void CBackgroundPicLoader::Process()
+               bFullSize = true;
+           }
+         }
+-        m_pCallback->OnLoadPic(m_iPic, m_iSlideNumber, m_strFileName, std::move(texture),
+-                               bFullSize);
++        m_pCallback->OnLoadPic(m_iPic, m_iSlideNumber, m_strFileName, std::move(texture), bFullSize,
++                               motionClip);
+         m_isLoading = false;
+       }
+     }
+@@ -152,13 +158,19 @@ void CBackgroundPicLoader::Process()
+               totalTime.count(), totalTime.count() / count);
+ }
+ 
+-void CBackgroundPicLoader::LoadPic(int iPic, int iSlideNumber, const std::string &strFileName, const int maxWidth, const int maxHeight)
++void CBackgroundPicLoader::LoadPic(int iPic,
++                                   int iSlideNumber,
++                                   const std::string& strFileName,
++                                   const int maxWidth,
++                                   const int maxHeight,
++                                   bool checkMotion)
+ {
+   m_iPic = iPic;
+   m_iSlideNumber = iSlideNumber;
+   m_strFileName = strFileName;
+   m_maxWidth = maxWidth;
+   m_maxHeight = maxHeight;
++  m_checkMotion = checkMotion;
+   m_isLoading = true;
+   m_loadPic.Set();
+ }
+@@ -249,12 +261,20 @@ bool CGUIWindowSlideShow::IsPlaying() const
+ 
+ void CGUIWindowSlideShow::Reset()
+ {
++  CloseMotionClip();
+   m_bSlideShow = false;
+   m_bShuffled = false;
+   m_bPause = false;
+   m_bPlayingVideo = false;
+   m_iVideoSlide = -1;
++  m_bPlayingMotion = false;
++  m_iMotionSlide = -1;
++  m_iMotionClipsSlide = -1;
+   m_bErrorMessage = false;
++  {
++    std::unique_lock lock(m_motionClipsSection);
++    m_motionClips.clear();
++  }
+ 
+   if (m_Image[0])
+   {
+@@ -310,6 +330,13 @@ void CGUIWindowSlideShow::OnDeinitWindow(int nextWindowID)
+     //CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(CDisplaySettings::GetInstance().GetCurrentResolution(), true);
+   }
+ 
++  if (m_bPlayingMotion)
++  {
++    // The clip is part of the photo, so it ends with the slideshow
++    CloseMotionClip();
++    EndMotion();
++  }
++
+   if (nextWindowID != WINDOW_FULLSCREEN_VIDEO &&
+       nextWindowID != WINDOW_FULLSCREEN_GAME)
+   {
+@@ -328,6 +355,12 @@ void CGUIWindowSlideShow::OnDeinitWindow(int nextWindowID)
+     // and close the images.
+     m_Image[0]->Close();
+     m_Image[1]->Close();
++
++    {
++      std::unique_lock lock(m_motionClipsSection);
++      m_motionClips.clear();
++    }
++    KODI::PICTURE::ClearMotionPhotoClips();
+   }
+   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetPicturesInfoProvider().SetCurrentSlide(nullptr);
+   m_bSlideShow = false;
+@@ -586,7 +619,8 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+       GetCheckedSize((float)res.iWidth * m_fZoom,
+         (float)res.iHeight * m_fZoom,
+         maxWidth, maxHeight);
+-      m_pBackgroundLoader->LoadPic(m_iCurrentPic, m_iCurrentSlide, picturePath, maxWidth, maxHeight);
++      m_pBackgroundLoader->LoadPic(m_iCurrentPic, m_iCurrentSlide, picturePath, maxWidth, maxHeight,
++                                   !IsVideoSlide(*item));
+       m_iLastFailedNextSlide = -1;
+       m_bLoadNextPic = false;
+     }
+@@ -616,7 +650,8 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+       GetCheckedSize((float)res.iWidth * m_fZoom,
+                      (float)res.iHeight * m_fZoom,
+                      maxWidth, maxHeight);
+-      m_pBackgroundLoader->LoadPic(1 - m_iCurrentPic, m_iNextSlide, picturePath, maxWidth, maxHeight);
++      m_pBackgroundLoader->LoadPic(1 - m_iCurrentPic, m_iNextSlide, picturePath, maxWidth,
++                                   maxHeight, !IsVideoSlide(*item));
+     }
+   }
+ 
+@@ -658,6 +693,7 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+       if (appPlayer->IsPlayingVideo())
+         appPlayer->ClosePlayer();
+       m_bPlayingVideo = false;
++      m_bPlayingMotion = false;
+       m_iVideoSlide = -1;
+ 
+       // first time render the next image, make sure using current display effect.
+@@ -738,6 +774,39 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+   if (bPlayVideo && !PlayVideo())
+       return;
+ 
++  // Only the current and next pictures' clips can still play
++  if (m_iMotionClipsSlide != m_iCurrentSlide)
++  {
++    m_iMotionClipsSlide = m_iCurrentSlide;
++    const std::string& current = m_slides.at(m_iCurrentSlide)->GetDynPath();
++    const std::string& next = m_slides.at(m_iNextSlide)->GetDynPath();
++    std::unique_lock lock(m_motionClipsSection);
++    std::erase_if(m_motionClips,
++                  [&current, &next](const auto& clip)
++                  {
++                    if (clip.first == current || clip.first == next)
++                      return false;
++                    XFILE::CFile::Delete(clip.second);
++                    return true;
++                  });
++  }
++
++  // A new visit to a moving photo plays its clip again, even if a video was showing in between
++  if (m_iMotionSlide != m_iCurrentSlide)
++    m_iMotionSlide = -1;
++
++  // While browsing by hand, a moving photo plays its clip each time it comes up
++  if ((!m_bSlideShow || m_bPause) && !m_bPlayingVideo && m_iMotionSlide != m_iCurrentSlide &&
++      m_Image[m_iCurrentPic]->IsLoaded() &&
++      m_Image[m_iCurrentPic]->SlideNumber() == m_iCurrentSlide &&
++      !m_Image[m_iCurrentPic]->DrawNextImage())
++  {
++    m_iMotionSlide = m_iCurrentSlide;
++    // The clip would take the player from any music playing, and the music wouldn't come back
++    if (!appPlayer || !appPlayer->IsPlayingAudio())
++      PlayMotion();
++  }
++
+   if (m_Image[m_iCurrentPic]->IsLoaded())
+     CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetPicturesInfoProvider().SetCurrentSlide(m_slides.at(m_iCurrentSlide).get());
+ 
+@@ -746,8 +815,9 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+   // render pass): MarkDirty every frame to keep the render pass running.
+   // D2P (video has its own hardware plane): video updates independently
+   // of the render pass.
+-  if (IsVideoSlide(*m_slides.at(m_iCurrentSlide)) && appPlayer &&
+-      !appPlayer->IsRenderingVideoLayer())
++  if ((IsVideoSlide(*m_slides.at(m_iCurrentSlide)) && appPlayer &&
++       !appPlayer->IsRenderingVideoLayer()) ||
++      m_bPlayingMotion)
+   {
+     MarkDirtyRegion();
+   }
+@@ -763,19 +833,17 @@ void CGUIWindowSlideShow::Render()
+   CGraphicContext& gfxCtx = CServiceBroker::GetWinSystem()->GetGfxContext();
+   // HDR video is drawn underneath the GUI, by the window below the slideshow
+   // (Hades: and SDR video of BT.2020 sent as it is: IsGuiComposite())
+-  const bool hdrVideo = IsVideoSlide(*m_slides.at(m_iCurrentSlide)) &&
+-                        CServiceBroker::GetWinSystem()->IsGuiComposite();
++  const bool hdrVideo = IsShowingVideo() && CServiceBroker::GetWinSystem()->IsGuiComposite();
+   gfxCtx.Clear(hdrVideo ? 0 : 0xff000000);
+ 
+-  auto& components = CServiceBroker::GetAppComponents();
+-  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+-
+-  // Keep the video's thumbnail up until its first frame
+-  if (IsVideoSlide(*m_slides.at(m_iCurrentSlide)) && appPlayer->IsRenderingVideo())
++  if (IsShowingVideo())
+   {
+     gfxCtx.SetViewWindow(0, 0, m_coordsRes.iWidth, m_coordsRes.iHeight);
+     gfxCtx.SetRenderingResolution(gfxCtx.GetVideoResolution(), false);
+ 
++    auto& components = CServiceBroker::GetAppComponents();
++    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++
+     if (appPlayer->IsRenderingVideoLayer())
+     {
+       const CRect old = gfxCtx.GetScissors();
+@@ -808,7 +876,7 @@ void CGUIWindowSlideShow::Render()
+ 
+ void CGUIWindowSlideShow::RenderEx()
+ {
+-  if (IsVideoSlide(*m_slides.at(m_iCurrentSlide)))
++  if (IsShowingVideo())
+   {
+     auto& components = CServiceBroker::GetAppComponents();
+     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+@@ -983,6 +1051,12 @@ bool CGUIWindowSlideShow::OnAction(const CAction &action)
+     }
+     else if (!m_bSlideShow || m_bPause)
+     {
++      // A running slideshow shows moving photos as stills
++      if (m_bPlayingMotion)
++      {
++        CloseMotionClip();
++        EndMotion();
++      }
+       m_bSlideShow = true;
+       m_bPause = false;
+       SetDirection(1);
+@@ -1152,6 +1226,11 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+ 
+     case GUI_MSG_PLAYBACK_STOPPED:
+       {
++        if (m_bPlayingMotion)
++        {
++          EndMotion();
++          break;
++        }
+         if (m_bPlayingVideo)
+         {
+           m_bPlayingVideo = false;
+@@ -1164,6 +1243,11 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+ 
+     case GUI_MSG_PLAYBACK_ENDED:
+       {
++        if (m_bPlayingMotion)
++        {
++          EndMotion();
++          break;
++        }
+         if (m_bPlayingVideo)
+         {
+           m_bPlayingVideo = false;
+@@ -1187,6 +1271,13 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+       break;
+ 
+       case GUI_MSG_PLAYBACK_ERROR:
++        // A moving photo whose clip won't play stays in the slideshow as a photo
++        if (m_bPlayingMotion &&
++            !CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlaying())
++        {
++          EndMotion();
++          break;
++        }
+         // While a player is running, the error is a late one from a video already left behind
+         if (m_bPlayingVideo && m_iVideoSlide >= 0 &&
+             m_iVideoSlide < static_cast<int>(m_slides.size()) &&
+@@ -1317,6 +1408,66 @@ bool CGUIWindowSlideShow::PlayVideo()
+   return false;
+ }
+ 
++bool CGUIWindowSlideShow::PlayMotion()
++{
++  const std::string clip = GetMotionClip(*m_slides.at(m_iCurrentSlide));
++  if (clip.empty())
++    return false;
++
++  CLog::Log(LOGDEBUG, "Playing the clip of moving photo {}",
++            m_slides.at(m_iCurrentSlide)->GetPath());
++  m_bPlayingVideo = true;
++  m_bPlayingMotion = true;
++  m_motionClip = clip;
++  m_iVideoSlide = m_iCurrentSlide;
++  // The clip is part of the photo, so it mustn't switch the display mode like a film
++  const bool startWindowed = CMediaSettings::GetInstance().DoesMediaStartWindowed();
++  CMediaSettings::GetInstance().SetMediaStartWindowed(true);
++  const bool ret = g_application.PlayFile(CFileItem(clip, false), "");
++  CMediaSettings::GetInstance().SetMediaStartWindowed(startWindowed);
++  if (!ret)
++    EndMotion();
++  return ret;
++}
++
++void CGUIWindowSlideShow::EndMotion()
++{
++  m_bPlayingMotion = false;
++  m_motionClip.clear();
++  m_bPlayingVideo = false;
++  m_iVideoSlide = -1;
++  MarkDirtyRegion();
++}
++
++void CGUIWindowSlideShow::CloseMotionClip()
++{
++  // Another video can take over the player without the clip being stopped first
++  if (m_bPlayingMotion && g_application.CurrentFile() == m_motionClip)
++    CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->ClosePlayer();
++}
++
++bool CGUIWindowSlideShow::IsShowingVideo() const
++{
++  // A reset slideshow has no current slide
++  if (m_iCurrentSlide < 0 || m_iCurrentSlide >= static_cast<int>(m_slides.size()))
++    return false;
++  // A video's thumbnail, or a moving photo, stays on screen until the clip has a picture to show
++  if (!IsVideoSlide(*m_slides.at(m_iCurrentSlide)) && !m_bPlayingMotion)
++    return false;
++  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  return appPlayer->IsRenderingVideo();
++}
++
++std::string CGUIWindowSlideShow::GetMotionClip(const CFileItem& item) const
++{
++  if (item.HasProperty("motionclip"))
++    return item.GetProperty("motionclip").asString();
++
++  std::unique_lock lock(m_motionClipsSection);
++  const auto clip = m_motionClips.find(item.GetDynPath());
++  return clip != m_motionClips.end() ? clip->second : "";
++}
++
+ CSlideShowPic::DISPLAY_EFFECT CGUIWindowSlideShow::GetDisplayEffect(int iSlideNumber) const
+ {
+   if (m_bSlideShow && !m_bPause && !IsVideoSlide(*m_slides.at(iSlideNumber)))
+@@ -1329,7 +1480,8 @@ void CGUIWindowSlideShow::OnLoadPic(int iPic,
+                                     int iSlideNumber,
+                                     const std::string& strFileName,
+                                     std::unique_ptr<CTexture> pTexture,
+-                                    bool bFullSize)
++                                    bool bFullSize,
++                                    const std::string& motionClip)
+ {
+   if (pTexture)
+   {
+@@ -1340,6 +1492,12 @@ void CGUIWindowSlideShow::OnLoadPic(int iPic,
+     }
+     CLog::Log(LOGDEBUG, "Finished background loading slot {}, {}: {}", iPic, iSlideNumber,
+               m_slides.at(iSlideNumber)->GetPath());
++    // Process() looks for the clip as soon as the picture is loaded
++    if (!motionClip.empty())
++    {
++      std::unique_lock lock(m_motionClipsSection);
++      m_motionClips[strFileName] = motionClip;
++    }
+     m_Image[iPic]->SetOriginalSize(pTexture->GetOriginalWidth(), pTexture->GetOriginalHeight(),
+                                    bFullSize);
+     m_Image[iPic]->SetTexture(iSlideNumber, std::move(pTexture), GetDisplayEffect(iSlideNumber));
+@@ -1485,6 +1643,8 @@ void CGUIWindowSlideShow::AddItems(const std::string &strPath, path_set *recursi
+   if (!CDirectory::GetDirectory(strPath, items, viewState.GetExtensions(), DIR_FLAG_NO_FILE_DIRS))
+     return;
+ 
++  KODI::PICTURE::GroupLivePhotos(items);
++
+   items.Sort(method, order, sortAttributes);
+ 
+   // need to go into all subdirs
+diff --git a/xbmc/pictures/GUIWindowSlideShow.h b/xbmc/pictures/GUIWindowSlideShow.h
+index d2e54d3599e5758b7c640b8a8f76e9781f84e7cd..103c34d0448b87f33672d6e7f39e4e433b2a1b2a 100644
+--- a/xbmc/pictures/GUIWindowSlideShow.h
++++ b/xbmc/pictures/GUIWindowSlideShow.h
+@@ -12,11 +12,14 @@
+ #include "guilib/GUIDialog.h"
+ #include "interfaces/IAnnouncer.h"
+ #include "interfaces/ISlideShowDelegate.h"
++#include "threads/CriticalSection.h"
+ #include "threads/Event.h"
+ #include "threads/Thread.h"
+ 
++#include <map>
+ #include <memory>
+ #include <set>
++#include <string>
+ 
+ class CFileItemList;
+ class CVariant;
+@@ -30,7 +33,12 @@ public:
+   ~CBackgroundPicLoader() override;
+ 
+   void Create(CGUIWindowSlideShow *pCallback);
+-  void LoadPic(int iPic, int iSlideNumber, const std::string &strFileName, const int maxWidth, const int maxHeight);
++  void LoadPic(int iPic,
++               int iSlideNumber,
++               const std::string& strFileName,
++               const int maxWidth,
++               const int maxHeight,
++               bool checkMotion);
+   bool IsLoading() { return m_isLoading; }
+   int SlideNumber() const { return m_iSlideNumber; }
+   int Pic() const { return m_iPic; }
+@@ -42,6 +50,7 @@ private:
+   std::string m_strFileName;
+   int m_maxWidth = 0;
+   int m_maxHeight = 0;
++  bool m_checkMotion = false;
+ 
+   CEvent m_loadPic;
+   bool m_isLoading = false;
+@@ -108,7 +117,8 @@ public:
+                  int iSlideNumber,
+                  const std::string& strFileName,
+                  std::unique_ptr<CTexture> pTexture,
+-                 bool bFullSize);
++                 bool bFullSize,
++                 const std::string& motionClip);
+ 
+   static void RunSlideShow(const std::vector<std::string>& paths, int start = 0);
+ 
+@@ -124,6 +134,11 @@ private:
+                 SortOrder order = SortOrder::ASCENDING,
+                 SortAttribute sortAttributes = SortAttributeNone);
+   bool PlayVideo();
++  bool PlayMotion();
++  void EndMotion();
++  void CloseMotionClip();
++  bool IsShowingVideo() const;
++  std::string GetMotionClip(const CFileItem& item) const;
+   CSlideShowPic::DISPLAY_EFFECT GetDisplayEffect(int iSlideNumber) const;
+   void RenderPause();
+   void RenderErrorMessage();
+@@ -156,6 +171,12 @@ private:
+   bool m_bPause;
+   bool m_bPlayingVideo;
+   int m_iVideoSlide = -1;
++  bool m_bPlayingMotion = false;
++  std::string m_motionClip;
++  int m_iMotionSlide = -1;
++  int m_iMotionClipsSlide = -1;
++  mutable CCriticalSection m_motionClipsSection;
++  std::map<std::string, std::string, std::less<>> m_motionClips; // picture path -> clip path
+   bool m_bErrorMessage;
+ 
+   std::vector<CFileItemPtr> m_slides;
+diff --git a/xbmc/pictures/MotionPhoto.cpp b/xbmc/pictures/MotionPhoto.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d60e173f908b4ab43747cdc40f9d4ada971806d
+--- /dev/null
++++ b/xbmc/pictures/MotionPhoto.cpp
+@@ -0,0 +1,325 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "MotionPhoto.h"
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "ServiceBroker.h"
++#include "dialogs/GUIDialogBusy.h"
++#include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
++#include "messaging/ApplicationMessenger.h"
++#include "threads/IRunnable.h"
++#include "utils/Crc32.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <charconv>
++#include <cstdint>
++#include <map>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++using namespace XFILE;
++
++namespace
++{
++constexpr std::string_view CLIP_FOLDER = "special://temp/motionphotos/";
++
++// The XMP packet is near the start of the file, after the EXIF data
++constexpr int64_t XMP_SEARCH_SIZE = 256 * 1024;
++// Apple's maker note is in the EXIF data at the start of the file
++constexpr int64_t MAKER_NOTE_SEARCH_SIZE = 64 * 1024;
++// The maker note tag holding the ID a Live Photo's still shares with its clip
++constexpr uint16_t APPLE_CONTENT_IDENTIFIER = 0x0011;
++
++std::string_view GetXmpValue(std::string_view xmp, std::string_view name)
++{
++  const std::string attribute = std::string(name) + "=\"";
++  size_t start = xmp.find(attribute);
++  if (start != std::string_view::npos)
++  {
++    start += attribute.size();
++    const size_t end = xmp.find('"', start);
++    if (end != std::string_view::npos)
++      return xmp.substr(start, end - start);
++  }
++
++  const std::string element = "<" + std::string(name) + ">";
++  start = xmp.find(element);
++  if (start != std::string_view::npos)
++  {
++    start += element.size();
++    const size_t end = xmp.find('<', start);
++    if (end != std::string_view::npos)
++      return xmp.substr(start, end - start);
++  }
++
++  return {};
++}
++
++uint64_t ToNumber(std::string_view value)
++{
++  uint64_t number = 0;
++  std::from_chars(value.data(), value.data() + value.size(), number);
++  return number;
++}
++
++/*!
++ * \brief Size of the clip at the end of a Motion Photo, or 0 if the XMP doesn't describe one
++ */
++uint64_t GetClipSize(std::string_view xmp)
++{
++  // Motion Photo format: the clip is the last item of the container directory
++  if (GetXmpValue(xmp, "GCamera:MotionPhoto") == "1" ||
++      GetXmpValue(xmp, "Camera:MotionPhoto") == "1")
++  {
++    // The clip's item has its fields as attributes of one tag, or as child elements once an
++    // editor such as ExifTool has rewritten the XMP
++    std::string_view item;
++    if (const size_t semantic = xmp.find("Item:Semantic=\"MotionPhoto\"");
++        semantic != std::string_view::npos)
++    {
++      const size_t start = xmp.rfind('<', semantic);
++      const size_t end = xmp.find('>', semantic);
++      if (start != std::string_view::npos && end != std::string_view::npos)
++        item = xmp.substr(start, end - start);
++    }
++    else if (const size_t element = xmp.find("<Item:Semantic>MotionPhoto</Item:Semantic>");
++             element != std::string_view::npos)
++    {
++      const size_t start = xmp.rfind("<rdf:li", element);
++      const size_t end = xmp.find("</rdf:li>", element);
++      if (start != std::string_view::npos && end != std::string_view::npos)
++        item = xmp.substr(start, end - start);
++    }
++
++    return ToNumber(GetXmpValue(item, "Item:Length"));
++  }
++
++  // Older MicroVideo format
++  if (GetXmpValue(xmp, "GCamera:MicroVideo") == "1")
++    return ToNumber(GetXmpValue(xmp, "GCamera:MicroVideoOffset"));
++  if (GetXmpValue(xmp, "Camera:MicroVideo") == "1")
++    return ToNumber(GetXmpValue(xmp, "Camera:MicroVideoOffset"));
++
++  return 0;
++}
++
++/*!
++ * \brief Whether a picture is the still of an Apple Live Photo
++ */
++bool IsLivePhotoStill(const std::string& path)
++{
++  CFile file;
++  if (!file.Open(path))
++    return false;
++
++  const int64_t fileSize = file.GetLength();
++  if (fileSize < 0)
++    return false;
++  std::string head(static_cast<size_t>(std::min(fileSize, MAKER_NOTE_SEARCH_SIZE)), '\0');
++  if (head.empty() || file.Read(head.data(), head.size()) != static_cast<ssize_t>(head.size()))
++    return false;
++
++  // "Apple iOS", a version and the byte order, then the tags
++  const size_t note = head.find(std::string_view("Apple iOS\0", 10));
++  if (note == std::string::npos || note + 16 > head.size())
++    return false;
++
++  const std::string_view bytes = std::string_view(head).substr(note);
++  const bool bigEndian = bytes.substr(12, 2) == "MM";
++  const auto read16 = [bytes, bigEndian](size_t offset)
++  {
++    const auto first = static_cast<uint8_t>(bytes[offset]);
++    const auto second = static_cast<uint8_t>(bytes[offset + 1]);
++    return static_cast<uint16_t>(bigEndian ? first << 8 | second : second << 8 | first);
++  };
++
++  const size_t count = read16(14);
++  for (size_t i = 0; i < count && 16 + (i + 1) * 12 <= bytes.size(); ++i)
++  {
++    if (read16(16 + i * 12) == APPLE_CONTENT_IDENTIFIER)
++      return true;
++  }
++  return false;
++}
++
++class CLivePhotoCheck : public IRunnable
++{
++public:
++  explicit CLivePhotoCheck(std::vector<std::string> pictures)
++    : m_pictures(std::move(pictures)),
++      m_isLivePhoto(m_pictures.size(), false)
++  {
++  }
++
++  void Run() override
++  {
++    for (size_t i = 0; i < m_pictures.size() && !m_cancelled; ++i)
++      m_isLivePhoto[i] = IsLivePhotoStill(m_pictures[i]);
++  }
++
++  void Cancel() override { m_cancelled = true; }
++
++  bool IsLivePhoto(size_t i) const { return m_isLivePhoto[i]; }
++
++private:
++  const std::vector<std::string> m_pictures;
++  std::vector<bool> m_isLivePhoto;
++  std::atomic<bool> m_cancelled{false};
++};
++
++std::string GetLivePhotoKey(const std::string& path)
++{
++  std::string key = path;
++  URIUtils::RemoveExtension(key);
++  StringUtils::ToLower(key);
++  return key;
++}
++} // namespace
++
++namespace KODI::PICTURE
++{
++void GroupLivePhotos(CFileItemList& items)
++{
++  std::map<std::string, std::shared_ptr<CFileItem>, std::less<>> pictures;
++  for (const auto& item : items)
++  {
++    if (!item->IsFolder() && item->IsPicture())
++      pictures.try_emplace(GetLivePhotoKey(item->GetPath()), item);
++  }
++
++  if (pictures.empty())
++    return;
++
++  // Clips paired with a picture by name, last first so they can be removed by index
++  std::vector<std::pair<int, std::shared_ptr<CFileItem>>> clips;
++  std::vector<std::string> paths;
++  for (int i = items.Size() - 1; i >= 0; --i)
++  {
++    const std::shared_ptr<CFileItem> item = items[i];
++    if (item->IsFolder() || !URIUtils::HasExtension(item->GetPath(), ".mov"))
++      continue;
++
++    const auto picture = pictures.find(GetLivePhotoKey(item->GetPath()));
++    if (picture == pictures.end())
++      continue;
++
++    clips.emplace_back(i, picture->second);
++    paths.emplace_back(picture->second->GetPath());
++  }
++
++  if (clips.empty())
++    return;
++
++  // Reading the pictures can take a while on a network share
++  CLivePhotoCheck check(std::move(paths));
++  if (CServiceBroker::GetGUI() && CServiceBroker::GetAppMessenger()->IsProcessThread())
++    CGUIDialogBusy::Wait(&check, 100, true);
++  else
++    check.Run();
++
++  for (size_t i = 0; i < clips.size(); ++i)
++  {
++    if (!check.IsLivePhoto(i))
++      continue;
++
++    const auto& [index, picture] = clips[i];
++    picture->SetProperty("motionclip", items[index]->GetPath());
++    items.Remove(index);
++  }
++}
++
++std::string ExtractMotionPhotoClip(const std::string& path)
++{
++  if (!URIUtils::HasExtension(path, ".jpg|.jpeg"))
++    return {};
++
++  CFile file;
++  if (!file.Open(path))
++    return {};
++
++  const int64_t fileSize = file.GetLength();
++  if (fileSize < 0)
++    return {};
++  std::string head(static_cast<size_t>(std::min(fileSize, XMP_SEARCH_SIZE)), '\0');
++  if (head.empty() || file.Read(head.data(), head.size()) != static_cast<ssize_t>(head.size()))
++    return {};
++
++  const size_t xmpStart = head.find("<x:xmpmeta");
++  if (xmpStart == std::string::npos)
++    return {};
++  const size_t xmpEnd = head.find("</x:xmpmeta>", xmpStart);
++  if (xmpEnd == std::string::npos)
++    return {};
++
++  const uint64_t clipSize = GetClipSize(std::string_view(head).substr(xmpStart, xmpEnd - xmpStart));
++  if (clipSize == 0 || clipSize >= static_cast<uint64_t>(fileSize))
++    return {};
++
++  const int64_t clipStart = fileSize - static_cast<int64_t>(clipSize);
++  std::array<char, 8> boxHeader{};
++  if (file.Seek(clipStart) != clipStart ||
++      file.Read(boxHeader.data(), boxHeader.size()) != static_cast<ssize_t>(boxHeader.size()) ||
++      std::string_view(boxHeader.data() + 4, 4) != "ftyp")
++  {
++    CLog::Log(LOGDEBUG, "MotionPhoto: {} has no MP4 where its XMP says the clip is", path);
++    return {};
++  }
++
++  const std::string clipPath =
++      StringUtils::Format("{}{:08x}-{}.mp4", CLIP_FOLDER, Crc32::Compute(path), clipSize);
++  // special:// Exists() still asks the directory cache, which can outlive the folder
++  if (CFile::Exists(CSpecialProtocol::TranslatePath(clipPath), false))
++    return clipPath;
++
++  // Only a complete copy gets the clip's name, so a copy cut short is never used
++  const std::string partPath = clipPath + ".part";
++  CDirectory::Create(std::string(CLIP_FOLDER));
++  CFile clip;
++  if (file.Seek(clipStart) != clipStart || !clip.OpenForWrite(partPath, true))
++    return {};
++
++  std::array<char, 64 * 1024> buffer;
++  uint64_t remaining = clipSize;
++  while (remaining > 0)
++  {
++    const size_t chunk = static_cast<size_t>(std::min<uint64_t>(remaining, buffer.size()));
++    const ssize_t read = file.Read(buffer.data(), chunk);
++    if (read <= 0 || clip.Write(buffer.data(), static_cast<size_t>(read)) != read)
++      break;
++    remaining -= static_cast<uint64_t>(read);
++  }
++  clip.Close();
++
++  if (remaining > 0 || !CFile::Rename(partPath, clipPath))
++  {
++    CLog::Log(LOGERROR, "MotionPhoto: failed to copy the clip from {}", path);
++    CFile::Delete(partPath);
++    return {};
++  }
++
++  return clipPath;
++}
++
++void ClearMotionPhotoClips()
++{
++  // the real path for the same reason as in ExtractMotionPhotoClip()
++  const std::string folder = CSpecialProtocol::TranslatePath(std::string(CLIP_FOLDER));
++  if (CDirectory::Exists(folder, false))
++    CDirectory::RemoveRecursive(folder);
++}
++} // namespace KODI::PICTURE
+diff --git a/xbmc/pictures/MotionPhoto.h b/xbmc/pictures/MotionPhoto.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..63fc3cfec6b67fa144f39ae1d4c4ffad08562cae
+--- /dev/null
++++ b/xbmc/pictures/MotionPhoto.h
+@@ -0,0 +1,36 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string>
++
++class CFileItemList;
++
++namespace KODI::PICTURE
++{
++/*!
++ * \brief Hide the clip of each Live Photo (a .mov named like a picture next to it, which Apple's
++ * maker note marks as a Live Photo) and store its path in the picture's "motionclip" property.
++ *
++ * It reads each picture named like a .mov. Called on the GUI thread, it waits behind the busy
++ * dialog, and a pair it's cancelled before checking stays a picture and a video.
++ */
++void GroupLivePhotos(CFileItemList& items);
++
++/*!
++ * \brief Copy the clip embedded in a Motion Photo to a temporary file.
++ * \return Path of the clip, or empty if the picture has none
++ */
++std::string ExtractMotionPhotoClip(const std::string& path);
++
++/*!
++ * \brief Delete the clips copied by ExtractMotionPhotoClip().
++ */
++void ClearMotionPhotoClips();
++} // namespace KODI::PICTURE
+diff --git a/xbmc/pictures/test/CMakeLists.txt b/xbmc/pictures/test/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce67102853f058ae10e7f9dac38e15695b7965b6
+--- /dev/null
++++ b/xbmc/pictures/test/CMakeLists.txt
+@@ -0,0 +1,3 @@
++set(SOURCES TestMotionPhoto.cpp)
++
++core_add_test_library(pictures_test)
+diff --git a/xbmc/pictures/test/TestMotionPhoto.cpp b/xbmc/pictures/test/TestMotionPhoto.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f15cf350767f1aff207d62c29a07e96cfefb19c2
+--- /dev/null
++++ b/xbmc/pictures/test/TestMotionPhoto.cpp
+@@ -0,0 +1,165 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
++#include "pictures/MotionPhoto.h"
++#include "test/TestUtils.h"
++#include "utils/URIUtils.h"
++
++#include <memory>
++#include <string>
++
++#include <gtest/gtest.h>
++
++using namespace KODI;
++
++namespace
++{
++// An MP4 starts with an "ftyp" box
++const std::string CLIP = std::string(3, '\0') + "\x18" + "ftypisom" + "the clip's frames";
++
++std::string MakeJpeg(const std::string& xmp, const std::string& clip)
++{
++  return "\xFF\xD8<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">" + xmp + "</x:xmpmeta>\xFF\xD9" + clip;
++}
++
++void WriteFile(const std::string& path, const std::string& contents)
++{
++  XFILE::CFile file;
++  ASSERT_TRUE(file.OpenForWrite(path, true));
++  file.Write(contents.data(), contents.size());
++}
++
++std::string Extract(const std::string& contents)
++{
++  XFILE::CFile* file = XBMC_CREATETEMPFILE(".jpg");
++  EXPECT_NE(file, nullptr);
++  if (!file)
++    return {};
++  file->Write(contents.data(), contents.size());
++  file->Close();
++
++  const std::string clipPath = PICTURE::ExtractMotionPhotoClip(XBMC_TEMPFILEPATH(file));
++  XBMC_DELETETEMPFILE(file);
++
++  std::string clip;
++  XFILE::CFile clipFile;
++  if (!clipPath.empty() && clipFile.Open(clipPath))
++  {
++    clip.resize(static_cast<size_t>(clipFile.GetLength()));
++    clipFile.Read(clip.data(), clip.size());
++  }
++  return clip;
++}
++} // namespace
++
++TEST(TestMotionPhoto, GroupLivePhotos)
++{
++  const std::string folder = "special://temp/livephotos/";
++  ASSERT_TRUE(XFILE::CDirectory::Create(folder));
++  // Apple's maker note with a content identifier, as in a Live Photo's still
++  const std::string makerNote = std::string("Apple iOS\0\0\x01MM\0\x01", 16) +
++                                std::string("\0\x11\0\x02\0\0\0\x25\0\0\0\x20", 12);
++  WriteFile(folder + "IMG_0001.JPG", MakeJpeg(makerNote, ""));
++  WriteFile(folder + "movie.jpg", MakeJpeg("", ""));
++
++  CFileItemList items;
++  for (const char* name :
++       {"IMG_0001.JPG", "IMG_0001.MOV", "movie.jpg", "movie.mov", "IMG_0003.mov"})
++    items.Add(std::make_shared<CFileItem>(folder + name, false));
++
++  PICTURE::GroupLivePhotos(items);
++  XFILE::CDirectory::RemoveRecursive(folder);
++
++  ASSERT_EQ(items.Size(), 4);
++  EXPECT_EQ(items[0]->GetProperty("motionclip").asString(), folder + "IMG_0001.MOV");
++  EXPECT_FALSE(items[1]->HasProperty("motionclip"));
++  EXPECT_EQ(items[2]->GetPath(), folder + "movie.mov");
++  EXPECT_EQ(items[3]->GetPath(), folder + "IMG_0003.mov");
++}
++
++TEST(TestMotionPhoto, MotionPhoto)
++{
++  for (const std::string prefix : {"GCamera", "Camera"})
++  {
++    const std::string xmp = "<rdf:Description " + prefix +
++                            ":MotionPhoto=\"1\"><Container:Directory><rdf:Seq>"
++                            "<rdf:li><Container:Item Item:Semantic=\"Primary\" "
++                            "Item:Mime=\"image/jpeg\"/></rdf:li><rdf:li><Container:Item "
++                            "Item:Mime=\"video/mp4\" Item:Semantic=\"MotionPhoto\" Item:Length=\"" +
++                            std::to_string(CLIP.size()) +
++                            "\" Item:Padding=\"0\"/></rdf:li></rdf:Seq></Container:Directory>"
++                            "</rdf:Description>";
++    EXPECT_EQ(Extract(MakeJpeg(xmp, CLIP)), CLIP) << prefix;
++    PICTURE::ClearMotionPhotoClips();
++  }
++}
++
++TEST(TestMotionPhoto, MotionPhotoWithItemElements)
++{
++  // As ExifTool writes the directory back after an edit
++  const std::string xmp =
++      "<rdf:Description><GCamera:MotionPhoto>1</GCamera:MotionPhoto><Container:Directory>"
++      "<rdf:Seq><rdf:li rdf:parseType=\"Resource\"><Container:Item rdf:parseType=\"Resource\">"
++      "<Item:Length>5</Item:Length><Item:Mime>image/jpeg</Item:Mime>"
++      "<Item:Semantic>Primary</Item:Semantic></Container:Item></rdf:li>"
++      "<rdf:li rdf:parseType=\"Resource\"><Container:Item rdf:parseType=\"Resource\">"
++      "<Item:Length>" +
++      std::to_string(CLIP.size()) +
++      "</Item:Length><Item:Mime>video/mp4</Item:Mime>"
++      "<Item:Semantic>MotionPhoto</Item:Semantic></Container:Item></rdf:li></rdf:Seq>"
++      "</Container:Directory></rdf:Description>";
++  EXPECT_EQ(Extract(MakeJpeg(xmp, CLIP)), CLIP);
++  PICTURE::ClearMotionPhotoClips();
++}
++
++TEST(TestMotionPhoto, ClipIsCopiedAgainAfterClearing)
++{
++  const std::string picture = "special://temp/motionphoto-again.jpg";
++  const std::string xmp =
++      "GCamera:MicroVideo=\"1\" GCamera:MicroVideoOffset=\"" + std::to_string(CLIP.size()) + "\"";
++  WriteFile(picture, MakeJpeg(xmp, CLIP));
++  const std::string clip = PICTURE::ExtractMotionPhotoClip(picture);
++  ASSERT_FALSE(clip.empty());
++
++  // VideoPlayer lists the clip's folder when it plays the clip, and the listing is cached
++  CFileItemList items;
++  ASSERT_TRUE(
++      XFILE::CDirectory::GetDirectory(CSpecialProtocol::TranslatePath(URIUtils::GetDirectory(clip)),
++                                      items, "", XFILE::DIR_FLAG_DEFAULTS));
++  PICTURE::ClearMotionPhotoClips();
++  EXPECT_FALSE(XFILE::CFile::Exists(CSpecialProtocol::TranslatePath(clip), false));
++
++  EXPECT_EQ(PICTURE::ExtractMotionPhotoClip(picture), clip);
++  EXPECT_TRUE(XFILE::CFile::Exists(CSpecialProtocol::TranslatePath(clip), false));
++  PICTURE::ClearMotionPhotoClips();
++  XFILE::CFile::Delete(picture);
++}
++
++TEST(TestMotionPhoto, MicroVideo)
++{
++  for (const std::string prefix : {"GCamera", "Camera"})
++  {
++    const std::string xmp = prefix + ":MicroVideo=\"1\" " + prefix + ":MicroVideoOffset=\"" +
++                            std::to_string(CLIP.size()) + "\"";
++    EXPECT_EQ(Extract(MakeJpeg(xmp, CLIP)), CLIP) << prefix;
++    PICTURE::ClearMotionPhotoClips();
++  }
++}
++
++TEST(TestMotionPhoto, StillPhoto)
++{
++  EXPECT_EQ(Extract(MakeJpeg("<rdf:RDF/>", "")), "");
++  EXPECT_EQ(Extract(MakeJpeg("GCamera:MicroVideo=\"1\" GCamera:MicroVideoOffset=\"12\"",
++                             "not an mp4 box")),
++            "");
++}
