@@ -15,6 +15,34 @@ Changes to the boot menu that you ask for in the settings are made at the next s
 
 *Settings > LibreELEC > System > Seal* says whether this start is sealed, and can ask for one start without the seal, or every start without it, as in LibreELEC. While the system is sealed, firmware that a device did not get (from `/storage/.config/firmware` or a driver add-on) is named when Kodi starts, with the setting that loads it as before. The storage partition (settings, add-ons, `autostart.sh`) is not part of the seal; [Known limits](known-limits.md#the-pc) says what the seal does not cover. [How it works](how-it-works.md#the-boot-seal) has the details.
 
+*Protection of this computer*, in the same place (since 3.0), says line by line what protects this start, and what LibreELEC Hades keeps in the computer outside its own drive.
+
+## The system file
+
+Since 3.0 the system file (`SYSTEM`) is checked as it is read: each block, when something needs it, against a list that was signed when the build was made. Nothing is read in advance, so the start does not wait for it. A file that you did not touch asks for nothing, and an update brings its own list.
+
+**The computer is yours, and so is the system on it.** If you change the system file, or put a build of somebody else in its place:
+
+- **Without Secure Boot** it starts as it always did. *Protection of this computer* says that it is not checked, and nothing else happens.
+- **With Secure Boot** the start asks at the computer, before anything of it runs. The power button, or the 6 arrows that the screen shows and then OK or Enter, start it that time. A second set of 6 arrows starts it that time and every time after: that very file is signed with the key of your own computer, so it is not asked about again and is checked as it is read from then on. If it changes again, the start asks again. Without a yes within 60 seconds the start stops, and the next one asks again; nothing is lost. Where you chose *Start without the seal every time*, it starts without the question.
+- **A build of your own**, made from these sources, starts checked, with every protection and without a question. Each build makes its own key and signs its own system with it; no key of LibreELEC Hades takes part.
+
+A block that does not match what was signed is not used in a start with Secure Boot, and its program fails instead. Without Secure Boot it is read all the same, and Kodi says once that the drive may be wearing out.
+
+**Scripts of the boot partition.** LibreELEC runs `post-flash.sh`, `mount-storage.sh` and `post-sysroot.sh` as root, before everything else, where somebody put them on the partition LIBREELEC. That stays as it is. Since 3.0, with Secure Boot, the first start that finds one asks at the computer once for its content; with a yes it runs at every start from then on, and is asked about again only if it changes. One that nobody allowed does not run, the system starts without it, and *Settings > LibreELEC > System > Seal > Ask again about the scripts of the boot partition* asks again. Without Secure Boot they run as always.
+
+## What LibreELEC Hades keeps outside its drive
+
+Three things, in the memory of the firmware of the computer. It does not change the boot order, the entries of other systems, the keys that came with the computer, other partitions or anything of Windows, and it sends nothing to anyone.
+
+| What | When it is written | How to take it away |
+| --- | --- | --- |
+| Which system starts next, one time (`BootNext`) | When you restart into Windows, into another system or back into LibreELEC Hades, from the power menu or an installer | The firmware removes it as it uses it |
+| The Secure Boot key of your drive | When you accept it on the blue screen of the first start with Secure Boot (*Enroll MOK*) | *Settings > LibreELEC > System > Seal > Remove a Secure Boot key* (since 3.0), and then the blue screen of the firmware |
+| The list of the drives of LibreELEC Hades that this computer knows (`HadesDrives`): a number for each, which says nothing of you or of the drive | When an installer writes a drive on it, or a drive starts on it | The installers take a drive off it when they remove LibreELEC Hades |
+
+*Protection of this computer* shows what there is of the three on your computer. It lists every Secure Boot key of LibreELEC Hades that the computer has, also one left by a drive that you no longer use, and any of them can be removed there. A drive that was written without *Start with Secure Boot* cannot see those keys, and does not list them. While a key is being added or removed, that request is in the firmware too, until the next start.
+
 ## Your PC's disks
 
 - **Started from USB, the internal disks are hidden.** In the "Run" and "Live" entries LibreELEC Hades does not start any internal storage controller, whatever its kind, until the next start ([how](settings.md#outside-the-settings-screens)). "Run (internal disks read-only)" shows them, read-only. USB drives and SD cards are mounted as usual.

@@ -533,6 +533,12 @@ Hades is made for a PC that also holds your other disks and your Windows. The in
 
 **Where.** *Settings > LibreELEC > System > Seal* says whether this start is sealed, and can ask for one start without it, or every start without it, as in LibreELEC. What it does not cover: [Known limits](known-limits.md#the-pc).
 
+### The system file checked as it is read, and what protects this computer
+
+**What it does.** Since 3.0 each part of the system file is checked when it is read, against a list signed when the build was made; nothing is read in advance, so the start does not wait for it. You can change that file, or use a build of your own: a build of your own starts checked as well, and a changed file is asked about at the computer with Secure Boot on, where you can allow it for every start; with Secure Boot off it simply starts. *Protection of this computer* says line by line what protects the start, and what LibreELEC Hades keeps in the computer outside its drive, which you can take away.
+
+**Where.** *Settings > LibreELEC > System > Seal > Protection of this computer*. More in [Security and defaults](security-and-defaults.md#the-system-file).
+
 ### A new Secure Boot key
 
 **What it does.** On a computer whose Secure Boot key was made by a LibreELEC Hades before 2.0, it makes a new key, signs its own start with it, and has the firmware delete the old one, so that nothing signed with the old key starts on that computer any longer. It takes three starts and two blue screens of the firmware, where you choose "Enroll MOK" and then "Delete MOK" and type a code that Kodi shows. If the blue screen offers "Reset MOK", do not choose it: choose "Continue boot". Nothing forces the change, and a power cut at any moment leaves a computer that starts.
