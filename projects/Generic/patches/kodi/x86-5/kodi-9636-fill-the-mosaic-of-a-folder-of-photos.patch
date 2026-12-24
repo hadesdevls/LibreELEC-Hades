@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:35:05 +0000
+Subject: [PATCH] [Hades][Pictures] Fill the mosaic of a folder of photos
+
+The picture of a folder of photos is made of four of them, each shown
+whole in its quarter, so tall and wide photos leave black bands between
+them.
+
+Fill each place with the middle of its photo. The folders of three photos
+have a mosaic too, one tall and two small, instead of the first photo
+alone. A photo that can't be read leaves its place to the others. Photos
+that a camera has saved on their side (EXIF orientations 5 to 8) are cut
+for the place that they take once turned.
+
+The logos of a group of channels stay whole.
+---
+ xbmc/pictures/CMakeLists.txt                  |   1 +
+ xbmc/pictures/Picture.cpp                     |  73 +++++++++++
+ xbmc/pictures/Picture.h                       |   7 +
+ .../pictures/PictureFolderImageFileLoader.cpp |   2 +-
+ xbmc/pictures/PictureMosaic.h                 | 120 ++++++++++++++++++
+ xbmc/pictures/PictureThumbLoader.cpp          |   5 +-
+ 6 files changed, 205 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/pictures/PictureMosaic.h
+
+diff --git a/xbmc/pictures/CMakeLists.txt b/xbmc/pictures/CMakeLists.txt
+index 7f3e4c9ac4357b64e5d667582fc9da346d530f74..e027352f0d6796171f6b72a687bbe15cb60c0b44 100644
+--- a/xbmc/pictures/CMakeLists.txt
++++ b/xbmc/pictures/CMakeLists.txt
+@@ -31,6 +31,7 @@ set(HEADERS interfaces/ISlideShowDelegate.h
+             PictureFolderImageFileLoader.h
+             PictureInfoLoader.h
+             PictureInfoTag.h
++            PictureMosaic.h
+             PictureScalingAlgorithm.h
+             PictureThumbLoader.h
+             SlideShowDelegator.h
+diff --git a/xbmc/pictures/Picture.cpp b/xbmc/pictures/Picture.cpp
+index e63d962208dbf0f15a5a45a89b62dd7e4ded4a71..7017d6df17faff2428b8258bcb5bd26febf357c4 100644
+--- a/xbmc/pictures/Picture.cpp
++++ b/xbmc/pictures/Picture.cpp
+@@ -14,6 +14,7 @@
+ #include "filesystem/File.h"
+ #include "guilib/Texture.h"
+ #include "guilib/imagefactory.h"
++#include "pictures/PictureMosaic.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -355,6 +356,78 @@ std::unique_ptr<CTexture> CPicture::CreateTiledThumb(const std::vector<std::stri
+   return result;
+ }
+ 
++std::unique_ptr<CTexture> CPicture::CreateMosaicThumb(const std::vector<std::string>& files)
++{
++  namespace MOSAIC = KODI::PICTURES::MOSAIC;
++
++  const auto advancedSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
++  const unsigned int size = advancedSettings->m_imageRes;
++  const unsigned int gap = std::max(2u, size / 180);
++
++  std::unique_ptr<CTexture> result = CTexture::CreateTexture();
++
++  // A photo is asked for at the size that is needed, and no larger: it is decoded at a fraction of
++  // its own. One of up to twice as long as wide fills its place with this side.
++  unsigned int side = 0;
++  for (const auto& place : MOSAIC::Places(files.size(), size, gap))
++    side = std::max({side, 2 * place.width, 2 * place.height});
++
++  std::vector<std::unique_ptr<CTexture>> photos;
++  for (const auto& file : files)
++  {
++    auto photo = CTexture::LoadFromFile(file, side, side);
++    if (photo && photo->GetWidth() && photo->GetHeight())
++    {
++      // (a longer one, once more at the size that its short side needs)
++      const unsigned int shorter = std::min(photo->GetWidth(), photo->GetHeight());
++      const unsigned int longer = std::max(photo->GetWidth(), photo->GetHeight());
++      if (2 * shorter < side && photo->GetOriginalWidth() > photo->GetWidth())
++      {
++        const unsigned int needed =
++            static_cast<unsigned int>(static_cast<uint64_t>(side) * longer / (2 * shorter)) + 1;
++        auto finer = CTexture::LoadFromFile(file, needed, needed);
++        if (finer && finer->GetWidth() && finer->GetHeight())
++          photo = std::move(finer);
++      }
++      photos.emplace_back(std::move(photo));
++    }
++  }
++
++  const auto places = MOSAIC::Places(photos.size(), size, gap);
++  auto buffer = std::make_unique<uint32_t[]>(static_cast<size_t>(size) * size);
++  bool success = false;
++  for (size_t i = 0; i < photos.size(); ++i)
++  {
++    const CTexture& photo = *photos[i];
++    const int orientation = photo.GetOrientation();
++    // (the place as it is before the photo is turned)
++    unsigned int width = places[i].width;
++    unsigned int height = places[i].height;
++    if (MOSAIC::IsOnItsSide(orientation))
++      std::swap(width, height);
++
++    const auto seen = MOSAIC::Middle(photo.GetWidth(), photo.GetHeight(), width, height);
++    unsigned int stride = (width + 15) & ~0x0fu; // (as in ResizeTexture(): what swscale asks for)
++    auto pixels = std::make_unique<uint32_t[]>(static_cast<size_t>(stride) * height + 4);
++    if (!ScaleImage(photo.GetPixels() + static_cast<size_t>(seen.y) * photo.GetPitch() + seen.x * 4,
++                    seen.width, seen.height, photo.GetPitch(), AV_PIX_FMT_BGRA,
++                    reinterpret_cast<uint8_t*>(pixels.get()), width, height, stride * 4,
++                    AV_PIX_FMT_BGRA, advancedSettings->m_imageScalingAlgorithm) ||
++        (orientation && !OrientateImage(pixels, width, height, orientation, stride)))
++      continue;
++
++    success = true;
++    for (unsigned int row = 0; row < height; ++row)
++      std::copy_n(pixels.get() + static_cast<size_t>(row) * stride, width,
++                  buffer.get() + static_cast<size_t>(places[i].y + row) * size + places[i].x);
++  }
++
++  if (success)
++    result->LoadFromMemory(size, size, size * 4, XB_FMT_A8R8G8B8, true,
++                           reinterpret_cast<unsigned char*>(buffer.get()));
++  return result;
++}
++
+ void CPicture::GetScale(unsigned int width, unsigned int height, unsigned int &out_width, unsigned int &out_height)
+ {
+   float aspect = (float)width / height;
+diff --git a/xbmc/pictures/Picture.h b/xbmc/pictures/Picture.h
+index 0e3d56ae05923909450362e30aa635f1eb12f107..7a5945c50306686c54186094caa92a1f29531aa8 100644
+--- a/xbmc/pictures/Picture.h
++++ b/xbmc/pictures/Picture.h
+@@ -40,6 +40,13 @@ public:
+ 
+   static std::unique_ptr<CTexture> CreateTiledThumb(const std::vector<std::string>& files);
+ 
++  /*! \brief Hades: the picture of a folder of photos: each photo fills its place, cut around its middle
++   (PictureMosaic.h). CreateTiledThumb() shows each picture whole, as the logos of channels need it
++   \param files the photos; one that can't be read leaves its place to the others
++   \return the picture, without pixels if none of them could be read
++   */
++  static std::unique_ptr<CTexture> CreateMosaicThumb(const std::vector<std::string>& files);
++
+   static bool ResizeTexture(
+       const std::string& image,
+       CTexture* texture,
+diff --git a/xbmc/pictures/PictureFolderImageFileLoader.cpp b/xbmc/pictures/PictureFolderImageFileLoader.cpp
+index 0370bc50d01081356ea787e3f69d5308a5647508..0fdb9a76d5a3f8ef58b286d74ede410a74b69ec4 100644
+--- a/xbmc/pictures/PictureFolderImageFileLoader.cpp
++++ b/xbmc/pictures/PictureFolderImageFileLoader.cpp
+@@ -61,5 +61,5 @@ std::unique_ptr<CTexture> CPictureFolderImageFileLoader::Load(
+     imagesToTile.push_back(imagesInFolder[thumb]->GetPath());
+   }
+ 
+-  return CPicture::CreateTiledThumb(imagesToTile);
++  return CPicture::CreateMosaicThumb(imagesToTile);
+ }
+diff --git a/xbmc/pictures/PictureMosaic.h b/xbmc/pictures/PictureMosaic.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f8de10ba8a5ec10ecbf4eae32dad6a7e14cae50
+--- /dev/null
++++ b/xbmc/pictures/PictureMosaic.h
+@@ -0,0 +1,120 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++/*!
++ * \brief Where each photo goes in the picture of a folder of photos, and what is seen of it: every
++ * place is filled, and no place is left empty (CPicture::CreateMosaicThumb()).
++ */
++namespace KODI::PICTURES::MOSAIC
++{
++struct Area
++{
++  unsigned int x{0};
++  unsigned int y{0};
++  unsigned int width{0};
++  unsigned int height{0};
++
++  bool operator==(const Area&) const = default;
++};
++
++/*!
++ * \brief The places of a number of photos in a square
++ *
++ * One fills it. Two share it side by side. Of three, the first takes one half whole, and the others
++ * share the other half. From four on they go in rows, and the photos of a row share its whole width.
++ * \param count how many photos
++ * \param size the side of the square, in pixels
++ * \param gap what is left between two of them, in pixels
++ */
++inline std::vector<Area> Places(size_t count, unsigned int size, unsigned int gap)
++{
++  std::vector<Area> places;
++  if (count == 0 || size == 0)
++    return places;
++
++  // the parts of a length that are shared by some, the gaps left out: they end where it ends
++  const auto part = [gap](unsigned int length, size_t of, size_t which)
++  {
++    const unsigned int parts = static_cast<unsigned int>(of);
++    const unsigned int gaps = gap * (parts - 1);
++    const unsigned int whole = length > gaps + parts ? length - gaps : parts;
++    const unsigned int index = static_cast<unsigned int>(which);
++    const unsigned int from = whole * index / parts;
++    const unsigned int to = whole * (index + 1) / parts;
++    return std::pair{from + gap * index, to - from};
++  };
++
++  if (count == 3)
++  {
++    const auto [left, leftWidth] = part(size, 2, 0);
++    const auto [right, rightWidth] = part(size, 2, 1);
++    places.push_back({left, 0, leftWidth, size});
++    for (size_t i = 0; i < 2; ++i)
++    {
++      const auto [top, height] = part(size, 2, i);
++      places.push_back({right, top, rightWidth, height});
++    }
++    return places;
++  }
++
++  size_t across = 1;
++  while (across * across < count)
++    ++across;
++  const size_t down = (count + across - 1) / across;
++  for (size_t row = 0; row < down; ++row)
++  {
++    const auto [top, height] = part(size, down, row);
++    const size_t inRow = std::min(across, count - row * across);
++    for (size_t i = 0; i < inRow; ++i)
++    {
++      const auto [left, width] = part(size, inRow, i);
++      places.push_back({left, top, width, height});
++    }
++  }
++  return places;
++}
++
++/*! \brief The orientations that lay a photo on its side (CTexture::GetOrientation(): that of EXIF
++ * less one): its width and its height are the other way round until it is turned */
++inline bool IsOnItsSide(int orientation)
++{
++  return orientation >= 4 && orientation <= 7;
++}
++
++/*! \brief The middle of a photo, as large as it can be with the shape of a place */
++inline Area Middle(unsigned int width,
++                   unsigned int height,
++                   unsigned int toWidth,
++                   unsigned int toHeight)
++{
++  if (width == 0 || height == 0 || toWidth == 0 || toHeight == 0)
++    return {};
++
++  const auto share = [](unsigned int length, unsigned int to, unsigned int of)
++  {
++    const uint64_t rounded = (static_cast<uint64_t>(length) * to + of / 2) / of;
++    return std::max(1u, static_cast<unsigned int>(rounded));
++  };
++  Area middle{0, 0, width, height};
++  if (static_cast<uint64_t>(width) * toHeight > static_cast<uint64_t>(height) * toWidth)
++    middle.width = std::min(width, share(height, toWidth, toHeight));
++  else
++    middle.height = std::min(height, share(width, toHeight, toWidth));
++  middle.x = (width - middle.width) / 2;
++  middle.y = (height - middle.height) / 2;
++  return middle;
++}
++} // namespace KODI::PICTURES::MOSAIC
+diff --git a/xbmc/pictures/PictureThumbLoader.cpp b/xbmc/pictures/PictureThumbLoader.cpp
+index 200ebde8954aed50bdb6a4c768a7e8b2849ac4cf..49e5d4a16ea4e7d8bed1e18f4f5907cba4609875 100644
+--- a/xbmc/pictures/PictureThumbLoader.cpp
++++ b/xbmc/pictures/PictureThumbLoader.cpp
+@@ -199,8 +199,9 @@ void CPictureThumbLoader::ProcessFoldersAndArchives(CFileItem *pItem)
+       // randomize them
+       items.Randomize();
+ 
+-      if (items.Size() < 4 || pItem->IsCBR() || pItem->IsCBZ())
+-      { // less than 4 items, so just grab the first thumb
++      // (Hades: three photos fill a mosaic too, KODI::PICTURES::MOSAIC::Places())
++      if (items.Size() < 3 || pItem->IsCBR() || pItem->IsCBZ())
++      { // less than 3 items, so just grab the first thumb
+         items.Sort(SortBy::LABEL, SortOrder::ASCENDING);
+         std::string thumb = IMAGE_FILES::URLFromFile(items[0]->GetPath());
+         db.SetTextureForPath(pItem->GetPath(), "thumb", thumb);
