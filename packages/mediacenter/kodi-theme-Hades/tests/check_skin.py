@@ -159,6 +159,45 @@ def check_assets(estuary, skin, system, local):
     print(f"OK {len(names)} textures, {len(references)} shared and {len(local_refs)} local IDs")
 
 
+def check_video_navigation(skin):
+    # Kodi follows the outgoing actions of a nonfocusable control when
+    # traversing a numeric link. Do not route through an empty cast panel.
+    dialog = ET.parse(skin / "xml/DialogVideoInfo.xml")
+    cast = "Integer.IsGreater(Container(50).NumItems,0)"
+    far = "Integer.IsGreater(Container(5000).Position,4)"
+
+    def moves(control, direction):
+        nodes = dialog.findall(f".//control[@id='{control}']")
+        check(len(nodes) == 1, f"unique video control {control}")
+        return [(n.get("condition"), n.text) for n in nodes[0].findall(direction)]
+
+    check(dialog.findtext("onload") == "SetFocus(5000,0,absolute)", "video actions on entry")
+    defaults = dialog.findall("defaultcontrol")
+    check([(d.get("always"), d.text) for d in defaults] == [("true", "0")],
+          "skip stale focus on entry without activating a background control")
+    check(moves(5000, "onup") == [(None, "140")], "actions to plot")
+    check(moves(5000, "ondown") == [
+        (f"!{cast}", "140"),
+        (f"{cast} + !{far}", "SetFocus(50,$INFO[Container(5000).Position])"),
+        (f"{cast} + {far}", "SetFocus(50,4)"),
+    ], "actions to cast or plot")
+    for origin in (138, 139, 4000):
+        check(moves(origin, "onup") == [(cast, "50"), (f"!{cast}", "5000")],
+              f"cast or actions from {origin}")
+        check(moves(origin, "ondown") == [(None, "5000")], f"actions from {origin}")
+    check(moves(50, "ondown") == [(None, "140")], "cast to plot")
+    here = f"Control.HasFocus(50) + {cast} + "
+    person = " + !String.IsEqual(ListItem.DBType,set)"
+    enabled = "System.AddonIsEnabled(script.embuary.info)"
+    installed = "System.HasAddon(script.embuary.info)"
+    check([(cond, action.partition("(")[0]) for cond, action in moves(50, "onup")] == [
+        (here + enabled + person, "RunScript"),
+        (here + installed + " + !" + enabled + person, "EnableAddon"),
+        (here + "!" + installed + person, "InstallAddon"),
+        (f"!{cast}", "5000"),
+    ], "person actions require a focused, populated cast panel")
+
+
 def check_subtitle_rows(skin):
     # The two overview layouts and the audio page must describe the same
     # track, including an external subtitle without a language or codec.
@@ -349,6 +388,8 @@ def exercise(tmp, estuary, system, before):
     check_titles(home, ET.parse(skin / "xml/Font.xml"))
     check_home(home, ET.parse(skin / "xml/Includes.xml"))
     print("OK Home title layout, playback actions, contrast and missing artwork")
+    check_video_navigation(skin)
+    print("OK video actions, plot and metadata with or without a cast")
     check_failures(tmp, estuary, skin)
     check(hashes(estuary) == original, "Estuary changed")
     print("OK Estuary unchanged")
