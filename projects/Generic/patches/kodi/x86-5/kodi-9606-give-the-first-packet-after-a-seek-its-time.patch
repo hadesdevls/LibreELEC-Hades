@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:48:44 +0000
+Subject: [PATCH] [Hades][ActiveAE] Give the first packet after a seek its time
+
+A PCM stream that goes on after a seek finds the output with silence in
+it, or stopped with "Keep audio device alive" off, where one period of
+silence goes first. The player starts its clock counting on that and no
+more. When the first packet of the stream was not there yet, the sink
+wrote more silence: one period more, or, on a stopped output, as much
+as the device takes, and the sound came all of that late. A stream at a
+tempo needs a few ms for its first packet, as its filter takes some
+sound in before it gives any. On the simulated device that was 200 ms
+late after each seek at 0.8 times on a stopped output, and 50 ms late
+on one kept alive, for the seeks that ended as the sink had room.
+
+Let the packet come until half of what the output has left has played,
+as the sink does between two packets; a message still wakes it at once.
+It is only done for a stream that waited paused. On a stopped output, a
+stream that was just made finds it filled with silence while it is fed.
+---
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 26 ++++++++++++++++++-
+ .../Engines/ActiveAE/ActiveAESink.h           |  3 +++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index db11b04bdf349be83d04b9c512e9ebd239168e1f..50b02e98ffa08d2a9df879dda881c1ca6bff1ed0 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -29,6 +29,7 @@
+ #include <cstring>
+ #include <new> // for std::bad_alloc
+ #include <sstream>
++#include <utility>
+ 
+ using namespace AE;
+ using namespace ActiveAE;
+@@ -611,9 +612,18 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           const bool prime = m_extPlaceWait && m_state == S_TOP_CONFIGURED_IDLE && m_needIecPack &&
+                              m_requestedFormat.m_dataFormat == AE_FMT_RAW &&
+                              m_requestedFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
++          const bool wasPaused = m_extPaused; // (Hades)
+           SetStreaming(signal == CSinkControlProtocol::STREAMING && *reinterpret_cast<bool*>(msg->data),
+                        signal == CSinkControlProtocol::STREAMPAUSED); // (Hades)
+           SetSilenceTimer();
++          // Hades: a PCM stream that waited paused goes on, and its first packet is on its way: a few
++          // ms where it has a tempo, as its filter takes some sound in before it gives any. The
++          // player starts its clock counting on what the output has by now, so no more silence goes
++          // before that packet unless it is late: past half of what the output has left, as between
++          // two packets. A stopped output has one period to go first (CountPriming(), below).
++          const bool firstPacketDue =
++              wasPaused && m_extStreaming && m_requestedFormat.m_dataFormat != AE_FMT_RAW;
++          m_firstPacketDue = firstPacketDue && m_state == S_TOP_CONFIGURED_IDLE;
+           if (prime && m_extStreaming && !m_extSilenceTimer.IsTimePast())
+           {
+             const auto delay = OutputSamples(&m_sampleOfSilence);
+@@ -630,6 +640,14 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             }
+             return;
+           }
++          if (firstPacketDue && !m_firstPacketDue)
++          {
++            AEDelayStatus left;
++            m_sink->GetDelay(left);
++            m_state = S_TOP_CONFIGURED_PLAY;
++            m_extTimeout = std::chrono::milliseconds(static_cast<int>(left.GetDelay() * 1000 / 2));
++            return;
++          }
+           if (!m_extSilenceTimer.IsTimePast())
+           {
+             m_state = S_TOP_CONFIGURED_SILENCE;
+@@ -670,6 +688,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           CSampleBuffer *samples;
+           unsigned int delay;
+           samples = *((CSampleBuffer**)msg->data);
++          m_firstPacketDue = false; // (Hades)
+           // Hades: a PCM stream is being paused with its sound kept (HOLDPCM comes next): nothing
+           // more is written, and this goes back unwritten, in its order (PcmPause.h)
+           if (m_holdWanted && m_requestedFormat.m_dataFormat != AE_FMT_RAW)
+@@ -821,6 +840,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+     case S_TOP_CONFIGURED_SILENCE:
+       if (port == nullptr) // timeout
+       {
++        unsigned int silenceDelay;
+         switch (signal)
+         {
+         case CSinkControlProtocol::TIMEOUT:
+@@ -839,7 +859,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             m_extTimeout = *wait;
+             return;
+           }
+-          OutputSamples(&m_sampleOfSilence);
++          silenceDelay = OutputSamples(&m_sampleOfSilence);
+           if (m_extError)
+           {
+             CloseSink(false);
+@@ -848,6 +868,10 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           else
+             m_state = S_TOP_CONFIGURED_PLAY;
+           m_extTimeout = 0ms;
++          // Hades: the period of silence of a stopped output has gone, and the first packet of the
++          // stream is on its way (STREAMING)
++          if (std::exchange(m_firstPacketDue, false) && !m_extError)
++            m_extTimeout = std::chrono::milliseconds(silenceDelay / 2);
+           return;
+         default:
+           break;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index e8d2eab1ddc140563c684017696bd5cae0bb0841..3db1322a15af18d0cb742d2cd9a38a7281816570 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -298,6 +298,9 @@ protected:
+   //! Hades: a passthrough stream waits for its new place after a seek (PLACEWAIT): its silence goes
+   //! out as pause bursts, as at a pause that kept its packets, until a stream streams again
+   bool m_extPlaceWait{false};
++  //! Hades: a PCM stream that waited paused goes on, on a stopped output, and neither its first
++  //! packet nor the period of silence before it has been written yet
++  bool m_firstPacketDue{false};
+   //! Hades: the silence before the first frame packed on an output just opened goes out as pause
+   //! bursts, not zeros (audiooutput.hadeswakereceiver, off by default; SETWAKERECEIVER)
+   bool m_wakeReceiver{false};
