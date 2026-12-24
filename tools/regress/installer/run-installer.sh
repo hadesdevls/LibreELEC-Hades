@@ -8,6 +8,9 @@
 #            text of the two installers written whole in its call, the catalogs of the languages and the markers of every
 #            translation, the TEXTS of the installer for Linux; and each mutant of texts-mutants/ (a text that is not
 #            written whole, T(variable), in the file named in it) must fail it, with the number of problems written in it
+#   cards    cards_check.py: what each installer knows of the graphics cards (CARDS; Card.Of of PcLook.cs) is the same for
+#            every device number of every maker, and which of them send Dolby Vision, HDR and HDR10+ over HDMI; one number
+#            of a range changed must fail it
 #   host     its self-test (--selftest) with the Python of the host: Ed25519 (RFC 8032), the signed SHA256SUMS with the
 #            vectors of the installer for Windows, the policy of the root keys and the list of releases, the update file
 #            placed in the storage of a drive, the disks that may be written (a disk inside the PC: what this system
@@ -94,6 +97,19 @@ stage_texts() {
     v=$(rg_fails "$RG_W/logs/texts-mutant-$n.log" "$(sed -n 's/^# fails: //p' "$m" | head -n 1)" '^PROBLEM')
     rg_item "texts-mutant.$n" "$(rg_say "$v")" "$(sed -n 's/^# //p' "$m" | head -n 1): $(rg_rest "$v"); $(grep -a -m1 '^PROBLEM' "$RG_W/logs/texts-mutant-$n.log" | cut -c1-120)"
   done
+  rg_rm "$T"
+}
+
+stage_cards() {
+  local T=$RG_W/cards v
+  rg_le_tree "$T" $SCRIPT tools/hades-installer/PcLook.cs || { rg_item cards FAILED "no installers at $REGRESS_LE_REF"; return 1; }
+  rg_log "$RG_W/logs/cards.log" $RG_PY "$HERE/cards_check.py" "$T/$SCRIPT" "$T/tools/hades-installer/PcLook.cs"
+  v=$(rg_pass "$RG_W/logs/cards.log" '^ALL PASSED$' '^FAIL: ')
+  rg_item cards "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^PASS: ' "$RG_W/logs/cards.log") checks"
+  sed 's/(0x1600, 0x163F)/(0x1600, 0x162F)/' "$T/$SCRIPT" > "$T/one.py"
+  rg_log "$RG_W/logs/cards-mutant.log" $RG_PY "$HERE/cards_check.py" "$T/one.py" "$T/tools/hades-installer/PcLook.cs"
+  v=$(rg_fails "$RG_W/logs/cards-mutant.log" 1 '^FAIL: ')
+  rg_item cards-mutant.range "$(rg_say "$v")" "a range of one of them ends before: $(rg_rest "$v")"
   rg_rm "$T"
 }
 
@@ -251,4 +267,4 @@ stage_besideuml() {
   rg_rm "$T"
 }
 
-rg_main "texts host image outside same mutants raidinfo beside besideuml" "$@"
+rg_main "texts cards host image outside same mutants raidinfo beside besideuml" "$@"
