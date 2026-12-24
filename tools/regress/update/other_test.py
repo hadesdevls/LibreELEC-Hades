@@ -428,6 +428,7 @@ OLD_SYSTEM=456
 disk=LABEL=STORAGE
 StartProgress() { :; }
 StopProgress() { :; }
+hades_screen_update() { :; }
 hades_update_say() { :; }
 hades_update_fail() { echo failure; }
 hades_sb_installed() { [ "$SECURE" = yes ]; }
