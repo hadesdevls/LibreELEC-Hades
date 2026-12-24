@@ -10449,6 +10449,9 @@ MUTANTS += [
     m('cdialog-closed-keeps', COMPD, [('                            : Answer::AS_IT_WAS;', '                            : Answer::FIRST;')],
       {'compare_dialog': 1}),
     m('cdialog-late-answer', COMPD, [('  if (!COMPARE::Active())\n    return;\n', '')], {'compare_dialog': 1}),
+    # a mark on a row that is only proposed: the other profile, and the first answer to what stays
+    m('cdialog-other-marked', COMPD, [('rows, selected, a != now)', 'rows, selected, true)')], {'compare_dialog': 1}),
+    m('cdialog-answer-marked', COMPD, [('rows, 0, false)', 'rows, 0, true)')], {'compare_dialog': 1}),
     m('cdialog-takes-every-key', COMPD, [('    default:\n      return false;', '    default:\n      return true;')],
       {'compare_dialog': 1}),
     m('cdialog-over-controls', COMPD, [('OVER[] = {WINDOW_DIALOG_VIDEO_OSD, ', 'OVER[] = {')], {'compare_dialog': 1}),

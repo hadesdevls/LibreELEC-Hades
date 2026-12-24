@@ -167,11 +167,11 @@ struct CGUIDialogSelect
 {
   std::vector<std::vector<std::string>> asked;
   std::vector<std::string> headings;
-  std::vector<int> selectedFirst;
+  std::vector<int> focusedFirst, marked;
   std::vector<std::function<int(CGUIDialogSelect&)>> answers; //!< the row, or -1: closed
   std::vector<std::string> rows;
   std::string heading;
-  int selected = -1;
+  int selected = -1, focused = 0;
   bool confirmed = false, open = false;
   int closed = 0;
 
@@ -180,16 +180,20 @@ struct CGUIDialogSelect
     rows.clear();
     heading.clear();
     selected = -1;
+    focused = 0;
     confirmed = false;
   }
   void SetHeading(const CVariant& v) { heading = v.text; }
   void Add(const std::string& row) { rows.push_back(row); }
   void SetSelected(int row) { selected = row; }
+  void SetFocusedRow(int row) { focused = row; }
   void Open()
   {
     asked.push_back(rows);
     headings.push_back(heading);
-    selectedFirst.push_back(selected);
+    // (the list opens at the row that has the mark, where one does)
+    focusedFirst.push_back(selected >= 0 ? selected : focused);
+    marked.push_back(selected);
     open = true;
     if (!answers.empty())
     {
@@ -360,7 +364,8 @@ int main()
   Row(1);
   Check(D::Ask() && g_select.asked == std::vector<Rows>{{"Cinema", "Night", "None"}, {"Cinema", "Night"}},
         "the first of all, the second of the rest");
-  Check(g_select.selectedFirst == std::vector<int>{1, 1} && P::COMPARE::g_first == "none" &&
+  Check(g_select.focusedFirst == std::vector<int>{1, 1} && g_select.marked == g_select.focusedFirst &&
+            P::COMPARE::g_first == "none" &&
             P::COMPARE::g_other == "Night",
         "what the video has now is marked in both lists, and the rows are the profiles that they name");
   dialog.UpdateVisibility();
@@ -373,6 +378,8 @@ int main()
   Row(1);
   D::Ask();
   Check(g_select.asked[0] == Rows{"1. Night", "2. Night", "None"}, "two of one name are numbered, as in the video settings");
+  Check(g_select.focusedFirst == std::vector<int>{0, 0} && g_select.marked == std::vector<int>{0, -1},
+        "what the video has now is the first: no other one is marked in the second list");
   P::COMPARE::End("");
   dialog.UpdateVisibility();
 
@@ -434,7 +441,8 @@ int main()
   Row(0);
   D::OnPlayerAction(CAction(ACTION_NAV_BACK));
   dialog.UpdateVisibility();
-  Check(g_select.asked.back() == Rows{"#65934", "Keep Night", "#65936"} && g_select.selectedFirst.back() == 0,
+  Check(g_select.asked.back() == Rows{"#65934", "Keep Night", "#65936"} && g_select.focusedFirst.back() == 0 &&
+            g_select.marked.back() == -1,
         "Back asks what stays: as it was first, and no row for the one that the video had");
   Check(!P::COMPARE::g_active && P::COMPARE::g_kept == "-" && !dialog.running && g_toasts.empty(),
         "left as it was: nothing kept, nothing said");
