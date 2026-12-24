@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+"""What packages/tools/installer/scripts/hades-beside does to a disk that has another system, on disks that are files made
+here, and to the boot menu of a PC that is a folder. Every write is seen: outside the free space only the two copies of
+the partition table change, and in them only the two entries of LibreELEC Hades; the disk is then taken as a power cut
+would leave it at each write, whole, half or in pieces, and has to end well from there. No disk of this PC is opened.
+
+usage: beside_test.py <hades-beside> <LibreELEC-Hades-Installer.py> <work folder>
+"""
+import binascii
+import contextlib
+import errno
+import importlib.machinery
+import importlib.util
+import io
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import traceback
+import uuid
+
+sys.dont_write_bytecode = True
+PROGRAM, LIBRARY, WORK = (os.path.abspath(p) for p in sys.argv[1:4])
+MIB, GB = 1 << 20, 10 ** 9
+ESP, LINUX = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b', '0fc63daf-8483-4772-8e79-3d69d8477de4'
+G = '8be4df61-93ca-11d2-aa0d-00e098032b8c'
+failed = 0
+
+
+def say(ok, what):
+    global failed
+    print(('ok: ' if ok else 'FAIL: ') + what, flush=True)
+    failed += 0 if ok else 1
+
+
+def load(program):
+    """The program at that path, with the installer for Linux next to it."""
+    folder = tempfile.mkdtemp(prefix='hades-beside-')
+    shutil.copy(program, os.path.join(folder, 'hades-beside'))
+    os.symlink(LIBRARY, os.path.join(folder, 'hades-installer-linux.py'))
+    loader = importlib.machinery.SourceFileLoader('hades_beside', os.path.join(folder, 'hades-beside'))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader('hades_beside', loader))
+    loader.exec_module(m)
+    shutil.rmtree(folder)
+    return m
+
+
+# ------------------------------------------------------------------------------------------------ disks that are files
+
+def fat16(size, files):
+    """The start of a FAT16 of size bytes with those files ({'EFI/BOOT/grub.cfg': bytes})."""
+    spc = next(n for n in (8, 16, 32, 64) if size // 512 // n < 65000)
+    fat_sectors = (size // 512 // spc + 2) * 2 // 512 + 1
+    boot = bytearray(512)
+    boot[:3], boot[3:11] = b'\xeb\x3c\x90', b'mkfs.fat'
+    struct.pack_into('<HBHBHHBHHHII', boot, 11, 512, spc, 4, 2, 512, 0, 0xF8, fat_sectors, 63, 255, 0, size // 512)
+    boot[510:512] = b'\x55\xaa'
+    table, data = [0xFFF8, 0xFFFF], bytearray()
+    cluster = spc * 512
+
+    def store(b):
+        if not b:
+            return 0
+        first, n = len(table), -(-len(b) // cluster)
+        table.extend([first + i + 1 for i in range(n - 1)] + [0xFFFF])
+        data.extend(b.ljust(n * cluster, b'\0'))
+        return first
+
+    def within(tree, parent):
+        """The first cluster of a folder (it starts with itself and the one that it is in), and what goes there."""
+        first = store(bytes(64 + 64 * len(tree)))
+        dots = b''.join(name.ljust(11) + b'\x10' + bytes(14) + struct.pack('<HI', c, 0) for name, c in ((b'.', first), (b'..', parent)))
+        body = dots + folder(tree, first)
+        data[(first - 2) * cluster:(first - 2) * cluster + len(body)] = body
+        return first
+
+    def folder(tree, here=0):
+        out = b''
+        for name, what in tree.items():
+            base, _, ext = name.upper().partition('.')
+            short = ((base if len(base) < 9 else base[:6] + '~1').ljust(8) + ext.ljust(3)).encode()
+            sub = isinstance(what, dict)
+            at = within(what, here) if sub else store(what)
+            if len(base) > 8:
+                # (a long name, in one entry before it: 13 letters)
+                total = 0
+                for c in short:
+                    total = ((total & 1) << 7) + (total >> 1) + c & 0xFF
+                w = (name + '\0').ljust(13, '\uffff').encode('utf-16-le')
+                out += b'\x41' + w[:10] + b'\x0f\0' + bytes([total]) + w[10:22] + b'\0\0' + w[22:26]
+            out += short + bytes([0x10 if sub else 0x20]) + bytes(14) + \
+                struct.pack('<HI', at, 0 if sub else len(what))
+        return out
+    tree = {}
+    for path, b in files.items():
+        at = tree
+        *up, name = path.split('/')
+        for p in up:
+            at = at.setdefault(p, {})
+        at[name] = b
+    root = folder(tree).ljust(512 * 32, b'\0')
+    fat = struct.pack(f'<{len(table)}H', *table).ljust(fat_sectors * 512, b'\0')
+    return bytes(boot).ljust(4 * 512, b'\0') + fat + fat + root + bytes(data)
+
+
+class Other:
+    """A partition of another system: a kind, a place in MiB, a name, attributes, and what it holds at its start."""
+
+    def __init__(self, number, kind, first, size, name='', attributes=0, data=None, guid=None):
+        self.number, self.kind, self.first, self.size, self.name, self.attributes = number, kind, first, size, name, attributes
+        self.guid = guid or str(uuid.uuid5(uuid.UUID(int=number), name))
+        self.data = random.Random(number).randbytes(9000) if data is None else data
+
+
+def usual():
+    """Ubuntu in a disk with a hole in the numbers, a name with accents, attributes that nobody knows, and free space."""
+    return [Other(1, ESP, 1, 100, 'Sistema de arranque é', 1, fat16(100 * MIB, {'EFI/ubuntu/shimx64.efi': b'MZ' * 900, 'EFI/BOOT/BOOTX64.EFI': b'MZ'})),
+            Other(2, LINUX, 200, 700, 'raíz', 0x1004 << 48, bytes(0x438) + b'\x53\xef' + bytes(200)),
+            Other(7, LINUX, 101, 90, 'datos', 0xA5 << 48)]
+
+
+GUID = '11111111-2222-3333-4444-555555555555'
+
+
+def make(path, size, parts, sector=512, count=128, entry=128, first=None, end=None):
+    """A disk of size bytes with a GPT of those partitions. end: the bytes that the table says that the disk has."""
+    sectors = (end or size) // sector
+    entries = bytearray(count * entry)
+    for p in parts:
+        raw = uuid.UUID(p.kind).bytes_le + uuid.UUID(p.guid).bytes_le + struct.pack(
+            '<QQQ', p.first * MIB // sector, (p.first + p.size) * MIB // sector - 1, p.attributes) + p.name.encode('utf-16-le').ljust(72, b'\0')
+        entries[(p.number - 1) * entry:(p.number - 1) * entry + 128] = raw
+    blocks = -(-len(entries) // sector)
+    usable = first or 2 + blocks
+
+    def header(here, there, table):
+        # (92 bytes, and a header that is longer than they are, as some tools write it, keeps what it says there)
+        h = bytearray(struct.pack('<8sIIIIQQQQ16sQIII', b'EFI PART', 0x10000, 92, 0, 0, here, there, usable, sectors - 2 - blocks,
+                                  uuid.UUID(GUID).bytes_le, table, count, entry, binascii.crc32(entries)))
+        struct.pack_into('<I', h, 16, binascii.crc32(h))
+        return bytes(h)
+    with open(path, 'wb') as f:
+        f.truncate(size)
+        mbr = bytearray(random.Random(5).randbytes(440) + bytes(72))
+        mbr[446:462] = struct.pack('<B3sB3sII', 0, b'\0\2\0', 0xEE, b'\xff' * 3, 1, min(sectors - 1, 0xFFFFFFFF))
+        mbr[510:512] = b'\x55\xaa'
+        for at, b in ((0, bytes(mbr)), (sector, header(1, sectors - 1, 2)), (2 * sector, entries),
+                      ((sectors - 1 - blocks) * sector, entries), ((sectors - 1) * sector, header(sectors - 1, 1, sectors - 1 - blocks)),
+                      *((p.first * MIB, p.data) for p in parts)):
+            f.seek(at)
+            f.write(b)
+    return path
+
+
+def data(path):
+    """{offset: 4096 bytes} of all of a file that is not zeros."""
+    out = {}
+    with open(path, 'rb') as f:
+        size, at = os.fstat(f.fileno()).st_size, 0
+        while at < size:
+            try:
+                at = os.lseek(f.fileno(), at, os.SEEK_DATA)
+            except OSError:
+                break
+            end = os.lseek(f.fileno(), at, os.SEEK_HOLE)
+            at -= at % 4096
+            while at < end:
+                b = os.pread(f.fileno(), 4096, at)
+                if any(b):
+                    out[at] = b
+                at += 4096
+    return out
+
+
+def patch(path, at, b):
+    with open(path, 'r+b') as f:
+        f.seek(at)
+        f.write(b)
+
+
+class Pc:
+    """A disk of a file, a firmware of a folder and the notes on the medium; and every write to the disk."""
+
+    def __init__(self, m, name, size=20 * GB, parts=None, sector=512, **how):
+        self.m, self.sector, self.size = m, sector, size
+        self.folder = os.path.join(WORK, name)
+        shutil.rmtree(self.folder, ignore_errors=True)
+        os.makedirs(self.folder)
+        self.path = make(os.path.join(self.folder, 'disk'), size, usual() if parts is None else parts, sector, **how)
+        self.vars = os.path.join(self.folder, 'firmware', 'efivars')
+        os.makedirs(self.vars)
+        self.notes = m.Notes(os.path.join(self.folder, 'notes'))
+        m.FILE_SECTOR = sector
+        m.H.EFIVARS = self.vars
+        self.disk = m.H.Disk('sdz')
+        self.disk.path, self.disk.size, self.disk.model, self.disk.serial, self.disk.seq = self.path, size, 'Test disk', 'SERIAL9', '7'
+        self.writes = []
+
+    def var(self, name, b, guid=G, attributes=7):
+        with open(os.path.join(self.vars, f'{name}-{guid}'), 'wb') as f:
+            f.write(struct.pack('<I', attributes) + b)
+
+    def firmware(self):
+        """A PC with Ubuntu, a network start and a disk that is not there, in an order of its own."""
+        def option(text, nodes, extra=b''):
+            return struct.pack('<IH', 1, len(nodes)) + text.encode('utf-16-le') + b'\0\0' + nodes + extra
+        guid = usual()[0].guid
+        hd = struct.pack('<BBHIQQ', 4, 1, 42, 1, 2048, 204800) + uuid.UUID(guid).bytes_le + b'\2\2'
+        file = '\\EFI\\ubuntu\\shimx64.efi'.encode('utf-16-le') + b'\0\0'
+        self.var('Boot0000', option('ubuntu', hd + struct.pack('<BBH', 4, 4, 4 + len(file)) + file + b'\x7f\xff\4\0', b'RC'))
+        self.var('Boot0003', option('Network', b'\3\x0b\x25\0' + bytes(33) + b'\x7f\xff\4\0'))
+        self.var('Boot0001', b'\1\0\0\0\xff\xff')
+        self.var('BootOrder', struct.pack('<3H', 3, 0, 0x80))
+        self.var('BootCurrent', struct.pack('<H', 3))
+        return self
+
+    def nvram(self):
+        return {n: open(os.path.join(self.vars, n), 'rb').read() for n in sorted(os.listdir(self.vars))}
+
+    def state(self):
+        return self.m.state_of(self.disk, self.notes)
+
+    def look(self):
+        s = self.state()
+        assert s[0] == 'free', s
+        return s[1]
+
+    def begin(self, mb=12000):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.m.begin(self.disk, '7', self.m.plan_id(self.look(), mb), mb, self.notes)
+        return out.getvalue()
+
+    def pair(self):
+        with open(self.path, 'rb') as f:
+            return self.m.Table(lambda at, n: os.pread(f.fileno(), n, at), self.size, self.sector).ours()
+
+    def fill(self, key=None, menu_uuid=None, files=None):
+        """What the installer puts in the two partitions: a system partition, and a storage with its key slot."""
+        a, b = self.pair()
+        ext4 = os.path.join(self.folder, 'storage')
+        top = os.path.join(self.folder, 'tree/.hades-secureboot')
+        os.makedirs(top, exist_ok=True)
+        slot = (b'hades-secureboot-slot 1\n' + (key or b'')).ljust(4096, b'\n')
+        with open(top + '/key', 'wb') as f:
+            f.write(slot)
+        with open(top + '/drive', 'wb') as f:
+            f.write(b'HadesMap\1' + bytes(71) + b'\n' * 69552)
+        with open(ext4, 'wb') as f:
+            f.truncate(32 * MIB)
+        u = str(uuid.uuid4())
+        subprocess.run(['mke2fs', '-q', '-F', '-t', 'ext4', '-m', '0', '-U', u, '-d', self.folder + '/tree', ext4], check=True)
+        menu = f'# hades-features: storage-anywhere\nlinux /KERNEL boot=UUID=1 disk=UUID={menu_uuid or u}\n'.encode()
+        what = {'KERNEL': b'MZ kernel', 'SYSTEM': b'hsqs' * 999, 'EFI/BOOT/grub.cfg': menu, **(files or {})}
+        patch(self.path, a.first * self.sector, fat16((a.last - a.first + 1) * self.sector, what))
+        for at, piece in data(ext4).items():
+            patch(self.path, b.first * self.sector + at, piece)
+        return slot
+
+    def finish(self):
+        return self.m.finish(self.disk, '7', self.notes, 'F8')
+
+    def remove(self):
+        return self.m.remove(self.disk, '7', self.notes)
+
+    @contextlib.contextmanager
+    def seen(self):
+        """The writes of the program to the disk meanwhile: [[(offset, bytes)] of each one between two fsync], and in
+        self.then the files of the notes and of the firmware as they were at each."""
+        H, fsync, groups = self.m.H, os.fsync, [[]]
+        self.then = []
+        write, there = H._pwrite_all, os.stat(self.path)
+
+        def pwrite(fd, b, at):
+            if len(self.then) < len(groups):
+                self.then.append(self.kept())
+            groups[-1].append((at, bytes(b)))
+            write(fd, b, at)
+
+        def sync(fd):
+            if os.path.samestat(os.fstat(fd), there) and groups[-1]:
+                groups.append([])
+        H._pwrite_all, os.fsync = pwrite, sync
+        try:
+            yield groups
+        finally:
+            H._pwrite_all, os.fsync = write, fsync
+
+    def kept(self):
+        return [(d, {n: open(os.path.join(d, n), 'rb').read() for n in os.listdir(d)}) for d in (self.notes.folder, self.vars)]
+
+    def drop(self):
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+def refused(m, call, words=''):
+    try:
+        call()
+    except m.Refused as e:
+        return words in str(e)
+    return False
+
+
+def without(d, spans):
+    """data() without what is in the spans (from, to)."""
+    return {at: b for at, b in d.items() if not any(a <= at < z for a, z in spans)}
+
+
+def tables(size, sector=512):
+    return [(0, MIB), (size - MIB, size)]
+
+
+# ------------------------------------------------------------------------------------------------------- the checks
+
+class Found(Exception):
+    """A check that failed, in a mutation: the first one is enough."""
+
+
+def everything(program, quiet=False):
+    """All the checks on the program at that path: the names of those that failed."""
+    m = load(program)
+    bad = []
+
+    def ok(good, what):
+        if not good:
+            bad.append(what)
+            if quiet:
+                raise Found(what)
+        if not quiet:
+            say(good, what)
+
+    # what is on a disk, and what is said of it
+    def state(name, change=None, **how):
+        pc = Pc(m, 'state', **how)
+        if change:
+            change(pc)
+        before = data(pc.path)
+        s = pc.state()
+        same = data(pc.path) == before
+        pc.drop()
+        return s[0], s[2], same
+    def another(pc):
+        with open(pc.path, 'rb') as f:
+            h = bytearray(os.pread(f.fileno(), 512, pc.size - 512))
+        h[56:72], h[16:20] = bytes(range(16)), bytes(4)
+        struct.pack_into('<I', h, 16, binascii.crc32(h[:92]))
+        patch(pc.path, pc.size - 512, bytes(h))
+    fat = Other(1, ESP, 1, 100, 'EFI', 0, fat16(100 * MIB, {'EFI/Microsoft/BOOT/BOOTMGFW.EFI': b'MZ', 'EFI/ubuntu/GRUB.EFI': b'MZ'}))
+    hades = Other(1, ESP, 4, 1024, 'System', 4, fat16(1024 * MIB, {
+        'KERNEL': b'MZ', 'SYSTEM': b'hsqs', 'EFI/BOOT/grub.cfg': b'# hades-features: storage-anywhere\n'}))
+    root = Other(2, LINUX, 200, 700, 'root')
+    cases = (
+        ('free space beside another system', 'free', 'free space. How much', {}, None),
+        ('sectors of 4096 bytes', 'free', 'How much', {'sector': 4096}, None),
+        ('entries of 256 bytes', 'free', 'How much', {'entry': 256}, None),
+        ('a disk of the old kind (MBR)', 'no', '(MBR)', {}, lambda pc: patch(pc.path, 450, b'\x83')),
+        ('no partition table', 'no', 'no partition table', {}, lambda pc: patch(pc.path, 510, b'\0\0')),
+        ('a hybrid MBR', 'no', 'hybrid', {}, lambda pc: patch(pc.path, 466, b'\x07')),
+        ('the Windows partition that is reserved', 'no', 'Windows is on this disk',
+         {'parts': [Other(1, 'e3c9e316-0b5c-4db8-817d-f92df00215ae', 1, 16)]}, None),
+        ('the boot loader of Windows next to another one', 'no', 'Windows is on this disk', {'parts': [fat, root]}, None),
+        ('BitLocker', 'no', 'Windows is on this disk', {'parts': [Other(1, LINUX, 1, 100, 'x', 0, b'\xeb\x58\x90-FVE-FS-')]}, None),
+        ('a part of a RAID of Linux', 'no', 'part of a RAID',
+         {'parts': [Other(1, LINUX, 1, 100, 'x', 0, bytes(4096) + b'\xfc\x4e\x2b\xa9')]}, None),
+        ('a part of a RAID of the motherboard, whose table ends before the disk', 'no', 'RAID of the motherboard',
+         {'end': 20 * GB - 64 * MIB}, None),
+        ('an entry that changed in the copy at the start alone', 'damaged', 'not both whole', {}, lambda pc: patch(pc.path, 1024 + 40, b'\x55')),
+        ('an entry that changed in the copy at the end alone', 'damaged', 'not both whole', {}, lambda pc: patch(pc.path, 20 * GB - 33 * 512 + 40, b'\x55')),
+        ('no copy at the end', 'damaged', 'not both whole', {}, lambda pc: patch(pc.path, 20 * GB - 512, bytes(512))),
+        ('a copy at the end that is whole, and of another disk', 'damaged', 'not both whole', {}, another),
+        ('partitions that overlap', 'damaged', 'not both whole', {'parts': [Other(1, LINUX, 1, 100), Other(2, LINUX, 90, 100)]}, None),
+        ('a table without two numbers left', 'no', 'no room for two', {'parts': [Other(127, LINUX, 1, 100)]}, None),
+        ('no free space', 'full', 'never shrinks', {'parts': [Other(1, LINUX, 1, 15000)]}, None),
+        ('LibreELEC Hades from another installer', 'no', 'already', {'parts': [hades, Other(2, LINUX, 1028, 500)]}, None),
+        ('a disk with nothing on it', 'empty', 'nothing on this disk to go beside', {'parts': []}, None),
+    )
+    for what, want, words, how, change in cases:
+        try:
+            got, text, same = state(what, change, **how)
+        except Exception as e:  # noqa: BLE001 (a disk that the program cannot take is a failure of its own)
+            got, text, same = type(e).__name__, str(e), True
+        ok(got == want and words in text and same, f'{what}: {want}' + ('' if got == want else f', not {got} ({text[:80]})'))
+        if want in ('no', 'full', 'damaged'):
+            ok('runs from a USB drive on this PC' in text, f'{what}: it says how to have LibreELEC Hades all the same')
+    for what, change, words in (('read only', {'readonly': True}, 'only be read'), ('in use', {'mounts': [('/x', '/dev/sdz1')]}, 'in use'),
+                                ('with something built on it', {'holders': ['md0']}, 'something larger'),
+                                ('a member of a RAID', {'members': [('/dev/sdz', 'isw_raid_member')]}, 'something larger')):
+        pc = Pc(m, 'state')
+        vars(pc.disk).update(change)
+        s = pc.state()
+        ok(s[0] == 'no' and words in s[2], f'a disk that is {what} is left as it is')
+        pc.drop()
+
+    # what is offered and told
+    # which disks are shown: all but the medium and what is no disk; one that is in use, with the reason
+    def disk(name, mounts=(), system=(), size=20 * GB):
+        d = m.H.Disk(name)
+        d.size, d.mounts, d.system = size, list(mounts), list(system)
+        return d
+    there = [disk('sda', [('/flash', '/dev/sda1')], ['/flash (vfat)']), disk('sdb', [('/tmp/x', '/dev/sdb2')], ['/tmp/x (ext4)']),
+             disk('sdc', system=['swap /dev/sdc3']), disk('sdd', [('/storage', '/dev/sdd2')], ['/storage (ext4)']), disk('sde'),
+             disk('sdf', size=0), disk('mmcblk0boot0')]
+    m.H.list_disks, real = (lambda: there), m.H.list_disks
+    ok([d.name for d in m.disks()] == ['sdb', 'sdc', 'sde'], 'the medium and what is no disk are not shown, and a disk that is in use is')
+    ok(all(refused(m, lambda d=d: m.usable(m.disk_of(d)), 'is in use now') for d in ('/dev/sdb', '/dev/sdc')) and
+       refused(m, lambda: m.disk_of('/dev/sda'), 'this installer runs from'), 'and it says that it is in use')
+    m.H.list_disks = real
+
+    def busy(path, flags, *more):
+        raise OSError(errno.EBUSY, os.strerror(errno.EBUSY), path)
+    m.os.open, real = busy, os.open
+    try:
+        with m.opened('/dev/sdb', '7', True):
+            said = 'opened'
+    except (m.Refused, OSError) as e:
+        said = str(e)
+    m.os.open = real
+    ok(said == m.IN_USE, f'a disk that the kernel says is busy: the same words ({said})')
+    ok([(mb, first) for mb, _, first in m.sizes(180 * GB)] == [(16000, False), (32000, True), (64000, False), (128000, False), (180000, False)] and
+       [(mb, first) for mb, _, first in m.sizes(20 * GB)] == [(16000, False), (20000, True)], '32 GB is offered first where it fits, else all of it')
+    pc = Pc(m, 'texts').firmware()
+    text = m.confirm_text(pc.look(), 12000)
+    ok('Test disk, 20 GB, serial SERIAL9' in text and 'Stays as it is: ubuntu (3 partitions). It keeps starting by default.' in text and
+       'Added: 2 partitions for LibreELEC Hades, 12 GB, in free space' in text, 'before writing it says the disk, what stays and what is added')
+    ok(all(len(line) <= 69 for t in (text, m.MAKE_ROOM.format(need='9.7 GB'), m.DONE.format(key='x ' * 90), m.DAMAGED, m.REMOVE)
+           for line in m.paragraphs(t).split('\n')), 'the texts fit the window of the installer')
+    pc.drop()
+    deck = Pc(m, 'texts', parts=[Other(i + 1, LINUX, 1 + 100 * i, 100, n) for i, n in enumerate(('efi-A', 'rootfs-A', 'var-A', 'home'))])
+    ok('SteamOS (4 partitions)' in m.confirm_text(deck.look(), 12000) and 'USB drive' in m.confirm_text(deck.look(), 12000),
+       'on a disk of SteamOS it says that a USB drive is the better way')
+    deck.drop()
+
+    # the whole way there and back, with the writes of each step
+    for what, how in (('512', {}), ('4096', {'sector': 4096}), ('entries of 256 bytes', {'entry': 256, 'count': 140})):
+        pc = Pc(m, 'way', **how).firmware()
+        first, nvram = data(pc.path), pc.nvram()
+        gap = pc.look().table.gap()
+        room = (gap[0] * pc.sector, (gap[0] + gap[1]) * pc.sector)
+        with open(pc.path, 'rb') as f:
+            head = f.read(2 * pc.sector)
+        out = pc.begin()
+        a, b = pc.pair()
+        ok([a.number, b.number] == [8, 9] and a.first * pc.sector % MIB == 0 and room[0] <= a.first * pc.sector and
+           (b.last + 1) * pc.sector <= room[1] and (a.last - a.first + 1) * pc.sector == 1024 * MIB, f'{what}: the two partitions are in the '
+           'free space, on whole MiB, with numbers after the highest')
+        ok('SYSTEM=' + pc.path in out and f'SYSTEM_AT={a.first * pc.sector // 512} {2048 * 1024}\n' in out, f'{what}: it says which they are')
+        s = pc.state()
+        ok(s[0] == 'unfinished' and [(e.number, e.raw) for e in s[1].others] ==
+           [(e.number, e.raw) for e in s[1].table.parts if e.number < 8] and len(s[1].others) == 3, f'{what}: it is known as not finished')
+        ok(without(data(pc.path), [room] + tables(pc.size)) == without(first, [room] + tables(pc.size)) and open(pc.path, 'rb').read(pc.sector)
+           == head[:pc.sector], f'{what}: nothing of the other system changed, nor the first sector')
+        ok(refused(m, pc.finish, 'does not read back') and pc.state()[0] == 'unfinished', f'{what}: without its content it does not get its names')
+        pc.fill(menu_uuid=str(uuid.uuid4()))
+        ok(refused(m, pc.finish, 'does not read back'), f'{what}: nor with the menu of another drive')
+        pc.fill()
+        text = pc.finish()
+        now = pc.nvram()
+        order = struct.unpack('<4H', now[f'BootOrder-{G}'][4:])
+        entry = m.H.boot_entry(2, now.get(f'Boot0002-{G}', bytes(4))[4:])
+        ok('Done. To start LibreELEC Hades' in text and 'key F8' in text and pc.state()[0] == 'installed', f'{what}: it is installed')
+        ok(order == (3, 0, 0x80, 2) and entry and entry.active and entry.description == 'LibreELEC Hades' and
+           entry.partitions == [(8, a.guid)] and entry.file == '\\EFI\\BOOT\\BOOTX64.EFI', f'{what}: its entry is the last of the boot order')
+        ok({k: v for k, v in now.items() if not k.startswith(('BootOrder', 'Boot0002'))} ==
+           {k: v for k, v in nvram.items() if not k.startswith('BootOrder')}, f'{what}: the other entries are as they were')
+        ok(m.has_entry(pc.state()[1]) and 'Done.' in m.entry(pc.disk, '7') and pc.nvram() == now, f'{what}: an entry that is there is not made again')
+        ok(refused(m, lambda: m.begin(pc.disk, '7', 'x', 12000, pc.notes)), f'{what}: it is not put there twice')
+        ok(not pc.remove() and pc.nvram() == nvram, f'{what}: removed, the boot menu of the PC is as it was')
+        ok(without(data(pc.path), [room]) == without(first, [room]) and pc.state()[0] == 'free', f'{what}: and so is the disk, with its partition table')
+        pc.drop()
+
+    # the disk that was confirmed
+    pc = Pc(m, 'confirmed')
+    plan = m.plan_id(pc.look(), 12000)
+    ok(refused(m, lambda: m.begin(pc.disk, '7', plan, 13000, pc.notes), 'not as they were'), 'another size than the one confirmed is refused')
+    make(pc.path, pc.size, usual()[:2])
+    before = data(pc.path)
+    ok(refused(m, lambda: m.begin(pc.disk, '7', plan, 12000, pc.notes), 'not as they were') and data(pc.path) == before,
+       'a disk whose partitions changed after the confirmation is refused, and not written')
+    pc.drop()
+
+    # the medium cannot keep the notes
+    pc = Pc(m, 'full')
+    before = data(pc.path)
+    with open(pc.notes.folder, 'w'):
+        pass
+    with pc.seen() as groups:
+        ok(refused(m, pc.begin, 'could not be saved') and groups == [[]] and data(pc.path) == before,
+           'where the table cannot be saved on the medium, nothing is written to the disk')
+    pc.drop()
+
+    # the firmware does not take it
+    for what, name, how in (('no room for the entry', 'Boot0002', 'full'), ('no room for the order', 'BootOrder', 'full'),
+                            ('the order is not kept', 'BootOrder', 'other'), ('the entry is not kept', 'Boot0002', 'other')):
+        pc = Pc(m, 'nvram').firmware()
+        nvram = pc.nvram()
+        pc.begin()
+        pc.fill()
+        Vars, writes = m.H.EfiVars, []
+
+        class Bad(Vars):
+            def set(self, n, guid, attributes, b):
+                if n == name and not writes:
+                    writes.append(n)
+                    if how == 'full':
+                        raise OSError(28, 'No space left on device')
+                    b = b[:2]
+                super().set(n, guid, attributes, b)
+        m.H.EfiVars = Bad
+        text = pc.finish()
+        m.H.EfiVars = Vars
+        ok(writes and 'did not take an entry' in text and 'Many PCs show the disk' in text and pc.nvram() == nvram and pc.state()[0] == 'installed',
+           f'{what}: the boot menu is as it was, LibreELEC Hades stays and it is said')
+        ok('Done.' in m.entry(pc.disk, '7') and len(pc.nvram()) == len(nvram) + 1, f'{what}: the entry can be made later')
+        pc.drop()
+    pc = Pc(m, 'nvram')
+    pc.begin()
+    pc.fill()
+    ok('no boot order' in pc.finish() and pc.nvram() == {}, 'a PC without a boot order does not get one with LibreELEC Hades first')
+    ok(pc.remove() == '' and pc.state()[0] == 'free', 'and it is removed there too')
+    pc.drop()
+
+    # with Secure Boot: the key of this PC, its secret, and what goes when it is removed
+    key = m.H.SbKey.from_pem(subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048'],
+                                            capture_output=True, check=True).stdout.decode())
+    cert = m.H.sb_cert_make(key, m.time.gmtime(1790000000))
+    pc = Pc(m, 'secure').firmware()
+    pc.begin()
+    slot = pc.fill(key.pem().encode(), files={'HADES-SB.CER': cert})
+    H = m.H
+    other = H.drives_with(b'', 0, 'aaaaaaaa-0000-4000-8000-000000000001', bytes(32), 64)[1]
+    pc.var(H.DRIVES_NAME, other, H.HADES_GUID)
+    pc.finish()
+    listed = pc.nvram()[f'{H.DRIVES_NAME}-{H.HADES_GUID}'][4:]
+    b = pc.pair()[1]
+    ok(H.drives_count(listed) == 2 and H.drives_find(listed, 2, b.guid) == 1, 'with Secure Boot, the PC lists the storage as one that it starts')
+    flash = os.path.join(pc.folder, 'flash')
+    os.makedirs(flash + '/EFI/BOOT')
+    u = re.search(rb'disk=UUID=(\S+)', data_of(pc, 0))[1].decode()
+    open(flash + '/EFI/BOOT/grub.cfg', 'w').write(f'linux /KERNEL disk=UUID={u}\n')
+    open(flash + '/HADES-SB.CER', 'wb').write(cert)
+    storage = os.path.join(pc.folder, 'storage')
+    m.neighbours = lambda flash: ['/dev/null', storage]
+    dest = os.path.join(pc.folder, 'key')
+    m.secure(flash, dest)
+    ok(open(dest, 'rb').read() == slot and os.stat(dest).st_mode & 0o777 == 0o600, 'the key of this PC goes from the medium to the new storage, for root only')
+    open(flash + '/HADES-SB.CER', 'wb').write(H.sb_cert_make(H.SbKey.from_pem(subprocess.run(
+        ['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048'], capture_output=True).stdout.decode()), m.time.gmtime(1790000000)))
+    ok(refused(m, lambda: m.secure(flash), 'nothing was written'), 'a medium whose key is not the one of its certificate installs nothing')
+    open(flash + '/HADES-SB.CER', 'wb').write(cert)
+    open(flash + '/EFI/BOOT/grub.cfg', 'w').write(f'linux /KERNEL disk=UUID={uuid.uuid4()}\n')
+    ok(refused(m, lambda: m.secure(flash)), 'nor one whose storage is not the one that its menu names')
+    pc.remove()
+    ok(pc.nvram()[f'{H.DRIVES_NAME}-{H.HADES_GUID}'][4:] == other, 'removed, the PC lists the other drives alone')
+    ok(not any(b'PRIVATE KEY' in piece or key.pem().encode()[100:160] in piece for piece in data(pc.path).values()), 'and the key is not on the disk any more')
+    pc.drop()
+
+    # what is not surely LibreELEC Hades is not removed
+    pc = Pc(m, 'remove').firmware()
+    pc.begin()
+    pc.fill()
+    pc.finish()
+    a, b = pc.pair()
+    for what, at, piece in (('the system partition was formatted', a.first * 512, bytes(512)),
+                            ('the storage was formatted', b.first * 512 + 1024 + 0x68, uuid.uuid4().bytes)):
+        with open(pc.path, 'rb') as f:
+            f.seek(at)
+            old = f.read(len(piece))
+        patch(pc.path, at, piece)
+        before, nvram = data(pc.path), pc.nvram()
+        ok(refused(m, pc.remove, 'not surely') and data(pc.path) == before and pc.nvram() == nvram and pc.state()[0] == 'no',
+           f'{what}: nothing is removed')
+        patch(pc.path, at, old)
+    ok(pc.state()[0] == 'installed', 'as it was, it is known again')
+    pc.drop()
+    stranger = [Other(1, ESP, 1, 1024, 'LibreELEC Hades'), Other(2, LINUX, 1025, 5000, 'LibreELEC Hades storage')]
+    pc = Pc(m, 'remove', parts=stranger)
+    ok(pc.state()[0] == 'free' and pc.pair() is None and refused(m, pc.remove), 'partitions that only have the names are of somebody else')
+    pc.drop()
+
+    # a power cut at each write, of each step
+    pc = Pc(m, 'cut', size=12 * GB, parts=[Other(p.number, p.kind, p.first, p.size, p.name, p.attributes, p.data) for p in usual()]).firmware()
+    origin, nvram = data(pc.path), pc.nvram()
+    gap = pc.look().table.gap()
+    room = (gap[0] * 512, (gap[0] + gap[1]) * 512)
+    others = [(e.number, e.raw) for e in pc.look().others]
+    count, wrong = 0, []
+
+    def cuts(step):
+        """The disk at each cut of a step, given to end(): each write done, none of it, or some of its sectors."""
+        nonlocal count
+        start = data(pc.path)
+        with pc.seen() as groups:
+            step()
+        places = [at for group in groups for at, _ in group if at < MIB or at > pc.size - MIB]
+        if places[:3] != [pc.size - 33 * 512, pc.size - 512, 512]:
+            wrong.append(f'the copy at the end of the disk is not written before the one at the start ({places[:3]})')
+        after, last, done = data(pc.path), pc.kept(), []
+
+        def put_back(folders):
+            for d, files in folders:
+                for n in os.listdir(d):
+                    os.remove(os.path.join(d, n))
+                for n, b in files.items():
+                    with open(os.path.join(d, n), 'wb') as f:
+                        f.write(b)
+        for group, then in zip(groups, pc.then):
+            sectors = [(at + i, b[i:i + 512]) for at, b in group for i in range(0, len(b), 512)]
+            if len(sectors) > 4000:     # (a stretch of zeros in the free space)
+                sectors = sectors[:3] + sectors[-3:]
+            some = [[], sectors[:len(sectors) // 2], sectors[len(sectors) // 2:], sectors[::2], sectors[1:], sectors[:1]]
+            for kept in some if sectors else []:
+                restore(pc.path, start)
+                for at, b in done + kept:
+                    patch(pc.path, at, b)
+                put_back(then)
+                count += 1
+                why = end()
+                if why:
+                    wrong.append(why)
+            done += group
+        restore(pc.path, after)
+        put_back(last)
+
+    def whole(at_end):
+        """Whether one copy of the table is whole and has the partitions of the other system."""
+        with open(pc.path, 'rb') as f:
+            t = m.Table.__new__(m.Table)
+            t.size, t.sector = pc.size, 512
+
+            def read(at, n):
+                return os.pread(f.fileno(), n, at)
+            h = t._header(read, pc.size // 512 - 1 if at_end else 1)
+            if not h:
+                return False
+            t.count, t.entry = struct.unpack_from('<II', h, 80)
+            b = read(struct.unpack_from('<Q', h, 72)[0] * 512, t.count * t.entry)
+            return binascii.crc32(b) == struct.unpack_from('<I', h, 88)[0] and [(e.number, e.raw) for e in t._parts(b)][:3] == \
+                sorted(others)
+
+    def end():
+        """What is wrong with the disk of a cut: it has a whole table, and ends as it was before LibreELEC Hades."""
+        if not whole(False) and not whole(True):
+            return 'no whole table'
+        state = pc.state()[0]
+        if state == 'cut':
+            m.repair(pc.disk, '7', pc.notes)
+            state = pc.state()[0]
+        if state in ('unfinished', 'installed'):
+            pc.remove()
+            state = pc.state()[0]
+        if state != 'free':
+            return f'it ends as {state}'
+        if without(data(pc.path), [room]) != without(origin, [room]):
+            return 'the disk is not as it was'
+        if pc.nvram() != nvram:
+            return 'the boot menu of the PC is not as it was'
+        return None
+    cuts(pc.begin)
+    pc.fill()
+    cuts(pc.finish)
+    cuts(pc.remove)
+    ok(count > 60 and not wrong, f'the power goes at each write, {count} ways: a table is always whole, and the disk ends as it was' +
+       (f' ({len(wrong)}: {wrong[0]})' if wrong else ''))
+    pc.drop()
+
+    # the copy
+    folder = os.path.join(WORK, 'copy')
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder + '/to/EFI/BOOT')
+    body = random.Random(1).randbytes(9 * MIB)
+    for n in ('KERNEL', 'SYSTEM'):
+        open(f'{folder}/{n}', 'wb').write(body)
+    open(folder + '/SYSTEM.md5', 'w').write(m.hashlib.md5(body).hexdigest() + '  target/SYSTEM\n')
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        for n in ('KERNEL', 'SYSTEM'):
+            m.copy(f'{folder}/{n}', f'{folder}/to/{n}', folder + '/sums')
+    open(folder + '/to/EFI/BOOT/grub.cfg', 'w').write('x')
+    m.add_sums(folder + '/to', folder + '/sums')
+    ok(out.getvalue().split()[-1] == '100' and not refused(m, lambda: m.verify(folder + '/to', folder + '/sums')), 'what is copied reads back')
+    for what, change, back in (
+            ('a byte that changed', lambda: patch(folder + '/to/SYSTEM', 5 * MIB, b'\0\0\0'), lambda: patch(folder + '/to/SYSTEM', 5 * MIB, body[5 * MIB:5 * MIB + 3])),
+            ('a file that is missing', lambda: os.rename(folder + '/to/EFI/BOOT/grub.cfg', folder + '/g'), lambda: os.rename(folder + '/g', folder + '/to/EFI/BOOT/grub.cfg')),
+            ('a file that nobody wrote', lambda: open(folder + '/to/more', 'w').close(), lambda: os.remove(folder + '/to/more'))):
+        change()
+        ok(refused(m, lambda: m.verify(folder + '/to', folder + '/sums')), f'{what} is seen')
+        back()
+    patch(folder + '/SYSTEM', 77, b'\0\0\0\0')
+    with contextlib.redirect_stdout(io.StringIO()):
+        ok(refused(m, lambda: m.copy(folder + '/SYSTEM', folder + '/to/SYSTEM2', folder + '/sums'), 'damaged'), 'a medium with a damaged system is said')
+    shutil.rmtree(folder)
+    return bad
+
+
+def data_of(pc, i):
+    """The first MiB of a partition of LibreELEC Hades."""
+    with open(pc.path, 'rb') as f:
+        f.seek(pc.pair()[i].first * pc.sector)
+        return f.read(MIB)
+
+
+def restore(path, content):
+    size = os.path.getsize(path)
+    with open(path, 'r+b') as f:
+        f.truncate(0)
+        f.truncate(size)
+        for at, b in content.items():
+            f.seek(at)
+            f.write(b)
+
+
+MUTATIONS = (
+    ('the copy at the start of the disk is written first', 'for i, h in ((1, self.tail), (0, self.head)):\n            h = bytearray(h)',
+     'for i, h in ((0, self.head), (1, self.tail)):\n            h = bytearray(h)'),
+    ('the two copies are written at once', "        H._pwrite_all(fd, b, at)\n        os.fsync(fd)\n    flush(fd)", '        H._pwrite_all(fd, b, at)\n    os.fsync(fd)\n    flush(fd)'),
+    ('a gap in the numbers is filled', "    top = max(e.number for e in t.parts)\n    first = str", "    top = min(e.number for e in t.parts) + 1\n    first = str"),
+    ('the table of a RAID of the motherboard is taken', 'if self.alternate != size // sector - 1:', 'if False:'),
+    ('the copies are not compared', 'if any(self.head[a:b] != self.tail[a:b] for', 'if False and any(self.head[a:b] != self.tail[a:b] for'),
+    ('Windows is not looked for', "or 'microsoft' in folders", ''),
+    ('the entry is put first', "want = order + struct.pack('<H', number)", "want = struct.pack('<H', number) + order"),
+    ('an entry that was not kept is left', "                if not mine:\n                    with contextlib.suppress(OSError):\n                        efi.delete(name", "                if False:\n                    with contextlib.suppress(OSError):\n                        efi.delete(name"),
+    ('what was confirmed is not looked at again', 'or plan_id(look, mb) != wanted', ''),
+    ('the notes are not kept', '    notes.keep(table, what, table.regions(), new)\n', ''),
+    ('any partition with the names is removed', 'and b.guid == second_guid(a.guid)', ''),
+    ('what the partitions hold is not looked at', "if not pair or pair[0].name != UNFINISHED and not holds_hades(read, pair, sector):", 'if not pair:'),
+    ('the key of the PC is left on the disk', '        forget_key(fd, read, pair[1], sector)\n', ''),
+    ('the drive stays in the list of the PC', '        if i >= 0:\n            rest', '        if False:\n            rest'),
+    ('a disk that is in use is not shown', 'if d.size and not any(', 'if d.size and not d.system and not any('),
+    ('what was written is not compared', '        if sha256(os.path.join(folder, n)) != s:', '        if False:'),
+)
+
+
+def main():
+    os.makedirs(WORK, exist_ok=True)
+    everything(PROGRAM)
+    source = open(PROGRAM, encoding='utf-8').read()
+    jobs = []
+    for i, (what, a, b) in enumerate(MUTATIONS, 1):
+        if source.count(a) != 1:
+            say(False, f'mutation B{i} does not apply ({source.count(a)} times): {what}')
+            continue
+        p = os.path.join(WORK, f'mutation-B{i}')
+        open(p, 'w', encoding='utf-8').write(source.replace(a, b))
+        jobs.append((i, what, subprocess.Popen([sys.executable, '-IB', os.path.abspath(__file__), p, LIBRARY, p + '.work', 'mutant'],
+                                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
+        if len(jobs) >= int(os.environ.get('REGRESS_JOBS', '5')):
+            caught(*jobs.pop(0))
+    for j in jobs:
+        caught(*j)
+    shutil.rmtree(WORK, ignore_errors=True)
+    print('ALL PASSED' if not failed else f'{failed} FAILED')
+    sys.exit(1 if failed else 0)
+
+
+def caught(i, what, job):
+    out = job.communicate()[0].strip().split('\n')
+    bad = out[-1].startswith('BAD ')
+    say(bad, f'mutation B{i} ' + (f'caught: {what} -> {out[-1][4:100]}' if bad else f'NOT CAUGHT: {what} ({out[-1][:80]})'))
+
+
+if __name__ == '__main__':
+    if sys.argv[4:] == ['mutant']:
+        os.makedirs(WORK, exist_ok=True)
+        try:
+            wrong_ones = everything(PROGRAM, quiet=True)
+        except Found as e:
+            wrong_ones = [str(e)]
+        except Exception as e:  # noqa: BLE001
+            # a program that stops where it should not is caught too; a fault of this test is not
+            if not any(f.filename.endswith('/hades-beside') for f in traceback.extract_tb(e.__traceback__)):
+                raise
+            wrong_ones = [f'{type(e).__name__}: {e}']
+        shutil.rmtree(WORK, ignore_errors=True)
+        print('BAD ' + wrong_ones[0].replace('\n', ' ') if wrong_ones else 'GOOD')
+        sys.exit(0)
+    main()

@@ -38,6 +38,17 @@
 #            disks that are files (raid_info_test.py): it opens them to read only and reads the two areas that it says; the
 #            marks and numbers of a description come out, and no name, serial number or text of the disks; each of its 7
 #            mutations must fail
+#   beside   packages/tools/installer/scripts/hades-beside, which puts LibreELEC Hades in the free space of a disk that has
+#            another system and takes it away again, on disks that are files and a firmware that is a folder
+#            (beside_test.py): what is refused (Windows, RAID, a table that is not whole twice...), that nothing of the
+#            other system changes, its entry the last of the boot order, the power cut at each write of each step, a medium
+#            or a firmware that is full, Secure Boot; and that the disk and the firmware are as they were once it is removed;
+#            each of its 16 mutations must fail
+#   besideuml the installer of the image whole (its windows answered by a list) doing the same in User-Mode Linux, with the
+#            programs of the system tree of REGRESS_LE_BUILD (beside_uml_test.py): installed and removed, the power cut
+#            while it is copied and then finished, a damaged medium, a medium that starts with Secure Boot; each of its 6
+#            mutations must fail. NOT-RUN without REGRESS_LE_BUILD, or without REGRESS_UML: the folder with the kernel
+#            (linux-a: User-Mode Linux with HOSTFS, EFI_PARTITION, VFAT_FS and EXT4_FS)
 # The installer writes nothing outside the folder of its self-test, and the tests no drive. In QEMU against an image
 # (installer_qemu.sh, not a stage): it writes a USB drive that is then started, and updates it; and it refuses a drive
 # of sectors of 4096 bytes, and a drive put in the place of the one that was confirmed.
@@ -158,16 +169,59 @@ stage_mutants() {
 }
 
 stage_raidinfo() {
-  local T=$RG_W/le-raidinfo S=tools/hades-raid-info/hades-raid-info.py L=$RG_W/logs/raid-info.log v m
+  local T=$RG_W/le-raidinfo S=tools/hades-raid-info/hades-raid-info.py L=$RG_W/logs/raid-info.log v
   rg_le_tree "$T" $S || { rg_item raid-info FAILED "no $S at $REGRESS_LE_REF"; return 1; }
   rg_log "$L" $RG_PY "$HERE/raid_info_test.py" "$T/$S" "$RG_W/raid-info"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item raid-info "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq 1 7); do
-    if grep -a -q "^ok: mutation R$m caught" "$L"; then rg_item raid-info.mut.R$m PASSED "$(grep -a -m1 "^ok: mutation R$m caught" "$L" | cut -c5-150)"
-    else rg_item raid-info.mut.R$m FAILED "$(grep -a -m1 "mutation R$m " "$L" || echo 'no line of it')"; fi
-  done
+  mutations raid-info "$L" R 7
   rg_rm "$T"
 }
 
-rg_main "texts host image outside mutants raidinfo" "$@"
+# mutations <item> <log> <letter> <how many>: an item for each mutation of a test, by its line in the log
+mutations() {
+  local m
+  for m in $(seq 1 "$4"); do
+    if grep -a -q "^ok: mutation $3$m caught" "$2"; then rg_item "$1.mut.$3$m" PASSED "$(grep -a -m1 "^ok: mutation $3$m caught" "$2" | cut -c5-150)"
+    else rg_item "$1.mut.$3$m" FAILED "$(grep -a -m1 "mutation $3$m " "$2" || echo 'no line of it')"; fi
+  done
+}
+
+BESIDE=packages/tools/installer/scripts
+
+stage_beside() {
+  local T=$RG_W/le-beside L=$RG_W/logs/beside.log v
+  rg_le_tree "$T" $BESIDE $SCRIPT || { rg_item beside FAILED "no $BESIDE at $REGRESS_LE_REF"; return 1; }
+  rg_log "$L" $RG_PY "$HERE/beside_test.py" "$T/$BESIDE/hades-beside" "$T/$SCRIPT" "$RG_W/beside"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item beside "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
+  mutations beside "$L" B 16
+  rg_rm "$T"
+}
+
+# the menus that scripts/mkimage of the tree $1 writes, into the folder $2 (as menus_of_mkimage of boot/run-boot.sh)
+medium_menus() {
+  rg_fresh "$2"
+  awk '/^HIDE_INTERNAL_DISKS=/, /^BOOT_OPTIONS=/ { print }
+       /^  cat <<EOF >"\$\{IMG_TMP\}\/(syslinux|grub)\.cfg"( \|\| die "[^"]*")?$/, /^EOF$/ { print }' "$1/scripts/mkimage" > "$2/menus.sh"
+  [ "$(grep -c '^  cat <<EOF >' "$2/menus.sh")" = 2 ] || { echo "the boot entries are not where they were in scripts/mkimage"; return 1; }
+  ( IMG_TMP=$2 UUID_SYSTEM=0A1B-2C3D UUID_STORAGE=0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d KERNEL_NAME=KERNEL
+    . "$2/menus.sh" ) < /dev/null
+}
+
+stage_besideuml() {
+  local T=$RG_W/le-besideuml L=$RG_W/logs/besideuml.log v
+  if [ -z "${REGRESS_LE_BUILD:-}" ] || [ ! -x "${REGRESS_UML:-}/linux-a" ]; then
+    rg_item besideuml NOT-RUN "REGRESS_LE_BUILD, or REGRESS_UML with linux-a, is not set"; return 0
+  fi
+  rg_le_tree "$T" $BESIDE $SCRIPT scripts/mkimage && medium_menus "$T" "$T/menus" > "$RG_W/logs/besideuml-menus.log" 2>&1 ||
+    { rg_item besideuml FAILED "no $BESIDE, or no menus, at $REGRESS_LE_REF"; return 1; }
+  # (not alone, -I: it is made of two files)
+  rg_log "$L" python3 -B "$HERE/beside_uml_test.py" "$T" "$REGRESS_LE_BUILD" "$REGRESS_UML" "$T/menus" "$RG_W/besideuml"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item besideuml "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
+  mutations besideuml "$L" U 6
+  rg_rm "$T"
+}
+
+rg_main "texts host image outside mutants raidinfo beside besideuml" "$@"
