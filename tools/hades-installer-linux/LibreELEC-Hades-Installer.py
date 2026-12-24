@@ -21235,7 +21235,9 @@ def selftest_settings_copy(t):
                 away.append(what + ' (counted)')
         except (OSError, ValueError, struct.error, IndexError):
             pass
-        away += os.listdir(out)
+        for n in os.listdir(out):
+            away.append(n)
+            os.unlink(os.path.join(out, n))
     t.check('a storage that was not put away, or that is not sane, gives no copy' + ''.join('; ' + x for x in away), away == [])
 
     # the command, on a file in the place of the drive
