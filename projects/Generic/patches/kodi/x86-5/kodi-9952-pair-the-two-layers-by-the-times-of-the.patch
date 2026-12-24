@@ -1,0 +1,606 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:53:26 +0000
+Subject: [PATCH] [Hades][dvbridge] pair the two layers by the times of the
+ demuxer
+
+The pictures of the two Dolby Vision layers were paired by the times that
+their packets had when they came to the decoder. Those are the player's: at a
+place where the times of the stream jump, as at the start of every clip of a
+Blu-ray title, CVideoPlayer::CheckContinuity() moves the times of all packets
+from there on, and while it is not sure of the jump the packets have no time
+at all. So the layer started again at every such place, the base pictures that
+were still in the decoder went out without it, and when the first packet of a
+clip came without a time, which it does whenever the video is read before the
+audio, so did every picture up to the second random-access picture of the
+layer: 22 pictures at a join of the FEL test stream with itself.
+
+Every packet now keeps the times that the demuxer gave it: CheckContinuity()
+leaves them with a packet whose times it takes away (DemuxPacket::unsurePts,
+unsureDts). CDVPairingTime makes the times of the pairing of them: where the
+decoding times go back by half a second or more a new run of the stream
+starts, whose times come after all of those before, so that no time is that
+of two pictures. The decoder hands the number of each packet on to its
+picture, and the picture finds its time by it, also when the player gave the
+packet none (VideoPicture::doviPairingTime). Nothing starts again at a join,
+and no picture goes out without its layer.
+
+dvbridge_fel_time_zero() no longer forgets what is known of the packets from
+before a change: their times are all earlier now, and their pictures are
+still to come out of the decoders. A flush does that, as before.
+---
+ tools/dvbridge/dvbridge_fel.c                 |  34 +++--
+ tools/dvbridge/dvbridge_fel.h                 |   7 +-
+ .../DVDCodecs/Video/CMakeLists.txt            |   1 +
+ .../DVDCodecs/Video/DVDVideoCodec.cpp         |   2 +-
+ .../DVDCodecs/Video/DVDVideoCodec.h           |  13 +-
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   | 102 ++++++++-----
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |   3 +
+ .../DVDCodecs/Video/DVPairingTime.h           | 142 ++++++++++++++++++
+ .../DVDCodecs/Video/DrainRestart.h            |   3 +
+ .../cores/VideoPlayer/Interface/DemuxPacket.h |   7 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   4 +
+ 11 files changed, 256 insertions(+), 62 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPairingTime.h
+
+diff --git a/tools/dvbridge/dvbridge_fel.c b/tools/dvbridge/dvbridge_fel.c
+index b79891b4781e94f438fb6164e267c65c4af64fcf..2d5df25c85b06a4b536e510dba4013ab90f84719 100644
+--- a/tools/dvbridge/dvbridge_fel.c
++++ b/tools/dvbridge/dvbridge_fel.c
+@@ -237,6 +237,9 @@ struct dvbridge_fel {
+     unsigned next_base_pts;
+     int64_t zero;
+     bool zero_twice;
++    /* Hades: the time that stood for 0 before, when two packets had it: their pictures may still be in the base
++     * decoder; AV_NOPTS_VALUE otherwise (no_one_time()) */
++    int64_t zero_before;
+     /* base pictures that went out without the layer by an answer 2 of dvbridge_fel_take() that
+      * only a stream paired by its times gets: their enhancement picture was not decoded, or
+      * their time was not theirs alone */
+@@ -388,9 +391,10 @@ static void forget_base_times(struct dvbridge_fel *f, bool zero_too)
+         f->base_pts[i] = AV_NOPTS_VALUE;
+     }
+     f->next_base_pts = 0;
+-    if (zero_too)
++    if (zero_too) {
+         f->zero_twice = false;
+-    else if (zero)
++        f->zero_before = AV_NOPTS_VALUE;
++    } else if (zero)
+         f->base_pts[f->next_base_pts++] = f->zero;
+ }
+ 
+@@ -409,6 +413,14 @@ static bool note_base_time(struct dvbridge_fel *f, int64_t pts)
+     return again;
+ }
+ 
++/* Hades: whether a time is the one that stands for 0 and two base packets had it: in a stream paired by its times it is
++ * the time of no picture (dvbridge_fel_time_zero()). */
++static bool no_one_time(const struct dvbridge_fel *f, int64_t pts)
++{
++    return f->timed && ((f->zero_twice && same_time(pts, f->zero, f->tolerance)) ||
++                        (f->zero_before != AV_NOPTS_VALUE && same_time(pts, f->zero_before, f->tolerance)));
++}
++
+ /* A decimal number of at most max; *text is left at what follows it. */
+ static bool parse_number(const char **text, int64_t max, int64_t *value)
+ {
+@@ -716,8 +728,7 @@ static const AVBufferRef *ring_find(const struct dvbridge_fel *f, const struct d
+         return NULL;
+     /* A demuxer may collapse several packets to its time zero. A dependent
+      * RPU with that timestamp no longer identifies a unique interpretation. */
+-    if ((f->rpu.use_prev || f->rpu.compressed) && f->timed && f->zero_twice &&
+-        same_time(carrier, f->zero, f->tolerance))
++    if ((f->rpu.use_prev || f->rpu.compressed) && no_one_time(f, carrier))
+         return NULL;
+     for (unsigned i = 0; i < RING_MAX; ++i) {
+         const unsigned k = (f->next_ring - i - 1) % RING_MAX;
+@@ -2226,7 +2237,7 @@ int dvbridge_fel_layer_rpu(struct dvbridge_fel *f, int64_t pts, AVFrame **frame)
+     if (!f || !frame || *frame || pts == AV_NOPTS_VALUE)
+         return 0;
+     const int64_t slack = f->timed ? f->tolerance : 0;
+-    if (f->timed && f->zero_twice && same_time(pts, f->zero, f->tolerance))
++    if (no_one_time(f, pts))
+         return 0;
+     own_drop_before(f, pts, slack);
+     const int i = own_find(f, pts, slack);
+@@ -2265,7 +2276,7 @@ int dvbridge_fel_take(struct dvbridge_fel *f, int64_t pts, AVFrame **frame)
+      * time that stands for 0, when two base packets had it, is not the time of one picture:
+      * what the layer has for it is dropped. */
+     const int64_t slack = f->timed ? f->tolerance : 0;
+-    const bool ambiguous = f->timed && f->zero_twice && same_time(pts, f->zero, f->tolerance);
++    const bool ambiguous = no_one_time(f, pts);
+     /* Hades: the enhancement access unit of this picture was not decoded (dvbridge_mel.h): its
+      * mark answers. Base pictures are asked for in the order they are presented, so a mark of an
+      * earlier time is one whose picture is not asked for (it could not be paired): dropped. */
+@@ -2385,12 +2396,13 @@ void dvbridge_fel_time_zero(struct dvbridge_fel *f, int64_t zero)
+     /* Hades: (the places where the layer comes late are moved with the times) */
+     for (unsigned i = 0; i < f->num_places; ++i)
+         f->places[i].pts += zero - f->zero;
++    /* Hades: what is known of the packets before stays: their times are all before the ones that come, and their
++     * pictures are still to come out of the decoders. (After a flush nothing of them is left to keep:
++     * dvbridge_fel_base_flushed().) */
++    if (f->zero_twice)
++        f->zero_before = f->zero;
++    f->zero_twice = false;
+     f->zero = zero;
+-    forget_base_times(f, true);
+-    /* Both carriers and pending RPUs belong to the previous timeline. */
+-    forget_ring(f);
+-    own_forget(f);
+-    f->last_base = AV_NOPTS_VALUE;
+ }
+ 
+ void dvbridge_fel_base_flushed(struct dvbridge_fel *f)
+diff --git a/tools/dvbridge/dvbridge_fel.h b/tools/dvbridge/dvbridge_fel.h
+index 7b6fd36f96e85b0c3acc053835d24a60a6cfd4e7..4bbfc16c419c6cdc5469eeb9b4594029b5930906 100644
+--- a/tools/dvbridge/dvbridge_fel.h
++++ b/tools/dvbridge/dvbridge_fel.h
+@@ -137,8 +137,11 @@ unsigned dvbridge_fel_untimed(const struct dvbridge_fel *fel);
+ /* The time, as the base packets bring it, of what the reader of the stream gives as time 0; it
+  * is 0 until this is called. A reader may give 0 for many times (Kodi's does, for every time in
+  * the half second before the start time of a file), and a caller that moves the times of the
+- * packets afterwards says here where that 0 has gone, before the packets that have it. The
+- * times of the base packets before a change are forgotten: they were on another scale. */
++ * packets afterwards says here where that 0 has gone, before the packets that have it.
++ * Hades: it moves them where the times of the stream go back (the next clip of a disc), so that
++ * every time after that place is later than all of the ones before it (CDVPairingTime of
++ * DVPairingTime.h). The layer goes on through it: the base pictures from before the place are
++ * still asked for, by their times. */
+ void dvbridge_fel_time_zero(struct dvbridge_fel *fel, int64_t zero);
+ /* The base decoder was flushed (a seek): no picture of a base packet from before it is asked
+  * for any more, and what is known of the times of those packets is forgotten.
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index 946098dbfee957385ea7dd7ca028518c648ad51a..0592834ffd8ccff067cec0f74916f2ae4fbf9b4e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -7,6 +7,7 @@ set(HEADERS AddonVideoCodec.h
+             DVDVideoCodec.h
+             DVDVideoCodecFFmpeg.h
+             DVDVideoPP.h
++            DVPairingTime.h
+             DrainRestart.h
+             HdrStaticMetadata.h
+             MultiviewPacker.h)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index b31644a6e4a5ed07872ed04438cd3bfc007261cb..793fd3954f746fe2569474ade5403709746488b8 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -63,7 +63,7 @@ void VideoPicture::Reset()
+   doviMetadata.Reset();
+   doviSourcePts = AV_NOPTS_VALUE;
+ #ifdef HAVE_DVBRIDGE
+-  doviSourceTimed = false;
++  doviPairingTime = AV_NOPTS_VALUE;
+   doviSourceEpoch = 0;
+   doviVideo = 0;
+   doviConvert = false;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 75d30fecc77a8c2bc6b8d7fa844c4eaf38eb5227..03ebe09d7d6860ca11aca84fc40cb23e45eeda39 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -103,13 +103,12 @@ public:
+   CDVMetadataBuffer doviMetadata;
+   int64_t doviSourcePts = AV_NOPTS_VALUE;
+ #ifdef HAVE_DVBRIDGE
+-  //! doviSourcePts is the presentation time of the packet of the picture, and not a time that
+-  //! the decoder made up for a packet without one: only then is the picture paired with an
+-  //! enhancement picture
+-  bool doviSourceTimed = false;
+-  //! how often the player had moved the times of the stream when the packet of the picture
+-  //! came (CDVDVideoCodecFFmpeg::AddData()): pictures and enhancement pictures of different
+-  //! counts are not paired by their times
++  //! Hades: the time by which the picture is paired with its enhancement picture: that of its packet as
++  //! the demuxer gave it (CDVPairingTime), and never one that the player moved or that the decoder made
++  //! up; AV_NOPTS_VALUE when the packet had none, and for a stream without an enhancement layer
++  int64_t doviPairingTime = AV_NOPTS_VALUE;
++  //! how often the player had moved the times of the stream, or the decoder was reset, when the packet of
++  //! the picture came (CDVDVideoCodecFFmpeg::AddData())
+   uintptr_t doviSourceEpoch = 0;
+   //! Hades: the video the picture is of (DVBRIDGE::VideoNumber() when the first packet came after its
+   //! decoder was opened or reset: CDVDVideoCodecFFmpeg::AddData()); 0 not known. The Dolby Vision bridge
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 118ed201812a0fc8560e6250b8894f539e80fe45..676b8ff4ef908590d79cb754f0cc6b5558e9f1de 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -120,6 +120,12 @@ namespace
+ // (DemuxPacket::decodeOnly) gives its opaque, which the decoder hands on to the picture
+ // (AV_CODEC_FLAG_COPY_OPAQUE): the top bit, beside the count of doviSourceEpoch
+ constexpr uintptr_t DECODE_ONLY_MARK = uintptr_t{1} << (sizeof(uintptr_t) * 8 - 1);
++#ifdef HAVE_DVBRIDGE
++// ... and, with an enhancement layer, the number of the packet (CDVPairingTime) above that count
++constexpr unsigned int PAIRING_NUMBER_SHIFT = 32;
++constexpr uintptr_t EPOCH_MASK = (uintptr_t{1} << PAIRING_NUMBER_SHIFT) - 1;
++static_assert(sizeof(uintptr_t) * 8 == PAIRING_NUMBER_SHIFT + CDVPairingTime::NUMBER_BITS + 1);
++#endif
+ 
+ // Hades: the series of the NVIDIA driver that is loaded, as its module says it
+ // (KODI::MULTIVIEW::NvidiaDriverSeries()); nothing where none is
+@@ -1729,8 +1735,18 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
+   if (packet.keyFrame)
+     avpkt->flags |= AV_PKT_FLAG_KEY;
+ 
+-  const bool sendAgain =
+-      SendPacket(avpkt, {packet.dts, packet.m_ptsOffset, packet.recoveryPoint, packet.decodeOnly});
++  // Hades: the times as the demuxer gave them: what the player took off is put back, and where it does
++  // not know them yet the packet has them
++  const auto demuxed = [&packet](double time, double unsure)
++  {
++    const double given = time != DVD_NOPTS_VALUE ? time + packet.m_ptsOffset : unsure;
++    return given == DVD_NOPTS_VALUE
++               ? AV_NOPTS_VALUE
++               : static_cast<int64_t>(std::llround(given / DVD_TIME_BASE * AV_TIME_BASE));
++  };
++  const bool sendAgain = SendPacket(
++      avpkt, {packet.dts, packet.m_ptsOffset, packet.recoveryPoint, packet.decodeOnly,
++              demuxed(packet.pts, packet.unsurePts), demuxed(packet.dts, packet.unsureDts)});
+ 
+   //! @todo: properly handle avpkt side_data. this works around our improper use of the side_data
+   // as we pass pointers to ffmpeg allocated memory for the side_data. we should really be allocating
+@@ -1755,27 +1771,25 @@ bool CDVDVideoCodecFFmpeg::SendPacket(AVPacket* avpkt, const CDrainRestart::Info
+ #ifdef HAVE_DVBRIDGE
+   if (m_dvFel)
+   {
+-    // By the times of two tracks, the time of an enhancement picture is the time of the packet
+-    // that carried it plus a difference, and its base picture may come in another packet. When
+-    // the player moves the times in between (it joins a jump in the stream to its clock), the
+-    // two do not meet any more, or meet for other pictures. The layer starts again, and the
+-    // base pictures of packets from before, which the decoder still gives for a while, are
+-    // not paired: the decoder hands the count on to the picture of each packet
+-    // (AV_CODEC_FLAG_COPY_OPAQUE, doviSourceEpoch). A packet that is sent again comes here
+-    // again with the same times.
++    // The time of an enhancement picture is the time of the packet that carried it plus a
++    // difference, or that of a base picture of another packet. The player moves the times of
++    // the packets where those of the stream jump (it joins the next clip of a disc to its
++    // clock), and takes them away while it is not sure of a jump. So the two are paired by
++    // the times of the demuxer (CDVPairingTime), whatever the player does to them: the
++    // decoder hands the number of each packet on to its picture (AV_CODEC_FLAG_COPY_OPAQUE,
++    // doviPairingTime), and with it how often the player moved the times (doviSourceEpoch). A
++    // packet that is sent again comes here again with the same times.
+     if (m_dvPtsOffsetKnown && info.ptsOffset != m_dvPtsOffset)
+-    {
+       ++m_dvEpoch;
+-      if (dvbridge_fel_timed(m_dvFel.get()))
+-        ResyncDVEnhancement("the player moved the times of the stream");
+-    }
+     m_dvPtsOffset = info.ptsOffset;
+     m_dvPtsOffsetKnown = true;
+-    avpkt->opaque = reinterpret_cast<void*>(m_dvEpoch);
+-    // What the player has taken off the times, it has taken off the 0 that the demuxer makes
+-    // of every time before the start of a file, which is not the time of one picture.
+-    dvbridge_fel_time_zero(m_dvFel.get(), static_cast<int64_t>(-info.ptsOffset /
+-                                                               DVD_TIME_BASE * AV_TIME_BASE));
++    m_dvPairing.Next(info.demuxPts, info.demuxDts);
++    avpkt->opaque = reinterpret_cast<void*>(
++        (static_cast<uintptr_t>(m_dvPairing.Number()) << PAIRING_NUMBER_SHIFT) |
++        (m_dvEpoch & EPOCH_MASK));
++    // where the 0 is that the demuxer makes of every time before the start of a file, which is
++    // not the time of one picture
++    dvbridge_fel_time_zero(m_dvFel.get(), m_dvPairing.Zero());
+   }
+ #endif
+   // Hades: the picture of a packet that is decoded and not presented (DemuxPacket::decodeOnly)
+@@ -1846,8 +1860,15 @@ bool CDVDVideoCodecFFmpeg::SendPacket(AVPacket* avpkt, const CDrainRestart::Info
+   // Submit the enhancement layer once for each base packet the decoder took, also when it
+   // reported an error for it (it may still output a picture, which then waits for its
+   // enhancement picture); a packet that Kodi sends again is submitted then.
+-  if (!sendAgain && m_dvFel && !m_dvSoftware && !dvbridge_fel_submit(m_dvFel.get(), avpkt))
+-    m_dvFailed = true;
++  if (!sendAgain && m_dvFel)
++  {
++    // (by its time for the pairing, and not by the one it is shown at)
++    const int64_t shown = std::exchange(avpkt->pts, m_dvPairing.Time());
++    if (!m_dvSoftware && !dvbridge_fel_submit(m_dvFel.get(), avpkt))
++      m_dvFailed = true;
++    avpkt->pts = shown;
++    m_dvPairing.Taken();
++  }
+   // Hades: (where a file joined two clips whose layers had not the same number of pictures)
+   if (dvbridge_fel_lateness late{};
+       m_dvFel && (dvbridge_fel_late(m_dvFel.get(), &late), late.places != m_dvLatePlaces))
+@@ -1857,7 +1878,7 @@ bool CDVDVideoCodecFFmpeg::SendPacket(AVPacket* avpkt, const CDrainRestart::Info
+               "DV FEL: from {:.3f} s on, the enhancement layer of this stream comes {} packets "
+               "after the base pictures it belongs to ({} of its access units repeated a picture); "
+               "each one is paired with its own, by picture order count",
+-              static_cast<double>(late.last_pts) / AV_TIME_BASE,
++              static_cast<double>(late.last_pts - m_dvPairing.Zero()) / AV_TIME_BASE,
+               dvbridge_fel_late(m_dvFel.get(), nullptr), late.repeated);
+   }
+ #endif
+@@ -2373,16 +2394,14 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPairedPicture(VideoPicture* pV
+         return VC_NONE;
+       auto& base = m_dvPending.front();
+       AVFrame* enhancement = nullptr;
+-      // A base picture without a timestamp cannot be paired, and a base layer decoded in
+-      // software has no enhancement layer (it needs VAAPI): the picture goes out without it.
+-      // So does one whose packet had no time: what the decoder makes up for it is the time of
+-      // another picture as likely as not. And, by the times of two tracks, one from before
+-      // the player moved the times of the stream.
++      // A base picture whose packet had no time in the stream cannot be paired (what the decoder
++      // makes up for it is the time of another picture as likely as not), nor one of a packet from
++      // before a flush, and a base layer decoded in software has no enhancement layer (it needs
++      // VAAPI): the picture goes out without it.
+       const bool timed = dvbridge_fel_timed(m_dvFel.get());
+-      const bool pairable = !m_dvSoftware && base->doviSourcePts != AV_NOPTS_VALUE &&
+-                            base->doviSourceTimed && (!timed || base->doviSourceEpoch == m_dvEpoch);
++      const bool pairable = !m_dvSoftware && base->doviPairingTime != AV_NOPTS_VALUE;
+       int result =
+-          pairable ? dvbridge_fel_take(m_dvFel.get(), base->doviSourcePts, &enhancement) : 2;
++          pairable ? dvbridge_fel_take(m_dvFel.get(), base->doviPairingTime, &enhancement) : 2;
+       // Hades: the picture has the metadata of its own enhancement access unit (answer 4)
+       bool layerMetadata = false;
+       if (result == 3)
+@@ -2503,7 +2522,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPairedPicture(VideoPicture* pV
+         if (!layerMetadata && pairable)
+         {
+           AVFrame* own = nullptr;
+-          if (dvbridge_fel_layer_rpu(m_dvFel.get(), base->doviSourcePts, &own) == 1)
++          if (dvbridge_fel_layer_rpu(m_dvFel.get(), base->doviPairingTime, &own) == 1)
+             UseLayerDVMetadata(*base, own, false);
+           av_frame_free(&own);
+         }
+@@ -2565,15 +2584,15 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPairedPicture(VideoPicture* pV
+       // and its RPU and metadata, for a picture whose enhancement access unit brought the same RPU
+       // and was not decoded (MEL), or whose enhancement picture does not come
+       // (Hades: and whether it came with its coded RPU, which FFmpeg attaches only with an RPU it read)
+-      if (base->doviSourceTimed &&
+-          (!dvbridge_fel_timed(m_dvFel.get()) || base->doviSourceEpoch == m_dvEpoch))
++      if (base->doviPairingTime != AV_NOPTS_VALUE)
+       {
+         if (m_dvSoftware)
+-          dvbridge_fel_base_picture(m_dvFel.get(), base->doviSourcePts);
++          dvbridge_fel_base_picture(m_dvFel.get(), base->doviPairingTime);
+         else
+-          dvbridge_fel_base_picture_rpu(m_dvFel.get(), base->doviSourcePts, base->doviRpu.Size() > 0);
++          dvbridge_fel_base_picture_rpu(m_dvFel.get(), base->doviPairingTime,
++                                        base->doviRpu.Size() > 0);
+         if (base->doviRpu.Size() && base->doviMetadata.Data())
+-          dvbridge_fel_base_metadata(m_dvFel.get(), base->doviSourcePts, base->doviRpu.Data(),
++          dvbridge_fel_base_metadata(m_dvFel.get(), base->doviPairingTime, base->doviRpu.Data(),
+                                      base->doviRpu.Size(), base->doviMetadata.Data(),
+                                      base->doviMetadata.Size());
+       }
+@@ -3017,6 +3036,7 @@ void CDVDVideoCodecFFmpeg::Reset()
+   // it, should a decoder still give one (a hardware decoder stops waiting for its pictures
+   // after a while).
+   ++m_dvEpoch;
++  m_dvPairing.Flush();
+   m_dvPtsOffsetKnown = false;
+   m_dvWithoutLayer = 0;
+   m_dvLayerEnded = false;
+@@ -3340,14 +3360,14 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+ 
+   pVideoPicture->doviMetadata.Reset();
+ #ifdef HAVE_DVBRIDGE
+-  // The frame's own pts pairs it with its enhancement picture, which takes the pts of the
+-  // base-layer packet; best_effort_timestamp can switch to the dts on timestamp faults.
++  // The frame's own pts is that of its packet; best_effort_timestamp can switch to the dts on
++  // timestamp faults.
+   pVideoPicture->doviSourcePts = m_pFrame->pts != AV_NOPTS_VALUE
+                                      ? m_pFrame->pts
+                                      : m_pFrame->best_effort_timestamp;
+-  pVideoPicture->doviSourceTimed = m_pFrame->pts != AV_NOPTS_VALUE;
+-  pVideoPicture->doviSourceEpoch =
+-      reinterpret_cast<uintptr_t>(m_pFrame->opaque) & ~DECODE_ONLY_MARK;
++  const uintptr_t mark = reinterpret_cast<uintptr_t>(m_pFrame->opaque) & ~DECODE_ONLY_MARK;
++  pVideoPicture->doviSourceEpoch = mark & EPOCH_MASK;
++  pVideoPicture->doviPairingTime = m_dvPairing.TimeOf(mark >> PAIRING_NUMBER_SHIFT);
+   pVideoPicture->doviVideo = m_dvVideo;
+   pVideoPicture->doviConvert = m_dvConvert;
+   pVideoPicture->doviBaseIsPicture = DVBRIDGE::BaseLayerIsKnownPicture(
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 6f769aba171a8787300ba76c6e04cfc23845a422..95721cc360d782fb37e4718695b4a5809840fcc6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -10,6 +10,7 @@
+ 
+ #include "DVDVideoCodec.h"
+ #include "DVDVideoPP.h"
++#include "DVPairingTime.h"
+ #include "DrainRestart.h"
+ #include "HdrStaticMetadata.h"
+ #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
+@@ -123,6 +124,8 @@ protected:
+   double m_dvPtsOffset{0};
+   bool m_dvPtsOffsetKnown{false};
+   uintptr_t m_dvEpoch{1};
++  //! Hades: the times that the pictures of the two layers are paired by
++  CDVPairingTime m_dvPairing;
+   //! Hades: the video the pictures are of (VideoPicture::doviVideo): DVBRIDGE::VideoNumber() when the first
+   //! packet came after the decoder was opened or reset by the player (m_dvVideoTaken)
+   unsigned int m_dvVideo{0};
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPairingTime.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPairingTime.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d6b69725ccac95b7100fc0f42a30daba818cf9b
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPairingTime.h
+@@ -0,0 +1,142 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++extern "C"
++{
++#include <libavutil/avutil.h>
++}
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++/*!
++ * \brief Hades: the times by which the pictures of the two Dolby Vision layers are paired
++ *
++ * The enhancement picture of a base picture is found by its time (tools/dvbridge/dvbridge_fel.h), and it may
++ * come in another packet than its base picture. The times that a packet has when it comes to the decoder are the
++ * player's, not the stream's: where the times of the stream jump (the next clip of a Blu-ray title starts at
++ * times of its own), CVideoPlayer::CheckContinuity() moves the times of all packets from there on, so that its
++ * clock goes on; and while it is not sure of the jump, until the other stream has it too, the packets have no
++ * time at all. Paired by those times, the layer had to start again at every such place, the base pictures
++ * that were still in the decoder went out without it, and so did every picture of the new clip up to its second
++ * random-access picture when its first one came without a time: up to a second of the video at each join.
++ *
++ * Here every packet keeps the time that the demuxer gave it. Where those go back, a new run of the stream starts:
++ * its times are put after every one of the run before it, so that no time is that of two pictures, and a later
++ * picture always has a later time. Nothing starts again: the layers go on through the join as the stream has
++ * them.
++ *
++ * The times of a packet are in microseconds, as FFmpeg gets them (AV_TIME_BASE). One thread.
++ */
++class CDVPairingTime
++{
++public:
++  //! How far the times go back at least where a new run starts. The decoding times of a stream only go forward;
++  //! a packet whose time is a little less than that of the one before it (a damaged stream) starts none.
++  static constexpr int64_t BACK = AV_TIME_BASE / 2;
++  //! From the last time of a run to the first one of the next: more than two pictures of one packet are apart
++  //! (CDVLayerMerge::MAX_LAYER_APART, 10 s)
++  static constexpr int64_t GAP = 30 * int64_t{AV_TIME_BASE};
++  //! Packets whose times are known: more than a decoder holds, with what waits for its enhancement pictures
++  static constexpr size_t PACKETS = 512;
++  //! A number has this many bits
++  static constexpr unsigned int NUMBER_BITS = 31;
++
++  /*!
++   * \brief The next packet for the decoder
++   * \param pts, dts as the demuxer gave them; AV_NOPTS_VALUE when it gave none
++   *
++   * A packet that the decoder did not take is given again, with the same result, until Taken().
++   */
++  void Next(int64_t pts, int64_t dts)
++  {
++    int64_t shift = m_shift;
++    // (a container without decoding times has no jumps to look for: Matroska)
++    if (dts != AV_NOPTS_VALUE && m_lastDts != AV_NOPTS_VALUE && dts < m_lastDts &&
++        m_lastDts - dts >= BACK && m_latest != AV_NOPTS_VALUE)
++      shift = m_latest + GAP - dts;
++    m_next.shift = shift;
++    m_next.dts = dts;
++    m_next.number = (m_count + 1) & NUMBER_MASK;
++    m_next.time = pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE : pts + shift;
++    Entry& entry = m_entries[m_next.number % PACKETS];
++    entry.number = m_next.number;
++    entry.time = m_next.time;
++  }
++
++  //! The time that its picture is paired by; AV_NOPTS_VALUE when the demuxer gave it none
++  int64_t Time() const { return m_next.time; }
++  //! What of it goes through the decoder to its picture (never 0)
++  uint64_t Number() const { return m_next.number; }
++  //! What the demuxer's time 0 is in this run
++  int64_t Zero() const { return m_next.shift; }
++
++  //! The decoder took it
++  void Taken()
++  {
++    if (m_next.shift != m_shift)
++      ++m_joins;
++    m_shift = m_next.shift;
++    ++m_count;
++    // (the numbers start again after 1, so that none is 0)
++    if ((m_count & NUMBER_MASK) == NUMBER_MASK)
++      ++m_count;
++    if (m_next.dts != AV_NOPTS_VALUE)
++      m_lastDts = m_next.dts;
++    for (const int64_t time :
++         {m_next.time, m_next.dts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE : m_next.dts + m_shift})
++      if (time != AV_NOPTS_VALUE)
++        m_latest = m_latest == AV_NOPTS_VALUE ? time : std::max(m_latest, time);
++  }
++
++  //! The time of the packet of a picture, by its number; AV_NOPTS_VALUE when it had none, and for a packet from
++  //! before the last Flush()
++  int64_t TimeOf(uint64_t number) const
++  {
++    const Entry& entry = m_entries[number % PACKETS];
++    return number && entry.number == number ? entry.time : AV_NOPTS_VALUE;
++  }
++
++  //! The decoder is flushed: a seek, whose times may be any
++  void Flush()
++  {
++    m_entries.fill({});
++    m_next = {};
++    m_shift = 0;
++    m_lastDts = m_latest = AV_NOPTS_VALUE;
++  }
++
++  //! Runs that started where the times went back, since the stream opened
++  unsigned int Joins() const { return m_joins; }
++
++private:
++  static constexpr uint64_t NUMBER_MASK = (uint64_t{1} << NUMBER_BITS) - 1;
++  struct Entry
++  {
++    uint64_t number = 0;
++    int64_t time = AV_NOPTS_VALUE;
++  };
++  struct Given
++  {
++    uint64_t number = 0;
++    int64_t time = AV_NOPTS_VALUE;
++    int64_t dts = AV_NOPTS_VALUE;
++    int64_t shift = 0;
++  };
++  std::array<Entry, PACKETS> m_entries{};
++  Given m_next;
++  uint64_t m_count = 0;
++  int64_t m_shift = 0;
++  int64_t m_lastDts = AV_NOPTS_VALUE;
++  int64_t m_latest = AV_NOPTS_VALUE; //!< the latest time given, of any run
++  unsigned int m_joins = 0;
++};
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DrainRestart.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DrainRestart.h
+index 7990911a577fc15e64bc51498f9b3f86fed2b4e4..9fbc4c24d79c0773d3f21970e9509d143aea39ff 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DrainRestart.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DrainRestart.h
+@@ -78,6 +78,9 @@ public:
+     double ptsOffset = 0.0; //!< DemuxPacket::m_ptsOffset
+     bool recoveryPoint = false; //!< DemuxPacket::recoveryPoint
+     bool decodeOnly = false; //!< DemuxPacket::decodeOnly
++    //! the times of the packet as the demuxer gave it, as FFmpeg's (CDVPairingTime)
++    int64_t demuxPts = AV_NOPTS_VALUE;
++    int64_t demuxDts = AV_NOPTS_VALUE;
+   };
+ 
+   //! A packet kept: a copy of the packet as the decoder was given it (data and side data), what came
+diff --git a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+index 1ec0e931d042c324f7d67eaa2838dcaca233142f..3f344d3def70f99eb75fa1593358bd6ff7622bfd 100644
+--- a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
++++ b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+@@ -64,6 +64,13 @@ extern "C"
+     //! its time as the demuxer gives it (pts, else dts); DVD_NOPTS_VALUE where the input does not
+     //! know it. With the disc's menus the packets keep the clock of their clip, and the two differ.
+     double titleShift{DVD_NOPTS_VALUE};
++
++    //! @brief Hades: the times of this packet as the demuxer gave it, when the player took them away because
++    //! it does not know yet whether they jumped (CVideoPlayer::CheckContinuity()); DVD_NOPTS_VALUE otherwise:
++    //! then they are pts and dts with m_ptsOffset added. For what has to know which picture of the stream
++    //! this is, and not when it is shown (DVDCodecs/Video/DVPairingTime.h).
++    double unsurePts{DVD_NOPTS_VALUE};
++    double unsureDts{DVD_NOPTS_VALUE};
+   };
+ 
+ #ifdef __cplusplus
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 4a4f7d3f79fec888ed75ec0fab516d8bc608ad8a..be125b7e73b9393fab0626c4d2ee58fe1fad2508 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -4575,6 +4575,10 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
+     else
+     {
+       // not sure yet - flags the packets as unknown until we get confirmation on another audio/video packet
++      // (Hades: the times of the demuxer stay with the packet, for the pairing of the two layers of Dolby Vision)
++      pPacket->unsureDts = pPacket->dts + pPacket->m_ptsOffset;
++      if (pPacket->pts != DVD_NOPTS_VALUE)
++        pPacket->unsurePts = pPacket->pts + pPacket->m_ptsOffset;
+       pPacket->dts = DVD_NOPTS_VALUE;
+       pPacket->pts = DVD_NOPTS_VALUE;
+     }
