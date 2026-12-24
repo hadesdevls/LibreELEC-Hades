@@ -256,7 +256,8 @@ def check_titles(home, fonts):
         check(large.findtext("filename") == small.findtext("filename") and
               int(large.findtext("size")) > int(small.findtext("size")) > 0,
               f"title fonts in {family.get('id')}")
-    for key, name in ((28108, "HadesHeroTitle"), (28109, "HadesRailTitle")):
+    for key, name in ((28108, "HadesHeroTitle"), (28109, "HadesRailTitle"),
+                      (28114, "HadesHomeTitle")):
         entries = [c for c in home.iter("control") if c.findtext("label") == f"$VAR[{name}]"]
         check(len(entries) == 3, f"{name} title variants")
         probe, single, wrapped = entries
@@ -355,6 +356,90 @@ def check_home(home, includes):
               f"{state} text-only card")
 
 
+def check_home_search(dialog):
+    items = dialog.findall(".//control[@id='9000']/content/item")
+    check([i.findtext("label") for i in items] == [
+        "$LOCALIZE[137] / $LOCALIZE[1037]", "$LOCALIZE[31113]", "$LOCALIZE[31145]",
+        "$LOCALIZE[31114]"], "source search keeps the existing search options")
+    check(items[0].findtext("visible") ==
+          "!String.IsEmpty(Window(Home).Property(Hades.Home.Search))" and
+          all(i.find("visible") is None for i in items[1:]), "optional search only")
+    check([(v.get("condition"), v.text) for v in items[0].findall("onclick")] ==
+          [(None, "Dialog.Close(all)"), (None, "Skin.HadesHome(search)")],
+          "native search action without a URL")
+
+
+def check_home_sections(home, includes, settings):
+    def control(key, root=home):
+        matches = root.findall(f".//control[@id='{key}']")
+        check(len(matches) == 1, f"unique Home control {key}")
+        return matches[0]
+
+    def actions(key, event):
+        return [(e.get("condition"), e.text) for e in control(key).findall(event)]
+
+    choices = "$EXP[HadesHomeChoices]"
+    active = "$EXP[HadesHomeActive]"
+    populated = "$EXP[HadesHomeItems]"
+    expressions = {node.get("name"): node.text for node in includes.findall("expression")}
+    check(expressions["HadesHomeChoices"] == "!String.IsEmpty(Window(Home).Property(Hades.Home.Count))"
+          and expressions["HadesHomeActive"] ==
+          choices + " + !String.IsEmpty(Window(Home).Property(Hades.Home.Index))"
+          and expressions["HadesHomeSection"] ==
+          active + " + String.IsEqual(Window(Home).Property(Hades.Home.Type),row)"
+          and expressions["HadesHomeItems"] ==
+          "$EXP[HadesHomeSection] + Integer.IsGreater(Container(28113).NumItems,0)",
+          "profile choices and populated section")
+    for key in (28104, 28105):
+        check(actions(key, "ondown") == [(choices, "Skin.HadesHome(next)"),
+                                           (f"![{choices}]", "9000")] and
+              control(key).findtext("visible").startswith(f"![{active}] + "),
+              f"original shelf with and without choices {key}")
+    check(control(28115).findtext("visible") == choices and
+          control(28116).findtext("visible") == active and
+          (active, "Skin.HadesHome(clear)") in actions(9000, "onfocus"),
+          "page arrows and leaving Home with a pointer")
+    missing = "String.IsEmpty(Window(Home).Property(Hades.Home.Type))"
+    first = includes.find("./variable[@name='HadesHomeOpen']/value")
+    check((first.get("condition"), first.text) == (missing, "$LOCALIZE[10000]"),
+          "unavailable sources keep a route to Home and the editor")
+    check(control(6141, settings).findtext("onclick") == "Skin.HadesHome(edit)" and
+          actions(28117, "onclick") == [(None, "Skin.HadesHome(edit)")] and
+          actions(28112, "onclick") == [
+              ("!" + missing + " + ![$EXP[HadesHomeBusy]]", "Skin.HadesHome(open)"),
+              (missing, "Skin.HadesHome(back)")],
+          "fixed Home and settings commands")
+    for key in (28112, 28113, 28116, 28117):
+        check(actions(key, "onup") == [(None, "Skin.HadesHome(previous)")] and
+              actions(key, "ondown") == [(None, "Skin.HadesHome(next)")],
+              f"vertical navigation {key}")
+    check(actions(28112, "onright") == [(populated, "28113"), (f"![{populated}]", "28117")] and
+          actions(28117, "onleft") == [(populated, "28113"), (f"![{populated}]", "28112")] and
+          actions(28113, "onleft") == [(None, "28112")] and
+          actions(28113, "onright") == [(None, "28117")],
+          "skip the list while loading, empty or showing a shortcut")
+
+    # Kodi binds the selected directory. A second provider in the skin would
+    # let hidden sections load, or make a stale directory selectable.
+    shelf = control(28113)
+    groups = [c for c in control(28100).findall("control[@type='group']")
+              if c.findtext("visible") == active]
+    check(len(groups) == 1 and groups[0].findall(".//control[@type='list']") == [shelf] and
+          groups[0].find(".//content") is None and not actions(28113, "onclick") and
+          all("Hades.Home.Path" not in ET.tostring(doc.getroot(), encoding="unicode")
+              for doc in (home, includes, settings)), "only the native provider can supply a row")
+    check(shelf.findtext("visible") == "$EXP[HadesHomeSection]" and
+          shelf.findtext("enable") == populated and shelf.findtext("orientation") == "horizontal",
+          "active section can load before items can receive focus")
+    for layout in ("itemlayout", "focusedlayout"):
+        layer = shelf.find(layout)
+        check(layer.findtext("include") == "HadesHomeCard" and
+              4 * int(layer.get("width")) == int(shelf.findtext("width")) and
+              int(layer.get("height")) == int(shelf.findtext("height")), f"four cards in {layout}")
+    check("!Skin.HasSetting(no_fanart)" in expressions["HadesHomeFanart"] and
+          includes.findtext("./variable[@name='HadesHomeScene']/value[last()]") ==
+          "special://skin/media/hades/meridian.png", "local background without fanart")
+
 def check_failures(tmp, estuary, skin):
     sentinel = hashes(skin)
     invoke(STAGE, "install", estuary, BRAND, skin, failure="expected a fresh")
@@ -415,6 +500,10 @@ def exercise(tmp, estuary, system, before):
     check_titles(home, ET.parse(skin / "xml/Font.xml"))
     check_home(home, ET.parse(skin / "xml/Includes.xml"))
     print("OK Home title layout, playback actions, contrast and missing artwork")
+    check_home_sections(home, ET.parse(skin / "xml/Includes.xml"),
+                        ET.parse(skin / "xml/SkinSettings.xml"))
+    check_home_search(ET.parse(skin / "xml/Custom_1107_SearchDialog.xml"))
+    print("OK Home section navigation, labels, optional search and native list binding")
     check_video_navigation(skin)
     print("OK video actions, plot and metadata with or without a cast")
     check_video_details(skin)
