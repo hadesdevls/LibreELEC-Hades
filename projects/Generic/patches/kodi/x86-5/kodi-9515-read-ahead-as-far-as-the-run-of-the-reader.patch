@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:25:51 +0000
+Subject: [PATCH] [Hades][NFS] Read ahead as far as the run of the reader
+ deserves
+
+A seek waits for the reads in flight, up to 512 KiB, and drops them. With
+all of them asked for from the second chunk on, a video that is read a few
+chunks at a time in several places was read slower than with no read-ahead:
+2 chunks in each of 3 places, over a 100 Mbit/s link with a round trip of
+5 ms, at 28 Mbit/s instead of 64, and the server sent three times what was
+read.
+
+There is one read ahead for each 4 chunks read in a row, up to the same
+512 KiB. The same reader gets 64 Mbit/s again, what is dropped is never
+more than a quarter of what was read, and a film read from one place
+reaches the same rate as before (98 of 100 Mbit/s with a round trip of
+10 ms, 49 without read-ahead).
+
+Fixes: fe177dbee4a4 ("[NFS] Keep reads in flight ahead of a reader of whole chunks.")
+---
+ xbmc/filesystem/NFSFile.cpp          | 32 ++++++++++++++++++----------
+ xbmc/filesystem/NFSFile.h            | 10 +++++++--
+ xbmc/filesystem/test/TestNfsFile.cpp |  4 ++++
+ 3 files changed, 33 insertions(+), 13 deletions(-)
+
+diff --git a/xbmc/filesystem/NFSFile.cpp b/xbmc/filesystem/NFSFile.cpp
+index 26739826578b7a0f41f5fb09c699e9b5ac14a25c..47c310a6885c62fdee9d697e72f2cba6f542414d 100644
+--- a/xbmc/filesystem/NFSFile.cpp
++++ b/xbmc/filesystem/NFSFile.cpp
+@@ -73,6 +73,8 @@ constexpr auto SETTING_NFS_CHUNKSIZE = "nfs.chunksize";
+ // Read-ahead for a reader of whole chunks, so that a link's round trip isn't paid for every chunk:
+ // at least two reads, and more while they add up to less than this.
+ constexpr uint64_t READ_AHEAD_BYTES = 512 * 1024;
++// Hades: one read ahead for each of these many chunks read in a row
++constexpr unsigned int CHUNKS_PER_READ_AHEAD = 4;
+ constexpr int POLL_TIMEOUT_MS = 100;
+ 
+ // libnfs names a context's NFSv4 client after the process ID and the second it was created in.
+@@ -1055,16 +1057,19 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
+       m_readAhead.front()->offset + m_readAhead.front()->consumed != position)
+     DiscardReadAhead();
+ 
+-  // Read-ahead starts at the second whole chunk read in a row, as the file cache and CFile's stream
+-  // buffer read, not for one chunk read before a seek or close, as by a tag reader. It stops at the
+-  // size the file had when it was opened, which a growing file passes.
++  // Read-ahead is for whole chunks read in a row, as the file cache and CFile's stream buffer read,
++  // not for one chunk read before a seek or close, as by a tag reader. It stops at the size the file
++  // had when it was opened, which a growing file passes.
++  // Hades: it grows with the run. A seek waits for the reads in flight and drops them, so a video
++  // read a few chunks at a time in several places would be read slower than without them.
+   const bool wholeChunk = uiBufSize >= m_context->GetMaxReadChunkSize();
+-  if (m_readAhead.empty() && wholeChunk && m_wholeChunkEnd == position &&
+-      position < static_cast<uint64_t>(m_fileSize))
+-    FillReadAhead(position);
++  m_chunksInRow = wholeChunk ? (m_wholeChunkEnd == position ? m_chunksInRow + 1 : 1) : 0;
++  const size_t readsAhead = m_chunksInRow / CHUNKS_PER_READ_AHEAD;
++  if (m_readAhead.empty() && readsAhead > 0 && position < static_cast<uint64_t>(m_fileSize))
++    FillReadAhead(position, readsAhead + 1); // this one too
+ 
+   if (!m_readAhead.empty())
+-    numberOfBytesRead = ReadFromReadAhead(position, lpBuf, uiBufSize);
++    numberOfBytesRead = ReadFromReadAhead(position, lpBuf, uiBufSize, readsAhead);
+   else
+   {
+ #ifdef LIBNFS_API_V2
+@@ -1090,10 +1095,11 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
+   return numberOfBytesRead;
+ }
+ 
+-void CNFSFile::FillReadAhead(uint64_t position)
++void CNFSFile::FillReadAhead(uint64_t position, size_t reads)
+ {
+   const uint64_t chunkSize = m_context->GetMaxReadChunkSize();
+-  const size_t maxReads = static_cast<size_t>(std::max<uint64_t>(2, READ_AHEAD_BYTES / chunkSize));
++  const size_t maxReads = std::min(
++      reads, static_cast<size_t>(std::max<uint64_t>(2, READ_AHEAD_BYTES / chunkSize)));
+   uint64_t offset = m_readAhead.empty()
+                         ? position
+                         : m_readAhead.back()->offset + m_readAhead.back()->buffer.size();
+@@ -1118,7 +1124,10 @@ void CNFSFile::FillReadAhead(uint64_t position)
+   }
+ }
+ 
+-ssize_t CNFSFile::ReadFromReadAhead(uint64_t position, void* lpBuf, size_t uiBufSize)
++ssize_t CNFSFile::ReadFromReadAhead(uint64_t position,
++                                    void* lpBuf,
++                                    size_t uiBufSize,
++                                    size_t readsAhead)
+ {
+   struct nfs_context* nfs = m_context->GetNfsContext();
+   size_t copied = 0;
+@@ -1159,7 +1168,7 @@ ssize_t CNFSFile::ReadFromReadAhead(uint64_t position, void* lpBuf, size_t uiBuf
+         DiscardReadAhead();
+         break;
+       }
+-      FillReadAhead(position + copied);
++      FillReadAhead(position + copied, readsAhead);
+     }
+   }
+ 
+@@ -1287,6 +1296,7 @@ void CNFSFile::Close()
+     m_pFileHandle = NULL;
+     m_fileSize = 0;
+     m_wholeChunkEnd.reset();
++    m_chunksInRow = 0;
+     m_readsLeftToLibnfs = false;
+   }
+   m_context.Reset();
+diff --git a/xbmc/filesystem/NFSFile.h b/xbmc/filesystem/NFSFile.h
+index cdb32265d221a5cd5f5d672161f3fda337144f08..afe2c5f5a695720348bc8fce6c2fd4d4e7c8fd93 100644
+--- a/xbmc/filesystem/NFSFile.h
++++ b/xbmc/filesystem/NFSFile.h
+@@ -248,8 +248,12 @@ namespace XFILE
+     struct ReadAheadSlot;
+ 
+     // The read-ahead members are used with the context lock held.
+-    void FillReadAhead(uint64_t position);
+-    ssize_t ReadFromReadAhead(uint64_t position, void* lpBuf, size_t uiBufSize);
++    // reads: how many to have in flight, as far as READ_AHEAD_BYTES allows
++    void FillReadAhead(uint64_t position, size_t reads);
++    ssize_t ReadFromReadAhead(uint64_t position,
++                              void* lpBuf,
++                              size_t uiBufSize,
++                              size_t readsAhead);
+     void DiscardReadAhead();
+     static void OnReadAhead(int err, struct nfs_context* nfs, void* data, void* privateData);
+ 
+@@ -257,6 +261,8 @@ namespace XFILE
+     std::deque<std::unique_ptr<ReadAheadSlot>> m_readAhead;
+     // where the last read of a whole chunk ended
+     std::optional<uint64_t> m_wholeChunkEnd;
++    // Hades: whole chunks read one after another, this one included
++    unsigned int m_chunksInRow{0};
+     // reads were left to libnfs when it failed to answer them, as on a failed connection
+     bool m_readsLeftToLibnfs{false};
+   };
+diff --git a/xbmc/filesystem/test/TestNfsFile.cpp b/xbmc/filesystem/test/TestNfsFile.cpp
+index cc197e0569970e6ba2d525fd6540c832537a2c1f..0931fdbd3626d7b749d605246a7262645838f651 100644
+--- a/xbmc/filesystem/test/TestNfsFile.cpp
++++ b/xbmc/filesystem/test/TestNfsFile.cpp
+@@ -451,6 +451,10 @@ TEST_F(TestNfsRead, ReadsInWholeChunksKeepReadsInFlight)
+   ASSERT_TRUE(ReadAndCheck(file, chunk));
+   EXPECT_EQ(0, file.InFlight());
+ 
++  // Hades: nor are the first few in a row, as of a video read in several places
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  ASSERT_TRUE(ReadAndCheck(file, chunk));
++  EXPECT_EQ(0, file.InFlight());
+   ASSERT_TRUE(ReadAndCheck(file, chunk));
+   EXPECT_GT(file.InFlight(), 0);
+ 
