@@ -1,53 +1,81 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# held_sound_src.py <Kodi tree>: in the source (taking what has the focus needs Kodi's GUI), that a repeat of a held key
-# plays its click only when it changed what one sees (issue #49, xbmc/input/HeldActionSound.h): in
-# CInputManager::ExecuteInputAction(), the held branch takes the state before the action and plays the sound only when
-# HeldActionPlaysSound() says so with the state after it; the first press still plays it before the action, as Kodi;
-# and the state reads a list's selected item and any other control's description. It was: "if (bResult && gui)", a
-# click for every repeat taken. Prints FAIL lines and HELD-SOUND-SRC PASSED or FAILED (n) last.
-import os
+# The timing cases run in held_sound_test.cpp. Check the GUI wiring separately.
+from pathlib import Path
 import re
 import sys
 
-K = sys.argv[1]
+tree = Path(sys.argv[1]) / 'xbmc'
 fails = []
 
 
-def need(cond, text):
-    if not cond:
-        fails.append(text)
-        print('FAIL: ' + text)
+def need(test, reason):
+    if not test:
+        fails.append(reason)
+        print('FAIL: ' + reason)
 
 
-src = open(os.path.join(K, 'xbmc/input/InputManager.cpp'), encoding='utf-8').read()
-at = src.find('bool CInputManager::ExecuteInputAction(const CAction& action)')
-need(at >= 0, 'CInputManager::ExecuteInputAction() is there')
-body = src[at:src.find('\n}\n', at)] if at >= 0 else ''
-held = body[body.find('if (action.GetHoldTime())'):body.find('  else\n')]
-need('if (action.GetHoldTime())' in body, 'the held branch is there')
-b = held.find('before =')
-o = held.find('bResult = g_application.OnAction(action);')
-p = held.find('PlayActionSound(action)')
-need(0 <= b < o, 'the held branch takes the state before the action')
-need(re.search(r'HeldActionPlaysSound\(bResult,\s*before,\s*GuiFocus\(\*gui\)\)', held) is not None,
-     'the held branch plays the sound only as HeldActionPlaysSound() says, with the state after the action')
-need(0 <= o < p, 'the held branch plays it after the action')
-need(re.search(r'if \(bResult && gui\)\s*\n\s*gui->GetAudioManager\(\)\.PlayActionSound', held) is None,
-     'no click for every repeat taken (the rule before)')
-rest = body[body.find('  else\n'):]
-need(rest.find('PlayActionSound(action)') >= 0 and
-     rest.find('PlayActionSound(action)') < rest.find('bResult = g_application.OnAction(action);'),
-     'the first press still plays its sound before the action')
-fn = src[src.find('KODI::INPUT::GuiFocusState GuiFocus(CGUIComponent& gui)'):]
-fn = fn[:fn.find('\n}\n')]
-need('GetActiveWindowOrDialog()' in fn, 'the state has the window or dialog on top')
-need('GetFocusedControl()' in fn, 'the state has the control with the focus')
-need(re.search(r'dynamic_cast<const CGUIBaseContainer\*>\(control\)\)\s*\n\s*state\.item = list->GetSelectedItem\(\);', fn)
-     is not None, 'the state of a list is its selected item')
-need('state.text = control->GetDescription();' in fn, 'the state of any other control is what it shows')
-need(re.search(r'std::unique_lock<CCriticalSection> lock\(winSystem->GetGfxContext\(\)\);', fn) is not None,
-     'the state is taken under the lock of the graphics context, as the window manager reads its windows')
+def body(text, marker):
+    start = text.find(marker)
+    need(start >= 0, marker + ' is missing')
+    return text[start:text.find('\n}\n', start)] if start >= 0 else ''
+
+
+def ordered(text, *items):
+    offset = 0
+    for token in items:
+        pos = text.find(token, offset)
+        if pos < 0:
+            return False
+        offset = pos + len(token)
+    return True
+
+
+src = (tree / 'input/InputManager.cpp').read_text()
+focus = body(src, 'CGUIControl* FocusedControl(')
+need(ordered(focus, 'GetActiveWindowOrDialog()', 'GetWindow(id)', 'GetFocusedControl()'),
+     'current window and focused control')
+state = body(src, 'KODI::INPUT::GuiFocusState GuiFocus(')
+need(ordered(state, 'FocusedControl(gui, state.window)', 'state.control = control;',
+             'state.controlId = control->GetID();'), 'control identity')
+need(re.search(r'list = dynamic_cast<CGUIBaseContainer\*>\(control\);\s*if \(list\)\s*'
+               r'state.item = list->GetSelectedItem\(\);', state), 'list selection')
+need('state.text = control->GetDescription();' in state, 'non-list control description')
+execute = body(src, 'bool CInputManager::ExecuteInputAction(')
+held, split, first = execute.partition('\n  else\n')
+need(split and 'if (action.GetHoldTime())' in held, 'held branch')
+lock = 'std::unique_lock<CCriticalSection> lock(winSystem->GetGfxContext());'
+need(ordered(held, lock, 'before = GuiFocus(*gui, list);', 'origin = list->SoundPosition();',
+             '\n    }', 'bResult = g_application.OnAction(action);', lock,
+             'const auto after = GuiFocus(*gui, list);'), 'both observations under separate graphics locks')
+need('play = KODI::INPUT::HeldActionPlaysSound(bResult, before, after);' in held,
+     'only a handled change can click')
+need(not re.search(r'play\s*=\s*bResult\s*;|if\s*\(bResult && gui\)\s*gui->GetAudioManager', held),
+     'no unconditional click on handled repeats')
+need(ordered(held, 'if (play && list && before.window == after.window && before.control == after.control',
+             'before.controlId == after.controlId && before.item != after.item', 'list->HeldSound().Arm(',
+             'play = false;', 'if (play)\n      gui->GetAudioManager().PlayActionSound(action);')
+     and held.count('PlayActionSound(') == 1, 'changed selection defers its one click')
+need(ordered(first, 'm_pendingListSound.store(0', 'PlayActionSound(action)',
+             'bResult = g_application.OnAction(action);'), 'first press still clicks before the action')
+present = body(src, 'void CInputManager::OnGuiPresented()')
+need(ordered(present, 'if (!m_pendingListSound.load(', lock, 'FocusedControl(*gui, window)',
+             'list->IsVisible() && list->HasFocus()', 'HeldSound().Presented(', '\n  }',
+             'if (action)', 'PlayActionSound(CAction(action))'), 'sound after draw and outside the graphics lock')
+for name in ('GUIBaseContainer', 'GUIPanelContainer'):
+    source = (tree / ('guilib/' + name + '.cpp')).read_text()
+    render = body(source, 'void C' + name + '::Render()')
+    need(ordered(render, 'SetClipRegion(', 'RenderItem(', 'm_heldSound.Pending()',
+                 'm_heldSound.Draw(SoundPosition(), m_scroller.GetValue(), m_layout->Size(m_orientation))',
+                 'RestoreClipRegion()'), name + ' samples a drawn row')
+    if name == 'GUIBaseContainer':
+        for method in ('Reset', 'SetFocus'):
+            need('m_heldSound.Cancel();' in body(source, 'void C' + name + '::' + method + '('),
+                 'cancel on ' + method)
+render = body((tree / 'application/Application.cpp').read_text(), 'void CApplication::Render()')
+need(ordered(render, 'ForEachView(', 'GetGfxContext().Flip(', 'if (guiWillRender && hasRendered)',
+             'GetInputManager().OnGuiPresented();') and render.count('OnGuiPresented()') == 1,
+     'one decision per rendered GUI frame after presentation')
 print('HELD-SOUND-SRC ' + ('FAILED (%d)' % len(fails) if fails else 'PASSED'))
 sys.exit(1 if fails else 0)
