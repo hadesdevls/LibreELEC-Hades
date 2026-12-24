@@ -28,8 +28,9 @@
 # HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the player makes the
 # output picture (stage greyramp), the black lifted in the pixels of standard output (stage blacklift), brighter than
 # mastered in standard output, its pixels and its level 1 block (stage brighter), HDR10 mapped scene by scene and the
-# trades a viewer can ask for (stage dtm), the picture drawn aside for Kodi's video analyser (stage scopeaside), how many
-# passes draw a frame of Dolby Vision, and that those left out change no byte (stage passes).
+# trades a viewer can ask for (stage dtm), the picture drawn aside for Kodi's video analyser (stage scopeaside), a look
+# at the picture of a frame that goes out natively, composed or drawn aside (stage preview), how many passes draw a
+# frame of Dolby Vision, and that those left out change no byte (stage passes).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -52,7 +53,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside passes"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -2797,6 +2798,37 @@ stage_scopeaside() {
     else rg_item "scopeaside-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
     rg_rm "$RG_W/mut/scopeaside-$name" "$O/m-$name"
   done
+}
+
+# A look at the picture of a frame of native Dolby Vision (a preview for a phone, a thumbnail) against the video that
+# nobody looks at (preview_test.c): the frame composed for it, and the picture drawn aside, over the pictures of the
+# stream one after another. Every byte of the raster, the metadata among them.
+stage_preview() {
+  local K L F O v m want n o text
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  [ -f "$DATA/p1200/meta.bin" ] || { rg_item preview FAILED "no pictures (stage data)"; return 1; }
+  O=$RG_W/preview; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/preview_test.c" "$O/t" "$SRC" ||
+    { rg_item preview FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/preview.log" gpu nice -n 19 timeout 2400 "$O/t" "$DATA"
+  grep -a -E '^(ok:|FAIL:)' "$O/preview.log"
+  v=$(rg_pass "$O/preview.log" '^PASSED: 0 failed$')
+  rg_item preview "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/preview.log") checks"
+  while IFS=';' read -r m want text; do
+    if mutant "preview-$m" "$TS/mut-preview-$m.py" dvbridge_render.c &&
+      rg_bridge "$RG_W/mut/preview-$m" "$L" "$F" "$TS/preview_test.c" "$O/$m" "$SRC"; then
+      rg_log "$O/$m.log" gpu nice -n 19 timeout 2400 "$O/$m" "$DATA"
+      n=$(grep -a -c -E "^FAIL: ($want):" "$O/$m.log")
+      o=$(grep -a '^FAIL:' "$O/$m.log" | grep -a -c -v -E "^FAIL: ($want):")
+      if [ "$n" = "$(echo "$want" | tr '|' '\n' | wc -l)" ] && [ "$o" = 0 ] && grep -a -q '^FAILED: ' "$O/$m.log"; then
+        rg_item "preview-mutant-$m" PASSED "$text: caught, the $n checks that it must fail and no other"
+      else rg_item "preview-mutant-$m" FAILED "$text: $n of the checks that it must fail, $o others"; fi
+    else rg_item "preview-mutant-$m" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/preview-$m"
+  done <<'M'
+cover;native-composed|native-base-composed|native-step1-composed|native-step2-composed|scaled-composed|converted-composed;a composed frame with nothing over it sent as one with something over its bars
+aside;native-aside|native-step1-aside|scaled-aside|low-latency-aside|converted-aside;the picture drawn aside leaves the main renderer at its level
+M
 }
 
 # How many passes draw a frame of Dolby Vision directly, and that those left out change no byte (passes_test.c): the
