@@ -20,6 +20,7 @@ def method(s,name):
     return re.sub(r'(?:CWinSystemGbmGLESContext|CDVBridgeGLES)::','',v[0])
 def emit(s): print(s.replace("std::chrono::steady_clock::now()", "t"))
 emit(r'''
+#include "xbmc/windowing/gbm/GPUClockRaise.h"
 #include "xbmc/windowing/gbm/GpuDisjoint.h"
 #include "xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h"
 #include "xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
@@ -104,6 +105,16 @@ struct Window {
     late=late||m_upscaleDisabled; // (never after the upscaler)
     ++taken;
   }
+  // a higher clock of the GPU first (GPUPOWER::CGPUPowerProfile::Waits()): what is answered, and what was told
+  KODI::CLOCK_FIRST::Answer clock=KODI::CLOCK_FIRST::Answer::NO;
+  unsigned clockAsked=0,clockTold=0,clockBehind=0;double clockLate=-1,clockMs=0;
+  KODI::CLOCK_FIRST::Answer ClockFirst(GPUPOWER::PaceReport::From from,bool down,bool behind,double part,double ms){
+    if(from!=GPUPOWER::PaceReport::From::UPSCALER)std::abort();
+    ++(down?clockAsked:clockTold);clockBehind+=!down&&behind;clockLate=part;clockMs=ms;
+    return down?clock:KODI::CLOCK_FIRST::Answer::NO;
+  }
+  KODI::UPSCALER::PaceRun m_upscalePace;
+  KODI::CLOCK_FIRST::CHold m_upscaleHold;
   void ConversionTimesDisjoint(){}
   void ConversionPassTimes(bool, std::chrono::steady_clock::time_point){}
   bool GpuDisjointLost(CGpuDisjoint::Reader& r) {
@@ -139,6 +150,7 @@ emit(method(f,'Hdr10AdaptStatsLog'))
 emit(method(f,'UpscaleStatsLog'))
 if 'time_point now)' in method(f,'UpscaleStatsLog'):
     emit('void UpscaleStatsLog(bool end) { UpscaleStatsLog(end, t); }')
+emit(method(f,'UpscaleTimed'))
 emit(method(f,'Hdr10AdaptTimerCollect').replace('!m_glGetQueryObjectuivEXT','!m_glGetQueryObjectuivEXT_ok').replace("m_glGetQueryObjectuivEXT(","Ready("))
 one_line=lambda s: re.sub(r',\s+bool',', bool',s)
 mark=one_line(method(f,'Hdr10AdaptTimerMark'))
@@ -148,7 +160,7 @@ if "bool upscaled," in mark:
 emit(mark[:mark.index('  if (!m_hdr10AdaptTimersMade)')]+mark[mark.index('  auto& timer ='):])
 plain=method(f,'RenderPlainMapping')
 emit("void draw(double ms,bool adaptedPicture, bool prepared=true, bool copied=true){")
-emit("const bool mapped=prepared; m_dvConvertMapping.enabled=adaptedPicture; const unsigned serial=0; const bool sharpened=Sharpened();")
+emit("const bool mapped=prepared; m_dvConvertMapping.enabled=adaptedPicture; const unsigned serial=0; const bool extras=Sharpened();")
 emit(between(plain,'  const bool adapted =','  // Hades: the 3D LUT'))
 emit("tick+=static_cast<GLuint64>(ms*1e6+0.5);")
 final=plain[plain.index(';',plain.index('  const bool copied ='))+1:plain.index("  // Hades: the upscaler's shaders failed")]
@@ -339,6 +351,43 @@ int main(){
     slow();const bool first=w.taken==1&&!w.warnings&&!w.Sharpened();
     slow();
     check(first&&!w.late&&w.taken==1&&w.warnings==1,"the line of every 10 s takes the sharpening back first");
+  }
+  // The clock of the GPU first: while it is found out whether a higher one does, neither the sharpening nor the
+  // upscaler goes
+  {
+    using KODI::CLOCK_FIRST::Answer;
+    auto play=[](Window& w,int n,double part){
+      for(int i=0;i<n;++i){w.advance();w.draw(w.period*part,false);w.t+=40ms;}
+    };
+    for(double part:{0.9,1.6}) {
+      Window no;no.select(3);no.period=1000.0/24;unsigned at=0;
+      for(unsigned i=1;i<=600&&!at;++i){play(no,1,part);if(no.warnings)at=i;}
+      Window w;w.select(3);w.period=1000.0/24;w.clock=Answer::YES;
+      play(w,at,part);
+      const bool waits=!w.warnings&&w.clockAsked==1&&w.m_upscaleMethod==3;
+      play(w,300,0.4);
+      check(at&&no.clockAsked==1&&waits&&!w.warnings&&w.clockTold>=6&&w.clockBehind<=at/48+1&&w.clockLate==0,
+            "the clock helps: the upscaler stays, and what it takes is told every 48 pictures");
+      Window f;f.select(3);f.period=1000.0/24;f.clock=Answer::YES;
+      play(f,at,part);f.clock=Answer::NO;
+      unsigned more=0;while(!f.warnings&&more<600){play(f,1,part);++more;}
+      check(f.warnings==1&&more<=at&&f.clockAsked==2,"the clock does not help: the upscaler goes with the next window");
+      Window ever;ever.select(3);ever.period=1000.0/24;ever.clock=Answer::YES;
+      unsigned all=0;while(!ever.warnings&&all<9000){play(ever,1,part);++all;}
+      check(ever.warnings==1&&ever.clockAsked==17,"it does not wait for ever");
+      Window soon;soon.select(3);soon.period=1000.0/24;soon.clock=Answer::ASKED;
+      play(soon,at+4,part);const bool still=!soon.warnings&&soon.clockAsked==5;soon.clock=Answer::NO;play(soon,1,part);
+      check(still&&soon.warnings==1,"the clock is not known yet: asked with each picture, and it goes with the answer");
+    }
+    Window w;w.select(3);w.period=1000.0/24;w.sharpen=true;w.clock=Answer::YES;w.Sharpened();
+    auto slow=[&]{auto& s=w.m_upscaleStats;s={};s.start=w.t;s.mapped=s.timed=24;s.gpuMaxMs=50;s.gpuSumMs=24*w.period;
+      w.t+=10s;w.UpscaleStatsLog(false);};
+    slow();const bool kept=!w.taken&&!w.warnings;w.clock=Answer::NO;slow();const bool first=w.taken==1&&!w.warnings&&!w.Sharpened();slow();
+    check(kept&&first&&w.warnings==1,"the clock before the sharpening, and that before the upscaler");
+    // one long start is no reason for it
+    Window one;one.select(3);one.period=20;auto& s=one.m_upscaleStats;
+    s.start=one.t;s.mapped=s.timed=24;s.gpuMaxMs=500;s.gpuSumMs=500+23*4;one.t+=10s;one.UpscaleStatsLog(false);
+    check(!one.warnings&&one.clockAsked==0,"one long start asks for nothing");
   }
   {
     Driver d;std::string why;

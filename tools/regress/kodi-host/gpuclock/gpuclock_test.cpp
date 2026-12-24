@@ -8,14 +8,23 @@
 //            measured to help; undone where it is not, or where more pictures are late than before; once a video
 //   step     DVStepDown.h: the fidelity waits while a higher clock may help, goes down with the next window once it
 //            does not, never waits longer than its limit, and does as before where nobody asks it to wait
+//   others   the same for the levels under menus (DVGuiStep.h, DVGuiLevel.h) and for HDR over the transport of Dolby
+//            Vision (HDR10TunnelGuard.h), and none of them, nor any picture more, where no higher clock may help
+//   waits    CGPUPowerProfile::Waits(), in real time, with what is taken from a picture that Kodi draws
+//            (PictureExtras.h, CMeter): the sharpness stays where the clock was low and a higher one keeps up; on
+//            another GPU, with the setting off, or with the clock high already it goes with the picture of before
 //   gpu      GPUPowerProfile.h, CGPUPowerProfile with its thread, in real time, on a GPU made of the files that amdgpu
 //            has in sysfs (a Radeon 780M: 800 MHz at "auto", 2700 at "high", no power profiles; and one with them):
 //            what is written, the record for a Kodi that ends without undoing it, and that everything goes back at
 //            the end, at a pause, and where it does not help; nothing written, nor read, for a video that keeps up,
 //            with the setting off, on another driver's GPU or over someone else's choice
 // Prints FAIL lines and "ALL PASSED: N checks".
+#include "cores/VideoPlayer/VideoRenderers/PictureExtras.h"
 #include "windowing/gbm/DVConvertStep.h"
+#include "windowing/gbm/DVGuiLevel.h"
+#include "windowing/gbm/DVGuiStep.h"
 #include "windowing/gbm/GPUPowerProfile.h"
+#include "windowing/gbm/HDR10TunnelGuard.h"
 
 #include <chrono>
 #include <cstdio>
@@ -301,6 +310,80 @@ static void Step()
   }
 }
 
+static void Others()
+{
+  using Pace = CDVStepDown::Pace;
+  constexpr double PERIOD = 1000.0 / 47.952;
+  constexpr uint64_t FORMAT = 1ull << 63 | 7;
+  // the frames with menus of a GPU that takes 22.3 ms for them at the level of the others: the windows until they go
+  // down, and how many of them it was told to wait in
+  const auto levels = [&](auto& step, auto measured, auto changed, int windows, bool hold)
+  {
+    int ended = 0, held = 0;
+    for (int i = 0; i < 200 + 48 * windows && ended < windows; ++i)
+    {
+      const auto s = measured(step, hold);
+      if (s.frames == 0)
+        continue;
+      ++ended;
+      Expect(!s.held || s.behind, "others: held for frames that keep up");
+      held += s.held;
+      if (changed(s))
+        return std::pair(ended, held);
+    }
+    return std::pair(0, held);
+  };
+  const auto guiStep = [&](CDVGuiStep& s, bool hold)
+  {
+    s.Presented(FORMAT, 0, 0xf, s.Level(FORMAT, 0, 0xf, PERIOD), true, Pace::WAITING, PERIOD);
+    return s.Measured(FORMAT, 0, 0xf, s.Level(FORMAT, 0, 0xf, PERIOD), 22.3, PERIOD, Pace::WAITING, hold);
+  };
+  const auto guiLevel = [&](CDVGuiLevel& s, bool hold)
+  {
+    s.Presented(FORMAT, 0, s.Level(FORMAT, 0, PERIOD), true, Pace::WAITING, PERIOD);
+    return s.Measured(FORMAT, 0, s.Level(FORMAT, 0, PERIOD), 2, 22.3, PERIOD, Pace::WAITING, hold);
+  };
+  const auto stepped = [](const CDVGuiStep::Step& s) { return s.changed; };
+  const auto levelled = [](const CDVGuiLevel::Step& s) { return s.change != CDVGuiLevel::Change::NONE; };
+  using R2 = std::pair<int, int>;
+  {
+    CDVGuiStep a, b, c;
+    Expect(levels(a, guiStep, stepped, 40, false) == R2(1, 0), "others: menus: the step of before");
+    Expect(levels(b, guiStep, stepped, 40, true) == R2(17, 16), "others: menus: the step does not wait, or for ever");
+    Expect(levels(c, guiStep, stepped, 3, true) == R2(0, 3) && levels(c, guiStep, stepped, 1, false) == R2(1, 0),
+           "others: menus: the step does not go down with the next window");
+    CDVGuiLevel d, e, f;
+    Expect(levels(d, guiLevel, levelled, 40, false) == R2(1, 0), "others: menus: the level of before");
+    Expect(levels(e, guiLevel, levelled, 40, true) == R2(17, 16), "others: menus: the level does not wait, or for ever");
+    Expect(levels(f, guiLevel, levelled, 3, true) == R2(0, 3) && levels(f, guiLevel, levelled, 1, false) == R2(1, 0),
+           "others: menus: the level does not go down with the next window");
+  }
+  // HDR over the transport of Dolby Vision: the frame that gives it up
+  using Guard = HDR10_TUNNEL::CHdr10TunnelGuard;
+  const auto gives = [&](bool help, int frames, double ms, int& holds, int& ended)
+  {
+    Guard g;
+    for (int i = 0; i < frames; ++i)
+    {
+      const bool trip = g.Frame(ms, PERIOD);
+      const bool hold = g.Hold(help);
+      holds += hold;
+      ended += !hold && g.Ended();
+      if (trip && !hold)
+        return i + 1;
+    }
+    return 0;
+  };
+  int holds = 0, ended = 0;
+  const int before = static_cast<int>(Guard::WARMUP + Guard::WINDOW);
+  Expect(gives(false, 5000, 19.0, holds, ended) == before && holds == 0 && ended == 0, "others: the tunnel of before");
+  Expect(gives(true, 5000, 19.0, holds, ended) == before + 16 * static_cast<int>(Guard::WINDOW) && holds == 16,
+         "others: the tunnel does not wait, or for ever: " + std::to_string(holds));
+  holds = ended = 0;
+  Expect(gives(true, 30 + 90 * 5, 9.0, holds, ended) == 0 && holds == 0 && ended == 5,
+         "others: a tunnel that keeps up is held, or says nothing");
+}
+
 static void Clocks()
 {
   Expect(HighestSclk("0: 800Mhz *\n1: 1100Mhz \n2: 2700Mhz \n") == 2700u, "clock: the highest of three levels");
@@ -330,7 +413,8 @@ struct Gpu
   static std::string Profile() { return std::string(DEVICE) + "/pp_power_profile_mode"; }
   std::string preference{"0"};
 
-  bool High() { return files[Level()] == "high\n" || preference == "5"; }
+  bool fast{false}; //!< its clock is high already, whoever raised it
+  bool High() { return fast || files[Level()] == "high\n" || preference == "5"; }
   Files Calls()
   {
     Files f;
@@ -509,6 +593,10 @@ static void OnGpu(const char* name)
   {
     wanted.raise = false;
     Player p(gpu, wanted);
+    // (what goes down with its first window asks before anything was reported: nothing is waited for)
+    PaceReport first = R(1.0, 40.0, true);
+    first.lowers = true;
+    Expect(p.power->Waits(first) == KODI::CLOCK_FIRST::Answer::NO, n + ": the first question waits");
     p.Play(4.0);
     Expect(gpu.Writes().empty() && !p.power->MayHelp(), n + ": " + gpu.Writes());
   }
@@ -574,6 +662,65 @@ static void OnGpu(const char* name)
     std::this_thread::sleep_for(900ms);
     Expect(gpu.Writes() == BACK && !gpu.Record(), n + ": after its last picture: " + gpu.Writes());
   }
+  else if (n.rfind("sharpened", 0) == 0)
+  {
+    // Kodi's own shaders draw it, with a picture every 5 ms (a refresh): sharpened, they do not do at the low clock
+    using KODI::PICTURE_EXTRAS::Extra;
+    constexpr double PERIOD = 1000.0 / 47.952;
+    if (is("sharpened, the clock does not help"))
+      gpu.helps = false;
+    if (is("sharpened, the clock is high"))
+      gpu.fast = true, gpu.helps = false;
+    if (is("sharpened, another driver"))
+      gpu.driver = "nvidia";
+    if (is("sharpened, setting off"))
+      wanted.raise = false;
+    Player p(gpu, wanted);
+    KODI::PICTURE_EXTRAS::CMeter meter;
+    int asked = 0;
+    meter.AskBefore(
+        [&](const KODI::CHROMA::CStepDown::Window& w, bool down)
+        {
+          PaceReport r = R(static_cast<double>(w.over) / w.frames, w.averageMs, w.behind);
+          r.from = PaceReport::From::EXTRAS;
+          r.lowers = down;
+          const auto answer = p.power->Waits(r);
+          asked += answer == KODI::CLOCK_FIRST::Answer::ASKED;
+          return answer;
+        });
+    meter.Start(KODI::PICTURE_EXTRAS::CMeter::Measure::GPU_TIME);
+    meter.Has(false, true);
+    int taken = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 1200 && !taken; ++i)
+    {
+      std::this_thread::sleep_until(start + i * 5ms);
+      bool high;
+      {
+        std::unique_lock l(gpu.lock);
+        high = gpu.High() && gpu.helps;
+      }
+      // (late in one picture of four: the window of before decides, not one alone)
+      if (meter.Timed(!high && i % 4 == 0 ? 18.0 : 9.0, PERIOD))
+        taken = i + 1;
+    }
+    const int before = 3 * 48; // the first SKIP pictures, and two windows
+    const std::string what = n + ": taken with picture " + std::to_string(taken) + ", asked " + std::to_string(asked) +
+                             ", " + gpu.Writes();
+    if (is("sharpened"))
+    {
+      Expect(!taken && gpu.Writes() == RAISED && gpu.Said("raised, it helps") && !p.power->MayHelp(), what);
+      p.power->VideoEnded();
+      std::this_thread::sleep_for(200ms);
+      Expect(gpu.Writes() == BACK && !gpu.Record(), n + ": after the video: " + gpu.Writes());
+    }
+    else if (is("sharpened, the clock does not help"))
+      Expect(taken > before && gpu.Writes() == BACK && gpu.Said("raised, it does not help"), what);
+    else if (is("sharpened, the clock is high"))
+      Expect(taken >= before && taken < before + 48 && gpu.Writes().empty(), what);
+    else
+      Expect(taken == before && asked == 0 && gpu.Writes().empty(), what);
+  }
   else if (is("ended without undoing it"))
   {
     // the record of a Kodi that was killed: the next one undoes it, before any video
@@ -592,12 +739,15 @@ int main()
   Window();
   Rule();
   Step();
+  Others();
   Clocks();
   std::vector<std::thread> runs;
   for (const char* name : {"helps", "does not help", "paused", "the next video keeps up",
                            "the next video is judged anew", "keeps up", "setting off",
                            "another driver", "someone else's level", "with profiles", "profiles turned off by hand",
-                           "the bridge", "ended without undoing it"})
+                           "the bridge", "ended without undoing it", "sharpened",
+                           "sharpened, the clock does not help", "sharpened, the clock is high",
+                           "sharpened, another driver", "sharpened, setting off"})
     runs.emplace_back(OnGpu, name);
   for (auto& run : runs)
     run.join();

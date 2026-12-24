@@ -94,9 +94,26 @@ need(re.search(r'if \(sharpened && !SharpEnd\(\)\)\s+draw\(\);', body(r, 'bool C
      'a copy that fails: the picture drawn as it is')
 need(re.search(r'm_chromaEdgesFailed = true;\s+m_chroma\.WantEdges\(false\);', r) is not None,
      'a chroma shader that is not made with its edges: made without them')
-need('if (method != 0 && m_bridgeExtras.Any() &&' in body(w, 'void CWinSystemGbmGLESContext::UpscaleStatsLog(') and
+need('else if (method != 0 && m_bridgeExtras.Any() &&' in body(w, 'void CWinSystemGbmGLESContext::UpscaleStatsLog(') and
      body(w, 'void CWinSystemGbmGLESContext::UpscaleStatsLog(').find('m_bridgeExtras.Any()') <
      body(w, 'void CWinSystemGbmGLESContext::UpscaleStatsLog(').find('DisableUpscaler('), 'they go before the upscaler')
+
+# ---- the clock of the GPU goes before any of it (GPUPOWER::CGPUPowerProfile::Waits(): amdgpu alone)
+conf = body(r, 'bool CLinuxRendererGLES::Configure(')
+need(0 < conf.find('m_chroma.AskBefore(window->ClockBefore(From::CHROMA));') < conf.find('m_chroma.Start(') and
+     0 < conf.find('m_extras.AskBefore(window->ClockBefore(From::EXTRAS));') < conf.find('m_extras.Start('),
+     'the clock before the chroma, the bands, the sharpness and the colour that this renderer draws')
+need(re.search(r'm_bridgeExtras\.AskBefore\(ClockBefore\(GPUPOWER::PaceReport::From::EXTRAS\)\);\s+m_bridgeExtras\.Start\(',
+               body(w, 'void CWinSystemGbmGLESContext::PictureExtrasStart(')) is not None, '... and that the bridge draws')
+times = body(w, 'void CWinSystemGbmGLESContext::DVGpuTimerCollect(')
+need(times.count('timer.paced ? timer.pace : DVStepPace(), hold);') == 2 and
+     'const bool hold = m_gpuPower && m_gpuPower->MayHelp();' in times and
+     'GpuPowerGuiPace(GPUPOWER::PaceReport::From::GUI_LEVEL, step);' in times and
+     'GpuPowerGuiPace(GPUPOWER::PaceReport::From::GUI, step);' in times,
+     '... and before the levels of the frames with GUI elements')
+guard = body(w, 'void CWinSystemGbmGLESContext::Hdr10TunnelGuardFrame(')
+need(0 < guard.find('m_hdr10TunnelGuard.Hold(m_gpuPower->MayHelp())') < guard.find('if (holds)\n      return;') <
+     guard.find('m_hdr10TunnelSlowTold = true;'), '... and before HDR over the tunnel is given up')
 info = body(w, 'std::string CWinSystemGbmGLESContext::PictureExtrasInfo(') or w[w.find('PictureExtrasInfo('):][:4000]
 need(all('hades.video.' + n in w for n in ('bands', 'edges', 'sharpness', 'stretch')), 'the player information says them')
 need('info.stretched = ours && stretch != 1.0;' in take, '... and the stretch only of a picture that has it')

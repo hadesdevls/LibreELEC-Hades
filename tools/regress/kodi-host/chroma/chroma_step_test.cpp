@@ -367,10 +367,91 @@ void TestEdges()
     Check(forced.Edges() == (static_cast<Filter>(f) == Filter::LANCZOS3), "a forced filter: with Lanczos 3 alone");
   }
 }
+
+// a higher clock of the GPU goes before the filter (AskBefore())
+void TestClockFirst()
+{
+  using KODI::CLOCK_FIRST::Answer;
+  const double p = 41.7;
+  struct Run
+  {
+    int down = 0; // the picture that takes the filter down, from 1
+    int told = 0, asked = 0;
+  };
+  // pictures of ms each until the filter goes down, answered that; timed, or by the refreshes that they miss
+  const auto run = [&](std::function<Answer(int)> answer, double ms, int most, bool timed)
+  {
+    CStepDown s;
+    Run r;
+    if (answer)
+      s.AskBefore(
+          [&](const CStepDown::Window& w, bool down)
+          {
+            ++r.told;
+            r.asked += down;
+            Check(w.frames > 0 && (!down || w.behind), "told of a window that ended, and of what it found");
+            return down ? answer(r.asked) : Answer::YES;
+          });
+    s.Start(-1, timed ? CStepDown::Measure::GPU_TIME : CStepDown::Measure::MISSED_REFRESHES);
+    for (int i = 1; i <= most && !r.down; ++i)
+      if (timed ? s.Timed(ms, p) : s.Presented(ms > p, p))
+        r.down = i;
+    return r;
+  };
+  for (const bool timed : {true, false})
+  {
+    const std::string how = timed ? " (timed)" : " (refreshes)";
+    const double slow = timed ? 0.9 * p : 2 * p;
+    const Run none = run(nullptr, slow, 5000, timed);
+    const Run no = run([](int) { return Answer::NO; }, slow, 5000, timed);
+    Check(none.down == 48 * 3 && no.down == none.down && no.asked == 1,
+          "nothing to wait for: down with the picture of before" + how);
+    // 16 windows more, and no more
+    const Run yes = run([](int) { return Answer::YES; }, slow, 5000, timed);
+    Check(yes.down == none.down + 16 * 48 && yes.asked == 17, "it waits, and not for ever" + how);
+    const Run some = run([](int n) { return n <= 3 ? Answer::YES : Answer::NO; }, slow, 5000, timed);
+    Check(some.down == none.down + 3 * 48, "the clock does not help: down with the next window" + how);
+    // the clock is not known yet: asked again with the next picture, with the same window
+    const Run late = run([](int n) { return n <= 5 ? Answer::ASKED : Answer::NO; }, slow, 5000, timed);
+    Check(late.down == none.down + 5 && late.asked == 6, "it is not low: down 5 pictures later" + how);
+    const Run never = run([](int) { return Answer::ASKED; }, slow, 5000, timed);
+    Check(never.down == none.down + 48, "no answer: waited for 48 pictures and no more" + how);
+    const Run fast = run([](int) { return Answer::YES; }, 1.0, 480, timed);
+    Check(!fast.down && fast.told == 9 && fast.asked == 0, "a video that keeps up: told of its windows" + how);
+  }
+  // the windows waited for are in a row: one that keeps up between them begins the count again
+  CStepDown s;
+  int asked = 0;
+  s.AskBefore(
+      [&](const CStepDown::Window&, bool down)
+      {
+        asked += down;
+        return Answer::YES;
+      });
+  s.Start();
+  Feed(s, CStepDown::SKIP, 1.0, p);
+  bool down = false;
+  for (int i = 0; i < 5; ++i)
+    down = Feed(s, 48 * 13, 0.9 * p, p) || Feed(s, 48, 1.0, p) || down;
+  Check(!down && asked == 5 * 12, "13 slow windows and one that keeps up, five times: never down (" +
+                                      std::to_string(asked) + ")");
+  // the first window ended early (it cannot keep up whatever comes): the next is a whole one, and nothing is lost of it
+  CStepDown e;
+  int windows = 0;
+  e.AskBefore([&](const CStepDown::Window&, bool) { return ++windows == 1 ? Answer::YES : Answer::NO; });
+  e.Start();
+  Feed(e, CStepDown::SKIP, 1.0, p);
+  int at = 0;
+  for (int i = 1; i <= 500 && !at; ++i)
+    if (e.Timed(20 * p, p))
+      at = i;
+  Check(windows == 2 && at == 12 + 48, "a window that ended early, and a whole one after it: " + std::to_string(at));
+}
 } // namespace
 
 int main()
 {
+  TestClockFirst();
   TestShift();
   TestEdges();
   TestStart();

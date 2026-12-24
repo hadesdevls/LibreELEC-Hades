@@ -107,7 +107,7 @@ need(re.search(r'if \(upscaling && m_convStep\.Measuring\(\)\)\n\s*stepLevel = 0
 need(rc.count('Hdr10AdaptTimerMark(false);') == 2 and rc.count('UpscaleStatsLog(false);') == 2 and
      'Hdr10AdaptTimerCollect();' in rc and
      'Hdr10AdaptTimerMark(true, false, upscaling, sharpened && BridgeExtrasNew(serial));' in rc and
-     re.search(r'if \(timer\.upscaled\)\s+record\(m_upscaleStats\);',
+     re.search(r'if \(timer\.upscaled\)\s+UpscaleTimed\(ms, period\);',
                body(w, 'void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect(')) is not None,
      'its pictures are timed as the upscaler\'s, which is turned off where they take too long')
 need('return ConversionComposerCCM();' in body(w, 'bool CWinSystemGbmGLESContext::ConversionComposesCCM() const'),
@@ -157,8 +157,7 @@ need('const bool measured = overlayFree && !still && !upscaling;' in rd and
 need('upscaling && m_dvFrame);' in rd and
      re.search(r'\+\+\(m_dvFrame \? m_upscaleStats\.mapped : m_upscaleStats\.notMapped\);\n\s*UpscaleStatsLog\(false\);',
                rd) is not None and
-     re.search(r'if \(timer\.upscaled\)\n\s*\{\n\s*\+\+m_upscaleStats\.timed;[^}]*'
-               r'm_upscaleStats\.slow\.Add\(ms, DVRefreshPeriodMs\(\)\);\n\s*\}',
+     re.search(r'if \(timer\.upscaled\)\n\s*\{\n\s*UpscaleTimed\(ms, DVRefreshPeriodMs\(\)\);\n\s*\}',
                body(w, 'void CWinSystemGbmGLESContext::DVGpuTimerCollect(')) is not None,
      'native: its frames timed as the upscaler\'s, which is turned off where they take too long')
 
@@ -203,6 +202,9 @@ for item in ('m_conversionCopied = false;', 'm_upscaleRequested = asked != 0;',
 reset = '    m_upscaleStats = {};\n    m_upscaleConfirmOverload = false;\n'
 need(tk.count(reset) == 1, 'the next scaler starts without a peak from the previous one')
 tk = tk.replace(reset, '    m_upscaleStats = {};\n', 1)
+wait = '    m_upscalePace = {};\n    m_upscaleHold.Reset();\n'
+need(tk.count(wait) == 1, 'and what a higher clock of the GPU is judged by begins with it')
+tk = tk.replace(wait, '', 1)
 need(tk.count('timer.upscaled = false;') == 2 and
      all(f'for (auto& timer : {ring})\n      timer.upscaled = false;' in tk
          for ring in ('m_hdr10AdaptTimers', 'm_dvGpuTimers')),
