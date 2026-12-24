@@ -371,9 +371,9 @@ update_bootloader() {
 #     the storage has no room for it, nothing is touched and the screen says how much room is missing. With Secure Boot
 #     the copy of KERNEL is kept without its signature (hades_roll_strip), and going back signs it again, only with the
 #     yes of a person at the computer (hades_update_restore);
-#   - then writes $HADES_FLASH_JOURNAL on the boot partition, with the MD5 of the files of before, and removes it once
-#     the new ones are in place and right: a start that finds it (a power cut in between) puts the files of before back
-#     before it mounts the system (hades_update_recover);
+#   - then writes $HADES_FLASH_JOURNAL on the boot partition, with the MD5 of the files of before, through to the disk
+#     before any of them is touched, and removes it once the new ones are in place and right: a start that finds it (a
+#     power cut in between) puts the files of before back before it mounts the system (hades_update_recover);
 #   - writes SYSTEM in its place (the boot partition has no room for two) and KERNEL next to it, as KERNEL.new, renamed
 #     over it once it is right: the kernel of before stays until then, as the boot loader needs a kernel to start (when
 #     the boot partition has no room for KERNEL.new, nothing is touched, and the screen says how much is missing); each
@@ -455,6 +455,18 @@ hades_flash_write() {
   rm -f "$2"
   sync
   return 1
+}
+
+# $1, a file of the boot partition that is written through to the disk, takes the place of $2. The one of before is held
+# open until the rename is on the disk (sync FILE is fsync, which on a FAT ends with a flush of the disk; a plain sync
+# has none there): its clusters are free once nothing holds it, and a disk with a write cache can keep that and lose the
+# rename in a power cut. The name then leads to free clusters, and with KERNEL nothing starts that could put it right.
+hades_flash_replace() {
+  if [ -f "$2" ]; then
+    { mv -f "$1" "$2" && sync "$2" /flash; } 9<"$2"
+  else
+    mv -f "$1" "$2" && sync "$2" /flash
+  fi
 }
 
 # A line of the journal of hades_update_flash: the MD5 that it gives a file (KERNEL and SYSTEM of before; KERNEL-COPY,
@@ -600,7 +612,7 @@ hades_roll_forward() { # MD5 of the new KERNEL, of the new SYSTEM
       if [ -n "$HADES_SB_DIR" ] && [ "$(hades_md5_of "$ksrc")" = "$1" ]; then
         for try in 1 2; do
           if hades_flash_write "$ksrc" "$k.new" "$1" "Updating Kernel (signed for Secure Boot) " &&
-             mv -f "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$1" ]; then
+             hades_flash_replace "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$1" ]; then
             ok=1
             break
           fi
@@ -658,7 +670,7 @@ hades_update_restore() {
     ok=0
     for try in 1 2; do
       if [ -n "$want" ] && hades_flash_write "$src" "$k.new" "$want" "Putting back Kernel" &&
-         mv -f "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
+         hades_flash_replace "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
         ok=1
         HADES_ROLL_KERNEL=yes
         break
@@ -735,7 +747,7 @@ hades_update_flash() {
   rm -f "$HADES_FLASH_JOURNAL.new" "$k.new"
   if ! { echo "hades-update-journal 2"; echo "KERNEL $old_k"; echo "SYSTEM $old_s"; echo "KERNEL-COPY $copy_k"
          echo "NEW-KERNEL $write_k"; echo "NEW-SYSTEM $new_s"; echo "RELEASE ${rel:-LibreELEC Hades}"; } >"$HADES_FLASH_JOURNAL.new" ||
-     ! sync || ! mv -f "$HADES_FLASH_JOURNAL.new" "$HADES_FLASH_JOURNAL" || ! sync; then
+     ! sync "$HADES_FLASH_JOURNAL.new" || ! hades_flash_replace "$HADES_FLASH_JOURNAL.new" "$HADES_FLASH_JOURNAL"; then
     rm -f "$HADES_FLASH_JOURNAL.new" "$HADES_FLASH_JOURNAL"
     [ "${disk%%=*}" != "FILE" ] && mount -o remount,ro /flash
     hades_update_fail other 0 "hades-update: the update was not applied: the boot partition cannot be written"
@@ -749,7 +761,7 @@ hades_update_flash() {
     if [ -n "$HADES_SB_DIR" ]; then
       hades_sb_kernel
     else
-      hades_flash_write "$ksrc" "$k.new" "$new_k" "Updating Kernel    " && mv -f "$k.new" "$k" &&
+      hades_flash_write "$ksrc" "$k.new" "$new_k" "Updating Kernel    " && hades_flash_replace "$k.new" "$k" &&
         [ "$(hades_md5_of "$k")" = "$new_k" ]
     fi
     if [ $? = 0 ]; then
@@ -2750,7 +2762,7 @@ hades_sb_kernel() {
   local k="/flash/$IMAGE_KERNEL" want
   want=$(hades_md5_of "$HADES_SB_DIR/KERNEL.signed")
   if [ -n "$want" ] && hades_flash_write "$HADES_SB_DIR/KERNEL.signed" "$k.new" "$want" "Updating Kernel (signed for Secure Boot) " &&
-     mv -f "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
+     hades_flash_replace "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
     hades_sb_say "KERNEL is the new one, signed for this computer"
     return 0
   fi

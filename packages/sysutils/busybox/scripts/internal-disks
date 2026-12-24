@@ -660,6 +660,17 @@ make() {
     same "$from.rest" "$new.rest" && [ "$(wc -l < "$from")" = "$(wc -l < "$new")" ]
 }
 
+# replace <file> <file of before>: the first, written through already, takes the place of the other, and the rename is
+# written through. The one of before is held open until then: a FAT frees its clusters once nothing holds it, and a disk
+# with a write cache can keep that and lose the rename in a power cut (its name would lead to free clusters)
+replace() {
+  if [ -f "$2" ]; then
+    { mv -f "$1" "$2" && sync "$2" "${2%/*}"; } 9<"$2"
+  else
+    mv -f "$1" "$2" && sync "$2" "${2%/*}"
+  fi
+}
+
 # The file $1, which is in RAM, takes the place of the menu $2. A copy next to the menu: written through to
 # the device (sync FILE is fsync, which on this file system ends with a flush of the device, and whose
 # failure is told; sync -f is not used for it, because its outcome is not) and read from the device. Then the
@@ -669,7 +680,7 @@ put() {
   local t="${2%.cfg}.new"
   rm -f "$t" 2>/dev/null
   if cp "$1" "$t" 2>/dev/null && sync "$t" 2>/dev/null && on_device "$1" "$t" &&
-     mv -f "$t" "$2" 2>/dev/null && sync "$2" "${2%/*}" 2>/dev/null && on_device "$1" "$2"; then
+     replace "$t" "$2" 2>/dev/null && on_device "$1" "$2"; then
     return 0
   fi
   rm -f "$t" 2>/dev/null

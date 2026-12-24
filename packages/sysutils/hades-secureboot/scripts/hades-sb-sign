@@ -595,12 +595,20 @@ def write_checked(out, data):
     if not same:
         os.unlink(tmp)
         raise RuntimeError(tmp + " does not read back as written")
-    os.replace(tmp, out)
-    d = os.open(os.path.dirname(os.path.abspath(out)), os.O_RDONLY | os.O_DIRECTORY)
+    # The file of before is held open until the rename is on the disk: a FAT frees its clusters once nothing holds it, and
+    # a disk with a write cache can keep that and lose the rename in a power cut (its name would lead to free clusters)
+    before = os.open(out, os.O_RDONLY) if os.path.isfile(out) else None
     try:
-        os.fsync(d)
+        os.replace(tmp, out)
+        for path in (out, os.path.dirname(os.path.abspath(out))):
+            d = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(d)
+            finally:
+                os.close(d)
     finally:
-        os.close(d)
+        if before is not None:
+            os.close(before)
 
 
 def cmd_sign(a):

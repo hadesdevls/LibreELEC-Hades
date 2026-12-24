@@ -150,6 +150,17 @@ same() {
   [ -n "$a" ] && [ "$a" = "$b" ]
 }
 
+# replace <file> <file of before>: the first, written through already, takes the place of the other, and the rename is
+# written through. The one of before is held open until then: a FAT frees its clusters once nothing holds it, and a disk
+# with a write cache can keep that and lose the rename in a power cut (its name would lead to free clusters)
+replace() {
+  if [ -f "$2" ]; then
+    { mv -f "$1" "$2" && sync "$2" "${2%/*}"; } 9<"$2"
+  else
+    mv -f "$1" "$2" && sync "$2" "${2%/*}"
+  fi
+}
+
 # How the boot partition is mounted: ro, rw or none
 flash_is() {
   awk -v m="$BOOT_ROOT" '$2 == m { o = "," $4 "," } END { if (o == "") print "none"; else if (o ~ /,ro,/) print "ro"; else print "rw" }' "$MOUNTS" 2>/dev/null
@@ -181,7 +192,7 @@ efi_update() {
   for name in $todo; do
     rm -f "$dir/$name.new"
     if cp "$src/$name" "$dir/$name.new" && sync "$dir/$name.new" && same "$dir/$name.new" "$src/$name" &&
-       mv -f "$dir/$name.new" "$dir/$name" && sync "$dir/$name" "$dir" && same "$dir/$name" "$src/$name"; then
+       replace "$dir/$name.new" "$dir/$name" && same "$dir/$name" "$src/$name"; then
       say "GRUB: EFI/BOOT/$name is now the one of this system"
     elif same "$dir/$name" "$src/$name"; then
       say "GRUB: EFI/BOOT/$name is now the one of this system, but it could not all be written through"
@@ -222,7 +233,7 @@ sb_put() {
   fi
   same "$1" "$to" && return 0
   rm -f "$to.new"
-  if cp "$1" "$to.new" && sync "$to.new" && same "$to.new" "$1" && mv -f "$to.new" "$to" && sync "$to" "${to%/*}" && same "$to" "$1"; then
+  if cp "$1" "$to.new" && sync "$to.new" && same "$to.new" "$1" && replace "$to.new" "$to" && same "$to" "$1"; then
     say "Secure Boot: EFI/BOOT/$2 is now $3 of this system"
   elif same "$to" "$1"; then
     say "Secure Boot: EFI/BOOT/$2 is now $3 of this system, but it could not all be written through"
@@ -322,7 +333,7 @@ theme_update() {
     esac
     rm -f "$dir/$f.new"
     if cp "$src/$f" "$dir/$f.new" && sync "$dir/$f.new" && same "$dir/$f.new" "$src/$f" &&
-       mv -f "$dir/$f.new" "$dir/$f" && same "$dir/$f" "$src/$f"; then
+       replace "$dir/$f.new" "$dir/$f" && same "$dir/$f" "$src/$f"; then
       written=$((written + 1))
     else
       rm -f "$dir/$f.new"
@@ -401,9 +412,9 @@ menu_update() {
   # the menu of before, kept; then the new one next to it, written through and read back, and the rename
   rm -f "$MENU.old.new" "$MENU.new"
   if cp "$MENU" "$MENU.old.new" && sync "$MENU.old.new" && same "$MENU.old.new" "$MENU" &&
-     mv -f "$MENU.old.new" "$MENU.old" && sync "$MENU.old" &&
+     replace "$MENU.old.new" "$MENU.old" &&
      cp "$WORK/new" "$MENU.new" && sync "$MENU.new" && same "$MENU.new" "$WORK/new" &&
-     mv -f "$MENU.new" "$MENU" && sync "$MENU" "${MENU%/*}" && same "$MENU" "$WORK/new"; then
+     replace "$MENU.new" "$MENU" && same "$MENU" "$WORK/new"; then
     say "the GRUB menu now starts the kernel of its own partition ($uuid) in its four entries; the one of before is EFI/BOOT/grub.cfg.old"
   elif same "$MENU" "$WORK/new"; then
     say "the GRUB menu now starts the kernel of its own partition ($uuid), but it could not all be written through: look at EFI/BOOT/grub.cfg"
@@ -545,8 +556,8 @@ dma_menu() {
     return 0
   fi
   rm -f "$f.new"
-  if cp "$WORK/new" "$f.new" && sync "$f.new" && same "$f.new" "$WORK/new" && mv -f "$f.new" "$f" &&
-     sync "$f" "${f%/*}" && same "$f" "$WORK/new"; then
+  if cp "$WORK/new" "$f.new" && sync "$f.new" && same "$f.new" "$WORK/new" && replace "$f.new" "$f" &&
+     same "$f" "$WORK/new"; then
     say "${f#$BOOT_ROOT/}: the $n entries that lock the kernel down now ask for DMA translation ($DMA_WORDS)"
   elif same "$f" "$WORK/new"; then
     say "${f#$BOOT_ROOT/}: the $n entries that lock the kernel down now ask for DMA translation, but it could not all be written through"
@@ -645,8 +656,8 @@ once_menu() {
     return 0
   fi
   rm -f "$f.new"
-  if cp "$WORK/new" "$f.new" && sync "$f.new" && same "$f.new" "$WORK/new" && mv -f "$f.new" "$f" &&
-     sync "$f" "${f%/*}" && same "$f" "$WORK/new"; then
+  if cp "$WORK/new" "$f.new" && sync "$f.new" && same "$f.new" "$WORK/new" && replace "$f.new" "$f" &&
+     same "$f" "$WORK/new"; then
     say "${f#$BOOT_ROOT/} starts the system at once, for the one start that follows this update"
   else
     rm -f "$f.new"
@@ -806,7 +817,7 @@ wait_file() {
 # back, renamed over it, written through again and read back
 wait_put() {
   rm -f "$2.new"
-  if cp "$1" "$2.new" && sync "$2.new" && same "$2.new" "$1" && mv -f "$2.new" "$2" && sync "$2" "${2%/*}" &&
+  if cp "$1" "$2.new" && sync "$2.new" && same "$2.new" "$1" && replace "$2.new" "$2" &&
      same "$2" "$1"; then
     return 0
   fi
