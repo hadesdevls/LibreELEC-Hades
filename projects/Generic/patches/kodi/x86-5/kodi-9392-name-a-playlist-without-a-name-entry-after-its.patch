@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Thu, 8 Oct 2026 20:42:09 +0100
+Subject: [PATCH] [playlists][CPlayListPLS] Name a playlist without a name
+ entry after its file (#29642)
+
+Load() set the playlist's name from the file name and then cleared the
+playlist, which also clears the name, so a PLS file with no name entry
+was loaded nameless.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 133d6e3eb129f27f528151810a448310d242d9ee)
+---
+ xbmc/playlists/PlayListPLS.cpp          |  3 +--
+ xbmc/playlists/test/CMakeLists.txt      |  1 +
+ xbmc/playlists/test/TestPlayListPLS.cpp | 35 +++++++++++++++++++++++++
+ 3 files changed, 37 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/playlists/test/TestPlayListPLS.cpp
+
+diff --git a/xbmc/playlists/PlayListPLS.cpp b/xbmc/playlists/PlayListPLS.cpp
+index a70e9ac2ede58579a7512694a3140b2f6436dede..4eced014af85e538cb493b7aaf709ab8f4493e73 100644
+--- a/xbmc/playlists/PlayListPLS.cpp
++++ b/xbmc/playlists/PlayListPLS.cpp
+@@ -66,9 +66,8 @@ bool CPlayListPLS::Load(const std::string &strFile)
+ {
+   //read it from the file
+   std::string strFileName(strFile);
+-  m_strPlayListName = URIUtils::GetFileName(strFileName);
+-
+   Clear();
++  m_strPlayListName = URIUtils::GetFileName(strFileName);
+ 
+   bool bShoutCast = false;
+   if( StringUtils::StartsWithNoCase(strFileName, "shout://") )
+diff --git a/xbmc/playlists/test/CMakeLists.txt b/xbmc/playlists/test/CMakeLists.txt
+index af584c511e7bca08edf3c9da29b433e292146afc..0bae8e9258804e783600f763015bfa4ffd96c582 100644
+--- a/xbmc/playlists/test/CMakeLists.txt
++++ b/xbmc/playlists/test/CMakeLists.txt
+@@ -2,6 +2,7 @@ set(SOURCES TestPlayListASX.cpp
+             TestPlayListB4S.cpp
+             TestPlayListFactory.cpp
+             TestPlayListFileItemClassify.cpp
++            TestPlayListPLS.cpp
+             TestPlayListWPL.cpp
+             TestPlayListXML.cpp
+             TestPlayListXSPF.cpp)
+diff --git a/xbmc/playlists/test/TestPlayListPLS.cpp b/xbmc/playlists/test/TestPlayListPLS.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0dbf76338162ecda613c84d74ed0821d19ed8961
+--- /dev/null
++++ b/xbmc/playlists/test/TestPlayListPLS.cpp
+@@ -0,0 +1,35 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "filesystem/SpecialProtocol.h"
++#include "playlists/PlayListPLS.h"
++#include "utils/URIUtils.h"
++
++#include <cstdio>
++#include <fstream>
++
++#include <gtest/gtest.h>
++
++using namespace KODI;
++
++TEST(TestPlayListPLS, AnUnnamedPlayListIsNamedAfterItsFile)
++{
++  const std::string path{
++      URIUtils::AddFileToFolder(CSpecialProtocol::TranslatePath("special://temp/"), "unnamed.pls")};
++  {
++    std::ofstream file(path);
++    file << "[playlist]\nFile1=http://example.com/stream\nNumberOfEntries=1\n";
++  }
++
++  PLAYLIST::CPlayListPLS playlist;
++  EXPECT_TRUE(playlist.Load(path));
++  std::remove(path.c_str());
++
++  EXPECT_EQ(playlist.size(), 1);
++  EXPECT_EQ(playlist.GetName(), "unnamed.pls");
++}
