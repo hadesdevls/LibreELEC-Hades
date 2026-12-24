@@ -225,6 +225,11 @@ SAMPLES = {
     # Effective SDR white in cd/m2 and gamma of the last whole picture (W VideoProcessing).
     "hades.video.sdrwhite": ["20", "203", "1488", "1500"],
     "hades.video.sdrgamma": ["1.8", "2.0", "2.2", "2.4", "2.6", "2.8"],
+    # W PictureExtrasInfo(): what the picture is given besides being drawn, or why not (PictureExtras.h)
+    "hades.video.bands": ["$LOCALIZE[%d]" % n for n in range(66531, 66536)],
+    "hades.video.edges": ["$LOCALIZE[%d]" % n for n in (66536, 66533, 66534)],
+    "hades.video.sharpness": ["1.00"] + ["$LOCALIZE[%d]" % n for n in (66533, 66534, 66538)],
+    "hades.video.stretch": "$LOCALIZE[66537]",
     "hades.video.tonemap": [f"$ADDON[skin.estuary {n}]" for n in range(64572, 64578)] +
                            [f"$ADDON[skin.estuary {n}]  {name}" for n in range(64578, 64581)
                             for name in ("BT.2390 (libplacebo)", "BT.2390", "libplacebo spline", "SMPTE ST 2094-10",
@@ -1163,12 +1168,30 @@ def domain(k, lits, uses_empty):
     return vals + ["", "<another>"]
 
 
-# combinations that the code cannot make, and where it says so (each is taken out of the lists' combinations)
+# combinations that the code cannot make, where it says so, and what they are of (each is taken out of the lists'
+# combinations; a list that tests all that one is of is tried with and without each)
 FACTS = [
     ("hades.dv.vsif is hdmi14b only while the output is native Dolby Vision (W PublishPlayerInfo: set in the branch of "
-     "native output, from OutputHandover::HeldHdmi14b())",
+     "native output, from OutputHandover::HeldHdmi14b())", ("hades.dv.vsif", "hades.dv.state"),
      lambda s: s.get("hades.dv.vsif", "") != "hdmi14b" or s.get("hades.dv.state", "<a value>") in ("native", "<a value>")),
+    ("the bands are of an SDR video (PictureExtras.h Decide(): HDR is said of no other) and HDR10 is adapted, or said why "
+     "not, for one in PQ (HDR10Adapt.h Decide(): NOT_HDR10, whose Code() is empty)",
+     ("hades.video.bands", "hades.out.adapt"),
+     lambda s: not s.get("hades.video.bands") or not s.get("hades.out.adapt")),
+    ("how a 3D output goes is said where its mode is (W PublishPlayerInfo: both of GetSelectedMode())",
+     ("hades.out.stereo", "hades.out.mode"),
+     lambda s: not s.get("hades.out.stereo") or bool(s.get("hades.out.mode"))),
+    ("native Dolby Vision carries no 3D (KODI::UTILS::STEREO3D::NativeOutputTakes())",
+     ("hades.out.stereo", "hades.out.signal"),
+     lambda s: not s.get("hades.out.stereo") or s.get("hades.out.signal") != "dv"),
 ]
+
+
+def facts_keys(tested):
+    """What the facts of a list are of, where it tests all of it: tried with a value and without one"""
+    return {k for _, keys, _ in FACTS if all(key in tested for key in keys) for k in keys}
+
+
 def is_auto(gl):
     return (gl.findtext("height") or "").strip() == "auto"
 
@@ -1218,6 +1241,7 @@ for gl in dialog.iter("control"):
                 if not m.group(1)}
     if re.search(r"!\s*\[", texts_of_conds):  # a negated group: every key in the column is tried both ways
         positive |= set(tested)
+    positive |= facts_keys(tested)
     enum = {}
     for key, lits in tested.items():
         if lits or key in positive:
@@ -1247,7 +1271,7 @@ for gl in dialog.iter("control"):
     for vals in itertools.product(*(enum[k] for k in keys)):
         s = dict(fixed)
         s.update(zip(keys, vals))
-        if not all(f(s) for _, f in FACTS):
+        if not all(f(s) for _, _, f in FACTS):
             continue
         shown =[i for i, ce in enumerate(compiled) if eval(ce, {"__builtins__": {}}, {"s": s})]
         if vertical:
@@ -1295,6 +1319,7 @@ def worst_of(gl, extra):
                 if not m.group(1)}
     if re.search(r"!\s*\[", conds):
         positive |= set(tested)
+    positive |= facts_keys(tested)
     enum = {key: domain(key, lits, key in positive) for key, lits in tested.items() if lits or key in positive}
     fixed = {key: "<a value>" for key in tested if key not in enum}
     sizes = [row_height(k) for k in kids]
@@ -1303,7 +1328,7 @@ def worst_of(gl, extra):
     for vals in itertools.product(*(enum[k] for k in keys)):
         s = dict(fixed)
         s.update(zip(keys, vals))
-        if not all(f(s) for _, f in FACTS):
+        if not all(f(s) for _, _, f in FACTS):
             continue
         shown = [i for i, ce in enumerate(compiled) if eval(ce, {"__builtins__": {}}, {"s": s})]
         worst = max(worst, sum(sizes[i] for i in shown) + gap * max(0, len(shown) - 1))

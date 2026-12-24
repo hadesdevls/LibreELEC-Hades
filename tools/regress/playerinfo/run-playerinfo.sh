@@ -271,6 +271,14 @@ PY
   # (1.2.3) the names of the speakers: a copy whose labels are as wide as their discs again (44 and 54, 1.2.2) must fail
   sc_mutant skin-check-speaker-room-before 's2 = s.replace("<width>$PARAM[room]</width>", "<width>$PARAM[size]</width>")' \
     "the labels of the speakers as wide as their discs (1.2.2)" 'speaker'
+  # the rows of what the picture is given, in the column of the video output: a copy with the zoom to the active area
+  # beside the stretch, which a view mode never has together, must reach the button of the upscaler
+  if grep -q 'hades\.video\.stretch' "$K/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml"; then
+    sc_mutant skin-check-zoom-and-stretch 's2 = s.replace(" + String.IsEmpty(Window(Home).Property(hades.video.stretch))", "")' \
+      "the row of the zoom to the active area beside that of the stretch" 'reaches' addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+  else
+    rg_item skin-check-zoom-and-stretch NOT-RUN "the panel of this tree has no row of the stretch"
+  fi
   # a button of one page under its columns (the upscaler's, 5562, on the Video page): a copy with it moved up into the
   # column of the video output, and a copy with it on the button of the output of this video in the bar, must fail
   local D=addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
