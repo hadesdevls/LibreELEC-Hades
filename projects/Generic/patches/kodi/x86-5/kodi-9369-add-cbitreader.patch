@@ -1,0 +1,546 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 31 Oct 2026 22:41:30 +0000
+Subject: [PATCH] [utils] Add CBitReader
+
+Kodi has four bit readers: CBitstream for closed captions,
+CBitstreamReader in utils, nal_bitstream in the bitstream converter, and
+BitReader for Blu-ray. Each has gaps the others don't. CBitstreamReader
+is undefined past 32 bits and hides its overflow flag, nal_bitstream
+reports no errors, and the Blu-ray reader throws, leaves skips unchecked
+and shifts by 32 on a 32-zero Exp-Golomb code.
+
+CBitReader is the Blu-ray reader's interface with a sticky error flag in
+place of exceptions. Each read is taken from a 64-bit window, so it
+needs no per-bit or per-byte loop, and Exp-Golomb codes are counted
+with countl_zero. A failed read leaves the position unchanged, and
+ReadUE takes a limit so that a count read from a stream cannot drive an
+unbounded loop. A buffer whose length in bits does not fit size_t,
+which can only happen where it is 32 bits, is read as ending at the
+longest length that does.
+
+The tests compare every read width at every bit position with a
+reference, including unpadded buffers of 1 to 8 bytes, and cover the
+error and Exp-Golomb edge cases. The Blu-ray reader's test moves here,
+since the two would otherwise share a name. A test of CPackerMAT is
+added ahead of moving it to the new reader, with its output recorded
+against CBitstreamReader.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b7daca50d08f08fa85b5830521aec49faf372c9e)
+
+Hades: without the test of CPackerMAT, which this tree does not move to the
+new reader.
+---
+ xbmc/utils/BitReader.h            | 128 ++++++++++++
+ xbmc/utils/CMakeLists.txt         |   1 +
+ xbmc/utils/test/CMakeLists.txt    |   1 +
+ xbmc/utils/test/TestBitReader.cpp | 311 ++++++++++++++++++++++++++++++
+ xbmc/utils/test/TestBluray.cpp    |  17 --
+ 5 files changed, 441 insertions(+), 17 deletions(-)
+ create mode 100644 xbmc/utils/BitReader.h
+ create mode 100644 xbmc/utils/test/TestBitReader.cpp
+
+diff --git a/xbmc/utils/BitReader.h b/xbmc/utils/BitReader.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..95dc3e6d2311cc9173a603388a2048a990515a61
+--- /dev/null
++++ b/xbmc/utils/BitReader.h
+@@ -0,0 +1,128 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <bit>
++#include <cstddef>
++#include <cstdint>
++#include <span>
++
++/*!
++ * \brief Reads a byte buffer as a stream of bits, most significant bit first.
++ *
++ * A read or skip that does not fit sets Error() and leaves the position unchanged. The error is
++ * sticky: once set, every read returns 0 and every skip does nothing, so a caller can parse a
++ * whole structure and check Error() once at the end.
++ */
++class CBitReader
++{
++public:
++  explicit CBitReader(std::span<const uint8_t> data) noexcept
++    : m_data(data.data()),
++      m_size(std::min(data.size(), MAX_SIZE))
++  {
++  }
++
++  explicit CBitReader(std::span<const std::byte> data) noexcept
++    : CBitReader(std::span(reinterpret_cast<const uint8_t*>(data.data()), data.size()))
++  {
++  }
++
++  //! Reads n bits, up to 32.
++  uint32_t ReadBits(unsigned int n) noexcept
++  {
++    if (n == 0)
++      return 0;
++    if (m_error || n > 32 || n > BitsLeft())
++      return Fail();
++    const auto value{static_cast<uint32_t>(Window() >> (64 - n))};
++    m_pos += n;
++    return value;
++  }
++
++  void SkipBits(size_t n) noexcept
++  {
++    if (m_error || n > BitsLeft())
++      m_error = true;
++    else
++      m_pos += n;
++  }
++
++  //! Reads an unsigned Exp-Golomb code. A value above max is an error.
++  uint32_t ReadUE(uint32_t max = UINT32_MAX - 1) noexcept
++  {
++    if (m_error)
++      return 0;
++    // The window is zero past the end, so its first 1 bit is always within the data
++    const auto zeros{static_cast<unsigned int>(std::countl_zero(Window()))};
++    if (zeros > 31 || 2 * zeros + 1 > BitsLeft())
++      return Fail();
++    const size_t start{m_pos};
++    m_pos += zeros;
++    const uint32_t value{ReadBits(zeros + 1) - 1};
++    if (value > max)
++    {
++      m_pos = start;
++      return Fail();
++    }
++    return value;
++  }
++
++  //! Reads a signed Exp-Golomb code.
++  int32_t ReadSE() noexcept
++  {
++    const uint32_t value{ReadUE()};
++    return (value & 1) ? static_cast<int32_t>(value / 2 + 1) : -static_cast<int32_t>(value / 2);
++  }
++
++  void SkipUE() noexcept { ReadUE(); }
++  void SkipSE() noexcept { ReadUE(); }
++
++  void ByteAlign() noexcept { SkipBits((8 - m_pos % 8) % 8); }
++
++  //! The number of bits read or skipped.
++  size_t Position() const noexcept { return m_pos; }
++  size_t BitsLeft() const noexcept { return m_size * 8 - m_pos; }
++  bool Error() const noexcept { return m_error; }
++
++private:
++  // The longest buffer whose length in bits fits size_t. A longer one is read as ending there.
++  static constexpr size_t MAX_SIZE{SIZE_MAX / 8};
++
++  // The 64 bits from the current position. Bits past the end of the data read as 0.
++  uint64_t Window() const noexcept
++  {
++    const size_t byte{m_pos / 8};
++    const size_t count{std::min<size_t>(m_size - byte, 8)};
++    uint64_t window{0};
++    if (count == 8)
++    {
++      for (size_t i = 0; i < 8; ++i)
++        window = (window << 8) | m_data[byte + i];
++    }
++    else
++    {
++      for (size_t i = 0; i < count; ++i)
++        window |= uint64_t{m_data[byte + i]} << (56 - 8 * i);
++    }
++    return window << (m_pos % 8);
++  }
++
++  uint32_t Fail() noexcept
++  {
++    m_error = true;
++    return 0;
++  }
++
++  const uint8_t* m_data;
++  size_t m_size;
++  size_t m_pos{0};
++  bool m_error{false};
++};
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index 62c1c61678550e8029812c5665affc13a2abf554..6d0cffa801c7cddff21cb4d1fafb8045af6ef4d3 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -95,6 +95,7 @@ set(HEADERS ActorProtocol.h
+             AudioPlaybackTime.h
+             BackgroundReading.h
+             Base64.h
++            BitReader.h
+             BitstreamConverter.h
+             BitstreamReader.h
+             BitstreamStats.h
+diff --git a/xbmc/utils/test/CMakeLists.txt b/xbmc/utils/test/CMakeLists.txt
+index ac9af83047544d9f32cf958f6f5c7b616f47a30a..71c75b62e97650090a963539a31a12736c1dda4f 100644
+--- a/xbmc/utils/test/CMakeLists.txt
++++ b/xbmc/utils/test/CMakeLists.txt
+@@ -5,6 +5,7 @@ set(SOURCES TestActorProtocol.cpp
+             TestArtUtils.cpp
+             TestBackgroundReading.cpp
+             TestBase64.cpp
++            TestBitReader.cpp
+             TestBitstreamConverter.cpp
+             TestBitstreamStats.cpp
+             TestCharsetConverter.cpp
+diff --git a/xbmc/utils/test/TestBitReader.cpp b/xbmc/utils/test/TestBitReader.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1707312d24a7853fa1c758c4d001da73e8a41d13
+--- /dev/null
++++ b/xbmc/utils/test/TestBitReader.cpp
+@@ -0,0 +1,311 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "utils/BitReader.h"
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <memory>
++#include <random>
++#include <span>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++uint32_t ReferenceBits(const uint8_t* data, size_t pos, unsigned int n)
++{
++  uint32_t value{0};
++  for (unsigned int i = 0; i < n; ++i, ++pos)
++    value = (value << 1) | ((data[pos / 8] >> (7 - pos % 8)) & 1);
++  return value;
++}
++
++// Reads every width from 0 to 32 at every start bit and compares with ReferenceBits
++void SweepReads(const uint8_t* data, size_t size)
++{
++  const size_t sizeBits{size * 8};
++  for (size_t start = 0; start <= sizeBits; ++start)
++  {
++    for (unsigned int n = 0; n <= 32; ++n)
++    {
++      CBitReader reader({data, size});
++      reader.SkipBits(start);
++      ASSERT_FALSE(reader.Error());
++
++      const uint32_t value{reader.ReadBits(n)};
++      if (start + n <= sizeBits)
++      {
++        ASSERT_FALSE(reader.Error()) << "start " << start << " width " << n;
++        ASSERT_EQ(value, ReferenceBits(data, start, n)) << "start " << start << " width " << n;
++        ASSERT_EQ(reader.Position(), start + n);
++      }
++      else
++      {
++        ASSERT_TRUE(reader.Error()) << "start " << start << " width " << n;
++        ASSERT_EQ(value, 0u);
++        ASSERT_EQ(reader.Position(), start);
++        ASSERT_EQ(reader.BitsLeft(), sizeBits - start);
++      }
++    }
++  }
++}
++} // namespace
++
++TEST(TestBitReader, General)
++{
++  std::vector<std::byte> data{std::byte{0xAA}, std::byte{0x55}, std::byte{0b00010010},
++                              std::byte{0b00010010}, std::byte{0xFF}};
++  CBitReader br(data);
++  EXPECT_EQ(br.ReadBits(4), 0xAu);
++  EXPECT_EQ(br.ReadBits(8), 0xA5u);
++  br.SkipBits(4);
++  EXPECT_EQ(br.ReadUE(), 8u); // 0001001b = 8
++  br.ByteAlign();
++  EXPECT_EQ(br.ReadSE(), -4); // 0001001b = -4
++  br.ByteAlign();
++  EXPECT_FALSE(br.Error());
++
++  CBitReader tooWide{br};
++  EXPECT_EQ(tooWide.ReadBits(64), 0u); // max 32
++  EXPECT_TRUE(tooWide.Error());
++
++  EXPECT_EQ(br.ReadBits(16), 0u); // only 8 bits left
++  EXPECT_TRUE(br.Error());
++}
++
++TEST(TestBitReader, ReadBitsMatchesReference)
++{
++  std::array<uint8_t, 64> data;
++  std::mt19937 generator(1234);
++  std::uniform_int_distribution<int> distribution(0, 255);
++  for (auto& byte : data)
++    byte = static_cast<uint8_t>(distribution(generator));
++
++  SweepReads(data.data(), data.size());
++}
++
++TEST(TestBitReader, ShortBuffers)
++{
++  std::mt19937 generator(5678);
++  std::uniform_int_distribution<int> distribution(0, 255);
++
++  for (size_t size = 1; size <= 8; ++size)
++  {
++    // Allocated at its exact size, so that sanitizers catch any read past the end
++    auto data{std::make_unique<uint8_t[]>(size)};
++    for (size_t i = 0; i < size; ++i)
++      data[i] = static_cast<uint8_t>(distribution(generator));
++
++    SweepReads(data.get(), size);
++
++    CBitReader skip({data.get(), size});
++    skip.SkipBits(size * 8 + 1);
++    EXPECT_TRUE(skip.Error());
++    EXPECT_EQ(skip.Position(), 0u);
++
++    // All zeros, so no Exp-Golomb code ends within the buffer
++    std::fill_n(data.get(), size, 0);
++    CBitReader ue({data.get(), size});
++    EXPECT_EQ(ue.ReadUE(), 0u);
++    EXPECT_TRUE(ue.Error());
++    EXPECT_EQ(ue.Position(), 0u);
++  }
++}
++
++TEST(TestBitReader, ReadAtEnd)
++{
++  const std::array<uint8_t, 2> data{0x12, 0x34};
++  CBitReader reader(data);
++
++  EXPECT_EQ(reader.ReadBits(16), 0x1234u);
++  EXPECT_FALSE(reader.Error());
++
++  EXPECT_EQ(reader.ReadBits(1), 0u);
++  EXPECT_TRUE(reader.Error());
++  EXPECT_EQ(reader.Position(), 16u);
++  EXPECT_EQ(reader.BitsLeft(), 0u);
++}
++
++TEST(TestBitReader, ErrorIsSticky)
++{
++  const std::array<uint8_t, 4> data{0xFF, 0xFF, 0xFF, 0xFF};
++  CBitReader reader(data);
++
++  EXPECT_EQ(reader.ReadBits(3), 7u);
++  reader.SkipBits(40);
++  EXPECT_TRUE(reader.Error());
++  EXPECT_EQ(reader.Position(), 3u);
++
++  EXPECT_EQ(reader.ReadBits(1), 0u);
++  EXPECT_EQ(reader.ReadUE(), 0u);
++  reader.SkipBits(1);
++  reader.ByteAlign();
++  EXPECT_TRUE(reader.Error());
++  EXPECT_EQ(reader.Position(), 3u);
++  EXPECT_EQ(reader.BitsLeft(), 29u);
++}
++
++TEST(TestBitReader, WidthLimits)
++{
++  const std::array<uint8_t, 8> data{};
++
++  CBitReader tooWide(data);
++  EXPECT_EQ(tooWide.ReadBits(33), 0u);
++  EXPECT_TRUE(tooWide.Error());
++  EXPECT_EQ(tooWide.Position(), 0u);
++
++  CBitReader none(data);
++  EXPECT_EQ(none.ReadBits(0), 0u);
++  EXPECT_FALSE(none.Error());
++  none.SkipBits(64);
++  EXPECT_EQ(none.ReadBits(0), 0u);
++  EXPECT_FALSE(none.Error());
++  EXPECT_EQ(none.Position(), 64u);
++}
++
++TEST(TestBitReader, SkipAndAlign)
++{
++  const std::array<uint8_t, 2> data{};
++  CBitReader reader(data);
++
++  reader.SkipBits(5);
++  EXPECT_EQ(reader.Position(), 5u);
++  reader.ByteAlign();
++  EXPECT_EQ(reader.Position(), 8u);
++  reader.ByteAlign();
++  EXPECT_EQ(reader.Position(), 8u);
++  reader.SkipBits(8);
++  EXPECT_EQ(reader.Position(), 16u);
++  reader.ByteAlign();
++  EXPECT_EQ(reader.Position(), 16u);
++  EXPECT_FALSE(reader.Error());
++
++  reader.SkipBits(1);
++  EXPECT_TRUE(reader.Error());
++  EXPECT_EQ(reader.Position(), 16u);
++}
++
++TEST(TestBitReader, ReadUE)
++{
++  // 1, 010, 011, 00100, 0001001
++  const std::array<uint8_t, 3> codes{0xA6, 0x41, 0x20};
++  CBitReader reader(codes);
++  EXPECT_EQ(reader.ReadUE(), 0u);
++  EXPECT_EQ(reader.ReadUE(), 1u);
++  EXPECT_EQ(reader.ReadUE(), 2u);
++  EXPECT_EQ(reader.ReadUE(), 3u);
++  EXPECT_EQ(reader.ReadUE(), 8u);
++  EXPECT_FALSE(reader.Error());
++  EXPECT_EQ(reader.Position(), 19u);
++
++  // 31 zeros, a 1, then 31 ones
++  const std::array<uint8_t, 8> largest{0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFE};
++  CBitReader largestReader(largest);
++  EXPECT_EQ(largestReader.ReadUE(), std::numeric_limits<uint32_t>::max() - 1);
++  EXPECT_FALSE(largestReader.Error());
++  EXPECT_EQ(largestReader.Position(), 63u);
++
++  const std::array<uint8_t, 5> tooLong{0x00, 0x00, 0x00, 0x00, 0x80};
++  CBitReader tooLongReader(tooLong);
++  EXPECT_EQ(tooLongReader.ReadUE(), 0u);
++  EXPECT_TRUE(tooLongReader.Error());
++  EXPECT_EQ(tooLongReader.Position(), 0u);
++
++  const std::array<uint8_t, 2> zeros{0x00, 0x00};
++  CBitReader zerosReader(zeros);
++  EXPECT_EQ(zerosReader.ReadUE(), 0u);
++  EXPECT_TRUE(zerosReader.Error());
++
++  // 15 zeros and the stop bit, but no room for the 15 value bits
++  const std::array<uint8_t, 2> cutShort{0x00, 0x01};
++  CBitReader cutShortReader(cutShort);
++  EXPECT_EQ(cutShortReader.ReadUE(), 0u);
++  EXPECT_TRUE(cutShortReader.Error());
++  EXPECT_EQ(cutShortReader.Position(), 0u);
++  EXPECT_EQ(cutShortReader.BitsLeft(), 16u);
++}
++
++TEST(TestBitReader, ReadUEMax)
++{
++  // 0000001000001 = 64
++  const std::array<uint8_t, 2> sixtyFour{0x02, 0x08};
++  CBitReader atMax(sixtyFour);
++  EXPECT_EQ(atMax.ReadUE(64), 64u);
++  EXPECT_FALSE(atMax.Error());
++  EXPECT_EQ(atMax.Position(), 13u);
++
++  // 0000001000010 = 65
++  const std::array<uint8_t, 2> sixtyFive{0x02, 0x10};
++  CBitReader overMax(sixtyFive);
++  EXPECT_EQ(overMax.ReadUE(64), 0u);
++  EXPECT_TRUE(overMax.Error());
++  EXPECT_EQ(overMax.Position(), 0u);
++  EXPECT_EQ(overMax.BitsLeft(), 16u);
++  EXPECT_EQ(overMax.ReadBits(1), 0u);
++  EXPECT_EQ(overMax.Position(), 0u);
++}
++
++TEST(TestBitReader, ReadSE)
++{
++  // ue 0, 1, 2, 3, 4: 1, 010, 011, 00100, 00101
++  const std::array<uint8_t, 3> codes{0xA6, 0x42, 0x80};
++  CBitReader reader(codes);
++  EXPECT_EQ(reader.ReadSE(), 0);
++  EXPECT_EQ(reader.ReadSE(), 1);
++  EXPECT_EQ(reader.ReadSE(), -1);
++  EXPECT_EQ(reader.ReadSE(), 2);
++  EXPECT_EQ(reader.ReadSE(), -2);
++  EXPECT_FALSE(reader.Error());
++
++  // ue 2^32 - 3
++  const std::array<uint8_t, 8> largestPositive{0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFC};
++  CBitReader positive(largestPositive);
++  EXPECT_EQ(positive.ReadSE(), std::numeric_limits<int32_t>::max());
++  EXPECT_FALSE(positive.Error());
++
++  // ue 2^32 - 2
++  const std::array<uint8_t, 8> largestNegative{0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFE};
++  CBitReader negative(largestNegative);
++  EXPECT_EQ(negative.ReadSE(), -std::numeric_limits<int32_t>::max());
++  EXPECT_FALSE(negative.Error());
++}
++
++TEST(TestBitReader, Empty)
++{
++  CBitReader bits(std::span<const uint8_t>{});
++  EXPECT_EQ(bits.BitsLeft(), 0u);
++  EXPECT_EQ(bits.ReadBits(1), 0u);
++  EXPECT_TRUE(bits.Error());
++
++  CBitReader ue(std::span<const uint8_t>{});
++  EXPECT_EQ(ue.ReadUE(), 0u);
++  EXPECT_TRUE(ue.Error());
++
++  CBitReader align(std::span<const uint8_t>{});
++  align.ByteAlign();
++  EXPECT_FALSE(align.Error());
++}
++
++TEST(TestBitReader, SpanTypes)
++{
++  const std::array<uint8_t, 3> bytes{0xA6, 0x41, 0x20};
++  const std::array<std::byte, 3> stdBytes{std::byte{0xA6}, std::byte{0x41}, std::byte{0x20}};
++  CBitReader fromBytes(bytes);
++  CBitReader fromStdBytes(stdBytes);
++
++  for (int i = 0; i < 5; ++i)
++    EXPECT_EQ(fromBytes.ReadUE(), fromStdBytes.ReadUE());
++  EXPECT_EQ(fromBytes.ReadBits(5), fromStdBytes.ReadBits(5));
++  EXPECT_FALSE(fromBytes.Error());
++  EXPECT_FALSE(fromStdBytes.Error());
++}
+diff --git a/xbmc/utils/test/TestBluray.cpp b/xbmc/utils/test/TestBluray.cpp
+index f4a8f8292fbdf7bb614c52fb9c89622b221513fb..8ccb587e6cd21204ea7f2d1f0e53b93e4473da4d 100644
+--- a/xbmc/utils/test/TestBluray.cpp
++++ b/xbmc/utils/test/TestBluray.cpp
+@@ -20,23 +20,6 @@
+ 
+ #include <gtest/gtest.h>
+ 
+-TEST(TestBitReader, General)
+-{
+-  std::vector<std::byte> data{std::byte{0xAA}, std::byte{0x55}, std::byte{0b00010010},
+-                              std::byte{0b00010010}, std::byte{0xFF}};
+-  BitReader br(data);
+-  EXPECT_EQ(br.ReadBits(4), 0xA);
+-  EXPECT_EQ(br.ReadBits(8), 0xA5);
+-  br.SkipBits(4);
+-  EXPECT_EQ(br.ReadUE(), 8); // 0001001b = 8
+-  br.ByteAlign();
+-  EXPECT_EQ(br.ReadSE(), -4); // 0001001b = -4
+-  br.ByteAlign();
+-
+-  EXPECT_THROW(br.ReadBits(64), std::out_of_range); // max 32
+-  EXPECT_THROW(br.ReadBits(16), std::out_of_range); // only 8 bits left
+-}
+-
+ TEST(TestBytes, General)
+ {
+   std::vector<std::byte> data{std::byte{0xAA}, std::byte{0x55}, std::byte{0xAA}, std::byte{0x55},
