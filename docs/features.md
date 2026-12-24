@@ -35,6 +35,8 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **What it does.** Opens a panel over the video. Its first line is a sentence: either that the video plays as intended, or what is wrong and what to do. Lost frames count there only where the loss is steady, since a start, a seek or a pause loses a few by design, and the sentence names the cause where it can: the graphics busy, or a video that buffers. Below it, the path of the signal: what the film carries, what Hades does with it, and what reaches your TV. More pages hold the details: the video, every level of the Dolby Vision metadata and which of them are used and sent, the sound with a plan of the speakers, and the system, with how the TV is connected (the link and its speed, the depth, whether variable refresh rate is on) and the versions of Hades, of the graphics driver and of the kernel. A bar at the bottom of every page gives the use and temperature of the processor and of the graphics, the memory, the pictures dropped and skipped, and the button *Output of this video*.
 
+What it says of the signal is what the graphics driver says that it sends (the format, the bits, the colors and the range, since 3.0 in SDR too), not what was asked of it. Where the two differ, one line names both: *The display is being sent ..., not ...*.
+
 ![The overview of the player information: the film, Hades and your TV, with a bar at the bottom](images/player-information.png)
 
 **You would want it** to check that Dolby Vision is really on, or to see why it is not, and to change how a video goes out while it plays: O, then OK, opens the choice of output.
@@ -213,13 +215,19 @@ The black bars above and below a film never count. For an SDR video the figures 
 
 **The player controls inside a scope picture.** When the projector zooms or stretches the 16:9 picture for a scope film, what Kodi draws above and below the film is off the screen. While the projector shows a scope picture, Hades keeps the player controls, the seek bar, the clock, the notices and the subtitles inside the picture of the film, in a band of 2.40:1 (or of the film's own shape, where it is wider). *Player controls inside a scope picture* can also keep them there always while a video plays, for a projector that you zoom by hand, with no projector control at all.
 
+**The projector's own controls** (since 3.0). *Projector controls* opens a panel at one side of the film, so you see on the screen what each one does: the light or the laser, the aperture, the gamma, the color, the lens memories, and the hours of the lamp or laser. It shows only what your projector answers to, and what it says of the signal that it receives, which tells you whether something in between changes what Hades sends. When the projector does not take a value, the control goes back and says why. The same controls are in [Hades in your browser](#hades-in-your-browser). Moving the lens during a film and turning the projector off are asked first.
+
+**By the kind of film, by itself.** In the panel, each kind of signal can have its own light, aperture, gamma or color, as it can have its picture mode: more light for HDR than for SDR, for example. What you leave alone stays as the projector has it.
+
+**On and off with the PC** (JVC and Epson, both off by default). *Turn it on with the PC* and *Turn it off with the PC* do what they say, and a restart changes nothing. If somebody else had turned the projector on, Hades asks on the TV before it turns it off. *Notices of the hours of its light* tells you every 500 hours, and near the limit that you write from its manual.
+
 **3D that the projector is not told of.** Some 3D goes out as an ordinary picture, and the projector shows the two halves until somebody switches it to 3D: side by side at 2160p on a projector that takes 3D only up to 1080p, or at a 48 Hz it does not announce. On a JVC that has the command (the documents of 2015, 2018 and 2025 have it; those of 2024, for the NZ700 and NZ500, do not), *Switch the projector to 3D* (on) does it: before the picture mode, once the signal has lasted as long as every other change needs, and read back afterwards, because the projector may accept the command and not follow it. What it had comes back when the film ends, when Hades closes, before the projector is turned off, or at the next start if the power went out in between; if you had set 3D yourself, or set it back to 2D, it is left alone. The first film for which this matters asks whether to keep 2160p, with the size that each eye gets at 1080p and at 2160p, once for each display.
 
 JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW models that have it), Sony SDCP (VPL-VW) and Epson ESC/VP.net. Hades connects only to the IP address that you write, never listens, and sends nothing while the setting is Off; an address outside a home network needs your confirmation. The password is kept like the password of Kodi's web server and is never written to the log. A projector that is off or warming up gets nothing until it is on, and a problem gives one notice, not one per try.
 
-**Where.** *Settings > System > Projector* (Advanced, off by default): the projector, its address and password, *Test the connection* (its model and whether it is on), the lens memories and anamorphic modes, the picture modes, *Switch the projector to 3D* (on a JVC), and *Player controls inside a scope picture*. While it is on, the System page of the player information shows what was selected ("JVC: memory 2 + A for 2.39:1 (measured), mode Natural", with the anamorphic mode after the number of the memory) or what stands in the way, and `kodi.log` has every command and every answer, without the password.
+**Where.** *Settings > System > Projector* (Advanced, off by default): the projector, its address and password, *Test the connection* (its model and whether it is on), the lens memories and anamorphic modes, the picture modes, *Switch the projector to 3D* (on a JVC), and *Player controls inside a scope picture*. *Projector controls* is there from the Standard level on, and in the video settings of the player. While it is on, the System page of the player information shows what was selected ("JVC: memory 2 + A for 2.39:1 (measured), mode Natural", with the anamorphic mode after the number of the memory) or what stands in the way, and `kodi.log` has every command and every answer, without the password.
 
-**Status.** On JVC projectors, users have seen the picture modes, the anamorphic mode by the shape of the picture, the picture modes of the menus and the controls inside a scope picture working. Sony, Epson, the lens memories and the switch to 3D have been checked only against simulators of their protocols ([what has been tested](tested.md)).
+**Status.** On JVC projectors, users have seen the picture modes, the anamorphic mode by the shape of the picture, the picture modes of the menus and the controls inside a scope picture working. Sony, Epson, the lens memories, the switch to 3D and the projector's own controls have been checked only against simulators of their protocols ([what has been tested](tested.md)).
 
 ### HDR10, HDR10+ and HLG sent as Dolby Vision
 
@@ -462,6 +470,8 @@ It changes only together with a change of the display mode that happens anyway (
 
 **What it does.** Where the graphics need most of the time of a frame to prepare a Dolby Vision picture (typically integrated graphics with 4K Blu-ray video), the next frame is prepared while the last one waits, and the picture under menus and subtitles is redrawn only where they are. If even that is not enough, an automatic step-down rebuilds the picture slightly less precisely, only as far as the video needs to play smoothly; so does Dolby Vision shown as HDR10 or SDR on a display without Dolby Vision, whose enhancement layer is still drawn. Graphics that keep up always show the exact picture.
 
+**The clock of an AMD graphics chip first** (since 3.0). Some AMD graphics, above all those inside a processor, stay at a low clock while a demanding video plays. When Hades measures that pictures are lost and that the clock is low, it raises the clock for that video, keeps it only if that helped, and leaves everything as it was at the end. Only what a higher clock does not mend is stepped down. *Settings > Player > Videos > Raise the clock of the graphics card when a video falls behind*, Advanced, on.
+
 **Where.** *Present frames a frame ahead*, *Fidelity step-down* and the other settings of the Dolby Vision engine group, all Expert. Leave them at Automatic unless a row of the settings guide says otherwise.
 
 ### A lighter interface
@@ -570,13 +580,17 @@ Nothing gets louder than it was. A change is heard without a click, and can be u
 
 **What it does.** Plays the 3D videos of an iPhone or a Vision Pro (spatial video) and 3D films made for the Vision Pro, in MP4, MOV or Matroska, in 3D, as a 3D Blu-ray plays. NVIDIA graphics with driver 620 (Turing and later) decode both views on the card; other graphics on the processor. Where the processor cannot keep up, AMD and Intel graphics decode the first view and the processor only the second, with exactly the same pictures (Hades compares the first ones, and a few now and then, bit for bit); only where that cannot keep up either does the video go on in 2D, and the player information says why. *MV-HEVC 3D: the graphics card decodes the first view* (Expert) can use the graphics card for every MV-HEVC video, or never. A spatial video keeps its intended depth, so far things sit behind the screen as on the Vision Pro. A Dolby Vision 3D film (profile 20) plays in 3D, with its colors right: each view rebuilt as HDR10 or mapped to SDR. *How 3D video goes out* (Expert) lets you choose HDR, SDR in BT.2020 or SDR in BT.709 for 3D video, to try what your 3D TV or projector takes.
 
+**A 3D video that asks for more than the PC has** (since 3.0). A film with 4K for each eye at 48 pictures a second is the hardest that there is. Hades measures which part does not keep up (the decoder, the copies or the drawing) and mends that one. It leaves both eyes on the screen while the decoder keeps up. Where the graphics do not come to draw every pair of pictures, one of every two or three is shown, always at the same distance, instead of losing them at random, which shows as a stutter. The player information says which part is slow.
+
+**The same film in 2D.** A Dolby Vision 3D film shown in 2D goes out as HDR10, rebuilt with its Dolby Vision, or as HLG where it is made over HLG. *Settings > System > Dolby Vision > Dolby Vision for 3D films shown in 2D* (Expert, off, since 3.0) sends it as native Dolby Vision, after a test pattern that you see on that display.
+
 **Where.** The same settings as 3D Blu-ray. Seen in frame packing on a JVC projector with a Radeon RX 7600, both views decoded on the processor: a commercial film and a Dolby Vision profile 20 file, and HDR10 in 3D (issue #34); and on XGIMI projectors with a Ryzen 7 H 255 (Radeon 780M), a Dolby Vision profile 20 film in frame packing, also decoded on the processor. On the same Radeon RX 7600, the graphics card has decoded the first view of two films from start to end. On Intel graphics, that part is checked with the ITU-T test streams.
 
 ### The eyes of a 3D picture, swapped
 
 **What it does.** Some active glasses (DLP-Link) take one eye for the other at random each time they are turned on: depth looks wrong, and what is near seems far. One key gives each eye the picture of the other one: the film, its subtitles and the menus together, in every 3D output (frame packing, side by side, top and bottom, interlaced and anaglyph) and for every kind of 3D video. It says so on the screen, lasts until it is pressed again or Kodi is closed, and is not kept with the film.
 
-**Where.** Ctrl+Shift+E on a keyboard, or the blue key of a remote held down, while the video is on the screen; *Swap the eyes* in the 3D menu of the player and in its video settings; or the action `StereoSwapEyes` on any key of a keymap. For a film whose own two pictures are the wrong way round, use *Invert stereoscopic 3D mode (flip eyes)* in the player's video settings instead: it changes only the film, is kept with it, and works for every 3D video, also for 3D Blu-ray and MV-HEVC.
+**Where.** Ctrl+Shift+E on a keyboard, or the blue key of a remote held down, while the video is on the screen; *Swap the eyes (until Kodi is closed)* in the 3D menu of the player and in its video settings; or the action `StereoSwapEyes` on any key of a keymap. For a film whose own two pictures are the wrong way round, use *Invert stereoscopic 3D mode (flip eyes)* in the player's video settings instead: it changes only the film, is kept with it, and works for every 3D video, also for 3D Blu-ray and MV-HEVC.
 
 ### Test patterns for 3D
 
@@ -598,7 +612,7 @@ Nothing gets louder than it was. A change is heard without a click, and can be u
 
 **Where it does not act.** Where the display makes the picture itself: native Dolby Vision, and HDR that the display adapts. A 3D film sent as SDR, as every 3D Blu-ray is, has all of it.
 
-**Where.** *Brighter in 3D* in the video settings of the player, where it is seen as it changes, and in *Player > Videos*, Advanced, 0 % by default. A [picture profile](#picture-profiles) can have its own value. Checked in software; not yet seen on a 3D display.
+**Where.** *Brighter in 3D* in the video settings of the player, where it is seen as it changes, and in *Player > Videos*, Advanced, 0 % by default. A [picture profile](#picture-profiles) can have its own value.
 
 ### Subtitles and menus over 3D
 
@@ -737,9 +751,10 @@ It lasts until Kodi closes: the *Monitor* setting is never changed. A disc with 
 - **Now.** What is playing, how much is left, and in one sentence what the TV is getting ("Your TV is getting Dolby Vision, as it is in the film"). The sound track, the subtitles (those of the film, a search online, or a file from the phone), lips and voices, and *Turn off by itself* after the film, the chapter or some minutes.
 - **Remote.** Arrows, OK, Back and Home, the volume, and the keyboard of the phone when the TV asks for text. *In the dark* is a black screen that you use without looking: swipe for the arrows, tap for OK, two fingers for the volume.
 - **Library.** Your library and what your add-ons have on Home, to play now or next. A guest can propose a film; the TV says who proposed it, and a phone that may use the remote says yes or no.
-- **Picture.** The settings that act on the film that plays, with a button to see the original while you hold it. Also the curve that Hades applies, a histogram and a waveform, a small live picture where the film passes through the graphics, picture profiles and their rules, test pictures, calibration files (`.cube`, `.3dl`, `.3dlut`, `.cal`) sent from the phone or the computer, and the guide of a [color meter](#calibrate-the-display-with-a-color-meter), step by step with the TV.
-- **Sound.** The equalizer band by band or from a file, each speaker on its own with a test sound, and the level of the voices.
+- **Picture.** The settings that act on the film that plays, with a button to see the original while you hold it. [The picture by hand](#the-picture-by-hand), with a curve that you draw with a finger or a mouse, and [the shape of your screen](#the-shape-of-your-screen). The light of the film in five views, as in [the video analyzer](#the-video-analyzer), and a small live picture where the film passes through the graphics. Picture profiles and their rules, test pictures, calibration files (`.cube`, `.3dl`, `.3dlut`, `.clf`, `.cal`) sent from the phone or the computer, and the guide of a [color meter](#calibrate-the-display-with-a-color-meter), step by step with the TV.
+- **Sound.** The equalizer band by band or from a file; each speaker on its own, with its level, its distance, a test sound and which ones have their bass sent to the subwoofer; the level of the voices; and a room correction, whose files you drop on the page, with a drawing of what it does before you use it.
 - **Picture tuning,** on the wide screen of a computer: the picture, the meters and the settings side by side, and two tries, A and B, to compare.
+- **Projector,** where there is one: [its own controls](#projector-control-over-the-network), which part goes with each kind of film, and turning it on and off.
 - **The PC.** The signal from the film to the display, the network, the log, a report of a fault, updates, what protects this computer, the phones that may come in, and *Moments*: several settings with one touch, or at an hour.
 - **The TV shows nothing.** What the PC knows of the picture, and what to try, one thing at a time: the signal that was seen last, a safe picture (1080p at 60 Hz, without Dolby Vision or HDR), the link made again, the other display, the player or the PC started again, and a start with everything as it comes. Your own settings are kept until you decide. It works also while the player does not start, and it can save a report in the phone, with your addresses, names and keys taken out. A phone that was never let in can use the essential part of it with [a key that you make on another computer](diagnostics.md#a-key-for-a-phone-that-was-never-let-in).
 
@@ -755,6 +770,8 @@ Changes are tried first. A setting that may leave the screen black asks whether 
 | Administer | Everything, with the settings, the add-ons and the files |
 
 *Phones that can control this TV* lists them, changes what each may do and removes them. A phone that is not used for three months has to ask again.
+
+**For home automation.** A program of your home can have a key of its own, which does only what you tick when you make it, pausing the film for example, and learns nothing of what plays. The TV asks before the key is made. The page shows it once, to the phone that made it.
 
 **Where.** *Settings > Services > Control > Hades in your browser*, off by default. The phone has to be on the same home network, and the firewall (*Settings > LibreELEC > Network*) must not be set to Public. The page is in English or Spanish. It cannot turn the PC on: no browser can. Apps such as Kore and Yatse work as before and do not need this. [Known limits](known-limits.md#hades-in-your-browser) and [the settings](settings.md#services--control) have the details.
 
@@ -840,7 +857,7 @@ Hades is made for a PC that also holds your other disks and your Windows. The in
 
 ### The Windows installer
 
-**What it does.** Writes the image to a USB drive or a secondary disk, updates it without touching your settings, and removes it. It shows each drive's model and serial number, asks you to type a word first, and checks what it wrote. It speaks 15 languages. *Download...* gets the newest release, or an earlier one that has not been withdrawn, and keeps it only when it matches the signed list of releases. When a restart meant for LibreELEC Hades came back to Windows, it says so the next time it is opened, with the key of the boot menu. Since 2.0 it removes LibreELEC Hades only where its two partitions are one: the second holds an ext4 file system and the boot menus of the first start the system with it. Before it does, it names each partition that goes, with its number, its size and its label, and its log names the drives and partitions by names of its own for that run, not by their serial numbers and identifiers. Since 3.0 it can keep part of a USB drive as [a space for films](install.md#a-space-for-films), and [move LibreELEC Hades to another disk](install.md#move-to-another-disk) with your settings, your add-ons and your library. As it removes LibreELEC Hades, it can also [overwrite everything it held](install.md#before-you-give-a-drive-away), for a drive that you give away.
+**What it does.** Writes the image to a USB drive or a secondary disk, updates it without touching your settings, and removes it. It shows each drive's model and serial number, asks you to type a word first, and checks what it wrote. It speaks 15 languages. *Download...* gets the newest release, or an earlier one that has not been withdrawn, and keeps it only when it matches the signed list of releases. When a restart meant for LibreELEC Hades came back to Windows, it says so the next time it is opened, with the key of the boot menu. Since 2.0 it removes LibreELEC Hades only where its two partitions are one: the second holds an ext4 file system and the boot menus of the first start the system with it. Before it does, it names each partition that goes, with its number, its size and its label, and its log names the drives and partitions by names of its own for that run, not by their serial numbers and identifiers. Since 3.0 it can keep part of a USB drive as [a space for films](install.md#a-space-for-films), and [move LibreELEC Hades to another disk](install.md#move-to-another-disk) with your settings, your add-ons and your library. It can also leave the answers of the first start ready before the drive leaves the PC, copy your settings into a file with a password and put them back, and [overwrite everything that a drive held](install.md#before-you-give-a-drive-away) as it removes LibreELEC Hades, for a drive that you give away.
 
 ### The installer for Linux
 
@@ -855,6 +872,18 @@ Since 1.1, on a UEFI PC, the picture of the start (the eclipse over the name, on
 Since 3.0 everything that comes before the interface has the look of the rest: the boot menu, an update and how far it is, the first start of a drive, the factory settings, a backup put back, the questions at the PC and the notices. They are in the language that you chose, and in English before that. Where a screen may leave you without a next step, it has a code for your phone that leads to [the steps, one by one](screens.md). With several displays, the one that the interface takes says so, and the others name it, where that is known beforehand. No start is longer for it, and where a screen cannot be drawn there is the text of before.
 
 ![The boot menu of LibreELEC Hades](images/boot-menu.png)
+
+### LibreELEC Hades beside other systems
+
+**What it does.** For a PC that also has Windows, SteamOS or another Linux (since 3.0):
+
+- **Go to the other one from the power menu.** *Restart into Windows*, *Restart into SteamOS*, or *Restart into another system* with a list, for that one time. The start after it goes by the order that the PC has.
+- **Choose at every start,** if you want to: a menu before anything starts (*Choose the system at startup*), or a question on the screen of LibreELEC Hades once it is up, which every controller that works there can answer (*Ask which system when Hades starts*). Both are off by default.
+- **Share a disk with another Linux.** *Install on a disk*, in the boot menu, can use the free space of a disk that has another Linux, without touching its partitions, and take LibreELEC Hades away again.
+
+LibreELEC Hades never puts itself first in the boot order of the PC, and never changes or removes the entries of other systems.
+
+**Where.** The power menu; *Settings > LibreELEC > System > Boot menu*; and *Settings > System > Power saving* for the question. How each works: [Windows and LibreELEC Hades on one PC](install.md#windows-and-libreelec-hades-on-one-pc) and [beside another Linux](install.md#beside-another-linux-on-one-disk).
 
 ### HDMI-CEC
 

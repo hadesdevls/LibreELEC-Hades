@@ -147,6 +147,7 @@ Since 2.0 these are published with the player information closed too: once the p
 | `hades.out.sdrashdr10` | Since 3.0. An SDR video that goes out in HDR10: `exact` (as mastered), `highlights` or `midtones`; empty for any other |
 | `hades.out.depth` and `hades.out.depthkind` | The bit depth of the output, and how it is known: `reported` by the driver, `fixed` at 8, `upto` a limit, or left to the `driver` |
 | `hades.out.linkformat` | The format on the link: `RGB`, `YCbCr 4:4:4`, `YCbCr 4:2:2` or `YCbCr 4:2:0` |
+| `hades.out.colour`, `hades.out.said` and `hades.out.differs` | Since 3.0. The colors and the range that the driver says it sends; all that it says, in the words of `kodi.log`; and, where that is not what was asked for and stays so, a sentence with both, ready to show. Empty where the driver does not say |
 | `hades.out.vrr` | VRR: `follows` (a video at its own rate), `repeats` (each picture shown more than once, below the display's VRR minimum), `dv` (native Dolby Vision, which changes the mode), `on`, `nomode`, `setting`, `held`, `offered`, `none` or `unknown` |
 | `hades.out.stereo` and `hades.out.stereo3d` | How a 3D output goes: `fp` (frame packing), `tab`, `sbs` or `other`, empty for 2D; and what a 3D video goes out as there |
 | `hades.out.adapt` and `hades.out.adaptpeaks` | HDR10 and HDR10+ adapted to the display: `always`, `brighter`, `notbrighter` or `no`, empty where nothing is to be said; and the peaks, such as `4000 > 800` |
@@ -168,6 +169,8 @@ Since 3.0. A skin that asks for none of this, as Estuary, works as it does in Ko
 **The first item instead of "..".** With `<views skipparent="true">50,500</views>` in the XML of a window, a folder that is opened for the first time has the first item after ".." selected. The selection of a folder that one comes back to is kept, and the first unwatched episode still comes first where that is set.
 
 **A row with one line or with several.** In the selection dialog (`DialogSelect.xml`), each row of the list with details has the property `hades.oneline`: true where the text under its name fits in one line, so that a skin can center the two. To measure it with your own letter, give the dialog a label with the id 9 that nobody sees, with the font and the width of that line. Without it, Kodi goes by the number of letters.
+
+**A row that does not fit whole.** With `<fadepartial>true</fadepartial>` in a control of the type `grouplist`, a row of which only a part fits fades while the list moves, and is gone before the edge of the list reaches its text. The row that has the focus is always seen, and so is one that is taller than the list.
 
 ## The picture on another display
 
