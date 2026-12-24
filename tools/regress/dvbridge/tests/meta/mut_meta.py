@@ -288,8 +288,8 @@ MUTANTS = [
      'out as repeated metadata'),
     # ------------------------------------------------------------------ pass 2 of the source transport (rows_test.c)
     ('rows-odd-rounding', D + 'dvbridge_source.c',
-     [('    "    a1 = (a1 + (1 << (chroma_shift - 1))) >> chroma_shift;\\n"',
-       '    "    a1 = (a1 + (1 << (chroma_shift - 2))) >> chroma_shift;\\n"')],
+     [('    "    ivec4 acc = ivec4(1 << (chroma_shift - 1));\\n"',
+       '    "    ivec4 acc = ivec4(ivec2(1 << (chroma_shift - 1)), ivec2(1 << (chroma_shift - 2)));\\n"')],
      'rows', '127', 'the odd rows of 4:2:2 rounded otherwise than the integer filter of dvbridge_source.h'),
     # ------------------------------------------------------------------ what is drawn over the bars (cover_test_direct.c)
     ('cover-no-edges', D + 'dvbridge_source.c',
