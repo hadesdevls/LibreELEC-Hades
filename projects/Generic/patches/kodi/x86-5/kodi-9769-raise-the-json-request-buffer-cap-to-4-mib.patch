@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec cadr <letrec@gmail.com>
+Date: Sun, 20 Dec 2026 19:08:25 -0600
+Subject: [PATCH] [TCPServer] Raise the JSON request buffer cap to 4 MiB
+
+64 KiB was small enough to drop legitimate JSON-RPC requests such as
+large batch arrays, Playlist.Add/Insert calls, *.Set*Details payloads,
+and fragmented WebSocket messages whose combined payload exceeds 64 KiB.
+
+Introduce a dedicated 4 MiB maxRequestBufferLength for unfinished
+JSON-RPC requests while leaving maxBufferLength at 64 KiB for write
+chunking, inbound backpressure, and WebSocket framing. Add a test
+covering a valid 100 KiB request and raise the oversized drop test past
+the new cap.
+
+(cherry picked from commit 0b61dae1b2ac1b562d87d2af7a46e10914e48aaf)
+---
+ xbmc/network/TCPServer.cpp          |  8 ++++++--
+ xbmc/network/test/TestTCPServer.cpp | 14 +++++++++++++-
+ 2 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/network/TCPServer.cpp b/xbmc/network/TCPServer.cpp
+index d47ea43e00b4c192e6b8d93db0e3d09d64839702..61158ca5f1c0dd897d477105989442d32a26d444 100644
+--- a/xbmc/network/TCPServer.cpp
++++ b/xbmc/network/TCPServer.cpp
+@@ -71,6 +71,9 @@ namespace
+ {
+ constexpr size_t maxBufferLength = 64 * 1024;
+ 
++// Unfinished JSON-RPC request buffered per client, beyond which the peer is dropped
++constexpr size_t maxRequestBufferLength = 4 * 1024 * 1024;
++
+ // Output queued for a peer that has stopped reading, beyond which it is dropped
+ constexpr size_t maxQueuedOutput = 16 * 1024 * 1024;
+ 
+@@ -1046,9 +1049,10 @@ void CTCPServer::CTCPClient::PushBuffer(CTCPServer* host, const char* buffer, in
+     if (m_beginChar != 0)
+     {
+       m_buffer.push_back(c);
+-      if (m_buffer.size() > maxBufferLength)
++      if (m_buffer.size() > maxRequestBufferLength)
+       {
+-        CLog::Log(LOGINFO, "JSONRPC Server: client buffer size {} exceeded", maxBufferLength);
++        CLog::Log(LOGINFO, "JSONRPC Server: client buffer size {} exceeded",
++                  maxRequestBufferLength);
+         RequestClose();
+         return;
+       }
+diff --git a/xbmc/network/test/TestTCPServer.cpp b/xbmc/network/test/TestTCPServer.cpp
+index 1069b0bce9e579aeb335d1adb1c97e4687377790..143c4ceaf26ef193fb821688358dce283f2d7522 100644
+--- a/xbmc/network/test/TestTCPServer.cpp
++++ b/xbmc/network/test/TestTCPServer.cpp
+@@ -385,6 +385,18 @@ TEST_F(TestTCPServer, AnIncompleteRequestHoldsNoWorker)
+   EXPECT_TRUE(ReadReply(client)) << "the request was not answered once complete";
+ }
+ 
++TEST_F(TestTCPServer, ALargeValidRequestIsAnswered)
++{
++  const SOCKET client = Connect();
++  ASSERT_NE(INVALID_SOCKET, client);
++
++  // Valid JSON-RPC request larger than the old 64 KiB cap (whitespace keeps the reply small)
++  std::string request = R"({"jsonrpc":"2.0",)";
++  request.append(100 * 1024, ' ');
++  request += R"("method":"JSONRPC.Ping","id":1})";
++  ASSERT_TRUE(Exchange(client, request));
++}
++
+ TEST_F(TestTCPServer, AnOversizedRequestIsDropped)
+ {
+   const SOCKET client = Connect();
+@@ -392,7 +404,7 @@ TEST_F(TestTCPServer, AnOversizedRequestIsDropped)
+ 
+   // Never closed, so the partial request would be buffered forever
+   std::string request = R"({"jsonrpc":"2.0","id":"oversized")";
+-  request.append(70 * 1024, 'x');
++  request.append(4 * 1024 * 1024 + 1024, 'x');
+   size_t sent = 0;
+   while (sent < request.size())
+   {
