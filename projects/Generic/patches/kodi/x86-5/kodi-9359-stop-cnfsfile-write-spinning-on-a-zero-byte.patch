@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mykyta Bozhenko <21245729+cheeeee@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:20:10 -0500
+Subject: [PATCH] [NFS] Stop CNFSFile::Write spinning on a zero-byte write
+
+A zero-byte nfs_write() made Write() loop forever while holding the
+context lock. A failed chunk was also subtracted from the byte counts
+before the error check, which corrupted a partial write's return value.
+
+(cherry picked from commit 6f1018d20c5f49b75a124388930243f270c99657)
+---
+ xbmc/filesystem/NFSFile.cpp | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/filesystem/NFSFile.cpp b/xbmc/filesystem/NFSFile.cpp
+index f6d0248ff8d88fff9b05bdad6617f261b0cc1ce2..54f1f8e37f4c824a525e0a0b9058b9a840cad3ba 100644
+--- a/xbmc/filesystem/NFSFile.cpp
++++ b/xbmc/filesystem/NFSFile.cpp
+@@ -910,11 +910,6 @@ ssize_t CNFSFile::Write(const void* lpBuf, size_t uiBufSize)
+                                   chunkSize,
+                                   const_cast<char*>((const char *)lpBuf) + numberOfBytesWritten);
+ #endif
+-    //decrease left bytes
+-    leftBytes-= writtenBytes;
+-    //increase overall written bytes
+-    numberOfBytesWritten += writtenBytes;
+-
+     //danger - something went wrong
+     if (writtenBytes < 0)
+     {
+@@ -925,6 +920,15 @@ ssize_t CNFSFile::Write(const void* lpBuf, size_t uiBufSize)
+ 
+       break;
+     }
++
++    // no progress; retrying would spin forever holding the context lock
++    if (writtenBytes == 0)
++      break;
++
++    //decrease left bytes
++    leftBytes -= writtenBytes;
++    //increase overall written bytes
++    numberOfBytesWritten += writtenBytes;
+   }
+   //return total number of written bytes
+   return numberOfBytesWritten;
