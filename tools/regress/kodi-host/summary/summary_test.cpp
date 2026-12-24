@@ -140,6 +140,9 @@ int main()
              T::RelativeSeek(780, 60000, false, 60, -10, -1) == 180 &&
              T::RelativeSeek(5999999, 11999999, false, 6000, -6000, -10) == 4799999,
          "music: truncate the final target once, including backward fractional skips");
+    Need(T::CuePosition(0, 60000, 1.25) == 750 && T::CuePosition(0, 60020, 5) == 3001 &&
+             T::CuePosition(0, 7777777, 15.25) == 1186110,
+         "music: a requested percentage reaches the same millisecond as on open");
     constexpr int64_t end = std::numeric_limits<int64_t>::max();
     Need(T::RelativeSeek(end - 1, end, true, 60, 10, 1) == end &&
              T::RelativeSeek(end, end, false, 60, -60, -100) == 0 &&

@@ -199,6 +199,11 @@ need(0 < direct.find('AudioTime::TrackPosition(time - si->m_startOffset,') <
      direct.find('SetPlayTimes(0, position, 0, m_playerGUIData.m_totalTime)') <
      direct.find('si->m_decoder.Seek(time);'),
      'CUE: only publish the current track and keep the decoder in file time')
+absolute = body(music, 'void PAPlayer::SeekPercentage(')
+need(0 < absolute.find('if (std::isnan(fPercent))') <
+     absolute.find('std::unique_lock lock(m_streamsLock);') <
+     absolute.find('SeekTime(AudioTime::CuePosition(0, GetTotalTime64(), std::clamp(fPercent, 0.0f, 100.0f)))'),
+     'music: scale a percentage seek with one track and the same arithmetic used when opening')
 relative = body(music, 'void PAPlayer::Seek(bool')
 need(0 < relative.find('std::unique_lock lock(m_streamsLock);') <
      relative.find('SeekTime(AudioTime::RelativeSeek(m_playerGUIData.m_time, m_playerGUIData.m_totalTime,') <
