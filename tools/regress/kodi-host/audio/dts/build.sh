@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# build.sh <xbmc> <output> <positive output> <ffmpeg prefix> <fmt includes> [DTS positive output]
-# Use the audio stage's sanitized FFmpeg for both DTS and TrueHD.
+# build.sh <xbmc> <output> <positive output> <ffmpeg prefix> <fmt includes> [DTS positive output [music]]
+# Use the audio stage's sanitized FFmpeg for DTS, TrueHD and music passthrough.
 set -euo pipefail
-(( $# == 5 || $# == 6 ))
+[[ $# == 5 || $# == 6 || ( $# == 7 && $7 == music ) ]]
 X=$1 D=$2 positive=$3 ff=$4 fmt=$5
 # Each test has a fresh directory. Never publish a stale result on failure.
 [[ ! -e $D/t && ! -e $D/t.link ]]
@@ -46,6 +46,32 @@ cc=(g++ -std=c++20 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -DNDEBUG "${s
 tests=("$here/transport.cpp" "$here/device.cpp")
 if (( $# == 6 )); then
   tests=("$here/../mat/test.cpp")
+elif (( $# == 7 )); then
+  # Extract the production reader, its seek and the codec reset after a
+  # track change. Keep each variant's source in its own build directory.
+  generated=$D
+  tests=("$here/../music/packets.cpp")
+  pap=cores/paplayer
+  sed -n '/^static Bytes unit(/,/^}$/p' "$here/../mat/test.cpp" > "$D/samples.inc"
+  sed -n '/^struct Frame$/,/^};$/p; /^static Frame synthetic(/,/^}$/p' \
+    "$here/transport.cpp" >> "$D/samples.inc"
+  sed -n '/^bool CDVDDemuxFFmpeg::ReadEnded(/,/^}$/p' \
+    "$video/DVDDemuxers/DVDDemuxFFmpeg.cpp" > "$D/ended.inc"
+  sed -n '/^bool VideoPlayerCodec::InitFormatFromStream(/,/^}$/ {
+            /^  m_audioFrame = {};$/,/^  return true;$/p
+          }' "$pap/VideoPlayerCodec.cpp" > "$D/stream.inc"
+  sed -n '/^int VideoPlayerCodec::ReadRaw(/,/^}$/p
+          /^bool VideoPlayerCodec::Seek(/,/^}$/p
+          /^bool VideoPlayerCodec::PacketIsBeforeSeek(/,/^}$/p' \
+    "$pap/VideoPlayerCodec.cpp" > "$D/reader.inc"
+  # Use the raw branch of ReadSamples, down to the return to the player.
+  sed -n '/^uint8_t \*CAudioDecoder::GetRawData(/,/^}$/p
+          /^int CAudioDecoder::ReadSamples(/,/^}$/ {
+            /^  if (m_codec->m_format.m_dataFormat != AE_FMT_RAW)/,/^  else$/d
+            p
+          }' "$pap/AudioDecoder.cpp" > "$D/decode.inc"
+  test "$(grep -c 'm_codec->ReadRaw(' "$D/decode.inc")" = 1
+  test "$(grep -c 'm_pAudioCodec->Reset();' "$D/stream.inc")" = 1
 fi
 objects=()
 for src in "$utils"/{AEStreamInfo,AEBitstreamPacker,AEPackIEC61937,AEChannelInfo,PackerMAT}.cpp \
@@ -56,7 +82,7 @@ for src in "$utils"/{AEStreamInfo,AEBitstreamPacker,AEPackIEC61937,AEChannelInfo
   # Source paths for Kodi are relative to the tree. Only identical compiler
   # input in this run may reuse a positive object, including generated files.
   "${cc[@]}" -I "$generated" -fno-working-directory -E "$src" | sha256sum > "$D/$name.sha256"
-  # The MAT suite follows DTS in the audio stage. Share their seven common
+  # The MAT and music suites follow DTS. Share their seven common
   # objects only after a successful link and for identical compiler input.
   for shared in "$positive" "${6:-$D}"; do
     if [[ $D != "$shared" && -x $shared/t && -s $shared/$name.o ]] &&

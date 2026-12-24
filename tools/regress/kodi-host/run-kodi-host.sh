@@ -284,6 +284,7 @@
 #             its audio for another stream (audio/vpaudio_src_check.py). DTS transport, timing and track ends
 #             use generated cores and extensions, plus a sample comparison with decoded tones (audio/dts).
 #             TrueHD checks MAT bursts and decoded tones at six rates (audio/mat).
+#             Music checks passthrough bursts, retries, seeks and the final read (audio/music).
 #             ALSA checks partial writes and recovery with a simulated device (audio/alsa).
 #   libcec    the logical address of libCEC on a kernel CEC adapter (issue #24): libCEC of the recipe (its archive
 #             and its patches, with --fuzz=0) built for the host with the toolchain's CMake, with every patch and
@@ -1190,6 +1191,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       eac3burst) $CXX -DNDEBUG $SAN -pthread -I $X -I $GT $X/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp \
                    $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
       alsawrites) bash "$S/audio/alsa/build.sh" "$X" "$D" "$REGRESS_LE_BUILD" ;;
+      musicpackets) bash "$S/audio/dts/build.sh" "$X" "$D" "$RG_W/t/musicpackets" \
+                         "$RG_SHARED/ff-audio-asan/prefix" "$FMT" "$RG_W/t/dtspackets" music ;;
       matpackets) bash "$S/audio/dts/build.sh" "$X" "$D" "$RG_W/t/matpackets" \
                        "$RG_SHARED/ff-audio-asan/prefix" "$FMT" "$RG_W/t/dtspackets" ;;
       dtspackets) bash "$S/audio/dts/build.sh" "$X" "$D" "$RG_W/t/dtspackets" \
@@ -1280,7 +1283,7 @@ run() {
   local t=$1 K=$2 D=$3 e
   case $t in
     alsawrites) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:quarantine_size_mb=24" timeout 60 "$D/t" ;;
-    eac3packets|dtspackets|matpackets) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" timeout 35 "$D/t" ;;
+    eac3packets|dtspackets|matpackets|musicpackets) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" timeout 35 "$D/t" ;;
     display) $RG_PY "$H/output/display_test.py" "$K" "$(cat "$D/ffmpeg")" "$D" ;;
     modelist) if [ "$K" = "$KT" ]; then $D/t 20000; else $D/t 4000; fi ;;
     reslist-address|reslist-thread) e=0
@@ -1615,6 +1618,16 @@ dts_result() {
     echo "FAILED DTS packet tests $name, see the log"
   fi
 }
+music_result() {
+  local log=$1 name=$2 count=$3 result
+  if [ "$(rg_san "$log")" = 0 ] &&
+     result=$($RG_PY "$H/audio/music/check.py" "$log" "$name" "$count") &&
+     [ "$result" = "PASSED 40 music packet groups, $count expected failures" ]; then
+    echo "$result"
+  else
+    echo "FAILED music packet tests $name, see the log"
+  fi
+}
 mat_result() {
   local log=$1 name=$2 count=$3 result
   if [ "$(rg_san "$log")" = 0 ] &&
@@ -1687,6 +1700,8 @@ check_built() {
     v=$(dts_result "$L" positive 0)
   elif [ "$t" = matpackets ]; then
     v=$(mat_result "$L" positive 0)
+  elif [ "$t" = musicpackets ]; then
+    v=$(music_result "$L" positive 0)
   elif [ "$t" = alsawrites ]; then
     v=$(alsa_result "$L" positive 0)
   elif [[ $t = audio-asan || $t = audio-tsan ]]; then
@@ -1830,6 +1845,8 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(dts_result "$D/run.log" "$name" "$want")
       elif [ "$t" = matpackets ]; then
         v=$(mat_result "$D/run.log" "$name" "$want")
+      elif [ "$t" = musicpackets ]; then
+        v=$(music_result "$D/run.log" "$name" "$want")
       elif [ "$t" = alsawrites ]; then
         v=$(alsa_result "$D/run.log" "$name" "$want")
       elif [ "$t" = audio-recovery ]; then
@@ -2838,9 +2855,9 @@ stage_audio() {
   # (2.0: audio-pause_long, a pause longer than the time the output is kept alive, three minutes: alone, not in the
   # whole of audio-asan and audio-tsan)
   local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
-                     audio-pause_long keepalive-src dtspackets matpackets alsawrites)
+                     audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites)
   local -a negative=(audio-sync audio-races audio-remap audio-sink audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
-                     audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets alsawrites)
+                     audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   mutants_clean
 }

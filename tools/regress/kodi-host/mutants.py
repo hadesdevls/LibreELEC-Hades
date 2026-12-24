@@ -7507,6 +7507,35 @@ MUTANTS += [
       {'dtspackets': 2}),
 ]
 
+# Music passthrough through the decoder, including a demuxer's final read.
+MUTANTS += [
+    m('music-queued', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('m_pAudioCodec->GetData(m_audioFrame);\n  if (!m_audioFrame.nb_frames)',
+        'm_pAudioCodec->GetData(m_audioFrame);\n  if (m_audioFrame.nb_frames)\n    return READ_SUCCESS;\n  if (!m_audioFrame.nb_frames)')],
+      {'musicpackets': 5}),
+    m('music-last', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('      m_pAudioCodec->EndOfStream();', '')], {'musicpackets': 27}),
+    m('music-retry', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('packet->iStreamId == -1 && !packet->m_inputDropped',
+        'packet->iStreamId == -1 && packet->m_inputDropped')], {'musicpackets': 2}),
+    m('music-abort', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('(m_readAbort && *m_readAbort) || m_pInputStream->Aborted()', 'm_pInputStream->Aborted()')],
+      {'musicpackets': 1}),
+    m('music-container', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('ffmpeg ? ffmpeg->ReadEnded() : m_pInputStream->IsEOF()',
+        'ffmpeg ? ffmpeg->ReadEnded() && m_pInputStream->IsEOF() : m_pInputStream->IsEOF()')],
+      {'musicpackets': 1}),
+    m('music-io', 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp',
+      [('!io->error || io->error == AVERROR_EOF', 'io->error <= 0')], {'musicpackets': 1}),
+    m('music-seek', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('m_rawEnded = false;\n  m_converter.Reset();', 'm_converter.Reset();')], {'musicpackets': 1}),
+    m('music-track', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('  m_rawEnded = false;\n\n  return true;', '  return true;')], {'musicpackets': 1}),
+    m('music-refused', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('if (!accepted)\n        return READ_ERROR;', 'if (!accepted)\n        return READ_SUCCESS;')],
+      {'musicpackets': 1}),
+]
+
 # TrueHD MAT transport, discontinuities and final burst.
 MUTANTS += [
     m('mat-first-sync', AEU + 'PackerMAT.cpp',
