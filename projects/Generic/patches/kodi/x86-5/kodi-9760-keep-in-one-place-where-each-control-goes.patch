@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:55:26 +0000
+Subject: [PATCH] [Hades][Projector] Keep in one place where each control goes
+
+The page of a phone had lists of its own of what is of the light, of the
+picture and of the lens. They are now with the commands, as the TV shows
+the same: the light, what most people look for of the picture, the rest,
+the lens, and what helps to place it.
+---
+ xbmc/network/ProjectorCommands.h       | 50 ++++++++++++++++++++++++++
+ xbmc/network/hadesweb/WebProjector.cpp | 25 +++++++++++--
+ 2 files changed, 72 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/network/ProjectorCommands.h b/xbmc/network/ProjectorCommands.h
+index 91cedea0327862ec2dd4ce2554611b89a26f1358..8689ed11e639b01f854de7d10cb848ea78936068 100644
+--- a/xbmc/network/ProjectorCommands.h
++++ b/xbmc/network/ProjectorCommands.h
+@@ -198,6 +198,44 @@ constexpr bool OfAFilm(Item item)
+   return item > Item::MODE && item < Item::INPUT_LEVEL;
+ }
+ 
++//! Where an item is among the controls, at the TV and in a page
++enum class Part : uint8_t
++{
++  LIGHT,
++  PICTURE,
++  MORE, //!< ... of the picture, for who looks for it: the advanced ones
++  LENS,
++  AID, //!< what only helps to place the lens: with the lens by hand
++};
++constexpr Part PartOf(Item item)
++{
++  switch (item)
++  {
++    case Item::LIGHT:
++    case Item::LASER:
++    case Item::DYNAMIC:
++    case Item::APERTURE:
++    case Item::BLACK:
++    case Item::CLEAR_BLACK:
++      return Part::LIGHT;
++    case Item::MODE:
++    case Item::GAMMA:
++    case Item::TEMPERATURE:
++    case Item::PROFILE:
++    case Item::HDR_LEVEL:
++    case Item::ESHIFT:
++      return Part::PICTURE;
++    case Item::MASK:
++    case Item::ANAMORPHIC:
++      return Part::LENS;
++    case Item::LENS_LOCK:
++    case Item::PATTERN:
++      return Part::AID;
++    default:
++      return Part::MORE;
++  }
++}
++
+ //! The words of the lists that have a translation; the other names are the projector's own, as its menu shows them
+ enum class Term : uint8_t
+ {
+@@ -582,6 +620,12 @@ inline const Value* ValueOf(const Row& row, uint16_t model, std::string_view cod
+   return nullptr;
+ }
+ 
++//! Off and on, and nothing else, in that order
++inline bool IsSwitch(const Row& row)
++{
++  return row.values.size() == 2 && row.values[0].term == Term::OFF && row.values[1].term == Term::ON;
++}
++
+ //! The lens memories that the documents give the model: [A] p. 39, 4-59; [B] p. 41, 4-59; [C] p. 33, 3-49;
+ //! [D] p. 38, 4-61
+ inline int MemoriesOf(Brand brand, uint16_t model)
+@@ -616,6 +660,12 @@ inline std::optional<int> NumberOf(Brand brand, std::string_view text)
+   return hexadecimal && number > 0x7FFF ? number - 0x10000 : number;
+ }
+ 
++//! ... and a number as that brand writes it
++inline std::string NumberText(Brand brand, int number)
++{
++  return brand == Brand::JVC ? NumberText(number) : std::to_string(number);
++}
++
+ //! Whether the item of that model can be set to it: what is not in its list goes to no projector
+ inline bool Takes(const Row& row, uint16_t model, std::string_view value)
+ {
+diff --git a/xbmc/network/hadesweb/WebProjector.cpp b/xbmc/network/hadesweb/WebProjector.cpp
+index 26d4daabdd3f690fb6714a2f4c65379064b53243..45d81a047a57514757c826578b4ca68704d7326a 100644
+--- a/xbmc/network/hadesweb/WebProjector.cpp
++++ b/xbmc/network/hadesweb/WebProjector.cpp
+@@ -51,6 +51,24 @@ const char* PowerId(Power power)
+   return "";
+ }
+ 
++const char* PartId(Part part)
++{
++  switch (part)
++  {
++    case Part::LIGHT:
++      return "light";
++    case Part::PICTURE:
++      return "picture";
++    case Part::LENS:
++      return "lens";
++    case Part::AID:
++      return "aid";
++    case Part::MORE:
++      break;
++  }
++  return "more";
++}
++
+ CVariant Pair(CVariant first, CVariant second)
+ {
+   CVariant pair(CVariant::VariantTypeArray);
+@@ -80,12 +98,13 @@ CVariant Values(Item item, const CPanel::Told& told)
+   return values;
+ }
+ 
+-//! What there is of an item: its name, what it can be, or between which numbers
++//! What there is of an item: its name, where it goes, what it can be, or between which numbers
+ CVariant ItemTold(Item item, const CPanel::Told& told)
+ {
+   CVariant one(CVariant::VariantTypeObject);
+   one["id"] = IdOf(item);
+   one["n"] = ItemText(item);
++  one["at"] = PartId(PartOf(item));
+   const Row* row = item == Item::MODE ? nullptr : RowOf(item, told.is);
+   if (row && row->form == Form::NUMBER)
+   {
+@@ -95,7 +114,7 @@ CVariant ItemTold(Item item, const CPanel::Told& told)
+   else
+     one["values"] = Values(item, told);
+   // (off and on, and nothing else: which is which)
+-  if (row && row->values.size() == 2 && row->values[0].term == Term::OFF && row->values[1].term == Term::ON)
++  if (row && IsSwitch(*row))
+     one["sw"] = Pair(row->values[0].code, row->values[1].code);
+   return one;
+ }
+@@ -254,7 +273,7 @@ std::string Coded(Item item, uint16_t model, Brand brand, const std::string& tex
+   if (!row || row->form != Form::NUMBER || text.empty())
+     return text;
+   const int number = NumberIn(text);
+-  return number < 0 ? "" : brand == Brand::JVC ? NumberText(number) : std::to_string(number);
++  return number < 0 ? "" : NumberText(brand, number);
+ }
+ 
+ void Put(const Ask& ask, const CAnswer& answer)
