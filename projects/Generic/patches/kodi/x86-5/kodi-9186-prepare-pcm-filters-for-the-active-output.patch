@@ -1,0 +1,480 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:11:54 +0000
+Subject: [PATCH] [AE] Bind PCM filter changes to one account and output
+ opening
+
+Prepare a confirmed choice before replacing either the current or
+previous one. Hand it to the mixer between batches. Keep a retired
+pool while packets are outstanding and coalesce edits while waiting.
+Revoke queued sound at the point of delivery when the owner leaves.
+
+The controller has no selection until the local owner binds it.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  13 +-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |   3 +
+ .../Engines/ActiveAE/ActiveAEPcmMix.cpp       | 192 +++++++++++++++++-
+ .../Engines/ActiveAE/ActiveAEPcmMix.h         |  64 +++++-
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp  |  25 ++-
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.h    |   8 +-
+ 6 files changed, 296 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index ea44b42a9e98fef14a2103b31e0f5f3878f09921..f85b359f2e239e1e5707861a272a0351b1d2e495 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -615,7 +615,8 @@ CActiveAE::CActiveAE() :
+   CThread("ActiveAE"),
+   m_controlPort("OutputControlPort", &m_inMsgEvent, &m_outMsgEvent),
+   m_dataPort("OutputDataPort", &m_inMsgEvent, &m_outMsgEvent),
+-  m_sink(&m_outMsgEvent)
++  m_sink(&m_outMsgEvent),
++  m_pcmControl(std::make_unique<CPcmControl>(m_sink))
+ {
+   m_volume = 1.0;
+   m_volumeScaled = 1.0;
+@@ -652,6 +653,7 @@ CActiveAE::~CActiveAE()
+ 
+ void CActiveAE::Dispose()
+ {
++  m_pcmControl->Withdraw();
+   if (m_isWinSysReg)
+   {
+     CWinSystemBase *winsystem = CServiceBroker::GetWinSystem();
+@@ -2161,6 +2163,11 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+ 
+   // (Hades: every caller of Configure() goes to AE_TOP_ERROR on m_extError)
+   ResamplerFailed();
++  if (m_mode == MODE_PCM && !m_extError)
++    m_pcmControl->Publish(m_internalFormat, m_sinkFormat, m_settings.resampleQuality,
++                          static_cast<unsigned int>(MAX_WATER_LEVEL * 1000));
++  else
++    m_pcmControl->Withdraw();
+ }
+ 
+ bool CActiveAE::ResamplerFailed()
+@@ -3576,6 +3583,7 @@ void CActiveAE::DrainSink()
+ 
+ void CActiveAE::UnconfigureSink()
+ {
++  m_pcmControl->Withdraw();
+   // send message to sink
+   Message *reply;
+   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::UNCONFIGURE, &reply, 2s))
+@@ -3671,6 +3679,9 @@ bool CActiveAE::LimitPauseFade(CActiveAEStream* stream)
+ 
+ bool CActiveAE::RunStages()
+ {
++  if (m_pcmControl->Pending())
++    m_pcmControl->Transfer(m_pcmMix);
++
+   bool busy = false;
+ 
+   // serve input streams
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 4557db570d29d446ecf59a3f84ed73435647bedb..4aaa32d604a975707d61b42aadded8c465c9c6ea 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -44,6 +44,7 @@ namespace ActiveAE
+ 
+ class CActiveAESound;
+ class CPcmMix;
++class CPcmControl;
+ class CActiveAEStream;
+ class CActiveAESettings;
+ 
+@@ -326,6 +327,7 @@ public:
+   bool YieldDevice() override;
+   bool ReclaimDevice() override;
+   void OnSettingsChange();
++  CPcmControl& PcmControl() { return *m_pcmControl; }
+ 
+   float GetVolume() override;
+   void SetVolume(const float volume) override;
+@@ -686,6 +688,7 @@ protected:
+   // buffers
+   std::unique_ptr<CActiveAEBufferPoolResample> m_sinkBuffers;
+   std::unique_ptr<CPcmMix> m_pcmMix;
++  std::unique_ptr<CPcmControl> m_pcmControl;
+   std::unique_ptr<CActiveAEBufferPoolResample> m_vizBuffers;
+   std::unique_ptr<CActiveAEBufferPool> m_vizBuffersInput;
+   std::unique_ptr<CActiveAEBufferPool>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+index e0cc75164299abd2c111a04370998147a30ff47b..71ad210f433d835f113b82bd398cb249412319f2 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "ActiveAEPcmMix.h"
+ 
++#include "ActiveAESink.h"
++
+ #include "cores/AudioEngine/AEResampleFactory.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+ 
+@@ -110,7 +112,7 @@ std::unique_ptr<CPcmMix> CPcmMix::Prepare(const AE::PEQ::Selection& selection,
+ 
+ bool CPcmMix::AllowsPcm(uint64_t opening) const
+ {
+-  return opening == Opening() && m_active.load(std::memory_order_acquire);
++  return opening == Opening() && m_active->load(std::memory_order_acquire);
+ }
+ 
+ CSoundPacket* CPcmMix::Render(const CSoundPacket& original,
+@@ -198,4 +200,192 @@ void CPcmMix::Finish(CSampleBuffer& original)
+   packet.nb_samples = frames;
+   original.PairPcm(*next);
+ }
++
++void CPcmControl::RevokeLocked()
++{
++  if (m_allowed)
++    m_allowed->store(false, std::memory_order_release);
++  m_allowed.reset();
++}
++
++void CPcmControl::Withdraw()
++{
++  std::lock_guard lock(m_lock);
++  RevokeLocked();
++  m_route.reset();
++}
++
++void CPcmControl::Publish(const AEAudioFormat& input,
++                          const AEAudioFormat& device,
++                          AEQuality quality,
++                          unsigned int durationMs)
++{
++  if ((input.m_dataFormat != AE_FMT_FLOAT && input.m_dataFormat != AE_FMT_FLOATP) ||
++      device.m_dataFormat == AE_FMT_RAW || device.m_dataFormat == AE_FMT_INVALID ||
++      !input.m_sampleRate || input.m_sampleRate != device.m_sampleRate ||
++      !input.m_frames || input.m_frames != device.m_frames || !durationMs)
++    return Withdraw();
++
++  std::lock_guard lock(m_lock);
++  if (m_route && m_route->input == input && m_route->device == device &&
++      m_route->quality == quality && m_route->durationMs == durationMs)
++    return;
++  RevokeLocked();
++  try
++  {
++    m_route = std::make_shared<const Route>(input, device, quality, durationMs);
++  }
++  catch (const std::bad_alloc&)
++  {
++    m_route.reset();
++  }
++}
++
++std::optional<AE::PEQ::Output> CPcmControl::Bind(int account)
++{
++  auto opening = m_sink.PcmOpening();
++  std::shared_ptr<const Route> route;
++  {
++    std::lock_guard lock(m_lock);
++    route = m_route;
++  }
++  if (account < 0 || !route || !opening || opening->sampleRate != route->device.m_sampleRate ||
++      opening->channels != route->device.m_channelLayout ||
++      !m_sink.MatchesPcmOpening(opening->generation))
++  {
++    Unbind();
++    return {};
++  }
++  if (route == m_bound && m_output && m_output->opening == opening->generation &&
++      m_output->account == account)
++    return m_output;
++
++  Unbind();
++  AE::PEQ::Output target{account, opening->generation, opening->sampleRate, {}};
++  const auto& layout = route->input.m_channelLayout;
++  if (!layout.Count() || layout.Count() > MAX_PLANES)
++    return {};
++  for (unsigned int i = 0; i < layout.Count(); ++i)
++  {
++    if (!opening->channels.HasChannel(layout[i]))
++      return {};
++    target.layout.push_back(layout[i]);
++  }
++  m_choice.Bind(target);
++  m_output = std::move(target);
++  m_bound = std::move(route);
++  if (!Matches(account))
++    Unbind();
++  return m_output;
++}
++
++void CPcmControl::Unbind()
++{
++  {
++    std::lock_guard lock(m_lock);
++    RevokeLocked();
++  }
++  m_choice.Bind({});
++  m_output.reset();
++  m_bound.reset();
++}
++
++bool CPcmControl::Matches(int account) const
++{
++  if (!m_output || account != m_output->account)
++    return false;
++  std::lock_guard lock(m_lock);
++  return m_bound && m_route == m_bound && m_sink.MatchesPcmOpening(m_output->opening);
++}
++
++CPcmControl::Ticket CPcmControl::Begin(int account, const AE::PEQ::Limits& limits)
++{
++  return Matches(account) ? m_choice.Begin(limits) : Ticket{};
++}
++
++bool CPcmControl::Queue(const Selection& next)
++{
++  // Prepare without the handoff lock. A reopen, even with the same format,
++  // must invalidate the work between the last UI read and this handoff.
++  std::unique_ptr<CPcmMix> ready;
++  if (next.Current())
++  {
++    try
++    {
++      ready = CPcmMix::Prepare(next, m_bound->input, m_bound->device, m_bound->quality,
++                               m_bound->durationMs);
++    }
++    catch (const std::bad_alloc&)
++    {
++      return false;
++    }
++    if (!ready)
++      return false;
++  }
++  std::lock_guard lock(m_lock);
++  if (m_bound != m_route || !m_sink.MatchesPcmOpening(m_output->opening))
++    return false;
++  RevokeLocked();
++  if (ready)
++    m_allowed = ready->m_active;
++  m_exchange.swap(ready);
++  m_pending.store(true, std::memory_order_release);
++  return true;
++}
++
++bool CPcmControl::Confirm(int account,
++                         const Ticket& ticket,
++                         const AE::PEQ::Import::Candidate& candidate)
++{
++  return Matches(account) && m_choice.Pending(ticket) &&
++         m_choice.Confirm(candidate, [this](const Selection& next) { return Queue(next); });
++}
++
++bool CPcmControl::Disable(int account)
++{
++  if (!Matches(account) || !m_choice.Current())
++    return false;
++  if (!Queue(Selection{}))
++    return false;
++  return m_choice.Disable();
++}
++
++bool CPcmControl::Undo(int account)
++{
++  return Matches(account) &&
++         m_choice.Undo([this](const Selection& next) { return Queue(next); });
++}
++
++bool CPcmControl::CanUndo(int account)
++{
++  return Matches(account) && m_choice.CanUndo();
++}
++
++CPcmControl::Selection::View CPcmControl::Selected(int account)
++{
++  if (!Matches(account))
++    return {};
++  std::lock_guard lock(m_lock);
++  if (m_route != m_bound || !m_allowed || !m_allowed->load(std::memory_order_acquire))
++    return {};
++  return m_choice.Current();
++}
++
++void CPcmControl::Transfer(std::unique_ptr<CPcmMix>& active)
++{
++  // Only the mixer touches the pool lists. Wait for queued packets by
++  // deferring a swap, never by blocking playback. A withdrawn version has
++  // already stopped at the point of delivery. The owner collects a free
++  // pool on its next change, so repeated edits cannot grow a discard list.
++  if (m_previous && m_previous->m_freeSamples.size() != m_previous->m_allSamples.size())
++    return;
++  std::unique_lock lock(m_lock, std::try_to_lock);
++  if (!lock.owns_lock() || !Pending())
++    return;
++  if (m_exchange && !m_sink.MatchesPcmOpening(m_exchange->Opening()))
++    m_exchange->Revoke();
++  m_previous.swap(active);
++  active.swap(m_exchange);
++  m_pending.store(false, std::memory_order_release);
++}
+ } // namespace ActiveAE
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+index dd33ca4edf453523de94a61cf56273ebc576df20..f044c23b17a7fc04f6887a298f944c15cc120259 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+@@ -12,6 +12,7 @@
+ #include "cores/AudioEngine/Utils/AEPeqProcessor.h"
+ 
+ #include <atomic>
++#include <mutex>
+ 
+ namespace ActiveAE
+ {
+@@ -27,7 +28,7 @@ public:
+                                          unsigned int durationMs);
+   ~CPcmMix() override;
+   bool AllowsPcm(uint64_t opening) const override;
+-  void Revoke() { m_active.store(false, std::memory_order_release); }
++  void Revoke() { m_active->store(false, std::memory_order_release); }
+   void Discontinuity() { m_processor->Discontinuity(); }
+   CSoundPacket* Render(const CSoundPacket& original,
+                        int programFrames,
+@@ -44,6 +45,65 @@ private:
+   std::unique_ptr<AE::PEQ::Processor> m_processor;
+   std::unique_ptr<IAEResample> m_convert;
+   std::unique_ptr<CSoundPacket> m_work;
+-  std::atomic<bool> m_active{true};
++  friend class CPcmControl;
++  const std::shared_ptr<std::atomic<bool>> m_active{std::make_shared<std::atomic<bool>>(true)};
++};
++
++class CActiveAESink;
++
++// Account and import operations belong to the local profile owner. Only the
++// immutable import ticket may leave it. The mixer never reads the selection.
++class CPcmControl
++{
++public:
++  explicit CPcmControl(const CActiveAESink& sink) : m_sink(sink) {}
++  using Selection = AE::PEQ::Selection;
++  using Ticket = Selection::Ticket;
++
++  std::optional<AE::PEQ::Output> Bind(int account);
++  void Unbind();
++  Ticket Begin(int account, const AE::PEQ::Limits& limits);
++  bool Cancel(const Ticket& ticket) { return m_choice.Cancel(ticket); }
++  bool Confirm(int account, const Ticket& ticket, const AE::PEQ::Import::Candidate& candidate);
++  bool Disable(int account);
++  bool Undo(int account);
++  bool CanUndo(int account);
++  Selection::View Selected(int account);
++
++  // Engine only. Publish after configuring the sink and withdraw before
++  // releasing it. Accept a prepared revision between two batches of samples.
++  void Publish(const AEAudioFormat& input,
++               const AEAudioFormat& device,
++               AEQuality quality,
++               unsigned int durationMs);
++  void Withdraw();
++  bool Pending() const { return m_pending.load(std::memory_order_acquire); }
++  void Transfer(std::unique_ptr<CPcmMix>& active);
++
++private:
++  struct Route
++  {
++    AEAudioFormat input;
++    AEAudioFormat device;
++    AEQuality quality;
++    unsigned int durationMs;
++  };
++  void RevokeLocked();
++  bool Matches(int account) const;
++  bool Queue(const Selection& next);
++  const CActiveAESink& m_sink;
++
++  // Owner thread.
++  Selection m_choice;
++  std::optional<AE::PEQ::Output> m_output;
++  std::shared_ptr<const Route> m_bound;
++  // Shared. No allocation or waiting on the mixing path.
++  mutable std::mutex m_lock;
++  std::shared_ptr<const Route> m_route;
++  std::shared_ptr<std::atomic<bool>> m_allowed;
++  std::unique_ptr<CPcmMix> m_exchange;
++  std::atomic<bool> m_pending{false};
++  // Engine only. Keep a previous pool alive until the last write returns.
++  std::unique_ptr<CPcmMix> m_previous;
+ };
+ } // namespace ActiveAE
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+index 3ec0df6fa816c23ba03ca913f3d5480078acf696..f1a1951eadc32841f57e535f5a1cb196599e5cf3 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+@@ -273,10 +273,18 @@ bool Selection::Cancel(const Ticket& ticket)
+   return true;
+ }
+ 
+-bool Selection::Confirm(const Import::Candidate& candidate)
++bool Selection::Confirm(const Import::Candidate& candidate, const Accept& accept)
+ {
+   if (!m_pending || !candidate.m_view || m_pending->m_cancel.get_token() != candidate.m_token)
+     return false;
++  if (accept)
++  {
++    Selection next;
++    next.m_output = m_output;
++    next.m_current = candidate.m_view;
++    if (!accept(next))
++      return false;
++  }
+   Cancel();
+   m_previous = std::move(m_current);
+   m_current = candidate.m_view;
+@@ -294,11 +302,22 @@ bool Selection::Disable()
+   return true;
+ }
+ 
+-bool Selection::Undo()
++bool Selection::Undo(const Accept& accept)
+ {
+-  Cancel();
+   if (!m_canUndo)
++  {
++    Cancel();
+     return false;
++  }
++  if (accept)
++  {
++    Selection next;
++    next.m_output = m_output;
++    next.m_current = m_previous;
++    if (!accept(next))
++      return false;
++  }
++  Cancel();
+   m_current = std::move(m_previous);
+   m_canUndo = false;
+   return true;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+index 4532bf82704eccdb95febf49107672e838934b9e..cd731a213ea6ae291904f1b4a85e5a9b2ad6980c 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+@@ -12,6 +12,7 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <functional>
+ #include <iosfwd>
+ #include <memory>
+ #include <optional>
+@@ -101,9 +102,12 @@ public:
+   [[nodiscard]] Ticket Begin(const Limits& limits);
+   bool Pending(const Ticket& ticket) const;
+   bool Cancel(const Ticket& ticket);
+-  bool Confirm(const Import::Candidate& candidate);
++  // The owner may need to reserve an output stage. Leave both the current
++  // and the previous choice intact if that fails, including during Undo.
++  using Accept = std::function<bool(const Selection&)>;
++  bool Confirm(const Import::Candidate& candidate, const Accept& accept = {});
+   bool Disable();
+-  bool Undo();
++  bool Undo(const Accept& accept = {});
+   bool CanUndo() const { return m_canUndo; }
+   View Current() const { return m_current; }
+ 
