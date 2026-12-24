@@ -9,7 +9,8 @@
 # mount and network namespace of its own, without privilege; /run, /var and /tmp on tmpfs), reads what it wrote
 # with the image's testparm, and then asks the image's smbd itself, on the loopback of that namespace, with the
 # image's smbclient: as nobody (no user), as a user that Samba does not know, with the user and the password, and
-# with a wrong password.
+# with a wrong password. Encryption (SAMBA_ENCRYPT) is seen on the wire: smbclient, as a device of today and as one that
+# goes no higher than SMB 2.1, reads a file through a relay that says whether its text went by in the clear.
 # In a user namespace made without privilege, setgroups() is refused, and smbd stops where it calls it: a stand-in
 # (compiled here with the host's gcc, loaded only into smbd) answers it without changing anything. Groups play no
 # part in what is tested: every user of these shares is root, and Samba decides who reaches a share by the session
@@ -61,6 +62,31 @@ int setgroups(size_t n, const gid_t *g)
 }
 EOF
 gcc -O2 -shared -fPIC -o "$W/storage/lib/setgroups-stand-in.so" "$W/setgroups.c" || exit 2
+cat > "$W/storage/lib/relay.py" <<'EOF'
+"""Relay one connection of port 4445 to smbd and say whether the text of the file went by in the clear."""
+import select
+import socket
+import sys
+import time
+
+out, text = sys.argv[1], b"IN-THE-CLEAR"
+listener = socket.create_server(("127.0.0.1", 4445))
+listener.settimeout(20)
+open(out + ".ready", "w").close()
+client, _ = listener.accept()
+server = socket.create_connection(("127.0.0.1", 445))
+seen, end = {client: b"", server: b""}, time.monotonic() + 20
+while time.monotonic() < end:
+    for s in select.select([client, server], [], [], 1)[0]:
+        data = s.recv(65536)
+        if not data:
+            end = 0
+            break
+        seen[s] += data
+        (server if s is client else client).sendall(data)
+with open(out, "w") as f:
+    f.write("clear" if text in seen[server] else "not-clear")
+EOF
 cat > "$W/storage/run.sh" <<'EOF'
 #!/bin/sh
 # Inside the image: each case with the samba-config under test (and with the reference, those it must match)
@@ -75,6 +101,7 @@ for d in /storage /storage/videos /storage/videos/sub /storage/music /storage/tv
          /var/media/USBDISK; do
   mkdir -p "$d" && echo MARK > "$d/MARK"
 done
+for d in /storage/videos /storage/.config; do echo IN-THE-CLEAR > $d/TEXT; done
 ln -s /storage/.config /storage/linked
 ln -s /storage/.config /storage/videos/escape
 printf '#!/bin/sh\nexit 1\n' > /storage/fakebin/testparm; chmod 755 /storage/fakebin/testparm
@@ -84,7 +111,16 @@ svc() {
         /storage/.config/samba-more.conf
   login='SAMBA_USERNAME="tester"\nSAMBA_PASSWORD="Pw123456"\n'
   case $1 in
-    secure) printf "SAMBA_AUTOSHARE=\"true\"\nSAMBA_SECURE=\"true\"\n$login" > $SV/samba.conf ;;
+    secure) printf "SAMBA_AUTOSHARE=\"true\"\nSAMBA_SECURE=\"true\"\nSAMBA_ENCRYPT=\"off\"\n$login" > $SV/samba.conf ;;
+    # the encryption that the user chose: with a password; with a password and a configuration that says otherwise of
+    # its own, and one with a share that must be encrypted; without a password, the media shares; without a password,
+    # every share. "encown" chose none
+    encdes) printf "SAMBA_SECURE=\"true\"\nSAMBA_ENCRYPT=\"desired\"\n$login" > $SV/samba.conf ;;
+    encshare) printf "SAMBA_SECURE=\"true\"\nSAMBA_ENCRYPT=\"desired\"\n$login" > $SV/samba.conf ;;
+    encreq|encuser) printf "SAMBA_SECURE=\"true\"\nSAMBA_ENCRYPT=\"required\"\nSAMBA_MAXPROTOCOL=\"SMB2\"\n$login" > $SV/samba.conf ;;
+    encmedia) printf "SAMBA_SECURE=\"false\"\nSAMBA_GUEST_ALL=\"false\"\nSAMBA_ENCRYPT=\"required\"\n$login" > $SV/samba.conf ;;
+    encall) printf "SAMBA_SECURE=\"false\"\nSAMBA_GUEST_ALL=\"true\"\nSAMBA_ENCRYPT=\"required\"\n$login" > $SV/samba.conf ;;
+    encown) printf "SAMBA_SECURE=\"true\"\nSAMBA_ENCRYPT=\"off\"\n$login" > $SV/samba.conf ;;
     off) printf "SAMBA_AUTOSHARE=\"true\"\nSAMBA_SECURE=\"false\"\n$login" > $SV/samba.disabled ;;
     all) printf "SAMBA_AUTOSHARE=\"true\"\nSAMBA_SECURE=\"false\"\nSAMBA_GUEST_ALL=\"true\"\n$login" > $SV/samba.conf ;;
     media|userconf|tpfail)
@@ -94,6 +130,11 @@ svc() {
       printf 'SAMBA_AUTOSHARE="true"\nSAMBA_SECURE="false"\nSAMBA_USERNAME="libreelec"\nSAMBA_PASSWORD=""\n' > $SV/samba.conf ;;
   esac
   [ $1 = upgradele ] && echo libreelec > /storage/.cache/hades-network
+  case $1 in
+    encown) sed -e 's/^  smb encrypt = .*/  Server SMB Encrypt = desired/' /etc/samba/smb.conf > /storage/.config/samba.conf ;;
+    encshare) { cat /etc/samba/smb.conf; printf '\n[Mine]\n  path = /storage/videos\n  smb encrypt = required\n'; } > /storage/.config/samba.conf ;;
+    encuser) sed -e 's/^  smb encrypt = .*/  Server SMB Encrypt = off/' /etc/samba/smb.conf > /storage/.config/samba.conf ;;
+  esac
   if [ $1 = userconf ]; then
     # a configuration of the user's own: a share of all of /storage ("Public" with capitals), a link, a path with
     # "..", a link in the videos that leads to the settings, a share with no path, one that takes "guest ok" from
@@ -137,6 +178,22 @@ probe() {
   fi
   printf '%s %s %s %s\n' "$c" "$who" "$share" "$res" >> $O/$v-e2e
 }
+# wire <case> <who> <share> <smbclient options>: the file TEXT of that share through the relay: "clear" or "not-clear"
+# where it could be read, as its text went by, or the NT_STATUS of the refusal
+wire() {
+  local c=$1 who=$2 share=$3 seen=/tmp/wire-$1-$2-$3 out r res i=0
+  shift 3
+  python3 /storage/lib/relay.py $seen 2>> $O/relay.log &
+  while [ ! -e $seen.ready ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  out=$(smbclient "$@" -p 4445 "//127.0.0.1/$share" -c 'get TEXT /dev/null' 2>&1); r=$?
+  wait $!
+  if [ $r = 0 ]; then
+    res=$(cat $seen)
+  else
+    res=$(printf '%s\n' "$out" | grep -o 'NT_STATUS_[A-Z_]*' | head -n 1)
+  fi
+  printf '%s %s %s %s\n' "$c" "$who" "$share" "${res:-FAILED-$r}" >> $O/test-e2e
+}
 # smbd_up / smbd_down: the image's smbd with what the last pass wrote, on the loopback
 smbd_up() {
   LD_PRELOAD=/storage/lib/setgroups-stand-in.so smbd -F --debug-stdout --debuglevel=1 \
@@ -161,8 +218,8 @@ asks() { # <variant> <case> <who> <smbclient options>: the probes of the shares 
     media:anon|media:stranger|upgrade:anon|upgrade:stranger|userconf:anon|userconf:stranger) probe $v $c $who Logfiles "$@" ;;
   esac
 }
-for c in secure off all upgradele; do pass ref $c; done
-for c in off upgradele tpfail; do pass test $c; done
+for c in secure off all upgradele encown; do pass ref $c; done
+for c in off upgradele tpfail encown encuser encshare; do pass test $c; done
 # and what smbd lets in: without a password for the media shares only (also with the user's own shares, and after an
 # update, with the login that samba-config made), with a password, and every share
 : > $O/test-e2e
@@ -182,6 +239,20 @@ for c in media upgrade userconf secure all; do
   if [ $c = userconf ]; then
     for s in Everything Linked DotDot VideoLink Inherit OnlyGuest Included Sub; do probe test $c anon $s -N; done
   fi
+  smbd_down
+done
+# encryption, with a device of today and an old one (SMB 2.1, which has none), with the login and as a guest
+OLD='--option=clientmaxprotocol=SMB2_10'
+for c in secure encdes encreq encmedia encall; do
+  pass test $c
+  echo "== $c" >> $O/smbd.log
+  if ! smbd_up; then echo "$c smbd did-not-start -" >> $O/test-e2e; smbd_down; continue; fi
+  for s in Videos Configfiles; do
+    wire $c today $s -U 'tester%Pw123456'
+    wire $c old $s -U 'tester%Pw123456' $OLD
+    wire $c todayguest $s -N
+    wire $c oldguest $s -N $OLD
+  done
   smbd_down
 done
 exit 0

@@ -102,27 +102,24 @@ media_path() {
   return 1
 }
 
-# Hades: without a password, a guest reaches the media shares only, unless the user chose every share
-# (SAMBA_GUEST_ALL="true", as in LibreELEC). Every other share (Configfiles, Userdata, Update, Backup, Logfiles,
-# Kodi-Failed, and a share of the user's own configuration outside the media folders) asks for the user and the
-# password. The shares are read as Samba reads the file (testparm: its includes, the other names of a parameter, what a
-# share takes from [global]), and each one that is not of media and lets a guest in is closed by a section of its name
-# at the end of the file, which Samba merges into it. Returns 1 where testparm cannot read the file.
-close_system_shares() {
-  local tp="${SMB_DIR}/testparm.$$" gok gonly path name closed=0
+# Hades: the shares of the file $1, read as Samba reads it (testparm: its includes, the other names of a parameter,
+# what a share takes from [global]), into the file $2: five lines for each one, guest ok, guest only, path, an
+# encryption of its own (empty: the one of [global]) and name. Returns 1 where testparm cannot read the file.
+read_shares() {
+  local tp="${SMB_DIR}/testparm.$$"
   if ! testparm -s -l -v "$1" > "${tp}" 2>/dev/null; then
     rm -f "${tp}"
     return 1
   fi
-  # four lines for each share: guest ok, guest only, path, name (what a share does not set, it takes from [global])
   awk '
     function share() {
       if (name != "" && tolower(name) != "global" && tolower(name) != "ipc$")
-        printf "%s\n%s\n%s\n%s\n", gok, gonly, path, name
+        printf "%s\n%s\n%s\n%s\n%s\n", gok, gonly, path, enc, name
     }
     /^\[.*\]$/ {
       share()
       name = substr($0, 2, length($0) - 2); gok = g_ok; gonly = g_only; path = g_path
+      enc = ""
       next
     }
     /^\t[^=]+ = / {
@@ -132,20 +129,79 @@ close_system_shares() {
         if (k == "guest ok") g_ok = v; else if (k == "guest only") g_only = v; else if (k == "path") g_path = v
       } else {
         if (k == "guest ok") gok = v; else if (k == "guest only") gonly = v; else if (k == "path") path = v
+        else if (k == "server smb encrypt") enc = v
       }
     }
-    END { share() }' "${tp}" > "${tp}.shares"
+    END { share() }' "${tp}" > "$2"
   rm -f "${tp}"
-  while IFS= read -r gok && IFS= read -r gonly && IFS= read -r path && IFS= read -r name; do
+}
+
+# Hades: without a password, a guest reaches the media shares only, unless the user chose every share
+# (SAMBA_GUEST_ALL="true", as in LibreELEC). Every other share (Configfiles, Userdata, Update, Backup, Logfiles,
+# Kodi-Failed, and a share of the user's own configuration outside the media folders) asks for the user and the
+# password: each one that is not of media and lets a guest in (read_shares) is closed by a section of its name at the
+# end of the file, which Samba merges into it. Returns 1 where testparm cannot read the file.
+close_system_shares() {
+  local shares="${SMB_DIR}/shares.$$" gok gonly path enc name closed=0
+  read_shares "$1" "${shares}" || return 1
+  while IFS= read -r gok && IFS= read -r gonly && IFS= read -r path && IFS= read -r enc && IFS= read -r name; do
     [ "${gok}" = Yes ] || [ "${gonly}" = Yes ] || continue
     media_path "${path}" && continue
     [ ${closed} -gt 0 ] || printf '# Hades: without a password, the media shares only (SAMBA_GUEST_ALL="false")\n' >> "$1"
     printf '[%s]\n  guest ok = no\n  guest only = no\n\n' "${name}" >> "$1"
     closed=$((closed + 1))
-  done < "${tp}.shares"
-  rm -f "${tp}.shares"
+  done < "${shares}"
+  rm -f "${shares}"
   echo "Samba: without a password, the media shares only; ${closed} other shares ask for the user and the password"
   return 0
+}
+
+# Hades: the encryption of [global] in the file $1 is $2, said once: a line of it that the file has (by either of its
+# names, "smb encrypt" and "server smb encrypt") is taken out. The lines of the shares stay as they are.
+global_encrypt() {
+  awk -v level="$2" '
+    BEGIN { global = 1 }
+    /^[ \t]*\[/ {
+      s = tolower($0)
+      sub(/^[ \t]*\[[ \t]*/, "", s)
+      sub(/[ \t]*\].*/, "", s)
+      global = (s == "global" || s == "globals")
+      print
+      if (global && !said) {
+        print "  server smb encrypt = " level
+        said = 1
+      }
+      next
+    }
+    global {
+      k = tolower($0)
+      sub(/=.*/, "", k)
+      gsub(/[ \t]/, "", k)
+      if (k == "smbencrypt" || k == "serversmbencrypt")
+        next
+    }
+    { print }' "$1" > "$1.enc" && cat "$1.enc" > "$1"
+  rm -f "$1.enc"
+}
+
+# Hades: the encryption of each share of the file $1, by a section of its name at the end of the file, as
+# close_system_shares: "desired", so that who signed in from a device that can encrypt is encrypted there; and where $2
+# is "required", a share that no guest reaches takes only an encrypted client. In the shares and not in [global]: said
+# there, Samba asks for it in the session too, and drops the connection of a client that tries first without a user,
+# as some do to look, instead of answering that it needs one; "required" there refuses every guest. A share of the
+# user's own configuration that says its own encryption keeps it, unless it is less than what must be. Returns 1 where
+# testparm cannot read the file.
+encrypt_shares() {
+  local shares="${SMB_DIR}/shares.$$" gok gonly path enc name level
+  read_shares "$1" "${shares}" || return 1
+  printf '\n# Hades: encryption (SAMBA_ENCRYPT="%s")\n' "$2" >> "$1"
+  while IFS= read -r gok && IFS= read -r gonly && IFS= read -r path && IFS= read -r enc && IFS= read -r name; do
+    level=desired
+    [ "${gok}" = Yes ] || [ "${gonly}" = Yes ] || level=$2
+    [ -z "${enc}" ] || [ "${level}" = required ] || continue
+    printf '[%s]\n  server smb encrypt = %s\n\n' "${name}" "${level}" >> "$1"
+  done < "${shares}"
+  rm -f "${shares}"
 }
 
 # Hades: Samba stays off until the user enables it
@@ -158,6 +214,7 @@ if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; th
   SAMBA_MINPROTOCOL=SMB2
   SAMBA_MAXPROTOCOL=SMB3
   SAMBA_GUEST_ALL=
+  SAMBA_ENCRYPT=
 
   . ${SMB_SERVICECONF}
 
@@ -262,6 +319,9 @@ if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; th
     ADD_CONFIG="${ADD_CONFIG}  workgroup = ${SAMBA_WORKGROUP:-WORKGROUP}\n"
   fi
 
+  # Hades: what must be encrypted needs SMB 3, whatever the highest protocol was set to
+  [ "${SAMBA_ENCRYPT}" = "required" ] && SAMBA_MAXPROTOCOL=SMB3
+
   ADD_CONFIG="${ADD_CONFIG}  server min protocol = ${SAMBA_MINPROTOCOL/SMB1/NT1}\n"
   ADD_CONFIG="${ADD_CONFIG}  server max protocol = ${SAMBA_MAXPROTOCOL/SMB1/NT1}\n"
 
@@ -324,6 +384,20 @@ GUIDE
       printf 'nobody = root\nroot = "%s"\n' "${SAMBA_USERNAME}" > /run/samba/samba.map
     else
       echo "WARNING: no Samba credentials available, nobody can log in"
+    fi
+  fi
+
+  # Hades: encryption, as chosen in the settings (SAMBA_ENCRYPT). Not set or "off", as in LibreELEC: nothing is
+  # encrypted, unless the user's own configuration says so. "desired": who signs in from a device that can encrypt
+  # (SMB 3) is encrypted, and nobody is left out. "required": who signs in is encrypted or does not get in. A guest
+  # has no password to make a key from and is never encrypted, so what opens without a password stays as it is.
+  if [ "${SAMBA_ENCRYPT}" = "required" ] && [ "${SAMBA_SECURE}" = "true" ]; then
+    global_encrypt ${SMB_TMP} required
+  elif [ "${SAMBA_ENCRYPT}" = "required" ] || [ "${SAMBA_ENCRYPT}" = "desired" ]; then
+    global_encrypt ${SMB_TMP} default
+    if ! encrypt_shares ${SMB_TMP} ${SAMBA_ENCRYPT}; then
+      echo "WARNING: testparm cannot read the configuration of Samba; its encryption is ${SAMBA_ENCRYPT} for everyone"
+      global_encrypt ${SMB_TMP} ${SAMBA_ENCRYPT}
     fi
   fi
 

@@ -154,6 +154,28 @@ def tpfail():
     return set_is("tpfail", set())
 
 
+def wires(case, **want):
+    """What went by on the wire of the case, as <who>_<share>=<answer>: "clear", "not-clear" (encrypted) or
+    "refused"."""
+    ran(case)
+    got = {k: asked(case, *k.split("_")) for k in want}
+    got = {k: "refused" if v.startswith("NT_STATUS_") else v for k, v in got.items()}
+    wrong = {k: v for k, v in got.items() if v != want[k]}
+    return not wrong, f"not as wanted: {wrong}" if wrong else ", ".join(f"{k} {v}" for k, v in sorted(got.items()))
+
+
+def encrypt_is(case, **want):
+    """The encryption of sections ("globals" is [global]), as testparm read the smb.conf of the case: a share that
+    says none of its own has the one of [global]."""
+    ran(case)
+    got = {}
+    for name, body in re.findall(r"^\[(.*)\]\n((?:(?!\[).*\n?)*)", text(f"test-{case}.tp"), re.M):
+        m = re.search(r"^\tserver smb encrypt = (.*)$", body, re.M)
+        got["globals" if name == "global" else name] = m.group(1) if m else got.get("globals", "default")
+    wrong = {k: got.get(k) for k, v in want.items() if got.get(k) != v}
+    return not wrong, f"not as wanted: {wrong}" if wrong else f"{want}"
+
+
 GUESTS = ("anon", "stranger")
 CHECKS = [
     ("1", "with a password, as before", lambda: same("secure")),
@@ -187,6 +209,29 @@ CHECKS = [
     ("14", "every share without a password: smbd lets a guest in everywhere",
      lambda: answers("all", "OK", [(w, s) for w in GUESTS for s in ("Videos", "USBDISK") + SYSTEM
                                     if s != "Logfiles"])),
+    ("15", "encryption off: nobody is encrypted, nobody is left out",
+     lambda: wires("secure", today_Videos="clear", old_Videos="clear", today_Configfiles="clear",
+                   old_Configfiles="clear", todayguest_Videos="refused")),
+    ("16", "encryption where the device can: one of today is encrypted, an old one still gets in",
+     lambda: wires("encdes", today_Videos="not-clear", today_Configfiles="not-clear", old_Videos="clear",
+                   old_Configfiles="clear")),
+    ("16b", "encryption where the device can: who tries without a user is answered as before, not cut off",
+     lambda: answers("encdes", "NT_STATUS_ACCESS_DENIED", [("todayguest", "Videos"), ("oldguest", "Videos")])),
+    ("17", "encryption always, with a password (the highest protocol set to SMB2): encrypted or refused",
+     lambda: wires("encreq", today_Videos="not-clear", today_Configfiles="not-clear", old_Videos="refused",
+                   old_Configfiles="refused", todayguest_Videos="refused")),
+    ("18", "encryption always, the media shares without a password: a guest reaches them, a login of the other "
+     "shares is encrypted or refused",
+     lambda: wires("encmedia", todayguest_Videos="clear", oldguest_Videos="clear", today_Videos="not-clear",
+                   today_Configfiles="not-clear", old_Configfiles="refused", todayguest_Configfiles="refused")),
+    ("19", "encryption always, every share without a password: a guest reaches every share, as before",
+     lambda: wires("encall", todayguest_Videos="clear", oldguest_Videos="clear", todayguest_Configfiles="clear",
+                   oldguest_Configfiles="clear")),
+    ("20", "encryption off, a configuration of the user's own that asks for it: as before", lambda: same("encown")),
+    ("21", "encryption always, over a line of the user's own configuration that turns it off",
+     lambda: encrypt_is("encuser", globals="required", Videos="required")),
+    ("22", "encryption where the device can, a share of the user's own that must be encrypted: it stays so",
+     lambda: encrypt_is("encshare", Mine="required", Videos="desired", Configfiles="desired")),
 ]
 
 

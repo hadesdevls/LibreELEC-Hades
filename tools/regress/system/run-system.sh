@@ -25,8 +25,10 @@
 #              lets clients in: with a password, off, and every share without a password as the samba-config of
 #              REGRESS_SYSTEM_BEFORE; without a password, the media shares only, also after an update (with a login
 #              made) and with a configuration of the user's own; As in LibreELEC kept over an update; no share open
-#              where testparm cannot read the file. The samba-config of REGRESS_SYSTEM_BEFORE must fail exactly the 8
-#              checks of what is new, and each mutant of the tree's exactly its own
+#              where testparm cannot read the file. And the encryption of the shares: none unless it is chosen; who
+#              signs in is encrypted where the client can, or refused where it cannot and must; a guest and a client
+#              that tries first without a user as they were. The samba-config of REGRESS_SYSTEM_BEFORE must fail
+#              exactly the 13 checks of what is new, and each mutant of the tree's exactly its own
 #   diagfilter the filter of the diagnostics and pastekodi (diag_filter_test.sh): a password on the kernel's command
 #              line in the files that are not logs, the shares of drives that Samba renamed, a DisplayID block cut
 #              short or longer than its section, and what pastekodi uploads; those of REGRESS_SYSTEM_BEFORE must fail
@@ -280,12 +282,12 @@ stage_sambaguest() {
   before "$P" $S || { rg_item sambaguest FAILED "no samba-config at $BEFORE"; return 1; }
   L=$RG_W/logs/sambaguest.log
   rg_log "$L" env WORK="$D/w" bash "$GT" "$SYS" "$T/$S" "$P/$S"
-  v=$(rg_pass "$L" '^GUEST: 16 checks passed, 0 failed$' '^  FAIL ')
+  v=$(rg_pass "$L" '^GUEST: 25 checks passed, 0 failed$' '^  FAIL ')
   rg_item sambaguest "$(rg_say "$v")" "$(rg_rest "$v"), the reference the samba-config of $BEFORE"
   # the samba-config of BEFORE: every share open without a password, no login made, no SAMBA_GUEST_ALL
   L=$RG_W/logs/sambaguest.before.log
   rg_log "$L" env WORK="$D/w" bash "$GT" "$SYS" "$P/$S" "$P/$S"
-  v=$(rg_fails "$L" 8 '^  FAIL ' '^  FAIL (4b|5|7|8b|9|10|11|12) ')
+  v=$(rg_fails "$L" 13 '^  FAIL ' '^  FAIL (4b|5|7|8b|9|10|11|12|16|17|18|21|22) ')
   rg_item sambaguest.before "$(rg_say "$v")" "$(rg_rest "$v") (the samba-config of $BEFORE)"
   # the mutants of the tree's samba-config, three lines each: <name> <the checks that must fail, and they only>, a line
   # of samba-config, and the line in its place. "where" judges a path by its name, not by where it leads: the drive,
@@ -300,13 +302,13 @@ stage_sambaguest() {
     v=$(rg_fails "$L" "$(printf '%s\n' "$ids" | tr '|' '\n' | wc -l)" '^  FAIL ' "^  FAIL ($ids) ")
     rg_item sambaguest.mut.$m "$(rg_say "$v")" "$(rg_rest "$v")"
   done <<'MUT'
-secure 1|12|13
+secure 1|12|13|15|16|16b|17|20
     if [ "${SAMBA_SECURE}" = "true" ] ; then
     if false ; then
 off 2
 if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; then
 if true; then
-all 3|4a|14
+all 3|4a|14|19
   if [ "${SAMBA_SECURE}" = "false" -a "${SAMBA_GUEST_ALL}" = "true" ] ; then
   if false ; then
 where 5|6|9|10|11
@@ -324,6 +326,24 @@ migrate 4a|4b
 failclosed 12
         SAMBA_SECURE=true
         :
+encoff 16|18|22
+    if ! encrypt_shares ${SMB_TMP} ${SAMBA_ENCRYPT}; then
+    if false; then
+encguest 18|19
+  if [ "${SAMBA_ENCRYPT}" = "required" ] && [ "${SAMBA_SECURE}" = "true" ]; then
+  if [ "${SAMBA_ENCRYPT}" = "required" ]; then
+encsession 16b
+    global_encrypt ${SMB_TMP} default
+    global_encrypt ${SMB_TMP} desired
+encmax 17
+  [ "${SAMBA_ENCRYPT}" = "required" ] && SAMBA_MAXPROTOCOL=SMB3
+  :
+encline 16|17|18|21
+      if (k == "smbencrypt" || k == "serversmbencrypt")
+      if (0)
+encown 22
+    [ -z "${enc}" ] || [ "${level}" = required ] || continue
+    :
 MUT
   rg_rm "$D"
 }
