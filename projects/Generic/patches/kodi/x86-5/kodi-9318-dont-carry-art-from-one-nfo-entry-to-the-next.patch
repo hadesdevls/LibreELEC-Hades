@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 8 Oct 2026 13:39:48 +0100
+Subject: [PATCH] [VideoInfoScanner] Don't carry art from one nfo entry to the
+ next.
+
+The versions and extras a disc's nfo holds after the movie are added
+through one item, reused for each, which kept the art found for the
+entry before. Every extra after a version on a disc took the version's
+art. Clear it for each entry.
+
+An entry also holds the movie's art, as an export writes the movie's
+details for each of its versions and extras. A version shows its
+movie's art anyway, but an extra shows only its own, so leave the
+movie's out of an extra's entry. Its own is in the files beside it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c90a671f027515f66bbe67fa2f428adc66ea9abf)
+---
+ xbmc/video/VideoInfoScanner.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 73f35f808695a75ee33c3bcdddbbbc246d97a6f8..53430deee1fea73a3937963232541293adedf391 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -1649,13 +1649,22 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       int index{1};
+       while (true)
+       {
++        // The item is reused for every entry, so must not keep the art found for the one before
+         tag->Reset();
++        item.ClearArt();
+         const InfoType versionResult{loader->LoadVersion(++index, *tag)};
+         if (versionResult == InfoType::NONE)
+           break; // No further <movie> entries
+         if (versionResult != InfoType::FULL)
+           continue; // Entry cannot stand alone as a version - skip it, but keep looking
+ 
++        // An entry holds the movie's art, which an extra shows none of. Its own is beside it.
++        if (tag->GetAssetInfo().GetType() == VideoAssetType::EXTRA)
++        {
++          tag->m_strPictureURL.Clear();
++          tag->m_fanart.Clear();
++        }
++
+         // A <playlist> nfo element identifies the disc playlist the info belongs to.
+         // The item is reused for every entry, so a version without one must not inherit the
+         // playlist of the entry before it
