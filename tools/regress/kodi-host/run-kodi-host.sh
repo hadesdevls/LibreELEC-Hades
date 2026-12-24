@@ -4088,6 +4088,9 @@ stage_guiinfo() {
     'PASS wake fd 0, 64 ordered transitions, 4097 events, no power locks on input' || rc=1
   check_probe "$tree" guiinfo/pvr_wake_test.py \
     'PASS no client, active client, power transitions, concurrent stop and wake' || rc=1
+  # (3.0) the art and the streams of a video that plays, looked for away from the application's thread
+  check_probe "$tree" guiinfo/video_look_test.py \
+    'PASS 26 checks of the look for what a video lacks' 'PASS 13 of 13 broken copies fail' || rc=1
   return "$rc"
 }
 STAGES="$STAGES guiinfo"
