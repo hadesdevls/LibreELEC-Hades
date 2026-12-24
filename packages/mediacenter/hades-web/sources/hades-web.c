@@ -531,6 +531,10 @@ static bool names_us(const char* host, const struct sockaddr_in* local)
   else if (own && strncasecmp(host, g_host, own) == 0)
   {
     rest = host + own;
+    /* (".local", or "-2.local": what avahi calls this system where another one of the network has its name already) */
+    const size_t digits = *rest == '-' ? strspn(rest + 1, "0123456789") : 0;
+    if (digits && digits <= 3 && strncasecmp(rest + 1 + digits, ".local", 6) == 0)
+      rest += 1 + digits;
     if (strncasecmp(rest, ".local", 6) == 0)
       rest += 6;
   }
