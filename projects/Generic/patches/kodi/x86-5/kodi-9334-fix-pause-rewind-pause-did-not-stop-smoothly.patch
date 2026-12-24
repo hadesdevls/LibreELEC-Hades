@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 28 Jul 2026 21:23:24 +0100
+Subject: [PATCH] [RenderManager] Fix pause -> rewind -> pause did not stop
+ smoothly.
+
+(cherry picked from commit 02dc672f484f3cf82055953f2812027554e67129)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index c41751dbb7375671f6ae083fa9c56a7481f9c516..9a3bfe248cd1810dc7710d7083eedfdfa64ad073 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -2124,8 +2124,8 @@ void CRenderManager::PrepareNextRender()
+   // Renderers that hand frames to a hardware plane queue (VideoBypassesFramebuffer)
+   // cannot take a released frame back: frames released without the latency during an
+   // internal pause (caching, display reset) keep that lead and video stays ahead of audio.
+-  const bool isPaused =
+-      m_dvdClock.IsPaused() && !(m_pRenderer && m_pRenderer->VideoBypassesFramebuffer());
++  const bool clockPaused = m_dvdClock.IsPaused();
++  const bool isPaused = clockPaused && !(m_pRenderer && m_pRenderer->VideoBypassesFramebuffer());
+   double renderPts = frameOnScreen;
+   if (!isPaused)
+     renderPts += m_displayLatency;
+@@ -2151,8 +2151,10 @@ void CRenderManager::PrepareNextRender()
+     }
+   }
+ 
++  // GetClockSpeed() keeps the last speed while paused, so check the clock itself;
++  // isPaused is always false for renderers that bypass the framebuffer.
+   const double nextFramePts =
+-      m_dvdClock.GetClockSpeed() < 0 ? renderPts : m_Queue[m_queued.front()].pts;
++      (!clockPaused && m_dvdClock.GetClockSpeed() < 0) ? renderPts : m_Queue[m_queued.front()].pts;
+ 
+   if (m_clockSync.m_enabled)
+   {
