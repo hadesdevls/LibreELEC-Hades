@@ -709,7 +709,8 @@ stage_slkeep() {
   P=$(git -C "$REGRESS_LE_GIT" ls-tree --name-only "$REGRESS_LE_REF" projects/Generic/patches/ffmpeg/ | grep -m1 '/ffmpeg-9977-')
   [ -n "$P" ] || { rg_item slkeep FAILED "no ffmpeg-9977 in the tree"; return 1; }
   rg_log "$L/build-slkeep-after.log" sl_ff "$SL/after" - -
-  rg_log "$L/build-slkeep-before.log" sl_ff "$SL/before" '^ffmpeg-9977-' -
+  # (ffmpeg-9980-00, for the streams of two layers alone, is written on the lines of ffmpeg-9977: it goes with it)
+  rg_log "$L/build-slkeep-before.log" sl_ff "$SL/before" '^ffmpeg-(9977|9980-00)-' -
   for n in after before; do
     v=$(rg_pass "$L/build-slkeep-$n.log" '^FF: (built in|.*already built)' '^FF: (PATCH FAILED|BUILD FAILED|EDIT|sha256|no |slkeep.c does not)')
     rg_item "build-slkeep-$n" "$(rg_say "$v")" "$(rg_rest "$v")$(grep -a -m1 '^FFSRC' "$L/build-slkeep-$n.log" | sed 's/^FFSRC/;/')"
