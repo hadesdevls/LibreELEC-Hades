@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:55:29 +0000
+Subject: [PATCH] luks2: take the size of the moved segment after an
+ interruption
+
+An in-place decryption with data shift ends with the moved segment, the
+first piece of the data, that was put out of the way at the start. With a
+hotzone size below the data shift, it is smaller than the pieces before it.
+
+Within one run its size is taken from the header as the last piece before
+it ends. A run that starts there (a power cut after that piece, and before
+the header says that the moved segment is in reencryption, which is the
+whole time that its journal is being written) takes the data shift
+instead, as for any other piece. It then goes beyond the moved segment:
+  - with a journal that has room for the moved segment only, it fails
+    ("Failed to write reencryption resilience metadata"), every time;
+  - with any other protection, what follows the moved segment, which is
+    plaintext already, would be decrypted again.
+
+Take its size there too.
+
+Seen by cutting the power in a recorded start of a virtual machine: 2 of
+52 cuts of a decryption with an 8 MiB hotzone and a 16 MiB data shift
+could not go on.
+---
+ lib/luks2/luks2_reencrypt.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/lib/luks2/luks2_reencrypt.c b/lib/luks2/luks2_reencrypt.c
+index 468e0cc..9b61ea5 100644
+--- a/lib/luks2/luks2_reencrypt.c
++++ b/lib/luks2/luks2_reencrypt.c
+@@ -1237,6 +1237,15 @@ static int reencrypt_context_init(struct crypt_device *cd,
+ 
+ 	_load_backup_segments(hdr, rh);
+ 
++	/*
++	 * The moved segment, the last hotzone of a decryption with data shift,
++	 * may be smaller than the data shift, the length of any other hotzone.
++	 */
++	if (rh->jobj_segment_moved && !rh->offset &&
++	    rh->mode == CRYPT_REENCRYPT_DECRYPT &&
++	    rh->rp.type == REENC_PROTECTION_DATASHIFT)
++		rh->length = json_segment_get_size(rh->jobj_segment_moved, 0);
++
+ 	r = LUKS2_keyslot_reencrypt_load(cd, hdr, rh->reenc_keyslot, &rh->rp_moved_segment, false);
+ 	if (r < 0)
+ 		return r;

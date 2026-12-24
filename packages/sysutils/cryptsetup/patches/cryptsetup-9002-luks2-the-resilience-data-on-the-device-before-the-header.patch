@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 07:06:27 +0000
+Subject: [PATCH] luks2: the resilience data on the device before the header
+
+Before a hotzone is written, its checksums (or its journal) are stored in
+the reencryption key slot, and then the header that says that this hotzone
+is being written. Nothing kept the device from writing its cache in the
+other order. After a power cut, a header with the checksums of the hotzone
+before it takes blocks of one kind for the other, and the recovery writes
+garbage over the hotzone.
+
+Flush the checksums before the header is written, and fail if they cannot
+be. In the same way, the second copy of the header is not written before
+the first one is known to be there: an error of that flush was only a
+debug message.
+---
+ lib/luks2/luks2_disk_metadata.c | 4 +++-
+ lib/luks2/luks2_keyslot_reenc.c | 7 ++++++-
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/lib/luks2/luks2_disk_metadata.c b/lib/luks2/luks2_disk_metadata.c
+index 69a3c6f..8e34d7d 100644
+--- a/lib/luks2/luks2_disk_metadata.c
++++ b/lib/luks2/luks2_disk_metadata.c
+@@ -344,7 +344,9 @@ static int hdr_write_disk(struct crypt_device *cd,
+ 				  LUKS2_HDR_BIN_LEN, offset) < (ssize_t)LUKS2_HDR_BIN_LEN)
+ 		r = -EIO;
+ 
+-	device_sync(cd, device);
++	/* the second copy is not touched before the first one is on the device */
++	if (fsync(devfd) < 0)
++		r = -EIO;
+ 	return r;
+ }
+ 
+diff --git a/lib/luks2/luks2_keyslot_reenc.c b/lib/luks2/luks2_keyslot_reenc.c
+index c75ea16..99076b1 100644
+--- a/lib/luks2/luks2_keyslot_reenc.c
++++ b/lib/luks2/luks2_keyslot_reenc.c
+@@ -176,7 +176,12 @@ static int reenc_keyslot_store_data(struct crypt_device *cd,
+ 					  buffer_len, area_offset) < 0)
+ 			r = -EIO;
+ 		else
+-			r = 0;
++			/*
++			 * The header that is written next says that this is there:
++			 * it must be on the device first, whatever order the
++			 * device writes its cache in.
++			 */
++			r = fsync(devfd) ? -EIO : 0;
+ 	} else
+ 		r = -EINVAL;
+ 

@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 07:06:27 +0000
+Subject: [PATCH] luks2: do not do the moved segment again once it is done
+
+The first piece of the data is moved out of the way when an in-place
+encryption or decryption with data shift starts, and it is the last one
+to be put in its place. Once it is there, the header says that no segment
+of the old kind is left, and only the final cleaning is missing: wiping
+what was moved, the key slots and the requirement.
+
+A power cut between both leaves a header that is "clean" and still asks
+for reencryption. The next run then takes the moved segment for one still
+to do:
+  - decryption (datashift-checksum) decrypts again the plaintext at the
+    start of the device, over it, and says that it succeeded: the first
+    data shift (16 MiB by default) of the file system is lost;
+  - encryption (datashift) finds no segment to work on and fails ("Failed
+    to set device segments for next reencryption hotzone"), every time.
+
+Tell that state by its segments: with a moved segment, no segment in
+reencryption and none of the old kind, everything is done and the run goes
+straight to the cleaning.
+
+Seen by cutting the power, in a recorded run over files, at each write:
+17 of 641 cuts of a decryption lost data, and 28 of 565 of an encryption
+never ended. None with this.
+---
+ lib/luks2/luks2_reencrypt.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/lib/luks2/luks2_reencrypt.c b/lib/luks2/luks2_reencrypt.c
+index b097b3a..468e0cc 100644
+--- a/lib/luks2/luks2_reencrypt.c
++++ b/lib/luks2/luks2_reencrypt.c
+@@ -1244,7 +1244,19 @@ static int reencrypt_context_init(struct crypt_device *cd,
+ 	if (rh->rp_moved_segment.type == REENC_PROTECTION_NOT_SET)
+ 		log_dbg(cd, "No moved segment resilience configured.");
+ 
+-	if (rh->direction == CRYPT_REENCRYPT_BACKWARD)
++	/*
++	 * With a moved segment, the hotzone that holds it is the last one. Once
++	 * it is stored no segment is of the old type and no hotzone is left,
++	 * only the final cleaning (an interruption between both). The moved
++	 * segment must not be taken for one still to do: decryption would
++	 * decrypt again, over plaintext, the data at the start of the device.
++	 */
++	if (rh->jobj_segment_moved &&
++	    json_segments_segment_in_reencrypt(LUKS2_get_segments_jobj(hdr)) < 0 &&
++	    ((rh->mode == CRYPT_REENCRYPT_ENCRYPT && LUKS2_last_segment_by_type(hdr, "linear") < 0) ||
++	     (rh->mode == CRYPT_REENCRYPT_DECRYPT && LUKS2_last_segment_by_type(hdr, "crypt") < 0)))
++		rh->progress = device_size;
++	else if (rh->direction == CRYPT_REENCRYPT_BACKWARD)
+ 		rh->progress = device_size - rh->offset - rh->length;
+ 	else if (rh->jobj_segment_moved && rh->direction == CRYPT_REENCRYPT_FORWARD) {
+ 		if (rh->offset == json_segment_get_offset(LUKS2_get_segment_by_flag(hdr, "backup-moved-segment"), false))
