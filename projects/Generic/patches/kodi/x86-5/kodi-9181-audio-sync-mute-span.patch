@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 08:18:43 +0000
+Subject: [PATCH] [AE] Mute only the PCM frames consumed by the current mix
+
+A sync correction could erase the entire queued packet even when
+a shorter first track limited the mix or a pause fade kept the
+remaining frames for resume. Return the mute decision to the mixer
+and apply it after the split, before gain or limiting. Preserve the
+existing passthrough pause and replacement packet paths.
+
+Fixes: d29f32efb6b5 ("[AE] Keep unplayed PCM when the lead stream is shorter")
+Fixes: c6fcb802221f ("[AudioEngine] Keep the music after the pause fade")
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 40 ++++++++++++-------
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  7 +++-
+ 2 files changed, 32 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 8360dfb81b8cb82b66a078b0acef190c5031ba92..16be653e42bb5c7f34deeb2a63a065a367c6c0a3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3869,7 +3869,8 @@ bool CActiveAE::RunStages()
+           auto& queue = (*it)->m_processingBuffers->m_outputSamples;
+           if (m_mode == MODE_PCM && queue.front()->mixTail)
+             FillMixTail(queue);
+-          CSampleBuffer *tmp = SyncStream(*it);
++          const auto sync = SyncStream(*it);
++          CSampleBuffer* tmp = sync.replacement;
+           m_stats.UpdateStream(*it);
+           if (tmp)
+           {
+@@ -3888,6 +3889,19 @@ bool CActiveAE::RunStages()
+             continue;
+           (*it)->m_started = true;
+ 
++          // Apply a sync mute only after splitting off any pause fade. With
++          // several inputs, the leading packet also limits this contribution.
++          // The remainder has not played and may be audible on the next step.
++          if (sync.silence)
++          {
++            auto& packet = *queue.front()->pkt;
++            const int frames = out ? std::min(out->pkt->nb_samples, packet.nb_samples)
++                                   : packet.nb_samples;
++            const int stride = packet.bytes_per_sample * packet.config.channels / packet.planes;
++            for (int plane = 0; plane < packet.planes; ++plane)
++              std::memset(packet.data[plane], 0, frames * stride);
++          }
++
+           if (!out)
+           {
+             out = (*it)->m_processingBuffers->m_outputSamples.front();
+@@ -4179,7 +4193,7 @@ bool CActiveAE::RunStages()
+         if (!(*it)->m_processingBuffers->m_outputSamples.empty() && !(*it)->m_paused)
+         {
+           (*it)->m_started = true;
+-          buffer = SyncStream(*it);
++          buffer = SyncStream(*it).replacement;
+           m_stats.UpdateStream(*it);
+           if (!buffer)
+           {
+@@ -4506,14 +4520,14 @@ CSampleBuffer* CActiveAE::PlacePcmStart(CActiveAEStream* stream)
+   return PlacePcmStart(stream);
+ }
+ 
+-CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
++CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+ {
+-  CSampleBuffer *ret = NULL;
++  SyncResult sync;
+   stream->m_rawSilenceWait = false; // (Hades)
+   bool placeNow{false}; // (Hades)
+ 
+   if (!stream->m_pClock)
+-    return ret;
++    return sync;
+ 
+   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
+   {
+@@ -4521,7 +4535,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+     // first timed one when it arrives, even on a stream with sparse PTS.
+     if (IsTrueHDPassthrough() &&
+         !stream->m_processingBuffers->m_outputSamples.front()->timestamp)
+-      return nullptr;
++      return {};
+ 
+     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
+     stream->m_syncError.Flush(100ms);
+@@ -4547,7 +4561,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+   }
+ 
+   if (stream->m_placingPcm) // (Hades)
+-    return PlacePcmStart(stream);
++    return {PlacePcmStart(stream)};
+ 
+   double error;
+   double threshold = 100;
+@@ -4784,16 +4798,14 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+     }
+     else
+     {
+-      for(int i=0; i<buf->pkt->planes; i++)
+-      {
+-        memset(buf->pkt->data[i], 0, buf->pkt->linesize);
+-      }
++      sync.silence = true;
+     }
+   }
+   else if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_ADJUST)
+   {
+     if (error > 0)
+     {
++      auto*& ret = sync.replacement;
+       ret = m_silenceBuffers->GetFreeBuffer();
+       if (ret)
+       {
+@@ -4943,11 +4955,11 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+       }
+     }
+ 
+-    return ret;
++    return sync;
+   }
+ 
+   if (!newerror || stream->m_syncState != CAESyncInfo::AESyncState::SYNC_INSYNC)
+-    return ret;
++    return sync;
+ 
+   if (stream->m_resampleMode)
+   {
+@@ -4963,7 +4975,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+ 
+   stream->m_syncError.SetErrorInterval(stream->GetErrorInterval());
+ 
+-  return ret;
++  return sync;
+ }
+ 
+ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index ded420889b513b13800f31b450e98b8fd80cf267..f87523dd8e33d39d5f8a014e7d39fa60a5833acf 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -545,7 +545,12 @@ protected:
+ 
+   bool RunStages();
+   bool HasWork();
+-  CSampleBuffer* SyncStream(CActiveAEStream* stream);
++  struct SyncResult
++  {
++    CSampleBuffer* replacement{nullptr};
++    bool silence{false};
++  };
++  SyncResult SyncStream(CActiveAEStream* stream);
+   bool IsTrueHDPassthrough() const;
+   //! Hades: whether the sync of a stream that plays is being measured (SYNC_START, SYNC_MUTE)
+   bool IsSyncMeasuring() const;
