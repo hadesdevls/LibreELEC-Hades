@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:12:45 +0000
+Subject: [PATCH] [Hades][ActiveAE] End the engine without reading freed
+ buffers
+
+A pool of buffers that goes gives back what it holds of the others. The
+one of the output is the first of them in the class, and so went last:
+an engine that ended while it still held sound of a stream closed
+before, or of its own silence, read and wrote the memory of a pool that
+was gone. The resampler of the output leaves sound waiting there when it
+has enough. A pool put aside with its sound (Configure()) had it too,
+and the one of the visualisation with the sound that it is given.
+
+Those that hold sound of others go first. ThreadSanitizer found it at
+the end of a test.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 78bd7e4ba633ab61105053c27fce193faf670d31..2a09191378fdf945eb7f7ee3590829e148dc1717 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -734,6 +734,11 @@ CActiveAE::~CActiveAE()
+   m_settingsHandler.reset();
+ 
+   Dispose();
++  // Hades: a pool gives back the sound that it holds of the others when it goes: the output's (a
++  // member before them) and those put aside do it while the others are there
++  m_sinkBuffers.reset();
++  m_vizBuffers.reset();
++  ClearDiscardedBuffers();
+   delete m_encoder;
+ }
+ 
