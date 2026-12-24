@@ -160,6 +160,12 @@ struct CBaseRenderer
   void CutTo(const CRect&);
   void ManageRenderArea();
   bool ZoomToActiveArea(unsigned int, float);
+  ACTIVEAREA::Decision FilmForShape(unsigned int, int, int) const;
+  bool IntoShape(float) // (native Dolby Vision in that shape, which is for a video in 2D only)
+  {
+    ++m_askedForNative;
+    return false;
+  }
   bool LeavesPictureAsItIs() const { return false; }
   float GetAspectRatio() const { return m_sourceFrameRatio; }
   void ReorderDrawPoints() { m_points = m_destRect; }
@@ -182,6 +188,9 @@ struct CBaseRenderer
   CRect m_placeDest;
   // ... the shape of the screen, and the bars measured on the picture
   bool m_shaped = false;
+  SHAPE::NativeFit m_nativeFit = SHAPE::NativeFit::NONE;
+  CRect m_nativeDest;
+  int m_askedForNative = 0;
   bool m_barsMeasured = true;
   KODI::SUBTITLES::BARS::CBarsHysteresis m_subtitleBars;
   KODI::SUBTITLES::BARS::CBarsHysteresis m_subtitleBarsTop;
@@ -312,6 +321,9 @@ int main()
           r.m_sourceHeight = f.height;
           r.m_sourceFrameRatio = f.ratio;
           r.m_iFlags = GetFlagsStereoMode(f.layout);
+          // (a video in 2D before it was native Dolby Vision, moved into the shape: nothing of that is left)
+          r.m_nativeFit = SHAPE::NativeFit::MOVED;
+          r.m_nativeDest = CRect(7.0f, 7.0f, 77.0f, 77.0f);
           const bool side = CONF_FLAGS_STEREO_MODE_MASK(r.m_iFlags) == CONF_FLAGS_STEREO_MODE_SBS;
           const bool rightFirst = CONF_FLAGS_STEREO_CADENCE(r.m_iFlags) == CONF_FLAGS_STEREO_CADANCE_RIGHT_LEFT;
           std::vector<double> eyes[2];
@@ -350,6 +362,8 @@ int main()
             subtitle[eye] = SubtitleMove(PictureDepth(setting), place[eye]);
             eyes[eye] = Row(r, side, second, o.width);
           }
+          check(r.m_askedForNative == 0 && r.m_nativeFit == SHAPE::NativeFit::NONE,
+                at + ": the place of native Dolby Vision in 2D is not for a film in 3D");
           // the move, by the definition: a crossed disparity of so many thousandths, half to each eye
           const double width = static_cast<double>(place[0].Width());
           const long move = std::lround(setting / 1000.0 * 0.5 * width);

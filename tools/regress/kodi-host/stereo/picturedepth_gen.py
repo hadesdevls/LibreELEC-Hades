@@ -4,7 +4,8 @@
 #
 # takes out of a Kodi tree, as they are written there, what picturedepth_test.cpp compiles and runs:
 #   renderer.inc  of CBaseRenderer (BaseRenderer.cpp): GetVideoRect(), SetPictureDepth(), MoveInDepth(), CalcDestRect(),
-#                 CalcNormalRenderRect(), ClipRenderRect(), CutTo(), ManageRenderArea() and ZoomToActiveArea()
+#                 CalcNormalRenderRect(), ClipRenderRect(), CutTo(), ManageRenderArea(), FilmForShape() and
+#                 ZoomToActiveArea()
 #   overlay.inc   what the overlay renderer moves a subtitle by for the depth of the picture (OverlayRenderer.cpp)
 # Usage: picturedepth_gen.py <tree> <out dir>
 import pathlib
@@ -36,6 +37,7 @@ base = (renderers / "BaseRenderer.cpp").read_text(encoding="utf-8")
     "void CBaseRenderer::ClipRenderRect(",
     "void CBaseRenderer::CutTo(",
     "void CBaseRenderer::ManageRenderArea(",
+    "ACTIVEAREA::Decision CBaseRenderer::FilmForShape(",
     "bool CBaseRenderer::ZoomToActiveArea(",
 )), encoding="utf-8")
 overlay = (renderers / "OverlayRenderer.cpp").read_text(encoding="utf-8")

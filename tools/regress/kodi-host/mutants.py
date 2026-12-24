@@ -2662,7 +2662,7 @@ MUTANTS = [
     m('autodepth-ambiguous-matched', SD, [('!(static_cast<double>(best) < p.uniqueness * static_cast<double>(second))', 'false')],
       {'autodepth': 4}),
     m('autodepth-no-comfort-limit', SD, [('return std::min(std::max(depth, m_params.floor), m_params.comfort);',
-                                          'return std::max(depth, m_params.floor);')], {'autodepth': 3, 'autodepth_gl': 3}),
+                                          'return std::max(depth, m_params.floor);')], {'autodepth': 3, 'autodepth_gl': 5}),
     m('autodepth-jumps', SD, [('m_value = std::min(m_target, m_value + static_cast<float>(m_params.speed * elapsed));',
                                'm_value = m_target;')], {'autodepth': 1}),
     m('autodepth-one-measure-enough', SD, [('  for (size_t j = m_entries.size() - confirm; j < m_entries.size(); ++j)',
@@ -2674,9 +2674,9 @@ MUTANTS = [
                                        'if (false)')], {'autodepth': 1}),
     m('autodepth-interface-follows-picture', SD, [('  if (!shown)\n', '  if (true)\n')], {'autodepth': 4}),
     m('autodepth-gl-eyes-swapped', SC, [('const int top = eye == 0 ? eyeHeight : 0;', 'const int top = eye == 0 ? 0 : eyeHeight;')],
-      {'autodepth_gl': 6}),
+      {'autodepth_gl': 9}),
     m('autodepth-gl-rows-flipped', SC, [('const int glRow = (eye == 0 ? HEIGHT : 0) + (HEIGHT - 1 - row);',
-                                         'const int glRow = (eye == 0 ? HEIGHT : 0) + row;')], {'autodepth_gl': 3}),
+                                         'const int glRow = (eye == 0 ? HEIGHT : 0) + row;')], {'autodepth_gl': 5}),
     # ---- an HDR video in a 3D output: the passes of the eyes (StereoViews.h), the clear and the composite over
     # the whole buffer (WholeBuffer.h), and their callers (Application.cpp, WinSystemGbmGLESContext)
     m('hdr3d-right-eye-left-out', SV, [('  if (mode != RenderStereoMode::MONO)\n', '  if (false)\n')],
@@ -2916,6 +2916,10 @@ MUTANTS = [
       [('  m_movedInDepth = true;\n  ReorderDrawPoints();\n', '  m_movedInDepth = true;\n')], {'picturedepth': 36720}),
     m('picturedepth-not-in-the-shape-of-the-screen', 'xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp',
       [('    MoveInDepth(); // (Hades: ...', '    // (Hades: ...')], {'picturedepth': 2600}),
+    m('picturedepth-native-place-of-2d-kept', 'xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp',
+      [('  if (!shape || !asItIs || stereo_mode != 0)\n'
+        '    m_nativeFit = KODI::WINDOWING::SCREEN_SHAPE::NativeFit::NONE;\n', '')],
+      {'picturedepth': 16993}),
     m('picturedepth-paused-not-drawn', 'xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp',
       [('  if (CGUIComponent* gui = CServiceBroker::GetGUI())\n    gui->GetWindowManager().MarkDirty();\n}',
         '}')], {'picturedepth': 1}),
