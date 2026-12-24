@@ -69,10 +69,11 @@ def main():
         os.makedirs(dest)
         # (what the tests read: the sources, the find modules and platform files of the build, the shaders, the
         # keymaps, the settings, Hades' includes of the skins, the translations that the build brings and the list of
-        # what is installed, the strings of the core and of Estuary, and the list of the licences)
+        # what is installed, the strings of the core and of Estuary, the scrapers of TMDb, and the list of the licences)
         for top in ('xbmc', 'cmake/modules', 'cmake/platform', 'tools/dvbridge', 'system/shaders', 'system/keymaps',
                     'system/settings', 'system/hades', 'system/language-overlay', 'cmake/installdata', 'LICENSES',
-                    'addons/resource.language.en_gb',
+                    'addons/resource.language.en_gb', 'addons/metadata.themoviedb.org.python',
+                    'addons/metadata.tvshows.themoviedb.org.python',
                     'addons/skin.estuary/language', 'addons/skin.estuary/xml', 'addons/skin.estuary/fonts'):
             if os.path.isdir(os.path.join(tree, top)):
                 link_tree(tree, dest, top)

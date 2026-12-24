@@ -4519,5 +4519,50 @@ stage_pausedseek() {
 }
 STAGES="$STAGES pausedseek"
 
+# (2.1) what a scan of the video library does with a search that fails (it goes on without asking, does not take it for
+# a video that is not there, and says so once at the end) and with the subtitles beside a video, a Blu-ray copy
+# included: the code of CVideoInfoScanner, CVideoInfoDownloader and CScraper over a scraper and files made here
+# (scan/scan_results_test.cpp); its texts in every language (scan/scan_texts.py); how the scrapers of TMDb that come with
+# Kodi end a search (scan/scrapers_test.py); and their mutants
+eval "build_before_scanend() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    scanresults)
+      mkdir -p "$3" && {
+        $RG_PY "$H/scan/scan_results_gen.py" "$2" "$3" &&
+          $CXX ${WERR:-} $SAN -I "$3" "$H/scan/scan_results_test.cpp" -o "$3/t"
+      } > "$3/build.log" 2>&1 < /dev/null ;;
+    scantexts) mkdir -p "$3" && cp "$H/scan/scan_texts.py" "$3/t" ;;
+    scanscrapers) mkdir -p "$3" && cp "$H/scan/scrapers_test.py" "$3/t" ;;
+    *) build_before_scanend "$@" ;;
+  esac
+}
+eval "run_before_scanend() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    scanresults) timeout 60 "$3/t" ;;
+    scantexts) $RG_PY "$3/t" "$2" ;;
+    scanscrapers) timeout 300 $RG_PY "$3/t" "$2" ;;
+    *) run_before_scanend "$@" ;;
+  esac
+}
+eval "pass_re_before_scanend() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    scanresults) echo '^ALL PASSED: 34 of 34$' ;;
+    scantexts) echo '^SCANTEXTS PASSED$' ;;
+    scanscrapers) echo '^SCRAPERS PASSED$' ;;
+    *) pass_re_before_scanend "$@" ;;
+  esac
+}
+eval "fail_re_before_scanend() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in scanresults|scantexts|scanscrapers) echo '^FAIL: ' ;; *) fail_re_before_scanend "$@" ;; esac; }
+stage_scanend() {
+  check scanresults scantexts scanscrapers
+  mutants scanresults scantexts scanscrapers
+  mutants_clean
+}
+STAGES="$STAGES scanend"
+
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

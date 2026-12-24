@@ -59,6 +59,7 @@ KEPT = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h'
 SAH = 'xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h'
 MMGR = 'xbmc/storage/MediaManager.cpp'
 FIMG = 'xbmc/guilib/FFmpegImage.cpp'
+VISC = 'xbmc/video/VideoInfoScanner.cpp'
 FTTF = 'xbmc/guilib/GUIFontTTF.cpp'
 FPO, OWN = G + 'FramePackedOwn.h', G + 'OwnScanout.cpp'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
@@ -9591,4 +9592,24 @@ MUTANTS += [
     m('paused-seek-queue-of-the-forward-before', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp', [('speed == DVD_PLAYSPEED_NORMAL || speed == DVD_PLAYSPEED_PAUSE || isTempoSpeed', 'speed == DVD_PLAYSPEED_NORMAL || isTempoSpeed')], {'pausedseek': 4}),
     m('paused-seek-to-the-next-keyframe', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp', [('mode.backward = m_playSpeed < 0 || speed == DVD_PLAYSPEED_PAUSE;', 'mode.backward = m_playSpeed < 0;')], {'pausedseek': 1}),
     m('paused-seek-button-plays-before', 'addons/skin.estuary/xml/VideoOSD.xml', [('<onclick>PlayerControl(Rewind)</onclick>', '<onclick condition="Player.Paused">PlayerControl(Play)</onclick>\n\t\t\t\t\t\t<onclick condition="!Player.Paused">PlayerControl(Rewind)</onclick>')], {'pausedseek_skin': 1}),
+    # (2.1) the end of a scan of the video library, scan/scan_results_test.cpp
+    m('scan-asks-for-each-failure-before', VISC, [('    if (!pDialog ||\n        CServiceBroker', '    if (!pDialog)\n      return HELPERS::ShowYesNoDialogText(CVariant{20448}, CVariant{20450}) == DialogResponse::CHOICE_YES;\n    if (CServiceBroker')], {'scanresults': 2}),
+    m('scan-failed-search-finds-nothing-before', 'xbmc/addons/Scraper.cpp', [('    if (!PythonFind(ID(), additionals, vcscurl))\n', '    if (!PythonFind(ID(), additionals, vcscurl) && false)\n')], {'scanresults': 11}),
+    m('scan-failure-not-counted', VISC, [('      ++m_failedLookups; // carried on past', '      ; // carried on past')], {'scanresults': 7}),
+    m('scan-failure-said-as-not-found', VISC, [('(failed ? m_summary.failed : m_summary.notFound)', '(false ? m_summary.failed : m_summary.notFound)')], {'scanresults': 5}),
+    m('scan-ends-without-a-notice', VISC, [('    if (!failed.empty())\n      CGUIDialogKaiToast', '    if (false)\n      CGUIDialogKaiToast')], {'scanresults': 3}),
+    m('scan-notice-of-the-not-found', VISC, [('failed.size()),\n          TOAST_DISPLAY_TIME', 'notFound.size()),\n          TOAST_DISPLAY_TIME')], {'scanresults': 1}),
+    m('scan-refresh-with-a-dialog-says-nothing', VISC, [('    HELPERS::ShowOKDialogText(CVariant{20448}, CVariant{20449});\n    return false;', '    return true;')], {'scanresults': 3}),
+    m('scan-not-found-as-a-clean-scan', VISC, [('notFound.empty() && failed.empty() ?', 'failed.empty() ?')], {'scanresults': 1}),
+    m('scan-disc-without-its-subtitle-before', VISC, [('else if (URIUtils::IsBlurayPath(path) || URIUtils::IsBDFile(path))', 'else if (false)')], {'scanresults': 3}),
+    m('scan-stack-of-discs-without-its-subtitle', VISC, [('URIUtils::IsBlurayPath(firstPart) || URIUtils::IsBDFile(firstPart))', 'false)')], {'scanresults': 2}),
+    m('scan-file-probed-per-episode-before', VISC, [('if (m_lastProbed && m_lastProbed->first == path)', 'if (false)')], {'scanresults': 1}),
+    m('scan-streams-of-the-file-before', VISC, [('if (m_lastProbed && m_lastProbed->first == path)', 'if (m_lastProbed)')], {'scanresults': 3}),
+    m('scan-folder-listed-per-video-before', VISC, [('const int listingFlags{m_listedFolders.contains(subtitleFolder) ?', 'const int listingFlags{false ?')], {'scanresults': 1}),
+    m('scan-old-listing-of-a-disc-folder', VISC, [('const int listingFlags{m_listedFolders.contains(subtitleFolder) ?', 'const int listingFlags{true ?')], {'scanresults': 2}),
+    m('scan-failure-said-in-english-before', VISC, [('CGUIUtils::GetHadesString(24191, 54251)', 'CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24191)')], {'scanresults': 1, 'scantexts': 1}),
+    m('scan-text-without-a-place', 'addons/skin.estuary/language/resource.language.es_es/strings.po', [('algunos vídeos ({0:d})', 'algunos vídeos')], {'scantexts': 1}),
+    m('scan-tmdb-films-failed-as-nothing-before', 'addons/metadata.themoviedb.org.python/python/scraper.py', [("endOfDirectory(params['handle'], succeeded=succeeded)", "endOfDirectory(params['handle'])")], {'scanscrapers': 3}),
+    m('scan-tmdb-unknown-id-as-a-failure', 'addons/metadata.themoviedb.org.python/python/scraper.py', [("return 'notfound' in search_results", 'return False')], {'scanscrapers': 1}),
+    m('scan-tmdb-shows-failed-as-nothing-before', 'addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py', [('endOfDirectory(handle, succeeded=bool(results) or not api.failed)', 'endOfDirectory(handle)')], {'scanscrapers': 4}),
 ]
