@@ -891,8 +891,52 @@ void activation()
               io.staged.empty() && ver(s.mgr.GetAddonInfo(A)) == 1);
   }
 }
+// Kodi starts with what the database can still tell. In a session that already
+// has a catalog, a failed scan keeps it.
+void startup()
+{
+  {
+    Case s(false);
+    s.store.put({"new.local", 1, 1});
+    s.db.sync = false;
+    CAddonMgr m(s.db, s.store);
+    check("a full disk does not stop the start",
+          m.FindAddons() && ver(m.GetAddonInfo(A)) == 1 && ver(m.GetAddonInfo(B)) == 1 &&
+              m.IsAddonDisabled(C) && m.GetAddonInfo(A)->origin == "repository.local");
+    check("an add-on that cannot be recorded waits", !m.GetAddonInfo("new.local"));
+    s.store.put({B, 2, 2});
+    check("a later failed scan keeps the catalog of the start",
+          !m.FindAddons() && ver(m.GetAddonInfo(B)) == 1 && m.IsAddonDisabled(C));
+    s.db.sync = true;
+    check("the waiting add-on is admitted disabled",
+          m.FindAddons() && m.GetAddonInfo("new.local") && m.IsAddonDisabled("new.local") &&
+              ver(m.GetAddonInfo(B)) == 2);
+  }
+  {
+    Case s(false);
+    s.db.readable = false;
+    CAddonMgr m(s.db, s.store);
+    m.m_systemAddons = {B};
+    check("a start without the disabled list keeps the system add-ons",
+          m.FindAddons() && ver(m.GetAddonInfo(B)) == 1 && !m.IsAddonDisabled(B));
+    check("an unreadable list enables no other add-on at the start",
+          !m.GetAddonInfo(A) && !m.GetAddonInfo(C));
+  }
+  {
+    Case s(false);
+    s.db.sync = false;
+    s.db.origin.erase(B);
+    s.db.origin.erase(A);
+    CAddonMgr m(s.db, s.store);
+    m.m_systemAddons = {B};
+    check("a system add-on starts before it has a record",
+          m.FindAddons() && ver(m.GetAddonInfo(B)) == 1 && !m.GetAddonInfo(A) &&
+              m.IsAddonDisabled(C));
+  }
+}
 int main()
 {
+  startup();
   activation();
   uninstall();
   additional();
