@@ -231,6 +231,12 @@
 #                yes the new system stays; the journal of an older init; without Secure Boot as before;
 #                hades-flash-clear run before the seal only with Secure Boot, on the boot partition mounted once and
 #                read-only, once for its files as they are; each of its 20 mutations must fail a check
+#   powercut     (2.1) the power cut at every write of an update, of the return to the system of before and of a new GRUB
+#                (flash_cuts.py): the functions of the init and of update.sh run in QEMU (it needs KVM) on the kernel of
+#                the build folder, every write and every flush of the disk is logged, and the disk that each cut can
+#                leave, also with the writes since the last flush lost in any order, must still have a KERNEL and a GRUB
+#                that load, and a journal with its copies wherever KERNEL and SYSTEM are not of the same system; each of
+#                its 5 mutations must fail its own rule
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -242,6 +248,7 @@
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
+#                                                              powercut
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1445,5 +1452,25 @@ stage_sbroll() {
   rg_rm "$RG_W/sb-roll" "$T"
 }
 
+# (2.1) the power cut at every write of an update (flash_cuts.py), and its mutations
+stage_powercut() {
+  local L k v m T=$RG_W/le-powercut
+  k=$(ls "${REGRESS_LE_BUILD:-}"/build/linux-[0-9]*/arch/x86/boot/bzImage 2> /dev/null | sort | tail -n 1)
+  rg_le_tree "$T" packages/sysutils/busybox/scripts projects/Generic/filesystem/usr packages/sysutils/hades-secureboot/scripts
+  if [ -z "$k" ] || [ ! -x "$REGRESS_LE_BUILD/toolchain/sbin/mkfs.fat" ] || [ ! -w /dev/kvm ]; then
+    rg_item powercut FAILED "no kernel or no dosfstools in the build folder, or no KVM on this computer"
+    return 1
+  fi
+  L=$RG_W/logs/powercut.log
+  rg_log "$L" python3 -I "$HERE/flash_cuts.py" "$k" "$T" "$REGRESS_LE_BUILD/toolchain" "$RG_W/powercut"
+  v=$(rg_pass "$L" '^ALL PASSED: [0-9]+ checks$' '^FAIL ')
+  rg_item powercut "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' "$L") ok)"
+  for m in C1 C2 C3 C4 C5; do
+    if grep -a -q "^ok   mutation $m caught " "$L"; then rg_item powercut.mut.$m PASSED "$(grep -a -m1 "^ok   mutation $m " "$L" | cut -c6-150)"
+    else rg_item powercut.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/powercut" "$T"
+}
+
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut" "$@"

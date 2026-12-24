@@ -53,7 +53,7 @@ mkdir -p "$W/bin" "$W/keys" || exit 1
 for a in $("$BB" --list); do ln -s "$BB" "$W/bin/$a"; done
 R=$W/root
 FN=$W/functions.sh
-FNS="hades_md5_of hades_flash_write hades_sb_kernel hades_roll_journal hades_update_done hades_roll_strip hades_roll_sign
+FNS="hades_md5_of hades_flash_write hades_flash_replace hades_sb_kernel hades_roll_journal hades_update_done hades_roll_strip hades_roll_sign
 hades_roll_forward hades_update_restore hades_update_flash hades_update_recover hades_flash_clear"
 
 sbs() { /usr/bin/python3 -I "$SIGNER" "$@"; }
