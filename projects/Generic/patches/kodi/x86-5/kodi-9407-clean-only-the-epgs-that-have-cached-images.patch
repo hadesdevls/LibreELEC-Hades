@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris <meischris39@hotmail.com>
+Date: Thu, 26 Nov 2026 13:47:15 +0000
+Subject: [PATCH] [PVR] Clean only the EPGs that have cached images
+
+The cleanup looked through the whole texture database once per EPG. With
+57,000 channels and 214,000 cached images, that kept the PVR manager's
+thread at 100% for many minutes after every start, and every 12 hours,
+though none of those EPGs had a cached image.
+
+One look through the texture database now finds the EPGs that have
+cached images, and only those are cleaned.
+(cherry picked from commit 47d90f50b5c902d611cdd4643e8d40cb5a31d3c6)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/pvr/PVRCachedImages.cpp  | 44 +++++++++++++++++++++++++++++++++++
+ xbmc/pvr/PVRCachedImages.h    |  9 +++++++
+ xbmc/pvr/epg/EpgContainer.cpp | 13 ++++++++++-
+ 3 files changed, 65 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/pvr/PVRCachedImages.cpp b/xbmc/pvr/PVRCachedImages.cpp
+index 56498d027a313a339cd6d387486b4a49f7b82630..458546090b603231e1684ba56d15b4f31897b23d 100644
+--- a/xbmc/pvr/PVRCachedImages.cpp
++++ b/xbmc/pvr/PVRCachedImages.cpp
+@@ -18,6 +18,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <charconv>
+ #include <string_view>
+ 
+ using namespace PVR;
+@@ -90,3 +91,46 @@ int CPVRCachedImages::Cleanup(const std::vector<PVRImagePattern>& urlPatterns,
+ 
+   return iCleanedImages;
+ }
++
++std::optional<std::set<int>> CPVRCachedImages::GetOwnerIds(const std::string& ownerPattern)
++{
++  CTextureDatabase db;
++  if (!db.Open())
++  {
++    CLog::LogFC(LOGERROR, LOGPVR, "Failed to open texture database");
++    return {};
++  }
++
++  // The images' URLs start with their owner, whose ID comes last
++  const std::string prefix = "image://" + StringUtils::Format(ownerPattern, "");
++  std::string escapedPrefix;
++  for (const auto& pos : prefix)
++  {
++    if (pos == '%' || pos == '_' || pos == '^')
++      escapedPrefix += '^';
++
++    escapedPrefix += pos;
++  }
++
++  CDatabase::Filter filter;
++  filter.AppendWhere(StringUtils::Format("url LIKE '{}%' ESCAPE '^'", escapedPrefix));
++
++  CVariant items;
++  if (!db.GetTextures(items, filter))
++  {
++    CLog::LogFC(LOGERROR, LOGPVR, "Failed to get items from texture database");
++    return {};
++  }
++
++  std::set<int> ids;
++  for (unsigned int i = 0; i < items.size(); ++i)
++  {
++    const std::string url = items[i]["url"].asString();
++    int id{0};
++    if (url.size() > prefix.size() &&
++        std::from_chars(url.data() + prefix.size(), url.data() + url.size(), id).ec == std::errc())
++      ids.insert(id);
++  }
++
++  return ids;
++}
+diff --git a/xbmc/pvr/PVRCachedImages.h b/xbmc/pvr/PVRCachedImages.h
+index f999bf2458ce2bd64c2102b2f334f92c28c59919..8ade378cd47f0ce7fa440144a4f52d026ca2f6ec 100644
+--- a/xbmc/pvr/PVRCachedImages.h
++++ b/xbmc/pvr/PVRCachedImages.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include <optional>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -37,6 +39,13 @@ public:
+   static int Cleanup(const std::vector<PVRImagePattern>& urlPatterns,
+                      const std::vector<std::string>& urlsToCheck,
+                      bool clearTextureForPath = false);
++
++  /*!
++   * @brief Get the IDs of the owners that have cached images.
++   * @param ownerPattern The owners' pattern, with their ID last (e.g. "epgtag_{}").
++   * @return The IDs, or nothing if the texture db couldn't be read.
++   */
++  static std::optional<std::set<int>> GetOwnerIds(const std::string& ownerPattern);
+ };
+ 
+ } // namespace PVR
+diff --git a/xbmc/pvr/epg/EpgContainer.cpp b/xbmc/pvr/epg/EpgContainer.cpp
+index ddcd1b4f1847335f3c75894fe7ac35f5e513cf9c..c625a5f312c54974d424aea6205c8813c4f6924f 100644
+--- a/xbmc/pvr/epg/EpgContainer.cpp
++++ b/xbmc/pvr/epg/EpgContainer.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "ServiceBroker.h"
+ #include "addons/kodi-dev-kit/include/kodi/c-api/addon-instance/pvr/pvr_channels.h" // PVR_CHANNEL_INVALID_UID
++#include "pvr/PVRCachedImages.h"
+ #include "pvr/PVRManager.h"
+ #include "pvr/epg/Epg.h"
+ #include "pvr/epg/EpgChannelData.h"
+@@ -31,7 +32,9 @@
+ #include <memory>
+ #include <mutex>
+ #include <numeric>
++#include <optional>
+ #include <ranges>
++#include <set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -1022,14 +1025,22 @@ int CPVREpgContainer::CleanupCachedImages()
+     return 0;
+   }
+ 
++  const std::optional<std::set<int>> epgIdsWithImages =
++      CPVRCachedImages::GetOwnerIds(CPVREpgInfoTag::IMAGE_OWNER_PATTERN);
++  if (!epgIdsWithImages)
++    return 0;
++
+   // Processing can take some time. Do not block.
+   m_critSection.lock();
+   const std::map<int, std::shared_ptr<CPVREpg>> epgIdToEpgMap = m_epgIdToEpgMap;
+   m_critSection.unlock();
+ 
+   int cleanedImages = 0;
+-  for (const auto& [_, epg] : epgIdToEpgMap)
++  for (const auto& [epgId, epg] : epgIdToEpgMap)
+   {
++    if (!epgIdsWithImages->contains(epgId))
++      continue;
++
+     // With thousands of channels this takes minutes, and PVR manager can't stop until it returns
+     if (!CServiceBroker::GetPVRManager().IsStarted())
+       break;
