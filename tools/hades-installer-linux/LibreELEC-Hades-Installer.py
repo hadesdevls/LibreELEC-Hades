@@ -7540,7 +7540,7 @@ class Edid:
 #   nvidia580  its driver 580: Maxwell, Pascal and Volta
 #   nvidiaold  none of the two
 #   amd        display hardware DCN: Dolby Vision, HDR10+
-#   amddce     Polaris and Vega cards: Dolby Vision only as an option (amdgpu.dvbridge_dce)
+#   amddce     Polaris and Vega cards: Dolby Vision once Hades has checked the card, on Vega as an option (amdgpu.dvbridge_dce)
 #   intel      display version 10 and later
 #   intel9     display version 9: HDR10 over HDMI only as an option (i915.hdmi_hdr_gmp)
 #   intelold   before: no Dolby Vision and no HDR over HDMI
@@ -7744,8 +7744,8 @@ class PcView:
             if e.hdmi and family not in ('nvidia', 'nvidia580'):
                 notes.append(T('Through an adapter, Hades has a test in its settings that shows whether it arrives.'))
         elif dolby and family == 'amddce':
-            notes.append(T('Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the '
-                           'settings, still on trial.'))
+            notes.append(T('Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. '
+                           'Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.'))
         elif hdr:
             notes.append(T('Films in Dolby Vision are seen in HDR10.'))
         if hdr:
@@ -22927,8 +22927,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'Archivo (Intro: el más nuevo que haya aquí o en Descargas):',
         'Films in 3D are seen in 2D on this display': 'Las películas en 3D se ven en 2D en esta pantalla',
         'Films in 3D are seen in 3D on this display': 'Las películas en 3D se ven en 3D en esta pantalla',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': 'Las películas en Dolby Vision se ven tal como son si esta Radeon las envía con exactitud y, si no, en HDR10. Hades lo comprueba al arrancar; en una Radeon Vega, en cuanto lo enciendas en los ajustes.',
         'Films in Dolby Vision are seen in HDR10.': 'Las películas en Dolby Vision se ven en HDR10.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Las películas en Dolby Vision se ven en HDR10. En esta Radeon, el propio Dolby Vision es una opción de los ajustes, todavía en pruebas.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Las películas en HDR y Dolby Vision se ven con sus colores adaptados a esta pantalla.',
         'First start, space for films, Secure Boot and diagnostics': 'Primer arranque, espacio para películas, Secure Boot y diagnóstico',
         'FOLDER': 'CARPETA',
@@ -23617,8 +23617,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'Datei (Eingabetaste: die neueste, die hier oder in Downloads liegt):',
         'Films in 3D are seen in 2D on this display': 'Filme in 3D sind auf diesem Bildschirm in 2D zu sehen',
         'Films in 3D are seen in 3D on this display': 'Filme in 3D sind auf diesem Bildschirm in 3D zu sehen',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': 'Filme in Dolby Vision sind so zu sehen, wie sie sind, wenn diese Radeon sie exakt ausgibt, und sonst in HDR10. Hades prüft das beim Start; bei einer Radeon Vega, sobald Sie es in den Einstellungen einschalten.',
         'Films in Dolby Vision are seen in HDR10.': 'Filme in Dolby Vision sind in HDR10 zu sehen.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Filme in Dolby Vision sind in HDR10 zu sehen. Auf dieser Radeon ist Dolby Vision selbst eine Option der Einstellungen, noch in Erprobung.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Filme in HDR und Dolby Vision sind mit an diesen Bildschirm angepassten Farben zu sehen.',
         'First start, space for films, Secure Boot and diagnostics': 'Erster Start, Platz für Filme, Secure Boot und Diagnose',
         'FOLDER': 'ORDNER',
@@ -24307,8 +24307,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'Fichier (Entrée : le plus récent qui se trouve ici ou dans Téléchargements) :',
         'Films in 3D are seen in 2D on this display': "Les films en 3D s'affichent en 2D sur cet écran",
         'Films in 3D are seen in 3D on this display': "Les films en 3D s'affichent en 3D sur cet écran",
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': "Les films en Dolby Vision s'affichent tels quels si cette Radeon les envoie avec exactitude, et sinon en HDR10. Hades le vérifie au démarrage ; sur une Radeon Vega, dès que vous l'activez dans les réglages.",
         'Films in Dolby Vision are seen in HDR10.': "Les films en Dolby Vision s'affichent en HDR10.",
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': "Les films en Dolby Vision s'affichent en HDR10. Sur cette Radeon, Dolby Vision lui-même est une option des réglages, encore à l'essai.",
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': "Les films en HDR et en Dolby Vision s'affichent avec leurs couleurs adaptées à cet écran.",
         'First start, space for films, Secure Boot and diagnostics': 'Premier démarrage, espace pour les films, Secure Boot et diagnostics',
         'FOLDER': 'DOSSIER',
@@ -24997,8 +24997,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'File (Invio: il più recente che si trova qui o in Scaricati):',
         'Films in 3D are seen in 2D on this display': 'I film in 3D si vedono in 2D su questo schermo',
         'Films in 3D are seen in 3D on this display': 'I film in 3D si vedono in 3D su questo schermo',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': "I film in Dolby Vision si vedono così come sono se questa Radeon li invia con esattezza, altrimenti in HDR10. Hades lo verifica all'avvio; su una Radeon Vega, appena lo attivi nelle impostazioni.",
         'Films in Dolby Vision are seen in HDR10.': 'I film in Dolby Vision si vedono in HDR10.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': "I film in Dolby Vision si vedono in HDR10. Su questa Radeon, Dolby Vision vero e proprio è un'opzione delle impostazioni, ancora in prova.",
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'I film in HDR e Dolby Vision si vedono con i colori adattati a questo schermo.',
         'First start, space for films, Secure Boot and diagnostics': 'Primo avvio, spazio per i film, Secure Boot e diagnostica',
         'FOLDER': 'CARTELLA',
@@ -25687,8 +25687,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'Arquivo (Enter: o mais recente que estiver aqui ou em Downloads):',
         'Films in 3D are seen in 2D on this display': 'Filmes em 3D são vistos em 2D nesta tela',
         'Films in 3D are seen in 3D on this display': 'Filmes em 3D são vistos em 3D nesta tela',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': 'Filmes em Dolby Vision são vistos como são se esta Radeon os envia com exatidão e, se não, em HDR10. O Hades verifica isso ao iniciar; em uma Radeon Vega, assim que você o ativa nas configurações.',
         'Films in Dolby Vision are seen in HDR10.': 'Filmes em Dolby Vision são vistos em HDR10.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Filmes em Dolby Vision são vistos em HDR10. Nesta Radeon, o próprio Dolby Vision é uma opção das configurações, ainda em teste.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Filmes em HDR e Dolby Vision são vistos com as cores adaptadas a esta tela.',
         'First start, space for films, Secure Boot and diagnostics': 'Primeira inicialização, espaço para filmes, Secure Boot e diagnóstico',
         'FOLDER': 'PASTA',
@@ -26377,8 +26377,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'Ficheiro (Enter: o mais recente que estiver aqui ou em Transferências):',
         'Films in 3D are seen in 2D on this display': 'Os filmes em 3D veem-se em 2D neste ecrã',
         'Films in 3D are seen in 3D on this display': 'Os filmes em 3D veem-se em 3D neste ecrã',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': 'Os filmes em Dolby Vision veem-se tal como são se esta Radeon os enviar com exatidão e, se não, em HDR10. O Hades verifica-o ao arrancar; numa Radeon Vega, assim que o ativar nas definições.',
         'Films in Dolby Vision are seen in HDR10.': 'Os filmes em Dolby Vision veem-se em HDR10.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Os filmes em Dolby Vision veem-se em HDR10. Nesta Radeon, o próprio Dolby Vision é uma opção das definições, ainda em teste.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Os filmes em HDR e Dolby Vision veem-se com as cores adaptadas a este ecrã.',
         'First start, space for films, Secure Boot and diagnostics': 'Primeiro arranque, espaço para filmes, Secure Boot e diagnósticos',
         'FOLDER': 'PASTA',
@@ -27067,8 +27067,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'Bestand (Enter: het nieuwste dat hier of in Downloads staat):',
         'Films in 3D are seen in 2D on this display': 'Films in 3D ziet u op dit scherm in 2D',
         'Films in 3D are seen in 3D on this display': 'Films in 3D ziet u op dit scherm in 3D',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': 'Films in Dolby Vision ziet u zoals ze zijn als deze Radeon ze exact doorstuurt, en anders in HDR10. Hades controleert dat bij het starten; op een Radeon Vega zodra u het aanzet in de instellingen.',
         'Films in Dolby Vision are seen in HDR10.': 'Films in Dolby Vision ziet u in HDR10.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Films in Dolby Vision ziet u in HDR10. Op deze Radeon is Dolby Vision zelf een optie in de instellingen, die nog wordt beproefd.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Films in HDR en Dolby Vision ziet u met kleuren die aan dit scherm zijn aangepast.',
         'First start, space for films, Secure Boot and diagnostics': 'Eerste start, ruimte voor films, Secure Boot en diagnose',
         'FOLDER': 'MAP',
@@ -27757,8 +27757,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'Plik (Enter: najnowszy, który jest tutaj lub w Pobranych):',
         'Films in 3D are seen in 2D on this display': 'Filmy 3D widać na tym ekranie w 2D',
         'Films in 3D are seen in 3D on this display': 'Filmy 3D widać na tym ekranie w 3D',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': 'Filmy w Dolby Vision widać takie, jakie są, jeśli ten Radeon wysyła je dokładnie, a jeśli nie, w HDR10. Hades sprawdza to przy starcie; na Radeonie Vega, gdy włączysz to w ustawieniach.',
         'Films in Dolby Vision are seen in HDR10.': 'Filmy w Dolby Vision widać w HDR10.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Filmy w Dolby Vision widać w HDR10. Na tym Radeonie samo Dolby Vision jest opcją w ustawieniach, wciąż na próbę.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Filmy w HDR i Dolby Vision widać z kolorami dopasowanymi do tego ekranu.',
         'First start, space for films, Secure Boot and diagnostics': 'Pierwszy start, miejsce na filmy, Secure Boot i diagnostyka',
         'FOLDER': 'FOLDER',
@@ -28447,8 +28447,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'Файл (Enter: самый новый из тех, что здесь или в «Загрузках»):',
         'Films in 3D are seen in 2D on this display': 'Фильмы в 3D на этом экране видны в 2D',
         'Films in 3D are seen in 3D on this display': 'Фильмы в 3D на этом экране видны в 3D',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': 'Фильмы в Dolby Vision показываются как есть, если эта Radeon выводит их точно, а если нет, в HDR10. Hades проверяет это при запуске; на Radeon Vega — как только вы включите это в настройках.',
         'Films in Dolby Vision are seen in HDR10.': 'Фильмы в Dolby Vision показываются в HDR10.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Фильмы в Dolby Vision показываются в HDR10. На этой Radeon сам Dolby Vision — параметр в настройках, пока на испытании.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'Фильмы в HDR и Dolby Vision показываются с цветами, приведёнными к этому экрану.',
         'First start, space for films, Secure Boot and diagnostics': 'Первый запуск, место для фильмов, Secure Boot и диагностика',
         'FOLDER': 'ПАПКА',
@@ -29137,8 +29137,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': "Dosya (Enter: burada veya İndirilenler'de bulunan en yenisi):",
         'Films in 3D are seen in 2D on this display': '3D filmler bu ekranda 2D görünür',
         'Films in 3D are seen in 3D on this display': '3D filmler bu ekranda 3D görünür',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': "Dolby Vision filmler, bu Radeon onları birebir gönderiyorsa oldukları gibi, göndermiyorsa HDR10 olarak görünür. Hades bunu başlarken denetler; Radeon Vega'da ise ayarlardan açtığınızda.",
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision filmler HDR10 olarak görünür.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': "Dolby Vision filmler HDR10 olarak görünür. Bu Radeon'da Dolby Vision'ın kendisi, hâlâ denenmekte olan bir ayar seçeneğidir.",
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR ve Dolby Vision filmler, renkleri bu ekrana uyarlanmış olarak görünür.',
         'First start, space for films, Secure Boot and diagnostics': 'İlk başlatma, film alanı, Secure Boot ve tanılama',
         'FOLDER': 'KLASÖR',
@@ -29827,8 +29827,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': '文件（按 Enter：此处或“下载”中最新的文件）：',
         'Films in 3D are seen in 2D on this display': '3D 影片在此显示器上以 2D 显示',
         'Films in 3D are seen in 3D on this display': '3D 影片在此显示器上以 3D 显示',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': '如果这块 Radeon 能精确输出，Dolby Vision 影片会原样显示，否则以 HDR10 显示。Hades 会在启动时检查；在 Radeon Vega 上，需先在设置中打开。',
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision 影片以 HDR10 显示。',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Dolby Vision 影片以 HDR10 显示。在这块 Radeon 上，Dolby Vision 本身是设置中的一个选项，仍在试验中。',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR 和 Dolby Vision 影片会以适配此显示器的色彩显示。',
         'First start, space for films, Secure Boot and diagnostics': '首次启动、影片空间、Secure Boot 和诊断',
         'FOLDER': '文件夹',
@@ -30517,8 +30517,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': '檔案（按 Enter：此處或「下載」中最新的檔案）：',
         'Films in 3D are seen in 2D on this display': '3D 影片在此顯示器上以 2D 顯示',
         'Films in 3D are seen in 3D on this display': '3D 影片在此顯示器上以 3D 顯示',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': '如果這張 Radeon 能精確輸出，Dolby Vision 影片會原樣顯示，否則以 HDR10 顯示。Hades 會在啟動時檢查；在 Radeon Vega 上，需先在設定中開啟。',
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision 影片以 HDR10 顯示。',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Dolby Vision 影片以 HDR10 顯示。在這張 Radeon 上，Dolby Vision 本身是設定中的一個選項，仍在試驗中。',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR 和 Dolby Vision 影片會以配合此顯示器的色彩顯示。',
         'First start, space for films, Secure Boot and diagnostics': '首次啟動、影片空間、Secure Boot 與診斷',
         'FOLDER': '資料夾',
@@ -31207,8 +31207,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': 'ファイル（Enter: ここまたは「ダウンロード」にある最新のもの）:',
         'Films in 3D are seen in 2D on this display': 'この画面では、3D 映画を 2D で見られます',
         'Films in 3D are seen in 3D on this display': 'この画面では、3D 映画を 3D で見られます',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': 'この Radeon が正確に出力できる場合、Dolby Vision の映画はそのまま表示され、できない場合は HDR10 で表示されます。Hades は起動時にこれを確認します。Radeon Vega では、設定でオンにすると確認します。',
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision の映画は HDR10 で表示されます。',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Dolby Vision の映画は HDR10 で表示されます。この Radeon では、Dolby Vision での出力は設定のオプションで、まだ試験中です。',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR と Dolby Vision の映画は、この画面に合わせた色で表示されます。',
         'First start, space for films, Secure Boot and diagnostics': '初回の起動、映画用の領域、Secure Boot、診断',
         'FOLDER': 'フォルダー',
@@ -31897,8 +31897,8 @@ TEXTS = {
         'File (Enter: the newest one that is here or in Downloads):': '파일(Enter: 여기 또는 다운로드 폴더에 있는 최신 파일):',
         'Films in 3D are seen in 2D on this display': '이 화면에서는 3D 영화를 2D로 볼 수 있습니다',
         'Films in 3D are seen in 3D on this display': '이 화면에서는 3D 영화를 3D로 볼 수 있습니다',
+        'Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings.': '이 Radeon이 정확하게 출력하면 Dolby Vision 영화는 원래대로 표시되고, 그렇지 않으면 HDR10으로 표시됩니다. Hades가 시작할 때 이를 확인하며, Radeon Vega에서는 설정에서 켜면 확인합니다.',
         'Films in Dolby Vision are seen in HDR10.': 'Dolby Vision 영화는 HDR10으로 표시됩니다.',
-        'Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial.': 'Dolby Vision 영화는 HDR10으로 표시됩니다. 이 Radeon에서 Dolby Vision 자체는 설정의 옵션이며 아직 시험 중입니다.',
         'Films in HDR and Dolby Vision are seen with their colors adapted to this display.': 'HDR과 Dolby Vision 영화는 이 화면에 맞춘 색으로 표시됩니다.',
         'First start, space for films, Secure Boot and diagnostics': '첫 시작, 영화 공간, Secure Boot 및 진단',
         'FOLDER': '폴더',

@@ -212,7 +212,7 @@ namespace Hades.Installer
         Nvidia580,      // its driver 580: Maxwell, Pascal and Volta, the numbers that its list of supported cards gives to that branch
         NvidiaOlder,    // none of the two
         Amd,            // display hardware DCN: Dolby Vision, HDR10+
-        AmdDce,         // Polaris and Vega cards: Dolby Vision only as an option (amdgpu.dvbridge_dce)
+        AmdDce,         // Polaris and Vega cards: Dolby Vision once Hades has checked the card, on Vega as an option (amdgpu.dvbridge_dce)
         Intel,          // display version 10 and later
         Intel9,         // display version 9: HDR10 over HDMI only as an option (i915.hdmi_hdr_gmp)
         IntelOlder,     // before: no Dolby Vision (intel_dv_lab_platform_supported()) and no HDR over HDMI
@@ -484,7 +484,7 @@ namespace Hades.Installer
                     notes.Add(L.T("Through an adapter, Hades has a test in its settings that shows whether it arrives."));
             }
             else if (dolby && family == Family.AmdDce)
-                notes.Add(L.T("Films in Dolby Vision are seen in HDR10. On this Radeon, Dolby Vision itself is an option of the settings, still on trial."));
+                notes.Add(L.T("Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings."));
             else if (hdr) notes.Add(L.T("Films in Dolby Vision are seen in HDR10."));
             if (hdr) Picture.Add("HDR10");
             if (edid.Hdr10Plus >= 0 && Card.Hdr10Plus(family)) Picture.Add("HDR10+");
