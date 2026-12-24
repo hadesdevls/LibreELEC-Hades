@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:39:51 +0000
+Subject: [PATCH] [Hades][Scopes] Tell where the small picture is at its limit
+
+The analyser marks over the video where it reaches the limit of the
+display, and where it is black. Who looks from elsewhere had the share
+of the picture, and not where.
+
+Tell the same cells with the small picture, two bits each, of the same
+pass as the picture, and from which row to which they are: the black
+bars are not counted. Nothing is told where the display decides it, in
+native Dolby Vision, nor while the bars are being looked for. The
+picture has now the number of the measurement it came with, so that both
+can be held together.
+---
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  | 31 +++++++++++--------
+ .../VideoRenderers/HadesScopesNumbers.h       | 20 ++++++++++++
+ .../VideoRenderers/HadesScopesService.cpp     | 15 +++++++--
+ .../VideoRenderers/HadesScopesService.h       |  5 +++
+ 4 files changed, 55 insertions(+), 16 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 5e2c0865dc81cb780925f57d80da18895e300071..909262701d24f6794ed938d3a05c625dbaee15fa 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -1230,14 +1230,13 @@ inline void DrawHistory(Image& img,
+ }
+ 
+ /*!
+- * \brief The clip marks, a pixel a cell (CLIP_COLUMNS x CLIP_ROWS), drawn stretched over the video:
+- *        red where at least 2 % of a cell's samples are at the limit of the highlights, blue where
+- *        as many are black; clear elsewhere
+- * \return whether any cell is marked
++ * \brief The cells of the picture where something is at its limit: mark(column, row, whether it is that of the
++ *        highlights, or else black) for each one with at least 2 % of its samples there
++ * \return whether there is any
+  */
+-inline bool DrawClipMarks(Image& img, const uint32_t* acc, const Params& p)
++template<class Mark>
++bool ForClipped(const uint32_t* acc, const Params& p, Mark&& mark)
+ {
+-  img.Reset(CLIP_COLUMNS, CLIP_ROWS, 0);
+   std::array<int, CLIP_ROWS> rows{};
+   for (int y = p.clipFirst; y < p.clipEnd; ++y)
+     rows[ClipRowOf(p, y)]++;
+@@ -1251,14 +1250,9 @@ inline bool DrawClipMarks(Image& img, const uint32_t* acc, const Params& p)
+     {
+       const uint32_t high = acc[OFF_CLIP_HIGH + r * CLIP_COLUMNS + c];
+       const uint32_t low = acc[OFF_CLIP_LOW + r * CLIP_COLUMNS + c];
+-      if (high >= 0.02 * samples)
++      if (high >= 0.02 * samples || low >= 0.02 * samples)
+       {
+-        img.Put(c, r, 0x90FF2020);
+-        any = true;
+-      }
+-      else if (low >= 0.02 * samples)
+-      {
+-        img.Put(c, r, 0x902060FF);
++        mark(c, r, high >= 0.02 * samples);
+         any = true;
+       }
+     }
+@@ -1266,6 +1260,17 @@ inline bool DrawClipMarks(Image& img, const uint32_t* acc, const Params& p)
+   return any;
+ }
+ 
++/*!
++ * \brief The clip marks, a pixel a cell (CLIP_COLUMNS x CLIP_ROWS), drawn stretched over the video:
++ *        red at the limit of the highlights, blue at black; clear elsewhere
++ * \return whether any cell is marked
++ */
++inline bool DrawClipMarks(Image& img, const uint32_t* acc, const Params& p)
++{
++  img.Reset(CLIP_COLUMNS, CLIP_ROWS, 0);
++  return ForClipped(acc, p, [&img](int c, int r, bool high) { img.Put(c, r, high ? 0x90FF2020 : 0x902060FF); });
++}
++
+ /*!
+  * \brief The grid of samples for a picture of this size: rows as many as keep its shape, at most
+  *        2048 of them
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+index ccd8ecb10bbb68880c35edcf90261293fe10ced9..a0a9899fa9f9c3f44ab93615240f0cd8054be56d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+@@ -227,6 +227,26 @@ inline std::vector<uint8_t> WaveNumbers(const uint32_t* acc, int planes)
+   return out;
+ }
+ 
++//! What ClipNumbers() says of a cell
++enum class Clipped : uint8_t
++{
++  NO = 0,
++  HIGH = 1,
++  LOW = 2
++};
++//! Where the picture is at its limit (ForClipped()): two bits a cell, from the top left, the first ones the highest
++inline std::vector<uint8_t> ClipNumbers(const uint32_t* acc, const Params& p)
++{
++  std::vector<uint8_t> out(static_cast<size_t>(CLIP_COLUMNS) * CLIP_ROWS / 4);
++  ForClipped(acc, p,
++             [&out](int c, int r, bool high)
++             {
++               const auto at = static_cast<size_t>(r * CLIP_COLUMNS + c);
++               out[at / 4] |= static_cast<uint8_t>(static_cast<int>(high ? Clipped::HIGH : Clipped::LOW) << (6 - at % 4 * 2));
++             });
++  return out;
++}
++
+ inline std::vector<uint8_t> ChartNumbers(const uint32_t* acc)
+ {
+   constexpr int by = CIE_BINS / NUMBER_CELLS;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 92afb872d5918d6f5bb8210496b3095845d30a93..933b4f56dd900afe53cb8477ac7cf998b15713e6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -161,7 +161,9 @@ public:
+       unavailable.shown.why = why;
+       unavailable.generation = m_afar.generation + 1;
+       m_afar = std::move(unavailable);
+-      m_picture = {m_picture.generation + 1, {}, {}};
++      AfarPicture none;
++      none.generation = m_afar.generation;
++      m_picture = std::move(none);
+     }
+     if (m_shown.state == state && m_shown.why == why)
+       return;
+@@ -378,14 +380,21 @@ private:
+     afar.numbers.chart = ChartNumbers(out);
+     for (int i = 0; i < m_history.Count(); ++i)
+       afar.history.push_back(m_history.At(i));
++    std::vector<uint8_t> clipped;
++    if (!p.small[0].pixels.empty() && !s.clippingPending && (!s.displayMaps || s.lowLatency))
++      clipped = ClipNumbers(out, p.output);
++    const std::array rows{static_cast<float>(p.output.clipFirst) / static_cast<float>(std::max(p.output.height, 1)),
++                          static_cast<float>(p.output.clipEnd) / static_cast<float>(std::max(p.output.height, 1))};
+     std::unique_lock lock(m_mutex);
+     if (m_stop || epoch != m_epoch)
+       return;
+     afar.shown.late = m_late;
+     afar.generation = m_afar.generation + 1;
+     m_afar = std::move(afar);
+-    if (!p.small[0].pixels.empty())
+-      m_picture = {m_picture.generation + 1, p.small[0], p.small[1]};
++    if (p.small[0].pixels.empty())
++      return;
++    // (the number of its numbers: who stops at a picture stops at what was measured in it)
++    m_picture = {m_afar.generation, p.small[0], p.small[1], std::move(clipped), rows};
+   }
+ 
+   std::mutex m_mutex;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 6e9dc12d9d03067622ca01502a550d0019523c5f..fab658dcbcd68dfaa6721710bc7fe6328cc2f5e4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -155,6 +155,11 @@ struct AfarPicture
+   uint64_t generation = 0;
+   SmallPicture now; //!< as it goes out
+   SmallPicture before; //!< as the settings saved, or the video without what is tried, would have it; or empty
++  //! where `now` is at its limit (ClipNumbers()), of the same pass; empty where the display decides it (native Dolby
++  //! Vision), or while the black bars of the video are being looked for
++  std::vector<uint8_t> clipped;
++  //! ... and the rows of it that those cells are of, without the bars: the first and the end, 0 its top and 1 its foot
++  std::array<float, 2> rows{0.0f, 1.0f};
+ };
+ bool TakePicture(AfarPicture& picture, uint64_t generation);
+ void SetMode(WaveMode mode);
