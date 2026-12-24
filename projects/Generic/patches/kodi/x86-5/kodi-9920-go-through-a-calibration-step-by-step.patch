@@ -1,0 +1,1332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:11:44 +0000
+Subject: [PATCH] [Hades][Calibration] Go through a calibration, step by step
+
+The steps that somebody goes through with a colour meter: where it goes,
+whether it reads the display and not the room, the kind of display, SDR
+or HDR, how much to do, what was found, both halves side by side, and
+whether to keep it. The window of the TV and the page of a phone show the
+same step, and either of them can go on where the other left it.
+
+Nothing is over a colour that is read, and none stays longer than it has
+to: any key pauses it with a black screen, and so do another window and
+a meter that is unplugged. However it ends, the picture is the one that
+there was, but for what was kept.
+---
+ xbmc/windowing/gbm/measure/CMakeLists.txt |   2 +
+ xbmc/windowing/gbm/measure/Guide.cpp      | 981 ++++++++++++++++++++++
+ xbmc/windowing/gbm/measure/Guide.h        | 297 +++++++
+ 3 files changed, 1280 insertions(+)
+ create mode 100644 xbmc/windowing/gbm/measure/Guide.cpp
+ create mode 100644 xbmc/windowing/gbm/measure/Guide.h
+
+diff --git a/xbmc/windowing/gbm/measure/CMakeLists.txt b/xbmc/windowing/gbm/measure/CMakeLists.txt
+index 51eb21f77e2710862faf278c690f29a78db1c837..8981d111118d158cc29d140635ca265a8230687b 100644
+--- a/xbmc/windowing/gbm/measure/CMakeLists.txt
++++ b/xbmc/windowing/gbm/measure/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES Calibration.cpp
+             DisplayModel.cpp
++            Guide.cpp
+             Kept.cpp
+             MeterLink.cpp)
+ 
+@@ -8,6 +9,7 @@ set(HEADERS Calibration.h
+             Correction.h
+             Curve.h
+             DisplayModel.h
++            Guide.h
+             Kept.h
+             MeterLink.h)
+ 
+diff --git a/xbmc/windowing/gbm/measure/Guide.cpp b/xbmc/windowing/gbm/measure/Guide.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4e126a2f34bbfadd98c6f4fa2944dfc032e1509
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Guide.cpp
+@@ -0,0 +1,981 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Guide.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <numeric>
++#include <string_view>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++namespace
++{
++constexpr Vec SQUARE{0.5, 0.5, 0.5}; //!< the grey that the meter is put on: seen, and not bright
++constexpr size_t LAST = 4; //!< readings that have to agree
++constexpr double COMPARING = 60.0; //!< seconds that a colour is there for whoever looks at it, and no more
++constexpr double SAID = 0.3; //!< share of all the readings that what was said of the time counts for
++constexpr double MIDDLE_OF_IT = 0.1; //!< seconds between two looks at what was pressed
++
++bool IsOneOf(int number, std::initializer_list<int> these)
++{
++  return std::ranges::find(these, number) != these.end();
++}
++
++bool IsGone(const std::string& error)
++{
++  return error == "gone" || error == "silent";
++}
++} // namespace
++
++/*!
++ * \brief What CCalibration has of the world: the guide's, with its pauses
++ */
++class CGuideBench : public IBench
++{
++public:
++  //! \param seconds what the readings take, by what was said before; 0: nothing was said
++  CGuideBench(CGuide& guide, Step step, int readings, double seconds = 0.0)
++    : m_g(guide), m_step(step), m_readings(readings), m_seconds(seconds)
++  {
++    m_start = m_g.m_world.Clock();
++  }
++
++  bool Show(const Patch& patch) override
++  {
++    m_last = patch;
++    return Held() || m_g.m_world.Show(patch);
++  }
++
++  Reading Read() override
++  {
++    for (;;)
++    {
++      if (Held())
++        return {"stopped", {}};
++      const double since = m_g.m_world.Clock();
++      const Reading reading = m_g.m_meter.Read();
++      ++m_reads;
++      if (reading.error.empty() && m_last.signal[1] > 0.3)
++        m_g.m_bright = m_g.m_world.Clock() - since;
++      // (with somebody's window over it, or a pause that was asked for while it read)
++      if (!Asked())
++        return reading;
++    }
++  }
++
++  void Take(const Correction& correction) override { m_g.m_world.Take(correction); }
++
++  void Wait(double seconds) override
++  {
++    const double until = m_g.m_world.Clock() + seconds;
++    for (double left = seconds; left > 0.0 && !m_g.m_stop; left = until - m_g.m_world.Clock())
++      m_g.m_world.Sleep(std::min(left, MIDDLE_OF_IT));
++  }
++
++  double Clock() override { return m_g.m_world.Clock() - m_held; }
++  bool Stopped() override { return m_g.m_stop; }
++
++  bool Recover() override
++  {
++    const double since = m_g.m_world.Clock();
++    const std::string word = m_g.Again(true);
++    m_held += m_g.m_world.Clock() - since;
++    if (!word.empty())
++    {
++      m_g.m_stop = true;
++      return false;
++    }
++    Back();
++    return true;
++  }
++
++  void Progress(Stage stage, int done, int of) override
++  {
++    // (the first ones are of the black, which take the longest: they count as what was said lets them)
++    const double said = m_seconds > 0.0 ? m_readings * SAID : 0.0;
++    const double each =
++        said > 0.0 || m_reads > 8 ? (Clock() - m_start + m_seconds * SAID) / (m_reads + said) : 0.0;
++    const double left = each > 0.0 ? std::max(m_readings - m_reads, 1) * each : -1.0;
++    m_g.Set(
++        [&](State& state)
++        {
++          state.stage = stage;
++          state.done = done;
++          state.of = of;
++          state.left = left;
++        });
++  }
++
++private:
++  bool Asked() const { return m_g.m_pause || m_g.m_world.Covered(); }
++
++  //! The pause that was asked for, if any: true where nothing goes on after it
++  bool Held()
++  {
++    if (m_g.m_stop)
++      return true;
++    if (!Asked())
++      return false;
++    const double since = m_g.m_world.Clock();
++    m_g.Clean();
++    m_g.m_pause = false;
++    if (m_g.Now().step != Step::PAUSED)
++      m_g.Enter(Step::PAUSED);
++    if (m_g.Wait({Press::NEXT, Press::BACK}, CGuide::IDLE).what != Press::NEXT)
++      m_g.m_stop = true;
++    m_held += m_g.m_world.Clock() - since;
++    if (m_g.m_stop)
++      return true;
++    Back();
++    m_g.m_world.Show(m_last);
++    // (what takes the longest is a display that goes dark)
++    Wait(3.0);
++    return Held();
++  }
++
++  void Back()
++  {
++    m_g.m_pause = false;
++    m_g.Enter(m_step);
++  }
++
++  CGuide& m_g;
++  Step m_step;
++  int m_readings;
++  double m_seconds;
++  int m_reads = 0;
++  double m_start = 0.0;
++  double m_held = 0.0; //!< seconds that it was in a pause, which are none of the measurement
++  Patch m_last;
++};
++
++// ------------------------------------------------------------------------------------ what is pressed
++
++State CGuide::Now() const
++{
++  std::lock_guard<std::mutex> lock(m_lock);
++  return m_state;
++}
++
++bool CGuide::Do(const Pressed& pressed, unsigned int screen)
++{
++  bool pause = false;
++  {
++    std::lock_guard<std::mutex> lock(m_lock);
++    if (m_quit || (screen && screen != m_state.screen))
++      return false;
++    if (pressed.what == Press::CLOSE)
++      m_quit = true;
++    else if (m_state.step == Step::MEASURING || m_state.step == Step::CHECKING)
++    {
++      // (whatever it is: there is nothing on the screen to say which key does what. What is being read ends first, which
++      // may be some seconds: who pressed it sees at once that it was heard)
++      m_pause = pause = true;
++      ++m_state.screen;
++      m_state.step = Step::PAUSED;
++      m_pressed.clear();
++      // (with the step, so that it never comes after the one of whoever goes on)
++      m_world.Alone(false);
++    }
++    else if (m_pressed.size() < 8)
++      m_pressed.push_back(pressed);
++    m_woken.notify_all();
++  }
++  if (pressed.what == Press::CLOSE)
++    Quit();
++  else if (pause)
++    m_world.Changed();
++  return true;
++}
++
++void CGuide::Poke()
++{
++  std::lock_guard<std::mutex> lock(m_lock);
++  m_poked = true;
++  m_woken.notify_all();
++}
++
++void CGuide::Quit()
++{
++  m_quit = m_stop = true;
++  m_meter.Cancel();
++  std::lock_guard<std::mutex> lock(m_lock);
++  m_woken.notify_all();
++}
++
++Pressed CGuide::Wait(std::initializer_list<Press> any, double most, bool pokes)
++{
++  const double start = m_world.Clock();
++  for (;;)
++  {
++    Pressed pressed;
++    if (m_quit)
++      return {Press::CLOSE, 0, {}};
++    if (Next(any, pressed))
++      return pressed;
++    {
++      std::unique_lock<std::mutex> lock(m_lock);
++      if (std::exchange(m_poked, false) && pokes)
++        return {Press::PICK, -1, {}};
++      if (m_pressed.empty() && !m_quit)
++        m_woken.wait_for(lock, std::chrono::milliseconds(200));
++    }
++    const double waited = m_world.Clock() - start;
++    if (most > 0.0 && waited > most)
++      return {Press::BACK, 0, {}};
++    // (whoever went away finds it where it was: without its video, it is a window like any other, that the screen saver
++    // may go over)
++    if (most <= 0.0 && m_playing >= 0 && waited > IDLE)
++    {
++      m_world.End();
++      m_playing = -1;
++    }
++  }
++}
++
++bool CGuide::Next(std::initializer_list<Press> any, Pressed& pressed)
++{
++  std::lock_guard<std::mutex> lock(m_lock);
++  while (!m_pressed.empty())
++  {
++    pressed = std::move(m_pressed.front());
++    m_pressed.pop_front();
++    if (std::ranges::find(any, pressed.what) != any.end())
++      return true;
++  }
++  return false;
++}
++
++void CGuide::Enter(Step step)
++{
++  Set(
++      [this, step](State& state)
++      {
++        ++state.screen;
++        state.step = step;
++        m_pressed.clear();
++        m_world.Alone(step == Step::MEASURING || step == Step::CHECKING);
++      });
++}
++
++bool CGuide::Clean()
++{
++  const bool shown = m_playing < 0 || m_world.Show({});
++  m_world.Half(false);
++  return shown;
++}
++
++// ------------------------------------------------------------------------------------------- its steps
++
++void CGuide::Run()
++{
++  Step step = Step::WELCOME;
++  while (step != Step::CLOSED && !m_quit)
++    step = Take(step);
++  m_meter.Close();
++  m_world.End();
++  m_playing = -1;
++  Enter(Step::CLOSED);
++}
++
++Step CGuide::Take(Step step)
++{
++  switch (step)
++  {
++    case Step::WELCOME:
++    case Step::UNDONE:
++      return Welcome();
++    case Step::FILM:
++      return Film();
++    case Step::CODES:
++    case Step::FETCHING:
++      return Codes();
++    case Step::BUSY:
++      return Connect();
++    case Step::COVER:
++      return Cover();
++    case Step::AIM:
++    case Step::UNPLUGGED:
++      return Aim();
++    case Step::CHECKING:
++      return Check();
++    case Step::AIMED:
++      return Aimed();
++    case Step::KIND:
++      return Kind();
++    case Step::SIGNAL:
++      return Signal();
++    case Step::MODE:
++      return Mode();
++    case Step::AMOUNT:
++      return HowMuch();
++    case Step::READY:
++      return Ready();
++    case Step::MEASURING:
++    case Step::PAUSED:
++      return Measure();
++    case Step::RESULT:
++      return Judge();
++    case Step::COMPARE:
++      return Compare();
++    case Step::KEPT:
++      return Kept();
++    case Step::TROUBLE:
++    case Step::CLOSED:
++      break;
++  }
++  return Step::CLOSED;
++}
++
++Step CGuide::Welcome()
++{
++  Clean();
++  Enter(Step::WELCOME);
++  for (;;)
++  {
++    const std::vector<std::string> plugged = m_world.Plugged();
++    const std::array<Undo, 2> undo{m_world.CanUndo(false), m_world.CanUndo(true)};
++    const Screen display = m_world.Display();
++    const bool codes = m_world.HasCodes();
++    Set(
++        [&](State& state)
++        {
++          state.plugged = plugged;
++          state.codes = codes;
++          state.undo = undo;
++          state.display = display;
++        });
++    const Pressed pressed = Wait({Press::NEXT, Press::BACK, Press::UNDO, Press::FORGET}, 0.0, true);
++    if (pressed.what == Press::NEXT && !plugged.empty())
++      return m_playing < 0 && m_world.Film() ? Step::FILM : Step::BUSY;
++    if (pressed.what == Press::UNDO && IsOneOf(pressed.number, {0, 1}))
++      return GoBack(pressed.number);
++    if (pressed.what == Press::FORGET && codes && !m_world.ForgetCodes())
++      return Trouble("write", Step::WELCOME, Step::WELCOME);
++    if (pressed.what == Press::BACK || pressed.what == Press::CLOSE)
++      return Step::CLOSED;
++  }
++}
++
++Step CGuide::GoBack(int which)
++{
++  if (!m_world.GoBack(which == 1))
++    return Trouble("write", Step::WELCOME, Step::WELCOME);
++  Set([which](State& state) { state.hdr = which == 1; });
++  Enter(Step::UNDONE);
++  const Press what = Wait({Press::NEXT, Press::BACK}).what;
++  return what == Press::CLOSE ? Step::CLOSED : Step::WELCOME;
++}
++
++Step CGuide::Film()
++{
++  Enter(Step::FILM);
++  const Press what = Wait({Press::NEXT, Press::BACK}).what;
++  return what == Press::NEXT ? Step::BUSY : what == Press::BACK ? Step::WELCOME : Step::CLOSED;
++}
++
++Step CGuide::Codes()
++{
++  Enter(Step::CODES);
++  // (PICK: they were given from the page)
++  const Press what = Wait({Press::NEXT, Press::BACK}, 0.0, true).what;
++  if (what == Press::CLOSE)
++    return Step::CLOSED;
++  if (what == Press::BACK)
++    return Step::WELCOME;
++  if (what == Press::PICK)
++    return m_world.HasCodes() ? Step::BUSY : Step::CODES;
++  Enter(Step::FETCHING);
++  bool back = false;
++  const std::string word = m_world.Fetch(
++      [this, &back]
++      {
++        Pressed pressed;
++        back = back || Next({Press::BACK}, pressed);
++        return back || m_quit;
++      });
++  if (m_quit)
++    return Step::CLOSED;
++  if (word == "stopped")
++    return Step::CODES;
++  return word.empty() ? Step::BUSY : Trouble("codes-" + word, Step::CODES, Step::WELCOME);
++}
++
++Step CGuide::Connect()
++{
++  Enter(Step::BUSY);
++  const std::string word = m_meter.Open();
++  if (m_quit)
++    return Step::CLOSED;
++  if (word == "codes")
++    return Step::CODES;
++  if (!word.empty())
++    return Trouble(word, Step::BUSY, Step::WELCOME);
++  const CMeterLink::Meter meter = m_meter.What();
++  Set(
++      [&meter](State& state)
++      {
++        state.meter = meter.name;
++        state.must = meter.black == CMeterLink::Meter::Black::MUST;
++        state.kind.clear();
++        state.file.clear();
++      });
++  return meter.black == CMeterLink::Meter::Black::MUST ? Step::COVER : Step::AIM;
++}
++
++Step CGuide::Cover()
++{
++  Enter(Step::COVER);
++  const Press what = Wait({Press::NEXT, Press::BACK}).what;
++  if (what != Press::NEXT)
++    return what == Press::BACK ? Step::WELCOME : Step::CLOSED;
++  Enter(Step::BUSY);
++  const std::string word = m_meter.Black();
++  if (m_quit)
++    return Step::CLOSED;
++  if (!word.empty())
++    return Trouble(word, IsGone(word) ? Step::BUSY : Step::COVER, Step::WELCOME);
++  return Step::AIM;
++}
++
++Step CGuide::Start(bool hdr, Step then)
++{
++  Enter(Step::BUSY);
++  const std::string word = m_world.Play(hdr);
++  if (word.empty())
++  {
++    m_playing = hdr;
++    return m_quit ? Step::CLOSED : then;
++  }
++  m_playing = -1;
++  m_world.End();
++  return Trouble(word, then, then == Step::AIM ? Step::WELCOME : Step::SIGNAL);
++}
++
++Step CGuide::Aim()
++{
++  if (m_playing < 0)
++    return Start(!m_world.Display().sdr.empty(), Step::AIM);
++  m_world.Take({});
++  Set(
++      [](State& state)
++      {
++        state.light = -1.0;
++        state.steady = false;
++        state.from = Step::AIM;
++      });
++  Enter(Step::AIM);
++  if (!m_world.Show({SQUARE, With::NOTHING, 0.1}))
++  {
++    m_playing = -1;
++    return Trouble("screen", Step::AIM, Step::WELCOME);
++  }
++  const double start = m_world.Clock();
++  std::deque<double> last;
++  for (int bad = 0; m_world.Clock() - start < IDLE;)
++  {
++    if (m_quit)
++      return Step::CLOSED;
++    if (Pressed pressed; Next({Press::NEXT, Press::BACK}, pressed))
++      return pressed.what == Press::NEXT ? Step::CHECKING : Step::WELCOME;
++    const Reading reading = m_meter.Read();
++    if (m_quit)
++      return Step::CLOSED;
++    if (IsGone(reading.error))
++      return Again(false).empty() ? Step::AIM : m_quit ? Step::CLOSED : Step::WELCOME;
++    if (reading.error == "black") // (its dark is to be read again)
++      return Step::COVER;
++    if (!reading.error.empty())
++    {
++      if (++bad > 8)
++        return Trouble(reading.error, Step::AIM, Step::WELCOME);
++      m_world.Sleep(0.3);
++      continue;
++    }
++    bad = 0;
++    last.push_back(reading.xyz[1]);
++    if (last.size() > LAST)
++      last.pop_front();
++    const auto [least, most] = std::ranges::minmax(last);
++    const bool steady = last.size() == LAST && most > 0.3 && most - least < 0.02 * most + 0.02;
++    Set(
++        [&](State& state)
++        {
++          state.light = reading.xyz[1];
++          state.steady = steady;
++        });
++  }
++  // (nobody is there: it stops reading, and the picture is that of before)
++  m_world.End();
++  m_playing = -1;
++  return Step::WELCOME;
++}
++
++Step CGuide::Check()
++{
++  if (m_playing < 0)
++    return Step::AIM;
++  m_stop = m_quit.load();
++  m_pause = false;
++  const State now = Now();
++  Enter(Step::CHECKING);
++  m_world.Take({});
++  Wanted wanted;
++  wanted.transfer = m_playing == 1 ? Transfer::PQ : Transfer::BT1886;
++  wanted.gamut = m_playing == 1 ? BT2020 : BT709;
++  Result result;
++  {
++    CGuideBench bench(*this, Step::CHECKING, 24);
++    result = CCalibration(bench).Check(wanted);
++  }
++  Clean();
++  if (m_quit)
++    return Step::CLOSED;
++  if (result.why == Why::STOPPED)
++    return Step::AIM;
++  if (result.why == Why::SCREEN)
++    m_playing = -1;
++  if (result.why != Why::DONE)
++    return Trouble(result.why == Why::METER ? result.error : WhyId(result.why), Step::AIM, Step::WELCOME);
++  Set([&result](State& state) { state.facts = result.facts; });
++  return Step::AIMED;
++}
++
++Step CGuide::Aimed()
++{
++  Enter(Step::AIMED);
++  const Press what = Wait({Press::NEXT, Press::BACK, Press::AGAIN}).what;
++  return what == Press::NEXT ? Step::KIND : what == Press::CLOSE ? Step::CLOSED : Step::AIM;
++}
++
++Step CGuide::Kind()
++{
++  const std::vector<std::string> files = m_world.Files();
++  Set([&files](State& state) { state.files = files; });
++  Enter(Step::KIND);
++  for (;;)
++  {
++    const Pressed pressed = Wait({Press::PICK, Press::FILE, Press::BACK}, 0.0, true);
++    if (pressed.what == Press::CLOSE)
++      return Step::CLOSED;
++    if (pressed.what == Press::BACK)
++      return Step::AIMED;
++    std::string word, kind, file;
++    if (pressed.what == Press::FILE)
++    {
++      std::string data;
++      if (std::ranges::find(files, pressed.text) == files.end())
++        continue;
++      kind = "file";
++      file = pressed.text;
++      Enter(Step::BUSY);
++      word = m_world.File(file, data) ? m_meter.Correct(data) : "file";
++    }
++    else if (pressed.number >= 0 && pressed.number <= static_cast<int>(CMeterLink::KINDS.size()))
++    {
++      kind = pressed.number == static_cast<int>(CMeterLink::KINDS.size())
++                 ? "any"
++                 : std::string(CMeterLink::KINDS[static_cast<size_t>(pressed.number)]);
++      Enter(Step::BUSY);
++      word = m_meter.Choose(kind);
++    }
++    else
++    {
++      // (another meter came or went, or a file was given from the page)
++      const std::vector<std::string> more = m_world.Files();
++      if (more != files)
++        return Step::KIND;
++      continue;
++    }
++    if (m_quit)
++      return Step::CLOSED;
++    if (IsGone(word))
++      return Again(false).empty() ? Step::KIND : m_quit ? Step::CLOSED : Step::WELCOME;
++    if (!word.empty())
++      return Trouble(word, Step::KIND, Step::KIND);
++    Set(
++        [&](State& state)
++        {
++          state.kind = kind;
++          state.file = file;
++        });
++    return Step::SIGNAL;
++  }
++}
++
++Step CGuide::Signal()
++{
++  const Screen display = m_world.Display();
++  Set([&display](State& state) { state.display = display; });
++  Enter(Step::SIGNAL);
++  for (;;)
++  {
++    const Pressed pressed = Wait({Press::PICK, Press::BACK});
++    if (pressed.what == Press::CLOSE)
++      return Step::CLOSED;
++    if (pressed.what == Press::BACK)
++      return Step::KIND;
++    if (!IsOneOf(pressed.number, {0, 1}) || !(pressed.number ? display.hdr : display.sdr).empty())
++      continue;
++    Set(
++        [&](State& state)
++        {
++          state.hdr = pressed.number == 1;
++          state.adapt = display.adapts;
++        });
++    return Step::MODE;
++  }
++}
++
++Step CGuide::Mode()
++{
++  // (in the signal that is to be measured, so that the TV shows which picture mode it has for it)
++  if (const bool hdr = Now().hdr; m_playing != static_cast<int>(hdr))
++    if (const Step step = Start(hdr, Step::MODE); m_playing != static_cast<int>(hdr))
++      return step;
++  Enter(Step::MODE);
++  const Press what = Wait({Press::NEXT, Press::BACK}).what;
++  return what == Press::NEXT ? Step::AMOUNT : what == Press::BACK ? Step::SIGNAL : Step::CLOSED;
++}
++
++int CGuide::Readings(Amount amount, bool hdr, int colours)
++{
++  // (of displays that are not there: hades-meter in tools/regress of LibreELEC)
++  if (amount == Amount::LOOK)
++    return 55;
++  const int greys = hdr ? 170 : 160;
++  return amount == Amount::GREYS ? greys : greys + 40 + colours * 11 / 10;
++}
++
++Step CGuide::HowMuch()
++{
++  Enter(Step::AMOUNT);
++  for (;;)
++  {
++    Set(
++        [this](State& state)
++        {
++          // (a reading waits for the display, and the dark ones take longer: by how much, the check has seen)
++          const Facts& facts = state.facts;
++          const double each = 0.1 + 0.9 * m_bright + 0.09 * facts.seconds + 0.55 * facts.rise + 0.5 * facts.fade;
++          for (size_t i = 0; i < state.minutes.size(); ++i)
++            state.minutes[i] = Readings(static_cast<Amount>(i), state.hdr, state.colours) * each * (i ? 1.0 : 1.2) / 60.0;
++        });
++    const Pressed pressed = Wait({Press::PICK, Press::BACK, Press::COLOURS, Press::WINDOW, Press::GAMMA, Press::ADVANCED});
++    if (pressed.what == Press::CLOSE)
++      return Step::CLOSED;
++    // (from what few people change, to the list as it was, with what was changed)
++    if (pressed.what == Press::BACK && !Now().advanced)
++      return Step::MODE;
++    if (pressed.what == Press::PICK && IsOneOf(pressed.number, {0, 1, 2}))
++    {
++      Set([&pressed](State& state) { state.amount = static_cast<Amount>(pressed.number); });
++      return Step::READY;
++    }
++    Set(
++        [&pressed](State& state)
++        {
++          if (pressed.what == Press::COLOURS && IsOneOf(pressed.number, {60, 120, 240}))
++            state.colours = pressed.number;
++          else if (pressed.what == Press::WINDOW && IsOneOf(pressed.number, {5, 10, 18}))
++            state.window = pressed.number;
++          else if (pressed.what == Press::GAMMA && IsOneOf(pressed.number, {0, 1, 2}))
++            state.gamma = pressed.number;
++          state.advanced = pressed.what != Press::BACK && (state.advanced || pressed.what == Press::ADVANCED);
++        });
++  }
++}
++
++Step CGuide::Ready()
++{
++  Clean();
++  Enter(Step::READY);
++  const Press what = Wait({Press::NEXT, Press::BACK}).what;
++  return what == Press::NEXT ? Step::MEASURING : what == Press::BACK ? Step::AMOUNT : Step::CLOSED;
++}
++
++Wanted CGuide::WantedNow() const
++{
++  const State now = Now();
++  Wanted wanted;
++  wanted.transfer = now.hdr          ? Transfer::PQ
++                    : now.gamma == 1 ? Transfer::GAMMA_22
++                    : now.gamma == 2 ? Transfer::GAMMA_24
++                                     : Transfer::BT1886;
++  wanted.gamut = now.hdr ? BT2020 : BT709;
++  wanted.colours = now.amount == Amount::ALL ? now.colours : 0;
++  wanted.window = now.window / 100.0;
++  return wanted;
++}
++
++Step CGuide::Measure()
++{
++  const State now = Now();
++  if (m_playing != static_cast<int>(now.hdr))
++    if (const Step step = Start(now.hdr, Step::MEASURING); m_playing != static_cast<int>(now.hdr))
++      return step;
++  m_wanted = WantedNow();
++  m_result = {};
++  m_stop = m_quit.load();
++  m_pause = false;
++  Set(
++      [](State& state)
++      {
++        state.stage = Stage::CHECK;
++        state.done = state.of = 0;
++        state.left = -1.0;
++        state.report.clear();
++        state.readings = false;
++        state.from = Step::MEASURING;
++      });
++  Enter(Step::MEASURING);
++  m_world.Take({});
++  {
++    CGuideBench bench(*this, Step::MEASURING, Readings(now.amount, now.hdr, now.colours),
++                      now.minutes[static_cast<size_t>(now.amount)] * 60.0);
++    CCalibration calibration(bench);
++    m_result = now.amount == Amount::LOOK ? calibration.Look(m_wanted) : calibration.Calibrate(m_wanted);
++  }
++  Clean();
++  if (m_quit)
++    return Step::CLOSED;
++  Set(
++      [this](State& state)
++      {
++        state.result = m_result;
++        state.readings = !m_result.lines.empty();
++        state.result.lines.clear();
++        state.result.correction = {};
++        state.facts = m_result.facts;
++      });
++  if (m_result.why == Why::STOPPED)
++    return Step::AMOUNT;
++  if (m_result.why == Why::SCREEN)
++    m_playing = -1;
++  if (m_result.why != Why::DONE)
++    return Trouble(m_result.why == Why::METER ? m_result.error : WhyId(m_result.why), Step::READY, Step::AMOUNT);
++  return Step::RESULT;
++}
++
++Step CGuide::Judge()
++{
++  Clean();
++  Set(
++      [this](State& state)
++      {
++        if (state.hdr && m_result.Better())
++          state.adapt = true;
++      });
++  Enter(Step::RESULT);
++  for (;;)
++  {
++    const Pressed pressed =
++        Wait({Press::KEEP, Press::BACK, Press::COMPARE, Press::REPORT, Press::ADAPT, Press::NEXT});
++    switch (pressed.what)
++    {
++      case Press::CLOSE:
++        return Step::CLOSED;
++      case Press::BACK:
++      case Press::NEXT:
++        return Step::AMOUNT;
++      case Press::COMPARE:
++        if (m_result.Better())
++          return Step::COMPARE;
++        break;
++      case Press::REPORT:
++        Report();
++        break;
++      case Press::ADAPT:
++        // (a correction of HDR is only drawn where Hades adapts it)
++        if (!m_result.Better())
++          Set([](State& state) { state.adapt = state.hdr && !state.adapt; });
++        break;
++      case Press::KEEP:
++      {
++        const State now = Now();
++        Enter(Step::BUSY);
++        const std::string word =
++            m_world.Keep(m_result, m_wanted, now.hdr && now.adapt, now.kind == "file" ? now.file : now.kind);
++        if (!word.empty())
++          return Trouble(word, Step::RESULT, Step::RESULT);
++        return Step::KEPT;
++      }
++      default:
++        break;
++    }
++  }
++}
++
++const std::vector<Vec>& CGuide::Compared(bool hdr)
++{
++  // the greys, which is where the eye sees it first; skin, sky, grass and a red that is not pure
++  static const std::vector<Vec> sdr{{0.5, 0.5, 0.5},    {0.25, 0.25, 0.25}, {0.75, 0.75, 0.75}, {0.84, 0.66, 0.56},
++                                    {0.52, 0.35, 0.27}, {0.36, 0.48, 0.61}, {0.35, 0.42, 0.26}, {0.68, 0.20, 0.22}};
++  static const std::vector<Vec> high = []
++  {
++    const Mat to = Inverse(MatrixOf(BT2020)) * MatrixOf(BT709);
++    std::vector<Vec> out;
++    for (const Vec& one : sdr)
++    {
++      Vec light{};
++      for (size_t c = 0; c < 3; ++c)
++        light[c] = 150.0 * std::pow(one[c], 2.4);
++      light = to * light;
++      out.push_back({PqSignal(std::max(light[0], 0.0)), PqSignal(std::max(light[1], 0.0)), PqSignal(std::max(light[2], 0.0))});
++    }
++    return out;
++  }();
++  return hdr ? high : sdr;
++}
++
++Step CGuide::Compare()
++{
++  // (its video ended with nobody there)
++  const bool hdr = Now().hdr;
++  if (m_playing != static_cast<int>(hdr))
++    if (const Step step = Start(hdr, Step::COMPARE); m_playing != static_cast<int>(hdr))
++      return step;
++  const std::vector<Vec>& colours = Compared(hdr);
++  m_world.Take(m_result.correction);
++  m_world.Half(true);
++  Set([](State& state) { state.shown = 0; });
++  Enter(Step::COMPARE);
++  for (size_t shown = 0;;)
++  {
++    if (!m_world.Show({colours[shown], With::ALL, 0.25}))
++    {
++      Clean();
++      m_playing = -1;
++      return Trouble("screen", Step::RESULT, Step::RESULT);
++    }
++    const Pressed pressed = Wait({Press::NEXT, Press::PICK, Press::BACK}, COMPARING);
++    if (pressed.what == Press::NEXT)
++      shown = (shown + 1) % colours.size();
++    else if (pressed.what == Press::PICK && pressed.number >= 0 && pressed.number < static_cast<int>(colours.size()))
++      shown = static_cast<size_t>(pressed.number);
++    else if (pressed.what != Press::PICK)
++    {
++      m_world.Take({});
++      Clean();
++      return m_quit ? Step::CLOSED : Step::RESULT;
++    }
++    Set([shown](State& state) { state.shown = static_cast<int>(shown); });
++  }
++}
++
++Step CGuide::Kept()
++{
++  const bool hdr = Now().hdr;
++  const Undo undo = m_world.CanUndo(hdr);
++  const Screen display = m_world.Display();
++  Set(
++      [&](State& state)
++      {
++        state.undo[hdr] = undo;
++        state.undoAfter = undo.there;
++        state.display = display;
++      });
++  Enter(Step::KEPT);
++  for (;;)
++  {
++    const Pressed pressed = Wait({Press::NEXT, Press::BACK, Press::UNDO, Press::REPORT});
++    if (pressed.what == Press::NEXT)
++      return Step::SIGNAL;
++    if (pressed.what == Press::UNDO)
++      return GoBack(hdr);
++    if (pressed.what == Press::REPORT)
++      Report();
++    else
++      return Step::CLOSED;
++  }
++}
++
++Step CGuide::Trouble(const std::string& word, Step again, Step back)
++{
++  Clean();
++  Set(
++      [&word](State& state)
++      {
++        state.trouble = word;
++        state.from = state.step;
++      });
++  Enter(Step::TROUBLE);
++  for (;;)
++  {
++    const Press what = Wait({Press::AGAIN, Press::NEXT, Press::BACK, Press::REPORT}).what;
++    if (what == Press::REPORT)
++      Report();
++    else
++      return what == Press::CLOSE ? Step::CLOSED : what == Press::BACK ? back : again;
++  }
++}
++
++void CGuide::Report()
++{
++  if (m_result.lines.empty())
++    return;
++  const State now = Now();
++  std::string text = CCalibration::Report(m_result, m_wanted, now.meter, now.display.name);
++  // (never how somebody named their file: this may be given to others)
++  text.insert(text.find('\n') + 1, "Kind of display chosen: " + (now.kind == "file" ? "a file of the user" : now.kind) + '\n');
++  const std::string name = m_world.Report(text);
++  Set([&name](State& state) { state.report = name.empty() ? "-" : name; });
++}
++
++std::string CGuide::Again(bool place)
++{
++  Clean();
++  Set([](State& state) { state.trouble.clear(); });
++  Enter(Step::UNPLUGGED);
++  const double start = m_world.Clock();
++  for (;;)
++  {
++    Pressed pressed;
++    if (m_quit || Next({Press::BACK}, pressed) || m_world.Clock() - start > IDLE)
++      return "stopped";
++    const std::string word = m_meter.Again();
++    if (word.empty())
++      break;
++    if (word != Now().trouble)
++      Set([&word](State& state) { state.trouble = word; });
++    m_world.Sleep(0.7);
++  }
++  // (one that reads its dark first does it again)
++  while (m_meter.What().black == CMeterLink::Meter::Black::MUST)
++  {
++    Enter(Step::COVER);
++    if (Wait({Press::NEXT, Press::BACK}, IDLE).what != Press::NEXT)
++      return "stopped";
++    Enter(Step::BUSY);
++    const std::string word = m_meter.Black();
++    if (word.empty())
++      break;
++    if (IsGone(word))
++      return Again(place);
++  }
++  if (!place)
++    return {};
++  // (somebody had it in their hand: it goes back to its place)
++  Set(
++      [](State& state)
++      {
++        state.light = -1.0;
++        state.steady = false;
++        state.from = Step::UNPLUGGED;
++      });
++  Enter(Step::AIM);
++  m_world.Show({SQUARE, With::NOTHING, 0.1});
++  const Press what = Wait({Press::NEXT, Press::BACK}, IDLE).what;
++  m_world.Show({});
++  return what == Press::NEXT ? "" : "stopped";
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Guide.h b/xbmc/windowing/gbm/measure/Guide.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5873b9557e720cc1a42060b37ccae7207be8915f
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Guide.h
+@@ -0,0 +1,297 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Calibration.h"
++#include "Kept.h"
++#include "MeterLink.h"
++
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <functional>
++#include <initializer_list>
++#include <mutex>
++#include <string>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: the guide that takes somebody who has never calibrated a display from the meter that they plug in to the
++ *        picture that is kept, or to the one that there was.
++ *
++ * It is one conversation, on a thread of its own (Run()). Whoever shows it (the window of the TV, the page of a phone)
++ * reads the same state (Now()) and says what was pressed (Press()), so it may be started on one and go on in the other.
++ * What it needs of the player is behind IWorld, and of the meter behind IMeter.
++ *
++ * What it takes care of:
++ *   - until KEEP nothing of the user's changes: the colours and the corrections that are tried are only drawn
++ *     (IWorld::Show()), and whatever ends it, IWorld::End() leaves the picture as it was;
++ *   - while the meter reads, nothing is over the colour (IWorld::Alone()); any key takes it to a pause, with the screen
++ *     black, and so does a window of somebody else's that is waiting for an answer;
++ *   - while it waits for a person, there is nothing bright on the screen, and its video does not wait for ever (IDLE):
++ *     what was measured does, and whoever comes back finds it;
++ *   - what was pressed on a screen that is no longer there does nothing.
++ *
++ * Pure logic: a host test runs it (tools/regress of LibreELEC, hades-meter).
++ */
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++enum class Step
++{
++  WELCOME, //!< what it is, which meter there is, what can be undone
++  FILM, //!< something is playing, which would stop
++  CODES, //!< the meter needs codes that Hades does not have
++  FETCHING, //!< ... they are on their way
++  BUSY, //!< the meter, or the screen, is being got ready
++  COVER, //!< the meter reads its dark first
++  AIM, //!< the meter is put on the square; what it reads is shown
++  CHECKING, //!< (nothing is drawn over the screen)
++  AIMED, //!< it reads well
++  KIND, //!< of display
++  SIGNAL, //!< SDR or HDR
++  MODE, //!< the TV's own picture mode
++  AMOUNT,
++  READY, //!< what is about to happen
++  MEASURING, //!< (nothing is drawn over the screen)
++  PAUSED,
++  UNPLUGGED, //!< in the middle
++  RESULT,
++  COMPARE, //!< half with it and half without
++  KEPT,
++  UNDONE,
++  TROUBLE,
++  CLOSED,
++};
++
++enum class Amount
++{
++  LOOK, //!< measure, and write down what the display has
++  GREYS,
++  ALL,
++};
++
++enum class Press
++{
++  NEXT, //!< the main button of the screen
++  BACK,
++  CLOSE,
++  PICK, //!< one of a list, by its number
++  FILE, //!< ... or by its name
++  AGAIN,
++  COMPARE,
++  KEEP,
++  REPORT,
++  UNDO, //!< 0: SDR, 1: HDR
++  COLOURS, //!< how many are measured for the 3D LUT
++  WINDOW, //!< percent of the screen
++  ADVANCED, //!< AMOUNT: these three are seen
++  GAMMA, //!< what an SDR picture is for: 0: BT.1886, 1: 2.2, 2: 2.4
++  ADAPT, //!< HDR: Hades adapts it to the display
++  FORGET, //!< the codes of a meter
++};
++
++struct Pressed
++{
++  Press what = Press::NEXT;
++  int number = 0;
++  std::string text;
++};
++
++//! What the player says of the display in use
++struct Screen
++{
++  std::string name;
++  //! why it cannot be measured in each: empty (it can), "none" (the display or the player has no HDR), "as-hdr" (SDR goes
++  //! out in HDR), "no-gpu" (this computer draws neither)
++  std::string sdr;
++  std::string hdr;
++  bool adapts = false; //!< Hades adapts HDR to it already
++};
++
++//! What can be undone
++struct Undo
++{
++  bool there = false;
++  std::string when;
++};
++
++class IWorld
++{
++public:
++  virtual ~IWorld() = default;
++  //! The meters that are plugged in: their names, for people
++  virtual std::vector<std::string> Plugged() = 0;
++  virtual Screen Display() = 0;
++  virtual bool Film() = 0; //!< something plays that is not of the guide
++  //! The black video of a signal, and nothing over it but the guide; returns once colours can be shown on it. Empty, or
++  //! what happened: "clip" (it does not play), "way" (it goes out in a way that Hades does not correct)
++  virtual std::string Play(bool hdr) = 0;
++  virtual void End() = 0; //!< the picture of before (it may be called at any time, and more than once)
++  //! Nothing is over the video. It returns at once, and asks nothing of the guide: it is called with its state locked
++  virtual void Alone(bool alone) = 0;
++  virtual bool Covered() = 0; //!< a window that is not of the guide waits for an answer over it
++  virtual bool Show(const Patch& patch) = 0; //!< as IBench::Show()
++  virtual void Take(const Correction& correction) = 0;
++  virtual void Half(bool half) = 0; //!< the left half goes without the corrections
++  virtual void Sleep(double seconds) = 0;
++  virtual double Clock() = 0;
++  virtual Undo CanUndo(bool hdr) = 0;
++  virtual bool GoBack(bool hdr) = 0;
++  //! The corrections and what the display has, in the settings. Empty, or what happened ("write", "full")
++  virtual std::string Keep(const Result& result, const Wanted& wanted, bool adapts, const std::string& kind) = 0;
++  virtual std::vector<std::string> Files() = 0; //!< the corrections for meters that there are (.ccss, .ccmx)
++  virtual bool File(const std::string& name, std::string& data) = 0;
++  virtual std::string Report(const std::string& text) = 0; //!< the name of the file; empty: not written
++  virtual bool HasCodes() = 0; //!< those that some meters ask for
++  //! ... brings them: empty, or "net", "bad", "write"; "stopped" as soon as `stop` says so
++  virtual std::string Fetch(const std::function<bool()>& stop) = 0;
++  virtual bool ForgetCodes() = 0;
++  virtual void Changed() = 0; //!< Now() is another
++};
++
++//! CMeterLink, or what takes its place in a test
++class IMeter
++{
++public:
++  virtual ~IMeter() = default;
++  virtual std::string Open() = 0;
++  virtual std::string Choose(const std::string& kind) = 0;
++  virtual std::string Correct(const std::string& file) = 0;
++  virtual std::string Black() = 0;
++  virtual Reading Read() = 0;
++  virtual std::string Again() = 0;
++  virtual CMeterLink::Meter What() = 0;
++  virtual void Cancel() = 0;
++  virtual void Close() = 0;
++};
++
++struct State
++{
++  unsigned int screen = 0; //!< another number for each screen: what is pressed says which one it was on
++  Step step = Step::CLOSED;
++  std::string trouble; //!< TROUBLE: WhyId(), a word of hades-meter's or one of IWorld's
++  Step from = Step::WELCOME; //!< ... what it was doing
++  // the meter
++  std::vector<std::string> plugged;
++  bool codes = false; //!< there are codes kept, for the meters that ask for them
++  std::string meter; //!< the name of the one that is open
++  bool must = false; //!< it is covered first
++  double light = -1.0; //!< AIM: what it reads, cd/m2
++  bool steady = false;
++  Facts facts; //!< AIMED and RESULT
++  // what is chosen
++  std::string kind; //!< a word of CMeterLink::KINDS, "any", or "file"
++  std::string file;
++  std::vector<std::string> files;
++  Screen display;
++  bool hdr = false;
++  Amount amount = Amount::ALL;
++  int colours = 120;
++  int window = 10;
++  int gamma = 0;
++  std::array<double, 3> minutes{}; //!< that each amount takes, more or less
++  // how it goes
++  Stage stage = Stage::CHECK;
++  int done = 0;
++  int of = 0;
++  double left = -1.0; //!< seconds, more or less; under 0: not known
++  // what there is
++  Result result; //!< (without its readings)
++  bool adapt = false;
++  bool undoAfter = false; //!< KEPT: that can be undone
++  std::array<Undo, 2> undo; //!< of SDR and of HDR
++  int shown = 0; //!< COMPARE: which colour
++  bool advanced = false; //!< AMOUNT: what few people change is seen
++  bool readings = false; //!< there is something to say in a report
++  std::string report; //!< the name of the file that was written; "-": it could not be
++};
++
++class CGuide
++{
++public:
++  CGuide(IWorld& world, IMeter& meter) : m_world(world), m_meter(meter) {}
++
++  void Run(); //!< all of it, until it is closed (the thread's)
++  //! Any thread: what was pressed, on which screen (State::screen; 0: whichever it is). False: it is not of it any more
++  bool Do(const Pressed& pressed, unsigned int screen = 0);
++  void Poke(); //!< any thread: a meter was plugged in or out
++  void Quit(); //!< any thread: it ends as soon as it can
++  State Now() const;
++
++  static constexpr double IDLE = 600.0; //!< seconds that its video, or a meter that reads, waits for a person
++  //! The colours that are compared, half and half
++  static const std::vector<Vec>& Compared(bool hdr);
++  //! Readings that a measurement takes, more or less: for the time that is left
++  static int Readings(Amount amount, bool hdr, int colours);
++
++private:
++  friend class CGuideBench;
++
++  Step Take(Step step);
++  Step Welcome();
++  Step Film();
++  Step Codes();
++  Step Connect();
++  Step Cover();
++  Step Start(bool hdr, Step then);
++  Step Aim();
++  Step Check();
++  Step Aimed();
++  Step Kind();
++  Step Signal();
++  Step Mode();
++  Step HowMuch();
++  Step Ready();
++  Step Measure();
++  Step Judge();
++  Step Compare();
++  Step Kept();
++  Step GoBack(int which);
++  Step Trouble(const std::string& word, Step again, Step back);
++  void Report();
++
++  void Enter(Step step); //!< another screen
++  template<typename Change>
++  void Set(Change&& change)
++  {
++    {
++      std::lock_guard<std::mutex> lock(m_lock);
++      change(m_state);
++    }
++    m_world.Changed();
++  }
++  //! Waits for one of these. CLOSE: it was closed. BACK: nobody came in that time (0: it waits for ever, and once IDLE
++  //! went by, without its video). PICK of -1: Poke(), where that is wanted
++  Pressed Wait(std::initializer_list<Press> any, double most = 0.0, bool pokes = false);
++  bool Next(std::initializer_list<Press> any, Pressed& pressed); //!< ... if there is any
++  Wanted WantedNow() const;
++  bool Clean(); //!< black, and the guide over it
++  //! The meter was unplugged: waits for it, and for its place on the screen. Empty: it is there; "stopped"
++  std::string Again(bool place);
++
++  IWorld& m_world;
++  IMeter& m_meter;
++  mutable std::mutex m_lock;
++  std::condition_variable m_woken;
++  State m_state;
++  std::deque<Pressed> m_pressed;
++  bool m_poked = false;
++  std::atomic<bool> m_quit{false};
++  std::atomic<bool> m_stop{false}; //!< the measurement ends
++  std::atomic<bool> m_pause{false};
++  // (the thread's)
++  int m_playing = -1; //!< which video is on: 0 SDR, 1 HDR
++  double m_bright = 0.6; //!< seconds that a reading of something bright takes
++  Result m_result;
++  Wanted m_wanted;
++};
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
