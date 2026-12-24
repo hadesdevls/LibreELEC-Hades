@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Sun, 22 Nov 2026 18:55:08 -0600
+Subject: [PATCH] [addons] Skip repository directories with invalid digest
+ configuration
+
+CDigest::TypeFromString throws std::invalid_argument for digest names it
+does not know, and ParseDirConfiguration called it on addon.xml supplied
+values without handling the exception. A repository add-on with a typo such
+as <hashes>sha-512</hashes> or <checksum verify="sha-256"> therefore
+propagated the exception through CAddonBuilder::Generate, crashing addon
+enumeration and the repository update job.
+
+The offending <dir> entry is now skipped with an error logged on the first
+build of each repository version, matching how the other repository
+configuration problems are reported. Directories with valid configuration
+are unaffected.
+(cherry picked from commit ba04594b9b1a701fdb9ee26e67b6defde4b82a52)
+
+Hades: the same change without the first-build check of the messages,
+which this tree does not have. Its test is not taken.
+---
+ xbmc/addons/Repository.cpp | 36 +++++++++++++++++++++++++++++-------
+ xbmc/addons/Repository.h   |  4 +++-
+ 2 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/addons/Repository.cpp b/xbmc/addons/Repository.cpp
+index 1772aa6abb3e601fcebc7359bbf481b897482b68..eb91ac25591a75e36fbc5bd43e4bf5be108c07c6 100644
+--- a/xbmc/addons/Repository.cpp
++++ b/xbmc/addons/Repository.cpp
+@@ -31,6 +31,7 @@
+ 
+ #include <algorithm>
+ #include <iterator>
++#include <stdexcept>
+ #include <tuple>
+ #include <utility>
+ 
+@@ -110,10 +111,12 @@ CRepository::CRepository(const AddonInfoPtr& addonInfo) : CAddon(addonInfo, Addo
+ 
+   for (const auto& [_, addonExtensions] : Type(AddonType::REPOSITORY)->GetElements("dir"))
+   {
+-    RepositoryDirInfo dir = ParseDirConfiguration(addonExtensions);
+-    if ((dir.minversion.empty() || version >= dir.minversion) &&
+-        (dir.maxversion.empty() || version <= dir.maxversion))
+-      m_dirs.emplace_back(std::move(dir));
++    auto dir = ParseDirConfiguration(addonExtensions);
++    if (!dir)
++      continue;
++    if ((dir->minversion.empty() || version >= dir->minversion) &&
++        (dir->maxversion.empty() || version <= dir->maxversion))
++      m_dirs.emplace_back(std::move(*dir));
+   }
+ 
+   // old (dharma compatible) way of defining the addon repository structure, is no longer supported
+@@ -294,14 +297,24 @@ CRepository::FetchStatus CRepository::FetchIfChanged(std::string_view oldChecksu
+   return FetchStatus::OK;
+ }
+ 
+-RepositoryDirInfo CRepository::ParseDirConfiguration(const CAddonExtensions& configuration)
++std::optional<RepositoryDirInfo> CRepository::ParseDirConfiguration(
++    const CAddonExtensions& configuration)
+ {
+   RepositoryDirInfo dir;
+   dir.checksum = configuration.GetValue("checksum").asString();
+   std::string checksumStr = configuration.GetValue("checksum@verify").asString();
+   if (!checksumStr.empty())
+   {
+-    dir.checksumType = CDigest::TypeFromString(checksumStr);
++    try
++    {
++      dir.checksumType = CDigest::TypeFromString(checksumStr);
++    }
++    catch (const std::invalid_argument& e)
++    {
++      CLog::Log(LOGERROR, "Repository directory has invalid checksum@verify value '{}': {}",
++                checksumStr, e.what());
++      return std::nullopt;
++    }
+   }
+   dir.info = configuration.GetValue("info").asString();
+   dir.datadir = configuration.GetValue("datadir").asString();
+@@ -320,7 +333,16 @@ RepositoryDirInfo CRepository::ParseDirConfiguration(const CAddonExtensions& con
+   }
+   if (!hashStr.empty() && hashStr != "false")
+   {
+-    dir.hashType = CDigest::TypeFromString(hashStr);
++    try
++    {
++      dir.hashType = CDigest::TypeFromString(hashStr);
++    }
++    catch (const std::invalid_argument& e)
++    {
++      CLog::Log(LOGERROR, "Repository directory has invalid hashes value '{}': {}", hashStr,
++                e.what());
++      return std::nullopt;
++    }
+     if (dir.hashType == CDigest::Type::MD5)
+     {
+       CLog::LogF(LOGWARNING, "Repository has MD5 hashes enabled - this hash function is broken and "
+diff --git a/xbmc/addons/Repository.h b/xbmc/addons/Repository.h
+index a95ae0ebdb739397fad8dfa199273fffdda16c15..54a4497157454c0a670f9ac6be692917f01cd83f 100644
+--- a/xbmc/addons/Repository.h
++++ b/xbmc/addons/Repository.h
+@@ -13,6 +13,7 @@
+ #include "utils/Digest.h"
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -70,7 +71,8 @@ private:
+                          std::string const& digest,
+                          std::vector<AddonInfoPtr>& addons) noexcept;
+ 
+-  static RepositoryDirInfo ParseDirConfiguration(const CAddonExtensions& configuration);
++  static std::optional<RepositoryDirInfo> ParseDirConfiguration(
++      const CAddonExtensions& configuration);
+ 
+   RepositoryDirList m_dirs;
+ };
