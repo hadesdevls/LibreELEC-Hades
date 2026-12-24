@@ -39,10 +39,18 @@ types+=block((b/'dvbridge_upscale.c').read_text(),'const char *dvbridge_upscale_
 (d/'menu_methods.inc').write_text(''.join(block(f,'void CWinSystemGbmGLESContext::SdrMenus'+name+'(','\n}') for name in ('KeepStep','AskKeep','Revert','Try','Check','End')))
 (d/'menu_present.inc').write_text(block(f,'  if (m_sdrMenus && rendered &&','    m_sdrMenusCheck = true;'))
 m=(g/'WinSystemGbm.cpp').read_text()
-trial=block(m,'void CWinSystemGbm::NoteDVConverterTrial(bool native,','\n}')
-trial+=block(m,'void CWinSystemGbm::TestDVConverter()', '\n}')
+trial=block(m,'std::string DVTrialConverterKey(','\n}')
+trial+=''.join(block(m,head,'\n}') for head in (
+    'DVBRIDGE::Rasters CWinSystemGbm::DVRasters() const','void CWinSystemGbm::SetDVConverterDisplay(',
+    'void CWinSystemGbm::NoteDVTrial(bool native,',
+    'CWinSystemGbm::DVTrialOutput CWinSystemGbm::DVTrialOutputNow()','DV_TRIAL::End CWinSystemGbm::RunDVTrial(',
+    'void CWinSystemGbm::TestDVConverter()','bool CWinSystemGbm::DVTrialKept(','bool CWinSystemGbm::KeepDVTrial(',
+    'void CWinSystemGbm::TryDVRaster1080()'))
+trial=trial.replace('#ifdef HAVE_DVBRIDGE\n','').replace('#endif\n','').replace('const std::vector<uint8_t>& edid','const std::string& edid')
 trial=trial.replace('std::chrono::steady_clock::now()', 'Clock::now()').replace('std::this_thread::sleep_for(', 'Wait(')
 (d/'converter_methods.inc').write_text(trial)
+wh=(g/'WinSystemGbm.h').read_text()
+(d/'converter_types.inc').write_text(block(wh,'  struct DVTrialOutput\n','  bool KeepDVTrial(DV_TRIAL::Way way, bool yes);'))
 frame=block(f,'        if (presented && !m_dvSignalling)','          m_dvSignalling = true;')
 (d/'converter_frame.inc').write_text(frame+'        }\n')
 c=(b/'dvbridge_render.c').read_text()

@@ -114,13 +114,17 @@ reg = re.search(r'GetSettingsManager\(\)->RegisterCallback\(\s*&CDisplaySettings
                 init)
 need(reg is not None and re.search(r'\bCSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST\b', reg.group(1)) is not None,
      'the action is registered with the settings')
-tb = body(ws, 'void CWinSystemGbm::TestDVConverter()')
-q = tb.find('dismissed, CVariant{106}, CVariant{107}, 15000);')
-off = tb.find('COutputHandover::SetConverterTrial(false);')
-yes = tb.find('const bool works = DV_CONVERTER::TestConfirmed(native, yes, dismissed);')
+# (3.0: the test of a converter is one of the trials of RunDVTrial())
+rt = body(ws, 'DV_TRIAL::End CWinSystemGbm::RunDVTrial(')
+q = rt.find('dismissed, CVariant{106}, CVariant{107}, 15000);')
+off = rt.find('COutputHandover::SetConverterTrial(false);\n  m_dvTrial = DV_TRIAL::Way::NONE;')
+yes = rt.find('const bool works = DV_CONVERTER::TestConfirmed(native, yes, dismissed);')
 need(q > 0, 'the question goes away by itself after 15 seconds (No and Yes)')
 need(0 < q < off < yes, 'the trial ends before the answer is read')
-need(yes > 0 and tb.find('WriteDVConverterTests(') > yes and
+tb = body(ws, 'void CWinSystemGbm::TestDVConverter()')
+q = tb.find('RunDVTrial(')
+yes = tb.find('const bool works = end == DV_TRIAL::End::YES;')
+need(0 < q < yes and tb.find('WriteDVConverterTests(') > yes and
      re.search(r'DV_CONVERTER::Remember\(std::move\(m_dvConverterKept\),\s*\{id\.key, display, works,', tb[yes:]),
      'only what TestConfirmed() says is kept (a Yes with native output, not dismissed)')
 m = re.search(r'  const std::string refused =\s*DV_CONVERTER::TestRefused\(.*?\);\n  if \(!refused\.empty\(\)\)\n  \{\n'

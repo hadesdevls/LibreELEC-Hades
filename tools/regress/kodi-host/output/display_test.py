@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 HERE = Path(__file__).resolve().parent
 
 # Each named test must actually reach every group of checks.
-GROUPS = {"sdr_menu": 6, "converter_trial": 4, "converter_flow": 7,
+GROUPS = {"sdr_menu": 6, "converter_trial": 4, "converter_flow": 11,
           "processing": 5, "processing_cache": 1, "display_dolby": 4}
 # Verify why a change fails. A compiler or sanitizer failure is never a successful control.
 MUTATIONS = [
@@ -63,7 +63,27 @@ MUTATIONS = [
     ("playback time", "converter_flow", "converter_methods.inc",
      "Clock::now() - asked;", "Clock::now() - asked + start + 1s;", "state.writes==int(expected>=0)"),
     ("replaced question", "converter_flow", "converter_methods.inc",
-     "lastText == question;", "!lastText.empty();", "state.writes==int(expected>=0)"),
+     "lastText == texts.question;", "!lastText.empty();", "state.writes==int(expected>=0)"),
+    ("1080p before the answer", "converter_flow", "converter_methods.inc",
+     "  settings->SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDV1080, false);\n\n", "\n", "!raster || !state.on"),
+    ("1080p for any display", "converter_flow", "converter_methods.inc",
+     "on && !DVTrialKept(DV_TRIAL::Way::RASTER_1080)", "false", "win.DVRasters()"),
+    ("1080p of the display before", "converter_flow", "converter_methods.inc",
+     "  // (the answers of the trials are of the display)\n  m_dvRaster1080On = -1;\n", "", "win.DVRasters()"),
+    ("1080p in every signal", "converter_flow", "converter_methods.inc",
+     "on > 0 && NativeDVSignal() == DV_DISPLAY::Signal::STANDARD", "on > 0", "win.DVRasters()"),
+    ("1080p read with each frame", "converter_flow", "converter_methods.inc",
+     "      m_dvRaster1080On = on;\n", "      m_dvRaster1080On = -1;\n", "state.settingReads==3"),
+    ("1080p file read while off", "converter_flow", "converter_methods.inc",
+     "on && !DVTrialKept(DV_TRIAL::Way::RASTER_1080)", "!DVTrialKept(DV_TRIAL::Way::RASTER_1080) || !on",
+     "state.fileReads==0"),
+    ("1080p after any end", "converter_flow", "converter_methods.inc",
+     "end == DV_TRIAL::End::YES && KeepDVTrial(", "KeepDVTrial(", "state.on==expected"),
+    ("trial left allowed", "converter_flow", "converter_methods.inc",
+     "  m_dvTrial = DV_TRIAL::Way::NONE;\n", "", "win.m_dvTrial==DV_TRIAL::Way::NONE"),
+    ("link after the answer", "converter_flow", "converter_methods.inc",
+     "player->IsPlayingVideo() && sameLink() &&\n                     m_dvTrialNative;",
+     "player->IsPlayingVideo() &&\n                     m_dvTrialNative;", "state.writes==int(expected>=0)"),
     ("unknown gamut", "sdr_menu", "menu_methods.inc",
      "facts.test = false;", "facts.test = true;", "m_sdrMenus==active"),
     ("timeout", "sdr_menu", "menu_methods.inc",

@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 LibreELEC Hades
+//
+// LibreELEC Hades, TEST ONLY: native Dolby Vision at 1920x1080 (videoscreen.hadesdv1080): the sizes that it may go
+// out in (DVPlaybackPolicy.h, DVBRIDGE::Rasters), the mode that a video gets (CResolutionUtils, its two functions
+// out of Resolution.cpp, asked of random lists of modes and compared with the rule written here on its own), where
+// the picture goes in a window of that size (DVViewGeometry.h), and the file of the answers (DVTrial.h).
+#include "DVTrial.h"
+#include "DVViewGeometry.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+
+#include <cstdio>
+#include <random>
+#include <string>
+#include <vector>
+
+using DVBRIDGE::Rasters;
+namespace TRIAL = KODI::WINDOWING::GBM::DV_TRIAL;
+
+static int g_checks, g_failed;
+static bool Check(bool ok, const std::string& what)
+{
+  ++g_checks;
+  if (!ok && ++g_failed <= 20)
+    std::printf("FAIL: %s\n", what.c_str());
+  return ok;
+}
+
+// ---- what the two functions of Resolution.cpp use of Kodi
+using RESOLUTION = int;
+constexpr int RES_INVALID = -1, LOGINFO = 1;
+constexpr unsigned D3DPRESENTFLAG_INTERLACED = 1, D3DPRESENTFLAG_MODE3DSBS = 2, D3DPRESENTFLAG_MODE3DTB = 4;
+struct RESOLUTION_INFO
+{
+  int iScreenWidth = 0, iScreenHeight = 0;
+  float fRefreshRate = 0;
+  unsigned dwFlags = 0;
+  std::string strMode;
+};
+static std::vector<RESOLUTION_INFO> g_modes; // the display's
+static std::vector<int> g_white; // the whitelist
+static Rasters g_rasters;
+static bool g_takes60;
+static std::vector<std::string> g_log;
+struct CVariant
+{
+  std::string s;
+  std::string asString() const { return s; }
+};
+struct CLog
+{
+  template<class... A>
+  static void Log(int, const char* format, A&&...)
+  {
+    g_log.emplace_back(format);
+  }
+};
+struct Gfx
+{
+  RESOLUTION_INFO GetResInfo(int r) const
+  {
+    return r < 0 || r >= static_cast<int>(g_modes.size()) ? RESOLUTION_INFO() : g_modes[r];
+  }
+  void GetAllowedResolutions(std::vector<int>& all) const
+  {
+    for (size_t i = 0; i < g_modes.size(); ++i)
+      all.push_back(static_cast<int>(i));
+  }
+};
+struct CSettings
+{
+  static constexpr const char* SETTING_VIDEOSCREEN_WHITELIST = "videoscreen.whitelist";
+  std::vector<CVariant> GetList(const char*) const
+  {
+    std::vector<CVariant> list;
+    for (const int i : g_white)
+      list.push_back({std::to_string(i)});
+    return list;
+  }
+};
+struct CServiceBroker
+{
+  static CServiceBroker* GetWinSystem() { static CServiceBroker b; return &b; }
+  static CServiceBroker* GetSettingsComponent() { return GetWinSystem(); }
+  Gfx& GetGfxContext() { static Gfx g; return g; }
+  CSettings* GetSettings() { static CSettings s; return &s; }
+};
+struct CDisplaySettings
+{
+  static CDisplaySettings& GetInstance() { static CDisplaySettings d; return d; }
+  int GetResFromString(const std::string& s) const { return std::stoi(s); }
+};
+struct MathUtils
+{
+  static bool FloatEquals(float a, float b, float d) { return std::fabs(a - b) < d; }
+};
+Rasters DVBRIDGE::RastersNow() { return g_rasters; }
+bool DVBRIDGE::DisplayTakesRate(double refresh)
+{
+  return g_takes60 || !DVBRIDGE::TransportRateNeeds2160p60(refresh);
+}
+struct CResolutionUtils
+{
+  static bool IsDVTransportResolution(RESOLUTION);
+  static bool FindDVTransportResolution(float, bool, RESOLUTION&);
+};
+#include "dvraster_methods.inc"
+
+static const float RATES[] = {23.976025f, 24, 25, 29.97003f, 30, 50, 59.94006f, 60, 100, 119.88f, 120};
+static const int SIZES[][2] = {{3840, 2160}, {1920, 1080}, {4096, 2160}, {1280, 720}, {1920, 1200}, {2560, 1440}};
+
+static bool CtaRate(float hz) { return hz < 60.5f; }
+// what the rule says: the size carries native output with these rasters
+static bool Sized(int w, int h, Rasters r)
+{
+  return (w == 3840 && h == 2160 && r != Rasters::ONLY_1080) || (w == 1920 && h == 1080 && r != Rasters::ONLY_2160);
+}
+static bool Carries(const RESOLUTION_INFO& m, Rasters r)
+{
+  return m.dwFlags == 0 && CtaRate(m.fRefreshRate) && Sized(m.iScreenWidth, m.iScreenHeight, r);
+}
+
+int main()
+{
+  const Rasters all[] = {Rasters::ONLY_2160, Rasters::BOTH, Rasters::ONLY_1080};
+  // the modes that carry it
+  for (const auto& s : SIZES)
+    for (const float hz : RATES)
+      for (const bool interlaced : {false, true})
+      {
+        for (const Rasters r : all)
+          Check(DVBRIDGE::IsTransportMode(s[0], s[1], hz, interlaced, r) ==
+                    (!interlaced && CtaRate(hz) && Sized(s[0], s[1], r)),
+                "IsTransportMode " + std::to_string(s[0]) + "x" + std::to_string(s[1]) + " " + std::to_string(hz));
+        Check(DVBRIDGE::IsTransportMode(s[0], s[1], hz, interlaced) ==
+                  DVBRIDGE::IsTransportMode(s[0], s[1], hz, interlaced, Rasters::ONLY_2160),
+              "IsTransportMode without a size asked is of 3840x2160");
+      }
+  // the size of a window: 3840x2160 but in one of 1920x1080 that may carry it; in the trial 1920x1080, whatever the
+  // window (another one is refused, never drawn into)
+  for (const auto& s : SIZES)
+  {
+    const auto off = DVBRIDGE::RasterOfWindow(s[0], s[1], Rasters::ONLY_2160);
+    const auto both = DVBRIDGE::RasterOfWindow(s[0], s[1], Rasters::BOTH);
+    const auto trial = DVBRIDGE::RasterOfWindow(s[0], s[1], Rasters::ONLY_1080);
+    const bool small = s[0] == 1920 && s[1] == 1080;
+    Check(off.width == 3840 && off.height == 2160, "the raster of a window, off");
+    Check(both.width == (small ? 1920 : 3840) && both.height == (small ? 1080 : 2160), "the raster of a window, on");
+    Check(trial.width == 1920 && trial.height == 1080, "the raster of a window, in the trial");
+  }
+  // the mode of a video, of random displays
+  std::mt19937 random(20261222);
+  const auto pick = [&random](int n) { return static_cast<int>(random() % n); };
+  long small = 0, big = 0, none = 0;
+  for (int round = 0; round < 60000; ++round)
+  {
+    g_modes.clear();
+    g_white.clear();
+    g_log.clear();
+    for (int i = 0, n = 1 + pick(14); i < n; ++i)
+    {
+      const auto& s = SIZES[pick(8) % 6];
+      const unsigned flags = pick(6) ? 0 : 1u << pick(3);
+      g_modes.push_back({s[0], s[1], RATES[pick(11)], flags, "mode " + std::to_string(i)});
+    }
+    if (pick(3) == 0)
+      for (int i = 0; i < static_cast<int>(g_modes.size()); ++i)
+        if (pick(2))
+          g_white.push_back(i);
+    g_rasters = all[pick(3)];
+    g_takes60 = pick(2);
+    const bool useWhitelist = pick(4) != 0;
+    const int before = pick(static_cast<int>(g_modes.size()));
+    // (the rate of the video's mode, or another: "without adjustment" asks for the one in use)
+    const float hz = pick(4) ? g_modes[before].fRefreshRate : RATES[pick(8)];
+    int chosen = before;
+    const bool found = CResolutionUtils::FindDVTransportResolution(hz, useWhitelist, chosen);
+    // the rule, written on its own
+    std::vector<int> from;
+    if (useWhitelist && !g_white.empty())
+      from = g_white;
+    else
+      Gfx().GetAllowedResolutions(from);
+    const bool takes = g_takes60 || hz < 30.5f;
+    int want = -1;
+    const auto is = [&](int r, int w) { return g_modes[r].iScreenWidth == w; };
+    if (Carries(g_modes[before], g_rasters) && is(before, 3840))
+      want = before;
+    for (const int r : from)
+      if (want < 0 && takes && is(r, 3840) && Carries(g_modes[r], g_rasters) &&
+          std::fabs(g_modes[r].fRefreshRate - hz) < 0.01f)
+        want = r;
+    if (want < 0 && Carries(g_modes[before], g_rasters))
+      want = before;
+    for (const int r : from)
+      if (want < 0 && is(r, 1920) && Carries(g_modes[r], g_rasters) && std::fabs(g_modes[r].fRefreshRate - hz) < 0.01f)
+        want = r;
+    if (!Check(found == (want >= 0) && chosen == (want >= 0 ? want : before),
+               "the mode of round " + std::to_string(round) + ": " + std::to_string(chosen) + ", not " +
+                   std::to_string(want)))
+      continue;
+    // never another refresh rate than the one asked for, and off, never 1920x1080
+    if (found && chosen != before)
+      Check(std::fabs(g_modes[chosen].fRefreshRate - hz) < 0.01f, "the refresh rate stays");
+    if (g_rasters == Rasters::ONLY_2160)
+      Check(!found || is(chosen, 3840), "off, 3840x2160 alone");
+    (found ? is(chosen, 3840) ? big : small : none)++;
+  }
+  std::printf("modes: %ld of 3840x2160, %ld of 1920x1080, %ld none\n", big, small, none);
+  Check(big > 5000 && small > 2000 && none > 5000, "the rounds reach every end");
+  // what the output offers, and the words of the log
+  const std::vector<DVBRIDGE::ModeTraits> hdmi14 = {{1920, 1080, 23.976, false}, {1920, 1080, 60, false}};
+  using DVBRIDGE::TransportModes;
+  Check(DVBRIDGE::TransportModesOf(hdmi14, 60) == TransportModes::NONE, "off, an output without 4K offers nothing");
+  Check(DVBRIDGE::TransportModesOf(hdmi14, 60, Rasters::BOTH) == TransportModes::AT_RATE, "on, it offers 60 Hz");
+  Check(DVBRIDGE::TransportModesOf(hdmi14, 50, Rasters::BOTH) == TransportModes::OTHER_RATES, "on, not 50 Hz");
+  Check(DVBRIDGE::NoRateModeReason(50, {23.976, 60}).find("3840x2160") != std::string::npos &&
+            DVBRIDGE::NoRateModeReason(50, {23.976, 60}, Rasters::BOTH).find("3840x2160 or 1920x1080") !=
+                std::string::npos,
+        "the log names the sizes that count");
+  // where the picture goes: the same place of a window of half the size, and never beyond it
+  for (int i = 0; i < 20000; ++i)
+  {
+    const double x1 = pick(1900), y1 = pick(1060), x2 = x1 + 4 + pick(2400), y2 = y1 + 4 + pick(1400);
+    dvbridge_geometry g{};
+    const bool drawn = DVBRIDGE::ViewGeometry(1920, 1080, 0, 0, 1920, 1080, x1, y1, x2, y2, g, 1920, 1080);
+    const double left = 2 * std::ceil(x1 / 2), right = std::min(1920.0, 2 * std::floor(x2 / 2));
+    Check(drawn == (right - left >= 2 && std::min(1080.0, y2) - y1 >= 2),
+          "drawn where something of it lands on 1920x1080");
+    if (drawn)
+      Check(g.x >= 0 && g.y >= 0 && g.x % 2 == 0 && g.width % 2 == 0 && g.x + g.width <= 1920 &&
+                g.y + g.height <= 1080,
+            "within 1920x1080, on even columns");
+  }
+  // the file of the answers
+  const std::string A = "0123456789abcdef", B = "fedcba9876543210";
+  TRIAL::Kept kept = TRIAL::Answer({}, TRIAL::Way::RASTER_1080, A, true);
+  Check(TRIAL::WriteKept(kept) == "1080p " + A + "\n" && TRIAL::ReadKept(TRIAL::WriteKept(kept)) == kept, "a Yes");
+  Check(TRIAL::IsKept(kept, TRIAL::Way::RASTER_1080, A) && !TRIAL::IsKept(kept, TRIAL::Way::RASTER_1080, B) &&
+            !TRIAL::IsKept(kept, TRIAL::Way::NONE, A) && !TRIAL::IsKept(kept, TRIAL::Way::CONVERTER, A) &&
+            !TRIAL::IsKept(kept, TRIAL::Way::RASTER_1080, ""),
+        "a Yes is of its way and its display");
+  kept = TRIAL::Answer(kept, TRIAL::Way::RASTER_1080, B, true);
+  Check(TRIAL::WriteKept(TRIAL::Answer(kept, TRIAL::Way::RASTER_1080, A, false)) == "1080p " + B + "\n",
+        "a No takes the Yes of its display out, and no other");
+  Check(TRIAL::Answer(kept, TRIAL::Way::RASTER_1080, "", true) == kept &&
+            TRIAL::Answer(kept, TRIAL::Way::CONVERTER, A, true) == kept,
+        "nothing is kept without a display, or for a way that keeps none here");
+  for (const std::string& bad : std::vector<std::string>
+       {"1080p " + A, std::string("1080p 0123\n"), "4320p " + A + "\n", "1080p  " + A + "\n", "1080p " + A + " \n",
+        "1080p 0123456789ABCDEF\n", " \n", std::string("\0\0\n", 3), "1080p " + A + "\r\n"})
+    Check(TRIAL::ReadKept(bad).empty(), "a line that this did not write, or cut short, is left out");
+  Check(TRIAL::ReadKept("rubbish\n1080p " + A + "\n1080p " + A + "\n").size() == 1, "one line for a display");
+  kept = {};
+  for (int i = 0; i < 100; ++i)
+  {
+    char id[17];
+    std::snprintf(id, sizeof id, "%016x", i);
+    kept = TRIAL::Answer(kept, TRIAL::Way::RASTER_1080, id, true);
+  }
+  Check(kept.size() == TRIAL::KEPT_LIMIT && kept.back() == "1080p 0000000000000063", "the latest 64 are kept");
+  std::printf("DVRASTER-TEST %s (%d checks, %d failed)\n", g_failed ? "FAILED" : "PASSED", g_checks, g_failed);
+  return g_failed != 0;
+}
