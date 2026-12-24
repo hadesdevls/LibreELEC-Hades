@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:41 +0000
+Subject: [PATCH] [Hades][Web] Count the handshakes of each phone on their own
+
+Those that are worked on were counted together, 20 at once and 5 a
+second, so whoever sent them without end, which needs no key, kept every
+phone of the house from connecting.
+
+Each phone that is known has its own count now, and those that write the
+address another one. Of those with the code of the TV, only the ones
+whose first message opens with it are counted: nobody without the code
+takes their place.
+
+Fixes: 5d2ae05c30f8 ("[Hades][Web] Add the channel for a page in a phone's browser")
+---
+ xbmc/network/hadesweb/Channel.cpp | 27 ++++++++++++++-------------
+ xbmc/network/hadesweb/Channel.h   | 16 ++++++++++++----
+ 2 files changed, 26 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+index 4cd5c8f5b87cd1d808d669cc099a903ce774666d..9bfd2956502f3ec57a3a261d5fb53050aa72d4a0 100644
+--- a/xbmc/network/hadesweb/Channel.cpp
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -198,19 +198,16 @@ void CChannel::Call(uint32_t exchange, View box, int64_t now)
+   }
+ }
+ 
+-bool CChannel::HandshakeAllowed(int64_t now)
++bool CChannel::HandshakeAllowed(Budget& budget, int64_t now)
+ {
+-  if (!m_started)
+-  {
+-    m_started = true;
+-    m_handshakes = HANDSHAKES_AT_ONCE;
+-    m_handshakesAt = now;
+-  }
+-  m_handshakes = std::min(HANDSHAKES_AT_ONCE, m_handshakes + HANDSHAKES_A_SECOND * static_cast<double>(now - m_handshakesAt) / 1000.0);
+-  m_handshakesAt = now;
+-  if (m_handshakes < 1.0)
++  if (!std::exchange(budget.started, true))
++    budget.left = HANDSHAKES_AT_ONCE;
++  else
++    budget.left = std::min(HANDSHAKES_AT_ONCE, budget.left + HANDSHAKES_A_SECOND * static_cast<double>(now - budget.at) / 1000.0);
++  budget.at = now;
++  if (budget.left < 1.0)
+     return false;
+-  m_handshakes -= 1.0;
++  budget.left -= 1.0;
+   return true;
+ }
+ 
+@@ -230,7 +227,7 @@ void CChannel::Hello(uint32_t exchange, View box, int64_t now)
+   }
+   if (!phone || !m_phones.HasKey())
+     return Refuse(exchange, Refusal::UNKNOWN);
+-  if (!HandshakeAllowed(now))
++  if (!HandshakeAllowed(m_hellos[id], now))
+     return Refuse(exchange, Refusal::BUSY);
+ 
+   Bytes prologue(PROLOGUE.begin(), PROLOGUE.end());
+@@ -705,7 +702,7 @@ void CChannel::Meet(uint32_t exchange, View box, bool scanned, int64_t now)
+   // address, which anybody in the network could.
+   if (!m_window || (m_window->candidate && (m_window->candidate->scanned || !scanned)))
+     return Refuse(exchange, Refusal::CLOSED);
+-  if (!HandshakeAllowed(now))
++  if (!scanned && !HandshakeAllowed(m_numbers, now))
+     return Refuse(exchange, Refusal::BUSY);
+   Key psk{};
+   if (scanned && !SecretKey(m_window->secret, psk))
+@@ -720,6 +717,9 @@ void CChannel::Meet(uint32_t exchange, View box, bool scanned, int64_t now)
+   Bytes payload, message;
+   if (!meeting.handshake->Read(box, payload) || !payload.empty())
+     return Refuse(exchange, scanned ? Refusal::CLOSED : Refusal::FORM);
++  // (of those with the code only what comes next is work, and what did not open is of somebody who does not have it)
++  if (scanned && !HandshakeAllowed(m_codes, now))
++    return Refuse(exchange, Refusal::BUSY);
+   if (!CRYPTO::Random(meeting.sid) || !meeting.handshake->Write({}, message))
+     return Refuse(exchange, Refusal::BUSY);
+   Bytes reply{MEET_BACK};
+@@ -854,6 +854,7 @@ void CChannel::DropPhone(const PhoneId& id, const char* why)
+       sessions.push_back(s->sid);
+   for (const SessionId& sid : sessions)
+     Drop(sid, why);
++  m_hellos.erase(id);
+   if (m_phones.Remove(id))
+     m_host.PhonesChanged();
+ }
+diff --git a/xbmc/network/hadesweb/Channel.h b/xbmc/network/hadesweb/Channel.h
+index cf3afbd8a73a12a91e15bcca69b3703d8d35822e..4a3a52626dc15c04e1f7d6296933c9a96728c800 100644
+--- a/xbmc/network/hadesweb/Channel.h
++++ b/xbmc/network/hadesweb/Channel.h
+@@ -236,7 +236,14 @@ private:
+   void Drop(const SessionId& sid, const char* why);
+   void DropPhone(const PhoneId& id, const char* why);
+   void DropCandidate();
+-  bool HandshakeAllowed(int64_t now);
++  //! How many handshakes are worked on, of those who ask alike: so many at once, and so many a second
++  struct Budget
++  {
++    double left{0};
++    int64_t at{0};
++    bool started{false};
++  };
++  static bool HandshakeAllowed(Budget& budget, int64_t now);
+ 
+   IHost& m_host;
+   CPhones& m_phones;
+@@ -249,9 +256,10 @@ private:
+   uint64_t m_revision{0};
+   uint64_t m_ticket{0};
+   uint64_t m_serial{0};
+-  double m_handshakes{0};
+-  int64_t m_handshakesAt{0};
+-  bool m_started{false};
++  // (what somebody in the network asks for without end takes nothing from the others: each phone that is known has its own,
++  // and who has the code on the TV is not kept waiting by those who write the address)
++  std::map<PhoneId, Budget> m_hellos;
++  Budget m_codes, m_numbers;
+   int64_t m_now{0};
+ };
+ 
