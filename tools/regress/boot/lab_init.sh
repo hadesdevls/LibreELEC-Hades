@@ -7,6 +7,9 @@
 #   LAB_THEN_TYPES=yes the one who answers presses nothing more once the answer is taken (crypt_start_test.py)
 #   LAB_CUT=<n>        the power goes at the command n; LAB_CUT_HOW: before (nothing of it is done), half (a file half
 #                      written), and with "sync" also all that was written before is on the disk
+#   LAB_HOLD=yes       every command that changes the disk is said, and waits until whoever runs this has copied the disks
+#                      (Pc.start, hold); synced: with all that was written before on the disk, and, where the command writes a
+#                      file, it waits once more with half of it
 #   LAB_UPDATE=yes     the update in the folder was already proven one of the update channel, and the settings copied; placed:
 #                      it was placed there by hand, and the settings copied; other: it is another build chosen in the settings
 #                      (Pc.another), the client of the update channel has nothing against it, and the settings copied
@@ -51,6 +54,32 @@ lab_gone() {
   echo "LAB CUT $LAB_CUT: $*" >/dev/console
   while :; do /usr/bin/busybox sleep 60; done
 }
+# half of the file that a command writes, or copies (1: this one writes none)
+lab_half() {
+  local a b
+  case "$1" in
+    dd) a=$(echo "$*" | sed -n 's/.* if=\([^ ]*\).*/\1/p'); b=$(echo "$*" | sed -n 's/.* of=\([^ ]*\).*/\1/p') ;;
+    cp) for b; do :; done; a=$2; [ $# = 3 ] && [ -f "$2" ] || a="" ;;
+  esac
+  [ -n "$a" ] && [ -f "$a" ] && [ ! -d "$b" ] || return 1
+  /usr/bin/busybox dd if="$a" of="$b" bs=4096 count=$(( $(stat -t "$a" | awk '{print $2}') / 8192 + 1 )) 2>/dev/null
+  /usr/bin/busybox sync
+}
+# said, and nothing more is done until its number comes from the one who runs this
+lab_hold() {
+  local go n=$(cat /dev/.lab-hold)
+  n=$((n + 1))
+  echo $n >/dev/.lab-hold
+  echo "LAB HOLD $*" >/dev/console
+  while [ "$go" != "$n" ]; do
+    read -r go </dev/tty2 || { echo "LAB HOLD WITHOUT ANSWER $n" >/dev/console; sleep 1; }
+  done
+}
+if [ -n "$LAB_HOLD" ]; then
+  echo 0 >/dev/.lab-hold
+  # (kept open: a console that nobody has open forgets what was typed)
+  exec 9</dev/tty2
+fi
 # (counted in a file: many of them run in a subshell)
 echo 0 >/dev/.lab-step
 lab_step() {
@@ -63,21 +92,16 @@ lab_step() {
   n=$((n + 1))
   echo $n >/dev/.lab-step
   [ -z "$LAB_STEPS" ] || echo "LAB STEP $n: $*" >/dev/console
-  [ "$n" = "$LAB_CUT" ] || return 0
-  case "$LAB_CUT_HOW" in
-    half*)
-      # a file that is written, or copied: half of it
-      local a b
-      case "$1" in
-        dd) a=$(echo "$*" | sed -n 's/.* if=\([^ ]*\).*/\1/p'); b=$(echo "$*" | sed -n 's/.* of=\([^ ]*\).*/\1/p') ;;
-        cp) for b; do :; done; a=$2; [ $# = 3 ] && [ -f "$2" ] || a="" ;;
-      esac
-      if [ -n "$a" ] && [ -f "$a" ] && [ ! -d "$b" ]; then
-        /usr/bin/busybox dd if="$a" of="$b" bs=4096 count=$(( $(stat -t "$a" | awk '{print $2}') / 8192 + 1 )) 2>/dev/null
-        /usr/bin/busybox sync
-      fi
+  case "$LAB_HOLD" in
+    yes) lab_hold "$n before: $*" ;;
+    synced)
+      /usr/bin/busybox sync
+      lab_hold "$n sync: $*"
+      ! lab_half "$@" || lab_hold "$n half-sync: $*"
       ;;
   esac
+  [ "$n" = "$LAB_CUT" ] || return 0
+  case "$LAB_CUT_HOW" in half*) lab_half "$@" ;; esac
   lab_gone "$*"
 }
 cp() { lab_step cp "$@"; /usr/bin/busybox cp "$@"; }

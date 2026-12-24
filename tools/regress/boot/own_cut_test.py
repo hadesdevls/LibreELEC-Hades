@@ -5,7 +5,7 @@
                 [<case or mutation>...]
 
 (3.0) The power cut at every step of what a start writes for what a person chose, or for what is new in the storage: the
-init of the tree, whole, in User-Mode Linux, cut as system_cut_test.py does: just before each command that writes to a
+init of the tree, whole, in User-Mode Linux, cut as system_cut_test.py does (cuts_of): just before each command that writes to a
 disk and that an ordinary start does not have, and before the one after it, with the disks as they are then, with all
 that was written until then on them, and with half of what the command writes. Then the computer starts again, with
 nobody there. A step that only reads is not cut, nor the remount after a sync, which would find what the sync left. The
@@ -56,7 +56,7 @@ def protect(before, asked_for, *after):
         request(pc, 'protect', asked_for)
         return pc
 
-    def then(pc, cut):
+    def then(pc):
         got = pc.start(), protection(pc), sealed(pc), questions(pc) < 2, runs(pc)
         want = [('started A', p, 'not sealed' if p == NONE else 'sealed', True, ['autostart']) for p in after]
         bad = wrong(want, got)
@@ -83,7 +83,7 @@ def there(pc):
     return [f.split('  ./')[1].replace(NEW, 'NEW') for f in files(pc) if NEW in f and f.startswith(md5(LIGHT))]
 
 
-def then_told(pc, cut):
+def then_told(pc):
     got = pc.start(), told(pc), there(pc)
     pc.store('.hades-starts', b'0\n')
     return wrong([('started A', 'told: ' + NEW, ['NEW'])], got) or wrong([('started A', 'nothing')], (pc.start(), told(pc)))
@@ -99,7 +99,7 @@ def make_unseen(g, sb):
     return pc
 
 
-def then_unseen(pc, cut):
+def then_unseen(pc):
     got = pc.start(), told(pc), there(pc)
     pc.update(next(r for r in pc.releases.values() if r.name == 'A'))
     pc.store('.hades-starts', b'0\n')
@@ -107,13 +107,13 @@ def then_unseen(pc, cut):
         wrong([('restarts', 'started A', 'told: ' + NEW)], (pc.start(), pc.start(), told(pc)))
 
 
-def then_no(pc, cut):
+def then_no(pc):
     got = pc.start(), questions(pc), told(pc), there(pc)
     return wrong([('started A', 1, 'refused: ' + NEW, ['NEW.off']), ('started A', 0, 'nothing', ['NEW.off'])], got) or \
         wrong([('started A', 0, ['NEW.off'])], (pc.start(), questions(pc), there(pc)))
 
 
-def then_yes(pc, cut):
+def then_yes(pc):
     got = pc.start(), questions(pc), told(pc), there(pc)
     return wrong([('started A', 1, 'refused: ' + NEW, ['NEW.off']), ('started A', 0, 'nothing', ['NEW'])], got) or \
         wrong([('started A', 0, got[3])], (pc.start(), questions(pc), there(pc)))
@@ -130,7 +130,7 @@ def clean(how):
             pc.store('.hades-starts', b'3\n')
         return pc
 
-    def then(pc, cut):
+    def then(pc):
         have = sorted(f'{md5(d)}  ./{n}' for n, d in HAS.items())
         first = pc.start(), said(pc, 'CLEAN'), runs(pc), files(pc) == have, questions(pc) < 2
         usual = 'started A', [''], ['autostart'], True, True
@@ -149,7 +149,7 @@ def make_build(g, sb):
     return pc
 
 
-def then_build(pc, cut):
+def then_build(pc):
     again = pc.copy(os.path.basename(pc.dir) + '-yes')
     try:
         for c, person in (pc, ''), (again, 'power'):
@@ -207,18 +207,9 @@ def one_case(w, name, pool, usual, init=None):
     at = [(n, text) for n, text in steps if (int(n) in mine or int(n) - 1 in mine) and int(n) not in same]
     yield 'it writes something of its own', None if mine else 'nothing'
     if not init:
-        print(f'     {name}: {len(steps)} steps, {len(mine)} of its own, {len(list(cuts_of(at)))} cuts', flush=True)
-
-    def cut(job):
-        n, how, text = job
-        pc = first.copy(f'{os.path.basename(first.dir)}-{n}-{how}')
-        try:
-            got = pc.start(person, cut=n, how=how)
-            return f'{n} ({how}): {text[:90]}', then(pc, pc.log) if got == f'cut {n}' else f'it was not cut there: {got}'
-        finally:
-            pc.gone()
-
-    yield from pool.map(cut, cuts_of(at))
+        print(f'     {name}: {len(steps)} steps, {len(mine)} of its own, {len(at)} where it is cut', flush=True)
+    for n, how, text, bad in cuts_of(first, at, os.path.basename(first.dir)[3:], then, pool, person):
+        yield f'{n} ({how}): {text[:90]}', bad
     first.gone()
 
 

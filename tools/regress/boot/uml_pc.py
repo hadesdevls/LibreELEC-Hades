@@ -376,14 +376,15 @@ class Pc:
         shutil.rmtree(top)
         self.asked, self.log, self.state, self.conf = [], '', '', ''   # (conf: more of /lab.conf, at every start)
 
-    def copy(self, name):
-        """The same computer, with a copy of its disks as they are now."""
+    def copy(self, name, of=None):
+        """The same computer, with a copy of its disks as they are now (or of those of another one)."""
         c = object.__new__(Pc)
         c.__dict__ = dict(self.__dict__, dir=self.lab.path('pc-' + name), releases=dict(self.releases))
         shutil.rmtree(c.dir, ignore_errors=True)
         os.makedirs(c.dir)
         c.flash, c.disk = os.path.join(c.dir, 'flash.img'), os.path.join(c.dir, 'storage.img')
-        for a, b in ((self.flash, c.flash), (self.disk, c.disk)):
+        of = of or self
+        for a, b in ((of.flash, c.flash), (of.disk, c.disk)):
             run('cp', '--sparse=always', a, b)
         return c
 
@@ -463,9 +464,10 @@ class Pc:
         return (r.name if r else None), by_system.get(sha(s or b''))
 
     def start(self, press='', cut=0, how='before', words='', timeout=180, steps=False, secureboot=None, efi='good', ask=3, extra=(), who='pc',
-              types=(), record=None):
+              types=(), record=None, hold=None):
         """types: what a person types, [(an expression of what the console shows, the keys of lab_press.c)], each time that it
-        is shown (or a list of them, one for each time, and the last one from then on), with press='typist'. record: a file for all that is written to the two disks, in order (lab_record.c)"""
+        is shown (or a list of them, one for each time, and the last one from then on), with press='typist'. hold: what is called with
+        the words of each command that changes the disks (LAB_HOLD in self.conf) while the computer waits before it. record: a file for all that is written to the two disks, in order (lab_record.c)"""
         self.asked, self.state, self.log = [], '', ''
         sb = self.sb if secureboot is None else secureboot
         kernel = self.read('KERNEL')
@@ -491,17 +493,24 @@ class Pc:
         with open(out, 'wb') as f:
             p = subprocess.Popen(
                 [os.path.join(self.lab.uml, 'linux-' + release.uml), 'mem=%dM' % self.mem, f'initrd={initrd}', f'ubda={self.flash}', f'ubdb={self.disk}',
-                 'con=null', 'con0=null,fd:1', *(['con1=fd:0,null'] if types else []), 'quiet'],
+                 'con=null', 'con0=null,fd:1', *(['con1=fd:0,null'] if types else ['con2=fd:0,null'] if hold else []), 'quiet'],
                 env=dict(ENV, HOME=self.dir, TMPDIR='/dev/shm' if os.path.isdir('/dev/shm') else self.dir, **(
                     {'LD_PRELOAD': self.lab.recorder(), 'LAB_TARGETS': f'{self.flash}:{self.disk}', 'LAB_LOG': record} if record else {})),
-                stdin=subprocess.PIPE if types else subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, cwd=self.dir)
-        seen, self.typed = 0, []
+                stdin=subprocess.PIPE if types or hold else subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, cwd=self.dir)
+        seen, held, self.typed = 0, 0, []
         try:
             for _ in range(timeout * 20):
                 try:
                     p.wait(0.05)
                     break
                 except subprocess.TimeoutExpired:
+                    if hold:
+                        said = re.findall(rb'LAB HOLD (\d+ [^\r\n]*)[\r\n]', get(out))
+                        if len(said) > held:
+                            held += 1
+                            hold(said[held - 1].decode())
+                            p.stdin.write(b'%d\n' % held)
+                            p.stdin.flush()
                     if types:
                         text = re.sub(rb'\x1b\[[0-9;?]*[A-Za-z]', lambda m: b' ' * len(m[0]), get(out))
                         found = [(m.start(), m.end(), i) for i, (w, _) in enumerate(types) for m in [re.compile(w.encode()).search(text, seen)] if m]
