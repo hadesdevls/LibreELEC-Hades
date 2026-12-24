@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ksooo <kai.sommerfeld@gmx.com>
+Date: Wed, 21 Oct 2026 11:57:49 +0200
+Subject: [PATCH] [utils] CharsetConverter: Keep emoji sequences intact in BiDi
+ conversion
+
+fribidi_remove_bidi_marks() removes all boundary neutral characters,
+among them the zero width joiner and the tag characters that emoji
+sequences like family or subdivision flag emoji consist of. Remove the
+bidi marks without them.
+
+Emoji are neutral, so reordering for right-to-left text also reverses
+the code points of a sequence. Put such sequences back into logical
+order.
+
+(cherry picked from commit 76b2fc72099bf092b8b9eec0466dba2960fb9f87)
+---
+ xbmc/utils/CMakeLists.txt                |  1 +
+ xbmc/utils/CharsetConverter.cpp          | 80 +++++++++++++++++++++---
+ xbmc/utils/EmojiUtils.h                  | 28 +++++++++
+ xbmc/utils/test/TestCharsetConverter.cpp | 36 +++++++++++
+ 4 files changed, 135 insertions(+), 10 deletions(-)
+ create mode 100644 xbmc/utils/EmojiUtils.h
+
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index 6d742b8f1acd0a6771be2fd488d5d5b1d931252e..e72c69cb2513d7f45938e93c0e4baf5a5bd764ce 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -117,6 +117,7 @@ set(HEADERS ActorProtocol.h
+             DolbyVisionLibrary.h
+             Av1Obu.h
+             DolbyVisionRpu.h
++            EmojiUtils.h
+             EndianSwap.h
+             EpisodeUtils.h
+             EventStream.h
+diff --git a/xbmc/utils/CharsetConverter.cpp b/xbmc/utils/CharsetConverter.cpp
+index c56abce15134f2ffdc8476a39a7240914fc46b14..290d07ebc12713b2d468329e565f720719806430 100644
+--- a/xbmc/utils/CharsetConverter.cpp
++++ b/xbmc/utils/CharsetConverter.cpp
+@@ -16,11 +16,13 @@
+ #include "settings/Settings.h"
+ #include "settings/lib/Setting.h"
+ #include "settings/lib/SettingDefinitions.h"
++#include "utils/EmojiUtils.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Utf8Utils.h"
+ 
+ #include <algorithm>
+ #include <mutex>
++#include <vector>
+ 
+ #include <fribidi.h>
+ #include <iconv.h>
+@@ -474,6 +476,49 @@ bool CCharsetConverter::CInnerConverter::convert(iconv_t type, int multiplier, c
+   return true;
+ }
+ 
++namespace
++{
++// Puts emoji sequences that reordering for right-to-left text reversed back into logical order, so
++// that they can still be shaped. Sequences with strong right-to-left characters stay reordered.
++void RestoreEmojiSequences(const char32_t* logical,
++                           FriBidiChar* visual,
++                           int* visualToLogicalMap,
++                           size_t length)
++{
++  std::vector<size_t> logicalToVisual(length);
++  for (size_t i = 0; i < length; ++i)
++    logicalToVisual[visualToLogicalMap[i]] = i;
++
++  const auto isStrongRtl = [](char32_t c)
++  {
++    const FriBidiCharType type = fribidi_get_bidi_type(c);
++    return FRIBIDI_IS_STRONG(type) && FRIBIDI_IS_RTL(type);
++  };
++
++  for (size_t start = 0; start < length;)
++  {
++    size_t end = start + 1;
++    bool rtl = isStrongRtl(logical[start]);
++    while (end < length &&
++           (KODI::UTILS::ContinuesEmoji(logical[end]) || logical[end - 1] == 0x200D))
++      rtl |= isStrongRtl(logical[end++]);
++
++    const auto [first, last] =
++        std::minmax_element(logicalToVisual.begin() + start, logicalToVisual.begin() + end);
++    if (end - start > 1 && !rtl && *last - *first + 1 == end - start)
++    {
++      const size_t visualStart = *first;
++      for (size_t i = start; i < end; ++i)
++      {
++        visual[visualStart + i - start] = logical[i];
++        visualToLogicalMap[visualStart + i - start] = static_cast<int>(i);
++      }
++    }
++    start = end;
++  }
++}
++} // namespace
++
+ bool CCharsetConverter::CInnerConverter::logicalToVisualBiDi(
+     const std::u32string& stringSrc,
+     std::u32string& stringDst,
+@@ -512,18 +557,33 @@ bool CCharsetConverter::CInnerConverter::logicalToVisualBiDi(
+ 
+     bool bidiFailed = false;
+     FriBidiCharType baseCopy = base; // preserve same value for all lines, required because fribidi_log2vis will modify parameter value
++    std::vector<int> ownVisualToLogicalMap;
++    if (!visualToLogicalMap)
++      ownVisualToLogicalMap.resize(lineLen);
++    int* lineVisualToLogicalMap =
++        visualToLogicalMap ? visualToLogicalMap + lineStart : ownVisualToLogicalMap.data();
+     if (fribidi_log2vis(reinterpret_cast<const FriBidiChar*>(stringSrc.c_str() + lineStart),
+-                        lineLen, &baseCopy, visual, nullptr,
+-                        !visualToLogicalMap ? nullptr : visualToLogicalMap + lineStart, nullptr))
++                        lineLen, &baseCopy, visual, nullptr, lineVisualToLogicalMap, nullptr))
+     {
+-      // Removes bidirectional marks
+-      const int newLen = fribidi_remove_bidi_marks(
+-          visual, lineLen, nullptr, !visualToLogicalMap ? nullptr : visualToLogicalMap + lineStart,
+-          nullptr);
+-      if (newLen > 0)
+-        stringDst.append((const char32_t*)visual, (size_t)newLen);
+-      else if (newLen < 0)
+-        bidiFailed = failOnBadString;
++      RestoreEmojiSequences(stringSrc.c_str() + lineStart, visual, lineVisualToLogicalMap, lineLen);
++
++      // Removes bidirectional marks like fribidi_remove_bidi_marks(), but keeps the zero width
++      // joiner and tag characters that emoji sequences consist of
++      size_t newLen = 0;
++      for (size_t i = 0; i < lineLen; ++i)
++      {
++        const FriBidiChar c = visual[i];
++        const FriBidiCharType type = fribidi_get_bidi_type(c);
++        if (c != 0x200D && (c < 0xE0020 || c > 0xE007F) &&
++            (FRIBIDI_IS_EXPLICIT_OR_BN(type) || FRIBIDI_IS_ISOLATE(type) || c == FRIBIDI_CHAR_LRM ||
++             c == FRIBIDI_CHAR_RLM))
++          continue;
++
++        visual[newLen] = c;
++        lineVisualToLogicalMap[newLen] = lineVisualToLogicalMap[i];
++        ++newLen;
++      }
++      stringDst.append(reinterpret_cast<const char32_t*>(visual), newLen);
+     }
+     else
+       bidiFailed = failOnBadString;
+diff --git a/xbmc/utils/EmojiUtils.h b/xbmc/utils/EmojiUtils.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d396446de969b91c19af2a5f0b224adf3f758d5f
+--- /dev/null
++++ b/xbmc/utils/EmojiUtils.h
+@@ -0,0 +1,28 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI::UTILS
++{
++
++// Skin tone modifiers
++constexpr bool IsEmojiModifier(char32_t codepoint)
++{
++  return codepoint >= 0x1F3FB && codepoint <= 0x1F3FF;
++}
++
++// Code points that continue the emoji before them: zero width joiner, variation selectors,
++// combining enclosing keycap, skin tone modifiers and tags
++constexpr bool ContinuesEmoji(char32_t codepoint)
++{
++  return codepoint == 0x200D || codepoint == 0xFE0E || codepoint == 0xFE0F || codepoint == 0x20E3 ||
++         IsEmojiModifier(codepoint) || (codepoint >= 0xE0020 && codepoint <= 0xE007F);
++}
++
++} // namespace KODI::UTILS
+diff --git a/xbmc/utils/test/TestCharsetConverter.cpp b/xbmc/utils/test/TestCharsetConverter.cpp
+index 571ce7886ca4aa8ddd0447085cfa8ec450eabd0b..d969108c5d5d9a50914f94d11d7293af8a574925 100644
+--- a/xbmc/utils/test/TestCharsetConverter.cpp
++++ b/xbmc/utils/test/TestCharsetConverter.cpp
+@@ -300,6 +300,42 @@ TEST_F(TestCharsetConverter, utf8logicalToVisualBiDi)
+   EXPECT_STREQ(refstra2.c_str(), varstra1.c_str());
+ }
+ 
++TEST_F(TestCharsetConverter, utf32logicalToVisualBiDi_KeepsEmojiSequences)
++{
++  // man ZWJ woman, black flag with tags for England
++  const std::u32string text =
++      U"\x1F468\x200D\x1F469 \x1F3F4\xE0067\xE0062\xE0065\xE006E\xE0067\xE007F";
++  std::u32string visual;
++  g_charsetConverter.utf32logicalToVisualBiDi(text, visual);
++  EXPECT_EQ(text, visual);
++}
++
++TEST_F(TestCharsetConverter, utf32logicalToVisualBiDi_RemovesBidiMarks)
++{
++  std::u32string visual;
++  g_charsetConverter.utf32logicalToVisualBiDi(U"a\x200E"
++                                              U"b",
++                                              visual);
++  EXPECT_EQ(U"ab", visual);
++}
++
++TEST_F(TestCharsetConverter, utf32logicalToVisualBiDi_KeepsEmojiSequencesInRtlText)
++{
++  // woman, skin tone, ZWJ, laptop after Hebrew text
++  const std::u32string emoji = U"\x1F469\x1F3FD\x200D\x1F4BB";
++  std::u32string visual;
++  g_charsetConverter.utf32logicalToVisualBiDi(U"\x5E9\x5DC\x5D5\x5DD " + emoji, visual);
++  EXPECT_NE(std::u32string::npos, visual.find(emoji));
++}
++
++TEST_F(TestCharsetConverter, utf32logicalToVisualBiDi_ReordersJoinedRtlLetters)
++{
++  // alef, ZWJ, bet
++  std::u32string visual;
++  g_charsetConverter.utf32logicalToVisualBiDi(U"\x5D0\x200D\x5D1", visual);
++  EXPECT_EQ(U"\x5D1\x200D\x5D0", visual);
++}
++
+ //! @todo Resolve correct input/output for this function
+ // TEST_F(TestCharsetConverter, utf32ToStringCharset)
+ // {
