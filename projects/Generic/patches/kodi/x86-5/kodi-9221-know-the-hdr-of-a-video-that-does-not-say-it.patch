@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:05:35 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Know the HDR of a video that does not
+ say it
+
+A stream has its HDR type from its container or its manifest. When an
+add-on gave none for a PQ or HLG video, the display got HDR all the same,
+from the transfer of the pictures, but every picture kept the type "none":
+the dynamic metadata of HDR10+ were never read, and the video played as
+plain HDR10.
+
+A picture now has the type of its own transfer where the stream says
+nothing. A type that is said, an SDR transfer that is said and a Dolby
+Vision configuration stay as they are.
+
+For HEVC from an add-on the type is taken before the video opens, from the
+colour of its parameter sets, as the demuxer of files does already. The
+mode then went out for an SDR video, and the HDR of the first picture
+changed the display a second time; both now go out together.
+---
+ .../DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp |  5 ++-
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  5 ++-
+ .../DVDDemuxers/DVDDemuxClient.cpp            | 36 +++++++++++++++++++
+ xbmc/utils/HdrColour.h                        | 30 ++++++++++++++++
+ 4 files changed, 74 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+index 197ea90d33bb4418106a71ac7231b573ebbc9363..b9c644cc12c1ed170d3a5a29fc8f4c7a67b482f0 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -666,7 +666,10 @@ void CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
+             m_pCodecContext->profile == AV_PROFILE_H264_HIGH_10_INTRA))
+     pVideoPicture->colorBits = 10;
+ 
+-  pVideoPicture->hdrType = m_hints.hdrType;
++  // (Hades: or the type of its transfer, where the stream says nothing of HDR: HdrTypeOfPicture())
++  pVideoPicture->hdrType = KODI::UTILS::HdrTypeOfPicture(
++      m_hints.hdrType, m_hints.colorTransferCharacteristic, m_hints.dovi.dv_profile,
++      pVideoPicture->color_transfer);
+   pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
+ 
+   pVideoPicture->hdr10PlusVsif.reset();
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 3a830944d7b2f0898eeb326907825e9e233d11a3..7bdb229da87470f3a17bc4ae7318dd88c82d14cb 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -3082,7 +3082,10 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   pVideoPicture->qstride = 0;
+   pVideoPicture->qscale_type = 0;
+ 
+-  pVideoPicture->hdrType = m_hints.hdrType;
++  // (Hades: or the type of its transfer, where the stream says nothing of HDR: HdrTypeOfPicture())
++  pVideoPicture->hdrType = KODI::UTILS::HdrTypeOfPicture(
++      m_hints.hdrType, m_hints.colorTransferCharacteristic, m_hints.dovi.dv_profile,
++      pVideoPicture->color_transfer);
+   // Hades: what this picture is, not what one before it was: the other HDR type (HDR10+ of a
+   // Dolby Vision picture, below) and the layer of its Dolby Vision are set only where the picture
+   // has them, and the player gives the same VideoPicture for every picture it decodes
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp
+index 7c2ce0a30abfc3571311e5bf5fe1b9983452a2b8..f692a4010694ed1c15b42e51048af6e4c886935f 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp
+@@ -13,6 +13,8 @@
+ #include "DVDStreamInfo.h"
+ #include "cores/FFmpeg.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
++#include "utils/HdrColour.h"
++#include "utils/ProgressiveVideo.h"
+ #include "utils/StreamUtils.h"
+ #include "utils/log.h"
+ 
+@@ -35,6 +37,36 @@ namespace
+ constexpr int EMPTY_PACKET_RETRIES = 32;
+ // from entry, half the player's EMPTY_PACKET_GRACE, so a read that only retried never looks blocked
+ constexpr auto EMPTY_PACKET_RETRY_CAP = 500us;
++
++// Hades: an add-on may say nothing of the HDR of a stream (a manifest without it) whose HEVC
++// parameter sets do: its decoder gives every picture the colour of their VUI
++// (PROGRESSIVE_VIDEO::HevcVuiColour()). Taken before the stream opens, the display changes once for
++// it, to the mode of the video with its HDR; otherwise the mode went out for an SDR video, and the
++// HDR of its first picture was another change.
++void TakeHdrOfParameterSets(CDemuxStreamVideo& stream)
++{
++  if (stream.codec != AV_CODEC_ID_HEVC || !stream.extraData)
++    return;
++  const auto vui =
++      PROGRESSIVE_VIDEO::HevcVuiColour(stream.extraData.GetData(), stream.extraData.GetSize());
++  if (!vui)
++    return;
++  const auto transfer = static_cast<AVColorTransferCharacteristic>(vui->transfer);
++  const StreamHdrType type = KODI::UTILS::HdrTypeOfPicture(
++      stream.hdr_type, stream.colorTransferCharacteristic, stream.dovi.dv_profile, transfer);
++  if (type == stream.hdr_type)
++    return;
++  stream.hdr_type = type;
++  stream.colorTransferCharacteristic = transfer;
++  if (stream.colorPrimaries == AVCOL_PRI_UNSPECIFIED)
++    stream.colorPrimaries = static_cast<AVColorPrimaries>(vui->primaries);
++  if (stream.colorSpace == AVCOL_SPC_UNSPECIFIED)
++    stream.colorSpace = static_cast<AVColorSpace>(vui->matrix);
++  CLog::Log(LOGINFO,
++            "CDVDDemuxClient: stream {}: the add-on says nothing of its HDR, and its HEVC sequence "
++            "parameter set says {}: taken as that",
++            stream.uniqueId, type == StreamHdrType::HDR_TYPE_HLG ? "HLG" : "PQ (HDR10)");
++}
+ } // namespace
+ 
+ class CDemuxStreamClientInternal
+@@ -200,6 +232,8 @@ bool CDVDDemuxClient::ParsePacket(DemuxPacket* pkt)
+       st->changes++;
+       st->disabled = false;
+       st->extraData = std::move(retExtraData);
++      if (auto* video = dynamic_cast<CDemuxStreamVideo*>(st))
++        TakeHdrOfParameterSets(*video);
+       stream->m_parser_split = false;
+       change = true;
+       CLog::LogF(LOGDEBUG, "split extradata");
+@@ -665,6 +699,8 @@ void CDVDDemuxClient::SetStreamProps(CDemuxStream *stream, std::map<int, std::sh
+   toStream->externalInterfaces = stream->externalInterfaces;
+   toStream->language = stream->language;
+   toStream->name = stream->name;
++  if (auto* video = dynamic_cast<CDemuxStreamVideo*>(toStream.get()))
++    TakeHdrOfParameterSets(*video);
+ 
+   CLog::Log(LOGDEBUG, "CDVDDemuxClient::RequestStream(): added/updated stream {} with codec_id {}",
+             toStream->uniqueId, toStream->codec);
+diff --git a/xbmc/utils/HdrColour.h b/xbmc/utils/HdrColour.h
+index bc38450fd2367dea73b3b3d60c1d5c47a5f5acb4..0e00c2f40efc401a8c06ffd3f833b4b67f62f150 100644
+--- a/xbmc/utils/HdrColour.h
++++ b/xbmc/utils/HdrColour.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "cores/VideoPlayer/Interface/StreamInfo.h"
++
+ extern "C"
+ {
+ #include <libavutil/pixfmt.h>
+@@ -50,5 +52,33 @@ inline bool InferHdrColour(AVColorTransferCharacteristic transfer,
+   return taken;
+ }
+ 
++/*!
++ * \brief Hades: the HDR type of a picture, or of the pictures that the parameter sets of a stream announce
++ *
++ * The type of a stream comes from its container or its manifest. A manifest may say nothing of HDR while the pictures
++ * are PQ or HLG: the display was sent HDR, by the transfer of the pictures, but the type stayed "none", and what asks
++ * for it was left out (the dynamic metadata of HDR10+ above all). Such a stream takes the type of the transfer of its
++ * pictures. One that has a type keeps it, as does one that says another transfer (SDR) or that is Dolby Vision by its
++ * configuration.
++ * \param type the type that the stream says
++ * \param said the transfer that the stream says
++ * \param dvProfile its Dolby Vision profile, 0 for none
++ * \param transfer the transfer of the pictures
++ */
++inline StreamHdrType HdrTypeOfPicture(StreamHdrType type,
++                                      AVColorTransferCharacteristic said,
++                                      unsigned int dvProfile,
++                                      AVColorTransferCharacteristic transfer)
++{
++  if (type != StreamHdrType::HDR_TYPE_NONE || dvProfile != 0 ||
++      (said != AVCOL_TRC_UNSPECIFIED && said != AVCOL_TRC_RESERVED0))
++    return type;
++  if (transfer == AVCOL_TRC_SMPTE2084)
++    return StreamHdrType::HDR_TYPE_HDR10;
++  if (transfer == AVCOL_TRC_ARIB_STD_B67)
++    return StreamHdrType::HDR_TYPE_HLG;
++  return type;
++}
++
+ } // namespace UTILS
+ } // namespace KODI
