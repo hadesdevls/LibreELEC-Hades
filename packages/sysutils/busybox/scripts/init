@@ -5648,8 +5648,9 @@ hades_confirm_lang() {
 # $1: what is asked; $2: what it is about; $3: more of what the person should know (hades-confirm, --facts)
 hades_confirm() {
   local rc m bound="" total tries why wrong log=/tmp/hades-confirm.log
-  # (every protection off, chosen at this computer: nothing is asked, as in LibreELEC)
-  if hades_off; then
+  # (every protection off, chosen at this computer: nothing is asked, as in LibreELEC. A start with nothing of the
+  # person's is no permission: it is not offered then, hades_clean_start)
+  if hades_off && [ "$1" != clean ]; then
     hades_seal_say "not asked: $1; every protection is off, as chosen at the computer"
     return 0
   fi
@@ -5841,6 +5842,7 @@ hades_boot_forget() {
 #   protect  what was chosen of the protection (hades_protect_request): "none", every protection off, or what each part is
 #            to be, "seal=on notices=on ask=off dma=off" (those that it does not name stay). What lowers the protection is
 #            asked for here, once for all of it, and without a yes nothing of the request is done; what raises it is not.
+#   clean    "once": this start with nothing of the person's (hades_clean_start). Nothing asked: it lowers nothing.
 hades_request_file() {
   [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -t "$1" 2>/dev/null | awk '{ print $5 }')" = 0 ]
 }
@@ -5956,6 +5958,103 @@ hades_protection_say() {
   [ "$HADES_NOTICES" = yes ] && notices=on
   [ "$HADES_ASK" = yes ] && ask=on
   echo "level=$level seal=$seal notices=$notices ask=$ask" >/dev/.hades_protection
+}
+
+# This start with nothing of the person's: the storage of the system is a new one in memory, as in Live, and the storage of
+# the drive is in it, in the folder your-storage, from which no program runs (nosuid, nodev, noexec), so that the settings
+# can turn something off there, copy files and have a copy of the settings put back at the next start. Nothing is
+# deleted, and the start after this one is as always. It is sealed as any other, and the storage of the drive is the one
+# that the seal keeps. Asked for in the settings (the request "clean"); with a file or an empty folder whose name begins with
+# clean-start at the top of the boot partition, from any other computer; or offered here once the interface did not come up
+# in three starts in a row (.hades-starts in the storage, which the settings set to 0 once the interface is there: a
+# system whose interface never came up, as one that runs without it, has no such file, and is not asked). Each is used up
+# before the start is changed: where that cannot be done, this start is as always, and no start after it is a clean one.
+HADES_STORE=/sysroot/storage
+HADES_CLEAN=""
+hades_clean_start() {
+  local d=$HADES_REQ f n why="" lang from to
+  [ "$LIVE" != yes ] || return 0
+  if [ -e "$d/clean" ] || [ -L "$d/clean" ]; then
+    hades_request_file "$d/clean" && [ "$(head -n 1 "$d/clean" 2>/dev/null)" = once ] && why=asked
+    rm -f "$d/clean"
+    sync
+    if [ -e "$d/clean" ] || [ -L "$d/clean" ]; then
+      why=""
+    elif [ -z "$why" ]; then
+      hades_request_result "clean: not a request (taken as nothing)"
+    fi
+  fi
+  for f in /sysroot/flash/[Cc][Ll][Ee][Aa][Nn]-[Ss][Tt][Aa][Rr][Tt]*; do
+    [ -e "$f" ] || continue
+    if [ -d "$f" ]; then
+      hades_flash_open hades_system /usr/bin/busybox rmdir "${f#/sysroot}" 2>/dev/null
+    else
+      hades_flash_open rm -f "$f"
+    fi
+    if [ -e "$f" ]; then
+      hades_seal_say "${f##*/} on the boot partition could not be removed: this start is as always"
+    else
+      why=${why:-file}
+    fi
+  done
+  f=$HADES_STORE/.hades-starts
+  if [ -z "$why" ] && [ -f "$f" ] && [ ! -L "$f" ] && ! hades_off &&
+     [ ! -L $HADES_STORE/.config/system.d/kodi.service ]; then
+    n=$(dd if="$f" bs=8 count=1 2>/dev/null)
+    case "$n" in
+      0 | 1 | 2) n=$((n + 1)) ;;
+      3)
+        # (a "no", or nobody there: not asked again until the interface has come up)
+        n=asked
+        if hades_confirm clean 3; then
+          n=0 why=offered
+        fi
+        ;;
+      *) n="" ;;
+    esac
+    if [ -n "$n" ]; then
+      rm -f "$f.new"
+      { echo "$n" >"$f.new"; } 2>/dev/null && mv -f "$f.new" "$f"
+    fi
+  fi
+  [ -n "$why" ] || return 0
+  lang=$(hades_confirm_lang)
+  mkdir -p /hades-clean
+  if ! mount -t tmpfs -o size=50%,mode=0755 hades-clean /hades-clean || ! mkdir /hades-clean/your-storage ||
+     ! mount --move /sysroot/storage /hades-clean/your-storage; then
+    umount /hades-clean 2>/dev/null
+    hades_request_result "clean: failed (no storage in memory could be made)"
+    return 0
+  fi
+  if ! mount --move /hades-clean /sysroot/storage; then
+    mount --move /hades-clean/your-storage /sysroot/storage
+    umount /hades-clean 2>/dev/null
+    hades_request_result "clean: failed (no storage in memory could be made)"
+    return 0
+  fi
+  HADES_CLEAN=$why
+  HADES_STORE=/sysroot/storage/your-storage
+  HADES_REQ=$HADES_STORE/.hades-requests
+  HADES_SB_SLOT_DIR=/storage/your-storage${HADES_SB_SLOT_DIR#/storage}
+  HADES_SB_SLOT=/storage/your-storage${HADES_SB_SLOT#/storage}
+  mount -o remount,bind,nosuid,nodev,noexec $HADES_STORE ||
+    hades_seal_say "a clean start: programs can still be run from the storage of the drive, in the folder your-storage"
+  # (the language of the person, so that the settings can be read: the texts of its add-on alone, which run nothing)
+  from=$HADES_STORE/.kodi/addons/resource.language.$lang
+  to=/sysroot/storage/.kodi/addons/resource.language.$lang
+  if [ "$lang" != en_gb ] && [ -d "$from" ] && [ ! -L "$from" ] && mkdir -p "$to/resources"; then
+    for f in addon.xml resources/langinfo.xml resources/strings.po; do
+      [ -f "$from/$f" ] && [ ! -L "$from/$f" ] && cp "$from/$f" "$to/$f"
+    done
+    if [ "$(grep -c '<extension ' "$to/addon.xml" 2>/dev/null)" != "$(grep -c '<extension point="\(kodi\.resource\.language\|xbmc\.addon\.metadata\|kodi\.addon\.metadata\)"' "$to/addon.xml" 2>/dev/null)" ]; then
+      rm -rf "$to"
+    fi
+  fi
+  printf '%s\n%s\n' "$why" "$lang" >/dev/.hades_clean
+  hades_seal_say "a clean start ($why): nothing of the storage of the drive runs, and it is in the folder your-storage"
+  echo
+  echo "Clean start: nothing of yours is running. The next start is as always."
+  echo
 }
 
 hades_requests() {
@@ -6183,10 +6282,10 @@ hades_menu_label() {
 # (usr/lib/libreelec/hades-key-copies). /storage/.hades-secureboot/old-copies says that it was done, by this version of
 # the search ("2 ", first): one that an earlier one made is looked for again.
 hades_key_copies() {
-  local mark=/sysroot/storage/.hades-secureboot/old-copies
+  local mark=/sysroot${HADES_SB_SLOT_DIR}/old-copies
   grep -q '^2 ' "$mark" 2>/dev/null && return 0
   [ -f /sysroot/usr/lib/libreelec/hades-key-copies ] || return 0
-  if hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-key-copies /storage/.hades-secureboot/key \
+  if hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-key-copies $HADES_SB_SLOT \
        >/tmp/hades-key-copies.log 2>&1; then
     # (a link in the place of the mark goes, and is not written through)
     rm -f "$mark"
@@ -6397,7 +6496,7 @@ hades_decisions_again() {
 # start (hades_stop), never a start without the seal that nobody asked for.
 hades_seal_prepare() {
   local f=/sys/kernel/security st cur win list others slot="" lock=confidentiality writable="" keep_slot keep_dir state why
-  local storage=/sysroot/storage rec=hades-sb-key fp="" said
+  local storage=/sysroot/storage base rec=hades-sb-key fp="" said
   if [ "$HADES_INSTALLER" = yes ]; then
     # (the installer writes any disk of this computer, and its line gives a console of root: allowed at the computer,
     # or the computer turns off)
@@ -6433,7 +6532,10 @@ hades_seal_prepare() {
       # (with Secure Boot, a drive that was allowed in this start gets its secret all the same, so that the next one does
       # not ask about it again; without it nothing asks, and nothing is written)
       hades_drive_setup
-      [ -n "$HADES_REQ_RESTART" ] || [ "$LIVE" = yes ] || [ "$HADES_DRIVE_SB" != yes ] || hades_drive_keep "$storage"
+      [ -n "$HADES_REQ_RESTART" ] || [ "$LIVE" = yes ] || [ "$HADES_DRIVE_SB" != yes ] || hades_drive_keep "$HADES_STORE"
+    fi
+    if [ -z "$HADES_REQ_RESTART" ] && [ -z "$HADES_BOOT_CHOSEN" ]; then
+      hades_clean_start
     fi
   fi
   hades_protection_say
@@ -6460,7 +6562,8 @@ hades_seal_prepare() {
     others=$(hades_boot_entries "$st")
     [ -n "$others" ] && list="${list:+$list,}$others"
     # the key slot, where it is now (in Live, in the storage of the disk of /flash: hades_live_storage)
-    [ "$LIVE" = yes ] && hades_live_storage && storage=$HADES_LIVE_STORAGE
+    base=$HADES_STORE
+    [ "$LIVE" = yes ] && hades_live_storage && storage=$HADES_LIVE_STORAGE base=$HADES_LIVE_STORAGE
     keep_slot=$HADES_SB_SLOT keep_dir=$HADES_SB_SLOT_DIR
     HADES_SB_SLOT=$storage${keep_slot#/storage} HADES_SB_SLOT_DIR=$storage${keep_dir#/storage}
     state=$(hades_sb_slot_state)
@@ -6486,10 +6589,12 @@ hades_seal_prepare() {
     # (nothing reads the memory of the kernel in a sealed start, with Secure Boot or without, as the seal asks: the
     # secret of the drive passes through it when it is checked, and the key of this computer where there is one)
     # the secret of the drive: made where this start gives the drive one, and kept by the seal (hades_drive_keep)
-    hades_drive_keep "$storage"
-    # the partitions made writable, in the entry that shows the internal disks that the menus start by themselves
-    [ "$HADES_ENTRY_HIDES" = no ] && [ "$HADES_LINE_DEFAULT" = yes ] && writable=$(hades_writable_partitions)
-    HADES_SEAL_LINE="flash=/sysroot/flash firmware=/sysroot/usr/lib/kernel-overlays/base/lib/firmware storage=$storage${slot:+ slot=$slot}${HADES_DRIVE_FILE:+ drive=$HADES_DRIVE_FILE}${list:+ bootnext=$list}${writable:+ writable=$writable}"
+    hades_drive_keep "$base"
+    # the partitions made writable, in the entry that shows the internal disks that the menus start by themselves (never in
+    # a clean start, whose storage has no list of them: what was allowed stays for the next one)
+    [ "$HADES_ENTRY_HIDES" = no ] && [ "$HADES_LINE_DEFAULT" = yes ] && [ -z "$HADES_CLEAN" ] &&
+      writable=$(hades_writable_partitions)
+    HADES_SEAL_LINE="flash=/sysroot/flash firmware=/sysroot/usr/lib/kernel-overlays/base/lib/firmware storage=$base${slot:+ slot=$slot}${HADES_DRIVE_FILE:+ drive=$HADES_DRIVE_FILE}${list:+ bootnext=$list}${writable:+ writable=$writable}"
     HADES_SEAL_LOCK=$lock
     # locked down from here on: kernel-overlays-setup and the rest of the init run nothing of the storage before it
     echo "$lock" >$f/lockdown 2>/dev/null

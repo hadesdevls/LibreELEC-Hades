@@ -28,7 +28,7 @@ the clock and the console:
   - (3.0) the devices, each looked at once: one that is gone is forgotten, and what comes under its name is looked at;
   - the arguments, and the requests of evdev (EVIOCGID, EVIOCGPHYS, EVIOCGBIT, EVIOCGKEY) as linux/input.h makes them;
   - the init asks only what the program knows (once, always, menu, any, approved, older, installer, line, nokey,
-    sealfail, writable, shell, rescue, internal, boot, script, protect, none, othersb), for 60 seconds; each question says what it is about (the release, the
+    sealfail, writable, shell, rescue, internal, boot, script, protect, none, clean, othersb), for 60 seconds; each question says what it is about (the release, the
     kernel line, why the seal was refused, the partitions, the step), and those whose "no" turns the computer off
     (installer, line, nokey, sealfail, rescue, internal) say so instead of "nothing changes", with the code and with
     the power button only;
@@ -83,13 +83,13 @@ DEV = {
 # screen)
 NAMES = [31600, 34639, 34641, 34643]
 IDS = (list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600] + NAMES +
-       [34633, 34634, 34677, 34678, 34679, 34680, 34681])
+       [34633, 34634, 34672, 34677, 34678, 34679, 34680, 34681])
 # (the texts of the settings that send a person to that screen)
 ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
 DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',
-            'othersb'}
+            'clean', 'othersb'}
 SPANISH = ('es_es', 'es_ar', 'es_mx')
 
 
@@ -577,7 +577,7 @@ def checks(mod, say):
     for what, n in (('installer', 31770), ('line', 31771), ('nokey', 31772), ('sealfail', 31773), ('writable', 31774),
                     ('shell', 31775), ('rescue', 31776), ('internal', 31777), ('other', 31914),
                     ('boot', 31840), ('script', 34600), ('protect', 34633), ('none', 34634),
-                    ('othersb', 34678)):
+                    ('clean', 34672), ('othersb', 34678)):
         detail = 'DETAIL-%s' % what
         for tries in (3, 0):
             r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), what=what, detail=detail, tries=tries)
@@ -816,7 +816,7 @@ MUTANTS = {
         'ENDS = {False: (31668, 31673), True: (31778, 31779)}', 'ENDS = {False: (31778, 31779), True: (31778, 31779)}'),
     'P20 the kernel line and the step not shown': (
         "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',\n"
-        "            'othersb'}", "DETAILED = {'approved', 'older'}"),
+        "            'clean', 'othersb'}", "DETAILED = {'approved', 'older'}"),
     'P23 the parts of the protection not said': (
         "args['locked'], args['facts'])\n    font = ", "args['locked'])\n    font = "),
     'P24 any text of the screen as a fact': (

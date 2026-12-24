@@ -55,7 +55,8 @@
 #             rest (the decision hades-protection); with Secure Boot, one that is not signed only raises it, and what
 #             lowers it waits for a yes at the computer; damaged in both copies, nothing is lowered and what is new is
 #             asked about. With every protection off, the real hades_confirm answers yes to every question that the init
-#             has (all that its text names) without running the program of the questions, and as it comes, each one runs it.
+#             has (all that its text names) without running the program of the questions; a clean start alone is still
+#             offered by it, and as it comes, each question runs the program.
 #   image     the file of the drive's secrets that scripts/mkimage (of the tree of the init) puts in the storage of the
 #             image, its lines run in a folder of the case: 69632 bytes, root's only, a map with every place free, and
 #             no block of 1024 bytes all zeros (the storage of the image has blocks of 1024 bytes, and populatefs leaves
@@ -431,11 +432,11 @@ checks() { # the checks, on the init $1
     done | sort | uniq -c | sed 's/^ *//' | tr '\n' '|'
   }
   n=$(echo "$kinds" | grep -c .)
-  check "off 9 the questions of the init are found" yes "$([ "$n" -ge 17 ] && echo "$kinds" | grep -qx protect && echo yes)"
+  check "off 9 the questions of the init are found" yes "$([ "$n" -ge 18 ] && echo "$kinds" | grep -qx clean && echo yes)"
   setup; echo 1 > "$R/system-rc"
   check "off 10 as it comes, each of the $n is asked" "$n 1:rc=1|" "$(asks)"
   setup; echo 1 > "$R/system-rc"; choose 'level none'
-  check "off 11 with every protection off none is" "$n 0:rc=0|" "$(asks)"
+  check "off 11 with every protection off none is, but the offer of a clean start" "$((n - 1)) 0:rc=0|1 1:rc=1|" "$(asks | tr '|' '\n' | sort -t: -k1.1nr | tr '\n' '|' | sed 's/^|*//')"
 
   # drive
   D=$R/sysroot/storage/.hades-secureboot
@@ -511,7 +512,10 @@ checks() { # the checks, on the init $1
   check "drive 12 the lockdown to confidentiality in every sealed start, never integrity alone" "1 0" \
     "$(echo "$x" | grep -c '^  local f=/sys/kernel/security .* lock=confidentiality ') $(echo "$x" | grep -c 'lock=integrity')"
   check "drive 13 the file in the line of the seal, after it is made" "yes yes" \
-    "$(echo "$x" | grep -q '^    HADES_SEAL_LINE=".*${HADES_DRIVE_FILE:+ drive=$HADES_DRIVE_FILE}' && echo yes) $([ "$(echo "$x" | grep -n '^    hades_drive_keep "$storage"$' | cut -d: -f1)" -lt "$(echo "$x" | grep -n '^    HADES_SEAL_LINE=' | cut -d: -f1)" ] 2>/dev/null && echo yes)"
+    "$(echo "$x" | grep -q '^    HADES_SEAL_LINE=".*${HADES_DRIVE_FILE:+ drive=$HADES_DRIVE_FILE}' && echo yes) $([ "$(echo "$x" | grep -n '^    hades_drive_keep "$base"$' | cut -d: -f1)" -lt "$(echo "$x" | grep -n '^    HADES_SEAL_LINE=' | cut -d: -f1)" ] 2>/dev/null && echo yes)"
+  # (3.0: the storage of the drive, also in a clean start, whose storage is in memory)
+  check "drive 13 the storage of the drive is what the line and the secret are given" "yes yes yes" \
+    "$(echo "$x" | grep -q '^    base=$HADES_STORE$' && echo yes) $(echo "$x" | grep -q '^    HADES_SEAL_LINE=".* storage=$base' && echo yes) $(grep -q '^HADES_STORE=/sysroot/storage$' "$init" && echo yes)"
   # the first start: what goes to fs-resize (hades_drive_first)
   H=$R/dev/.hades_drive_how
   first() { # <how> [LIVE]: what fs-resize is told, after a file of an earlier start
@@ -766,11 +770,12 @@ M70|s/^    4) \[ "\$HADES_DRIVE_SB" != yes \] || return 0 ;;$/    4) ;;/
 M71|s/^    elif ! echo \$kept | tr ' ' '\\n' | hades_decision_keep hades-writable; then$/    elif echo $kept | tr ' ' '\\n' | hades_decision_keep hades-writable; then :; elif false; then/
 M72|s/^    \[ \$rc != 4 \] || \[ "\$HADES_DRIVE_SB" != yes \] || rc=3$/    :/
 M73|s/^  \[ "\$HADES_LEVEL" = none \]$/  false/
-M74|/^hades_confirm() {$/,/^}$/s/^  if hades_off; then$/  if false; then/
+M74|s/^  if hades_off \&\& \[ "\$1" != clean \]; then$/  if false; then/
 M75|/^hades_protection() {$/,/^}$/s/^  \[ \$rc != 4 \] || \[ "\$HADES_DRIVE_SB" != yes \] || rc=3$/  :/
 M76|s/^      hades_protection_set "\$(echo "\$t" | grep -x 'ask on')"$/      hades_protection_set "$t"/
 M77|/^hades_protection() {$/,/^}$/s/^      HADES_ASK=yes$/      :/
-M78|/^hades_unsealed_always() {$/,/^}$/s/^      HADES_UNSEALED_IS=yes$/      :/
+M78|s/^  if hades_off \&\& \[ "\$1" != clean \]; then$/  if hades_off; then/
+M79|/^hades_unsealed_always() {$/,/^}$/s/^      HADES_UNSEALED_IS=yes$/      :/
 MUT
 echo "seal-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]
