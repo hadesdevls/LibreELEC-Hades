@@ -7642,6 +7642,11 @@ MUTANTS = [
         '  std::string text =\n'
         '      skin && skin->ID() == "skin.estuary" ? strings.GetAddonString(skin->ID(), estuaryId) : "";\n')],
       {'lang-overlay': 2}),
+    m('lang-src-no-volume', 'system/language-overlay/resource.language.fr_fr/strings.po',
+      [('msgstr "Le volume sera réduit de {0} dB pour éviter la distorsion."',
+        'msgstr "Le volume sera réduit pour éviter la distorsion."')], {'lang-src': 1}),
+    m('lang-src-on-is-off', 'system/language-overlay/resource.language.de_de/strings.po',
+      [('msgstr "Equalizer einschalten"', 'msgstr "Equalizer ausschalten"')], {'lang-src': 1}),
     m('lang-profile-number', 'system/language-overlay/resource.language.de_de/strings.po',
       [('msgstr "Profil {0:d} gilt nur für diesen Film. Deine gespeicherten Einstellungen bleiben unverändert."',
         'msgstr "Profil {1:d} gilt nur für diesen Film. Deine gespeicherten Einstellungen bleiben unverändert."')], {'lang-src': 1}),

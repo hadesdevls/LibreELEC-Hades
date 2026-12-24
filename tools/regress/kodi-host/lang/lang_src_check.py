@@ -75,7 +75,7 @@ def faults(text, en, labels=None):
             out.append('entry %d has no numeric id' % n)
             continue
         i = int(ctxt[1:])
-        if labels is not None and (65800 <= i <= 65808 or 65820 <= i <= 65855):
+        if labels is not None and (65800 <= i <= 65808 or 65817 <= i <= 65855):
             labels[i] = msgstr
         if i in seen:
             out.append('id %d twice' % i)
@@ -161,14 +161,17 @@ def consent_menu(core):
         check(not consent_labels({**core, 65852: missing}), 'missing confirmation key accepted')
 
 
+EQUALIZER = [65817, 65818, 65819, *range(65838, 65850)]
+
+
 def equalizer_labels(labels):
-    words = [(labels.get(i) or '').strip() for i in range(65838, 65850)]
-    if not all(words) or len(set(words)) != len(words):
+    words = {i: (labels.get(i) or '').strip() for i in EQUALIZER}
+    if not all(words.values()) or len(set(words.values())) != len(words):
         return False
-    if 'PCM' not in words[0] or 'PCM' not in words[7] or '64' not in words[8]:
+    if 'PCM' not in words[65838] or '64' not in words[65846] or 'dB' not in words[65848]:
         return False
-    return all((s.count('{0}') == (i == 9) and
-                not any(c in s.replace('{0}', '') for c in '{}')) for i, s in enumerate(words))
+    return all((s.count('{0}') == (i in (65847, 65848)) and
+                not any(c in s.replace('{0}', '') for c in '{}')) for i, s in words.items())
 
 
 def equalizer_menu(k, core):
@@ -180,15 +183,16 @@ def equalizer_menu(k, core):
           entries[0].find('control[@type="button"][@format="action"]') is not None,
           'PCM equalizer must be an explicit action')
     check(equalizer_labels(core), 'missing PCM equalizer labels in English')
-    for key in range(65838, 65850):
+    for n, key in enumerate(EQUALIZER):
         missing = dict(core)
         missing.pop(key, None)
         check(not equalizer_labels(missing), 'missing equalizer label accepted: #%d' % key)
         same = dict(core)
-        same[key] = core.get(key + 1 if key < 65849 else 65838)
+        same[key] = core.get(EQUALIZER[n - 1])
         check(not equalizer_labels(same), 'duplicate equalizer label accepted: #%d' % key)
     for broken in ('line', 'line {1}', 'line {0} {0}', 'line {0}}'):
         check(not equalizer_labels({**core, 65847: broken}), 'invalid line placeholder accepted')
+        check(not equalizer_labels({**core, 65848: broken + ' dB'}), 'invalid volume placeholder accepted')
 
 
 def rate_options(k, core):
@@ -304,7 +308,7 @@ def main():
                 check(bitmap_labels(labels), rel + ': missing or ambiguous bitmap options')
                 check(picture_labels(labels), rel + ': missing or ambiguous picture profile conditions')
                 check(consent_labels(labels), rel + ': missing TV confirmation, profile number or key')
-                check(equalizer_labels(labels), rel + ': missing PCM equalizer labels or line number')
+                check(equalizer_labels(labels), rel + ': missing PCM equalizer labels, line number or dB')
                 check(divided_labels(labels), rel + ': incorrect downsampling translation')
                 resolution = labels.get(65803) or ''
                 check(resolution.count("3840×2160") == 1 and "Dolby Vision" in resolution,
