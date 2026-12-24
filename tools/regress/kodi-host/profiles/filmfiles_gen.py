@@ -32,10 +32,27 @@ store = (root / 'cores/VideoPlayer/FilmChoiceFile.h').read_text(encoding='utf-8'
 insert('FILE_STORE', store[store.index('namespace KODI::FILMMEMORY'):].rstrip())
 insert('PICTURE_STORE', extract(kh, 'void FileOpened(', 'void DecideFor(')
        + '\n' + extract(pk, 'std::mutex g_lock;', 'std::shared_ptr<CSettings> SettingsNow(')
-       + '\n' + extract(pk, 'static void DecideProfile(', 'std::shared_ptr<const Decision> DecisionOf('))
+       + '\n' + extract(pk, 'static void DecideProfile(', 'std::optional<PICTURE::Value> EffectiveValueOf('))
 output = extract(ws, 'std::mutex g_dvMemoryLock;', '// Hades: the demuxer found HDR10+ metadata')
 output += '\n' + extract(ws, 'void DVBRIDGE::FileOpened(', 'DVBRIDGE::ChoiceSource DVBRIDGE::ChoiceSourceNow(')
 insert('OUTPUT_STORE', output.replace('void DVBRIDGE::', 'void '))
 insert('OPEN_STORES', 'const auto directory = CSpecialProtocol::ProfileDirectory();\n'
        '  D::FileOpened(key, directory);\n  P::FileOpened(key, directory, parent);')
+if len(sys.argv) == 4:
+    assert sys.argv[3] == 'preview'
+    assert src.count('int main()') == 1
+    src = src.replace('int main()', 'int FileChecks()')
+    src += Path(__file__).with_name('preview_test.cpp').read_text(encoding='utf-8')
+    insert('SETTING_CHANGED', extract(pk, 'void CProfilesSettings::OnSettingChanged(',
+                                      'void CProfilesSettings::OnSettingAction('))
+    assert ws.count('  m_dvPublishTime = now;') == 1
+    clock = ws[ws.index('  m_dvPublishTime = now;'):].partition('  auto* gui =')[0]
+    assert '  m_dvPublishTime = now;' in clock
+    insert('OUTPUT_CLOCK', clock.rstrip())
+    for name, head in (('NEW_MOVIE', 'void DVBRIDGE::NewVideo()'),
+                       ('OUTPUT_CHOICE', 'void DVBRIDGE::SetOutputChoice(OutputChoice choice)'),
+                       ('END_OUTPUT', 'bool CWinSystemGbmGLESContext::EndDVBridge(')):
+        assert ws.count(head) == 1
+        cue = ws.partition(head)[2].partition('{')[2].partition('  //')[0]
+        insert(name, cue.rstrip())
 Path(sys.argv[2]).write_text(src, encoding='utf-8')

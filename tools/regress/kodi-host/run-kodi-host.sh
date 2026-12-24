@@ -800,6 +800,9 @@ build() {
             -I "$X/cores/VideoPlayer/VideoRenderers" "$S/scopes/${t}_test.cpp" -o "$D/t" ;;
       profilesio) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/scopes/profilesio_test.cpp -o $D/t ;;
       chosen) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/chosen_test.cpp -o $D/t ;;
+      profilepreview)
+        $RG_PY "$S/profiles/filmfiles_gen.py" "$K" "$D/preview.cpp" preview &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-omit-frame-pointer -no-pie -DHAVE_DVBRIDGE -I"$X" "$D/preview.cpp" -o "$D/t" ;;
       filmfiles)
         $RG_PY "$S/profiles/filmfiles_gen.py" "$K" "$D/filmfiles.cpp" &&
           $CXX ${WERR:-} -Wshadow $SAN -fno-omit-frame-pointer -no-pie -I"$X" "$D/filmfiles.cpp" -o "$D/t" ;;
@@ -1423,7 +1426,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
 run() {
   local t=$1 K=$2 D=$3 e
   case $t in
-    skinchoice|libraryselection|picturelayers|steporder|filmfiles) timeout 12 "$D/t" ;;
+    skinchoice|libraryselection|picturelayers|steporder|filmfiles|profilepreview) timeout 12 "$D/t" ;;
     alsawrites) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:quarantine_size_mb=24" timeout 60 "$D/t" ;;
     eac3packets|dtspackets|matpackets|musicpackets|flacseek) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" timeout 35 "$D/t" ;;
     display) $RG_PY "$H/output/display_test.py" "$K" "$(cat "$D/ffmpeg")" "$D" ;;
@@ -1958,6 +1961,8 @@ check_built() {
     v=$(rg_exact_checks "$L" 108 0 "ALL PASSED: 108 of 108")
   elif [ "$t" = profileeditor ]; then
     v=$(rg_exact_checks "$L" 72 0 "ALL PASSED: 72 of 72")
+  elif [ "$t" = profilepreview ]; then
+    v=$(rg_exact_checks "$L" 45 0 "PROFILE PREVIEW PASSED (0 failed)")
   elif [ "$t" = filmfiles ]; then
     v=$(rg_exact_checks "$L" 120 0 "FILM CHOICES PASSED (0 failed)")
   elif [ "$t" = libraryselection ]; then
@@ -2148,6 +2153,9 @@ mutant_item() { # <mutant> <test> <expected>
       elif [ "$t" = profileeditor ]; then
         v=$(rg_exact_checks "$D/run.log" 72 "$want" "NOT ALL PASSED: $want of 72 failed" \
               "$H/profiles/editor.tsv" "$name")
+      elif [ "$t" = profilepreview ]; then
+        v=$(rg_exact_checks "$D/run.log" 45 "$want" "PROFILE PREVIEW FAILED ($want failed)" \
+              "$H/profiles/preview.tsv" "$name")
       elif [ "$t" = filmfiles ]; then
         v=$(rg_exact_checks "$D/run.log" 120 "$want" "FILM CHOICES FAILED ($want failed)" \
               "$H/profiles/filmfiles.tsv" "$name")
@@ -3491,8 +3499,8 @@ STAGES="$STAGES deeprgb"
 # (profiles/filmfiles_test.cpp), editor ownership across dialogs and imports (profiles/editor_test.cpp),
 # and their mutants
 stage_profiles() {
-  check profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare
-  mutants profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare
+  check profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare profilepreview
+  mutants profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare profilepreview
   mutants_clean
 }
 STAGES="$STAGES profiles"

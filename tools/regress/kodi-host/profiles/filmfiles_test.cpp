@@ -5,6 +5,9 @@
 
 // Exercise both per-film stores with Kodi's methods and in-memory profile folders.
 #include "settings/HadesProfiles.h"
+#include "settings/HadesProfilePreview.h"
+#include <chrono>
+#include <limits>
 #include "cores/VideoPlayer/DVDCodecs/Video/DVOutputMemory.h"
 
 #include <algorithm>
@@ -150,8 +153,16 @@ struct CDigest
 
 // FILE_STORE
 
+namespace DVBRIDGE
+{
+int rereads = 0;
+void PictureProfileChanged() { ++rereads; }
+} // namespace DVBRIDGE
+
 namespace KODI::SETTINGS::PROFILES
 {
+constexpr unsigned int SETTINGS_SAVED = std::numeric_limits<unsigned int>::max();
+std::vector<Profile> example;
 constexpr const char* SETTING_ON = "profiles";
 std::string switchDuringDecision;
 bool enabled = true;
@@ -163,6 +174,8 @@ struct CSettings
 std::shared_ptr<CSettings> SettingsNow() { return std::make_shared<CSettings>(); }
 std::vector<Profile> Saved(const CSettings&, std::string*)
 {
+  if (!example.empty())
+    return example;
   Profile warm, cool;
   warm.name = "Warm";
   warm.sets.push_back({"brightness", 4});

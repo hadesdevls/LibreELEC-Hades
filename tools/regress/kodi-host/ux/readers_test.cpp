@@ -22,7 +22,18 @@
 #include <utility>
 #include <vector>
 
+#include <cstdlib>
+
 #define HAVE_DVBRIDGE 1
+
+// These tests open readers without a comparison. Any attempted profile
+// update here would mean the playback information reader changed the picture.
+namespace KODI::SETTINGS::PROFILES::PREVIEW
+{
+bool Active() { return false; }
+void CheckOutput(unsigned int, uint64_t, uint64_t) { std::abort(); }
+} // namespace KODI::SETTINGS::PROFILES::PREVIEW
+
 namespace
 {
 namespace info = KODI::UTILS::PLAYERINFO;
@@ -211,6 +222,13 @@ struct Output
   bool m_playerInfoPage{}, m_playerInfoShown{};
   Clock::time_point m_playerInfoTime{}, m_dvPublishTime{};
   playback::CSummary m_playSummary;
+  bool m_dvSignalling{}, m_dvMenus{}, m_displayAsleep{};
+  struct
+  {
+    bool HoldsOutput() const { return false; }
+    bool HeldHdr10Tunnel() const { return false; }
+    bool HeldLowLatency() const { return false; }
+  } m_outputHandover;
   String m_playStatePublished, m_playIdPublished, m_readerPicture;
   uint64_t m_outputHomeEpoch{}, m_detailsHomeEpoch{};
   std::map<String, String> m_dvPublished, m_playerInfoPublished;
