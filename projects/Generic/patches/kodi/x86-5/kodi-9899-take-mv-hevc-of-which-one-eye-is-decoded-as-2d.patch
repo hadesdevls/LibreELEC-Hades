@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:40:54 +0000
+Subject: [PATCH] [Hades][MVC] Take MV-HEVC of which one eye is decoded as 2D
+
+A 3D film in MV-HEVC plays its base view alone where the display does not take
+3D, as the 2D video that it then is. Matroska says of such a track that both
+eyes are laced in one block, and Kodi took that name for a stereo mode of the
+picture: the film had the mode and the output of a 3D video, its HDR by the
+choice for 3D (SDR until the display is checked), and never native Dolby
+Vision. The same film in MP4, whose stereo mode Kodi does not read, plays right.
+
+Of an MV-HEVC track whose base view plays alone those two names are now left
+aside: from the start, or, where what decodes its second view was looked for in
+its first packets and is not there, before its first picture, when it is opened
+again and its output chosen as that of the 2D film it is. Taken for 3D there,
+its base layer in IPT-PQ-c2 was drawn as it is, green and purple. A layout
+within the picture stays, and so does H.264, whose copies of 3D Blu-ray discs
+keep the ways they have.
+---
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 22 +++++++++++++++++--
+ xbmc/cores/VideoPlayer/MultiviewChoice.h      | 15 +++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  6 +++++
+ 3 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 368b30145b3ba3017663cd06a2664e2fdbcb600c..e358df44f71c222b2a9716eca81cc4c46c17bbf7 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -5614,12 +5614,17 @@ void CDVDDemuxFFmpeg::ChooseTwoViews(AVStream* pStream, CDemuxStreamVideo* st, b
+     return;
+   }
+ 
++  // Hades: MV-HEVC of which one eye is decoded is a 2D video, also in Matroska (OneViewIs2D()); not
++  // H.264, whose 3D Blu-ray copies keep the ways they have
++  const bool plays2D = hevcViews && KODI::MULTIVIEW::OneViewIs2D(containerMode);
++  if (plays2D)
++    st->stereo_mode.clear();
+   // (Hades: a Dolby Vision 3D video kept to one view says so to the player information)
+   st->multiviewKeptToOne = keptToOne && track.allowed && track.decoder && setsThere;
+   CLog::Log(
+       LOGINFO,
+       "CDVDDemuxFFmpeg::AddStream - stream {}: {}{} that is not decoded ({}); its base "
+-      "view plays, as before",
++      "view plays, {}",
+       pStream->index, kind, declaredBy.empty() ? declaredBy : declaredBy + ",",
+       !track.allowed && setting == KODI::MULTIVIEW::SETTING_AUTOMATIC
+           ? "the setting is on automatic, and the display does not say that it takes 3D nor "
+@@ -5634,7 +5639,8 @@ void CDVDDemuxFFmpeg::ChooseTwoViews(AVStream* pStream, CDemuxStreamVideo* st, b
+           ? "Dolby Vision profile 20 whose base layer is in IPT-PQ-c2, which cannot be rebuilt "
+             "a view at a time here (OpenGL ES 3.2 or GL_EXT_copy_image): one view is "
+             "rebuilt with its Dolby Vision metadata, in 2D"
+-          : "the container names another layout, or one eye only");
++          : "the container names another layout, or one eye only",
++      plays2D ? "as the 2D video it is (its container says \"" + containerMode + "\")" : "as before");
+ }
+ 
+ void CDVDDemuxFFmpeg::LookForSecondViewSets(CDemuxStream* stream, const DemuxPacket& packet)
+@@ -5647,6 +5653,16 @@ void CDVDDemuxFFmpeg::LookForSecondViewSets(CDemuxStream* stream, const DemuxPac
+   m_inBandSearch.reset();
+   AVStream* pStream = m_pFormatContext->streams[m_inBandStream];
+   auto* video = dynamic_cast<CDemuxStreamVideo*>(stream);
++  // ... and one that plays its base view alone after all is the 2D video that ChooseTwoViews() makes of
++  // it: opened again as that, before this packet is decoded
++  const auto playsAs2D = [video]
++  {
++    if (video && KODI::MULTIVIEW::OneViewIs2D(video->stereo_mode))
++    {
++      video->stereo_mode.clear();
++      video->changes++;
++    }
++  };
+   if (found == KODI::MULTIVIEW::InBand::NOT_THERE || !video)
+   {
+     CLog::Log(LOGINFO,
+@@ -5654,6 +5670,7 @@ void CDVDDemuxFFmpeg::LookForSecondViewSets(CDemuxStream* stream, const DemuxPac
+               "packets before the first picture of that view ({} packets looked through): it "
+               "plays as 2D, its base view, as before",
+               m_inBandStream, search.packets);
++    playsAs2D();
+     return;
+   }
+   std::vector<uint8_t> record = KODI::MULTIVIEW::HvccWithSets(
+@@ -5668,6 +5685,7 @@ void CDVDDemuxFFmpeg::LookForSecondViewSets(CDemuxStream* stream, const DemuxPac
+               "CDVDDemuxFFmpeg: stream {}: the parameter sets of the second view found in its "
+               "packets cannot be added to its private data: it plays as 2D, as before",
+               m_inBandStream);
++    playsAs2D();
+     return;
+   }
+   std::memcpy(extradata, record.data(), record.size());
+diff --git a/xbmc/cores/VideoPlayer/MultiviewChoice.h b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+index 0e39da04deecf70cdadd71f4f180d60e29a26531..b73c197c0325fe11223bd8cd20f3706c32d8d922 100644
+--- a/xbmc/cores/VideoPlayer/MultiviewChoice.h
++++ b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+@@ -1466,6 +1466,21 @@ inline std::optional<BaseEye> TwoViews(const Track& track)
+   return std::nullopt;
+ }
+ 
++/*!
++ * \brief Hades: whether a track of two views that plays its base view alone is a 2D video, though its
++ *        container names a stereo mode
++ *
++ * Matroska says "both eyes laced in one block" of a track whose eyes are not within its picture
++ * ("block_lr", "block_rl"). With one of them decoded, nothing of the picture is 3D: taken for 3D, it
++ * had the output, the mode and the signal of a 3D video, and never native Dolby Vision, where the same
++ * film in MP4, whose stereo mode Kodi does not read, plays as the 2D video it is. Any other name is of
++ * a layout within the picture, and stays.
++ */
++constexpr bool OneViewIs2D(std::string_view stereoMode)
++{
++  return stereoMode == "block_lr" || stereoMode == "block_rl";
++}
++
+ //! @}
+ 
+ /*!
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 8d66ebf03422d94b5bd6f6258ed8de45f9e3ee0e..cd4a08371656e16dc5ab6d63c6b013d0d585260c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -26,6 +26,7 @@
+ #include "FileBitRate.h"
+ #include "ForcedSubtitleStandIn.h"
+ #include "MatroskaEditionChoice.h"
++#include "MultiviewChoice.h"
+ #include "network/NetworkFileItemClassify.h"
+ #if defined(HAVE_LIBBLURAY)
+ #include "DVDInputStreams/DVDInputStreamBluray.h"
+@@ -3298,6 +3299,11 @@ void CVideoPlayer::CheckStreamChanges(CCurrentStream& current, CDemuxStream* str
+       if (current.type == StreamType::VIDEO && current.stream == static_cast<void*>(stream) &&
+           current.hint.doviHdr10PlusWins != CDVDStreamInfo(*stream, true).doviHdr10PlusWins)
+         m_dvNewFile = true;
++      // Hades: ... or one taken for 3D that plays one view (CDVDDemuxFFmpeg::LookForSecondViewSets())
++      if (current.type == StreamType::VIDEO && current.stream == static_cast<void*>(stream) &&
++          KODI::MULTIVIEW::OneViewIs2D(current.hint.stereo_mode) &&
++          CDVDStreamInfo(*stream, true).stereo_mode.empty())
++        m_dvNewFile = true;
+ #endif
+       m_SelectionStreams.Clear(StreamType::NONE, STREAM_SOURCE_DEMUX);
+       m_SelectionStreams.Update(m_pInputStream, m_pDemuxer.get());
