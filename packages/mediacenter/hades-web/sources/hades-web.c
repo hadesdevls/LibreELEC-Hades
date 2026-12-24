@@ -427,7 +427,12 @@ static bool from_kodi(void)
     while (r && (r->exchange != exchange || !exchange))
       r = r->next;
     if (!r)
-      continue; /* its browser went away */
+    {
+      /* its browser went away. One that listened is told of again: when it went, the player may have had no room for that */
+      if (packet[0] == PART)
+        to_kodi(GONE, exchange, NULL, 0);
+      continue;
+    }
     if (packet[0] == REPLY)
     {
       r->answered = !r->parts && keep(r, packet + 5, (size_t)got - 5);
