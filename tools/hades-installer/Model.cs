@@ -79,6 +79,7 @@ namespace Hades.Installer
         public string Kept;     // where on it something is that must not be erased (Disks.Kept): "D:", or "" for a
                                 // volume without a letter; null: nowhere
         public bool HasHades;   // a system partition of Hades is on it
+        public bool DiagnosticsOn, HasCertificate; // ... which has its diagnostics on; which has its certificate of Secure Boot
 
         public bool SameAs(DiskInfo other)
         {

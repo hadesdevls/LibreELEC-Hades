@@ -94,7 +94,7 @@ namespace Hades.Installer
         void Start()
         {
             var disk = list.SelectedItem as DiskInfo;
-            if (disk == null || busy || plan == null) return;
+            if (disk == null || busy || reading > 0 || plan == null) return;
             Place place = Where;
             bool besideMode = place == Place.Internal && beside.Checked;
             var choice = volumeBox.SelectedItem as VolumeChoice;
@@ -129,7 +129,7 @@ namespace Hades.Installer
         void StartUpdate()
         {
             var disk = list.SelectedItem as DiskInfo;
-            if (disk == null || busy || plan == null || !plan.Scanned || !disk.HasHades) return;
+            if (disk == null || busy || reading > 0 || plan == null || !plan.Scanned || !disk.HasHades) return;
             Place place = Where;
             ImagePlan chosen = plan;
             bool diagnose = diagnostics.Checked && chosen.SwitchOffset >= 0;
@@ -369,7 +369,7 @@ namespace Hades.Installer
         void StartRemove()
         {
             var disk = list.SelectedItem as DiskInfo;
-            if (busy) return;
+            if (busy || reading > 0) return;
             if (disk == null || !disk.HasHades)
             {
                 Note.Show(this, L.T("Remove LibreELEC Hades"), L.T(

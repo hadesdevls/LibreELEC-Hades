@@ -87,6 +87,7 @@ namespace Hades.Installer
         readonly Say sizeLabel = new Say();
         readonly NumericUpDown sizeBox = new NumericUpDown();
         readonly Say sizeUnit = new Say();
+        readonly Say hint = new Say();                   // why there is only one place to choose (a PC that starts by BIOS)
         readonly LinkLabel missing = new LinkLabel(), details = new LinkLabel(), remove = new LinkLabel();
         readonly PillButton refresh = new PillButton();
         readonly RowButton moreOptions = new RowButton();
@@ -117,6 +118,10 @@ namespace Hades.Installer
         // it behind the panel. What was skipped is done when the panel goes (HideDone).
         bool done, doneSkippedDevices, doneSkippedState;
         readonly List<Control> doneHid = new List<Control>();   // what ShowDone hid, to put back
+        int reading;             // how many readings of the disks are under way (ReadDisks); what the last one that ended knew:
+        Keep keep = new Keep();
+        List<string> guarded = new List<string>();
+        VolumeChoice measuring;  // the partition whose room is being worked out
         int disksLoaded;         // (for the tests) how many times the list of disks was made
         readonly Timer deviceTimer = new Timer();
         readonly Stopwatch clock = new Stopwatch();
@@ -134,7 +139,7 @@ namespace Hades.Installer
         bool busy;
         int wordings;            // how many times the language was changed
         bool rewording;          // the volumes are being named in the other language: none was chosen anew
-        bool diskDiagnostics;    // the Hades of the chosen disk has its diagnostics on (read when the disk is chosen)
+        bool diskDiagnostics;    // the Hades of the chosen disk has its diagnostics on
         bool? diagnosticsAsked;  // what the user set the box of the diagnostics to; null: not touched, it follows the disk
         bool diskSecure;         // the Hades of the chosen disk has its certificate of Secure Boot (HADES-SB.CER on its system partition)
         bool? secureAsked;       // what the user set the box of Secure Boot to; null: not touched, it follows the disk
@@ -143,6 +148,9 @@ namespace Hades.Installer
         Place donePlace;
         bool doneUpdated;
         DiagKeep doneDiag;       // what became of the folder hades-diag in that update (null: not an update)
+
+        // Whether this PC starts by UEFI: an internal disk needs it
+        static bool Uefi { get { return Test != null ? !Test.Bios : Native.Uefi; } }
 
         Place Where { get { return inside.Checked ? Place.Internal : Place.Usb; } }
 
@@ -196,7 +204,7 @@ namespace Hades.Installer
             sizeBox.ValueChanged += delegate { UpdateState(); };
             sizeUnit.Text = "GB";
             driveBox.Controls.AddRange(new Control[] { where, places, list, empty, beside, whole, volumeLabel, volumeBox, sizeLabel, sizeBox,
-                                                       sizeUnit, missing, details, remove, refresh });
+                                                       sizeUnit, hint, missing, details, remove, refresh });
             moreOptions.Click += delegate { Go(Page.Options); };
             installPage.Controls.AddRange(new Control[] { title, imageBox, driveBox, moreOptions });
 
@@ -231,7 +239,7 @@ namespace Hades.Installer
             deviceTimer.Interval = 1200;
             deviceTimer.Tick += delegate { deviceTimer.Stop(); DevicesChanged(); };
 
-            if (!Native.Uefi) inside.Enabled = false;
+            if (!Uefi) inside.Enabled = false;
             LayoutAll();
             SetTexts();
             SetImage(image);
@@ -306,6 +314,7 @@ namespace Hades.Installer
             volumeBox.AccessibleName = volumeLabel.Text;
             sizeLabel.Text = L.T("Space for Hades:");
             sizeBox.AccessibleName = sizeLabel.Text;
+            hint.Text = L.T("This PC starts the old way (BIOS): here Hades goes on a USB drive.");
             details.Text = L.T("What this means");
             remove.Text = L.T("Remove LibreELEC Hades...");
             moreOptions.Text = optionsTitle.Text = L.T("More options");
@@ -357,8 +366,6 @@ namespace Hades.Installer
             ++wordings;
             SetTexts();
             // why each disk that is not offered is not
-            Keep keep = Keeping();
-            List<string> guarded = Disks.Protected();
             foreach (DiskInfo d in excluded)
                 d.Excluded = Disks.Classify(d, Where, plan == null ? 0 : plan.Size, keep, guarded) ?? d.Excluded;
             if (done)
@@ -601,71 +608,109 @@ namespace Hades.Installer
             LoadDisks();
         }
 
-        // What must not be erased, with the image that is chosen now. (The made-up disks of the tests are not
-        // those of this PC: what is kept on them is made up with them.)
-        Keep Keeping()
+        // What is read of the disks of this PC: which there are, which are offered for that place, and what the Hades of those has
+        sealed class DiskReading
         {
-            return Test != null ? Test.Keep : Disks.Keeping(imagePath);
+            public List<DiskInfo> Disks = new List<DiskInfo>();
+            public Keep Keep = new Keep();
+            public List<string> Guarded = new List<string>();
+            public Exception Failed;
         }
 
+        // (Off the thread of the window: Windows can take seconds to answer, for a drive that is asleep or one that fails. The
+        // made-up disks of the tests are not those of this PC: what is kept on them is made up with them.)
+        static DiskReading ReadDisks(string image, Place place, long size, TestData test)
+        {
+            var read = new DiskReading();
+            try
+            {
+                read.Keep = test != null ? test.Keep : Disks.Keeping(image);
+                read.Guarded = Disks.Protected();
+                foreach (DiskInfo d in test != null ? test.Disks : Disks.List())
+                {
+                    if (d.Size <= 0) continue; // a card reader with no card in it
+                    d.Excluded = Disks.Classify(d, place, size, read.Keep, read.Guarded);
+                    d.Kept = Disks.Kept(d, read.Keep); // (an internal disk that is offered may be one that is never erased)
+                    PartitionInfo system, storage;
+                    if (test != null)
+                    {
+                        d.DiagnosticsOn = test.Diagnostics.Contains(d);
+                        d.HasCertificate = test.Secure.Contains(d);
+                    }
+                    else if (d.Excluded == null && Pc.Elevated && Disks.FindHades(d, out system, out storage))
+                    {
+                        d.HasHades = true;
+                        d.DiagnosticsOn = Disks.DiagnosticsOn(d.Number, system);
+                        d.HasCertificate = SbDisk.CertOnDisk(d.Number, system) != null;
+                    }
+                    read.Disks.Add(d);
+                }
+            }
+            catch (Exception e) { read.Failed = e; }
+            return read;
+        }
+
+        // The list of disks again: what is there stays on show, with nothing to press, until what is read takes its place
         void LoadDisks()
         {
             ++disksLoaded;
+            string image = imagePath;
+            Place place = Where;
+            long size = plan == null ? 0 : plan.Size;
+            TestData test = Test;
+            if (test != null && !test.Slowly) { ShowDisks(ReadDisks(image, place, size, test)); return; }
+            ++reading;
+            int mine = disksLoaded;
+            var worker = new BackgroundWorker();
+            worker.DoWork += delegate(object s, DoWorkEventArgs e) { e.Result = ReadDisks(image, place, size, test); };
+            worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+            {
+                --reading;
+                if (IsDisposed || mine != disksLoaded) return; // (a later reading takes its place)
+                ShowDisks((DiskReading)e.Result);
+            };
+            worker.RunWorkerAsync();
+            UpdateState();
+        }
+
+        void ShowDisks(DiskReading read)
+        {
             var selected = list.SelectedItem as DiskInfo;
+            keep = read.Keep;
+            guarded = read.Guarded;
+            loading = true; // (one change of what is chosen, at the end)
             list.BeginUpdate();
             list.Items.Clear();
             excluded = new List<DiskInfo>();
-            try
-            {
-                Keep keep = Keeping();
-                List<string> guarded = Disks.Protected();
-                foreach (DiskInfo d in Test != null ? Test.Disks : Disks.List())
-                {
-                    if (d.Size <= 0) continue; // a card reader with no card in it
-                    d.Excluded = Disks.Classify(d, Where, plan == null ? 0 : plan.Size, keep, guarded);
-                    d.Kept = Disks.Kept(d, keep); // (an internal disk that is offered may be one that is never erased)
-                    if (d.Excluded == null)
-                    {
-                        PartitionInfo a, b;
-                        if (Test == null && Pc.Elevated) d.HasHades = Disks.FindHades(d, out a, out b);
-                        list.Items.Add(d);
-                    }
-                    else excluded.Add(d);
-                }
-            }
-            catch (Exception e)
-            {
-                Log.Line("disks: " + e);
-                Say(L.F("The disks of this PC could not be read: {0}", e.Message));
-            }
+            foreach (DiskInfo d in read.Disks)
+                if (d.Excluded == null) list.Items.Add(d);
+                else excluded.Add(d);
             for (int i = 0; i < list.Items.Count; ++i)
                 if (((DiskInfo)list.Items[i]).SameAs(selected)) list.SelectedIndex = i;
             if (list.SelectedIndex < 0 && list.Items.Count == 1 && Where == Place.Usb) list.SelectedIndex = 0;
             list.EndUpdate();
+            loading = false;
             DiskChanged();
+            if (read.Failed != null)
+            {
+                Log.Line("disks: " + read.Failed);
+                Say(L.F("The disks of this PC could not be read: {0}", read.Failed.Message));
+            }
         }
+
+        bool loading;
 
         void DiskChanged()
         {
+            if (loading) return;
             volumeBox.Items.Clear();
             var disk = list.SelectedItem as DiskInfo;
             if (disk != null && disk.HasHades) Scan(); // an update changes the boot menus of the image
             // Whether the Hades of that disk has its diagnostics on: until the user sets the box, it says that,
             // so that an update keeps them (UpdateState, which also knows whether the image can turn them on).
-            // Read each time a disk is chosen and each time the list is made again.
-            diskDiagnostics = false;
-            diskSecure = false;
-            if (disk != null && disk.HasHades)
-            {
-                PartitionInfo system, storage;
-                if (Test != null) { diskDiagnostics = Test.Diagnostics.Contains(disk); diskSecure = Test.Secure.Contains(disk); }
-                else if (Disks.FindHades(disk, out system, out storage))
-                {
-                    diskDiagnostics = Disks.DiagnosticsOn(disk.Number, system);
-                    // (and whether it has its certificate of Secure Boot: the box then starts ticked, and an update keeps it)
-                    diskSecure = SbDisk.CertOnDisk(disk.Number, system) != null;
-                }
-            }
+            // (And whether it has its certificate of Secure Boot: the box then starts ticked, and an update keeps it.)
+            diskDiagnostics = disk != null && disk.HasHades && disk.DiagnosticsOn;
+            diskSecure = disk != null && disk.HasHades && disk.HasCertificate;
             if (disk != null && Where == Place.Internal)
             {
                 // Any NTFS volume of the disk can give room, also the one that this program, the image or
@@ -674,10 +719,8 @@ namespace Hades.Installer
                 {
                     if (p.Letter == '\0') continue;
                     VolumeInfo v = null;
-                    if (Test != null)
-                        foreach (VolumeInfo given in disk.Volumes) if (given.Letter == p.Letter) v = given;
-                    if (v == null) v = Disks.Volume(p.Letter);
-                    if (!v.Ready || v.FileSystem != "NTFS") continue;
+                    foreach (VolumeInfo given in disk.Volumes) if (given.Letter == p.Letter) v = given;
+                    if (v == null || !v.Ready || v.FileSystem != "NTFS") continue;
                     var choice = new VolumeChoice();
                     choice.Partition = p;
                     choice.Volume = v;
@@ -696,6 +739,46 @@ namespace Hades.Installer
             UpdateState();
         }
 
+        // How much room a partition can give, and why none when it is none (off the thread of the window: Windows looks at what the
+        // partition holds, and takes its time)
+        static void Measure(DiskInfo disk, VolumeChoice choice, ImagePlan image)
+        {
+            char letter = choice.Partition.Letter;
+            try
+            {
+                // (a disk that holds what must be kept cannot be used whole: it is not told to be)
+                if (disk.PartitionStyle != 2)
+                {
+                    choice.Problem = disk.Kept == null
+                        ? L.T("That disk does not use GPT: it can only be used whole.")
+                        : L.T("That disk does not use GPT: no room can be made on it, and it cannot be used whole.");
+                    choice.Spare = 0;
+                }
+                else if (Disks.Encrypted(letter) == 1)
+                {
+                    choice.Problem = disk.Kept == null
+                        ? L.F("{0}: is encrypted with BitLocker: decrypt it first, or use the whole disk.", letter)
+                        : L.F("{0}: is encrypted with BitLocker: decrypt it first.", letter);
+                    choice.Spare = 0;
+                }
+                else
+                {
+                    long least, spare = Operations.Spare(disk.Number, choice.Partition, image, out least);
+                    if (spare == 0)
+                        choice.Problem = L.F(
+                            "{0}: cannot give up enough room (at least {1} must be free, and Windows must be able to move it).", letter,
+                            Words.Size(image.System.Size + Operations.StorageLeast));
+                    choice.Spare = spare;
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Line("spare: " + e);
+                choice.Problem = L.F("Could not work out how much {0}: can give up ({1})", letter, e.Message);
+                choice.Spare = 0;
+            }
+        }
+
         void VolumeChanged()
         {
             if (rewording) return;
@@ -703,46 +786,20 @@ namespace Hades.Installer
             var choice = volumeBox.SelectedItem as VolumeChoice;
             if (disk != null && choice != null && choice.Spare < 0 && plan != null)
             {
-                Cursor = Cursors.WaitCursor;
-                try
+                if (Test != null) choice.Spare = Test.Spare;
+                else if (measuring != choice)
                 {
-                    char letter = choice.Partition.Letter;
-                    if (Test != null) choice.Spare = Test.Spare;
-                    // (a disk that holds what must be kept cannot be used whole: it is not told to be)
-                    else if (disk.PartitionStyle != 2)
+                    measuring = choice;
+                    ImagePlan image = plan;
+                    var worker = new BackgroundWorker();
+                    worker.DoWork += delegate { Measure(disk, choice, image); };
+                    worker.RunWorkerCompleted += delegate
                     {
-                        choice.Spare = 0;
-                        choice.Problem = disk.Kept == null
-                            ? L.T("That disk does not use GPT: it can only be used whole.")
-                            : L.T("That disk does not use GPT: no room can be made on it, and it cannot be used whole.");
-                    }
-                    else if (Disks.Encrypted(letter) == 1)
-                    {
-                        choice.Spare = 0;
-                        choice.Problem = disk.Kept == null
-                            ? L.F("{0}: is encrypted with BitLocker: decrypt it first, or use the whole disk.", letter)
-                            : L.F("{0}: is encrypted with BitLocker: decrypt it first.", letter);
-                    }
-                    else
-                    {
-                        long least;
-                        choice.Spare = Operations.Spare(disk.Number, choice.Partition, plan, out least);
-                        if (choice.Spare == 0)
-                        {
-                            string needed = Words.Size(plan.System.Size + Operations.StorageLeast);
-                            choice.Problem = L.F(
-                                "{0}: cannot give up enough room (at least {1} must be free, and Windows must be able to move it).", letter, needed);
-                        }
-                    }
+                        if (measuring == choice) measuring = null;
+                        if (!IsDisposed && !busy && volumeBox.SelectedItem == choice) VolumeChanged();
+                    };
+                    worker.RunWorkerAsync();
                 }
-                catch (Exception e)
-                {
-                    Log.Line("spare: " + e);
-                    choice.Spare = 0;
-                    choice.Problem = L.F("Could not work out how much {0}: can give up ({1})",
-                                         choice.Partition.Letter, e.Message);
-                }
-                Cursor = Cursors.Default;
             }
             if (choice != null && choice.Spare > 0 && plan != null)
             {
@@ -882,7 +939,7 @@ namespace Hades.Installer
             else if (noMatch) problem = OriginText(origin);
             else if (!usable) problem = "";
             else if (list.Items.Count == 0)
-                problem = Disks.NothingToOffer(excluded, Where);
+                problem = reading > 0 ? L.T("Looking at the drives of this PC...") : Disks.NothingToOffer(excluded, Where);
             else if (disk == null)
                 problem = internalPlace ? L.T("Choose a disk from the list.")
                                         : L.T("Choose a drive from the list.");
@@ -907,7 +964,9 @@ namespace Hades.Installer
                 problem = disk.Kept == null
                     ? L.T("That disk has no NTFS partition with a drive letter to take space from: it can only be used whole.")
                     : L.T("That disk has no NTFS partition with a drive letter to take space from, and it cannot be used whole.");
-            else if (besideMode && choice.Spare <= 0) problem = choice.Problem ?? "";
+            else if (besideMode && choice.Spare < 0)
+                problem = L.F("Working out how much room {0}: can give...", choice.Partition.Letter);
+            else if (besideMode && choice.Spare == 0) problem = choice.Problem ?? "";
             string said = status;
             if (!busy) said = problem ?? "";
             if (besideMode && choice != null && choice.Spare > 0 && problem == null && !busy)
@@ -917,14 +976,15 @@ namespace Hades.Installer
             // a disk that already has Hades: updating it comes first, and installing anew is the other button
             updates = has;
             update.Visible = has;
-            update.Enabled = !busy && has && usable && plan != null && plan.Scanned;
+            update.Enabled = !busy && reading == 0 && has && usable && plan != null && plan.Scanned;
             go.Outline = has;
             go.Text = has ? L.T("Install from scratch...") : besideMode ? L.T("Make room and install") : L.T("Install");
-            go.Enabled = !busy && problem == null;
+            go.Enabled = !busy && reading == 0 && problem == null;
             // (with an image that cannot be used, what is wrong with it is said next to the image)
             if (has && usable && !busy && (problem == null || problem.Length == 0 || besideMode))
                 said = scanning || plan == null || !plan.Scanned ? L.T("Reading the image...") : "";
-            imageButton.Enabled = download.Enabled = refresh.Enabled = list.Enabled = usb.Enabled = !busy;
+            imageButton.Enabled = download.Enabled = list.Enabled = usb.Enabled = !busy;
+            refresh.Enabled = !busy && reading == 0;
             railInstall.Enabled = railRestart.Enabled = railLanguage.Enabled = !busy;
             missing.Enabled = details.Enabled = remove.Enabled = moreOptions.Enabled = !busy;
 
@@ -951,9 +1011,9 @@ namespace Hades.Installer
             if (secureBox.Checked) on.Add(secureBox.Text);
             if (diagnostics.Checked) on.Add(diagnostics.Text);
             moreOptions.Detail = on.Count > 0 ? L.List(on.ToArray()) : L.T("Secure Boot and diagnostics");
-            inside.Enabled = !busy && Native.Uefi;
+            inside.Enabled = !busy && Uefi;
             beside.Enabled = whole.Enabled = volumeBox.Enabled = sizeBox.Enabled = !busy;
-            empty.Text = !Native.Uefi && list.Items.Count > 0 ? "" : usable && list.Items.Count == 0 ? Disks.NothingToOffer(excluded, Where) : "";
+            empty.Text = list.Items.Count > 0 ? "" : reading > 0 ? L.T("Looking at the drives of this PC...") : usable ? Disks.NothingToOffer(excluded, Where) : "";
 
             // what is going to happen, on the black panel
             // (what cannot be done yet is all that it says then)
@@ -1021,6 +1081,8 @@ namespace Hades.Installer
             public Keep Keep = new Keep(); // what must not be erased, on those disks
             public long Spare;
             public List<DiskInfo> Diagnostics = new List<DiskInfo>(); // those whose Hades has its diagnostics on
+            public bool Bios;          // that PC starts by BIOS
+            public bool Slowly;        // read them off the thread of the window, as those of this PC
             public List<DiskInfo> Secure = new List<DiskInfo>();      // those whose Hades has its certificate of Secure Boot
             public Enroll.Look Look = new Enroll.Look();               // what the PC says (BitLocker, the CA of Microsoft)
         }

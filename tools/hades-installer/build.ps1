@@ -20,7 +20,7 @@ $product = 'AssemblyInfo.cs', 'Model.cs', 'Image.cs', 'BootMenus.cs', 'Diagnosti
            'WindowWork.cs', 'WindowAsk.cs', 'WindowDone.cs', 'FirmwareBoot.cs', 'Program.cs',
            'Texts.cs', 'Ids.cs', 'DriveSecret.cs'
 $tests = 'TestVectors.cs', 'SecureBootTests.cs', 'SecureBootCapture.cs', 'SecureBootVhd.cs', 'Tests.cs', 'BootTests.cs', 'VhdTest.cs',
-         'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs', 'IdsTests.cs', 'DriveVectors.cs', 'DriveTests.cs', 'SameTests.cs',
+         'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs', 'IdsTests.cs', 'DriveVectors.cs', 'DriveTests.cs', 'SameTests.cs', 'WindowTests.cs',
          'WindowForTests.cs'
 # The sources are UTF-8 without a byte order mark: /codepage says so, or the accents and quotes of the texts
 # would depend on what the compiler guesses.

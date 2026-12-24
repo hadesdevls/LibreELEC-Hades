@@ -101,5 +101,9 @@ namespace Hades.Installer
         public bool RestartOffered { get { return railRestart.Visible && railRestart.Enabled; } }
         public bool DoneRestartOffered { get { return donePanel.Visible && doneRestart.Visible && doneRestart.Enabled; } }
         public string StatusText { get { return status; } }
+        // what is in the place of the list when it is empty; and what is said on a PC that starts by BIOS, with the internal disks off
+        public string EmptyText { get { return empty.Text; } }
+        public string HintText { get { return hint.Visible ? hint.Text : ""; } }
+        public bool InsideOff { get { return !inside.Enabled; } }
     }
 }

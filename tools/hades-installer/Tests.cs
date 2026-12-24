@@ -397,12 +397,13 @@ namespace Hades.Installer
             try
             {
                 // (the mutation tests of Secure Boot run only its part: HADES_SELFTEST_ONLY=secureboot; those of the disks and of
-                // the image that is held, and those of what vouches for an image: disks, channel; those of what is written: same)
+                // the image that is held, and those of what vouches for an image: disks, channel; those of what is written: same; those of the window: look)
                 string only = Environment.GetEnvironmentVariable("HADES_SELFTEST_ONLY");
-                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same")
+                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same" || only == "look")
                 {
                     if (only == "secureboot") SecureBootParts(directory, realImage);
                     if (only == "same") SameAsBefore(directory);
+                    if (only == "look") Look(directory);
                     if (only == "disks")
                     {
                         Classification(null);
@@ -419,6 +420,7 @@ namespace Hades.Installer
                     return failures;
                 }
                 SameAsBefore(directory);
+                Look(directory);
                 Languages();
                 FitRule(directory);
                 long[] hideAt;
@@ -2249,7 +2251,7 @@ namespace Hades.Installer
             // in the folders "en" and "es"; the others in "en-150", "en-200", "en-dark" and so on. The scale is the one
             // that is drawn: what the display has is not asked.
             Ui.FixedScale = true;
-            var sets = new[] { new { Name = "", Scale = 1f, Dark = false }, new { Name = "-125", Scale = 1.25f, Dark = false },
+            var sets = new[] { new { Name = "", Scale = 1f, Dark = false }, new { Name = "-contrast", Scale = 1f, Dark = false }, new { Name = "-125", Scale = 1.25f, Dark = false },
                                new { Name = "-150", Scale = 1.5f, Dark = false }, new { Name = "-200", Scale = 2f, Dark = false },
                                new { Name = "-dark", Scale = 1f, Dark = true } };
             // (HADES_CAPTURE_ONLY=de,fr-125,...: only those folders, and those of English that fit.txt compares them with; to look
@@ -2260,9 +2262,11 @@ namespace Hades.Installer
             {
                 Ui.Scale = set.Scale;
                 Ui.Dark = set.Dark;
+                Ui.FixedContrast = set.Name == "-contrast"; // (the colours of Windows: once is enough, in English)
                 foreach (string language in L.Codes)
                 {
                     string folder = language + set.Name;
+                    if (Ui.FixedContrast && language != "en") continue;
                     if (wanted != null && !wanted.Contains(folder) &&
                         (language != "en" || !wanted.Exists(w => w.Length > 0 && w.EndsWith(set.Name, StringComparison.Ordinal) &&
                                                                  Array.IndexOf(L.Codes, w.Substring(0, w.Length - set.Name.Length)) >= 0)))
@@ -2271,6 +2275,7 @@ namespace Hades.Installer
                     CaptureIn(Path.Combine(directory, folder), image);
                 }
             }
+            Ui.FixedContrast = false;
             ImageFile.Release(); // a window may still hold the last image it was given
             foreach (string f in new[] { captureSecureImage.Path, captureSecureImage.Path + ".sha256" }) File.Delete(f);
             captureFailures += Fits(directory);

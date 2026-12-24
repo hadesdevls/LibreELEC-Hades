@@ -179,6 +179,11 @@ namespace Hades.Installer
                 under += label + 4 + 32 + 10;
             }
             // (that of each: Visible says no too while the page is not on show)
+            hint.Visible = !Uefi;
+            hint.Font = Ui.F(15f);
+            hint.ForeColor = Ui.Soft;
+            int hinted = Uefi ? 0 : T(hint, 18, 0, Main - 36, 20);
+            if (hinted > 0) under += hinted + 6;
             LinkLabel[] links = internalPlace ? new[] { missing, details, remove } : has ? new[] { missing, remove } : new[] { missing };
             int rows = Links(18, 0, Main - 36 - 60, links);
             int foot = Math.Max(40, rows + 4) + 12;
@@ -215,6 +220,7 @@ namespace Hades.Installer
                 R(sizeBox, 372, at, 96, 32);
                 R(sizeUnit, 476, at + 4, 80, 24);
             }
+            if (hinted > 0) R(hint, 18, at, Main - 36, hinted + 1);
             Links(18, room - foot + 8, Main - 36 - 60, links);
             R(refresh, Main - 14 - 40, room - 12 - 40, 40, 40);
             y += room + 12;
