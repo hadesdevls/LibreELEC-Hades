@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 7 Dec 2026 21:18:58 +0000
+Subject: [PATCH] [VideoPlayer] Save a disc closed for another video as the
+ title played
+
+A video started while another plays opens in place. The disc closed
+there was saved under the path it was opened with, which for a disc
+played through its menu is bluray://.../menu, so a library item was
+moved onto that file. Find the title played first, as a stop does.
+
+A Blu-ray opened on one of its playlists already names its title, and
+leaving it in place, as a seek into another part of a disc stack does,
+isn't its end. It is saved as before, not judged stopped or finished.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 51cb1cf75c8baefffa5021ecf78742c11647902f)
+
+Hades: the same change; what this playback found of the HDR of its video
+goes with it, and a file whose input was never opened is saved as before.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 82 +++++++++++++++-----------
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  5 ++
+ 2 files changed, 54 insertions(+), 33 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 8b1f381f012179323274e2a8775dbb2215b8c060..5e2c22f740f4f5ce395b754861d4ffcf34ebe536 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -137,6 +137,14 @@ bool IsKnownLanguage(const CLanguageTag& language)
+   return !language.IsUndetermined();
+ }
+ 
++//! A Blu-ray opened on one of its playlists, not its menu, names the title it plays. So does a
++//! playlist file opened directly, which CDVDInputStreamBluray plays as that title.
++bool IsBlurayPlaylist(const std::string& path)
++{
++  return (URIUtils::IsBlurayPath(path) && !URIUtils::IsBlurayMenuPath(path)) ||
++         URIUtils::HasExtension(path, ".mpls");
++}
++
+ /*!
+  * \brief Hades: one line, where a variety of a language is wanted (castellano or latino...), with
+  *        the variety of the stream chosen and what decided it
+@@ -4720,40 +4728,19 @@ void CVideoPlayer::SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int
+     player->SendMessage(std::move(pMsg), 0);
+ }
+ 
+-void CVideoPlayer::OnExit()
++void CVideoPlayer::UpdateClosingItem(CFileItem& item, bool& closed)
+ {
+-  CLog::Log(LOGINFO, "CVideoPlayer::OnExit()");
+-  m_speechSync->Stop(); // (Hades: the speech sync of subtitles ends with the playback)
+-  m_seekPending->Clear(); // (Hades)
+-  DropSeekLeftOut("playback stopped"); // (Hades)
+-  // Hades: the most the subtitle packets kept for a switch of stream took (CSubtitleTrackMemory)
+-  if (m_subtitleTracks.PeakBytes() > 0)
+-    CLog::Log(LOGINFO,
+-              "CVideoPlayer: the subtitle packets kept for a switch of stream took at most {} KiB "
+-              "(of {} KiB allowed)",
+-              m_subtitleTracks.PeakBytes() / 1024, CSubtitleTrackMemory::MAX_BYTES / 1024);
+-  m_subtitleTracks.Reset();
+-  m_subtitleTracks.ResetPeak();
+-
+-  // set event to inform openfile something went wrong in case openfile is still waiting for this event
+-  SetCaching(CACHESTATE_DONE);
+-
+-  // close each stream
+-  if (!m_bAbortRequest)
+-    CLog::Log(LOGINFO, "VideoPlayer: eof, waiting for queues to empty");
+-
+-  CFileItem fileItem(m_item);
+-  UpdateFileItemStreamDetails(fileItem, UpdateStreamDetails::UPDATE_IF_FLAGGED);
++  UpdateFileItemStreamDetails(item, UpdateStreamDetails::UPDATE_IF_FLAGGED);
+ 
+   // For blurays/DVDs played through the menu, the last stream may not be the main title
+   // In which case get the main title stream details
+-  // If we determine it was stopped in a menu then m_bCloseRequest should be false (and the OnPlaybackEnded routines triggered)
++  // If we determine it was stopped in a menu then closed should be false (and the OnPlaybackEnded routines triggered)
+   //  and m_State can be set to show we are finished (so a bookmark isn't created) by setting time to timeMax
+   // If we decide nothing was played then the state is cleared
+   // For other input streams no action is taken (as NONE is returned by the default virtual function)
+   constexpr double STREAM_FINISHED{std::numeric_limits<double>::max()};
+   const CDVDInputStream::UpdateState updateState{
+-      m_pInputStream->UpdateItemFromSavedStates(fileItem, m_State.time, m_bCloseRequest)};
++      m_pInputStream->UpdateItemFromSavedStates(item, m_State.time, closed)};
+   switch (updateState)
+   {
+     using enum CDVDInputStream::UpdateState;
+@@ -4774,11 +4761,37 @@ void CVideoPlayer::OnExit()
+                      !m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD);
+ #if defined(HAVE_LIBBLURAY)
+   if (const auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream))
+-    videoOfItem = videoOfItem && fileItem.GetProperty("bluray_playlist").asInteger(-1) ==
++    videoOfItem = videoOfItem && item.GetProperty("bluray_playlist").asInteger(-1) ==
+                                      static_cast<int64_t>(bluray->GetPlaylist());
+ #endif
+   if (videoOfItem)
+-    AttachPlayedVideo(fileItem);
++    AttachPlayedVideo(item);
++}
++
++void CVideoPlayer::OnExit()
++{
++  CLog::Log(LOGINFO, "CVideoPlayer::OnExit()");
++  m_speechSync->Stop(); // (Hades: the speech sync of subtitles ends with the playback)
++  m_seekPending->Clear(); // (Hades)
++  DropSeekLeftOut("playback stopped"); // (Hades)
++  // Hades: the most the subtitle packets kept for a switch of stream took (CSubtitleTrackMemory)
++  if (m_subtitleTracks.PeakBytes() > 0)
++    CLog::Log(LOGINFO,
++              "CVideoPlayer: the subtitle packets kept for a switch of stream took at most {} KiB "
++              "(of {} KiB allowed)",
++              m_subtitleTracks.PeakBytes() / 1024, CSubtitleTrackMemory::MAX_BYTES / 1024);
++  m_subtitleTracks.Reset();
++  m_subtitleTracks.ResetPeak();
++
++  // set event to inform openfile something went wrong in case openfile is still waiting for this event
++  SetCaching(CACHESTATE_DONE);
++
++  // close each stream
++  if (!m_bAbortRequest)
++    CLog::Log(LOGINFO, "VideoPlayer: eof, waiting for queues to empty");
++
++  CFileItem fileItem(m_item);
++  UpdateClosingItem(fileItem, m_bCloseRequest);
+ 
+   CloseStream(m_CurrentAudio, !m_bAbortRequest);
+   // Hades: whether the file has a video stream, for the wait for its last pictures below
+@@ -4908,12 +4921,15 @@ void CVideoPlayer::HandleMessages()
+ 
+       IPlayerCallback *cb = &m_callback;
+       CFileItem fileItem(m_item);
+-      UpdateFileItemStreamDetails(fileItem, UpdateStreamDetails::UPDATE_IF_FLAGGED);
+-      // Hades: what this playback found of the HDR of its video, for the library (as in
+-      // OnExit(); the playlist of a disc is not resolved here, so not of a disc)
+-      if (m_pInputStream && !m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) &&
+-          !m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY))
+-        AttachPlayedVideo(fileItem);
++      // Leaving a playlist here isn't its end, eg. a seek into another part of a disc stack, so it
++      // is saved as opened and not judged stopped or finished
++      if (!m_pInputStream || IsBlurayPlaylist(fileItem.GetDynPath()))
++        UpdateFileItemStreamDetails(fileItem, UpdateStreamDetails::UPDATE_IF_FLAGGED);
++      else
++      {
++        bool closed{true};
++        UpdateClosingItem(fileItem, closed);
++      }
+       CVideoSettings vs = m_processInfo->GetVideoSettings();
+       m_outboundEvents->Submit([=]() {
+         cb->StoreVideoSettings(fileItem, vs);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index c3b7a598bbfd7842b77f2e54d0cac0561e259dfe..6239ff1dc276fa98ea86633d667cf51243c1b0a1 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -736,6 +736,11 @@ protected:
+    *        details that the library keeps of it (video/PlayedVideoHdr.h)
+    */
+   void AttachPlayedVideo(CFileItem& item) const;
++  /*!
++   * \brief Turns the closing \p item into what is saved for it, for a disc played through its menu
++   * the main title played.
++   */
++  void UpdateClosingItem(CFileItem& item, bool& closed);
+   int GetPreviousChapter();
+   //! Hades: the chapter before, from the one asked for while a step to it is under way
+   //! (m_chapterTarget), else GetPreviousChapter()
