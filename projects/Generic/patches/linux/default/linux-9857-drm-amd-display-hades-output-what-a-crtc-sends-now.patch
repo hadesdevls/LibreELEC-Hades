@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:11:28 +0000
+Subject: [PATCH] drm/amd/display: hades_output, what a CRTC sends now
+
+The file of drm_dvbridge_output.h, for amdgpu: the encoding, the depth
+and the range of the stream of the CRTC, and the packets of the pipe that
+drives it (encoder_info_frame), which are the ones that DC gave the
+stream encoder. Through a converter from DisplayPort to HDMI the
+InfoFrames of the tunnel go as SDPs in other slots: they are known by
+their type, not by the slot.
+
+It takes the lock of the CRTC, and dc_lock while it copies from the
+packets; not that of the mode configuration, which amdgpu_current_bpc
+takes and which is held while an EDID is read. It is 0444, so that a
+kernel that is locked down opens it. A CRTC without a stream answers
+ENODEV.
+---
+ .../amd/display/amdgpu_dm/amdgpu_dm_debugfs.c | 138 ++++++++++++++++++
+ 1 file changed, 138 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_debugfs.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_debugfs.c
+index 36f32ed..9bfaea0 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_debugfs.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_debugfs.c
+@@ -27,6 +27,7 @@
+ #include <linux/string_helpers.h>
+ #include <linux/uaccess.h>
+ #include <media/cec-notifier.h>
++#include <drm/drm_dvbridge_output.h> /* Hades */
+ 
+ #include "dc.h"
+ #include "amdgpu.h"
+@@ -1188,6 +1189,140 @@ unlock:
+ }
+ DEFINE_SHOW_ATTRIBUTE(amdgpu_current_colorspace);
+ 
++/*
++ * Hades: a packet that DC gave the stream encoder: an HDMI InfoFrame has its type and its length in
++ * the header and a checksum before its payload; an InfoFrame SDP of DisplayPort has its type in the
++ * second byte of the header and its version and its length before its payload
++ */
++static void hades_output_packet(struct drm_dvbridge_output *output,
++				const struct dc_info_packet *packet)
++{
++	if (!packet->valid)
++		return;
++	if (packet->hb0 >= 0x80)
++		drm_dvbridge_output_packet(output, packet->hb0, &packet->sb[1],
++					   min_t(size_t, packet->hb2, sizeof(packet->sb) - 1));
++	else if (packet->hb1 >= 0x80)
++		drm_dvbridge_output_packet(output, packet->hb1, &packet->sb[2],
++					   min_t(size_t, packet->sb[1], sizeof(packet->sb) - 2));
++}
++
++/*
++ * Hades: what the CRTC sends now (drm_dvbridge_output.h).
++ * Example usage: cat /sys/kernel/debug/dri/0/crtc-0/hades_output
++ */
++static int hades_output_show(struct seq_file *m, void *data)
++{
++	struct drm_crtc *crtc = m->private;
++	struct amdgpu_display_manager *dm = &drm_to_adev(crtc->dev)->dm;
++	const struct encoder_info_frame *info = NULL;
++	const struct dc_stream_state *stream = NULL;
++	enum drm_dvbridge_output_format format;
++	struct drm_dvbridge_output output;
++	const struct pipe_ctx *pipe;
++	unsigned int bpc;
++	bool limited;
++	char line[160];
++	int ret, i;
++
++	ret = drm_modeset_lock_single_interruptible(&crtc->mutex);
++	if (ret)
++		return ret;
++	if (crtc->state)
++		stream = to_dm_crtc_state(crtc->state)->stream;
++	if (!stream) {
++		ret = -ENODEV;
++		goto unlock_crtc;
++	}
++
++	switch (stream->timing.pixel_encoding) {
++	case PIXEL_ENCODING_RGB:
++		format = DRM_DVBRIDGE_OUTPUT_RGB;
++		break;
++	case PIXEL_ENCODING_YCBCR444:
++		format = DRM_DVBRIDGE_OUTPUT_YCBCR444;
++		break;
++	case PIXEL_ENCODING_YCBCR422:
++		format = DRM_DVBRIDGE_OUTPUT_YCBCR422;
++		break;
++	case PIXEL_ENCODING_YCBCR420:
++		format = DRM_DVBRIDGE_OUTPUT_YCBCR420;
++		break;
++	default:
++		ret = -ENODEV;
++		goto unlock_crtc;
++	}
++
++	switch (stream->timing.display_color_depth) {
++	case COLOR_DEPTH_666:
++		bpc = 6;
++		break;
++	case COLOR_DEPTH_888:
++		bpc = 8;
++		break;
++	case COLOR_DEPTH_101010:
++		bpc = 10;
++		break;
++	case COLOR_DEPTH_121212:
++		bpc = 12;
++		break;
++	case COLOR_DEPTH_161616:
++		bpc = 16;
++		break;
++	default:
++		ret = -ENODEV;
++		goto unlock_crtc;
++	}
++
++	/*
++	 * the matrix of every YCbCr output of DC is in limited range (output_csc_matrix), that of
++	 * COLOR_SPACE_YCBCR709 too, which is the usual one: its names with LIMITED are of Y alone
++	 */
++	switch (stream->output_color_space) {
++	case COLOR_SPACE_SRGB_LIMITED:
++	case COLOR_SPACE_2020_RGB_LIMITEDRANGE:
++		limited = true;
++		break;
++	case COLOR_SPACE_2020_YCBCR_FULL:
++		limited = false;
++		break;
++	default:
++		limited = format != DRM_DVBRIDGE_OUTPUT_RGB;
++		break;
++	}
++	drm_dvbridge_output_init(&output, format, bpc, limited);
++
++	/* the packets are those of the pipe that drives the stream, as DC made them for it */
++	mutex_lock(&dm->dc_lock);
++	for (i = 0; i < MAX_PIPES; i++) {
++		pipe = &dm->dc->current_state->res_ctx.pipe_ctx[i];
++		if (pipe->stream == stream && !pipe->top_pipe && !pipe->prev_odm_pipe) {
++			info = &pipe->stream_res.encoder_info_frame;
++			break;
++		}
++	}
++	if (info) {
++		hades_output_packet(&output, &info->avi);
++		hades_output_packet(&output, &info->vendor);
++		hades_output_packet(&output, &info->hdr10plus);
++		hades_output_packet(&output, &info->hdrsmd);
++		if (info->vsc.valid && info->vsc.hb2 >= 5)
++			output.vsc = info->vsc.sb[16] & 0xf;
++		drm_dvbridge_output_line(&output, line, sizeof(line));
++	} else {
++		ret = -ENODEV;
++	}
++	mutex_unlock(&dm->dc_lock);
++	if (!ret)
++		seq_puts(m, line);
++
++unlock_crtc:
++	drm_modeset_unlock(&crtc->mutex);
++
++	return ret;
++}
++DEFINE_SHOW_ATTRIBUTE(hades_output);
++
+ 
+ /*
+  * Example usage:
+@@ -4243,6 +4378,9 @@ void crtc_debugfs_init(struct drm_crtc *crtc)
+ 			    crtc, &amdgpu_current_bpc_fops);
+ 	debugfs_create_file("amdgpu_current_colorspace", 0644, crtc->debugfs_entry,
+ 			    crtc, &amdgpu_current_colorspace_fops);
++	/* Hades */
++	debugfs_create_file(DRM_DVBRIDGE_OUTPUT_FILE, 0444, crtc->debugfs_entry, crtc,
++			    &hades_output_fops);
+ }
+ 
+ /*

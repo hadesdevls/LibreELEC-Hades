@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:11:28 +0000
+Subject: [PATCH] drm/i915/display: hades_output, what a CRTC sends now
+
+The file of drm_dvbridge_output.h, for i915 and xe: the output format,
+the depth and the range of the state of the CRTC, and the AVI, vendor,
+HDR10+ and DRM InfoFrames and the VSC SDP that its configuration has on,
+packed as the port is given them.
+
+It takes the lock of the CRTC, as i915_current_bpc does, and is 0444, so
+that a kernel that is locked down opens it. A CRTC that is off answers
+ENODEV.
+---
+ .../drm/i915/display/intel_display_debugfs.c  | 96 +++++++++++++++++++
+ 1 file changed, 96 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_debugfs.c b/drivers/gpu/drm/i915/display/intel_display_debugfs.c
+index 3e302f2..f6be4ef 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_debugfs.c
++++ b/drivers/gpu/drm/i915/display/intel_display_debugfs.c
+@@ -9,6 +9,7 @@
+ 
+ #include <drm/drm_debugfs.h>
+ #include <drm/drm_drv.h>
++#include <drm/drm_dvbridge_output.h> /* Hades */
+ #include <drm/drm_edid.h>
+ #include <drm/drm_file.h>
+ #include <drm/drm_fourcc.h>
+@@ -42,6 +43,7 @@
+ #include "intel_fbdev.h"
+ #include "intel_hdcp.h"
+ #include "intel_hdmi.h"
++#include "intel_hdr10plus.h" /* Hades */
+ #include "intel_hotplug.h"
+ #include "intel_link_bw.h"
+ #include "intel_panel.h"
+@@ -1248,6 +1250,98 @@ static int i915_current_bpc_show(struct seq_file *m, void *data)
+ }
+ DEFINE_SHOW_ATTRIBUTE(i915_current_bpc);
+ 
++/* Hades: a packet of the configuration that is on, as the port sends it; NULL when it is off */
++static const u8 *hades_output_infoframe(const struct intel_crtc_state *crtc_state,
++					unsigned int type, const union hdmi_infoframe *frame,
++					u8 *buf, size_t size, ssize_t *len)
++{
++	if (!(crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(type)))
++		return NULL;
++	*len = hdmi_infoframe_pack_only(frame, buf, size);
++	return *len > HDMI_INFOFRAME_HEADER_SIZE ? buf + HDMI_INFOFRAME_HEADER_SIZE : NULL;
++}
++
++/*
++ * Hades: what the CRTC sends now (drm_dvbridge_output.h).
++ * Example usage: cat /sys/kernel/debug/dri/0/crtc-0/hades_output
++ */
++static int hades_output_show(struct seq_file *m, void *data)
++{
++	struct intel_crtc *crtc = m->private;
++	const struct intel_crtc_state *crtc_state;
++	enum drm_dvbridge_output_format format;
++	struct drm_dvbridge_output output;
++	u8 avi[VIDEO_DIP_DATA_SIZE], vendor[VIDEO_DIP_DATA_SIZE];
++	const u8 *payload;
++	char line[160];
++	ssize_t len;
++	int ret;
++
++	ret = drm_modeset_lock_single_interruptible(&crtc->base.mutex);
++	if (ret)
++		return ret;
++
++	crtc_state = to_intel_crtc_state(crtc->base.state);
++	if (!crtc_state->hw.active) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++
++	switch (crtc_state->output_format) {
++	case INTEL_OUTPUT_FORMAT_YCBCR420:
++		format = DRM_DVBRIDGE_OUTPUT_YCBCR420;
++		break;
++	case INTEL_OUTPUT_FORMAT_YCBCR444:
++		format = DRM_DVBRIDGE_OUTPUT_YCBCR444;
++		break;
++	default:
++		format = DRM_DVBRIDGE_OUTPUT_RGB;
++		break;
++	}
++	/* (limited_color_range is of RGB alone: every YCbCr output of i915 is in limited range) */
++	drm_dvbridge_output_init(&output, format, crtc_state->pipe_bpp / 3,
++				 format != DRM_DVBRIDGE_OUTPUT_RGB ||
++				 crtc_state->limited_color_range);
++
++	payload = hades_output_infoframe(crtc_state, HDMI_INFOFRAME_TYPE_AVI,
++					 &crtc_state->infoframes.avi, avi, sizeof(avi), &len);
++	if (payload)
++		drm_dvbridge_output_packet(&output, HDMI_INFOFRAME_TYPE_AVI, payload,
++					   len - HDMI_INFOFRAME_HEADER_SIZE);
++	/* (HDR10+ has the slot of the vendor InfoFrame where it is on: intel_hdr10plus.h) */
++	if (intel_hdr10plus_active(crtc_state->infoframes.hdr10plus)) {
++		drm_dvbridge_output_packet(&output, HDMI_INFOFRAME_TYPE_VENDOR,
++					   crtc_state->infoframes.hdr10plus +
++					   HDMI_INFOFRAME_HEADER_SIZE,
++					   DRM_HDR10PLUS_INFOFRAME_SIZE - HDMI_INFOFRAME_HEADER_SIZE);
++	} else {
++		payload = hades_output_infoframe(crtc_state, HDMI_INFOFRAME_TYPE_VENDOR,
++						 &crtc_state->infoframes.hdmi, vendor,
++						 sizeof(vendor), &len);
++		if (payload)
++			drm_dvbridge_output_packet(&output, HDMI_INFOFRAME_TYPE_VENDOR, payload,
++						   len - HDMI_INFOFRAME_HEADER_SIZE);
++	}
++	/* (in the DIP of the gamut metadata on DisplayPort, and on HDMI where it has no own one) */
++	if (crtc_state->infoframes.enable &
++	    (intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_DRM) |
++	     intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)))
++		output.eotf = crtc_state->infoframes.drm.drm.eotf;
++	/* (a VSC SDP before revision 5 is for PSR and says nothing of the colour) */
++	if ((crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(DP_SDP_VSC)) &&
++	    crtc_state->infoframes.vsc.revision >= 5)
++		output.vsc = crtc_state->infoframes.vsc.colorimetry;
++
++	drm_dvbridge_output_line(&output, line, sizeof(line));
++	seq_puts(m, line);
++
++unlock:
++	drm_modeset_unlock(&crtc->base.mutex);
++
++	return ret;
++}
++DEFINE_SHOW_ATTRIBUTE(hades_output);
++
+ /* Pipe may differ from crtc index if pipes are fused off */
+ static int intel_crtc_pipe_show(struct seq_file *m, void *unused)
+ {
+@@ -1389,6 +1483,8 @@ void intel_crtc_debugfs_add(struct intel_crtc *crtc)
+ 
+ 	debugfs_create_file("i915_current_bpc", 0444, root, crtc,
+ 			    &i915_current_bpc_fops);
++	/* Hades */
++	debugfs_create_file(DRM_DVBRIDGE_OUTPUT_FILE, 0444, root, crtc, &hades_output_fops);
+ 	debugfs_create_file("i915_pipe", 0444, root, crtc,
+ 			    &intel_crtc_pipe_fops);
+ }

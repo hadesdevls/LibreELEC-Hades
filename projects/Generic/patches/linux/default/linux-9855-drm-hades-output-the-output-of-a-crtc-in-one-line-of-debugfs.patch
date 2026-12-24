@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:11:28 +0000
+Subject: [PATCH] drm: hades_output, the output of a CRTC in one line of
+ debugfs
+
+Kodi of LibreELEC Hades says in its player information what goes out to
+the display. Of amdgpu, i915 and xe it could read the depth alone
+(amdgpu_current_bpc, i915_current_bpc) and, for HDR, the format that a
+check of the driver had answered (DVBRIDGE_LINK_FORMAT). The format of
+SDR, the colorimetry, the range and the kind of signal were what Kodi had
+asked for, not what the driver sends.
+
+The InfoFrame files that DRM has in debugfs belong to the connectors that
+use its HDMI state helpers, which none of these drivers does.
+
+This is the common half of a new file, hades_output, in the debugfs
+directory of each CRTC: one line with the format, the depth, the
+colorimetry, the range and the kind of signal. The last three are taken
+from the bytes of the packets that go out, by their InfoFrame type, so
+that both drivers and both kinds of link are read in one way. The next
+two patches make the file for i915 and xe, and for amdgpu.
+
+The line is made when somebody reads the file. No commit does anything
+for it.
+---
+ include/drm/drm_dvbridge_output.h | 264 ++++++++++++++++++++++++++++++
+ 1 file changed, 264 insertions(+)
+ create mode 100644 include/drm/drm_dvbridge_output.h
+
+diff --git a/include/drm/drm_dvbridge_output.h b/include/drm/drm_dvbridge_output.h
+new file mode 100644
+index 0000000..ed041e6
+--- /dev/null
++++ b/include/drm/drm_dvbridge_output.h
+@@ -0,0 +1,264 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * hades_output: what a CRTC sends its display now, in one line of a file of its debugfs directory
++ * (amdgpu, i915 and xe), for SDR as for HDR:
++ *
++ *   format=ycbcr422 bpc=12 colorimetry=bt2020 range=limited signal=pq avi=ycbcr422/limited
++ *
++ * It is what the driver programmed, not what was asked of it: the pixel format, the depth and the
++ * range are those of the state of the CRTC, and the colorimetry and the kind of signal are read
++ * from the bytes of the packets that go with the picture. avi is what the AVI InfoFrame says of the
++ * format and of the range: a display goes by it, and in the tunnel (drm_dvbridge.h,
++ * drm_dvbridge_ll.h, drm_dvbridge_hdr10t.h) it is not what the link carries.
++ *
++ * The line is made when the file is read, and only then: no commit does anything for it. The file
++ * is 0444, so that a kernel that is locked down opens it too (debugfs_locked_down()). Nothing in
++ * the kernel reads it: it is for user space, which can say on screen and in its log what goes out.
++ *
++ * Nothing here touches a kernel object, so that a test can build it on the host.
++ */
++#ifndef __DRM_DVBRIDGE_OUTPUT_H__
++#define __DRM_DVBRIDGE_OUTPUT_H__
++
++#ifdef __KERNEL__
++#include <linux/kernel.h>
++#include <linux/sprintf.h>
++#include <linux/types.h>
++#endif
++
++#define DRM_DVBRIDGE_OUTPUT_FILE "hades_output"
++
++enum drm_dvbridge_output_format {
++	DRM_DVBRIDGE_OUTPUT_RGB,
++	DRM_DVBRIDGE_OUTPUT_YCBCR444,
++	DRM_DVBRIDGE_OUTPUT_YCBCR422,
++	DRM_DVBRIDGE_OUTPUT_YCBCR420,
++};
++
++struct drm_dvbridge_output {
++	enum drm_dvbridge_output_format format;	/* on the link */
++	unsigned int bpc;
++	bool limited;		/* the range of the picture on the link */
++	const u8 *avi;		/* the payload of the AVI InfoFrame, PB1 first; NULL: none */
++	size_t avi_size;
++	int vsc;		/* the colorimetry of the VSC SDP (DisplayPort); -1: none */
++	int eotf;		/* of the HDR static metadata; -1: none */
++	bool dolby;		/* a vendor InfoFrame that says Dolby Vision */
++	bool hdr10plus;		/* the vendor InfoFrame of HDR10+ */
++};
++
++static inline void drm_dvbridge_output_init(struct drm_dvbridge_output *o,
++					    enum drm_dvbridge_output_format format,
++					    unsigned int bpc, bool limited)
++{
++	o->format = format;
++	o->bpc = bpc;
++	o->limited = limited;
++	o->avi = NULL;
++	o->avi_size = 0;
++	o->vsc = -1;
++	o->eotf = -1;
++	o->dolby = false;
++	o->hdr10plus = false;
++}
++
++/*
++ * A packet that goes out, whatever slot of the hardware has it, as an InfoFrame of HDMI or as the
++ * same one in an SDP of DisplayPort: its InfoFrame type and its payload, from PB1 (without the
++ * checksum). The payload stays where it is until the line is made.
++ *
++ * Dolby Vision is the vendor InfoFrame of Dolby with its signal bit (PB4, bit 1), or that of HDMI
++ * 1.4b with the 24 bytes that only Dolby Vision gives it (drivers/video/hdmi.c).
++ */
++static inline void drm_dvbridge_output_packet(struct drm_dvbridge_output *o, unsigned int type,
++					      const u8 *payload, size_t size)
++{
++	u32 oui;
++
++	switch (type) {
++	case 0x82:
++		if (size >= 5) {
++			o->avi = payload;
++			o->avi_size = size;
++		}
++		break;
++	case 0x87:
++		if (size)
++			o->eotf = payload[0] & 7;
++		break;
++	case 0x81:
++		if (size < 4)
++			break;
++		oui = payload[0] | payload[1] << 8 | (u32)payload[2] << 16;
++		if (oui == 0x90848b)
++			o->hdr10plus = true;
++		else if ((oui == 0x00d046 && (payload[3] & 2)) || (oui == 0x000c03 && size == 24))
++			o->dolby = true;
++		break;
++	}
++}
++
++static inline const char *drm_dvbridge_output_format_name(unsigned int format)
++{
++	switch (format) {
++	case DRM_DVBRIDGE_OUTPUT_RGB:
++		return "rgb";
++	case DRM_DVBRIDGE_OUTPUT_YCBCR444:
++		return "ycbcr444";
++	case DRM_DVBRIDGE_OUTPUT_YCBCR422:
++		return "ycbcr422";
++	case DRM_DVBRIDGE_OUTPUT_YCBCR420:
++		return "ycbcr420";
++	default:
++		return "unknown";
++	}
++}
++
++/* Y2 to Y0 of the AVI InfoFrame: 4:2:2 and 4:4:4 are not in the order of the enum */
++static inline const char *drm_dvbridge_output_avi_format(const u8 *avi)
++{
++	switch (avi[0] >> 5) {
++	case 0:
++		return drm_dvbridge_output_format_name(DRM_DVBRIDGE_OUTPUT_RGB);
++	case 1:
++		return drm_dvbridge_output_format_name(DRM_DVBRIDGE_OUTPUT_YCBCR422);
++	case 2:
++		return drm_dvbridge_output_format_name(DRM_DVBRIDGE_OUTPUT_YCBCR444);
++	case 3:
++		return drm_dvbridge_output_format_name(DRM_DVBRIDGE_OUTPUT_YCBCR420);
++	default:
++		return "unknown";
++	}
++}
++
++/* Q1 and Q0 for RGB, YQ1 and YQ0 for YCbCr */
++static inline const char *drm_dvbridge_output_avi_range(const u8 *avi)
++{
++	if (avi[0] >> 5) {
++		switch (avi[4] >> 6) {
++		case 0:
++			return "limited";
++		case 1:
++			return "full";
++		default:
++			return "unknown";
++		}
++	}
++	switch ((avi[2] >> 2) & 3) {
++	case 0:
++		return "default";
++	case 1:
++		return "limited";
++	case 2:
++		return "full";
++	default:
++		return "unknown";
++	}
++}
++
++/* C1 and C0, EC2 to EC0 and, in an InfoFrame of version 4, ACE3 to ACE0 */
++static inline const char *drm_dvbridge_output_avi_colorimetry(const u8 *avi, size_t size)
++{
++	switch (avi[1] >> 6) {
++	case 0:
++		return "default";
++	case 1:
++		return "bt601";
++	case 2:
++		return "bt709";
++	}
++	switch ((avi[2] >> 4) & 7) {
++	case 0:
++		return "xvycc601";
++	case 1:
++		return "xvycc709";
++	case 2:
++		return "sycc601";
++	case 3:
++		return "opycc601";
++	case 4:
++		return "oprgb";
++	case 5:
++		return "bt2020c";
++	case 6:
++		return "bt2020";
++	}
++	/* (without the byte of the ACE bits the display is not told which) */
++	if (size < 14)
++		return "additional";
++	switch (avi[13] >> 4) {
++	case 0:
++		return "p3-d65";
++	case 1:
++		return "p3-dci";
++	default:
++		return "additional";
++	}
++}
++
++/* The low four bits of DB16 of the VSC SDP, whose meaning goes with the pixel format */
++static inline const char *drm_dvbridge_output_vsc_colorimetry(bool rgb, int colorimetry)
++{
++	switch (colorimetry) {
++	case 0:
++		return rgb ? "default" : "bt601";
++	case 1:
++		return rgb ? "rgbwide" : "bt709";
++	case 2:
++		return rgb ? "scrgb" : "xvycc601";
++	case 3:
++		return rgb ? "oprgb" : "xvycc709";
++	case 4:
++		return rgb ? "p3-dci" : "sycc601";
++	case 5:
++		return rgb ? "custom" : "opycc601";
++	case 6:
++		return rgb ? "bt2020" : "bt2020c";
++	case 7:
++		return rgb ? "unknown" : "bt2020";
++	default:
++		return "unknown";
++	}
++}
++
++/* The kind of signal, as the display is told of it. No HDR static metadata is SDR. */
++static inline const char *drm_dvbridge_output_signal(const struct drm_dvbridge_output *o)
++{
++	if (o->dolby)
++		return "dv";
++	switch (o->eotf) {
++	case -1:
++	case 0:
++		return "sdr";
++	case 1:
++		return "hdrgamma";
++	case 2:
++		return o->hdr10plus ? "hdr10plus" : "pq";
++	case 3:
++		return "hlg";
++	default:
++		return "unknown";
++	}
++}
++
++/* The line, with its end; how many bytes it has */
++static inline int drm_dvbridge_output_line(const struct drm_dvbridge_output *o, char *buf,
++					   size_t size)
++{
++	const bool rgb = o->format == DRM_DVBRIDGE_OUTPUT_RGB;
++	const char *colorimetry = "default";
++
++	if (o->avi)
++		colorimetry = drm_dvbridge_output_avi_colorimetry(o->avi, o->avi_size);
++	else if (o->vsc >= 0)
++		colorimetry = drm_dvbridge_output_vsc_colorimetry(rgb, o->vsc);
++
++	return scnprintf(buf, size,
++			 "format=%s bpc=%u colorimetry=%s range=%s signal=%s avi=%s%s%s\n",
++			 drm_dvbridge_output_format_name(o->format), o->bpc, colorimetry,
++			 o->limited ? "limited" : "full", drm_dvbridge_output_signal(o),
++			 o->avi ? drm_dvbridge_output_avi_format(o->avi) : "none",
++			 o->avi ? "/" : "", o->avi ? drm_dvbridge_output_avi_range(o->avi) : "");
++}
++
++#endif /* __DRM_DVBRIDGE_OUTPUT_H__ */
