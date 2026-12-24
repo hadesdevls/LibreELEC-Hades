@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:51 +0000
+Subject: [PATCH] [Hades][DVBridge] Let a scene of HDR10 take its time to
+ change
+
+Within a scene, the mapping rises at once to a brighter light and never
+falls, which is what keeps it steady. The user can now give a time to
+the rise, and let it fall over another. A cut to another scene is still
+taken at once, and with no time given every value is the one of before.
+---
+ tools/dvbridge/dvbridge_measured.c  |  7 +++++++
+ tools/dvbridge/dvbridge_measured.h  |  3 +++
+ tools/dvbridge/dvbridge_scene_map.c | 21 +++++++++++++++++++++
+ tools/dvbridge/dvbridge_scene_map.h | 10 ++++++++++
+ 4 files changed, 41 insertions(+)
+
+diff --git a/tools/dvbridge/dvbridge_measured.c b/tools/dvbridge/dvbridge_measured.c
+index e04f09a6ef21155490bc13d8387a7005e1527522..e1d6449dc534d87b3ae24070bcbbb88b0392a4df 100644
+--- a/tools/dvbridge/dvbridge_measured.c
++++ b/tools/dvbridge/dvbridge_measured.c
+@@ -364,6 +364,12 @@ static bool step(struct dvbridge_measured *m, unsigned i)
+         m->sent.shown_max_pq = shown[1];
+     } else
+         m->sent.shown_max_pq = 0;
++    struct scene own = {0};
++    unsigned alone[3] = {0};
++    scene_add(&own, p, m->p.avg_window);
++    if (own.n)
++        codes(&own, m->p.avg_floor, alone);
++    m->sent.own_max_pq = alone[1];
+     /* what the scene is known to be: so far, and the pictures measured after this one that are of it */
+     struct scene known = m->scene;
+     const float *before = flash ? m->last_grid : p->grid;
+@@ -443,6 +449,7 @@ bool dvbridge_measured_take(struct dvbridge_measured *m, double pts, struct dvbr
+     if (!found) {
+         l1->ahead_n = 0;
+         l1->ahead_cut = false;
++        l1->own_max_pq = 0;
+     }
+     l1->refresh = m->sent.measured && (cut || m->late_cut);
+     if (m->sent.measured)
+diff --git a/tools/dvbridge/dvbridge_measured.h b/tools/dvbridge/dvbridge_measured.h
+index a336518fc7048701f296df3aa0c2fdcdafa2091d..f6b068afcd24b62d42070fdae52d2257213ed35b 100644
+--- a/tools/dvbridge/dvbridge_measured.h
++++ b/tools/dvbridge/dvbridge_measured.h
+@@ -112,6 +112,9 @@ struct dvbridge_measured_l1 {
+      * of a few pictures, or a shot as short). Not in the metadata: for a dynamic target that does not take the
+      * average of such a scene (dvbridge_scene_map.h). */
+     bool ahead_cut;
++    /* Hades: the brightest of the picture taken alone, clamped as max_pq; 0: a black one, or one that was not measured
++     * in time. Not in the metadata: for a mapping that the user lets fall within a scene (dvbridge_scene_map.h). */
++    unsigned own_max_pq;
+ };
+ 
+ struct dvbridge_measured;
+diff --git a/tools/dvbridge/dvbridge_scene_map.c b/tools/dvbridge/dvbridge_scene_map.c
+index e4c7520182989cd8ac0d160aeaeb91dd82c33f18..4cb3f359cc45471cbf178026802cc64ba5230765 100644
+--- a/tools/dvbridge/dvbridge_scene_map.c
++++ b/tools/dvbridge/dvbridge_scene_map.c
+@@ -53,6 +53,9 @@ bool dvbridge_scene_map_next(struct dvbridge_scene_map *s, const struct dvbridge
+     unsigned max_pq = picture->max_pq > 4095 ? 4095 : picture->max_pq;
+     unsigned shown = picture->shown_max_pq > 4095 ? 4095 : picture->shown_max_pq;
+     const bool held_down = max_pq > bound || shown > bound;
++    const bool eases = picture->rise > 0.0f || picture->fall > 0.0f;
++    const bool cut = picture->measured && (picture->refresh || !s->present);
++    const unsigned was = s->max;
+     max_pq = max_pq > bound ? bound : max_pq;
+     shown = shown > bound ? bound : shown;
+     if (picture->measured && (picture->refresh || !s->present)) {
+@@ -106,6 +109,24 @@ bool dvbridge_scene_map_next(struct dvbridge_scene_map *s, const struct dvbridge
+     }
+     if (held_down)
+         s->bounded++;
++    /* (the user's own times: towards the brightest of the scene up to now, or, where it may fall, that of the picture) */
++    if (!eases || cut)
++        s->eased = (float)s->max;
++    else if (picture->seconds > 0.0f) {
++        const unsigned own = picture->own_max_pq > bound ? bound : picture->own_max_pq;
++        /* (a light measured ahead is still risen to over the pictures before it) */
++        float to = picture->fall > 0.0f && s->max <= was ? (own ? (float)own : s->eased) : (float)s->max;
++        const float time = to > s->eased ? picture->rise : picture->fall;
++        if (time > 0.0f)
++            to = s->eased + (to - s->eased) * (1.0f - expf(-3.0f * picture->seconds / time));
++        if (to > s->eased || picture->fall > 0.0f)
++            s->eased = to;
++    }
++    if (eases && s->eased < (float)bound) {
++        s->at_peak = false;
++        *max_out = fmaxf(s->eased, 1.0f) / 4095.0f;
++        return true;
++    }
+     /* (held at the static peak: mapped by the static metadata themselves, not from the code under the peak nor from
+      * the peak converted again: a picture at the film's white is mapped as without the setting, byte for byte) */
+     s->at_peak = s->max >= bound;
+diff --git a/tools/dvbridge/dvbridge_scene_map.h b/tools/dvbridge/dvbridge_scene_map.h
+index 407a89dbea7e7b3937b5e471ed51d7b26885bf71..9dab1fe490207121d8879b4a1d9e49003b7fdd8d 100644
+--- a/tools/dvbridge/dvbridge_scene_map.h
++++ b/tools/dvbridge/dvbridge_scene_map.h
+@@ -37,6 +37,10 @@
+  * With BT.2390, whose curve leaves the picture as mastered up to a knee that is the higher the dimmer the
+  * brightest it maps from, every picture is then mapped at least as near to the master as by the static metadata,
+  * and the lights up to that peak keep their detail as they do with them.
++ * And where the user gives a time to its rise or to its fall within a scene (dvbridge_scene_map_picture::rise and
++ * fall; none: all of the above, to the bit), what the mapping is given eases towards it over that time (95 % of the
++ * way there), a cut being taken at once all the same: a rise with a time leaves a light that comes in above the
++ * display's peak while it lasts, and a fall gives a scene that darkens the light that the display has left for it.
+  * Values are codes of 12-bit PQ (0 to 4095), as level 1 carries them. It holds no GL and allocates nothing. */
+ #include <stdbool.h>
+ 
+@@ -62,6 +66,11 @@ struct dvbridge_scene_map_picture {
+     unsigned ahead_max_pq[DVBRIDGE_SCENE_MAP_AHEAD_MAX];
+     unsigned avg_pq;       /* the average of its scene as measured (dvbridge_measured_l1::avg_pq, codes) */
+     bool ahead_cut;        /* a cut among the pictures measured after it (dvbridge_measured_l1::ahead_cut) */
++    /* the brightest of the picture alone (dvbridge_measured_l1::own_max_pq; 0: not known); how long the rise and the
++     * fall take, in seconds (0: at once, and never within a scene); and the time since the picture before (0: the same
++     * one again) */
++    unsigned own_max_pq;
++    float rise, fall, seconds;
+ };
+ 
+ struct dvbridge_scene_map {
+@@ -73,6 +82,7 @@ struct dvbridge_scene_map {
+                         * a dynamic target (videoscreen.hadeshdr10brightness), which the average moves; that of the
+                         * scene before where this one ends within the pictures measured after its first; always
+                         * below max */
++    float eased;       /* what the mapping was given last, where a time eases it (codes) */
+     unsigned scenes;   /* counts since the last reset, for the log: scenes begun, */
+     unsigned rises;    /* pictures whose brightest rose within a scene with a light on them, */
+     unsigned ramps;    /* pictures whose brightest rose toward a light measured ahead, */
