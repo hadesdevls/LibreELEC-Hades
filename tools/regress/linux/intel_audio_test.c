@@ -34,6 +34,7 @@ enum {
 	AC_PINCAP_HBR = BIT(27), AC_DIG3_ICT = 15, AC_WCAP_STRIPE = BIT(5), PIN_OUT = BIT(6),
 	AC_VERB_GET_PIN_WIDGET_CONTROL, AC_VERB_SET_PIN_WIDGET_CONTROL,
 	AC_VERB_GET_DIGI_CONVERT_1, AC_VERB_SET_DIGI_CONVERT_3, AC_VERB_SET_STRIPE_CONTROL,
+	AC_VERB_GET_STREAM_FORMAT,
 	SILENT_STREAM_I915, SILENT_STREAM_KAE,
 	TGL = 0x80862812, ADLP = 0x8086281c,
 };
@@ -87,6 +88,7 @@ struct hdmi_spec {
 		int (*pin_hbr_setup)(struct hda_codec *, hda_nid_t, int, bool);
 		void (*silent_stream)(void);
 		void (*prepare)(struct hda_codec *, struct hdmi_spec_per_pin *);
+		void (*before_open)(struct hda_codec *);
 		int (*setup_stream)(struct hda_codec *, hda_nid_t, hda_nid_t, int, u32, int);
 	} ops;
 };
@@ -158,6 +160,11 @@ static struct {
 #define intel_not_share_assigned_cvt_nid(...) ((void)hw.no_pin++)
 #define silent_stream_set_kae(c, p, on) ((void)((on) ? hw.enabled++ : hw.disabled++))
 #define usleep_range(...) ((void)hw.waits++)
+/* No port here is behind a converter: converter_layout_test.c has those */
+#define snd_hdac_acomp_hold_output(...) no_converter()
+static inline int no_converter(void) { return -ENODEV; }
+static const bool __attribute__((unused)) converter_layout_hold = true;
+static void __attribute__((unused)) tgl_before_open(struct hda_codec *codec) { }
 
 static void snd_hda_hdmi_setup_audio_infoframe(struct hda_codec *codec,
 					       struct hdmi_spec_per_pin *p, bool non_pcm)
@@ -242,6 +249,8 @@ static unsigned int snd_hda_codec_read(struct hda_codec *codec, int nid, int fla
 {
 	if (verb == AC_VERB_GET_DIGI_CONVERT_1)
 		return hw.digital << 16;
+	if (verb == AC_VERB_GET_STREAM_FORMAT)
+		return hw.format;
 	if (verb != AC_VERB_GET_PIN_WIDGET_CONTROL)
 		abort();
 	if (other_entry() || nid != 5)

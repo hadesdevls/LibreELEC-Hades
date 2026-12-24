@@ -15,6 +15,9 @@
 #   intelhdmi  Check HDMI audio setup and pin encoding on a simulated codec (linux-9894, 9895 and 9903).
 #           Exercise the display driver's HPD, SCDC and
 #           port timing on a system resume, a normal mode change and an input change (linux-9902).
+#   converterlayout  the sound of a Tiger Lake port through a converter to HDMI (linux-9845): the steps of issues 56 and 76
+#                 on a model of the display that stops for good when the layout changes while it sends, what is left
+#                 as it was, the display turned off and on when it stopped all the same, and 27 variants that the test catches
 #   hdmiclock  the pixel clock and the audio clock of HDMI on amdgpu (linux-9850 to 9852): the functions of the driver
 #           that make them (hdmi_clock.py), with every patch of the recipe and without those three, on every mode of
 #           CTA-861 and HDMI at its two rates, in each encoding and depth that TMDS carries: none further from the exact
@@ -86,7 +89,7 @@
 #           such a controller still takes, none of which writes. And the other way: one mutant for each check marked
 #           "raid-check:" in the header, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, hdmiclock, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, converterlayout, hdmiclock, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
 # pconcommon, sealrules and raidrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -159,6 +162,23 @@ stage_displaycodec() {
     rg_item displaycodec PASSED "the display codec that does not answer, and the link at the shutdown of a virtual machine"
   else
     rg_item displaycodec FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
+  fi
+}
+
+stage_converterlayout() {
+  local T=$RG_W/le-converterlayout S=$RG_W/converterlayout L=$RG_W/logs/converterlayout.log tb
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item converterlayout FAILED "no kernel recipe"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item converterlayout FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/sound/hda/codecs/hdmi/'{hdmi,intelhdmi}.c \
+    '*/drivers/gpu/drm/i915/display/intel_audio.c' ||
+    { rg_item converterlayout FAILED "unpack $tb"; return 1; }
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/converter_layout.py" "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] &&
+     [ "$(rg_last "$L")" = 'PASS: the sound of a Tiger Lake port through a converter, 27 variants caught' ]; then
+    rg_item converterlayout PASSED "the sound of a Tiger Lake port through a converter to HDMI"
+  else
+    rg_item converterlayout FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
   fi
 }
 
@@ -752,4 +772,4 @@ stage_raidrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus intelhdmi displaycodec hdmiclock pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules raidrules" "$@"
+rg_main "dcnhdr10plus intelhdmi displaycodec converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules raidrules" "$@"

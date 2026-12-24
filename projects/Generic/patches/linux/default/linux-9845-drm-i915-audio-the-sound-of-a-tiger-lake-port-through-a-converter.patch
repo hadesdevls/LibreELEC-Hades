@@ -1,0 +1,572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:40:05 +0000
+Subject: [PATCH] drm/i915/audio: the sound of a Tiger Lake port through a
+ converter
+
+Issues 56 and 76 of LibreELEC Hades, on a NUC 11 (Tiger Lake), whose HDMI
+socket is a DisplayPort port behind a converter on the board: stereo,
+Dolby Digital and Dolby Digital Plus are heard; with the first stream of
+eight channels, PCM or Dolby TrueHD, there is no sound, and none of any
+kind after it until the PC is started again. Setting the mode again does
+not bring it back, and neither does programming the codec again. Other
+people tell the same of these PCs, with every version of LibreELEC:
+https://forum.libreelec.tv/thread/25434
+https://forum.libreelec.tv/thread/28058
+
+DisplayPort carries up to two channels in one layout and more than two in
+another. Where the layout changes under a port that is sending (it sends
+silence between two streams), the back end of the display audio codec can
+stop for good. It starts again only when the display and its audio part
+lose their power together, and the sound driver holds that power while it
+is in use, also through a mode set.
+
+zhang1yun1 found this on a Core i5-11320H with a CH7218A converter, in a
+patch for flhs0606/LibreELEC-Hades: what register 0x65f20, which Intel
+does not document, reads before and after; that the power has to go; and
+that the port has to stop sending around the change of format. This patch
+is written anew from those findings, does less, and does it in fewer
+places:
+
+- around a change between up to two channels and more, on a Tiger Lake
+  DisplayPort port behind a converter to HDMI, as its DPCD says, the port
+  stops sending: a frame for what is on its way, the change, a frame of
+  silence, the timestamps, and it sends again. That takes 0.14 s, once per
+  change. A change between streams of up to two channels, which works,
+  stays as it was, and so does every other output.
+
+- as a stream is opened, if such a change took place before, the register
+  is read. If the back end stopped all the same, the codec goes to sleep,
+  the display is turned off for 0.4 s and on again, as around a reset of
+  the GPU, and the stream goes on. Not while another stream is open, not
+  twice within ten seconds, and not again if it did not help.
+
+The kernel log says when the first happens and each time that the second
+does, with the value of the register. snd_hda_codec_intelhdmi has the
+parameter converter_layout_hold, true by default, that turns both off.
+
+Tested on a model of the display (tools/regress/linux). Not tried on a PC
+with the problem.
+---
+ drivers/gpu/drm/i915/display/intel_audio.c    | 192 ++++++++++++++++++
+ .../gpu/drm/i915/display/intel_audio_regs.h   |   8 +
+ .../gpu/drm/i915/display/intel_display_core.h |  10 +
+ include/drm/drm_audio_component.h             |  21 ++
+ include/sound/hda_component.h                 |  17 ++
+ sound/hda/codecs/hdmi/hdmi.c                  |   3 +
+ sound/hda/codecs/hdmi/hdmi_local.h            |   3 +
+ sound/hda/codecs/hdmi/intelhdmi.c             |  48 +++++
+ sound/hda/core/component.c                    |  60 ++++++
+ 9 files changed, 362 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/display/intel_audio.c
+index 79c4a06..bf9e52c 100644
+--- a/drivers/gpu/drm/i915/display/intel_audio.c
++++ b/drivers/gpu/drm/i915/display/intel_audio.c
+@@ -36,6 +36,8 @@
+ #include "intel_cdclk.h"
+ #include "intel_crtc.h"
+ #include "intel_de.h"
++#include "intel_display_power.h"
++#include "intel_display_reset.h"
+ #include "intel_display_types.h"
+ #include "intel_display_wa.h"
+ #include "intel_dp.h"
+@@ -1424,6 +1426,193 @@ static int intel_audio_component_get_eld(struct device *kdev, int port,
+ 	return ret;
+ }
+ 
++/*
++ * Hades: the sound of a Tiger Lake DisplayPort port behind a converter to HDMI, such as the HDMI
++ * socket of a NUC 11.
++ *
++ * DisplayPort carries up to two channels in one layout and more than two in another. When the
++ * layout changes under a port that is sending (it sends silence between two streams), the back end
++ * of the display audio codec can stop for good: neither that stream nor any after it is heard, in
++ * any format, whatever the codec is told, and a mode set does not help either. It starts again
++ * when the display and its audio part lose their power together, which so far took a restart of
++ * the PC (issues 56 and 76).
++ *
++ * So the sound driver has the port stop sending around such a change
++ * (intel_audio_component_hold_output()), and asks before each stream whether the back end stopped
++ * all the same (intel_audio_component_output_stuck()); if so, it lets go of the power and has the
++ * display turned off and on (intel_audio_component_restart_output()).
++ *
++ * What the status register means, that the power has to go, and the times come from the work of
++ * zhang1yun1 on a Core i5-11320H with a CH7218A converter.
++ */
++#define TGL_CONVERTER_FRAME_MS		45	/* a frame of 23.976 Hz takes 41.7 ms */
++#define TGL_CONVERTER_OFF_MS		400
++#define TGL_CONVERTER_AGAIN_MS		10000
++
++/* The CRTC whose sound goes out of that port through a converter, or NULL for any other output */
++static struct intel_crtc *tgl_converter_crtc(struct intel_display *display, int port, int pipe,
++					     struct intel_encoder **encoder)
++{
++	const struct intel_audio_state *audio_state;
++	struct intel_crtc *crtc;
++	struct intel_dp *intel_dp;
++
++	lockdep_assert_held(&display->audio.mutex);
++
++	if (!display->platform.tigerlake)
++		return NULL;
++
++	audio_state = find_audio_state(display, port, pipe);
++	if (!audio_state || !audio_state->encoder->base.crtc)
++		return NULL;
++
++	crtc = to_intel_crtc(audio_state->encoder->base.crtc);
++	if (!crtc->config || !intel_crtc_has_dp_encoder(crtc->config))
++		return NULL;
++
++	intel_dp = enc_to_intel_dp(audio_state->encoder);
++	if (!intel_dp || !drm_dp_is_branch(intel_dp->dpcd) ||
++	    (intel_dp->downstream_ports[0] & DP_DS_PORT_TYPE_MASK) != DP_DS_PORT_TYPE_HDMI ||
++	    !intel_dp_has_hdmi_sink(intel_dp))
++		return NULL;
++
++	*encoder = audio_state->encoder;
++	return crtc;
++}
++
++static bool tgl_backend_stopped(struct intel_display *display, u32 *status)
++{
++	*status = intel_de_read(display, TGL_AUD_BACKEND_STATUS);
++
++	return *status != ~0U && (*status & TGL_AUD_BACKEND_STOPPED);
++}
++
++static int intel_audio_component_hold_output(struct device *kdev, int port, int pipe, bool hold)
++{
++	struct intel_display *display = to_intel_display(kdev);
++	struct intel_encoder *encoder;
++	enum transcoder cpu_transcoder;
++	struct intel_crtc *crtc;
++	unsigned long cookie;
++	u32 status;
++	int err = 0;
++
++	cookie = intel_audio_component_get_power(kdev);
++	mutex_lock(&display->audio.mutex);
++
++	crtc = tgl_converter_crtc(display, port, pipe, &encoder);
++	if (!crtc) {
++		err = -ENODEV;
++		goto unlock;
++	}
++	cpu_transcoder = crtc->config->cpu_transcoder;
++
++	if (hold) {
++		tgl_backend_stopped(display, &status);
++		if (!display->audio.converter.used)
++			drm_info(display->drm,
++				 "Sound through a converter to HDMI: port %c stops sending around a change between two and more channels (audio state 0x%08x)\n",
++				 port_name(port), status);
++		display->audio.converter.used = true;
++
++		/* What is on its way goes out first, then the timestamps stop */
++		intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD,
++			     AUDIO_OUTPUT_ENABLE(cpu_transcoder), 0);
++		msleep(TGL_CONVERTER_FRAME_MS);
++		intel_de_rmw(display, HSW_AUD_CFG(cpu_transcoder),
++			     AUD_CONFIG_N_VALUE_INDEX, 0);
++	} else {
++		/* The converter to HDMI sees a frame of the new layout's silence at each step */
++		msleep(TGL_CONVERTER_FRAME_MS);
++		hsw_audio_config_update(encoder, crtc->config);
++		intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD,
++			     0, AUDIO_OUTPUT_ENABLE(cpu_transcoder));
++		msleep(TGL_CONVERTER_FRAME_MS);
++	}
++
++ unlock:
++	mutex_unlock(&display->audio.mutex);
++	intel_audio_component_put_power(kdev, cookie);
++	return err;
++}
++
++static bool intel_audio_component_output_stuck(struct device *kdev)
++{
++	struct intel_display *display = to_intel_display(kdev);
++	unsigned long restarted = display->audio.converter.restarted;
++	unsigned long cookie;
++	u32 status, again;
++	bool stuck;
++
++	/* No other output reaches the register */
++	if (!display->audio.converter.used)
++		return false;
++
++	cookie = intel_audio_component_get_power(kdev);
++	stuck = tgl_backend_stopped(display, &status);
++	if (stuck) {
++		/* It stopped for good, it is not on its way from one state to another */
++		msleep(TGL_CONVERTER_FRAME_MS);
++		stuck = tgl_backend_stopped(display, &again) &&
++			(status & again & TGL_AUD_BACKEND_STOPPED);
++	}
++	intel_audio_component_put_power(kdev, cookie);
++
++	if (!stuck) {
++		display->audio.converter.stays = false;
++		return false;
++	}
++
++	/* The screen goes dark for it: once, unless it helped, and not one time after another */
++	if (display->audio.converter.stays ||
++	    (restarted && time_before(jiffies, restarted + msecs_to_jiffies(TGL_CONVERTER_AGAIN_MS))))
++		return false;
++
++	drm_warn(display->drm,
++		 "The display stopped taking sound (audio state 0x%08x); turning it off and on\n",
++		 status);
++	return true;
++}
++
++static int intel_audio_component_restart_output(struct device *kdev)
++{
++	struct intel_display *display = to_intel_display(kdev);
++	unsigned long cookie;
++	bool off = false;
++	u32 status;
++	int i;
++
++	/* The power does not go while a codec holds it */
++	if (display->audio.power_refcount) {
++		drm_info(display->drm, "The sound of the display is in use; left as it is\n");
++		return -EBUSY;
++	}
++
++	display->audio.converter.restarted = jiffies ?: 1;
++
++	/* As around a reset of the GPU: nothing is set on the display until it is back */
++	intel_display_reset_prepare(display);
++	if (display->restore.modeset_state) {
++		intel_display_power_flush_work(display);
++		for (i = 0; i < TGL_CONVERTER_OFF_MS; i += 20) {
++			msleep(20);
++			off |= !intel_display_power_is_enabled(display,
++							       POWER_DOMAIN_AUDIO_PLAYBACK);
++		}
++	}
++	intel_display_reset_finish(display, true);
++
++	cookie = intel_audio_component_get_power(kdev);
++	display->audio.converter.stays = tgl_backend_stopped(display, &status);
++	intel_audio_component_put_power(kdev, cookie);
++
++	drm_info(display->drm,
++		 "The display was turned off and on for its sound: power %s, audio state 0x%08x, %s\n",
++		 off ? "off" : "never off", status,
++		 display->audio.converter.stays ? "still stopped" : "running again");
++	return display->audio.converter.stays ? -EIO : 0;
++}
++
+ static const struct drm_audio_component_ops intel_audio_component_ops = {
+ 	.owner = THIS_MODULE,
+ 	.get_power = intel_audio_component_get_power,
+@@ -1432,6 +1621,9 @@ static const struct drm_audio_component_ops intel_audio_component_ops = {
+ 	.get_cdclk_freq = intel_audio_component_get_cdclk_freq,
+ 	.sync_audio_rate = intel_audio_component_sync_audio_rate,
+ 	.get_eld = intel_audio_component_get_eld,
++	.hold_output = intel_audio_component_hold_output,
++	.output_stuck = intel_audio_component_output_stuck,
++	.restart_output = intel_audio_component_restart_output,
+ };
+ 
+ static int intel_audio_component_bind(struct device *drv_kdev,
+diff --git a/drivers/gpu/drm/i915/display/intel_audio_regs.h b/drivers/gpu/drm/i915/display/intel_audio_regs.h
+index f3d2a99..8c9d8cf 100644
+--- a/drivers/gpu/drm/i915/display/intel_audio_regs.h
++++ b/drivers/gpu/drm/i915/display/intel_audio_regs.h
+@@ -175,4 +175,12 @@
+ #define AUD_CHICKENBIT_REG3		_MMIO(0x65F1C)
+ #define  DACBE_DISABLE_MIN_HBLANK_FIX	REG_BIT(18)
+ 
++/*
++ * Hades: the state of the back end of the display audio codec, in groups of three bits. Intel
++ * does not document it. On a Tiger Lake port through a converter it goes from 0x00492092 to
++ * 0x00492912 when the sound of the display stops for good.
++ */
++#define TGL_AUD_BACKEND_STATUS		_MMIO(0x65F20)
++#define  TGL_AUD_BACKEND_STOPPED	0x00924924
++
+ #endif /* __INTEL_AUDIO_REGS_H__ */
+diff --git a/drivers/gpu/drm/i915/display/intel_display_core.h b/drivers/gpu/drm/i915/display/intel_display_core.h
+index e4b88cf..a36fb89 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_core.h
++++ b/drivers/gpu/drm/i915/display/intel_display_core.h
+@@ -113,6 +113,16 @@ struct intel_audio {
+ 	int power_refcount;
+ 	u32 freq_cntrl;
+ 
++	/* Hades: the sound of a Tiger Lake port through a converter to HDMI (intel_audio.c) */
++	struct {
++		/* a stream in another layout than stereo went through such a converter */
++		bool used;
++		/* turning the display off and on did not bring the sound back */
++		bool stays;
++		/* when the display was last turned off and on for it, 0 for never */
++		unsigned long restarted;
++	} converter;
++
+ 	/* current audio state for the audio component hooks */
+ 	struct intel_audio_state state[I915_MAX_TRANSCODERS];
+ 
+diff --git a/include/drm/drm_audio_component.h b/include/drm/drm_audio_component.h
+index 5a4cd1f..2863b17 100644
+--- a/include/drm/drm_audio_component.h
++++ b/include/drm/drm_audio_component.h
+@@ -62,6 +62,27 @@ struct drm_audio_component_ops {
+ 	 */
+ 	int (*get_eld)(struct device *, int port, int pipe, bool *enabled,
+ 		       unsigned char *buf, int max_bytes);
++	/**
++	 * @hold_output: have a port stop sending sound, or send it again
++	 *
++	 * Hades: called around a change of the layout of the stream. Returns
++	 * 0 where the port was stopped and has to be let go, or an error
++	 * where the change needs nothing.
++	 */
++	int (*hold_output)(struct device *, int port, int pipe, bool hold);
++	/**
++	 * @output_stuck: whether the display stopped taking sound for good
++	 *
++	 * Hades: true only where @restart_output may bring it back.
++	 */
++	bool (*output_stuck)(struct device *);
++	/**
++	 * @restart_output: turn the display and its audio part off and on
++	 *
++	 * Hades: the caller must hold no power (@put_power) and none of the
++	 * locks that a change of the ELD takes.
++	 */
++	int (*restart_output)(struct device *);
+ };
+ 
+ /**
+diff --git a/include/sound/hda_component.h b/include/sound/hda_component.h
+index d4804c7..3cf73e6 100644
+--- a/include/sound/hda_component.h
++++ b/include/sound/hda_component.h
+@@ -18,6 +18,10 @@ int snd_hdac_sync_audio_rate(struct hdac_device *codec, hda_nid_t nid,
+ 			     int dev_id, int rate);
+ int snd_hdac_acomp_get_eld(struct hdac_device *codec, hda_nid_t nid, int dev_id,
+ 			   bool *audio_enabled, char *buffer, int max_bytes);
++int snd_hdac_acomp_hold_output(struct hdac_device *codec, hda_nid_t nid,
++			       int dev_id, bool hold);
++bool snd_hdac_acomp_output_stuck(struct hdac_device *codec);
++int snd_hdac_acomp_restart_output(struct hdac_device *codec);
+ int snd_hdac_acomp_init(struct hdac_bus *bus,
+ 			const struct drm_audio_component_audio_ops *aops,
+ 			int (*match_master)(struct device *, int, void *),
+@@ -39,6 +43,19 @@ static inline int snd_hdac_sync_audio_rate(struct hdac_device *codec,
+ {
+ 	return 0;
+ }
++static inline int snd_hdac_acomp_hold_output(struct hdac_device *codec,
++					     hda_nid_t nid, int dev_id, bool hold)
++{
++	return -ENODEV;
++}
++static inline bool snd_hdac_acomp_output_stuck(struct hdac_device *codec)
++{
++	return false;
++}
++static inline int snd_hdac_acomp_restart_output(struct hdac_device *codec)
++{
++	return -ENODEV;
++}
+ static inline int snd_hdac_acomp_get_eld(struct hdac_device *codec, hda_nid_t nid,
+ 					 int dev_id, bool *audio_enabled,
+ 					 char *buffer, int max_bytes)
+diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
+index 2d7e636..20623a2 100644
+--- a/sound/hda/codecs/hdmi/hdmi.c
++++ b/sound/hda/codecs/hdmi/hdmi.c
+@@ -968,6 +968,9 @@ static int hdmi_pcm_open(struct hda_pcm_stream *hinfo,
+ 	if (pcm_idx < 0)
+ 		return -EINVAL;
+ 
++	if (spec->ops.before_open)
++		spec->ops.before_open(codec);
++
+ 	guard(mutex)(&spec->pcm_lock);
+ 	pin_idx = hinfo_to_pin_index(codec, hinfo);
+ 	/* no pin is assigned to the PCM
+diff --git a/sound/hda/codecs/hdmi/hdmi_local.h b/sound/hda/codecs/hdmi/hdmi_local.h
+index d7e630d..7316f36 100644
+--- a/sound/hda/codecs/hdmi/hdmi_local.h
++++ b/sound/hda/codecs/hdmi/hdmi_local.h
+@@ -83,6 +83,9 @@ struct hdmi_ops {
+ 	void (*prepare)(struct hda_codec *codec,
+ 			struct hdmi_spec_per_pin *per_pin);
+ 
++	/* Hades: optional, called as a PCM is opened, before any lock is taken */
++	void (*before_open)(struct hda_codec *codec);
++
+ 	void (*pin_cvt_fixup)(struct hda_codec *codec,
+ 			      struct hdmi_spec_per_pin *per_pin,
+ 			      hda_nid_t cvt_nid);
+diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi.c
+index b23ff49..530449f 100644
+--- a/sound/hda/codecs/hdmi/intelhdmi.c
++++ b/sound/hda/codecs/hdmi/intelhdmi.c
+@@ -18,6 +18,11 @@ IS_ENABLED(CONFIG_SND_HDA_INTEL_HDMI_SILENT_STREAM);
+ module_param(enable_silent_stream, bool, 0644);
+ MODULE_PARM_DESC(enable_silent_stream, "Enable Silent Stream for HDMI devices");
+ 
++static bool converter_layout_hold = true;
++module_param(converter_layout_hold, bool, 0644);
++MODULE_PARM_DESC(converter_layout_hold,
++		 "Tiger Lake port through a converter to HDMI: stop sending around a change between two and more channels, and restart the display when it no longer takes sound (default: true)");
++
+ enum {
+ 	MODEL_HSW,
+ 	MODEL_GLK,
+@@ -497,6 +502,40 @@ static int intel_pin_hbr_setup(struct hda_codec *codec, hda_nid_t nid,
+ }
+ 
++/*
++ * Hades: whether the stream that comes goes out in another layout than the one that the converter
++ * has now, on a Tiger Lake codec (issues 56 and 76; the display driver knows which of its ports
++ * need something done about it). Between streams of up to two channels nothing is asked of it.
++ */
++static bool tgl_layout_changes(struct hda_codec *codec, hda_nid_t cvt_nid, int format)
++{
++	unsigned int now, next = format;
++
++	if (codec->core.vendor_id != 0x80862812 || !converter_layout_hold)
++		return false;
++
++	now = snd_hda_codec_read(codec, cvt_nid, 0, AC_VERB_GET_STREAM_FORMAT, 0);
++
++	return now != next && ((now | next) & AC_FMT_CHAN_MASK) > 1;
++}
++
++/*
++ * Hades: when the display no longer takes sound from a Tiger Lake codec, it has to lose its power
++ * together with its audio part. No stream runs here, so the codec can sleep, which lets go of it.
++ */
++static void tgl_before_open(struct hda_codec *codec)
++{
++	struct hdmi_spec *spec = codec->spec;
++
++	if (!converter_layout_hold || READ_ONCE(spec->pcm_in_use) ||
++	    !snd_hdac_acomp_output_stuck(&codec->core))
++		return;
++
++	pm_runtime_put_sync_suspend(hda_codec_dev(codec));
++	snd_hdac_acomp_restart_output(&codec->core);
++	pm_runtime_get_sync(hda_codec_dev(codec));
++}
++
+ /* setup_stream ops override for HSW+ */
+ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+ 				 hda_nid_t pin_nid, int dev_id, u32 stream_tag,
+ 				 int format)
+@@ -504,6 +543,7 @@ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+ 	struct hdmi_spec *spec = codec->spec;
+ 	int pin_idx = pin_id_to_pin_index(codec, pin_nid, dev_id);
+ 	struct hdmi_spec_per_pin *per_pin;
++	bool held;
+ 	int res;
+ 
+ 	if (pin_idx < 0)
+@@ -513,9 +553,15 @@ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+ 
+ 	haswell_verify_D0(codec, cvt_nid, pin_nid);
+ 
++	held = tgl_layout_changes(codec, cvt_nid, format) &&
++	       !snd_hdac_acomp_hold_output(&codec->core, pin_nid, dev_id, true);
++
+ 	res = snd_hda_hdmi_setup_stream(codec, cvt_nid, pin_nid, dev_id,
+ 					stream_tag, format);
+ 
++	if (held)
++		snd_hdac_acomp_hold_output(&codec->core, pin_nid, dev_id, false);
++
+ 	/*
+ 	 * Keep-alive was disabled in i915_hsw_prepare(), re-enable it now.
+ 	 * The pin lookup above resolves to the same per_pin that prepare
+@@ -763,6 +809,8 @@ static int intel_hsw_common_init(struct hda_codec *codec, hda_nid_t vendor_nid,
+ 	if (codec->core.vendor_id == 0x80862812 ||
+ 	    codec->core.vendor_id == 0x8086281c)
+ 		spec->ops.pin_hbr_setup = intel_pin_hbr_setup;
++	if (codec->core.vendor_id == 0x80862812)
++		spec->ops.before_open = tgl_before_open;
+ 	spec->ops.pin_cvt_fixup = i915_pin_cvt_fixup;
+ 	spec->ops.silent_stream = i915_set_silent_stream;
+ 
+diff --git a/sound/hda/core/component.c b/sound/hda/core/component.c
+index 83b3118..a2f86ef 100644
+--- a/sound/hda/core/component.c
++++ b/sound/hda/core/component.c
+@@ -132,6 +132,66 @@ int snd_hdac_sync_audio_rate(struct hdac_device *codec, hda_nid_t nid,
+ }
+ EXPORT_SYMBOL_GPL(snd_hdac_sync_audio_rate);
+ 
++/**
++ * snd_hdac_acomp_hold_output - have a port stop sending sound, or send it again
++ * @codec: HDA codec
++ * @nid: the pin widget NID
++ * @dev_id: device identifier
++ * @hold: true to stop it, false to let it go
++ *
++ * Hades: to be called around a change of the layout of the stream. Returns 0
++ * where the display stopped the port and has to be told to let it go, or a
++ * negative error code where it needs nothing.
++ */
++int snd_hdac_acomp_hold_output(struct hdac_device *codec, hda_nid_t nid,
++			       int dev_id, bool hold)
++{
++	struct drm_audio_component *acomp = codec->bus->audio_component;
++	int port = nid;
++
++	if (!acomp || !acomp->ops || !acomp->ops->hold_output)
++		return -ENODEV;
++	if (acomp->audio_ops && acomp->audio_ops->pin2port) {
++		port = acomp->audio_ops->pin2port(codec, nid);
++		if (port < 0)
++			return -EINVAL;
++	}
++	return acomp->ops->hold_output(acomp->dev, port, dev_id, hold);
++}
++EXPORT_SYMBOL_GPL(snd_hdac_acomp_hold_output);
++
++/**
++ * snd_hdac_acomp_output_stuck - whether the display stopped taking sound for good
++ * @codec: HDA codec
++ *
++ * Hades: true only where snd_hdac_acomp_restart_output() may bring it back.
++ */
++bool snd_hdac_acomp_output_stuck(struct hdac_device *codec)
++{
++	struct drm_audio_component *acomp = codec->bus->audio_component;
++
++	return acomp && acomp->ops && acomp->ops->output_stuck &&
++	       acomp->ops->output_stuck(acomp->dev);
++}
++EXPORT_SYMBOL_GPL(snd_hdac_acomp_output_stuck);
++
++/**
++ * snd_hdac_acomp_restart_output - turn the display and its audio part off and on
++ * @codec: HDA codec
++ *
++ * Hades: the codec must sleep, so that nobody holds the power of that part, and
++ * the caller must hold none of the locks that a change of the ELD takes.
++ */
++int snd_hdac_acomp_restart_output(struct hdac_device *codec)
++{
++	struct drm_audio_component *acomp = codec->bus->audio_component;
++
++	if (!acomp || !acomp->ops || !acomp->ops->restart_output)
++		return -ENODEV;
++	return acomp->ops->restart_output(acomp->dev);
++}
++EXPORT_SYMBOL_GPL(snd_hdac_acomp_restart_output);
++
+ /**
+  * snd_hdac_acomp_get_eld - Get the audio state and ELD via component
+  * @codec: HDA codec
