@@ -35,6 +35,8 @@ constexpr char FIRST_DISC[] = "smb://one.invalid/music/album.flac";
 constexpr char SECOND_DISC[] = "smb://two.invalid/music/album.flac";
 std::atomic<unsigned int> g_discOpens{0};
 std::atomic<unsigned int> g_switches{0};
+std::atomic<bool> g_slowSource{false}; // a song with test_slow gives nothing yet
+std::atomic<unsigned int> g_decodersClosed{0};
 
 enum class Switch
 {
@@ -66,6 +68,8 @@ public:
   bool alternate{false};
   int stream{0};
   Switch change{Switch::Normal};
+  long end{0}; // where the sound ends, short of the duration that the file tells
+  bool slow{false};
 };
 
 // The player's thread held at the end of a turn of its loop (GetTimeInternal(): the data cache's play times), from
@@ -76,6 +80,8 @@ struct Hold
   std::mutex lock;
   std::condition_variable wake;
   bool asked = false;
+  int nextTrack = 0; // ask for it this many turns after the clock goes back to the start of another track
+  bool changed = false;
   bool held = false;
 } g_hold;
 
@@ -99,6 +105,8 @@ public:
   {
     StreamPtr s = m_ae.MakeStream(format, options, clock);
     made = s.get();
+    if (!first)
+      first = s.get();
     return s;
   }
   SoundPtr MakeSound(const std::string& file) override { return m_ae.MakeSound(file); }
@@ -108,6 +116,7 @@ public:
   }
   void KeepConfiguration(unsigned int millis) override { m_ae.KeepConfiguration(millis); }
   std::atomic<IAEStream*> made{nullptr};
+  std::atomic<IAEStream*> first{nullptr};
 
 private:
   // (its streams and sounds are the engine's, freed through it)
@@ -173,8 +182,14 @@ CDataCacheCore& CDataCacheCore::GetInstance()
 }
 void CDataCacheCore::SetPlayTimes(time_t, int64_t position, int64_t, int64_t)
 {
-  g_trackTime = position;
+  const int64_t before = g_trackTime.exchange(position);
   std::unique_lock<std::mutex> l(g_hold.lock);
+  g_hold.changed = g_hold.nextTrack && (g_hold.changed || position < before - 1000);
+  if (g_hold.changed && --g_hold.nextTrack == 0)
+  {
+    g_hold.changed = false;
+    g_hold.asked = true;
+  }
   if (!g_hold.asked)
     return;
   g_hold.held = true;
@@ -231,7 +246,13 @@ bool CAudioDecoder::Create(const CFileItem& item, int64_t seekOffset, int, const
   }
   codec->m_format.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
   codec->m_bitsPerSample = 32;
+  codec->slow = item.HasProperty("test_slow");
   codec->m_TotalTime = 600000;
+  if (item.HasProperty("test_ends"))
+  {
+    codec->end = item.GetProperty("test_ends").asInteger() * RATE / 1000;
+    codec->m_TotalTime = item.GetProperty("test_ends").asInteger() + 100;
+  }
   codec->Seek(seekOffset);
   m_codec = codec;
   m_status = STATUS_QUEUED;
@@ -239,6 +260,8 @@ bool CAudioDecoder::Create(const CFileItem& item, int64_t seekOffset, int, const
 }
 void CAudioDecoder::Destroy()
 {
+  if (m_codec)
+    ++g_decodersClosed;
   delete m_codec;
   m_codec = nullptr;
   m_status = STATUS_NO_FILE;
@@ -249,6 +272,14 @@ int CAudioDecoder::ReadSamples(int)
     return RET_SLEEP;
   if (m_status == STATUS_QUEUED && m_canPlay)
     m_status = STATUS_PLAYING;
+  const auto* codec = static_cast<TestCodec*>(m_codec);
+  while (codec->slow && g_slowSource.load())
+    std::this_thread::sleep_for(1ms);
+  if (codec->end && codec->next >= codec->end)
+  {
+    m_status = STATUS_ENDED;
+    return RET_ERROR;
+  }
   return RET_SUCCESS;
 }
 // The synthetic tracks carry no CUE sheet.
@@ -925,6 +956,279 @@ TEST_F(CuePlayback, ShortSongOnASeparateStreamWaitsForItsTurn)
   Play(Track(1000, 1740), {Track(1740, 1780, RATE, "disc-two.test")}, 48000, 1780 * 48);
 }
 
+// A pause beside the change to a song with a stream of its own. The listener
+// hears nothing until playback resumes, and then both songs run to their end.
+class PauseAtHandoff : public CuePlayback
+{
+protected:
+  enum class When
+  {
+    Playing, // both songs of a crossfade are heard
+    Reached, // the fade of the pause feeds the last samples before the change
+    Handed, // the second song is the current one, the first has not left the player yet
+    Leaving, // the first song drains, and the engine holds the second until it has
+    Short, // the same, after a song shorter than its file says: the second has not started
+    Drained, // the playlist answers during the pause
+    Read, // the first song drains and the second is still read, ready before the first has drained
+    ReadLate, // the same, ready after it
+  };
+  void Check(When when, unsigned int crossfade);
+};
+
+void PauseAtHandoff::Check(When when, unsigned int crossfade)
+{
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  settings->SetInt(CSettings::SETTING_MUSICPLAYER_CROSSFADE, crossfade);
+  g_trackTime = -1;
+  Playlist queue;
+  const bool slow = when == When::Read || when == When::ReadLate;
+  queue.deferred = when == When::Drained || slow;
+  // Frame numbers tell the songs apart, the second one starts at 10 s.
+  queue.next.push_back(Track(10000, 12500, RATE, "disc-two.test"));
+  if (slow)
+    queue.next.back().SetProperty("test_slow", true);
+  g_slowSource = slow;
+  constexpr double SECOND = 9.5 * RATE;
+  bool ready = false, ended = false;
+  double asked = 0, tookMs = 0, resumed = 0, fed = 0;
+  {
+    PAPlayer player(queue);
+    queue.player = &player;
+    CFileItem song = when == When::Short ? CFileItem("short.test") : Track(0, 3000);
+    if (when == When::Short)
+      song.SetProperty("test_ends", 3000);
+    ASSERT_TRUE(player.OpenFile(song, CPlayerOptions{}));
+    ASSERT_TRUE(WaitFor([&] { return g_trackTime.load() > 0; }, 2000));
+    IAEStream* const first = m_recording->first;
+    const unsigned int closed = g_decodersClosed.load();
+    // The jobs of this test run in the thread that asks for them.
+    std::jthread reader;
+    if (slow)
+    {
+      EXPECT_TRUE(WaitFor([&] { return queue.pending.load() == 1; }, 2000));
+      queue.deferred = false;
+      reader = std::jthread([&] { queue.Reply(); });
+    }
+    switch (when)
+    {
+      case When::Playing:
+        ready = WaitFor([] {
+          unsigned int rate = 0;
+          // Two frames mixed give a number that neither song has.
+          return std::ranges::any_of(MusicPlayed(Device::Get().Pieces(), rate), [](const auto& f) {
+            return f.n > 3.5 * RATE && f.n < 9.5 * RATE;
+          });
+        }, 5000);
+        break;
+      case When::Reached:
+      {
+        // The thread waits short of the change. The speed of the pause
+        // releases it, with more room in the stream than is left to feed.
+        const auto position = [&] { return g_trackTime.load() + first->GetDelay() * 1000; };
+        const double change = 3000 - crossfade * 1000.0;
+        ASSERT_TRUE(WaitFor([&] { return position() >= change - 230; }, 5000));
+        std::unique_lock lock(g_hold.lock);
+        g_hold.asked = true;
+        ready = g_hold.wake.wait_for(lock, 2s, [] { return g_hold.held; });
+        lock.unlock();
+        fed = position();
+        EXPECT_LT(fed, change);
+        EXPECT_GT(fed, change - 280);
+        std::this_thread::sleep_for(300ms);
+        break;
+      }
+      case When::Handed:
+      case When::Leaving:
+      case When::Short:
+      {
+        std::unique_lock lock(g_hold.lock);
+        g_hold.nextTrack = when == When::Leaving ? 2 : 1;
+        ready = g_hold.wake.wait_for(lock, 5s, [] { return g_hold.held; });
+        break;
+      }
+      case When::Read:
+      case When::ReadLate:
+        ready = WaitFor([&] { return g_decodersClosed.load() > closed; }, 5000);
+        break;
+      case When::Drained:
+        ready = WaitFor([&] {
+          Device& device = Device::Get();
+          std::lock_guard lock(device.lock);
+          const auto last = std::find_if(device.pieces.rbegin(), device.pieces.rend(), Sounds);
+          return queue.pending.load() == 1 && last != device.pieces.rend() &&
+                 last - device.pieces.rbegin() >= 3;
+        }, 5000);
+        break;
+    }
+    asked = NowMs();
+    if (ready)
+    {
+      player.Pause();
+      tookMs = NowMs() - asked;
+      if (when == When::Drained)
+      {
+        queue.deferred = false;
+        queue.Reply();
+      }
+      std::this_thread::sleep_for(when == When::ReadLate ? 700ms : 0ms);
+      g_slowSource = false;
+      std::this_thread::sleep_for(1200ms);
+      resumed = NowMs();
+      player.Pause();
+      ended = WaitFor([&] { return queue.ended.load(); }, 6000) && WaitFor([] {
+        Device& device = Device::Get();
+        std::lock_guard lock(device.lock);
+        const auto last = std::find_if(device.pieces.rbegin(), device.pieces.rend(), Sounds);
+        return last != device.pieces.rend() && last - device.pieces.rbegin() >= 3;
+      }, 2000);
+    }
+    {
+      std::lock_guard lock(g_hold.lock);
+      g_hold.asked = g_hold.changed = false;
+      g_hold.nextTrack = 0;
+      g_hold.wake.notify_all();
+    }
+    g_slowSource = false;
+    player.CloseFile();
+  }
+  settings->SetInt(CSettings::SETTING_MUSICPLAYER_CROSSFADE, 0);
+  ASSERT_TRUE(ready);
+
+  const bool draining = when == When::Leaving || when == When::Short;
+  unsigned int rate = 0;
+  double during = 0, step = 0, last = -1;
+  long second = 0;
+  for (const auto& frame : MusicPlayed(Device::Get().Pieces(), rate))
+  {
+    // The first song may end after the pause, with what was mixed or left
+    // to drain. The second one adds nothing of its own once both faded out,
+    // and no more than its fade where it follows a song that is draining.
+    if (frame.at < resumed &&
+        (crossfade ? frame.at > asked + tookMs + 700 : frame.n >= SECOND))
+      during += 1000.0 / RATE;
+    if ((frame.at < resumed && !draining) || crossfade || frame.n < SECOND)
+      continue;
+    if (last >= 0)
+      step = std::max(step, std::abs(frame.n - last - 1));
+    last = frame.n;
+    ++second;
+  }
+  printf("PAPLAYER handoff %d, crossfade %u s: the pause took %.2f ms, %.2f ms heard during it, "
+         "the second song sounded with %ld frames up to %.1f, largest step %.4f, ended %d, "
+         "fed %.1f ms before it\n",
+         static_cast<int>(when), crossfade, tookMs, during, second, last, step, ended, fed);
+  EXPECT_TRUE(ended);
+  EXPECT_EQ(queue.started, (std::vector<int64_t>{0, 10000}));
+  EXPECT_LE(during, draining ? 80.1 : 0.0);
+  EXPECT_LT(tookMs, draining ? 900.0 : 500.0);
+  if (!crossfade)
+  {
+    // The last sample of a fade is silent and tells no number.
+    EXPECT_LE(step, draining ? 1.0 : 0.125);
+    EXPECT_NEAR(last, 12500.0 * RATE / 1000 - 1, 0.125);
+    EXPECT_NEAR(second, 2500L * RATE / 1000, 2);
+  }
+}
+
+TEST_F(PauseAtHandoff, WhileTwoSongsAreHeard)
+{
+  Check(When::Playing, 1);
+}
+
+TEST_F(PauseAtHandoff, AsTheCrossfadeIsDue)
+{
+  Check(When::Reached, 1);
+}
+
+TEST_F(PauseAtHandoff, AsTheSongEnds)
+{
+  Check(When::Reached, 0);
+}
+
+TEST_F(PauseAtHandoff, WithTheNextSongAlreadyCurrent)
+{
+  Check(When::Handed, 0);
+}
+
+TEST_F(PauseAtHandoff, WhileTheSongDrains)
+{
+  Check(When::Leaving, 0);
+}
+
+TEST_F(PauseAtHandoff, WhileAShortSongDrains)
+{
+  Check(When::Short, 0);
+}
+
+TEST_F(PauseAtHandoff, NextSongOpensDuringPause)
+{
+  Check(When::Drained, 0);
+}
+
+TEST_F(PauseAtHandoff, NextSongReadyWhileTheSongDrains)
+{
+  Check(When::Read, 0);
+}
+
+TEST_F(PauseAtHandoff, NextSongReadyAfterTheSongDrained)
+{
+  Check(When::ReadLate, 0);
+}
+
+// Slow to read, the next song is not there yet as the first one ends: it is played as soon as it is, and the player
+// knows it (it was taken for one still filling its buffer, for as long as it lasted).
+TEST_F(CuePlayback, NextSongReadAfterTheEnd)
+{
+  g_trackTime = -1;
+  Playlist queue;
+  queue.deferred = true;
+  queue.next.push_back(Track(10000, 11500, RATE, "disc-two.test"));
+  queue.next.back().SetProperty("test_slow", true);
+  g_slowSource = true;
+  bool left = false, known = false, ended = false;
+  {
+    PAPlayer player(queue);
+    queue.player = &player;
+    ASSERT_TRUE(player.OpenFile(Track(0, 2000), CPlayerOptions{}));
+    EXPECT_TRUE(WaitFor([&] { return queue.pending.load() == 1; }, 2000));
+    const unsigned int closed = g_decodersClosed.load();
+    queue.deferred = false;
+    std::jthread reader([&] { queue.Reply(); });
+    left = WaitFor([&] { return g_decodersClosed.load() > closed; }, 5000);
+    std::this_thread::sleep_for(700ms);
+    const int64_t before = g_trackTime.load();
+    g_slowSource = false;
+    known = WaitFor([&] { return g_trackTime.load() < before; }, 500);
+    ended = WaitFor([&] { return queue.ended.load(); }, 5000) && WaitFor([] {
+      Device& device = Device::Get();
+      std::lock_guard lock(device.lock);
+      const auto last = std::find_if(device.pieces.rbegin(), device.pieces.rend(), Sounds);
+      return last != device.pieces.rend() && last - device.pieces.rbegin() >= 3;
+    }, 2000);
+    player.CloseFile();
+  }
+  unsigned int rate = 0;
+  long second = 0;
+  double step = 0, last = -1;
+  for (const auto& frame : MusicPlayed(Device::Get().Pieces(), rate))
+  {
+    if (frame.n < 9.5 * RATE)
+      continue;
+    if (last >= 0)
+      step = std::max(step, std::abs(frame.n - last - 1));
+    last = frame.n;
+    ++second;
+  }
+  printf("PAPLAYER next song read after the end: known %d, %ld of 72000 frames heard, largest step %.4f\n", known,
+         second, step);
+  EXPECT_TRUE(left);
+  EXPECT_TRUE(known);
+  EXPECT_TRUE(ended);
+  EXPECT_EQ(queue.started, (std::vector<int64_t>{0, 10000}));
+  EXPECT_NEAR(second, 1500L * RATE / 1000, 2);
+  EXPECT_LE(step, 0.125);
+}
+
 struct MusicPlayerTest::SeekListener : Callback
 {
   void OnPlayBackPaused() override { ++pauses; }
@@ -1030,6 +1334,30 @@ TEST_F(CuePlayback, CloseAfterSeekWhilePaused)
   player.CloseFile();
   EXPECT_EQ(cb.resumes, 0u);
   EXPECT_NEAR(cb.saved, 2.8, 0.001);
+  EXPECT_FALSE(std::ranges::any_of(Device::Get().Pieces(), Sounds));
+}
+
+// Nothing can seek without a decoder. The song has to end on the resume.
+TEST_F(CuePlayback, LostDecoderAfterSeekWhilePaused)
+{
+  struct Listener : SeekListener
+  {
+    PAPlayer* player{nullptr};
+    std::atomic<bool> ended{false};
+    void OnQueueNextItem() override { player->OnNothingToQueueNotify(); }
+    void OnPlayBackEnded() override { ended = true; }
+  } cb;
+  PAPlayer player(cb);
+  cb.player = &player;
+  auto song = Track(840, 8840, RATE, "alternate.test");
+  song.SetProperty("test_switch", static_cast<int>(Switch::Lost));
+  ASSERT_NO_FATAL_FAILURE(PauseMusic(player, song));
+  player.SeekTime(4000);
+  player.SetAudioStream(1);
+  ASSERT_TRUE(WaitFor([&] { return player.GetAudioStreamCount() == 0; }, 1500));
+  player.Pause();
+  EXPECT_TRUE(WaitFor([&] { return cb.ended.load(); }, 2000));
+  player.CloseFile();
   EXPECT_FALSE(std::ranges::any_of(Device::Get().Pieces(), Sounds));
 }
 

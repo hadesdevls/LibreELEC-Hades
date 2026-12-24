@@ -1382,7 +1382,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       audio-sinkae-asan|audio-sinkae-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-sinkae-} \
                     "$(ff_audio ${t#audio-sinkae-})" "$GT" -DHADES_ABORT_FOR_CLOSE engine_sinkae.cpp \
                     cores/VideoPlayer/AudioSinkAE.cpp cores/VideoPlayer/DVDClock.cpp ;;
-      audio-sync|audio-remap|audio-sink|audio-mix|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+      audio-sync|audio-remap|audio-sink|audio-mix|audio-recovery|audio-seek_raw|audio-pause_pcm|audio-sync_raw|audio-pause_long|audio-close) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
@@ -3255,7 +3255,7 @@ stage_audio() {
   local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
                      audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   local -a negative=(audio-sync audio-races audio-remap audio-sink audio-mix audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
-                     audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
+                     audio-close audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   mutants_clean
   check_summary pcm-queue audio/music/pcm '80 packets, 120 short tracks, 400 partial writes, 40 seeks, 360 CUE transitions and 54 buffer checks' \

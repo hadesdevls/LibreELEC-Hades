@@ -74,3 +74,21 @@ TEST_F(Close, FreeingAStreamAsUsual)
   EXPECT_TRUE(WaitFor([&] { return Logged("audio stream deleted") > deleted; }, 2000));
   EXPECT_EQ(later, Logged("the stream is freed when it is back"));
 }
+
+// The next song is given up while the one before it drains: the engine, which was to resume it then, does not touch it
+TEST_F(Close, FreeingTheStreamThatWaitsForAnother)
+{
+  MakePcm(false);
+  FeedPcm(300);
+  AEAudioFormat f;
+  f.m_dataFormat = AE_FMT_FLOAT;
+  f.m_sampleRate = 48000;
+  f.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
+  auto next = m_ae->MakeStream(f, AESTREAM_PAUSED, nullptr);
+  ASSERT_TRUE(next);
+  m_stream->RegisterSlave(next.get());
+  m_stream->Drain(false);
+  ASSERT_FALSE(m_stream->IsDrained());
+  next.reset();
+  EXPECT_TRUE(WaitFor([&] { return m_stream->IsDrained(); }, 2000));
+}

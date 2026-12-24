@@ -4138,6 +4138,48 @@ MUTANTS = [
     m('audio-music-fade-feed-seeks', PAP,
       [('  if (!fadingToPause && !si->m_playNextTriggered && ', '  if (!si->m_playNextTriggered && ')],
       {'audio-paplayer': '-'}),
+    # (a pause as one song gives way to the next, PauseAtHandoff: the song that has faded out into the next one kept
+    # paused, so that it never drains; the next one let in while the pause fades; a fade asked of a song that the
+    # engine holds; that song resumed over the end of the one before it; the next one started by the engine during the
+    # pause, as the one before it has drained; the end of a song taken during the pause)
+    m('audio-music-pause-holds-faded-before', PAP,
+      [('        if (si->m_stream && !si->m_fadeOutTriggered)\n          si->m_stream->Pause();',
+        '        if (si->m_stream)\n          si->m_stream->Pause();')], {'audio-paplayer': '-'}),
+    m('audio-music-pause-starts-next-before', PAP,
+      [('    if (m_playbackSpeed != 0 && si->m_playNextAtFrame > 0', '    if (si->m_playNextAtFrame > 0'),
+       ('  if (si == m_currentStream && !si->m_started &&\n'
+        '      (m_playbackSpeed != 0 || (fadingToPause && StartsAfterDrain(si))))',
+        '  if (si == m_currentStream && !si->m_started)')], {'audio-paplayer': '-'}),
+    m('audio-music-pause-fades-held-song', PAP,
+      [(' && (close || !si->m_isSlaved || StartsAfterDrain(si)))', ')')], {'audio-paplayer': '-'}),
+    m('audio-music-resume-over-the-last-song', PAP,
+      [('    if (si->m_isSlaved && !si->m_slavedTo->m_stream->IsDrained())\n      continue;\n', '')],
+      {'audio-paplayer': '-'}),
+    m('audio-music-pause-lets-next-song-in', PAP,
+      [('          if (m_playbackSpeed == 0 && !m_fadingToPause)\n            remaining->m_stream->Pause();\n', '')],
+      {'audio-paplayer': '-'}),
+    m('audio-music-pause-takes-the-end', PAP,
+      [('      if (m_playbackSpeed == 0)\n        return true;\n      CLog::Log(LOGINFO, "PAPlayer::ProcessStream - Stream Finished");',
+        '      CLog::Log(LOGINFO, "PAPlayer::ProcessStream - Stream Finished");')], {'audio-paplayer': '-'}),
+    # (a decoder lost by a switch of audio stream after a seek during the pause: put back, the stream waits for a seek
+    # that nothing can do, and the player for the stream)
+    m('audio-music-lost-after-paused-seek-before', PAP,
+      [('      if (si->m_seekFrame >= 0 && !si->m_decoderLost)\n', '      if (si->m_seekFrame >= 0)\n')],
+      {'audio-paplayer': '-'}),
+    # (the next song tied to the one before it already as it is read, which can take longer than that one lasts: put
+    # back, the engine starts it half read, and the player reads on until the song ends without knowing that it plays.
+    # And a stream freed that another one was to resume: put back, the engine writes to it after that)
+    m('audio-music-tied-while-read-before', PAP,
+      [('  if (!before && fadeIn && !m_finishing.empty())\n    before = m_finishing.back();\n'
+        '  if (before && !m_upcomingCrossfadeMS)\n', '  if (before && !m_upcomingCrossfadeMS && false)\n'),
+       ("  /* fill the stream's buffer */\n",
+        '  if (m_currentStream && m_currentStream != si && !m_upcomingCrossfadeMS)\n  {\n'
+        '    si->m_isSlaved = true;\n    si->m_slavedTo = m_currentStream;\n'
+        "    m_currentStream->m_stream->RegisterSlave(si->m_stream.get());\n  }\n  /* fill the stream's buffer */\n")],
+      {'audio-paplayer': '-'}),
+    m('audio-freed-stream-resumed-before', AAE,
+      [('        if (other->m_streamSlave == stream)\n          other->m_streamSlave = nullptr;\n', '')],
+      {'audio-close': 'exit'}),
     # Two servers can have the same file name. Conversely, separate library entries
     # can share one decoder when the effective source and track boundaries agree.
     m('audio-music-cue-share-filename', PAP,
