@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:00:52 +0000
+Subject: [PATCH] [Hades][Web] Send the pictures of the films as sharp as they
+ are shown
+
+A phone shows the poster of what plays from side to side, up to 1200 dots across, and it was sent 480 wide.
+It had to fit in one packet of 64 kB too, so one with much detail went 320 or 192 wide.
+
+The pictures now go in parts when they are large, as other answers do. What Kodi keeps of a poster is 720
+tall, so that of what plays is also made from its original, 1080 wide. The original may come from the
+internet, so the small one goes at once and nobody waits: when the other is here the name of the picture,
+which the page is told, gets a "+" and the page asks again. One is kept, of what plays, and a poster that
+Kodi makes from the video itself, or that is no larger than the small one, has none.
+
+The picture of the card of a film, which takes the whole width as well, is 1080 wide, and those of the rows
+720.
+---
+ xbmc/network/hadesweb/HadesWeb.cpp   |  6 +-
+ xbmc/network/hadesweb/Parts.h        |  7 ++-
+ xbmc/network/hadesweb/WebLibrary.cpp | 91 ++++++++++++++++++++++++----
+ 3 files changed, 87 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index ca7ddf6f997d60728ecdfa8d40c11abf56635ee6..e66b89df83db61e0ec70482d33ea5fd5eb2a8217 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -652,7 +652,7 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+   const PARTS::CAnswer answer([this, ticket](Result result, Bytes&& given, CChannel::What what)
+                               { Done(ticket, result, std::move(given), what); });
+   if (order.op == Op::COVER)
+-    return player->IsPlaying() ? PARTS::GivePicture(g_application.CurrentFileItem(), false, 480, answer) : answer(Result::NOTHING);
++    return player->IsPlaying() ? PARTS::GiveCover(g_application.CurrentFileItem(), answer) : answer(Result::NOTHING);
+ 
+   const auto power = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
+   if (!OnlyLooks(order.op))
+@@ -896,8 +896,8 @@ void CHadesWeb::Gather()
+       now["chapters"] = chapters;
+       now["chapter"] = player->GetChapter();
+     }
+-    if (const std::string cover = PARTS::PictureName(item); !cover.empty())
+-      now["cover"] = StringUtils::Format("{:x}", std::hash<std::string>{}(cover));
++    if (const std::string cover = PARTS::CoverName(item); !cover.empty())
++      now["cover"] = cover;
+   }
+   sections.emplace_back("now", Level::GUEST, JsonToTell(now));
+ 
+diff --git a/xbmc/network/hadesweb/Parts.h b/xbmc/network/hadesweb/Parts.h
+index 60f2e319364a4009f17b052df44d972b338ce0f7..e86ce69591e9d31ff8339c20f2c5871b3df9a368 100644
+--- a/xbmc/network/hadesweb/Parts.h
++++ b/xbmc/network/hadesweb/Parts.h
+@@ -114,8 +114,13 @@ void StopLibrary();
+ std::string LabelOf(const CFileItem& item);
+ //! What the picture of an item goes by, so that a phone knows when it is another; empty: it has none that is known
+ std::string PictureName(const CFileItem& item);
+-//! It, as a small JPEG, away from the application thread. \param wide the one that lies down, if there is
++//! It, as a JPEG so wide, away from the application thread. \param wide the one that lies down, if there is
+ void GivePicture(const CFileItem& item, bool wide, uint32_t most, const CAnswer& answer);
++//! That of what plays, which a phone shows from side to side: from what Kodi keeps of it, at once, and from the original
++//! as soon as it is here
++void GiveCover(const CFileItem& item, const CAnswer& answer);
++//! PictureName(), and another name when GiveCover() has the original: whoever has the first one asks again
++std::string CoverName(const CFileItem& item);
+ 
+ // ---- the picture: what is tried, the profiles, the analyser, the signal (WebPicture.cpp)
+ void Picture(const Order& order, const CAnswer& answer);
+diff --git a/xbmc/network/hadesweb/WebLibrary.cpp b/xbmc/network/hadesweb/WebLibrary.cpp
+index b7ea517eac1c2004629a8d7ffbde01f5ae4c9c16..b2b669fc5655d064ddc354359327233fcdc705d3 100644
+--- a/xbmc/network/hadesweb/WebLibrary.cpp
++++ b/xbmc/network/hadesweb/WebLibrary.cpp
+@@ -30,6 +30,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "guilib/Texture.h"
++#include "imagefiles/ImageFileURL.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "jobs/JobManager.h"
+@@ -131,6 +132,38 @@ std::string Art(const CFileItem& item, bool wide)
+   return "";
+ }
+ 
++// ---- their pictures
++
++// What Kodi keeps of a poster is 720 tall, and a phone shows it from side to side, up to 1200 dots
++constexpr uint32_t SMALL_COVER = 480;
++constexpr uint32_t COVER = 1080;
++
++//! The original of what plays, or empty until it is here
++struct Cover
++{
++  std::string of; //!< PictureName()
++  Bytes image;
++};
++Cover g_cover;
++
++Bytes Jpeg(CTexture& texture, uint32_t width)
++{
++  uint32_t w = width, h = width * 3 / 2;
++  uint8_t* data = nullptr;
++  size_t size = 0;
++  const bool made = CPicture::ResizeTexture("cover.jpg", &texture, w, h, data, size);
++  const std::unique_ptr<uint8_t[]> owned(data);
++  return made ? Bytes(data, data + size) : Bytes();
++}
++
++//! A large one goes in parts
++void Say(Bytes&& image, const CAnswer& answer)
++{
++  if (image.size() <= CChannel::MOST_PACKET - 256)
++    return answer.Picture(std::move(image));
++  answer.Data(std::string(image.begin(), image.end()));
++}
++
+ std::string Title(const CFileItem& item)
+ {
+   if (const CVideoInfoTag* tag = item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr; tag && !tag->m_strTitle.empty())
+@@ -606,21 +639,53 @@ void GivePicture(const CFileItem& item, bool wide, uint32_t most, const CAnswer&
+         const std::string art = Art(*one, wide);
+         const std::string cached = art.empty() ? "" : CServiceBroker::GetTextureCache()->CacheImage(art);
+         const auto texture = cached.empty() ? nullptr : CTexture::LoadFromFile(cached, most, most * 3 / 2, CAspectRatio::KEEP);
+-        for (const uint32_t width : {most, most * 2 / 3, most * 2 / 5})
+-        {
+-          uint32_t w = width, h = width * 3 / 2;
+-          uint8_t* data = nullptr;
+-          size_t size = 0;
+-          const bool made = texture && CPicture::ResizeTexture("cover.jpg", texture.get(), w, h, data, size);
+-          const std::unique_ptr<uint8_t[]> owned(data);
+-          if (made && size <= CChannel::MOST_PACKET - 256)
+-            return answer.Picture(Bytes(data, data + size));
+-        }
+-        answer(Result::NOTHING);
++        Say(texture ? Jpeg(*texture, most) : Bytes(), answer);
+       },
+       CJob::PRIORITY_NORMAL);
+ }
+ 
++void GiveCover(const CFileItem& item, const CAnswer& answer)
++{
++  const std::string name = PictureName(item);
++  if (g_cover.of == name && !g_cover.image.empty())
++    return Say(Bytes(g_cover.image), answer);
++  GivePicture(item, false, SMALL_COVER, answer);
++  if (name.empty() || g_cover.of == name)
++    return;
++  g_cover = {name, {}};
++  // (it may come from the internet and take long: nobody waits for it)
++  CServiceBroker::GetJobManager()->Submit(
++      [one = std::make_shared<CFileItem>(item), name]
++      {
++        if (Art(*one, false).empty() && one->HasVideoInfoTag() && one->GetVideoInfoTag()->m_iDbId > 0)
++          CVideoThumbLoader().FillLibraryArt(*one);
++        const std::string art = Art(*one, false);
++        const IMAGE_FILES::CImageFileURL url(art);
++        // (one that Kodi makes, from the video itself, has no original)
++        if (art.empty() || url.IsSpecialImage())
++          return;
++        const auto texture = CTexture::LoadFromFile(url.GetTargetFile(), COVER, COVER * 3 / 2, CAspectRatio::KEEP);
++        if (!texture || texture->GetOrientation() || texture->GetWidth() <= SMALL_COVER)
++          return;
++        if (Bytes image = Jpeg(*texture, COVER); !image.empty() && image.size() <= CChannel::MOST_DATA)
++          OnApplication(
++              [name, image = std::move(image)]() mutable
++              {
++                if (g_cover.of == name)
++                  g_cover.image = std::move(image);
++              });
++      },
++      CJob::PRIORITY_LOW);
++}
++
++std::string CoverName(const CFileItem& item)
++{
++  const std::string name = PictureName(item);
++  if (name.empty())
++    return "";
++  return StringUtils::Format("{:x}{}", std::hash<std::string>{}(name), g_cover.of == name && !g_cover.image.empty() ? "+" : "");
++}
++
+ void Library(const Order& order, const CAnswer& answer)
+ {
+   if (Locked())
+@@ -664,11 +729,11 @@ void Library(const Order& order, const CAnswer& answer)
+   switch (order.op)
+   {
+     case Op::ART:
+-      return GivePicture(*item, true, 480, answer);
++      return GivePicture(*item, true, 720, answer);
+     case Op::CARD:
+       return answer(Card(item));
+     case Op::CARD_ART:
+-      return GivePicture(*item, true, 720, answer);
++      return GivePicture(*item, true, 1080, answer);
+     case Op::PLAY:
+     case Op::PLAY_ANEW:
+       return Play(item, order.op == Op::PLAY_ANEW, answer);
