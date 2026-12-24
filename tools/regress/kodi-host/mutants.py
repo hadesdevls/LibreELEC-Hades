@@ -4312,6 +4312,13 @@ MUTANTS = [
       [('    if (!std::isfinite(ms) || ms < MIN_RAW_MS)\n      return 0;',
         '    if (!std::isfinite(ms) || ms < MIN_RAW_MS)\n      return 5;')],
       {'audio-units': 2}),
+    m('audio-atempo-report-request', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp',
+      [('  return m_filterFailed ? 1.0f : m_tempo;', '  return m_tempo;')],
+      {'audio-units': 2}),
+    m('audio-atempo-skip-stretch', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp',
+      [('  m_filterFailed = !m_pTempoFilter->SetTempo(m_tempo);',
+        '  m_filterFailed = !m_pTempoFilter->SetTempo(1.0f);')],
+      {'audio-units': 4}),
     # (1.3.1: the samples out of atempo end where the frame it gave ends; put back, every buffer through atempo is
     # stamped a frame early, 50 ms)
     m('audio-atempo-out-from-the-first-sample', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp',
