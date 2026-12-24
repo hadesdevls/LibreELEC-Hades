@@ -11245,7 +11245,7 @@ def command_remove(args):
         raise Stop(T('Cancelled. Nothing was changed.'))
     over = None
     if overwrite or FRONT and FRONT.ticked:
-        over = Overwrite(sum(n for _, n in r.found), Progress())
+        over = Overwrite(sum(x[1] for x in r.found), Progress())
         log('remove: what it held is overwritten')
     efi = efi_of_this_pc()
     with over.lasts() if over else contextlib.nullcontext():
@@ -20246,6 +20246,63 @@ def selftest_overwrite(t):
         sys.stdout = out
     t.check('... and so does Ctrl+C in a terminal, which ends the program again after it', over.asked.is_set() and
             signal.getsignal(signal.SIGINT) is hand)
+    _overwrite_command(t)
+
+
+def _overwrite_command(t):
+    '''The command whole, on made up drives: one that has LibreELEC Hades alone and one that it shares, from a terminal and from
+    the window. What it writes over is counted, not written.'''
+    global FRONT
+    path, names, front, counts, wrong = os.path.join(t.fresh('overwrite-command'), 'drive.img'), globals(), FRONT, [], []
+
+    class Counted(Overwrite):
+        def __init__(self, total, progress=None):
+            super().__init__(total, progress)
+            self.given = total
+            counts.append(self)
+
+        def over(self, fd, at, n, always=False):
+            self.done += n
+
+        def holds(self, fd, at, n):
+            return True
+
+    fakes = {'need_root': lambda *a: None, 'list_disks': lambda keep=(): [d], 'log_open': lambda folders=None: None, 'free_part': lambda *a: None,
+             'open_alone': lambda path: os.open(d.path, os.O_RDWR), 'open_confirmed': lambda d, *a: os.open(d.path, os.O_RDWR),
+             'update_drive_check': lambda *a: None, 'storage_still': lambda *a: lambda fd: None, 'forget_partition': lambda *a: None,
+             'reread': lambda path: None, 'format_exfat': lambda d: True, 'efi_of_this_pc': lambda: None, 'Overwrite': Counted}
+    kept = {k: names[k] for k in fakes}
+    try:
+        names.update(fakes)
+        for others in ([], [(DATA_TYPE, 3 * HEAD)]):
+            for window in (False, True):
+                made = _Made(path, more=others)
+                held = made.found[0][1] + made.found[1][1]
+                d = _made_disk('sdz', 'A stick', made.size, 'usb', [(made.found[0][1], HADES_LABEL, 'vfat'), (made.found[1][1], 'STORAGE', 'ext4')] +
+                               [(n, 'Films', 'exfat') for _, n in others])
+                d.path = path
+                counts.clear()
+                if window:
+                    out = io.BytesIO()
+                    FRONT = Front(io.BytesIO(b'{"answer": "remove", "ticked": true}\n'), out, disk_shown(d))
+                    FRONT.listen()
+                    rc = run_command('remove', {'to': 'sdz'})
+                    FRONT, said = front, '\n'.join(json.loads(x).get('say', '') for x in out.getvalue().splitlines())
+                else:
+                    rc, said = _run(lambda args: run_command('remove', args), {'to': 'sdz', 'overwrite': True}, 'REMOVE')
+                read, close = only_reads(path)
+                left = [p[1:3] for p in read_gpt(read) or []]
+                close()
+                all_of_it = made.size - 2 * HEAD if not others else held  # (a drive that is erased is written over whole, but for its ends)
+                if rc != 0 or [(x.given, x.done, x.total) for x in counts] != [(held, all_of_it, all_of_it)] or \
+                        F('Everything it held was overwritten ({0}).', human(all_of_it)) not in said or \
+                        left != [(p.start, p.size) for p in d.partitions[2:]]:
+                    wrong.append(f'{"shared" if others else "alone"}, {"window" if window else "terminal"}: {rc} {said[-120:]!r} {left}')
+    finally:
+        FRONT = front
+        names.update(kept)
+    t.check('the command whole, alone on a drive and beside another partition, from a terminal and from the window: it counts its two '
+            'partitions, writes over all of it and takes it off' + ''.join('; ' + x for x in wrong), not wrong)
 
 
 def _parts_of(made):
