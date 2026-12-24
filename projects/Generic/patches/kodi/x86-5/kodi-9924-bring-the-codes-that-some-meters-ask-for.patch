@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:01:02 +0000
+Subject: [PATCH] [Hades][Calibration] Bring the codes that some meters ask for
+
+An i1Display does nothing until it is told a code. They come with
+ArgyllCMS, a free program, whose source Debian publishes; Hades does not
+have them. If the owner of the meter says so, that one file is brought,
+its sum is checked, the table is read out of it, strictly, and kept on
+this computer, and everything else is thrown away.
+
+They are told to the program that reads the meter, and only when a meter
+asks. No log, message or report has them.
+---
+ xbmc/windowing/gbm/measure/CMakeLists.txt |   5 +
+ xbmc/windowing/gbm/measure/Codes.cpp      | 258 ++++++++++++++++++++++
+ xbmc/windowing/gbm/measure/Codes.h        |  47 ++++
+ xbmc/windowing/gbm/measure/MeterLink.cpp  |  35 ++-
+ xbmc/windowing/gbm/measure/MeterLink.h    |   9 +-
+ 5 files changed, 347 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/measure/Codes.cpp
+ create mode 100644 xbmc/windowing/gbm/measure/Codes.h
+
+diff --git a/xbmc/windowing/gbm/measure/CMakeLists.txt b/xbmc/windowing/gbm/measure/CMakeLists.txt
+index e580cae351ba75e28fcc4e80e711d1275d6666b8..3f5baf8d03481988814316f4ae790f3ee989801b 100644
+--- a/xbmc/windowing/gbm/measure/CMakeLists.txt
++++ b/xbmc/windowing/gbm/measure/CMakeLists.txt
+@@ -1,4 +1,7 @@
++find_package(LibLZMA REQUIRED)
++
+ set(SOURCES Calibration.cpp
++            Codes.cpp
+             DisplayModel.cpp
+             Guide.cpp
+             GuideWords.cpp
+@@ -6,6 +9,7 @@ set(SOURCES Calibration.cpp
+             MeterLink.cpp)
+ 
+ set(HEADERS Calibration.h
++            Codes.h
+             Colour.h
+             Correction.h
+             Curve.h
+@@ -21,6 +25,7 @@ if(ENABLE_DVBRIDGE)
+ endif()
+ 
+ core_add_library(windowing_gbm_measure)
++target_link_libraries(${CORE_LIBRARY} PRIVATE LibLZMA::LibLZMA)
+ if(ENABLE_DVBRIDGE)
+   target_link_libraries(${CORE_LIBRARY} PRIVATE dvbridge_core)
+   target_compile_definitions(${CORE_LIBRARY} PRIVATE HAVE_DVBRIDGE=1)
+diff --git a/xbmc/windowing/gbm/measure/Codes.cpp b/xbmc/windowing/gbm/measure/Codes.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4db3ebe387456ab6648875ea2783a05c29b79a27
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Codes.cpp
+@@ -0,0 +1,258 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Codes.h"
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++
++#include <fcntl.h>
++#include <lzma.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace KODI::WINDOWING::GBM::MEASURE::CODES
++{
++namespace
++{
++
++constexpr size_t MOST_OPENED = 64 * 1024 * 1024; //!< bytes of the archive once it is opened
++constexpr uint64_t MOST_MEMORY = 128 * 1024 * 1024; //!< ... and to open it
++
++//! What is inside; empty: it is not whole, or it is more than it should be
++std::string Opened(std::string_view archive)
++{
++  lzma_stream stream = LZMA_STREAM_INIT;
++  if (lzma_stream_decoder(&stream, MOST_MEMORY, LZMA_TELL_UNSUPPORTED_CHECK) != LZMA_OK)
++    return {};
++  std::string out(MOST_OPENED, '\0');
++  stream.next_in = reinterpret_cast<const uint8_t*>(archive.data());
++  stream.avail_in = archive.size();
++  stream.next_out = reinterpret_cast<uint8_t*>(out.data());
++  stream.avail_out = out.size();
++  const lzma_ret end = lzma_code(&stream, LZMA_FINISH);
++  out.resize(end == LZMA_STREAM_END ? stream.total_out : 0);
++  lzma_end(&stream);
++  return out;
++}
++
++//! A file of a tar, by the end of its name
++std::string_view Member(std::string_view tar, std::string_view wanted)
++{
++  constexpr size_t BLOCK = 512;
++  while (tar.size() >= BLOCK && tar[0] != '\0')
++  {
++    const std::string_view name = tar.substr(0, std::min<size_t>(100, tar.find('\0')));
++    size_t size = 0;
++    for (const char c : tar.substr(124, 11))
++    {
++      if (c < '0' || c > '7')
++        return {};
++      size = size * 8 + static_cast<size_t>(c - '0');
++    }
++    const bool file = tar[156] == '0' || tar[156] == '\0';
++    tar.remove_prefix(BLOCK);
++    if (size > tar.size())
++      return {};
++    if (file && name.ends_with(wanted))
++      return tar.substr(0, size);
++    tar.remove_prefix(std::min((size + BLOCK - 1) / BLOCK * BLOCK, tar.size()));
++  }
++  return {};
++}
++
++//! Reads a line of C, piece by piece; once something is not what it has to be, nothing is
++class CLine
++{
++public:
++  explicit CLine(std::string_view text) : m_text(text) {}
++
++  bool Is(std::string_view piece)
++  {
++    Spaces();
++    if (!m_good || !m_text.starts_with(piece))
++      return false;
++    m_text.remove_prefix(piece.size());
++    return true;
++  }
++  void Has(std::string_view piece) { m_good = Is(piece) && m_good; }
++  //! what follows, as far as it is of these letters
++  template<typename GOOD>
++  std::string_view Word(size_t most, GOOD good)
++  {
++    Spaces();
++    const auto end = std::ranges::find_if_not(m_text, good);
++    const std::string_view word = m_text.substr(0, static_cast<size_t>(end - m_text.begin()));
++    m_good = m_good && !word.empty() && word.size() <= most;
++    m_text.remove_prefix(word.size());
++    return word;
++  }
++  bool Ends()
++  {
++    Spaces();
++    return m_good && m_text.empty();
++  }
++  bool Good() const { return m_good; }
++
++private:
++  void Spaces()
++  {
++    m_text.remove_prefix(std::min(m_text.find_first_not_of(" \t"), m_text.size()));
++  }
++
++  std::string_view m_text;
++  bool m_good = true;
++};
++
++bool IsHex(char c)
++{
++  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++}
++
++bool IsKind(char c)
++{
++  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
++}
++
++std::string Half(CLine& line)
++{
++  line.Has("0x");
++  std::string half(line.Word(8, [](char c) { return IsHex(c) || (c >= 'A' && c <= 'F'); }));
++  for (char& c : half)
++    if (c >= 'A' && c <= 'F')
++      c = static_cast<char>(c - 'A' + 'a');
++  return half.size() > 8 ? half : std::string(8 - half.size(), '0') + half;
++}
++
++//! i1d3_WORD
++std::string Kind(CLine& line)
++{
++  const std::string_view word = line.Word(20, IsKind);
++  if (!word.starts_with("i1d3_"))
++    line.Has("i1d3_");
++  return std::string(word.substr(std::min<size_t>(5, word.size())));
++}
++
++} // namespace
++
++std::string FromSource(std::string_view source)
++{
++  constexpr std::string_view HEAD = "} i1d3_codes[] = {\n";
++  const size_t head = source.find(HEAD);
++  if (head == std::string_view::npos || source.find(HEAD, head + 1) != std::string_view::npos)
++    return {};
++  source.remove_prefix(head + HEAD.size());
++
++  std::string codes;
++  while (true)
++  {
++    const size_t end = source.find('\n');
++    if (end == std::string_view::npos)
++      return {};
++    CLine line(source.substr(0, end));
++    source.remove_prefix(end + 1);
++    if (line.Is("/*"))
++      continue; // (a comment of a line)
++    line.Has("{");
++    if (line.Is("NULL"))
++      break; // the free places, and its end: there are no more after them
++    line.Has("\"");
++    line.Word(31, [](char c) { return c >= ' ' && c <= '~' && c != '"'; });
++    line.Has("\"");
++    line.Has(",");
++    line.Has("{");
++    const std::string first = Half(line);
++    line.Has(",");
++    const std::string second = Half(line);
++    line.Has("}");
++    line.Has(",");
++    const std::string base = Kind(line);
++    line.Has(",");
++    const std::string maker = Kind(line);
++    line.Has("}");
++    line.Has(",");
++    if (!line.Ends())
++      return {};
++    codes += base + ' ' + maker + ' ' + first + ' ' + second + '\n';
++  }
++  return AreCodes(codes) ? codes : std::string{};
++}
++
++std::string FromArchive(std::string_view archive)
++{
++  const std::string tar = Opened(archive);
++  return FromSource(Member(tar, "/spectro/i1d3.c"));
++}
++
++bool AreCodes(std::string_view text)
++{
++  if (text.empty() || text.size() > MOST_BYTES || text.back() != '\n')
++    return false;
++  size_t count = 0;
++  while (!text.empty())
++  {
++    const size_t end = text.find('\n');
++    std::string_view line = text.substr(0, end);
++    text.remove_prefix(end + 1);
++    if (line.ends_with(' '))
++      return false;
++    std::array<std::string_view, 4> words;
++    for (std::string_view& word : words)
++    {
++      const size_t space = line.find(' ');
++      word = line.substr(0, space);
++      line.remove_prefix(space == std::string_view::npos ? line.size() : space + 1);
++    }
++    if (++count > MOST || !line.empty() || words[0].empty() || words[0].size() > 15 ||
++        words[1].empty() || words[1].size() > 15 || !std::ranges::all_of(words[0], IsKind) ||
++        !std::ranges::all_of(words[1], IsKind) || words[2].size() != 8 || words[3].size() != 8 ||
++        !std::ranges::all_of(words[2], IsHex) || !std::ranges::all_of(words[3], IsHex))
++      return false;
++  }
++  return true;
++}
++
++std::string Load(const std::string& path)
++{
++  const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++  if (file < 0)
++    return {};
++  std::string text(MOST_BYTES + 1, '\0');
++  const ssize_t size = read(file, text.data(), text.size());
++  close(file);
++  text.resize(size > 0 ? static_cast<size_t>(size) : 0);
++  return AreCodes(text) ? text : std::string{};
++}
++
++bool Save(const std::string& path, std::string_view codes)
++{
++  if (!AreCodes(codes))
++    return false;
++  // (all of it or nothing, whatever happens; and only for the user that Kodi runs as)
++  const std::string part = path + ".part";
++  unlink(part.c_str());
++  const int file = open(part.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
++  if (file < 0)
++    return false;
++  bool good = write(file, codes.data(), codes.size()) == static_cast<ssize_t>(codes.size()) &&
++              fsync(file) == 0;
++  good = close(file) == 0 && good && rename(part.c_str(), path.c_str()) == 0;
++  if (!good)
++    unlink(part.c_str());
++  return good;
++}
++
++bool Forget(const std::string& path)
++{
++  return unlink(path.c_str()) == 0 || errno == ENOENT;
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE::CODES
+diff --git a/xbmc/windowing/gbm/measure/Codes.h b/xbmc/windowing/gbm/measure/Codes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f48e60284076aba4c57f0185219e069ae9c7e17e
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Codes.h
+@@ -0,0 +1,47 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++
++/*!
++ * \brief The codes that an i1Display asks for before it reads
++ *
++ * Hades does not have them. They are in the driver of those meters in ArgyllCMS, which Debian
++ * distributes: if the owner of the meter says so, that one file is brought from there (or given by
++ * them), its sum is checked, the table is taken from it and kept on this computer, and the rest is
++ * thrown away. They go to hades-meter when a meter asks for one, and to nowhere else: neither a log
++ * nor a message has them.
++ */
++namespace KODI::WINDOWING::GBM::MEASURE::CODES
++{
++
++// The archive that hades-meter is built from (LibreELEC's packages/graphics/argyll)
++constexpr const char* ADDRESS = "https://snapshot.debian.org/archive/debian/20260707T142919Z/"
++                                "pool/main/a/argyll/argyll_3.5.0+repack.orig.tar.xz";
++constexpr const char* SHA256 = "34144953b2d33133f95955d2a2c13402a879cc9361925bc478910ed5e72d9598";
++constexpr size_t BYTES = 6622868;
++
++constexpr size_t MOST = 20; //!< what hades-meter takes
++constexpr size_t MOST_BYTES = 1024;
++
++//! The codes of an archive whose sum was checked, a line each, as hades-meter takes them; empty: none
++std::string FromArchive(std::string_view archive);
++//! ... of the source of the driver
++std::string FromSource(std::string_view source);
++//! Whether a text is as those: what is on the disk may be anything
++bool AreCodes(std::string_view text);
++
++std::string Load(const std::string& path); //!< empty: there are none
++bool Save(const std::string& path, std::string_view codes);
++bool Forget(const std::string& path); //!< true too if there were none
++
++} // namespace KODI::WINDOWING::GBM::MEASURE::CODES
+diff --git a/xbmc/windowing/gbm/measure/MeterLink.cpp b/xbmc/windowing/gbm/measure/MeterLink.cpp
+index e35b38c4c69e782973b554326695e918334fd619..acab2d471cbb1429520b14a95bb613dcd761a678 100644
+--- a/xbmc/windowing/gbm/measure/MeterLink.cpp
++++ b/xbmc/windowing/gbm/measure/MeterLink.cpp
+@@ -16,6 +16,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <iterator>
++#include <thread>
+ #include <utility>
+ 
+ #include <poll.h>
+@@ -210,9 +211,9 @@ std::string CMeterLink::Ask(std::string_view line, std::string_view first, std::
+   const std::string_view word = Word(left);
+   if (word == "error")
+   {
+-    static constexpr std::array<std::string_view, 15> ERRORS{
+-        "none",     "busy",   "wrong",   "locked",     "gone",        "silent", "black",   "light",
+-        "position", "bright", "misread", "impossible", "unsupported", "file",   "internal"};
++    static constexpr std::array<std::string_view, 16> ERRORS{
++        "none",   "busy",     "wrong",  "codes",   "locked",     "gone",        "silent", "black",
++        "light",  "position", "bright", "misread", "impossible", "unsupported", "file",   "internal"};
+     const std::string error(Word(left));
+     if (std::ranges::find(ERRORS, error) == ERRORS.end())
+       return Nonsense();
+@@ -225,14 +226,31 @@ std::string CMeterLink::Ask(std::string_view line, std::string_view first, std::
+   return {};
+ }
+ 
+-std::string CMeterLink::Open()
++std::string CMeterLink::Open(std::string_view codes)
+ {
+   m_chosen.clear();
+   m_file.clear();
++  m_codes = codes;
+   return Connect();
+ }
+ 
+ std::string CMeterLink::Connect()
++{
++  std::string wrong = Greet(false);
++  if (wrong != "codes" || m_codes.empty())
++    return wrong;
++  // (each connection has a program of its own, and the one that said it may still be ending)
++  for (int i = 0; i < 40; ++i)
++  {
++    wrong = Greet(true);
++    if (wrong != "busy" || m_cancelled)
++      break;
++    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++  }
++  return wrong;
++}
++
++std::string CMeterLink::Greet(bool codes)
+ {
+   Close();
+   m_types.clear();
+@@ -256,10 +274,15 @@ std::string CMeterLink::Connect()
+   if (line != "hades-meter 1")
+     return Nonsense();
+ 
+-  if (std::string wrong = Ask("open", "ok", line); !wrong.empty())
++  std::string refused;
++  if (codes)
++    refused = Ask("codes " + std::to_string(m_codes.size()), "ok", line, m_codes);
++  if (refused.empty())
++    refused = Ask("open", "ok", line);
++  if (!refused.empty())
+   {
+     Close();
+-    return wrong;
++    return refused;
+   }
+   std::string_view rest = line, model, black, ambient, lights, version;
+   if (!Value(rest, "model", model) || !IsWord(model) || !Value(rest, "black", black) ||
+diff --git a/xbmc/windowing/gbm/measure/MeterLink.h b/xbmc/windowing/gbm/measure/MeterLink.h
+index 10029635b6a7aad2f2014d958000d0adca4ab37a..9fd0852a67f0388d26b0284af0e3b13d5346099b 100644
+--- a/xbmc/windowing/gbm/measure/MeterLink.h
++++ b/xbmc/windowing/gbm/measure/MeterLink.h
+@@ -62,7 +62,12 @@ public:
+   // Each of these returns an empty string, or the word of what happened: one of hades-meter's
+   // ("none", "gone", "misread"...), "absent" (there is no such program), "stopped" (Cancel()) or
+   // "nonsense" (it said what it should not)
+-  std::string Open(); //!< nothing of what had been chosen before is of this one
++  /*!
++   * \brief The meter; nothing of what had been chosen before is of this one
++   * \param codes those that some meters ask for before they do anything (Codes.h). The program is told them only if
++   *        this one asks. "codes": it does, and there are none; "locked": none of them is its own
++   */
++  std::string Open(std::string_view codes = {});
+   /*!
+    * \brief The kind of display that it looks at: a word of KINDS, or "any"
+    *
+@@ -97,6 +102,7 @@ public:
+ 
+ private:
+   std::string Connect();
++  std::string Greet(bool codes);
+   std::string Say(std::string_view line, std::string_view data = {});
+   std::string Hear(std::string& line);
+   std::string Ask(std::string_view line, std::string_view first, std::string& rest,
+@@ -111,6 +117,7 @@ private:
+   std::vector<Type> m_types;
+   std::string m_chosen;
+   std::string m_file;
++  std::string m_codes;
+   std::atomic<bool> m_cancelled{false};
+ };
+ 
