@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:53:25 +0000
+Subject: [PATCH] [Music] Carry cue times past second 59 and frame 74
+
+Some programs round a position up to second 60 or frame 75, and some
+leave a note after the time. The stricter reading of indexes refuses
+those sheets, and the album appears as a single track. They were split
+before.
+
+The position is still clear, so carry the excess and ignore text after a
+blank. Missing fields, signs, text joined to the number and overflow are
+still refused.
+
+Fixes: bd740e7e0854 ("[Music] Validate cue indexes before converting frames to offsets")
+---
+ xbmc/CueDocument.cpp          |  8 +++++---
+ xbmc/test/TestCueDocument.cpp | 24 +++++++++++++++++++++++-
+ 2 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/CueDocument.cpp b/xbmc/CueDocument.cpp
+index bceb086d5230f0a53ba9e339dd0a2978fa813661..a7919a65f2188640b4a2105521bbd40f0af050f5 100644
+--- a/xbmc/CueDocument.cpp
++++ b/xbmc/CueDocument.cpp
+@@ -464,15 +464,17 @@ int CCueDocument::ExtractTimeFromIndex(std::string_view index, int& tick)
+   };
+ 
+   uint32_t minutes{}, seconds{}, frames{};
+-  if (!readField(minutes) || !readField(seconds) || seconds >= 60)
++  if (!readField(minutes) || !readField(seconds))
+     return -1;
+ 
+-  constexpr uint32_t framesPerSecond = 75;
+   const auto [last, error] = std::from_chars(current, end, frames);
+-  if (error != std::errc{} || last != end || frames >= framesPerSecond)
++  if (error != std::errc{} || (last != end && *last != ' ' && *last != '\t'))
+     return -1;
+ 
++  // Some programs round up to second 60 or frame 75, or leave a note after the time. The
++  // position is still clear, and a refusal would leave the whole album as a single track.
+   // Count whole CUE frames first. Keep the existing truncation at the millisecond boundary.
++  constexpr uint32_t framesPerSecond = 75;
+   const int64_t totalFrames = (int64_t{minutes} * 60 + seconds) * framesPerSecond + frames;
+   const int64_t milliseconds = totalFrames * 1000 / framesPerSecond;
+   if (milliseconds > std::numeric_limits<int>::max())
+diff --git a/xbmc/test/TestCueDocument.cpp b/xbmc/test/TestCueDocument.cpp
+index b5ae2e91fc7b6d0c699a31b2fe2b9756896f690c..70c44837f03a1d8c17285c7a99c7a049e8e74c5c 100644
+--- a/xbmc/test/TestCueDocument.cpp
++++ b/xbmc/test/TestCueDocument.cpp
+@@ -206,7 +206,7 @@ TEST(TestCueDocument, RejectInvalidIndexWithoutLeavingPartialTracks)
+   CCueDocument doc;
+   for (const auto* suffix : {"", "0 00:01:00", " 01:00", " :01:00", " 01::00", " 01:00:",
+                              " -1:00:00", " 00:-1:00", " 00:00:-1", " 1x:00:00", " 00:1x:00",
+-                             " 00:00:1x", " 00:60:00", " 00:00:75", " 35791:23:49",
++                             " 00:00:1x", " 00:00:01x note", " 35791:23:49",
+                              " 4294967296:00:00", " 00:4294967296:00", " 00:00:4294967296"})
+   {
+     SCOPED_TRACE(suffix);
+@@ -222,6 +222,28 @@ TEST(TestCueDocument, RejectInvalidIndexWithoutLeavingPartialTracks)
+   EXPECT_EQ(songs[1].iStartOffset, 26);
+ }
+ 
++TEST(TestCueDocument, CarrySecondsAndFramesOutOfRange)
++{
++  // Programs that round a position up write these. The album must still be split.
++  CCueDocument doc;
++  ASSERT_TRUE(doc.ParseTag("FILE \"album.flac\" WAVE\n"
++                           "  TRACK 01 AUDIO\n"
++                           "    INDEX 01 00:00:75\n"
++                           "  TRACK 02 AUDIO\n"
++                           "    INDEX 01 00:60:00\n"
++                           "  TRACK 03 AUDIO\n"
++                           "    INDEX 01 01:59:76 ; moved\n"
++                           "  TRACK 04 AUDIO\n"
++                           "    INDEX 01 02:75:80\t// moved"));
++
++  std::vector<CSong> songs;
++  doc.GetSongs(songs);
++  constexpr std::array boundaries{1000, 60000, 120013, 196066};
++  ASSERT_EQ(songs.size(), boundaries.size());
++  for (size_t i = 0; i < songs.size(); ++i)
++    EXPECT_EQ(songs[i].iStartOffset, boundaries[i]);
++}
++
+ TEST(TestCueDocument, DoNotCloseATrackWithAnIndexFromAnotherFile)
+ {
+   CCueDocument doc;
