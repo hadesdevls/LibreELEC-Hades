@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 24 Oct 2026 20:06:21 +0100
+Subject: [PATCH] [Video][Stacks] Mark a disc stack watched when its last part
+ finishes
+
+UpdateDiscStackBookmark() flags a finished disc stack with a time of -1,
+but OnPlayerCloseFile() then applied videoignoresecondsatstart to it and
+reset it to 0. The resume point was cleared without the play count
+being updated, so a stack played to the end wasn't marked watched.
+
+Skip the time based checks for a bookmark that is already finished.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 43b39c2650fb1e41f49a4ec7b2edf7e175f154f3)
+---
+ xbmc/application/ApplicationPlayerCallback.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index b19259b3a9371e7e6ca5ae9ed15b3168f834d361..7cc7c8ba5772101f90605e9b9046b365c830ebe1 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -453,8 +453,9 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
+     if (stackHelper->GetStack(file) != nullptr)
+       UpdateStackAndItem(file, fileItem, bookmark, stackHelper);
+ 
+-    // A next part bookmark counts parts rather than seconds, so time based checks don't apply
+-    if (!VIDEO::UTILS::GetNextPartFromBookmark(bookmark))
++    // Time based checks don't apply once finished, or to a next part bookmark (counts parts
++    // rather than seconds)
++    if (bookmark.timeInSeconds >= 0.0 && !VIDEO::UTILS::GetNextPartFromBookmark(bookmark))
+     {
+       if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
+           IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))
