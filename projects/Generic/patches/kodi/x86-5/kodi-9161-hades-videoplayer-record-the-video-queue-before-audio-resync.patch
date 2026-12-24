@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:41:23 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Record the video queue before audio
+ resync
+
+A seek back to the current position can follow a stalled stream
+while video is still queued. Capture the percentage used in the
+buffering decision before the flush clears it. Attach it to the
+request so a later manual seek cannot inherit the reading.
+
+Keep the order and number of queue reads. Omit the percentage
+if there was no video or the audio level skipped that read.
+---
+ xbmc/cores/VideoPlayer/DVDMessage.h    |  2 ++
+ xbmc/cores/VideoPlayer/SeekTrace.h     |  5 +++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 13 +++++++++----
+ 3 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDMessage.h b/xbmc/cores/VideoPlayer/DVDMessage.h
+index 59f96b02c32e3c0dc101e81a0dcaa4f69adfd0ea..47fffbaa5de4b396c9153617a55dd0f18dfa0912 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessage.h
++++ b/xbmc/cores/VideoPlayer/DVDMessage.h
+@@ -224,6 +224,7 @@ public:
+     bool restore = true;
+     bool trickplay = false;
+     bool audioResync = false; //!< Log the reason only if this request is handled.
++    int8_t resyncVideoLevel = -1; //!< Video queue percentage at the decision, if sampled.
+   };
+ 
+   explicit CDVDMsgPlayerSeek(CDVDMsgPlayerSeek::CMode mode) : CDVDMsg(PLAYER_SEEK),
+@@ -251,6 +252,7 @@ public:
+   bool GetTrickPlay() { return m_mode.trickplay; }
+   bool GetSync() { return m_mode.sync; }
+   bool IsAudioResync() const { return m_mode.audioResync; }
++  int8_t GetResyncVideoLevel() const { return m_mode.resyncVideoLevel; }
+ 
+ private:
+   CMode m_mode;
+diff --git a/xbmc/cores/VideoPlayer/SeekTrace.h b/xbmc/cores/VideoPlayer/SeekTrace.h
+index 748245665ae115d2dc70014d1a3b12e1d40035b1..2b802097475037672ad5a973ce7866705ac2261d 100644
+--- a/xbmc/cores/VideoPlayer/SeekTrace.h
++++ b/xbmc/cores/VideoPlayer/SeekTrace.h
+@@ -49,6 +49,7 @@ public:
+     bool relative = false; //!< asked for as a step from the time of the playback
+     bool paused = false; //!< the playback was paused
+     bool audioResync = false; //!< the player requested a resync at a reported audio level of 0%
++    int8_t resyncVideoLevel = -1; //!< Reported before the flush, or -1 if unavailable.
+   };
+ 
+   //! The player handled a seek; the frames added after number `added` are after it. Returns the
+@@ -102,7 +103,11 @@ public:
+   {
+     std::string line = "Seek: from " + Time(seek.fromMs) + " to " + Time(seek.toMs);
+     if (seek.audioResync)
++    {
+       line += " (audio resync at 0% queue level)";
++      if (seek.resyncVideoLevel >= 0 && seek.resyncVideoLevel <= 100)
++        line += " (video queue " + std::to_string(seek.resyncVideoLevel) + "% before flush)";
++    }
+     return line;
+   }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index ffe8a3d351487a9441148ec345975b22350be491..f9ee5eb0fbaadeb830ceb5d87e2ec45a82bb78ff 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3618,9 +3618,11 @@ void CVideoPlayer::HandlePlaySpeed()
+         }
+         else
+         {
+-          // start caching if audio and video have run dry
+-          if (m_VideoPlayerAudio->GetLevel() <= 50 &&
+-              m_processInfo->GetLevelVQ() <= 50)
++          // Keep the video level used to decide whether to buffer. The flush below clears it.
++          // As before, skip that read if the first audio sample already rules out buffering.
++          const int audioLevel = m_VideoPlayerAudio->GetLevel();
++          const int videoLevel = audioLevel <= 50 ? m_processInfo->GetLevelVQ() : -1;
++          if (audioLevel <= 50 && videoLevel <= 50)
+           {
+             SetCaching(CACHESTATE_FULL);
+           }
+@@ -3629,8 +3631,10 @@ void CVideoPlayer::HandlePlaySpeed()
+                    m_VideoPlayerAudio->GetLevel() == 0)
+           {
+             CLog::Log(LOGDEBUG,"CVideoPlayer::HandlePlaySpeed - audio stream stalled, triggering re-sync");
+-            FlushBuffers(DVD_NOPTS_VALUE, true, true);
+             CDVDMsgPlayerSeek::CMode mode;
++            if (m_CurrentVideo.id >= 0 && videoLevel >= 0 && videoLevel <= 100)
++              mode.resyncVideoLevel = static_cast<int8_t>(videoLevel);
++            FlushBuffers(DVD_NOPTS_VALUE, true, true);
+             mode.time = (int)GetUpdatedTime();
+             mode.backward = false;
+             mode.accurate = true;
+@@ -4910,6 +4914,7 @@ void CVideoPlayer::HandleMessages()
+       trace.fromMs = m_State.time;
+       trace.relative = msg.GetRelative();
+       trace.audioResync = msg.IsAudioResync();
++      trace.resyncVideoLevel = msg.GetResyncVideoLevel();
+       trace.paused = m_playSpeed == DVD_PLAYSPEED_PAUSE;
+       trace.toMs = msg.GetRelative() ? m_State.time + msg.GetTime() : msg.GetTime();
+       const auto leftOut = [&](const char* why)
