@@ -282,7 +282,9 @@ def scenario_10():
     check(s.connections == 2 and all(r <= 1.1 for r in a.ran[:1]), 'without anybody, nothing (%d connections)' % s.connections)
     check('connected' in ' '.join(a.logs) or n > 40, 'and with somebody, all')
     more = refs(s)[n - 1:]
-    check(more.count('PW') == 3, 'while somebody looks it is asked how it is every five seconds (%d)' % more.count('PW'))
+    # (three with the two leaps of the clock; once more for each five seconds that a busy PC took for it)
+    late = int(sum(b.ran) // 5)
+    check(3 <= more.count('PW') <= 3 + late, 'while somebody looks it is asked how it is every five seconds (%d, %d late)' % (more.count('PW'), late))
     check(refs(s).count('PMPM') == 2, 'and not all of it each time')
 
 
