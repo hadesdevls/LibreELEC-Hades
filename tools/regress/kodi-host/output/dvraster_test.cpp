@@ -111,10 +111,12 @@ struct CResolutionUtils
 };
 #include "dvraster_methods.inc"
 
-static const float RATES[] = {23.976025f, 24, 25, 29.97003f, 30, 50, 59.94006f, 60, 100, 119.88f, 120};
+static const float RATES[] = {23.976025f, 24, 25, 29.97003f, 30, 50, 59.94006f, 60, 100, 119.88f, 120, 47.952047f, 48};
+constexpr int ALL_RATES = 13;
 static const int SIZES[][2] = {{3840, 2160}, {1920, 1080}, {4096, 2160}, {1280, 720}, {1920, 1200}, {2560, 1440}};
 
-static bool CtaRate(float hz) { return hz < 60.5f; }
+// (none at 47.952 and 48 Hz, where a mode of the display may be, as those of 3.0 that Kodi makes are)
+static bool CtaRate(float hz) { return hz < 60.5f && (hz < 47 || hz > 49); }
 // what the rule says: the size carries native output with these rasters
 static bool Sized(int w, int h, Rasters r)
 {
@@ -192,7 +194,7 @@ int main()
   // the mode of a video, of random displays
   std::mt19937 random(20261222);
   const auto pick = [&random](int n) { return static_cast<int>(random() % n); };
-  long small = 0, big = 0, none = 0;
+  long small = 0, big = 0, none = 0, of48 = 0;
   for (int round = 0; round < 60000; ++round)
   {
     g_modes.clear();
@@ -202,7 +204,7 @@ int main()
     {
       const auto& s = SIZES[pick(8) % 6];
       const unsigned flags = pick(6) ? 0 : 1u << pick(3);
-      g_modes.push_back({s[0], s[1], RATES[pick(11)], flags, "mode " + std::to_string(i)});
+      g_modes.push_back({s[0], s[1], RATES[pick(ALL_RATES)], flags, "mode " + std::to_string(i)});
     }
     if (pick(3) == 0)
       for (int i = 0; i < static_cast<int>(g_modes.size()); ++i)
@@ -214,6 +216,8 @@ int main()
     const int before = pick(static_cast<int>(g_modes.size()));
     // (the rate of the video's mode, or another: "without adjustment" asks for the one in use)
     const float hz = pick(4) ? g_modes[before].fRefreshRate : RATES[pick(8)];
+    const bool film48 = hz > 47 && hz < 49;
+    of48 += film48;
     int chosen = before;
     const bool found = CResolutionUtils::FindDVTransportResolution(hz, useWhitelist, chosen);
     // the rule, written on its own
@@ -245,6 +249,9 @@ int main()
       Check(std::fabs(g_modes[chosen].fRefreshRate - hz) < 0.01f, "the refresh rate stays");
     if (g_rasters == Rasters::ONLY_2160)
       Check(!found || is(chosen, 3840), "off, 3840x2160 alone");
+    // (3.0: a film of 47.952 or 48 fps, of profile 20 or any other, in the mode that it has without Dolby Vision)
+    if (film48)
+      Check(!found && chosen == before, "at 48 Hz, no Dolby Vision and the mode as it was");
     (found ? is(chosen, 3840) ? big : small : none)++;
   }
   // the timing of the mode that carries it: one that the driver takes, of the same size and rate, where there is one
@@ -279,7 +286,7 @@ int main()
   std::printf("timings: %ld kept, %ld replaced, %ld without another\n", stayed, moved, alone);
   Check(stayed > 1000 && moved > 1000 && alone > 1000, "the rounds reach every end of the timings");
   std::printf("modes: %ld of 3840x2160, %ld of 1920x1080, %ld none\n", big, small, none);
-  Check(big > 5000 && small > 2000 && none > 5000, "the rounds reach every end");
+  Check(big > 5000 && small > 2000 && none > 5000 && of48 > 5000, "the rounds reach every end");
   // what the output offers, and the words of the log
   const std::vector<DVBRIDGE::ModeTraits> hdmi14 = {{1920, 1080, 23.976, false}, {1920, 1080, 60, false}};
   using DVBRIDGE::TransportModes;
@@ -323,6 +330,11 @@ int main()
         "1080p 0123456789ABCDEF\n", " \n", std::string("\0\0\n", 3), "1080p " + A + "\r\n"})
     Check(TRIAL::ReadKept(bad).empty(), "a line that this did not write, or cut short, is left out");
   Check(TRIAL::ReadKept("rubbish\n1080p " + A + "\n1080p " + A + "\n").size() == 1, "one line for a display");
+  const std::string each = "1080p " + A + "\nhdr10plus " + A + "\nprofile20 " + A + "\ndisplay " + A + "\n";
+  Check(TRIAL::WriteKept(TRIAL::ReadKept(each)) == each &&
+            TRIAL::IsKept(TRIAL::ReadKept("profile20 " + A + "\n"), TRIAL::Way::PROFILE_20, A) &&
+            !TRIAL::IsKept(TRIAL::ReadKept("profile20 " + A + "\n"), TRIAL::Way::DISPLAY, A),
+        "each trial by its own name");
   kept = {};
   for (int i = 0; i < 100; ++i)
   {

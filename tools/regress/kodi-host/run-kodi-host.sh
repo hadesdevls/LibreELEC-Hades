@@ -443,6 +443,10 @@
 #             nothing sends or tells of HDR10+ there while it is off, and its texts, in the source
 #             (output/hdr10plusdp_src.py), with its mutants. Its trial, and which connectors ask, are in the stage
 #             "converter" (output/converter_flow_test.cpp); the driver, in the stage dphdr10plus of linux/run-linux.sh
+#   dvprofile20 (3.0) native Dolby Vision of the 3D films that play in 2D (videoscreen.hadesdvprofile20): its setting,
+#             where its answer is asked and its texts, in the source (output/dvprofile20_src.py), with its mutants. Which
+#             streams it is of is in policy/dvconvert_test.cpp; its trial, in the stage "converter"
+#             (output/converter_flow_test.cpp)
 #   dvtrydisplay (3.0) Dolby Vision tried on a display whose Dolby Vision block is of an unknown version
 #             (videoscreen.hadesdvtrydisplay): its setting, how the kernel is told, that every other display is read as
 #             it is, the report and its texts, in the source (output/dvtrydisplay_src.py), with its mutants. Its trial
@@ -819,9 +823,12 @@ build() {
       dvraster) $RG_PY $S/output/dvraster_gen.py $K $D &&
                 $CXX ${WERR:-} -Wshadow $SAN -I $D -I $K/$GB/drm -I $X/cores/VideoPlayer/VideoRenderers/HwDecRender \
                   -I $K/tools/dvbridge -I $X $S/output/dvraster_test.cpp -o $D/t ;;
+      dvrpu) $RG_PY $S/output/dvrpu_gen.py $K $D &&
+             $CXX ${WERR:-} -Wshadow $SAN -I $D -I $K/$VP -I $X $S/output/dvrpu_test.cpp -o $D/t ;;
       dv1080_src) cp $S/output/dv1080_src.py $D/t ;;
       hdr10plusdp_src) cp $S/output/hdr10plusdp_src.py $D/t ;;
       dvtrydisplay_src) cp $S/output/dvtrydisplay_src.py $D/t ;;
+      dvprofile20_src) cp $S/output/dvprofile20_src.py $D/t ;;
       dvconverter) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/dvconverter_test.cpp -o $D/t ;;
       display) ff=$(ffinc) && printf "%s\n" "$ff" > "$D/ffmpeg" ;;
       converter_precision)
@@ -1928,9 +1935,11 @@ pass_re() {
     converter_paths) echo '^CONVERTER-PATHS PASSED$' ;;
     declares_src) echo '^DECLARES-SRC PASSED$' ;;
     dvraster) echo '^DVRASTER-TEST PASSED ' ;;
+    dvrpu) echo '^DVRPU-TEST PASSED$' ;;
     dv1080_src) echo '^DV1080-SRC PASSED$' ;;
     hdr10plusdp_src) echo '^HDR10PLUSDP-SRC PASSED$' ;;
     dvtrydisplay_src) echo '^DVTRYDISPLAY-SRC PASSED$' ;;
+    dvprofile20_src) echo '^DVPROFILE20-SRC PASSED$' ;;
     aviunderscan_src) echo '^AVIUNDERSCAN-SRC PASSED$' ;;
     playback_controls) echo '^PLAYBACK CONTROLS PASSED$' ;;
     sdr_panel) echo '^SDR selection: three signals, 29 exclusions, three failed starts, next video, hotplug and double press passed$' ;;
@@ -3979,6 +3988,16 @@ stage_dvtrydisplay() {
   mutants_clean
 }
 STAGES="$STAGES dvtrydisplay"
+
+# (3.0) native Dolby Vision of the 3D films that play in 2D (videoscreen.hadesdvprofile20), in the source
+# (output/dvprofile20_src.py), and what the decoder makes of a stream whose RPUs are missing, whose base layer may be no
+# picture by itself (output/dvrpu_test.cpp), and their mutants
+stage_dvprofile20() {
+  check dvprofile20_src dvrpu
+  mutants dvprofile20_src dvrpu
+  mutants_clean
+}
+STAGES="$STAGES dvprofile20"
 
 # (2.0) "Ask the TV to show the whole picture" on NVIDIA: AviUnderscan.h (output/aviunderscan_test.cpp); the setting
 # and its look from PresentRender() in the source (output/aviunderscan_src.py); and their mutants

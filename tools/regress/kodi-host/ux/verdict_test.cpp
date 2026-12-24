@@ -374,6 +374,19 @@ int main()
     expect(HeadCode(p) == "sdr" && s.state == Severity::OK && Notes(p).empty(),
            "an SDR video on that port: SDR, with nothing to say (" + HeadCode(p) + ")");
   }
+  // the badge of Dolby Vision: with the second number of the profile where it says what the base layer is
+  {
+    const auto badge = [](int profile, int compat, const char* layers = "BL")
+    { return VideoBadge("dolbyvision", false, profile, compat, layers); };
+    const std::string dv = "Dolby Vision, ";
+    expect(badge(20, 0) == dv + "P20.0" && badge(20, 4) == dv + "P20.4",
+           "a 3D film says 20.0 or 20.4 (" + badge(20, 0) + "; " + badge(20, 4) + ")");
+    expect(badge(10, 0) == dv + "P10.0" && badge(10, 1) == dv + "P10.1" && badge(8, 4) == dv + "P8.4",
+           "as AV1 and profile 8 do (" + badge(10, 1) + ")");
+    expect(badge(5, 0) == dv + "P5" && badge(8, 0) == dv + "P8" && badge(7, 6, "FEL") == dv + "FEL" &&
+               badge(0, 0) == "Dolby Vision",
+           "and the others as before (" + badge(5, 0) + ")");
+  }
   expect(CLostFrames::MIN_LOST == 6 && CLostFrames::WINDOW_S == 30.0 && CLostFrames::PART_S == 10.0 &&
              CLostFrames::SETTLE_S == 5.0 && LOST_GPU_BUSY == 90,
          "the thresholds: 6 frames over 30 s in two parts of 10 s, 5 s left out after a change, the graphics busy from 90 %");

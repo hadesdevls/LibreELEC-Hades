@@ -214,6 +214,8 @@ stage_choice() {
   try_choice stream-not-believed '  return stream == PictureEye::LEFT    ? BaseEye::LEFT' '  return false ? BaseEye::LEFT'
   try_choice p20-two-views '  return dvProfile == 20 && dvCompatibility == 0 && !rebuiltIn3D;' '  return dvProfile == 20 && dvCompatibility == 0 && !rebuiltIn3D && false;'
   try_choice p20-kept-before '  return dvProfile == 20 && dvCompatibility == 0 && !rebuiltIn3D;' '  return dvProfile == 20 && dvCompatibility == 0 && (rebuiltIn3D || true);'
+  try_choice one-eye-3d-before '  return stereoMode == "block_lr" || stereoMode == "block_rl";' '  return false && stereoMode.empty();'
+  try_choice one-eye-any-layout '  return stereoMode == "block_lr" || stereoMode == "block_rl";' '  return !stereoMode.empty();'
   try_choice pace-no-grace '  if (pace.seen < PACE_GRACE)' '  if (false)'
   try_choice pace-not-in-a-row '  pace.slowWindows = pace.heldBy == HeldBy::DECODER ? pace.slowWindows + 1 : 0;' '  pace.slowWindows = pace.heldBy == HeldBy::DECODER ? pace.slowWindows + 1 : pace.slowWindows;'
   try_choice pace-anyone-to-blame '  pace.slowWindows = pace.heldBy == HeldBy::DECODER ? pace.slowWindows + 1 : 0;' '  pace.slowWindows = pace.heldBy != HeldBy::NOTHING ? pace.slowWindows + 1 : 0;'

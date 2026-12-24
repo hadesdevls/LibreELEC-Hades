@@ -290,6 +290,12 @@ static void pictureDetails() {
   w.layers="BL";
   w.input.signal="hdr10plus";
   assert(details()=="1|dv:8:1:BL:1920:1080:23976|64566:0:64577:0|hdr10plus:0:47952|-");
+  // (a 3D film that plays one view: the number that tells 20.4 from 20.0)
+  w.profile=20;
+  w.compat=4;
+  assert(details()=="1|dv:20:4:BL:1920:1080:23976|64566:0:64577:0|hdr10plus:0:47952|-");
+  w.compat=0;
+  assert(details()=="1|dv:20:0:BL:1920:1080:23976|64566:0:64577:0|hdr10plus:0:47952|-");
   w.checking=false;
   assert(details().empty());
 }

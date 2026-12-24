@@ -17,7 +17,9 @@ types+=block((b/'dvbridge_upscale.h').read_text(),'enum dvbridge_upscale_method 
 # The SDR target belongs to the last drawn picture, including a cached eye.
 hp=(b/'dvbridge_placebo.h').read_text()
 cp=(b/'dvbridge_placebo.c').read_text()
-sdr=block(hp,'enum dvbridge_hdr10_curve {','\n};')+block(hp,'enum dvbridge_hdr10_gamut {','\n};')
+sh=(b/'dvbridge_shape.h').read_text()
+sdr=block(sh,'#define DVBRIDGE_SHAPE_POINTS ','\n')+block(sh,'struct dvbridge_shape {','\n};')
+sdr+=block(hp,'enum dvbridge_hdr10_curve {','\n};')+block(hp,'enum dvbridge_hdr10_gamut {','\n};')
 sdr+=block(hp,'enum dvbridge_hdr10_target {','\n};')+block(hp,'#define DVBRIDGE_SDR_WHITE ','\n};')
 sdr+=block(hp,'#define DVBRIDGE_SDR_WHITE_BRIGHT_ROOM ','\n};')
 types+=sdr+block(hp,'#define DVBRIDGE_SDR_CURVE_SETTING_AUTO ','\n}')
@@ -39,7 +41,7 @@ types+=block((b/'dvbridge_upscale.c').read_text(),'const char *dvbridge_upscale_
 (d/'menu_methods.inc').write_text(''.join(block(f,'void CWinSystemGbmGLESContext::SdrMenus'+name+'(','\n}') for name in ('KeepStep','AskKeep','Revert','Try','Check','End')))
 (d/'menu_present.inc').write_text(block(f,'  if (m_sdrMenus && rendered &&','    m_sdrMenusCheck = true;'))
 m=(g/'WinSystemGbm.cpp').read_text()
-trial=block(m,'struct TriedSetting\n','\n};')+block(m,'constexpr TriedSetting TRIED_SETTINGS[] = {','\n};')
+trial=block(m,'const char* TrialPatternOf(','\n}')+block(m,'struct TriedSetting\n','\n};')+block(m,'constexpr TriedSetting TRIED_SETTINGS[] = {','\n};')
 trial+=block(m,'const TriedSetting& TriedSettingOf(','\n}')+block(m,'std::string DVTrialConverterKey(','\n}')
 trial+=''.join(block(m,head,'\n}') for head in (
     'DVBRIDGE::Rasters CWinSystemGbm::DVRasters() const','void CWinSystemGbm::SetDVConverterDisplay(',
@@ -57,7 +59,8 @@ trial=trial.replace('#ifdef HAVE_DVBRIDGE\n','').replace('#endif\n','').replace(
 trial=trial.replace('std::chrono::steady_clock::now()', 'Clock::now()').replace('std::this_thread::sleep_for(', 'Wait(')
 (d/'converter_methods.inc').write_text(trial)
 wh=(g/'WinSystemGbm.h').read_text()
-(d/'converter_types.inc').write_text(block(wh,'  struct DVTrialOutput\n','  bool KeepDVTrial(DV_TRIAL::Way way, bool yes);'))
+(d/'converter_types.inc').write_text(block(wh,'  struct DVTrialOutput\n','  bool KeepDVTrial(DV_TRIAL::Way way, bool yes);')
+                                     +block(wh,'  bool SendsDVProfile20() const','}'))
 frame=block(f,'        if (presented && !m_dvSignalling)','          m_dvSignalling = true;')
 (d/'converter_frame.inc').write_text(frame+'        }\n')
 (d/'converter_plus.inc').write_text(block(m,'  const bool refused =\n','refused ? "refused" : HdrNotSentCode());'))
@@ -66,7 +69,7 @@ frame=block(f,'        if (presented && !m_dvSignalling)','          m_dvSignall
 c=(b/'dvbridge_render.c').read_text()
 (d/'cache_types.inc').write_text(types[:types.index('enum dvbridge_upscale_method')]+sdr)
 (d/'cache_get.inc').write_text(block(c,'const struct dvbridge_picture_info *dvbridge_render_picture_info(', '\n}'))
-(d/'cache_write.inc').write_text(block(c[c.index('/* Keep the processing with the pixels'):], '        if (kept < 0)', '        r->hdr10_whole = true;'))
+(d/'cache_write.inc').write_text(block(c[c.index('/* Keep the processing with the pixels'):], '        if (kept < 0)', '            r->hdr10_shown = into;'))
 
 # Use the same raw EDID reader and both sets of player properties as Kodi. Keep
 # the decision to send a signal separate from what a skin can say about it.

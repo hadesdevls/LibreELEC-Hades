@@ -17,6 +17,7 @@
 #   synth81     a synthetic profile 8.1 stream with level 5 and no level 1 through FFmpeg and the serializer (issue #36)
 #   cover       frames of a profile 7 FEL stream drawn with things over them and packed, and the direct way into the
 #               window: their bytes against ref/meta/cover-*.hashes (cover_test_direct.c)
+#   ipt         what a picture in IPT-PQ-c2 is composed with while its own metadata are missing (ipt_test.c)
 # usage: run-dvbridge-meta.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -1066,5 +1067,32 @@ stage_film() {
   rg_rm "$O/m"
 }
 
+# --------------------------------------------------------------------------------------------------- ipt
+# (3.0) What a picture whose base layer is no picture by itself is composed with while its own metadata are missing
+# (ipt_test.c). Mutants: the test "ipt" of mut_scenes.py.
+ipt_build() { # <output> <tree root>
+  local S=$2/tools/dvbridge
+  gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-sign-compare -fsanitize=address,undefined -fno-omit-frame-pointer -I"$S" \
+    -isystem "$FF/include" -isystem "$LP/include" -o "$1" "$T/ipt_test.c" "$S/dvbridge_measured.c" "$S/dvbridge_hdr10plus.c" \
+    "$LP/lib/libplacebo.a" -L"$FF/lib" -lavcodec -lavutil -lm -lpthread -ldl -lstdc++ || { echo "BUILD FAILED ipt"; return 1; }
+}
+ipt_run() { LD_LIBRARY_PATH=$FF/lib nice -n 19 "$1"; }
+ipt_one() { ipt_build "$2" "$1" && ipt_run "$2"; }
+ipt_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && ipt_build "$2/m-bin" "$2/m" && ipt_run "$2/m-bin"; }
+stage_ipt() {
+  setup
+  local O=$RG_W/ipt L=$RG_W/logs/ipt.log v m
+  SPEC=$T/mut_scenes.py
+  rg_fresh "$O"
+  rg_log "$L" ipt_one "$K" "$O/ipt"
+  v=$(rg_pass "$L" "^IPT: [1-9][0-9]* checks, 0 failed")
+  rg_item ipt "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(mutants "$SPEC" ipt); do
+    rg_log "$RG_W/logs/mut-$m.log" ipt_mut "$m" "$O"
+    mitem "mutant-$m" "$RG_W/logs/mut-$m.log" "$(wanted "$SPEC" "$m")"
+  done
+  rg_rm "$O/m"
+}
+
 # --------------------------------------------------------------------------------------------------- the whole run
-rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping synth81 scenes film" "$@"
+rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping synth81 scenes film ipt" "$@"

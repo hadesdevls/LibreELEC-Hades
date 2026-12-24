@@ -21,7 +21,8 @@
 //     NVIDIA's decoder (NvidiaDriverSeries(), NvdecForTwoViews()) and the disparity adjustment (LeftEyeShift());
 //   - the graphics card's decoder for the base view (HybridBaseForTwoViews(), by default only where the
 //     processor alone does not keep up, the processor's path of 1.2.2 everywhere else), how a stream that does not keep
-//     up goes on by what a pair took with it and without (AfterSlow()), and what Kodi does with what each picture of the decoder says of its base view (HybridSaw()).
+//     up goes on by what a pair took with it and without (AfterSlow()), and what Kodi does with what each picture of the decoder says of its base view (HybridSaw());
+//   - a track of which one eye is decoded: a 2D video where the container says that its eyes are laced (OneViewIs2D()).
 // usage: mvhevc_choice_test <folder of MVHEVCS_*.bit> [<private data file> <layer|none>]...
 // Prints FAIL lines and "N checks, M failed".
 #include "MultiviewChoice.h"
@@ -1015,6 +1016,18 @@ static void OneOfEvery()
   std::printf("one of every: at the same distance, only where the graphics card is what is slow\n");
 }
 
+// (3.0) one eye alone: of the names that Matroska's demuxer of FFmpeg gives a track, those whose eyes are not in the picture
+static void OneEyeAlone()
+{
+  for (const char* name : {"block_lr", "block_rl"})
+    CHECK(OneViewIs2D(name), "%s: one eye alone is not taken for 2D", name);
+  for (const char* name :
+       {"", "mono", "left_right", "right_left", "bottom_top", "top_bottom", "checkerboard_rl", "checkerboard_lr",
+        "row_interleaved_rl", "row_interleaved_lr", "col_interleaved_rl", "col_interleaved_lr", "anaglyph_cyan_red",
+        "anaglyph_green_magenta", "block", "block_lr_"})
+    CHECK(!OneViewIs2D(name), "%s: taken for 2D", name);
+}
+
 int main(int argc, char** argv)
 {
   if (argc < 2)
@@ -1025,6 +1038,7 @@ int main(int argc, char** argv)
   Streams(argv[1]);
   Scalability(argv[1]);
   Eyes();
+  OneEyeAlone();
   Tracks(argv[1]);
   Pacing();
   HeldBack();

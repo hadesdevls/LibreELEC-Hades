@@ -100,4 +100,17 @@ MUTANTS = [
     ('burnt-bars-in-average', 'tools/dvbridge/dvbridge_measured.c',
      [('    if (m->p.leave_burnt && bars && (y0 > ry0 || y1 < ry1)) {', '    if (false && bars) {')],
      'burnt', 1, 'the bars of a scene counted in its average'),
+    # what a picture in IPT-PQ-c2 is composed with while its own metadata are missing
+    ('ipt-scene-kept', 'tools/dvbridge/dvbridge_measured.c',
+     [('        if ((level >= 1 && level <= 5) || level == 8 || level == 10)\n', '        if (level == 0)\n')],
+     'ipt', '-', 'the scene of the last picture stays'),
+    ('ipt-full-range-only', 'tools/dvbridge/dvbridge_measured.c',
+     [('    for (int c = 0; narrow && c < 3; ++c) {', '    for (int c = 0; narrow && c < 0; ++c) {')],
+     'ipt', '-', 'a film in narrow range taken as one in full range: black is grey'),
+    ('ipt-as-ycbcr', 'tools/dvbridge/dvbridge_measured.c',
+     [('        col->ycc_to_rgb_matrix[i] = (AVRational){ycc[i], 8192};\n', '        (void)ycc;\n')],
+     'ipt', '-', 'its colours taken for YCbCr'),
+    ('ipt-no-display', 'tools/dvbridge/dvbridge_measured.c',
+     [('    if (!base)\n        base = dvbridge_profile81_metadata(0, 0, 0, NULL, &unknown, light, false, size);\n', '    (void)unknown;\n')],
+     'ipt', '-', 'nothing made where the mastering display is not known'),
 ]

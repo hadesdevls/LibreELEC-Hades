@@ -467,19 +467,25 @@ struct Info
   const Settings& GetVideoSettings() const { return settings; }
   Settings settings;
 };
+enum class StreamHdrType
+{
+  HDR_TYPE_NONE,
+  HDR_TYPE_DOLBYVISION
+};
 struct Picture
 {
   std::string stereoMode;
+  StreamHdrType hdrType{StreamHdrType::HDR_TYPE_NONE};
 };
 struct Hints
 {
   std::string stereo_mode;
 };
-std::string Layout(const std::string& decoder, const std::string& file, M user, bool invert)
+std::string Layout(const std::string& decoder, const std::string& file, M user, bool invert, bool dolbyVision = false)
 {
   Info m_processInfo;
   m_processInfo.settings = {static_cast<int>(user), invert};
-  Picture m_picture{decoder};
+  Picture m_picture{decoder, dolbyVision ? StreamHdrType::HDR_TYPE_DOLBYVISION : StreamHdrType::HDR_TYPE_NONE};
   const Hints m_hints{file};
 #include "layout.inc"
   return m_picture.stereoMode;
@@ -506,6 +512,13 @@ void Inverted()
   check(Layout("", "", M::SPLIT_HORIZONTAL, true) == "bottom_top", "top and bottom by hand, inverted");
   check(Layout("", "", M::SPLIT_VERTICAL, false) == "left_right", "side by side by hand");
   check(Layout("", "", M::SPLIT_HORIZONTAL, false) == "top_bottom", "top and bottom by hand");
+  // (3.0) MV-HEVC in Dolby Vision, one eye of it on the screen: the one that its metadata are of
+  g_gfx.m_stereoMode = M::MONO;
+  check(Layout("", "block_lr", M::OFF, true, true) == "block_lr", "Dolby Vision, one eye: that of its metadata");
+  check(Layout("", "block_lr", M::OFF, true) == "block_rl", "HDR10, one eye: the other one");
+  g_gfx.m_stereoMode = M::HARDWAREBASED;
+  check(Layout("", "block_lr", M::OFF, true, true) == "block_rl", "Dolby Vision in 3D: the other way round");
+  g_gfx.m_stereoMode = M::OFF;
   for (const char* flat : {"", "mono"})
     for (const bool invert : {false, true})
     {

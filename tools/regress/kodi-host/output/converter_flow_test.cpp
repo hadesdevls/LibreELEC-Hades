@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Hades
 // Exercise the trials of native Dolby Vision themselves: TestDVConverter(), "Dolby Vision at 1080p",
-// "HDR10+ over DisplayPort" and "Try Dolby Vision on this display" from their settings (TriedSettingChanged(),
-// TrySetting()) to what the output takes from them (DVRasters(), HDR10PlusSends(), DVDisplayInfo()), and what they
-// share, RunDVTrial().
+// "HDR10+ over DisplayPort", "Dolby Vision for 3D films shown in 2D" and "Try Dolby Vision on this display" from their
+// settings (TriedSettingChanged(), TrySetting()) to what the output takes from them (DVRasters(), HDR10PlusSends(),
+// SendsDVProfile20(), DVDisplayInfo()), and what they share, RunDVTrial().
 // Time advances only in the event loop or in a modal dialog.
 #include "DVConverter.h"
 #include "DVDisplaySignal.h"
@@ -36,18 +36,20 @@ constexpr int WINDOW_DIALOG_PROGRESS=1, WINDOW_DIALOG_YES_NO=2, TMSG_MEDIA_PLAY=
   TMSG_CALLBACK=5;
 constexpr int LOGINFO=1,LOGWARNING=2,LOGERROR=3;
 constexpr auto DV_TRIAL_PATTERN="/test/visible.mkv",HDR10PLUS_TRIAL_PATTERN="/test/plus.mkv",
+  DV_PROFILE20_TRIAL_PATTERN="/test/film.mkv",
   DV_CONVERTER_TESTS="local",
   DV_TRIAL_ANSWERS="answers";
 struct CSettings {
   static constexpr auto SETTING_VIDEOSCREEN_HADESDV1080="videoscreen.hadesdv1080";
   static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10PLUSDP="videoscreen.hadeshdr10plusdp";
   static constexpr auto SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY="videoscreen.hadesdvtrydisplay";
+  static constexpr auto SETTING_VIDEOSCREEN_HADESDVPROFILE20="videoscreen.hadesdvprofile20";
   bool GetSetting(const char*)const{return true;}
   bool GetBool(const char*)const;
   void SetBool(const char*,bool);
 };
 constexpr auto RASTER=CSettings::SETTING_VIDEOSCREEN_HADESDV1080,PLUS=CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP,
-  TRY=CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY;
+  TRY=CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY,FILM=CSettings::SETTING_VIDEOSCREEN_HADESDVPROFILE20;
 namespace KODI::MESSAGING {
 struct ThreadMessageCallback {
   void (*callback)(void*);
@@ -72,7 +74,7 @@ struct Sim {
   bool stopping{},playing{},video{},queued{},trial{},connected{true},loaded{true};
   bool yes{true},no{},escape{},timeout{},cancel{},busy{},replace{},nested{},wrongStart{},plugOnOpen{};
   int starts{},questions{},stops{},writes{},notices{},unavailable{};
-  bool noChip{},offers{true},off{},written{true};
+  bool noChip{},offers{true},off{},native{true},written{true};
   std::map<std::string,bool> on;
   KODI::MESSAGING::ThreadMessageCallback* callback{};
   std::string driver="i915",type="DP",notSent,reason;
@@ -138,7 +140,8 @@ std::shared_ptr<const UTILS::CDisplayInfo> Display(unsigned version,bool qs=true
 bool CSettings::GetBool(const char* id)const{++state.settingReads;return state.on[id];}
 struct CLog { template<class... A> static void Log(A...){} };
 struct CDetectedProperty {static void DisplayLooked(){}};
-namespace XFILE {struct CFile {static bool Exists(const char* p){return (p==DV_TRIAL_PATTERN || p==HDR10PLUS_TRIAL_PATTERN) && state.loaded;}};}
+namespace XFILE {struct CFile {static bool Exists(const char* p){return (p==DV_TRIAL_PATTERN || p==HDR10PLUS_TRIAL_PATTERN || p==DV_PROFILE20_TRIAL_PATTERN) &&
+  state.loaded;}};}
 DV_TRIAL::Kept ReadDVTrialAnswers(){++state.fileReads;return DV_TRIAL::ReadKept(state.answers);}
 bool WriteDVText(const char* path,const std::string& text){
   assert(path==DV_TRIAL_ANSWERS);
@@ -273,7 +276,8 @@ struct CWinSystemGbm : CWinSystemBase {
   std::atomic<bool> m_dvTrialNative{};
   mutable std::atomic<int> m_dvRaster1080On{-1};
   mutable std::atomic<int> m_hdr10PlusDpOn{-1};
-  mutable std::atomic<int> m_dvDisplayOn{-1};
+  mutable std::atomic<int> m_dvDisplayOn{-1},m_dvProfile20On{-1};
+  bool m_dvDisabled{};
   std::atomic<bool> m_hdr10PlusDpChoice{},m_dvTryDisplayChoice{};
   mutable std::mutex m_infoLock;
   mutable std::shared_ptr<const UTILS::CDisplayInfo> m_dvInfo=Display(2),m_dvTried,m_dvTriedOf;
@@ -300,6 +304,7 @@ struct CWinSystemGbm : CWinSystemBase {
   bool SupportsHDR10Plus()const{return state.plusDisplay;}
   bool OffersDVRaster1080(const CDRMConnector&)const{return state.offers;}
   bool DVTurnedOff()const{return state.off;}
+  bool SupportsNativeDVOutput(bool)const{return state.native;}
   DV_DISPLAY::Signal NativeDVSignal()const{return state.signal;}
 #include "converter_types.inc"
   void NoteDVTrial(bool,const std::string&);
@@ -334,7 +339,8 @@ struct CWinSystemGbm : CWinSystemBase {
 };
 CWinSystemBase* CServiceBroker::GetWinSystem(){return state.win;}
 const char* TrialPattern(){
-  return state.win->m_dvTrial==DV_TRIAL::Way::HDR10PLUS_DP?HDR10PLUS_TRIAL_PATTERN:DV_TRIAL_PATTERN;
+  return state.win->m_dvTrial==DV_TRIAL::Way::HDR10PLUS_DP?HDR10PLUS_TRIAL_PATTERN:
+    state.win->m_dvTrial==DV_TRIAL::Way::PROFILE_20?DV_PROFILE20_TRIAL_PATTERN:DV_TRIAL_PATTERN;
 }
 #include "converter_methods.inc"
 void DuringTrial(){
@@ -342,15 +348,17 @@ void DuringTrial(){
   using DV_TRIAL::Way;
   auto& win=*state.win;
   const Way way=win.m_dvTrial;
-  const bool raster=way==Way::RASTER_1080,plus=way==Way::HDR10PLUS_DP,display=way==Way::DISPLAY;
-  assert(raster || plus || display || way==Way::CONVERTER);
+  const bool raster=way==Way::RASTER_1080,plus=way==Way::HDR10PLUS_DP,display=way==Way::DISPLAY,
+    film=way==Way::PROFILE_20;
+  assert(raster || plus || display || film || way==Way::CONVERTER);
   assert(state.trial==(way==Way::CONVERTER));
   assert((!raster || !state.on[RASTER]) && (!plus || !state.on[PLUS])); // a power cut finds the setting off,
-  assert(!display || !state.on[TRY]);
-  assert((!raster && !plus && !display) || !win.DVTrialKept(way)); // and no answer
+  assert((!display || !state.on[TRY]) && (!film || !state.on[FILM]));
+  assert((!raster && !plus && !display && !film) || !win.DVTrialKept(way)); // and no answer
   assert(win.DVRasters()==(raster?DVBRIDGE::Rasters::ONLY_1080:DVBRIDGE::Rasters::ONLY_2160));
   assert(win.HDR10PlusSends(win.m_DRM->port)==plus);
   assert(win.DVDisplayInfo()->DolbyVisionTried()==display);
+  assert(win.SendsDVProfile20()==film);
 }
 // the callback of the setting (CDisplaySettings::OnSettingChanged())
 void CSettings::SetBool(const char* id,bool on){
@@ -569,6 +577,69 @@ int main() {
     assert(!state.starts);
   }
   puts("ok: HDR10+ by itself on every other connector; off, one read of the setting for a video and none of the file");
+
+  // "Dolby Vision for 3D films shown in 2D", with a pattern of its own. expected: on, kept, and sent to this display
+  auto film=[&](bool expected,auto setup){
+    state={};
+    state.noChip=true;state.answer=1000ms;
+    const std::string before="profile20 "+B+"\n1080p "+A+"\n";
+    state.answers=before;
+    CWinSystemGbm win;
+    state.win=&win;
+    state.onFrame=[&]{win.frame(win.SendsDVProfile20(),false,false,true,false);};
+    setup(win);
+    TurnOn(FILM);
+    assert(win.m_dvTrial==DV_TRIAL::Way::NONE && !state.queued);
+    assert(state.on[FILM]==expected);
+    assert(state.answers==(expected?before+"profile20 "+A+"\n":before));
+    for(const auto& [key,yes]:{std::pair{A,expected},{B,expected},{std::string("0000000000000000"),false}}){
+      win.SetDVConverterDisplay("");win.SetDVConverterDisplay(key);
+      assert(win.SendsDVProfile20()==yes);
+    }
+    assert(win.DVRasters()==Rasters::ONLY_2160);
+  };
+  film(true,[](auto&){}); assert(state.starts==1 && state.questions==1 && state.stops==1 && state.notices==1);
+  film(true,[](auto& w){w.m_dvDisabled=true;state.native=false;}); // (one that failed before is tried again)
+  film(false,[](auto&){state.yes=false;state.no=true;}); assert(state.stops==1 && state.notices==1);
+  film(false,[](auto&){state.yes=false;state.timeout=true;state.answer=15000ms;}); assert(state.stops==1);
+  film(false,[](auto&){state.escape=true;}); assert(state.stops==1);
+  film(false,[](auto&){state.written=false;}); assert(state.questions==1);
+  puts("ok: Dolby Vision for 3D films in 2D is on after a Yes that was kept, and off after a No, no answer or Esc");
+  film(false,[](auto&){state.onQuestion=[]{state.connected=false;};}); assert(state.stops==1);
+  film(false,[](auto&){state.onQuestion=[]{state.events+=2;};}); assert(state.stops==1);
+  film(false,[](auto&){state.onQuestion=[]{state.display="fedcba9876543210";};}); assert(state.stops==1);
+  film(false,[](auto&){state.onFrame=[]{};}); assert(state.now==20s && state.stops==1 && state.unavailable==1);
+  film(false,[](auto& w){state.onFrame=[&w]{if(state.now==0s)w.NoteDVTrial(false,"mode");};}); assert(state.unavailable==1);
+  film(false,[](auto&){state.onQuestion=[]{state.stopping=true;};}); assert(state.notices==0);
+  film(false,[](auto&){state.loaded=false;}); assert(!state.playing && !state.questions && !state.stops);
+  film(false,[](auto&){state.native=false;}); assert(!state.starts && state.unavailable==1);
+  film(false,[](auto&){state.off=true;}); assert(!state.starts && state.unavailable==1);
+  film(false,[](auto&){state.playing=true;}); assert(!state.starts && !state.stops && state.unavailable==1);
+  film(false,[](auto& w){w.m_dvConverterDisplay=state.display="";}); assert(!state.starts);
+  puts("ok: ... and after the cable goes, another display, no frame in 20 s or the end of Kodi; where it cannot be tried "
+       "nothing plays");
+  {
+    // off: the setting is read once for a video, its file never; on, the file once, and turned off while a film
+    // plays, that one goes on as it is
+    state={};
+    state.answers="profile20 "+A+"\n";
+    CWinSystemGbm win;
+    state.win=&win;
+    for(int video=0;video<3;++video){
+      win.m_dvProfile20On=-1;
+      for(int call=0;call<1000;++call)assert(!win.SendsDVProfile20());
+    }
+    assert(state.settingReads==3 && state.fileReads==0);
+    state.on[FILM]=true;win.m_dvProfile20On=-1;
+    for(int call=0;call<1000;++call)assert(win.SendsDVProfile20());
+    assert(state.settingReads==4 && state.fileReads==1);
+    state.playing=true;
+    CSettings().SetBool(FILM,false);
+    assert(win.SendsDVProfile20() && state.answers.empty());
+    win.m_dvProfile20On=-1;
+    assert(!win.SendsDVProfile20());
+  }
+  puts("ok: 3D films in 2D off, one read of the setting for a video and none of the file");
 
   // "Try Dolby Vision on this display", whose block is of version 4. expected: on, kept, and taken as Standard
   auto tried=[&](bool expected,auto setup){

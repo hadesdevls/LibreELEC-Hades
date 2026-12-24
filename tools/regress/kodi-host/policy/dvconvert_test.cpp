@@ -91,15 +91,79 @@ int main()
           "with nothing (20.0 is IPT-PQ-c2 as Dolby's table of profiles defines it; it was shown as PQ before: "
           "green and purple); in every other stream it is one", ok);
     // Hades: profile 20, Dolby Vision in MV-HEVC: rebuilt and sent as HDR10 where its base layer is no
-    // picture (with either setting), never natively; its base view decoded by the processor goes to the bridge as
+    // picture (with either setting), and natively only where it was tried; its base view decoded by the processor goes to the bridge as
     // profile 5 does; the subtitles of a 20.0 video are those of a PQ video
     Check("profile 20.0 is reconstructed with either setting, as profile 5",
           ConversionEligible(Setting::NEEDED, 20, 0, false, false, false, false) &&
               ConversionEligible(Setting::NO_PICTURE_ONLY, 20, 0, false, false, false, false) &&
               !ConversionEligible(Setting::NEEDED, 20, 4, false, false, false, false));
-    Check("profile 20 never goes out natively; every other profile may",
-          !DVBRIDGE::NativeProfile(20) && DVBRIDGE::NativeProfile(5) && DVBRIDGE::NativeProfile(7) &&
-              DVBRIDGE::NativeProfile(8) && DVBRIDGE::NativeProfile(10) && DVBRIDGE::NativeProfile(0));
+    ok = true;
+    for (int profile : {0, 4, 5, 7, 8, 9, 10})
+      ok &= DVBRIDGE::NativeProfile(profile, false) && DVBRIDGE::NativeProfile(profile, true);
+    Check("profile 20 does not go out natively where nobody tried it; every other profile may",
+          ok && !DVBRIDGE::NativeProfile(20, false));
+    Check("(3.0) tried with this display (videoscreen.hadesdvprofile20), profile 20 goes out natively, whatever its base layer",
+          DVBRIDGE::NativeProfile(20, true));
+    // (3.0) what follows from a stream's profile, for one of profile 20 as for the one of a single view that its base
+    // layer is that of: 20.0 as 5 (IPT-PQ-c2), 20.4 as 8.4 (HLG). Every question of this file that takes the profile
+    ok = true;
+    int asked = 0;
+    for (const auto& same : {std::pair{std::pair{20, 0}, std::pair{5, 0}}, std::pair{std::pair{20, 4}, std::pair{8, 4}}})
+    {
+      const auto [p20, c20] = same.first;
+      const auto [p2d, c2d] = same.second;
+      const auto alike = [&](auto a, auto b) { ok &= a == b; ++asked; };
+      alike(DVBRIDGE::BaseLayerIsNoPicture(p20, c20), DVBRIDGE::BaseLayerIsNoPicture(p2d, c2d));
+      alike(DVBRIDGE::BaseLayerIsKnownPicture(p20, c20), DVBRIDGE::BaseLayerIsKnownPicture(p2d, c2d));
+      alike(DVBRIDGE::BaseLayerIsHdr10(p20, c20), DVBRIDGE::BaseLayerIsHdr10(p2d, c2d));
+      alike(DVBRIDGE::BaseLayerTransferOf(p20, c20), DVBRIDGE::BaseLayerTransferOf(p2d, c2d));
+      alike(DVBRIDGE::ConversionGivenUpOf(p20, c20), DVBRIDGE::ConversionGivenUpOf(p2d, c2d));
+      alike(DVBRIDGE::CpuPicturesEligible(p20, false, true), DVBRIDGE::CpuPicturesEligible(p2d, false, true));
+      for (const bool pq : {false, true})
+        alike(DVBRIDGE::BaseLayerComposable(DVBRIDGE::BaseLayerTransferOf(p20, c20), pq),
+              DVBRIDGE::BaseLayerComposable(DVBRIDGE::BaseLayerTransferOf(p2d, c2d), pq));
+      for (int choice = 0; choice <= 8; ++choice)
+      {
+        const auto c = static_cast<DVBRIDGE::OutputChoice>(choice);
+        alike(DVBRIDGE::OutputChoiceOffered(c, p20, c20), DVBRIDGE::OutputChoiceOffered(c, p2d, c2d));
+        for (const Setting s : {Setting::NEVER, Setting::NO_PICTURE_ONLY, Setting::NEEDED, Setting::ALSO_ENHANCEMENT,
+                                Setting::EVERY})
+          for (int bits = 0; bits < 8; ++bits)
+            alike(DVBRIDGE::ConversionTargetOf(bits & 1, bits & 2, s, bits & 4, c, p20, c20, false, false, false, false),
+                  DVBRIDGE::ConversionTargetOf(bits & 1, bits & 2, s, bits & 4, c, p2d, c2d, false, false, false, false));
+      }
+    }
+    Check("(3.0) and every rule that asks the profile answers for 20.0 what it answers for 5, and for 20.4 what for 8.4 "
+          "(754 questions): an HLG base layer is composed where its RPU says that its picture is in ST 2084, and plays as "
+          "HLG otherwise",
+          ok && asked == 754 && !DVBRIDGE::BaseLayerComposable(DVBRIDGE::BaseLayerTransferOf(20, 4), false) &&
+              DVBRIDGE::BaseLayerComposable(DVBRIDGE::BaseLayerTransferOf(20, 4), true));
+    // (3.0) at 47.952 and 48 Hz no mode carries native Dolby Vision, whatever the display: a film of that rate keeps the
+    // mode that it has without it (dvraster_test.cpp, mode48/mode48_choice.cpp), and there 20.0 is rebuilt as HDR10
+    ok = true;
+    for (const double hz : {48000.0 / 1001, 48.0, 100.0, 120000.0 / 1001, 120.0})
+      for (const auto rasters : {DVBRIDGE::Rasters::ONLY_2160, DVBRIDGE::Rasters::BOTH, DVBRIDGE::Rasters::ONLY_1080})
+        ok &= !DVBRIDGE::IsTransportMode(3840, 2160, hz, false, rasters) &&
+              !DVBRIDGE::IsTransportMode(1920, 1080, hz, false, rasters);
+    Check("(3.0) at 47.952 and 48 Hz, and above 60, no mode carries native Dolby Vision; profile 20.0 is rebuilt as HDR10 "
+          "there, as profile 5 is", ok && DVBRIDGE::ConversionTargetOf(true, false, Setting::NEEDED, false,
+                                                                      DVBRIDGE::OutputChoice::AUTOMATIC, 20, 0, false,
+                                                                      false, false, false) == DVBRIDGE::ConversionTarget::HDR10);
+    // (3.0) a base layer that is no picture by itself is never shown, but for a video that says itself that it is HDR10
+    // and had no RPU at all (coded again, with the record of its source), and never of profile 20
+    ok = true;
+    for (int profile : {0, 4, 5, 7, 8, 9, 10, 20})
+      for (int compatible : {0, 1, 2, 4, 6})
+        for (int bits = 0; bits < 4; ++bits)
+        {
+          const bool read = bits & 1, hdr10 = bits & 2;
+          const bool never = profile == 5 ? read || !hdr10
+                             : compatible ? false
+                             : profile == 10 ? read || !hdr10 : profile == 20;
+          ok &= DVBRIDGE::BaseLayerNeverShown(profile, compatible, read, hdr10) == never;
+        }
+    Check("(3.0) the base layer of 5, 10.0 and 20.0 is never shown, with or without its RPU; but of 5 or 10 without any RPU "
+          "whose pictures say that they are HDR10; any other base layer is a picture", ok);
     Check("the pictures of profile 20 that the processor decodes go to the bridge, with their own RPU only",
           DVBRIDGE::CpuPicturesEligible(20, false, true) && !DVBRIDGE::CpuPicturesEligible(20, false, false) &&
               !DVBRIDGE::CpuPicturesEligible(7, true, true) && DVBRIDGE::CpuPicturesEligible(5, false, true));
