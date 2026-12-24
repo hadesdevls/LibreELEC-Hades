@@ -1141,11 +1141,15 @@ void PausePcm::Rebuffered(const Case& c, double leftMs, double engineHeldMs, dou
   unsigned int outRate = 0;
   const auto f = Played(Device::Get().Pieces(), outRate);
   ASSERT_GT(outRate, 0u);
+  // (an output closed by the pause is opened again. The film's own start on one is up to 50 ms off, left to the player's
+  // clock, and says nothing of the place after the pause, which is that of the picture; and the silence before the sound
+  // goes by whole periods of the output, 50 ms: one more of them where the resume just misses one)
+  const bool closed = c.keepAlive == 0 && leftMs < 0;
   double before = 0, first = -1, firstError = 0, last = 0, worst = 0;
   for (const Frame& x : f)
   {
     const double error = player.PtsOf(x.n) - clock.At(x.at);
-    if (x.at < tPause - leftMs - 100)
+    if (!closed && x.at < tPause - leftMs - 100)
       before = error;
     if (x.at < tResume + 20 || x.at > tResume + 1500)
       continue;
@@ -1165,7 +1169,7 @@ void PausePcm::Rebuffered(const Case& c, double leftMs, double engineHeldMs, dou
   }
   ASSERT_GE(first, 0) << "no sound after the resume";
   EXPECT_LE(worst, 5.0);
-  EXPECT_LE(first - tResume, 180.0 + engineHeldMs + thenMs);
+  EXPECT_LE(first - tResume, (closed ? 230.0 : 180.0) + engineHeldMs + thenMs);
   EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
 }
 // Pauses that come before the output has heard of the resume before them (engine_sync_raw.cpp): the picture moves 40 ms
