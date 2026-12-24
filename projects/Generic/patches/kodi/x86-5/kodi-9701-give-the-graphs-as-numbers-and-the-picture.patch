@@ -1,0 +1,1025 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:06:43 +0000
+Subject: [PATCH] [Hades][Scopes] Give the graphs as numbers and the picture
+ small
+
+For who looks from a phone. OpenAfar() makes the same passes as the
+dialog, twice a second and with the same rests when a frame comes late,
+and gives the waveform, the histogram and the colours as short lists of
+numbers instead of drawing them. Where it is asked for, a pass also
+gives the picture 480 pixels wide and in SDR, and that of the
+comparison: before and now.
+
+With nobody looking there is no thread, no pass and no object of GL, as
+before. The small picture is a compute pass of its own over the texture
+that the others read, and it is not made in a pass that nobody asked for
+one.
+---
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |   3 +-
+ .../VideoRenderers/HadesScopesGL.cpp          | 160 +++++++++++-
+ .../VideoRenderers/HadesScopesGL.h            |  24 +-
+ .../VideoRenderers/HadesScopesNumbers.h       | 238 ++++++++++++++++++
+ .../VideoRenderers/HadesScopesService.cpp     | 180 +++++++++++--
+ .../VideoRenderers/HadesScopesService.h       |  33 ++-
+ 6 files changed, 614 insertions(+), 24 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index c68c89d3d2c7a0fa1eeca15fd180a9f7d654f42c..4b1da5313ffe880d7d17be24e6b414c3be920463 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -88,7 +88,8 @@ if(ENABLE_DVBRIDGE)
+                       UpscalerChoice.h)
+   # Hades: the video analyser (HadesScopesService.h), OpenGL ES 3.1 compute on the same platform
+   list(APPEND SOURCES HadesScopesGL.cpp HadesScopesService.cpp)
+-  list(APPEND HEADERS HadesScopes.h HadesScopesBars.h HadesScopesGL.h HadesScopesInput.h HadesScopesService.h)
++  list(APPEND HEADERS HadesScopes.h HadesScopesBars.h HadesScopesGL.h HadesScopesInput.h HadesScopesNumbers.h
++              HadesScopesService.h)
+ endif()
+ 
+ core_add_library(videorenderers)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+index 929a768d574dd694d6561d00b68b48e54be76e1f..28edecc2a53416abdf20b3adf925e3dec11eeef6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -10,7 +10,9 @@
+ 
+ #include <atomic>
+ #include <cstring>
++#include <optional>
+ #include <string>
++#include <utility>
+ 
+ #include <EGL/egl.h>
+ #include <GLES3/gl31.h>
+@@ -31,6 +33,7 @@ namespace
+ {
+ std::atomic<int> s_objects{0};
+ std::atomic<size_t> s_bytes{0};
++constexpr GLsizeiptr SMALL_BYTES = static_cast<GLsizeiptr>(SMALL_WIDTH) * SMALL_MOST_HEIGHT * 4;
+ 
+ void Made(int objects, size_t bytes = 0)
+ {
+@@ -369,6 +372,59 @@ void main()
+ }
+ )";
+ 
++// The picture small, in SDR: each pixel the light of SMALL_TAPS x SMALL_TAPS samples of its place, as SmallPixel() in
++// HadesScopesNumbers.h
++const char* SMALL = R"(
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(std430, binding = 0) writeonly buffer Pixels { uint px[]; };
++layout(std140, binding = 1) uniform Table { vec4 lut[256]; };
++uniform highp sampler2D uPicture;
++uniform vec4 uRect;
++uniform ivec2 uSize;
++uniform mat3 uTo709;
++uniform vec2 uKnee; // the knee, the peak
++
++float light(float v)
++{
++  int c = int(clamp(floor(v * 1023.0 + 0.5), 0.0, 1023.0));
++  return lut[c >> 2][c & 3];
++}
++
++float taken(float x)
++{
++  if (uKnee.y <= 1.0 || x <= uKnee.x)
++    return min(x, 1.0);
++  float t = min((x - uKnee.x) / (uKnee.y - uKnee.x), 1.0);
++  float n = (uKnee.y - uKnee.x) / (1.0 - uKnee.x);
++  return uKnee.x + (1.0 - uKnee.x) * (1.0 - pow(1.0 - t, n));
++}
++
++void main()
++{
++  ivec2 at = ivec2(gl_GlobalInvocationID.xy);
++  if (at.x >= uSize.x || at.y >= uSize.y)
++    return;
++  ivec2 whole = textureSize(uPicture, 0);
++  vec3 sum = vec3(0.0);
++  for (int y = 0; y < SMALL_TAPS; ++y)
++    for (int x = 0; x < SMALL_TAPS; ++x)
++    {
++      vec2 part = (vec2(at) + (vec2(x, y) + 0.5) / float(SMALL_TAPS)) / vec2(uSize);
++      ivec2 from = clamp(ivec2(mix(uRect.xy, uRect.zw, part)), ivec2(0), whole - 1);
++      vec3 v = texelFetch(uPicture, from, 0).rgb;
++      sum += vec3(light(v.r), light(v.g), light(v.b));
++    }
++  vec3 rgb = max(uTo709 * (sum / float(SMALL_TAPS * SMALL_TAPS)), 0.0);
++  float most = max(rgb.r, max(rgb.g, rgb.b));
++  if (most > 0.0)
++    rgb *= taken(most) / most;
++  rgb = clamp(rgb, 0.0, 1.0);
++  rgb = mix(1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055, rgb * 12.92, vec3(lessThanEqual(rgb, vec3(0.0031308))));
++  uvec3 c = uvec3(rgb * 255.0 + 0.5);
++  px[at.y * uSize.x + at.x] = c.r | c.g << 8 | c.b << 16 | 0xff000000u;
++}
++)";
++
+ GLuint Compile(const std::string& body, bool input, bool parallel)
+ {
+   std::string source = "#version 310 es\nprecision highp float;\nprecision highp int;\n";
+@@ -376,6 +432,7 @@ GLuint Compile(const std::string& body, bool input, bool parallel)
+     source += "#define INPUT 1\n";
+   source += Constants();
+   source += "#define CIE_X_SCALE " + std::to_string(static_cast<float>(CIE_BINS / CIE_X_SPAN)) + "\n";
++  source += "#define SMALL_TAPS " + std::to_string(SMALL_TAPS) + "\n";
+   source += "#define CIE_Y_SCALE " + std::to_string(static_cast<float>(CIE_BINS / CIE_Y_SPAN)) + "\n";
+   source += body;
+   const GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+@@ -443,7 +500,7 @@ bool CEngine::Init(std::string& why)
+     why = "compute shared memory of " + std::to_string(shared) + " bytes";
+     return false;
+   }
+-  m_parallel = HasExtension("GL_KHR_parallel_shader_compile");
++  m_polls = m_parallel = HasExtension("GL_KHR_parallel_shader_compile");
+   // the GPU's time of a pass: timestamps at its start and its end (EXT_disjoint_timer_query), as the
+   // window system times its own passes; never a query of elapsed time, which cannot be nested with
+   // those that libplacebo may begin inside the pass (native Dolby Vision's capture makes its picture
+@@ -577,6 +634,12 @@ void CEngine::Release()
+       glDeleteBuffers(1, &s.compare);
+       Gone(1, BYTES);
+     }
++    for (unsigned int& small : s.small)
++      if (small)
++      {
++        glDeleteBuffers(1, &small);
++        Gone(1, SMALL_BYTES);
++      }
+     if (s.queries[0])
+     {
+       glDeleteQueries(6, s.queries);
+@@ -584,7 +647,7 @@ void CEngine::Release()
+     }
+     s = Slot{};
+   }
+-  for (GLuint* p : {&m_clear, &m_rgb, &m_planes})
++  for (GLuint* p : {&m_clear, &m_rgb, &m_planes, &m_small})
+     if (*p)
+     {
+       glDeleteProgram(*p);
+@@ -609,6 +672,15 @@ void CEngine::Release()
+     m_counters[2] = 0;
+     Gone(1, BYTES);
+   }
++  if (m_smallPixels)
++  {
++    glDeleteBuffers(1, &m_smallPixels);
++    m_smallPixels = 0;
++    Gone(1, SMALL_BYTES);
++  }
++  m_smallFailed = false;
++  m_ask[0].reset();
++  m_ask[1].reset();
+   if (m_sampler)
+   {
+     glDeleteSamplers(1, &m_sampler);
+@@ -663,6 +735,7 @@ CEngine::Slot* CEngine::Current()
+       s.hasInput = false;
+       s.hasOutput = false;
+       s.hasCompare = false;
++      s.smallWidth[0] = s.smallWidth[1] = 0;
+       s.queried[0] = s.queried[1] = s.queried[2] = false;
+       s.timesLost = false;
+       s.id = m_nextId++;
+@@ -813,6 +886,8 @@ bool CEngine::MeasureInput(const InputSource& in, const Params& p, bool compare)
+     toRgb[i] = static_cast<float>(m[i]);
+   glUniformMatrix3fv(glGetUniformLocation(m_planes, "uToRgb"), 1, GL_TRUE, toRgb.data());
+   Count(m_planes, m_counters[compare ? 2 : 1], readback, p);
++  if (compare && in.rgb)
++    MakeSmall(in.textures[0], in.x0, in.y0, in.x1, in.y1, true);
+   EndTime(which);
+   if (compare)
+   {
+@@ -827,6 +902,69 @@ bool CEngine::MeasureInput(const InputSource& in, const Params& p, bool compare)
+   return true;
+ }
+ 
++void CEngine::MakeSmall(GLuint texture, double x0, double y0, double x1, double y1, bool compare)
++{
++  const auto small = std::exchange(m_ask[compare], std::nullopt);
++  if (!small || m_smallFailed || m_building < 0 || !texture)
++    return;
++  if (!m_small)
++  {
++    // (made when somebody looks from elsewhere for the first time, and never where nobody does)
++    m_small = Compile(SMALL, false, m_polls);
++    m_smallFailed = !m_small;
++    if (m_polls || m_smallFailed)
++      return;
++  }
++  if (!m_smallPixels)
++  {
++    // (never waited for, where the driver can say whether it is there)
++    GLint done = 1;
++    if (m_polls)
++      glGetProgramiv(m_small, GL_COMPLETION_STATUS_KHR, &done);
++    if (!done)
++      return;
++    if (!Linked(m_small, nullptr))
++    {
++      m_smallFailed = true;
++      return;
++    }
++    glGenBuffers(1, &m_smallPixels);
++    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_smallPixels);
++    glBufferData(GL_SHADER_STORAGE_BUFFER, SMALL_BYTES, nullptr, GL_DYNAMIC_COPY);
++    Made(1, SMALL_BYTES);
++  }
++  Slot& s = m_slots[m_building];
++  if (!s.small[compare])
++  {
++    glGenBuffers(1, &s.small[compare]);
++    glBindBuffer(GL_COPY_WRITE_BUFFER, s.small[compare]);
++    glBufferData(GL_COPY_WRITE_BUFFER, SMALL_BYTES, nullptr, GL_STREAM_READ);
++    Made(1, SMALL_BYTES);
++  }
++  glUseProgram(m_small);
++  glActiveTexture(GL_TEXTURE0);
++  glBindTexture(GL_TEXTURE_2D, texture);
++  glBindSampler(0, m_sampler);
++  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_smallPixels);
++  glBindBufferBase(GL_UNIFORM_BUFFER, 1, m_table);
++  glBindBuffer(GL_UNIFORM_BUFFER, m_table);
++  glBufferSubData(GL_UNIFORM_BUFFER, 0, CODES * sizeof(float), small->light.data());
++  glUniform1i(glGetUniformLocation(m_small, "uPicture"), 0);
++  glUniform4f(glGetUniformLocation(m_small, "uRect"), static_cast<float>(x0), static_cast<float>(y0),
++              static_cast<float>(x1), static_cast<float>(y1));
++  glUniform2i(glGetUniformLocation(m_small, "uSize"), small->width, small->height);
++  glUniformMatrix3fv(glGetUniformLocation(m_small, "uTo709"), 1, GL_TRUE, small->to709.data());
++  glUniform2f(glGetUniformLocation(m_small, "uKnee"), small->knee, small->peak);
++  glDispatchCompute((small->width + 7) / 8, (small->height + 7) / 8, 1);
++  glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
++  glBindBuffer(GL_COPY_READ_BUFFER, m_smallPixels);
++  glBindBuffer(GL_COPY_WRITE_BUFFER, s.small[compare]);
++  glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0,
++                      static_cast<GLsizeiptr>(small->width) * small->height * 4);
++  s.smallWidth[compare] = small->width;
++  s.smallHeight[compare] = small->height;
++}
++
+ bool CEngine::MeasureOutput(const OutputSource& out, const Params& p)
+ {
+   return MeasureOutput(
+@@ -871,6 +1009,7 @@ bool CEngine::MeasureOutput(const std::function<bool(OutputSource&)>& find, cons
+   glBindSampler(0, m_sampler);
+   glUniform1i(glGetUniformLocation(m_rgb, "uSource"), 0);
+   Count(m_rgb, m_counters[0], s->output, p);
++  MakeSmall(m_copy, 0, 0, p.width, p.height, false);
+   EndTime(1);
+   s->outputParams = p;
+   s->hasOutput = true;
+@@ -949,17 +1088,18 @@ bool CEngine::Collect(Pass& pass)
+   GLint previous = 0;
+   glGetIntegerv(GL_COPY_READ_BUFFER_BINDING, &previous);
+   bool ok = true;
+-  const auto read = [&ok](GLuint buffer, std::vector<uint32_t>& to)
++  const auto read = [&ok](GLuint buffer, std::vector<uint32_t>& to, size_t words = WORDS)
+   {
+-    to.resize(WORDS);
++    to.resize(words);
++    const size_t bytes = words * sizeof(uint32_t);
+     glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+-    const void* data = glMapBufferRange(GL_COPY_READ_BUFFER, 0, BYTES, GL_MAP_READ_BIT);
++    const void* data = glMapBufferRange(GL_COPY_READ_BUFFER, 0, static_cast<GLsizeiptr>(bytes), GL_MAP_READ_BIT);
+     if (!data)
+     {
+       ok = false;
+       return;
+     }
+-    std::memcpy(to.data(), data, BYTES);
++    std::memcpy(to.data(), data, bytes);
+     glUnmapBuffer(GL_COPY_READ_BUFFER);
+   };
+   read(s.output, pass.outputCounts);
+@@ -971,6 +1111,14 @@ bool CEngine::Collect(Pass& pass)
+     read(s.compare, pass.compareCounts);
+   else
+     pass.compareCounts.clear();
++  for (int i = 0; i < 2; ++i)
++  {
++    pass.small[i].width = s.smallWidth[i];
++    pass.small[i].height = s.smallHeight[i];
++    pass.small[i].pixels.clear();
++    if (s.smallWidth[i])
++      read(s.small[i], pass.small[i].pixels, static_cast<size_t>(s.smallWidth[i]) * s.smallHeight[i]);
++  }
+   glBindBuffer(GL_COPY_READ_BUFFER, static_cast<GLuint>(previous));
+   s.pending = false;
+   return ok;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+index d033b3112cd348986b297988db4d7f558206b17b..897ba49ef55212981cb89da45e5e6ec9cc03fc05 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+@@ -8,11 +8,12 @@
+ 
+ #pragma once
+ 
+-#include "HadesScopes.h"
++#include "HadesScopesNumbers.h"
+ 
+ #include <array>
+ #include <cstdint>
+ #include <functional>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -71,6 +72,7 @@ struct Pass
+   bool hasCompare = false;
+   Params compare;
+   std::vector<uint32_t> compareCounts;
++  SmallPicture small[2]; //!< the picture small, and the comparison's, where they were asked for (AskSmall())
+   double gpuUs = -1.0; //!< its time on the GPU (-1: not known)
+   double cpuUs = 0.0; //!< its time on the render thread
+ };
+@@ -110,13 +112,21 @@ public:
+   //! it. TimeDrop(): nothing came to measure
+   void TimeFrom(bool compare);
+   void TimeDrop() { m_timing = false; }
++  //! This frame gives its picture small too, and the comparison's (compare), made as `small` says: asked for before each
++  //! of them is measured
++  void AskSmall(const Small& small, bool compare) { m_ask[compare] = small; }
+   //! The output of this frame
+   bool MeasureOutput(const OutputSource& source, const Params& params);
+   //! ... from a source found within the time of the pass (native Dolby Vision's capture framebuffer
+   //! makes its picture whole first: that is the pass's cost too)
+   bool MeasureOutput(const std::function<bool(OutputSource&)>& source, const Params& params);
+   //! Drops what this frame measured (its output could not be)
+-  void Abandon() { m_building = -1; }
++  void Abandon()
++  {
++    m_building = -1;
++    m_ask[0].reset();
++    m_ask[1].reset();
++  }
+   //! Ends the pass of this frame; its id (Pass::id), 0 where nothing was measured
+   uint64_t Submit(double cpuUs);
+   //! A pass that has come back, if any
+@@ -144,6 +154,9 @@ private:
+     bool hasInput = false;
+     bool hasOutput = false;
+     bool hasCompare = false;
++    unsigned int small[2]{}; //!< readback buffers of the small pictures
++    int smallWidth[2]{}; //!< 0: this pass has none
++    int smallHeight[2]{};
+     uint64_t id = 0;
+     Params outputParams;
+     Params inputParams;
+@@ -155,12 +168,15 @@ private:
+   bool Count(unsigned int program, unsigned int counters, unsigned int readback, const Params& params);
+   void SetCommon(unsigned int program, const Params& params);
+   bool EnsureCopy(int width, int height);
++  //! The picture small, from a texture whose first row is the top, if it was asked for
++  void MakeSmall(unsigned int texture, double x0, double y0, double x1, double y1, bool compare);
+   Slot* Current();
+   void BeginTime(int which);
+   void EndTime(int which);
+ 
+   bool m_init = false;
+   bool m_parallel = false;
++  bool m_polls = false; //!< the driver says whether a program is there without waiting for it
+   bool m_timer = false;
+   using QueryCounter = void (*)(unsigned int id, unsigned int target);
+   using QueryResult = void (*)(unsigned int id, unsigned int pname, uint64_t* params);
+@@ -169,6 +185,10 @@ private:
+   unsigned int m_clear = 0;
+   unsigned int m_rgb = 0;
+   unsigned int m_planes = 0;
++  unsigned int m_small = 0; //!< the program of the small picture and its buffer: from when one is asked for first
++  unsigned int m_smallPixels = 0;
++  bool m_smallFailed = false;
++  std::optional<Small> m_ask[2];
+   unsigned int m_table = 0; //!< uniform buffer: the table of the codes
+   unsigned int m_counters[3]{}; //!< SSBOs: output, input, comparison
+   unsigned int m_copy = 0; //!< the picture copied, RGB10_A2
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c22e45201bdcfc7eda869f6ac702e9407cf84b2b
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+@@ -0,0 +1,238 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "HadesScopes.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <vector>
++
++/*!
++ * \file
++ * \brief The video analyser for whoever looks at it elsewhere than on the TV ("Hades in your browser"): the numbers of
++ *        its graphs in little room, and the picture itself, small and in SDR. Nothing of GL and nothing of Kodi is
++ *        here: a host test runs it, and the shader (HadesScopesGL.cpp, SMALL) is held to SmallPixel().
++ */
++namespace HADES_SCOPES
++{
++
++constexpr int SMALL_WIDTH = 480;
++constexpr int SMALL_MOST_HEIGHT = 480;
++constexpr int SMALL_TAPS = 4; //!< samples of the picture each way for each pixel of the small one
++constexpr double SMALL_WHITE = 203.0; //!< cd/m2 of HDR that SDR shows as its white (BT.2408)
++
++//! Red, green, blue and nothing of each pixel, the first row the top; empty where there is none
++struct SmallPicture
++{
++  int width = 0;
++  int height = 0;
++  std::vector<uint32_t> pixels;
++};
++
++//! How the small picture is made from one of this signal
++struct Small
++{
++  int width = SMALL_WIDTH;
++  int height = 0;
++  std::array<float, CODES> light{}; //!< of each code: 1 is the white of the small picture
++  std::array<float, 9> to709{};
++  float knee = 1.0f; //!< light from which it is taken down, and the greatest of the picture: both 1 in SDR
++  float peak = 1.0f;
++
++  bool operator==(const Small&) const = default;
++};
++
++/*!
++ * \param width, height of the picture as it is shown
++ * \param peakNits the brightest the picture may have, for HDR: what is over the white of SDR is taken down into it
++ */
++inline Small SmallOf(const Signal& s, int width, int height, double peakNits)
++{
++  Small small;
++  small.height = std::clamp(static_cast<int>(std::lround(static_cast<double>(SMALL_WIDTH) * height / std::max(width, 1))),
++                            8, SMALL_MOST_HEIGHT);
++  const double white = s.Hdr() ? SMALL_WHITE : s.sdrWhite;
++  for (int c = 0; c < CODES; ++c)
++    small.light[static_cast<size_t>(c)] = static_cast<float>(NitsOfCode(s, c) / white);
++  Mat3 back{};
++  const Mat3 to = RgbToXyz(s.primaries);
++  Invert(RgbToXyz(Primaries::BT709), back);
++  for (int r = 0; r < 3; ++r)
++    for (int c = 0; c < 3; ++c)
++    {
++      double sum = 0.0;
++      for (int k = 0; k < 3; ++k)
++        sum += back[static_cast<size_t>(r * 3 + k)] * to[static_cast<size_t>(k * 3 + c)];
++      small.to709[static_cast<size_t>(r * 3 + c)] = static_cast<float>(sum);
++    }
++  if (s.Hdr())
++  {
++    small.peak = static_cast<float>(std::max(peakNits, SMALL_WHITE * 1.5) / SMALL_WHITE);
++    small.knee = 0.5f;
++  }
++  return small;
++}
++
++//! The light of the brightest channel as the small picture has it: the same up to the knee, and from there on a curve
++//! that starts with the slope of what is below and takes the peak to 1
++inline float SmallLight(float knee, float peak, float x)
++{
++  if (peak <= 1.0f || x <= knee)
++    return std::min(x, 1.0f);
++  // y = knee + a (1 - (1 - t)^n), with t from the knee to the peak and n so that the slope at the knee is 1
++  const float t = std::min((x - knee) / (peak - knee), 1.0f);
++  const float n = (peak - knee) / (1.0f - knee);
++  return knee + (1.0f - knee) * (1.0f - std::pow(1.0f - t, n));
++}
++
++inline float SmallCoded(float light)
++{
++  light = std::clamp(light, 0.0f, 1.0f);
++  return light <= 0.0031308f ? light * 12.92f : 1.055f * std::pow(light, 1.0f / 2.4f) - 0.055f;
++}
++
++//! A pixel of the small picture from the codes of the samples that it stands for: red, green and blue of 0 to 255
++inline std::array<int, 3> SmallPixel(const Small& small, const std::vector<std::array<int, 3>>& codes)
++{
++  std::array<float, 3> sum{};
++  for (const auto& code : codes)
++    for (size_t i = 0; i < 3; ++i)
++      sum[i] += small.light[static_cast<size_t>(std::clamp(code[i], 0, CODES - 1))];
++  std::array<float, 3> rgb{};
++  for (size_t r = 0; r < 3; ++r)
++  {
++    for (size_t c = 0; c < 3; ++c)
++      rgb[r] += small.to709[r * 3 + c] * sum[c] / static_cast<float>(codes.size());
++    rgb[r] = std::max(rgb[r], 0.0f);
++  }
++  const float most = std::max({rgb[0], rgb[1], rgb[2]});
++  const float scale = most > 0.0f ? SmallLight(small.knee, small.peak, most) / most : 1.0f;
++  std::array<int, 3> out{};
++  for (size_t i = 0; i < 3; ++i)
++    out[i] = static_cast<int>(SmallCoded(rgb[i] * scale) * 255.0f + 0.5f);
++  return out;
++}
++
++// ---- the graphs, as numbers
++
++constexpr int NUMBER_COLUMNS = 128; //!< of the waveform
++constexpr int NUMBER_LEVELS = 64;
++constexpr int NUMBER_BINS = 256; //!< of a histogram
++constexpr int NUMBER_CELLS = 64; //!< of the colours, each way
++
++struct Numbers
++{
++  //! half a byte each, 0 to 15, from black up in each column: the luminance, then red, green and blue
++  std::vector<uint8_t> wave;
++  std::vector<uint8_t> histogram; //!< of the brightest channel, a byte a bin
++  std::vector<uint8_t> histogramIn; //!< ... of the picture before it is mapped, or empty
++  std::vector<uint8_t> chart; //!< half a byte a cell, from the bottom left
++  std::vector<std::array<float, 2>> curve; //!< CurveNumbers(), or empty
++};
++
++//! A count as something to be seen: few of them already show, and many do not hide the rest
++inline double Seen(double count, double most)
++{
++  return count <= 0.0 || most <= 0.0 ? 0.0 : std::sqrt(std::min(count / most, 1.0));
++}
++
++inline std::vector<uint8_t> HistogramNumbers(const uint32_t* acc)
++{
++  std::array<double, NUMBER_BINS> bins{};
++  for (int c = 0; c < CODES; ++c)
++    bins[static_cast<size_t>(c * NUMBER_BINS / CODES)] += acc[OFF_HIST_MAX + static_cast<uint32_t>(c)];
++  // (the bars of a letterbox do not make everything else small)
++  double most = 0.0;
++  for (size_t i = 1; i < bins.size(); ++i)
++    most = std::max(most, bins[i]);
++  std::vector<uint8_t> out(NUMBER_BINS);
++  for (size_t i = 0; i < bins.size(); ++i)
++    out[i] = bins[i] > 0.0 ? static_cast<uint8_t>(std::max(1.0, std::round(255.0 * Seen(bins[i], most)))) : 0;
++  return out;
++}
++
++/*!
++ * \brief What the picture was made into, measured: for lights of it before it is mapped, the light that they have now,
++ *        both in cd/m2
++ *
++ * A mapping that keeps the order of the lights gives as many samples below a light as below what it became, so each
++ * code of one histogram has its place in the other. Only for lights that this picture has.
++ */
++inline std::vector<std::array<float, 2>> CurveNumbers(const uint32_t* in, const Signal& from, const uint32_t* out, const Signal& to)
++{
++  constexpr int POINTS = 48;
++  const double inAll = in[W_TOTAL], outAll = out[W_TOTAL];
++  if (inAll < 1.0 || outAll < 1.0)
++    return {};
++  std::vector<std::array<float, 2>> curve;
++  double inSeen = 0.0, outSeen = 0.0;
++  int o = 0, last = -1;
++  for (int c = 0; c < CODES; ++c)
++  {
++    const double here = in[OFF_HIST_MAX + static_cast<uint32_t>(c)];
++    if (here <= 0.0)
++      continue;
++    // (the middle of the samples of this code: its ends are of those beside it)
++    const double at = (inSeen + here / 2.0) / inAll;
++    inSeen += here;
++    while (o < CODES - 1 && (outSeen + out[OFF_HIST_MAX + static_cast<uint32_t>(o)]) / outAll < at)
++      outSeen += out[OFF_HIST_MAX + static_cast<uint32_t>(o++)];
++    if (last >= 0 && c - last < CODES / POINTS && inSeen < inAll)
++      continue;
++    last = c;
++    curve.push_back({static_cast<float>(NitsOfCode(from, c)), static_cast<float>(NitsOfCode(to, o))});
++  }
++  return curve;
++}
++
++inline std::vector<uint8_t> WaveNumbers(const uint32_t* acc, int planes)
++{
++  constexpr int across = WAVE_COLUMNS / NUMBER_COLUMNS, up = WAVE_LEVELS / NUMBER_LEVELS;
++  const double samples = std::max<double>(acc[W_TOTAL], 1.0) / NUMBER_COLUMNS;
++  std::vector<uint8_t> out(static_cast<size_t>(planes) * NUMBER_COLUMNS * NUMBER_LEVELS / 2);
++  size_t at = 0;
++  for (int p = 0; p < planes; ++p)
++    for (int c = 0; c < NUMBER_COLUMNS; ++c)
++      for (int l = 0; l < NUMBER_LEVELS; ++l, ++at)
++      {
++        double sum = 0.0;
++        for (int x = 0; x < across; ++x)
++          for (int y = 0; y < up; ++y)
++            sum += acc[OFF_WAVE + static_cast<uint32_t>(((p * WAVE_COLUMNS) + c * across + x) * WAVE_LEVELS + l * up + y)];
++        const int seen = sum > 0.0 ? std::max(1, static_cast<int>(std::lround(15.0 * Seen(sum, samples / 6.0)))) : 0;
++        out[at / 2] |= static_cast<uint8_t>(at % 2 ? seen : seen << 4);
++      }
++  return out;
++}
++
++inline std::vector<uint8_t> ChartNumbers(const uint32_t* acc)
++{
++  constexpr int by = CIE_BINS / NUMBER_CELLS;
++  std::vector<double> cells(static_cast<size_t>(NUMBER_CELLS * NUMBER_CELLS));
++  double most = 0.0;
++  for (int y = 0; y < CIE_BINS; ++y)
++    for (int x = 0; x < CIE_BINS; ++x)
++    {
++      double& cell = cells[static_cast<size_t>(y / by * NUMBER_CELLS + x / by)];
++      cell += acc[OFF_CIE + static_cast<uint32_t>(y * CIE_BINS + x)];
++      most = std::max(most, cell);
++    }
++  std::vector<uint8_t> out(cells.size() / 2);
++  for (size_t i = 0; i < cells.size(); ++i)
++  {
++    const int seen = cells[i] > 0.0 ? std::max(1, static_cast<int>(std::lround(15.0 * Seen(cells[i], most / 4.0)))) : 0;
++    out[i / 2] |= static_cast<uint8_t>(i % 2 ? seen : seen << 4);
++  }
++  return out;
++}
++
++} // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index becb961a6a463b054ccae7bd6b7f6ca692fa99ca..d74c1389c788badabef413362e0405c33f5c65c3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -85,6 +85,15 @@ struct Context
+   int density = MAX_DENSITY;
+ };
+ 
++//! Who has the analyser open
++enum Holder : unsigned
++{
++  DIALOG = 1,
++  AFAR = 2
++};
++constexpr int64_t AFAR_EVERY_US = 480000; //!< between two passes that only somebody afar looks at
++constexpr int64_t PICTURE_ASKED_US = 3000000;
++
+ //! The thread that makes the numbers and the pictures (alive while the analyser is open)
+ class CDrawer
+ {
+@@ -115,6 +124,8 @@ public:
+     std::unique_lock lock(m_mutex);
+     m_last.reset();
+     m_shown = Shown{};
++    m_afar = Afar{};
++    m_picture = AfarPicture{};
+     m_late = false;
+   }
+   void Post(std::unique_ptr<std::pair<Pass, Context>> pass)
+@@ -142,6 +153,15 @@ public:
+     ++m_epoch;
+     m_queue.reset();
+     m_redraw = false;
++    if (m_afar.shown.state != state || m_afar.shown.why != why)
++    {
++      Afar unavailable;
++      unavailable.shown.state = state;
++      unavailable.shown.why = why;
++      unavailable.generation = m_afar.generation + 1;
++      m_afar = std::move(unavailable);
++      m_picture = {m_picture.generation + 1, {}, {}};
++    }
+     if (m_shown.state == state && m_shown.why == why)
+       return;
+     Shown unavailable;
+@@ -156,6 +176,11 @@ public:
+   {
+     std::unique_lock lock(m_mutex);
+     m_late = late;
++    if (m_afar.shown.late != late)
++    {
++      m_afar.shown.late = late;
++      m_afar.generation++;
++    }
+     if (m_shown.late == late)
+       return;
+     m_shown.late = late;
+@@ -169,7 +194,24 @@ public:
+     shown = m_shown;
+     return true;
+   }
++  bool TakeAfar(Afar& afar, uint64_t generation)
++  {
++    std::unique_lock lock(m_mutex);
++    if (m_afar.generation == generation)
++      return false;
++    afar = m_afar;
++    return true;
++  }
++  bool TakePicture(AfarPicture& picture, uint64_t generation)
++  {
++    std::unique_lock lock(m_mutex);
++    if (m_picture.generation == generation || m_picture.now.pixels.empty())
++      return false;
++    picture = m_picture;
++    return true;
++  }
+   std::atomic<WaveMode> m_mode{WaveMode::LUMA};
++  std::atomic<unsigned> m_for{0}; //!< who looks (Holder): what is made is only what one of them needs
+ 
+ private:
+   void Run()
+@@ -268,6 +310,19 @@ private:
+       s.compareSceneKept = c.compareSceneKept;
+     }
+     s.mode = m_mode;
++    s.gpuMs = p.gpuUs >= 0.0 ? p.gpuUs / 1000.0 : -1.0;
++    s.cpuMs = p.cpuUs / 1000.0;
++    s.intervalMs = c.intervalMs;
++    s.density = c.density;
++    s.samples = static_cast<int>(s.outStats.samples);
++    s.profilesOn = c.profilesOn;
++    s.profile = c.profile;
++    s.profileSettings = c.profileSettings;
++    s.clippingPending = c.clippingPending;
++    if (m_for & AFAR)
++      TellAfar(p, s, epoch);
++    if (!(m_for & DIALOG))
++      return;
+     const int limitCode = c.output.transfer == Transfer::PQ && c.limitNits > 0.0
+                               ? CodeOfNits(c.output, c.limitNits)
+                               : CodeOfNorm(c.output, 1.0);
+@@ -291,20 +346,11 @@ private:
+     s.history.Reset(HISTORY_WIDTH, HISTORY_HEIGHT);
+     DrawHistory(s.history, m_history, c.output.Hdr() || (p.hasInput && c.input.Hdr()),
+                 c.output.sdrWhite, c.output.sdrGamma);
+-    s.clippingPending = c.clippingPending;
+     s.anyMarks = !s.clippingPending && DrawClipMarks(s.marks, p.outputCounts.data(), p.output);
+     s.videoX1 = c.x1;
+     s.videoY1 = c.y1;
+     s.videoX2 = c.x2;
+     s.videoY2 = c.y2;
+-    s.gpuMs = p.gpuUs >= 0.0 ? p.gpuUs / 1000.0 : -1.0;
+-    s.cpuMs = p.cpuUs / 1000.0;
+-    s.intervalMs = c.intervalMs;
+-    s.density = c.density;
+-    s.samples = static_cast<int>(s.outStats.samples);
+-    s.profilesOn = c.profilesOn;
+-    s.profile = c.profile;
+-    s.profileSettings = c.profileSettings;
+     std::unique_lock lock(m_mutex);
+     if (m_stop || epoch != m_epoch)
+       return;
+@@ -313,6 +359,32 @@ private:
+     m_shown = std::move(s);
+   }
+ 
++  //! What somebody afar looks at: numbers, and the picture where this pass brought it
++  void TellAfar(const Pass& p, const Shown& s, uint64_t epoch)
++  {
++    Afar afar;
++    afar.shown = s;
++    const uint32_t* out = p.outputCounts.data();
++    afar.numbers.wave = WaveNumbers(out, WAVE_PLANES);
++    afar.numbers.histogram = HistogramNumbers(out);
++    if (p.hasInput)
++    {
++      afar.numbers.histogramIn = HistogramNumbers(p.inputCounts.data());
++      afar.numbers.curve = CurveNumbers(p.inputCounts.data(), s.input, out, s.output);
++    }
++    afar.numbers.chart = ChartNumbers(out);
++    for (int i = 0; i < m_history.Count(); ++i)
++      afar.history.push_back(m_history.At(i));
++    std::unique_lock lock(m_mutex);
++    if (m_stop || epoch != m_epoch)
++      return;
++    afar.shown.late = m_late;
++    afar.generation = m_afar.generation + 1;
++    m_afar = std::move(afar);
++    if (!p.small[0].pixels.empty())
++      m_picture = {m_picture.generation + 1, p.small[0], p.small[1]};
++  }
++
+   std::mutex m_mutex;
+   std::condition_variable m_wake;
+   std::thread m_thread;
+@@ -325,12 +397,18 @@ private:
+   Stats m_outStats, m_inStats, m_compareStats; //!< only the worker reads these, with m_last
+   History m_history;
+   Shown m_shown;
++  Afar m_afar;
++  AfarPicture m_picture;
+ };
+ 
+ //! The render thread's side
+ struct Service
+ {
+-  std::atomic<bool> open{false};
++  std::atomic<bool> open{false}; //!< for anybody (drawer.m_for)
++  int64_t passAt = 0; //!< of the last pass that was started
++  std::atomic<int64_t> pictureAsked{INT64_MIN / 2}; //!< AskPicture(): when
++  bool pictureLast = false; //!< the last pass gave it: one of two does, where the passes are for the dialog too
++  bool pictureNow = false; //!< this frame's does
+   std::unique_ptr<CEngine> engine; //!< made on the render thread, at its first frame open
+   bool failed = false;
+   std::string why;
+@@ -421,6 +499,9 @@ bool Decide(Service& s)
+   if (!s.engine || s.failed)
+     return false;
+   const int64_t now = NowUs();
++  // (only from afar: half as often as the dialog, whose time it is not)
++  if (s.drawer.m_for == AFAR && now - s.passAt < AFAR_EVERY_US)
++    return false;
+   const Cadence::Skip skip =
+       s.cadence.Frame(now, PeriodUs(), Paused(), s.engine->Busy(), s.engine->Ready());
+   if (!s.engine->Initialised())
+@@ -441,6 +522,13 @@ bool Decide(Service& s)
+     s.drawer.Late(s.saidLate);
+   }
+   s.due = skip == Cadence::Skip::NONE;
++  if (s.due)
++  {
++    const bool asked = (s.drawer.m_for & AFAR) && now - s.pictureAsked < PICTURE_ASKED_US;
++    s.pictureNow = asked && (now - s.passAt >= AFAR_EVERY_US || !s.pictureLast);
++    s.pictureLast = s.pictureNow;
++    s.passAt = now;
++  }
+   return s.due;
+ }
+ 
+@@ -454,6 +542,7 @@ void EndFrame(Service& s)
+   s.compare = Compare::NONE;
+   s.compareSceneKept = false;
+   s.lowLatency = false;
++  s.pictureNow = false;
+ }
+ 
+ //! The engine and everything of the analyser on the GPU let go (the render thread, with the context)
+@@ -480,6 +569,13 @@ bool MeasureIn(Service& s, const InputSource& in, const Signal& signal, bool com
+       in, ParamsOf(signal, density, RowsFor(density, in.x1 - in.x0, in.y1 - in.y0), 0.0), compare);
+ }
+ 
++//! The brightest that the small picture leaves room for: what the display gives, where it is known. The same in every
++//! frame, or it would change with each scene
++double SmallPeakOf(double limitNits)
++{
++  return limitNits > 0.0 ? std::clamp(limitNits, 600.0, 4000.0) : 1000.0;
++}
++
+ Signal OutputSignal(CWinSystemBase& ws, double& limitNits)
+ {
+   const ImageColorMetadata color = KODI::RENDERING::CAPTURE::GetOutputColorMetadata(ws);
+@@ -527,11 +623,20 @@ void Log(Service& s, const char* when)
+ }
+ } // namespace
+ 
+-void Open(WaveMode mode)
++static void OpenFor(Holder who, WaveMode mode)
+ {
+   Service& s = Get();
++  if (s.drawer.m_for & who)
++    return;
++  s.drawer.m_for |= who;
+   if (s.open)
++  {
++    // (somebody has it open already: what was measured last is made for this one too)
++    if (who == DIALOG)
++      s.drawer.m_mode = mode;
++    s.drawer.Redraw();
+     return;
++  }
+   s.cadence = Cadence();
+   s.saidLate = false;
+   s.failed = false;
+@@ -544,13 +649,16 @@ void Open(WaveMode mode)
+   s.drawer.Start();
+   s.open = true;
+   g_active = true;
+-  CLog::Log(LOGINFO, "Hades: the video analyser is open");
++  CLog::Log(LOGINFO, "Hades: the video analyser is open{}", who == AFAR ? " for a phone" : "");
+ }
+ 
+-void Close()
++static void CloseFor(Holder who)
+ {
+   Service& s = Get();
+-  if (!s.open)
++  if (!(s.drawer.m_for & who))
++    return;
++  s.drawer.m_for &= ~static_cast<unsigned>(who);
++  if (s.drawer.m_for)
+     return;
+   s.open = false;
+   Log(s, "is closed");
+@@ -560,6 +668,46 @@ void Close()
+     LetGo(s);
+ }
+ 
++void Open(WaveMode mode)
++{
++  OpenFor(DIALOG, mode);
++}
++
++void Close()
++{
++  CloseFor(DIALOG);
++}
++
++void OpenAfar()
++{
++  OpenFor(AFAR, WaveMode::LUMA);
++}
++
++void CloseAfar()
++{
++  CloseFor(AFAR);
++}
++
++bool IsOpenAfar()
++{
++  return (Get().drawer.m_for & AFAR) != 0;
++}
++
++void AskPicture()
++{
++  Get().pictureAsked = NowUs();
++}
++
++bool TakeAfar(Afar& afar, uint64_t generation)
++{
++  return Get().drawer.TakeAfar(afar, generation);
++}
++
++bool TakePicture(AfarPicture& picture, uint64_t generation)
++{
++  return Get().drawer.TakePicture(picture, generation);
++}
++
+ void SetMode(WaveMode mode)
+ {
+   Service& s = Get();
+@@ -702,6 +850,8 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+                 {dest.x1, dest.y1, dest.x2, dest.y2}, renderer.SubtitleBarsTop(), renderer.SubtitleBars());
+   }
+   const bool displayMaps = c.displayMaps;
++  if (s.pictureNow)
++    s.engine->AskSmall(SmallOf(c.output, x1 - x0, y1 - y0, SmallPeakOf(c.limitNits)), false);
+   const bool measured = s.engine->MeasureOutput(
+       [&](OutputSource& out)
+       {
+@@ -903,6 +1053,8 @@ bool TapAside(const AsideAsk& ask,
+     in.height = picture.height;
+     in.x1 = picture.width;
+     in.y1 = picture.height;
++    if (drawn && !composed && s.pictureNow)
++      s.engine->AskSmall(SmallOf(signal, picture.width, picture.height, SmallPeakOf(0.0)), true);
+     if (!drawn || !MeasureIn(s, in, signal, !composed))
+     {
+       s.engine->TimeDrop();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 0cf3088c46ff433dfe650c4d966288d8c433f777..5f95fbb606ec1e75df5415b986f280c840e814e8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -8,11 +8,12 @@
+ 
+ #pragma once
+ 
+-#include "HadesScopes.h"
++#include "HadesScopesNumbers.h"
+ 
+ #include <atomic>
+ #include <cstdint>
+ #include <string>
++#include <vector>
+ 
+ class CBaseRenderer;
+ 
+@@ -115,6 +116,36 @@ struct Shown
+ void Open(WaveMode mode);
+ //! ... and closes
+ void Close();
++
++/*!
++ * Somebody looks from elsewhere than the TV ("Hades in your browser"), with the dialog or without it: only the numbers
++ * are made then, twice a second, and the picture small where it is asked for. The same thread as Open().
++ */
++void OpenAfar();
++void CloseAfar();
++bool IsOpenAfar();
++//! The next passes give the picture small too, for a few seconds
++void AskPicture();
++
++//! What is seen from afar
++struct Afar
++{
++  uint64_t generation = 0;
++  //! what it is of, without the pictures of the graphs (Shown::histogram, waveform, chart, history, marks: empty)
++  Shown shown;
++  Numbers numbers;
++  std::vector<HistoryPoint> history;
++};
++//! The newest, if newer than generation (any thread)
++bool TakeAfar(Afar& afar, uint64_t generation);
++
++struct AfarPicture
++{
++  uint64_t generation = 0;
++  SmallPicture now; //!< as it goes out
++  SmallPicture before; //!< as the settings saved, or the video without what is tried, would have it; or empty
++};
++bool TakePicture(AfarPicture& picture, uint64_t generation);
+ void SetMode(WaveMode mode);
+ WaveMode Mode();
+ //! The newest of what is shown, if newer than generation
