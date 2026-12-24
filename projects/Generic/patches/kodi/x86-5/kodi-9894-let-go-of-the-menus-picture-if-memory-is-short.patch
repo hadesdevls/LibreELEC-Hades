@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:14:52 +0000
+Subject: [PATCH] [Hades][DVBridge] Let go of the menus' picture if memory is
+ short
+
+A native Dolby Vision frame with a menu or subtitles over it is drawn into a
+picture of 3840x2160 in 32-bit floats, 127 MB, made when the video starts and
+kept to its end; a pause with a menu open leaves a copy of it, 127 MB more. A
+film with nothing over it uses neither.
+
+After ten seconds with nothing over the picture, let go of the copy. The next
+one is made in a pause, where nothing moves.
+
+And of the picture itself, but only where less than 512 MB of the computer's
+memory are left. The frame that needs it again makes it again, and there the
+system first clears the memory: with graphics that share the memory of the
+computer that takes about as long as a refresh, so the first menu would open
+with a jolt. Where there is memory to spare it stays, and nothing changes.
+---
+ tools/dvbridge/dvbridge_render.c              | 54 ++++++++++++++++---
+ tools/dvbridge/dvbridge_render.h              |  5 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           | 13 +++++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  1 +
+ .../VideoRenderers/DVConversionWay.h          | 34 ++++++++++++
+ 5 files changed, 99 insertions(+), 8 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index c22c562465a816b1d32834d967e5a1d676e15c2b..2e0e09f942c6ea707623b6b78eef4512aab223f2 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -446,6 +446,7 @@ struct dvbridge_renderer {
+     bool rgb_drawn;
+     pl_tex rgb_kept;
+     bool rgb_kept_valid;
++    bool transport; /* (it has rgb, or makes it again where that was let go: rgb_here()) */
+     bool reused, reuse_off;
+     bool reuse_ccm; /* (the converted render that left it composed as ETSI GS CCM 001 does) */
+     /* Hades: a picture made larger after it is mapped, from step-down level 1 on (mapped_first()): the picture at its
+@@ -1015,6 +1016,7 @@ static bool gamut_table_retry(struct dvbridge_renderer *r, bool fine, bool ok);
+ static bool trim_retry(struct dvbridge_renderer *r, bool ok);
+ static void trim_kept(struct dvbridge_renderer *r, bool ok);
+ static bool lut_retry(struct dvbridge_renderer *r, bool ok);
++static void reuse_forget(struct dvbridge_renderer *r);
+ static void lut_kept(struct dvbridge_renderer *r, bool ok);
+ static void gamut_table_kept(struct dvbridge_renderer *r, bool ok);
+ static double now_ms(void);
+@@ -1039,6 +1041,40 @@ struct dvbridge_renderer *dvbridge_renderer_create_hdr10(pl_gpu gpu, pl_log log)
+     return create_renderer(gpu, log, false, false);
+ }
+ 
++/* Hades: the picture that the frames with something over them are drawn into, made again where it was let go
++ * (dvbridge_render_let_go()); false where the GPU has no memory for it */
++static bool rgb_here(struct dvbridge_renderer *r)
++{
++    if (!r->rgb && r->transport) {
++        pl_fmt fmt = pl_find_fmt(r->gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
++        if (fmt)
++            r->rgb = pl_tex_create(r->gpu, pl_tex_params(.w = 3840, .h = 2160, .format = fmt,
++                .sampleable = true, .renderable = true, .blit_dst = true, .blit_src = true));
++    }
++    return r->rgb != NULL;
++}
++
++size_t dvbridge_render_let_go(struct dvbridge_renderer *r, bool all)
++{
++    /* (the frame of now is in it) */
++    if (!r || (r->ready && !r->packed))
++        return 0;
++    size_t bytes = 0;
++    pl_tex *const spare[] = {&r->rgb_kept, all ? &r->rgb : NULL};
++    for (int i = 0; i < 2; ++i) {
++        if (!spare[i] || !*spare[i])
++            continue;
++        const struct pl_tex_params *p = &(*spare[i])->params;
++        bytes += (size_t)p->w * p->h * p->format->texel_size;
++        pl_tex_destroy(r->gpu, spare[i]);
++    }
++    if (bytes) {
++        r->rgb_kept_valid = r->rgb_clean = false;
++        reuse_forget(r);
++    }
++    return bytes;
++}
++
+ static struct dvbridge_renderer *create_renderer(pl_gpu gpu, pl_log log, bool transport, bool plain)
+ {
+     if (!gpu)
+@@ -1066,10 +1102,8 @@ static struct dvbridge_renderer *create_renderer(pl_gpu gpu, pl_log log, bool tr
+     r->context = dvbridge_create();
+     pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+                              PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+-    if (fmt && transport)
+-        r->rgb = pl_tex_create(gpu, pl_tex_params(.w = 3840, .h = 2160, .format = fmt,
+-            .sampleable = true, .renderable = true, .blit_dst = true, .blit_src = true));
+-    if (!r->renderer || !r->context || (transport ? !r->rgb : !fmt)) {
++    r->transport = transport;
++    if (!r->renderer || !r->context || !fmt || (transport && !rgb_here(r))) {
+         dvbridge_renderer_destroy(r);
+         return NULL;
+     }
+@@ -2439,6 +2473,10 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+     const int left = r->reuse_kind;
+     r->reuse_kind = REUSE_NONE;
+     r->reused = false;
++    if (!packed && !rgb_here(r)) {
++        r->not_drawn = "the GPU has no memory for the picture that is drawn over";
++        return false;
++    }
+     if (!source || !isfinite(pts) || source->num_planes < 1 || source->num_planes > 4 || source->rotation ||
+         source->crop.x0 != 0 || source->crop.y0 != 0 ||
+         source->crop.x1 != geometry.source_width || source->crop.y1 != geometry.source_height) {
+@@ -4484,7 +4522,7 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     const bool tunnel = r->tunnel;
+     /* Hades (3.0): ... or packed as it is drawn, into the output itself */
+     const pl_tex at_once = tunnel ? r->tunnel_into : NULL;
+-    if (tunnel && (!r->rgb || width != 3840 || height != 2160)) {
++    if (tunnel && (width != 3840 || height != 2160 || (!at_once && !rgb_here(r)))) {
+         r->not_drawn = "HDR over the tunnel is drawn into the 3840x2160 picture of the transport, and the "
+                        "output is not that";
+         return false;
+@@ -5565,7 +5603,7 @@ int dvbridge_render_warm(struct dvbridge_renderer *r, const struct pl_frame *sou
+                          struct dvbridge_warm_report *report)
+ {
+     struct dvbridge_warm_report done = {0};
+-    if (!r || !r->rgb || !source || !metadata) {
++    if (!r || !source || !metadata || !rgb_here(r)) {
+         if (report)
+             *report = done;
+         return 0;
+@@ -6273,7 +6311,7 @@ bool dvbridge_render_graphics(struct dvbridge_renderer *r, const void *metadata,
+     r->base_refused = DVBRIDGE_BASE_PQ;
+     /* Hades: with Low-Latency, no metadata: the frame is the picture alone, packed as a picture of
+      * Low-Latency is (dvbridge_render_pack()); metadata given for it are refused (fail closed) */
+-    if (!r->rgb || !isfinite(pts) || (r->low_latency ? metadata || bytes : !metadata || !bytes))
++    if (!isfinite(pts) || (r->low_latency ? metadata || bytes : !metadata || !bytes) || !rgb_here(r))
+         return false;
+     const struct dvbridge_geometry whole = {.source_width = raster_w(r), .source_height = raster_h(r),
+                                             .width = raster_w(r), .height = raster_h(r)};
+@@ -6326,7 +6364,7 @@ bool dvbridge_render_set_tunnel(struct dvbridge_renderer *r, bool tunnel)
+         return false;
+     /* only a renderer that has the picture of the transport, and never with Low-Latency, which maps
+      * the picture of Dolby Vision to the display and is the other tunnel */
+-    if (tunnel && (!r->rgb || r->low_latency || r->raster_1080))
++    if (tunnel && (!r->transport || r->low_latency || r->raster_1080))
+         return false;
+     if (r->tunnel != tunnel) {
+         r->tunnel = tunnel;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 09cd5eb18c714c8e71707eac1571c22d34833e92..0416b5600e1ab17dd59f85f3a6fb982f5fc73da8 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -376,6 +376,11 @@ bool dvbridge_render_direct_drawn(const struct dvbridge_renderer *renderer);
+ /* Hades: the textures of the pictures for HDR10 output let go, where the last picture is not in one of them (it was
+  * drawn directly): the next picture that needs one makes it again. The bytes that they took (0: none). */
+ size_t dvbridge_render_hdr10_release(struct dvbridge_renderer *renderer);
++/* Hades: lets go of what only frames with something drawn over the picture use, 3840x2160 in 32-bit floats each (127
++ * MB): the copy that a pause with a menu open leaves, and with all, the picture that such frames are drawn into, which
++ * the next of them makes again; the bytes let go. Not while the frame of now is in them: 0. Making one again takes
++ * the GPU's driver time in the frame that needs it, most where it has to clear memory of the system for it. */
++size_t dvbridge_render_let_go(struct dvbridge_renderer *renderer, bool all);
+ /* Hades: a renderer for dvbridge_render_hdr10() alone, without the 3840x2160 picture that the
+  * transport is packed from (132 MB that such a renderer never uses). It keeps two pictures of the
+  * size of the output instead, the one shown and the one being drawn (132 MB each at 3840x2160). */
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 09bd7974b1c4f3086d3ca868b46d7a6c630979f1..230cfd0cf58316a03c15a3c85e86e41d96439479 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -25,6 +25,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+ #include "utils/HadesPlayerInfo.h"
++#include "utils/MemUtils.h"
+ #include "utils/SystemInfo.h"
+ #include "utils/log.h"
+ 
+@@ -909,6 +910,18 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+   }
+   else if (m_direct)
+     m_directFailures = 0;
++  if (!m_direct)
++    m_menuPictures.Used();
++  else if (m_menuPictures.Idle())
++  {
++    KODI::MEMORY::MemoryStatus memory{};
++    KODI::MEMORY::GetMemoryStatus(&memory);
++    const bool scarce = DVBRIDGE::CMenuPictures::Scarce(memory.availPhys);
++    if (const size_t bytes = dvbridge_render_let_go(m_renderer, scarce))
++      CLog::Log(LOGINFO, "DVBridge: {} MB let go that only frames with a menu or subtitles use ({} MB of memory left{})",
++                bytes >> 20, memory.availPhys >> 20,
++                scarce ? ", which is little: the next such frame makes its picture again" : "");
++  }
+   m_pendingInfo = 0;
+   if (m_prepared)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 6a786a37eaba35b7d4f5d8e366ccef8463a9cd7b..11cd4dffaf11a6edfe9eba3976c330e952915416 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -926,6 +926,7 @@ private:
+   bool m_direct = false;
+   bool m_directUsable = true;
+   unsigned int m_directFailures = 0; //!< packed-path failures on frames the float path drew
++  DVBRIDGE::CMenuPictures m_menuPictures; //!< Hades: what only frames with something over the picture use
+   //! the highest dvbridge_render_early_mask() seen, without and with packing, for the log
+   int m_earlyMask[2] = {0, 0};
+   bool m_prepared = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h
+index 0ccc75395738740cab4d2d1a1bafc4b39b9fee9f..288e5a5064b359c78c2260a4cac9d7e81ff74be5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <cmath>
++#include <cstdint>
+ 
+ /*!
+  * Hades: how a picture that the bridge makes for the window (Dolby Vision made HDR10 or SDR, HDR10 mapped to the
+@@ -98,5 +99,38 @@ private:
+   int m_direct = 0;
+   int m_failures = 0;
+ };
++
++/*!
++ * \brief When native Dolby Vision lets go of the pictures that only its frames with a menu or subtitles over them use
++ *
++ * Each is 127 MB. The one that such a frame is drawn into is made when the video starts, so that the first menu opens
++ * without a jolt: made in the frame that needs it, the system would first clear that memory, which takes about as long
++ * as a refresh where the graphics share the memory of the computer. So it is let go only where that memory is running
++ * out, and what is left is worth more than an even start of a menu. The copy that a pause with a menu open leaves goes
++ * in any case: the next one is made in a pause, where nothing moves.
++ */
++class CMenuPictures
++{
++public:
++  //! Pictures in a row with nothing over them, some ten seconds, after which they are looked at, and each time after it
++  static constexpr int IDLE = 240;
++  //! The memory left in the computer under which it is running out: what Kodi's own caches of a 4K video may still take
++  static constexpr uint64_t SCARCE = 512ull << 20;
++
++  //! A frame with something over the picture
++  void Used() { m_idle = 0; }
++  //! A picture with nothing over it. \return whether to let go now
++  bool Idle()
++  {
++    if (++m_idle < IDLE)
++      return false;
++    m_idle = 0;
++    return true;
++  }
++  static bool Scarce(uint64_t available) { return available > 0 && available < SCARCE; }
++
++private:
++  int m_idle = 0;
++};
+ } // namespace DVBRIDGE
+ 
