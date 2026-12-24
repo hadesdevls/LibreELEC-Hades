@@ -1170,6 +1170,10 @@ build() {
       # (3.0: the eyes of a 3D output swapped, and those of a film inverted)
       swapeyes) $RG_PY $S/stereo/swapeyes_gen.py $K $D/gen && $CXX ${WERR:-} $SAN -DKODI_TREE="\"$K\"" \
                   -I $D/gen -I $X $S/stereo/swapeyes_test.cpp -o $D/t ;;
+      # (3.0: the depth of the whole 3D picture)
+      picturedepth) $RG_PY $S/stereo/picturedepth_gen.py $K $D/gen && $CXX ${WERR:-} $SAN -DKODI_TREE="\"$K\"" \
+                      -I $D/gen -I $X $S/stereo/picturedepth_test.cpp $X/cores/VideoPlayer/VideoRenderers/RenderFlags.cpp \
+                      $X/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp -o $D/t ;;
       r3d) $CXX ${WERR:-} $SAN -DKODI_TREE="\"$K\"" -I $X $S/stereo/r3d_test.cpp -o $D/t ;;
       # (1.2.3: the subtitles of each eye rendered by the libass of the build, with its toolchain and sysroot:
       # run-libass.sh builds and runs it)
@@ -1814,7 +1818,7 @@ pass_re() {
     vpaudio-src) echo '^VPAUDIO-SRC PASSED$' ;;
     keepalive-src) echo '^KEEPALIVE-SRC PASSED$' ;;
     discsounds-src) echo '^DISCSOUNDS-SRC PASSED$' ;;
-    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|limited_range|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|fontbatch_gl*|osdgui_gl*|fallback2d*|pc3d*|r3d|swapeyes|libasspar) echo '^0 failed$' ;;
+    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|limited_range|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|fontbatch_gl*|osdgui_gl*|fallback2d*|pc3d*|r3d|swapeyes|picturedepth|libasspar) echo '^0 failed$' ;;
     fpown_src) echo '^FPOWN-SRC PASSED$' ;;
     bdimage*) echo '^BD-IMAGE PASSED' ;;
     bdpalette*) echo '^BD-PALETTE PASSED' ;;
@@ -3167,7 +3171,7 @@ stage_stereo() {
   inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
   GT=$(gtest) || rg_fail "googletest of the build folder"
   check offsets aus depth autodepth autodepth_gl hdr3d_gl hdrdepth_gl stereo3d fpown_gl fpown_src fpdumb_gl fpeyes_gl \
-    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d swapeyes libasspar
+    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d swapeyes picturedepth libasspar
   must_fail autodepth-old-rule 3
   must_fail hdr3d_gl-old-rule 19
   # (2.0, issue #50: and a 2D picture placed as Kodi gives it in every eye, 5 more; and native output that steps
@@ -3187,7 +3191,7 @@ stage_stereo() {
   # (1.2.3: the kernel's rule with another alignment: Kodi would draw the right eye where nvidia-drm does not read it)
   must_fail fpeyes_gl-kernel-mutant 1
   mutants offsets aus depth autodepth autodepth_gl hdr3d_gl hdrdepth_gl stereo3d fpown_gl fpown_src fpdumb_gl fpeyes_gl \
-    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d swapeyes libasspar
+    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d swapeyes picturedepth libasspar
   mutants_clean
 }
 

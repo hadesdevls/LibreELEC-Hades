@@ -21,6 +21,7 @@
 // Prints "ok:"/"FAIL:" lines, the time the render thread spent, and "<n> failed".
 #include "StereoDepthCapture.h"
 #include "StereoDepthMeter.h"
+#include "StereoPictureDepth.h"
 #include "utils/log.h"
 
 #include <EGL/egl.h>
@@ -137,6 +138,7 @@ struct Layout
   int eyeW, eyeH, blank;
   CRect dest; //!< the video in the eye's screen
   int videoH; //!< the film's height at 1920 wide
+  int depth{0}; //!< the depth of the whole picture asked (videoplayer.hades3ddepth)
 };
 
 static std::vector<uint8_t> g_eyes[2];
@@ -162,7 +164,19 @@ static bool Run(const Layout& l, GLuint fbo)
   const int dh = static_cast<int>(l.dest.Height());
   for (int e = 0; e < 2; ++e)
   {
-    const std::vector<uint8_t> rgba = Rgba(g_eyes[e], l.videoH, dw, dh);
+    std::vector<uint8_t> rgba = Rgba(g_eyes[e], l.videoH, dw, dh);
+    if (l.depth != 0)
+    {
+      // (3.0: as CBaseRenderer draws it: each eye moved, the strips at the sides black)
+      float s1 = 0.0f, s2 = static_cast<float>(dw), d1 = 0.0f, d2 = static_cast<float>(dw);
+      MoveEye(l.mode, e == 0 ? RenderStereoView::LEFT : RenderStereoView::RIGHT, PictureDepth(l.depth), s1, s2, d1, d2);
+      std::vector<uint8_t> moved(rgba.size(), 0);
+      for (int y = 0; y < dh; ++y)
+        std::memcpy(moved.data() + (static_cast<size_t>(y) * dw + static_cast<size_t>(d1)) * 4,
+                    rgba.data() + (static_cast<size_t>(y) * dw + static_cast<size_t>(s1)) * 4,
+                    static_cast<size_t>(d2 - d1) * 4);
+      rgba = std::move(moved);
+    }
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexSubImage2D(GL_TEXTURE_2D, 0, vx[e] + static_cast<int>(l.dest.x1),
                     vy[e] + (l.eyeH - static_cast<int>(l.dest.y2)), dw, dh, GL_RGBA, GL_UNSIGNED_BYTE,
@@ -177,6 +191,7 @@ static bool Run(const Layout& l, GLuint fbo)
   facts.fullscreen = true;
   facts.sourceWidth = 1920;
   facts.destWidth = l.dest.Width();
+  facts.pictureDepth = PictureDepth(l.depth);
   facts.subtitleVisible = true;
   facts.subtitleEvent = 1;
   // where libass drew a line: the middle of the picture, 86..92 % of its height
@@ -216,7 +231,8 @@ static bool Run(const Layout& l, GLuint fbo)
   check(depths.subtitles && std::fabs(*depths.subtitles - 0.015) <= 0.001,
         (std::string(l.name) + ": the subtitles, in front of the thing at 1.25 %").c_str(),
         depths.subtitles.value_or(-1), 0.015);
-  const double gui = 0.5 * 0.02 * l.dest.Width();
+  // (the overlay renderer moves the subtitles with the picture: their depth is the one in the film)
+  const double gui = 0.5 * (0.02 + l.depth / 1000.0) * l.dest.Width();
   check(std::fabs(depths.guiPixels - gui) <= 0.01,
         (std::string(l.name) + ": the interface's shift of each eye, at the comfort limit (pixels)").c_str(),
         depths.guiPixels, gui);
@@ -270,6 +286,11 @@ int main()
       {"side by side, half", RenderStereoMode::SPLIT_VERTICAL, 960, 1080, 0, CRect(0, 0, 960, 1080), 1080},
       {"top and bottom, half, 2.39:1", RenderStereoMode::SPLIT_HORIZONTAL, 1920, 540, 0, CRect(0, 69, 1920, 471),
        804},
+      // (3.0: the same film with the whole picture moved: what is measured is the film's own depth)
+      {"frame packing 1080p, 1 % farther", RenderStereoMode::SPLIT_HORIZONTAL, 1920, 1080, 45,
+       CRect(0, 0, 1920, 1080), 1080, -10},
+      {"frame packing 1080p, 1 % nearer", RenderStereoMode::SPLIT_HORIZONTAL, 1920, 1080, 45, CRect(0, 0, 1920, 1080),
+       1080, 10},
   };
   for (const Layout& l : layouts)
   {
@@ -296,6 +317,12 @@ int main()
     const CStereoDepthMeter::Depths b = meter.Frame(facts);
     check(!b.subtitles && b.guiPixels == 0.0f && Logged("drawn under the interface once for both eyes"),
           "a video drawn once for both eyes under the interface: not measured, and kodi.log says why", 0, 0);
+    facts.pictureDepth = 0.01f;
+    check(std::fabs(meter.Frame(facts).guiPixels - 9.6f) < 0.01f,
+          "... with the picture nearer, the interface goes in front of it all the same", 0, 0);
+    facts.pictureDepth = -0.01f;
+    check(meter.Frame(facts).guiPixels == 0.0f, "... with the picture farther, the interface stays at the screen", 0, 0);
+    facts.pictureDepth = 0.0f;
     facts.drawnInGuiPass = true;
     facts.automatic = false;
     facts.fixedPixels = 3;

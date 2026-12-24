@@ -544,6 +544,14 @@ Nothing gets louder than it was. A change is heard without a click, and can be u
 
 **Where.** Ctrl+Shift+E on a keyboard, or the blue key of a remote held down, while the video is on the screen; *Swap the eyes* in the 3D menu of the player and in its video settings; or the action `StereoSwapEyes` on any key of a keymap. For a film whose own two pictures are the wrong way round, use *Invert stereoscopic 3D mode (flip eyes)* in the player's video settings instead: it changes only the film, is kept with it, and works for every 3D video, also for 3D Blu-ray and MV-HEVC.
 
+### The depth of the whole 3D picture
+
+**What it does.** Moves all of a 3D film nearer or farther, with its subtitles and menus. A film is made for one size of screen: on a wide one everything stands farther back, and on a small one nearer. Below 0 the picture goes back behind the screen, which also calms things that leave it too much or are cut by its edges; above 0 it comes towards you. It works for every 3D video (3D Blu-ray, MV-HEVC, side by side, top and bottom) and in every 3D output.
+
+**How.** The pictures of the two eyes are moved apart by whole pixels, half to each eye, up to 2 % of the width. The pixels of the film are the same ones: nothing is made up at the edges and nothing is enlarged. Where one of the eyes would have no picture left, both show the same thin black strip, 1 % of the width at most. With *The shape of your screen* set, the film moves inside the place that it has there. At 0, the default, what goes out is what went out before.
+
+**Where.** *Depth of the whole 3D picture* in the 3D menu of the player and in its video settings, where it is seen as it changes; also in *Player > Videos*, and as the action `StereoPictureDepth` for any key of a keymap.
+
 ### Subtitles and menus over 3D
 
 **What it does.** A 3D Blu-ray tells the player how far in front of the screen to put each subtitle. Where a 3D video does not (MV-HEVC, side by side, top and bottom, a remux without it), Hades measures how near the picture comes where the subtitle goes and puts the subtitle just in front, gliding forward when it has to and never jumping while it is shown, within a comfortable limit. The menus and the player information open in front of the picture too.
