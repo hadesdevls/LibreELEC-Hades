@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:35:13 +0000
+Subject: [PATCH] [Hades][Music] Level Opus files by the gain in their own tags
+
+Opus has tags of its own for the level of a song and of its album,
+R128_TRACK_GAIN and R128_ALBUM_GAIN (RFC 7845, section 5.2.1). Kodi only
+read REPLAYGAIN_*, so with ReplayGain on, an Opus file with just those
+played at its own level among songs that all had the same.
+
+They are whole numbers of 1/256 dB that lead to -23 LUFS, and those of
+ReplayGain lead to -18, so 5 dB are added. Any other text is no gain:
+reading "-6.20 dB" as a number would be +5 dB.
+
+A file that has a REPLAYGAIN_* gain keeps it, and plays as before.
+
+The gain in the header of the file is not added here. The decoder has
+applied it to the samples, and both tags count from it. Where the header
+has one and only the track has a tag, ReplayGain by album takes the level
+of the header, which is the same for all of its songs, rather than that
+of each song.
+
+Without ReplayGain nothing changes.
+---
+ xbmc/music/tags/ReplayGain.cpp      | 43 +++++++++++++++++++++++++++++
+ xbmc/music/tags/ReplayGain.h        |  7 +++++
+ xbmc/music/tags/TagLoaderTagLib.cpp | 23 +++++++++++++++
+ 3 files changed, 73 insertions(+)
+
+diff --git a/xbmc/music/tags/ReplayGain.cpp b/xbmc/music/tags/ReplayGain.cpp
+index 73e9d48cfa0045017e383227ff079bec9295e867..549d3547e2563c37ccf572c8bd0dff88f439c20b 100644
+--- a/xbmc/music/tags/ReplayGain.cpp
++++ b/xbmc/music/tags/ReplayGain.cpp
+@@ -10,8 +10,35 @@
+ 
+ #include "utils/StringUtils.h"
+ 
++#include <charconv>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++#include <system_error>
++
+ #include <stdlib.h>
+ 
++namespace
++{
++// The tags of Opus lead to -23 LUFS and those of ReplayGain to -18
++constexpr float R128_TO_REPLAYGAIN = 5.0f;
++
++// A whole number of 1/256 dB in up to six characters. Anything else is no gain: "-6.20 dB" is not -6.
++std::optional<float> ParseR128Gain(std::string_view text)
++{
++  if (text.size() > 6)
++    return std::nullopt;
++  if (text.starts_with('+') && !text.starts_with("+-"))
++    text.remove_prefix(1);
++
++  int16_t gain{};
++  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), gain);
++  if (error != std::errc{} || end != text.data() + text.size())
++    return std::nullopt;
++  return static_cast<float>(gain) / 256.0f + R128_TO_REPLAYGAIN;
++}
++} // namespace
++
+ static bool TypeIsValid(ReplayGain::Type aType)
+ {
+   return (aType > ReplayGain::NONE && aType <= ReplayGain::TRACK);
+@@ -70,6 +97,22 @@ void ReplayGain::SetPeak(Type aType, float aPeak)
+     m_data[index(aType)].SetPeak(aPeak);
+ }
+ 
++void ReplayGain::SetOpusGain(const std::string& track, const std::string& album, int headerGain)
++{
++  if (Get(TRACK).HasGain() || Get(ALBUM).HasGain())
++    return;
++
++  if (const auto gain = ParseR128Gain(album))
++    SetGain(ALBUM, *gain);
++  if (const auto gain = ParseR128Gain(track))
++  {
++    SetGain(TRACK, *gain);
++    // A header with a gain has that of the album already: the tag of the track is the difference
++    if (headerGain != 0 && !Get(ALBUM).HasGain())
++      SetGain(ALBUM, R128_TO_REPLAYGAIN);
++  }
++}
++
+ std::string ReplayGain::Get() const
+ {
+   if (!Get(ALBUM).Valid() && !Get(TRACK).Valid())
+diff --git a/xbmc/music/tags/ReplayGain.h b/xbmc/music/tags/ReplayGain.h
+index 3b2feac2469aa3bcb5c610585af06a78fdc70956..a253741adb2fdf633541c4180e668d3a511d1c19 100644
+--- a/xbmc/music/tags/ReplayGain.h
++++ b/xbmc/music/tags/ReplayGain.h
+@@ -46,6 +46,13 @@ public:
+   void SetGain(Type aType, float aGain);
+   void ParsePeak(Type aType, const std::string& aStrPeak);
+   void SetPeak(Type aType, float aPeak);
++  /*!
++   * \brief The gain of an Opus file (RFC 7845, sections 5.1 and 5.2.1), unless its tags have a ReplayGain
++   * \param track the value of R128_TRACK_GAIN, empty without one
++   * \param album the value of R128_ALBUM_GAIN, empty without one
++   * \param headerGain the gain in the header of the file, which its decoder applies and the tags count from
++   */
++  void SetOpusGain(const std::string& track, const std::string& album, int headerGain);
+   std::string Get() const;
+   void Set(const std::string& strReplayGain);
+   /*!
+diff --git a/xbmc/music/tags/TagLoaderTagLib.cpp b/xbmc/music/tags/TagLoaderTagLib.cpp
+index bb4ca97ea067a4797f990e5c32d26dd86b5d6ca8..636e6eba6477b0db97305a34441b9ce609a886c6 100644
+--- a/xbmc/music/tags/TagLoaderTagLib.cpp
++++ b/xbmc/music/tags/TagLoaderTagLib.cpp
+@@ -1253,6 +1253,27 @@ void CTagLoaderTagLib::AddArtistInstrument(CMusicInfoTag &tag, const std::vector
+   }
+ }
+ 
++namespace
++{
++void SetOpusGain(const Ogg::Opus::File& file, CMusicInfoTag& tag)
++{
++  const Ogg::FieldListMap& fields = file.tag()->fieldListMap();
++  const auto value = [&fields](const char* name)
++  {
++    const auto field = fields.find(name);
++    return field == fields.end() ? std::string{} : field->second.front().to8Bit(true);
++  };
++  int headerGain{};
++#if TAGLIB_MAJOR_VERSION > 2 || (TAGLIB_MAJOR_VERSION == 2 && TAGLIB_MINOR_VERSION >= 3)
++  if (file.audioProperties())
++    headerGain = file.audioProperties()->outputGain();
++#endif
++  ReplayGain gain = tag.GetReplayGain();
++  gain.SetOpusGain(value("R128_TRACK_GAIN"), value("R128_ALBUM_GAIN"), headerGain);
++  tag.SetReplayGain(gain);
++}
++} // namespace
++
+ bool CTagLoaderTagLib::Load(const std::string& strFileName, CMusicInfoTag& tag, const std::string& fallbackFileExtension, EmbeddedArt *art /* = NULL */)
+ {
+   std::string strExtension = URIUtils::GetExtension(strFileName);
+@@ -1443,6 +1464,8 @@ bool CTagLoaderTagLib::Load(const std::string& strFileName, CMusicInfoTag& tag,
+     ParseTag(mp4, art, tag);
+   if (xiph) // xiph tags override id3v2 tags in badly tagged FLACs
+     ParseTag(xiph, art, tag);
++  if (oggOpusFile && xiph)
++    SetOpusGain(*oggOpusFile, tag);
+   if (ape && (!id3v2 || CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_prioritiseAPEv2tags)) // ape tags override id3v2 if we're prioritising them
+     ParseTag(ape, art, tag);
+ 
