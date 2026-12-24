@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Noacco <francesco.noacco2000@gmail.com>
+Date: Wed, 11 Nov 2026 21:30:53 +0100
+Subject: [PATCH] [ActiveAE] Correct sync at the clock's speed
+
+The correction was added to the resample ratio, the inverse of the speed
+audio plays at. That makes it act clockspeed^2 times as strongly, so at
+2x tempo audio overshot by a second either way, and a large negative
+error took the ratio to zero or below, which the atempo stage clamped to
+half speed: audio slowed down instead of catching up, and video and
+subtitles were pulled back with it. Correct the speed instead, within
+half and twice the clock speed.
+
+Audio also played at 1.0 until the sync started, when starting or
+adjusting sync and on reaching it, and at the old speed after a change
+of the clock's speed until the next error check, a second later,
+falling that far behind or ahead. Follow the clock's speed in all of
+these instead.
+
+Fixes the loss of sync above 1.5x tempo of #26492.
+
+(cherry picked from commit cb4cff1a1309f92402c06c441fa5480198e1f41d)
+
+Hades: a decoded stream placed at its start (PlacePcmStart()) goes on at
+the clock's speed too. The rest is the same change on this tree.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 31 ++++++++++++++--
+ .../Engines/ActiveAE/ActiveAEStream.cpp       | 11 +++++-
+ .../Engines/ActiveAE/ActiveAEStream.h         |  8 ++++
+ .../ActiveAE/test/TestActiveAEStream.cpp      | 37 +++++++++++++++++++
+ 4 files changed, 81 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 4f871676d6a0c744692f81fed9b1e2b259eb9d27..1de1536320b69ffb486e0e907f83c1408af09254 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3694,6 +3694,14 @@ bool CActiveAE::RunStages()
+   std::list<CActiveAEStream*>::iterator it;
+   for (it = m_streams.begin(); it != m_streams.end(); ++it)
+   {
++    // Until its sync starts, process a stream at the clock's speed. What it queues by then would
++    // play at another speed than the clock, and fall behind at a tempo.
++    if ((*it)->m_processingBuffers && (*it)->m_resampleMode && (*it)->m_pClock &&
++        (*it)->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
++      (*it)->m_processingBuffers->SetRR(
++          CActiveAEStream::RatioForSpeed((*it)->GetForwardClockSpeed(), 0.0),
++          m_settings.atempoThreshold);
++
+     if ((*it)->m_processingBuffers && !(*it)->m_paused)
+       busy = (*it)->m_processingBuffers->ProcessBuffers();
+ 
+@@ -4449,7 +4457,8 @@ CSampleBuffer* CActiveAE::PlacePcmStart(CActiveAEStream* stream)
+     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_INSYNC;
+     stream->m_syncError.Flush(1000ms);
+     stream->m_resampleIntegral = 0;
+-    stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
++    stream->m_processingBuffers->SetRR(
++        stream->m_resampleMode ? stream->CalcResampleRatio(0.0) : 1.0, m_settings.atempoThreshold);
+     if (leftToTheClock)
+     {
+       // (reported to the player at once, as after the average)
+@@ -4578,6 +4587,15 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+   if (!stream->m_pClock)
+     return sync;
+ 
++  // Follow a change of the clock's speed, eg. of the tempo, right away rather than at the next
++  // error check, audio would play at the old speed until then
++  if (stream->m_resampleMode && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC &&
++      fabs(stream->GetForwardClockSpeed() / stream->m_clockSpeed - 1.0) > 0.01)
++  {
++    stream->m_resampleIntegral = 0;
++    stream->m_processingBuffers->SetRR(stream->CalcResampleRatio(0.0), m_settings.atempoThreshold);
++  }
++
+   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
+   {
+     // No time in the queue yet. Pass this frame through and place the
+@@ -4588,8 +4606,9 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+ 
+     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
+     stream->m_syncError.Flush(100ms);
+-    stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
+     stream->m_resampleIntegral = 0;
++    stream->m_processingBuffers->SetRR(
++        stream->m_resampleMode ? stream->CalcResampleRatio(0.0) : 1.0, m_settings.atempoThreshold);
+     stream->m_startHandedOver = false;
+     stream->m_rawMuted = 0; // (Hades)
+     stream->m_rawLandedAt.reset(); // (Hades)
+@@ -4751,8 +4770,9 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+       stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC)
+   {
+     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;
+-    stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
+     stream->m_resampleIntegral = 0;
++    stream->m_processingBuffers->SetRR(
++        stream->m_resampleMode ? stream->CalcResampleRatio(0.0) : 1.0, m_settings.atempoThreshold);
+     stream->m_lastSyncError = error;
+     CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - average error {:f} above threshold of {:f}", error,
+               threshold);
+@@ -5003,7 +5023,10 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+         stream->m_syncState = CAESyncInfo::AESyncState::SYNC_INSYNC;
+         stream->m_syncError.Flush(1000ms);
+         stream->m_resampleIntegral = 0;
+-        stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
++        // Start out at the clock's speed, a tempo would fall behind by the next check otherwise
++        stream->m_processingBuffers->SetRR(stream->m_resampleMode ? stream->CalcResampleRatio(0.0)
++                                                                  : 1.0,
++                                           m_settings.atempoThreshold);
+         CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - average error {:f} below threshold of {:f}",
+                   error, 30.0);
+       }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index e9a27cd5513d8f4c1a129809fc2f88e533a681ac..e78a47c899d24753b3355f02a373d73393dd2c3d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -238,18 +238,25 @@ double CActiveAEStream::CalcResampleRatio(double error)
+   double clockspeed = 1.0;
+   if (m_pClock)
+   {
+-    clockspeed = m_pClock->GetClockSpeed();
++    clockspeed = GetForwardClockSpeed();
+     if (m_clockSpeed != clockspeed)
+       m_resampleIntegral = 0;
+     m_clockSpeed = clockspeed;
+   }
+ 
+-  double ret = 1.0 / clockspeed + proportional + m_resampleIntegral;
++  double ret = RatioForSpeed(clockspeed, proportional + m_resampleIntegral);
+   //CLog::Log(LOGINFO,"----- error: {:f}, rr: {:f}, prop: {:f}, int: {:f}",
+   //                    error, ret, proportional, m_resampleIntegral);
+   return ret;
+ }
+ 
++double CActiveAEStream::RatioForSpeed(double clockSpeed, double correction)
++{
++  // Correct the speed audio plays at rather than the ratio, its inverse, so corrections act the
++  // same at any clock speed. Catch up at no more than twice the clock speed.
++  return 1.0 / std::clamp(clockSpeed - correction, 0.5 * clockSpeed, 2.0 * clockSpeed);
++}
++
+ double CActiveAEStream::GetForwardClockSpeed() const
+ {
+   return ForwardSpeed(m_pClock ? m_pClock->GetClockSpeed() : 1.0);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index a4827dafdc05b8258c43125ca20a3c48202ed44a..56dc32e32d5f0af6a96c1bc2e0060a7653e7eac9 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -271,6 +271,14 @@ protected:
+    * \return the speed to convert between output time and media time at
+    */
+   static double ForwardSpeed(double clockSpeed);
++  /*!
++   * \brief Resample ratio for audio to follow the clock.
++   *
++   * \param clockSpeed the speed of the clock, running forward
++   * \param correction how much slower than the clock audio has to play, negative to play faster
++   * \return the resample ratio, the inverse of the speed audio plays at
++   */
++  static double RatioForSpeed(double clockSpeed, double correction);
+ 
+ public:
+   unsigned int GetSpace() override;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp
+index 2e09e87b4359476c0168dbda0fdb0b97e4c0afd5..2396b984cbef939aefbc5cef1c1fdf9d3e568fec 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStream.cpp
+@@ -18,6 +18,7 @@ namespace
+ struct StreamHelpers : public CActiveAEStream
+ {
+   using CActiveAEStream::ForwardSpeed;
++  using CActiveAEStream::RatioForSpeed;
+ };
+ } // namespace
+ 
+@@ -33,3 +34,39 @@ TEST(TestActiveAEStream, ForwardSpeedIsNormalWhileTheClockDoesNotRunForward)
+   EXPECT_DOUBLE_EQ(StreamHelpers::ForwardSpeed(0.0), 1.0);
+   EXPECT_DOUBLE_EQ(StreamHelpers::ForwardSpeed(-2.0), 1.0);
+ }
++
++TEST(TestActiveAEStream, RatioFollowsTheClockWithoutCorrection)
++{
++  EXPECT_DOUBLE_EQ(StreamHelpers::RatioForSpeed(1.0, 0.0), 1.0);
++  EXPECT_DOUBLE_EQ(StreamHelpers::RatioForSpeed(2.0, 0.0), 0.5);
++  EXPECT_DOUBLE_EQ(StreamHelpers::RatioForSpeed(0.8, 0.0), 1.25);
++}
++
++TEST(TestActiveAEStream, RatioCatchesUpWithinTwiceTheClockSpeed)
++{
++  // 2x tempo with 23.976 fps on a 100 Hz display. Adding the correction to the ratio instead,
++  // 1 / 2.085 + correction, reaches zero at a correction of about -0.48.
++  const double clockSpeed = 2.085;
++  for (double correction = 0.0; correction >= -5.0; correction -= 0.01)
++  {
++    const double ratio = StreamHelpers::RatioForSpeed(clockSpeed, correction);
++    ASSERT_GT(ratio, 0.0) << "correction " << correction;
++    EXPECT_GE(1.0 / ratio, clockSpeed - 1e-9) << "correction " << correction;
++    EXPECT_LE(1.0 / ratio, 2.0 * clockSpeed + 1e-9) << "correction " << correction;
++  }
++  EXPECT_DOUBLE_EQ(StreamHelpers::RatioForSpeed(clockSpeed, -5.0), 1.0 / (2.0 * clockSpeed));
++}
++
++TEST(TestActiveAEStream, RatioSlowsDownToHalfTheClockSpeedAtMost)
++{
++  EXPECT_DOUBLE_EQ(StreamHelpers::RatioForSpeed(2.0, 0.5), 1.0 / 1.5);
++  EXPECT_DOUBLE_EQ(StreamHelpers::RatioForSpeed(2.0, 5.0), 1.0);
++}
++
++TEST(TestActiveAEStream, RatioMatchesTheFormerCorrectionAtNormalSpeed)
++{
++  // Small corrections at 1x are what they were when added to the ratio
++  for (const double correction : {-0.01, -0.001, 0.001, 0.01})
++    EXPECT_NEAR(StreamHelpers::RatioForSpeed(1.0, correction), 1.0 + correction, 2e-4)
++        << "correction " << correction;
++}
