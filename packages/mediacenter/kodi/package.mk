@@ -3,8 +3,8 @@
 # Copyright (C) 2017-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="kodi"
-PKG_VERSION="80e6839e7eb515e346b74606e10eead479ac920f"
-PKG_SHA256="7794bf389d6988350220cba687913f989febf8459ad8b1006fa9bb93f8ca6e4b"
+PKG_VERSION="c045261a53b2a10b17774bd8941d58944d7fb482"
+PKG_SHA256="237e6e3232f07b442a26252c76e9aced1545b54f41687b10c0dfd281a3c86df4"
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="http://www.kodi.tv"
 PKG_URL="https://github.com/xbmc/xbmc/archive/${PKG_VERSION}.tar.gz"

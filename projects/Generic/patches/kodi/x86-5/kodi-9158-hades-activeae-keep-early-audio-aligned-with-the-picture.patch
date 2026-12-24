@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:31:56 +0000
+Subject: [PATCH] [Hades][ActiveAE] Keep early audio aligned with the picture
+
+When the player clock follows audio, it can leave a lead at or
+below its tolerance unchanged. A 32 ms lead on a 50 ms clock stayed
+audible after the initial average. Even a zero error caused the next
+measurement to be discarded.
+
+Keep the sample adjustment for early starts when the clock follows
+audio. Let the resampler handle either sign for audible samples.
+Leave passthrough and optional PCM placement alone.
+
+Fixes: 7f4d24b960d4 ("[AudioEngine] ActiveAE: Do not adjust audible samples after measuring the sync error")
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 1566cac076f28dae86866d99b9a0815e03ea0de6..5b0632e5b23e7fb36df716f69e51c312f2cbb487 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -4628,10 +4628,12 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+                 "its packets ({:.0f} ms of its sound) went out as pauses meanwhile",
+                 CAEUtil::StreamTypeToStr(stream->m_format.m_streamInfo.m_type), stream->m_rawMuted,
+                 stream->m_rawMuted * stream->m_format.m_streamInfo.GetDuration());
+-    if (m_mode != MODE_RAW && keepAudible(error))
++    // An early stream can be inside the player's clock tolerance. Handing it over would
++    // leave it ahead and discard the next measurement even when the clock never moved.
++    // Keep the sample adjustment for those starts. A resampler can correct either sign.
++    if (m_mode != MODE_RAW && (stream->m_resampleMode || error < 0) && keepAudible(error))
+     {
+-      // Adjusting here would interrupt the samples that stayed audible during the measurement,
+-      // so the error is left to the player's clock or to the resampler.
++      // The clock or the resampler can take over without interrupting audible samples.
+       stream->m_syncState = CAESyncInfo::AESyncState::SYNC_INSYNC;
+       stream->m_syncError.Flush(1000ms);
+       stream->m_resampleIntegral = 0;
