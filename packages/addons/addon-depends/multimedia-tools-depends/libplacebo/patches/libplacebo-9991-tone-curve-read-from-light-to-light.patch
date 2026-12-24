@@ -53,7 +53,7 @@ index e62922b..5a13103 100644
 +struct pl_tone_map_params;
 +void pl_tone_map_points(float *x, size_t num, const struct pl_tone_map_params *params);
 diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
-index 033e03f..07939bc 100644
+index 033e03f..6d35c6b 100644
 --- a/src/shaders/colorspace.c
 +++ b/src/shaders/colorspace.c
 @@ -1426,6 +1426,8 @@ struct sh_color_map_obj {
@@ -73,7 +73,7 @@ index 033e03f..07939bc 100644
      pl_shader_obj_destroy(&obj->gamut.lut);
      pl_buf_destroy(gpu, &obj->peak.buf);
      pl_buf_destroy(gpu, &obj->peak.readback);
-@@ -2303,6 +2306,87 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
+@@ -2303,6 +2306,88 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
      pl_tone_map_generate(data, lut_params);
  }
  
@@ -112,8 +112,9 @@ index 033e03f..07939bc 100644
 +        y[i] = pq_eotf_d(pts[i]);
 +    for (int i = 0; i < TONE_ENTRIES; i++, out += 4) {
 +        out[0] = y[2 * i];
++        out[1] = out[2] = out[3] = 0;
 +        if (i == TONE_ENTRIES - 1)
-+            break;
++            break; // (nothing is past the peak, but what is read is all of it)
 +        out[1] = 4 * y[2 * i + 1] - 3 * y[2 * i] - y[2 * i + 2];
 +        out[2] = 2 * (y[2 * i] + y[2 * i + 2]) - 4 * y[2 * i + 1];
 +    }
@@ -161,7 +162,7 @@ index 033e03f..07939bc 100644
  // Hades: a half float of a value within [0, 1], rounded to the nearest one
  // (ties to even), as the GPU reads a 16-bit float texel
  static uint16_t gamut_half(float f)
-@@ -2855,8 +2939,24 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+@@ -2855,8 +2940,24 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
      }
  
      // Full path: convert input from normalized RGB to IPT
@@ -187,7 +188,7 @@ index 033e03f..07939bc 100644
  
      if (params->show_clipping) {
          const float eps = 1e-6f;
-@@ -2877,7 +2977,11 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+@@ -2877,7 +2978,11 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
                       pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.input_max),
                       pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.output_max));
  
@@ -200,7 +201,7 @@ index 033e03f..07939bc 100644
  
              GLSL("#define tone_map(x) clamp((x), "$", "$") \n",
                   SH_FLOAT(tone.input_min),
-@@ -2933,7 +3037,6 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+@@ -2933,7 +3038,6 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
  
          }
  
@@ -208,7 +209,7 @@ index 033e03f..07939bc 100644
          // Tone application in the cone (LMS) stage of the IPT model. The
          // curve is evaluated per cone channel, and the resulting cone
          // ratios are blended between the source's (chromaticity
-@@ -2942,8 +3045,6 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+@@ -2942,8 +3046,6 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
          // plausible paths) by `film_strength`. Below the knee the curve
          // is linear, so both endpoints coincide and the application is
          // exact regardless of strength.
@@ -217,7 +218,7 @@ index 033e03f..07939bc 100644
          if (use_cr)
              sample_feature_map(sh, args->feature_map);
  
-@@ -2969,6 +3070,10 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+@@ -2969,6 +3071,10 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
          ident_t pq_eotf1 = sh_pq_eotf(sh, 1);
          ident_t pq_eotf_inv1 = sh_pq_eotf_inv(sh, 1);
  #pragma GLSL /* tone mapping */                                             \
@@ -228,7 +229,7 @@ index 033e03f..07939bc 100644
          @if (use_cr) {                                                      \
              /* Detail-preserving recovery: shift down to the low-frequency  \
               * level, tone map there, re-add the detail. */                 \
-@@ -2987,13 +3092,18 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+@@ -2987,13 +3093,18 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
                               tone_map(lmspq.z));                            \
          @}                                                                  \
          tm_o = $pq_eotf3(tm_o);                                             \
