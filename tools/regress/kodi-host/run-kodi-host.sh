@@ -2582,6 +2582,8 @@ stage_ux() {
     'Video row failures: sources 0/8, rows 0/15, answers 0/23, cancellation 0/8, regular 0/10, library 0/27, clicks 0/18' || return 1
   check_summary folder-filter ux/folder_filter '171 plug-in URL, filter, search and return checks' \
     'Checks 171, failures 0' || return 1
+  check_summary game-ports ux/game_ports 'the ports window with a game, without one, and as it stopped' \
+    'Port window failures: 0/6' || return 1
   check_summary home-sources-mutants ux/home_sources_mutants '45 changes of the code that those checks must catch' \
     'Home source mutants caught: 45/45' || return 1
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
