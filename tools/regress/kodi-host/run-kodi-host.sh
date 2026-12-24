@@ -268,7 +268,8 @@
 #             (cefix/stereo_names.py), what the engine counts of a passthrough packet against its IEC 61937 burst on
 #             the wire for every type and a pause (cefix/delay_accounting_test.cpp, with Kodi's packers), the family
 #             names of font collections with a face that does not load or has no
-#             name, with FreeType (cefix/font_gen.py, font_test.cpp), and in the source what no host test can run
+#             name, with FreeType (cefix/font_gen.py, font_test.cpp), the weight that a skin asks a variable font for
+#             (cefix/weight_gen.py, weight_test.cpp), and in the source what no host test can run
 #             (cefix/src_check.py: curl, the player's thread, SMB while the system sleeps, a thread's end)
 #   permemory the settings of films and episodes from add-ons kept by their ids, not by their links (FilmMemory.h): Kodi's
 #             TestFilmMemory with googletest and the sanitizers (identities that never mix two films, tracks found by
@@ -1363,6 +1364,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       stereo-names) cp $S/cefix/stereo_names.py $D/t ;;
       font) $RG_PY $S/cefix/font_gen.py $K $D/gen && $CXX $SAN -I $S/cefix -isystem $FTINC $D/gen/font_pieces.cpp \
               $S/cefix/font_test.cpp $FTLIB -o $D/t ;;
+      fontweight) $RG_PY $S/cefix/weight_gen.py $K $D/gen && $CXX $SAN -I $D/gen -isystem $FTINC -isystem $HBINC \
+                    $S/cefix/weight_test.cpp $FTLIB $HBLIB -o $D/t ;;
       cefix-src) cp $S/cefix/src_check.py $D/t ;;
       # (2.0: Kodi's test of the E-AC-3 bursts as it is, as a release build compiles it: NDEBUG; and the codec that
       # asks the frame whether it begins a set of six blocks)
@@ -1581,6 +1584,8 @@ run() {
     netcache) ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=16 timeout 1500 \
                 $RG_PY $D/check.py $D/t --jobs 6 --out $D/out ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
+    fontweight) $D/t $S/../../../packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf \
+                  $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     scopes_gl) timeout 900 $D/t ;;
     scopeactions|scopepercentiles|scopedrawer|scopesdr) timeout 35 "$D/t" ;;
@@ -1639,6 +1644,7 @@ pass_re() {
     pngmeta*) echo '^PNGMETA-TEST ALL PASSED$' ;;
     stereo-names) echo '^STEREO-NAMES PASSED$' ;;
     font) echo '^FONT-TEST PASSED$' ;;
+    fontweight) echo '^WEIGHT-TEST PASSED: 0 of [1-9][0-9]* checks failed$' ;;
     linebreak) echo '^LINEBREAK PASSED$' ;;
     framerate48) echo '^FRAMERATE48 PASSED$' ;;
     pausesubs*) echo '^PAUSESUBS PASSED$' ;;
@@ -3067,9 +3073,15 @@ stage_cefix() {
   # FreeType: the headers of its source in the build folder, the library of the host
   FTINC=$(ls -d "$REGRESS_LE_BUILD"/build/freetype-*/include 2> /dev/null | sort | tail -n 1)
   FTLIB=$(ls /usr/lib/x86_64-linux-gnu/libfreetype.so.6 2> /dev/null | head -n 1)
-  local t="cefix-ae delay_accounting stereo-eye stereo-names font cefix-src eac3burst eac3set_src eac3packets"
+  HBINC=$(ls -d "$REGRESS_LE_BUILD"/build/harfbuzz-*/src 2> /dev/null | sort | tail -n 1)
+  HBLIB=$(ls /usr/lib/x86_64-linux-gnu/libharfbuzz.so.0 2> /dev/null | head -n 1)
+  local t="cefix-ae delay_accounting stereo-eye stereo-names font fontweight cefix-src eac3burst eac3set_src eac3packets"
   if [ -z "$FTINC" ] || [ -z "$FTLIB" ]; then
-    rg_item font FAILED "no FreeType: headers '${FTINC:-none}', library '${FTLIB:-none}'"; t=${t/ font/}
+    rg_item font FAILED "no FreeType: headers '${FTINC:-none}', library '${FTLIB:-none}'"; t=${t/ font / }
+  fi
+  if [ -z "$FTINC" ] || [ -z "$FTLIB" ] || [ -z "$HBINC" ] || [ -z "$HBLIB" ]; then
+    rg_item fontweight FAILED "no FreeType or HarfBuzz: headers '${HBINC:-none}', library '${HBLIB:-none}'"
+    t=${t/ fontweight / }
   fi
   # shellcheck disable=SC2086
   check $t

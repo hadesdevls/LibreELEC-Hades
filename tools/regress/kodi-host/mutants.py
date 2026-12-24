@@ -3707,6 +3707,11 @@ MUTANTS = [
     m('cefix-font-ttc-count', 'xbmc/utils/FontUtils.cpp',
       [("    else if (buffer.size() >= 12 && buffer[0] == 't'", "    else if (false && buffer[0] == 't'")],
       {'font': 1}),
+    m('fontweight-not-set', 'xbmc/guilib/GUIFontTTF.cpp', [('    if (found)\n', '    if (!found)\n')], {'fontweight': 3}),
+    m('fontweight-one-file', 'xbmc/guilib/GUIFontManager.cpp', [('  if (weight > 0)\n    ident', '  if (false)\n    ident')],
+      {'fontweight': 1}),
+    m('fontweight-always', 'xbmc/guilib/GUIFontManager.cpp', [('  if (weight > 0)\n    ident', '  if (true)\n    ident')],
+      {'fontweight': 1}),
     # ---- what only the source shows (cefix/src_check.py): one check each
     m('cefix-curl-before', 'xbmc/filesystem/CurlFile.cpp',
       [('  m_username = url2.GetUserName();\n  m_password = url2.GetPassWord();\n\n  if( url2.IsProtocol("ftp")',
