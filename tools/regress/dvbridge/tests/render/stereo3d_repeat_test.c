@@ -203,6 +203,7 @@ struct way
   uint8_t* read;
   int named;
   long drawn, taken, copied, copySkipped;
+  int composer[2];
   double ms;
 };
 
@@ -325,6 +326,7 @@ static int Refresh(struct way* w, const struct src* s, const struct look* l, con
       ok = 0;
       break;
     }
+    w->composer[v] = dvbridge_render_composed(w->r);
     if (dvbridge_render_reused(w->r))
       ++w->taken;
     else
@@ -436,6 +438,7 @@ static void Run(struct way* a, struct way* b, struct src* s, uint16_t* const in[
   WayReset(a);
   WayReset(b);
   int ok = WayLook(a, &l) && WayLook(b, &l);
+  int wrongComposer = 0;
   double t = 0.0; // the time of the video, in pictures
   int shown = -1, buffer = -1, pictures = 0, apart = 0, failed = 0, paused = 0, seekTo = -1;
   uint64_t serial = 0;
@@ -488,6 +491,12 @@ static void Run(struct way* a, struct way* b, struct src* s, uint16_t* const in[
     }
     const size_t n = (size_t)l.ow * l.oh * 4;
     const int same = da && db && !memcmp(a->read, b->read, n);
+    if (da && db)
+    {
+      for (int v = 0; v < 2; ++v)
+        if (a->composer[v] != b->composer[v] || (a->composer[v] != DVBRIDGE_COMPOSED_NONE) != l.dv)
+          ++wrongComposer;
+    }
     if (!da || !db)
       ++failed;
     else if (!same)
@@ -506,6 +515,8 @@ static void Run(struct way* a, struct way* b, struct src* s, uint16_t* const in[
            what, refreshes, pictures, apart, failed, a->drawn, a->ms, b->drawn, b->taken, b->copied - b->copySkipped,
            b->copied, b->ms);
   Check(ok && apart == 0 && failed == 0 && a->drawn == 2L * refreshes, line);
+  snprintf(line, sizeof(line), "%s: %d of %d views with the wrong composer", what, wrongComposer, 2 * refreshes);
+  Check(wrongComposer == 0, line);
   if (expectDraws)
   {
     snprintf(line, sizeof(line),
@@ -528,6 +539,58 @@ static void Run(struct way* a, struct way* b, struct src* s, uint16_t* const in[
   free(packed);
   free(va);
   free(vb);
+}
+
+// A saved texture did not run a composer on this refresh. It must report the one
+// that made it, even when the other texture was composed a different way.
+static void CheckComposers(pl_log log, const struct src* s, const uint16_t* p)
+{
+  struct dvbridge_renderer* r = dvbridge_renderer_create(g_gl->gpu, log);
+  struct buffer buf;
+  BufferMake(&buf, W, H);
+  BufferUpload(&buf, p);
+  struct dvbridge_gl_plane planes[3];
+  for (int i = 0; i < 3; ++i)
+    planes[i] = (struct dvbridge_gl_plane){buf.tex[i], i ? W / 2 : W, i ? H / 2 : H};
+  struct dvbridge_gl_frame f = {0};
+  const int ready = r && dvbridge_gl_frame_import(&f, g_gl->gpu, DVBRIDGE_YUV420P10, W, H, planes, AVCHROMA_LOC_LEFT);
+  Check(ready, "composer test frame and renderer");
+  if (ready)
+  {
+    const struct dvbridge_view view = {0, 0, W, H, 0, 0, 960, 540};
+    for (int tunnel = 0; tunnel < 2; ++tunnel)
+    {
+      const int on = dvbridge_render_set_tunnel(r, tunnel);
+      const int width = tunnel ? W : 960, height = tunnel ? H : 540;
+      int match = on;
+      for (int i = 0; i < 4; ++i)
+      {
+        // The two textures alternate. The tunnel keeps just the most recent frame.
+        const int legacy = tunnel ? i / 2 : i % 2;
+        const int held = tunnel ? i % 2 : i / 2;
+        dvbridge_render_use_ccm_composer(r, !legacy);
+        dvbridge_render_set_picture(r, 1 + legacy);
+        const int drawn = dvbridge_render_hdr10(r, &f.frame, s->meta, s->bytes, legacy, NAN, view, width, height);
+        match &= drawn && dvbridge_render_reused(r) == held &&
+                 dvbridge_render_composed(r) == (legacy ? DVBRIDGE_COMPOSED_RESHAPING : DVBRIDGE_COMPOSED_CCM);
+      }
+      Check(match, tunnel ? "tunnel repeats keep the composer" : "each texture keeps its own composer");
+      Check(!dvbridge_render_hdr10(r, &f.frame, s->meta, s->bytes, NAN, NAN, view, width, height) &&
+                dvbridge_render_composed(r) == DVBRIDGE_COMPOSED_NONE,
+            "a rejected conversion has no composer");
+    }
+    const struct dvbridge_geometry geometry = {.source_width = W, .source_height = H, .width = W, .height = H};
+    dvbridge_render_use_ccm_composer(r, true);
+    Check(dvbridge_render_set_tunnel(r, false) &&
+              dvbridge_render_hdr10(r, &f.frame, s->meta, s->bytes, 0, NAN, view, 960, 540) &&
+              dvbridge_render_composed(r) == DVBRIDGE_COMPOSED_CCM &&
+              !dvbridge_render_rgb(r, &f.frame, s->meta, s->bytes, NAN, NAN, geometry) &&
+              dvbridge_render_composed(r) == DVBRIDGE_COMPOSED_NONE,
+          "a rejected native frame does not inherit the previous composer");
+    dvbridge_gl_frame_release(&f);
+  }
+  BufferFree(&buf);
+  dvbridge_renderer_destroy(r);
 }
 
 int main(int argc, char** argv)
@@ -639,6 +702,8 @@ int main(int argc, char** argv)
 
   WayFree(&a);
   WayFree(&b);
+  if (!timing)
+    CheckComposers(log, &s, in[0]);
   pl_opengl_destroy(&g_gl);
   pl_log_destroy(&log);
   printf("%s: %d failed\n", g_failures ? "FAILED" : "PASSED", g_failures);
