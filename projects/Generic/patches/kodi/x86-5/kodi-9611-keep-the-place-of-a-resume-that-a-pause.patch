@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:50:49 +0000
+Subject: [PATCH] [Hades][ActiveAE] Keep the place of a resume that a pause
+ overtakes
+
+A pause keeps the sound that the output has not played, and the resume
+puts a gap before it, so that it plays where the picture is. When the
+next pause comes before that gap has gone out, none of the sound has
+been written yet and what the device holds is only silence. The engine
+took it for the sound all the same: it counted the place of what it
+kept from what the device had left, and the gap that was still to go
+was forgotten. Paused and resumed quickly, the sound moved a little
+against the picture each time, and it was then put back by leaving
+packets out or by a hole.
+
+The sink now says that the gap was still pending, and the engine goes
+by where it had put the sound: the time that the picture still has to
+that place. A gap that a pause stops half way, which was taken as gone,
+is also kept whole.
+
+On the simulated device, after 40 pauses with 0 to 250 ms between them,
+TrueHD played 60 to 67 ms ahead of the picture and E-AC-3 59 to 133 ms
+behind it, with up to 5 packets left out a second later. PCM on an
+output that cannot give back what it holds was 11 ms off. All of them
+are within 0.4 ms now, and nothing is left out.
+
+Fixes: aee7958f7021 ("ActiveAESink: a pause of passthrough gives back what it had not written")
+Fixes: b2a1fc2e9445 ("ActiveAE: a pause keeps decoded sound, none plays over a stopped picture")
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 61 ++++++++++++-------
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  2 +-
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 20 ++++--
+ .../Engines/ActiveAE/ActiveAESink.h           | 13 +++-
+ .../Engines/ActiveAE/ActiveAEStream.h         |  9 +++
+ 5 files changed, 75 insertions(+), 30 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd70481f341 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2523,15 +2523,15 @@ void CActiveAE::FlushEngine(bool discardOutput)
+   m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, discardOutput && flushed);
+ }
+ 
+-bool CActiveAE::SinkHold(AEDelayStatus& device, std::deque<CSampleBuffer*>& unwritten)
++bool CActiveAE::SinkHold(SinkHeldRaw& held, std::deque<CSampleBuffer*>& unwritten)
+ {
+   Message* reply;
+-  bool held = false;
++  bool ok = false;
+   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::HOLD, &reply, 2s))
+   {
+-    held = reply->signal == CSinkControlProtocol::ACC && reply->data;
+-    if (held)
+-      memcpy(&device, reply->data, sizeof(device));
++    ok = reply->signal == CSinkControlProtocol::ACC && reply->data;
++    if (ok)
++      memcpy(&held, reply->data, sizeof(held));
+     reply->Release();
+   }
+   else
+@@ -2552,13 +2552,13 @@ bool CActiveAE::SinkHold(AEDelayStatus& device, std::deque<CSampleBuffer*>& unwr
+       m_extError = true;
+     }
+     CSampleBuffer* buffer = msg->data ? *reinterpret_cast<CSampleBuffer**>(msg->data) : nullptr;
+-    if (buffer && held && msg->signal == CSinkDataProtocol::RETURNUNWRITTEN)
++    if (buffer && ok && msg->signal == CSinkDataProtocol::RETURNUNWRITTEN)
+       unwritten.push_back(buffer);
+     else if (buffer)
+       buffer->Return();
+     msg->Release();
+   }
+-  return held;
++  return ok;
+ }
+ 
+ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+@@ -2602,9 +2602,9 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+       state == CAESyncInfo::AESyncState::SYNC_MUTE && stream->m_syncError.GetSoFar(soFar);
+ 
+   // what the sink had not written, then what the engine had for it after that, in this order
+-  AEDelayStatus device;
++  SinkHeldRaw held;
+   std::deque<CSampleBuffer*> unwritten;
+-  const bool sinkHeld = SinkHold(device, unwritten);
++  const bool sinkHeld = SinkHold(held, unwritten);
+   if (m_sinkBuffers)
+   {
+     for (auto* buffers : {&m_sinkBuffers->m_outputSamples, &m_sinkBuffers->m_inputSamples})
+@@ -2710,9 +2710,9 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+   const auto now = std::chrono::steady_clock::now();
+   const double clockMs = stream->m_pClock->GetClock();
+   const double frozenMs = stream->ClockFrozenFor(now, clockMs).value_or(0.0);
+-  const double deviceMs = device.GetDelay() * 1000;
++  const double deviceMs = held.device.GetDelay() * 1000;
+   hold.clockMs = clockMs;
+-  hold.heardMs = frozenMs + deviceMs;
++  hold.heardMs = held.gapPending ? stream->StillAheadMs(clockMs) : frozenMs + deviceMs;
+   hold.syncState = state;
+   hold.averageLeft = averageLeft;
+   if (measured)
+@@ -2725,10 +2725,16 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+   const double scale{IsTrueHDPassthrough() ? TRUEHD_SYNC_ERROR_SCALE : 1.0};
+   CLog::Log(LOGINFO,
+             "ActiveAE - the passthrough stream ({}) is paused: {} packets ({:.0f} ms of sound) and "
+-            "{:.0f} ms of pauses that the output had not played are kept for the resume; {:.0f} ms "
+-            "play with the picture stopped ({:.0f} in the device, {:.0f} before the pause reached "
+-            "the engine); its sync was {} ({:+.0f} ms)",
+-            type, sounds, soundMs, pauseMs, frozenMs + deviceMs, deviceMs, frozenMs,
++            "{:.0f} ms of pauses that the output had not played are kept for the resume; {}; its "
++            "sync was {} ({:+.0f} ms)",
++            type, sounds, soundMs, pauseMs,
++            held.gapPending
++                ? StringUtils::Format("none of it had gone out since the last resume, {:.0f} ms "
++                                      "ahead of the picture still",
++                                      stream->m_rawHold->heardMs)
++                : StringUtils::Format("{:.0f} ms play with the picture stopped ({:.0f} in the "
++                                      "device, {:.0f} before the pause reached the engine)",
++                                      frozenMs + deviceMs, deviceMs, frozenMs),
+             state == CAESyncInfo::AESyncState::SYNC_INSYNC   ? "in sync"
+             : state == CAESyncInfo::AESyncState::SYNC_ADJUST ? "being corrected"
+                                                              : "being measured",
+@@ -2804,6 +2810,7 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+   SinkResumeGap gap;
+   gap.aheadMs = hold.heardMs - movedMs;
+   gap.at = now;
++  stream->m_resumePlaceMs = hold.clockMs + hold.heardMs * stream->GetForwardClockSpeed();
+   m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::RESUMEGAP, &gap, sizeof(gap));
+   // Nothing of the stream plays before that: the engine counts the sink to hold at least that much
+   // until it says what it holds, or the measurements of the packets it sends now (all of them at
+@@ -3094,7 +3101,7 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+       std::max(0.0, std::chrono::duration<double, std::milli>(held.at - stoppedAt).count());
+   const double deviceMs = held.device.delay * 1000;
+   hold.clockMs = clockMs;
+-  hold.heardMs = stoppingMs + deviceMs;
++  hold.heardMs = held.gapPending ? stream->StillAheadMs(clockMs) : stoppingMs + deviceMs;
+   hold.syncState = state;
+   hold.averageLeft = averageLeft;
+   if (measured)
+@@ -3106,14 +3113,21 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+ 
+   CLog::Log(LOGINFO,
+             "ActiveAE - the PCM stream is paused: {:.1f} ms of its sound that the output had not "
+-            "played are kept for the resume ({:.1f} ms of them given back by the device); "
+-            "{:.1f} ms play with the picture stopped ({:.1f} until the output stopped{}); its sync "
+-            "was {} ({:+.1f} ms)",
++            "played are kept for the resume ({:.1f} ms of them given back by the device); {}; its "
++            "sync was {} ({:+.1f} ms)",
+             1000.0 * total / m_sinkFormat.m_sampleRate,
+-            1000.0 * held.tookBack / m_sinkFormat.m_sampleRate, stoppingMs + deviceMs, stoppingMs,
+-            held.canTakeBack ? std::string()
+-                             : StringUtils::Format(
+-                                   ", {:.1f} that the device holds and cannot give back", deviceMs),
++            1000.0 * held.tookBack / m_sinkFormat.m_sampleRate,
++            held.gapPending
++                ? StringUtils::Format("none of it had gone out since the last resume, {:.1f} ms "
++                                      "ahead of the picture still",
++                                      stream->m_rawHold->heardMs)
++                : StringUtils::Format(
++                      "{:.1f} ms play with the picture stopped ({:.1f} until the output stopped{})",
++                      stoppingMs + deviceMs, stoppingMs,
++                      held.canTakeBack
++                          ? std::string()
++                          : StringUtils::Format(
++                                ", {:.1f} that the device holds and cannot give back", deviceMs)),
+             state == CAESyncInfo::AESyncState::SYNC_INSYNC   ? "in sync"
+             : state == CAESyncInfo::AESyncState::SYNC_ADJUST ? "being corrected"
+                                                              : "being measured",
+@@ -3172,6 +3186,7 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+   SinkResumeGap gap;
+   gap.aheadMs = hold.heardMs - movedMs;
+   gap.at = now;
++  stream->m_resumePlaceMs = hold.clockMs + hold.heardMs * stream->GetForwardClockSpeed();
+   m_sink.WakeForOrder();
+   m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::RESUMEGAP, &gap, sizeof(gap));
+   // The engine counts the device to hold that silence until the sink says what it holds (it takes
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 7d5f845776ad2624d3e8a575c7636b1d150a676b..36789af0d436f60ccf5433f627e53ba348a9313a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -536,7 +536,7 @@ protected:
+   void DropRawHold(CActiveAEStream* stream, const char* why);
+   //! Hades: the sink gives back the packets it has not written (HOLD), in order, and says what the
+   //! device holds; false when it did not
+-  bool SinkHold(AEDelayStatus& device, std::deque<CSampleBuffer*>& unwritten);
++  bool SinkHold(SinkHeldRaw& held, std::deque<CSampleBuffer*>& unwritten);
+   //! Hades: pauses a PCM stream of the video player keeping its sound, also what the output had not
+   //! played (PcmPause.h); false when it does not apply, and nothing was done: the engine is flushed
+   //! as before
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 1378b9d87cca04743f67fd6bab0877d57d854eb7..d8d2f050c40d644f415750e60025731b35a50388 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -430,6 +430,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         // (PassthroughPause.h).
+         case CSinkControlProtocol::HOLD:
+         {
++          SinkHeldRaw held;
++          held.gapPending = m_resumeGap.has_value();
+           m_resumeGap.reset();
+           ReturnBuffers(true);
+           if (!m_sink || m_requestedFormat.m_dataFormat != AE_FMT_RAW || !m_needIecPack)
+@@ -437,10 +439,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             msg->Reply(CSinkControlProtocol::ERR);
+             return;
+           }
+-          AEDelayStatus status;
+-          m_sink->GetDelay(status);
++          m_sink->GetDelay(held.device);
+           m_extHeldPause = true;
+-          msg->Reply(CSinkControlProtocol::ACC, &status, sizeof(status));
++          msg->Reply(CSinkControlProtocol::ACC, &held, sizeof(held));
+           return;
+         }
+ 
+@@ -707,6 +708,13 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+               RetryPendingSample();
+               return;
+             }
++            // (the pause comes before all of the silence went out: this packet did not have it, and
++            // goes back unwritten)
++            if (m_holdWanted && m_requestedFormat.m_dataFormat != AE_FMT_RAW)
++            {
++              msg->Reply(CSinkDataProtocol::RETURNUNWRITTEN, &samples, sizeof(CSampleBuffer*));
++              return;
++            }
+             m_resumeGap.reset();
+           }
+           delay = OutputSamples(samples);
+@@ -1548,7 +1556,8 @@ void CActiveAESink::RetryPendingSample()
+     NoOutputForSample();
+     return;
+   }
+-  m_resumeGap.reset();
++  if (!m_holdWanted || m_requestedFormat.m_dataFormat == AE_FMT_RAW)
++    m_resumeGap.reset();
+   m_state = S_TOP_CONFIGURED_PLAY;
+   m_extTimeout = 0ms;
+   m_bStateMachineSelfTrigger = true;
+@@ -1985,6 +1994,8 @@ void CActiveAESink::LetHeldPcmGo()
+ // is held under that until the stream streams again (HeldSilenceWait()).
+ void CActiveAESink::HoldPcm(Message* msg)
+ {
++  SinkHeldPcm held;
++  held.gapPending = m_resumeGap.has_value();
+   m_resumeGap.reset();
+   m_holdWanted = false;
+   m_orderWake.Reset();
+@@ -1997,7 +2008,6 @@ void CActiveAESink::HoldPcm(Message* msg)
+     return;
+   }
+ 
+-  SinkHeldPcm held;
+   held.frameSize = m_sinkFormat.m_frameSize;
+   held.canTakeBack = m_canTakeBack;
+   AEDelayStatus status;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 76f0da8c49c5771561a0d216be4ee9b88743bbf0..5a41ef88efb8462fd6cdf7a1c02b9adc0c40b4ed 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -63,6 +63,16 @@ struct SinkResumeGap
+   std::chrono::steady_clock::time_point at;
+ };
+ 
++//! Hades: a passthrough stream is paused with its sound kept (HOLD, PassthroughPause.h): the answer
++//! of the sink
++struct SinkHeldRaw
++{
++  AEDelayStatus device; //!< what the device holds (it plays out)
++  //! nothing of the stream was written since it last resumed: its first packet has not had its gap
++  //! (SinkResumeGap), and what the device holds is not its sound
++  bool gapPending{false};
++};
++
+ //! Hades: a PCM stream is paused with its sound kept (HOLDPCM, PcmPause.h): the answer of the sink,
+ //! followed by `frames` frames of `frameSize` bytes in the format of the sink, in their order: those
+ //! that the device gave back, then what was left of a packet whose write the pause stopped
+@@ -74,6 +84,7 @@ struct SinkHeldPcm
+   unsigned int frameSize{0};
+   unsigned int tookBack{0}; //!< the frames that the device gave back, its own silence among them
+   bool canTakeBack{false}; //!< whether it can give back (IAESink::TakeBack()); else it plays out
++  bool gapPending{false}; //!< as SinkHeldRaw::gapPending
+ };
+ 
+ class CSinkControlProtocol : public Protocol
+@@ -98,7 +109,7 @@ public:
+     SETNOISETYPE,
+     //! Hades: a passthrough stream is paused with its sound kept (CActiveAE::HoldRawStream()):
+     //! the packets not written go back unwritten (RETURNUNWRITTEN), in order; the answer is what
+-    //! the device holds (AEDelayStatus), and the silence of the pause goes out as pause bursts
++    //! the device holds (SinkHeldRaw), and the silence of the pause goes out as pause bursts
+     HOLD,
+     //! Hades: it resumes: a pause goes before the next packet written (SinkResumeGap)
+     RESUMEGAP,
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 50f7c9d2e5a173d0d115143bfff68926830dd803..912b374ff1e12c7cb12bb0a62be13119cc8bc782 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -268,6 +268,12 @@ protected:
+   //! (PassthroughPause.h, FrozenFor()), for a pause that keeps its sound
+   std::optional<double> ClockFrozenFor(std::chrono::steady_clock::time_point now,
+                                        double clockMs) const;
++  //! Hades: at a pause that comes before any of the sound kept at the last one was written, how far
++  //! ahead of the picture that sound still is, ms: what the picture has left to m_resumePlaceMs
++  double StillAheadMs(double clockMs) const
++  {
++    return (m_resumePlaceMs - clockMs) / GetForwardClockSpeed();
++  }
+   //! Hades: how fast the clock is taken to run while the output of the stream plays: at its own
+   //! speed for a stream that is resampled to it. The rest play as they are, passthrough and PCM that
+   //! the player's clock follows, and are measured as they always were.
+@@ -441,6 +447,9 @@ protected:
+     AEAudioFormat format;
+   };
+   std::optional<RawHold> m_rawHold;
++  //! Hades: where the picture was to be, ms, when the first of the sound kept at the last pause
++  //! plays (it resumed): what a pause that comes before any of it was written goes by
++  double m_resumePlaceMs{0};
+   //! Hades: the pools of the copies that pauses kept, while any of them is in the engine or the
+   //! sink: a copy is a packet of the stream (a second pause keeps it again)
+   std::vector<std::unique_ptr<CActiveAEBufferPool>> m_rawCopyPools;
