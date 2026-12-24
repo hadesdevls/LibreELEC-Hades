@@ -72,6 +72,9 @@ for key in english:
     # and *.pc: the same on a computer, where it is said otherwise)
     check((key[:-3] if key.endswith('.pc') and key[:-3] in english else key) in named or key.startswith(('level.', 'f.')),
           'texts: nobody asks for %s' % key)
+# (on a computer t('x') gives x.pc: a text of its own with such a name would take the place of the other)
+for key in sorted(asked | named):
+    check(not key.endswith('.pc') or key not in english, 'texts: %s is the way to say %s on a computer, and it is asked for by name' % (key, key[:-3]))
 for level in ('guest', 'remote', 'picture', 'administer'):
     check('level.' + level in english, 'texts: the permission ' + level)
 
@@ -104,7 +107,7 @@ for name in files:
 
 # ---- a mode is written in the figures of the language: 60.000 Hz is sixty thousand in half of them (mode() of text.js)
 modes = [re.search(r"\b(?:written|nice)\((?:f\[')?$", code[:m.start()]) for m in re.finditer(r'\bout\.mode\b', code)]
-check(len(modes) > 1 and all(modes) and len(re.findall(r"mode as (?:written|nice)\} from '\./text\.js'", code)) == 2,
+check(len(modes) > 1 and all(modes) and len(re.findall(r"mode as (?:written|nice)\} from '\./text\.js'", code)) == 3,
       'figures: a mode as the player writes it')
 
 # ---- left and right belong to the start and the end of a line, but in what does not turn with it

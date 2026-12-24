@@ -61,7 +61,7 @@ def start():
     code = ('import os,sys; os.dup2(%d, 3); os.set_inheritable(3, True); os.environ["LISTEN_FDS"]="1"; '
             'os.execv(sys.argv[1], sys.argv[1:])' % listening.fileno())
     return subprocess.Popen(['unshare', '-u', 'sh', '-c', 'hostname %s; exec "$@"' % NAME, 'sh', sys.executable, '-c', code,
-                             os.path.join(folder, 'hades-web'), path, os.path.join(mine, 'page')],
+                             os.path.join(folder, 'hades-web'), path, os.path.join(mine, 'page'), path + '.no'],
                             pass_fds=[listening.fileno()], stderr=log)
 
 

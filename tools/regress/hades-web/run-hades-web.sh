@@ -25,6 +25,9 @@
 #             (tests/page/noble_check.py); what it says of the signal, word by word as the TV does, and what it may
 #             ask for, as Kodi has it (signal_words.py, page_check.py); and it leaves in $REGRESS_WORK/hades-web/far what
 #             tests/page/page_test.mjs needs to use the page in a browser, which the bench does not have (below)
+#   rescue    who answers the phones while Kodi does not (xbmc/network/hadesweb/rescue), with the phones that Kodi let
+#             in: that it does what is in its list and nothing else, and the script that does it to the system, with
+#             stand-ins of the programs of the system (tests/rescue_test.py)
 #   units     the units of systemd: systemd-analyze reads them without a word, and what they leave open
 # and each with the mutants of mutants.py, which must fail.
 # usage: run-hades-web.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh; REGRESS_LE_BUILD: OpenSSL)
@@ -51,7 +54,7 @@ prepare() {
   rg_fresh "$K" "$RG_W/ssl"
   # shellcheck disable=SC2046
   git -C "$REGRESS_KODI_GIT" archive "$REGRESS_KODI_REF" $H xbmc/guilib/WindowIDs.h system/settings/settings.xml \
-    xbmc/settings/Settings.h xbmc/windowing/gbm/WinSystemGbm.cpp \
+    xbmc/settings/{Settings,HadesSafeSignal}.h xbmc/settings/DisplaySettings.cpp xbmc/windowing/gbm/WinSystemGbm.cpp \
     xbmc/cores/AudioEngine/Utils/{AEPeqDesign,AEPeqText,AEChannelData}.h \
     system/hades/HadesIncludes.xml addons/skin.estuary/language addons/resource.language.en_gb system/language-overlay \
     xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Numbers}.h xbmc/utils/LimitedRange.h \
@@ -280,19 +283,84 @@ stage_units() {
   rg_fresh "$U"
   cp "$RG_W/porter-tree/$PORTER"/system.d/* "$U/"
   # (its program and user are of the image: something of this host in their place, to read the rest)
-  sed -i 's|^ExecStart=.*|ExecStart=/bin/true|; s|^User=.*|User=daemon|; s|^Group=.*|Group=daemon|' "$U/hades-web.service"
+  sed -i 's|^ExecStart=.*|ExecStart=/bin/true|; s|^User=.*|User=daemon|; s|^Group=.*|Group=daemon|; s|^Socket\(User\|Group\)=.*|Socket\1=daemon|' "$U"/hades-*
   printf '[Unit]\nDescription=stand-in\n[Service]\nExecStart=/bin/true\n' > "$U/kodi.service"
-  rg_log "$L" env SYSTEMD_UNIT_PATH="$U:" systemd-analyze verify --man=no "$U/hades-web.socket" "$U/hades-web.service"
-  if [ "$(rg_exit "$L")" = 0 ] && ! grep -a -E "hades-web" "$L" | grep -q -v '^== '; then
+  rg_log "$L" env SYSTEMD_UNIT_PATH="$U:" systemd-analyze verify --man=no "$U"/hades-web.{socket,service} "$U"/hades-rescue.{socket,service} \
+    "$U/hades-rescue-do.socket" "$U/hades-rescue-do@one.service"
+  if [ "$(rg_exit "$L")" = 0 ] && ! grep -a -E "hades-(web|rescue)" "$L" | grep -q -v '^== '; then
     rg_item units PASSED "systemd-analyze says nothing of them"
   else
-    rg_item units FAILED "$(grep -a -m1 hades-web "$L" | cut -c1-200)"
+    rg_item units FAILED "$(grep -a -v '^== ' "$L" | grep -a -m1 hades- | cut -c1-200)"
   fi
-  # nobody is let to start the port with the system
-  if grep -q -E '^\[Install\]' "$RG_W/porter-tree/$PORTER"/system.d/* || grep -q enable_service "$RG_W/porter-tree/$PORTER/package.mk"; then
-    rg_item units.off FAILED "the port could be on without the setting of the player"
+  # nothing starts with the system but the port, and it only where the player left written that it is on
+  if [ "$(grep -l -E '^\[Install\]' "$RG_W/porter-tree/$PORTER"/system.d/*)" = "$RG_W/porter-tree/$PORTER/system.d/hades-web.socket" ] &&
+    [ "$(grep -o 'enable_service .*' "$RG_W/porter-tree/$PORTER/package.mk")" = "enable_service hades-web.socket" ] &&
+    [ -z "$(grep -L -x 'ConditionPathExists=/storage/.cache/hades-web/on' "$RG_W/porter-tree/$PORTER"/system.d/*.socket)" ]; then
+    rg_item units.off PASSED "with the page off there is no port: only what the player wrote starts it"
   else
-    rg_item units.off PASSED "no unit is enabled: only the player starts the port"
+    rg_item units.off FAILED "the port could be on without the setting of the player"
+  fi
+}
+
+# rescue_build <tree of Kodi> <folder with the objects of the channel>: the program, as packages/mediacenter/kodi builds it
+rescue_build() {
+  g++ -std=c++20 -g -O1 -Wall -Wextra -Wshadow -I"$1/xbmc" -I"$RG_W/ssl" -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+    -DHADES_RESCUE_TEST "$1/$H/rescue/Rescue.cpp" "$2"/{Noise,Phones,Channel,Service}.o "$RG_W/ssl/libcrypto.a" -o "$2/hades-rescue"
+}
+# rescue_one <tree of Kodi> <rescue-do> <log>
+rescue_one() {
+  local O=$RG_W/rescue-run
+  rg_fresh "$O"
+  rg_log "$3" timeout 300 unshare -rn python3 -B "$HERE/tests/rescue_test.py" "$1/bin/phone_stand_in" "$1/bin/hades-rescue" "$2" "$BB" "$O"
+}
+stage_rescue() {
+  local L=$RG_W/logs/rescue.log m own T=$RG_W/rescue-tree D
+  prepare && rg_fresh "$RG_W/porter-tree" && rg_le_tree "$RG_W/porter-tree" $PORTER || { rg_item rescue FAILED "no $PORTER or $H"; return 1; }
+  D=$RG_W/porter-tree/$PORTER/scripts/rescue-do
+  BB=$(ls -d "$REGRESS_LE_BUILD"/install_pkg/busybox-*/usr/bin/busybox 2> /dev/null | head -n 1)
+  [ -x "$BB" ] || { rg_item rescue FAILED "no busybox in $REGRESS_LE_BUILD"; return 1; }
+  rg_fresh "$T"
+  cp -r "$K/." "$T/"
+  if ! rg_log "$L.build" build "$T" "$T/bin" phone_stand_in || ! rescue_build "$T" "$T/bin" >> "$L.build" 2>&1 || grep -a -q 'warning:' "$L.build"; then
+    rg_item rescue FAILED "it does not build without a warning: $(grep -a -m1 -E 'error|warning' "$L.build" | cut -c1-200)"
+    return 1
+  fi
+  rescue_one "$T" "$D" "$L"
+  # shellcheck disable=SC2046
+  rg_item rescue $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  L=$RG_W/logs/rescue-safe.log
+  rg_log "$L" $RG_PY "$HERE/tests/safe_signal_check.py" "$K"
+  # shellcheck disable=SC2046
+  rg_item rescue.safe $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  for m in $($RG_PY "$HERE/mutants.py" list rescue); do
+    rg_fresh "$RG_W/rescue-mutant"
+    cp -r "$K/." "$RG_W/rescue-mutant/"
+    cp "$D" "$RG_W/rescue-mutant/"
+    L=$RG_W/logs/$m.log
+    # (the objects that the edit does not change are those of before)
+    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/rescue-mutant" > "$L.build" 2>&1 || ! rg_log "$L.build" rescue_mutant; then
+      rg_item "rescue.$m" FAILED "the mutant cannot be made: $(tail -n 2 "$L.build" | head -n 1 | cut -c1-200)"
+      continue
+    fi
+    if cmp -s "$T/xbmc/settings/HadesSafeSignal.h" "$RG_W/rescue-mutant/xbmc/settings/HadesSafeSignal.h"; then
+      rescue_one "$RG_W/rescue-mutant" "$RG_W/rescue-mutant/rescue-do" "$L"
+    else
+      rg_log "$L" $RG_PY "$HERE/tests/safe_signal_check.py" "$RG_W/rescue-mutant"
+    fi
+    own=$($RG_PY "$HERE/mutants.py" own "$m")
+    # shellcheck disable=SC2046
+    rg_item "rescue.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+  done
+  rg_rm "$RG_W/rescue-mutant" "$RG_W/rescue-run" "$T"
+}
+rescue_mutant() {
+  local M=$RG_W/rescue-mutant T=$RG_W/rescue-tree
+  # (what is of its own alone needs no more than itself built again)
+  if [ -n "$(diff -rq -x rescue "$T/$H" "$M/$H")" ]; then
+    build "$M" "$M/bin" phone_stand_in && rescue_build "$M" "$M/bin"
+  else
+    cp -r "$T/bin" "$M/bin"
+    diff -rq "$T/$H/rescue" "$M/$H/rescue" > /dev/null || rescue_build "$M" "$M/bin"
   fi
 }
 
@@ -324,4 +392,4 @@ stage_trial() { check trial; }
 stage_numbers() { check numbers; }
 stage_fuzz() { check fuzz; }
 
-rg_main "core trial numbers channel fuzz porter confine page units" "$@"
+rg_main "core trial numbers channel fuzz porter confine rescue page units" "$@"

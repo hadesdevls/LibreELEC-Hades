@@ -64,7 +64,7 @@ class Porter:
                 'os.execv(sys.argv[1], sys.argv[1:])' % listening.fileno())
         self.log = open(os.path.join(work, 'porter.log'), 'ab')
         self.p = subprocess.Popen(['unshare', '-u', 'sh', '-c', 'hostname %s; exec "$@"' % NAME, 'sh', sys.executable, '-c', code,
-                                   porter, sock or os.path.join(work, 'kodi.sock'), page],
+                                   porter, sock or os.path.join(work, 'kodi.sock'), page, os.path.join(work, 'rescue.sock')],
                                   pass_fds=[listening.fileno()], stderr=self.log)
 
     def ended(self, seconds=5):
@@ -347,9 +347,69 @@ check(p.ended() == 0, 'end: when an address comes')
 p = Porter()
 time.sleep(0.3)
 check(status(to='192.168.78.1', source='192.168.78.1', host='192.168.78.1:8420') == 200, 'end: the next one knows it')
+with open(os.path.join(work, 'phones'), 'w') as f:
+    f.write(kodi.ask('phones', 'phones').split(' ', 1)[1].replace('|', '\n'))
 kodi.p.send_signal(signal.SIGKILL)
 check(p.ended() == 0, 'end: when the player goes away')
+
+# ------------------------------------------------------------------------------- who answers while the player does not
+def lets_in(sock, what):
+    """The porter with somebody at that socket and nobody else, and the phone that was in"""
+    global eva
+    other = Kodi(stand_in, os.path.join(work, sock), os.path.join(work, 'phones'))
+    p = Porter()
+    time.sleep(0.3)
+    eva.way = Way('192.168.77.13')
+    try:
+        eva.hello()
+        check(eva.order('up') == 'done' and other.expect('order 1 ') is not None, 'rescue: ' + what)
+    except (Refused, AssertionError, OSError) as e:
+        check(False, 'rescue: %s: %r' % (what, e))
+    return other, p
+
+
+p = Porter()  # (kodi.sock is still there, and nobody at it)
+check(p.ended() not in (None, 0), 'rescue: with nobody at any of the two doors it stays')
+rescue, p = lets_in('rescue.sock', 'where the player died, who answers in its place')
+rescue.quit()
+check(p.ended() == 0, 'end: when who answers in the place of the player goes away')
 os.unlink(os.path.join(work, 'kodi.sock'))
+rescue, p = lets_in('rescue.sock', 'where the player is not, who answers in its place')
+p.p.terminate()
+check(p.ended(2) == 0, 'end: at once, when the system says so: %s' % p.p.poll())
+kodi, p = lets_in('kodi.sock', 'with both there, the player')
+check(not [x for x in rescue.all[-3:] if x.startswith('order 2')], 'rescue: with both there, the other one')
+# (a player that stands still, all of it: it is there, and reads nothing)
+kodi.p.send_signal(signal.SIGSTOP)
+os.waitid(os.P_PID, kodi.p.pid, os.WSTOPPED)  # (one thread takes the signal: until it runs, the others answer)
+t0 = time.monotonic()
+try:
+    eva.order('up')
+    check(False, 'still: an answer of a player that does not move')
+except (Refused, OSError, http.client.HTTPException):
+    pass
+check(p.ended() == 0 and 2 < time.monotonic() - t0 < 6, 'still: a player that does not answer is waited for %.1f s' % (time.monotonic() - t0))
+p = Porter()
+time.sleep(5.5)
+eva.way = Way('192.168.77.13')
+try:
+    eva.hello()
+    check(eva.order('up') == 'done', 'still: who answers in its place')
+except (Refused, AssertionError, OSError, http.client.HTTPException) as e:
+    check(False, 'still: who answers in its place: %r' % (e,))
+kodi.p.send_signal(signal.SIGCONT)
+check(p.ended(8) == 0, 'still: the player is not asked again')
+p = Porter()
+time.sleep(0.3)
+eva.way = Way('192.168.77.13')
+try:
+    eva.hello()
+    check(eva.order('up') == 'done', 'still: the player, that moves again')
+except (Refused, AssertionError, OSError, http.client.HTTPException) as e:
+    check(False, 'still: the player, that moves again: %r' % (e,))
+kodi.quit()
+check(p.ended() == 0, 'end: when the player ends')
+rescue.quit()
 said = open(os.path.join(work, 'porter.log'), errors='replace').read()
 check('Sanitizer' not in said and 'runtime error' not in said, 'a sanitizer: ' + said[-600:])
 print(('PASSED' if not failed else 'FAILED') + ': %d failed of %d checks' % (failed, checks))

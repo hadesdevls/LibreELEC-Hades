@@ -19,6 +19,9 @@
 //   hold | free                    orders are kept, and then carried out
 //   phones                         what was saved last, and how many times
 //   off | on [<file of the phones>]    turned off, and on again
+//   later <ms> <file of the phones>    ... at its door after so long ("door": it is there now)
+//   come                           somebody at the TV wants a phone in: it is there at once
+//   freeze | thaw                  Kodi does not move, and then it does
 //   quit
 // An order: its number, its argument, its text in hex, the level of the phone and what came of it; and, of one that has
 // a name or takes a file, the name and the size of the file, which is left in <socket>.file.
@@ -52,6 +55,7 @@ public:
   CService* service{nullptr};
   std::vector<InFront> front{{WINDOW_HOME, Owner::KODI}};
   bool system{false}, keyboard{false}, hold{false};
+  std::atomic<bool> frozen{false}, looks{false};
   std::atomic<int64_t> time{0}, watching{0};
   std::string saved;
   int saves{0};
@@ -137,8 +141,12 @@ public:
   }
   int64_t Time() override { return time ? time.load() : ::time(nullptr); }
   int64_t Watching() override { return watching; }
+  void AtTheDoor() override { Print("door"); }
   void Look() override
   {
+    looks = true;
+    if (frozen)
+      return;
     service->Looked([](CChannel&, int64_t) {});
   }
   void Log(const std::string& line) override { Print("log " + line); }
@@ -152,7 +160,7 @@ int main(int argc, char** argv)
   CService service(app);
   app.service = &service;
   app.file = std::string(argv[1]) + ".file";
-  const auto start = [&](const std::string& name)
+  const auto start = [&](const std::string& name, int64_t after = 0)
   {
     std::string phones;
     if (!name.empty())
@@ -160,7 +168,7 @@ int main(int argc, char** argv)
       std::ifstream file(name);
       phones.assign(std::istreambuf_iterator<char>(file), {});
     }
-    return service.Start({argv[1], getuid(), getgid()}, phones);
+    return service.Start({argv[1], getuid(), getgid(), -1, after}, phones);
   };
   if (!start(argc > 2 ? argv[2] : ""))
     return 1;
@@ -327,6 +335,22 @@ int main(int argc, char** argv)
       in >> a;
       if (!start(a))
         return 1;
+    }
+    else if (what == "later")
+    {
+      int64_t after = 0;
+      in >> after >> a;
+      if (!start(a, after))
+        return 1;
+    }
+    else if (what == "come")
+      service.Come();
+    else if (what == "freeze")
+      app.frozen = true;
+    else if (what == "thaw")
+    {
+      app.frozen = false;
+      service.Looked([](CChannel&, int64_t) {});
     }
     else if (what == "phones")
     {

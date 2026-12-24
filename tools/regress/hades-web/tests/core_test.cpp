@@ -4,17 +4,20 @@
 // The rules of the page for a phone that need nothing else of Kodi (xbmc/network/hadesweb): the key agreement of RFC
 // 7748, the handshakes, the list of orders, which phone may give which one in which window, when what a phone is
 // allowed ends, the file of the phones, and the names that they give themselves; the keys for home automation; the hours
-// of the moments; what is undone; and which settings a phone may see and change, against those that Kodi has.
+// of the moments; what is undone; what is kept of the settings while the safe picture is on, and the names that screens
+// give themselves; and which settings a phone may see and change, against those that Kodi has.
 // Usage: core_test <WindowIDs.h> <table of settings_table.py>. Prints "FAIL: ..." for each check that fails, and "PASSED: 0 failed" at the end.
 #include "network/hadesweb/Actions.h"
 #include "network/hadesweb/CalibrationFiles.h"
 #include "network/hadesweb/Channel.h"
+#include "network/hadesweb/Displays.h"
 #include "network/hadesweb/History.h"
 #include "network/hadesweb/InputLevel.h"
 #include "network/hadesweb/Moments.h"
 #include "network/hadesweb/SettingsList.h"
 #include "network/hadesweb/SoundCurve.h"
 #include "network/hadesweb/Windows.h"
+#include "settings/HadesSafeSignal.h"
 
 #include <cstdio>
 #include <fstream>
@@ -660,6 +663,42 @@ static void Settings(const char* table)
   std::printf("%zu settings are offered, %zu of the %zu of Hades\n", offered.size(), hades - NOT_HERE.size(), hades);
 }
 
+static void Safe()
+{
+  using namespace KODI::SETTINGS::SAFE_SIGNAL;
+  KeptAll all;
+  for (const Value& one : VALUES)
+    all.push_back({std::string(one.id), all.size() % 3 ? std::optional<std::string>("a value: \"\\ \xC3\xB1") : std::nullopt});
+  all[1].value = "";
+  const std::string text = Text(all);
+  Check(Parse(text) == all, "safe: what the settings had, written and read");
+  Check(Parse(Text({})) == KeptAll{}, "safe: nothing to keep, written and read");
+  for (size_t i = 0; i < text.size(); ++i)
+    if (Parse(text.substr(0, i)))
+      Check(false, "safe: a file cut at " + std::to_string(i) + " is read");
+  const std::string head = std::string(FIRST_LINE) + "\n", end = std::string(LAST_LINE) + "\n";
+  for (const auto& [what, bad] : std::map<std::string, std::string>{{"more after the end", text + "x\n"},
+                                                                    {"another version", "hades-signal 2\n" + end},
+                                                                    {"a setting that is not of it", head + "services.webserver\ttrue\n" + end},
+                                                                    {"one twice", head + "videoscreen.hadesmaxbpc\t8\nvideoscreen.hadesmaxbpc\n" + end},
+                                                                    {"a value of two parts", head + "videoscreen.hadesmaxbpc\t8\t9\n" + end},
+                                                                    {"what is not text", head + "videoscreen.hadesmaxbpc\t8\r\n" + end}})
+    Check(!Parse(bad), "safe: " + what + " is read");
+  Check(Text({{"services.webserver", "true"}, {"videoscreen.hadesmaxbpc", "8\nx"}}) == head + end, "safe: what is written that would not be read");
+  // the name of a screen
+  std::string edid = std::string("\x00\xff\xff\xff\xff\xff\xff\x00", 8) + std::string(120, '\0');
+  const auto with = [&edid](const std::string& name)
+  {
+    std::string out = edid;
+    out.replace(108, 18, (std::string("\0\0\0\xfc\0", 5) + name + std::string(13, ' ')).substr(0, 18));
+    return NameOfEdid(out);
+  };
+  Check(with("LG TV SSCR2\n") == "LG TV SSCR2" && with("ABCDEFGHIJKLM") == "ABCDEFGHIJKLM", "edid: a name");
+  Check(with("a\x1b[1m<b>\xff\n") == "a 1m<b>", "edid: a name that is not letters: " + with("a\x1b[1m<b>\xff\n"));
+  Check(with("\n").empty() && NameOfEdid(edid).empty() && NameOfEdid(edid.substr(0, 127)).empty() && NameOfEdid(std::string(256, '\0')).empty(),
+        "edid: a name where there is none");
+}
+
 int main(int argc, char** argv)
 {
   if (argc != 3)
@@ -676,6 +715,7 @@ int main(int argc, char** argv)
   Hours();
   Undo();
   Curve();
+  Safe();
   Settings(argv[2]);
   std::printf(g_failed ? "FAILED: %d failed of %d checks\n" : "PASSED: %d failed of %d checks\n", g_failed, g_checks);
   return g_failed != 0;

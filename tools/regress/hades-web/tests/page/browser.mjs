@@ -147,7 +147,7 @@ export class Browser {
     const context = options.context || (await this.ask('Target.createBrowserContext')).browserContextId;
     const {targetId} = await this.ask('Target.createTarget', {url: 'about:blank', browserContextId: context});
     const {sessionId} = await this.ask('Target.attachToTarget', {targetId, flatten: true});
-    const page = new Page(this, sessionId, context, targetId);
+    const page = new Page(this, sessionId, context, targetId, !options.context);
     await page.begin(options);
     return page;
   }
@@ -166,8 +166,8 @@ export class Browser {
 }
 
 export class Page {
-  constructor(browser, session, context, target) {
-    Object.assign(this, {browser, session, context, target, errors: [], files: []});
+  constructor(browser, session, context, target, alone) {
+    Object.assign(this, {browser, session, context, target, alone, errors: [], files: []});
     browser.heard.push(said => {
       if (said.sessionId !== session)
         return;
@@ -279,7 +279,10 @@ export class Page {
       await this.size(width, height, this.fingers, scale);
     writeFileSync(file, Buffer.from(data, 'base64'));
   }
-  close() {
-    return this.browser.ask('Target.closeTarget', {targetId: this.target});
+  /** With its window, where it is the only one there: the browser would keep its connections a while */
+  async close() {
+    await this.browser.ask('Target.closeTarget', {targetId: this.target});
+    if (this.alone)
+      await this.browser.ask('Target.disposeBrowserContext', {browserContextId: this.context});
   }
 }

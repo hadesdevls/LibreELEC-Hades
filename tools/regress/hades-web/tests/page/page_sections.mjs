@@ -89,7 +89,157 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     ['pick', 'pc', 'settings', 'Dolby Vision', '[data-id="videoscreen.hadesdvbrighter"] .row'], ['find', 'now', '.sys, .rail .end'],
     ['about', 'now', '.sys:last-child, .rail .end:last-child']];
 
+  /** What is known of a TV that shows nothing, and what it is when the player does not answer */
+  const FACTS = {displays: [{out: 'DP-2', name: '', on: false, used: false, sleeps: false}, {out: 'HDMI-A-1', name: 'LG TV SSCR2', on: true, used: true, sleeps: false},
+    {out: 'HDMI-A-2', name: 'EPSON PJ', on: true, used: false, sleeps: false}], since: 180, refused: 170, sleeps: false, saver: false,
+    mode: '3840x2160 @ 119.880 Hz', signal: 'dv', depth: '8', other: true, seen: Math.floor(Date.now() / 1000) - 90000, plays: false};
+  const titled = (page, key) => page.until(`document.querySelector('main.unseen h1')?.textContent === ${JSON.stringify(T[key])}`);
+  const offers = page => page.run(`[...document.querySelectorAll('main.unseen button.row b')].filter(b => b.checkVisibility()).map(b => b.textContent)`);
+  /** Those and no others, in that order, once it knows what there is */
+  const offered = async (page, what, ...keys) => check(await page.until(`JSON.stringify([...document.querySelectorAll('main.unseen button.row b')]
+    .filter(b => b.checkVisibility()).map(b => b.textContent)) === ${JSON.stringify(JSON.stringify(those(...keys)))}`), `${what}: ${await offers(page)}`);
+  const those = (...keys) => keys.map(k => T[`unseen.${k}`] ?? T[k]);
+
   const SCENARIOS = {
+    /** A TV that shows nothing: with the player there, by permission, and with who answers in its place */
+    async unseen(far, browser) {
+      const page = await enters(far, await browser.page(), 4);
+      film(far);
+      await house(far, browser);
+      gives(far, '187', FACTS);
+      far.tell('screen', 2, {refused: true});
+      await section(page, 'now');
+      check(await reads(page, '.odd', T['unseen.odd']), 'unseen: Now says that a signal could not be set');
+      await press(page, 'unseen');
+      check(await titled(page, 'unseen') && await reads(page, '.group', 'LG TV SSCR2, on HDMI 1') && await reads(page, '.group', 'EPSON PJ, on HDMI 2') &&
+        await reads(page, '.group', '3840 × 2160, 119.88 Hz, Dolby Vision, 8 bits') && await reads(page, '.group', '3 minutes ago'), 'unseen: what the PC knows');
+      check(await reads(page, '.cap', T['unseen.sure']), 'unseen: what it does not know');
+      await offered(page, 'unseen: what can be done, the softest first', 'last', 'safe', 'link', 'other', 'kodi', 'restart', 'clean', 'report.make', 'log');
+      for (const [key, op] of [['last', ['screenlast']], ['link', ['screenlink']], ['safe', ['safe', 1]]]) {
+        await does(far, `unseen: ${key}`, [op], () => press(page, `unseen.${key}`));
+        check(await reads(page, '.ask b', T['unseen.ask']), `unseen: whether it is seen after ${key}`);
+        await does(far, 'unseen: not yet', [['screenseen', 0]], () => press(page, 'unseen.ask.no'));
+        check(await says(page, 'unseen.next') && !await page.run(`!!document.querySelector('.ask')`), 'unseen: and then the next one');
+      }
+      await does(far, 'unseen: the other screen, that the TV asks about', [['screenother']], () => press(page, 'unseen.other'));
+      check(!await page.run(`!!document.querySelector('.ask')`), 'unseen: one question at a time');
+      far.kodi('comes 190 nothing');
+      await far.sure();
+      await press(page, 'unseen.other');
+      check(await says(page, 'unseen.not'), 'unseen: what could not be done');
+      await does(far, 'unseen: the safe picture again', [['safe', 1]], () => press(page, 'unseen.safe'));
+      far.tell('screen', 2, {safe: true});
+      await does(far, 'unseen: it is seen', [['screenseen', 1]], () => press(page, 'unseen.ask.yes'));
+      check(await reads(page, '.ask b', T['unseen.safe.is']) && !(await offers(page)).includes(T['unseen.safe']), 'unseen: with the safe picture on, what to do with it');
+      await does(far, 'unseen: back to mine', [['safe', 0]], () => press(page, 'unseen.safe.back'));
+      far.kodi('tell set 3 {"n":4,"trial":{"id":"safe","n":"","until":@IN14000}}');
+      check(await reads(page, '.trial', T['trial.mine']) && await page.until(`!document.querySelector('.ask')`), 'unseen: mine is tried, and that is the only question');
+      await page.shot(join(pictures, '390-unseen-mine-en_gb.png'));
+      far.tell('set', 3, {n: 4});
+      check(await page.until(`!document.querySelector('.trial')`), 'unseen: and it goes');
+      far.kodi('tell set 3 {"n":5,"trial":{"id":"","n":"","until":@IN14000}}');
+      check(await reads(page, '.trial', T['trial.many']), 'unseen: several settings are tried');
+      far.tell('set', 3, {n: 5});
+      check(await page.until(`!document.querySelector('.trial')`) && await reads(page, '.ask b', T['unseen.safe.is']), 'unseen: nobody said that it is seen');
+      await does(far, 'unseen: keep this one', [['safe', 2]], () => press(page, 'unseen.safe.stays'));
+      far.tell('screen', 2, {});
+      for (const [key, op] of [['kodi', ['restartkodi']], ['restart', ['restart', 1]], ['clean', ['startclean', 1]]]) {
+        await does(far, `unseen: ${key}, asked first`, [], () => press(page, `unseen.${key}`));
+        await does(far, `unseen: ${key}`, [op], () => press(page, 'power.restart'));
+      }
+      far.tell('screen', 2, {clean: true});
+      await does(far, 'unseen: first whether it is seen, now that it is back', [['screenseen', 1]], () => press(page, 'unseen.ask.yes'));
+      await does(far, 'unseen: out of a clean start', [['startclean', 0]], () => press(page, 'unseen.clean.back'));
+      check(!(await offers(page)).includes(T['unseen.clean']), 'unseen: a clean start inside another');
+      far.tell('screen', 2, {});
+
+      // the player does not answer
+      gives(far, '187', {displays: FACTS.displays.slice(0, 2)});
+      await section(page, 'library');
+      const alone = `!document.querySelector('.tabs, [data-tab], .mini:not([hidden])')`;
+      far.tell('rescue', 1, {state: 'starting'});
+      check(await titled(page, 'unseen.starting') && await page.run(alone), 'rescue: it only starts');
+      await offered(page, 'rescue: and nothing is offered while it does', 'report.make', 'log');
+      far.tell('rescue', 1, null);
+      check(await page.until(`document.querySelector('main.library')`), 'rescue: and then the page is where it was');
+      far.tell('rescue', 1, {state: 'failing', n: 4});
+      check(await titled(page, 'unseen.failing') && await reads(page, '.lead', text('unseen.failing.why', {n: 4})) && await page.run(alone), 'rescue: a player that closes');
+      await offered(page, 'rescue: what can be done', 'safe', 'kodi', 'restart', 'clean', 'report.make', 'log');
+      await does(far, 'rescue: the player again, at once', [['restartkodi']], () => press(page, 'unseen.kodi'));
+      check(!await page.run(`!!document.querySelector('.ask')`), 'rescue: whether it is seen, before there is a picture');
+      await does(far, 'rescue: the safe picture', [['safe', 1]], () => press(page, 'unseen.safe'));
+      far.tell('rescue', 1, {state: 'starting', safe: true});
+      check(await reads(page, '.lead', T['unseen.safe.waits']), 'rescue: that it starts with the safe picture');
+      await does(far, 'rescue: the report', [['report']], async () => {
+        await press(page, 'report.make');
+        await press(page, '.sheet .btn.on');
+      });
+      await page.key('Escape');
+      far.tell('screen', 2, {safe: true});
+      far.tell('rescue', 1, null);
+      check(await titled(page, 'unseen') && await reads(page, '.ask b', T['unseen.ask']), 'rescue: the player is back, and it asks whether it is seen');
+      check(await page.run(`!!document.querySelector('[data-tab=now]')`), 'rescue: with the rest of the page');
+
+      // who may do less
+      const pages = [page];
+      for (const [level, can, told] of [[3, ['last', 'safe', 'link', 'other'], 'unseen.more'], [2, ['link'], 'unseen.more']]) {
+        gives(far, '187', FACTS);
+        far.tell('screen', 2, {});
+        const less = await enters(far, await browser.page(), level);
+        await section(less, 'now');
+        await press(less, 'unseen');
+        check(await titled(less, 'unseen') && await reads(less, '.cap', T[told]), `unseen: with level ${level}: that there is more`);
+        await offered(less, `unseen: with level ${level}`, ...can);
+        far.tell('rescue', 1, {state: 'silent'});
+        check(await titled(less, 'unseen.silent'), `rescue: with level ${level}: what happens`);
+        await offered(less, `rescue: with level ${level}`, ...level === 3 ? ['safe', 'kodi'] : ['kodi']);
+        far.tell('rescue', 1, null);
+        // (all of them come from one address, that has so many connections and no more)
+        await less.close();
+        pages.push(less);
+      }
+      const guest = await enters(far, await browser.page(), 1);
+      check(!await guest.run(`document.body.textContent.includes(${JSON.stringify(T.unseen)})`), 'unseen: a guest has nothing of it');
+      far.tell('rescue', 1, {state: 'stopped'});
+      check(await titled(guest, 'unseen.stopped') && await reads(guest, '.cap', T['unseen.guest']) && (await offers(guest)).length === 0, 'rescue: a guest is told what happens');
+      far.tell('rescue', 1, null);
+      return [...pages, guest];
+    },
+    /** The same, to look at it: on a phone and on a computer, in the two languages, and with the layout looked at */
+    async unseentour(far, browser) {
+      const pages = [];
+      for (const [l, code] of [[0, 'en_gb'], [1, 'es_es'], [0, 'es_ar'], [0, 'es_mx']]) {
+        const page = await enters(far, await browser.page(), 4, 'Start');
+        film(far, l);
+        await house(far, browser, l);
+        await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
+        for (const [width, height, touch] of [[390, 844, true], [1440, 900, false]]) {
+          await page.size(width, height, touch, touch ? 2 : 1);
+          for (const [name, facts, screen, rescue] of [['odd', FACTS, {refused: true}, null], ['safe', {...FACTS, refused: undefined, signal: 'sdr', mode: '1920x1080 @ 60.000 Hz'}, {safe: true}, null],
+            ['clean', FACTS, {clean: true}, null], ['failing', {displays: FACTS.displays}, {}, {state: 'failing', n: 4}], ['none', {displays: [FACTS.displays[0]]}, {}, {state: 'silent'}],
+            ['starting', {displays: FACTS.displays}, {}, {state: 'starting', safe: true}]]) {
+            gives(far, '187', facts);
+            far.tell('screen', 2, screen);
+            far.tell('rescue', 1, rescue);
+            await far.sure();
+            await page.run(`localStorage.setItem('hades-web-section', 'unseen')`);
+            await page.go('about:blank');
+            await page.go(URL_);
+            const title = rescue ? {failing: 'unseen.failing', silent: 'unseen.silent', starting: 'unseen.starting'}[rescue.state] : 'unseen';
+            check(await page.until(`document.querySelector('main.unseen h1')?.textContent === ${
+              JSON.stringify(JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8'))[title])}`), `${width} ${code}: ${name}`);
+            await sleep(1300);
+            const bad = await page.run(LAYOUT);
+            check(!bad.length, `${width} ${code}: ${name}: ${bad.slice(0, 3)}`);
+            if (code.startsWith('e') && l === (code === 'es_es') * 1 && ['en_gb', 'es_es'].includes(code))
+              await page.shot(join(pictures, `${width}-unseen-${name}-${code}.png`), {whole: true});
+          }
+          far.tell('rescue', 1, null);
+        }
+        pages.push(page);
+      }
+      return pages;
+    },
     /** What opens over the sections, the same way */
     async panels(far, browser) {
       const pages = [];
@@ -500,10 +650,9 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         await press(page, 'phone.out.yes');
       });
       await page.key('Escape');
-      await does(far, 'pc: a picture that every screen shows', [['safe']], async () => {
-        await press(page, 'safe');
-        await press(page, 'safe.yes');
-      });
+      await press(page, 'unseen');
+      check(await page.until(`document.querySelector('main.unseen h1')?.textContent === '${T.unseen}'`), 'pc: a TV that shows nothing');
+      await section(page, 'pc');
       await does(far, 'pc: Windows, only this once', [['restart', 2]], async () => {
         await press(page, 'power.all');
         await press(page, 'power.windows');
@@ -950,6 +1099,12 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       /the original while it is held/],
     'curve-kept-each': ['sound', 'sound.js', `setTimeout(keep, done ? 0 : 500)`, `keep()`, /a band under a finger/],
     'curve-unasked': ['sound', 'sound.js', `    paint();\n    draw();`, `    paint();`, /a band under a finger/],
+    'tabs-in-rescue': ['unseen', 'page.js', `state.rescue ? SECTIONS.filter(s => s.id === 'unseen')\n  : SECTIONS`, `SECTIONS`, /rescue: (it only starts|a player that closes)/],
+    'not-taken-there': ['unseen', 'page.js', `worse ||= state.rescue.state !== 'starting' || !!state.rescue.safe;`, `worse = false;`, /rescue: the player is back/],
+    'clean-at-once': ['unseen', 'unseen.js', `() => sure(t('unseen.clean'), t('unseen.clean.what'),\n        t('power.restart'), () => does('startclean', 1, {again: true}))`,
+      `() => does('startclean', 1, {again: true})`, /unseen: clean, asked first/],
+    'report-for-all': ['unseen', 'unseen.js', `hide(last, level() < 4);`, `hide(last, false);`, /unseen: with level [23]/],
+    'never-asks': ['unseen', 'unseen.js', `asks = seen;`, `asks = false;`, /whether it is seen after/],
     'phone-out-at-once': ['pc', 'pc.js', `run: () => sure(t('phone.out'), t('phone.out.why', {name: one.name}), t('phone.out.yes'),`,
       `run: () => ((a, b, c, f) => f())(0, 0, 0,`, /there is a button: phone\.out\.yes/],
     'any-house': ['pc', 'homes.js', `return near ?`, `return host ?`, /(evil\.example\.org|8\.8\.8\.8) is not one of the house/],

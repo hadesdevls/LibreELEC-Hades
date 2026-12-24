@@ -25,7 +25,7 @@ kodi = Kodi(stand_in, os.path.join(work, 'kodi.sock'))
 for probe in ['none'] + probes:
     code = ('import os,sys; os.dup2(%d, 3); os.set_inheritable(3, True); os.environ["LISTEN_FDS"]="1"; '
             'os.execv(sys.argv[1], sys.argv[1:])' % listening.fileno())
-    p = subprocess.Popen([sys.executable, '-c', code, program, kodi.path, page], pass_fds=[listening.fileno()], stderr=subprocess.PIPE,
+    p = subprocess.Popen([sys.executable, '-c', code, program, kodi.path, page, kodi.path + '.no'], pass_fds=[listening.fileno()], stderr=subprocess.PIPE,
                          env=dict(os.environ, PROBE=probe), text=True, start_new_session=True)
     try:
         said = p.communicate(timeout=1 if probe == 'none' else 5)[1]
