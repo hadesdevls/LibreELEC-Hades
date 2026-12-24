@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Malard <malard@gmail.com>
+Date: Fri, 27 Nov 2026 14:19:09 +0000
+Subject: [PATCH] [video] Apply a chosen remote fanart to the fanart it was
+ listed from
+
+The choice of remote fanart lists the fanart without the embedded one,
+but its index was applied to the whole list. With the embedded fanart
+first, as choosing it leaves it, picking a remote fanart chose the
+embedded one again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 306a1e2a09c07db0dfa978c3d6d3ee6acc1102a8)
+
+Hades: the same change; only how the database is opened differs in this
+tree.
+---
+ xbmc/video/VideoItemArtworkHandler.cpp | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/video/VideoItemArtworkHandler.cpp b/xbmc/video/VideoItemArtworkHandler.cpp
+index cad88fb74923c371e71c2aad819ddf56e6790c94..a3767cf744f148f8f221e1ba25d1422d8b336800 100644
+--- a/xbmc/video/VideoItemArtworkHandler.cpp
++++ b/xbmc/video/VideoItemArtworkHandler.cpp
+@@ -35,6 +35,8 @@
+ #include "video/VideoThumbLoader.h"
+ #include "video/tags/VideoTagExtractionHelper.h"
+ 
++#include <optional>
++
+ using namespace XFILE;
+ 
+ namespace KODI::VIDEO
+@@ -609,6 +611,21 @@ std::string CVideoItemArtworkFanartHandler::UpdateRemoteArt(const std::vector<st
+ {
+   CVideoInfoTag* videoTag = m_item->GetVideoInfoTag();
+ 
++  // index counts the remote fanart GetRemoteArt() offered, which leaves out embedded fanart
++  std::optional<unsigned int> chosen;
++  for (unsigned int i = 0, remote = 0; i < videoTag->m_fanart.GetNumFanarts(); ++i)
++  {
++    if (URIUtils::IsProtocol(videoTag->m_fanart.GetPreviewURL(i), "image"))
++      continue;
++    if (static_cast<int>(remote++) == index)
++    {
++      chosen = i;
++      break;
++    }
++  }
++  if (!chosen)
++    return videoTag->m_fanart.GetImageURL();
++
+   CVideoDatabase videodb;
+   if (!videodb.Open())
+   {
+@@ -616,7 +633,7 @@ std::string CVideoItemArtworkFanartHandler::UpdateRemoteArt(const std::vector<st
+   }
+   else
+   {
+-    videoTag->m_fanart.SetPrimaryFanart(index);
++    videoTag->m_fanart.SetPrimaryFanart(*chosen);
+     videodb.UpdateFanart(*m_item, m_item->GetVideoContentType());
+   }
+   return videoTag->m_fanart.GetImageURL();
