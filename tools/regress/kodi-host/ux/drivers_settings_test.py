@@ -64,7 +64,10 @@ for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
     check(all(entries[n][0][1] and entries[n][0][1] != entries[n][0][0] for n in IDS), f'{lang}: every one translated')
     check(all(re.findall(r'%[sd]', entries[n][0][1]) == re.findall(r'%[sd]', entries[n][0][0]) for n in IDS),
           f'{lang}: the same placeholders as the English')
-    check(all(w in entries[30202][0][1] for w in ('modprobe.blacklist=', ' e,', 'F10', 'Tab', ' Run,', 'linux',
+    # the entry by the name that the boot menu shows it with in that language (34781)
+    entry = '\\"%s\\"' % entries.get(34781, [('', '')])[0][1]
+    check(len(entry) > 4, f'{lang}: the boot menu has a name for the entry that starts LibreELEC Hades')
+    check(all(w in entries[30202][0][1] for w in ('modprobe.blacklist=', ' e,', 'F10', 'Tab', entry, 'linux',
                                                   '/storage/.config/modprobe.d/hades-drivers-off.conf')),
           f'{lang}: the help names the boot parameter, the keys of both boot menus, the entry and the file')
 help_en = english.get(30202, '')
