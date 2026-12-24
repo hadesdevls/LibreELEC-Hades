@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:29:50 +0000
+Subject: [PATCH] [Hades][DVBridge] Keep measured scenes to the source display
+
+HDR10 and HDR10+ sent as Dolby Vision carry a level 1 that Hades makes,
+measured from the pixels or read from the HDR10+ statistics. Its maximum
+can go past the mastering display: at the edge of a saturated light the
+shared chroma of 4:2:0 puts more into a component than the master had. In
+standard output the maximum sent has been kept to the source display
+since a television failed on one above it. In Low-Latency, where Hades
+maps the picture, the curve made room for that light, and the whole
+picture came out darker.
+
+Keep the scene to the source display in that mapping too, up to twice its
+peak. A maximum further up says that the content is brighter than its
+static metadata, and its lights are kept as before.
+
+Measured on 72 pictures of an open film mastered at 1000 cd/m2, mapped to
+1000 cd/m2: 5.1 Delta E ITP from the master before, 3.8 now, the same as
+with the studio's own metadata; none came out further.
+---
+ tools/dvbridge/dvbridge_core.h     |  1 +
+ tools/dvbridge/dvbridge_metadata.h |  6 +++---
+ tools/dvbridge/dvbridge_placebo.c  | 20 +++++++++++++++++++-
+ tools/dvbridge/dvbridge_placebo.h  | 13 +++++++++++++
+ tools/dvbridge/dvbridge_render.c   | 11 +++++++++--
+ 5 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 95283f16af4eeef49d6ecab8217a7fb4b27a09f8..8338a93e1d9f04c31c01f245fb1f425e9b45fedb 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -375,6 +375,7 @@ struct dvbridge_level1 {
+     unsigned l1[3];      /* the level 1 block: min, max, avg (codes of 4095) */
+     int offset[3];       /* the level 3 block: the min, max and avg offsets in its codes, less 2048 */
+     float min, max, avg; /* PQ in [0, 1]: level 1 + level 3 where applied, else level 1 */
++    bool bounded;        /* Hades: max and avg are kept to the source display (dvbridge_level1_bound()) */
+     /* Hades: the clip trim of level 8 in the mapping to a display (dvbridge_level1_clip(), dvbridge_trims.h):
+      * clip_code, the codes of the one or two blocks taken (0 where none); clip_weight, the share of each that the
+      * display's target takes; clip, what they add to max (PQ), never past 1. 0 where none: the mapping reads max as
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index 6f91000b9e8bfac26aab208ce37b9e5146f0628d..0923c51568f00cdf4f51c687be945442993c3861 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -160,9 +160,9 @@ struct dvbridge_dv {
+      * output. Their maximum is sent at most at the source display's, and not below 2081 (the lowest maximum of a level
+      * 1 block that dovi_tool makes, ExtMetadataBlockLevel1::clamp_values_int()), with the average below it as
+      * dovi_tool has it (at most the maximum - 1). An RPU of the video goes as it is, as a licensed player sends it.
+-     * The display maps only what it is sent: with Low-Latency, where Hades maps the picture, the level 1 block of the
+-     * metadata keeps the brightest of the scene (the payload is not sent). Set for each frame from its context
+-     * (dvbridge_set_own_metadata()). */
++     * The display maps only what it is sent: with Low-Latency, where Hades maps the picture, the payload is not sent,
++     * and the mapping keeps the scene to the source display by a rule of its own (dvbridge_level1_bound()). Set for
++     * each frame from its context (dvbridge_set_own_metadata()). */
+     bool own_metadata;
+     /* Hades: the v4.0 part of the metadata is left out for the rest of the stream, as for a display
+      * of display management 2 or 3: a frame of it had a block of that part that cannot be carried
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 6efc65ec2a082886f2d7118848436ef5ab3a86b9..87fe680d08b70e05dfb7e0905383be3053d04b7e 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -587,6 +587,24 @@ bool dvbridge_map_color(struct dvbridge_color *out, const void *metadata,
+     return true;
+ }
+ 
++bool dvbridge_level1_bound(const void *metadata, size_t bytes, struct dvbridge_level1 *level1)
++{
++    if (!level1 || !metadata || (uintptr_t)metadata % _Alignof(AVDOVIMetadata) ||
++        !dvbridge_dv_readable(metadata, bytes))
++        return false;
++    /* (not below 2081, the lowest maximum that such a block is made with) */
++    const unsigned source = av_dovi_get_color(metadata)->source_max_pq;
++    const unsigned top = source < 2081 ? 2081 : source;
++    if (top > 4095 || !(level1->max > top / 4095.0f) ||
++        dvbridge_dv_pq_nits(level1->max) > 2.0 * dvbridge_dv_pq_nits(top / 4095.0))
++        return false;
++    level1->max = top / 4095.0f;
++    if (level1->avg > (top - 1) / 4095.0f)
++        level1->avg = (top - 1) / 4095.0f;
++    level1->bounded = true;
++    return true;
++}
++
+ bool dvbridge_level1_effective(const void *metadata, size_t bytes, struct dvbridge_level1 *out)
+ {
+     if (!out || !metadata || (uintptr_t)metadata % _Alignof(AVDOVIMetadata) ||
+@@ -1089,7 +1107,7 @@ void dvbridge_display_mapping(const struct dvbridge_hdr10_mapping *m, const int
+      * the level 3 offsets of the streams at hand (the averages under the floors of content mapping v2.9,
+      * and black shots) BT.2390, spline and SDR give the same bytes; an offset that a colourist sets
+      * moves the mapping as it moves level 1. */
+-    if (level1 && level1->applied) {
++    if (level1 && (level1->applied || level1->bounded)) {
+         source->hdr.max_pq_y = level1->max;
+         source->hdr.avg_pq_y = level1->avg;
+     }
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index adba8a39157d9b849550cb4a39d68f9e1ca3fa30..d4fad489c9642f0260e0ce7128f265fa5932b810 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -463,6 +463,19 @@ const char *dvbridge_map_color_refused(const void *metadata, size_t bytes);
+  * (pl_map_avdovi_metadata(): code / 4095.0f). false where the metadata do not read or have no level 1. */
+ #define DVBRIDGE_LEVEL1_EFFECTIVE 1
+ bool dvbridge_level1_effective(const void *metadata, size_t bytes, struct dvbridge_level1 *out);
++/* Hades: the scene of metadata that Hades made itself (dvbridge_set_own_metadata()) kept to the source display, for
++ * the mapping of its picture (Low-Latency): level1 is what dvbridge_level1_effective() read of them. Measured from the
++ * pixels, or taken from HDR10+, its maximum goes past the mastering display where the picture never did: the chroma of
++ * 4:2:0 is shared by four pixels, and at the edge of a saturated light it puts more into a component than the master
++ * had (up to 83 codes of 4095 on eight pictures at 3840x2160 of an open test film mastered at 1000 cd/m2, and up to
++ * 229 on smaller ones). The curve then made room for that light and darkened all of the picture: mapped to 1000
++ * cd/m2, that film came out 5.1 Delta E ITP from its master on average, and with the maximum kept to the mastering
++ * display 3.8, as with the studio's own metadata; to 600 cd/m2 it came from 4.0 to 2.4 from the picture that those
++ * give. A maximum over twice the mastering display's peak is left as it is: there the content is brighter than its
++ * static metadata say, and its lights are kept. The metadata sent in standard output have a bound of their own
++ * (dvbridge_dv::own_metadata). false: nothing to keep, and level1 is as it was. */
++#define DVBRIDGE_LEVEL1_BOUND 1
++bool dvbridge_level1_bound(const void *metadata, size_t bytes, struct dvbridge_level1 *level1);
+ /* Hades: the trim pass of the metadata of a picture for a display whose peak is `peak` cd/m2
+  * (dvbridge_trims.h says which block and why). false: the metadata do not read. true: out->found
+  * says
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index d58a453922830a705532ee21259a45814780be96..e01bc0e0ef06a00a0f44079488c5dc4cc53a811e 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -209,6 +209,8 @@ struct dvbridge_renderer {
+      * the display's peak (dvbridge_render_set_cm40()), the serializer's, kept here for the reuse key */
+     int brighter, brighter_start, brighter_held;
+     unsigned display_peak;
++    /* Hades: the metadata are Hades' own (dvbridge_render_set_own_metadata()), for the mapping (level1_noted()) */
++    bool own_metadata;
+     struct dvbridge_context *context;
+     struct dvbridge_candidate *pending;
+     /* Hades: why the metadata of the last render could not be mapped or sent (dvbridge_render_refused()) */
+@@ -3036,7 +3038,8 @@ static const int *gamut_table_size(struct dvbridge_renderer *r)
+  * and the offsets noted for the log, once each in a stream: of the first picture whose offsets are
+  * added, and of the first whose offsets 6.1.9 refuses. NULL where the metadata have no level 1.
+  * Hades: ... with the clip trim of level 8 that the mapping takes (dvbridge_level1_clip()), noted for the first
+- * picture that has one. */
++ * picture that has one.
++ * Hades: metadata that Hades made: the scene kept to the source display (dvbridge_level1_bound()). */
+ static const struct dvbridge_level1 *level1_noted(struct dvbridge_renderer *r,
+                                                   const struct dvbridge_hdr10_mapping *m, const void *metadata,
+                                                   size_t bytes, struct dvbridge_level1 *level1)
+@@ -3047,6 +3050,8 @@ static const struct dvbridge_level1 *level1_noted(struct dvbridge_renderer *r,
+         r->notes.level3 = *level1;
+     else if (level1->level3 && !level1->applied && note(r, NOTE_LEVEL3_REFUSED))
+         r->notes.level3_not_used = *level1;
++    if (r->own_metadata)
++        dvbridge_level1_bound(metadata, bytes, level1);
+     dvbridge_level1_clip(metadata, bytes, m, level1);
+     if (level1->clip != 0.0f && note(r, NOTE_CLIP)) {
+         r->notes.clip = *level1;
+@@ -5137,8 +5142,10 @@ void dvbridge_render_send_trims(struct dvbridge_renderer *r, bool send)
+ 
+ void dvbridge_render_set_own_metadata(struct dvbridge_renderer *r, bool own)
+ {
+-    if (r)
++    if (r) {
++        r->own_metadata = own;
+         dvbridge_set_own_metadata(r->context, own);
++    }
+ }
+ 
+ void dvbridge_render_set_black_step(struct dvbridge_renderer *r, int step)
