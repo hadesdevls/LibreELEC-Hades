@@ -90,6 +90,66 @@ static void RoundTrips(const std::string& old, const std::string& now)
   Need(rmdir(dir.c_str()) == 0, "the folder is empty");
 }
 
+static void CheckReasons(const P::Facts& facts, const std::vector<P::Profile>& profiles)
+{
+  using P::Format;
+  const auto word = [](uint32_t, const std::string& fallback) { return fallback; };
+  const auto why = [&](const P::Decision& d) { return P::ProfileReason(d, word); };
+  auto list = profiles;
+  const auto choose = [&](int forced = -1)
+  { return P::Decide(facts, list, true, Valid, Current, forced); };
+  const auto selected = choose();
+  Need(why(selected) == "1/2 · Automatic · DV · 1920×1080i · 59.94 fps · Mastering peak: ≤1000 cd/m² · Display",
+       "only the criteria of the first matching rule, without the profile or display name");
+  Need(why(choose(1)) == "2/2 · Manual", "a manual selection does not claim a rule matched");
+  Need(why(choose(P::NO_PROFILE)) == "Manual · None", "distinguish the explicit opt-out");
+  Need(why(P::Decide(facts, list, false, Valid, Current)).empty() &&
+           why(P::Decide(facts, {}, true, Valid, Current)).empty(),
+       "no explanation while disabled or before any rules exist");
+  auto unknown = facts;
+  unknown.kind = P::Kind::SDR;
+  Need(why(P::Decide(unknown, list, true, Valid, Current)) == "Automatic · None",
+       "distinguish an automatic miss");
+  list[0].format = Format::DV5;
+  Need(why(choose()) == "2/2 · Automatic · DV", "do not include failed or unspecified conditions");
+  list[0].format = Format::DV7;
+  list[0].video = {0, 1080, 0, P::Scan::UNSPECIFIED};
+  list[0].peak = {false, 500, 1000};
+  list[0].display = {};
+  list[0].sets[0].value = *Current(SETTING);
+  Need(why(choose()) == "1/2 · Automatic · DV P7 · *×1080 · Mastering peak: >500, ≤1000 cd/m²",
+       "a match still has a reason when no setting changes");
+  list[0].video = {1920, 0, 0, P::Scan::UNSPECIFIED};
+  list[0].peak = {false, 999, 0};
+  const auto limited = choose();
+  Need(why(limited) == "1/2 · Automatic · DV P7 · 1920×* · Mastering peak: >999 cd/m²",
+       "width alone and no upper bound");
+  const auto translated = [](uint32_t id, const std::string& fallback) -> std::string
+  {
+    if (id == 52116)
+      return "Auto";
+    if (id == 52579)
+      return "{0} peak";
+    return fallback;
+  };
+  Need(P::ProfileReason(limited, translated) == "1/2 · Auto · DV P7 · 1920×* · >999 cd/m² peak",
+       "localization can place the range before the label");
+  auto d = selected;
+  d.matched = {0, 0, 23976, P::Scan::PROGRESSIVE};
+  d.peak = {};
+  d.display = false;
+  const std::pair<Format, const char*> formats[]{
+      {Format::ANY_HDR, "HDR"}, {Format::DV, "DV"}, {Format::DV5, "DV P5"},
+      {Format::DV7, "DV P7"}, {Format::DV8, "DV P8"}, {Format::HDR10, "HDR10"},
+      {Format::HDR10PLUS, "HDR10+"}, {Format::HLG, "HLG"}};
+  for (const auto& [format, tag] : formats)
+  {
+    d.format = format;
+    Need(why(d) == std::string("1/2 · Automatic · ") + tag + " · p · 23.976 fps",
+         std::string("format and rate for ") + tag);
+  }
+}
+
 int main()
 {
   const std::string old = "v1;Room,dv,*,*,videoscreen.hadesdvcm40=2";
@@ -156,6 +216,7 @@ int main()
     f.peak = 1000;
     f.display = {false, 0x1E6D, 0x0102, "TV"};
     f.video = picture;
+    CheckReasons(f, list);
     const auto pick = [&](const P::Facts& facts, int forced = -1)
     { return P::Decide(facts, list, true, Valid, Current, forced); };
     const auto chosen = pick(f);

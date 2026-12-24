@@ -1597,7 +1597,7 @@ pass_re() {
     gainmapheif_src) echo '^GAINMAPHEIF-SRC PASSED$' ;;
     deeprgb) echo '^DEEPRGB-TEST PASSED$' ;;
     deeprgb_gl) echo '^0 failed$' ;;
-    profilevideo) echo '^ALL PASSED: 88 of 88$' ;;
+    profilevideo) echo '^ALL PASSED: 105 of 105$' ;;
     profileundo) echo '^ALL PASSED: 22 of 22$' ;;
     profiles) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     profiles_src) echo '^PROFILES-SRC PASSED$' ;;

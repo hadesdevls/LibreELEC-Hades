@@ -286,6 +286,8 @@ SAMPLES = {
     "hades.pic.count": ["1", "23"],
     # (2.0) the name of the picture profile of the video (settings/HadesProfiles.h: at most 40 bytes, MAX_NAME)
     "hades.pic.profile": "W" * 40,
+    "hades.pic.reason": ("16/16 · $ADDON[skin.estuary 52116] · HDR10+ · 65535×65535i · 119.88 fps · "
+                         "$ADDON[skin.estuary 52579] · $ADDON[skin.estuary 51667]", ">9999, ≤10000 cd/m²"),
     # H ColourText(), in the words of the interface (W ColourWordsOf(): Estuary #51834, #52007-#52010)
     "hades.video.color": ["BT.601 (NTSC) ($ADDON[skin.estuary 52007])" + D + "BT.709/BT.1886" + D +
                           "$ADDON[skin.estuary 52009]",

@@ -248,6 +248,35 @@ need('$INFO[Window(Home).Property(hades.pic.profile), ($ADDON[skin.estuary 52576
      read('addons/skin.estuary/xml/DialogPlayerProcessInfo.xml'),
      'the overview page names the profile after the line')
 
+need('{"hades.pic.reason", ""}' in ws and
+     'info["hades.pic.reason"] = KODI::SETTINGS::PROFILES::ProfileReason(*decision, word);' in ws,
+     'the description uses the same decision and clears with the rest of the picture data')
+
+
+def explanations(path):
+    panel = ET.fromstring(read(path) or '<window/>')
+    labels = [c for c in panel.iter('control') if c.get('type') == 'label' and
+              'Property(hades.pic.reason)' in (c.findtext('label') or '')]
+    if len(labels) != 3 or not all('String.IsEmpty(Window(Home).Property(hades.sum.todo)) +' in
+                                  (c.findtext('visible') or '') and c.findtext('scroll') == 'true'
+                                  for c in labels):
+        return False
+    rows = {c.findtext('visible'): c.findtext('label') for c in labels}
+    empty = 'String.IsEmpty(Window(Home).Property(hades.'
+    clear = empty + 'sum.todo)) + '
+    changed = empty + 'pic.changed))'
+    more = empty + 'sum.more))'
+    zero = 'String.IsEqual(Window(Home).Property(hades.sum.more),0)'
+    why = empty + 'pic.reason))'
+    return ('Property(hades.pic.changed)' in rows.get(clear + '!' + changed, '') and
+            'Property(hades.sum.more)' in rows.get(clear + changed + ' + !' + more + ' + !' + zero, '') and
+            'Property(hades.pic.profile)' in rows.get(clear + changed + ' + [' + more + ' | ' + zero +
+                                                     '] + !' + why, ''))
+
+
+for layout in ('addons/skin.estuary/xml/DialogPlayerProcessInfo.xml', 'system/hades/DialogHadesPlayerInfo.xml'):
+    need(explanations(layout), f'{layout} keeps notices first and explains matches with and without changes')
+
 # ---- the strings of the profiles: in the core, in Estuary (the core id less 8000), the same English, in Spanish
 
 
