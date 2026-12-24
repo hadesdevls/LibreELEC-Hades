@@ -153,6 +153,7 @@ need('const int forced = on ? ForcedOf(chosen, profiles, &gone, VariantOf) : -1;
 # ---- native Dolby Vision output: what it read when it started, read again
 ws = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
 need(re.search(r'if \(m_outputHandover\.HoldsOutput\(\)\)\n\s*\{\n'
+               r'\s*if \(raster\.width != m_dvRaster\.width\)\n\s*return DVBridgeBeginRejected\("[\w-]+"\);\n'
                r'\s*if \(!m_dvBridge \|\| !m_guiCompositing \|\| !m_compositeShader\)\n'
                r'\s*return DVBridgeBeginRejected\("gui-compositing"\);\n(?:\s*//.*\n)*'
                r'\s*if \(m_dvProfileChanged\.exchange\(false\)\)\n\s*DVProfileReread\(\);\n', ws) is not None and

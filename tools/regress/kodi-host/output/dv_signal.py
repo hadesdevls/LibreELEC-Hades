@@ -21,6 +21,7 @@ def method(source, owner, name):
 
 
 print(r'''
+#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
 #include "windowing/gbm/DVStartSignal.h"
 #include "windowing/gbm/ModeChangeHold.h"
 #include <chrono>
@@ -30,11 +31,6 @@ print(r'''
 #include <type_traits>
 
 using namespace KODI::WINDOWING::GBM;
-namespace DVBRIDGE
-{
-enum class OpenedOutput { NATIVE_DV };
-constexpr int TRANSPORT_WIDTH = 3840, TRANSPORT_HEIGHT = 2160;
-}
 constexpr int EGL_NO_DISPLAY = 0, EGL_NO_SURFACE = 0, EGL_TRUE = 1, EGL_OPENGL_ES3_BIT = 64;
 enum { LOGWARNING, LOGINFO };
 
@@ -105,6 +101,7 @@ struct Window
       m_eglSurface = EGL_NO_SURFACE;
   }
 
+  DVBRIDGE::Rasters DVRasters() { return DVBRIDGE::Rasters::ONLY_2160; }
   int OutputToldFor(const RESOLUTION_INFO&) { return static_cast<int>(DVBRIDGE::OpenedOutput::NATIVE_DV); }
   CModeChangeHold::Change ModeChangeOf(const RESOLUTION_INFO&)
   {
