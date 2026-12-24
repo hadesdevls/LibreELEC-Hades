@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 24 Oct 2026 16:44:24 +0100
+Subject: [PATCH] [Video][Stacks] Fix Play part always playing part 1 of a disc
+ stack
+
+Disc image stacks have no part times until each part is played in
+order. For a part without a time, GetStackPartStartOffset() returns -1,
+which equals STARTOFFSET_RESUME, so the stack started at part 1 and the
+chosen part number was ignored.
+
+Use the chosen part number when its time is unknown, and fall back to
+the part's start when Resume finds no resume point in it. Don't record
+stack times for a part played out of order, and resume such a part from
+its start rather than from a time that maps into part 1. Also check the
+part is within the stack times in GetStackPartResumeOffset().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e8803c29ee45b10d9ef147b27884c1c9c64f3b86)
+---
+ .../application/ApplicationPlayerCallback.cpp |  7 +++++
+ xbmc/application/ApplicationStackHelper.cpp   |  7 +++++
+ .../DVDInputStreams/DVDInputStream.cpp        |  3 +-
+ xbmc/video/VideoUtils.cpp                     |  2 +-
+ .../video/guilib/VideoPlayActionProcessor.cpp | 13 +++++++--
+ xbmc/video/test/TestStacks.cpp                | 29 +++++++++++++++++++
+ 6 files changed, 57 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index deadbdd5a6235e4f58969e00629b724c40ce5b31..8c0bd86b1bb594d0dd5bce57dbad57db825332b1 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -320,6 +320,13 @@ bool UpdateDiscStackBookmark(CBookmark& bookmark,
+     else if (stackHelper->GetCurrentPartNumber() == 0 &&
+              bookmark.timeInSeconds < advancedSettings->m_videoIgnoreSecondsAtStart)
+       bookmark.timeInSeconds = 0.0;
++    else if (bookmark.partNumber > 0 && bookmark.partNumber >= stackHelper->GetKnownStackParts())
++    {
++      // Part played out of order has no start time in the stack, so resume from its start
++      bookmark.timeInSeconds = bookmark.partNumber;
++      bookmark.totalTimeInSeconds = stackHelper->GetTotalPartNumbers();
++      bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", bookmark.partNumber);
++    }
+     else
+       ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
+   }
+diff --git a/xbmc/application/ApplicationStackHelper.cpp b/xbmc/application/ApplicationStackHelper.cpp
+index f751ad9ce722b6805e87fcdca5545d432d5fc93f..c4d6acf2e593fa48a9abe0f469c5f18223d1df18 100644
+--- a/xbmc/application/ApplicationStackHelper.cpp
++++ b/xbmc/application/ApplicationStackHelper.cpp
+@@ -340,6 +340,13 @@ void CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
+   if (!updated)
+   {
+     m_currentStackPosition = GetStackPartNumberAtTime(start);
++
++    // Disc stack parts beyond those already played have no times, so use the requested part
++    if (const int startPart{item.GetStartPartNumber() - 1}; !restart && startPart > 0 &&
++                                                            startPart >= m_knownStackParts &&
++                                                            startPart < m_originalStackItems.Size())
++      m_currentStackPosition = startPart;
++
+     item = *m_originalStackItems.Get(m_currentStackPosition);
+     options.starttime =
+         std::chrono::duration<double>(start - GetStackPartStartTime(m_currentStackPosition))
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+index 3240222e323207bd23797ea725f9d4f57172705b..cd0b6274df96dbed5fe035106ed85969783fc6d5 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+@@ -270,8 +270,9 @@ void CDVDInputStream::UpdateStackItem(CFileItem& item, std::chrono::milliseconds
+ {
+   auto& components{CServiceBroker::GetAppComponents()};
+   const auto& stackHelper{components.GetComponent<CApplicationStackHelper>()};
++  // Stack times are built up in part order, so a part played out of order is not added
+   if (stackHelper->GetStack(item) != nullptr &&
+-      stackHelper->GetStackPartNumber(item) >= stackHelper->GetKnownStackParts())
++      stackHelper->GetStackPartNumber(item) == stackHelper->GetKnownStackParts())
+   {
+     stackHelper->IncreaseKnownStackParts();
+     CLog::LogF(LOGDEBUG, "Playing new stack part");
+diff --git a/xbmc/video/VideoUtils.cpp b/xbmc/video/VideoUtils.cpp
+index 96a1dbb1f83e774c401ef782475e9964cd235165..ada1323051a81b12ec8d4115ffb803f72832cbb4 100644
+--- a/xbmc/video/VideoUtils.cpp
++++ b/xbmc/video/VideoUtils.cpp
+@@ -308,7 +308,7 @@ int64_t GetStackPartResumeOffset(const CFileItem& item, unsigned int partNumber)
+     if (bookmark.IsPartWay())
+     {
+       std::vector<std::chrono::milliseconds> times;
+-      if (GetStackTimes(path, times))
++      if (GetStackTimes(path, times) && partNumber <= times.size())
+       {
+         offset = 0;
+         const int64_t offsetToCheck{CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)};
+diff --git a/xbmc/video/guilib/VideoPlayActionProcessor.cpp b/xbmc/video/guilib/VideoPlayActionProcessor.cpp
+index e79d412bb29edc26b059374ab6285ad849a47f69..3b66a0ef3e8723e6a0589974de02bfdda7dc0de1 100644
+--- a/xbmc/video/guilib/VideoPlayActionProcessor.cpp
++++ b/xbmc/video/guilib/VideoPlayActionProcessor.cpp
+@@ -183,8 +183,14 @@ void CVideoPlayActionProcessor::SetResumeData()
+   const auto item{GetItem()};
+   if (m_chosenStackPart)
+   {
++    const int64_t offset{VIDEO::UTILS::GetStackPartResumeOffset(*item, m_chosenStackPart)};
++    if (offset <= 0)
++    {
++      SetStartData(); // No resume point in the chosen part
++      return;
++    }
+     item->SetStartPartNumber(m_chosenStackPart);
+-    item->SetStartOffset(VIDEO::UTILS::GetStackPartResumeOffset(*item, m_chosenStackPart));
++    item->SetStartOffset(offset);
+   }
+   else
+   {
+@@ -199,7 +205,10 @@ void CVideoPlayActionProcessor::SetStartData()
+   if (m_chosenStackPart)
+   {
+     item->SetStartPartNumber(m_chosenStackPart);
+-    item->SetStartOffset(VIDEO::UTILS::GetStackPartStartOffset(*item, m_chosenStackPart));
++    // Offset is unknown (-1, same as STARTOFFSET_RESUME) for disc stack parts not yet played,
++    // so the part number alone selects the part
++    const int64_t offset{VIDEO::UTILS::GetStackPartStartOffset(*item, m_chosenStackPart)};
++    item->SetStartOffset(offset > 0 ? offset : 0);
+   }
+   else
+   {
+diff --git a/xbmc/video/test/TestStacks.cpp b/xbmc/video/test/TestStacks.cpp
+index df4c9ff07bf1eef4eea8204030426928ea645d0a..2a445cc19530ffe45dc9853e3636d1ed6c748181 100644
+--- a/xbmc/video/test/TestStacks.cpp
++++ b/xbmc/video/test/TestStacks.cpp
+@@ -133,6 +133,35 @@ TEST_F(TestStacks, TestStackPartToPlayIsVideo)
+   EXPECT_TRUE(part.HasVideoInfoTag());
+ }
+ 
++TEST_F(TestStacks, TestChosenDiscStackPartWithoutTimes)
++{
++  // Disc image stack parts have no times until played, so the part number selects the part
++  const std::string movieFolder =
++      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_dvdiso/Movie_(2001)");
++  CFileItemList items;
++  CDirectory::GetDirectory(movieFolder, items, VIDEO_EXTENSIONS, DIR_FLAG_DEFAULTS);
++  items.Stack();
++  ASSERT_EQ(items.Size(), 1);
++  ASSERT_TRUE(items.Get(0)->IsStack());
++
++  CApplicationStackHelper stackHelper;
++  ASSERT_TRUE(stackHelper.InitializeStack(*items.Get(0)));
++  ASSERT_EQ(stackHelper.GetKnownStackParts(), 0);
++
++  std::vector<std::string> paths;
++  CStackDirectory::GetPaths(items.Get(0)->GetDynPath(), paths);
++  ASSERT_EQ(paths.size(), 2);
++
++  CFileItem part{*items.Get(0)};
++  part.SetStartPartNumber(2);
++  part.SetStartOffset(0);
++  CPlayerOptions options;
++  stackHelper.GetStackPartAndOptions(part, options, false);
++  EXPECT_EQ(stackHelper.GetCurrentPartNumber(), 1);
++  EXPECT_EQ(part.GetPath(), paths[1]);
++  EXPECT_EQ(options.starttime, 0.0);
++}
++
+ TEST_F(TestStacks, TestMovieFilesStackBlurayIso)
+ {
+   const std::string movieFolder =
