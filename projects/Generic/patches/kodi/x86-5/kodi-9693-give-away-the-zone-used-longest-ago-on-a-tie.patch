@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:36:41 +0000
+Subject: [PATCH] [Hades][FileCache] Give away the zone used longest ago on a
+ tie
+
+By turns, a position that no zone holds takes the zone whose reader left
+it longest ago. After a jump of the user in a video read in four places by
+a reader that takes ahead (FFmpeg's buffer for an MP4), what it read does
+not count as gone on until it comes back to each place, so the zones of
+the new places and those of the places before the jump all tie. The one
+taken was the last one used: that of another place of the jump. Every
+visit of each place missed, nothing of it counted as read, and it went on
+like that until the next jump or the end: the source moved some 100 times
+a second, for 128 KB each time, and the memory stayed empty.
+
+It came in 7 of 24 runs of the four jumps of issue 51 in the test in real
+time, and in none of 36 with the one used longest ago, the last in
+m_order.
+
+Fixes: bc29de0b5306 ("[Hades][FileCache] A video read in several places fills zones by turns")
+---
+ xbmc/filesystem/CacheStrategy.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/filesystem/CacheStrategy.cpp b/xbmc/filesystem/CacheStrategy.cpp
+index 65a37f6c5cd62290606a44d6a085ea59e0870071..e9d87a3c36c23b5fc9ca6c55b1083cb31799b650 100644
+--- a/xbmc/filesystem/CacheStrategy.cpp
++++ b/xbmc/filesystem/CacheStrategy.cpp
+@@ -983,7 +983,10 @@ bool CDoubleCache::Reset(int64_t iSourcePosition)
+     {
+       // (Hades: by turns, one that holds neither a place the reader reads nor what one of them reads
+       // next; else the one whose places the reader left longest ago; never the one it reads. Its
+-      // places go with what it held.)
++      // places go with what it held. On a tie, the one used longest ago, the last in m_order: after a
++      // jump of the user, a reader that takes ahead counts as gone on nowhere at first (Where()) and
++      // all zones tie. With the one used last, the new places took each other's zone at every visit,
++      // for as long as the places before the jump kept theirs: the source moved 100 times a second)
+       std::unique_lock lock(m_turnsLock);
+       std::array<SZoneTurn, MAX_ZONES> zones;
+       size_t places = 0;
+@@ -992,7 +995,8 @@ bool CDoubleCache::Reset(int64_t iSourcePosition)
+       for (size_t i = 0; i < m_count; ++i)
+       {
+         const size_t slot = m_order[i];
+-        if (slot != m_readSlot && (oldest == m_count || zones[slot].used < zones[m_order[oldest]].used))
++        if (slot != m_readSlot &&
++            (oldest == m_count || zones[slot].used <= zones[m_order[oldest]].used))
+           oldest = i;
+       }
+       if (oldest < m_count)
