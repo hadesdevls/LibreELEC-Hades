@@ -1,0 +1,261 @@
+From e32d53d11729286aa593f6eaac5a765db5536e64 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tomasz=20Kami=C5=84ski?= <tkaminsk@redhat.com>
+Date: Thu, 10 Dec 2026 16:30:17 +0100
+Subject: [PATCH] libstdc++: Harmonize std::swap declarations in type_traits
+ and bits/move.h [PR128657]
+
+The r16-2273-g178dc3367643 modified the declaration of the swap overloads
+in bits/move.h to user require clauses, but left the forward declarations
+in <type_traits> unmodified. This patch updates the one in <type_traits>.
+
+Before the fix, two overloads of swaps were visible in C++20:
+ * enable_if_ver - from <type_traits> (change was not visible)
+ * requires_ver - from "bits/move.h"/utility with the changes
+This in most cases did not lead to ambigous call, as they participate
+in overload resolution under some condition, and version with constrains
+is proffered as tie break.
+
+However, if the ADL-call (combined with using std::swap) found user
+provided generic swap(T&, T&) overloads that is constrained (like in
+included example). This overload is ambiguous if combined with
+requires_ver, but is proffered over enable_if_ver. In a consequence
+is_swappable (that sees only enable_if_ver) returns true, but actual
+call (requires <utility>, and sees requires_ver) is ambiguous.
+
+The is_move_constructible_v ad is_move_assignable_v are moved before
+swap declarations, so they can be used in it. Using corresponding
+__builtins directly result in error about builtin use in function
+signature.
+
+	PR libstdc++/128657
+
+libstdc++-v3/ChangeLog:
+
+	* include/bits/move.h (std::swap): Separate C++11 definitions
+	that are forward declarations in <type_traits>,
+	* include/std/type_traits (std::is_move_constructible_v)
+	(std::is_move_assignable_v): Move before swap declaration,
+	as it is used there.
+	(std::swap) [__glibcxx_concepts]: Use requires clause to
+	match bits/move.h redeclaration.
+	* testsuite/20_util/is_swappable/pr128657.cc: New test.
+	* testsuite/20_util/is_swappable/pr128657_neg.cc: New test.
+
+Reviewed-by: Jonathan Wakely <jwakely@redhat.com>
+(cherry picked from commit 4309c292a7b983879579d6dcce925d615c67527f)
+(cherry picked from commit e32d53d11729286aa593f6eaac5a765db5536e64)
+---
+ libstdc++-v3/include/bits/move.h              | 32 ++++++++------
+ libstdc++-v3/include/std/type_traits          | 42 +++++++++++++------
+ .../20_util/is_swappable/pr128657.cc          | 25 +++++++++++
+ .../20_util/is_swappable/pr128657_neg.cc      | 36 ++++++++++++++++
+ 4 files changed, 109 insertions(+), 26 deletions(-)
+ create mode 100644 libstdc++-v3/testsuite/20_util/is_swappable/pr128657.cc
+ create mode 100644 libstdc++-v3/testsuite/20_util/is_swappable/pr128657_neg.cc
+
+diff --git a/libstdc++-v3/include/bits/move.h b/libstdc++-v3/include/bits/move.h
+--- a/libstdc++-v3/include/bits/move.h
++++ b/libstdc++-v3/include/bits/move.h
+@@ -214,22 +214,25 @@ _GLIBCXX_BEGIN_NAMESPACE_VERSION
+    *  @param  __b  Another thing of arbitrary type.
+   */
+   template<typename _Tp>
+-#if __glibcxx_concepts // >= C++20
+-    requires (! __is_tuple_like<_Tp>::value)
++#if __cplusplus >= 201103L
++# if __glibcxx_concepts // >= C++20
++    requires (!__is_tuple_like<_Tp>::value)
+       && is_move_constructible_v<_Tp>
+       && is_move_assignable_v<_Tp>
+     constexpr void
+-#elif __cplusplus >= 201103L
++# else
+     _GLIBCXX20_CONSTEXPR inline
+     __enable_if_t<__and_<__not_<__is_tuple_like<_Tp>>,
+ 			 is_move_constructible<_Tp>,
+ 			 is_move_assignable<_Tp>>::value>
+-#else
++# endif
++    swap(_Tp& __a, _Tp& __b) // declared in <type_traits>
++    noexcept(__and_<is_nothrow_move_constructible<_Tp>,
++		    is_nothrow_move_assignable<_Tp>>::value)
++#else // C++98
+     inline void
+-#endif
+     swap(_Tp& __a, _Tp& __b)
+-    _GLIBCXX_NOEXCEPT_IF(__and_<is_nothrow_move_constructible<_Tp>,
+-				is_nothrow_move_assignable<_Tp>>::value)
++#endif
+     {
+ #if __cplusplus < 201103L
+       // concept requirements
+@@ -244,17 +247,20 @@ _GLIBCXX_BEGIN_NAMESPACE_VERSION
+   // DR 809. std::swap should be overloaded for array types.
+   /// Swap the contents of two arrays.
+   template<typename _Tp, size_t _Nm>
+-#if __glibcxx_concepts // >= C++20
+-    requires is_swappable_v<_Tp>
++#if __cplusplus >= 201103L
++# if __glibcxx_concepts // >= C++20
++    requires __is_swappable<_Tp>::value
+     constexpr void
+-#elif __cplusplus >= 201103L
++# else
+     _GLIBCXX20_CONSTEXPR inline
+     __enable_if_t<__is_swappable<_Tp>::value>
+-#else
++# endif
++    swap(_Tp (&__a)[_Nm], _Tp (&__b)[_Nm]) // declared in <type_traits>
++    noexcept(__is_nothrow_swappable<_Tp>::value)
++#else // C++98
+     inline void
+-#endif
+     swap(_Tp (&__a)[_Nm], _Tp (&__b)[_Nm])
+-    _GLIBCXX_NOEXCEPT_IF(__is_nothrow_swappable<_Tp>::value)
++#endif
+     {
+       for (size_t __n = 0; __n < _Nm; ++__n)
+ 	swap(__a[__n], __b[__n]);
+diff --git a/libstdc++-v3/include/std/type_traits b/libstdc++-v3/include/std/type_traits
+--- a/libstdc++-v3/include/std/type_traits
++++ b/libstdc++-v3/include/std/type_traits
+@@ -3050,20 +3050,40 @@ _GLIBCXX_BEGIN_NAMESPACE_VERSION
+     { };
+   /// @endcond
+ 
++#if __cpp_lib_type_trait_variable_templates // C++ >= 17
++  template <typename _Tp>
++    inline constexpr bool is_move_constructible_v
++      = __is_constructible(_Tp, __add_rval_ref_t<_Tp>);
++
++  template <typename _Tp>
++    inline constexpr bool is_move_assignable_v
++      = __is_assignable(__add_lval_ref_t<_Tp>, __add_rval_ref_t<_Tp>);
++#endif
++
+   template<typename _Tp>
+-    _GLIBCXX20_CONSTEXPR
+-    inline
+-    _Require<__not_<__is_tuple_like<_Tp>>,
+-	     is_move_constructible<_Tp>,
+-	     is_move_assignable<_Tp>>
++#if __glibcxx_concepts // >= C++20
++    requires (!__is_tuple_like<_Tp>::value)
++      && is_move_constructible_v<_Tp>
++      && is_move_assignable_v<_Tp>
++    constexpr void
++#else
++    _GLIBCXX20_CONSTEXPR inline
++    __enable_if_t<__and_<__not_<__is_tuple_like<_Tp>>,
++			 is_move_constructible<_Tp>,
++			 is_move_assignable<_Tp>>::value>
++#endif
+     swap(_Tp&, _Tp&)
+     noexcept(__and_<is_nothrow_move_constructible<_Tp>,
+ 	            is_nothrow_move_assignable<_Tp>>::value);
+ 
+   template<typename _Tp, size_t _Nm>
+-    _GLIBCXX20_CONSTEXPR
+-    inline
++#if __glibcxx_concepts // >= C++20
++    requires __is_swappable<_Tp>::value
++    constexpr void
++#else
++    _GLIBCXX20_CONSTEXPR inline
+     __enable_if_t<__is_swappable<_Tp>::value>
++#endif
+     swap(_Tp (&__a)[_Nm], _Tp (&__b)[_Nm])
+     noexcept(__is_nothrow_swappable<_Tp>::value);
+ 
+@@ -3690,18 +3710,14 @@ template <typename _Tp>
+ template <typename _Tp>
+   inline constexpr bool is_copy_constructible_v
+     = __is_constructible(_Tp, __add_lval_ref_t<const _Tp>);
+-template <typename _Tp>
+-  inline constexpr bool is_move_constructible_v
+-    = __is_constructible(_Tp, __add_rval_ref_t<_Tp>);
++// is_move_constructible_v declared before swap
+ 
+ template <typename _Tp, typename _Up>
+   inline constexpr bool is_assignable_v = __is_assignable(_Tp, _Up);
+ template <typename _Tp>
+   inline constexpr bool is_copy_assignable_v
+     = __is_assignable(__add_lval_ref_t<_Tp>, __add_lval_ref_t<const _Tp>);
+-template <typename _Tp>
+-  inline constexpr bool is_move_assignable_v
+-    = __is_assignable(__add_lval_ref_t<_Tp>, __add_rval_ref_t<_Tp>);
++// is_move_assignable_v declared before swap
+ 
+ #if _GLIBCXX_USE_BUILTIN_TRAIT(__is_destructible)
+ template <typename _Tp>
+diff --git a/libstdc++-v3/testsuite/20_util/is_swappable/pr128657.cc b/libstdc++-v3/testsuite/20_util/is_swappable/pr128657.cc
+new file mode 100644
+--- /dev/null
++++ b/libstdc++-v3/testsuite/20_util/is_swappable/pr128657.cc
+@@ -0,0 +1,25 @@
++// { dg-do compile { target c++20 } }
++
++#include <type_traits>
++#include <concepts>
++
++// PR libstdc++/128657
++namespace ns {
++
++struct S {};
++
++template<std::same_as<S> T>
++void swap(T&, T&) { }
++
++}  // namespace ns
++
++// is_swappable calls unqualified swap in contexted where
++// using std::swap is present, and both are constrained
++// thus ambiguous
++static_assert( !std::is_swappable_v<ns::S> );
++
++// ranges swap, calls unqualified swap in context where deleted
++// unconstrained overload of swap(T&, T&) is found by normal
++// lookup, so constrained swap for S wins.
++static_assert( std::swappable<ns::S> );
++static_assert( std::swappable_with<ns::S&, ns::S&> );
+diff --git a/libstdc++-v3/testsuite/20_util/is_swappable/pr128657_neg.cc b/libstdc++-v3/testsuite/20_util/is_swappable/pr128657_neg.cc
+new file mode 100644
+--- /dev/null
++++ b/libstdc++-v3/testsuite/20_util/is_swappable/pr128657_neg.cc
+@@ -0,0 +1,36 @@
++// { dg-do compile { target c++20 } }
++
++#include <type_traits>
++#include <concepts>
++#include <utility>
++
++// PR libstdc++/128657
++namespace ns {
++
++struct S {};
++
++template<std::same_as<S> T>
++void swap(T&, T&) { }
++
++} // namespace ns
++
++// is_swappable calls unqualified swap in contexted where
++// using std::swap is present, and both are constrained
++// thus ambiguous
++static_assert( !std::is_swappable_v<ns::S> );
++void test_std(ns::S& l, ns::S& r)
++{
++  using std::swap;
++  swap(l, r); // { dg-error "ambiguous" }
++}
++
++// ranges swap, calls unqualified swap in context where deleted
++// unconstrained overload of swap(T&, T&) is found by normal
++// lookup, so constrained swap for S wins.
++static_assert( std::swappable<ns::S> );
++static_assert( std::swappable_with<ns::S&, ns::S&> );
++void test_ranges(ns::S& l, ns::S& r)
++{
++  using std::swap;
++  std::ranges::swap(l, r);
++}
