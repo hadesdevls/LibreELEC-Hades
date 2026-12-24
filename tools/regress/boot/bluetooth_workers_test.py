@@ -156,6 +156,21 @@ class Workers(unittest.TestCase):
         self.assertFalse(second.is_alive())
         other.close.assert_called_once_with()
 
+    def test_paired_closes_the_code(self):
+        self.agent.display_passkey('/keyboard', 123456, 0)
+        timer = self.bt.pinkey_timer
+        self.assertTrue(self.countdown.wait(3))
+        for path, changed in (('/keyboard', {'Connected': 1}), ('/keyboard', {'Paired': 0}), ('/other', {'Paired': 1})):
+            self.listener.on_properties_changed('device', changed, [], path)
+            self.assertTrue(timer.is_alive(), f'{path} {changed} closed the code')
+        self.bt.visible = False
+        self.listener.on_properties_changed('device', {'Paired': 1}, [], '/keyboard')
+        self.assertFalse(timer.is_alive(), 'the code stayed on the screen after pairing')
+        self.window.close.assert_called_once_with()
+        self.assertFalse(hasattr(self.bt, 'pinkey_window'))
+        self.listener.on_properties_changed('device', {'Paired': 1}, [], '/keyboard')
+        self.window.close.assert_called_once_with()
+
     def test_stop_service(self):
         self.bt.menu_connections()
         self.assertTrue(self.started.wait(3))

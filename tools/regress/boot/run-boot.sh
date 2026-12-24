@@ -784,9 +784,9 @@ stage_servicessettings() {
   # Both Bluetooth workers can receive a stop request before entering run.
   L=$RG_W/logs/bluetooth-workers.log
   rg_log "$L" timeout 30 python3 -IB "$HERE/bluetooth_workers_test.py" "$S/src/resources/lib/modules/bluetooth.py"
-  v=$(rg_pass "$L" '^Ran 14 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
-  if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] || [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 14 ] ||
-     [ "$(grep '^test_.* (.*) \.\.\. ok$' "$L" | cut -d' ' -f1 | sort -u | wc -l)" != 14 ]; then
+  v=$(rg_pass "$L" '^Ran 15 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
+  if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] || [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 15 ] ||
+     [ "$(grep '^test_.* (.*) \.\.\. ok$' "$L" | cut -d' ' -f1 | sort -u | wc -l)" != 15 ]; then
     v="FAILED incomplete Bluetooth worker checks"
   fi
   rg_item bluetooth-workers "$(rg_say "$v")" "$(rg_rest "$v")"
@@ -812,6 +812,19 @@ stage_servicessettings() {
     fi
   else
     rg_item bluetooth-workers.without-9899 FAILED "the patch does not reverse"
+  fi
+  if addon_without "$S/src" 9909 "$S/without"; then
+    L=$RG_W/logs/bluetooth-workers.without-9909.log
+    rg_log "$L" timeout 30 python3 -IB "$HERE/bluetooth_workers_test.py" "$S/without/resources/lib/modules/bluetooth.py" \
+      Workers.test_paired_closes_the_code
+    if [ "$(rg_exit "$L")" = 1 ] && [ "$(rg_last "$L")" = 'FAILED (failures=1)' ] && ! grep -qE '^ERROR:|skipped=' "$L" &&
+       grep -q '^AssertionError: .*the code stayed on the screen after pairing$' "$L"; then
+      rg_item bluetooth-workers.without-9909 PASSED "the code stays on the screen after pairing"
+    else
+      rg_item bluetooth-workers.without-9909 FAILED "unexpected result: $(rg_last "$L")"
+    fi
+  else
+    rg_item bluetooth-workers.without-9909 FAILED "the patch does not reverse"
   fi
   L=$RG_W/logs/services-settings.log
   rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/src
