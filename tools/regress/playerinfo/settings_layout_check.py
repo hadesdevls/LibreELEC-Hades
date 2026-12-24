@@ -22,7 +22,9 @@
 #    checked here in every language;
 #  - every setting of Hades in a settings file is in one of the two lists of "Reset the settings of LibreELEC Hades"
 #    (HADES_RESET, HADES_RESET_KEPT in xbmc/settings/DisplaySettings.cpp), and in only one: a setting in neither
-#    keeps its value through the reset without a reason written down.
+#    keeps its value through the reset without a reason written down;
+#  - every setting of Hades that is a button is among the ones that somebody listens to (RegisterCallback()): one that
+#    is not is drawn, and does nothing when it is pressed.
 # usage: settings_layout_check.py <Kodi tree> <ids of 1.1> [<override file>...]
 import pathlib
 import re
@@ -412,6 +414,22 @@ check(reset and kept and not neither and not both,
       f'every setting of Hades in the settings files ({len(ours)}) is in one list of the reset of Hades '
       f'({len(reset)} reset, {len(kept)} kept){": in neither " + ", ".join(neither) if neither else ""}'
       f'{": in both " + ", ".join(both) if both else ""}')
+# the buttons of Hades: each is named where some part of Kodi says which settings it listens to
+names = {}
+for f in sorted((tree / 'xbmc').rglob('*.h')):
+    for name, value in re.findall(r'constexpr\s+(?:auto|std::string_view|const char\s*\*)\s+(\w+)\s*=\s*"([^"]+)"',
+                                  f.read_text(encoding='utf-8', errors='replace')):
+        names.setdefault(name, set()).add(value)
+buttons = re.findall(r'<setting id="([^"]*\.hades[^"]*)" type="action"', xmls)
+heard = set()
+for f in sorted((tree / 'xbmc').rglob('*.cpp')):
+    text = f.read_text(encoding='utf-8', errors='replace')
+    for call in re.findall(r'RegisterCallback\(.*?\);', text, re.S):
+        heard.update(re.findall(r'"([^"]+)"', call))
+        heard.update(*(names.get(n, ()) for n in re.findall(r'\w+', call)))
+deaf = [i for i in buttons if i not in heard]
+check(buttons and not deaf, f'every button of Hades in the settings ({len(buttons)}) does something when it is pressed'
+                            f'{": nobody listens to " + ", ".join(deaf) if deaf else ""}')
 ishdr = root.find(".//setting[@id='winsystem.ishdrdisplay']")
 check(ishdr is not None and ishdr.get('help') == '62502', 'Adjust display HDR mode has the help of Hades (#62502)')
 # no text of the settings says the old places of what moved
