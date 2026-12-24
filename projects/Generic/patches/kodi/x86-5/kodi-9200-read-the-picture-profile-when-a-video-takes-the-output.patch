@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:18:04 +0000
+Subject: [PATCH] [Hades][Video] Read the picture profile as a video takes the
+ output
+
+Native Dolby Vision output reads what a picture profile gives it when it
+starts: the trims sent, the black lift, brighter than mastered and the
+content mapping v4.0. Two videos never got theirs:
+
+- One whose signal goes out with the change of mode. That is before its
+  first picture, which decides the profile, so the saved settings were
+  used for the whole film.
+- One that takes over from the video before without the output ending. It
+  kept the values of that video's profile.
+
+The comparison of two profiles stayed unavailable for both, because the
+record of the profile in use was empty or belonged to the other film.
+
+Read them again where the renderer of the video takes the output, as a
+video that takes it over from the menus already does. The log says why.
+
+Fixes: afd23e34a6a7 ("[Hades][Settings] Picture profiles: own picture settings for some videos")
+Fixes: 2ce482d002be ("[Hades][Video] Track the profile used by a presented picture")
+---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 21 +++++++++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  5 +++--
+ 2 files changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 6494f2d79bf322e4fb8efe94ccfe6c6b3fa62387..e111ffdcbe9da34edf044b23c0d340a95a349cd4 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4605,7 +4605,8 @@ std::string DVBrighterShapeText(int start, int held)
+ 
+ // Hades: what of the engine of native output the picture profile of the video of now gives (the trims
+ // sent, the black lifted, brighter than mastered in standard output): read when native output starts
+-// (DVEngineRead()), and again when a profile is chosen by hand for the video (DVProfileReread())
++// (DVEngineRead()), and again when a profile is chosen by hand for the video or the next video takes the
++// output over (DVProfileReread())
+ void DVProfileEngineRead(const std::shared_ptr<CSettings>& settings, CDVEngineSettings::Read& read)
+ {
+   const unsigned int video = DVBRIDGE::VideoNumber();
+@@ -9253,13 +9254,14 @@ void CWinSystemGbmGLESContext::DVProfileChanged()
+   m_dvProfileChanged = true;
+ }
+ 
+-void CWinSystemGbmGLESContext::DVProfileReread()
++void CWinSystemGbmGLESContext::DVProfileReread(bool nextVideo)
+ {
+   // What native output reads of the picture profile of the video when it starts (DVEngineRead() and
+   // DVContentMappingRead()), read again: the trims sent, the black lifted and brighter than mastered, as
+   // CDVEngineSettings resolves them, and the content mapping v4.0. The rest of the engine is not of a
+   // profile. (The mapping of Low-Latency, which Hades makes, is set up with the video: its curve, trim
+-  // pass and brighter than mastered follow the profile from the next video, and the log says so.)
++  // pass and brighter than mastered follow a profile chosen by hand from the next video, and the log says
++  // so.)
+   CDVEngineSettings::Read read;
+   // A paused picture of the same serial must be drawn again with the new settings.
+   m_dvShown = {};
+@@ -9280,14 +9282,15 @@ void CWinSystemGbmGLESContext::DVProfileReread()
+   }
+   DVContentMappingRead();
+   CLog::Log(LOGINFO,
+-            "DVBridge: a picture profile was chosen for this video: read again, the trims {}, the "
+-            "black lifted by {} and brighter than mastered {}{}{}",
++            "DVBridge: {}, the trims {}, the black lifted by {} and brighter than mastered {}{}{}",
++            nextVideo ? "the picture settings read for the video that takes native output over"
++                      : "a picture profile was chosen for this video: read again",
+             m_dvEngine.trims ? "sent" : "not sent", m_dvEngine.blackLift,
+             m_dvEngine.brighter == 2   ? "on the highlights and mid-tones"
+             : m_dvEngine.brighter == 1 ? "on the highlights"
+                                        : "off",
+             DVBrighterShapeText(m_dvEngine.brighterStart, m_dvEngine.brighterHeld),
+-            m_outputHandover.HeldLowLatency()
++            m_outputHandover.HeldLowLatency() && !nextVideo
+                 ? "; the mapping of Low-Latency (its curve, trim pass and brighter than mastered) "
+                   "follows it from the next video"
+                 : "");
+@@ -9549,6 +9552,12 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+     const bool started = m_dvStartWaits.exchange(false);
+     m_dvEndDeferred = false;
+     m_dvHandOver = false;
++    // Hades: what this output read of a picture profile when it started is that of the video before,
++    // or of none where it started with the change of mode: the profile of a video is decided with its
++    // first picture (CVideoPlayerVideo::OutputPicture()), before its renderer is set up here. Read for
++    // this video, with any profile chosen by hand for it until now, as DVMenusHandToVideo() does.
++    m_dvProfileChanged = false;
++    DVProfileReread(true);
+     // (the GUI is composed into the picture again: the renderer that went turned that off)
+     // (Hades: and into PQ, never as the SDR of BT.2020 or DCI-P3 of another video)
+     if (!m_guiCompositing || !m_compositeShader || m_compositeSdrWide)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 3741405b75b1f13d451a500b308a4ec0b438f7fd..9d63baa4213eb7be9004cd2aba4722fb649ad905 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1780,8 +1780,9 @@ public:
+   SETTINGS::PROFILES::PREVIEW::CProfileOwner& ProfileComparisonOnTV();
+ 
+ private:
+-  //! Hades: ... that reading, on the render thread (BeginDVBridge())
+-  void DVProfileReread();
++  //! Hades: ... that reading, on the render thread (BeginDVBridge()), and the one for a video that
++  //! takes over native output which was already held (nextVideo, SetVideoOutput())
++  void DVProfileReread(bool nextVideo = false);
+   std::atomic<bool> m_dvProfileChanged{false};
+   KODI::UTILS::PLAYERINFO::CProfileFrames m_dvProfileFrames;
+   std::unique_ptr<SETTINGS::PROFILES::PREVIEW::CProfileOwner> m_profileOwner;
