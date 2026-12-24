@@ -34,12 +34,11 @@
 # The secret of the drive (linux-9930 to 9932; hades_drive_*, cases 28 to 37): the storage that proves the drive, and the
 # boot partition on its disk, are taken whatever else carries their identifiers and their PARTUUIDs (a copy that root
 # wrote), at once where no other partition of the PC proves a drive; with two that prove it (a copy made with dd) or
-# none, as before. A drive that proves nothing starts, with Secure Boot and a list with entries (or a list that the kernel
-# cannot read, case 36), only after Enter or the power button at the computer (read from the input devices by dd, tr and
-# awk), and the screen says what it is; a start that cannot be proven (a boot partition over the network, a storage on
+# none, as before. A drive that proves nothing starts, with Secure Boot, only after the yes of a person at the computer
+# (hades-ask, whose devices are the matter of system_start_test.py: here it answers what the case says), and the screen
+# says what it is; a list without entries is no exception (case 33); a start that cannot be proven (a boot partition over the network, a storage on
 # another disk) is asked every time, and a medium put in the place of the drive during the start is asked about again
-# (case 37). The kernel is a stand-in (hades_drive_order: the list, and the devices whose partition proves it), and so
-# are the input devices (files of events as the kernel gives them).
+# (case 37). The kernel is a stand-in (hades_drive_order: the list, and the devices whose partition proves it).
 #
 # Once the partition is mounted, a start with DMA translation sets kernel.iommu_group_type_locked (hades_iommu_lock), and
 # says so in the kernel log when the kernel has no such switch; that is done before /flash/post-flash.sh runs (read in the
@@ -62,7 +61,8 @@ boot_setup 56 54 "$BOOT_HERE/flash.expected" || { echo "Cannot prepare boot test
 # the functions of the init under test ($1) into $2
 extract() {
   awk '/^sys_path\(\) \{$/ {on = 1} on {print} on && /^\}$/ {exit}' "$1" > "$2"
-  awk '/^# Hades: the boot partition \(mount_flash\)/ {on = 1} on {print} on && /^mount_flash\(\) \{$/ {last = 1} last && /^\}$/ {exit}' "$1" >> "$2"
+  awk '/^# Hades: the boot partition \(mount_flash\)/ {on = 1} on {print} on && /^mount_flash\(\) \{$/ {last = 1} last && /^\}$/ {exit}' "$1" |
+    sed 's#>/dev/console$#>\&2#' >> "$2"
   grep -q '^hades_find_disks() {$' "$2" && grep -q '^hades_mount_found() {$' "$2" && grep -q '^mount_flash() {$' "$2" &&
     [ "$(tail -n 1 "$2")" = "}" ] && ! grep -E '(^|[^A-Za-z_])/sys/' "$2" | grep -v '^ *#' | grep -q .
 }
@@ -160,12 +160,8 @@ drive() {
 }
 # the firmware started the kernel with Secure Boot (the file of the seal says it)
 sb() { mkdir -p "$R/sys/kernel/security/hades"; printf 'unsealed\nsecureboot=yes\n' > "$R/sys/kernel/security/hades/seal"; }
-# key <device> <code> <value>: an event of a key of the input device <device>, as the kernel gives it (24 bytes: the
-# time, then the type 1, the code and the value, little endian)
-key() {
-  mkdir -p "$R/input"
-  printf "\\x10\\x27\\x00\\x00\\x00\\x00\\x00\\x00\\x40\\xe2\\x01\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x$(printf %02x "$2")\\x00\\x$(printf %02x "$3")\\x00\\x00\\x00" >> "$R/input/$1"
-}
+# a person at the computer who answers the question of hades-ask with a yes
+yes_() { echo 0 > "$R/ask"; }
 # a second USB disk (sdb, on 3-2) with a copy of the stick: its partitions carry the same identifiers, their PARTUUIDs
 # their own; $1: "late" when its disk is not there yet (the interface has its driver); "unread" when its disk is there
 # and the kernel reads its partition table until $2 microseconds of sleep (it cannot be opened until then, and has no
@@ -304,8 +300,6 @@ usleep() {
   if [ -f "$R/at-hook" ] && [ \$t -ge \$(cat "$R/at-us") ]; then . "$R/at-hook"; rm -f "$R/at-hook"; fi
 }
 HADES_DRIVE_ASK=3
-HADES_INPUT_DIR=$R/input
-HADES_KEYS_DIR=$R/keys
 hades_drive_order() {
   echo "\$1" >> "$R/drive-orders"
   case "\$1" in
@@ -341,9 +335,11 @@ run() { # what to call
   local status=0
   harness "$1" || exit 2
   : > "$R/calls" || exit 2
+  printf '#!%s\necho "asked $*" >&2\nexit $(cat "%s" 2>/dev/null || echo 1)\n' "$T/bb/sh" "$R/ask" > "$T/bin/hades-ask"
+  chmod 755 "$T/bin/hades-ask" || exit 2
   rm -f "$R/sleeps" "$R/after" "$R/tries" "$R/said" "$R/drive-orders"
   echo 0 > "$R/now-us" 2>/dev/null
-  env -i PATH="$T/bb" "$T/bb/sh" "$T/run.sh" > "$T/out" 2>&1 || status=$?
+  env -i PATH="$T/bin:$T/bb" "$T/bb/sh" "$T/run.sh" > "$T/out" 2>&1 || status=$?
   if (( status != 0 )); then
     # The fake hades_stop is the only early exit in the harness.
     (( status == 9 )) && grep -q '^stopped: ' "$T/out" || {
@@ -380,6 +376,7 @@ unbound() { cat "$R/sys/bus/pci/drivers/$1/unbind"; }
 bound() { cat "$R/sys/bus/pci/drivers/$1/bind"; }
 
 cases() {
+  mkdir -p "$T/bin"
   extract "$1" "$T/fn.sh" || { echo "  FAIL the functions are not in the init"; FAILS=$((FAILS + 1)); return; }
 
   echo "1. Run, the stick there at once: found at the first look and taken at the next, its two partitions, mounted by"
@@ -858,68 +855,65 @@ cases() {
   [ $r1 = 0 ] && [ $r2 = 0 ]
   check "30 two that prove it: a stop ($r1 $r2)" $?
 
-  echo "31. A list with entries, the stick proving nothing: without Secure Boot as before; with it, Enter or the power"
-  echo "    button allows it (the screen says what the drive is), nothing, another key or a key let go stop the start"
+  echo "31. A list with entries, the stick proving nothing: without Secure Boot as before; with it, a person at the"
+  echo "    computer allows it (the screen says what the drive is, and hades-ask asks), or the start stops"
   laptop DMA-FQ; stick; drive 1; echo now > "$R/when"
   run "$G"
-  has "returned 0" && has "boot=/dev/sda1 disk=/dev/sda2 " && has "how=chosen" && ! has "press Enter" &&
+  has "returned 0" && has "boot=/dev/sda1 disk=/dev/sda2 " && has "how=chosen" && ! has "asked " &&
     grep -q -F "taken as before, and given a secret before the seal" "$R/said"
   r1=$?
-  laptop DMA-FQ; stick; drive 1; sb; key event0 28 1; echo now > "$R/when"
+  laptop DMA-FQ; stick; drive 1; sb; yes_; echo now > "$R/when"
   run "$G"
   has "returned 0" && has "how=confirmed" &&
     has "LibreELEC Hades cannot tell that this drive is the one this computer started before: its storage /dev/sda2 does not prove it" &&
     has "  Disk: Kingston DataTraveler 3.0, serial number 60A44C413B1AF2B0, 31.1 GB (sda, USB)" &&
     has "  Boot partition: /dev/sda1 (PARTUUID 1a2b3c4d-0001-4000-8000-00000000aa01)" &&
     has "  Storage: /dev/sda2 (PARTUUID 1a2b3c4d-0002-4000-8000-00000000aa02)" &&
-    has "If this is your LibreELEC Hades, press Enter, or the power button of the computer once, within 3 seconds." &&
-    has "Nothing on the drive runs before that." && grep -q -x "mount -o ro,noatime /dev/sda1 /flash" "$R/calls"
+    has "If this is your LibreELEC Hades, allow it below. If you did not connect this drive, unplug it now. Nothing on it" &&
+    has "runs before a yes." && [ "$(grep '^asked ' "$T/out")" = "asked 3 once" ] && grep -q -x "mount -o ro,noatime /dev/sda1 /flash" "$R/calls"
   r2=$?
   laptop DMA-FQ; stick; drive 1; sb; echo now > "$R/when"
   run "$G"
   has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (its storage /dev/sda2 does not prove it" &&
-    has "If it is your LibreELEC Hades, start again and press Enter or the power button when asked; if it is not, unplug it and start again" &&
-    ! has "returned" && no_flash_mount && [ "$(sleeps)" = 3.1 ]
+    has "If it is your LibreELEC Hades, start again and allow it when asked; if it is not, unplug it and start again" &&
+    ! has "returned" && no_flash_mount && [ "$(sleeps)" = 0.1 ]
   r3=$?
-  laptop DMA-FQ; stick; drive 1; sb; key event3 116 1; echo now > "$R/when"
-  run "$G"
-  has "returned 0" && has "how=confirmed"
-  r4=$?
-  laptop DMA-FQ; stick; drive 1; sb; key event0 96 1; echo now > "$R/when"
-  run "$G"
-  has "returned 0" && has "how=confirmed"
-  r5=$?
-  laptop DMA-FQ; stick; drive 1; sb; key event0 28 0; key event0 28 2; key event0 30 1; key event1 57 1; echo now > "$R/when"
-  run "$G"
-  has "stopped: nobody allowed" && ! has "returned"
-  r6=$?
-  [ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ] && [ $r5 = 0 ] && [ $r6 = 0 ]
-  check "31 a drive that proves nothing ($r1 $r2 $r3 $r4 $r5 $r6)" $?
+  [ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ]
+  check "31 a drive that proves nothing ($r1 $r2 $r3)" $?
 
   echo "32. Secure Boot and a list with entries, a boot partition over the network: asked every time, and said why"
-  laptop DMA-FQ; drive 1; sb; key event0 28 1
+  laptop DMA-FQ; drive 1; sb; yes_
   run 'boot=NFS=10.0.0.1:/srv; disk=NFS=10.0.0.1:/st; hades_find_disks && hades_drive_gate && mount_flash'
   has "returned 0" && has "how=asked" &&
     has "cannot tell that this drive is the one this computer started before: its boot partition or its storage is not a partition of this computer (boot=NFS=10.0.0.1:/srv disk=NFS=10.0.0.1:/st): a start from there cannot be proven, and is asked for every time." &&
     grep -q -x "mount_part NFS=10.0.0.1:/srv /flash ro,noatime" "$R/calls"
   check "32 a start that cannot be proven" $?
 
-  echo "33. Secure Boot and a list without entries: as before, no question; no list (no EFI variables): nothing asked of"
-  echo "    the kernel but the list"
+  echo "33. Secure Boot and a list without entries (another system can delete it): asked, with why; without Secure Boot"
+  echo "    as before; no list (no EFI variables): nothing asked, of a person or of the kernel but the list"
   laptop DMA-FQ; stick; drive 0; sb; echo now > "$R/when"
   run "$G"
-  has "returned 0" && has "how=chosen" && ! has "press Enter"
+  has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (this computer keeps no list yet of the drives that it starts (or it was deleted). This is asked once)" &&
+    ! has "returned" && no_flash_mount
   r1=$?
+  laptop DMA-FQ; stick; drive 0; sb; yes_; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=confirmed"
+  r3=$?
+  laptop DMA-FQ; stick; drive 0; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=chosen" && ! has "asked "
+  r4=$?
   laptop DMA-FQ; stick; sb; echo now > "$R/when"
   run "$G"
-  has "returned 0" && has "how=" && ! has "how=c" && ! has "press Enter" && [ "$(grep -c . "$R/drive-orders")" = 1 ] &&
+  has "returned 0" && has "how=" && ! has "how=c" && ! has "asked " && [ "$(grep -c . "$R/drive-orders")" = 1 ] &&
     grep -q -x entries "$R/drive-orders"
   r2=$?
-  [ $r1 = 0 ] && [ $r2 = 0 ]
-  check "33 no entries, no list ($r1 $r2)" $?
+  [ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ]
+  check "33 no entries, no list ($r1 $r2 $r3 $r4)" $?
 
   echo "34. Secure Boot, the storage proving the drive on another disk than the boot partition: asked every time"
-  laptop DMA-FQ; stick; second; sed -i '/sda2\|sdb1/d' "$R/blkid"; drive 1 sdb2; sb; key event0 28 1; echo now > "$R/when"
+  laptop DMA-FQ; stick; second; sed -i '/sda2\|sdb1/d' "$R/blkid"; drive 1 sdb2; sb; yes_; echo now > "$R/when"
   run "$G"
   has "returned 0" && has "boot=/dev/sda1 disk=/dev/sdb2 " && has "how=asked" &&
     has "its boot partition /dev/sda1 is not on the disk of its storage /dev/sdb2: a start from there cannot be proven, and is asked for every time"
@@ -940,7 +934,7 @@ cases() {
   echo "36. A list that the kernel has and cannot read (linux-9931: entries unreadable), asked for three times: with"
   echo "    Secure Boot, asked at the computer, and it says why; without it, as before; read at the second time, as a"
   echo "    list that reads; no EFI variables (entries no-efi): as before, nothing asked of the kernel but the list"
-  laptop DMA-FQ; stick; drive unreadable sda2; sb; key event0 28 1; echo now > "$R/when"
+  laptop DMA-FQ; stick; drive unreadable sda2; sb; yes_; echo now > "$R/when"
   run "$G"
   has "returned 0" && has "how=confirmed" &&
     has "LibreELEC Hades cannot tell that this drive is the one this computer started before: the list of the drives that this computer starts (its EFI variable HadesDrives) cannot be read." &&
@@ -954,16 +948,16 @@ cases() {
   r2=$?
   laptop DMA-FQ; stick; drive unreadable sda2; echo now > "$R/when"
   run "$G"
-  has "returned 0" && has "how=" && ! has "how=c" && ! has "press Enter" && ! grep -q '^check ' "$R/drive-orders" &&
+  has "returned 0" && has "how=" && ! has "how=c" && ! has "asked " && ! grep -q '^check ' "$R/drive-orders" &&
     grep -q -F "cannot be read: without Secure Boot, the drive is taken as before" "$R/said"
   r3=$?
   laptop DMA-FQ; stick; drive 1 sda2; echo 1 > "$R/drive-unreadable"; sb; echo now > "$R/when"
   run "$G"
-  has "returned 0" && has "how=proven" && ! has "press Enter" && [ "$(grep -c -x entries "$R/drive-orders")" = 2 ]
+  has "returned 0" && has "how=proven" && ! has "asked " && [ "$(grep -c -x entries "$R/drive-orders")" = 2 ]
   r4=$?
   laptop DMA-FQ; stick; drive no-efi; sb; echo now > "$R/when"
   run "$G"
-  has "returned 0" && has "how=" && ! has "how=c" && ! has "press Enter" && [ "$(grep -c . "$R/drive-orders")" = 1 ]
+  has "returned 0" && has "how=" && ! has "how=c" && ! has "asked " && [ "$(grep -c . "$R/drive-orders")" = 1 ]
   r5=$?
   [ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ] && [ $r5 = 0 ]
   check "36 a list that cannot be read ($r1 $r2 $r3 $r4 $r5)" $?
@@ -1052,10 +1046,10 @@ mutation 42 "the other partitions of the PC not looked at before" 's/^        \[
 mutation 43 "the drive that proves it not taken after the wait" 's/^  if \[ "\$fast" != drive \] \&\& ! { \[ -n "\$dsid" \] \&\& hades_drive_pick "\$dsid" "\$id"; }; then$/  if [ "$fast" != drive ]; then/'
 mutation 44 "two that prove it: the first taken" '/^hades_drive_pick() {$/,/^}$/s/^  \[ \$k = 1 \] || return 1$/  [ $k -ge 1 ] || return 1/'
 mutation 45 "a drive that proves nothing started without a yes" 's/^  if hades_drive_confirm "\$f" "\$s" "\$why"; then$/  if true; then/'
-mutation 46 "a key let go taken for a key pressed" 's/k = substr(\$0, i + 17, 8)$/k = substr($0, i + 17, 4) "baaa"/'
+mutation 46 "what hades-ask answers not looked at" 's/^  hades-ask \$HADES_DRIVE_ASK once$/  hades-ask $HADES_DRIVE_ASK once; true/'
 mutation 47 "a boot partition on another disk than its storage taken as proven" 's/^    elif \[ "\$(hades_disk_of_part "\$f")" != "\$(hades_disk_of_part "\$s")" \]; then$/    elif false; then/'
-mutation 48 "Secure Boot not asked about" 's/^  if \[ "\$HADES_DRIVE_SB" != yes \] || \[ "\$HADES_DRIVE_N" = 0 \]; then$/  if true; then/'
-mutation 49 "a list without entries taken as one with entries" 's/^  if \[ "\$HADES_DRIVE_SB" != yes \] || \[ "\$HADES_DRIVE_N" = 0 \]; then$/  if [ "$HADES_DRIVE_SB" != yes ]; then/'
+mutation 48 "Secure Boot not asked about" 's/^  if \[ "\$HADES_DRIVE_SB" != yes \]; then$/  if true; then/'
+mutation 49 "a list without entries not asked about" 's/^  if \[ "\$HADES_DRIVE_SB" != yes \]; then$/  if [ "$HADES_DRIVE_SB" != yes ] || [ "$HADES_DRIVE_N" = 0 ]; then/'
 mutation 50 "the kernel asked about whole disks too" 's/^    \[ -e "\$d\/partition" \] || continue$/    [ -e "$d\/dev" ] || continue/'
 mutation 51 "a USB disk taken for there before the kernel has read its partitions" 's/^      \[ "\$(cat "\$b\/size" 2>\/dev\/null)" = 0 \] || (: <"\$HADES_BOOT_DEV\/\${b##\*\/}") 2>\/dev\/null || rc=1$/      :/'
 mutation 52 "no look after the one that finds them all" 's/^  \[ "\$seen" = "\$HADES_USB_SEEN" \] || rc=1$/  :/'

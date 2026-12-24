@@ -1781,12 +1781,14 @@ hades_storage_on_flash_disk() {
 #   - Where two partitions prove it (a copy made sector by sector, with dd, carries the secret too), or none does, the
 #     rules of before decide (hades_flash_choose, hades_storage_choose: the partition that the PC started from, or a
 #     stop).
-#   - A drive that proves nothing (hades_drive_gate): with Secure Boot and a list that has entries, it starts only as a
-#     person at the computer says, with the initramfs alone (hades_drive_confirm); and so does, every time, a start that
-#     cannot be proven at all (its boot partition or its storage over the network, in a file, or not on one disk).
-#     Without Secure Boot, or with a list without entries, it is taken as before, and gets a secret before the seal
-#     (hades_drive_keep; in its first start, from fs-resize in the storage that it makes: hades_drive_first), as does
-#     one allowed at the computer.
+#   - A drive that proves nothing (hades_drive_gate): with Secure Boot, it starts only as a person at the computer says,
+#     with the initramfs alone (hades_drive_confirm); and so does, every time, a start that cannot be proven at all (its
+#     boot partition or its storage over the network, in a file, or not on one disk). Also where the list has no
+#     entries: the installers write the one of the drive when they set Secure Boot up, and another system of this
+#     computer can delete the list, so an empty one says nothing of the drive. (It is asked once then: an installation
+#     of before the list, or a firmware that did not let the installer write it.) Without Secure Boot it is taken as
+#     before. It gets a secret before the seal (hades_drive_keep; in its first start, from fs-resize in the storage that
+#     it makes: hades_drive_first), as does one allowed at the computer.
 # A start without a list (no EFI variables, a BIOS start, a kernel without the file) is as before. A list that the kernel
 # has and cannot read (a variable that is not a list, an error of the firmware) is not taken for none: with Secure Boot
 # the start is asked at the computer (hades_drive_gate).
@@ -1798,9 +1800,7 @@ HADES_DRIVE_IS=""
 HADES_DRIVE_ALL=""
 HADES_DRIVE_PROVEN=""
 HADES_DRIVE_HOW=""
-HADES_DRIVE_ASK=30
-HADES_INPUT_DIR=/dev/input
-HADES_KEYS_DIR=/tmp/.hades-keys
+HADES_DRIVE_ASK=60
 
 # the answer of the kernel to the order $1, one line
 hades_drive_order() {
@@ -1926,43 +1926,14 @@ hades_drive_about() {
   echo "${m:-model not known}, serial number ${s:-not known}, $z ($d${t:+, $t})"
 }
 
-# Whether a person at the computer pressed Enter (of a keyboard or of its keypad) or the power button within $1
-# seconds: the events of every input device of the kernel (struct input_event, 24 bytes: the time, then the type, the
-# code and the value; a key pressed is type 1 and value 1; Enter is 28, the Enter of the keypad 96, the power button
-# 116), read from the moment of the question on, by the busybox of the initramfs alone (dd, tr, awk)
-hades_drive_key() {
-  local t=$(($1 * 10)) e n=0 pids="" d=$HADES_KEYS_DIR x hit=1
-  rm -rf "$d"
-  mkdir -p "$d" || return 1
-  for e in "$HADES_INPUT_DIR"/event*; do
-    [ -e "$e" ] || continue
-    n=$((n + 1))
-    dd if="$e" of="$d/$n" bs=24 2>/dev/null &
-    pids="$pids $!"
-  done
-  while [ $t -gt 0 ]; do
-    for x in "$d"/*; do
-      [ -f "$x" ] || continue
-      # (each byte that matters to a letter, every other one to z: one line, 24 letters an event)
-      tr -c '\000\001\034\140\164' z <"$x" | tr '\000\001\034\140\164' abcde |
-        awk '{ for (i = 0; i + 24 <= length($0); i += 24) { k = substr($0, i + 17, 8)
-               if (k == "bacabaaa" || k == "badabaaa" || k == "baeabaaa") f = 1 } } END { exit !f }' &&
-        { hit=0; break 2; }
-    done
-    t=$((t - 1))
-    usleep 100000
-  done
-  [ -n "$pids" ] && kill $pids 2>/dev/null
-  rm -rf "$d"
-  return $hit
-}
-
 # A person at the computer allows the start of a drive that proves nothing ($1 its boot partition, $2 its storage, $3
 # why), with the initramfs alone: nothing of the drive is mounted, checked or run before it. The screen says what the
-# drive is (its disk, and its partitions with their PARTUUIDs) and why it is asked; Enter or the power button within
-# HADES_DRIVE_ASK seconds allows it.
+# drive is (its disk, and its partitions with their PARTUUIDs) and why it is asked; the power button of the computer, or
+# the arrows that the screen shows, within HADES_DRIVE_ASK seconds allow it (hades-ask: the power key or the Enter of a
+# device plugged into the computer do not, as whatever brought the drive could bring that too).
 hades_drive_confirm() {
   local p said=""
+  clear >/dev/console 2>/dev/null
   {
     echo
     echo "LibreELEC Hades cannot tell that this drive is the one this computer started before: $3."
@@ -1977,17 +1948,16 @@ hades_drive_confirm() {
     done
     [ -n "$1" ] && echo "  Boot partition: $1 (PARTUUID $(hades_partuuid "$1"))"
     [ -n "$2" ] && echo "  Storage: $2 (PARTUUID $(hades_partuuid "$2"))"
-    echo "If this is your LibreELEC Hades, press Enter, or the power button of the computer once, within $HADES_DRIVE_ASK seconds."
-    echo "Nothing on the drive runs before that."
-  } >&2
-  hades_drive_key "$HADES_DRIVE_ASK"
+    echo "If this is your LibreELEC Hades, allow it below. If you did not connect this drive, unplug it now. Nothing on it"
+    echo "runs before a yes."
+  } >/dev/console
+  hades-ask $HADES_DRIVE_ASK once
 }
 
 # The drive of this start, once it is chosen (boot= and disk= name its partitions by their device, hades_find_disks):
 # proven where its storage proves it and its boot partition is on that disk (HADES_DRIVE_HOW=proven). Otherwise, with
-# Secure Boot and a list with entries, a person at the computer allows the start or it stops (confirmed: the drive then
-# gets a secret; asked: a start that cannot be proven, asked again at the next); without them, as before (chosen: the
-# drive gets a secret).
+# Secure Boot, a person at the computer allows the start or it stops (confirmed: the drive then gets a secret; asked: a
+# start that cannot be proven, asked again at the next); without it, as before (chosen: the drive gets a secret).
 hades_drive_gate() {
   local f="" s="" fd p why how
   hades_drive_setup
@@ -2018,6 +1988,8 @@ hades_drive_gate() {
       why="its storage $s does not prove it (this computer has not started it before, its storage was made again, or it is a copy of a drive)"
       [ "$HADES_DRIVE_N" = unreadable ] &&
         why="the list of the drives that this computer starts (its EFI variable HadesDrives) cannot be read"
+      [ "$HADES_DRIVE_N" = 0 ] &&
+        why="this computer keeps no list yet of the drives that it starts (or it was deleted). This is asked once"
       how=confirmed
     elif [ "$(hades_disk_of_part "$f")" != "$(hades_disk_of_part "$s")" ]; then
       why="its boot partition $f is not on the disk of its storage $s: a start from there cannot be proven, and is asked for every time"
@@ -2029,7 +2001,7 @@ hades_drive_gate() {
   else
     why="its boot partition or its storage is not a partition of this computer (boot=$boot disk=${disk:-none}): a start from there cannot be proven, and is asked for every time"
   fi
-  if [ "$HADES_DRIVE_SB" != yes ] || [ "$HADES_DRIVE_N" = 0 ]; then
+  if [ "$HADES_DRIVE_SB" != yes ]; then
     [ "$how" = confirmed ] && HADES_DRIVE_HOW=chosen
     hades_seal_say "the drive is not proven ($why): taken as before${HADES_DRIVE_HOW:+, and given a secret before the seal}"
     return 0
@@ -2039,7 +2011,7 @@ hades_drive_gate() {
     hades_seal_say "the drive is not proven ($why): its start was allowed at the computer"
     return 0
   fi
-  hades_stop "nobody allowed at the computer the start of a drive that this computer cannot tell is its own ($why). If it is your LibreELEC Hades, start again and press Enter or the power button when asked; if it is not, unplug it and start again"
+  hades_stop "nobody allowed at the computer the start of a drive that this computer cannot tell is its own ($why). If it is your LibreELEC Hades, start again and allow it when asked; if it is not, unplug it and start again"
 }
 
 hades_find_disks() {

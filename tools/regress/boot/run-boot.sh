@@ -101,7 +101,7 @@
 #                when the PC started from a partition on a disk of its own (an NVMe, or a SATA disk neither on USB nor
 #                removable) and the storage is on that disk, on a /sys of files like the laptop of issue 35
 #                (flash_test.sh, with the busybox of the initramfs), and kernel.iommu_group_type_locked set once it is
-#                mounted, before /flash/post-flash.sh; each of its 53 mutations must fail a check
+#                mounted, before /flash/post-flash.sh; each of its 56 mutations must fail a check
 #   clockzone    (2.0) the time zone left at UTC on a computer whose clock keeps local time: zone_hint() of clock-measure
 #                (packages/sysutils/busybox/scripts) with the busybox of the image and time zones as POSIX TZ strings
 #                (clock_zone_test.sh: UTC with the clock 1 h ahead is said, 7 min or 0 is not, a zone with an offset
@@ -243,7 +243,7 @@
 #                signed again only with a yes at the computer, into the memory, and the restart into it; without the
 #                yes the new system stays; the journal of an older init; without Secure Boot as before;
 #                hades-flash-clear run before the seal only with Secure Boot, on the boot partition mounted once and
-#                read-only, once for its files as they are; each of its 20 mutations must fail a check
+#                read-only, once for its files as they are; each of its 25 mutations must fail a check
 #   powercut     (2.1) the power cut at every write of an update, of the return to the system of before and of a new GRUB
 #                (flash_cuts.py): the functions of the init and of update.sh run in QEMU (it needs KVM) on the kernel of
 #                the build folder, every write and every flush of the disk is logged, and the disk that each cut can
