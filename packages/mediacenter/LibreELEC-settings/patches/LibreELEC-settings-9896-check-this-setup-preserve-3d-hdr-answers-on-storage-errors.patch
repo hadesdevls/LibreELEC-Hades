@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:19:44 +0000
+Subject: [PATCH] check this setup: preserve 3D HDR answers on storage errors
+
+An unreadable file looked like a first run, so saving one answer
+could discard the answers for other displays. A failed write also
+tried to use the UI logger in a module that runs without Kodi.
+
+Only start from scratch when the file is missing. Use a temporary
+file in the same directory and discard it if the write fails. Let
+the UI log the error, show the existing warning and keep the result
+of the test in the summary.
+---
+ resources/lib/hades_check.py   | 21 +++++++++++++--------
+ resources/lib/hades_check_ui.py |  6 +++++-
+ 2 files changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/resources/lib/hades_check.py b/resources/lib/hades_check.py
+index 302923e..f52d679 100644
+--- a/resources/lib/hades_check.py
++++ b/resources/lib/hades_check.py
+@@ -1358,7 +1358,8 @@ def read_hdr3d(path=HDR3D_MEMORY):
+     try:
+         with open(path, encoding='utf-8', errors='replace') as f:
+             lines = f.read().split('\n')
+-    except OSError:
++    # Only the first run starts with an empty file. A failed read must stop the update.
++    except FileNotFoundError:
+         return []
+     kept = []
+     for line in lines:
+@@ -1378,17 +1379,21 @@ def remember_hdr3d(key, value, path=HDR3D_MEMORY):
+         return False
+     kept = [(k, v) for k, v in read_hdr3d(path) if k != key] + [(key, value)]
+     text = ''.join(f'{k}\t{v}\n' for k, v in kept[-HDR3D_LIMIT:])
+-    temporary = path + '.new'
++    folder = os.path.dirname(path) or '.'
++    fd, part = tempfile.mkstemp(prefix='.hdr3d.', dir=folder)
+     try:
+-        with open(temporary, 'w', encoding='utf-8', newline='\n') as f:
++        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+             f.write(text)
+             f.flush()
+             os.fsync(f.fileno())
+-        os.replace(temporary, path)
+-        _sync_folder(os.path.dirname(path))
+-    except OSError as e:
+-        log.log(f'check: what the card "3D: HDR" found could not be kept in {path}: {e}', log.ERROR)
+-        return False
++        os.replace(part, path)
++    except BaseException:
++        try:
++            os.remove(part)
++        except OSError:
++            pass
++        raise
++    _sync_folder(folder)
+     return dict(read_hdr3d(path)).get(key) == value
+ 
+ 
+diff --git a/resources/lib/hades_check_ui.py b/resources/lib/hades_check_ui.py
+index 4e3f2bc..2071f06 100644
+--- a/resources/lib/hades_check_ui.py
++++ b/resources/lib/hades_check_ui.py
+@@ -810,7 +810,11 @@ class CheckSetup:
+             self.check_abort()
+             answer = hc.HDR3D_ANSWERS[n] if 0 <= n < len(hc.HDR3D_ANSWERS) else None
+         verdict = hc.hdr3d_verdict(outcome, answer)
+-        kept = bool(verdict and key and hc.remember_hdr3d(key, verdict, hc.HDR3D_MEMORY))
++        try:
++            kept = bool(verdict and key and hc.remember_hdr3d(key, verdict, hc.HDR3D_MEMORY))
++        except OSError as e:
++            kept = False
++            log.log(f'check: could not save the HDR in 3D result: {e}', log.ERROR)
+         log.log(f'check: HDR in 3D: {outcome} on {key or "a display of no key"}; answer {answer}; kept '
+                 f'{verdict if kept else "nothing"}', log.INFO)
+         lines = hc.hdr3d_lines(outcome, layout, answer, verdict, kept, key)
