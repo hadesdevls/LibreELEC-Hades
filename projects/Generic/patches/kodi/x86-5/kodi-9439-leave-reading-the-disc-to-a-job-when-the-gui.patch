@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 24 Sep 2026 13:04:18 +0100
+Subject: [PATCH] [MediaManager] Leave reading the disc to a job when the GUI
+ polls.
+
+GUI labels ask for the disc's name, whether it is an audio CD and whether
+it has a Blu-ray playlist every frame. The drive state now comes from the
+cache, but the disc identity and TOC were still read inline whenever their
+caches missed - just after an arrival, after any device change cleared
+them, and each time a timed entry expired. On an AACS Blu-ray that read
+takes over a second, all of it on the GUI thread.
+
+Polling callers now answer from the cache, stale if need be, and have a
+job read the disc for the next poll. Only one job per drive is queued at
+a time. Explicit callers such as playback and ripping still read the disc
+themselves.
+
+(cherry picked from commit a0f6e219e758d62e2c11a94275da92f1ce455d6b)
+---
+ xbmc/guilib/guiinfo/SystemGUIInfo.cpp |  4 +-
+ xbmc/storage/MediaManager.cpp         | 49 +++++++++++++++++++++----
+ xbmc/storage/MediaManager.h           | 24 ++++++++++--
+ xbmc/test/TestMediaManager.cpp        | 53 ++++++++++++++++++++++++++-
+ 4 files changed, 116 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/guilib/guiinfo/SystemGUIInfo.cpp b/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
+index 4b210ff3ef5b5b0d58dba40244b9c6e70819d0c0..77f0df09548a73d0ca4dac85452537a48dfe96b9 100644
+--- a/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
+@@ -330,7 +330,7 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
+       return true;
+ #ifdef HAS_OPTICAL_DRIVE
+     case SYSTEM_DVD_LABEL:
+-      value = CServiceBroker::GetMediaManager().GetDiskLabel();
++      value = CServiceBroker::GetMediaManager().GetDiskLabel("", true);
+       return true;
+ #endif
+     case SYSTEM_ALARM_POS:
+@@ -610,7 +610,7 @@ bool CSystemGUIInfo::GetBool(bool& value,
+       if (CServiceBroker::GetMediaManager().IsDiscInDrive())
+       {
+         const std::shared_ptr<MEDIA_DETECT::CCdInfo> pCdInfo{
+-            CServiceBroker::GetMediaManager().GetCdInfo("", true)};
++            CServiceBroker::GetMediaManager().GetCdInfo("", true, true)};
+         value =
+             pCdInfo && (pCdInfo->IsAudio(1) || pCdInfo->IsCDExtra(1) || pCdInfo->IsMixedMode(1));
+       }
+diff --git a/xbmc/storage/MediaManager.cpp b/xbmc/storage/MediaManager.cpp
+index c61e381d3d1bcdf3d8c618d775c1e6c6fe8900e3..e7773c1a2c263115d1132885eb60c33cf1c25477 100644
+--- a/xbmc/storage/MediaManager.cpp
++++ b/xbmc/storage/MediaManager.cpp
+@@ -648,14 +648,14 @@ bool CMediaManager::IsDiscInDrive(const std::string& devicePath)
+ #endif
+ }
+ 
+-bool CMediaManager::IsAudio(const std::string& devicePath, bool allowCachedFailure)
++bool CMediaManager::IsAudio(const std::string& devicePath, bool allowCachedFailure, bool polling)
+ {
+ #ifdef HAS_OPTICAL_DRIVE
+ #ifdef TARGET_WINDOWS
+   if (!IsOpticalDrivePresent())
+     return false;
+ 
+-  const std::shared_ptr<CCdInfo> pCdInfo{GetCdInfo(devicePath, allowCachedFailure)};
++  const std::shared_ptr<CCdInfo> pCdInfo{GetCdInfo(devicePath, allowCachedFailure, polling)};
+   if (pCdInfo && pCdInfo->IsAudio(1))
+     return true;
+ 
+@@ -887,7 +887,8 @@ void CMediaManager::ResetDriveCaches(const std::string& devicePath)
+ 
+ #ifdef HAS_OPTICAL_DRIVE
+ std::shared_ptr<CCdInfo> CMediaManager::GetCdInfo(const std::string& devicePath,
+-                                                  bool allowCachedFailure)
++                                                  bool allowCachedFailure,
++                                                  bool polling)
+ {
+ #ifdef TARGET_WINDOWS
+   if (!IsOpticalDrivePresent())
+@@ -911,6 +912,20 @@ std::shared_ptr<CCdInfo> CMediaManager::GetCdInfo(const std::string& devicePath,
+       if (allowCachedFailure && unavailable != m_cdInfoUnavailable.end() &&
+           std::chrono::steady_clock::now() < unavailable->second)
+         return {};
++
++      if (polling)
++      {
++        if (m_cdInfoFilling.insert(strDevice).second)
++          CServiceBroker::GetJobManager()->Submit(
++              [this, strDevice]()
++              {
++                GetCdInfo(strDevice);
++                std::unique_lock lock(m_muAutoSource);
++                m_cdInfoFilling.erase(strDevice);
++              },
++              CJob::PRIORITY_HIGH);
++        return {};
++      }
+       generation = m_cdInfoGeneration;
+     }
+ 
+@@ -989,7 +1004,8 @@ bool CMediaManager::RemoveCdInfo(const std::string& devicePath)
+   return false;
+ }
+ 
+-CMediaManager::DiscInfoCacheEntry CMediaManager::GetCachedDiscInfo(const std::string& mediaPath)
++CMediaManager::DiscInfoCacheEntry CMediaManager::GetCachedDiscInfo(const std::string& mediaPath,
++                                                                   bool polling)
+ {
+ #if defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
+   uint64_t generation{0};
+@@ -998,6 +1014,20 @@ CMediaManager::DiscInfoCacheEntry CMediaManager::GetCachedDiscInfo(const std::st
+     const auto cached{m_mapDiscInfo.find(mediaPath)};
+     if (cached != m_mapDiscInfo.end() && std::chrono::steady_clock::now() < cached->second.expires)
+       return cached->second;
++
++    if (polling)
++    {
++      if (m_discInfoFilling.insert(mediaPath).second)
++        CServiceBroker::GetJobManager()->Submit(
++            [this, mediaPath]()
++            {
++              GetCachedDiscInfo(mediaPath);
++              std::unique_lock lock(m_discInfoSection);
++              m_discInfoFilling.erase(mediaPath);
++            },
++            CJob::PRIORITY_HIGH);
++      return cached != m_mapDiscInfo.end() ? cached->second : DiscInfoCacheEntry{};
++    }
+     generation = m_discInfoGeneration;
+   }
+ #endif
+@@ -1054,7 +1084,7 @@ void CMediaManager::CacheDiscInfo(const std::string& mediaPath,
+ }
+ #endif
+ 
+-std::string CMediaManager::GetDiskLabel(const std::string& devicePath)
++std::string CMediaManager::GetDiskLabel(const std::string& devicePath, bool polling)
+ {
+ #ifdef TARGET_WINDOWS_STORE
+   return ""; // GetVolumeInformationW nut support in UWP app
+@@ -1068,7 +1098,7 @@ std::string CMediaManager::GetDiskLabel(const std::string& devicePath)
+   if (GetDriveStatus(mediaPath) != DriveState::CLOSED_MEDIA_PRESENT)
+     return "";
+ 
+-  return GetCachedDiscInfo(mediaPath).label;
++  return GetCachedDiscInfo(mediaPath, polling).label;
+ #else
+   return MEDIA_DETECT::CDetectDVDMedia::GetDVDLabel();
+ #endif
+@@ -1130,7 +1160,7 @@ bool CMediaManager::HasMediaBlurayPlaylist(const std::string& devicePath)
+     return m_hasBlurayPlaylist == HasBlurayPlaylist::YES;
+ 
+   const std::string mediaPath{TranslateDevicePath(devicePath)};
+-  UTILS::DISCS::DiscInfo info{GetCachedDiscInfo(mediaPath).info};
++  UTILS::DISCS::DiscInfo info{GetCachedDiscInfo(mediaPath, true).info};
+ #ifdef TARGET_WINDOWS
+   // Let the timed identification cache retry before remembering that no playlist exists.
+   if (info.empty())
+@@ -1138,6 +1168,11 @@ bool CMediaManager::HasMediaBlurayPlaylist(const std::string& devicePath)
+ #endif
+   if (!info.empty() && info.type == UTILS::DISCS::DiscType::BLURAY)
+   {
++#ifdef TARGET_WINDOWS
++    // GetDiskUniqueId() reads the TOC, so leave that to a job and ask again once it is cached
++    if (!GetCdInfo("", true, true))
++      return false;
++#endif
+     const std::string blurayPath{GetDiskUniqueId()};
+     CVideoDatabase db;
+     if (db.Open())
+diff --git a/xbmc/storage/MediaManager.h b/xbmc/storage/MediaManager.h
+index 1e7a0fa11977018a56568f7cb1c08e1150a8ccad..bb1ddafa49ce7dc896540151ea9db1f2a2fd6a17 100644
+--- a/xbmc/storage/MediaManager.h
++++ b/xbmc/storage/MediaManager.h
+@@ -79,8 +79,12 @@ public:
+   /*! \brief Whether the disc in a drive is an audio CD
+    * \param allowCachedFailure Allow GUI polling to reuse a recent failed TOC read on Windows.
+    *        Explicit actions such as ripping must leave this false so they read the disc again.
++   * \param polling For GUI polling on Windows - answer from the cache alone while a job reads
++   *        the disc
+    */
+-  bool IsAudio(const std::string& devicePath = "", bool allowCachedFailure = false);
++  bool IsAudio(const std::string& devicePath = "",
++               bool allowCachedFailure = false,
++               bool polling = false);
+   bool HasOpticalDrive();
+   std::string TranslateDevicePath(const std::string& devicePath, bool bReturnAsDevice=false);
+   DriveState GetDriveStatus(const std::string& devicePath = "");
+@@ -124,11 +128,18 @@ public:
+ #ifdef HAS_OPTICAL_DRIVE
+   /*! \brief Get the disc TOC, reusing successful reads.
+    * \param allowCachedFailure Allow GUI polling to reuse a recent failed read on Windows.
++   * \param polling For GUI polling on Windows - answer from the cache alone while a job reads
++   *        the disc
+    */
+   std::shared_ptr<MEDIA_DETECT::CCdInfo> GetCdInfo(const std::string& devicePath = "",
+-                                                   bool allowCachedFailure = false);
++                                                   bool allowCachedFailure = false,
++                                                   bool polling = false);
+   bool RemoveCdInfo(const std::string& devicePath = "");
+-  std::string GetDiskLabel(const std::string& devicePath = "");
++  /*! \brief The name to show for the disc in a drive
++   * \param polling For GUI polling on Windows - answer from the cache alone while a job reads
++   *        the disc
++   */
++  std::string GetDiskLabel(const std::string& devicePath = "", bool polling = false);
+   std::string GetDiskUniqueId(const std::string& devicePath="");
+   bool HasMediaBlurayPlaylist(const std::string& devicePath = "");
+ 
+@@ -308,9 +319,10 @@ private:
+    * Reading a disc is slow - it can spin the drive up and, for a Blu-ray, load libaacs - so
+    * everything that needs to identify a disc shares the one read.
+    * \param mediaPath The drive holding the disc (eg. "D:")
++   * \param polling Answer from the cache alone, even when expired, while a job reads the disc
+    * \return What the disc reported, and the name to show for it
+    */
+-  DiscInfoCacheEntry GetCachedDiscInfo(const std::string& mediaPath);
++  DiscInfoCacheEntry GetCachedDiscInfo(const std::string& mediaPath, bool polling = false);
+   /*! Disc identity per drive, read from the disc itself - see GetDiskLabel */
+   std::map<std::string, DiscInfoCacheEntry> m_mapDiscInfo;
+   /*! Removable drives at the last storage change, so a drive that has since gone can be forgotten */
+@@ -363,6 +375,10 @@ private:
+       m_muAutoSource like m_mapCdInfo - see GetCdInfo */
+   std::map<std::string, std::chrono::steady_clock::time_point> m_cdInfoUnavailable;
+   uint64_t m_cdInfoGeneration{0};
++  /*! Drives a job is reading for GUI polling, so only one is submitted per drive. Guarded by
++      m_muAutoSource for the TOC and m_discInfoSection for the disc identity */
++  std::set<std::string> m_cdInfoFilling;
++  std::set<std::string> m_discInfoFilling;
+ #endif
+ #ifdef HAVE_LIBBLURAY
+   HasBlurayPlaylist m_hasBlurayPlaylist{HasBlurayPlaylist::UNKNOWN};
+diff --git a/xbmc/test/TestMediaManager.cpp b/xbmc/test/TestMediaManager.cpp
+index 7b236acdf3130d80c2c36ee387ece2aa5f1cf50d..9d1ecb6b57026ca553bd81d15026324ba0646cdc 100644
+--- a/xbmc/test/TestMediaManager.cpp
++++ b/xbmc/test/TestMediaManager.cpp
+@@ -124,6 +124,8 @@ protected:
+     return m_manager.m_mapDiscInfo.contains(mediaPath);
+   }
+   auto ReadCachedDiscInfo() { return m_manager.GetCachedDiscInfo(DEVICE_PATH); }
++  auto PollCachedDiscInfo() { return m_manager.GetCachedDiscInfo(DEVICE_PATH, true); }
++  std::string CachedDiscLabel() const { return m_manager.m_mapDiscInfo.at(DEVICE_PATH).label; }
+ #ifdef HAVE_LIBBLURAY
+   auto PlaylistStatus() const { return m_manager.m_hasBlurayPlaylist; }
+ #endif
+@@ -205,6 +207,27 @@ protected:
+     }
+     FAIL() << "The refresh never finished";
+   }
++  /*! Let the job queued for a polling miss read the disc, so the cache can then be inspected */
++  void WaitForFill()
++  {
++    const auto deadline{Clock::now() + std::chrono::seconds(10)};
++    while (Clock::now() < deadline)
++    {
++      bool filling{false};
++      {
++        std::unique_lock lock(m_manager.m_muAutoSource);
++        filling = !m_manager.m_cdInfoFilling.empty();
++      }
++      {
++        std::unique_lock lock(m_manager.m_discInfoSection);
++        filling = filling || !m_manager.m_discInfoFilling.empty();
++      }
++      if (!filling)
++        return;
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    FAIL() << "The read never finished";
++  }
+   /*! Run what a job posted to the application thread, which nothing pumps in the test binary,
+       until the drive reaches a generation */
+   void WaitForGeneration(const std::string& devicePath, uint64_t generation)
+@@ -278,6 +301,15 @@ TEST_F(TestMediaManager, ExpiredDiscInfoIsReadAgain)
+   EXPECT_NE(ReadCachedDiscInfo().label, "Stale label");
+ }
+ 
++TEST_F(TestMediaManager, PollingAnswersFromExpiredDiscInfoWhileAJobReadsIt)
++{
++  SeedDiscInfo("Stale label", Clock::now() - std::chrono::seconds(1));
++
++  EXPECT_EQ(PollCachedDiscInfo().label, "Stale label");
++  WaitForFill();
++  EXPECT_NE(CachedDiscLabel(), "Stale label");
++}
++
+ TEST_F(TestMediaManager, ResetRejectsInFlightDiscIdentification)
+ {
+   const auto generation{DiscInfoGeneration()};
+@@ -322,12 +354,31 @@ TEST_F(TestMediaManager, OnlyPollingReusesCachedTocFailure)
+   EXPECT_LE(FailureExpiry(), Clock::now() + std::chrono::seconds(30));
+ }
+ 
++TEST_F(TestMediaManager, PollingLeavesTheTocReadToAJob)
++{
++  std::thread::id reader;
++  ReadTocWith(
++      [&reader]
++      {
++        reader = std::this_thread::get_id();
++        return SomeToc();
++      });
++
++  EXPECT_EQ(m_manager.GetCdInfo(DEVICE_PATH, true, true), nullptr);
++  WaitForFill();
++  EXPECT_EQ(m_tocReads, 1);
++  EXPECT_NE(reader, std::this_thread::get_id());
++  EXPECT_NE(m_manager.GetCdInfo(DEVICE_PATH, true, true), nullptr);
++  EXPECT_EQ(m_tocReads, 1);
++}
++
+ TEST_F(TestMediaManager, ExpiredTocFailureIsReadAgain)
+ {
+   ReadTocWith(NoToc);
+   SeedCachedFailure(DEVICE_PATH, Clock::now() - std::chrono::seconds(1));
+ 
+-  EXPECT_EQ(m_manager.GetCdInfo(DEVICE_PATH, true), nullptr);
++  EXPECT_EQ(m_manager.GetCdInfo(DEVICE_PATH, true, true), nullptr);
++  WaitForFill();
+   EXPECT_EQ(m_tocReads, 1);
+   EXPECT_GT(FailureExpiry(), Clock::now());
+ }
