@@ -502,6 +502,12 @@ Picture subtitles: PGS (Blu-ray) and VobSub (DVD), not text subtitles. A picture
 | --- | --- | --- |
 | Depth of subtitles and menus over 3D video (`subtitles.hadesstereodepth`) | Automatic | For a 3D video that carries no depth for its subtitles: MV-HEVC (spatial video, 3D films for the Vision Pro), side by side, top and bottom, and 3D Blu-ray video without plane offsets. Automatic (the default): Hades measures how near the nearest thing in the picture is where the subtitles are shown, and puts each subtitle just in front of it, so that nothing in the picture stands out in front of the text. A subtitle never jumps while it is shown, only comes forward smoothly where something comes nearer, and never comes nearer than a comfortable limit. The menus and the player information drawn over the video are placed the same way as they open, and stay where they are while open. The depth set below (Stereoscopic 3D depth of subtitles) is added in front of the measured one. Fixed: subtitles at the depth set below alone, and the menus at the skin's depth, as in Kodi. The plane offsets of a 3D Blu-ray always come first. Measured only with a 3D output that draws each eye as a picture of its own (side by side, top and bottom, frame packing), not with anaglyph. Applies at once. See [how-it-works.md](how-it-works.md#subtitles-and-menus-where-the-video-gives-no-depth). Expert. |
 
+## Media > Pictures
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Play the clip of moving photos (`pictures.hadesmotionphotos`) | On | Many phones save a clip of a few seconds with a photo (Live Photo, Motion Photo). When you look at your photos one by one, the clip plays once, with its sound. A slideshow shows the photo only. When disabled, the clip never plays, and the video of a Live Photo is listed beside its photo. |
+
 ## In the player: video settings
 
 | Setting | Default | What it does |
