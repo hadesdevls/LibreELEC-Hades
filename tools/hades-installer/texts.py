@@ -393,6 +393,10 @@ def entries_of(uses):
     return found, strays
 
 
+# (nobody is told that their PC, their drive or their display is no good for this: it is said what they get, or what to do)
+AWAY = re.compile(r"incompatib|not compatible|unsupported|not supported|(does not|doesn't|will not|won't) work (on|with|in)\b", re.I)
+
+
 def check_sources(found):
     problems = []
     for e in found.values():
@@ -405,6 +409,8 @@ def check_sources(found):
                     raise Problem('a text that starts or ends with a space or a line break (it belongs outside it)')
                 if not k:
                     raise Problem('an empty text')
+                if AWAY.search(k):
+                    raise Problem('a text that sends a person away')
                 if tokens(k)[1]:
                     raise Problem('a brace that is not part of a marker')
             kinds = {u.kind for u in e.uses}

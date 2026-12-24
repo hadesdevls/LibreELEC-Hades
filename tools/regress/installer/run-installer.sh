@@ -8,6 +8,7 @@
 #            text of the two installers written whole in its call, the catalogs of the languages and the markers of every
 #            translation, the TEXTS of the installer for Linux; and each mutant of texts-mutants/ (a text that is not
 #            written whole, T(variable), in the file named in it) must fail it, with the number of problems written in it
+#            text (T(variable)), and one that sends a person away ("not supported"), must fail too
 #   cards    cards_check.py: what each installer knows of the graphics cards (CARDS; Card.Of of PcLook.cs) is the same for
 #            every device number of every maker, and which of them send Dolby Vision, HDR and HDR10+ over HDMI; one number
 #            of a range changed must fail it
