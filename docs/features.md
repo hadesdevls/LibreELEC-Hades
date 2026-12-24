@@ -374,6 +374,22 @@ Since 3.0, four more things, none of which touches native Dolby Vision:
 
 How it is done, and how far it is from the exact result: [The picture by hand](how-it-works.md#the-picture-by-hand).
 
+**A film whose black is grey.** Some films were made with their black too light, and no scene of them is ever truly dark. *A film whose black is grey* (off by default) learns the black of the film over several minutes and many scenes, and then lowers it at a cut. A scene in fog stays as it is, because nothing is learned from one scene, and it all goes back at once if a darker picture appears. The film's window says what it has found: still learning, a true black with nothing to take out, or lowered.
+
+**Subtitles that are part of the picture.** Where HDR10 is mapped scene by scene, a bright subtitle burnt into the film no longer decides how the whole scene is mapped, so the picture does not change when a line comes and goes.
+
+### The shape of your screen
+
+**What it does.** Tell Hades the shape of your screen, and everything goes inside it: the film, whole and as large as it can be, without the black bars it carries; the menus; the subtitles; the photographs. Choose 2.00, 2.20, 2.35, 2.37, 2.40, or type your own number. Say whether the screen is in the middle of the picture that the projector sends, at the top or at the bottom, and hide each edge on its own where a frame covers it. A film that changes shape from scene to scene stays inside in every scene.
+
+**You would want it** with a projector and a screen wider than 16:9 that does not have a lens memory for each shape, or with a screen whose edges are covered.
+
+**The film is always whole.** Nothing of it is cut: at an edge that you hide, the film becomes a little smaller. A subtitle that the film carries in its black bar is seen and kept too. 3D works the same, in each eye.
+
+**Where it does not act.** Native Dolby Vision goes out bit for bit, so that film stays where it is, and the menus and subtitles go inside. To fit the film as well, choose HDR10 in *Dolby Vision output (this video)* while it plays. The window and Hades in your browser say it.
+
+**Where.** *Settings > System > Picture calibration > The shape of your screen*. *Adjust it over the picture* opens a small window with the same values, also in the video settings while a film plays, so that you see it move. Each display keeps its own.
+
 ### Test patterns
 
 **What it does.** Plays calibration patterns made by LibreELEC Hades in SDR (BT.709, 1920x1080, 8 bits), HDR10 (PQ, BT.2020, 3840x2160, 10 bits) or Dolby Vision (profile 8.1): PLUGE, black and white clipping, a gray ramp, gray windows from black to white, window sizes, and the primary and secondary colors. They play as a video, through the same path as your videos, and every sample is coded without loss, so the player decodes exactly the codes in each pattern's name. *Dolby Vision black* has PLUGE, black clipping and steps near black from 0.005 to 1 cd/m², mastered for 4000 cd/m², so that a TV maps them and applies *Black adjustment (Dolby Vision)*.
