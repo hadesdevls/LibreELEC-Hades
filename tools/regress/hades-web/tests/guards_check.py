@@ -105,5 +105,10 @@ check(re.search(r'if \(May\(level, order\.op\) && !OnlyLooks\(order\.op\)\)\s*Pu
                 r'const std::vector<InFront> front = InFrontNow\(\);', perform),
       'notice: the first order of a phone puts it away, before what is in front is looked at')
 
+# What comes next, once the film was stopped: the player forgets its place in the list, and it is not to begin again
+places = functions('xbmc/network/hadesweb/WebLibrary.cpp')['NextAt'][0][1]
+check('g_played = {at,' in places and re.search(r'return there \? g_played\.at \+ 1 : 0;', places),
+      'queue: a film that was stopped is not what comes next')
+
 print(f'{"FAILED" if failed else "PASSED"}: {failed} failed of {total} checks')
 sys.exit(failed != 0)
