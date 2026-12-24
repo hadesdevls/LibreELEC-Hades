@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 24 Nov 2026 12:15:14 +0000
+Subject: [PATCH] [VideoPlayer] Don't skip the paused drain on a stale
+ OUTPUT_AGAIN
+
+GENERAL_RESET, GENERAL_FLUSH and GENERAL_STREAMCHANGE release
+m_picture.videoBuffer but leave m_outputSate as it was. If it was
+OUTPUT_AGAIN, the check added in 959fd9b5ae took that as a picture
+waiting for a render buffer and didn't drain the decoder. A refused
+packet was then retried every 1 ms again while paused.
+
+Check for the picture as well, as the timeout branch already does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 159754cef71c4dc043e7d82e4317f5c5fbf7c5b0)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 79be84fb41b4b5a8809af7b3115c155de479885b..52623e604c2a4ff672f1d8350377f83690af8077 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -773,7 +773,8 @@ void CVideoPlayerVideo::Process()
+         // the timeout branch does not take decoder output while paused, without this the
+         // packet would be retried every 1 ms
+         if (m_speed == DVD_PLAYSPEED_PAUSE && !m_processInfo.IsFrameAdvance() &&
+-            m_syncState == IDVDStreamPlayer::SYNC_INSYNC && m_outputSate != OUTPUT_AGAIN)
++            m_syncState == IDVDStreamPlayer::SYNC_INSYNC &&
++            !(m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer))
+           ProcessDecoderOutput(frametime, pts);
+       }
+     }
