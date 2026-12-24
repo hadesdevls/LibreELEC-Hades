@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 1 Dec 2026 22:13:43 +0000
+Subject: [PATCH] [Bluray] Take HDR10+ as FFmpeg's decoders take it for a file
+
+The Blu-ray parser marked a stream as HDR10+ for any ITU-T T.35 message
+with Samsung's country and provider codes, in a prefix or a suffix SEI.
+The scan of the same stream in a file follows FFmpeg's decoders, which
+take SMPTE ST 2094-40 application 4 from a prefix SEI only, and only
+when libavutil reads the metadata.
+
+Use the same rule through ReadT35() and Hdr10PlusParses(), at any
+position in the SEI unit, and only from a unit whose header FFmpeg's
+decoder reads: without the forbidden bit, of a layer below 63 and a
+temporal id plus 1 above 0. Give the T.35 parser only its message's
+payload rather than the rest of the unit. Dolby Vision detection is
+unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5fca89eed480d2ef91f4bc392239353761ff9599)
+
+Hades: the same change; the message is told and given to libavutil in the
+parser itself, as utils/BitStream/ItuT35.h is not in this tree.
+---
+ xbmc/filesystem/bluray/M2TSParser.cpp   | 55 +++++++++++++----
+ xbmc/filesystem/test/TestM2TSParser.cpp | 78 +++++++++++++++++++++++++
+ 2 files changed, 121 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/filesystem/bluray/M2TSParser.cpp b/xbmc/filesystem/bluray/M2TSParser.cpp
+index 36b003b40da56e12308409091ddb4149c2e74b2d..831075fa4a80ea439341642264d18dbd51c8e343 100644
+--- a/xbmc/filesystem/bluray/M2TSParser.cpp
++++ b/xbmc/filesystem/bluray/M2TSParser.cpp
+@@ -34,6 +34,12 @@
+ 
+ #include <fmt/format.h>
+ 
++extern "C"
++{
++#include <libavutil/hdr_dynamic_metadata.h>
++#include <libavutil/mem.h>
++}
++
+ namespace XFILE
+ {
+ namespace
+@@ -1625,22 +1631,40 @@ bool ParseH264SPS(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamI
+   return true;
+ }
+ 
+-bool ParseITUT35UserData(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamInfo)
++//! Whether an ITU-T T.35 message is HDR10+ metadata that libavutil reads, as FFmpeg's decoders ask
++bool Hdr10PlusParses(const std::span<std::byte>& buffer)
+ {
+-  if (unsigned int length{static_cast<unsigned int>(buffer.size())}; length < 3)
++  // United States, Samsung, provider oriented code 1, application 4 (SMPTE ST 2094-40)
++  constexpr std::array<uint8_t, 6> HDR10_PLUS{0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04};
++  const std::span<const uint8_t> data{reinterpret_cast<const uint8_t*>(buffer.data()),
++                                      buffer.size()};
++  if (data.size() <= HDR10_PLUS.size() ||
++      !std::ranges::equal(data.first(HDR10_PLUS.size()), HDR10_PLUS))
+     return false;
+ 
+-  unsigned int countryCode{GetByte(buffer, 0)};
+-  unsigned int providerCode{GetWord(buffer, 1)};
++  AVDynamicHDRPlus* metadata{av_dynamic_hdr_plus_alloc(nullptr)};
++  const auto payload{data.subspan(HDR10_PLUS.size())};
++  const bool parses{metadata &&
++                    av_dynamic_hdr_plus_from_t35(metadata, payload.data(), payload.size()) >= 0};
++  av_free(metadata);
++  return parses;
++}
++
++bool ParseITUT35UserData(const std::span<std::byte>& buffer,
++                         bool prefixSei,
++                         TSVideoStreamInfo* streamInfo)
++{
++  if (buffer.size() < 3)
++    return false;
+ 
+-  // HDR10+ detection
+-  // Country code 0xB5 (USA) + provider code for HDR10+
+-  if (countryCode == 0xB5 && providerCode == 0x003C)
++  // HDR10+ detection, as FFmpeg's decoders take it for a file: SMPTE ST 2094-40 from a prefix SEI,
++  // whose metadata libavutil reads
++  if (prefixSei && Hdr10PlusParses(buffer))
+     streamInfo->hdr10Plus = true;
+ 
+   // Dolby Vision detection via ITU-T T.35
+   // Country code 0xB5 (USA) + Dolby provider codes
+-  if (countryCode == 0xB5 && providerCode == 0x003B)
++  if (GetByte(buffer, 0) == 0xB5 && GetWord(buffer, 1) == 0x003B)
+     streamInfo->dolbyVision = true;
+ 
+   return true;
+@@ -1672,7 +1696,7 @@ void CheckPayloadForDolbyVision(const std::span<std::byte>& buffer,
+     streamInfo->dolbyVision = true;
+ }
+ 
+-bool ParseSEI(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamInfo)
++bool ParseSEI(const std::span<std::byte>& buffer, bool prefixSei, TSVideoStreamInfo* streamInfo)
+ {
+   unsigned int length{static_cast<unsigned int>(buffer.size())};
+   if (length < 2)
+@@ -1715,7 +1739,8 @@ bool ParseSEI(const std::span<std::byte>& buffer, TSVideoStreamInfo* streamInfo)
+       }
+       case SEI_PAYLOAD_REGISTERED_ITU_T_T35:
+       {
+-        ParseITUT35UserData(buffer.subspan(offset), streamInfo);
++        ParseITUT35UserData(buffer.subspan(offset, std::min(payloadSize, length - offset)),
++                            prefixSei, streamInfo);
+         break;
+       }
+       default:
+@@ -1876,7 +1901,7 @@ void ProcessNALUnit(std::vector<std::byte>& unit,
+           ParseH264SPS(unit, streamInfo);
+           break;
+         case H264_NAL_SEI:
+-          ParseSEI(unit, streamInfo);
++          ParseSEI(unit, true, streamInfo);
+           break;
+         default:
+           break;
+@@ -1890,8 +1915,14 @@ void ProcessNALUnit(std::vector<std::byte>& unit,
+           break;
+         case H265_NAL_SEI_PREFIX:
+         case H265_NAL_SEI_SUFFIX:
+-          ParseSEI(unit, streamInfo);
++        {
++          // HDR10+ is taken from a prefix SEI unit FFmpeg's decoder reads, one without the
++          // forbidden bit, of a layer below 63 and a temporal id plus 1 above 0
++          const bool decoderReads{(header & 0x8000) == 0 && GetBits(header, 9, 6) != 63 &&
++                                  (header & 0x07) != 0};
++          ParseSEI(unit, nal_unit_type == H265_NAL_SEI_PREFIX && decoderReads, streamInfo);
+           break;
++        }
+         case DOLBY_VISION_RPU:
+           if (header == DOLBY_VISION_RPU_HEADER)
+             streamInfo->dolbyVision = true;
+diff --git a/xbmc/filesystem/test/TestM2TSParser.cpp b/xbmc/filesystem/test/TestM2TSParser.cpp
+index 75724ac9b01204ad2e89139777f4d69ff316fa56..abf94defd9db07e171ba7fd65a79b7358afc6fff 100644
+--- a/xbmc/filesystem/test/TestM2TSParser.cpp
++++ b/xbmc/filesystem/test/TestM2TSParser.cpp
+@@ -597,3 +597,81 @@ TEST(TestM2TSParser, DTSCoreWithTruncatedExtension)
+   EXPECT_EQ(audio->seen, 2u);
+   EXPECT_TRUE(audio->completed);
+ }
++
++namespace
++{
++// clang-format off
++// FATE's hevc/hdr10_plus_h265_sample.hevc (https://fate-suite.ffmpeg.org): the HDR10+ metadata of
++// its prefix SEI, from the country code on
++const std::vector<uint8_t> HDR10PLUS_T35 = {
++    0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x40, 0x00, 0x0C, 0x80, 0x1A,
++    0x18, 0x0B, 0x36, 0x05, 0x50, 0x00, 0x7F, 0xA4, 0x08, 0x00, 0x78, 0x28,
++    0x2D, 0xF0, 0x50, 0x03, 0xFC, 0xC8, 0x01, 0x19, 0x90, 0x14, 0xF2, 0x58,
++    0x19, 0x02, 0xD0, 0x1C, 0xEA, 0xF8, 0x1E, 0x7B, 0x18, 0x2D, 0xF0, 0x01,
++    0x40, 0x00, 0x00, 0x24, 0x66, 0x33, 0x53, 0x36, 0x6A, 0x00, 0x99, 0xAC,
++    0xDC, 0xCF, 0x9A, 0x40,
++};
++// clang-format on
++
++// SEI messages: an ITU-T T.35 one, and mastering display colour volume (type 137) of 24 bytes
++std::vector<uint8_t> T35Message(const std::vector<uint8_t>& t35)
++{
++  std::vector<uint8_t> message{0x04, static_cast<uint8_t>(t35.size())};
++  message.insert(message.end(), t35.begin(), t35.end());
++  return message;
++}
++std::vector<uint8_t> MasteringDisplayMessage()
++{
++  std::vector<uint8_t> message{0x89, 0x18};
++  message.insert(message.end(), 24, 0x10);
++  return message;
++}
++
++// Whether the parser takes an HEVC clip of one SEI unit of these messages for HDR10+
++bool IsHdr10Plus(const std::vector<uint8_t>& header,
++                 const std::vector<std::vector<uint8_t>>& messages)
++{
++  std::vector<uint8_t> rbsp;
++  for (const auto& message : messages)
++    rbsp.insert(rbsp.end(), message.begin(), message.end());
++  rbsp.push_back(0x80);
++
++  CClipBuilder clip({{ENCODING_TYPE::VIDEO_HEVC, VIDEO_PID}});
++  clip.AddPES(VIDEO_PID, MakeNal(header, rbsp));
++
++  StreamMap streams;
++  EXPECT_TRUE(CTempDisc().GetStreams(clip.Finish(), streams));
++  const auto* video{GetVideo(streams, VIDEO_PID)};
++  EXPECT_NE(video, nullptr);
++  return video && video->hdr10Plus;
++}
++
++const std::vector<uint8_t> PREFIX_SEI{0x4E, 0x01};
++const std::vector<uint8_t> SUFFIX_SEI{0x50, 0x01};
++} // namespace
++
++TEST(TestM2TSParser, Hdr10PlusIsTakenAsFromAFile)
++{
++  // As FFmpeg's decoders take it for the same stream in a file: from a prefix SEI, at any position
++  EXPECT_TRUE(IsHdr10Plus(PREFIX_SEI, {T35Message(HDR10PLUS_T35)}));
++  EXPECT_TRUE(IsHdr10Plus(PREFIX_SEI, {MasteringDisplayMessage(), T35Message(HDR10PLUS_T35)}));
++
++  // not from a suffix SEI
++  EXPECT_FALSE(IsHdr10Plus(SUFFIX_SEI, {T35Message(HDR10PLUS_T35)}));
++
++  // nor from a prefix SEI whose header FFmpeg's decoder rejects: of temporal id plus 1 of 0, with
++  // the forbidden bit, or of layer 63
++  EXPECT_FALSE(IsHdr10Plus({0x4E, 0x00}, {T35Message(HDR10PLUS_T35)}));
++  EXPECT_FALSE(IsHdr10Plus({0xCE, 0x01}, {T35Message(HDR10PLUS_T35)}));
++  EXPECT_FALSE(IsHdr10Plus({0x4F, 0xF9}, {T35Message(HDR10PLUS_T35)}));
++
++  // nor another of Samsung's applications
++  std::vector<uint8_t> t35{HDR10PLUS_T35};
++  t35[5] = 0x05;
++  EXPECT_FALSE(IsHdr10Plus(PREFIX_SEI, {T35Message(t35)}));
++
++  // nor metadata libavutil doesn't read: here, without processing windows
++  t35 = HDR10PLUS_T35;
++  t35[7] = 0x00;
++  EXPECT_FALSE(IsHdr10Plus(PREFIX_SEI, {T35Message(t35)}));
++}
