@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# installer_qemu.sh <build> [d1|tools]: the installer for Linux of the tree (tools/hades-installer-linux) in QEMU, against
+# installer_qemu.sh <build> [d1|tools|move]: the installer for Linux of the tree (tools/hades-installer-linux) in QEMU, against
 # the image of a build (<build> = the path of its files without the extension: <build>.img.gz, .kernel and .tar). No
 # disk of this PC is touched: the drives are files in the work folder. With d1, D1 alone (below): it needs nothing but
-# the image, and is what the image of a build has to pass. With tools, T alone.
+# the image, and is what the image of a build has to pass. With tools, T alone; with move, M alone.
 #   A  LibreELEC Hades started from a virtual disk (virtio, the disk of the system), with a second one (virtio) that
 #      holds the installer, the image and the update file, and an empty USB drive of 4 GiB (usb-storage on an EHCI
 #      controller: on qemu-xhci, the OVMF_CODE_4M of Ubuntu 26.04 answered "Not Found" for the same drive). The
@@ -50,15 +50,22 @@
 #      content. The same by the half that the window starts (tools_client.py), which does nothing on a drive that is not the
 #      one that was shown. "remove" takes the two partitions out of the second drive, and its other one has not changed;
 #      with another word it does nothing; and it leaves the first drive without LibreELEC Hades.
+#   M  LibreELEC Hades from the virtual disk (automount off) and two USB drives, the second one larger. The image is written
+#      to the first one with a space for films (--films), a file is put in it, and the drive is left as after its first
+#      start. In another start, "move" as it is typed: refused to the disk of the system and to the drive that it comes
+#      from; cancelled by another name; and to the second drive, with the space for films of the first one mounted, which is
+#      let go. The second drive has three partitions, "check" finds it whole, fsck.exfat and e2fsck find nothing in it, and the
+#      file is the same; the first one, read on this side, has not changed by a byte. "remove" then takes LibreELEC Hades off
+#      the second one, and its space for films stays, with the file.
 # One VM at a time; refuses with less than 8 GB available. Writes only under $REGRESS_WORK/installer-qemu.
 # Settings: REGRESS_OVMF_CODE and REGRESS_OVMF_VARS (default /usr/share/OVMF/OVMF_CODE_4M.fd and OVMF_VARS_4M.fd).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
 rg_init installer-qemu
-B=${1:?usage: installer_qemu.sh <build: the path of its .img.gz, .kernel and .tar without the extension> [d1|tools]}
+B=${1:?usage: installer_qemu.sh <build: the path of its .img.gz, .kernel and .tar without the extension> [d1|tools|move]}
 ONLY=${2:-}
-case $ONLY in '' | d1 | tools) ;; *) rg_fail "usage: installer_qemu.sh <build> [d1|tools]" ;; esac
+case $ONLY in '' | d1 | tools | move) ;; *) rg_fail "usage: installer_qemu.sh <build> [d1|tools|move]" ;; esac
 INST=$HERE/../../hades-installer-linux/LibreELEC-Hades-Installer.py
 CODE=${REGRESS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 VARS=${REGRESS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
@@ -167,6 +174,24 @@ mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && sleep 5 && cat /
 : t-remove; printf 'REMOVE\n' | $I --lang en remove --to sda
 : t-after; sleep 2; $I --lang en check --to sda; grep ' sda' /proc/partitions; blkid /dev/sda1; which mkfs.exfat; $I --lang en list | grep -A4 '^/dev/sda'
 EOF
+# (M: sda is the first USB drive, sdb the second)
+cat > m.cmd << EOF
+mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && sleep 5 && cat /proc/partitions
+: m-write; printf 'CONTINUE\nsda\n' | $I --lang en write /storage/inst/$IMG --films 10 --to sda
+: m-film; mkdir -p /tmp/f && mount -t exfat /dev/sda3 /tmp/f && head -c 70000000 /dev/urandom > '/tmp/f/A film.mkv' && sha256sum '/tmp/f/A film.mkv' | cut -d' ' -f1 && umount /tmp/f
+: m-fresh; printf 'sdb\n' | $I --lang en move --from sda --to sdb
+: m-started; mkdir -p /tmp/s && mount /dev/sda2 /tmp/s && rm /tmp/s/.please_resize_me && mkdir /tmp/s/.kodi && echo mine > /tmp/s/.kodi/mine && umount /tmp/s
+EOF
+cat > n.cmd << EOF
+mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && sleep 5 && cat /proc/partitions
+: n-system; printf 'vda\n' | $I --lang en move --from sda --to vda
+: n-itself; printf 'sda\n' | $I --lang en move --from sda --to sda
+: n-no; printf 'sdx\n' | $I --lang en move --from sda --to sdb; r=\$?; grep ' sdb' /proc/partitions; exit \$r
+: n-move; mkdir -p /tmp/f /var/media/Films && mount -t exfat -o ro /dev/sda3 /var/media/Films; printf 'sdb\n' | $I --lang en move --from sda --to sdb; r=\$?; grep -c '^/dev/sda' /proc/mounts; exit \$r
+: n-after; echo 3 > /proc/sys/vm/drop_caches; grep ' sdb' /proc/partitions; fsck.exfat -n /dev/sdb3 && e2fsck -fn /dev/sdb2 && $I --lang en check --to sdb
+: n-film; mkdir -p /tmp/s && mount -t exfat -o ro /dev/sdb3 /tmp/f && sha256sum '/tmp/f/A film.mkv' | cut -d' ' -f1 && umount /tmp/f && mount -o ro /dev/sdb2 /tmp/s && cat /tmp/s/.kodi/mine && umount /tmp/s
+: n-remove; printf 'REMOVE\n' | $I --lang en remove --to sdb; r=\$?; grep ' sdb' /proc/partitions; mount -t exfat -o ro /dev/sdb3 /tmp/f && sha256sum '/tmp/f/A film.mkv' | cut -d' ' -f1 && umount /tmp/f; exit \$r
+EOF
 cat > run.sh << 'EOF'
 while IFS= read -r line; do
   case $line in '' | '#'*) continue ;; esac
@@ -181,7 +206,7 @@ t=$(sed -n 's/.* hadestest=\([a-z]*\).*/\1/p' /proc/cmdline)
 [ -n "$t" ] && ( sh /storage/.config/run.sh "/storage/.config/$t.cmd" > /dev/ttyS1 2>&1; poweroff ) &
 EOF
 debugfs -w -R "mkdir /.config" p2.img > /dev/null 2>&1 || true
-for f in autostart.sh run.sh a.cmd c.cmd e.cmd t.cmd; do debugfs -w -R "write $f /.config/$f" p2.img > /dev/null; done
+for f in autostart.sh run.sh a.cmd c.cmd e.cmd t.cmd m.cmd n.cmd; do debugfs -w -R "write $f /.config/$f" p2.img > /dev/null; done
 dd if=p2.img of=vm.img bs=1M oflag=seek_bytes seek=$((start * 512)) conv=notrunc status=none
 rm -f p2.img
 bootuuid=$(blkid -p -o value -s UUID --offset $(( $(field vm.img 1 start) * 512 )) vm.img 2> /dev/null)
@@ -394,6 +419,58 @@ if [ "$ONLY" = tools ]; then
   exit 0
 fi
 
+# case_move: M
+case_move() {
+  local L=m.log film before
+  rm -f first.img second.img
+  truncate -s 12G first.img
+  truncate -s 13G second.img
+  # ok <name of the command> <its exit status> <text that it has to say>... <what is expected>
+  ok() {
+    local n=$1 rc=$2 x good=0
+    shift 2
+    [ "$(rc_of $L ": $n;")" = "$rc" ] || good=1
+    while [ $# -gt 1 ]; do x=$1; shift; has $L ": $n;" "$x" || good=1; done
+    expect $good "M: $1"
+  }
+  DRIVES="first.img:serial=HADESUSB0001 second.img:serial=HADESUSB0002" vm m kernel "hadestest=m systemd.mask=udevil-mount@.service"
+  wait_vm m 1200
+  grep -q '^== done' $L; expect $? "M: every command of the first start ran ($(tail -n 1 $L))"
+  ok m-write 0 'written and read back, identical' "the image is written to the first drive, with a space for films"
+  ok m-film 0 "a film is put in its space for films"
+  film=$(out_of $L ': m-film;' | grep -E '^[0-9a-f]{64}$')
+  ok m-fresh 1 'has not started yet' "a drive that never started is not moved, and it says what to do"
+  ok m-started 0 "the first drive is left as after its first start"
+  before=$(sha256sum < first.img)
+  L=n.log
+  DRIVES="first.img:serial=HADESUSB0001 second.img:serial=HADESUSB0002" vm n kernel "hadestest=n systemd.mask=udevil-mount@.service"
+  wait_vm n 1500
+  grep -q '^== done' $L; expect $? "M: every command of the second start ran ($(tail -n 1 $L))"
+  [ "$(cat m.log n.log | grep -c 'Traceback')" = 0 ]; expect $? "M: no command broke"
+  ok n-system 1 'cannot be written' "a move to the disk of the system is refused"
+  ok n-itself 1 'It is the drive that you move from' "... and one to the drive that it moves from"
+  ok n-no 1 'Cancelled. Nothing was written.' "another name than that of the drive: nothing is done"
+  [ "$(out_of $L ': n-no;' | grep -c ' sdb')" = 1 ]; expect $? "M: ... and the second drive has nothing on it"
+  ok n-move 0 'written and read back, identical' 'Hades is on the other disk, with everything' "LibreELEC Hades moves to the second drive"
+  [ "$(out_of $L ': n-move;' | grep -xE '[0-9]+')" = 0 ]; expect $? "M: the space for films that was mounted is let go, and nothing of the first drive is mounted after it"
+  ok n-after 0 'Everything is in its place' "the second drive: fsck.exfat, e2fsck and check find it whole"
+  [ "$(out_of $L ': n-after;' | grep -c ' sdb[123]$')" = 3 ]; expect $? "M: ... with its three partitions"
+  [ -n "$film" ] && has $L ': n-film;' "$film" && has $L ': n-film;' mine; expect $? "M: ... the film and a file of the storage are the same"
+  [ "$(sha256sum < first.img)" = "$before" ]; expect $? "M: the first drive has not changed by a byte"
+  sfdisk --verify second.img > m-second.log 2>&1; expect $? "M: the two copies of the table of the second drive are whole ($(tail -n 1 m-second.log))"
+  ok n-remove 0 'Your space for films stays, with what it holds.' 'LibreELEC Hades is removed' "$film" "remove: LibreELEC Hades goes, and the space for films stays, with the film"
+  [ "$(out_of $L ': n-remove;' | grep ' sdb' | awk '{ print $4 }' | tr '\n' ' ')" = 'sdb sdb3 ' ]; expect $? "M: ... the only partition of that drive"
+  rm -f first.img second.img
+}
+if [ "$ONLY" = move ]; then
+  echo "== M $(date -u +%T)"
+  case_move
+  echo "== end $(date -u +%T): $FAILS failed"
+  rm -f vm.img usb.img img.raw data.img
+  [ $FAILS = 0 ] && echo "ALL PASSED" || echo "FAILED: $FAILS"
+  exit 0
+fi
+
 # ---- A
 echo "== A $(date -u +%T)"
 vm a kernel "hadestest=a systemd.mask=udevil-mount@.service"
@@ -511,6 +588,10 @@ echo "== T $(date -u +%T)"
 rm -f usb.img
 truncate -s 4G usb.img
 case_tools
+
+# ---- M
+echo "== M $(date -u +%T)"
+case_move
 echo "== end $(date -u +%T): $FAILS failed"
 rm -f vm.img usb.img usb-a.img img.raw data.img
 [ $FAILS = 0 ] && echo "ALL PASSED" || echo "FAILED: $FAILS"

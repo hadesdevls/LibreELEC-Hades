@@ -45,7 +45,13 @@
 #            sb-update-device: the drive that was confirmed; sector-*: a disk of sectors of 4096 bytes; policy-half*:
 #            a policy published in part; chosen-*: what a person chose of the other systems, which a repair keeps;
 #            answers-*: what is answered in Leave it ready, its limits, its place in the image and the log; copy-*: the
-#            copy of the settings, its password, its reading back and what a stop leaves)
+#            copy of the settings, its password, its reading back and what a stop leaves; films-*: the space for films;
+#            move-*: Hades moved to another disk, its identifiers, its menus and what a stop leaves)
+#   moved    the space for films and the move to another disk, checked with programs of others (moved_test.py: sgdisk,
+#            e2fsprogs, and the exfatprogs of the system tree of REGRESS_LE_BUILD): the partition table, the file systems,
+#            every file, the menus, and the first drive as it was, between USB and a disk inside the PC, with blocks of
+#            1 KiB, with a storage that had grown, and with films in clusters of another size; NOT-RUN without
+#            REGRESS_LE_BUILD
 #   raidinfo tools/hades-raid-info/hades-raid-info.py, which reads how the RAID of an AMD motherboard describes itself, on
 #            disks that are files (raid_info_test.py): it opens them to read only and reads the three areas that it says; the
 #            marks and numbers of a description come out, and no name, serial number or text of the disks; and it says which
@@ -63,7 +69,9 @@
 #            (linux-a: User-Mode Linux with HOSTFS, EFI_PARTITION, VFAT_FS and EXT4_FS)
 # The installer writes nothing outside the folder of its self-test, and the tests no drive. In QEMU against an image
 # (installer_qemu.sh, not a stage): it writes a USB drive that is then started, and updates it; and it refuses a drive
-# of sectors of 4096 bytes, and a drive put in the place of the one that was confirmed.
+# of sectors of 4096 bytes, and a drive put in the place of the one that was confirmed. And (moved_qemu.py,
+# not a stage) a drive with a space for films started for the first time and again, then moved to an NVMe disk and to a larger
+# USB drive and started there. The vectors of the two installers for a move are written by mk-move-vectors.py.
 # usage: run-installer.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Writes only under $REGRESS_WORK/installer.
 set -uo pipefail
@@ -284,4 +292,16 @@ stage_besideuml() {
   rg_rm "$T"
 }
 
-rg_main "texts cards host image outside same mutants raidinfo beside besideuml" "$@"
+# the space for films and the move to another disk, with programs of others (moved_test.py)
+stage_moved() {
+  local T=$RG_W/moved L=$RG_W/logs/moved.log v system=${REGRESS_LE_BUILD:-}/image/system
+  [ -x "$system/usr/sbin/fsck.exfat" ] || { rg_item moved NOT-RUN "no fsck.exfat: REGRESS_LE_BUILD is not set, or has no system tree"; return 0; }
+  rg_fresh "$T"
+  take "$T" || { rg_item moved FAILED "no installer"; return 1; }
+  rg_log "$L" python3 -I "$HERE/moved_test.py" "$T/inst.py" "$system" "$T/work"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item moved "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
+  rg_rm "$T"
+}
+
+rg_main "texts cards host image outside same mutants moved raidinfo beside besideuml" "$@"
