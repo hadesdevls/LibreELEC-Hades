@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mykyta Bozhenko <21245729+cheeeee@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:18:07 -0500
+Subject: [PATCH] [guilib] Fix InfoBool race and per-item cache poisoning
+
+InfoAssociativeGroup::Evaluate reordered its children (push_front +
+erase) while evaluating, which is unsafe when evaluation happens on
+more than one thread and allocated a list node on every reorder.
+Keep the children in a std::vector and evaluate them in order without
+modifying them.
+
+InfoBool::Get also stored the result of a per-item evaluation in the
+shared m_value, so a later Get() without an item in the same frame
+returned the per-item result. Replace InfoBool::Update() with a private
+Evaluate() returning bool so per-item evaluations return their result
+directly without reading or writing m_value.
+(cherry picked from commit a2d540ed257ce8045d71dbbca9745076819bf18b)
+
+Hades: only the per-item part, by keeping the cached value. In this tree
+another thread already evaluates a condition without changing anything of
+it, and the application's thread keeps the reordering of its parts.
+---
+ cmake/treedata/common/tests.txt            |  1 +
+ xbmc/interfaces/info/InfoBool.h            |  8 ++++-
+ xbmc/interfaces/info/test/CMakeLists.txt   |  3 ++
+ xbmc/interfaces/info/test/TestInfoBool.cpp | 40 ++++++++++++++++++++++
+ 4 files changed, 51 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/interfaces/info/test/CMakeLists.txt
+ create mode 100644 xbmc/interfaces/info/test/TestInfoBool.cpp
+
+diff --git a/cmake/treedata/common/tests.txt b/cmake/treedata/common/tests.txt
+index ca4696437e4be6b62ab2dbbc122605a5b4cb2fc6..3f992efb2865130345deb6bc3603f5fabf51e94d 100644
+--- a/cmake/treedata/common/tests.txt
++++ b/cmake/treedata/common/tests.txt
+@@ -39,6 +39,7 @@ xbmc/input/test                   test/input
+ xbmc/input/keyboard/test          test/input/keyboard
+ xbmc/input/keymaps/test           test/input/keymaps
+ xbmc/interfaces/test              test/interfaces
++xbmc/interfaces/info/test         test/interfaces/info
+ xbmc/interfaces/json-rpc/test     test/jsonrpc
+ xbmc/interfaces/python/test       test/python
+ xbmc/music/tags/test              test/music_tags
+diff --git a/xbmc/interfaces/info/InfoBool.h b/xbmc/interfaces/info/InfoBool.h
+index 935cdfa5b6b159149eef1b5c7b292daf21663618..030896a970285e8a6964ab4663f53ce0b936cccc 100644
+--- a/xbmc/interfaces/info/InfoBool.h
++++ b/xbmc/interfaces/info/InfoBool.h
+@@ -12,6 +12,7 @@
+ 
+ #include <memory>
+ #include <string>
++#include <utility>
+ 
+ class CGUIListItem;
+ class CGUIInfoManager;
+@@ -43,8 +44,13 @@ public:
+     if (!KODI::GUILIB::GUIINFO::CGUIInfoThread::MayChange()) [[unlikely]]
+       return Evaluate(contextWindow, item);
+     if (item && m_listItemDependent)
++    {
++      // Per-item results must not replace the value cached for Get(ctx, nullptr)
++      const bool cached = m_value;
+       Update(contextWindow, item);
+-    else if (m_refreshCounter != m_parentRefreshCounter || m_refreshCounter == 0)
++      return std::exchange(m_value, cached);
++    }
++    if (m_refreshCounter != m_parentRefreshCounter || m_refreshCounter == 0)
+     {
+       Update(contextWindow, nullptr);
+       m_refreshCounter = m_parentRefreshCounter;
+diff --git a/xbmc/interfaces/info/test/CMakeLists.txt b/xbmc/interfaces/info/test/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..69c2e184d99daef607a485674c48afa20261972e
+--- /dev/null
++++ b/xbmc/interfaces/info/test/CMakeLists.txt
+@@ -0,0 +1,3 @@
++set(SOURCES TestInfoBool.cpp)
++
++core_add_test_library(info_interface_test)
+diff --git a/xbmc/interfaces/info/test/TestInfoBool.cpp b/xbmc/interfaces/info/test/TestInfoBool.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3dc234740fb84c15a9e05cd0cb51b05c8709a40a
+--- /dev/null
++++ b/xbmc/interfaces/info/test/TestInfoBool.cpp
+@@ -0,0 +1,40 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "guilib/GUIListItem.h"
++#include "interfaces/info/InfoBool.h"
++
++#include <gtest/gtest.h>
++
++using namespace INFO;
++
++namespace
++{
++class CTestInfoBool : public InfoBool
++{
++public:
++  explicit CTestInfoBool(unsigned int& refreshCounter) : InfoBool("test", 0, refreshCounter)
++  {
++    m_listItemDependent = true;
++  }
++
++  void Update(int, const CGUIListItem* item) override { m_value = item != nullptr; }
++};
++} // namespace
++
++TEST(TestInfoBool, ItemEvaluationDoesNotPoisonCachedValue)
++{
++  unsigned int refreshCounter = 1;
++  CTestInfoBool info(refreshCounter);
++
++  EXPECT_FALSE(info.Get(0));
++
++  const CGUIListItem item;
++  EXPECT_TRUE(info.Get(0, &item));
++  EXPECT_FALSE(info.Get(0));
++}
