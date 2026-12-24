@@ -1,0 +1,406 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 18 Dec 2026 02:53:33 +0000
+Subject: [PATCH] [Bluray] Count a menu shown outside the top menu title as a
+ menu
+
+A played playlist only counted as a menu in the top menu title. A disc
+whose main menu is an ordinary title, with a long playlist behind its
+buttons, had that playlist taken as the movie. Stopping in the movie
+chosen from the menu then saved the menu playlist, marked watched, as
+a main playlist other than the last one played is taken as finished.
+
+A playlist that shows an HDMV menu other than its pop-up menu is now a
+menu, whenever that menu opens. BD-J doesn't report its pop-up menus, so
+its titles are left as they were. Playlists played before the first
+menu are taken as warnings and trailers, so on a disc that plays a
+possible main title before any menu, later menus are left uncounted as
+before, and that title stays the main one. A menu left open into the
+next playlist counts there too, as libbluray reports nothing when that
+playlist loads its menu graphics at once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8fa94df50bed14cf56ffc388d9ef7999ba64fa25)
+
+Hades: the same change; the player is told of the menu as this tree does,
+and the tests give the stream a player.
+---
+ .../DVDInputStreams/DVDInputStream.cpp        |   2 -
+ .../DVDInputStreams/DVDInputStream.h          |   4 +
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  45 +++-
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  10 +
+ .../test/TestDVDInputStreamBluray.cpp         | 202 ++++++++++++++++++
+ 5 files changed, 260 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+index cd0b6274df96dbed5fe035106ed85969783fc6d5..f8d26b6dc53709ae414dec1db29f6e621e3f3f43 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+@@ -183,8 +183,6 @@ CDVDInputStream::UpdateState CDVDInputStream::UpdateItemFromPlaylistDetails(
+   ProcessMenuPlaylists(playedPlaylists, mainTitlePlayed);
+ 
+   // Decide if main title ever played
+-  // 5 minutes was chosen to exclude short menu clips and trailers/warnings etc.
+-  static constexpr std::chrono::minutes MIN_PLAYLIST_DURATION{5min};
+   if (mainTitlePlayed)
+   {
+     mainTitlePlayed = [&playedPlaylists]
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+index 07b592c932780a156abbd84448cb86fd9865709d..04d0e86bcd0d8a6886b1f964a0562fd8e1e403ed 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+@@ -272,6 +272,10 @@ public:
+     CStreamDetails details;
+   };
+ 
++  //! Only a longer playlist/title can be the main title. 5 minutes was chosen to exclude short menu
++  //! clips and trailers/warnings etc.
++  static constexpr std::chrono::minutes MIN_PLAYLIST_DURATION{5};
++
+   /*!
+   \brief Function shared with DVDInputStreamBluray (for Blurays) and DVDInputStreamNavigator (for DVDs) to save playlist/title details
+   \param playedPlaylists vector of played playlists/titles to update
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 2077dd871f1dcfc0fec66e9fe0475706d84fa4f9..d8443bc935473d26798dbec188ba353cd237a671 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -776,6 +776,33 @@ void CDVDInputStreamBluray::TellUserChoice()
+   }
+ }
+ 
++void CDVDInputStreamBluray::MarkMenuPlaylist()
++{
++  // BD-J doesn't report its pop-up menus, so only an HDMV title's menus count
++  if (!m_title || m_title->bdj)
++    return;
++
++  // The menu can open after its playlist was recorded
++  std::unique_lock lock(m_statesLock);
++  const bool playlistRecorded{m_titleInfo && !m_playedPlaylists.empty() &&
++                              m_playedPlaylists.back().playlist ==
++                                  static_cast<int>(m_titleInfo->playlist)};
++
++  // Playlists played before the first menu are taken as warnings and trailers, so once a possible
++  // main title has played without a menu, later menus aren't counted
++  const auto before{playlistRecorded ? std::prev(m_playedPlaylists.end())
++                                     : m_playedPlaylists.end()};
++  if (std::none_of(m_playedPlaylists.begin(), before,
++                   [](const PlaylistInformation& p) { return p.inMenu; }) &&
++      std::any_of(m_playedPlaylists.begin(), before,
++                  [](const PlaylistInformation& p) { return p.duration > MIN_PLAYLIST_DURATION; }))
++    return;
++
++  m_menuPlaylist = true;
++  if (playlistRecorded)
++    m_playedPlaylists.back().inMenu = true;
++}
++
+ void CDVDInputStreamBluray::ProcessEvent() {
+ 
+   // Hades (point 32): a change of what plays ends a still also where its event is taken here, by
+@@ -930,6 +957,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
+     // Hades: the background plane lies behind the video, which now covers it
+     SetBackgroundVisible(false);
+     m_playlist = m_event.param;
++    m_menuPlaylist = false;
+     FreeTitleInfo();
+     m_titleInfo = bd_get_playlist_info(m_bd, m_playlist, m_angle);
+     m_playItem = 0;
+@@ -1056,9 +1084,19 @@ void CDVDInputStreamBluray::ProcessEvent() {
+     m_menu = (m_event.param != 0);
+     if (!m_menu)
+       m_isInMainMenu = false;
++    else if (!m_popupMenu)
++      MarkMenuPlaylist();
+     m_player->OnDiscNavResult(&m_event.param, BD_EVENT_MENU);
+     break;
+ 
++  case BD_EVENT_POPUP:
++    CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_POPUP {}", m_event.param);
++    m_popupMenu = (m_event.param != 0);
++    // A menu that replaces a pop-up menu is reported open before the pop-up menu ends
++    if (!m_popupMenu && m_menu)
++      MarkMenuPlaylist();
++    break;
++
+   case BD_EVENT_IDLE:
+     KODI::TIME::Sleep(100ms);
+     break;
+@@ -3120,10 +3158,15 @@ void CDVDInputStreamBluray::SaveCurrentState(const CStreamDetails& details)
+   if (!m_titleInfo)
+     return;
+ 
++  // libbluray reports a menu only when it opens or closes, so a playlist that follows one with a
++  // menu open, and loads its own menu graphics at once, reports nothing
++  if (m_menu && !m_popupMenu && !m_menuPlaylist)
++    MarkMenuPlaylist();
++
+   // Details for this playlist
+   SavePlaylistDetails(m_playedPlaylists, m_startWatchTime,
+                       {.playlist = static_cast<int>(m_titleInfo->playlist),
+-                       .inMenu = m_isInMainMenu,
++                       .inMenu = m_isInMainMenu || m_menuPlaylist,
+                        .duration = std::chrono::milliseconds(GetTotalTime()),
+                        .details = details});
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 22c6121a19ff00500017696cd45504beda8ca703..af92de505eef57fd65e1770cb6860c8ed76e38bc 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -488,6 +488,12 @@ protected:
+   uint32_t m_angle = 0;
+   bool m_menu = false;
+   bool m_isInMainMenu = false;
++  //! The loaded menu is a pop-up menu. libbluray reports this only when it changes, also across
++  //! playlists.
++  bool m_popupMenu = false;
++  //! The playlist counts as a menu in any title: it has shown an HDMV menu other than its pop-up,
++  //! and the disc hadn't so far played a possible main title without any menu
++  bool m_menuPlaylist = false;
+   // Hades: written by the overlay callbacks (BD-J's on the JVM's graphics thread), read by the
+   // player and the GUI
+   std::atomic<bool> m_hasOverlay{false};
+@@ -692,6 +698,10 @@ protected:
+     std::vector<PlaylistInformation> m_playedPlaylists;
+     CCriticalSection m_statesLock;
+ 
++    //! Count the playlist as a menu, as it shows a menu other than its pop-up, unless the disc has
++    //! so far played a possible main title and no menu
++    void MarkMenuPlaylist();
++
+     //! Hades: what Read() has returned since the disc was opened, in bytes
+     uint64_t m_readPos{0};
+     //! Hades: where the bytes of each play item begin in that (a playlist played directly; in
+diff --git a/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
+index 3db47a4bd2ff03731ffbb7cff15a184a03abe428..0e20c57a8340e13855fee18a41f7e5025fa27be3 100644
+--- a/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
+@@ -6,15 +6,22 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "FileItem.h"
+ #include "cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h"
++#include "cores/VideoPlayer/IVideoPlayer.h"
++#include "utils/Variant.h"
+ 
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <initializer_list>
++#include <optional>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+ 
++using namespace std::chrono_literals;
++
+ namespace
+ {
+ // A playlist as libbluray describes it, each clip being a play item and its stream number table
+@@ -78,6 +85,71 @@ private:
+   std::vector<BLURAY_CLIP_INFO> m_clips;
+   BLURAY_TITLE_INFO m_title{};
+ };
++
++constexpr const char* DISC_PATH{"/movies/Film/BDMV/index.bdmv"};
++
++class TestDiscPlayer : public IVideoPlayer
++{
++public:
++  int OnDiscNavResult(void* pData, int iMessage) override { return 0; }
++  void GetVideoResolution(unsigned int& width, unsigned int& height) override {}
++};
++
++TestDiscPlayer discPlayer;
++
++// A Blu-ray played through its menu, starting at a two hour playlist of an HDMV or BD-J title,
++// given libbluray's events directly
++class TestMenuStream : public CDVDInputStreamBluray
++{
++public:
++  TestMenuStream(bool bdj, uint32_t playlist)
++    : CDVDInputStreamBluray(&discPlayer, CFileItem{DISC_PATH, false})
++  {
++    m_titleObject.bdj = bdj ? 1 : 0;
++    m_title = &m_titleObject;
++    m_playlistInfo.playlist = playlist;
++    m_playlistInfo.duration = 2ULL * 60 * 60 * 90000;
++    m_titleInfo = &m_playlistInfo;
++  }
++
++  // Not libbluray's to free
++  ~TestMenuStream() override { m_titleInfo = nullptr; }
++
++  void Event(uint32_t event, uint32_t param)
++  {
++    m_event.event = event;
++    m_event.param = param;
++    ProcessEvent();
++  }
++
++  // As BD_EVENT_PLAYLIST does, which needs a disc to read the playlist from
++  void ChangePlaylist(uint32_t playlist, std::chrono::minutes duration)
++  {
++    m_playlistInfo.playlist = playlist;
++    m_playlistInfo.duration = static_cast<uint64_t>(duration.count()) * 60 * 90000;
++    m_menuPlaylist = false;
++  }
++
++  // As the player does when it opens the playlist's demuxer
++  void RecordPlaylist() { SaveCurrentState({}); }
++
++  bool PlaylistIsAMenu() const { return m_menuPlaylist; }
++
++  // The playlist the disc is saved as having played when stopped, if a main title played
++  std::optional<int> PlaylistSavedAtStop()
++  {
++    CFileItem item{DISC_PATH, false};
++    item.GetVideoInfoTag();
++    bool closed{true};
++    if (UpdateItemFromSavedStates(item, 600000.0, closed) == UpdateState::NOT_PLAYED)
++      return {};
++    return item.GetProperty("bluray_playlist").asInteger32();
++  }
++
++private:
++  BLURAY_TITLE m_titleObject{};
++  BLURAY_TITLE_INFO m_playlistInfo{};
++};
+ } // namespace
+ 
+ TEST(TestDVDInputStreamBluray, StreamTheStreamNumberTableDoesNotListIsNotPresented)
+@@ -153,3 +225,133 @@ TEST(TestDVDInputStreamBluray, OnlyAudioAndSubtitleStreamsAreChecked)
+   EXPECT_TRUE(playlist.Presents(0x1800)); // text subtitles
+   EXPECT_TRUE(playlist.Presents(0x1a00)); // secondary audio
+ }
++
++TEST(TestDVDInputStreamBluray, MenuOutsideTheTopMenuTitleMakesItsPlaylistAMenu)
++{
++  TestMenuStream stream{false, 120};
++  stream.Event(BD_EVENT_MENU, 1);
++  stream.RecordPlaylist();
++
++  // Only a menu played
++  EXPECT_FALSE(stream.PlaylistSavedAtStop().has_value());
++}
++
++TEST(TestDVDInputStreamBluray, MenuOpenedAfterItsPlaylistWasRecordedMakesItAMenu)
++{
++  TestMenuStream stream{false, 120};
++  stream.RecordPlaylist();
++  stream.Event(BD_EVENT_MENU, 1);
++
++  EXPECT_FALSE(stream.PlaylistSavedAtStop().has_value());
++}
++
++TEST(TestDVDInputStreamBluray, MenuLeftOpenIntoTheNextPlaylistMakesItAMenu)
++{
++  // libbluray reports nothing when the next playlist loads its own menu graphics at once
++  TestMenuStream stream{false, 120};
++  stream.Event(BD_EVENT_MENU, 1);
++  stream.RecordPlaylist();
++  stream.ChangePlaylist(121, 120min);
++  stream.RecordPlaylist();
++
++  EXPECT_TRUE(stream.PlaylistIsAMenu());
++}
++
++TEST(TestDVDInputStreamBluray, MenuClosedAfterThePlaylistChangesDoesNotMakeTheNextPlaylistAMenu)
++{
++  // libbluray reports the menu closed after the playlist change, before the playlist plays
++  TestMenuStream stream{false, 120};
++  stream.Event(BD_EVENT_MENU, 1);
++  stream.RecordPlaylist();
++  stream.ChangePlaylist(28, 120min);
++  stream.Event(BD_EVENT_MENU, 0);
++  stream.RecordPlaylist();
++
++  EXPECT_EQ(stream.PlaylistSavedAtStop(), 28);
++}
++
++TEST(TestDVDInputStreamBluray, MenuAfterAMoviePlayedBeforeAnyMenuIsNotAMenu)
++{
++  // As on a disc that plays its movie before showing a menu
++  TestMenuStream stream{false, 84};
++  stream.RecordPlaylist();
++  stream.ChangePlaylist(120, 2min);
++  stream.Event(BD_EVENT_MENU, 1);
++  stream.RecordPlaylist();
++
++  EXPECT_EQ(stream.PlaylistSavedAtStop(), 84);
++}
++
++TEST(TestDVDInputStreamBluray, ExtraAfterAMoviePlayedBeforeAnyMenuKeepsTheMovie)
++{
++  TestMenuStream stream{false, 84};
++  stream.RecordPlaylist();
++  stream.ChangePlaylist(120, 2min);
++  stream.Event(BD_EVENT_MENU, 1);
++  stream.RecordPlaylist();
++  stream.Event(BD_EVENT_MENU, 0);
++  stream.ChangePlaylist(130, 3min);
++  stream.RecordPlaylist();
++
++  EXPECT_EQ(stream.PlaylistSavedAtStop(), 84);
++}
++
++TEST(TestDVDInputStreamBluray, MenuAfterAMovieChosenFromAMenuIsAMenu)
++{
++  // As when the disc returns to its menu at the end of the movie
++  TestMenuStream stream{false, 120};
++  stream.Event(BD_EVENT_MENU, 1);
++  stream.RecordPlaylist();
++  stream.Event(BD_EVENT_MENU, 0);
++  stream.ChangePlaylist(28, 120min);
++  stream.RecordPlaylist();
++  stream.ChangePlaylist(120, 120min);
++  stream.Event(BD_EVENT_MENU, 1);
++
++  EXPECT_TRUE(stream.PlaylistIsAMenu());
++}
++
++TEST(TestDVDInputStreamBluray, PopUpMenuDoesNotMakeItsPlaylistAMenu)
++{
++  // libbluray reports a pop-up menu when the playlist loads it, and the menu when it opens
++  TestMenuStream stream{false, 28};
++  stream.Event(BD_EVENT_POPUP, 1);
++  stream.RecordPlaylist();
++  stream.Event(BD_EVENT_MENU, 1);
++
++  EXPECT_EQ(stream.PlaylistSavedAtStop(), 28);
++}
++
++TEST(TestDVDInputStreamBluray, MenuReplacingAPopUpMenuMakesItsPlaylistAMenu)
++{
++  // libbluray reports the new menu open before the pop-up menu it replaces ends
++  TestMenuStream stream{false, 120};
++  stream.Event(BD_EVENT_POPUP, 1);
++  stream.RecordPlaylist();
++  stream.Event(BD_EVENT_MENU, 1);
++  stream.Event(BD_EVENT_POPUP, 0);
++
++  EXPECT_FALSE(stream.PlaylistSavedAtStop().has_value());
++}
++
++TEST(TestDVDInputStreamBluray, PopUpMenuClosedBeforeItEndsDoesNotMakeItsPlaylistAMenu)
++{
++  TestMenuStream stream{false, 28};
++  stream.Event(BD_EVENT_POPUP, 1);
++  stream.RecordPlaylist();
++  stream.Event(BD_EVENT_MENU, 1);
++  stream.Event(BD_EVENT_MENU, 0);
++  stream.Event(BD_EVENT_POPUP, 0);
++
++  EXPECT_EQ(stream.PlaylistSavedAtStop(), 28);
++}
++
++TEST(TestDVDInputStreamBluray, BdjMenuDoesNotMakeItsPlaylistAMenu)
++{
++  // libbluray reports no pop-up menus for BD-J, so one opened during the movie can't be told apart
++  TestMenuStream stream{true, 801};
++  stream.RecordPlaylist();
++  stream.Event(BD_EVENT_MENU, 1);
++
++  EXPECT_EQ(stream.PlaylistSavedAtStop(), 801);
++}
