@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 17:22:22 +0000
+Subject: [PATCH] [FileItemList] Stack a part folder's video, not a folder
+ beside it.
+
+A folder stack's part is the one video in the part's folder. Stack()
+checked that the folder held one file, then took the first item of its
+listing, which isn't sorted and holds the folder's folders too. With
+"Movie CD1/Subs/" beside "Movie CD1/Video.mkv", a listing in order of
+name, as NTFS gives, made the Subs folder the stack's first part, which
+doesn't play. The part is now the folder's file, whatever else the
+folder holds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 272691a77596561e82638d195d78727ec486483f)
+---
+ xbmc/FileItemList.cpp          |  7 +++++-
+ xbmc/video/test/TestStacks.cpp | 42 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/FileItemList.cpp b/xbmc/FileItemList.cpp
+index 0949678c0496e084875fc59dd1633efa6c7952dc..acdd808a0dcfeff9c585261a7dea7c24674799ff 100644
+--- a/xbmc/FileItemList.cpp
++++ b/xbmc/FileItemList.cpp
+@@ -769,7 +769,12 @@ void CFileItemList::Stack()
+ 
+           // Only expect one media file per folder (if >1 should be a file stack)
+           if (items.GetFileCount() == 1)
+-            playPath = items[0]->GetPath();
++          {
++            // The part is that file, as the folder may hold folders too (e.g. Subs)
++            const auto file{std::ranges::find_if(items.GetList(), [](const auto& listed)
++                                                 { return !listed->IsFolder(); })};
++            playPath = (*file)->GetPath();
++          }
+           else
+           {
+             CLog::LogF(LOGDEBUG,
+diff --git a/xbmc/video/test/TestStacks.cpp b/xbmc/video/test/TestStacks.cpp
+index 7ca155e14428a8550b6cfac58ab7d98ef2290ea6..8b76079e5d6b62e0cf0ed9832dd4b3c2be8dc44b 100644
+--- a/xbmc/video/test/TestStacks.cpp
++++ b/xbmc/video/test/TestStacks.cpp
+@@ -10,10 +10,12 @@
+ #include "FileItemList.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "Util.h"
+ #include "application/ApplicationStackHelper.h"
+ #include "cores/IPlayer.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/StackDirectory.h"
++#include "platform/Filesystem.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingsComponent.h"
+ #include "test/TestUtils.h"
+@@ -21,8 +23,10 @@
+ #include "utils/URIUtils.h"
+ #include "video/VideoFileItemClassify.h"
+ 
++#include <fstream>
+ #include <memory>
+ #include <string>
++#include <system_error>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -60,8 +64,26 @@ protected:
+     // Put back the stack expressions a test may have changed
+     m_advancedSettings->m_folderStackRegExps = m_folderStackRegExps;
+     m_advancedSettings->m_videoStackRegExps = m_videoStackRegExps;
++
++    if (!m_folder.empty())
++      CDirectory::RemoveRecursive(m_folder);
++  }
++
++  //! Makes the files named, and the folders they are in, in a new folder of the test's own
++  const std::string& MakeFolder(const std::vector<std::string>& files)
++  {
++    std::error_code ec;
++    m_folder = KODI::PLATFORM::FILESYSTEM::create_temp_directory(ec);
++    for (const auto& file : files)
++    {
++      const std::string path{URIUtils::AddFileToFolder(m_folder, file)};
++      CUtil::CreateDirectoryEx(URIUtils::GetDirectory(path));
++      std::ofstream stream{path};
++    }
++    return m_folder;
+   }
+ 
++  std::string m_folder;
+   const std::shared_ptr<CAdvancedSettings> m_advancedSettings{
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
+   const std::vector<CRegExp> m_folderStackRegExps{m_advancedSettings->m_folderStackRegExps};
+@@ -293,6 +315,26 @@ TEST_F(TestStacks, TestFoldersStackWithoutFileExpressions)
+   EXPECT_TRUE(items.Get(0)->IsStack());
+ }
+ 
++TEST_F(TestStacks, TestFolderStackPartIsItsFileNotASubfolder)
++{
++  // A part's folder may hold a folder as well as its video, here one that is listed first where
++  // a listing is sorted
++  const std::string folder{
++      MakeFolder({"Movie CD1/Subs/Video.srt", "Movie CD1/Video.mkv", "Movie CD2/Video.mkv"})};
++  CFileItemList items;
++  CDirectory::GetDirectory(folder, items, "", DIR_FLAG_DEFAULTS);
++  ASSERT_EQ(items.Size(), 2);
++
++  items.Stack();
++  ASSERT_EQ(items.Size(), 1);
++
++  std::vector<std::string> paths;
++  CStackDirectory::GetPaths(items.Get(0)->GetPath(), paths);
++  EXPECT_EQ(paths,
++            (std::vector<std::string>{URIUtils::AddFileToFolder(folder, "Movie CD1/Video.mkv"),
++                                      URIUtils::AddFileToFolder(folder, "Movie CD2/Video.mkv")}));
++}
++
+ TEST_F(TestStacks, TestLoneFolderStackPartStaysAFolder)
+ {
+   // A folder that looks like a part of a folder stack but has no other part to stack with must
