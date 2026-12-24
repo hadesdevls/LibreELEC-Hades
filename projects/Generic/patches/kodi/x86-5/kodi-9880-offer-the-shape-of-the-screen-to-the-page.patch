@@ -1,0 +1,364 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:15:26 +0000
+Subject: [PATCH] [Hades][Web] Offer the shape of the screen to the page
+
+The shape of the screen, its place and what each edge of it hides are
+given to the page with the names that the window of the TV has for them,
+and are set from there one by one: each change can be undone, and all of
+them together too. With them goes the size of the picture that is sent.
+
+What the small picture shows is told with its place in the frame and the
+shape that the film has without its black bars: a page can draw the
+screen with the film in it, where it is and where it will be. The shapes
+that are offered by name are in one list for both.
+---
+ .../VideoRenderers/HadesScopesService.cpp     |  12 +-
+ .../VideoRenderers/HadesScopesService.h       |   4 +
+ xbmc/dialogs/GUIDialogHadesPicture.cpp        |   2 +-
+ xbmc/network/hadesweb/WebHand.cpp             | 132 ++++++++++++++++--
+ xbmc/network/hadesweb/WebPicture.cpp          |   7 +
+ xbmc/windowing/ScreenShape.h                  |   3 +
+ 6 files changed, 142 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 646e348ebd30fdde2e4d15351abe195f566e75e1..e8dd5e8f173b6303f08690930373b4993f6c7bf3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -78,6 +78,7 @@ struct Context
+   Signal compareSignal;
+   bool compareSceneKept = false;
+   float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
++  std::array<double, 4> place{};
+   bool profilesOn = false;
+   std::string profile;
+   size_t profileSettings = 0;
+@@ -319,6 +320,11 @@ private:
+     s.profile = c.profile;
+     s.profileSettings = c.profileSettings;
+     s.clippingPending = c.clippingPending;
++    s.videoX1 = c.x1;
++    s.videoY1 = c.y1;
++    s.videoX2 = c.x2;
++    s.videoY2 = c.y2;
++    s.place = c.place;
+     if (m_for & AFAR)
+       TellAfar(p, s, epoch);
+     if (!(m_for & DIALOG))
+@@ -347,10 +353,6 @@ private:
+     DrawHistory(s.history, m_history, c.output.Hdr() || (p.hasInput && c.input.Hdr()),
+                 c.output.sdrWhite, c.output.sdrGamma);
+     s.anyMarks = !s.clippingPending && DrawClipMarks(s.marks, p.outputCounts.data(), p.output);
+-    s.videoX1 = c.x1;
+-    s.videoY1 = c.y1;
+-    s.videoX2 = c.x2;
+-    s.videoY2 = c.y2;
+     std::unique_lock lock(m_mutex);
+     if (m_stop || epoch != m_epoch)
+       return;
+@@ -834,6 +836,8 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+   // The marks belong to this pass, even if the picture changes before the counters come back.
+   c.y1 = static_cast<float>(y0);
+   c.y2 = static_cast<float>(y1);
++  c.place = {static_cast<double>(x0) / fbWidth, static_cast<double>(y0) / fbHeight, static_cast<double>(x1) / fbWidth,
++             static_cast<double>(y1) / fbHeight};
+   if (renderer.BarsMeasured() && renderer.GetOrientation() == 0 &&
+       gfx.GetStereoView() == RenderStereoView::OFF)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 5f95fbb606ec1e75df5415b986f280c840e814e8..aef3ed2ed02b37a81bf9c405e787bc9dae0629eb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -10,6 +10,7 @@
+ 
+ #include "HadesScopesNumbers.h"
+ 
++#include <array>
+ #include <atomic>
+ #include <cstdint>
+ #include <string>
+@@ -99,6 +100,9 @@ struct Shown
+   bool anyMarks = false;
+   //! the picture on the screen (pixels of the output, the first row the top)
+   float videoX1 = 0.0f, videoY1 = 0.0f, videoX2 = 0.0f, videoY2 = 0.0f;
++  //! ... with the black bars that the video carries, in parts of the width and the height of the output: left, top, right,
++  //! bottom. What the small picture shows
++  std::array<double, 4> place{};
+   double gpuMs = -1.0; //!< the last pass's time on the GPU (-1: not known)
+   double cpuMs = 0.0; //!< ... and on the render thread
+   int intervalMs = 250;
+diff --git a/xbmc/dialogs/GUIDialogHadesPicture.cpp b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+index bdcae09a384deb4487c8d2954e2e4857b835c62b..54f1457d6a911a04b1395e447736c3c4e6f41e46 100644
+--- a/xbmc/dialogs/GUIDialogHadesPicture.cpp
++++ b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+@@ -590,7 +590,7 @@ void CGUIDialogHadesPicture::ShapesFiller(const std::shared_ptr<const CSetting>&
+                                           int& current)
+ {
+   // (those of the screens that are sold, and the one that was typed)
+-  std::vector<int> shapes{185, 200, 220, 235, 237, 239, 240, 255, 276};
++  std::vector<int> shapes(SHAPE::SOLD_SHAPES.begin(), SHAPE::SOLD_SHAPES.end());
+   if (current > 0 && SHAPE::RatioValid(current) && std::ranges::find(shapes, current) == shapes.end())
+     shapes.insert(std::ranges::upper_bound(shapes, current), current);
+   list.emplace_back(Strings().Get(66834), 0);
+diff --git a/xbmc/network/hadesweb/WebHand.cpp b/xbmc/network/hadesweb/WebHand.cpp
+index 3559ea46212b514969b86f322618a163498e136a..c41ad1a85ea4add795e126a58e7afb262fa5a602 100644
+--- a/xbmc/network/hadesweb/WebHand.cpp
++++ b/xbmc/network/hadesweb/WebHand.cpp
+@@ -13,11 +13,14 @@
+ #include "ServiceBroker.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "settings/DisplaySettings.h"
+ #include "settings/HadesProfilesKodi.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
++#include "windowing/ScreenShape.h"
+ #include "windowing/gbm/PictureByHandKodi.h"
+ #include "windowing/gbm/WinSystemGbmGLESContext.h"
+ 
+@@ -39,10 +42,10 @@ extern "C"
+ 
+ /*!
+  * \file
+- * \brief Hades: the picture by hand from a phone (windowing/gbm/PictureByHand.h). What corrects the display is kept for
+- *        it, as from the window of the TV; what changes the film is tried like any other value of the picture
+- *        (Op::TRY), with one thing more: a curve that is being drawn is of the film as soon as it is moved, and is not
+- *        among those that are kept until somebody saves it.
++ * \brief Hades: the picture by hand from a phone (windowing/gbm/PictureByHand.h), and the shape of the screen
++ *        (windowing/ScreenShape.h). What corrects the display is kept for it, as from the window of the TV; what changes
++ *        the film is tried like any other value of the picture (Op::TRY), with one thing more: a curve that is being
++ *        drawn is of the film as soon as it is moved, and is not among those that are kept until somebody saves it.
+  */
+ namespace HADESWEB::PARTS
+ {
+@@ -51,6 +54,7 @@ namespace
+ using namespace KODI::SETTINGS::PROFILES;
+ using namespace KODI::WINDOWING::GBM::BY_HAND;
+ namespace BY = KODI::WINDOWING::GBM::BY_HAND;
++namespace SCREEN_SHAPE = KODI::WINDOWING::SCREEN_SHAPE;
+ using KODI::WINDOWING::GBM::CWinSystemGbmGLESContext;
+ using KODI::WINDOWING::GBM::DISPLAY_LUT::Kind;
+ 
+@@ -60,10 +64,32 @@ constexpr int LIGHTS = 97; //!< greys of a line that the page draws, evenly spac
+ constexpr size_t MOST_BESIDE = 2; //!< profiles whose lines are drawn beside
+ 
+ //! What there is for each display, in the order in which History() keeps it after which display it is
+-constexpr std::array<const char*, 5> OF_DISPLAY{
+-    CSettings::SETTING_VIDEOSCREEN_HADESFINESDR, CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR,
+-    CSettings::SETTING_VIDEOSCREEN_HADESGREYSDR, CSettings::SETTING_VIDEOSCREEN_HADESGREYHDR,
+-    CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS};
++constexpr std::array<const char*, 11> OF_DISPLAY{
++    CSettings::SETTING_VIDEOSCREEN_HADESFINESDR,        CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR,
++    CSettings::SETTING_VIDEOSCREEN_HADESGREYSDR,        CSettings::SETTING_VIDEOSCREEN_HADESGREYHDR,
++    CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS, CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE,
++    CSettings::SETTING_VIDEOSCREEN_HADESSCREENAT,       CSettings::SETTING_VIDEOSCREEN_HADESEDGETOP,
++    CSettings::SETTING_VIDEOSCREEN_HADESEDGEBOTTOM,     CSettings::SETTING_VIDEOSCREEN_HADESEDGELEFT,
++    CSettings::SETTING_VIDEOSCREEN_HADESEDGERIGHT};
++
++//! The shape of the screen, in the words of the window of the TV: the name that a phone gives to each value, the most that
++//! it can be, and what it says and helps with
++struct OfScreen
++{
++  const char* name;
++  const char* setting;
++  double most;
++  uint32_t label;
++  uint32_t help;
++};
++constexpr std::array<OfScreen, 6> SCREEN_VALUES{{
++    {"shape", CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE, SCREEN_SHAPE::MAX_SHAPE, 66832, 66833},
++    {"at", CSettings::SETTING_VIDEOSCREEN_HADESSCREENAT, 2, 66836, 66851},
++    {"top", CSettings::SETTING_VIDEOSCREEN_HADESEDGETOP, SCREEN_SHAPE::MAX_EDGE / 10.0, 66852, 66856},
++    {"bottom", CSettings::SETTING_VIDEOSCREEN_HADESEDGEBOTTOM, SCREEN_SHAPE::MAX_EDGE / 10.0, 66853, 66856},
++    {"left", CSettings::SETTING_VIDEOSCREEN_HADESEDGELEFT, SCREEN_SHAPE::MAX_EDGE / 10.0, 66854, 66856},
++    {"right", CSettings::SETTING_VIDEOSCREEN_HADESEDGERIGHT, SCREEN_SHAPE::MAX_EDGE / 10.0, 66855, 66856},
++}};
+ 
+ CWinSystemGbmGLESContext* Window()
+ {
+@@ -96,21 +122,50 @@ std::string State(const std::shared_ptr<CSettings>& settings)
+   const auto* window = Window();
+   std::string state = window ? window->DisplayLutKey() : "";
+   for (const char* id : OF_DISPLAY)
+-    state += '\n' + settings->GetString(id);
++  {
++    const auto setting = settings->GetSetting(id);
++    state += '\n' + (setting ? setting->ToString() : std::string());
++  }
+   return state;
+ }
+ 
++//! \return false: it is not a value of that setting, and nothing changed
++bool PutIn(const std::shared_ptr<CSettings>& settings, const char* id, const std::string& value)
++{
++  const auto setting = settings->GetSetting(id);
++  return setting && setting->FromString(value) && setting->Equals(value);
++}
++
+ /*!
+  * \brief "sdr.black", "hdr.temperature" a value of the fine adjustment, none: its centre; "sdr", "hdr" all of it (as its
+  *        text, or none); "greys.sdr", "greys.hdr" one of the files of the calibration, or none; "colours" x and y of
+- *        red, green, blue and white, or none
++ *        red, green, blue and white, or none; "screen.shape", "screen.top" a value of the shape of the screen
++ *        (SCREEN_VALUES), and "screen" none of it: the frame, whole
+  */
+ void Put(const std::shared_ptr<CSettings>& settings, const Order& order, const CAnswer& answer)
+ {
+   const std::string_view name = order.name;
+   const char* id = nullptr;
+   std::string value;
+-  if (name == "colours")
++  std::vector<const char*> none;
++  if (name == "screen")
++  {
++    if (!order.text.empty())
++      return answer(Result::NOT_THAT);
++    for (const OfScreen& one : SCREEN_VALUES)
++      none.push_back(one.setting);
++  }
++  else if (name.starts_with("screen."))
++  {
++    const auto one = std::ranges::find(SCREEN_VALUES, name.substr(7), [](const OfScreen& v) { return std::string_view(v.name); });
++    const auto number = order.text.empty() ? std::optional(0.0) : BY::NumberOf(order.text);
++    if (one == SCREEN_VALUES.end() || !number || *number < 0.0 || *number > one->most)
++      return answer(Result::NOT_THAT);
++    id = one->setting;
++    const bool edge = one->most == SCREEN_SHAPE::MAX_EDGE / 10.0;
++    value = edge ? BY::Number(*number, 1) : std::to_string(std::lround(*number));
++  }
++  else if (name == "colours")
+   {
+     id = CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS;
+     if (!order.text.empty())
+@@ -162,7 +217,11 @@ void Put(const std::shared_ptr<CSettings>& settings, const Order& order, const C
+   if (std::exchange(last, order.name) != order.name)
+     History().Apart();
+   const std::string before = State(settings);
+-  settings->SetString(id, value);
++  // (a shape that no screen has is not taken)
++  if (id && !PutIn(settings, id, value))
++    return answer(Result::NOT_THAT);
++  for (const char* one : none)
++    PutIn(settings, one, "0");
+   History().Did({0, false, HAND_CHANGED, before, State(settings)}, Clock());
+   Changed();
+   answer(Result::DONE);
+@@ -477,6 +536,49 @@ void Lines(const Order& order, const CAnswer& answer)
+   answer(out);
+ }
+ 
++//! The frame that goes to the display, as Kodi has it calibrated: its size, and the part of it that is seen, in thousandths
++CVariant Frame()
++{
++  const auto info = CDisplaySettings::GetInstance().GetResolutionInfo(CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution());
++  CVariant frame(CVariant::VariantTypeArray);
++  const auto part = [](int at, int of) { return std::round(1e5 * at / std::max(of, 1)) / 100.0; };
++  frame.push_back(std::round(static_cast<double>(info.iWidth) * (info.fPixelRatio > 0.0f ? static_cast<double>(info.fPixelRatio) : 1.0)));
++  frame.push_back(info.iHeight);
++  frame.push_back(part(info.Overscan.left, info.iWidth));
++  frame.push_back(part(info.Overscan.top, info.iHeight));
++  frame.push_back(part(info.Overscan.right, info.iWidth));
++  frame.push_back(part(info.Overscan.bottom, info.iHeight));
++  return frame;
++}
++
++CVariant Screen(const std::shared_ptr<CSettings>& settings)
++{
++  CVariant out(CVariant::VariantTypeObject), values(CVariant::VariantTypeArray), sold(CVariant::VariantTypeArray), at(CVariant::VariantTypeArray);
++  for (const OfScreen& value : SCREEN_VALUES)
++  {
++    const auto setting = settings->GetSetting(value.setting);
++    CVariant one(CVariant::VariantTypeObject);
++    one["k"] = value.name;
++    one["n"] = Text(value.label);
++    one["h"] = Text(value.help);
++    one["v"] = setting ? BY::NumberOf(setting->ToString()).value_or(0.0) : 0.0;
++    one["hi"] = value.most;
++    values.push_back(std::move(one));
++  }
++  for (const int shape : SCREEN_SHAPE::SOLD_SHAPES)
++    sold.push_back(shape);
++  // (the frame's own; and the places, in the order of SCREEN_SHAPE::At)
++  for (const uint32_t place : {66837, 66838, 66850})
++    at.push_back(Text(place));
++  out["values"] = std::move(values);
++  out["sold"] = std::move(sold);
++  out["whole"] = Text(66834);
++  out["at"] = std::move(at);
++  out["least"] = SCREEN_SHAPE::MIN_SHAPE;
++  out["frame"] = Frame();
++  return out;
++}
++
+ void All(const std::shared_ptr<CSettings>& settings, const CAnswer& answer)
+ {
+   CVariant out(CVariant::VariantTypeObject), words(CVariant::VariantTypeArray);
+@@ -504,6 +606,7 @@ void All(const std::shared_ptr<CSettings>& settings, const CAnswer& answer)
+     words.push_back(std::move(one));
+   }
+   out["words"] = std::move(words);
++  out["screen"] = Screen(settings);
+   for (const bool sdr : {true, false})
+   {
+     CVariant one(CVariant::VariantTypeObject), values(CVariant::VariantTypeObject);
+@@ -587,6 +690,9 @@ int HandIs()
+                     std::to_string(settings->GetInt(CURVE));
+   if (const auto* window = Window())
+     all += window->OutputTakesSdrAdjustment() ? "s" : "h";
++  const CVariant frame = Frame();
++  for (auto it = frame.begin_array(); it != frame.end_array(); ++it)
++    all += it->asString() + ' ';
+   return static_cast<int>(std::hash<std::string>{}(all) & 0x3FFFFFFF);
+ }
+ 
+@@ -599,7 +705,7 @@ Result HandAgain(const std::string& text)
+   if (!settings || !window || was.size() != OF_DISPLAY.size() + 1 || was[0] != window->DisplayLutKey())
+     return Result::NOTHING;
+   for (size_t i = 0; i < OF_DISPLAY.size(); ++i)
+-    settings->SetString(OF_DISPLAY[i], was[i + 1]);
++    PutIn(settings, OF_DISPLAY[i], was[i + 1]);
+   Changed();
+   return Result::DONE;
+ }
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index f160dbb966c62271ef72fa9c124609bbfea0dfac..b9b28f593aee5ba813ab7b5fe5f2d11315489130 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -762,6 +762,13 @@ CVariant Meters(int which)
+   small.push_back(s.output.Hdr() ? SMALL_KNEE : 1.0);
+   small.push_back(s.output.Hdr() ? SmallTop(SmallPeakOf(s.limitNits)) : 1.0);
+   out["small"] = std::move(small);
++  // (... where it is in the frame, in thousandths, and how wide by its height is what is not black bars of the video)
++  const double wide = static_cast<double>(s.videoX2 - s.videoX1) / std::max(1.0, static_cast<double>(s.videoY2 - s.videoY1));
++  CVariant place(CVariant::VariantTypeArray);
++  for (const double part : s.place)
++    place.push_back(std::round(part * 1e5) / 100.0);
++  place.push_back(std::round(wide * 1e4) / 1e4);
++  out["at"] = std::move(place);
+   if (which & 1)
+   {
+     out["hist"] = Coded(afar.numbers.histogram);
+diff --git a/xbmc/windowing/ScreenShape.h b/xbmc/windowing/ScreenShape.h
+index 2f4cb22c00777eaf1d7a524cd2883e2f0fd242b7..9de9653b5d96b7e3b63a3aefa333fb6fdc2dd3fb 100644
+--- a/xbmc/windowing/ScreenShape.h
++++ b/xbmc/windowing/ScreenShape.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstdint>
+ 
+@@ -42,6 +43,8 @@ enum class At
+ //! The shapes that can be set, in hundredths of the width of the screen by its height
+ constexpr int MIN_SHAPE = 100;
+ constexpr int MAX_SHAPE = 400;
++//! ... and those of the screens that are sold, which are offered by name
++constexpr std::array<int, 9> SOLD_SHAPES{185, 200, 220, 235, 237, 239, 240, 255, 276};
+ //! The most of the frame that is left out at an edge, in thousandths of its width or height
+ constexpr int MAX_EDGE = 150;
+ 
