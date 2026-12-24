@@ -12,6 +12,8 @@ H = 'xbmc/network/hadesweb/'
 J = 'xbmc/utils/JSONVariantParser.cpp'
 C = 'hades-web.c'
 R = 'xbmc/network/'
+L = 'tools/dvbridge/dvbridge_lut.c'
+V = 'xbmc/cores/VideoPlayer/DVDSubtitles/'
 T = 'xbmc/settings/HadesProfileTrial.h'
 P = 'xbmc/settings/HadesProfilesKodi.cpp'
 N = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h'
@@ -247,6 +249,16 @@ MUTANTS = {
     'no-room': ('remote', R + 'TCPServer.cpp', 'm_connections.size() >= maxConnections && !MakeRoom()', 'm_connections.size() >= maxConnections', '^FAIL: many: '),
     'wire-length': ('wire', R + 'websocket/WebSocket.cpp', '(m_masked ? sizeof(m_mask) : 0)', '0', 'SANITIZER'),
     'wire-left': ('wire', R + 'WebServer.cpp', 'static_cast<ConnectionHandler*>(std::exchange(*con_cls, nullptr))', 'nullptr', 'SANITIZER'),
+    'lut-empty': ('readers', L, '    if (!lut) {\n        say(why, ws, "no lines of values");', '    if (false) {\n        say(why, ws, "no lines of values");', 'SANITIZER'),
+    'lut-knee': ('readers', L, 'two = step > 1;', 'two = true;', '^FAIL: (one with no width: 0 1 2|a calibration )'),
+    'lut-range': ('readers', L, 'b <= 255 && b - a >= 1) {\n            lut->out', 'b <= 255 && b > a) {\n            lut->out',
+                  '^FAIL: (one with no width: Output|a calibration )'),
+    'lut-range-in': ('readers', L, 'b <= 255 &&\n            b - a >= 1) {', 'b <= 255 &&\n            b > a) {', '^FAIL: (one with no width: Input|a calibration )'),
+    'matrix-words': ('readers', 'xbmc/windowing/gbm/DisplayLutMatrix.h', 'if (text.size() > most)', 'if (false)', '^FAIL: a matrix: [0-9]+ MB'),
+    'vtt-number': ('subtitles', V + 'webvtt/WebVTTHandler.cpp', 'std::strtod(digits.c_str(), nullptr)', 'std::stod(digits)',
+                   '^FAIL: (hours|\\.\\.\\. that begins|a (clock|position|size|line)|file [0-9]+ of [0-9]+: the player would end)'),
+    'vtt-line': ('subtitles', V + 'webvtt/WebVTTHandler.cpp', '        LimitText(line);\n', '', '^FAIL: [0-9]+ KB of entities, WebVTT'),
+    'line-for-ever': ('subtitles', V + 'DVDSubtitleTagSami.cpp', 'if (strUTF8.size() > MOST_OF_A_LINE)', 'if (false)', '^FAIL: [0-9]+ KB of .*, SubRip'),
     'goes-away': ('porter', C, 'fds[used++] = (struct pollfd){r->fd, POLLRDHUP, 0};', 'fds[used++] = (struct pollfd){r->fd, 0, 0};',
                   '^FAIL: phone: one that goes away'),
     'letter-by-letter': ('porter', C, 's->until && s->until <= now)', 'false)', '^FAIL: slow: one that sends or takes'),

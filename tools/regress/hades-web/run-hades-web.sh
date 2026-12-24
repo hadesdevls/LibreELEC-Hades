@@ -26,6 +26,10 @@
 #             carried out, and what is read of what is not JSON, or does not end (tests/remote_test.py)
 #   wire      what nobody would send, to those servers and (in the stage of the porter) to the porter: good requests that are
 #             changed, cut, mixed, in any pieces and left half way (tests/wire_test.py)
+#   readers   the files that a phone may send, read by Hades: calibrations, filters of the equalizer, profiles of the
+#             picture and names: good ones, ones cut short, ones changed at random (tests/readers_test.cpp)
+#   subtitles the same for subtitles, with Kodi's own readers, that run on the thread of the player: none of them may
+#             end it or keep it waiting (tests/subtitles_test.cpp)
 #   porter    the program that answers the browsers (packages/mediacenter/hades-web) in a network of its own, between
 #             Kodi's service and phones: who is answered, what is served, packed or not, the limits (tests/porter_test.py);
 #             with the sanitizers, and as the product, with its filter
@@ -58,6 +62,7 @@ K=$RG_W/kodi
 S=$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr
 ROUNDS=${REGRESS_WEB_ROUNDS:-200000}
 H=xbmc/network/hadesweb
+SUBTITLES=xbmc/cores/VideoPlayer/DVDSubtitles
 
 # Kodi's side at the ref, and OpenSSL's headers alone (not the others of the sysroot)
 prepare() {
@@ -73,6 +78,10 @@ prepare() {
     xbmc/network/{TCPServer,WebServer}.{cpp,h} xbmc/network/{websocket,httprequesthandler} \
     xbmc/utils/{HttpParser,HttpResponse,HttpRangeUtils,Base64,Digest}.{cpp,h} xbmc/utils/{LogPrivacy,LogAddress,EndianSwap}.h \
     $(git -C "$REGRESS_KODI_GIT" ls-tree --name-only "$REGRESS_KODI_REF" xbmc/network/ | grep '/WebOrigin\.') \
+    tools/dvbridge/dvbridge_lut.{c,h} xbmc/windowing/gbm/DisplayLutMatrix.h xbmc/settings/HadesProfiles{,File}.h \
+    xbmc/cores/AudioEngine/Utils/{AEPeqDesign.cpp,AEPeqImport.cpp,AEPeqImport.h} \
+    $SUBTITLES xbmc/cores/VideoPlayer/Interface/TimingConstants.h xbmc/utils/Map.h \
+    xbmc/utils/{RegExp,HTMLUtil,CSSUtils,CharArrayParser,Utf8Utils,ColorUtils}.{cpp,h} \
     $($RG_PY "$HERE/tests/guards_check.py" - files) $($RG_PY "$HERE/tests/trial_gen.py" files) | tar -x -C "$K" &&
     cp -r "$S/include/openssl" "$S/include/nlohmann" "$RG_W/ssl/" && cp "$S/lib/libcrypto.a" "$RG_W/ssl/"
 }
@@ -89,7 +98,7 @@ build() {
   # (these are not of the channel: they need nothing of it)
   [[ "$*" = trial_test || "$*" = numbers_test || "$*" = json_test ]] && alone=1
   # (Kodi's own: their warnings are not ours to read)
-  case "$*" in wire_test) build_remote "$T" "$O" "$F"; return ;; remote_test) build_remote "$T" "$O" "$F"; return ;; esac
+  case "$*" in wire_test) build_remote "$T" "$O" "$F"; return ;; remote_test | readers_test | subtitles_test) "build_${1%_test}" "$T" "$O" "$F"; return ;; esac
   if [ "$*" = json_test ]; then
     more="$O/Variant.o $O/JSONVariantParser.o $O/JSONVariantWriter.o"
     # shellcheck disable=SC2086
@@ -160,6 +169,40 @@ build_remote() {
     g++ $F "$O"/*.o "$MHD-full/src/microhttpd/.libs/libmicrohttpd.a" "$RG_W/ssl/libcrypto.a" -lpthread -o "$O/remote_test"
 }
 
+# build_readers <tree> <out> <flags>: Hades' own, with libplacebo's headers (what it would draw, the test keeps)
+build_readers() {
+  local T=$1 O=$2 F="$3 -fsanitize=float-cast-overflow -I$HERE/tests -I$T/tools/dvbridge" f
+  mkdir -p "$O/pl" && cp -r "$S/include/libplacebo" "$O/pl/" || return 1
+  # shellcheck disable=SC2086
+  gcc ${F/-std=c++20/-std=gnu17} -I"$O/pl" -c "$T/tools/dvbridge/dvbridge_lut.c" -o "$O/dvbridge_lut.o" &&
+    for f in "$T"/xbmc/cores/AudioEngine/Utils/AEPeq{Design,Import}.cpp "$HERE/tests/readers_test.cpp"; do echo "$f $O/$(basename "$f" .cpp).o"; done |
+    xargs -P "$RG_JOBS" -n 2 sh -c 'g++ '"$(echo $F)"' -I'"$O"'/pl -c "$0" -o "$1"' && g++ $F "$O"/*.o -o "$O/readers_test"
+}
+
+# build_subtitles <tree> <out> <flags>: Kodi's readers of subtitles, without libass. A number of too many digits goes
+# round in some of the old ones, which gives a wrong time and no more: the sanitizer does not stop there
+SUBTITLES_ASK="ServiceBroker DVDStreamInfo DVDCodecs/Overlay/DVDOverlay DVDCodecs/Overlay/DVDOverlaySSA filesystem/SpecialProtocol
+        guilib/GUIColorManager settings/SettingsComponent settings/SubtitlesSettings utils/CharsetConverter utils/StringUtils
+        utils/URIUtils utils/log"
+build_subtitles() {
+  local T=$1 O=$2 F=$3 f
+  mkdir -p "$O/stand-ins"
+  for f in $SUBTITLES_ASK; do
+    mkdir -p "$O/stand-ins/$(dirname "$f")"
+    echo '#include "subtitles_stand_ins.h"' > "$O/stand-ins/$f.h"
+  done
+  mkdir -p "$T/xbmc/cores/VideoPlayer/DVDCodecs/Overlay"
+  echo '#include "subtitles_stand_ins.h"' | tee "$T/$SUBTITLES/DVDSubtitlesLibass.h" "$T"/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay{,SSA}.h > /dev/null
+  F="-I$O/stand-ins -I$O/stand-ins/utils -I$HERE/tests -I$PCRE2/src $F -fno-sanitize=signed-integer-overflow -I$T/xbmc/cores/VideoPlayer"
+  # shellcheck disable=SC2086
+  {
+    for f in DVDFactorySubtitle DVDSubtitleLineCollection DVDSubtitleParser{MicroDVD,MPL2,Sami,Subrip,Vplayer} DVDSubtitleTag{MicroDVD,Sami} \
+      SubtitleParserWebVTT webvtt/WebVTTHandler; do echo "$T/$SUBTITLES/$f.cpp $O/$(basename $f).o"; done
+    for f in RegExp HTMLUtil CSSUtils CharArrayParser Utf8Utils ColorUtils; do echo "$T/xbmc/utils/$f.cpp $O/$f.o"; done
+    echo "$HERE/tests/subtitles_test.cpp $O/subtitles_test.o"
+  } | xargs -P "$RG_JOBS" -n 2 sh -c 'g++ '"$(echo $F)"' -w -c "$0" -o "$1"' && g++ $F "$O"/*.o "$PCRE2/.libs/libpcre2-8.a" -o "$O/subtitles_test"
+}
+
 # one <test> <built folder> <tree>: runs it
 one() {
   case $1 in
@@ -169,6 +212,8 @@ one() {
     fuzz) "$2/fuzz_test" "$ROUNDS" ;;
     json) "$2/json_test" $((ROUNDS / 5)) 1 "$3"/xbmc/interfaces/json-rpc/schema/*.json ;;
     trial | numbers | sound) "$2/$1_test" ;;
+    readers) "$2/readers_test" $((ROUNDS / 20)) ;;
+    subtitles) "$2/subtitles_test" $((ROUNDS / 50)) ;;
     remote) unshare -rn python3 -B "$HERE/tests/remote_test.py" "$2/remote_test" ;;
     wire) unshare -rn python3 -B "$HERE/tests/wire_test.py" "$2/remote_test" $((ROUNDS / 20)) ;;
   esac
@@ -476,6 +521,23 @@ stage_trial() { check trial; }
 stage_numbers() { check numbers; }
 stage_sound() { check sound; }
 stage_fuzz() { check fuzz; }
+stage_readers() { check readers; }
+stage_subtitles() {
+  local ver sha tb
+  ver=$(rg_pkgvar packages/devel/pcre2 PKG_VERSION)
+  sha=$(rg_pkgvar packages/devel/pcre2 PKG_SHA256)
+  tb=$(rg_source pcre2 "pcre2-$ver.tar.bz2") && [ -n "$sha" ] && [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$sha" ] ||
+    { rg_item subtitles FAILED "no pcre2"; return 1; }
+  PCRE2=$RG_W/pcre2-$ver
+  if [ ! -f "$PCRE2/done" ]; then
+    rg_fresh "$PCRE2"
+    tar -xjf "$tb" -C "$PCRE2" --strip-components=1 &&
+      ( cd "$PCRE2" && CFLAGS="-g -O2" ./configure --disable-shared --enable-static --enable-jit &&
+        make -j "$RG_JOBS" src/pcre2.h libpcre2-8.la ) > "$RG_W/logs/pcre2.log" 2>&1 && touch "$PCRE2/done" ||
+      { rg_item subtitles FAILED "pcre2 does not build"; return 1; }
+  fi
+  check subtitles
+}
 stage_remote() {
   prepare_porter full || { rg_item remote FAILED "no libmicrohttpd"; return 1; }
   check remote
@@ -485,4 +547,4 @@ stage_wire() {
   check wire
 }
 
-rg_main "core json trial numbers sound channel fuzz remote wire porter confine rescue page units" "$@"
+rg_main "core json trial numbers sound channel fuzz remote wire readers subtitles porter confine rescue page units" "$@"
