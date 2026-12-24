@@ -11,12 +11,39 @@ contains the Hades changes, including the XML layouts, colors, playlists and
 PNG artwork. Kodi reads these PNG files under `media/hades` when the active
 theme and the default texture bundle have no entry for the requested name.
 The brand directory of the Kodi package supplies Jost, its license and the
-Hades icon. See `HADES-LICENSE.txt` and the [brand notes](../kodi/brand/README.md).
+Hades icon. Kodi falls back to another font for
+a script that Jost lacks. See `HADES-LICENSE.txt` and the [brand notes](../kodi/brand/README.md).
 
 Kodi resolves string IDs 31000 through 31999 in the active skin. The build
 keeps these entries in every language, with the original translations,
 comments and header. The shared Hades controls use `$ADDON[skin.estuary ...]`.
 Kodi loads Estuary's language files separately for those controls.
+
+## The parts of a window
+
+Every window is made of the same few parts, so a change in one of them reaches
+all of the skin:
+
+| File | What it holds |
+| --- | --- |
+| `colors/defaults.xml` | the colors by their use: `focus`, `on_focus`, `rest`, `group`, `warm` |
+| `xml/Font.xml` | the letters, in Jost with a real weight for each |
+| `xml/Includes_HadesSettings.xml` | rows, switches, buttons, groups, titles, sheets and shadows |
+| `xml/Includes_Home.xml` | `HadesCard`, the card of every shelf and wall |
+| `xml/View_50_List.xml` | the list with a panel at its side |
+| `xml/Includes_HadesInfo.xml`, `xml/Includes_HadesPlayback.xml` | the page of a title and the player |
+
+A focused row, button or card is always the light `focus` color with
+`on_focus` letters. A list that is not in use keeps its place in
+`rest_strong`. `warm` is for progress and for what is switched on.
+
+The shapes and the line icons are drawn by two scripts. Run them after a
+change instead of editing the PNG files:
+
+```sh
+python3 -I shapes.py overlay/media/hades
+python3 -I icons.py overlay/media/hades
+```
 
 ## Reviewing changes
 

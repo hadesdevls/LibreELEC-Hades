@@ -3,6 +3,7 @@
 """Exercise both host tools on staged inputs without modifying either input."""
 
 import argparse
+import copy
 import hashlib
 import re
 import shutil
@@ -28,6 +29,14 @@ BRAND_FILES = {
 def check(ok, detail):
     if not ok:
         raise AssertionError(detail)
+
+
+def rejected(test):
+    try:
+        test()
+    except AssertionError:
+        return
+    raise AssertionError("a fault was not found")
 
 
 def invoke(tool, *args, failure=None):
@@ -160,11 +169,22 @@ def check_playback(skin):
     check(actions(widget(osd, 87), "onright") == [
         ("!Player.Paused", "StepForward"), ("Player.Paused", "PlayerControl(FrameAdvance(1))")],
         "seek or advance one frame")
-    left, right = widget(osd, 201), widget(osd, 202)
-    check(int(left.findtext("left")) + int(left.findtext("width")) +
-          int(right.findtext("width")) + int(right.findtext("right")) <= 1920, "transport overlap")
-    icon = part("HadesVideoButton").find("definition")
-    for group in (left, right):
+    # What stops or marks at the left, what moves in the middle, what is chosen
+    # at the right. Each side has room for every button that can be there.
+    left, middle, right = (widget(osd, n) for n in (201, 203, 202))
+    boxes = []
+    for group in (left, middle, right):
+        check(group.get("type") == "grouplist" and group.findtext("orientation") == "horizontal",
+              f"transport row {group.get('id')}")
+        width = int(group.findtext("width"))
+        start = group.findtext("left")
+        start = int(start) if start else (1920 - width) // 2 if group.findtext("centerleft") == "50%" \
+            else 1920 - width - int(group.findtext("right"))
+        boxes.append((start, start + width))
+    check(boxes[0][0] >= 96 and boxes[2][1] <= 1824 and
+          all(end <= after for (_, end), (after, _) in zip(boxes, boxes[1:])), "transport overlap")
+    icon = part("HadesVideoButton").find("param[@name='side']")
+    for group in (left, middle, right):
         for live in (True, False):
             sizes = []
             for button in group.findall("control"):
@@ -173,9 +193,14 @@ def check_playback(skin):
                     continue
                 if not live and any(v.startswith("videoplayer.content(livetv)") for v in visible):
                     continue
-                sizes.append(int(button.findtext("width", icon.findtext("width"))))
+                side = button.find("include/param[@name='side']")
+                sizes.append(int(button.findtext("width") or (icon.text if side is None else side.get("value"))))
             occupied = sum(sizes) + (len(sizes) - 1) * int(group.findtext("itemgap"))
             check(occupied <= int(group.findtext("width")), f"transport capacity {group.get('id')}")
+    # The controls leave the subtitles alone in both windows that draw them.
+    for tree in (osd, seek):
+        check("HadesOsdPlace" in {i.get("content", i.text) for i in tree.iter("include")},
+              "controls placed away from the subtitles")
     # Only the drawn track is transformed. Keep real touch coordinates for
     # both thumb states and the original full-width time-shift controls.
     scale = part("HadesVideoRail").find("animation")
@@ -329,6 +354,11 @@ def check_assets(estuary, skin, system, local):
     common_ids = set(re.findall(r'^msgctxt "#(\d+)"', common, re.MULTILINE))
     references = set(re.findall(r"\$ADDON\[skin\.estuary (\d+)\]", documents))
     check(references and references <= common_ids, "shared strings")
+    # The skin only carries its own range. Any other text of Estuary is blank here.
+    kodi = (system.parent / "addons/resource.language.en_gb/resources/strings.po").read_text()
+    known = set(re.findall(r'^msgctxt "#(\d+)"', kodi, re.MULTILINE))
+    direct = set(re.findall(r"\$LOCALIZE\[(\d+)\]", documents))
+    check({i for i in direct if not 31000 <= int(i) <= 31999} <= known, "strings of Kodi")
     local_refs = set(map(int, re.findall(r"\$LOCALIZE\[(31\d{3})\]", documents)))
     check(local_refs and local_refs <= local, "local skin strings")
     print(f"OK {len(names)} textures, {len(references)} shared and {len(local_refs)} local IDs")
@@ -339,38 +369,56 @@ def check_video_navigation(skin):
     # traversing a numeric link. Do not route through an empty cast panel.
     dialog = ET.parse(skin / "xml/DialogVideoInfo.xml")
     cast = "Integer.IsGreater(Container(50).NumItems,0)"
-    far = "Integer.IsGreater(Container(5000).Position,4)"
 
     def moves(control, direction):
         nodes = dialog.findall(f".//control[@id='{control}']")
         check(len(nodes) == 1, f"unique video control {control}")
         return [(n.get("condition"), n.text) for n in nodes[0].findall(direction)]
 
-    check(dialog.findtext("onload") == "SetFocus(5000,0,absolute)", "video actions on entry")
+    check(dialog.findtext("onload") == "SetFocus(5001)", "play on entry")
     defaults = dialog.findall("defaultcontrol")
     check([(d.get("always"), d.text) for d in defaults] == [("true", "0")],
           "skip stale focus on entry without activating a background control")
-    check(moves(5000, "onup") == [(None, "140")], "actions to plot")
-    check(moves(5000, "ondown") == [
-        (f"!{cast}", "140"),
-        (f"{cast} + !{far}", "SetFocus(50,$INFO[Container(5000).Position])"),
-        (f"{cast} + {far}", "SetFocus(50,4)"),
-    ], "actions to cast or plot")
-    for origin in (138, 139, 4000):
-        check(moves(origin, "onup") == [(cast, "50"), (f"!{cast}", "5000")],
-              f"cast or actions from {origin}")
-        check(moves(origin, "ondown") == [(None, "5000")], f"actions from {origin}")
-    check(moves(50, "ondown") == [(None, "140")], "cast to plot")
-    here = f"Control.HasFocus(50) + {cast} + "
-    person = " + !String.IsEqual(ListItem.DBType,set)"
+    for origin in (5000, 5001):
+        check(moves(origin, "onup") == [(None, "138")], f"plot from {origin}")
+        check(moves(origin, "ondown") == [(cast, "50"), (f"!{cast}", "4000")],
+              f"cast or information from {origin}")
+    for direction in ("onleft", "onright"):
+        check(moves(5001, direction) == [(None, "5000")], "play to the other actions")
+        check(moves(5000, direction) == [(None, "5001")], "the other actions to play")
+    check(moves(138, "ondown") == [(None, "5001")], "plot to actions")
+    check(moves(50, "onup") == [(None, "5000")], "cast to actions")
+    check(moves(50, "ondown") == [(None, "4000")], "cast to information")
+    check(moves(4000, "onup") == [(cast, "50"), (f"!{cast}", "5001")], "information to cast or actions")
+    check(moves(4000, "ondown") == [(None, "5001")], "information to actions")
+    # What a move lands on may be faded, never hidden: Kodi does not focus a hidden control.
+    parents = {child: parent for parent in dialog.iter() for child in parent}
+    for control in (138, 5000, 5001, 50):
+        node = dialog.find(f".//control[@id='{control}']")
+        while node is not None:
+            check(all("4000" not in (v.text or "") for v in node.findall("visible")),
+                  f"{control} within reach of the information")
+            node = parents.get(node)
+    # The button of Kodi that plays, and nothing else, behind the visible one
+    play = dialog.find(".//control[@id='5001']")
+    check([c.text for c in play.findall("onclick")] == ["SendClick(8)"], "play")
+    hidden = {int(c.get("id")) for c in dialog.findall("./controls/control") if c.get("id")}
+    check(hidden >= {6, 7, 8, 10, 11, 13, 14, 15}, "buttons of Kodi")
+    clicks = [c.text for c in dialog.findall(".//control[@id='5000']/content/item/onclick")]
+    for button in (6, 7, 10, 11, 13, 14, 15):
+        check(f"SendClick({button})" in clicks, f"an action for the button {button} of Kodi")
     enabled = "System.AddonIsEnabled(script.embuary.info)"
     installed = "System.HasAddon(script.embuary.info)"
-    check([(cond, action.partition("(")[0]) for cond, action in moves(50, "onup")] == [
-        (here + enabled + person, "RunScript"),
-        (here + installed + " + !" + enabled + person, "EnableAddon"),
-        (here + "!" + installed + person, "InstallAddon"),
-        (f"!{cast}", "5000"),
-    ], "person actions require a focused, populated cast panel")
+    people = [i for i in dialog.findall(".//control[@id='5000']/content/item")
+              if "Container(50)" in (i.findtext("label") or "")]
+    check(len(people) == 1, "one action for the person")
+    check([(c.get("condition"), c.text.partition("(")[0]) for c in people[0].findall("onclick")] == [
+        (enabled, "RunScript"),
+        (f"{installed} + !{enabled}", "EnableAddon"),
+        (f"!{installed}", "InstallAddon"),
+    ], "person actions")
+    check(people[0].findtext("visible") == f"{cast} + !String.IsEqual(ListItem.DBType,set)",
+          "person actions require a populated cast panel")
 
 
 def check_video_details(skin):
@@ -383,7 +431,7 @@ def check_video_details(skin):
     params = {n.get("name"): n.get("value") for n in targets[0].findall("param")}
     check(params.get("visible") == "true", "media details without a codec")
     for key, name, label in (
-            ("label", "HadesDetailsCodec", "[COLOR FFDBE6FF]$LOCALIZE[31600]: [/COLOR]"),
+            ("label", "HadesDetailsCodec", "[COLOR silver]$LOCALIZE[31600]: [/COLOR]"),
             ("altlabel", "HadesDetailsCodecFocused", "$LOCALIZE[31600]: ")):
         check(params.get(key) == f"$VAR[{name}]", key)
         values = viewer.findall(f"./variable[@name='{name}']/value")
@@ -450,9 +498,6 @@ def check_titles(home, fonts):
               int(wrapped.findtext("top")) + int(wrapped.findtext("height")) <= 166 and
               scroll is not None and scroll.text == "true" and int(scroll.get("delay")) >= 6000,
               f"{name} wrapped")
-    captions = [c for c in home.iter("control") if c.findtext("label") == "$VAR[HadesCardName]"]
-    check(len(captions) == 4 and all(c.findtext("scroll") == "false" for c in captions),
-          "stable card titles")
     for measure, source in ((28110, 28101), (28111, 28104)):
         item = f"Container({source}).ListItem."
         title = f"$INFO[{item}Title]"
@@ -470,6 +515,76 @@ def check_titles(home, fonts):
               short.findtext("label") == compact + title and short.findtext("scroll") == "true" and
               len({(c.findtext("font"), c.findtext("width")) for c in (probe, full, short)}) == 1,
               f"episode title contents {source}")
+
+
+def check_card(xml):
+    """The card of every shelf. Its caller only says what goes in it."""
+    parts = ET.parse(xml / "Includes_Home.xml")
+    variables = ET.parse(xml / "Variables.xml")
+    scene = "special://skin/media/hades/meridian.png"
+    card = parts.find("./include[@name='HadesCard']/definition/control")
+    pictures = [c for c in card.findall("control[@type='image']")
+                if c.findtext("texture") == "$PARAM[art]"]
+    check(len(pictures) == 1 and pictures[0].find("texture").attrib ==
+          {"background": "true", "diffuse": "$PARAM[mask]", "fallback": "$PARAM[fallback]"},
+          "card picture")
+    # The words are never on the picture itself: a shade is drawn between them.
+    text = [g for g in card.findall("control[@type='group']")
+            if g.findtext("visible") == "$PARAM[name_visible]"]
+    check(len(text) == 1, "card text")
+    shade, kicker, name = text[0].findall("control")
+    check(shade.findtext("texture") == "hades/fade.png" and
+          shade.find("texture").get("diffuse") == "$PARAM[mask]" and
+          kicker.findtext("label") == "$PARAM[kicker]" and kicker.find("scroll") is None,
+          "card caption over a shade")
+    check(name.findtext("label") == "$PARAM[name]" and
+          name.findtext("scroll") == "$PARAM[focused]", "stable card titles")
+    outline = card.findall("control[@type='image']")[-1]
+    check(outline.findtext("texture") == "hades/ring.png" and outline.findtext("visible") ==
+          "$PARAM[ring] + $PARAM[focused] + Control.HasFocus($PARAM[list_id])", "card focus")
+    home_card = ET.parse(xml / "Includes.xml").find("./include[@name='HadesHomeCard']/definition/include")
+    given = {p.get("name"): p.get("value") for p in home_card.findall("param")}
+    check(home_card.get("content") == "HadesCard" and given["name_visible"] == "true" and
+          given["fallback"] == scene and
+          all(given[key] == f"$PARAM[{key}]" for key in
+              ("list_id", "focused", "art", "whole", "kicker", "name", "shown")),
+          "home card passes everything on and has a picture of its own")
+    # Without a wide picture the whole poster is shown, and without any the scene.
+    wide = variables.findall("./variable[@name='HadesLandscapeVar']/value")
+    whole = variables.findall("./variable[@name='HadesWholeArtVar']/value")
+    check(wide[-1].text == scene and
+          wide[-1].get("condition") ==
+          "String.IsEmpty(ListItem.Art(poster)) + String.IsEmpty(ListItem.Art(thumb))" and
+          "fanart" in wide[-2].text and "!String.IsEmpty" in wide[-2].get("condition"),
+          "wide picture of a card")
+    check([v.text for v in whole] == ["$INFO[ListItem.Art(poster)]", "$INFO[ListItem.Art(thumb)]",
+                                     "$INFO[ListItem.Icon]"] and
+          [v.get("condition") for v in whole] == [
+              "!String.IsEmpty(ListItem.Art(poster))", "!String.IsEmpty(ListItem.Art(thumb))",
+              "!String.StartsWith(ListItem.Icon,Default)"], "whole picture of a card")
+    row = ET.parse(xml / "Includes.xml").findall("./variable[@name='HadesHomeLandscape']/value")
+    check(row[-1].get("condition") is None and row[-1].text == scene and
+          "!Skin.HasSetting(no_fanart)" in row[-2].get("condition"), "picture of a chosen row")
+    title = variables.findall("./variable[@name='HadesCardTitleVar']/value")
+    check([(v.get("condition"), v.text) for v in title] == [
+        ("String.IsEqual(ListItem.DBType,episode)",
+         "$INFO[ListItem.Season,,×]$INFO[ListItem.Episode,,   ]$INFO[ListItem.Title]"),
+        (None, "$INFO[ListItem.Label]")], "card title")
+
+
+def shelf_cards(shelf, wanted):
+    """Both layouts of a shelf are the same card, and its first one starts at the margin."""
+    layouts = [shelf.find(kind) for kind in ("itemlayout", "focusedlayout")]
+    sizes = {(layer.get("width"), layer.get("height")) for layer in layouts}
+    check(len(sizes) == 1 and int(shelf.findtext("left")) + 14 == 96 and
+          shelf.findtext("right") == "0" and all(h == shelf.findtext("height") for _, h in sizes),
+          f"cards along the shelf {shelf.get('id')}")
+    for layer, focused in zip(layouts, (None, "true")):
+        calls = layer.findall("include")
+        given = {p.get("name"): p.get("value") for p in calls[0].findall("param")}
+        check(len(calls) == 1 and len(layer) == 1 and calls[0].get("content") == "HadesHomeCard" and
+              given.pop("focused", None) == focused and
+              given == {"list_id": shelf.get("id"), **wanted}, f"card in {layer.tag}")
 
 
 def check_home(home, includes):
@@ -516,19 +631,9 @@ def check_home(home, includes):
         check(len(labels) == 2 and all(c.findtext("textcolor") and
               c.findtext("textcolor") == c.findtext("selectedcolor") for c in labels),
               f"{state} resume contrast")
-        artwork = cards[0].findall(f"./{state}//control[@type='image']")
-        for key in ("fanart", "thumb", "poster"):
-            field = f"ListItem.Art({key})"
-            images = [c for c in artwork if c.findtext("texture") == f"$INFO[{field}]"]
-            check(len(images) == 1 and images[0].find("texture").get("fallback") == scene and
-                  images[0].find("texture").get("background") == "true" and
-                  f"!String.IsEmpty({field})" in images[0].findtext("visible", ""),
-                  f"{state} {key} fallback")
-        captions = cards[0].findall(f"./{state}//control[@type='label']")
-        year = [c.findtext("visible") for c in captions if c.findtext("label") == "$INFO[ListItem.Year]"]
-        titles = [c.findtext("visible") for c in captions if c.findtext("label") == "$VAR[HadesCardName]"]
-        check(len(year) == 1 and year[0] and sorted(titles) == sorted([year[0], f"![{year[0]}]"]),
-              f"{state} text-only card")
+    shelf_cards(cards[0], {
+        "art": "$VAR[HadesLandscapeVar]", "shown": "$EXP[HadesCardBelongs]", "whole": "true",
+        "kicker": "$VAR[HadesCardKickerVar]", "name": "$VAR[HadesCardTitleVar]"})
 
 
 def check_home_search(dialog, includes):
@@ -570,6 +675,28 @@ def check_home_search(dialog, includes):
         space = height - int(panel.findtext("top")) - int(panel.findtext("bottom"))
         check(height <= 1080 and space == count * int(layouts[0].get("height")) + 9,
               "show every available search action without scrolling")
+
+
+def check_variables(roots):
+    """Every $VAR, $ESCVAR and $EXP names something that is there, also where a parameter makes a part of the name."""
+    defined = {kind: {e.get("name") for root in roots for e in root.iter(kind)} for kind in ("variable", "expression")}
+    calls = {}
+    for root in roots:
+        for call in root.iter("include"):
+            for param in call.findall("param"):
+                calls.setdefault((call.get("content") or call.get("name"), param.get("name")), set()).add(
+                    param.get("value") or param.text or "")
+    for root in roots:
+        scopes = [(None, root)] + [(i.get("name"), i) for i in root.iter("include") if i.get("name")]
+        for scope, tree in scopes:
+            texts = [t for node in tree.iter() for t in (node.text or "", *node.attrib.values())]
+            for kind, name in re.findall(r"\$(?:ESC)?(VAR|EXP)\[((?:\$PARAM\[\w+\]|[\w.-])+)", "\n".join(texts)):
+                part = re.search(r"\$PARAM\[(\w+)\]", name)
+                if part and not scope:
+                    continue
+                names = {name.replace(part[0], v) for v in calls.get((scope, part[1]), ())} if part else {name}
+                missing = names - defined["variable" if kind == "VAR" else "expression"]
+                check(not missing, f"undefined in {scope or 'a window'}: {sorted(missing)}")
 
 
 def check_home_sections(home, includes, settings):
@@ -634,11 +761,7 @@ def check_home_sections(home, includes, settings):
     check(shelf.findtext("visible") == "$EXP[HadesHomeSection]" and
           shelf.findtext("enable") == populated and shelf.findtext("orientation") == "horizontal",
           "active section can load before items can receive focus")
-    for layout in ("itemlayout", "focusedlayout"):
-        layer = shelf.find(layout)
-        check(layer.findtext("include") == "HadesHomeCard" and
-              4 * int(layer.get("width")) == int(shelf.findtext("width")) and
-              int(layer.get("height")) == int(shelf.findtext("height")), f"four cards in {layout}")
+    shelf_cards(shelf, {"art": "$VAR[HadesHomeLandscape]"})
     check("!Skin.HasSetting(no_fanart)" in expressions["HadesHomeFanart"] and
           includes.findtext("./variable[@name='HadesHomeScene']/value[last()]") ==
           "special://skin/media/hades/meridian.png", "local background without fanart")
@@ -704,7 +827,16 @@ def exercise(tmp, estuary, system, before):
     home = ET.parse(skin / "xml/Home.xml")
     check_titles(home, ET.parse(skin / "xml/Font.xml"))
     check_home(home, ET.parse(skin / "xml/Includes.xml"))
+    check_card(skin / "xml")
     print("OK Home title layout, playback actions, contrast and missing artwork")
+    roots = [ET.parse(path).getroot() for path in sorted((skin / "xml").glob("*.xml"))]
+    check_variables(roots)
+    for variable in ("HadesRailSoundVar", "HadesHomeOpen"):
+        cut = copy.deepcopy(roots)
+        for root in cut:
+            for node in root.findall(f"variable[@name='{variable}']"):
+                root.remove(node)
+        rejected(lambda: check_variables(cut))
     check_home_sections(home, ET.parse(skin / "xml/Includes.xml"),
                         ET.parse(skin / "xml/SkinSettings.xml"))
     check_home_search(ET.parse(skin / "xml/Custom_1107_SearchDialog.xml"),
