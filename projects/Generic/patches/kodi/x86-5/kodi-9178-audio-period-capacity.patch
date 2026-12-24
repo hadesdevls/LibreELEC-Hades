@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:58:51 +0000
+Subject: [PATCH] [AE] Bound buffer reservations for sub-millisecond periods
+
+Rounding a short packet down to zero milliseconds left the pool
+allocating without ever reaching its requested duration. Count PCM
+frames for those periods, preserving the original capacity for
+longer packets and the minimum of five buffers.
+
+Reject missing periods before opening a stream or writing to a
+device. Keep input and visualization blocks at least one frame long.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 25 +++++-
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       | 66 ++++++++++++----
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |  9 +++
+ .../Engines/ActiveAE/ActiveAESink.cpp         |  8 ++
+ .../ActiveAE/test/TestActiveAEBufferTimes.cpp | 76 ++++++++++++++++++-
+ 5 files changed, 166 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index efc7c1b415a1f951fa37dab0549f75a83e32bcdf..8360dfb81b8cb82b66a078b0acef190c5031ba92 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -181,6 +181,13 @@ std::string SoundPacketText(const CSoundPacket* packet)
+                              packet->config.sample_rate);
+ }
+ 
++// Keep the existing conversion, but never round a short period down to zero frames.
++unsigned int FramesAtRate(const AEAudioFormat& period, unsigned int rate)
++{
++  const float frames = period.m_frames * (static_cast<float>(rate) / period.m_sampleRate);
++  return std::max(1u, static_cast<unsigned int>(frames));
++}
++
+ //! \brief Retry interval for a sink that will not open, doubling to a ceiling.
+ //! A device that returns announces itself, so only a fault that clears by itself needs the
+ //! interval to stay short.
+@@ -2008,6 +2015,13 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+       //! @todo adjust to decoder
+       sinkInputFormat = outputFormat;
+     }
++    if (!CActiveAEBufferPool::HasPeriod(outputFormat))
++    {
++      CLog::Log(LOGERROR, "ActiveAE - no valid period for the audio buffers");
++      m_sinkInitFailed = true;
++      m_extError = true;
++      return;
++    }
+     m_internalFormat = outputFormat;
+ 
+     std::list<CActiveAEStream*>::iterator it;
+@@ -2016,7 +2030,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+       if (!(*it)->m_inputBuffers)
+       {
+         // align input buffers with period of sink or encoder
+-        (*it)->m_format.m_frames = m_internalFormat.m_frames * ((float)(*it)->m_format.m_sampleRate / m_internalFormat.m_sampleRate);
++        (*it)->m_format.m_frames = FramesAtRate(m_internalFormat, (*it)->m_format.m_sampleRate);
+ 
+         // create buffer pool
+         (*it)->m_inputBuffers = std::make_unique<CActiveAEBufferPool>((*it)->m_format);
+@@ -2076,9 +2090,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+         vizFormat.m_channelLayout = AE_CH_LAYOUT_2_0;
+         vizFormat.m_dataFormat = AE_FMT_FLOAT;
+         vizFormat.m_sampleRate = 44100;
+-        vizFormat.m_frames =
+-            m_internalFormat.m_frames *
+-            (static_cast<float>(vizFormat.m_sampleRate) / m_internalFormat.m_sampleRate);
++        vizFormat.m_frames = FramesAtRate(m_internalFormat, vizFormat.m_sampleRate);
+ 
+         // input buffers
+         m_vizBuffersInput = std::make_unique<CActiveAEBufferPool>(m_internalFormat);
+@@ -7140,6 +7152,11 @@ IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
+ 
+   AEAudioFormat format = audioFormat;
+   format.m_frames = format.m_sampleRate / 10;
++  if (!CActiveAEBufferPool::HasPeriod(format))
++  {
++    CLog::Log(LOGERROR, "ActiveAE - cannot open a stream without a valid audio period");
++    return nullptr;
++  }
+ 
+   if (format.m_dataFormat != AE_FMT_RAW)
+   {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index b014cbbaa6a10b0f78458b768f565632b426b088..361a24ccd6e0ad9bdfb179cc45c48d0ab2f78b22 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -16,6 +16,7 @@
+ #include "cores/AudioEngine/Utils/AudioSettingsLive.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ 
+@@ -104,8 +105,51 @@ void CActiveAEBufferPool::ReturnBuffer(CSampleBuffer *buffer)
+   m_freeSamples.push_back(buffer);
+ }
+ 
++uint64_t CActiveAEBufferPool::BufferCount(const AEAudioFormat& format, unsigned int timeMs)
++{
++  if (!format.m_sampleRate)
++    return 0;
++
++  // Keep the historical capacity for periods of at least one millisecond.
++  // The pause queues also use whole milliseconds to reserve their copies.
++  uint64_t requested = timeMs;
++  uint64_t period;
++  if (format.m_dataFormat == AE_FMT_RAW)
++  {
++    if (!format.m_streamInfo.m_sampleRate)
++      return 0;
++    const double ms = format.m_streamInfo.GetDuration();
++    // PackDTSHD accepts periods from 512 at up to 4 x 192 kHz for DTS-HD MA.
++    constexpr double MIN_RAW_MS = 512.0 * 1000 / (4 * 192000);
++    if (!std::isfinite(ms) || ms < MIN_RAW_MS)
++      return 0;
++    if (ms < 1)
++      return std::max<uint64_t>(5, static_cast<uint64_t>(std::ceil(timeMs / ms)));
++    period = static_cast<uint64_t>(ms);
++  }
++  else
++  {
++    if (!format.m_frames)
++      return 0;
++    const uint64_t scaledFrames = uint64_t{format.m_frames} * 1000;
++    period = scaledFrames / format.m_sampleRate;
++    if (!period)
++    {
++      // Both sides in thousandths of a frame. Rounding the period up
++      // to 1 ms would reserve only half the audio for a 0.5 ms period.
++      requested *= format.m_sampleRate;
++      period = scaledFrames;
++    }
++  }
++  return std::max<uint64_t>(5, requested / period + (requested % period != 0));
++}
++
+ bool CActiveAEBufferPool::Create(unsigned int totaltime)
+ {
++  const uint64_t count = BufferCount(m_format, totaltime);
++  if (!count)
++    return false;
++
+   CSampleBuffer *buffer;
+   SampleConfig config;
+   config.fmt = CAEUtil::GetAVSampleFormat(m_format.m_dataFormat);
+@@ -115,14 +159,7 @@ bool CActiveAEBufferPool::Create(unsigned int totaltime)
+   config.sample_rate = m_format.m_sampleRate;
+   config.channel_layout = CAEUtil::GetAVChannelLayout(m_format.m_channelLayout);
+ 
+-  unsigned int time = 0;
+-  unsigned int buffertime = (m_format.m_frames*1000) / m_format.m_sampleRate;
+-  if (m_format.m_dataFormat == AE_FMT_RAW)
+-  {
+-    buffertime = m_format.m_streamInfo.GetDuration();
+-  }
+-  unsigned int n = 0;
+-  while (time < totaltime || n < 5)
++  for (uint64_t i = 0; i < count; ++i)
+   {
+     buffer = new CSampleBuffer();
+     buffer->pool = this;
+@@ -130,8 +167,6 @@ bool CActiveAEBufferPool::Create(unsigned int totaltime)
+ 
+     m_allSamples.push_back(buffer);
+     m_freeSamples.push_back(buffer);
+-    time += buffertime;
+-    n++;
+   }
+ 
+   return true;
+@@ -164,7 +199,11 @@ CActiveAEBufferPoolResample::~CActiveAEBufferPoolResample()
+ bool CActiveAEBufferPoolResample::Create(
+     unsigned int totaltime, bool remap, bool upmix, bool normalize, float sublevel)
+ {
+-  CActiveAEBufferPool::Create(totaltime);
++  if (!CActiveAEBufferPool::Create(totaltime))
++  {
++    m_resamplerFailed = true;
++    return false;
++  }
+ 
+   m_remap = remap;
+   m_stereoUpmix = upmix;
+@@ -511,12 +550,13 @@ CActiveAEBufferPoolAtempo::~CActiveAEBufferPoolAtempo()
+ 
+ bool CActiveAEBufferPoolAtempo::Create(unsigned int totaltime)
+ {
+-  CActiveAEBufferPool::Create(totaltime);
++  const bool created = CActiveAEBufferPool::Create(totaltime);
+ 
++  // GetDelay can still query this stage before the engine handles the error.
+   m_pTempoFilter = std::make_unique<CActiveAEFilter>();
+   m_pTempoFilter->Init(CAEUtil::GetAVSampleFormat(m_format.m_dataFormat), m_format.m_sampleRate, CAEUtil::GetAVChannelLayout(m_format.m_channelLayout));
+ 
+-  return true;
++  return created;
+ }
+ 
+ void CActiveAEBufferPoolAtempo::ChangeFilter()
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 05dcf9f1def03f94b4f458dd58bbffe456b30c55..af3069a83ab60be130007c8ced31434429f1b68f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -12,6 +12,7 @@
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ 
+ #include <cmath>
++#include <cstdint>
+ #include <deque>
+ #include <memory>
+ #include <optional>
+@@ -70,6 +71,14 @@ class CActiveAEBufferPool
+ public:
+   explicit CActiveAEBufferPool(const AEAudioFormat& format);
+   virtual ~CActiveAEBufferPool();
++  //! Zero if the format has no usable period.
++  static uint64_t BufferCount(const AEAudioFormat& format, unsigned int timeMs);
++  static bool HasPeriod(const AEAudioFormat& format) { return BufferCount(format, 0) != 0; }
++  // A raw pool supplies its own packet size. The device still needs a positive write size.
++  static bool HasSinkPeriod(const AEAudioFormat& format)
++  {
++    return format.m_frames != 0 && HasPeriod(format);
++  }
+   virtual bool Create(unsigned int totaltime);
+   CSampleBuffer *GetFreeBuffer();
+   void ReturnBuffer(CSampleBuffer *buffer);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 5889fb9ea548360bd86df7fb11af95f14906f3bb..536aa9b0886b08ec9acf9086ec5bb100ed7c4e71 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -1619,6 +1619,14 @@ void CActiveAESink::OpenSink(bool drain)
+     return;
+   }
+ 
++  if (!CActiveAEBufferPool::HasSinkPeriod(m_sinkFormat))
++  {
++    CLog::LogF(LOGERROR, "the output returned an invalid audio period");
++    CloseSink(false);
++    m_extError = true;
++    return;
++  }
++
+   // Hades: the device that opened, as the list of outputs names it: the one that the sink gives back
+   // where the list has it, otherwise the one it was asked to open. The sink gives back the device as
+   // it opened it (ALSA: "hdmi:CARD=NVidia,DEV=0,AES0=0x06,AES1=0x82,AES2=0x00,AES3=0x09";
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
+index 9a18f992e99420a4dcb168fc5ebd464303f2eb65..e63f613f66b531faafc01a47535162c461eb3d62 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
+@@ -60,6 +60,78 @@ CSampleBuffer* Filled(CActiveAEBufferPool& input, int frames)
+ }
+ } // namespace
+ 
++TEST(TestActiveAEBufferTimes, ShortPcmPeriods)
++{
++  // The request is in milliseconds. A packet shorter than one must
++  // advance the reservation by its samples, not by a whole millisecond.
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(48000, 24), 10), 20u);
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(44100, 44), 10), 11u);
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(192000, 128), 10), 15u);
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(768000, 512), 6000), 9000u);
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(48000, 24), 0), 5u);
++
++  CActiveAEBufferPool pool(Pcm(48000, 24));
++  ASSERT_TRUE(pool.Create(10));
++  ASSERT_EQ(pool.m_freeSamples.size(), 20u);
++  EXPECT_EQ(pool.m_freeSamples.front()->pkt->max_nb_samples, 24);
++}
++
++TEST(TestActiveAEBufferTimes, KeepWholeMillisecondReservations)
++{
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(48000, 48), 10), 10u);
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(48000, 96), 25), 13u);
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(48000, 512), 200), 20u);
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(48000, 512), 10), 5u);
++
++  auto raw = Pcm(192000, 0);
++  raw.m_dataFormat = AE_FMT_RAW;
++  raw.m_streamInfo.m_sampleRate = 48000;
++  raw.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(raw, 200), 7u);
++  raw.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(raw, 200), 10u);
++  raw.m_streamInfo.m_sampleRate = 44100;
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(raw, 420), 20u);
++  raw.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTS_512;
++  raw.m_streamInfo.m_sampleRate = 48000;
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(raw, 200), 20u);
++}
++
++TEST(TestActiveAEBufferTimes, ShortRawPeriod)
++{
++  // A synthetic duration at the shortest carrier period the packer accepts.
++  auto raw = Pcm(192000, 0);
++  raw.m_dataFormat = AE_FMT_RAW;
++  raw.m_streamInfo.m_sampleRate = 192000;
++  raw.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
++  raw.m_streamInfo.m_dtsSamples = 128;
++  raw.m_streamInfo.m_dtsPeriod = 512;
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(raw, 10), 15u);
++  EXPECT_TRUE(CActiveAEBufferPool::HasPeriod(raw));
++  EXPECT_FALSE(CActiveAEBufferPool::HasSinkPeriod(raw));
++  raw.m_frames = 512;
++  EXPECT_TRUE(CActiveAEBufferPool::HasSinkPeriod(raw));
++}
++
++TEST(TestActiveAEBufferTimes, MissingPeriod)
++{
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(48000, 0), 10), 0u);
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(Pcm(0, 48), 10), 0u);
++  auto raw = Pcm(48000, 0);
++  raw.m_dataFormat = AE_FMT_RAW;
++  raw.m_streamInfo.m_sampleRate = 48000;
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(raw, 10), 0u);
++  raw.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD;
++  raw.m_streamInfo.m_dtsSamples = 0;
++  ASSERT_EQ(CActiveAEBufferPool::BufferCount(raw, 10), 0u);
++  CActiveAEBufferPool pool(raw);
++  EXPECT_FALSE(pool.Create(10));
++  EXPECT_TRUE(pool.m_allSamples.empty());
++  raw.m_streamInfo.m_dtsSamples = 512;
++  raw.m_streamInfo.m_sampleRate = 0;
++  EXPECT_EQ(CActiveAEBufferPool::BufferCount(raw, 10), 0u);
++}
++
+ // A frame of DTS is 10.667 ms: its time goes on as it is, and a buffer without a time has none
+ TEST(TestActiveAEBufferTimes, PassedOnAsTheyAre)
+ {
+@@ -86,7 +158,9 @@ TEST(TestActiveAEBufferTimes, PassedOnAsTheyAre)
+     CSampleBuffer* buffer = pool.m_outputSamples[i];
+     EXPECT_EQ(Has(buffer->timestamp), times[i].has_value()) << i;
+     if (times[i])
++    {
+       EXPECT_DOUBLE_EQ(Ms(buffer->timestamp), *times[i]) << i;
++    }
+     buffer->Return();
+   }
+   pool.m_outputSamples.clear();
+@@ -185,7 +259,7 @@ TEST(TestActiveAEBufferTimes, ThroughAtempo)
+       // (past the start of the filter, which builds up from silence)
+       if (k >= 8 && Has(out->timestamp) && out->pkt->nb_samples > 0 && frames[1] > 0.25f)
+       {
+-        const double index = frames[0] / frames[1] * 0.5 * SCALE - 1;
++        const double index = static_cast<double>(frames[0] / frames[1]) * 0.5 * SCALE - 1;
+         const double truth = start + index * 1000 / 48000;
+         const double told = Ms(out->timestamp) - static_cast<double>(out->pkt_start_offset) * 1000 /
+                                                      out->pkt->config.sample_rate;
