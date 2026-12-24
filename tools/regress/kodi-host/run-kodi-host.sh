@@ -489,6 +489,8 @@
 #   upnp      (2.1) Kodi's player on a UPnP renderer (upnp/renderer_test.cpp) with its Neptune and Platinum, against a
 #             renderer made here: replies that are late or never come, one stop, the deadline, the next song queued; and
 #             the playlists folder that its server and the remote access look for
+#   smbservers (2.1) the servers that smb:// lists (Kodi's TestSMBWSDiscoveryUtils and TestSMBZeroconfServers): the ones
+#             that answer WS-Discovery without the printers, and the ones that mDNS announces, each once
 #   nfs       (2.1) Kodi's NFS client with the libnfs of the image, over an NFSv3 server made here (nfs/nfs_test.cpp): its
 #             reads ahead, its connections, a server that takes one, and the links of a folder in the libraries
 #   compare   (2.1) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
@@ -4755,6 +4757,32 @@ stage_upnp() {
   mutants_clean
 }
 STAGES="$STAGES upnp"
+
+# (2.1) the servers that smb:// lists: SMBWSDiscoveryUtils.cpp and SMBZeroconfServers.cpp with the tests of Kodi. The
+# mutants: every address of a device taken for one, every device listed, a server listed by both ways, an address that
+# is only of a link, and a pass that is lost when a server comes while another one is resolved
+eval "build_before_smbservers() $(declare -f build | tail -n +2)"
+build() {
+  local F=$2/xbmc/platform/posix/filesystem GT
+  case $1 in
+    smbservers) mkdir -p "$3" && { GT=$(gtest) && $CXX ${WERR:-} $SAN -pthread -I "$GT" -I "$2/xbmc" "$F/SMBWSDiscoveryUtils.cpp" \
+                    "$F/SMBZeroconfServers.cpp" "$F/test/TestSMBWSDiscoveryUtils.cpp" "$F/test/TestSMBZeroconfServers.cpp" \
+                    "$RG_SHARED/gtest/main.o" "$RG_SHARED/gtest/gtest-all.o" -o "$3/t"; } > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_smbservers "$@" ;;
+  esac
+}
+eval "run_before_smbservers() $(declare -f run | tail -n +2)"
+run() { case $1 in smbservers) timeout 60 "$3/t" ;; *) run_before_smbservers "$@" ;; esac; }
+eval "pass_re_before_smbservers() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in smbservers) echo '^\[  PASSED  \] 39 tests\.$' ;; *) pass_re_before_smbservers "$@" ;; esac; }
+eval "fail_re_before_smbservers() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in smbservers) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;; *) fail_re_before_smbservers "$@" ;; esac; }
+stage_smbservers() {
+  check smbservers
+  mutants smbservers
+  mutants_clean
+}
+STAGES="$STAGES smbservers"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

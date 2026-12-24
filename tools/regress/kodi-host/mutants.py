@@ -108,6 +108,8 @@ NFSL = 'xbmc/filesystem/NFSLinkPaths.cpp'
 
 UPNPP = 'xbmc/network/upnp/UPnPPlayer.cpp'
 UPNPC = 'xbmc/network/upnp/UPnPPlayerController.h'
+SMBW = 'xbmc/platform/posix/filesystem/SMBWSDiscoveryUtils.cpp'
+SMBZ = 'xbmc/platform/posix/filesystem/SMBZeroconfServers.cpp'
 MUTANTS = [
     # ---- a 3D video and the Dolby Vision bridge (Stereo3DVideo.h and its callers)
     # (Hades: only the pictures whose base layer is no picture by itself: 3D in Automatic would be tone mapped by Kodi's
@@ -9627,6 +9629,15 @@ MUTANTS += [
     m('upnp-no-folder-set', 'xbmc/Util.cpp', [('          .empty())\n    return false;', '          .empty() && false)\n    return false;')],
       {'upnp': 1}),
     m('upnp-folder-without-slash', 'xbmc/Util.cpp', [('  URIUtils::AddSlashAtEnd(child);\n', '')], {'upnp': 1}),
+    # (2.1) the servers that smb:// lists
+    m('smb-all-addresses-before', SMBW, [('  return std::string(ipv4 != urls.end() ? *ipv4 : urls.front());', '  return std::string(xaddrs);')],
+      {'smbservers': 6}),
+    m('smb-printers-before', SMBW, [('    if (!IsComputer(device.types, device.computer) &&\n', '    if (false && !IsComputer(device.types, device.computer) &&\n')],
+      {'smbservers': 10}),
+    m('smb-server-twice', SMBZ, [('  if (!address.empty())\n    listed.emplace(address, port);\n', '')], {'smbservers': 4}),
+    m('smb-link-address', SMBZ, [('(group & 0xffc0) == 0xfe80', '(group & 0xffc0) == 0xffff')], {'smbservers': 2}),
+    m('smb-pass-lost', SMBZ, [('      m_state->again = true;\n', '')], {'smbservers': 2}),
+    m('smb-no-refresh', SMBZ, [('  changed();\n', '')], {'smbservers': 10}),
 ]
 
 # ---- the playback page of the player information (playpage/)
