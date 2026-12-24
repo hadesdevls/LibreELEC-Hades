@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Malard <malard@gmail.com>
+Date: Fri, 11 Sep 2026 19:27:58 +0100
+Subject: [PATCH] fixed: keep polling a UPnP renderer while the GUI is not
+ rendering
+
+CUPnPPlayer's thread polls the renderer's transport and position every half second, and that poll
+is what notices the end of a track. It was timed with CTimeUtils::GetFrameTime(), which only
+advances when CApplication::Render() runs. While Kodi is minimised the GUI is not rendered, so the
+poll stopped, the playback time froze and the end of the track went unnoticed: a playlist played to
+a renderer stayed on its current track until the window was restored. Against a mock renderer, Kodi
+sent nothing for the 19 seconds it was minimised.
+
+The schedule could also stop for good. A poll marked itself outstanding by clearing m_postime after
+sending, but Platinum sends from its own threads, so a reply that arrived before the player thread
+reached that line was overwritten, and nothing was outstanding to set it again.
+
+The poll is now timed on its own clock and marked outstanding before it is sent, under the lock its
+reply takes. A poll that cannot be sent is retried after the same interval instead of waited on.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+(cherry picked from commit 39897f61b33896e89a7bedc26fe763e1fce831ec)
+---
+ xbmc/network/upnp/UPnPPlayer.cpp | 26 ++++++++++++++++++--------
+ 1 file changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/network/upnp/UPnPPlayer.cpp b/xbmc/network/upnp/UPnPPlayer.cpp
+index f387e0a27569493fc29329f16663fdd4d5db1d2b..53fed1f8d4356c5eba849cd627e441ffc2686b2d 100644
+--- a/xbmc/network/upnp/UPnPPlayer.cpp
++++ b/xbmc/network/upnp/UPnPPlayer.cpp
+@@ -23,7 +23,6 @@
+ #include "settings/SettingsComponent.h"
+ #include "threads/Event.h"
+ #include "utils/StringUtils.h"
+-#include "utils/TimeUtils.h"
+ #include "utils/log.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoThumbLoader.h"
+@@ -120,12 +119,21 @@ public:
+ 
+   void UpdatePositionInfo()
+   {
+-    if (m_postime == 0 || m_postime > CTimeUtils::GetFrameTime())
+-      return;
++    {
++      std::unique_lock lock(m_section);
++      if (m_pollOutstanding || !m_nextPoll.IsTimePast())
++        return;
++      // Set before sending, because the reply that clears it can arrive before these return.
++      m_pollOutstanding = true;
++    }
+ 
+     m_control->GetTransportInfo(m_device, m_instance, this);
+-    m_control->GetPositionInfo(m_device, m_instance, this);
+-    m_postime = 0;
++    if (NPT_FAILED(m_control->GetPositionInfo(m_device, m_instance, this)))
++    {
++      std::unique_lock lock(m_section);
++      m_pollOutstanding = false;
++      m_nextPoll.Set(500ms);
++    }
+   }
+ 
+   void OnGetPositionInfoResult(NPT_Result res,
+@@ -142,7 +150,8 @@ public:
+     }
+     else
+       m_posinfo = *info;
+-    m_postime = CTimeUtils::GetFrameTime() + 500;
++    m_pollOutstanding = false;
++    m_nextPoll.Set(500ms);
+     m_posevnt.Set();
+   }
+ 
+@@ -157,8 +166,6 @@ public:
+   NPT_Result m_resstatus;
+   CEvent m_resevent;
+ 
+-  unsigned int m_postime = 0;
+-
+   CEvent m_posevnt;
+   PLT_PositionInfo m_posinfo;
+ 
+@@ -167,6 +174,9 @@ public:
+ 
+ private:
+   mutable CCriticalSection m_section;
++  // Polling starts with the first position reply, which OpenFile asks for.
++  bool m_pollOutstanding = true;
++  XbmcThreads::EndTime<> m_nextPoll;
+   Logger m_logger;
+ };
+ 
