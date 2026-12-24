@@ -1020,6 +1020,19 @@ def kodi_cell(font):
     return rnd(max(f.bbox.yMax, f.ascender) * sc + 0.5) - rnd(min(f.bbox.yMin, f.descender) * sc - 0.5)
 
 
+# the rows whose value can have more lines (HadesPanelRowWide, HadesPanelRowText): with one line, they have to be as high
+# as the rows beside them, with the text in the middle and the rule on their last line
+for r in dialog.iter("control"):
+    if r.get("_row") not in ("HadesPanelRowWide", "HadesPanelRowText"):
+        continue
+    high = float(r.find("height").get("min"))
+    box = next(c for c in r if c.get("type") == "textbox")
+    rule = [c for c in r if c.get("type") == "image"][-1]
+    cell, above = kodi_cell(box.findtext("font")), float(box.findtext("top"))
+    if above * 2 != high - cell or above + cell + float(rule.findtext("top")) != high - 1:
+        fail("a row of %g px in %s, whose line is %d: its text begins at %g and its rule is %g below it" %
+             (high, box.findtext("font"), cell, above, float(rule.findtext("top"))))
+
 labels = [c for c in dialog.iter("control") if c.get("type") in ("label", "button", "fadelabel", "textbox")]
 SPEAKER_NAME = re.compile(r"(FL|FR|FC|FLC|FRC|LFE|SL|SR|BL|BR|BC|TFL|TFC|TFR|TC|TSL|TSR|TBL|TBC|TBR)")
 measured = 0

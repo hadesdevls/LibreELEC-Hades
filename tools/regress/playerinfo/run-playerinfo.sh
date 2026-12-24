@@ -340,6 +340,9 @@ PY
     rg_item skin-check-page-button-bar NOT-RUN "the panel of this tree has no button of the upscaler"
   fi
   # the graph of the light of a film over the rows of the Dolby Vision page, as it was up to 2.0
+  sc_mutant skin-check-row-rule 's2 = s.replace("name=\"ruletop\" value=\"-2.5\"", "name=\"ruletop\" value=\"-3.5\"")' \
+    "the rule of the rows of more lines two pixels higher than that of the others, as it was" 'a row of' \
+    addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
   sc_mutant skin-check-graph-over-rows 's2 = s.replace("<visible>!Skin.HasSetting(HadesPanelAllValues)</visible>", "")' \
     "the light of the film and every value of the page at once" 'lies over the column' "$D"
   M=$RG_W/sp-mut
