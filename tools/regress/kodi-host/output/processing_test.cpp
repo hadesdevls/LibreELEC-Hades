@@ -4,12 +4,18 @@
 #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
 #include "settings/HadesProfiles.h"
 #include "utils/PlaybackSummary.h"
+#include "utils/PlayerInfoPicture.h"
+#include <limits>
+#include <memory>
 #include <cassert>
 #include <map>
 #include <cstdio>
 #include <string>
 #include <utility>
 #include "processing_types.inc"
+using KODI::UTILS::PLAYERINFO::PictureProcessing;
+using KODI::UTILS::PLAYERINFO::PictureDetails;
+namespace Profiles = KODI::SETTINGS::PROFILES;
 using Info = std::map<std::string, std::string>;
 struct StringUtils {
   static std::string Format(std::string_view format, float v) {
@@ -39,7 +45,17 @@ struct CWinSystemGbmGLESContext {
   Mapping m_dvLowLatencyMapping;
   Saved m_dvLowLatencyWithout,m_dvConvertWithout;
   bool UpscalerUsable() const { return !failed; }
-  void VideoProcessing(Info&) const;
+  void VideoProcessing(Info&, PictureProcessing&) const;
+  std::string hdrType, layers;
+  int profile{}, compat{}, videoWidth{}, videoHeight{};
+  double videoFps{}, modeHz{};
+  bool checking{}, plus{};
+  struct { std::string signal; } input;
+  std::shared_ptr<const Profiles::Decision> decision;
+  std::string dv(std::string_view key) const {
+    assert(key=="hades.dv.layers");
+    return layers;
+  }
   Info m_playerInfoPublished;
   struct Home {
     Info fields;
@@ -57,6 +73,8 @@ struct CWinSystemGbmGLESContext {
     const int now=0;
     const struct { bool values, flash; } publishing{open, false};
 #include "processing_call.inc"
+    info["hades.video.hdr10plus"]=plus?"yes":"";
+#include "picture_call.inc"
 #include "processing_publish.inc"
     return window.fields;
   }
@@ -155,6 +173,102 @@ static void sdr() {
   p={}; check("","");
 }
 
+static void pictureDetails() {
+  namespace P=KODI::SETTINGS::PROFILES;
+  CWinSystemGbmGLESContext w;
+  auto details=[&](bool open=true, bool summary=false) {
+    const auto& fields=w.panel(open, summary);
+    const auto it=fields.find("hades.video.picture");
+    return it==fields.end()?std::string{}:it->second;
+  };
+  assert(details().empty());
+  w.checking=true;
+  w.hdrType="irrelevant:profile";
+  w.input.signal="unused|field";
+  w.layers="private";
+  w.videoWidth=1920;
+  w.videoFps=std::numeric_limits<double>::quiet_NaN();
+  w.modeHz=std::numeric_limits<double>::infinity();
+  assert(details()=="1|-:0:0:-:0:0:0|64566:0:64574:0|-:0:0|-");
+
+  w.profile=7;
+  w.compat=6;
+  w.layers="FEL";
+  w.hdrType="dolbyvision";
+  w.videoWidth=3840;
+  w.videoHeight=2160;
+  w.videoFps=24000.0/1001;
+  w.modeHz=48000.0/1001;
+  w.input.signal="dv";
+  Bridge b;
+  w.m_dvBridge=&b;
+  w.m_dvSignalling=true;
+  w.m_dvShown.valid=true;
+  assert(details()=="1|dv:7:0:FEL:3840:2160:23976|64566:0:64572:0|dv:0:47952|-");
+  b.data.valid=true;
+  P::Profile rule;
+  rule.name="Private profile";
+  rule.display={false,1,2,"Private display"};
+  rule.peak={false,200,4000};
+  rule.format=P::Format::DV7;
+  rule.video={3840,2160,23976,P::Scan::PROGRESSIVE};
+  P::Facts facts;
+  facts.video=rule.video;
+  facts.kind=P::Kind::DV7;
+  facts.peak=1000;
+  facts.display=rule.display;
+  auto other=rule;
+  other.format=P::Format::HDR10;
+  const auto select=[&](int force, bool on=true) {
+    w.decision=std::make_shared<const P::Decision>(P::Decide(facts,{other,rule},on,{},{},force));
+  };
+  select(-1);
+  const char* automatic="1|dv:7:0:FEL:3840:2160:23976|64566:0:64573:0|dv:1:47952|auto:2:2:dv7:3840:2160:1:23976:200:4000:1";
+  assert(details()==automatic);
+  const auto writes=w.window.writes;
+  assert(details()==automatic);
+  assert(w.window.writes==writes);
+  select(0);
+  w.layers="MELSKIP";
+  b.data.transport=3;
+  w.m_dvLowLatencyMappingSet=true;
+  w.m_dvLowLatencyMapping={true,DVBRIDGE_HDR10_CURVE_SPLINE};
+  w.m_upscaleRequested=true;
+  w.m_dvShown.upscaler=3;
+  w.videoWidth=1920;
+  w.videoHeight=1080;
+  const char* lowLatency="1|dv:7:0:MELSKIP:1920:1080:23976|64568:3:64580:1|dv:2:47952|manual:1:2";
+  assert(details()==lowLatency);
+  assert(details(false,true)==lowLatency);
+  assert(details(false).empty());
+  select(P::NO_PROFILE);
+  w.layers="FELGAP";
+  assert(details()=="1|dv:7:0:FELGAP:1920:1080:23976|64568:3:64580:1|dv:2:47952|manual:0:2");
+  facts.peak=0;
+  select(-1);
+  assert(details().ends_with("|auto:0:2"));
+  select(-1,false);
+  w.layers="unrecognized";
+  w.hdrType="hdr10";
+  w.plus=true;
+  w.input.signal="pq";
+  w.m_dvSignalling=false;
+  w.m_upscaleRequested=false;
+  w.m_dvConvertBridge=&b;
+  w.m_conversionCopied=true;
+  b.picture.mapped=true;
+  b.picture.hdr10plus=true;
+  assert(details()=="1|hdr10plus:0:0:-:1920:1080:23976|64566:0:64577:0|pq:0:47952|-");
+  w.hdrType="dolbyvision";
+  w.profile=8;
+  w.compat=1;
+  w.layers="BL";
+  w.input.signal="hdr10plus";
+  assert(details()=="1|dv:8:1:BL:1920:1080:23976|64566:0:64577:0|hdr10plus:0:47952|-");
+  w.checking=false;
+  assert(details().empty());
+}
+
 int main() {
   CWinSystemGbmGLESContext w;
   auto verify = [&](int s,int t,const char* name="") {
@@ -228,5 +342,7 @@ int main() {
   puts("ok: guard, discarded conversion, Kodi fallback, TV-led, LLDV, scene override, HDR tunnel");
   w={}; verify(64566,64574);
   sdr();
+  pictureDetails();
+  puts("ok: reader picture, curve and scaler, private names, unknown fields, rules, summary and close");
   puts("ok: no stale information for the next video, SDR target, profile, format and panel changes");
 }

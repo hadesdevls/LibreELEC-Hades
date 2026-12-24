@@ -22,7 +22,7 @@ While the player information is open, `hades.video.sdrwhite` gives the white in 
 
 ## Reading details from a Python add-on
 
-For a badge or an overview, use [the playback summary](#the-playback-summary). It stays available with the dialog closed. An add-on with its own details page can request the player information that **O** shows, including `hades.video.scaling` and `hades.video.tonemap`. An empty field means there is no value to report. With **O** closed, this request leaves the GPU sampler off.
+For a badge or an overview, use [the playback summary](#the-playback-summary). It stays available with the dialog closed. An add-on with its own details page can request the player information that **O** shows, including `hades.video.scaling` and `hades.video.tonemap`. An empty field means there is no value to report. When the player information is closed, this request leaves the GPU sampler off.
 
 In 2.1, start with `home = xbmcgui.Window(10000)`. Check `home.getProperty('hades.info.api') == '1'` before writing anything. Older versions can echo a property even when they have no support for it. The following controls belong to the Python window object. Read them with `getProperty`.
 
@@ -33,6 +33,29 @@ In 2.1, start with `home = xbmcgui.Window(10000)`. Check `home.getProperty('hade
 Kodi checks requests up to twice a second. Let the next update arrive without holding the interface. For video, read `hades.play.id`, `hades.play.state` and `hades.info.revision` before and after the fields. Accept the details only when both reads agree, the ID and revision are nonempty, and the state is `ready`. For a fresh sample, wait for a revision different from the one you saw when you requested details. The revision covers a completed set of player details. The display, source and Dolby Vision properties update separately.
 
 For audio or a check that needs the first pictures, compare the nonempty `hades.info.sample` before and after reading. It changes when Kodi finishes publishing details or updates the source and output fields. An empty sample means a complete reading is unavailable. For video, check the ID and state on both sides too. A sample during `starting` or `changing` records a transition. Only `ready` with a valid revision gives a settled result.
+
+### Reading one picture in another language
+
+A local reader can show the same picture information as Kodi in a different language. While a reader has requested details, `hades.video.picture` gives one snapshot. It covers the input, the last reported processing, the selected output and the picture rule. It has no file, profile or display names. These readings describe the player. Measuring the signal at the TV requires separate equipment.
+
+Keep the request alive as described above. For a new picture, wait for a new revision. Read the video ID, state, sample and revision on both sides of the property. Keep the result only if the two readings match, the same video is still `ready` and the sample and revision are equal and nonempty. Clear the view on a change. A separate output update can change the sample before the next set of details. Never fill a missing field with one from a previous video.
+
+Version 1 has five parts separated by `|`. Fields inside each part use `:`. Skip unrecognized versions and incomplete records.
+
+| Part | Fields in order |
+| --- | --- |
+| Version | `1` |
+| Source | Signal, DV profile, compatibility ID for profile 8, layers, width, height, frames per second × 1,000 |
+| Processing | Scaling label, method, tone mapping label, curve |
+| Output | Signal, DV transport, refresh rate in Hz × 1,000 |
+| Picture profile | `-`, or `manual` or `auto` followed by profile number and total count. A matched automatic rule also includes format, width, height, scan, frame rate × 1,000, exclusive lower and inclusive upper mastering peaks in cd/m² and a flag for a display condition. |
+
+- Signals are `sdr`, `hlg`, `hdr10plus`, `dv`, `hdr10` (source), `pq` or `hdrgamma` (output), or `-` if unknown. Zero means no reading for a size, rate or DV profile. Transport is 1 for TV-led DV, 2 for low latency or 0 when neither is confirmed.
+- Layers are `BL`, `FEL`, `FELGAP`, `MEL`, `MELSKIP` or `-`. A gap means the FEL residual was omitted for that picture. A skipped MEL needs no residual.
+- The label numbers refer to Hades' Estuary strings 64566–64580. Method 1 through 7 follows `dvbridge_upscale_method`. Curve 1 through 4 is libplacebo spline, BT.2390, BT.2390 (libplacebo) or SMPTE ST 2094-10. Zero indicates that there is no specific method or curve to name.
+- Profile numbers start at one. Zero means no profile was chosen. Automatic conditions describe the rule that selected this profile. Formats are `any` (any HDR), `dv`, `dv5`, `dv7`, `dv8`, `hdr10`, `hdr10plus` and `hlg`. Scan 1 is progressive and 2 is interlaced. Zero omits a condition or bound. The display flag is 1 when the rule requires a particular display.
+
+For example, `1|sdr:0:0:-:1920:1080:23976|64568:3:64574:0|sdr:0:47952|-` describes 1920 × 1080 SDR at 23.976 fps upscaled with FSRCNNX x2 (16-0-4-1), with no Hades tone curve, sent as SDR at 47.952 Hz. The source dimensions alone do not specify the scan.
 
 ## Controlling the video analyzer
 

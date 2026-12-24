@@ -28,9 +28,11 @@ types+=block(hp,'static inline enum dvbridge_hdr10_curve dvbridge_sdr_curve_of_s
     'struct dvbridge_hdr10_mapping dvbridge_sdr_mapping_custom(')))
 types+=block((b/'dvbridge_upscale.c').read_text(),'const char *dvbridge_upscale_name(int method)\n{','\n}')
 (d/'processing_types.inc').write_text(types)
-(d/'processing_method.inc').write_text(block(f,'void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string>& info) const','\n}'))
+(d/'processing_method.inc').write_text(block(f,'void CWinSystemGbmGLESContext::VideoProcessing(','\n}'))
 (d/'processing_empty.inc').write_text(block(f,'      {"hades.video.scaling", ""},','      {"hades.video.sdrgamma", ""},'))
-(d/'processing_call.inc').write_text(block(f,'    if (publishing.values)\n      VideoProcessing(info);','VideoProcessing(info);'))
+(d/'processing_call.inc').write_text(block(f,'    PictureProcessing processing;','VideoProcessing(info, processing);'))
+(d/'picture_call.inc').write_text(block(f,'      if (checking && publishing.values)',
+                                       'videoFps, processing, input.signal, modeHz, decision.get());'))
 (d/'processing_publish.inc').write_text(block(f,'  for (const auto& [key, value] : info)\n  {\n    if (!publishing.values)','\n  }'))
 (d/'menu_methods.inc').write_text(''.join(block(f,'void CWinSystemGbmGLESContext::SdrMenus'+name+'(','\n}') for name in ('KeepStep','AskKeep','Revert','Try','Check','End')))
 (d/'menu_present.inc').write_text(block(f,'  if (m_sdrMenus && rendered &&','    m_sdrMenusCheck = true;'))

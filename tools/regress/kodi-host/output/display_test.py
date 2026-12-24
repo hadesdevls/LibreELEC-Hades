@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 
 # Each named test must actually reach every group of checks.
 GROUPS = {"sdr_menu": 6, "converter_trial": 4, "converter_flow": 7,
-          "processing": 4, "processing_cache": 1, "display_dolby": 4}
+          "processing": 5, "processing_cache": 1, "display_dolby": 4}
 # Verify why a change fails. A compiler or sanitizer failure is never a successful control.
 MUTATIONS = [
     ("SDR white", "processing_cache", "cache_write.inc",
@@ -43,6 +43,13 @@ MUTATIONS = [
      "if (kept < 0)", "if (kept < 5)", "dvbridge_render_picture_info(&r)==p"),
     ("unused scaler", "processing", "processing_method.inc",
      "if (!small)", "if (true)", "expected 64569 /"),
+    ("absent reader", "processing", "picture_call.inc",
+     "if (checking && publishing.values)", "if (publishing.values)", "details().empty()"),
+    ("picture transport", "processing", "processing_method.inc",
+     "processing.transport = detail.transport == 3 ? 2 : 1;", "processing.transport = 1;",
+     "details()==lowLatency"),
+    ("profile source", "processing", "picture_call.inc",
+     "modeHz, decision.get()", "modeHz, nullptr", "details()==automatic"),
     ("scene curve", "processing", "processing_method.inc",
      "dynamic = picture->hdr10plus;", "dynamic = false;", "expected 64568 / 64577"),
     ("changed display", "converter_trial", "DVConverter.h",
