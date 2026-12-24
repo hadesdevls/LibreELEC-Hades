@@ -155,7 +155,15 @@ br = types.ModuleType('backup_restore')
 br.__file__ = SCRIPT
 exec(compile(open(SCRIPT, encoding='utf-8').read(), SCRIPT, 'exec'), br.__dict__)
 RESTARTS = []
-br.countdown_and_reboot = lambda seconds: RESTARTS.append(seconds)
+SCREENS = []  # what the screen says at each restart, where it is not that the backup was restored
+
+
+def reboot(seconds, said=None):
+    RESTARTS.append(seconds)
+    SCREENS.append(said)
+
+
+br.countdown_and_reboot = reboot
 # (the time in the name of each copy: one restart apart, as at real starts)
 CLOCK = iter(range(1765000000, 1765100000, 600))
 if not missing:
@@ -178,8 +186,8 @@ settings('A')
 restore_of(os.path.join(S, 'backup', 'B.tar.zst'))
 start_that_restores()
 check('the restore puts the settings of the copy in place', tag_now() == '<settings>B</settings>', tag_now())
-check('and restarts, its copy taken away', RESTARTS == [5] and not os.listdir(os.path.join(S, '.restore')),
-      f'{RESTARTS} {os.listdir(os.path.join(S, ".restore"))}')
+check('and restarts, its copy taken away', RESTARTS == [5] and SCREENS == [None] and not os.listdir(os.path.join(S, '.restore')),
+      f'{RESTARTS} {SCREENS} {os.listdir(os.path.join(S, ".restore"))}')
 copies = hades_update.restore_copies(FOLDER) if not missing else []
 check('a copy of the settings of before is kept', len(copies) == 1, f'{copies}')
 if copies:
@@ -348,7 +356,7 @@ if not missing and not kept_there:
     start_that_restores()
     br.extract_backup = real_extract
     check('docker: a restore that fails puts them back', docker_inode() == now and RESTARTS == [30] and
-          not os.path.lexists(ASIDE), f'{docker_inode()} {RESTARTS}')
+          SCREENS[-1] and not os.path.lexists(ASIDE), f'{docker_inode()} {RESTARTS} {SCREENS[-1:]}')
 
     # a backup that does not name them (System > Backup, or a copy of 2.0): as always
     settings('G')
