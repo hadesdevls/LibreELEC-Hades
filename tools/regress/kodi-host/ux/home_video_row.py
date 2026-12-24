@@ -25,13 +25,25 @@ def declarations(path):
                   flags=re.M).replace(' override', '')
 
 
-def build(root, work):
+def build(root, work, edits={}):
+    # Edits are the changes of a mutant (home_sources_mutants.py).
+    def read(path):
+        text = path.read_text()
+        for old, new in edits.get(path.relative_to(root).as_posix(), ()):
+            if text.count(old) != 1:
+                raise ValueError(f'{path}: expected once: {old!r}')
+            text = text.replace(old, new)
+        return text
+
     plugin = root / 'filesystem/PluginDirectory.cpp'
-    source = plugin.read_text()
+    source = read(plugin)
     methods = (
         'CPluginDirectory::CPluginDirectory()',
         'CPluginDirectory::CPluginDirectory(std::shared_ptr',
         'CPluginDirectory::~CPluginDirectory(',
+        'bool CPluginDirectory::IsCancelled(',
+        'void CPluginDirectory::OnScriptStarted(',
+        'std::chrono::seconds CPluginDirectory::GetExitTime(',
         'bool CPluginDirectory::StartScript(',
         'bool CPluginDirectory::GetDirectory(',
         'bool CPluginDirectory::AddItem(',
@@ -39,6 +51,9 @@ def build(root, work):
         'void CPluginDirectory::CancelDirectory(',
         'void CPluginDirectory::SetProperty(',
     )
+    for name in ('filesystem/PluginRequest.h', 'interfaces/generic/ScriptText.h',
+                 'interfaces/generic/ScriptText.cpp'):
+        (work / Path(name).name).write_text(read(root / name))
     (work / 'plugin.inc').write_text(
         declarations(plugin.with_suffix('.h')) + '\nusing namespace XFILE;\n' +
         ''.join(extract(source, name) for name in methods))
@@ -64,7 +79,7 @@ def build(root, work):
                 'static int ActivateWindow('))
 
     provider = root / 'guilib/listproviders/DirectoryProvider.cpp'
-    source = provider.read_text()
+    source = read(provider)
     methods = (
         'CDirectoryProvider::CDirectoryProvider(const TiXmlElement',
         'CDirectoryProvider::CDirectoryProvider(std::string',
@@ -96,7 +111,8 @@ def build(root, work):
          if 'bool ExecuteVideoRowAction(' in source else '') +
         ''.join(extract(source, name) for name in methods))
     binary = work / 'home_video_row'
-    subprocess.run(['g++', '-std=c++20', '-O1', '-pthread', '-Wall', '-Wextra', '-Werror',
+    subprocess.run(['g++', '-std=c++20', '-O1', '-pthread', '-Wall', '-Wextra',
+                    '-w' if edits else '-Werror',
                     '-Wno-unused-parameter', '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=all', '-I', work,
                     Path(__file__).resolve().with_suffix('.cpp'), '-o', binary],

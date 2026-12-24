@@ -35,18 +35,31 @@ def fallback(guilib):
     return action[0] + '\n' + focus[0] + '\n#undef SET_CONTROL_FOCUS\n'
 
 
-def build(windows, work):
+def build(windows, work, edits={}):
     # Only the includes for external Kodi services are replaced. Compile the
-    # controller, its declarations and the stored settings implementation together.
-    for name in ('HomePins.h', 'GUIWindowHome.h', 'HomeSources.cpp'):
-        source = (windows / name).read_text()
-        source = re.sub(r'^#include "(?!(?:GUIWindowHome|HomePins)\.h").*"$', '', source,
-                        flags=re.M)
-        (work / name).write_text(source)
+    # controller, its declarations and the stored settings implementation together. Edits are the
+    # changes of a mutant (home_sources_mutants.py), and time is the clock of the test.
+    root = windows.parent
+    names = ('windows/HomePins.h', 'windows/HomeNotes.h', 'windows/HomeSources.h',
+             'windows/GUIWindowHome.h', 'windows/GUIWindowHadesSearch.h',
+             'windows/HomeSources.cpp', 'windows/HomeEditor.cpp',
+             'windows/GUIWindowHadesSearch.cpp', 'interfaces/generic/ScriptText.h',
+             'interfaces/generic/ScriptText.cpp', 'filesystem/PluginRequest.h')
+    kept = '|'.join(re.escape(Path(name).name) for name in names if name.endswith('.h'))
+    for name in names:
+        source = (root / name).read_text()
+        for old, new in edits.get(name, ()):
+            if source.count(old) != 1:
+                raise ValueError(f'{name}: expected once: {old!r}')
+            source = source.replace(old, new)
+        source = re.sub(rf'^#include "(?!(?:{kept})").*"$', '', source, flags=re.M)
+        source = source.replace('std::chrono::steady_clock', 'TestClock')
+        (work / Path(name).name).write_text(source)
     (work / 'callbacks.inc').write_text(callbacks((windows / 'GUIWindowHome.cpp').read_text()))
     (work / 'fallback.inc').write_text(fallback(windows.parent / 'guilib'))
     exe = work / 'home_sources'
-    subprocess.run(['g++', '-std=c++20', '-O1', '-pthread', '-Wall', '-Wextra', '-Werror',
+    subprocess.run(['g++', '-std=c++20', '-O1', '-pthread', '-Wall', '-Wextra',
+                    '-w' if edits else '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', work,
                     Path(__file__).resolve().with_suffix('.cpp'), '-o', exe],
                    cwd=work, check=True)

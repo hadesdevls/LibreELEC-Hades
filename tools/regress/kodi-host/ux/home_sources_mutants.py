@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+"""Changes of the code of Home and its search that home_sources and home_video_row must catch.
+
+Each mutant is one edit of a copy. A mutant that no longer applies is out of date, and stops the run.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import home_sources  # noqa: E402
+import home_video_row  # noqa: E402
+
+TEXT = 'interfaces/generic/ScriptText.cpp'
+NOTES = 'windows/HomeNotes.h'
+SOURCES = 'windows/HomeSources.cpp'
+EDITOR = 'windows/HomeEditor.cpp'
+PAGE = 'windows/GUIWindowHadesSearch.cpp'
+PLUGIN = 'filesystem/PluginDirectory.cpp'
+PROVIDER = 'guilib/listproviders/DirectoryProvider.cpp'
+
+HOME = (
+    ('words for any script of the add-on', TEXT, ' || *item->m_scriptId != scriptId', ''),
+    ('words in a hidden field', TEXT, 'if (hidden || item->Expired())', 'if (item->Expired())'),
+    ('words after their time', TEXT, 'if (hidden || item->Expired())', 'if (hidden)'),
+    ('words more than once', TEXT, '  Drop(item.get());\n  if (hidden', '  if (hidden'),
+    ('words for a later run', TEXT, 'return item->m_addonId == addonId || item->Expired();',
+     'return item->Expired();'),
+    ('words offered to another address', TEXT, '  if (offered.first != url)\n    return {};\n', ''),
+    ('address with options of the protocol', NOTES,
+     "url.find('|') != std::string_view::npos ||\n      ", ''),
+    ('answer of another add-on', NOTES, 'id.empty() || PluginId(results) != id ||', 'id.empty() ||'),
+    ('answer inside a word', NOTES, '(at > 0 && isWord(value[at - 1])) ||', ''),
+    ('words that become options', NOTES, 'url += TEXT::EncodeUrl(words);', 'url += words;'),
+    ('notes of folders that are gone', NOTES,
+     'std::erase_if(m_items, [&wanted](const Note& note) { return !wanted(note.url); });',
+     '(void)wanted;'),
+    ('an entry without its folder', NOTES,
+     "(kind != Kind::ACTION || PluginId(parent) == id) &&", ''),
+    ('an add-on started with Home', SOURCES, 'ShowSource(0, false, restore ? &*back : nullptr);',
+     'ShowSource(1, false, restore ? &*back : nullptr);'),
+    ('no time limit', SOURCES, '  if (ask)\n  {\n    m_request = std::make_shared<CPluginRequest>();\n'
+     '    m_request->deadline = m_start + LIMIT;',
+     '  if (ask)\n  {\n    m_request = std::make_shared<CPluginRequest>();'),
+    ('an add-on that goes on alone', SOURCES, '    m_request->wanted = false;\n', ''),
+    ('answers of another profile', SOURCES,
+     '  if (m_sourceProfile < 0 || m_sourceProfile != m_answersProfile)\n    m_answers.clear();\n', ''),
+    ('an old answer taken for new', SOURCES, ' && Row::Clock::now() - answer->second.time < FRESH',
+     ''),
+    ('asked every time', SOURCES, 'constexpr auto FRESH = 10min;', 'constexpr auto FRESH = 0min;'),
+    ('an empty answer kept', SOURCES, '    m_answers.erase(m_sourceKey);\n  if (state == m_rowState)',
+     '    ;\n  if (state == m_rowState)'),
+    ('an entry run from another folder', SOURCES,
+     '    if (path != source.parent)\n      return;\n', ''),
+    ('learned without the words', SOURCES,
+     'else if (path != source.url && opened->text->Asked())', 'else if (path != source.url)'),
+    ('learned too late', SOURCES, 'Row::Clock::now() >= opened->end || ', ''),
+    ('a search that was taken off', SOURCES,
+     '  if (!config || !std::ranges::any_of(SearchSources(*config), [&source](const Source& current)\n'
+     '                                      { return current.key == source.key; }))',
+     '  if (!config)'),
+    ('a change over another', SOURCES, 'current->pins.Save() != before.pins.Save() ||', ''),
+    ('a file that was not written', SOURCES, '  if (written && XFILE::CFile::Rename(part, NOTES_FILE))',
+     '  if (XFILE::CFile::Rename(part, NOTES_FILE))'),
+    ('labels with tags', SOURCES, '  CGUITextLayout::Filter(text);\n', ''),
+    ('a folder that asks taken for a row', EDITOR, '    if (asks)\n      Select(', '    if (false)\n      Select('),
+    ('a folder that asks not found', EDITOR, 'if (asks && search)', 'if (asks && !search)'),
+    ('a folder of an add-on that is gone', EDITOR,
+     'return FindSource(Sources(config.notes), note.url) != nullptr;', 'return true;'),
+    ('titles offered as searches', EDITOR, 'item.GetVideoInfoTag()->m_type.empty()', 'true'),
+    ('the lock of the settings', EDITOR,
+     ' ||\n      !g_passwordManager.CheckMenuLock(WINDOW_SETTINGS_MENU))', ')'),
+    ('every row at once', PAGE, 'MAX_LOADING = 2', 'MAX_LOADING = 12'),
+    ('rows far from the user', PAGE, 'ROWS_AHEAD = 2', 'ROWS_AHEAD = 12'),
+    ('an add-on asked twice at once', PAGE, 'return other.row.Loading() &&', 'return false &&'),
+    ('a row that nobody knows how to fill', PAGE, "return !source.answer.empty() && ", "return "),
+    ('focus taken from the user', PAGE, 'if (m_moved || ', 'if ('),
+    ('results left behind', PAGE, '  if (!stays)\n', '  if (false)\n'),
+    ('results of a locked profile', PAGE,
+     'void CGUIWindowHadesSearch::FrameMove()\n{\n'
+     '  if (m_profile >= 0 && ActiveProfile() != m_profile)\n    Clear();\n',
+     'void CGUIWindowHadesSearch::FrameMove()\n{\n'),
+)
+
+ROW = (
+    ('a late answer', PROVIDER, ' &&\n                        m_request->Wanted()\n', '\n'),
+    ('a failure that empties the row', PROVIDER,
+     '      m_request->state = CPluginRequest::State::FAILED;\n      return false;\n',
+     '      m_request->state = CPluginRequest::State::FAILED;\n      return true;\n'),
+    ('a full list without its words', PROVIDER,
+     '    if (m_request && m_request->text)\n      m_currentBrowse = BrowseMode::NEVER;\n', ''),
+    ('a known answer that asks', PROVIDER, '    if (m_ask && !m_request)\n', '    if (!m_request)\n'),
+    ('a row that takes the words of a window', PLUGIN,
+     'm_text = m_request ? m_request->text : CScriptText::Take(path);',
+     'm_text = CScriptText::Take(path);'),
+    ('a disabled add-on', PLUGIN, 'IsCancelled() const\n{\n  return m_cancelled ||',
+     'IsCancelled() const\n{\n  return false && m_cancelled &&'),
+    ('half a minute for each row', PLUGIN, 'return m_request ? 3s :', 'return m_request ? 30s :'),
+)
+
+
+def caught(root, module, folder, mutant):
+    name, file, old, new = mutant
+    with tempfile.TemporaryDirectory() as directory:
+        exe = module.build(root / folder, Path(directory), {file: ((old, new),)})
+        try:
+            result = subprocess.run([exe], capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return name, 'it does not end'
+    failed = [line for line in result.stderr.decode(errors='replace').splitlines()
+              if line.startswith(('Home sources: ', 'Home video row: '))]
+    if result.returncode == 0:
+        return name, None
+    return name, failed[0] if failed else 'it stops with an error'
+
+
+if __name__ == '__main__':
+    tree = Path(sys.argv[1]).resolve() / 'xbmc'
+    plan = ([(tree, home_sources, 'windows', mutant) for mutant in HOME] +
+            [(tree, home_video_row, '', mutant) for mutant in ROW])
+    with ThreadPoolExecutor(int(os.environ.get('REGRESS_JOBS', '4'))) as pool:
+        results = list(pool.map(lambda task: caught(*task), plan))
+    missed = [name for name, how in results if not how]
+    for name in missed:
+        print('Not caught:', name, file=sys.stderr)
+    if '-v' in sys.argv:
+        for name, how in results:
+            print(f'{name}: {how}', file=sys.stderr)
+    print(f'Home source mutants caught: {len(results) - len(missed)}/{len(results)}')
+    sys.exit(bool(missed))

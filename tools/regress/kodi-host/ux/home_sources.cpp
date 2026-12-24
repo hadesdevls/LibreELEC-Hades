@@ -5,21 +5,38 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+using namespace std::chrono_literals;
 using Strings = std::vector<std::string>;
+
+// The time of the code under test, which a check can move on.
+struct TestClock
+{
+  using duration = std::chrono::steady_clock::duration;
+  using time_point = std::chrono::steady_clock::time_point;
+  inline static std::atomic<duration::rep> offset{0};
+  static time_point now() { return std::chrono::steady_clock::now() + duration(offset); }
+  static void Pass(duration time) { offset += time.count(); }
+};
 enum
 {
   WINDOW_INVALID = 9999, WINDOW_HOME = 10000, WINDOW_SETTINGS_MENU = 10004, WINDOW_VIDEO_NAV = 10025,
@@ -28,6 +45,7 @@ enum
   GUI_MSG_LABEL_RESET, GUI_MSG_SETFOCUS, ACTION_NAV_BACK, ACTION_PREVIOUS_MENU,
   GUI_MSG_WINDOW_INIT, GUI_MSG_FOCUSED, GUI_MSG_ITEM_SELECT, CONTAINER_ISUPDATING,
   INFOFLAG_LISTITEM_ABSOLUTE, WINDOW_PREVIOUS, WINDOW_NEXT, WINDOW_FULLSCREEN_VIDEO,
+  WINDOW_HADES_SEARCH, GUI_MSG_CLICKED,
   Video = 1, Audio = 2, Totals = 4
 };
 
@@ -43,14 +61,19 @@ struct Checks
       std::fprintf(stderr, "Home sources: %s\n", label);
     }
   }
-} editor, profiles, availability, searches, focus, returns;
+} editor, profiles, availability, searches, focus, returns, notes, words, browse, rows, page, place;
 
 struct Trace
 {
-  int extensions{}, favourites{}, reads{}, writes{}, attached{}, resets{}, focusEvents{};
+  int extensions{}, favourites{}, reads{}, writes{}, attached{}, asked{}, resets{}, focusEvents{};
+  int files{}, scripts{};
   Strings matched;
   std::vector<std::pair<int, Strings>> opened;
-  bool Quiet() const { return !extensions && !favourites && !attached && opened.empty(); }
+  Strings actions, notices;
+  bool Quiet() const
+  {
+    return !extensions && !favourites && !attached && !files && !scripts && opened.empty();
+  }
 } trace;
 
 struct CURL
@@ -83,6 +106,11 @@ void ToLower(std::string& s)
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 }
 bool EqualsNoCase(const std::string& a, const std::string& b) { return a == b; }
+void Trim(std::string& s)
+{
+  s.erase(0, std::min(s.find_first_not_of(' '), s.size()));
+  s.erase(s.find_last_not_of(' ') + 1);
+}
 }
 
 namespace KODI::UTILITY
@@ -96,9 +124,9 @@ struct CDigest
     static std::map<std::string, std::string> ids;
     if (!ids.contains(path))
     {
-      if (ids.size() >= 16)
-        std::abort();
-      ids.emplace(path, std::string(64, "ABCDEF0123456789"[ids.size()]));
+      char id[65];
+      std::snprintf(id, sizeof(id), "%064zX", 0xABCDEF000 + ids.size());
+      ids.emplace(path, id);
     }
     return ids.at(path);
   }
@@ -185,6 +213,8 @@ struct CSkinInfo
   std::map<std::string, std::string> values;
   std::map<int, std::string> names;
   std::string ID() const { return id; }
+  bool page{};
+  bool HasSkinFile(const std::string& name) const { return page && name == "HadesSearch.xml"; }
   int TranslateString(const std::string& name)
   {
     names.emplace(names.size() + 1, name);
@@ -217,15 +247,42 @@ struct CFavouritesURL
   int GetWindowID() const { return path.starts_with("music:") ? WINDOW_MUSIC_NAV : WINDOW_VIDEO_NAV; }
   std::string GetTarget() const { return path.substr(path.find(':') + 1); }
 };
+struct CVariant
+{
+  std::string value;
+  const std::string& asString() const { return value; }
+  bool asBoolean() const { return value == "true"; }
+};
+struct CVideoInfoTag
+{
+  std::string m_type;
+  int duration{};
+  int GetDuration() const { return duration; }
+};
 struct CGUIListItem { virtual ~CGUIListItem() = default; };
 struct CFileItem : CGUIListItem
 {
   std::string path, label;
+  bool folder{true}, playable{}, parent{};
+  std::optional<CVideoInfoTag> tag;
+  bool IsFolder() const { return folder; }
+  bool IsPlugin() const { return path.starts_with("plugin://"); }
+  bool IsParentFolder() const { return parent; }
+  bool HasVideoInfoTag() const { return tag.has_value(); }
+  const CVideoInfoTag* GetVideoInfoTag() const { return &*tag; }
+  CVariant GetProperty(const std::string& name) const
+  {
+    return {playable && name == "isplayable" ? "true" : ""};
+  }
   CFileItem(std::string p, std::string l) : path(std::move(p)), label(std::move(l)) {}
   const std::string& GetPath() const { return path; }
   std::string GetLabel() const { return label; }
 };
 using CFileItemList = std::vector<std::shared_ptr<CFileItem>>;
+
+#include "ScriptText.cpp"
+#include "PluginRequest.h"
+
 struct CFavouritesService
 {
   struct FavouritesUpdated {};
@@ -359,12 +416,22 @@ struct Windows
   int active{WINDOW_HOME};
   bool switching{};
   CGUIDialogSelect dialog;
-  template<class T> T* GetWindow(int id) { return id == WINDOW_DIALOG_SELECT ? &dialog : nullptr; }
+  void *home{}, *search{};
+  template<class T> T* GetWindow(int id)
+  {
+    if constexpr (std::is_same_v<T, CGUIDialogSelect>)
+      return id == WINDOW_DIALOG_SELECT ? &dialog : nullptr;
+    else
+      return static_cast<T*>(id == WINDOW_HOME ? home : (id == WINDOW_HADES_SEARCH ? search : nullptr));
+  }
   int GetActiveWindow() const { return active; }
   bool IsSwitchingProfile() const { return switching; }
   void SwitchToFullScreen() { std::abort(); }
   // This is deliberately the only activation API. No command strings are interpreted.
-  void ActivateWindow(int window, const Strings& params) { trace.opened.emplace_back(window, params); }
+  void ActivateWindow(int window, const Strings& params = {})
+  {
+    trace.opened.emplace_back(window, params);
+  }
 };
 struct CGUIComponent
 {
@@ -403,11 +470,179 @@ struct CServiceBroker
   static auto& GetFavouritesService() { return state.favourites; }
 };
 
-struct CVariant
+// What the add-ons do. No Python here: a folder says whether it asks for text, and what follows.
+struct Page
 {
-  std::string value;
-  const std::string& asString() const { return value; }
+  enum Asks { NOTHING, TEXT, PASSWORD };
+  std::vector<CFileItem> items{};
+  Asks asks{NOTHING};
+  bool ok{true};
+  std::string then{}; //!< opens this folder with the text at its end, instead of listing
+  std::function<void()> during{};
 };
+struct Addons
+{
+  std::map<std::string, Page> pages;
+  Strings given;
+  int script{};
+
+  bool Run(const std::string& url, const std::shared_ptr<CScriptText>& text, CFileItemList* items,
+           std::string* next = nullptr)
+  {
+    ++trace.scripts;
+    const std::string id = CURL{url}.GetHostName();
+    const auto& page = pages[url];
+    CScriptText::Starting(id, text);
+    ++script;
+    if (text)
+      text->Started(script);
+    if (page.during)
+      page.during();
+    std::string written;
+    bool answered = true;
+    if (page.asks != Page::NOTHING)
+    {
+      const auto reply = CScriptText::Answer(id, script, page.asks == Page::PASSWORD, written);
+      answered = reply == CScriptText::Reply::TEXT;
+      given.push_back(reply == CScriptText::Reply::KEYBOARD ? "(keyboard)" : written);
+    }
+    if (text)
+      text->End();
+    if (next && answered && !page.then.empty())
+      *next = page.then + written;
+    if (!page.ok || !answered || !page.then.empty())
+      return false;
+    if (items)
+      for (const auto& item : page.items)
+        items->push_back(std::make_shared<CFileItem>(item));
+    return true;
+  }
+} addons;
+
+namespace XFILE
+{
+struct CPluginDirectory
+{
+  std::shared_ptr<const CPluginRequest> request;
+  explicit CPluginDirectory(std::shared_ptr<const CPluginRequest> r) : request(std::move(r)) {}
+  bool GetDirectory(const CURL& url, CFileItemList& items)
+  {
+    return addons.Run(url.Get(), request->text, &items) && request->Wanted();
+  }
+  static bool RunScriptWithParams(const CURL& url, bool resume)
+  {
+    if (resume)
+      std::abort();
+    trace.actions.push_back(url.Get());
+    std::string next;
+    addons.Run(url.Get(), CScriptText::Take(url.Get()), nullptr, &next);
+    addons.pages["next"].then = next;
+    return true;
+  }
+};
+
+// The files of each profile, in memory.
+struct CFile
+{
+  inline static std::map<std::string, std::string> disk;
+  inline static bool full{};
+  std::string open;
+  static std::string Real(const std::string& path)
+  {
+    ++trace.files;
+    if (!path.starts_with("special://profile/"))
+      std::abort();
+    return std::to_string(state.profile.id) + ":" + path;
+  }
+  static bool Exists(const std::string& path) { return disk.contains(Real(path)); }
+  static bool Delete(const std::string& path) { return disk.erase(Real(path)) == 1; }
+  static bool Rename(const std::string& from, const std::string& to)
+  {
+    auto file = disk.extract(Real(from));
+    if (file.empty())
+      return false;
+    disk[Real(to)] = file.mapped();
+    return true;
+  }
+  ssize_t LoadFile(const std::string& path, std::vector<uint8_t>& data)
+  {
+    const auto& text = disk[Real(path)];
+    data.assign(text.begin(), text.end());
+    return data.size();
+  }
+  bool OpenForWrite(const std::string& path, bool)
+  {
+    open = Real(path);
+    disk[open].clear();
+    return true;
+  }
+  ssize_t Write(const void* data, size_t size)
+  {
+    if (full)
+      size /= 2;
+    disk[open].append(static_cast<const char*>(data), size);
+    return size;
+  }
+  void Flush() {}
+  void Close() {}
+};
+}
+
+struct CGUITextLayout
+{
+  static void Filter(std::string& text)
+  {
+    for (const std::string_view tag : {"[B]", "[/B]"})
+      for (auto at = text.find(tag); at != std::string::npos; at = text.find(tag))
+        text.erase(at, tag.size());
+  }
+};
+struct CGUIDialogKaiToast
+{
+  enum Type { Info };
+  static void QueueNotification(Type, const std::string& title, const std::string& message)
+  {
+    trace.notices.push_back(title + ": " + message);
+  }
+};
+struct CGUIDialogBusy
+{
+  inline static bool cancel{};
+  static bool WaitDetached(std::function<void(const std::atomic<bool>&)> work, unsigned int, bool)
+  {
+    const std::atomic<bool> stop{false};
+    if (!std::exchange(cancel, false))
+      work(stop);
+    else
+      return false;
+    return true;
+  }
+};
+struct CGUIKeyboardFactory
+{
+  struct Step
+  {
+    std::string text;
+    bool ok{true};
+    std::function<void()> beforeClose{};
+  };
+  inline static std::deque<Step> plan;
+  inline static int shown{};
+  static bool ShowAndGetInput(std::string& text, const CVariant&, bool, bool hidden = false)
+  {
+    if (plan.empty() || hidden)
+      std::abort();
+    ++shown;
+    const auto step = std::move(plan.front());
+    plan.pop_front();
+    if (step.ok)
+      text = step.text;
+    if (step.beforeClose)
+      step.beforeClose();
+    return step.ok;
+  }
+};
+
 struct CJob {};
 struct CAction
 {
@@ -424,14 +659,20 @@ struct CGUIMessage
   int GetParam1() const { return first; }
   int GetParam2() const { return second; }
 };
+using Known = std::vector<std::shared_ptr<const CFileItem>>;
 struct CDirectoryProvider
 {
   std::string url;
-  CDirectoryProvider(std::string path, int parent) : url(std::move(path))
+  std::shared_ptr<CPluginRequest> request;
+  Known shown;
+  CDirectoryProvider(std::string path, int parent, std::shared_ptr<CPluginRequest> r,
+                     const Known& items)
+    : url(std::move(path)), request(std::move(r)), shown(items)
   {
-    if (parent != WINDOW_HOME)
+    if (parent != WINDOW_HOME && parent != WINDOW_HADES_SEARCH)
       std::abort();
     ++trace.attached;
+    trace.asked += request != nullptr;
   }
 };
 struct CGUIControl
@@ -451,8 +692,20 @@ struct CGUIBaseContainer : CGUIControl
   void SetListProvider(std::unique_ptr<CDirectoryProvider> next)
   {
     provider = std::move(next);
-    updating = !!provider;
+    updating = provider && provider->request;
     canFocus = false;
+    if (provider && !provider->shown.empty())
+    {
+      items.clear();
+      for (const auto& item : provider->shown)
+        items.push_back(std::make_shared<CFileItem>(*item));
+      canFocus = true;
+    }
+  }
+  void Fail()
+  {
+    provider->request->state = CPluginRequest::State::FAILED;
+    updating = false;
   }
   bool CanFocus() const override { return canFocus; }
   bool GetCondition(int condition, int) const
@@ -476,12 +729,17 @@ struct CGUIBaseContainer : CGUIControl
       items.push_back(std::make_shared<CFileItem>(path, "Same title"));
     if (!items.empty())
       selected = std::min(selected, static_cast<int>(items.size()) - 1);
+    if (auto& request = provider->request)
+    {
+      request->items.assign(items.begin(), items.end());
+      request->state = items.empty() ? CPluginRequest::State::EMPTY : CPluginRequest::State::READY;
+    }
     updating = false;
     canFocus = enable && !items.empty();
   }
   bool OnMessage(const CGUIMessage& message)
   {
-    if (message.target != 28113)
+    if (message.target != id)
       return false;
     if (message.message == GUI_MSG_ITEM_SELECT)
     {
@@ -500,8 +758,14 @@ struct CGUIBaseContainer : CGUIControl
 struct CGUIListContainer : CGUIBaseContainer {};
 struct CGUIWindow
 {
+  CGUIWindow() { row.id = 28113; }
+  CGUIWindow(int window, const char*) : CGUIWindow() { id = window; }
+  enum { KEEP_IN_MEMORY } m_loadType{};
+  int id{WINDOW_HOME};
+  std::map<int, CGUIListContainer> lists;
   CGUIListContainer row;
   CGUIBaseContainer* source{&row};
+  CGUIWindow(const CGUIWindow&) = delete;
   std::map<std::string, std::string> properties;
   std::set<int> visible{28104, 28105, 28112};
   int focused{9000};
@@ -530,7 +794,7 @@ struct CGUIWindow
   int m_lastControlID{}, savedIndex{};
   virtual void OnInitWindow()
   {
-    row.OnMessage(CGUIMessage{GUI_MSG_ITEM_SELECT, WINDOW_HOME, 28113, savedIndex});
+    row.OnMessage(CGUIMessage{GUI_MSG_ITEM_SELECT, id, 28113, savedIndex});
     focused = m_lastControlID ? m_lastControlID : 9000;
   }
   virtual void OnDeinitWindow(int)
@@ -564,11 +828,19 @@ struct CGUIWindow
     ++trace.focusEvents;
     return true;
   }
-  int GetID() const { return WINDOW_HOME; }
+  int GetID() const { return id; }
   bool IsActive() const { return state.gui.windows.active == GetID(); }
   int GetFocusedControlID() const { return focused; }
   CGUIControl* GetFirstFocusableControl(int id) { return visible.contains(id) ? &row : nullptr; }
-  CGUIControl* GetControl(int id) { return id == 28113 ? source : nullptr; }
+  CGUIControl* GetControl(int id)
+  {
+    if (id > 28200 && id <= 28212)
+    {
+      lists[id].id = id;
+      return &lists[id];
+    }
+    return id == 28113 ? source : nullptr;
+  }
   void SetProperty(const std::string& key, const std::string& value) { properties[key] = value; }
   CVariant GetProperty(const std::string& key) const
   {
@@ -587,7 +859,15 @@ struct IAnnouncer
 }
 struct IJobCallback { virtual void OnJobComplete(unsigned int, bool, CJob*) = 0; };
 
+#define SET_CONTROL_FOCUS(control, param) \
+  do \
+  { \
+    CGUIMessage msg(GUI_MSG_SETFOCUS, GetID(), control, param); \
+    OnMessage(msg); \
+  } while (0)
 #include "HomeSources.cpp"
+#include "HomeEditor.cpp"
+#include "GUIWindowHadesSearch.cpp"
 #include "callbacks.inc"
 
 CGUIWindowHome::CGUIWindowHome() : m_updateRA(0) {}
@@ -628,9 +908,17 @@ struct Home : CGUIWindowHome
     if (!state.extensions.events.handlers.empty() || !state.favourites.events.handlers.empty() ||
         !dialog.plan.empty())
       std::abort();
+    if (!CGUIKeyboardFactory::plan.empty())
+      std::abort();
     trace = {};
     shares = {};
     state = {};
+    addons = {};
+    opened.reset();
+    XFILE::CFile::disk.clear();
+    XFILE::CFile::full = false;
+    CGUIKeyboardFactory::shown = 0;
+    windows.home = static_cast<CGUIWindowHome*>(this);
     g_passwordManager = {};
     state.extensions.Install("plugin.video.alpha", "Alpha", "special://skin/icon.png", true, false);
     state.extensions.Install("plugin.video.mix", "Mix", "https://example.invalid/image", true, true);
@@ -639,16 +927,25 @@ struct Home : CGUIWindowHome
     state.favourites.Add("Find", folder);
     state.favourites.Add("Fire", another);
   }
-  void Act(std::string_view name, std::initializer_list<CGUIDialogSelect::Step> steps = {})
+  void Act(std::string_view name, std::initializer_list<CGUIDialogSelect::Step> steps = {},
+           std::initializer_list<CGUIKeyboardFactory::Step> typed = {})
   {
     dialog.plan = steps;
+    CGUIKeyboardFactory::plan = typed;
     HadesHome(name);
-    if (!dialog.plan.empty())
+    if (!dialog.plan.empty() || !CGUIKeyboardFactory::plan.empty())
       std::abort();
   }
   void Add(const std::string& source, const std::string& mode)
   {
-    Act("edit", {{"15019"}, {source}, {mode}});
+    const std::string place = mode == "137" ? "66006" : "66005";
+    const bool addon = source.find('/') == std::string::npos;
+    if (mode == "137")
+      Act("edit", {{"15019"}, {place}, {source}});
+    else if (addon)
+      Act("edit", {{"15019"}, {place}, {source}, {"66004"}, {mode}});
+    else
+      Act("edit", {{"15019"}, {place}, {source}, {mode}});
   }
   void Notify(int action)
   {
@@ -708,18 +1005,21 @@ void Configure()
   editor("unconfigured Home", trace.Quiet() && dialog.history.empty() && h.Prop("Count").empty());
 
   h.Act("edit", {{""}});
-  h.Act("edit", {{"15019"}, {""}});
+  h.Act("edit", {{"15019"}, {"66005"}, {""}});
   editor("eligible folders only", dialog.entries == Strings{"Alpha", "Alpha / Find", "Alpha / Fire", "Mix"});
-  h.Act("edit", {{"15019"}, {"Alpha"}, {""}});
+  h.Act("edit", {{"15019"}, {""}});
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}, {""}});
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}, {"66004"}, {""}});
   editor("cancel any step", !trace.writes && !trace.attached && trace.opened.empty());
-  editor("no root search", dialog.entries == Strings{"111", "535"});
-  h.Add("Alpha / Find", "535");
-  editor("folder modes", dialog.entries == Strings{"111", "535", "137"});
-  h.Add("Mix", "111");
+  editor("row first", dialog.entries == Strings{"66007", "66008"});
+  h.Add("Alpha / Find", "66007");
+  editor("folder modes", dialog.entries == Strings{"66007", "66008"});
+  h.Add("Mix", "66008");
   const auto saved = Pins::Parse(Saved());
   editor("ordered private references", saved && saved->Count() == 2 && (*saved)[0].row &&
          (*saved)[0].key == Key(folder) && (*saved)[1].key == Key(mixed) &&
-         Saved().find("plugin") == std::string::npos && Saved().find("Alpha") == std::string::npos);
+         Saved().find("plugin") == std::string::npos && Saved().find("Alpha") == std::string::npos &&
+         XFILE::CFile::disk.empty());
   editor("wait for user", trace.writes == 2 && !trace.attached && trace.opened.empty() &&
          h.Prop("Count") == "2" && h.Prop("Label").empty());
   h.Act("next");
@@ -727,21 +1027,26 @@ void Configure()
          h.Prop("Label") == "Alpha / Find" && h.Prop("Icon") == "special://skin/icon.png");
   h.Act("open");
   editor("literal URL", Opened(folder));
-  h.Act("edit", {{"Alpha / Find / 535"}, {"13333"}});
+  h.Act("edit", {{"Alpha / Find / 66007"}, {"13333"}, {""}});
   editor("move down keeps source", h.Prop("Index") == "2" && h.Listing(folder));
-  h.Act("edit", {{"Alpha / Find / 535"}, {"13332"}});
+  editor("the editor stays open to move on", dialog.history.back() ==
+         Strings{"Mix / 66008", "Alpha / Find / 66007", "15019"});
+  h.Act("edit", {{"Alpha / Find / 66007"}, {"13332"}, {""}});
   editor("move up keeps source", h.Prop("Index") == "1" && h.Listing(folder));
-  h.Act("edit", {{"Alpha / Find / 535"}, {"111"}});
+  h.Act("edit", {{"Alpha / Find / 66007"}, {"66008"}});
+  editor("choices of a folder", dialog.entries ==
+         Strings{"66008", "66002", "118", "13333", "1210"});
   editor("row to shortcut", !h.row.provider && h.Prop("Type") == "shortcut" && trace.resets == 3);
-  h.Act("edit", {{"Alpha / Find / 111"}, {"535"}});
+  h.Act("edit", {{"Alpha / Find / 66008"}, {"66007"}});
   editor("shortcut to row", h.Listing(folder));
-  h.Act("edit", {{"Alpha / Find / 535"}, {"1210"}});
+  h.Act("edit", {{"Alpha / Find / 66007"}, {"1210"}});
   editor("remove shows neighbor", !h.row.provider && h.Prop("Label") == "Mix" &&
          h.Prop("Icon").empty() && h.Prop("Count") == "1");
   trace.opened.clear();
   h.Act("open");
   editor("multi-content video root", Opened(mixed));
-  h.Act("edit", {{"Mix / 111"}, {"1210"}});
+  h.Act("edit", {{"Mix / 66008"}, {"1210"}});
+  editor("no search in the first folder", dialog.entries == Strings{"66007", "118", "1210"});
   editor("remove last", Saved().empty() && h.Prop("Count").empty() &&
          h.Prop("Label").empty() && h.Prop("Index").empty());
 }
@@ -751,7 +1056,7 @@ void Profiles()
   {
     Home h;
     h.OnInitWindow();
-    h.Add("Alpha", "535");
+    h.Add("Alpha", "66007");
     const auto old = Saved();
     h.Act("next");
     h.OnDeinitWindow(WINDOW_SKIN_SETTINGS);
@@ -780,15 +1085,15 @@ void Profiles()
     h.Notify(GUI_MSG_WINDOW_RESET);
     profiles("inactive reset", !h.row.provider && h.Prop("Count").empty());
   }
-  for (auto close : std::array<std::function<void()>, 6>{
+  for (auto close : std::array<std::function<void()>, 7>{
            [] { ++state.profile.id; }, [] { windows.switching = true; },
            [] { windows.active = WINDOW_MUSIC_NAV; }, [] { state.profile.files = true; },
            [] { state.gui.skin = std::make_shared<ADDON::CSkinInfo>(); },
-           [] { Saved() = "changed"; }})
+           [] { Saved() = "changed"; }, [] { Saved() = "v1:s" + Key(mixed); }})
   {
     Home h;
     h.OnInitWindow();
-    h.Act("edit", {{"15019"}, {"Alpha"}, {"535", close}});
+    h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}, {"66004"}, {"66007", close}});
     profiles("modal context changed", !trace.writes && !trace.attached && trace.opened.empty());
   }
   for (auto lock : std::array<std::function<void()>, 5>{
@@ -813,9 +1118,9 @@ void Profiles()
   h.Act("edit");
   profiles("settings and thread gates", trace.Quiet() && !trace.writes);
   state.processThread = true;
-  h.Add("Alpha", "535");
+  h.Add("Alpha", "66007");
   h.Act("edit", {{"", [&] { h.HadesHome("next"); }}});
-  profiles("one editor at a time", trace.writes == 1 && dialog.history.size() == 4 && !trace.attached);
+  profiles("one editor at a time", trace.writes == 1 && dialog.history.size() == 6 && !trace.attached);
 }
 
 void Availability()
@@ -824,7 +1129,7 @@ void Availability()
     Home h;
     shares.shares.push_back({alpha + "find", true});
     h.OnInitWindow();
-    h.Act("edit", {{"15019"}, {""}});
+    h.Act("edit", {{"15019"}, {"66005"}, {""}});
     availability("exact folder lock", dialog.entries == Strings{"Alpha", "Alpha / Fire", "Mix"});
     availability("query excluded", std::ranges::find(trace.matched, alpha + "find") != trace.matched.end() &&
                  std::ranges::none_of(trace.matched, [](const auto& path)
@@ -832,54 +1137,56 @@ void Availability()
                    return path.find('?') != std::string::npos;
                  }));
     shares.shares = {{alpha, true}};
-    h.Act("edit", {{"15019"}, {""}});
+    h.Act("edit", {{"15019"}, {"66005"}, {""}});
     availability("root lock", dialog.entries == Strings{"Mix"});
     shares.available = false;
     h.Act("edit", {{""}});
     availability("no source list", dialog.entries == Strings{"284"} && !trace.writes);
     g_passwordManager.master = true;
-    h.Add("Alpha", "535");
+    h.Add("Alpha", "66007");
     availability("master access", trace.writes == 1);
   }
   {
     Home h;
     h.OnInitWindow();
-    h.Act("edit", {{"15019"}, {"Alpha"}, {"535", [] { state.extensions.installed.clear(); }}});
+    h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}, {"66004"},
+                   {"66007", [] { state.extensions.installed.clear(); }}});
     availability("removed before add", trace.writes == 0 && Saved().empty());
   }
   {
     Home h;
     h.OnInitWindow();
-    h.Act("edit", {{"15019"}, {"Alpha / Find"}, {"137", [] { state.favourites.saved.clear(); }}});
+    h.Act("edit", {{"15019"}, {"66006"}, {"Alpha / Find", [] { state.favourites.saved.clear(); }}});
     availability("favourite removed before add", trace.writes == 0 && Saved().empty());
   }
   {
     Home h;
     h.OnInitWindow();
-    h.Add("Alpha", "111");
+    h.Add("Alpha", "66008");
     const auto before = Saved();
-    h.Act("edit", {{"Alpha / 111"}, {"535", [] { shares.shares = {{alpha, true}}; }}});
+    h.Act("edit", {{"Alpha / 66008"}, {"66007", [] { shares.shares = {{alpha, true}}; }}});
     availability("locked before mode change", trace.writes == 1 && Saved() == before);
   }
   {
     Home h;
     h.OnInitWindow();
-    h.Add("Alpha", "535");
-    h.Add("Mix", "111");
+    h.Add("Alpha", "66007");
+    h.Add("Mix", "66008");
     state.extensions.installed.erase(state.extensions.installed.begin());
     h.Act("next");
     h.Act("open");
     availability("missing source", !trace.attached && trace.opened.empty() &&
                  h.Prop("Label") == "10005" && h.Prop("Type").empty());
-    h.Act("edit", {{"10005 / 535"}, {"13333"}});
-    availability("move missing source", dialog.entries == Strings{"13333", "1210"} && h.Prop("Index") == "2");
-    h.Act("edit", {{"10005 / 535"}, {"1210"}});
+    h.Act("edit", {{"10005 / 66007"}, {"13333"}, {""}});
+    availability("move missing source", h.Prop("Index") == "2");
+    h.Act("edit", {{"10005 / 66007"}, {"1210"}});
+    availability("only what a missing source allows", dialog.entries == Strings{"13332", "1210"});
     availability("remove missing source", h.Prop("Label") == "Mix" && h.Prop("Count") == "1");
   }
 
   Home h;
   h.OnInitWindow();
-  h.Add("Alpha / Find", "535");
+  h.Add("Alpha / Find", "66007");
   for (const auto& publish : std::array<std::function<void()>, 5>{
            [] { state.extensions.events.Publish(ADDON::AddonEvents::Disabled("plugin.video.alpha")); },
            [] { state.extensions.events.Publish(ADDON::AddonEvents::ReInstalled("plugin.video.alpha")); },
@@ -911,24 +1218,27 @@ void Search()
   {
     Home h;
     h.OnInitWindow();
-    h.Add("Alpha / Find", "111");
+    h.Add("Alpha / Find", "66008");
     trace = {};
     h.Act("search");
     searches("explicit only", trace.Quiet() && h.Prop("Search").empty());
-    h.Act("edit", {{"Alpha / Find / 111"}, {"137"}});
+    h.Act("edit", {{"Alpha / Find / 66008"}, {"66002"}});
     dialog.history.clear();
-    h.Act("search");
+    h.Act("search", {}, {{"matrix", false}});
+    h.Act("search", {}, {{"  "}});
+    searches("no words, no search", trace.opened.empty());
+    h.Act("search", {}, {{" matrix "}});
     searches("one favourite", Opened(folder, true) && dialog.history.empty() &&
-             h.Prop("Search") == "1" && !trace.attached);
+             h.Prop("Search") == "1" && !trace.attached && !trace.scripts);
     h.Add("Alpha / Fire", "137");
     trace.opened.clear();
-    h.Act("search", {{""}});
+    h.Act("search", {{""}}, {{"x"}});
     searches("chooser cancellation", dialog.entries == Strings{"Alpha / Find", "Alpha / Fire"} &&
              trace.opened.empty());
-    h.Act("search", {{"Alpha / Fire"}});
+    h.Act("search", {{"Alpha / Fire"}}, {{"x"}});
     searches("two favourites", Opened(another, true) && !trace.attached);
     trace.opened.clear();
-    h.Act("search", {{"Alpha / Find", [] { state.favourites.saved.clear(); }}});
+    h.Act("search", {{"Alpha / Find", [] { state.favourites.saved.clear(); }}}, {{"x"}});
     searches("withdrawn in chooser", trace.opened.empty());
     h.Act("search", {{""}});
     searches("missing search", dialog.entries == Strings{"10005"} && trace.opened.empty());
@@ -942,7 +1252,7 @@ void Search()
     h.OnInitWindow();
     h.Add("Alpha / Find", "137");
     h.Add("Alpha / Fire", "137");
-    h.Act("search", {{"Alpha / Find", change}});
+    h.Act("search", {{"Alpha / Find", change}}, {{"x"}});
     searches("changed search destination", !trace.attached && trace.opened.empty());
   }
   Home h;
@@ -956,7 +1266,7 @@ void RestoreFocus()
 {
   Home h;
   h.OnInitWindow();
-  h.Add("Alpha", "535");
+  h.Add("Alpha", "66007");
   h.visible.clear();
   h.Act("next");
   h.FrameMove();
@@ -1326,10 +1636,733 @@ void ReturnToSource()
     returns("changed mode cannot trigger a listing", !trace.attached && h.Prop("Index").empty());
   }
 }
+
+const std::string trending = alpha + "list?id=1";
+const std::string lookup = alpha + "search?type=movie";
+const std::string entry = alpha + "?mode=new_search";
+const std::string menu = alpha + "?mode=searches";
+
+CFileItem Item(const std::string& path, const std::string& label, bool isFolder = true)
+{
+  CFileItem item(path, label);
+  item.folder = isFolder;
+  return item;
+}
+CFileItem Movie(const std::string& path, const std::string& label)
+{
+  auto item = Item(path, label, false);
+  item.tag = CVideoInfoTag{"movie"};
+  return item;
+}
+
+// The video window opens a folder that was asked for, and tells what it lists.
+void Videos(const std::string& url)
+{
+  CFileItemList items;
+  std::string next;
+  if (addons.Run(url, CScriptText::Take(url), &items, &next))
+    Listed(url, static_cast<int>(items.size()));
+  else if (!next.empty())
+    Listed(next, 1);
+}
+// Opens what Hades asked for last.
+void Videos()
+{
+  if (trace.opened.empty() || trace.opened.back().first != WINDOW_VIDEO_NAV)
+    std::abort();
+  windows.active = WINDOW_VIDEO_NAV;
+  Videos(trace.opened.back().second.front());
+  windows.active = WINDOW_HOME;
+}
+
+void NoteFile()
+{
+  const std::string results = alpha + "?mode=list&query=the+matrix&name=Results+for+the+matrix";
+  Notes saved;
+  notes("folder", saved.Set({Note::Kind::FOLDER, trending, "", "Alpha / 100%\tNew\nÑ", ""}));
+  notes("action", saved.Set({Note::Kind::ACTION, entry, menu, "New search", alpha + "q=" + TEXT::BLANK}));
+  notes("name", saved.Set({Note::Kind::NAME, folder, "", "Mine", std::string(Note::SAME)}));
+  const auto file = saved.Save();
+  const auto read = Notes::Parse(file);
+  notes("round trip", read.Save() == file && read.All().size() == 3 &&
+        read.Find(trending)->name == "Alpha / 100%\tNew\nÑ" && read.Find(entry)->parent == menu &&
+        read.Find(entry)->answer == saved.Find(entry)->answer && read.Find(folder)->url == folder);
+  notes("one line each", std::ranges::count(file, '\n') == 4);
+  notes("no notes, no file", Notes{}.Save().empty() && Notes::Parse("").All().empty());
+  for (const auto& bad : Strings{
+           "f\tplugin://plugin.video.alpha/\t\tName\t", // cut short
+           "f\tRunScript(x)\t\tName\t\n", "f\tfile:///etc\t\tName\t\n",
+           "x\t" + trending + "\t\tName\t\n", "f\t" + trending + "\t\tName\n",
+           "f\t" + trending + "\t\tName\t\tmore\n", "a\t" + entry + "\t\tName\t\n",
+           "a\t" + entry + "\tplugin://plugin.video.mix/\tName\t\n",
+           "f\t" + trending + "\t\tName\tplugin://plugin.video.mix/%1A\n",
+           "f\t" + trending + "\t\tName\tActivateWindow(Home)\n",
+           "f\tplugin://user@plugin.video.alpha/\t\tName\t\n",
+           "f\tplugin://plugin.video.alpha/%0A\t\tName\t\n",
+           "f\tplugin://plugin.video.alpha/f|opt\t\tName\t\n", "\t\t\t\t\n"})
+    notes("a bad line is left out", Notes::Parse(std::string(Notes::HEADER) + bad + "n\t" + folder +
+                                                 "\t\tKept\t\n").All().size() ==
+          (bad.ends_with('\n') ? 1U : 0U));
+  notes("another version", Notes::Parse("hades-home 2\nn\t" + folder + "\t\tName\t\n").All().empty());
+  std::string many(Notes::HEADER);
+  for (int i = 0; i < 100; ++i)
+    many += "f\t" + alpha + std::to_string(i) + "\t\tName\t\n";
+  notes("no more than there is room for", Notes::Parse(many).All().size() == Notes::MAX_NOTES);
+  notes("long", !saved.Set({Note::Kind::FOLDER, alpha + std::string(9000, 'x'), "", "", ""}));
+  saved.Keep([](const std::string& url) { return url == entry; });
+  notes("forget", saved.All().size() == 1 && saved.Find(entry) && !saved.Find(trending));
+
+  const auto learned = LearnAnswer(entry, menu, results, "The Matrix");
+  notes("learned", FillAnswer(learned, "Amélie & Co") ==
+        alpha + "?mode=list&query=Am%C3%A9lie%20%26%20Co&name=Results+for+the+matrix");
+  notes("inside a longer value", FillAnswer(LearnAnswer(entry, menu, results, "the matrix"), "up") ==
+        alpha + "?mode=list&query=up&name=Results%20for%20up");
+  notes("not inside a word", FillAnswer(LearnAnswer(entry, menu, alpha + "?q=matrix&id=my_matrix",
+                                                    "matrix"), "up") == alpha + "?q=up&id=my_matrix");
+  notes("path", FillAnswer(LearnAnswer(entry, menu, alpha + "search/dune%20two/1", "dune two"), "up") ==
+        alpha + "search/up/1");
+  for (const auto& [address, text] : std::array<std::pair<std::string, std::string>, 8>{
+           {{alpha + "?q=up", "up"}, {alpha + "?q=matrixes", "matrix"}, {alpha + "?matrix=1", "matrix"},
+            {alpha + "?id=77", "matrix"}, {"plugin://plugin.video.mix/?q=matrix", "matrix"},
+            {"plugin://plugin.video.delta/?q=matrix", "matrix"},
+            {alpha + "?mode=searches", "searches"}, {alpha + "?q=new_search", "new_search"}}})
+    notes("nothing certain", LearnAnswer(entry, menu, address, text).empty());
+  notes("a note accepts it", Notes{}.Set({Note::Kind::ACTION, entry, menu, "x", learned}));
+  notes("words cannot leave their place", FillAnswer(learned, "x&mode=delete#/../\x1a|\n").find(
+            "query=x%26mode%3Ddelete%23%2F..%2F%1A%7C%0A&") != std::string::npos);
+}
+
+void Words()
+{
+  using Reply = CScriptText::Reply;
+  std::string text;
+  const auto make = [](std::optional<std::string> value = "matrix")
+  { return std::make_shared<CScriptText>(std::move(value), 60s); };
+
+  words("nobody waits", !CScriptText::Waiting() &&
+        CScriptText::Answer("a", 1, false, text) == Reply::KEYBOARD);
+  auto ticket = make();
+  CScriptText::Starting("a", ticket);
+  ticket->Started(5);
+  words("strangers", CScriptText::Waiting() && CScriptText::Answer("b", 5, false, text) == Reply::KEYBOARD &&
+        CScriptText::Answer("a", 6, false, text) == Reply::KEYBOARD && text.empty());
+  words("given", CScriptText::Answer("a", 5, false, text) == Reply::TEXT && text == "matrix" &&
+        ticket->Asked());
+  words("once", !CScriptText::Waiting() && CScriptText::Answer("a", 5, false, text) == Reply::KEYBOARD);
+  CScriptText::Starting("a", ticket);
+  words("not again in another run", !CScriptText::Waiting());
+
+  // An interpreter can be used again, with the same id, for something else.
+  ticket = make();
+  CScriptText::Starting("a", ticket);
+  ticket->Started(5);
+  CScriptText::Starting("a", nullptr);
+  words("ends with the next run", CScriptText::Answer("a", 5, false, text) == Reply::KEYBOARD &&
+        !ticket->Asked());
+  ticket = make();
+  CScriptText::Starting("a", ticket);
+  ticket->Started(5);
+  CScriptText::Starting("b", nullptr);
+  words("not with another add-on", CScriptText::Waiting());
+  ticket->End();
+  words("ends with its run", CScriptText::Answer("a", 5, false, text) == Reply::KEYBOARD);
+
+  text.clear();
+  ticket = make();
+  CScriptText::Starting("a", ticket);
+  ticket->Started(5);
+  words("never in a hidden field", CScriptText::Answer("a", 5, true, text) == Reply::KEYBOARD &&
+        text.empty() && !ticket->Asked() &&
+        CScriptText::Answer("a", 5, false, text) == Reply::KEYBOARD);
+  ticket = make();
+  CScriptText::Starting("a", ticket);
+  ticket->Started(5);
+  TestClock::Pass(61s);
+  words("time limit", CScriptText::Answer("a", 5, false, text) == Reply::KEYBOARD && text.empty());
+  ticket = make();
+  CScriptText::Starting("a", ticket);
+  ticket->Started(-1);
+  words("did not start", !CScriptText::Waiting());
+
+  ticket = make(std::nullopt);
+  CScriptText::Starting("a", ticket);
+  ticket->Started(0);
+  words("only find out", CScriptText::Answer("a", 0, false, text) == Reply::DECLINED && text.empty() &&
+        ticket->Asked());
+
+  // A script can ask before its id is known here.
+  ticket = make();
+  CScriptText::Starting("a", ticket);
+  Reply reply{};
+  std::thread script([&] { reply = CScriptText::Answer("a", 9, false, text); });
+  std::this_thread::sleep_for(50ms);
+  ticket->Started(9);
+  script.join();
+  words("asked early", reply == Reply::TEXT && text == "matrix");
+
+  ticket = make();
+  CScriptText::Offer("x", ticket);
+  words("offered to one address", !CScriptText::Take("y") && CScriptText::Take("x") == ticket &&
+        !CScriptText::Take("x"));
+  CScriptText::Offer("x", ticket);
+  ticket->End();
+  words("withdrawn", !CScriptText::Take("x"));
+  CScriptText::Offer("x", ticket);
+  TestClock::Pass(61s);
+  words("offered too long ago", !CScriptText::Take("x"));
+}
+
+void Folders()
+{
+  Home h;
+  h.OnInitWindow();
+  auto& pages = addons.pages;
+  pages[alpha].items = {Item(menu, "Search"), Item(alpha + "movies", "[B]Movies[/B]"),
+                        Item("plugin://plugin.video.alpha/settings", "Settings", false),
+                        Item("RunScript(x)", "Command"), Item("plugin://gone/x", "Gone")};
+  pages[alpha + "movies"].items = {Item(trending, "Trend\ning"), Movie(alpha + "play?1", "A film")};
+  pages[trending].items = {Movie(alpha + "play?1", "A film")};
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}, {"Movies"}, {"Trend ing"}, {"66004"}, {"66007"}});
+  browse("only folders of plug-ins", dialog.history[3] ==
+         Strings{"66004", "Search", "Movies", "Gone"});
+  h.Act("next");
+  browse("any folder as a row", h.Listing(trending) && h.Prop("Label") == "Alpha / Trend ing" &&
+         h.Prop("Icon") == "special://skin/icon.png" && trace.scripts == 3);
+  browse("its address stays out of the skin", Saved() == "v1:r" + Key(trending) &&
+         XFILE::CFile::disk.size() == 1 && XFILE::CFile::disk.begin()->first ==
+         "7:special://profile/hades-home.txt");
+
+  trace.scripts = 0;
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}, {"Movies"}, {""}, {""}});
+  browse("the way back does not ask again", trace.scripts == 2 && trace.writes == 1);
+
+  // A folder of an add-on that is gone cannot be put on Home, whoever lists it.
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}, {"Gone"}, {"66004"}, {"66007"}});
+  browse("only enabled video add-ons", trace.writes == 1);
+
+  pages[alpha].ok = false;
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"},
+                 {"66015", [&] { pages[alpha].ok = true; }}, {""}});
+  browse("failure and retry", dialog.history[dialog.history.size() - 2] == Strings{"66015"} &&
+         dialog.entries.size() > 1);
+  CGUIDialogBusy::cancel = true;
+  const auto before = dialog.history.size();
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}});
+  browse("stopped by the user", dialog.history.size() == before + 3 && trace.writes == 1);
+
+  // Search: the folder that asks is found by listing it. No words are ever invented for it.
+  pages[menu].items = {Item(lookup, "Films"), Item(entry, "New search", false),
+                       Movie(alpha + "play?2", "Last film")};
+  pages[lookup].asks = Page::TEXT;
+  h.Act("edit", {{"15019"}, {"66006"}, {"Alpha"}, {"Search"}, {"Films"}});
+  browse("what a search can be", dialog.history.back() == Strings{"66004", "Films", "New search"});
+  browse("found", addons.given == Strings{""} && Saved() == "v1:r" + Key(trending) + "q" + Key(lookup));
+  trace.scripts = 0;
+  h.Act("edit", {{"15019"}, {"66006"}, {"Alpha"}, {"Search"}, {"New search"}});
+  browse("an entry is chosen without running it", trace.scripts == 2 && trace.actions.empty() &&
+         Saved().ends_with("q" + Key(entry)));
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}, {"Search"}, {"Films"}, {"66018"}, {""}, {""}});
+  browse("a search is no row", trace.writes == 3);
+  pages[lookup].asks = Page::PASSWORD;
+  h.Act("edit", {{"15019"}, {"66006"}, {"Alpha"}, {"Search"}, {"Films"}, {"66015"}, {""}, {""}, {""}});
+  browse("a password field is not a search", addons.given.back() == "(keyboard)" && trace.writes == 3);
+
+  // Names
+  h.Act("edit", {{"Alpha / Trend ing / 66007"}, {"118"}, {""}}, {{" [B]Tonight[/B] "}});
+  h.Act("clear");
+  h.Act("next");
+  browse("rename", h.Prop("Label") == "Tonight" && h.Prop("Index") == "1");
+  h.Act("edit", {{"Tonight / 66007"}, {"118"}}, {{""}});
+  h.Act("edit", {{"Tonight / 66007"}, {"118"}}, {{"x", false}});
+  browse("a folder needs a name", dialog.history.back().front() == "66008");
+  h.Add("Alpha / Find", "66008");
+  h.Act("edit", {{"Alpha / Find / 66008"}, {"118"}, {""}}, {{"Mine"}});
+  h.Act("edit", {{"Mine / 66008"}, {"118"}, {""}}, {{""}});
+  browse("a favourite gets its own back", dialog.entries[3] == "Alpha / Find / 66008");
+
+  // The folder chosen stays when a favourite of it comes and goes.
+  state.favourites.Add("Trend", trending);
+  h.Act("clear");
+  h.Act("next");
+  state.favourites.saved.clear();
+  state.favourites.events.Publish({});
+  h.FrameMove();
+  browse("not tied to a favourite", h.Prop("Label") == "Tonight" && h.row.provider);
+  h.Act("edit", {{"Tonight / 66007"}, {"1210"}});
+  browse("forgotten when removed", XFILE::CFile::disk.begin()->second.find("list?id=1") ==
+         std::string::npos);
+  const auto file = XFILE::CFile::disk;
+  const auto setting = Saved();
+  XFILE::CFile::full = true;
+  h.Act("edit", {{"15019"}, {"66005"}, {"Alpha"}, {"Movies"}, {"Trend ing"}, {"66004"}, {"66007"}});
+  browse("a full disk changes nothing", Saved() == setting && XFILE::CFile::disk == file &&
+         trace.notices.back() == "257: 66020");
+}
+
+void RowStates()
+{
+  Home h;
+  Saved() = "v1:r" + Key(folder) + "r" + Key(another);
+  h.OnInitWindow();
+  h.FrameMove();
+  rows("nothing at the start", trace.Quiet() && h.Prop("State").empty());
+  h.Act("next");
+  rows("loading", h.Prop("State") == "loading" && h.Prop("Message").empty() && trace.asked == 1);
+  TestClock::Pass(9s);
+  h.FrameMove();
+  rows("slow", h.Prop("State") == "slow" && h.Prop("Message") == "66009" && h.row.provider);
+  auto request = h.row.provider->request;
+  TestClock::Pass(52s);
+  h.FrameMove();
+  rows("too slow", h.Prop("State") == "failed" && h.Prop("Message") == "66010" && !request->Wanted());
+  h.Act("retry");
+  rows("retry", h.Prop("State") == "loading" && trace.asked == 2 && h.Prop("Index") == "1" &&
+       h.row.provider->request != request);
+  h.row.Fail();
+  h.FrameMove();
+  rows("failed", h.Prop("State") == "failed");
+  h.Act("retry");
+  h.row.Fetch({});
+  h.FrameMove();
+  rows("empty", h.Prop("State") == "empty" && h.Prop("Message") == "66011");
+  h.Act("retry");
+  h.row.Fetch({first, second});
+  h.FrameMove();
+  rows("ready", h.Prop("State") == "ready" && h.Prop("Message").empty());
+
+  // The last answer comes back with its row.
+  request = h.row.provider->request;
+  h.Act("next");
+  rows("left without waiting", !request->wanted && h.Listing(another) && h.row.items.empty());
+  h.Act("previous");
+  rows("recent answer", h.Prop("State") == "ready" && h.row.items.size() == 2 && trace.asked == 5 &&
+       !h.row.provider->request);
+  TestClock::Pass(11min);
+  h.Act("clear");
+  h.Act("next");
+  rows("old answer while asking", h.Prop("State") == "ready" && h.row.items.size() == 2 &&
+       trace.asked == 6 && h.row.provider->request);
+  h.row.Fail();
+  h.FrameMove();
+  rows("old answer without the net", h.Prop("State") == "ready" && h.row.items.size() == 2);
+  h.Focus(28113);
+  h.row.selected = 1;
+  h.Leave();
+  h.Back();
+  h.FrameMove();
+  rows("back at once, and asked again", h.focused == 28113 && h.row.selected == 1 &&
+       trace.asked == 7);
+  h.row.Fetch({});
+  h.FrameMove();
+  h.Act("clear");
+  h.Act("next");
+  rows("an empty answer is not kept", h.row.items.empty() && h.Prop("State") == "loading");
+  h.row.Fetch({first});
+  h.FrameMove();
+
+  // Not for another profile, a locked one, or after the skin is unloaded.
+  for (const auto& change : std::array<std::function<void()>, 3>{
+           [&] { Saved(19) = Saved(); state.profile.id = 19; h.OnInitWindow(); state.profile.id = 7; },
+           [&] { state.profile.video = true; h.OnInitWindow(); state.profile.video = false; },
+           [&] { h.Unload(); }})
+  {
+    change();
+    h.OnInitWindow();
+    h.Act("next");
+    rows("private to who asked", h.Listing(folder) && h.row.items.empty());
+    h.row.Fetch({first});
+    h.FrameMove();
+  }
+  h.Act("clear");
+  h.Act("next");
+  rows("kept otherwise", h.row.items.size() == 1);
+  state.extensions.events.Publish(ADDON::AddonEvents::ReInstalled("plugin.video.alpha"));
+  h.FrameMove();
+  h.Act("next");
+  rows("forgotten with a changed add-on", h.row.items.empty());
+  h.Act("clear");
+  rows("clean", h.Prop("State").empty() && h.Prop("Message").empty() && h.Prop("Label").empty());
+}
+
+// Puts a folder in the search as the editor does.
+void SearchIn(const std::string& url, const std::string& parent = "", const std::string& answer = "")
+{
+  const auto config = ReadConfig(7);
+  auto changed = *config;
+  if (!changed.notes.Set({parent.empty() ? Note::Kind::FOLDER : Note::Kind::ACTION, url, parent,
+                          "Alpha / " + url.substr(url.find('/', 9) + 1), answer}) ||
+      !changed.pins.Add({Key(url), false, true}) || !WriteConfig(7, *config, changed))
+    std::abort();
+}
+std::string Answer(const std::string& url)
+{
+  const auto config = ReadConfig(7);
+  const auto* note = config->notes.Find(url);
+  return note ? note->answer : "none";
+}
+
+void Answers()
+{
+  auto& pages = addons.pages;
+  {
+    // An add-on that asks for the words and lists the results.
+    Home h;
+    h.OnInitWindow();
+    SearchIn(lookup);
+    pages[lookup] = {{Movie(first, "The Matrix")}, Page::TEXT};
+    h.Act("search", {}, {{"matrix"}});
+    searches("the words wait for the add-on", Opened(lookup, true) && !trace.scripts);
+    Videos();
+    searches("written for the add-on", addons.given == Strings{"matrix"} &&
+             CGUIKeyboardFactory::shown == 1 && Answer(lookup) == "*");
+    Videos();
+    searches("a refresh asks the user", addons.given.back() == "(keyboard)");
+    trace.opened.clear();
+    h.Act("search", {}, {{"dune"}});
+    Listed("plugin://plugin.video.mix/dune", 3);
+    Videos();
+    searches("the words of each search", addons.given.back() == "dune" && Answer(lookup) == "*");
+  }
+  {
+    // An add-on that opens the results in a folder of their own.
+    Home h;
+    h.OnInitWindow();
+    SearchIn(lookup);
+    pages[lookup] = {{}, Page::TEXT, true, alpha + "?mode=results&q="};
+    h.Act("search", {}, {{"matrix"}});
+    Videos();
+    searches("where the results are", FillAnswer(Answer(lookup), "up") == alpha + "?mode=results&q=up");
+    trace.opened.clear();
+    h.Act("search", {}, {{"dune 2"}});
+    searches("straight to the results", Opened(alpha + "?mode=results&q=dune%202", true));
+  }
+  {
+    // An entry with no folder: its own folder opens first, then the entry runs once.
+    Home h;
+    h.OnInitWindow();
+    SearchIn(entry, menu);
+    pages[menu].items = {Item(entry, "New search", false)};
+    pages[entry] = {{}, Page::TEXT, true, alpha + "?mode=results&q="};
+    h.Act("search", {}, {{"matrix"}});
+    searches("the folder of an entry", Opened(menu, true) && trace.actions.empty());
+    Listed(alpha + "other", 3);
+    searches("only in its folder", trace.actions.empty());
+    Videos();
+    searches("then the entry", trace.actions == Strings{entry} && addons.given == Strings{"matrix"});
+    Listed(menu, 1);
+    Listed(addons.pages["next"].then, 20);
+    searches("learned from it", FillAnswer(Answer(entry), "up") == alpha + "?mode=results&q=up" &&
+             trace.actions.size() == 1);
+  }
+  {
+    // A folder that asks for nothing opens, as it always did.
+    Home h;
+    h.OnInitWindow();
+    h.Add("Alpha / Find", "137");
+    pages[folder].items = {Item(alpha + "1", "One")};
+    h.Act("search", {}, {{"matrix"}});
+    Videos();
+    searches("told once", trace.notices == Strings{"Alpha / Find: 66017"} && Answer(folder) == "-");
+    trace.opened.clear();
+    h.Act("search");
+    Videos();
+    searches("no words for a folder", Opened(folder, true) && CGUIKeyboardFactory::shown == 1 &&
+             trace.notices.size() == 1);
+  }
+  for (const int way : {0, 1, 2, 3})
+  {
+    // What does not belong to the search teaches nothing.
+    Home h;
+    h.OnInitWindow();
+    SearchIn(lookup);
+    pages[lookup] = {{}, Page::TEXT, true, alpha + "?mode=results&q="};
+    h.Act("search", {}, {{"matrix"}});
+    std::string results;
+    if (way >= 2)
+    {
+      // The same words, but not because the add-on asked for them.
+      pages[lookup].asks = way == 2 ? Page::NOTHING : Page::PASSWORD;
+      pages[lookup].then = alpha + "?q=matrix";
+    }
+    addons.Run(lookup, CScriptText::Take(lookup), nullptr, &results);
+    if (way == 0)
+      TestClock::Pass(121s);
+    else if (way == 1)
+      state.profile.id = 19;
+    if (results.empty())
+      results = alpha + "?q=matrix";
+    Listed(results, 1);
+    state.profile.id = 7;
+    searches("not from something else", Answer(lookup).empty());
+  }
+  {
+    // A row of Home that is a search asks for the words and goes to that add-on alone.
+    Home h;
+    h.OnInitWindow();
+    SearchIn(entry, menu);
+    SearchIn(lookup);
+    h.Act("previous");
+    h.Act("open", {}, {{"matrix"}});
+    searches("from its shortcut", Opened(lookup, true) && h.Prop("Type") == "shortcut");
+  }
+}
+
+struct Results : CGUIWindowHadesSearch
+{
+  using CGUIWindowHadesSearch::OnDeinitWindow;
+  using CGUIWindowHadesSearch::OnInitWindow;
+  Results() { windows.search = static_cast<CGUIWindowHadesSearch*>(this); }
+  void Open()
+  {
+    if (trace.opened.empty() || trace.opened.back().first != WINDOW_HADES_SEARCH)
+      std::abort();
+    windows.active = WINDOW_HADES_SEARCH;
+    OnInitWindow();
+    focused = 28200;
+    FrameMove();
+  }
+  void Leave(int next)
+  {
+    OnDeinitWindow(next);
+    windows.active = next;
+  }
+  std::string Get(const std::string& name) { return properties["Hades.Search." + name]; }
+  void Click(int control)
+  {
+    CGUIMessage msg(GUI_MSG_CLICKED, control, GetID());
+    OnMessage(msg);
+  }
+  std::string States()
+  {
+    std::string all;
+    for (int i = 1; i <= 6; ++i)
+      if (const auto state = Get(std::to_string(i) + ".State"); !state.empty())
+        all += (all.empty() ? "" : " ") + state;
+    return all;
+  }
+};
+
+void SearchPage()
+{
+  const std::string mix = "plugin://plugin.video.mix/find";
+  const std::string blank = alpha + "?q=" + TEXT::BLANK;
+  {
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    SearchIn(lookup);
+    h.Act("search", {}, {{"matrix"}});
+    page("the first search of the only add-on opens there", Opened(lookup, true));
+  }
+  {
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    state.extensions.Install("plugin.video.third", "Third", "", true, false);
+    h.OnInitWindow();
+    for (const auto& url : {lookup, mix, std::string("plugin://plugin.video.third/find")})
+      SearchIn(url, "", "*");
+    h.Act("search", {}, {{"matrix"}});
+    p.Open();
+    page("no more than two at once", p.States() == "loading loading waiting");
+    p.Leave(WINDOW_HOME);
+  }
+  Home h;
+  Results p;
+  state.gui.skin->page = true;
+  h.OnInitWindow();
+  SearchIn(lookup, "", "*");
+  SearchIn(entry, menu, blank);
+  SearchIn(mix, "", "*");
+  SearchIn(alpha + "new");
+  SearchIn(alpha + "plain", "", "-");
+  SearchIn(alpha + "last", "", "*");
+  trace = {};
+  h.Act("search", {}, {{"matrix"}});
+  page("one question", CGUIKeyboardFactory::shown == 1 && trace.opened.size() == 1 && !trace.asked);
+  p.Open();
+  page("two at a time, one for each add-on", p.States() == "loading waiting loading open open waiting" &&
+       trace.asked == 2 && p.lists[28201].provider->url == lookup &&
+       p.lists[28203].provider->url == mix);
+  page("what the page says", p.Get("Text") == "matrix" && p.Get("Count") == "6" &&
+       p.Get("1.Label") == "Alpha / search?type=movie" && p.Get("4.Message") == "66016" &&
+       p.Get("4.Action") == "66013" && p.Get("5.Message") == "66017" && p.Get("1.Action").empty());
+  CScriptText::Starting("plugin.video.alpha", p.lists[28201].provider->request->text);
+  p.lists[28201].provider->request->text->Started(3);
+  std::string text;
+  page("the words of the search", CScriptText::Answer("plugin.video.alpha", 3, false, text) ==
+       CScriptText::Reply::TEXT && text == "matrix");
+  p.lists[28201].Fetch({}, false);
+  p.FrameMove();
+  page("next in turn", p.States() == "empty loading loading open open waiting" &&
+       p.lists[28202].provider->url == alpha + "?q=matrix" &&
+       !p.lists[28202].provider->request->text && p.Get("1.Message") == "284" &&
+       p.focused == 28200);
+  p.lists[28202].Fetch({first, second}, false);
+  p.FrameMove();
+  page("wait for the skin to show it", p.focused == 28200 && p.Get("2.Action") == "66014");
+  p.lists[28202].canFocus = true;
+  p.FrameMove();
+  page("focus on the first results", p.focused == 28202);
+  p.lists[28203].Fail();
+  p.FrameMove();
+  page("failed", p.Get("3.State") == "failed" && p.Get("3.Message") == "66010" &&
+       p.Get("3.Action") == "66015" && p.Get("6.State") == "waiting");
+  p.Click(28223);
+  p.FrameMove();
+  page("retry", p.Get("3.State") == "loading" && trace.asked == 4);
+  p.lists[28203].Fail();
+  p.FrameMove();
+  page("a second failure offers the add-on", p.Get("3.Action") == "66013");
+  p.OnAction(CAction{1});
+  p.focused = 28224;
+  p.FrameMove();
+  page("started when the user is near", p.Get("6.State") == "loading");
+
+  // To the add-on and back, with everything as it was.
+  trace.opened.clear();
+  p.Click(28222);
+  page("see all goes to the results", Opened(alpha + "?q=matrix", true));
+  p.Leave(WINDOW_VIDEO_NAV);
+  const auto asked = trace.asked;
+  p.OnInitWindow();
+  windows.active = WINDOW_HADES_SEARCH;
+  p.FrameMove();
+  page("back without asking again", trace.asked == asked && p.lists[28202].items.size() == 2);
+  p.lists[28206].Fetch({third});
+  p.FrameMove();
+  trace.opened.clear();
+  p.Click(28224);
+  addons.pages[alpha + "new"] = {{Movie(first, "The Matrix")}, Page::TEXT};
+  p.Leave(WINDOW_VIDEO_NAV);
+  Videos();
+  windows.active = WINDOW_HADES_SEARCH;
+  p.OnInitWindow();
+  p.FrameMove();
+  page("learned on the way", addons.given.back() == "matrix" && p.Get("4.State") == "loading");
+  trace.opened.clear();
+  p.Click(28221);
+  page("no results: look in the add-on", Opened(lookup, true));
+
+  // New words from the page
+  CGUIKeyboardFactory::plan = {{"dune"}};
+  p.Click(28200);
+  p.FrameMove();
+  page("other words", p.Get("Text") == "dune" && p.lists[28202].items.empty() &&
+       p.focused == 28200 && p.Get("1.State") == "loading");
+  p.OnAction(CAction{1});
+  p.lists[28201].Fetch({first});
+  p.FrameMove();
+  page("the focus belongs to the user", p.focused == 28200 && p.Get("1.State") == "ready");
+  state.extensions.events.Publish(ADDON::AddonEvents::Disabled("plugin.video.mix"));
+  p.FrameMove();
+  page("an add-on that goes", p.Get("3.State") == "gone" && p.Get("3.Message") == "10005" &&
+       !p.lists[28203].provider && p.Get("3.Action").empty());
+  p.Click(28223);
+  page("nothing to press there", trace.opened.size() == 1);
+
+  const auto request = p.lists[28202].provider ? p.lists[28202].provider->request : nullptr;
+  p.Leave(WINDOW_HOME);
+  page("cleared when left", !p.lists[28201].provider && p.lists[28201].items.empty() &&
+       p.States().empty() && p.Get("Text").empty() && p.Get("1.Label").empty() &&
+       (!request || !request->wanted) && state.extensions.events.handlers.empty() &&
+       !CScriptText::Waiting());
+  h.Init(WINDOW_HADES_SEARCH, WINDOW_HADES_SEARCH);
+  h.Act("search", {}, {{"matrix"}});
+  p.Open();
+  state.profile.video = true;
+  p.FrameMove();
+  page("cleared when locked", !p.lists[28201].provider && p.States().empty() && p.Get("Text").empty());
+}
+
+void Menu()
+{
+  Home h;
+  h.OnInitWindow();
+  auto& pages = addons.pages;
+  const auto item = Item(trending, "Trending");
+  auto playable = Item(alpha + "play", "Play", false);
+  playable.playable = true;
+  auto up = item;
+  up.parent = true;
+  place("a folder", CanPlace(item, alpha, Place::HOME) && CanPlace(item, alpha, Place::SEARCH) &&
+        !IsPlaced(item, Place::HOME));
+  place("an entry only searches", !CanPlace(Item(entry, "New", false), menu, Place::HOME) &&
+        CanPlace(Item(entry, "New", false), menu, Place::SEARCH) &&
+        !CanPlace(Item(entry, "New", false), "", Place::SEARCH) &&
+        !CanPlace(Item(entry, "New", false), "plugin://plugin.video.mix/", Place::SEARCH));
+  for (const auto& other : {playable, up, Movie(alpha + "play", "Film"), Item("/media/x", "Folder"),
+                            Item("plugin://plugin.audio/x", "Audio"), Item("plugin://gone/x", "Gone")})
+    place("not for others", !CanPlace(other, alpha, Place::HOME) && !CanPlace(other, alpha, Place::SEARCH));
+  shares.shares = {{alpha + "list", true}};
+  place("not for a locked folder", !CanPlace(item, alpha, Place::HOME));
+  shares.shares.clear();
+  for (auto lock : std::array<std::function<void()>, 3>{
+           [] { state.profile.video = true; }, [] { state.gui.skin->id = "skin.estuary"; },
+           [] { windows.switching = true; }})
+  {
+    const auto before = state;
+    lock();
+    place("not while locked", !CanPlace(item, alpha, Place::HOME));
+    state.profile = before.profile;
+    state.gui.skin->id = "skin.hades";
+    windows.switching = false;
+  }
+
+  dialog.plan = {{""}};
+  TogglePlace(item, alpha, Place::HOME);
+  place("changed their mind", !trace.writes && trace.notices.empty());
+  dialog.plan = {{"66007"}};
+  TogglePlace(item, alpha, Place::HOME);
+  place("on Home", IsPlaced(item, Place::HOME) && !IsPlaced(item, Place::SEARCH) &&
+        trace.notices.back() == "Alpha / Trending: 66021" && h.Prop("Count") == "1" && !trace.scripts);
+  h.Act("next");
+  h.row.Fetch({first, second});
+  h.row.selected = 1;
+  h.FrameMove();
+  dialog.plan = {{"66008"}};
+  TogglePlace(Item(alpha + "movies", "Movies"), alpha, Place::HOME);
+  place("the row on screen stays", h.row.selected == 1 && h.Listing(trending) && h.Prop("Count") == "2");
+  TogglePlace(item, alpha, Place::HOME);
+  place("off Home", !IsPlaced(item, Place::HOME) && h.Prop("Count") == "1" && !h.row.provider &&
+        h.Prop("Index").empty() && trace.notices.back() == "Trending: 66012");
+
+  pages[lookup].asks = Page::TEXT;
+  TogglePlace(Item(lookup, "Films"), alpha, Place::SEARCH);
+  place("a folder that asks", IsPlaced(Item(lookup, "Films"), Place::SEARCH) &&
+        h.Prop("Search") == "1" && trace.notices.back() == "Alpha / Films: 66022");
+  pages[menu].items = {Item(entry, "New search", false)};
+  dialog.plan = {{"New search"}};
+  TogglePlace(Item(menu, "Search"), alpha, Place::SEARCH);
+  place("or the entry in it that does", IsPlaced(Item(entry, "", false), Place::SEARCH) &&
+        !IsPlaced(Item(menu, ""), Place::SEARCH) && trace.actions.empty());
+  TogglePlace(Item(entry, "New search", false), menu, Place::SEARCH);
+  TogglePlace(Item(lookup, "Films"), alpha, Place::SEARCH);
+  place("no more searches", h.Prop("Search").empty() && Saved() == "v1:s" + Key(alpha + "movies"));
+  g_passwordManager.allowEdit = false;
+  const auto writes = trace.writes;
+  TogglePlace(item, alpha, Place::HOME);
+  place("the lock of the settings", trace.writes == writes);
+  g_passwordManager.allowEdit = true;
+  for (int i = 0; i < 40; ++i)
+  {
+    dialog.plan = {{"66008"}};
+    TogglePlace(Item(alpha + std::to_string(i), "N"), alpha, Place::HOME);
+  }
+  place("full", ReadPins(7)->Count() == Pins::MAX_PINS && trace.notices.back() == "N: 66020");
+}
 } // namespace
 
 int main()
 {
+  NoteFile();
+  Words();
+  Folders();
+  RowStates();
+  Answers();
+  SearchPage();
+  Menu();
   Configure();
   Profiles();
   Availability();
@@ -1337,11 +2370,16 @@ int main()
   RestoreFocus();
   SourceTransitions();
   ReturnToSource();
-  std::printf("Home source failures: editor %d/%d, profiles %d/%d, availability %d/%d, "
-              "search %d/%d, focus %d/%d, return %d/%d\n",
-              editor.failed, editor.total, profiles.failed, profiles.total, availability.failed,
-              availability.total, searches.failed, searches.total, focus.failed, focus.total,
-              returns.failed, returns.total);
-  return editor.failed || profiles.failed || availability.failed || searches.failed || focus.failed ||
-         returns.failed;
+  int failed = 0;
+  std::printf("Home source failures:");
+  for (const auto& [name, checks] : std::initializer_list<std::pair<const char*, const Checks&>>{
+           {"editor", editor}, {"profiles", profiles}, {"availability", availability},
+           {"search", searches}, {"focus", focus}, {"return", returns}, {"notes", notes},
+           {"words", words}, {"folders", browse}, {"rows", rows}, {"page", page}, {"menu", place}})
+  {
+    std::printf(" %s %d/%d", name, checks.failed, checks.total);
+    failed += checks.failed;
+  }
+  std::printf("\n");
+  return failed != 0;
 }

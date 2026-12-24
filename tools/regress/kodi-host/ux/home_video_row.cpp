@@ -88,7 +88,7 @@ enum class Source { VIDEO, AUDIO, MISSING, DISABLED, WRONG_TYPE, OTHER };
 struct Trace
 {
   Source source{Source::VIDEO};
-  int plugin{}, unknown{}, install{}, scripts{}, cache{}, labels{}, thumbs{}, copies{}, batches{};
+  int script{40}, plugin{}, unknown{}, install{}, scripts{}, cache{}, labels{}, thumbs{}, copies{}, batches{};
   bool cancelled{}, success{true}, nothing{};
   std::string path;
   std::function<void()> onLookup, onScript, onThumb;
@@ -232,6 +232,7 @@ struct Addon
 {
   virtual ~Addon() = default;
   const char* Name() const { return "Test"; }
+  std::string ID() const { return "plugin.video.test"; }
 };
 using AddonPtr = std::shared_ptr<Addon>;
 struct CPluginSource : Addon
@@ -353,6 +354,8 @@ struct IDirectory { virtual ~IDirectory() = default; };
 template<class T> struct CRunningScriptsHandler
 {
   virtual bool IsCancelled() const = 0;
+  virtual void OnScriptStarted(int) = 0;
+  virtual std::chrono::seconds GetExitTime() const { return 30s; }
   inline static thread_local T* current{};
   static T* GetScriptFromHandle(int h) { return h == 1 ? current : nullptr; }
   static std::mutex& GetScriptsLock() { static std::mutex mutex; return mutex; }
@@ -361,6 +364,7 @@ template<class T> struct CRunningScriptsHandler
     ++trace.scripts;
     trace.path = url.Get();
     current = dir;
+    OnScriptStarted(++trace.script);
     if (trace.onScript)
       trace.onScript();
     trace.cancelled = IsCancelled();
@@ -369,6 +373,8 @@ template<class T> struct CRunningScriptsHandler
     return trace.success;
   }
 };
+#include "ScriptText.cpp"
+#include "PluginRequest.h"
 #include "plugin.inc"
 
 struct CDirectory
@@ -503,7 +509,7 @@ struct CGUIBuiltinsUtils
 namespace
 {
 using Row = CDirectoryProvider;
-using Token = std::shared_ptr<std::atomic_bool>;
+using Token = std::shared_ptr<CPluginRequest>;
 const std::string path = "plugin://plugin.video.test/folder?title=$INFO[Player.Title],A,$VAR[X]";
 constexpr int home = 10000;
 struct Checks
@@ -518,7 +524,7 @@ struct Checks
       std::fprintf(stderr, "Home video row: %s\n", label);
     }
   }
-} sources, rows, cancellation, standard, library, clicks;
+} sources, rows, answers, cancellation, standard, library, clicks;
 
 CDirectoryJob& Last()
 {
@@ -541,7 +547,7 @@ void Access()
   {
     trace = {};
     trace.source = source;
-    Row row(path, home);
+    Row row(path, home, std::make_shared<CPluginRequest>(), {});
     row.Update(true);
     auto& job = Last();
     const auto id = queue.jobs.size();
@@ -553,11 +559,11 @@ void Access()
   }
 
   trace = {};
-  auto live = std::make_shared<std::atomic_bool>(true);
+  auto live = std::make_shared<CPluginRequest>();
   CFileItemList items;
   sources("wrong protocol", !CPluginDirectory(live).GetDirectory(CURL{"file:///test"}, items) &&
          !trace.plugin && !trace.install && !trace.scripts);
-  trace.onLookup = [&] { *live = false; };
+  trace.onLookup = [&] { live->wanted = false; };
   sources("cancel during lookup", !CPluginDirectory(live).GetDirectory(CURL{path}, items) &&
          trace.plugin == 1 && !trace.scripts && !trace.install);
   trace = {};
@@ -567,7 +573,7 @@ void Access()
     const auto item = Entry("partial");
     CPluginDirectory::AddItem(1, &item, 1);
   };
-  Row row(path, home);
+  Row row(path, home, std::make_shared<CPluginRequest>(), {});
   row.Update(false);
   Last().DoWork();
   sources("partial failed listing", trace.scripts == 1 && Last().GetItems().empty() && !trace.thumbs);
@@ -577,7 +583,7 @@ void RowTests()
 {
   trace = {};
   const size_t start = queue.jobs.size();
-  Row row(path, home);
+  Row row(path, home, std::make_shared<CPluginRequest>(), {});
   rows("construction is idle", queue.jobs.size() == start && !row.IsUpdating() && !trace.labels);
   row.Update(true);
   row.Update(false);
@@ -630,8 +636,8 @@ void RowTests()
   {
     return CDirectoryJob(path, "videos", {}, 15, Row::BrowseMode::AUTO, home, token);
   };
-  const auto token = std::make_shared<std::atomic_bool>(true);
-  auto a = make(token), b = make(token), sameUrl = make(std::make_shared<std::atomic_bool>(true));
+  const auto token = std::make_shared<CPluginRequest>();
+  auto a = make(token), b = make(token), sameUrl = make(std::make_shared<CPluginRequest>());
   auto regular1 = make({}), regular2 = make({});
   rows("same activation reusable", a.Equals(&b) && b.Equals(&a));
   rows("different activations isolated", !a.Equals(&sameUrl) && !sameUrl.Equals(&a));
@@ -651,7 +657,7 @@ void Actions()
       "plugin://plugin.video.test/?caption=$5&k=%24COMMA&k=%22%2c%29",
       "plugin://plugin.video.test/a?title=$COMMA&tag=$RBRACKET&tag=$LBRACKET",
       "plugin://plugin.video.test/b?q=$INFO[ListItem.Title]&q=$VAR[Title]"};
-  Row row(root, home);
+  Row row(root, home, std::make_shared<CPluginRequest>(), {});
   row.Update(false);
   auto& job = Last();
   trace.onScript = [&]
@@ -724,10 +730,147 @@ void Actions()
            action.action == "playmedia" && action.params == Params{local->GetPath()});
 }
 
+void Answers()
+{
+  using State = CPluginRequest::State;
+  const auto listing = [](std::vector<std::string> names)
+  {
+    trace.onScript = [names]
+    {
+      for (const auto& name : names)
+      {
+        const auto item = Entry(name);
+        CPluginDirectory::AddItem(1, &item, 1);
+      }
+    };
+  };
+  const auto finish = [](Row& row)
+  {
+    auto& job = Last();
+    row.OnJobComplete(queue.jobs.size(), job.DoWork(), &job);
+    row.Update(false);
+  };
+
+  trace = {};
+  auto request = std::make_shared<CPluginRequest>();
+  {
+    Row row(path, home, request, {});
+    row.Update(false);
+    answers("loading", request->state == State::LOADING && request->items.empty());
+    listing({"a", "b"});
+    finish(row);
+    answers("ready with its own copies", request->state == State::READY &&
+            request->items.size() == 2 && Fetch(row).size() == 2 &&
+            request->items[0].get() != Fetch(row)[0].get());
+  }
+  answers("the answer outlives the row", request->items.size() == 2 && !request->wanted);
+  const auto earlier = request->items;
+
+  // An earlier answer is there at once, and is only replaced by another.
+  const auto before = queue.jobs.size();
+  {
+    Row row(path, home, nullptr, earlier);
+    answers("known is updating until fetched", row.IsUpdating());
+    answers("known at once", row.Update(false) && Fetch(row).size() == 2 && !row.IsUpdating());
+    row.Update(true);
+    answers("known asks nothing", queue.jobs.size() == before);
+    row.Reset();
+    row.Update(false);
+    answers("a reset row asks", queue.jobs.size() == before + 1 && Fetch(row).empty());
+  }
+  for (const bool success : {false, true})
+  {
+    trace = {};
+    request = std::make_shared<CPluginRequest>();
+    Row row(path, home, request, earlier);
+    answers("known while it is asked", row.Update(false) && Fetch(row).size() == 2 &&
+            row.IsUpdating() && request->state == State::LOADING);
+    trace.success = success;
+    finish(row);
+    if (success)
+      answers("an empty answer replaces it", request->state == State::EMPTY && Fetch(row).empty());
+    else
+      answers("a failure keeps it", request->state == State::FAILED && Fetch(row).size() == 2 &&
+              !row.IsUpdating());
+  }
+
+  // An add-on that runs out of time is not listed, even if it ends well.
+  trace = {};
+  request = std::make_shared<CPluginRequest>();
+  {
+    Row row(path, home, request, {});
+    row.Update(false);
+    trace.onScript = [&]
+    {
+      request->deadline = CPluginRequest::Clock::now();
+      const auto item = Entry("late");
+      CPluginDirectory::AddItem(1, &item, 1);
+    };
+    finish(row);
+    answers("time limit", trace.cancelled && request->state == State::FAILED && Fetch(row).empty());
+  }
+  struct Goodbye : CPluginDirectory
+  {
+    using CPluginDirectory::CPluginDirectory;
+    using CPluginDirectory::GetExitTime;
+  };
+  answers("short goodbye", Goodbye(request).GetExitTime() == 3s &&
+          Goodbye().GetExitTime() == 30s);
+
+  // The words reach the script of this row, once, and never a password field.
+  for (const bool hidden : {false, true})
+  {
+    trace = {};
+    request = std::make_shared<CPluginRequest>();
+    request->text = std::make_shared<CScriptText>("matrix", 60s);
+    Row row(path, home, request, {});
+    row.Update(false);
+    std::string text;
+    CScriptText::Reply first{}, second{}, stranger{};
+    trace.onScript = [&]
+    {
+      stranger = CScriptText::Answer("plugin.video.test", trace.script + 1, false, text);
+      first = CScriptText::Answer("plugin.video.test", trace.script, hidden, text);
+      second = CScriptText::Answer("plugin.video.test", trace.script, false, text);
+      for (int i = 0; i < 16; ++i)
+      {
+        const auto item = Entry(std::to_string(i));
+        CPluginDirectory::AddItem(1, &item, 16);
+      }
+    };
+    finish(row);
+    answers(hidden ? "nothing for a hidden field" : "words for this script",
+            first == (hidden ? CScriptText::Reply::KEYBOARD : CScriptText::Reply::TEXT) &&
+            text == (hidden ? "" : "matrix") && request->text->Asked() == !hidden);
+    answers("once, and only this script", second == CScriptText::Reply::KEYBOARD &&
+            stranger == CScriptText::Reply::KEYBOARD && !CScriptText::Waiting());
+    answers("no full list without its words", Fetch(row).size() == 15);
+  }
+
+  // A window that opens the same address gets the words, a row does not.
+  trace = {};
+  const auto offered = std::make_shared<CScriptText>("matrix", 60s);
+  CScriptText::Offer(path, offered);
+  CFileItemList items;
+  std::string text;
+  CScriptText::Reply reply{};
+  trace.onScript = [&]
+  { reply = CScriptText::Answer("plugin.video.test", trace.script, false, text); };
+  CPluginDirectory(std::make_shared<CPluginRequest>()).GetDirectory(CURL{path}, items);
+  answers("a row does not take what is for a window", reply == CScriptText::Reply::KEYBOARD);
+  CPluginDirectory().GetDirectory(CURL{path + "&page=2"}, items);
+  answers("another address", reply == CScriptText::Reply::KEYBOARD);
+  CPluginDirectory().GetDirectory(CURL{path}, items);
+  answers("the window that was offered them", reply == CScriptText::Reply::TEXT && text == "matrix");
+  reply = {};
+  CPluginDirectory().GetDirectory(CURL{path}, items);
+  answers("not twice", reply == CScriptText::Reply::KEYBOARD && !CScriptText::Waiting());
+}
+
 void Cancellation()
 {
   trace = {};
-  Row row(path, home);
+  Row row(path, home, std::make_shared<CPluginRequest>(), {});
   row.Update(false);
   auto& queued = Last();
   const auto id = queue.jobs.size();
@@ -810,7 +953,7 @@ void Cancellation()
   trace = {};
   const int count = queue.removed;
   {
-    Row leaving(path, home);
+    Row leaving(path, home, std::make_shared<CPluginRequest>(), {});
     leaving.Update(false);
   }
   Last().DoWork();
@@ -897,15 +1040,17 @@ int main()
 {
   Access();
   RowTests();
+  Answers();
   Cancellation();
   Legacy();
   Library();
   Actions();
-  std::printf("Video row failures: sources %d/%d, rows %d/%d, cancellation %d/%d, regular %d/%d, "
+  std::printf("Video row failures: sources %d/%d, rows %d/%d, answers %d/%d, cancellation %d/%d, regular %d/%d, "
               "library %d/%d, clicks %d/%d\n",
-              sources.failed, sources.total, rows.failed, rows.total, cancellation.failed,
+              sources.failed, sources.total, rows.failed, rows.total,
+              answers.failed, answers.total, cancellation.failed,
               cancellation.total, standard.failed, standard.total, library.failed, library.total, clicks.failed,
               clicks.total);
-  return sources.failed || rows.failed || cancellation.failed || standard.failed || library.failed ||
+  return sources.failed || rows.failed || answers.failed || cancellation.failed || standard.failed || library.failed ||
          clicks.failed;
 }

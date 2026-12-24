@@ -42,7 +42,7 @@ struct CLog
 };
 constexpr int WINDOW_INVALID = -1, GUI_MSG_WINDOW_INIT = 1, GUI_MSG_RETURN_TO_VIDEO_SHARE = 2;
 constexpr int PLUGIN_REFRESH_DELAY = 200, ACTION_NAV_BACK = 92, ACTION_PREVIOUS_MENU = 10;
-constexpr int WINDOW_HOME = 10000, WINDOW_VIDEO_NAV = 10025;
+constexpr int WINDOW_HOME = 10000, WINDOW_VIDEO_NAV = 10025, WINDOW_HADES_SEARCH = 10196;
 struct CGUIMessage
 {
   int first, second;
@@ -462,12 +462,13 @@ void HomeSearch()
   const string search = root + "find?field=x&field=y&filter=mine";
   const string child = root + "results?q=last";
   const string other = "plugin://plugin.video.alternative/find/";
+  for (int origin : {WINDOW_HOME, WINDOW_HADES_SEARCH})
   for (bool normal : {false, true})
   {
     CGUIWindowVideoBase w;
     auto open = [&](const string& path)
     {
-      CGUIMessage request{GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_HOME, w.GetID()};
+      CGUIMessage request{GUI_MSG_WINDOW_INIT, 0, 0, origin, w.GetID()};
       request.args = {path, "return"};
       if (!normal)
         request.args.push_back("search");
@@ -598,5 +599,5 @@ int main()
   Navigation();
   HomeSearch();
   std::cout << "Checks " << checks << ", failures " << errors << '\n';
-  return errors || checks != 154;
+  return errors || checks != 171;
 }
