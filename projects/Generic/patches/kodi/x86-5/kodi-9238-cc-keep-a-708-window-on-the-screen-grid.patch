@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 11 Dec 2026 11:34:38 +0000
+Subject: [PATCH] [VideoPlayer] CC: Keep a 708 window on the screen grid
+
+updateScreen() placed each window from its anchor and only kept its top
+and left from going below zero. A window anchored past the bottom of the
+75-row grid showed nothing, and one anchored past the right edge of the
+210 columns was copied with a negative width, which crashes. Clamp the
+top and left so the whole window is on the grid. A sample that anchors
+pop-on windows 123% of the way down lost two captions to this.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit f78240569f75ab56db45e9cb142f2f0307edb2b3)
+---
+ .../Overlay/contrib/cc_decoder708.cpp         |  7 +++----
+ .../Overlay/test/TestCCDecoder708.cpp         | 19 +++++++++++++++++++
+ 2 files changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+index c94ce633266e1c1b9ca34b59d8dc3cf6210d39af..b44dd8e842ffe0e426af1fb2e15297d6f9ce13d8 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -303,10 +304,8 @@ void updateScreen (cc708_service_decoder *decoder)
+     default: // Shouldn't happen, but skip the window just in case
+       continue;
+     }
+-    if (top<0)
+-      top=0;
+-    if (left<0)
+-      left=0;
++    top = std::clamp(top, 0, I708_SCREENGRID_ROWS - wnd[i]->row_count);
++    left = std::clamp(left, 0, I708_SCREENGRID_COLUMNS - wnd[i]->col_count);
+     int copyrows=top + wnd[i]->row_count >= I708_SCREENGRID_ROWS ?
+         I708_SCREENGRID_ROWS - top : wnd[i]->row_count;
+     int copycols=left + wnd[i]->col_count >= I708_SCREENGRID_COLUMNS ?
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+index c68f5cae87258674f7d9671b1926bb88e1a23edc..04739128c514be83944b531e7a055b1c4614f27d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+@@ -160,3 +160,22 @@ TEST(TestCCDecoder708, ARepeatedDefinitionSetsWhetherItsWindowIsVisible)
+   service.Send(DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 1));
+   EXPECT_EQ(service.m_screens, (std::vector<std::string>{"HELLO\r\n", "", "HELLO\r\n"}));
+ }
++
++TEST(TestCCDecoder708, AWindowAnchoredPastTheBottomIsShown)
++{
++  CService1 service;
++  constexpr uint8_t RELATIVE_123{0x80 | 123};
++  service.Send(
++      Concat({DefineWindow(DF0, false, anchorpoint_top_left, RELATIVE_123, 1), Text("HELLO")}));
++  service.Send(Command(DSW, {0x01}));
++  EXPECT_EQ(service.m_screens, std::vector<std::string>{"HELLO\r\n"});
++}
++
++TEST(TestCCDecoder708, AWindowAnchoredPastTheRightIsShown)
++{
++  // The screen grid has 210 columns
++  CService1 service;
++  service.Send(
++      Concat({DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 1, 240), Text("HELLO")}));
++  EXPECT_EQ(service.m_screens, std::vector<std::string>{"HELLO\r\n"});
++}
