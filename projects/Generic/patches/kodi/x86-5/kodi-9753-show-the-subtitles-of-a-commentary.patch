@@ -1,0 +1,1047 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:42:42 +0000
+Subject: [PATCH] [Hades][Bluray] Show the subtitles of a commentary
+
+A commentary may have subtitles of its own, in the clip of the film
+or in that of the commentary. The disc chooses them in PSR 2, and
+they are in the place of the film's: a player has one decoder for both.
+
+They are shown so while subtitles are shown, and only where there
+is a commentary: before it, between its parts and after it, those
+of the film are. The commentary that is turned on from Kodi has them
+in the language of those that are shown, and follows another choice
+while it plays; where it has none in that language, the film's stay.
+A file of subtitles of the user is left alone, and with subtitles
+hidden the forced lines of the film are still there.
+
+They are decoded as those of the film, with its colours, and are in
+a container of their own: the ones of the film go on underneath, so
+they are back at once. In a pause the picture on the screen takes
+them as well.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   2 +
+ .../VideoPlayer/DVDInputStreams/BlurayPip.h   |  66 +++++++++-
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  26 +++-
+ .../DVDInputStreams/DVDInputStreamBluray.h    |   5 +-
+ .../cores/VideoPlayer/DVDOverlayContainer.cpp |  73 +++++++++++
+ xbmc/cores/VideoPlayer/DVDOverlayContainer.h  |  20 +++
+ xbmc/cores/VideoPlayer/DiscPip.cpp            | 124 ++++++++++++++++--
+ xbmc/cores/VideoPlayer/DiscPip.h              |  27 +++-
+ xbmc/cores/VideoPlayer/DiscPipText.cpp        |  87 ++++++++++++
+ xbmc/cores/VideoPlayer/DiscPipText.h          |  51 +++++++
+ xbmc/cores/VideoPlayer/OverlaySelection.h     |  24 +++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  17 ++-
+ xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp |  39 ++++++
+ 13 files changed, 534 insertions(+), 27 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPipText.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPipText.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 4d18f8327a2e00fd5c47bff59734c3f2cd16aa16..5542e0ae93fc6b596b950a7a066d8b29a12df68c 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(SOURCES AudioSinkAE.cpp
+             DiscPip.cpp
+             DiscPipFile.cpp
+             DiscPipSound.cpp
++            DiscPipText.cpp
+             DiscPipWindow.cpp
+             Edl.cpp
+             Edl/EdlParserFactory.cpp
+@@ -56,6 +57,7 @@ set(HEADERS AudioSinkAE.h
+             DiscPipFilm.h
+             DiscPipLevels.h
+             DiscPipSound.h
++            DiscPipText.h
+             DiscPipWindow.h
+             DrainProgress.h
+             FileBitRate.h
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+index b4c468e7295bb58f9bab5e2bf5ed8d86cb1e6a0e..0c8a8e81897372529d7556ed7830b25594e5c614 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPip.h
+@@ -360,8 +360,9 @@ inline bool Readable(const std::vector<SubPath>& paths, const Stream& s)
+   return s.subPath < paths.size() &&
+          (paths[s.subPath].type == SUB_PATH_SYNC_PIP ||
+           paths[s.subPath].type == SUB_PATH_ASYNC_PIP) &&
+-         std::ranges::any_of(paths[s.subPath].items, [&](const SubItem& item)
+-                             { return s.subClip < item.clips.size() && item.out > item.in; });
++         std::ranges::any_of(
++             paths[s.subPath].items, [&](const SubItem& item)
++             { return s.subClip < item.clips.size() && item.out > item.in; });
+ }
+ } // namespace DETAIL
+ 
+@@ -603,6 +604,8 @@ struct Choice
+   bool audioOn{false};
+   unsigned int video{0}; //!< from 1
+   unsigned int audio{0}; //!< from 1
++  bool textOn{false}; //!< its subtitles, in the place of those of the film
++  unsigned int text{0}; //!< see TextOf()
+   unsigned int size{0}; //!< see Window()
+   Rect part; //!< the part of the picture that a Java program shows, in its pixels; empty: all of it
+   //! What a Java program does with one that has a clock of its own: how many times it started it,
+@@ -718,5 +721,64 @@ struct State
+     }
+     return 0;
+   }
++
++  //! The subtitles of a window (from 1) in the language of those of the film with that PID, as a
++  //! number of PSR 2; 0: none
++  unsigned int TextWith(unsigned int video, int filmText) const
++  {
++    if (!playlist || item >= playlist->items.size())
++      return 0;
++    const Item& now{playlist->items[item]};
++    const auto chosen{std::ranges::find(now.filmText, filmText, &Stream::pid)};
++    return chosen == now.filmText.end() ? 0 : TextFor(now, video, chosen->language);
++  }
+ };
++
++//! A part of the playlist, on its clock
++struct Span
++{
++  int64_t from{0};
++  int64_t to{0};
++
++  bool operator==(const Span&) const = default;
++};
++
++/*!
++ * \brief Where the commentary that is on is: the play items that it comes with, and the parts of
++ *        a file of its own that goes with the film
++ * \param own whether one with a clock of its own plays now, which is wherever the film is
++ */
++inline std::vector<Span> SpansOf(const State& state, bool own)
++{
++  std::vector<Span> spans;
++  if (!state.playlist)
++    return spans;
++  const auto add{[&spans](int64_t from, int64_t to)
++                 {
++                   if (from < to && std::ranges::find(spans, Span{from, to}) == spans.end())
++                     spans.push_back({from, to});
++                 }};
++  for (size_t n = 0; n < state.playlist->items.size(); ++n)
++  {
++    const Item& item{state.playlist->items[n]};
++    const int64_t from{static_cast<int64_t>(item.start)};
++    const int64_t to{from + item.out - item.in};
++    for (const Stream* stream : {Chosen(item.video, state.choice.videoOn, state.choice.video),
++                                 Chosen(item.audio, state.choice.audioOn, state.choice.audio)})
++    {
++      if (!stream)
++        continue;
++      if (stream->WithFilm())
++        add(from, to);
++      else if (ClockOf(*state.playlist, n, *stream) == Clock::OWN)
++        add(from, own ? to : from);
++      else
++      {
++        for (const Segment& segment : SegmentsOf(*state.playlist, *stream, Clock::FILM))
++          add(std::max(from, segment.at), std::min(to, segment.End()));
++      }
++    }
++  }
++  return spans;
++}
+ } // namespace KODI::BLURAYPIP
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 50d5409f5c31c408e1f3c961c969d76726712950..729a7c6d278edf6f3090dd0448965416ecc49dfa 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -815,6 +815,9 @@ void CDVDInputStreamBluray::TellUserChoice()
+                 told > 0    ? ""
+                 : told == 0 ? " (the disc had it already, or does not let it be changed now)"
+                             : " (libbluray did not take it)");
++      // the commentary that plays has them in the same language; where it does not, the film's
++      if (m_pipWanted && m_userPgVisible && m_pip.ChosenNow() != 0)
++        TellPipText(m_pip.TextWith(m_pip.choice.video, pid));
+     }
+     else
+       CLog::Log(LOGINFO,
+@@ -1176,6 +1179,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
+   case BD_EVENT_SECONDARY_VIDEO:
+   case BD_EVENT_SECONDARY_VIDEO_SIZE:
+   case BD_EVENT_SECONDARY_VIDEO_STREAM:
++  case BD_EVENT_PIP_PG_TEXTST:
++  case BD_EVENT_PIP_PG_TEXTST_STREAM:
+ #if defined(BLURAY_GAIN_OVERALL) // (Hades: of its libbluray)
+   case BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION:
+   case BD_EVENT_SECONDARY_VIDEO_CLIP_SIZE:
+@@ -2543,6 +2548,12 @@ void CDVDInputStreamBluray::UpdatePip(const BD_EVENT& event)
+     case BD_EVENT_SECONDARY_AUDIO_STREAM:
+       choice.audio = event.param;
+       break;
++    case BD_EVENT_PIP_PG_TEXTST:
++      choice.textOn = event.param != 0;
++      break;
++    case BD_EVENT_PIP_PG_TEXTST_STREAM:
++      choice.text = event.param;
++      break;
+ #if defined(BLURAY_GAIN_OVERALL)
+     case BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION:
+       // (the size comes next, and with it they are in use)
+@@ -2590,7 +2601,16 @@ void CDVDInputStreamBluray::UpdatePip(const BD_EVENT& event)
+   TellPip();
+ }
+ 
+-CDVDInputStreamBluray::Commentary CDVDInputStreamBluray::NextCommentary()
++void CDVDInputStreamBluray::TellPipText(unsigned int text)
++{
++#if defined(BLURAY_GAIN_OVERALL)
++  if (text != 0 || m_pip.choice.textOn)
++    bd_select_stream(m_bd, BLURAY_PIP_PG_TEXTST_STREAM, text != 0 ? text : m_pip.choice.text,
++                     text != 0 ? 1 : 0);
++#endif
++}
++
++CDVDInputStreamBluray::Commentary CDVDInputStreamBluray::NextCommentary(int subtitles)
+ {
+ #if defined(BLURAY_GAIN_OVERALL)
+   if (!m_bd)
+@@ -2608,6 +2628,8 @@ CDVDInputStreamBluray::Commentary CDVDInputStreamBluray::NextCommentary()
+       on ? offers[next - 1] : KODI::BLURAYPIP::Offer{m_pip.choice.video, m_pip.choice.audio}};
+   const bool video{on ? offer.video != 0 : m_pip.choice.videoOn};
+   const bool audio{on ? offer.audio != 0 : m_pip.choice.audioOn};
++  // with subtitles, in the language of those that are shown
++  const unsigned int text{on ? m_pip.TextWith(offer.video, subtitles) : 0};
+ 
+   // (the register is written as a menu of the disc does, and comes back in the events)
+   int told{0};
+@@ -2622,6 +2644,8 @@ CDVDInputStreamBluray::Commentary CDVDInputStreamBluray::NextCommentary()
+             told > 0 ? "the disc is told" : "the disc does not let it be changed now");
+   if (told <= 0)
+     return Commentary::REFUSED;
++  // (where the disc does not let these be changed, the commentary is without them)
++  TellPipText(text);
+   TakeUserInputEvents();
+   return Commentary::CHANGED;
+ #else
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index a5b36531afba18a12dff65def4caf3515f0c813d..6506411b65fa141cea22164cd33c06b6f3f90fe5 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -148,7 +148,8 @@ public:
+   };
+   //! Hades: the next picture-in-picture commentary of the play item, or none after the last one,
+   //! as a menu of the disc would choose it
+-  Commentary NextCommentary();
++  //! \param subtitles the PID of those of the film that are shown; -1: none
++  Commentary NextCommentary(int subtitles);
+   /*!
+    * \brief Hades: a clip that has a commentary, to be read beside the film, and what is in its
+    *        CLIPINF file. From any thread, while the disc is open
+@@ -707,6 +708,8 @@ protected:
+     //! Hades: ... of the playlist m_playlist, read from the disc
+     void ReadPip();
+     void TellPip();
++    //! Hades: ... the subtitles of the commentary, as a number of PSR 2; 0: none
++    void TellPipText(unsigned int text);
+     //! Hades: ... as libbluray tells it: the BD_EVENT_SECONDARY_* (PSR 14) and those of BD-J
+     void UpdatePip(const BD_EVENT& event);
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+index 37665ee67cebd4e8cc0d058f0dfbe4b228805b37..cd3c1958f207387e16e5cf8f86906eb3447b8793 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+@@ -16,6 +16,7 @@
+ #include <cmath>
+ #include <memory>
+ #include <mutex>
++#include <utility>
+ 
+ CDVDOverlayContainer::~CDVDOverlayContainer()
+ {
+@@ -57,6 +58,74 @@ void CDVDOverlayContainer::ProcessAndAddOverlayIfValid(const std::shared_ptr<CDV
+   ++m_changes; // (Hades: Changes())
+ }
+ 
++void CDVDOverlayContainer::ShowPipText(bool on)
++{
++  std::unique_lock lock(*this);
++  if (on == (m_pipText != nullptr))
++    return;
++  m_pipText = on ? std::make_unique<CDVDOverlayContainer>() : nullptr;
++  m_pipTextParts.reset();
++  NewGeneration();
++}
++
++void CDVDOverlayContainer::SetPipTextParts(std::vector<std::pair<double, double>> parts)
++{
++  std::unique_lock lock(*this);
++  if (!m_pipText || m_pipTextParts == parts)
++    return;
++  m_pipTextParts = std::move(parts);
++  NewGeneration();
++}
++
++const VecOverlays* CDVDOverlayContainer::GetPipTextAt(double pts) const
++{
++  const double title{pts + m_titleShift};
++  if (m_pipText && m_pipTextParts && !std::isnan(title) &&
++      std::ranges::none_of(*m_pipTextParts, [title](const auto& part)
++                           { return title >= part.first && title < part.second; }))
++    return nullptr;
++  return GetPipText();
++}
++
++void CDVDOverlayContainer::AddPipText(const std::shared_ptr<CDVDOverlay>& overlay)
++{
++  std::unique_lock lock(*this);
++  if (!m_pipText)
++    return;
++  m_pipText->ProcessAndAddOverlayIfValid(overlay);
++  ++m_changes;
++}
++
++void CDVDOverlayContainer::FlushPipText()
++{
++  std::unique_lock lock(*this);
++  if (!m_pipText || m_pipText->GetSize() == 0)
++    return;
++  m_pipText->Clear();
++  NewGeneration();
++}
++
++void CDVDOverlayContainer::HoldPipText(double pts)
++{
++  std::unique_lock lock(*this);
++  if (!m_pipText || m_pipText->GetSize() == 0)
++    return;
++  VecOverlays& held{*m_pipText->GetOverlays()};
++  std::erase_if(held,
++                [pts](const auto& overlay)
++                {
++                  return overlay->iPTSStartTime > pts ||
++                         (overlay->iPTSStopTime != 0 && overlay->iPTSStopTime <= pts);
++                });
++  // (the player's clock may go back: they are on the screen wherever that goes)
++  for (const auto& overlay : held)
++  {
++    overlay->iPTSStartTime = std::numeric_limits<double>::lowest();
++    overlay->iPTSStopTime = 0;
++  }
++  NewGeneration();
++}
++
+ VecOverlays* CDVDOverlayContainer::GetOverlays()
+ {
+   return &m_overlays;
+@@ -72,6 +141,8 @@ VecOverlays::iterator CDVDOverlayContainer::Remove(VecOverlays::iterator itOverl
+ void CDVDOverlayContainer::CleanUp(double pts)
+ {
+   std::unique_lock lock(*this);
++  if (m_pipText) // (Hades)
++    m_pipText->CleanUp(pts);
+ 
+   auto it = m_overlays.begin();
+   while (it != m_overlays.end())
+@@ -161,6 +232,8 @@ void CDVDOverlayContainer::Clear()
+   std::unique_lock lock(*this);
+   m_overlays.clear();
+   m_pip.clear(); // (Hades)
++  if (m_pipText)
++    m_pipText->Clear();
+   NewGeneration(); // (Hades)
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+index 9fd7c8dd30ac03a0c06d63599a964d3923e59293..a996835274bccf0bb59be8ecfb7bdc4ec8a686d8 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+@@ -16,6 +16,8 @@
+ #include <limits>
+ #include <memory>
+ #include <optional>
++#include <utility>
++#include <vector>
+ 
+ class CDVDInputStreamNavigator;
+ class CDVDDemuxSPU;
+@@ -52,6 +54,22 @@ public:
+   void ClearPip();
+   //! The one at pts stays until the next one that is added, and the others go
+   void HoldPip(double pts);
++
++  /*!
++   * \brief Hades: ... and its subtitles (CDiscPipText). While they are on, a picture shows them and
++   *        not those that this has, which go on as they were; the menus of the disc are always shown
++   */
++  void ShowPipText(bool on);
++  //! Where in the title (from, to) those are; until this is told, everywhere
++  void SetPipTextParts(std::vector<std::pair<double, double>> parts);
++  void AddPipText(const std::shared_ptr<CDVDOverlay>& overlay);
++  void FlushPipText();
++  //! Those at pts stay until the next ones that are added, and the others go
++  void HoldPipText(double pts);
++  //! nullptr while they are not on
++  const VecOverlays* GetPipText() const { return m_pipText ? m_pipText->GetOverlays() : nullptr; }
++  //! ... and, at a time of the player's clock, where there is none
++  const VecOverlays* GetPipTextAt(double pts) const;
+   bool ContainsOverlayType(DVDOverlayType type);
+ 
+   void Clear(); // clear the fifo and delete all overlays
+@@ -127,6 +145,8 @@ private:
+ 
+   VecOverlays m_overlays;
+   VecOverlays m_pip; //!< Hades: AddPip()
++  std::unique_ptr<CDVDOverlayContainer> m_pipText; //!< Hades: ShowPipText()
++  std::optional<std::vector<std::pair<double, double>>> m_pipTextParts;
+   //! Hades: SetTitleShift(), NaN for none
+   std::atomic<double> m_titleShift{std::numeric_limits<double>::quiet_NaN()};
+   //! Hades: Changes() and Generation(), changed under the lock of the container
+diff --git a/xbmc/cores/VideoPlayer/DiscPip.cpp b/xbmc/cores/VideoPlayer/DiscPip.cpp
+index 87323c5444658c974d4aa42996986deab262bcca..52a102b3aafaeb84a149a3f6203ab22c598703e4 100644
+--- a/xbmc/cores/VideoPlayer/DiscPip.cpp
++++ b/xbmc/cores/VideoPlayer/DiscPip.cpp
+@@ -11,7 +11,9 @@
+ #include "DVDClock.h"
+ #include "DVDDemuxers/DVDDemux.h"
+ #include "DVDDemuxers/DVDDemuxUtils.h"
++#include "DVDInputStreams/BluraySecondaryStreams.h"
+ #include "DVDStreamInfo.h"
++#include "DiscPipText.h"
+ #include "DiscPipWindow.h"
+ #include "IVideoPlayer.h"
+ #include "PtsOffsetHistory.h"
+@@ -67,6 +69,8 @@ const Stream* ChosenOf(const Item& item, const Choice& choice, StreamType type)
+       return Chosen(item.video, choice.videoOn, choice.video);
+     case StreamType::AUDIO:
+       return Chosen(item.audio, choice.audioOn, choice.audio);
++    case StreamType::SUBTITLE:
++      return choice.textOn ? TextOf(item, choice.text) : nullptr;
+     default:
+       return nullptr;
+   }
+@@ -119,13 +123,19 @@ void CDiscPip::Choose(const State& state)
+     m_item = 0;
+     m_filmElsewhere = true;
+     m_anyFile = false;
++    m_textPids.clear();
+     if (state.playlist)
+     {
+       for (const Item& item : state.playlist->items)
+       {
+-        for (const auto* streams : {&item.video, &item.audio})
++        for (const auto* streams : {&item.video, &item.audio, &item.text})
+           m_anyFile |= std::ranges::any_of(*streams, [](const Stream& s)
+                                            { return !s.WithFilm() && s.readable; });
++        for (const Stream& text : item.text)
++        {
++          if (text.WithFilm())
++            m_textPids.insert(text.pid);
++        }
+       }
+     }
+   }
+@@ -178,6 +188,43 @@ void CDiscPip::Choose(const State& state)
+     if (other && m_normal)
+       std::ranges::for_each(m_kept, [&](const Kept& kept) { GiveSound(kept); });
+   }
++  UpdateText(before.text != choice.text);
++}
++
++void CDiscPip::UpdateText(bool other)
++{
++  if (!m_state.On() || m_ownSubtitles || !Offered(m_state, StreamType::SUBTITLE))
++  {
++    m_text.reset();
++    return;
++  }
++  const bool on{m_text != nullptr};
++  if (!m_text)
++    m_text = std::make_unique<CDiscPipText>(m_overlays);
++  m_textOwn.reset();
++  PlaceText();
++  if (on && !other)
++    return;
++  m_text->Flush();
++  CLog::Log(LOGINFO, "CDiscPip: the subtitles of the commentary are on (number {})",
++            m_state.choice.text);
++  std::ranges::for_each(m_kept, [&](const Kept& kept) { GiveText(kept); });
++}
++
++void CDiscPip::PlaceText()
++{
++  const bool own{OwnPlays()};
++  if (!m_text || std::exchange(m_textOwn, own) == own)
++    return;
++  std::vector<std::pair<double, double>> parts;
++  for (const Span& span : SpansOf(m_state, own))
++    parts.emplace_back(FromPlaylistTime(span.from), FromPlaylistTime(span.to));
++  m_text->SetParts(std::move(parts));
++}
++
++bool CDiscPip::Takes(int pid) const
++{
++  return KODI::BLURAYSTREAMS::IsSecondary(pid) || m_textPids.contains(pid);
+ }
+ 
+ const std::shared_ptr<const CDVDStreamInfo>& CDiscPip::HintsOf(const CDemuxStream& stream)
+@@ -202,6 +249,7 @@ void CDiscPip::Add(
+             filmHeight};
+   GiveWindow(kept);
+   GiveSound(kept);
++  GiveText(kept);
+ 
+   m_kept.push_back(std::move(kept));
+   const double from{m_clock.GetClock() - KEPT};
+@@ -240,6 +288,12 @@ void CDiscPip::GiveSound(const Kept& kept)
+     m_sound->Add(kept.packet);
+ }
+ 
++void CDiscPip::GiveText(const Kept& kept)
++{
++  if (m_text && m_film && IsChosen(kept, StreamType::SUBTITLE, m_textPid))
++    m_text->Add(kept.packet, *m_film);
++}
++
+ void CDiscPip::Flush()
+ {
+   m_kept.clear();
+@@ -255,6 +309,10 @@ void CDiscPip::Flush()
+     m_window->Flush();
+   if (m_sound)
+     m_sound->Flush();
++  if (m_text && IsOwn(StreamType::SUBTITLE))
++    m_text->Hold(m_now);
++  else if (m_text)
++    m_text->Flush();
+ }
+ 
+ void CDiscPip::SetSpeed(int speed, bool tempo)
+@@ -312,6 +370,8 @@ void CDiscPip::OwnAgain(bool held)
+     held ? m_window->Hold(m_now) : m_window->Flush();
+   if (m_sound && IsOwn(StreamType::AUDIO))
+     m_sound->Flush();
++  if (m_text && IsOwn(StreamType::SUBTITLE))
++    held ? m_text->Hold(m_now) : m_text->Flush();
+ }
+ 
+ std::vector<CDiscPip::File> CDiscPip::FilesOf(size_t item, Clock clock) const
+@@ -322,10 +382,21 @@ std::vector<CDiscPip::File> CDiscPip::FilesOf(size_t item, Clock clock) const
+     return files;
+   const Playlist& playlist{*m_state.playlist};
+   const Item& now{playlist.items[item]};
+-  for (const StreamType type : {StreamType::VIDEO, StreamType::AUDIO})
++  // (all of the subtitles that are in a file which is read are read with it: another one is chosen,
++  // or none, with nothing else begun again)
++  std::vector<std::pair<StreamType, const Stream*>> streams;
++  if (m_window)
++    streams.emplace_back(StreamType::VIDEO, ChosenOf(now, m_state.choice, StreamType::VIDEO));
++  if (m_sound)
++    streams.emplace_back(StreamType::AUDIO, ChosenOf(now, m_state.choice, StreamType::AUDIO));
++  const Stream* chosen{m_text ? ChosenOf(now, m_state.choice, StreamType::SUBTITLE) : nullptr};
++  for (const Stream& text : now.text)
++  {
++    if (text.coding == 0x90)
++      streams.emplace_back(StreamType::SUBTITLE, &text);
++  }
++  for (const auto& [type, stream] : streams)
+   {
+-    const bool shown{type == StreamType::VIDEO ? m_window != nullptr : m_sound != nullptr};
+-    const Stream* stream{shown ? ChosenOf(now, m_state.choice, type) : nullptr};
+     if (!stream || stream->WithFilm() || ClockOf(playlist, item, *stream) != clock)
+       continue;
+     std::vector<Segment> segments{SegmentsOf(playlist, *stream, clock)};
+@@ -336,7 +407,7 @@ std::vector<CDiscPip::File> CDiscPip::FilesOf(size_t item, Clock clock) const
+         std::ranges::find_if(files, [&](const File& file) { return file.segments == segments; })};
+     if (same != files.end())
+       same->streams.push_back(wanted);
+-    else
++    else if (type != StreamType::SUBTITLE || stream == chosen)
+       files.push_back({clock,
+                        std::move(segments),
+                        clock == Clock::OWN && playlist.subPaths[stream->subPath].repeat,
+@@ -402,7 +473,15 @@ void CDiscPip::Give(File& file, double until, const Film& film)
+     if (packet.hints->type == StreamType::VIDEO)
+     {
+       if (m_window)
+-        m_window->Add(std::move(packet), film.width, film.height);
++        m_window->Add(std::move(packet), film.video.width, film.video.height);
++    }
++    else if (packet.hints->type == StreamType::SUBTITLE)
++    {
++      const size_t item{own ? m_filesOfOwn.value_or(m_item) : m_item};
++      const Stream* text{
++          ChosenOf(m_state.playlist->items[item], m_state.choice, StreamType::SUBTITLE)};
++      if (m_text && text && !text->WithFilm() && text->pid == packet.pid)
++        m_text->Add(packet, film.video);
+     }
+     else if (m_sound && m_normal)
+       m_sound->Add(std::move(packet));
+@@ -458,6 +537,8 @@ void CDiscPip::FollowFilm(const Film& film)
+         m_window->Flush();
+       if (m_sound && file.Has(StreamType::AUDIO))
+         m_sound->Flush();
++      if (m_text && file.Has(StreamType::SUBTITLE))
++        m_text->Flush();
+     }
+     file.reader->Begin(from);
+     file.begun = true;
+@@ -489,6 +570,7 @@ void CDiscPip::FollowOwn(const Film& film)
+         })};
+     const bool window{IsOwn(StreamType::VIDEO)};
+     const bool sound{IsOwn(StreamType::AUDIO)};
++    const bool text{IsOwn(StreamType::SUBTITLE)};
+     if (Change(std::move(files), Clock::OWN))
+     {
+       if (!same)
+@@ -497,6 +579,8 @@ void CDiscPip::FollowOwn(const Film& film)
+         m_window->Flush();
+       if (m_sound && sound && !IsOwn(StreamType::AUDIO))
+         m_sound->Flush();
++      if (m_text && text && !IsOwn(StreamType::SUBTITLE))
++        m_text->Flush();
+       OwnAgain(same);
+     }
+   }
+@@ -526,15 +610,20 @@ void CDiscPip::FollowOwn(const Film& film)
+   TellTime();
+ }
+ 
++bool CDiscPip::OwnPlays() const
++{
++  return std::ranges::any_of(m_files,
++                             [&](const File& file)
++                             {
++                               return file.clock == Clock::OWN &&
++                                      (file.repeat ||
++                                       m_own.Path() < FromPlaylistTime(file.segments.back().End()));
++                             });
++}
++
+ void CDiscPip::TellTime()
+ {
+-  const bool over{std::ranges::none_of(
+-      m_files,
+-      [&](const File& file)
+-      {
+-        return file.clock == Clock::OWN &&
+-               (file.repeat || m_own.Path() < FromPlaylistTime(file.segments.back().End()));
+-      })};
++  const bool over{!OwnPlays()};
+   if (over ? !m_timeTold : m_timeTold && std::abs(m_own.Path() - *m_timeTold) < TELL)
+     return;
+   m_timeTold = over ? std::nullopt : std::optional<double>(m_own.Path());
+@@ -543,6 +632,14 @@ void CDiscPip::TellTime()
+ 
+ void CDiscPip::Look(const Film& film)
+ {
++  if (!m_film || m_film->colorTransferCharacteristic != film.video.colorTransferCharacteristic)
++    m_film = std::make_shared<const CDVDStreamInfo>(film.video);
++  if (std::exchange(m_ownSubtitles, film.ownSubtitles) != film.ownSubtitles)
++  {
++    UpdateText(false);
++    m_filesOfFilm.reset();
++    m_filesOfOwn.reset();
++  }
+   if (m_anyFile && m_state.playlist)
+   {
+     FollowFilm(film);
+@@ -555,6 +652,7 @@ void CDiscPip::Look(const Film& film)
+                                             strings.Get(66677));
+     }
+   }
++  PlaceText();
+   m_now = m_clock.GetClock();
+   if (m_window)
+   {
+diff --git a/xbmc/cores/VideoPlayer/DiscPip.h b/xbmc/cores/VideoPlayer/DiscPip.h
+index 9a29eecb5a69726548d2ef75aac9e2e28598309e..cf36047017f18839cba87293faeaf43457b3ceaf 100644
+--- a/xbmc/cores/VideoPlayer/DiscPip.h
++++ b/xbmc/cores/VideoPlayer/DiscPip.h
+@@ -18,10 +18,12 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <vector>
+ 
+ struct DemuxPacket;
+ class CDemuxStream;
++class CDiscPipText;
+ class CDiscPipWindow;
+ class CDVDClock;
+ class CDVDOverlayContainer;
+@@ -35,7 +37,8 @@ class CTitleShift;
+ 
+ /*!
+  * \brief Hades: the picture-in-picture commentary of a Blu-ray: a window over the film
+- *        (CDiscPipWindow) and a sound with that of the film (CDiscPipSound).
++ *        (CDiscPipWindow), a sound with that of the film (CDiscPipSound) and subtitles in the place
++ *        of the film's (CDiscPipText).
+  *
+  * It is made while the option is on (disc.secondaryvideo), when a playlist has such a commentary,
+  * and each part of it is there while the disc has it on. The packets that it takes have the times
+@@ -65,15 +68,18 @@ public:
+   {
+     double read; //!< the time of the last picture that was read; DVD_NOPTS_VALUE: none yet
+     bool inSync; //!< it plays: it does not wait for what is to be read
+-    int width; //!< of its picture
+-    int height;
++    bool ownSubtitles; //!< the user has subtitles that are not of the disc: those are shown
++    const CDVDStreamInfo& video;
+   };
+ 
+   //! The playlist that plays and what the disc chose
+   void Choose(const KODI::BLURAYPIP::State& state);
+ 
++  //! Whether a stream of the film's clip, by its PID, is of a commentary
++  bool Takes(int pid) const;
++
+   /*!
+-   * \brief A packet of a secondary stream, which is taken, chosen or not: one that is chosen later
++   * \brief A packet of such a stream, which is taken, chosen or not: one that is chosen later
+    *        is there at once, and not when what the player has read ahead is over
+    * \param packet with the times of the player's clock
+    * \param titleShift the time of the title less that of the player, for this packet
+@@ -110,6 +116,11 @@ private:
+   bool IsChosen(const Kept& kept, StreamType type, int& lastPid) const;
+   void GiveWindow(const Kept& kept);
+   void GiveSound(const Kept& kept);
++  void GiveText(const Kept& kept);
++  //! \param other it is another one that is chosen
++  void UpdateText(bool other);
++  //! Tells where they are in the place of the film's
++  void PlaceText();
+   void EndSound();
+   bool SetWindowSpeed();
+   void Tell(bool shown, bool heard);
+@@ -140,6 +151,8 @@ private:
+   bool HasFiles(KODI::BLURAYPIP::Clock clock) const;
+   //! Whether a part of the commentary has a clock of its own
+   bool IsOwn(StreamType type) const;
++  //! Whether there is one with a clock of its own that is not over
++  bool OwnPlays() const;
+   //! What those with a clock of their own were given is void: they are read again from where it is.
+   //! \param held the picture on the screen stays until then
+   void OwnAgain(bool held);
+@@ -155,10 +168,16 @@ private:
+   KODI::BLURAYPIP::State m_state;
+   std::unique_ptr<CDiscPipWindow> m_window;
+   std::shared_ptr<CDiscPipSound> m_sound;
++  std::unique_ptr<CDiscPipText> m_text;
++  std::set<int> m_textPids; //!< of the subtitles that come with the film
++  std::shared_ptr<const CDVDStreamInfo> m_film;
++  bool m_ownSubtitles{false}; //!< Film::ownSubtitles
+   std::map<int, Known> m_known; //!< by PID
+   std::deque<Kept> m_kept; //!< as they were read, from a moment before now
+   int m_videoPid{-1}; //!< of the last packet that the window was given
+   int m_audioPid{-1};
++  int m_textPid{-1};
++  std::optional<bool> m_textOwn; //!< OwnPlays() when PlaceText() told where they are; none: not yet
+   int m_speed;
+   bool m_normal{true}; //!< that speed is one at which the film is heard, or a pause
+   bool m_fell{false}; //!< the machine did not cope: no window until it is turned on again
+diff --git a/xbmc/cores/VideoPlayer/DiscPipText.cpp b/xbmc/cores/VideoPlayer/DiscPipText.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f770a8f3c7fbc326d0b78ee1002dd8c5d6e4ad4d
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPipText.cpp
+@@ -0,0 +1,87 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DiscPipText.h"
++
++#include "DVDCodecs/DVDFactoryCodec.h"
++#include "DVDCodecs/Overlay/DVDOverlay.h"
++#include "DVDCodecs/Overlay/DVDOverlayCodec.h"
++#include "DVDOverlayContainer.h"
++#include "DVDStreamInfo.h"
++#include "utils/log.h"
++
++#include <utility>
++
++CDiscPipText::CDiscPipText(CDVDOverlayContainer& overlays) : m_overlays(overlays)
++{
++  m_overlays.ShowPipText(true);
++}
++
++CDiscPipText::~CDiscPipText()
++{
++  m_overlays.ShowPipText(false);
++}
++
++void CDiscPipText::Add(const KODI::DISCPIP::Packet& packet, const CDVDStreamInfo& film)
++{
++  if (m_hints != packet.hints)
++  {
++    m_hints = packet.hints;
++    CDVDStreamInfo hints{*m_hints};
++    hints.colorSpace = film.colorSpace;
++    hints.colorPrimaries = film.colorPrimaries;
++    hints.colorTransferCharacteristic = film.colorTransferCharacteristic;
++    m_decoder = CDVDFactoryCodec::CreateOverlayCodec(hints);
++    CLog::Log(m_decoder ? LOGINFO : LOGERROR, "CDiscPipText: the subtitles of the commentary: {}",
++              m_decoder ? "shown in the place of the film's" : "no decoder");
++    if (!m_decoder)
++      m_overlays.ShowPipText(false);
++  }
++  // (the decoder reads the packet and no more, but does not say so)
++  if (!m_decoder ||
++      m_decoder->Decode(const_cast<DemuxPacket*>(packet.data.get())) != OverlayMessage::OC_OVERLAY)
++    return;
++
++  // what is on the screen at the same time, as CVideoPlayerSubtitle has those of the film
++  std::shared_ptr<CDVDOverlayGroup> group;
++  while (const std::shared_ptr<CDVDOverlay> overlay{m_decoder->GetOverlay()})
++  {
++    if (!group || !(*group->m_overlays.back() == *overlay))
++    {
++      if (group)
++        m_overlays.AddPipText(group);
++      group = std::make_shared<CDVDOverlayGroup>();
++      group->iPTSStartTime = overlay->iPTSStartTime;
++      group->iPTSStopTime = overlay->iPTSStopTime;
++      group->bForced = overlay->bForced;
++      group->replace = overlay->replace;
++    }
++    group->m_overlays.push_back(overlay);
++  }
++  if (group)
++    m_overlays.AddPipText(group);
++}
++
++void CDiscPipText::Flush()
++{
++  if (m_decoder)
++    m_decoder->Flush();
++  m_overlays.FlushPipText();
++}
++
++void CDiscPipText::SetParts(std::vector<std::pair<double, double>> parts)
++{
++  m_overlays.SetPipTextParts(std::move(parts));
++}
++
++void CDiscPipText::Hold(double now)
++{
++  if (m_decoder)
++    m_decoder->Flush();
++  m_overlays.HoldPipText(now);
++}
+diff --git a/xbmc/cores/VideoPlayer/DiscPipText.h b/xbmc/cores/VideoPlayer/DiscPipText.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..285b9c7bb0ea66914f4a101a0a32dd8306f9471e
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPipText.h
+@@ -0,0 +1,51 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DiscPipSound.h"
++
++#include <memory>
++#include <utility>
++#include <vector>
++
++class CDVDOverlayCodec;
++class CDVDOverlayContainer;
++class CDVDStreamInfo;
++
++/*!
++ * \brief Hades: the subtitles of a disc's commentary, which are shown in the place of those of the
++ *        film while this is there.
++ *
++ * They are drawn as any others are (CDVDOverlayContainer::AddPipText()): where the disc has them on
++ * the screen, not in the window, and only while the player shows subtitles. They are decoded when
++ * they are added, as those of the film.
++ */
++class CDiscPipText
++{
++public:
++  explicit CDiscPipText(CDVDOverlayContainer& overlays);
++  ~CDiscPipText();
++
++  /*!
++   * \param packet with the times of the player's clock
++   * \param film the video that they go over, which says what their colours are of
++   */
++  void Add(const KODI::DISCPIP::Packet& packet, const CDVDStreamInfo& film);
++  //! What was added is void
++  void Flush();
++  //! ... but the one on the screen, which stays until another one comes
++  void Hold(double now);
++  //! Where in the title (from, to) the commentary is: elsewhere the film has its subtitles
++  void SetParts(std::vector<std::pair<double, double>> parts);
++
++private:
++  CDVDOverlayContainer& m_overlays;
++  std::shared_ptr<const CDVDStreamInfo> m_hints; //!< what the decoder was opened with
++  std::unique_ptr<CDVDOverlayCodec> m_decoder;
++};
+diff --git a/xbmc/cores/VideoPlayer/OverlaySelection.h b/xbmc/cores/VideoPlayer/OverlaySelection.h
+index 314a3556f0907b7f7ddefd7396a550d02720f766..271042e7c1458957db44c6a13a58008b647c88e6 100644
+--- a/xbmc/cores/VideoPlayer/OverlaySelection.h
++++ b/xbmc/cores/VideoPlayer/OverlaySelection.h
+@@ -47,6 +47,7 @@ struct OverlayPick
+   double duration{0.0}; //!< how long it lasts
+   bool on{false}; //!< SubtitleChoice::on
+   double delay{0.0}; //!< SubtitleChoice::delay
++  bool pipText{false}; //!< those of a commentary, in the place of the film's
+   uint64_t choice{0}; //!< SubtitleChoice::stamp
+   uint64_t changes{0}; //!< CDVDOverlayContainer::Changes()
+   uint64_t generation{0}; //!< CDVDOverlayContainer::Generation()
+@@ -99,8 +100,23 @@ inline OverlayPick PickOverlays(CDVDOverlayContainer& container,
+     if (OnScreenWith(container, *overlay, pts, duration, choice.delay))
+       pick.candidates.push_back(overlay);
+   }
++  // ... and its subtitles, which are shown in the place of the others while there is a commentary.
++  // Where subtitles are hidden, the forced ones are the film's
++  const VecOverlays* const pipText{
++      choice.on ? container.GetPipTextAt(OverlayMatchTime(pts, duration)) : nullptr};
++  pick.pipText = pipText != nullptr;
++  if (pipText)
++  {
++    for (const std::shared_ptr<CDVDOverlay>& overlay : *pipText)
++    {
++      if (OnScreenWith(container, *overlay, pts, duration, choice.delay))
++        pick.candidates.push_back(overlay);
++    }
++  }
+   for (const std::shared_ptr<CDVDOverlay>& overlay : *container.GetOverlays())
+   {
++    if (pipText && !overlay->IsDiscMenu())
++      continue;
+     if (!pgsPlacements)
+     {
+       if (OnScreenWith(container, *overlay, pts, duration, choice.delay))
+@@ -178,10 +194,14 @@ inline OverlayPick PickAgain(CDVDOverlayContainer& container,
+ 
+   std::unique_lock lock(container);
+   OverlayPick pick{PickOverlays(container, before.pts, before.duration, choice)};
+-  if (pick.generation != before.generation || pick.delay != before.delay)
++  if (pick.generation != before.generation || pick.delay != before.delay ||
++      pick.pipText != before.pipText)
+     return pick;
+ 
+-  const VecOverlays& held{*container.GetOverlays()};
++  VecOverlays held{*container.GetOverlays()};
++  held.insert(held.end(), container.GetPip().begin(), container.GetPip().end());
++  if (const VecOverlays* const pipText{container.GetPipText()})
++    held.insert(held.end(), pipText->begin(), pipText->end());
+   VecOverlays candidates;
+   for (const std::shared_ptr<CDVDOverlay>& overlay : before.candidates)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 941c43f665c4c9406dfa07ea5a134239a5b51d13..47789bee9c7ba11c272594dc942c90b951e0227f 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3162,7 +3162,7 @@ void CVideoPlayer::ProcessPacket(CDemuxStream* pStream, DemuxPacket* pPacket)
+ bool CVideoPlayer::GiveDiscPip(const CDemuxStream& stream, DemuxPacket* packet)
+ {
+   UpdateDiscPip();
+-  if (!m_discPip || !KODI::BLURAYSTREAMS::IsSecondary(stream.dvdNavId) ||
++  if (!m_discPip || !m_discPip->Takes(stream.dvdNavId) ||
+       STREAM_SOURCE_MASK(stream.source) != STREAM_SOURCE_DEMUX || m_CurrentVideo.id < 0)
+     return false;
+ 
+@@ -3228,8 +3228,9 @@ void CVideoPlayer::UpdateDiscPip()
+     m_discPip->Look(
+         {.read = m_CurrentVideo.id < 0 ? DVD_NOPTS_VALUE : m_CurrentVideo.dts,
+          .inSync = m_caching == CACHESTATE_DONE && plays(m_CurrentVideo) && plays(m_CurrentAudio),
+-         .width = m_CurrentVideo.hint.width,
+-         .height = m_CurrentVideo.hint.height});
++         .ownSubtitles = m_CurrentSubtitle.id >= 0 &&
++                         STREAM_SOURCE_MASK(m_CurrentSubtitle.source) != STREAM_SOURCE_DEMUX,
++         .video = m_CurrentVideo.hint});
+   }
+ }
+ 
+@@ -3249,7 +3250,15 @@ void CVideoPlayer::NextDiscCommentary()
+   if (!bluray)
+     return;
+   using Answer = CDVDInputStreamBluray::Commentary;
+-  const Answer answer{bluray->NextCommentary()};
++  int subtitles{-1};
++  if (m_CurrentSubtitle.id >= 0 && m_VideoPlayerVideo->IsSubtitleEnabled() && m_pDemuxer &&
++      STREAM_SOURCE_MASK(m_CurrentSubtitle.source) == STREAM_SOURCE_DEMUX)
++  {
++    if (const CDemuxStream* shown{
++            m_pDemuxer->GetStream(m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id)})
++      subtitles = shown->dvdNavId;
++  }
++  const Answer answer{bluray->NextCommentary(subtitles)};
+   if (answer == Answer::CHANGED)
+   {
+     UpdateDiscPip();
+diff --git a/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp b/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp
+index 1c6943bf8a79775ad36e80b8d145c4c5b8baa26a..91ad4b6303ab2f02acf227f93abf9782d6844ff1 100644
+--- a/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestBlurayPip.cpp
+@@ -295,6 +295,38 @@ TEST(TestBlurayPip, PartsOfAFileOfItsOwn)
+   EXPECT_EQ(SegmentsOf(playlist, apart, Clock::FILM).size(), 1u);
+ }
+ 
++TEST(TestBlurayPip, WhereTheCommentaryIs)
++{
++  Playlist playlist{*Parse(Mpls())};
++  const auto spans{[&playlist](unsigned int video, unsigned int audio, bool own)
++                   {
++                     State state;
++                     state.playlist = std::make_shared<const Playlist>(playlist);
++                     state.choice.videoOn = video != 0;
++                     state.choice.audioOn = audio != 0;
++                     state.choice.video = video;
++                     state.choice.audio = audio;
++                     return SpansOf(state, own);
++                   }};
++  const Item& item{playlist.items[1]};
++  const int64_t from{static_cast<int64_t>(item.start)};
++  const Span all{from, from + item.out - item.in};
++  EXPECT_TRUE(SpansOf({}, true).empty());
++  EXPECT_TRUE(spans(0, 0, true).empty());
++  // with the film: the whole play item, and none of the one before it
++  EXPECT_EQ(spans(1, 0, false), std::vector<Span>{all});
++  // with a clock of its own: while it plays
++  EXPECT_EQ(spans(2, 0, true), std::vector<Span>{all});
++  EXPECT_TRUE(spans(2, 0, false).empty());
++  // in a file of its own that goes with the film: its parts
++  playlist.subPaths[1].type = SUB_PATH_SYNC_PIP;
++  std::vector<SubItem>& items{playlist.subPaths[1].items};
++  items = {{{"00005", "00006"}, 5000, 9000, 1, 90000 + 45000},
++           {{"00005", "00006"}, 9000, 9000 + 45000 * 9999, 1, 90000 + 45000 * 2}};
++  EXPECT_EQ(spans(2, 0, false),
++            (std::vector<Span>{{from + 45000, from + 45000 + 4000}, {from + 90000, all.to}}));
++}
++
+ TEST(TestBlurayPip, SubtitlesOfTheWindow)
+ {
+   const auto playlist{Parse(Mpls())};
+@@ -316,6 +348,7 @@ TEST(TestBlurayPip, SubtitlesOfTheWindow)
+ TEST(TestBlurayPip, WhatCanBeTurnedOn)
+ {
+   State state;
++  EXPECT_EQ(state.TextWith(2, 0x1200), 0u);
+   EXPECT_TRUE(state.OffersNow().empty());
+   state.playlist = std::make_shared<const Playlist>(*Parse(Mpls()));
+   EXPECT_TRUE(state.OffersNow().empty()); // nothing in the first play item
+@@ -324,6 +357,12 @@ TEST(TestBlurayPip, WhatCanBeTurnedOn)
+   EXPECT_EQ(state.playlist->items[1].video[1].audio, std::vector<uint8_t>{1});
+   EXPECT_EQ(state.OffersNow(), (std::vector<Offer>{{1, 1}, {2, 1}}));
+   EXPECT_EQ(state.ChosenNow(), 0u);
++  // with subtitles in the language of those of the film
++  const Stream& english{state.playlist->items[1].filmText.at(0)};
++  EXPECT_EQ(state.TextWith(2, english.pid), TextFor(state.playlist->items[1], 2, english.language));
++  EXPECT_NE(state.TextWith(2, english.pid), 0u);
++  EXPECT_EQ(state.TextWith(1, english.pid), 0u);
++  EXPECT_EQ(state.TextWith(2, -1), 0u);
+   state.choice.video = 1;
+   EXPECT_EQ(state.ChosenNow(), 0u);
+   state.choice.videoOn = true;
