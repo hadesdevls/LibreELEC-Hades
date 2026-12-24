@@ -64,6 +64,18 @@ export function snugly(box, which) {
   document.fonts.ready.then(() => snug(box, which));
   return box;
 }
+/**
+ * A title in big letters with a word that is wider than its place: smaller, so that the word is not cut in two. Not less
+ * than six tenths of its size: the name of a file may be one word without end, and that goes on in another line.
+ */
+export function entire(title) {
+  title.style.fontSize = '';
+  title.style.overflowWrap = 'normal';
+  const wide = title.scrollWidth / title.clientWidth;
+  title.style.overflowWrap = '';
+  if (wide > 1)
+    title.style.fontSize = `${Math.floor(parseFloat(getComputedStyle(title).fontSize) * Math.max(.6, .98 / wide))}px`;
+}
 /** The icon of something that has one already */
 export const draw = (node, name) => shows.get(node) !== name && (shows.set(node, name), node.querySelector('svg.i').replaceWith(icon(name)));
 

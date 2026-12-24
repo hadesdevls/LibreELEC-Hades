@@ -2,7 +2,7 @@
 // Copyright (C) 2026-present Hades
 //
 // The section Now: what plays, its time, its keys, its volume, and what the TV is getting.
-import {el, set, draw, hide, button, icon} from './dom.js';
+import {el, set, draw, hide, button, icon, entire} from './dom.js';
 import {state, level, picture, position, order} from './link.js';
 import {act} from './act.js';
 import {t, locale, mode as written} from './text.js';
@@ -212,7 +212,9 @@ export function now(shell) {
   const remote = !guest && button({name: t('now.choose'), icon: 'remote', class: 'btn on', run: () => shell.open('remote')});
   const none = el('div', {class: 'none pad'}, el('p', {class: 'soft', text: t(guest ? 'now.none.guest' : 'now.none.more')}), remote);
   const node = el('div', {class: 'now'}, hero, none, time, keys, pad);
-  let extra = null;
+  let extra = null, drawn = '';
+  new ResizeObserver(() => entire(title)).observe(hero);
+  document.fonts.ready.then(() => entire(title));
   if (!guest)
     import('./playing.js').then(m => {
       extra = m.extra(shell);
@@ -243,6 +245,11 @@ export function now(shell) {
         url ? img.src = url : img.removeAttribute('src');
       }
     set(hero, {class: url ? 'hero' : 'hero bare'});
+    // (the room that it has is another one beside a picture)
+    if (drawn !== `${hero.className} ${title.textContent}`) {
+      drawn = `${hero.className} ${title.textContent}`;
+      entire(title);
+    }
     hide(none, on);
     hide(time, !on || !(is.d > 0));
     hide(keys, !on);

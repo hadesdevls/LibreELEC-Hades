@@ -600,6 +600,22 @@ const SCENARIOS = {
     check(await page.run(`!!document.querySelector('.dock .disc')`), 'keyboard: the remote stays beside it');
     await sleep(200);
     await page.shot(join(pictures, '1440-now.png'));
+    // (each word in one piece: a word of a title is not cut in two, at the size of a computer and at that of a phone)
+    const pieces = `(() => {
+      const text = document.querySelector('.hero h1').firstChild, one = document.createRange();
+      return [...text.data.matchAll(/\\S+/g)].map(m => (one.setStart(text, m.index), one.setEnd(text, m.index + m[0].length), new Set([...one.getClientRects()].map(r => r.top)).size));
+    })()`;
+    for (const [title, width, height] of [['Interstellar', 1440, 900], ['The Constellations', 1440, 900], ['Transformers', 1024, 768], ['Interstellar', 360, 640]]) {
+      await page.size(width, height, false);
+      far.tell('now', 1, {...FILM, title});
+      check(await page.until(`document.querySelector('.hero h1')?.textContent === ${JSON.stringify(title)}`), `keyboard: another film: ${title}`);
+      await sleep(150);
+      const cut = await page.run(pieces);
+      check(cut.length > 0 && cut.every(n => n === 1), `keyboard: a word of the title is in one piece: ${title}, ${width}: ${cut}`);
+    }
+    far.tell('now', 1, FILM);
+    await page.size(1440, 900, false);
+    await sleep(150);
     await does(far, 'keyboard: the arrows are of the page there', [], () => type('ArrowDown'));
     await type('?');
     check(await page.until(`document.querySelector('.sheet .keysl')`), 'keyboard: the list of the keys');
@@ -685,6 +701,7 @@ const MUTANTS = {
   'no-return': ['lost', 'link.js', `await pause(WAITS[tries]);`, `return;`, /it comes back by itself/],
   'no-clock': ['now', 'link.js', 'performance.now() - skew;', '0 * skew;', /the time goes on by itself/],
   'one-bar': ['now', 'now.js', `state.marks?.length > 1`, `false`, /a piece of the bar for each chapter/],
+  'title-cut': ['keyboard', 'dom.js', `Math.max(.6, .98 / wide)`, `1`, /a word of the title is in one piece/],
   'swipe-taps': ['keyboard', 'remote.js', `if (performance.now() - swiped < 350)`, `if (false)`, /a mouse over the disc/],
   'dark-taps': ['dark', 'dark.js', `} else if (!n && !held && q.type === 'pointerup')`, `} else if (q.type === 'pointerup')`, /dark: a swipe|dark: held/],
   'password-shown': ['write', 'write.js', `type: hidden ? 'password' : 'text'`, `type: 'text'`, /a password is not shown/],
