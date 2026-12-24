@@ -120,6 +120,10 @@ void Evidence()
         "a bright picture reaches both edges without changing the bar size");
   Check(top.Now().rows == 0 && !top.Now().how && bottom.Now().rows == 0 && !bottom.Now().how,
         "full height evidence leaves existing bar reporting alone");
+  std::fill(samples.begin(), samples.begin() + 4 * Bars::BANDS * 4, 0);
+  std::fill(samples.end() - 4 * Bars::BANDS * 4, samples.end(), 0);
+  measure(2.5);
+  Check(Near(p.One(780).y2, 850), "four dark rows at an edge are too few to be a bar");
   std::fill(samples.begin(), samples.end(), 0);
   measure(3);
   Check(Near(p.One(780).y2, 850), "a fade keeps an established picture");
@@ -428,6 +432,12 @@ void AnchorGroups()
   const auto two = p.Draw();
   Check(two.size() == 2 && Near(two[0].y1, 995) && Near(two[1].y1, 1028.6f),
         "two groups with room keep their order and spacing below the picture");
+  p.m_buffers[0].clear();
+  p.Line(42, 12);
+  p.Line(300, 12);
+  const auto above = p.Draw();
+  Check(above.size() == 2 && Near(above[0].y1, 39.4f) && Near(above[1].y2, 85),
+        "two groups above the picture leave the same margin as one");
   p.m_buffers[0].clear();
   p.Line(874);
   p.Line(648);
