@@ -1,0 +1,108 @@
+From b8cf9a55cfb0f2daef39eaeb00c3c9c6e55604af Mon Sep 17 00:00:00 2001
+From: Kyrylo Tkachov <ktkachov@nvidia.com>
+Date: Tue, 24 Nov 2026 03:08:30 -0800
+Subject: [PATCH] simplify-rtx: Fix truncation of AND of LSHIFTRT for wide
+ modes [PR128885]
+
+simplify_truncation turns
+  (truncate:M (and:OM (lshiftrt:OM x C) C2))
+into
+  (and:M (lshiftrt:M (truncate:M x) C) C2)
+when ((GET_MODE_MASK (M) >> C) & C2) == ((GET_MODE_MASK (OM) >> C) & C2).
+GET_MODE_MASK is capped at HOST_BITS_PER_WIDE_INT, so for OM wider than a
+HOST_WIDE_INT (TImode on 64-bit hosts) both sides are always equal.  With
+M = DImode, C = 8 and C2 = (1 << 57) - 1, bit 56 of the result comes from
+bit 64 of x, which the narrowed DImode shift fills with zero.  On x86-64
+the AND is dropped and only "shrq $8" is emitted for the high part of the
+operand of the multiplication:
+
+  (subreg:DI (and:TI (lshiftrt:TI (reg:TI b) (const_int 8))
+                     (const_int 0x1ffffffffffffff)) 0)
+  ->
+  (lshiftrt:DI (subreg:DI (reg:TI b) 0) (const_int 8))
+
+Check directly that no bit of C2 lies outside the bits of M that the
+narrowed shift defines, and require M to be HWI computable so that
+GET_MODE_MASK (M) is exact.  The mask is first restricted to OM, so for OM
+no wider than a HOST_WIDE_INT the sign extension of a CONST_INT mask is
+ignored as before.  For wider OM a sign-extended negative mask keeps its
+high bits and is rejected.
+
+Bootstrapped and tested on aarch64-none-linux-gnu and x86_64-linux.
+
+gcc/ChangeLog:
+
+	PR rtl-optimization/128885
+	* simplify-rtx.cc (simplify_context::simplify_truncation): Check
+	the AND mask against the narrowed shift directly.
+
+gcc/testsuite/ChangeLog:
+
+	PR rtl-optimization/128885
+	* gcc.dg/torture/pr128885.c: New test.
+
+Signed-off-by: Kyrylo Tkachov <ktkachov@nvidia.com>
+(cherry picked from commit dea5f4b6aec73809732e5ef957692ec90dcc2e3b)
+(cherry picked from commit b8cf9a55cfb0f2daef39eaeb00c3c9c6e55604af)
+---
+ gcc/simplify-rtx.cc                     | 11 +++++-----
+ gcc/testsuite/gcc.dg/torture/pr128885.c | 28 +++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 5 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/torture/pr128885.c
+
+diff --git a/gcc/simplify-rtx.cc b/gcc/simplify-rtx.cc
+--- a/gcc/simplify-rtx.cc
++++ b/gcc/simplify-rtx.cc
+@@ -712,13 +712,14 @@ simplify_context::simplify_truncation (machine_mode mode, rtx op,
+       rtx shift_op = XEXP (XEXP (op, 0), 1);
+       rtx mask_op = XEXP (op, 1);
+       unsigned HOST_WIDE_INT shift = UINTVAL (shift_op);
+-      unsigned HOST_WIDE_INT mask = UINTVAL (mask_op);
++      unsigned HOST_WIDE_INT mask
++	= UINTVAL (mask_op) & GET_MODE_MASK (op_mode);
+ 
+       if (shift < precision
+-	  /* If doing this transform works for an X with all bits set,
+-	     it works for any X.  */
+-	  && ((GET_MODE_MASK (mode) >> shift) & mask)
+-	     == ((GET_MODE_MASK (op_mode) >> shift) & mask)
++	  && HWI_COMPUTABLE_MODE_P (mode)
++	  /* Every bit selected by the mask must be produced by the narrowed
++	     shift, not by bits of X above the truncated mode.  */
++	  && (mask & ~(GET_MODE_MASK (mode) >> shift)) == 0
+ 	  && (op0 = simplify_gen_unary (TRUNCATE, mode, op0, op_mode))
+ 	  && (op0 = simplify_gen_binary (LSHIFTRT, mode, op0, shift_op)))
+ 	{
+diff --git a/gcc/testsuite/gcc.dg/torture/pr128885.c b/gcc/testsuite/gcc.dg/torture/pr128885.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/torture/pr128885.c
+@@ -0,0 +1,28 @@
++/* PR rtl-optimization/128885 */
++/* { dg-do run } */
++/* { dg-require-effective-target int128 } */
++
++typedef unsigned __int128 u128;
++
++__attribute__((noipa)) u128
++f (u128 b, unsigned long long m)
++{
++  return ((b >> 8) & (((u128) 1 << 57) - 1)) * m;
++}
++
++/* The mask covers bits that come from above the low 64 bits of B.  */
++__attribute__((noipa)) u128
++g (u128 b, unsigned long long m)
++{
++  return ((b >> 16) & (((u128) 1 << 50) - 1)) * m;
++}
++
++int
++main (void)
++{
++  if (f (~(u128) 0, 1) != (((u128) 1 << 57) - 1))
++    __builtin_abort ();
++  if (g (~(u128) 0, 1) != (((u128) 1 << 50) - 1))
++    __builtin_abort ();
++  return 0;
++}
