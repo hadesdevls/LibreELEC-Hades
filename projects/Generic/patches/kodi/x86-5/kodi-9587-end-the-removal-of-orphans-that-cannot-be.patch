@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:52:36 +0000
+Subject: [PATCH] [Addons] End the removal of orphans that cannot be removed
+
+An add-on that cannot be deleted stays in the list since its removal is
+cancelled as a whole. It is an orphan again, so the list to remove was
+never empty: with the storage read-only after a disk error, Remove
+orphaned dependencies held the interface for good and filled the log.
+
+Look again only while something was removed, as what it alone needed may
+be an orphan by then. Try the others in each pass.
+
+Fixes: cdc4172223da ("[Hades][Addons] Publish a replacement only when registration succeeds")
+---
+ xbmc/addons/AddonInstaller.cpp | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/addons/AddonInstaller.cpp b/xbmc/addons/AddonInstaller.cpp
+index d025a69fb1c899d219b558e908eee8c2aaa3c28c..31015f526abb8af1208634f00fe93671eb1e9997 100644
+--- a/xbmc/addons/AddonInstaller.cpp
++++ b/xbmc/addons/AddonInstaller.cpp
+@@ -448,22 +448,24 @@ std::vector<std::string> CAddonInstaller::RemoveOrphanedDepsRecursively() const
+ {
+   std::vector<std::string> removedItems;
+ 
+-  auto toRemove = CServiceBroker::GetAddonMgr().GetOrphanedDependencies();
+-  while (!toRemove.empty())
++  // Those that need each other go one after another. One that can't be removed is still there, and
++  // is not waited for: it ends with the pass that removes none.
++  bool removed = true;
++  while (removed)
+   {
+-    for (const auto& dep : toRemove)
++    removed = false;
++    for (const auto& dep : CServiceBroker::GetAddonMgr().GetOrphanedDependencies())
+     {
+       if (RemoveDependency(dep))
+       {
+         removedItems.emplace_back(dep->Name()); // successfully removed
++        removed = true;
+       }
+       else
+       {
+         CLog::LogF(LOGERROR, "failed to remove orphaned add-on/dependency: {}", dep->Name());
+       }
+     }
+-
+-    toRemove = CServiceBroker::GetAddonMgr().GetOrphanedDependencies();
+   }
+ 
+   return removedItems;
