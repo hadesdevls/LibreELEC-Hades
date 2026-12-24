@@ -232,6 +232,8 @@ def settings(*values, top='<settings version="2">'):
 
 # ---- the image and the tree
 REF = re.compile(rb'(?<![A-Za-z0-9_}*.-])/storage(?![A-Za-z0-9_.-])((?:/[A-Za-z0-9_.@+%{}$*-]*)*)')
+# (and one that is put together from the name of the home folder, in what is written here: "/storage" + "/.cache/x")
+BUILT = re.compile(rb'(?<=["\'`}])((?:/\.(?:cache|config|kodi|local|ssh|update))(?:/[A-Za-z0-9_.@+%{}$*-]+)+)')
 # (what of the tree is not in the images of Generic, or is no path of the storage of this system, and why)
 NOT_OURS = (
     ('config/', 'the add-ons of the repository'), ('distributions/', 'the build'), ('docs/', 'texts'), ('scripts/', 'the build'),
@@ -275,7 +277,7 @@ def known(path, rows):
     return path == '.config/iptables/rules.v'
 
 
-def references(top, skip=()):
+def references(top, skip=(), built=False):
     """{path: the files that name it}, and how many files there are"""
     found, files = {}, 0
     for d, ds, fs in os.walk(top):
@@ -292,6 +294,8 @@ def references(top, skip=()):
                     # (a text of compiled Python has its length before it, and the next one behind it)
                     word = re.match(rb'[A-Za-z0-9_.@+%{}$*/-]*', data[at:at + data[at - 1]])[0]
                 found.setdefault(as_pattern(word[8:].decode()), set()).add(name)
+            for m in BUILT.finditer(data) if built else ():
+                found.setdefault(as_pattern(m[1].decode()), set()).add(name)
     return found, files
 
 
@@ -301,7 +305,7 @@ SEEN = {}
 def walk(p):
     for what, top, skip, least in (('image', SYS, (), 5000), ('tree', TREE, NOT_OURS, 1000)):
         if what not in SEEN:
-            SEEN[what] = references(top, skip)
+            SEEN[what] = references(top, skip, what == 'tree')
         found, files = SEEN[what]
         new = sorted(r for r in found if not known(r, p.rows))
         check(files >= least and len(found) > 100, f'walk: the {what}: {files} files, {len(found)} paths of the storage')
@@ -1241,6 +1245,7 @@ P, T, S, _ = FILES
 MUTANTS = (
     ('T1', T, 'walk', 'a place that the image reads has no line', 'tell     setting  1  .config/asound.conf\n', ''),
     ('T2', T, 'walk', 'a place that only a script of the tree names has no line', 'data     -        1  your-storage/\n', ''),
+    ('T4', T, 'walk', 'a place that is put together from the home folder has no line', 'data     -        1  .cache/swapfile\n', ''),
     ('T3', T, 'table', 'all of a folder is told', '.config/sleep.d/*\n', '.config/sleep.d/\n'),
     ('P29', P, 'rows', 'what nobody could read is not told again', '        elif again and old[1] == TOLD:', '        elif False:'),
     ('P30', P, 'rows', 'told again for ever', '            now[i.id] = (i.what, IMAGE if old[1] == IMAGE else SEEN, since)', '            now[i.id] = (i.what, old[1], since)'),
