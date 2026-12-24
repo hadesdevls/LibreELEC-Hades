@@ -2060,9 +2060,11 @@ stage_hdr10plusfits() {
 # same ramp with its chroma a code off grey must be seen past that), in 10 and 8 bits no pixel more than a code apart
 # (libplacebo's 32-bit floats and the fixed-point matrices of a profile 5 RPU round apart only where a grey falls
 # between two levels); and packed as Dolby Vision Low-Latency and as native Dolby Vision (YCbCr 4:2:2 at 12 bits),
-# every chroma sample 2048, exactly. Three mutants must each fail their check: the dither of 8 bits with another
-# threshold for blue, the limited range of 10 bits with blue's black a code higher, and the Cb of the transport from a
-# luma 0.1 % off.
+# every chroma sample 2048, exactly. The ramp for displays of 40 to 1000 cd/m2 with a black of their own, in Low-Latency
+# and adjusted as HDR10: a brighter code of the source never darker, and every code on the lift of BT.2390. Four
+# mutants must each fail their check: the dither of 8 bits with another threshold for blue, the limited range of 10
+# bits with blue's black a code higher, the Cb of the transport from a luma 0.1 % off, and the lift with one power for
+# every black.
 stage_greyramp() {
   local K L F O v m n want file
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -2076,7 +2078,8 @@ stage_greyramp() {
   rg_item greyramp "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/greyramp.log") checks, $(grep -a -c '^grey ' "$O/greyramp.log") ways"
   for m in "dither-channels:dvbridge_gl_pack.c synthetic grey, 8-bit full range, dithered: every pixel grey" \
            "limited-blue:dvbridge_gl_pack.c synthetic grey, 10-bit limited range: every pixel grey" \
-           "cb:pack_gles300.frag profile 8.1 as Dolby Vision Low-Latency to 1000 cd/m2, YCbCr 4:2:2 12 bits: every pixel grey"; do
+           "cb:pack_gles300.frag profile 8.1 as Dolby Vision Low-Latency to 1000 cd/m2, YCbCr 4:2:2 12 bits: every pixel grey" \
+           "lift-power:dvbridge_render.c Low-Latency to 40 cd/m2, black 0.5000: a brighter code is never darker"; do
     n=${m%%:*}; want=${m#*:}; file=${want%% *}; want=${want#* }
     if mutant "greyramp-$n" "$TS/mut-greyramp-$n.py" "$file" &&
       rg_bridge "$RG_W/mut/greyramp-$n" "$L" "$F" "$TS/greyramp_test.c" "$O/m-$n"; then

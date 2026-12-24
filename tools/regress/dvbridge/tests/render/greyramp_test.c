@@ -25,7 +25,12 @@
 //   - the ramp as Dolby Vision Low-Latency to the same display (packed as YCbCr 4:2:2 at 12 bits with no metadata,
 //     dvbridge_gl_pack_no_metadata() through dvbridge_render_pack()): every chroma sample 2048, exactly;
 //   - the ramp as native Dolby Vision (the converted transport, dvbridge_render_pack()): every chroma sample 2048,
-//     exactly, past the pixels whose least significant chroma bit carries the metadata (the first 16 rows).
+//     exactly, past the pixels whose least significant chroma bit carries the metadata (the first 16 rows);
+//   - the ramp for displays of several peaks with a black of their own (the black level lift of BT.2390), as
+//     Low-Latency and adjusted as HDR10 into 10 bits: still grey, a brighter code of the source never darker, and
+//     every pixel where the lift of the same picture without a black puts it. The blacks are those that Low-Latency
+//     and HDR10 can be given: from an EDID (0.27 cd/m2 at 350 at most in Hades' corpus) and set by hand (0.5 cd/m2, a
+//     peak of 40): there the fixed power of 4 would turn the curve down just above black.
 // Prints a "grey" line for each (pixels apart, the largest spread, the first pixel apart), "ok:"/"FAIL:" lines and
 // "PASSED|FAILED".
 // Usage: greyramp_test <profile8.meta> <p5-96.meta>
@@ -234,6 +239,69 @@ static void ReadPacked(GLuint fb, uint8_t* p, int from, struct spread* s)
   }
   if (glGetError() != GL_NO_ERROR)
     s->apart = N + 1;
+}
+
+// the ramp of the bottom half (a code of the source every 4 columns, 64 to 940): the signal of a row well inside it, one
+// value a code, from 0 to 1 (Low-Latency: the luma of the transport; else the green of 10 bits in full range), the
+// other rows and columns of the code the same
+#define CODES 877
+static int ReadRamp(GLuint fb, int packed, void* buf, double out[CODES])
+{
+  uint8_t* p = buf;
+  uint32_t* w = buf;
+  glBindFramebuffer(GL_FRAMEBUFFER, fb);
+  glPixelStorei(GL_PACK_ALIGNMENT, 4);
+  if (packed)
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, p);
+  else
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, w);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (glGetError() != GL_NO_ERROR)
+    return 0;
+  int same = 1;
+  for (int c = 0; c < CODES; ++c)
+    for (int r = 200; r < 800; r += 200) // (GL rows: the raster's bottom half is the first half of them)
+      for (int x = 1; x < 3; ++x)
+      {
+        const size_t i = (size_t)r * W + (size_t)c * 4 + (size_t)x;
+        const double v = packed ? ((p[4 * i + 1] << 4 | (p[4 * i + 2] & 15)) - 256) / 3504.0
+                                : (double)(w[i] >> 10 & 1023) / 1023.0;
+        if (r == 200 && x == 1)
+          out[c] = v;
+        same = same && out[c] == v;
+      }
+  return same;
+}
+
+// the ramp with the display's black against the same without it: never down, and at every code the lift of BT.2390
+// (E3 = E2 + b (1 - E2)^p, p = min(1 / b, 4)) of what the picture was without it, within a code of the signal
+static void CheckLift(const char* what, const double* plain, const double* lifted, double peak, double black, double step)
+{
+  char line[400];
+  const double top = pq_of(peak), b = pq_of(black) / top, power = fmin(1.0 / b, 4.0);
+  int down = 0, first = -1, off = 0;
+  double drop = 0.0, most = 0.0;
+  for (int c = 0; c < CODES; ++c)
+  {
+    if (c && lifted[c] < lifted[c - 1])
+    {
+      first = first < 0 ? c : first;
+      ++down;
+    }
+    for (int k = 0; k < c && c < 400; ++k)
+      drop = fmax(drop, lifted[k] - lifted[c]);
+    const double e = fmin(plain[c] / top, 1.0), want = (e + b * pow(1.0 - e, power)) * top;
+    const double d = fabs(lifted[c] - want) / step;
+    most = fmax(most, d);
+    off += d > 1.05;
+  }
+  printf("lift %s: b %.4f, power %.3f, black at %.1f codes of the signal, the ramp goes down %d times (first at code %d of "
+         "the source), %.1f codes at most, the farthest from the curve %.2f codes\n",
+         what, b, power, lifted[0] / step, down, first < 0 ? -1 : first + 64, drop / step, most);
+  snprintf(line, sizeof line, "%s: a brighter code is never darker", what);
+  Check(!down, line);
+  snprintf(line, sizeof line, "%s: every code on the lift of BT.2390 (%d off)", what, off);
+  Check(!off, line);
 }
 
 static struct dvbridge_hdr10_mapping Display(void)
@@ -498,6 +566,66 @@ int main(int argc, char** argv)
       dvbridge_renderer_destroy(r);
     }
   }
+
+  // the display's black: Low-Latency and HDR10 adjusted to it, each against the same display with none
+  static const struct
+  {
+    float peak, black;
+  } SHOWN[] = {{1000, 0.0005f}, {1000, 0.005f}, {600, 0.05f}, {350, 0.27f}, {100, 0.5f}, {60, 0.5f}, {40, 0.5f}, {40, 0.02f}};
+  double plain[CODES], lifted[CODES];
+  float had = 0.0f;
+  for (int packed = 1; packed >= 0 && packer && copier; --packed)
+    for (size_t d = 0; d < sizeof(SHOWN) / sizeof(*SHOWN); ++d)
+      for (int with = d && SHOWN[d].peak == had ? 1 : 0; with < 2; ++with)
+      {
+        struct dvbridge_hdr10_mapping m = Display();
+        m.peak = SHOWN[d].peak;
+        m.trims = false;
+        m.black = with ? SHOWN[d].black : 0.0f;
+        had = m.peak;
+        struct dvbridge_renderer* r =
+            packed ? dvbridge_renderer_create(g_gl->gpu, g_log) : dvbridge_renderer_create_hdr10(g_gl->gpu, g_log);
+        int ok = r != NULL;
+        if (packed)
+          ok = ok && dvbridge_render_set_low_latency(r, &m) &&
+               dvbridge_render_rgb(r, &g_frame.frame, metas[0], sizes[0], 0.0, NAN, geometry) &&
+               dvbridge_render_pack(r, packer, packFb, W, H, true, DVBRIDGE_COVER_NONE);
+        else
+        {
+          ok = ok && dvbridge_render_hdr10_mapping(r, &m);
+          if (ok)
+            dvbridge_render_hdr10_store(r, targets[0].levels, false);
+          ok = ok && dvbridge_render_hdr10(r, &g_frame.frame, metas[0], sizes[0], 0.0, NAN, view, W, H);
+          const pl_tex lt = ok ? dvbridge_render_hdr10_last(r) : NULL;
+          const GLuint id = lt ? pl_opengl_unwrap(g_gl->gpu, lt, NULL, NULL, NULL) : 0;
+          ok = id && dvbridge_gl_copy(copier, id, targets[0].fb, W, H, 0, 0, W, H, true, false);
+        }
+        snprintf(what, sizeof what, "%s to %.0f cd/m2, black %.4f", packed ? "Low-Latency" : "HDR10 adjusted", m.peak,
+                 m.black);
+        if (!ok)
+          Check(0, what);
+        else
+        {
+          struct spread s;
+          if (packed)
+            ReadPacked(packFb, buf, 0, &s);
+          else
+            ReadTarget(&targets[0], buf, &s);
+          Say(what, &s, "codes", packed ? 0 : 1, 0);
+          const int same = ReadRamp(packed ? packFb : targets[0].fb, packed, buf, with ? lifted : plain);
+          if (!packed && !same)
+            printf("ramp %s: a code of the source comes out in more than one of the output\n", what);
+          if (packed)
+          {
+            snprintf(what + strlen(what), sizeof what - strlen(what), ", one value a code");
+            Check(same, what);
+            *strrchr(what, ',') = 0;
+          }
+          if (with)
+            CheckLift(what, plain, lifted, m.peak, m.black, packed ? 1.0 / 3504.0 : 1.0 / 1023.0);
+        }
+        dvbridge_renderer_destroy(r);
+      }
   free(buf);
   free(y);
   free(uv);
