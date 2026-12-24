@@ -79,7 +79,10 @@ check(0 <= begin.find("DVProfileReread();\n    ProfileMappingsReread();\n") <
       begin.find("m_dvBridge->SetLowLatency(&lowLatencyMapping)"), "and that of Low-Latency before it is compared")
 
 overlay = read("xbmc/dialogs/GUIDialogHadesOverlay.cpp")
-check("WINDOW_DIALOG_HADES_COMPARE};" in overlay, "the badges of a video make way for it")
+over = re.search(r"\bOVER\[\] = \{([^}]*)\};", overlay)
+over = re.findall(r"\w+", over[1]) if over else []
+check("WINDOW_DIALOG_HADES_COMPARE" in over, "the badges of a video make way for it")
+check("WINDOW_DIALOG_HADES_METER" in over, "and for the guide of the calibration")
 manager = read("xbmc/guilib/GUIWindowManager.cpp")
 check("Add(new CGUIDialogHadesCompare);" in manager and "DestroyWindow(WINDOW_DIALOG_HADES_COMPARE);" in manager,
       "its window is made and destroyed with the others")
