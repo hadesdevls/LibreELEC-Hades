@@ -333,6 +333,7 @@ static const float P3[8] = {.680f, .320f, .265f, .690f, .150f, .060f, .3127f, .3
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   static const struct
   {
     const char* name;

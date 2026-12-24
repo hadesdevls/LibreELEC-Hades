@@ -354,6 +354,7 @@ static int CheckRows(uint8_t rows[3][W * 4], const float* fl)
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 2)
     return 2;
   FILE* f = fopen(argv[1], "rb");

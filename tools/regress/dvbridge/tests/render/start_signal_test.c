@@ -81,6 +81,7 @@ static AVDOVIMetadata* Picture(size_t* size)
 
 int main(void)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   EGLDisplay dpy = EGL_NO_DISPLAY;
   PFNEGLGETPLATFORMDISPLAYEXTPROC get =
       (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");

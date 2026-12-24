@@ -180,6 +180,7 @@ static int Draw(struct dvbridge_renderer* hdr10, struct dvbridge_renderer* nativ
 
 int main(void)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   static const struct Scene none = {"none", 1, 0, 0, 0, 0, 0};
   static const struct
   {

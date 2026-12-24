@@ -268,6 +268,7 @@ static long Outside(const float* p, const M3 toGamut)
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 9)
     return 2;
   size_t blBytes = 0;

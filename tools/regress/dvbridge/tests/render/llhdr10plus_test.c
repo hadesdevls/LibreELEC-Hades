@@ -309,6 +309,7 @@ static int Draw(struct dvbridge_renderer* d, const struct pl_frame* frame, const
 
 int main(void)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   EGLDisplay dpy = EGL_NO_DISPLAY;
   PFNEGLGETPLATFORMDISPLAYEXTPROC get =
       (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");

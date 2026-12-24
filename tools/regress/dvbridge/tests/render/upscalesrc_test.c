@@ -721,6 +721,7 @@ static size_t Differ(const float* a, const float* b)
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 4)
     return 2;
   const char* dir = argv[1];

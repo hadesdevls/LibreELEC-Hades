@@ -517,6 +517,7 @@ static int Specks(void)
 // ------------------------------------------------------------------------------------------------ main
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc == 2 && !strcmp(argv[1], "luts"))
     return Luts();
   if (argc == 2 && !strcmp(argv[1], "specks"))

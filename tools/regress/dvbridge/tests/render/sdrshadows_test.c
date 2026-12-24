@@ -111,6 +111,7 @@ static float At(const struct Made* t, float x)
 
 int main(void)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   static struct Made a, b;
   char id[160], what[400];
   static const float whites[] = {75.0f, 100.0f, 203.0f};

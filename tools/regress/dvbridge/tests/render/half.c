@@ -36,6 +36,7 @@ static uint16_t m2(float f)
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
     unsigned long long n = 0, bad = 0, bad1 = 0, bad2 = 0;
     for (uint32_t u = 0; u <= 0x3f800000u; ++u) {
         float f;

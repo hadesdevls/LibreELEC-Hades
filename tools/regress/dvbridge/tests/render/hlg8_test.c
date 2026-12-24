@@ -344,6 +344,7 @@ static void OnePicture(struct gl* g, struct dvbridge_renderer* wide, struct dvbr
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 2)
     return 2;
   FILE* f = fopen(argv[1], "rb");

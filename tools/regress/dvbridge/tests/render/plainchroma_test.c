@@ -127,6 +127,7 @@ static void* ReadAll(const char* path, size_t* size)
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   size_t metaBytes = 0;
   void* meta = argc == 2 ? ReadAll(argv[1], &metaBytes) : NULL;
   if (!meta)

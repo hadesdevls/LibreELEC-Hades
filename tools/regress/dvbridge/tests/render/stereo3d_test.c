@@ -266,6 +266,7 @@ static void Eye(struct gl* g, struct dvbridge_gl_part* part, const struct pic* p
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 6)
     return 2;
   size_t metaBytes = 0, sz[4] = {0};

@@ -318,6 +318,7 @@ static struct dvbridge_hdr10_mapping Display(void)
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 3)
     return 2;
   void* metas[2];

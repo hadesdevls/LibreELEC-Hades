@@ -20,6 +20,7 @@ static void check(bool ok, const char* what)
 
 int main()
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   // the transfer of the base layer from the record
   check(BaseLayerTransferOf(8, 1) == BASE_LAYER_PQ, "8.1: PQ");
   check(BaseLayerTransferOf(7, 6) == BASE_LAYER_PQ, "7.6: PQ");

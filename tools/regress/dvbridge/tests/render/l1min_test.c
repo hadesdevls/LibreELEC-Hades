@@ -162,6 +162,7 @@ static struct dvbridge_hdr10_mapping MappingOf(const struct Display* d)
 
 int main(void)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   static const struct Display displays[] = {
       {"sdr100-btlp", 1, 100.0f, DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO, 0, 1},
       {"sdr100-bt", 1, 100.0f, DVBRIDGE_HDR10_CURVE_BT2390, 0, 1},

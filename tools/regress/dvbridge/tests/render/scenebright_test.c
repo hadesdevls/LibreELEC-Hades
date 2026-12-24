@@ -78,6 +78,7 @@ static void Curve(const struct pl_color_map_params* params, unsigned max, unsign
 
 int main(void)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   struct pl_color_space source, target;
   const float plain = pl_color_map_default_params.tone_constants.knee_adaptation;
   struct dvbridge_hdr10_mapping sdr = dvbridge_sdr_mapping_custom(100.0f, 2.4f, NULL);

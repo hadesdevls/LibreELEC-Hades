@@ -2364,6 +2364,7 @@ static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc < 6)
     return 2;
   const char* mode = argv[2];

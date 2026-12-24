@@ -247,6 +247,7 @@ static long CopyCheck(struct gl* g, GLuint texture, int bits, int limited, long*
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 5 && argc != 6)
     return 2;
   const int copies = argc == 6 && !strcmp(argv[5], "copy");

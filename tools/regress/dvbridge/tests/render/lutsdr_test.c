@@ -1101,6 +1101,7 @@ static void Table(void)
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 5)
   {
     fprintf(stderr, "usage: lutsdr_test <Kodi tree> <clip> <LUT folder> <out folder>\n");

@@ -595,6 +595,7 @@ static void CheckComposers(pl_log log, const struct src* s, const uint16_t* p)
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 6 && argc != 7)
     return 2;
   const int timing = argc == 7 && !strcmp(argv[6], "timing");

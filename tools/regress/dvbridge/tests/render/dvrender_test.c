@@ -1150,6 +1150,7 @@ static int Draw(struct gl* g, const struct layer* bl, const struct layer* el, co
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 5 && argc != 6)
     return 2;
   const unsigned first = (unsigned)atoi(argv[2]), step = (unsigned)atoi(argv[3]), wanted = (unsigned)atoi(argv[4]);

@@ -233,6 +233,7 @@ enum Kind
 
 int main(void)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   static const struct Display hdr = {"hdr1000", 0, 1000.0f, 1}, hdr_off = {"hdr1000-trims-off", 0, 1000.0f, 0},
                               ll = {"ll1202", 0, 1202.3f, 1}, sdr = {"sdr100", 1, 100.0f, 1},
                               sdr_off = {"sdr100-trims-off", 1, 100.0f, 0};

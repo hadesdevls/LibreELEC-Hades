@@ -265,6 +265,7 @@ static void Core(void)
 
 int main(void)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   static const struct the_case cases[] = {
       // level 2 alone, as before: the block for the display
       {"l2-for-1000", 1000, {{2, 1000, 0, 0, 2100}, {2, 600, 0, 0, 2200}}, 1, 2, 2100, 2},

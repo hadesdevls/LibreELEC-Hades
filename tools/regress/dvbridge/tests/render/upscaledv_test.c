@@ -525,6 +525,7 @@ static void Cost(struct dvbridge_renderer* r, struct layers* l, const struct fid
 
 int main(int argc, char** argv)
 {
+  setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   if (argc != 4)
     return 2;
   const char* dir = argv[1];
