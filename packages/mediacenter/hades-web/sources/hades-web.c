@@ -6,10 +6,11 @@
  * any phone, and cannot read or make what goes by: who takes this program has a page and closed boxes.
  *
  * What it does is decided before the first browser is let in: the files of the page are read into memory, the one
- * connection to the player is opened, and the addresses of this system's own network cards are noted. From then on a
- * seccomp filter allows it to answer the connections that come and nothing else: no file, no socket or connection of
- * its own, no program. It asks for nothing that was not there when it began; when an address changes, the player goes
- * away or nobody has come for a while, it ends, and systemd starts it again when somebody comes.
+ * connection is opened, to the player or to who answers in its place while it does not (hades-rescue.service), and the
+ * addresses of this system's own network cards are noted. From then on a seccomp filter allows it to answer the
+ * connections that come and nothing else: no file, no socket or connection of its own, no program. It asks for nothing
+ * that was not there when it began; when an address changes, the player goes away or does not answer any more, or nobody
+ * has come for a while, it ends, and systemd starts it again when somebody comes.
  *
  * Who is answered: a browser on a network that a card of this system is on (not one of a virtual machine or a
  * container, not one that a router sends here from elsewhere), that names this system by its address or its name (a web
@@ -49,6 +50,7 @@
 #endif
 
 #define KODI_SOCKET "/run/hades-web/kodi.sock"
+#define RESCUE_SOCKET "/run/hades-web/rescue.sock" /* who answers while the player does not */
 #define PAGE_FOLDER "/usr/share/hades-web"
 /* A browser opens up to six at once. Several share an address: two windows of a phone, the phones behind a router of
    the house. So an address may have those of four browsers, and never more than half of them all. */
@@ -60,6 +62,16 @@
 #define MOST_WAITING (256 * 1024) /* of a stream whose browser does not take it */
 #define SECONDS_FOR_A_REQUEST 15
 #define SECONDS_WITH_NOBODY 300
+/* A player that stands still, all of it, can still have a line open to it, and does not read it: who answers in its place
+   is asked then, for a while. (One whose picture alone stands still leaves its door by itself: Service.h) */
+#define SECONDS_TO_BEGIN 5
+#ifdef HADES_WEB_TEST_CARD
+#define SECONDS_TO_ANSWER 3
+#define SECONDS_BESIDE 4
+#else
+#define SECONDS_TO_ANSWER 25
+#define SECONDS_BESIDE 120
+#endif
 #define BOX_TYPE "application/x-hades-box"
 
 enum { CALL = 1, STREAM = 2, GONE = 3, LINE = 4 };
@@ -111,6 +123,9 @@ static struct request* g_requests;
 static char g_aFile; /* what the state of a connection says where a file is asked for: that has no request of these */
 static uint32_t g_exchange;
 static int g_kodi = -1;
+static bool g_player; /* it is the player that is at the end of g_kodi */
+static bool g_beside; /* ... and not, though the player is at its door */
+static int64_t g_asked; /* when the player was asked for the first thing since it said anything; 0: it owes nothing */
 static int g_routes = -1;
 static char g_host[256];
 static int g_connections;
@@ -275,6 +290,8 @@ static bool meet_kodi(const char* path)
   if (strlen(path) >= sizeof address.sun_path)
     return false;
   strcpy(address.sun_path, path);
+  if (g_kodi >= 0)
+    close(g_kodi);
   g_kodi = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   return g_kodi >= 0 && connect(g_kodi, (struct sockaddr*)&address, sizeof address) == 0 &&
          fcntl(g_kodi, F_SETFL, O_NONBLOCK) == 0;
@@ -377,6 +394,20 @@ static bool keep(struct request* r, const unsigned char* data, size_t size)
   return true;
 }
 
+static int64_t now_ms(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* An empty call is not of any phone, and is refused: that is an answer */
+static bool answers(void)
+{
+  struct pollfd line = {g_kodi, POLLIN, 0};
+  return to_kodi(CALL, ++g_exchange, NULL, 0) && poll(&line, 1, SECONDS_TO_BEGIN * 1000) == 1;
+}
+
 /* returns false when the player is gone */
 static bool from_kodi(void)
 {
@@ -388,6 +419,7 @@ static bool from_kodi(void)
       return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
     if (got == 0)
       return false;
+    g_asked = 0;
     if (got < 5)
       continue;
     const uint32_t exchange = (uint32_t)packet[1] | (uint32_t)packet[2] << 8 | (uint32_t)packet[3] << 16 | (uint32_t)packet[4] << 24;
@@ -619,6 +651,8 @@ static enum MHD_Result handle(void* cls, struct MHD_Connection* connection, cons
       ++g_exchange;
     r->exchange = g_exchange;
     const bool handed = to_kodi((uint8_t)r->kind, r->exchange, r->body, r->bodySize);
+    if (r->kind != STREAM && !g_asked) /* (a stream may have nothing to say) */
+      g_asked = now_ms();
     free(r->body); /* (a stream lasts for hours) */
     r->body = NULL;
     r->bodySize = r->bodyRoom = 0;
@@ -744,19 +778,13 @@ static void look_at_networks(void)
   }
 }
 
-static int64_t now_ms(void)
-{
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 static int serve(struct MHD_Daemon* daemon)
 {
   const union MHD_DaemonInfo* epoll = MHD_get_daemon_info(daemon, MHD_DAEMON_INFO_EPOLL_FD);
   if (!epoll)
     return 1;
-  int64_t alone = now_ms();
+  const int64_t began = now_ms();
+  int64_t alone = began;
   while (!g_stop)
   {
     if (MHD_run(daemon) != MHD_YES)
@@ -765,6 +793,15 @@ static int serve(struct MHD_Daemon* daemon)
       alone = now_ms();
     const int64_t rest = alone + SECONDS_WITH_NOBODY * 1000 - now_ms();
     if (rest <= 0)
+      return 0;
+    const int64_t patience = g_asked ? g_asked + SECONDS_TO_ANSWER * 1000 - now_ms() : rest;
+    if (g_player && patience <= 0)
+    {
+      say("the player does not answer");
+      return 0;
+    }
+    /* (the next one asks the player again) */
+    if (g_beside && !g_asked && now_ms() - began >= SECONDS_BESIDE * 1000)
       return 0;
     struct pollfd fds[3 + MOST_CONNECTIONS] = {
         {g_kodi, POLLIN, 0}, {epoll->epoll_fd, POLLIN, 0}, {g_routes, POLLIN, 0}};
@@ -775,6 +812,10 @@ static int serve(struct MHD_Daemon* daemon)
         fds[used++] = (struct pollfd){r->fd, POLLRDHUP, 0};
     MHD_UNSIGNED_LONG_LONG most = 0;
     int64_t wait = rest;
+    if (g_player && patience < wait)
+      wait = patience;
+    if (g_beside && wait > 1000)
+      wait = 1000;
     if (MHD_get_timeout(daemon, &most) == MHD_YES && (int64_t)most < wait)
       wait = (int64_t)most;
     if (poll(fds, used, (int)wait) < 0 && errno != EINTR)
@@ -811,12 +852,14 @@ int main(int argc, char** argv)
      wait for it, and to kill it, each time that the page was turned off or the system went down */
   signal(SIGTERM, ends);
   const char* kodi = KODI_SOCKET;
+  const char* rescue = RESCUE_SOCKET;
   const char* page = PAGE_FOLDER;
 #ifdef HADES_WEB_TEST_CARD
-  if (argc == 3)
+  if (argc == 4)
   {
     kodi = argv[1];
     page = argv[2];
+    rescue = argv[3];
   }
 #else
   (void)argc;
@@ -841,7 +884,11 @@ int main(int argc, char** argv)
     say("no network card with an address");
     return 1;
   }
-  if (!meet_kodi(kodi))
+  const bool there = meet_kodi(kodi);
+  const bool elsewhere = there || errno == ENOENT || errno == ECONNREFUSED;
+  g_player = there && answers();
+  g_beside = there && !g_player;
+  if (!g_player && (!elsewhere || !meet_kodi(rescue)))
   {
     say("the player is not there: %s", strerror(errno));
     return 1;

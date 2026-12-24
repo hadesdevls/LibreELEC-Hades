@@ -399,6 +399,11 @@ post_make_target() {
   # Hades: puts the last lines of a Kodi that crashed or was killed in its log (kodi.sh, kodi.service)
   ${CXX} ${CPPFLAGS} ${CXXFLAGS} -std=c++20 -I${PKG_BUILD}/xbmc ${PKG_DIR}/hades/kodi-log-finish.cpp \
     ${PKG_BUILD}/xbmc/platform/linux/LogQueue.cpp ${LDFLAGS} -o kodi-log-finish
+  # Hades: who answers the page for a phone while Kodi does not (hades-rescue.service of the package hades-web): the
+  # lock of the page, from the same files that Kodi has
+  ${CXX} ${CPPFLAGS} ${CXXFLAGS} -std=c++20 -Wall -Wextra -Werror -I${PKG_BUILD}/xbmc \
+    ${PKG_BUILD}/xbmc/network/hadesweb/rescue/Rescue.cpp \
+    ${PKG_BUILD}/xbmc/network/hadesweb/{Noise,Phones,Channel,Service}.cpp ${LDFLAGS} -lcrypto -o hades-rescue
 }
 
 post_makeinstall_target() {
@@ -449,6 +454,8 @@ post_makeinstall_target() {
      ${PKG_DIR}/brand/notice/font-*.png ${PKG_DIR}/brand/notice/font-*.txt ${INSTALL}/usr/lib/kodi/notice
   cp ${PKG_DIR}/scripts/kodi-safe-mode ${INSTALL}/usr/lib/kodi
   cp ${PKG_BUILD}/.${TARGET_NAME}/kodi-log-finish ${INSTALL}/usr/lib/kodi
+  mkdir -p ${INSTALL}/usr/lib/hades-web
+  cp ${PKG_BUILD}/.${TARGET_NAME}/hades-rescue ${INSTALL}/usr/lib/hades-web
   cp ${PKG_DIR}/scripts/kodi.sh ${INSTALL}/usr/lib/kodi
 
   # Configure safe mode triggers - default 5 restarts within 900 seconds/15 minutes

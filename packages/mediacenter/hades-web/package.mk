@@ -6,8 +6,11 @@
 # its own that can do nothing else. The keys, the permissions and the orders are the player's (Kodi's
 # xbmc/network/hadesweb).
 #
-# Off by default: no unit is enabled here. The player starts hades-web.socket when its setting is on
-# (services.hadesweb) and stops it when it is off.
+# While the player does not answer, hades-rescue does: the same lock, from the sources of Kodi, whose package builds it.
+# What it can have done to the system is in scripts/rescue-do.
+#
+# Off by default. The player starts hades-web.socket when its setting is on (services.hadesweb) and stops it when it is
+# off; with the system it starts only where the player left written that it is on.
 
 PKG_NAME="hades-web"
 PKG_VERSION="1.0"
@@ -32,6 +35,7 @@ makeinstall_target() {
   # system.d/ and tmpfiles.d/ of this package are installed by the build system
   mkdir -p ${INSTALL}/usr/lib/hades-web ${INSTALL}/usr/share/hades-web/lang
     install -m 0755 ${PKG_BUILD}/hades-web ${INSTALL}/usr/lib/hades-web/
+    install -m 0644 ${PKG_DIR}/scripts/rescue-do ${INSTALL}/usr/lib/hades-web/
     install -m 0644 ${PKG_DIR}/page/*.* ${INSTALL}/usr/share/hades-web/
     install -m 0644 ${PKG_DIR}/page/lang/* ${INSTALL}/usr/share/hades-web/lang/
     "${TOOLCHAIN}/bin/python3" -I -B ${PKG_DIR}/noble.py $(get_build_dir noble-curves) $(get_build_dir noble-ciphers) \
@@ -52,4 +56,9 @@ post_install() {
   # a user of its own: nothing else runs as it, and it owns nothing
   add_group hadesweb 974
   add_user hadesweb x 974 974 "The page for a phone" "/run/hades-web" "/bin/false"
+  # ... and who answers while the player does not is another one: neither can touch what is of the other
+  add_group hadesrescue 973
+  add_user hadesrescue x 973 973 "The page for a phone, without the player" "/run/hades-rescue" "/bin/false"
+
+  enable_service hades-web.socket
 }

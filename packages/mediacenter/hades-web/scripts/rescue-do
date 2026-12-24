@@ -1,0 +1,93 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+#
+# What a phone can have done to the system when the screen shows nothing (hades-rescue-do.socket): one line comes in, a
+# word of the list at the end, and the answer goes out: "ok" and what there is, or "no" and why. A line that is not
+# exactly one of the list does nothing: nothing of it goes in a command, but the number of a piece, which is digits.
+#   kodi        the player again
+#   restart     the PC again
+#   clean       the PC again with a player that has everything as it comes: LibreELEC's safe mode, that keeps what there
+#               was in /storage/.kodi.FAILED and puts it back when the player ends (kodi-safe-mode)
+#   safe        the player again, with the safe picture (Kodi's settings/HadesSafeSignal.h)
+#   log wrong   what went wrong since the system started: "ok", and the text
+#   log all     the end of the player's log
+#   report      a report of the diagnostics: "ok<tab><files><tab><bytes><tab><name>", or "no <status of report.sh>"
+#   part <n>    1 MiB of that report, from the n-th
+# The log and the report have been through the filter of the diagnostics, or they are not given.
+RUN=/run/hades-rescue
+FILTER=/usr/lib/hades-diag/redact.sh
+REPORTS=/usr/lib/hades-diag/report.sh
+SAFE_MODE=/usr/lib/kodi/kodi-safe-mode
+export HOME=/storage LC_ALL=C
+umask 077
+
+no() { echo "no${1:+ $1}"; exit 0; }
+say() { echo "asked for from a phone: $1" >&2; }
+
+# The answer goes first, whole: what comes next may end the one who asked
+yes() { echo ok; exec </dev/null >/dev/null; }
+# (when the whole system goes, it has a second to get to the phone)
+leaves() { yes; sleep 1; }
+
+again() {
+  yes
+  systemctl reset-failed kodi.service 2>/dev/null
+  systemctl --no-block restart kodi.service
+}
+
+# Of the commands that write what $1 names, what the filter leaves. A filter that failed leaves nothing whole: none
+filtered() {
+  [ -r "$FILTER" ] || no
+  t=$(mktemp "$RUN/log.XXXXXX") || no
+  trap 'rm -f "$t"' EXIT
+  "$1" 2>/dev/null | /bin/sh "$FILTER" >"$t" 2>/dev/null && [ -s "$t" ] || no
+  echo ok
+  cat "$t"
+}
+log_all() { tail -c 524288 /storage/.kodi/temp/kodi.log; }
+log_wrong() {
+  journalctl -b -p err --no-pager -o short-precise -n 200
+  echo
+  grep -aE '^[^ ]+ [^ ]+ T:[0-9]+ +(error|critical|fatal|warning) <' /storage/.kodi/temp/kodi.log | tail -n 600
+}
+
+clean() {
+  # (there already: the end of the player would put back what there was)
+  [ -e /storage/.kodi.FAILED ] && no
+  mkdir -p /storage/.config && echo SAFE >/storage/.config/boot.status || no
+  leaves
+  systemctl stop kodi.service
+  # (the end of the player does it; one that did not run has no end)
+  [ -e /storage/.kodi.FAILED ] || /bin/sh "$SAFE_MODE"
+}
+
+report() {
+  [ -r "$REPORTS" ] || no
+  said=$(/bin/sh "$REPORTS" now 2>/dev/null) || no $?
+  path=${said%%	*} rest=${said#*	}
+  case "$path" in /storage/logfiles/hades-report-*.zip) ;; *) no ;; esac
+  [ -f "$path" ] || no
+  echo "$path" >"$RUN/report"
+  printf 'ok\t%s\t%s\n' "$rest" "${path##*/}"
+}
+
+part() {
+  read -r path 2>/dev/null <"$RUN/report" || no
+  echo ok
+  dd if="$path" bs=1048576 skip="$1" count=1 2>/dev/null
+}
+
+IFS= read -r -t 5 line || no
+case "$line" in
+  kodi) say "the player again"; again ;;
+  restart) say "the PC again"; leaves; systemctl --no-block reboot ;;
+  clean) say "the PC again, with the player as it comes"; clean ;;
+  safe) say "the safe picture"; : >"$RUN/safe" || no; again ;;
+  "log wrong") filtered log_wrong ;;
+  "log all") filtered log_all ;;
+  report) report ;;
+  "part "[0-9] | "part "[0-9][0-9] | "part "[0-9][0-9][0-9] | "part "[0-9][0-9][0-9][0-9]) part "${line#part }" ;;
+  *) no ;;
+esac
+exit 0
