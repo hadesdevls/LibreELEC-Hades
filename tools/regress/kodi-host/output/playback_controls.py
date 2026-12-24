@@ -126,7 +126,8 @@ struct VideoPicture
   int color_primaries=0, color_transfer=0, hdrType=0, metadata=0;
   bool CompareDisplayMetadata(const VideoPicture& other)const{return metadata==other.metadata;}
 ''')
-print(method(pic, 'bool VideoPicture::IsSameParams(').replace('VideoPicture::', ''))
+print(method(pic, 'bool VideoPicture::IsSameParams(').replace('VideoPicture::', '')
+      .replace('bool liveHDRMetadata)', 'bool liveHDRMetadata = false)'))
 print(r'''
 };
 struct Base { virtual ~Base()=default; };

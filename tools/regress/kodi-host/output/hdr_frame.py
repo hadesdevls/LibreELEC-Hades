@@ -23,6 +23,8 @@ obj = (gbm / 'drm/DRMObject.h').read_text()
 gles = (video / 'LinuxRendererGLES.cpp').read_text()
 plane = (hw / 'RendererDRMPRIME.cpp').read_text()
 prime = (hw / 'RendererDRMPRIMEGLES.cpp').read_text()
+manager = (video / 'RenderManager.cpp').read_text()
+codec = (xbmc / 'cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp').read_text()
 bridge = (hw / 'VideoLayerBridgeDRMPRIME.cpp').read_text()
 
 
@@ -45,6 +47,7 @@ print(r'''
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <string>
 #include <utility>
 
 using namespace KODI::WINDOWING;
@@ -63,6 +66,12 @@ static void Check(bool ok, const char* reason)
   std::printf("%s: %d %s\n", ok ? "ok" : "FAIL", checks, reason);
 }
 
+// levels of a video mastered on a display of 4000 cd/m2
+static HDRLight L(uint16_t cll, uint16_t fall)
+{
+  return {cll, fall, true, {{35400}, 4000, 50, true, true}};
+}
+
 static Packet Make(unsigned int n)
 {
   Packet packet{};
@@ -70,11 +79,20 @@ static Packet Make(unsigned int n)
   return packet;
 }
 
-enum { LOGWARNING, LOGERROR, DRM_MODE_ATOMIC_TEST_ONLY = 256 };
+enum { LOGDEBUG, LOGWARNING, LOGERROR, DRM_MODE_ATOMIC_TEST_ONLY = 256 };
 struct CLog
 {
   static void Log(auto...) {}
   static void LogF(auto...) {}
+};
+struct StringUtils
+{
+  static std::string Format(const char*, double least, int most)
+  {
+    char text[64];
+    std::snprintf(text, sizeof(text), "%.4f / %d", least, most);
+    return text;
+  }
 };
 ''')
 print(between(win, 'struct hdr_metadata_infoframe\n', '#endif'))
@@ -172,15 +190,20 @@ print('    return ret;\n  }\n};')
 print(method(atomic, 'bool CDRMAtomic::TryFrameLight('))
 print(r'''
 struct AVContentLightMetadata { unsigned MaxCLL{}, MaxFALL{}; };
+struct AVRational { int num{}, den{}; };
+struct AVMasteringDisplayMetadata
+{
+  AVRational display_primaries[3][2]{}, white_point[2]{}, min_luminance{}, max_luminance{};
+  int has_primaries{}, has_luminance{};
+};
 struct Picture
 {
   bool hasLightMetadata = true;
   AVContentLightMetadata lightMetadata;
   bool hasDisplayMetadata = false;
-  int displayMetadata{};
+  AVMasteringDisplayMetadata displayMetadata{};
 };
 namespace KODI::RENDERING::CAPTURE { using CaptureResult = Picture; }
-using AVMasteringDisplayMetadata = int;
 
 struct CWinSystemGbm
 {
@@ -192,7 +215,9 @@ struct CWinSystemGbm
   std::optional<CHDRSignal::Before<CDRMPropertyBlob>> m_hdrBefore;
   Eotf m_eotf{Eotf::PQ};
   std::mutex m_outputHdrLock, m_sourceColourLock;
-  struct { int maxCll = -1, maxFall = -1; } m_sourceColour;
+  struct { int maxCll = -1, maxFall = -1; std::string mastering; } m_sourceColour;
+  std::atomic<bool> m_liveHdrMetadata{true};
+  void MasteringKept();
   void ReadOutputEotfOf(std::optional<uint64_t>) {}
   void SetHDRFrame(const HDRFrame& frame);
   void SetHDRLight(const HDRLight& light, bool tunnel);
@@ -204,7 +229,7 @@ print(between(header, '  struct FrameLight\n', '  //! The values queued last'))
 print(between(header, '  struct OutputHdrMetadata\n', '  void NoteOutputHdrMetadata('))
 print(r'''
   std::optional<OutputHdrMetadata> m_outputHdr;
-  void Begin(HDRLight start = {1000, 400, true}, uint16_t limit = UINT16_MAX)
+  void Begin(HDRLight start = L(1000, 400), uint16_t limit = UINT16_MAX)
   {
     m_frameLight = {};
     m_outputHdr.emplace();
@@ -213,11 +238,7 @@ print(r'''
     hdr_output_metadata hdr_metadata{};
     auto& t = hdr_metadata.hdmi_metadata_type1;
     t.eotf = static_cast<uint8_t>(m_eotf);
-    t.display_primaries[0].x = 35400;
-    t.max_display_mastering_luminance = std::min<uint16_t>(4000, limit);
-    t.min_display_mastering_luminance = 50;
-    t.max_cll = std::min(start.cll, limit);
-    t.max_fall = std::min(start.fall, limit);
+    start.Limited(limit).Fill(t);
     m_hdrBlob = CDRMPropertyBlob(1, &hdr_metadata, sizeof(hdr_metadata));
     m_queuedHdrMetadata = m_hdrBlob.Get();
     m_DRM->display.id = m_queuedHdrMetadata;
@@ -244,6 +265,7 @@ print(r'''
 ''')
 print(method(win, 'void CWinSystemGbm::SetHDRFrame('))
 print(method(win, 'void CWinSystemGbm::SetHDRLight('))
+print(method(win, 'void CWinSystemGbm::MasteringKept('))
 print(method(win, 'void CWinSystemGbm::RetryHdr10TunnelLight('))
 print(method(win, 'bool CWinSystemGbm::FillCaptureHdrMetadata('))
 
@@ -255,10 +277,10 @@ void Levels()
   CDRMAtomic& d = *w.m_DRM;
   auto& r = d.request;
   const auto old = w.m_hdrBlob.Get();
-  const HDRFrame a{{1000, 400, true}, Make(1)};
-  const HDRFrame b{{3200, 700, true}, Make(2)};
-  const HDRFrame c{{3200, 240, true}, Make(3)};
-  const HDRFrame fall{{0, 210, true}, std::nullopt};
+  const HDRFrame a{L(1000, 400), Make(1)};
+  const HDRFrame b{L(3200, 700), Make(2)};
+  const HDRFrame c{L(3200, 240), Make(3)};
+  const HDRFrame fall{L(0, 210), std::nullopt};
   for (int i = 0; i < 240; ++i)
     w.SetHDRFrame(a);
   Check(!r.hdr && blobs == 1 && r.plus == a.plus, "unchanged levels, no new blob");
@@ -304,14 +326,14 @@ void Levels()
         "explicit zeros and absent levels have the same wire values");
   w.SetHDRFrame(a);
   w.Flip();
-  w.Begin({1000, 400, true}, 600);
+  w.Begin(L(1000, 400), 600);
   w.SetHDRFrame(b);
   Check(r.hdr && live.at(*r.hdr).hdmi_metadata_type1.max_cll == 600 &&
             live.at(*r.hdr).hdmi_metadata_type1.max_fall == 600, "projector limits both fields");
   Check(w.m_sourceColour.maxCll == 3200 && w.m_sourceColour.maxFall == 700 &&
             w.FillCaptureHdrMetadata(cap) && cap.lightMetadata.MaxFALL == 700, "source and capture stay original");
   w.Flip();
-  w.SetHDRFrame({{1400, 800, true}, Make(2)});
+  w.SetHDRFrame({L(1400, 800), Make(2)});
   Check(!r.hdr && w.m_sourceColour.maxCll == 1400, "same limited values only change the source");
   w.Flip();
   w.m_eotf = Eotf::HLG;
@@ -367,7 +389,7 @@ void Refusal()
   CDRMAtomic& d = *w.m_DRM;
   auto& r = d.request;
   const auto old = w.m_hdrBlob.Get();
-  const HDRFrame b{{3200, 700, true}, Make(2)};
+  const HDRFrame b{L(3200, 700), Make(2)};
   r.frame = 37;
   w.SetHDRFrame(b);
   Check(d.FallBack(0, 0) == 0 && r.tests == 0, "accepted request tested once");
@@ -382,7 +404,7 @@ void Refusal()
   for (int i = 0; i < 1000; ++i)
     w.SetHDRFrame(b);
   Check(blobs == was && !r.hdr && !d.asked, "no per-frame retries of a refused level");
-  w.SetHDRFrame({{2100, 200, true}, Make(3)});
+  w.SetHDRFrame({L(2100, 200), Make(3)});
   Check(r.hdr.has_value(), "next clip can request its own values");
   w.Flip(false);
   Check(w.m_hdrBlob.Get() == old && live.size() == 1, "failed commit restores previous blob");
@@ -390,7 +412,7 @@ void Refusal()
   r.hdr = 0;
   Check(d.FallBack(-1, 0) < 0 && r.hdr == 0 && !r.tests, "end of HDR supersedes optional levels");
   w.Flip();
-  w.SetHDRFrame({{400, 100, true}, std::nullopt});
+  w.SetHDRFrame({L(400, 100), std::nullopt});
   Check(!r.hdr && !w.m_hdrBlob.Get(), "stale levels cannot restart HDR");
 }
 
@@ -570,7 +592,9 @@ struct Shader { void SetAlpha(float) {} };
 struct Output
 {
   int frames = 0, packets = 0;
+  bool live = true;
   HDRFrame current;
+  bool SupportsLiveHDRMetadata() const { return live; }
   bool UseLimitedColor() const { return true; }
   int GetOutputCodeBits() const { return 10; }
   void SetHDR10Plus(const std::optional<Packet>& plus) { ++packets; current.plus = plus; }
@@ -611,6 +635,8 @@ struct CLinuxRendererGLES : Base
   HDRDraw m_hdrDraw{}, draw{};
   std::optional<HDRFrame> m_scaledFrame;
   bool m_dvRequested = false, m_plainAdapt = false, m_dvConvert = false, m_hdr10Tunnel = false;
+  bool m_plainMap = false;
+  bool SupportsLiveHDRMetadata() const;
   bool m_sdrInMenus = false;
   struct CDVMenusSdrTarget { explicit CDVMenusSdrTarget(bool) {} };
   void LinkDitherTake() {}
@@ -624,15 +650,18 @@ struct CLinuxRendererGLES : Base
 ''')
 for name in ('RenderUpdate', 'RenderUpdateVideo', 'DrawFrame'):
     print(method(gles, 'void CLinuxRendererGLES::' + name + '('))
+print(method(gles, 'bool CLinuxRendererGLES::SupportsLiveHDRMetadata('))
 print(r'''
 #undef HAVE_DVBRIDGE
 struct CRendererDRMPRIMEGLES : Base
 {
   bool Render(unsigned, int) { return ok; }
   void RenderUpdate(int, int, bool, unsigned, unsigned);
+  bool SupportsLiveHDRMetadata() const;
 };
 ''')
 print(method(prime, 'void CRendererDRMPRIMEGLES::RenderUpdate('))
+print(method(prime, 'bool CRendererDRMPRIMEGLES::SupportsLiveHDRMetadata('))
 print(r'''
 template<typename Renderer>
 static void Draw(Renderer& renderer)
@@ -747,8 +776,10 @@ struct CRendererDRMPRIME
   CVideoLayerBridgeDRMPRIME bridge;
   CVideoLayerBridgeDRMPRIME* m_videoLayerBridge = &bridge;
   void RenderUpdate(int, int, bool, unsigned, unsigned);
+  bool SupportsLiveHDRMetadata() const;
 };
 ''')
+print(method(plane, 'bool CRendererDRMPRIME::SupportsLiveHDRMetadata('))
 # The bridge is already registered in this test.
 body = method(plane, 'void CRendererDRMPRIME::RenderUpdate(')
 print(body.replace(between(body, '  if (!m_videoLayerBridge)\n', '  if (m_iLastRenderBuffer == -1)'), ''))
@@ -874,9 +905,9 @@ void TunnelLevels()
   w.native = true;
   auto& d = *w.m_DRM;
   auto& r = d.request;
-  const HDRFrame a{{1000, 400, true}, Make(1)};
-  const HDRFrame b{{3200, 700, true}, Make(2)};
-  const HDRFrame c{{3200, 160, true}, Make(3)};
+  const HDRFrame a{L(1000, 400), Make(1)};
+  const HDRFrame b{L(3200, 700), Make(2)};
+  const HDRFrame c{L(3200, 160), Make(3)};
   const auto old = w.m_hdrBlob.Get();
   w.SetHDRFrame(b);
   Check(!r.hdr && !r.plus && w.m_frameLight.source == a.light, "unpacked light and packet stay private");
@@ -961,6 +992,169 @@ void TunnelLevels()
         "no strict retry for an unrelated soft property");
 }
 
+// (2.1) A video that goes on in one mastered on another display: the pictures as the player hands them
+// over, by the render manager's own condition, and the output that is told of each as it is drawn.
+struct VideoPicture : Picture
+{
+  int iWidth = 3840, iHeight = 2160, iDisplayWidth = 3840, iDisplayHeight = 2160, crop = 0;
+  std::string stereoMode;
+  int color_primaries = 9, color_transfer = 16, hdrType = 1;
+  bool hdrAsSdrChosen = false;
+  bool CompareDisplayMetadata(const VideoPicture& pic) const
+  {
+    return HDRMastering::Of(*this) == HDRMastering::Of(pic);
+  }
+  bool IsSameParams(const VideoPicture& pic, bool liveHDRMetadata) const;
+};
+''')
+print(method(codec, 'bool VideoPicture::IsSameParams('))
+print(r'''
+static VideoPicture Mastered(int peak, int least, int scale = 1, unsigned int cll = 1000)
+{
+  VideoPicture p;
+  p.lightMetadata = {cll, 400};
+  p.hasDisplayMetadata = true;
+  auto& d = p.displayMetadata;
+  d.has_primaries = d.has_luminance = 1;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 2; ++j)
+      d.display_primaries[i][j] = {(peak + 10 * i + j) * scale, 50000 * scale};
+  d.white_point[0] = {15635 * scale, 50000 * scale};
+  d.white_point[1] = {16450 * scale, 50000 * scale};
+  d.max_luminance = {peak * scale, scale};
+  d.min_luminance = {least * scale, 10000 * scale};
+  return p;
+}
+struct Player : CWinSystemGbm
+{
+  struct Renderer : CLinuxRendererGLES
+  {
+    bool ConfigChanged(const VideoPicture&) const { return false; }
+  } renderer;
+  Renderer* m_pRenderer = &renderer;
+  VideoPicture m_picture;
+  int m_orientation = 0, m_NumberBuffers = 4, m_lookAhead = 0, made = 0;
+  uint16_t limit = UINT16_MAX;
+  explicit Player(const VideoPicture& first, uint16_t most = UINT16_MAX) : m_picture(first), limit(most)
+  {
+    Begin(HDRLight::Of(first), limit);
+  }
+  void Configure(const VideoPicture& picture)
+  {
+    output.live = m_liveHdrMetadata;
+    const int orientation = 0, buffers = 4, lookAhead = 0;
+''')
+print(between(manager, '    if (m_pRenderer != nullptr &&\n        m_picture.IsSameParams(', '\n    {'))
+print(r'''
+      return;
+    ++made;
+    m_picture = picture;
+    Begin(HDRLight::Of(picture), limit);
+  }
+  void Show(const VideoPicture& picture, bool taken = true)
+  {
+    Configure(picture);
+    SetHDRFrame({HDRLight::Of(picture), std::nullopt});
+    if (m_DRM->request.hdr)
+      m_DRM->FallBack(taken ? 0 : -1, 0);
+    Flip();
+  }
+  const hdr_metadata_infoframe& Told() const { return live.at(*m_DRM->display.id).hdmi_metadata_type1; }
+};
+
+void Mastering()
+{
+  output = {};
+  const auto a = Mastered(1000, 50), b = Mastered(4000, 1);
+  {
+    Player v(a);
+    const auto first = v.Told();
+    const int was = blobs;
+    for (int i = 0; i < 48; ++i)
+      v.Show(i % 2 ? a : Mastered(1000, 50, 7));
+    Check(!v.made && blobs == was, "the same mastering display in another form changes nothing");
+    v.Show(b);
+    const auto& t = v.Told();
+    Check(!v.made && t.max_display_mastering_luminance == 4000 && t.min_display_mastering_luminance == 1,
+          "another mastering display is told with its picture, and the renderer stays");
+    Check(t.display_primaries[0].x == 4000 && t.display_primaries[2].y == 4021 && t.white_point.x == 15635 &&
+              t.white_point.y == 16450, "its primaries and white point");
+    Check(t.eotf == first.eotf && t.max_cll == first.max_cll && t.max_fall == first.max_fall,
+          "nothing else of the InfoFrame changes");
+    Picture cap;
+    Check(v.FillCaptureHdrMetadata(cap) && cap.hasDisplayMetadata && cap.displayMetadata.has_primaries &&
+              cap.displayMetadata.max_luminance.num == 4000 && cap.displayMetadata.max_luminance.den == 1 &&
+              cap.displayMetadata.white_point[1].num == 16450, "the capture has the new one");
+    Check(v.m_sourceColour.mastering == "0.0001 / 4000", "the player information too");
+    VideoPicture none = a;
+    none.hasDisplayMetadata = false;
+    v.Show(none);
+    Check(!v.made && !v.Told().max_display_mastering_luminance && !v.Told().display_primaries[0].x &&
+              v.Told().max_cll == 1000 && v.FillCaptureHdrMetadata(cap) && !cap.hasDisplayMetadata &&
+              v.m_sourceColour.mastering.empty(), "a part of it that gives none");
+    v.Show(a);
+    Check(!v.made && !v.m_DRM->asked && !std::memcmp(&v.Told(), &first, sizeof(first)),
+          "back to the first, byte for byte, with no modeset");
+    VideoPicture other = a;
+    other.color_transfer = 18;
+    v.Show(other);
+    Check(v.made == 1, "another transfer function makes the renderer again");
+  }
+  {
+    Player v(a, 600);
+    const int was = blobs;
+    v.Show(Mastered(4000, 50));
+    Check(v.Told().max_display_mastering_luminance == 600 && blobs == was + 1, "the limit of a projector holds");
+  }
+  {
+    Player v(a);
+    const auto old = *v.m_DRM->display.id;
+    v.Show(Mastered(1000, 50, 1, 3000), false);
+    Check(v.m_liveHdrMetadata && v.m_DRM->display.id == old, "refused light levels change nothing else");
+    v.Show(b, false);
+    Check(!v.made && v.m_DRM->display.id == old && !v.m_liveHdrMetadata,
+          "a refused mastering display does not hold its picture");
+    v.Show(b);
+    Check(v.made == 1 && v.Told().max_display_mastering_luminance == 4000,
+          "the next picture sets the output up for it, as before");
+    v.Show(b);
+    v.Show(a);
+    Check(v.made == 2 && v.Told().max_display_mastering_luminance == 1000, "and so does another change");
+  }
+  {
+    Player v(a);
+    canMake = false;
+    v.Show(b);
+    canMake = true;
+    v.Show(b);
+    Check(v.made == 1, "no blob for it: the output is set up for it");
+  }
+  const std::pair<bool CLinuxRendererGLES::*, const char*> own[] = {
+      {&CLinuxRendererGLES::m_dvRequested, "native Dolby Vision is set up again for another mastering display"},
+      {&CLinuxRendererGLES::m_dvConvert, "so is Dolby Vision rebuilt as HDR10"},
+      {&CLinuxRendererGLES::m_plainMap, "so is a picture mapped to the display"}};
+  for (const auto& [way, what] : own)
+  {
+    Player v(a);
+    v.renderer.*way = true;
+    v.Configure(b);
+    Check(v.made == 1, what);
+  }
+  output.live = true;
+  CLinuxRendererGLES sdr;
+  sdr.m_passthroughHDR = false;
+  CRendererDRMPRIMEGLES prime;
+  CRendererDRMPRIME plane;
+  Check(!sdr.SupportsLiveHDRMetadata() && prime.SupportsLiveHDRMetadata() && plane.SupportsLiveHDRMetadata(),
+        "only a video whose HDR goes out as it is");
+  prime.m_passthroughHDR = plane.m_hdr10PlusPassthrough = false;
+  Check(!prime.SupportsLiveHDRMetadata() && !plane.SupportsLiveHDRMetadata(), "nor the PRIME renderers");
+  auto odd = Mastered(70000, 50);
+  odd.displayMetadata.min_luminance.den = 0;
+  const auto m = HDRMastering::Of(odd);
+  Check(!m.max && !m.min && !m.xy[0] && m.xy[6] == 15635, "values out of range are not given");
+}
+
 int main()
 {
   Levels();
@@ -999,6 +1193,8 @@ for src, code, reason in [
 print(r'''
   TunnelLevels();
   Check(live.empty(), "all tunnel blobs released on stop");
+  Mastering();
+  Check(live.empty(), "all blobs released after the mastering displays");
   std::printf("HDR frame: %d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

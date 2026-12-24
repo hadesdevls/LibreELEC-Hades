@@ -2386,7 +2386,7 @@ stage_modes() {
 hdr_frame_result() {
   local log=$1 want=$2 name=$3 task=$4 n label
   case $task in
-    hdr_frame) n=149; label="HDR frame" ;;
+    hdr_frame) n=171; label="HDR frame" ;;
     hdr_tunnel) n=62; label="HDR tunnel" ;;
     dv_signal) n=14; label="DV signal" ;;
     first_draw) n=160; label="First draw" ;;
@@ -2430,7 +2430,7 @@ bitmap_result() {
 hdr_frame_inventory() {
   local task=$2 total
   case $task in
-    hdr_frame) total=21 ;;
+    hdr_frame) total=28 ;;
     hdr_tunnel) total=24 ;;
     dv_signal) total=4 ;;
     first_draw) total=30 ;;
