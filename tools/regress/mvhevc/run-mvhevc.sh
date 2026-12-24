@@ -1117,8 +1117,9 @@ PY
   }
   ahead_mutant waits-in-setup ' ahead 1 ' 'clean A.bit 8' baselayer.c '>= HEVC_BASE_LAYER_AHEAD &&' '>= 0 &&'
   ahead_mutant no-limit ' ahead 1[0-9] ' 'clean A.bit 16' baselayer.c '>= HEVC_BASE_LAYER_AHEAD &&' '>= 1000 &&'
-  # (a copy longer than a picture takes: those of two threads meet whatever else the PC does)
-  ahead_mutant two-copies ' copies [2-9]' 'clean A.bit 8 3000 20000' baselayer.c '    ff_mutex_lock(&bl->transfer);
+  # (copies that take much longer than a picture: several are ready and wait for the card while one is copied, and two of
+  # them go in together when it ends, whatever else the PC does)
+  ahead_mutant two-copies ' copies [2-9]' 'clean A.bit 8 30000 150000' baselayer.c '    ff_mutex_lock(&bl->transfer);
     ret = av_hwframe_map' '    ret = av_hwframe_map' baselayer.c '    ff_mutex_unlock(&bl->transfer);
     if (ret >= 0 && f->format' '    if (ret >= 0 && f->format'
   ahead_mutant made-again-meanwhile 'destroyed while a picture' 'clean sizes.bit 8' hevcdec.c '                    ff_hevc_base_layer_device_lock(s, 1);' '                    (void)s;' \
