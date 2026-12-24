@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:27:01 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Say once that a picture stays for long
+
+A picture that lasts, as the still of a menu or the clip that plays while a
+display is measured, keeps the buffers of the renderer taken: the decoder
+waits for one, and every 500 ms the log had a warning that none was free.
+Nothing is late: the next picture is not due yet. That is said once for
+each of those pictures, as information, with how long it has left.
+---
+ xbmc/cores/VideoPlayer/BufferWait.h                  | 12 ++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp          | 10 ++++++++--
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h            |  1 +
+ .../VideoPlayer/VideoRenderers/RenderManager.cpp     |  2 ++
+ 4 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/BufferWait.h b/xbmc/cores/VideoPlayer/BufferWait.h
+index 21d1f3a8f50b9085793cbb6522563accf06a0f63..b9cda75e509082f09a786e75c89e3f868174e868 100644
+--- a/xbmc/cores/VideoPlayer/BufferWait.h
++++ b/xbmc/cores/VideoPlayer/BufferWait.h
+@@ -16,6 +16,8 @@
+ // of the display's mode (the start of a video), or a reset of the display: waits that Hades makes
+ // on purpose. Those are said as information, with their cause; only a wait that none of them
+ // explains stays a warning.
++// A picture may last longer than the wait too: a slide of one, or the black under the colours of a
++// colour meter (windowing/gbm/measure), an hour each. That is no wait in vain, and it is said once.
+ 
+ #include <cstdint>
+ #include <string>
+@@ -35,6 +37,7 @@ struct BufferWaitFacts
+       -1; //!< the thread that presents began its last pass this long ago (-1: never)
+   int64_t longPassMs =
+       -1; //!< ... a pass of it that took this long ended within the wait (-1: none)
++  int64_t nextInMs = -1; //!< the next picture is to be presented in this long (-1: not known)
+   int queued = 0; //!< pictures queued to be presented
+   int discard = 0; //!< ... and to be given back
+ };
+@@ -45,6 +48,7 @@ enum class BufferWaitCause
+   NOT_CONFIGURED,
+   MODE_CHANGE,
+   PRESENTER_HELD,
++  LONG_PICTURE,
+   UNEXPLAINED,
+ };
+ 
+@@ -52,6 +56,9 @@ enum class BufferWaitCause
+ //! of 24 to 60 Hz are taken every 17 to 42 ms)
+ constexpr int64_t PRESENTER_HELD_MS = 200;
+ 
++//! a picture that has this long left is one that lasts (one of 1 Hz has it at some of the waits)
++constexpr int64_t LONG_PICTURE_MS = 200;
++
+ inline BufferWaitCause WhyNoBuffer(const BufferWaitFacts& f)
+ {
+   if (f.clockPaused)
+@@ -62,6 +69,8 @@ inline BufferWaitCause WhyNoBuffer(const BufferWaitFacts& f)
+     return BufferWaitCause::MODE_CHANGE;
+   if (f.sincePassMs >= PRESENTER_HELD_MS || f.longPassMs >= PRESENTER_HELD_MS)
+     return BufferWaitCause::PRESENTER_HELD;
++  if (f.nextInMs >= LONG_PICTURE_MS)
++    return BufferWaitCause::LONG_PICTURE;
+   return BufferWaitCause::UNEXPLAINED;
+ }
+ 
+@@ -89,6 +98,9 @@ inline std::string DescribeBufferWait(const BufferWaitFacts& f, BufferWaitCause
+       return waited + "the thread that presents the pictures was in one pass for " +
+              std::to_string(f.longPassMs >= PRESENTER_HELD_MS ? f.longPassMs : f.sincePassMs) +
+              " ms" + kept;
++    case BufferWaitCause::LONG_PICTURE:
++      return waited + "the picture on the screen lasts, the next one goes in " +
++             std::to_string(f.nextInMs) + " ms" + kept;
+     case BufferWaitCause::UNEXPLAINED:
+       break;
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 751eb40c1c81ae5c031d4df79380506649024f19..4668eccc6e34e1103bd5e51cf693d54a0cab4ac2 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -1500,8 +1500,14 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
+       facts.clockPaused = m_pClock->IsPaused();
+       m_renderManager.PresenterFacts(facts);
+       const auto cause = KODI::VIDEOPLAYER::WhyNoBuffer(facts);
+-      CLog::Log(cause == KODI::VIDEOPLAYER::BufferWaitCause::UNEXPLAINED ? LOGWARNING : LOGINFO,
+-                "{} - {}", __FUNCTION__, KODI::VIDEOPLAYER::DescribeBufferWait(facts, cause));
++      // (one that lasts is said once, and not twice a second for as long as it does)
++      const bool again = cause == KODI::VIDEOPLAYER::BufferWaitCause::LONG_PICTURE &&
++                         m_longPictureSaid == pPicture->pts;
++      if (cause == KODI::VIDEOPLAYER::BufferWaitCause::LONG_PICTURE)
++        m_longPictureSaid = pPicture->pts;
++      if (!again)
++        CLog::Log(cause == KODI::VIDEOPLAYER::BufferWaitCause::UNEXPLAINED ? LOGWARNING : LOGINFO,
++                  "{} - {}", __FUNCTION__, KODI::VIDEOPLAYER::DescribeBufferWait(facts, cause));
+     }
+ 
+     return OUTPUT_AGAIN;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index a426196925cf8c5b7b49965b9d742456932b57da..0c2343528881295bf0e6bd8eec8a02edf86a14f9 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -191,6 +191,7 @@ protected:
+   CDeclaredFrameRate m_declaredFrameRate; //!< Hades: see TakeDeclaredFrameRate()
+   std::list<DVDMessageListItem> m_packets;
+   CDroppingStats m_droppingStats;
++  double m_longPictureSaid = DVD_NOPTS_VALUE; //!< Hades: what waits for one that lasts (BufferWait.h)
+   CRenderManager& m_renderManager;
+   VideoPicture m_picture;
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 5d5a77f3a72fe755f3c21104bdd631ef3660bf6c..0abf4d45b4c092bf95b7081b0d1eef9e0ddd3b3e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -422,6 +422,8 @@ void CRenderManager::PresenterFacts(KODI::VIDEOPLAYER::BufferWaitFacts& f)
+   std::unique_lock lock(m_presentlock);
+   f.queued = static_cast<int>(m_queued.size());
+   f.discard = static_cast<int>(m_discard.size());
++  if (!m_queued.empty() && m_dvdClock.GetClockSpeed() > 0)
++    f.nextInMs = DVD_TIME_TO_MSEC(m_Queue[m_queued.front()].pts - m_dvdClock.GetClock());
+ }
+ 
+ bool CRenderManager::IsConfigured() const
