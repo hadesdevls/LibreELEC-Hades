@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:34 +0000
+Subject: [PATCH] [Hades][Web] Tell what has the focus to who may be in that
+ window
+
+A phone with the permission of a remote control may not use the windows
+that ask for more: the settings, the add-ons, the files. It was told
+what had the focus in them all the same, and only the page kept quiet
+about it.
+
+Kodi tells it now that something else is needed there and which
+permission, as before, and what has the focus only from that permission
+on. When a phone is given more or less, it is told again.
+
+Fixes: 459939842602 ("[Hades][Web] Add "Hades in your browser" to the settings")
+---
+ xbmc/network/hadesweb/Channel.cpp  | 22 +++++++++++++++-------
+ xbmc/network/hadesweb/Channel.h    |  8 +++++---
+ xbmc/network/hadesweb/HadesWeb.cpp | 20 +++++++++++++++-----
+ 3 files changed, 35 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+index 04f402f445cb1d99c97cf85a5d1cf579fec372c0..4cd5c8f5b87cd1d808d669cc099a903ce774666d 100644
+--- a/xbmc/network/hadesweb/Channel.cpp
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -572,13 +572,17 @@ void CChannel::Stream(uint32_t exchange, View box, int64_t now)
+     Update(*session, now);
+ }
+ 
+-void CChannel::Tell(std::string_view section, Level least, std::string json)
++void CChannel::Tell(std::string_view section, Level least, std::string json, std::optional<std::pair<Level, std::string>> more)
+ {
++  // (one that does not go in a packet, or is nothing, would take the rest with it: nobody is told that one)
++  for (std::string* one : {&json, more ? &more->second : &json})
++    if (one->empty() || one->size() > MOST_SAID - MOST_NAME)
++      *one = "null";
+   Section& s = m_sections[std::string(section)];
+-  if (s.revision && s.json == json && s.least == least)
++  if (s.revision && s.json == json && s.least == least && s.more == more)
+     return;
+-  // (one that does not go in a packet, or is nothing, would take the rest with it: nobody is told that one)
+-  s.json = json.empty() || json.size() > MOST_SAID - MOST_NAME ? "null" : std::move(json);
++  s.json = std::move(json);
++  s.more = std::move(more);
+   s.least = least;
+   s.revision = ++m_revision;
+ }
+@@ -625,10 +629,14 @@ void CChannel::Update(Session& session, int64_t now)
+         session.told.erase(told);
+       }
+     }
+-    else if (told == session.told.end() || told->second != section.revision)
++    else
+     {
+-      add(name, section.json);
+-      session.told[name] = section.revision;
++      const bool more = section.more && phone->level >= section.more->first;
++      if (const uint64_t revision = 2 * section.revision + more; told == session.told.end() || told->second != revision)
++      {
++        add(name, more ? section.more->second : section.json);
++        session.told[name] = revision;
++      }
+     }
+   }
+   if (!out.empty())
+diff --git a/xbmc/network/hadesweb/Channel.h b/xbmc/network/hadesweb/Channel.h
+index fb69e66fa13216d93d71f135573c35d8c54583fc..cf3afbd8a73a12a91e15bcca69b3703d8d35822e 100644
+--- a/xbmc/network/hadesweb/Channel.h
++++ b/xbmc/network/hadesweb/Channel.h
+@@ -135,8 +135,9 @@ public:
+   //! when the phone has gone, or when there are too many
+   bool Answer(uint64_t serial, std::optional<Level> level);
+ 
+-  //! A part of what the phones are told, in JSON; least: who may know it
+-  void Tell(std::string_view section, Level least, std::string json);
++  //! A part of what the phones are told, in JSON; least: who may know it. \param more what a phone is told in its place
++  //! that may know that too, and from which permission on
++  void Tell(std::string_view section, Level least, std::string json, std::optional<std::pair<Level, std::string>> more = {});
+   void Flush(int64_t now);
+   bool Listened() const;
+ 
+@@ -169,7 +170,7 @@ private:
+     uint32_t stream{NO_EXCHANGE};
+     int64_t said{0};
+     int waiting{0}; //!< orders that are being carried out
+-    std::map<std::string, uint64_t, std::less<>> told; //!< the revision of each section
++    std::map<std::string, uint64_t, std::less<>> told; //!< the revision of each section, twice, and one where it was more
+     std::string me;
+     Bytes rest; //!< of an answer that did not go in one packet, from restAt on
+     size_t restAt{0};
+@@ -200,6 +201,7 @@ private:
+   {
+     Level least{Level::GUEST};
+     std::string json;
++    std::optional<std::pair<Level, std::string>> more;
+     uint64_t revision{0};
+   };
+   struct Waiting
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 1bea29168cfa1474b12425a8b1f20c415255ba64..8111f811c93f5075d88df6ae2d3f519893be73c1 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -804,7 +804,14 @@ void CHadesWeb::Gather()
+   if (!gui || !player || !settings || !Running())
+     return m_service.Looked([](CChannel&, int64_t) {});
+   const int64_t clock = Clock();
+-  std::vector<std::tuple<std::string, Level, std::string>> sections;
++  struct Section
++  {
++    std::string name;
++    Level least;
++    std::string json;
++    std::optional<std::pair<Level, std::string>> more{};
++  };
++  std::vector<Section> sections;
+ 
+   // what plays
+   CVariant now(CVariant::VariantTypeObject);
+@@ -925,7 +932,6 @@ void CHadesWeb::Gather()
+   const HADESWEB::Front asks{front, CInputLevel::SystemAsks(), AsksForText(), CInputLevel::TvAsks()};
+   CVariant focus(CVariant::VariantTypeObject);
+   focus["window"] = InWords(*gui);
+-  focus["text"] = CGUIInfoLabel::GetLabel("$INFO[System.CurrentControl]", INFO::DEFAULT_CONTEXT);
+   const int active = gui->GetWindowManager().GetActiveWindow() & WINDOW_ID_MASK;
+   focus["full"] = gui->GetWindowManager().GetTopmostModalDialog() == WINDOW_INVALID && !player->IsInMenu() &&
+                   (active == WINDOW_FULLSCREEN_VIDEO || active == WINDOW_FULLSCREEN_LIVETV || active == WINDOW_VISUALISATION);
+@@ -934,7 +940,11 @@ void CHadesWeb::Gather()
+     ++needs;
+   focus["needs"] = needs;
+   focus["question"] = Check(Level::ADMINISTER, Op::OK, asks) == Result::QUESTION;
+-  sections.emplace_back("focus", Level::REMOTE, JsonToTell(focus));
++  // (what the control says can be a name, an address or a value of a window that the phone may not use: only that there is
++  // such a window is told to it)
++  const std::string without = JsonToTell(focus);
++  focus["text"] = CGUIInfoLabel::GetLabel("$INFO[System.CurrentControl]", INFO::DEFAULT_CONTEXT);
++  sections.push_back({"focus", Level::REMOTE, without, std::pair(static_cast<Level>(needs), JsonToTell(focus))});
+ 
+   // a text that the TV asks for: what is there already goes too, unless it is a password
+   CVariant ask(CVariant::VariantTypeNull);
+@@ -986,7 +996,7 @@ void CHadesWeb::Gather()
+   m_service.Looked(
+       [sections = std::move(sections)](CChannel& channel, int64_t)
+       {
+-        for (const auto& [name, least, json] : sections)
+-          channel.Tell(name, least, json);
++        for (const auto& [name, least, json, more] : sections)
++          channel.Tell(name, least, json, more);
+       });
+ }
