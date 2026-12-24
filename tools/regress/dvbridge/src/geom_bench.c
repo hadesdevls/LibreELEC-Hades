@@ -18,6 +18,9 @@
 // GB_RASTER=1080, with GB_ORACLE defined: the picture, in its GB_RECT, in the converted transport of a raster of
 // 1920x1080 (dvbridge_render_set_raster()) against the same place of the one of 3840x2160 (Raster1080()), and nothing
 // else.
+// GB_INSHAPE=1, with GB_ORACLE defined: the picture as it comes, in the middle of the raster, against it moved to its
+// GB_RECT and GB_VIEW, at the same size; or, where those are of a smaller one, as it goes out made smaller (InShape()),
+// and nothing else.
 // Built with GB_ORACLE defined, every transport is also read by the independent reader of CCM 001
 // (ccm001_oracle.h). Usage: geom_bench <out dir> <tag> <picture>
 #include <EGL/egl.h>
@@ -474,6 +477,239 @@ static int Raster1080(struct dvbridge_renderer* r, struct dvbridge_gl_packer* pa
 }
 #endif
 
+#if defined(GB_ORACLE) && defined(DVBRIDGE_RENDER_SMALLER)
+// GB_INSHAPE=1: a film of native Dolby Vision moved into the shape of the user's screen (xbmc/windowing/ScreenShape.h),
+// or made smaller for it. Moved, every pixel of it is the one that it was, code by code, in the transport of the composer,
+// black is around it, and its metadata are the same, block by block, but for the active area of level 5, which goes with
+// it. Made smaller, it goes out converted; only the filter that it is scaled with is another, and only then.
+struct shape_drawn
+{
+  int source; // the transport
+  char why[200];
+  unsigned margins[4];
+  int rows; // of its luma that were composed, where it was asked: those left out are 0
+  struct ccm_oracle_result read;
+};
+
+static int RowsComposed(const struct dvbridge_renderer* r, int w, int h)
+{
+  unsigned planes[2] = {0, 0};
+  float* buf = malloc((size_t)w * h * 16);
+  int rows = -1;
+  if (buf && dvbridge_render_source_planes(r, planes) && ReadFloatTexture(planes[0], w, h, buf))
+  {
+    rows = 0;
+    for (int y = 0; y < h; ++y)
+    {
+      int some = 0;
+      for (int x = 0; x < w && !some; ++x)
+        some = buf[((size_t)y * w + x) * 4] > 0.0f;
+      rows += some;
+    }
+  }
+  free(buf);
+  return rows;
+}
+
+static int ShapeDraw(struct dvbridge_renderer* r, struct dvbridge_gl_packer* packer, const struct pl_frame* frame,
+                     const void* meta, size_t size, double pts, double elPts, struct dvbridge_geometry g, GLuint fbo,
+                     pl_tex scanout, int direct, uint8_t* into, struct shape_drawn* out)
+{
+  memset(out, 0, sizeof(*out));
+  Fill(fbo, direct ? 0.75f : 0.25f);
+  // (twice, so that the refresh of the scene is in none of those that are compared)
+  int ok = 1;
+  for (int i = 0; ok && i < 2; ++i)
+    ok = (direct ? dvbridge_render_packed(r, frame, meta, size, pts, elPts, g, scanout, true)
+                 : dvbridge_render_rgb(r, frame, meta, size, pts, elPts, g) &&
+                       dvbridge_render_pack(r, packer, fbo, W, H, true, DVBRIDGE_COVER_NONE)) &&
+         ReadRgba8(fbo, into) && dvbridge_render_commit(r);
+  const char* why = NULL;
+  out->source = ok && dvbridge_render_source(r, &why);
+  snprintf(out->why, sizeof out->why, "%s", why ? why : "-");
+  if (!ok || !dvbridge_active_area(dvbridge_render_candidate(r), out->margins))
+    return 0;
+  struct ccm_oracle_opts o;
+  ccm_oracle_defaults(&o);
+  o.depth = 12;
+  return ccm_oracle_read(into, &o, &out->read);
+}
+
+static void Codes(const uint8_t* bytes, int x, int y, int* luma, int* chroma)
+{
+  const uint8_t* b = bytes + ((size_t)(H - 1 - y) * W + x) * 4;
+  *luma = b[1] << 4 | (b[2] & 15);
+  *chroma = b[0] << 4 | b[2] >> 4;
+}
+
+// the pixels of a that are not those of b at -dx, -dy, or black where b has none, within the box x0, y0, x1, y1 of a
+// and out of it; the last bit of the chroma is the metadata's where either has packets
+static void ShapeDiffers(const uint8_t* a, const struct shape_drawn* sa, const uint8_t* b, const struct shape_drawn* sb,
+                         int dx, int dy, const int box[4], long out[2])
+{
+  out[0] = out[1] = 0;
+  for (int y = 0; y < H; ++y)
+    for (int x = 0; x < W; ++x)
+    {
+      const int fx = x - dx, fy = y - dy, in = x >= box[0] && x < box[2] && y >= box[1] && y < box[3];
+      int l, c, wl = sa->read.black[0], wc = sa->read.black[1];
+      Codes(a, x, y, &l, &c);
+      int packets = y * W + x < sa->read.packets * 3072;
+      if (in && fx >= 0 && fx < W && fy >= 0 && fy < H)
+      {
+        Codes(b, fx, fy, &wl, &wc);
+        packets = packets || fy * W + fx < sb->read.packets * 3072;
+      }
+      out[!in] += l != wl || (packets ? c >> 1 != wc >> 1 : c != wc);
+    }
+}
+
+// the metadata of two frames but for the number of the scene and the offsets of level 5. return the blocks compared, or -1
+static int SameBlocks(const struct ccm_oracle_result* a, const struct ccm_oracle_result* b, int* unlike)
+{
+  *unlike = -1;
+  if (a->length != b->length || a->blocks != b->blocks || memcmp(a->structure + 2, b->structure + 2, 69))
+    return -1;
+  int pos = 71;
+  for (int i = 0; i < a->blocks; ++i)
+  {
+    const uint8_t *p = a->structure + pos, *q = b->structure + pos;
+    const int n = 5 + (int)ccm_oracle_u32(p);
+    if (memcmp(p, q, 5) || (p[4] != 5 && memcmp(p, q, (size_t)n)))
+    {
+      *unlike = p[4];
+      return -1;
+    }
+    pos += n;
+  }
+  return a->blocks;
+}
+
+static int InShape(struct dvbridge_renderer* r, struct dvbridge_gl_packer* packer, const struct pl_frame* frame,
+                   const void* meta, size_t size, double pts, double elPts, struct dvbridge_geometry g, GLuint fbo,
+                   pl_tex scanout)
+{
+  int bad = 0;
+#define SCHECK(cond, ...) \
+  do \
+  { \
+    const int ok_ = (cond); \
+    printf("%s: ", ok_ ? "ok" : "FAIL"); \
+    printf(__VA_ARGS__); \
+    printf("\n"); \
+    bad += !ok_; \
+  } while (0)
+  uint8_t* was = malloc((size_t)W * H * 4);
+  uint8_t* now = malloc((size_t)W * H * 4);
+  uint8_t* other = malloc((size_t)W * H * 4);
+  static struct shape_drawn a, b, c;
+  if (!was || !now || !other)
+    return 1;
+  // (as large as GB_RECT has it, whole: a picture of 1920x1080 comes twice as large)
+  float v[4];
+  dvbridge_geometry_view(&g, v);
+  const double by = g.width / (double)(v[2] - v[0]);
+  const int own = by >= 1.0, cw = (int)lround(own ? g.source_width * by : g.source_width),
+            ch = (int)lround(own ? g.source_height * by : g.source_height);
+  const struct dvbridge_geometry comes = {g.source_width, g.source_height, (W - cw) / 2, (H - ch) / 2, cw, ch};
+  const int dx = g.x - (int)lround((double)v[0] * by) - comes.x, dy = g.y - (int)lround((double)v[1] * by) - comes.y;
+  if (own)
+    SCHECK(dvbridge_render_own_size(comes) == (by == 1.0) && dvbridge_render_own_size(g) == (by == 1.0) &&
+               dvbridge_render_direct_fits(r, g),
+           "%.3g times its size, moved by %d,%d it can be drawn into its target", by, dx, dy);
+  for (int direct = 0; own && direct < 2; ++direct)
+  {
+    const char* way = direct ? "drawn directly" : "composed and packed";
+    SCHECK(ShapeDraw(r, packer, frame, meta, size, pts, elPts, comes, fbo, scanout, direct, was, &a) && a.source,
+           "%s, as it comes: the composer's codes, read as the clause says (%s; %s)", way, a.why, a.read.why);
+    if (!direct)
+      a.rows = RowsComposed(r, g.source_width, g.source_height);
+    // (the user's option does nothing to it)
+    dvbridge_render_set_smaller(r, direct);
+    SCHECK(ShapeDraw(r, packer, frame, meta, size, pts, elPts, g, fbo, scanout, direct, now, &b) && b.source,
+           "%s, moved by %d,%d: the composer's codes, read as the clause says (%s; %s)", way, dx, dy, b.why, b.read.why);
+    dvbridge_render_set_smaller(r, false);
+    // (moved, it costs the GPU what it did: the rows of its bars are left out as before)
+    if (!direct)
+    {
+      b.rows = RowsComposed(r, g.source_width, g.source_height);
+      SCHECK(b.rows > 0 && b.rows <= a.rows, "%d of its %d rows are composed, for %d as it comes", b.rows, g.source_height,
+             a.rows);
+    }
+    // where the film is now: its active area, moved, and no more than the part of the picture that is drawn
+    const int at[4] = {(int)a.margins[0] + dx, (int)a.margins[2] + dy, W - (int)a.margins[1] + dx,
+                       H - (int)a.margins[3] + dy};
+    const int box[4] = {at[0] > g.x ? at[0] : g.x, at[1] > g.y ? at[1] : g.y,
+                        at[2] < g.x + g.width ? at[2] : g.x + g.width, at[3] < g.y + g.height ? at[3] : g.y + g.height};
+    const unsigned want[4] = {(unsigned)box[0], (unsigned)(W - box[2]), (unsigned)box[1], (unsigned)(H - box[3])};
+    SCHECK(!memcmp(b.margins, want, sizeof want), "%s: its active area goes with it: %u %u %u %u, for %u %u %u %u", way,
+           b.margins[0], b.margins[1], b.margins[2], b.margins[3], want[0], want[1], want[2], want[3]);
+    SCHECK(b.read.l5 ? !memcmp(b.read.l5_offsets, want, sizeof want) : !(want[0] | want[1] | want[2] | want[3]),
+           "%s: and so the display is told: %u %u %u %u", way, b.read.l5_offsets[0], b.read.l5_offsets[1],
+           b.read.l5_offsets[2], b.read.l5_offsets[3]);
+    long unlike[2];
+    ShapeDiffers(now, &b, was, &a, dx, dy, box, unlike);
+    SCHECK(!unlike[0] && box[2] > box[0] && box[3] > box[1],
+           "%s: each of its %d pixels has the codes that it had: %ld differ", way, (box[2] - box[0]) * (box[3] - box[1]),
+           unlike[0]);
+    SCHECK(!unlike[1], "%s: all the rest is black: %ld pixels are not", way, unlike[1]);
+    int level = 0;
+    // (as many blocks as before: where level 5 comes with the film, it goes with it)
+    const int blocks = SameBlocks(&a.read, &b.read, &level);
+    SCHECK(blocks > 0, "%s: %d blocks of metadata, the same but for the active area (level %d, %d and %d bytes)", way, blocks,
+           level, a.read.length, b.read.length);
+  }
+  if (!own)
+  {
+    SCHECK(ShapeDraw(r, packer, frame, meta, size, pts, elPts, g, fbo, scanout, 0, was, &a) && !a.source,
+           "smaller, %dx%d: it goes out converted (%s; %s)", g.width, g.height, a.why, a.read.why);
+    dvbridge_render_set_smaller(r, true);
+    SCHECK(ShapeDraw(r, packer, frame, meta, size, pts, elPts, g, fbo, scanout, 0, now, &b) && !b.source,
+           "... and as the user asked for it, too (%s; %s)", b.why, b.read.why);
+    dvbridge_render_set_smaller(r, false);
+    SCHECK(ShapeDraw(r, packer, frame, meta, size, pts, elPts, g, fbo, scanout, 0, other, &c) && !c.source,
+           "... and as before again (%s; %s)", c.why, c.read.why);
+    const int all[4] = {0, 0, W, H};
+    long unlike[2], back[2];
+    ShapeDiffers(now, &b, was, &a, 0, 0, all, unlike);
+    ShapeDiffers(other, &c, was, &a, 0, 0, all, back);
+    SCHECK(unlike[0] > 1000, "another filter makes it smaller where the user asks: %ld pixels differ", unlike[0]);
+    SCHECK(!back[0], "and only then: %ld pixels differ after it", back[0]);
+    int level = 0;
+    const int blocks = SameBlocks(&a.read, &b.read, &level);
+    SCHECK(blocks > 0 && !memcmp(a.read.l5_offsets, b.read.l5_offsets, sizeof(a.read.l5_offsets)),
+           "%d blocks of metadata, the same with either (level %d)", blocks, level);
+    // the metadata of the film as it comes, but for the active area, which is where it is now
+    SCHECK(ShapeDraw(r, packer, frame, meta, size, pts, elPts, comes, fbo, scanout, 0, other, &c) && c.source,
+           "as it comes: the composer's codes (%s; %s)", c.why, c.read.why);
+    unsigned want[4];
+    const double sx = (double)g.width / g.source_width, sy = (double)g.height / g.source_height;
+    const double edge[4] = {g.x + c.margins[0] * sx, W - (g.x + (W - (double)c.margins[1]) * sx), g.y + c.margins[2] * sy,
+                            H - (g.y + (H - (double)c.margins[3]) * sy)};
+    int near = 1;
+    for (int i = 0; i < 4; ++i)
+    {
+      want[i] = (unsigned)lround(edge[i]);
+      near = near && abs((int)want[i] - (int)a.read.l5_offsets[i]) <= 1;
+    }
+    SCHECK(near, "the display is told where it is: %u %u %u %u, for %u %u %u %u", a.read.l5_offsets[0],
+           a.read.l5_offsets[1], a.read.l5_offsets[2], a.read.l5_offsets[3], want[0], want[1], want[2], want[3]);
+    // (the header describes the codes of each transport, so only the blocks are compared)
+    static struct ccm_oracle_result blank;
+    blank = a.read;
+    memcpy(blank.structure, c.read.structure, 71);
+    const int same = SameBlocks(&c.read, &blank, &level);
+    printf("blocks: %d as it comes, %d smaller%s%d\n", c.read.blocks, a.read.blocks, same > 0 ? ", the same " : ", unlike in level ",
+           same > 0 ? same : level);
+  }
+  free(was);
+  free(now);
+  free(other);
+#undef SCHECK
+  return bad;
+}
+#endif
+
 static int Ints(const char* name, int* out, int n)
 {
   const char* v = getenv(name);
@@ -590,6 +826,15 @@ int main(int argc, char** argv)
   {
     const int bad = Raster1080(renderer, packer, &b.frame, meta, p.meta_size, pts, elPts, geometry, fbo);
     printf("%s %s: %d failed\n", bad ? "RASTER1080-FAILED" : "RASTER1080-OK", tag, bad);
+    fflush(stdout);
+    _Exit(bad ? 1 : 0);
+  }
+#endif
+#if defined(GB_ORACLE) && defined(DVBRIDGE_RENDER_SMALLER)
+  if (envi("GB_INSHAPE", 0))
+  {
+    const int bad = InShape(renderer, packer, &b.frame, meta, p.meta_size, pts, elPts, geometry, fbo, scanout);
+    printf("%s %s: %d failed\n", bad ? "INSHAPE-FAILED" : "INSHAPE-OK", tag, bad);
     fflush(stdout);
     _Exit(bad ? 1 : 0);
   }

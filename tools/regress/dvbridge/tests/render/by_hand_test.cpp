@@ -450,7 +450,25 @@ static void States()
       shape.native = native;
       screen = screen && is(Part::SCREEN, shape, shape.way == Way::NONE ? State::NO_VIDEO : native ? State::STAYS : State::APPLIED);
     }
-  Check(screen, "the shape of the screen: every video goes into it, whoever makes its light, but native Dolby Vision, that stays, which is said");
+  Check(screen, "the shape of the screen: every video goes into it, whoever makes its light, and native Dolby Vision stays, which is said");
+  // (native Dolby Vision that goes in with nothing of it lost, and that the user has go in made smaller: each is said)
+  bool native = true;
+  using KODI::WINDOWING::SCREEN_SHAPE::NativeFit;
+  for (const auto& [fit, state] : {std::pair{NativeFit::THERE, State::APPLIED}, std::pair{NativeFit::MOVED, State::APPLIED},
+                                   std::pair{NativeFit::LARGER, State::APPLIED}, std::pair{NativeFit::UNKNOWN, State::NO_BARS},
+                                   std::pair{NativeFit::STAYS, State::STAYS}, std::pair{NativeFit::SMALLER, State::SMALLER},
+                                   std::pair{NativeFit::NOT_SMOOTH, State::STAYS_SMOOTH}})
+  {
+    Facts shape = all;
+    shape.fit = fit;
+    shape.way = Way::NONE;
+    native = native && is(Part::SCREEN, shape, State::NO_VIDEO);
+    shape.way = Way::MAPPED;
+    native = native && is(Part::SCREEN, shape, State::APPLIED);
+    shape.native = true;
+    native = native && is(Part::SCREEN, shape, state);
+  }
+  Check(native, "... but where it is in it as it comes, moved or enlarged, or made smaller as the user asked");
   Facts black = all;
   bool said = true;
   for (const auto& [of, state] : {std::pair{FilmBlack::NOT_MEASURED, State::NOT_MEASURED}, std::pair{FilmBlack::LEARNING, State::LEARNING},

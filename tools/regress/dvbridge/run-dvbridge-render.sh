@@ -57,7 +57,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes atonce plainchroma tonelight raster1080"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes atonce plainchroma tonelight raster1080 inshape"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1538,10 +1538,11 @@ stage_hand() {
   rg_log "$O/by-hand.log" "$O/by-hand-test" "$HERE/../hades-web/tests/page/curves.txt"
   v=$(rg_pass "$O/by-hand.log" '^PASSED: 0 failed of ')
   rg_item hand-texts "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m2 'error\|^FAIL' "$O/by-hand.build.log" "$O/by-hand.log" | cut -c1-200 | tr '\n' ' ')"
-  # ... and altered: a black that is still being learned said to act, the shape of the screen, on native Dolby Vision, and
-  # "Brighter in 3D" that goes past the limits of the adjustment, or takes light away; each with the checks that fail
+  # ... and altered: a black that is still being learned said to act, the shape of the screen, on native Dolby Vision that
+  # stays where it comes, that is in it or that went back to its place, and "Brighter in 3D" that goes past the limits of the adjustment, or takes light away; each with the checks that fail
   n=0; ok=0
-  for m in '1 s/? State::LEARNING$/? State::APPLIED/' '1 s/: facts.native ? State::STAYS : State::APPLIED/: State::APPLIED/' \
+  for m in '1 s/? State::LEARNING$/? State::APPLIED/' '2 s/^ *: State::STAYS;$/: State::APPLIED;/' \
+           '1 s/facts.fit == NativeFit::MOVED || //' '1 s/? State::STAYS_SMOOTH$/? State::SMALLER/' \
            '1 s/^  dvbridge_fine_hold(&fine);$/  (void)0;/' '4 s/fine.gamma -= RAISE_3D/fine.gamma += RAISE_3D/'; do
     v=${m%% *}; m=${m#* }; n=$((n + 1)); rg_fresh "$O/said"; mkdir -p "$O/said/windowing/gbm"
     sed "$m" "$K/xbmc/windowing/gbm/PictureByHand.h" > "$O/said/windowing/gbm/PictureByHand.h"
@@ -3099,6 +3100,57 @@ place;engine;dvbridge_core.c;beyond 1920x1080;a picture placed beyond what is se
 source;engine;dvbridge_render.c;converted transport|drawn for the raster;the source transport of 3840x2160 taken
 pack;engine;dvbridge_render.c;other raster;a frame packed for a raster that is not its own
 form;engine;dvbridge_metadata.h;as they are given;the offsets of the RPU sent as they are
+M
+  rg_rm "$O/chart.yuv"
+}
+
+# A film of native Dolby Vision in the shape of the user's screen (geom_bench, GB_INSHAPE=1: InShape(), 3.0): moved, at the
+# size at which it comes, every pixel has the codes that it had in its new place and black is around it, composed and drawn
+# directly, and its metadata are the same, block by block, but for the active area, which goes with it (up, down, sideways,
+# with and without an enhancement layer, of the width of the raster or not, and one of 1920x1080, drawn twice as large);
+# made smaller, only the user's option changes how, and only then. Four mutants must each fail
+inshape_pictures() { # <binary> <log>: every picture; the checks that failed are its FAIL lines
+  local t
+  { while IFS=';' read -r t env pic; do
+      echo "== $t"; gpu $env GB_INSHAPE=1 nice -n 19 timeout 1200 "$1" "$O" "$t" "$pic" < /dev/null
+    done <<P
+fel-up;GB_RECT=0,0,3840,1632 GB_VIEW=0,264,3840,1896;fid:$DATA/p960
+fel-down;GB_RECT=0,526,3840,1634 GB_VIEW=0,262,3840,1896;fid:$DATA/p960
+fel-aside;GB_RECT=0,0,3600,2160 GB_VIEW=240,0,3840,2160;fid:$DATA/p3
+nobars-up;GB_RECT=0,0,3840,1632 GB_VIEW=0,264,3840,1896;raw:$IN/p5-chart.meta:$IN/p5-chart-bl.yuv:3840:2160:1
+large-up;GB_RECT=0,0,3840,1632 GB_VIEW=0,132,1920,948;raw:$IN/p5-chart.meta:$O/chart.yuv:1920:1080:1
+fel-smaller;GB_RECT=468,263,2904,1634;fid:$DATA/p960
+nobars-smaller;GB_RECT=498,280,2844,1600;raw:$IN/p5-chart.meta:$IN/p5-chart-bl.yuv:3840:2160:1
+P
+  } > "$2" 2>&1
+}
+stage_inshape() {
+  local K L F O m want n o text file
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  [ -f "$DATA/p960/meta.bin" ] || { rg_item inshape FAILED "no pictures (stage data)"; return 1; }
+  O=$RG_W/inshape; rg_fresh "$O"
+  $RG_PY "$TS/geom_prep.py" "$O/chart.yuv" 1 "$IN/p5-chart-bl.yuv" > /dev/null || { rg_item inshape FAILED "no chart"; return 1; }
+  EXTRA_CF=-DGB_ORACLE=1 rg_bridge "$K" "$L" "$F" "$SRC/geom_bench.c" "$O/engine" "$SRC" ||
+    { rg_item inshape FAILED "not built: $(tail -n 3 "$O"/engine.build.log | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  inshape_pictures "$O/engine" "$O/engine.log"
+  grep -a '^FAIL:' "$O/engine.log" | head -n 5
+  n=$(grep -a -c '^INSHAPE-OK' "$O/engine.log"); o=$(grep -a -c '^FAIL' "$O/engine.log")
+  rg_item inshape-engine "$([ "$n" = 7 ] && [ "$o" = 0 ] && echo PASSED || echo FAILED)" \
+    "$n of 7 pictures in the shape of a screen: moved, each pixel and each block of metadata as it was but where it is; smaller, another filter only where it is asked for: $(grep -a -c '^ok:' "$O/engine.log") checks, $o failed"
+  while IFS=';' read -r m file want text; do
+    if mutant "inshape-$m" "$TS/mut-inshape-$m.py" "$file" &&
+      EXTRA_CF=-DGB_ORACLE=1 rg_bridge "$RG_W/mut/inshape-$m" "$L" "$F" "$SRC/geom_bench.c" "$O/$m" "$SRC"; then
+      inshape_pictures "$O/$m" "$O/$m.log"
+      n=$(grep -a '^FAIL' "$O/$m.log" | grep -a -c -E -- "$want")
+      if [ "$n" -gt 0 ]; then rg_item "inshape-mutant-$m" PASSED "$text: caught, $(grep -a -c '^FAIL' "$O/$m.log") checks fail"
+      else rg_item "inshape-mutant-$m" FAILED "$text: not caught: $(rg_last "$O/$m.log")"; fi
+    else rg_item "inshape-mutant-$m" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/inshape-$m" "$O/$m"
+  done <<'M'
+place;dvbridge_render.c;the codes that it had;a part of a picture drawn as if it began with its first sample
+rows;dvbridge_render.c;the codes that it had;the rows composed of a film that was moved, those of where it was
+beyond;dvbridge_source.c;the composer's codes;a picture whose bars fall outside the raster refused, and so converted
+filter;dvbridge_render.c;another filter;every picture made smaller with the filter of the option
 M
   rg_rm "$O/chart.yuv"
 }
