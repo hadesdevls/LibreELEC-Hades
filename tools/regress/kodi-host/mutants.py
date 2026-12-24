@@ -8338,7 +8338,7 @@ MUTANTS += [
         '  std::vector<EXACT::Mode> modes;\n')],
       {'mode48_choice': 'off-made/4'}),
     m('mode48-first-mode-as-wide-as-the-menus', T6_RES,
-      [('.iScreenHeight == desktop_info.iScreenHeight;\n', '.iScreenHeight > 0;\n')], {'mode48_choice': 'off/1'}),
+      [('.iScreenHeight == desktop_info.iScreenHeight;\n', '.iScreenHeight > 0;\n')], {'mode48_choice': 'off/3'}),
     m('mode48-default-whitelist-meets-made', T6_RES,
       [('    CServiceBroker::GetWinSystem()->GetGfxContext().GetAllowedResolutions(candidates);\n'
         '    for (const auto& c : candidates)\n',
