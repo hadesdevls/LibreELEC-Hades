@@ -1363,6 +1363,28 @@ struct LocalPicker
 };
 } // namespace
 
+TEST(AudioMix, TheMenuOpensOnTheRowThatWasChosen)
+{
+  const std::vector<Action> on{Action::LOAD, Action::VIEW, Action::DISABLE, Action::UNDO,
+                               Action::REMOVE};
+  const std::vector<Action> off{Action::LOAD, Action::VIEW, Action::ENABLE, Action::UNDO,
+                                Action::REMOVE};
+  const std::vector<Action> undone{Action::LOAD, Action::VIEW, Action::DISABLE, Action::REMOVE};
+  EXPECT_EQ(0, EDITOR::RowOf(on, {}));
+  EXPECT_EQ(1, EDITOR::RowOf(on, Action::VIEW));
+  // The same button turns it off and on again.
+  EXPECT_EQ(2, EDITOR::RowOf(off, Action::DISABLE));
+  EXPECT_EQ(2, EDITOR::RowOf(on, Action::ENABLE));
+  // With nothing more to undo it is not on the one that removes it, which is there now.
+  EXPECT_EQ(3, EDITOR::RowOf(on, Action::UNDO));
+  EXPECT_EQ(0, EDITOR::RowOf(undone, Action::UNDO));
+  EXPECT_EQ(3, EDITOR::RowOf(undone, Action::REMOVE));
+  // A row that came before the one that was chosen.
+  const std::vector<std::string> rows{"Use these", "Front left", "Front right"};
+  EXPECT_EQ(2, EDITOR::RowWhere(rows, [](const std::string& row) { return row == "Front right"; }));
+  EXPECT_EQ(0, EDITOR::RowWhere(rows, [](const std::string& row) { return row == "Undo"; }));
+}
+
 TEST(AudioMix, EqualizerAsksBeforeItApplies)
 {
   Mixer mixer;

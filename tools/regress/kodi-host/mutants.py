@@ -4724,6 +4724,12 @@ MUTANTS = [
       {'cefix-ae': 4, 'audio-mix': 2}),
     m('audio-mix-eq-late-undo', AEU + 'AEPcmControl.h',
       [('  m_general = {};\n', '  m_general.choice = {};\n')], {'cefix-ae': 2, 'audio-mix': 2}),
+    # a menu that opens on another row: the one that is there now, and not on what turns it on again
+    m('audio-mix-row-of-another', 'xbmc/settings/HadesPcmEditor.h',
+      [('  return row == rows.end() ? 0 : static_cast<int>(row - rows.begin());\n',
+        '  return static_cast<int>(row - rows.begin()) - (row == rows.end());\n')], {'audio-mix': 2}),
+    m('audio-mix-row-turned-is-another', 'xbmc/settings/HadesPcmEditor.h',
+      [('last && (row == *last || (turns(row) && turns(*last)))', 'last && row == *last')], {'audio-mix': 2}),
     m('audio-mix-eq-not-asked', 'xbmc/settings/HadesPcmEditor.h',
       [('    if (!dialog.Review(*filters, state, true))\n      return true;\n',
         '    dialog.Review(*filters, state, true);\n')], {'audio-mix': 6}),
