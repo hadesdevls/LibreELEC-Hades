@@ -4,9 +4,15 @@
  * LibreELEC Hades: test of the picture by hand as text and integers (windowing/gbm/PictureByHand.h, 3.0): the fine
  * adjustment, the display's own colours and the curves that the user drew, read whole or not at all and written as they
  * are read; a curve that would leave the film in the dark refused; what the integers of the settings make of the shape
- * and the colour, nothing at 0; and what is said of each part, for every way that a picture goes out.
+ * and the colour, nothing at 0; what is said of each part, for every way that a picture goes out; and what is said of a
+ * file that is not read, in plain text whatever is in the file.
  */
 #include "windowing/gbm/PictureByHand.h"
+
+extern "C"
+{
+#include "dvbridge_lut.h"
+}
 
 #include <cstdio>
 #include <cstring>
@@ -229,8 +235,29 @@ static void States()
   Check(is(Part::GREYS, reading, State::LOADING) && is(Part::FINE, notyet, State::LOADING), "what is being read, or was not drawn yet, does not act yet");
 }
 
+// Why a file is not read quotes the file, whose text may be in any encoding: it goes to a screen, to a log and to a phone
+static void Refused()
+{
+  std::string e(39, 'e');
+  const std::string files[] = {"LUT_3D_SIZE 2\nVOIL\xC0 1\n", "caf\xE9 1\n", e + "\xC3\xA9 1\n", "a\x01z 1\n",
+                               "<ProcessList id=\"1\" compCLFversion=\"3\"><Matri\xE9 inBitDepth=\"32f\" outBitDepth=\"32f\"/></ProcessList>",
+                               "<ProcessList id=\"1\" compCLFversion=\"3\"><Range inBitDepth=\"32f\" outBitDepth=\"32f\" style=\"\xC3\xA9\"/></ProcessList>",
+                               "<ProcessList id=\"1\" compCLFversion=\"3\"><LUT1D inBitDepth=\"32f\" outBitDepth=\"32f\"><Array dim=\"2 1\">0 \xE9</Array></LUT1D></ProcessList>"};
+  for (const std::string& file : files)
+  {
+    char why[256] = {};
+    dvbridge_lut* lut = dvbridge_lut_parse(file.data(), file.size(), file[0] == '<' ? "a.clf" : "a.cube", dvbridge_lut_range{0.0f, 255.0f}, why, sizeof(why));
+    bool plain = why[0] != '\0';
+    for (const char* c = why; *c; ++c)
+      plain = plain && *c >= 0x20 && *c <= 0x7e;
+    Check(!lut && plain && std::strchr(why, '?'), std::string("a file with other bytes than plain text is refused in plain text: ") + why);
+    dvbridge_lut_free(&lut);
+  }
+}
+
 int main()
 {
+  Refused();
   Fine();
   OwnColours();
   Drawing();
