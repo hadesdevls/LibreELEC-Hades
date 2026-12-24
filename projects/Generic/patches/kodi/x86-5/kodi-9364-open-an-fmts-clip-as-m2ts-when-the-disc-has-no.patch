@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 14 Dec 2026 16:55:16 +0000
+Subject: [PATCH] [Bluray] Open an FMTS clip as .m2ts when the disc has no
+ .fmts file
+
+A playlist names an AACS 2.1 clip with the codec identifier FMTS, and the
+disc holds it as NNNNN.fmts, the name libbluray opens. Backups can hold the
+clip as NNNNN.m2ts and keep the playlist, so neither the stream details
+nor playback could open it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5e7772f9e384f749d584a646fd926b9c34887730)
+
+Hades: the same change; what surrounds it differs in this tree, which has
+no GetClipFile().
+---
+ xbmc/filesystem/BlurayCallback.cpp    | 4 ++++
+ xbmc/filesystem/bluray/M2TSParser.cpp | 3 +++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/xbmc/filesystem/BlurayCallback.cpp b/xbmc/filesystem/BlurayCallback.cpp
+index 336c38987b6a134de8a7fe9baf89668a62b99b3a..52fbba54c4b53003cb4851c7fa976ba54379a861 100644
+--- a/xbmc/filesystem/BlurayCallback.cpp
++++ b/xbmc/filesystem/BlurayCallback.cpp
+@@ -199,6 +199,10 @@ BD_FILE_H * CBlurayCallback::file_open(void *handle, const char *rel_path)
+   }
+ 
+   std::string strFilename = URIUtils::AddFileToFolder(*strBasePath, strRelPath);
++  // An AACS 2.1 clip is NNNNN.fmts on the disc, but backups can hold it as NNNNN.m2ts and keep
++  // the playlist that names it FMTS
++  if (URIUtils::HasExtension(strFilename, ".fmts") && !CFile::Exists(strFilename))
++    strFilename = URIUtils::ReplaceExtension(strFilename, ".m2ts");
+ 
+   std::string strOpen;
+   if (!InsideDisc(*strBasePath, strFilename, strOpen))
+diff --git a/xbmc/filesystem/bluray/M2TSParser.cpp b/xbmc/filesystem/bluray/M2TSParser.cpp
+index b638e5fe248a3762f303def0e066fa1051192c17..4d9a52e782bd62f7cc00520c294223850fc3de0c 100644
+--- a/xbmc/filesystem/bluray/M2TSParser.cpp
++++ b/xbmc/filesystem/bluray/M2TSParser.cpp
+@@ -2126,6 +2126,9 @@ bool CM2TSParser::GetStreamsFromFile(const std::string& path,
+     std::string clipFile{URIUtils::AddFileToFolder(
+         path, "BDMV", "STREAM",
+         fmt::format("{:05}.{}", clip, ::StringUtils::ToLower(clipExtension)))};
++    // See CBlurayCallback::file_open()
++    if (URIUtils::HasExtension(clipFile, ".fmts") && !CFile::Exists(clipFile))
++      clipFile = URIUtils::ReplaceExtension(clipFile, ".m2ts");
+     CFile file;
+     if (!file.Open(clipFile))
+     {
