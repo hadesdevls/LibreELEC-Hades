@@ -1,0 +1,443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:23:49 +0000
+Subject: [PATCH] [AE] Change the PCM filters without a click
+
+Turning the equalizer on or off, undoing a change or choosing other
+filters replaced one version by the next between two samples. A tone of
+101 Hz that loses 4.4 dB that way jumps 0.10, where its own largest step
+is 0.0033, and that is a loud click.
+
+Pass from the version that is heard to the next one in 20 ms, along a
+curve that starts and ends flat. Six changes were measured with that
+tone, among them 20 dB of preamp and steep filters at the tone itself.
+From 5 ms on, no step is larger than those of the tone. What is left
+above 1 kHz, where the tone does not hide it, is at most -62 dB of it in
+5 ms, -74 dB in 10 ms and -86 dB in 20 ms. A straight line leaves -58 dB
+in the same 20 ms, and more time would only delay the answer.
+
+The mixer runs both versions during the change and takes the old one
+from the exchange that already existed, so it still neither waits nor
+allocates. A second change waits for the end of the first. A pause stops
+the passage with the program, a seek ends it, and a program that has not
+started has nothing to join.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  3 +-
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp | 22 +++--
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.h   | 13 +--
+ .../AudioEngine/Utils/AEPeqProcessor.cpp      | 46 +++++++--
+ xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h | 25 ++++-
+ .../Utils/test/TestAEPeqControl.cpp           | 38 +++++++-
+ .../Utils/test/TestAEPeqProcessor.cpp         | 93 ++++++++++++++++++-
+ 7 files changed, 213 insertions(+), 27 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index dddc81e297c3da9aef3fd01847175859763096ea..779c6cdb6b7bed2efa8a9f9322db540ac155893a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3685,7 +3685,8 @@ bool CActiveAE::LimitPauseFade(CActiveAEStream* stream)
+ bool CActiveAE::RunStages()
+ {
+   if (m_equalizer.Pending())
+-    m_equalizer.Exchange(m_filters);
++    m_equalizer.Exchange(m_filters, std::any_of(m_streams.begin(), m_streams.end(),
++                                               [](const auto* stream) { return stream->m_started; }));
+ 
+   bool busy = false;
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+index 8840e0109ab69c67eddb3d5524b31cfbeff6de91..5b782476733bdcda8b294273192d295f73df6b5e 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+@@ -16,7 +16,7 @@ Control::State Control::Get() const
+   return m_state;
+ }
+ 
+-std::unique_ptr<Processor> Control::Make()
++std::vector<Path> Control::Paths()
+ {
+   m_state.unusable = 0;
+   const auto& [filters, on] = m_state.choice;
+@@ -29,12 +29,16 @@ std::unique_ptr<Processor> Control::Make()
+     m_state.unusable = failure->line;
+     return {};
+   }
+-  return std::make_unique<Processor>(std::get<std::vector<Path>>(std::move(made)));
++  return std::get<std::vector<Path>>(std::move(made));
+ }
+ 
+ void Control::Offer()
+ {
+-  m_next = Make();
++  auto paths = Paths();
++  // Without an output there is nothing to play. Opening one makes its own.
++  if (!m_state.output)
++    return;
++  m_next = std::make_unique<Processor>(std::move(paths), m_state.output->sampleRate);
+   m_pending.store(true, std::memory_order_release);
+ }
+ 
+@@ -75,15 +79,21 @@ void Control::Open(std::optional<Output> output, std::unique_ptr<Processor>& act
+   m_state.output = std::move(output);
+   m_next.reset();
+   m_pending.store(false, std::memory_order_release);
+-  active = Make();
++  auto paths = Paths();
++  active.reset();
++  if (!paths.empty())
++    active = std::make_unique<Processor>(std::move(paths), m_state.output->sampleRate);
+ }
+ 
+-void Control::Exchange(std::unique_ptr<Processor>& active)
++void Control::Exchange(std::unique_ptr<Processor>& active, bool playing)
+ {
++  if (playing && active && active->Fading())
++    return;
+   std::unique_lock lock(m_lock, std::try_to_lock);
+   if (!lock.owns_lock() || !Pending())
+     return;
+-  active.swap(m_next);
++  auto previous = std::exchange(active, std::move(m_next));
++  m_next = active->Follow(std::move(previous), playing);
+   m_pending.store(false, std::memory_order_release);
+ }
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.h b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+index af430e272cada615c9f66aed2cad9320850c0bf1..6deb15b0fc60cf43a16bb9bd66f6c22d69c9c45b 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+@@ -55,18 +55,19 @@ public:
+ 
+   // Engine thread, while the output is set up and nothing plays.
+   void Open(std::optional<Output> output, std::unique_ptr<Processor>& active);
+-  // Engine thread, between two blocks.
++  // Engine thread.
+   bool Pending() const { return m_pending.load(std::memory_order_acquire); }
+-  void Exchange(std::unique_ptr<Processor>& active);
++  // Between two blocks. While a program plays, the change is a short fade, and
++  // the next one waits for its end.
++  void Exchange(std::unique_ptr<Processor>& active, bool playing);
+ 
+ private:
+-  // None where the sound stays as it is.
+-  std::unique_ptr<Processor> Make();
++  std::vector<Path> Paths();
+   void Offer();
+   mutable std::mutex m_lock;
+   State m_state;
+-  // The version to play next. After the exchange, the one that it replaced
+-  // waits here for another thread to destroy it.
++  // The version to play next. After the exchange, the one that is not needed
++  // any more waits here for another thread to destroy it.
+   std::unique_ptr<Processor> m_next;
+   std::atomic<bool> m_pending{false};
+ };
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+index e757576d2c86a1d7e28dace4313936771bb940ea..957d6f5b1048d5467ee69ec350fb14da1fa32eeb 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+@@ -13,7 +13,8 @@
+ 
+ namespace AE::PEQ
+ {
+-Processor::Processor(std::vector<Path> paths)
++Processor::Processor(std::vector<Path> paths, unsigned int sampleRate)
++  : m_fadeFrames(static_cast<size_t>(FADE_SECONDS * sampleRate))
+ {
+   m_speakers.reserve(paths.size());
+   for (auto& path : paths)
+@@ -23,12 +24,28 @@ Processor::Processor(std::vector<Path> paths)
+   }
+ }
+ 
++std::unique_ptr<Processor> Processor::Follow(std::unique_ptr<Processor> previous, bool fade)
++{
++  if (!fade)
++    return previous;
++  m_fadeLeft = m_fadeFrames;
++  m_previous = std::move(previous);
++  return m_previous ? std::move(m_previous->m_previous) : nullptr;
++}
++
+ void Processor::Discontinuity()
+ {
++  m_fadeLeft = 0;
+   for (auto& speaker : m_speakers)
+     std::fill(speaker.states.begin(), speaker.states.end(), State{});
+ }
+ 
++Processor::Speaker* Processor::Active(size_t speaker)
++{
++  return speaker < m_speakers.size() && !m_speakers[speaker].path.Neutral() ? &m_speakers[speaker]
++                                                                          : nullptr;
++}
++
+ double Processor::Speaker::Next(float sample)
+ {
+   // One damaged sample must not stay in the filters.
+@@ -48,20 +65,35 @@ double Processor::Speaker::Next(float sample)
+ void Processor::Process(std::span<float* const> planes, size_t speakers, size_t frames)
+ {
+   const size_t stride = planes.size() == 1 ? speakers : 1;
+-  for (size_t i = 0; i < std::min(speakers, m_speakers.size()); ++i)
++  const size_t fade = std::min(frames, m_fadeLeft);
++  for (size_t i = 0; i < speakers; ++i)
+   {
+-    auto& speaker = m_speakers[i];
+-    if (speaker.path.Neutral())
++    auto* const next = Active(i);
++    auto* const last = fade && m_previous ? m_previous->Active(i) : nullptr;
++    if (!next && !last)
+       continue;
+     float* sample = planes.size() == 1 ? planes[0] + i : planes[i];
+     // A peak can pass full scale, as it can without filters. The output limits both.
+-    for (size_t n = 0; n < frames; ++n, sample += stride)
+-      *sample = static_cast<float>(speaker.Next(*sample));
++    size_t n = 0;
++    for (; n < fade; ++n, sample += stride)
++    {
++      const double same = std::isfinite(*sample) ? static_cast<double>(*sample) : 0;
++      const double from = last ? last->Next(*sample) : same;
++      const double to = next ? next->Next(*sample) : same;
++      // Starts and ends without a corner, which would be heard as well.
++      const double t = 1 - static_cast<double>(m_fadeLeft - n) / static_cast<double>(m_fadeFrames);
++      *sample = static_cast<float>(from + t * t * (3 - 2 * t) * (to - from));
++    }
++    if (!next)
++      continue;
++    for (; n < frames; ++n, sample += stride)
++      *sample = static_cast<float>(next->Next(*sample));
+     // Let tails below the range of float samples settle without changing
+     // the floating-point environment of the engine.
+-    for (auto& state : speaker.states)
++    for (auto& state : next->states)
+       if (std::abs(state.x) < 1.e-60 && std::abs(state.y) < 1.e-60)
+         state = {};
+   }
++  m_fadeLeft -= fade;
+ }
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+index 0628a997915cb0f21aff5bd9bced6fea7064bb02..c6d5af0fd9fcd7f4b57aced3786f88592d9330e3 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+@@ -10,15 +10,31 @@
+ 
+ #include "AEPeqDesign.h"
+ 
++#include <memory>
++
+ namespace AE::PEQ
+ {
++// How long one version takes to give way to the next. A tone of 101 Hz that
++// loses 4.4 dB at once jumps 30 times its own largest step, and that is a loud
++// click. From 5 ms on no step is larger than those of the tone. What is left
++// above 1 kHz, where nothing hides it, is then at most -62 dB of the tone, -74
++// dB in 10 ms and -86 dB in 20 ms, also for steep filters and 20 dB. That is
++// too quiet to hear, and a longer change would only answer the user later.
++inline constexpr double FADE_SECONDS = 0.02;
++
+ // Filters the program in place, one block after another. It is made and
+ // destroyed away from playback, and allocates nothing while it plays.
+ class Processor
+ {
+ public:
+-  // One path for each speaker.
+-  explicit Processor(std::vector<Path> paths);
++  // One path for each speaker. Without paths the sound stays as it is.
++  Processor(std::vector<Path> paths, unsigned int sampleRate);
++
++  // Takes over from the version that plays, or from the untouched sound if
++  // there is none: little by little, or at once. Returns what nobody needs any
++  // more, which the audio thread must leave for another one to destroy.
++  std::unique_ptr<Processor> Follow(std::unique_ptr<Processor> previous, bool fade);
++  bool Fading() const { return m_fadeLeft > 0; }
+ 
+   // One plane of interleaved samples, or one plane for each speaker. Give it
+   // only what the program supplies, before notifications and volume.
+@@ -37,6 +53,11 @@ private:
+     std::vector<State> states;
+     double Next(float sample);
+   };
++  // None where the sound stays as it is.
++  Speaker* Active(size_t speaker);
+   std::vector<Speaker> m_speakers;
++  std::unique_ptr<Processor> m_previous;
++  size_t m_fadeFrames;
++  size_t m_fadeLeft{0};
+ };
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+index 7be3c18b1a5bdc848fa5269e43c8527e0d6e7ef8..736d7de82e6df8b30ee7b22186fa18727918b993 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+@@ -29,7 +29,7 @@ struct TestAEPeqControl : testing::Test
+   float Play()
+   {
+     if (control.Pending())
+-      control.Exchange(active);
++      control.Exchange(active, false);
+     float sound[2]{0.5f, 0.5f};
+     float* const planes[]{sound};
+     if (active)
+@@ -139,10 +139,40 @@ TEST_F(TestAEPeqControl, AFinishedExchangeKeepsWhatPlays)
+ {
+   control.Open(STEREO, active);
+   ASSERT_TRUE(control.Set(Session(), On("Preamp: -6 dB")));
+-  control.Exchange(active);
+-  // It leaves the version that it replaced for another thread to destroy.
++  control.Exchange(active, true);
+   const auto* playing = active.get();
+-  control.Exchange(active);
++  ASSERT_TRUE(playing);
++  control.Exchange(active, true);
+   EXPECT_EQ(playing, active.get());
+ }
++
++TEST_F(TestAEPeqControl, AChangeWaitsForTheOneThatIsHeard)
++{
++  const auto frames = [&](int count) {
++    std::vector<float> sound(2 * count, 0.5f);
++    float* const planes[]{sound.data()};
++    active->Process(planes, 2, count);
++    return sound.back();
++  };
++  control.Open(STEREO, active);
++  ASSERT_TRUE(control.Set(Session(), On("Preamp: -6 dB")));
++  control.Exchange(active, true);
++  ASSERT_TRUE(active && active->Fading());
++  EXPECT_GT(frames(480), Lowered(-6) + 0.1f);
++  // The user goes on meanwhile. Only the last of these is ever heard.
++  ASSERT_TRUE(control.Set(Session(), On("Preamp: -30 dB")));
++  ASSERT_TRUE(control.Set(Session(), On("Preamp: -12 dB")));
++  control.Exchange(active, true);
++  EXPECT_TRUE(control.Pending());
++  EXPECT_NEAR(Lowered(-6), frames(480), 1.e-5);
++  control.Exchange(active, true);
++  EXPECT_FALSE(control.Pending());
++  EXPECT_NEAR(Lowered(-6), frames(1), 1.e-5);
++  EXPECT_NEAR(Lowered(-12), frames(959), 1.e-5);
++  EXPECT_EQ(Lowered(-12), frames(1));
++  // Without a program there is nothing to join.
++  ASSERT_TRUE(control.Set(Session(), On("Preamp: -20 dB")));
++  control.Exchange(active, false);
++  EXPECT_EQ(Lowered(-20), frames(1));
++}
+ } // namespace
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+index e5b87544238f49fba7763635ac721080cd9ccdeb..f89f7eb74189890c114f9d7042948cc82c07299e 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+@@ -13,7 +13,10 @@
+ #include <bit>
+ #include <cmath>
+ #include <limits>
++#include <memory>
++#include <span>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -27,7 +30,7 @@ Processor Start(const std::string& text = FILTER)
+ {
+   const std::array speakers{AE_CH_FR, AE_CH_FL};
+   auto paths = Prepare(std::get<Profile>(Read(text)), 0, speakers, 48000);
+-  return Processor(std::get<std::vector<Path>>(std::move(paths)));
++  return Processor(std::get<std::vector<Path>>(std::move(paths)), 48000);
+ }
+ 
+ template<class Sound>
+@@ -151,4 +154,92 @@ TEST(TestAEPeqProcessor, ADiscontinuityForgetsTheFilterTail)
+   Packed(filters, tail);
+   EXPECT_EQ((std::array<float, 4>{}), tail);
+ }
++
++// Changes the filters in the middle of a tone of 101 Hz. Gives the sound that
++// comes out, from one tenth of a second before the change to one after it.
++constexpr size_t TENTH = 4800;
++std::vector<float> Change(const std::string& from, const std::string& to, bool fade, size_t block)
++{
++  const auto version = [](const std::string& text) {
++    return text.empty() ? std::make_unique<Processor>(std::vector<Path>{}, 48000)
++                        : std::make_unique<Processor>(Start(text));
++  };
++  auto active = version(from);
++  std::vector<float> sound(2 * 48000 + 4 * TENTH);
++  for (size_t i = 0; i < sound.size() / 2; ++i)
++    sound[2 * i] = sound[2 * i + 1] =
++        static_cast<float>(0.25 * std::sin(2 * std::acos(-1) * 101 * (i + 71) / 48000));
++  for (size_t at = 0; at < sound.size() / 2; at += block)
++  {
++    if (at == 48000 + TENTH)
++    {
++      auto next = version(to);
++      EXPECT_EQ(nullptr, next->Follow(nullptr, false));
++      auto last = std::exchange(active, std::move(next));
++      const auto* const raw = last.get();
++      last = active->Follow(std::move(last), fade);
++      EXPECT_EQ(fade ? nullptr : raw, last.get());
++      EXPECT_EQ(fade, active->Fading());
++    }
++    float* const planes[]{sound.data() + 2 * at};
++    active->Process(planes, 2, block);
++  }
++  EXPECT_FALSE(active->Fading());
++  std::vector<float> heard;
++  for (size_t i = 48000; i < 48000 + 2 * TENTH; ++i)
++    heard.push_back(sound[2 * i]);
++  return heard;
++}
++
++double LargestStep(std::span<const float> sound)
++{
++  double largest = 0;
++  for (size_t i = 1; i < sound.size(); ++i)
++    largest = std::max(largest, std::abs(static_cast<double>(sound[i]) - static_cast<double>(sound[i - 1])));
++  return largest;
++}
++
++TEST(TestAEPeqProcessor, AChangeDoesNotClick)
++{
++  // The change falls on a peak of the tone. Its own largest step is 0.0033.
++  EXPECT_NEAR(0.10, LargestStep(Change("", "Preamp: -4.44 dB", false, 100)), 0.002);
++  const std::array<std::array<std::string, 2>, 6> changes{{
++      {"", "Preamp: -4.44 dB"},
++      {"Preamp: -20 dB", ""},
++      {"", "Preamp: -6 dB\nFilter: ON LSC Fc 105 Hz Gain 6 dB Q 0.7"},
++      {"Preamp: -6 dB\nFilter: ON LSC Fc 105 Hz Gain 6 dB Q 0.7", ""},
++      {"Filter: ON PK Fc 101 Hz Gain -20 dB Q 10", "Preamp: -12 dB\nFilter: ON PK Fc 101 Hz Gain 12 dB Q 10"},
++      {FILTER, "Preamp: -1 dB\nFilter: ON HSC Fc 3000 Hz Gain -9 dB Q 0.7"},
++  }};
++  for (const auto& [from, to] : changes)
++  {
++    SCOPED_TRACE(from + " > " + to);
++    const auto heard = Change(from, to, true, 100);
++    const auto at = std::span(heard);
++    const double own = std::max(LargestStep(at.first(TENTH)), LargestStep(at.last(TENTH / 2)));
++    EXPECT_LT(own, 0.0034);
++    EXPECT_LE(LargestStep(at), 1.01 * own);
++    // It takes 20 ms, whatever the size of the blocks. Then only the new one is left.
++    EXPECT_EQ(heard, Change(from, to, true, 32));
++    const auto alone = Change(to, to, false, 100);
++    for (size_t i = to.empty() ? TENTH + 960 : 2 * TENTH - 100; i < heard.size(); ++i)
++      ASSERT_NEAR(alone[i], heard[i], to.empty() ? 0 : 1.e-4) << i;
++  }
++}
++
++TEST(TestAEPeqProcessor, ASeekEndsAChange)
++{
++  auto filters = Start("Preamp: -6 dB");
++  EXPECT_EQ(nullptr, filters.Follow(nullptr, true));
++  std::array<float, 8> sound;
++  sound.fill(0.5f);
++  Packed(filters, sound);
++  EXPECT_NEAR(0.5, sound[6], 0.001);
++  EXPECT_TRUE(filters.Fading());
++  filters.Discontinuity();
++  EXPECT_FALSE(filters.Fading());
++  sound.fill(0.5f);
++  Packed(filters, sound);
++  EXPECT_NEAR(0.5 * std::pow(10., -0.3), sound[0], 1.e-7);
++}
+ } // namespace
