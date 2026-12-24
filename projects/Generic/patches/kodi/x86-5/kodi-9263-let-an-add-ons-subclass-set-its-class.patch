@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris <meischris39@hotmail.com>
+Date: Mon, 23 Nov 2026 13:57:25 +0000
+Subject: [PATCH] [python] Let an add-on's subclass set its class attributes
+
+With -builtin, SwigPyObjectType is the metatype of a class defined in
+Python too, and its setattro refuses that class's own attributes: Up
+Next's UpNextPlayer.stop_count += 1 raised on every stop. Only the wrapped
+types are immutable, so a mutable type now goes to type's setattro.
+
+(cherry picked from commit 71b676c0ba91030e1a2192c0f847c0d526b77907)
+---
+ .../python/test/TestPythonBindings.cpp        | 26 ++++++++++++++++
+ xbmc/interfaces/swig/CMakeLists.txt           |  4 +++
+ .../swig/fix-swig-subclass-setattr.cmake      | 31 +++++++++++++++++++
+ 3 files changed, 61 insertions(+)
+ create mode 100644 xbmc/interfaces/swig/fix-swig-subclass-setattr.cmake
+
+diff --git a/xbmc/interfaces/python/test/TestPythonBindings.cpp b/xbmc/interfaces/python/test/TestPythonBindings.cpp
+index ad57b8e1fbdbfb3dea7beaf907f0fd7d3a33e6a7..43d6eb1ab5b4eae293400a08f3b3cd1118d0a33f 100644
+--- a/xbmc/interfaces/python/test/TestPythonBindings.cpp
++++ b/xbmc/interfaces/python/test/TestPythonBindings.cpp
+@@ -95,6 +95,32 @@ assert li.extra == 7
+ )py"));
+ }
+ 
++// a class defined in Python sets its own class attributes; the wrapped types still refuse them
++TEST_F(TestPythonBindings, SubclassSetsClassAttributes)
++{
++#if PY_VERSION_HEX < 0x030A0000
++  GTEST_SKIP() << "the wrapped types are told apart by Py_TPFLAGS_IMMUTABLETYPE, which is 3.10+";
++#else
++  if (!s_pythonUp)
++    GTEST_SKIP() << "python runtime not initialized";
++  ASSERT_TRUE(s_mainImportOk);
++  EXPECT_TRUE(RunPy(R"py(
++import xbmc
++class Watcher(xbmc.Player):
++    stops = 0
++Watcher.stops += 1
++Watcher.extra = 'set'
++assert Watcher.stops == 1 and Watcher.extra == 'set'
++try:
++    xbmc.Player.stops = 1
++except AttributeError:
++    pass
++else:
++    raise AssertionError('xbmc.Player took a class attribute')
++)py"));
++#endif
++}
++
+ // the service addon idiom: an __init__ that never calls super() must still yield a constructed C++ object
+ TEST_F(TestPythonBindings, SubclassNeverCallsSuper)
+ {
+diff --git a/xbmc/interfaces/swig/CMakeLists.txt b/xbmc/interfaces/swig/CMakeLists.txt
+index 6633daba886e5d01eaf8144aee529b4bf3659b41..61577a245cd57398163f82f3f522e5d95d796c5a 100644
+--- a/xbmc/interfaces/swig/CMakeLists.txt
++++ b/xbmc/interfaces/swig/CMakeLists.txt
+@@ -40,8 +40,12 @@ function(generate_file file)
+                              -DFILE=${CMAKE_CURRENT_BINARY_DIR}/${CPP_FILE}
+                              -DSWIG_VERSION=${_swig_version}
+                              -P ${CMAKE_CURRENT_SOURCE_DIR}/fix-swig-3535.cmake
++                     COMMAND ${CMAKE_COMMAND}
++                             -DFILE=${CMAKE_CURRENT_BINARY_DIR}/${CPP_FILE}
++                             -P ${CMAKE_CURRENT_SOURCE_DIR}/fix-swig-subclass-setattr.cmake
+                      DEPENDS SWIG::SWIG ${CMAKE_CURRENT_SOURCE_DIR}/${file}
+                              ${CMAKE_CURRENT_SOURCE_DIR}/fix-swig-3535.cmake
++                             ${CMAKE_CURRENT_SOURCE_DIR}/fix-swig-subclass-setattr.cmake
+                      DEPFILE ${DEP_FILE})
+ 
+   set_source_files_properties(${CPP_FILE} PROPERTIES SKIP_LINTING ON)
+diff --git a/xbmc/interfaces/swig/fix-swig-subclass-setattr.cmake b/xbmc/interfaces/swig/fix-swig-subclass-setattr.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e818f9ff22e4596e3077ac388ae5808b765b891
+--- /dev/null
++++ b/xbmc/interfaces/swig/fix-swig-subclass-setattr.cmake
+@@ -0,0 +1,31 @@
++# -builtin makes SwigPyObjectType the metatype of a class defined in Python too, such as an
++# add-on's xbmc.Player subclass, and its setattro refuses that class's own attributes. Only the
++# wrapped types are immutable (fix-swig-3535.cmake), so a mutable type goes to type's setattro.
++
++file(READ "${FILE}" _content)
++
++set(_fixed_marker "PyType_Type.tp_setattro(typeobject, name, value)")
++string(FIND "${_content}" "${_fixed_marker}" _already)
++if(NOT _already EQUAL -1)
++  return()
++endif()
++
++set(_orig "  assert(PyType_Check(typeobject));
++  type = (PyTypeObject *)typeobject;
++  attribute = _PyType_Lookup(type, name);
++")
++set(_fixed "  assert(PyType_Check(typeobject));
++  type = (PyTypeObject *)typeobject;
++#ifdef Py_TPFLAGS_IMMUTABLETYPE
++  if (!PyType_HasFeature(type, Py_TPFLAGS_IMMUTABLETYPE))
++    return ${_fixed_marker};
++#endif
++  attribute = _PyType_Lookup(type, name);
++")
++
++string(FIND "${_content}" "${_orig}" _found)
++if(_found EQUAL -1)
++  message(FATAL_ERROR "fix-swig-subclass-setattr.cmake: SwigPyObjectType_setattro not found in ${FILE}")
++endif()
++string(REPLACE "${_orig}" "${_fixed}" _content "${_content}")
++file(WRITE "${FILE}" "${_content}")
