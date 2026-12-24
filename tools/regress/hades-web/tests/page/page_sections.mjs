@@ -899,7 +899,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       await opens(page, 'hand');
       await press(page, 'hand.of.fit');
       check(await page.until(`document.querySelector('main.hand h1')?.textContent === ${JSON.stringify(T['fit.title'])}`), 'fit: it opens');
-      check(await reads(page, 'main .frame + .lines + .cap', text('fit.none', {of: '3,840 × 2,160'})) && !await seen(page, 'fit.back') && !await seen(page, 'Its place'), 'fit: none was set, and nothing is asked for that does nothing');
+      check(await reads(page, 'main .frame + .lines + .cap', text('fit.none', {of: '3,840 × 2,160'})) && !await seen(page, 'fit.back') && !await seen(page, 'Its place') && !await seen(page, 'Make native Dolby Vision smaller'), 'fit: none was set, and nothing is asked for that does nothing');
       check(await page.until(`document.querySelector('main .frame .screen:not([data-empty])')`) && near(await film1(), [0, 12.8, 100, 74.4], .1), `fit: the film where the player has it: ${await film1()}`);
       const offers = await page.run(`[...document.querySelectorAll('main .pills button')].map(b => b.textContent)`);
       check(same(offers, ['The whole picture', '1.85:1', '2.00:1', '2.20:1', '2.35:1', '2.37:1', '2.39:1', '2.40:1', '2.55:1', '2.76:1']), `fit: the shapes of the TV, as it writes them: ${offers}`);
@@ -932,7 +932,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       // ---- the edges
       await does(far, 'fit: an edge, as it is moved', o => same(o.at(-1), ['handput', 'screen.left', '3.5']), () => slide(page, line('left'), 3.5), 700);
       check(await reads(page, 'main [data-id="left"] output', '3.5 %'), 'fit: with its number');
-      check((await page.run(`[...document.querySelectorAll('main [data-id] .help')].filter(h => h.checkVisibility()).length`)) === 1, 'fit: what an edge is, once');
+      check((await page.run(`[...document.querySelectorAll('main [data-id]:not([data-id=smaller]) .help')].filter(h => h.checkVisibility()).length`)) === 1, 'fit: what an edge is, once');
       const [up, down] = await page.run(`(() => { document.querySelector('${line('right')}').scrollIntoView({block: 'end'}); const r = document.querySelector('main .frame').getBoundingClientRect(); return [r.top, innerHeight - r.bottom]; })()`);
       check(up >= 0 && down > 0, `fit: the drawing stays in sight of what is moved: ${up}, ${down}`);
       there.screen = {shape: 239, left: 3.5, top: 2};
@@ -944,7 +944,23 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       // ---- a film that goes out as it is, a TV without a film, and back to the whole
       player({}, {hand: {screen: {s: 'stays'}}});
       check(await reads(page, 'main .note', T['fit.stays']), 'fit: a film that stays where it is, and what can be done');
-      const was = await film1();
+      const was = await film1(), small = `[...document.querySelectorAll('main .row[role=switch]')].find(b => b.textContent.includes('Make native Dolby Vision smaller'))`;
+      check(await page.run(`${small}?.ariaChecked === 'false' && ${small}.closest('.set')?.querySelector('.help')?.textContent.startsWith('For a film in native Dolby Vision')`), 'fit: and what makes it go in too is off, with what it does');
+      await does(far, 'fit: a film made smaller', [['handput', 'screen.smaller', '1']], () => press(page, 'Make native Dolby Vision smaller'), 500);
+      check(await page.run(`${small}.ariaChecked === 'true'`), 'fit: and it shows at once');
+      there.screen = {...there.screen, smaller: 1};
+      player({}, {hand: {screen: {s: 'smaller'}}});
+      check(await reads(page, 'main .note', T['fit.smaller']) && await page.until(`${small}.ariaChecked === 'true'`), 'fit: it goes in, and what is lost');
+      await sleep(1700);
+      await does(far, 'fit: an edge, with that film in it', o => same(o.at(-1), ['handput', 'screen.top', '3']), () => slide(page, line('top'), 3), 500);
+      check(!near(await film1(), was, .1), 'fit: and it goes with the finger');
+      player({}, {hand: {screen: {s: 'stayssmooth'}}});
+      check(await reads(page, 'main .note', T['fit.notsmooth']), 'fit: one that did not play smoothly there, back where it was');
+      await sleep(1700);
+      await does(far, 'fit: and off again', [['handput', 'screen.smaller', '']], () => press(page, 'Make native Dolby Vision smaller'), 500);
+      there.screen = {...there.screen, smaller: 0};
+      player({}, {hand: {screen: {s: 'stays'}}});
+      await sleep(1700);
       await does(far, 'fit: an edge of it', o => same(o.at(-1), ['handput', 'screen.top', '6']), () => slide(page, line('top'), 6), 500);
       check(near(await film1(), was, .1), 'fit: that film does not move');
       player({}, {hand: {screen: {s: 'novideo'}}});
@@ -2455,10 +2471,13 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'fit-after': ['fit', 'fit.js', `const values = () => ({...Object.fromEntries(now.values.map(v => [v.k, v.v])), ...held() ? moved : {}});`, `const values = () => Object.fromEntries(now.values.map(v => [v.k, v.v]));`, /goes there at once/],
     'fit-never-the-player': ['fit', 'fit.js', `if (!place || !held() || stays())`, `if (!place || stays())`, /it is where the player says/],
     'fit-stays-unsaid': ['fit', 'fit.js', `|| stays())\n`, `)\n`, /that film does not move/],
+    'fit-smooth-unsaid': ['fit', 'fit.js', `, stayssmooth: 'fit.notsmooth'`, ``, /did not play smoothly/],
+    'fit-smaller-always': ['fit', 'fit.js', `hide(native, !any);`, ``, /nothing is asked for that does nothing/],
+    'fit-smaller-an-edge': ['fit', 'fit.js', `right, small] = now.values, four = [top, bottom, left, right]`, `right, small] = now.values, four = [top, bottom, left, right, small]`, /errors: |fit: /],
     'fit-any-number': ['fit', 'fit.js', `|| v >= now.least && v <= now.values[0].hi`, `|| v`, /what no screen has/],
     'fit-place-always': ['fit', 'fit.js', `hide(where, !v.shape);`, ``, /nothing is asked for that does nothing/],
     'fit-in-the-middle': ['fit', 'fit.js', `at === 1 ? 0 : at === 2 ? out : out / 2`, `out / 2`, /what the TV does/],
-    'fit-menus-wide': ['fit', 'fit.js', `put4(menus, within(w / h, part, now.frame));`, `put4(menus, part);`, /keep their proportions/],
+    'fit-menus-wide': ['fit', 'fit.js', `put4(menus, inside);`, `put4(menus, part);`, /keep their proportions/],
     'display-at-once': ['display', 'display.js', `sure(t('hand.all.back'), t(kind === 'sdr' ? 'hand.all.sdr' : 'hand.all.hdr'), t('hand.back'), () => put(kind, ''))`, `put(kind, '')`, /it is asked/],
     'grey-again': ['display', 'display.js', `asked = -1;`, ``, /does not go there again/],
     'grey-all-colours': ['display', 'display.js', `hide(high, grey === 2);`, ``, /with those of the dark/],

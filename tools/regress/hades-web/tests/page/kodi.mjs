@@ -137,7 +137,9 @@ export function shape(l = 0, values = {}) {
     'Para una pantalla de proyector más ancha que 16:9, o una pantalla con los bordes tapados. La película entra entera en ella.'), 400], ['at', w('Its place', 'Su sitio'),
     w('Where your screen is within the picture that the projector sends, when that picture is taller than the screen.', 'En qué parte de la imagen que manda el proyector está tu pantalla, cuando esa imagen es más alta que la pantalla.'), 2],
   ['top', w('Hidden at the top', 'Tapado arriba'), edge, 15], ['bottom', w('Hidden at the bottom', 'Tapado abajo'), edge, 15], ['left', w('Hidden at the left', 'Tapado a la izquierda'), edge, 15],
-  ['right', w('Hidden at the right', 'Tapado a la derecha'), edge, 15]].map(([k, n, h, hi]) => ({k, n, h, v: values[k] ?? 0, hi})), sold: [185, 200, 220, 235, 237, 239, 240, 255, 276],
+  ['right', w('Hidden at the right', 'Tapado a la derecha'), edge, 15],
+  ['smaller', w('Make native Dolby Vision smaller', 'Encoger Dolby Vision nativo'), w('For a film in native Dolby Vision that does not fit in your screen at its own size, such as one of 16:9 on a screen of 2.35:1.',
+    'Para una película en Dolby Vision nativo que no cabe en tu pantalla a su tamaño, como una de 16:9 en una pantalla de 2.35:1.'), 1]].map(([k, n, h, hi]) => ({k, n, h, v: values[k] ?? 0, hi})), sold: [185, 200, 220, 235, 237, 239, 240, 255, 276],
   whole: w('The whole picture', 'La imagen entera'), at: [w('In the middle', 'En el centro'), w('At the top', 'Arriba'), w('At the bottom', 'Abajo')], least: 100, frame: [3840, 2160, 0, 0, 1000, 1000]};
 }
 /** What the player says of it (order 210): with nothing of it set, and with what is given */
