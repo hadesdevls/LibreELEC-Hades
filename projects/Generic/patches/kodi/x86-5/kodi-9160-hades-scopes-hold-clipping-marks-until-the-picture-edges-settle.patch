@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:21:22 +0000
+Subject: [PATCH] [Hades][scopes] Hold clipping marks until the picture edges
+ settle
+
+A pass submitted before the first luma read could paint the encoded
+bars blue. Keep plotting the frame and defer the clipping percentages
+and marks together when an edge is still being checked. Carry that
+decision with the pass across GPU readback and waveform redraws.
+
+Use the existing measurements. Keep the original placement rules,
+release the hold on stale reads and ignore edges outside the zoom.
+
+Reported by frodo19 in https://github.com/hadesdevls/LibreELEC-Hades/issues/71
+
+Fixes: 31505365a169 ("[Hades][scopes] Test clipping only between confirmed letterbox bars")
+---
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |  2 ++
+ .../VideoRenderers/HadesScopesService.cpp     |  6 +++-
+ .../VideoRenderers/HadesScopesService.h       |  1 +
+ .../VideoRenderers/LinuxRendererGLES.h        |  6 ++++
+ .../VideoPlayer/VideoRenderers/SubtitleBars.h | 34 +++++++++++++++++++
+ .../VideoRenderers/SubtitleBarsGLES.cpp       |  2 ++
+ .../VideoRenderers/SubtitleBarsGLES.h         | 12 +++++++
+ xbmc/dialogs/GUIDialogHadesScopes.cpp         |  2 +-
+ 8 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index 8b8f6064dd89b019bbf31c2be006185e26efa7c3..f05bd984ec29f282463b06a5ac4116685c5b6643 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -173,6 +173,8 @@ public:
+   //! Hades: ... and the bars are measured: for subtitles in the black bars, or for the lens memory
+   //! of a projector (network/ProjectorFeed.h), or while the video analyzer is open
+   bool BarsMeasured() const { return m_barsMeasured; }
++  //! True while the first active picture bounds are being checked for clipping.
++  virtual bool CheckingBars(float, float) const { return false; }
+   const KODI::SUBTITLES::BARS::Bar& SubtitleBars() const { return m_subtitleBars.Now(); }
+   //! Hades: ... and the bar above the picture (its rows at the top), for subtitles inside the picture
+   const KODI::SUBTITLES::BARS::Bar& SubtitleBarsTop() const { return m_subtitleBarsTop.Now(); }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 62a54f45e4334082180368ea30cad497214de833..669d5469b02b3501e1015d5859d754e43617f13e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -65,6 +65,7 @@ int64_t NowUs()
+ struct Context
+ {
+   uint64_t serial = 0;
++  bool clippingPending = false;
+   double seconds = -1.0;
+   Signal output;
+   Signal input;
+@@ -290,7 +291,8 @@ private:
+     s.history.Reset(HISTORY_WIDTH, HISTORY_HEIGHT);
+     DrawHistory(s.history, m_history, c.output.Hdr() || (p.hasInput && c.input.Hdr()),
+                 c.output.sdrWhite, c.output.sdrGamma);
+-    s.anyMarks = DrawClipMarks(s.marks, p.outputCounts.data(), p.output);
++    s.clippingPending = c.clippingPending;
++    s.anyMarks = !s.clippingPending && DrawClipMarks(s.marks, p.outputCounts.data(), p.output);
+     s.videoX1 = c.x1;
+     s.videoY1 = c.y1;
+     s.videoX2 = c.x2;
+@@ -693,6 +695,8 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+   if (renderer.BarsMeasured() && renderer.GetOrientation() == 0 &&
+       gfx.GetStereoView() == RenderStereoView::OFF)
+   {
++    // Keep this decision with the sampled frame, including when it returns after confirmation.
++    c.clippingPending = renderer.CheckingBars(c.y1, c.y2);
+     ClipPicture(params, c.y1, c.y2, {source.x1, source.y1, source.x2, source.y2},
+                 {dest.x1, dest.y1, dest.x2, dest.y2}, renderer.SubtitleBarsTop(), renderer.SubtitleBars());
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 96f3390d3702b5558d71db667a52822ccd9fc599..0cf3088c46ff433dfe650c4d966288d8c433f777 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -94,6 +94,7 @@ struct Shown
+   Image chart;
+   Image history;
+   Image marks;
++  bool clippingPending = false; //!< Keep the plots but withhold both percentages and the mask.
+   bool anyMarks = false;
+   //! the picture on the screen (pixels of the output, the first row the top)
+   float videoX1 = 0.0f, videoY1 = 0.0f, videoX2 = 0.0f, videoY2 = 0.0f;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 109022f15c35f6af9eb3025d3971c8ba7d139520..a42d223e4792881a49b6f8174e8842e43997e848 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -102,6 +102,12 @@ public:
+   bool IsGuiLayer() override;
+   bool UnderGuiComposite() override;
+   bool VideoBypassesFramebuffer() override { return false; }
++  bool CheckingBars(float first, float end) const override
++  {
++    return m_barsMeasure.Checking(SubtitleBarsTop(), SubtitleBars(),
++                                  {0, m_sourceRect.y1, 0, m_sourceRect.y2},
++                                  {0, m_destRect.y1, 0, m_destRect.y2}, {0, first, 0, end});
++  }
+   void ReleaseBuffer(int idx) override;
+   void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
+   void Update() override;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+index 51a5b78fbcb8e18b4ea8b6a1fd543554471689df..32fbf0321749c831e3983f4e3d83a48043feecc0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+@@ -657,4 +657,38 @@ inline std::vector<float> ClearAbove(const std::vector<Span>& above,
+   return offsets;
+ }
+ 
++//! Candidate edges are only a reason to postpone clipping. Never use them to
++//! crop a picture or place subtitles. A zoom can already exclude either edge.
++struct EdgeCheck
++{
++  int height = 0;
++  int top = 0;
++  int bottom = 0;
++
++  void Read(const Measure* upper, const Measure& lower)
++  {
++    const auto candidate = [](const Measure& m)
++    {
++      return m.edge && m.black >= MIN_BAR_SHARE * m.height && m.black < m.height ? m.black : 0;
++    };
++    height = lower.height;
++    top = upper && upper->height == height ? candidate(*upper) : 0;
++    bottom = candidate(lower);
++  }
++
++  bool Pending(const Bar& upper,
++               const Bar& lower,
++               const Rect& source,
++               const Rect& dest,
++               const Rect& visible) const
++  {
++    if (!height)
++      return !upper.rows && !lower.rows;
++    return (top && !upper.rows &&
++            PictureTop(source, dest, visible, {height, top}) > visible.y1) ||
++           (bottom && !lower.rows &&
++            PictureBottom(source, dest, visible, {height, bottom}) < visible.y2);
++  }
++};
++
+ } // namespace KODI::SUBTITLES::BARS
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
+index 6766930bb672be05ee7f293a26834ba7fa4e723f..f040cfa7f7179420da858312279d73b443e6cc02 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
+@@ -144,6 +144,7 @@ void CBarsMeasureGLES::Release()
+   m_pbo = m_target = m_fbo = m_vao = m_program = 0;
+   m_pboBytes = m_targetRows = 0;
+   m_last = {};
++  m_check = {};
+ }
+ 
+ void CBarsMeasureGLES::Fail(const char* what)
+@@ -284,6 +285,7 @@ bool CBarsMeasureGLES::Tick(GLuint texture,
+       // (Hades: and the bar at the top, from the same samples: subtitles inside the picture)
+       if (top)
+         *top = Analyse(static_cast<const uint8_t*>(data), m_rows, 2, m_height, m_black, true);
++      m_check.Read(top, out);
+       read = true;
+       glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+     }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
+index 9d54aeea5119d8803107fb932b4bd3c3965f8783..ec20ea334e7a62b54b84d5cba1628b7241bea93a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
+@@ -46,6 +46,17 @@ public:
+   //! the GL objects freed (with the context of the renderer current)
+   void Release();
+ 
++  //! A stopped or unavailable detector cannot keep the clipping readout hidden.
++  bool Checking(const Bar& top,
++                const Bar& bottom,
++                const Rect& source,
++                const Rect& dest,
++                const Rect& visible) const
++  {
++    return m_program && !m_failed && m_check.Pending(top, bottom, source, dest, visible) &&
++           std::chrono::steady_clock::now() - m_last < 2 * PERIOD;
++  }
++
+   /*!
+    * \brief The picture about to be drawn: its luma plane (texture, the size of the texture in texels,
+    *        the size of the picture), scale (the texture's value times scale is the luma from 0 to 1 of
+@@ -67,6 +78,7 @@ private:
+   void Fail(const char* what);
+   bool Start(GLuint texture, int width, int height, float scale);
+ 
++  EdgeCheck m_check;
+   bool m_failed = false;
+   GLuint m_program = 0;
+   GLint m_locLuma = -1, m_locSize = -1, m_locScale = -1;
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+index e2d30e3e1cb772d79e8d1c519a30a3ddaa71799e..0cb94182a098645e6330315c58e8aa4d022017d6 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -457,7 +457,7 @@ void CGUIDialogHadesScopes::Words(const Shown& shown)
+         numbers += "[CR]" + Text(60769);
+       if (shown.output.transfer == Transfer::PQ && shown.limitNits > 0.0)
+         numbers += "[CR]" + StringUtils::Format(Text(60765), Nits(shown.limitNits));
+-      if (shown.outStats.valid)
++      if (shown.outStats.valid && !shown.clippingPending)
+         numbers += "[CR]" + StringUtils::Format(Text(60766),
+                                                 StringUtils::Format("{:.1f}", shown.outStats.highPercent),
+                                                 StringUtils::Format("{:.1f}", shown.outStats.lowPercent));
