@@ -60,7 +60,13 @@ stage_settings() {
     rg_fresh "$T/$kind"
     tar -xzf "$tb" -C "$T/$kind" --strip-components=1
     for p in $(ls "$T/tree/$P/patches/"*.patch | sort); do
-      [ $kind = without ] && case $p in *LibreELEC-settings-9121-*) continue ;; esac
+      if [ $kind = without ]; then
+        # (its text stays: 9935 is written beside it)
+        case $p in *LibreELEC-settings-9121-*)
+          awk '/^diff --git /{ on = $3 ~ /^a\/resources\/language\// } on' "$p" > "$T/words.patch"
+          p=$T/words.patch ;;
+        esac
+      fi
       patch -d "$T/$kind" -p1 --fuzz=0 -s --no-backup-if-mismatch < "$p" ||
         { rg_item settings FAILED "$(basename "$p") does not apply at --fuzz=0"; rg_rm "$T"; return 1; }
     done
