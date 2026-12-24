@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# What a phone with the remote control alone may not do has no window of its own everywhere: it is refused in the code
+# of Kodi that does it (xbmc/network/hadesweb/InputLevel.h). A later Kodi can move that code, or add to it, and then
+# nothing else would say so: here each of those places is looked for in the source.
+#   guards_check.py <Kodi tree>
+import re
+import sys
+
+ROOT = sys.argv[1]
+FILES = ('xbmc/addons/ContextMenus.cpp', 'xbmc/addons/AddonInstaller.cpp', 'xbmc/interfaces/builtins/AddonBuiltins.cpp',
+         'xbmc/interfaces/legacy/Dialog.cpp', 'xbmc/interfaces/legacy/Keyboard.cpp', 'xbmc/interfaces/legacy/Window.cpp',
+         'xbmc/application/Application.cpp')
+if len(sys.argv) > 2:  # for the runner: what it has to take out of the repository
+    print('\n'.join(FILES))
+    sys.exit(0)
+failed = total = 0
+
+
+def check(good, what):
+    global failed, total
+    total += 1
+    if not good:
+        failed += 1
+        print(f'FAIL: {what}')
+
+
+def functions(name):
+    """The functions of a file, by their name with its class: (what they are given, their body). By the braces."""
+    text = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', lambda m: '""' if m[0][0] == '"' else ' ',
+                  open(f'{ROOT}/{name}', encoding='utf-8').read(), flags=re.S)
+    found = {}
+    for head in re.finditer(r'^[ \w:<>,*&]*?\b(\w+(?:::\w+)?)\(([^;{}]*?)\)\s*(?:const\s*)?(?::[^{};]*)?\n\s*\{', text, re.M):
+        depth, at = 1, head.end()
+        while depth and at < len(text):
+            depth += {'{': 1, '}': -1}.get(text[at], 0)
+            at += 1
+        found.setdefault(head[1], []).append((head[2], text[head.end():at - 1]))
+    return found
+
+
+MAY = '!CHadesWeb::MaySetUp()'
+menus = functions(FILES[0])
+doing = sorted(name for name in menus if name.endswith('::Execute'))
+check(len(doing) >= 5, f'menus: the entries over an add-on ({doing})')
+for name in doing:
+    # (the information of an add-on is a window, and it has its place in Windows.h)
+    if name != 'CAddonInfo::Execute':
+        check(menus[name][0][1].lstrip().startswith(f'if ({MAY})'), f'menus: {name} asks first whether it may')
+for name, at in (('CAddonInstaller::InstallModal', 1), ('EnableAddon', 2)):
+    body = functions(FILES[at]).get(name, [('', '')])[0][1]
+    # before the question, and after it: somebody else may have answered
+    check(f'if ({MAY})' in body and body.count('CHadesWeb::MaySetUp()') >= 2 and
+          body.index(MAY) < body.index('ShowYesNoDialogLines') < body.rindex('MaySetUp()'), f'{name}: asks before its question and after it')
+
+asks = 'CInputLevel::CSystemAsks asks(IsOfSystem(languageHook));'
+dialogs = functions(FILES[3])
+own = [name for name in dialogs if name.startswith('Dialog::')]
+check(len(own) >= 12, f'dialogs: those of an add-on ({own})')
+for name in own:
+    for given, body in dialogs[name]:
+        if 'DelayedCallGuard' in body and name != 'Dialog::notification':
+            check(asks in body and body.index(asks) < body.index('DelayedCallGuard'), f'dialogs: {name} says whether it is of the system')
+keyboard = functions(FILES[4]).get('Keyboard::doModal', [('', '')])[0][1]
+check(asks in keyboard and keyboard.index(asks) < keyboard.index('DelayedCallGuard'), 'dialogs: the keyboard says whether it is of the system')
+check(re.search(r'if \(!existingWindow\)\s*\{\s*HADESWEB::CInputLevel::Made\(iWindowId, ofSystem\);',
+                functions(FILES[5]).get('Window::setWindow', [('', '')])[0][1]), 'windows: one that an add-on makes says whose it is')
+taken = functions(FILES[6]).get('CApplication::OnAction', [('', '')])[0][1]
+check(taken.lstrip().startswith('HADESWEB::CInputLevel::Taken();'), 'actions: each one says whose it is before anything else')
+
+print(f'{"FAILED" if failed else "PASSED"}: {failed} failed of {total} checks')
+sys.exit(failed != 0)

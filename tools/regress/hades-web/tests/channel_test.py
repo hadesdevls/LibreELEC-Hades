@@ -1,0 +1,470 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# The channel of the page for a phone against phones of another reading of its description (phone.py): letting one in,
+# with the code and with the address, and everything that has to go wrong; orders by permission and window; what a
+# phone is told; messages played back, changed, cut, out of order; a phone taken off; the end of a permission.
+# Usage: channel_test.py <phone_stand_in> <work folder>. "FAIL: ..." for each check that fails; "PASSED: 0 failed".
+import os
+import struct
+import sys
+import time
+
+import phone as P
+from phone import Kodi, Line, Phone, Refused
+
+program, work = sys.argv[1], sys.argv[2]
+failed = checks = 0
+
+
+def check(good, what):
+    global failed, checks
+    checks += 1
+    if not good:
+        failed += 1
+        print('FAIL: ' + what, flush=True)
+
+
+def refused(why, what, f, *args):
+    try:
+        f(*args)
+        check(False, what + ': taken')
+    except Refused as e:
+        check(str(e) == why, '%s: refused as "%s", not "%s"' % (what, e, why))
+    except P.InvalidTag:
+        check(why == 'tag', what + ': an answer that is not Kodi\'s')
+    except (AssertionError, ValueError) as e:
+        check(False, '%s: taken, and answered with something else (%r)' % (what, e))
+
+
+def rest():
+    """Until as many handshakes at once are taken as at the start"""
+    time.sleep(4.1)
+
+
+def news(p):
+    """The next thing it is told that is not a pulse"""
+    told = {}
+    while told == {}:
+        told = p.told()
+    return told
+
+
+def reached(kodi):
+    """The orders that reached Kodi and nobody looked at, all that were given before this"""
+    kodi.do('left')
+    got = [x for x in kodi.lines if x.startswith('order')]
+    kodi.lines[:] = []
+    return got
+
+
+def let_in(kodi, way, level, name='A phone', scanned=True, phone=None):
+    p = phone or Phone(way, name)
+    secret = kodi.window()
+    p.meet(secret if scanned else None)
+    number = p.compare()
+    ask = kodi.expect('ask').split(' ', 3)
+    check(ask[1] == number and ask[2] == ('code' if scanned else 'address') and ask[3] == name, 'let in: asked %s' % ask)
+    check(p.told() == {'asked': True}, 'let in: told that it is asked about')
+    kodi.do('answer %s %d' % (ask[0], level))
+    check(kodi.expect('in') is not None, 'let in: the TV is told so')
+    check(p.wait_in() == level, 'let in: with level %d' % level)
+    return p
+
+
+T = 1768000000
+DAY = 86400
+kodi = Kodi(program, os.path.join(work, 'kodi.sock'))
+line = Line(kodi.path)
+kodi.do('time %d' % T)
+
+# ------------------------------------------------------------------------------- letting a phone in
+stranger = Phone(line)
+refused('closed', 'in: nobody at the TV, with a code', stranger.meet, os.urandom(16))
+refused('closed', 'in: nobody at the TV, with the address', stranger.meet)
+stranger.kodi = P.raw(P.X25519PrivateKey.generate().public_key())
+refused('unknown', 'in: hello of a phone that is not known', stranger.hello)
+
+ana = let_in(kodi, line, 2, 'Ana')
+check(kodi.ask('left', 'left') == '0', 'in: the window stays open after a phone came in')
+refused('closed', 'in: a second phone in the same window', Phone(line).meet, os.urandom(16))
+ana.hello()
+ana.listen()
+told = ana.told()
+check(told == {'me': {'level': 2, 'name': 'Ana'}}, 'in: told %s' % told)
+check(abs(ana.clock - time.monotonic() * 1000) < 1000, 'in: the clock of what it is told')
+bea = let_in(kodi, line, 1, 'Bea', scanned=False)
+bea.hello()
+bea.listen()
+told = bea.told()
+check(told == {'me': {'level': 1, 'name': 'Bea', 'until': T + DAY}}, 'in: a guest is told when it ends: %s' % told)
+
+secret = kodi.window()
+refused('closed', 'in: the code of another TV', Phone(line).meet, os.urandom(16))
+again = kodi.window()
+refused('closed', 'in: the code of the window before', Phone(line).meet, secret)
+p = Phone(line)
+p.meet(again)
+check(p.compare() == kodi.expect('ask').split()[1], 'in: the last code')
+told = p.told()  # (it listens by now: what comes next is not a matter of who is faster)
+kodi.do('nowindow')
+check(told == {'asked': True} and p.told() == {'bye': 'no'} and p.told() is False, 'in: closed from the TV')
+check(kodi.expect('gone', 0.3) is None, 'in: closed from the TV, and told so to the TV')
+
+kodi.window()
+p = Phone(line)
+p.meet()
+p.compare()
+serial = kodi.expect('ask').split()[0]
+kodi.do('answer %d 4' % (int(serial) + 1))
+check(p.told(0.3) == {'asked': True} and p.told(0.3) is None, 'in: the answer about another phone')
+check(kodi.expect('out') is not None, 'in: the answer about another phone counts for the TV')
+kodi.do('answer %s 0' % serial)
+check(p.wait_in() is None, 'in: no')
+p.kodi = p.found
+refused('unknown', 'in: hello after a no', p.hello)
+kodi.do('answer %s 4' % serial)
+refused('unknown', 'in: a yes after the no', p.hello)
+
+# two at once: the code goes before the address, and the first of a kind before the second
+secret = kodi.window()
+first, second = Phone(line, 'First'), Phone(line, 'Second')
+first.meet()
+first.compare()
+check(kodi.expect('ask').endswith('address First'), 'in: the first one that wrote the address')
+refused('closed', 'in: a second one that wrote the address', second.meet)
+second.meet(secret)
+second.compare()
+second.told()
+ask = kodi.expect('ask')
+check(ask.endswith('code Second'), 'in: the one with the code takes its place')
+check(first.told() == {'asked': True} and first.told() == {'bye': 'no'}, 'in: the one before is told')
+refused('closed', 'in: another one with the code', Phone(line).meet, secret)
+kodi.do('answer %s 3' % ask.split()[0])
+check(second.wait_in() == 3 and kodi.expect('in') is not None, 'in: the one with the code gets in')
+
+# two that begin together: the first that says its name is the one
+kodi.window()
+first, second = Phone(line, 'First'), Phone(line, 'Second')
+refused('closed', 'in: one that began before the first one said its name', second.meet, None, None,
+        lambda t, m: (first.meet() if t == 2 else None, m)[1])
+first.compare()
+check(kodi.expect('ask').endswith('address First') and kodi.expect('ask', 0.3) is None, 'in: the first one goes on')
+kodi.do('nowindow')
+
+# half way
+kodi.window()
+p = Phone(line)
+p.meet()
+p.compare()
+kodi.expect('ask')
+p.stream.close()
+check(kodi.expect('gone') is not None and kodi.ask('left', 'left') == '0', 'in: a phone that goes away before the answer')
+
+# somebody in the middle: everything that is changed is seen; whoever does all of it again has another number
+for turn in (0, 1, 2):
+    rest()
+    for at in (0, 31, 40, 60, -1):
+        secret = kodi.window()
+        for s in (secret, None):
+            p = Phone(line)
+            harmed = []
+
+            def harm(t, m, turn=turn, at=at):
+                if t != turn or at >= len(m):
+                    return m
+                harmed.append(t)
+                m = bytearray(m)
+                m[at] ^= 1
+                return bytes(m)
+            try:
+                p.meet(s, tamper=harm)
+                p.compare()
+                check(not harmed, 'middle: byte %d of message %d changed is not seen' % (at, turn))
+            except (Refused, P.InvalidTag, ValueError, AssertionError):
+                check(True, '')
+rest()
+kodi.lines[:] = []
+kodi.window()
+victim, middle = Phone(line, 'Victim'), Phone(line, 'Victim')
+middle.meet()
+number = middle.compare()
+check(kodi.expect('ask').split()[1] == number, 'middle: the number of the TV is the one of who is in the middle')
+# (against the phone it plays Kodi, and has to say its commitment before it knows the phone's nonce)
+numbers = set()
+for i in range(200):
+    numbers.add(P.mac(os.urandom(32), b'hades-web number', os.urandom(32), os.urandom(32))[:3])
+check(len(numbers) > 190, 'middle: numbers that do not repeat')
+kodi.do('nowindow')
+
+# (who is in the middle would try nonces until the number is the one that it wants)
+kodi.window()
+p = Phone(line)
+p.meet()
+p.compare()
+kodi.expect('ask')
+refused('form', 'middle: a second nonce for another number', lambda: p.result(line.call(p.seal(5, b'\xF0' + os.urandom(32))), 0))
+check(kodi.expect('ask', 0.3) is None, 'middle: asked about again, with another number')
+kodi.do('nowindow')
+
+kodi.window()
+p = Phone(line)
+p.meet()
+p.commitment = bytes(32)
+try:
+    p.compare()
+    check(False, 'middle: a nonce that is not the one Kodi was committed to')
+except ValueError:
+    check(True, '')
+kodi.expect('ask')
+kodi.do('nowindow')
+
+for name, shown in ((b'\xff\xfe', ''), ('[COLOR red]x[/COLOR]', 'COLOR redx/COLOR'), ('a' * 256, 'a' * 24), ('', '')):
+    kodi.window()
+    p = Phone(line)
+    p.meet(name=name)
+    p.compare()
+    ask = kodi.expect('ask')
+    check(ask.split(' ', 3)[3:] == ([shown] if shown else []), 'in: the name %r is shown as "%s"' % (name, ask))
+    kodi.do('nowindow')
+rest()
+kodi.window()
+refused('form', 'in: a name that is too long', Phone(line).meet, None, 'a' * 257)
+kodi.do('nowindow')
+
+# ------------------------------------------------------------------------------- orders
+check(ana.order('up') == 'done' and kodi.expect('order') == '1 0  2 done', 'orders: up')
+check(ana.order('seekby', -30) == 'done' and kodi.expect('order') == '18 -30  2 done', 'orders: a number')
+kodi.do('front 10025,10103 keyboard')
+check(ana.order('text', 'Zoë 🎬') == 'done' and kodi.expect('order') == '48 0 %s 2 done' % 'Zoë 🎬'.encode().hex(), 'orders: a text')
+kodi.do('front 10025')
+check(ana.order('text', 'x') == 'nothing', 'orders: a text that is not asked for')
+for front, result in (('10000', 'done'), ('10040', 'window'), ('10004,10103 keyboard', 'window'), ('13000', 'done'),
+                      ('10000,10140', 'window'), ('10000,10100 system', 'window'), ('10000,10200', 'question'), ('10999', 'window')):
+    kodi.do('front ' + front)
+    check(ana.order('ok') == result, 'orders: OK with %s in front' % front)
+    check(ana.order('back') == ('question' if result == 'question' else 'done'), 'orders: back with %s in front' % front)
+    kodi.expect('order')
+    kodi.expect('order')
+kodi.do('front 10000')
+reached(kodi)
+for op in ('up', 'ok', 'home', 'back', 'stop'):
+    check(bea.order(op) == 'level', 'orders: a guest and ' + op)
+check(bea.order('text', 'x') == 'level' and bea.order('seekto', 5) == 'level', 'orders: a guest writes or seeks')
+check(not reached(kodi), 'orders: what a phone may not do reaches Kodi')
+check(bea.order('playpause') == 'done' and bea.order('volumeby', 2) == 'done' and bea.order('mute') == 'done', 'orders: a guest')
+check(len(reached(kodi)) == 3, 'orders: those of a guest that reach Kodi')
+for bad in (b'', b'\0', b'\x01\0', b'\x12', b'\x12\0\0\0', b'\x12\0\0\0\0\0', b'\x21\x65\0\0\0', b'\x30\xff', b'\x30a\nb', b'\xF0' + bytes(32),
+            b'\xF2', b'\x30' + b'a' * 2049, b'\x7f'):
+    refused('form', 'orders: %r' % bad[:8], lambda: ana.result(line.call(ana.seal(5, bad)), 0))
+check(not reached(kodi), 'orders: something that is not one reaches Kodi')
+open(os.path.join(work, 'cover'), 'wb').write(os.urandom(40000))
+kodi.do('cover ' + os.path.join(work, 'cover'))
+check(bea.order('cover') == open(os.path.join(work, 'cover'), 'rb').read(), 'orders: the picture of what plays')
+
+# at once
+kodi.do('hold')
+boxes = [ana.seal(5, ana.message('up')) for i in range(6)]
+exchanges = [line.send(1, b) for b in boxes]
+late = line.take(exchanges[4])
+check(late and ana.result(late[1], ana.n - 2) == 'busy', 'orders: a fifth one while four wait')
+line.take(exchanges[5])
+ana.answers += 1
+kodi.do('free')
+for i in range(4):
+    got = line.take(exchanges[i])
+    check(got and ana.result(got[1], ana.n - 6 + i) == 'done', 'orders: the ones that waited')
+kodi.do('hold')
+n = ana.n
+waits = line.send(1, ana.seal(5, ana.message('up')))
+time.sleep(0.1)
+kodi.do('remove ' + ana.id.hex())
+kodi.do('free')
+got = line.take(waits)
+check(got and got[1] == bytes([31, 5]), 'orders: an answer for a phone that was taken off')
+kodi.lines[:] = []
+ana = let_in(kodi, line, 2, 'Ana', phone=ana)
+ana.hello()
+ana.stream = ana.listen()
+ana.told()
+
+# ------------------------------------------------------------------------------- played back, changed, cut
+kodi.lines[:] = []
+box = ana.seal(5, ana.message('up'))
+check(ana.result(line.call(box), ana.n - 1) == 'done', 'again: once')
+for i in range(3):
+    check(line.call(box) == bytes([31, 5]), 'again: the same order is taken twice')
+older, newer = ana.seal(5, ana.message('down')), ana.seal(5, ana.message('left'))
+check(ana.result(line.call(newer), ana.n - 1) == 'done' and line.call(older) == bytes([31, 5]), 'again: out of order')
+box = ana.seal(5, ana.message('right'))
+taken = 0
+for i in range(len(box)):
+    harmed = bytearray(box)
+    harmed[i] ^= 1 << (i % 8)
+    taken += line.call(bytes(harmed))[0] != 31
+    taken += line.call(box[:i])[0] != 31
+check(not taken, 'again: %d orders that were changed or cut are taken' % taken)
+check(line.call(box + b'\0') == bytes([31, 5]), 'again: an order with something after it')
+orders = [x for x in kodi.lines if x.startswith('order')]
+check(len(orders) == 2, 'again: %d orders reached Kodi, not 2' % len(orders))
+check(ana.result(line.call(box), ana.n - 1) == 'done', 'again: the order itself, after all of it')
+listen = bytearray(ana.seal(5, b''))
+listen[0] = 6
+refused('session', 'again: an order as if it were LISTEN', lambda: P.LineStream(line, line.send(2, bytes(listen))).part())
+box = ana.seal(6, b'')
+box = b'\x05' + box[1:]
+check(line.call(box) == bytes([31, 5]), 'again: LISTEN as if it were an order')
+# one session's message in another
+other = Phone(line)
+other.own, other.kodi = ana.own, ana.kodi
+other.hello()
+box = bytearray(other.seal(5, other.message('up')))
+box[1:17] = ana.sid
+check(line.call(bytes(box)) == bytes([31, 5]), 'again: an order of another session')
+# the first message of a session, again: it opens nothing, and throws nobody out
+hello = ana.hello_box()
+answers = [line.call(hello) for i in range(8)]
+check(all(a[0] == 17 for a in answers) and len(set(answers)) == 8, 'again: a hello played back')
+check(ana.order('up') == 'done', 'again: a hello played back throws the phone out')
+big = os.urandom(65536)
+check(line.call(big) == bytes([31, 4]) and line.call(b'\x05' + big[1:]) == bytes([31, 5]) and line.call(b'\x04' + big[1:]) == bytes([31, 4]),
+      'again: 64 KB of anything')
+for junk in (b'', b'\x01', b'\x01\0\0', b'\x09\0\0\0\0', struct.pack('<BI', 1, 0) + b'x', struct.pack('<BI', 3, 99999), struct.pack('<BI', 7, 5)):
+    if junk:
+        line.s.send(junk)
+check(ana.order('up') == 'done', 'again: packets of the porter that are not packets')
+rest()
+got = [line.call(b'\x01' + os.urandom(16) + os.urandom(48)) for i in range(60)]
+check(all(g == bytes([31, 1]) for g in got), 'again: phones that do not exist')
+got = [line.call(hello)[0] for i in range(60)]
+check(got.count(17) in range(5, 25), 'again: %d of 60 hellos at once are worked on' % got.count(17))
+rest()
+
+# ------------------------------------------------------------------------------- what it is told
+ana = let_in(kodi, line, 2, 'Ana', phone=ana)
+ana.hello()
+ana.stream = ana.listen()
+ana.told()
+kodi.do('tell now 1 {"title":"Primera luz","t":5}')
+kodi.do('tell focus 2 {"text":"Películas"}')
+check(ana.told() == {'now': {'title': 'Primera luz', 't': 5}} and ana.told() == {'focus': {'text': 'Películas'}}, 'told: each change')
+check(news(bea) == {'now': {'title': 'Primera luz', 't': 5}} and bea.told(0.5) is None, 'told: a guest, only what it may know')
+kodi.do('tell now 1 {"title":"Primera luz","t":5}')
+check(ana.told(0.5) is None, 'told: nothing changed')
+kodi.do('level %s 1' % ana.id.hex())
+told = ana.told()
+ends = told['me'].pop('until', 0)
+check(told == {'me': {'level': 1, 'name': 'Ana'}, 'focus': None} and T + DAY <= ends < T + DAY + 3600,
+      'told: with less permission: %s, until %d' % (told, ends))
+check(ana.order('up') == 'level', 'told: with less permission it does less at once')
+kodi.do('name %s Ana B. ' % ana.id.hex())
+check(ana.told() == {'me': {'level': 1, 'name': 'Ana B.', 'until': ends}} and '|' in kodi.ask('phones', 'phones'), 'told: another name')
+kodi.do('level %s 4' % ana.id.hex())
+told = ana.told()
+check(told and told['me']['level'] == 4 and told['focus'] == {'text': 'Películas'}, 'told: with more')
+ana.stream = ana.listen()
+told = ana.told()
+check(sorted(told) == ['focus', 'me', 'now'], 'told: all of it, to one that listens again')
+t0 = time.monotonic()
+pulse = ana.told(12)
+check(pulse == {} and 9 < time.monotonic() - t0 < 11.5, 'told: a pulse each 10 s')
+
+# ------------------------------------------------------------------------------- taken off
+kodi.lines[:] = []
+two = Phone(line)
+two.own, two.kodi = ana.own, ana.kodi
+two.hello()
+two.listen()
+check('me' in two.told() and ana.order('up') == 'done', 'off: two pages of the same phone')
+three = Phone(line)
+three.own, three.kodi = ana.own, ana.kodi
+three.hello()
+three.listen()
+three.told()
+gone = [p for p in (ana, two) if p.told(0.5) == {'bye': 'other'}]
+check(len(gone) == 1, 'off: a third page takes the place of one')
+t0 = time.monotonic()
+kodi.do('remove ' + ana.id.hex())
+stay = two if gone and gone[0] is ana else ana
+check(stay.told() == {'bye': 'removed'} and stay.told() is False and time.monotonic() - t0 < 1, 'off: a phone taken off, within a second')
+check(three.told() == {'bye': 'removed'}, 'off: its other page')
+refused('session', 'off: an order of a phone taken off', stay.order, 'up')
+refused('unknown', 'off: its hello', stay.hello)
+check(ana.id.hex() not in kodi.ask('phones', 'phones') and P.raw(ana.own.public_key()).hex() not in kodi.ask('phones', 'phones'),
+      'off: it is still in the file')
+leaves = let_in(kodi, line, 3, 'Leaves')
+leaves.hello()
+check(leaves.order(0xF1) == 'done', 'off: a phone that leaves by itself')
+refused('unknown', 'off: its hello after it left', leaves.hello)
+
+# ------------------------------------------------------------------------------- the end of a permission
+eva = let_in(kodi, line, 1, 'Eva')
+eva.hello()
+eva.listen()
+eva.told()
+leo = let_in(kodi, line, 2, 'Leo')
+leo.hello()
+kodi.do('watching %d' % (T + DAY - 100))
+kodi.do('time %d' % (T + DAY + 3600))
+check(eva.order('playpause') == 'done', 'end: a guest in the middle of a film')
+eva.hello()
+eva.listen()
+check('me' in eva.told(), 'end: a guest that comes back in the middle of a film')
+kodi.do('watching 0')
+try:
+    said = eva.order('playpause')
+except Refused as e:
+    said = str(e)
+check(said == 'session', 'end: a guest, once the film ended: %s' % said)
+refused('unknown', 'end: its hello', eva.hello)
+check(leo.order('up') == 'done', 'end: one that is not a guest')
+kodi.do('time %d' % (T + 91 * DAY + 3599))
+check(leo.order('up') == 'done', 'end: less than 90 days after its last use')
+kodi.do('time %d' % (T + 182 * DAY))
+refused('unknown', 'end: more than 90 days after its last use', leo.hello)
+
+# ------------------------------------------------------------------------------- Kodi again
+sam = let_in(kodi, line, 2, 'Sam')
+saves = kodi.ask('phones', 'phones').split(' ', 1)
+open(os.path.join(work, 'phones'), 'w').write(saves[1].replace('|', '\n'))
+check(int(saves[0]) < 60, 'file: saved %s times' % saves[0])
+check(kodi.quit() == 0, 'again: it ends with an error (a sanitizer?)')
+kodi = Kodi(program, os.path.join(work, 'kodi.sock'), os.path.join(work, 'phones'))
+kodi.do('time %d' % (T + 182 * DAY + 5))
+line = Line(kodi.path)
+sam.way = line
+sam.hello()
+check(sam.order('up') == 'done', 'kodi: a phone after Kodi starts again')
+sam.listen()
+sam.told()
+# the porter begins again: the sessions go on
+line2 = Line(kodi.path)
+sam.way = line2
+check(sam.order('up') == 'done', 'kodi: after the porter starts again')
+# turned off while a phone listens, and on again: the new porter numbers its exchanges from the start, as the one before
+sam.listen()
+sam.told()
+kodi.do('off')
+kodi.do('on ' + os.path.join(work, 'phones'))
+kodi.do('time %d' % (T + 182 * DAY + 6))
+line3 = Line(kodi.path)
+time.sleep(0.2)
+kodi.do('tell now 1 {"s":"play"}')
+time.sleep(0.3)
+check(not line3.got, 'on again: a phone of before is told something, in the exchange of another one')
+sam.way = line3
+refused('session', 'on again: an order in a session of before', sam.order, 'up')
+sam.hello()
+check(sam.order('up') == 'done', 'on again: a phone that is in says hello')
+sam.listen()
+check(sam.told().get('now') == {'s': 'play'}, 'on again: it is told what there is')
+kodi.do('off')
+kodi.do('on')
+kodi.do('time %d' % (T + 182 * DAY + 7))
+line4 = Line(kodi.path)
+sam.way = line4
+refused('unknown', 'on again: a phone that is not in the file any more', sam.hello)
+check(kodi.quit() == 0, 'kodi: it ends with an error (a sanitizer?)')
+check(not os.path.exists(kodi.path), 'kodi: the socket is left')
+print(('PASSED' if not failed else 'FAILED') + ': %d failed of %d checks' % (failed, checks))
+sys.exit(failed != 0)

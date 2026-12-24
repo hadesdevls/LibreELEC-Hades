@@ -1,0 +1,662 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 LibreELEC Hades
+//
+// The page for a phone, used: a browser of this machine, in front of the porter and of the service of Kodi (far.py), as
+// one that lets a phone in, moves the TV, writes, loses the connection and is taken off the list. The page is that of the
+// tree of this file. usage: node page_test.mjs <browser> <folder for the pictures> [<scenario>... | mutants] -- <command
+// that runs far.py>. The last line is the verdict.
+import {createHash} from 'node:crypto';
+import {mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
+import {dirname, join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {Browser, Far, NAME, PORT, sleep} from './browser.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url)), tree = join(here, '../../../../../packages/mediacenter/hades-web/page');
+const cut = process.argv.indexOf('--'), [program, folder, ...wanted] = process.argv.slice(2, cut), command = process.argv.slice(cut + 1);
+// (the pictures of a mutant are not taken for those of the page)
+const pictures = wanted[0] === 'mutants' ? join(folder, 'mutants') : folder;
+mkdirSync(pictures, {recursive: true});
+const URL_ = `http://${NAME}:${PORT}/`;
+let checks = 0, failed = [], quiet = false;
+function check(good, what) {
+  ++checks;
+  if (!good) {
+    failed.push(what);
+    if (!quiet)
+      console.log(`FAIL: ${what}`);
+  }
+  return good;
+}
+
+// ------------------------------------------------------------------------------- what there is to see on the TV
+const FILM = {s: 'play', title: 'First light', more: '2025', kind: 'video', t: 4679760, at: '@NOW', speed: 1, d: 7548000, seek: true,
+  chapters: 6, chapter: 4, cover: 'a1'};
+const MARKS = [[0, 'The harbour'], [1210, 'Fog'], [2605, 'The bell'], [4100, 'A light far out'], [5400, 'Rowing back'], [6900, 'Morning']];
+const OUT = {state: 'on', video: 'Dolby Vision, FEL', size: '3840x2160', mode: '3840x2160 @ 23.976 Hz', signal: 'dv', depth: '8',
+  audio: 'Dolby TrueHD Atmos', path: 'bitstream', channels: '7.1', rate: '48 kHz'};
+const HOME = {window: 'Home', text: 'Films', full: false, needs: 2, question: false};
+function film(far) {
+  far.tell('tv', 1, {name: 'Living room'});
+  far.tell('now', 1, FILM);
+  far.tell('marks', 1, MARKS);
+  far.tell('out', 1, OUT);
+  far.tell('vol', 1, {form: 'level', muted: false, level: 62});
+  far.tell('focus', 2, {window: 'Full screen video', text: '', full: true, needs: 2, question: false});
+}
+function idle(far) {
+  far.tell('tv', 1, {name: 'Living room'});
+  far.tell('now', 1, {s: 'none'});
+  far.tell('marks', 1, []);
+  far.tell('out', 1, {state: 'off'});
+  far.tell('vol', 1, {form: 'level', muted: false, level: 40});
+  far.tell('focus', 2, HOME);
+}
+let poster = null;
+async function cover(browser) {
+  if (poster)
+    return poster;
+  const page = await browser.page({touch: false});
+  poster = Buffer.from(await page.run(`(() => {
+    const c = document.createElement('canvas'), g = c.getContext('2d'), sky = g.createLinearGradient(0, 0, 0, 720);
+    c.width = 480; c.height = 720;
+    [[0, '#1b2036'], [.45, '#6a4a5c'], [.62, '#e49a62'], [.66, '#f6cf94'], [.68, '#28303e'], [1, '#0b0e14']].forEach(s => sky.addColorStop(...s));
+    g.fillStyle = sky; g.fillRect(0, 0, 480, 720);
+    const sun = g.createRadialGradient(330, 440, 4, 330, 440, 170);
+    [[0, '#fff3d6'], [.12, '#ffdf9c'], [1, '#ffdf9c00']].forEach(s => sun.addColorStop(...s));
+    g.fillStyle = sun; g.fillRect(0, 0, 480, 482);
+    g.fillStyle = '#141821'; g.beginPath(); g.moveTo(0, 484); g.lineTo(0, 400); g.lineTo(90, 350); g.lineTo(150, 420); g.lineTo(230, 484); g.fill();
+    g.fillRect(78, 290, 22, 80);
+    for (let i = 0; i < 40; ++i) { g.fillStyle = 'rgba(246,207,148,' + (.4 - i / 110) + ')'; g.fillRect(330 - 60 + (i * 37 % 60), 492 + i * 5, 30 + (i * 53 % 50), 2); }
+    return c.toDataURL('image/jpeg', .86).split(',')[1];
+  })()`), 'base64');
+  await page.close();
+  writeFileSync(join(pictures, 'cover.jpg'), poster);
+  return poster;
+}
+
+// ------------------------------------------------------------------------------- the steps of the scenarios
+const phase = (page, name, ms) => page.until(`document.querySelector('main.${name === 'in' ? 'now, main.remote' : `pair.${name}`}')`, ms);
+const button = name => `button[aria-label="${name}"]`;
+/** A button by the text in it: gives it a mark to find it by */
+async function named(page, text) {
+  if (!await page.run(`(() => { document.querySelectorAll('[data-mine]').forEach(b => delete b.dataset.mine);
+    const b = [...document.querySelectorAll('button')].reverse().find(b => b.textContent.trim() === ${JSON.stringify(text)} && b.offsetParent);
+    if (b) b.dataset.mine = '1'; return !!b; })()`))
+    throw new Error(`there is no button that says ${text}`);
+  return '[data-mine]';
+}
+async function press(page, text) {
+  // (the page may be drawn again between looking for the button and touching it, with what has just arrived)
+  for (let times = 1; ; ++times)
+    try {
+      return await page.tap(await named(page, text));
+    } catch (error) {
+      if (times === 5)
+        throw error;
+      await sleep(100);
+    }
+}
+
+/** Lets a browser in, with the code of the TV, up to its first page */
+async function enters(far, page, level = 2, start = 'Start') {
+  far.kodi('window');
+  const secret = (await far.expect('secret ')).split(' ')[1];
+  await page.go(`${URL_}#${Buffer.from(secret, 'hex').toString('base64url')}`);
+  check(await phase(page, 'number'), 'in: the page shows the number');
+  const ask = (await far.expect('ask ') || '0 0 0').split(' '), shown = await page.text('.code');
+  check(shown?.replace(' ', '') === ask[2], `in: the same number on both: ${shown}, ${ask[2]}`);
+  far.kodi(`answer ${ask[1]} ${level}`);
+  check(await phase(page, 'welcome'), 'in: it says so');
+  await press(page, start);
+  check(await phase(page, 'in'), 'in: the page');
+  far.phone = ask.slice(4).join(' ');
+  return page;
+}
+/** The last one of the list of phones, as Kodi calls it */
+const id = async far => {
+  far.kodi('phones');
+  const [, pub] = (await far.expect('phones ')).split('|').filter(l => l.startsWith('phone ')).at(-1).split(' ');
+  return createHash('sha256').update('hades-web phone').update(Buffer.from(pub, 'hex')).digest('hex').slice(0, 32);
+};
+const OPS = {1: 'up', 2: 'down', 3: 'left', 4: 'right', 5: 'ok', 6: 'back', 7: 'home', 8: 'options', 9: 'info', 16: 'playpause', 17: 'stop',
+  18: 'seekby', 19: 'seekto', 20: 'chapter', 32: 'volumeby', 33: 'volumeto', 34: 'mute', 48: 'text', 49: 'textdone', 64: 'cover'};
+/** The orders that came to the player in a while, without those for the picture: [['up'], ['seekby', -10], ['text', 'a']] */
+async function orders(far, ms = 350) {
+  await sleep(ms);
+  return far.lines.splice(0).filter(l => l.startsWith('order ')).map(l => {
+    const [, op, number, text] = l.split(' '), name = OPS[op];
+    return name.startsWith('text') ? [name, Buffer.from(text, 'hex').toString()] : /by$|to$|chapter/.test(name) ? [name, +number] : [name];
+  }).filter(o => o[0] !== 'cover');
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+async function does(far, what, wait, doing, ms) {
+  far.lines.length = 0;
+  await doing();
+  const came = await orders(far, ms);
+  check(typeof wait === 'function' ? wait(came) : same(came, wait), `${what}: ${JSON.stringify(came)}`);
+}
+
+// ------------------------------------------------------------------------------- the scenarios
+const SCENARIOS = {
+  async in(far, browser) {
+    const page = await browser.page();
+    // who only wrote the address, with nobody at the TV
+    await page.go(URL_);
+    check(await phase(page, 'closed'), 'in: closed while nobody opens it on the TV');
+    await page.shot(join(pictures, 'closed.png'));
+    far.kodi('window');
+    await far.expect('secret ');
+    await press(page, 'It is on the TV now');
+    check(await phase(page, 'number'), 'in: by the address too');
+    await page.shot(join(pictures, 'number.png'));
+    const ask = (await far.expect('ask ')).split(' ');
+    check(ask[3] === 'address' && ask.slice(4).join(' ') === 'Android phone, Chrome', `in: what the TV says of it: ${ask.join(' ')}`);
+    far.kodi(`answer ${ask[1]} 0`);
+    check(await phase(page, 'no'), 'in: a no');
+    check(await page.run('localStorage.getItem("hades-web")') === null, 'in: after a no nothing is kept');
+    await enters(far, page);
+    check(await page.run('location.href') === URL_, 'in: the code is not left in the address');
+    check(await page.run(`document.querySelector('[data-tab=remote]').getAttribute('aria-current')`) === 'page', 'in: a remote control begins in the remote');
+    // and again: with no question
+    await page.go('about:blank');
+    await page.go(URL_);
+    check(await phase(page, 'in'), 'in: the next time it opens straight away');
+    // a code that is not of the window that is open
+    const other = await browser.page();
+    await other.go(`${URL_}#${Buffer.alloc(16, 7).toString('base64url')}`);
+    check(await phase(other, 'closed'), 'in: the code of another day');
+    check(other.files.concat(page.files).every(f => f.startsWith(URL_) || f.startsWith('blob:') || f.startsWith('about:')),
+      `in: it asks nobody else for anything: ${other.files.concat(page.files).find(f => !f.startsWith(URL_))}`);
+    return [page, other];
+  },
+
+  async now(far, browser) {
+    const page = await enters(far, await browser.page());
+    film(far);
+    await page.tap('[data-tab=now]');
+    check(await page.until(`document.querySelector('.hero h1')?.textContent === 'First light'`), 'now: the film');
+    check(await page.text('.hero .soft') === '2025 · Chapter 4, A light far out', `now: its chapter: ${await page.text('.hero .soft')}`);
+    check(await page.run(`document.querySelectorAll('.track .bar > *').length`) === 6, 'now: a piece of the bar for each chapter');
+    check(await page.until(`document.querySelector('img.art')?.naturalWidth === 480`), 'now: its picture');
+    const [at, left] = await page.run(`[...document.querySelectorAll('.times span')].map(s => s.textContent)`);
+    check(/^1:1(7:59|8:0[0-4])$/.test(at), `now: where it is: ${at}`);
+    check(await page.until(`document.querySelector('.times span').textContent !== '${at}'`, 2500), 'now: the time goes on by itself');
+    check(/^48 min · ends at \d?\d:\d\d$/.test(left), `now: what is left: ${left}`);
+    check(await page.text('.story .say') === 'Your TV is getting Dolby Vision, as it is in the film.', `now: what the TV gets: ${await page.text('.story .say')}`);
+    await page.shot(join(pictures, '390-now.png'));
+    await does(far, 'now: pause', [['playpause']], () => page.tap(button('Pause')));
+    await does(far, 'now: back and forward', [['seekby', -10], ['seekby', 10]], async () => {
+      await page.tap(button('Back 10 seconds'));
+      await sleep(80);
+      await page.tap(button('Forward 10 seconds'));
+    });
+    await does(far, 'now: chapters', [['chapter', -1], ['chapter', 1]], async () => {
+      await page.tap(button('Previous chapter'));
+      await sleep(80);
+      await page.tap(button('Next chapter'));
+    });
+    await does(far, 'now: a finger on the time', o => o.length === 1 && o[0][0] === 'seekto' && Math.abs(o[0][1] - 1887) < 40, async () => {
+      const from = await page.at('.track', 0.62), to = await page.at('.track', 0.25);
+      await page.drag([from], [to]);
+    });
+    check(/^3[01]:/.test(await page.text('.times span')), `now: it is there at once: ${await page.text('.times span')}`);
+    await does(far, 'now: the volume', o => o.length > 0 && o.every(q => q[0] === 'volumeto') && Math.abs(o.at(-1)[1] - 30) < 4, async () => {
+      const from = await page.at('#volume', 0.6), to = await page.at('#volume', 0.3);
+      await page.drag([from], [to]);
+    });
+    await does(far, 'now: stop', [['stop']], () => press(page, 'StopAnd go back to where you were on the TV'));
+    // what it is told changes what it shows
+    far.tell('out', 1, {...OUT, signal: 'pq'});
+    check(await page.until(`document.querySelector('.story .say').textContent === 'This film is in Dolby Vision, and your TV is getting HDR10.'`),
+      'now: what the TV gets when it is something else');
+    await press(page, 'Show the figures');
+    check((await page.text('#facts'))?.includes('3840 × 2160, 23.976 Hz'), 'now: the figures');
+    far.tell('vol', 1, {form: 'theirs', muted: false});
+    check(await page.until(`document.querySelector('.volume .small:not([hidden])')?.textContent.startsWith('The sound leaves whole')`) &&
+      await page.run(`document.querySelector('#volume').offsetParent === null`), 'now: a volume that is not the player\'s');
+    far.tell('now', 1, {...FILM, s: 'pause', speed: 0, t: 60000});
+    check(await page.until(`document.querySelector('.times span').textContent === '1:00' && document.querySelector('${button('Play')}')`), 'now: paused');
+    await sleep(1200);
+    check(await page.text('.times span') === '1:00', 'now: paused, the time stands still');
+    idle(far);
+    check(await page.until(`document.querySelector('.hero h1').textContent === 'Nothing is playing'`), 'now: nothing');
+    await sleep(100);
+    await page.shot(join(pictures, '390-now-nothing.png'));
+    return [page];
+  },
+
+  async remote(far, browser) {
+    const page = await enters(far, await browser.page());
+    idle(far);
+    check(await page.until(`document.querySelector('.focus b')?.textContent === 'Films'`), 'remote: what is chosen on the TV');
+    check(await page.text('.focus small') === 'On the TV: Home', 'remote: and where');
+    await page.shot(join(pictures, '390-remote.png'));
+    await does(far, 'remote: the keys of the disc', [['up'], ['right'], ['down'], ['left'], ['ok']], async () => {
+      for (const what of ['.hub .u', '.hub .r', '.hub .d', '.hub .l', '.hub .o']) {
+        await page.tap(what);
+        await sleep(60);
+      }
+    });
+    await does(far, 'remote: the keys', [['back'], ['home'], ['options'], ['info'], ['mute']], async () => {
+      for (const what of ['Back', 'Home', 'Options', 'Info', 'Mute']) {
+        await press(page, what);
+        await sleep(60);
+      }
+    });
+    const middle = await page.at('.disc');
+    await does(far, 'remote: a finger over the disc', [['right'], ['right']], () =>
+      page.drag([middle], [[middle[0] + 90, middle[1] + 6]], {ms: 25}));
+    await does(far, 'remote: held', o => o.length >= 3 && o.length <= 12 && o.every(q => q[0] === 'down'), async () => {
+      const at = await page.at('.hub .d', 0.5, 0.7);
+      await page.touch('touchStart', [at]);
+      await sleep(1000);
+      await page.touch('touchEnd', []);
+    });
+    await does(far, 'remote: louder and softer', [['volumeby', 2], ['volumeby', -2]], async () => {
+      await page.tap('.volk.b');
+      await sleep(80);
+      await page.tap('.volk.a');
+    });
+    await does(far, 'remote: the ring turns the volume', o => o.length > 1 && o.every(q => q[0] === 'volumeto') && o.at(-1)[1] > 60 && o.at(-1)[1] < 80,
+      async () => {
+        // from 40 (where it begins) a third of the way more round the ring
+        const points = [], [x, y] = middle, r = await page.run(`document.querySelector('.disc').offsetWidth * 150 / 320`);
+        for (let v = 0.4; v <= 0.7; v += 0.02) {
+          const a = (135 + 270 * v) * Math.PI / 180;
+          points.push([x + r * Math.cos(a), y + r * Math.sin(a)]);
+        }
+        await page.touch('touchStart', [points[0]]);
+        for (const p of points) {
+          await page.touch('touchMove', [p]);
+          await sleep(20);
+        }
+        await page.touch('touchEnd', []);
+      });
+    // a window of the settings: it says why, and the way out works
+    far.tell('focus', 2, {window: 'Settings', text: 'System', full: false, needs: 4, question: false});
+    far.kodi('front 10004');
+    check(await page.until(`document.querySelector('.focus b').textContent.startsWith('It needs a phone that may administer')`), 'remote: in the settings');
+    await does(far, 'remote: in the settings', [['down']], () => page.tap('.hub .d'));
+    check(await page.until(`document.querySelector('#say.on')?.textContent.startsWith('The settings need')`), 'remote: why it does nothing there');
+    await page.shot(join(pictures, '390-remote-settings.png'));
+    far.tell('vol', 1, {form: 'theirs', muted: false});
+    check(await page.until(`document.querySelector('.disc .vols').textContent === 'Volume: on the TV or the sound bar'`) &&
+      await page.run(`[...document.querySelectorAll('.keys button')].find(b => b.textContent === 'Mute').disabled`), 'remote: a volume that is not the player\'s');
+    far.tell('focus', 2, {window: 'Hades', text: '', full: false, needs: 2, question: true});
+    check(await page.until(`document.querySelector('.focus b').textContent === 'Only the remote of the TV can answer this'`), 'remote: the question of the TV');
+    return [page];
+  },
+
+  async write(far, browser) {
+    const page = await enters(far, await browser.page());
+    idle(far);
+    far.kodi('front 10000,10103 keyboard');
+    far.tell('ask', 2, {id: 7, kind: 'text', head: 'Search', text: 'fi'});
+    check(await page.until(`document.activeElement?.matches('.sheet input') && document.activeElement.value === 'fi'`), 'write: it opens by itself, ready');
+    await does(far, 'write: each letter', o => o.length >= 1 && o.every(q => q[0] === 'text') && o.at(-1)[1] === 'first ñ', async () => {
+      for (const c of ['r', 's', 't', ' ', 'ñ']) {
+        await page.type(c);
+        await sleep(70);
+      }
+    });
+    await page.shot(join(pictures, '390-write.png'));
+    far.tell('ask', 2, {id: 7, kind: 'text', head: 'Search', text: 'from the TV'});
+    check(await page.until(`document.querySelector('.sheet input').value === 'from the TV'`, 3000) ||
+      await page.run(`document.querySelector('.sheet input').value === 'first ñ'`), 'write: who writes on the TV');
+    await does(far, 'write: done', o => o.at(-1)?.[0] === 'textdone' && o.at(-1)[1].length > 0, () => press(page, 'Done'));
+    check(await page.until(`!document.querySelector('.sheet')`), 'write: it goes when it is done');
+    far.tell('ask', 2, {id: 8, kind: 'password', head: 'Password', text: ''});
+    check(await page.until(`document.querySelector('.sheet input')?.type === 'password'`), 'write: a password is not shown');
+    await page.tap('.sheet [role=switch]');
+    check(await page.run(`document.querySelector('.sheet input').type`) === 'text', 'write: unless one asks to see it');
+    await page.tap(button('Close'));
+    check(await page.until(`!document.querySelector('.sheet')`), 'write: closed here');
+    await sleep(700);
+    check(await page.run(`!document.querySelector('.sheet')`), 'write: closed here, it does not come back');
+    await press(page, 'Keyboard');
+    check(await page.until(`document.querySelector('.sheet input')`), 'write: until one asks for it');
+    far.tell('ask', 2, null);
+    check(await page.until(`!document.querySelector('.sheet')`), 'write: and it goes when the TV asks for nothing');
+    await sleep(100);
+    await press(page, 'Keyboard');
+    check(await page.until(`document.querySelector('#say.on')?.textContent.startsWith('The TV is not asking')`), 'write: nothing to write');
+    return [page];
+  },
+
+  async dark(far, browser) {
+    const page = await enters(far, await browser.page());
+    film(far);
+    await sleep(200);
+    await press(page, 'In the dark');
+    check(await page.until(`document.querySelector('.dark')`), 'dark: it opens');
+    await page.shot(join(pictures, '390-dark.png'));
+    const x = 195, y = 420;
+    await does(far, 'dark: a tap', [['ok']], async () => {
+      await page.touch('touchStart', [[x, y]]);
+      await page.touch('touchEnd', []);
+    });
+    await does(far, 'dark: a swipe', [['down']], () => page.drag([[x, y]], [[x + 4, y + 60]]));
+    await does(far, 'dark: a long one', [['left'], ['left'], ['left']], () => page.drag([[x + 100, y]], [[x - 80, y]], {ms: 30}));
+    await does(far, 'dark: two fingers', o => o.length > 0 && o.every(q => q[0] === 'volumeby' && q[1] > 0) && o.reduce((n, q) => n + q[1], 0) === 6,
+      () => page.drag([[x - 40, y], [x + 40, y]], [[x - 40, y - 90], [x + 40, y - 90]], {ms: 30}));
+    check(/^Volume \d+$/.test(await page.text('.dark .big')), `dark: it says the volume: ${await page.text('.dark .big')}`);
+    await does(far, 'dark: a tap of two', [['playpause']], async () => {
+      await page.touch('touchStart', [[x - 40, y], [x + 40, y]]);
+      await sleep(40);
+      await page.touch('touchEnd', []);
+    });
+    await does(far, 'dark: held', [['options']], async () => {
+      await page.touch('touchStart', [[x, y]]);
+      await sleep(900);
+      await page.touch('touchEnd', []);
+    });
+    far.tell('focus', 2, HOME);
+    check(await page.until(`document.querySelector('.dark .big').textContent === 'Films'`), 'dark: what is chosen now');
+    // the TV asks for a text: it is written, and it is dark again
+    far.kodi('front 10000,10103 keyboard');
+    far.tell('ask', 2, {id: 3, kind: 'text', head: 'Search', text: ''});
+    check(await page.until(`document.querySelector('.sheet input') && !document.querySelector('.dark')`), 'dark: the TV asks for a text');
+    far.tell('ask', 2, null);
+    check(await page.until(`document.querySelector('.dark') && !document.querySelector('.sheet')`), 'dark: and it is dark again after');
+    await sleep(300);
+    await press(page, 'Leave the dark');
+    check(await page.until(`!document.querySelector('.dark') && !document.getElementById('app').inert`), 'dark: out');
+    return [page];
+  },
+
+  async lost(far, browser) {
+    const page = await enters(far, await browser.page());
+    film(far);
+    await sleep(200);
+    far.say('porter off');
+    check(await page.until(`document.querySelector('.lost:not([hidden])')?.textContent.startsWith('Looking for Hades')`, 6000), 'lost: it says so');
+    await page.shot(join(pictures, '390-lost.png'));
+    const before = await page.run(`document.querySelector('.focus b').textContent`);
+    check(before === 'First light', 'lost: what there was is still there');
+    far.say('porter on');
+    check(await page.until(`document.querySelector('.lost[hidden]')`, 9000), 'lost: it comes back by itself');
+    await does(far, 'lost: and works', [['up']], () => page.tap('.hub .u'));
+    // the same phone in another window: the oldest of three gives way
+    const two = await browser.page({context: page.context}), three = await browser.page({context: page.context});
+    await two.go(URL_);
+    check(await phase(two, 'in'), 'lost: a second window');
+    await three.go(URL_);
+    check(await phase(three, 'in'), 'lost: a third window');
+    check(await phase(page, 'other'), 'lost: the first one gives way');
+    // taken off the list on the TV
+    far.kodi(`remove ${await id(far)}`);
+    check(await phase(three, 'removed') && await phase(two, 'removed'), 'lost: taken off the list');
+    check(await three.run('localStorage.getItem("hades-web")') === null, 'lost: and nothing is kept');
+    await three.shot(join(pictures, 'removed.png'));
+    return [page, two, three];
+  },
+
+  async leaves(far, browser) {
+    const page = await enters(far, await browser.page());
+    idle(far);
+    await sleep(100);
+    await page.tap('.head button');
+    await page.shot(join(pictures, '390-about.png'));
+    await press(page, 'LanguageEnglish');
+    await press(page, 'Español');
+    check(await page.until(`document.documentElement.lang === 'es-ES' && document.querySelector('.tabs [data-tab=remote]').textContent === 'Mando'`),
+      'leaves: another language at once');
+    await page.tap('.head button');
+    await press(page, 'IdiomaEspañol');
+    await page.shot(join(pictures, '390-languages.png'));
+    await press(page, 'English');
+    await page.tap('.head button');
+    await press(page, 'Take this phone off the TV');
+    check(await page.run(`!!document.querySelector('.sheet')`), 'leaves: it asks first');
+    await press(page, 'Press again to take it off');
+    check(await phase(page, 'left'), 'leaves: out');
+    far.kodi('phones');
+    check(!(await far.expect('phones ')).includes('|phone '), 'leaves: it is not on the list of the TV');
+    check(await page.run('localStorage.getItem("hades-web")') === null, 'leaves: nothing is kept');
+    return [page];
+  },
+
+  async guest(far, browser) {
+    const page = await enters(far, await browser.page(), 1);
+    film(far);
+    check(await page.until(`document.querySelector('main.now .hero h1')?.textContent === 'First light'`), 'guest: what plays');
+    check(await page.run(`!document.querySelector('.tabs, [data-tab=remote]') && !document.querySelector('${button('Back 10 seconds')}')`),
+      'guest: only what a guest may');
+    check(/^You can pause and change the volume\. This permission ends tomorrow at \d?\d:\d\d\.$/.test(await page.text('.note span')),
+      `guest: until when: ${await page.text('.note span')}`);
+    await page.shot(join(pictures, '390-guest.png'));
+    await does(far, 'guest: pause', [['playpause']], () => page.tap(button('Pause')));
+    await does(far, 'guest: the time does not move', [], async () => page.drag([await page.at('.track', 0.6)], [await page.at('.track', 0.2)]));
+    check(await page.run(`document.querySelector('.track').getAttribute('aria-disabled')`) === 'true' && /^1:1[78]:/.test(await page.text('.times span')),
+      'guest: nor does it look as if it did');
+    // more permission, from the TV: the page has more at once
+    far.kodi(`level ${await id(far)} 2`);
+    check(await page.until(`document.querySelector('[data-tab=remote]')`), 'guest: more permission shows at once');
+    return [page];
+  },
+
+  async keyboard(far, browser) {
+    const page = await enters(far, await browser.page({width: 1440, height: 900, touch: false, scale: 1}));
+    film(far);
+    await sleep(200);
+    await page.shot(join(pictures, '1440-remote.png'));
+    const type = async (...keys) => {
+      for (const k of keys) {
+        await page.key(k);
+        await sleep(60);
+      }
+    };
+    await does(far, 'keyboard: the arrows, in the remote', [['up'], ['down'], ['left'], ['right'], ['ok'], ['back']], () =>
+      type('ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter', 'Backspace'));
+    await does(far, 'keyboard: the rest', [['home'], ['options'], ['info'], ['playpause'], ['playpause'], ['seekby', -10], ['seekby', 10], ['volumeby', 2],
+      ['volumeby', -2], ['mute']], () => type('h', 'c', 'i', 'k', ' ', 'j', 'l', '+', '-', 'm'), 500);
+    await does(far, 'keyboard: a mouse over the disc', [['right']], () => page.click('.hub .o', 48));
+    await page.click('.rail [data-tab=now]');
+    check(await page.until(`document.querySelector('main.now')`), 'keyboard: the other section');
+    check(await page.run(`!!document.querySelector('.dock .disc')`), 'keyboard: the remote stays beside it');
+    await sleep(200);
+    await page.shot(join(pictures, '1440-now.png'));
+    await does(far, 'keyboard: the arrows are of the page there', [], () => type('ArrowDown'));
+    await type('?');
+    check(await page.until(`document.querySelector('.sheet .keysl')`), 'keyboard: the list of the keys');
+    await page.shot(join(pictures, '1440-about.png'));
+    await does(far, 'keyboard: nothing goes through a panel', [], () => type('k', 'h'));
+    await type('Escape');
+    check(await page.until(`!document.querySelector('.sheet')`), 'keyboard: Escape closes it');
+    return [page];
+  },
+
+  /** A section only for a wide screen, in a file of its own: a phone neither has it nor downloads it */
+  async wide(far, browser) {
+    const list = readFileSync(join(tree, 'sections.js'), 'utf8').replace('\n];',
+      `\n  {id: 'bench', name: 'tv', icon: 'screen', level: 2, wide: true, load: () => import('./bench.js')},\n];`);
+    far.say('porter off');
+    far.file('page/sections.js', list);
+    far.file('page/bench.js', `import {el} from './dom.js';\nexport default () => ({node: el('div', {class: 'bench', text: 'a wide one'}), update() {}});\n`);
+    far.say('porter on');
+    await sleep(300);
+    const phone = await enters(far, await browser.page());
+    check(await phone.run(`!document.querySelector('[data-tab=bench]')`) && !phone.files.some(f => f.includes('bench')), 'wide: a phone does not get it');
+    const desk = await enters(far, await browser.page({width: 1440, height: 900, touch: false, scale: 1}));
+    check(!desk.files.some(f => f.includes('bench')), 'wide: nor a computer, before it is opened');
+    film(far);
+    await desk.run(`localStorage.setItem('hades-web-section', 'now')`);
+    await desk.go(URL_);
+    // (in one as soon as in the other: the next news would put it there too, but a film that is paused brings none)
+    check(await desk.run(`new Promise(done => {
+      const look = () => {
+        const one = document.querySelector('.hero .art:not([hidden])'), other = document.querySelector('.dock .focus img');
+        one || other ? done(!!one && !!other) : requestAnimationFrame(look);
+      };
+      setTimeout(() => done(false), 5000);
+      look();
+    })`), 'wide: the picture of what plays, in both places at once');
+    await desk.click('[data-tab=bench]');
+    check(await desk.until(`document.querySelector('.bench')?.textContent === 'a wide one'`), 'wide: opened');
+    await desk.size(820, 1180, false);
+    check(await desk.until(`!document.querySelector('.bench') && document.querySelector('main.now, main.remote')`), 'wide: made narrow, another takes its place');
+    return [phone, desk];
+  },
+
+  /** Every page at every size, in every language and in one that is written the other way with long words: all of it fits */
+  async sizes(far, browser) {
+    const codes = readdirSync(join(tree, 'lang')).filter(f => f !== 'index.json').map(f => f.slice(0, -5));
+    const english = JSON.parse(readFileSync(join(tree, 'lang/en_gb.json'), 'utf8')), index = JSON.parse(readFileSync(join(tree, 'lang/index.json'), 'utf8'));
+    const longer = Object.fromEntries(Object.entries(english).map(([k, text]) => [k, text.replace(/(^|[\s·])([\p{L}“”]+)/gu,
+      (_, a, w) => a + '\u05d0'.repeat(Math.ceil(w.length * 1.4)))]));
+    far.say('porter off');
+    far.file('page/lang/he_il.json', JSON.stringify(longer));
+    far.file('page/lang/index.json', JSON.stringify([...index, {code: 'he_il', name: 'Longer', rtl: true}]));
+    far.say('porter on');
+    await sleep(300);
+    film(far);
+    const page = await enters(far, await browser.page()), long = 'The Extraordinarily Long Voyage of the Lighthouse Keeper and Her Three Unforgettable Dogs';
+    for (const [width, height, touch] of [[360, 640, true], [390, 844, true], [844, 390, true], [820, 1180, true], [1440, 900, false]]) {
+      await page.size(width, height, touch, touch ? 2 : 1);
+      for (const code of [...codes, 'he_il'])
+        for (const [name, tab, more] of [['now', 'now'], ['remote', 'remote'], ['long', 'now', {...FILM, title: long, more: 'A film with a long line under its title, 2025'}]]) {
+          if (name === 'long' && code !== 'en_gb' && code !== 'he_il')
+            continue;
+          await page.run(`localStorage.setItem('hades-web-language', '${code}'), localStorage.setItem('hades-web-section', '${tab}')`);
+          far.tell('now', 1, more || FILM);
+          await page.go(URL_);
+          const what = `sizes: ${width} x ${height}, ${code}, ${name}`;
+          if (!check(await phase(page, 'in') && await page.until(`document.querySelector('main.${tab}') && document.fonts.status === 'loaded'`), `${what}: it opens`))
+            continue;
+          await sleep(250);
+          check(tab === 'remote' || await page.until(`document.querySelector('.hero .art:not([hidden])')?.complete`), `${what}: its picture`);
+          check(await page.run(`document.documentElement.dir`) === (code === 'he_il' ? 'rtl' : 'ltr'), `${what}: its side`);
+          const out = await page.run(`(() => {
+            const bad = [], root = document.documentElement, w = root.clientWidth;
+            if (root.scrollWidth > w) bad.push('the page is ' + root.scrollWidth + ' wide');
+            const s0 = e => getComputedStyle(e).display !== 'inline';
+            const shown = e => e.offsetParent && getComputedStyle(e).visibility !== 'hidden' && !e.closest('.sr, [hidden]');
+            for (const e of document.querySelectorAll('#app button, #app h1, #app h2, #app p, #app b, #app small, #app dd, #app dt, #app span')) {
+              if (!shown(e) || !e.textContent.trim()) continue;
+              const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+              if (r.width && (r.left < -1 || r.right > w + 1)) bad.push('out: ' + e.className + ' ' + e.textContent.slice(0, 30));
+              if (e.scrollWidth > e.clientWidth + 1 && s.overflow !== 'visible' && s.textOverflow !== 'ellipsis' && !s.webkitLineClamp.match(/\\d/) && s.display !== 'inline')
+                bad.push('cut: ' + e.className + ' ' + e.textContent.slice(0, 30));
+            }
+            for (const box of document.querySelectorAll('.keys, .trans, .tabs')) {
+              const kids = [...box.children].filter(shown).map(k => k.getBoundingClientRect());
+              kids.forEach((a, i) => kids.slice(i + 1).forEach(b => {
+                if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) bad.push('one over another in ' + box.className);
+              }));
+              for (const k of [...box.querySelectorAll('button')].filter(shown)) {
+                const s = k.querySelector('span:not(.i)');
+                if (s && s.scrollWidth > s.clientWidth + 1 && document.documentElement.dir !== 'rtl') bad.push('its name is cut: ' + s.textContent);
+                if (s && (s.getBoundingClientRect().left < k.getBoundingClientRect().left - 1 || s.getBoundingClientRect().right > k.getBoundingClientRect().right + 1))
+                  bad.push('wider than its key: ' + s.textContent);
+              }
+            }
+            for (const e of [...document.querySelectorAll('#app [dir=auto]')].filter(e => shown(e) && e.textContent && e.clientWidth && getComputedStyle(e).textAlign !== 'center')) {
+              const range = document.createRange(), r = e.getBoundingClientRect(), rtl = root.dir === 'rtl' && !e.closest('[dir=ltr]');
+              range.selectNodeContents(e);
+              const t = range.getBoundingClientRect();
+              if (e.children.length === 0 && s0(e) && (rtl ? r.right - t.right : t.left - r.left) > 3) bad.push('not where the page begins: ' + e.textContent.slice(0, 30));
+            }
+            const art = document.querySelector('.hero .art:not([hidden])'), sys = document.querySelector('.head .sys');
+            if (art && sys && shown(sys) && innerWidth > innerHeight) {
+              const a = art.getBoundingClientRect(), b = sys.getBoundingClientRect();
+              if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) bad.push('the picture under a button');
+            }
+            for (const b of [...document.querySelectorAll('#app button')].filter(shown)) {
+              const r = b.getBoundingClientRect();
+              if (r.width < 40 || r.height < 40) bad.push('small for a finger: ' + (b.ariaLabel || b.textContent) + ' ' + Math.round(r.width) + ' x ' + Math.round(r.height));
+            }
+            return [...new Set(bad)];
+          })()`);
+          check(out.length === 0, `${what}: ${out.join('; ')}`);
+          if (['en_gb', 'he_il', 'es_es'].includes(code))
+            await page.shot(join(pictures, `${width}-${name}-${code}.png`));
+        }
+    }
+    return [page];
+  },
+};
+
+// ------------------------------------------------------------------------------- the other direction
+/** name: [scenario, file, text, in its place, a check that must fail] */
+const MUTANTS = {
+  'code-stays': ['in', 'enter.js', `history.replaceState(null, '', location.pathname);`, '', /the code is not left/],
+  'kept-after-no': ['in', 'link.js', `const mine = ++turn;\n  trying = null;`, `const mine = ++turn;\n  trying = null;\n  keep({own: random(32), kodi: random(32)});`,
+    /after a no nothing is kept/],
+  'other-number': ['in', 'channel.js', 'commitment', 'Commitment', /./],
+  'still-kept': ['lost', 'link.js', `if (bye === 'removed' || bye === 'ended' || bye === 'left')\n      keep(null);`, '', /and nothing is kept/],
+  'no-return': ['lost', 'link.js', `await pause(WAITS[tries]);`, `return;`, /it comes back by itself/],
+  'no-clock': ['now', 'link.js', '(performance.now() - skew - now.at) * now.speed', '0 * skew', /the time goes on by itself/],
+  'one-bar': ['now', 'now.js', `state.marks?.length > 1`, `false`, /a piece of the bar for each chapter/],
+  'swipe-taps': ['keyboard', 'remote.js', `if (performance.now() - swiped < 350)`, `if (false)`, /a mouse over the disc/],
+  'dark-taps': ['dark', 'dark.js', `} else if (!n && !held && q.type === 'pointerup')`, `} else if (q.type === 'pointerup')`, /dark: a swipe|dark: held/],
+  'password-shown': ['write', 'write.js', `type: hidden ? 'password' : 'text'`, `type: 'text'`, /a password is not shown/],
+  'guest-moves': ['guest', 'now.js', `const may = () => level() >= 2 && state.now?.seek;`, `const may = () => state.now?.seek;`, /nor does it look as if it did/],
+  'through-panel': ['keyboard', 'remote.js', `level() >= least && !covered()`, `level() >= least`, /nothing goes through a panel/],
+  'wide-everywhere': ['wide', 'page.js', `(!s.wide || wide.matches)`, `true`, /a phone does not get it/],
+  'one-picture': ['wide', 'link.js', `mine.tell.forEach(tell => tell());`, `[...mine.tell].slice(0, 1).forEach(tell => tell());`, /in both places at once/],
+  'inline-style': ['now', 'dom.js', `const node = document.createElement(tag);`, `const node = document.createElement(tag);\n  node.setAttribute('style', 'top:0');`, /errors: /],
+  'no-wrap': ['sizes', 'page.css', `.keys button{min-height:62px;`, `.keys button{min-height:62px;min-width:140px;`, /sizes: /],
+};
+
+const browser = new Browser(program);
+async function run(name, change) {
+  const seen = failed.length;
+  let far;
+  for (let times = 1; ; ++times)
+    try {
+      far = new Far(command);
+      await far.listen();
+      break;
+    } catch (error) {
+      // (not of the page: a machine that is busy; it is not counted either way)
+      far.close();
+      console.log(`again: ${error.message}`);
+      if (times === 5)
+        throw error;
+    }
+  try {
+    browser.reach(far.port);
+    for (const file of readdirSync(tree, {recursive: true, withFileTypes: true}).filter(f => f.isFile())) {
+      const path = join(file.parentPath, file.name).slice(tree.length + 1).replaceAll('\\', '/');
+      let data = readFileSync(join(tree, path));
+      if (change?.[1] === path) {
+        const text = data.toString();
+        if (text.split(change[2]).length !== 2)
+          throw new Error(`the text of the mutant is not there once: ${change[2]}`);
+        data = Buffer.from(text.replace(change[2], () => change[3]));
+      }
+      far.file(`page/${path}`, data);
+    }
+    far.file('cover.jpg', await cover(browser));
+    far.kodi('cover @FAR/cover.jpg');
+    far.say('porter on');
+    await sleep(300);
+    for (const page of await SCENARIOS[name](far, browser))
+      check(page.errors.length === 0 || (name === 'lost' && page.errors.every(e => /ERR_|status of 50\d/.test(e))), `errors: ${name}: ${page.errors.slice(0, 3).join(' | ')}`);
+  } catch (error) {
+    check(false, `${name}: ${error.message}`);
+  }
+  far.close();
+  return failed.slice(seen);
+}
+
+await browser.ready();
+if (wanted[0] === 'mutants') {
+  quiet = true;
+  let bad = 0;
+  for (const [name, change] of Object.entries(MUTANTS).filter(m => wanted.length < 2 || wanted.includes(m[0]))) {
+    const own = await run(change[0], change), good = own.some(f => change[4].test(f)) && !own.some(f => /the text of the mutant|the far side/.test(f));
+    bad += !good;
+    console.log(`${good ? 'caught' : 'FAIL: NOT CAUGHT'}: ${name}: ${own.slice(0, 2).join(' / ').slice(0, 260)}`);
+  }
+  console.log(`${bad ? 'FAILED' : 'PASSED'}: ${bad} mutants not caught of ${wanted.length < 2 ? Object.keys(MUTANTS).length : wanted.length - 1}`);
+  failed = Array(bad);
+} else {
+  for (const name of wanted.length ? wanted : Object.keys(SCENARIOS)) {
+    const before = checks, own = await run(name);
+    console.log(`${name}: ${own.length} failed of ${checks - before} checks`);
+  }
+  console.log(`${failed.length ? 'FAILED' : 'PASSED'}: ${failed.length} failed of ${checks} checks`);
+}
+await browser.close();
+process.exit(failed.length ? 1 : 0);

@@ -1,0 +1,283 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# run-hades-web.sh: the page for a phone, on Kodi's side (xbmc/network/hadesweb), built with the address and undefined
+# behaviour sanitizers against the OpenSSL of the image:
+#   core      the key agreement, the handshakes, the orders, the table of what each permission may do in each window
+#             (every window of WindowIDs.h has to be in it), the end of a permission, the file of the phones
+#             (tests/core_test.cpp); and the places of Kodi where what has no window is refused (tests/guards_check.py)
+#   channel   Kodi's service on its local socket against phones of another reading of the protocol, written with
+#             python3-cryptography (tests/phone.py): letting one in and all that has to go wrong with it, orders, what
+#             is played back or changed, a phone taken off (tests/channel_test.py)
+#   fuzz      packets of real phones, changed, cut, mixed and twice, and noise (tests/fuzz_test.cpp)
+#   porter    the program that answers the browsers (packages/mediacenter/hades-web) in a network of its own, between
+#             Kodi's service and phones: who is answered, what is served, the limits (tests/porter_test.py); with the
+#             sanitizers, and as the product, with its filter
+#   confine   what that program could still do if somebody took it over: nothing (tests/confine_test.py)
+#   page      the files of the page: its texts in every language, nothing that its own policy would refuse or that makes
+#             a page out of a text (tests/page/page_check.py); and it leaves in $REGRESS_WORK/hades-web/far what
+#             tests/page/page_test.mjs needs to use the page in a browser, which the bench does not have (below)
+#   units     the units of systemd: systemd-analyze reads them without a word, and what they leave open
+# and each with the mutants of mutants.py, which must fail.
+# usage: run-hades-web.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh; REGRESS_LE_BUILD: OpenSSL)
+# Nothing of it listens in a network. Writes only under $REGRESS_WORK/hades-web.
+#
+# Not a stage: the page in a browser, against the porter and Kodi's service that the stage page left built, from any
+# machine with Node.js 22 or later and Edge, Chrome or Chromium that can start a command here:
+#   node tests/page/crypto_test.mjs <noble.js>
+#   node tests/page/page_test.mjs <browser> <folder for its pictures> [mutants] [<name>...] -- <command that runs here>
+#     unshare -rn python3 -B <this folder>/tests/page/far.py $REGRESS_WORK/hades-web/far
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/../lib/regress.sh"
+: "${REGRESS_KODI_GIT:?set REGRESS_KODI_GIT}" "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD}"
+rg_init hades-web
+K=$RG_W/kodi
+S=$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr
+ROUNDS=${REGRESS_WEB_ROUNDS:-200000}
+H=xbmc/network/hadesweb
+
+# Kodi's side at the ref, and OpenSSL's headers alone (not the others of the sysroot)
+prepare() {
+  rg_fresh "$K" "$RG_W/ssl"
+  # shellcheck disable=SC2046
+  git -C "$REGRESS_KODI_GIT" archive "$REGRESS_KODI_REF" $H xbmc/guilib/WindowIDs.h \
+    $($RG_PY "$HERE/tests/guards_check.py" - files) | tar -x -C "$K" &&
+    cp -r "$S/include/openssl" "$RG_W/ssl/" && cp "$S/lib/libcrypto.a" "$RG_W/ssl/"
+}
+
+# build <tree> <out> <test>...: the objects of a tree and the programs of the tests
+build() {
+  local T=$1 O=$2 f t
+  shift 2
+  mkdir -p "$O"
+  local F="-std=c++20 -g -O1 -Wall -Wextra -Wshadow -Wno-maybe-uninitialized -DHAS_OPTICAL_DRIVE=1 -I$T/xbmc -I$RG_W/ssl
+           -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+  # shellcheck disable=SC2086
+  {
+    for f in Noise Phones Channel Service; do echo "$T/$H/$f.cpp $O/$f.o"; done
+    for t in "$@"; do echo "$HERE/tests/$t.cpp $O/$t.o"; done
+  } | xargs -P "$RG_JOBS" -n 2 sh -c 'g++ '"$(echo $F)"' -c "$0" -o "$1"' || return 1
+  for t in "$@"; do
+    # shellcheck disable=SC2086
+    g++ $F "$O/$t.o" "$O"/{Noise,Phones,Channel,Service}.o "$RG_W/ssl/libcrypto.a" -o "$O/$t" || return 1
+  done
+}
+
+# one <test> <built folder> <tree>: runs it
+one() {
+  case $1 in
+    core) "$2/core_test" "$3/xbmc/guilib/WindowIDs.h" ;;
+    channel) rg_fresh "$2/run" && unshare -rn python3 -B "$HERE/tests/channel_test.py" "$2/phone_stand_in" "$2/run" ;;
+    fuzz) "$2/fuzz_test" "$ROUNDS" ;;
+  esac
+}
+program() { case $1 in core) echo core_test ;; channel) echo phone_stand_in ;; fuzz) echo fuzz_test ;; esac; }
+
+# check <test>: on the tree under test, and on each mutant
+check() {
+  local t=$1 L m O own v
+  prepare || { rg_item "$t" FAILED "no $H at $REGRESS_KODI_REF, or no OpenSSL in $S"; return 1; }
+  O=$RG_W/$t
+  rg_fresh "$O"
+  L=$RG_W/logs/$t.log
+  if ! rg_log "$L.build" build "$K" "$O/bin" "$(program "$t")" || grep -a -q 'warning:' "$L.build"; then
+    rg_item "$t" FAILED "it does not build without a warning: $(grep -a -m1 -E 'error|warning' "$L.build" | cut -c1-200)"
+    return 1
+  fi
+  rg_log "$L" timeout 900 bash -c "$(declare -f one rg_fresh rg_rm); HERE='$HERE' REGRESS_WORK='$REGRESS_WORK' ROUNDS=$ROUNDS; one $t '$O/bin' '$K'"
+  # shellcheck disable=SC2046
+  rg_item "$t" $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  for m in $($RG_PY "$HERE/mutants.py" list "$t"); do
+    rg_fresh "$O/$m"
+    cp -r "$K/." "$O/$m/tree"
+    L=$RG_W/logs/$t-$m.log
+    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$O/$m/tree" > "$L.build" 2>&1 ||
+      ! rg_log "$L.build" build "$O/$m/tree" "$O/$m/bin" "$(program "$t")"; then
+      rg_item "$t.$m" FAILED "the mutant cannot be made: $(tail -n 2 "$L.build" | head -n 1 | cut -c1-200)"
+      continue
+    fi
+    rg_log "$L" timeout 900 bash -c "$(declare -f one rg_fresh rg_rm); HERE='$HERE' REGRESS_WORK='$REGRESS_WORK' ROUNDS=$ROUNDS; one $t '$O/$m/bin' '$O/$m/tree'"
+    own=$($RG_PY "$HERE/mutants.py" own "$m")
+    if [ "$own" = SANITIZER ]; then
+      v="FAILED no report of a sanitizer: $(rg_last "$L")"
+      [ "$(rg_san "$L")" -gt 0 ] && v="PASSED a sanitizer finds it: $(grep -a -m1 -E 'ERROR: |runtime error' "$L" | cut -c1-120)"
+    else
+      v=$(rg_fails "$L" - '^FAIL:' "$own")
+    fi
+    # shellcheck disable=SC2086
+    rg_item "$t.$m" $v
+    rg_rm "$O/$m"
+  done
+  rg_rm "$O"
+}
+
+# The porter: libmicrohttpd of the recipe, for the build host, with the sanitizers and without
+PORTER=packages/mediacenter/hades-web
+prepare_porter() {
+  local ver sha tb k flags
+  local off="--disable-shared --enable-static --disable-doc --disable-examples --disable-curl --disable-https --disable-postprocessor
+             --disable-dauth --disable-bauth --disable-httpupgrade --disable-tools"
+  rg_fresh "$RG_W/porter-tree"
+  rg_le_tree "$RG_W/porter-tree" $PORTER packages/web/libmicrohttpd packages/mediacenter/kodi/brand/src || return 1
+  ver=$(rg_pkgvar packages/web/libmicrohttpd PKG_VERSION)
+  sha=$(rg_pkgvar packages/web/libmicrohttpd PKG_SHA256)
+  tb=$(rg_source libmicrohttpd "libmicrohttpd-$ver.tar.gz") || return 1
+  [ -n "$sha" ] && [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$sha" ] || return 1
+  for k in plain asan; do
+    [ -f "$RG_W/mhd-$ver-$k/done" ] && continue
+    rg_fresh "$RG_W/mhd-$ver-$k"
+    tar -xzf "$tb" -C "$RG_W/mhd-$ver-$k" --strip-components=1 || return 1
+    flags="-g -O2"; [ $k = asan ] && flags="-g -O1 -fsanitize=address,undefined"
+    # shellcheck disable=SC2086
+    ( cd "$RG_W/mhd-$ver-$k" && CFLAGS=$flags ./configure $off && make -j "$RG_JOBS" -C src/microhttpd libmicrohttpd.la ) \
+      > "$RG_W/logs/mhd-$k.log" 2>&1 && touch "$RG_W/mhd-$ver-$k/done" || return 1
+  done
+  MHD=$RG_W/mhd-$ver
+  # the page, as the package installs it; the library of the page is not in the tree yet: a stand-in here
+  rg_fresh "$RG_W/page"
+  cp -r "$RG_W/porter-tree/$PORTER"/page/. "$RG_W/page/" 2> /dev/null
+  cp "$RG_W/porter-tree/packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf" "$RG_W/page/jost.ttf"
+  mkdir -p "$RG_W/page/lang"
+  [ -f "$RG_W/page/noble.js" ] || cp "$HERE/tests/page/noble.js" "$RG_W/page/"
+  [ -f "$RG_W/page/lang/sr_rs@latin.json" ] || echo '{}' > "$RG_W/page/lang/sr_rs@latin.json"
+}
+# porter_build <hades-web.c> <out> asan|plain|probe
+porter_build() {
+  local flags="-std=gnu17 -g -D_GNU_SOURCE -Wall -Wextra -Wshadow -Wformat=2 -Wconversion -Wno-sign-conversion -I$MHD-plain/src/include"
+  local from=$1 lib=$MHD-plain/src/microhttpd/.libs/libmicrohttpd.a more="-O2 -lseccomp"
+  [ "$3" = asan ] && lib=$MHD-asan/src/microhttpd/.libs/libmicrohttpd.a more="-O1 -fsanitize=address,undefined -DHADES_WEB_TEST_NO_FILTER"
+  [ "$3" = probe ] && flags="$flags -Wno-conversion -DHADES_WEB_C=\"$1\"" from=$HERE/tests/confine_probe.c
+  # shellcheck disable=SC2086
+  gcc $flags -DHADES_WEB_TEST_CARD='"web"' "$from" "$lib" $more -lpthread -o "$2"
+}
+porter_run() { # <test> <program> <log> [filter]
+  local O=$RG_W/porter-run
+  rg_fresh "$O"
+  rg_log "$3" timeout 300 unshare -rn python3 -B "$HERE/tests/${1}_test.py" "$2" "$RG_W/porter-kodi/phone_stand_in" "$RG_W/page" "$O" ${4:-}
+}
+check_porter() { # porter | confine
+  local t=$1 kind=asan m own v L=$RG_W/logs/$1.log
+  [ "$t" = confine ] && kind=probe
+  prepare && prepare_porter || { rg_item "$t" FAILED "no $PORTER, libmicrohttpd or $H"; return 1; }
+  build "$K" "$RG_W/porter-kodi" phone_stand_in > "$L.build" 2>&1 || { rg_item "$t" FAILED "phone_stand_in does not build"; return 1; }
+  if ! rg_log "$L.build" porter_build "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/porter-bin" $kind || grep -q warning: "$L.build"; then
+    rg_item "$t" FAILED "it does not build without a warning: $(grep -a -m1 -E 'error|warning' "$L.build" | cut -c1-200)"
+    return 1
+  fi
+  porter_run "$t" "$RG_W/porter-bin" "$L"
+  # shellcheck disable=SC2046
+  rg_item "$t" $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  if [ "$t" = porter ]; then
+    L=$RG_W/logs/porter-filter.log
+    porter_build "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/porter-bin" plain > "$L.build" 2>&1
+    porter_run "$t" "$RG_W/porter-bin" "$L" filter
+    # shellcheck disable=SC2046
+    rg_item porter-filter $(rg_pass "$L" '^PASSED: 0 failed of [1-9]') "($(grep -a -m1 '^memory' "$L"))"
+  fi
+  for m in $($RG_PY "$HERE/mutants.py" list "$t"); do
+    rg_fresh "$RG_W/porter-mutant"
+    cp "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/porter-mutant/"
+    L=$RG_W/logs/$t-$m.log
+    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/porter-mutant" > "$L.build" 2>&1 ||
+      ! porter_build "$RG_W/porter-mutant/hades-web.c" "$RG_W/porter-bin" $kind > "$L.build" 2>&1; then
+      rg_item "$t.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L.build" | cut -c1-200)"
+      continue
+    fi
+    porter_run "$t" "$RG_W/porter-bin" "$L"
+    own=$($RG_PY "$HERE/mutants.py" own "$m")
+    if [ "$own" = SANITIZER ]; then
+      v="FAILED no report of a sanitizer: $(rg_last "$L")"
+      cat "$RG_W/porter-run/porter.log" >> "$L" 2> /dev/null
+      [ "$(rg_san "$L")" -gt 0 ] && v="PASSED a sanitizer finds it: $(grep -a -m1 -E 'ERROR: |runtime error' "$L" | cut -c1-120)"
+    else
+      v=$(rg_fails "$L" - '^FAIL:' "$own")
+    fi
+    # shellcheck disable=SC2086
+    rg_item "$t.$m" $v
+  done
+  rg_rm "$RG_W/porter-mutant" "$RG_W/porter-run" "$RG_W/porter-kodi" "$RG_W/porter-bin"
+}
+
+stage_page() {
+  local L=$RG_W/logs/page.log m own
+  prepare && prepare_porter || { rg_item page FAILED "no $PORTER, libmicrohttpd or $H"; return 1; }
+  rg_log "$L" $RG_PY "$HERE/tests/page/page_check.py" "$RG_W/porter-tree/$PORTER/page"
+  # shellcheck disable=SC2046
+  rg_item page $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  for m in $($RG_PY "$HERE/mutants.py" list page); do
+    rg_fresh "$RG_W/page-mutant"
+    cp -r "$RG_W/porter-tree/$PORTER/page/." "$RG_W/page-mutant/"
+    L=$RG_W/logs/page-$m.log
+    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/page-mutant" > "$L.build" 2>&1; then
+      rg_item "page.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L.build" | cut -c1-200)"
+      continue
+    fi
+    rg_log "$L" $RG_PY "$HERE/tests/page/page_check.py" "$RG_W/page-mutant"
+    own=$($RG_PY "$HERE/mutants.py" own "$m")
+    # shellcheck disable=SC2046
+    rg_item "page.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+  done
+  rg_rm "$RG_W/page-mutant"
+  # for a browser somewhere else
+  rg_fresh "$RG_W/far"
+  L=$RG_W/logs/page-far.log
+  if build "$K" "$RG_W/porter-kodi" phone_stand_in > "$L" 2>&1 && cp "$RG_W/porter-kodi/phone_stand_in" "$RG_W/far/" &&
+    porter_build "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/far/hades-web" plain >> "$L" 2>&1 && cp -r "$RG_W/page" "$RG_W/far/"; then
+    rg_item page.far PASSED "built for tests/page/page_test.mjs"
+  else
+    rg_item page.far FAILED "$(tail -n 1 "$L" | cut -c1-200)"
+  fi
+  rg_rm "$RG_W/porter-kodi"
+}
+
+stage_units() {
+  local U=$RG_W/units L=$RG_W/logs/units.log
+  prepare_porter || { rg_item units FAILED "no $PORTER"; return 1; }
+  rg_fresh "$U"
+  cp "$RG_W/porter-tree/$PORTER"/system.d/* "$U/"
+  # (its program and user are of the image: something of this host in their place, to read the rest)
+  sed -i 's|^ExecStart=.*|ExecStart=/bin/true|; s|^User=.*|User=daemon|; s|^Group=.*|Group=daemon|' "$U/hades-web.service"
+  printf '[Unit]\nDescription=stand-in\n[Service]\nExecStart=/bin/true\n' > "$U/kodi.service"
+  rg_log "$L" env SYSTEMD_UNIT_PATH="$U:" systemd-analyze verify --man=no "$U/hades-web.socket" "$U/hades-web.service"
+  if [ "$(rg_exit "$L")" = 0 ] && ! grep -a -E "hades-web" "$L" | grep -q -v '^== '; then
+    rg_item units PASSED "systemd-analyze says nothing of them"
+  else
+    rg_item units FAILED "$(grep -a -m1 hades-web "$L" | cut -c1-200)"
+  fi
+  # nobody is let to start the port with the system
+  if grep -q -E '^\[Install\]' "$RG_W/porter-tree/$PORTER"/system.d/* || grep -q enable_service "$RG_W/porter-tree/$PORTER/package.mk"; then
+    rg_item units.off FAILED "the port could be on without the setting of the player"
+  else
+    rg_item units.off PASSED "no unit is enabled: only the player starts the port"
+  fi
+}
+
+stage_porter() { check_porter porter; }
+stage_confine() { check_porter confine; }
+stage_core() {
+  local L=$RG_W/logs/guards.log m own
+  check core || return 1
+  rg_log "$L" $RG_PY "$HERE/tests/guards_check.py" "$K"
+  # shellcheck disable=SC2046
+  rg_item guards $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  for m in $($RG_PY "$HERE/mutants.py" list guards); do
+    rg_fresh "$RG_W/guards-mutant"
+    cp -r "$K/xbmc" "$RG_W/guards-mutant/"
+    L=$RG_W/logs/guards-$m.log
+    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/guards-mutant" > "$L.build" 2>&1; then
+      rg_item "guards.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L.build" | cut -c1-200)"
+      continue
+    fi
+    rg_log "$L" $RG_PY "$HERE/tests/guards_check.py" "$RG_W/guards-mutant"
+    own=$($RG_PY "$HERE/mutants.py" own "$m")
+    # shellcheck disable=SC2046
+    rg_item "guards.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+  done
+  rg_rm "$RG_W/guards-mutant"
+}
+stage_channel() { check channel; }
+stage_fuzz() { check fuzz; }
+
+rg_main "core channel fuzz porter confine page units" "$@"
