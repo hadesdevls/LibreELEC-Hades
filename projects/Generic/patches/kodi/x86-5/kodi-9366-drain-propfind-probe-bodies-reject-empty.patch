@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Thu, 10 Dec 2026 02:43:41 +0000
+Subject: [PATCH] [filesystem][DAV] Drain PROPFIND probe bodies, reject empty
+ replies
+
+A server can answer even an empty depth-0 PROPFIND with a body, which
+the NOBODY probe never read; the leftover bytes corrupted the next
+response on the reused connection. The video scanner probes directory
+existence once per scanned directory, so WebDAV scans accumulated
+poisoned connections.
+
+Read the probe body through a discard callback so the connection
+returns to the pool clean, and retry on a fresh connection when no
+HTTP response arrives. HTTP error responses are not retried.
+
+CDAVFile::Execute now also treats response code 0 as failure, so
+MKCOL, DELETE and MOVE no longer report success when no response
+arrived.
+(cherry picked from commit d96c91b5b671f3f50aed35252a55ff6f20f568b9)
+
+Hades: the same change; only what surrounds it differs in this tree. The
+tests of the web server are not taken.
+---
+ xbmc/filesystem/CurlFile.cpp     | 33 +++++++++++++++++++++++++-------
+ xbmc/filesystem/DAVDirectory.cpp |  6 ++----
+ xbmc/filesystem/DAVFile.cpp      |  3 ++-
+ 3 files changed, 30 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index ac5f74afbe1d9de1419b033949f26203bca7c596..7af6ae1b511f2933d1f9dcbab24cb022b4bfc36f 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -156,6 +156,11 @@ extern "C" int debug_callback(CURL_HANDLE *handle, curl_infotype info, char *out
+   return 0;
+ }
+ 
++extern "C" size_t discard_body_callback(char*, size_t size, size_t nitems, void*)
++{
++  return size * nitems;
++}
++
+ /* curl calls this routine to get more data */
+ extern "C" size_t write_callback(char *buffer,
+                size_t size,
+@@ -255,7 +260,8 @@ static CURLcode PerformInSession(CURL_HANDLE* easyHandle)
+ 
+ static CURLcode PerformWithTransientRetries(CURL_HANDLE* easyHandle,
+                                             const CURL& url,
+-                                            const char* functionName)
++                                            const char* functionName,
++                                            bool retryEmptyResponse = false)
+ {
+   const int maxRetries =
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlretries;
+@@ -264,7 +270,9 @@ static CURLcode PerformWithTransientRetries(CURL_HANDLE* easyHandle,
+   for (int attempt = 0; attempt <= maxRetries; ++attempt)
+   {
+     result = PerformInSession(easyHandle);
+-    if (!IsTransientCurlError(result) || attempt == maxRetries)
++    const bool shouldRetry =
++        IsTransientCurlError(result) || (retryEmptyResponse && result == CURLE_GOT_NOTHING);
++    if (!shouldRetry || attempt == maxRetries)
+       break;
+ 
+     // Force the next probe off the failed/reused connection.
+@@ -1834,8 +1842,18 @@ bool CCurlFile::Exists(const CURL& url)
+   SetCommonOptions(m_state);
+   SetRequestHeaders(m_state);
+   g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_TIMEOUT, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlconnecttimeout);
+-  g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 1);
+-  g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_WRITEDATA, NULL); /* will cause write failure*/
++  const bool isPropfind = StringUtils::EqualsNoCase(m_customrequest, "PROPFIND");
++  if (isPropfind)
++  {
++    // Consume the body before returning the connection to the pool.
++    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_WRITEFUNCTION,
++                                discard_body_callback);
++  }
++  else
++  {
++    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 1);
++    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_WRITEDATA, NULL); /* will cause write failure*/
++  }
+ 
+   if(url2.IsProtocol("ftp") || url2.IsProtocol("ftps"))
+   {
+@@ -1847,7 +1865,8 @@ bool CCurlFile::Exists(const CURL& url)
+       g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD, CURLFTPMETHOD_NOCWD);
+   }
+ 
+-  CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
++  CURLcode result =
++      PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__, isPropfind);
+ 
+   // Hades: where the address led a moment ago did not answer: the address itself is asked, as
+   // without TakeKnownRedirect()
+@@ -1863,7 +1882,7 @@ bool CCurlFile::Exists(const CURL& url)
+     return exists;
+   }
+ 
+-  if (result == CURLE_WRITE_ERROR || result == CURLE_OK)
++  if (result == CURLE_OK || (!isPropfind && result == CURLE_WRITE_ERROR))
+   {
+     g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
+     return true;
+@@ -1874,7 +1893,7 @@ bool CCurlFile::Exists(const CURL& url)
+     long code;
+     if(g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK && code != 404 )
+     {
+-      if (code == 405)
++      if (code == 405 && !isPropfind)
+       {
+         // If we get a Method Not Allowed response, retry with a GET Request
+         g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 0);
+diff --git a/xbmc/filesystem/DAVDirectory.cpp b/xbmc/filesystem/DAVDirectory.cpp
+index eefeb7e72e6f2db03961a450f711d998ed2c803f..b1e7698a22519f75354b30ca57f95730f77a0076 100644
+--- a/xbmc/filesystem/DAVDirectory.cpp
++++ b/xbmc/filesystem/DAVDirectory.cpp
+@@ -200,10 +200,8 @@ bool CDAVDirectory::Exists(const CURL& url)
+ {
+   CCurlFile dav;
+ 
+-  // Set the PROPFIND custom request else we may not find folders, depending
+-  // on the server's configuration
+-  std::string strRequest = "PROPFIND";
+-  dav.SetCustomRequest(strRequest);
++  // PROPFIND also finds directories on servers that do not expose them via HEAD.
++  dav.SetCustomRequest("PROPFIND");
+   dav.SetRequestHeader("depth", 0);
+ 
+   return dav.Exists(url);
+diff --git a/xbmc/filesystem/DAVFile.cpp b/xbmc/filesystem/DAVFile.cpp
+index 56a096a78caa1f6f4f3194f732ac1a19188f2c68..713d198ce63b1f6e0a962b2c2c8390777d376238 100644
+--- a/xbmc/filesystem/DAVFile.cpp
++++ b/xbmc/filesystem/DAVFile.cpp
+@@ -44,7 +44,8 @@ bool CDAVFile::Execute(const CURL& url)
+   SetRequestHeaders(m_state);
+ 
+   m_lastResponseCode = m_state->Connect(m_bufferSize);
+-  if (m_lastResponseCode < 0 || m_lastResponseCode >= 400)
++  // Code 0: no response arrived (server unreachable or connection dropped).
++  if (m_lastResponseCode <= 0 || m_lastResponseCode >= 400)
+     return false;
+ 
+   char* efurl;
