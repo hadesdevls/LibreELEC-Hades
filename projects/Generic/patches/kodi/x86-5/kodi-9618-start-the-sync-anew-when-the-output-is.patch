@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:46:16 +0000
+Subject: [PATCH] [Hades][ActiveAE] Start the sync anew when the output is
+ reopened
+
+The output is closed and opened again while a film plays when the display
+changes its mode or comes back, when the device changes, and when a write
+fails. What the closed one held of the sound is gone, the picture goes on
+meanwhile, and the new one has a delay of its own. The state of the sync
+and its readings stayed as they were:
+
+- A stream in sync was taken to be so until its next average, a second
+  later and of readings from both outputs. Its sound was heard out of
+  place until then, and was put back with a cut, or stayed there where the
+  error was under the threshold.
+- A start that was still being measured took the readings from the output
+  before for its error at once, as the 100 ms to average them had passed.
+
+Put every stream that has a clock back to the start of its sync when an
+output has been opened, with no readings. Passthrough is then placed by
+its first packet, as at any start. PCM that was in sync is placed too, as
+after a pause that found it run dry: the picture has shown what it goes
+with, and does not go back for the sound. PCM that was still being
+measured is measured again. A stream paused meanwhile already started its
+sync at the resume.
+
+On the simulated device, the error of the first sound after the output is
+back, before and after:
+
+  TrueHD, in sync, closed for 400 ms    -241 ms, 13 packets cut   0.0 ms
+  E-AC-3, in sync, closed for 400 ms    -241 ms, 8 packets cut    0.0 ms
+  TrueHD, in sync, back at once         +159 ms                   0.0 ms
+  TrueHD, starting, closed for 150 ms   +7 ms, for the whole film 0.0 ms
+  PCM, in sync, closed for 400 ms       -351 ms, 350 ms cut       0.0 ms
+  PCM, in sync, back at once            +49 ms, for the whole film 0.0 ms
+
+Nothing changes where the output is not opened again.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 24 +++++++++++++++++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  2 ++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 68413c82af34fb43ed31bb5c778a74b7077e3439..a82347a4efdc504469eaff5711be673651ac603e 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -1910,6 +1910,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+     initSink = true;
+     m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM);
+     m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::VOLUME, &m_volume, sizeof(float));
++    for (CActiveAEStream* stream : m_streams)
++      SyncWithNewOutput(stream);
+ 
+     if (m_sinkRequestFormat.m_dataFormat != AE_FMT_RAW)
+     {
+@@ -2221,6 +2223,28 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+   ConfigureEqualizer();
+ }
+ 
++// Hades: the output is opened again, and what was measured with the one before says nothing of this
++// one: what that one held of the sound is gone, the picture went on while it was closed, and this
++// one has a delay of its own. A stream that was in sync stayed so until its next average, of
++// readings from both, a second later: the sound was heard out of place until then, and was put back
++// with a cut, or not at all under the threshold. One whose start was being measured took the
++// readings from before for its error at once, as the time to average them had passed. The sync
++// starts again. Where the stream was in sync the picture has shown what its sound went with, and it
++// does not go back for it: PCM is placed by its time too, as after a pause that found it run dry.
++void CActiveAE::SyncWithNewOutput(CActiveAEStream* stream)
++{
++  if (!stream->m_pClock || stream->m_syncState == CAESyncInfo::AESyncState::SYNC_OFF ||
++      stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
++    return;
++  stream->m_placeResume |= stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC;
++  stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
++  stream->m_syncError.Flush();
++  stream->m_rawAdjusting = false;
++  stream->m_rawResumeCheck = false;
++  CLog::Log(LOGINFO, "ActiveAE - the output was opened again: the sync of its {} stream starts anew",
++            m_mode == MODE_RAW ? "passthrough" : "PCM");
++}
++
+ // Hades: the filters that the user chose, made for the rate and the speakers of the output that has
+ // just been set up, before it plays anything. None for passthrough nor for sound that is encoded.
+ void CActiveAE::ConfigureEqualizer()
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index e13bfb20684e23549966a120fa7b0d0950cb0371..16e8f9211325ee0cc41c7be48b81542e506d1c27 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -532,6 +532,8 @@ protected:
+   //! Hades: resumes a stream paused by HoldRawStream(): its kept packets go first, and its sync
+   //! goes on where it was; false when it was not held, or when its sync starts again (SYNC_START)
+   bool ResumeRawStream(CActiveAEStream* stream);
++  //! Hades: the output was opened again: the sync of a stream starts anew with it
++  void SyncWithNewOutput(CActiveAEStream* stream);
+   //! Hades: lets the packets kept by HoldRawStream() go, saying why
+   void DropRawHold(CActiveAEStream* stream, const char* why);
+   //! Hades: the sink gives back the packets it has not written (HOLD), in order, and says what the
