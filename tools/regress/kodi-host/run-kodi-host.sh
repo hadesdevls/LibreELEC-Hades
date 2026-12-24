@@ -1200,9 +1200,10 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       vrr_video-old-rule) $CXX $SAN -DOLD_RULE -I $X $H/vrr_video_test.cpp -o $D/t ;;
       # (Kodi's own files and tests as they are, as a release build compiles them: NDEBUG)
       cefix-ae) A=$X/cores/AudioEngine/Utils
-                $CXX -DNDEBUG $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/stubs -I $X -I $X/platform/posix \
+                $CXX -DNDEBUG -DHAVE_SSE=1 $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/stubs -I $X -I $X/platform/posix \
                   -isystem $FF/include -I $GT $A/test/TestAEPackIEC61937.cpp $A/test/TestAEStreamParser.cpp \
-                  $A/test/TestAEChannelLayout.cpp $A/AEPackIEC61937.cpp $A/AEStreamInfo.cpp $A/AEUtil.cpp $A/AEChannelInfo.cpp \
+                  $A/test/TestAEChannelLayout.cpp $A/test/TestAESoftClamp.cpp \
+                  $A/AEPackIEC61937.cpp $A/AEStreamInfo.cpp $A/AEUtil.cpp $A/AEChannelInfo.cpp \
                   $S/cefix/ae_clock.cpp \
                   $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o $FF/lib/libavutil.a -lm -o $D/t ;;
       # (Hades 1.2.3, av3: what the engine counts of a passthrough packet against its IEC 61937 burst on the wire, with
