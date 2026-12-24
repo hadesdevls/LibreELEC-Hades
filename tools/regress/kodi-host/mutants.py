@@ -3002,7 +3002,8 @@ MUTANTS = [
       [('        m_stereoMode = menus;\n        m_nextStereoMode = menus;\n', '')], {'pc3d': 1, 'r3d': 1}),
     # (1.2.3, r3d_test.cpp: NTM-3D and Ryudoadema on 1.2.2)
     m('r3d-stop-not-forced-before', 'xbmc/windowing/GraphicContext.cpp',
-      [('        SetVideoResolution(targetResolutionOnStop, true);', '        SetVideoResolution(targetResolutionOnStop, false);')],
+      [('        SetVideoResolution(targetResolutionOnStop, true, abortEvent);',
+        '        SetVideoResolution(targetResolutionOnStop, false, abortEvent);')],
       {'r3d': 1}),
     m('r3d-bitmap-square-before', 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayShape.h',
       [('  const float ratio = pixelRatio > 0.0f ? pixelRatio : 1.0f;', '  const float ratio = 1.0f;')], {'r3d': 10}),
