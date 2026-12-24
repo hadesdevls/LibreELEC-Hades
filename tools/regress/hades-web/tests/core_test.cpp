@@ -421,11 +421,11 @@ static void Calibrations()
   }
   for (const char* bad : {"", ".cube", "a/b.cube", "a\\b.cube", "../b.cube", ".b.cube", "b.txt", "b", "b.cube\n", "b.cube/", "\xFF.cube"})
     Check(!IsFileName(bad), std::string("calibration: \"") + bad + "\" is the name of a file of the folder");
-  Check(IsFileName("a.CUBE") && IsFileName("a b.3dl") && IsFileName("\xC3\xA1.3dlut") && IsFileName("a.cal"), "calibration: a good name");
+  Check(IsFileName("a.CUBE") && IsFileName("a b.3dl") && IsFileName("\xC3\xA1.3dlut") && IsFileName("a.cal") && IsFileName("a.clf"), "calibration: a good name");
   std::set<std::string> there{"a.cube", "a 2.cube"};
   const auto taken = [&there](const std::string& name) { return there.contains(name); };
   Check(FreeName("a.cube", taken) == "a 3.cube" && FreeName("b.cube", taken) == "b.cube", "calibration: a name that another one has");
-  Check(EndOf(1) == ".cube" && EndOf(2) == ".3dl" && EndOf(3) == ".3dlut" && EndOf(4) == ".cal", "calibration: what a name ends in");
+  Check(EndOf(1) == ".cube" && EndOf(2) == ".3dl" && EndOf(3) == ".3dlut" && EndOf(4) == ".cal" && EndOf(5) == ".clf", "calibration: what a name ends in");
 }
 
 //! Who used the remote control last
@@ -605,6 +605,11 @@ static void Settings(const char* table)
       {"videoscreen.hadesprojectorkinds", "what the page's own controls write"},
       {"videoscreen.hadeslut3dsdr", "a file"},
       {"videoscreen.hadeslut3dhdr", "a file"},
+      {"videoscreen.hadesgreysdr", "a file"},
+      {"videoscreen.hadesgreyhdr", "a file"},
+      {"videoscreen.hadesfinesdr", "eleven values in one text: the TV has a window of sliders for them"},
+      {"videoscreen.hadesfinehdr", "eleven values in one text: the TV has a window of sliders for them"},
+      {"videoscreen.hadesdisplaycolours", "eight numbers in one text: the TV has a window for them"},
       {"audiooutput.hadesequalizer", "the page has the equalizer apart (Op::EQUALIZER)"},
   };
   std::ifstream file(table);

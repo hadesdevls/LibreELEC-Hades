@@ -145,6 +145,17 @@ L = {
         ('1', '62800', [('videoscreen.hadeslut3d', 3), ('videoscreen.hadeslut3dsdr', 3), ('videoscreen.hadeslut3dhdr', 3),
                          ('videoscreen.hadeslut3drange', 3), ('videoscreen.hadeslut3dsdrgamut', 3)]),
         ('2', '63800', [('videoscreen.hadespatterns', 2)]),
+        # (3.0) the picture by hand: what corrects the display, and what changes the film
+        ('3', '66731', [('videoscreen.hadesfinesdr', 2), ('videoscreen.hadesfinehdr', 2), ('videoscreen.hadesgreysdr', 3),
+                         ('videoscreen.hadesgreyhdr', 3), ('videoscreen.hadesdisplaycolours', 3)]),
+        ('4', '66741', [('videoscreen.hadesmapmidtones', 2), ('videoscreen.hadesmapshadows', 2),
+                         ('videoscreen.hadesmapshoulder', 2), ('videoscreen.hadesmapstart', 2),
+                         ('videoscreen.hadesmapcolour', 2), ('videoscreen.hadescurve', 3),
+                         ('videoscreen.hadesscenerise', 3), ('videoscreen.hadesscenefall', 3),
+                         ('videoscreen.hadesfilmpeak', 3), ('videoscreen.hadessaturation', 2),
+                         ('videoscreen.hadeshue', 2)] +
+         [('videoscreen.hades%s%s' % (what, of), 3) for what in ('sat', 'hue')
+          for of in ('red', 'yellow', 'green', 'cyan', 'blue', 'magenta')] + [('videoscreen.hadescurves', 4)]),
     ],
     ('player', 'videoplayer'): [
         ('1', None, [('videoplayer.hadesmkveditions', 2)]),

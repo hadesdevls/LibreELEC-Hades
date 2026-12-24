@@ -292,8 +292,14 @@ SAMPLES = {
                         ["$ADDON[skin.estuary %d]" % n for n in range(54282, 54292)],
     # W LutLine(): the 3D LUT of the display (DisplayLut.h Line()): the name of its file where it is applied (at most
     # LINE_NAME, 32 characters: a longer one is cut in the middle; wide letters), or why not (Estuary #54814 to #54819)
-    "hades.video.lut": ["LG C5 #1 2026-...XYZLUT+MTX.cube", "JVC NZ8 HDR10 B...MTX 65P HGIG.CUBE"[:32]] +
+    # (3.0: and after a name of at most 22 what else corrects the display, core #66847, and #66848)
+    "hades.video.lut": ["LG C5 #1 2026-...XYZLUT+MTX.cube", "JVC NZ8 HDR10 B...MTX 65P HGIG.CUBE"[:32],
+                        "JVC NZ8 H...M HGIG.CUBE + $LOCALIZE[66847]", "$LOCALIZE[66848]"] +
                        ["$ADDON[skin.estuary %d]" % n for n in range(54814, 54820)],
+    # W HandLine() (3.0): the parts of the picture by hand that correct the display, in use (core #66844 to #66846, joined
+    # by ", "), or why none is, in the words of the 3D LUT (LutWords()); its row only without a 3D LUT, whose row says both
+    "hades.video.byhand": ["$LOCALIZE[66844], $LOCALIZE[66845], $LOCALIZE[66846]", "$LOCALIZE[66848]"] +
+                          ["$ADDON[skin.estuary %d]" % n for n in (54815, 54816, 54818, 54819)],
     "hades.video.api": ["VAAPI", "DRM PRIME", "VDPAU", "NVDEC"],  # H DecoderApi()
     # xbmc/network/ProjectorControl.cpp PlayerInfoText(): the protocol, then its parts joined by ", " (a list of
     # parts: Estuary #54781 the lens memory, its picture and where its shape comes from, #54782 to #54784; #54785 the
