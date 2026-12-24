@@ -1,0 +1,32 @@
+From c35a686eda2221cf780ba1595b815b6d3aa1a4be Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:23:12 +0000
+Subject: [PATCH] avformat/dashdec: the global state of libxml2 is not freed
+ after a manifest
+
+parse_manifest() called xmlCleanupParser() after each manifest, which frees
+the global state of libxml2 for the whole process. libxml2 says that it is
+to be called right before the process exits, if at all: while another thread
+parses a document (the metadata of a Blu-ray disc, the stylesheet of an
+add-on, another manifest), memory corruption is likely. A live stream reads
+its manifest again and again. Since 2.9.11 libxml2 cleans up by itself at
+the end.
+
+The document is freed as before (xmlFreeDoc()), and the state is left as it
+is: it is the same for every document, so it does not grow.
+---
+ libavformat/dashdec.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
+index ca19b46..51dd602 100644
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -1482,7 +1482,6 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
+ cleanup:
+         /*free the document */
+         xmlFreeDoc(doc);
+-        xmlCleanupParser();
+         xmlFreeNode(mpd_baseurl_node);
+     }
+ 
