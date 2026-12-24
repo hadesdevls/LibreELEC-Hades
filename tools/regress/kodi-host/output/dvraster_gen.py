@@ -14,4 +14,5 @@ def function(head):
 
 (Path(sys.argv[2]) / 'dvraster_methods.inc').write_text(
     function('bool CResolutionUtils::IsDVTransportResolution(RESOLUTION resolution)\n') + '\n' +
-    function('bool CResolutionUtils::FindDVTransportResolution(float refresh, bool useWhitelist,\n'))
+    function('bool CResolutionUtils::FindDVTransportResolution(float refresh, bool useWhitelist,\n') + '\n' +
+    function('void CResolutionUtils::TakeDVTiming(RESOLUTION& resolution)\n'))

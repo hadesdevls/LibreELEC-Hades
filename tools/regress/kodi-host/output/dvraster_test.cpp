@@ -4,7 +4,9 @@
 // LibreELEC Hades, TEST ONLY: native Dolby Vision at 1920x1080 (videoscreen.hadesdv1080): the sizes that it may go
 // out in (DVPlaybackPolicy.h, DVBRIDGE::Rasters), the mode that a video gets (CResolutionUtils, its two functions
 // out of Resolution.cpp, asked of random lists of modes and compared with the rule written here on its own), where
-// the picture goes in a window of that size (DVViewGeometry.h), and the file of the answers (DVTrial.h).
+// the picture goes in a window of that size (DVViewGeometry.h), and the file of the answers (DVTrial.h). And the timing
+// of that mode, which i915 and amdgpu take only where it has a CTA VIC (CtaTiming.h, CResolutionUtils::TakeDVTiming()).
+#include "CtaTiming.h"
 #include "DVTrial.h"
 #include "DVViewGeometry.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
@@ -36,6 +38,7 @@ struct RESOLUTION_INFO
   float fRefreshRate = 0;
   unsigned dwFlags = 0;
   std::string strMode;
+  bool cta = true; // what the driver says of its timing
 };
 static std::vector<RESOLUTION_INFO> g_modes; // the display's
 static std::vector<int> g_white; // the whitelist
@@ -84,6 +87,7 @@ struct CServiceBroker
   static CServiceBroker* GetSettingsComponent() { return GetWinSystem(); }
   Gfx& GetGfxContext() { static Gfx g; return g; }
   CSettings* GetSettings() { static CSettings s; return &s; }
+  bool TakesDVTiming(const RESOLUTION_INFO& res) const { return res.cta; }
 };
 struct CDisplaySettings
 {
@@ -103,6 +107,7 @@ struct CResolutionUtils
 {
   static bool IsDVTransportResolution(RESOLUTION);
   static bool FindDVTransportResolution(float, bool, RESOLUTION&);
+  static void TakeDVTiming(RESOLUTION&);
 };
 #include "dvraster_methods.inc"
 
@@ -120,8 +125,44 @@ static bool Carries(const RESOLUTION_INFO& m, Rasters r)
   return m.dwFlags == 0 && CtaRate(m.fRefreshRate) && Sized(m.iScreenWidth, m.iScreenHeight, r);
 }
 
+// a mode as the kernel gives it (drmModeModeInfo)
+struct Mode
+{
+  uint32_t clock;
+  uint16_t hdisplay, hsync_start, hsync_end, htotal, hskew, vdisplay, vsync_start, vsync_end, vtotal, vscan;
+  uint32_t flags;
+};
+
+static void Timings()
+{
+  // (as modetest prints them: 60 and 59.94 Hz, 24 and 23.976 Hz as NVIDIA and as Intel round it, 25 and 50 Hz)
+  const Mode uhd60{594000, 3840, 4016, 4104, 4400, 0, 2160, 2168, 2178, 2250, 0, 5};
+  const Mode uhd24{297000, 3840, 5116, 5204, 5500, 0, 2160, 2168, 2178, 2250, 0, 5};
+  const Mode uhd25{297000, 3840, 4896, 4984, 5280, 0, 2160, 2168, 2178, 2250, 0, 5};
+  const Mode hd60{148500, 1920, 2008, 2052, 2200, 0, 1080, 1084, 1089, 1125, 0, 5};
+  const auto with = [](Mode mode, auto change) { change(mode); return CTA_TIMING::HasTunnelVic(mode); };
+  const auto clock = [&](const Mode& mode, uint32_t kHz) { return with(mode, [&](Mode& m) { m.clock = kHz; }); };
+  Check(clock(uhd60, 594000) && clock(uhd60, 593407) && clock(uhd24, 297000) && clock(uhd24, 296703) &&
+            clock(uhd24, 296700) && clock(uhd25, 297000) && clock(uhd25, 594000) && clock(hd60, 148500) &&
+            clock(hd60, 148352) && clock(hd60, 74250) && clock(hd60, 74176),
+        "the CTA timings and their 1000/1001 rates have a VIC");
+  Check(!clock(uhd25, 296703) && !clock(uhd60, 533250) && !clock(uhd60, 590000) && !clock(uhd24, 594000) &&
+            !clock(hd60, 0),
+        "no other rate has one");
+  for (const uint32_t syncs : {6u, 9u, 10u, 0u, 21u, 5u | 1u << 14})
+    Check(!with(uhd60, [&](Mode& m) { m.flags = syncs; }) && !with(hd60, [&](Mode& m) { m.flags = syncs; }),
+          "nor another sync polarity, interlaced or 3D");
+  for (const auto member : {&Mode::hdisplay, &Mode::hsync_start, &Mode::hsync_end, &Mode::htotal, &Mode::hskew,
+                            &Mode::vdisplay, &Mode::vsync_start, &Mode::vsync_end, &Mode::vtotal})
+    Check(!with(uhd60, [&](Mode& m) { ++(m.*member); }), "nor another blanking");
+  // 3840x2160 at 60 Hz as a monitor's own timing has it (CVT, reduced blanking)
+  Check(!CTA_TIMING::HasTunnelVic(Mode{533250, 3840, 3888, 3920, 4000, 0, 2160, 2163, 2168, 2222, 0, 9}),
+        "nor the timing of a monitor");
+}
+
 int main()
 {
+  Timings();
   const Rasters all[] = {Rasters::ONLY_2160, Rasters::BOTH, Rasters::ONLY_1080};
   // the modes that carry it
   for (const auto& s : SIZES)
@@ -206,6 +247,37 @@ int main()
       Check(!found || is(chosen, 3840), "off, 3840x2160 alone");
     (found ? is(chosen, 3840) ? big : small : none)++;
   }
+  // the timing of the mode that carries it: one that the driver takes, of the same size and rate, where there is one
+  long moved = 0, stayed = 0, alone = 0;
+  for (int round = 0; round < 40000; ++round)
+  {
+    g_modes.clear();
+    g_rasters = all[pick(3)];
+    for (int i = 0, n = 1 + pick(12); i < n; ++i)
+    {
+      // (few rates in one list, so that a size at a rate is there more than once)
+      const auto& size = SIZES[pick(3)];
+      g_modes.push_back({size[0], size[1], RATES[(round + pick(2)) % 8], pick(6) ? 0 : 1u << pick(3),
+                         "mode " + std::to_string(i), pick(3) == 0});
+    }
+    const int before = pick(static_cast<int>(g_modes.size()));
+    if (!Carries(g_modes[before], g_rasters))
+      continue;
+    int want = before;
+    if (!g_modes[before].cta)
+      for (int r = static_cast<int>(g_modes.size()) - 1; r >= 0; --r)
+        if (g_modes[r].cta && Carries(g_modes[r], g_rasters) &&
+            g_modes[r].iScreenWidth == g_modes[before].iScreenWidth &&
+            std::fabs(g_modes[r].fRefreshRate - g_modes[before].fRefreshRate) < 0.01f)
+          want = r;
+    int chosen = before;
+    CResolutionUtils::TakeDVTiming(chosen);
+    Check(chosen == want, "the timing of round " + std::to_string(round) + ": " + std::to_string(chosen) + ", not " +
+                              std::to_string(want));
+    (g_modes[before].cta ? stayed : chosen == before ? alone : moved)++;
+  }
+  std::printf("timings: %ld kept, %ld replaced, %ld without another\n", stayed, moved, alone);
+  Check(stayed > 1000 && moved > 1000 && alone > 1000, "the rounds reach every end of the timings");
   std::printf("modes: %ld of 3840x2160, %ld of 1920x1080, %ld none\n", big, small, none);
   Check(big > 5000 && small > 2000 && none > 5000, "the rounds reach every end");
   // what the output offers, and the words of the log
