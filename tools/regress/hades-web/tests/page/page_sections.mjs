@@ -874,7 +874,8 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       }, 700);
       // its files
       change({files: kept.files.map(f => f.f === 'Night.cal' ? {...f, used: true} : f)});
-      is({n: 8});
+      // (with the film still corrected: the two halves are asked for again below)
+      is({n: 8, now: {k: 'hdr', s: 'applied', f: 'C5 HDR.cube', d: ''}});
       await sleep(300);
       await does(far, 'calibration: a file is deleted, asked twice', [['calibrationout', 'Night.cal']], async () => {
         await page.run(`[...document.querySelectorAll('.sheet .opener > .row')].find(r => r.textContent.startsWith('Night.cal')).click()`);
