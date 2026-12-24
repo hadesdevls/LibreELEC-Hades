@@ -75,6 +75,7 @@ PCONT = 'xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp'
 PVPV = 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp'
 POR = 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp'
 KEPT = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h'
+LIFT = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleLift.h'
 SAH = 'xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h'
 MMGR = 'xbmc/storage/MediaManager.cpp'
 FIMG = 'xbmc/guilib/FFmpegImage.cpp'
@@ -6691,6 +6692,39 @@ MUTANTS = [
       [('  m_pip.back()->iPTSStopTime = std::numeric_limits<double>::max();\n', '')], {'pausesubs': 1}),
     m('commentary-subs-held-from-their-time', PCONT,
       [('    overlay->iPTSStartTime = std::numeric_limits<double>::lowest();\n', '')], {'pausesubs': 1}),
+    # (3.0) subtitles above the controls of the player (subtitlelift_test.cpp, subtitlelift_src.py)
+    m('subtitle-lift-every-sign', LIFT,
+      [('bottom < from - JOIN * height)', 'bottom < from - height)')], {'subtitlelift': 2}),
+    m('subtitle-lift-one-line', LIFT, [('constexpr float JOIN = 0.06f;', 'constexpr float JOIN = 0.0f;')], {'subtitlelift': 2}),
+    m('subtitle-lift-a-page', LIFT,
+      [('from < viewTop + height * 0.5f || ', '')], {'subtitlelift': 2}),
+    m('subtitle-lift-blurred', LIFT,
+      [('const float up = std::round(over * Ease(m_share));', 'const float up = over * Ease(m_share);')], {'subtitlelift': 87}),
+    m('subtitle-lift-jumps', LIFT,
+      [('m_share = to > m_share ? std::min(to, m_share + step) : std::max(to, m_share - step);', 'm_share = to;')],
+      {'subtitlelift': 10}),
+    m('subtitle-lift-other-controls-jump', LIFT, [('      m_begin = Line();\n', '      m_begin = *top;\n')], {'subtitlelift': 3}),
+    m('subtitle-lift-draws-for-ever', LIFT,
+      [('      m_at.reset();\n      return false;', '      m_at.reset();\n      return true;')], {'subtitlelift': 37}),
+    m('subtitle-lift-any-word', LIFT, [('said.find_first_not_of("0123456789") != std::string::npos', 'said == "-"')],
+      {'subtitlelift': 1}),
+    m('subtitle-lift-src-libass-keeps-it', POR,
+      [('  for (ASS_Image* img : lifted)\n    img->dst_y += static_cast<int>(e.lift.up);\n', '')], {'subtitlelift-src': 1}),
+    m('subtitle-lift-src-old-picture', POR, [(' && it->second->m_lifted == e.lift)', ')')], {'subtitlelift-src': 1}),
+    m('subtitle-lift-src-menus-of-the-disc', POR,
+      [('    if (item.overlay->m_isBitmapSubtitle &&\n        GetContentRect', '    if (GetContentRect')],
+      {'subtitlelift-src': 1}),
+    m('subtitle-lift-src-bars-follow', POR, [(' + s.height + item.lifted);', ' + s.height);')], {'subtitlelift-src': 1}),
+    m('subtitle-lift-src-every-renderer', POR,
+      [('m_positionIsPlayers ? ControlsTop() : std::nullopt;', 'ControlsTop();')], {'subtitlelift-src': 1}),
+    m('subtitle-lift-src-through-the-pages', POR,
+      [('    if (!item.covered)\n      item.overlay->Render(item.state);\n  }', '    item.overlay->Render(item.state);\n  }')],
+      {'subtitlelift-src': 1}),
+    m('subtitle-lift-src-menus-under-the-pages', POR, [('m_covered && (o->m_isBitmapSubtitle ||', 'm_covered && (true ||')],
+      {'subtitlelift-src': 1}),
+    m('subtitle-lift-src-over-the-panel', 'addons/skin.estuary/xml/Variables.xml',
+      [('<value condition="!Window.IsActive(fullscreenvideo) | Window.IsVisible(playerprocessinfo) | Window.IsVisible(sliderdialog)',
+        '<value condition="!Window.IsActive(fullscreenvideo) | Window.IsVisible(sliderdialog)')], {'subtitlelift-src': 1}),
     # (2.0) "Keep subtitles where you move them" (keptposition_test.cpp, keptposition_src.py)
     m('kept-position-given-back-kept', KEPT,
       [('    if (m_resetting)\n      return std::nullopt;\n', '')],

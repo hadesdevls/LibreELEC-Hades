@@ -1325,6 +1325,10 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       keptposition|keptposition-old-rule) $CXX $([ $t = keptposition ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow \
         $SAN -I $X $S/video/keptposition_test.cpp -o $D/t ;;
       keptposition-src) cp $S/video/keptposition_src.py $D/t ;;
+      # (3.0) subtitles above the controls of the player (SubtitleLift.h; -DOLD_RULE moves nothing, as Kodi)
+      subtitlelift|subtitlelift-old-rule) $CXX $([ $t = subtitlelift ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow \
+        $SAN -I $X $S/video/subtitlelift_test.cpp -o $D/t ;;
+      subtitlelift-src) cp $S/video/subtitlelift_src.py $D/t ;;
       # (2.0: with the subtitles hidden, the forced objects of the picture stream in the language of the audio,
       # ForcedSubtitleStandIn.h; -DOLD_RULE, Kodi's rule alone, must fail; forcedstandin_src.py: where CVideoPlayer
       # reads it. "None" on a Blu-ray: the language of the audio libbluray will play as its subtitle language,
@@ -1752,6 +1756,7 @@ run() {
     settle_src) $RG_PY $D/t $K ;;
     projector_link|projector_panel|projector_control) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_control-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 600 $RG_PY $D/t $D/cli ;;
+    subtitlelift-src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
     projector_src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
     by_hand_src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
     ui3d_src) $RG_PY $D/t $K $H/../../../packages/mediacenter ;;
@@ -1846,6 +1851,8 @@ pass_re() {
     pausesubs*) echo '^PAUSESUBS PASSED$' ;;
     keptposition|keptposition-old-rule) echo '^KEPTPOSITION PASSED$' ;;
     keptposition-src) echo '^KEPTPOSITION-SRC PASSED$' ;;
+    subtitlelift|subtitlelift-old-rule) echo '^SUBTITLELIFT PASSED$' ;;
+    subtitlelift-src) echo '^SUBTITLELIFT-SRC PASSED$' ;;
     forcedstandin|forcedstandin-old-rule) echo '^FORCEDSTANDIN PASSED \(0 failed\)$' ;;
     forcedstandin-src) echo '^FORCEDSTANDIN-SRC PASSED$' ;;
     bdpglang|bdpglang-old-rule) echo '^BDPGLANG PASSED \(0 failed\)$' ;;
@@ -3307,24 +3314,24 @@ check_probe() {
 # the offset sequence that the play item of each picture names (pgsequence, with its mutants); (2.0) a line of the
 # GUI in Chinese or Japanese wrapped between its letters (linebreak); 48 and 48/1.001 frames a second among the
 # common rates (framerate48); subtitles turned off or on, moved in time or another track chosen in a pause, shown in
-# the pause (pausesubs); subtitles kept where the user moves them, where that setting is on (keptposition). Each rule
+# the pause (pausesubs); subtitles kept where the user moves them, where that setting is on (keptposition); subtitles above the controls of the player (subtitlelift). Each rule
 # before must fail ("exit": its test exits with an error)
 # Also check the active mode on leaving calibration, the 3D prompt and pending seeks during a subtitle refresh.
 stage_video() {
   check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
     fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress pendingpicture timeline stereo64 interleave_gl \
     ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel fpprobe twopictures titleshift crop demuxorder \
-    demuxorder_src pgsequence linebreak framerate48 pausesubs keptposition keptposition-src
+    demuxorder_src pgsequence linebreak framerate48 pausesubs keptposition keptposition-src subtitlelift subtitlelift-src
   local t
   for t in bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter queuelevel fpdeep fpdeep_gl \
     shiftkept bdjstill drainprogress pendingpicture stereo64 interleave_gl ptsoffset guidepth stereoinplace filebitrate mvwork \
-    stereolabel fpprobe twopictures titleshift crop demuxorder pgsequence pausesubs keptposition; do
+    stereolabel fpprobe twopictures titleshift crop demuxorder pgsequence pausesubs keptposition subtitlelift; do
     must_fail $t-old-rule exit
   done
   must_fail bdjstill-no-rule2 exit
   must_fail pgsequence-now-rule exit
   mutants fpdeep_src modechoice_src refclock stereolabel twopictures titleshift crop demuxorder demuxorder_src pgsequence \
-    linebreak framerate48 pausesubs keptposition keptposition-src
+    linebreak framerate48 pausesubs keptposition keptposition-src subtitlelift subtitlelift-src
   mutants_clean
 
   local tree rc=0
