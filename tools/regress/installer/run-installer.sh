@@ -198,7 +198,7 @@ stage_same() {
 }
 
 stage_mutants() {
-  local T=$RG_W/mutants m n v
+  local T=$RG_W/mutants m n v own first
   rg_fresh "$T"
   take "$T" || { rg_item mutants FAILED "no installer"; return 1; }
   # (several at a time: each one has a folder of its own, and none of them measures how long anything takes)
@@ -216,8 +216,13 @@ stage_mutants() {
     if [ -f "$T/$n/no" ]; then
       rg_item "mutant.$n" FAILED "the mutant does not apply: $(tail -n 1 "$RG_W/logs/mutant-$n.log")"; continue
     fi
-    # (the number of failed checks that the mutant makes, measured when it was written: "# fails: <n>" in it)
-    v=$(rg_fails "$RG_W/logs/mutant-$n.log" "$(sed -n 's/^# fails: //p' "$m" | head -n 1)" '^FAIL: ')
+    # (the number of failed checks that the mutant makes, measured when it was written: "# fails: <n>" in it; where one of
+    # them depends on the moment at which a signal arrives, "-", and in "# own: <ERE>" the only ones that may fail, of which
+    # the first one always does)
+    own=$(sed -n 's/^# own: //p' "$m" | head -n 1)
+    v=$(rg_fails "$RG_W/logs/mutant-$n.log" "$(sed -n 's/^# fails: //p' "$m" | head -n 1)" '^FAIL: ' "${own:+^FAIL: $own}")
+    first=${own#(}; first=${first%%|*}
+    if [ -n "$own" ] && ! grep -a -q "^FAIL: $first" "$RG_W/logs/mutant-$n.log"; then v="FAILED the check that it breaks did not fail: $first"; fi
     rg_item "mutant.$n" "$(rg_say "$v")" "$(sed -n 's/^# //p' "$m" | head -n 1): $(rg_rest "$v"); $(grep -a -m1 '^FAIL: ' "$RG_W/logs/mutant-$n.log" | cut -c1-120)"
   done
   rg_rm "$T"
