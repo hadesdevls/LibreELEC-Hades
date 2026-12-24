@@ -38,6 +38,12 @@
 #           and in nvidia-legacy-open, the same way; and the other way: without the patch that adds
 #           nvHadesAviUnderscanned(), found by its content, and those after it, the test must not build and the call
 #           must not be found.
+#   mode48hz nvHadesIs48HzOf() (mode48_test.c, nvkms-hades-48hz.h): the 48 Hz modes made of a mode of the EDID that NVKMS
+#           takes over a digital link, and every near miss that it goes on refusing; its place in the validation of a
+#           mode, read in nvkms-modepool.c (m48_call). In the open modules and in nvidia-legacy-open, the same way. Each
+#           rule changed by a mutant (mode48_mutants.py) must fail with its count of failed checks; and the other way:
+#           without the patch that adds nvHadesIs48HzOf(), found by its content, and those after it, the test must not
+#           build and its place must not be found.
 # usage: run-nvkms.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (nvidia-open-kernel-modules/nvidia-open-kernel-modules-<version>.tar.gz, and for contenttype
 # and underscan nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
@@ -558,4 +564,118 @@ stage_colorformat() {
   rg_rm "$NV/all-$it" "$NV/without-$it" "$X" "$X-without" "$M"
 }
 
-rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan" "$@"
+# build_48 <tree> <binary> [<folder of a mutated nvkms-hades-48hz.h>]: mode48_test.c against a tree, the header of the
+# mutant first where one is given
+build_48() {
+  gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function ${3:+-I "$3"} -I "$1/src/nvidia-modeset/include" \
+    -I "$1/src/common/sdk/nvidia/inc" -I "$1/src/common/inc" -I "$1/kernel-open/common/inc" \
+    -I "$1/src/common/unix/common/inc" -o "$2" "$HERE/mode48_test.c"
+}
+# m48_call <tree>: "CALL ok" where nvkms-modepool.c refuses a mode that is not of the EDID unless it is such a 48 Hz
+# mode, sets that only for one that nvHadesIs48HzOf() names, after the search of the EDID and of the VESA modes, and
+# gives its AVI InfoFrame VIC 0. Else "CALL no: " and what is missing.
+m48_call() {
+  python3 -I - "$1" << 'EOF'
+import re, sys
+try:
+    t = open(sys.argv[1] + '/src/nvidia-modeset/src/nvkms-modepool.c', encoding='utf-8', errors='replace').read()
+except OSError:
+    t = ''
+def body(name):
+    m = re.search(r'^static [^\n;]*\b' + name + r'\([^;]*?\n\{.*?^\}', t, re.S | re.M)
+    return ' '.join(re.sub(r'/\*.*?\*/', ' ', m.group(0), flags=re.S).split()) if m else ''
+v, c, f = body('ValidateModeTimings'), body('ConstructModeTimingsMetaData'), body('HadesEdidTimingOf48Hz')
+miss = []
+if not re.search(r'if \(\(flags->source != NvKmsModeSourceEdid\) && \(overrides & '
+                 r'NVKMS_MODE_VALIDATION_ALLOW_NON_EDID_MODES\) == 0 && !flags->hades48Hz(?: && !isDPFailSafeMode)?\) \{', v):
+    miss.append('ValidateModeTimings() does not let it through')
+place = c.find('pTiming = HadesEdidTimingOf48Hz(pDpyEvo, &modeTimings); if (pTiming != NULL) { flags.hades48Hz = TRUE; '
+               'if (nvDpyIsHdmiEvo(pDpyEvo)) { NVT_TIMING timing = *pTiming; '
+               'NvTiming_ConstructVideoInfoframeCtrl(&timing, &infoFrameCtrl); infoFrameCtrl.video_format_id = 0; } }')
+if place < 0 or place < c.find('flags.source = NvKmsModeSourceVesa') or c.count('hades48Hz') != 1:
+    miss.append('ConstructModeTimingsMetaData() does not say it where nothing else was found')
+if 'if (nvHadesIs48HzOf(pModeTimings, &base)) { return pTiming; }' not in f or not f.endswith('return NULL; }'):
+    miss.append('HadesEdidTimingOf48Hz() does not go by nvHadesIs48HzOf()')
+print('CALL ok' if not miss else 'CALL no: ' + '; '.join(miss))
+EOF
+}
+# m48_one <package folder> <package> <item>: mode48_test.c on the source of that recipe with its patches, its mutants,
+# its place (m48_call), and both without the patch that adds nvHadesIs48HzOf()
+m48_one() {
+  local P=$1 PKG=$2 it=$3 L v the c M=$RG_W/mut-$3 name want good=0 bad=0 detail=""
+  L=$RG_W/logs/tree-$it.log
+  if ! rg_log "$L" nvtree "$NV/all-$it" '^$'; then
+    rg_item $it FAILED "no source with the patches: $(rg_last "$L")"
+    rg_item $it.call FAILED "no source with the patches"
+    rg_item $it.mutants FAILED "no source with the patches"
+    rg_item $it.without FAILED "no source with the patches"
+    return 1
+  fi
+  echo "$(grep -a '^NVTREE' "$L")"
+  if rg_log "$RG_W/logs/$it.build.log" build_48 "$NV/all-$it" "$RG_W/$it"; then
+    L=$RG_W/logs/$it.log
+    rg_log "$L" "$RG_W/$it"
+    v=$(rg_pass "$L" '^PASSED$')
+    rg_item $it "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 -E '^[0-9]+ checks' "$L")"
+    rg_fresh "$M"
+    nv_list "$HERE/mode48_mutants.py" "$M/list" 12 2 || rg_fail "incomplete $it mutant list"
+    while read -r name want; do
+      mkdir -p "$M/$name"
+      cp "$NV/all-$it/src/nvidia-modeset/include/nvkms-hades-48hz.h" "$M/$name/"
+      if ! $RG_PY "$HERE/mode48_mutants.py" "$name" "$M/$name/e.py" ||
+         ! rg_edit "$M/$name/nvkms-hades-48hz.h" "$M/$name/e.py" > "$M/$name/edit.log" 2>&1; then
+        bad=$((bad + 1)); detail="$detail $name: the mutant no longer applies;"; continue
+      fi
+      if ! build_48 "$NV/all-$it" "$M/$name/t" "$M/$name" > "$M/$name/build.log" 2>&1; then
+        bad=$((bad + 1)); detail="$detail $name: not built ($(grep -a -m1 'error' "$M/$name/build.log" | cut -c1-100));"
+        continue
+      fi
+      rg_log "$M/$name/run.log" "$M/$name/t"
+      v=$(nv_rejection "$M/$name/run.log" "$want" '^FAIL \(')
+      echo "mutant $it $name: $v"
+      if [ "$(rg_say "$v")" = PASSED ]; then good=$((good + 1)); else bad=$((bad + 1)); detail="$detail $name: $(rg_rest "$v");"; fi
+    done < "$M/list"
+    if [ $bad = 0 ] && [ $good -gt 0 ]; then
+      rg_item $it.mutants PASSED "all $good mutants of the rules caught, each with its count of failed checks"
+    else
+      rg_item $it.mutants FAILED "$bad of $((good + bad)) mutants not as they must be:$detail"
+    fi
+  else
+    rg_item $it FAILED "not built: $(grep -a -m1 'error' "$RG_W/logs/$it.build.log" | cut -c1-180)"
+    rg_item $it.mutants FAILED "the test was not built"
+  fi
+  c=$(m48_call "$NV/all-$it")
+  if [ "$c" = "CALL ok" ]; then
+    rg_item $it.call PASSED "a mode that the EDID does not list is refused but for such a 48 Hz mode, whose AVI InfoFrame has VIC 0"
+  else
+    rg_item $it.call FAILED "$c"
+  fi
+  # the other way: the patch that adds nvHadesIs48HzOf(), found by its content, left out, and those after it
+  rg_le_tree "$RG_W/le-list" $P/patches
+  the=$(grep -l -F 'nvHadesIs48HzOf' "$RG_W/le-list/$P/patches"/*.patch | head -n 1)
+  rg_rm "$RG_W/le-list"
+  if [ -z "$the" ]; then rg_item $it.without FAILED "no patch of $P adds nvHadesIs48HzOf()"; return 1; fi
+  the=$(basename "$the")
+  L=$RG_W/logs/tree-$it-without.log
+  if ! rg_log "$L" nvtree "$NV/without-$it" "^$(printf '%s' "$the" | sed 's/[.]/[.]/g')\$" stop; then
+    rg_item $it.without FAILED "no source without $the: $(rg_last "$L")"; return 1
+  fi
+  c=$(m48_call "$NV/without-$it")
+  if build_48 "$NV/without-$it" "$RG_W/$it-without" > "$RG_W/logs/$it-without.build.log" 2>&1; then
+    rg_item $it.without FAILED "it builds without $the"
+  elif [ "$c" = "CALL ok" ]; then
+    rg_item $it.without FAILED "its place is there without $the"
+  elif grep -a -q 'nvkms-hades-48hz' "$RG_W/logs/$it-without.build.log"; then
+    rg_item $it.without PASSED "it does not build without $the, as it must, and its place is not found (${c#CALL no: })"
+  else
+    rg_item $it.without FAILED "it does not build without $the, for another reason: $(grep -a -m1 'error' "$RG_W/logs/$it-without.build.log" | cut -c1-160)"
+  fi
+  rg_rm "$NV/all-$it" "$NV/without-$it" "$M"
+}
+
+stage_mode48hz() {
+  m48_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules mode48hz
+  m48_one packages/graphics/nvidia-legacy-open nvidia-legacy-open mode48hz.legacy
+}
+
+rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz" "$@"

@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:45:00 +0000
+Subject: [PATCH] nvkms: take a 48 Hz mode made of a mode of the EDID
+
+Over a digital link NVKMS takes from its client only the modes that the
+EDID lists ("Only EDID-provided modes are allowed"), where the EDID says
+continuous frequency too. Linux takes any mode that its client sets and
+that the link carries, which is how a player shows a video of 48 pictures
+a second on a display that announces no 48 Hz mode: the timing of a mode
+of the display's own, at the clock of 48 Hz. Kodi's setting "Try 48 Hz on
+this display" (off by default) sets such a mode and asks whether the
+display shows it, going back by itself without an answer. With NVKMS
+every one of them was refused, and the setting did nothing.
+
+NVKMS now takes a mode of 48 Hz (or 47.952 Hz) that has the totals, the
+porches and the syncs of a progressive 2D mode of the EDID at 60 Hz (at
+four fifths of its clock: 475.2 MHz at 3840x2160) or at 24 Hz (at twice
+its clock: the 48 Hz mode of CTA-861, 594 MHz), and no other mode that
+the EDID does not list (nvHadesIs48HzOf()). The rest of the validation of
+such a mode is the one of any mode that the EDID does not list: the EDID's
+highest pixel clock and its ranges of line and refresh rates hold, without
+the leave that a mode of the EDID has to contradict them, and so do the
+limits of the link and of the GPU. YCbCr 4:2:0 is not chosen for it.
+
+Its AVI InfoFrame says what the one of that mode of the EDID says (the
+aspect ratio, the scan information), with VIC 0, as it is not that
+format; the vendor InfoFrame of HDMI 1.4b does not go out, as no HDMI_VIC
+names it.
+
+No mode is added to any list: what the driver lists, and every mode set
+of a listed mode, stay as they were.
+
+A host test of nvHadesIs48HzOf() (mode48_test.c, 53 checks: the modes of
+VIC 16, 32, 93, 97 and 102 made as Kodi makes them, and each near miss)
+passes and fails on each of 12 changes of its rules. NVKMS builds without
+a new warning. Not tried on hardware.
+---
+ src/nvidia-modeset/include/nvkms-hades-48hz.h | 82 +++++++++++++++++++++++++++
+ src/nvidia-modeset/src/nvkms-modepool.c       | 49 ++++++++++++++++
+ 2 files changed, 131 insertions(+)
+ create mode 100644 src/nvidia-modeset/include/nvkms-hades-48hz.h
+
+diff --git a/src/nvidia-modeset/include/nvkms-hades-48hz.h b/src/nvidia-modeset/include/nvkms-hades-48hz.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..55b1af2b531408ac6952ed11c83e47137e9f280b
+--- /dev/null
++++ b/src/nvidia-modeset/include/nvkms-hades-48hz.h
+@@ -0,0 +1,82 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 LibreELEC Hades
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ */
++
++#ifndef __NVKMS_HADES_48HZ_H__
++#define __NVKMS_HADES_48HZ_H__
++
++#include "nvtypes.h"
++#include "nv_mode_timings.h"
++
++/*
++ * Hades: a mode of 48 Hz (or 47.952 Hz) that is one of the display's own modes
++ * at another clock: the same timing as its 60 Hz mode at four fifths of the
++ * clock, or as its 24 Hz mode at twice it (which is the 48 Hz mode of CTA-861).
++ * NVKMS takes over a digital link only the modes that the EDID lists; Linux
++ * takes any mode that its client sets and the link carries, and Kodi's setting
++ * "Try 48 Hz on this display" sets such a one for a video of 48 pictures a
++ * second, asking whether the display shows it. So NVKMS takes these two too,
++ * and no other: what the EDID says of clocks and rates still holds for them, as
++ * for any mode that it does not list (ValidateModeTimings()).
++ *
++ * NV_TRUE where pMode has the totals, the porches and the syncs of pBase, a
++ * progressive 2D mode of the EDID at 24 or 60 Hz (or 1000/1001 of it), at 48 Hz
++ * (or 47.952). A rate is compared to 0.01 Hz, as the clock comes in kHz.
++ */
++static inline NvBool nvHadesRateIsNear(const NvModeTimings *pTimings,
++                                       NvU32 lowHz1k, NvU32 highHz1k)
++{
++    const NvU64 total = (NvU64)pTimings->hTotal * pTimings->vTotal;
++    const NvU64 clock1k = pTimings->pixelClockHz * 1000;
++
++    return (total != 0) &&
++           (clock1k >= (lowHz1k - 10) * total) &&
++           (clock1k <= (highHz1k + 10) * total);
++}
++
++static inline NvBool nvHadesIs48HzOf(const NvModeTimings *pMode,
++                                     const NvModeTimings *pBase)
++{
++    if (!nvHadesRateIsNear(pMode, 47952, 48000) ||
++        !(nvHadesRateIsNear(pBase, 23976, 24000) ||
++          nvHadesRateIsNear(pBase, 59940, 60000))) {
++        return NV_FALSE;
++    }
++
++    if (pMode->interlaced || pMode->doubleScan || pMode->hdmi3D ||
++        pBase->interlaced || pBase->doubleScan || pBase->hdmi3D) {
++        return NV_FALSE;
++    }
++
++    return pMode->hVisible   == pBase->hVisible   &&
++           pMode->hSyncStart == pBase->hSyncStart &&
++           pMode->hSyncEnd   == pBase->hSyncEnd   &&
++           pMode->hTotal     == pBase->hTotal     &&
++           pMode->vVisible   == pBase->vVisible   &&
++           pMode->vSyncStart == pBase->vSyncStart &&
++           pMode->vSyncEnd   == pBase->vSyncEnd   &&
++           pMode->vTotal     == pBase->vTotal     &&
++           pMode->hSyncNeg   == pBase->hSyncNeg   &&
++           pMode->vSyncNeg   == pBase->vSyncNeg;
++}
++
++#endif /* __NVKMS_HADES_48HZ_H__ */
+diff --git a/src/nvidia-modeset/src/nvkms-modepool.c b/src/nvidia-modeset/src/nvkms-modepool.c
+index f99670e8dbb09aea740223604096dffc121131f2..5efdeaf45edbd0c165ed1a28f1a765e424bb0d44 100644
+--- a/src/nvidia-modeset/src/nvkms-modepool.c
++++ b/src/nvidia-modeset/src/nvkms-modepool.c
+@@ -37,6 +37,8 @@
+ #include "nvkms-prealloc.h"
+ 
+ #include "nvkms-api.h"
++#include "nvkms-hades.h"
++#include "nvkms-hades-48hz.h"
+ 
+ #include "dp/nvdp-connector-event-sink.h"
+ 
+@@ -44,6 +46,8 @@ typedef struct {
+     enum NvKmsModeSource source;
+     NvBool patchedStereoTimings;
+     NvBool dscPassThrough;
++    /* Hades: a 48 Hz mode made of a mode of the EDID (nvHadesIs48HzOf()) */
++    NvBool hades48Hz;
+ } EvoValidateModeFlags;
+ 
+ static NvBool
+@@ -1194,6 +1198,7 @@ static NvBool ValidateModeTimings(
+ 
+     if ((flags->source != NvKmsModeSourceEdid) &&
+         (overrides & NVKMS_MODE_VALIDATION_ALLOW_NON_EDID_MODES) == 0 &&
++        !flags->hades48Hz &&
+         !isDPFailSafeMode) {
+ 
+         NvBool continuousFrequency = TRUE;
+@@ -2094,6 +2099,33 @@ found:
+     return pPreferredTiming;
+ }
+ 
++/*
++ * Hades: the timing of the EDID that a mode that the EDID does not list is a
++ * 48 Hz mode of (nvHadesIs48HzOf()); NULL where it is of none.
++ */
++static const NVT_TIMING *HadesEdidTimingOf48Hz(const NVDpyEvoRec *pDpyEvo,
++                                               const NvModeTimings *pModeTimings)
++{
++    int i;
++
++    if (!pDpyEvo->parsedEdid.valid) {
++        return NULL;
++    }
++
++    for (i = 0; i < pDpyEvo->parsedEdid.info.total_timings; i++) {
++        const NVT_TIMING *pTiming = &pDpyEvo->parsedEdid.info.timing[i];
++        NvModeTimings base;
++
++        NVT_TIMINGtoNvModeTimings(pTiming, &base);
++
++        if (nvHadesIs48HzOf(pModeTimings, &base)) {
++            return pTiming;
++        }
++    }
++
++    return NULL;
++}
++
+ static void ConstructEmpInfoFrameCtrl(
+     const NVT_TIMING *pTiming,
+     NVT_EXTENDED_METADATA_PACKET_INFOFRAME_CTRL *pEmpCtrl)
+@@ -2288,6 +2320,23 @@ static NvBool ConstructModeTimingsMetaData(
+         return FALSE;
+     }
+ 
++    /*
++     * Hades: a 48 Hz mode made of a mode of the EDID is taken
++     * (ValidateModeTimings()). Its AVI InfoFrame says what that mode's says,
++     * but for the VIC: it is not that format.
++     */
++    pTiming = HadesEdidTimingOf48Hz(pDpyEvo, &modeTimings);
++    if (pTiming != NULL) {
++        flags.hades48Hz = TRUE;
++
++        if (nvDpyIsHdmiEvo(pDpyEvo)) {
++            NVT_TIMING timing = *pTiming;
++
++            NvTiming_ConstructVideoInfoframeCtrl(&timing, &infoFrameCtrl);
++            infoFrameCtrl.video_format_id = 0;
++        }
++    }
++
+ done:
+     *pFlags = flags;
+     if (pInfoFrameCtrl != NULL) {
+-- 
+2.55.0
