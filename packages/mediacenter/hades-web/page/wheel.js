@@ -76,7 +76,8 @@ export function wheel() {
     if (state.pic?.can)
       return order('trymany', `${SATURATION}${name}=${strong};${HUE}${name}=${turned}`);
     // (with nothing on, it is for every film, as any other value of the picture)
-    await putSetting(SATURATION + name, String(strong));
+    if (await putSetting(SATURATION + name, String(strong)) === 'lost')
+      return 'lost';
     return putSetting(HUE + name, String(turned));
   });
   const moves = (name, strong, turned) => {
@@ -121,7 +122,7 @@ export function wheel() {
     data = now.state === 'on' && now.chart ? bytes(now.chart) : null;
     graph.paint();
   }, set(controls) {
-    if (performance.now() < until)
+    if (performance.now() < until || send.waits())
       return;
     for (const [name] of COLOURS)
       values[name] = [SATURATION, HUE].map(id => +(controls.find(c => c.id === id + name)?.use ?? 0));

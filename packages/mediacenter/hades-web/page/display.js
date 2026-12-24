@@ -6,7 +6,7 @@
 // kept for it and is there with every film; SDR and HDR each have their own.
 import {el, set, fill, hide, button, say} from './dom.js';
 import {state, order, pull} from './link.js';
-import {seg, slider, part, row, note, cap, num, signed, last, radios, radio, sure} from './kit.js';
+import {seg, slider, part, row, note, cap, num, signed, radios, radio, sure} from './kit.js';
 import {help} from './setting.js';
 import {halves} from './halves.js';
 import {because} from './why.js';
@@ -19,7 +19,11 @@ const GREYS = {sdr: [1, /^Window 10 %: grey 80 %/, /^Window 10 %: grey 20 %/], h
 const INKS = ['colours.red', 'colours.green', 'colours.blue', 'colours.white'];
 const FILMS = [.64, .33, .3, .6, .15, .06, .3127, .329];
 /** What a value that was not taken is told with */
-export const failed = came => came === 'done' || came === 'lost' || say(t(came === 'level' ? 'no.level' : 'set.not'));
+export const failed = came => {
+  if (came !== 'done' && came !== 'lost')
+    say(t(came === 'level' ? 'no.level' : 'set.not'));
+  return came;
+};
 
 export function display(shell, node, have) {
   let kind = null, chosen = false, grey = 0, asked = 0, files = null, filesOf = null;
@@ -37,8 +41,8 @@ export function display(shell, node, have) {
       if (!told)
         return;
       if (!one) {
-        const go = last(v => order('handput', [`${kind}.${name}`, String(+v.toFixed(told.dec))]).then(failed));
-        one = slider({name: told.n, min: told.lo, max: told.hi, step: told.st, words: unit, zero: told.c, run: go});
+        one = slider({name: told.n, min: told.lo, max: told.hi, step: told.st, words: unit, zero: told.c,
+          run: v => put(`${kind}.${name}`, String(+v.toFixed(told.dec)))});
         // (what it does, once: the green and the blue do the same as the red)
         const anew = !words.slice(0, words.indexOf(told)).some(before => before.h === told.h);
         place.append(one.node, ...anew ? [help(told.h)] : [], el('div', {class: 'from pairs'}, back));

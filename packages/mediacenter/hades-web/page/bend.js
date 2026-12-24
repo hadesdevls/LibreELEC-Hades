@@ -49,7 +49,7 @@ export function bend(have, eyes, told, ratio) {
   // mine: the one that is drawn, {id, name, fixed, peak, p}, or null, the automatic one; there: the one that the lines have
   let mine = null, there = null, taken = '', until = 0, picked = -1, gone = -1, fresh = true, whole = true, other = 0, beside = [];
   let lines = null, scene = null, spot = null, place = null;
-  const held = () => performance.now() < until, touch = () => until = performance.now() + 1500;
+  const held = () => performance.now() < until || send.waits(), touch = () => until = performance.now() + 1500;
   const can = () => !!state.pic?.can, reach = () => lines?.peak || mine?.peak || eyes.now()?.limit || 1000;
   const wholeNow = () => whole && !!lines || !!mine?.fixed;
 
@@ -241,6 +241,7 @@ export function bend(have, eyes, told, ratio) {
       say(t('hand.curve.not'));
     else if (came === 'nothing')
       say(t('look.wait'));
+    return came;
   });
   function changed() {
     touch();
@@ -287,6 +288,9 @@ export function bend(have, eyes, told, ratio) {
   /** The lines of the player, of the scene that is on */
   const ask = last(async () => {
     const came = maps() ? await pull('handlines', [other, ...beside].join(';')) : null;
+    // (a film that goes to another place has none for a moment: those that there are stay until there are others)
+    if (typeof came === 'string')
+      return came;
     const was = !!lines;
     lines = came?.now ? {...came, now: came.now.map(pq), auto: came.auto.map(pq), other: came.other?.map(pq),
       beside: came.beside.map(one => one.map(pq))} : null;

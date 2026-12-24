@@ -50,23 +50,25 @@ export const shown = v => `${(v / 100).toFixed(2)}:1`;
 
 export function fit(shell, node, have) {
   // moved: what a finger did, until the player has had time to do it
-  let now = null, moved = {}, until = 0, place = null, frame = [16, 9];
-  const held = () => performance.now() < until, stays = () => state.lut?.hand?.screen?.s === 'stays';
+  let now = null, moved = {}, until = 0, place = null, frame = [16, 9], sends = [];
+  const held = () => performance.now() < until || sends.some(send => send.waits()), stays = () => state.lut?.hand?.screen?.s === 'stays';
   const values = () => ({...Object.fromEntries(now.values.map(v => [v.k, v.v])), ...held() ? moved : {}});
   const touch = change => {
     moved = {...held() ? moved : {}, ...change};
     until = performance.now() + 1500;
     fill(wrong, true, () => null);
-    clearTimeout(touch.then);
-    touch.then = setTimeout(paint, 1550);
+    rest();
     paint();
+  };
+  const rest = () => {
+    clearTimeout(rest.then);
+    rest.then = setTimeout(paint, 1550);
   };
   const put = async (name, v) => {
     const came = await order('handput', [`screen.${name}`, v ? String(v) : '']);
     if (came !== 'done')
       until = 0;
-    failed(came);
-    return came === 'done';
+    return failed(came);
   };
 
   // ---- the drawing
@@ -144,11 +146,11 @@ export function fit(shell, node, have) {
       put('at', +id);
     })).node, cap(at.h)]);
     fill(edges, four.map(v => [v.n, v.h, v.hi]), () => four.map((v, i) => {
-      const send = last(to => put(v.k, to));
+      const send = sends[i] = last(to => put(v.k, to));
       const one = sides[v.k] = slider({name: v.n, min: 0, max: v.hi, step: .1, words: n => `${num(n, 1)} %`, run: n => {
         n = +n.toFixed(1);
         touch({[v.k]: n});
-        send(n);
+        send(n).then(rest);
       }});
       return el('div', {class: 'set', 'data-id': v.k}, one.node, i === 0 && help(v.h));
     }));

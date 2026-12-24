@@ -334,6 +334,16 @@ async function next() {
   busy = ordered = false;
   next();
 }
+/** After a 'lost': whether the player is in touch again before this many ms */
+export const inTouch = ms => new Promise(done => {
+  const from = performance.now();
+  const over = yes => {
+    clearTimeout(end);
+    off();
+    done(yes);
+  };
+  const end = setTimeout(over, Math.max(0, ms), false), off = watch(() => heard > from && over(state.phase === 'in'));
+});
 /** Whether an order of a finger waits for its answer */
 export const isBusy = () => ordered || queue.length > 0;
 

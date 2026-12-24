@@ -118,8 +118,10 @@ export function help(text) {
 /** The setting whole, as in its page: the control, its help, and what is worth knowing of its value now */
 export function setting(first) {
   const put = async value => {
-    if (await putSetting(first.id, value) === 'done' && first.tv && value === 'true')
+    const came = await putSetting(first.id, value);
+    if (came === 'done' && first.tv && value === 'true')
       say(t('set.tv.now'));
+    return came;
   }, one = control(first, put), from = el('div', {class: 'from'});
   const node = el('div', {class: 'set', 'data-id': first.id}, one.node, first.h && help(first.h), from);
   return {node, id: first.id, level: first.l, set(told) {

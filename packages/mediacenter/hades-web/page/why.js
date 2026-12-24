@@ -23,7 +23,7 @@ export function because(shell, told) {
     if (s)
       return s === 'applied' ? null : note(...words[s]?.() || [t('hand.why.bad')], now.d && el('small', {lang: 'en', dir: 'ltr', text: now.d}));
     const p = told();
-    if (!p?.film || state.now?.s === 'none' || p.controls.some(c => c.here && ids.some(id => c.id === V + id)))
+    if (!p?.film || !state.pic?.route || state.now?.s === 'none' || p.controls.some(c => c.here && ids.some(id => c.id === V + id)))
       return null;
     const why = state.pic?.route === 'kodi' ? 'kodi' : p.film.f === 'sdr' ? 'asitis' : maps() ? 'metadata' : 'tv';
     return note(...words[why]());

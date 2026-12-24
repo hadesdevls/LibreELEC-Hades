@@ -4,7 +4,7 @@
 // The controls that the sections share. Each one is {node, set(...)}: what it shows is given to it with set(), and it
 // touches only what changes. What it does is given to it with run.
 import {el, set, fill, hide, button, icon, sheet, shut, say, buzz, draw} from './dom.js';
-import {state} from './link.js';
+import {state, inTouch} from './link.js';
 import {locale, t} from './text.js';
 
 export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -148,21 +148,34 @@ export function choose(title, options, now, pick, ...more) {
 
 // ------------------------------------------------------------------------------------------- what is moved
 
-/** Does the last of what is asked for, one at a time: a finger moves faster than an answer comes */
+const AGAIN_MS = 20000; // for so long, what a finger did is still what somebody wants
+
+/**
+ * Does the last of what is asked for, one at a time: a finger moves faster than an answer comes. Where run() says that it
+ * was 'lost' with the connection, it is asked for again as soon as there is one: it is for values, that can be put twice.
+ * waits(): whether it is not done yet, or was only now, and the player has not said so.
+ */
 export function last(run) {
-  let busy = false, waits = null;
-  return async (...args) => {
+  let busy = false, waits = null, until = 0, rests = 0;
+  const go = async (...args) => {
     waits = args;
+    until = performance.now() + AGAIN_MS;
     if (busy)
       return;
     busy = true;
     while (waits) {
       const mine = waits;
       waits = null;
-      await run(...mine);
+      if (await run(...mine) === 'lost' && await inTouch(until - performance.now())) {
+        waits ||= mine;
+        rests = Infinity;
+      } else if (rests)
+        rests = performance.now() + 1500;
     }
     busy = false;
   };
+  go.waits = () => busy || performance.now() < rests;
+  return go;
 }
 
 let ids = 0;
@@ -193,11 +206,11 @@ export function slider({name, help = '', min, max, step = 1, words = v => num(v)
       set(input, {min: low, max: high});
     set(input, {disabled: off});
     set(small, {text: h, hidden: !h});
-    if (performance.now() > until) {
+    if (performance.now() > until && !go.waits()) {
       input.value = value;
       paint(value);
     }
-  }, held: () => performance.now() < until};
+  }, held: () => performance.now() < until || go.waits()};
 }
 
 /** Two buttons, and between them what it is at: for what is told by the ear, a little at a time */
