@@ -245,6 +245,7 @@ hades_seal_say() { echo "hades-seal: $1" >>@/kmsg; }
 hades_sb_say() { :; }
 hades_seal_chores() { :; }
 hades_reset_hide() { :; }
+hades_scripts_ask() { :; }
 hades_sb_renew() { :; }
 hades_menus_sum() { cat @/menus; }
 hades_menu_label() { :; }

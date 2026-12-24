@@ -174,7 +174,7 @@
 #                arrows drawn for each attempt and shown only on the screen, 3 attempts, in the kernel's TER16x32
 #                where the font is smaller, once fbcon has the screen; confirm_test.py, with stand-ins for the
 #                devices, the clock, the console and its font) and its texts in the settings add-on of the recipe
-#                (LibreELEC-settings-9613), each of its 34 mutations must fail a check, and so must the add-on
+#                (LibreELEC-settings-9613), each of its 35 mutations must fail a check, and so must the add-on
 #                with 9613 reversed, and with 9798 reversed (the settings that send a person to that screen say what
 #                it asks); and what the init counts of the attempts on the boot partition (3 in a start, 10
 #                until a person says yes: confirm_init_test.sh, with the busybox of the initramfs, which runs the init),
@@ -274,12 +274,12 @@
 #   grubpatches  two changes of GRUB, compiled for this computer with stand-ins for the firmware (grub_patches_test.py):
 #                the output that the boot menu is drawn on (grub-9028), on lists of outputs, and the picture that the
 #                selected entry has of its own (grub-9029); each of its 9 mutations must fail
-#   systemstart  (3.0) what a start does with a system that it can check and with one that it cannot
-#                (system_start_test.py): the init of the
+#   systemstart  (3.0) what a start does with a system that it can check and with one that it cannot, and with the scripts
+#                of the boot partition (system_start_test.py): the init of the
 #                tree, whole, in User-Mode Linux (a kernel that runs as a program of the host: no virtual machine and no
 #                right of root), with the programs of the system tree of the build folder, on a boot partition and a
 #                storage in files, with two releases that are two builds with a key each; who is at the computer is an
-#                input device of that kernel; each of its 16 mutations (of the init, of hades-verity and of hades-ask)
+#                input device of that kernel; each of its 20 mutations (of the init, of hades-verity and of hades-ask)
 #                must fail a check
 #   systemcut    (3.0) the power cut at every step of an update between releases that check their system, and from and
 #                to 2.0.1, with Secure Boot and without it, in the same lab (system_cut_test.py): after each cut a
@@ -1358,7 +1358,7 @@ stage_confirm() {
   rg_log "$L" python3 -I "$HERE/confirm_test.py" "$T/$C" $S/src "$T/$I" $S/work
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item confirm "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P21 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
+  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P21 P22 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
     if grep -a -q "^ok: mutation $m " "$L"; then rg_item confirm.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
     else rg_item confirm.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done

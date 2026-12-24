@@ -248,6 +248,138 @@ hades_with_efivars() {
   return $rc
 }
 
+# The decisions that a person took at the computer, on the boot partition: a text in two copies, NAME and NAME.2, each with
+# its count and its sum (hades-verity.c says how they are). One that lowers the protection is signed with the key of
+# this computer and, with Secure Boot, counts only so: the boot partition can be written from any other system.
+# hades_decision NAME: its text, of the last whole copy. 0: there; 1: none; 2: no copy is whole; 3: whole, not signed for
+# this computer; 4: a file of before 3.0, as it is
+hades_decision() {
+  local d
+  d=$(hades_confirm_flash)
+  [ -e "$d/$1" ] || [ -e "$d/$1.2" ] || return 1
+  hades_drive_setup
+  if [ "$HADES_DRIVE_SB" = yes ]; then
+    hades_with_efivars hades-verity get "$d" "$1"
+  else
+    hades-verity get "$d" "$1"
+  fi
+}
+
+# The boot partition writable for the command that is given, and read-only again where it was so
+hades_flash_open() {
+  local d rc ro=""
+  d=$(hades_confirm_flash)
+  if grep -q " $d [^ ]* ro[, ]" /proc/mounts; then
+    mount -o remount,rw "$d" || return 6
+    ro=yes
+  fi
+  "$@"
+  rc=$?
+  sync
+  [ -z "$ro" ] || mount -o remount,ro "$d"
+  return $rc
+}
+
+# The standard input kept as the text of the decision NAME, signed where this computer has a key. 0; 1: it could not be
+# written, or (with Secure Boot) not be signed, and is not in force
+hades_decision_keep() {
+  local d slot rc
+  d=$(hades_confirm_flash)
+  slot=${d%/flash}$HADES_SB_SLOT
+  hades_drive_setup
+  # (hades_sb_slot_state reads the slot of $HADES_SB_SLOT)
+  if [ -f "$d/HADES-SB.CER" ] && [ "$(HADES_SB_SLOT=$slot HADES_SB_SLOT_DIR=${d%/flash}$HADES_SB_SLOT_DIR; hades_sb_slot_state)" = key ]; then
+    hades_flash_open hades-verity put "$d" "$1" "$slot" "$d/HADES-SB.CER" 2>/tmp/hades-verity.log
+  elif [ "$HADES_DRIVE_SB" = yes ]; then
+    echo "hades-verity: this computer has no key to sign it with" >/tmp/hades-verity.log
+    cat >/dev/null
+    false
+  else
+    hades_flash_open hades-verity put "$d" "$1" 2>/tmp/hades-verity.log
+  fi
+  rc=$?
+  [ $rc = 0 ] || hades_seal_say "$1 on the boot partition: $(sed 's/^hades-verity: //' /tmp/hades-verity.log 2>/dev/null | tail -n 1)"
+  # (one copy of the two is enough to be in force)
+  [ $rc = 0 ] || [ $rc = 5 ]
+}
+
+hades_decision_drop() {
+  hades_flash_open hades-verity drop "$(hades_confirm_flash)" "$1"
+}
+
+# The scripts of the boot partition that the start runs as root (post-flash.sh, mount-storage.sh, post-sysroot.sh). With
+# Secure Boot, one runs only as a person at the computer allowed it, for that very content (its SHA-256, in the decision
+# hades-scripts, signed): the boot partition can be written from any other system, and these run before everything else.
+# One that was not allowed does not run in this start, which asks once the system is there (hades_scripts_ask); a "no" is
+# kept too, so that each start does not wait for an answer again, until the content changes or the settings ask for the
+# question. What runs is a copy in memory, the one that was summed. Without Secure Boot they run as they always did.
+HADES_SCRIPTS=""
+HADES_SCRIPTS_READ=""
+HADES_SCRIPTS_NEW=""
+HADES_SCRIPT=""
+
+# whether the script $1 of the boot partition is to run in this start: HADES_SCRIPT is what to run
+hades_script_runs() {
+  local sum
+  [ -f "/flash/$1" ] || return 1
+  HADES_SCRIPT=/flash/$1
+  hades_drive_setup
+  [ "$HADES_DRIVE_SB" = yes ] || return 0
+  if [ -z "$HADES_SCRIPTS_READ" ]; then
+    HADES_SCRIPTS_READ=yes
+    HADES_SCRIPTS=$(hades_decision hades-scripts) || HADES_SCRIPTS=""
+  fi
+  HADES_SCRIPT=/tmp/hades-script-$1
+  cp "/flash/$1" "$HADES_SCRIPT"
+  sum=$(hades-verity sum "$HADES_SCRIPT" 2>/dev/null | awk '{ print $1 }')
+  if [ ${#sum} = 64 ] && echo "$HADES_SCRIPTS" | grep -qxF "run $sum $1"; then
+    return 0
+  fi
+  rm -f "$HADES_SCRIPT"
+  if echo "$HADES_SCRIPTS" | grep -qxF "no $sum $1"; then
+    hades_seal_say "$1 of the boot partition does not run: it was not allowed at the computer (SHA-256 $sum)"
+    echo "no $1" >>/dev/.hades_scripts
+  else
+    hades_seal_say "$1 of the boot partition does not run in this start: nobody has allowed it at the computer yet (SHA-256 $sum)"
+    HADES_SCRIPTS_NEW="$HADES_SCRIPTS_NEW$sum $1
+"
+  fi
+  return 1
+}
+
+# The scripts that did not run because nobody had answered for them: asked now, with the programs of the system (which
+# is checked), and the answer kept. With a yes to any the system starts again, so that it runs in its place.
+hades_scripts_ask() {
+  local sum name list="$HADES_SCRIPTS" yes=""
+  [ -n "$HADES_SCRIPTS_NEW" ] || return 0
+  while read -r sum name; do
+    [ ${#sum} = 64 ] || continue
+    # (what was said of another content of the same script goes)
+    list=$(echo "$list" | grep -v " $name\$" | grep .)
+    if hades_confirm script "$name"; then
+      list="$list
+run $sum $name"
+      yes="$yes $name"
+    else
+      list="$list
+no $sum $name"
+      echo "no $name" >>/dev/.hades_scripts
+    fi
+  done <<EOT
+$HADES_SCRIPTS_NEW
+EOT
+  HADES_SCRIPTS_NEW=""
+  if ! echo "$list" | grep . | hades_decision_keep hades-scripts; then
+    [ -z "$yes" ] || hades_request_result "script: failed (the boot partition could not keep it)"
+    return 0
+  fi
+  if [ -n "$yes" ]; then
+    HADES_REQ_RESTART=yes
+    HADES_RESTART_SAY="Allowed at the computer:$yes. LibreELEC Hades starts again, and runs it from now on."
+  fi
+  return 0
+}
+
 # The system of the file $1 mounted at $2 where this kernel can check it. 0, and HADES_SYSTEM_IS says by whom it is signed;
 # else what hades-verity says, and HADES_SYSTEM_WHY in words
 hades_system_check() {
@@ -364,8 +496,8 @@ mount_sysroot() {
     hades_system_mount "/flash/$IMAGE_SYSTEM"
   fi
 
-  if [ -f /flash/post-sysroot.sh ]; then
-    . /flash/post-sysroot.sh
+  if hades_script_runs post-sysroot.sh; then
+    . $HADES_SCRIPT
   fi
 }
 
@@ -2180,8 +2312,8 @@ mount_flash() {
   # Hades: from here on no group of the IOMMU changes its domain (hades_iommu_lock), also not by the hook below
   hades_iommu_lock
 
-  if [ -f /flash/post-flash.sh ]; then
-    . /flash/post-flash.sh
+  if hades_script_runs post-flash.sh; then
+    . $HADES_SCRIPT
   fi
 }
 
@@ -2228,8 +2360,8 @@ mount_storage() {
       fi
     fi
 
-    if [ -f /flash/mount-storage.sh ]; then
-      . /flash/mount-storage.sh
+    if hades_script_runs mount-storage.sh; then
+      . $HADES_SCRIPT
     else
       mount_part "$disk" "/storage" "rw,noatime"
     fi
@@ -5080,12 +5212,12 @@ hades_writable_partitions() {
 }
 
 # The yes of a person at the computer (usr/lib/libreelec/hades-confirm) to what $1 names (once, always, menu, any,
-# approved, older, installer, line, nokey, sealfail, writable, shell, rescue, internal, boot; $2: what it is about), on
-# the screen and in the language of Kodi, for 60 seconds: the power button of the computer, or a code of arrows drawn for
-# it and shown only on the screen, typed with a keyboard or a remote and then OK. A wrong code takes an attempt: 3 in a start, and 10 since a person last said yes here, counted
-# on the boot partition (hades-confirm-wrong) before the question is asked, so that a start cut off while it asks keeps
-# them taken; a yes sets them back to 0. Without an attempt left, or where they cannot be counted, only the power
-# button. 0: allowed.
+# approved, older, installer, line, nokey, sealfail, writable, shell, rescue, internal, boot, script; $2: what it is
+# about), on the screen and in the language of Kodi, for 60 seconds: the power button of the computer, or a code of
+# arrows drawn for it and shown only on the screen, typed with a keyboard or a remote and then OK. A wrong code takes an
+# attempt: 3 in a start, and 10 since a person last said yes here, counted on the boot partition (hades-confirm-wrong)
+# before the question is asked, so that a start cut off while it asks keeps them taken; a yes sets them back to 0.
+# Without an attempt left, or where they cannot be counted, only the power button. 0: allowed.
 HADES_CONFIRM_START=0
 HADES_CONFIRM_COUNT=hades-confirm-wrong
 
@@ -5337,11 +5469,24 @@ hades_boot_forget() {
 #            protection.
 #   menu     one line per change of the boot menus, as internal-disks takes it: "on" (with a yes here: the menus start
 #            the entry that shows the internal disks), "off", "wait N", "option NAME on|off"; in that order.
+#   scripts  "ask": the scripts of the boot partition that a person did not allow are asked about again (hades_scripts_ask).
+#            Nothing asked for that: it only asks.
 #   boot     another system of this computer started now, and allowed from then on (hades_boot_request). With a yes here;
 #            the computer then restarts into it, and the other requests wait for the next start of this system.
 #   noboot   systems that are no longer allowed (hades_boot_forget). Nothing asked.
 hades_request_file() {
   [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -t "$1" 2>/dev/null | awk '{ print $5 }')" = 0 ]
+}
+
+# the scripts that were not allowed, as if nobody had been asked: hades_scripts_ask asks about them in this start
+hades_scripts_again() {
+  local f sum
+  for f in post-flash.sh mount-storage.sh post-sysroot.sh; do
+    [ -f "/sysroot/flash/$f" ] || continue
+    sum=$(hades-verity sum "/sysroot/flash/$f" 2>/dev/null | awk '{ print $1 }')
+    echo "$HADES_SCRIPTS" | grep -qxF "no $sum $f" && HADES_SCRIPTS_NEW="$HADES_SCRIPTS_NEW$sum $f
+"
+  done
 }
 
 hades_requests() {
@@ -5350,8 +5495,19 @@ hades_requests() {
   # (the result of the requests of before stays until there are new ones: the settings read it, and take it away, when
   # Kodi starts, and a start that the menus changed by them is made again at once, before Kodi)
   [ -e "$d/unseal" ] || [ -L "$d/unseal" ] || [ -e "$d/seal" ] || [ -L "$d/seal" ] || [ -e "$d/menu" ] ||
-    [ -L "$d/menu" ] || [ -e "$d/boot" ] || [ -L "$d/boot" ] || [ -e "$d/noboot" ] || [ -L "$d/noboot" ] || return 0
+    [ -L "$d/menu" ] || [ -e "$d/boot" ] || [ -L "$d/boot" ] || [ -e "$d/noboot" ] || [ -L "$d/noboot" ] ||
+    [ -e "$d/scripts" ] || [ -L "$d/scripts" ] || return 0
   rm -f "$d/result"
+  if [ -e "$d/scripts" ] || [ -L "$d/scripts" ]; then
+    what=""
+    hades_request_file "$d/scripts" && what=$(head -n 1 "$d/scripts" 2>/dev/null)
+    rm -f "$d/scripts"
+    if [ "$what" = ask ]; then
+      hades_scripts_again
+    else
+      hades_request_result "scripts: not a request (taken as nothing)"
+    fi
+  fi
   if [ -e "$d/noboot" ] || [ -L "$d/noboot" ]; then
     hades_boot_forget
   fi
@@ -5734,6 +5890,7 @@ hades_seal_prepare() {
     hades_requests
     [ "$HADES_RESET_DONE" = yes ] && hades_reset_hide
     hades_sb_renew
+    [ -n "$HADES_REQ_RESTART" ] || [ -n "$HADES_BOOT_CHOSEN" ] || hades_scripts_ask
     # (a start without the seal that was allowed here is this one: the menus are for the next)
     if [ -z "$HADES_SEAL_SKIP" ] && [ "$(hades_menus_sum)" != "$HADES_MENUS_BEFORE" ]; then
       HADES_REQ_RESTART=yes

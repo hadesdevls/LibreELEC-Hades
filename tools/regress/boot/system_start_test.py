@@ -3,10 +3,11 @@
 # Copyright (C) 2026-present Hades
 """system_start_test.py <tree> <build folder> <folder of uml_kernels.sh> <work folder> [<group or mutation>...]
 
-(3.0) What a start does with a system that it can check and with one that it cannot: the init of the tree, whole, in
-User-Mode Linux (uml_pc.py), with two releases that are two builds, each with the key of its own kernel, and keys of a
-computer made here. The firmware, the seal of the kernel and who is at the computer are the test's (lab_init.sh, and
-lab_press.c: real input devices of that kernel); the rest is what an image has. The groups:
+(3.0) What a start does with a system that it can check and with one that it cannot, and with the scripts of the boot
+partition: the init of the tree, whole, in User-Mode Linux (uml_pc.py), with two releases that are two builds, each with
+the key of its own kernel, and keys of a computer made here. The firmware, the seal of the kernel and who is at the
+computer are the test's (lab_init.sh, and lab_press.c: real input devices of that kernel); the rest is what an image
+has. The groups:
   build      the system of the build of the kernel: checked, nothing asked, with Secure Boot and without; so is the one
              of another build, with another key, started by its own kernel
   other      the system of another build with this kernel, with Secure Boot: asked about before anything of it runs,
@@ -19,6 +20,9 @@ lab_press.c: real input devices of that kernel); the rest is what an image has. 
   block      a bit that is not the one that was signed: an error with Secure Boot, read as it is and said without
   torn       a last block, a tree or a file that is not whole: asked about with Secure Boot
   keep       a yes for always that cannot be kept (no key, no room): said, and it starts
+  scripts    post-flash.sh, post-sysroot.sh and mount-storage.sh: as always without Secure Boot; with it, each asked
+             about once for each content, a "no" kept too
+  forged     a list of allowed scripts written from another system, and one whose two copies are damaged
 Then each mutation of the init, of hades-verity.c and of hades-ask.c (MUTANTS) must fail a check of its group. With
 names, only those groups, and only those mutations (all of the groups named, where none is). The last line: ALL PASSED,
 or N FAILED."""
@@ -38,8 +42,11 @@ SOURCE = {p: f'packages/sysutils/hades-verity/src/{p}.c' for p in ('hades-verity
 LATE = '''[ -f /usr/blob ] && busybox.lab md5sum /usr/blob
 hades-verity state hades-system
 echo "SEAL $(cat /dev/.hades_seal)"
+echo "SCRIPTS $(cat /dev/.hades_scripts 2>/dev/null | busybox.lab tr '\\n' ' ')"
 '''
 BLOB = random.Random(30).randbytes(2 << 20)   # (kept as it is in the system: it does not compress)
+SCRIPTS = {n: f'echo "SCRIPT {n}" >/dev/console\n'.encode() + more for n, more in (
+    ('post-flash.sh', b''), ('post-sysroot.sh', b''), ('mount-storage.sh', b'mount_part "$disk" "/storage" "rw,noatime"\n'))}
 OTHER_BUILD, NOTHING = 'it is not of the same build as the kernel', 'it has nothing to be checked with'
 
 
@@ -91,6 +98,10 @@ def where(pc):
     return f'{pc.state} | asked {",".join(pc.asked) or "nothing"}'
 
 
+def ran(pc):
+    return ' '.join(re.findall(r'^SCRIPT (\S+)$', pc.log, re.M)) or 'none'
+
+
 def questions(pc):
     """How many times hades-confirm asked, once the system was there."""
     return len(re.findall(r'asks a person at this computer', pc.log))
@@ -99,6 +110,12 @@ def questions(pc):
 def sealed(pc):
     m = re.search(r'^SEAL (.*)$', pc.log, re.M)
     return m and ('sealed' if m[1].strip() == 'sealed' else 'not sealed')
+
+
+def decision(name, text, count=1, sig='-'):
+    """A file of a decision as hades-verity.c writes it."""
+    body = f'hades-decision 1\nname {name}\ncount {count}\nsize {len(text.encode())}\nsig {sig}\n\n{text}'.encode()
+    return body + b'end ' + sha(body).encode() + b'\n'
 
 
 def build(g):
@@ -193,7 +210,40 @@ def keep(g):
         g.check('... the system as it was', sha(w.mine[0]), sha(pc.read('SYSTEM')))
 
 
-GROUPS = {f.__name__: f for f in (build, other, mine, plain, block, torn, keep)}
+def scripts(g):
+    w, all3 = g.w, ' '.join(SCRIPTS)
+    pc = g.pc(w.a, flash=SCRIPTS)
+    before = pc.names()
+    g.check('no Secure Boot: the three run, and nothing is asked', ('started A', all3, 0), (pc.start(), ran(pc), questions(pc)))
+    g.check('... nor written', before, pc.names())
+    pc = g.pc(w.a, sb=True)
+    g.check('Secure Boot, none there: nothing asked or kept', ('started A', 0, False),
+            (pc.start(), questions(pc), any(n.startswith('hades-scripts') for n in pc.names())))
+    pc = g.pc(w.a, sb=True, flash=SCRIPTS, storage={'.hades-requests/x': ''})
+    g.check('Secure Boot, nobody there: none runs, and it starts', ('started A', 'none', 3), (pc.start(), ran(pc), questions(pc)))
+    g.check('... the settings are told', [' '.join('no ' + n for n in SCRIPTS)], [s.strip() for s in re.findall(r'^SCRIPTS (.*)$', pc.log, re.M)])
+    g.check('... the next start does not ask again', ('started A', 'none', 0), (pc.start(), ran(pc), questions(pc)))
+    pc.store('.hades-requests/scripts', b'ask\n')
+    g.check('... unless the settings ask for it: a yes, and it starts again', ('restarts', 'none', 3), (pc.start('power'), ran(pc), questions(pc)))
+    g.check('... and from then on they run, and nothing is asked', ('started A', all3, 0), (pc.start(), ran(pc), questions(pc)))
+    pc.write('post-flash.sh', SCRIPTS['post-flash.sh'] + b'echo "SCRIPT of somebody" >/dev/console\n')
+    g.check('one that was changed does not run, the others do', ('started A', 'post-sysroot.sh mount-storage.sh', 1), (pc.start(), ran(pc), questions(pc)))
+    g.check('without Secure Boot in the firmware they run as always', ('started A', 'post-flash.sh of post-sysroot.sh mount-storage.sh', 0),
+            (pc.start(secureboot=False), ' '.join(re.findall(r'^SCRIPT (\S+)', pc.log, re.M)), questions(pc)))
+    pc.write('post-flash.sh', SCRIPTS['post-flash.sh'])
+    g.check('as it was before: asked, since the "no" is of the other content', ('restarts', 1), (pc.start('power'), questions(pc)))
+    g.check('... and it runs', ('started A', all3, 0), (pc.start(), ran(pc), questions(pc)))
+
+
+def forged(g):
+    names = 'hades-scripts', 'hades-scripts.2'
+    listed = decision(names[0], ''.join(f'run {sha(d)} {n}\n' for n, d in SCRIPTS.items()))
+    for what, data in ('written from another system, without the signature', listed), ('damaged', listed[:-3]):
+        pc = g.pc(g.w.a, sb=True, flash={**SCRIPTS, **{n: data for n in names}})
+        g.check(f'the list {what}: none runs, asked, and it starts', ('started A', 'none', 3), (pc.start(), ran(pc), questions(pc)))
+
+
+GROUPS = {f.__name__: f for f in (build, other, mine, plain, block, torn, keep, scripts, forged)}
 I, V, A = 'init', 'hades-verity', 'hades-ask'
 # (its name, the file, the group that must fail, what is wrong, the text and what is in its place)
 MUTANTS = (
@@ -203,6 +253,10 @@ MUTANTS = (
     ('I4', I, 'plain', 'asked without Secure Boot', '    if [ "$HADES_DRIVE_SB" != yes ]; then\n      HADES_SYSTEM_IS="unchecked', '    if false; then\n      HADES_SYSTEM_IS="unchecked'),
     ('I5', I, 'mine', 'always is not kept', '[ "$HADES_SYSTEM_KEEP" = yes ] || return 0', 'return 0'),
     ('I6', I, 'keep', 'a yes that could not be kept says always', '    HADES_SYSTEM_IS=once\n    echo "$HADES_SYSTEM_IS" >/dev/.hades_system\n', ''),
+    ('I8', I, 'scripts', 'the scripts are never asked about', '  hades_drive_setup\n  [ "$HADES_DRIVE_SB" = yes ] || return 0\n  if [ -z "$HADES_SCRIPTS_READ" ]', '  return 0\n  if [ -z "$HADES_SCRIPTS_READ" ]'),
+    ('I9', I, 'scripts', 'a script is allowed by its name', 'grep -qxF "run $sum $1"', 'grep -q "^run .* $1\\$"'),
+    ('I10', I, 'scripts', 'a "no" is not kept', 'grep -qxF "no $sum $1"', 'grep -qxF "no"'),
+    ('I11', I, 'forged', 'the signature of a decision is not asked for', '    hades_with_efivars hades-verity get "$d" "$1"', '    hades-verity get "$d" "$1"'),
     ('V1', V, 'other', 'the kernel is not given the signature', 'i = (ignore ? 1 : 0) + (f.owner ? 0 : 2);', 'i = ignore ? 1 : 0; f.owner = true;'),
     ('V2', V, 'mine', 'a list that a program can write is believed', 'memcmp(b, "\\x06\\0\\0\\0", 4)', 'false'),
     ('V3', V, 'mine', 'the certificate need not be of this computer', 'cert && enrolled(efivars, cert, cn)', 'cert && efivars'),

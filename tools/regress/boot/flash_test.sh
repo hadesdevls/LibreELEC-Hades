@@ -42,7 +42,8 @@
 #
 # Once the partition is mounted, a start with DMA translation sets kernel.iommu_group_type_locked (hades_iommu_lock), and
 # says so in the kernel log when the kernel has no such switch; that is done before /flash/post-flash.sh runs (read in the
-# text of mount_flash: the hook is at a fixed path of the boot partition).
+# text of mount_flash: the hook is at a fixed path of the boot partition; which hooks run at all is the matter of
+# system_start_test.py).
 #
 # Usage: flash_test.sh <busybox> <init>
 # Then each of its mutations (a copy of the init with one rule taken out) must fail at least one check: "mutation Mn
@@ -300,6 +301,7 @@ usleep() {
   if [ -f "$R/at-hook" ] && [ \$t -ge \$(cat "$R/at-us") ]; then . "$R/at-hook"; rm -f "$R/at-hook"; fi
 }
 HADES_DRIVE_ASK=3
+hades_script_runs() { return 1; }
 hades_drive_order() {
   echo "\$1" >> "$R/drive-orders"
   case "\$1" in
@@ -546,7 +548,7 @@ cases() {
 
   echo "14. The groups of the IOMMU are kept as they are before /flash/post-flash.sh runs"
   r1=$(awk '/^mount_flash\(\) \{$/ {on = 1} on && /^  hades_iommu_lock$/ {print NR; exit}' "$T/fn.sh")
-  r2=$(awk '/^mount_flash\(\) \{$/ {on = 1} on && /^ *\. \/flash\/post-flash\.sh$/ {print NR; exit}' "$T/fn.sh")
+  r2=$(awk '/^mount_flash\(\) \{$/ {on = 1} on && /^  if hades_script_runs post-flash\.sh; then$/ {print NR; exit}' "$T/fn.sh")
   [ -n "$r1" ] && [ -n "$r2" ] && [ "$r1" -lt "$r2" ]
   check "14 the switch before the hook (lines ${r1:-none} and ${r2:-none})" $?
 
@@ -1016,7 +1018,7 @@ mutation 12 "the level of each line of dmesg kept" 's/^  log=\$(hades_boot_klog 
 mutation 13 "the groups of the IOMMU not kept as they are" 's/^  hades_iommu_lock$/  :/'
 mutation 15 "the step at once on a fault of the IOMMU, the drive not waited for" 's/^      if hades_usb_faulted && \[ \$n -ge \$HADES_FLASH_FAULT_WAIT \]; then$/      if hades_usb_faulted; then/'
 mutation 14 "what mount said not shown when the partition is there" 's/^    \*" \${1#\*=}"\*) \[ -n /    *NONE*) [ -n /'
-mutation 16 "the groups of the IOMMU kept as they are only after the hook" '/^  hades_iommu_lock$/d; s#^  if \[ -f /flash/post-flash\.sh \]; then$#  if [ -f /flash/post-flash.sh ]; then\n    . /flash/post-flash.sh\n  fi\n  hades_iommu_lock\n  if false; then#'
+mutation 16 "the groups of the IOMMU kept as they are only after the hook" '/^  hades_iommu_lock$/d; s#^  if hades_script_runs post-flash\.sh; then$#  if hades_script_runs post-flash.sh; then\n    . $HADES_SCRIPT\n  fi\n  hades_iommu_lock\n  if false; then#'
 mutation 18 "no line for each USB device" 's/^    hades_boot_say "USB \$f: /    : "USB $f: /'
 mutation 19 "only the first error of USB" 's/^  for x in 2 3; do$/  for x in ; do/'
 mutation 20 "no line of USB4" 's/^  hades_boot_say "USB4\/Thunderbolt: /  : "USB4\/Thunderbolt: /'
