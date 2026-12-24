@@ -323,6 +323,75 @@ hades_decision_drop() {
   hades_flash_open hades-verity drop "$(hades_confirm_flash)" "$1"
 }
 
+# What a person chose of the protection (System > Seal, the decision hades-protection): "level none", every protection of
+# Hades off, or lines of the parts that are not as they come: "notices off" (nothing is said of what starts by itself) and
+# "ask on" (it waits for a yes at the computer). Every start without the seal is the decision hades-unsealed, as before
+# 3.0. Without the file everything is as it comes. With "level none", in force as a person allowed it here, nothing below
+# checks, asks or tells, as in LibreELEC: hades_off is what each of them looks at.
+# A file that is not signed for this computer (with Secure Boot: its key was changed) only adds, until a person says yes to
+# it again (hades_protection_renew); one that is damaged in both of its copies may have said to ask, so what is new waits
+# for a yes.
+HADES_PROTECTION_READ=""
+HADES_PROTECTION_OLD=""
+HADES_LEVEL=""
+HADES_NOTICES=yes
+HADES_ASK=no
+hades_protection() {
+  local t rc
+  [ -z "$HADES_PROTECTION_READ" ] || return 0
+  HADES_PROTECTION_READ=yes
+  t=$(hades_decision hades-protection)
+  rc=$?
+  hades_drive_setup
+  [ $rc != 4 ] || [ "$HADES_DRIVE_SB" != yes ] || rc=3
+  case $rc in
+    0 | 4) hades_protection_set "$t" ;;
+    3)
+      t=$(hades-verity get "$(hades_confirm_flash)" hades-protection 2>/dev/null)
+      HADES_PROTECTION_OLD=$t
+      hades_protection_set "$(echo "$t" | grep -x 'ask on')"
+      ;;
+    2)
+      HADES_ASK=yes
+      hades_seal_say "what was chosen of the protection is damaged in both of its copies: what is new and starts by itself is asked about"
+      ;;
+  esac
+}
+
+# $1: the text of the decision
+hades_protection_set() {
+  HADES_LEVEL="" HADES_NOTICES=yes HADES_ASK=no
+  if echo "$1" | grep -qx 'level none'; then
+    HADES_LEVEL=none HADES_NOTICES=no
+    return 0
+  fi
+  if echo "$1" | grep -qx 'notices off'; then HADES_NOTICES=no; fi
+  if echo "$1" | grep -qx 'ask on'; then HADES_ASK=yes; fi
+}
+
+# What was chosen, kept: 1 when it could not be (the boot partition cannot be written, or not be signed)
+hades_protection_keep() {
+  local t=""
+  if [ "$HADES_LEVEL" = none ]; then
+    t="level none"
+  else
+    [ "$HADES_NOTICES" = yes ] || t="notices off"
+    [ "$HADES_ASK" != yes ] || t="${t:+$t
+}ask on"
+  fi
+  if [ -n "$t" ]; then
+    echo "$t" | hades_decision_keep hades-protection
+  else
+    hades_decision_drop hades-protection
+  fi
+}
+
+# Every protection of Hades off, chosen at this computer
+hades_off() {
+  hades_protection
+  [ "$HADES_LEVEL" = none ]
+}
+
 # The scripts of the boot partition that the start runs as root (post-flash.sh, mount-storage.sh, post-sysroot.sh). With
 # Secure Boot, one runs only as a person at the computer allowed it, for that very content (its SHA-256, in the decision
 # hades-scripts, signed): the boot partition can be written from any other system, and these run before everything else.
@@ -339,6 +408,7 @@ hades_script_runs() {
   local sum
   [ -f "/flash/$1" ] || return 1
   HADES_SCRIPT=/flash/$1
+  hades_off && return 0
   hades_drive_setup
   [ "$HADES_DRIVE_SB" = yes ] || return 0
   if [ -z "$HADES_SCRIPTS_READ" ]; then
@@ -402,6 +472,7 @@ hades_system_check() {
   local out rc ignore=""
   hades_drive_setup
   [ "$HADES_DRIVE_SB" = yes ] || ignore=ignore
+  hades_off && ignore=ignore
   out=$(hades-verity open $HADES_DM "$1" $ignore 2>/tmp/hades-verity.log)
   rc=$?
   if [ $rc = 14 ] && [ "$HADES_DRIVE_SB" = yes ]; then
@@ -577,7 +648,11 @@ check_is_compatible() {
   # update of another variant (e.g. official LibreELEC on Hades) would silently drop its features
   old_variant_id="$(get_variant_id "/sysroot")"
   new_variant_id="$(get_variant_id "/update")"
-  if [ -n "${old_variant_id}" -a "${old_variant_id}" != "${new_variant_id}" ]; then
+  if [ -n "${old_variant_id}" -a "${old_variant_id}" != "${new_variant_id}" ] && hades_off; then
+    # (every protection off: another variant placed by hand is installed as LibreELEC does, with the boot menu and the
+    # boot loader that are there, which start it by its two files: its own steps are not run here)
+    HADES_BOOTLOADER=no
+  elif [ -n "${old_variant_id}" -a "${old_variant_id}" != "${new_variant_id}" ]; then
     echo ""
     echo "ERROR: $(basename "${update_filename}") is not a ${old_variant_id} build - update cancelled."
     echo ""
@@ -2843,7 +2918,8 @@ hades_update_anchor() {
 # asks about it. The choice "any" (Settings > LibreELEC > Updates, "Ask before installing an update placed by hand"
 # off) installs any update, as LibreELEC does. With Secure Boot, hades_sb_proof decides, and takes only a signed one. On a
 # drive that is prepared for Secure Boot, in a computer that has it off, everything is as on one that is not: nothing asks
-# for a signature there. 1: not installed (said on the screen and in the kernel log).
+# for a signature there. With every protection off (hades_off), any update is installed, signed for this computer where
+# Secure Boot asks for it. 1: not installed (said on the screen and in the kernel log).
 HADES_UPDATE_STATE=/storage/.cache/hades-update
 # (what the client keeps of the trust of the channel, the yes to going back to an older release and the copies of the
 # settings kept before updates: outside /storage/.cache, which LibreELEC's backups hold and its restore removes)
@@ -2869,6 +2945,9 @@ hades_update_used() {
 hades_update_incoming() {
   local log="$UPDATE_ROOT/.tmp/hades-incoming.log" dir="$UPDATE_ROOT/.tmp/incoming" ch=usr/share/hades/update f rc
   if ! hades_sb_on && [ "$HADES_OTHER" != yes ] && [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
+    return 0
+  fi
+  if hades_off; then
     return 0
   fi
   if [ ! -x /sysroot/usr/bin/python3 ] || [ ! -f "/sysroot$HADES_UPDATE_CLIENT" ]; then
@@ -2980,7 +3059,7 @@ hades_update_gate() {
   # (Hades: nothing while the trust of the update channel could not be settled in this start, hades_update_anchor: no
   # update is installed under rules older than those the channel last gave; it waits in the folder, with or without
   # Secure Boot)
-  if [ -n "$HADES_UPDATE_UNSURE" ]; then
+  if [ -n "$HADES_UPDATE_UNSURE" ] && ! hades_off; then
     hades_update_fail other 0 "The update was not installed: $HADES_UPDATE_UNSURE. It is left in the update folder."
     return 1
   fi
@@ -2998,6 +3077,11 @@ hades_update_gate() {
     [ "$UPDATE_ROOT" = /storage/.hades-other ] &&
       { [ "$UPDATE_TAR" = "$UPDATE_ROOT/selected.tar" ] ||
         [ "$UPDATE_IMG_GZ" = "$UPDATE_ROOT/selected.img.gz" ]; } || return 1
+    HADES_SB_LET=yes
+    return 0
+  fi
+  if hades_off; then
+    hades_update_say "an update placed in the update folder is installed without a check: every protection is off, as chosen at the computer"
     HADES_SB_LET=yes
     return 0
   fi
@@ -3080,7 +3164,7 @@ hades_update_gate() {
 # applied: the system starts as before, signed as before, and the screen and the kernel log say why. 1: not applied.
 # In a computer that has Secure Boot off nothing asks for that signature, so an update that cannot be signed goes on without
 # it (hades_sb_unsigned), and says that it starts while Secure Boot stays off.
-# Another build, chosen by a person (HADES_OTHER), that has no way to sign
+# Another build, chosen by a person (HADES_OTHER; or placed by hand with every protection off), that has no way to sign
 # itself gets its kernel signed all the same where Secure Boot is on, once the person at the computer knows what follows
 # from it (hades_confirm othersb): GRUB, shim and the menu stay the ones of this system, which start it. Its next update
 # is not signed, and nothing there would keep the key of this computer from what runs, so the slot of the key is emptied
@@ -3572,7 +3656,8 @@ hades_other_prepare() {
   fi
   StopProgress "done"
   [ "$LIVE" != yes ] && [ "$UPDATE_DISABLED" != yes ] && [ -n "$disk" ] &&
-    [ -z "$HADES_UPDATE_UNSURE" ] && [ -z "$(hades_sb_missing)" ] && [ ! -L "$HADES_UPDATE_TRUST" ] &&
+    { [ -z "$HADES_UPDATE_UNSURE" ] || hades_off; } &&
+    [ -z "$(hades_sb_missing)" ] && [ ! -L "$HADES_UPDATE_TRUST" ] &&
     [ ! -e "$HADES_FLASH_JOURNAL" ] && [ ! -L "$HADES_FLASH_JOURNAL" ] &&
     [ ! -b "/$IMAGE_KERNEL" ] || return 1
   hades_drive_setup
@@ -5329,6 +5414,11 @@ hades_unsealed_always() {
     HADES_UNSEALED_IS=no
     hades_drive_setup
     [ $rc != 4 ] || [ "$HADES_DRIVE_SB" != yes ] || rc=3
+    # (every protection off: the seal too)
+    if hades_off; then
+      HADES_UNSEALED_IS=yes
+      return 0
+    fi
     case $rc in
       0 | 4)
         [ "$t" = "$HADES_UNSEALED_TEXT" ] && HADES_UNSEALED_IS=yes
@@ -5352,6 +5442,23 @@ hades_unsealed_renew() {
     hades_decision_drop hades-unsealed
     hades_seal_say "every start without the seal, chosen before, was not signed for this computer nor allowed again at it: the starts are sealed"
   fi
+}
+
+# What was chosen of the protection that is not signed for this computer: what lowers it asked once more, and signed with
+# a yes; without it that part goes
+hades_protection_renew() {
+  local t=$HADES_PROTECTION_OLD
+  [ -n "$t" ] || return 0
+  HADES_PROTECTION_OLD=""
+  if echo "$t" | grep -qx 'level none'; then
+    if hades_confirm none; then
+      hades_protection_set "$t"
+      HADES_UNSEALED_IS=yes HADES_UNSEALED_OLD=""
+    fi
+  elif echo "$t" | grep -qx 'notices off' && hades_confirm protect "" 34639; then
+    HADES_NOTICES=no
+  fi
+  hades_protection_keep
 }
 
 hades_shell_allowed() {
@@ -5541,6 +5648,11 @@ hades_confirm_lang() {
 # $1: what is asked; $2: what it is about; $3: more of what the person should know (hades-confirm, --facts)
 hades_confirm() {
   local rc m bound="" total tries why wrong log=/tmp/hades-confirm.log
+  # (every protection off, chosen at this computer: nothing is asked, as in LibreELEC)
+  if hades_off; then
+    hades_seal_say "not asked: $1; every protection is off, as chosen at the computer"
+    return 0
+  fi
   total=$(hades_confirm_wrong)
   tries=$((3 - HADES_CONFIRM_START))
   why=start
@@ -5581,7 +5693,7 @@ hades_confirm() {
     [ $wrong = $tries ] || hades_confirm_count $((total + wrong))
   fi
   # The selected filename belongs on the screen, not in a shared diagnostic.
-  [ "$1" != other ] || set -- other
+  case "$1" in other | othersb) set -- "$1" ;; esac
   hades_seal_say "asked: $1${2:+ ($2)}; $(tail -n 1 $log 2>/dev/null)"
   rm -f $log
   clear
@@ -5726,6 +5838,9 @@ hades_boot_forget() {
 #   boot     another system of this computer started now, and allowed from then on (hades_boot_request). With a yes here;
 #            the computer then restarts into it, and the other requests wait for the next start of this system.
 #   noboot   systems that are no longer allowed (hades_boot_forget). Nothing asked.
+#   protect  what was chosen of the protection (hades_protect_request): "none", every protection off, or what each part is
+#            to be, "seal=on notices=on ask=off dma=off" (those that it does not name stay). What lowers the protection is
+#            asked for here, once for all of it, and without a yes nothing of the request is done; what raises it is not.
 hades_request_file() {
   [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -t "$1" 2>/dev/null | awk '{ print $5 }')" = 0 ]
 }
@@ -5741,6 +5856,108 @@ hades_scripts_again() {
   done
 }
 
+# The memory protection in the entry that shows the internal disks, as the menus have it: on, off or what else
+# internal-disks says; with $1 (on or off), made so
+hades_menu_dma() {
+  hades_system /usr/lib/libreelec/internal-disks option dma ${1:+"$1"} </dev/null 2>/tmp/hades-menu-out | head -n 1
+}
+
+# The request "protect". What it asks for that lowers the protection of now is asked for at the computer by the name of
+# each part (the texts of the settings: hades-confirm, FACTS), or with one sentence for all of it. Gone before the question
+# where there is one; where nothing is asked, only once it is done, so that a power cut in between has it done at the
+# next start. The seal is written first: a cut before the rest leaves "level none" in force where it was, or more
+# protection than was asked for.
+hades_protect_request() {
+  local f=$HADES_REQ/protect line="" w seal="" notices="" ask="" dma="" facts="" now_dma bad=""
+  hades_request_file "$f" && line=$(head -n 1 "$f" 2>/dev/null)
+  for w in $line; do
+    case "$w" in
+      none) seal=none ;;
+      seal=on | seal=off) seal=${w#*=} ;;
+      notices=on | notices=off) notices=${w#*=} ;;
+      ask=on | ask=off) ask=${w#*=} ;;
+      dma=on | dma=off) dma=${w#*=} ;;
+      *) bad=yes ;;
+    esac
+  done
+  if [ -z "$line" ] || [ -n "$bad" ] || { [ "$seal" = none ] && [ "$line" != none ]; }; then
+    rm -f "$f"
+    hades_request_result "protect: not a request (taken as nothing)"
+    return 0
+  fi
+  hades_protection
+  hades_unsealed_always
+  now_dma=$(hades_menu_dma)
+  if [ "$seal" = none ]; then
+    hades_off || facts=none
+    [ "$now_dma" != on ] || dma=off
+  else
+    [ "$seal" = off ] && [ "$HADES_UNSEALED_IS" != yes ] && facts=31600
+    [ "$notices" = off ] && [ "$HADES_NOTICES" = yes ] && facts="${facts:+$facts,}34639"
+    [ "$ask" = off ] && [ "$HADES_ASK" = yes ] && facts="${facts:+$facts,}34641"
+    [ "$dma" = off ] && [ "$now_dma" = on ] && facts="${facts:+$facts,}34643"
+  fi
+  if [ -n "$facts" ]; then
+    rm -f "$f"
+    if [ "$facts" = none ]; then hades_confirm none; else hades_confirm protect "" "$facts"; fi
+    if [ $? != 0 ]; then
+      hades_request_result "protect: not allowed (nobody allowed it at the computer)"
+      return 0
+    fi
+  fi
+  if [ "$seal" = none ]; then
+    HADES_LEVEL=none HADES_NOTICES=no HADES_ASK=no
+    if hades_protection_keep; then
+      HADES_PROTECTION_OLD="" HADES_UNSEALED_IS=yes HADES_UNSEALED_OLD=""
+      # (it says less than the one above, which stays alone)
+      hades_decision_drop hades-unsealed
+    else
+      # (as the boot partition has it)
+      HADES_PROTECTION_READ=""
+      hades_protection_set ""
+      bad="the boot partition could not keep it"
+    fi
+  else
+    case "$seal" in
+      on) hades_decision_drop hades-unsealed && HADES_UNSEALED_IS=no HADES_UNSEALED_OLD="" || bad="the boot partition could not be written" ;;
+      off) echo "$HADES_UNSEALED_TEXT" | hades_decision_keep hades-unsealed && HADES_UNSEALED_IS=yes HADES_UNSEALED_OLD="" ||
+             bad="the boot partition could not keep it" ;;
+    esac
+    HADES_LEVEL=""
+    case "$notices" in on) HADES_NOTICES=yes ;; off) HADES_NOTICES=no ;; esac
+    case "$ask" in on) HADES_ASK=yes ;; off) HADES_ASK=no ;; esac
+    if hades_protection_keep; then
+      HADES_PROTECTION_OLD=""
+    else
+      HADES_PROTECTION_READ=""
+      hades_protection_set ""
+      bad="the boot partition could not keep it"
+    fi
+  fi
+  # (off where the menus have no entry that shows the disks: there is nothing to turn off)
+  if { [ "$dma" = on ] || [ "$now_dma" = on ]; } && [ -n "$dma" ] && [ "$now_dma" != "$dma" ] &&
+     [ "$(hades_menu_dma $dma)" != "$dma" ]; then
+    bad="${bad:+$bad; }the memory protection could not be turned $dma: $(tail -n 1 /tmp/hades-menu-out 2>/dev/null)"
+  fi
+  rm -f "$f" /tmp/hades-menu-out
+  if [ -z "$bad" ]; then
+    hades_request_result "protect: done"
+  else
+    hades_request_result "protect: failed ($bad)"
+  fi
+}
+
+# What is in force of what was chosen, for the settings (/dev/.hades_protection)
+hades_protection_say() {
+  local seal=on level=parts notices=off ask=off
+  hades_protection
+  hades_unsealed_always && seal=off
+  hades_off && level=none
+  [ "$HADES_NOTICES" = yes ] && notices=on
+  [ "$HADES_ASK" = yes ] && ask=on
+  echo "level=$level seal=$seal notices=$notices ask=$ask" >/dev/.hades_protection
+}
+
 hades_requests() {
   local d=$HADES_REQ what line rc n=0 confirmed=""
   [ -d "$d" ] && [ ! -L "$d" ] || return 0
@@ -5748,7 +5965,7 @@ hades_requests() {
   # Kodi starts, and a start that the menus changed by them is made again at once, before Kodi)
   [ -e "$d/unseal" ] || [ -L "$d/unseal" ] || [ -e "$d/seal" ] || [ -L "$d/seal" ] || [ -e "$d/menu" ] ||
     [ -L "$d/menu" ] || [ -e "$d/boot" ] || [ -L "$d/boot" ] || [ -e "$d/noboot" ] || [ -L "$d/noboot" ] ||
-    [ -e "$d/scripts" ] || [ -L "$d/scripts" ] || return 0
+    [ -e "$d/scripts" ] || [ -L "$d/scripts" ] || [ -e "$d/protect" ] || [ -L "$d/protect" ] || return 0
   rm -f "$d/result"
   if [ -e "$d/scripts" ] || [ -L "$d/scripts" ]; then
     what=""
@@ -5766,6 +5983,9 @@ hades_requests() {
   if [ -e "$d/boot" ] || [ -L "$d/boot" ]; then
     hades_boot_request
     [ -z "$HADES_BOOT_CHOSEN" ] || return 0
+  fi
+  if [ -e "$d/protect" ] || [ -L "$d/protect" ]; then
+    hades_protect_request
   fi
   if [ -e "$d/unseal" ] || [ -L "$d/unseal" ]; then
     what=""
@@ -5801,8 +6021,15 @@ hades_requests() {
     what=""
     hades_request_file "$d/seal" && what=$(head -n 1 "$d/seal" 2>/dev/null)
     if [ "$what" = always ]; then
+      rc=0
+      if hades_off; then
+        # (the seal alone is asked for again: the rest stays off)
+        HADES_LEVEL=""
+        hades_protection_keep
+        rc=$?
+      fi
       HADES_UNSEALED_IS=no HADES_UNSEALED_OLD=""
-      if hades_decision_drop hades-unsealed; then
+      if hades_decision_drop hades-unsealed && [ $rc = 0 ]; then
         hades_request_result "seal always: done"
       else
         hades_request_result "seal always: failed (the boot partition could not be written)"
@@ -5841,7 +6068,13 @@ hades_requests() {
           "option i915.hdmi_hdr_gmp on" | "option i915.hdmi_hdr_gmp off" | \
           "option amdgpu.dvbridge_dce on" | "option amdgpu.dvbridge_dce off" | \
           "option i915.pcon_hd_audio on" | "option i915.pcon_hd_audio off" | \
-          "option initcall_debug on" | "option initcall_debug off") ;;
+          "option initcall_debug on" | "option initcall_debug off" | "option dma on") ;;
+          "option dma off")
+            if ! hades_confirm protect "" 34643; then
+              hades_request_result "menu option dma off: not allowed (nobody allowed it at the computer)"
+              continue
+            fi
+            ;;
           *)
             hades_request_result "menu: a line that is not a request (taken as nothing)"
             continue
@@ -6140,6 +6373,7 @@ hades_decisions_read() {
   HADES_AGAIN_WRITABLE=$(hades_decision_lines hades-writable)
   HADES_AGAIN_BOOT=$(hades_decision_lines $HADES_BOOT_ALLOWED)
   HADES_AGAIN_SCRIPTS=$(hades_decision_lines hades-scripts)
+  HADES_AGAIN_PROTECTION=$(hades_decision_lines hades-protection)
   HADES_AGAIN_COPIES=$(hades_decision_lines hades-copies)
 }
 
@@ -6148,6 +6382,7 @@ hades_decisions_again() {
   [ -z "$HADES_AGAIN_WRITABLE" ] || echo "$HADES_AGAIN_WRITABLE" | hades_decision_keep hades-writable
   [ -z "$HADES_AGAIN_BOOT" ] || echo "$HADES_AGAIN_BOOT" | hades_decision_keep $HADES_BOOT_ALLOWED
   [ -z "$HADES_AGAIN_SCRIPTS" ] || echo "$HADES_AGAIN_SCRIPTS" | hades_decision_keep hades-scripts
+  [ -z "$HADES_AGAIN_PROTECTION" ] || echo "$HADES_AGAIN_PROTECTION" | hades_decision_keep hades-protection
   [ -z "$HADES_AGAIN_COPIES" ] || echo "$HADES_AGAIN_COPIES" | hades_decision_keep hades-copies
   if [ "$HADES_SYSTEM_IS" = owner ] || [ "$HADES_SYSTEM_IS" = always ]; then
     hades_flash_open hades-verity seal "/sysroot/flash/$IMAGE_SYSTEM" "/sysroot$HADES_SB_SLOT" /sysroot/flash/HADES-SB.CER ||
@@ -6183,7 +6418,7 @@ hades_seal_prepare() {
     hades_system_up || hades_stop "the system could not be made ready for the seal (its folders could not be bound)"
     hades_seal_chores
     hades_requests
-    [ -n "$HADES_BOOT_CHOSEN" ] || { hades_unsealed_always; hades_unsealed_renew; }
+    [ -n "$HADES_BOOT_CHOSEN" ] || { hades_protection; hades_protection_renew; hades_unsealed_always; hades_unsealed_renew; }
     [ "$HADES_RESET_DONE" = yes ] && hades_reset_hide
     hades_sb_renew
     [ -n "$HADES_REQ_RESTART" ] || [ -n "$HADES_BOOT_CHOSEN" ] || hades_scripts_ask
@@ -6194,8 +6429,14 @@ hades_seal_prepare() {
     hades_menu_label
     if [ -z "$HADES_SEAL_SKIP" ] && hades_unsealed_always; then
       HADES_SEAL_SKIP="chosen in the settings for every start, and allowed at the computer (hades-unsealed)"
+      hades_off && HADES_SEAL_SKIP="every protection is off, chosen in the settings and allowed at the computer (hades-protection)"
+      # (with Secure Boot, a drive that was allowed in this start gets its secret all the same, so that the next one does
+      # not ask about it again; without it nothing asks, and nothing is written)
+      hades_drive_setup
+      [ -n "$HADES_REQ_RESTART" ] || [ "$LIVE" = yes ] || [ "$HADES_DRIVE_SB" != yes ] || hades_drive_keep "$storage"
     fi
   fi
+  hades_protection_say
   # (a hard reset that could not be made in this start: told when Kodi starts, with the results of the requests)
   [ -n "$HADES_RESET_RESULT" ] && hades_request_result "$HADES_RESET_RESULT"
   if [ -z "$HADES_SEAL_SKIP" ] && [ -z "$HADES_REQ_RESTART" ]; then

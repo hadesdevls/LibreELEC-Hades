@@ -51,6 +51,11 @@
 #             the system has those). Where the reset was made, the internal disks are hidden again after the requests
 #             (hades_reset_hide), and the step comes right after hades_first_start. umount, mount, blkid and mke2fs
 #             (hades_in_sysroot) are stand-ins.
+#   off       (3.0) hades_protection and hades_off: what was chosen of the protection, kept on the boot partition like the
+#             rest (the decision hades-protection); with Secure Boot, one that is not signed only raises it, and what
+#             lowers it waits for a yes at the computer; damaged in both copies, nothing is lowered and what is new is
+#             asked about. With every protection off, the real hades_confirm answers yes to every question that the init
+#             has (all that its text names) without running the program of the questions, and as it comes, each one runs it.
 #   image     the file of the drive's secrets that scripts/mkimage (of the tree of the init) puts in the storage of the
 #             image, its lines run in a folder of the case: 69632 bytes, root's only, a map with every place free, and
 #             no block of 1024 bytes all zeros (the storage of the image has blocks of 1024 bytes, and populatefs leaves
@@ -85,13 +90,13 @@ cp "$VERITY" "$W/bin/hades-verity" || exit 1
 R=$W/root
 FN=$W/functions.sh
 FNS="hades_confirm_flash hades_with_efivars hades_decision hades_flash_open hades_decision_keep hades_decision_lines
-  hades_decision_drop hades_unsealed_always hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
+  hades_decision_drop hades_protection hades_protection_set hades_protection_keep hades_off hades_unsealed_always hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
 
 # the functions of the init $1 into $FN, their absolute paths under $R; 1 when one is missing or a path is left
 extract() {
   local fn
   {
-    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_EFIVARS|HADES_UNSEALED_TEXT|HADES_UNSEALED_IS|HADES_UNSEALED_OLD|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE|HADES_SB_SLOT_DIR|HADES_SB_SLOT|HADES_SB_MAGIC|HADES_RESET_MARK|HADES_RESET_DONE|HADES_RESET_RESULT)=' "$1"
+    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_EFIVARS|HADES_UNSEALED_TEXT|HADES_UNSEALED_IS|HADES_UNSEALED_OLD|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE|HADES_SB_SLOT_DIR|HADES_SB_SLOT|HADES_SB_MAGIC|HADES_RESET_MARK|HADES_RESET_DONE|HADES_RESET_RESULT|HADES_PROTECTION_READ|HADES_PROTECTION_OLD|HADES_LEVEL|HADES_NOTICES|HADES_ASK)=' "$1"
     for fn in $FNS; do
       awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
     done
@@ -135,7 +140,7 @@ hades_system() {
     "blkid -p -o value -s TYPE "*) cat "\$R/dev/\${d##*/}.type" 2>/dev/null ;;
     "blkid -p -o value -s PART_ENTRY_TYPE "*) cat "\$R/dev/\${d##*/}.ptype" 2>/dev/null ;;
   esac
-  return 0
+  return \$(cat \$R/system-rc 2>/dev/null || echo 0)
 }
 hades_confirm() {
   echo "\$*" >> \$R/asked
@@ -385,6 +390,52 @@ checks() { # the checks, on the init $1
   check "shell 4 at an error: rescue, asked once" "shell=0 again=0 rescue hades_seal_prepare" "$(sh_ok error)"
   echo 1 > "$R/confirm-rc"
   check "shell 5 break= or debugging: shell, a no, asked once" "shell=1 again=1 shell hades_seal_prepare" "$(sh_ok)"
+
+  # off
+  prot() { # what is in force: level, notices, ask, whether every start is without the seal (asked twice, as a start
+           # does), whether everything is off
+    start 'hades_protection; hades_unsealed_always; hades_unsealed_always; u=$?; hades_off; echo "prot=${HADES_LEVEL:-parts} $HADES_NOTICES $HADES_ASK seal=$u off=$? old=$(echo $HADES_PROTECTION_OLD)"'
+    out prot= | sed 's/^prot=//'
+  }
+  choose() { printf '%s\n' "$@" | "$VERITY" put "$R/flash" hades-protection; }
+  setup
+  check "off 1 nothing chosen: as it comes" "parts yes no seal=1 off=1 old=" "$(prot)"
+  choose 'level none'
+  check "off 2 every protection off: the seal too" "none no no seal=0 off=0 old=" "$(prot)"
+  check "off 2 ... a console, unasked" "shell=0 again=0 none" "$(sh_ok)"
+  head -c 30 "$R/flash/hades-protection" > "$R/part"; cat "$R/part" > "$R/flash/hades-protection"
+  check "off 3 one copy damaged: the other says it" "none no no seal=0 off=0 old=" "$(prot)"
+  cat "$R/part" > "$R/flash/hades-protection.2"
+  check "off 4 both damaged: nothing lowered, and what is new is asked about" "parts yes yes seal=1 off=1 old=" "$(prot)"
+  setup; choose 'notices off'
+  check "off 5 the notices alone" "parts no no seal=1 off=1 old=" "$(prot)"
+  choose 'ask on'
+  check "off 6 the question before what is new alone" "parts yes yes seal=1 off=1 old=" "$(prot)"
+  setup; echo yes > "$R/secureboot"; echo 'level none' > "$R/flash/hades-protection"
+  check "off 7 with Secure Boot, one that is not signed: not in force, kept to be asked about" "parts yes no seal=1 off=1 old=level none" "$(prot)"
+  setup; echo yes > "$R/secureboot"; choose 'notices off' 'ask on'
+  check "off 8 ... what raises the protection is, what lowers it waits" "parts yes yes seal=1 off=1 old=notices off ask on" "$(prot)"
+  # every question that the init has, asked by its own hades_confirm; the program of the questions says no
+  for fn in hades_confirm hades_confirm_wrong hades_confirm_count hades_confirm_lang; do
+    awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$init"
+  done | sed -e 's|=/tmp/|=$R/tmp/|' -e 's|/sysroot/\$m|$R/sysroot/$m|g' -e 's| /sysroot/storage| $R/sysroot/storage|' -e 's| /storage| $R/storage|' > "$W/confirm.sh"
+  grep -E '^HADES_CONFIRM_(COUNT|COUNT_OLD|START)=' "$init" >> "$W/confirm.sh"
+  kinds=$(grep -v '^ *#' "$init" | grep -o 'hades_confirm [a-z][a-z]*' | sort -u | sed 's/.* //')
+  asks() { # each question: how many times the program ran, and what came of it
+    local k
+    for k in $kinds; do
+      start ". $W/confirm.sh; clear() { :; }; hades_confirm_count_old() { :; }; HADES_SYS_UP=yes; hades_confirm $k x; echo \"rc=\$?\""
+      # (the log is made by the first program that runs: without one, none ran)
+      [ -e "$R/system.log" ] || : > "$R/system.log"
+      echo "$(grep -c -- "--what $k " "$R/system.log" || true):$(out rc=)"
+    done | sort | uniq -c | sed 's/^ *//' | tr '\n' '|'
+  }
+  n=$(echo "$kinds" | grep -c .)
+  check "off 9 the questions of the init are found" yes "$([ "$n" -ge 17 ] && echo "$kinds" | grep -qx protect && echo yes)"
+  setup; echo 1 > "$R/system-rc"
+  check "off 10 as it comes, each of the $n is asked" "$n 1:rc=1|" "$(asks)"
+  setup; echo 1 > "$R/system-rc"; choose 'level none'
+  check "off 11 with every protection off none is" "$n 0:rc=0|" "$(asks)"
 
   # drive
   D=$R/sysroot/storage/.hades-secureboot
@@ -714,6 +765,12 @@ M69|s/^        if hades_drive_wipe "\$f"; then$/        if hades_drive_wipe "$f"
 M70|s/^    4) \[ "\$HADES_DRIVE_SB" != yes \] || return 0 ;;$/    4) ;;/
 M71|s/^    elif ! echo \$kept | tr ' ' '\\n' | hades_decision_keep hades-writable; then$/    elif echo $kept | tr ' ' '\\n' | hades_decision_keep hades-writable; then :; elif false; then/
 M72|s/^    \[ \$rc != 4 \] || \[ "\$HADES_DRIVE_SB" != yes \] || rc=3$/    :/
+M73|s/^  \[ "\$HADES_LEVEL" = none \]$/  false/
+M74|/^hades_confirm() {$/,/^}$/s/^  if hades_off; then$/  if false; then/
+M75|/^hades_protection() {$/,/^}$/s/^  \[ \$rc != 4 \] || \[ "\$HADES_DRIVE_SB" != yes \] || rc=3$/  :/
+M76|s/^      hades_protection_set "\$(echo "\$t" | grep -x 'ask on')"$/      hades_protection_set "$t"/
+M77|/^hades_protection() {$/,/^}$/s/^      HADES_ASK=yes$/      :/
+M78|/^hades_unsealed_always() {$/,/^}$/s/^      HADES_UNSEALED_IS=yes$/      :/
 MUT
 echo "seal-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]

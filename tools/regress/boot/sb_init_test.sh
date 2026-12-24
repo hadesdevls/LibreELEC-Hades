@@ -263,7 +263,7 @@ checks() { # the checks, on the init $1
            END {print (drops == 1 && calls == 1 && d < t && removes == 1) ? 0 : 1}' "$1")
   ok "$v" 'do_cleanup drops the signing mount before hades_update_leftovers removes the temporary update folder'
   v=$(awk '/^hades_seal_prepare\(\) \{$/ {on = 1} on && /^    hades_requests$/ {q = NR} on && /^    hades_sb_renew$/ {s = NR}
-           on && /^    \[ -n "\$HADES_BOOT_CHOSEN" \] \|\| \{ hades_unsealed_always; hades_unsealed_renew; \}$/ {u = NR}
+           on && /^    \[ -n "\$HADES_BOOT_CHOSEN" \] \|\| \{ hades_protection; hades_protection_renew; hades_unsealed_always; hades_unsealed_renew; \}$/ {u = NR}
            on && /^    \[ "\$HADES_RESET_DONE" = yes \] && hades_reset_hide$/ {r = NR}
            on && /\$\{HADES_RESTART_SAY:-/ {n++} on && /^}$/ {exit}
            END {print (q && u == q + 1 && r == q + 2 && s == q + 3 && n == 2) ? 0 : 1}' "$1")

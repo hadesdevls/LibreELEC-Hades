@@ -379,7 +379,7 @@ class Switch(unittest.TestCase):
         self.assertFalse(client.secure_boot(str(flash), str(state)))
 
     def boot(self, action, *, answer=1, slot='empty', secure='no', missing='', failure=0, running='no',
-             set=''):
+             off='no', set=''):
         # Remap every real path in the selected functions. BusyBox has only
         # the applets needed by these functions on PATH. Chroot, console and
         # the boot partition are simulated. No external file is sourced.
@@ -392,7 +392,7 @@ class Switch(unittest.TestCase):
             if name == 'check_is_compatible':
                 fn = fn[:fn.index('  old_project_arch=')] + '  return 77\n}'
             if name == 'hades_update_gate':
-                fn = fn[:fn.index('  hades_sb_on && return 0')] + '  return 77\n}'
+                fn = fn[:fn.index('  if hades_off; then')] + '  return 77\n}'
             fn = re.sub(r'(?<![\w$])/(storage|sysroot|tmp|update|flash)(?=[/$";\s])', r'$R/\1', fn)
             fn = fn.replace('"/$IMAGE_KERNEL"', '"$R/$IMAGE_KERNEL"')
             self.assertNotRegex(fn, r'(?<![\w$R])/(storage|sysroot|tmp|update|flash)\b')
@@ -433,6 +433,7 @@ hades_update_fail() { echo failure; }
 hades_sb_installed() { [ "$SECURE" = yes ]; }
 hades_sb_slot_state() { echo "$SLOT"; }
 hades_sb_missing() { echo "$MISSING"; }
+hades_off() { [ "$OFF" = yes ]; }
 hades_drive_setup() { HADES_DRIVE_SB=$RUNNING; }
 hades_copies_keep() { echo "copy noted: $1"; }
 hades_confirm() { echo "ask $1 $2${3:+ [$3]}"; return "$ANSWER"; }
@@ -448,7 +449,7 @@ hades_in_sysroot() {
 }
 '''
         env = dict(R=str(self.root), PATH=str(bb), ANSWER=str(answer), SLOT=slot, SECURE=secure,
-                   MISSING=missing, FAILURE=str(failure), RUNNING=running)
+                   MISSING=missing, FAILURE=str(failure), RUNNING=running, OFF=off)
         script = pre + set + '\n' + '\n'.join(functions) + '\n' + action + '\necho "rc=$? other=$HADES_OTHER root=$UPDATE_ROOT${HADES_OTHER_WHY:+ why=$HADES_OTHER_WHY}"\n'
         p = subprocess.run([BUSYBOX, 'sh'], input=script, cwd=self.root, env=env,
                            text=True, capture_output=True, timeout=10, check=True)
@@ -498,6 +499,11 @@ hades_in_sysroot() {
             self.assertIn('why=Secure Boot is on, and this drive has no key', output)
             self.assertFalse((self.stage / 'selected.tar').exists())
             (self.stage / 'ready').unlink(missing_ok=True)
+
+    def test_every_protection_off(self):
+        self.put()
+        self.assertIn('rc=0 other=yes', self.boot('hades_other_prepare && hades_update_gate', answer=0, off='yes',
+                                                  set='HADES_UPDATE_UNSURE=1'))
 
     def test_refused(self):
         self.put()

@@ -29,11 +29,13 @@ it was. Where any of that fails, the question is shown in the font that is there
 
 usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--facts N,N...] [--lang LANG] [--tries N] [--locked WHY]
   WHAT    what is asked: once, always, menu, any, approved, older, installer, line, nokey, sealfail, writable, shell,
-          rescue, internal, other, othersb, boot, script. Where the init turns the computer off at a "no" (installer, line, nokey, sealfail, rescue,
-          internal), the screen says so instead of "nothing changes"
-  TEXT    what it is about: the release (approved, older), the build (other, othersb), the kernel line (line), why the seal was refused
-          (sealfail), the partitions (writable), the step of the init (shell, rescue), the name that another system
-          of the computer has in the firmware (boot), the name of a script of the boot partition (script)
+          rescue, internal, other, othersb, boot, script, protect, none. Where the init turns the
+          computer off at a "no" (installer, line, nokey, sealfail, rescue, internal), the screen says so instead of
+          "nothing changes"
+  TEXT    what it is about: the release (approved, older), the build (other, othersb), the kernel line (line), why the
+          seal was refused (sealfail), the partitions (writable), the step of the init (shell, rescue), the name that
+          another system of the computer has in the firmware (boot), the name of a script of the boot partition
+          (script)
   N,N...  more of what the person should know, by the number of each text (FACTS)
   LANG    the language of Kodi (es_es...)
   N       the attempts that this question may take (3 when not given; 0: only the power button)
@@ -73,14 +75,15 @@ TRIES = 3
 WHAT = {'once': 31661, 'always': 31662, 'menu': 31663, 'any': 31664, 'approved': 31665, 'older': 31666,
         'installer': 31770, 'line': 31771, 'nokey': 31772, 'sealfail': 31773, 'writable': 31774, 'shell': 31775,
         'rescue': 31776, 'internal': 31777, 'other': 31914, 'boot': 31840, 'script': 34600,
-        'othersb': 34678}
+        'protect': 34633, 'none': 34634, 'othersb': 34678}
 # (their text says --detail)
 DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',
             'othersb'}
 # (a kernel line, the kernel's reason, PARTUUIDs, a name with its file: up to 300 characters; else 100)
 LONG = {'other', 'line', 'sealfail', 'writable', 'boot', 'othersb'}
-# what may be said besides (--facts): what another build does with Secure Boot (other, othersb)
-FACTS = {34677, 34679, 34680, 34681}
+# what may be said besides (--facts): the settings that are turned off, each on a line of its own (protect), and what
+# another build does with Secure Boot (other, othersb)
+FACTS = {31600, 34639, 34641, 34643, 34677, 34679, 34680, 34681}
 # what the init does not let start at a "no": the computer turns off, and the end of the question says so
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
 ENDS = {False: (31668, 31673), True: (31778, 31779)}  # (the code, the power button only)
@@ -141,6 +144,13 @@ TEXTS = {
            'Hades, and any program running on it, can choose it for the next start.',
     34600: 'Running the script %s of the boot partition at every start, before the system, as root. It is asked once for '
            'each version of the script.',
+    31600: 'Seal',
+    34633: 'Turning this protection off at every start, until it is turned on again in the settings:',
+    34634: 'Turning every protection of LibreELEC Hades off at every start, as in LibreELEC, until it is turned on again '
+           'in the settings: no seal, no questions on this screen and no notices.',
+    34639: 'Say when something new starts by itself',
+    34641: 'Ask before something new starts by itself',
+    34643: 'Keep the memory protection when the internal disks are shown',
     34677: 'This drive can start with Secure Boot too, which is off now. The build is installed without a signature, so it '
            'starts while Secure Boot stays off. To use Secure Boot again, write the drive with the installer of LibreELEC '
            'Hades.',
@@ -201,6 +211,10 @@ class Texts:
         self.local = {}
         if lang != 'en_gb' and re.fullmatch(r'[a-z]{2,3}_[a-z]{2}', lang or ''):
             self.local = read_po(os.path.join(folder, 'resource.language.%s' % lang, 'strings.po'))
+            # (a language whose letters the console's font does not have has no text of the screen, but the names of the
+            # settings that a question says have one there, for the settings: all in English then)
+            if not self.local.get(31660):
+                self.local = {}
 
     def __call__(self, n, *args):
         for text in (self.local.get(n), self.english.get(n), TEXTS[n]):
@@ -263,7 +277,9 @@ class Screen:
         self.console, self.t, self.locked = console, texts, locked
         self.asked = (texts(WHAT[what], clean(detail, 300 if what in LONG else 100) or '?') if what in DETAILED else
                       texts(WHAT[what]))
-        self.facts = ''.join(self.para(texts(n)) for n in facts)
+        # (the settings that are turned off are a list; the rest are sentences)
+        self.facts = ''.join(self.para('- ' + texts(n), '    ').replace('\n\n', '\n') if what == 'protect' else
+                             self.para(texts(n)) for n in facts) + ('\n' if facts and what == 'protect' else '')
         self.ends = ENDS[what in TURNS_OFF]
 
     def para(self, text, indent='  '):

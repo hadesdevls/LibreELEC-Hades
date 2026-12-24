@@ -22,11 +22,13 @@ the clock and the console:
     English where the language has no text or a text with a wrong %, and never a folder that a crafted language would
     name; the settings that send a person to that screen (#31611, #31623, #31625, #31627, #31631) say what it asks:
     the power button, or the code with the arrows and then OK or Enter, within the seconds that the init gives;
-  - (3.0) the facts that a question says besides what it asks (--facts); only those that the program knows;
-  - the devices, each looked at once: one that is gone is forgotten, and what comes under its name is looked at;
+    a language that the screen does not have has none of its texts there, not even those that the settings have too;
+  - (3.0) the facts that a question says besides what it asks (--facts): each part of the protection on a line of its
+    own, what another build does with Secure Boot as sentences; only those that the program knows;
+  - (3.0) the devices, each looked at once: one that is gone is forgotten, and what comes under its name is looked at;
   - the arguments, and the requests of evdev (EVIOCGID, EVIOCGPHYS, EVIOCGBIT, EVIOCGKEY) as linux/input.h makes them;
   - the init asks only what the program knows (once, always, menu, any, approved, older, installer, line, nokey,
-    sealfail, writable, shell, rescue, internal, boot, script, othersb), for 60 seconds; each question says what it is about (the release, the
+    sealfail, writable, shell, rescue, internal, boot, script, protect, none, othersb), for 60 seconds; each question says what it is about (the release, the
     kernel line, why the seal was refused, the partitions, the step), and those whose "no" turns the computer off
     (installer, line, nokey, sealfail, rescue, internal) say so instead of "nothing changes", with the code and with
     the power button only;
@@ -38,7 +40,8 @@ the clock and the console:
     out (allowed, not in time, no device, an error); at 3840x2160 (TER16x32 already), on a screen too small for it, on a
     console that is not the kernel's, with a font that KD_FONT_OP_GET cannot give, on a kernel without TER16x32, without
     a framebuffer, nothing is changed; where the font of before cannot be set again, the kernel's font for the screen;
-    the rows that the program counts are those of its tallest screen, in every language.
+    the rows that the program counts are those of its tallest screen, in every language; on a console of 25 rows (a
+    start by BIOS), what a question is about is still on the screen.
 Each of the mutations of the program (MUTANTS) must fail a check. The last line: ALL PASSED, or N FAILED."""
 import ctypes
 import errno
@@ -76,12 +79,17 @@ DEV = {
     'vbutton': (0x06, 'LNXPWRBN/button/input0', {POWER}),
     'vkeyboard': (0x06, 'py-evdev-uinput', {ENTER, POWER} | ARROWS),
 }
-IDS = list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600, 34677, 34678, 34679, 34680, 34681]
+# (the names of settings that a question of 3.0 says are in every language of the settings; the rest, only in those of the
+# screen)
+NAMES = [31600, 34639, 34641, 34643]
+IDS = (list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600] + NAMES +
+       [34633, 34634, 34677, 34678, 34679, 34680, 34681])
 # (the texts of the settings that send a person to that screen)
 ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
-DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script', 'othersb'}
+DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',
+            'othersb'}
 SPANISH = ('es_es', 'es_ar', 'es_mx')
 
 
@@ -406,7 +414,7 @@ def font_checks(mod, say):
     font = mod.Font(f)
     say(font.fd is None and font.bigger(1, 1) is False and f.getvalue() == '',
         'a console that is a file: no font asked for, nothing written')
-    worst = {}
+    worst, low = {}, []
     for lang in sorted(d[18:] for d in os.listdir(LANGUAGES) if d.startswith('resource.language.') and
                        31914 in po(os.path.join(LANGUAGES, d, 'strings.po'))):
         t = mod.Texts(lang, LANGUAGES)
@@ -415,7 +423,9 @@ def font_checks(mod, say):
                 detail = ('L' * 89 + '.img.gz (8589934592 bytes) SHA-256 ' + 'abcd' * 16
                           if what == 'other' else 'W' * 40 + ' (' + 'W' * 58 + ') Boot0001' if what == 'boot' else
                           'LibreELEC-Hades-2.0')
-                facts = {'other': [34677], 'othersb': [34679, 34681]}.get(what, [])
+                facts = {'protect': [31600, 34639, 34641, 34643], 'other': [34677], 'othersb': [34679, 34681]}.get(what, [])
+                if what == 'line':
+                    detail = 'w ' * 150
                 s = mod.Screen(io.StringIO(), t, what, detail, locked, facts)
                 tall = 0
                 for tries, first in ((3, False), (0, True)):
@@ -423,10 +433,14 @@ def font_checks(mod, say):
                     s.show(mod.Question(tries), first, 60)
                     tall = max(tall, s.console.getvalue().count('\n') + 1)
                 worst[(lang, what, locked)] = (s.rows(60), tall)
+                # (Secure Boot, and with it othersb, needs UEFI, whose screens have 37 rows or more)
+                if what != 'othersb' and tall - 25 > 1 + s.para(t(31660)).count('\n'):
+                    low.append((lang, what, locked, tall))
     bad = [(k, v) for k, v in worst.items() if v[0] != v[1]]
     say(not bad, f'the rows of the tallest screen, as the program counts them, in each of {len(worst)} languages, '
                  f'questions and lockouts: {bad[:3]}')
     most = max(v[1] for v in worst.values())
+    say(not low, f'25 rows: only the first sentence of a question, which is the same in all, goes off the top: {low[:3]}')
     say(most <= 1080 // 32, f'1920x1080 holds every question in TER16x32: {most} rows of {1080 // 32}')
 
 
@@ -562,7 +576,8 @@ def checks(mod, say):
     # (the questions of the seal: what each is about, and what a "no" does)
     for what, n in (('installer', 31770), ('line', 31771), ('nokey', 31772), ('sealfail', 31773), ('writable', 31774),
                     ('shell', 31775), ('rescue', 31776), ('internal', 31777), ('other', 31914),
-                    ('boot', 31840), ('script', 34600), ('othersb', 34678)):
+                    ('boot', 31840), ('script', 34600), ('protect', 34633), ('none', 34634),
+                    ('othersb', 34678)):
         detail = 'DETAIL-%s' % what
         for tries in (3, 0):
             r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), what=what, detail=detail, tries=tries)
@@ -577,12 +592,25 @@ def checks(mod, say):
             say((ends[0] in f, ends[1] in f) == (off, not off),
                 f'{what} ({tries} attempts): the end of the question says '
                 f'{"the computer turns off" if off else "nothing changes"}')
+    # --- (3.0) what a question says besides what it asks
+    facts = [31600, 34639, 34641, 34643]
+    r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), what='protect', facts=','.join(map(str, facts[:3])))
+    lines = r.console.split('\n')
+    say(all(f'    - {tx(n)}' in lines for n in facts[:3]) and tx(34643) not in r.console,
+        'the protection: each part that is turned off on a line of its own, and none that is not')
     for what, some in (('other', [34677]), ('othersb', [34679, 34681]), ('othersb', [34680])):
         r = Run(mod, ['button'], lambda c: iter(idle(8)), what=what, detail='A-1.0.img.gz', facts=','.join(map(str, some)))
         f = flat(r.console)
         say(all(tx(n) in f for n in some) and f.index(tx(some[0])) < f.index('press the power button'),
             f'another build, {what}: what it does with Secure Boot is said before how to allow it: {some}')
-    # --- the devices: gone, and back under the same name
+    r = Run(mod, ['button'], lambda c: iter(idle(8)), what='protect', facts='34639', lang='es_es')
+    sp = po(os.path.join(LANGUAGES, 'resource.language.es_es', 'strings.po'))
+    say(sp.get(34639, [('', '')])[0][1] in flat(r.console), 'the protection in Spanish: its parts too')
+    r = Run(mod, ['button'], lambda c: iter(idle(8)), what='protect', facts='34639', lang='ru_ru')
+    ru = po(os.path.join(LANGUAGES, 'resource.language.ru_ru', 'strings.po')).get(34639, [('', '')])[0][1]
+    say(ru and ru not in r.console and f'    - {tx(34639)}' in r.console.split('\n'),
+        f'a language whose letters the console does not have: the name of a setting in English too ({ru[:20]!r})')
+    # --- (3.0) the devices: gone, and back under the same name
     class Dev(mod.Devices):
         pass
     folder = os.path.join(WORK, 'input')
@@ -669,8 +697,8 @@ def checks(mod, say):
         f'the arguments: what is not given is 3 attempts, "start", en_gb: {a}')
     bad = (['60', '--what', 'nope'], ['60', '--what', 'once', '--tries', 'x'], ['x', '--what', 'once'],
            ['60', '--what', 'once', '--locked', 'never'], ['60', '--bogus', '1', '--what', 'once'],
-           ['60', '--what'], ['60'], ['60', '--what', 'other', '--facts', '31661'],
-           ['60', '--what', 'other', '--facts', '34677,x'])
+           ['60', '--what'], ['60'], ['60', '--what', 'protect', '--facts', '31661'],
+           ['60', '--what', 'protect', '--facts', '34639,x'])
     say(all(mod.arguments(b) is None for b in bad), 'arguments that are not right: none taken')
     say((mod.ioc(2, 0x02, 8), mod.ioc(2, 0x07, 64), mod.ioc(2, 0x20, 4), mod.ioc(2, 0x21, 96), mod.ioc(2, 0x18, 96)) ==
         (0x80084502, 0x80404507, 0x80044520, 0x80604521, 0x80604518) and (mod.KEY_MAX + 8) // 8 == 96,
@@ -703,7 +731,7 @@ def strings_and_init(say):
     langs = list(SPANISH) + sorted(
         d[len('resource.language.'):] for d in os.listdir(LANGUAGES)
         if d.startswith('resource.language.') and d[len('resource.language.'):] not in SPANISH + ('en_gb',)
-        and set(po(os.path.join(LANGUAGES, d, 'strings.po'))) & set(IDS))
+        and set(po(os.path.join(LANGUAGES, d, 'strings.po'))) & (set(IDS) - set(NAMES)))
     print(f'the languages with the texts of the screen: {" ".join(langs)}')
     for lang in langs:
         tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
@@ -789,18 +817,20 @@ MUTANTS = {
     'P20 the kernel line and the step not shown': (
         "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',\n"
         "            'othersb'}", "DETAILED = {'approved', 'older'}"),
-    'P23 what follows from it not said': (
+    'P23 the parts of the protection not said': (
         "args['locked'], args['facts'])\n    font = ", "args['locked'])\n    font = "),
     'P24 any text of the screen as a fact': (
         "            if not all(n.isdigit() and int(n) in FACTS for n in value.split(',') if n):\n",
         "            if not all(n.isdigit() for n in value.split(',') if n):\n"),
-    'P29 the rows without what the question says besides': (
-        "        top = '\\n' + self.para(t(31660)) + self.para(self.asked) + self.facts\n",
-        "        top = '\\n' + self.para(t(31660)) + self.para(self.asked)\n"),
     'P26 a device that comes back under its name is not looked at': (
         "            except OSError:\n                self.forget(p)\n", "            except OSError:\n                self.seen[p] = None\n"),
     'P27 a device whose name is gone stays': (
         '        for p in [p for p in self.seen if os.path.basename(p) not in names]:\n', '        for p in []:\n'),
+    'P28 the name of a setting in letters that the console does not have': (
+        '            if not self.local.get(31660):\n', '            if False:\n'),
+    'P29 the rows without what the question says besides': (
+        "        top = '\\n' + self.para(t(31660)) + self.para(self.asked) + self.facts\n",
+        "        top = '\\n' + self.para(t(31660)) + self.para(self.asked)\n"),
     'P22 a truncated file digest': ("LONG = {'other', 'line',", "LONG = {'line',"),
     'P21 the end of the question for the power button alone as for the code': (
         "            out += self.para(t(self.ends[1], left))\n", "            out += self.para(t(31673, left))\n"),

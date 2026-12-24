@@ -32,11 +32,13 @@ INITRAMFS, IMAGE = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 INIT, BOOTNEXT, VERITY, WORK = Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]).resolve(), Path(sys.argv[6]).resolve()
 GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 FUNCTIONS = ("keep_this_start do_reboot hades_request_result hades_confirm_flash hades_decision "
-             "hades_flash_open hades_decision_keep hades_decision_lines hades_decision_drop hades_unsealed_always "
+             "hades_flash_open hades_decision_keep hades_decision_lines hades_decision_drop hades_protection hades_protection_set "
+             "hades_protection_keep hades_off hades_protection_renew hades_protection_say hades_unsealed_always "
              "hades_unsealed_renew hades_bootnext hades_boot_kept "
              "hades_boot_keep hades_boot_entries hades_boot_request hades_boot_forget hades_request_file hades_requests "
              "hades_seal_prepare").split()
-VARIABLES = "HADES_REQ HADES_EFIVARS HADES_UNSEALED_TEXT HADES_UNSEALED_IS HADES_UNSEALED_OLD HADES_BOOT_ALLOWED HADES_BOOT_CHOSEN".split()
+VARIABLES = ("HADES_REQ HADES_EFIVARS HADES_UNSEALED_TEXT HADES_UNSEALED_IS HADES_UNSEALED_OLD HADES_BOOT_ALLOWED "
+             "HADES_BOOT_CHOSEN HADES_PROTECTION_READ HADES_PROTECTION_OLD HADES_LEVEL HADES_NOTICES HADES_ASK").split()
 
 ESP = {name: str(uuid.UUID(int=0xa1b2c3d4e5f64789abcdef0123456000 + i))
        for i, name in enumerate(("hades", "windows", "steam", "linux"))}
@@ -268,6 +270,8 @@ hades_menu_label() { :; }
 hades_sb_slot_state() { echo empty; }
 hades_drive_keep() { :; }
 hades_drive_first() { :; }
+hades_clean_start() { :; }
+hades_autorun() { :; }
 hades_writable_partitions() { :; }
 hades_key_copies() { :; }
 hades_live_storage() { return 1; }

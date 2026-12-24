@@ -269,8 +269,8 @@ stage_other() {
   L=$RG_W/logs/other.log
   rg_log "$L" python3 -I -B "$HERE/other_test.py" "$T/addon" "$T/$I" "$bb"
   v=$(rg_pass "$L" '^OK$' '^(FAIL|ERROR)')
-  if [ "$(grep -ac '^test_.* \.\.\. ok$' "$L")" -ne 27 ]; then
-    rg_item other FAILED "the 27 checks of the selected build did not all run"
+  if [ "$(grep -ac '^test_.* \.\.\. ok$' "$L")" -ne 28 ]; then
+    rg_item other FAILED "the 28 checks of the selected build did not all run"
   else
     rg_item other "$(rg_say "$v")" "$(rg_rest "$v")"
   fi
