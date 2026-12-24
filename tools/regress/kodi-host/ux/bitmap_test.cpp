@@ -551,6 +551,58 @@ void Stereo()
           vertical ? "reversed top and bottom preview has no depth" : "reversed side by side preview has no depth");
   }
 }
+
+/*! The controls of the player over the foot of the picture, from 850 of 1080: what they would cover ends 12 above them */
+void Controls()
+{
+  using namespace std::chrono_literals;
+  Picture p;
+  SUBTITLES::LIFT::CLift::Clock::time_point now{};
+  const auto controls = [&](std::optional<float> top)
+  {
+    for (int i = 0; i < 3; ++i, now += 200ms)
+      p.m_lift.Follow(top, now);
+  };
+  const auto items = [&] { return p.ResolveRenderItems(0, display.hdr); };
+  p.Wide(Mode::POSITION);
+  p.Line(200);
+  p.Line(900);
+  p.Line(960);
+  Check(Near(p.Draw().at(2).y2, 1008), "without the controls a line is at its own place");
+  controls(850.0f / 1080.0f);
+  auto drawn = p.Draw();
+  Check(Near(drawn.at(2).y2, 838), "the controls send a line up above them");
+  Check(Near(drawn.at(1).y1, 730), "the other line of the subtitle goes with it, as far");
+  Check(Near(drawn.at(0).y1, 200), "a sign in the upper part stays where the film needs it");
+  const auto moved = items();
+  Check(moved.at(0).lifted == 0 && moved.at(1).lifted == 170 && moved.at(2).lifted == 170,
+        "how far each one went is said, for the bars of level 5");
+  display.hdr = true;
+  for (auto& e : p.m_buffers[0])
+    e.overlay_dvd->m_isHDROverlay = true;
+  Check(Near(p.Draw().at(2).y2, 838), "over HDR a line goes up the same way");
+  display.hdr = false;
+  for (auto& e : p.m_buffers[0])
+    e.overlay_dvd->m_isHDROverlay = false;
+  controls({});
+  Check(Near(p.Draw().at(2).y2, 1008), "a line comes back when the controls go");
+  controls(850.0f / 1080.0f);
+  Check(Near(p.One(700).y2, 748), "a line that is higher than the controls does not move");
+  p.Wide();
+  Check(Near(p.One(970).y2, 838), "a line put inside the picture goes up from there");
+  p.m_buffers[0].clear();
+  p.Line(300, 700);
+  Check(Near(p.Draw().at(0).y1, 300), "a page as high as the screen does not move");
+  p.m_buffers[0].clear();
+  p.Line(900);
+  p.Line(100)->m_isBitmapSubtitle = false;
+  p.m_covered = true;
+  const auto under = items();
+  Check(under.at(0).covered && !under.at(1).covered,
+        "under the player information a subtitle is not drawn, and another image is");
+  p.m_covered = false;
+  Check(!items().at(0).covered, "without the player information the subtitle is drawn");
+}
 } // unnamed namespace
 
 int main()
@@ -566,6 +618,7 @@ int main()
   Authored();
   Cropped();
   Stereo();
+  Controls();
   std::printf("BITMAP %s (%d failed)\n", failed ? "FAILED" : "PASSED", failed);
   return failed ? 1 : 0;
 }

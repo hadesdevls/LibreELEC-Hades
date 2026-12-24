@@ -25,6 +25,7 @@ def fixture(root):
     header = (vr / 'OverlayRenderer.h').read_text()
     cpp = (vr / 'OverlayRenderer.cpp').read_text()
     gl = (vr / 'OverlayRendererGLES.cpp').read_text()
+    yield '#include "cores/VideoPlayer/VideoRenderers/SubtitleLift.h"\n'
     yield 'namespace KODI::SUBTITLES {\n'
     yield part((root / 'settings/SubtitlesSettings.h').read_text(),
                'enum class Align\n', 'enum class HorizontalAlign')
@@ -35,7 +36,7 @@ def fixture(root):
     yield 'namespace ACTIVEAREA {\n'
     yield function((vr / 'ActiveAreaZoom.cpp').read_text(), 'float KeptInViewOffset(')
     yield '}\n'
-    yield part((ov / 'DVDOverlay.h').read_text(), 'enum class DVDOverlayStereoView', 'class CDVDOverlay')
+    yield part((ov / 'DVDOverlay.h').read_text(), 'enum DVDOverlayType\n', 'class CDVDOverlay')
     yield 'namespace KODI::VIDEO::SUBTITLES {\n'
     yield function((ov / 'DVDOverlayStereoUtils.cpp').read_text(), 'bool ShouldRenderStereoOverlay(')
     yield '}\n'
@@ -43,8 +44,11 @@ def fixture(root):
     yield 'namespace OVERLAY {\n'
     yield part(header, '  struct SRenderState\n', '  void MarkDirty();')
     yield function(cpp, 'OVERLAY::SContentInset MeasureContentInset(')
-    yield part(cpp, 'struct SBitmapAnchors\n', '} // unnamed namespace')
-    yield 'struct COverlay\n{\n  DVDOverlayStereoView m_stereoView{DVDOverlayStereoView::BOTH};\n'
+    # (without what asks the interface for the controls of the player: the test says where they are)
+    yield part(cpp, 'struct SBitmapAnchors\n', '/*!\n * \\brief Hades: where the skin says that its controls begin')
+    yield ('struct COverlay\n{\n  DVDOverlayStereoView m_stereoView{DVDOverlayStereoView::BOTH};\n'
+           '  DVDOverlayType type{DVDOVERLAY_TYPE_IMAGE};\n'
+           '  bool IsOverlayType(DVDOverlayType is) const { return type == is; }\n')
     yield part(header, '    enum EAlign\n', '  protected:')
     yield part(header, '    bool IsSquareResolution(', '\n  };')
     yield '\n  void Geometry(const CDVDOverlayImage& o, const CRect& rSource)\n  {\n'
@@ -65,6 +69,8 @@ def fixture(root):
   int m_subtitleVerticalMargin{53};
   struct { int left{0}; int top{0}; } m_crop;
   float SubtitleDepth(const COverlay& o) const;
+  KODI::SUBTITLES::LIFT::CLift m_lift;
+  bool m_covered{false};
 '''
     yield part(header, '    struct SRenderItem\n', '    float SubtitleDepth(')
     yield part(header, '    void SetSubtitleBars(', '    void SetVideoRect(')
@@ -72,7 +78,7 @@ def fixture(root):
     yield part(header, '    bool m_barsOn{', '    std::optional<double> BarsTextPosition(')
     yield '};\n}\nusing namespace OVERLAY;\n'
     for signature in ('std::vector<CRenderer::SRenderItem> CRenderer::ResolveRenderItems(',
-                      'void CRenderer::GetRenderState(', 'float CRenderer::SubtitleDepth(',
+                      'void CRenderer::LiftSubtitles(', 'void CRenderer::GetRenderState(', 'float CRenderer::SubtitleDepth(',
                       'void CRenderer::NoteBitmapContentHeight(', 'bool CRenderer::IsLineOfText(',
                       'CRect CRenderer::GetContentRect(', 'void CRenderer::RepositionBitmapSubtitles(',
                       'bool CRenderer::BarsApply(', 'SUBTITLES::BARS::Place CRenderer::BarsPlaceTop(',

@@ -2279,7 +2279,7 @@ check_built() {
   elif [ "$t" = readers ]; then
     v=$(rg_exact_checks "$L" 84 0 "READERS PASSED (0 failed)")
   elif [ "$t" = panel ]; then
-    v=$(rg_exact_checks "$L" 45 0 "PANEL PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 47 0 "PANEL PASSED (0 failed)")
   elif [ "$t" = streamindex ]; then
     v=$(rg_exact_checks "$L" 24 0 "STREAMINDEX PASSED (0 failed)")
   elif [ "$t" = pgsobjects ]; then
@@ -2477,7 +2477,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 84 "$want" "READERS FAILED ($want failed)" \
               "$H/ux/readers.tsv" "$name")
       elif [ "$t" = panel ]; then
-        v=$(rg_exact_checks "$D/run.log" 45 "$want" "PANEL FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 47 "$want" "PANEL FAILED ($want failed)" \
               "$H/ux/panel.tsv" "$name")
       elif [ "$t" = streamindex ]; then
         v=$(rg_exact_checks "$D/run.log" 24 "$want" "STREAMINDEX FAILED ($want failed)" \
@@ -2609,7 +2609,7 @@ hdr_frame_result() {
 bitmap_result() {
   local log=$1 want=$2 name=$3 task=$4 verdict=FAILED n label
   case $task in
-    bitmap) n=74 label=BITMAP ;;
+    bitmap) n=86 label=BITMAP ;;
     bitmapwhen) n=108 label=CONDITION ;;
     bitmaplive) n=26 label=BITMAPLIVE ;;
     *) echo "FAILED unknown bitmap test $task"; return ;;
