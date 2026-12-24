@@ -8,7 +8,8 @@
 # its checks and the mutations it must catch, the step-down of a scaled picture, the gamut table, the GUI step, the
 # geometry of a view, the composed planes in 16 bits, the composer with a base layer in BT.1886, HDR mapped to SDR in
 # BT.2020 and DCI-P3, the step-down levels of Dolby Vision rebuilt as HDR10 and SDR, the 3D LUT of a display (in the
-# bridge, and in the video shaders of Kodi's own renderer: stage lutsdr), a 3D picture drawn a view at a time (stage
+# bridge, and in the video shaders of Kodi's own renderer: stage lutsdr), the picture by hand: the colour, the fine
+# adjustment of a display, its greys, a .clf and the curve of the mapping (stage hand), a 3D picture drawn a view at a time (stage
 # stereo3d) and the refreshes that show it again, which draw each view once a picture (stage stereo3drepeat), an
 # 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
 # again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
@@ -54,7 +55,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes plainchroma raster1080"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes plainchroma raster1080"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1488,6 +1489,65 @@ stage_lut3d() {
     if [ "$got" = "8 0" ]; then ok=$((ok + 1)); else echo "mutant no9983: $got lines FAIL (test, check), 8 0 expected"; fi
   else echo "mutant no9983: libplacebo did not build"; fi
   rg_item lut3d-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed as expected (lines FAIL of the test and of the check: a .3dl in its file's order 0 and 3, video levels left out 3 and 2, the bars of Low-Latency 2 and 0, codes before the LUT 0 and 1, HDR over the tunnel 2 and 0, no retry without a LUT that fails 3 and 0, the 1D LUT left out 5 and 4, its green read from the curve of red 5 and 4, the red of a .cal from the column of RGB_G 2 and 4, the half taken from the whole output 2 and 0, a kept picture taken for its half 2 and 0, a LUT that nothing is seen through taken 2 and 0, a .cube that says its range read with the one of the caller 2 and 0, libplacebo without libplacebo-9983 8 and 0)"
+}
+
+# The picture by hand (dvbridge_colour.h, dvbridge_fine.h, dvbridge_clf.h, dvbridge_shape.h, the chain of dvbridge_lut.h,
+# dvbridge_hdr10_mapping_set_own()): hand_test.c draws the chart and the cases that hand_check.py makes every way that a
+# picture is mapped, and hand_check.py works every case out in double precision from the picture with nothing set, in
+# Delta E ITP; and the mutants it must catch, each with the lines "FAIL..." of the test and of the check that it makes.
+stage_hand() {
+  local K L F O v m f got n=0 ok=0
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  [ -f "$DATA/p3/meta.bin" ] || { rg_item hand FAILED "no pictures (stage data)"; return 1; }
+  O=$RG_W/hand; rg_fresh "$O" "$O/in"
+  # the texts of the settings and what is said of each part (PictureByHand.h, with the bridge that it calls)
+  (cd "$O" && for f in shape fine colour lut clf; do
+     gcc -std=gnu11 -O1 -I"$L/include" -I"$K/tools/dvbridge" -c "$K/tools/dvbridge/dvbridge_$f.c" -o "by-hand-$f.o" || exit 1
+   done && g++ -std=c++20 -Wall -Wextra -Werror -I"$L/include" -I"$K/tools/dvbridge" -I"$K/xbmc" -o by-hand-test "$TS/by_hand_test.cpp" \
+     by-hand-*.o "$L/lib/libplacebo.a" -lm -latomic -pthread -ldl) > "$O/by-hand.build.log" 2>&1
+  rg_log "$O/by-hand.log" "$O/by-hand-test"
+  v=$(rg_pass "$O/by-hand.log" '^PASSED: 0 failed of ')
+  rg_item hand-texts "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m2 'error\|^FAIL' "$O/by-hand.build.log" "$O/by-hand.log" | cut -c1-200 | tr '\n' ' ')"
+  rg_rm "$O/by-hand-test"; rm -f "$O"/by-hand-*.o
+  $RG_PY "$TS/hand_check.py" make "$O/in" > "$O/make.log" 2>&1 || { rg_item hand FAILED "the cases: $(tail -n 1 "$O/make.log")"; return 1; }
+  # ht <tree> <tag> [<folder of the cases>]: the test of that tree into $O/<tag>.log, checked into $O/<tag>.check
+  ht() {
+    local in=${3:-$O/in}
+    rg_bridge "$1" "$L" "$F" "$TS/hand_test.c" "$O/t-$2" "$SRC" || { echo "$2: BUILD FAILED"; tail -n 20 "$O/t-$2.build.log"; return 1; }
+    rg_fresh "$O/out-$2"
+    HAND_KODI="$1" rg_log "$O/$2.log" gpu nice -n 19 timeout 2400 "$O/t-$2" "$in/chart.yuv" "$in/list" "$in" "$O/out-$2" "$DATA/p3"
+    rg_log "$O/$2.check" $RG_PY "$TS/hand_check.py" check "$in" "$O/out-$2" "$O/$2.log"
+    [ -n "${HAND_KEEP:-}" ] || rg_rm "$O/t-$2" "$O/out-$2"
+  }
+  ht "$K" tree
+  v=$(rg_pass "$O/tree.log" '^PASSED: 0 failed$')
+  rg_item hand-render "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/tree.log") checks; $(grep -a -m1 'dvbridge_lut_chain_at() works out' "$O/tree.log" | grep -o 'at most.*'); $(grep -a -m1 '^time of a render' "$O/tree.log" | cut -c1-200)"
+  v=$(rg_pass "$O/tree.check" '^HAND-CHECK PASSED: 0 failed$')
+  rg_item hand-reference "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/tree.check") checks; Delta E ITP, $(grep -a -m1 '^worst: ' "$O/tree.check" | cut -c1-300)"
+  # the altered variants, with a few cases of each kind (HAND_BRIEF): <name> <file under the tree> <FAIL lines of the test> <of the check>
+  # [<the ways that it is seen in, where it is in none of those four>]
+  export HAND_BRIEF=1
+  rg_fresh "$O/brief"; $RG_PY "$TS/hand_check.py" make "$O/brief" >> "$O/make.log" 2>&1
+  ht "$K" brief "$O/brief"
+  got="$(grep -a -c '^FAIL' "$O/brief.log") $(grep -a -c '^FAIL' "$O/brief.check")"
+  [ "$got" = "0 0" ] && grep -a -q '^PASSED: 0 failed$' "$O/brief.log" || { rg_item hand-mutants FAILED "the few cases fail without a change: $got"; unset HAND_BRIEF; return 1; }
+  for m in "hue dvbridge_colour.c 4 6" "colour-past dvbridge_colour.c 4 6" "fine-gamma dvbridge_fine.c 0 6" "fine-share dvbridge_fine.c 2 6" \
+           "bump dvbridge_shape.c 0 8" "whole dvbridge_shape.c 2 8" "raised dvbridge_shape.c 0 5 sdr,gainbig" "fixed-cut dvbridge_shape.c 0 3" \
+           "own dvbridge_placebo.c 2 1" "order dvbridge_lut.h 0 2" "half dvbridge_lut.c 2 0" "tetra dvbridge_clf.c 0 1" \
+           "kodi-cal dvbridge_lut_glsl.c 2 3"; do
+    set -- $m
+    n=$((n + 1))
+    if lutsdr_copy "$RG_W/mut/hand-$1" && rg_edit "$RG_W/mut/hand-$1/tools/dvbridge/$2" "$TS/mut-hand-$1.py" > "$RG_W/mut/hand-$1.edit.log" 2>&1; then
+      f=$O/brief
+      [ -z "${5:-}" ] || { f=$O/brief-$1; rg_fresh "$f"; HAND_BRIEF=$5 $RG_PY "$TS/hand_check.py" make "$f" >> "$O/make.log" 2>&1; }
+      HAND_BRIEF=${5:-1} ht "$RG_W/mut/hand-$1" "m-$1" "$f" > "$O/m-$1.build" 2>&1
+      rg_rm "$RG_W/mut/hand-$1"; rg_rm "$O/t-m-$1" "$O/out-m-$1"
+    else echo "mutant $1: no longer applies"; continue; fi
+    got="$(grep -a -c '^FAIL' "$O/m-$1.log") $(grep -a -c '^FAIL' "$O/m-$1.check")"
+    if [ "$got" = "$3 $4" ]; then ok=$((ok + 1)); else echo "mutant $1: $got lines FAIL (test, check), $3 $4 expected"; fi
+  done
+  unset HAND_BRIEF
+  rg_item hand-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed as expected"
 }
 
 # The 3D LUT of a display in the video shaders of Kodi's own renderer, the way SDR videos that Kodi draws itself take it

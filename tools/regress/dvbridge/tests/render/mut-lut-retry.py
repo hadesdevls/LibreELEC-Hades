@@ -5,5 +5,5 @@
 # again without it. The picture is then lost, and the renderer does not say that the LUT failed.
 PAIRS = [
     ("    if (ok || !r->lut_tried)\n        return false;\n    r->lut_failed = true;",
-     "    if (ok || !r->lut_tried || r->lut)\n        return false;\n    r->lut_failed = true;"),
+     "    if (ok || !r->lut_tried || !dvbridge_lut_chain_empty(&r->lut))\n        return false;\n    r->lut_failed = true;"),
 ]
