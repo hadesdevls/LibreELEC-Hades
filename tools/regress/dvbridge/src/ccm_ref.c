@@ -349,9 +349,10 @@ static int nlq(const struct meta* m, int cmp, int e)
   if (rr == 0)
     return 0;
   int sign = rr < 0 ? -1 : 1;
-  rr <<= 1;
+  // The residual may be negative. Multiply by the scale instead of shifting it.
+  rr *= 2;
   rr -= sign;
-  rr <<= (10 - m->eld);
+  rr *= 1LL << (10 - m->eld);
   i64 dq = rr * S;
   i64 TT = (T << (10 - m->eld + 1)) * sign;
   dq += TT;
