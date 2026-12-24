@@ -135,7 +135,7 @@ MUTANTS = [
        '    if (d->l5_form == DVBRIDGE_DV_L5_NONE) {\n        d->reading.l5_left_out = true;')],
      'serializer', '3', 'a level 5 block of the place is made where the RPU has none and the form makes none'),
     ('ser-form-l5-placed', D + 'dvbridge_metadata.h',
-     [('            if (d->l5_form == DVBRIDGE_DV_L5_AS_GIVEN) {\n                v[0] = e->l5.left_offset;',
+     [('            if (d->l5_form == DVBRIDGE_DV_L5_AS_GIVEN && !d->beyond[0]) {\n                v[0] = e->l5.left_offset;',
        '            if (false) {\n                v[0] = e->l5.left_offset;')],
      'serializer', '2', 'the level 5 block "as in the video" goes out as Hades places it'),
     ('ser-form-l254-kept', D + 'dvbridge_metadata.h',
