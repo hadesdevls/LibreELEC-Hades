@@ -32,6 +32,11 @@ STORAGE = "/storage"
 ROOT = "/"
 REFUSED_DIR = "/storage/backup"
 REFUSED_SHOWN = 20
+# Hades: what a copy of the settings of Hades may say, in an entry of its own, that it left out (hades_update.py has the
+# same two values, and why), and where the restore keeps each such folder while it removes the folders above it
+KEPT_MARK = "needs-LibreELEC-Hades-2.1/"
+KEPT_DATA = ("/storage/.kodi/userdata/addon_data/service.system.docker/docker",)
+ASIDE_DIR = "/storage/.hades-restore-aside"
 # Hades: what reading or unpacking a backup can end in (tarfile, the decompressors, the file system)
 READ_ERRORS = (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError)
 try:
@@ -119,7 +124,22 @@ def storage_link(member, purged=()):
     return found
 
 
-def refused_entries(file_path):
+def kept_folder(member):
+    # Hades: the folder that an entry of a backup says it left out, or None for any other entry
+    if member.name.startswith(KEPT_MARK) and member.isdir():
+        folder = "/" + member.name[len(KEPT_MARK):]
+        if folder in KEPT_DATA:
+            return folder
+    return None
+
+
+def against_kept(member, path, kept):
+    # Hades: whether an entry would be written in one of the folders of kept, or in the place of a folder above one
+    return any(path == folder or path.startswith(folder + "/") or
+               folder.startswith(path + "/") and not member.isdir() for folder in kept)
+
+
+def refused_entries(file_path, kept=None):
     # Hades: the backup read through before anything is changed, and what of it the restore does not write, as
     # {name: why}; None when it cannot be read through. LibreELEC's backup (System > Backup: tar_add_folder, which adds
     # the paths below the folders of BACKUP_DIRS in /storage) and the copies of the settings of Hades have every entry
@@ -131,7 +151,8 @@ def refused_entries(file_path):
     # Hades: and what would be written through a symbolic link: an entry other than a symbolic link at the name of a
     # symbolic link of the backup, and an entry that a symbolic link of the storage of now would lead elsewhere
     # (storage_link: the folders that the restore removes first are not looked at), so that the restore writes only
-    # where the backup says.
+    # where the backup says. The folders that a copy of Hades says it left out are added to kept; an entry in one of them
+    # is not written either.
     try:
         with tarfile.open(file_path, "r:*") as tarball:
             members = tarball.getmembers()
@@ -139,8 +160,13 @@ def refused_entries(file_path):
         print(f"Error: Unable to read the backup: {err}")
         return None
     links = {archive_path(member.name) for member in members if member.issym()}
+    left_out = {kept_folder(member) for member in members} - {None}
+    if kept is not None:
+        kept.extend(sorted(left_out))
     refused = {}
     for member in members:
+        if kept_folder(member) is not None:
+            continue
         path = archive_path(member.name)
         target = archive_path(member.linkname) if member.islnk() else None
         if not below_storage(path):
@@ -149,6 +175,8 @@ def refused_entries(file_path):
             why = "in the place of /storage"
         elif through_link(path, links):
             why = "below a symbolic link of the backup"
+        elif against_kept(member, path, left_out):
+            why = "in the place of a folder that the backup says it left out"
         elif member.islnk() and not below_storage(target):
             why = f"a hard link to {member.linkname!r}, outside /storage"
         elif member.islnk() and (target in links or through_link(target, links)):
@@ -193,7 +221,9 @@ def as_restored(member, dest_path):
     # Hades: each entry as the restore always wrote it (fully_trusted: modes, owners, special files, links that point
     # anywhere), below ROOT under its name as archive_path gives it, and checked again just before it is written: an
     # entry that a symbolic link of the storage would now lead elsewhere ends the extraction (refused_entries said
-    # there was none before anything was changed)
+    # there was none before anything was changed). The entry of a folder that was left out is not one to write.
+    if kept_folder(member) is not None:
+        return None
     found = storage_link(member)
     if found is not None:
         raise StorageLink(f"{member.name!r} would be written through the symbolic link {found!r}")
@@ -242,6 +272,57 @@ def keep_settings_of_now(backup_file_path):
         print(f"No copy of the settings of now: {detail}")
 
 
+def on_root(path):
+    return os.path.join(ROOT, path.lstrip("/"))
+
+
+def aside_of(folder):
+    return f"{ASIDE_DIR}/{folder.split('/')[-2]}"
+
+
+def put_back(kept):
+    # Hades: the folders that set_aside moved, where they were. False when one cannot be put there: it stays where it
+    # is, and the screen says where.
+    whole = True
+    for folder in kept:
+        if not os.path.lexists(on_root(aside_of(folder))):
+            continue
+        try:
+            found = link_on_storage(folder, True)
+            if found is not None or os.path.lexists(on_root(folder)):
+                raise FileExistsError(f"{found or folder} is in its place")
+            os.makedirs(os.path.dirname(on_root(folder)), exist_ok=True)
+            os.rename(on_root(aside_of(folder)), on_root(folder))
+        except OSError as err:
+            print(f"Error: Unable to put {folder} back: {err}")
+            print(f"It is kept in {aside_of(folder)}")
+            whole = False
+    try:
+        os.rmdir(on_root(ASIDE_DIR))
+    except OSError:
+        pass
+    return whole
+
+
+def set_aside(kept):
+    # Hades: the folders that the backup says it left out, moved out of the folders that the restore removes: a rename
+    # in the same file system, whatever they hold. One that is not there, or that is behind a symbolic link (only the
+    # link is removed), needs nothing. False when one cannot be moved, with those moved before it put back.
+    for folder in kept:
+        if link_on_storage(folder, True) is not None or not os.path.isdir(on_root(folder)):
+            continue
+        try:
+            if os.path.lexists(on_root(aside_of(folder))):
+                raise FileExistsError(f"{aside_of(folder)} is there from a restore before")
+            os.makedirs(on_root(ASIDE_DIR), mode=0o700, exist_ok=True)
+            os.rename(on_root(folder), on_root(aside_of(folder)))
+        except OSError as err:
+            print(f"Error: Unable to keep {folder}: {err}")
+            put_back(kept[:kept.index(folder)])
+            return False
+    return True
+
+
 def countdown_and_reboot(seconds):
     for i in range(seconds, 0, -1):
         print(f"\rRebooting in {i} seconds...", end="", flush=True)
@@ -264,22 +345,30 @@ def restore_backup():
         print("Please do not reboot or turn off this device!")
         # Hades: a backup that cannot be read through, or that has entries that a backup of LibreELEC never has, stops
         # the restore before anything is changed
-        refused = refused_entries(backup_file_path)
+        kept = []
+        refused = refused_entries(backup_file_path, kept)
         if refused is None or refused:
             if refused:
                 report_refused(backup_file_path, refused)
             print("RESTORE ABORTED: nothing was changed.")
             restore_end(backup_file_path, SLEEP_FAILURE)
             return
+        # Hades: (what a restore that lost the power had set aside: this one starts from the beginning)
+        put_back(KEPT_DATA)
         keep_settings_of_now(backup_file_path)
+        if not set_aside(kept):
+            print("RESTORE ABORTED: nothing was changed.")
+            restore_end(backup_file_path, SLEEP_FAILURE)
+            return
         # delete where the tarball will be extracted so only restore file contents will be present
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
             delete_results = list(executor.map(remove_dir, PURGE_DIRS))
         # if PURGE_DIRS deleted successfully, proceed with extraction
         backup_restored = extract_backup(backup_file_path) if False not in delete_results else False
+        kept_whole = put_back(kept)
         if backup_restored:
             print("RESTORE COMPLETE")
-            sleep_timer = SLEEP_SUCCESS
+            sleep_timer = SLEEP_SUCCESS if kept_whole else SLEEP_FAILURE
         else:
             print("RESTORE ABORTED")
             sleep_timer = SLEEP_FAILURE

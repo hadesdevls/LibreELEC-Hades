@@ -7,7 +7,9 @@
 # put in place, and those of before kept, the owner only, outside the share of the network, with the state of the
 # updates and without the thumbnails nor the key slot; a restore of that copy that puts them back and keeps the ones it
 # replaces in turn; the RESTORE_KEEP newest kept; without room, the restore that goes on, without a copy, and says so;
-# a copy that cannot be read, said. Then Settings > LibreELEC > System > Backup: Undo the last restore, the question
+# a copy that cannot be read, said; the data of the Docker add-on (2.1), left out of the copy before an update and of the
+# one that a restore of it keeps, which name them, and left where they are by those restores, also after one that lost
+# the power, but removed and put back as always with a backup that does not name them. Then Settings > LibreELEC > System > Backup: Undo the last restore, the question
 # before a restore that could not be undone (with no preselected), what the next start of Kodi says once
 # (modules/system.py and modules/updates.py with stand-ins for Kodi), and the strings in the four languages.
 # It runs with the Python of an image: run-update.sh runs it inside the system tree of a build folder, with this folder
@@ -220,6 +222,168 @@ if copies:
           first not in [c[0] for c in copies], f'{copies}')
     others = [n for n in os.listdir(FOLDER) if not hades_update.RESTORE_COPY_NAME.fullmatch(n)]
     check('nothing else in the folder of the copies', others == [], f'{others}')
+
+# ---- the data of the Docker add-on (2.1)
+DOCKER = '.kodi/userdata/addon_data/service.system.docker'
+LAYER = DOCKER + '/docker/overlay2/a1/diff/etc'
+ASIDE = os.path.join(S, '.hades-restore-aside')
+MARK = 'needs-LibreELEC-Hades-2.1/storage/' + DOCKER + '/docker'
+
+
+def docker_data(tag):
+    put(DOCKER + '/config/docker.conf', f'config {tag}')
+    put(LAYER + '/hosts', f'layer {tag}')
+    put(DOCKER + '/docker/volumes/db/_data/rows', f'rows {tag}')
+    return docker_inode()
+
+
+def docker_inode():
+    try:
+        return os.stat(os.path.join(S, DOCKER, 'docker')).st_ino, os.stat(os.path.join(S, LAYER, 'hosts')).st_ino
+    except OSError:
+        return None
+
+
+def in_docker(names):
+    return [n for n in names if n.startswith('storage/' + DOCKER + '/docker')]
+
+
+def update_copy(**k):
+    now = next(CLOCK)
+    what, path = hades_update.backup(0, os.path.join(S, 'before-update', str(now)), '2.1',
+                                     state_dir=os.path.join(S, 'state'), now=now, **k)
+    return path if what == hades_update.MADE else None
+
+
+kept_there = [n for n in ('KEPT_MARK', 'KEPT_DATA', 'kept_data', 'restore_contents') if not hasattr(hades_update, n)]
+check('docker: the client leaves its data out', not kept_there, f'missing {kept_there}')
+if not missing and not kept_there:
+    check('docker: the client and the restore have the same mark and folders',
+          (hades_update.KEPT_MARK, hades_update.KEPT_DATA) == (br.KEPT_MARK, br.KEPT_DATA) and
+          hades_update.KEPT_MARK + hades_update.KEPT_DATA[0][1:] == MARK)
+    os.makedirs(os.path.join(S, 'state'), exist_ok=True)
+    os_statvfs = os.statvfs
+    settings('D')
+    none = update_copy()
+    check('docker: without its data, a copy as always', none and not any(n.startswith('needs-') for n in names_in(none)))
+    os.makedirs(os.path.join(S, DOCKER, 'docker'))
+    empty = update_copy()
+    check('docker: its folder empty, copied as any empty folder', empty and
+          in_docker(names_in(empty)) == ['storage/' + DOCKER + '/docker'] and MARK not in names_in(empty))
+    first = docker_data('D')
+    copy = update_copy()
+    held = list(names_in(copy)) if copy else []
+    check('docker: the copy before an update has its settings, not its data', 'storage/' + DOCKER +
+          '/config/docker.conf' in held and in_docker(held) == [], f'{in_docker(held)}')
+    check('docker: and names them in its last entry, once', held[-1:] == [MARK] and held.count(MARK) == 1, f'{held[-2:]}')
+    whole = update_copy(whole=True)
+    held = names_in(whole) if whole else {}
+    check('docker: the copy before a change to another build has them, and no mark',
+          held.get('storage/' + LAYER + '/hosts') == 'layer D' and MARK not in held, f'{in_docker(held)}')
+    # (the restore of 2.0 and 2.0.1: the same reading, without the folders that it does not know)
+    known, br.KEPT_DATA = br.KEPT_DATA, ()
+    refused = br.refused_entries(copy)
+    br.KEPT_DATA = known
+    check('docker: a restore that does not know the mark refuses the copy whole', refused == {MARK: 'outside /storage'},
+          f'{refused}')
+
+    big = os.path.join(S, DOCKER, 'docker', 'volumes', 'big')
+    with open(big, 'wb') as f:
+        f.truncate(64 << 20)
+    os.statvfs = lambda path: types.SimpleNamespace(f_bavail=0, f_frsize=1)
+    needs = [hades_update.restore_copy_missing(p, FOLDER) for p in (copy, os.path.join(S, 'backup', 'B.tar.zst'))]
+    os.statvfs = os_statvfs
+    os.remove(big)
+    check('docker: the room for the copy before a restore counts them only when it has them', needs[1] - needs[0] >= 64,
+          f'{needs}')
+
+    # the copy of before the update restored: the settings of then, the data of now where they are
+    put('.kodi/userdata/guisettings.xml', '<settings>E</settings>')
+    put(DOCKER + '/config/docker.conf', 'config E')
+    put(LAYER + '/hosts', 'layer E')
+    now = docker_inode()
+    restore_of(copy)
+    RESTARTS.clear()
+    start_that_restores()
+    check('docker: restored, the settings are those of the copy', tag_now() == '<settings>D</settings>' and
+          read(DOCKER + '/config/docker.conf') == 'config D' and RESTARTS == [5], f'{tag_now()} {RESTARTS}')
+    check('docker: and its data the same files as before', docker_inode() == now and read(LAYER + '/hosts') == 'layer E',
+          f'{docker_inode()} {now}')
+    check('docker: nothing left aside, nothing of the mark', not os.path.lexists(ASIDE) and
+          not os.path.lexists('/' + br.KEPT_MARK.strip('/')))
+    undo = hades_update.restore_copies(FOLDER)[0][0]
+    held = list(names_in(undo))
+    check('docker: the copy of the settings that it replaced leaves them out too', in_docker(held) == [] and
+          held[-1:] == [MARK], f'{in_docker(held)} {held[-1:]}')
+    restore_of(undo)
+    start_that_restores()
+    check('docker: undone, the settings of before with the same data', tag_now() == '<settings>E</settings>' and
+          docker_inode() == now and not os.path.lexists(ASIDE), f'{tag_now()} {docker_inode()}')
+
+    # a restore that lost the power after the data were set aside: the next one starts from the beginning
+    restore_of(copy)
+    os.makedirs(ASIDE, mode=0o700)
+    os.rename(os.path.join(S, DOCKER, 'docker'), os.path.join(ASIDE, 'service.system.docker'))
+    shutil.rmtree(os.path.join(S, '.kodi'))
+    start_that_restores()
+    check('docker: after a restore that lost the power, the settings and the same data', docker_inode() == now and
+          tag_now() == '<settings>D</settings>' and not os.path.lexists(ASIDE), f'{docker_inode()} {tag_now()}')
+    check('docker: and the copy kept then names them', MARK in names_in(hades_update.restore_copies(FOLDER)[0][0]))
+
+    # something in the way of setting them aside: nothing is changed
+    put('.kodi/userdata/guisettings.xml', '<settings>F</settings>')
+    put('.hades-restore-aside/service.system.docker/old', 'of before')
+    restore_of(copy)
+    RESTARTS.clear()
+    start_that_restores()
+    check('docker: when they cannot be set aside, nothing is changed', tag_now() == '<settings>F</settings>' and
+          docker_inode() == now and read('.hades-restore-aside/service.system.docker/old') == 'of before' and
+          RESTARTS == [30], f'{tag_now()} {docker_inode()} {RESTARTS}')
+    shutil.rmtree(ASIDE)
+
+    # a restore that fails half way: the data are put back
+    restore_of(copy)
+    real_extract, br.extract_backup = br.extract_backup, lambda p: False
+    RESTARTS.clear()
+    start_that_restores()
+    br.extract_backup = real_extract
+    check('docker: a restore that fails puts them back', docker_inode() == now and RESTARTS == [30] and
+          not os.path.lexists(ASIDE), f'{docker_inode()} {RESTARTS}')
+
+    # a backup that does not name them (System > Backup, or a copy of 2.0): as always
+    settings('G')
+    docker_data('G')
+    plain = os.path.join(S, 'backup', 'G.tar.zst')
+    backup_of_now(plain)
+    put(LAYER + '/hosts', 'layer H')
+    restore_of(plain)
+    start_that_restores()
+    check('docker: a backup with its data puts back those of the backup', read(LAYER + '/hosts') == 'layer G')
+    held = names_in(hades_update.restore_copies(FOLDER)[0][0])
+    check('docker: and the copy kept before it has those of before', held.get('storage/' + LAYER + '/hosts') ==
+          'layer H' and MARK not in held)
+    restore_of(os.path.join(S, 'backup', 'B.tar.zst'))
+    start_that_restores()
+    check('docker: a backup without them and without the mark leaves only what it has', docker_inode() is None and
+          tag_now() == '<settings>B</settings>')
+
+    # its data on another disk, behind a link: the link is copied, as always
+    settings('I')
+    put(DOCKER + '/config/docker.conf', 'config I')
+    put('elsewhere/docker/image', 'on the other disk')
+    os.symlink('/storage/elsewhere/docker', os.path.join(S, DOCKER, 'docker'))
+    linked = update_copy()
+    held = names_in(linked) if linked else {}
+    check('docker: a link in the place of its data is copied as a link, without the mark',
+          in_docker(held) == ['storage/' + DOCKER + '/docker'] and MARK not in held, f'{in_docker(held)}')
+    # (and a copy that names them, restored where they are behind a link: the link goes, what it points at stays)
+    restore_of(copy)
+    start_that_restores()
+    check('docker: what a link points at is not touched', read('elsewhere/docker/image') == 'on the other disk' and
+          not os.path.lexists(os.path.join(S, DOCKER, 'docker')) and tag_now() == '<settings>D</settings>')
+    for d in ('elsewhere', 'before-update', 'state'):
+        shutil.rmtree(os.path.join(S, d), ignore_errors=True)
+    settings('B')
 
 # ---- without room: the restore goes on, without a copy, and says so
 real_statvfs = os.statvfs

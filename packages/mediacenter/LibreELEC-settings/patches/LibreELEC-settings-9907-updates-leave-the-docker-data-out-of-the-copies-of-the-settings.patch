@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:45:27 +0000
+Subject: [PATCH] updates: leave the data of Docker out of the copies of the
+ settings
+
+The copy before an update took the images, the containers and the volumes
+of the Docker add-on, which keeps them in its folder of Kodi. They can
+take many GB: the copy was slow, was kept twice, or was not made at all
+for lack of room, and then neither were the settings kept. And the data
+came back damaged: tarfile writes no extended attributes, so the folders
+that a layer marks as opaque show again what they hide, and programs lose
+their capabilities.
+
+Leave them out of that copy and name them in it, in an entry of its own.
+The restore of such a copy (scripts/backup-restore) keeps the folder of
+then in place, so the copy that it makes first, to undo it, leaves them
+out as well. The restore of 2.0 and 2.0.1 does not know the entry and
+refuses the copy before it changes anything, instead of removing the
+data. A backup made in System > Backup, and the copy before a change to
+another build, still have them, and are restored as before.
+---
+ resources/lib/hades_update.py | 67 ++++++++++++++++++++++++++---------
+ 1 file changed, 50 insertions(+), 17 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index 740bcfa..c32ec42 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -283,6 +283,14 @@ BACKUP_CHOICE_NAME = 'backup-before-update'
+ BACKUP_NOTE_NAME = 'last-backup'
+ BACKUP_NOTE_FORMAT = 'hades-backup-1'
+ MADE, SKIPPED, FAILED = 'made', 'skipped', 'failed'
++# (what the copy before an update leaves out, and its restore leaves where it is: the images, containers and volumes of
++# the Docker add-on. They can take many GB, and tarfile writes no extended attributes: what a layer of an image hides
++# would be seen again, and programs would lose their capabilities. A copy that left one out names it in an entry of its
++# own, KEPT_MARK and its path without the first /, for the restore (scripts/backup-restore, which has the same two
++# values). The restore of 2.0 and 2.0.1, which would remove the folder, refuses such an entry before it changes
++# anything)
++KEPT_MARK = 'needs-LibreELEC-Hades-2.1/'
++KEPT_DATA = ('/storage/.kodi/userdata/addon_data/service.system.docker/docker',)
+ # (the copy of the settings of now that LibreELEC's restore keeps just before it removes them for those of the copy that
+ # it puts back (usr/lib/libreelec/backup-restore, at the start after a restore was asked for), so that a restore can be
+ # undone: System > Backup > Undo the last restore puts it back as any copy is restored. Made as the copy before an
+@@ -1721,6 +1729,14 @@ def _backup_entries(dirs, skip=BACKUP_SKIP, skip_file=BACKUP_SKIP_FILE, complete
+     return paths, size + BACKUP_MARGIN
+ 
+ 
++def kept_data(dirs, kept=KEPT_DATA):
++    '''The folders of kept that a copy of dirs leaves out and names: those that hold something, are reached through no
++    link and are not a mount point (a link and a mount point are copied alone, as any other). Raises OSError when one
++    cannot be looked at.'''
++    return [p for p in kept if any(p.startswith(d + '/') for d in dirs) and os.path.isdir(p)
++            and os.path.realpath(p) == p and not os.path.ismount(p) and os.listdir(p)]
++
++
+ def _backup_note(state_dir, what, detail, name=BACKUP_NOTE_NAME):
+     try:
+         _write(os.path.join(state_dir, name), f'{BACKUP_NOTE_FORMAT} {what} {detail}\n'.encode())
+@@ -1767,18 +1783,20 @@ def _copy_folder(folder):
+     return fd
+ 
+ 
+-def _keep_copy(folder, name, dirs, skip, need):
++def _keep_copy(folder, name, dirs, skip, need, leave=lambda: []):
+     '''A copy of the settings, as LibreELEC's backup makes it (System > Backup, which System > Backup > Restore puts back:
+     the same folders, a tar.zst of level 3, GNU format, the paths without their first /), of dirs without skip
+     (_backup_entries), written beside folder/name (the owner only, in a folder of the owner only, _copy_folder) and
+     renamed into it. Made only when the storage has need(the most that the copy takes) bytes free, and only whole: a
+     copy that would leave out part of the settings (a folder that cannot be read) is not made, and the copies before it
+-    are kept. Returns (MADE, its path), (SKIPPED, the MB missing) or (FAILED, why).'''
++    are kept. The folders of leave() are left out, each with an entry that names it (KEPT_MARK), after all the others.
++    Returns (MADE, its path), (SKIPPED, the MB missing) or (FAILED, why).'''
+     path, part = os.path.join(folder, name), f'.{name}.part'
+     dfd = None
+     try:
+         dfd = _copy_folder(folder)
+-        paths, size = _backup_entries(dirs, skip, complete=True)
++        kept = leave()
++        paths, size = _backup_entries(dirs, skip.union(kept), complete=True)
+         st = os.statvfs(folder)
+         free = st.f_bavail * st.f_frsize
+         if free < need(size):
+@@ -1793,6 +1811,10 @@ def _keep_copy(folder, name, dirs, skip, need):
+                     except FileNotFoundError:
+                         # (gone since it was listed: not there to copy)
+                         continue
++                for p in kept:
++                    mark = tarfile.TarInfo(KEPT_MARK + p[1:])
++                    mark.type, mark.mode = tarfile.DIRTYPE, 0o700
++                    tar.addfile(mark)
+             out.flush()
+             os.fsync(out.fileno())
+         os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+@@ -1811,16 +1833,19 @@ def _keep_copy(folder, name, dirs, skip, need):
+ 
+ 
+ def backup(reserve=0, folder=None, version=None, dirs=BACKUP_DIRS, state_dir=STATE_DIR, now=None,
+-           os_release='/etc/os-release'):
++           os_release='/etc/os-release', whole=False):
+     '''For the init, with Kodi stopped, just before it writes an update: a copy of the settings, as LibreELEC's backup
+     makes it (_keep_copy), without the thumbnails nor the state of the updates (BACKUP_SKIP), in folder (BACKUP_FOLDER,
+-    which no share of the network serves), named after the version that runs and the time (BACKUP_NAME). Made only when
++    which no share of the network serves), named after the version that runs and the time (BACKUP_NAME). The data of the
++    Docker add-on are left out (kept_data), unless whole: the copy before a change to another build of LibreELEC, whose
++    restore does not know what KEPT_MARK says. Made only when
+     the storage keeps reserve bytes free besides it (what the init needs next to write the update); then the copies of
+     this kind beyond the BACKUP_KEEP newest are removed (no other file). Returns (MADE, its path), (SKIPPED, the MB
+     missing) or (FAILED, why); what it came to is kept for the settings add-on (BACKUP_NOTE_NAME).'''
+     folder = folder or BACKUP_FOLDER
+     name = _copy_name(version, now, os_release, 'update')
+-    what, detail = _keep_copy(folder, name, dirs, BACKUP_SKIP, lambda size: size + reserve)
++    what, detail = _keep_copy(folder, name, dirs, BACKUP_SKIP, lambda size: size + reserve,
++                              lambda: [] if whole else kept_data(dirs))
+     if what == MADE:
+         _prune_backups(folder, name)
+         _backup_note(state_dir, MADE, name)
+@@ -1889,9 +1914,10 @@ def backup_for(version, folder=None):
+     return None
+ 
+ 
+-def restore_size(path):
+-    '''What LibreELEC's restore unpacks of the copy of the settings path, as the storage takes it (each entry in blocks
+-    of 4 KiB), in bytes. Raises OSError, or ValueError when it is not a tar that Python reads.'''
++def restore_contents(path):
++    '''(what LibreELEC's restore unpacks of the copy of the settings path, as the storage takes it (each entry in blocks
++    of 4 KiB), in bytes; the folders of KEPT_DATA that the copy says it left out). Raises OSError, or ValueError when it
++    is not a tar that Python reads.'''
+     import lzma
+     import tarfile
+     import zlib
+@@ -1901,14 +1927,18 @@ def restore_size(path):
+         errors += (ZstdError,)
+     except ImportError:
+         pass
+-    n = 0
++    n, left_out = 0, set()
++    marks = {KEPT_MARK + p[1:]: p for p in KEPT_DATA}
+     try:
+         with tarfile.open(path, 'r:*') as tar:
+             for m in tar:
++                if m.name in marks and m.isdir():
++                    left_out.add(marks[m.name])
++                    continue
+                 n += 4096 + ((m.size + 4095) // 4096 * 4096 if m.isreg() else 0)
+     except errors as e:
+         raise ValueError(f'{os.path.basename(path)}: {e}') from None
+-    return n
++    return n, left_out
+ 
+ 
+ def restore_need(size, unpacked):
+@@ -1931,8 +1961,9 @@ def restore_copy_missing(restore_file, folder=None, dirs=BACKUP_DIRS):
+     at that start): how many MB the storage lacks for the copy of the settings of now that the restore keeps first
+     (restore_copy), or 0. Raises OSError or ValueError when restore_file cannot be read.'''
+     folder = folder or BACKUP_FOLDER
+-    _, size = _backup_entries(dirs, RESTORE_SKIP)
+-    need = restore_need(size, restore_size(restore_file))
++    unpacked, left_out = restore_contents(restore_file)
++    _, size = _backup_entries(dirs, RESTORE_SKIP.union(p for p in kept_data(dirs) if p in left_out))
++    need = restore_need(size, unpacked)
+     free = _free(folder)
+     return mb(need - free) if free < need else 0
+ 
+@@ -1942,18 +1973,20 @@ def restore_copy(restore_file, folder=None, version=None, dirs=BACKUP_DIRS, note
+     '''For LibreELEC's restore (usr/lib/libreelec/backup-restore), at the start after a restore was asked for, just
+     before it removes the settings to put those of restore_file in their place: a copy of the settings of now, so that
+     the restore can be undone, made as backup() makes its copy but with the state of the updates (RESTORE_SKIP), named
+-    after the version that runs and the time (RESTORE_COPY_NAME), in folder (BACKUP_FOLDER). Made only when the storage
++    after the version that runs and the time (RESTORE_COPY_NAME), in folder (BACKUP_FOLDER). What restore_file says it
++    left out stays where it is in this restore, and is left out here too (kept_data). Made only when the storage
+     keeps what restore_need says; then the copies of this kind beyond the RESTORE_KEEP newest are removed (no other
+     file). Returns (MADE, its path), (SKIPPED, the MB missing) or (FAILED, why); what it came to is kept in note_dir
+     (TRUST_DIR, which the restore does not remove) for the settings add-on (RESTORE_NOTE_NAME, read by last_backup).'''
+     folder = folder or BACKUP_FOLDER
+     name = _copy_name(version, now, os_release, 'restore')
+     try:
+-        unpacked = restore_size(restore_file)
++        unpacked, left_out = restore_contents(restore_file)
+     except (OSError, ValueError) as e:
+         what, detail = FAILED, f'the copy to restore cannot be read: {e}'
+     else:
+-        what, detail = _keep_copy(folder, name, dirs, RESTORE_SKIP, lambda size: restore_need(size, unpacked))
++        what, detail = _keep_copy(folder, name, dirs, RESTORE_SKIP, lambda size: restore_need(size, unpacked),
++                                  lambda: [p for p in kept_data(dirs) if p in left_out])
+     if what == MADE:
+         _prune_backups(folder, name, RESTORE_COPY_NAME, RESTORE_KEEP)
+     _backup_note(note_dir, what, name if what == MADE else detail if what == SKIPPED else
+@@ -2501,7 +2534,7 @@ def main(argv):
+     if len(argv) == 3 and argv[1] in ('backup', 'backup-other') and argv[2].isdigit():
+         # A change of build keeps a settings copy without the login keys.
+         dirs = BACKUP_DIRS if argv[1] == 'backup' else ('/storage/.kodi', '/storage/.config', '/storage/.cache')
+-        what, detail = backup(int(argv[2]), dirs=dirs)
++        what, detail = backup(int(argv[2]), dirs=dirs, whole=argv[1] == 'backup-other')
+         if what == MADE:
+             print(f'hades_update: a copy of the settings is kept in {detail}')
+             return 0

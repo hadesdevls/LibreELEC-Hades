@@ -135,6 +135,21 @@ CRAFTED = [ti('storage/.config/crafted-link', tarfile.SYMTYPE, linkname='/flash'
 # (a symbolic link named storage, and an entry below it: both refused; a file in the place of /storage)
 STORAGE_LINK = [ti('storage', tarfile.SYMTYPE, linkname='/flash'), ti('storage/.config/x', data=b'x\n')]
 STORAGE_FILE = [ti('storage', data=b'x\n')]
+# (what a copy of Hades says it left out, the data of the Docker add-on, and entries that would be written against it)
+DOCKER = 'storage/.kodi/userdata/addon_data/service.system.docker'
+MARK = 'needs-LibreELEC-Hades-2.1/' + DOCKER + '/docker'
+KEPT = [ti(DOCKER + '/config/docker.conf', data=b'x\n'), ti(MARK, tarfile.DIRTYPE, mode=0o700)]
+IN_KEPT = 'in the place of a folder that the backup says it left out'
+AGAINST_KEPT = {
+    DOCKER + '/docker': (IN_KEPT, ti(DOCKER + '/docker', tarfile.DIRTYPE)),
+    DOCKER + '/docker/image': (IN_KEPT, ti(DOCKER + '/docker/image', data=b'x\n')),
+    DOCKER: (IN_KEPT, ti(DOCKER, tarfile.SYMTYPE, linkname='/storage/elsewhere')),
+}
+NOT_A_MARK = {
+    MARK + '/deeper': ti(MARK + '/deeper', tarfile.DIRTYPE),
+    'needs-LibreELEC-Hades-2.1/storage/.kodi': ti('needs-LibreELEC-Hades-2.1/storage/.kodi', tarfile.DIRTYPE),
+    MARK: ti(MARK, data=b'a file\n'),
+}
 
 # the mutations of the script: each must fail a check
 MUTANTS = {
@@ -165,13 +180,23 @@ MUTANTS = {
     'M16 links in the folders that the restore removes': (
         '    if any(path == folder or path.startswith(folder + "/") for folder in purged):\n        return None\n',
         '    if False:\n        return None\n'),
+    'M17 an entry against what the backup left out': ('        elif against_kept(member, path, left_out):\n',
+                                                      '        elif False:\n'),
+    'M18 any folder taken for one that was left out': ('        if folder in KEPT_DATA:\n', '        if True:\n'),
+    'M19 any entry taken for the one that says it': ('    if member.name.startswith(KEPT_MARK) and member.isdir():\n',
+                                                     '    if member.name.startswith(KEPT_MARK):\n'),
+    'M20 the entry that says it written': ('    if kept_folder(member) is not None:\n        return None\n',
+                                           '    if False:\n        return None\n'),
+    'M21 what was left out not set aside': ('        if not set_aside(kept):\n', '        if False:\n'),
+    'M22 what was set aside not put back': ('        kept_whole = put_back(kept)\n', '        kept_whole = True\n'),
+    'M23 what a restore without power set aside': ('        put_back(KEPT_DATA)\n', '        pass\n'),
 }
 
 
 class Flow:
     """the restore of one backup with the steps that change the storage as stand-ins: what it called and said"""
 
-    def __init__(self, mod, entries, name='backup.tar.zst', raw=None, disk=None):
+    def __init__(self, mod, entries, name='backup.tar.zst', raw=None, disk=None, purge=None, extract=None):
         self.root = os.path.join(WORK, 'flow')
         shutil.rmtree(self.root, ignore_errors=True)
         restore, refused_dir = os.path.join(self.root, '.restore'), os.path.join(self.root, 'backup')
@@ -188,9 +213,17 @@ class Flow:
             make(self.file, entries)
         self.calls = []
         mod.BACKUP_DIR, mod.REFUSED_DIR = restore, refused_dir
-        mod.keep_settings_of_now = lambda p: self.calls.append('copy')
-        mod.remove_dir = lambda p: self.calls.append('purge') or True
-        mod.extract_backup = lambda p: self.calls.append('extract') or True
+        self.copied = {}
+
+        def copy(path):
+            self.calls.append('copy')
+            for at, _, names in os.walk(mod.ROOT):
+                self.copied.update({os.path.relpath(os.path.join(at, n), mod.ROOT): open(os.path.join(at, n)).read()
+                                    for n in names if n == 'image'})
+
+        mod.keep_settings_of_now = copy
+        mod.remove_dir = purge or (lambda p: self.calls.append('purge') or True)
+        mod.extract_backup = extract or (lambda p: self.calls.append('extract') or True)
         mod.countdown_and_reboot = lambda s: self.calls.append(f'reboot {s}')
         out = io.StringIO()
         with redirect_stdout(out):
@@ -388,6 +421,7 @@ def checks(mod, say):
         f'a backup cut short: nothing changed, the restart after 30 s: {f.calls}')
     links_of_storage(mod, say)
     extraction(mod, extract, say, fn, kw13, root)
+    kept_checks(mod, say, extract)
     say(open(mod.__file__, encoding='utf-8').readline() == '#!/usr/bin/python3 -I\n',
         'the script runs in the system\'s Python, isolated (#!/usr/bin/python3 -I)')
 
@@ -539,6 +573,56 @@ def addon_lists():
         if isinstance(node, ast.Assign) and [getattr(t, 'id', None) for t in node.targets] in (['STATE_DIR'], ['BACKUP_SKIP']):
             exec(ast.get_source_segment(src, node), hu)
     return ns['system']['BACKUP_DIRS'], ns['system']['BACKUP_FILTER'], hu.get('BACKUP_SKIP', frozenset())
+
+
+def kept_checks(mod, say, extract):
+    """a copy that says it left out the data of the Docker add-on (2.1), over a storage that has them"""
+    p = os.path.join(WORK, 'kept.tar.zst')
+    make(p, KEPT)
+    kept = []
+    say(mod.refused_entries(p, kept) == {} and kept == ['/' + DOCKER + '/docker'],
+        f'a copy that says what it left out: nothing refused, and what it left out told ({kept})')
+    for name, (why, entry) in AGAINST_KEPT.items():
+        make(p, KEPT + [entry])
+        say((mod.refused_entries(p) or {}).get(name) == why, f'with an entry at {name!r}: refused, {why}')
+    for name, entry in NOT_A_MARK.items():
+        make(p, [entry])
+        kept = []
+        got = mod.refused_entries(p, kept)
+        say(got == {name: 'outside /storage'} and kept == [], f'{name!r} ({"folder" if entry[0].isdir() else "file"}) '
+                                                             f'does not say it: {got}')
+
+    def disk(root, aside=False):
+        base = os.path.join(root, 'storage/.hades-restore-aside/service.system.docker' if aside else DOCKER + '/docker')
+        os.makedirs(base)
+        open(os.path.join(base, 'image'), 'w').write('of now')
+
+    def seen(root):
+        out = {}
+        for at, _, names in os.walk(root):
+            for n in names:
+                out[os.path.relpath(os.path.join(at, n), root)] = open(os.path.join(at, n)).read()
+        return out
+
+    image = DOCKER + '/docker/image'
+    aside = 'storage/.hades-restore-aside/service.system.docker/image'
+    at_purge = []
+
+    def purge(path):
+        at_purge.append(seen(mod.ROOT))
+        shutil.rmtree(os.path.join(mod.ROOT, path.lstrip('/')), ignore_errors=True)
+        return True
+
+    for label, power in (('of now', False), ('that a restore without power set aside', True)):
+        at_purge.clear()
+        f = Flow(mod, KEPT, disk=lambda root: disk(root, power), purge=purge, extract=extract)
+        left = seen(mod.ROOT)
+        say(all(image not in s and s.get(aside) == 'of now' for s in at_purge) and at_purge and
+            left == {image: 'of now', DOCKER + '/config/docker.conf': 'x\n'} and f.calls == ['copy', 'reboot 5'] and
+            os.listdir(mod.ROOT) == ['storage'],
+            f'the data {label}: aside while the folders are removed, then in place, nothing else left: {left} {f.calls} '
+            f'{os.listdir(mod.ROOT)}')
+        say(f.copied.get(image) == 'of now', f'the data {label}: in place when the copy of the settings of now is made')
 
 
 def hades_checks(mod, say):

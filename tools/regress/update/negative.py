@@ -39,6 +39,7 @@ RESTORE = tuple(f"{lang}: the strings of undoing a restore, once each" for lang 
     "the copy before a restore keeps the state of the updates, not the thumbnails",
     "a copy of the settings of before is kept",
     "what it came to is kept for Kodi, outside what the restore removes",
+    "docker: the client leaves its data out",
     "System > Backup: Undo the last restore, after Restore",
 )
 KEPT = (
@@ -65,7 +66,7 @@ def lines(path, status):
 
 def check(path):
     group, variant = path.stem.split("-")
-    totals = {"client": 172, "ui": 43, "restore": 50}
+    totals = {"client": 172, "ui": 43, "restore": 73}
     need(group in totals and path.suffix == ".log", "unknown test")
     good = lines(path.with_name(group + "-with.log"), 0)
     names = [row[4:] for row in good if row.startswith("ok: ")]
@@ -74,6 +75,9 @@ def check(path):
     cause = None
     if group == "client" and variant == "alone":
         order, missing = names, CLIENT
+    elif group == "restore" and variant == "alone":
+        missing = RESTORE[8:9]
+        order = [name for name in names if name in missing or not name.startswith("docker: ")]
     elif variant != "without":
         raise ValueError("unknown omission")
     elif group == "client":

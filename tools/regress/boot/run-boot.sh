@@ -1143,7 +1143,7 @@ stage_restorefilter() {
   rg_log "$L" python3 -I "$HERE/restore_filter_test.py" "$T/$B" "$RG_W/restore-filter" "$E/resources/lib/modules/system.py" "$A"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item restore-filter "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16; do
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17 M18 M19 M20 M21 M22 M23; do
     if grep -a -q "^ok: mutation $m " "$L"; then rg_item restore-filter.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
     else rg_item restore-filter.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
