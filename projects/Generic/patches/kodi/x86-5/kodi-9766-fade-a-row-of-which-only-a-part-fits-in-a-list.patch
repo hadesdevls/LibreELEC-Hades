@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:07:44 +0000
+Subject: [PATCH] [guilib] Fade a row of which only a part fits in a list
+
+The settings have rows and headings of different heights, so the part of
+them in view can end anywhere in a row, often through its text: half a
+line of letters over the edge of a panel.
+
+A list can now ask for <fadepartial>. A row that does not fit whole is
+gone before the edge reaches its text, and comes back as it enters. The
+row with the focus is scrolled to whole, as ever, and is always seen, and
+so is a row that is taller than the list. A list that does not ask for it
+is drawn as before.
+---
+ xbmc/guilib/CMakeLists.txt          |  1 +
+ xbmc/guilib/GUIControlFactory.cpp   |  3 +++
+ xbmc/guilib/GUIControlGroupList.cpp | 15 ++++++++++++-
+ xbmc/guilib/GUIControlGroupList.h   |  7 ++++++
+ xbmc/guilib/GUIPartialRow.h         | 34 +++++++++++++++++++++++++++++
+ 5 files changed, 59 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/guilib/GUIPartialRow.h
+
+diff --git a/xbmc/guilib/CMakeLists.txt b/xbmc/guilib/CMakeLists.txt
+index 59ee6779dcfd0d7b3c1eba0dcb8a3e073f00d357..c05c9606a6a998a0695e63f7d3e74f2765cf1d63 100644
+--- a/xbmc/guilib/CMakeLists.txt
++++ b/xbmc/guilib/CMakeLists.txt
+@@ -124,6 +124,7 @@ set(HEADERS AspectRatio.h
+             GUIMoverControl.h
+             GUIMultiImage.h
+             GUIPanelContainer.h
++            GUIPartialRow.h
+             GUIProgressControl.h
+             GUIRadioButtonControl.h
+             GUIRangesControl.h
+diff --git a/xbmc/guilib/GUIControlFactory.cpp b/xbmc/guilib/GUIControlFactory.cpp
+index 7313934bc26a7b029dfe7198e331aa3a382ff1a3..3cb4852b8c6e0e5b411de5d67cbd119f12e976b5 100644
+--- a/xbmc/guilib/GUIControlFactory.cpp
++++ b/xbmc/guilib/GUIControlFactory.cpp
+@@ -936,6 +936,7 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+   int rulerUnit = 12;
+   bool useControlCoords = false;
+   bool renderFocusedLast = false;
++  bool fadePartial = false;
+ 
+   CRect hitRect;
+   CPoint camera;
+@@ -1210,6 +1211,7 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+ 
+   XMLUtils::GetBoolean(pControlNode, "usecontrolcoords", useControlCoords);
+   XMLUtils::GetBoolean(pControlNode, "renderfocusedlast", renderFocusedLast);
++  XMLUtils::GetBoolean(pControlNode, "fadepartial", fadePartial);
+   XMLUtils::GetBoolean(pControlNode, "resetonlabelchange", resetOnLabelChange);
+ 
+   XMLUtils::GetBoolean(pControlNode, "password", bPassword);
+@@ -1319,6 +1321,7 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+       static_cast<CGUIControlGroup*>(control)->SetDefaultControl(defaultControl, defaultAlways);
+       static_cast<CGUIControlGroup*>(control)->SetRenderFocusedLast(renderFocusedLast);
+       static_cast<CGUIControlGroupList*>(control)->SetMinSize(minWidth, minHeight);
++      static_cast<CGUIControlGroupList*>(control)->SetFadePartial(fadePartial);
+ 
+       break;
+     }
+diff --git a/xbmc/guilib/GUIControlGroupList.cpp b/xbmc/guilib/GUIControlGroupList.cpp
+index 0158ff0b37f988367bebb51225d4bcd5ad4b8d2f..da98da001d283075580ac6514e3ac4109d3c3efb 100644
+--- a/xbmc/guilib/GUIControlGroupList.cpp
++++ b/xbmc/guilib/GUIControlGroupList.cpp
+@@ -12,6 +12,7 @@
+ #include "GUIControlProfiler.h"
+ #include "GUIFont.h" // for XBFONT_* definitions
+ #include "GUIMessage.h"
++#include "GUIPartialRow.h"
+ #include "ServiceBroker.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "input/actions/Action.h"
+@@ -49,7 +50,8 @@ CGUIControlGroupList::CGUIControlGroupList(const CGUIControlGroupList& other)
+     m_useControlPositions(other.m_useControlPositions),
+     m_orientation(other.m_orientation),
+     m_alignment(other.m_alignment),
+-    m_minSize(other.m_minSize)
++    m_minSize(other.m_minSize),
++    m_fadePartial(other.m_fadePartial)
+ {
+   // Note: m_lastScrollerValue, m_lastPageControlSize, m_lastPageControlTotalSize
+   // are intentionally not copied - they are cache values that should be recalculated
+@@ -111,7 +113,18 @@ void CGUIControlGroupList::Process(unsigned int currentTime, CDirtyRegionList &d
+       CServiceBroker::GetWinSystem()->GetGfxContext().SetOrigin(m_posX, m_posY + pos - m_scroller.GetValue());
+     else
+       CServiceBroker::GetWinSystem()->GetGfxContext().SetOrigin(m_posX + pos - m_scroller.GetValue(), m_posY);
++    // a row of which only a part fits fades instead of being cut through its text. The one with the focus is
++    // scrolled to whole
++    const float alpha =
++        m_fadePartial && !control->HasFocus()
++            ? GUILIB::PartialRowAlpha(pos, Size(control), m_scroller.GetValue(), Size())
++            : 1.0f;
++    if (alpha < 1.0f)
++      CServiceBroker::GetWinSystem()->GetGfxContext().AddTransform(
++          TransformMatrix::CreateFader(alpha));
+     control->DoProcess(currentTime, dirtyregions);
++    if (alpha < 1.0f)
++      CServiceBroker::GetWinSystem()->GetGfxContext().RemoveTransform();
+ 
+     if (control->IsVisible())
+     {
+diff --git a/xbmc/guilib/GUIControlGroupList.h b/xbmc/guilib/GUIControlGroupList.h
+index e3269f8e6bb833962e97cc853167cfccfe253738..391f3bc24aecb2167258b1d93aeb6a1839976c6d 100644
+--- a/xbmc/guilib/GUIControlGroupList.h
++++ b/xbmc/guilib/GUIControlGroupList.h
+@@ -65,6 +65,11 @@ public:
+ 
+   // based on grouplist orientation pick one value as minSize;
+   void SetMinSize(float minWidth, float minHeight);
++
++  /*!
++   * \brief Fade the controls of which only a part fits, instead of cutting them at the edge
++   */
++  void SetFadePartial(bool fade) { m_fadePartial = fade; }
+   // shut up warning about hiding an overloaded virtual function
+   using CGUIControlGroup::GetFirstFocusableControl;
+ 
+@@ -143,4 +148,6 @@ protected:
+ 
+   // for autosizing
+   float m_minSize;
++
++  bool m_fadePartial{false};
+ };
+diff --git a/xbmc/guilib/GUIPartialRow.h b/xbmc/guilib/GUIPartialRow.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..18b1054aaa8f136c91b54b38a56a86e94a6a13a7
+--- /dev/null
++++ b/xbmc/guilib/GUIPartialRow.h
+@@ -0,0 +1,34 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++
++namespace KODI::GUILIB
++{
++/*!
++ * \brief How much is seen of a row of a list, from 0 to 1, when only a part of the row fits
++ *
++ * A list whose rows and headings differ in height ends anywhere in a row, often through its text. Such a row is gone
++ * before the edge reaches the text, and comes back with the text whole. A row taller than the list is never whole: it
++ * is seen as it is.
++ * \param pos where the row begins, from the beginning of the list
++ * \param size how long the row is
++ * \param from the part of the list in view begins here
++ * \param length and is so long
++ */
++inline float PartialRowAlpha(float pos, float size, float from, float length)
++{
++  constexpr float GONE = 0.66f; // the part in view with which nothing is seen of the row
++  constexpr float SEEN = 0.80f; // and all of it: the text is in the middle of the row
++  if (!(size > 0.0f) || size > length)
++    return 1.0f;
++  const float part = (std::min(pos + size, from + length) - std::max(pos, from)) / size;
++  return std::clamp((part - GONE) / (SEEN - GONE), 0.0f, 1.0f);
++}
++} // namespace KODI::GUILIB
