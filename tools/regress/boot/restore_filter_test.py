@@ -224,7 +224,13 @@ class Flow:
         mod.keep_settings_of_now = copy
         mod.remove_dir = purge or (lambda p: self.calls.append('purge') or True)
         mod.extract_backup = extract or (lambda p: self.calls.append('extract') or True)
-        mod.countdown_and_reboot = lambda s: self.calls.append(f'reboot {s}')
+        self.screen = None
+
+        def reboot(seconds, said=None):
+            self.calls.append(f'reboot {seconds}')
+            self.screen = said
+
+        mod.countdown_and_reboot = reboot
         out = io.StringIO()
         with redirect_stdout(out):
             mod.restore_backup()
@@ -393,12 +399,15 @@ def checks(mod, say):
     f = Flow(mod, GOOD)
     say(f.calls == ['copy', 'purge', 'purge', 'purge', 'extract', 'reboot 5'] and f.removed and f.kept is None and
         'RESTORE COMPLETE' in f.said, f'a backup of LibreELEC is restored as always: {f.calls}')
+    say(f.screen is None, f'a backup of LibreELEC: the screen of a restore that went well stays: {f.screen}')
     # (the restore: a crafted backup)
     f = Flow(mod, CRAFTED, name='crafted.tar.zst')
     say(f.calls == ['reboot 30'], f'a crafted backup: nothing changed, the restart after 30 s: {f.calls}')
     say(f.removed, 'a crafted backup: removed, for a normal start next')
     say('RESTORE ABORTED: nothing was changed.' in f.said and 'RESTORE COMPLETE' not in f.said,
         'a crafted backup: "RESTORE ABORTED: nothing was changed." on the screen')
+    say(f.screen == (('title', 34792), ('line', 34793), ('line', 34794, f.report)),
+        f'a crafted backup: the screen says that nothing was changed, and where the list is: {f.screen}')
     shown = [line for line in f.said.splitlines() if line.startswith("  '")]
     say(len(shown) == len(BAD), f'a crafted backup: each refused entry on the screen ({len(shown)} of {len(BAD)})')
     say('\x1b' not in f.said and "'storage/../\\x1b[2Jcrafted-escape': outside /storage" in f.said,
@@ -419,6 +428,7 @@ def checks(mod, say):
     f = Flow(mod, None, name='cut.tar', raw=whole[:20 * 1024 + 300])
     say(f.calls == ['reboot 30'] and f.removed and 'RESTORE ABORTED: nothing was changed.' in f.said,
         f'a backup cut short: nothing changed, the restart after 30 s: {f.calls}')
+    say(f.screen == (('title', 34792), ('line', 34793)), f'a backup cut short: the screen says so, with no list: {f.screen}')
     links_of_storage(mod, say)
     extraction(mod, extract, say, fn, kw13, root)
     kept_checks(mod, say, extract)
