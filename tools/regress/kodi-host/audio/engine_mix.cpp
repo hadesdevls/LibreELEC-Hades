@@ -64,6 +64,30 @@ public:
     m_lastSyncError = ms;
   }
 
+  void PauseFade()
+  {
+    m_fadeToPause = true;
+    m_fadingTime = 1;
+    m_fadingSamples = FRAMES / 2;
+    m_fadingBase = 1.0f;
+    m_fadingTarget = 0.0f;
+  }
+
+  void Park() { m_paused = true; }
+
+  void Measure()
+  {
+    m_pClock = std::make_unique<CActiveAEStreamClock>(nullptr);
+    m_syncState = CAESyncInfo::SYNC_MUTE;
+    m_syncError.Flush(std::chrono::hours(1));
+  }
+
+  void Ready()
+  {
+    m_syncState = CAESyncInfo::SYNC_OFF;
+    m_pClock.reset();
+  }
+
   void Amplify()
   {
     m_amplify = 2.0f;
@@ -394,5 +418,84 @@ TEST(AudioMix, ShortLeadStillUsesItsLimiter)
       }
       out->Return();
     }
+  }
+}
+
+// Sync can mute a stream while the first input supplies only part of a
+// period. The unplayed part must still be available when sync completes.
+TEST(AudioMix, SyncMuteStopsAtTheEndOfThisMix)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    for (int split : {1, 48, 95})
+    {
+      auto format = Stereo(layout);
+      Mixer mixer;
+      CActiveAEBufferPool pool(format);
+      Input first(format, 1, mixer);
+      Input second(format, 2, mixer);
+      ASSERT_TRUE(pool.Create(10));
+      ASSERT_TRUE(mixer.Prepare(format, first, second));
+      auto* lead = pool.GetFreeBuffer();
+      ASSERT_TRUE(first.Queue(lead, FIRST));
+      lead->pkt->nb_samples = split;
+      ASSERT_TRUE(second.Queue(pool.GetFreeBuffer(), SECOND));
+      second.Measure();
+      auto* out = mixer.Step();
+      ASSERT_TRUE(out);
+      ASSERT_EQ(split, out->pkt->nb_samples);
+      for (int p = 0; p < out->pkt->planes; ++p)
+      {
+        const auto* samples = reinterpret_cast<const float*>(out->pkt->data[p]);
+        for (int i = 0; i < split * 2 / out->pkt->planes; ++i)
+          ASSERT_FLOAT_EQ(FIRST, samples[i]);
+      }
+      out->Return();
+      ASSERT_EQ(1u, second.Queued());
+      ASSERT_EQ(FRAMES - split, second.NextBuffer().pkt->nb_samples);
+      second.Ready();
+      ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+      ASSERT_TRUE(second.Queue(pool.GetFreeBuffer(), 0.0f));
+      out = mixer.Step();
+      ASSERT_TRUE(out);
+      ExpectSamples(*out, 0, FRAMES - split, FIRST + SECOND);
+      ExpectSamples(*out, FRAMES - split, FRAMES, FIRST);
+      out->Return();
+    }
+  }
+}
+
+TEST(AudioMix, SyncMuteLeavesTheFramesKeptForResume)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    auto format = Stereo(layout);
+    Mixer mixer;
+    CActiveAEBufferPool pool(format);
+    Input first(format, 1, mixer);
+    Input second(format, 2, mixer);
+    ASSERT_TRUE(pool.Create(10));
+    ASSERT_TRUE(mixer.Prepare(format, first, second));
+    second.Park();
+    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+    first.Measure();
+    first.PauseFade();
+    auto* out = mixer.Step();
+    ASSERT_TRUE(out);
+    ASSERT_EQ(FRAMES / 2, out->pkt->nb_samples);
+    ASSERT_EQ(1u, first.Queued());
+    const auto& kept = *first.NextBuffer().pkt;
+    ASSERT_EQ(FRAMES / 2, kept.nb_samples);
+    for (int p = 0; p < kept.planes; ++p)
+    {
+      const auto* now = reinterpret_cast<const float*>(out->pkt->data[p]);
+      const auto* later = reinterpret_cast<const float*>(kept.data[p]);
+      for (int i = 0; i < FRAMES / kept.planes; ++i)
+      {
+        ASSERT_FLOAT_EQ(0.0f, now[i]);
+        ASSERT_FLOAT_EQ(FIRST, later[i]);
+      }
+    }
+    out->Return();
   }
 }

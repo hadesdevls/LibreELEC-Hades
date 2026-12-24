@@ -1868,6 +1868,8 @@ mix_cases() {
   local failed=''
   case "$2" in
     positive) ;;
+    audio-mix-mute-ahead) failed=SyncMuteStopsAtTheEndOfThisMix ;;
+    audio-mix-mute-only-secondary) failed=SyncMuteLeavesTheFramesKeptForResume ;;
     audio-mix-short-lead) failed=ShortLeadStillUsesItsLimiter ;;
     audio-mix-length-before) failed=ShorterAfterSync ;;
     audio-mix-reserve-before) failed=DelayBehindAnotherStream ;;
@@ -1890,7 +1892,7 @@ mix_cases() {
       else exit 1
     }
     END {
-      if (count!=7 || (bad!="" && !(bad in tests))) exit 1
+      if (count!=9 || (bad!="" && !(bad in tests))) exit 1
       for (t in tests)
         if (tests[t]!=1 || run[t]!=1 || failed[t]+0!=2*(t==bad) || ok[t]+0!=(t!=bad)) exit 1
     }
