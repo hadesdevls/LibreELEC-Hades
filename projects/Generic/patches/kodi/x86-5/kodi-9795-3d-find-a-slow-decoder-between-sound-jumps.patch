@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:02:12 +0000
+Subject: [PATCH] [Hades][VideoPlayer] 3D: find a slow decoder between sound
+ jumps
+
+The decoder of both views is left after two slow windows of 48 pictures
+in a row, and a seek starts all of it again. Where a decoder is very
+short, the picture falls so far behind that the sound runs out and the
+player jumps to it, about every seven seconds. At 85 ms a picture there
+is one window and a half in between, and at 150 ms not even one: the
+second one never came, so nothing was done and the sound jumped until
+the end of the film. The same with the late pictures, of which only the
+windows that were whole went through a jump.
+
+Keep what was measured, the unfinished window too, over a jump that was
+made because the playback was behind, and leave out the first pictures
+after it as before. A decoder that keeps up is not slow after a jump
+either; a seek of the user in a video that keeps up starts again.
+---
+ .../DVDCodecs/Video/MultiviewPacker.cpp       |  2 +-
+ xbmc/cores/VideoPlayer/MultiviewChoice.h      | 33 +++++++++++++++----
+ 2 files changed, 28 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+index 750ec78adf02d1c342abe609c6207488e5bdeb7e..355fbc961db65189013aebac5332c9ca07d6cb59 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+@@ -713,7 +713,7 @@ void CMultiviewPacker::Reset(bool behind)
+   // (the pace is judged anew after a seek, from its grace on)
+   m_pace = PaceAfterFlush(m_pace, behind);
+   m_packMs = 0.0;
+-  m_work = {};
++  m_work = KODI::MULTIVIEW::WorkAfterFlush(m_work, behind);
+   m_workSpan = {};
+   m_workWindows = 0;
+ }
+diff --git a/xbmc/cores/VideoPlayer/MultiviewChoice.h b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+index 863ad621162486565f307773389ce1f69756a97d..0e39da04deecf70cdadd71f4f180d60e29a26531 100644
+--- a/xbmc/cores/VideoPlayer/MultiviewChoice.h
++++ b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+@@ -1980,16 +1980,18 @@ inline bool Paced(Pace& pace, bool late, bool judged, const PairTimes& times = {
+  *        so far behind the sound that the sound ran out (a jump), or the user moved in a video that
+  *        does not keep up
+  *
+- * After a seek of a playback that keeps up, all starts again. Behind, the slow windows in a row are
+- * kept: from a jump of the sound to the next there was time for one window only (a Radeon 780M:
+- * about ten seconds), so that a processor that did not keep up was never found, and the sound
++ * After a seek of a playback that keeps up, all starts again. Behind, what was found is kept, the
++ * window that is not whole too, and only the first pictures are left out again: from a jump of the
++ * sound to the next there was time for one window only (a Radeon 780M: about ten seconds), and for
++ * none where a picture takes 150 ms, so that what did not keep up was never found, and the sound
+  * jumped until the end of the film.
+  */
+ inline Pace PaceAfterFlush(const Pace& pace, bool behind)
+ {
+-  Pace after;
+-  if (behind)
+-    after.slowWindows = pace.slowWindows;
++  if (!behind)
++    return {};
++  Pace after = pace;
++  after.seen = 0;
+   return after;
+ }
+ 
+@@ -2240,6 +2242,25 @@ inline bool Worked(Work& work, double busyMs, double fps, bool judged)
+   return work.slowWindows >= WORK_SLOW_WINDOWS;
+ }
+ 
++/*!
++ * \brief Hades: the work after the pictures from before are let go, as PaceAfterFlush()
++ * \param behind the playback was behind then
++ *
++ * Behind, what was measured is kept and only the first pictures are left out again. A processor that
++ * needs 85 ms for a picture of a video of 48 a second gives one window and a half from a jump of the
++ * sound to the next, and a decoder that needs 150 ms not even one: the second slow window in a row
++ * never came, nothing was done, and the sound jumped every seven seconds until the end of the film.
++ * A decoder that keeps up is not slow after a jump either, which ends the row.
++ */
++inline Work WorkAfterFlush(const Work& work, bool behind)
++{
++  if (!behind)
++    return {};
++  Work after = work;
++  after.skipped = 0;
++  return after;
++}
++
+ //! Time between pairs at the edges of a decoder work window, including waits elsewhere
+ //! in the player. For the log only. Neither a display rate nor a reason to leave 3D.
+ class WorkSpan
