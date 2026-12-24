@@ -428,6 +428,26 @@ The time of each picture is kept by the display engine where it can be: on NVIDI
 - **A source that stops sending.** Where the network source of a file of known length stops before its end (a Wi-Fi that drops, a streaming service that stalls), the cache used to give up after 10 s and the player took that for the end of the file. A read of the player now waits it out (`IOControl::READ_WAIT`): the player buffers with its clock stopped, says "Connection interrupted" after 5 s, and the cache opens the source again at the byte it had reached; after 300 s without data, or at an answer of 4xx that will not change (an expired link), it ends with an error and keeps the position. A real end is as before. Stop aborts such a read at once.
 - **The library learns from playback.** At the end of a playback, what the player saw of the HDR of a `.strm`, a disc or a stream (the Dolby Vision profile and the layer of profile 7, HDR10+, the HDR10+ or HLG of a Dolby Vision stream) is added to the library's details where they lack it, in Kodi's own columns, never over details from an NFO; a `.strm` keeps what its first playback found. A `.strm` that names one file of this system or of the home network is read as that file when the library is scanned.
 
+## Play after fast forward
+
+A decoder can only begin at a key frame. Kodi leaves fast forward at the next one: there is nothing to wait for, but what lies between the picture on screen and that key frame is not played, half the distance between two key frames on average. A pause after fast forward already went back to the key frame before the picture and decoded up to it. Play does too where that is quick (`PlayFromPicture.h`, `CVideoPlayer::GoesOnFromPicture()`).
+
+What it would cost everywhere, measured with the FFmpeg of the image on real films in 4K HEVC at 10 bits (23.976 pictures per second), in ms from the picture of the key frame to the one before the next key frame, the worst case:
+
+| Key frames every | 1 s | 2 s | 5 s | 10 s |
+| --- | --- | --- | --- | --- |
+| NVDEC of an RTX 4080 SUPER (311 to 418 pictures per second) | 77 | 134 | 303 | 573 |
+| 8 threads of a Ryzen 9 7950X3D (88 to 204) | 121 to 271 | 407 | 588 to 960 | 1734 |
+| 4 threads of it (68 to 133) | 209 to 340 | 537 | 900 to 1767 | 2789 |
+
+So it is decided at each press of play:
+
+- **The key frames** before and after the picture come from the index of the file, without reading or seeking (`CDVDDemuxFFmpeg::KeyFramesAround()`). In 1,800 places of six real files, it named the key frame that the seek then went to each time, but for the first look into a Matroska file whose index had not been read yet, which found it further back than it was: the safe side.
+- **The pace of the decoder** is what it has shown with this video on this machine: the most pictures it has given in a second. In fast forward that is as many times the film's as the speed says, or what the decoder can. It is not guessed: at 2x a fast decoder counts as one of 48 pictures per second.
+- **The reading.** The key frame before has to be in the cache, or the file on a disk of the machine. Where neither key frame is in the cache, the source is asked for one of them either way, and the bytes in between count at the rate that the source has given.
+
+The wait may be 0.2 s at most. On the RTX 4080 SUPER, the first picture after a step to a key frame came to the screen between 97 and 311 ms after the file was sought, for eight of every ten of 21 steps in the logs of a real PC: less than that spread is not told from what a step takes anyway. Where the wait is longer, or a part of it is not known, play goes on at the next key frame, as before: discs, transport streams, interlaced video, files whose times jump. With key frames every second, all of the picture's places go on exactly from 8x on that card, and four of every ten at 2x. As after any exact seek of Kodi, up to a few pictures can be missing, those decoded before the one on screen and shown after it. `kodi.log` says each time which way it went and why.
+
 ## Text subtitles after a seek
 
 After a seek, the demuxer starts again at the key frame of the video, and the decoder of text subtitles is emptied: a line that started before that place and is still on screen at the target used to be lost until the next line. Two parts bring it back, for the text subtitles that the demuxer of a file gives (SubRip, ASS and SSA, WebVTT, MOV_TEXT and plain text):

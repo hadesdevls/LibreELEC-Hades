@@ -461,6 +461,10 @@ It changes only together with a change of the display mode that happens anyway (
 
 **What it does.** Where a part of a Blu-ray starts at a picture that is not a key picture (the next part of a playlist, or where a menu jumps to), the pictures before it are decoded and not shown, so it plays from its first picture instead of up to a second later. After a jump or a seek in a film with a Dolby Vision full enhancement layer, the layer is there from the first picture. Chapter marks, joins and subtitles around a jump are kept right. The audio or subtitle stream that you choose is the one that plays, and the menus of an Ultra HD Blu-ray are drawn as the disc made them for its HDR picture, not gray. A disc image over the network opens with its menu, and faster.
 
+### Play after fast forward
+
+**What it does.** When you press play in fast forward, the film goes on from the picture that you saw, where that takes no wait that you would notice (a fifth of a second at most). Kodi went on at the next place where a decoder can begin: a second later in many films, up to ten in some files. Where going back would take longer than that, on a file with those places far apart or a slow decoder, it goes on at the next one, as before. For Matroska and MP4 files; nothing to set. Not tried on hardware yet.
+
 ### Several editions in one file
 
 **What it does.** Some Matroska files hold more than one cut of a film. Hades can ask which one to play. **Where:** *Ask which edition when a file has several*. Off by default.
