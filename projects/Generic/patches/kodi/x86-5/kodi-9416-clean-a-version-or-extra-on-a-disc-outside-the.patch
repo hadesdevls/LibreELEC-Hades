@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 13 Oct 2026 16:31:18 +0100
+Subject: [PATCH] [VideoDatabase] Clean a version or extra on a disc outside
+ the sources.
+
+A version or extra outside the sources is cleaned as its own source,
+its folder. For a bluray playlist, that is the disc's playlist folder,
+which never exists as a folder, so once the disc had gone a background
+clean kept it and a clean with dialogs asked about the bluray:// path.
+Use the folder holding the disc instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6d383d2c7a47de09926c1d5139a5ad39cf27173b)
+---
+ xbmc/video/VideoDatabase.cpp          |  3 +++
+ xbmc/video/test/TestVideoDatabase.cpp | 21 +++++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 21853e265933f93fc6528a09fc7ff54f95751ee5..9aac7a77ee7361feb23846db860a9c9008ed9088 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -11432,6 +11432,9 @@ std::vector<int> CVideoDatabase::CleanMediaType(const std::string &mediaType, co
+         sourcePath = parentPath;
+ 
+       int sourcePathID = GetPathId(sourcePath);
++      // A disc's playlists are never a folder that exists, so a loose one's is the disc's folder
++      if (looseAsset && URIUtils::IsBlurayPath(sourcePath))
++        sourcePath = URIUtils::GetDiscBasePath(sourcePath);
+       auto sourcePathsDeleteDecision = sourcePathsDeleteDecisions.find(sourcePathID);
+       // A loose asset's decision is its own, not one for a default version in the same folder
+       if (looseAsset || sourcePathsDeleteDecision == sourcePathsDeleteDecisions.end())
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 6780c3f2e1d3ecf87b41a6e9a06031ec2c3bdbaa..b00197ac0966275062f046fa22691e15eca5a716 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -1526,6 +1526,27 @@ TEST_F(TestVideoDatabaseClean, KeepsAVersionOutsideTheSourcesWhoseFolderIsUnavai
+   EXPECT_EQ(idMovie, m_db.GetMovieId(unavailable));
+ }
+ 
++TEST_F(TestVideoDatabaseClean, RemovesAnExtraOutsideTheSourcesWhoseDiscHasGone)
++{
++  const std::string movies{Folder(m_root, "movies")};
++  AddSource(movies, "movies");
++  const int idMovie{AddMovie(File(Folder(movies, "Film (2010)"), "Film (2010).mkv"))};
++  ASSERT_GT(idMovie, 0);
++  const std::string gone{URIUtils::GetBlurayPlaylistPath(
++      URIUtils::AddFileToFolder(Folder(m_root, "outside"), "BDMV", "index.bdmv"), 801)};
++  const int idExtra{AddAsset(idMovie, gone, VideoAssetType::EXTRA)};
++  ASSERT_GT(idExtra, 0);
++  const std::string unavailable{URIUtils::GetBlurayPlaylistPath(
++      URIUtils::AddFileToFolder(Folder(m_root, "unplugged", false), "BDMV", "index.bdmv"), 801)};
++  ASSERT_GT(AddAsset(idMovie, unavailable, VideoAssetType::EXTRA), 0);
++
++  Clean();
++
++  EXPECT_EQ(0, m_db.GetSingleValueInt(
++                   m_db.PrepareSQL("SELECT COUNT(*) FROM files WHERE idFile=%i", idExtra)));
++  EXPECT_EQ(idMovie, m_db.GetVideoVersionInfo(unavailable).m_idMedia);
++}
++
+ TEST_F(TestVideoDatabaseClean, KeepsAPromotedVersionOutsideTheSourcesOnTheNextClean)
+ {
+   const std::string movies{Folder(m_root, "movies")};
