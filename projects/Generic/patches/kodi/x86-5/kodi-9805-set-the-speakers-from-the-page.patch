@@ -1,0 +1,599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:02:41 +0000
+Subject: [PATCH] [Hades][Web] Set the speakers from the page
+
+The level of each speaker, its distance, and which ones leave their bass
+to the subwoofer, as in the menu of the TV and with its limits. Whoever
+moves a level hears it in that speaker, if nothing plays. A finger that
+moves it is one change: undoing it goes back to before the finger.
+
+It is of the output that the page showed. If the sound goes to another
+one by now, nothing changes, and the page is told.
+
+The sound of the test is the one of the TV now: it passes from one
+speaker to another without a cut, and a film that starts ends it.
+---
+ xbmc/network/hadesweb/CMakeLists.txt  |   3 +-
+ xbmc/network/hadesweb/HadesWeb.cpp    |   5 +-
+ xbmc/network/hadesweb/Orders.h        |   8 +-
+ xbmc/network/hadesweb/Parts.h         |   7 +-
+ xbmc/network/hadesweb/WebSound.cpp    | 103 +--------
+ xbmc/network/hadesweb/WebSpeakers.cpp | 316 ++++++++++++++++++++++++++
+ 6 files changed, 334 insertions(+), 108 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/WebSpeakers.cpp
+
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index f0902b77d292e6128366285a7ccc2b1eebff3c26..1df1a8b491e93f69480cd34fcdf3dcdcb33baceb 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -13,7 +13,8 @@ set(SOURCES Channel.cpp
+             WebProjector.cpp
+             WebScreen.cpp
+             WebSettings.cpp
+-            WebSound.cpp)
++            WebSound.cpp
++            WebSpeakers.cpp)
+ 
+ set(HEADERS Actions.h
+             CalibrationFiles.h
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 35d6dd322e793b762f48e6dd0ef7218d9f5de438..e06668b76898664d3b3a5d4c7e515e86d6319393 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -308,7 +308,7 @@ void CHadesWeb::Stop()
+   PARTS::StopMoments();
+   PARTS::StopCalibration();
+   PARTS::StopPc();
+-  PARTS::StopSound();
++  PARTS::StopSpeakers();
+   PARTS::StopPicture();
+   PARTS::StopLibrary();
+   PARTS::StopFilm();
+@@ -668,6 +668,8 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return PARTS::Library(order, answer);
+   if (in(Op::METERS, Op::PAST) || order.op == Op::PROFILE_PUT)
+     return PARTS::Picture(order, answer);
++  if (order.op == Op::SPEAKER || order.op == Op::SPEAKERS_PUT || order.op == Op::SPEAKERS_DO)
++    return PARTS::Speakers(order, answer);
+   if (in(Op::EQUALIZER, Op::EQUALIZER_OWN))
+     return PARTS::Sound(order, answer);
+   if (in(Op::PC, Op::UPDATE))
+@@ -970,6 +972,7 @@ void CHadesWeb::Gather()
+   PARTS::TellSettings(tell);
+   PARTS::TellPicture(tell);
+   PARTS::TellSound(tell);
++  PARTS::TellSpeakers(tell);
+   PARTS::TellPc(tell);
+   PARTS::TellMoments(tell);
+   PARTS::TellProjector(tell);
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 34dbca387affa10901e5cb847846bf1f58074462..200812b70a036cb6cc875eb5b414cfa7aebdf50c 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -130,8 +130,10 @@ enum class Op : uint8_t
+   EQUALIZER_ON = 145,
+   EQUALIZER_IN = 146, //!< a file of filters: it takes what was uploaded
+   EQUALIZER_UNDO = 147,
+-  SPEAKER = 148, //!< a voice in that speaker
++  SPEAKER = 148, //!< a voice in that speaker; -1: silence
+   EQUALIZER_OWN = 149, //!< "own": one for this output alone, or "general"; and the output that the page showed
++  SPEAKERS_PUT = 155, //!< one value of the speakers: which one; the value, whether it goes on (0, 1), and the output that the page showed
++  SPEAKERS_DO = 156, //!< "on", "off", "undo", "normal"; and that output
+ 
+   // the PC
+   PC = 160,
+@@ -295,7 +297,9 @@ inline constexpr std::array RULES{
+     Rule{Op::EQUALIZER_IN, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, MOST_FILE},
+     Rule{Op::EQUALIZER_UNDO, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::EQUALIZER_OWN, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+-    Rule{Op::SPEAKER, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 15},
++    Rule{Op::SPEAKER, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, -1, 15},
++    Rule{Op::SPEAKERS_PUT, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
++    Rule{Op::SPEAKERS_DO, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+ 
+     Rule{Op::PC, Level::ADMINISTER, Arg::NONE, Needs::NOTHING},
+     Rule{Op::LOG, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 1},
+diff --git a/xbmc/network/hadesweb/Parts.h b/xbmc/network/hadesweb/Parts.h
+index 21bc82e3be846c6bcb7773e956e176bebec94aa1..5ef2b972de7ac8e60f122afa4d88e8f36402dd0b 100644
+--- a/xbmc/network/hadesweb/Parts.h
++++ b/xbmc/network/hadesweb/Parts.h
+@@ -129,10 +129,13 @@ Result ProfilesAgain(const std::string& text);
+ //! The profile with that name for the video that plays; empty: as the rules say
+ Result ChooseProfile(const std::string& name);
+ 
+-// ---- the sound: the equalizer and the test of the speakers (WebSound.cpp)
++// ---- the sound: the equalizer (WebSound.cpp), and the speakers: a sound in each one, its level, its distance and its
++// bass (WebSpeakers.cpp)
+ void Sound(const Order& order, const CAnswer& answer);
+ void TellSound(const Tell& tell);
+-void StopSound();
++void Speakers(const Order& order, const CAnswer& answer);
++void TellSpeakers(const Tell& tell);
++void StopSpeakers();
+ 
+ // ---- a screen that shows nothing, and the safe picture (WebScreen.cpp)
+ void Screen(const Order& order, const CAnswer& answer);
+diff --git a/xbmc/network/hadesweb/WebSound.cpp b/xbmc/network/hadesweb/WebSound.cpp
+index 9d5728e72057f2b1a28576a86f971dd83c86ca15..e96ad4a49da422498498766d01c38789083622cb 100644
+--- a/xbmc/network/hadesweb/WebSound.cpp
++++ b/xbmc/network/hadesweb/WebSound.cpp
+@@ -12,8 +12,6 @@
+ #include "SoundCurve.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+-#include "cores/AudioEngine/Interfaces/AE.h"
+-#include "cores/AudioEngine/Interfaces/AEStream.h"
+ #include "cores/AudioEngine/Utils/AEChannelInfo.h"
+ #include "cores/AudioEngine/Utils/AEPeqDesign.h"
+ #include "cores/AudioEngine/Utils/AEPeqImport.h"
+@@ -22,23 +20,17 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/Variant.h"
+-#include "utils/log.h"
+ 
+ #include <algorithm>
+-#include <atomic>
+ #include <cmath>
+-#include <cstdint>
+ #include <memory>
+ #include <optional>
+ #include <string>
+-#include <thread>
+ #include <tuple>
+ #include <utility>
+ #include <variant>
+ #include <vector>
+ 
+-using namespace std::chrono_literals;
+-
+ namespace HADESWEB::PARTS
+ {
+ namespace
+@@ -182,86 +174,6 @@ void Import(const Order& order, const CAnswer& answer)
+       CJob::PRIORITY_NORMAL);
+ }
+ 
+-// ---------------------------------------------------------------------------------- a voice in each speaker
+-
+-std::atomic<int> g_voice{0}; //!< the last one that was asked for: the others stop
+-std::atomic<int> g_speaks{-1}; //!< the speaker that sounds now
+-
+-/*!
+- * A soft hiss in one speaker, for a second and a half: noise with as much in each octave, 20 dB under the loudest that
+- * there is, that comes and goes in 60 ms.
+- */
+-void Speak(CAEChannelInfo layout, unsigned int speaker, int serial)
+-{
+-  AEAudioFormat format;
+-  format.m_dataFormat = AE_FMT_FLOATP;
+-  format.m_sampleRate = RATE;
+-  format.m_channelLayout = layout;
+-  auto* engine = CServiceBroker::GetActiveAE();
+-  auto stream = engine ? engine->MakeStream(format) : nullptr;
+-  if (!stream)
+-    return;
+-  constexpr unsigned int BLOCK = 1024, LENGTH = RATE * 3 / 2, FADE = RATE * 60 / 1000;
+-  std::vector<float> silence(BLOCK), noise(BLOCK);
+-  std::vector<const uint8_t*> planes(layout.Count(), reinterpret_cast<const uint8_t*>(silence.data()));
+-  planes[speaker] = reinterpret_cast<const uint8_t*>(noise.data());
+-  uint32_t random = 0x9E3779B9;
+-  double b0 = 0, b1 = 0, b2 = 0;
+-  for (unsigned int at = 0; at < LENGTH && g_voice == serial; at += BLOCK)
+-  {
+-    for (unsigned int i = 0; i < BLOCK; ++i)
+-    {
+-      random ^= random << 13;
+-      random ^= random >> 17;
+-      random ^= random << 5;
+-      const double white = static_cast<double>(random) / 2147483648.0 - 1.0;
+-      // (Kellet's economical filter: -3 dB per octave)
+-      b0 = 0.99765 * b0 + white * 0.0990460;
+-      b1 = 0.96300 * b1 + white * 0.2965164;
+-      b2 = 0.57000 * b2 + white * 1.0526913;
+-      const unsigned int now = at + i, left = now < LENGTH ? LENGTH - now : 0;
+-      const double fade = std::min({1.0, now / static_cast<double>(FADE), left / static_cast<double>(FADE)});
+-      noise[i] = static_cast<float>(std::clamp((b0 + b1 + b2 + white * 0.1848) * 0.06 * fade, -0.5, 0.5));
+-    }
+-    for (unsigned int done = 0, waits = 0; done < BLOCK && g_voice == serial;)
+-    {
+-      const unsigned int took = stream->AddData(planes.data(), done, BLOCK - done, nullptr);
+-      done += took;
+-      waits = took ? 0 : waits + 1;
+-      // (an output that went away takes nothing: nobody hears the rest)
+-      if (waits > 200)
+-        return stream.get_deleter().setFinish(false);
+-      if (waits)
+-        std::this_thread::sleep_for(10ms);
+-    }
+-  }
+-  if (g_voice == serial)
+-    stream->Drain(true);
+-  else
+-    stream.get_deleter().setFinish(false);
+-}
+-
+-void Voice(int speaker, const CAnswer& answer)
+-{
+-  const CAEChannelInfo layout = Speakers();
+-  // (never over a film: and one that goes out as it is in its file has the output for itself)
+-  if (Player()->IsPlaying())
+-    return answer(Result::NOTHING);
+-  if (speaker >= static_cast<int>(layout.Count()))
+-    return answer(Result::NOT_THAT);
+-  const int serial = ++g_voice;
+-  g_speaks = speaker;
+-  CServiceBroker::GetJobManager()->Submit(
+-      [layout, speaker, serial]
+-      {
+-        Speak(layout, static_cast<unsigned int>(speaker), serial);
+-        if (g_voice == serial)
+-          g_speaks = -1;
+-      },
+-      CJob::PRIORITY_NORMAL);
+-  answer(Result::DONE);
+-}
+-
+ int g_changes = 0;
+ } // namespace
+ 
+@@ -291,8 +203,6 @@ void Sound(const Order& order, const CAnswer& answer)
+       ++g_changes;
+       return answer((order.name == "own" ? AE::PEQ::ChooseOwn(order.text) : AE::PEQ::ChooseGeneral(order.text)) ? Result::DONE
+                                                                                                                : Result::NOTHING);
+-    case Op::SPEAKER:
+-      return Voice(order.number, answer);
+     default:
+       return;
+   }
+@@ -300,7 +210,7 @@ void Sound(const Order& order, const CAnswer& answer)
+ 
+ void TellSound(const Tell& tell)
+ {
+-  CVariant out(CVariant::VariantTypeObject), speakers(CVariant::VariantTypeArray);
++  CVariant out(CVariant::VariantTypeObject);
+   // (the choice of now, by where it is: another one is another object. And whose it is)
+   static std::optional<std::tuple<std::shared_ptr<const AE::PEQ::Filters>, std::string, bool, bool>> last;
+   const auto state = AE::PEQ::StateNow();
+@@ -313,18 +223,7 @@ void TellSound(const Tell& tell)
+   out["v"] = g_changes;
+   out["eq"] = !state || !filters ? "none" : state->choice.on ? "on" : "off";
+   out["asis"] = Player()->IsPlaying() && Player()->IsPassthrough();
+-  out["speaks"] = g_speaks.load();
+-  const CAEChannelInfo layout = Speakers();
+-  for (unsigned int i = 0; i < layout.Count(); ++i)
+-    speakers.push_back(CAEChannelInfo::GetChName(layout[i]));
+-  out["speakers"] = std::move(speakers);
+   tell("sound", Level::PICTURE, out);
+ }
+ 
+-void StopSound()
+-{
+-  ++g_voice;
+-  g_speaks = -1;
+-}
+-
+ } // namespace HADESWEB::PARTS
+diff --git a/xbmc/network/hadesweb/WebSpeakers.cpp b/xbmc/network/hadesweb/WebSpeakers.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..85ae2018028905d920904f3d86c559c9e2008521
+--- /dev/null
++++ b/xbmc/network/hadesweb/WebSpeakers.cpp
+@@ -0,0 +1,316 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Parts.h"
++#include "Phones.h"
++#include "ServiceBroker.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "cores/AudioEngine/Utils/AEChannelInfo.h"
++#include "jobs/JobManager.h"
++#include "settings/HadesSpeakers.h"
++#include "utils/Variant.h"
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cmath>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: the speakers on the page: a sound in each one, and how loud it is, how far and what it does with the bass
++ *        (settings/HadesSpeakers.h has the same on the TV).
++ */
++namespace HADESWEB::PARTS
++{
++namespace
++{
++using namespace AE::SPEAKERS;
++
++constexpr std::array<std::string_view, 4> GROUPS{"front", "centre", "side", "back"}; // as they are in enum class Group
++constexpr int64_t SOUNDS_MS = 2500; //!< after each time that it is asked for
++
++bool Playing()
++{
++  return CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlaying();
++}
++
++// ---------------------------------------------------------------------------------- a sound in each one
++
++/*!
++ * The sound of the test. Asked for again before it ends, it goes on, or passes to another speaker without a cut: whoever
++ * moves a level hears it all the time.
++ */
++class CVoice
++{
++public:
++  struct Wanted
++  {
++    std::vector<AEChannel> speakers;
++    bool louder{true};
++    AEChannel speaker{AE_CH_NULL};
++    int64_t until{0};
++  };
++
++  void Play(Wanted&& wanted)
++  {
++    const std::lock_guard lock(m_mutex);
++    m_wanted = std::move(wanted);
++    ++m_asked;
++    if (std::exchange(m_runs, true))
++      return;
++    CServiceBroker::GetJobManager()->Submit([this] { Run(); }, CJob::PRIORITY_DEDICATED);
++  }
++  void Hush()
++  {
++    const std::lock_guard lock(m_mutex);
++    m_wanted.until = 0;
++  }
++  //! Which one sounds
++  std::optional<AEChannel> Sounds()
++  {
++    const std::lock_guard lock(m_mutex);
++    return Clock() < m_wanted.until ? std::optional(m_wanted.speaker) : std::nullopt;
++  }
++
++private:
++  void Run()
++  {
++    while (true)
++    {
++      Wanted now;
++      int asked;
++      {
++        const std::lock_guard lock(m_mutex);
++        now = m_wanted;
++        asked = m_asked;
++      }
++      PlayTest(now.speakers, now.louder,
++               [this, &now]() -> std::optional<AEChannel>
++               {
++                 // (a film that starts has the output for itself)
++                 if (Playing())
++                   Hush();
++                 const std::lock_guard lock(m_mutex);
++                 const bool same = m_wanted.speakers == now.speakers && m_wanted.louder == now.louder;
++                 return same && Clock() < m_wanted.until ? std::optional(m_wanted.speaker) : std::nullopt;
++               });
++      const std::lock_guard lock(m_mutex);
++      // (asked for while this one was ending, or for other speakers)
++      if (m_asked == asked || Clock() >= m_wanted.until)
++      {
++        m_wanted.until = 0;
++        m_runs = false;
++        return;
++      }
++    }
++  }
++
++  std::mutex m_mutex;
++  Wanted m_wanted;
++  int m_asked{0};
++  bool m_runs{false};
++};
++
++CVoice& Voice()
++{
++  static CVoice voice;
++  return voice;
++}
++
++SpeakerSet SetOf(const std::optional<Control::State>& state)
++{
++  return state && state->choice.filters ? *state->choice.filters : SpeakerSet{};
++}
++
++//! False: something else has the output
++bool Sound(AEChannel speaker, const SpeakerSet& set)
++{
++  if (Playing())
++    return false;
++  Voice().Play({Present(), set.louder, speaker, Clock() + SOUNDS_MS});
++  return true;
++}
++
++// ---------------------------------------------------------------------------------- how they are
++
++//! "fl", as an order names it
++std::string Named(AEChannel speaker)
++{
++  std::string name(NameOf(speaker));
++  std::ranges::transform(name, name.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
++  return name;
++}
++
++template<class T>
++bool Read(std::string_view word, T& value)
++{
++  const auto [end, error] = std::from_chars(word.data(), word.data() + word.size(), value);
++  return error == std::errc() && end == word.data() + word.size();
++}
++
++//! The one that a phone put last: a further step of the same change is only of that one
++struct
++{
++  PhoneId from{};
++  std::string name; //!< empty: none
++  std::shared_ptr<const SpeakerSet> set; //!< what it left. None: as they are when nobody has said anything
++} g_last;
++
++/*!
++ * One value: "fl.db", "fl.metres", "front.cut" or "louder". The text is the value, whether it is one more step of the
++ * same change (1: a finger that has not let go) and the output that the page showed: for another one, nothing.
++ */
++Result Put(const Order& order)
++{
++  std::string_view rest = order.text;
++  const auto word = [&rest]
++  {
++    const std::string_view one = rest.substr(0, rest.find(' '));
++    rest.remove_prefix(std::min(one.size() + 1, rest.size()));
++    return one;
++  };
++  double value = 0;
++  int further = 0;
++  if (!Read(word(), value) || !std::isfinite(value) || !Read(word(), further) || (further != 0 && further != 1))
++    return Result::NOT_THAT;
++
++  const auto state = StateNow();
++  const std::vector<AEChannel> present = Present();
++  SpeakerSet set = SetOf(state);
++  std::optional<AEChannel> heard;
++  const size_t dot = std::min(order.name.find('.'), order.name.size());
++  const std::string_view whose = std::string_view(order.name).substr(0, dot), what = std::string_view(order.name).substr(dot);
++  if (order.name == "louder")
++  {
++    if (value != 0 && value != 1)
++      return Result::NOT_THAT;
++    set.louder = value == 1;
++  }
++  else if (what == ".cut")
++  {
++    const auto group = std::ranges::find(GROUPS, whose);
++    if (group == GROUPS.end() || (value != 0 && !(value >= MIN_CUT && value <= MAX_CUT)) || value != std::floor(value))
++      return Result::NOT_THAT;
++    // (their bass would go nowhere)
++    if (value != 0 && std::ranges::find(present, AE_CH_LFE) == present.end())
++      return Result::NOTHING;
++    set.cuts[group - GROUPS.begin()] = static_cast<unsigned int>(value);
++  }
++  else
++  {
++    const auto speaker = std::ranges::find(present, whose, Named);
++    if (speaker == present.end() || whose.empty())
++      return Result::NOT_THAT;
++    auto how = set.Of(*speaker);
++    if (what == ".db" && std::abs(value) <= MAX_DB)
++      how.db = std::round(value * 2) / 2 + 0.;
++    else if (what == ".metres" && value >= MIN_METRES && value <= MAX_METRES)
++      how.metres = std::round(value * 10) / 10;
++    else
++      return Result::NOT_THAT;
++    set.Put(*speaker, how);
++    heard = *speaker;
++  }
++
++  const std::string place(rest);
++  const bool same = further && state && g_last.name == order.name && g_last.from == order.from &&
++                    g_last.set == state->choice.filters;
++  Choice choice;
++  if (set.ChangesSound())
++    choice = {std::make_shared<const SpeakerSet>(set), true};
++  const auto now = choice.filters;
++  if (!Choose(place, std::move(choice), same))
++    return Result::NOTHING;
++  g_last = {order.from, order.name, now};
++  if (heard)
++    Sound(*heard, set);
++  return Result::DONE;
++}
++} // namespace
++
++void Speakers(const Order& order, const CAnswer& answer)
++{
++  const auto done = [&answer](bool good) { answer(good ? Result::DONE : Result::NOTHING); };
++  if (order.op == Op::SPEAKERS_PUT)
++    return answer(Put(order));
++  const auto state = StateNow();
++  if (order.op == Op::SPEAKER)
++  {
++    if (order.number < 0)
++    {
++      Voice().Hush();
++      return answer(Result::DONE);
++    }
++    const auto present = Present();
++    return static_cast<size_t>(order.number) < present.size() ? done(Sound(present[order.number], SetOf(state)))
++                                                              : answer(Result::NOT_THAT);
++  }
++  // Op::SPEAKERS_DO
++  if (order.name == "undo")
++    return done(Undo(order.text));
++  if (order.name == "normal")
++    return done(Choose(order.text, {}));
++  if (order.name != "on" && order.name != "off")
++    return answer(Result::NOT_THAT);
++  done(state && state->choice.filters && Choose(order.text, {state->choice.filters, order.name == "on"}));
++}
++
++void TellSpeakers(const Tell& tell)
++{
++  CVariant out(CVariant::VariantTypeObject), at(CVariant::VariantTypeArray), cuts(CVariant::VariantTypeArray);
++  const auto state = StateNow();
++  const SpeakerSet set = SetOf(state);
++  const auto present = Present();
++  const auto sounds = Voice().Sounds();
++  out["can"] = state && !state->place.key.empty();
++  out["place"] = state ? state->place.name : "";
++  out["on"] = state && state->choice.on;
++  out["any"] = state && state->choice.filters;
++  out["undo"] = state && state->previous.has_value();
++  out["lowered"] = set.LoweredDb();
++  out["louder"] = set.louder;
++  out["bass"] = set.MovesBass();
++  out["sub"] = std::ranges::find(present, AE_CH_LFE) != present.end();
++  out["speaks"] = -1;
++  for (const auto speaker : present)
++  {
++    const auto how = set.Of(speaker);
++    const auto group = GroupOf(speaker);
++    CVariant one(CVariant::VariantTypeObject);
++    one["n"] = CAEChannelInfo::GetChName(speaker);
++    if (group)
++      one["g"] = std::string(GROUPS[static_cast<size_t>(*group)]);
++    one["db"] = how.db;
++    one["m"] = how.metres;
++    if (speaker == sounds)
++      out["speaks"] = static_cast<int>(at.size());
++    at.push_back(std::move(one));
++  }
++  for (const auto cut : set.cuts)
++    cuts.push_back(cut);
++  out["at"] = std::move(at);
++  out["cuts"] = std::move(cuts);
++  tell("speakers", Level::PICTURE, out);
++}
++
++void StopSpeakers()
++{
++  Voice().Hush();
++  g_last = {};
++}
++
++} // namespace HADESWEB::PARTS
