@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 24 Oct 2026 21:33:14 +0100
+Subject: [PATCH] [Video][Stacks] Handle next part bookmarks in watched and
+ Play part resume
+
+A <nextpart> bookmark's time is a part count, or with a player state
+the time within that part, never progress through the whole stack.
+
+UpdatePlayCount() treated it as stack progress, so stopping at 91% of a
+part played out of order marked the whole stack watched. It now skips
+these bookmarks; a finished stack is still flagged with -1 first.
+
+GetStackPartResumeOffset() checked the time against stack times, so the
+part of a resume point played out of order was never offered by "Play
+part...", and its relative time could be offered for an earlier timed
+part. It now takes the part from the bookmark.
+
+When the chosen part has the resume point, SetResumeData() now loads it
+through STARTOFFSET_RESUME. Passing the offset directly skipped the
+player state, so a DVD or Blu-ray part couldn't be restored.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6170432fc25b01d24342570f9b019050c590960c)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ .../application/ApplicationPlayerCallback.cpp |  4 +++
+ xbmc/video/VideoUtils.cpp                     | 11 ++++++++
+ .../video/guilib/VideoPlayActionProcessor.cpp |  4 ++-
+ xbmc/video/test/TestVideoUtils.cpp            | 28 +++++++++++++++++++
+ 4 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index 7cc7c8ba5772101f90605e9b9046b365c830ebe1..662c0d1f192d903f9413a93b5043c2556faa420c 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -407,6 +407,10 @@ bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark)
+   if (bookmark.timeInSeconds < 0.0)
+     return true; // Finished
+ 
++  // A next part bookmark's time isn't progress through the whole stack
++  if (VIDEO::UTILS::GetNextPartFromBookmark(bookmark))
++    return false;
++
+   const auto advancedSettings{CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
+   const float percent{static_cast<float>(bookmark.timeInSeconds / bookmark.totalTimeInSeconds) *
+                       100.0f};
+diff --git a/xbmc/video/VideoUtils.cpp b/xbmc/video/VideoUtils.cpp
+index a2059384717baedca5fa20a5349560b1d76ba0c6..36e44d8500b825754ef59a0e727f627ce0a985e4 100644
+--- a/xbmc/video/VideoUtils.cpp
++++ b/xbmc/video/VideoUtils.cpp
+@@ -348,6 +348,17 @@ int64_t GetStackPartResumeOffset(const CFileItem& item, unsigned int partNumber)
+     const CBookmark bookmark{item.GetVideoInfoTag()->GetResumePoint()};
+     if (bookmark.IsPartWay())
+     {
++      // A next part bookmark names its part, and its time (if any) is relative to that part
++      if (const std::optional<int> nextPart{GetNextPartFromBookmark(bookmark)}; nextPart)
++      {
++        if (static_cast<unsigned int>(*nextPart + 1) != partNumber)
++          return 0;
++
++        return GetNextPartPlayerStateFromBookmark(bookmark)
++                   ? CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)
++                   : 0;
++      }
++
+       std::vector<std::chrono::milliseconds> times;
+       if (GetStackTimes(path, times) && partNumber <= times.size())
+       {
+diff --git a/xbmc/video/guilib/VideoPlayActionProcessor.cpp b/xbmc/video/guilib/VideoPlayActionProcessor.cpp
+index 3b66a0ef3e8723e6a0589974de02bfdda7dc0de1..7b4cad9fed65cc416cbec020d7232d988a982b86 100644
+--- a/xbmc/video/guilib/VideoPlayActionProcessor.cpp
++++ b/xbmc/video/guilib/VideoPlayActionProcessor.cpp
+@@ -189,8 +189,10 @@ void CVideoPlayActionProcessor::SetResumeData()
+       SetStartData(); // No resume point in the chosen part
+       return;
+     }
++    // The resume point is in the chosen part, so load it through the resume path, which also
++    // restores its player state
+     item->SetStartPartNumber(m_chosenStackPart);
+-    item->SetStartOffset(offset);
++    item->SetStartOffset(STARTOFFSET_RESUME);
+   }
+   else
+   {
+diff --git a/xbmc/video/test/TestVideoUtils.cpp b/xbmc/video/test/TestVideoUtils.cpp
+index 46b18dc9c22834cd5f748fd64eaa1fd4d113ae5e..70e8506897e8e356890b34bf98f49c4bfb18227f 100644
+--- a/xbmc/video/test/TestVideoUtils.cpp
++++ b/xbmc/video/test/TestVideoUtils.cpp
+@@ -819,3 +819,31 @@ TEST(TestVideoUtils, NextPartBookmarkKeepsPlayerState)
+   EXPECT_FALSE(VIDEO::UTILS::GetNextPartFromBookmark(bookmark));
+   EXPECT_FALSE(VIDEO::UTILS::GetNextPartPlayerStateFromBookmark(bookmark));
+ }
++
++TEST(TestVideoUtils, StackPartResumeOffsetOfNextPartBookmark)
++{
++  CFileItem item(
++      R"(stack://D:\Movie\Movie cd1.iso , D:\Movie\Movie cd2.iso , D:\Movie\Movie cd3.iso)", false);
++
++  // Resume point within part 3 (0-based part 2), its time relative to that part
++  CBookmark bookmark;
++  bookmark.timeInSeconds = 1234.5;
++  bookmark.totalTimeInSeconds = 4106.0;
++  bookmark.playerState = VIDEO::UTILS::MakeNextPartPlayerState(
++      2, R"(<navstate version="2"><title>1</title><pgn>9</pgn></navstate>)");
++  item.GetVideoInfoTag()->SetResumePoint(bookmark);
++
++  EXPECT_EQ(VIDEO::UTILS::GetStackPartResumeOffset(item, 3), 1234500);
++  // The relative time isn't a resume point for any other part
++  EXPECT_EQ(VIDEO::UTILS::GetStackPartResumeOffset(item, 1), 0);
++  EXPECT_EQ(VIDEO::UTILS::GetStackPartResumeOffset(item, 2), 0);
++
++  // Without a player state, part 3 resumes from its start
++  bookmark.timeInSeconds = 2.0;
++  bookmark.totalTimeInSeconds = 3.0;
++  bookmark.playerState = VIDEO::UTILS::MakeNextPartPlayerState(2, "");
++  item.GetVideoInfoTag()->SetResumePoint(bookmark);
++
++  EXPECT_EQ(VIDEO::UTILS::GetStackPartResumeOffset(item, 3), 0);
++  EXPECT_EQ(VIDEO::UTILS::GetStackPartResumeOffset(item, 1), 0);
++}
