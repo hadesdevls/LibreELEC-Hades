@@ -7207,7 +7207,7 @@ MUTANTS = [
       [('  return !si->GetTranslatableOptions().empty() || si->GetStep() <= 1 ||\n'
         '         (value - si->GetMinimum()) % si->GetStep() == 0;\n', '  return true;\n')], {'profiles_src': 1}),
     m('profiles-stepped-typed', PROFILES_KODI,
-      [('  if (step > 1 && count >= 2 && count <= STEPPED_LIST)\n', '  if (step > 1 && count < 2)\n')],
+      [('  if ((step > 1 && count >= 2 && count <= STEPPED_LIST) || si->GetMinimum() < 0)\n', '  if (step > 1 && count < 2)\n')],
       {'profiles_src': 1}),
     m('profiles-typed-off-step-before', PROFILES_KODI,
       [('  if (!value || !ValidFor(settings, id, *value))\n', '  if (!value || !si->CheckValidity(*value))\n')],

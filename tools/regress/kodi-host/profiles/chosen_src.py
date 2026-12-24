@@ -180,7 +180,8 @@ need('"Picture profiles: the user chose for this {}: {}; when applicable, each p
                r'"again"', choose) is not None and 'next video' not in choose and 'next video' not in reread,
      'kodi.log says that a mapping set up with the video reads a profile chosen by hand again')
 need(body(ws, 'void CWinSystemGbmGLESContext::DVProfileChanged(').split('{', 1)[-1].split() ==
-     ['m_dvProfileChanged', '=', 'true;', 'm_profileMappingsChanged', '=', 'true;'] and
+     ['m_dvProfileChanged', '=', 'true;', 'm_profileMappingsChanged', '=', 'true;',
+      'm_handChanges.fetch_add(1,', 'std::memory_order_relaxed);'] and
      'window->DVProfileChanged();' in body(ws, 'void DVBRIDGE::PictureProfileChanged('),
      'the GUI only tells it (no work of the render thread in another thread)')
 

@@ -181,8 +181,20 @@ int main()
     for (size_t i = 0; i < P::Settings().size(); ++i)
       all += (i ? "+" : "") + P::Settings()[i] + "=1";
     Need(Reads(all), "a profile of every setting that a profile sets is read");
-    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 24,
-         "a profile sets each of the 24 settings at most once (MAX_SETTINGS)");
+    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 47,
+         "a profile sets each of the 47 settings at most once (MAX_SETTINGS)");
+    // (3.0: sixteen profiles with every setting at its longest value, and names of the longest, fit in the text)
+    {
+      std::vector<P::Profile> most(P::MAX_PROFILES);
+      for (P::Profile& p : most)
+      {
+        p.name = std::string(P::MAX_NAME, '#');
+        for (const std::string& id : P::Settings())
+          p.sets.push_back({id, id.find("hadesfilmpeak") != std::string::npos ? 10000 : -100});
+      }
+      const std::string longest = P::Serialize(most);
+      Need(longest.size() <= P::MAX_TEXT && P::Parse(longest) == most, "the most that can be set fits, and is read as it was");
+    }
     // (what profiles of before may have set, whatever is added: read as it was, and written the same)
     const std::string before =
         "v1;Everything of before,dv,*,*,videoscreen.hadesdvcm40=1+videoscreen.hadesdvnotrims=1"

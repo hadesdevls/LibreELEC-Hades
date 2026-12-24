@@ -211,10 +211,11 @@ need('p.video.width ? std::to_string(p.video.width)' in summary and
      'RateText(p.video.milliFps)' in summary and 'format += " " + ScanName(p.video.scan);' in summary,
      'the list shows the video conditions next to the format')
 cv = body(pk, 'std::optional<int> ChooseValue(')
-need('if (step > 1 && count >= 2 && count <= STEPPED_LIST)' in cv and
+need('if ((step > 1 && count >= 2 && count <= STEPPED_LIST) || si->GetMinimum() < 0)' in cv and
      'return chosen < 0 ? std::nullopt : std::optional<int>(si->GetMinimum() + chosen * step);' in cv and
      'if (!value || !ValidFor(settings, id, *value))' in cv,
-     'the editor offers a number of a few steps as a list of them, and takes a number typed only on its step')
+     'the editor offers a number of a few steps, or one that can be under zero, as a list of them, and takes a number '
+     'typed only on its step')
 need('return StringUtils::Format(Label(spinner->GetFormatLabel()), value);' in body(pk, 'std::string ValueName('),
      'a number is said with the unit of its spinner, as the settings window says it')
 ch = body(pk, 'bool CProfilesSettings::OnSettingChanging(')

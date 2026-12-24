@@ -209,6 +209,7 @@ namespace KODI::SETTINGS::PROFILES
 // EDITOR_KEYS
 
 enum class SettingType { Integer, Boolean };
+enum class SettingOptionsType { Unknown, Static, Dynamic };
 struct CSetting
 {
   std::string key;
@@ -230,6 +231,12 @@ struct CSettingInt : CSetting
   int GetMaximum() const { return high; }
   int GetStep() const { return step; }
   bool CheckValidity(int n) const { return n >= GetMinimum() && n <= GetMaximum(); }
+  // (none of these has its options made as they are asked for)
+  struct Dynamic { std::string label; int value; };
+  SettingOptionsType GetOptionsType() const { return SettingOptionsType::Unknown; }
+  std::shared_ptr<CSettingInt> Clone(const std::string&) const { return std::make_shared<CSettingInt>(*this); }
+  void SetCallback(void*) {}
+  std::vector<Dynamic> UpdateDynamicOptions() const { return {}; }
   TranslatableIntegerSettingOptions GetTranslatableOptions() const
   {
     if (key.empty())
@@ -245,6 +252,8 @@ struct Level
 };
 struct CSettings
 {
+  static constexpr const char* SETTING_VIDEOSCREEN_HADESCURVE = "videoscreen.hadescurve";
+  static constexpr const char* SETTING_VIDEOSCREEN_HADESFILMPEAK = "videoscreen.hadesfilmpeak";
   // BRIGHTNESS_KEYS
   std::array<Level, 6> levels{
       // BRIGHTNESS_LEVELS
