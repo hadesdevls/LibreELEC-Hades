@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:29:33 +0000
+Subject: [PATCH] [Hades][Web] Take no files of a phone while Kodi does not
+ answer
+
+hades-rescue is made of the files of Kodi that check the phones, and with
+them it took the pieces of a file too: up to 80 MB, in a program that may
+have 96 MB and does nothing with them. It has no use for a file, so it
+answers that there is nothing to do with it, and keeps none.
+---
+ xbmc/network/hadesweb/Channel.cpp       | 2 ++
+ xbmc/network/hadesweb/Channel.h         | 2 ++
+ xbmc/network/hadesweb/Service.h         | 2 ++
+ xbmc/network/hadesweb/rescue/Rescue.cpp | 1 +
+ 4 files changed, 7 insertions(+)
+
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+index 30d021ee955e2c1b23d1c30ee4c3a66049b253e7..08f963fba5d7c1b93f82ef02551f9a18fdd59756 100644
+--- a/xbmc/network/hadesweb/Channel.cpp
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -406,6 +406,8 @@ void CChannel::Ordered(uint32_t exchange, View box, int64_t now)
+     return result(Result::LEVEL);
+   if (order->op == Op::MORE)
+     return session->rest.empty() ? result(Result::NOTHING) : AnswerWithRest(*session, exchange, n);
++  if (order->op == Op::UPLOAD && !m_host.TakesFiles())
++    return result(Result::NOTHING);
+   if (order->op == Op::UPLOAD)
+   {
+     // (one file at a time, from its beginning: the first piece leaves the one before)
+diff --git a/xbmc/network/hadesweb/Channel.h b/xbmc/network/hadesweb/Channel.h
+index 4a3a52626dc15c04e1f7d6296933c9a96728c800..594273337ece1764ff38a0f05ba8e95f5c723bbe 100644
+--- a/xbmc/network/hadesweb/Channel.h
++++ b/xbmc/network/hadesweb/Channel.h
+@@ -98,6 +98,8 @@ public:
+   //! The time, in seconds since 1970, and when the video that plays began (0: none)
+   virtual int64_t Time() = 0;
+   virtual int64_t Watching() = 0;
++  //! There is somebody here for the files that phones send: with nobody, none is kept
++  virtual bool TakesFiles() { return true; }
+ };
+ 
+ //! Of one thread, the one that has the socket of the porter
+diff --git a/xbmc/network/hadesweb/Service.h b/xbmc/network/hadesweb/Service.h
+index bff366f0b9cd8038461e6c4cf0bf6fc4ae7d228b..8a8fd3420db0702a0c655fef13a7da3ed57edd63 100644
+--- a/xbmc/network/hadesweb/Service.h
++++ b/xbmc/network/hadesweb/Service.h
+@@ -45,6 +45,7 @@ public:
+   virtual void Log(const std::string& line) = 0;
+   //! The porter finds this one from now on: whoever answered the phones meanwhile is not needed (rescue/Rescue.cpp)
+   virtual void AtTheDoor() {}
++  virtual bool TakesFiles() { return true; }
+ };
+ 
+ /*!
+@@ -113,6 +114,7 @@ private:
+   void PhonesChanged() override { m_save = true; }
+   int64_t Time() override { return m_app.Time(); }
+   int64_t Watching() override { return m_app.Watching(); }
++  bool TakesFiles() override { return m_app.TakesFiles(); }
+ 
+   static constexpr size_t MOST_WAITING = 2 * 1024 * 1024; //!< bytes that the porter does not take
+ 
+diff --git a/xbmc/network/hadesweb/rescue/Rescue.cpp b/xbmc/network/hadesweb/rescue/Rescue.cpp
+index 696652c69afeafed4a16d418e534111bf95527ac..ad171c50853ada4f5e6c8b7941f607bc6d361042 100644
+--- a/xbmc/network/hadesweb/rescue/Rescue.cpp
++++ b/xbmc/network/hadesweb/rescue/Rescue.cpp
+@@ -115,6 +115,7 @@ private:
+     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+   }
+   int64_t Watching() override { return 0; }
++  bool TakesFiles() override { return false; } //!< (it has no use for one, and little memory)
+   void Look() override;
+   void Log(const std::string& line) override { std::fprintf(stderr, "hades-rescue: %s\n", line.c_str()); }
+ 
