@@ -31,13 +31,13 @@ HEAVY = re.compile(r'^(usr/lib/(kernel-overlays|kodi|hades-bdj|dri|firmware|gcon
 root = work + '/root'
 shutil.rmtree(root, ignore_errors=True)
 for folder, folders, files in os.walk(image):
-    short = os.path.relpath(folder, image)
-    short = '' if short == '.' else short + '/'
-    folders[:] = [d for d in folders if not HEAVY.match(short + d) or os.path.islink(folder + '/' + d)]
-    os.makedirs(root + '/' + short, exist_ok=True)
+    at = os.path.relpath(folder, image)
+    at = '' if at == '.' else at + '/'
+    folders[:] = [d for d in folders if not HEAVY.match(at + d) or os.path.islink(folder + '/' + d)]
+    os.makedirs(root + '/' + at, exist_ok=True)
     for f in files + [d for d in folders if os.path.islink(folder + '/' + d)]:
-        if not HEAVY.match(short + f):
-            shutil.copy2(folder + '/' + f, root + '/' + short + f, follow_symlinks=False)
+        if not HEAVY.match(at + f):
+            shutil.copy2(folder + '/' + f, root + '/' + at + f, follow_symlinks=False)
 units = root + '/usr/lib/systemd/system'
 for wants in os.listdir(units):  # nothing of LibreELEC's own starts by itself, but what mounts and udev
     if wants.endswith('.target.wants') and wants not in ('local-fs.target.wants', 'sockets.target.wants'):

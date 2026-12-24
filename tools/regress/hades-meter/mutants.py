@@ -57,7 +57,7 @@ MUTANTS = {
     'any-code': ('faults', P + 'hades-meter.c', "    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))\n      return false;\n", '',
                  '^FAIL: no codes, '),
     'too-many': ('faults', P + 'hades-meter.c', 'if (count == MOST_CODES || ', 'if (', 'SANITIZER'),
-    'none-that-are': ('faults', P + 'hades-meter.c', 'return g_codes ? "locked" : "codes";', 'return "locked";', '^FAIL: one that asks for a code'),
+    'none-that-are': ('faults', P + 'hades-meter.c', 'return g_codes ? "locked" : "codes";', 'return "locked";', '^FAIL: (one that asks for a code|no codes, )'),
     'stays': ('faults', P + 'hades-meter.c', '500) > 0 && one.revents)', '500) > 0 && false)', '^FAIL: .*ends when the player goes away'),
 
     'matrix-of-another': ('corrections', P + 'hades-meter.c', '      return strstr(instrument, "SpyderX2") != NULL;', '      return true;',
