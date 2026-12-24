@@ -336,9 +336,9 @@ busybox_of_image() {
 }
 
 # hades-verity of the tree $1, for this machine, into $2: its sums and its decisions run without the kernel of the image
-HADES_VERITY=packages/sysutils/hades-verity/src/hades-verity.c
+HADES_VERITY=packages/sysutils/hades-verity/src
 verity_here() {
-  rg_log $RG_W/logs/hades-verity.build.log gcc -O1 -Wall -Werror -o "$2" "$1/$HADES_VERITY"
+  rg_log $RG_W/logs/hades-verity.build.log gcc -O1 -Wall -Werror -o "$2" "$1/$HADES_VERITY/hades-verity.c"
 }
 
 # the menus that scripts/mkimage writes for the Generic image: the variables of the boot entries (from

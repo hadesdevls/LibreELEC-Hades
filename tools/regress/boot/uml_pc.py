@@ -122,7 +122,8 @@ class Lab:
         else:
             src = self.path(name + '.c')
             put(src, text)
-        run('gcc', '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-static', *flags, '-o', self.path(name), src)
+        run('gcc', '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-static', '-I' + os.path.join(self.tree, 'packages/sysutils/hades-verity/src'),
+            *flags, '-o', self.path(name), src)
         return self.path(name)
 
     def tool(self, name):

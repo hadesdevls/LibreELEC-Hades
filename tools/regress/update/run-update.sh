@@ -240,7 +240,7 @@ stage_init() {
   : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"
   bb=$REGRESS_LE_BUILD/initramfs/usr/bin/busybox
   [ -x "$bb" ] || { rg_item init FAILED "no busybox of the initramfs ($bb)"; return 1; }
-  rg_le_tree "$T" packages/sysutils/busybox/scripts/init packages/sysutils/hades-verity/src/hades-verity.c
+  rg_le_tree "$T" packages/sysutils/busybox/scripts/init packages/sysutils/hades-verity/src
   gcc -O2 -std=gnu11 -Wall -Wextra -Werror -o "$T/hades-verity" "$T/packages/sysutils/hades-verity/src/hades-verity.c" ||
     { rg_item init FAILED "hades-verity does not compile"; return 1; }
   git -C "$REGRESS_LE_GIT" show "$BEFORE:packages/sysutils/busybox/scripts/init" > "$T/init.before" ||
