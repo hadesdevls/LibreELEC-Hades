@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:32:33 +0000
+Subject: [PATCH] [Hades][Skin] Keep the selected source when Home shelves
+ change
+
+Losing the previous row can send focus to the menu just before Home
+selects the new source. The menu then clears that source on the next
+pass. Defer only the window's automatic fallback while Home moves to
+the new row. Let an explicit choice cancel the pending transfer even
+when the old row has already disappeared.
+
+Other windows keep the default behavior. Home still falls back when
+there is no usable target.
+
+Fixes: 52f01e0aaf28 ("[Hades][Skin] Let each profile choose its video sources on Home")
+---
+ xbmc/guilib/GUIWindow.cpp      | 2 +-
+ xbmc/guilib/GUIWindow.h        | 3 +++
+ xbmc/windows/GUIWindowHome.cpp | 5 ++++-
+ xbmc/windows/GUIWindowHome.h   | 1 +
+ xbmc/windows/HomeSources.cpp   | 8 ++++++++
+ 5 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index e6ac730f99d8be8ef57d6f5d1c575b97dbb10f6a..ea2cbe1b71c30d5f4809ad059fb66cf70be34a2b 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -426,7 +426,7 @@ void CGUIWindow::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregi
+     // and fallback to default control if not
+     CGUIControl* focusedControl = GetFocusedControl();
+     if (focusedControl && !focusedControl->CanFocus() &&
+-        focusedControl->GetID() != m_defaultControl)
++        focusedControl->GetID() != m_defaultControl && !DeferDefaultFocus(focusedControl->GetID()))
+       SET_CONTROL_FOCUS(m_defaultControl, 0);
+   }
+ }
+diff --git a/xbmc/guilib/GUIWindow.h b/xbmc/guilib/GUIWindow.h
+index cacf5e88099df838dce90e2eaeca4b2768db1de6..bf3f1428450fea2c10b00d06b817dc054374cb3a 100644
+--- a/xbmc/guilib/GUIWindow.h
++++ b/xbmc/guilib/GUIWindow.h
+@@ -225,6 +225,9 @@ public:
+ 
+   virtual void OnDeinitWindow(int nextWindowID);
+ protected:
++  //! Let a window finish a pending focus transfer when the old control disappears.
++  virtual bool DeferDefaultFocus(int /*previousControl*/) { return false; }
++
+   EVENT_RESULT OnMouseEvent(const CPoint& point, const KODI::MOUSE::CMouseEvent& event) override;
+ 
+   /*!
+diff --git a/xbmc/windows/GUIWindowHome.cpp b/xbmc/windows/GUIWindowHome.cpp
+index e2da761486d388c56985728b1124963091e2f8bd..37e2928ccbe2dcb501e5b7254ff110a1402766dc 100644
+--- a/xbmc/windows/GUIWindowHome.cpp
++++ b/xbmc/windows/GUIWindowHome.cpp
+@@ -183,8 +183,11 @@ bool CGUIWindowHome::OnMessage(CGUIMessage& message)
+ {
+   switch ( message.GetMessage() )
+   {
+-  case GUI_MSG_WINDOW_INIT:
+   case GUI_MSG_FOCUSED:
++    if (m_sourcePosition && message.GetSenderId() == GetID())
++      m_sourceFocus = 0; // The user moved before the scheduled focus change.
++    [[fallthrough]];
++  case GUI_MSG_WINDOW_INIT:
+     if (m_sourceReturn || !m_restoreItem.empty())
+       SourceMessage(message);
+     break;
+diff --git a/xbmc/windows/GUIWindowHome.h b/xbmc/windows/GUIWindowHome.h
+index 1be4d9f84ec6cba602fba14c92fabf8b2ff6d8a5..fa92d2e25411dd2a0edd043544d537a8c1c6b841 100644
+--- a/xbmc/windows/GUIWindowHome.h
++++ b/xbmc/windows/GUIWindowHome.h
+@@ -60,6 +60,7 @@ private:
+   void ClearSources(int nextWindowID = WINDOW_INVALID);
+   void ShowSource(size_t position, bool focus, const SourceReturn* back = nullptr);
+   void RestoreSourceItem();
++  bool DeferDefaultFocus(int previousControl) override;
+   bool CurrentSource() const;
+   void DetachSource();
+ 
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index 803701336cf7d2328644b2379dfdaf583d8677fd..4cca219d6eca2c26e1cc4bb861166d26a72c1321 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -596,6 +596,14 @@ void CGUIWindowHome::RestoreSourceItem()
+   OnMessage(focus);
+ }
+ 
++bool CGUIWindowHome::DeferDefaultFocus(int previousControl)
++{
++  // Visiting the menu during a row change queues its onfocus action,
++  // which would clear the new section after FrameMove selects it.
++  return m_sourcePosition &&
++         (m_sourceFocus || (previousControl == ID_ROW && GetFirstFocusableControl(ID_SOURCE)));
++}
++
+ void CGUIWindowHome::FrameMove()
+ {
+   if (m_sourcePosition && !CurrentSource())
