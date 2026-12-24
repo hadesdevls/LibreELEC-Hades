@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 13 Dec 2026 12:50:37 +0000
+Subject: [PATCH] [Bluray] Give every video stream of a disc its duration
+
+An episode that shares its playlist with others gets its own duration
+in place of the playlist's, and so does an unmatched episode whose
+playlist can't be all of it, from its scraped duration. A stack of
+discs gets the total of its discs' durations in place of the first
+disc's, when it is scanned and again when its playback stops. All of
+these were set on the best video stream only. Since "[Bluray] Report
+HDR10+ for discs", a Dolby Vision stream with HDR10+ is stored as two
+video streams, so the second kept the playlist's or the first disc's
+duration, which JSON-RPC and the NFO export then gave.
+
+CStreamDetails::SetAllVideoDurations() sets it on every video stream,
+for each of them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2cca63668470e45797d483f43ba2f363f7990c9c)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ .../application/ApplicationPlayerCallback.cpp |  7 +++---
+ xbmc/filesystem/DiscDirectoryHelper.cpp       |  6 ++---
+ .../test/TestDiscDirectoryHelper.cpp          | 22 ++++++++++++++++---
+ xbmc/utils/StreamDetails.cpp                  | 10 +++++++++
+ xbmc/utils/StreamDetails.h                    |  3 +++
+ xbmc/utils/test/TestStreamDetails.cpp         | 21 ++++++++++++++++++
+ xbmc/video/VideoInfoScanner.cpp               |  2 +-
+ 7 files changed, 60 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index 5765e2dcdb6c812886452ae81f787273d2d2b5a1..223758801dc0be95b1ee18781ef54953affbf0bf 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -381,10 +381,9 @@ void UpdateStackAndItem(const CFileItem& file,
+     }
+ 
+     // Also update video info tag with total time of the stack (as this is read for the library display)
+-    fileItem.GetVideoInfoTag()->m_streamDetails.SetVideoDuration(
+-        0, static_cast<int>(
+-               std::chrono::duration_cast<std::chrono::seconds>(stackHelper->GetStackTotalTime())
+-                   .count()));
++    fileItem.GetVideoInfoTag()->m_streamDetails.SetAllVideoDurations(static_cast<int>(
++        std::chrono::duration_cast<std::chrono::seconds>(stackHelper->GetStackTotalTime())
++            .count()));
+ 
+     // Update bookmark
+     if (!UpdateDiscStackBookmark(bookmark, file, stackHelper))
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.cpp b/xbmc/filesystem/DiscDirectoryHelper.cpp
+index 40b29c7f9a3c19b78e59f43561de234275e20c01..bb6cbffb5528cddca38fa2dadb13e25a9c5d8887 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/DiscDirectoryHelper.cpp
+@@ -2124,8 +2124,8 @@ void AddStreamDetails(const StreamDetailsProvider& getStreamDetails,
+ 
+   if (episodeDuration > 0ms)
+   {
+-    item.GetVideoInfoTag()->m_streamDetails.SetVideoDuration(
+-        0, static_cast<int>(episodeDuration.count() / 1000));
++    item.GetVideoInfoTag()->m_streamDetails.SetAllVideoDurations(
++        static_cast<int>(episodeDuration.count() / 1000));
+   }
+ }
+ } // namespace
+@@ -3894,7 +3894,7 @@ void ApplyPlaylistDetails(CFileItem& item,
+       // prefers the streamdetails duration, so a playlist duration that cannot be the episode's
+       // has to be replaced there too, not just left out of the one set below.
+       if (playlistDuration == PlaylistDuration::WHOLE_PLAYLIST && !discDurationDescribesItem)
+-        tag->m_streamDetails.SetVideoDuration(0, static_cast<int>(scrapedDuration));
++        tag->m_streamDetails.SetAllVideoDurations(static_cast<int>(scrapedDuration));
+     }
+ 
+     // Episode bookmarks. One already set was given explicitly - by an nfo, or by the user - where
+diff --git a/xbmc/filesystem/test/TestDiscDirectoryHelper.cpp b/xbmc/filesystem/test/TestDiscDirectoryHelper.cpp
+index 7b30994f864e92f7c8ef1cc9181427d4cde3d094..3ab432361e8445616d5693e48c4839c118edaa2f 100644
+--- a/xbmc/filesystem/test/TestDiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/test/TestDiscDirectoryHelper.cpp
+@@ -15,11 +15,13 @@
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/LanguageTag.h"
++#include "utils/StreamDetails.h"
+ #include "utils/StringUtils.h"
+ #include "video/Episode.h"
+ 
+ #include <array>
+ #include <chrono>
++#include <memory>
+ #include <numeric>
+ #include <ranges>
+ #include <set>
+@@ -2262,15 +2264,22 @@ TEST_F(TestDiscDirectoryHelper,
+         StringUtils::Format("bluray://test/BDMV/PLAYLIST/{:05}.mpls", playlist), false));
+   }
+ 
+-  // Describes the streams of a whole playlist, as CBlurayDirectory::SetStreamDetails does
++  // Describes the streams of a whole playlist, as CBlurayDirectory::SetStreamDetails does: here a
++  // Dolby Vision stream with HDR10+, whose second HDR type is a video stream of its own
+   CDiscDirectoryHelper helper{
+       [&playlists](unsigned int playlist, CFileItem& item)
+       {
+         VideoStreamInfo video;
+         video.valid = true;
++        video.hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
+         const auto duration{static_cast<int>(playlists.at(playlist).duration.count() / 1000)};
+-        item.GetVideoInfoTag()->m_streamDetails.SetStreams(
+-            video, duration, AudioStreamInfo{}, SubtitleStreamInfo{}, CStreamDetail::MEDIA);
++        CStreamDetails& details{item.GetVideoInfoTag()->m_streamDetails};
++        details.SetStreams(video, duration, AudioStreamInfo{}, SubtitleStreamInfo{},
++                           CStreamDetail::MEDIA);
++        auto alternate{std::make_unique<CStreamDetailVideo>(video, duration, CStreamDetail::MEDIA)};
++        alternate->m_strHdrType = "hdr10plus";
++        details.AddStream(alternate.get());
++        alternate.release();
+       }};
+ 
+   // Episode 17 has playlist 601 to itself, so runs for all of it. Episodes 18-21 share 602 and each
+@@ -2288,6 +2297,13 @@ TEST_F(TestDiscDirectoryHelper,
+         << "episode index " << episodeIndex;
+     EXPECT_EQ(tag->GetDuration(), static_cast<unsigned int>(EXPECTED_DURATIONS[episodeIndex]))
+         << "episode index " << episodeIndex;
++    // and so is every video stream's
++    ASSERT_EQ(tag->m_streamDetails.GetVideoStreamCount(), 2) << "episode index " << episodeIndex;
++    for (int stream = 1; stream <= 2; ++stream)
++    {
++      EXPECT_EQ(tag->m_streamDetails.GetVideoDuration(stream), EXPECTED_DURATIONS[episodeIndex])
++          << "episode index " << episodeIndex << ", video stream " << stream;
++    }
+   }
+ }
+ 
+diff --git a/xbmc/utils/StreamDetails.cpp b/xbmc/utils/StreamDetails.cpp
+index de64691efa5ef04e800bddab8dc85f8fa25ffbb2..525c70b311e55988f9b8e191703207fea614ed6a 100644
+--- a/xbmc/utils/StreamDetails.cpp
++++ b/xbmc/utils/StreamDetails.cpp
+@@ -554,6 +554,16 @@ void CStreamDetails::SetVideoDuration(int idx, const int duration)
+     item->m_iDuration = duration;
+ }
+ 
++void CStreamDetails::SetAllVideoDurations(int duration)
++{
++  std::unique_lock lock(m_critSection);
++  for (const auto& item : m_vecItems)
++  {
++    if (item->m_eType == CStreamDetail::VIDEO)
++      static_cast<CStreamDetailVideo&>(*item).m_iDuration = duration;
++  }
++}
++
+ std::string CStreamDetails::GetStereoMode(int idx) const
+ {
+   std::unique_lock lock(m_critSection);
+diff --git a/xbmc/utils/StreamDetails.h b/xbmc/utils/StreamDetails.h
+index 96efb32a7d9ba259fc30ca4ff428f7f77a9ab046..c8df59649ab058c15ff3aa15bd0ac37abdce34a0 100644
+--- a/xbmc/utils/StreamDetails.h
++++ b/xbmc/utils/StreamDetails.h
+@@ -282,6 +282,9 @@ public:
+   std::string GetVideoHdrDetail(int idx = 0) const;
+   int GetVideoDuration(int idx = 0) const;
+   void SetVideoDuration(int idx, const int duration);
++  //! Sets the duration of every video stream. A second HDR type is stored as a video stream of its
++  //! own, which setting the best stream's would leave as it was.
++  void SetAllVideoDurations(int duration);
+   std::string GetStereoMode(int idx = 0) const;
+   std::string GetVideoLanguage(int idx = 0) const;
+ 
+diff --git a/xbmc/utils/test/TestStreamDetails.cpp b/xbmc/utils/test/TestStreamDetails.cpp
+index 74ec43b8070601eb46d4fc3d1c1901db7ea4b027..0b6a3ad16c049b7ef102011e9240f0ec9f6a4f03 100644
+--- a/xbmc/utils/test/TestStreamDetails.cpp
++++ b/xbmc/utils/test/TestStreamDetails.cpp
+@@ -79,6 +79,27 @@ TEST(TestStreamDetails, General)
+   EXPECT_STREQ("left_right", a.GetStereoMode().c_str());
+ }
+ 
++TEST(TestStreamDetails, AllVideoDurationsAreThoseOfEveryVideoStream)
++{
++  // A Dolby Vision stream with HDR10+, whose second HDR type is a video stream of its own, as it
++  // is stored, and an audio stream
++  CStreamDetails details;
++  for (const char* hdrType : {"dolbyvision", "hdr10plus"})
++  {
++    auto* video = new CStreamDetailVideo();
++    video->m_iDuration = 5479;
++    video->m_strHdrType = hdrType;
++    details.AddStream(video);
++  }
++  details.AddStream(new CStreamDetailAudio());
++  details.DetermineBestStreams();
++
++  details.SetAllVideoDurations(1394);
++  ASSERT_EQ(2, details.GetVideoStreamCount());
++  EXPECT_EQ(1394, details.GetVideoDuration(1));
++  EXPECT_EQ(1394, details.GetVideoDuration(2));
++}
++
+ namespace
+ {
+ // Builds a CStreamDetails carrying the given audio streams and returns the codec of the one
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 53430deee1fea73a3937963232541293adedf391..913851a2bbfd206cc77220fde30ab830a673f11d 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -1284,7 +1284,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     if (knownDurations == paths.size())
+     {
+       if (totalDuration > 0)
+-        streamDetails.SetVideoDuration(0, totalDuration);
++        streamDetails.SetAllVideoDurations(totalDuration);
+ 
+       // Nfo streamdetails describe the stack as a whole, so they are what it keeps
+       if (!tag->HasNFOStreamDetails())
