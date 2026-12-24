@@ -681,7 +681,8 @@ static enum MHD_Result handle(void* cls, struct MHD_Connection* connection, cons
       ++g_exchange;
     r->exchange = g_exchange;
     const bool handed = to_kodi((uint8_t)r->kind, r->exchange, r->body, r->bodySize);
-    if (r->kind != STREAM && !g_asked) /* (a stream may have nothing to say) */
+    /* (a stream may have nothing to say. One that could not be handed counts: the queue is full, so nobody reads it) */
+    if (r->kind != STREAM && !g_asked)
       g_asked = now_ms();
     free(r->body); /* (a stream lasts for hours) */
     r->body = NULL;
@@ -865,8 +866,10 @@ static int serve(struct MHD_Daemon* daemon)
       say("the player does not answer");
       return 0;
     }
-    /* (the next one asks the player again) */
-    if (g_beside && !g_asked && now_ms() - began >= SECONDS_BESIDE * 1000)
+    /* (the next one asks the player again: best where nobody waits for anything, but whoever asks all the time does not
+       keep the others from it) */
+    const int64_t beside = now_ms() - began;
+    if (g_beside && beside >= SECONDS_BESIDE * 1000 && (!g_asked || beside >= 2 * SECONDS_BESIDE * 1000))
       return 0;
     struct pollfd fds[3 + MOST_CONNECTIONS] = {
         {g_kodi, POLLIN, 0}, {epoll->epoll_fd, POLLIN, 0}, {g_routes, POLLIN, 0}};
