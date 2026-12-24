@@ -10,6 +10,7 @@ player = xbmc / 'cores/VideoPlayer'
 renderer = player / 'VideoRenderers'
 gbm = xbmc / 'windowing/gbm'
 policy = (player / 'DVDCodecs/Video/DVPlaybackPolicy.h').read_text()
+way = (renderer / 'DVConversionWay.h').read_text()
 window = (gbm / 'WinSystemGbmGLESContext.cpp').read_text()
 gles = (renderer / 'LinuxRendererGLES.cpp').read_text()
 fields = (renderer / 'LinuxRendererGLES.h').read_text()
@@ -30,12 +31,15 @@ def function(src, signature):
 print(r'''
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using GLint = int;
 constexpr int FIELD_FULL = 0, GL_DRAW_FRAMEBUFFER_BINDING = 4;
@@ -65,6 +69,7 @@ static const char* RendererFailureReason(bool, const char* why) { return why; }
 print(between(policy, 'constexpr int CONVERSION_NOT_ASKED', '\n};') + '\n};')
 print(between(policy, 'struct ConversionPlace', '\n};') + '\n};')
 print(function(policy, 'inline ConversionPlace PlaceConversion('))
+print(between(way, 'inline bool RefusedAhead(', 'class CMenuPictures')[:-len('/*!')].rsplit('/*!', 1)[0])
 print(function(policy, 'constexpr bool ConversionShowsBase('))
 print(function(policy, 'constexpr bool ConversionRepeats('))
 print(r'''
@@ -218,6 +223,8 @@ static void Requests()
 print(function(bridge, 'bool SameView('))
 print(r'''
 struct dvbridge_gl_rect { int x, y, width, height; };
+struct dvbridge_gl_copy_form { float levels=0; int range=0; unsigned noise=0; };
+constexpr int DVBRIDGE_UPSCALE_OFF=0, LOGDEBUG=1;
 using pl_tex = unsigned*;
 struct CDVPlaybackInfo
 {
@@ -240,7 +247,7 @@ bool dvbridge_hdr10_mapping_same(const dvbridge_hdr10_mapping* a,const dvbridge_
 constexpr int DVBRIDGE_HDR10_TARGET_SDR=1;
 struct CDVBridgeGLES
 {
-  struct Layer { unsigned video=1; } base;
+  struct Layer { unsigned video=1; int view=0; } base;
   struct Meta { bool present=true; bool Data() const { return present; } } metadata;
   struct { bool hlg=false; int sdr=0, sdr_container=0; } plain;
   dvbridge_hdr10_mapping m_convertMapping;
@@ -266,6 +273,34 @@ struct CDVBridgeGLES
   unsigned ContentMappingVideo() const { return active; }
   void SamplePasses() { ++visits; }
   static bool dvbridge_render_reused(bool) { return false; }
+  // (3.0) drawn at once into the window: the renderer is told so for one picture, which leaves none in the texture
+  unsigned windowName=0, m_convertedAtOnce=0, m_convertedForRepeat=0, onceTried=0, released=0;
+  bool onceOK=true, toWindow=false;
+  std::atomic<unsigned> m_convertRefused{0};
+  enum { NOT_DRAWN };
+  void LogWhy(int, const char*) {}
+  pl_tex WrapOutput(unsigned, int, int) { return &windowName; }
+  void dvbridge_render_set_direct(bool, pl_tex) { toWindow=true; }
+  static bool dvbridge_render_refused(bool) { return false; }
+  static const char* dvbridge_render_not_drawn(bool) { return ""; }
+  static void dvbridge_renderer_recover(bool) {}
+  size_t dvbridge_render_hdr10_release(bool) { ++released; return 0; }
+  bool Render(unsigned serial)
+  {
+    const bool direct=std::exchange(toWindow,false);
+    onceTried+=direct;
+    if (!renderOK || (direct && !onceOK)) { whole=false; return false; }
+    whole=!direct;
+    (direct ? current : textureName)=serial ? serial : 9000;
+    return true;
+  }
+  bool dvbridge_gl_copier_put(bool, unsigned t, unsigned, int, int, const dvbridge_gl_rect*,
+                              const dvbridge_gl_rect*, bool, const dvbridge_gl_copy_form*)
+  {
+    ++copies;
+    if (copyOK) current=t;
+    return copyOK;
+  }
   pl_tex dvbridge_render_hdr10_last(bool) { return whole && textureName ? &textureName : nullptr; }
   unsigned pl_opengl_unwrap(int, pl_tex tex, void*, void*, void*) { return *tex; }
   bool dvbridge_gl_copy_moved(bool, unsigned t, unsigned, int, int, const dvbridge_gl_rect*,
@@ -278,6 +313,10 @@ struct CDVBridgeGLES
 ''')
 if '  void DiscardConvertedPicture()' in header:
     print(between(header,'  void DiscardConvertedPicture()', '\n  }')+'\n  }')
+print(between(header, '  dvbridge_gl_copy_form m_convertForm{};', '\n'))
+print(between(header, '  DVBRIDGE::CConversionWay m_convertWay;', '\n'))
+print('  unsigned int m_convertFramebuffer = 2;\n  bool m_convertAtOnce = false;\n  int m_convertCodes = 0;')
+print(function(bridge, 'bool CDVBridgeGLES::DrawConversion(').replace('CDVBridgeGLES::', ''))
 members = between(header, '  dvbridge_view m_convertView{};', '  unsigned int m_converted =')
 print(members.replace('  void RequestConversion(unsigned int video, ConversionPath path);', ''))
 if 'void CDVBridgeGLES::RequestConversion(' in bridge:
@@ -289,13 +328,12 @@ for name in ('PrepareConversion', 'PreparePlain'):
           (', uintptr_t epoch' if dv else '') + ')')
     print(between(code, '\n{\n', '  const CKeptGLState kept;'))
     print('  ++imports;\n  if (!importOK) return false;')
-    print('  if (!renderOK)\n  {\n    whole=false;')
+    print('  if (!DrawConversion(again, serial, width, height, [&] { return Render(serial); }))\n  {')
     # A failure past the import may leave no whole texture on the GPU.
     print(between(code, '  if (!drawn)\n  {', '    // Hades: why' if dv else '    LogWhy(')[len('  if (!drawn)\n  {'):])
     print('    return false;\n  }')
-    print('  whole=true; textureName=serial ? serial : 9000;')
     if dv:
-        print('  m_convertInfo = 9;')
+        print('  if (repeat) ++m_convertedForRepeat;\n  m_convertInfo = 9;')
         print(between(code, '    m_convertEpoch = epoch;', '    m_convertComposed'))
         print(between(code, '    m_convertView = view;', '    m_convertedFel'))
     else:
@@ -313,6 +351,8 @@ print(r'''
               : PreparePlain(viewport,widthOut,heightOut,n);
   }
   bool draw(bool dv, unsigned n) { return prepare(dv,n) && copy(); }
+  // (3.0) made as the pixels of the window, as SetConversionTarget() finds
+  void AtOnce() { m_convertCodes=2; m_convertWay.Restart(); }
   // The window's decision before copying the last complete picture.
   int rebuild(unsigned n, uintptr_t epoch, bool baseIsPicture)
   {
@@ -505,6 +545,65 @@ static void FirstPicture()
 }
 ''')
 
+# (3.0) A picture drawn at once into the window, with the functions of the bridge themselves
+print(r'''
+static void AtOnce()
+{
+  for (bool dv : {false,true})
+  {
+    const char* kind=dv ? "at once, rebuilt" : "at once, mapped";
+    {
+      CDVBridgeGLES r;
+      r.AtOnce();
+      bool ok=r.draw(dv,1) && !r.onceTried && r.copies==1 && r.current==1;
+      for(unsigned n=2;n<=300;++n) ok &= r.draw(dv,n) && r.current==n && r.m_convertDrawnNow;
+      Check(ok && r.copies==1 && r.onceTried==299 && r.released==1,kind,"the first through the texture, no copy after it");
+      Check(r.draw(dv,300) && !r.m_convertDrawnNow && r.imports==301 && r.copies==2 && r.current==300,kind,
+            "one shown again is drawn once more, into the texture");
+      ok=true;
+      for(unsigned i=0;i<50;++i) ok &= r.draw(dv,300) && r.imports==301;
+      Check(ok && r.copies==52,kind,"and a pause takes it from there");
+      const unsigned once=r.onceTried;
+      for(unsigned n=301;n<=330;++n) ok &= r.draw(dv,n) && r.current==n;
+      const bool kept=r.onceTried==once;
+      Check(ok && kept && r.draw(dv,331) && r.onceTried==once+1,kind,"thirty shown once each before the next at once");
+    }
+    {
+      CDVBridgeGLES r;
+      r.AtOnce();
+      bool ok=r.draw(dv,1) && r.draw(dv,2) && r.m_convertAtOnce;
+      r.importOK=false;
+      ok &= !r.prepare(dv,3) && !r.copy();
+      Check(ok && r.current==2,kind,"nothing is left of it to stand in for one that cannot be had");
+      r.importOK=true;
+      Check(r.draw(dv,3) && r.current==3,kind,"which is drawn as soon as it can be");
+      CDVBridgeGLES w;
+      w.AtOnce();
+      w.m_convertRefused=4;
+      ok=w.draw(dv,1) && w.draw(dv,2) && w.draw(dv,3);
+      w.importOK=false;
+      Check(ok && !w.onceTried && !w.prepare(dv,4) && w.copy() && w.current==3,kind,
+            "with a refused one ahead, the one before it is there");
+    }
+    {
+      CDVBridgeGLES r;
+      r.AtOnce();
+      r.onceOK=false;
+      bool ok=true;
+      for(unsigned n=1;n<=20;++n) ok &= r.draw(dv,n) && r.current==n;
+      Check(ok && r.onceTried==3 && r.copies==20,kind,"a GPU that cannot: the texture, and not tried after three");
+    }
+    {
+      CDVBridgeGLES r;
+      r.AtOnce();
+      bool ok=r.draw(dv,1) && r.prepare(dv,2);
+      r.m_convertFramebuffer=5;
+      Check(ok && !r.copy(),kind,"it is in no other framebuffer");
+    }
+  }
+}
+''')
+
 # The two client renderers attach the decoder's video even when a late
 # picture is drawn after the next title has begun.
 vaapi = (renderer / 'HwDecRender/RendererVAAPIGLES.cpp').read_text()
@@ -576,16 +675,23 @@ print(r'''
   int dvbridge_gl_copy_levels(unsigned target) { return target==6 ? 1023 : 0; }
   int m_copier=0;
   void dvbridge_gl_copier_code_bits(int, int) {}
+  // (kept as values or codes here: no form of the window)
+  DVBRIDGE::CConversionWay& m_convertWay=texture.m_convertWay;
+  bool& m_convertAtOnce=texture.m_convertAtOnce;
+  unsigned& m_convertFramebuffer=texture.m_convertFramebuffer;
+  dvbridge_gl_copy_form m_convertForm;
+  int m_convertWindowLevels=0;
+  struct { int method=0; } m_upscaler;
+  static bool dvbridge_gl_copier_form(int, int, bool, dvbridge_gl_copy_form*) { return false; }
+  static bool dvbridge_render_hdr10_form(dvbridge_renderer*, const dvbridge_gl_copy_form*, bool) { return false; }
 ''')
 target=function(bridge,'void CDVBridgeGLES::SetConversionTarget(')
-print(between(target,'void CDVBridgeGLES::SetConversionTarget(', '  CLog::Log(')
-      .replace('CDVBridgeGLES::',''))
-print(target[target.index('  m_convertCodes = codes;'):])
+print(target.replace('CDVBridgeGLES::',''))
 print(r'''
   void target(unsigned surface, bool limited=false)
   {
     graphics.hdr10_whole=texture.whole;
-    SetConversionTarget(surface,limited,10);
+    SetConversionTarget(surface,limited,10,true);
     texture.whole=graphics.hdr10_whole;
   }
 };
@@ -762,6 +868,7 @@ int main()
   Clients();
   ResetAndLoss();
   screen::SurfaceTests();
+  AtOnce();
   std::printf("First draw: %u checks, %u failed\n", checks, errors);
   return errors ? 1 : 0;
 }

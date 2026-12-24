@@ -1369,6 +1369,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       display_lut_loader-tsan) $CXX ${WERR:-} -Wshadow -fsanitize=thread -pthread -I $X $H/display_lut_loader_test.cpp -o $D/t ;;
       # (2.0: the MMR table of the composer where the GPU's compiler makes its program the lighter one; with the source)
       mmr_table_choice) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $H/mmr_table_choice_test.cpp -o $D/t ;;
+      # (3.0: when a picture that the bridge makes for the window is drawn at once into it)
+      conversion_way) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $H/conversion_way_test.cpp -o $D/t ;;
       lut_src) cp $H/lut_src_check.py $D/t ;;
       # (3.0: the picture by hand: what is kept of each display, and in the source its settings, words and hooks)
       display_values) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/byhand/display_values_test.cpp -o $D/t ;;
@@ -1869,7 +1871,7 @@ pass_re() {
     settings_resize*) echo '^[1-9][0-9]* checks, 0 failed' ;;
     resinplace) echo '^RES-IN-PLACE PASSED$' ;;
     vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|hdr_type|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
-    display_lut_loader|display_lut_loader-tsan|mmr_table_choice) echo '^PASSED$' ;;
+    display_lut_loader|display_lut_loader-tsan|mmr_table_choice|conversion_way) echo '^PASSED$' ;;
     lut_src) echo '^LUT-SRC PASSED$' ;;
     display_values|screen_shape) echo '^PASSED: 0 failed of ' ;;
     by_hand_src) echo '^BY-HAND-SRC PASSED$' ;;
@@ -2491,7 +2493,7 @@ echo "Kodi tree: $KT ($(rg_kodi_commit 2> /dev/null | cut -c1-12))"
 
 stage_existing() {
   check settings_resize vrr settings_resize-tsan vrr_gui vrr_video vrr_pacer display_modes display_lut exact_rate video_size     picture_timing \
-    content_type display_lut_loader display_lut_loader-tsan mmr_table_choice lut_src hdr_colour hdr_type hdr_type_src buffer_wait live_bitrate \
+    content_type display_lut_loader display_lut_loader-tsan mmr_table_choice conversion_way lut_src hdr_colour hdr_type hdr_type_src buffer_wait live_bitrate \
     disp_loss_order
   must_fail settings_resize-DOLD_RULE 11
   must_fail settings_resize-DIS_PLAYING_RULE 3
@@ -2509,7 +2511,7 @@ stage_existing() {
   # (the rule before: the window never started again; 3 of its 7 checks and the verdict line)
   must_fail live_bitrate-old-rule 4
   mutants settings_resize vrr vrr_gui vrr_video display_modes display_lut exact_rate video_size picture_timing content_type \
-    display_lut_loader mmr_table_choice lut_src
+    display_lut_loader mmr_table_choice conversion_way lut_src
   mutants_clean
 }
 stage_policy() {
@@ -2548,7 +2550,7 @@ hdr_frame_result() {
     hdr_frame) n=179; label="HDR frame" ;;
     hdr_tunnel) n=63; label="HDR tunnel" ;;
     dv_signal) n=14; label="DV signal" ;;
-    first_draw) n=160; label="First draw" ;;
+    first_draw) n=178; label="First draw" ;;
     *) echo "FAILED unknown output test $task"; return ;;
   esac
   if [[ ( $name = reference && $want != 0 ) || ( $name != reference && ! $want =~ ^[1-9][0-9]*$ ) ]] ||
@@ -2592,7 +2594,7 @@ hdr_frame_inventory() {
     hdr_frame) total=31 ;;
     hdr_tunnel) total=25 ;;
     dv_signal) total=4 ;;
-    first_draw) total=30 ;;
+    first_draw) total=32 ;;
     *) return 1 ;;
   esac
   LC_ALL=C awk -v task="$task" -v total="$total" '

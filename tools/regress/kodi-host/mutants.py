@@ -31,6 +31,7 @@ VS = 'xbmc/windowing/VideoSizeMode.h'
 KODI_OFFERED = '  return choice != OutputChoice::KODI || !BaseLayerIsNoPicture(profile, compatibility);'
 CS = 'xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h'
 CLKF = 'xbmc/cores/VideoPlayer/VideoRenderers/ClockFirst.h'
+CWAY = 'xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h'
 GC = 'xbmc/guilib/guiinfo/GUIControlsGUIInfo.cpp'
 CD = 'tools/dvbridge/dvbridge_gl_pack.c'
 CF = 'system/shaders/GLES/2.0/gles_yuv2rgb_chroma.frag'
@@ -1689,7 +1690,7 @@ MUTANTS = [
       {'limited_range': 3}),
     m('limited-range-bridge-ten', CD, [('c->code_bits = bits == 8 || bits == 12 ? bits : 0;', 'c->code_bits = 0 * bits;')],
       {'limited_range': 2}),
-    m('limited-range-bridge-black-ten', CD, [('copy_black(levels, range)', 'copy_black(levels, range != 0)')],
+    m('limited-range-bridge-black-ten', CD, [('copy_black(form.levels, form.range)', 'copy_black(form.levels, form.range != 0)')],
       {'limited_range': 1}),
     m('limited-range-gui-shader-eight', 'system/shaders/GLES/2.0/gles_shader_texture.frag',
       [('KODI_LIMITED_SCALE', '((235.0 - 16.0) / 255.0)'), ('KODI_LIMITED_BLACK', '(16.0 / 255.0)')],
@@ -3311,9 +3312,14 @@ MUTANTS = [
       [('    if (m_upscaleGiveUp.Drawn(drawn,',
         '    if (drawn != 0 && m_upscaleGiveUp.Drawn(drawn,')],
       {'first_draw': 1}),
+    m('first-draw-at-once-kept', 'xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp',
+      [('  if (repeat && !m_convertAtOnce)\n', '  if (repeat)\n', 2)], {'first_draw': 6}),
+    m('first-draw-at-once-elsewhere', 'xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp',
+      [('    if (!m_convertDrawn || framebuffer != m_convertFramebuffer || shiftX || shiftY)', '    if (!m_convertDrawn || shiftX || shiftY)')],
+      {'first_draw': 2}),
     m('first-draw-wrong-source', 'xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp',
-      [('  if (again && m_convertDrawn && m_convertPath == m_convertRequest)',
-        '  if (again && m_convertDrawn)', 2)],
+      [('  const bool repeat = again && m_convertDrawn && m_convertPath == m_convertRequest;',
+        '  const bool repeat = again && m_convertDrawn;', 2)],
       {'first_draw': 5}),
     m('first-draw-replace', 'xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp',
       [('  if (m_convertPath != m_convertRequest || (!m_convertDrawn && !m_convertCopied))',
@@ -3338,7 +3344,7 @@ MUTANTS = [
     m('first-draw-cold-base', 'xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp',
       [('  m_convertDrawn = again && m_convertDrawn;',
         '  m_convertDrawn = false;', 2)],
-      {'first_draw': 1}),
+      {'first_draw': 3}),
     m('first-draw-empty-retry', 'xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp',
       [('  if (again && m_convertDrawn && !metadata.Data())\n    return false;\n',
         '')],
@@ -3771,6 +3777,25 @@ MUTANTS = [
       [('    if (XMLUtils::GetBoolean(pElement, "dvmmrtable", m_videoDVMmrTable))\n      m_videoDVMmrTableAsked = true;\n',
         '    XMLUtils::GetBoolean(pElement, "dvmmrtable", m_videoDVMmrTable);\n    m_videoDVMmrTableAsked = true;\n')],
       {'mmr_table_choice': 2}),
+    # ---- Hades: a picture that the bridge makes for the window drawn at once into it (DVConversionWay.h)
+    m('conversion-way-repeats-at-once', CWAY, [('    m_keep = SETTLED;\n', '')], {'conversion_way': 4}),
+    m('conversion-way-refused-not-kept', CWAY, [(' && !refusedAhead && ', ' && ')], {'conversion_way': 2}),
+    m('conversion-way-refused-past-the-end', CWAY,
+      [('static_cast<int>(refused - serial) > 0', 'refused > serial')], {'conversion_way': 2}),
+    m('conversion-way-any-size', CWAY, [('static_cast<float>(shown) == 2.0f * size', 'shown > 0')], {'conversion_way': 4}),
+    m('conversion-way-between-pixels', CWAY, [('return whole(srcX0) && whole(srcY0) && ', 'return ')], {'conversion_way': 2}),
+    m('conversion-way-first-at-once', CWAY, [('  int m_keep = 1;\n', '  int m_keep = 0;\n')], {'conversion_way': 5}),
+    m('conversion-way-failures-forgotten', CWAY, [('    if (Usable())\n      m_failures = 0;', '    m_failures = 0;')],
+      {'conversion_way': 2}),
+    m('conversion-way-textures-never-go', CWAY, [('return m_direct == RELEASE;', 'return m_direct == 0;')], {'conversion_way': 2}),
+    m('menu-pictures-gone-under-a-menu', CWAY, [('  void Used() { m_idle = 0; }', '  void Used() {}')], {'conversion_way': 2}),
+    m('menu-pictures-gone-with-memory-left', CWAY, [('available > 0 && available < SCARCE', 'available < 4 * SCARCE')],
+      {'conversion_way': 3}),
+    m('conversion-way-refusal-not-told', EGLES_R, [('    CDVBridgeGLES::ConversionWillRefuse(serial);\n', '    ;\n')],
+      {'conversion_way': 2}),
+    m('conversion-way-measured-at-once', G + 'WinSystemGbmGLESContext.cpp',
+      [('ConversionOfWindow(layer, view, shiftX, shiftY) && !DVPlusMeasures());',
+        'ConversionOfWindow(layer, view, shiftX, shiftY));')], {'conversion_way': 2}),
     m('lut-read-on-render-thread-before', G + 'WinSystemGbmGLESContext.cpp',
       [('    const auto got = m_lutLoader->Want(slot, path, range);',
         '    std::string readWhy;\n    const auto read = ReadLutFile(path, range, readWhy);\n'
@@ -3991,9 +4016,9 @@ MUTANTS = [
       [('uniform highp samplerExternalOES m_samp0;', 'uniform samplerExternalOES m_samp0;')], {'precision_src': 1}),
     m('precision-filter-highp-always', 'system/shaders/GLES/2.0/gles_videofilter.frag',
       [('#if defined(GL_FRAGMENT_PRECISION_HIGH)\n', '#if 1\n')], {'precision_src': 1}),
-    m('dither-at-10-bits', CD, [('        const bool dither = (held == 255 || fewer) && c->noise;', '        const bool dither = held > 0 && c->noise;')],
+    m('dither-at-10-bits', CD, [('    form->noise = held == 255 || fewer ? c->noise : 0;', '    form->noise = held > 0 ? c->noise : 0;')],
       {'copy_dither': 1}),
-    m('dither-never', CD, [('        const bool dither = (held == 255 || fewer) && c->noise;', '        const bool dither = false;')], {'copy_dither': 3}),
+    m('dither-never', CD, [('    form->noise = held == 255 || fewer ? c->noise : 0;', '    form->noise = 0;')], {'copy_dither': 3}),
     # (2.0: the copy moved to the other eye of a split window)
     m('copy-moved-texel-wrong-way', CD, [('    "    p -= shift;\\n"\n', '    "    p += shift;\\n"\n')], {'copy_moved': 4}),
     m('copy-moved-cut-unmoved', CD, [('    const struct dvbridge_gl_rect *picture = &moved;', '    const struct dvbridge_gl_rect *picture = from;')],

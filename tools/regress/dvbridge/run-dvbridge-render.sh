@@ -32,9 +32,9 @@
 # mastered in standard output, its pixels and its level 1 block (stage brighter), HDR10 mapped scene by scene and the
 # trades a viewer can ask for (stage dtm), the picture drawn aside for Kodi's video analyser (stage scopeaside), a look
 # at the picture of a frame that goes out natively, composed or drawn aside (stage preview), how many passes draw a
-# frame of Dolby Vision, and that those left out change no byte (stage passes), the mapping to a display against the
-# same mapping in double precision (stage tonelight), and Dolby Vision at 1920x1080 for an output that has no
-# 3840x2160 (stage raster1080).
+# frame of Dolby Vision, and that those left out change no byte (stage passes), a picture for output as HDR10 or SDR
+# drawn at once into the window (stage atonce), the mapping to a display against the same mapping in double precision
+# (stage tonelight), and Dolby Vision at 1920x1080 for an output that has no 3840x2160 (stage raster1080).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -57,7 +57,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes plainchroma tonelight raster1080"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr hand stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes atonce plainchroma tonelight raster1080"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -3138,6 +3138,51 @@ dv;Dolby Vision: on, the same bytes
 key;HDR10, upright edges
 lp-crest;HDR10, a sine
 lp-codes;HDR10, upright edges
+M
+}
+
+# A picture for output as HDR10 or SDR made as the pixels of the window, kept and put there or drawn there at once,
+# against the bytes of a picture kept as values and copied (atonce_test.c, 3.0), with no number in what a texture or a
+# buffer leaves unwritten (rg_unwritten). Mutants: the threshold of the dither, the range, the order of the rows, what is
+# around the picture and a texture taken in another form must each fail the checks named, and no other. And the picture
+# that HDR over the tunnel is drawn over, let go and made again (what the tunnel packs as it is drawn: stage
+# tunnelpack). And a picture made larger after it is mapped, from level 1 of the step-down on: against the same in double
+# precision; mutants: so without the step-down too, another filter, a part of it taken as the whole, the level not said.
+stage_atonce() {
+  local K L F O v m file want count n o text u
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  [ -f "$DATA/p1200/meta.bin" ] || { rg_item atonce FAILED "no pictures (stage data)"; return 1; }
+  u=LD_PRELOAD=$(rg_unwritten) || { rg_item atonce FAILED "lib/unwritten.c does not build"; return 1; }
+  O=$RG_W/atonce; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/atonce_test.c" "$O/t" "$SRC" ||
+    { rg_item atonce FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/atonce.log" gpu nice -n 19 timeout 1800 env "$u" "$O/t" "$DATA/p1200"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/atonce.log" '^PASSED: 0 failed$')
+  rg_item atonce "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/atonce.log") checks"
+  while IFS=';' read -r m file want count text; do
+    if mutant "atonce-$m" "$TS/mut-atonce-$m.py" "$file" &&
+      rg_bridge "$RG_W/mut/atonce-$m" "$L" "$F" "$TS/atonce_test.c" "$O/$m" "$SRC"; then
+      rg_log "$O/$m.log" gpu nice -n 19 timeout 1800 env "$u" "$O/$m" "$DATA/p1200"
+      n=$(grep -a '^FAIL:' "$O/$m.log" | grep -a -c -E "^FAIL: ($want): ")
+      o=$(grep -a '^FAIL:' "$O/$m.log" | grep -a -c -v -E "^FAIL: ($want): ")
+      if [ "$n" = "$count" ] && [ "$o" = 0 ] && grep -a -q "^FAILED: $n failed$" "$O/$m.log"; then
+        rg_item "atonce-mutant-$m" PASSED "$text: caught, the $n checks that it must fail and no other"
+      else rg_item "atonce-mutant-$m" FAILED "$text: $n of the $count checks that it must fail, $o others"; fi
+    else rg_item "atonce-mutant-$m" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$O/$m" "$RG_W/mut/atonce-$m"
+  done <<'M'
+noise;dvbridge_render.c;.*eight-bits-.*;6;the threshold of the pixel beside
+range;dvbridge_render.c;.*limited.*|at-its-size-(put|at-once)|another-area;9;limited range drawn as full
+rows;dvbridge_render.c;.*-put|another-area|named;13;a picture kept with its rows the other way
+key;dvbridge_render.c;named;1;a texture taken for a picture of another form
+black;dvbridge_gl_pack.c;another-area;1;the black around it that of full range
+first;dvbridge_render.c;larger-.*-usual;2;mapped before it is made larger without the step-down
+filter;dvbridge_render.c;larger-.*-filter|mapped-first-lut-(put|at-once);4;made larger with another filter
+part;dvbridge_render.c;larger-.*-part;2;a part of the picture drawn as the whole of it
+ladder;dvbridge_render.c;larger-.*-ladder;2;the level that maps it first not said
+inuse;dvbridge_render.c;let-go;1;the picture of a frame with a menu over it let go while that frame is in it
+fails;dvbridge_render.c;larger-.*-filter;2;a GPU that fails at it: the usual order, in the same picture
 M
 }
 

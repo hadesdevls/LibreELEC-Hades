@@ -58,7 +58,7 @@ calls = re.findall(r'SetConversionTarget\(([^;]*)\);', ctx)
 own = [c for c in calls if c == 'into, limited, sdrAsHdr10 ? 10 : GetOutputCodeBits()']
 want(len(own) == 1 and 'const bool limited = !sdrAsHdr10 && UseLimitedColor();' in ctx,
      'the copy of an upscaled picture does not have the range and the bits of where it goes')
-want(len(calls) == 3 and all(re.search(r'UseLimitedColor\(\),\s*GetOutputCodeBits\(\)$', c) for c in calls if c not in own),
+want(len(calls) == 3 and all(re.search(r'UseLimitedColor\(\),\s*GetOutputCodeBits\(\)(?:,|$)', c) for c in calls if c not in own),
      'a copy of the Dolby Vision bridge does not have the bits of the output')
 bits = ctx[ctx.find('int CWinSystemGbmGLESContext::GetOutputCodeBits() const'):]
 bits = bits[:bits.find('\n}\n')]
