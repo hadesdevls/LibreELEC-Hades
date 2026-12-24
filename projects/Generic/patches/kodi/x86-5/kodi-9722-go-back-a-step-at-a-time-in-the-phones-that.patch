@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:28:37 +0000
+Subject: [PATCH] [Hades][Dialogs] Go back a step at a time in the phones that
+ were let in
+
+To give two phones another name, or to see that a permission had changed,
+the list had to be opened again from the settings each time: whatever was
+done in it, or left undone, closed all of it.
+
+Each step now goes back to the one before, on the same row and as it is
+after the change: from the keyboard to the phone, and from the phone to
+the list. The service does what it is asked in a thread of its own, so
+the list waits for that first, half a second at most.
+---
+ xbmc/dialogs/GUIDialogHadesPhone.cpp | 106 ++++++++++++++++-----------
+ xbmc/network/hadesweb/HadesWeb.cpp   |  12 +++
+ xbmc/network/hadesweb/HadesWeb.h     |   2 +
+ 3 files changed, 77 insertions(+), 43 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogHadesPhone.cpp b/xbmc/dialogs/GUIDialogHadesPhone.cpp
+index 99f47744178d5111f65bffa8fb50addcc6d1655b..887af595e71977f17273cc501f6caa0c1184ae7e 100644
+--- a/xbmc/dialogs/GUIDialogHadesPhone.cpp
++++ b/xbmc/dialogs/GUIDialogHadesPhone.cpp
+@@ -259,7 +259,8 @@ struct Row
+   std::string more;
+ };
+ 
+-int Choose(const std::string& heading, const std::vector<Row>& rows, int current = -1)
++//! \param current the one that it is now, with a mark; focused: where it begins, with none
++int Choose(const std::string& heading, const std::vector<Row>& rows, int current = -1, int focused = -1)
+ {
+   auto* dialog =
+       CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
+@@ -276,6 +277,8 @@ int Choose(const std::string& heading, const std::vector<Row>& rows, int current
+   }
+   if (current >= 0)
+     dialog->SetSelected(current);
++  if (focused >= 0)
++    dialog->SetFocusedRow(std::min(focused, static_cast<int>(rows.size()) - 1));
+   dialog->Open();
+   const int chosen = dialog->IsConfirmed() ? dialog->GetSelectedItem() : -1;
+   return chosen < static_cast<int>(rows.size()) ? chosen : -1;
+@@ -311,58 +314,75 @@ void ChangeLevel(const Phone& phone)
+   CHadesWeb::Get().SetLevel(phone.id, *level);
+ }
+ 
+-void Change(const Phone& phone)
++//! One of them, until whoever is there goes back to the list or the phone is not in it any longer
++void Change(const PhoneId& id)
+ {
+-  const std::string name = NameOf(phone.name);
+-  switch (Choose(name, {{Text(66330), CHadesWeb::LevelName(phone.level)}, {Text(118), name}, {Text(66332), Text(66337)}}))
++  for (int row = 0;;)
+   {
+-    case 0:
+-      return ChangeLevel(phone);
+-    case 1:
+-    {
+-      std::string text = phone.name;
+-      if (CGUIKeyboardFactory::ShowAndGetInput(text, CVariant{Text(118)}, false))
+-        CHadesWeb::Get().Rename(phone.id, text);
++    CHadesWeb::Get().Settle();
++    const std::vector<Phone> phones = CHadesWeb::Get().Phones();
++    const auto phone = std::ranges::find(phones, id, &Phone::id);
++    if (phone == phones.end())
+       return;
++    const std::string name = NameOf(phone->name);
++    row = Choose(name, {{Text(66330), CHadesWeb::LevelName(phone->level)}, {Text(118), name}, {Text(66332), Text(66337)}}, -1, row);
++    switch (row)
++    {
++      case 0:
++        ChangeLevel(*phone);
++        break;
++      case 1:
++      {
++        std::string text = phone->name;
++        if (CGUIKeyboardFactory::ShowAndGetInput(text, CVariant{Text(118)}, false))
++          CHadesWeb::Get().Rename(id, text);
++        break;
++      }
++      case 2:
++        CHadesWeb::Get().Remove(id);
++        return;
++      default:
++        return;
+     }
+-    case 2:
+-      CHadesWeb::Get().Remove(phone.id);
+-      return;
+-    default:
+-      return;
+   }
+ }
+ } // namespace
+ 
+ void CGUIDialogHadesPhone::ShowPhones()
+ {
+-  const std::vector<Phone> phones = CHadesWeb::Get().Phones();
+-  const std::vector<ActionKey> keys = CHadesWeb::Get().Keys();
+-  if (phones.empty() && keys.empty())
+-    return Toast(Text(66329));
+-  std::vector<Row> rows;
+-  for (const Phone& phone : phones)
+-    rows.push_back({NameOf(phone.name), About(phone)});
+-  for (const ActionKey& key : keys)
+-    rows.push_back({key.name, Text(66355)});
+-  if (rows.size() > 1)
+-    rows.push_back({Text(66333), Text(66357)});
+-  const size_t chosen = static_cast<size_t>(Choose(Text(66304), rows));
+-  if (chosen >= rows.size())
+-    return;
+-  if (chosen < phones.size())
+-    return Change(phones[chosen]);
+-  if (chosen - phones.size() < keys.size())
++  // (each step goes back to the one before it, as it is after what was changed)
++  for (int row = 0;;)
+   {
+-    const ActionKey& key = keys[chosen - phones.size()];
+-    if (CGUIDialogYesNo::ShowAndGetInput(CVariant{Text(66304)}, CVariant{StringUtils::Format(Text(66356), key.name)}))
+-      CHadesWeb::Get().RemoveKey(key.id);
+-    return;
++    CHadesWeb::Get().Settle();
++    const std::vector<Phone> phones = CHadesWeb::Get().Phones();
++    const std::vector<ActionKey> keys = CHadesWeb::Get().Keys();
++    if (phones.empty() && keys.empty())
++      return Toast(Text(66329));
++    std::vector<Row> rows;
++    for (const Phone& phone : phones)
++      rows.push_back({NameOf(phone.name), About(phone)});
++    for (const ActionKey& key : keys)
++      rows.push_back({key.name, Text(66355)});
++    if (rows.size() > 1)
++      rows.push_back({Text(66333), Text(66357)});
++    row = Choose(Text(66304), rows, -1, row);
++    if (row < 0)
++      return;
++    const auto chosen = static_cast<size_t>(row);
++    if (chosen < phones.size())
++      Change(phones[chosen].id);
++    else if (chosen - phones.size() < keys.size())
++    {
++      const ActionKey& key = keys[chosen - phones.size()];
++      if (CGUIDialogYesNo::ShowAndGetInput(CVariant{Text(66304)}, CVariant{StringUtils::Format(Text(66356), key.name)}))
++        CHadesWeb::Get().RemoveKey(key.id);
++    }
++    else if (CGUIDialogYesNo::ShowAndGetInput(CVariant{Text(66333)}, CVariant{Text(66338)}))
++    {
++      for (const Phone& phone : phones)
++        CHadesWeb::Get().Remove(phone.id);
++      for (const ActionKey& key : keys)
++        CHadesWeb::Get().RemoveKey(key.id);
++    }
+   }
+-  if (!CGUIDialogYesNo::ShowAndGetInput(CVariant{Text(66333)}, CVariant{Text(66338)}))
+-    return;
+-  for (const Phone& phone : phones)
+-    CHadesWeb::Get().Remove(phone.id);
+-  for (const ActionKey& key : keys)
+-    CHadesWeb::Get().RemoveKey(key.id);
+ }
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 1faf60e830abef99af85c832d82b40c84b208865..a167302360000ff22b6450e12660277aeeb2b701 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -44,6 +44,7 @@
+ #include "pvr/channels/PVRChannel.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "threads/Event.h"
+ #include "utils/PlaybackSummary.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+@@ -427,6 +428,17 @@ void CHadesWeb::CandidateGone()
+   ++m_meeting.serial;
+ }
+ 
++void CHadesWeb::Settle()
++{
++  if (!Running())
++    return;
++  // (the service saves the phones after what it was asked in one turn: the second is of the next one. It takes less than a
++  // millisecond; no longer than this, if it is being turned off)
++  auto done = std::make_shared<CEvent>();
++  m_service.Run([this, done](CChannel&, int64_t) { m_service.Run([done](CChannel&, int64_t) { done->Set(); }); });
++  done->Wait(std::chrono::milliseconds(500));
++}
++
+ CPhones CHadesWeb::Saved() const
+ {
+   std::string text;
+diff --git a/xbmc/network/hadesweb/HadesWeb.h b/xbmc/network/hadesweb/HadesWeb.h
+index b0ded28335c6a21a364d5c56e7151b2eb65fa0ac..3ebb36cb921727c5b5e3d7dd3552087ac5dbc64e 100644
+--- a/xbmc/network/hadesweb/HadesWeb.h
++++ b/xbmc/network/hadesweb/HadesWeb.h
+@@ -58,6 +58,8 @@ public:
+   void Answer(std::optional<HADESWEB::Level> level);
+   Meeting Now() const;
+ 
++  //! Until what was asked before is done and Phones() has it, for whoever shows them after changing one
++  void Settle();
+   std::vector<HADESWEB::Phone> Phones() const;
+   void Remove(const HADESWEB::PhoneId& id);
+   void SetLevel(const HADESWEB::PhoneId& id, HADESWEB::Level level);
