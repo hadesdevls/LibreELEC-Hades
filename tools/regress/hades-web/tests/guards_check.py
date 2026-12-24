@@ -99,5 +99,11 @@ check(window.get('FrameMove', '').lstrip().startswith('LookAtTheNetwork();') and
       re.search(r'if \(m_address\.empty\(\)\)\s*CHadesWeb::Get\(\)\.CloseWindow\(\);', window.get('Begin', '')),
       'code: it is of the network that there is')
 
+# That a phone was let in: the TV does not go on saying it over what the phone does, nor keeps its keys from it
+perform = functions('xbmc/network/hadesweb/HadesWeb.cpp')['CHadesWeb::Perform'][0][1]
+check(re.search(r'if \(May\(level, order\.op\) && !OnlyLooks\(order\.op\)\)\s*PutAwayNotice\(\);\s*'
+                r'const std::vector<InFront> front = InFrontNow\(\);', perform),
+      'notice: the first order of a phone puts it away, before what is in front is looked at')
+
 print(f'{"FAILED" if failed else "PASSED"}: {failed} failed of {total} checks')
 sys.exit(failed != 0)

@@ -44,6 +44,7 @@ MUTANTS = {
                        '^FAIL: settings: only a copy'),
     'timer-stopping': ('guards', H + 'WebFilm.cpp', 'g_tick->Stop(true)', 'g_tick->Stop(false)', '^FAIL: timers: '),
     'locked-videos': ('guards', H + 'WebLibrary.cpp', '  if (Locked())\n', '  if (false)\n', '^FAIL: library: '),
+    'notice-stays': ('guards', H + 'HadesWeb.cpp', '    PutAwayNotice();\n', '    ;\n', '^FAIL: notice: '),
     'code-of-before': ('guards', 'xbmc/dialogs/GUIDialogHadesPhone.cpp', '  LookAtTheNetwork();\n  if (', '  if (', '^FAIL: code: '),
     'guest-forever': ('core', H + 'Phones.cpp', '(guest ? GUEST_LASTS : UNUSED_LASTS)', 'UNUSED_LASTS', '^FAIL: end: a guest'),
     'mid-film': ('core', H + 'Phones.cpp', 'watching >= CLOCK_IS_SET && watching <= now ? watching : now', 'now',
