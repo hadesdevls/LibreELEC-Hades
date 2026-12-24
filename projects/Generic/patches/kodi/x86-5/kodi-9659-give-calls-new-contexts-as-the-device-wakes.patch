@@ -1,0 +1,505 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 3 Dec 2026 18:24:16 +0000
+Subject: [PATCH] [posix][smb] Give calls new contexts as the device wakes from
+ sleep.
+
+Kodi closes its SMB connections as the device goes to sleep
+(CloseNetworkShares()), but a library scan may go on making connections
+while it sleeps, as on an Android phone whose screen went off, and those
+die with the network. The first call on each after waking found that out
+only by waiting for libsmbclient's timeout.
+
+CSMB::Reset(), run as the device wakes (CPowerManager::OnWake()),
+before it waits for the network, as calls go on meanwhile, retires every
+context at once, so calls get new ones. It runs on a job of its own,
+not on the thread waking, the UI's: a checkout making a context holds
+the pool's lock while it waits for a call under way, which on a
+connection that died lasts until the call times out. Those without
+users close on a job for each server, on a worker of its own, as logging
+off a dead connection waits for the timeout too, which would hold up the
+other servers' closes: CSmbContextPool::RetireAll() hands them back,
+taken out as the others are retired, so that none released meanwhile
+closes on the thread resetting. Those in use, as a file open across the
+sleep, close as their users release them.
+
+Until each of those without users is closed, it counts as closing, as
+an idle context the maintenance job closes does: a checkout for a server
+left with no contexts waits for it, up to two seconds, as a server that
+takes one session at a time would refuse a new session while the old one
+logs off. CSMB::Deinit(), which CloseNetworkShares() calls as the device
+goes to sleep, closes its contexts the same way, there and then.
+
+Tests: against a real server, calls getting new contexts after a reset
+while a file open on an old one reads on (TestSMBServer); the contexts
+without users handed back to close, and a checkout waiting while one
+closes (TestSmbContextPool); checkouts after a reset or a Deinit()
+waiting no longer than the closes (TestSMBContexts).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 424cc68d257c50b0fbe0c9d6ecb891c7e567fec2)
+
+Hades: the client is told of the sleep before the shares are closed, and
+of the wake after its contexts are reset.
+---
+ .../posix/filesystem/SMBContextPool.cpp       | 29 +++++---
+ .../posix/filesystem/SMBContextPool.h         | 18 +++--
+ xbmc/platform/posix/filesystem/SMBFile.cpp    | 67 ++++++++++++++++---
+ xbmc/platform/posix/filesystem/SMBFile.h      | 16 ++++-
+ .../filesystem/test/TestSMBContextPool.cpp    | 63 +++++++++++++++++
+ .../posix/filesystem/test/TestSMBFile.cpp     | 19 ++++++
+ .../posix/filesystem/test/TestSMBServer.cpp   | 41 ++++++++++++
+ xbmc/powermanagement/PowerManager.cpp         | 10 +++
+ 8 files changed, 239 insertions(+), 24 deletions(-)
+
+diff --git a/xbmc/platform/posix/filesystem/SMBContextPool.cpp b/xbmc/platform/posix/filesystem/SMBContextPool.cpp
+index f8f8d654f8c42639b30292008f2be2873feab37d..4e5736934a68b520ea9112597c5533c3649bf798 100644
+--- a/xbmc/platform/posix/filesystem/SMBContextPool.cpp
++++ b/xbmc/platform/posix/filesystem/SMBContextPool.cpp
+@@ -58,11 +58,7 @@ CSmbContextLease& CSmbContextLease::operator=(CSmbContextLease&& other) noexcept
+ void CSmbContextLease::Reset()
+ {
+   if (m_context)
+-  {
+-    // the pool may hold the last other reference, so this one goes after it has let go
+-    std::shared_ptr<CSmbContext> context = std::move(m_context);
+-    m_pool->Release(*context);
+-  }
++    m_pool->Release(std::move(m_context));
+ }
+ 
+ CSmbContextLease CSmbContextPool::Checkout(const std::string& key,
+@@ -122,11 +118,17 @@ CSmbContextLease CSmbContextPool::Checkout(const std::string& key,
+   return CSmbContextLease(*this, std::move(context));
+ }
+ 
+-void CSmbContextPool::Release(CSmbContext& context)
++void CSmbContextPool::Release(std::shared_ptr<CSmbContext> lease)
+ {
+   std::shared_ptr<CSmbContext> retired; // closed after m_lock is released
+   std::unique_lock lock(m_lock);
+ 
++  // The lease's reference goes now, under m_lock, never the last: a context with users is in
++  // m_contexts or m_retired. A context taken for unused once it has none, as RetireAll(true) may
++  // take it, then closes as its taker lets go of it, before the taker reports it closed (Closed()),
++  // not as the lease would after.
++  CSmbContext& context = *lease;
++  lease.reset();
+   // the time it is kept unused for runs from its last use
+   context.m_lastUsed = std::chrono::steady_clock::now();
+   if (--context.m_users > 0 || !context.m_retired)
+@@ -237,9 +239,11 @@ std::shared_ptr<CSmbContext> CSmbContextPool::LeastUsedConfirmed(
+   return leastUsed;
+ }
+ 
+-void CSmbContextPool::RetireAll()
++std::vector<std::shared_ptr<CSmbContext>> CSmbContextPool::RetireAll(bool countClosing)
+ {
+-  decltype(m_contexts) contexts; // the unused ones are closed after m_lock is released
++  // closed by the caller, after m_lock is released
++  std::vector<std::shared_ptr<CSmbContext>> unused;
++  decltype(m_contexts) contexts;
+   std::unique_lock lock(m_lock);
+   contexts.swap(m_contexts);
+   m_limits.clear();
+@@ -250,9 +254,18 @@ void CSmbContextPool::RetireAll()
+     {
+       context->m_retired = true;
+       if (context->m_users > 0)
++      {
+         m_retired.push_back(std::move(context));
++      }
++      else
++      {
++        if (countClosing)
++          ++m_closing[entry.first];
++        unused.push_back(std::move(context));
++      }
+     }
+   }
++  return unused;
+ }
+ 
+ bool CSmbContextPool::HasExpired(TimePoint now) const
+diff --git a/xbmc/platform/posix/filesystem/SMBContextPool.h b/xbmc/platform/posix/filesystem/SMBContextPool.h
+index f142aff4ed359ff2ae570d9d5b326fd992d3c308..a29f165771843e424782bd7fc983b5734a92db94 100644
+--- a/xbmc/platform/posix/filesystem/SMBContextPool.h
++++ b/xbmc/platform/posix/filesystem/SMBContextPool.h
+@@ -122,8 +122,14 @@ public:
+ 
+   //! \brief Stops handing a context out. It is closed once its last user releases it.
+   void Retire(const CSmbContext& context);
+-  //! \brief Retires every context
+-  void RetireAll();
++  /*!
++   \brief Retires every context. Those in use are closed as their last users release them.
++   \param countClosing where true, each context handed back is counted as closing, as
++   TakeOneUnused() counts one, until the caller reports it Closed(): meanwhile a checkout for a
++   server left with no contexts waits for them, up to CLOSE_WAIT
++   \return those without users, taken out as the others are retired, for the caller to close
++   */
++  std::vector<std::shared_ptr<CSmbContext>> RetireAll(bool countClosing = false);
+ 
+   /*!
+    \brief Retires a context its server wouldn't take, as a server does that limits its sessions,
+@@ -156,7 +162,7 @@ public:
+    a new one while the old one logs off.
+    */
+   std::shared_ptr<CSmbContext> TakeOneUnused(TimePoint now);
+-  //! \brief A context of key's that TakeOneUnused() took out has been closed
++  //! \brief A context of key's that TakeOneUnused() or RetireAll(true) took out has been closed
+   void Closed(const std::string& key);
+   //! \brief The checkouts waiting for a context to close, as tests wait for
+   size_t WaitingForClose() const;
+@@ -172,7 +178,9 @@ public:
+ 
+ private:
+   friend class CSmbContextLease;
+-  void Release(CSmbContext& context);
++  //! A lease lets go of its context, and of its reference to it under m_lock, so that a context
++  //! taken for unused from then on, as by RetireAll(), is held by its taker alone
++  void Release(std::shared_ptr<CSmbContext> lease);
+   //! The confirmed context with the fewest users, the oldest of those with as few, if any
+   static std::shared_ptr<CSmbContext> LeastUsedConfirmed(
+       const std::vector<std::shared_ptr<CSmbContext>>& contexts);
+@@ -180,7 +188,7 @@ private:
+   mutable CCriticalSection m_lock;
+   // server -> contexts, oldest first
+   std::map<std::string, std::vector<std::shared_ptr<CSmbContext>>> m_contexts;
+-  // server -> its contexts TakeOneUnused() took out that aren't closed yet
++  // server -> its contexts TakeOneUnused() or RetireAll(true) took out that aren't closed yet
+   std::map<std::string, unsigned int> m_closing;
+   size_t m_waitingForClose = 0;
+   XbmcThreads::ConditionVariable m_closed;
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.cpp b/xbmc/platform/posix/filesystem/SMBFile.cpp
+index 46dd97cd858853140176742b5b4c6e57c67dab21..6632d42737159799c39032a4034c25bc0f50d1d5 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/SMBFile.cpp
+@@ -454,7 +454,7 @@ public:
+   const std::shared_ptr<CServerBudget> m_budget;
+   SMBCCTX* const m_context;
+   // the context whose lock every call on m_context holds, set as it is made
+-  CCriticalSection* m_owner{nullptr};
++  CSmbContext* m_owner{nullptr};
+   // a connection the call on the context reserved and hasn't made yet, under the owner's lock
+   bool m_reserved{false};
+   // calls on other contexts evicting from this one, under the budget's lock: it isn't freed
+@@ -574,6 +574,15 @@ bool EvictIdle(SMBCCTX* c, bool keepCallUses)
+   return false;
+ }
+ 
++// Whether a call on another of the server's contexts that needs room may evict from cache's. Not
++// once the context is retired, as every one is by a reset as the device wakes from sleep: it closes
++// on a job, and evicting a connection of its that died in sleep would hold up the call for
++// libsmbclient's timeout, which the reset spares calls.
++bool Evictable(const CServerCache& cache)
++{
++  return cache.m_owner && !cache.m_owner->IsRetired();
++}
++
+ // Evicts an idle connection of another of the server's contexts than cache's, one not in a call,
+ // and sets busy where one was in a call, as in a read, write or seek, which may leave one idle.
+ // The budget's lock is let go while the connection closes, a network call, so that a server that
+@@ -591,7 +600,7 @@ bool EvictIdleOfAnother(const CServerCache& cache, bool& busy)
+       std::lock_guard<std::mutex> lock(budget.m_lock);
+       for (CServerCache* candidate : budget.m_caches)
+       {
+-        if (candidate == &cache || !candidate->m_owner ||
++        if (candidate == &cache || !Evictable(*candidate) ||
+             std::ranges::find(tried, candidate) != tried.end())
+           continue;
+         tried.push_back(candidate);
+@@ -631,12 +640,13 @@ bool EvictIdleOfAnother(const CServerCache& cache, bool& busy)
+ // connection first, one of the context's own, else one of another of
+ // the server's contexts; where there is none, as where every one has
+ // a file open on it, connects all the same. It waits for one, up to
+-// MAKE_ROOM_TIMEOUT, only while another of the server's contexts is in
+-// a call, which then is a read, write or seek of a file open on it
+-// that may leave a connection idle: every other call, a close too,
+-// takes its turn after this one (CSMB::Call()), so none can let a
+-// connection go meanwhile, and a call waiting for its turn holds no
+-// lock of its context. A call can't be failed from here, and waiting
++// MAKE_ROOM_TIMEOUT, only while another of the server's contexts it
++// may evict from (Evictable()) is in a call, which then is a read,
++// write or seek of a file open on it that may leave a connection
++// idle: every other call, a close too, takes its turn after this one
++// (CSMB::Call()), so none can let a connection go meanwhile, and a
++// call waiting for its turn holds no lock of its context. A call
++// can't be failed from here, and waiting
+ // without end could hold up the UI thread. A connection over the
+ // budget so serves a call made while every one the server had was in
+ // use, by a file open on it or by a call under way on its context; the
+@@ -920,8 +930,45 @@ CSMB::~CSMB()
+ 
+ void CSMB::Deinit()
+ {
+-  // The contexts without users are closed now, the others as their last user releases them
+-  m_pool.RetireAll();
++  // The contexts without users are closed now, the others as their last user releases them. A
++  // server that takes one session at a time would refuse a new one while an old one logs off, so a
++  // checkout waits for those closes as for an idle context's.
++  CloseRetired(m_pool.RetireAll(true));
++}
++
++void CSMB::Reset()
++{
++  // the unused ones, to close on a job, are taken out as the others are retired, so that none
++  // released meanwhile closes on this thread, and counted as closing, as Deinit() has them
++  std::vector<std::shared_ptr<CSmbContext>> unused = m_pool.RetireAll(true);
++  CLog::Log(LOGDEBUG, "SMB: Calls get new contexts, {} unused ones close", unused.size());
++  if (unused.empty())
++    return;
++  const auto jobManager = CServiceBroker::GetJobManager();
++  if (!jobManager)
++  {
++    CloseRetired(std::move(unused));
++    return;
++  }
++  // A job for each server, each on a worker of its own, as the lower priorities share a few: logging
++  // off a dead connection waits for its timeout, which would hold up the other servers' closes, and
++  // a checkout for those servers waiting for them
++  std::map<std::string, std::vector<std::shared_ptr<CSmbContext>>> servers;
++  for (std::shared_ptr<CSmbContext>& context : unused)
++    servers[context->GetKey()].push_back(std::move(context));
++  for (auto& server : servers)
++    jobManager->Submit([this, contexts = std::move(server.second)]() mutable
++                       { CloseRetired(std::move(contexts)); }, CJob::PRIORITY_DEDICATED);
++}
++
++void CSMB::CloseRetired(std::vector<std::shared_ptr<CSmbContext>> contexts)
++{
++  for (std::shared_ptr<CSmbContext>& context : contexts)
++  {
++    const std::string key = context->GetKey();
++    context.reset();
++    m_pool.Closed(key);
++  }
+ }
+ 
+ std::string CSMB::GetServerKey(const CURL& url)
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.h b/xbmc/platform/posix/filesystem/SMBFile.h
+index c52f089b61e3d824800b0239f79969371dca4dfe..4fd5bf4dc639df114e3e430f95e061e7d9a6700e 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.h
++++ b/xbmc/platform/posix/filesystem/SMBFile.h
+@@ -60,8 +60,19 @@ class CSMB : public CCriticalSection, public CPowerState
+ public:
+   CSMB();
+   ~CSMB();
+-  //! \brief Closes every context once its users have released it
++  /*!
++   \brief Closes every context: those without users now, those in use once their users have
++   released them. Until each of the former is closed, a checkout for its server, where the server
++   has no other context, waits for it, as for an idle one (CSmbContextPool::CLOSE_WAIT).
++   */
+   void Deinit();
++  /*!
++   \brief Gives calls new contexts from now on, as after the device woke from sleep, when the
++   connections of those it had may have died with the network. Those in use close as their users
++   release them, the others on a job for each server, as logging off a dead connection waits for its
++   timeout; a checkout waits for those as Deinit() has it.
++   */
++  void Reset();
+   //! \brief Closes the contexts that have been unused for long enough, on a job
+   void CheckIfIdle();
+ 
+@@ -133,6 +144,9 @@ private:
+   //! A read, write or seek made beside other calls has ended
+   void EndCallBeside();
+   void CloseIdleContexts();
++  //! Closes the contexts CSmbContextPool::RetireAll(true) handed back, one at a time, reporting each
++  //! closed to the pool
++  void CloseRetired(std::vector<std::shared_ptr<CSmbContext>> contexts);
+   std::shared_ptr<CSmbContext> NewContext(const std::string& key);
+   //! Whether context's server takes it, as a session of its own, on url's share; where not, error
+   //! is set to the call's errno
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp b/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp
+index a92aee61201a7b343c234ce74f8481e03563a60e..4c1f658e1de2a4053217c7dbf2188a6379e0176e 100644
+--- a/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp
++++ b/xbmc/platform/posix/filesystem/test/TestSMBContextPool.cpp
+@@ -267,6 +267,69 @@ TEST_F(TestSmbContextPool, RetiringAllClosesTheUnusedAndKeepsTheUsed)
+   EXPECT_TRUE(created[0].expired());
+ }
+ 
++// As the device wakes from sleep: the contexts without users are handed back, to be closed on a job,
++// taken out as the others are retired
++TEST_F(TestSmbContextPool, RetiringAllHandsTheUnusedBackToClose)
++{
++  std::vector<std::weak_ptr<CSmbContext>> created;
++  const auto create = [&created]
++  {
++    auto context = std::make_shared<CSmbContext>(KEY, nullptr);
++    created.push_back(context);
++    return context;
++  };
++
++  CSmbContextLease used = m_pool.Checkout(KEY, 2, create);
++  m_pool.Checkout(KEY, 2, create).Reset();
++  ASSERT_EQ(2u, created.size());
++
++  std::vector<std::shared_ptr<CSmbContext>> unused = m_pool.RetireAll();
++  ASSERT_EQ(1u, unused.size());
++  EXPECT_EQ(created[1].lock(), unused.front());
++  EXPECT_TRUE(unused.front()->IsRetired());
++  EXPECT_EQ(0u, m_pool.Count(KEY));
++  unused.clear();
++  EXPECT_TRUE(created[1].expired());
++
++  EXPECT_FALSE(created[0].expired());
++  used.Reset();
++  EXPECT_TRUE(created[0].expired());
++}
++
++// As the device goes to sleep or wakes: a server that takes one session at a time would refuse a new
++// one while a context retired with the others logs off
++TEST_F(TestSmbContextPool, ACheckoutWaitsWhileAContextRetiredWithTheOthersCloses)
++{
++  Checkout().Reset();
++  std::vector<std::shared_ptr<CSmbContext>> closing = m_pool.RetireAll(true);
++  ASSERT_EQ(1u, closing.size());
++
++  std::atomic<bool> closed{false};
++  std::atomic<bool> madeOnceClosed{false};
++  std::thread checkout(
++      [this, &closed, &madeOnceClosed]
++      {
++        const CSmbContextLease lease =
++            m_pool.Checkout(KEY, MAX_CONTEXTS,
++                            [&closed, &madeOnceClosed]
++                            {
++                              madeOnceClosed = closed.load();
++                              return std::make_shared<CSmbContext>(KEY, nullptr);
++                            });
++      });
++  // the checkout is waiting for the close before it is reported
++  const auto deadline = std::chrono::steady_clock::now() + 1s;
++  while (m_pool.WaitingForClose() == 0 && std::chrono::steady_clock::now() < deadline)
++    std::this_thread::sleep_for(1ms);
++  const bool waiting = m_pool.WaitingForClose() == 1;
++  closing.clear();
++  closed = true;
++  m_pool.Closed(KEY);
++  checkout.join();
++  EXPECT_TRUE(waiting);
++  EXPECT_TRUE(madeOnceClosed);
++}
++
+ // The idle check runs on the UI thread
+ TEST_F(TestSmbContextPool, AnIdleCheckDoesntWaitForAContextBeingMade)
+ {
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp b/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp
+index c25b1eb755c14026ff570e7b249a2ec5c1625b73..09b60c9004d9ec372db9722ba457419b069ac4a4 100644
+--- a/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/test/TestSMBFile.cpp
+@@ -1099,6 +1099,25 @@ TEST(TestSMBConnectionError, AConnectionTheServerRefusesOrClosesIsItsAnswer)
+     EXPECT_FALSE(CSMB::IsConnectionError(error)) << error;
+ }
+ 
++// Deinit() and Reset() close the contexts without users, a checkout for their server waiting for
++// those closes: no longer than they take
++TEST(TestSMBContexts, ThoseClosedAsAllAreRetiredHoldUpACheckoutOnlyUntilClosed)
++{
++  smb.Deinit();
++  for (const bool reset : {false, true})
++  {
++    ASSERT_TRUE(smb.GetContext(CURL{"smb://retiredone/share/"})) << reset;
++    const auto start = std::chrono::steady_clock::now();
++    if (reset)
++      smb.Reset();
++    else
++      smb.Deinit();
++    EXPECT_TRUE(smb.GetContext(CURL{"smb://retiredone/share/"})) << reset;
++    EXPECT_LT(std::chrono::steady_clock::now() - start, CSmbContextPool::CLOSE_WAIT) << reset;
++  }
++  smb.Deinit();
++}
++
+ TEST(TestSMBServerKey, AnIPv6AddressIsntTakenWithItsPortForAnother)
+ {
+   EXPECT_EQ("[2001:db8::1]:4450", CSMB::GetServerKey(CURL{"smb://[2001:db8::1]:4450/share/"}));
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp b/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp
+index dff09c2d585aa8a6bcecfd81fdc7995cecf16cce..c23049dd2b07bf5a34242dbc879b9f3fd902d337 100644
+--- a/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp
++++ b/xbmc/platform/posix/filesystem/test/TestSMBServer.cpp
+@@ -199,6 +199,23 @@ TEST_F(TestSMBServer, AFolderWrittenIsListedStatedAndReadBack)
+   EXPECT_FALSE(missing.Exists(CURL{URIUtils::AddFileToFolder(m_folder, "missing.bin")}));
+ }
+ 
++// As the device wakes from sleep: calls get new contexts at once, and a file open on an old one
++// reads on
++TEST_F(TestSMBServer, AResetGivesCallsNewContexts)
++{
++  CSMBFile open;
++  ASSERT_TRUE(open.Open(CURL{FilePath(0)}));
++  ASSERT_TRUE(ReadsBack(FilePath(1), 1, 64 * 1024));
++  ASSERT_GE(smb.GetContexts(CURL{m_folder}), 1u);
++
++  smb.Reset();
++  EXPECT_EQ(0u, smb.GetContexts(CURL{m_folder}));
++  EXPECT_TRUE(ReadsBack(FilePath(1), 1, 64 * 1024));
++  EXPECT_EQ(1u, smb.GetContexts(CURL{m_folder}));
++  std::array<char, 100> buffer{};
++  EXPECT_EQ(static_cast<ssize_t>(buffer.size()), open.Read(buffer.data(), buffer.size()));
++}
++
+ TEST_F(TestSMBServer, AFileSeeksAndReadsWhereItWasTold)
+ {
+   CSMBFile reader;
+@@ -811,6 +828,30 @@ TEST_F(TestSMBManyShares, ConnectionsThatFailLeaveTheBudgetWhole)
+   EXPECT_EQ(15u, smb.GetCachedServers(CURL{m_server}));
+ }
+ 
++// After a reset, a call that needs room evicts no connection of a retired context, which closes on
++// a job: one that died in sleep would hold up the call for libsmbclient's timeout. Where the server
++// has no other context to evict from, the call connects over the budget at once.
++TEST_F(TestSMBManyShares, ACallMakingRoomLeavesARetiredContextsConnectionsToItsClose)
++{
++  for (size_t share = 0; share < 15; ++share)
++    ASSERT_TRUE(List(m_shares[share]));
++  ASSERT_EQ(15u, smb.GetCachedServers(CURL{m_server}));
++  {
++    // a user keeps the context the reset retires from closing meanwhile
++    const CSmbContextLease user = smb.GetContext(CURL{m_server});
++    ASSERT_TRUE(user);
++    smb.Reset();
++    const auto start = std::chrono::steady_clock::now();
++    ASSERT_TRUE(List(m_shares[15]));
++    const auto elapsed = std::chrono::steady_clock::now() - start;
++    EXPECT_EQ(16u, smb.GetCachedServers(CURL{m_server}));
++    // well short of the wait for room, 3 s, as no other context could let a connection go
++    EXPECT_LT(elapsed, std::chrono::seconds(2));
++  }
++  // the retired context closes as its user leaves
++  EXPECT_EQ(1u, smb.GetCachedServers(CURL{m_server}));
++}
++
+ // A file the many* shares have, for tests that hold connections in use. These need 18 many* shares,
+ // and KODI_TEST_SMB_ROOT too, naming a folder of a share that the many* shares export the folder of:
+ // the file is written there and opened in the same folder of each.
+diff --git a/xbmc/powermanagement/PowerManager.cpp b/xbmc/powermanagement/PowerManager.cpp
+index da83423c3e8941f429dca7bde8e59067767012b5..5e2e1aa723210a80cb3ea4f2bb01b635dd7aeac8 100644
+--- a/xbmc/powermanagement/PowerManager.cpp
++++ b/xbmc/powermanagement/PowerManager.cpp
+@@ -25,6 +25,7 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "interfaces/AnnouncementManager.h"
++#include "jobs/JobManager.h"
+ #include "network/Network.h"
+ #include "pvr/PVRManager.h"
+ #include "resources/LocalizeStrings.h"
+@@ -242,6 +243,15 @@ void CPowerManager::OnWake()
+   if (auto* winSystem = CServiceBroker::GetWinSystem())
+     winSystem->OnSystemWake();
+ 
++#if defined(TARGET_POSIX) && defined(HAS_FILESYSTEM_SMB)
++  // OnSleep() closed them, but a scan may have gone on making SMB connections while the device
++  // slept, which died with the network: calls after waking get new ones rather than wait for the
++  // first call on each to time out. Before waiting for the network, as calls go on meanwhile, and
++  // on a job, as a checkout making a context holds the pool's lock while it waits for its turn
++  // behind a call, which on a connection that died lasts until the call times out.
++  CServiceBroker::GetJobManager()->Submit([] { smb.Reset(); }, CJob::PRIORITY_DEDICATED);
++#endif
++
+   CServiceBroker::GetNetwork().WaitForNet();
+ #if defined(TARGET_POSIX) && defined(HAS_FILESYSTEM_SMB)
+   // (Hades: the network is back: the shares can be opened again)
