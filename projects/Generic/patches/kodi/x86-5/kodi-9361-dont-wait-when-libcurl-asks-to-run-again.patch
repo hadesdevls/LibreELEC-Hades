@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kris Anderson <1562427+kris-anderson@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 23:59:21 -0800
+Subject: [PATCH] [filesystem][CurlFile] Don't wait when libcurl asks to run
+ again
+
+curl_multi_timeout() returns 0 when libcurl must be called again right
+away, for example when it already holds HTTP/2 data read off the
+socket. FillBuffer() raised that to 200 ms and waited in select(),
+which cannot see data buffered inside libcurl. With libcurl 8.1 to
+8.6, which buffer up to a stream window per HTTP/2 transfer, this
+starves the file cache for seconds after a seek.
+
+Call curl_multi_perform() again at once in that case. Non-zero
+timeouts keep the 200 ms floor that avoids busy spinning.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7faa60213964885ba16d44781048450007d3419b)
+---
+ xbmc/filesystem/CurlFile.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 9c58fe992ffd1effee55d8cf5d0634e9a2fda6ae..ac5f74afbe1d9de1419b033949f26203bca7c596 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -2495,7 +2495,14 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
+         g_curlInterface.multi_fdset(m_multiHandle, &fdread, &fdwrite, &fdexcep, &maxfd);
+ 
+         long timeout = 0;
+-        if (CURLM_OK != g_curlInterface.multi_timeout(m_multiHandle, &timeout) || timeout == -1 || timeout < 200)
++        const CURLMcode timeoutResult = g_curlInterface.multi_timeout(m_multiHandle, &timeout);
++
++        // libcurl wants to be called again at once, e.g. it holds HTTP/2 data
++        // it has already read from the socket, which select() cannot report
++        if (timeoutResult == CURLM_OK && timeout == 0)
++          continue;
++
++        if (timeoutResult != CURLM_OK || timeout == -1 || timeout < 200)
+           timeout = 200;
+         // A read that can be aborted (IOControl::READ_ABORT) looks at its flag at least every 200 ms
+         // while the source sends nothing; curl's own timer can be a second.
