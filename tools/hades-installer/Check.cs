@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Hades.Installer
 {
@@ -282,15 +283,44 @@ namespace Hades.Installer
                 if (said == null) own = false;
                 if (said != null && said != got && told != got) wrong.Add(name);
             }
+            string version = null;
+            try { version = VersionOf(fat, root); }
+            catch (Exception e) { Log.Line("check: the version: " + e.Message); }
             // (an update that was cut in between leaves its journal, and Hades finishes it or goes back by itself)
             Files.Broken = unread.Count > 0 || (wrong.Count > 0 && !cut);
             Files.Text = unread.Count > 0
                     ? L.Sentences(L.F("The drive could not give all of {0}.", L.List(unread.ToArray())), L.T("The repair writes it again. If it happens again, use another drive."))
                 : cut ? L.T("An update was cut short: Hades finishes it, or goes back to the one before, when it starts.")
                 : wrong.Count > 0 ? L.F("Not as it was written: {0}.", L.List(wrong.ToArray()))
-                : same ? image.Signed ? L.F("Read whole, and the same as that of {0}, which Hades signed.", image.Name) : L.F("Read whole, and the same as that of {0}.", image.Name)
+                : L.Sentences(version != null ? L.F("LibreELEC Hades {0}.", version) : L.T("The drive does not say which version it has."),
+                  same ? image.Signed ? L.F("Read whole, and the same as that of {0}, which Hades signed.", image.Name) : L.F("Read whole, and the same as that of {0}.", image.Name)
                 : own ? L.T("Read whole, and its own checksums say that it is as it was written.")
-                : L.T("Read whole. This drive has no checksums to compare it with: choose its image in \"Install\" and check again.");
+                : L.T("Read whole. This drive has no checksums to compare it with: choose its image in \"Install\" and check again."));
+        }
+
+        // The version that a drive says it has: in VERSION.TXT, which the image and each update write, the line of the SYSTEM that starts with head
+        // (its first 4096 bytes); null where there is none: another program may have put that SYSTEM there
+        public static string VersionOf(byte[] text, byte[] head)
+        {
+            if (text == null || text.Length > 4096 || head == null || head.Length != 4096) return null;
+            string mine;
+            using (var md5 = MD5.Create()) mine = Words.Hex(md5.ComputeHash(head)).ToLowerInvariant();
+            foreach (string line in Encoding.ASCII.GetString(text).Split('\n'))
+            {
+                Match m = Regex.Match(line.Trim(), "^([0-9a-f]{32}) [0-9]{1,10} ([0-9A-Za-z][0-9A-Za-z .+_-]{0,39})$");
+                if (m.Success && m.Groups[1].Value == mine) return m.Groups[2].Value;
+            }
+            return null;
+        }
+
+        static string VersionOf(Fat16 fat, List<DirEnt> root)
+        {
+            DirEnt text = SbDir.Find(root, "VERSION.TXT"), system = SbDir.Find(root, "SYSTEM");
+            List<int> chain = Chain(fat, system);
+            if (Chain(fat, text) == null || text.Size > 4096 || chain == null || system.Size < 4096) return null;
+            var head = new List<byte>();
+            for (int i = 0; head.Count < 4096; ++i) head.AddRange(fat.Cluster(chain[i]));
+            return VersionOf(Bytes(fat, text), head.GetRange(0, 4096).ToArray());
         }
 
         string Md5(Fat16 fat, Stream part, List<int> chain, long size, long before, long total)
@@ -354,9 +384,10 @@ namespace Hades.Installer
             long block = 1024L << BitConverter.ToInt32(super, 0x18);
             long total = (BitConverter.ToUInt32(super, 0x04) + (wide ? (long)BitConverter.ToUInt32(super, 0x150) << 32 : 0)) * block,
                  free = (BitConverter.ToUInt32(super, 0x0C) + (wide ? (long)BitConverter.ToUInt32(super, 0x158) << 32 : 0)) * block;
-            if (SbDir.Find(root, "FIRSTRUN.TXT") != null)
+            if (SbDir.Find(root, "FIRSTRUN.TXT") != null && BitConverter.ToUInt32(super, 0x2C) == 0)
             {
-                // (the small partition of an image grows over the rest of the drive in that start)
+                // (Hades has not started yet: an update brings that file back, and the storage was mounted before, s_mtime.
+                // The small partition of an image grows over the rest of the drive in that start)
                 Space.Text = storage.Size < 1L << 30 ? L.T("The rest of the drive is for your settings, add-ons and library, once Hades starts for the first time.")
                            : L.F("{0} for your settings, add-ons and library, once Hades starts for the first time.", Words.Size(storage.Size));
                 return;

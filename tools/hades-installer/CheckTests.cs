@@ -20,7 +20,8 @@ namespace Hades.Installer
         {
             public byte[] Kernel = MakePe(new[] { 0x31000, 0x9000, 0x100 }, 3, 24), Files = Noise(1500000, 26), Cert, Boot = MakePe(new[] { 0xC000, 0x4000, 0x140 }, 0, 23);
             public string KernelSum = "", SystemSum = "", Names; // "": as they are; null: no such file; Names: the storage of the menus (null: its own)
-            public bool Journal, New;
+            public bool Journal, New, Used;  // (Used: its storage was mounted before)
+            public string Version;          // the text of VERSION.TXT, {0} the MD5 of the start of its SYSTEM; null: no such file
             public string Without = "";     // a file that is not there
             public int State = 1;           // of the storage
             public long Blocks, Free;       // of the storage (0: as they are)
@@ -37,6 +38,9 @@ namespace Hades.Installer
                 string uuid = Names ?? Engine.Ext4Uuid(super);
                 ext[1024 + 0x3A] = (byte)State;
                 if (Blocks > 0) { Put32(ext, 1024 + 0x04, (uint)Blocks); Put32(ext, 1024 + 0x0C, (uint)Free); }
+                if (Used) Put32(ext, 1024 + 0x2C, 1);
+                byte[] start = new byte[4096];
+                Buffer.BlockCopy(Files, 0, start, 0, start.Length);
                 var fat = new SbFatMaker(P1Size * S);
                 byte[] syslinux = Encoding.ASCII.GetBytes("DEFAULT linux\nLABEL linux\n KERNEL /KERNEL\n APPEND boot=LABEL=LIBREELEC disk=UUID=" + uuid + " quiet\n"),
                        grub = Encoding.ASCII.GetBytes("menuentry \"Run\" {\n linux /KERNEL disk=UUID=" + uuid + " quiet\n}\n");
@@ -52,7 +56,8 @@ namespace Hades.Installer
                     put("SYSLINUXCFG", "syslinux.cfg", syslinux), put("LDLINUX SYS", "ldlinux.sys", Noise(60000, 5)), put("KERNEL     ", null, Kernel), put("SYSTEM     ", null, Files),
                     put("KERNEL  MD5", null, KernelSum == null ? null : Encoding.ASCII.GetBytes((KernelSum == "" ? Md5(Kernel) : KernelSum) + "  target/KERNEL\n")),
                     put("SYSTEM  MD5", null, SystemSum == null ? null : Encoding.ASCII.GetBytes((SystemSum == "" ? Md5(Files) : SystemSum) + "  target/SYSTEM\n")),
-                    put("HADES-SBCER", null, Cert), put("HADES-~1   ", ".hades-update-journal", Journal ? Noise(80, 6) : null), put("FIRSTRUNTXT", null, New ? Noise(80, 6) : null));
+                    put("HADES-SBCER", null, Cert), put("HADES-~1   ", ".hades-update-journal", Journal ? Noise(80, 6) : null), put("FIRSTRUNTXT", null, New ? Noise(80, 6) : null),
+                    put("VERSION TXT", null, Version == null ? null : Encoding.ASCII.GetBytes(Version.Replace("{0}", Md5(start)))));
                 fat.PutDir(efi, DirBytes(fat.Cb, ShortEntry(".          ", 0x10, 0, 0), ShortEntry("..         ", 0x10, 0, 0), FileEntry("BOOT       ", 0, boot, 0, null, 0x10)));
                 fat.PutDir(boot, DirBytes(fat.Cb, ShortEntry(".          ", 0x10, 0, 0), ShortEntry("..         ", 0x10, 0, 0), put("BOOTX64 EFI", "bootx64.efi", Boot),
                                           put("GRUB    CFG", "grub.cfg", grub)));
@@ -168,7 +173,14 @@ namespace Hades.Installer
             c = whole.Check(new ImageFacts { Kernel = facts.Kernel, System = facts.Kernel, Name = "Hades 2.0" });
             Check("... and with an image of another version, whole all the same, and nothing is said of that one", !c.Broken && !c.Files.Text.Contains("2.0") && c.Files.Text.Contains("own checksums"));
             c = new MadeDrive { KernelSum = null, SystemSum = null }.Check();
-            Check("with nothing to compare with, only that it was read: " + c.Files.Text, !c.Broken && c.Files.Text.StartsWith("Read whole. This drive has no checksums"));
+            Check("with nothing to compare with, only that it was read: " + c.Files.Text, !c.Broken && c.Files.Text.StartsWith("The drive does not say which version it has. Read whole. This drive has no checksums"));
+
+            // the version is the one of the line of its SYSTEM, and no other
+            string of = new string('0', 32) + " 2000199 2.0.1\r\n", mine = "{0} 3000099 3.0\r\n";
+            Check("the version of a drive: " + new MadeDrive { Version = "LibreELEC Hades\r\n" + of + mine }.Check().Files.Text,
+                  new MadeDrive { Version = "LibreELEC Hades\r\n" + of + mine }.Check().Files.Text.StartsWith("LibreELEC Hades 3.0. Read whole"));
+            foreach (string text in new[] { of, "{0} 3000099\r\n", "{0} 3000099 3.0<b>\r\n", "{0} 3000099 " + new string('3', 41) + "\r\n", new string(' ', 5000) + mine, "" })
+                Check("... which is not known where its line is not there, or is not one", new MadeDrive { Version = text }.Check().Files.Text.StartsWith("The drive does not say which version"));
 
             // each thing that can be wrong is seen, and only that
             Action<string, MadeDrive, bool, string, string> wrong = delegate(string what, MadeDrive d, bool broken, string start, string files)
@@ -208,6 +220,7 @@ namespace Hades.Installer
             Check("... where an update of Hades itself does not fit: " + new MadeDrive { Blocks = 28L << 20, Free = 100 }.Check().Space.Text,
                   new MadeDrive { Blocks = 28L << 20, Free = 100 }.Check().Space.Text.Contains("Updating from Hades itself needs"));
             Check("... of a drive that has not started yet", new MadeDrive { New = true }.Check().Space.Text.Contains("for the first time"));
+            Check("... and of one that has, though an update put its FIRSTRUN.TXT back", new MadeDrive { New = true, Used = true }.Check().Space.Text.Contains(" free of "));
 
             // Secure Boot: the kernel is signed for this drive, and its signature says that it is whole
             using (SbKey key = TestKey())
