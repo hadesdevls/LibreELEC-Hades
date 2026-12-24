@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:09:33 +0000
+Subject: [PATCH] [VideoPlayer] Recheck the renderer after waiting for a
+ picture
+
+The first frame wait runs without the state lock. A second request
+can replace the configuration or reset the clock during that wait.
+Reacquire the state lock before evaluating clock sync and leave a
+superseded configuration to the next pass. Protect the full clock
+reset with the presentation lock as well.
+---
+ xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 3da7be5f3bd230dfad9dba75538c87d9b69cbdcf..c41751dbb7375671f6ae083fa9c56a7481f9c516 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -235,12 +235,12 @@ bool CRenderManager::Configure(const VideoPicture& picture,
+     m_lookAhead = lookAhead;
+     m_renderState = STATE_CONFIGURING;
+     m_stateEvent.Reset();
+-    m_clockSync.Reset();
+-    m_dvdClock.SetVsyncAdjust(0);
+     m_pConfigPicture = std::make_unique<VideoPicture>();
+     m_pConfigPicture->CopyRef(picture);
+ 
+     std::unique_lock lock2(m_presentlock);
++    m_clockSync.Reset();
++    m_dvdClock.SetVsyncAdjust(0);
+     m_presentstep = PRESENT_READY;
+     m_presentevent.notifyAll();
+   }
+@@ -477,6 +477,10 @@ void CRenderManager::FrameMove()
+       UpdateLatencyTweak();
+       firstFrame = true;
+       FrameWait(50ms);
++      // The video thread can change the rate or request another configuration while we wait.
++      lock.lock();
++      if (m_renderState != STATE_CONFIGURED)
++        return;
+     }
+ 
+     CheckEnableClockSync();
