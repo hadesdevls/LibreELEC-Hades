@@ -1245,7 +1245,7 @@ P, T, S, _ = FILES
 MUTANTS = (
     ('T1', T, 'walk', 'a place that the image reads has no line', 'tell     setting  1  .config/asound.conf\n', ''),
     ('T2', T, 'walk', 'a place that only a script of the tree names has no line', 'data     -        1  your-storage/\n', ''),
-    ('T4', T, 'walk', 'a place that is put together from the home folder has no line', 'data     -        1  .cache/swapfile\n', ''),
+    ('T8', T, 'walk', 'a place that is put together from the home folder has no line', 'data     -        1  .cache/swapfile\n', ''),
     ('T3', T, 'table', 'all of a folder is told', '.config/sleep.d/*\n', '.config/sleep.d/\n'),
     ('P29', P, 'rows', 'what nobody could read is not told again', '        elif again and old[1] == TOLD:', '        elif False:'),
     ('P30', P, 'rows', 'told again for ever', '            now[i.id] = (i.what, IMAGE if old[1] == IMAGE else SEEN, since)', '            now[i.id] = (i.what, old[1], since)'),
