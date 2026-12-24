@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Tue, 3 Nov 2026 13:07:21 +1000
+Subject: [PATCH] FFmpegImage: Keep the ICC profile of tile grids
+
+Tile grids are put together on a canvas of their own, which didn't carry
+the picture's ICC profile, so tiled HEIF pictures such as iPhone photos
+weren't converted to sRGB.
+
+Copy the first tile's profile to the canvas, and replace it with the
+grid's own profile where FFmpeg exports one (8.0 and later), as that one
+describes the picture. With FFmpeg 7.x, a grid with a profile on the grid
+item but not on its tiles stays unconverted.
+
+The test grid is two 64x64 tiles that heif-enc from libheif writes, with
+the Display P3 profile on the grid and on each tile.
+
+Assisted-by: Claude
+(cherry picked from commit ef0db628bd390459884beb06bdd7799491326eb3)
+---
+ cmake/installdata/test-reference-data.txt  |   1 +
+ tools/testdata/mkicc.py                    |  27 +++++++++++++++++++++
+ xbmc/guilib/FFmpegImage.cpp                |  19 +++++++++++++++
+ xbmc/guilib/test/TestFFmpegImage.cpp       |  24 ++++++++++++++----
+ xbmc/guilib/test/testdata/icc-p3-grid.heic | Bin 0 -> 1186 bytes
+ 5 files changed, 66 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/guilib/test/testdata/icc-p3-grid.heic
+
+diff --git a/cmake/installdata/test-reference-data.txt b/cmake/installdata/test-reference-data.txt
+index 7a88fc5358b7a5e968563e840d2d2330edacf301..4039bc3f934047a7170502429637d7c83e517c6c 100644
+--- a/cmake/installdata/test-reference-data.txt
++++ b/cmake/installdata/test-reference-data.txt
+@@ -47,6 +47,7 @@ xbmc/games/addons/cheats/test/game.cht.zip
+ xbmc/guilib/test/testdata/bt709-grid.heic
+ xbmc/guilib/test/testdata/icc-gray-untagged.jpg
+ xbmc/guilib/test/testdata/icc-gray.jpg
++xbmc/guilib/test/testdata/icc-p3-grid.heic
+ xbmc/guilib/test/testdata/icc-p3.jpg
+ xbmc/guilib/test/testdata/icc-srgb-lut.jpg
+ xbmc/guilib/test/testdata/icc-srgb-notch.jpg
+diff --git a/tools/testdata/mkicc.py b/tools/testdata/mkicc.py
+index b35475a3edbc1c8d32fdcdd6ae2d4b2ae84479d0..8516afa7bee8aaa7da2e204515ecabc52dd82d79 100644
+--- a/tools/testdata/mkicc.py
++++ b/tools/testdata/mkicc.py
+@@ -16,17 +16,25 @@ Each file is a flat 32x32 JPEG, RGB (200, 100, 100) or gray 128, untagged or tag
+ profile that lcms2 builds from the primaries and curves below, so the files stay small and
+ nothing in them comes from a camera or a vendor. The profiles' creation date is fixed, so the
+ output is the same on every run with the same Pillow and lcms2.
++
++icc-p3-grid.heic is a HEIC tile grid of two 64x64 tiles in the same colour, with the Display
++P3 profile, which heif-enc from libheif puts on the grid and on each tile. It's skipped when
++heif-enc isn't installed.
+ """
+ 
+ import ctypes
+ import ctypes.util
++import shutil
+ import struct
++import subprocess
+ import sys
++import tempfile
+ from pathlib import Path
+ 
+ from PIL import Image
+ 
+ SIZE = 32
++TILE = 64
+ COLOUR = (200, 100, 100)
+ GRAY = 128
+ CREATED = (2026, 1, 1, 0, 0, 0)  # year, month, day, hours, minutes, seconds
+@@ -173,14 +181,33 @@ def fixtures():
+     )
+ 
+ 
++def write_heic_grid(path: Path, icc: bytes) -> None:
++    heif_enc = shutil.which("heif-enc")
++    if not heif_enc:
++        print(f"skipped {path}: needs heif-enc from libheif")
++        return
++    with tempfile.TemporaryDirectory() as tmp:
++        png = Path(tmp) / "grid.png"
++        Image.new("RGB", (2 * TILE, TILE), COLOUR).save(png, icc_profile=icc)
++        subprocess.run(
++            [heif_enc, "--cut-tiles", str(TILE), "-q", "90", "-o", str(path), str(png)],
++            check=True,
++            stdout=subprocess.DEVNULL,
++        )
++    print(f"wrote {path} ({path.stat().st_size} bytes)")
++
++
+ def main() -> None:
+     outdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("xbmc/guilib/test/testdata")
+     outdir.mkdir(parents=True, exist_ok=True)
++    profiles = {}
+     for name, image, icc in fixtures():
+         path = outdir / f"icc-{name}.jpg"
+         extra = {"icc_profile": icc} if icc else {}
+         image.save(path, quality=100, subsampling=0, **extra)
+         print(f"wrote {path} ({path.stat().st_size} bytes)")
++        profiles[name] = icc
++    write_heic_grid(outdir / "icc-p3-grid.heic", profiles["p3"])
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/xbmc/guilib/FFmpegImage.cpp b/xbmc/guilib/FFmpegImage.cpp
+index b73c8872773184e28f9170a8743092d3acfae5e2..e95163706d98cabfc3e082f57a6122c76ef0e8b2 100644
+--- a/xbmc/guilib/FFmpegImage.cpp
++++ b/xbmc/guilib/FFmpegImage.cpp
+@@ -142,6 +142,13 @@ AVFrame* AllocCanvas(const AVFrame* tile, int width, int height)
+   canvas->color_trc = tile->color_trc;
+   canvas->colorspace = tile->colorspace;
+   canvas->chroma_location = tile->chroma_location;
++  // the first tile's ICC profile, in case the grid has none; FFmpeg exports the grid's since 8.0
++  const AVFrameSideData* tileProfile{av_frame_get_side_data(tile, AV_FRAME_DATA_ICC_PROFILE)};
++  AVFrameSideData* profile{
++      tileProfile ? av_frame_new_side_data(canvas, AV_FRAME_DATA_ICC_PROFILE, tileProfile->size)
++                  : nullptr};
++  if (profile)
++    std::memcpy(profile->data, tileProfile->data, tileProfile->size);
+   if (av_frame_get_buffer(canvas, 0) < 0)
+   {
+     av_frame_free(&canvas);
+@@ -885,6 +892,18 @@ AVFrame* CFFmpegImage::ExtractTileGridFrame()
+                : nullptr};
+   if (matrix)
+     std::memcpy(matrix->data, sideData->data, sideData->size);
++
++  // the grid's own ICC profile describes the picture, so it wins over the tiles'
++  const AVPacketSideData* gridProfile{av_packet_side_data_get(
++      grid->coded_side_data, grid->nb_coded_side_data, AV_PKT_DATA_ICC_PROFILE)};
++  if (gridProfile)
++  {
++    av_frame_remove_side_data(canvas, AV_FRAME_DATA_ICC_PROFILE);
++    AVFrameSideData* profile{
++        av_frame_new_side_data(canvas, AV_FRAME_DATA_ICC_PROFILE, gridProfile->size)};
++    if (profile)
++      std::memcpy(profile->data, gridProfile->data, gridProfile->size);
++  }
+ #endif
+ 
+   return canvas;
+diff --git a/xbmc/guilib/test/TestFFmpegImage.cpp b/xbmc/guilib/test/TestFFmpegImage.cpp
+index 6efd121b80eef7d999d81611b92ac01d01d02337..876e8dcc802e57f967940b235666a5d7a2ecb2d7 100644
+--- a/xbmc/guilib/test/TestFFmpegImage.cpp
++++ b/xbmc/guilib/test/TestFFmpegImage.cpp
+@@ -29,8 +29,8 @@ extern "C"
+ 
+ namespace
+ {
+-// the test images are flat 32x32 JPEGs, RGB (200, 100, 100) or gray 128, made by
+-// tools/testdata/mkicc.py
++// the test images are flat 32x32 JPEGs, RGB (200, 100, 100) or gray 128, and a HEIC tile grid,
++// made by tools/testdata/mkicc.py
+ constexpr unsigned int SIZE = 32;
+ constexpr char ICC_NAME[] = "ICC_PROFILE"; // with its NUL, as JPEG's APP2 segments name it
+ 
+@@ -65,10 +65,11 @@ std::vector<unsigned char> ReadFixture(const std::string& name)
+ // no data when the image can't be loaded or decoded
+ Pixels DecodeData(std::vector<unsigned char> data,
+                   unsigned int width = SIZE,
+-                  unsigned int height = SIZE)
++                  unsigned int height = SIZE,
++                  const std::string& mimeType = "image/jpeg")
+ {
+   Pixels pixels;
+-  CFFmpegImage image("image/jpeg");
++  CFFmpegImage image(mimeType);
+   if (!image.LoadImageFromMemory(data.data(), static_cast<unsigned int>(data.size()), width,
+                                  height))
+     return pixels;
+@@ -84,7 +85,8 @@ Pixels DecodeData(std::vector<unsigned char> data,
+ 
+ Pixels Decode(const std::string& name, unsigned int width = SIZE, unsigned int height = SIZE)
+ {
+-  return DecodeData(ReadFixture(name), width, height);
++  return DecodeData(ReadFixture(name), width, height,
++                    name.ends_with(".heic") ? "image/heic" : "image/jpeg");
+ }
+ 
+ // the ICC profile in a JPEG's APP2 segments
+@@ -204,6 +206,18 @@ TEST(TestFFmpegImage, DisplayP3IsConvertedToSRGB)
+   ExpectBGRA(pixels.At(SIZE / 2, SIZE / 2), 97, 93, 215);
+ }
+ 
++TEST(TestFFmpegImage, TileGridIsConverted)
++{
++  if (!avcodec_find_decoder(AV_CODEC_ID_HEVC))
++    GTEST_SKIP() << "no HEVC decoder";
++
++  // two 64x64 tiles, which HEVC decodes as (200, 99, 99)
++  const Pixels pixels{Decode("icc-p3-grid.heic", 128, 64)};
++  ASSERT_TRUE(pixels.data);
++  ExpectBGRA(pixels.At(32, 32), 96, 91, 215);
++  ExpectBGRA(pixels.At(96, 32), 96, 91, 215);
++}
++
+ TEST(TestFFmpegImage, LutIsUsedOverAnSRGBMatrix)
+ {
+   // sRGB's matrix and curves with a LUT that swaps red and blue, which lcms2 converts with
+diff --git a/xbmc/guilib/test/testdata/icc-p3-grid.heic b/xbmc/guilib/test/testdata/icc-p3-grid.heic
+new file mode 100644
+index 0000000000000000000000000000000000000000..4eb74754d6529c78b32ce3a81f1f19c200145b1c
+GIT binary patch
+literal 1186
+zcmZ`(T}TvB6#iyr%`LYyGO#e&#6rm+^C4e~ZC&UGD>I|C9vo+9cQ4HB4zpwFOZ0=!
+z2}REtLD7TRqZL?B`4|-W64hf!5B)$0x=i1lY1<9-40F#n-*?Wr_nvzh0L>Y1!pWJ!
+z0L>PeE{ScSXMjk`Ha%VPwB5P1<%SS&gyEHO**A!^E=dK~k)ZDrR>4pRQVD2eC6re7
+zQK%si$^GMYF*2~oWEBUT5+ct9(WJheA7+ruT3J`5rBEgnSvGgY==z^zUYXqD2+x+P
+zoI*<p$93qNgku!QHHxBR1}eA_1X~$rYOkU(3{!#B@*S(C<z=8=8)22Egc4JHUj}G0
+zf|F@zd9EgOiu;mEkXohOkKd@dw{)UoCa>;{MP=}U9HNO)#@D8l*Y0d<0#HYcg5^4H
+zfm>GxEyFHG$l7_&9XOVZUmO~a*Df*PZ$ovX=p60u@58$G`$HJ}ZojOxZrIvFUD_-f
+zY#En}BZlMhsFmZyeOEn4;=9C+Mo#BpD36IdT`rLLz2rwj{8i#?h*u?c2M2n&w+7;P
+zwhE6{VI$}AwA2HPX|t^{t|2hF>zJ88e~!MDZ!=O5D8hjS9TSM7AKe_=;lU*Dp@Y3!
+zJ73mr#%UB7Z*X*&@3LAJIp%ee9b*NPK11H*V_`z}pLw)OUyGUUg8`+)l0eNT-~Y7-
+zsJ#P}rhI>8+V@Kjc+ww%SNTf*t<S*WdEfV6RJisYU~3()FjwJD&I8X50h{I=-PMD6
+zc+;R}ct3tV0yYl;+ul;Y6!wgo)G^Ztoc#v$E&{U;fxV2czf7U}t|#~{-v&pF3wmhL
+zs66X7;n?9^vYMhPlN!{>O)XLbEp+Uia81?>tRXGzEbp1hN6wzK!{5S=cID}Yp5fJ%
+Z3uos2(#to~CF|Og9~*Bkeqqr1;vWeR*ogoD
+
+literal 0
+HcmV?d00001
+
