@@ -1,0 +1,713 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:23:51 +0000
+Subject: [PATCH] [AE] Remember the PCM equalizer of each profile
+
+The filters lasted until the user signed out or Kodi restarted, and then
+the file had to be chosen again.
+
+Keep the choice in the folder of the profile, in one file with the text
+of the filters itself, so that the original and its USB drive are not
+needed again. It also holds whether the equalizer is on and the dB that
+the user agreed to lower. Turning it off keeps the filters. Apply it when
+the profile has loaded, at startup or after a login, and never for the
+login screen.
+
+A file that is cut short can still be valid filters, without the preamp
+that made them safe. So it carries a checksum. Anything that does not
+match is not used, the dialog says so, and the file is kept with another
+name when a new choice replaces it. A new file is on the disk before it
+takes the place of the last one. If it cannot be written, the change is
+heard and the dialog says that it will be lost.
+
+The dialog writes on a thread of its own, and the audio thread never uses
+the disk.
+
+Signing out took the filters away before it stopped the sound, which
+could be much louder without its preamp. Stop the sound first.
+---
+ .../resources/strings.po                      |  14 +-
+ xbmc/application/Application.cpp              |   2 +
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   2 +
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp |  11 ++
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.h   |   2 +
+ xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp   | 146 ++++++++++++++++
+ xbmc/cores/AudioEngine/Utils/AEPeqStore.h     |  32 ++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
+ .../Utils/test/TestAEPeqControl.cpp           |   5 +-
+ .../AudioEngine/Utils/test/TestAEPeqStore.cpp | 165 ++++++++++++++++++
+ xbmc/profiles/ProfileManager.cpp              |   5 +-
+ xbmc/settings/HadesEqualizer.cpp              |  68 ++++++--
+ xbmc/settings/HadesEqualizer.h                |   4 +
+ xbmc/settings/HadesPcmEditor.h                |   5 +-
+ 14 files changed, 448 insertions(+), 14 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqStore.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index ab7028aea45ac649485e85b52049170bf4f351b3..6b2c12b95d4ffc85ac430df77635d2379da72d46 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30878,6 +30878,18 @@ msgctxt "#65817"
+ msgid "These filters do not change the sound."
+ msgstr ""
+ 
++#. Hades: PCM equalizer
++#: xbmc/settings/HadesEqualizer.cpp
++msgctxt "#65818"
++msgid "The saved filters cannot be read. Import them again."
++msgstr ""
++
++#. Hades: PCM equalizer
++#: xbmc/settings/HadesEqualizer.cpp
++msgctxt "#65819"
++msgid "This change could not be saved and will be lost after a restart."
++msgstr ""
++
+ #. Hades: bitmap subtitle placement
+ #: system/settings/settings.xml
+ msgctxt "#65820"
+@@ -30995,7 +31007,7 @@ msgstr ""
+ #. Hades: PCM equalizer
+ #: xbmc/settings/HadesEqualizer.cpp
+ msgctxt "#65839"
+-msgid "Review the filters for each speaker. Changes last until you sign out. Passthrough audio stays unchanged."
++msgid "Review the filters for each speaker. They are saved in your profile. Passthrough audio stays unchanged."
+ msgstr ""
+ 
+ #. Hades: PCM equalizer
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 6c3c47994748d03098ec18688ad152b312e6cf4e..0444cee23138958dd7b30530cd416cfd3fbd37a0 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -139,6 +139,7 @@
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/DisplaySettings.h"
++#include "settings/HadesEqualizer.h"
+ #include "settings/MediaSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -864,6 +865,7 @@ bool CApplication::Initialize()
+ 
+   if (!profileManager->UsingLoginScreen())
+   {
++    AE::PEQ::EnterProfile();
+     UpdateLibraries();
+     SetLoggingIn(false);
+   }
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 11bcca1db96ff3d3a4d64ab6875db720a857db95..a79e4e2e65d169978cae5fc2cd21ff2c3c6f3290 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -18,6 +18,7 @@ set(SOURCES AEResampleFactory.cpp
+             Utils/AEPeqDesign.cpp
+             Utils/AEPeqImport.cpp
+             Utils/AEPeqProcessor.cpp
++            Utils/AEPeqStore.cpp
+             Utils/AEStreamInfo.cpp
+             Utils/AEUtil.cpp
+             Utils/PackerMAT.cpp)
+@@ -62,6 +63,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AEPeqDesign.h
+             Utils/AEPeqImport.h
+             Utils/AEPeqProcessor.h
++            Utils/AEPeqStore.h
+             Utils/AEPeqText.h
+             Utils/AERingBuffer.h
+             Utils/AEStreamData.h
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+index 5b782476733bdcda8b294273192d295f73df6b5e..522c435d0fe7e800c31caa5d01fff07396fe2075 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+@@ -52,6 +52,17 @@ bool Control::Set(uint64_t session, Choice choice)
+   return true;
+ }
+ 
++bool Control::Restore(uint64_t session, Choice choice)
++{
++  std::lock_guard lock(m_lock);
++  if (session != m_state.session)
++    return false;
++  m_state.choice = std::move(choice);
++  m_state.previous.reset();
++  Offer();
++  return true;
++}
++
+ bool Control::Undo(uint64_t session)
+ {
+   std::lock_guard lock(m_lock);
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.h b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+index 6deb15b0fc60cf43a16bb9bd66f6c22d69c9c45b..93e88d7b76e0d1e91912bc120dab0e52afe32fa3 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+@@ -49,6 +49,8 @@ public:
+ 
+   // False, and nothing changes, if that session has ended.
+   bool Set(uint64_t session, Choice choice);
++  // The same for what the user chose another day. There is nothing to undo.
++  bool Restore(uint64_t session, Choice choice);
+   bool Undo(uint64_t session);
+   // The user has gone. Nothing that was started for this one can be set later.
+   void Leave();
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9e9f70b9a81e325b3c74869f231df09e0a8a322
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqStore.cpp
+@@ -0,0 +1,146 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AEPeqStore.h"
++
++#if defined(TARGET_LINUX)
++#include "platform/posix/utils/FileHandle.h"
++
++#include <array>
++#include <cerrno>
++#include <charconv>
++#include <cmath>
++#include <cstdio>
++#include <string_view>
++#include <utility>
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace AE::PEQ
++{
++namespace
++{
++using KODI::UTILS::POSIX::CFileHandle;
++
++// The first line is a comment for whoever opens the file as filters: this
++// title, a checksum of all that follows it, "on" or "off", and the tenths of a
++// dB that the user agreed to lower. The text of the filters is not changed.
++constexpr std::string_view TITLE = "# LibreELEC Hades PCM equalizer 1 ";
++constexpr size_t DIGITS = 16;
++constexpr size_t MAX_LINE = 128;
++
++// A file that was cut short can still be valid filters, and much louder ones.
++std::string Checksum(std::string_view text)
++{
++  uint64_t sum = 0xcbf29ce484222325; // FNV-1a
++  for (const char c : text)
++    sum = (sum ^ static_cast<unsigned char>(c)) * 0x100000001b3;
++  std::array<char, DIGITS + 1> digits;
++  std::snprintf(digits.data(), digits.size(), "%016llx", static_cast<unsigned long long>(sum));
++  return digits.data();
++}
++
++std::optional<Choice> Parse(std::string_view text)
++{
++  if (!text.starts_with(TITLE))
++    return {};
++  text.remove_prefix(TITLE.size());
++  if (text.size() < DIGITS || text.substr(0, DIGITS) != Checksum(text.substr(DIGITS)))
++    return {};
++  text.remove_prefix(DIGITS);
++  const bool on = text.starts_with(" on ");
++  if (!on && !text.starts_with(" off "))
++    return {};
++  text.remove_prefix(on ? 4 : 5);
++  unsigned int tenths = 0;
++  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), tenths);
++  const size_t digits = end - text.data();
++  if (error != std::errc() || digits == text.size() || *end != '\n')
++    return {};
++  text.remove_prefix(digits + 1);
++  auto read = Read(text);
++  auto* profile = std::get_if<Profile>(&read);
++  if (!profile)
++    return {};
++  // What the user agreed to lower, whatever this version would ask for.
++  return Choice{std::make_shared<const Filters>(
++                    Filters{std::string(text), std::move(*profile), tenths / 10.}),
++                on};
++}
++
++bool Write(const std::string& path, std::string_view text)
++{
++  const CFileHandle file(
++      open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
++  if (!file)
++    return false;
++  while (!text.empty())
++  {
++    const auto done = write(file, text.data(), text.size());
++    if (done > 0)
++      text.remove_prefix(done);
++    else if (done == 0 || errno != EINTR)
++      return false;
++  }
++  return fsync(file) == 0;
++}
++} // namespace
++
++Saved LoadChoice(const std::string& file)
++{
++  // Not a link, and never a wait for something that is not a file.
++  const CFileHandle input(open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
++  if (!input)
++    return {{}, errno != ENOENT};
++  struct stat info{};
++  if (fstat(input, &info) != 0 || !S_ISREG(info.st_mode))
++    return {{}, true};
++  std::string text(MAX_BYTES + MAX_LINE + 1, '\0');
++  size_t size = 0;
++  while (size < text.size())
++  {
++    const auto done = read(input, text.data() + size, text.size() - size);
++    if (done > 0)
++      size += done;
++    else if (done == 0)
++      break;
++    else if (errno != EINTR)
++      return {{}, true};
++  }
++  if (size == text.size())
++    return {{}, true};
++  auto choice = Parse(std::string_view(text).substr(0, size));
++  return choice ? Saved{std::move(*choice)} : Saved{{}, true};
++}
++
++bool SaveChoice(const std::string& file, const Choice& choice)
++{
++  const CFileHandle folder(
++      open(file.substr(0, file.rfind('/') + 1).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
++  if (!folder)
++    return false;
++  if (LoadChoice(file).damaged && rename(file.c_str(), (file + ".damaged").c_str()) != 0)
++    return false;
++  if (!choice.filters)
++    return (unlink(file.c_str()) == 0 || errno == ENOENT) && fsync(folder) == 0;
++
++  const auto body = (choice.on ? " on " : " off ") +
++                    std::to_string(std::lround(choice.filters->loweredDb * 10)) + "\n" +
++                    choice.filters->text;
++  const auto next = file + ".new";
++  unlink(next.c_str());
++  if (Write(next, std::string(TITLE) + Checksum(body) + body) &&
++      rename(next.c_str(), file.c_str()) == 0)
++    return fsync(folder) == 0;
++  unlink(next.c_str());
++  return false;
++}
++} // namespace AE::PEQ
++#endif
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqStore.h b/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bf9d8bab74e7e2794688c5b73524efe61d5523b
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqStore.h
+@@ -0,0 +1,32 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPeqControl.h"
++
++#include <string>
++
++namespace AE::PEQ
++{
++#if defined(TARGET_LINUX)
++// The choice of one user, in one file of the profile folder. It holds the text
++// of the filters, so that the original file and its USB drive can go away.
++// Neither function belongs in the audio thread.
++struct Saved
++{
++  Choice choice;
++  bool damaged{false}; // There is a file, and nothing in it can be trusted.
++};
++[[nodiscard]] Saved LoadChoice(const std::string& file);
++
++// All of it or nothing: until the new file is on the disk, the last one stays.
++// A damaged one is kept with another name. No filters means no file.
++[[nodiscard]] bool SaveChoice(const std::string& file, const Choice& choice);
++#endif
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index 6a8667e402733a87a90dec9aae2608f28d290d15..afcbad4398dd7e4369d333755ec3b6e3b7c56f45 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -7,6 +7,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEPeqDesign.cpp
+             TestAEPeqImport.cpp
+             TestAEPeqProcessor.cpp
++            TestAEPeqStore.cpp
+             TestAEPeqText.cpp
+             TestAESoftClamp.cpp
+             TestAEStreamParser.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+index 736d7de82e6df8b30ee7b22186fa18727918b993..62c0f888e1ce6e621cc411e9cb184cda1fa9e48d 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+@@ -118,8 +118,11 @@ TEST_F(TestAEPeqControl, NothingFromOneUserReachesTheNext)
+   EXPECT_EQ(Choice{}, control.Get().choice);
+   EXPECT_FALSE(control.Pending());
+   EXPECT_EQ(0.5f, Play());
+-  EXPECT_TRUE(control.Set(Session(), On("Preamp: -3 dB")));
++  // What the next one had saved is no change of today.
++  EXPECT_FALSE(control.Restore(old, On("Preamp: -10 dB")));
++  ASSERT_TRUE(control.Restore(Session(), On("Preamp: -3 dB")));
+   EXPECT_EQ(Lowered(-3), Play());
++  EXPECT_FALSE(control.Get().previous);
+ }
+ 
+ TEST_F(TestAEPeqControl, AnOutputThatCannotUseThemPlaysWithoutFilters)
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..874540b89be42199c30308a0b3445a5bfdc89818
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqStore.cpp
+@@ -0,0 +1,165 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEPeqStore.h"
++
++#if defined(TARGET_LINUX)
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <string>
++
++#include <gtest/gtest.h>
++#include <stdlib.h>
++
++namespace
++{
++using namespace AE::PEQ;
++namespace fs = std::filesystem;
++
++Choice Chosen(const std::string& text, bool on = true)
++{
++  return {std::make_shared<const Filters>(std::get<Filters>(Import(text))), on};
++}
++
++struct TestAEPeqStore : testing::Test
++{
++  void SetUp() override
++  {
++    auto pattern = (fs::temp_directory_path() / "peq-XXXXXX").string();
++    ASSERT_NE(nullptr, mkdtemp(pattern.data()));
++    folder = pattern;
++    file = folder / "equalizer.txt";
++  }
++  void TearDown() override
++  {
++    if (!folder.empty())
++      fs::remove_all(folder);
++  }
++  static std::string Bytes(const fs::path& path)
++  {
++    std::ifstream input(path, std::ios::binary);
++    return {std::istreambuf_iterator<char>(input), {}};
++  }
++  static void Put(const fs::path& path, const std::string& bytes)
++  {
++    std::ofstream(path, std::ios::binary) << bytes;
++  }
++  // A damaged file gives no filters at all, and says that it is damaged.
++  bool Damaged() const
++  {
++    const auto saved = LoadChoice(file);
++    return saved.damaged && saved.choice == Choice{};
++  }
++  size_t Files() const { return std::distance(fs::directory_iterator(folder), {}); }
++
++  fs::path folder, file;
++};
++
++TEST_F(TestAEPeqStore, KeepsTheTextAndTheAnswers)
++{
++  const auto none = LoadChoice(file);
++  EXPECT_FALSE(none.damaged);
++  EXPECT_EQ(Choice{}, none.choice);
++  for (const std::string text :
++       {"Preamp: -6 dB", "Filter 1: ON PK Fc 1000 Hz Gain 4.5 dB Q 1\r\n# caf\xc3\xa9\r\n\r\n"})
++    for (const bool on : {true, false})
++    {
++      const auto choice = Chosen(text, on);
++      ASSERT_TRUE(SaveChoice(file, choice));
++      EXPECT_EQ(1u, Files());
++      const auto saved = LoadChoice(file);
++      EXPECT_FALSE(saved.damaged);
++      ASSERT_TRUE(saved.choice.filters);
++      EXPECT_EQ(on, saved.choice.on);
++      EXPECT_EQ(text, saved.choice.filters->text);
++      EXPECT_EQ(choice.filters->loweredDb, saved.choice.filters->loweredDb);
++      EXPECT_EQ(text.size() > 20 ? 4.5 : 0, saved.choice.filters->loweredDb);
++      // It also stays a file of filters that other programs can open.
++      EXPECT_TRUE(Bytes(file).ends_with("\n" + text));
++      EXPECT_TRUE(std::holds_alternative<Filters>(Import(Bytes(file))));
++    }
++  // The answer is kept, even if another version would ask for other dB.
++  auto agreed = *Chosen("Filter: ON PK Fc 1000 Hz Gain 4.5 dB Q 1").filters;
++  agreed.loweredDb = 7.3;
++  ASSERT_TRUE(SaveChoice(file, {std::make_shared<const Filters>(agreed), true}));
++  EXPECT_EQ(7.3, LoadChoice(file).choice.filters->loweredDb);
++  ASSERT_TRUE(SaveChoice(file, {}));
++  EXPECT_EQ(0u, Files());
++  EXPECT_FALSE(LoadChoice(file).damaged);
++  EXPECT_TRUE(SaveChoice(file, {}));
++}
++
++TEST_F(TestAEPeqStore, NoDamageIsTakenForFilters)
++{
++  ASSERT_TRUE(SaveChoice(file, Chosen("Preamp: -20 dB\nFilter: ON PK Fc 90 Hz Gain -3 dB Q 1\n")));
++  const auto good = Bytes(file);
++  for (size_t i = 0; i < good.size(); ++i)
++  {
++    Put(file, good.substr(0, i));
++    ASSERT_TRUE(Damaged()) << "cut at " << i;
++    auto changed = good;
++    changed[i] ^= 1;
++    Put(file, changed);
++    ASSERT_TRUE(Damaged()) << "changed at " << i;
++  }
++  for (const auto& other : {good + "\n", good + good, std::string("Preamp: -20 dB"),
++                            good + std::string(MAX_BYTES + 200, '\n')})
++  {
++    Put(file, other);
++    EXPECT_TRUE(Damaged());
++  }
++  Put(file, good);
++  EXPECT_TRUE(LoadChoice(file).choice.on);
++  const auto real = folder / "real.txt";
++  fs::rename(file, real);
++  fs::create_symlink(real, file);
++  EXPECT_TRUE(Damaged());
++  fs::remove(file);
++  fs::create_directory(file);
++  EXPECT_TRUE(Damaged());
++  fs::remove(file);
++  ASSERT_EQ(0, mkfifo(file.c_str(), 0600));
++  EXPECT_TRUE(Damaged());
++}
++
++TEST_F(TestAEPeqStore, ADamagedFileIsKept)
++{
++  for (const bool filters : {true, false})
++  {
++    Put(file, "not ours");
++    ASSERT_TRUE(Damaged());
++    EXPECT_EQ("not ours", Bytes(file));
++    ASSERT_TRUE(SaveChoice(file, filters ? Chosen("Preamp: -6 dB") : Choice{}));
++    EXPECT_EQ("not ours", Bytes(file.string() + ".damaged"));
++    EXPECT_EQ(filters, LoadChoice(file).choice.on);
++    EXPECT_FALSE(LoadChoice(file).damaged);
++    EXPECT_EQ(filters ? 2u : 1u, Files());
++    fs::remove(file);
++    fs::remove(file.string() + ".damaged");
++  }
++}
++
++TEST_F(TestAEPeqStore, AFailureLeavesTheLastFile)
++{
++  EXPECT_FALSE(SaveChoice((folder / "missing" / "equalizer.txt").string(), Chosen("Preamp: -6 dB")));
++  ASSERT_TRUE(SaveChoice(file, Chosen("Preamp: -6 dB")));
++  const auto good = Bytes(file);
++  // What a loss of power left does not matter. Something else in its place does.
++  const auto next = file.string() + ".new";
++  Put(next, "half");
++  EXPECT_TRUE(SaveChoice(file, Chosen("Preamp: -6 dB")));
++  EXPECT_EQ(1u, Files());
++  EXPECT_EQ(good, Bytes(file));
++  fs::create_directory(next);
++  Put(fs::path(next) / "other", "x");
++  EXPECT_FALSE(SaveChoice(file, Chosen("Preamp: -9 dB")));
++  EXPECT_EQ(good, Bytes(file));
++}
++} // namespace
++#endif
+diff --git a/xbmc/profiles/ProfileManager.cpp b/xbmc/profiles/ProfileManager.cpp
+index a338a27db1d1f81af6aac3e3afbbc646bf1cd91d..105c797206e7d0a46a265d4ed4bcdcc19cbce073 100644
+--- a/xbmc/profiles/ProfileManager.cpp
++++ b/xbmc/profiles/ProfileManager.cpp
+@@ -607,6 +607,8 @@ void CProfileManager::FinishProfileWindow(bool skinAvailable)
+ 
+   auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
+   windows.EndProfileSwitch();
++  if (!loginOnly)
++    AE::PEQ::EnterProfile();
+   if (loginOnly || !skinAvailable)
+   {
+     // Leave a way back to the profile picker if settings are locked or
+@@ -647,8 +649,9 @@ void CProfileManager::LogOff()
+ 
+   CNetworkBase &networkManager = CServiceBroker::GetNetwork();
+ 
+-  AE::PEQ::LeaveProfile();
++  // Without its preamp the sound could be much louder until it stops.
+   g_application.StopPlaying();
++  AE::PEQ::LeaveProfile();
+ 
+   if (CMusicLibraryQueue::GetInstance().IsScanningLibrary())
+     CMusicLibraryQueue::GetInstance().StopLibraryScanning();
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index 60ee076a30ff77390bc0855b8aa833f57d50bd9c..411de03b0f00384f6f6133c4b78d47b39033a095 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -11,6 +11,7 @@
+ #include "HadesPcmEditor.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
++#include "cores/AudioEngine/Utils/AEPeqStore.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogFileBrowser.h"
+ #include "dialogs/GUIDialogSelect.h"
+@@ -29,6 +30,7 @@
+ #include "storage/MediaManager.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
++#include "utils/log.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -79,15 +81,24 @@ int Select(const std::string& title, const std::vector<std::string>& items, int
+   return list->IsConfirmed() && index >= 0 && static_cast<size_t>(index) < items.size() ? index : -1;
+ }
+ 
++Control* Equalizer()
++{
++  auto* engine = dynamic_cast<ActiveAE::CActiveAE*>(CServiceBroker::GetActiveAE());
++  return engine ? &engine->Equalizer() : nullptr;
++}
++
++// Of the profile that is loaded now.
++std::string File()
++{
++  return CSpecialProtocol::TranslatePath("special://profile/hades-pcm-equalizer.txt");
++}
++
+ struct Dialog
+ {
+   std::shared_ptr<const std::string> session;
++  std::string file;
+ 
+-  Control* Engine() const
+-  {
+-    auto* engine = dynamic_cast<ActiveAE::CActiveAE*>(CServiceBroker::GetActiveAE());
+-    return engine && session == Session() ? &engine->Equalizer() : nullptr;
+-  }
++  Control* Engine() const { return session == Session() ? Equalizer() : nullptr; }
+ 
+   std::optional<Action> Choose(const std::vector<Action>& actions, const Control::State& state) const
+   {
+@@ -151,6 +162,21 @@ struct Dialog
+ 
+   void Neutral() const { Message(Label(65817)); }
+   void Unusable() const { Message(Label(65849)); }
++  void NotSaved() const { Message(Label(65819)); }
++
++  // The disk can take a while to confirm.
++  bool Save(const Choice& choice) const
++  {
++    auto done = std::make_shared<bool>(false);
++#if defined(TARGET_LINUX)
++    CGUIDialogBusy::WaitDetached([path = file, choice, done](const std::atomic<bool>&)
++                                 { *done = SaveChoice(path, choice); },
++                                 100, false);
++#endif
++    if (!*done)
++      CLog::Log(LOGWARNING, "PCM equalizer: cannot save {}", file);
++    return *done;
++  }
+ 
+   bool Review(const Filters& filters, const Control::State& state, bool apply) const
+   {
+@@ -242,14 +268,36 @@ void ShowEqualizer()
+ 
+   const auto settings = CServiceBroker::GetSettingsComponent();
+   const auto profiles = settings ? settings->GetProfileManager() : nullptr;
+-  Dialog dialog{Session()};
+-  if (dialog.session && profiles && profiles->GetReadyProfileId() >= 0)
+-    EDITOR::Edit(dialog);
++  Dialog dialog{Session(), File()};
++  if (!dialog.session || !profiles || profiles->GetReadyProfileId() < 0)
++    return;
++#if defined(TARGET_LINUX)
++  const auto* control = dialog.Engine();
++  if (control && !control->Get().choice.filters && LoadChoice(dialog.file).damaged)
++    Message(Label(65818));
++#endif
++  EDITOR::Edit(dialog);
++}
++
++void EnterProfile()
++{
++#if defined(TARGET_LINUX)
++  auto* control = Equalizer();
++  if (!control)
++    return;
++  const auto session = control->Get().session;
++  const auto file = File();
++  auto saved = LoadChoice(file);
++  if (saved.damaged)
++    CLog::Log(LOGWARNING, "PCM equalizer: {} is damaged and is not used", file);
++  else if (saved.choice.filters && control->Restore(session, std::move(saved.choice)))
++    CLog::Log(LOGINFO, "PCM equalizer: {}", control->Get().choice.on ? "on" : "off");
++#endif
+ }
+ 
+ void LeaveProfile()
+ {
+-  if (auto* engine = dynamic_cast<ActiveAE::CActiveAE*>(CServiceBroker::GetActiveAE()))
+-    engine->Equalizer().Leave();
++  if (auto* control = Equalizer())
++    control->Leave();
+ }
+ } // namespace AE::PEQ
+diff --git a/xbmc/settings/HadesEqualizer.h b/xbmc/settings/HadesEqualizer.h
+index 4753c046db621a4ecaa7e376aa61b88dac8e44ee..3f88cde81614e96032bef615873cd16e7cd1e7e4 100644
+--- a/xbmc/settings/HadesEqualizer.h
++++ b/xbmc/settings/HadesEqualizer.h
+@@ -15,6 +15,10 @@ namespace AE::PEQ
+ inline constexpr auto SETTING = "audiooutput.hadesequalizer";
+ void ShowEqualizer();
+ 
++// Once the profile of a user is loaded: what this one chose last time. It is
++// read once, and not again for each sound.
++void EnterProfile();
++
+ // Before a user signs out or another profile loads. The filters of this one
+ // stop, and what a dialog or a file still being read brings later is refused.
+ void LeaveProfile();
+diff --git a/xbmc/settings/HadesPcmEditor.h b/xbmc/settings/HadesPcmEditor.h
+index 68e2052528ff129bb4f8bc1ef42d1d30c3c79eae..6bb6e4fdedffdbf552db4c4d22388754162d9e52 100644
+--- a/xbmc/settings/HadesPcmEditor.h
++++ b/xbmc/settings/HadesPcmEditor.h
+@@ -81,7 +81,10 @@ void Edit(Dialog& dialog)
+   if (!control || !(*action == Action::UNDO ? control->Undo(state.session)
+                                             : control->Set(state.session, std::move(next))))
+     return;
+-  if (control->Get().unusable)
++  const auto now = control->Get();
++  if (!dialog.Save(now.choice))
++    dialog.NotSaved();
++  if (now.unusable)
+     dialog.Unusable();
+ }
+ } // namespace AE::PEQ::EDITOR
