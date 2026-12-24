@@ -900,6 +900,16 @@ void Alike()
   Person p(w);
   p.Until(Step::WELCOME);
   Say(SheetOf(p.Now(), numbers).text.find("67284") != std::string::npos, "a Spyder3: what it is for is said from the first moment");
+  for (const auto& [name, slow] : {std::pair{"Spyder3", true}, {"Spyder4", true}, {"Spyder5", true}, {"SpyderX", false}, {"i1Display Pro", false}})
+  {
+    State aimed;
+    aimed.step = Step::AIM, aimed.meter = name, aimed.light = 30.0;
+    const std::string waits = SheetOf(aimed, numbers).note;
+    aimed.steady = true;
+    const std::string goes = SheetOf(aimed, numbers).note;
+    Say(waits.ends_with("\n67059") && goes.ends_with(slow ? "\n67289" : "\n67058"),
+        std::string("a ") + name + (slow ? ": that its check takes minutes, and begins with a black screen, is said before" : ": its check is short"));
+  }
   p.To(Step::KIND);
   const Sheet kinds = SheetOf(p.Now(), numbers);
   Say(kinds.title == "67281" && kinds.text == "67282" && kinds.note == "67283" && kinds.choices.size() == 3 && offers(p.Now(), Press::PICK, 11) && !offers(p.Now(), Press::PICK, 6),
@@ -1309,11 +1319,12 @@ void Sheets()
     own.trouble = "file";
     own.result.greysBefore.mean = 10.1, own.result.greysAfter.mean = 0.3;
     own.result.white = 129.0, own.facts.white = 142.5, own.facts.gamma = 2.21, own.facts.black[1] = 0.02;
-    for (const Step step : {Step::KIND, Step::AMOUNT, Step::RESULT, Step::TROUBLE})
+    own.meter = "Spyder3", own.light = 30.6;
+    for (const Step step : {Step::AIM, Step::KIND, Step::AMOUNT, Step::RESULT, Step::TROUBLE})
       for (const bool better : {false, true})
       {
         own.step = step;
-        own.result.greys = better;
+        own.result.greys = own.steady = better;
         room("spyder3", SheetOf(own, words, g_mark));
       }
   }

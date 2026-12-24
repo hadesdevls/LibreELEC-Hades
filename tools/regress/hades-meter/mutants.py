@@ -142,6 +142,7 @@ MUTANTS = {
     'written-as-its-own': ('guide', M + 'Kept.cpp', '!wanted.ownWhite && (keeping.hdr', '(keeping.hdr', '^FAIL: the colours that a Spyder3 sees'),
     'written-late': ('guide', M + 'Kept.cpp', "  if (!shelf.Write(records.Text()))\n    return false;\n  bool good = true;\n  for (const Value& value : after)",
                      '  bool good = true;\n  for (const Value& value : after)', '^FAIL: '),
+    'long-and-black': ('guide', M + 'GuideWords.cpp', 'IsSlow(s.meter) ? 67289 : 67058', '67058', '^FAIL: a Spyder[345]: that its check takes minutes'),
     'another-one': ('guide', M + 'GuideWords.cpp', 's.trouble == "another"', 's.trouble != "absent"',
                     r'^FAIL: (that it is another meter is said|hades-web/tests/page/sheets\.json)'),
     'none-at-first': ('guide', M + 'Guide.cpp', '  Clean();\n  for (bool there = false;; there = true)', '  Clean();\n  Enter(Step::WELCOME);\n  for (bool there = false;; there = true)',
