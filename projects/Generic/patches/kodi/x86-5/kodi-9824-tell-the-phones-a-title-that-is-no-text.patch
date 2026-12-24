@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:31 +0000
+Subject: [PATCH] [Hades][Web] Tell the phones a title that is no text
+
+A name of a track, a title or a label that comes from a file or an
+add-on may have bytes that are not UTF-8. Kodi's writer of JSON gives
+nothing for those, and an empty text went to the phones where a value
+belongs: no page could read the message, nor any other while that film
+played.
+
+Such bytes are told as U+FFFD now, and only where the value has them:
+the rest is written as before. A part of what the phones are told that
+is over 32 KB is told again with its texts cut at 120 letters.
+
+Fixes: 459939842602 ("[Hades][Web] Add "Hades in your browser" to the settings")
+---
+ xbmc/network/hadesweb/CMakeLists.txt |  1 +
+ xbmc/network/hadesweb/HadesWeb.cpp   | 18 +++---
+ xbmc/network/hadesweb/Parts.cpp      |  6 +-
+ xbmc/network/hadesweb/Told.h         | 84 ++++++++++++++++++++++++++++
+ 4 files changed, 96 insertions(+), 13 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/Told.h
+
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index b24f56a123ae2cd9e6c0527d3ac755458b24339c..ecff11b4d0e80e30b3efa13bc541c6ec5f56cb0a 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -32,6 +32,7 @@ set(HEADERS Actions.h
+             Service.h
+             SettingsList.h
+             SoundCurve.h
++            Told.h
+             Windows.h
+             rescue/Helper.h)
+ 
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index ba21cd75bbae9b92db8569e44a7b4d1facbd1698..1bea29168cfa1474b12425a8b1f20c415255ba64 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -13,6 +13,7 @@
+ #include "InputLevel.h"
+ #include "Parts.h"
+ #include "ServiceBroker.h"
++#include "Told.h"
+ #include "Windows.h"
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+@@ -69,7 +70,6 @@
+ using namespace HADESWEB;
+ using namespace KODI::MESSAGING;
+ using KODI::GUILIB::GUIINFO::CGUIInfoLabel;
+-using HADESWEB::PARTS::Json;
+ using HADESWEB::PARTS::OnApplication;
+ using HADESWEB::PARTS::Text;
+ 
+@@ -865,7 +865,7 @@ void CHadesWeb::Gather()
+     if (const std::string cover = PARTS::PictureName(item); !cover.empty())
+       now["cover"] = StringUtils::Format("{:x}", std::hash<std::string>{}(cover));
+   }
+-  sections.emplace_back("now", Level::GUEST, Json(now));
++  sections.emplace_back("now", Level::GUEST, JsonToTell(now));
+ 
+   // ... and its chapters, for the bar of its time: where each one begins, in seconds, and its name
+   const int chapters = plays ? player->GetChapterCount() : 0;
+@@ -882,7 +882,7 @@ void CHadesWeb::Gather()
+       mark.push_back(HADESWEB::CleanName(name));
+       marks.push_back(std::move(mark));
+     }
+-    m_marks = Json(marks);
++    m_marks = JsonToTell(marks);
+   }
+   sections.emplace_back("marks", Level::GUEST, m_marks);
+ 
+@@ -907,7 +907,7 @@ void CHadesWeb::Gather()
+     add("channels", "hades.audio.channels");
+     add("rate", "hades.audio.rate");
+   }
+-  sections.emplace_back("out", Level::GUEST, Json(out));
++  sections.emplace_back("out", Level::GUEST, JsonToTell(out));
+ 
+   // the volume
+   const auto volume = CServiceBroker::GetAppComponents().GetComponent<CApplicationVolumeHandling>();
+@@ -918,7 +918,7 @@ void CHadesWeb::Gather()
+   sound["muted"] = (volume->IsMuted() && !theirs) || CServiceBroker::GetPeripherals().IsMuted();
+   if (!receiver)
+     sound["level"] = static_cast<int>(volume->GetVolumePercent() + 0.5f);
+-  sections.emplace_back("vol", Level::GUEST, Json(sound));
++  sections.emplace_back("vol", Level::GUEST, JsonToTell(sound));
+ 
+   // what has the focus, and what a phone needs to use it
+   const std::vector<InFront> front = InFrontNow();
+@@ -934,7 +934,7 @@ void CHadesWeb::Gather()
+     ++needs;
+   focus["needs"] = needs;
+   focus["question"] = Check(Level::ADMINISTER, Op::OK, asks) == Result::QUESTION;
+-  sections.emplace_back("focus", Level::REMOTE, Json(focus));
++  sections.emplace_back("focus", Level::REMOTE, JsonToTell(focus));
+ 
+   // a text that the TV asks for: what is there already goes too, unless it is a password
+   CVariant ask(CVariant::VariantTypeNull);
+@@ -961,15 +961,15 @@ void CHadesWeb::Gather()
+   }
+   m_asked = keyboard || numeric;
+   // (who may not write there is not told what it is about either)
+-  sections.emplace_back("ask", static_cast<Level>(needs), Json(ask));
++  sections.emplace_back("ask", static_cast<Level>(needs), JsonToTell(ask));
+ 
+   CVariant tv(CVariant::VariantTypeObject);
+   tv["name"] = settings->GetSettings()->GetString(CSettings::SETTING_SERVICES_DEVICENAME);
+-  sections.emplace_back("tv", Level::GUEST, Json(tv));
++  sections.emplace_back("tv", Level::GUEST, JsonToTell(tv));
+ 
+   // ... and what each part has to say
+   const PARTS::Tell tell = [&sections](const char* name, Level least, const CVariant& what)
+-  { sections.emplace_back(name, least, Json(what)); };
++  { sections.emplace_back(name, least, JsonToTell(what)); };
+   PARTS::TellFilm(tell);
+   PARTS::TellLibrary(tell);
+   PARTS::TellSettings(tell);
+diff --git a/xbmc/network/hadesweb/Parts.cpp b/xbmc/network/hadesweb/Parts.cpp
+index 18765c64e1cb558df001d65dcd05049f341a68d3..956222843d7e187c40be5e89bdb5c36b59b884f9 100644
+--- a/xbmc/network/hadesweb/Parts.cpp
++++ b/xbmc/network/hadesweb/Parts.cpp
+@@ -8,11 +8,11 @@
+ 
+ #include "Parts.h"
+ #include "ServiceBroker.h"
++#include "Told.h"
+ #include "jobs/JobManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+-#include "utils/JSONVariantWriter.h"
+ #include "utils/Variant.h"
+ 
+ #include <atomic>
+@@ -70,9 +70,7 @@ std::string Text(uint32_t id)
+ 
+ std::string Json(const CVariant& value)
+ {
+-  std::string out;
+-  CJSONVariantWriter::Write(value, out, true);
+-  return out;
++  return JsonOf(value);
+ }
+ 
+ int64_t Clock()
+diff --git a/xbmc/network/hadesweb/Told.h b/xbmc/network/hadesweb/Told.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2602a8291b80b3ee8a0760c32758369619ddf210
+--- /dev/null
++++ b/xbmc/network/hadesweb/Told.h
+@@ -0,0 +1,84 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Orders.h"
++#include "utils/JSONVariantWriter.h"
++#include "utils/Variant.h"
++
++#include <cstddef>
++#include <limits>
++#include <string>
++#include <string_view>
++
++/*!
++ * \file
++ * \brief Hades: what the phones are told, as JSON ("Hades in your browser"). A file or an add-on gives its names in any
++ *        bytes and of any length, and the writer of Kodi writes nothing at all where one of them is not UTF-8
++ */
++namespace HADESWEB
++{
++
++//! In UTF-8, and of `most` bytes and a mark at most: U+FFFD for each byte that is of no letter, and never half a letter
++inline std::string Tidy(std::string_view text, size_t most)
++{
++  if (text.size() <= most && IsUtf8(text))
++    return std::string(text);
++  std::string out;
++  while (!text.empty())
++  {
++    size_t size = 1;
++    while (size <= 4 && !IsUtf8(text.substr(0, size)))
++      ++size;
++    const std::string_view letter = size <= 4 ? text.substr(0, size) : "\xEF\xBF\xBD";
++    if (out.size() + letter.size() > most)
++      return out + "\xE2\x80\xA6";
++    out += letter;
++    text.remove_prefix(size <= 4 ? letter.size() : 1);
++  }
++  return out;
++}
++
++//! ... each text in it
++inline CVariant TidyAll(const CVariant& value, size_t most)
++{
++  CVariant out(value.type());
++  if (value.isString())
++    return CVariant(Tidy(std::string_view(value.c_str(), value.size()), most));
++  if (value.isArray())
++    for (auto one = value.begin_array(); one != value.end_array(); ++one)
++      out.push_back(TidyAll(*one, most));
++  else if (value.isObject())
++    for (auto one = value.begin_map(); one != value.end_map(); ++one)
++      out[Tidy(one->first, most)] = TidyAll(one->second, most);
++  else
++    return value;
++  return out;
++}
++
++//! It, as JSON: always something that is
++inline std::string JsonOf(const CVariant& value)
++{
++  std::string out;
++  if (CJSONVariantWriter::Write(value, out, true) ||
++      CJSONVariantWriter::Write(TidyAll(value, std::numeric_limits<size_t>::max()), out, true))
++    return out;
++  return "null";
++}
++
++//! ... for a part of what all the phones are told, that goes in one packet: long names are cut where it would be too much
++inline std::string JsonToTell(const CVariant& value)
++{
++  constexpr size_t FITS = 32 * 1024;
++  constexpr size_t LONGEST = 120;
++  std::string out = JsonOf(value);
++  return out.size() <= FITS ? out : JsonOf(TidyAll(value, LONGEST));
++}
++
++} // namespace HADESWEB
