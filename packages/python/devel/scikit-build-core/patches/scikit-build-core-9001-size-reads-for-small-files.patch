@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:46:49 +0000
+Subject: [PATCH] wheel: size the read buffer for small files
+
+Most files in the pybind11 wheel are headers. A full 1 MiB read request
+can reserve more memory than the previous whole-file read on this input.
+Use the known file size as a hint, with a floor for short or size-less
+inputs. Keep the 1 MiB cap, ZIP64 selection and incremental hashes.
+---
+ src/scikit_build_core/build/_wheelfile.py | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/scikit_build_core/build/_wheelfile.py b/src/scikit_build_core/build/_wheelfile.py
+index 5ba2697..f6357b5 100644
+--- a/src/scikit_build_core/build/_wheelfile.py
++++ b/src/scikit_build_core/build/_wheelfile.py
+@@ -297,7 +297,8 @@ class WheelWriter:
+             zinfo.file_size = st.st_size
+             digest = hashlib.sha256()
+             with self._zipfile.open(zinfo, "w") as dest:
+-                while chunk := f.read(1024 * 1024):
++                block_size = max(8192, min(st.st_size, 1024 * 1024))
++                while chunk := f.read(block_size):
+                     digest.update(chunk)
+                     dest.write(chunk)
+         self._records.append((zinfo.filename, digest.digest(), zinfo.file_size))
