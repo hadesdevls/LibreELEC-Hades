@@ -48,6 +48,7 @@ const shell = {
   projector: () => state.projector?.brand ? brought(import('./projector.js')).then(m => m?.projector(shell))
     : shell.open('settings', 'system.projector'),
   calibration: file => brought(import('./calibration.js')).then(m => m?.calibration(shell, file)),
+  room: files => brought(import('./room.js')).then(m => m?.correction(shell, files)),
 };
 const brought = one => one.catch(() => say(t('part.no')));
 /** The file of a section: asked for once more when it did not come, for a wifi that was cut for a moment */

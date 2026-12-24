@@ -28,6 +28,7 @@ const places = shell => [
   [t('lips'), t('find.lips'), () => shell.open('sound'), 3],
   [t('equalizer'), t('find.equalizer'), () => shell.open('sound'), 3],
   [t('speakers'), t('find.speakers'), () => shell.open('sound'), 3],
+  [t('room'), t('find.room'), () => shell.room(), 3],
   [t('moments'), t('find.moments'), () => shell.moments(), 3],
   [t('report'), t('find.report'), () => shell.open('pc', 'report'), 4],
   [t('phones'), t('find.phones'), () => shell.open('pc', 'phones'), 4],

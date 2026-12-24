@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026-present Hades
 //
-// The section Sound: what happens to the sound of this film, lips and voices, the equalizer and the speakers
-// (speakers.js).
+// The section Sound: what happens to the sound of this film, lips and voices, the equalizer, the speakers (speakers.js) and
+// the correction of the room (room.js).
 // The equalizer is that of Kodi and its file: a band that is moved here writes the file again, and Kodi draws its curve.
 import {el, set, fill, button, sheet, shut, say, hide} from './dom.js';
 import {state, pull, order, send} from './link.js';
 import {page, part, row, slider, pills, note, cap, num, clamp, last, pickFile, sure} from './kit.js';
 import {response, hz, db, SPAN} from './curve.js';
 import {speakers, speaker} from './speakers.js';
+import {room} from './room.js';
 import {plays, volume} from './now.js';
 import {audio, audioNow, about, tongue, delay} from './tracks.js';
 import {only} from './settings.js';
@@ -177,11 +178,11 @@ export default function sound(shell) {
   const what = el('p', {class: 'lead'}), loud = volume(), track = row({icon: 'speaker', name: t('track.audio'), run: () => audio(shell)});
   const tracks = el('div', {class: 'group'}, track.node);
   const late = delay('audio'), lips = part(t('lips.match'), late.node, cap(t('lips.now'))), rest = el('div'), bands = equalizer();
-  const spots = speakers();
+  const spots = speakers(), walls = room(shell);
   const more = only('system.audio', {'audiooutput.hadescentrelevel': [t('voices'), t('voices.why')],
     'audiooutput.hadesdrc': [t('night'), t('night.why')],
     'audiooutput.stereoupmix': [t('upmix'), t('upmix.why')]});
-  const works = el('div', {class: 'wide2 t'}, bands.node, el('div', {}, spots.node, el('section', {}, more.node),
+  const works = el('div', {class: 'wide2 t'}, el('div', {}, bands.node, walls.node), el('div', {}, spots.node, el('section', {}, more.node),
     el('section', {class: 'group'}, row({icon: 'tune', name: t('sound.all'), help: t('sound.all.why'),
       run: () => shell.open('settings', 'system.audio')}).node)));
   const node = page(t('sound'), el('div', {class: 'two t as'}, el('section', {}, what, loud.node, tracks), lips),
@@ -201,9 +202,11 @@ export default function sound(shell) {
         shut();
         putSetting('audiooutput.passthrough', 'false');
       }})])})));
-    set(bands.node, {class: asis ? 'rests' : null, inert: asis});
+    for (const one of [bands, walls])
+      set(one.node, {class: asis ? 'rests' : null, inert: asis});
     set(more.node, {class: asis ? 'group sets rests' : 'group sets', inert: asis});
     bands.update();
+    walls.update();
     spots.update(asis);
     more.update();
   }};

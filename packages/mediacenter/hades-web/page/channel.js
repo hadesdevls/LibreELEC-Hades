@@ -38,7 +38,7 @@ export const OPS = {
   calibration: [172], calibrationadd: [173, 'named'], calibrationuse: [174, 'named'], calibrationout: [175, 'text'],
   calibrationhalf: [180, 'number'],
   equalizer: [144], equalizeron: [145, 'number'], equalizerin: [146, 'named'], equalizerundo: [147], speaker: [148, 'number'],
-  equalizerown: [149, 'named'],
+  equalizerown: [149, 'named'], room: [151], roomfile: [152, 'named'], roomlook: [153, 'text'], roomdo: [154, 'named'],
   speakerto: [155, 'named'], speakersdo: [156, 'named'],
   pc: [160], log: [161, 'number', 'words'], report: [162], reportpart: [163, 'number', 'bytes'], phones: [164],
   phonelevel: [165, 'named'], phoneout: [166, 'named'], update: [167, 'number'],

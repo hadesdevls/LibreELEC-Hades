@@ -8,11 +8,12 @@ import {readFile} from './kit.js';
 import {addSubtitle} from './tracks.js';
 import {bringFilters} from './sound.js';
 import {bring} from './rules.js';
+import {named} from './room.js';
 import {t} from './text.js';
 
 const MOST = 2 << 20;
-// (one of calibration is much larger, and its own panel looks at it and says what it is)
-const CALIBRATION = /\.(cube|3dl|3dlut|cal)$/i;
+// (these are much larger, and their own panels look at them and say what they are; a correction of the room has several)
+const CALIBRATION = /\.(cube|3dl|3dlut|cal)$/i, ROOM = /\.(wav|cfg)$/i;
 /** [what it is, what it would do, how] of a file, or null */
 export function kindOf(bytes, name) {
   const end = name.split('.').pop().toLowerCase(), text = new TextDecoder().decode(bytes.subarray(0, 65536));
@@ -25,11 +26,18 @@ export function kindOf(bytes, name) {
   return null;
 }
 
-export function take(file, shell) {
+export function take(files, shell) {
+  if (files.some(f => ROOM.test(f.name)))
+    return shell.room(files);
+  const [file] = files;
+  if (files.length > 1)
+    say(t('drop.one', {name: file.name}));
   if (CALIBRATION.test(file.name))
     return shell.calibration(file);
   readFile(file, MOST, (bytes, name) => {
     const what = kindOf(bytes, name);
+    if (!what && named(new TextDecoder().decode(bytes)))
+      return shell.room([file]);
     if (!what)
       return say(t('drop.no'));
     sheet(what[0], [el('p', {class: 'soft', text: name, dir: 'auto'}), el('p', {text: what[1]}), button({name: t('drop.use'), class: 'btn on wide',

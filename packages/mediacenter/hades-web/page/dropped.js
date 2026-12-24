@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026-present Hades
 //
-// A file over the page, wherever: it says so, and drop.js looks at it when it is let go.
+// A file over the page, wherever, or several: it says so, and drop.js looks at them when they are let go.
 import {el, icon, say} from './dom.js';
 import {level, state} from './link.js';
 import {t} from './text.js';
@@ -28,8 +28,8 @@ export function begin(shell) {
       return;
     e.preventDefault();
     clear();
-    const file = e.dataTransfer.files[0];
-    if (file)
-      import('./drop.js').then(m => m.take(file, shell), () => say(t('part.no')));
+    const files = [...e.dataTransfer.files];
+    if (files.length)
+      import('./drop.js').then(m => m.take(files, shell), () => say(t('part.no')));
   });
 }
