@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:38:14 +0000
+Subject: [PATCH] [Hades][ActiveAE] Keep the sound of a pause at any speed
+
+A pause keeps the sound that the output had not played, for the resume,
+when the engine knows for how long the video clock has stood still. It
+reckoned that for a clock that runs at the speed of time. At 1.5 times
+that speed it read a clock faster than time, so nothing was known: the
+sound was let go, and after the resume there was silence for 0.9 s and
+1 s of the film was never heard. A slower clock read as one that had
+stood still for part of the time, and the sound came back that late.
+
+Reckon it at the speed of the clock, which it keeps while it stands
+still, and turn what the picture moved before the resume was heard into
+time in the same way. At 1.5 times nothing is lost now, and the sound
+goes on where the picture is, as it did at normal speed.
+
+A clock that runs on while the stream is paused is still reckoned as
+before. That is a fast forward, not a pause of the picture, and nothing
+is kept for it: what plays after it is not what played before.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 20 +++++++++-------
+ .../Engines/ActiveAE/ActiveAEStream.cpp       | 11 +++++++++
+ .../Engines/ActiveAE/ActiveAEStream.h         |  4 ++++
+ .../AudioEngine/Utils/PassthroughPause.h      | 17 +++++++++----
+ .../Utils/test/TestPassthroughPause.cpp       | 24 +++++++++++++++++++
+ 5 files changed, 62 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index feb98d9f37d12b8268d16f89e00d98a20c4acc4d..3c48b1e2da76be967d8395b4989ac56d25b557ba 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2550,8 +2550,7 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+     refused = "its sync is not measured yet";
+   else if (static_cast<unsigned int>(stream->m_format.m_streamInfo.GetDuration()) == 0)
+     refused = "its frames have no length";
+-  else if (!PTPAUSE::FrozenFor(stream->m_rawClockRead, std::chrono::steady_clock::now(),
+-                               stream->m_pClock->GetClock()))
++  else if (!stream->ClockFrozenFor(std::chrono::steady_clock::now(), stream->m_pClock->GetClock()))
+     refused = "the engine has no recent reading of the video clock";
+   const std::string type = CAEUtil::StreamTypeToStr(stream->m_format.m_streamInfo.m_type);
+   if (refused)
+@@ -2679,7 +2678,7 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+   // that it held when the sink answered (it plays out)
+   const auto now = std::chrono::steady_clock::now();
+   const double clockMs = stream->m_pClock->GetClock();
+-  const double frozenMs = PTPAUSE::FrozenFor(stream->m_rawClockRead, now, clockMs).value_or(0.0);
++  const double frozenMs = stream->ClockFrozenFor(now, clockMs).value_or(0.0);
+   const double deviceMs = device.GetDelay() * 1000;
+   hold.clockMs = clockMs;
+   hold.heardMs = frozenMs + deviceMs;
+@@ -2767,9 +2766,10 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+ 
+   // The picture moved this much before the engine heard of the resume: the sound that the device
+   // played after it stopped is what it is ahead now. The sink puts a pause of what is left of it,
+-  // less what the device holds then, before the first packet it writes (PTPAUSE::GapMs()).
++  // less what the device holds then, before the first packet it writes (PTPAUSE::GapMs()). What it
++  // moved is film, and the gap is time: a film at 1.5 times its speed moves 1.5 ms each ms.
+   const double clockMs = stream->m_pClock->GetClock();
+-  const double movedMs = clockMs - hold.clockMs;
++  const double movedMs = (clockMs - hold.clockMs) / stream->GetForwardClockSpeed();
+   SinkResumeGap gap;
+   gap.aheadMs = hold.heardMs - movedMs;
+   gap.at = now;
+@@ -2940,7 +2940,7 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+   const auto state = stream->m_syncState;
+   const auto now = std::chrono::steady_clock::now();
+   const double clockMs = stream->m_pClock->GetClock();
+-  const std::optional<double> frozen = PTPAUSE::FrozenFor(stream->m_rawClockRead, now, clockMs);
++  const std::optional<double> frozen = stream->ClockFrozenFor(now, clockMs);
+   const char* refused = nullptr;
+   if (m_state != AE_TOP_CONFIGURED_PLAY && m_state != AE_TOP_CONFIGURED_IDLE)
+     refused = "the output is not open";
+@@ -3134,9 +3134,10 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+ 
+   // The picture moved this much before the engine heard of the resume: the sound that the device
+   // played after it stopped is what it is ahead now. The sink puts what is left of it, less what
+-  // the device holds, as silence before the first copy, to the frame (PcmPause.h).
++  // the device holds, as silence before the first copy, to the frame (PcmPause.h). What it moved is
++  // film, and the gap is time (as in ResumeRawStream()).
+   const double clockMs = stream->m_pClock->GetClock();
+-  const double movedMs = clockMs - hold.clockMs;
++  const double movedMs = (clockMs - hold.clockMs) / stream->GetForwardClockSpeed();
+   SinkResumeGap gap;
+   gap.aheadMs = hold.heardMs - movedMs;
+   gap.at = now;
+@@ -3849,7 +3850,8 @@ bool CActiveAE::RunStages()
+         // Hades: when the video clock last ran, for a pause of passthrough (HoldRawStream()) and of
+         // PCM (HoldPcmStream())
+         if (m_mode == MODE_RAW || m_mode == MODE_PCM)
+-          PTPAUSE::NoteClock((*it)->m_rawClockRead, std::chrono::steady_clock::now(), clock);
++          PTPAUSE::NoteClock((*it)->m_rawClockRead, std::chrono::steady_clock::now(), clock,
++                             (*it)->GetForwardClockSpeed());
+ 
+         // underestimate error for TrueHD passthrough
+         // oscillations should be less than frametime 40ms to avoid unnecessary a/v sync corrections
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index dc0ed7d304a98e8f417fb6a53b5df35e8c031b6a..4e7bdb19b44df892b43a6ce9153a53d4d4c397a4 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -262,6 +262,17 @@ double CActiveAEStream::GetForwardClockSpeed() const
+   return ForwardSpeed(m_pClock ? m_pClock->GetClockSpeed() : 1.0);
+ }
+ 
++std::optional<double> CActiveAEStream::ClockFrozenFor(std::chrono::steady_clock::time_point now,
++                                                      double clockMs) const
++{
++  // A clock that stands still keeps the speed that it had (CDVDClock). One that runs on as the
++  // stream is paused is of a picture that goes on without its sound: fast forward, whose speed is
++  // not one that the sound was played at. Taken for one at 1, it says that nothing is known, and
++  // nothing is kept: what plays after a fast forward is not what played before it.
++  const bool runs = m_pClock && m_pClock->GetClock() != clockMs;
++  return AE::PTPAUSE::FrozenFor(m_rawClockRead, now, clockMs, runs ? 1.0 : GetForwardClockSpeed());
++}
++
+ double CActiveAEStream::ForwardSpeed(double clockSpeed)
+ {
+   return clockSpeed > 0.0 ? clockSpeed : 1.0;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index be5a5b5cdd86ad68c9952f0b235b489b9e614880..50f7c9d2e5a173d0d115143bfff68926830dd803 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -264,6 +264,10 @@ protected:
+    * forward.
+    */
+   double GetForwardClockSpeed() const;
++  //! Hades: how long the video clock has stood still at now, when it read clockMs
++  //! (PassthroughPause.h, FrozenFor()), for a pause that keeps its sound
++  std::optional<double> ClockFrozenFor(std::chrono::steady_clock::time_point now,
++                                       double clockMs) const;
+   //! Hades: how fast the clock is taken to run while the output of the stream plays: at its own
+   //! speed for a stream that is resampled to it. The rest play as they are, passthrough and PCM that
+   //! the player's clock follows, and are measured as they always were.
+diff --git a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+index bb36d4f730297cd4ed9bbd24b6d27999b6e1227a..3c4e1b2432dd564aea3cfdb8ad7fb4a8ebd0b4a2 100644
+--- a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
++++ b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+@@ -77,7 +77,12 @@ constexpr double CLOCK_READ_MAX_AGE_MS = 1000.0;
+ //! still for that long, and measured from there, every reading after it read the same stand, until
+ //! a pause took it for time with the picture stopped and brought the sound back that much late.
+ //! Against the reading before it, the next reading of a clock that runs puts it right.
+-inline void NoteClock(std::optional<ClockRead>& last, Clock::time_point at, double clockMs)
++//! \param speed what the clock runs at (CDVDClock::GetClockSpeed(): 1.5 with a tempo of 1.5, 1.04 for
++//! a film shown a little faster to match the display); it keeps it while it stands still
++inline void NoteClock(std::optional<ClockRead>& last,
++                      Clock::time_point at,
++                      double clockMs,
++                      double speed = 1.0)
+ {
+   if (last && clockMs == last->clockMs)
+   {
+@@ -89,7 +94,7 @@ inline void NoteClock(std::optional<ClockRead>& last, Clock::time_point at, doub
+   {
+     const Clock::time_point from = last->readAt.value_or(last->at);
+     const double since = std::chrono::duration<double, std::milli>(at - from).count();
+-    const double ran = clockMs - last->clockMs;
++    const double ran = (clockMs - last->clockMs) / speed;
+     // (1 ms and 1 % of slack: the clock is adjusted a little to the display)
+     if (ran + 1.0 + since * 0.01 < since)
+     {
+@@ -104,17 +109,19 @@ inline void NoteClock(std::optional<ClockRead>& last, Clock::time_point at, doub
+ 
+ //! How long, in ms, the video clock has stood still at now, when it reads clockMs: the time since
+ //! the last reading of it while it ran, less what it ran after that reading. nullopt when there is
+-//! no such reading, when it is too old, or when the clock ran back or faster than time since.
++//! no such reading, when it is too old, or when the clock ran back or faster than its speed since.
++//! \param speed what the clock runs at (NoteClock())
+ inline std::optional<double> FrozenFor(const std::optional<ClockRead>& last,
+                                        Clock::time_point now,
+-                                       double clockMs)
++                                       double clockMs,
++                                       double speed = 1.0)
+ {
+   if (!last)
+     return std::nullopt;
+   const double since = std::chrono::duration<double, std::milli>(now - last->at).count();
+   if (since < 0.0 || since > CLOCK_READ_MAX_AGE_MS)
+     return std::nullopt;
+-  const double ran = clockMs - last->clockMs;
++  const double ran = (clockMs - last->clockMs) / speed;
+   // (1 ms and 5 % of slack: the clock is adjusted a little to the display)
+   if (ran < -1.0 || ran > since * 1.05 + 1.0)
+     return std::nullopt;
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+index 73d6efdfaad3932f6bde69a3503bc55af7fdb78b..9cef0f880917685aa0cb4e6db66f3ae19c568c69 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+@@ -183,6 +183,30 @@ TEST(TestPassthroughPause, HowLongTheClockStood)
+   EXPECT_FALSE(FrozenFor(last, At(150), 1100.0));
+ }
+ 
++TEST(TestPassthroughPause, AClockAtAnotherSpeedRunsAtItsSpeed)
++{
++  // Read every 40 ms, a clock at 1.5 or 0.8 times real time is one that runs; it stops 10 ms after
++  // the reading at 120 ms, and at 160 ms it has stood still for 30 ms. Taken for one at 1, the fast
++  // one runs faster than time (nothing is known then, and a pause lets the sound go) and the slow
++  // one stood still a fifth of the time.
++  for (const double speed : {1.5, 0.8, 1.0427})
++  {
++    std::optional<ClockRead> last;
++    for (int t = 0; t <= 120; t += 40)
++    {
++      NoteClock(last, At(t), 1000.0 + t * speed, speed);
++      EXPECT_EQ(At(t), last->at) << "speed " << speed;
++      ASSERT_TRUE(FrozenFor(last, At(t + 20), 1000.0 + (t + 20) * speed, speed));
++      EXPECT_NEAR(0.0, *FrozenFor(last, At(t + 20), 1000.0 + (t + 20) * speed, speed), 1e-9);
++    }
++    const double stopped = 1000.0 + 130 * speed;
++    ASSERT_TRUE(FrozenFor(last, At(160), stopped, speed));
++    EXPECT_NEAR(30.0, *FrozenFor(last, At(160), stopped, speed), 1e-9) << "speed " << speed;
++    NoteClock(last, At(160), stopped, speed);
++    EXPECT_NEAR(30.0, *FrozenFor(last, At(160), stopped, speed), 1e-3) << "speed " << speed;
++  }
++}
++
+ TEST(TestPassthroughPause, WhatAPacketGivenBackIsKeptAs)
+ {
+   EXPECT_EQ(Kept::SOUND, Classify(true, false, 61440, 0));
