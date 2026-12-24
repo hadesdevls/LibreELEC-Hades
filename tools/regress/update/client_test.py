@@ -521,6 +521,12 @@ SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] =
 got = hu.fetch_releases(ch, t, TD3)
 check('list: fetched, its serial kept', got[0]['serial'] == 3 and hu.stored_serial(
     os.path.join(TD3, 'releases-serial.json'), 'stable') == 3)
+# (fetched, not only read: a list that a trusted key does not sign is not taken, and nothing of it is kept)
+SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] = releases(4, items, signer='a')
+raises('list: fetched, signed by a key that is not trusted', hu.Untrusted, hu.fetch_releases, ch, t, TD3,
+       contains='does not trust')
+check('list: its serial is not kept then', hu.stored_serial(os.path.join(TD3, 'releases-serial.json'), 'stable') == 3)
+SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] = rd, rs
 # (a list published in part: not "none published"; none of the two: none published)
 SERVED.pop(base + 'hades-releases.json.sig')
 raises('list: the list without its signature, not "none published"', hu.Untrusted, hu.fetch_releases, ch, t, TD3,
@@ -644,6 +650,10 @@ with open(tarp, 'ab') as f:
     f.write(b'x')
 raises('kept: other bytes than the signed ones', hu.ChannelError, hu.check_kept, U, tarp, C20, OSR, trust_dir=TDK,
        contains='SHA-256')
+U = fresh('update6b')
+tarp, e = placed_tar(U, '2.1', 2100099, min_serial=2000199)
+raises('kept: a newer release that cannot be installed over this one', hu.ChannelError, hu.check_kept, U, tarp, C20, OSR,
+       trust_dir=TDK, contains='it needs 2000199 or newer')
 U = fresh('update7')
 tarp, e = placed_tar(U, '2.0.1', 2000199, signer='a')
 raises('kept: a list signed by a key that the policy dropped', hu.ChannelError, hu.check_kept, U, tarp, C20, OSR,

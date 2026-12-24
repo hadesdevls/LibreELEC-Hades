@@ -66,7 +66,7 @@ def lines(path, status):
 
 def check(path):
     group, variant = path.stem.split("-")
-    totals = {"client": 172, "ui": 43, "restore": 73}
+    totals = {"client": 175, "ui": 43, "restore": 73}
     need(group in totals and path.suffix == ".log", "unknown test")
     good = lines(path.with_name(group + "-with.log"), 0)
     names = [row[4:] for row in good if row.startswith("ok: ")]
