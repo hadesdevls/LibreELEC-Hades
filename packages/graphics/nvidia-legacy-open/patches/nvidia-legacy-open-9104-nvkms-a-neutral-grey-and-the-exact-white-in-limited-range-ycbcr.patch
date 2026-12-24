@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:54:47 +0000
+Subject: [PATCH] nvkms: a neutral grey and the exact white in limited range
+ YCbCr
+
+The RGB to limited range YCbCr matrices of the output (OCSC1) are written
+with S5.14 coefficients, each rounded on its own. The chroma rows of some
+do not add up to 0: Cb of BT.2020 and BT.709 and Cr of BT.601 are one
+step short, so a white has that component a quarter of a 12-bit code
+under neutral, and 2047 instead of 2048 where the hardware truncates. The
+luma rows of BT.709 and BT.601 are one step over 219/256.
+
+Five coefficients change by one step, those that leave the least error
+over the RGB cube with the chroma rows at exactly 0 and the luma rows at
+exactly 219/256. Worst error in codes of 12 bits, before and now: Cb of
+BT.2020 -0.25 and +0.07; Y and Cb of BT.709 +0.25, -0.25 and -0.06,
++0.12; Cr and Y of BT.601 -0.25, +0.25 and -0.08, -0.10. Every other row
+was already at its best and stays as it is.
+---
+ src/nvidia-modeset/src/nvkms-evo3.c | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-evo3.c
+index 27e533a..d3613af 100644
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -1702,19 +1702,26 @@ static void EvoSetProcAmpC3(NVDispEvoPtr pDispEvo, const NvU32 head,
+         DRF_DEF(C37D, _HEAD_SET_PROCAMP, _BLACK_LEVEL, _GRAPHICS));
+ }
+ 
++/*
++ * Hades: these are 3x4 matrices with S5.14 coefficients (truncated from S5.16
++ * SW-specified values), 1.0 is code 4096 of 12 bits. Of the coefficients
++ * around the exact ones, those whose chroma rows add up to exactly 0, so that
++ * every grey is neutral, and whose luma row adds up to exactly 219/256, so that
++ * white is code 3760; within that, of least error over the RGB cube.
++ */
+ static const struct NvKmsCscMatrix RGBToLimitedRangeYCbCrRec2020Matrix = {{
+     {   0x7000, 0x1f9900, 0x1ff700, 0x8000 },
+     {   0x3988,   0x947c,    0xcfc, 0x1000 },
+-    { 0x1fe0b8, 0x1faf44,   0x7000, 0x8000 },
++    { 0x1fe0b8, 0x1faf48,   0x7000, 0x8000 },
+ }};
+ static const struct NvKmsCscMatrix RGBToLimitedRangeYCbCrRec709Matrix = {{
+     {   0x7000, 0x1f9a44, 0x1ff5bc, 0x8000 },
+-    {   0x2e90,   0x9ca4,    0xfd0, 0x1000 },
+-    { 0x1fe654, 0x1fa9a8,   0x7000, 0x8000 },
++    {   0x2e90,   0x9ca0,    0xfd0, 0x1000 },
++    { 0x1fe654, 0x1fa9ac,   0x7000, 0x8000 },
+ }};
+ static const struct NvKmsCscMatrix RGBToLimitedRangeYCbCrRec601Matrix = {{
+-    {   0x7000, 0x1fa234, 0x1fedc8, 0x8000 },
+-    {   0x417c,   0x8090,   0x18f8, 0x1000 },
++    {   0x7000, 0x1fa238, 0x1fedc8, 0x8000 },
++    {   0x417c,   0x808c,   0x18f8, 0x1000 },
+     { 0x1fda34, 0x1fb5cc,   0x7000, 0x8000 },
+ }};
+ static const struct NvKmsCscMatrix RGBToLimitedRangeRGB = {{
