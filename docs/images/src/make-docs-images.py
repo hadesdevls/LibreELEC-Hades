@@ -45,15 +45,24 @@ def save_png(name, rgba):
 
 
 def headers(b):
-    w, h, s = 1600, 560, 0.82
-    light = b.tall(w, h, s, h / 2.0 - 4 * s)  # (h, w, 3), 0 where there is no light
+    """The picture at the head of the README, wide and low: the eclipse on the left and the name beside it."""
+    w, h, radius, gap = 1920, 440, 112, 116
+    name = b.text_mask('HADES', 146, 300, tracking=0.40)
+    small = b.text_mask('LibreELEC', 45, 400, tracking=0.16)
+    left = (w - 2 * radius - gap - name.shape[1]) / 2.0
+    lead = 60
+    top = (h - small.shape[0] - lead - name.shape[0]) / 2.0
+    # the line of the lens ends before the name begins
+    light = b.mark(w, h, left + radius, h / 2.0, radius, streak=(0.35, 0.95))  # (h, w, 3), 0 where there is no light
+    x = left + 2 * radius + gap
+    b.put(light, small, x + 2, top, b.SMALL)
+    b.put(light, name, x, top + small.shape[0] + lead, b.NAME_TOP, b.NAME_BOTTOM)
     # for a dark page: the light is the picture, and how much light, its opacity
-    alpha = light.max(axis=2)
-    # the far glow reaches the top edge of the picture: it fades out over the top lines instead of being cut
-    fade = b.smoothstep(0.0, 150.0, np.arange(h, dtype=np.float64) + 0.5)[:, None]
-    alpha = alpha * fade
-    light = light * fade[..., None]
-    colour = np.where(alpha[..., None] > 1e-6, light / np.maximum(alpha[..., None], 1e-6), 0.0)
+    # (the far glow reaches the edges: it fades out over the outer lines instead of being cut)
+    y = np.arange(h, dtype=np.float64) + 0.5
+    fade = (b.smoothstep(0.0, 0.26 * h, y) * b.smoothstep(0.0, 0.26 * h, h - y))[:, None]
+    alpha = light.max(axis=2) * fade
+    colour = np.where(alpha[..., None] > 1e-6, light * fade[..., None] / np.maximum(alpha[..., None], 1e-6), 0.0)
     out = np.empty((h, w, 4), np.uint8)
     out[..., :3] = b.to8(colour)
     out[..., 3] = b.to8(alpha)
@@ -62,7 +71,7 @@ def headers(b):
     tile = b.TILE[None, None, :] + light * (1.0 - b.TILE[None, None, :])
     out = np.empty((h, w, 4), np.uint8)
     out[..., :3] = b.to8(tile, b.TILE)
-    out[..., 3] = np.clip(np.rint(b.rounded(w, h, 0.045 * h) * 255.0), 0, 255).astype(np.uint8)
+    out[..., 3] = np.clip(np.rint(b.rounded(w, h, 0.09 * h) * 255.0), 0, 255).astype(np.uint8)
     save_png('header-light.png', out)
 
 

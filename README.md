@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/header-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/images/header-light.png">
-    <img alt="LibreELEC Hades: an eclipse at the instant of its first light, over the name" src="docs/images/header-light.png" width="640">
+    <img alt="LibreELEC Hades: an eclipse at the instant of its first light, beside the name" src="docs/images/header-light.png" width="100%">
   </picture>
 </p>
 
@@ -15,28 +15,77 @@
 <p align="center">
   <a href="https://github.com/hadesdevls/LibreELEC-Hades/releases/latest">Download</a> &nbsp;|&nbsp;
   <a href="#installing-and-starting">Install</a> &nbsp;|&nbsp;
-  <a href="docs/features.md">What it adds</a> &nbsp;|&nbsp;
+  <a href="#what-it-does">What it does</a> &nbsp;|&nbsp;
   <a href="docs/settings.md">Settings</a> &nbsp;|&nbsp;
   <a href="https://forum.libreelec.tv/thread/30682-x86-64-hadesdevls-builds-libreelec-hades-native-dolby-vision-hdr10-and-3d/">Forum</a> &nbsp;|&nbsp;
   <a href="https://github.com/hadesdevls/LibreELEC-Hades/issues">Issues</a>
 </p>
 
-> **Unofficial.** LibreELEC Hades is a personal build, not made, supported or endorsed by Team LibreELEC, Team Kodi, Dolby, HDR10+ Technologies, NVIDIA, AMD or Intel, so please ask for help with it here and not there. [NOTICE.md](NOTICE.md) has the trademarks and licenses.
+LibreELEC Hades turns the PC you already have into the player of your home cinema. It is a build of [LibreELEC](https://libreelec.tv), which makes a 64-bit PC run Kodi and little else, and it keeps all of it. What it adds is what a home cinema asks of a PC: Dolby Vision sent to the TV over HDMI the way Dolby Vision players send it, including profile 7 with its full enhancement layer, HDR10+, 3D from Blu-ray and MV-HEVC, Dolby Atmos and the other HD sound formats passed to your receiver untouched, and the tools of a calibrated home cinema.
 
-LibreELEC Hades is a build of [LibreELEC](https://libreelec.tv) for 64-bit PCs. LibreELEC turns a PC into a media center that runs Kodi and little else; LibreELEC Hades keeps all of it and adds what a home cinema asks of a PC: Dolby Vision sent to the TV over HDMI the way Dolby Vision players send it, including profile 7 with its full enhancement layer, HDR10+, 3D from Blu-ray and MV-HEVC, Dolby Atmos and the other HD sound formats passed to your receiver untouched, and the tools of a calibrated home cinema. It installs on a USB drive in a few minutes, from Windows or from Linux, and changes nothing in Windows.
+**Try it in three steps:** [download it](https://github.com/hadesdevls/LibreELEC-Hades/releases/latest), write it to a USB drive with the installer for Windows or Linux, and start the PC from that drive. It takes a few minutes and changes nothing in Windows.
 
 <p align="center">
-  <img alt="The player information of LibreELEC Hades over a Dolby Vision profile 7 film: the path of the signal from the film through Hades to the TV, the details of each part, and a bar with the graphics, the memory and the button for the output of the video" src="docs/images/player-information.png" width="900">
-  <br><sub>The player information (press O): Kodi's own rendering of the page, in a virtual machine, with the values of a Dolby Vision profile 7 film with Dolby TrueHD Atmos on an LG C5 filled in.</sub>
+  <img alt="The player information of LibreELEC Hades over a Dolby Vision profile 7 film: the path of the signal from the film through Hades to the TV, the details of each part, and a bar with the graphics, the memory and the button for the output of the video" src="docs/images/player-information.jpg" width="100%">
+  <br><sub>The player information (press O) says what the film carries, what LibreELEC Hades does with it and what reaches the TV.</sub>
+  <br><sub>Sample film: Cosmos Laundromat, an <a href="CREDITS.md#the-films-in-the-pictures">open film</a> that is free to use and has a Dolby Vision master of its own, of 4000 nits. The light of the scene is its own; the enhancement layer (FEL), the other levels, the sound and the TV are an example, those of a 4K disc on a Dolby Vision TV.</sub>
 </p>
+
+## A look around
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img alt="Home in the Hades look: the artwork of the selected film behind a row of rounded cards" src="docs/images/home.jpg" width="100%">
+      <br><b>The Hades look.</b> A home screen led by the artwork of what you choose. Kodi's Estuary is there too, and stays the default.
+      <br><sub>Sample library, of <a href="CREDITS.md#the-films-in-the-pictures">open films</a> that are free to use.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img alt="The video analyzer over a film in HDR: the light of the picture, where each brightness goes, and its colors" src="docs/images/video-analyzer.jpg" width="100%">
+      <br><b>The video analyzer.</b> The light of the film, what your screen can show of it, and where each brightness goes.
+      <br><sub>Sample film: <a href="CREDITS.md#the-films-in-the-pictures">an open film</a>, free to use.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img alt="Hades in your browser on a phone: what plays, and the picture adjusted from the phone" src="docs/images/browser-phone.jpg" width="100%">
+      <br><b>Hades in your browser.</b> Your phone, tablet or computer as the remote, with nothing to install.
+      <br><sub>Sample library, of <a href="CREDITS.md#the-films-in-the-pictures">open films</a> that are free to use.</sub>
+    </td>
+    <td valign="top">
+      <img alt="The picture by hand over a film: the list of what can be changed, from the midtones to a curve of your own, each with its value and what it does" src="docs/images/picture-by-hand.jpg" width="100%">
+      <br><b>The picture by hand, and calibration.</b> Adjust it with the film in front of you, or let a color meter guide you.
+      <br><sub>Sample film: <a href="CREDITS.md#the-films-in-the-pictures">an open film</a>, free to use.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img alt="The Audio page of the player information: the sound that goes out, and the speakers on a plan of the room" src="docs/images/player-information-audio.jpg" width="100%">
+      <br><b>Your speakers.</b> A plan of the room with the ones that get sound, and what your receiver declares.
+      <br><sub>The values are an example, of a film with Dolby TrueHD Atmos 7.1.</sub>
+    </td>
+    <td valign="top">
+      <img alt="The installer for Windows: the version it installs, signed and complete, the drives to choose from, and what happens to the one you choose" src="docs/images/installer-windows.png" width="100%">
+      <br><b>The installers.</b> For Windows and for Linux: they list only the drives that they may write, and read back what they wrote.
+    </td>
+  </tr>
+</table>
+
+<sub>Screens of LibreELEC Hades 3.0, taken in a virtual machine and, for the installer, in Windows. The films in them are open films of the Blender Foundation and Blender Studio, free to use under Creative Commons licenses and shown only as samples: <a href="CREDITS.md#the-films-in-the-pictures">their authors and licenses</a>. The profile 7 with FEL, the sound, the TV, the receiver and the projector are examples, filled in for the pictures.</sub>
 
 **Seen on video:** [Lon.TV tried LibreELEC Hades](https://www.youtube.com/watch?v=l3ZxRpUobhc) on two PCs, with Dolby Vision FEL, Dolby TrueHD Atmos and DTS:X.
 
+> **Unofficial.** LibreELEC Hades is a personal build, not made, supported or endorsed by Team LibreELEC, Team Kodi, Dolby, HDR10+ Technologies, NVIDIA, AMD or Intel, so please ask for help with it here and not there. [NOTICE.md](NOTICE.md) has the trademarks and licenses.
+
 ## What it does
 
-This is an overview; **[Extras of Hades](docs/features.md) explains every feature, one by one, with the setting that controls it.**
+The overview, by subject. **[Extras of Hades](docs/features.md) explains every feature, one by one, with the setting that controls it.**
+
+[Dolby Vision](#dolby-vision) &nbsp;|&nbsp; [HDR and the picture](#hdr-and-the-picture) &nbsp;|&nbsp; [Motion](#motion-and-timing) &nbsp;|&nbsp; [Sound](#sound) &nbsp;|&nbsp; [3D](#3d) &nbsp;|&nbsp; [Subtitles, discs and streams](#subtitles-discs-and-streams) &nbsp;|&nbsp; [Menus and remote](#the-menus-and-a-remote-in-your-browser) &nbsp;|&nbsp; [Home cinema](#a-home-cinema) &nbsp;|&nbsp; [Safety](#safe-on-a-pc-that-also-runs-windows) &nbsp;|&nbsp; [Setting up](#easy-to-set-up-and-to-check)
 
 ### Dolby Vision
+
+What the disc or the stream carries reaches the TV, and the TV does the rest.
 
 - **Native Dolby Vision over HDMI.** Each picture is rebuilt as the Dolby Vision specification defines it, the full enhancement layer of profile 7 included, and sent with the metadata of every frame; the TV does its own Dolby Vision processing, as with a certified player. Profiles 5, 7 and 8.1, on NVIDIA, AMD and Intel graphics, also through a passive DisplayPort adapter and through DisplayPort to HDMI converters that leave the picture untouched.
 - **For every kind of TV input:** Low-Latency Dolby Vision for an input in game mode, the older signaling that some TVs of 2016 ask for, and Dolby Vision for the menus, so the TV does not switch its picture mode when a film starts or ends.
@@ -46,6 +95,8 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 - **The light of a whole film** drawn as a graph, and **picture profiles** that give some films settings of their own.
 
 ### HDR and the picture
+
+Every kind of HDR goes out as it should, and the picture can be fitted to the display you have, a projector included.
 
 - **HDR as it should be sent:** HDR10+ with the metadata of each frame, HLG, and HDR at 10 or 12 bits where an HDMI 2.0 link would carry RGB at 8.
 - **For projectors and displays that map HDR poorly,** LibreELEC Hades maps HDR10, HDR10+ and Dolby Vision to the peak, the colors and the black of your display, Dolby Vision with the studio's trims and HDR10, if you choose, scene by scene (dynamic tone mapping). A display without HDR gets HDR mapped to SDR with the reference method of ITU-R BT.2390.
@@ -65,6 +116,8 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 - **DVDs and films stored as interlaced video** play at the rate of the film, each picture once.
 
 ### Sound
+
+Your receiver gets the sound as the disc has it. What the PC decodes can be corrected for your room.
 
 - **Dolby TrueHD and Dolby Digital Plus with Atmos, and DTS-HD, passed to your receiver untouched,** and kept through a pause and a seek.
 - **A plan of your speakers** in the player information: which ones get sound, and what your receiver declares.
@@ -88,14 +141,33 @@ This is an overview; **[Extras of Hades](docs/features.md) explains every featur
 
 ### The menus, and a remote in your browser
 
+Two looks for the TV, and the same care on the screen in your hand, in 72 languages.
+
+<p align="center">
+  <img alt="Hades in your browser on a computer: the picture of the film before and now, the curve that Hades gives its light, drawn by hand, and the controls, side by side" src="docs/images/browser-computer.jpg" width="100%">
+  <br><sub>Hades in your browser on a computer. On a phone, the same controls fit one hand.</sub>
+</p>
+
 - **Two looks:** Kodi's Estuary, and Hades, with rounded cards, a home screen led by the artwork of what is selected, folders of your add-ons on Home and one search for several of them. The first start shows both and asks.
 - **Hades in your browser:** a phone, a tablet or a computer of your home as the remote, with nothing to install: what plays, the library, the picture and the sound adjusted with the film in front of you, and the state of the PC. Off until you turn it on.
 
 ### A home cinema
 
+<p align="center">
+  <img alt="The controls of the projector at one side of the film" src="docs/images/projector.jpg" width="80%">
+  <br><sub>The controls of the projector, beside the film. The projector is a simulated one, and the film an <a href="CREDITS.md#the-films-in-the-pictures">open film</a>, free to use.</sub>
+</p>
+
 - **A projector on your network** (JVC, Sony or Epson): its lens memory follows the shape of the picture, its picture mode follows the kind of signal, and the player controls stay inside the picture of a scope film. Its own controls (light, laser, aperture, gamma, lens) are on the TV beside the film, it can turn on and off with the PC, and it can say when its lamp or laser is due.
 
 ### Safe on a PC that also runs Windows
+
+Your PC stays yours: nothing of LibreELEC is taken away, and what could be unsafe starts with a safe value that you can change.
+
+<p align="center">
+  <img alt="The boot menu of LibreELEC Hades: the eclipse on the right, and an entry for each way to start, with a line that says what it does" src="docs/images/boot-menu.png" width="80%">
+  <br><sub>The boot menu: each way to start says what it does.</sub>
+</p>
 
 - **Safe defaults:** the internal disks hidden when it runs from USB, file sharing off until you turn it on and then with a password, SSH that takes only keys while root has its default password, and updates only from LibreELEC Hades, signed. Each one can be turned back on.
 - **Sealed while it runs:** until a restart, nothing on the system, root and add-ons included, can change how the computer starts, the system disk or the firmware of its devices.
@@ -136,6 +208,11 @@ All you need is the image (`LibreELEC-Hades-...img.gz`), from the [releases](htt
 3. **Choose "Start LibreELEC Hades"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
 4. **Answer the first-run wizard:** the language, the network and the services, and *Your display*, which says what LibreELEC Hades found and asks only whether it is a projector and whether you want HDR videos as HDR or SDR.
 
+<p align="center">
+  <img alt="The first start of LibreELEC Hades: the eclipse, and the language to choose from a list" src="docs/images/first-start.jpg" width="80%">
+  <br><sub>The first start asks for the language first. Everything can be changed later, in the settings.</sub>
+</p>
+
 [Installing](docs/install.md) has the rest: Secure Boot, the installer for Linux, a disk inside the PC, a PC for LibreELEC Hades alone, and going between Windows and LibreELEC Hades.
 
 ## Your first Dolby Vision video
@@ -173,19 +250,22 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 
 ## Documentation
 
-- [Extras of Hades](docs/features.md): what LibreELEC Hades adds to LibreELEC, one by one, in plain words.
-- [Installing](docs/install.md): the installers for Windows and Linux, Secure Boot, a disk inside the PC, and Windows and LibreELEC Hades on one PC.
-- [Settings](docs/settings.md): what each setting changes, when to touch it, its default and its level.
-- [Security and defaults](docs/security-and-defaults.md): the seal, and each default that differs from LibreELEC, with its reason.
-- [How updates are kept safe](docs/updates.md).
-- [How it works](docs/how-it-works.md): the path of a video to the TV, plainly first and in technical detail further down.
-- [Help with what the screen says](docs/screens.md): the screens before the interface, and what to do at each.
-- [Diagnostics and logs](docs/diagnostics.md): how to get them, and what to look for.
-- [Bluetooth](docs/bluetooth.md): disconnections, a device used in Windows and in LibreELEC Hades, and the codecs.
-- [For skins](docs/skins.md): what LibreELEC Hades publishes for skins and add-ons.
-- [What has been tested](docs/tested.md) and [Known limits](docs/known-limits.md).
-- [Building from source](docs/building.md).
-- [Changelog](CHANGELOG.md), [Credits](CREDITS.md), [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
+| Page | What is in it |
+| --- | --- |
+| [Extras of Hades](docs/features.md) | What LibreELEC Hades adds to LibreELEC, one by one, in plain words |
+| [Installing](docs/install.md) | The installers for Windows and Linux, Secure Boot, a disk inside the PC, and Windows and LibreELEC Hades on one PC |
+| [Settings](docs/settings.md) | What each setting changes, when to touch it, its default and its level |
+| [Security and defaults](docs/security-and-defaults.md) | The seal, and each default that differs from LibreELEC, with its reason |
+| [How updates are kept safe](docs/updates.md) | Who signs an update, and how to check a download yourself |
+| [How it works](docs/how-it-works.md) | The path of a video to the TV, plainly first and in technical detail further down |
+| [Help with what the screen says](docs/screens.md) | The screens before the interface, and what to do at each |
+| [Diagnostics and logs](docs/diagnostics.md) | How to get them, and what to look for |
+| [Bluetooth](docs/bluetooth.md) | Disconnections, a device used in Windows and in LibreELEC Hades, and the codecs |
+| [For skins](docs/skins.md) | What LibreELEC Hades publishes for skins and add-ons |
+| [What has been tested](docs/tested.md) | The graphics, the displays and the features that people have seen working |
+| [Known limits](docs/known-limits.md) | What each kind of graphics, connection and display allows |
+| [Building from source](docs/building.md) | How to make the image yourself |
+| [Changelog](CHANGELOG.md), [Credits](CREDITS.md), [Contributing](CONTRIBUTING.md), [Security](SECURITY.md) | What each version brought, whose work is in it, how to help, and how to report a security problem |
 
 Hades 3.0 uses LibreELEC `master` through b18c00bc493e (13.0 in development), Kodi 22 (`Piers` through 6f3170b16c97) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, with later fixes from its development branch, Mesa 26.3.3, libplacebo through aaafef9d3f42 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
 
