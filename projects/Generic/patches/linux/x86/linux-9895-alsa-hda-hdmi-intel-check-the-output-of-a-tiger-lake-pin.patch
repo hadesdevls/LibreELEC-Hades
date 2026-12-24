@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:33:54 +0000
+Subject: [PATCH] ALSA: hda/hdmi: Check the output of a Tiger Lake pin
+
+Tiger Lake and Alder Lake-P both use the i915 pin fixup on open,
+prepare and return of a valid ELD. An output bit lost across a
+change of display mode stays off even when the driver programs the
+converter and encoding again. Check exactly those two codec IDs.
+Other devices use the same model tables.
+
+Only touch the selected pin with an attached display and an open
+PCM tied to that converter. Confirm selection before writing and
+read back the result before reporting recovery. Keep every other
+control bit without polling or adding a delay.
+
+Thanks to zhang1yun1 for the Tiger Lake case in
+https://github.com/flhs0606/LibreELEC-Hades/pull/2.
+---
+ sound/hda/codecs/hdmi/intelhdmi.c | 72 ++++++++++++++++--------
+ 1 file changed, 47 insertions(+), 25 deletions(-)
+
+diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi.c
+index cffa060..d51413b 100644
+--- a/sound/hda/codecs/hdmi/intelhdmi.c
++++ b/sound/hda/codecs/hdmi/intelhdmi.c
+@@ -476,41 +476,63 @@ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+ }
+ 
+ /*
+- * The output of an HDMI pin of the Alder Lake-P codec (Alder Lake-N has it too), set again where
+- * the display left it off. A mode set of i915 that disables and enables the audio of the
+- * transcoder (hsw_audio_codec_disable() and hsw_audio_codec_enable(): the ELD invalid, then
+- * valid) can leave the pin's widget control at 0, PIN_OUT and EPT cleared, while its stream runs:
+- * the hardware resets it, as it can reset the converter selection of a pin when the transcoder
+- * changes. The driver selects the converter again and rewrites the audio infoframe when the ELD
+- * comes back (update_eld() calls pin_cvt_fixup() for a pin whose stream is set up), but on Intel
+- * it writes PIN_OUT only when the codec is initialized (no dyn_pin_out), and
+- * hdmi_pin_hbr_setup() keeps the bit as it reads it, so the stream and every later one played
+- * silent until the codec was initialized again. Only where a stream of the pin is in use and its
+- * sink has a valid ELD; the encoding of the pin (EPT, HBR) is kept as it is.
++ * On Alder Lake-P (including Alder Lake-N), a transcoder change can
++ * leave PIN_OUT clear even though the PCM is still open. Check Tiger
++ * Lake too. Both use i915's ELD notification and a static PIN_OUT at
++ * initialization. The normal HBR setup changes only the encoding bits.
++ *
++ * The caller requested this device entry with pcm_lock held. Correct
++ * only a missing output bit, keeping the encoding and every other bit.
+  */
+-static void adlp_restore_pin_out(struct hda_codec *codec,
+-				 struct hdmi_spec_per_pin *per_pin)
++static void intel_restore_pin_out(struct hda_codec *codec,
++				  struct hdmi_spec_per_pin *per_pin)
+ {
+ 	struct hdmi_spec *spec = codec->spec;
+-	int pinctl;
++	struct hda_pcm *pcm;
++	hda_nid_t nid = per_pin->pin_nid;
++	int idx = per_pin->pcm_idx;
++	unsigned int ctl, after;
++	int err;
++
++	if (codec->core.vendor_id != 0x80862812 &&
++	    codec->core.vendor_id != 0x8086281c)
++		return;
++	if (idx < 0 || idx >= spec->pcm_used ||
++	    !test_bit(idx, &spec->pcm_in_use) || !per_pin->cvt_nid ||
++	    per_pin->pcm != get_hdmi_pcm(spec, idx) || per_pin->dev_id < 0 ||
++	    !per_pin->sink_eld.monitor_present || !per_pin->sink_eld.eld_valid)
++		return;
++
++	pcm = get_pcm_rec(spec, idx);
++	if (!pcm || pcm->stream->nid != per_pin->cvt_nid)
++		return;
+ 
+-	if (codec->core.vendor_id != 0x8086281c)
++	ctl = snd_hda_codec_read(codec, nid, 0, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
++	if (ctl > 0xff || (ctl & PIN_OUT))
+ 		return;
+-	if (per_pin->pcm_idx < 0 ||
+-	    !test_bit(per_pin->pcm_idx, &spec->pcm_in_use) ||
+-	    !per_pin->sink_eld.eld_valid)
++
++	/* A single-entry port can accept device selection as a no-op. */
++	if (snd_hda_get_dev_select(codec, nid) != per_pin->dev_id)
+ 		return;
+ 
+-	pinctl = snd_hda_codec_read(codec, per_pin->pin_nid, 0,
+-				    AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
+-	if (pinctl < 0 || (pinctl & PIN_OUT))
++	err = snd_hda_codec_write(codec, nid, 0, AC_VERB_SET_PIN_WIDGET_CONTROL,
++				  ctl | PIN_OUT);
++	if (err < 0) {
++		codec_warn(codec, "HDMI pin 0x%x device %d: output enable failed (%d)\n",
++			   nid, per_pin->dev_id, err);
+ 		return;
++	}
+ 
+-	snd_hda_codec_write(codec, per_pin->pin_nid, 0,
+-			    AC_VERB_SET_PIN_WIDGET_CONTROL, pinctl | PIN_OUT);
++	/* A successful write only means the command was sent. */
++	after = snd_hda_codec_read(codec, nid, 0, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
++	if (after != (ctl | PIN_OUT)) {
++		codec_warn(codec, "HDMI pin 0x%x device %d: output not confirmed (0x%02x to 0x%x)\n",
++			   nid, per_pin->dev_id, ctl, after);
++		return;
++	}
+ 	codec_info(codec,
+ 		   "HDMI pin 0x%x: output was off with its stream in use (pin control 0x%02x), enabled again\n",
+-		   per_pin->pin_nid, pinctl);
++		   nid, ctl);
+ }
+ 
+ /* pin_cvt_fixup ops override for HSW+ and VLV+ */
+@@ -522,7 +544,7 @@ static void i915_pin_cvt_fixup(struct hda_codec *codec,
+ 		haswell_verify_D0(codec, per_pin->cvt_nid, per_pin->pin_nid);
+ 		if (!snd_hda_set_dev_select(codec, per_pin->pin_nid,
+ 					    per_pin->dev_id))
+-			adlp_restore_pin_out(codec, per_pin);
++			intel_restore_pin_out(codec, per_pin);
+ 		intel_verify_pin_cvt_connect(codec, per_pin);
+ 		intel_not_share_assigned_cvt(codec, per_pin->pin_nid,
+ 				     per_pin->dev_id, per_pin->mux_idx);
+-- 
+2.53.0
