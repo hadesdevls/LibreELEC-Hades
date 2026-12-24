@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 6 Oct 2026 15:17:28 +0100
+Subject: [PATCH] [VideoInfoScanner] Move adding video extras into its own
+ class.
+
+Adding the extras of an extras folder is about to grow to cover discs,
+so move it out of the scanner, as its artwork was, into
+CVideoInfoScannerExtras. Only movies have extras, so the content type is
+no longer passed in. No change in behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit dc5d38fef861d95e532ace04a9f4b1c8822e5674)
+
+Hades: ProcessVideoVersion() stays a member of the scanner, which here
+uses its database.
+---
+ xbmc/video/CMakeLists.txt             |   2 +
+ xbmc/video/VideoInfoScanner.cpp       |  83 +-----------------
+ xbmc/video/VideoInfoScanner.h         |   3 +-
+ xbmc/video/VideoInfoScannerExtras.cpp | 118 ++++++++++++++++++++++++++
+ xbmc/video/VideoInfoScannerExtras.h   |  43 ++++++++++
+ 5 files changed, 166 insertions(+), 83 deletions(-)
+ create mode 100644 xbmc/video/VideoInfoScannerExtras.cpp
+ create mode 100644 xbmc/video/VideoInfoScannerExtras.h
+
+diff --git a/xbmc/video/CMakeLists.txt b/xbmc/video/CMakeLists.txt
+index 7b86daee7b5746d92a4e66a8947e9c617d1f4200..250e00f183d459e8bfd79b608cc4626da0fd6dfc 100644
+--- a/xbmc/video/CMakeLists.txt
++++ b/xbmc/video/CMakeLists.txt
+@@ -16,6 +16,7 @@ set(SOURCES Bookmark.cpp
+             VideoInfoDownloader.cpp
+             VideoInfoScanner.cpp
+             VideoInfoScannerArt.cpp
++            VideoInfoScannerExtras.cpp
+             VideoInfoTag.cpp
+             VideoItemArtworkHandler.cpp
+             VideoLibraryQueue.cpp
+@@ -47,6 +48,7 @@ set(HEADERS Bookmark.h
+             VideoInfoDownloader.h
+             VideoInfoScanner.h
+             VideoInfoScannerArt.h
++            VideoInfoScannerExtras.h
+             VideoInfoTag.h
+             VideoItemArtworkHandler.h
+             VideoLibraryQueue.h
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index b0f0522b303d98fee78d304591122675935455ba..122fe4741abf6f2592d21e0ffab41c72ca32b907 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -61,7 +61,6 @@
+ #include "video/VideoManagerTypes.h"
+ #include "video/VideoThumbLoader.h"
+ #include "video/VideoUtils.h"
+-#include "video/dialogs/GUIDialogVideoManagerExtras.h"
+ #include "video/dialogs/GUIDialogVideoManagerVersions.h"
+ 
+ #include <algorithm>
+@@ -680,7 +679,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       if (foundSomething && content == ContentType::MOVIES && settings.parent_name &&
+           !m_ignoreVideoExtras && IsVideoExtrasFolder(*pItem))
+       {
+-        if (AddVideoExtras(items, content, pItem->GetPath()))
++        if (m_extras.AddVideoExtras(items, pItem->GetPath()))
+         {
+           CLog::Log(LOGDEBUG, "VideoInfoScanner: Finished adding video extras from dir {}",
+                     CURL::GetRedacted(pItem->GetPath()));
+@@ -3199,86 +3198,6 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     return 0;    // didn't find anything
+   }
+ 
+-  bool CVideoInfoScanner::AddVideoExtras(CFileItemList& items,
+-                                         ContentType content,
+-                                         const std::string& path)
+-  {
+-    int dbId = -1;
+-
+-    // get the library item which was added previously with the specified content type
+-    for (const auto& item : items)
+-    {
+-      if (content == ContentType::MOVIES && !item->IsFolder())
+-      {
+-        dbId = m_database.GetMovieId(item->GetPath());
+-        if (dbId != -1)
+-        {
+-          break;
+-        }
+-      }
+-    }
+-
+-    if (dbId == -1)
+-    {
+-      CLog::Log(LOGERROR, "VideoInfoScanner: Failed to find the library item for video extras {}",
+-                CURL::GetRedacted(path));
+-      return false;
+-    }
+-
+-    // No need to check for .nomedia in the current directory, the caller already checked and this
+-    // function would not have been called if it existed.
+-
+-    // Add video extras to library
+-    CDirectory::EnumerateDirectory(
+-        path,
+-        [this, content, dbId, path](const std::shared_ptr<CFileItem>& item)
+-        {
+-          const std::string extraTypeName =
+-              CGUIDialogVideoManagerExtras::GenerateVideoExtra(path, item->GetPath());
+-
+-          const int idVideoAssetType = m_database.AddVideoVersionType(
+-              extraTypeName, VideoAssetTypeOwner::AUTO, VideoAssetType::EXTRA);
+-
+-          // the video may have been added to the library as a movie earlier (different settings)
+-          const int idMovie{m_database.GetMovieId(item->GetPath())};
+-
+-          if (idMovie <= 0)
+-          {
+-            if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+-                    CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS))
+-            {
+-              CDVDFileInfo::GetFileStreamDetails(item.get());
+-              CLog::Log(LOGDEBUG,
+-                        "VideoInfoScanner: Extracted filestream details from video file {}",
+-                        CURL::GetRedacted(item->GetPath()));
+-            }
+-
+-            m_art.GetArtwork(item.get(), content, true, true, "");
+-
+-            if (m_database.AddVideoAsset(ContentToVideoDbType(content), dbId, idVideoAssetType,
+-                                         VideoAssetType::EXTRA, *item.get()))
+-            {
+-              CLog::Log(LOGDEBUG, "VideoInfoScanner: Added video extra {}",
+-                        CURL::GetRedacted(item->GetPath()));
+-            }
+-            else
+-            {
+-              CLog::Log(LOGERROR, "VideoInfoScanner: Failed to add video extra {}",
+-                        CURL::GetRedacted(item->GetPath()));
+-            }
+-          }
+-          else
+-          {
+-            m_database.ConvertVideoToVersion(ContentToVideoDbType(content), idMovie, dbId,
+-                                             idVideoAssetType, VideoAssetType::EXTRA);
+-          }
+-        },
+-        [](const std::shared_ptr<CFileItem>& dirItem) { return !HasNoMedia(dirItem->GetPath()); },
+-        true, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(), DIR_FLAG_DEFAULTS);
+-
+-    return true;
+-  }
+-
+   CInfoScanner::InfoRet CVideoInfoScanner::AddBlurayPlaylistVersions(
+       const CFileItemList& blurayItems, const ScraperPtr& scraper, bool bDirNames, bool useLocal)
+   {
+diff --git a/xbmc/video/VideoInfoScanner.h b/xbmc/video/VideoInfoScanner.h
+index 9d3f8438eca917aa93c4ab89701388f689b4dfd7..6cd6b79d16a0b208aced8862fd7a4304d278d76e 100644
+--- a/xbmc/video/VideoInfoScanner.h
++++ b/xbmc/video/VideoInfoScanner.h
+@@ -16,6 +16,7 @@
+ #include "utils/RegExp.h"
+ #include "utils/StreamDetails.h"
+ #include "video/VideoInfoScannerArt.h"
++#include "video/VideoInfoScannerExtras.h"
+ 
+ #include <atomic>
+ #include <cstdint>
+@@ -349,7 +350,6 @@ typedef struct SScanSettings
+     EpisodeResult EnumerateSeriesFolder(CFileItem* item, EPISODELIST& episodeList);
+     bool ProcessItemByVideoInfoTag(const CFileItem *item, EPISODELIST &episodeList);
+ 
+-    bool AddVideoExtras(CFileItemList& items, ADDON::ContentType content, const std::string& path);
+     std::pair<VersionConversionResult, int> ProcessVideoVersion(VideoDbContentType itemType,
+                                                                 int dbId,
+                                                                 int targetDbId = -1,
+@@ -426,6 +426,7 @@ typedef struct SScanSettings
+ 
+     //! The artwork side of the scan
+     CVideoInfoScannerArt m_art;
++    CVideoInfoScannerExtras m_extras{m_database, m_art};
+ 
+     //! The file probed last, and its own streams, which its other episodes have too
+     std::optional<std::pair<std::string, CStreamDetails>> m_lastProbed;
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..85b214441553697a703c5c35fa0fe675998e266f
+--- /dev/null
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -0,0 +1,118 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "VideoInfoScannerExtras.h"
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "InfoScanner.h"
++#include "ServiceBroker.h"
++#include "URL.h"
++#include "addons/Scraper.h"
++#include "cores/VideoPlayer/DVDFileInfo.h"
++#include "filesystem/Directory.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/FileExtensionProvider.h"
++#include "utils/log.h"
++#include "video/VideoDatabase.h"
++#include "video/VideoInfoScannerArt.h"
++#include "video/VideoManagerTypes.h"
++#include "video/dialogs/GUIDialogVideoManagerExtras.h"
++
++#include <memory>
++
++using namespace XFILE;
++
++namespace KODI::VIDEO
++{
++CVideoInfoScannerExtras::CVideoInfoScannerExtras(CVideoDatabase& database,
++                                                 const CVideoInfoScannerArt& art)
++  : m_database(database),
++    m_art(art)
++{
++}
++
++bool CVideoInfoScannerExtras::AddVideoExtras(const CFileItemList& items, const std::string& path)
++{
++  int dbId = -1;
++
++  // get the movie which was added previously
++  for (const auto& item : items)
++  {
++    if (!item->IsFolder())
++    {
++      dbId = m_database.GetMovieId(item->GetPath());
++      if (dbId != -1)
++      {
++        break;
++      }
++    }
++  }
++
++  if (dbId == -1)
++  {
++    CLog::Log(LOGERROR, "VideoInfoScanner: Failed to find the library item for video extras {}",
++              CURL::GetRedacted(path));
++    return false;
++  }
++
++  // No need to check for .nomedia in the current directory, the caller already checked and this
++  // function would not have been called if it existed.
++
++  // Add video extras to library
++  CDirectory::EnumerateDirectory(
++      path,
++      [this, dbId, path](const std::shared_ptr<CFileItem>& item)
++      {
++        const std::string extraTypeName =
++            CGUIDialogVideoManagerExtras::GenerateVideoExtra(path, item->GetPath());
++
++        const int idVideoAssetType = m_database.AddVideoVersionType(
++            extraTypeName, VideoAssetTypeOwner::AUTO, VideoAssetType::EXTRA);
++
++        // the video may have been added to the library as a movie earlier (different settings)
++        const int idMovie{m_database.GetMovieId(item->GetPath())};
++
++        if (idMovie <= 0)
++        {
++          if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++                  CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS))
++          {
++            CDVDFileInfo::GetFileStreamDetails(item.get());
++            CLog::Log(LOGDEBUG, "VideoInfoScanner: Extracted filestream details from video file {}",
++                      CURL::GetRedacted(item->GetPath()));
++          }
++
++          m_art.GetArtwork(item.get(), ADDON::ContentType::MOVIES, true, true, "");
++
++          if (m_database.AddVideoAsset(VideoDbContentType::MOVIES, dbId, idVideoAssetType,
++                                       VideoAssetType::EXTRA, *item.get()))
++          {
++            CLog::Log(LOGDEBUG, "VideoInfoScanner: Added video extra {}",
++                      CURL::GetRedacted(item->GetPath()));
++          }
++          else
++          {
++            CLog::Log(LOGERROR, "VideoInfoScanner: Failed to add video extra {}",
++                      CURL::GetRedacted(item->GetPath()));
++          }
++        }
++        else
++        {
++          m_database.ConvertVideoToVersion(VideoDbContentType::MOVIES, idMovie, dbId,
++                                           idVideoAssetType, VideoAssetType::EXTRA);
++        }
++      },
++      [](const std::shared_ptr<CFileItem>& dirItem)
++      { return !CInfoScanner::HasNoMedia(dirItem->GetPath()); }, true,
++      CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(), DIR_FLAG_DEFAULTS);
++
++  return true;
++}
++} // namespace KODI::VIDEO
+diff --git a/xbmc/video/VideoInfoScannerExtras.h b/xbmc/video/VideoInfoScannerExtras.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..06ac84cf5c1419bd90f85913238695e5abe9c914
+--- /dev/null
++++ b/xbmc/video/VideoInfoScannerExtras.h
+@@ -0,0 +1,43 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string>
++
++class CFileItemList;
++class CVideoDatabase;
++
++namespace KODI::VIDEO
++{
++class CVideoInfoScannerArt;
++
++/*!
++ \brief Adds the video extras a scan finds to the movies they belong to.
++
++ One class belongs to a scan, and lives as long as it does.
++ */
++class CVideoInfoScannerExtras
++{
++public:
++  CVideoInfoScannerExtras(CVideoDatabase& database, const CVideoInfoScannerArt& art);
++
++  /*!
++   \brief Add the videos in an extras folder, and in the folders below it, as extras of the movie
++   listed beside it.
++   \param items the listing holding the extras folder
++   \param path the extras folder
++   \return false if no movie was found for the extras, true otherwise
++   */
++  bool AddVideoExtras(const CFileItemList& items, const std::string& path);
++
++private:
++  CVideoDatabase& m_database;
++  const CVideoInfoScannerArt& m_art;
++};
++} // namespace KODI::VIDEO
