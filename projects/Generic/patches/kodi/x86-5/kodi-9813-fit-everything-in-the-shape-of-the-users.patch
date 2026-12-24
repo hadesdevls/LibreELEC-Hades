@@ -1,0 +1,2313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:19:41 +0000
+Subject: [PATCH] [Hades][Windowing] Fit everything in the shape of the user's
+ screen
+
+A projector screen of 2.35:1 shows a film of that shape small, inside
+the black bars of a picture of 16:9, or needs the zoom of the projector
+for each film, and the menus and the subtitles then fall outside of it.
+
+The user can now say the shape of the screen (from 1 to 4), whether it
+is in the middle, at the top or at the bottom of the picture that goes
+out, and how much of each edge is hidden. All of it goes inside: the
+film, whole and as large as it can be without the bars it carries, the
+menus, the subtitles and the photographs. It is what Kodi's calibration
+of the screen already moves, made from those values (ScreenShape.h), so
+what is drawn needs to know nothing of it. Each display keeps its own.
+
+- The area of the film is that of its metadata, or what the black bars
+  measured on its pictures leave. Something seen in a bar, a subtitle
+  burnt there, makes it part of the film. A 3D one is fitted for each
+  eye.
+- The panels that a skin draws beyond the edge of the picture are cut to
+  the shape.
+- Native Dolby Vision goes out bit for bit, so that film stays where it
+  is, and only the menus and the subtitles go inside. The window of the
+  setting says it.
+
+With nothing set, everything is drawn where it was.
+---
+ .../resources/strings.po                      | 111 ++++++++++++
+ .../resource.language.es_ar/strings.po        |  89 ++++++++++
+ .../resource.language.es_es/strings.po        |  89 ++++++++++
+ .../resource.language.es_mx/strings.po        |  89 ++++++++++
+ system/settings/settings.xml                  | 132 ++++++++++++++
+ .../VideoRenderers/ActiveAreaZoom.cpp         |  63 +++++++
+ .../VideoRenderers/ActiveAreaZoom.h           |  37 ++++
+ .../VideoRenderers/BaseRenderer.cpp           |  82 ++++++---
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |   9 +
+ .../HwDecRender/RendererDRMPRIME.cpp          |  10 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      |   6 +-
+ .../VideoRenderers/LinuxRendererGLES.h        |   2 +
+ .../VideoRenderers/OverlayRenderer.cpp        |   7 +
+ .../VideoRenderers/RenderManager.cpp          |  32 +++-
+ .../VideoPlayer/VideoRenderers/SubtitleBars.h |  25 +++
+ .../VideoRenderers/SubtitleBarsGLES.cpp       |   2 +-
+ .../VideoRenderers/SubtitleBarsGLES.h         |   6 +
+ xbmc/dialogs/GUIDialogHadesPicture.cpp        | 120 +++++++++++++
+ xbmc/dialogs/GUIDialogHadesPicture.h          |   9 +-
+ xbmc/guilib/GUIWindowManager.cpp              |  55 +++++-
+ xbmc/settings/DisplaySettings.cpp             |   7 +
+ xbmc/settings/Settings.cpp                    |   3 +-
+ xbmc/settings/Settings.h                      |   8 +
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp |   7 +
+ xbmc/windowing/CMakeLists.txt                 |   1 +
+ xbmc/windowing/GraphicContext.cpp             |  38 +++-
+ xbmc/windowing/GraphicContext.h               |  13 +-
+ xbmc/windowing/ScreenShape.h                  | 162 ++++++++++++++++++
+ xbmc/windowing/gbm/DisplayValues.h            |  12 +-
+ xbmc/windowing/gbm/PictureByHand.h            |  19 +-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  59 +++++++
+ xbmc/windowing/gbm/WinSystemGbm.h             |   5 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  12 +-
+ 33 files changed, 1274 insertions(+), 47 deletions(-)
+ create mode 100644 xbmc/windowing/ScreenShape.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index f6f377deec5f0a8ac317748fc9d691baa647d027..96c9fb4808420db2b64d436807d7daf9c2fce586 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -34252,6 +34252,41 @@ msgctxt "#66830"
+ msgid "No video is playing"
+ msgstr ""
+ 
++#. Hades (3.0): the shape of the screen: a group of settings, and the heading of its window
++msgctxt "#66831"
++msgid "The shape of your screen"
++msgstr ""
++
++#. Hades (3.0): a list: 2.35:1, 2.40:1...
++msgctxt "#66832"
++msgid "Screen shape"
++msgstr ""
++
++#. Hades (3.0): help of 66832
++msgctxt "#66833"
++msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes out as it is, so that film stays where it is: to fit it as well, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
++msgstr ""
++
++#. Hades (3.0): a value of 66832: no shape of its own
++msgctxt "#66834"
++msgid "The whole picture"
++msgstr ""
++
++#. Hades (3.0): a list: where the screen is in the picture that the projector sends
++msgctxt "#66836"
++msgid "Its place"
++msgstr ""
++
++#. Hades (3.0): a value of 66836
++msgctxt "#66837"
++msgid "In the middle"
++msgstr ""
++
++#. Hades (3.0): a value of 66836
++msgctxt "#66838"
++msgid "At the top"
++msgstr ""
++
+ #. Hades (3.0): the player information, one or two words: the curve is not the automatic one
+ msgctxt "#66839"
+ msgid "curve by hand"
+@@ -34307,6 +34342,82 @@ msgctxt "#66849"
+ msgid "Off for this video, so that it plays smoothly"
+ msgstr ""
+ 
++#. Hades (3.0): a value of 66836
++msgctxt "#66850"
++msgid "At the bottom"
++msgstr ""
++
++#. Hades (3.0): help of 66836
++msgctxt "#66851"
++msgid "Where your screen is within the picture that the projector sends, when that picture is taller than the screen."
++msgstr ""
++
++#. Hades (3.0): a slider: hundredths of the height of the picture
++msgctxt "#66852"
++msgid "Hidden at the top"
++msgstr ""
++
++#. Hades (3.0): a slider
++msgctxt "#66853"
++msgid "Hidden at the bottom"
++msgstr ""
++
++#. Hades (3.0): a slider: hundredths of the width of the picture
++msgctxt "#66854"
++msgid "Hidden at the left"
++msgstr ""
++
++#. Hades (3.0): a slider
++msgctxt "#66855"
++msgid "Hidden at the right"
++msgstr ""
++
++#. Hades (3.0): help of 66852 to 66855
++msgctxt "#66856"
++msgid "How much of the picture is not seen at this edge of your screen. Nothing is drawn there: the film becomes a little smaller and stays whole."
++msgstr ""
++
++#. Hades (3.0): a number that is typed: 2.37
++msgctxt "#66858"
++msgid "Another shape"
++msgstr ""
++
++#. Hades (3.0): help of 66858
++msgctxt "#66859"
++msgid "The width of your screen divided by its height, such as 2.37. From 1 to 4."
++msgstr ""
++
++#. Hades (3.0): a notice, under 66831
++msgctxt "#66860"
++msgid "Type a number from 1 to 4, such as 2.37"
++msgstr ""
++
++#. Hades (3.0): it opens the window of 66831
++msgctxt "#66861"
++msgid "Adjust it over the picture"
++msgstr ""
++
++#. Hades (3.0): help of 66861
++msgctxt "#66862"
++msgid "The same values in a small window. With a film behind it, you see it move as you change them."
++msgstr ""
++
++#. Hades (3.0): what became of the shape of the screen in the film that plays
++msgctxt "#66863"
++msgid "Native Dolby Vision: the film stays where it is, and the menus and subtitles go inside"
++msgstr ""
++
++#. Hades (3.0): the player information, of the zoom to the picture without its bars
++msgctxt "#66864"
++msgid "Not used: native Dolby Vision goes out as it is"
++msgstr ""
++
++#. Hades (3.0): the player information, of the zoom to the picture without its bars
++msgctxt "#66865"
++msgid "No black bars seen yet"
++msgstr ""
++
++
+ #. Hades, the projector: help of 66358
+ #: xbmc/dialogs/GUIDialogHadesProjector.cpp
+ msgctxt "#66900"
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index 2b777eb3975e6581b1c79a3e6808ea5af715e30f..749d53051c7a0eb9fe7c114fb66378f730b77b81 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -7660,6 +7660,34 @@ msgctxt "#66830"
+ msgid "No video is playing"
+ msgstr "No se está viendo ningún video"
+ 
++msgctxt "#66831"
++msgid "The shape of your screen"
++msgstr "La forma de tu pantalla"
++
++msgctxt "#66832"
++msgid "Screen shape"
++msgstr "Forma de la pantalla"
++
++msgctxt "#66833"
++msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes out as it is, so that film stays where it is: to fit it as well, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
++msgstr "Para una pantalla de proyector más ancha que 16:9, o una con los bordes tapados. La película se encaja entera en ella, lo más grande posible y sin las franjas negras que trae, y los menús, los subtítulos y las fotos van dentro también. Se guarda para cada pantalla. Dolby Vision nativo sale tal cual, así que esa película no se mueve: para encajarla también, elige HDR10 en «Salida Dolby Vision (este video)» mientras se reproduce."
++
++msgctxt "#66834"
++msgid "The whole picture"
++msgstr "La imagen entera"
++
++msgctxt "#66836"
++msgid "Its place"
++msgstr "Su sitio"
++
++msgctxt "#66837"
++msgid "In the middle"
++msgstr "En el centro"
++
++msgctxt "#66838"
++msgid "At the top"
++msgstr "Arriba"
++
+ #. Hades (3.0): the player information, one or two words: the curve is not the automatic one
+ msgctxt "#66839"
+ msgid "curve by hand"
+@@ -7715,6 +7743,67 @@ msgctxt "#66849"
+ msgid "Off for this video, so that it plays smoothly"
+ msgstr "Quitado en este video para que se vea fluido"
+ 
++msgctxt "#66850"
++msgid "At the bottom"
++msgstr "Abajo"
++
++msgctxt "#66851"
++msgid "Where your screen is within the picture that the projector sends, when that picture is taller than the screen."
++msgstr "En qué parte de la imagen que manda el proyector está tu pantalla, cuando esa imagen es más alta que la pantalla."
++
++msgctxt "#66852"
++msgid "Hidden at the top"
++msgstr "Tapado arriba"
++
++msgctxt "#66853"
++msgid "Hidden at the bottom"
++msgstr "Tapado abajo"
++
++msgctxt "#66854"
++msgid "Hidden at the left"
++msgstr "Tapado a la izquierda"
++
++msgctxt "#66855"
++msgid "Hidden at the right"
++msgstr "Tapado a la derecha"
++
++msgctxt "#66856"
++msgid "How much of the picture is not seen at this edge of your screen. Nothing is drawn there: the film becomes a little smaller and stays whole."
++msgstr "Cuánta imagen no se ve en este borde de tu pantalla. Ahí no se dibuja nada: la película se hace un poco más pequeña y sigue entera."
++
++msgctxt "#66858"
++msgid "Another shape"
++msgstr "Otra forma"
++
++msgctxt "#66859"
++msgid "The width of your screen divided by its height, such as 2.37. From 1 to 4."
++msgstr "El ancho de tu pantalla dividido entre su alto, por ejemplo 2.37. De 1 a 4."
++
++msgctxt "#66860"
++msgid "Type a number from 1 to 4, such as 2.37"
++msgstr "Escribí un número de 1 a 4, por ejemplo 2.37"
++
++msgctxt "#66861"
++msgid "Adjust it over the picture"
++msgstr "Ajustarla sobre la imagen"
++
++msgctxt "#66862"
++msgid "The same values in a small window. With a film behind it, you see it move as you change them."
++msgstr "Los mismos valores en una ventana pequeña. Con una película detrás, la ves moverse mientras los cambias."
++
++msgctxt "#66863"
++msgid "Native Dolby Vision: the film stays where it is, and the menus and subtitles go inside"
++msgstr "Dolby Vision nativo: la película se queda donde está, y los menús y subtítulos van dentro"
++
++msgctxt "#66864"
++msgid "Not used: native Dolby Vision goes out as it is"
++msgstr "No se usa: Dolby Vision nativo sale tal cual"
++
++msgctxt "#66865"
++msgid "No black bars seen yet"
++msgstr "Aún no se han visto franjas negras"
++
++
+ msgctxt "#66900"
+ msgid "Each picture mode of the projector keeps its own light, gamma and colours: with another one, those change too."
+ msgstr "Cada modo de imagen del proyector guarda su propia luz, gamma y colores: con otro, cambian también."
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 80bc8776e5f5a2a33ba72955865c4fd04c064cc4..bd151e362141346556cc9f28e479fbeeb903e7c9 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -2432,6 +2432,34 @@ msgctxt "#66830"
+ msgid "No video is playing"
+ msgstr "No se está viendo ningún vídeo"
+ 
++msgctxt "#66831"
++msgid "The shape of your screen"
++msgstr "La forma de tu pantalla"
++
++msgctxt "#66832"
++msgid "Screen shape"
++msgstr "Forma de la pantalla"
++
++msgctxt "#66833"
++msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes out as it is, so that film stays where it is: to fit it as well, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
++msgstr "Para una pantalla de proyector más ancha que 16:9, o una con los bordes tapados. La película se encaja entera en ella, lo más grande posible y sin las franjas negras que trae, y los menús, los subtítulos y las fotos van dentro también. Se guarda para cada pantalla. Dolby Vision nativo sale tal cual, así que esa película no se mueve: para encajarla también, elige HDR10 en «Salida Dolby Vision (este vídeo)» mientras se reproduce."
++
++msgctxt "#66834"
++msgid "The whole picture"
++msgstr "La imagen entera"
++
++msgctxt "#66836"
++msgid "Its place"
++msgstr "Su sitio"
++
++msgctxt "#66837"
++msgid "In the middle"
++msgstr "En el centro"
++
++msgctxt "#66838"
++msgid "At the top"
++msgstr "Arriba"
++
+ #. Hades (3.0): the player information, one or two words: the curve is not the automatic one
+ msgctxt "#66839"
+ msgid "curve by hand"
+@@ -2487,6 +2515,67 @@ msgctxt "#66849"
+ msgid "Off for this video, so that it plays smoothly"
+ msgstr "Quitado en este vídeo para que se vea fluido"
+ 
++msgctxt "#66850"
++msgid "At the bottom"
++msgstr "Abajo"
++
++msgctxt "#66851"
++msgid "Where your screen is within the picture that the projector sends, when that picture is taller than the screen."
++msgstr "En qué parte de la imagen que manda el proyector está tu pantalla, cuando esa imagen es más alta que la pantalla."
++
++msgctxt "#66852"
++msgid "Hidden at the top"
++msgstr "Tapado arriba"
++
++msgctxt "#66853"
++msgid "Hidden at the bottom"
++msgstr "Tapado abajo"
++
++msgctxt "#66854"
++msgid "Hidden at the left"
++msgstr "Tapado a la izquierda"
++
++msgctxt "#66855"
++msgid "Hidden at the right"
++msgstr "Tapado a la derecha"
++
++msgctxt "#66856"
++msgid "How much of the picture is not seen at this edge of your screen. Nothing is drawn there: the film becomes a little smaller and stays whole."
++msgstr "Cuánta imagen no se ve en este borde de tu pantalla. Ahí no se dibuja nada: la película se hace un poco más pequeña y sigue entera."
++
++msgctxt "#66858"
++msgid "Another shape"
++msgstr "Otra forma"
++
++msgctxt "#66859"
++msgid "The width of your screen divided by its height, such as 2.37. From 1 to 4."
++msgstr "El ancho de tu pantalla dividido entre su alto, por ejemplo 2.37. De 1 a 4."
++
++msgctxt "#66860"
++msgid "Type a number from 1 to 4, such as 2.37"
++msgstr "Escribe un número de 1 a 4, por ejemplo 2.37"
++
++msgctxt "#66861"
++msgid "Adjust it over the picture"
++msgstr "Ajustarla sobre la imagen"
++
++msgctxt "#66862"
++msgid "The same values in a small window. With a film behind it, you see it move as you change them."
++msgstr "Los mismos valores en una ventana pequeña. Con una película detrás, la ves moverse mientras los cambias."
++
++msgctxt "#66863"
++msgid "Native Dolby Vision: the film stays where it is, and the menus and subtitles go inside"
++msgstr "Dolby Vision nativo: la película se queda donde está, y los menús y subtítulos van dentro"
++
++msgctxt "#66864"
++msgid "Not used: native Dolby Vision goes out as it is"
++msgstr "No se usa: Dolby Vision nativo sale tal cual"
++
++msgctxt "#66865"
++msgid "No black bars seen yet"
++msgstr "Aún no se han visto franjas negras"
++
++
+ msgctxt "#66900"
+ msgid "Each picture mode of the projector keeps its own light, gamma and colours: with another one, those change too."
+ msgstr "Cada modo de imagen del proyector guarda su propia luz, gamma y colores: con otro, cambian también."
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index 2720e8b4afbcc19fd9f237bbb0468e6e20e771bc..6530971e998cc4b9d0550ec9302705f9939efc1d 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -3276,6 +3276,34 @@ msgctxt "#66830"
+ msgid "No video is playing"
+ msgstr "No se está viendo ningún video"
+ 
++msgctxt "#66831"
++msgid "The shape of your screen"
++msgstr "La forma de tu pantalla"
++
++msgctxt "#66832"
++msgid "Screen shape"
++msgstr "Forma de la pantalla"
++
++msgctxt "#66833"
++msgid "For a projector screen wider than 16:9, or a screen whose edges are hidden. The film is fitted whole in it, as large as it can be and without the black bars it carries, and the menus, the subtitles and the photographs go inside too. It is kept for each display. Native Dolby Vision goes out as it is, so that film stays where it is: to fit it as well, choose HDR10 in \"Dolby Vision output (this video)\" while it plays."
++msgstr "Para una pantalla de proyector más ancha que 16:9, o una con los bordes tapados. La película se encaja entera en ella, lo más grande posible y sin las franjas negras que trae, y los menús, los subtítulos y las fotos van dentro también. Se guarda para cada pantalla. Dolby Vision nativo sale tal cual, así que esa película no se mueve: para encajarla también, elige HDR10 en «Salida Dolby Vision (este video)» mientras se reproduce."
++
++msgctxt "#66834"
++msgid "The whole picture"
++msgstr "La imagen entera"
++
++msgctxt "#66836"
++msgid "Its place"
++msgstr "Su sitio"
++
++msgctxt "#66837"
++msgid "In the middle"
++msgstr "En el centro"
++
++msgctxt "#66838"
++msgid "At the top"
++msgstr "Arriba"
++
+ #. Hades (3.0): the player information, one or two words: the curve is not the automatic one
+ msgctxt "#66839"
+ msgid "curve by hand"
+@@ -3331,6 +3359,67 @@ msgctxt "#66849"
+ msgid "Off for this video, so that it plays smoothly"
+ msgstr "Quitado en este video para que se vea fluido"
+ 
++msgctxt "#66850"
++msgid "At the bottom"
++msgstr "Abajo"
++
++msgctxt "#66851"
++msgid "Where your screen is within the picture that the projector sends, when that picture is taller than the screen."
++msgstr "En qué parte de la imagen que manda el proyector está tu pantalla, cuando esa imagen es más alta que la pantalla."
++
++msgctxt "#66852"
++msgid "Hidden at the top"
++msgstr "Tapado arriba"
++
++msgctxt "#66853"
++msgid "Hidden at the bottom"
++msgstr "Tapado abajo"
++
++msgctxt "#66854"
++msgid "Hidden at the left"
++msgstr "Tapado a la izquierda"
++
++msgctxt "#66855"
++msgid "Hidden at the right"
++msgstr "Tapado a la derecha"
++
++msgctxt "#66856"
++msgid "How much of the picture is not seen at this edge of your screen. Nothing is drawn there: the film becomes a little smaller and stays whole."
++msgstr "Cuánta imagen no se ve en este borde de tu pantalla. Ahí no se dibuja nada: la película se hace un poco más pequeña y sigue entera."
++
++msgctxt "#66858"
++msgid "Another shape"
++msgstr "Otra forma"
++
++msgctxt "#66859"
++msgid "The width of your screen divided by its height, such as 2.37. From 1 to 4."
++msgstr "El ancho de tu pantalla dividido entre su alto, por ejemplo 2.37. De 1 a 4."
++
++msgctxt "#66860"
++msgid "Type a number from 1 to 4, such as 2.37"
++msgstr "Escribe un número de 1 a 4, por ejemplo 2.37"
++
++msgctxt "#66861"
++msgid "Adjust it over the picture"
++msgstr "Ajustarla sobre la imagen"
++
++msgctxt "#66862"
++msgid "The same values in a small window. With a film behind it, you see it move as you change them."
++msgstr "Los mismos valores en una ventana pequeña. Con una película detrás, la ves moverse mientras los cambias."
++
++msgctxt "#66863"
++msgid "Native Dolby Vision: the film stays where it is, and the menus and subtitles go inside"
++msgstr "Dolby Vision nativo: la película se queda donde está, y los menús y subtítulos van dentro"
++
++msgctxt "#66864"
++msgid "Not used: native Dolby Vision goes out as it is"
++msgstr "No se usa: Dolby Vision nativo sale tal cual"
++
++msgctxt "#66865"
++msgid "No black bars seen yet"
++msgstr "Aún no se han visto franjas negras"
++
++
+ msgctxt "#66900"
+ msgid "Each picture mode of the projector keeps its own light, gamma and colours: with another one, those change too."
+ msgstr "Cada modo de imagen del proyector guarda su propia luz, gamma y colores: con otro, cambian también."
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 69f363e201fbeb4d2467b1016533f4340e4a9132..66a064c2e2bc9a4ffd40644d534aef1574ecc22f 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -7432,6 +7432,138 @@
+         </constraints>
+       </setting>
+       </group>
++      <!-- Hades (3.0): the shape of the user's screen (windowing/ScreenShape.h), kept for each display: a projector's screen
++           wider than the picture of 16:9 that falls on it, or one whose edges are hidden. The film fits whole in it, and the
++           menus, the subtitles and the photographs go inside. The whole picture by default: nothing changes. -->
++      <group id="5" label="66831">
++      <setting id="videoscreen.hadesscreenshape" type="integer" label="66832" help="66833">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>2</level>
++        <default>0</default>
++        <constraints>
++          <options>hadesscreenshapes</options>
++        </constraints>
++        <control type="list" format="string">
++          <heading>66832</heading>
++        </control>
++      </setting>
++      <setting id="videoscreen.hadesscreenat" type="integer" label="66836" help="66851">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <dependencies>
++          <dependency type="enable" setting="videoscreen.hadesscreenshape" operator="!is">0</dependency>
++        </dependencies>
++        <level>2</level>
++        <default>0</default>
++        <constraints>
++          <options>
++            <option label="66837">0</option> <!-- in the middle -->
++            <option label="66838">1</option> <!-- at the top -->
++            <option label="66850">2</option> <!-- at the bottom -->
++          </options>
++        </constraints>
++        <control type="spinner" format="string" />
++      </setting>
++      <setting id="videoscreen.hadesedgetop" type="number" label="66852" help="66856">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>2</level>
++        <default>0.0</default>
++        <constraints>
++          <minimum>0.0</minimum>
++          <step>0.1</step>
++          <maximum>15.0</maximum>
++        </constraints>
++        <control type="slider" format="number">
++          <popup>true</popup>
++          <heading>66852</heading>
++          <format>{:.1f} %</format>
++        </control>
++      </setting>
++      <setting id="videoscreen.hadesedgebottom" type="number" label="66853" help="66856">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>2</level>
++        <default>0.0</default>
++        <constraints>
++          <minimum>0.0</minimum>
++          <step>0.1</step>
++          <maximum>15.0</maximum>
++        </constraints>
++        <control type="slider" format="number">
++          <popup>true</popup>
++          <heading>66853</heading>
++          <format>{:.1f} %</format>
++        </control>
++      </setting>
++      <setting id="videoscreen.hadesedgeleft" type="number" label="66854" help="66856">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>2</level>
++        <default>0.0</default>
++        <constraints>
++          <minimum>0.0</minimum>
++          <step>0.1</step>
++          <maximum>15.0</maximum>
++        </constraints>
++        <control type="slider" format="number">
++          <popup>true</popup>
++          <heading>66854</heading>
++          <format>{:.1f} %</format>
++        </control>
++      </setting>
++      <setting id="videoscreen.hadesedgeright" type="number" label="66855" help="66856">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>2</level>
++        <default>0.0</default>
++        <constraints>
++          <minimum>0.0</minimum>
++          <step>0.1</step>
++          <maximum>15.0</maximum>
++        </constraints>
++        <control type="slider" format="number">
++          <popup>true</popup>
++          <heading>66855</heading>
++          <format>{:.1f} %</format>
++        </control>
++      </setting>
++      <setting id="videoscreen.hadesscreenadjust" type="action" label="66861" help="66862">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>2</level>
++        <control type="button" format="action" />
++      </setting>
++      </group>
+     </category>
+     <category id="audio" label="14221" help="36360">
+       <group id="1" label="14250">
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp
+index 106f7c66e48e2ac09f3213ef6d68e9ac5af638ce..9612269cc94eaa0c32c8e67641b12651595438dd 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp
+@@ -26,6 +26,7 @@ constexpr const char* FIRST = "with the first picture after a start or a seek";
+ constexpr const char* CUT = "at a new scene, which the RPU marks";
+ constexpr const char* GROWN = "after two pictures of four with more of the picture active";
+ constexpr const char* SHRUNK = "after a second with less of the picture active";
++constexpr const char* BARS = "by the black bars measured on its pictures";
+ 
+ Area Union(const Area& a, const Area& b)
+ {
+@@ -59,9 +60,53 @@ Decision CAreaHysteresis::Made() const
+   decision.area = m_shown;
+   decision.how = m_how;
+   decision.why = m_why;
++  decision.told = m_told;
+   return decision;
+ }
+ 
++Decision ForShape(const Decision& metadata, int width, int height, int top, int bottom)
++{
++  Decision made;
++  made.asked = made.byShape = true;
++  if (width <= 0 || height <= 0)
++    return made;
++  made.width = width;
++  made.height = height;
++  const Area whole{0, 0, width, height};
++  made.area = whole;
++  const bool sized = metadata.width == width && metadata.height == height;
++  if (sized && metadata.Zoom())
++  {
++    made.area = metadata.area;
++    made.how = metadata.how;
++    // (picture, or a line of subtitles, in the bars that the metadata say)
++    if (top >= 0)
++      made.area.y1 = std::min(made.area.y1, top);
++    if (bottom >= 0)
++      made.area.y2 = std::max(made.area.y2, height - bottom);
++  }
++  else if (sized && metadata.told && metadata.why && WhyOf(metadata.why, nullptr) == Why::WHOLE)
++    made.how = metadata.how;
++  else if (top < 0 || bottom < 0)
++  {
++    made.why = OFF_NO_BARS;
++    return made;
++  }
++  else if (top + bottom < height)
++  {
++    made.area = {0, top, width, height - bottom};
++    made.how = BARS;
++  }
++  if (made.area.Width() < CAreaHysteresis::MIN_SHARE * width || made.area.Height() < CAreaHysteresis::MIN_SHARE * height)
++  {
++    made.area = whole;
++    made.why = SMALL;
++  }
++  else if (made.area == whole)
++    made.why = WHOLE;
++  return made;
++}
++
+ Decision CAreaHysteresis::Next(const Picture& picture)
+ {
+   if (picture.width <= 0 || picture.height <= 0)
+@@ -89,7 +134,10 @@ Decision CAreaHysteresis::Next(const Picture& picture)
+     else if (a == whole)
+       why = WHOLE;
+     else
++    {
+       candidate = a;
++      m_told = true;
++    }
+   }
+ 
+   // a cut: the RPU marks it, and not as one of a run of marks closer than CUT_SPACING (an RPU that
+@@ -193,6 +241,17 @@ Decision CAreaHysteresis::Next(const Picture& picture)
+   return Made();
+ }
+ 
++CRect AsWide(const CRect& fitted, const CRect& view, double ratio, int rows)
++{
++  if (fitted.Width() >= view.Width() || !(ratio > 0.0) || rows <= 0)
++    return fitted;
++  const double height = static_cast<double>(view.Width()) / ratio;
++  const float more = static_cast<float>((height - static_cast<double>(view.Height())) / 2.0);
++  if (static_cast<double>(more) > 2.0 * height / rows)
++    return fitted;
++  return CRect(view.x1, view.y1 - more, view.x2, view.y2 + more);
++}
++
+ bool PlaceForArea(const CRect& areaDest,
+                   const CRect& wholeDest,
+                   int width,
+@@ -279,6 +338,10 @@ Why WhyOf(const char* off, const char* const* noData)
+     return Why::THREE_D;
+   if (is(OFF_SIZE))
+     return Why::WAITING;
++  if (is(OFF_NO_BARS))
++    return Why::NO_BARS;
++  if (is(OFF_AS_IT_IS))
++    return Why::AS_IT_IS;
+   // (outside the picture, or a reason of the reading of the level 5 block: two blocks, offsets
+   // that leave no picture or fit no reading, a picture of a size the bridge does not take)
+   return Why::NO_FIT;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h
+index d5c98e807c72dd49a04daa98412c1f81f0a0051b..3ad955594284240a4ddcc50cc9088ee637085436 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h
+@@ -51,6 +51,12 @@
+ // draws the area larger than the whole picture is drawn (on a 16:9 TV a 2.39:1 film in a 16:9
+ // picture is already as large as it can be: nothing changes, to the byte). A line in the log says
+ // when it starts, changes and stops, with the area and why.
++//
++// 3.0: where the user said the shape of the screen (videoscreen.hadesscreenshape, windowing/ScreenShape.h), the same
++// zoom is part of it, for every video, 3D ones too (each eye): the film of 2.39:1 whose bars are inside a picture of 16:9
++// fills a screen of 2.39:1. What is zoomed to is then the level 5 area where the video has one, and otherwise what the
++// black rows measured on its pictures leave (SubtitleBars.h: ForShape()). Native Dolby Vision goes out as it is: only the
++// setting above moves it.
+ 
+ #include "utils/Geometry.h"
+ 
+@@ -72,6 +78,8 @@ constexpr const char* OFF_3D = "the video is in 3D or rotated";
+ constexpr const char* OFF_VIEW_MODE = "the view mode is the user's";
+ constexpr const char* OFF_MENU = "a disc menu is shown";
+ constexpr const char* OFF_CROPPED = "the file shows a part of the picture itself: its active area";
++constexpr const char* OFF_NO_BARS = "no black bars are known in its pictures yet";
++constexpr const char* OFF_AS_IT_IS = "native Dolby Vision goes out as it is";
+ constexpr const char* OFF_NOT_LARGER =
+     "the screen shows the active area no larger than the whole picture";
+ 
+@@ -108,6 +116,11 @@ struct Decision
+ {
+   //! the setting is on: a picture queued with it off has a Decision{}, and nothing is changed
+   bool asked = false;
++  //! 3.0: the shape of the screen asks for it, not the setting (ForShape())
++  bool byShape = false;
++  //! 3.0: the metadata of this video have given an area with bars: one that is the whole picture is then no default of
++  //! the encoder
++  bool told = false;
+   //! the size of the picture
+   int width = 0;
+   int height = 0;
+@@ -182,8 +195,30 @@ private:
+   bool m_markTimed = false;
+   long m_markPicture = 0;
+   long m_pictures = 0;
++  bool m_told = false; //!< Decision::told
+ };
+ 
++/*!
++ * \brief What a picture is zoomed to on a screen of a shape of its own (3.0): the area of its metadata, or what its black
++ *        bars leave, always with all that is of the film: where the two do not agree, the larger
++ * \param metadata what CAreaHysteresis says of it; Decision{}: nothing (a 3D video, whose eye is not the coded picture)
++ * \param width, height the picture (one eye of a 3D one)
++ * \param top, bottom its rows that are black for good, at the top and at the bottom (CBarsHysteresis::Free()); -1: not
++ *        known
++ */
++Decision ForShape(const Decision& metadata, int width, int height, int top, int bottom);
++
++/*!
++ * \brief The place of an area on a screen of a shape of its own (3.0), where it fits whole at fitted: as wide as the screen
++ *        where only one or two of its rows at each side are more than the screen has. The bars are measured by pairs of rows,
++ *        and a screen of 2.39:1 is a row or two lower than a film of it: that film is not made smaller, and each of its
++ *        pixels made of others, for them: they fall on the edge of the screen
++ * \param view the screen
++ * \param ratio the area's width by its height, in pixels of the screen
++ * \param rows the rows of the area
++ */
++CRect AsWide(const CRect& fitted, const CRect& view, double ratio, int rows);
++
+ //! Where the whole picture of width x height samples is drawn so that its area lands at areaDest
+ //! (Kodi's place for a picture of the area's shape, CBaseRenderer::CalcDestRect()), on whole
+ //! pixels; false where that does not draw the area larger, by more than a pixel in width and in
+@@ -238,6 +273,8 @@ enum class Why
+   MENU, //!< a disc menu is shown
+   THREE_D, //!< 3D or rotated
+   WAITING, //!< the picture is not of the size its area was read for (a moment, at a change)
++  NO_BARS, //!< no black bars are known yet
++  AS_IT_IS, //!< native Dolby Vision
+ };
+ //! the reason of a Shown (off); noData: the texts of dvbridge_l5_area() that say the metadata have no
+ //! level 5 block or cannot be read (given by the caller, which knows the bridge), nullptr where none
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+index 1c2c9cb46687a6b895005122a5b195526bee8277..793f83e17dd30a3fb4209293bc9d09221ed5d784 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -232,22 +232,27 @@ void CBaseRenderer::ClipRenderRect(float offsetX, float offsetY, float width, fl
+   if (m_alwaysClip || !(CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo() ||
+                         CServiceBroker::GetWinSystem()->GetGfxContext().IsCalibrating()))
+   {
+-    CRect original(m_destRect);
+-    m_destRect.Intersect(CRect(offsetX, offsetY, offsetX + width, offsetY + height));
+-    if (m_destRect != original)
+-    {
+-      float scaleX = m_sourceRect.Width() / original.Width();
+-      float scaleY = m_sourceRect.Height() / original.Height();
+-      m_sourceRect.x1 += (m_destRect.x1 - original.x1) * scaleX;
+-      m_sourceRect.y1 += (m_destRect.y1 - original.y1) * scaleY;
+-      m_sourceRect.x2 += (m_destRect.x2 - original.x2) * scaleX;
+-      m_sourceRect.y2 += (m_destRect.y2 - original.y2) * scaleY;
+-    }
++    CutTo(CRect(offsetX, offsetY, offsetX + width, offsetY + height));
+   }
+ 
+   ReorderDrawPoints();
+ }
+ 
++void CBaseRenderer::CutTo(const CRect& view)
++{
++  const CRect original(m_destRect);
++  m_destRect.Intersect(view);
++  if (m_destRect != original)
++  {
++    float scaleX = m_sourceRect.Width() / original.Width();
++    float scaleY = m_sourceRect.Height() / original.Height();
++    m_sourceRect.x1 += (m_destRect.x1 - original.x1) * scaleX;
++    m_sourceRect.y1 += (m_destRect.y1 - original.y1) * scaleY;
++    m_sourceRect.x2 += (m_destRect.x2 - original.x2) * scaleX;
++    m_sourceRect.y2 += (m_destRect.y2 - original.y2) * scaleY;
++  }
++}
++
+ //***************************************************************************************
+ // CalculateFrameAspectRatio()
+ //
+@@ -323,7 +328,12 @@ void CBaseRenderer::CalculateFrameAspectRatio(unsigned int desired_width, unsign
+ 
+ void CBaseRenderer::ManageRenderArea()
+ {
+-  const CRect newRect = CServiceBroker::GetWinSystem()->GetGfxContext().GetViewWindow();
++  // Hades (3.0): in the shape of the user's screen (windowing/ScreenShape.h), which the view window has in it, but for a
++  // picture that goes out as it is
++  const CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const bool shape = gfx.GetScreenShape().Any() && gfx.IsFullScreenVideo() && !gfx.IsCalibrating();
++  m_shaped = shape && !LeavesPictureAsItIs();
++  const CRect newRect = shape && !m_shaped ? gfx.GetWholeViewWindow() : gfx.GetViewWindow();
+   if (newRect.Width() != m_viewRect.Width() || newRect.Height() != m_viewRect.Height())
+     CLog::Log(LOGDEBUG, "CBaseRenderer::ManageRenderArea: viewRect {:.0f}x{:.0f} -> {:.0f}x{:.0f}",
+               m_viewRect.Width(), m_viewRect.Height(), newRect.Width(), newRect.Height());
+@@ -390,8 +400,28 @@ void CBaseRenderer::ManageRenderArea()
+ 
+ bool CBaseRenderer::ZoomToActiveArea(unsigned int stereoMode, float inputFrameRatio)
+ {
+-  const ACTIVEAREA::Decision& zoom = m_activeArea;
++  ACTIVEAREA::Decision zoom = m_activeArea;
+   const CRect view = m_viewRect;
++  int width = static_cast<int>(m_sourceWidth);
++  int height = static_cast<int>(m_sourceHeight);
++  // (3.0) the shape of the user's screen: the area of the metadata, or what the bars of the picture leave. Of a 3D video,
++  // of the picture of each eye: its bars are at the top of the first picture and at the bottom of the second, or at both
++  // ends of the rows that they share
++  if (m_shaped)
++  {
++    if (stereoMode != 0)
++    {
++      width = static_cast<int>(m_sourceRect.Width());
++      height = static_cast<int>(m_sourceRect.Height());
++    }
++    const auto free = [this](const KODI::SUBTITLES::BARS::CBarsHysteresis& bars)
++    { return m_barsMeasured && bars.Now().height == static_cast<int>(m_sourceHeight) ? bars.Free() : -1; };
++    zoom = ACTIVEAREA::ForShape(stereoMode != 0 ? ACTIVEAREA::Decision{} : m_activeArea, width, height,
++                                free(m_subtitleBarsTop), free(m_subtitleBars));
++  }
++  else if (zoom.byShape && !LeavesPictureAsItIs())
++    // (a video beside the menus, which are in the shape themselves)
++    zoom = {};
+   // (not asked: the setting is off, or no picture was presented with it on; and nothing to place
+   // on before the view is known)
+   if ((!zoom.asked && !m_activeAreaOn) || view.Width() <= 0.0f || view.Height() <= 0.0f)
+@@ -407,14 +437,15 @@ bool CBaseRenderer::ZoomToActiveArea(unsigned int stereoMode, float inputFrameRa
+   const CDisplaySettings& display = CDisplaySettings::GetInstance();
+   if (!zoom.asked)
+     off = ACTIVEAREA::OFF_SETTING;
++  else if (zoom.byShape && !m_shaped)
++    off = ACTIVEAREA::OFF_AS_IT_IS;
+   else if (!zoom.Zoom())
+     off = zoom.why ? zoom.why : ACTIVEAREA::OFF_WHOLE;
+-  else if (zoom.width != static_cast<int>(m_sourceWidth) ||
+-           zoom.height != static_cast<int>(m_sourceHeight))
++  else if (zoom.width != width || zoom.height != height)
+     off = ACTIVEAREA::OFF_SIZE;
+   else if (m_cropShown.Any())
+     off = ACTIVEAREA::OFF_CROPPED;
+-  else if (stereoMode != 0 || m_renderOrientation != 0)
++  else if ((stereoMode != 0 && !m_shaped) || m_renderOrientation != 0)
+     off = ACTIVEAREA::OFF_3D;
+   else if (m_videoSettings.m_ViewMode != ViewModeNormal || display.GetZoomAmount() != 1.0f ||
+            display.GetPixelRatio() != 1.0f || display.GetVerticalShift() != 0.0f ||
+@@ -429,11 +460,15 @@ bool CBaseRenderer::ZoomToActiveArea(unsigned int stereoMode, float inputFrameRa
+     CalcDestRect(view.x1, view.y1, view.Width(), view.Height(), inputFrameRatio, 1.0f, 0.0f, whole);
+     const float areaRatio =
+         inputFrameRatio *
+-        (static_cast<float>(zoom.area.Width()) / static_cast<float>(m_sourceWidth)) /
+-        (static_cast<float>(zoom.area.Height()) / static_cast<float>(m_sourceHeight));
++        (static_cast<float>(zoom.area.Width()) / static_cast<float>(width)) /
++        (static_cast<float>(zoom.area.Height()) / static_cast<float>(height));
+     CalcDestRect(view.x1, view.y1, view.Width(), view.Height(), areaRatio, 1.0f, 0.0f, fitted);
+-    if (!ACTIVEAREA::PlaceForArea(fitted, whole, static_cast<int>(m_sourceWidth),
+-                                  static_cast<int>(m_sourceHeight), zoom.area, dest))
++    if (zoom.byShape)
++    {
++      const double ratio = static_cast<double>(fitted.Width()) / static_cast<double>(fitted.Height());
++      fitted = ACTIVEAREA::AsWide(fitted, view, ratio, zoom.area.Height());
++    }
++    if (!ACTIVEAREA::PlaceForArea(fitted, whole, width, height, zoom.area, dest))
+       off = ACTIVEAREA::OFF_NOT_LARGER;
+   }
+ 
+@@ -484,6 +519,13 @@ bool CBaseRenderer::ZoomToActiveArea(unsigned int stereoMode, float inputFrameRa
+   if (!on)
+     return false;
+   m_destRect = dest;
++  // (the bars of one eye do not go over the picture of the other)
++  if (stereoMode != 0)
++  {
++    const CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++    const RESOLUTION_INFO eye = gfx.GetResInfo();
++    CutTo(CRect(0.0f, 0.0f, static_cast<float>(eye.iWidth), static_cast<float>(eye.iHeight)));
++  }
+   ClipRenderRect(view.x1, view.y1, view.Width(), view.Height());
+   return true;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index be04acf3cfcc209f5e6124279a1e927225ea4658..b134fc9df3ff50a8b52f2c6b1757814587a46892 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -167,6 +167,12 @@ public:
+   KODI::CONTAINER_CROP::Crop ContainerCropShown() const { return m_cropShown; }
+   //! Hades: the last place computed (ManageRenderArea()) is the zoom to the active area
+   bool ActiveAreaZoomed() const { return m_activeAreaOn; }
++  /*!
++   * \brief Hades (3.0): the pictures go out as they are, and nothing but a setting of the user's view moves them: native
++   *        Dolby Vision that the display maps. The shape of the user's screen (windowing/ScreenShape.h) is then for what is
++   *        drawn over them
++   */
++  virtual bool LeavesPictureAsItIs() const { return false; }
+ 
+   //! Hades: subtitles in the black bars (SubtitleBars.h): the setting is on (looked at by the
+   //! renderer that measures the bars), and the bar under the picture that the subtitles may go into
+@@ -229,6 +235,8 @@ protected:
+   //! the destination cut to the view where Kodi cuts it (and the source with it), then the points
+   //! drawn; the second half of CalcNormalRenderRect()
+   void ClipRenderRect(float offsetX, float offsetY, float width, float height);
++  //! ... the cut itself
++  void CutTo(const CRect& view);
+   //! Hades: the place of the zoom to the active area (ActiveAreaZoom.h), where it is asked and
+   //! drawn: true with m_destRect set; false where Kodi's own place is to be computed. Logs its
+   //! changes.
+@@ -287,6 +295,7 @@ private:
+   ACTIVEAREA::Decision m_activeArea;
+   bool m_activeAreaMenu = false;
+   bool m_activeAreaOn = false;
++  bool m_shaped = false; //!< (3.0) the film goes into the shape of the user's screen (windowing/ScreenShape.h)
+   struct
+   {
+     bool said = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+index ce96f41482094fb4ce70f915ce1a2e5f7933a168..570bfbc667978d12ef6b8927d5a5fa2b9acf052e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -158,7 +158,15 @@ void CRendererDRMPRIME::ManageRenderArea()
+   CBaseRenderer::ManageRenderArea();
+ 
+   RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+-  if (info.iScreenWidth != info.iWidth)
++  const bool shape = CServiceBroker::GetWinSystem()->GetGfxContext().GetScreenShape().Any();
++  if (info.iScreenWidth != info.iWidth && shape && info.iWidth > 0 && info.iHeight > 0)
++  {
++    // Hades (3.0): in the shape of the user's screen (windowing/ScreenShape.h), as in the frame of the interface
++    const float x = static_cast<float>(info.iScreenWidth) / static_cast<float>(info.iWidth);
++    const float y = static_cast<float>(info.iScreenHeight) / static_cast<float>(info.iHeight);
++    m_planeDestRect = CRect(m_destRect.x1 * x, m_destRect.y1 * y, m_destRect.x2 * x, m_destRect.y2 * y);
++  }
++  else if (info.iScreenWidth != info.iWidth)
+   {
+     CalcDestRect(0, 0, info.iScreenWidth, info.iScreenHeight,
+                  GetAspectRatio() * CDisplaySettings::GetInstance().GetPixelRatio(),
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 5fde582dc7a2441882700ac45264dcbb32aeca54..03cd1c93ee75ce9023a2083323d979bbfbd11d28 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -881,7 +881,11 @@ void CLinuxRendererGLES::SubtitleBarsTick(int index)
+     const bool on = inBars || inPicture;
+     m_subtitleBarsOn = on;
+     m_subtitlesInPicture = inPicture;
+-    m_barsForPlayback = on || PROJECTOR::BarsWanted();
++    // (Hades, 3.0: or the shape of the user's screen, which the film without its bars goes into)
++    const CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++    const bool shape = gfx.GetScreenShape().Any() && !LeavesPictureAsItIs();
++    m_barsMeasure.SetPeriod(shape ? BARS::CBarsMeasureGLES::PERIOD_SHAPE : BARS::CBarsMeasureGLES::PERIOD);
++    m_barsForPlayback = on || PROJECTOR::BarsWanted() || shape;
+   }
+   // The analyzer shares the measurement, never the subtitle setting. Drop its request
+   // on the next picture without waiting for the settings poll or interrupting other users.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index d035d4ca19f695fbdbcc02f0df85ed54305c1fb9..2c78bd32440d3d4b35b26c10333b3b1952a31d0e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -224,6 +224,8 @@ protected:
+   bool DVGeometry(dvbridge_geometry& geometry) const;
+   //! Also publishes whether the geometry allows native output, for the player thread.
+   void ManageRenderArea() override;
++  //! Hades (3.0): native Dolby Vision that the display maps (not Low-Latency, which Hades maps, nor HDR over the tunnel)
++  bool LeavesPictureAsItIs() const override { return m_dvRequested && !m_hdr10Tunnel && !m_dvLowLatency; }
+   std::atomic<bool> m_dvGeometryUsable{false};
+   //! Hades: why a picture that the processor decoded of single-layer Dolby Vision cannot go to the
+   //! bridge from the planes of this renderer (nullptr: it can; "" it is no such picture)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 25cbe661372f54a822d08eb3d939df30a4990a51..14120973db96dccdc7424aee6581c7e6f8409437 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -763,6 +763,13 @@ void CRenderer::GetRenderState(COverlay* o, SRenderState& state) const
+   // Hades: (the window of a disc's commentary is in the plane of the film)
+   if (!o->m_isDiscPip)
+     state.x += SubtitleDepth(*o);
++  else if (m_bitmapsInView)
++  {
++    // (3.0) ... and whole on the screen where the picture reaches beyond it: its place is one of the coded picture, bars and
++    // all
++    state.x += ACTIVEAREA::KeptInViewOffset(state.x, state.x + state.width, m_rv.x1, m_rv.x2);
++    state.y += ACTIVEAREA::KeptInViewOffset(state.y, state.y + state.height, m_rv.y1, m_rv.y2);
++  }
+ }
+ 
+ float CRenderer::SubtitleDepth(const COverlay& o) const
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 9db87c212257f7fb8a84f70bed910bd2e411ee24..e993986215cbc64ad3399da341a15565d4de1062 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -86,6 +86,19 @@ bool SubtitleBand(CRect& view)
+   view.y2 -= inset;
+   return true;
+ }
++
++/*!
++ * \brief Hades (3.0): the view of the subtitles in the shape of the user's screen (windowing/ScreenShape.h), also where the
++ *        picture is not placed in it: native Dolby Vision, which goes out as it is. True where there is a shape.
++ */
++bool SubtitleShape(CRect& view)
++{
++  const CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  if (!gfx.IsFullScreenVideo() || gfx.IsCalibrating() || !gfx.GetScreenShape().Any())
++    return false;
++  view = gfx.GetViewWindow();
++  return true;
++}
+ } // namespace
+ 
+ void CRenderManager::CClockSync::Reset()
+@@ -1157,7 +1170,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+     {
+       const ACTIVEAREA::Decision& zoom = m_Queue[m_presentsource].zoom;
+       bool menu = false;
+-      if (zoom.Zoom())
++      // (3.0: the shape of the user's screen asks for it by the bars of the picture too, whatever the metadata say)
++      if (zoom.Zoom() || CServiceBroker::GetWinSystem()->GetGfxContext().GetScreenShape().Any())
+       {
+         const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+         menu = player && player->IsInMenu();
+@@ -1231,7 +1245,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+     CRect src, dst, view;
+     m_pRenderer->GetVideoRect(src, dst, view);
+     // Hades: ... and inside the band of a scope picture, where the projector shows one (SubtitleBand())
+-    const bool band = SubtitleBand(view);
++    const bool shape = SubtitleShape(view);
++    const bool band = SubtitleBand(view) || shape;
+     m_overlays.SetContainerCrop(m_pRenderer->ContainerCropShown()); // (Hades: ContainerCrop.h)
+     m_overlays.SetVideoRect(src, dst, view);
+     // Hades: subtitles in pictures stay on the screen while the picture is zoomed to its area
+@@ -1287,7 +1302,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+ 
+     CRect src, dst, view;
+     m_pRenderer->GetVideoRect(src, dst, view);
+-    const bool band = SubtitleBand(view);
++    const bool shape = SubtitleShape(view);
++    const bool band = SubtitleBand(view) || shape;
+     m_overlays.SetContainerCrop(m_pRenderer->ContainerCropShown()); // (Hades: ContainerCrop.h)
+     m_overlays.SetVideoRect(src, dst, view);
+     m_overlays.SetBitmapsKeptInView(m_pRenderer->ActiveAreaZoomed() || band);
+@@ -1743,7 +1759,10 @@ void CRenderManager::ReadActiveArea(const VideoPicture& picture, SPresent& slot)
+   // the interpretation of its level 5 offsets, even if a measurement changes meanwhile.
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+-  const bool zoom = settings && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_HADESACTIVEAREAZOOM);
++  // (3.0: or the shape of the user's screen asks for it: ACTIVEAREA::ForShape())
++  const bool shape = CServiceBroker::GetWinSystem()->GetGfxContext().GetScreenShape().Any();
++  const bool set = settings && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_HADESACTIVEAREAZOOM);
++  const bool zoom = set || shape;
+   if (!zoom)
+     m_activeArea.Reset();
+ 
+@@ -1751,7 +1770,7 @@ void CRenderManager::ReadActiveArea(const VideoPicture& picture, SPresent& slot)
+   // from HDR10 and HDR10+ describe the picture's placement or a measurement instead.
+   const bool original = !picture.doviMeasured && !picture.doviFromHdr10Plus && picture.doviMetadata.Data();
+   const bool bars = original &&
+-                    (PROJECTOR::BarsWanted() || HADES_SCOPES::IsActive() ||
++                    (shape || PROJECTOR::BarsWanted() || HADES_SCOPES::IsActive() ||
+                      m_overlays.BitmapAreaWanted() ||
+                      (settings &&
+                       KODI::SUBTITLES::BARS::ModeOf(settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBARS)) !=
+@@ -1786,7 +1805,10 @@ void CRenderManager::ReadActiveArea(const VideoPicture& picture, SPresent& slot)
+     }
+   }
+   if (zoom)
++  {
+     slot.zoom = m_activeArea.Next(p);
++    slot.zoom.byShape = !set;
++  }
+ #endif
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+index 32fbf0321749c831e3983f4e3d83a48043feecc0..963300c6726bf757b8d7074154b9af374dbf9db8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+@@ -10,7 +10,9 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <limits>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ /*!
+@@ -182,6 +184,7 @@ struct Measure
+   //! is lit across (the picture is bright there, not a dark scene)
+   bool edge = false;
+   bool fillsEdge = false; //!< a bright picture reaches across the very first row
++  int lit = 0; //!< Hades (3.0): the rows at the bottom up to the first with something lit in it, across it or not
+ };
+ 
+ /*!
+@@ -221,6 +224,10 @@ inline Measure Analyse(
+   while (a >= 0 && lit(a, litFrom) < WIDE_BANDS)
+     --a;
+   const int acrossRows = rows - 1 - a;
++  int l = rows - 1;
++  while (l >= 0 && lit(l, litFrom) == 0)
++    --l;
++  m.lit = std::min(height, (rows - 1 - l) * rowsPerRow);
+   m.fillsEdge = acrossRows == 0;
+   m.black = std::min(height, blackRows * rowsPerRow);
+   m.across = std::min(height, acrossRows * rowsPerRow);
+@@ -291,6 +298,16 @@ public:
+       else if (m.edge && m.black >= MIN_BAR_SHARE * m.height)
+         m_bar.fillsEdge = false;
+     }
++    // Hades (3.0): something lit in the bar that is not picture across it (a subtitle burnt into it, a logo): seen
++    // twice, one measurement after another, that much of the bar is of the film from then on (Free())
++    if (m_bar.rows > 0 && m.lit + TOLERANCE_ROWS < std::min(m_bar.rows, m_least))
++    {
++      m_burnt = m_burntSeen ? std::min(m_burnt, m.lit) : m.lit;
++      if (std::exchange(m_burntSeen, true))
++        m_least = std::max(0, m_burnt - m.height / 100);
++    }
++    else
++      m_burntSeen = false;
+     // picture across the bar that was taken: the bar is what is left under it, at once
+     if (m_bar.rows > 0 && m.across + TOLERANCE_ROWS < m_bar.rows)
+     {
+@@ -326,6 +343,11 @@ public:
+ 
+   const Bar& Now() const { return m_bar; }
+ 
++  //! Hades (3.0): the rows of the bar that nothing of the film was seen in: for the shape of the user's screen
++  //! (windowing/ScreenShape.h), on which the film fits whole, with the subtitles burnt into its bars. A subtitle that
++  //! goes does not give its rows back: the film would grow and shrink with every line
++  int Free() const { return std::min(m_bar.rows, m_least); }
++
+ private:
+   void Size(int height)
+   {
+@@ -345,6 +367,9 @@ private:
+   }
+ 
+   Bar m_bar;
++  int m_least = std::numeric_limits<int>::max(); //!< Hades: Free()
++  int m_burnt = 0;
++  bool m_burntSeen = false;
+   bool m_l5 = false;
+   int m_l5Rows = 0;
+   bool m_l5Contradicted = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
+index f040cfa7f7179420da858312279d73b443e6cc02..ca0fa2b58974e7c44bfec3390a0024a3895f08c5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
+@@ -297,7 +297,7 @@ bool CBarsMeasureGLES::Tick(GLuint texture,
+     }
+   }
+   const auto now = std::chrono::steady_clock::now();
+-  if (m_last != std::chrono::steady_clock::time_point{} && now - m_last < PERIOD)
++  if (m_last != std::chrono::steady_clock::time_point{} && now - m_last < m_period)
+     return read;
+   if (!Init())
+     return read;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
+index ec20ea334e7a62b54b84d5cba1628b7241bea93a..b7eacf3b0c7bec9d539d1adac83d6c7f78218c1a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
+@@ -46,6 +46,11 @@ public:
+   //! the GL objects freed (with the context of the renderer current)
+   void Release();
+ 
++  //! Hades (3.0): how often a picture is measured: where the film is enlarged to the shape of the user's screen
++  //! (windowing/ScreenShape.h) a scene that opens beyond its bars is to be seen sooner
++  static constexpr std::chrono::milliseconds PERIOD_SHAPE{125};
++  void SetPeriod(std::chrono::milliseconds period) { m_period = period; }
++
+   //! A stopped or unavailable detector cannot keep the clipping readout hidden.
+   bool Checking(const Bar& top,
+                 const Bar& bottom,
+@@ -93,6 +98,7 @@ private:
+   int m_rows = 0, m_height = 0;
+   float m_black = 0.0f;
+   std::chrono::steady_clock::time_point m_last{};
++  std::chrono::milliseconds m_period = PERIOD;
+ };
+ 
+ } // namespace KODI::SUBTITLES::BARS
+diff --git a/xbmc/dialogs/GUIDialogHadesPicture.cpp b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+index bfc949ff1cfd494a73ba99ae5a11564c509c8154..f037435bd77fab000937886da91cc62fffaea428 100644
+--- a/xbmc/dialogs/GUIDialogHadesPicture.cpp
++++ b/xbmc/dialogs/GUIDialogHadesPicture.cpp
+@@ -13,6 +13,7 @@
+ #include "addons/Skin.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
+@@ -30,14 +31,17 @@
+ #include "settings/lib/SettingsManager.h"
+ #include "settings/windows/GUIControlSettings.h"
+ #include "utils/StringUtils.h"
++#include "windowing/ScreenShape.h"
+ #include "windowing/gbm/WinSystemGbmGLESContext.h"
+ 
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
+ #include <cmath>
++#include <utility>
+ 
+ namespace BY_HAND = KODI::WINDOWING::GBM::BY_HAND;
++namespace SHAPE = KODI::WINDOWING::SCREEN_SHAPE;
+ using KODI::WINDOWING::GBM::CWinSystemGbmGLESContext;
+ using namespace std::chrono_literals;
+ 
+@@ -45,6 +49,8 @@ namespace
+ {
+ constexpr const char* RESET = "hades.back";
+ constexpr const char* HALF = "hades.half";
++//! The shape of the screen, typed
++constexpr const char* TYPED = "hades.shape";
+ //! The numbers of the display's colours, one by one: "hades.colour0" to 7
+ constexpr const char* COLOUR = "hades.colour";
+ //! White of the films, where nothing was typed yet
+@@ -116,6 +122,18 @@ Filler FillerOf(const std::string& id)
+                                                                : nullptr;
+ }
+ 
++//! What the edges of the screen hide, in the order of the window, and their labels
++constexpr std::array<std::pair<const char*, int>, 4> EDGES{{{CSettings::SETTING_VIDEOSCREEN_HADESEDGETOP, 66852},
++                                                            {CSettings::SETTING_VIDEOSCREEN_HADESEDGEBOTTOM, 66853},
++                                                            {CSettings::SETTING_VIDEOSCREEN_HADESEDGELEFT, 66854},
++                                                            {CSettings::SETTING_VIDEOSCREEN_HADESEDGERIGHT, 66855}}};
++
++//! A shape as it is typed: "2.37"; empty: none
++std::string ShapeTyped(int hundredths)
++{
++  return hundredths ? StringUtils::Format("{:.2f}", hundredths / 100.0) : "";
++}
++
+ const char* FineSetting(bool sdr)
+ {
+   return sdr ? CSettings::SETTING_VIDEOSCREEN_HADESFINESDR : CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR;
+@@ -169,6 +187,8 @@ bool CGUIDialogHadesPicture::ShowOf(const std::string& setting)
+     Show(What::DISPLAY_HDR);
+   else if (setting == CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS)
+     Show(What::COLOURS);
++  else if (setting == CSettings::SETTING_VIDEOSCREEN_HADESSCREENADJUST)
++    Show(What::SCREEN);
+   else
+     return false;
+   return true;
+@@ -180,6 +200,7 @@ void CGUIDialogHadesPicture::SetupView()
+   SetHeading(m_what == What::DISPLAY_SDR   ? 66732
+              : m_what == What::DISPLAY_HDR ? 66734
+              : m_what == What::COLOURS     ? 66739
++             : m_what == What::SCREEN      ? 66831
+                                            : 66817);
+   // (every change acts at once: there is nothing to accept nor to take back, but the button that puts all of it back)
+   SET_CONTROL_HIDDEN(CONTROL_SETTINGS_OKAY_BUTTON);
+@@ -212,6 +233,9 @@ void CGUIDialogHadesPicture::InitializeSettings()
+     case What::FILM:
+       InitializeFilm(values, popup);
+       break;
++    case What::SCREEN:
++      InitializeScreen(values, popup);
++      break;
+   }
+   AddButton(actions, RESET, 66803, SettingLevel::Basic, "", false, true, 66804);
+ }
+@@ -237,6 +261,62 @@ void CGUIDialogHadesPicture::InitializeColours(const std::shared_ptr<CSettingGro
+             false, 66807 + i, false, true, 66815);
+ }
+ 
++void CGUIDialogHadesPicture::InitializeScreen(const std::shared_ptr<CSettingGroup>& group, bool popup)
++{
++  const auto settings = Settings();
++  if (!settings || !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE))
++    return;
++  const int shape = settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE);
++  AddList(group, CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE, 66832, SettingLevel::Basic, shape, ShapesFiller, 66832,
++          true, 66833);
++  AddEdit(group, TYPED, 66858, SettingLevel::Basic, ShapeTyped(shape), true, false, 66858, false, true, 66859);
++  const std::vector<TranslatableIntegerSettingOption> places{{66837, static_cast<int>(SHAPE::At::CENTRE)},
++                                                             {66838, static_cast<int>(SHAPE::At::TOP)},
++                                                             {66850, static_cast<int>(SHAPE::At::BOTTOM)}};
++  AddSpinner(group, CSettings::SETTING_VIDEOSCREEN_HADESSCREENAT, 66836, SettingLevel::Basic,
++             settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESSCREENAT), places, false, true, 66851);
++  for (const auto& [id, label] : EDGES)
++    AddSlider(group, id, label, SettingLevel::Basic, static_cast<float>(settings->GetNumber(id)), "{:.1f} %", 0.0f, 0.1f,
++              SHAPE::MAX_EDGE / 10.0f, label, popup, false, true, 66856);
++}
++
++void CGUIDialogHadesPicture::ScreenChanged(const std::shared_ptr<const CSetting>& setting)
++{
++  const auto settings = Settings();
++  const std::string& id = setting->GetId();
++  // (the shape that is chosen and the one that is typed are the same: each shows what the other became)
++  const auto put = [&](const std::string& other, auto set)
++  {
++    const bool was = std::exchange(m_putting, true);
++    set(other);
++    m_putting = was;
++  };
++  if (id == TYPED)
++  {
++    const auto text = std::dynamic_pointer_cast<const CSettingString>(setting);
++    std::string typed = text ? text->GetValue() : "";
++    StringUtils::Replace(typed, ',', '.');
++    const auto value = BY_HAND::NumberOf(typed);
++    const int shape = value ? static_cast<int>(std::lround(std::clamp(*value, 0.0, 100.0) * 100.0)) : 0;
++    if (!typed.empty() && (!value || shape == 0 || !SHAPE::RatioValid(shape)))
++    {
++      CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, Strings().Get(66831), Strings().Get(66860));
++      return;
++    }
++    settings->SetInt(CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE, shape);
++    put(CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE,
++        [&](const std::string& other) { GetSettingsManager()->SetInt(other, shape); });
++  }
++  else if (const auto whole = std::dynamic_pointer_cast<const CSettingInt>(setting))
++  {
++    settings->SetInt(id, whole->GetValue());
++    if (id == CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE)
++      put(TYPED, [&](const std::string& other) { GetSettingsManager()->SetString(other, ShapeTyped(whole->GetValue())); });
++  }
++  else if (const auto part = std::dynamic_pointer_cast<const CSettingNumber>(setting))
++    settings->SetNumber(id, part->GetValue());
++}
++
+ void CGUIDialogHadesPicture::InitializeFilm(const std::shared_ptr<CSettingGroup>& group, bool popup)
+ {
+   const auto settings = Settings();
+@@ -275,6 +355,11 @@ void CGUIDialogHadesPicture::OnSettingChanged(const std::shared_ptr<const CSetti
+   if (!settings)
+     return;
+   const std::string& id = setting->GetId();
++  if (m_what == What::SCREEN)
++  {
++    ScreenChanged(setting);
++    return;
++  }
+   if (m_what == What::FILM)
+   {
+     if (const auto value = std::dynamic_pointer_cast<const CSettingInt>(setting))
+@@ -338,6 +423,14 @@ std::string CGUIDialogHadesPicture::StateText(const CSetting& setting) const
+   if (!window)
+     return {};
+   const std::string& id = setting.GetId();
++  if (m_what == What::SCREEN)
++  {
++    // (what does not move is the film of native Dolby Vision: the rest of what is drawn goes into the shape)
++    const auto shown = ACTIVEAREA::GetShown();
++    return Playing() && shown.asked && !shown.on && ACTIVEAREA::WhyOf(shown.off, nullptr) == ACTIVEAREA::Why::AS_IT_IS
++               ? Strings().Get(66863)
++               : "";
++  }
+   Part part = Part::COLOURS;
+   if (m_what == What::FILM)
+   {
+@@ -454,6 +547,20 @@ void CGUIDialogHadesPicture::BackToNormal()
+         GetSettingsManager()->SetInt(id, 0);
+       }
+     }
++  else if (m_what == What::SCREEN)
++  {
++    for (const char* id : {CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE, CSettings::SETTING_VIDEOSCREEN_HADESSCREENAT})
++    {
++      settings->SetInt(id, 0);
++      GetSettingsManager()->SetInt(id, 0);
++    }
++    GetSettingsManager()->SetString(TYPED, "");
++    for (const auto& [id, label] : EDGES)
++    {
++      settings->SetNumber(id, 0.0);
++      GetSettingsManager()->SetNumber(id, 0.0);
++    }
++  }
+   else if (m_what == What::COLOURS)
+   {
+     settings->SetString(CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS, "");
+@@ -488,6 +595,19 @@ bool CGUIDialogHadesPicture::Save()
+   return true;
+ }
+ 
++void CGUIDialogHadesPicture::ShapesFiller(const std::shared_ptr<const CSetting>& /*setting*/,
++                                          std::vector<IntegerSettingOption>& list,
++                                          int& current)
++{
++  // (those of the screens that are sold, and the one that was typed)
++  std::vector<int> shapes{185, 200, 220, 235, 237, 239, 240, 255, 276};
++  if (current > 0 && SHAPE::RatioValid(current) && std::ranges::find(shapes, current) == shapes.end())
++    shapes.insert(std::ranges::upper_bound(shapes, current), current);
++  list.emplace_back(Strings().Get(66834), 0);
++  for (const int shape : shapes)
++    list.emplace_back(StringUtils::Format("{:.2f}:1", shape / 100.0), shape);
++}
++
+ void CGUIDialogHadesPicture::CurvesFiller(const std::shared_ptr<const CSetting>& /*setting*/,
+                                           std::vector<IntegerSettingOption>& list,
+                                           int& current)
+diff --git a/xbmc/dialogs/GUIDialogHadesPicture.h b/xbmc/dialogs/GUIDialogHadesPicture.h
+index 72fccff4b026de54ce646de0f0734e23c0c91ac1..10e788318c3fc362f176186ad44395c7d557c2a8 100644
+--- a/xbmc/dialogs/GUIDialogHadesPicture.h
++++ b/xbmc/dialogs/GUIDialogHadesPicture.h
+@@ -19,7 +19,8 @@ struct IntegerSettingOption;
+ /*!
+  * \brief Hades (3.0): the picture by hand (windowing/gbm/PictureByHand.h) in a window of sliders over the film, in every
+  *        skin (DialogSettings.xml): what corrects the display, for SDR or for HDR, its own colours as a meter gives them,
+- *        or what changes the film. Each slider acts as it is moved, and says in its help whether it does and, if not, why.
++ *        what changes the film, or the shape of the screen (windowing/ScreenShape.h). Each slider acts as it is moved, and
++ *        says in its help whether it does and, if not, why.
+  *        One button puts all of the window back.
+  */
+ class CGUIDialogHadesPicture : public CGUIDialogSettingsManualBase
+@@ -31,6 +32,7 @@ public:
+     DISPLAY_HDR,
+     COLOURS,
+     FILM,
++    SCREEN,
+   };
+ 
+   CGUIDialogHadesPicture();
+@@ -45,6 +47,9 @@ public:
+   static bool ShowOf(const std::string& setting);
+ 
+   //! The values of the settings that offer more than an XML can say: the curves that the user drew, times and light
++  static void ShapesFiller(const std::shared_ptr<const CSetting>& setting,
++                           std::vector<IntegerSettingOption>& list,
++                           int& current);
+   static void CurvesFiller(const std::shared_ptr<const CSetting>& setting,
+                            std::vector<IntegerSettingOption>& list,
+                            int& current);
+@@ -79,6 +84,8 @@ private:
+   void InitializeDisplay(const std::shared_ptr<CSettingGroup>& group, bool popup);
+   void InitializeColours(const std::shared_ptr<CSettingGroup>& group);
+   void InitializeFilm(const std::shared_ptr<CSettingGroup>& group, bool popup);
++  void InitializeScreen(const std::shared_ptr<CSettingGroup>& group, bool popup);
++  void ScreenChanged(const std::shared_ptr<const CSetting>& setting);
+   void BackToNormal();
+ 
+   What m_what = What::FILM;
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index d0c49b1772ee23cc2a7850371eed8cbcdb75bfb5..5e4d9873878940e556549f8dc35879b637ce73e1 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -1532,6 +1532,49 @@ void CGUIWindowManager::MarkDirty(const CRect& rect)
+       window->MarkDirtyRegion();
+ }
+ 
++namespace
++{
++/*!
++ * \brief Hades (3.0): while it lives, what the windows draw is cut to the shape of the user's screen (windowing/ScreenShape.h):
++ *        the panels that a skin makes to go over the edge of the picture would show beyond it. Nothing where there is no shape
++ */
++class CCutToScreenShape
++{
++public:
++  //! \param wanted not for the window of the video, whose picture has its own place
++  explicit CCutToScreenShape(bool wanted)
++  {
++    CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++    if (!wanted || !gfx.GetScreenShape().Any() || gfx.IsCalibrating())
++      return;
++    const RESOLUTION_INFO info = gfx.GetResInfo();
++    m_before = gfx.GetScissors();
++    CRect cut = m_before;
++    cut.Intersect(CRect(static_cast<float>(info.Overscan.left), static_cast<float>(info.Overscan.top),
++                        static_cast<float>(info.Overscan.right), static_cast<float>(info.Overscan.bottom)));
++    gfx.SetScissors(cut);
++    m_cut = true;
++  }
++  ~CCutToScreenShape()
++  {
++    if (m_cut)
++      CServiceBroker::GetWinSystem()->GetGfxContext().SetScissors(m_before);
++  }
++  CCutToScreenShape(const CCutToScreenShape&) = delete;
++  CCutToScreenShape& operator=(const CCutToScreenShape&) = delete;
++
++private:
++  CRect m_before;
++  bool m_cut = false;
++};
++
++void DrawWindow(CGUIWindow* window)
++{
++  const CCutToScreenShape cut(window->GetID() != WINDOW_FULLSCREEN_VIDEO);
++  window->DoRender();
++}
++} // namespace
++
+ void CGUIWindowManager::RenderPass() const
+ {
+   if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiFrontToBackRendering)
+@@ -1546,7 +1589,7 @@ void CGUIWindowManager::RenderPassSingle() const
+   if (pWindow)
+   {
+     pWindow->ClearBackground();
+-    pWindow->DoRender();
++    DrawWindow(pWindow);
+   }
+ 
+   // we render the dialogs based on their render order.
+@@ -1556,7 +1599,7 @@ void CGUIWindowManager::RenderPassSingle() const
+   for (const auto& window : renderList)
+   {
+     if (window->IsDialogRunning())
+-      window->DoRender();
++      DrawWindow(window.get());
+   }
+ }
+ 
+@@ -1580,23 +1623,23 @@ void CGUIWindowManager::RenderPassDual() const
+   for (auto it = renderList.rbegin(); it != renderList.rend(); ++it)
+   {
+     if ((*it)->IsDialogRunning())
+-      (*it)->DoRender();
++      DrawWindow(it->get());
+   }
+ 
+   if (pWindow)
+-    pWindow->DoRender();
++    DrawWindow(pWindow);
+ 
+   // now we render all elements with transparency back to front
+   CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderOrder(RENDER_ORDER_BACK_TO_FRONT);
+   if (pWindow)
+   {
+-    pWindow->DoRender();
++    DrawWindow(pWindow);
+   }
+ 
+   for (const auto& window : renderList)
+   {
+     if (window->IsDialogRunning())
+-      window->DoRender();
++      DrawWindow(window.get());
+   }
+ }
+ 
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 084c05dc564c3cf4c954973839733160e9d635d6..113262833906b85707de3fbc83e8b93148cc0315 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -542,6 +542,13 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeshuecyan",
+     "videoscreen.hadeshueblue",
+     "videoscreen.hadeshuemagenta",
++    // ... and the shape of the screen
++    "videoscreen.hadesscreenshape",
++    "videoscreen.hadesscreenat",
++    "videoscreen.hadesedgetop",
++    "videoscreen.hadesedgebottom",
++    "videoscreen.hadesedgeleft",
++    "videoscreen.hadesedgeright",
+ };
+ 
+ // The settings of Hades that the reset keeps, and why.
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index 4d9a846a9af41300e4caf14a574ed17de7928c7d..83472eae5b4c228d224b35937b2d3ef7de7df454 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -640,6 +640,7 @@ void CSettings::InitializeOptionFillers()
+ #ifdef HAVE_DVBRIDGE
+   // Hades (3.0): the picture by hand (windowing/gbm/PictureByHand.h): the curves that the user drew, times and light
+   GetSettingsManager()->RegisterSettingOptionsFiller("hadescurves", CGUIDialogHadesPicture::CurvesFiller);
++  GetSettingsManager()->RegisterSettingOptionsFiller("hadesscreenshapes", CGUIDialogHadesPicture::ShapesFiller);
+   GetSettingsManager()->RegisterSettingOptionsFiller("hadesscenerises", CGUIDialogHadesPicture::RisesFiller);
+   GetSettingsManager()->RegisterSettingOptionsFiller("hadesscenefalls", CGUIDialogHadesPicture::FallsFiller);
+   GetSettingsManager()->RegisterSettingOptionsFiller("hadesfilmpeaks", CGUIDialogHadesPicture::PeaksFiller);
+@@ -810,7 +811,7 @@ void CSettings::InitializeISettingCallbacks()
+        CSettings::SETTING_VIDEOSCREEN_10BITSURFACES, CSettings::SETTING_VIDEOSCREEN_HADESRESET,
+        CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS,
+        CSettings::SETTING_VIDEOSCREEN_HADESFINESDR, CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR,
+-       CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS,
++       CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS, CSettings::SETTING_VIDEOSCREEN_HADESSCREENADJUST,
+        CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST,
+        CSettings::SETTING_VIDEOSCREEN_HADESTRY48HZ,
+        CSettings::SETTING_VIDEOSCREEN_HADESDV1080,
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 331397a51a9fb7fb4d4188ba0cd8dbe3f2979f89..43341423cd8f348b372d4baf125a84bd7ef5aa10 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -513,6 +513,14 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESGREYSDR = "videoscreen.hadesgreysdr";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESGREYHDR = "videoscreen.hadesgreyhdr";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS = "videoscreen.hadesdisplaycolours";
++  // ... and the shape of the screen that its picture falls on, and what its edges hide (windowing/ScreenShape.h)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESSCREENSHAPE = "videoscreen.hadesscreenshape";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESSCREENAT = "videoscreen.hadesscreenat";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESEDGETOP = "videoscreen.hadesedgetop";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESEDGEBOTTOM = "videoscreen.hadesedgebottom";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESEDGELEFT = "videoscreen.hadesedgeleft";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESEDGERIGHT = "videoscreen.hadesedgeright";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESSCREENADJUST = "videoscreen.hadesscreenadjust"; // (it opens a window)
+   // ... and of the film, which a picture profile can give: the shape of the curve, the times of the scenes, the peak of
+   // the film, the curve drawn by hand (and the curves that were drawn), and the colour, all of it and by six colours
+   static constexpr auto SETTING_VIDEOSCREEN_HADESMAPSTART = "videoscreen.hadesmapstart";
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index 3aabb3ab95bc3a5acbc8cacd1b152db103f8b3c8..5a090fd03b0741b6582309ced22d74ac0a694043 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -94,6 +94,7 @@
+ // Hades (3.0): the picture by hand (CGUIDialogHadesPicture)
+ #define SETTING_VIDEO_HADES_FILM "video.hadesfilm"
+ #define SETTING_VIDEO_HADES_DISPLAY "video.hadesdisplay"
++#define SETTING_VIDEO_HADES_SCREEN "video.hadesscreen"
+ #endif
+ 
+ CGUIDialogVideoSettings::CGUIDialogVideoSettings()
+@@ -280,6 +281,11 @@ void CGUIDialogVideoSettings::OnSettingAction(const std::shared_ptr<const CSetti
+     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTIVATE_WINDOW, WINDOW_DIALOG_HADES_PROJECTOR, 0);
+   }
+ #ifdef HAVE_DVBRIDGE
++  else if (settingId == SETTING_VIDEO_HADES_SCREEN)
++  {
++    Close();
++    CGUIDialogHadesPicture::ShowNext(CGUIDialogHadesPicture::What::SCREEN);
++  }
+   else if (settingId == SETTING_VIDEO_HADES_FILM || settingId == SETTING_VIDEO_HADES_DISPLAY)
+   {
+     Close();
+@@ -553,6 +559,7 @@ void CGUIDialogVideoSettings::InitializeSettings()
+   // Hades (3.0): the picture by hand, over the film
+   AddButton(groupVideo, SETTING_VIDEO_HADES_FILM, 66817, SettingLevel::Basic);
+   AddButton(groupVideo, SETTING_VIDEO_HADES_DISPLAY, 66818, SettingLevel::Basic);
++  AddButton(groupVideo, SETTING_VIDEO_HADES_SCREEN, 66831, SettingLevel::Basic);
+ #endif
+ 
+   // stereoscopic settings
+diff --git a/xbmc/windowing/CMakeLists.txt b/xbmc/windowing/CMakeLists.txt
+index a3dd5fd09e84feae5ac14f8f3e920ef9fce625ea..c95193c43830eac7c84e0c7a5c4df5c9de21030f 100644
+--- a/xbmc/windowing/CMakeLists.txt
++++ b/xbmc/windowing/CMakeLists.txt
+@@ -7,6 +7,7 @@ set(SOURCES GraphicContext.cpp
+ 
+ set(HEADERS ExactRateElsewhere.h
+             GraphicContext.h
++            ScreenShape.h
+             Mode48.h
+             Mode48Trial.h
+             MonitorChoice.h
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index b5aecafe0f468ea70a52380145f68f2161ae6c74..12287da899798c1da2ff73f556b3d6e53b37364d 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -333,6 +333,15 @@ const CRect CGraphicContext::GetViewWindow() const
+   return m_videoRect;
+ }
+ 
++CRect CGraphicContext::GetWholeViewWindow() const
++{
++  if (!m_bFullScreenVideo || m_bCalibrating || m_screenShape.load(std::memory_order_relaxed) == 0)
++    return GetViewWindow();
++  const RESOLUTION_INFO info = ResInfo(m_Resolution, true, false);
++  return CRect(static_cast<float>(info.Overscan.left), static_cast<float>(info.Overscan.top),
++               static_cast<float>(info.Overscan.right), static_cast<float>(info.Overscan.bottom));
++}
++
+ void CGraphicContext::SetViewWindow(float left, float top, float right, float bottom)
+ {
+   m_videoRect.x1 = ScaleFinalXCoord(left, top);
+@@ -730,7 +739,7 @@ const RESOLUTION_INFO CGraphicContext::GetResInfo(RESOLUTION res) const
+   return ResInfo(res, false);
+ }
+ 
+-const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output) const
++const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output, bool shaped) const
+ {
+   RESOLUTION_INFO info = CDisplaySettings::GetInstance().GetResolutionInfo(res);
+ 
+@@ -745,6 +754,10 @@ const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output) cons
+   KODI::GUILIB::STEREO_OUTPUT::EyeOf(info, m_stereoMode, InterlacedAsTopAndBottom(),
+                                      D3DPRESENTFLAG_MODE3DTB, D3DPRESENTFLAG_MODE3DSBS);
+ 
++  // Hades: ... and of the frame, or of the part of one eye, what the user's screen shows (ScreenShape.h)
++  if (const uint64_t shape = shaped && !m_bCalibrating ? m_screenShape.load(std::memory_order_relaxed) : 0)
++    KODI::WINDOWING::SCREEN_SHAPE::Into(info, KODI::WINDOWING::SCREEN_SHAPE::Unpack(shape));
++
+   if (res == m_Resolution && m_fFPSOverride != 0)
+   {
+     info.fRefreshRate = m_fFPSOverride;
+@@ -753,13 +766,34 @@ const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output) cons
+   return info;
+ }
+ 
+-void CGraphicContext::SetResInfo(RESOLUTION res, const RESOLUTION_INFO& info)
++bool CGraphicContext::SetScreenShape(const KODI::WINDOWING::SCREEN_SHAPE::Shape& shape)
++{
++  const uint64_t word = shape.Any() ? KODI::WINDOWING::SCREEN_SHAPE::Pack(shape) : 0;
++  return m_screenShape.exchange(word, std::memory_order_relaxed) != word;
++}
++
++KODI::WINDOWING::SCREEN_SHAPE::Shape CGraphicContext::GetScreenShape() const
++{
++  return KODI::WINDOWING::SCREEN_SHAPE::Unpack(m_screenShape.load(std::memory_order_relaxed));
++}
++
++void CGraphicContext::SetResInfo(RESOLUTION res, const RESOLUTION_INFO& shown)
+ {
+   // Hades: what is calibrated while the resolution is shown through a 3D output of another
+   // frame (GetResInfo() tells of that frame) is not a calibration of the resolution
+   if (HasForeignStereoOutput(res))
+     return;
+ 
++  // Hades: what GetResInfo() told with the shape of the user's screen in it (the subtitles are moved while a video plays:
++  // OVERLAY::CRenderer) does not become Kodi's calibration: only the line of the subtitles is new
++  RESOLUTION_INFO info = shown;
++  if (m_screenShape.load(std::memory_order_relaxed) != 0 && !m_bCalibrating)
++  {
++    const RESOLUTION_INFO whole = ResInfo(res, false, false);
++    info.Overscan = whole.Overscan;
++    info.guiInsets = whole.guiInsets;
++  }
++
+   RESOLUTION_INFO& curr = CDisplaySettings::GetInstance().GetResolutionInfo(res);
+   curr.Overscan   = info.Overscan;
+   curr.iSubtitles = info.iSubtitles;
+diff --git a/xbmc/windowing/GraphicContext.h b/xbmc/windowing/GraphicContext.h
+index dfde42d2bbedfb222b8f42ca242624ab6533d748..4bf8e7b2a6d6b5c8358cd1dd54390e79e389ba2a 100644
+--- a/xbmc/windowing/GraphicContext.h
++++ b/xbmc/windowing/GraphicContext.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "Resolution.h"
++#include "ScreenShape.h"
+ #include "rendering/RenderSystemTypes.h"
+ #include "threads/CriticalSection.h"
+ #include "utils/ColorUtils.h"
+@@ -16,6 +17,7 @@
+ #include "utils/TransformMatrix.h" // for the members m_guiTransform etc.
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <mutex>
+ #include <optional>
+ #include <stack>
+@@ -107,6 +109,13 @@ public:
+   void ResetScissors();
+   const CRect &GetScissors() const;
+   const CRect GetViewWindow() const;
++  //! Hades (3.0): the same without the shape of the user's screen (ScreenShape.h): where a picture that goes out as it is
++  //! has its place (native Dolby Vision)
++  CRect GetWholeViewWindow() const;
++  //! Hades (3.0): the shape of the user's screen, which all that is drawn fits in: GetResInfo() says it as a part of the
++  //! frame. Not while Kodi's own calibration is made. Any thread; whether it changed
++  bool SetScreenShape(const KODI::WINDOWING::SCREEN_SHAPE::Shape& shape);
++  KODI::WINDOWING::SCREEN_SHAPE::Shape GetScreenShape() const;
+   void SetViewWindow(float left, float top, float right, float bottom);
+   bool IsCalibrating() const;
+   void SetCalibrating(bool bOnOff);
+@@ -268,7 +277,8 @@ protected:
+   //! as it is for one (CWinSystemBase::SetResolutionInPlace()): everyone who relies on the sizes
+   void ResolutionSwitched(const RESOLUTION_INFO& info);
+   //! \param output what is on the screen (GetResInfo()) rather than what the list says
+-  const RESOLUTION_INFO ResInfo(RESOLUTION res, bool output) const;
++  //! \param shaped with the shape of the user's screen in it
++  const RESOLUTION_INFO ResInfo(RESOLUTION res, bool output, bool shaped = true) const;
+ 
+   //! Hades: the 3D output of a resolution (CWinSystemBase::GetStereoOutputMode())
+   struct StereoOutput
+@@ -295,6 +305,7 @@ protected:
+   bool m_bFullScreenRoot = true;
+   bool m_bFullScreenVideo = false;
+   bool m_bCalibrating = false;
++  std::atomic<uint64_t> m_screenShape{0}; //!< Hades: KODI::WINDOWING::SCREEN_SHAPE::Pack()
+   RESOLUTION m_Resolution = RES_INVALID;
+   float m_fFPSOverride = 0.0f;
+ 
+diff --git a/xbmc/windowing/ScreenShape.h b/xbmc/windowing/ScreenShape.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f4cb22c00777eaf1d7a524cd2883e2f0fd242b7
+--- /dev/null
++++ b/xbmc/windowing/ScreenShape.h
+@@ -0,0 +1,162 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++/*!
++ * \file
++ * \brief Hades (3.0): the shape of the user's screen: a projector's of 2.35:1 or 2.40:1 that a frame of 16:9 falls on, or a
++ *        TV or a screen whose edges are hidden (videoscreen.hadesscreenshape, videoscreen.hadesscreenat,
++ *        videoscreen.hadesedge*; kept for each display: gbm/DisplayValues.h).
++ *
++ * Kodi's own Video calibration already says which part of the frame is seen, and all that is drawn takes it from there:
++ * the film, the menus, the subtitles, the photographs. This makes that part smaller, and nothing else is told apart: it
++ * is given in the shape of the screen and in hundredths of the frame, so that one value is right for every display mode
++ * and for each eye of 3D, and Kodi's calibration, which is made mode by mode in pixels, stays as it is below it.
++ *
++ * The film fits whole in the part (CBaseRenderer::ManageRenderArea(), and without the bars that it carries inside its
++ * picture: VideoRenderers/ActiveAreaZoom.h). The menus keep the proportions that they have on the whole frame, at the
++ * centre of the part: they are not stretched to its shape. Pure logic: a host test runs it (tools/regress of LibreELEC,
++ * kodi-host: screen_shape_test.cpp).
++ */
++namespace KODI::WINDOWING::SCREEN_SHAPE
++{
++
++//! Where a screen lower than the frame is in it
++enum class At
++{
++  CENTRE = 0,
++  TOP = 1,
++  BOTTOM = 2,
++};
++
++//! The shapes that can be set, in hundredths of the width of the screen by its height
++constexpr int MIN_SHAPE = 100;
++constexpr int MAX_SHAPE = 400;
++//! The most of the frame that is left out at an edge, in thousandths of its width or height
++constexpr int MAX_EDGE = 150;
++
++struct Shape
++{
++  int ratio = 0; //!< its width by its height, in hundredths; 0: the frame's own
++  At at = At::CENTRE;
++  //! what is left out at each edge of the frame, in thousandths of its height (top, bottom) or width (left, right)
++  int top = 0;
++  int bottom = 0;
++  int left = 0;
++  int right = 0;
++
++  bool Any() const { return ratio != 0 || top != 0 || bottom != 0 || left != 0 || right != 0; }
++  bool operator==(const Shape&) const = default;
++};
++
++//! Whether a value is one of a shape: 0, or within the limits
++constexpr bool RatioValid(int ratio)
++{
++  return ratio == 0 || (ratio >= MIN_SHAPE && ratio <= MAX_SHAPE);
++}
++
++//! A shape of the settings, each value held within its limits
++inline Shape ShapeOf(int ratio, int at, double top, double bottom, double left, double right)
++{
++  // (the edges are in hundredths of the frame, in steps of a tenth)
++  const auto edge = [](double hundredths)
++  { return std::clamp(static_cast<int>(std::lround(std::isfinite(hundredths) ? hundredths * 10.0 : 0.0)), 0, MAX_EDGE); };
++  Shape shape;
++  shape.ratio = RatioValid(ratio) ? ratio : 0;
++  shape.at = at == static_cast<int>(At::TOP)      ? At::TOP
++             : at == static_cast<int>(At::BOTTOM) ? At::BOTTOM
++                                                  : At::CENTRE;
++  shape.top = edge(top);
++  shape.bottom = edge(bottom);
++  shape.left = edge(left);
++  shape.right = edge(right);
++  return shape;
++}
++
++//! A shape in one word, which one thread writes while others read it; 0: none
++constexpr uint64_t Pack(const Shape& s)
++{
++  return static_cast<uint64_t>(s.ratio) | static_cast<uint64_t>(s.at) << 10 | static_cast<uint64_t>(s.top) << 12 |
++         static_cast<uint64_t>(s.bottom) << 20 | static_cast<uint64_t>(s.left) << 28 |
++         static_cast<uint64_t>(s.right) << 36;
++}
++constexpr Shape Unpack(uint64_t word)
++{
++  const auto part = [word](int from, int bits) { return static_cast<int>(word >> from & ((1u << bits) - 1)); };
++  return {part(0, 10), static_cast<At>(part(10, 2)), part(12, 8), part(20, 8), part(28, 8), part(36, 8)};
++}
++
++/*!
++ * \brief The part of a frame that a screen of that shape shows, as Kodi's calibration says it: info.Overscan made smaller,
++ *        with the menus in their own proportions inside it (info.guiInsets) and the line of the subtitles on it
++ * \tparam Info RESOLUTION_INFO: of a whole frame, or of one eye (KODI::GUILIB::STEREO_OUTPUT::EyeOf())
++ * \return whether anything changed
++ */
++template<typename Info>
++bool Into(Info& info, const Shape& shape)
++{
++  if (!shape.Any() || info.iWidth <= 0 || info.iHeight <= 0)
++    return false;
++  const double pixel = info.fPixelRatio > 0.0f ? static_cast<double>(info.fPixelRatio) : 1.0;
++  int left = info.Overscan.left, right = info.Overscan.right, top = info.Overscan.top, bottom = info.Overscan.bottom;
++  const double fullWidth = right - left - static_cast<double>(info.guiInsets.left + info.guiInsets.right);
++  const double fullHeight = bottom - top - static_cast<double>(info.guiInsets.top + info.guiInsets.bottom);
++  if (fullWidth < 16.0 || fullHeight < 16.0)
++    return false;
++
++  const auto edge = [](int thousandths, int size) { return static_cast<int>(std::lround(thousandths / 1000.0 * size)); };
++  left += edge(shape.left, info.iWidth);
++  right -= edge(shape.right, info.iWidth);
++  top += edge(shape.top, info.iHeight);
++  bottom -= edge(shape.bottom, info.iHeight);
++  if (right - left < 16 || bottom - top < 16)
++    return false;
++
++  if (shape.ratio != 0)
++  {
++    const double ratio = shape.ratio / 100.0;
++    const int width = right - left, height = bottom - top;
++    // (never larger than the screen, and what is left out the same on both sides: a film of the screen's width that has
++    // its picture at the centre of the frame stays where it is, pixel by pixel)
++    if (width * pixel / height < ratio)
++    {
++      const int out = 2 * static_cast<int>(std::ceil((height - width * pixel / ratio) / 2.0 - 1e-6));
++      top += shape.at == At::TOP ? 0 : shape.at == At::BOTTOM ? out : out / 2;
++      bottom = top + height - out;
++    }
++    else
++    {
++      const int out = 2 * static_cast<int>(std::ceil((width - height * ratio / pixel) / 2.0 - 1e-6));
++      left += out / 2;
++      right -= out / 2;
++    }
++    if (right - left < 16 || bottom - top < 16)
++      return false;
++  }
++
++  // the menus, as wide by as high as they are on the whole frame
++  const double menus = fullWidth / fullHeight;
++  const double width = right - left, height = bottom - top;
++  const double inside = width / height > menus ? (width - height * menus) / 2.0 : 0.0;
++  const double above = width / height < menus ? (height - width / menus) / 2.0 : 0.0;
++  info.guiInsets.left = info.guiInsets.right = static_cast<float>(inside);
++  info.guiInsets.top = info.guiInsets.bottom = static_cast<float>(above);
++  info.Overscan.left = left;
++  info.Overscan.right = right;
++  info.Overscan.top = top;
++  info.Overscan.bottom = bottom;
++  info.iSubtitles = std::clamp(info.iSubtitles, top + 1, bottom);
++  return true;
++}
++
++} // namespace KODI::WINDOWING::SCREEN_SHAPE
+diff --git a/xbmc/windowing/gbm/DisplayValues.h b/xbmc/windowing/gbm/DisplayValues.h
+index 3a4316f99e5112df2209cc30425233ec7f529503..decaac582e2cdfdee80d687f4232c6a908eccea0 100644
+--- a/xbmc/windowing/gbm/DisplayValues.h
++++ b/xbmc/windowing/gbm/DisplayValues.h
+@@ -24,7 +24,7 @@
+  *        and the fine adjustment of each.
+  *
+  * The settings show those of the display that is connected. For one not seen before, what is made by hand for one display
+- * alone (the fine adjustment, its greys, its colours) starts at nothing, and what the user declares of a display (its
++ * alone (the fine adjustment, its greys, its colours, its shape) starts at nothing, and what the user declares of a display (its
+  * light, its black...) stays as the settings have it, which is what they did before; from then on it is its own. The first
+  * time, with nothing kept, all of it is of the display in use: nothing changes for who has one. Pure logic: a host test
+  * runs it (tools/regress of LibreELEC, kodi-host: display_values_test.cpp).
+@@ -42,14 +42,20 @@ struct Entry
+   bool own;
+ };
+ 
+-inline const std::array<Entry, 15>& Entries()
++inline const std::array<Entry, 21>& Entries()
+ {
+-  static constexpr std::array<Entry, 15> entries{{
++  static constexpr std::array<Entry, 21> entries{{
+       {"videoscreen.hadesfinesdr", true},
+       {"videoscreen.hadesfinehdr", true},
+       {"videoscreen.hadesgreysdr", true},
+       {"videoscreen.hadesgreyhdr", true},
+       {"videoscreen.hadesdisplaycolours", true},
++      {"videoscreen.hadesscreenshape", true},
++      {"videoscreen.hadesscreenat", true},
++      {"videoscreen.hadesedgetop", true},
++      {"videoscreen.hadesedgebottom", true},
++      {"videoscreen.hadesedgeleft", true},
++      {"videoscreen.hadesedgeright", true},
+       {"videoscreen.hadesdvhdr10peak", false},
+       {"videoscreen.hadesdvhdr10black", false},
+       {"videoscreen.hadesdvhdr10gamut", false},
+diff --git a/xbmc/windowing/gbm/PictureByHand.h b/xbmc/windowing/gbm/PictureByHand.h
+index 4d5ebbe5f6ebec6bb815d3999cdaa86c75b83660..b4efad427b99ff8f2ea685f5ab57540a2ac8f1ff 100644
+--- a/xbmc/windowing/gbm/PictureByHand.h
++++ b/xbmc/windowing/gbm/PictureByHand.h
+@@ -330,8 +330,9 @@ enum class Part
+   SPEED, //!< the times of the scenes
+   PEAK, //!< the peak of the film, typed
+   COLOUR, //!< the saturation and the hue
++  SCREEN, //!< the shape of the screen (windowing/ScreenShape.h)
+ };
+-constexpr int PARTS = 8;
++constexpr int PARTS = 9;
+ 
+ enum class State
+ {
+@@ -348,26 +349,30 @@ enum class State
+   LOADING,
+   GPU_FAILED, //!< this GPU could not draw it
+   TOO_SLOW, //!< it draws it, and does not keep up with the video
++  STAYS, //!< native Dolby Vision stays where it is; the menus and the subtitles go into the shape of the screen
+ };
+ 
+ //! The names that the page and kodi.log use
+ inline const char* StateId(State state)
+ {
+   static constexpr const char* ids[] = {"centre", "applied", "novideo", "tv", "prime", "asitis", "inhdr",
+-                                        "notmeasured", "metadata", "bad", "loading", "gpu", "slow"};
++                                        "notmeasured", "metadata", "bad", "loading", "gpu", "slow",
++                                        "stays"};
+   return ids[static_cast<int>(state)];
+ }
+ 
+ inline const char* PartId(Part part)
+ {
+-  static constexpr const char* ids[] = {"fine", "file", "greys", "colours", "curve", "speed", "peak", "colour"};
++  static constexpr const char* ids[] = {"fine", "file", "greys", "colours", "curve", "speed", "peak", "colour",
++                                        "screen"};
+   return ids[static_cast<int>(part)];
+ }
+ 
+ //! The words of a state (strings.po)
+ inline int StateWord(State state)
+ {
+-  static constexpr int words[] = {66820, 66821, 66830, 66822, 66823, 66824, 66730, 66825, 66826, 66827, 66828, 66829, 66849};
++  static constexpr int words[] = {66820, 66821, 66830, 66822, 66823, 66824, 66730, 66825, 66826, 66827, 66828, 66829, 66849,
++                                  66863};
+   return words[static_cast<int>(state)];
+ }
+ 
+@@ -398,6 +403,7 @@ struct Facts
+   bool colourOut = false; //!< ... or not keep up with the colour, which was taken back (KODI::PICTURE_EXTRAS::CMeter)
+   bool hdr10 = false; //!< an HDR10 picture: its light is that of its static metadata, or is measured
+   bool measured = false; //!< ... its scenes are measured
++  bool native = false; //!< native Dolby Vision, whose picture goes out as it is
+ };
+ 
+ inline State StateOf(Part part, const Facts& facts)
+@@ -405,6 +411,9 @@ inline State StateOf(Part part, const Facts& facts)
+   const Facts::One& one = facts.parts[static_cast<size_t>(part)];
+   if (!one.set)
+     return State::CENTRE;
++  // (where the picture goes, whoever makes its light)
++  if (part == Part::SCREEN)
++    return facts.way == Way::NONE ? State::NO_VIDEO : facts.native ? State::STAYS : State::APPLIED;
+   switch (facts.way)
+   {
+     case Way::NONE:
+@@ -441,6 +450,8 @@ inline State StateOf(Part part, const Facts& facts)
+              : !facts.hdr10                           ? State::FROM_METADATA
+              : part == Part::SPEED && !facts.measured ? State::NOT_MEASURED
+                                                       : State::APPLIED;
++    case Part::SCREEN:
++      break;
+   }
+   return State::CENTRE;
+ }
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index efcde27b4a94bcf0431b9e6c767ab5f9c5109b6e..c57273d7853edba6b908a5489903d0fc11705d22 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -204,6 +204,13 @@ bool IsPictureByHand(std::string_view id)
+       return true;
+   return false;
+ }
++
++//! Hades (3.0): those of the shape of the user's screen (ScreenShape.h)
++bool IsScreenShape(std::string_view id)
++{
++  return id == CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE || id == CSettings::SETTING_VIDEOSCREEN_HADESSCREENAT ||
++         id.starts_with("videoscreen.hadesedge");
++}
+ } // namespace
+ 
+ CWinSystemGbm::CWinSystemGbm()
+@@ -232,6 +239,7 @@ CWinSystemGbm::CWinSystemGbm()
+   CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterCallback(this, watched);
+   CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterSettingsHandler(
+       this);
++  ScreenShapeFollow();
+ }
+ 
+ CWinSystemGbm::~CWinSystemGbm()
+@@ -249,6 +257,7 @@ void CWinSystemGbm::OnSettingsLoaded()
+     m_displayWaitShown.clear();
+   }
+   DisplayWaitFollow();
++  ScreenShapeFollow();
+ }
+ 
+ const std::string CWinSystemGbm::GetName()
+@@ -633,6 +642,9 @@ const char* CWinSystemGbm::StereoAdaptorReason() const
+ 
+ bool CWinSystemGbm::OnSettingChanging(const std::shared_ptr<const CSetting>& setting)
+ {
++  // Hades (3.0): a shape that no screen has is not kept
++  if (setting && setting->GetId() == CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE)
++    return KODI::WINDOWING::SCREEN_SHAPE::RatioValid(std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
+ #ifdef HAVE_DVBRIDGE
+   // Hades (3.0): a text of the picture by hand (PictureByHand.h) that cannot be read whole is not kept: whoever sent it is
+   // told, and what was there stays
+@@ -689,6 +701,8 @@ void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& sett
+     NoteDisplayValue(setting);
+     if (IsPictureByHand(setting->GetId()))
+       PictureByHandChanged();
++    if (IsScreenShape(setting->GetId()))
++      ScreenShapeFollow();
+     return;
+   }
+   // Hades: the wait chosen in the settings is that of the display in use, on its connection (DisplayWait.h); not
+@@ -718,6 +732,51 @@ void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& sett
+   CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_limitGuiSizeCallback);
+ }
+ 
++void CWinSystemGbm::ScreenShapeFollow()
++{
++  namespace SHAPE = KODI::WINDOWING::SCREEN_SHAPE;
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const auto whole = [&](const char* id) { return settings->GetSetting(id) ? settings->GetInt(id) : 0; };
++  const auto part = [&](const char* id) { return settings->GetSetting(id) ? settings->GetNumber(id) : 0.0; };
++  const SHAPE::Shape shape = SHAPE::ShapeOf(whole(CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE),
++                                            whole(CSettings::SETTING_VIDEOSCREEN_HADESSCREENAT),
++                                            part(CSettings::SETTING_VIDEOSCREEN_HADESEDGETOP),
++                                            part(CSettings::SETTING_VIDEOSCREEN_HADESEDGEBOTTOM),
++                                            part(CSettings::SETTING_VIDEOSCREEN_HADESEDGELEFT),
++                                            part(CSettings::SETTING_VIDEOSCREEN_HADESEDGERIGHT));
++  if (GetGfxContext().SetScreenShape(shape))
++    // (post rather than call: this can run off the main thread, as for the limit of the interface below)
++    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_screenShapeCallback);
++}
++
++void CWinSystemGbm::TellScreenShape(void* userptr)
++{
++  namespace SHAPE = KODI::WINDOWING::SCREEN_SHAPE;
++  const CGraphicContext& gfx = static_cast<CWinSystemGbm*>(userptr)->GetGfxContext();
++  const SHAPE::Shape shape = gfx.GetScreenShape();
++  const RESOLUTION_INFO info = gfx.GetResInfo();
++  if (shape.Any())
++    CLog::Log(LOGINFO,
++              "Screen shape: {}, {}, without {:.1f} % at the top, {:.1f} % at the bottom, {:.1f} % at the left and {:.1f} % "
++              "at the right: all is drawn in {}x{} at {},{} of {}x{}, the menus {:.0f}x{:.0f}",
++              shape.ratio ? StringUtils::Format("{:.2f}:1", shape.ratio / 100.0) : std::string("that of the frame"),
++              shape.at == SHAPE::At::TOP      ? "at the top"
++              : shape.at == SHAPE::At::BOTTOM ? "at the bottom"
++                                              : "in the middle",
++              shape.top / 10.0, shape.bottom / 10.0, shape.left / 10.0, shape.right / 10.0,
++              info.Overscan.right - info.Overscan.left, info.Overscan.bottom - info.Overscan.top, info.Overscan.left,
++              info.Overscan.top, info.iWidth, info.iHeight,
++              static_cast<float>(info.Overscan.right - info.Overscan.left) - info.guiInsets.left - info.guiInsets.right,
++              static_cast<float>(info.Overscan.bottom - info.Overscan.top) - info.guiInsets.top - info.guiInsets.bottom);
++  else
++    CLog::Log(LOGINFO, "Screen shape: that of the frame, whole");
++  if (auto* gui = CServiceBroker::GetGUI())
++  {
++    gui->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_WINDOW_RESIZE);
++    gui->GetWindowManager().MarkDirty();
++  }
++}
++
+ void CWinSystemGbm::ApplyLimitGuiSize(void* userptr)
+ {
+   auto* winSystem = static_cast<CWinSystemGbm*>(userptr);
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index fb5ecc4ebeee5ac502dfebfab6bf0100ba2fe4bb..172dc29081138757f7093500e5f3fe2ae066f72e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -767,6 +767,11 @@ protected:
+   void DisplayValuesFollow(const std::string& key);
+   static void ShowDisplayValues(void* userptr);
+   KODI::MESSAGING::ThreadMessageCallback m_displayValuesCallback{ShowDisplayValues, this};
++  //! Hades (3.0): the shape of the user's screen (ScreenShape.h), from the settings to all that is drawn; a change of it is
++  //! told to the windows on the main thread
++  void ScreenShapeFollow();
++  static void TellScreenShape(void* userptr);
++  KODI::MESSAGING::ThreadMessageCallback m_screenShapeCallback{TellScreenShape, this};
+   static void ShowDisplayWait(void* userptr);
+   KODI::MESSAGING::ThreadMessageCallback m_displayWaitCallback{ShowDisplayWait, this};
+   //! ... the one that is on (the thread that draws)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 427ec4f7862770c57b112f0bd2ea0dc830bbb446..e29e16215643d88189851f0448bc5961028dd973 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -8060,6 +8060,7 @@ BY_HAND::Facts CWinSystemGbmGLESContext::HandFacts(const LutDecision& file,
+   of(Part::CURVE) = {missing || !dvbridge_shape_neutral(&shape), missing, false};
+   const Speeds speeds = SceneSpeeds(video);
+   of(Part::SPEED).set = speeds.rise > 0.0f || speeds.fall > 0.0f;
++  facts.native = hand.output == Output::DV_TV_LED;
+   of(Part::PEAK).set = FilmPeak(video) > 0.0f;
+   of(Part::COLOUR).set = hand.colour;
+   facts.colourOut = m_handColourOut;
+@@ -8120,6 +8121,9 @@ std::array<CWinSystemGbmGLESContext::HandTold, BY_HAND::PARTS> CWinSystemGbmGLES
+     facts.failed = facts.failed || m_lutNow.why == Reason::GPU_FAILED;
+     why[file] = m_lutNow.detail;
+   }
++  // (what changes with no change of the settings of the picture)
++  facts.parts[static_cast<size_t>(Part::SCREEN)].set =
++      CServiceBroker::GetWinSystem()->GetGfxContext().GetScreenShape().Any();
+   for (int part = 0; part < PARTS; ++part)
+   {
+     const State state = StateOf(static_cast<Part>(part), facts);
+@@ -14561,7 +14565,9 @@ std::string ActiveAreaZoomText()
+ {
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+-  if (!settings || !settings->GetBool(CSettings::SETTING_VIDEOPLAYER_HADESACTIVEAREAZOOM))
++  // (3.0: or the shape of the user's screen: ACTIVEAREA::ForShape())
++  if (!settings || (!settings->GetBool(CSettings::SETTING_VIDEOPLAYER_HADESACTIVEAREAZOOM) &&
++                    !CServiceBroker::GetWinSystem()->GetGfxContext().GetScreenShape().Any()))
+     return "";
+   const ACTIVEAREA::Shown shown = ACTIVEAREA::GetShown();
+   if (!shown.asked)
+@@ -14603,6 +14609,10 @@ std::string ActiveAreaZoomText()
+       return EstuaryWord(54288, "Not used: the video is 3D or rotated");
+     case Why::WAITING:
+       return EstuaryWord(54291, "Waiting for the next picture");
++    case Why::NO_BARS:
++      return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66865);
++    case Why::AS_IT_IS:
++      return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66864);
+     case Why::NO_FIT:
+       break;
+   }
