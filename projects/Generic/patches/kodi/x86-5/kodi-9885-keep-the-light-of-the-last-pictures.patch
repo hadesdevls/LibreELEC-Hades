@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:39:51 +0000
+Subject: [PATCH] [Hades][Scopes] Keep the light of the last pictures
+
+How fast the curve follows the scenes can be set by hand, and nothing
+showed what comes of it: the history of the analyser has a point a
+second.
+
+While somebody looks, keep of each picture of the last twelve seconds
+the brightest of the film, what the curve makes of it, and the light
+that the curve counts with. All three are on the processor already, for
+the curve: there is nothing more to measure and nothing to read back
+from the GPU, so it goes on also where the analyser rests because frames
+were late. A picture whose light was not measured alone says so. Another
+place of the film begins again.
+
+And what is told to who looks from elsewhere has the time of its
+picture.
+---
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |   2 +-
+ .../VideoRenderers/HadesScopesFrames.h        | 110 ++++++++++++++++++
+ .../VideoRenderers/HadesScopesService.cpp     |  45 ++++++-
+ .../VideoRenderers/HadesScopesService.h       |   7 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  24 ++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   4 +
+ 6 files changed, 189 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesFrames.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index 322a6cdf84ae08ad956a679baaa62e6824f08743..18dbfe57853c641bc5b8fc7ed11f0b761e0f1746 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -92,7 +92,7 @@ if(ENABLE_DVBRIDGE)
+                       UpscalerChoice.h)
+   # Hades: the video analyser (HadesScopesService.h), OpenGL ES 3.1 compute on the same platform
+   list(APPEND SOURCES HadesScopesGL.cpp HadesScopesService.cpp)
+-  list(APPEND HEADERS HadesScopes.h HadesScopesBars.h HadesScopesGL.h HadesScopesInput.h HadesScopesNumbers.h
++  list(APPEND HEADERS HadesScopes.h HadesScopesBars.h HadesScopesFrames.h HadesScopesGL.h HadesScopesInput.h HadesScopesNumbers.h
+               HadesScopesService.h)
+ endif()
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesFrames.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesFrames.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ddc9219236f020aca515a5e810c006c6e52c45eb
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesFrames.h
+@@ -0,0 +1,110 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <vector>
++
++/*!
++ * \file
++ * \brief The light of the last pictures of the film, one by one, for whoever adjusts how fast the tone curve follows its
++ *        scenes and wants to see it. All of it is known on the processor already, for the curve itself: nothing is read
++ *        back from the GPU for this, and nothing is kept unless somebody looks. Nothing of GL and nothing of Kodi is
++ *        here.
++ */
++namespace HADES_SCOPES
++{
++
++//! What the tone curve had of a picture, cd/m2
++struct CurveLight
++{
++  float film = -1.0f; //!< the brightest of that picture; under 0: not measured picture by picture
++  float shown = -1.0f; //!< ... and what the display has of it
++  float counted = 0.0f; //!< the brightest that the curve counted with: of its scene, or of the whole film
++};
++
++class CLastPictures
++{
++public:
++  static constexpr double SECONDS = 12.0;
++  static constexpr double GAP = 1.0; //!< further on than this, it is another place of the film
++  static constexpr size_t MOST = 1500; //!< (12 s of 120 pictures a second, and some more)
++  static constexpr size_t BYTES = 8; //!< of a picture in Coded()
++
++  void Add(double seconds, const CurveLight& light)
++  {
++    if (!std::isfinite(seconds))
++      return;
++    if (!m_pictures.empty())
++    {
++      const double last = m_pictures.back().seconds;
++      if (seconds == last)
++        m_pictures.pop_back();
++      else if (seconds < last || seconds > last + GAP)
++        m_pictures.clear();
++    }
++    m_pictures.push_back({seconds, light});
++    if (m_pictures.size() > MOST)
++      m_pictures.pop_front();
++  }
++  void Clear() { m_pictures.clear(); }
++  bool Empty() const { return m_pictures.empty(); }
++
++  //! When the first of those of the last so many seconds is; nothing is said of none
++  double From(double last = SECONDS) const { return Empty() ? 0.0 : First(last)->seconds; }
++  /*!
++   * \brief Those, 8 bytes each, little endian: the milliseconds since the first, and the film, the display and what the
++   *        curve counts with, each as light on the scale of ST 2084 from 0 to 65534, or 65535 where it is not known
++   */
++  std::vector<uint8_t> Coded(double last = SECONDS) const
++  {
++    std::vector<uint8_t> out;
++    const double from = From(last);
++    const auto put = [&out](int v)
++    {
++      out.push_back(static_cast<uint8_t>(v & 0xFF));
++      out.push_back(static_cast<uint8_t>(v >> 8 & 0xFF));
++    };
++    for (auto it = First(last); it != m_pictures.end(); ++it)
++    {
++      put(static_cast<int>(std::lround((it->seconds - from) * 1000.0)));
++      for (const float light : {it->light.film, it->light.shown, it->light.counted})
++        put(CodeOf(light));
++    }
++    return out;
++  }
++
++  static int CodeOf(float light)
++  {
++    if (!(light >= 0.0f))
++      return 65535;
++    const double y = std::pow(std::min(static_cast<double>(light) / 10000.0, 1.0), 2610.0 / 16384.0);
++    const double code = std::pow((3424.0 / 4096.0 + 2413.0 / 128.0 * y) / (1.0 + 2392.0 / 128.0 * y), 2523.0 / 32.0);
++    return static_cast<int>(std::lround(code * 65534.0));
++  }
++
++private:
++  struct Picture
++  {
++    double seconds;
++    CurveLight light;
++  };
++  std::deque<Picture>::const_iterator First(double last) const
++  {
++    const double from = Empty() ? 0.0 : m_pictures.back().seconds - last;
++    return std::ranges::find_if(m_pictures, [from](const Picture& p) { return p.seconds >= from; });
++  }
++  std::deque<Picture> m_pictures;
++};
++
++} // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index e8dd5e8f173b6303f08690930373b4993f6c7bf3..92afb872d5918d6f5bb8210496b3095845d30a93 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -326,7 +326,7 @@ private:
+     s.videoY2 = c.y2;
+     s.place = c.place;
+     if (m_for & AFAR)
+-      TellAfar(p, s, epoch);
++      TellAfar(p, s, c.seconds, epoch);
+     if (!(m_for & DIALOG))
+       return;
+     const int limitCode = c.output.transfer == Transfer::PQ && c.limitNits > 0.0
+@@ -362,10 +362,11 @@ private:
+   }
+ 
+   //! What somebody afar looks at: numbers, and the picture where this pass brought it
+-  void TellAfar(const Pass& p, const Shown& s, uint64_t epoch)
++  void TellAfar(const Pass& p, const Shown& s, double seconds, uint64_t epoch)
+   {
+     Afar afar;
+     afar.shown = s;
++    afar.seconds = seconds;
+     const uint32_t* out = p.outputCounts.data();
+     afar.numbers.wave = WaveNumbers(out, WAVE_PLANES);
+     afar.numbers.histogram = HistogramNumbers(out);
+@@ -411,6 +412,10 @@ struct Service
+   std::atomic<int64_t> pictureAsked{INT64_MIN / 2}; //!< AskPicture(): when
+   bool pictureLast = false; //!< the last pass gave it: one of two does, where the passes are for the dialog too
+   bool pictureNow = false; //!< this frame's does
++  std::atomic<int64_t> lastAsked{INT64_MIN / 2}; //!< AskLastPictures(): when
++  std::mutex lastLock;
++  CLastPictures last; //!< (lastLock)
++  uint64_t lastSerial = 0; //!< of the last picture that went into it
+   std::unique_ptr<CEngine> engine; //!< made on the render thread, at its first frame open
+   bool failed = false;
+   std::string why;
+@@ -448,6 +453,11 @@ struct Service
+     // from before this transition can supply a matching context.
+     contexts.clear();
+     drawer.Say(state, reason);
++    // (the light of the last pictures is not measured: it goes on while the measuring rests for the film's sake)
++    if (state == State::STOPPED)
++      return;
++    const std::lock_guard lock(lastLock);
++    last.Clear();
+   }
+ 
+   // A seek can leave the last picture on screen until a new frame is ready. Clear the
+@@ -571,6 +581,22 @@ bool MeasureIn(Service& s, const InputSource& in, const Signal& signal, bool com
+       in, ParamsOf(signal, density, RowsFor(density, in.x1 - in.x0, in.y1 - in.y0), 0.0), compare);
+ }
+ 
++//! The light of the picture that was just drawn, once each, while somebody looks at them one by one
++void KeepLight(Service& s, CWinSystemBase& ws, uint64_t serial, double seconds)
++{
++#ifdef HAVE_DVBRIDGE
++  if (NowUs() - s.lastAsked > PICTURE_ASKED_US || serial == s.lastSerial || seconds < 0.0)
++    return;
++  s.lastSerial = serial;
++  if (auto* gbm = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(&ws))
++    if (const auto light = gbm->LightOfCurve())
++    {
++      const std::lock_guard lock(s.lastLock);
++      s.last.Add(seconds, *light);
++    }
++#endif
++}
++
+ Signal OutputSignal(CWinSystemBase& ws, double& limitNits)
+ {
+   const ImageColorMetadata color = KODI::RENDERING::CAPTURE::GetOutputColorMetadata(ws);
+@@ -693,6 +719,20 @@ void AskPicture()
+   Get().pictureAsked = NowUs();
+ }
+ 
++void AskLastPictures()
++{
++  Get().lastAsked = NowUs();
++}
++
++bool TakeLastPictures(double last, double& from, std::vector<uint8_t>& coded)
++{
++  Service& s = Get();
++  const std::lock_guard lock(s.lastLock);
++  from = s.last.From(last);
++  coded = s.last.Coded(last);
++  return !coded.empty();
++}
++
+ bool TakeAfar(Afar& afar, uint64_t generation)
+ {
+   return Get().drawer.TakeAfar(afar, generation);
+@@ -805,6 +845,7 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+     EndFrame(s);
+     return;
+   }
++  KeepLight(s, *ws, serial, seconds);
+   if (!Decide(s))
+   {
+     s.engine->Abandon();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index aef3ed2ed02b37a81bf9c405e787bc9dae0629eb..6e9dc12d9d03067622ca01502a550d0019523c5f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "HadesScopesFrames.h"
+ #include "HadesScopesNumbers.h"
+ 
+ #include <array>
+@@ -131,9 +132,15 @@ bool IsOpenAfar();
+ //! The next passes give the picture small too, for a few seconds
+ void AskPicture();
+ 
++//! The light of each picture (HadesScopesFrames.h) is kept from now on, for a few seconds
++void AskLastPictures();
++//! Those of the last so many seconds, as CLastPictures::Coded() has them, and the time of the first; false: none
++bool TakeLastPictures(double last, double& from, std::vector<uint8_t>& coded);
++
+ //! What is seen from afar
+ struct Afar
+ {
++  double seconds = -1.0; //!< the time in the video of the picture that was measured, or less than 0
+   uint64_t generation = 0;
+   //! what it is of, without the pictures of the graphs (Shown::histogram, waveform, chart, history, marks: empty)
+   Shown shown;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 669853748b99ae451e0f7112eb48147217fddf97..7ac78d5514b6f14bb704a08ef62db8aa881a9f28 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -88,6 +88,7 @@ extern "C"
+ #include <libavutil/pixfmt.h>
+ #include <libswresample/swresample.h>
+ #ifdef HAVE_DVBRIDGE
++#include "dvbridge_colorimetry.h"
+ #include "dvbridge_dvplus.h"
+ #include "dvbridge_dvplus_gl.h"
+ #include "dvbridge_hdr10plus.h"
+@@ -8189,6 +8190,28 @@ std::array<CWinSystemGbmGLESContext::HandTold, BY_HAND::PARTS> CWinSystemGbmGLES
+   return told;
+ }
+ 
++std::optional<HADES_SCOPES::CurveLight> CWinSystemGbmGLESContext::LightOfCurve()
++{
++  using KODI::SETTINGS::PROFILES::COMPARE::Route;
++  const float own = std::exchange(m_sceneOwnLight, -1.0f);
++  const Route route = PictureProfileRoute();
++  const bool plain = route == Route::HDR_AS_SDR || route == Route::HDR10_ADAPTED;
++  if (!plain && route != Route::DV_LOW_LATENCY && route != Route::DV_AS_SDR && route != Route::DV_AS_HDR10)
++    return {};
++  const auto* bridge = route == Route::DV_LOW_LATENCY ? m_dvBridge.get() : m_dvConvertBridge.get();
++  HADES_SCOPES::CurveLight light;
++  if (plain && own >= 0.0f)
++    light.film = static_cast<float>(dvbridge_pq_nits(static_cast<double>(own)));
++  dvbridge_curve of{};
++  std::vector<float> shown;
++  if (!bridge || !bridge->Curve(nullptr, 0.0f, {std::max(light.film, 0.0f)}, shown, &of))
++    return {};
++  if (light.film >= 0.0f)
++    light.shown = shown.front();
++  light.counted = of.brightest;
++  return light;
++}
++
+ std::optional<CWinSystemGbmGLESContext::HandCurves> CWinSystemGbmGLESContext::HandLines(
+     const std::vector<float>& film, float ofPeak, const std::vector<KODI::SETTINGS::PROFILES::Profile>& profiles) const
+ {
+@@ -8844,6 +8867,7 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+                        "measured of it (videoscreen.hadesburntsubs); said once for this video");
+   const FilmByHand& film = FilmNow(layer.video);
+   now.own_max_pq = l1.own_max_pq;
++  m_sceneOwnLight = l1.own_light;
+   now.rise = film.speeds.rise;
+   now.fall = film.speeds.fall;
+   now.seconds = static_cast<float>(since / DVD_TIME_BASE);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 727c31474fac3d161b7a4f950d4f489903f97cca..e152f92f08c9d7caf70cf3b864749dbd225f0bbf 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -68,6 +68,7 @@
+ #include "PresentLag.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h"
++#include "cores/VideoPlayer/VideoRenderers/HadesScopesFrames.h"
+ #include "cores/VideoPlayer/VideoRenderers/PictureExtras.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+@@ -654,6 +655,8 @@ public:
+     std::vector<float> other; //!< as in a film of another peak
+     std::vector<std::vector<float>> profiles; //!< with what each of them sets of the mapping; empty: it cannot be worked out
+   };
++  //! What the curve had of the last picture that was mapped, once (HADES_SCOPES::CLastPictures); none: none is mapped
++  std::optional<HADES_SCOPES::CurveLight> LightOfCurve();
+   //! \param film the greys; \param ofPeak 0, or the other peak; none: Hades maps no picture now
+   std::optional<HandCurves> HandLines(const std::vector<float>& film, float ofPeak,
+                                       const std::vector<KODI::SETTINGS::PROFILES::Profile>& profiles) const;
+@@ -1548,6 +1551,7 @@ private:
+   std::atomic<unsigned int> m_handChanges{1}; //!< PictureByHandChanged()
+   std::atomic<bool> m_handColourOut{false}; //!< HandColourTooSlow(), until the renderer is configured again
+   unsigned int m_handHdr10 = 0; //!< the video whose light is that of HDR10's static metadata (FilmPeakInto())
++  float m_sceneOwnLight = -1.0f; //!< the brightest of the picture presented now, PQ (SceneOf(), LightOfCurve())
+   unsigned int m_handMeasured = 0; //!< ... and the one whose scenes are measured (SceneOf())
+   std::atomic<int64_t> m_lutHalfUntil{0}; //!< ShowLutHalf(): the steady clock's
+   std::string m_lutTold;
