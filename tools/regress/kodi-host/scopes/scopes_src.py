@@ -163,7 +163,7 @@ need(SERVICE.count('std::thread(') == 1, 'one thread of its own')
 tick = code(body(LR, 'void CLinuxRendererGLES::SubtitleBarsTick('))
 l5 = code(body(RM, 'void CRenderManager::ReadActiveArea('))
 need('m_subtitleBarsOn = on;' in tick and 'm_subtitlesInPicture = inPicture;' in tick and
-     'm_barsForPlayback = on || PROJECTOR::BarsWanted();' in tick and
+     'm_barsForPlayback = on || PROJECTOR::BarsWanted() || shape;' in tick and
      re.search(r'bool measured = m_barsForPlayback \|\| m_bitmapAreaWanted;\s*#ifdef HAVE_DVBRIDGE\s*'
                r'measured = measured \|\| HADES_SCOPES::IsActive\(\);\s*#endif\s*'
                r'if \(measured != m_barsMeasured\)', tick) and

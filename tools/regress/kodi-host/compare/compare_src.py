@@ -71,11 +71,12 @@ check(hand.count("m_dvProfileChanged = false;\n    DVProfileReread(true);\n") ==
 for function in ("int CWinSystemGbmGLESContext::RenderDVConversion(", "int CWinSystemGbmGLESContext::RenderPlainMapping("):
     text = body(gles, function)
     check(0 <= text.find("if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))\n    ProfileMappingsReread();\n") <
-          text.find("m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);"),
+          text.find("m_dvConvertBridge->SetConversionMapping(WithFilmBlack(m_dvConvertMapping, layer.video));"),
           "a mapping is read again before its picture, once for both views: " + function[33:-1])
 begin = body(gles, "bool CWinSystemGbmGLESContext::BeginDVBridge(")
 check(0 <= begin.find("DVProfileReread();\n    ProfileMappingsReread();\n") <
-      begin.find("m_dvBridge->SetLowLatency(&m_dvLowLatencyMapping)"), "and that of Low-Latency before it is compared")
+      begin.find("WithFilmBlack(m_dvLowLatencyMapping, ") < begin.find("LowLatencyMappingIs(lowLatencyMapping)") <
+      begin.find("m_dvBridge->SetLowLatency(&lowLatencyMapping)"), "and that of Low-Latency before it is compared")
 
 overlay = read("xbmc/dialogs/GUIDialogHadesOverlay.cpp")
 check("WINDOW_DIALOG_HADES_COMPARE};" in overlay, "the badges of a video make way for it")

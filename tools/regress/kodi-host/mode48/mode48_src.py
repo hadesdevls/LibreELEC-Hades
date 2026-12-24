@@ -113,7 +113,7 @@ check('changed-at-the-end', tail is not None and internal.count('CMode48::') == 
 check('res-info-of-the-place', re.search(r'const RESOLUTION_INFO CGraphicContext::GetResInfo\(RESOLUTION res\) const\s*'
                                          r'\{\s*return ResInfo\(res, false\);\s*\}', gc) is not None and
       'RESOLUTION_INFO info = CDisplaySettings::GetInstance().GetResolutionInfo(res);' in
-      body(gc, 'const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output) const'),
+      body(gc, 'const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output, bool shaped) const'),
       'CGraphicContext::GetResInfo() is not the resolution of its place (mode48_choice.cpp takes it so)')
 
 # the window system says which display it takes, each time it takes one

@@ -2452,7 +2452,7 @@ MUTANTS = [
       {'subtitle_bars_gl': 2}),
     m('barsgl-rows-from-the-bottom', SG, [('  int row = int(gl_FragCoord.y) * 2;', '  int row = (u_size.y - 1) / 2 * 2 - int(gl_FragCoord.y) * 2;')],
       {'subtitle_bars_gl': 4}),
-    m('barsgl-no-period', SG, [('  if (m_last != std::chrono::steady_clock::time_point{} && now - m_last < PERIOD)',
+    m('barsgl-no-period', SG, [('  if (m_last != std::chrono::steady_clock::time_point{} && now - m_last < m_period)',
                                 '  if (false)')], {'subtitle_bars_gl': '-'}),
     m('barsgl-no-scale', SG, [('  glUniform1f(m_locScale, scale);', '  glUniform1f(m_locScale, 1.0f);')],
       {'subtitle_bars_gl': 2}),
@@ -4445,7 +4445,9 @@ MUTANTS = [
     m('projector-osd-notice-slides-up', 'addons/skin.estuary/xml/DialogNotification.xml',
       [('<include>HadesOsdInsetDown</include>', '<include>HadesOsdInsetUp</include>')], {'projector_src': 1}),
     m('projector-osd-subtitles-left-out', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
-      [('    const bool band = SubtitleBand(view);\n', '    const bool band = false;\n', 2)], {'projector_src': 1}),
+      [('    const bool band = SubtitleBand(view) || shape;\n', '    const bool band = shape;\n', 2)], {'projector_src': 1}),
+    m('projector-shape-subtitles-left-out', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
+      [('    const bool shape = SubtitleShape(view);\n', '    const bool shape = false;\n', 2)], {'projector_src': 1}),
     m('projector-osd-subtitles-in-3d', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
       [('if (!gfx.IsFullScreenVideo() ||\n      (stereo != RenderStereoMode::OFF && stereo != RenderStereoMode::MONO))',
         'if (!gfx.IsFullScreenVideo())')], {'projector_src': 1}),
@@ -8636,7 +8638,7 @@ MUTANTS = [
       {'activearea': 12}),
     # (a picture of two views zoomed: AnyStereoFlagTurnsTheZoomOff)
     m('aaz-3d-zoomed', 'xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp',
-      [('  else if (stereoMode != 0 || m_renderOrientation != 0)\n', '  else if (m_renderOrientation != 0)\n')],
+      [('  else if ((stereoMode != 0 && !m_shaped) || m_renderOrientation != 0)\n', '  else if (m_renderOrientation != 0)\n')],
       {'activearea': 2}),
     # (a frame of MVC or MV-HEVC packed side by side given as a picture in 2D: APackedFrameOfTwoViewsHasStereoFlags)
     m('aaz-packed-as-mono', 'xbmc/cores/VideoPlayer/MultiviewChoice.h',

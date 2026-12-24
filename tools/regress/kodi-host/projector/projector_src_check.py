@@ -197,7 +197,8 @@ check('SetSafeBand(band);' in follow and '"SetProperty(hades.osd.insetsteps,{},h
 check(re.search(r'now - m_osdToldAt < OSD_RETELL_SECONDS', follow),
       'the skin is told again while there is a band (a skin loaded again has lost it)')
 # (2.0: the crop of a Matroska file may be told to the overlays before the video rectangle, kodi-9706)
-check(len(re.findall(r'const bool band = SubtitleBand\(view\);\s*'
+# (3.0: and first to the shape of the user's screen, which narrows the view whether there is a band or not)
+check(len(re.findall(r'const bool shape = SubtitleShape\(view\);\s*const bool band = SubtitleBand\(view\) \|\| shape;\s*'
                      r'(?:m_overlays\.SetContainerCrop\([^;\n]*\);[^\n]*\n\s*)?'
                      r'm_overlays\.SetVideoRect\(src, dst, view\);\s*'
                      r'(?://[^\n]*\n\s*)?m_overlays\.SetBitmapsKeptInView\(m_pRenderer->ActiveAreaZoomed\(\) \|\| band\);',
