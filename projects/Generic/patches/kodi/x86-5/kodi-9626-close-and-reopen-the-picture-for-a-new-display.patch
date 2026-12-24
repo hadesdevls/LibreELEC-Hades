@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:21:45 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Close and reopen the picture for a new
+ display
+
+A film can now leave its display and come back on another one with its
+file open. LeaveDisplay() asks the player thread to close the video and
+the audio stream at the time they are at; the thread then waits until
+TakeDisplay() opens them again. Both open as they do when a file starts,
+so the output of the video (native Dolby Vision, HDR10, HLG or SDR), its
+mode, its refresh rate and the audio output are chosen for the display
+that is there then. An accurate seek brings the film back to its time. A
+seek that the user asked for meanwhile takes the place of that one.
+
+The renderer goes on the thread that draws, with the first call of
+HasLeftDisplay() after the streams closed: the state is that of a file
+that has just been opened, and the interface can be drawn.
+
+A thread that waits for the network may not get to the request in time.
+TakeDisplay() takes the request back then and the film plays on. Stopping
+the film ends the wait at once.
+
+The menu of a disc, a photo and the test patterns do not leave: their
+picture comes once and would not come again. Other players keep the
+default of IPlayer, which is to refuse.
+
+Nothing uses it yet.
+---
+ xbmc/application/ApplicationPlayer.cpp |  18 +++++
+ xbmc/application/ApplicationPlayer.h   |   4 +
+ xbmc/cores/IPlayer.h                   |  10 +++
+ xbmc/cores/VideoPlayer/DVDMessage.h    |   1 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 102 +++++++++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  18 +++++
+ 6 files changed, 153 insertions(+)
+
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 1e0298ae93a279b03a64e42bc33a0edb2694d395..32cc6781b29a30814f14a152f01bca91c29ec9f2 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -1047,6 +1047,24 @@ void CApplicationPlayer::TriggerUpdateResolution()
+     player->TriggerUpdateResolution();
+ }
+ 
++bool CApplicationPlayer::LeaveDisplay()
++{
++  const std::shared_ptr<IPlayer> player = GetInternal();
++  return player && player->LeaveDisplay();
++}
++
++bool CApplicationPlayer::HasLeftDisplay()
++{
++  const std::shared_ptr<IPlayer> player = GetInternal();
++  return player && player->HasLeftDisplay();
++}
++
++void CApplicationPlayer::TakeDisplay()
++{
++  if (const std::shared_ptr<IPlayer> player = GetInternal())
++    player->TakeDisplay();
++}
++
+ bool CApplicationPlayer::IsRenderingVideo() const
+ {
+   const std::shared_ptr<const IPlayer> player = GetInternal();
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index dd602fd7d7e520787e1501d92289b682ab6c190e..6c0f55a2bd34f497f84ea45569083b8d6035595c 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -77,6 +77,10 @@ public:
+   bool GetRects(CRect& source, CRect& dest, CRect& view) const;
+   unsigned int GetOrientation() const;
+   void TriggerUpdateResolution();
++  // Hades: what plays goes to another display (IPlayer::LeaveDisplay())
++  bool LeaveDisplay();
++  bool HasLeftDisplay();
++  void TakeDisplay();
+   bool IsRenderingVideo() const;
+   bool IsRenderingGuiLayer() const;
+   bool IsRenderingVideoLayer() const;
+diff --git a/xbmc/cores/IPlayer.h b/xbmc/cores/IPlayer.h
+index 054e1d789f456e41871890037ac3d2117e8c27f3..7a85666a4fa7daa7126fb0f033f3707da660ce48 100644
+--- a/xbmc/cores/IPlayer.h
++++ b/xbmc/cores/IPlayer.h
+@@ -253,6 +253,16 @@ public:
+   virtual void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch) {}
+   virtual float GetRenderAspectRatio() const { return 1.0; }
+   virtual void TriggerUpdateResolution() {}
++  /*!
++   * \brief Hades: the picture goes to another display (CWinSystemBase::SwitchDisplay()): the player is
++   *  asked to close its picture and its sound, at the time it is at and with its file open.
++   * \return false where it cannot, or not now: it plays on
++   */
++  virtual bool LeaveDisplay() { return false; }
++  //! ... whether it did; its renderer goes with the first call after that (on the thread that draws)
++  virtual bool HasLeftDisplay() { return false; }
++  //! ... it opens them again, for the display that is there now; or plays on, where it did not yet
++  virtual void TakeDisplay() {}
+   virtual bool IsRenderingVideo() const { return false; }
+   /*!
+    * \brief True if any subtitle/overlay is actually visible on the current
+diff --git a/xbmc/cores/VideoPlayer/DVDMessage.h b/xbmc/cores/VideoPlayer/DVDMessage.h
+index 47fffbaa5de4b396c9153617a55dd0f18dfa0912..a06da69ce357aaab057f636ff5d53dea2889643c 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessage.h
++++ b/xbmc/cores/VideoPlayer/DVDMessage.h
+@@ -59,6 +59,7 @@ public:
+     PLAYER_FRAME_ADVANCE,
+     PLAYER_DISPLAY_RESET,           // report display reset event
+     PLAYER_AUDIO_OUTPUT_FAILED,     // no sink for the audio stream (CDVDMsgBool: accepted before)
++    PLAYER_LEAVE_DISPLAY,           // Hades: the picture goes to another display (LeaveDisplay())
+ 
+     // demuxer related messages
+     DEMUXER_PACKET,                 // data packet
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index fa03ec227d167782658898015727703fb84c0f3e..3dd68c48cde550fcfce797cbd8cebda2ef1751be 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1161,6 +1161,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+   m_supersede = false;
+   m_preparing = false;
+   m_packetReadSince = 0;
++  m_displayLeave = DisplayLeave::NO; // (Hades)
+ 
+   m_processInfo->SetPlayTimes(0,0,0,0);
+   m_bAbortRequest = false;
+@@ -5521,6 +5522,13 @@ void CVideoPlayer::HandleMessages()
+         }
+       }
+     }
++    // Hades: the picture goes to another display
++    else if (pMsg->IsType(CDVDMsg::PLAYER_LEAVE_DISPLAY))
++    {
++      WaitForDisplay();
++      if (m_bAbortRequest)
++        return;
++    }
+     else if (pMsg->IsType(CDVDMsg::PLAYER_SET_SUBTITLESTREAM))
+     {
+       auto pMsg2 = std::static_pointer_cast<CDVDMsgPlayerSetSubtitleStream>(pMsg);
+@@ -9591,6 +9599,100 @@ void CVideoPlayer::TriggerUpdateResolution()
+   m_renderManager.TriggerUpdateResolution(0, 0, 0, stereomode);
+ }
+ 
++bool CVideoPlayer::LeaveDisplay()
++{
++  // Hades: only what opens again as it was: not the menu of a disc, whose picture comes once, nor
++  // the pictures of the test patterns and of a photo, which stay on the screen after their end
++  if (!m_HasVideo || m_bAbortRequest || IsInMenu() || m_discMenuOnly || m_hadesPatterns ||
++      m_hadesStills)
++    return false;
++  DisplayLeave none = DisplayLeave::NO;
++  if (!m_displayLeave.compare_exchange_strong(none, DisplayLeave::ASKED))
++    return false;
++  m_messenger.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_LEAVE_DISPLAY), 1);
++  return true;
++}
++
++bool CVideoPlayer::HasLeftDisplay()
++{
++  // Hades: the state of a file that has just been opened: a renderer that is not configured
++  // (CloseFile(), OpenFile()). What the one before set up on the output goes with it.
++  DisplayLeave closed = DisplayLeave::CLOSED;
++  if (m_displayLeave.compare_exchange_strong(closed, DisplayLeave::LEFT))
++  {
++    m_renderManager.UnInit();
++    m_renderManager.PreInit();
++  }
++  return m_displayLeave == DisplayLeave::LEFT;
++}
++
++void CVideoPlayer::TakeDisplay()
++{
++  DisplayLeave state = DisplayLeave::ASKED;
++  if (m_displayLeave.compare_exchange_strong(state, DisplayLeave::NO))
++    return; // (the player thread never got to it: it plays on)
++  while (state == DisplayLeave::CLOSES || state == DisplayLeave::CLOSED ||
++         state == DisplayLeave::LEFT)
++  {
++    if (m_displayLeave.compare_exchange_strong(state, DisplayLeave::OPENS))
++      return;
++  }
++}
++
++void CVideoPlayer::WaitForDisplay()
++{
++  DisplayLeave state = DisplayLeave::ASKED;
++  if (!m_displayLeave.compare_exchange_strong(state, DisplayLeave::CLOSES))
++    return; // (given up meanwhile)
++
++  struct Stream
++  {
++    int64_t demuxerId;
++    int id;
++    int source;
++  };
++  const Stream video{m_CurrentVideo.demuxerId, m_CurrentVideo.id, m_CurrentVideo.source};
++  const Stream audio{m_CurrentAudio.demuxerId, m_CurrentAudio.id, m_CurrentAudio.source};
++  const int64_t time = GetUpdatedTime();
++  CLog::Log(LOGINFO,
++            "VideoPlayer: the picture goes to another display: the video and the sound close at {} "
++            "ms, the file stays open",
++            time);
++  CloseStream(m_CurrentVideo, false);
++  CloseStream(m_CurrentAudio, false);
++
++  state = DisplayLeave::CLOSES;
++  m_displayLeave.compare_exchange_strong(state, DisplayLeave::CLOSED);
++  while (m_displayLeave != DisplayLeave::OPENS && !m_bAbortRequest)
++    CThread::Sleep(20ms);
++  m_displayLeave = DisplayLeave::NO;
++  if (m_bAbortRequest)
++    return;
++
++  CLog::Log(LOGINFO, "VideoPlayer: the video and the sound open again, for the display that is "
++                     "there now");
++#ifdef HAVE_DVBRIDGE
++  // (what the demuxer makes Dolby Vision for a display that takes it, or gives back)
++  if (m_pDemuxer)
++    m_pDemuxer->DVOutputChoiceChanged();
++#endif
++  // As a file that starts opens them: how the video goes out, its mode and its sound are chosen for
++  // this display
++  if (video.id >= 0)
++    OpenStream(m_CurrentVideo, video.demuxerId, video.id, video.source);
++  if (audio.id >= 0)
++    OpenStream(m_CurrentAudio, audio.demuxerId, audio.id, audio.source);
++
++  // (before what was asked of the player meanwhile; a seek among it takes the place of this one)
++  CDVDMsgPlayerSeek::CMode mode;
++  mode.time = static_cast<double>(time);
++  mode.backward = true;
++  mode.accurate = true;
++  mode.trickplay = true;
++  mode.sync = true;
++  m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode), 1);
++}
++
+ bool CVideoPlayer::IsRenderingVideo() const
+ {
+   return m_renderManager.IsConfigured();
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index b2c26d22538470c6a1c8045c98c49c43775b63b5..65ec3c80eab082819fca3a57ceace9c590d3e22c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -420,6 +420,9 @@ public:
+   void GetRects(CRect& source, CRect& dest, CRect& view) const override;
+   unsigned int GetOrientation() const override;
+   void TriggerUpdateResolution() override;
++  bool LeaveDisplay() override; // (Hades)
++  bool HasLeftDisplay() override; // (Hades)
++  void TakeDisplay() override; // (Hades)
+   bool IsRenderingVideo() const override;
+   bool HasVisibleOverlay() const override;
+   bool IsLiveStream() const override;
+@@ -1059,6 +1062,21 @@ protected:
+ 
+   bool m_updateStreamDetails{false};
+ 
++  /*! Hades: the picture goes to another display (LeaveDisplay()): the player thread closes the video
++      and the sound and waits (WaitForDisplay()) until the thread that draws, which moves the output
++      meanwhile, says that they open again (TakeDisplay()) */
++  enum class DisplayLeave
++  {
++    NO,
++    ASKED, //!< the player thread has not got to it
++    CLOSES,
++    CLOSED,
++    LEFT, //!< ... and its renderer went too
++    OPENS, //!< they are to open again
++  };
++  std::atomic<DisplayLeave> m_displayLeave{DisplayLeave::NO};
++  void WaitForDisplay();
++
+   std::atomic<bool> m_displayLost;
+   //! Hades: held while the state of the display is changed and told to the stream players
+   //! (OnLostDisplay(), OnResetDisplay()), and while a stream player that opens is told it
