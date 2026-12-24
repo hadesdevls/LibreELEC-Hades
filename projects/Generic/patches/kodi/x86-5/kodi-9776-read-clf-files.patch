@@ -1,0 +1,1161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:50 +0000
+Subject: [PATCH] [Hades][DVBridge] Read .clf files
+
+The Common LUT Format of the Academy, version 3.0 of its specification:
+matrices, tables of one and of three dimensions, ranges, logarithms,
+exponents and colour decision lists, one step after another, in the
+order of the file. What cannot be done exactly is refused, saying what
+it is, instead of being drawn more or less: an element or an attribute
+that the specification does not have, a version after 3, a table over
+half floats, and more than twelve steps.
+---
+ tools/dvbridge/CMakeLists.txt |    2 +-
+ tools/dvbridge/dvbridge_clf.c | 1062 +++++++++++++++++++++++++++++++++
+ tools/dvbridge/dvbridge_clf.h |   29 +
+ tools/dvbridge/dvbridge_lut.c |    6 +-
+ 4 files changed, 1097 insertions(+), 2 deletions(-)
+ create mode 100644 tools/dvbridge/dvbridge_clf.c
+ create mode 100644 tools/dvbridge/dvbridge_clf.h
+
+diff --git a/tools/dvbridge/CMakeLists.txt b/tools/dvbridge/CMakeLists.txt
+index 1229fda180a5e7a9dbe56efde8daa327efc7c84c..d50d89ae091a61a3eef503c86930638c7a32bf03 100644
+--- a/tools/dvbridge/CMakeLists.txt
++++ b/tools/dvbridge/CMakeLists.txt
+@@ -22,7 +22,7 @@ add_library(dvbridge_core STATIC dvbridge_core.c dvbridge_placebo.c dvbridge_ren
+                                 dvbridge_upscale.c dvbridge_scene_map.c dvbridge_l5area.c
+                                 dvbridge_lut.c dvbridge_lut_atlas.c dvbridge_gl_part.c
+                                 dvbridge_gl_widen.c dvbridge_gl_deband.c
+-                                dvbridge_fine.c dvbridge_colour.c
++                                dvbridge_fine.c dvbridge_colour.c dvbridge_clf.c
+                                 dvbridge_lut_glsl.c)
+ set_target_properties(dvbridge_core PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11)
+ target_include_directories(dvbridge_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+diff --git a/tools/dvbridge/dvbridge_clf.c b/tools/dvbridge/dvbridge_clf.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d199c8ab641fb5f454915387570bc84e165a70a
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_clf.c
+@@ -0,0 +1,1062 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#include "dvbridge_clf.h"
++
++#include <math.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* ---------------------------------------------------------------------------------------------- the arithmetic
++ * of each kind of node, on values without a depth (integers of n bits are 0 to 1), in GLSL and in double precision */
++
++typedef const float (*values_t)[4];
++
++static double d(float v)
++{
++    return (double)v;
++}
++
++/* $[row]: the row of the matrix and its offset */
++static const char MATRIX_GLSL[] =
++    "c = vec3(dot($[0], vec4(c, 1.0)), dot($[1], vec4(c, 1.0)), dot($[2], vec4(c, 1.0)));\n";
++static void matrix_at(values_t v, double c[3])
++{
++    double r[3];
++    for (int i = 0; i < 3; ++i)
++        r[i] = d(v[i][0]) * c[0] + d(v[i][1]) * c[1] + d(v[i][2]) * c[2] + d(v[i][3]);
++    memcpy(c, r, sizeof(r));
++}
++
++/* $[0]: scale, offset, the least and the most */
++static const char RANGE_GLSL[] =
++    "c = clamp(c * $[0].x + $[0].y, $[0].z, $[0].w);\n";
++static void range_at(values_t v, double c[3])
++{
++    for (int i = 0; i < 3; ++i)
++        c[i] = fmin(fmax(c[i] * d(v[0][0]) + d(v[0][1]), d(v[0][2])), d(v[0][3]));
++}
++
++/* $[channel]: the slope of the logarithm (of base 2), its offset, the slope and the offset of the light;
++ * $[3 + channel]: the break, and the slope and the offset of the straight part under it, 1: there is one */
++static const char LOG_GLSL[] =
++    "c.r = $[3 + 0].w > 0.5 && c.r <= $[3 + 0].x ? $[3 + 0].y * c.r + $[3 + 0].z\n"
++    "    : $[0].x * log2(max($[0].z * c.r + $[0].w, 1.175494e-38)) + $[0].y;\n"
++    "c.g = $[3 + 1].w > 0.5 && c.g <= $[3 + 1].x ? $[3 + 1].y * c.g + $[3 + 1].z\n"
++    "    : $[1].x * log2(max($[1].z * c.g + $[1].w, 1.175494e-38)) + $[1].y;\n"
++    "c.b = $[3 + 2].w > 0.5 && c.b <= $[3 + 2].x ? $[3 + 2].y * c.b + $[3 + 2].z\n"
++    "    : $[2].x * log2(max($[2].z * c.b + $[2].w, 1.175494e-38)) + $[2].y;\n";
++static void log_at(values_t v, double c[3])
++{
++    for (int i = 0; i < 3; ++i)
++        c[i] = v[3 + i][3] > 0.5f && c[i] <= d(v[3 + i][0])
++                   ? d(v[3 + i][1]) * c[i] + d(v[3 + i][2])
++                   : d(v[i][0]) * log2(fmax(d(v[i][2]) * c[i] + d(v[i][3]), 1.175494e-38)) + d(v[i][1]);
++}
++
++static const char ANTILOG_GLSL[] =
++    "c.r = $[3 + 0].w > 0.5 && c.r <= $[3 + 0].x ? (c.r - $[3 + 0].z) / $[3 + 0].y\n"
++    "    : (exp2((c.r - $[0].y) / $[0].x) - $[0].w) / $[0].z;\n"
++    "c.g = $[3 + 1].w > 0.5 && c.g <= $[3 + 1].x ? (c.g - $[3 + 1].z) / $[3 + 1].y\n"
++    "    : (exp2((c.g - $[1].y) / $[1].x) - $[1].w) / $[1].z;\n"
++    "c.b = $[3 + 2].w > 0.5 && c.b <= $[3 + 2].x ? (c.b - $[3 + 2].z) / $[3 + 2].y\n"
++    "    : (exp2((c.b - $[2].y) / $[2].x) - $[2].w) / $[2].z;\n";
++static void antilog_at(values_t v, double c[3])
++{
++    for (int i = 0; i < 3; ++i)
++        c[i] = v[3 + i][3] > 0.5f && c[i] <= d(v[3 + i][0])
++                   ? (c[i] - d(v[3 + i][2])) / d(v[3 + i][1])
++                   : (exp2((c[i] - d(v[i][1])) / d(v[i][0])) - d(v[i][3])) / d(v[i][2]);
++}
++
++/* $[channel]: the exponent; what a value under zero does: 0: held at zero, 1: mirrored, 2: as it is */
++static const char POWER_GLSL[] =
++    "c.r = c.r >= 0.0 ? pow(c.r, $[0].x)\n"
++    "    : $[0].y > 1.5 ? c.r : $[0].y > 0.5 ? -pow(-c.r, $[0].x) : 0.0;\n"
++    "c.g = c.g >= 0.0 ? pow(c.g, $[1].x)\n"
++    "    : $[1].y > 1.5 ? c.g : $[1].y > 0.5 ? -pow(-c.g, $[1].x) : 0.0;\n"
++    "c.b = c.b >= 0.0 ? pow(c.b, $[2].x)\n"
++    "    : $[2].y > 1.5 ? c.b : $[2].y > 0.5 ? -pow(-c.b, $[2].x) : 0.0;\n";
++static void power_at(values_t v, double c[3])
++{
++    for (int i = 0; i < 3; ++i)
++        c[i] = c[i] >= 0.0        ? pow(c[i], d(v[i][0]))
++               : v[i][1] > 1.5f ? c[i]
++               : v[i][1] > 0.5f ? -pow(-c[i], d(v[i][0]))
++                                  : 0.0;
++}
++
++/* $[channel]: the exponent, the offset, the break (of what comes in) and the slope under it; $[3].x: mirrored */
++static const char MONCURVE_GLSL[] =
++    "highp vec3 sg = $[3].x > 0.5 ? vec3(c.r < 0.0 ? -1.0 : 1.0, c.g < 0.0 ? -1.0 : 1.0, c.b < 0.0 ? -1.0 : 1.0) : vec3(1.0);\n"
++    "c *= sg;\n"
++    "c.r = c.r >= $[0].z ? pow((c.r + $[0].y) / (1.0 + $[0].y), $[0].x) : c.r * $[0].w;\n"
++    "c.g = c.g >= $[1].z ? pow((c.g + $[1].y) / (1.0 + $[1].y), $[1].x) : c.g * $[1].w;\n"
++    "c.b = c.b >= $[2].z ? pow((c.b + $[2].y) / (1.0 + $[2].y), $[2].x) : c.b * $[2].w;\n"
++    "c *= sg;\n";
++static void moncurve_at(values_t v, double c[3])
++{
++    for (int i = 0; i < 3; ++i) {
++        const double sign = v[3][0] > 0.5f && c[i] < 0.0 ? -1.0 : 1.0, x = c[i] * sign;
++        c[i] = sign * (x >= d(v[i][2]) ? pow((x + d(v[i][1])) / (1.0 + d(v[i][1])), d(v[i][0])) : x * d(v[i][3]));
++    }
++}
++
++static const char MONCURVE_REV_GLSL[] =
++    "highp vec3 sg = $[3].x > 0.5 ? vec3(c.r < 0.0 ? -1.0 : 1.0, c.g < 0.0 ? -1.0 : 1.0, c.b < 0.0 ? -1.0 : 1.0) : vec3(1.0);\n"
++    "c *= sg;\n"
++    "c.r = c.r >= $[0].z ? (1.0 + $[0].y) * pow(c.r, 1.0 / $[0].x) - $[0].y : c.r / $[0].w;\n"
++    "c.g = c.g >= $[1].z ? (1.0 + $[1].y) * pow(c.g, 1.0 / $[1].x) - $[1].y : c.g / $[1].w;\n"
++    "c.b = c.b >= $[2].z ? (1.0 + $[2].y) * pow(c.b, 1.0 / $[2].x) - $[2].y : c.b / $[2].w;\n"
++    "c *= sg;\n";
++static void moncurve_rev_at(values_t v, double c[3])
++{
++    for (int i = 0; i < 3; ++i) {
++        const double sign = v[3][0] > 0.5f && c[i] < 0.0 ? -1.0 : 1.0, y = c[i] * sign;
++        c[i] = sign * (y >= d(v[i][2]) ? (1.0 + d(v[i][1])) * pow(y, 1.0 / d(v[i][0])) - d(v[i][1]) : y / d(v[i][3]));
++    }
++}
++
++/* $[0]: slope, saturation; $[1]: offset; $[2]: power, held within [0, 1] at each step */
++static const char CDL_GLSL[] =
++    "c = c * $[0].xyz + $[1].xyz;\n"
++    "if ($[2].w > 0.5)\n"
++    "    c = clamp(c, 0.0, 1.0);\n"
++    "c = vec3(c.r < 0.0 ? c.r : pow(c.r, $[2].r), c.g < 0.0 ? c.g : pow(c.g, $[2].g), c.b < 0.0 ? c.b : pow(c.b, $[2].b));\n"
++    "c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, $[0].w);\n"
++    "if ($[2].w > 0.5)\n"
++    "    c = clamp(c, 0.0, 1.0);\n";
++static void hold(bool held, double c[3])
++{
++    for (int i = 0; held && i < 3; ++i)
++        c[i] = fmin(fmax(c[i], 0.0), 1.0);
++}
++
++static double luma_of(const double c[3])
++{
++    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
++}
++
++static void cdl_at(values_t v, double c[3])
++{
++    const bool held = v[2][3] > 0.5f;
++    for (int i = 0; i < 3; ++i)
++        c[i] = c[i] * d(v[0][i]) + d(v[1][i]);
++    hold(held, c);
++    for (int i = 0; i < 3; ++i)
++        c[i] = c[i] < 0.0 ? c[i] : pow(c[i], d(v[2][i]));
++    const double luma = luma_of(c);
++    for (int i = 0; i < 3; ++i)
++        c[i] = luma + (c[i] - luma) * d(v[0][3]);
++    hold(held, c);
++}
++
++static const char CDL_REV_GLSL[] =
++    "if ($[2].w > 0.5)\n"
++    "    c = clamp(c, 0.0, 1.0);\n"
++    "highp float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
++    "c = vec3(luma) + (c - vec3(luma)) / $[0].w;\n"
++    "if ($[2].w > 0.5)\n"
++    "    c = clamp(c, 0.0, 1.0);\n"
++    "c = vec3(c.r < 0.0 ? c.r : pow(c.r, 1.0 / $[2].r), c.g < 0.0 ? c.g : pow(c.g, 1.0 / $[2].g),\n"
++    "         c.b < 0.0 ? c.b : pow(c.b, 1.0 / $[2].b));\n"
++    "c = (c - $[1].xyz) / $[0].xyz;\n"
++    "if ($[2].w > 0.5)\n"
++    "    c = clamp(c, 0.0, 1.0);\n";
++static void cdl_rev_at(values_t v, double c[3])
++{
++    const bool held = v[2][3] > 0.5f;
++    hold(held, c);
++    const double luma = luma_of(c);
++    for (int i = 0; i < 3; ++i)
++        c[i] = luma + (c[i] - luma) / d(v[0][3]);
++    hold(held, c);
++    for (int i = 0; i < 3; ++i)
++        c[i] = ((c[i] < 0.0 ? c[i] : pow(c[i], 1.0 / d(v[2][i]))) - d(v[1][i])) / d(v[0][i]);
++    hold(held, c);
++}
++
++/* ------------------------------------------------------------------------------------------------------ the XML:
++ * elements, attributes, text and comments; what else a document may have (a document type, entities of its own, CDATA)
++ * is refused */
++
++struct xml {
++    const char *at, *end;
++    char *why;
++    size_t why_size;
++    bool failed;
++};
++
++static bool fail(struct xml *x, const char *fmt, ...)
++{
++    if (!x->failed && x->why && x->why_size) {
++        va_list ap;
++        va_start(ap, fmt);
++        vsnprintf(x->why, x->why_size, fmt, ap);
++        va_end(ap);
++    }
++    x->failed = true;
++    return false;
++}
++
++static bool space(char c)
++{
++    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
++}
++
++static bool starts(const struct xml *x, const char *what)
++{
++    const size_t n = strlen(what);
++    return (size_t)(x->end - x->at) >= n && !memcmp(x->at, what, n);
++}
++
++static bool pass_over(struct xml *x, const char *until)
++{
++    const size_t n = strlen(until);
++    for (; (size_t)(x->end - x->at) >= n; ++x->at)
++        if (!memcmp(x->at, until, n)) {
++            x->at += n;
++            return true;
++        }
++    return fail(x, "the document ends before '%s'", until);
++}
++
++struct piece {
++    const char *at;
++    size_t length;
++};
++
++enum { ATTRIBUTES = 12 };
++struct element {
++    struct piece name;
++    struct piece attribute[ATTRIBUTES], value[ATTRIBUTES];
++    int attributes;
++    bool closes; /* </name> */
++    bool empty;  /* <name/> */
++};
++
++static bool is(struct piece p, const char *name)
++{
++    return p.length == strlen(name) && !memcmp(p.at, name, p.length);
++}
++
++/* the name without the prefix of its namespace */
++static struct piece local(struct piece p)
++{
++    for (size_t i = 0; i < p.length; ++i)
++        if (p.at[i] == ':')
++            return (struct piece){p.at + i + 1, p.length - i - 1};
++    return p;
++}
++
++static struct piece word(struct xml *x)
++{
++    struct piece p = {x->at, 0};
++    while (x->at < x->end && !space(*x->at) && *x->at != '=' && *x->at != '>' && *x->at != '/' && *x->at != '<')
++        ++x->at;
++    p.length = (size_t)(x->at - p.at);
++    return p;
++}
++
++static void spaces(struct xml *x)
++{
++    while (x->at < x->end && space(*x->at))
++        ++x->at;
++}
++
++/* the text up to the next tag, and that tag; false at the end of the document or where it is no XML */
++static bool next(struct xml *x, struct piece *text, struct element *e)
++{
++    if (text)
++        *text = (struct piece){x->at, 0};
++    for (;;) {
++        while (x->at < x->end && *x->at != '<')
++            ++x->at;
++        if (x->at >= x->end)
++            return false;
++        if (starts(x, "<!--")) {
++            /* (a comment within the numbers of an array would cut them in two) */
++            if (text && text->length == 0)
++                for (const char *p = text->at; p < x->at; ++p)
++                    if (!space(*p))
++                        return fail(x, "a comment in the middle of the values");
++            if (!pass_over(x, "-->"))
++                return false;
++            if (text)
++                text->at = x->at;
++            continue;
++        }
++        if (starts(x, "<?")) {
++            if (!pass_over(x, "?>"))
++                return false;
++            continue;
++        }
++        break;
++    }
++    if (text)
++        text->length = (size_t)(x->at - text->at);
++    if (starts(x, "<!"))
++        return fail(x, "a document type or CDATA, which are not read");
++    ++x->at;
++    memset(e, 0, sizeof(*e));
++    if (x->at < x->end && *x->at == '/') {
++        ++x->at;
++        e->closes = true;
++    }
++    e->name = local(word(x));
++    if (!e->name.length)
++        return fail(x, "a tag without a name");
++    for (;;) {
++        spaces(x);
++        if (x->at >= x->end)
++            return fail(x, "the document ends in the middle of a tag");
++        if (*x->at == '>') {
++            ++x->at;
++            return true;
++        }
++        if (starts(x, "/>") && !e->closes) {
++            x->at += 2;
++            e->empty = true;
++            return true;
++        }
++        const struct piece name = word(x);
++        spaces(x);
++        if (!name.length || x->at >= x->end || *x->at != '=')
++            return fail(x, "an attribute without a value in <%.*s>", (int)e->name.length, e->name.at);
++        ++x->at;
++        spaces(x);
++        if (x->at >= x->end || (*x->at != '"' && *x->at != '\''))
++            return fail(x, "an attribute without quotes in <%.*s>", (int)e->name.length, e->name.at);
++        const char quote = *x->at++;
++        const char *from = x->at;
++        while (x->at < x->end && *x->at != quote)
++            ++x->at;
++        if (x->at >= x->end)
++            return fail(x, "the document ends in the middle of an attribute");
++        const struct piece value = {from, (size_t)(x->at++ - from)};
++        /* (the names of the schema and of the namespaces say nothing of the values) */
++        if ((name.length >= 5 && !memcmp(name.at, "xmlns", 5)) || (name.length >= 4 && !memcmp(name.at, "xsi:", 4)))
++            continue;
++        if (e->attributes == ATTRIBUTES)
++            return fail(x, "more than %d attributes in <%.*s>", ATTRIBUTES, (int)e->name.length, e->name.at);
++        e->attribute[e->attributes] = name;
++        e->value[e->attributes++] = value;
++    }
++}
++
++static const struct piece *value_of(const struct element *e, const char *name)
++{
++    for (int i = 0; i < e->attributes; ++i)
++        if (is(e->attribute[i], name))
++            return &e->value[i];
++    return NULL;
++}
++
++/* only these attributes (a list ended by NULL): another one would ask for something that is not done */
++static bool only(struct xml *x, const struct element *e, const char *const *names)
++{
++    for (int i = 0; i < e->attributes; ++i) {
++        bool known = false;
++        for (const char *const *n = names; *n && !known; ++n)
++            known = is(e->attribute[i], *n);
++        if (!known)
++            return fail(x, "<%.*s> asks for '%.*s', which this version does not know", (int)e->name.length, e->name.at,
++                        (int)e->attribute[i].length, e->attribute[i].at);
++    }
++    return true;
++}
++
++/* the rest of an element that says nothing of the values */
++static bool pass_element(struct xml *x, const struct element *e)
++{
++    if (e->empty)
++        return true;
++    int deep = 1;
++    struct element in;
++    while (deep > 0) {
++        if (!next(x, NULL, &in))
++            return fail(x, "<%.*s> is not closed", (int)e->name.length, e->name.at);
++        deep += in.closes ? -1 : in.empty ? 0 : 1;
++    }
++    return true;
++}
++
++/* the numbers of a text, at most most; how many there are, -1: something else than numbers */
++static long numbers(struct piece text, double *to, long most)
++{
++    const char *at = text.at, *end = text.at + text.length;
++    for (long n = 0;; ++n) {
++        while (at < end && space(*at))
++            ++at;
++        if (at >= end)
++            return n;
++        const char *stop = at;
++        while (stop < end && !space(*stop))
++            ++stop;
++        double v;
++        if (!dvbridge_lut_number(at, stop, &v))
++            return -1;
++        if (n < most)
++            to[n] = v;
++        at = stop;
++    }
++}
++
++/* what is inside an element of numbers alone, and its end */
++static bool number_element(struct xml *x, const struct element *e, double *to, long want)
++{
++    struct piece text;
++    struct element end;
++    if (e->empty || !next(x, &text, &end) || !end.closes || end.name.length != e->name.length ||
++        memcmp(end.name.at, e->name.at, e->name.length))
++        return fail(x, "<%.*s> is not a list of numbers", (int)e->name.length, e->name.at);
++    const long got = numbers(text, to, want);
++    if (got != want)
++        return got < 0 ? fail(x, "<%.*s> has something else than numbers", (int)e->name.length, e->name.at)
++                       : fail(x, "<%.*s> has %ld values, not %ld", (int)e->name.length, e->name.at, got, want);
++    return true;
++}
++
++static bool attribute_number(struct xml *x, const struct element *e, const char *name, bool needed, double none,
++                             double *to)
++{
++    const struct piece *v = value_of(e, name);
++    *to = none;
++    if (!v)
++        return !needed || fail(x, "<%.*s> without %s", (int)e->name.length, e->name.at, name);
++    if (numbers(*v, to, 1) != 1)
++        return fail(x, "%s of <%.*s> is no number", name, (int)e->name.length, e->name.at);
++    return true;
++}
++
++/* ---------------------------------------------------------------------------------------------------- the nodes */
++
++/* the largest value of a depth: what a value of the file is divided by. 0: no depth of the specification */
++static double depth(const struct piece *p)
++{
++    static const struct {
++        const char *name;
++        double most;
++    } depths[] = {{"8i", 255.0}, {"10i", 1023.0}, {"12i", 4095.0}, {"16i", 65535.0}, {"16f", 1.0}, {"32f", 1.0}};
++    for (size_t i = 0; p && i < sizeof(depths) / sizeof(*depths); ++i)
++        if (is(*p, depths[i].name))
++            return depths[i].most;
++    return 0.0;
++}
++
++static struct dvbridge_lut *math(struct xml *x, const char *glsl, void (*at)(values_t, double *), int values)
++{
++    struct dvbridge_lut *lut = dvbridge_lut_step_math(glsl, at, values);
++    if (!lut)
++        fail(x, "no memory");
++    return lut;
++}
++
++/* the node ends here (what a node has after its values: descriptions) */
++static bool node_end(struct xml *x, const struct element *node)
++{
++    struct element e;
++    while (!node->empty) {
++        if (!next(x, NULL, &e))
++            return fail(x, "<%.*s> is not closed", (int)node->name.length, node->name.at);
++        if (e.closes)
++            return true;
++        if (!is(e.name, "Description"))
++            return fail(x, "<%.*s> has <%.*s>, which this version does not know", (int)node->name.length,
++                        node->name.at, (int)e.name.length, e.name.at);
++        if (!pass_element(x, &e))
++            return false;
++    }
++    return true;
++}
++
++/* the next element of a node that is no description; false: the node ended, or something was wrong (x->failed) */
++static bool child(struct xml *x, const struct element *node, struct element *e)
++{
++    if (node->empty)
++        return false;
++    for (;;) {
++        if (!next(x, NULL, e))
++            return fail(x, "<%.*s> is not closed", (int)node->name.length, node->name.at);
++        if (e->closes)
++            return false;
++        if (!is(e->name, "Description"))
++            return true;
++        if (!pass_element(x, e))
++            return false;
++    }
++}
++
++/* <Array dim="..."> of a node: its sizes */
++static bool array_of(struct xml *x, const struct element *node, struct element *e, long dim[4], int *dims)
++{
++    double sizes[4];
++    static const char *const names[] = {"dim", NULL};
++    if (!child(x, node, e) || !is(e->name, "Array"))
++        return fail(x, "<%.*s> without its <Array>", (int)node->name.length, node->name.at);
++    const struct piece *v = value_of(e, "dim");
++    const long n = v ? numbers(*v, sizes, 4) : 0;
++    if (!only(x, e, names))
++        return false;
++    if (n < 2 || n > 4)
++        return fail(x, "<Array> without its sizes");
++    for (long i = 0; i < n; ++i) {
++        if (!(sizes[i] >= 1.0 && sizes[i] <= 65536.0) || sizes[i] != floor(sizes[i]))
++            return fail(x, "<Array> of a size that is none");
++        dim[i] = (long)sizes[i];
++    }
++    *dims = (int)n;
++    return true;
++}
++
++static struct dvbridge_lut *matrix(struct xml *x, const struct element *node, double in, double out, bool *alone)
++{
++    static const char *const names[] = {"id", "name", "inBitDepth", "outBitDepth", NULL};
++    struct element e;
++    long dim[4];
++    int dims;
++    double m[12];
++    if (!only(x, node, names) || !array_of(x, node, &e, dim, &dims))
++        return NULL;
++    /* (a third size is of older files, and says nothing more) */
++    if (dims > 3 || dim[0] != 3 || (dim[1] != 3 && dim[1] != 4)) {
++        fail(x, "a <Matrix> of %ld x %ld", dim[0], dim[1]);
++        return NULL;
++    }
++    struct dvbridge_lut *lut = NULL;
++    if (number_element(x, &e, m, 3 * dim[1]) && node_end(x, node) && (lut = math(x, MATRIX_GLSL, matrix_at, 3)))
++        for (int r = 0; r < 3; ++r)
++            for (int c = 0; c < (int)dim[1]; ++c) {
++                const double v = m[r * dim[1] + c];
++                lut->values[r][c] = (float)(c < 3 ? v * in / out : v / out);
++                if (c < 3 && c != r && v != 0.0)
++                    *alone = false;
++            }
++    return lut;
++}
++
++static float half(double v)
++{
++    const unsigned h = (unsigned)v, e = (h >> 10) & 31, m = h & 1023;
++    const double a = e ? ldexp(1024.0 + m, (int)e - 25) : ldexp((double)m, -24);
++    return e == 31 ? NAN : (float)(h & 0x8000 ? -a : a);
++}
++
++/* the values of a table, one by one from the text: a file may have millions */
++static bool table_values(struct xml *x, const struct element *e, float *to, size_t want, double out, bool halfs)
++{
++    struct piece text;
++    struct element end;
++    if (e->empty || !next(x, &text, &end) || !end.closes || !is(end.name, "Array"))
++        return fail(x, "an <Array> that is not a list of numbers");
++    const char *at = text.at, *stop = text.at + text.length;
++    size_t n = 0;
++    for (;; ++n) {
++        while (at < stop && space(*at))
++            ++at;
++        if (at >= stop)
++            break;
++        const char *from = at;
++        while (at < stop && !space(*at))
++            ++at;
++        double v;
++        if (!dvbridge_lut_number(from, at, &v))
++            return fail(x, "value %zu of an <Array> is no number: '%.*s'", n + 1, (int)(at - from > 24 ? 24 : at - from),
++                        from);
++        if (halfs && !(v >= 0.0 && v <= 65535.0 && v == floor(v)))
++            return fail(x, "value %zu of an <Array> of rawHalfs is no half float", n + 1);
++        const float f = halfs ? half(v) : (float)(v / out);
++        if (!isfinite(f) || fabsf(f) > 65504.0f)
++            return fail(x, "value %zu of an <Array> is out of all range", n + 1);
++        if (n < want)
++            to[n] = f;
++    }
++    return n == want || fail(x, "an <Array> of %zu values, not %zu", n, want);
++}
++
++static bool yes(struct xml *x, const struct element *node, const char *name, bool *on)
++{
++    const struct piece *v = value_of(node, name);
++    *on = v != NULL;
++    return !v || is(*v, "true") || fail(x, "%s=\"%.*s\": it may only be \"true\"", name, (int)v->length, v->at);
++}
++
++static struct dvbridge_lut *lut1d(struct xml *x, const struct element *node, double out)
++{
++    static const char *const names[] = {"id", "name", "inBitDepth", "outBitDepth", "interpolation", "halfDomain",
++                                        "rawHalfs", NULL};
++    const struct piece *between = value_of(node, "interpolation");
++    struct element e;
++    long dim[4];
++    int dims;
++    bool domain, halfs;
++    if (!only(x, node, names) || !yes(x, node, "halfDomain", &domain) || !yes(x, node, "rawHalfs", &halfs))
++        return NULL;
++    if (between && !is(*between, "linear")) {
++        fail(x, "a <LUT1D> interpolated as '%.*s': the specification has 'linear' alone", (int)between->length, between->at);
++        return NULL;
++    }
++    if (domain) {
++        fail(x, "a <LUT1D> of halfDomain (a point for each half float), which is not applied: the signal of a display "
++                "is within 0 and 1, and a <LUT1D> over it says the same");
++        return NULL;
++    }
++    if (!array_of(x, node, &e, dim, &dims))
++        return NULL;
++    if (dims != 2 || dim[0] < 2 || (dim[1] != 1 && dim[1] != 3)) {
++        fail(x, "a <LUT1D> of %ld x %ld", dim[0], dim[1]);
++        return NULL;
++    }
++    struct dvbridge_lut *lut = dvbridge_lut_step_curve((int)dim[0]);
++    const size_t points = (size_t)dim[0];
++    if (!lut) {
++        fail(x, "no memory");
++    } else if (!table_values(x, &e, lut->curve, points * (size_t)dim[1], out, halfs) || !node_end(x, node)) {
++        dvbridge_lut_free(&lut);
++    } else if (dim[1] == 1) {
++        for (size_t i = points; i-- > 0;)
++            lut->curve[3 * i] = lut->curve[3 * i + 1] = lut->curve[3 * i + 2] = lut->curve[i];
++    }
++    return lut;
++}
++
++static struct dvbridge_lut *lut3d(struct xml *x, const struct element *node, double out)
++{
++    static const char *const names[] = {"id", "name", "inBitDepth", "outBitDepth", "interpolation", "rawHalfs", NULL};
++    const struct piece *between = value_of(node, "interpolation");
++    struct element e;
++    long dim[4];
++    int dims;
++    bool halfs;
++    if (!only(x, node, names) || !yes(x, node, "rawHalfs", &halfs))
++        return NULL;
++    if (between && !is(*between, "trilinear") && !is(*between, "tetrahedral")) {
++        fail(x, "a <LUT3D> interpolated as '%.*s', which is neither 'trilinear' nor 'tetrahedral'", (int)between->length,
++             between->at);
++        return NULL;
++    }
++    if (!array_of(x, node, &e, dim, &dims))
++        return NULL;
++    if (dims != 4 || dim[0] < 2 || dim[0] > DVBRIDGE_LUT_MAX_SIZE || dim[1] != dim[0] || dim[2] != dim[0] ||
++        dim[3] != 3) {
++        fail(x, "a <LUT3D> that is not n x n x n x 3, with n from 2 to %d", DVBRIDGE_LUT_MAX_SIZE);
++        return NULL;
++    }
++    const int n = (int)dim[0];
++    const size_t want = (size_t)n * n * n * 3;
++    struct dvbridge_lut *lut = dvbridge_lut_step_table(n);
++    float *file = malloc(want * sizeof(float));
++    if (!lut || !file) {
++        fail(x, "no memory");
++        dvbridge_lut_free(&lut);
++    } else if (!table_values(x, &e, file, want, out, halfs) || !node_end(x, node)) {
++        dvbridge_lut_free(&lut);
++    } else {
++        /* (blue goes fastest in the file, and red in the table) */
++        for (int r = 0; r < n; ++r)
++            for (int g = 0; g < n; ++g)
++                for (int b = 0; b < n; ++b)
++                    memcpy(lut->data + (((size_t)b * n + g) * n + r) * 3, file + (((size_t)r * n + g) * n + b) * 3,
++                           3 * sizeof(float));
++        lut->trilinear = !between || is(*between, "trilinear");
++    }
++    free(file);
++    return lut;
++}
++
++static struct dvbridge_lut *range(struct xml *x, const struct element *node, double in, double out)
++{
++    static const char *const names[] = {"id", "name", "inBitDepth", "outBitDepth", "style", NULL};
++    static const char *const limits[] = {"minInValue", "maxInValue", "minOutValue", "maxOutValue"};
++    static const char *const none[] = {NULL};
++    const struct piece *style = value_of(node, "style");
++    double v[4] = {0};
++    bool have[4] = {false};
++    struct element e;
++    if (!only(x, node, names))
++        return NULL;
++    if (style && !is(*style, "Clamp") && !is(*style, "noClamp")) {
++        fail(x, "a <Range> of style '%.*s'", (int)style->length, style->at);
++        return NULL;
++    }
++    const bool clamps = !style || is(*style, "Clamp");
++    while (child(x, node, &e)) {
++        int k = 0;
++        while (k < 4 && !is(e.name, limits[k]))
++            ++k;
++        if (k == 4 || have[k] || !only(x, &e, none)) {
++            fail(x, "a <Range> with <%.*s>", (int)e.name.length, e.name.at);
++            return NULL;
++        }
++        if (!number_element(x, &e, &v[k], 1))
++            return NULL;
++        v[k] /= k < 2 ? in : out;
++        have[k] = true;
++    }
++    if (x->failed)
++        return NULL;
++    const bool low = have[0] && have[2], high = have[1] && have[3];
++    if (have[0] != have[2] || have[1] != have[3] || (!low && !high)) {
++        fail(x, "a <Range> without both values of an end");
++        return NULL;
++    }
++    double scale = 1.0, offset = 0.0;
++    if (low && high) {
++        if (!(v[1] > v[0]) || !(v[3] >= v[2])) {
++            fail(x, "a <Range> whose ends are the wrong way round");
++            return NULL;
++        }
++        scale = (v[3] - v[2]) / (v[1] - v[0]);
++        offset = v[2] - v[0] * scale;
++    } else if (!clamps) {
++        fail(x, "a <Range> of one end that does not clamp");
++        return NULL;
++    } else if (fabs(low ? v[0] - v[2] : v[1] - v[3]) > 1e-6) {
++        fail(x, "a <Range> of one end whose two values are not the same");
++        return NULL;
++    }
++    struct dvbridge_lut *lut = math(x, RANGE_GLSL, range_at, 1);
++    if (lut) {
++        lut->values[0][0] = (float)scale;
++        lut->values[0][1] = (float)offset;
++        lut->values[0][2] = clamps && low ? (float)v[2] : -1e30f;
++        lut->values[0][3] = clamps && high ? (float)v[3] : 1e30f;
++    }
++    return lut;
++}
++
++/* the channel that parameters are for: 0 to 2; -1: all of them; -2: none that there is */
++static int channel(const struct element *e)
++{
++    const struct piece *c = value_of(e, "channel");
++    return !c ? -1 : is(*c, "R") ? 0 : is(*c, "G") ? 1 : is(*c, "B") ? 2 : -2;
++}
++
++/* parameters for all the channels once, or once for each: which of them have theirs */
++static bool take_channel(struct xml *x, const struct element *e, int c, unsigned *have)
++{
++    const unsigned these = c == -1 ? 7u : c >= 0 ? 1u << c : 0u;
++    if (!these || (*have & these))
++        return fail(x, "<%.*s> for a channel that has its own already, or that is none", (int)e->name.length, e->name.at);
++    *have |= these;
++    return true;
++}
++
++static struct dvbridge_lut *logarithm(struct xml *x, const struct element *node)
++{
++    static const char *const names[] = {"id", "name", "inBitDepth", "outBitDepth", "style", NULL};
++    static const char *const params[] = {"base", "logSideSlope", "logSideOffset", "linSideSlope", "linSideOffset",
++                                         "linSideBreak", "linearSlope", "channel", NULL};
++    static const char *const styles[] = {"log10", "antiLog10", "log2", "antiLog2", "linToLog", "logToLin",
++                                         "cameraLinToLog", "cameraLogToLin"};
++    const struct piece *style = value_of(node, "style");
++    int kind = 0;
++    if (!only(x, node, names))
++        return NULL;
++    while (kind < 8 && !(style && is(*style, styles[kind])))
++        ++kind;
++    if (kind == 8) {
++        fail(x, "a <Log> without a style of the specification");
++        return NULL;
++    }
++    struct dvbridge_lut *lut = kind % 2 ? math(x, ANTILOG_GLSL, antilog_at, 6) : math(x, LOG_GLSL, log_at, 6);
++    struct element e;
++    if (!lut)
++        return NULL;
++    if (kind < 4) {
++        for (int c = 0; c < 3; ++c) {
++            lut->values[c][0] = (float)(kind < 2 ? log10(2.0) : 1.0);
++            lut->values[c][2] = 1.0f;
++        }
++        if (!node_end(x, node))
++            dvbridge_lut_free(&lut);
++        return lut;
++    }
++    const bool camera = kind >= 6;
++    unsigned have = 0;
++    double base_of_all = 0.0;
++    while (!x->failed && child(x, node, &e)) {
++        double base, a, b, s, o, linear_break, linear;
++        if (!is(e.name, "LogParams") || !e.empty) {
++            struct element end;
++            /* (<LogParams ...></LogParams> says the same) */
++            if (!is(e.name, "LogParams") || !next(x, NULL, &end) || !end.closes) {
++                fail(x, "a <Log> with <%.*s>", (int)e.name.length, e.name.at);
++                break;
++            }
++        }
++        if (!only(x, &e, params) || !take_channel(x, &e, channel(&e), &have) ||
++            !attribute_number(x, &e, "base", false, 2.0, &base) ||
++            !attribute_number(x, &e, "logSideSlope", false, 1.0, &a) ||
++            !attribute_number(x, &e, "logSideOffset", false, 0.0, &b) ||
++            !attribute_number(x, &e, "linSideSlope", false, 1.0, &s) ||
++            !attribute_number(x, &e, "linSideOffset", false, 0.0, &o) ||
++            !attribute_number(x, &e, "linSideBreak", camera, 0.0, &linear_break) ||
++            !attribute_number(x, &e, "linearSlope", false, 0.0, &linear))
++            break;
++        if (!camera && (value_of(&e, "linSideBreak") || value_of(&e, "linearSlope"))) {
++            fail(x, "a <Log> of style %s with the straight part of a camera's", styles[kind]);
++            break;
++        }
++        if (!(base > 0.0) || base == 1.0 || a == 0.0 || s == 0.0 || (base_of_all != 0.0 && base != base_of_all)) {
++            fail(x, "a <Log> whose parameters are not a logarithm");
++            break;
++        }
++        base_of_all = base;
++        double at_break = 0.0, linear_offset = 0.0;
++        if (camera) {
++            const double inside = s * linear_break + o;
++            if (!(inside > 0.0)) {
++                fail(x, "a <Log> whose straight part starts where there is no logarithm");
++                break;
++            }
++            at_break = a * log(inside) / log(base) + b;
++            if (!value_of(&e, "linearSlope"))
++                linear = a * s / (inside * log(base));
++            linear_offset = at_break - linear * linear_break;
++            if (linear == 0.0) {
++                fail(x, "a <Log> whose straight part is flat");
++                break;
++            }
++        }
++        const int one = channel(&e);
++        for (int c = one < 0 ? 0 : one; c <= (one < 0 ? 2 : one); ++c) {
++            const float curve[4] = {(float)(a * log(2.0) / log(base)), (float)b, (float)s, (float)o};
++            const float line[4] = {(float)(kind == 6 ? linear_break : at_break), (float)linear, (float)linear_offset,
++                                   camera ? 1.0f : 0.0f};
++            memcpy(lut->values[c], curve, sizeof(curve));
++            memcpy(lut->values[3 + c], line, sizeof(line));
++        }
++    }
++    if (!x->failed && have != 7u)
++        fail(x, "a <Log> of style %s without the parameters of each channel", styles[kind]);
++    if (x->failed)
++        dvbridge_lut_free(&lut);
++    return lut;
++}
++
++static struct dvbridge_lut *exponent(struct xml *x, const struct element *node)
++{
++    static const char *const names[] = {"id", "name", "inBitDepth", "outBitDepth", "style", NULL};
++    static const char *const params[] = {"exponent", "offset", "channel", NULL};
++    static const char *const styles[] = {"basicFwd", "basicRev", "basicMirrorFwd", "basicMirrorRev",
++                                         "basicPassThruFwd", "basicPassThruRev", "monCurveFwd", "monCurveRev",
++                                         "monCurveMirrorFwd", "monCurveMirrorRev"};
++    const struct piece *style = value_of(node, "style");
++    int kind = 0;
++    if (!only(x, node, names))
++        return NULL;
++    while (kind < 10 && !(style && is(*style, styles[kind])))
++        ++kind;
++    if (kind == 10) {
++        fail(x, "an <Exponent> without a style of the specification");
++        return NULL;
++    }
++    const bool curve = kind >= 6, back = kind % 2;
++    struct dvbridge_lut *lut = !curve ? math(x, POWER_GLSL, power_at, 3)
++                               : back ? math(x, MONCURVE_REV_GLSL, moncurve_rev_at, 4)
++                                      : math(x, MONCURVE_GLSL, moncurve_at, 4);
++    struct element e;
++    unsigned have = 0;
++    if (!lut)
++        return NULL;
++    if (curve)
++        lut->values[3][0] = kind >= 8 ? 1.0f : 0.0f;
++    while (!x->failed && child(x, node, &e)) {
++        struct element end;
++        double g, k;
++        if (!is(e.name, "ExponentParams") || (!e.empty && (!next(x, NULL, &end) || !end.closes))) {
++            fail(x, "an <Exponent> with <%.*s>", (int)e.name.length, e.name.at);
++            break;
++        }
++        if (!only(x, &e, params) || !take_channel(x, &e, channel(&e), &have) ||
++            !attribute_number(x, &e, "exponent", true, 1.0, &g) ||
++            !attribute_number(x, &e, "offset", false, 0.0, &k))
++            break;
++        if (!curve && value_of(&e, "offset")) {
++            fail(x, "an <Exponent> of style %s with an offset", styles[kind]);
++            break;
++        }
++        if (curve ? !(g >= 1.0 && g <= 10.0 && k >= 0.0 && k <= 0.9) : !(g > 0.0 && g <= 100.0)) {
++            fail(x, "an <Exponent> of %g with an offset of %g", g, k);
++            break;
++        }
++        float v[4] = {(float)(back ? 1.0 / g : g), (float)(kind / 2), 0.0f, 0.0f};
++        if (curve) {
++            /* (without an offset, or with an exponent of 1, there is no straight part: the break is at zero) */
++            const bool line = k > 0.0 && g > 1.0;
++            const double at = line ? k / (g - 1.0) : 0.0;
++            const double to = line ? pow(k * g / ((g - 1.0) * (1.0 + k)), g) : 0.0;
++            v[0] = (float)g;
++            v[1] = (float)k;
++            v[2] = (float)(back ? to : at);
++            v[3] = line ? (float)(to / at) : 1.0f;
++        }
++        const int one = channel(&e);
++        for (int c = one < 0 ? 0 : one; c <= (one < 0 ? 2 : one); ++c)
++            memcpy(lut->values[c], v, sizeof(v));
++    }
++    if (!x->failed && have != 7u)
++        fail(x, "an <Exponent> without the parameters of each channel");
++    if (x->failed)
++        dvbridge_lut_free(&lut);
++    return lut;
++}
++
++static struct dvbridge_lut *cdl(struct xml *x, const struct element *node, bool *alone)
++{
++    static const char *const names[] = {"id", "name", "inBitDepth", "outBitDepth", "style", NULL};
++    static const char *const styles[] = {"Fwd", "Rev", "FwdNoClamp", "RevNoClamp"};
++    static const char *const parts[] = {"Slope", "Offset", "Power"};
++    static const char *const none[] = {NULL};
++    const struct piece *style = value_of(node, "style");
++    double sop[3][3] = {{1.0, 1.0, 1.0}, {0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}}, saturation = 1.0;
++    int kind = 0;
++    struct element e, in;
++    if (!only(x, node, names))
++        return NULL;
++    while (style && kind < 4 && !is(*style, styles[kind]))
++        ++kind;
++    if (kind == 4) {
++        fail(x, "an <ASC_CDL> of style '%.*s'", (int)style->length, style->at);
++        return NULL;
++    }
++    while (child(x, node, &e)) {
++        const bool sops = is(e.name, "SOPNode");
++        if (!sops && !is(e.name, "SatNode")) {
++            fail(x, "an <ASC_CDL> with <%.*s>", (int)e.name.length, e.name.at);
++            return NULL;
++        }
++        while (child(x, &e, &in)) {
++            int k = 0;
++            while (sops && k < 3 && !is(in.name, parts[k]))
++                ++k;
++            if ((sops ? k == 3 : !is(in.name, "Saturation")) || !only(x, &in, none) ||
++                !number_element(x, &in, sops ? sop[k] : &saturation, sops ? 3 : 1)) {
++                fail(x, "an <ASC_CDL> with <%.*s>", (int)in.name.length, in.name.at);
++                return NULL;
++            }
++        }
++        if (x->failed)
++            return NULL;
++    }
++    if (x->failed)
++        return NULL;
++    const bool back = kind % 2;
++    for (int c = 0; c < 3; ++c)
++        if (!(sop[0][c] >= 0.0) || !(sop[2][c] > 0.0) || (back && sop[0][c] == 0.0)) {
++            fail(x, "an <ASC_CDL> whose slope or power is out of the specification");
++            return NULL;
++        }
++    if (!(saturation >= 0.0) || (back && saturation == 0.0)) {
++        fail(x, "an <ASC_CDL> whose saturation is out of the specification");
++        return NULL;
++    }
++    struct dvbridge_lut *lut = back ? math(x, CDL_REV_GLSL, cdl_rev_at, 3) : math(x, CDL_GLSL, cdl_at, 3);
++    if (lut) {
++        for (int k = 0; k < 3; ++k)
++            for (int c = 0; c < 3; ++c)
++                lut->values[k][c] = (float)sop[k][c];
++        lut->values[0][3] = (float)saturation;
++        lut->values[2][3] = kind < 2 ? 1.0f : 0.0f;
++        if (saturation != 1.0)
++            *alone = false;
++    }
++    return lut;
++}
++
++struct dvbridge_lut *dvbridge_clf_parse(const void *bytes, size_t size, char *why, size_t why_size)
++{
++    static const char *const names[] = {"id", "name", "compCLFversion", "inverseOf", NULL};
++    static const char *const said[] = {"Description", "InputDescriptor", "OutputDescriptor", "Info"};
++    struct xml x = {bytes, (const char *)bytes + size, why, why_size, false};
++    struct dvbridge_lut *first = NULL, **last = &first;
++    struct element list, node;
++    /* (the mark that some editors put before UTF-8) */
++    if (starts(&x, "\xef\xbb\xbf"))
++        x.at += 3;
++    if (!next(&x, NULL, &list) || list.closes || !is(list.name, "ProcessList")) {
++        fail(&x, "not a Common LUT Format file: it does not start with a <ProcessList>");
++        return NULL;
++    }
++    double version = 0.0;
++    const struct piece *v = value_of(&list, "compCLFversion");
++    struct piece major = v ? *v : (struct piece){NULL, 0};
++    for (size_t i = 0, points = 0; i < major.length; ++i)
++        if (major.at[i] == '.' && ++points == 2)
++            major.length = i;
++    if (!v || numbers(major, &version, 1) != 1 || !(version >= 1.0 && version < 4.0))
++        fail(&x, "a Common LUT Format file of a version (compCLFversion) that is not 3 or one before it");
++    else
++        only(&x, &list, names);
++    double before = 0.0;
++    bool alone = true;
++    int steps = 0;
++    while (!x.failed && !list.empty) {
++        if (!next(&x, NULL, &node)) {
++            fail(&x, "the <ProcessList> is not closed");
++            break;
++        }
++        if (node.closes)
++            break;
++        bool passes = false;
++        for (size_t i = 0; i < sizeof(said) / sizeof(*said); ++i)
++            passes = passes || is(node.name, said[i]);
++        if (passes) {
++            pass_element(&x, &node);
++            continue;
++        }
++        const double in = depth(value_of(&node, "inBitDepth")), out = depth(value_of(&node, "outBitDepth"));
++        struct dvbridge_lut *lut = NULL;
++        const bool m = is(node.name, "Matrix"), l1 = is(node.name, "LUT1D"), l3 = is(node.name, "LUT3D"),
++                   ra = is(node.name, "Range"), lg = is(node.name, "Log"), ex = is(node.name, "Exponent"),
++                   cd = is(node.name, "ASC_CDL");
++        if (!m && !l1 && !l3 && !ra && !lg && !ex && !cd)
++            fail(&x, "it asks for <%.*s>, which this version does not do", (int)node.name.length, node.name.at);
++        else if (in == 0.0 || out == 0.0)
++            fail(&x, "<%.*s> without inBitDepth and outBitDepth of the specification", (int)node.name.length,
++                 node.name.at);
++        else if (before != 0.0 && in != before)
++            fail(&x, "<%.*s> takes another depth than the step before gives", (int)node.name.length, node.name.at);
++        else if (steps == DVBRIDGE_LUT_STEPS)
++            fail(&x, "it has more than %d steps", DVBRIDGE_LUT_STEPS);
++        else
++            lut = m    ? matrix(&x, &node, in, out, &alone)
++                  : l1 ? lut1d(&x, &node, out)
++                  : l3 ? lut3d(&x, &node, out)
++                  : ra ? range(&x, &node, in, out)
++                  : lg ? logarithm(&x, &node)
++                  : ex ? exponent(&x, &node)
++                       : cdl(&x, &node, &alone);
++        if (!lut)
++            break;
++        alone = alone && !l3;
++        before = out;
++        lut->open = true;
++        dvbridge_lut_step_sign(lut);
++        *last = lut;
++        last = &lut->next;
++        ++steps;
++    }
++    if (!x.failed && !steps)
++        fail(&x, "a <ProcessList> without a step");
++    if (x.failed) {
++        dvbridge_lut_free(&first);
++        return NULL;
++    }
++    /* (what the last step gives is the signal of the display) */
++    for (struct dvbridge_lut *lut = first; lut; lut = lut->next) {
++        lut->open = lut->next != NULL;
++        lut->format = DVBRIDGE_LUT_CLF;
++        lut->range_declared = true;
++        lut->curve_only = alone;
++    }
++    return first;
++}
+diff --git a/tools/dvbridge/dvbridge_clf.h b/tools/dvbridge/dvbridge_clf.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd6bf807ff7a1010cc8f88c535cff8c05f9d7834
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_clf.h
+@@ -0,0 +1,29 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_CLF_H
++#define DVBRIDGE_CLF_H
++
++/*
++ * Hades: a Common LUT Format file (.clf) of the Academy of Motion Picture Arts and Sciences, as its public
++ * specification says (version 3.0, https://docs.acescentral.com/clf/specification/), read into the steps of a chain
++ * (dvbridge_lut::next) that are applied one after the other, each exactly as the file asks:
++ *   Matrix (3 x 3 and 3 x 4), LUT1D (one curve or three, up to 65536 points, rawHalfs), LUT3D (trilinear, which it is
++ *   where the file does not say, and tetrahedral), Range, Log, Exponent and ASC_CDL, in all their styles.
++ * A step takes what the one before gives as it is, outside of [0, 1] too; a table holds what is outside of its points at
++ * its ends (the specification does not say). The depths only say the scale of the numbers. What the last step gives is
++ * the signal of the display, in full range.
++ *
++ * What it does not do is refused, and why says what: a LUT1D of halfDomain, more steps than DVBRIDGE_LUT_STEPS, a file
++ * of a version after 3, and any element or attribute that the specification does not have.
++ */
++
++#include "dvbridge_lut.h"
++
++struct dvbridge_lut *dvbridge_clf_parse(const void *bytes, size_t size, char *why, size_t why_size);
++
++#endif
+diff --git a/tools/dvbridge/dvbridge_lut.c b/tools/dvbridge/dvbridge_lut.c
+index 6520bf063cd79379ac669775008d3770798cd90a..c68f881639ff766e20c84122ca06b468e1452140 100644
+--- a/tools/dvbridge/dvbridge_lut.c
++++ b/tools/dvbridge/dvbridge_lut.c
+@@ -7,6 +7,8 @@
+  */
+ #include "dvbridge_lut.h"
+ 
++#include "dvbridge_clf.h"
++
+ #include <libplacebo/shaders/custom.h>
+ #include <math.h>
+ #include <stdarg.h>
+@@ -978,7 +980,9 @@ struct dvbridge_lut *dvbridge_lut_parse(const void *bytes, size_t size, const ch
+         return parse_cube(bytes, size, range, why, why_size);
+     if (ends_with(name, ".cal"))
+         return parse_cal(bytes, size, why, why_size);
+-    say(why, why_size, "the name of the file ends in neither .cube, .3dl, .3dlut nor .cal");
++    if (ends_with(name, ".clf"))
++        return dvbridge_clf_parse(bytes, size, why, why_size);
++    say(why, why_size, "the name of the file ends in neither .cube, .3dl, .3dlut, .cal nor .clf");
+     return NULL;
+ }
+ 
