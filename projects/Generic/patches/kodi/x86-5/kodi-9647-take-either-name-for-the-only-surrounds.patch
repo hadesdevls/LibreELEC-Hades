@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:12:06 +0000
+Subject: [PATCH] [Hades][AudioEngine] Take either name for the only surrounds
+
+Kodi calls the surrounds of 5.1 the back ones. Windows has two layouts of
+5.1, one with them at the back and one with them at the side, and
+Equalizer APO names the speakers by the one of the device. The filters of
+a file that said the side were then listed as "Not available", and the
+surrounds played without any. The same happened the other way round.
+
+Where the output has one pair, a file that only names the other means
+the same speakers. A file or an output with both pairs is read as before.
+
+Fixes: 75319b611a1a ("[AE] Keep one equalizer choice for every PCM output")
+---
+ xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp  |  2 +-
+ xbmc/cores/AudioEngine/Utils/AEPeqText.h      | 20 +++++++++++++++
+ .../Utils/test/TestAEPeqDesign.cpp            | 25 +++++++++++++++++++
+ xbmc/settings/HadesEqualizer.cpp              | 12 ++++++---
+ 4 files changed, 55 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp
+index 219f7a4525d0bdc65f329c37cb631d65bf2a3324..8094d985888d18a8c1ccf08c92196e86cc05e92f 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp
+@@ -132,7 +132,7 @@ std::vector<Path> Prepare(const Profile& profile,
+   std::vector<Path> paths;
+   paths.reserve(speakers.size());
+   for (const auto speaker : speakers)
+-    paths.push_back(Make(profile.For(speaker), loweredDb, sampleRate));
++    paths.push_back(Make(profile.For(speaker, speakers), loweredDb, sampleRate));
+   return paths;
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqText.h b/xbmc/cores/AudioEngine/Utils/AEPeqText.h
+index 2eb1f525d7ff12b9615233ca20b52b4f76d5c092..8ef3b114999eca41a80a9fec3835887f6b6ed7e0 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqText.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqText.h
+@@ -16,6 +16,7 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <optional>
++#include <span>
+ #include <string_view>
+ #include <system_error>
+ #include <utility>
+@@ -78,6 +79,25 @@ struct Profile
+     });
+     return found == channels.end() ? channels.back() : *found;
+   }
++
++  // The same for a speaker of an output. With one pair of surrounds, some
++  // systems call it the back and others the side: a file that only names the
++  // other pair means this one.
++  const Channel& For(AEChannel speaker, std::span<const AEChannel> output) const
++  {
++    static constexpr std::pair<AEChannel, AEChannel> surrounds[]{{AE_CH_BL, AE_CH_SL},
++                                                                 {AE_CH_BR, AE_CH_SR}};
++    const auto& own = For(speaker);
++    for (const auto& [back, side] : surrounds)
++    {
++      if (own.named || (speaker != back && speaker != side))
++        continue;
++      const auto& other = For(speaker == back ? side : back);
++      if (other.named && std::find(output.begin(), output.end(), other.speaker) == output.end())
++        return other;
++    }
++    return own;
++  }
+ };
+ 
+ enum class Code
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp
+index acbb2e35d623d2fd4a69b97398add7050527f71f..e69e3d2e3c368a2e397c6f27834195af9a0934da 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp
+@@ -128,6 +128,31 @@ TEST(TestAEPeqDesign, AFilterAboveWhatTheRateCarriesLeavesTheRest)
+     EXPECT_NEAR(Gain(plain, frequency, 32000) + 6, Gain(shelf, frequency, 32000), 1.e-9);
+ }
+ 
++// Windows calls the surrounds of 5.1 the side or the back, by the device.
++TEST(TestAEPeqDesign, OnePairOfSurroundsHasTwoNames)
++{
++  constexpr AEChannel back[]{AE_CH_FL, AE_CH_FR, AE_CH_BL, AE_CH_BR};
++  constexpr AEChannel side[]{AE_CH_FL, AE_CH_FR, AE_CH_SL, AE_CH_SR};
++  constexpr AEChannel both[]{AE_CH_BL, AE_CH_BR, AE_CH_SL, AE_CH_SR};
++  const auto levels = [](const std::string& text, std::span<const AEChannel> speakers)
++  {
++    std::vector<int> db;
++    for (const auto& path : Prepare(File(text), 0, speakers, 48000))
++      db.push_back(static_cast<int>(std::lround(Gain(path, 1000, 48000))));
++    return db;
++  };
++  const std::string all = "Preamp: -1 dB\n";
++  const std::string sides = all + "Channel: SL\nPreamp: -3 dB\nChannel: SR\nPreamp: -4 dB\n";
++  const std::string backs = all + "Channel: RL\nPreamp: -5 dB\nChannel: RR\nPreamp: -6 dB\n";
++  EXPECT_EQ((std::vector{-1, -1, -4, -5}), levels(sides, back));
++  EXPECT_EQ((std::vector{-1, -1, -4, -5}), levels(sides, side));
++  EXPECT_EQ((std::vector{-1, -1, -6, -7}), levels(backs, side));
++  // Each pair keeps its own name where there are two, in the output or the file.
++  EXPECT_EQ((std::vector{-1, -1, -4, -5}), levels(sides, both));
++  EXPECT_EQ((std::vector{-6, -7, -1, -1}), levels(backs, both));
++  EXPECT_EQ((std::vector{-1, -1, -6, -7}), levels(sides + "Channel: ALL\n" + backs.substr(all.size()), back));
++}
++
+ TEST(TestAEPeqDesign, OnlyBuildsTheFiltersThatDoSomething)
+ {
+   const auto paths = Paths("Channel: L\nPreamp: -18 dB\n"
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index 72a44ebfc3ff8a54908b22d5aaaf5bcd3256f09f..19467f69bf4826be6bfad8ccdf7f0e53d84d5882 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -188,16 +188,22 @@ struct Dialog
+       for (unsigned int i = 0; i < layout.Count(); ++i)
+         speakers.push_back(layout[i]);
+     }
++    std::vector<const Channel*> channels;
++    for (const auto speaker : speakers)
++      channels.push_back(&filters.profile.For(speaker, speakers));
+     const size_t present = speakers.size();
+     // The file can also name speakers that this output does not have.
+     for (const auto& channel : filters.profile.channels)
+-      if (channel.named && std::find(speakers.begin(), speakers.end(), channel.speaker) == speakers.end())
++      if (channel.named && std::find(channels.begin(), channels.end(), &channel) == channels.end())
++      {
+         speakers.push_back(channel.speaker);
++        channels.push_back(&channel);
++      }
+ 
+     std::vector<std::string> rows;
+     for (size_t i = 0; i < speakers.size(); ++i)
+     {
+-      const auto& channel = filters.profile.For(speakers[i]);
++      const auto& channel = *channels[i];
+       rows.push_back(StringUtils::Format(
+           "{}   {:+g} dB   {} / {}", CAEChannelInfo::GetChName(speakers[i]), channel.preDb,
+           std::count_if(channel.effects.begin(), channel.effects.end(),
+@@ -224,7 +230,7 @@ struct Dialog
+                HELPERS::DialogResponse::CHOICE_YES;
+       }
+       std::vector<std::string> bands;
+-      for (const auto& band : filters.profile.For(speakers[selected]).effects)
++      for (const auto& band : channels[selected]->effects)
+         bands.emplace_back(StringUtils::Format(
+             "{}   {}{:g} Hz   {:+g} dB   Q {:g}", Label(band.on ? 16041 : 351),
+             band.shape == Shape::PEAK ? "" : band.shape == Shape::LOW_SHELF ? "LSC " : "HSC ",
