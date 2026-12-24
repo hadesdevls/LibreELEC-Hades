@@ -7880,7 +7880,7 @@ MUTANTS += [
     m('flac-offset', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
       [('const double skip = static_cast<double>(wanted) - nearest;',
         'const double skip = static_cast<double>(wanted) - nearest - 1;')],
-      {'flacseek': 12}),
+      {'flacseek': 27}),
     m('flac-codec', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
       [('&& m_flac && !m_skipDecodedOutput',
         '&& !m_skipDecodedOutput')],

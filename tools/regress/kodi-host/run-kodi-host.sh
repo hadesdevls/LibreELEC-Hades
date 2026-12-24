@@ -1654,6 +1654,35 @@ dts_result() {
     echo "FAILED DTS packet tests $name, see the log"
   fi
 }
+flac_result() {
+  local log=$1 name=$2 want=$3 summary result file=$H/audio/music/flac_seek_expected.tsv
+  if [ "$want" = 0 ]; then summary="FLAC SEEK PASSED (0 failed)"
+  else summary="FLAC SEEK FAILED ($want failed)"; fi
+  result=$(rg_exact_checks "$log" 36 "$want" "$summary" "$file" "$name")
+  if [[ $result != PASSED* ]]; then
+    echo "$result"
+    return
+  fi
+  # A repeated rate or channel layout must not stand in for a missing one.
+  if LC_ALL=C awk '
+    FILENAME == ARGV[1] {
+      if (sub(/^#case\t/, "")) {
+        if (!length || used[$0]++) bad = 1
+        labels[++n] = $0
+      }
+      next
+    }
+    /^(ok|FAIL): / {
+      sub(/^(ok|FAIL): /, "")
+      if ($0 != labels[++seen]) bad = 1
+    }
+    END { exit (bad || n != 36 || seen != n) }
+  ' "$file" "$log"; then
+    echo "$result"
+  else
+    echo "FAILED $name: wrong FLAC case list or order"
+  fi
+}
 music_result() {
   local log=$1 name=$2 count=$3 result
   if [ "$(rg_san "$log")" = 0 ] &&
@@ -1737,7 +1766,7 @@ check_built() {
   elif [ "$t" = matpackets ]; then
     v=$(mat_result "$L" positive 0)
   elif [ "$t" = flacseek ]; then
-    v=$(rg_exact_checks "$L" 21 0 "FLAC SEEK PASSED (0 failed)")
+    v=$(flac_result "$L" reference 0)
   elif [ "$t" = musicpackets ]; then
     v=$(music_result "$L" positive 0)
   elif [ "$t" = alsawrites ]; then
@@ -1892,8 +1921,7 @@ mutant_item() { # <mutant> <test> <expected>
       elif [ "$t" = matpackets ]; then
         v=$(mat_result "$D/run.log" "$name" "$want")
       elif [ "$t" = flacseek ]; then
-        v=$(rg_exact_checks "$D/run.log" 21 "$want" "FLAC SEEK FAILED ($want failed)" \
-              "$H/audio/music/flac_seek_expected.tsv" "$name")
+        v=$(flac_result "$D/run.log" "$name" "$want")
       elif [ "$t" = musicpackets ]; then
         v=$(music_result "$D/run.log" "$name" "$want")
       elif [ "$t" = alsawrites ]; then

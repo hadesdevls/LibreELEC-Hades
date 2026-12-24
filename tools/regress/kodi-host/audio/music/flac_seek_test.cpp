@@ -3,7 +3,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  *
  *  Seek inside decoded FLAC frames through the music player's own read loop.
- *  No input files or audio device. The source is interleaved signed 16-bit PCM.
+ *  No input files or audio device. Sources are interleaved 16- or 24-bit PCM.
  */
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "utils/AudioPlaybackTime.h"
@@ -14,10 +14,12 @@ extern "C"
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/mem.h>
+#include <libavutil/samplefmt.h>
 }
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -54,15 +56,22 @@ struct Flac
 {
   unsigned int rate;
   int channels;
+  AVSampleFormat format;
+  unsigned int width;
   int block;
   Bytes pcm;
   Bytes stream;
-  explicit Flac(unsigned int sampleRate, int count = 2) : rate(sampleRate), channels(count)
+  Flac(unsigned int sampleRate, int count, int bits, bool knownSize)
+    : rate(sampleRate),
+      channels(count),
+      format(bits == 24 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_S16),
+      width(av_get_bytes_per_sample(format))
   {
     const AVCodec* enc = avcodec_find_encoder(AV_CODEC_ID_FLAC);
     Context codec(avcodec_alloc_context3(enc));
     Require(enc && codec, "FLAC encoder");
-    codec->sample_fmt = AV_SAMPLE_FMT_S16;
+    codec->sample_fmt = format;
+    codec->bits_per_raw_sample = bits;
     codec->sample_rate = rate;
     codec->time_base = {1, static_cast<int>(rate)};
     av_channel_layout_default(&codec->ch_layout, channels);
@@ -73,10 +82,12 @@ struct Flac
     // A last STREAMINFO block followed by real frames, all in memory.
     stream = {'f', 'L', 'a', 'C', 0x80, 0, 0, 34};
     stream.insert(stream.end(), codec->extradata, codec->extradata + 34);
+    int smallest = INT_MAX;
+    int largest = 0;
     Packet packet(av_packet_alloc());
     Frame frame(av_frame_alloc());
     Require(packet && frame, "allocate input");
-    frame->format = AV_SAMPLE_FMT_S16;
+    frame->format = format;
     frame->sample_rate = rate;
     frame->nb_samples = block;
     Require(av_channel_layout_copy(&frame->ch_layout, &codec->ch_layout) == 0 &&
@@ -90,14 +101,26 @@ struct Flac
           frame->nb_samples = block / 2 + 17;
         Require(av_frame_make_writable(frame.get()) == 0, "writable samples");
         frame->pts = b * block;
-        auto* data = reinterpret_cast<int16_t*>(frame->data[0]);
+        auto* data = frame->data[0];
         for (int i = 0; i < frame->nb_samples; ++i)
           for (int ch = 0; ch < channels; ++ch)
           {
             const unsigned int n = static_cast<unsigned int>(frame->pts + i);
-            *data++ = static_cast<int16_t>(((n * (2 * ch + 1)) ^ (n >> (ch + 1))) + 101 * ch);
+            const uint32_t value = ((n * (2 * ch + 1)) ^ (n >> (ch + 1))) + 101 * ch;
+            if (bits == 24)
+            {
+              // FFmpeg stores signed 24-bit PCM in the high bits of a 32-bit word.
+              const uint32_t word = (value * 0x10d9u) << 8;
+              std::memcpy(data, &word, sizeof(word));
+            }
+            else
+            {
+              const auto word = static_cast<uint16_t>(value);
+              std::memcpy(data, &word, sizeof(word));
+            }
+            data += width;
           }
-        const auto size = 2 * channels * frame->nb_samples;
+        const auto size = width * channels * frame->nb_samples;
         pcm.insert(pcm.end(), frame->data[0], frame->data[0] + size);
       }
       Require(avcodec_send_frame(codec.get(), b < 12 ? frame.get() : nullptr) == 0, "encode");
@@ -108,10 +131,28 @@ struct Flac
           break;
         Require(r == 0, "encoded frame");
         if (packet->size > 0)
+        {
+          smallest = std::min(smallest, packet->size);
+          largest = std::max(largest, packet->size);
           stream.insert(stream.end(), packet->data, packet->data + packet->size);
+        }
         av_packet_unref(packet.get());
       }
     }
+    // Set the actual frame bounds, or leave both unknown as permitted
+    // for streaming encoders. Preserve all the other STREAMINFO fields.
+    Require(largest > 0 && largest < (1 << 24), "encoded size");
+    for (unsigned int i = 0; i < 3; ++i)
+    {
+      stream[14 - i] = knownSize ? static_cast<uint8_t>(smallest >> (i * 8)) : 0;
+      stream[17 - i] = knownSize ? static_cast<uint8_t>(largest >> (i * 8)) : 0;
+    }
+    // The streaming encoder did not know the length at open time. Finish
+    // the low 36 bits of STREAMINFO just as a seekable output would.
+    const uint64_t total = pcm.size() / (width * channels);
+    stream[21] = (stream[21] & 0xf0) | ((total >> 32) & 15);
+    for (unsigned int i = 0; i < 4; ++i)
+      stream[25 - i] = static_cast<uint8_t>(total >> (i * 8));
   }
 };
 
@@ -119,6 +160,25 @@ struct Input
 {
   const Bytes& data;
   size_t pos{0};
+  static int64_t Seek(void* opaque, int64_t offset, int whence)
+  {
+    auto& in = *static_cast<Input*>(opaque);
+    const auto size = static_cast<int64_t>(in.data.size());
+    whence &= ~AVSEEK_FORCE;
+    if (whence == AVSEEK_SIZE)
+      return size;
+    if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
+      return AVERROR(EINVAL);
+    int64_t base = 0;
+    if (whence == SEEK_END)
+      base = size;
+    else if (whence == SEEK_CUR)
+      base = static_cast<int64_t>(in.pos);
+    if (offset < -base || offset > size - base)
+      return AVERROR(EINVAL);
+    in.pos = static_cast<size_t>(base + offset);
+    return base + offset;
+  }
   static int Read(void* opaque, uint8_t* dst, int max)
   {
     auto& in = *static_cast<Input*>(opaque);
@@ -146,8 +206,29 @@ struct CDVDDemuxUtils
   static void FreeDemuxPacket(DemuxPacket* p) { delete p; }
 };
 
+struct Stream
+{
+  Input input;
+  AVIOContext* io{nullptr};
+  AVFormatContext* av{nullptr};
+
+  explicit Stream(const Flac& source) : input{source.stream} {}
+  Stream(const Stream&) = delete;
+  Stream& operator=(const Stream&) = delete;
+  ~Stream()
+  {
+    avformat_close_input(&av);
+    if (io)
+      av_freep(&io->buffer);
+    avio_context_free(&io);
+  }
+};
+
 struct Demux
 {
+  Stream stream;
+  Packet current;
+  bool useIndex{false};
   std::vector<Packet> packets;
   AVRational clock{};
   size_t index{0};
@@ -159,13 +240,17 @@ struct Demux
   double fraction{0};
   double extra{0};
 
-  explicit Demux(const Flac& source)
+  explicit Demux(const Flac& source, bool seekable) : stream(source), useIndex(seekable)
   {
-    Input input{source.stream};
     auto* buffer = static_cast<unsigned char*>(av_malloc(4096));
     Require(buffer != nullptr, "allocate input buffer");
-    AVIOContext* io = avio_alloc_context(buffer, 4096, 0, &input, Input::Read, nullptr, nullptr);
-    AVFormatContext* av = avformat_alloc_context();
+    AVIOContext*& io = stream.io;
+    io = avio_alloc_context(buffer, 4096, 0, &stream.input, Input::Read, nullptr,
+                            seekable ? Input::Seek : nullptr);
+    if (!io)
+      av_free(buffer);
+    AVFormatContext*& av = stream.av;
+    av = avformat_alloc_context();
     Require(io && av, "allocate format");
     av->pb = io;
     av->flags |= AVFMT_FLAG_CUSTOM_IO;
@@ -175,6 +260,13 @@ struct Demux
                 av->streams[0]->codecpar->codec_id == AV_CODEC_ID_FLAC,
             "FLAC stream");
     clock = av->streams[0]->time_base;
+    if (seekable)
+    {
+      Require(av->duration > 0 && io->seekable && av->start_time == 0, "seekable FLAC");
+      current.reset(av_packet_alloc());
+      Require(current != nullptr, "allocate indexed packet");
+      return;
+    }
     for (;;)
     {
       Packet packet(av_packet_alloc());
@@ -185,9 +277,6 @@ struct Demux
       Require(r == 0, "demux FLAC packet");
       packets.push_back(std::move(packet));
     }
-    avformat_close_input(&av);
-    av_freep(&io->buffer);
-    avio_context_free(&io);
     Require(packets.size() == 12 && clock.num == 1 && clock.den == static_cast<int>(source.rate),
             "packet count and time base");
     for (size_t i = 0; i < packets.size(); ++i)
@@ -196,11 +285,14 @@ struct Demux
               "absolute timestamps and duration");
   }
 
-  // Seek to an earlier packet just as a file index can do. Packet bytes,
-  // timestamps and durations all come from libavformat.
+  // Exercise the real demuxer on seekable input. The buffered path also
+  // forces one packet of preroll and lets us test incomplete timestamps.
   bool SeekTime(int time, bool back)
   {
     Require(back, "backward seek");
+    if (useIndex)
+      return av_seek_frame(stream.av, -1, static_cast<int64_t>(time) * (AV_TIME_BASE / 1000),
+                           AVSEEK_FLAG_BACKWARD) >= 0;
     const int64_t sample = static_cast<int64_t>(time) * clock.den / 1000;
     index = 0;
     while (index + 1 < packets.size() && packets[index + 1]->pts <= sample)
@@ -211,14 +303,29 @@ struct Demux
 
   DemuxPacket* Read()
   {
-    if (index >= packets.size())
-      return nullptr;
-    auto* packet = packets[index++].get();
+    AVPacket* packet = nullptr;
+    if (useIndex)
+    {
+      packet = current.get();
+      av_packet_unref(packet);
+      const int result = av_read_frame(stream.av, packet);
+      if (result == AVERROR_EOF)
+        return nullptr;
+      Require(result == 0 && packet->pts != AV_NOPTS_VALUE && packet->duration > 0,
+              "read after seek");
+      sideData = packet->side_data_elems;
+    }
+    else
+    {
+      if (index >= packets.size())
+        return nullptr;
+      packet = packets[index++].get();
+    }
     const double pts = DVD_SEC_TO_TIME(static_cast<double>(packet->pts) / clock.den) + fraction;
+    const double duration = DVD_SEC_TO_TIME(static_cast<double>(packet->duration) / clock.den);
     return new DemuxPacket{packet, missing || dtsOnly ? DVD_NOPTS_VALUE : pts,
                            missing ? DVD_NOPTS_VALUE : pts,
-                           DVD_SEC_TO_TIME(static_cast<double>(packet->duration) / clock.den) + extra,
-                           0, sideData};
+                           duration + extra, 0, sideData};
   }
 };
 
@@ -244,8 +351,9 @@ struct Codec
   Context decoder;
   Frame frame{av_frame_alloc()};
   unsigned int channels;
+  AVSampleFormat format;
   unsigned int accepted{0};
-  explicit Codec(const Flac& source) : channels(source.channels)
+  explicit Codec(const Flac& source) : channels(source.channels), format(source.format)
   {
     const AVCodec* dec = avcodec_find_decoder(AV_CODEC_ID_FLAC);
     decoder.reset(avcodec_alloc_context3(dec));
@@ -274,7 +382,7 @@ struct Codec
     const int ret = avcodec_receive_frame(decoder.get(), frame.get());
     if (ret == AVERROR(EAGAIN))
       return;
-    Require(ret == 0 && frame->format == AV_SAMPLE_FMT_S16 &&
+    Require(ret == 0 && frame->format == format &&
                 frame->ch_layout.nb_channels == static_cast<int>(channels),
             "decode interleaved FLAC");
     out.nb_frames = frame->nb_samples;
@@ -360,14 +468,19 @@ struct Fixture
   const unsigned int stride;
   VideoPlayerCodec reader;
 
-  Fixture(unsigned int rate, int channels)
-    : input(rate, channels),
-      demux(input),
+  Fixture(unsigned int rate,
+          int channels,
+          bool seekable = false,
+          int bits = 16,
+          bool knownSize = true)
+    : input(rate, channels, bits, knownSize),
+      demux(input, seekable),
       codec(input),
-      stride(2 * channels),
+      stride(input.width * channels),
       reader{&demux, &codec, {rate}, {stride}}
   {
     reader.m_channels = channels;
+    reader.m_bitsPerSample = 8 * input.width;
   }
 
   // Read to the end, splitting samples between calls. Check every byte
@@ -429,6 +542,19 @@ void Run()
   Check(Fixture(48000, 1).Positions(), "mono");
   Check(Fixture(48000, 6).Positions(), "six channels");
 
+  for (unsigned int rate : {44100u, 48000u, 88200u, 96000u, 176400u, 192000u, 352800u})
+    Check(Fixture(rate, 2, true).Positions(), "libavformat " + std::to_string(rate));
+  Check(Fixture(48000, 1, true).Positions(), "libavformat mono");
+  Check(Fixture(48000, 6, true).Positions(), "libavformat six channels");
+
+  Check(Fixture(44100, 2, true, 24).Positions(), "24-bit stereo 44100");
+  Check(Fixture(192000, 2, true, 24).Positions(), "24-bit stereo 192000");
+  Check(Fixture(96000, 6, true, 24).Positions(), "24-bit six channels 96000");
+
+  Check(Fixture(192000, 8, true, 24).Positions(), "24-bit eight channels 192000");
+  Check(Fixture(192000, 8, true, 16).Positions(), "16-bit eight channels 192000");
+  Check(Fixture(96000, 6, true, 24, false).Positions(), "24-bit unknown frame size");
+
   Fixture f(48000, 2);
   constexpr size_t target = 127 * 48;
   const auto start = static_cast<size_t>(f.input.block);
@@ -482,7 +608,7 @@ int main()
   try
   {
     Run();
-    if (checked != 21)
+    if (checked != 36)
       return 2;
     std::printf("FLAC SEEK %s (%u failed)\n", failed ? "FAILED" : "PASSED", failed);
     return failed ? 1 : 0;
