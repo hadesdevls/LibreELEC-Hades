@@ -40,7 +40,7 @@ Installing
        - "Internal disk": a secondary one, never that of Windows. There are two ways: making room without
          erasing anything, or using the whole disk ("What this means" explains them). Installed there,
          Hades does not see the other NVMe and SATA disks of the PC either, and it does not open the
-         partitions that it shares its disk with. The entry "Run (internal disks read-only)" of its start
+         partitions that it shares its disk with. The entry "Start and see the disks of the PC" of its start
          menu shows them all, without being able to change them. A switch in the settings (LibreELEC,
          System, Internal disks) makes that entry the one that starts by itself: it is off until you turn
          it on, it explains what it means first, and updating with this installer turns it off again.
@@ -66,8 +66,8 @@ Starting Hades
   2. Choose the USB drive (the entry that says UEFI) or the disk where you installed it.
   3. The first time it prepares its space and restarts by itself, back into Hades (on a PC that starts in
      the old way, by BIOS, choose it again in the menu).
-  Hades shows its own boot menu, which starts the entry Run by itself after 5 seconds (a key stops it, to
-  choose another entry); how long it waits is changed in the LibreELEC settings (System, Boot menu: 10, 5,
+  Hades shows its own boot menu, which starts its first entry by itself after 5 seconds (a key stops it, to
+  choose another one); how long it waits is changed in the LibreELEC settings (System, Boot menu: 10, 5,
   3 or 1 second), and updating with this installer keeps it. If you turned on "Choose the system at
   startup" there, updating keeps that too: the first start after it goes to Hades, and from the
   next one on the menu with the systems of your PC is back.
@@ -156,8 +156,8 @@ If something does not work: diagnostics
      DIAG-ON.TXT. (If Windows shows it as DIAG-OFF, without the ending, name it DIAG-ON: the ending stays
      as it is.)
   2. Start Hades, do what does not work, wait five minutes, and turn the PC off from its menu. If what
-     fails is the entry Installer of the boot menu, start that entry with the diagnostics on: it keeps
-     its log too, as it goes. If the PC stops while it starts, turn it off, start it once more and wait
+     fails is the entry "Install on a disk" of the boot menu, start that entry with the diagnostics on: it
+     keeps its log too, as it goes. If the PC stops while it starts, turn it off, start it once more and wait
      five minutes: the folder of that next start keeps, in previous-boot, how the start that stopped
      ended. While the diagnostics are on, the boot menu also has the system write down each driver as
      it starts it, so that this tells which one it was waiting for (with the box of the installer, from

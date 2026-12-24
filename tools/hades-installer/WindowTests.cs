@@ -128,6 +128,7 @@ namespace Hades.Installer
                 // new moves nothing (each move is drawn, and it is laid out at every change)
                 var moved = new List<string>();
                 var unnamed = new List<string>();
+                var menus = new List<string>();
                 int named = 0;
                 foreach (string code in L.Codes)
                 {
@@ -166,12 +167,28 @@ namespace Hades.Installer
                         form.ShowDone(data.Disks[0], Place.Usb, false);
                         look("done");
                         form.HideDone();
+                        menus.Add(form.MenuText(true, true) + "\n---\n" + form.MenuText(false, true) + "\n---\n" + form.MenuText(false, false));
                     }
                     ImageFile.Release();
                 }
                 L.Language = "en";
                 Check("everything that is pressed or chosen has a name for a screen reader (" + named + " of them, in every language)" +
                       (unnamed.Count > 0 ? "; NOT: " + string.Join("; ", unnamed.ToArray()) : ""), unnamed.Count == 0 && named > 15 * L.Codes.Length);
+
+                // (the names of 3.0 are those that the menu shows, in English in every language; the ones before it have theirs)
+                string[] names3 = { "Start LibreELEC Hades  ", "Start and see the disks of the PC  ", "Try without saving anything  ", "Install on a disk  " };
+                int right = 0;
+                foreach (string menu in menus)
+                {
+                    string[] three = menu.Split(new[] { "\n---\n" }, StringSplitOptions.None);
+                    bool ok = Array.TrueForAll(names3, delegate(string name) { return three[0].Contains("•  " + name); }) && !three[0].Contains("•  Live") &&
+                              three[1].Split('•').Length == 5 && three[2].Split('•').Length == 4;
+                    foreach (string older in new[] { three[1], three[2] })
+                        ok &= older.Contains("•  Live  ") && older.Contains("•  Installer  ") && !Array.Exists(names3, delegate(string name) { return older.Contains(name); });
+                    if (ok) ++right;
+                }
+                Check("\"Good to know\" names the entries of the boot menu as the image that was chosen does, in every language: " + right + " of " + menus.Count,
+                      right == L.Codes.Length && menus.Count == right);
 
                 Check("the window laid out again with nothing new moves nothing, in every language" + (moved.Count > 0 ? "; MOVED: " + string.Join("; ", moved.ToArray()) : ""),
                       moved.Count == 0);

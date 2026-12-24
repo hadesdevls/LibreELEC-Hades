@@ -106,6 +106,14 @@ namespace Hades.Installer
         public bool SwitchKnown { get { return plan != null && plan.SwitchOffset >= 0; } }
         public bool SwitchAlways { get { return plan != null && plan.SwitchOn; } }
         public string DiagnosticsText { get { return diagnostics.Detail; } }
+        // what "Good to know" says of the boot menu of an image
+        public string MenuText(bool saysVersion, bool hides)
+        {
+            ImagePlan was = plan;
+            plan = new ImagePlan { SaysVersion = saysVersion, HidesOtherDisks = hides };
+            try { return GoodToKnow(Place.Usb); }
+            finally { plan = was; }
+        }
         public DiskInfo FirstOffered() { return list.Items.Count > 0 ? (DiskInfo)list.Items[0] : null; }
         public List<DiskInfo> ExcludedDisks { get { return excluded; } }
         public int Offered { get { return list.Items.Count; } }

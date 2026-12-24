@@ -43,6 +43,9 @@ namespace Hades.Installer
         // The image has its diagnostics on already (a file whose name starts with DIAG-ON): whatever is
         // written from it has them on, and they cannot be asked for or left out.
         public bool SwitchOn;
+        // The image says its version in a file of its own (VERSION.TXT, since 3.0). Its boot menu names its entries by what
+        // they do; the ones before it, by the names that they have in the files of the menus.
+        public bool SaysVersion;
         // Where the boot menus name the storage partition ("disk=UUID=<uuid>": the offsets of the uuid
         // itself), the uuid they name, and the one that the file system of the image's storage has
         public List<long> StorageUuidOffsets = new List<long>();
@@ -259,7 +262,7 @@ namespace Hades.Installer
         // The switch of the diagnostics is the name of a file at the top of the system partition, which an
         // image carries as DIAG-OFF.TXT (packages/sysutils/hades-diag). These are the names as the
         // directory of a FAT keeps them: eight characters and three, upper case, no dot.
-        public const string SwitchOff = "DIAG-OFFTXT", SwitchOn = "DIAG-ON TXT";
+        public const string SwitchOff = "DIAG-OFFTXT", SwitchOn = "DIAG-ON TXT", VersionFile = "VERSION TXT";
         public static readonly Guid EfiSystem = new Guid("c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
         public static readonly Guid LinuxData = new Guid("0fc63daf-8483-4772-8e79-3d69d8477de4");
 
@@ -463,7 +466,7 @@ namespace Hades.Installer
                 if (plan.System.Start < Head || plan.System.Size < 64L * Head || plan.Storage.Start < plan.System.End ||
                     plan.Storage.Size < Head || plan.Storage.End > plan.Size || plan.Storage.Type != LinuxData)
                     throw new InvalidDataException(L.T("The partitions of the image are not those of a Hades image."));
-                plan.SwitchOffset = FindSwitch(path, plan.System, out plan.SwitchOn);
+                plan.SwitchOffset = FindSwitch(path, plan.System, out plan.SwitchOn, out plan.SaysVersion);
                 if (!scan) return plan;
 
                 byte[] hide = Encoding.ASCII.GetBytes(HideInternal), feature = Encoding.ASCII.GetBytes(FeatureStorageAnywhere);
@@ -712,9 +715,17 @@ namespace Hades.Installer
         // renames the file by hand may end up with another ending, or with two: DIAG-ON.TXT.TXT, when Windows
         // hides the ending). The name of a file is its long name when it has one, as Linux shows it: the
         // short name of DIAG-ON.TXT.TXT is DIAG-O~1.TXT.
+        // version: whether there is a file that says the version (ImagePlan.SaysVersion).
         public static Switch ReadSwitch(Stream partition, long size, out long at)
         {
+            bool version;
+            return ReadSwitch(partition, size, out at, out version);
+        }
+
+        public static Switch ReadSwitch(Stream partition, long size, out long at, out bool version)
+        {
             at = -1;
+            version = false;
             var boot = new byte[Sector];
             if (size < Sector || Fill(partition, boot, Sector) != Sector || boot[510] != 0x55 || boot[511] != 0xAA) return Switch.None;
             int bytesPerSector = BitConverter.ToUInt16(boot, 11), reserved = BitConverter.ToUInt16(boot, 14), fats = boot[16];
@@ -752,12 +763,14 @@ namespace Hades.Installer
                 string spelled = longName != null && next == 0 && sum == ShortSum(root, e) ? longName : null;
                 longName = null;
                 if ((root[e + 11] & 0x18) != 0) continue; // the label of the volume or a folder
+                string name = Encoding.ASCII.GetString(root, e, 11);
+                version |= spelled == null && name == VersionFile;
                 bool on = (spelled ?? ShortName(root, e)).StartsWith(SwitchStart, StringComparison.OrdinalIgnoreCase);
-                if (on || (found == Switch.None && spelled == null && Encoding.ASCII.GetString(root, e, 11) == SwitchOff))
+                if (found == Switch.On) continue;
+                if (on || (found == Switch.None && spelled == null && name == SwitchOff))
                 {
                     found = on ? Switch.On : Switch.Off;
                     at = rootAt + e;
-                    if (on) break;
                 }
             }
             return found;
@@ -765,17 +778,17 @@ namespace Hades.Installer
 
         // Where an image has the switch, off, as an offset in the image; -1 when it does not have it so
         // (also an image that cannot be read that far: what is wrong with it is said where it is read whole).
-        // on: the image has its diagnostics on already.
-        static long FindSwitch(string path, ImagePart system, out bool on)
+        // on: the image has its diagnostics on already. version: as in ReadSwitch.
+        static long FindSwitch(string path, ImagePart system, out bool on, out bool version)
         {
-            on = false;
+            on = version = false;
             try
             {
                 using (Stream source = Open(path))
                 {
                     Skip(source, system.Start);
                     long at;
-                    Switch state = ReadSwitch(source, system.Size, out at);
+                    Switch state = ReadSwitch(source, system.Size, out at, out version);
                     on = state == Switch.On;
                     return state == Switch.Off ? system.Start + at : -1;
                 }

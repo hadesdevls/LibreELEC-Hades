@@ -185,11 +185,23 @@ namespace Hades.Installer
             sb.AppendLine(L.T("What each entry of the Hades menu does")).AppendLine();
             bool hides = plan != null && plan.HidesOtherDisks;
             Action<string, string> entry = delegate(string what, string does) { sb.Append("•  ").Append(what).Append("  ").AppendLine(does); };
-            entry(L.T("Run (recommended)"), hides ? L.T("The normal start. The other NVMe and SATA disks stay hidden.")
-                                                  : L.T("The normal start."));
-            if (hides) entry(L.T("Run (internal disks read-only)"), L.T("Like Run, and shows the internal disks, mounted read-only."));
-            entry("Live", L.T("Settings and add-ons stay in memory only, gone at power off."));
-            entry("Installer", L.T("Installs Hades on a disk you choose, erasing it. Asks twice first."));
+            string normal = hides ? L.T("The normal start. The other NVMe and SATA disks stay hidden.") : L.T("The normal start.");
+            string gone = L.T("Settings and add-ons stay in memory only, gone at power off.");
+            if (plan != null && plan.SaysVersion)
+            {
+                entry("Start LibreELEC Hades", normal);
+                entry("Start and see the disks of the PC", L.T("The same, and shows the internal disks, mounted read-only."));
+                entry("Try without saving anything", gone);
+                entry("Install on a disk", L.T("Installs Hades on a disk you choose, erasing it, or beside another Linux. Asks twice first."));
+                sb.AppendLine().AppendLine(L.T("The menu is in English until you choose another language in Hades."));
+            }
+            else
+            {
+                entry(L.T("Run (recommended)"), normal);
+                if (hides) entry(L.T("Run (internal disks read-only)"), L.T("Like Run, and shows the internal disks, mounted read-only."));
+                entry("Live", gone);
+                entry("Installer", L.T("Installs Hades on a disk you choose, erasing it. Asks twice first."));
+            }
             sb.AppendLine();
             sb.AppendLine(L.T("To go back to Windows, shut Hades down and turn the PC on without pressing anything."));
             if (Pc.SecureBoot == 1 && !(doneSecure != null && doneSecure.Enabled))

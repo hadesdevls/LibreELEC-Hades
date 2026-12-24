@@ -164,6 +164,13 @@ namespace Hades.Installer
             else if (fat == 11) last = LongEntry(img, root, SwitchEntry, "DIAG-ON.TXT.TXT", "SYSTEM     ", true);
             else if (fat == 12) last = LongEntry(img, root, SwitchEntry, "diag-off.txt", Engine.SwitchOff);
             else Entry(img, root, SwitchEntry, Engine.SwitchOff, 0x20);
+            // (13: its version in a file, after the switch, that is off; 14: the same, after the switch, on; 15: a folder
+            // with that name)
+            if (fat >= 13)
+            {
+                if (fat == 14) Entry(img, root, SwitchEntry, Engine.SwitchOn, 0x20);
+                Entry(img, root, last = 7, Engine.VersionFile, (byte)(fat == 15 ? 0x10 : 0x20));
+            }
             // (5: both files are there: the diagnostics are on)
             if (fat == 5) Entry(img, root, last = 7, Engine.SwitchOn, 0x20);
             // (after the end of the directory nothing counts)
@@ -1419,6 +1426,16 @@ namespace Hades.Installer
             File.WriteAllBytes(raw, MakeImage(4, true, out unused, 4, true, 4));
             Check("a volume whose label is the name of the switch, on: the label is no file, and the switch is found, off",
                   Engine.Plan(raw, false, null, null).SwitchOffset == switchAt);
+            // (the boot menu of an image that says its version names its entries in another way: Window.GoodToKnow)
+            string says = "";
+            foreach (int fat in new[] { 1, 13, 14, 15 })
+            {
+                File.WriteAllBytes(raw, MakeImage(4, true, out unused, 4, true, fat));
+                ImagePlan plan = Engine.Plan(raw, false, null, null);
+                says += fat + ":" + (plan.SaysVersion ? "+" : "-") + (plan.SwitchOn ? "on" : plan.SwitchOffset == switchAt ? "off" : "?") + " ";
+            }
+            Check("an image says its version where it has the file VERSION.TXT, whatever its switch says, and a folder with that name is " +
+                  "no file: " + says, says == "1:-off 13:+off 14:+on 15:-off ");
             // a partition that ends before its root directory does, and what is not a FAT of the kind an image has
             long cut;
             var whole = new byte[RootAt + 512 * 32];
