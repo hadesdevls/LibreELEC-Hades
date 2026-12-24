@@ -81,6 +81,17 @@ in_image() {
   rmdir "$r" 2> /dev/null
   return $rc
 }
+# texts_only <dest>: with patches left out, the texts that a later one adds after theirs do not find their place. Where
+# those are all that was refused, and nothing is taken away, they go to the end of their file; anything else is a failure
+texts_only() {
+  local r
+  [ -n "$(find "$1" -name '*.rej')" ] || return 1
+  [ -z "$(find "$1" -name '*.rej' ! -name strings.po.rej)" ] || return 1
+  while IFS= read -r r; do
+    ! sed '1,2d' "$r" | grep -q '^-' || return 1
+    sed -n '1,2d; s/^+//p' "$r" >> "${r%.rej}" && rm -- "$r" || return 1
+  done < <(find "$1" -name strings.po.rej)
+}
 # settings_tree <dest> <commit> [<number of a patch left out>...]: LibreELEC-settings of the recipe at <commit> (its
 # archive from REGRESS_SOURCES, checked against its PKG_SHA256) with that commit's patches at --fuzz=0
 settings_tree() {
@@ -100,8 +111,8 @@ settings_tree() {
     skip=0
     for n in "$@"; do case $(basename "$p") in LibreELEC-settings-$n-*) skip=1 ;; esac; done
     [ $skip = 1 ] && continue
-    patch -d "$dest" -p1 --fuzz=0 -s --no-backup-if-mismatch < "$p" ||
-      { echo "$(basename "$p") does not apply at --fuzz=0 at $c"; return 1; }
+    n=$(patch -d "$dest" -p1 --fuzz=0 -s --no-backup-if-mismatch < "$p" 2>&1) || { [ $# != 0 ] && texts_only "$dest"; } ||
+      { echo "$(basename "$p") does not apply at --fuzz=0 at $c: $n"; return 1; }
   done
   rg_rm "$dest.p"
 }
