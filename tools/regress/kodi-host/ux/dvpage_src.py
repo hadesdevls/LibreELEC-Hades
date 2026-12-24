@@ -59,10 +59,13 @@ x = read('addons/skin.estuary/xml/DialogPlayerProcessInfo.xml')
 loads = xml.dom.minidom.parseString(x).documentElement.getElementsByTagName('onload')
 actions = [(entry.getAttribute('condition'), entry.firstChild.data if entry.firstChild else '') for entry in loads]
 requested = 'String.IsEqual(Window(Home).Property(hades.info.open),dolbyvision)'
+playback = 'String.IsEqual(Window(Home).Property(hades.info.open),playback)'
 need(actions == [
-    ('Player.HasVideo + [!Control.IsVisible(5555) | !' + requested + ']', 'SetFocus(5556)'),
+    ('Player.HasVideo + [!Control.IsVisible(5555) | !' + requested + '] + !' + playback, 'SetFocus(5556)'),
     ('Player.HasVideo + Control.IsVisible(5555) + ' + requested, 'SetFocus(5555)'),
-], 'a video opens on the overview unless the Dolby Vision shortcut requests a visible tab')
+    ('Player.HasVideo + ' + playback, 'SetFocus(5554)'),
+], 'a video opens on the overview unless the Dolby Vision shortcut requests a visible tab, or the text of the playback '
+   'its page')
 need('<onunload>ClearProperty(hades.info.open,Home)</onunload>' in x, '... and forgets it when it closes')
 print('DVPAGE-SRC ' + ('FAILED (%d)' % len(fails) if fails else 'PASSED'))
 sys.exit(1 if fails else 0)

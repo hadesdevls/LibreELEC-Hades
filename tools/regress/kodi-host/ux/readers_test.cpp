@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -95,6 +96,11 @@ struct Windows
   bool page{}, other{};
   std::unique_ptr<CGUIWindow> root = std::make_unique<CGUIWindow>();
   CGUIWindow* GetWindow(int id) { return id == WINDOW_HOME ? root.get() : nullptr; }
+  template<class T>
+  T* GetWindow(int) const
+  {
+    return nullptr;
+  }
   bool IsWindowVisible(int id) const
   {
     return id == WINDOW_DIALOG_PLAYER_PROCESS_INFO ? page : other;
@@ -133,6 +139,13 @@ struct CServiceBroker
     return g;
   }
   Windows& GetWindowManager() { return manager; }
+  static CServiceBroker* GetSettingsComponent() { return GetWinSystem(); }
+  CServiceBroker* GetSettings() { return this; }
+  bool GetBool(int) const { return false; } // the pages of Hades first: ux/panel_test.cpp
+};
+struct CSettings
+{
+  static constexpr int SETTING_VIDEOSCREEN_HADESPLAYERINFOFIRST = 1;
 };
 #define XBMC_TRACE                                                                                 \
   do                                                                                               \
@@ -172,6 +185,8 @@ struct CGUIDialog
 struct CGUIDialogPlayerProcessInfo : CGUIDialog
 {
   bool m_showsHades{};
+  bool m_afterHades{};
+  void OpenAfterHades() { std::abort(); }
   void Close() { manager.page = false; }
   bool OnAction(const CAction&);
 };
@@ -204,6 +219,10 @@ struct CGUIDialogHadesBadges
 {
   static void Update(std::optional<unsigned int>, bool, int) {}
 };
+struct CHadesPanelActions
+{
+  static void Published() {}
+};
 struct Output
 {
   int reads{}, flashes{};
@@ -230,6 +249,7 @@ struct Output
     void Observe(const String&, const String&, const String&, Clock::time_point) { ++*count; }
   } m_infoFlash{&flashes};
   bool InfoFlashKey(const String&) { return true; }
+  void UpdateMiniInfo(unsigned int, bool, int, Clock::time_point) {} // playpage/playpage_test.cpp
   void PublishDisplayDeclares();
   void PublishPlayerInfo(bool summary = false, std::optional<bool> visible = std::nullopt);
   void Beat(bool force);

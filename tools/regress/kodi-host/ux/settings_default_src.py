@@ -84,7 +84,10 @@ for t in ('Boolean', 'Integer', 'Number', 'String'):
     check(f'case SettingType::{t}:' in dt, f'{t} worded')
 check(re.search(r'default:\s+return "";\s+}\s+}\s*$', dt) is not None, 'any other type: nothing said')
 
-gls = body(cpp, 'std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const')
+check('return SettingText(labelId);' in
+      body(cpp, 'std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const'),
+      'the words of a setting: those of SettingText()')
+gls = body(cpp, 'std::string CGUIDialogSettingsBase::SettingText(uint32_t labelId)')
 check(re.search(r'if \(labelId >= 64551 && labelId <= 64563\)\s+return CGUIUtils::GetHadesString\(labelId, labelId\);',
                 gls) is not None, '64563 has the same number in Estuary')
 

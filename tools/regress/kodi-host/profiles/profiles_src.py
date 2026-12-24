@@ -274,7 +274,8 @@ def explanations(path):
         return False
     rows = {c.findtext('visible'): c.findtext('label') for c in labels}
     empty = 'String.IsEmpty(Window(Home).Property(hades.'
-    clear = empty + 'sum.todo)) + '
+    # (what to do comes first, and then the setting that puts it right, which has its button beside)
+    clear = empty + 'sum.todo)) + ' + empty + 'fix.name)) + '
     changed = empty + 'pic.changed))'
     more = empty + 'sum.more))'
     zero = 'String.IsEqual(Window(Home).Property(hades.sum.more),0)'
